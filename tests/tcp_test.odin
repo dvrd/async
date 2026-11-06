@@ -51,6 +51,7 @@ tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 	socket, err := async.adopt(&r, &task, peer); assert(err.kind == .None); v.socket = socket
 	// Registration is explicit so initialization precedes wake.
 	async.wake(&r, &task); async.start(&r); async.wait_idle(&r)
+	testing.expect_value(t, async.reserve(&r, {8,8}).kind, .None)
 	net.send_tcp(client, []byte{42})
 	deadline := time.tick_now()
 	for intrinsics.atomic_load(&v.done) ==
@@ -91,6 +92,7 @@ shutdown_cancels_suspended_io_and_closes_it_before_cleanup :: proc(t: ^testing.T
 	}
 	async.register(&r, &task); v.socket, _ = async.adopt(&r, &task, peer)
 	async.wake(&r, &task); async.start(&r); async.wait_idle(&r)
+	testing.expect_value(t, async.reserve(&r, {8,8}).kind, .None)
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, .None)
 	testing.expect_value(t, v.calls, 1); testing.expect_value(t, v.done, 1)
@@ -154,6 +156,7 @@ timer_and_external_wake_cannot_lose_suspension :: proc(t: ^testing.T) {
 		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
 	}
 	async.spawn(&r, &task); async.start(&r); async.wait_idle(&r)
+	testing.expect_value(t, async.reserve(&r, {8,8}).kind, .None)
 	for _ in 0 ..< 20 {async.wake(&r, &task); async.wait_idle(&r)}
 	deadline := time.tick_now()
 	for intrinsics.atomic_load(&v.done) ==
@@ -172,6 +175,7 @@ stale_socket_handle_cannot_close_reused_slot_or_reinitialized_runtime :: proc(t:
 	client, peer := pair(); defer net.close(client)
 	old, err := async.adopt(&r, &task, peer); assert(err.kind == .None)
 	testing.expect_value(t, async.close(old).kind, .None)
+	testing.expect_value(t, async.reserve(&r, {8,8}).kind, .None)
 	client2, peer2 := pair(); defer net.close(client2)
 	fresh: async.Socket
 	fresh, err = async.adopt(&r, &task, peer2); assert(err.kind == .None)

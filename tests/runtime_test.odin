@@ -80,6 +80,7 @@ concurrent_wakes_never_overlap_a_task :: proc(t: ^testing.T) {
 	assert(sync.sema_wait_with_timeout(&v.entered, 2 * time.Second))
 	handles: [4]^thread.Thread
 	for &h in handles do h = thread.create_and_start_with_poly_data2(&r, &task, proc(r: ^async.Runtime, t: ^async.Task) {for _ in 0 ..< 1000 do assert(async.wake(r, t))})
+	testing.expect_value(t, async.reserve(&r, {32,0}).kind, .None)
 	for h in handles do thread.destroy(h)
 	testing.expect_value(t, async.unregister(&r, &task).kind, .Task_Busy)
 	sync.post(&v.release); async.wait_idle(&r)

@@ -215,7 +215,8 @@ The latter includes the main thread in the worker budget.
 
 The runtime's storage allocator defaults to `runtime.heap_allocator()`, and can
 be supplied in `Config`. It must remain valid through destruction. Runtime arrays
-are allocated at initialization and thread bookkeeping at startup; readiness,
+are allocated at initialization or explicit reserve, and thread bookkeeping at
+startup; readiness,
 wake and socket-handle registration do not allocate after startup. Application
 state/buffers are caller-owned and are not charged against these capacities.
 Allocation and OS errors are returned with their causes where available.
@@ -259,3 +260,23 @@ Tests import only the public package, including actual TCP sockets, cancellation
 cleanup, timers, resource limits, allocator failures, and stale handles. The
 existing comparison harness imports this same package and supplies separate
 protocol/backpressure/adversarial validation.
+
+## Growing runtime storage
+
+`reserve(&runtime, Capacity{tasks=128, io=128})` grows bookkeeping while tasks,
+producers and the I/O backend run. It never shrinks storage or changes workers.
+`capacity(&runtime)` returns a synchronized capacity snapshot. Runtime init and
+destroy still require exclusive lifetime ownership; these calls cannot race them.
+A CPU-only runtime cannot enable an I/O backend through reserve.
+
+The ready queue, socket slots and free-slot stack are allocated into temporary
+storage. If any allocation fails, all staged storage is freed and both previous
+capacities stay intact. Successful growth preserves queue order, socket indices
+and generations, active waits and timers. It takes reactor then scheduler locks,
+including allocation/copy time; allocators must be thread-safe and nonreentrant.
+Existing buffers are freed after the swap. Allocation size overflow is rejected.
+
+The async runtime does not choose an automatic admission policy: callers can use
+fixed capacity or explicitly reserve more. Saba implements geometric growth at
+80% occupancy with a configurable ceiling. Wake/read/write do not resize or
+allocate bookkeeping implicitly, and request/response buffers remain caller-owned.

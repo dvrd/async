@@ -44,7 +44,7 @@ Scheduler :: struct {
 	foreground, foreground_running, foreground_finished: bool,
 }
 
-// Allocate once before publishing tasks. Registered tasks bound queue usage:
+// Initial storage (or explicit reserve) bounds queue usage:
 // each task can have at most one entry, so _scheduler_wake never allocates or overflows.
 _scheduler_init :: proc(
 	s: ^Scheduler,

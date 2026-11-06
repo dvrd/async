@@ -90,6 +90,9 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	if config.workers <= 0 ||
 	   config.task_capacity <= 0 ||
 	   config.io_capacity < 0 ||
+       config.workers > max(int) / size_of(rawptr) ||
+       config.task_capacity > max(int) / size_of(^Task) ||
+       config.io_capacity > max(int) / size_of(Waiter) ||
 	   u64(config.io_capacity) > u64(max(u32)) - 1 {
 		return {kind = .Invalid_Config}
 	}

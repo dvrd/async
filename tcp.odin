@@ -190,14 +190,14 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 	if err.kind != .None do return 0, err
 	if len(src) == 0 do return 0, {}
 	for {
-		n, err := socket_send_once(fd, src)
-		if err.kind == .Pending {
+		n, send_error := socket_send_once(fd, src)
+		if send_error.kind == .Pending {
 			pending := wait_socket(socket, .Write, deadline)
 			if pending.kind == .None do continue
 			return 0, pending
 		}
-		if n == 0 && err.kind == .None do return 0, {kind = .No_Progress}
-		return n, err
+		if n == 0 && send_error.kind == .None do return 0, {kind = .No_Progress}
+		return n, send_error
 	}
 }
 
