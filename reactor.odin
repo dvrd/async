@@ -13,6 +13,8 @@ Direction :: enum {
 }
 Directions :: bit_set[Direction]
 
+Socket_Kind :: enum u8 { Stream, Listener, Datagram, Connecting }
+
 Waiter :: struct {
 	task:                    ^Task,
 	socket:                  net.TCP_Socket,
@@ -20,8 +22,7 @@ Waiter :: struct {
 	ready, waiting, expired: Directions,
 	deadline_ns:             i64,
 	previous, next:          int,
-	listener:                bool,
-	datagram:                bool,
+	kind:                    Socket_Kind,
 }
 
 Reactor :: struct {
@@ -83,7 +84,9 @@ reactor_now :: proc(r: ^Reactor) -> i64 {return i64(time.tick_since(r.started))}
 clear_wait_locked :: proc(r: ^Reactor, slot: ^Waiter) {
 	if slot.waiting != {} && slot.deadline_ns > 0 do r.deadline_waiters -= 1
 	slot.waiting = {}
-	slot.deadline_ns = 0
+ // Connecting retains its earliest operation cutoff across readiness/resumes.
+ // Waiting-count bookkeeping above still ends exactly once when interest ends.
+ if slot.kind != .Connecting { slot.deadline_ns = 0 }
 }
 
 remove_timer_locked :: proc(r: ^Reactor, task: ^Task) {
@@ -110,6 +113,7 @@ close_slot_locked :: proc(r: ^Reactor, index: int) {
 	slot := &r.slots[index]
 	owner := slot.task
 	clear_wait_locked(r, slot)
+ slot.deadline_ns = 0 // Retiring a Connecting slot also discards its cutoff.
 	if slot.previous >= 0 do r.slots[slot.previous].next = slot.next
 	else do owner.io_head = slot.next
 	if slot.next >= 0 do r.slots[slot.next].previous = slot.previous

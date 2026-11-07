@@ -19,7 +19,7 @@ adopt_udp :: proc(r: ^Runtime, owner: ^Task, socket: net.UDP_Socket) -> (Datagra
 	} else {
 		// Reactor backends operate on descriptors. The private TCP-typed field
 		// is not used for TCP I/O on this slot: operation_socket checks its kind.
-		handle, error := adopt_socket(r, owner, net.TCP_Socket(socket), false, true)
+		handle, error := adopt_socket(r, owner, net.TCP_Socket(socket), .Datagram)
 		return {_socket = handle}, error
 	}
 }
@@ -63,7 +63,7 @@ receive_udp :: proc(
 		return 0, {}, {kind = .Invalid_Config}
 	}
 	for {
-		fd, error := operation_socket(socket._socket, deadline, false, .Read, true)
+		fd, error := operation_socket(socket._socket, deadline, .Datagram, .Read)
 		if error.kind != .None {
 			return 0, {}, error
 		}
@@ -107,7 +107,7 @@ send_udp :: proc(
 		return 0, {kind = .Invalid_Config}
 	}
 	for {
-		fd, error := operation_socket(socket._socket, deadline, false, .Write, true)
+		fd, error := operation_socket(socket._socket, deadline, .Datagram, .Write)
 		if error.kind != .None {
 			return 0, error
 		}

@@ -284,3 +284,7 @@ The async runtime does not choose an automatic admission policy: callers can use
 fixed capacity or explicitly reserve more. Saba implements geometric growth at
 80% occupancy with a configurable ceiling. Wake/read/write do not resize or
 allocate bookkeeping implicitly, and request/response buffers remain caller-owned.
+
+Numeric outbound TCP uses distinct begin/finish Connecting ownership on the same
+runtime; see [CONNECT.md](CONNECT.md) for capability, deadline and lifecycle rules.
+Hostname/DNS resolution remains separate.

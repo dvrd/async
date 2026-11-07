@@ -14,7 +14,7 @@ Socket :: struct {
 // adopt consumes the descriptor, including on failure. Register the owning
 // task before adoption, and wake it only after its state/socket is initialized.
 adopt :: proc(r: ^Runtime, owner: ^Task, socket: net.TCP_Socket) -> (Socket, Error) {
-	return adopt_socket(r, owner, socket, false)
+	return adopt_socket(r, owner, socket, .Stream)
 }
 
 @(private)
@@ -22,8 +22,8 @@ adopt_socket :: proc(
 	r: ^Runtime,
 	owner: ^Task,
 	socket: net.TCP_Socket,
-	listener: bool,
-	datagram: bool = false,
+	kind: Socket_Kind,
+ connect_deadline_ns: i64 = 0,
 ) -> (
 	Socket,
 	Error,
@@ -44,20 +44,9 @@ adopt_socket :: proc(
 	defer sync.unlock(&rx.mu)
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if owner == nil || owner.owner != s {
-		net.close(socket); return {}, {kind = .Not_Registered}
-	}
-	if s.stopping || cancelled(owner) {
-		net.close(socket); return {}, {kind = .Cancelled}
-	}
-	if owner.state == .Done ||
-	   owner.state == .Queued ||
-	   owner.state == .Running && owner != _current_task {
-		net.close(socket); return {}, {kind = .Task_Busy}
-	}
-	if rx.free_count == 0 {
-		net.close(socket); return {}, {kind = .Capacity}
-	}
+ if error:=socket_admission_locked(r,owner);error.kind!=.None {
+  net.close(socket);return {},error
+ }
 	index := rx.free_slots[rx.free_count - 1]
 	slot := &rx.slots[index]
 	generation := slot.generation + 1
@@ -74,8 +63,8 @@ adopt_socket :: proc(
 		generation = generation,
 		previous   = -1,
 		next       = owner.io_head,
-		listener   = listener,
-		datagram   = datagram,
+		kind       = kind,
+  deadline_ns = connect_deadline_ns,
 	}
 	if owner.io_head >= 0 do rx.slots[owner.io_head].previous = index
 	owner.io_head = index
@@ -95,7 +84,7 @@ listen :: proc(
 	if backlog <= 0 || backlog > int(max(i32)) do return {}, {kind = .Invalid_Config}
 	socket, err := net.listen_tcp(endpoint, backlog)
 	if err != nil do return {}, {kind = .Network_Error, network_cause = err}
-	return adopt_socket(r, owner, socket, true)
+	return adopt_socket(r, owner, socket, .Listener)
 }
 
 @(private)
@@ -113,9 +102,8 @@ lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 operation_socket :: proc(
 	socket: Socket,
 	deadline: Deadline,
-	listener: bool,
+	kind: Socket_Kind,
 	direction: Direction,
-	datagram: bool = false,
 ) -> (
 	net.TCP_Socket,
 	Error,
@@ -126,7 +114,7 @@ operation_socket :: proc(
 	defer sync.unlock(&r.reactor.mu)
 	slot, _, err := lookup_socket_locked(socket)
 	if err.kind != .None do return {}, err
-	if slot.listener != listener || slot.datagram != datagram do return {}, {kind = .Invalid_Socket}
+	if slot.kind != kind do return {}, {kind = .Invalid_Socket}
 	if slot.task != _current_task do return {}, {kind = .Wrong_Task}
 	if cancelled(slot.task) do return {}, {kind = .Cancelled}
 	if deadline.epoch != 0 {
@@ -153,7 +141,7 @@ wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) ->
 // accept returns a caller-owned native descriptor. Register a child task and
 // adopt the descriptor into it. Pending has already armed listener readiness.
 accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Error) {
-	socket, err := operation_socket(listener, deadline, true, .Read)
+	socket, err := operation_socket(listener, deadline, .Listener, .Read)
 	if err.kind != .None do return {}, err
 	for {
 		client, _, cause := net.accept_tcp(socket)
@@ -171,7 +159,7 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 // Buffers are borrowed only during this call, including when Pending is
 // returned. No read/write buffer pointer is retained by the runtime.
 read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Error) {
-	fd, err := operation_socket(socket, deadline, false, .Read)
+	fd, err := operation_socket(socket, deadline, .Stream, .Read)
 	if err.kind != .None do return 0, err
 	if len(dst) == 0 do return 0, {}
 	for {
@@ -189,7 +177,7 @@ read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Erro
 }
 
 write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Error) {
-	fd, err := operation_socket(socket, deadline, false, .Write)
+	fd, err := operation_socket(socket, deadline, .Stream, .Write)
 	if err.kind != .None do return 0, err
 	if len(src) == 0 do return 0, {}
 	for {
@@ -207,12 +195,18 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 // A running task exclusively uses its socket. An outside caller can close a
 // suspended socket (waking its task), or cancel the task to stop running I/O.
 close :: proc(socket: Socket) -> Error {
+ return close_socket_kind(socket,.Stream,false)
+}
+
+@(private)
+close_socket_kind :: proc(socket: Socket,kind:Socket_Kind,check_kind:bool) -> Error {
 	r := socket._runtime
 	if r == nil do return {kind = .Closed}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, index, err := lookup_socket_locked(socket)
 	if err.kind != .None do return err
+	if check_kind && slot.kind != kind do return {kind=.Invalid_Socket}
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
@@ -245,4 +239,16 @@ set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Err
 	if err.kind != .None do return err
 	if cause := net.set_option(slot.socket, option, value); cause != nil do return {kind = .Network_Error, network_cause = cause}
 	return {}
+}
+
+// Caller holds reactor then scheduler locks. Shared by socket adoption and
+// outbound preflight; adoption repeats it after native setup to cover races.
+@(private)
+socket_admission_locked :: proc(r:^Runtime,owner:^Task)->Error {
+ s:=&r.scheduler
+ if owner==nil || owner.owner!=s { return {kind=.Not_Registered} }
+ if s.stopping || cancelled(owner) { return {kind=.Cancelled} }
+ if owner.state==.Done || owner.state==.Queued || (owner.state==.Running && owner!=_current_task) { return {kind=.Task_Busy} }
+ if r.reactor.free_count==0 { return {kind=.Capacity} }
+ return {}
 }
