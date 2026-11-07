@@ -288,3 +288,5 @@ allocate bookkeeping implicitly, and request/response buffers remain caller-owne
 Numeric outbound TCP uses distinct begin/finish Connecting ownership on the same
 runtime; see [CONNECT.md](CONNECT.md) for capability, deadline and lifecycle rules.
 Hostname/DNS resolution remains separate.
+
+Deadline polling follows armed work after growth; see [DEADLINES.md](DEADLINES.md) for indexing, dense traversal and reproducible diagnostics.

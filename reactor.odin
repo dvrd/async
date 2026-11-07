@@ -13,16 +13,22 @@ Direction :: enum {
 }
 Directions :: bit_set[Direction]
 
-Socket_Kind :: enum u8 { Stream, Listener, Datagram, Connecting }
+Socket_Kind :: enum u8 {
+	Stream,
+	Listener,
+	Datagram,
+	Connecting,
+}
 
 Waiter :: struct {
-	task:                    ^Task,
-	socket:                  net.TCP_Socket,
-	generation:              u32,
-	ready, waiting, expired: Directions,
-	deadline_ns:             i64,
-	previous, next:          int,
-	kind:                    Socket_Kind,
+	task:                             ^Task,
+	socket:                           net.TCP_Socket,
+	generation:                       u32,
+	ready, waiting, expired:          Directions,
+	kind:                             Socket_Kind,
+	deadline_ns:                      i64,
+	previous, next:                   int,
+	deadline_previous, deadline_next: u32,
 }
 
 Reactor :: struct {
@@ -38,6 +44,7 @@ Reactor :: struct {
 	deadline_waiters: int,
 	timers:           ^Task,
 	wake_error:       i32,
+	deadline_head:    u32,
 }
 
 Ready_Event :: struct {
@@ -81,12 +88,52 @@ reactor_init :: proc(
 
 reactor_now :: proc(r: ^Reactor) -> i64 {return i64(time.tick_since(r.started))}
 
+// Tokens are slot indices plus one, not pointers: reserve may relocate slots.
+// Both links fit existing Waiter padding when kind precedes deadline_ns.
+deadline_token :: proc(r: ^Reactor, slot: ^Waiter) -> u32 {
+	return u32((uintptr(slot) - uintptr(raw_data(r.slots))) / size_of(Waiter)) + 1
+}
+
+remove_deadline_locked :: proc(r: ^Reactor, slot: ^Waiter) {
+	token := deadline_token(r, slot)
+	if slot.deadline_previous == 0 && slot.deadline_next == 0 && r.deadline_head != token {
+		return
+	}
+	if slot.deadline_previous != 0 {
+		r.slots[int(slot.deadline_previous) - 1].deadline_next = slot.deadline_next
+	} else {
+		r.deadline_head = slot.deadline_next
+	}
+	if slot.deadline_next != 0 {
+		r.slots[int(slot.deadline_next) - 1].deadline_previous = slot.deadline_previous
+	}
+	slot.deadline_previous = 0; slot.deadline_next = 0
+	r.deadline_waiters -= 1
+}
+
+set_wait_deadline_locked :: proc(r: ^Reactor, slot: ^Waiter, deadline: i64) {
+	remove_deadline_locked(r, slot)
+	slot.deadline_ns = deadline
+	if slot.waiting == {} || deadline <= 0 {
+		return
+	}
+	token := deadline_token(r, slot)
+	slot.deadline_next = r.deadline_head
+	if r.deadline_head != 0 {
+		r.slots[int(r.deadline_head) - 1].deadline_previous = token
+	}
+	r.deadline_head = token
+	r.deadline_waiters += 1
+}
+
 clear_wait_locked :: proc(r: ^Reactor, slot: ^Waiter) {
-	if slot.waiting != {} && slot.deadline_ns > 0 do r.deadline_waiters -= 1
+	remove_deadline_locked(r, slot)
 	slot.waiting = {}
- // Connecting retains its earliest operation cutoff across readiness/resumes.
- // Waiting-count bookkeeping above still ends exactly once when interest ends.
- if slot.kind != .Connecting { slot.deadline_ns = 0 }
+	// A connecting slot's lifetime cutoff survives readiness, but is not an
+	// active timer until it has an armed interest again.
+	if slot.kind != .Connecting {
+		slot.deadline_ns = 0
+	}
 }
 
 remove_timer_locked :: proc(r: ^Reactor, task: ^Task) {
@@ -113,7 +160,7 @@ close_slot_locked :: proc(r: ^Reactor, index: int) {
 	slot := &r.slots[index]
 	owner := slot.task
 	clear_wait_locked(r, slot)
- slot.deadline_ns = 0 // Retiring a Connecting slot also discards its cutoff.
+	slot.deadline_ns = 0 // Retiring a Connecting slot also discards its cutoff.
 	if slot.previous >= 0 do r.slots[slot.previous].next = slot.next
 	else do owner.io_head = slot.next
 	if slot.next >= 0 do r.slots[slot.next].previous = slot.previous
@@ -152,8 +199,7 @@ reactor_wait_locked :: proc(
 	}
 	clear_wait_locked(r, slot)
 	slot.waiting = {direction}
-	slot.deadline_ns = deadline_ns
-	if deadline_ns > 0 do r.deadline_waiters += 1
+	set_wait_deadline_locked(r, slot, deadline_ns)
 	return {kind = .Pending}
 }
 
@@ -183,11 +229,26 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	if block {
 		sync.lock(&r.mu)
 		now := reactor_now(r)
-		if r.deadline_waiters > 0 {
+		// At high density, contiguous scans avoid dependent link loads. In this
+		// branch capacity is less than four times active timers, so work still
+		// follows active load rather than the historical capacity peak.
+		if r.deadline_waiters > len(r.slots) / 4 {
 			for &slot in r.slots {
-				if slot.task != nil && slot.waiting != {} && slot.deadline_ns > 0 {
+				if slot.waiting != {} && slot.deadline_ns > 0 {
 					left := time.Duration(max(slot.deadline_ns - now, 0))
-					if timeout < 0 || left < timeout do timeout = left
+					if timeout < 0 || left < timeout {
+						timeout = left
+					}
+				}
+			}
+		} else {
+			for token := r.deadline_head;
+			    token != 0;
+			    token = r.slots[int(token) - 1].deadline_next {
+				slot := &r.slots[int(token) - 1]
+				left := time.Duration(max(slot.deadline_ns - now, 0))
+				if timeout < 0 || left < timeout {
+					timeout = left
 				}
 			}
 		}
@@ -226,16 +287,24 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	}
 	_scheduler_wake_many(&r.runtime.scheduler, ready_tasks[:count])
 	now := reactor_now(r)
-	if r.deadline_waiters > 0 {
+	if r.deadline_waiters > len(r.slots) / 4 {
 		for &slot in r.slots {
-			if slot.task != nil &&
-			   slot.waiting != {} &&
-			   slot.deadline_ns > 0 &&
-			   slot.deadline_ns <= now {
+			if slot.waiting != {} && slot.deadline_ns > 0 && slot.deadline_ns <= now {
 				slot.expired += slot.waiting
 				clear_wait_locked(r, &slot)
 				wake(r.runtime, slot.task)
 			}
+		}
+	} else {
+		for token := r.deadline_head; token != 0; {
+			slot := &r.slots[int(token) - 1]
+			next := slot.deadline_next
+			if slot.deadline_ns <= now {
+				slot.expired += slot.waiting
+				clear_wait_locked(r, slot)
+				wake(r.runtime, slot.task)
+			}
+			token = next
 		}
 	}
 	for task := r.timers; task != nil; {

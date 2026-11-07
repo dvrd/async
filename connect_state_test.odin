@@ -25,7 +25,7 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	earlier := deadline_after(&r, time.Millisecond)
 	slot.deadline_ns = earlier.at
 	slot.waiting = {.Write}
-	r.reactor.deadline_waiters = 1
+	set_wait_deadline_locked(&r.reactor, slot, slot.deadline_ns)
 	time.sleep(2 * time.Millisecond)
 	reactor_prepare_task(&r.reactor, &task)
 	previous := _current_task
@@ -50,26 +50,28 @@ connect_keeps_waiter_layout_and_handle_storage_bounded :: proc(t: ^testing.T) {
 
 @(test)
 connect_zero_cutoff_retires_timed_waiter_once :: proc(t: ^testing.T) {
- listener, cause := net.listen_tcp({net.IP4_Loopback, 0}); assert(cause == nil)
- defer net.close(listener)
- endpoint, be := net.bound_endpoint(listener); assert(be == .None)
- r: Runtime
- assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
- defer destroy(&r)
- task := Task {resume = proc(_: rawptr) -> Resume_Result {return .Done}}
- assert(register(&r, &task).kind == .None)
- connecting, error := begin_connect(&r, &task, endpoint, deadline_after(&r, time.Second))
- assert(error.kind == .None)
- slot := &r.reactor.slots[0]
- slot.waiting = {.Write}
- r.reactor.deadline_waiters = 1
- previous := _current_task
- previous_state := task.state
- _current_task = &task
- task.state = .Running
- defer {_current_task = previous; task.state = previous_state}
- _, finish_error := finish_connect(connecting, Deadline{at=0, epoch=r.epoch})
- testing.expect_value(t, finish_error.kind, .Timeout)
- testing.expect_value(t, close_connect(connecting).kind, .Closed)
- testing.expect_value(t, r.reactor.deadline_waiters, 0)
+	listener, cause := net.listen_tcp({net.IP4_Loopback, 0}); assert(cause == nil)
+	defer net.close(listener)
+	endpoint, be := net.bound_endpoint(listener); assert(be == .None)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer destroy(&r)
+	task := Task {
+		resume = proc(_: rawptr) -> Resume_Result {return .Done},
+	}
+	assert(register(&r, &task).kind == .None)
+	connecting, error := begin_connect(&r, &task, endpoint, deadline_after(&r, time.Second))
+	assert(error.kind == .None)
+	slot := &r.reactor.slots[0]
+	slot.waiting = {.Write}
+	set_wait_deadline_locked(&r.reactor, slot, slot.deadline_ns)
+	previous := _current_task
+	previous_state := task.state
+	_current_task = &task
+	task.state = .Running
+	defer {_current_task = previous; task.state = previous_state}
+	_, finish_error := finish_connect(connecting, Deadline{at = 0, epoch = r.epoch})
+	testing.expect_value(t, finish_error.kind, .Timeout)
+	testing.expect_value(t, close_connect(connecting).kind, .Closed)
+	testing.expect_value(t, r.reactor.deadline_waiters, 0)
 }

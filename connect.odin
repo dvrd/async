@@ -55,7 +55,13 @@ begin_connect :: proc(
 	if error.kind != .None {
 		return {}, error
 	}
-	handle, adopt_error := adopt_socket(r, owner, socket, .Connecting, connect_deadline_ns=deadline.at)
+	handle, adopt_error := adopt_socket(
+		r,
+		owner,
+		socket,
+		.Connecting,
+		connect_deadline_ns = deadline.at,
+	)
 	if adopt_error.kind != .None {
 		return {}, adopt_error
 	}
@@ -73,7 +79,9 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 	if r == nil {
 		return {}, {kind = .Closed}
 	}
-	if !r.scheduler.initialized || r.epoch != socket._epoch { return {}, {kind=.Closed} }
+	if !r.scheduler.initialized || r.epoch != socket._epoch {
+		return {}, {kind = .Closed}
+	}
 	if (deadline.epoch == 0 && deadline.at != 0) ||
 	   (deadline.epoch != 0 && deadline.epoch != r.epoch) {
 		return {}, {kind = .Invalid_Config}
@@ -201,13 +209,7 @@ connect_operation_deadline :: proc(socket: Socket, requested: Deadline) -> (Dead
 		}
 	}
 	if selected.epoch != 0 {
-		if slot.waiting != {} {
-			was_timed := slot.deadline_ns > 0
-			will_be_timed := selected.at > 0
-			if !was_timed && will_be_timed {r.reactor.deadline_waiters += 1}
-			if was_timed && !will_be_timed {r.reactor.deadline_waiters -= 1}
-		}
-		slot.deadline_ns = selected.at
+		set_wait_deadline_locked(&r.reactor, slot, selected.at)
 	}
 	return selected, {}
 }
