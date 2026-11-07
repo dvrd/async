@@ -21,6 +21,7 @@ Waiter :: struct {
 	deadline_ns:             i64,
 	previous, next:          int,
 	listener:                bool,
+	datagram:                bool,
 }
 
 Reactor :: struct {

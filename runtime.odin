@@ -37,6 +37,8 @@ Error_Kind :: enum {
 	Unsupported,
 	Would_Deadlock,
 	No_Progress,
+	Datagram_Truncated,
+	Partial_Datagram,
 }
 
 Error :: struct {

@@ -1,9 +1,13 @@
 # async
 
-A vendorable Odin library for bounded, stackless tasks and nonblocking TCP I/O.
+A vendorable Odin library for bounded, stackless tasks and nonblocking TCP/UDP I/O.
 It runs complete connection tasks on a shared worker pool. A socket belongs to a
 task, and that task may resume on any worker. There is no dedicated I/O-thread
 pool and no stack allocated for each suspended task.
+
+Task-owned UDP uses the same workers, readiness and capacity budgets. See
+[UDP.md](UDP.md) for bind/send/receive, datagram truncation, ownership, matching
+core requirements and platform coverage.
 
 The implementation was extracted from the validated unified scheduler. The
 benchmark server now consumes this package; this package never imports the

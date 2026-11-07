@@ -23,6 +23,7 @@ adopt_socket :: proc(
 	owner: ^Task,
 	socket: net.TCP_Socket,
 	listener: bool,
+	datagram: bool = false,
 ) -> (
 	Socket,
 	Error,
@@ -74,6 +75,7 @@ adopt_socket :: proc(
 		previous   = -1,
 		next       = owner.io_head,
 		listener   = listener,
+		datagram   = datagram,
 	}
 	if owner.io_head >= 0 do rx.slots[owner.io_head].previous = index
 	owner.io_head = index
@@ -113,6 +115,7 @@ operation_socket :: proc(
 	deadline: Deadline,
 	listener: bool,
 	direction: Direction,
+	datagram: bool = false,
 ) -> (
 	net.TCP_Socket,
 	Error,
@@ -123,7 +126,7 @@ operation_socket :: proc(
 	defer sync.unlock(&r.reactor.mu)
 	slot, _, err := lookup_socket_locked(socket)
 	if err.kind != .None do return {}, err
-	if slot.listener != listener do return {}, {kind = .Invalid_Socket}
+	if slot.listener != listener || slot.datagram != datagram do return {}, {kind = .Invalid_Socket}
 	if slot.task != _current_task do return {}, {kind = .Wrong_Task}
 	if cancelled(slot.task) do return {}, {kind = .Cancelled}
 	if deadline.epoch != 0 {
