@@ -1,8 +1,8 @@
 # Bounded offload candidate — OKAMI-91, not integrated
 
-This isolated candidate is not the completed issue. Saba's pre-header response
-seam, retained/detachable delivery signal, Auth copied-snapshot adapter, actual
-KDF/filesystem/database/provider lane gates and Mesa adaptation remain required.
+This isolated shared-module candidate is not the completed issue. Its Saba/Auth
+adapters, actual KDF/filesystem/database/provider lane gates and Mesa adaptation
+have separate integration acceptance; kernel tests alone cannot close OKAMI-91.
 
 The optional module gives a host fixed worker and retained-job slot counts.
 Create pools outside runtime/pool callbacks, before accepting requests. Each pool
@@ -48,8 +48,14 @@ Joined results remain owned until released. Destroy refuses outstanding handles
 or cleanup callbacks. Init/join/destroy have one externally serialized host owner;
 they may not race other calls or free the Pool storage while it is in use.
 
-Current narrow evidence: five public real-heap lifecycle regressions pass ASan and
-TSan, including release-in-notification and shutdown while run is blocked. Earlier
-missing shutdown wakeup reproduced before its fix. This does not yet establish
-full kernel correctness or any HTTP/Auth/application acceptance. See ../../../NEXT91.md
-in the preserved staging root for the complete acceptance and remaining work.
+Ten public real-heap tests pass strict ASan and TSan on Darwin arm64. They cover
+retained-result capacity, stale generations/epochs, queued cancellation/expiry,
+release inside notifications, blocked shutdown notification, network callback
+lifecycle guards, all four fixed-array allocation failures and partial worker
+startup rollback, independent saturated lanes, failure nonexposure, generation
+retirement and concurrent submit/cancel/release/shutdown of 4,000 owned jobs.
+The generation limit is injected into an idle slot only by the boundary test;
+hosts must never mutate pool internals. Earlier missing shutdown wakeup reproduced
+before its fix. These tests do not certify HTTP/Auth/application integration or
+other platforms. The optional [signal](../signal/README.md) supplies retained,
+detachable task notification ownership for adapters.
