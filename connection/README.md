@@ -106,3 +106,9 @@ TLS gate with a matching compiler and installed offline Go (no downloads). It
 reports each command, source/binary hashes, exact counts and allocator cleanup.
 Sanitizers establish correctness evidence; native repetitions establish local
 latency/memory samples, not universal performance or platform certification.
+
+The separate `tests/outbound_gate.py` joins the bounded DNS_Connect helper to this
+adapter under one original runtime Deadline. See [the resolver recipe](../RESOLVER.md)
+for handoff rejection, cancellation ownership, non-preemptible work and required
+post-handshake budget checks. It uses owned DNS and independent TLS peers, including
+a deliberately incorrect test control that demonstrates detection of TLS rebasing.

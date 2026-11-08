@@ -125,3 +125,35 @@ Tests use offline byte fixtures and owned numeric loopback UDP/TCP peers only.
 Cross-target checks establish compilation/semantic coverage, not Linux/Windows
 runtime behavior. See the resolver worktree validation log for exact commands,
 sanitizer results and known platform limitations.
+
+## Retain the DNS/connect budget through TLS
+
+Use the optional [callback adapter](connection/README.md) after DNS_Connect returns
+its task-owned Socket. Keep the original Deadline unchanged: pass that same value
+to init_executor, bind the Socket with init_transport, and start the core TLS async
+client with executor(loop_owner) and wall_budget(loop_owner). Do not create a new
+relative budget at the phase boundary or run a blocking TLS handshake in a worker.
+An expired init_executor returns Timeout; close the unbound Socket on that path.
+
+Prepare trust, credential files and DNS entropy before worker callbacks. Keep the
+Executor/Task and every accepted operation/buffer alive through their documented
+completion/retirement. TLS authentication, certificate verification and entropy
+work are synchronous and non-preemptible where core documents that policy. Recheck
+budget_error after handshake work and before publishing authenticated success or
+application IO. A TLS callback without an error does not override an expired
+original monotonic budget. TLS can expire earlier if wall time jumps forward.
+
+Before TLS binds the stream, cancellation closes the pending DNS_Connect or the
+already-established raw Socket. After binding, Task.on_cancel initiates TLS close,
+calls abort, and drives accepted callbacks until the explicit TLS close completion.
+No application operation is automatically replayed. The same worker owns TLS after
+init_executor pins the task; no extra/global executor or worker is introduced.
+
+`connection/tests/outbound_gate.py` is the public-API executable recipe and owned
+acceptance gate. With one runtime worker it resolves through an owned UDP peer,
+tries numeric candidates and authenticates an independent Go TLS peer. It verifies
+other queued work during pending DNS/TLS, delayed phases under one original cutoff,
+expiry between DNS/connect and connect/TLS, refused/fallback addresses, resolver and
+hostname failure, cancellation, zero tracked final heap and sampled native descriptor
+recovery. Its explicitly marked test-only rebased control must authenticate after
+the original cutoff and fail the gate's timeout assertion; it is not the recipe.
