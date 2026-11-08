@@ -3,7 +3,6 @@ package async_test
 import async ".."
 import "base:intrinsics"
 import "base:runtime"
-import "core:mem"
 import "core:sync"
 import "core:testing"
 import "core:thread"

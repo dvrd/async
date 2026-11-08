@@ -4,7 +4,6 @@ package async_test
 import async ".."
 import "base:intrinsics"
 import "core:net"
-import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
