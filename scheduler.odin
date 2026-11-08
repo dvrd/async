@@ -82,6 +82,7 @@ _scheduler_register :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
 	task.owner = s
 	task.runtime = s.runtime
 	task.state = .Waiting
+	task.affinity_worker = 0
 	task.wake_pending = false
 	task.previous = nil
 	task.next = s.tasks
@@ -147,7 +148,8 @@ enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
 	task.state = .Queued
 	s.ready[(s.head + s.count) % len(s.ready)] = task
 	s.count += 1
-	sync.cond_signal(&s.ready_changed)
+	if task.affinity_worker == 0 do sync.cond_signal(&s.ready_changed)
+	else do sync.cond_broadcast(&s.ready_changed)
 	interrupt_poll_locked(s)
 }
 
@@ -176,7 +178,7 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 		if use_current_thread && i == len(s.threads) - 1 do break
 		saved_allocator := context.allocator
 		context.allocator = s.allocator
-		handle = thread.create_and_start_with_poly_data(s, worker_loop)
+		handle = thread.create_and_start_with_poly_data2(s, u32(i + 1), worker_loop)
 		context.allocator = saved_allocator
 		if handle == nil {
 			failed = true
@@ -246,7 +248,7 @@ _scheduler_run_current :: proc(s: ^Scheduler) -> Scheduler_Error {
 	}
 	s.foreground_running = true
 	sync.unlock(&s.mu)
-	worker_loop(s)
+	worker_loop(s, u32(len(s.threads)))
 	sync.lock(&s.mu)
 	s.foreground_running = false
 	s.foreground_finished = true
@@ -267,7 +269,10 @@ poll_locked :: proc(s: ^Scheduler, block: bool) {
 }
 
 @(private)
-worker_loop :: proc(s: ^Scheduler) {
+worker_loop :: proc(s: ^Scheduler, worker: u32) {
+	previous_worker := _worker_number
+	_worker_number = worker
+	defer {_worker_number = previous_worker}
 	previous_runtime := _worker_runtime
 	_worker_runtime = s.runtime
 	defer {_worker_runtime = previous_runtime}
@@ -283,22 +288,20 @@ worker_loop :: proc(s: ^Scheduler) {
 			poll_locked(s, false)
 			dispatched = 0
 		}
-		for s.count == 0 && !s.stopping {
+		task := take_ready_locked(s, worker)
+		for task == nil && !s.stopping {
 			if s.driver.poll != nil && !s.polling {
 				poll_locked(s, true)
 				dispatched = 0
 			} else {
 				sync.cond_wait(&s.ready_changed, &s.mu)
 			}
+			task = take_ready_locked(s, worker)
 		}
-		if s.count == 0 && s.stopping {
+		if task == nil && s.stopping {
 			sync.unlock(&s.mu)
 			return
 		}
-		task := s.ready[s.head]
-		s.ready[s.head] = nil
-		s.head = (s.head + 1) % len(s.ready)
-		s.count -= 1
 		assert(task.state == .Queued && task.owner == s)
 		task.state = .Running
 		task.wake_pending = false
@@ -307,11 +310,13 @@ worker_loop :: proc(s: ^Scheduler) {
 
 		result := Resume_Result.Done
 		_current_task = task
-		if !cancelled(task) {
+		callback := task.resume
+		if cancelled(task) do callback = task.on_cancel
+		if callback != nil {
 			reactor_prepare_task(&s.runtime.reactor, task)
 			callback_context := context
 			context.allocator = runtime.heap_allocator()
-			result = task.resume(task.data)
+			result = callback(task.data)
 			context = callback_context
 		}
 		_current_task = nil
@@ -319,7 +324,10 @@ worker_loop :: proc(s: ^Scheduler) {
 
 		sync.lock(&s.mu)
 		assert(task.state == .Running)
-		if intrinsics.atomic_load_explicit(&task.cancel_requested, .Acquire) do result = .Done
+		if intrinsics.atomic_load_explicit(&task.cancel_requested, .Acquire) {
+			if task.on_cancel == nil do result = .Done
+			else if result != .Done do result = .Yield
+		}
 		notified := task.wake_pending
 		task.wake_pending = false
 		switch result {
@@ -469,4 +477,37 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 	// All users and workers are quiescent, so resetting synchronization is safe.
 	s^ = {}
 	return .None
+}
+
+// The ordinary FIFO head costs one lookup. Affined work remains ordered among
+// eligible tasks; bounded prefix shifts preserve the order of skipped owners.
+@(private)
+take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
+	if s.count == 0 do return nil
+	task := s.ready[s.head]
+	if task.affinity_worker == 0 || task.affinity_worker == worker {
+		s.ready[s.head] = nil
+		s.head = (s.head + 1) % len(s.ready)
+		s.count -= 1
+		return task
+	}
+	return take_affined_ready_locked(s, worker)
+}
+
+// Only an ineligible pinned head takes the bounded scan/shift path. Ordinary
+// FIFO dispatch does not pay a second ring-index remainder or a prefix loop.
+@(private)
+take_affined_ready_locked :: proc(s: ^Scheduler, worker: u32) -> ^Task {
+	for i in 1 ..< s.count {
+		task := s.ready[(s.head + i) % len(s.ready)]
+		if task.affinity_worker != 0 && task.affinity_worker != worker do continue
+		for j := i; j > 0; j -= 1 {
+			s.ready[(s.head + j) % len(s.ready)] = s.ready[(s.head + j - 1) % len(s.ready)]
+		}
+		s.ready[s.head] = nil
+		s.head = (s.head + 1) % len(s.ready)
+		s.count -= 1
+		return task
+	}
+	return nil
 }

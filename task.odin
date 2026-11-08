@@ -26,6 +26,7 @@ Task :: struct {
 	// Scheduler-owned while registered. Inspect through task_state().
 	state:                      Task_State,
 	wake_pending:               bool,
+	affinity_worker:            u32,
 	owner:                      ^Scheduler,
 	runtime:                    ^Runtime,
 	cancel_requested:           bool,
@@ -35,4 +36,8 @@ Task :: struct {
 	timer_previous, timer_next: ^Task,
 	previous:                   ^Task,
 	next:                       ^Task,
+	// Optional bounded cancellation drain, immutable while registered.
+	// Called instead of resume until Done; release accepted callback borrows.
+	on_cancel: proc(data: rawptr) -> Resume_Result,
+
 }

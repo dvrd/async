@@ -1,0 +1,33 @@
+{
+  "source_repository": "Odin local checkout",
+  "parent_revision": "2d894ceab98af6e78dcdec397cb3fa15fdf362e4",
+  "server_source": "tests/core/crypto/tls/testdata/server.go",
+  "server_altered": "finite handshake delay/header splitting; raw TCP listener wrapped by tls.Server",
+  "client_source": "new owned-peer fixture for this adapter",
+  "fixtures": {
+    "root.pem": {
+      "source": "tests/core/crypto/tls/testdata/root.pem",
+      "sha256": "8125d37f2509d7c84a3b0c210166bb6fa5db40cef0b51060bc8e55366506eeb4"
+    },
+    "leaf.pem": {
+      "source": "tests/core/crypto/tls/testdata/leaf.pem",
+      "sha256": "4b0464cc6615aaf7014f658bf09845c418ebc9cfb91dccedfca2cf24082103dd"
+    },
+    "key.pem": {
+      "source": "tests/core/crypto/tls/testdata/key.pem",
+      "sha256": "fcc079c6bae27f456955ea8e26cd625f7c441d007b08c8680319419eb6bc0b16"
+    },
+    "pss-root.pem": {
+      "source": "tests/core/crypto/tls/credentials/testdata/pss-root.pem",
+      "sha256": "7df0bb1717aecce67bd931c70e99ebb03176ab20e9ae27a18e0558d0d72755f7"
+    },
+    "pss-ec-chain.pem": {
+      "source": "tests/core/crypto/tls/credentials/testdata/pss-ec-chain.pem",
+      "sha256": "398d5e4778065f5fdafb6dd78ceed23aeee8a72ab709f54b26c9094e5bb01bf5"
+    },
+    "p256.pem": {
+      "source": "tests/core/crypto/tls/credentials/testdata/p256.pem",
+      "sha256": "a443f5341e70e0a149b4735fbe57bd540b4d90e7caab1d89a70b0b35eb5d0336"
+    }
+  }
+}

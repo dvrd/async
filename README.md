@@ -290,3 +290,16 @@ runtime; see [CONNECT.md](CONNECT.md) for capability, deadline and lifecycle rul
 Hostname/DNS resolution remains separate.
 
 Deadline polling follows armed work after growth; see [DEADLINES.md](DEADLINES.md) for indexing, dense traversal and reproducible diagnostics.
+
+## Optional callback transports and TLS
+
+`pin_current_task` binds an opt-in session to its current existing worker until
+retirement. Ordinary tasks keep their movable FIFO behavior. `Task.on_cancel`
+can drain accepted callbacks before Done; callers without it retain immediate
+terminal cancellation. Neither hook creates workers or changes root imports.
+
+The separate [connection adapter](connection/README.md) exposes core net callback
+interfaces for existing client/server TLS. Keep its Executor and Task alive through
+retirement; its independent Transport may be freed by raw close completion.
+Configure credentials/trust/entropy outside callbacks and retain one original
+runtime budget across phases. This does not supply Surf/Saba integration.

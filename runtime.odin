@@ -87,9 +87,13 @@ _current_task: ^Task
 @(thread_local, private = "package")
 _worker_runtime: ^Runtime
 
+@(thread_local, private = "package")
+_worker_number: u32
+
 init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	if r.scheduler.initialized do return {kind = .Already_Initialized}
 	if config.workers <= 0 ||
+	   u64(config.workers) > u64(max(u32)) ||
 	   config.task_capacity <= 0 ||
 	   config.io_capacity < 0 ||
        config.workers > max(int) / size_of(rawptr) ||
