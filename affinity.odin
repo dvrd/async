@@ -25,3 +25,7 @@ pin_current_task :: proc() -> (int, Error) {
 is_current_task :: proc(task: ^Task) -> bool {
 	return task != nil && _current_task == task
 }
+
+// True throughout a runtime worker's loop, including on_done cleanup. Optional
+// blocking adapters use this probe without exposing raw task/runtime pointers.
+worker_thread_active :: proc() -> bool {return _worker_runtime != nil}
