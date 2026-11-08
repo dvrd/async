@@ -394,7 +394,7 @@ run_work :: proc(p: ^Pool, work: Work, ctx: Work_Context) -> bool {
 	)
 	defer mem.dynamic_arena_destroy(&temporary)
 	saved := context; defer context = saved
-	context.allocator = p._allocator
+	context.allocator = backing
 	context.temp_allocator = mem.dynamic_arena_allocator(&temporary)
 	context.user_ptr = nil
 	return work.run(work.data, ctx)

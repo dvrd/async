@@ -87,10 +87,11 @@ unreported transitive pointers cannot be inferred from rawptr. This is requested
 managed/declared backing accounting, not process RSS certification.
 
 Scoped work automatically charges the full backing of its per-call temporary
-arena, including pointer tables. That arena expires when Work.run returns. The
-ordinary context.allocator retains the configured pool allocator for compatibility;
-persistent inputs/results must use a host-owned managed allocator or a correct
-explicit retained-byte declaration. `resources(work_context)` borrows the job's
+arena, including pointer tables. That arena expires when Work.run returns. Scoped context.allocator uses the same individually-free managed backing;
+persistent results must retain the allocator value used to create them until
+final free. Allocation references keep it alive after Work.run returns. Unmanaged
+legacy calls retain the configured pool allocator. Persistent inputs use a host-
+owned managed allocator or a correct explicit retained-byte declaration. `resources(work_context)` borrows the job's
 scope only while Work.run is active; retain it explicitly for another owner.
 
 Resource_Limit, Resources_Closed and Invalid_Resources reject before source

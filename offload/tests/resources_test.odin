@@ -3,6 +3,7 @@ package offload_test
 import pool ".."
 import rt "base:runtime"
 import "core:mem"
+import charged "core:mem/budget"
 import "core:sync"
 import budget "core:sync/budget"
 import "core:testing"
@@ -272,8 +273,49 @@ job_temporary_arena_is_charged_until_actual_call_return :: proc(t: ^testing.T) {
 	testing.expect_value(t, usage.running, u64(1))
 	assert(pool.release(&handle) == .None)
 	testing.expect_value(t, resource_usage(f.observer), usage)
+	assert(budget.close(f.first) == .None)
 	sync.post(&f.proceed)
 	pool.shutdown(&f.lanes[0]); assert(pool.join(&f.lanes[0]) == .None)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
+	resource_fixture_finish(t, &f)
+}
+
+Scoped_Result :: struct {
+	owner_allocator, allocator: mem.Allocator,
+	bytes:                      []u8,
+}
+scoped_result_run :: proc(p: rawptr, _: pool.Work_Context) -> bool {
+	result := cast(^Scoped_Result)p
+	bytes, error := make([]u8, 1024, context.allocator)
+	if error != nil do return false
+	bytes[0], bytes[1023] = 42, 43
+	result.allocator, result.bytes = context.allocator, bytes
+	return true
+}
+scoped_result_drop :: proc(p: rawptr) {
+	result := cast(^Scoped_Result)p
+	delete(result.bytes, result.allocator)
+	free(result, result.owner_allocator)
+}
+
+@(test)
+implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: proc(t: ^testing.T) {
+	f: Resource_Fixture; resource_fixture_init(&f)
+	result := new(Scoped_Result, f.allocator); result.owner_allocator = f.allocator
+	work := pool.Work{result, scoped_result_run, scoped_result_drop}
+	bytes := u64(size_of(Scoped_Result))
+	handle, error := pool.submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
+	assert(error == .None)
+	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
+	release_original_scopes(&f)
+	info, valid := charged.allocation_info(result.allocator, raw_data(result.bytes))
+	testing.expect(t, valid && info.backing_bytes > u64(len(result.bytes)))
+	testing.expect(t, result.bytes[0] == 42 && result.bytes[1023] == 43)
+	testing.expect_value(
+		t,
+		resource_usage(f.observer),
+		budget.Usage{bytes = bytes + info.backing_bytes, jobs = 1, held = 1},
+	)
+	assert(pool.release(&handle) == .None)
 	resource_fixture_finish(t, &f)
 }
