@@ -1,6 +1,7 @@
 package offload
 
 import "core:sync"
+import budget "core:sync/budget"
 
 // Polling may observe expiry before a non-interruptible function returns. Data is
 // still never exposed then. A caller with a deadline must arm its own timer/wake;
@@ -115,7 +116,10 @@ take_disposal_locked :: proc(p: ^Pool, index: int) -> Disposal {
 	slot := &p._slots[index]
 	if slot.leased || !slot.done || slot.notifying != 0 do return {}
 	assert(slot.live)
-	disposal := Disposal{slot.work, slot.notification, true}
+	disposal := Disposal{
+		work = slot.work, notification = slot.notification,
+		active = true, resources = slot.resources,
+	}
 	generation := slot.generation
 	slot^ = {
 		generation = generation,
@@ -135,6 +139,7 @@ dispose :: proc(p: ^Pool, disposal: Disposal) {
 	previous := _callback_pool; _callback_pool = p
 	if disposal.work.drop != nil do disposal.work.drop(disposal.work.data)
 	if disposal.notification.drop != nil do disposal.notification.drop(disposal.notification.data)
+	lease := disposal.resources; budget.release(&lease)
 	_callback_pool = previous
 	sync.lock(&p._mu); p._callbacks -= 1; sync.unlock(&p._mu)
 }

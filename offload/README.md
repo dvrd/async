@@ -59,3 +59,43 @@ hosts must never mutate pool internals. Earlier missing shutdown wakeup reproduc
 before its fix. These tests do not certify HTTP/Auth/application integration or
 other platforms. The optional [signal](../signal/README.md) supplies retained,
 detachable task notification ownership for adapters.
+
+## Shared operation/connection/global budgets
+
+`init` and `submit` retain their original callable procedure types. Select
+`init_scoped(pool, config, scope)` and `submit_scoped(..., resources=scope,
+unmanaged_bytes=...)` to participate in `core:sync/budget` accounting. A pool
+retains its optional ancestor scope until destruction. A per-job scope must
+include that ancestor in its parent path; unrelated or sibling scopes cannot
+bypass the configured ceiling. Without a per-job scope, the pool scope is used.
+Both zero means explicitly unmanaged compatibility, with existing fixed worker/
+retained-slot limits still enforced; it is not a process-global implicit budget.
+
+Every admitted scoped job owns one reservation through Queued, Running and Held
+(completed unclaimed result/cleanup). These phase changes do not acquire another
+quota. Cancellation and releasing a running/queued handle do not refund its job
+or declared bytes. Actual work and notification disposal finish before the final
+reservation is released. Scope owners, requests and runtimes may retire first.
+Job usage remains observable through an independently retained ancestor scope.
+
+`unmanaged_bytes` is an explicit host declaration of whole owned backing that
+will be physically released by final work/notification cleanup. It must exclude
+storage already charged by a managed allocator. Returning a buffer to an
+unaccounted cache/pool is not physical release; account such pool backing through
+its own managed allocator instead. Arbitrary host caches, C library internals and
+unreported transitive pointers cannot be inferred from rawptr. This is requested
+managed/declared backing accounting, not process RSS certification.
+
+Scoped work automatically charges the full backing of its per-call temporary
+arena, including pointer tables. That arena expires when Work.run returns. The
+ordinary context.allocator retains the configured pool allocator for compatibility;
+persistent inputs/results must use a host-owned managed allocator or a correct
+explicit retained-byte declaration. `resources(work_context)` borrows the job's
+scope only while Work.run is active; retain it explicitly for another owner.
+
+Resource_Limit, Resources_Closed and Invalid_Resources reject before source
+transfer. Pool Full/Stopped and deadline errors remain distinct. Root/connection/
+operation limits and their current/peak/rejection counters come from the shared
+budget hierarchy. Configured worker/slot metadata remains separate: changing
+resource allowances does not resize metadata or create a wait queue, thread,
+implicit executor, retry, cancellation rollback or job replay.

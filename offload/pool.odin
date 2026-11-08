@@ -3,7 +3,9 @@ package offload
 import async ".."
 import rt "base:runtime"
 import "core:mem"
+import charged "core:mem/budget"
 import "core:sync"
+import budget "core:sync/budget"
 import "core:thread"
 import "core:time"
 
@@ -24,6 +26,9 @@ Error :: enum {
 	Thread_Failed,
 	Identity_Exhausted,
 	Expired,
+	Resource_Limit,
+	Resources_Closed,
+	Invalid_Resources,
 }
 Outcome :: enum {
 	Pending,
@@ -86,6 +91,7 @@ Stats :: struct {
 	accepted, disposed, notifications:                           u64,
 }
 Pool :: struct {
+	_resources: budget.Scope,
 	_self:                                                             ^Pool,
 	_epoch:                                                            u64,
 	_mu:                                                               sync.Mutex,
@@ -107,12 +113,14 @@ Slot :: struct {
 	deadline:                                time.Tick,
 	work:                                    Work,
 	notification:                            Notification,
+	resources: budget.Lease,
 }
 @(private)
 Disposal :: struct {
 	work:         Work,
 	notification: Notification,
 	active:       bool,
+	resources: budget.Lease,
 }
 @(thread_local, private)
 _worker_pool: ^Pool
@@ -130,7 +138,7 @@ blocking_forbidden :: proc() -> bool {
 
 // Configure fixed workers and retained-job slots before accepting requests.
 // Creation and joining never run on a network/pool worker or pool callback.
-init :: proc(p: ^Pool, config: Config) -> Error {
+init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error {
 	if blocking_forbidden() do return .Wrong_Context
 	if p == nil do return .Invalid_Config
 	if p._self != nil do return .Already_Initialized
@@ -148,9 +156,16 @@ init :: proc(p: ^Pool, config: Config) -> Error {
 	sync.unlock(&_epoch_mu)
 	allocator := config.allocator
 	if allocator.procedure == nil do allocator = rt.heap_allocator()
+	retained: budget.Scope
+	if budget.same_scope(resources, resources) {
+		owner, error := budget.retain_scope(resources)
+		if error != .None do return .Invalid_Resources
+		retained = owner
+	}
+	p._resources = retained
 	p._self, p._epoch, p._allocator = p, epoch, allocator
 	if error := allocate_storage(p, config); error != .None {
-		free_storage(p); p^ = {}; return error
+		free_storage(p); budget.release_scope(&p._resources); p^ = {}; return error
 	}
 	for i in 0 ..< len(p._slots) do p._free[i] = len(p._slots) - 1 - i
 	p._free_count = len(p._slots)
@@ -159,7 +174,8 @@ init :: proc(p: ^Pool, config: Config) -> Error {
 		handle = thread.create_and_start_with_poly_data(p, worker_loop)
 		context.allocator = previous
 		if handle == nil {
-			shutdown(p); _ = join(p); free_storage(p); p^ = {}; return .Thread_Failed
+			shutdown(p); _ = join(p); free_storage(p)
+			budget.release_scope(&p._resources); p^ = {}; return .Thread_Failed
 		}
 	}
 	return .None
@@ -188,11 +204,13 @@ free_storage :: proc(p: ^Pool) {
 // Deadline is an absolute core:time monotonic Tick, not an async epoch-relative
 // Deadline. Rejection preserves both source owners. Retained completed results
 // consume slots too, so callers cannot create unbounded unclaimed output.
-submit :: proc(
+submit_scoped :: proc(
 	p: ^Pool,
 	work: ^Work,
 	notification: ^Notification = nil,
 	deadline: time.Tick = {},
+	resources: budget.Scope = {},
+	unmanaged_bytes: u64 = 0,
 ) -> (
 	Handle,
 	Error,
@@ -211,12 +229,15 @@ submit :: proc(
 	if p._stopping do return {}, .Stopped
 	if expired(deadline) do return {}, .Expired
 	if p._free_count == 0 do return {}, .Full
+	lease, admission := admit_resources(p, resources, unmanaged_bytes)
+	if admission != .None do return {}, admission
 	p._free_count -= 1; index := p._free[p._free_count]
 	slot := &p._slots[index]
 	assert(!slot.live && slot.generation < max(u64))
 	slot.generation += 1
 	slot.live, slot.leased = true, true
 	slot.work, slot.notification, slot.deadline = work^, notice, deadline
+	slot.resources = lease
 	work^ = {}; if notification != nil do notification^ = {}
 	p._ready[(p._head + p._count) % len(p._ready)] = index
 	p._count += 1; p._live += 1; p._accepted += 1
@@ -281,7 +302,7 @@ destroy :: proc(p: ^Pool) -> Error {
 		sync.unlock(&p._mu); return .Busy
 	}
 	sync.unlock(&p._mu)
-	free_storage(p); p^ = {}
+	free_storage(p); budget.release_scope(&p._resources); p^ = {}
 	return .None
 }
 
@@ -320,6 +341,7 @@ worker_loop :: proc(p: ^Pool) {
 		index := p._ready[p._head]
 		p._head = (p._head + 1) % len(p._ready); p._count -= 1; p._running += 1
 		slot := &p._slots[index]; generation := slot.generation
+		resource_phase(slot, .Running)
 		if slot.outcome == .Pending && expired(slot.deadline) do slot.outcome = .Expired
 		run := slot.outcome == .Pending
 		work := slot.work
@@ -338,6 +360,7 @@ finish_work :: proc(p: ^Pool, index: int, generation: u64, success: bool) {
 	slot := &p._slots[index]
 	assert(slot.live && slot.generation == generation && !slot.done)
 	slot.done = true; p._running -= 1
+	resource_phase(slot, .Held)
 	if slot.outcome == .Pending {
 		slot.outcome = .Expired if expired(slot.deadline) else (.Succeeded if success else .Failed)
 	}
@@ -352,11 +375,20 @@ finish_work :: proc(p: ^Pool, index: int, generation: u64, success: bool) {
 // must belong to the work owner, never to this per-call temporary arena.
 @(private)
 run_work :: proc(p: ^Pool, work: Work, ctx: Work_Context) -> bool {
+	backing := p._allocator
+	binding: charged.Binding
+	scope := resources(ctx)
+	if budget.same_scope(scope, scope) {
+		owner, error := charged.create(scope)
+		if error.kind != .None do return false
+		binding = owner; backing = charged.allocator(owner)
+	}
+	defer charged.release(&binding)
 	temporary: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
 		&temporary,
-		block_allocator = p._allocator,
-		array_allocator = p._allocator,
+		block_allocator = backing,
+		array_allocator = backing,
 		block_size = 16 * mem.Kilobyte,
 		out_band_size = 8 * mem.Kilobyte,
 	)
