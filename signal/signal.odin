@@ -21,8 +21,10 @@ State :: struct {
 	allocator:  mem.Allocator,
 }
 
-// Call only with a registered task whose lifetime the caller owns. The signal
-// does not extend that lifetime; detach synchronizes with any active wake.
+// Prepare for a stable task/runtime whose lifetime the caller owns. The target
+// may be unregistered: wake returns false until registration. The signal does not
+// extend either lifetime; detach before freeing either, including failed group
+// publication. Detach synchronizes with any active wake.
 create :: proc(runtime: ^async.Runtime, task: ^async.Task) -> (Signal, bool) {
 	if runtime == nil || task == nil do return {}, false
 	allocator := rt.heap_allocator()

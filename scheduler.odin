@@ -74,6 +74,10 @@ _scheduler_init :: proc(
 _scheduler_register :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
+	return _scheduler_register_locked(s, task)
+}
+
+_scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
 	if !s.initialized do return .Not_Initialized
 	if s.stopping do return .Stopping
 	if task == nil || task.resume == nil do return .Invalid_Task

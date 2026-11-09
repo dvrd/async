@@ -146,6 +146,82 @@ wake :: proc(r: ^Runtime, task: ^Task) -> bool {
 	return _scheduler_wake(&r.scheduler, task)
 }
 
+// Publish a whole caller-owned group as Waiting tasks, or change nothing. The
+// configured task capacity bounds the group and all duplicate checks. Stop
+// producers before reusing/freeing task storage, as with register.
+register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
+	if r == nil do return {kind = .Not_Initialized}
+	s := &r.scheduler
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+	if !s.initialized do return {kind = .Not_Initialized}
+	if s.stopping do return {kind = .Stopping}
+	if len(tasks) == 0 do return {kind = .Invalid_Task}
+	if len(tasks) > len(s.ready) do return {kind = .Capacity}
+	for task, i in tasks {
+		if task == nil || task.resume == nil do return {kind = .Invalid_Task}
+		if task.owner != nil do return {kind = .Already_Registered}
+		for previous in tasks[:i] {
+			if previous == task do return {kind = .Invalid_Task}
+		}
+	}
+	if len(tasks) > len(s.ready) - s.registered - s.retiring do return {kind = .Capacity}
+	for task in tasks {
+		// All failure conditions were checked while holding this same mutex.
+		error := _scheduler_register_locked(s, task)
+		assert(error == .None)
+	}
+	return {}
+}
+
+// Return an entire group before workers have started, including shutdown-queued
+// tasks. This closes attached I/O and calls no on_done. The caller owns every
+// returned task and must detach producer signals before freeing it. Runtime
+// start/join/destroy and this ownership return are controller-serialized.
+retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
+	if r == nil do return {kind = .Not_Initialized}
+	s := &r.scheduler
+	sync.lock(&r.reactor.mu)
+	defer sync.unlock(&r.reactor.mu)
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+	if !s.initialized do return {kind = .Not_Initialized}
+	if s.started || s.starting do return {kind = .Already_Started}
+	if len(tasks) == 0 do return {kind = .Invalid_Task}
+	if len(tasks) > len(s.ready) do return {kind = .Capacity}
+	for task, i in tasks {
+		if task == nil || task.owner != s do return {kind = .Not_Registered}
+		if task.state != .Waiting && task.state != .Queued do return {kind = .Task_Busy}
+		for previous in tasks[:i] {
+			if previous == task do return {kind = .Invalid_Task}
+		}
+	}
+	// Compact the circular ready queue in place, preserving unrelated FIFO order.
+	kept := 0
+	for i in 0 ..< s.count {
+		index := (s.head + i) % len(s.ready)
+		task := s.ready[index]
+		remove := false
+		for member in tasks {
+			if member == task {remove = true; break}
+		}
+		s.ready[index] = nil
+		if !remove {
+			s.ready[(s.head + kept) % len(s.ready)] = task
+			kept += 1
+		}
+	}
+	s.count = kept
+	for task in tasks {
+		reactor_release_task_locked(&r.reactor, task)
+		task.state = .Done
+		task.wake_pending = false
+		error := _scheduler_unregister_locked(s, task)
+		assert(error == .None)
+	}
+	return {}
+}
+
 // Caller must keep task storage alive while external producers may wake or
 // cancel it. on_done is the last library use; stop other producers before free.
 cancel :: proc(r: ^Runtime, task: ^Task) -> Error {
