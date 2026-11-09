@@ -15,6 +15,7 @@ Executor :: struct {
 	_anchor:                                          async.Deadline,
 	_wall:                                            time.Time,
 	_budget:                                          async.Deadline,
+	_request_budget:                                  async.Deadline,
 	_active:                                          ^Transport,
 	_bound, _driving:                                 bool,
 	_jobs:                                            [32]Job,
@@ -130,12 +131,13 @@ schedule :: proc(p: rawptr, callback: proc(_: rawptr), data: rawptr) {
 	s.scheduled += 1
 }
 
-// Map the retained original budget to TLS's wall-time API once. The transport
-// still caps every operation by the original monotonic budget if wall time moves.
+// Export the effective lifetime/request cap using the initialization clock pair.
+// Accepted operations retain their own monotonic cutoff if wall time moves.
 wall_budget :: proc(s: ^Executor) -> time.Time {
 	assert(owns_executor(s))
-	if s._budget.epoch == 0 do return {}
-	ns := i128(time.time_to_unix_nano(s._wall)) + i128(s._budget.at) - i128(s._anchor.at)
+	budget := effective_budget(s)
+	if budget.epoch == 0 do return {}
+	ns := i128(time.time_to_unix_nano(s._wall)) + i128(budget.at) - i128(s._anchor.at)
 	return time.Time{_nsec = i64(clamp(ns, i128(min(i64)), i128(max(i64))))}
 }
 
@@ -155,7 +157,8 @@ monotonic_deadline :: proc(s: ^Executor, wall: time.Time, sample: Clock_Sample) 
 			i128(time.time_to_unix_nano(sample.wall))
 		at = i64(clamp(ns, i128(1), i128(max(i64))))
 	}
-	if s._budget.epoch != 0 && (at == 0 || s._budget.at < at) do at = s._budget.at
+	budget := effective_budget(s)
+	if budget.epoch != 0 && (at == 0 || budget.at < at) do at = budget.at
 	return at
 }
 
@@ -164,7 +167,8 @@ monotonic_deadline :: proc(s: ^Executor, wall: time.Time, sample: Clock_Sample) 
 budget_error :: proc(s: ^Executor) -> net.Connection_Error {
 	if !owns_executor(s) do return {kind = .Invalid_Connection}
 	if async.cancelled(s._task) do return {kind = .Cancelled}
-	if s._budget.epoch != 0 && async.deadline_after(s._runtime, 0).at >= s._budget.at {
+	budget := effective_budget(s)
+	if budget.epoch != 0 && async.deadline_after(s._runtime, 0).at >= budget.at {
 		return {kind = .Timeout}
 	}
 	return {}

@@ -86,6 +86,40 @@ OS entropy follow core's synchronous/non-preemptible contract; a worker cannot
 interrupt a signature or boot-time entropy call mid-operation. Configuration,
 credential/root file IO and admission belong outside worker callbacks.
 
+### Request leases on a persistent owner
+
+`set_request_budget(&executor, deadline)` installs the original absolute request
+Deadline for future operations. It retains the immutable nonzero budget passed
+to `init_executor` as a lifetime ceiling: `wall_budget`, accepted-operation caps
+and `budget_error` use the earlier nonzero lifetime/request cutoff. A zero request
+budget removes only the request cap. Existing callers that never set it retain
+their prior behavior. Persistent sessions may initialize with no lifetime cap,
+then install each request's already-running total budget before its TLS/HTTP work.
+The initialization wall/monotonic mapping remains unchanged; forward wall jumps
+can still cause earlier TLS expiry, never extension of the monotonic cap.
+
+Only the same current pinned Task may replace the request cap, outside `drive`,
+with no queued jobs or accepted raw read/write/close operations. A completed
+operation whose callback has not run is still busy. The setter is allowed before
+the first transport bind, but rejects closing, closed or detached transports.
+An expired old request cap may be replaced after complete drain; an expired
+lifetime cap or canceled session cannot be recovered. It never changes an
+accepted operation's captured deadline, task cancellation or initialization cap.
+It allocates nothing, invokes no callback and performs no I/O.
+
+Rejection leaves all state unchanged: invalid owner/deadline is `Invalid_Config`,
+foreign task/thread is `Wrong_Task`, canceled task is `Cancelled`, active drive,
+queued work or pending operation is `Task_Busy`, retired/closing transport is
+`Closed`, and an expired new deadline or lifetime cap is `Timeout`. A deadline
+from another runtime or a nonzero epoch with nonpositive time is invalid.
+
+This is adapter quiescence only. The caller must separately prove that its TLS
+and HTTP owners have no accepted operation, deferred completion or previous
+request work before changing leases. In particular, clearing a request cap is
+not cancellation or protocol reset. The pool must retain its owner until all
+accepted callbacks and retained body owners finish. This API supplies no pool,
+HTTP request driver or cross-task ownership transfer.
+
 Stats expose transport callbacks by direction, schedules, local Yield decisions,
 resumes and actual Pending writes. The fixture's Task resumes minus one measures
 actual scheduler requeues/wakes; local transport Yield counts alone are not total
