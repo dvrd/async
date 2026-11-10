@@ -1,6 +1,5 @@
 package connection
 
-import async ".."
 import "core:testing"
 
 @(test)
