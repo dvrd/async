@@ -309,3 +309,9 @@ interfaces for existing client/server TLS. Keep its Executor and Task alive thro
 retirement; its independent Transport may be freed by raw close completion.
 Configure credentials/trust/entropy outside callbacks and retain one original
 runtime budget across phases. This does not supply Surf/Saba integration.
+
+`sleep_until_earlier` composes current-task watchdogs without extending an
+already armed earlier timer. The original `sleep_until` still replaces a timer.
+I/O interests are unaffected, and the runtime clears prior timers before each
+resume. Callback transports use the composing form so protocol and operation
+deadlines can safely share one task.

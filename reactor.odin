@@ -203,8 +203,12 @@ reactor_wait_locked :: proc(
 	return {kind = .Pending}
 }
 
-reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64) -> Error {
-	sync.lock(&r.mu)
+reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earlier := false) -> Error {
+ sync.lock(&r.mu)
+ if preserve_earlier && task.timer_active && task.timer_deadline <= deadline_ns {
+  sync.unlock(&r.mu)
+  return {kind = .Pending}
+ }
 	remove_timer_locked(r, task)
 	task.timer_deadline = deadline_ns
 	task.timer_next = r.timers

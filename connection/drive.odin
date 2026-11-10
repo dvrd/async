@@ -88,7 +88,7 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 		return .Yield
 	}
 	if deadline > 0 {
-		error = async.sleep_until(
+		error = async.sleep_until_earlier(
 			s._executor._runtime,
 			{epoch = s._executor._anchor.epoch, at = deadline},
 		)

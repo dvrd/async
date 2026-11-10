@@ -307,6 +307,20 @@ sleep_until :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 	return reactor_sleep(&r.reactor, task, deadline.at)
 }
 
+
+// Compose watchdogs on the current task without extending an earlier timer.
+// Like sleep_until, reuse absolute deadlines and return Waiting on Pending.
+// The runtime clears timers before each resume; this does not alter I/O waits.
+sleep_until_earlier :: proc(r: ^Runtime, deadline: Deadline) -> Error {
+ task := _current_task
+ if r == nil || task == nil || task.owner != &r.scheduler do return {kind = .Wrong_Task}
+ if cancelled(task) do return {kind = .Cancelled}
+ if deadline.epoch != r.epoch do return {kind = .Invalid_Config}
+ if deadline.at <= reactor_now(&r.reactor) do return {}
+ if !r.reactor.enabled do return {kind = .Unsupported}
+ return reactor_sleep(&r.reactor, task, deadline.at, true)
+}
+
 destroy :: proc(r: ^Runtime) -> Error {
 	if _worker_runtime == r do return {kind = .Would_Deadlock}
 	s := &r.scheduler
