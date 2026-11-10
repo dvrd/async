@@ -23,6 +23,8 @@ Executor :: struct {
 	callbacks, scheduled, queue_hops, resumes:        u64,
 	read_callbacks, write_callbacks, close_callbacks: u64,
 	write_waits:                                      u64,
+	// Successful native writes that accepted fewer than the remaining bytes.
+	partial_writes:                                   u64,
 }
 
 Transport :: struct {

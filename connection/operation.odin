@@ -107,6 +107,9 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 	if n < 0 || n > len(channel.buffer) - channel.count {
 		finish_pending(channel, {kind = .Invalid_Count}); return
 	}
+	if write && error.kind == .None && n > 0 && n < len(channel.buffer)-channel.count {
+		s._executor.partial_writes += 1
+	}
 	channel.count += n
 	if error.kind == .Pending {
 		if write do s._executor.write_waits += 1; return

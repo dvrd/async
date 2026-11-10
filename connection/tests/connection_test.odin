@@ -224,6 +224,7 @@ check_probe :: proc(t: ^testing.T, s: ^Probe) {
 		testing.expect_value(t, s.write_result.err.kind, .None)
 		testing.expect_value(t, s.write_result.count, 32 << 20)
 		testing.expect(t, s.loop.write_waits > 0)
+		testing.expect(t, s.loop.partial_writes > 0)
 	case 4:
 		testing.expect_value(t, s.read_result.err.kind, .Closed)
 		testing.expect_value(t, s.write_result.err.kind, .Closed)

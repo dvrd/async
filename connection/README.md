@@ -146,3 +146,8 @@ adapter under one original runtime Deadline. See [the resolver recipe](../RESOLV
 for handoff rejection, cancellation ownership, non-preemptible work and required
 post-handshake budget checks. It uses owned DNS and independent TLS peers, including
 a deliberately incorrect test control that demonstrates detection of TLS rebasing.
+
+`Executor.partial_writes` counts successful native writes with positive progress
+smaller than the remaining submitted buffer. It is distinct from `write_waits`,
+which counts readiness suspension. Read counters only on the owning task or
+after it is quiescent; they do not add synchronization or change delivery policy.
