@@ -44,13 +44,13 @@ dns_setup :: proc(s: ^DNS_State, r: ^async.Runtime) {
 dns_work :: proc(s: ^DNS_State) -> async.DNS_Workspace {
 	return {s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
 }
-dns_config :: proc(s: ^DNS_State, servers: []net.Endpoint) -> async.DNS_Config {
+dns_config :: proc(s: ^DNS_State, servers: []net.Endpoint, attempt_timeout: time.Duration = time.Second) -> async.DNS_Config {
 	return {
 		nameservers = servers,
 		ids = s.ids[:],
 		max_queries = 8,
 		rounds = 1,
-		attempt_timeout = 20 * time.Millisecond,
+		attempt_timeout = attempt_timeout,
 		max_messages = 16,
 	}
 }
@@ -59,9 +59,19 @@ dns_wait :: proc(s: ^DNS_State) {
 	for intrinsics.atomic_load(&s.done) ==
 	    0 {assert(time.tick_since(start) < 2 * time.Second); thread.yield()}
 }
-dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) {
+DNS_Answer_Error :: struct {
+	kind: enum {None, Receive, Short_Packet, Send},
+	receive: net.UDP_Recv_Error,
+	send: net.UDP_Send_Error,
+	count: int,
+}
+
+// Return fixture failures instead of trapping while Runtime workers still own
+// the test's stack. The caller joins them before reporting an expectation.
+dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 	packet: [1024]u8; n, from, error := net.recv_udp(peer, packet[:])
-	assert(error == nil && n >= 17)
+	if error != nil do return {kind = .Receive, receive = error, count = n}
+	if n < 17 do return {kind = .Short_Packet, count = n}
 	packet[2] = 0x81; packet[3] = 0x80; packet[6] = 0; packet[7] = 1
 	if mode == 1 {
 		packet[2] = 0x83
@@ -80,18 +90,38 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) {
 	packet[at + 12] = 127; packet[at + 13] = 0; packet[at + 14] = 0; packet[at + 15] = 42
 	if mode == 5 {
 		spoof, _ := udp_peer(); _, se := net.send_udp(spoof, packet[:at + 16], from)
-		assert(se == nil); net.close(spoof)
+		net.close(spoof)
+		if se != nil do return {kind = .Send, send = se}
 	}
 	size := at + 16
 	if mode == 4 {
 		size = 700
 	}
-	_, se := net.send_udp(peer, packet[:size], from); assert(se == nil)
+	_, se := net.send_udp(peer, packet[:size], from)
+	if se != nil do return {kind = .Send, send = se}
 	if mode == 2 || mode == 3 {
 		packet[0] = 1; packet[1] = 0 // restore little test ID below
 		packet[0] = 0; packet[1] = 1; packet[13] = 't'
-		_, se = net.send_udp(peer, packet[:at + 16], from); assert(se == nil)
+		_, se = net.send_udp(peer, packet[:at + 16], from)
+		if se != nil do return {kind = .Send, send = se}
 	}
+	return {}
+}
+
+dns_answer_or_cleanup :: proc(t: ^testing.T, runtime: ^async.Runtime,
+	peer: net.UDP_Socket, mode: int = 0) -> bool {
+	return dns_peer_result(t, runtime, dns_answer(peer, mode))
+}
+
+dns_peer_result :: proc(t: ^testing.T, runtime: ^async.Runtime, error: DNS_Answer_Error) -> bool {
+	if error.kind == .None do return true
+	// Fatal assertions bypass Odin defers. Join first so the next test cannot
+	// reuse stack storage still referenced by a scheduler or reactor worker.
+	cleanup := async.destroy(runtime)
+	testing.expect_value(t, cleanup.kind, .None)
+	testing.expectf(t, false, "DNS peer failure: kind=%v receive=%v send=%v count=%d",
+		error.kind, error.receive, error.send, error.count)
+	return false
 }
 
 @(test)
@@ -151,8 +181,12 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 	for mode in 0 ..< 6 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}).kind == .None)
-		peer, ep := udp_peer()
+		defer if r.epoch != 0 do async.destroy(&r)
+		peer, ep := udp_peer(); defer net.close(peer)
+		assert(net.set_option(peer, .Receive_Timeout, 5*time.Second) == nil)
 		s: DNS_State; dns_setup(&s, &r)
+		// Success-path timing includes sanitizer worker startup, not just wire I/O.
+		config := dns_config(&s, []net.Endpoint{ep})
 		e := async.begin_dns(
 			&r,
 			&s.task,
@@ -160,20 +194,21 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 			"test.invalid",
 			443,
 			.A_Only,
-			dns_config(&s, []net.Endpoint{ep}),
+			config,
 			dns_work(&s),
-			async.deadline_after(&r, time.Second),
+			async.deadline_after(&r, 5*time.Second),
 		)
 		assert(e.status == .Success); assert(len(async.dns_results(&s.query)) == 0)
 		async.wake(&r, &s.task); async.start(&r)
-		dns_answer(peer, mode); dns_wait(&s); async.wait_idle(&r)
+		if !dns_answer_or_cleanup(t, &r, peer, mode) do return
+		dns_wait(&s); async.wait_idle(&r)
 		if mode == 1 || mode == 4 {
 			testing.expect_value(t, s.status, .Truncated); testing.expect_value(t, s.count, 0)
 		} else {
 			testing.expect_value(t, s.status, .Success); testing.expect_value(t, s.count, 1)
 		}
 		testing.expect_value(t, async.close_dns(&s.query).status, s.status)
-		net.close(peer); async.destroy(&r)
+		async.destroy(&r)
 	}
 }
 
@@ -186,7 +221,7 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 		peer, ep := udp_peer()
 		s, other: DNS_State; dns_setup(&s, &r); dns_setup(&other, &r)
 		deadline := async.deadline_after(&r, 40 * time.Millisecond)
-		config := dns_config(&s, []net.Endpoint{ep})
+		config := dns_config(&s, []net.Endpoint{ep}, 20*time.Millisecond)
 		assert(
 			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), deadline).status ==
 			.Success,
@@ -200,7 +235,7 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 			"test.invalid",
 			443,
 			.A_Only,
-			dns_config(&other, []net.Endpoint{ep}),
+			dns_config(&other, []net.Endpoint{ep}, 20*time.Millisecond),
 			dns_work(&other),
 			deadline,
 		)
@@ -226,7 +261,7 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 			"test.invalid",
 			443,
 			.A_Only,
-			dns_config(&other, []net.Endpoint{ep}),
+			dns_config(&other, []net.Endpoint{ep}, 20*time.Millisecond),
 			dns_work(&other),
 			async.deadline_after(&r, time.Second),
 		)
@@ -239,18 +274,24 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
-	defer async.destroy(&r)
+	defer if r.epoch != 0 do async.destroy(&r)
 	a, ap := udp_peer(); defer net.close(a); b, bp := udp_peer(); defer net.close(b)
+	assert(net.set_option(a, .Receive_Timeout, 5*time.Second) == nil)
+	assert(net.set_option(b, .Receive_Timeout, 5*time.Second) == nil)
 	x, y: DNS_State; dns_setup(&x, &r); dns_setup(&y, &r)
 	for s, i in ([2]^DNS_State{&x, &y}) {
 		ep := ap if i == 0 else bp
+		config := dns_config(s, []net.Endpoint{ep})
 		assert(
-			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, dns_config(s, []net.Endpoint{ep}), dns_work(s), async.deadline_after(&r, time.Second)).status ==
+			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(s), async.deadline_after(&r, 5*time.Second)).status ==
 			.Success,
 		)
 		async.wake(&r, &s.task)
 	}
-	async.start(&r); dns_answer(b); dns_answer(a); dns_wait(&x); dns_wait(&y); async.wait_idle(&r)
+	async.start(&r)
+	if !dns_answer_or_cleanup(t, &r, b) do return
+	if !dns_answer_or_cleanup(t, &r, a) do return
+	dns_wait(&x); dns_wait(&y); async.wait_idle(&r)
 	testing.expect_value(t, x.status, .Success); testing.expect_value(t, y.status, .Success)
 	x.results[0].port = 123
 	testing.expect_value(t, y.results[0].port, 443)
@@ -260,16 +301,19 @@ dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer async.destroy(&r)
+	defer if r.epoch != 0 do async.destroy(&r)
 	peer, ep := udp_peer(); defer net.close(peer)
+	assert(net.set_option(peer, .Receive_Timeout, 5*time.Second) == nil)
 	s: DNS_State; dns_setup(&s, &r)
 	config := dns_config(&s, []net.Endpoint{ep}); config.attempt_timeout = time.Second
 	assert(
-		async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .Both_A_First, config, dns_work(&s), async.deadline_after(&r, time.Second)).status ==
+		async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .Both_A_First, config, dns_work(&s), async.deadline_after(&r, 5*time.Second)).status ==
 		.Success,
 	)
 	async.wake(&r, &s.task); async.start(&r)
-	dns_answer(peer); dns_answer(peer, 1); dns_wait(&s); async.wait_idle(&r)
+	if !dns_answer_or_cleanup(t, &r, peer) do return
+	if !dns_answer_or_cleanup(t, &r, peer, 1) do return
+	dns_wait(&s); async.wait_idle(&r)
 	testing.expect_value(t, s.status, .Truncated)
 	testing.expect_value(t, len(async.dns_results(&s.query)), 0)
 }
@@ -323,7 +367,9 @@ dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^tes
 	for mode in 0 ..< 2 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-		peer, ep := udp_peer()
+		defer if r.epoch != 0 do async.destroy(&r)
+		peer, ep := udp_peer(); defer net.close(peer)
+		assert(net.set_option(peer, .Receive_Timeout, 5*time.Second) == nil)
 		s: DNS_State; dns_setup(&s, &r)
 		config := dns_config(&s, []net.Endpoint{ep})
 		family := async.DNS_Family.A_Only
@@ -333,15 +379,15 @@ dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^tes
 			config.max_messages = 1
 		}
 		assert(
-			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, family, config, dns_work(&s), async.deadline_after(&r, time.Second)).status ==
+			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, family, config, dns_work(&s), async.deadline_after(&r, 5*time.Second)).status ==
 			.Success,
 		)
 		async.wake(&r, &s.task); async.start(&r)
-		dns_answer(peer, 0 if mode == 0 else 2)
+		if !dns_answer_or_cleanup(t, &r, peer, 0 if mode == 0 else 2) do return
 		dns_wait(&s); async.wait_idle(&r)
 		testing.expect_value(t, s.status, .Limit)
 		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
-		net.close(peer); async.destroy(&r)
+		async.destroy(&r)
 	}
 }
 
@@ -351,14 +397,18 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 	for mode in 0 ..< 3 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+		defer if r.epoch != 0 do async.destroy(&r)
 		reserved, reserve_error := net.create_socket(.IP4, .TCP); assert(reserve_error == nil)
 		assert(net.bind(reserved, {net.IP4_Loopback, 0}) == nil)
 		reserved_closed := false
+		defer if !reserved_closed do net.close(reserved)
 		reserved_endpoint, bound_error := net.bound_endpoint(reserved); assert(bound_error == nil)
 		listener, listen_error := net.listen_tcp({net.IP6_Loopback, reserved_endpoint.port})
 		assert(listen_error == nil)
+		defer net.close(listener)
 		endpoint := net.Endpoint{net.IP6_Loopback, reserved_endpoint.port}
-		peer, ep := udp_peer()
+		peer, ep := udp_peer(); defer net.close(peer)
+		if mode == 0 {assert(net.set_option(peer, .Receive_Timeout, 5*time.Second) == nil)}
 		State :: struct {
 			dns:   DNS_State,
 			dial:  async.DNS_Connect,
@@ -381,7 +431,8 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		s.dns.task.on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)}
 		config := dns_config(&s.dns, []net.Endpoint{ep}); config.attempt_timeout = time.Second
 		host := "test.invalid" if mode == 0 || mode == 2 else "127.0.0.1"
-		deadline := async.deadline_after(&r, time.Second if mode != 1 else time.Millisecond)
+		duration := 5*time.Second if mode == 0 else time.Millisecond if mode == 1 else time.Second
+		deadline := async.deadline_after(&r, duration)
 		family := async.DNS_Family.Both_A_First if mode == 0 else .A_Only
 		assert(
 			async.begin_dns(&r, &s.dns.task, &s.dns.query, host, endpoint.port, family, config, dns_work(&s.dns), deadline).status ==
@@ -395,7 +446,10 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		if mode == 0 {
 			for family_index in 0 ..< 2 {
 				packet: [512]u8
-				n, from, error := net.recv_udp(peer, packet[:]); assert(error == nil)
+				n, from, error := net.recv_udp(peer, packet[:])
+				if error != nil || n < 17 {
+					if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) do return
+				}
 				if family_index == 1 {
 					net.close(reserved); reserved_closed = true
 				}
@@ -411,7 +465,9 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 					packet[at + 27] = 1
 				}
 				_, send_error := net.send_udp(peer, packet[:at + 12 + size], from)
-				assert(send_error == nil)
+				if send_error != nil {
+					if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) do return
+				}
 			}
 		}
 		if mode == 2 {
@@ -429,9 +485,7 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 			accepted, _, error := net.accept_tcp(listener); assert(error == nil)
 			net.close(accepted)
 		}
-		net.close(peer); net.close(listener); if !reserved_closed {
-			net.close(reserved)
-		}; async.destroy(&r)
+		async.destroy(&r)
 	}
 }
 
@@ -439,27 +493,34 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer async.destroy(&r)
+	defer if r.epoch != 0 do async.destroy(&r)
 	peer, ep := udp_peer(); defer net.close(peer)
+	assert(net.set_option(peer, .Receive_Timeout, 5*time.Second) == nil)
 	s: DNS_State; dns_setup(&s, &r)
 	servers := [1]net.Endpoint{ep}
 	config := dns_config(&s, servers[:]); config.attempt_timeout = time.Second
 	assert(
-		async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), async.deadline_after(&r, time.Second)).status ==
+		async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), async.deadline_after(&r, 5*time.Second)).status ==
 		.Success,
 	)
 	servers[0] = {}
 	async.wake(&r, &s.task); async.start(&r)
 	packet: [512]u8
-	n, from, error := net.recv_udp(peer, packet[:]); assert(error == nil)
+	n, from, error := net.recv_udp(peer, packet[:])
+	if error != nil || n < 17 {
+		if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) do return
+	}
 	packet[2] = 0x81; packet[3] = 0x80; packet[6] = 0; packet[7] = 1
 	packet[n] = 0xc0; packet[n + 1] = 12; packet[n + 2] = 0; packet[n + 3] = 5; packet[n + 4] = 0
 	packet[n + 5] = 1
 	for i in n + 6 ..< n + 11 {packet[i] = 0}
 	packet[n + 11] = 7; packet[n + 12] = 5
 	alias := "alias"; copy(packet[n + 13:n + 18], transmute([]u8)alias); packet[n + 18] = 0
-	_, send_error := net.send_udp(peer, packet[:n + 19], from); assert(send_error == nil)
-	dns_answer(peer)
+	_, send_error := net.send_udp(peer, packet[:n + 19], from)
+	if send_error != nil {
+		if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) do return
+	}
+	if !dns_answer_or_cleanup(t, &r, peer) do return
 	dns_wait(&s); async.wait_idle(&r)
 	testing.expect_value(t, s.status, .Success)
 	testing.expect_value(t, s.query._sent, 2)
