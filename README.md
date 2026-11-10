@@ -30,9 +30,15 @@ import async "deps/async"
 In this Odin checkout the equivalent import is `import async "shared:async"`.
 Only standard Odin collections are required. No compiler patch, code generator,
 fiber library, HTTP library, TLS implementation, or benchmark files are needed.
-The adjacent LICENSE is the repository's BSD license.
+Retain the adjacent [LICENSE](LICENSE) exactly as supplied. It currently matches
+the parent Odin LICENSE, including its origin/alteration/notice restrictions;
+this vendoring guidance introduces no new license or replacement notice.
 
-Version: `0.1.0-dev`. Tested with Odin `dev-2026-10:805dd0721`.
+Original extraction version: `0.1.0-dev`; its historical test compiler was Odin
+`dev-2026-10:805dd0721`. That is not the current executable certification pair.
+Use the parent [distribution guide](../../docs/WEBTOOLS_DISTRIBUTION.md) and
+[toolchain evidence](../../ci/WEBTOOLS_TOOLCHAIN.md) for current compiler/Core
+pairing, platform scope, supported consumer roots and upgrade provenance.
 
 ## Execution model
 
