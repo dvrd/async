@@ -1,0 +1,19 @@
+{
+  "sdk": "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945",
+  "manifest_sha256": "bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945",
+  "records": 1100,
+  "compiler_sha256": "dac83d6eb5faaf9f62cef37297f34a0e21dbe3976a8b8a52c81f3db3d90f0b9c",
+  "command": [
+    "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+    "test",
+    ".",
+    "-warnings-as-errors",
+    "-vet",
+    "-thread-count:1",
+    "-define:ODIN_TEST_NAMES=slow_callback_returns_to_poll_before_second_dispatch",
+    "-out:/tmp/webtools-async-poll-budget-20261115/red"
+  ],
+  "red_returncode": 1,
+  "baseline_scheduler_sha256": "c176b60edb0eced37f821d5dc87ee76ed1dc302264bb1984790dfbf28d2e4367",
+  "red_test_sha256": "ab659b568d54e2e479a29be57ba53c3a46c46b2943cb1eb3484bc07567e25834"
+}

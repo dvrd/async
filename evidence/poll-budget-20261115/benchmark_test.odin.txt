@@ -1,0 +1,56 @@
+package async
+
+import "core:fmt"
+import "core:sync"
+import "core:testing"
+import "core:time"
+
+PROFILE_DRIVER :: #config(POLL_PROFILE_DRIVER, true)
+PROFILE_CALLS :: 200000
+Profile_Probe :: struct {
+	r: Runtime,
+	task: Task,
+	stopped: sync.Sema,
+	calls, polls, done: int,
+}
+
+profile_resume :: proc(data: rawptr) -> Resume_Result {
+	p := cast(^Profile_Probe)data
+	p.calls += 1
+	if p.calls < PROFILE_CALLS do return .Yield
+	shutdown(&p.r)
+	sync.post(&p.stopped)
+	return .Done
+}
+profile_done :: proc(data: rawptr) { (cast(^Profile_Probe)data).done += 1 }
+profile_interrupt :: proc(_: rawptr) {}
+profile_poll :: proc(data: rawptr, block: bool) {
+	p := cast(^Profile_Probe)data
+	_scheduler_driver_awake(&p.r.scheduler)
+	p.polls += 1
+}
+
+@(test)
+poll_profile :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 15 * time.Second)
+	p: Profile_Probe
+	assert(init(&p.r, {workers=1, task_capacity=1, io_capacity=0}).kind == .None)
+	defer destroy(&p.r)
+	if PROFILE_DRIVER {
+		assert(_scheduler_set_driver(&p.r.scheduler, {
+			data=&p, poll=profile_poll, interrupt=profile_interrupt,
+		}) == .None)
+	}
+	p.task = {data=&p, resume=profile_resume, on_done=profile_done}
+	started := time.tick_now()
+	assert(spawn(&p.r, &p.task).kind == .None)
+	assert(start(&p.r).kind == .None)
+	assert(sync.sema_wait_with_timeout(&p.stopped, 10 * time.Second))
+	assert(join(&p.r).kind == .None)
+	elapsed := i64(time.tick_since(started))
+	testing.expect_value(t, p.calls, PROFILE_CALLS)
+	testing.expect_value(t, p.done, 1)
+	testing.expect_value(t, p.task.state, Task_State.Done)
+	fmt.printf("POLL_PROFILE driver=%t calls=%d polls=%d elapsed_ns=%d done=%d\n",
+		PROFILE_DRIVER, p.calls, p.polls, elapsed, p.done)
+}

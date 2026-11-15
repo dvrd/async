@@ -1,0 +1,8 @@
+[INFO ] --- [2026-11-15 13:43:02] Starting test runner with 1 thread.
+[INFO ] --- [2026-11-15 13:43:02] The random seed sent to every test is: 16618375166129. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-11-15 13:43:02] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-11-15 13:43:02] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+deadline overlap read=Async_Result{count = 0, err = Connection_Error{kind = "Timeout", read_cause = "None", write_cause = "None", deadline_cause = "None"}} write=Async_Result{count = 33554432, err = Connection_Error{kind = "None", read_cause = "None", write_cause = "None", deadline_cause = "None"}} pending=7886 read-before-write=true read-peer=-44.994291ms write-peer=480.564709ms
+TRANSPORT_PROBE profiles=3 owner_empty_data=true accepted_read_nonconsuming=true whole_adapter_unchanged=true closed_quiescent=true
+
+Finished 5 tests in 873.779ms. All tests were successful.

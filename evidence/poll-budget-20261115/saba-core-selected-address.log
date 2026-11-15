@@ -1,0 +1,7 @@
+[INFO ] --- [2026-11-15 13:43:17] Starting test runner with 1 thread.
+[INFO ] --- [2026-11-15 13:43:17] The random seed sent to every test is: 16618725547970. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-11-15 13:43:17] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-11-15 13:43:17] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+HTTPS80 backing allocation failure cells=6
+
+Finished 17 tests in 1.842972s. All tests were successful.

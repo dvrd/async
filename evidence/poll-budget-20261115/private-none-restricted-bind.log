@@ -1,0 +1,13 @@
+TASK_GROUP atomic_registration_rejections=9 noalloc=true
+[INFO ] --- [2026-11-15 13:06:57] Starting test runner with 10 threads. Set with -define:ODIN_TEST_THREADS=n.
+[INFO ] --- [2026-11-15 13:06:57] The random seed sent to every test is: 16566396552170. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-11-15 13:06:57] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-11-15 13:06:57] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+[FATAL] --- [2026-11-15 13:06:57] [connect_state_test.odin:10:connect_earlier_finish_budget_survives_readiness_and_later_retry()] runtime assertion: cause == nil
+[FATAL] --- [2026-11-15 13:06:57] [connect_state_test.odin:53:connect_zero_cutoff_retires_timed_waiter_once()] runtime assertion: cause == nil
+[FATAL] --- [2026-11-15 13:06:57] [task_group_test.odin:164:group_pair()] runtime assertion: cause == nil
+[FATAL] --- [2026-11-15 13:06:57] [stream_probe_test.odin:25:probe_pair()] runtime assertion: cause == nil
+[FATAL] --- [2026-11-15 13:06:57] [stream_probe_test.odin:25:probe_pair()] runtime assertion: cause == nil
+[FATAL] --- [2026-11-15 13:06:57] [stream_probe_test.odin:25:probe_pair()] runtime assertion: cause == nil
+[FATAL] --- [2026-11-15 13:06:57] [stream_probe_test.odin:25:probe_pair()] runtime assertion: cause == nil
+[FATAL] --- [2026-11-15 13:06:57] [udp_fragmentation_test.odin:13:udp_fragmentation_borrow_checks_kind_generation_and_closure()] runtime assertion: error.kind == .None

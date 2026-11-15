@@ -1,0 +1,123 @@
+[
+  {
+    "label": "private",
+    "mode": "none",
+    "command": [
+      "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+      "test",
+      "/Users/kakurega/dev/oss/Odin/shared/.webtools-worktrees/async-poll-budget",
+      "-warnings-as-errors",
+      "-vet",
+      "-thread-count:1",
+      "-define:ODIN_TEST_THREADS=1",
+      "-collection:shared=/tmp/webtools-async-poll-budget-20261115/shared",
+      "-out:/tmp/webtools-async-poll-budget-20261115/private-none"
+    ],
+    "returncode": 0,
+    "timed_out": false,
+    "seconds": 1.3407892499817535,
+    "owned_group_members_before_reap": [],
+    "leaked_descendants": false,
+    "owned_group_retired_before_leader_reap": true,
+    "log": "private-none.log",
+    "log_sha256": "89b55483ab5f62bfe0f4c0fcefacc33f0d4cae99916cf3cb50f97d3c2140e4c7",
+    "raw_log_sha256": "1ead0234041da74e6a0d498ee3e97e1200a2fdd89733e475a4c0d5a5ec65e311"
+  },
+  {
+    "label": "public",
+    "mode": "none",
+    "command": [
+      "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+      "test",
+      "/Users/kakurega/dev/oss/Odin/shared/.webtools-worktrees/async-poll-budget/tests",
+      "-warnings-as-errors",
+      "-vet",
+      "-thread-count:1",
+      "-define:ODIN_TEST_THREADS=1",
+      "-collection:shared=/tmp/webtools-async-poll-budget-20261115/shared",
+      "-out:/tmp/webtools-async-poll-budget-20261115/public-none"
+    ],
+    "returncode": 0,
+    "timed_out": false,
+    "seconds": 1.3316788330557756,
+    "owned_group_members_before_reap": [],
+    "leaked_descendants": false,
+    "owned_group_retired_before_leader_reap": true,
+    "log": "public-none.log",
+    "log_sha256": "dddb065ef1812df41eb681d6cbe244b4a87c68c5e05a7bdfea9249da6c1c83de",
+    "raw_log_sha256": "1e692b08a70c2e290cb5efcbc07b51d945eb644caa7b98bbd9b9848d9a24c1e4"
+  },
+  {
+    "label": "bridge-private",
+    "mode": "none",
+    "command": [
+      "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+      "test",
+      "/Users/kakurega/dev/oss/Odin/shared/.webtools-worktrees/async-poll-budget/connection",
+      "-warnings-as-errors",
+      "-vet",
+      "-thread-count:1",
+      "-define:ODIN_TEST_THREADS=1",
+      "-collection:shared=/tmp/webtools-async-poll-budget-20261115/shared",
+      "-out:/tmp/webtools-async-poll-budget-20261115/bridge-private-none"
+    ],
+    "returncode": 0,
+    "timed_out": false,
+    "seconds": 0.8025320000015199,
+    "owned_group_members_before_reap": [],
+    "leaked_descendants": false,
+    "owned_group_retired_before_leader_reap": true,
+    "log": "bridge-private-none.log",
+    "log_sha256": "1f440b5845bda7fc43360e2bf045131673c0d3ce5d213ebb691647cddc8f8b81",
+    "raw_log_sha256": "e948b993a2ae83ebf97d317be33dbfbc9c10b99e8bc3db0450f37c0defda6b46"
+  },
+  {
+    "label": "bridge-public",
+    "mode": "none",
+    "command": [
+      "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+      "test",
+      "/Users/kakurega/dev/oss/Odin/shared/.webtools-worktrees/async-poll-budget/connection/tests",
+      "-warnings-as-errors",
+      "-vet",
+      "-thread-count:1",
+      "-define:ODIN_TEST_THREADS=1",
+      "-collection:shared=/tmp/webtools-async-poll-budget-20261115/shared",
+      "-out:/tmp/webtools-async-poll-budget-20261115/bridge-public-none"
+    ],
+    "returncode": 0,
+    "timed_out": false,
+    "seconds": 1.8029001249815337,
+    "owned_group_members_before_reap": [],
+    "leaked_descendants": false,
+    "owned_group_retired_before_leader_reap": true,
+    "log": "bridge-public-none.log",
+    "log_sha256": "8f0862fcdf8518d985c1f0aa25b2dbbb836f13767d4f7d0648d64b036a9df07c",
+    "raw_log_sha256": "b4b6f04ea2c0f562e637ffb96cf0bce2f7ecfbe7d1756faab7f086224d793a9f"
+  },
+  {
+    "label": "saba-facade",
+    "mode": "none",
+    "command": [
+      "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+      "test",
+      "/Users/kakurega/dev/oss/Odin/shared/saba",
+      "-warnings-as-errors",
+      "-vet",
+      "-thread-count:1",
+      "-define:ODIN_TEST_THREADS=1",
+      "-collection:shared=/tmp/webtools-async-poll-budget-20261115/shared",
+      "-out:/tmp/webtools-async-poll-budget-20261115/saba-facade-none"
+    ],
+    "returncode": 1,
+    "timed_out": false,
+    "seconds": 0.46364337496925145,
+    "owned_group_members_before_reap": [],
+    "leaked_descendants": false,
+    "owned_group_retired_before_leader_reap": true,
+    "log": "saba-facade-duplicate-import-failure.log",
+    "log_sha256": "9e6e033fffcb76ea85bd43ec5b3bbc05652ce33dacc84c35994d64830dfe277b",
+    "original_log_name": "saba-facade-none.log",
+    "raw_log_sha256": "80242caa4455b777415c2614300784eec7ccbb8e9ef1eb2114e2186a1d5e70fc"
+  }
+]

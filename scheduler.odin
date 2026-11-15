@@ -6,8 +6,11 @@ import "base:runtime"
 import "core:mem"
 import "core:sync"
 import "core:thread"
+import "core:time"
 
 Scheduler_Error :: Error_Kind
+
+SCHEDULER_POLL_BUDGET :: time.Millisecond
 
 // Optional readiness driver. Only one worker polls at a time. poll may call
 // _scheduler_driver_awake followed by _scheduler_wake; interrupt must not acquire scheduler locks.
@@ -286,17 +289,24 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	sync.unlock(&s.mu)
 	if !started do return
 	dispatched := 0
+	poll_started: time.Tick
+	if s.driver.poll != nil do poll_started = time.tick_now()
 	for {
 		sync.lock(&s.mu)
-		if s.driver.poll != nil && !s.polling && dispatched >= 32 {
+		// Bound time between polls after callbacks return; this does not
+		// preempt a callback. CPU-only runtimes never sample this clock.
+		if s.driver.poll != nil && !s.polling && dispatched > 0 &&
+		   (dispatched >= 32 || time.tick_since(poll_started) >= SCHEDULER_POLL_BUDGET) {
 			poll_locked(s, false)
 			dispatched = 0
+			poll_started = time.tick_now()
 		}
 		task := take_ready_locked(s, worker)
 		for task == nil && !s.stopping {
 			if s.driver.poll != nil && !s.polling {
 				poll_locked(s, true)
 				dispatched = 0
+				poll_started = time.tick_now()
 			} else {
 				sync.cond_wait(&s.ready_changed, &s.mu)
 			}

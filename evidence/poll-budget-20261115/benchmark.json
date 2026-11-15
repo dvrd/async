@@ -1,0 +1,881 @@
+{
+  "base": "2f0c379084de9f3b7aa729fd3717b1329ecca4cd",
+  "callbacks": 200000,
+  "pairs": 3,
+  "build_warmups": 8,
+  "retained_runs": 24,
+  "compiler_sha256": "dac83d6eb5faaf9f62cef37297f34a0e21dbe3976a8b8a52c81f3db3d90f0b9c",
+  "sdk_manifest_sha256": "bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945",
+  "source_delta": [
+    "scheduler.odin"
+  ],
+  "source_copies_unchanged": true,
+  "environment_names": [
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "ODIN_ROOT",
+    "PATH",
+    "PYTHONDONTWRITEBYTECODE",
+    "TMPDIR"
+  ],
+  "builds": [
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/baseline/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=false",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/baseline-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.0623512910096906,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "none",
+      "driver": false,
+      "label": "baseline",
+      "binary_sha256": "31b64bc65c4be46a6b1436c024793291c984d4de9c8239650976027bcc99251e"
+    },
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/candidate/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=false",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/candidate-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.0597439999692142,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "none",
+      "driver": false,
+      "label": "candidate",
+      "binary_sha256": "f54937f7fcaf2ac0914472cfe9303da0320d4887c1afc0c32dc2fe098ae4a51b"
+    },
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/baseline/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=true",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/baseline-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.0617328750086017,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "none",
+      "driver": true,
+      "label": "baseline",
+      "binary_sha256": "8dfecc419fb0d3db539905764768fae81a28f2af50c64b09233085e3e8833fa1"
+    },
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/candidate/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=true",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/candidate-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.0551649580011144,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "none",
+      "driver": true,
+      "label": "candidate",
+      "binary_sha256": "d4297e83a5cbd6a10691424f644690719d1ffed8087a913d93716cb2b2df8df1"
+    },
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/baseline/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=false",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/baseline-address-cpu-bench",
+        "-sanitize:address"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.5572878340026364,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "address",
+      "driver": false,
+      "label": "baseline",
+      "binary_sha256": "339c84e5a9466933391cb513cbb469b8244f2d58a6253ba67abbe2e5388c362a"
+    },
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/candidate/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=false",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/candidate-address-cpu-bench",
+        "-sanitize:address"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.5543441669433378,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "address",
+      "driver": false,
+      "label": "candidate",
+      "binary_sha256": "0e41778f6b996f16f92d486009edeb7da0fb918a2775bdada87e9a0f7ea333a5"
+    },
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/baseline/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=true",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/baseline-address-driver-bench",
+        "-sanitize:address"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.5369182919966988,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "address",
+      "driver": true,
+      "label": "baseline",
+      "binary_sha256": "60f240335aa3c9f93fc53ae219c677af6860652de4c50f54d831e8c28e0e6e9c"
+    },
+    {
+      "command": [
+        "/Users/kakurega/.cache/bot-mesa/odin/dev-2026-11:c826157de/macos-arm64-bab055285cb7147ab0e56e7066454f730c44ae4681166b7adddc76596c385945/odin",
+        "test",
+        "/tmp/webtools-async-poll-budget-20261115/paired/candidate/shared/async",
+        "-warnings-as-errors",
+        "-vet",
+        "-thread-count:1",
+        "-define:ODIN_TEST_THREADS=1",
+        "-define:ODIN_TEST_NAMES=poll_profile",
+        "-define:POLL_PROFILE_DRIVER=true",
+        "-keep-executable",
+        "-out:/tmp/webtools-async-poll-budget-20261115/candidate-address-driver-bench",
+        "-sanitize:address"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 1.535310541978106,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "mode": "address",
+      "driver": true,
+      "label": "candidate",
+      "binary_sha256": "c0a9ecc6d78f0eb8fa3084592c1c7dd4cfa19b08dea93bd8708b4815fff2ff31"
+    }
+  ],
+  "samples": [
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.06898375001037493,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "none",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 40956333,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.0704066670150496,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "none",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 41340584,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.06897579197539017,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "none",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 41358083,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.06608883402077481,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "none",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 41606083,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.07766162499319762,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "none",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 40530209,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-none-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.07138979196315631,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "none",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 41075458,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.07096108299447224,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "none",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 40939959,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.07157987501705065,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "none",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 44513917,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.07884504203684628,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "none",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 45018583,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.070178083027713,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "none",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 41019666,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.06957287498516962,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "none",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 41093834,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-none-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.08158870798069984,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "none",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 45442958,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-address-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.15727974998299032,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "address",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 69263708,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-address-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.16172837500926107,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "address",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 71427667,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-address-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.1597310000215657,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "address",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 70830500,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-address-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.15861341694835573,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "address",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 69951167,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-address-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.16586258303141221,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "address",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 69371042,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-address-cpu-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.15878233400871977,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "address",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": false,
+      "calls": 200000,
+      "polls": 0,
+      "elapsed_ns": 70146708,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-address-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.16878649999853224,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "address",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 70391209,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-address-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.17037441697902977,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "address",
+      "pair": 0,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 80747083,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-address-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.1695285839959979,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "address",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 79818917,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-address-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.16240408399607986,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "address",
+      "pair": 1,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 70238583,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/baseline-address-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.16143400000873953,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "baseline",
+      "mode": "address",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 70538625,
+      "done": 1
+    },
+    {
+      "command": [
+        "/tmp/webtools-async-poll-budget-20261115/candidate-address-driver-bench"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "seconds": 0.170665415993426,
+      "owned_group_members_before_reap": [],
+      "leaked_descendants": false,
+      "owned_group_retired_before_leader_reap": true,
+      "label": "candidate",
+      "mode": "address",
+      "pair": 2,
+      "load_average": [
+        5.900390625,
+        8.55322265625,
+        7.77197265625
+      ],
+      "driver": true,
+      "calls": 200000,
+      "polls": 6250,
+      "elapsed_ns": 79446875,
+      "done": 1
+    }
+  ],
+  "summary": [
+    {
+      "mode": "none",
+      "driver": false,
+      "baseline_ns": [
+        40956333,
+        41606083,
+        40530209
+      ],
+      "candidate_ns": [
+        41340584,
+        41358083,
+        41075458
+      ],
+      "baseline_median_ns": 40956333,
+      "candidate_median_ns": 41340584,
+      "median_ratio": 1.0093819678631875
+    },
+    {
+      "mode": "none",
+      "driver": true,
+      "baseline_ns": [
+        40939959,
+        41019666,
+        41093834
+      ],
+      "candidate_ns": [
+        44513917,
+        45018583,
+        45442958
+      ],
+      "baseline_median_ns": 41019666,
+      "candidate_median_ns": 45018583,
+      "median_ratio": 1.0974878001200692
+    },
+    {
+      "mode": "address",
+      "driver": false,
+      "baseline_ns": [
+        69263708,
+        69951167,
+        69371042
+      ],
+      "candidate_ns": [
+        71427667,
+        70830500,
+        70146708
+      ],
+      "baseline_median_ns": 69371042,
+      "candidate_median_ns": 70830500,
+      "median_ratio": 1.0210384327224031
+    },
+    {
+      "mode": "address",
+      "driver": true,
+      "baseline_ns": [
+        70391209,
+        70238583,
+        70538625
+      ],
+      "candidate_ns": [
+        80747083,
+        79818917,
+        79446875
+      ],
+      "baseline_median_ns": 70391209,
+      "candidate_median_ns": 79818917,
+      "median_ratio": 1.133933031324977
+    }
+  ],
+  "limits": [
+    "Darwin arm64 default compile, synthetic dispatch-only; no HTTP/SLO/Linux claim",
+    "One build invocation per cell is a warmup only; retained timing uses fixed3pairs",
+    "Shadow agent released compile window; host load recorded, not exclusive-host qualification"
+  ]
+}
