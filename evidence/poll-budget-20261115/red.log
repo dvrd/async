@@ -1,8 +1,0 @@
-[INFO ] --- [2026-11-15 13:03:25] Starting test runner with 1 thread. Set with -define:ODIN_TEST_THREADS=n.
-[INFO ] --- [2026-11-15 13:03:25] The random seed sent to every test is: 16561330268871. Set with -define:ODIN_TEST_RANDOM_SEED=n.
-[INFO ] --- [2026-11-15 13:03:25] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
-[INFO ] --- [2026-11-15 13:03:25] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
-[ERROR] --- [2026-11-15 13:03:25] [poll_budget_test.odin:79:slow_callback_returns_to_poll_before_second_dispatch()] ready driver must be serviced after slow callback
-
-Finished 1 test in 2.09ms. The test failed.
- - async.slow_callback_returns_to_poll_before_second_dispatch 	ready driver must be serviced after slow callback

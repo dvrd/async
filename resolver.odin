@@ -336,3 +336,314 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 	if waiting && q._owner != _current_task && q._owner.state != .Done do wake_locked(&q._runtime.scheduler, q._owner)
 	return q._error
 }
+
+DNS_Name :: struct {
+	bytes: [255]u8,
+	count: int,
+}
+
+@(private)
+dns_u16 :: proc(p: []u8, i: int) -> int {return int(p[i]) << 8 | int(p[i + 1])}
+@(private)
+dns_put16 :: proc(p: []u8, i, v: int) {p[i] = u8(v >> 8); p[i + 1] = u8(v)}
+@(private)
+dns_lower :: proc(c: u8) -> u8 {return c + 32 if c >= 'A' && c <= 'Z' else c}
+@(private)
+dns_equal :: proc(a, b: ^DNS_Name) -> bool {
+	if a.count != b.count do return false
+	for i in 0 ..< a.count {if dns_lower(a.bytes[i]) != dns_lower(b.bytes[i]) do return false}
+	return true
+}
+@(private)
+dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
+	name := host
+	if len(name) > 0 && name[len(name) - 1] == '.' do name = name[:len(name) - 1]
+	if len(name) == 0 || len(name) > 253 do return false
+	label := 0
+	for c, i in transmute([]u8)name {
+		if c == '.' {
+			if label == 0 || label > 63 do return false; label = 0
+		} else {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') do return false
+			label += 1
+		}
+		out.bytes[i] = dns_lower(c)
+	}
+	if label == 0 || label > 63 do return false
+	out.count = len(name); return true
+}
+
+// A bounded, allocation-free decoder. Backward pointers plus a step cap reject
+// indirect compression cycles and keep attacker-controlled work finite.
+@(private)
+dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
+	if start < 0 || start >= len(p) do return 0, false
+	cur, used, n, expanded := start, 0, 0, 0
+	jumped := false
+	for _ in 0 ..< 256 {
+		if cur >= len(p) do return 0, false
+		v := int(p[cur])
+		if v == 0 {
+			if !jumped do used += 1; out.count = n; return used, expanded + 1 <= 255
+		}
+		if v & 0xc0 == 0xc0 {
+			if cur + 1 >= len(p) do return 0, false
+			target := (v & 63) << 8 | int(p[cur + 1]); if target >= cur do return 0, false
+			if !jumped do used += 2
+			cur = target; jumped = true; continue
+		}
+		if v > 63 || v > len(p) - cur - 1 do return 0, false
+		expanded += v + 1
+		if expanded >= 255 do return 0, false
+		if n > 0 {
+			out.bytes[n] = '.'; n += 1
+		}
+		if n + v > 253 do return 0, false
+		for c in p[cur + 1:cur + 1 + v] {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') do return 0, false
+		}
+		copy(out.bytes[n:n + v], p[cur + 1:cur + 1 + v]); n += v
+		if !jumped do used += v + 1
+		cur += v + 1
+	}
+	return 0, false
+}
+
+@(private)
+dns_encode :: proc(q: ^DNS_Query) {
+	p := q._work.tx; dns_put16(p, 0, int(q._ids[q._sent])); dns_put16(p, 2, 0x100)
+	for i in 4 ..< 12 {p[i] = 0}; p[5] = 1
+	n := &q._work.aliases[q._aliases - 1]; at, label := 12, 0
+	p[at] = 0; at += 1
+	for c in n.bytes[:n.count] {
+		if c == '.' {
+			p[at - label - 1] = u8(label); label = 0; p[at] = 0
+		} else {
+			label += 1; p[at] = c
+		}; at += 1
+	}
+	p[at - label - 1] = u8(label); p[at] = 0; at += 1
+	dns_put16(p, at, q._type); dns_put16(p, at + 2, 1); q._tx_count = at + 4
+	q._id = q._ids[q._sent]; q._sent += 1
+}
+
+@(private)
+DNS_RR :: struct {
+	owner:                  DNS_Name,
+	kind, class, data, end: int,
+}
+@(private)
+dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
+	r: DNS_RR
+	n, ok := dns_read_name(p, at, &r.owner)
+	if !ok || n > len(p) - at || len(p) - at - n < 10 do return {}, false
+	h := at + n; r.kind = dns_u16(p, h); r.class = dns_u16(p, h + 2); r.data = h + 10
+	size := dns_u16(p, h + 8); if size > len(p) - r.data do return {}, false
+	r.end = r.data + size; return r, true
+}
+
+// Ignore means the datagram does not belong to this question. Matching but
+// malformed responses fail closed. Authority/additional records are validated
+// structurally but never supply addresses.
+@(private)
+dns_decode :: proc(q: ^DNS_Query, p: []u8) -> DNS_Status {
+	if len(p) < 2 || dns_u16(p, 0) != int(q._id) do return .Ignore
+	if len(p) < 12 do return .Malformed
+	flags := dns_u16(p, 2)
+	if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x0040 != 0 || dns_u16(p, 4) != 1 do return .Malformed
+	question: DNS_Name; n, ok := dns_read_name(p, 12, &question)
+	if !ok || len(p) - 12 - n < 4 do return .Malformed
+	if !dns_equal(&question, &q._work.aliases[q._aliases - 1]) || dns_u16(p, 12 + n) != q._type || dns_u16(p, 14 + n) != 1 do return .Ignore
+	if flags & 0x200 != 0 do return .Truncated
+	rcode := flags & 15
+	if rcode == 3 do return .Name_Error
+	if rcode == 2 || rcode == 5 do return .Retry
+	if rcode != 0 do return .Response_Error
+	answers := dns_u16(p, 6); total := answers + dns_u16(p, 8) + dns_u16(p, 10)
+	if total > 64 do return .Limit
+	start := 16 + n; cur := start
+	for _ in 0 ..< total {
+		rr, valid := dns_rr(p, cur); if !valid do return .Malformed; cur = rr.end
+	}
+	if cur != len(p) do return .Malformed
+	// Re-scan the bounded answer section for each link: answer ordering is not
+	// trusted and no record table allocation is needed.
+	for _ in 0 ..< 9 {
+		current := &q._work.aliases[q._aliases - 1]
+		alias: DNS_Name; have_alias, have_address, have_requested_address := false, false, false
+		cur = start
+		for _ in 0 ..< answers {
+			rr, _ := dns_rr(p, cur); cur = rr.end
+			if rr.class != 1 || !dns_equal(&rr.owner, current) do continue
+			if rr.kind == 5 {
+				target: DNS_Name; size, valid := dns_read_name(p, rr.data, &target)
+				if !valid || rr.data + size != rr.end || target.count == 0 do return .Malformed
+				if have_alias && !dns_equal(&alias, &target) do return .Malformed
+				alias = target; have_alias = true
+			}
+			// CNAME coexistence is invalid with either address family,
+			// independently of which family this question can collect.
+			if rr.kind == 1 || rr.kind == 28 {
+				expected := 4 if rr.kind == 1 else 16
+				if rr.end - rr.data != expected do return .Malformed
+				have_address = true
+				if rr.kind == q._type do have_requested_address = true
+			}
+		}
+		if have_alias && have_address do return .Malformed
+		if have_alias {
+			for i in 0 ..< q._aliases {if dns_equal(&alias, &q._work.aliases[i]) do return .Alias_Cycle}
+			if q._aliases >= len(q._work.aliases) || q._aliases >= 9 do return .Limit
+			q._work.aliases[q._aliases] = alias; q._aliases += 1; continue
+		}
+		if !have_requested_address {
+			return .Follow_Alias if q._aliases > q._question_aliases else .No_Data
+		}
+		cur = start
+		for _ in 0 ..< answers {
+			rr, _ := dns_rr(p, cur); cur = rr.end
+			if rr.class != 1 || rr.kind != q._type || !dns_equal(&rr.owner, current) do continue
+			if q._count >= len(q._work.results) do return .Limit
+			address: net.Address
+			if q._type == 1 {
+				a: net.IP4_Address; copy(mem.slice_to_bytes(a[:]), p[rr.data:rr.end]); address = a
+			} else {
+				a: net.IP6_Address; copy(mem.slice_to_bytes(a[:]), p[rr.data:rr.end]); address = a
+			}
+			q._work.results[q._count] = {address, q._port}; q._count += 1
+		}
+		return .Success
+	}
+	return .Limit
+}
+
+// Borrows Query and its workspace through completion. Only numeric connect
+// attempts are retried. No application reads/writes occur in this helper.
+DNS_Connect :: struct {
+	_self:             ^DNS_Connect,
+	_query:            ^DNS_Query,
+	_connecting:       Connecting_Socket,
+	_index:            int,
+	_query_generation: u64,
+	_active, _done:    bool,
+	_error:            DNS_Error,
+}
+
+begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query) -> DNS_Error {
+	if d == nil || q == nil || q._self != q do return {status = .Invalid_Config}
+	if d._self != nil && !d._done do return {status = .Busy}
+	region := dns_region(d, size_of(DNS_Connect))
+	if dns_overlap(region, dns_region(q, size_of(DNS_Query))) ||
+	   dns_overlap(region, dns_region(raw_data(q._work.tx), len(q._work.tx))) ||
+	   dns_overlap(region, dns_region(raw_data(q._work.rx), len(q._work.rx))) ||
+	   dns_overlap(
+		   region,
+		   dns_region(raw_data(q._work.aliases), len(q._work.aliases) * size_of(DNS_Name)),
+	   ) ||
+	   dns_overlap(
+		   region,
+		   dns_region(
+			   raw_data(q._work.results),
+			   len(q._work.results) * size_of(q._work.results[0]),
+		   ),
+	   ) ||
+	   dns_overlap(region, dns_region(raw_data(q._ids), len(q._ids) * size_of(u16))) {
+		return {status = .Invalid_Config}
+	}
+	d^ = DNS_Connect {
+		_self             = d,
+		_query            = q,
+		_query_generation = q._generation,
+	}; return {}
+}
+
+finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error) {
+	if d == nil || d._self != d do return {}, .Done, {status = .Invalid_Config}
+	q := d._query
+	if q._self != q || q._generation != d._query_generation do return {}, .Done, {status = .Invalid_Config}
+	if _current_task != q._owner do return {}, .Done, {status = .Network, cause = {kind = .Wrong_Task}}
+	if d._done do return {}, .Done, d._error
+	if q._phase != .Done {
+		state, error := finish_dns(q)
+		if state != .Done do return {}, state, error
+		if error.status != .Success {
+			d._done = true; d._error = error; return {}, .Done, error
+		}
+	}
+	results := dns_results(q)
+	if d._index >= len(results) {
+		d._done = true
+		if q._error.status != .Success {
+			d._error = q._error
+		} else if d._error.status == .Success {
+			d._error = {
+				status = .No_Data,
+			}
+		}
+		return {}, .Done, d._error
+	}
+	if !d._active {
+		connecting, error := begin_connect(q._runtime, q._owner, results[d._index], q._deadline)
+		if error.kind != .None {
+			return dns_connect_failure(d, error)
+		}
+		d._connecting = connecting; d._active = true
+	}
+	socket, error := finish_connect(d._connecting, q._deadline)
+	if error.kind == .Pending do return {}, .Waiting, {status = .Pending}
+	if error.kind != .None do return dns_connect_failure(d, error)
+	d._active = false; d._done = true; d._error = {}; return socket, .Done, {}
+}
+
+@(private)
+dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Result, DNS_Error) {
+	if d._active {
+		_ = close_connect(d._connecting); d._active = false
+	}
+	d._error = {
+		status = .Network,
+		cause  = error,
+	}
+	if error.kind == .Timeout {
+		d._error.status = .Timeout
+	} else if error.kind == .Cancelled {
+		d._error.status = .Cancelled
+	}
+	if error.kind == .Network_Error {
+		d._index += 1
+		if d._index < len(dns_results(d._query)) do return {}, .Yield, {status = .Pending}
+	}
+	d._done = true; return {}, .Done, d._error
+}
+
+close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
+	if d == nil || d._self != d do return {status = .Invalid_Config}
+	q := d._query
+	if q == nil || q._runtime == nil || q._self != q || q._generation != d._query_generation do return {status = .Invalid_Config}
+	if _current_task != nil && _current_task != q._owner do return {status = .Network, cause = {kind = .Wrong_Task}}
+	r := q._runtime
+	sync.lock(&r.reactor.mu); defer sync.unlock(&r.reactor.mu)
+	sync.lock(&r.scheduler.mu); defer sync.unlock(&r.scheduler.mu)
+	if q._owner.state == .Running && q._owner != _current_task do return {status = .Network, cause = {kind = .Task_Busy}}
+	if d._done do return d._error
+	index := 0; waiting := false; exists := false
+	if d._active {
+		slot, slot_index, error := lookup_socket_locked(d._connecting._socket)
+		if error.kind != .None && error.kind != .Closed do return {status = .Network, cause = error}
+		if error.kind == .None {
+			if slot.kind != .Connecting || slot.task != q._owner do return {status = .Network, cause = {kind = .Invalid_Socket}}
+			index = slot_index; waiting = slot.waiting != {}; exists = true
+		}
+	}
+	// Publish dial state before either descriptor close can make the task runnable.
+	d._done = true; d._active = false; d._error = {
+		status = .Cancelled,
+	}
+	if exists do close_slot_locked(&r.reactor, index)
+	e := dns_close_locked(q)
+	if waiting && q._owner != _current_task && q._owner.state != .Done do wake_locked(&r.scheduler, q._owner)
+	if e.status != .Success && e.status != .Cancelled {
+		d._error = e
+	}
+	return d._error
+}

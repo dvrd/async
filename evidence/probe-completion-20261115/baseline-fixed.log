@@ -1,9 +1,0 @@
-[INFO ] --- [2026-11-15 13:36:21] Starting test runner with 1 thread.
-[INFO ] --- [2026-11-15 13:36:21] The random seed sent to every test is: 16608736510824. Set with -define:ODIN_TEST_RANDOM_SEED=n.
-[INFO ] --- [2026-11-15 13:36:21] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
-[INFO ] --- [2026-11-15 13:36:21] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
-STREAM_PROBE queue_cells=10 repeated_peek_nonconsuming=true pending_read_and_timer_unchanged=true
-STREAM_PROBE rejection_cells=3 stale_generation=true cancelled=true listener_udp=true
-STREAM_PROBE actual_peer_reset=ECONNRESET error_never_empty=true
-
-Finished 5 tests in 4.973ms. All tests were successful.

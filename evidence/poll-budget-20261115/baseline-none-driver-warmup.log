@@ -1,7 +1,0 @@
-[INFO ] --- [2026-11-15 13:47:49] Starting test runner with 1 thread.
-[INFO ] --- [2026-11-15 13:47:49] The random seed sent to every test is: 16625256259200. Set with -define:ODIN_TEST_RANDOM_SEED=n.
-[INFO ] --- [2026-11-15 13:47:49] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
-[INFO ] --- [2026-11-15 13:47:49] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
-POLL_PROFILE driver=true calls=200000 polls=6250 elapsed_ns=40822292 done=1
-
-Finished 1 test in 40.957ms. The test was successful.
