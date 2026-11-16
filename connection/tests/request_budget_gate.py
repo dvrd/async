@@ -16,7 +16,7 @@ try:
   for package,count in [('connection',2),('connection/tests',5)]:
    label=sanitizer+'-'+package.replace('/','-');binary=work/label
    command=([str(compiler),'test',str(copy/package)] if package.endswith('/tests') else
-            ['python3',str(copy/'tests/run.py'),'--odin',str(compiler),'--package','connection',
+            ['bash',str(copy/'tests/run.sh'),'--odin',str(compiler),'--package','connection',
              '--internal-only','--'])+['-sanitize:'+sanitizer,'-define:ODIN_TEST_THREADS=1',
                                     '-keep-executable','-out:'+str(binary)]
    start=time.monotonic();result=subprocess.run(command,env=env,text=True,capture_output=True,timeout=60)
