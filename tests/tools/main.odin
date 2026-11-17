@@ -510,7 +510,7 @@ budget_main :: proc() {
 	cells := array(); put(&report, "cells", cells)
 	for sanitizer in sanitizers {
 		require(sanitizer == "address" || sanitizer == "thread", "unsupported sanitizer")
-		for pkg, index in ([]string{"connection", "connection/tests"}) {
+		for pkg, index in ([]string{"connection", "tests/connection"}) {
 			expected := 2 if index == 0 else 5; label := fmt.tprintf("%s-%d", sanitizer, index)
 			binary := join(work, label)
 			command := make([dynamic]string)

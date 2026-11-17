@@ -1,6 +1,6 @@
 package signal_test
 
-import signal ".."
+import signal "../../signal"
 import async "../.."
 import "base:intrinsics"
 import rt "base:runtime"

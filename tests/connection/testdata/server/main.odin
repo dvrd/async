@@ -1,6 +1,6 @@
 package main
 
-import adapter "../../.."
+import adapter "../../../../connection"
 import async "../../../.."
 import "base:intrinsics"
 import "core:crypto/tls"

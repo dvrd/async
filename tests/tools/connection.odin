@@ -113,9 +113,9 @@ tls_main :: proc() {
 	work := workspace(); defer delete(work); defer os.remove_all(work)
 	inputs := gate_inputs(&report, work)
 	client, server := join(work, "client"), join(work, "server")
-	build_fixture(join(ROOT, "connection/tests/testdata/client"), client, work, "build-client")
-	build_fixture(join(ROOT, "connection/tests/testdata/server"), server, work, "build-server")
-	credentials := join(ROOT, "connection/tests/testdata/peer/credentials")
+	build_fixture(join(ROOT, "tests/connection/testdata/client"), client, work, "build-client")
+	build_fixture(join(ROOT, "tests/connection/testdata/server"), server, work, "build-server")
+	credentials := join(ROOT, "tests/connection/testdata/peer/credentials")
 	cells := array(); put(&report, "cells", cells)
 	iteration := 0
 	for repetition in 0 ..< repetitions {
@@ -593,9 +593,9 @@ outbound_main :: proc() {
 	work := workspace(); defer delete(work); defer os.remove_all(work)
 	inputs := gate_inputs(&report, work)
 	fixture, control := join(work, "fixture"), join(work, "rebased-control")
-	build_fixture(join(ROOT, "connection/tests/testdata/outbound"), fixture, work, "build-fixture")
+	build_fixture(join(ROOT, "tests/connection/testdata/outbound"), fixture, work, "build-fixture")
 	build_fixture(
-		join(ROOT, "connection/tests/testdata/outbound"),
+		join(ROOT, "tests/connection/testdata/outbound"),
 		control,
 		work,
 		"build-control",
@@ -621,7 +621,7 @@ outbound_main :: proc() {
 			{
 				reference,
 				"-dir",
-				join(ROOT, "connection/tests/testdata/peer/credentials"),
+				join(ROOT, "tests/connection/testdata/peer/credentials"),
 				"-delay-ms",
 				fmt.tprintf("%d", cell.tls),
 			},

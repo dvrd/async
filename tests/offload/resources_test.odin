@@ -1,6 +1,6 @@
 package offload_test
 
-import pool ".."
+import pool "../../offload"
 import rt "base:runtime"
 import "core:mem"
 import charged "core:mem/budget"

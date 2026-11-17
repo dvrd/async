@@ -1,6 +1,6 @@
 package connection_test
 
-import adapter ".."
+import adapter "../../connection"
 import async "../.."
 import "base:intrinsics"
 import "core:mem"

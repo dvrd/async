@@ -1,6 +1,6 @@
 package offload_test
 
-import pool ".."
+import pool "../../offload"
 import async "../.."
 import "base:intrinsics"
 import rt "base:runtime"

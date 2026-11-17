@@ -73,34 +73,43 @@ main :: proc() {
 		fmt.eprintln(err); return
 	}
 	defer async.destroy(&runtime)
+
 	s := Server {
 		runtime = &runtime,
 	}
+
 	s.task = {
 		resume = accept_connections,
 		data   = &s,
 	}
+
 	if err := async.register(&runtime, &s.task); err.kind != .None {
 		fmt.eprintln(err); return
 	}
+
 	listener, err := async.listen(&runtime, &s.task, {net.IP4_Loopback, 0})
 	if err.kind != .None {
 		fmt.eprintln(err); return
 	}
+
 	s.listener = listener
 	endpoint, ep_err := async.bound_endpoint(listener)
 	if ep_err.kind != .None {
 		fmt.eprintln(ep_err); return
 	}
+
 	async.wake(&runtime, &s.task)
 	if err := async.start(&runtime); err.kind != .None {
 		fmt.eprintln(err); return
 	}
+
 	fmt.printf("ready %d\n", endpoint.port)
 	os.flush(os.stdout)
+
 	// The controller can block; pool callbacks use nonblocking I/O only.
 	stop: [1]byte
 	os.read(os.stdin, stop[:])
 	async.shutdown(&runtime)
+
 	if err := async.join(&runtime); err.kind != .None do fmt.eprintln(err)
 }
