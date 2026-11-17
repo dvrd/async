@@ -19,7 +19,9 @@ Producer :: struct {
 	stop:   bool,
 	wakes:  int,
 }
-resume :: proc(_: rawptr) -> async.Resume_Result {return .Done}
+resume :: proc(_: rawptr) -> async.Resume_Result {
+	return .Done
+}
 finish :: proc(p: rawptr) {
 	owner := cast(^Owner)p
 	signal.detach(owner.signal)
@@ -39,28 +41,35 @@ produce :: proc(p: ^Producer) {
 @(test)
 concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
+
 	for _ in 0 ..< 64 {
 		runtime := new(async.Runtime, rt.heap_allocator())
-		assert(
-			async.init(runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None,
-		)
+		assert(async.init(runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
 		finished: sync.Sema
-		owner := new(Owner, rt.heap_allocator()); owner.finished = &finished
+		owner := new(Owner, rt.heap_allocator())
+		owner.finished = &finished
 		owner.task = {
 			data    = owner,
 			resume  = resume,
 			on_done = finish,
 		}
+
 		assert(async.spawn(runtime, &owner.task).kind == .None)
-		s, ok := signal.create(runtime, &owner.task); assert(ok)
+		s, ok := signal.create(runtime, &owner.task)
+		assert(ok)
 		owner.signal = s
 		producer: Producer
-		producer.signal, ok = signal.retain(s); assert(ok)
-		worker := thread.create_and_start_with_poly_data(&producer, produce); assert(worker != nil)
+		producer.signal, ok = signal.retain(s)
+		assert(ok)
+		worker := thread.create_and_start_with_poly_data(&producer, produce)
+		assert(worker != nil)
 		start := time.tick_now()
+
 		for intrinsics.atomic_load(&producer.wakes) == 0 {
-			assert(time.tick_since(start) < time.Second); thread.yield()
+			assert(time.tick_since(start) < time.Second)
+			thread.yield()
 		}
+
 		assert(async.start(runtime).kind == .None)
 		assert(sync.sema_wait_with_timeout(&finished, time.Second))
 		assert(async.destroy(runtime).kind == .None)
@@ -68,7 +77,8 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 		// Producer is still running after both allocations are truly freed.
 		for _ in 0 ..< 32 do testing.expect(t, !signal.wake(producer.signal))
 		intrinsics.atomic_store(&producer.stop, true)
-		thread.join(worker); thread.destroy(worker)
+		thread.join(worker)
+		thread.destroy(worker)
 		signal.release(&producer.signal)
 	}
 }
@@ -80,11 +90,14 @@ Suspending :: struct {
 suspend_after_wake :: proc(p: rawptr) -> async.Resume_Result {
 	owner := cast(^Suspending)p
 	owner.calls += 1
+
 	if owner.calls == 1 {
 		assert(signal.wake(owner.signal))
 		return .Waiting
 	}
+
 	assert(owner.calls == 2)
+
 	return .Done
 }
 
@@ -97,15 +110,19 @@ wake_before_waiting_is_coalesced_without_losing_delivery :: proc(t: ^testing.T) 
 		data   = &owner,
 		resume = suspend_after_wake,
 	}
+
 	assert(async.spawn(&runtime, &task).kind == .None)
-	s, ok := signal.create(&runtime, &task); assert(ok)
+	s, ok := signal.create(&runtime, &task)
+	assert(ok)
 	owner.signal = s
 	assert(async.start(&runtime).kind == .None)
 	assert(async.wait_idle(&runtime).kind == .None)
 	testing.expect_value(t, owner.calls, 2)
-	signal.detach(s); signal.detach(s)
+	signal.detach(s)
+	signal.detach(s)
 	testing.expect(t, !signal.wake(s))
 	assert(async.destroy(&runtime).kind == .None)
-	signal.release(&s); signal.release(&s)
+	signal.release(&s)
+	signal.release(&s)
 	testing.expect(t, !signal.wake(s))
 }

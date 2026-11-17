@@ -15,15 +15,19 @@ affinity_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Affinity_Probe)p
 	id, error := async.pin_current_task()
 	assert(error.kind == .None && async.is_current_task(&s.task))
+
 	if s.owner == 0 {
 		s.owner = id
+
 		if s.entered != nil {
 			sync.post(s.entered)
 			assert(sync.sema_wait_with_timeout(s.release, 2 * time.Second))
 		}
 	}
+
 	assert(id == s.owner && id == sync.current_thread_id())
 	s.calls += 1
+
 	return .Done if s.calls == 100 else .Yield
 }
 
@@ -31,6 +35,7 @@ affinity_probe_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Affinity_Probe)p
 	assert(sync.current_thread_id() == s.owner && async.is_current_task(&s.task))
 	s.cancels += 1
+
 	return .Done if s.cancels == 3 else .Yield
 }
 
@@ -41,9 +46,7 @@ affinity_probe_done :: proc(p: rawptr) {
 }
 
 @(test)
-affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: proc(
-	t: ^testing.T,
-) {
+affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	_, error := async.pin_current_task()
 	testing.expect_value(t, error.kind, .Wrong_Task)
@@ -52,6 +55,7 @@ affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: p
 	defer async.destroy(&r)
 	entered, release: sync.Sema
 	states: [4]Affinity_Probe
+
 	for &s in states {
 		s.entered, s.release = &entered, &release
 		s.task = {
@@ -59,13 +63,16 @@ affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: p
 			resume  = affinity_probe_resume,
 			on_done = affinity_probe_done,
 		}
+
 		assert(async.spawn(&r, &s.task).kind == .None)
 	}
+
 	assert(async.start(&r).kind == .None)
 	for _ in states do assert(sync.sema_wait_with_timeout(&entered, 2 * time.Second))
 	assert(async.reserve(&r, {tasks = 16, io = 0}).kind == .None)
 	for _ in states do sync.post(&release)
 	assert(async.wait_idle(&r).kind == .None)
+
 	for s, i in states {
 		testing.expect_value(t, s.calls, 100)
 		testing.expect_value(t, s.done, 1)
@@ -85,12 +92,14 @@ affinity_cancel_during_callback_drains_on_owner_before_done :: proc(t: ^testing.
 		entered = &entered,
 		release = &release,
 	}
+
 	s.task = {
 		data      = &s,
 		resume    = affinity_probe_resume,
 		on_cancel = affinity_probe_cancel,
 		on_done   = affinity_probe_done,
 	}
+
 	assert(async.spawn(&r, &s.task).kind == .None)
 	assert(async.start(&r).kind == .None)
 	assert(sync.sema_wait_with_timeout(&entered, 2 * time.Second))
@@ -121,6 +130,7 @@ affinity_shutdown_drains_parked_owner_without_an_extra_worker :: proc(t: ^testin
 			return .Waiting
 		},
 	}
+
 	assert(async.spawn(&r, &s.task).kind == .None)
 	assert(async.start(&r).kind == .None)
 	assert(async.wait_idle(&r).kind == .None)

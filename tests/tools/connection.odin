@@ -13,16 +13,23 @@ import "core:thread"
 import "core:time"
 
 counts_option :: proc(fallback: string = "1,16,256", maximum: int = 256) -> []int {
-	words := strings.split(option("--counts", fallback), ","); defer delete(words)
+	words := strings.split(option("--counts", fallback), ",")
+	defer delete(words)
 	values: [dynamic]int
+
 	for word in words {
 		n, valid := strconv.parse_int(word)
-		require(valid && n >= 1 && n <= maximum, "invalid connection count"); append(&values, n)
+		require(valid && n >= 1 && n <= maximum, "invalid connection count")
+		append(&values, n)
 	}
-	require(len(values) > 0, "empty connection counts"); return values[:]
+
+	require(len(values) > 0, "empty connection counts")
+
+	return values[:]
 }
 build_fixture :: proc(path, binary, work, label: string, extra: []string = nil) {
-	command := make([dynamic]string); defer delete(command)
+	command := make([dynamic]string)
+	defer delete(command)
 	append(
 		&command,
 		compiler(),
@@ -35,22 +42,23 @@ build_fixture :: proc(path, binary, work, label: string, extra: []string = nil) 
 		fmt.tprintf("-out:%s", binary),
 	)
 	sanitizer := option("--sanitize")
-	require(
-		sanitizer == "" || sanitizer == "address" || sanitizer == "thread",
-		"invalid sanitizer",
-	)
+	require(sanitizer == "" || sanitizer == "address" || sanitizer == "thread", "invalid sanitizer")
 	append(&command, "-o:speed" if sanitizer == "" else fmt.tprintf("-sanitize:%s", sanitizer))
 	append(&command, ..extra)
 	run(command[:], work, label)
 }
 parse_rows :: proc(output: string) -> (j.Array, j.Value) {
-	rows := array(); lines := strings.split(strings.trim_space(output), "\n"); defer delete(lines)
+	rows := array()
+	lines := strings.split(strings.trim_space(output), "\n")
+	defer delete(lines)
 	require(len(lines) >= 2, "missing session/memory rows")
+
 	for line, index in lines {
 		if index < len(lines) - 1 {
 			append(&rows, value_json(line))
 		}
 	}
+
 	return rows, value_json(lines[len(lines) - 1])
 }
 record_tls :: proc(
@@ -63,12 +71,11 @@ record_tls :: proc(
 	repetition: int,
 ) {
 	require(
-		len(sessions) == count &&
-		integer(get(memory, "memory_final")) == 0 &&
-		integer(get(memory, "workers")) == 4,
+		len(sessions) == count && integer(get(memory, "memory_final")) == 0 && integer(get(memory, "workers")) == 4,
 		"TLS memory/session invariant",
 	)
-	latency := make([]i64, len(sessions)); defer delete(latency)
+	latency := make([]i64, len(sessions))
+	defer delete(latency)
 	for session, index in sessions {
 		require(
 			integer(get(session, "handshakes")) == 1 &&
@@ -79,45 +86,55 @@ record_tls :: proc(
 		latency[index] = integer(get(session, "elapsed_ns"))
 	}
 	slice.sort(latency)
-	cell := object(); put(&cell, "role", S(role)); put(&cell, "connections", I(i64(count)))
-	put(&cell, "sessions", sessions); put(&cell, "memory", memory)
-	put(&cell, "scenario", S(scenario)); put(&cell, "repetition", I(i64(repetition)))
+	cell := object()
+	put(&cell, "role", S(role))
+	put(&cell, "connections", I(i64(count)))
+	put(&cell, "sessions", sessions)
+	put(&cell, "memory", memory)
+	put(&cell, "scenario", S(scenario))
+	put(&cell, "repetition", I(i64(repetition)))
 	put(&cell, "passed", B(true))
 	put(&cell, "p95_ns", I(latency[max(0, (95 * count + 99) / 100 - 1)]))
-	put(&cell, "p99_ns", I(latency[max(0, (99 * count + 99) / 100 - 1)])); append(cells, cell)
+	put(&cell, "p99_ns", I(latency[max(0, (99 * count + 99) / 100 - 1)]))
+	append(cells, cell)
 	fmt.printf("%s %d %s PASS\n", role, count, scenario)
 }
 tls_main :: proc() {
-	server_reference, client_reference :=
-		option("--reference-server"), option("--reference-client")
+	server_reference, client_reference := option("--reference-server"), option("--reference-client")
 	require(
 		server_reference != "" && client_reference != "",
 		"TLS gate requires independently supplied --reference-server and --reference-client binaries implementing the established peer CLI",
 	)
-	counts := counts_option(); defer delete(counts); repetitions := int(number("--repetitions", 1))
+	counts := counts_option()
+	defer delete(counts)
+	repetitions := int(number("--repetitions", 1))
 	require(repetitions >= 1 && repetitions <= 7, "repetition bounds")
-	report_path := option("--report"); require(report_path != "", "--report required")
-	report := object(); watch_report(cast(rawptr)&report, report_path)
+	report_path := option("--report")
+	require(report_path != "", "--report required")
+	report := object()
+	watch_report(cast(rawptr)&report, report_path)
 	defer j.destroy_value(report); put(&report, "passed", B(false))
 	defer save(report_path, report)
 	put(
 		&report,
 		"scope",
-		S(
-			"Owned loopback TLS13 against independently supplied reference binaries; no production certification",
-		),
+		S("Owned loopback TLS13 against independently supplied reference binaries; no production certification"),
 	); put(&report, "reference_server", witness(server_reference))
 	put(&report, "reference_client", witness(client_reference))
 	put(&report, "compiler", witness(compiler()))
 	put(&report, "sanitizer", S(option("--sanitize")))
-	work := workspace(); defer delete(work); defer os.remove_all(work)
+	work := workspace()
+	defer delete(work)
+	defer os.remove_all(work)
 	inputs := gate_inputs(&report, work)
 	client, server := join(work, "client"), join(work, "server")
 	build_fixture(join(ROOT, "tests/connection/testdata/client"), client, work, "build-client")
 	build_fixture(join(ROOT, "tests/connection/testdata/server"), server, work, "build-server")
 	credentials := join(ROOT, "tests/connection/testdata/peer/credentials")
-	cells := array(); put(&report, "cells", cells)
+	cells := array()
+	put(&report, "cells", cells)
 	iteration := 0
+
 	for repetition in 0 ..< repetitions {
 		for count in counts {
 			peer := child_start(
@@ -126,10 +143,7 @@ tls_main :: proc() {
 				fmt.tprintf("client-peer-%d", iteration),
 			); defer child_stop(peer)
 			endpoint := child_line(peer)
-			require(
-				strings.has_prefix(endpoint, "127.0.0.1:"),
-				"reference bound unexpected interface",
-			)
+			require(strings.has_prefix(endpoint, "127.0.0.1:"), "reference bound unexpected interface")
 			output := run(
 				{client, endpoint, fmt.tprintf("%d", count), "admitted", "normal"},
 				work,
@@ -137,6 +151,7 @@ tls_main :: proc() {
 				45 * time.Second,
 			)
 			sessions, memory := parse_rows(output)
+
 			for session in sessions {
 				require(
 					integer(get(session, "writes")) == 1 &&
@@ -145,19 +160,28 @@ tls_main :: proc() {
 					"TLS buffered client invariant",
 				)
 			}
+
 			record_tls(&cells, "client", count, sessions, memory, "normal", repetition)
 			report["cells"] = cells
-			delete(output); delete(endpoint); child_stop(peer); iteration += 1
+			delete(output)
+			delete(endpoint)
+			child_stop(peer)
+			iteration += 1
 		}
 	}
+
 	for scenario in ([]string{"wrong-host", "wrong-root", "timeout", "cancel", "read-cancel"}) {
-		command := make([dynamic]string); append(&command, server_reference, "-dir", credentials)
+		command := make([dynamic]string)
+		append(&command, server_reference, "-dir", credentials)
+
 		if scenario == "timeout" || scenario == "cancel" {
 			append(&command, "-delay-ms", "100")
 		}
+
 		if scenario == "read-cancel" {
 			append(&command, "-split-headers")
 		}
+
 		peer := child_start(command[:], work, fmt.tprintf("scenario-peer-%s", scenario))
 		delete(command)
 		endpoint := child_line(peer)
@@ -168,7 +192,9 @@ tls_main :: proc() {
 			fmt.tprintf("scenario-%s", scenario),
 			45 * time.Second,
 		)
-		sessions, memory := parse_rows(output); session := sessions[0]
+		sessions, memory := parse_rows(output)
+		session := sessions[0]
+
 		if scenario == "read-cancel" {
 			require(
 				integer(get(session, "writes")) == 1 &&
@@ -185,26 +211,28 @@ tls_main :: proc() {
 				"unauthenticated writes",
 			)
 		}
+
 		switch scenario {
 		case "wrong-host":
-			require(
-				text(get(session, "x509_error")) == "Hostname_Mismatch",
-				"hostname verification",
-			)
+			require(text(get(session, "x509_error")) == "Hostname_Mismatch", "hostname verification")
 		case "wrong-root":
 			require(text(get(session, "x509_error")) == "Unknown_Authority", "root verification")
 		case "timeout":
 			require(
-				text(get(session, "hs_error")) == "Timeout" &&
-				text(get(session, "request_error")) == "Timeout",
+				text(get(session, "hs_error")) == "Timeout" && text(get(session, "request_error")) == "Timeout",
 				"handshake timeout",
 			)
 		case "cancel":
 			require(text(get(session, "request_error")) == "Cancelled", "handshake cancellation")
 		}
-		record_tls(&cells, "client", 1, sessions, memory, scenario, 0); report["cells"] = cells
-		delete(endpoint); delete(output); child_stop(peer)
+
+		record_tls(&cells, "client", 1, sessions, memory, scenario, 0)
+		report["cells"] = cells
+		delete(endpoint)
+		delete(output)
+		child_stop(peer)
 	}
+
 	for repetition in 0 ..< repetitions {
 		for count in counts {
 			host := child_start(
@@ -243,8 +271,18 @@ tls_main :: proc() {
 				"independent client authentication",
 			); j.destroy_value(result)
 			sessions := array()
-			for _ in 0 ..< count {line := child_line(host); append(&sessions, value_json(line)); delete(line)}
-			line := child_line(host); memory := value_json(line); delete(line); child_finish(host)
+
+			for _ in 0 ..< count {
+				line := child_line(host)
+				append(&sessions, value_json(line))
+				delete(line)
+			}
+
+			line := child_line(host)
+			memory := value_json(line)
+			delete(line)
+			child_finish(host)
+
 			for session in sessions {
 				require(
 					integer(get(session, "writes")) == 1 &&
@@ -253,12 +291,18 @@ tls_main :: proc() {
 					"server lifecycle",
 				)
 			}
+
 			record_tls(&cells, "server", count, sessions, memory, "normal", repetition)
 			report["cells"] = cells
-			delete(ready); delete(output); iteration += 1
+			delete(ready)
+			delete(output)
+			iteration += 1
 		}
 	}
-	verify_manifest(inputs); put(&report, "passed", B(true)); emit("", report)
+
+	verify_manifest(inputs)
+	put(&report, "passed", B(true))
+	emit("", report)
 }
 
 DNS_Peer :: struct {
@@ -284,6 +328,7 @@ readable :: proc(socket: net.Socket, ms: i32 = 50) -> bool {
 		fd     = posix.FD(socket),
 		events = {.IN},
 	}
+
 	return posix.poll(&fd, 1, ms) > 0
 }
 peer_delay :: proc(stop: ^bool, ms: int) -> bool {
@@ -292,6 +337,7 @@ peer_delay :: proc(stop: ^bool, ms: int) -> bool {
 			return false
 		}; time.sleep(time.Millisecond)
 	}
+
 	return !intrinsics.atomic_load(stop)
 }
 dns_serve :: proc(p: ^DNS_Peer) {
@@ -299,35 +345,61 @@ dns_serve :: proc(p: ^DNS_Peer) {
 		if intrinsics.atomic_load(&p.stop) {
 			return
 		}
+
 		if !readable(net.Socket(p.socket)) {
 			continue
 		}
-		bytes: [4096]u8; n, client, error := net.recv_udp(p.socket, bytes[:]); if error != nil {
-			p.error = "DNS read failed"; return
+
+		bytes: [4096]u8
+		n, client, error := net.recv_udp(p.socket, bytes[:])
+
+		if error != nil {
+			p.error = "DNS read failed"
+			return
 		}
+
 		query := bytes[:n]
+
 		if n < 17 || string(query[2:12]) != "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" {
-			p.error = "DNS query header"; return
+			p.error = "DNS query header"
+			return
 		}
-		at := 12; labels := make([dynamic]u8)
+
+		at := 12
+		labels := make([dynamic]u8)
+
 		for at < n && query[at] != 0 {
-			size := int(query[at]); if size < 1 || size > 63 || at + size + 1 >= n {
-				p.error = "DNS label bounds"; delete(labels); return
+			size := int(query[at])
+
+			if size < 1 || size > 63 || at + size + 1 >= n {
+				p.error = "DNS label bounds"
+				delete(labels)
+				return
 			}
+
 			if len(labels) > 0 {
 				append(&labels, '.')
 			}; append(&labels, ..query[at + 1:at + 1 + size]); at += size + 1
 		}
+
 		if string(labels[:]) != "localhost" || at + 5 != n {
-			p.error = "DNS exact question"; delete(labels); return
+			p.error = "DNS exact question"
+			delete(labels)
+			return
 		}; delete(labels); at += 1
 		qtype := int(query[at]) * 256 + int(query[at + 1])
 		qclass := int(query[at + 2]) * 256 + int(query[at + 3])
+
 		if qclass != 1 || (qtype != 1 && !(p.multiple && qtype == 28)) {
-			p.error = "DNS type/class"; return
+			p.error = "DNS type/class"
+			return
 		}
-		row := object(); put(&row, "question", S("localhost"))
-		put(&row, "id", S(fmt.tprintf("%02x%02x", query[0], query[1]))); addresses := array()
+
+		row := object()
+		put(&row, "question", S("localhost"))
+		put(&row, "id", S(fmt.tprintf("%02x%02x", query[0], query[1])))
+		addresses := array()
+
 		if !p.failure {
 			append(&addresses, S("::1" if qtype == 28 else "127.0.0.1"))
 		}; put(&row, "addresses", addresses); append(&p.messages, row)
@@ -336,6 +408,7 @@ dns_serve :: proc(p: ^DNS_Peer) {
 		}; if !peer_delay(&p.stop, p.delay) {
 			return
 		}
+
 		response := make([dynamic]u8)
 		append(
 			&response,
@@ -352,32 +425,27 @@ dns_serve :: proc(p: ^DNS_Peer) {
 			0,
 			0,
 		); append(&response, ..query[12:])
+
 		if !p.failure {
-			length := 4; if qtype == 28 {
+			length := 4
+
+			if qtype == 28 {
 				length = 16
 			}
-			append(
-				&response,
-				0xc0,
-				0x0c,
-				u8(qtype >> 8),
-				u8(qtype),
-				0,
-				1,
-				0,
-				0,
-				0,
-				0,
-				0,
-				u8(length),
-			)
+
+			append(&response, 0xc0, 0x0c, u8(qtype >> 8), u8(qtype), 0, 1, 0, 0, 0, 0, 0, u8(length))
+
 			if length == 4 {
 				append(&response, 127, 0, 0, 1)
 			} else {
-				for index in 0 ..< 16 {append(&response, u8(1 if index == 15 else 0))}
+				for index in 0 ..< 16 {
+					append(&response, u8(1 if index == 15 else 0))
+				}
 			}
 		}
+
 		sent, se := net.send_udp(p.socket, response[:], client)
+
 		if se != nil || sent != len(response) {
 			p.error = "DNS response failed"
 		}; delete(response); if p.error != "" {
@@ -386,88 +454,116 @@ dns_serve :: proc(p: ^DNS_Peer) {
 	}
 }
 dns_start :: proc(delay: int, failure, drop, multiple: bool) -> ^DNS_Peer {
-	p := new(DNS_Peer); p^ = {
+	p := new(DNS_Peer)
+	p^ = {
 		delay    = delay,
 		failure  = failure,
 		drop     = drop,
 		multiple = multiple,
 		messages = array(),
 	}
-	error: net.Network_Error; p.socket, error = net.make_bound_udp_socket(net.IP4_Loopback, 0)
+
+	error: net.Network_Error
+	p.socket, error = net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	require(error == nil, "owned DNS bind")
-	endpoint, ee := net.bound_endpoint(p.socket); require(ee == nil, "DNS endpoint")
+	endpoint, ee := net.bound_endpoint(p.socket)
+	require(ee == nil, "DNS endpoint")
 	p.endpoint = endpoint
 	p.worker = thread.create_and_start_with_poly_data(p, dns_serve)
-	require(p.worker != nil, "DNS worker"); return p
+	require(p.worker != nil, "DNS worker")
+
+	return p
 }
 dns_stop :: proc(p: ^DNS_Peer) {
-	intrinsics.atomic_store(&p.stop, true); thread.join(p.worker); thread.destroy(p.worker)
-	net.close(p.socket); require(p.error == "", p.error)
+	intrinsics.atomic_store(&p.stop, true)
+	thread.join(p.worker)
+	thread.destroy(p.worker)
+	net.close(p.socket)
+	require(p.error == "", p.error)
 }
 proxy_serve :: proc(p: ^Proxy) {
 	for !intrinsics.atomic_load(&p.stop) {
 		if !readable(net.Socket(p.socket)) {
 			continue
 		}
-		client, _, ce := net.accept_tcp(p.socket); if ce != nil {
-			p.error = "proxy accept"; return
+
+		client, _, ce := net.accept_tcp(p.socket)
+
+		if ce != nil {
+			p.error = "proxy accept"
+			return
 		}; defer net.close(client); p.accepted += 1
-		upstream, ue := net.dial_tcp_until(
-			p.target,
-			{_nsec = time.now()._nsec + 2 * i64(time.Second)},
-		); if ue != nil {
-			p.error = "proxy upstream"; return
+		upstream, ue := net.dial_tcp_until(p.target, {_nsec = time.now()._nsec + 2 * i64(time.Second)}); if ue != nil {
+			p.error = "proxy upstream"
+			return
 		}; defer net.close(upstream)
 		sockets := [2]net.TCP_Socket{client, upstream}
+
 		for !intrinsics.atomic_load(&p.stop) {
-			fds := [2]posix.pollfd {
-				{fd = posix.FD(client), events = {.IN}},
-				{fd = posix.FD(upstream), events = {.IN}},
-			}
-			count := posix.poll(&fds[0], 2, 50); if count <= 0 {
+			fds := [2]posix.pollfd{{fd = posix.FD(client), events = {.IN}}, {fd = posix.FD(upstream), events = {.IN}}}
+			count := posix.poll(&fds[0], 2, 50)
+
+			if count <= 0 {
 				continue
 			}
+
 			for fd, index in fds {
 				if fd.revents == {} {
 					continue
 				}
-				bytes: [65536]u8; n, error := net.recv_tcp(sockets[index], bytes[:])
+
+				bytes: [65536]u8
+				n, error := net.recv_tcp(sockets[index], bytes[:])
+
 				if error != nil || n == 0 {
 					return
 				}
+
 				if index == 0 {
 					p.client_bytes += n
 				}
+
 				if !wire_write(sockets[1 - index], bytes[:n], now_ns() + 2 * i64(time.Second)) {
 					return
 				}
 			}
 		}
+
 		return
 	}
 }
 proxy_start :: proc(target: net.Endpoint) -> ^Proxy {
-	p := new(Proxy); p.target = target
+	p := new(Proxy)
+	p.target = target
 	listener, error := net.listen_tcp({net.IP4_Loopback, 0}, 4)
-	require(error == nil, "owned proxy listen"); p.socket = listener
-	endpoint, ee := net.bound_endpoint(listener); require(ee == nil, "proxy endpoint")
+	require(error == nil, "owned proxy listen")
+	p.socket = listener
+	endpoint, ee := net.bound_endpoint(listener)
+	require(ee == nil, "proxy endpoint")
 	p.endpoint = endpoint
 	// Verify the IPv6 candidate really refuses before multi-address fallback.
 	six, se := net.listen_tcp({net.IP6_Loopback, endpoint.port}, 1)
-	require(se == nil, "reserve IPv6 refusal"); net.close(six)
+	require(se == nil, "reserve IPv6 refusal")
+	net.close(six)
 	probe, pe := net.dial_tcp_until(
 		{net.IP6_Loopback, endpoint.port},
 		{_nsec = time.now()._nsec + 500 * i64(time.Millisecond)},
 	)
+
 	if pe == nil {
 		net.close(probe)
 	}; require(pe != nil, "IPv6 candidate did not refuse")
 	p.worker = thread.create_and_start_with_poly_data(p, proxy_serve)
-	require(p.worker != nil, "proxy worker"); return p
+	require(p.worker != nil, "proxy worker")
+
+	return p
 }
 proxy_stop :: proc(p: ^Proxy) {
-	intrinsics.atomic_store(&p.stop, true); thread.join(p.worker); thread.destroy(p.worker)
-	net.close(p.socket); require(p.error == "", p.error)
+	intrinsics.atomic_store(&p.stop, true)
+	thread.join(p.worker)
+	thread.destroy(p.worker)
+	net.close(p.socket)
+	require(p.error == "", p.error)
 }
 outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer) -> bool {
 	if integer(get(r, "memory_final")) != 0 ||
@@ -478,18 +574,23 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 	   len(d.messages) > 4 {
 		return false
 	}
+
 	mode := text(get(r, "mode"))
+
 	if mode == "multiple" {
 		if integer(get(r, "connect_yields")) != 1 || len(d.messages) != 2 {
 			return false
 		}
+
 		for expected, index in ([]string{"::1", "127.0.0.1"}) {
 			v, ok := get(d.messages[index], "addresses").(j.Array)
+
 			if !ok || len(v) != 1 || text(v[0]) != expected {
 				return false
 			}
 		}
 	}
+
 	if expectation == "success" {
 		if !boolean(get(r, "authenticated")) ||
 		   integer(get(r, "writes")) != 1 ||
@@ -498,6 +599,7 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 		   integer(get(r, "auth_at")) > integer(get(r, "budget_at")) {
 			return false
 		}
+
 		if integer(get(r, "dns_heartbeat_at")) <= 0 ||
 		   integer(get(r, "dns_heartbeat_at")) > integer(get(r, "dns_at")) ||
 		   integer(get(r, "tls_heartbeat_at")) <= 0 ||
@@ -508,6 +610,7 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 		if boolean(get(r, "authenticated")) || integer(get(r, "writes")) != 0 {
 			return false
 		}
+
 		switch expectation {
 		case "dns-timeout":
 			if text(get(r, "dns")) != "Timeout" {
@@ -534,11 +637,11 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 			   integer(get(r, "end_at")) < integer(get(r, "budget_at")) {
 				return false
 			}
+
 			start := integer(get(r, "budget_at")) - integer(get(r, "duration_ns"))
 			remaining := integer(get(r, "budget_at")) - integer(get(r, "tls_at"))
-			if integer(get(r, "dns_at")) - start < 120000000 ||
-			   remaining <= 0 ||
-			   remaining >= 300000000 {
+
+			if integer(get(r, "dns_at")) - start < 120000000 || remaining <= 0 || remaining >= 300000000 {
 				return false
 			}
 		case "cancel":
@@ -553,12 +656,11 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 			}
 		}
 	}
+
 	if p != nil {
 		before :=
-			expectation == "dns-timeout" ||
-			expectation == "dns-failure" ||
-			mode == "dns-gap" ||
-			mode == "cancel-dns"
+			expectation == "dns-timeout" || expectation == "dns-failure" || mode == "dns-gap" || mode == "cancel-dns"
+
 		if before {
 			if p.accepted != 0 || p.client_bytes != 0 {
 				return false
@@ -571,6 +673,7 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 			return false
 		}
 	}
+
 	return true
 }
 Outbound_Case :: struct {
@@ -580,17 +683,20 @@ Outbound_Case :: struct {
 outbound_main :: proc() {
 	reference := option("--reference-server")
 	require(reference != "", "--reference-server required: independently supplied TLS peer CLI")
-	path := option("--report"); require(path != "", "--report required")
-	report := object(); watch_report(cast(rawptr)&report, path); defer j.destroy_value(report)
+	path := option("--report")
+	require(path != "", "--report required")
+	report := object()
+	watch_report(cast(rawptr)&report, path)
+	defer j.destroy_value(report)
 	defer save(path, report); put(&report, "passed", B(false))
 	put(
 		&report,
 		"scope",
-		S(
-			"Owned native DNS/TCP peers and independent external TLS reference; original monotonic budget",
-		),
+		S("Owned native DNS/TCP peers and independent external TLS reference; original monotonic budget"),
 	); put(&report, "compiler", witness(compiler())); put(&report, "reference", witness(reference))
-	work := workspace(); defer delete(work); defer os.remove_all(work)
+	work := workspace()
+	defer delete(work)
+	defer os.remove_all(work)
 	inputs := gate_inputs(&report, work)
 	fixture, control := join(work, "fixture"), join(work, "rebased-control")
 	build_fixture(join(ROOT, "tests/connection/testdata/outbound"), fixture, work, "build-fixture")
@@ -615,7 +721,10 @@ outbound_main :: proc() {
 		{"cancel-tls", "cancel", 20, 300, 1000},
 		{"tls-timeout", "control", 150, 300, 400},
 	}
-	cells := array(); put(&report, "cells", cells)
+
+	cells := array()
+	put(&report, "cells", cells)
+
 	for cell, index in cases {
 		peer := child_start(
 			{
@@ -629,7 +738,8 @@ outbound_main :: proc() {
 			fmt.tprintf("peer-%d", index),
 		); endpoint := child_line(peer)
 		require(strings.has_prefix(endpoint, "127.0.0.1:"), "TLS peer interface")
-		target_port, valid := strconv.parse_int(endpoint[10:]); require(valid, "TLS peer port")
+		target_port, valid := strconv.parse_int(endpoint[10:])
+		require(valid, "TLS peer port")
 		proxy := proxy_start({net.IP4_Loopback, target_port})
 		dns := dns_start(
 			cell.dns,
@@ -638,17 +748,21 @@ outbound_main :: proc() {
 			cell.mode == "multiple",
 		)
 		port := proxy.endpoint.port
+
 		if cell.mode == "refused" {
 			s, se := net.listen_tcp({net.IP4_Loopback, 0}, 1)
-			require(se == nil, "refusal reservation"); ep, ee := net.bound_endpoint(s)
-			require(ee == nil, "refusal endpoint"); port = ep.port; net.close(s)
-			probe, pe := net.dial_tcp_until(
-				ep,
-				{_nsec = time.now()._nsec + 500 * i64(time.Millisecond)},
-			); if pe == nil {
+			require(se == nil, "refusal reservation")
+			ep, ee := net.bound_endpoint(s)
+			require(ee == nil, "refusal endpoint")
+			port = ep.port
+			net.close(s)
+			probe, pe := net.dial_tcp_until(ep, {_nsec = time.now()._nsec + 500 * i64(time.Millisecond)})
+
+			if pe == nil {
 				net.close(probe)
 			}; require(pe != nil, "candidate did not refuse")
 		}
+
 		output := run(
 			{
 				control if cell.expectation == "control" else fixture,
@@ -661,8 +775,12 @@ outbound_main :: proc() {
 			fmt.tprintf("fixture-%d", index),
 			20 * time.Second,
 		)
-		result := value_json(strings.trim_space(output)); time.sleep(50 * time.Millisecond)
-		proxy_stop(proxy); dns_stop(dns); child_stop(peer)
+		result := value_json(strings.trim_space(output))
+		time.sleep(50 * time.Millisecond)
+		proxy_stop(proxy)
+		dns_stop(dns)
+		child_stop(peer)
+
 		if cell.expectation == "control" {
 			require(
 				boolean(get(result, "rebased_control")) &&
@@ -673,28 +791,33 @@ outbound_main :: proc() {
 				integer(get(result, "fds_before")) == integer(get(result, "fds_after")),
 				"rebased positive control",
 			)
-			require(
-				!outbound_valid(result, "tls-timeout", proxy, dns),
-				"timeout oracle accepted rebased control",
-			); put(&report, "rebased_control_caught", B(true))
+			require(!outbound_valid(result, "tls-timeout", proxy, dns), "timeout oracle accepted rebased control")
+			put(&report, "rebased_control_caught", B(true))
 		} else {
 			require(
-				outbound_valid(
-					result,
-					cell.expectation,
-					nil if cell.mode == "refused" else proxy,
-					dns,
-				),
+				outbound_valid(result, cell.expectation, nil if cell.mode == "refused" else proxy, dns),
 				fmt.tprintf("outbound invariant: %s", cell.mode),
 			)
 		}
-		row := object(); put(&row, "mode", S(cell.mode))
-		put(&row, "expectation", S(cell.expectation)); put(&row, "result", result)
-		put(&row, "dns", dns.messages); put(&row, "tcp_accepts", I(i64(proxy.accepted)))
-		put(&row, "client_bytes", I(i64(proxy.client_bytes))); put(&row, "passed", B(true))
-		append(&cells, row); report["cells"] = cells
-		fmt.printf("%s PASS\n", cell.mode); free(proxy); free(dns); delete(endpoint)
+
+		row := object()
+		put(&row, "mode", S(cell.mode))
+		put(&row, "expectation", S(cell.expectation))
+		put(&row, "result", result)
+		put(&row, "dns", dns.messages)
+		put(&row, "tcp_accepts", I(i64(proxy.accepted)))
+		put(&row, "client_bytes", I(i64(proxy.client_bytes)))
+		put(&row, "passed", B(true))
+		append(&cells, row)
+		report["cells"] = cells
+		fmt.printf("%s PASS\n", cell.mode)
+		free(proxy)
+		free(dns)
+		delete(endpoint)
 		delete(output)
 	}
-	verify_manifest(inputs); put(&report, "passed", B(true)); emit("", report)
+
+	verify_manifest(inputs)
+	put(&report, "passed", B(true))
+	emit("", report)
 }

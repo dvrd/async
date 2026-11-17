@@ -19,25 +19,35 @@ stress_producer :: proc(state: ^Stress) {
 	for index in 0 ..< 1000 {
 		work := new_work(state.allocator, &state.counts)
 		notice := pool.Notification{&state.counts, wake_count, drop_notice}
+
 		for {
 			handle, error := pool.submit(state.lane, &work, &notice)
+
 			if error == .Full {
-				thread.yield(); continue
+				thread.yield()
+				continue
 			}
+
 			if error == .Stopped {
 				assert(work.data != nil && notice.data != nil)
-				work.drop(work.data); notice.drop(notice.data)
-				intrinsics.atomic_add(&state.rejected, 1); break
+				work.drop(work.data)
+				notice.drop(notice.data)
+				intrinsics.atomic_add(&state.rejected, 1)
+				break
 			}
+
 			assert(error == .None && work.data == nil && notice.data == nil)
 			intrinsics.atomic_add(&state.accepted, 1)
 			if index % 2 == 0 do assert(pool.cancel(handle) == .None)
-			view, polled := pool.poll(handle); assert(polled == .None)
+			view, polled := pool.poll(handle)
+			assert(polled == .None)
+
 			if view.outcome == .Succeeded {
 				assert(view.data != nil && (cast(^Payload)view.data).result == 42)
 			} else {
 				assert(view.data == nil)
 			}
+
 			assert(pool.release(&handle) == .None)
 			break
 		}
@@ -57,17 +67,28 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 		lane      = &lane,
 		allocator = allocator,
 	}
+
 	producers: [4]^thread.Thread
+
 	for &producer in producers {
 		producer = thread.create_and_start_with_poly_data(&state, stress_producer)
 		assert(producer != nil)
 	}
+
 	start := time.tick_now()
+
 	for intrinsics.atomic_load(&state.accepted) < 64 {
-		assert(time.tick_since(start) < time.Second); thread.yield()
+		assert(time.tick_since(start) < time.Second)
+		thread.yield()
 	}
+
 	pool.shutdown(&lane)
-	for producer in producers {thread.join(producer); thread.destroy(producer)}
+
+	for producer in producers {
+		thread.join(producer)
+		thread.destroy(producer)
+	}
+
 	assert(pool.join(&lane) == .None)
 	stats := pool.stats(&lane)
 	testing.expect_value(t, state.accepted + state.rejected, 4000)

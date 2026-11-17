@@ -14,33 +14,49 @@ Fixture :: struct {
 	report:           m.V,
 	output_allocator: mem.Allocator,
 }
-put :: proc(v: m.V, key: string, value: m.V) {o := v.(m.O); o[key] = value}
-arr :: proc(v: m.V) -> m.A {return v.(m.A)}
-obj :: proc(v: m.V) -> m.O {return v.(m.O)}
+put :: proc(v: m.V, key: string, value: m.V) {
+	o := v.(m.O)
+	o[key] = value
+}
+arr :: proc(v: m.V) -> m.A {
+	return v.(m.A)
+}
+obj :: proc(v: m.V) -> m.O {
+	return v.(m.O)
+}
 get :: m.get
 I :: m.I
 S :: m.S
 B :: m.B
 N :: m.N
 save :: proc(path: string, v: m.V) {
-	bytes, e := json.marshal(v); assert(e == nil)
-	write_error := os.write_entire_file(path, bytes); assert(write_error == nil)
+	bytes, e := json.marshal(v)
+	assert(e == nil)
+	write_error := os.write_entire_file(path, bytes)
+	assert(write_error == nil)
 }
 rows_file :: proc(root, name: string, rows: m.A) -> string {
 	b: strings.Builder
 	strings.builder_init(&b)
+
 	for row in rows {
-		bytes, e := json.marshal(row); assert(e == nil); strings.write_bytes(&b, bytes)
+		bytes, e := json.marshal(row)
+		assert(e == nil)
+		strings.write_bytes(&b, bytes)
 		strings.write_byte(&b, '\n')
 	}
+
 	path := fmt.aprintf("%s/%s", root, name)
-	write_error := os.write_entire_file(path, strings.to_string(b)); assert(write_error == nil)
+	write_error := os.write_entire_file(path, strings.to_string(b))
+	assert(write_error == nil)
+
 	return m.hash(transmute([]u8)strings.to_string(b))
 }
 state :: proc(runtime: string, connections: i64, index: int) -> m.V {
 	na := m.O {
 		"allocator_backend_retained_bytes" = S("backend opaque"),
 	}
+
 	out := m.O {
 		"runtime"                          = S(runtime),
 		"active_connections"               = I(connections),
@@ -51,34 +67,48 @@ state :: proc(runtime: string, connections: i64, index: int) -> m.V {
 		"allocator_metric_scope"           = S("tracked runtime grants"),
 		"metrics_not_applicable"           = na,
 	}
+
 	for key in m.OPAQUE {
-		out[key] = I(0) if runtime == "odin" else N(); if runtime != "odin" {
+		out[key] = I(0) if runtime == "odin" else N()
+
+		if runtime != "odin" {
 			na[key] = S("runtime opaque")
 		}
 	}
+
 	if runtime == "odin" {
-		out["io_reserved"] = I(connections + 1); out["io_capacity"] = I(33 if index < 2 else 65)
+		out["io_reserved"] = I(connections + 1)
+		out["io_capacity"] = I(33 if index < 2 else 65)
 		out["task_capacity"] = I(36 if index < 2 else 68)
 		out["registered_tasks"] = I(connections + 1)
 	}
+
 	out["metrics_not_applicable"] = na
+
 	return out
 }
 copy_witness :: proc(v: m.V) -> m.V {
-	o := make(m.O); for k, value in obj(v) {o[k] = value}; return o
+	o := make(m.O)
+
+	for k, value in obj(v) {
+		o[k] = value
+	}
+
+	return o
 }
 
 fixture :: proc(allocator: mem.Allocator) -> Fixture {
-	root, e := os.make_directory_temp("", "load107-native-", context.allocator); assert(e == nil)
-	write_error := os.write_entire_file(
-		fmt.aprintf("%s/source.txt", root),
-		"fixed source witness\n",
-	); assert(write_error == nil)
+	root, e := os.make_directory_temp("", "load107-native-", context.allocator)
+	assert(e == nil)
+	write_error := os.write_entire_file(fmt.aprintf("%s/source.txt", root), "fixed source witness\n")
+	assert(write_error == nil)
 	witness := m.O {
 		"path"   = S("source.txt"),
 		"sha256" = S(m.hash(transmute([]u8)string("fixed source witness\n"))),
 	}
+
 	samples := make(m.A, 0, 740)
+
 	for i in 1 ..< 371 {
 		for role, index in ([]string{"host", "generator"}) {
 			append(
@@ -102,11 +132,14 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 			)
 		}
 	}
+
 	_ = rows_file(root, "samples.jsonl", samples)
 	hashes := make(map[string]string)
+
 	for payload in ([]i64{1024, 65536}) {
 		for workload in ([]string{"cheap", "mixed"}) {
 			rows := make(m.A, 0, 10)
+
 			for i in 0 ..< 10 {
 				append(
 					&rows,
@@ -125,18 +158,22 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 					},
 				)
 			}
+
 			name := fmt.aprintf("%d-%s.jsonl", payload, workload)
 			hashes[name] = rows_file(root, name, rows)
 		}
 	}
+
 	runs := make(m.A, 0, 72)
 	phases, connections := m.PHASES, m.CONNECTIONS
+
 	for runtime in ([]string{"odin", "go", "tokio"}) {
 		for protocol in ([]string{"tcp", "http1"}) {
 			for payload in ([]i64{1024, 65536}) {
 				for workload in ([]string{"cheap", "mixed"}) {
 					for repetition in 0 ..< 3 {
 						cells := make(m.A, 0, 6)
+
 						for phase, index in phases {
 							path := fmt.aprintf("%d-%s.jsonl", payload, workload)
 							append(
@@ -147,9 +184,7 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 									"start_ns" = I(i64(index) * 3000000000 + 100000000),
 									"end_ns" = I(i64(index) * 3000000000 + 2400000000),
 									"measurement_elapsed_ns" = I(2000000000),
-									"measurement_start_ack_ns" = I(
-										i64(index) * 3000000000 + 200000000,
-									),
+									"measurement_start_ack_ns" = I(i64(index) * 3000000000 + 200000000),
 									"measurement_start_ack" = m.O {
 										"phase" = S(phase),
 										"measurement_start_ns" = I(0),
@@ -169,6 +204,7 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 								},
 							)
 						}
+
 						growth := m.O {
 							"applicable" = B(runtime == "odin"),
 							"error" = S(""),
@@ -193,6 +229,7 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 								"initialized_free_indices" = I(32),
 							},
 						}
+
 						append(
 							&runs,
 							m.O {
@@ -227,12 +264,14 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 			}
 		}
 	}
+
 	binaries := m.O {
 		"odin"      = copy_witness(witness),
 		"go"        = copy_witness(witness),
 		"tokio"     = copy_witness(witness),
 		"generator" = copy_witness(witness),
 	}
+
 	report := m.O {
 		"schema_version" = I(1),
 		"complete" = B(true),
@@ -264,37 +303,54 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 			"max_error_fraction" = m.F(.1),
 		},
 	}
+
 	return {root, report, allocator}
 }
 
 inspect_case :: proc(t: ^testing.T, f: ^Fixture, accept: bool) -> m.V {
-	path := fmt.aprintf("%s/report.json", f.root); save(path, f.report)
-	old := context; context.allocator = f.output_allocator; defer context = old
+	path := fmt.aprintf("%s/report.json", f.root)
+	save(path, f.report)
+	old := context
+	context.allocator = f.output_allocator
+	defer context = old
 	summary, failure := m.Inspect_Report(path)
 	testing.expect(t, (failure == "") == accept, failure)
+
 	if !accept {
 		if failure == "" {
 			json.destroy_value(summary)
 		}; return N()
 	}
+
 	return summary
 }
 
 case_run :: proc(t: ^testing.T, kind: int) {
 	previous := context
-	arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&arena)
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
 	context.allocator = mem.dynamic_arena_allocator(&arena)
-	defer {context = previous; mem.dynamic_arena_destroy(&arena)}
-	f := fixture(previous.allocator); defer os.remove_all(f.root)
-	runs := arr(get(f.report, "runs")); run := runs[0]; cells := arr(get(run, "cells"))
+	defer {
+		context = previous
+		mem.dynamic_arena_destroy(&arena)
+	}
+
+	f := fixture(previous.allocator)
+	defer os.remove_all(f.root)
+	runs := arr(get(f.report, "runs"))
+	run := runs[0]
+	cells := arr(get(run, "cells"))
 	cell := cells[0]
+
 	switch kind {
 	case 0:
 		summary := inspect_case(t, &f, true)
 		defer json.destroy_value(summary, allocator = previous.allocator)
+
 		if _, valid := summary.(m.O); !valid {
 			return
 		}
+
 		testing.expect_value(t, m.whole(&m.Check{}, get(summary, "runs")), i64(72))
 		testing.expect_value(t, m.whole(&m.Check{}, get(summary, "cells")), i64(432))
 		measured := arr(get(summary, "measurements"))
@@ -302,15 +358,20 @@ case_run :: proc(t: ^testing.T, kind: int) {
 		variance := arr(get(summary, "variance"))
 		testing.expect(t, "host.cpu_one_core_percent" in obj(get(variance[0], "metrics")))
 		testing.expect_value(t, len(arr(get(summary, "growths"))), 72)
-		low := arr(get(summary, "low_load_after_growth")); testing.expect_value(t, len(low), 72)
+		low := arr(get(summary, "low_load_after_growth"))
+		testing.expect_value(t, len(low), 72)
 		testing.expect_value(t, m.number(&m.Check{}, get(low[0], "throughput_ratio")), f64(1))
 		testing.expect(t, !bool(get(summary, "parity_claim").(json.Boolean)))
 	case 1:
-		put(f.report, "complete", B(false)); _ = inspect_case(t, &f, false)
+		put(f.report, "complete", B(false))
+		_ = inspect_case(t, &f, false)
 	case 2:
-		put(f.report, "repetitions", I(2)); _ = inspect_case(t, &f, false)
+		put(f.report, "repetitions", I(2))
+		_ = inspect_case(t, &f, false)
 	case 3:
-		shortened := runs; resize(&shortened, len(shortened) - 1); put(f.report, "runs", shortened)
+		shortened := runs
+		resize(&shortened, len(shortened) - 1)
+		put(f.report, "runs", shortened)
 		_ = inspect_case(t, &f, false)
 	case 4:
 		put(arr(get(f.report, "inputs"))[0], "sha256", S(strings.repeat("0", 64)))
@@ -325,7 +386,8 @@ case_run :: proc(t: ^testing.T, kind: int) {
 		put(get(cell, "measurement_start_ack"), "phase", S("other"))
 		_ = inspect_case(t, &f, false)
 	case 8:
-		put(cell, "measurement_start_ack_ns", I(0)); _ = inspect_case(t, &f, false)
+		put(cell, "measurement_start_ack_ns", I(0))
+		_ = inspect_case(t, &f, false)
 	case 9:
 		put(get(cell, "measurement_start_ack"), "measurement_start_ns", I(1))
 		_ = inspect_case(t, &f, false)
@@ -336,33 +398,43 @@ case_run :: proc(t: ^testing.T, kind: int) {
 		put(get(cell, "generator_summary"), "measurement_end_ns", I(999))
 		_ = inspect_case(t, &f, false)
 	case 12:
-		put(get(cell, "generator_summary"), "elapsed_ns", I(1)); _ = inspect_case(t, &f, false)
+		put(get(cell, "generator_summary"), "elapsed_ns", I(1))
+		_ = inspect_case(t, &f, false)
 	case 13:
-		put(get(cell, "generator_summary"), "requests", I(9)); _ = inspect_case(t, &f, false)
+		put(get(cell, "generator_summary"), "requests", I(9))
+		_ = inspect_case(t, &f, false)
 	case 14:
-		put(get(cell, "generator_summary"), "error_count", I(1)); _ = inspect_case(t, &f, false)
+		put(get(cell, "generator_summary"), "error_count", I(1))
+		_ = inspect_case(t, &f, false)
 	case 15:
-		put(get(cell, "generator_summary"), "aborted", B(true)); _ = inspect_case(t, &f, false)
+		put(get(cell, "generator_summary"), "aborted", B(true))
+		_ = inspect_case(t, &f, false)
 	case 16:
-		put(cells[2], "measurement_start_ack_ns", I(6650000000)); _ = inspect_case(t, &f, false)
+		put(cells[2], "measurement_start_ack_ns", I(6650000000))
+		_ = inspect_case(t, &f, false)
 	case 17:
-		put(get(get(run, "growth"), "after"), "io", I(33)); _ = inspect_case(t, &f, false)
+		put(get(get(run, "growth"), "after"), "io", I(33))
+		_ = inspect_case(t, &f, false)
 	case 18:
-		put(get(run, "growth"), "command_start_ns", I(1)); _ = inspect_case(t, &f, false)
+		put(get(run, "growth"), "command_start_ns", I(1))
+		_ = inspect_case(t, &f, false)
 	case 19:
 		put(get(get(run, "growth"), "metrics"), "copied_io_bytes", I(0))
 		_ = inspect_case(t, &f, false)
 	case 20:
-		put(get(cells[5], "state_after"), "io_capacity", I(33)); _ = inspect_case(t, &f, false)
+		put(get(cells[5], "state_after"), "io_capacity", I(33))
+		_ = inspect_case(t, &f, false)
 	case 21:
-		put(get(cell, "state_after"), "active_connections", I(0)); _ = inspect_case(t, &f, false)
+		put(get(cell, "state_after"), "active_connections", I(0))
+		_ = inspect_case(t, &f, false)
 	case 22:
 		foreign_cells := arr(get(runs[24], "cells"))
 		put(get(foreign_cells[0], "state_before"), "io_capacity", I(0))
 		_ = inspect_case(t, &f, false)
 	case 23:
 		witness := get(f.report, "compiler")
-		put(f.report, "schema_version", I(2)); put(f.report, "clock", S("odin.monotonic_ns"))
+		put(f.report, "schema_version", I(2))
+		put(f.report, "clock", S("odin.monotonic_ns"))
 		put(f.report, "request_clock", S("odin.monotonic_since_process_start_ns"))
 		put(f.report, "boundary_method", S("odin-command-to-measured-line"))
 		put(f.report, "references_external", B(true))
@@ -376,19 +448,32 @@ case_run :: proc(t: ^testing.T, kind: int) {
 		rows := m.read_rows(&check, fmt.aprintf("%s/1024-cheap.jsonl", f.root))
 		put(rows[0], "end_ns", I(2000000001))
 		digest := rows_file(f.root, "outside.jsonl", rows)
-		put(cell, "requests_path", S("outside.jsonl")); put(cell, "requests_sha256", S(digest))
+		put(cell, "requests_path", S("outside.jsonl"))
+		put(cell, "requests_sha256", S(digest))
 		_ = inspect_case(t, &f, false)
 	}
 }
 
 @(test)
-complete_matrix_and_variance :: proc(t: ^testing.T) {case_run(t, 0)}
+complete_matrix_and_variance :: proc(t: ^testing.T) {
+	case_run(t, 0)
+}
 @(test)
-incomplete_matrix_rejected :: proc(t: ^testing.T) {for n in 1 ..= 3 {case_run(t, n)}}
+incomplete_matrix_rejected :: proc(t: ^testing.T) {
+	for n in 1 ..= 3 {
+		case_run(t, n)
+	}
+}
 @(test)
-input_hash_rejected :: proc(t: ^testing.T) {case_run(t, 4)}
+input_hash_rejected :: proc(t: ^testing.T) {
+	case_run(t, 4)
+}
 @(test)
-tool_dependency_hash_rejected :: proc(t: ^testing.T) {for n in 5 ..= 6 {case_run(t, n)}}
+tool_dependency_hash_rejected :: proc(t: ^testing.T) {
+	for n in 5 ..= 6 {
+		case_run(t, n)
+	}
+}
 @(test)
 acknowledgement_windows_and_denominators :: proc(t: ^testing.T) {
 	for n in 7 ..= 16 {
@@ -396,22 +481,44 @@ acknowledgement_windows_and_denominators :: proc(t: ^testing.T) {
 	}
 }
 @(test)
-growth_and_drain_constraints :: proc(t: ^testing.T) {for n in 17 ..= 21 {case_run(t, n)}}
+growth_and_drain_constraints :: proc(t: ^testing.T) {
+	for n in 17 ..= 21 {
+		case_run(t, n)
+	}
+}
 @(test)
-opaque_metrics_not_fabricated :: proc(t: ^testing.T) {case_run(t, 22)}
+opaque_metrics_not_fabricated :: proc(t: ^testing.T) {
+	case_run(t, 22)
+}
 @(test)
-native_clock_external_reference_schema :: proc(t: ^testing.T) {case_run(t, 23)}
+native_clock_external_reference_schema :: proc(t: ^testing.T) {
+	case_run(t, 23)
+}
 @(test)
-fresh_hash_does_not_hide_out_of_window_rows :: proc(t: ^testing.T) {case_run(t, 24)}
+fresh_hash_does_not_hide_out_of_window_rows :: proc(t: ^testing.T) {
+	case_run(t, 24)
+}
 @(test)
 nearest_rank_and_variance :: proc(t: ^testing.T) {
-	values: [100]f64; for &value, i in values {value = f64(i + 1)}
+	values: [100]f64
+
+	for &value, i in values {
+		value = f64(i + 1)
+	}
+
 	testing.expect_value(t, m.Percentile(values[:], .5), f64(50))
 	testing.expect_value(t, m.Percentile(values[:], .95), f64(95))
 	testing.expect_value(t, m.Percentile(values[:], .99), f64(99))
-	arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&arena)
-	old := context; context.allocator = mem.dynamic_arena_allocator(&arena)
-	defer {context = old; mem.dynamic_arena_destroy(&arena)}
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	old := context
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	defer {
+		context = old
+		mem.dynamic_arena_destroy(&arena)
+	}
+
 	result := m.Distribution([]f64{1, 1, 100})
-	check: m.Check; testing.expect(t, m.number(&check, get(result, "cv")) > 1)
+	check: m.Check
+	testing.expect(t, m.number(&check, get(result, "cv")) > 1)
 }

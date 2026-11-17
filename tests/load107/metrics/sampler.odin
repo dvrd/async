@@ -62,24 +62,31 @@ Read_Sample :: proc(pid: int) -> (Sample, string) {
 	if pid <= 0 || pid > int(max(i32)) {
 		return {}, "invalid process ID"
 	}
+
 	when ODIN_OS == .Darwin {
 		usage: Rusage
 		task: Task_Info
 		base: Timebase
+
 		if proc_pid_rusage(i32(pid), 0, &usage) != 0 {
 			return {}, "proc_pid_rusage failed"
 		}
+
 		if proc_pidinfo(i32(pid), 4, 0, &task, i32(size_of(task))) != i32(size_of(task)) {
 			return {}, "proc_pidinfo short or failed read"
 		}
+
 		if mach_timebase_info(&base) != 0 || base.numer == 0 || base.denom == 0 {
 			return {}, "invalid Mach timebase"
 		}
+
 		user := u128(usage.user) * u128(base.numer) / u128(base.denom)
 		system := u128(usage.system) * u128(base.numer) / u128(base.denom)
+
 		if user > u128(max(u64)) || system > u128(max(u64)) || task.threadnum < 1 {
 			return {}, "invalid CPU/thread counters"
 		}
+
 		return {
 				process_start_abstime = usage.start,
 				user_cpu_ticks = usage.user,
@@ -102,46 +109,60 @@ sample_pair :: proc(s: ^Sampler) -> string {
 	for pid, index in s.pids {
 		before := time.tick_now()._nsec
 		row, failure := s.reader(pid)
+
 		if failure != "" {
 			return failure
 		}
+
 		row.sample_ns = time.tick_now()._nsec
 		row.read_started_ns = before
 		if row.process_start_abstime == 0 ||
 		   s.identities[index] != 0 && s.identities[index] != row.process_start_abstime {
 			return "process identity changed"
 		}
+
 		s.identities[index] = row.process_start_abstime
 		row.pid = pid
 		row.role = "host" if index == 0 else "generator"
 		row.schema_version = 1
 		data, encode_error := json.marshal(row)
+
 		if encode_error != nil {
 			return "sample encoding failed"
 		}
+
 		defer delete(data)
 		written, write_error := os.write(s.output, data)
+
 		if write_error != nil || written != len(data) {
 			return "sample write failed"
 		}
+
 		count, newline_error := os.write_string(s.output, "\n")
+
 		if newline_error != nil || count != 1 {
 			return "sample write failed"
 		}
 	}
+
 	return ""
 }
 
 sample_worker :: proc(data: rawptr) {
 	s := cast(^Sampler)data
+
 	for !intrinsics.atomic_load(&s.stop) {
 		time.sleep(s.interval)
+
 		if intrinsics.atomic_load(&s.stop) {
 			break
 		}
+
 		failure := sample_pair(s)
+
 		if failure != "" {
-			s.failure = failure; break
+			s.failure = failure
+			break
 		}
 	}
 }
@@ -162,8 +183,7 @@ Start :: proc(
 	   interval > 50 * time.Millisecond {
 		return nil, "two positive PIDs and a 20-50ms sampling interval required"
 	}
-	if directory_error := os.make_directory_all(os.dir(path));
-	   directory_error != nil && directory_error != .Exist {
+	if directory_error := os.make_directory_all(os.dir(path)); directory_error != nil && directory_error != .Exist {
 		return nil, "sample directory creation failed"
 	}
 	output, open_error := os.open(path, {.Write, .Create, .Excl}, os.perm_number(0o600))
@@ -180,14 +200,18 @@ Start :: proc(
 	}
 	failure := sample_pair(s)
 	if failure != "" {
-		os.close(output); free(s); return nil, failure
+		os.close(output)
+		free(s)
+		return nil, failure
 	}
 	worker_context := context
 	worker_context.allocator = runtime.heap_allocator()
 	worker_context.temp_allocator = runtime.heap_allocator()
 	s.worker = thread.create_and_start_with_data(s, sample_worker, worker_context)
 	if s.worker == nil {
-		os.close(output); free(s); return nil, "sampler thread failed"
+		os.close(output)
+		free(s)
+		return nil, "sampler thread failed"
 	}
 	return s, ""
 }
@@ -197,27 +221,35 @@ Stop :: proc(s: ^Sampler) -> string {
 	if s == nil || s.worker == nil {
 		return "sampler not started"
 	}
+
 	previous := context
 	context.allocator = s.allocator
 	defer context = previous
 	intrinsics.atomic_store(&s.stop, true)
 	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+
 	for !thread.is_done(s.worker) {
 		if time.tick_now()._nsec >= deadline._nsec {
 			return "sampler did not stop"
 		}
+
 		time.sleep(time.Millisecond)
 	}
+
 	thread.join(s.worker)
 	thread.destroy(s.worker)
 	failure := s.failure
+
 	if failure == "" {
 		failure = sample_pair(s)
 	}
+
 	close_error := os.close(s.output)
 	free(s)
+
 	if close_error != nil && failure == "" {
 		return "sample output close failed"
 	}
+
 	return failure
 }

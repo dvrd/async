@@ -27,6 +27,7 @@ blocked_run :: proc(p: rawptr, ctx: pool.Work_Context) -> bool {
 	assert(sync.sema_wait_with_timeout(data.proceed, 3 * time.Second))
 	if pool.cancelled(ctx) do intrinsics.atomic_add(&data.counts.cancelled, 1)
 	data.result = 42
+
 	return true
 }
 
@@ -36,8 +37,12 @@ drop_payload :: proc(p: rawptr) {
 	free(data, data.allocator)
 }
 
-wake_count :: proc(p: rawptr) {intrinsics.atomic_add(&(cast(^Counts)p).wakes, 1)}
-drop_notice :: proc(p: rawptr) {intrinsics.atomic_add(&(cast(^Counts)p).notice_drops, 1)}
+wake_count :: proc(p: rawptr) {
+	intrinsics.atomic_add(&(cast(^Counts)p).wakes, 1)
+}
+drop_notice :: proc(p: rawptr) {
+	intrinsics.atomic_add(&(cast(^Counts)p).notice_drops, 1)
+}
 
 @(test)
 shutdown_notifies_while_work_is_still_blocked_and_released_owner_is_safe :: proc(t: ^testing.T) {
@@ -55,13 +60,15 @@ shutdown_notifies_while_work_is_still_blocked_and_released_owner_is_safe :: proc
 	notice := pool.Notification{&counts, wake_count, drop_notice}
 	p: pool.Pool
 	assert(pool.init(&p, {workers = 1, capacity = 2, allocator = allocator}) == .None)
-	handle, error := pool.submit(&p, &work, &notice); assert(error == .None)
+	handle, error := pool.submit(&p, &work, &notice)
+	assert(error == .None)
 	testing.expect_value(t, work.data, nil)
 	testing.expect_value(t, notice.data, nil)
 	assert(sync.sema_wait_with_timeout(&entered, time.Second))
 	pool.shutdown(&p)
 	testing.expect_value(t, intrinsics.atomic_load(&counts.wakes), 1)
-	view, result := pool.poll(handle); assert(result == .None)
+	view, result := pool.poll(handle)
+	assert(result == .None)
 	testing.expect_value(t, view.outcome, .Cancelled)
 	testing.expect_value(t, view.data, nil)
 	assert(pool.release(&handle) == .None)
@@ -81,10 +88,13 @@ shutdown_notifies_while_work_is_still_blocked_and_released_owner_is_safe :: proc
 
 wait_result :: proc(handle: pool.Handle) -> pool.View {
 	start := time.tick_now()
+
 	for {
-		view, error := pool.poll(handle); assert(error == .None)
+		view, error := pool.poll(handle)
+		assert(error == .None)
 		if view.outcome != .Pending do return view
-		assert(time.tick_since(start) < time.Second); thread.yield()
+		assert(time.tick_since(start) < time.Second)
+		thread.yield()
 	}
 }
 
@@ -94,12 +104,14 @@ immediate_run :: proc(p: rawptr, _: pool.Work_Context) -> bool {
 	assert(context.user_ptr == nil)
 	_ = make([]u8, 64, context.temp_allocator) // Must be reclaimed per call.
 	data.result = 42
+
 	return true
 }
 
 new_work :: proc(allocator: mem.Allocator, counts: ^Counts) -> pool.Work {
 	data := new(Payload, allocator)
 	data.allocator, data.counts = allocator, counts
+
 	return {data, immediate_run, drop_payload}
 }
 
@@ -109,35 +121,47 @@ retained_results_bound_admission_and_stale_handles_cannot_alias_reuse :: proc(t:
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	counts: Counts; p: pool.Pool
+	counts: Counts
+	p: pool.Pool
 	assert(pool.init(&p, {workers = 1, capacity = 1, allocator = allocator}) == .None)
 	work := new_work(allocator, &counts)
-	handle, error := pool.submit(&p, &work); assert(error == .None)
+	handle, error := pool.submit(&p, &work)
+	assert(error == .None)
 	view := wait_result(handle)
 	testing.expect_value(t, view.outcome, .Succeeded)
 	testing.expect_value(t, (cast(^Payload)view.data).result, 42)
 	testing.expect_value(t, pool.stats(&p).held, 1)
 	next := new_work(allocator, &counts)
 	_, error = pool.submit(&p, &next)
-	testing.expect_value(t, error, .Full); testing.expect(t, next.data != nil)
+	testing.expect_value(t, error, .Full)
+	testing.expect(t, next.data != nil)
 	alias := handle
 	assert(pool.release(&handle) == .None)
-	second, second_error := pool.submit(&p, &next); assert(second_error == .None)
-	_, stale := pool.poll(alias); testing.expect_value(t, stale, .Invalid_Handle)
+	second, second_error := pool.submit(&p, &next)
+	assert(second_error == .None)
+	_, stale := pool.poll(alias)
+	testing.expect_value(t, stale, .Invalid_Handle)
 	testing.expect_value(t, pool.release(&alias), .Invalid_Handle)
 	testing.expect_value(t, wait_result(second).outcome, .Succeeded)
 	old_epoch := second
-	pool.shutdown(&p); assert(pool.join(&p) == .None)
+	pool.shutdown(&p)
+	assert(pool.join(&p) == .None)
 	testing.expect_value(t, pool.destroy(&p), .Busy)
-	assert(pool.release(&second) == .None); assert(pool.destroy(&p) == .None)
+	assert(pool.release(&second) == .None)
+	assert(pool.destroy(&p) == .None)
 	assert(pool.init(&p, {workers = 1, capacity = 1, allocator = allocator}) == .None)
 	third_work := new_work(allocator, &counts)
-	third, e := pool.submit(&p, &third_work); assert(e == .None)
-	_, stale = pool.poll(old_epoch); testing.expect_value(t, stale, .Invalid_Handle)
+	third, e := pool.submit(&p, &third_work)
+	assert(e == .None)
+	_, stale = pool.poll(old_epoch)
+	testing.expect_value(t, stale, .Invalid_Handle)
 	testing.expect_value(t, wait_result(third).outcome, .Succeeded)
 	assert(pool.release(&third) == .None)
-	pool.shutdown(&p); assert(pool.join(&p) == .None); assert(pool.destroy(&p) == .None)
-	testing.expect_value(t, counts.runs, 3); testing.expect_value(t, counts.drops, 3)
+	pool.shutdown(&p)
+	assert(pool.join(&p) == .None)
+	assert(pool.destroy(&p) == .None)
+	testing.expect_value(t, counts.runs, 3)
+	testing.expect_value(t, counts.drops, 3)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -147,41 +171,51 @@ queued_cancel_and_expiry_skip_functions_and_keep_signal_delivery_exact :: proc(t
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	counts: [3]Counts; p: pool.Pool; entered, proceed: sync.Sema
+	counts: [3]Counts
+	p: pool.Pool
+	entered, proceed: sync.Sema
 	assert(pool.init(&p, {workers = 1, capacity = 3, allocator = allocator}) == .None)
 	first_work := new_work(allocator, &counts[0])
 	first_work.run = blocked_run
-	data := cast(^Payload)first_work.data; data.entered, data.proceed = &entered, &proceed
-	first, e := pool.submit(&p, &first_work); assert(e == .None)
+	data := cast(^Payload)first_work.data
+	data.entered, data.proceed = &entered, &proceed
+	first, e := pool.submit(&p, &first_work)
+	assert(e == .None)
 	assert(sync.sema_wait_with_timeout(&entered, time.Second))
 	second_work := new_work(allocator, &counts[1])
 	notice := pool.Notification{&counts[1], wake_count, drop_notice}
-	second, e2 := pool.submit(
-		&p,
-		&second_work,
-		&notice,
-		time.tick_add(time.tick_now(), 30 * time.Millisecond),
-	)
+	second, e2 := pool.submit(&p, &second_work, &notice, time.tick_add(time.tick_now(), 30 * time.Millisecond))
 	assert(e2 == .None)
 	time.sleep(40 * time.Millisecond)
-	view, e3 := pool.poll(second); assert(e3 == .None)
-	testing.expect_value(t, view.outcome, .Expired); testing.expect_value(t, view.data, nil)
-	assert(pool.cancel(second) == .None); assert(pool.release(&second) == .None)
+	view, e3 := pool.poll(second)
+	assert(e3 == .None)
+	testing.expect_value(t, view.outcome, .Expired)
+	testing.expect_value(t, view.data, nil)
+	assert(pool.cancel(second) == .None)
+	assert(pool.release(&second) == .None)
 	third_work := new_work(allocator, &counts[2])
 	notice = {&counts[2], wake_count, drop_notice}
-	third, e4 := pool.submit(&p, &third_work, &notice); assert(e4 == .None)
+	third, e4 := pool.submit(&p, &third_work, &notice)
+	assert(e4 == .None)
 	assert(pool.cancel(third) == .None)
 	testing.expect_value(t, wait_result(third).outcome, .Cancelled)
 	assert(pool.release(&third) == .None)
-	testing.expect_value(t, counts[1].wakes, 1); testing.expect_value(t, counts[2].wakes, 1)
+	testing.expect_value(t, counts[1].wakes, 1)
+	testing.expect_value(t, counts[2].wakes, 1)
 	sync.post(&proceed)
 	testing.expect_value(t, wait_result(first).outcome, .Succeeded)
 	assert(pool.release(&first) == .None)
-	pool.shutdown(&p); assert(pool.join(&p) == .None); assert(pool.destroy(&p) == .None)
+	pool.shutdown(&p)
+	assert(pool.join(&p) == .None)
+	assert(pool.destroy(&p) == .None)
+
 	for &count in counts[1:] {
-		testing.expect_value(t, count.runs, 0); testing.expect_value(t, count.drops, 1)
-		testing.expect_value(t, count.wakes, 1); testing.expect_value(t, count.notice_drops, 1)
+		testing.expect_value(t, count.runs, 0)
+		testing.expect_value(t, count.drops, 1)
+		testing.expect_value(t, count.wakes, 1)
+		testing.expect_value(t, count.notice_drops, 1)
 	}
+
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -210,24 +244,37 @@ notification_can_release_last_owner_without_freeing_its_active_callback :: proc(
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	counts: Counts; p: pool.Pool; entered, proceed: sync.Sema
+	counts: Counts
+	p: pool.Pool
+	entered, proceed: sync.Sema
 	assert(pool.init(&p, {workers = 1, capacity = 1, allocator = allocator}) == .None)
-	work := new_work(allocator, &counts); work.run = blocked_run
-	data := cast(^Payload)work.data; data.entered, data.proceed = &entered, &proceed
+	work := new_work(allocator, &counts)
+	work.run = blocked_run
+	data := cast(^Payload)work.data
+	data.entered, data.proceed = &entered, &proceed
 	signal := new(Release_Notice, allocator)
 	signal.allocator, signal.counts = allocator, &counts
 	notice := pool.Notification{signal, release_from_notice, free_release_notice}
-	handle, e := pool.submit(&p, &work, &notice); assert(e == .None)
-	signal.handle = handle; handle = {} // Transfer this one logical lease to the signal.
+	handle, e := pool.submit(&p, &work, &notice)
+	assert(e == .None)
+	signal.handle = handle
+	handle = {} // Transfer this one logical lease to the signal.
 	assert(sync.sema_wait_with_timeout(&entered, time.Second))
 	sync.post(&proceed)
 	start := time.tick_now()
+
 	for intrinsics.atomic_load(&counts.notice_drops) == 0 {
-		assert(time.tick_since(start) < time.Second); thread.yield()
+		assert(time.tick_since(start) < time.Second)
+		thread.yield()
 	}
-	pool.shutdown(&p); assert(pool.join(&p) == .None); assert(pool.destroy(&p) == .None)
-	testing.expect_value(t, counts.runs, 1); testing.expect_value(t, counts.drops, 1)
-	testing.expect_value(t, counts.wakes, 1); testing.expect_value(t, counts.notice_drops, 1)
+
+	pool.shutdown(&p)
+	assert(pool.join(&p) == .None)
+	assert(pool.destroy(&p) == .None)
+	testing.expect_value(t, counts.runs, 1)
+	testing.expect_value(t, counts.drops, 1)
+	testing.expect_value(t, counts.wakes, 1)
+	testing.expect_value(t, counts.notice_drops, 1)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -238,6 +285,7 @@ Worker_Probe :: struct {
 }
 forbidden_here :: proc(p: ^pool.Pool) -> bool {
 	local: pool.Pool
+
 	return(
 		pool.init(&local, {workers = 1, capacity = 1}) == .Wrong_Context &&
 		pool.join(p) == .Wrong_Context &&
@@ -247,6 +295,7 @@ forbidden_here :: proc(p: ^pool.Pool) -> bool {
 probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Worker_Probe)p
 	s.resume_ok = async.worker_thread_active() && forbidden_here(s.pool)
+
 	return .Done
 }
 probe_done :: proc(p: rawptr) {
@@ -264,13 +313,16 @@ blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: pr
 	s := Worker_Probe {
 		pool = &p,
 	}
+
 	s.task = {
 		data    = &s,
 		resume  = probe_resume,
 		on_done = probe_done,
 	}
+
 	assert(async.spawn(&r, &s.task).kind == .None)
-	assert(async.start(&r).kind == .None); assert(async.wait_idle(&r).kind == .None)
+	assert(async.start(&r).kind == .None)
+	assert(async.wait_idle(&r).kind == .None)
 	assert(async.destroy(&r).kind == .None)
 	testing.expect(t, s.resume_ok && s.done_ok)
 	work := pool.Work {
@@ -279,8 +331,12 @@ blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: pr
 			return pool.init(&local, {workers = 1, capacity = 1}) == .Wrong_Context
 		},
 	}
-	handle, error := pool.submit(&p, &work); assert(error == .None)
+
+	handle, error := pool.submit(&p, &work)
+	assert(error == .None)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
 	assert(pool.release(&handle) == .None)
-	pool.shutdown(&p); assert(pool.join(&p) == .None); assert(pool.destroy(&p) == .None)
+	pool.shutdown(&p)
+	assert(pool.join(&p) == .None)
+	assert(pool.destroy(&p) == .None)
 }

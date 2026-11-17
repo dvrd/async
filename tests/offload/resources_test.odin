@@ -23,43 +23,48 @@ resource_fixture_init :: proc(f: ^Resource_Fixture, jobs: u64 = 1) {
 	mem.tracking_allocator_init(&f.track, rt.heap_allocator(), rt.heap_allocator())
 	f.allocator = mem.tracking_allocator(&f.track)
 	f.metadata.backing = f.allocator
-	scope, error := budget.create_root(
-		{bytes = 128 * 1024, jobs = jobs},
-		{resource_metadata_allocate, &f.metadata},
-	)
-	assert(error == .None); f.global = scope
-	f.observer, error = budget.retain_scope(scope); assert(error == .None)
+	scope, error := budget.create_root({bytes = 128 * 1024, jobs = jobs}, {resource_metadata_allocate, &f.metadata})
+	assert(error == .None)
+	f.global = scope
+	f.observer, error = budget.retain_scope(scope)
+	assert(error == .None)
 	f.connection, error = budget.create_child(scope, {bytes = 128 * 1024, jobs = 2})
 	assert(error == .None)
 	f.first, error = budget.create_child(f.connection, {bytes = 64 * 1024, jobs = 1})
 	assert(error == .None)
 	f.second, error = budget.create_child(f.connection, {bytes = 64 * 1024, jobs = 1})
 	assert(error == .None)
+
 	for &lane in f.lanes {
-		assert(
-			pool.init_scoped(&lane, {workers = 1, capacity = 2, allocator = f.allocator}, scope) ==
-			.None,
-		)
+		assert(pool.init_scoped(&lane, {workers = 1, capacity = 2, allocator = f.allocator}, scope) == .None)
 	}
+
 	f.metadata.target = &f.lanes[0]
 }
 
 resource_usage :: proc(scope: budget.Scope) -> budget.Usage {
-	snapshot, error := budget.snapshot(scope); assert(error == .None)
+	snapshot, error := budget.snapshot(scope)
+	assert(error == .None)
+
 	return snapshot.used
 }
 
 release_original_scopes :: proc(f: ^Resource_Fixture) {
-	budget.release_scope(&f.first); budget.release_scope(&f.second)
-	budget.release_scope(&f.connection); budget.release_scope(&f.global)
+	budget.release_scope(&f.first)
+	budget.release_scope(&f.second)
+	budget.release_scope(&f.connection)
+	budget.release_scope(&f.global)
 }
 
 resource_fixture_finish :: proc(t: ^testing.T, f: ^Resource_Fixture) {
 	f.metadata.target = nil
+
 	for &lane in f.lanes {
-		pool.shutdown(&lane); assert(pool.join(&lane) == .None)
+		pool.shutdown(&lane)
+		assert(pool.join(&lane) == .None)
 		assert(pool.destroy(&lane) == .None)
 	}
+
 	release_original_scopes(f)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
 	budget.release_scope(&f.observer)
@@ -71,18 +76,17 @@ resource_fixture_finish :: proc(t: ^testing.T, f: ^Resource_Fixture) {
 @(test)
 shared_job_budget_survives_owner_cancel_and_bounds_other_lanes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
-	f: Resource_Fixture; resource_fixture_init(&f)
-	work := new_work(f.allocator, &f.counts[0]); work.run = resource_blocked_run
-	data := cast(^Payload)work.data; data.entered, data.proceed = &f.entered, &f.proceed
+	f: Resource_Fixture
+	resource_fixture_init(&f)
+	work := new_work(f.allocator, &f.counts[0])
+	work.run = resource_blocked_run
+	data := cast(^Payload)work.data
+	data.entered, data.proceed = &f.entered, &f.proceed
 	bytes := u64(size_of(Payload))
 	handle, error := pool.submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
 	assert(error == .None)
 	assert(sync.sema_wait_with_timeout(&f.entered, time.Second))
-	testing.expect_value(
-		t,
-		resource_usage(f.observer),
-		budget.Usage{bytes = bytes, jobs = 1, running = 1},
-	)
+	testing.expect_value(t, resource_usage(f.observer), budget.Usage{bytes = bytes, jobs = 1, running = 1})
 	next := new_work(f.allocator, &f.counts[1])
 	notice := pool.Notification{&f.counts[1], wake_count, drop_notice}
 	_, error = pool.submit_scoped(&f.lanes[1], &next, &notice, {}, f.second, bytes)
@@ -91,25 +95,18 @@ shared_job_budget_survives_owner_cancel_and_bounds_other_lanes :: proc(t: ^testi
 	testing.expect_value(t, pool.stats(&f.lanes[1]).retained, 0)
 	assert(pool.release(&handle) == .None)
 	release_original_scopes(&f)
-	testing.expect_value(
-		t,
-		resource_usage(f.observer),
-		budget.Usage{bytes = bytes, jobs = 1, running = 1},
-	)
+	testing.expect_value(t, resource_usage(f.observer), budget.Usage{bytes = bytes, jobs = 1, running = 1})
 	testing.expect_value(t, f.counts[0].drops, 0)
 	sync.post(&f.proceed)
-	pool.shutdown(&f.lanes[0]); assert(pool.join(&f.lanes[0]) == .None)
+	pool.shutdown(&f.lanes[0])
+	assert(pool.join(&f.lanes[0]) == .None)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
 	callbacks := sync.atomic_load(&f.metadata.free_calls)
 	testing.expect(t, callbacks > 0)
 	handle, error = pool.submit_scoped(&f.lanes[1], &next, &notice, {}, {}, bytes)
 	assert(error == .None)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
-	testing.expect_value(
-		t,
-		resource_usage(f.observer),
-		budget.Usage{bytes = bytes, jobs = 1, held = 1},
-	)
+	testing.expect_value(t, resource_usage(f.observer), budget.Usage{bytes = bytes, jobs = 1, held = 1})
 	assert(pool.release(&handle) == .None)
 	resource_fixture_finish(t, &f)
 }
@@ -128,7 +125,8 @@ resource_rejection_preserves_source_and_cannot_escape_pool_hierarchy :: proc(t: 
 		) =
 		pool.submit
 	testing.expect(t, legacy_init != nil && legacy_submit != nil)
-	f: Resource_Fixture; resource_fixture_init(&f)
+	f: Resource_Fixture
+	resource_fixture_init(&f)
 	other_root, error := budget.create_root({bytes = 4096, jobs = 1}, f.allocator)
 	assert(error == .None)
 	work := new_work(f.allocator, &f.counts[0])
@@ -145,7 +143,8 @@ resource_rejection_preserves_source_and_cannot_escape_pool_hierarchy :: proc(t: 
 	_, rejected = pool.submit_scoped(&f.lanes[0], &work, &notice, {}, f.second, 64 * 1024 + 1)
 	testing.expect_value(t, rejected, .Resource_Limit)
 	testing.expect(t, work.data != nil && notice.data != nil)
-	work.drop(work.data); notice.drop(notice.data)
+	work.drop(work.data)
+	notice.drop(notice.data)
 	budget.release_scope(&other_root)
 	resource_fixture_finish(t, &f)
 }
@@ -171,29 +170,26 @@ resource_metadata_allocate :: proc(
 		_ = pool.stats(state.target) // Final scope frees must be outside the pool mutex.
 		sync.atomic_add(&state.free_calls, 1)
 	}
-	return state.backing.procedure(
-		state.backing.data,
-		mode,
-		size,
-		alignment,
-		old_memory,
-		old_size,
-		location,
-	)
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 resource_blocked_run :: proc(p: rawptr, ctx: pool.Work_Context) -> bool {
-	snapshot, error := budget.snapshot(pool.resources(ctx)); assert(error == .None)
+	snapshot, error := budget.snapshot(pool.resources(ctx))
+	assert(error == .None)
 	assert(snapshot.used.jobs == 1 && snapshot.used.running == 1)
+
 	return blocked_run(p, ctx)
 }
 
 @(test)
 queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
-	f: Resource_Fixture; resource_fixture_init(&f, 2)
+	f: Resource_Fixture
+	resource_fixture_init(&f, 2)
 	bytes := u64(size_of(Payload))
-	work := new_work(f.allocator, &f.counts[0]); work.run = resource_blocked_run
-	data := cast(^Payload)work.data; data.entered, data.proceed = &f.entered, &f.proceed
+	work := new_work(f.allocator, &f.counts[0])
+	work.run = resource_blocked_run
+	data := cast(^Payload)work.data
+	data.entered, data.proceed = &f.entered, &f.proceed
 	first, error := pool.submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
 	assert(error == .None)
 	assert(sync.sema_wait_with_timeout(&f.entered, time.Second))
@@ -207,7 +203,8 @@ queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^tes
 	)
 	assert(budget.close(f.observer) == .None)
 	pool.shutdown(&f.lanes[0])
-	assert(pool.release(&first) == .None); assert(pool.release(&second) == .None)
+	assert(pool.release(&first) == .None)
+	assert(pool.release(&second) == .None)
 	release_original_scopes(&f)
 	testing.expect_value(
 		t,
@@ -233,18 +230,16 @@ resource_owner_is_not_leaked_on_partial_pool_initialization :: proc(t: ^testing.
 	scope, error := budget.create_root({bytes = 1024, jobs = 1}, backing)
 	assert(error == .None)
 	initial := track.current_memory_allocated
+
 	for fail_at in 1 ..= 6 {
 		state := Fail_Allocator{backing, 0, fail_at}
 		p: pool.Pool
-		error := pool.init_scoped(
-			&p,
-			{workers = 2, capacity = 3, allocator = {fail_allocation, &state}},
-			scope,
-		)
+		error := pool.init_scoped(&p, {workers = 2, capacity = 3, allocator = {fail_allocation, &state}}, scope)
 		expected: pool.Error = .Allocation_Failed if fail_at <= 4 else .Thread_Failed
 		testing.expect_value(t, error, expected)
 		testing.expect_value(t, track.current_memory_allocated, initial)
 	}
+
 	budget.release_scope(&scope)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
@@ -255,15 +250,19 @@ resource_temporary_run :: proc(p: rawptr, ctx: pool.Work_Context) -> bool {
 	bytes[0], bytes[255] = 42, 43
 	success := resource_blocked_run(p, ctx)
 	assert(bytes[0] == 42 && bytes[255] == 43)
+
 	return success
 }
 
 @(test)
 job_temporary_arena_is_charged_until_actual_call_return :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
-	f: Resource_Fixture; resource_fixture_init(&f)
-	work := new_work(f.allocator, &f.counts[0]); work.run = resource_temporary_run
-	data := cast(^Payload)work.data; data.entered, data.proceed = &f.entered, &f.proceed
+	f: Resource_Fixture
+	resource_fixture_init(&f)
+	work := new_work(f.allocator, &f.counts[0])
+	work.run = resource_temporary_run
+	data := cast(^Payload)work.data
+	data.entered, data.proceed = &f.entered, &f.proceed
 	bytes := u64(size_of(Payload))
 	handle, error := pool.submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
 	assert(error == .None)
@@ -275,7 +274,8 @@ job_temporary_arena_is_charged_until_actual_call_return :: proc(t: ^testing.T) {
 	testing.expect_value(t, resource_usage(f.observer), usage)
 	assert(budget.close(f.first) == .None)
 	sync.post(&f.proceed)
-	pool.shutdown(&f.lanes[0]); assert(pool.join(&f.lanes[0]) == .None)
+	pool.shutdown(&f.lanes[0])
+	assert(pool.join(&f.lanes[0]) == .None)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
 	resource_fixture_finish(t, &f)
 }
@@ -290,6 +290,7 @@ scoped_result_run :: proc(p: rawptr, _: pool.Work_Context) -> bool {
 	if error != nil do return false
 	bytes[0], bytes[1023] = 42, 43
 	result.allocator, result.bytes = context.allocator, bytes
+
 	return true
 }
 scoped_result_drop :: proc(p: rawptr) {
@@ -300,8 +301,10 @@ scoped_result_drop :: proc(p: rawptr) {
 
 @(test)
 implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: proc(t: ^testing.T) {
-	f: Resource_Fixture; resource_fixture_init(&f)
-	result := new(Scoped_Result, f.allocator); result.owner_allocator = f.allocator
+	f: Resource_Fixture
+	resource_fixture_init(&f)
+	result := new(Scoped_Result, f.allocator)
+	result.owner_allocator = f.allocator
 	work := pool.Work{result, scoped_result_run, scoped_result_drop}
 	bytes := u64(size_of(Scoped_Result))
 	handle, error := pool.submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)

@@ -14,11 +14,13 @@ import "core:time"
 
 count_fds :: proc() -> int {
 	count := 0
+
 	for fd in 0 ..< 1024 {
 		if posix.fcntl(posix.FD(fd), .GETFD) >= 0 {
 			count += 1
 		}
 	}
+
 	return count
 }
 
@@ -26,25 +28,34 @@ main :: proc() {
 	assert(len(os.args) >= 2)
 	mode := os.args[1]
 	external: net.Endpoint
+
 	if mode == "backlog" {
-		port, ok := strconv.parse_int(os.args[2]); assert(ok); external = {net.IP4_Loopback, port}
+		port, ok := strconv.parse_int(os.args[2])
+		assert(ok)
+		external = {net.IP4_Loopback, port}
 	}
+
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
 	defer mem.tracking_allocator_destroy(&tracker)
 	before := count_fds()
 	pending_count, successes, failures, timeouts, cancellations := 0, 0, 0, 0, 0
+
 	for iteration in 0 ..< 12 {
 		endpoint := external
 		listener: net.TCP_Socket
+
 		if mode != "backlog" {
 			error: net.Network_Error
-			listener, error = net.listen_tcp({net.IP4_Loopback, 0}); assert(error == nil)
+			listener, error = net.listen_tcp({net.IP4_Loopback, 0})
+			assert(error == nil)
 			endpoint, _ = net.bound_endpoint(listener)
+
 			if mode == "refusal" {
 				net.close(listener)
 			}
 		}
+
 		r: async.Runtime
 		assert(
 			async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1, allocator = mem.tracking_allocator(&tracker)}).kind ==
@@ -56,52 +67,61 @@ main :: proc() {
 			done, pending: int,
 			result:        async.Error_Kind,
 		}
+
 		state: State
 		task := async.Task {
 			data = &state,
 			resume = proc(p: rawptr) -> async.Resume_Result {
 				v := cast(^State)p
 				stream, error := async.finish_connect(v.connecting)
+
 				if error.kind == .Pending {
-					v.pending += 1; return .Waiting
+					v.pending += 1
+					return .Waiting
 				}
+
 				v.result = error.kind
+
 				if error.kind == .None {
 					v.stream = stream
 				}
+
 				return .Done
 			},
 			on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
 		}
+
 		assert(async.register(&r, &task).kind == .None)
 		duration := time.Second
+
 		if mode == "elapsed" {
 			duration = time.Millisecond
 		}
+
 		if mode == "backlog" {
 			duration = 20 * time.Millisecond
 		}
-		connecting, error := async.begin_connect(
-			&r,
-			&task,
-			endpoint,
-			async.deadline_after(&r, duration),
-		)
+
+		connecting, error := async.begin_connect(&r, &task, endpoint, async.deadline_after(&r, duration))
 		state.connecting = connecting
+
 		if error.kind == .None {
 			if mode == "elapsed" {
 				time.sleep(2 * time.Millisecond)
 			}
+
 			if mode == "cancel" {
 				async.cancel(&r, &task)
 			} else {
 				async.wake(&r, &task)
 			}
+
 			async.start(&r)
 			started := time.tick_now()
 			for intrinsics.atomic_load(&state.done) ==
 			    0 {assert(time.tick_since(started) < time.Second); thread.yield()}
 			async.wait_idle(&r)
+
 			if mode == "cancel" {
 				assert(async.close_connect(connecting).kind == .Closed)
 			} else if mode == "elapsed" {
@@ -111,7 +131,9 @@ main :: proc() {
 			} else if mode == "refusal" {
 				assert(state.result == .Network_Error)
 			}
+
 			pending_count += state.pending
+
 			if mode == "cancel" {
 				cancellations += 1
 			} else if state.result == .None {
@@ -119,6 +141,7 @@ main :: proc() {
 			} else {
 				failures += 1
 			}
+
 			if state.result == .Timeout {
 				timeouts += 1
 			}
@@ -126,17 +149,18 @@ main :: proc() {
 			assert(error.kind == .Network_Error && (mode == "refusal" || mode == "backlog"))
 			failures += 1
 		}
+
 		assert(len(r.scheduler.threads) == 2, "connect changed fixed worker count")
 		async.destroy(&r)
+
 		if mode != "refusal" && mode != "backlog" {
 			net.close(listener)
 		}
+
 		assert(count_fds() == before, "connect lifecycle leaked a native descriptor")
-		assert(
-			tracker.current_memory_allocated == 0,
-			"connect lifecycle retained allocator storage",
-		)
+		assert(tracker.current_memory_allocated == 0, "connect lifecycle retained allocator storage")
 	}
+
 	fmt.println(
 		mode,
 		"attempts",

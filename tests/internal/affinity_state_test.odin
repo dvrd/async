@@ -11,12 +11,14 @@ affinity_queue_selects_earliest_eligible_without_reordering_skipped_tasks :: pro
 		{affinity_worker = 22},
 		{affinity_worker = 11},
 	}
+
 	storage: [7]^Task
 	s := Scheduler {
 		ready = storage[:],
 		head  = 5,
 		count = 5,
 	}
+
 	for &task, i in tasks do s.ready[(s.head + i) % len(s.ready)] = &task
 	testing.expect_value(t, take_ready_locked(&s, 33), &tasks[2])
 	testing.expect_value(t, take_ready_locked(&s, 22), &tasks[1])
@@ -37,6 +39,7 @@ stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^test
 	r := Reactor {
 		slots = storage[:],
 	}
+
 	p := &storage[0]
 	e := stream_wait_locked(&r, p, {.Read, .Write}, 100)
 	testing.expect_value(t, e.kind, .Pending)

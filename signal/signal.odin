@@ -31,6 +31,7 @@ create :: proc(runtime: ^async.Runtime, task: ^async.Task) -> (Signal, bool) {
 	state, error := new(State, allocator)
 	if error != nil || state == nil do return {}, false
 	state.references, state.runtime, state.task, state.allocator = 1, runtime, task, allocator
+
 	return {state}, true
 }
 
@@ -41,6 +42,7 @@ retain :: proc(source: Signal) -> (Signal, bool) {
 	assert(state.references > 0 && state.references < max(int))
 	state.references += 1
 	sync.unlock(&state.mu)
+
 	return source, true
 }
 
@@ -52,6 +54,7 @@ wake :: proc(source: Signal) -> bool {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
 	if state.task == nil do return false
+
 	return async.wake(state.runtime, state.task)
 }
 

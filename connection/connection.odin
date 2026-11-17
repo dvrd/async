@@ -53,21 +53,17 @@ Operation :: struct {
 
 // Initialize the independent loop owner from its running task, then bind one
 // stream. A failed bind leaves the stream and executor available to the caller.
-init_executor :: proc(
-	e: ^Executor,
-	r: ^async.Runtime,
-	task: ^async.Task,
-	budget: async.Deadline = {},
-) -> async.Error {
+init_executor :: proc(e: ^Executor, r: ^async.Runtime, task: ^async.Task, budget: async.Deadline = {}) -> async.Error {
 	if e == nil || r == nil || task == nil do return {kind = .Invalid_Config}
 	if e._self != nil do return {kind = .Already_Initialized}
 	if !async.is_current_task(task) || task.runtime != r do return {kind = .Wrong_Task}
 	if task.on_cancel == nil do return {kind = .Invalid_Config}
 	now := async.deadline_after(r, 0)
-	if (budget.epoch == 0 && budget.at != 0) ||
-	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
+
+	if (budget.epoch == 0 && budget.at != 0) || (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
 		return {kind = .Invalid_Config}
 	}
+
 	if budget.epoch != 0 && budget.at <= now.at do return {kind = .Timeout}
 	id, error := async.pin_current_task()
 	if error.kind != .None do return error
@@ -80,6 +76,7 @@ init_executor :: proc(
 		_wall    = time.now(),
 		_budget  = budget,
 	}
+
 	return {}
 }
 
@@ -92,18 +89,15 @@ init_transport :: proc(s: ^Transport, e: ^Executor, socket: async.Socket) -> asy
 		_executor = e,
 		_socket   = socket,
 	}
+
 	e._active, e._bound = s, true
+
 	return {}
 }
 
 @(private)
 owns_executor :: proc(e: ^Executor) -> bool {
-	return(
-		e != nil &&
-		e._self == e &&
-		async.is_current_task(e._task) &&
-		sync.current_thread_id() == e._thread \
-	)
+	return e != nil && e._self == e && async.is_current_task(e._task) && sync.current_thread_id() == e._thread
 }
 
 @(private)
@@ -113,6 +107,7 @@ owns :: proc(s: ^Transport) -> bool {
 
 stream :: proc(s: ^Transport) -> net.Async_Connection {
 	if !owns(s) do return {}
+
 	return {data = s, submit = submit, cancel = cancel}
 }
 
@@ -120,6 +115,7 @@ stream :: proc(s: ^Transport) -> net.Async_Connection {
 // schedules; the bounded queue must not be used as a general application queue.
 executor :: proc(s: ^Executor) -> net.Async_Executor {
 	if !owns_executor(s) do return {}
+
 	return {data = s, schedule = schedule}
 }
 
@@ -140,6 +136,7 @@ wall_budget :: proc(s: ^Executor) -> time.Time {
 	budget := effective_budget(s)
 	if budget.epoch == 0 do return {}
 	ns := i128(time.time_to_unix_nano(s._wall)) + i128(budget.at) - i128(s._anchor.at)
+
 	return time.Time{_nsec = i64(clamp(ns, i128(min(i64)), i128(max(i64))))}
 }
 
@@ -152,15 +149,15 @@ Clock_Sample :: struct {
 @(private)
 monotonic_deadline :: proc(s: ^Executor, wall: time.Time, sample: Clock_Sample) -> i64 {
 	at := i64(0)
+
 	if wall != (time.Time{}) {
-		ns :=
-			i128(sample.at) +
-			i128(time.time_to_unix_nano(wall)) -
-			i128(time.time_to_unix_nano(sample.wall))
+		ns := i128(sample.at) + i128(time.time_to_unix_nano(wall)) - i128(time.time_to_unix_nano(sample.wall))
 		at = i64(clamp(ns, i128(1), i128(max(i64))))
 	}
+
 	budget := effective_budget(s)
 	if budget.epoch != 0 && (at == 0 || budget.at < at) do at = budget.at
+
 	return at
 }
 
@@ -170,9 +167,11 @@ budget_error :: proc(s: ^Executor) -> net.Connection_Error {
 	if !owns_executor(s) do return {kind = .Invalid_Connection}
 	if async.cancelled(s._task) do return {kind = .Cancelled}
 	budget := effective_budget(s)
+
 	if budget.epoch != 0 && async.deadline_after(s._runtime, 0).at >= budget.at {
 		return {kind = .Timeout}
 	}
+
 	return {}
 }
 
@@ -201,9 +200,11 @@ submit :: proc(
 		return {kind = .Invalid_Operation}
 	}
 	if channel.op != nil do return {kind = .Operation_Pending}
-	sample := Clock_Sample{at = async.deadline_after(s._executor._runtime, 0).at}
- sample.wall = time.now()
- channel^ = {
+	sample := Clock_Sample {
+		at = async.deadline_after(s._executor._runtime, 0).at,
+	}
+	sample.wall = time.now()
+	channel^ = {
 		op       = op,
 		buffer   = buffer,
 		deadline = monotonic_deadline(s._executor, deadline, sample),
@@ -222,12 +223,15 @@ submit :: proc(
 cancel :: proc(p: rawptr, op: ^net.Async_Operation) -> net.Connection_Error {
 	s := cast(^Transport)p
 	if !owns(s) do return {kind = .Invalid_Connection}
+
 	if op == nil || !op.pending || op._owner != s || op.kind == .Close {
 		return {kind = .Invalid_Operation}
 	}
+
 	channel := &s._read if op.kind == .Read else &s._write
 	if channel.op != op do return {kind = .Invalid_Operation}
 	finish_pending(channel, {kind = .Cancelled})
+
 	return {}
 }
 
@@ -246,10 +250,12 @@ emit :: proc(s: ^Executor, channel: ^Operation) {
 		count = channel.count,
 		err   = channel.error,
 	}
+
 	channel^ = {}
 	op.pending, op._owner, op._backend, op.result = false, nil, nil, result
 	callback := op.callback
 	s.callbacks += 1
+
 	switch op.kind {
 	case .Read:
 		s.read_callbacks += 1
@@ -258,36 +264,44 @@ emit :: proc(s: ^Executor, channel: ^Operation) {
 	case .Close:
 		s.close_callbacks += 1
 	}
+
 	callback(op) // No access to op after callback; it may reuse or free that storage.
 }
 
 @(private)
 progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 	if channel.op == nil || channel.done do return
-	if channel.deadline > 0 &&
-	   async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
+
+	if channel.deadline > 0 && async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
 		finish_pending(channel, {kind = .Timeout})
 		return
 	}
+
 	if len(channel.buffer) == channel.count {
 		channel.done = true
 		return
 	}
+
 	n: int
 	error: async.Error
+
 	if write {
 		n, error = async.write(s._socket, channel.buffer[channel.count:])
 	} else {
 		n, error = async.read(s._socket, channel.buffer)
 	}
+
 	if n < 0 || n > len(channel.buffer) - channel.count {
 		finish_pending(channel, {kind = .Invalid_Count})
 		return
 	}
-	if write && error.kind == .None && n > 0 && n < len(channel.buffer)-channel.count {
+
+	if write && error.kind == .None && n > 0 && n < len(channel.buffer) - channel.count {
 		s._executor.partial_writes += 1
 	}
+
 	channel.count += n
+
 	if error.kind == .Pending {
 		if write {
 			s._executor.write_waits += 1
@@ -295,10 +309,12 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 
 		return
 	}
+
 	if error.kind != .None {
 		finish_pending(channel, translate(error, write))
 		return
 	}
+
 	if !write || channel.count == len(channel.buffer) do channel.done = true
 }
 
@@ -328,16 +344,21 @@ translate :: proc(error: async.Error, write: bool) -> net.Connection_Error {
 drive :: proc(e: ^Executor) -> async.Resume_Result {
 	assert(owns_executor(e) && !e._driving)
 	e._driving = true
-	defer {e._driving = false}
+	defer {
+		e._driving = false
+	}
+
 	e.resumes += 1
 	jobs := e._count
 	s := e._active
+
 	if s != nil {
 		read_ready := s._read.op != nil && s._read.done
 		write_ready := s._write.op != nil && s._write.done
 		if read_ready do emit(e, &s._read)
 		if write_ready do emit(e, &s._write)
 	}
+
 	for _ in 0 ..< jobs {
 		job := e._jobs[e._head]
 		e._jobs[e._head] = {}
@@ -345,18 +366,23 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 		e._count -= 1
 		job.callback(job.data)
 	}
+
 	if s != nil {
 		progress(s, &s._read, false)
 		progress(s, &s._write, true)
+
 		if s._closing && !s._closed {
 			error := async.close(s._socket)
+
 			if error.kind != .None && error.kind != .Closed {
 				s.close_error = {
 					kind = .Close_Failed,
 				}
 			}
+
 			s._closed = true
 		}
+
 		if s._close.op != nil && s._closed && s._read.op == nil && s._write.op == nil {
 			if s._close.done && e._count == 0 {
 				// Raw close is the last use of Transport. The callback may free it and
@@ -370,11 +396,14 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 			}
 		}
 	}
+
 	if local_work(e) {
 		e.queue_hops += 1
 		return .Yield
 	}
+
 	if s == nil do return .Waiting
+
 	return suspend(s)
 }
 
@@ -383,6 +412,7 @@ local_work :: proc(e: ^Executor) -> bool {
 	if e._count > 0 do return true
 	s := e._active
 	if s == nil do return false
+
 	return(
 		(s._read.op != nil && s._read.done) ||
 		(s._write.op != nil && s._write.done) ||
@@ -397,28 +427,31 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 	if !read && !write do return .Waiting
 	deadline := i64(0)
 	if read do deadline = s._read.deadline
+
 	if write && s._write.deadline > 0 && (deadline == 0 || s._write.deadline < deadline) {
 		deadline = s._write.deadline
 	}
+
 	// One earliest wake only. Individual operation deadlines are checked by
 	// progress, so the earlier direction never expires the other operation.
 	error := async.wait_stream(s._socket, read, write)
+
 	if error.kind == .None {
 		s._executor.queue_hops += 1
 		return .Yield
 	}
+
 	if error.kind != .Pending {
 		finish_pending(&s._read, translate(error, false))
 		finish_pending(&s._write, translate(error, true))
 		return .Yield
 	}
+
 	if deadline > 0 {
-		error = async.sleep_until_earlier(
-			s._executor._runtime,
-			{epoch = s._executor._anchor.epoch, at = deadline},
-		)
+		error = async.sleep_until_earlier(s._executor._runtime, {epoch = s._executor._anchor.epoch, at = deadline})
 		if error.kind != .Pending do return .Yield
 	}
+
 	return .Waiting
 }
 
@@ -435,6 +468,7 @@ abort :: proc(e: ^Executor) {
 
 quiescent :: proc(e: ^Executor) -> bool {
 	assert(owns_executor(e))
+
 	return e._bound && e._active == nil && e._count == 0
 }
 
@@ -449,6 +483,7 @@ set_request_budget :: proc(e: ^Executor, budget: async.Deadline) -> async.Error 
 	if e._driving || e._count != 0 do return {kind = .Task_Busy}
 	s := e._active
 	if e._bound && s == nil do return {kind = .Closed}
+
 	if s != nil {
 		if s._closing || s._closed do return {kind = .Closed}
 		// A completed slot is still borrowed until its callback is emitted.
@@ -458,17 +493,19 @@ set_request_budget :: proc(e: ^Executor, budget: async.Deadline) -> async.Error 
 	}
 
 	now := async.deadline_after(e._runtime, 0)
-	if (budget.epoch == 0 && budget.at != 0) ||
-	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
+
+	if (budget.epoch == 0 && budget.at != 0) || (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
 		return {kind = .Invalid_Config}
 	}
+
 	// An expired old request can be replaced after drain; an expired lifetime
 	// cannot. No accepted operation deadline or cancellation state is changed.
-	if (e._budget.epoch != 0 && e._budget.at <= now.at) ||
-	   (budget.epoch != 0 && budget.at <= now.at) {
+	if (e._budget.epoch != 0 && e._budget.at <= now.at) || (budget.epoch != 0 && budget.at <= now.at) {
 		return {kind = .Timeout}
 	}
+
 	e._request_budget = budget
+
 	return {}
 }
 
@@ -476,9 +513,11 @@ set_request_budget :: proc(e: ^Executor, budget: async.Deadline) -> async.Error 
 effective_budget :: proc(e: ^Executor) -> async.Deadline {
 	budget := e._budget
 	request := e._request_budget
+
 	if request.epoch != 0 && (budget.epoch == 0 || request.at < budget.at) {
 		budget = request
 	}
+
 	return budget
 }
 
@@ -487,9 +526,18 @@ effective_budget :: proc(e: ^Executor) -> async.Deadline {
 // operation idleness separately before using Empty to permit another exchange;
 // bytes or closure can still arrive after the observation. No drive, wait,
 // callback, allocation, deadline replacement or adapter mutation occurs here.
-probe_stream :: proc(s:^Transport)->(async.Stream_Probe,async.Error) {
- if s==nil || s._self!=s || s._executor==nil {return .Invalid,{kind=.Invalid_Config}}
- if !owns(s) {return .Invalid,{kind=.Wrong_Task}}
- if s._closing || s._closed {return .Invalid,{kind=.Closed}}
- return async.probe_stream(s._socket)
+probe_stream :: proc(s: ^Transport) -> (async.Stream_Probe, async.Error) {
+	if s == nil || s._self != s || s._executor == nil {
+		return .Invalid, {kind = .Invalid_Config}
+	}
+
+	if !owns(s) {
+		return .Invalid, {kind = .Wrong_Task}
+	}
+
+	if s._closing || s._closed {
+		return .Invalid, {kind = .Closed}
+	}
+
+	return async.probe_stream(s._socket)
 }

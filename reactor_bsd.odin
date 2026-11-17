@@ -17,6 +17,7 @@ when ODIN_OS == .Darwin {
 		udata:  u64,
 		ext:    [2]u64,
 	}
+
 	foreign import system "system:System"
 	foreign system {
 		@(link_name = "kevent64")
@@ -37,6 +38,7 @@ reactor_kevent :: proc(
 		when ODIN_OS == .Darwin {
 			cb: [2]KEvent64
 			eb: [128]KEvent64
+
 			for event, i in changes do cb[i] = {
 				ident  = u64(event.ident),
 				filter = i16(event.filter),
@@ -44,10 +46,8 @@ reactor_kevent :: proc(
 				fflags = transmute(u32)event.fflags,
 				udata  = u64(uintptr(event.udata)),
 			}
-			flags :=
-				c.uint(1) if \
-					timeout != nil && timeout.tv_sec == 0 && timeout.tv_nsec == 0 else \
-					c.uint(0)
+
+			flags := c.uint(1) if timeout != nil && timeout.tv_sec == 0 && timeout.tv_nsec == 0 else c.uint(0)
 			n := kernel_kevent64(
 				r.kernel,
 				raw_data(cb[:]),
@@ -57,8 +57,10 @@ reactor_kevent :: proc(
 				flags,
 				timeout,
 			)
+
 			if n < 0 {
 				err := posix.errno()
+
 				if err == .EINTR {
 					if len(changes) > 0 {
 						continue
@@ -66,8 +68,10 @@ reactor_kevent :: proc(
 
 					return 0, {}
 				}
+
 				return 0, {kind = .System_Error, system_code = i32(err)}
 			}
+
 			for &event, i in events[:n] do event = {
 				ident  = uintptr(eb[i].ident),
 				filter = kq.Filter(eb[i].filter),
@@ -75,9 +79,11 @@ reactor_kevent :: proc(
 				data   = c.long(eb[i].data),
 				udata  = rawptr(uintptr(eb[i].udata)),
 			}
+
 			return int(n), {}
 		} else {
 			n, err := kq.kevent(kq.KQ(r.kernel), changes, events, timeout)
+
 			if err == .EINTR {
 				if len(changes) > 0 {
 					continue
@@ -85,6 +91,7 @@ reactor_kevent :: proc(
 
 				return 0, {}
 			}
+
 			if err != nil do return 0, {kind = .System_Error, system_code = i32(err)}
 			return int(n), {}
 		}
@@ -98,26 +105,19 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	change := [1]kq.KEvent{{ident = 0, filter = .User, flags = {.Add, .Clear}}}
 	zero: posix.timespec
 	_, result := reactor_kevent(r, change[:], nil, &zero)
+
 	return result
 }
 
 reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
 	changes := [2]kq.KEvent {
-		{
-			ident = uintptr(socket),
-			filter = .Read,
-			flags = {.Add, .Clear},
-			udata = rawptr(uintptr(token)),
-		},
-		{
-			ident = uintptr(socket),
-			filter = .Write,
-			flags = {.Add, .Clear},
-			udata = rawptr(uintptr(token)),
-		},
+		{ident = uintptr(socket), filter = .Read, flags = {.Add, .Clear}, udata = rawptr(uintptr(token))},
+		{ident = uintptr(socket), filter = .Write, flags = {.Add, .Clear}, udata = rawptr(uintptr(token))},
 	}
+
 	zero: posix.timespec
 	_, err := reactor_kevent(r, changes[:], nil, &zero)
+
 	return err
 }
 
@@ -125,29 +125,26 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	change := [1]kq.KEvent{{ident = 0, filter = .User, fflags = {user = {.Trigger}}}}
 	zero: posix.timespec
 	_, err := reactor_kevent(r, change[:], nil, &zero)
+
 	return err
 }
 
-reactor_kernel_wait :: proc(
-	r: ^Reactor,
-	output: []Ready_Event,
-	timeout: time.Duration,
-) -> (
-	int,
-	Error,
-) {
+reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Duration) -> (int, Error) {
 	events: [128]kq.KEvent
 	ts: posix.timespec
 	ptr: ^posix.timespec
+
 	if timeout >= 0 {
 		ts = {
 			tv_sec  = posix.time_t(timeout / time.Second),
 			tv_nsec = c.long(timeout % time.Second),
 		}; ptr = &ts
 	}
+
 	n, err := reactor_kevent(r, nil, events[:], ptr)
 	if err.kind != .None do return 0, err
 	count := 0
+
 	for event in events[:n] {
 		if event.filter == .User do continue
 		if .Error in event.flags do return 0, {kind = .System_Error, system_code = i32(event.data)}
@@ -158,8 +155,10 @@ reactor_kernel_wait :: proc(
 			token      = u64(uintptr(event.udata)),
 			directions = directions,
 		}
+
 		count += 1
 	}
+
 	return count, {}
 }
 
