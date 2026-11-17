@@ -349,6 +349,10 @@ dns_put16 :: proc(p: []u8, i, v: int) {p[i] = u8(v >> 8); p[i + 1] = u8(v)}
 @(private)
 dns_lower :: proc(c: u8) -> u8 {return c + 32 if c >= 'A' && c <= 'Z' else c}
 @(private)
+dns_label_byte :: proc(c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+}
+@(private)
 dns_equal :: proc(a, b: ^DNS_Name) -> bool {
 	if a.count != b.count do return false
 	for i in 0 ..< a.count {if dns_lower(a.bytes[i]) != dns_lower(b.bytes[i]) do return false}
@@ -364,7 +368,7 @@ dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 		if c == '.' {
 			if label == 0 || label > 63 do return false; label = 0
 		} else {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') do return false
+			if !dns_label_byte(c) do return false
 			label += 1
 		}
 		out.bytes[i] = dns_lower(c)
@@ -400,7 +404,7 @@ dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
 		}
 		if n + v > 253 do return 0, false
 		for c in p[cur + 1:cur + 1 + v] {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') do return 0, false
+			if !dns_label_byte(c) do return 0, false
 		}
 		copy(out.bytes[n:n + v], p[cur + 1:cur + 1 + v]); n += v
 		if !jumped do used += v + 1
@@ -533,23 +537,15 @@ begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query) -> DNS_Error {
 	if d == nil || q == nil || q._self != q do return {status = .Invalid_Config}
 	if d._self != nil && !d._done do return {status = .Busy}
 	region := dns_region(d, size_of(DNS_Connect))
-	if dns_overlap(region, dns_region(q, size_of(DNS_Query))) ||
-	   dns_overlap(region, dns_region(raw_data(q._work.tx), len(q._work.tx))) ||
-	   dns_overlap(region, dns_region(raw_data(q._work.rx), len(q._work.rx))) ||
-	   dns_overlap(
-		   region,
-		   dns_region(raw_data(q._work.aliases), len(q._work.aliases) * size_of(DNS_Name)),
-	   ) ||
-	   dns_overlap(
-		   region,
-		   dns_region(
-			   raw_data(q._work.results),
-			   len(q._work.results) * size_of(q._work.results[0]),
-		   ),
-	   ) ||
-	   dns_overlap(region, dns_region(raw_data(q._ids), len(q._ids) * size_of(u16))) {
-		return {status = .Invalid_Config}
+	borrowed := [6]DNS_Region {
+		dns_region(q, size_of(DNS_Query)),
+		dns_region(raw_data(q._work.tx), len(q._work.tx)),
+		dns_region(raw_data(q._work.rx), len(q._work.rx)),
+		dns_region(raw_data(q._work.aliases), len(q._work.aliases) * size_of(DNS_Name)),
+		dns_region(raw_data(q._work.results), len(q._work.results) * size_of(net.Endpoint)),
+		dns_region(raw_data(q._ids), len(q._ids) * size_of(u16)),
 	}
+	for b in borrowed {if dns_overlap(region, b) do return {status = .Invalid_Config}}
 	d^ = DNS_Connect {
 		_self             = d,
 		_query            = q,

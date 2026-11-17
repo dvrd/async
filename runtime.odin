@@ -134,7 +134,10 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 // Registration does not queue the task. Initialize its state and sockets,
 // then wake it. Task/data storage must remain stable while registered.
 register :: proc(r: ^Runtime, task: ^Task) -> Error {
-	return {kind = _scheduler_register(&r.scheduler, task)}
+	s := &r.scheduler
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+	return {kind = _scheduler_register_locked(s, task)}
 }
 
 spawn :: proc(r: ^Runtime, task: ^Task) -> Error {
@@ -280,46 +283,60 @@ join :: proc(r: ^Runtime) -> Error {
 	return r.last_error
 }
 
+// Waits for the current queue and callbacks, not tasks waiting on external I/O.
+// External producers may submit more work after this returns.
 wait_idle :: proc(r: ^Runtime) -> Error {
 	if _worker_runtime == r do return {kind = .Would_Deadlock}
-	return {kind = _scheduler_wait_idle(&r.scheduler)}
+	s := &r.scheduler
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+	if !s.initialized do return {kind = .Not_Initialized}
+	if !s.started do return {kind = .Not_Started}
+	for s.count != 0 || s.active != 0 {
+		sync.cond_wait(&s.state_changed, &s.mu)
+	}
+	return {}
 }
 
+// Observes state under the lock used by workers. The task storage must remain
+// alive; this is not a reference count or a license to free it.
 task_state :: proc(r: ^Runtime, task: ^Task) -> (Task_State, Error) {
-	state, err := _scheduler_task_state(&r.scheduler, task)
-	return state, {kind = err}
+	s := &r.scheduler
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+	if !s.initialized do return {}, {kind = .Not_Initialized}
+	if task == nil || task.owner != s do return {}, {kind = .Not_Registered}
+	return task.state, {}
 }
 
 deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
-	if duration <= 0 do return {at = reactor_now(&r.reactor), epoch = r.epoch}
 	now := reactor_now(&r.reactor)
+	if duration <= 0 do return {at = now, epoch = r.epoch}
 	return {at = now + min(i64(duration), max(i64) - now), epoch = r.epoch}
 }
 
 // Sleep must be called from a resume callback. Reuse the same absolute
 // deadline after spurious wakes; Pending means return Waiting to the runtime.
 sleep_until :: proc(r: ^Runtime, deadline: Deadline) -> Error {
-	task := _current_task
-	if task == nil || task.owner != &r.scheduler do return {kind = .Wrong_Task}
-	if cancelled(task) do return {kind = .Cancelled}
-	if deadline.epoch != r.epoch do return {kind = .Invalid_Config}
-	if deadline.at <= reactor_now(&r.reactor) do return {}
-	if !r.reactor.enabled do return {kind = .Unsupported}
-	return reactor_sleep(&r.reactor, task, deadline.at)
+	return sleep_current_task(r, deadline, false)
 }
-
 
 // Compose watchdogs on the current task without extending an earlier timer.
 // Like sleep_until, reuse absolute deadlines and return Waiting on Pending.
 // The runtime clears timers before each resume; this does not alter I/O waits.
 sleep_until_earlier :: proc(r: ^Runtime, deadline: Deadline) -> Error {
- task := _current_task
- if r == nil || task == nil || task.owner != &r.scheduler do return {kind = .Wrong_Task}
- if cancelled(task) do return {kind = .Cancelled}
- if deadline.epoch != r.epoch do return {kind = .Invalid_Config}
- if deadline.at <= reactor_now(&r.reactor) do return {}
- if !r.reactor.enabled do return {kind = .Unsupported}
- return reactor_sleep(&r.reactor, task, deadline.at, true)
+	return sleep_current_task(r, deadline, true)
+}
+
+@(private)
+sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bool) -> Error {
+	task := _current_task
+	if r == nil || task == nil || task.owner != &r.scheduler do return {kind = .Wrong_Task}
+	if cancelled(task) do return {kind = .Cancelled}
+	if deadline.epoch != r.epoch do return {kind = .Invalid_Config}
+	if deadline.at <= reactor_now(&r.reactor) do return {}
+	if !r.reactor.enabled do return {kind = .Unsupported}
+	return reactor_sleep(&r.reactor, task, deadline.at, preserve_earlier)
 }
 
 destroy :: proc(r: ^Runtime) -> Error {
@@ -339,7 +356,9 @@ destroy :: proc(r: ^Runtime) -> Error {
 			reactor_release_task(&r.reactor, task)
 			task.state = .Done
 			done, data := task.on_done, task.data
-			_scheduler_unregister(s, task)
+			sync.lock(&s.mu)
+			_scheduler_unregister_locked(s, task)
+			sync.unlock(&s.mu)
 			if done != nil {
 				callback_context := context
 				previous_runtime := _worker_runtime

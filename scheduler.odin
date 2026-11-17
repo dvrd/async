@@ -73,13 +73,7 @@ _scheduler_init :: proc(
 }
 
 // Register only while external producers cannot access this task. Never
-// _scheduler_register the same task concurrently with another scheduler or copy it.
-_scheduler_register :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	return _scheduler_register_locked(s, task)
-}
-
+// register the same task concurrently with another scheduler or copy it.
 _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
 	if !s.initialized do return .Not_Initialized
 	if s.stopping do return .Stopping
@@ -102,14 +96,8 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 	return .None
 }
 
-// Stop external producers before _scheduler_unregister/free. Waiting is not itself proof
+// Stop external producers before unregister/free. Waiting is not itself proof
 // that no external I/O callback will _scheduler_wake the task again.
-_scheduler_unregister :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	return _scheduler_unregister_locked(s, task)
-}
-
 _scheduler_unregister_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
 	if !s.initialized do return .Not_Initialized
 	if task == nil || task.owner != s do return .Not_Registered
@@ -226,13 +214,6 @@ _scheduler_driver_awake :: proc(s: ^Scheduler) {
 	sync.lock(&s.mu)
 	s.poll_blocked = false
 	sync.unlock(&s.mu)
-}
-
-// Batch publication keeps the ready queue locked once per reactor batch.
-_scheduler_wake_many :: proc(s: ^Scheduler, tasks: []^Task) {
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	for task in tasks do wake_locked(s, task)
 }
 
 @(private)
@@ -359,14 +340,9 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 			task.state = .Done
 			if task.on_done != nil {
 				done, data := task.on_done, task.data
-				if task.previous != nil do task.previous.next = task.next
-				else do s.tasks = task.next
-				if task.next != nil do task.next.previous = task.previous
-				s.registered -= 1
+				unlinked := _scheduler_unregister_locked(s, task)
+				assert(unlinked == .None)
 				s.retiring += 1
-				task.owner = nil
-				task.previous = nil
-				task.next = nil
 				sync.unlock(&s.mu)
 				cleanup_context := context
 				context.allocator = runtime.heap_allocator()
@@ -381,36 +357,6 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		if s.active == 0 && s.count == 0 do sync.cond_broadcast(&s.state_changed)
 		sync.unlock(&s.mu)
 	}
-}
-
-// Observe state under the same lock used by workers. The task storage must
-// remain alive; this is not a reference-count or a license to free it.
-_scheduler_task_state :: proc(
-	s: ^Scheduler,
-	task: ^Task,
-) -> (
-	state: Task_State,
-	err: Scheduler_Error,
-) {
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	if !s.initialized do return {}, .Not_Initialized
-	if task == nil || task.owner != s do return {}, .Not_Registered
-	return task.state, .None
-}
-
-// Wait for the current queue and callbacks, not tasks waiting on external I/O.
-// External producers may submit more work after this returns. Do not call from
-// a resume callback, which would wait for itself.
-_scheduler_wait_idle :: proc(s: ^Scheduler) -> Scheduler_Error {
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	if !s.initialized do return .Not_Initialized
-	if !s.started do return .Not_Started
-	for s.count != 0 || s.active != 0 {
-		sync.cond_wait(&s.state_changed, &s.mu)
-	}
-	return .None
 }
 
 // Closes external _scheduler_wake/registration admission. Workers drain queued work and

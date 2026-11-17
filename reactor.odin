@@ -204,11 +204,11 @@ reactor_wait_locked :: proc(
 }
 
 reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earlier := false) -> Error {
- sync.lock(&r.mu)
- if preserve_earlier && task.timer_active && task.timer_deadline <= deadline_ns {
-  sync.unlock(&r.mu)
-  return {kind = .Pending}
- }
+	sync.lock(&r.mu)
+	if preserve_earlier && task.timer_active && task.timer_deadline <= deadline_ns {
+		sync.unlock(&r.mu)
+		return {kind = .Pending}
+	}
 	remove_timer_locked(r, task)
 	task.timer_deadline = deadline_ns
 	task.timer_next = r.timers
@@ -289,7 +289,11 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 			count += 1
 		}
 	}
-	_scheduler_wake_many(&r.runtime.scheduler, ready_tasks[:count])
+	// Batch publication locks the ready queue once per reactor batch.
+	s := &r.runtime.scheduler
+	sync.lock(&s.mu)
+	for task in ready_tasks[:count] do wake_locked(s, task)
+	sync.unlock(&s.mu)
 	now := reactor_now(r)
 	if r.deadline_waiters > len(r.slots) / 4 {
 		for &slot in r.slots {

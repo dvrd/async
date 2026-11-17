@@ -99,6 +99,25 @@ lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 	return slot, index, {}
 }
 
+// A live slot of the expected kind, used by its own running, uncancelled task.
+// Caller holds the reactor lock.
+@(private)
+owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind) -> (^Waiter, Error) {
+	slot, _, err := lookup_socket_locked(socket)
+	if err.kind != .None do return nil, err
+	if slot.kind != kind do return nil, {kind = .Invalid_Socket}
+	if slot.task != _current_task do return nil, {kind = .Wrong_Task}
+	if cancelled(slot.task) do return nil, {kind = .Cancelled}
+	return slot, {}
+}
+
+// An unset deadline is all zero; a set one belongs to this runtime's clock.
+@(private)
+deadline_valid :: proc(r: ^Runtime, deadline: Deadline) -> bool {
+	if deadline.epoch == 0 do return deadline.at == 0
+	return deadline.epoch == r.epoch
+}
+
 @(private)
 operation_socket :: proc(
 	socket: Socket,
@@ -113,11 +132,8 @@ operation_socket :: proc(
 	if r == nil do return {}, {kind = .Closed}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
-	slot, _, err := lookup_socket_locked(socket)
+	slot, err := owned_socket_locked(socket, kind)
 	if err.kind != .None do return {}, err
-	if slot.kind != kind do return {}, {kind = .Invalid_Socket}
-	if slot.task != _current_task do return {}, {kind = .Wrong_Task}
-	if cancelled(slot.task) do return {}, {kind = .Cancelled}
 	if deadline.epoch != 0 {
 		if deadline.epoch != r.epoch do return {}, {kind = .Invalid_Config}
 		if reactor_now(&r.reactor) >= deadline.at do return {}, {kind = .Timeout}
@@ -283,16 +299,11 @@ begin_connect :: proc(
 	if endpoint.address == nil || endpoint.port <= 0 || endpoint.port > 65535 {
 		return {}, {kind = .Invalid_Config}
 	}
-	if deadline.epoch == 0 && deadline.at != 0 {
+	if !deadline_valid(r, deadline) {
 		return {}, {kind = .Invalid_Config}
 	}
-	if deadline.epoch != 0 {
-		if deadline.epoch != r.epoch {
-			return {}, {kind = .Invalid_Config}
-		}
-		if reactor_now(&r.reactor) >= deadline.at {
-			return {}, {kind = .Timeout}
-		}
+	if deadline.epoch != 0 && reactor_now(&r.reactor) >= deadline.at {
+		return {}, {kind = .Timeout}
 	}
 	sync.lock(&r.reactor.mu)
 	sync.lock(&r.scheduler.mu)
@@ -333,13 +344,8 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 	if !r.scheduler.initialized || r.epoch != socket._epoch {
 		return {}, {kind = .Closed}
 	}
-	if (deadline.epoch == 0 && deadline.at != 0) ||
-	   (deadline.epoch != 0 && deadline.epoch != r.epoch) {
-		return {}, {kind = .Invalid_Config}
-	}
 	selected := connecting._deadline
-	if (selected.epoch == 0 && selected.at != 0) ||
-	   (selected.epoch != 0 && selected.epoch != r.epoch) {
+	if !deadline_valid(r, deadline) || !deadline_valid(r, selected) {
 		return {}, {kind = .Invalid_Config}
 	}
 	if deadline.epoch != 0 && (selected.epoch == 0 || deadline.at < selected.at) {
@@ -365,26 +371,13 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 		}
 		if connected {
 			sync.lock(&r.reactor.mu)
-			slot, _, lookup_error := lookup_socket_locked(socket)
+			slot, lookup_error := owned_socket_locked(socket, .Connecting)
 			if lookup_error.kind == .None {
-				if slot.kind != .Connecting {
-					lookup_error = {
-						kind = .Invalid_Socket,
-					}
-				} else if slot.task != _current_task {
-					lookup_error = {
-						kind = .Wrong_Task,
-					}
-				} else if cancelled(slot.task) {
-					lookup_error = {
-						kind = .Cancelled,
-					}
-				} else if selected.epoch != 0 && reactor_now(&r.reactor) >= selected.at {
-					lookup_error = {
-						kind = .Timeout,
-					}
+				if selected.epoch != 0 && reactor_now(&r.reactor) >= selected.at {
+					lookup_error = {kind = .Timeout}
 				} else {
-					slot.kind = .Stream; clear_wait_locked(&r.reactor, slot)
+					slot.kind = .Stream
+					clear_wait_locked(&r.reactor, slot)
 				}
 			}
 			sync.unlock(&r.reactor.mu)
@@ -735,28 +728,14 @@ wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) 
 	if !read && !write do return {kind = .Invalid_Config}
 	r := socket._runtime
 	if r == nil do return {kind = .Closed}
-	if (deadline.epoch == 0 && deadline.at != 0) ||
-	   (deadline.epoch != 0 && deadline.epoch != r.epoch) {
-		return {kind = .Invalid_Config}
-	}
+	if !deadline_valid(r, deadline) do return {kind = .Invalid_Config}
 	sync.lock(&r.reactor.mu)
-	slot, _, error := lookup_socket_locked(socket)
+	slot, error := owned_socket_locked(socket, .Stream)
 	if error.kind == .None {
-		if slot.kind != .Stream do error = {
-			kind = .Invalid_Socket,
-		}
-		else if slot.task != _current_task do error = {
-			kind = .Wrong_Task,
-		}
-		else if cancelled(slot.task) do error = {
-			kind = .Cancelled,
-		}
-		else if deadline.epoch != 0 && deadline.at <= reactor_now(&r.reactor) {
-			error = {
-				kind = .Timeout,
-			}
+		if deadline.epoch != 0 && deadline.at <= reactor_now(&r.reactor) {
+			error = {kind = .Timeout}
 		} else {
-			directions: bit_set[Direction]
+			directions: Directions
 			if read do directions += {.Read}
 			if write do directions += {.Write}
 			error = stream_wait_locked(&r.reactor, slot, directions, deadline.at)
@@ -771,7 +750,7 @@ wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) 
 stream_wait_locked :: proc(
 	r: ^Reactor,
 	slot: ^Waiter,
-	directions: bit_set[Direction],
+	directions: Directions,
 	deadline_ns: i64,
 ) -> Error {
 	assert(directions != {})
@@ -797,12 +776,8 @@ check_stream_owner :: proc(socket: Socket) -> Error {
 	if r == nil do return {kind = .Closed}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
-	slot, _, error := lookup_socket_locked(socket)
-	if error.kind != .None do return error
-	if slot.kind != .Stream do return {kind = .Invalid_Socket}
-	if slot.task != _current_task do return {kind = .Wrong_Task}
-	if cancelled(slot.task) do return {kind = .Cancelled}
-	return {}
+	_, error := owned_socket_locked(socket, .Stream)
+	return error
 }
 
 // A point-in-time receive-queue observation, never a promise that a peer remains
@@ -814,16 +789,13 @@ Stream_Probe :: enum {Invalid, Empty, Data, Closed}
 // descriptors are nonblocking. Data includes incomplete protocol records; callers
 // that require a clean boundary should retire conservatively. No retry or wait.
 probe_stream :: proc(socket:Socket)->(Stream_Probe,Error) {
- r:=socket._runtime
- if r==nil do return .Invalid,{kind=.Closed}
- sync.lock(&r.reactor.mu)
- defer sync.unlock(&r.reactor.mu)
- slot,_,error:=lookup_socket_locked(socket)
- if error.kind!=.None do return .Invalid,error
- if slot.kind!=.Stream do return .Invalid,{kind=.Invalid_Socket}
- if slot.task!=_current_task do return .Invalid,{kind=.Wrong_Task}
- if cancelled(slot.task) do return .Invalid,{kind=.Cancelled}
- return socket_probe_once(slot.socket)
+	r := socket._runtime
+	if r == nil do return .Invalid, {kind = .Closed}
+	sync.lock(&r.reactor.mu)
+	defer sync.unlock(&r.reactor.mu)
+	slot, error := owned_socket_locked(socket, .Stream)
+	if error.kind != .None do return .Invalid, error
+	return socket_probe_once(slot.socket)
 }
 
 // Isolated compatibility probe for older cores. The supported compiler's
