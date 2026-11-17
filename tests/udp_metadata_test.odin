@@ -139,7 +139,7 @@ udp_metadata_deadline_cancel_and_shutdown :: proc(t: ^testing.T) {
 			},
 			on_done = proc(p: rawptr) {
 				v := cast(^State)p
-				v.closed = async.close_udp(v.socket).kind == .Closed
+				v.closed = async.close(v.socket).kind == .Closed
 				intrinsics.atomic_store(&v.done, 1)
 			},
 		}

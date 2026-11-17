@@ -86,15 +86,12 @@ prepare_dns_ids :: proc(ids: []u16) -> Error {
 	return {}
 }
 
-@(private)
 DNS_Region :: struct {
 	start, size: uintptr,
 }
-@(private)
 dns_region :: proc(p: rawptr, n: int) -> DNS_Region {
 	return {uintptr(p), uintptr(n)}
 }
-@(private)
 dns_overlap :: proc(a, b: DNS_Region) -> bool {
 	if a.size == 0 || b.size == 0 {
 		return false
@@ -102,7 +99,6 @@ dns_overlap :: proc(a, b: DNS_Region) -> bool {
 
 	return (a.start <= b.start && b.start - a.start < a.size) || (b.start < a.start && a.start - b.start < b.size)
 }
-@(private)
 dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> bool {
 	if len(w.tx) < 271 || len(w.tx) > 4096 || len(w.rx) < 512 || len(w.rx) > 4096 || len(w.aliases) < 1 || len(w.aliases) > 9 || len(w.results) < 1 || len(w.results) > 64 {
 		return false
@@ -267,9 +263,8 @@ begin_dns :: proc(
 	return dns_open(q)
 }
 
-@(private)
 dns_terminal :: proc(q: ^DNS_Query, error: DNS_Error) -> DNS_Error {
-	_ = close_udp(q._socket)
+	_ = close(q._socket)
 	q._socket = {}
 	q._phase = .Done
 	q._error = error
@@ -279,7 +274,6 @@ dns_terminal :: proc(q: ^DNS_Query, error: DNS_Error) -> DNS_Error {
 
 	return error
 }
-@(private)
 dns_open :: proc(q: ^DNS_Query) -> DNS_Error {
 	if reactor_now(&q._runtime.reactor) >= q._deadline.at {
 		return dns_terminal(q, {status = .Timeout})
@@ -321,9 +315,8 @@ dns_open :: proc(q: ^DNS_Query) -> DNS_Error {
 
 	return {}
 }
-@(private)
 dns_retry :: proc(q: ^DNS_Query) -> DNS_Error {
-	_ = close_udp(q._socket)
+	_ = close(q._socket)
 	q._socket = {}
 	q._server += 1
 
@@ -438,7 +431,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 			}
 			return .Yield, {status = .Pending}
 		case .Follow_Alias:
-			_ = close_udp(q._socket)
+			_ = close(q._socket)
 			q._socket = {}
 			q._server = 0
 			q._round = 0
@@ -450,7 +443,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 			return .Yield, {status = .Pending}
 		case .Success, .No_Data:
 			if !q._second && (q._family == .Both_A_First || q._family == .Both_AAAA_First) {
-				_ = close_udp(q._socket)
+				_ = close(q._socket)
 				q._socket = {}
 				q._second = true
 				q._type = 28 if q._type == 1 else 1
@@ -498,7 +491,6 @@ close_dns :: proc(q: ^DNS_Query) -> DNS_Error {
 	return dns_close_locked(q)
 }
 
-@(private)
 dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 	if q._phase == .Done {
 		return q._error
@@ -533,24 +525,19 @@ DNS_Name :: struct {
 	count: int,
 }
 
-@(private)
 dns_u16 :: proc(p: []u8, i: int) -> int {
 	return int(p[i]) << 8 | int(p[i + 1])
 }
-@(private)
 dns_put16 :: proc(p: []u8, i, v: int) {
 	p[i] = u8(v >> 8)
 	p[i + 1] = u8(v)
 }
-@(private)
 dns_lower :: proc(c: u8) -> u8 {
 	return c + 32 if c >= 'A' && c <= 'Z' else c
 }
-@(private)
 dns_label_byte :: proc(c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
 }
-@(private)
 dns_equal :: proc(a, b: ^DNS_Name) -> bool {
 	if a.count != b.count {
 		return false
@@ -564,7 +551,6 @@ dns_equal :: proc(a, b: ^DNS_Name) -> bool {
 
 	return true
 }
-@(private)
 dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 	name := host
 	if len(name) > 0 && name[len(name) - 1] == '.' {
@@ -602,7 +588,6 @@ dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 
 // A bounded, allocation-free decoder. Backward pointers plus a step cap reject
 // indirect compression cycles and keep attacker-controlled work finite.
-@(private)
 dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
 	if start < 0 || start >= len(p) {
 		return 0, false
@@ -677,7 +662,6 @@ dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
 	return 0, false
 }
 
-@(private)
 dns_encode :: proc(q: ^DNS_Query) {
 	p := q._work.tx
 	dns_put16(p, 0, int(q._ids[q._sent]))
@@ -714,12 +698,10 @@ dns_encode :: proc(q: ^DNS_Query) {
 	q._sent += 1
 }
 
-@(private)
 DNS_RR :: struct {
 	owner:                  DNS_Name,
 	kind, class, data, end: int,
 }
-@(private)
 dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 	r: DNS_RR
 	n, ok := dns_read_name(p, at, &r.owner)
@@ -744,7 +726,6 @@ dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 // Ignore means the datagram does not belong to this question. Matching but
 // malformed responses fail closed. Authority/additional records are validated
 // structurally but never supply addresses.
-@(private)
 dns_decode :: proc(q: ^DNS_Query, p: []u8) -> DNS_Status {
 	if len(p) < 2 || dns_u16(p, 0) != int(q._id) {
 		return .Ignore
@@ -1007,7 +988,6 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 	return socket, .Done, {}
 }
 
-@(private)
 dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Result, DNS_Error) {
 	if d._active {
 		_ = close_connect(d._connecting)

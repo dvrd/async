@@ -249,7 +249,7 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 			fd := slot.socket
 			old := s.q._socket
 			assert(close_dns(&s.q).status == .Cancelled)
-			assert(close_udp(old).kind == .Closed)
+			assert(close(old).kind == .Closed)
 			context = original
 			_, cause := net.bound_endpoint(fd)
 			testing.expect(t, cause != nil)
@@ -296,7 +296,6 @@ dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
 	testing.expect(t, ok && used == 2 && name.count == 1)
 }
 
-@(private)
 dns_test_typed_address :: proc(p: []u8, at, kind, size, owner: int) -> int {
 	p[at] = 0xc0 | u8(owner >> 8)
 	p[at + 1] = u8(owner)

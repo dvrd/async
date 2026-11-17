@@ -18,7 +18,6 @@ adopt :: proc(r: ^Runtime, owner: ^Task, socket: net.TCP_Socket) -> (Socket, Err
 	return adopt_socket(r, owner, socket, .Stream)
 }
 
-@(private)
 adopt_socket :: proc(
 	r: ^Runtime,
 	owner: ^Task,
@@ -96,7 +95,6 @@ listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int =
 	return adopt_socket(r, owner, socket, .Listener)
 }
 
-@(private)
 lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 	r := socket._runtime
 	if r == nil || !r.scheduler.initialized || r.epoch != socket._epoch {
@@ -116,7 +114,6 @@ lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 
 // A live slot of the expected kind, used by its own running, uncancelled task.
 // Caller holds the reactor lock.
-@(private)
 owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind) -> (^Waiter, Error) {
 	slot, _, err := lookup_socket_locked(socket)
 	if err.kind != .None {
@@ -136,7 +133,6 @@ owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind) -> (^Waiter, Erro
 }
 
 // An unset deadline is all zero; a set one belongs to this runtime's clock.
-@(private)
 deadline_valid :: proc(r: ^Runtime, deadline: Deadline) -> bool {
 	if deadline.epoch == 0 {
 		return deadline.at == 0
@@ -145,7 +141,6 @@ deadline_valid :: proc(r: ^Runtime, deadline: Deadline) -> bool {
 	return deadline.epoch == r.epoch
 }
 
-@(private)
 operation_socket :: proc(
 	socket: Socket,
 	deadline: Deadline,
@@ -180,7 +175,6 @@ operation_socket :: proc(
 	return slot.socket, {}
 }
 
-@(private)
 wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) -> Error {
 	r := socket._runtime
 	sync.lock(&r.reactor.mu)
@@ -289,11 +283,19 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 
 // A running task exclusively uses its socket. An outside caller can close a
 // suspended socket (waking its task), or cancel the task to stop running I/O.
-close :: proc(socket: Socket) -> Error {
+close_stream :: proc(socket: Socket) -> Error {
 	return close_socket_kind(socket, .Stream, false)
 }
 
-@(private)
+close_datagram :: proc(socket: Datagram_Socket) -> Error {
+	return close_socket_kind(socket._socket, .Stream, false)
+}
+
+close :: proc {
+	close_stream,
+	close_datagram,
+}
+
 close_socket_kind :: proc(socket: Socket, kind: Socket_Kind, check_kind: bool) -> Error {
 	r := socket._runtime
 	if r == nil {
@@ -363,7 +365,6 @@ set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Err
 
 // Caller holds reactor then scheduler locks. Shared by socket adoption and
 // outbound preflight; adoption repeats it after native setup to cover races.
-@(private)
 socket_admission_locked :: proc(r: ^Runtime, owner: ^Task) -> Error {
 	s := &r.scheduler
 
@@ -571,7 +572,6 @@ connect_bound_endpoint :: proc(connecting: Connecting_Socket) -> (net.Endpoint, 
 
 // A connecting slot's deadline_ns is also its earliest lifetime cutoff while
 // not armed. It remains separate from deadline_waiters, which counts interests.
-@(private)
 connect_operation_deadline :: proc(socket: Socket, requested: Deadline) -> (Deadline, Error) {
 	r := socket._runtime
 	sync.lock(&r.reactor.mu)
@@ -746,9 +746,6 @@ send_udp :: proc(socket: Datagram_Socket, peer: net.Endpoint, src: []u8, deadlin
 	}
 }
 
-close_udp :: proc(socket: Datagram_Socket) -> Error {
-	return close(socket._socket)
-}
 udp_bound_endpoint :: proc(socket: Datagram_Socket) -> (net.Endpoint, Error) {
 	return bound_endpoint(socket._socket)
 }
@@ -897,7 +894,6 @@ udp_fragmentation_policy :: proc(
 ) {
 	return udp_fragmentation_policy_locked(socket, family, false)
 }
-@(private)
 udp_fragmentation_policy_locked :: proc(
 	socket: Datagram_Socket,
 	family: net.Address_Family,
@@ -983,7 +979,6 @@ wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) 
 	return error
 }
 
-@(private)
 stream_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions, deadline_ns: i64) -> Error {
 	assert(directions != {})
 	expired := slot.expired & directions
@@ -1061,7 +1056,6 @@ connect_supported :: proc() -> bool {
 	}
 }
 
-@(private)
 connect_native_begin :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, bool, Error) {
 	using net
 
@@ -1080,7 +1074,6 @@ connect_native_begin :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, bool, E
 	return 0, false, {kind = .Unsupported}
 }
 
-@(private)
 connect_native_poll :: proc(socket: net.TCP_Socket) -> (bool, Error) {
 	using net
 

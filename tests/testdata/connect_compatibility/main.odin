@@ -23,7 +23,7 @@ main :: proc() {
 	if async.udp_supported() {
 		udp, udp_error := async.bind_udp(&runtime, &task, {net.IP4_Loopback, 0})
 		assert(udp_error.kind == .None)
-		error = async.close_udp(udp)
+		error = async.close(udp)
 		assert(error.kind == .None)
 	}
 

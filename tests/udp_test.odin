@@ -261,7 +261,7 @@ udp_preserves_messages_sources_truncation_and_empty_payloads :: proc(t: ^testing
 	for intrinsics.atomic_load(&v.done) == 0 {assert(time.tick_since(start) < time.Second); thread.yield()}
 	async.wait_idle(&r)
 	testing.expect_value(t, v.count, 4)
-	testing.expect_value(t, async.close_udp(socket).kind, .Closed)
+	testing.expect_value(t, async.close(socket).kind, .Closed)
 }
 
 @(test)
@@ -302,7 +302,7 @@ udp_deadline_cancel_and_shutdown_close_owned_socket :: proc(t: ^testing.T) {
 			},
 			on_done = proc(p: rawptr) {
 				v := cast(^State)p
-				v.closed = async.close_udp(v.socket).kind == .Closed
+				v.closed = async.close(v.socket).kind == .Closed
 				intrinsics.atomic_store(&v.done, 1)
 			},
 		}
@@ -362,7 +362,7 @@ udp_rejected_adoption_closes_descriptor_and_bad_arguments_do_no_io :: proc(t: ^t
 	assert(async.register(&r, &task).kind == .None)
 	socket, error := async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(error.kind == .None)
-	defer async.close_udp(socket)
+	defer async.close(socket)
 	rejected, _ := udp_peer()
 	_, error = async.adopt_udp(&r, &task, rejected)
 	testing.expect_value(t, error.kind, .Capacity)
@@ -398,11 +398,11 @@ udp_wrong_owner_capacity_and_stale_handles :: proc(t: ^testing.T) {
 	defer net.close(peer)
 	_, error = async.send_udp(socket, ep, buffer[:])
 	testing.expect_value(t, error.kind, .Wrong_Task)
-	testing.expect_value(t, async.close_udp(socket).kind, .None)
+	testing.expect_value(t, async.close(socket).kind, .None)
 	replacement, re := async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(re.kind == .None)
-	testing.expect_value(t, async.close_udp(socket).kind, .Closed)
-	testing.expect_value(t, async.close_udp(replacement).kind, .None)
+	testing.expect_value(t, async.close(socket).kind, .Closed)
+	testing.expect_value(t, async.close(replacement).kind, .None)
 }
 
 @(test)

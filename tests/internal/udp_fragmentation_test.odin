@@ -24,12 +24,12 @@ udp_fragmentation_borrow_checks_kind_generation_and_closure :: proc(t: ^testing.
 		testing.expect(t, qe.kind == .None && observed == policy)
 		_, invalid := udp_disable_fragmentation(socket, net.Address_Family(17))
 		testing.expect(t, invalid.kind == .Invalid_Config)
-		assert(close_udp(socket).kind == .None)
+		assert(close(socket).kind == .None)
 		replacement, re := bind_udp(&r, &owner, endpoint)
 		assert(re.kind == .None)
 		_, stale := udp_disable_fragmentation(socket, family)
 		testing.expect(t, stale.kind == .Closed)
-		assert(close_udp(replacement).kind == .None)
+		assert(close(replacement).kind == .None)
 	}
 
 	tcp, create_error := net.create_socket(.IP4, .TCP)
