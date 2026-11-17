@@ -1038,4 +1038,3 @@ Inspect_Report :: proc(path: string) -> (json.Value, string) {
 	}
 	return copied, ""
 }
-Validate_Report :: Inspect_Report

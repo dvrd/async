@@ -128,11 +128,6 @@ save :: proc(path: string, value: j.Value) {
 	error := os.write_entire_file(path, bytes)
 	require(error == nil, fmt.tprintf("report write failed: %s", path))
 }
-read_json :: proc(path: string) -> j.Value {
-	bytes, error := os.read_entire_file(path, context.allocator)
-	require(error == nil, fmt.tprintf("cannot read JSON: %s", path)); defer delete(bytes)
-	return value_json(string(bytes))
-}
 sha :: proc(path: string) -> string {
 	bytes, error := os.read_entire_file(path, context.allocator)
 	require(error == nil, fmt.tprintf("cannot hash file: %s", path)); defer delete(bytes)
@@ -165,16 +160,12 @@ main :: proc() {
 	defer cleanup_children()
 	require(len(os.args) >= 2, "expected a tool command")
  if flag("--help")||flag("-h")||os.args[1]=="help" {
-  fmt.println("Native async tools: generator, vendor-project, connect-lifecycle, profile-report, deadline-growth-load, tls-gate, outbound-gate, request-budget-gate, load107, validate.")
+  fmt.println("Native async tools: generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, tls-gate, outbound-gate, request-budget-gate, load107, validate.")
   fmt.println("Common: --odin PATH --report PATH [--sanitize address|thread]. TLS: --reference-server PATH --reference-client PATH [--counts 1,16,256]. Outbound: --reference-server PATH. References are independently supplied executables implementing the established owned TLS peer CLI.")
   fmt.println("Load107: --reference-go PATH --reference-tokio PATH --shared-root PATH [--core-root PATH] [--smoke --smoke-all] [--repetitions 3 --duration-ms 2000 --warmup-ms 250]. Reference hosts implement --protocol, --payload, --workers, --capacity and ready/state/growth/stopped JSON controls. Deadline: --baseline PATH [--candidate PATH --loads 1 16 128 1024 4096 --repetitions 3].")
   return
  }
 	switch os.args[1] {
-	case "--help", "help":
-		fmt.println(
-			"Async native tooling: generator, vendor-project, connect-lifecycle, profile-report, deadline-growth-load, tls-gate, outbound-gate, load107, validate. Reference comparisons require caller-supplied external binaries.",
-		)
 	case "generator":
 		generator_main()
 	case "vendor-project":
