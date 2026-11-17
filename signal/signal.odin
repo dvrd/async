@@ -49,7 +49,8 @@ retain :: proc(source: Signal) -> (Signal, bool) {
 wake :: proc(source: Signal) -> bool {
 	state := source._state
 	if state == nil do return false
-	sync.lock(&state.mu); defer sync.unlock(&state.mu)
+	sync.lock(&state.mu)
+	defer sync.unlock(&state.mu)
 	if state.task == nil do return false
 	return async.wake(state.runtime, state.task)
 }
@@ -68,7 +69,8 @@ detach :: proc(source: Signal) {
 // does not cancel or own the target; the owner still must detach before free.
 release :: proc(owner: ^Signal) {
 	if owner == nil do return
-	state := owner._state; owner^ = {}
+	state := owner._state
+	owner^ = {}
 	if state == nil do return
 	sync.lock(&state.mu)
 	assert(state.references > 0)

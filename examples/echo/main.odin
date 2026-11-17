@@ -30,11 +30,15 @@ accept_connections :: proc(data: rawptr) -> async.Resume_Result {
 			on_done = dispose_connection,
 		}
 		if async.register(s.runtime, &c.task).kind != .None {
-			net.close(fd); free(c); continue
+			net.close(fd)
+			free(c)
+			continue
 		}
 		c.socket, err = async.adopt(s.runtime, &c.task, fd)
 		if err.kind != .None {
-			async.unregister(s.runtime, &c.task); free(c); continue
+			async.unregister(s.runtime, &c.task)
+			free(c)
+			continue
 		}
 		async.wake(s.runtime, &c.task)
 	}
@@ -55,7 +59,8 @@ echo :: proc(data: rawptr) -> async.Resume_Result {
 		if err.kind == .Pending do return .Waiting
 		if err.kind != .None do return .Done
 		if c.written == c.count {
-			c.count = 0; c.written = 0
+			c.count = 0
+			c.written = 0
 		}
 	}
 	return .Yield
@@ -70,7 +75,8 @@ main :: proc() {
 	runtime: async.Runtime
 	if err := async.init(&runtime, {workers = 4, task_capacity = 1024, io_capacity = 1024});
 	   err.kind != .None {
-		fmt.eprintln(err); return
+		fmt.eprintln(err)
+		return
 	}
 	defer async.destroy(&runtime)
 
@@ -84,23 +90,27 @@ main :: proc() {
 	}
 
 	if err := async.register(&runtime, &s.task); err.kind != .None {
-		fmt.eprintln(err); return
+		fmt.eprintln(err)
+		return
 	}
 
 	listener, err := async.listen(&runtime, &s.task, {net.IP4_Loopback, 0})
 	if err.kind != .None {
-		fmt.eprintln(err); return
+		fmt.eprintln(err)
+		return
 	}
 
 	s.listener = listener
 	endpoint, ep_err := async.bound_endpoint(listener)
 	if ep_err.kind != .None {
-		fmt.eprintln(ep_err); return
+		fmt.eprintln(ep_err)
+		return
 	}
 
 	async.wake(&runtime, &s.task)
 	if err := async.start(&runtime); err.kind != .None {
-		fmt.eprintln(err); return
+		fmt.eprintln(err)
+		return
 	}
 
 	fmt.printf("ready %d\n", endpoint.port)

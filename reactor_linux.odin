@@ -92,9 +92,11 @@ reactor_kernel_wait :: proc(
 
 reactor_kernel_destroy :: proc(r: ^Reactor) {
 	if r.wake_fd >= 0 {
-		linux.close(linux.Fd(r.wake_fd)); r.wake_fd = -1
+		linux.close(linux.Fd(r.wake_fd))
+		r.wake_fd = -1
 	}
 	if r.kernel >= 0 {
-		linux.close(linux.Fd(r.kernel)); r.kernel = -1
+		linux.close(linux.Fd(r.kernel))
+		r.kernel = -1
 	}
 }

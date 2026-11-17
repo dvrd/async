@@ -60,11 +60,14 @@ _scheduler_init :: proc(
 	var_err: mem.Allocator_Error
 	s.ready, var_err = mem.make_slice([]^Task, task_capacity, allocator)
 	if var_err != nil {
-		s.allocation_error = var_err; return .Allocation_Failed
+		s.allocation_error = var_err
+		return .Allocation_Failed
 	}
 	s.threads, var_err = mem.make_slice([]^thread.Thread, workers, allocator)
 	if var_err != nil {
-		s.allocation_error = var_err; delete(s.ready, allocator); s.ready = nil
+		s.allocation_error = var_err
+		delete(s.ready, allocator)
+		s.ready = nil
 		return .Allocation_Failed
 	}
 	s.initialized = true
@@ -228,10 +231,12 @@ interrupt_poll_locked :: proc(s: ^Scheduler) {
 _scheduler_run_current :: proc(s: ^Scheduler) -> Scheduler_Error {
 	sync.lock(&s.mu)
 	if !s.started || !s.foreground {
-		sync.unlock(&s.mu); return .Not_Started
+		sync.unlock(&s.mu)
+		return .Not_Started
 	}
 	if s.foreground_running || s.foreground_finished {
-		sync.unlock(&s.mu); return .Already_Started
+		sync.unlock(&s.mu)
+		return .Already_Started
 	}
 	s.foreground_running = true
 	sync.unlock(&s.mu)
@@ -390,7 +395,8 @@ _scheduler_join :: proc(s: ^Scheduler) -> Scheduler_Error {
 		return .Not_Stopping
 	}
 	if s.foreground && !s.foreground_finished {
-		sync.unlock(&s.mu); return .Current_Worker_Active
+		sync.unlock(&s.mu)
+		return .Current_Worker_Active
 	}
 	already_joined := s.joined
 	sync.unlock(&s.mu)

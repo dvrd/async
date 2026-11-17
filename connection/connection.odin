@@ -234,7 +234,8 @@ cancel :: proc(p: rawptr, op: ^net.Async_Operation) -> net.Connection_Error {
 @(private)
 finish_pending :: proc(op: ^Operation, error: net.Connection_Error) {
 	if op.op != nil && !op.done {
-		op.done = true; op.error = error
+		op.done = true
+		op.error = error
 	}
 }
 
@@ -265,29 +266,38 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 	if channel.op == nil || channel.done do return
 	if channel.deadline > 0 &&
 	   async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
-		finish_pending(channel, {kind = .Timeout}); return
+		finish_pending(channel, {kind = .Timeout})
+		return
 	}
 	if len(channel.buffer) == channel.count {
-		channel.done = true; return
+		channel.done = true
+		return
 	}
-	n: int; error: async.Error
+	n: int
+	error: async.Error
 	if write {
 		n, error = async.write(s._socket, channel.buffer[channel.count:])
 	} else {
 		n, error = async.read(s._socket, channel.buffer)
 	}
 	if n < 0 || n > len(channel.buffer) - channel.count {
-		finish_pending(channel, {kind = .Invalid_Count}); return
+		finish_pending(channel, {kind = .Invalid_Count})
+		return
 	}
 	if write && error.kind == .None && n > 0 && n < len(channel.buffer)-channel.count {
 		s._executor.partial_writes += 1
 	}
 	channel.count += n
 	if error.kind == .Pending {
-		if write do s._executor.write_waits += 1; return
+		if write {
+			s._executor.write_waits += 1
+		}
+
+		return
 	}
 	if error.kind != .None {
-		finish_pending(channel, translate(error, write)); return
+		finish_pending(channel, translate(error, write))
+		return
 	}
 	if !write || channel.count == len(channel.buffer) do channel.done = true
 }
@@ -329,8 +339,10 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 		if write_ready do emit(e, &s._write)
 	}
 	for _ in 0 ..< jobs {
-		job := e._jobs[e._head]; e._jobs[e._head] = {}
-		e._head = (e._head + 1) % len(e._jobs); e._count -= 1
+		job := e._jobs[e._head]
+		e._jobs[e._head] = {}
+		e._head = (e._head + 1) % len(e._jobs)
+		e._count -= 1
 		job.callback(job.data)
 	}
 	if s != nil {
@@ -353,12 +365,14 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 				emit(e, &s._close)
 				s = nil
 			} else {
-				s._close.done = true; s._close.error = s.close_error
+				s._close.done = true
+				s._close.error = s.close_error
 			}
 		}
 	}
 	if local_work(e) {
-		e.queue_hops += 1; return .Yield
+		e.queue_hops += 1
+		return .Yield
 	}
 	if s == nil do return .Waiting
 	return suspend(s)
@@ -390,7 +404,8 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 	// progress, so the earlier direction never expires the other operation.
 	error := async.wait_stream(s._socket, read, write)
 	if error.kind == .None {
-		s._executor.queue_hops += 1; return .Yield
+		s._executor.queue_hops += 1
+		return .Yield
 	}
 	if error.kind != .Pending {
 		finish_pending(&s._read, translate(error, false))

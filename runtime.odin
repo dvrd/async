@@ -605,9 +605,12 @@ Runtime_Snapshot :: struct {
 // it is not a count of armed readiness waits or active application connections.
 runtime_snapshot :: proc(r:^Runtime)->(Runtime_Snapshot,Error) {
  if r==nil {return {},{kind=.Invalid_Config}}
- sync.lock(&r.reactor.mu);defer sync.unlock(&r.reactor.mu)
- sync.lock(&r.scheduler.mu);defer sync.unlock(&r.scheduler.mu)
- s:=&r.scheduler;rx:=&r.reactor
+ sync.lock(&r.reactor.mu)
+ defer sync.unlock(&r.reactor.mu)
+ sync.lock(&r.scheduler.mu)
+ defer sync.unlock(&r.scheduler.mu)
+ s:=&r.scheduler
+ rx:=&r.reactor
  if !s.initialized {return {},{kind=.Not_Initialized}}
  return {task_capacity=len(s.ready),io_capacity=len(rx.slots),
   registered_tasks=s.registered,retiring_tasks=s.retiring,ready_tasks=s.count,

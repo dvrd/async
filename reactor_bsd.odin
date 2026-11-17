@@ -60,7 +60,11 @@ reactor_kevent :: proc(
 			if n < 0 {
 				err := posix.errno()
 				if err == .EINTR {
-					if len(changes) > 0 do continue; return 0, {}
+					if len(changes) > 0 {
+						continue
+					}
+
+					return 0, {}
 				}
 				return 0, {kind = .System_Error, system_code = i32(err)}
 			}
@@ -75,7 +79,11 @@ reactor_kevent :: proc(
 		} else {
 			n, err := kq.kevent(kq.KQ(r.kernel), changes, events, timeout)
 			if err == .EINTR {
-				if len(changes) > 0 do continue; return 0, {}
+				if len(changes) > 0 {
+					continue
+				}
+
+				return 0, {}
 			}
 			if err != nil do return 0, {kind = .System_Error, system_code = i32(err)}
 			return int(n), {}
@@ -157,6 +165,7 @@ reactor_kernel_wait :: proc(
 
 reactor_kernel_destroy :: proc(r: ^Reactor) {
 	if r.kernel >= 0 {
-		posix.close(posix.FD(r.kernel)); r.kernel = -1
+		posix.close(posix.FD(r.kernel))
+		r.kernel = -1
 	}
 }

@@ -30,13 +30,16 @@ adopt_socket :: proc(
 	Error,
 ) {
 	if !r.scheduler.initialized {
-		net.close(socket); return {}, {kind = .Not_Initialized}
+		net.close(socket)
+		return {}, {kind = .Not_Initialized}
 	}
 	if !r.reactor.enabled {
-		net.close(socket); return {}, {kind = .Unsupported}
+		net.close(socket)
+		return {}, {kind = .Unsupported}
 	}
 	if err := net.set_blocking(socket, false); err != nil {
-		net.close(socket); return {}, {kind = .Network_Error, network_cause = err}
+		net.close(socket)
+		return {}, {kind = .Network_Error, network_cause = err}
 	}
 	_ = net.set_option(socket, .No_SIGPIPE_From_EPIPE, true)
 	s := &r.scheduler
@@ -46,7 +49,8 @@ adopt_socket :: proc(
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
  if error:=socket_admission_locked(r,owner);error.kind!=.None {
-  net.close(socket);return {},error
+  net.close(socket)
+  return {},error
  }
 	index := rx.free_slots[rx.free_count - 1]
 	slot := &rx.slots[index]
@@ -55,7 +59,8 @@ adopt_socket :: proc(
 	slot.generation = generation
 	token := (u64(generation) << 32) | u64(index + 1)
 	if err := reactor_kernel_attach(rx, socket, token); err.kind != .None {
-		net.close(socket); return {}, err
+		net.close(socket)
+		return {}, err
 	}
 	rx.free_count -= 1
 	slot^ = {
@@ -139,7 +144,8 @@ operation_socket :: proc(
 		if reactor_now(&r.reactor) >= deadline.at do return {}, {kind = .Timeout}
 	}
 	if direction in slot.expired {
-		slot.expired -= {direction}; return {}, {kind = .Timeout}
+		slot.expired -= {direction}
+		return {}, {kind = .Timeout}
 	}
 	return slot.socket, {}
 }
@@ -468,10 +474,12 @@ MAX_DATAGRAM_PAYLOAD :: 65507 // Fits ordinary IPv4 and IPv6 UDP; no jumbograms.
 // Consumes the descriptor even on failure, matching adopt's ownership rule.
 adopt_udp :: proc(r: ^Runtime, owner: ^Task, socket: net.UDP_Socket) -> (Datagram_Socket, Error) {
 	if r == nil {
-		net.close(socket); return {}, {kind = .Not_Initialized}
+		net.close(socket)
+		return {}, {kind = .Not_Initialized}
 	}
 	if !udp_supported() {
-		net.close(socket); return {}, {kind = .Unsupported}
+		net.close(socket)
+		return {}, {kind = .Unsupported}
 	} else {
 		// Reactor backends operate on descriptors. The private TCP-typed field
 		// is not used for TCP I/O on this slot: operation_socket checks its kind.
@@ -495,7 +503,8 @@ bind_udp :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint) -> (Datagram
 			return {}, {kind = .Network_Error, network_cause = cause}
 		}
 		if error := net.bind(socket, endpoint); error != .None {
-			net.close(socket); return {}, {kind = .Network_Error, network_cause = error}
+			net.close(socket)
+			return {}, {kind = .Network_Error, network_cause = error}
 		}
 		return adopt_udp(r, owner, socket)
 	}
@@ -684,7 +693,8 @@ send_udp_ecn :: proc(
 udp_enable_ecn :: proc(socket:Datagram_Socket,family:net.Address_Family)->(bool,Error) {
  r:=socket._socket._runtime
  if r==nil {return false,{kind=.Closed}}
- sync.lock(&r.reactor.mu);defer sync.unlock(&r.reactor.mu)
+ sync.lock(&r.reactor.mu)
+ defer sync.unlock(&r.reactor.mu)
  slot,_,e:=lookup_socket_locked(socket._socket)
  if e.kind!=.None {return false,e}
  if slot.kind!=.Datagram {return false,{kind=.Invalid_Socket}}
@@ -703,7 +713,8 @@ udp_fragmentation_policy :: proc(socket:Datagram_Socket,family:net.Address_Famil
 udp_fragmentation_policy_locked :: proc(socket:Datagram_Socket,family:net.Address_Family,configure:bool)->(net.UDP_Fragmentation_Result,Error) {
  r:=socket._socket._runtime
  if r==nil {return {status=.Invalid_Socket},{kind=.Closed}}
- sync.lock(&r.reactor.mu);defer sync.unlock(&r.reactor.mu)
+ sync.lock(&r.reactor.mu)
+ defer sync.unlock(&r.reactor.mu)
  slot,_,error:=lookup_socket_locked(socket._socket)
  if error.kind!=.None {return {status=.Invalid_Socket},error}
  if slot.kind!=.Datagram {return {status=.Invalid_Socket},{kind=.Invalid_Socket}}
