@@ -181,7 +181,6 @@ load_main :: proc() {
 			ROOT,
 			join(shared, "async"),
 			join(shared, "http"),
-			join(shared, "ascii"),
 			join(core, "core"),
 			join(core, "base"),
 		},
