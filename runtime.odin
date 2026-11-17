@@ -92,7 +92,9 @@ _worker_runtime: ^Runtime
 _worker_number: u32
 
 init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
-	if r.scheduler.initialized do return {kind = .Already_Initialized}
+	if r.scheduler.initialized {
+		return {kind = .Already_Initialized}
+	}
 	if config.workers <= 0 ||
 	   u64(config.workers) > u64(max(u32)) ||
 	   config.task_capacity <= 0 ||
@@ -105,7 +107,9 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	}
 
 	allocator := config.allocator
-	if allocator.procedure == nil do allocator = runtime.heap_allocator()
+	if allocator.procedure == nil {
+		allocator = runtime.heap_allocator()
+	}
 
 	if err := _scheduler_init(&r.scheduler, config.workers, config.task_capacity, allocator); err != .None {
 		result := Error {
@@ -145,7 +149,9 @@ register :: proc(r: ^Runtime, task: ^Task) -> Error {
 }
 
 spawn :: proc(r: ^Runtime, task: ^Task) -> Error {
-	if err := register(r, task); err.kind != .None do return err
+	if err := register(r, task); err.kind != .None {
+		return err
+	}
 	wake(r, task)
 
 	return {}
@@ -159,25 +165,43 @@ wake :: proc(r: ^Runtime, task: ^Task) -> bool {
 // configured task capacity bounds the group and all duplicate checks. Stop
 // producers before reusing/freeing task storage, as with register.
 register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
-	if r == nil do return {kind = .Not_Initialized}
+	if r == nil {
+		return {kind = .Not_Initialized}
+	}
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return {kind = .Not_Initialized}
-	if s.stopping do return {kind = .Stopping}
-	if len(tasks) == 0 do return {kind = .Invalid_Task}
-	if len(tasks) > len(s.ready) do return {kind = .Capacity}
+	if !s.initialized {
+		return {kind = .Not_Initialized}
+	}
+	if s.stopping {
+		return {kind = .Stopping}
+	}
+	if len(tasks) == 0 {
+		return {kind = .Invalid_Task}
+	}
+	if len(tasks) > len(s.ready) {
+		return {kind = .Capacity}
+	}
 
 	for task, i in tasks {
-		if task == nil || task.resume == nil do return {kind = .Invalid_Task}
-		if task.owner != nil do return {kind = .Already_Registered}
+		if task == nil || task.resume == nil {
+			return {kind = .Invalid_Task}
+		}
+		if task.owner != nil {
+			return {kind = .Already_Registered}
+		}
 
 		for previous in tasks[:i] {
-			if previous == task do return {kind = .Invalid_Task}
+			if previous == task {
+				return {kind = .Invalid_Task}
+			}
 		}
 	}
 
-	if len(tasks) > len(s.ready) - s.registered - s.retiring do return {kind = .Capacity}
+	if len(tasks) > len(s.ready) - s.registered - s.retiring {
+		return {kind = .Capacity}
+	}
 
 	for task in tasks {
 		// All failure conditions were checked while holding this same mutex.
@@ -193,23 +217,39 @@ register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 // returned task and must detach producer signals before freeing it. Runtime
 // start/join/destroy and this ownership return are controller-serialized.
 retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
-	if r == nil do return {kind = .Not_Initialized}
+	if r == nil {
+		return {kind = .Not_Initialized}
+	}
 	s := &r.scheduler
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return {kind = .Not_Initialized}
-	if s.started || s.starting do return {kind = .Already_Started}
-	if len(tasks) == 0 do return {kind = .Invalid_Task}
-	if len(tasks) > len(s.ready) do return {kind = .Capacity}
+	if !s.initialized {
+		return {kind = .Not_Initialized}
+	}
+	if s.started || s.starting {
+		return {kind = .Already_Started}
+	}
+	if len(tasks) == 0 {
+		return {kind = .Invalid_Task}
+	}
+	if len(tasks) > len(s.ready) {
+		return {kind = .Capacity}
+	}
 
 	for task, i in tasks {
-		if task == nil || task.owner != s do return {kind = .Not_Registered}
-		if task.state != .Waiting && task.state != .Queued do return {kind = .Task_Busy}
+		if task == nil || task.owner != s {
+			return {kind = .Not_Registered}
+		}
+		if task.state != .Waiting && task.state != .Queued {
+			return {kind = .Task_Busy}
+		}
 
 		for previous in tasks[:i] {
-			if previous == task do return {kind = .Invalid_Task}
+			if previous == task {
+				return {kind = .Invalid_Task}
+			}
 		}
 	}
 
@@ -255,10 +295,16 @@ cancel :: proc(r: ^Runtime, task: ^Task) -> Error {
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return {kind = .Not_Initialized}
-	if task == nil || task.owner != s do return {kind = .Not_Registered}
+	if !s.initialized {
+		return {kind = .Not_Initialized}
+	}
+	if task == nil || task.owner != s {
+		return {kind = .Not_Registered}
+	}
 	intrinsics.atomic_store_explicit(&task.cancel_requested, true, .Release)
-	if task.state == .Waiting do enqueue_locked(s, task)
+	if task.state == .Waiting {
+		enqueue_locked(s, task)
+	}
 
 	return {}
 }
@@ -275,9 +321,15 @@ unregister :: proc(r: ^Runtime, task: ^Task) -> Error {
 	defer sync.unlock(&r.reactor.mu)
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return {kind = .Not_Initialized}
-	if task == nil || task.owner != s do return {kind = .Not_Registered}
-	if task.state == .Running || task.state == .Queued do return {kind = .Task_Busy}
+	if !s.initialized {
+		return {kind = .Not_Initialized}
+	}
+	if task == nil || task.owner != s {
+		return {kind = .Not_Registered}
+	}
+	if task.state == .Running || task.state == .Queued {
+		return {kind = .Task_Busy}
+	}
 	reactor_release_task_locked(&r.reactor, task)
 
 	return {kind = _scheduler_unregister_locked(s, task)}
@@ -289,9 +341,15 @@ start :: proc(r: ^Runtime) -> Error {
 
 // Runs one of the configured workers on the caller and blocks until shutdown.
 run :: proc(r: ^Runtime) -> Error {
-	if _worker_runtime != nil do return {kind = .Would_Deadlock}
-	if err := _scheduler_start(&r.scheduler, use_current_thread = true); err != .None do return {kind = err}
-	if err := _scheduler_run_current(&r.scheduler); err != .None do return {kind = err}
+	if _worker_runtime != nil {
+		return {kind = .Would_Deadlock}
+	}
+	if err := _scheduler_start(&r.scheduler, use_current_thread = true); err != .None {
+		return {kind = err}
+	}
+	if err := _scheduler_run_current(&r.scheduler); err != .None {
+		return {kind = err}
+	}
 
 	return join(r)
 }
@@ -303,9 +361,15 @@ shutdown :: proc(r: ^Runtime) {
 }
 
 join :: proc(r: ^Runtime) -> Error {
-	if _worker_runtime == r do return {kind = .Would_Deadlock}
-	if err := _scheduler_join(&r.scheduler); err != .None do return {kind = err}
-	if code := intrinsics.atomic_load(&r.reactor.wake_error); code != 0 do return {kind = .System_Error, system_code = code}
+	if _worker_runtime == r {
+		return {kind = .Would_Deadlock}
+	}
+	if err := _scheduler_join(&r.scheduler); err != .None {
+		return {kind = err}
+	}
+	if code := intrinsics.atomic_load(&r.reactor.wake_error); code != 0 {
+		return {kind = .System_Error, system_code = code}
+	}
 
 	return r.last_error
 }
@@ -313,12 +377,18 @@ join :: proc(r: ^Runtime) -> Error {
 // Waits for the current queue and callbacks, not tasks waiting on external I/O.
 // External producers may submit more work after this returns.
 wait_idle :: proc(r: ^Runtime) -> Error {
-	if _worker_runtime == r do return {kind = .Would_Deadlock}
+	if _worker_runtime == r {
+		return {kind = .Would_Deadlock}
+	}
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return {kind = .Not_Initialized}
-	if !s.started do return {kind = .Not_Started}
+	if !s.initialized {
+		return {kind = .Not_Initialized}
+	}
+	if !s.started {
+		return {kind = .Not_Started}
+	}
 
 	for s.count != 0 || s.active != 0 {
 		sync.cond_wait(&s.state_changed, &s.mu)
@@ -333,15 +403,21 @@ task_state :: proc(r: ^Runtime, task: ^Task) -> (Task_State, Error) {
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return {}, {kind = .Not_Initialized}
-	if task == nil || task.owner != s do return {}, {kind = .Not_Registered}
+	if !s.initialized {
+		return {}, {kind = .Not_Initialized}
+	}
+	if task == nil || task.owner != s {
+		return {}, {kind = .Not_Registered}
+	}
 
 	return task.state, {}
 }
 
 deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
 	now := reactor_now(&r.reactor)
-	if duration <= 0 do return {at = now, epoch = r.epoch}
+	if duration <= 0 {
+		return {at = now, epoch = r.epoch}
+	}
 
 	return {at = now + min(i64(duration), max(i64) - now), epoch = r.epoch}
 }
@@ -362,28 +438,46 @@ sleep_until_earlier :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 @(private)
 sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bool) -> Error {
 	task := _current_task
-	if r == nil || task == nil || task.owner != &r.scheduler do return {kind = .Wrong_Task}
-	if cancelled(task) do return {kind = .Cancelled}
-	if deadline.epoch != r.epoch do return {kind = .Invalid_Config}
-	if deadline.at <= reactor_now(&r.reactor) do return {}
-	if !r.reactor.enabled do return {kind = .Unsupported}
+	if r == nil || task == nil || task.owner != &r.scheduler {
+		return {kind = .Wrong_Task}
+	}
+	if cancelled(task) {
+		return {kind = .Cancelled}
+	}
+	if deadline.epoch != r.epoch {
+		return {kind = .Invalid_Config}
+	}
+	if deadline.at <= reactor_now(&r.reactor) {
+		return {}
+	}
+	if !r.reactor.enabled {
+		return {kind = .Unsupported}
+	}
 
 	return reactor_sleep(&r.reactor, task, deadline.at, preserve_earlier)
 }
 
 destroy :: proc(r: ^Runtime) -> Error {
-	if _worker_runtime == r do return {kind = .Would_Deadlock}
+	if _worker_runtime == r {
+		return {kind = .Would_Deadlock}
+	}
 	s := &r.scheduler
-	if !s.initialized do return {kind = .Not_Initialized}
+	if !s.initialized {
+		return {kind = .Not_Initialized}
+	}
 
 	if s.started {
 		shutdown(r)
-		if err := join(r); err.kind != .None && err.kind != .System_Error do return err
+		if err := join(r); err.kind != .None && err.kind != .System_Error {
+			return err
+		}
 	} else {
 		// No workers exist, so disposal is synchronous and needs no execution.
 		_scheduler_request_stop(s)
 		s.count = 0
-		for &entry in s.ready do entry = nil
+		for &entry in s.ready {
+			entry = nil
+		}
 
 		for s.tasks != nil {
 			task := s.tasks
@@ -521,8 +615,12 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 		sync.unlock(&r.scheduler.mu)
 	}
 
-	if !r.scheduler.initialized do return {kind = .Not_Initialized}
-	if r.scheduler.stopping do return {kind = .Stopping}
+	if !r.scheduler.initialized {
+		return {kind = .Not_Initialized}
+	}
+	if r.scheduler.stopping {
+		return {kind = .Stopping}
+	}
 
 	if requested.io > len(r.reactor.slots) && !r.reactor.enabled {
 		return {kind = .Unsupported}
@@ -555,7 +653,9 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 		metrics.allocation_ns = i64(time.tick_diff(start, time.tick_now()))
 	}
 
-	if err != nil do return {kind = .Allocation_Failed, allocation_cause = err}
+	if err != nil {
+		return {kind = .Allocation_Failed, allocation_cause = err}
+	}
 
 	if metrics != nil {
 		start = time.tick_now()
@@ -585,14 +685,20 @@ capacity_storage_allocate :: proc(r: ^Runtime, requested: Capacity, staged: ^Cap
 
 	if requested.tasks > len(r.scheduler.ready) {
 		staged.ready, err = make([]^Task, requested.tasks, r.allocator)
-		if err != nil do return err
+		if err != nil {
+			return err
+		}
 	}
 
 	if requested.io > len(r.reactor.slots) {
 		staged.slots, err = make([]Waiter, requested.io, r.allocator)
-		if err != nil do return err
+		if err != nil {
+			return err
+		}
 		staged.free_slots, err = make([]int, requested.io, r.allocator)
-		if err != nil do return err
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -736,7 +842,9 @@ pin_current_task :: proc() -> (int, Error) {
 	s := &_worker_runtime.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if task.owner != s || task.state != .Running do return 0, {kind = .Wrong_Task}
+	if task.owner != s || task.state != .Running {
+		return 0, {kind = .Wrong_Task}
+	}
 	id := sync.current_thread_id()
 
 	if task.affinity_worker != 0 && task.affinity_worker != _worker_number {

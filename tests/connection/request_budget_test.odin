@@ -31,11 +31,17 @@ lease_set :: proc(s: ^Lease_Probe, cap: async.Deadline, want: async.Error_Kind) 
 	copy(before[:], data)
 	result := adapter.set_request_budget(&s.loop, cap)
 	assert(result.kind == want)
-	if want != .None do assert(bytes.equal(before[:], data))
+	if want != .None {
+		assert(bytes.equal(before[:], data))
+	}
 }
 lease_fd_count :: proc() -> int {
 	n := 0
-	for fd in 0 ..< 1024 do if posix.fcntl(posix.FD(fd), .GETFD) >= 0 do n += 1
+	for fd in 0 ..< 1024 {
+		if posix.fcntl(posix.FD(fd), .GETFD) >= 0 {
+			n += 1
+		}
+	}
 
 	return n
 }
@@ -45,8 +51,12 @@ lease_io :: proc(op: ^net.Async_Operation) {
 	lease_set(s, {}, .Task_Busy)
 
 	if op.kind == .Read {
-		if s.mode == 2 || s.phase == 6 do assert(op.result.err.kind == .Timeout)
-		if s.mode != 2 && s.phase != 6 do assert(op.result.err.kind == .None && op.result.count == 1 && s.rx[0] == 'B')
+		if s.mode == 2 || s.phase == 6 {
+			assert(op.result.err.kind == .Timeout)
+		}
+		if s.mode != 2 && s.phase != 6 {
+			assert(op.result.err.kind == .None && op.result.count == 1 && s.rx[0] == 'B')
+		}
 	}
 
 	if s.mode == 2 && op.kind == .Write {
@@ -99,7 +109,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	if s.phase == 0 {
 		lifetime := async.Deadline{}
-		if s.mode == 1 do lifetime = async.deadline_after(&s.r, 10 * time.Millisecond)
+		if s.mode == 1 {
+			lifetime = async.deadline_after(&s.r, 10 * time.Millisecond)
+		}
 		assert(adapter.init_executor(&s.loop, &s.r, &s.task, lifetime).kind == .None)
 		// Request lease can start before socket binding, so DNS/TLS shares its cap.
 		lifetime_wall := adapter.wall_budget(&s.loop)
@@ -159,7 +171,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 	if s.phase == 1 {
 		if async.deadline_after(&s.r, 0).at < s.wait.at {
 			e := async.sleep_until(&s.r, s.wait)
-			if e.kind == .Pending do return .Waiting
+			if e.kind == .Pending {
+				return .Waiting
+			}
 			return .Yield
 		}
 
@@ -206,7 +220,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if s.phase == 6 {
-		if s.callbacks != 3 do return adapter.drive(&s.loop)
+		if s.callbacks != 3 {
+			return adapter.drive(&s.loop)
+		}
 		assert(adapter.budget_error(&s.loop).kind == .Timeout)
 		lease_set(s, {}, .None)
 		assert(adapter.wall_budget(&s.loop) == (time.Time{}))
@@ -227,7 +243,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if s.phase == 5 {
-		if s.jobs != 1 do return adapter.drive(&s.loop)
+		if s.jobs != 1 {
+			return adapter.drive(&s.loop)
+		}
 		lease_set(s, {}, .None)
 
 		if s.mode == 3 {
@@ -240,7 +258,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if s.phase == 8 {
-		if intrinsics.atomic_load(&s.foreign_done) == 0 do return .Waiting
+		if intrinsics.atomic_load(&s.foreign_done) == 0 {
+			return .Waiting
+		}
 		assert(net.async_close(adapter.stream(&s.transport), &s.close).kind == .None)
 		lease_set(s, {}, .Closed)
 		s.phase = 9
@@ -309,7 +329,9 @@ request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^test
 		assert(async.wait_idle(&s.r).kind == .None)
 		testing.expect_value(t, s.closes, 1)
 		testing.expect_value(t, intrinsics.atomic_load(&s.foreign_done), 1)
-		if mode != 1 do testing.expect_value(t, s.jobs, 1)
+		if mode != 1 {
+			testing.expect_value(t, s.jobs, 1)
+		}
 		async.destroy(&s.r)
 
 		if mode == 0 || mode == 3 {
@@ -319,7 +341,9 @@ request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^test
 		}
 
 		net.close(peer)
-		if s.tx != nil do delete(s.tx)
+		if s.tx != nil {
+			delete(s.tx)
+		}
 		free(s)
 		testing.expect_value(t, lease_fd_count(), descriptors_before)
 	}

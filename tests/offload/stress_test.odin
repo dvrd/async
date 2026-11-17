@@ -38,7 +38,9 @@ stress_producer :: proc(state: ^Stress) {
 
 			assert(error == .None && work.data == nil && notice.data == nil)
 			intrinsics.atomic_add(&state.accepted, 1)
-			if index % 2 == 0 do assert(pool.cancel(handle) == .None)
+			if index % 2 == 0 {
+				assert(pool.cancel(handle) == .None)
+			}
 			view, polled := pool.poll(handle)
 			assert(polled == .None)
 

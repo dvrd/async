@@ -27,7 +27,9 @@ fail_allocation :: proc(
 	state := cast(^Fail_Allocator)data
 	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
 		state.calls += 1
-		if state.calls == state.fail_at do return nil, .Out_Of_Memory
+		if state.calls == state.fail_at {
+			return nil, .Out_Of_Memory
+		}
 	}
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
@@ -136,7 +138,9 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 		handles[i] = handle
 	}
 
-	for _ in 0 ..< 2 do assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	for _ in 0 ..< 2 {
+		assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	}
 	state := pool.stats(&busy)
 	testing.expect_value(t, state.running, 2)
 	testing.expect_value(t, state.queued, 2)
@@ -158,14 +162,20 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 	notice.drop(notice.data)
 	testing.expect_value(t, intrinsics.atomic_load(&counts[4].runs), 128)
 	pool.shutdown(&busy)
-	for &handle in handles do assert(pool.release(&handle) == .None)
-	for _ in 0 ..< 2 do sync.post(&proceed)
+	for &handle in handles {
+		assert(pool.release(&handle) == .None)
+	}
+	for _ in 0 ..< 2 {
+		sync.post(&proceed)
+	}
 	assert(pool.join(&busy) == .None)
 	assert(pool.destroy(&busy) == .None)
 	pool.shutdown(&cheap)
 	assert(pool.join(&cheap) == .None)
 	assert(pool.destroy(&cheap) == .None)
-	for &count in counts[:4] do testing.expect_value(t, count.drops, 1)
+	for &count in counts[:4] {
+		testing.expect_value(t, count.drops, 1)
+	}
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 

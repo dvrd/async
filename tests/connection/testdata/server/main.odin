@@ -50,7 +50,9 @@ read_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Session)op.user_data
 	assert(sync.current_thread_id() == s.owner && op.result.err.kind == .None)
 	assert(op.result.count > 0 && op.result.count <= len(s.input) - s.used)
-	for c, i in s.input[s.used:s.used + op.result.count] do assert(c == u8((s.used + i) % 251))
+	for c, i in s.input[s.used:s.used + op.result.count] {
+		assert(c == u8((s.used + i) % 251))
+	}
 	s.used += op.result.count
 	s.reads += 1
 
@@ -131,7 +133,9 @@ initialize :: proc(s: ^Session) {
 resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Session)p
 	s.resumes += 1
-	if !s.initialized do initialize(s)
+	if !s.initialized {
+		initialize(s)
+	}
 	result := adapter.drive(&s.loop)
 
 	if s.authenticated && !s.io_started {
@@ -162,7 +166,9 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Session)p
 	s.resumes += 1
-	if !s.initialized do return .Done
+	if !s.initialized {
+		return .Done
+	}
 
 	if !s.closing {
 		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op).kind == .None)
@@ -171,7 +177,9 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	adapter.abort(&s.loop)
 	result := adapter.drive(&s.loop)
-	if s.closes == 1 do return .Done
+	if s.closes == 1 {
+		return .Done
+	}
 
 	return result
 }
@@ -217,7 +225,9 @@ serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 	for &s, index in sessions {
 		s.r, s.credentials, s.allocator = &r, credentials, allocator
 		s.prepared_time, s.alpn = time.now(), {"http/1.1"}
-		for &c, i in s.output do c = u8(250 - i % 251)
+		for &c, i in s.output {
+			c = u8(250 - i % 251)
+		}
 		s.task = {
 			data = &s,
 			resume = resume,
@@ -237,8 +247,12 @@ serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 
 	for {
 		finished := 0
-		for &s in sessions do finished += intrinsics.atomic_load(&s.done)
-		if finished == count do break
+		for &s in sessions {
+			finished += intrinsics.atomic_load(&s.done)
+		}
+		if finished == count {
+			break
+		}
 		assert(time.tick_since(start) < 40 * time.Second)
 		thread.yield()
 	}

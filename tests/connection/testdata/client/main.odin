@@ -90,8 +90,12 @@ handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 			assert(s.x509_error == expected)
 		}
 
-		if s.mode == .Timeout do assert(op.err.kind == .Timeout && s.request_error == .Timeout)
-		if s.mode == .Cancel do assert(s.request_error == .Cancelled)
+		if s.mode == .Timeout {
+			assert(op.err.kind == .Timeout && s.request_error == .Timeout)
+		}
+		if s.mode == .Cancel {
+			assert(s.request_error == .Cancelled)
+		}
 	}
 }
 
@@ -116,7 +120,9 @@ read_done :: proc(op: ^net.Async_Operation) {
 	assert(op.result.count > 0 && op.result.count <= len(s.rx) - s.used)
 	s.reads += 1
 	s.used += op.result.count
-	if s.reads == 1 do s.first_read_callbacks = s.loop.read_callbacks
+	if s.reads == 1 {
+		s.first_read_callbacks = s.loop.read_callbacks
+	}
 
 	if s.reads == 2 {
 		assert(s.used == 2 && s.loop.read_callbacks == s.first_read_callbacks)
@@ -203,12 +209,18 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 		s.started = true
 	}
 
-	if !s.wrapped && s.connected do wrap(s, s.preconnected)
+	if !s.wrapped && s.connected {
+		wrap(s, s.preconnected)
+	}
 
 	if !s.wrapped {
 		socket, error := async.finish_connect(s.connecting, s.budget)
-		if error.kind == .Pending do return .Waiting
-		if error.kind != .None do fmt.eprintf("numeric connect failed: %v\n", error)
+		if error.kind == .Pending {
+			return .Waiting
+		}
+		if error.kind != .None {
+			fmt.eprintf("numeric connect failed: %v\n", error)
+		}
 		assert(error.kind == .None)
 		wrap(s, socket)
 	}
@@ -222,7 +234,9 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if s.authenticated && !s.io_started {
-		if !intrinsics.atomic_load(&s.coordinator.release) do return result
+		if !intrinsics.atomic_load(&s.coordinator.release) {
+			return result
+		}
 		stream := tls.async_connection(&s.protocol)
 		deadline := adapter.wall_budget(&s.loop)
 		assert(net.async_read(stream, &s.read_op, s.rx[:1], deadline).kind == .None)
@@ -263,7 +277,9 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Client)p
 	s.task_resumes += 1
-	if !s.wrapped do return .Done
+	if !s.wrapped {
+		return .Done
+	}
 
 	if !s.closing {
 		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op).kind == .None)
@@ -304,7 +320,9 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 		s.r, s.endpoint, s.roots, s.allocator = &r, endpoint, pool, allocator
 		s.coordinator = &coordinator
 		s.mode = mode
-		for &c, i in s.tx do c = u8(i % 251)
+		for &c, i in s.tx {
+			c = u8(i % 251)
+		}
 		s.task = {
 			data = &s,
 			resume = resume,
@@ -337,12 +355,18 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 		if intrinsics.atomic_load(&coordinator.authenticated) == count &&
 		   !intrinsics.atomic_load(&coordinator.release) {
 			intrinsics.atomic_store(&coordinator.release, true)
-			for &s in clients do assert(async.wake(&r, &s.task))
+			for &s in clients {
+				assert(async.wake(&r, &s.task))
+			}
 		}
 
 		finished := 0
-		for &s in clients do finished += intrinsics.atomic_load(&s.done)
-		if finished == count do break
+		for &s in clients {
+			finished += intrinsics.atomic_load(&s.done)
+		}
+		if finished == count {
+			break
+		}
 		assert(time.tick_since(start) < 40 * time.Second)
 		thread.yield()
 	}
@@ -357,8 +381,12 @@ report_clients :: proc(clients: []Client, mode: Mode) {
 		assert(s.handshakes == 1 && s.closes == 1)
 		positive := mode == .Normal || mode == .Read_Cancel
 		assert(s.writes == (1 if positive else 0))
-		if mode == .Read_Cancel do assert(s.read_cancels == 1 && s.partial_rx > 0)
-		if !positive do assert(s.used == 0 && !s.authenticated)
+		if mode == .Read_Cancel {
+			assert(s.read_cancels == 1 && s.partial_rx > 0)
+		}
+		if !positive {
+			assert(s.used == 0 && !s.authenticated)
+		}
 		fmt.print("{")
 		fmt.printf("\"handshake_ns\":%d,\"buffered_reads\":%d,", s.handshake_elapsed, 1 if positive else 0)
 		fmt.printf("\"read_cancels\":%d,\"partial_rx\":%d,", s.read_cancels, s.partial_rx)
@@ -412,7 +440,9 @@ main :: proc() {
 		}
 	}
 
-	if mode != .Normal do assert(count == 1)
+	if mode != .Normal {
+		assert(count == 1)
+	}
 	run(endpoint, count, allocator, len(os.args) >= 4 && os.args[3] == "admitted", mode)
 	assert(track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 	fmt.print("{")

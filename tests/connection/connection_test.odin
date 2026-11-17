@@ -82,17 +82,31 @@ probe_start :: proc(s: ^Probe) {
 
 	rx := s.rx[:]
 	tx := s.tx[:]
-	if s.mode == 1 do rx = rx[:0]
-	if s.mode != 0 && s.mode != 4 do tx = tx[:0]
-	if s.mode == 6 do tx = s.payload
+	if s.mode == 1 {
+		rx = rx[:0]
+	}
+	if s.mode != 0 && s.mode != 4 {
+		tx = tx[:0]
+	}
+	if s.mode == 6 {
+		tx = s.payload
+	}
 	deadline := time.Time{}
-	if s.mode == 3 do deadline = time.time_add(time.now(), -time.Second)
-	if s.mode == 6 do deadline = time.time_add(time.now(), 5 * time.Millisecond)
+	if s.mode == 3 {
+		deadline = time.time_add(time.now(), -time.Second)
+	}
+	if s.mode == 6 {
+		deadline = time.time_add(time.now(), 5 * time.Millisecond)
+	}
 	assert(net.async_read(stream, &s.read_op, rx, deadline).kind == .None)
 	assert(net.async_write(stream, &s.write_op, tx).kind == .None)
 	assert(s.read_calls == 0 && s.write_calls == 0)
-	if s.mode == 6 do sync.post(&s.peer_begin)
-	if s.mode == 2 do assert(net.async_cancel(stream, &s.read_op).kind == .None)
+	if s.mode == 6 {
+		sync.post(&s.peer_begin)
+	}
+	if s.mode == 2 {
+		assert(net.async_cancel(stream, &s.read_op).kind == .None)
+	}
 
 	if s.mode == 4 {
 		assert(net.async_close(stream, &s.close_op).kind == .None)
@@ -109,7 +123,9 @@ probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
 	s.resumes += 1
-	if !s.initialized do probe_start(s)
+	if !s.initialized {
+		probe_start(s)
+	}
 	result := adapter.drive(&s.loop)
 
 	if s.read_calls == 1 && s.write_calls == 1 && !s.close_submitted {
@@ -128,7 +144,9 @@ probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 probe_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Probe)p
-	if !s.initialized do return .Done
+	if !s.initialized {
+		return .Done
+	}
 	adapter.abort(&s.loop)
 
 	if !s.close_submitted {
@@ -170,7 +188,9 @@ peer_exchange :: proc(peer: net.TCP_Socket) {
 	for used < 40000 {
 		received, cause := net.recv_tcp(peer, buffer[:min(40000 - used, len(buffer))])
 		assert(cause == nil && received > 0)
-		for c, i in buffer[:received] do assert(c == u8((used + i) % 251))
+		for c, i in buffer[:received] {
+			assert(c == u8((used + i) % 251))
+		}
 		used += received
 	}
 }
@@ -188,10 +208,14 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 		s.payload = make([]u8, 32 << 20)
 		assert(net.set_option(client, .Send_Buffer_Size, 4096) == .None)
 		assert(net.set_option(peer, .Receive_Buffer_Size, 16384) == .None)
-		for &c, i in s.payload do c = u8(i % 251)
+		for &c, i in s.payload {
+			c = u8(i % 251)
+		}
 	}
 
-	defer if s.payload != nil do delete(s.payload)
+	defer if s.payload != nil {
+		delete(s.payload)
+	}
 	s.task = {
 		data = s,
 		resume = probe_resume,
@@ -201,7 +225,9 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 
 	assert(async.register(&s.r, &s.task).kind == .None)
 	s.socket, _ = async.adopt(&s.r, &s.task, client)
-	for &c, i in s.tx do c = u8(i % 251)
+	for &c, i in s.tx {
+		c = u8(i % 251)
+	}
 	peer_thread: ^thread.Thread
 
 	if mode == 0 {
@@ -214,7 +240,9 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 		assert(peer_thread != nil)
 	}
 
-	defer if peer_thread != nil do thread.destroy(peer_thread)
+	defer if peer_thread != nil {
+		thread.destroy(peer_thread)
+	}
 	assert(async.wake(&s.r, &s.task))
 	assert(async.start(&s.r).kind == .None)
 
@@ -231,7 +259,9 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 	}
 
 	assert(async.wait_idle(&s.r).kind == .None)
-	if peer_thread != nil do thread.join(peer_thread)
+	if peer_thread != nil {
+		thread.join(peer_thread)
+	}
 	check_probe(t, s)
 }
 
@@ -279,7 +309,9 @@ check_probe :: proc(t: ^testing.T, s: ^Probe) {
 @(test)
 transport_deferred_overlap_empty_cancel_deadline_close_and_runtime_cancel :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	for mode in 0 ..< 7 do run_probe(t, mode)
+	for mode in 0 ..< 7 {
+		run_probe(t, mode)
+	}
 }
 
 // Force a real Pending write while the unrelated read's earlier budget expires.
@@ -293,7 +325,9 @@ delayed_drain :: proc(s: ^Probe, peer: net.TCP_Socket) {
 	for used < 32 << 20 {
 		n, error := net.recv_tcp(peer, buffer[:])
 		assert(error == nil && n > 0)
-		for c, i in buffer[:n] do assert(c == u8((used + i) % 251))
+		for c, i in buffer[:n] {
+			assert(c == u8((used + i) % 251))
+		}
 		used += n
 	}
 }

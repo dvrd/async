@@ -19,7 +19,9 @@ affinity_queue_selects_earliest_eligible_without_reordering_skipped_tasks :: pro
 		count = 5,
 	}
 
-	for &task, i in tasks do s.ready[(s.head + i) % len(s.ready)] = &task
+	for &task, i in tasks {
+		s.ready[(s.head + i) % len(s.ready)] = &task
+	}
 	testing.expect_value(t, take_ready_locked(&s, 33), &tasks[2])
 	testing.expect_value(t, take_ready_locked(&s, 22), &tasks[1])
 	testing.expect_value(t, take_ready_locked(&s, 22), &tasks[3])
@@ -28,7 +30,9 @@ affinity_queue_selects_earliest_eligible_without_reordering_skipped_tasks :: pro
 	testing.expect_value(t, take_ready_locked(&s, 11), &tasks[0])
 	testing.expect_value(t, take_ready_locked(&s, 11), &tasks[4])
 	testing.expect_value(t, s.count, 0)
-	for task in storage do testing.expect_value(t, task, nil)
+	for task in storage {
+		testing.expect_value(t, task, nil)
+	}
 }
 
 @(test)

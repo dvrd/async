@@ -25,7 +25,9 @@ blocked_run :: proc(p: rawptr, ctx: pool.Work_Context) -> bool {
 	intrinsics.atomic_add(&data.counts.runs, 1)
 	sync.post(data.entered)
 	assert(sync.sema_wait_with_timeout(data.proceed, 3 * time.Second))
-	if pool.cancelled(ctx) do intrinsics.atomic_add(&data.counts.cancelled, 1)
+	if pool.cancelled(ctx) {
+		intrinsics.atomic_add(&data.counts.cancelled, 1)
+	}
 	data.result = 42
 
 	return true
@@ -92,7 +94,9 @@ wait_result :: proc(handle: pool.Handle) -> pool.View {
 	for {
 		view, error := pool.poll(handle)
 		assert(error == .None)
-		if view.outcome != .Pending do return view
+		if view.outcome != .Pending {
+			return view
+		}
 		assert(time.tick_since(start) < time.Second)
 		thread.yield()
 	}

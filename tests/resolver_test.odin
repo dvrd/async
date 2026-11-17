@@ -85,8 +85,12 @@ DNS_Answer_Error :: struct {
 dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 	packet: [1024]u8
 	n, from, error := net.recv_udp(peer, packet[:])
-	if error != nil do return {kind = .Receive, receive = error, count = n}
-	if n < 17 do return {kind = .Short_Packet, count = n}
+	if error != nil {
+		return {kind = .Receive, receive = error, count = n}
+	}
+	if n < 17 {
+		return {kind = .Short_Packet, count = n}
+	}
 	packet[2] = 0x81
 	packet[3] = 0x80
 	packet[6] = 0
@@ -123,7 +127,9 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 		spoof, _ := udp_peer()
 		_, se := net.send_udp(spoof, packet[:at + 16], from)
 		net.close(spoof)
-		if se != nil do return {kind = .Send, send = se}
+		if se != nil {
+			return {kind = .Send, send = se}
+		}
 	}
 
 	size := at + 16
@@ -133,7 +139,9 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 	}
 
 	_, se := net.send_udp(peer, packet[:size], from)
-	if se != nil do return {kind = .Send, send = se}
+	if se != nil {
+		return {kind = .Send, send = se}
+	}
 
 	if mode == 2 || mode == 3 {
 		packet[0] = 1
@@ -142,7 +150,9 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 		packet[1] = 1
 		packet[13] = 't'
 		_, se = net.send_udp(peer, packet[:at + 16], from)
-		if se != nil do return {kind = .Send, send = se}
+		if se != nil {
+			return {kind = .Send, send = se}
+		}
 	}
 
 	return {}
@@ -153,7 +163,9 @@ dns_answer_or_cleanup :: proc(t: ^testing.T, runtime: ^async.Runtime, peer: net.
 }
 
 dns_peer_result :: proc(t: ^testing.T, runtime: ^async.Runtime, error: DNS_Answer_Error) -> bool {
-	if error.kind == .None do return true
+	if error.kind == .None {
+		return true
+	}
 	// Fatal assertions bypass Odin defers. Join first so the next test cannot
 	// reuse stack storage still referenced by a scheduler or reactor worker.
 	cleanup := async.destroy(runtime)
@@ -212,7 +224,9 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 	for mode in 0 ..< 6 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}).kind == .None)
-		defer if r.epoch != 0 do async.destroy(&r)
+		defer if r.epoch != 0 {
+			async.destroy(&r)
+		}
 		peer, ep := udp_peer()
 		defer net.close(peer)
 		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
@@ -235,7 +249,9 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 		assert(len(async.dns_results(&s.query)) == 0)
 		async.wake(&r, &s.task)
 		async.start(&r)
-		if !dns_answer_or_cleanup(t, &r, peer, mode) do return
+		if !dns_answer_or_cleanup(t, &r, peer, mode) {
+			return
+		}
 		dns_wait(&s)
 		async.wait_idle(&r)
 
@@ -327,7 +343,9 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
-	defer if r.epoch != 0 do async.destroy(&r)
+	defer if r.epoch != 0 {
+		async.destroy(&r)
+	}
 	a, ap := udp_peer()
 	defer net.close(a)
 	b, bp := udp_peer()
@@ -349,8 +367,12 @@ dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 	}
 
 	async.start(&r)
-	if !dns_answer_or_cleanup(t, &r, b) do return
-	if !dns_answer_or_cleanup(t, &r, a) do return
+	if !dns_answer_or_cleanup(t, &r, b) {
+		return
+	}
+	if !dns_answer_or_cleanup(t, &r, a) {
+		return
+	}
 	dns_wait(&x)
 	dns_wait(&y)
 	async.wait_idle(&r)
@@ -364,7 +386,9 @@ dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer if r.epoch != 0 do async.destroy(&r)
+	defer if r.epoch != 0 {
+		async.destroy(&r)
+	}
 	peer, ep := udp_peer()
 	defer net.close(peer)
 	assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
@@ -378,8 +402,12 @@ dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^te
 	)
 	async.wake(&r, &s.task)
 	async.start(&r)
-	if !dns_answer_or_cleanup(t, &r, peer) do return
-	if !dns_answer_or_cleanup(t, &r, peer, 1) do return
+	if !dns_answer_or_cleanup(t, &r, peer) {
+		return
+	}
+	if !dns_answer_or_cleanup(t, &r, peer, 1) {
+		return
+	}
 	dns_wait(&s)
 	async.wait_idle(&r)
 	testing.expect_value(t, s.status, .Truncated)
@@ -456,7 +484,9 @@ dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^tes
 	for mode in 0 ..< 2 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-		defer if r.epoch != 0 do async.destroy(&r)
+		defer if r.epoch != 0 {
+			async.destroy(&r)
+		}
 		peer, ep := udp_peer()
 		defer net.close(peer)
 		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
@@ -478,7 +508,9 @@ dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^tes
 		)
 		async.wake(&r, &s.task)
 		async.start(&r)
-		if !dns_answer_or_cleanup(t, &r, peer, 0 if mode == 0 else 2) do return
+		if !dns_answer_or_cleanup(t, &r, peer, 0 if mode == 0 else 2) {
+			return
+		}
 		dns_wait(&s)
 		async.wait_idle(&r)
 		testing.expect_value(t, s.status, .Limit)
@@ -494,12 +526,16 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 	for mode in 0 ..< 3 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-		defer if r.epoch != 0 do async.destroy(&r)
+		defer if r.epoch != 0 {
+			async.destroy(&r)
+		}
 		reserved, reserve_error := net.create_socket(.IP4, .TCP)
 		assert(reserve_error == nil)
 		assert(net.bind(reserved, {net.IP4_Loopback, 0}) == nil)
 		reserved_closed := false
-		defer if !reserved_closed do net.close(reserved)
+		defer if !reserved_closed {
+			net.close(reserved)
+		}
 		reserved_endpoint, bound_error := net.bound_endpoint(reserved)
 		assert(bound_error == nil)
 		listener, listen_error := net.listen_tcp({net.IP6_Loopback, reserved_endpoint.port})
@@ -567,7 +603,9 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 				n, from, error := net.recv_udp(peer, packet[:])
 
 				if error != nil || n < 17 {
-					if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) do return
+					if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) {
+						return
+					}
 				}
 
 				if family_index == 1 {
@@ -604,7 +642,9 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 				_, send_error := net.send_udp(peer, packet[:at + 12 + size], from)
 
 				if send_error != nil {
-					if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) do return
+					if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) {
+						return
+					}
 				}
 			}
 		}
@@ -634,7 +674,9 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer if r.epoch != 0 do async.destroy(&r)
+	defer if r.epoch != 0 {
+		async.destroy(&r)
+	}
 	peer, ep := udp_peer()
 	defer net.close(peer)
 	assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
@@ -654,7 +696,9 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	n, from, error := net.recv_udp(peer, packet[:])
 
 	if error != nil || n < 17 {
-		if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) do return
+		if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) {
+			return
+		}
 	}
 
 	packet[2] = 0x81
@@ -680,10 +724,14 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	_, send_error := net.send_udp(peer, packet[:n + 19], from)
 
 	if send_error != nil {
-		if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) do return
+		if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) {
+			return
+		}
 	}
 
-	if !dns_answer_or_cleanup(t, &r, peer) do return
+	if !dns_answer_or_cleanup(t, &r, peer) {
+		return
+	}
 	dns_wait(&s)
 	async.wait_idle(&r)
 	testing.expect_value(t, s.status, .Success)

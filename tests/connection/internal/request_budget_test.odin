@@ -11,18 +11,24 @@ request_and_lifetime_caps_compose_without_rebasing :: proc(t: ^testing.T) {
 				_wall = {_nsec = 10000},
 			}
 
-			if lifetime != 0 do e._budget = {
-				epoch = 7,
-				at    = lifetime,
+			if lifetime != 0 {
+				e._budget = {
+					epoch = 7,
+					at    = lifetime,
+				}
 			}
 
-			if request != 0 do e._request_budget = {
-				epoch = 7,
-				at    = request,
+			if request != 0 {
+				e._request_budget = {
+					epoch = 7,
+					at    = request,
+				}
 			}
 
 			want := lifetime
-			if request != 0 && (want == 0 || request < want) do want = request
+			if request != 0 && (want == 0 || request < want) {
+				want = request
+			}
 			testing.expect_value(t, effective_budget(&e).at, want)
 
 			for wall in ([3]i64{-1000000000000, 10000, 1000000000000}) {
@@ -34,7 +40,9 @@ request_and_lifetime_caps_compose_without_rebasing :: proc(t: ^testing.T) {
 				testing.expect_value(t, monotonic_deadline(&e, {}, sample), want)
 				actual := monotonic_deadline(&e, {_nsec = wall + 200}, sample)
 				expected := i64(230)
-				if want != 0 && want < expected do expected = want
+				if want != 0 && want < expected {
+					expected = want
+				}
 				testing.expect_value(t, actual, expected)
 			}
 

@@ -209,7 +209,9 @@ poll_lease_resume :: proc(data: rawptr) -> Resume_Result {
 		return .Yield
 	}
 
-	if s.index == 1 do sync.post(&p.other_progress)
+	if s.index == 1 {
+		sync.post(&p.other_progress)
+	}
 
 	return .Done
 }
@@ -222,7 +224,9 @@ poll_lease_done :: proc(data: rawptr) {
 poll_lease_driver :: proc(data: rawptr, block: bool) {
 	p := cast(^Poll_Lease_Probe)data
 	_scheduler_driver_awake(&p.r.scheduler)
-	if intrinsics.atomic_add(&p.active, 1) != 0 do intrinsics.atomic_add(&p.overlap, 1)
+	if intrinsics.atomic_add(&p.active, 1) != 0 {
+		intrinsics.atomic_add(&p.overlap, 1)
+	}
 	defer intrinsics.atomic_sub(&p.active, 1)
 
 	if intrinsics.atomic_add(&p.polls, 1) == 0 {
@@ -257,7 +261,9 @@ slow_callback_polling_retains_one_driver_lease_and_other_worker_progress :: proc
 	}
 
 	assert(start(&p.r).kind == .None)
-	for &entered in p.entered do assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	for &entered in p.entered {
+		assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	}
 	sync.post(&p.release[0])
 	assert(sync.sema_wait_with_timeout(&p.poll_entered, time.Second))
 	sync.post(&p.release[1])
@@ -281,7 +287,9 @@ Poll_Count_Probe :: struct {
 poll_count_resume :: proc(data: rawptr) -> Resume_Result {
 	p := cast(^Poll_Count_Probe)data
 	p.calls += 1
-	if p.calls < 64 do return .Yield
+	if p.calls < 64 {
+		return .Yield
+	}
 	shutdown(&p.r)
 	sync.post(&p.stopped)
 
@@ -295,7 +303,9 @@ poll_count_done :: proc(data: rawptr) {
 poll_count_driver :: proc(data: rawptr, block: bool) {
 	p := cast(^Poll_Count_Probe)data
 	_scheduler_driver_awake(&p.r.scheduler)
-	if p.polls == 0 do p.first_poll = p.calls
+	if p.polls == 0 {
+		p.first_poll = p.calls
+	}
 	p.polls += 1
 }
 

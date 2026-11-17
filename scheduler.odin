@@ -49,8 +49,12 @@ Scheduler :: struct {
 // Initial storage (or explicit reserve) bounds queue usage:
 // each task can have at most one entry, so _scheduler_wake never allocates or overflows.
 _scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator) -> Scheduler_Error {
-	if s.initialized do return .Already_Initialized
-	if workers <= 0 || task_capacity <= 0 do return .Invalid_Config
+	if s.initialized {
+		return .Already_Initialized
+	}
+	if workers <= 0 || task_capacity <= 0 {
+		return .Invalid_Config
+	}
 	s.allocator = allocator
 	var_err: mem.Allocator_Error
 	s.ready, var_err = mem.make_slice([]^Task, task_capacity, allocator)
@@ -77,11 +81,21 @@ _scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocat
 // Register only while external producers cannot access this task. Never
 // register the same task concurrently with another scheduler or copy it.
 _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
-	if !s.initialized do return .Not_Initialized
-	if s.stopping do return .Stopping
-	if task == nil || task.resume == nil do return .Invalid_Task
-	if task.owner != nil do return .Already_Registered
-	if s.registered + s.retiring == len(s.ready) do return .Capacity
+	if !s.initialized {
+		return .Not_Initialized
+	}
+	if s.stopping {
+		return .Stopping
+	}
+	if task == nil || task.resume == nil {
+		return .Invalid_Task
+	}
+	if task.owner != nil {
+		return .Already_Registered
+	}
+	if s.registered + s.retiring == len(s.ready) {
+		return .Capacity
+	}
 	task.owner = s
 	task.runtime = s.runtime
 	task.state = .Waiting
@@ -89,7 +103,9 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 	task.wake_pending = false
 	task.previous = nil
 	task.next = s.tasks
-	if s.tasks != nil do s.tasks.previous = task
+	if s.tasks != nil {
+		s.tasks.previous = task
+	}
 	s.tasks = task
 	intrinsics.atomic_store_explicit(&task.cancel_requested, false, .Release)
 	task.io_head = -1
@@ -102,12 +118,23 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 // Stop external producers before unregister/free. Waiting is not itself proof
 // that no external I/O callback will _scheduler_wake the task again.
 _scheduler_unregister_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
-	if !s.initialized do return .Not_Initialized
-	if task == nil || task.owner != s do return .Not_Registered
-	if task.state == .Running || task.state == .Queued do return .Task_Busy
-	if task.previous != nil do task.previous.next = task.next
-	else do s.tasks = task.next
-	if task.next != nil do task.next.previous = task.previous
+	if !s.initialized {
+		return .Not_Initialized
+	}
+	if task == nil || task.owner != s {
+		return .Not_Registered
+	}
+	if task.state == .Running || task.state == .Queued {
+		return .Task_Busy
+	}
+	if task.previous != nil {
+		task.previous.next = task.next
+	} else {
+		s.tasks = task.next
+	}
+	if task.next != nil {
+		task.next.previous = task.previous
+	}
 	s.registered -= 1
 	task.owner = nil
 	task.previous = nil
@@ -128,7 +155,9 @@ _scheduler_wake :: proc(s: ^Scheduler, task: ^Task) -> bool {
 
 @(private)
 wake_locked :: proc(s: ^Scheduler, task: ^Task) -> bool {
-	if !s.initialized || s.stopping || task == nil || task.owner != s do return false
+	if !s.initialized || s.stopping || task == nil || task.owner != s {
+		return false
+	}
 
 	switch task.state {
 	case .Waiting:
@@ -150,8 +179,11 @@ enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
 	task.state = .Queued
 	s.ready[(s.head + s.count) % len(s.ready)] = task
 	s.count += 1
-	if task.affinity_worker == 0 do sync.cond_signal(&s.ready_changed)
-	else do sync.cond_broadcast(&s.ready_changed)
+	if task.affinity_worker == 0 {
+		sync.cond_signal(&s.ready_changed)
+	} else {
+		sync.cond_broadcast(&s.ready_changed)
+	}
 	interrupt_poll_locked(s)
 }
 
@@ -182,7 +214,9 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 	failed := false
 
 	for &handle, i in s.threads {
-		if use_current_thread && i == len(s.threads) - 1 do break
+		if use_current_thread && i == len(s.threads) - 1 {
+			break
+		}
 		saved_allocator := context.allocator
 		context.allocator = s.allocator
 		handle = thread.create_and_start_with_poly_data2(s, u32(i + 1), worker_loop)
@@ -218,9 +252,15 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 _scheduler_set_driver :: proc(s: ^Scheduler, driver: Driver) -> Scheduler_Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return .Not_Initialized
-	if s.started || s.starting do return .Already_Started
-	if driver.poll == nil || driver.interrupt == nil do return .Invalid_Driver
+	if !s.initialized {
+		return .Not_Initialized
+	}
+	if s.started || s.starting {
+		return .Already_Started
+	}
+	if driver.poll == nil || driver.interrupt == nil {
+		return .Invalid_Driver
+	}
 	s.driver = driver
 
 	return .None
@@ -295,13 +335,19 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	}
 
 	sync.lock(&s.mu)
-	for s.starting do sync.cond_wait(&s.ready_changed, &s.mu)
+	for s.starting {
+		sync.cond_wait(&s.ready_changed, &s.mu)
+	}
 	started := s.started
 	sync.unlock(&s.mu)
-	if !started do return
+	if !started {
+		return
+	}
 	dispatched := 0
 	poll_started: time.Tick
-	if s.driver.poll != nil do poll_started = time.tick_now()
+	if s.driver.poll != nil {
+		poll_started = time.tick_now()
+	}
 
 	for {
 		sync.lock(&s.mu)
@@ -344,7 +390,9 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		result := Resume_Result.Done
 		_current_task = task
 		callback := task.resume
-		if cancelled(task) do callback = task.on_cancel
+		if cancelled(task) {
+			callback = task.on_cancel
+		}
 
 		if callback != nil {
 			reactor_prepare_task(&s.runtime.reactor, task)
@@ -361,8 +409,11 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		assert(task.state == .Running)
 
 		if intrinsics.atomic_load_explicit(&task.cancel_requested, .Acquire) {
-			if task.on_cancel == nil do result = .Done
-			else if result != .Done do result = .Yield
+			if task.on_cancel == nil {
+				result = .Done
+			} else if result != .Done {
+				result = .Yield
+			}
 		}
 
 		notified := task.wake_pending
@@ -370,8 +421,11 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 
 		switch result {
 		case .Waiting:
-			if notified do enqueue_locked(s, task)
-			else do task.state = .Waiting
+			if notified {
+				enqueue_locked(s, task)
+			} else {
+				task.state = .Waiting
+			}
 		case .Yield:
 			enqueue_locked(s, task)
 		case .Done:
@@ -399,7 +453,9 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		}
 
 		s.active -= 1
-		if s.active == 0 && s.count == 0 do sync.cond_broadcast(&s.state_changed)
+		if s.active == 0 && s.count == 0 {
+			sync.cond_broadcast(&s.state_changed)
+		}
 		sync.unlock(&s.mu)
 	}
 }
@@ -410,12 +466,16 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 _scheduler_request_stop :: proc(s: ^Scheduler) {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if !s.initialized do return
+	if !s.initialized {
+		return
+	}
 	s.stopping = true
 
 	for task := s.tasks; task != nil; task = task.next {
 		intrinsics.atomic_store_explicit(&task.cancel_requested, true, .Release)
-		if task.state == .Waiting do enqueue_locked(s, task)
+		if task.state == .Waiting {
+			enqueue_locked(s, task)
+		}
 	}
 
 	interrupt_poll_locked(s)
@@ -448,7 +508,9 @@ _scheduler_join :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 	already_joined := s.joined
 	sync.unlock(&s.mu)
-	if already_joined do return .None
+	if already_joined {
+		return .None
+	}
 
 	for handle in s.threads {
 		if handle != nil {
@@ -470,22 +532,30 @@ _scheduler_join :: proc(s: ^Scheduler) -> Scheduler_Error {
 // Before _scheduler_start, queued notifications are discarded and tasks return to Waiting.
 // After _scheduler_start, accepted work drains. Suspended tasks remain caller-owned.
 _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
-	if !s.initialized do return .Not_Initialized
+	if !s.initialized {
+		return .Not_Initialized
+	}
 	_scheduler_request_stop(s)
 
 	if s.started {
-		if err := _scheduler_join(s); err != .None do return err
+		if err := _scheduler_join(s); err != .None {
+			return err
+		}
 	}
 
 	for handle in s.threads {
-		if handle != nil do thread.destroy(handle)
+		if handle != nil {
+			thread.destroy(handle)
+		}
 	}
 
 	task := s.tasks
 
 	for task != nil {
 		next := task.next
-		if task.state == .Queued do task.state = .Waiting
+		if task.state == .Queued {
+			task.state = .Waiting
+		}
 		task.wake_pending = false
 		task.owner = nil
 		task.previous = nil
@@ -505,7 +575,9 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 // eligible tasks; bounded prefix shifts preserve the order of skipped owners.
 @(private)
 take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
-	if s.count == 0 do return nil
+	if s.count == 0 {
+		return nil
+	}
 	task := s.ready[s.head]
 
 	if task.affinity_worker == 0 || task.affinity_worker == worker {
@@ -524,7 +596,9 @@ take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
 take_affined_ready_locked :: proc(s: ^Scheduler, worker: u32) -> ^Task {
 	for i in 1 ..< s.count {
 		task := s.ready[(s.head + i) % len(s.ready)]
-		if task.affinity_worker != 0 && task.affinity_worker != worker do continue
+		if task.affinity_worker != 0 && task.affinity_worker != worker {
+			continue
+		}
 
 		for j := i; j > 0; j -= 1 {
 			s.ready[(s.head + j) % len(s.ready)] = s.ready[(s.head + j - 1) % len(s.ready)]

@@ -26,17 +26,23 @@ State :: struct {
 // extend either lifetime; detach before freeing either, including failed group
 // publication. Detach synchronizes with any active wake.
 create :: proc(runtime: ^async.Runtime, task: ^async.Task) -> (Signal, bool) {
-	if runtime == nil || task == nil do return {}, false
+	if runtime == nil || task == nil {
+		return {}, false
+	}
 	allocator := rt.heap_allocator()
 	state, error := new(State, allocator)
-	if error != nil || state == nil do return {}, false
+	if error != nil || state == nil {
+		return {}, false
+	}
 	state.references, state.runtime, state.task, state.allocator = 1, runtime, task, allocator
 
 	return {state}, true
 }
 
 retain :: proc(source: Signal) -> (Signal, bool) {
-	if source._state == nil do return {}, false
+	if source._state == nil {
+		return {}, false
+	}
 	state := source._state
 	sync.lock(&state.mu)
 	assert(state.references > 0 && state.references < max(int))
@@ -50,10 +56,14 @@ retain :: proc(source: Signal) -> (Signal, bool) {
 // scheduler coalesces a wake before suspension with the current task execution.
 wake :: proc(source: Signal) -> bool {
 	state := source._state
-	if state == nil do return false
+	if state == nil {
+		return false
+	}
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
-	if state.task == nil do return false
+	if state.task == nil {
+		return false
+	}
 
 	return async.wake(state.runtime, state.task)
 }
@@ -62,7 +72,9 @@ wake :: proc(source: Signal) -> bool {
 // a producer that entered wake before detach. Call outside scheduler locks.
 detach :: proc(source: Signal) {
 	state := source._state
-	if state == nil do return
+	if state == nil {
+		return
+	}
 	sync.lock(&state.mu)
 	state.task, state.runtime = nil, nil
 	sync.unlock(&state.mu)
@@ -71,14 +83,20 @@ detach :: proc(source: Signal) {
 // Release requires an owned reference. Releasing an attached final reference
 // does not cancel or own the target; the owner still must detach before free.
 release :: proc(owner: ^Signal) {
-	if owner == nil do return
+	if owner == nil {
+		return
+	}
 	state := owner._state
 	owner^ = {}
-	if state == nil do return
+	if state == nil {
+		return
+	}
 	sync.lock(&state.mu)
 	assert(state.references > 0)
 	state.references -= 1
 	last := state.references == 0
 	sync.unlock(&state.mu)
-	if last do free(state, state.allocator)
+	if last {
+		free(state, state.allocator)
+	}
 }

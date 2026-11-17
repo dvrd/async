@@ -87,7 +87,9 @@ probe_wait_readable :: proc(n: ^Probe_Node) -> Resume_Result {
 probe_closed :: proc(n: ^Probe_Node) -> Resume_Result {
 	observed, error := probe_stream(n.socket)
 	assert(error.kind == .None)
-	if observed == .Empty do return probe_wait_readable(n)
+	if observed == .Empty {
+		return probe_wait_readable(n)
+	}
 	assert(observed == .Closed)
 	probe_expect(n.socket, .Closed)
 
@@ -139,7 +141,9 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 		if n.offset < n.length {
 			observed, error := probe_stream(n.socket)
 			assert(error.kind == .None)
-			if observed == .Empty do return probe_wait_readable(n)
+			if observed == .Empty {
+				return probe_wait_readable(n)
+			}
 			assert(observed == .Data)
 
 			for _ in 0 ..< 32 {
@@ -155,7 +159,9 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		}
 
-		if n.mode == 2 do return probe_closed(n)
+		if n.mode == 2 {
+			return probe_closed(n)
+		}
 		probe_expect(n.socket, .Empty)
 	case 3:
 		return probe_closed(n)

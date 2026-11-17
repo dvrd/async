@@ -89,7 +89,9 @@ pause_past_budget :: proc(s: ^Flow) -> bool {
 		at    = s.original.at + i64(20 * time.Millisecond),
 	}
 
-	if now(s) >= cutoff.at do return false
+	if now(s) >= cutoff.at {
+		return false
+	}
 	error := async.sleep_until(&s.r, cutoff)
 	assert(error.kind == .Pending || error.kind == .None)
 
@@ -101,7 +103,9 @@ finish_dial :: proc(s: ^Flow) -> async.Resume_Result {
 		result, error := async.finish_dns(&s.query)
 
 		if result != .Done {
-			if result == .Waiting do intrinsics.atomic_store(&s.signal, 4)
+			if result == .Waiting {
+				intrinsics.atomic_store(&s.signal, 4)
+			}
 			return result
 		}
 
@@ -109,8 +113,12 @@ finish_dial :: proc(s: ^Flow) -> async.Resume_Result {
 		s.dns_at = now(s)
 
 		if error.status != .Success {
-			if error.status == .Cancelled do s.request_error = .Cancelled
-			if error.status == .Timeout do s.request_error = .Timeout
+			if error.status == .Cancelled {
+				s.request_error = .Cancelled
+			}
+			if error.status == .Timeout {
+				s.request_error = .Timeout
+			}
 			return .Done
 		}
 
@@ -126,16 +134,26 @@ finish_dial :: proc(s: ^Flow) -> async.Resume_Result {
 		s.resolved = true
 	}
 
-	if s.mode == "dns-gap" && pause_past_budget(s) do return .Waiting
+	if s.mode == "dns-gap" && pause_past_budget(s) {
+		return .Waiting
+	}
 	socket, result, error := async.finish_dns_connect(&s.dial)
-	if result == .Yield do s.connect_yields += 1
-	if result != .Done do return result
+	if result == .Yield {
+		s.connect_yields += 1
+	}
+	if result != .Done {
+		return result
+	}
 	s.dns_error = error.status
 	s.connect_error = error.cause.kind
 
 	if error.status != .Success {
-		if error.status == .Cancelled do s.request_error = .Cancelled
-		if error.status == .Timeout do s.request_error = .Timeout
+		if error.status == .Cancelled {
+			s.request_error = .Cancelled
+		}
+		if error.status == .Timeout {
+			s.request_error = .Timeout
+		}
 		return .Done
 	}
 
@@ -189,13 +207,17 @@ io_done :: proc(op: ^net.Async_Operation) {
 wrap :: proc(s: ^Flow) -> bool {
 	assert(s.budget == s.original)
 	budget := s.budget
-	when REBASE_TLS_FOR_TEST_ONLY do budget = async.deadline_after(&s.r, s.duration)
+	when REBASE_TLS_FOR_TEST_ONLY {
+		budget = async.deadline_after(&s.r, s.duration)
+	}
 	error := adapter.init_executor(&s.loop, &s.r, &s.task, budget)
 	s.tls_at = now(s)
 
 	if error.kind != .None {
 		s.handoff_error = error.kind
-		if error.kind == .Timeout do s.request_error = .Timeout
+		if error.kind == .Timeout {
+			s.request_error = .Timeout
+		}
 		assert(async.close(s.socket).kind == .None)
 		return false
 	}
@@ -241,14 +263,18 @@ wrap :: proc(s: ^Flow) -> bool {
 }
 
 submit_close :: proc(s: ^Flow) {
-	if s.closing do return
+	if s.closing {
+		return
+	}
 	assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op).kind == .None)
 	s.closing = true
 }
 
 finish_tls :: proc(s: ^Flow) -> async.Resume_Result {
 	result := adapter.drive(&s.loop)
-	if s.loop.write_callbacks > 0 && !s.hs_done do intrinsics.atomic_store(&s.signal, 3)
+	if s.loop.write_callbacks > 0 && !s.hs_done {
+		intrinsics.atomic_store(&s.signal, 3)
+	}
 
 	if s.hs_done && !s.authenticated && !s.closing {
 		submit_close(s)
@@ -281,7 +307,9 @@ finish_tls :: proc(s: ^Flow) -> async.Resume_Result {
 
 resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Flow)p
-	if !s.begun do start(s)
+	if !s.begun {
+		start(s)
+	}
 
 	if !s.connected {
 		original_context := context
@@ -291,8 +319,12 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if !s.wrapped {
-		if s.mode == "tls-gap" && pause_past_budget(s) do return .Waiting
-		if !wrap(s) do return .Done
+		if s.mode == "tls-gap" && pause_past_budget(s) {
+			return .Waiting
+		}
+		if !wrap(s) {
+			return .Done
+		}
 	}
 
 	return finish_tls(s)
@@ -306,8 +338,12 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 		if s.begun {
 			error := async.close_dns_connect(&s.dial)
 			assert(error.status == .Success || error.status == .Cancelled)
-			if !s.connected do s.dns_error = error.status
-			if s.connected do assert(async.close(s.socket).kind == .None)
+			if !s.connected {
+				s.dns_error = error.status
+			}
+			if s.connected {
+				assert(async.close(s.socket).kind == .None)
+			}
 		}
 
 		return .Done
@@ -375,8 +411,12 @@ heartbeat_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Flow)p
 	signal := intrinsics.atomic_load(&s.signal)
 	intrinsics.atomic_add(&s.heartbeats, 1)
-	if signal == 1 || signal == 4 do s.dns_heartbeat_at = now(s)
-	if signal == 2 do s.tls_heartbeat_at = now(s)
+	if signal == 1 || signal == 4 {
+		s.dns_heartbeat_at = now(s)
+	}
+	if signal == 2 {
+		s.tls_heartbeat_at = now(s)
+	}
 
 	return .Waiting
 }
@@ -385,7 +425,9 @@ count_fds :: proc() -> int {
 	count := 0
 
 	for fd in 0 ..< 4096 {
-		if posix.fcntl(posix.FD(fd), .GETFD) >= 0 do count += 1
+		if posix.fcntl(posix.FD(fd), .GETFD) >= 0 {
+			count += 1
+		}
 	}
 
 	return count

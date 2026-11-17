@@ -75,7 +75,9 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 		assert(async.destroy(runtime).kind == .None)
 		free(runtime, rt.heap_allocator())
 		// Producer is still running after both allocations are truly freed.
-		for _ in 0 ..< 32 do testing.expect(t, !signal.wake(producer.signal))
+		for _ in 0 ..< 32 {
+			testing.expect(t, !signal.wake(producer.signal))
+		}
 		intrinsics.atomic_store(&producer.stop, true)
 		thread.join(worker)
 		thread.destroy(worker)

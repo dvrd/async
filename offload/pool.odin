@@ -139,9 +139,15 @@ blocking_forbidden :: proc() -> bool {
 // Configure fixed workers and retained-job slots before accepting requests.
 // Creation and joining never run on a network/pool worker or pool callback.
 init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error {
-	if blocking_forbidden() do return .Wrong_Context
-	if p == nil do return .Invalid_Config
-	if p._self != nil do return .Already_Initialized
+	if blocking_forbidden() {
+		return .Wrong_Context
+	}
+	if p == nil {
+		return .Invalid_Config
+	}
+	if p._self != nil {
+		return .Already_Initialized
+	}
 	if config.workers < 1 ||
 	   config.workers > MAX_WORKERS ||
 	   config.capacity < config.workers ||
@@ -160,12 +166,16 @@ init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error 
 	_next_epoch += 1
 	sync.unlock(&_epoch_mu)
 	allocator := config.allocator
-	if allocator.procedure == nil do allocator = rt.heap_allocator()
+	if allocator.procedure == nil {
+		allocator = rt.heap_allocator()
+	}
 	retained: budget.Scope
 
 	if scope_managed(resources) {
 		owner, error := budget.retain_scope(resources)
-		if error != .None do return .Invalid_Resources
+		if error != .None {
+			return .Invalid_Resources
+		}
 		retained = owner
 	}
 
@@ -179,7 +189,9 @@ init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error 
 		return error
 	}
 
-	for i in 0 ..< len(p._slots) do p._free[i] = len(p._slots) - 1 - i
+	for i in 0 ..< len(p._slots) {
+		p._free[i] = len(p._slots) - 1 - i
+	}
 	p._free_count = len(p._slots)
 
 	for &handle in p._threads {
@@ -205,13 +217,21 @@ init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error 
 allocate_storage :: proc(p: ^Pool, config: Config) -> Error {
 	error: mem.Allocator_Error
 	p._threads, error = make([]^thread.Thread, config.workers, p._allocator)
-	if error != nil do return .Allocation_Failed
+	if error != nil {
+		return .Allocation_Failed
+	}
 	p._slots, error = make([]Slot, config.capacity, p._allocator)
-	if error != nil do return .Allocation_Failed
+	if error != nil {
+		return .Allocation_Failed
+	}
 	p._ready, error = make([]int, config.capacity, p._allocator)
-	if error != nil do return .Allocation_Failed
+	if error != nil {
+		return .Allocation_Failed
+	}
 	p._free, error = make([]int, config.capacity, p._allocator)
-	if error != nil do return .Allocation_Failed
+	if error != nil {
+		return .Allocation_Failed
+	}
 
 	return .None
 }
@@ -238,12 +258,16 @@ submit_scoped :: proc(
 	Handle,
 	Error,
 ) {
-	if p == nil || p._self != p do return {}, .Not_Initialized
+	if p == nil || p._self != p {
+		return {}, .Not_Initialized
+	}
 	if work == nil || work.run == nil || (work.data != nil && work.drop == nil) {
 		return {}, .Invalid_Config
 	}
 	notice := Notification{}
-	if notification != nil do notice = notification^
+	if notification != nil {
+		notice = notification^
+	}
 	if (notice.data != nil && notice.drop == nil) ||
 	   (notice.wake == nil && (notice.data != nil || notice.drop != nil)) {
 		return {}, .Invalid_Config
@@ -251,11 +275,19 @@ submit_scoped :: proc(
 
 	sync.lock(&p._mu)
 	defer sync.unlock(&p._mu)
-	if p._stopping do return {}, .Stopped
-	if expired(deadline) do return {}, .Expired
-	if p._free_count == 0 do return {}, .Full
+	if p._stopping {
+		return {}, .Stopped
+	}
+	if expired(deadline) {
+		return {}, .Expired
+	}
+	if p._free_count == 0 {
+		return {}, .Full
+	}
 	lease, admission := admit_resources(p, resources, unmanaged_bytes)
-	if admission != .None do return {}, admission
+	if admission != .None {
+		return {}, admission
+	}
 	p._free_count -= 1
 	index := p._free[p._free_count]
 	slot := &p._slots[index]
@@ -307,22 +339,34 @@ shutdown :: proc(p: ^Pool) {
 		notice: Notification
 		needed := false
 		generation := slot.generation
-		if slot.live do notice, needed = prepare_notice_locked(p, slot)
+		if slot.live {
+			notice, needed = prepare_notice_locked(p, slot)
+		}
 		sync.unlock(&p._mu)
-		if needed do deliver_notice(p, index, generation, notice)
+		if needed {
+			deliver_notice(p, index, generation, notice)
+		}
 	}
 }
 
 // May block for non-interruptible work; must follow shutdown. Handles/results
 // remain owned after join and must be released before destroy succeeds.
 join :: proc(p: ^Pool) -> Error {
-	if blocking_forbidden() do return .Wrong_Context
-	if p == nil || p._self != p do return .Not_Initialized
+	if blocking_forbidden() {
+		return .Wrong_Context
+	}
+	if p == nil || p._self != p {
+		return .Not_Initialized
+	}
 	sync.lock(&p._mu)
 	stopping, joined := p._stopping, p._joined
 	sync.unlock(&p._mu)
-	if !stopping do return .Busy
-	if joined do return .None
+	if !stopping {
+		return .Busy
+	}
+	if joined {
+		return .None
+	}
 
 	for &handle in p._threads {
 		if handle != nil {
@@ -342,8 +386,12 @@ join :: proc(p: ^Pool) -> Error {
 // Init/join/destroy have one externally serialized owner. Destruction refuses
 // outstanding leases/callbacks rather than invalidating borrowed result storage.
 destroy :: proc(p: ^Pool) -> Error {
-	if blocking_forbidden() do return .Wrong_Context
-	if p == nil || p._self != p do return .Not_Initialized
+	if blocking_forbidden() {
+		return .Wrong_Context
+	}
+	if p == nil || p._self != p {
+		return .Not_Initialized
+	}
 	sync.lock(&p._mu)
 
 	if !p._joined || p._live != 0 || p._callbacks != 0 {
@@ -392,7 +440,9 @@ worker_loop :: proc(p: ^Pool) {
 
 	for {
 		sync.lock(&p._mu)
-		for p._count == 0 && !p._stopping do sync.cond_wait(&p._changed, &p._mu)
+		for p._count == 0 && !p._stopping {
+			sync.cond_wait(&p._changed, &p._mu)
+		}
 
 		if p._count == 0 && p._stopping {
 			sync.unlock(&p._mu)
@@ -406,7 +456,9 @@ worker_loop :: proc(p: ^Pool) {
 		slot := &p._slots[index]
 		generation := slot.generation
 		resource_phase(slot, .Running)
-		if slot.outcome == .Pending && expired(slot.deadline) do slot.outcome = .Expired
+		if slot.outcome == .Pending && expired(slot.deadline) {
+			slot.outcome = .Expired
+		}
 		run := slot.outcome == .Pending
 		work := slot.work
 		sync.unlock(&p._mu)
@@ -437,7 +489,9 @@ finish_work :: proc(p: ^Pool, index: int, generation: u64, success: bool) {
 	disposal := take_disposal_locked(p, index)
 	sync.unlock(&p._mu)
 	dispose(p, disposal)
-	if needed do deliver_notice(p, index, generation, notice)
+	if needed {
+		deliver_notice(p, index, generation, notice)
+	}
 }
 
 // Temporary allocations cannot accumulate across unrelated jobs. Returned data
@@ -450,7 +504,9 @@ run_work :: proc(p: ^Pool, work: Work, ctx: Work_Context) -> bool {
 
 	if scope_managed(scope) {
 		owner, error := charged.create(scope)
-		if error.kind != .None do return false
+		if error.kind != .None {
+			return false
+		}
 		binding = owner
 		backing = charged.allocator(owner)
 	}
@@ -479,7 +535,9 @@ run_work :: proc(p: ^Pool, work: Work, ctx: Work_Context) -> bool {
 // the pool does not create a separate timer thread for blocked workers.
 poll :: proc(handle: Handle) -> (View, Error) {
 	p := handle._pool
-	if p == nil || p._self != p do return {}, .Invalid_Handle
+	if p == nil || p._self != p {
+		return {}, .Invalid_Handle
+	}
 	sync.lock(&p._mu)
 	slot, valid := lookup_locked(handle)
 
@@ -496,17 +554,23 @@ poll :: proc(handle: Handle) -> (View, Error) {
 		outcome = slot.outcome,
 	}
 
-	if slot.done && slot.outcome == .Succeeded do view.data = slot.work.data
+	if slot.done && slot.outcome == .Succeeded {
+		view.data = slot.work.data
+	}
 	notice, needed := prepare_notice_locked(p, slot)
 	sync.unlock(&p._mu)
-	if needed do deliver_notice(p, handle._index, handle._generation, notice)
+	if needed {
+		deliver_notice(p, handle._index, handle._generation, notice)
+	}
 
 	return view, .None
 }
 
 cancel :: proc(handle: Handle) -> Error {
 	p := handle._pool
-	if p == nil || p._self != p do return .Invalid_Handle
+	if p == nil || p._self != p {
+		return .Invalid_Handle
+	}
 	sync.lock(&p._mu)
 	slot, valid := lookup_locked(handle)
 
@@ -515,10 +579,14 @@ cancel :: proc(handle: Handle) -> Error {
 		return .Invalid_Handle
 	}
 
-	if slot.outcome == .Pending do slot.outcome, slot.cancelled = .Cancelled, true
+	if slot.outcome == .Pending {
+		slot.outcome, slot.cancelled = .Cancelled, true
+	}
 	notice, needed := prepare_notice_locked(p, slot)
 	sync.unlock(&p._mu)
-	if needed do deliver_notice(p, handle._index, handle._generation, notice)
+	if needed {
+		deliver_notice(p, handle._index, handle._generation, notice)
+	}
 
 	return .None
 }
@@ -528,11 +596,15 @@ cancel :: proc(handle: Handle) -> Error {
 // An already-retained notification may still run on its independent signal.
 // Detach the signal's target before freeing a task/request, never pass raw owners.
 release :: proc(handle: ^Handle) -> Error {
-	if handle == nil do return .Invalid_Handle
+	if handle == nil {
+		return .Invalid_Handle
+	}
 	old := handle^
 	handle^ = {}
 	p := old._pool
-	if p == nil || p._self != p do return .Invalid_Handle
+	if p == nil || p._self != p {
+		return .Invalid_Handle
+	}
 	sync.lock(&p._mu)
 	slot, valid := lookup_locked(old)
 
@@ -542,7 +614,9 @@ release :: proc(handle: ^Handle) -> Error {
 	}
 
 	slot.leased = false
-	if slot.outcome == .Pending do slot.outcome, slot.cancelled = .Cancelled, true
+	if slot.outcome == .Pending {
+		slot.outcome, slot.cancelled = .Cancelled, true
+	}
 	disposal := take_disposal_locked(p, old._index)
 	sync.unlock(&p._mu)
 	dispose(p, disposal)
@@ -579,9 +653,13 @@ lookup_locked :: proc(handle: Handle) -> (^Slot, bool) {
 
 @(private)
 prepare_notice_locked :: proc(p: ^Pool, slot: ^Slot) -> (Notification, bool) {
-	if slot.outcome == .Pending || slot.notified do return {}, false
+	if slot.outcome == .Pending || slot.notified {
+		return {}, false
+	}
 	slot.notified = true
-	if !slot.leased || slot.notification.wake == nil do return {}, false
+	if !slot.leased || slot.notification.wake == nil {
+		return {}, false
+	}
 	slot.notifying += 1
 	p._notifications += 1
 
@@ -606,7 +684,9 @@ deliver_notice :: proc(p: ^Pool, index: int, generation: u64, notice: Notificati
 @(private)
 take_disposal_locked :: proc(p: ^Pool, index: int) -> Disposal {
 	slot := &p._slots[index]
-	if slot.leased || !slot.done || slot.notifying != 0 do return {}
+	if slot.leased || !slot.done || slot.notifying != 0 {
+		return {}
+	}
 	assert(slot.live)
 	disposal := Disposal {
 		work         = slot.work,
@@ -636,11 +716,17 @@ take_disposal_locked :: proc(p: ^Pool, index: int) -> Disposal {
 
 @(private)
 dispose :: proc(p: ^Pool, disposal: Disposal) {
-	if !disposal.active do return
+	if !disposal.active {
+		return
+	}
 	previous := _callback_pool
 	_callback_pool = p
-	if disposal.work.drop != nil do disposal.work.drop(disposal.work.data)
-	if disposal.notification.drop != nil do disposal.notification.drop(disposal.notification.data)
+	if disposal.work.drop != nil {
+		disposal.work.drop(disposal.work.data)
+	}
+	if disposal.notification.drop != nil {
+		disposal.notification.drop(disposal.notification.data)
+	}
 	lease := disposal.resources
 	budget.release(&lease)
 	_callback_pool = previous
@@ -669,7 +755,9 @@ admit_resources :: proc(p: ^Pool, requested: budget.Scope, bytes: u64) -> (budge
 	}
 
 	if !scope_managed(scope) {
-		if bytes != 0 do return {}, .Invalid_Resources
+		if bytes != 0 {
+			return {}, .Invalid_Resources
+		}
 		return {}, .None
 	}
 
@@ -678,9 +766,15 @@ admit_resources :: proc(p: ^Pool, requested: budget.Scope, bytes: u64) -> (budge
 	}
 
 	lease, error := budget.reserve(scope, {bytes = bytes, jobs = 1}, .Queued)
-	if error == .Closed do return {}, .Resources_Closed
-	if error == .Limit_Exceeded || error == .Overflow do return {}, .Resource_Limit
-	if error != .None do return {}, .Invalid_Resources
+	if error == .Closed {
+		return {}, .Resources_Closed
+	}
+	if error == .Limit_Exceeded || error == .Overflow {
+		return {}, .Resource_Limit
+	}
+	if error != .None {
+		return {}, .Invalid_Resources
+	}
 
 	return lease, .None
 }

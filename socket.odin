@@ -55,7 +55,9 @@ adopt_socket :: proc(
 	index := rx.free_slots[rx.free_count - 1]
 	slot := &rx.slots[index]
 	generation := slot.generation + 1
-	if generation == 0 do generation = 1
+	if generation == 0 {
+		generation = 1
+	}
 	slot.generation = generation
 	token := (u64(generation) << 32) | u64(index + 1)
 	if err := reactor_kernel_attach(rx, socket, token); err.kind != .None {
@@ -72,16 +74,24 @@ adopt_socket :: proc(
 		kind        = kind,
 		deadline_ns = connect_deadline_ns,
 	}
-	if owner.io_head >= 0 do rx.slots[owner.io_head].previous = index
+	if owner.io_head >= 0 {
+		rx.slots[owner.io_head].previous = index
+	}
 	owner.io_head = index
 	return {_runtime = r, _epoch = r.epoch, _token = token}, {}
 }
 
 listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int = 128) -> (Socket, Error) {
-	if !r.scheduler.initialized do return {}, {kind = .Not_Initialized}
-	if backlog <= 0 || backlog > int(max(i32)) do return {}, {kind = .Invalid_Config}
+	if !r.scheduler.initialized {
+		return {}, {kind = .Not_Initialized}
+	}
+	if backlog <= 0 || backlog > int(max(i32)) {
+		return {}, {kind = .Invalid_Config}
+	}
 	socket, err := net.listen_tcp(endpoint, backlog)
-	if err != nil do return {}, {kind = .Network_Error, network_cause = err}
+	if err != nil {
+		return {}, {kind = .Network_Error, network_cause = err}
+	}
 
 	return adopt_socket(r, owner, socket, .Listener)
 }
@@ -89,11 +99,17 @@ listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int =
 @(private)
 lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 	r := socket._runtime
-	if r == nil || !r.scheduler.initialized || r.epoch != socket._epoch do return nil, 0, {kind = .Closed}
+	if r == nil || !r.scheduler.initialized || r.epoch != socket._epoch {
+		return nil, 0, {kind = .Closed}
+	}
 	index := int(u32(socket._token)) - 1
-	if index < 0 || index >= len(r.reactor.slots) do return nil, 0, {kind = .Invalid_Socket}
+	if index < 0 || index >= len(r.reactor.slots) {
+		return nil, 0, {kind = .Invalid_Socket}
+	}
 	slot := &r.reactor.slots[index]
-	if slot.task == nil || slot.generation != u32(socket._token >> 32) do return nil, 0, {kind = .Closed}
+	if slot.task == nil || slot.generation != u32(socket._token >> 32) {
+		return nil, 0, {kind = .Closed}
+	}
 
 	return slot, index, {}
 }
@@ -103,10 +119,18 @@ lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 @(private)
 owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind) -> (^Waiter, Error) {
 	slot, _, err := lookup_socket_locked(socket)
-	if err.kind != .None do return nil, err
-	if slot.kind != kind do return nil, {kind = .Invalid_Socket}
-	if slot.task != _current_task do return nil, {kind = .Wrong_Task}
-	if cancelled(slot.task) do return nil, {kind = .Cancelled}
+	if err.kind != .None {
+		return nil, err
+	}
+	if slot.kind != kind {
+		return nil, {kind = .Invalid_Socket}
+	}
+	if slot.task != _current_task {
+		return nil, {kind = .Wrong_Task}
+	}
+	if cancelled(slot.task) {
+		return nil, {kind = .Cancelled}
+	}
 
 	return slot, {}
 }
@@ -114,7 +138,9 @@ owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind) -> (^Waiter, Erro
 // An unset deadline is all zero; a set one belongs to this runtime's clock.
 @(private)
 deadline_valid :: proc(r: ^Runtime, deadline: Deadline) -> bool {
-	if deadline.epoch == 0 do return deadline.at == 0
+	if deadline.epoch == 0 {
+		return deadline.at == 0
+	}
 
 	return deadline.epoch == r.epoch
 }
@@ -130,14 +156,22 @@ operation_socket :: proc(
 	Error,
 ) {
 	r := socket._runtime
-	if r == nil do return {}, {kind = .Closed}
+	if r == nil {
+		return {}, {kind = .Closed}
+	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, err := owned_socket_locked(socket, kind)
-	if err.kind != .None do return {}, err
+	if err.kind != .None {
+		return {}, err
+	}
 	if deadline.epoch != 0 {
-		if deadline.epoch != r.epoch do return {}, {kind = .Invalid_Config}
-		if reactor_now(&r.reactor) >= deadline.at do return {}, {kind = .Timeout}
+		if deadline.epoch != r.epoch {
+			return {}, {kind = .Invalid_Config}
+		}
+		if reactor_now(&r.reactor) >= deadline.at {
+			return {}, {kind = .Timeout}
+		}
 	}
 	if direction in slot.expired {
 		slot.expired -= {direction}
@@ -151,9 +185,13 @@ wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) ->
 	r := socket._runtime
 	sync.lock(&r.reactor.mu)
 	slot, _, err := lookup_socket_locked(socket)
-	if err.kind == .None do err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at)
+	if err.kind == .None {
+		err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at)
+	}
 	sync.unlock(&r.reactor.mu)
-	if err.kind == .Pending && deadline.at > 0 do reactor_interrupt(&r.reactor)
+	if err.kind == .Pending && deadline.at > 0 {
+		reactor_interrupt(&r.reactor)
+	}
 
 	return err
 }
@@ -162,19 +200,27 @@ wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) ->
 // adopt the descriptor into it. Pending has already armed listener readiness.
 accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Error) {
 	socket, err := operation_socket(listener, deadline, .Listener, .Read)
-	if err.kind != .None do return {}, err
+	if err.kind != .None {
+		return {}, err
+	}
 
 	for {
 		client, _, cause := net.accept_tcp(socket)
-		if cause == .Interrupted do continue
+		if cause == .Interrupted {
+			continue
+		}
 
 		if cause == .Would_Block {
 			pending := wait_socket(listener, .Read, deadline)
-			if pending.kind == .None do continue
+			if pending.kind == .None {
+				continue
+			}
 			return {}, pending
 		}
 
-		if cause != .None do return {}, {kind = .Network_Error, network_cause = cause}
+		if cause != .None {
+			return {}, {kind = .Network_Error, network_cause = cause}
+		}
 		return client, {}
 	}
 }
@@ -183,40 +229,60 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 // returned. No read/write buffer pointer is retained by the runtime.
 read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Error) {
 	fd, err := operation_socket(socket, deadline, .Stream, .Read)
-	if err.kind != .None do return 0, err
-	if len(dst) == 0 do return 0, {}
+	if err.kind != .None {
+		return 0, err
+	}
+	if len(dst) == 0 {
+		return 0, {}
+	}
 
 	for {
 		n, cause := net.recv_tcp(fd, dst)
-		if cause == .Interrupted do continue
+		if cause == .Interrupted {
+			continue
+		}
 
 		if cause == .Would_Block {
 			pending := wait_socket(socket, .Read, deadline)
-			if pending.kind == .None do continue
+			if pending.kind == .None {
+				continue
+			}
 			return 0, pending
 		}
 
-		if cause != nil do return n, {kind = .Network_Error, network_cause = cause}
-		if n == 0 do return 0, {kind = .Peer_Closed}
+		if cause != nil {
+			return n, {kind = .Network_Error, network_cause = cause}
+		}
+		if n == 0 {
+			return 0, {kind = .Peer_Closed}
+		}
 		return n, {}
 	}
 }
 
 write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Error) {
 	fd, err := operation_socket(socket, deadline, .Stream, .Write)
-	if err.kind != .None do return 0, err
-	if len(src) == 0 do return 0, {}
+	if err.kind != .None {
+		return 0, err
+	}
+	if len(src) == 0 {
+		return 0, {}
+	}
 
 	for {
 		n, send_error := socket_send_once(fd, src)
 
 		if send_error.kind == .Pending {
 			pending := wait_socket(socket, .Write, deadline)
-			if pending.kind == .None do continue
+			if pending.kind == .None {
+				continue
+			}
 			return 0, pending
 		}
 
-		if n == 0 && send_error.kind == .None do return 0, {kind = .No_Progress}
+		if n == 0 && send_error.kind == .None {
+			return 0, {kind = .No_Progress}
+		}
 		return n, send_error
 	}
 }
@@ -230,45 +296,67 @@ close :: proc(socket: Socket) -> Error {
 @(private)
 close_socket_kind :: proc(socket: Socket, kind: Socket_Kind, check_kind: bool) -> Error {
 	r := socket._runtime
-	if r == nil do return {kind = .Closed}
+	if r == nil {
+		return {kind = .Closed}
+	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, index, err := lookup_socket_locked(socket)
-	if err.kind != .None do return err
-	if check_kind && slot.kind != kind do return {kind = .Invalid_Socket}
+	if err.kind != .None {
+		return err
+	}
+	if check_kind && slot.kind != kind {
+		return {kind = .Invalid_Socket}
+	}
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	owner := slot.task
-	if owner.state == .Running && owner != _current_task do return {kind = .Task_Busy}
+	if owner.state == .Running && owner != _current_task {
+		return {kind = .Task_Busy}
+	}
 	was_waiting := slot.waiting != {}
 	close_slot_locked(&r.reactor, index)
-	if was_waiting && owner != _current_task && owner.state != .Done do wake_locked(s, owner)
+	if was_waiting && owner != _current_task && owner.state != .Done {
+		wake_locked(s, owner)
+	}
 
 	return {}
 }
 
 bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 	r := socket._runtime
-	if r == nil do return {}, {kind = .Closed}
+	if r == nil {
+		return {}, {kind = .Closed}
+	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, _, err := lookup_socket_locked(socket)
-	if err.kind != .None do return {}, err
+	if err.kind != .None {
+		return {}, err
+	}
 	endpoint, cause := net.bound_endpoint(slot.socket)
-	if cause != .None do return {}, {kind = .Network_Error, network_cause = cause}
+	if cause != .None {
+		return {}, {kind = .Network_Error, network_cause = cause}
+	}
 
 	return endpoint, {}
 }
 
 set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Error {
 	r := socket._runtime
-	if r == nil do return {kind = .Closed}
+	if r == nil {
+		return {kind = .Closed}
+	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, _, err := lookup_socket_locked(socket)
-	if err.kind != .None do return err
-	if cause := net.set_option(slot.socket, option, value); cause != nil do return {kind = .Network_Error, network_cause = cause}
+	if err.kind != .None {
+		return err
+	}
+	if cause := net.set_option(slot.socket, option, value); cause != nil {
+		return {kind = .Network_Error, network_cause = cause}
+	}
 
 	return {}
 }
@@ -857,10 +945,16 @@ udp_fragmentation_policy_locked :: proc(
 // Use one earliest wake budget, then recheck each operation's own deadline.
 // Existing read/write calls retain their single-direction suspension contract.
 wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) -> Error {
-	if !read && !write do return {kind = .Invalid_Config}
+	if !read && !write {
+		return {kind = .Invalid_Config}
+	}
 	r := socket._runtime
-	if r == nil do return {kind = .Closed}
-	if !deadline_valid(r, deadline) do return {kind = .Invalid_Config}
+	if r == nil {
+		return {kind = .Closed}
+	}
+	if !deadline_valid(r, deadline) {
+		return {kind = .Invalid_Config}
+	}
 	sync.lock(&r.reactor.mu)
 	slot, error := owned_socket_locked(socket, .Stream)
 
@@ -871,14 +965,20 @@ wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) 
 			}
 		} else {
 			directions: Directions
-			if read do directions += {.Read}
-			if write do directions += {.Write}
+			if read {
+				directions += {.Read}
+			}
+			if write {
+				directions += {.Write}
+			}
 			error = stream_wait_locked(&r.reactor, slot, directions, deadline.at)
 		}
 	}
 
 	sync.unlock(&r.reactor.mu)
-	if error.kind == .Pending && deadline.at > 0 do reactor_interrupt(&r.reactor)
+	if error.kind == .Pending && deadline.at > 0 {
+		reactor_interrupt(&r.reactor)
+	}
 
 	return error
 }
@@ -910,7 +1010,9 @@ stream_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions, d
 // Validate a stream before transferring it to a callback adapter; no IO/wait.
 check_stream_owner :: proc(socket: Socket) -> Error {
 	r := socket._runtime
-	if r == nil do return {kind = .Closed}
+	if r == nil {
+		return {kind = .Closed}
+	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	_, error := owned_socket_locked(socket, .Stream)
@@ -933,11 +1035,15 @@ Stream_Probe :: enum {
 // that require a clean boundary should retire conservatively. No retry or wait.
 probe_stream :: proc(socket: Socket) -> (Stream_Probe, Error) {
 	r := socket._runtime
-	if r == nil do return .Invalid, {kind = .Closed}
+	if r == nil {
+		return .Invalid, {kind = .Closed}
+	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, error := owned_socket_locked(socket, .Stream)
-	if error.kind != .None do return .Invalid, error
+	if error.kind != .None {
+		return .Invalid, error
+	}
 
 	return socket_probe_once(slot.socket)
 }

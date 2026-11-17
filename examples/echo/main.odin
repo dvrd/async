@@ -22,8 +22,12 @@ accept_connections :: proc(data: rawptr) -> async.Resume_Result {
 
 	for _ in 0 ..< 32 {
 		fd, err := async.accept(s.listener)
-		if err.kind == .Pending do return .Waiting
-		if err.kind != .None do return .Done
+		if err.kind == .Pending {
+			return .Waiting
+		}
+		if err.kind != .None {
+			return .Done
+		}
 		c := new(Connection)
 		c.task = {
 			resume  = echo,
@@ -57,15 +61,23 @@ echo :: proc(data: rawptr) -> async.Resume_Result {
 	for _ in 0 ..< 64 {
 		if c.count == 0 {
 			n, err := async.read(c.socket, c.buffer[:])
-			if err.kind == .Pending do return .Waiting
-			if err.kind != .None do return .Done
+			if err.kind == .Pending {
+				return .Waiting
+			}
+			if err.kind != .None {
+				return .Done
+			}
 			c.count = n
 		}
 
 		n, err := async.write(c.socket, c.buffer[c.written:c.count])
 		c.written += n
-		if err.kind == .Pending do return .Waiting
-		if err.kind != .None do return .Done
+		if err.kind == .Pending {
+			return .Waiting
+		}
+		if err.kind != .None {
+			return .Done
+		}
 
 		if c.written == c.count {
 			c.count = 0
@@ -135,5 +147,7 @@ main :: proc() {
 	os.read(os.stdin, stop[:])
 	async.shutdown(&runtime)
 
-	if err := async.join(&runtime); err.kind != .None do fmt.eprintln(err)
+	if err := async.join(&runtime); err.kind != .None {
+		fmt.eprintln(err)
+	}
 }

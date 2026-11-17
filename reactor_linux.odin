@@ -7,10 +7,14 @@ import "core:time"
 
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	fd, err := linux.epoll_create1({.FDCLOEXEC})
-	if err != nil do return {kind = .System_Error, system_code = i32(err)}
+	if err != nil {
+		return {kind = .System_Error, system_code = i32(err)}
+	}
 	r.kernel = i32(fd)
 	fd, err = linux.eventfd(0, {.NONBLOCK, .CLOEXEC})
-	if err != nil do return {kind = .System_Error, system_code = i32(err)}
+	if err != nil {
+		return {kind = .System_Error, system_code = i32(err)}
+	}
 	r.wake_fd = i32(fd)
 	event := linux.EPoll_Event {
 		events = {.IN},
@@ -18,7 +22,9 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	}
 
 	err = linux.epoll_ctl(linux.Fd(r.kernel), .ADD, fd, &event)
-	if err != nil do return {kind = .System_Error, system_code = i32(err)}
+	if err != nil {
+		return {kind = .System_Error, system_code = i32(err)}
+	}
 
 	return {}
 }
@@ -31,8 +37,12 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 
 	for {
 		err := linux.epoll_ctl(linux.Fd(r.kernel), .ADD, linux.Fd(socket), &event)
-		if err == .EINTR do continue
-		if err != nil do return {kind = .System_Error, system_code = i32(err)}
+		if err == .EINTR {
+			continue
+		}
+		if err != nil {
+			return {kind = .System_Error, system_code = i32(err)}
+		}
 		return {}
 	}
 }
@@ -42,8 +52,12 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 
 	for {
 		_, err := linux.write(linux.Fd(r.wake_fd), (cast(^[8]byte)&one)[:])
-		if err == .EINTR do continue
-		if err != nil && err != .EAGAIN do return {kind = .System_Error, system_code = i32(err)}
+		if err == .EINTR {
+			continue
+		}
+		if err != nil && err != .EAGAIN {
+			return {kind = .System_Error, system_code = i32(err)}
+		}
 		return {}
 	}
 }
@@ -66,7 +80,9 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 
 	if result < 0 {
 		err := linux.Errno(-result)
-		if err == .EINTR do return 0, {}
+		if err == .EINTR {
+			return 0, {}
+		}
 		return 0, {kind = .System_Error, system_code = i32(err)}
 	}
 
@@ -76,13 +92,19 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 		if event.data.u64 == 0 {
 			value: u64
 			_, err := linux.read(linux.Fd(r.wake_fd), (cast(^[8]byte)&value)[:])
-			if err != nil && err != .EAGAIN && err != .EINTR do return 0, {kind = .System_Error, system_code = i32(err)}
+			if err != nil && err != .EAGAIN && err != .EINTR {
+				return 0, {kind = .System_Error, system_code = i32(err)}
+			}
 			continue
 		}
 
 		directions: Directions
-		if .IN in event.events || .RDHUP in event.events || .HUP in event.events || .ERR in event.events do directions += {.Read}
-		if .OUT in event.events || .HUP in event.events || .ERR in event.events do directions += {.Write}
+		if .IN in event.events || .RDHUP in event.events || .HUP in event.events || .ERR in event.events {
+			directions += {.Read}
+		}
+		if .OUT in event.events || .HUP in event.events || .ERR in event.events {
+			directions += {.Write}
+		}
 		output[count] = {
 			token      = event.data.u64,
 			directions = directions,

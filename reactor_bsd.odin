@@ -39,12 +39,14 @@ reactor_kevent :: proc(
 			cb: [2]KEvent64
 			eb: [128]KEvent64
 
-			for event, i in changes do cb[i] = {
-				ident  = u64(event.ident),
-				filter = i16(event.filter),
-				flags  = transmute(u16)event.flags,
-				fflags = transmute(u32)event.fflags,
-				udata  = u64(uintptr(event.udata)),
+			for event, i in changes {
+				cb[i] = {
+					ident  = u64(event.ident),
+					filter = i16(event.filter),
+					flags  = transmute(u16)event.flags,
+					fflags = transmute(u32)event.fflags,
+					udata  = u64(uintptr(event.udata)),
+				}
 			}
 
 			flags := c.uint(1) if timeout != nil && timeout.tv_sec == 0 && timeout.tv_nsec == 0 else c.uint(0)
@@ -72,12 +74,14 @@ reactor_kevent :: proc(
 				return 0, {kind = .System_Error, system_code = i32(err)}
 			}
 
-			for &event, i in events[:n] do event = {
-				ident  = uintptr(eb[i].ident),
-				filter = kq.Filter(eb[i].filter),
-				flags  = transmute(kq.Flags)eb[i].flags,
-				data   = c.long(eb[i].data),
-				udata  = rawptr(uintptr(eb[i].udata)),
+			for &event, i in events[:n] {
+				event = {
+					ident  = uintptr(eb[i].ident),
+					filter = kq.Filter(eb[i].filter),
+					flags  = transmute(kq.Flags)eb[i].flags,
+					data   = c.long(eb[i].data),
+					udata  = rawptr(uintptr(eb[i].udata)),
+				}
 			}
 
 			return int(n), {}
@@ -92,7 +96,9 @@ reactor_kevent :: proc(
 				return 0, {}
 			}
 
-			if err != nil do return 0, {kind = .System_Error, system_code = i32(err)}
+			if err != nil {
+				return 0, {kind = .System_Error, system_code = i32(err)}
+			}
 			return int(n), {}
 		}
 	}
@@ -100,7 +106,9 @@ reactor_kevent :: proc(
 
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	fd, err := kq.kqueue()
-	if err != nil do return {kind = .System_Error, system_code = i32(err)}
+	if err != nil {
+		return {kind = .System_Error, system_code = i32(err)}
+	}
 	r.kernel = i32(fd)
 	change := [1]kq.KEvent{{ident = 0, filter = .User, flags = {.Add, .Clear}}}
 	zero: posix.timespec
@@ -142,15 +150,25 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 	}
 
 	n, err := reactor_kevent(r, nil, events[:], ptr)
-	if err.kind != .None do return 0, err
+	if err.kind != .None {
+		return 0, err
+	}
 	count := 0
 
 	for event in events[:n] {
-		if event.filter == .User do continue
-		if .Error in event.flags do return 0, {kind = .System_Error, system_code = i32(event.data)}
+		if event.filter == .User {
+			continue
+		}
+		if .Error in event.flags {
+			return 0, {kind = .System_Error, system_code = i32(event.data)}
+		}
 		directions: Directions
-		if event.filter == .Read do directions += {.Read}
-		if event.filter == .Write do directions += {.Write}
+		if event.filter == .Read {
+			directions += {.Read}
+		}
+		if event.filter == .Write {
+			directions += {.Write}
+		}
 		output[count] = {
 			token      = u64(uintptr(event.udata)),
 			directions = directions,

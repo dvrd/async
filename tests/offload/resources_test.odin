@@ -287,7 +287,9 @@ Scoped_Result :: struct {
 scoped_result_run :: proc(p: rawptr, _: pool.Work_Context) -> bool {
 	result := cast(^Scoped_Result)p
 	bytes, error := make([]u8, 1024, context.allocator)
-	if error != nil do return false
+	if error != nil {
+		return false
+	}
 	bytes[0], bytes[1023] = 42, 43
 	result.allocator, result.bytes = context.allocator, bytes
 

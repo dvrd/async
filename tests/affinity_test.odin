@@ -68,16 +68,22 @@ affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: p
 	}
 
 	assert(async.start(&r).kind == .None)
-	for _ in states do assert(sync.sema_wait_with_timeout(&entered, 2 * time.Second))
+	for _ in states {
+		assert(sync.sema_wait_with_timeout(&entered, 2 * time.Second))
+	}
 	assert(async.reserve(&r, {tasks = 16, io = 0}).kind == .None)
-	for _ in states do sync.post(&release)
+	for _ in states {
+		sync.post(&release)
+	}
 	assert(async.wait_idle(&r).kind == .None)
 
 	for s, i in states {
 		testing.expect_value(t, s.calls, 100)
 		testing.expect_value(t, s.done, 1)
 		testing.expect_value(t, s.done_owner, s.owner)
-		for other in states[:i] do testing.expect(t, s.owner != other.owner)
+		for other in states[:i] {
+			testing.expect(t, s.owner != other.owner)
+		}
 	}
 }
 

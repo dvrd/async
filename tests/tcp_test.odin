@@ -43,7 +43,9 @@ tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 		resume = proc(p: rawptr) -> async.Resume_Result {
 			v := cast(^State)p
 			n, err := async.read(v.socket, v.received[:])
-			if err.kind == .Pending do return .Waiting
+			if err.kind == .Pending {
+				return .Waiting
+			}
 			assert(err.kind == .None && n == 1)
 			return .Done
 		},
@@ -141,7 +143,9 @@ read_deadline_wakes_a_parked_worker :: proc(t: ^testing.T) {
 			v := cast(^State)p
 			buf: [1]byte
 			_, err := async.read(v.socket, buf[:], v.deadline)
-			if err.kind == .Pending do return .Waiting
+			if err.kind == .Pending {
+				return .Waiting
+			}
 			v.result = err.kind
 			async.shutdown(v.r)
 			return .Done
@@ -179,7 +183,9 @@ timer_and_external_wake_cannot_lose_suspension :: proc(t: ^testing.T) {
 		resume = proc(p: rawptr) -> async.Resume_Result {
 			v := cast(^State)p
 			intrinsics.atomic_add(&v.calls, 1)
-			if async.sleep_until(v.r, v.deadline).kind == .Pending do return .Waiting
+			if async.sleep_until(v.r, v.deadline).kind == .Pending {
+				return .Waiting
+			}
 			return .Done
 		},
 		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
@@ -315,7 +321,9 @@ external_close_wakes_a_suspended_read_with_closed :: proc(t: ^testing.T) {
 			v := cast(^State)p
 			buf: [1]byte
 			_, err := async.read(v.socket, buf[:])
-			if err.kind == .Pending do return .Waiting
+			if err.kind == .Pending {
+				return .Waiting
+			}
 			v.result = err.kind
 			return .Done
 		},

@@ -31,7 +31,9 @@ tasks_coalesce_wakes_yield_fairly_and_release_capacity :: proc(t: ^testing.T) {
 		}
 
 		testing.expect_value(t, async.register(&r, &task).kind, .None)
-		for _ in 0 ..< 100 do testing.expect(t, async.wake(&r, &task))
+		for _ in 0 ..< 100 {
+			testing.expect(t, async.wake(&r, &task))
+		}
 	}
 
 	extra := async.Task {
@@ -70,7 +72,9 @@ concurrent_wakes_never_overlap_a_task :: proc(t: ^testing.T) {
 		data = &v,
 		resume = proc(p: rawptr) -> async.Resume_Result {
 			v := cast(^State)p
-			if intrinsics.atomic_add(&v.active, 1) != 0 do intrinsics.atomic_add(&v.overlap, 1)
+			if intrinsics.atomic_add(&v.active, 1) != 0 {
+				intrinsics.atomic_add(&v.overlap, 1)
+			}
 			call := intrinsics.atomic_add(&v.calls, 1) + 1
 
 			if call == 1 {
@@ -87,9 +91,17 @@ concurrent_wakes_never_overlap_a_task :: proc(t: ^testing.T) {
 	async.start(&r)
 	assert(sync.sema_wait_with_timeout(&v.entered, 2 * time.Second))
 	handles: [4]^thread.Thread
-	for &h in handles do h = thread.create_and_start_with_poly_data2(&r, &task, proc(r: ^async.Runtime, t: ^async.Task) {for _ in 0 ..< 1000 do assert(async.wake(r, t))})
+	for &h in handles {
+		h = thread.create_and_start_with_poly_data2(&r, &task, proc(r: ^async.Runtime, t: ^async.Task) {
+			for _ in 0 ..< 1000 {
+				assert(async.wake(r, t))
+			}
+		})
+	}
 	testing.expect_value(t, async.reserve(&r, {32, 0}).kind, .None)
-	for h in handles do thread.destroy(h)
+	for h in handles {
+		thread.destroy(h)
+	}
 	testing.expect_value(t, async.unregister(&r, &task).kind, .Task_Busy)
 	sync.post(&v.release)
 	async.wait_idle(&r)
@@ -271,7 +283,9 @@ destroy_before_start_closes_admission_and_rejects_reentrant_cleanup_waits :: pro
 			v.register_error = async.register(v.r, &v.extra).kind
 			v.join_error = async.join(v.r).kind
 			// Only attempt reentrant destruction once admission is correctly closed.
-			if v.register_error == .Stopping do v.destroy_error = async.destroy(v.r).kind
+			if v.register_error == .Stopping {
+				v.destroy_error = async.destroy(v.r).kind
+			}
 		},
 	}
 

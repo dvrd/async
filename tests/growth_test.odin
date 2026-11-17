@@ -28,7 +28,9 @@ growth_allocator_proc :: proc(
 	state := cast(^Growth_Allocator)data
 	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
 		state.calls += 1
-		if state.calls == state.fail_on do return nil, .Out_Of_Memory
+		if state.calls == state.fail_on {
+			return nil, .Out_Of_Memory
+		}
 	}
 	result, err := state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 	if err == nil {
@@ -36,7 +38,9 @@ growth_allocator_proc :: proc(
 			state.live += 1
 		}
 
-		if mode == .Free && old_memory != nil do state.live -= 1
+		if mode == .Free && old_memory != nil {
+			state.live -= 1
+		}
 	}
 	return result, err
 }
@@ -132,13 +136,19 @@ growth_preserves_wrapped_queue_order_while_callback_runs :: proc(t: ^testing.T) 
 	}
 
 	assert(async.start(&r).kind == .None)
-	for i in 0 ..< 2 do assert(async.spawn(&r, &tasks[i]).kind == .None)
+	for i in 0 ..< 2 {
+		assert(async.spawn(&r, &tasks[i]).kind == .None)
+	}
 	assert(async.wait_idle(&r).kind == .None)
-	for i in 0 ..< 2 do assert(async.unregister(&r, &tasks[i]).kind == .None)
+	for i in 0 ..< 2 {
+		assert(async.unregister(&r, &tasks[i]).kind == .None)
+	}
 	assert(async.spawn(&r, &tasks[2]).kind == .None)
 	assert(sync.sema_wait_with_timeout(&state.entered, 2 * time.Second))
 	// Head now lies near the end of the ring; these three entries wrap it.
-	for i in 3 ..< 6 do assert(async.spawn(&r, &tasks[i]).kind == .None)
+	for i in 3 ..< 6 {
+		assert(async.spawn(&r, &tasks[i]).kind == .None)
+	}
 	testing.expect_value(t, async.reserve(&r, {16, 0}).kind, .None)
 	sync.post(&state.release)
 	assert(async.wait_idle(&r).kind == .None)
@@ -182,8 +192,12 @@ growth_and_shutdown_from_concurrent_producers_complete :: proc(t: ^testing.T) {
 		async.shutdown(state.runtime)
 	})
 	assert(stopper != nil)
-	for _ in 0 ..< 3 do sync.post(&state.gate)
-	for producer in producers do thread.destroy(producer)
+	for _ in 0 ..< 3 {
+		sync.post(&state.gate)
+	}
+	for producer in producers {
+		thread.destroy(producer)
+	}
 	thread.destroy(stopper)
 	testing.expect_value(t, async.join(&r).kind, .None)
 	testing.expect_value(t, async.reserve(&r, {512, 512}).kind, .Stopping)
