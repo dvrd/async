@@ -3,7 +3,6 @@
 #+build !freebsd
 #+build !openbsd
 #+build !netbsd
-#+private
 package async
 
 import "core:net"

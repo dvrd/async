@@ -1,5 +1,4 @@
 #+build darwin, freebsd, openbsd, netbsd
-#+private
 package async
 
 import "core:c"

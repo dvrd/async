@@ -1,5 +1,4 @@
 #+build darwin, linux, freebsd, openbsd, netbsd
-#+private
 package async
 
 import "core:net"

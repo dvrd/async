@@ -1,4 +1,3 @@
-#+private
 package async
 
 import "base:intrinsics"

@@ -1,5 +1,4 @@
 #+build linux
-#+private
 package async
 
 import "core:net"

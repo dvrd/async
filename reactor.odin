@@ -1,4 +1,3 @@
-#+private
 package async
 
 import "base:intrinsics"
@@ -190,20 +189,41 @@ reactor_wait_locked :: proc(
 	deadline_ns: i64,
 ) -> Error {
 	if direction in slot.expired {
-		slot.expired -= {direction}
-		return {kind = .Timeout}
+		slot.expired -= {
+			direction
+		}
+
+		return {
+			kind = .Timeout
+		}
 	}
-	if deadline_ns > 0 && reactor_now(r) >= deadline_ns do return {kind = .Timeout}
+
+	if deadline_ns > 0 && reactor_now(r) >= deadline_ns do return {
+		kind = .Timeout
+	}
+
 	if direction in slot.ready {
-		slot.ready -= {direction}; return {}
+		slot.ready -= {
+			direction
+		}
+		return {}
 	}
+
 	clear_wait_locked(r, slot)
 	slot.waiting = {direction}
 	set_wait_deadline_locked(r, slot, deadline_ns)
-	return {kind = .Pending}
+
+	return {
+		kind = .Pending
+	}
 }
 
-reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earlier := false) -> Error {
+reactor_sleep :: proc(
+	r: ^Reactor,
+	task: ^Task,
+	deadline_ns: i64,
+	preserve_earlier := false,
+) -> Error {
 	sync.lock(&r.mu)
 	if preserve_earlier && task.timer_active && task.timer_deadline <= deadline_ns {
 		sync.unlock(&r.mu)
