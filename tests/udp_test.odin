@@ -363,11 +363,12 @@ udp_rejected_adoption_closes_descriptor_and_bad_arguments_do_no_io :: proc(t: ^t
 	socket, error := async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(error.kind == .None)
 	defer async.close(socket)
-	rejected, _ := udp_peer()
+	rejected, rejected_endpoint := udp_peer()
 	_, error = async.adopt_udp(&r, &task, rejected)
 	testing.expect_value(t, error.kind, .Capacity)
-	_, cause := net.bound_endpoint(rejected)
-	testing.expect(t, cause != .None)
+	// Another test may already hold the descriptor number: only the socket bound here must be gone.
+	reused, cause := net.bound_endpoint(rejected)
+	testing.expect(t, cause != .None || reused != rejected_endpoint)
 	_, _, error = async.receive_udp(socket, nil)
 	testing.expect_value(t, error.kind, .Invalid_Config)
 	too_large: [async.MAX_DATAGRAM_PAYLOAD + 1]u8

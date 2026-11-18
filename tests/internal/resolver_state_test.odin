@@ -247,12 +247,15 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 			slot, _, error := lookup_socket_locked(s.q._socket._socket)
 			assert(error.kind == .None)
 			fd := slot.socket
+			bound, bound_error := net.bound_endpoint(fd)
+			assert(bound_error == nil && bound.port != 0)
 			old := s.q._socket
 			assert(close_dns(&s.q).status == .Cancelled)
 			assert(close(old).kind == .Closed)
 			context = original
-			_, cause := net.bound_endpoint(fd)
-			testing.expect(t, cause != nil)
+			// Another test may already hold the descriptor number: only the socket bound here must be gone.
+			reused, cause := net.bound_endpoint(fd)
+			testing.expect(t, cause != nil || reused != bound)
 			testing.expect_value(t, r.reactor.free_count, 1)
 			testing.expect_value(t, r.reactor.deadline_waiters, 0)
 		}
