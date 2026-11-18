@@ -5,7 +5,6 @@ import async "../.."
 import "base:intrinsics"
 import "core:mem"
 import "core:bytes"
-import "core:sys/posix"
 import "core:net"
 import "core:testing"
 import "core:thread"
@@ -35,10 +34,23 @@ lease_set :: proc(s: ^Lease_Probe, cap: async.Deadline, want: async.Error_Kind) 
 		assert(bytes.equal(before[:], data))
 	}
 }
-lease_fd_count :: proc() -> int {
+// Other tests open and close descriptors on their own threads, so only the
+// sockets joining this test's two endpoints are counted.
+lease_fd_count :: proc(client, peer: net.Endpoint) -> int {
 	n := 0
+
 	for fd in 0 ..< 1024 {
-		if posix.fcntl(posix.FD(fd), .GETFD) >= 0 {
+		bound, bound_error := net.bound_endpoint(net.TCP_Socket(fd))
+		if bound_error != .None {
+			continue
+		}
+
+		remote, remote_error := net.peer_endpoint(net.TCP_Socket(fd))
+		if remote_error != .None {
+			continue
+		}
+
+		if (bound == client && remote == peer) || (bound == peer && remote == client) {
 			n += 1
 		}
 	}
@@ -282,11 +294,15 @@ request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^test
 	testing.set_fail_timeout(t, 10 * time.Second)
 
 	for mode in 0 ..< 4 {
-		descriptors_before := lease_fd_count()
 		s := new(Lease_Probe)
 		s.mode = mode
 		assert(async.init(&s.r, {workers = 1, task_capacity = 2, io_capacity = 1}).kind == .None)
 		client, peer := pair()
+		client_endpoint, client_error := net.bound_endpoint(client)
+		assert(client_error == .None)
+		peer_endpoint, peer_error := net.bound_endpoint(peer)
+		assert(peer_error == .None)
+		assert(lease_fd_count(client_endpoint, peer_endpoint) == 2)
 		s.marker[0] = 'Q'
 
 		if mode == 0 || mode == 3 {
@@ -345,6 +361,6 @@ request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^test
 			delete(s.tx)
 		}
 		free(s)
-		testing.expect_value(t, lease_fd_count(), descriptors_before)
+		testing.expect_value(t, lease_fd_count(client_endpoint, peer_endpoint), 0)
 	}
 }
