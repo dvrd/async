@@ -1,7 +1,7 @@
 package connection_test
 
-import adapter "../../connection"
-import async "../.."
+import adapter "shared:async/connection"
+import async "shared:async"
 import "base:intrinsics"
 import "core:bytes"
 import "core:fmt"

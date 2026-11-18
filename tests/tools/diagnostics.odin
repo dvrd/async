@@ -89,7 +89,7 @@ vendor_main :: proc() {
 	defer delete(work)
 	defer os.remove_all(work)
 	dependency := join(work, "deps/async")
-	copy_runtime(ROOT, dependency)
+	copy_runtime(SOURCE, dependency)
 	example := join(dependency, "examples/echo")
 	require(os.make_directory_all(example) == nil, "example directory")
 	require(os.copy_file(join(example, "main.odin"), join(ROOT, "examples/echo/main.odin")) == nil, "example source")
@@ -102,7 +102,15 @@ vendor_main :: proc() {
 	run({compiler(), "build", work, "-thread-count:1", fmt.tprintf("-out:%s", cpu)}, work, "build-cpu")
 	run({cpu}, work, "cpu")
 	run(
-		{compiler(), "build", example, "-o:speed", "-thread-count:1", fmt.tprintf("-out:%s", echo)},
+		{
+			compiler(),
+			"build",
+			example,
+			"-o:speed",
+			"-thread-count:1",
+			fmt.tprintf("-collection:shared=%s", join(work, "deps")),
+			fmt.tprintf("-out:%s", echo),
+		},
 		work,
 		"build-echo",
 	)
@@ -279,7 +287,7 @@ profile_main :: proc() {
 	put(&out, "medians", medians)
 	put(&out, "arm_clear_churn", churn)
 	put(&out, "compiler", witness(compiler()))
-	put(&out, "source", S(option("--package-root", ROOT)))
+	put(&out, "source", S(option("--package-root", SOURCE)))
 	put(
 		&out,
 		"caveats",
@@ -489,7 +497,7 @@ deadline_cycle :: proc(binary, mode, work, path: string, repetition: int, loads:
 	child_finish(host)
 }
 deadline_main :: proc() {
-	baseline, candidate, path := option("--baseline"), option("--candidate", ROOT), option("--report")
+	baseline, candidate, path := option("--baseline"), option("--candidate", SOURCE), option("--report")
 	require(baseline != "" && path != "", "--baseline and --report required")
 	repetitions := int(number("--repetitions", 3))
 	require(repetitions >= 3 && repetitions <= 100, "at least 3 bounded repetitions required")
@@ -593,7 +601,7 @@ profile_run_main :: proc() {
 	require(path != "", "--report required")
 	directory_error := os.make_directory_all(filepath.dir(path))
 	require(directory_error == nil || directory_error == .Exist, "profile report folder")
-	source := option("--package-root", ROOT)
+	source := option("--package-root", SOURCE)
 	work := workspace()
 	defer delete(work)
 	defer os.remove_all(work)

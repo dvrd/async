@@ -1,6 +1,6 @@
 package async_test
 
-import async ".."
+import async "shared:async"
 import "base:intrinsics"
 import "base:runtime"
 import "core:sync"

@@ -19,14 +19,8 @@ done
 [[ -z "$clang_dir" ]] || export PATH="$clang_dir:$PATH"
 compiler=$(command -v "$compiler" || printf '%s' "$compiler")
 compiler=$(CDPATH='' cd -- "$(dirname -- "$compiler")" && printf '%s/%s' "$PWD" "$(basename -- "$compiler")")
-if [[ -z "$shared" ]]; then
-    if [[ -e "$root/.git" ]]; then
-        common=$(git -C "$root" rev-parse --git-common-dir)
-        [[ "$common" == /* ]] || common=$root/$common
-        library=$(CDPATH='' cd -- "$(dirname -- "$common")" && pwd)
-        shared=$(dirname -- "$library")
-    else shared=$(dirname -- "$root"); fi
-fi
+# Dependencies (shared:http for load107) come from the shared collection.
+[[ -n "$shared" ]] || shared=${WEBTOOLS_SHARED:-$HOME/dev/oss/Odin/shared}
 work=$(mktemp -d "${TMPDIR:-/tmp}/async-native-tools.XXXXXX")
 export TMPDIR="$work"
 child='' timer=''

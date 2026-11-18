@@ -1,7 +1,7 @@
 #+build darwin, linux, freebsd, openbsd, netbsd
 package async_test
 
-import async ".."
+import async "shared:async"
 import "base:intrinsics"
 import "core:net"
 import "core:testing"

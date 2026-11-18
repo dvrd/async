@@ -1,6 +1,6 @@
 package async_test
 
-import async ".."
+import async "shared:async"
 import "core:sync"
 import "core:testing"
 import "core:time"

@@ -14,6 +14,7 @@ import "core:sys/posix"
 import "core:time"
 
 ROOT :: #directory + "/../.."
+SOURCE :: ROOT + "/src"
 
 failed_report: ^j.Object
 failed_path: string

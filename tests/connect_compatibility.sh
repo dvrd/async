@@ -33,7 +33,7 @@ bounded() {
     return "$status"
 }
 mkdir -p "$work/packages"
-ln -s "$root" "$work/packages/async"
+ln -s "$root/src" "$work/packages/async"
 export ODIN_ROOT="$old_core"
 bounded 120 "$compiler" build "$root/tests/testdata/connect_compatibility" "-collection:fixture=$work/packages" -thread-count:1 -sanitize:address -warnings-as-errors "-out:$work/probe"
 "$work/probe"

@@ -1,6 +1,6 @@
 package main
 
-import async "../.."
+import async "shared:async"
 import "core:fmt"
 import "core:net"
 import "core:os"

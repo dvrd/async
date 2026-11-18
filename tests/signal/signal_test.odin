@@ -1,7 +1,7 @@
 package signal_test
 
-import signal "../../signal"
-import async "../.."
+import signal "shared:async/signal"
+import async "shared:async"
 import "base:intrinsics"
 import rt "base:runtime"
 import "core:sync"
