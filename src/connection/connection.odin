@@ -1,17 +1,38 @@
 package connection
 
 import async ".."
+import "base:intrinsics"
 import "core:net"
-import "core:sync"
 import "core:time"
+
+// Why the bridge failed its connection: a broken contract between the bridge
+// and the protocol or host, never an I/O result.
+Fault :: enum u8 {
+	None,
+	// schedule was called with the bounded deferred-callback queue full.
+	Queue_Overflow,
+	// schedule was called without a callback.
+	Invalid_Callback,
+	// The executor was used outside a callback of its owning task.
+	Wrong_Owner,
+	// drive was called from a callback that drive itself was running.
+	Reentrant_Drive,
+}
 
 // The executor and Task survive until Task.on_done. The independent transport
 // may be released by the raw close callback; active is cleared before that call.
+//
+// Ownership is by task, not by thread. Every call and callback runs inside a
+// callback of the owning task, and the scheduler runs a task on one worker at
+// a time, so the protocol sees the single serial event loop it requires. The
+// worker may differ from one resume to the next: keep no thread identity and
+// no thread-local state across resumes, and give the protocol an allocator
+// that may be used from any worker.
 Executor :: struct {
 	_self:                                            ^Executor,
 	_runtime:                                         ^async.Runtime,
 	_task:                                            ^async.Task,
-	_thread:                                          int,
+	_fault:                                           Fault,
 	_anchor:                                          async.Deadline,
 	_wall:                                            time.Time,
 	_budget:                                          async.Deadline,
@@ -75,15 +96,10 @@ init_executor :: proc(e: ^Executor, r: ^async.Runtime, task: ^async.Task, budget
 	if budget.epoch != 0 && budget.at <= now.at {
 		return {kind = .Timeout}
 	}
-	id, error := async.pin_current_task()
-	if error.kind != .None {
-		return error
-	}
 	e^ = {
 		_self    = e,
 		_runtime = r,
 		_task    = task,
-		_thread  = id,
 		_anchor  = now,
 		_wall    = time.now(),
 		_budget  = budget,
@@ -115,7 +131,34 @@ init_transport :: proc(s: ^Transport, e: ^Executor, socket: async.Socket) -> asy
 
 @(private)
 owns_executor :: proc(e: ^Executor) -> bool {
-	return e != nil && e._self == e && async.is_current_task(e._task) && sync.current_thread_id() == e._thread
+	return e != nil && e._self == e && async.is_current_task(e._task)
+}
+
+// The first fault since init_executor, or None. It is terminal: the next drive
+// discards every deferred callback, closes the stream and returns Done, so the
+// runtime retires that one task. No protocol callback runs after a fault, not
+// even the TLS close callback; Task.on_done must free the connection's state by
+// itself when this is not None. Callable from the owner and from on_done.
+fault :: proc(e: ^Executor) -> Fault {
+	if e == nil {
+		return .None
+	}
+
+	return intrinsics.atomic_load(&e._fault)
+}
+
+// Records the first fault and makes the owner run again to act on it. A caller
+// that is not the owner touches nothing else. An uninitialized executor has no
+// connection to fail.
+@(private)
+raise :: proc(e: ^Executor, kind: Fault) {
+	if e == nil || e._self != e {
+		return
+	}
+
+	if _, first := intrinsics.atomic_compare_exchange_strong(&e._fault, Fault.None, kind); first {
+		async.wake(e._runtime, e._task)
+	}
 }
 
 @(private)
@@ -124,7 +167,7 @@ owns :: proc(s: ^Transport) -> bool {
 }
 
 stream :: proc(s: ^Transport) -> net.Async_Connection {
-	if !owns(s) {
+	if !owns(s) || fault(s._executor) != .None {
 		return {}
 	}
 
@@ -134,27 +177,54 @@ stream :: proc(s: ^Transport) -> net.Async_Connection {
 // For the one TLS client/server bound to this transport. Its pump coalesces
 // schedules; the bounded queue must not be used as a general application queue.
 executor :: proc(s: ^Executor) -> net.Async_Executor {
-	if !owns_executor(s) {
+	if !owns_executor(s) || fault(s) != .None {
 		return {}
 	}
 
 	return {data = s, schedule = schedule}
 }
 
+// net.Async_Executor.schedule returns nothing, so a rejected callback is
+// dropped and the fault recorded by try_schedule fails the connection.
 @(private)
 schedule :: proc(p: rawptr, callback: proc(_: rawptr), data: rawptr) {
-	s := cast(^Executor)p
-	assert(owns_executor(s) && callback != nil)
-	assert(s._count < len(s._jobs), "protocol exceeded bounded deferred callback contract")
+	_ = try_schedule(cast(^Executor)p, callback, data)
+}
+
+// A rejection leaves the queue unchanged and, unless the connection had already
+// failed, records the fault that fails it.
+@(private)
+try_schedule :: proc(s: ^Executor, callback: proc(_: rawptr), data: rawptr) -> async.Error {
+	if !owns_executor(s) {
+		raise(s, .Wrong_Owner)
+		return {kind = .Wrong_Task}
+	}
+	if fault(s) != .None {
+		return {kind = .Closed}
+	}
+	if callback == nil {
+		raise(s, .Invalid_Callback)
+		return {kind = .Invalid_Task}
+	}
+	if s._count == len(s._jobs) {
+		raise(s, .Queue_Overflow)
+		return {kind = .Capacity}
+	}
 	s._jobs[(s._head + s._count) % len(s._jobs)] = {callback, data}
 	s._count += 1
 	s.scheduled += 1
+
+	return {}
 }
 
 // Export the effective lifetime/request cap using the initialization clock pair.
 // Accepted operations retain their own monotonic cutoff if wall time moves.
+// Outside the owning task this is a fault and the result is already expired.
 wall_budget :: proc(s: ^Executor) -> time.Time {
-	assert(owns_executor(s))
+	if !owns_executor(s) {
+		raise(s, .Wrong_Owner)
+		return time.Time{_nsec = 1}
+	}
 	budget := effective_budget(s)
 	if budget.epoch == 0 {
 		return {}
@@ -190,7 +260,7 @@ monotonic_deadline :: proc(s: ^Executor, wall: time.Time, sample: Clock_Sample) 
 // Check after non-preemptible protocol work and before publishing success.
 // A wall-clock TLS deadline cannot replace this retained monotonic budget.
 budget_error :: proc(s: ^Executor) -> net.Connection_Error {
-	if !owns_executor(s) {
+	if !owns_executor(s) || fault(s) != .None {
 		return {kind = .Invalid_Connection}
 	}
 	if async.cancelled(s._task) {
@@ -214,7 +284,7 @@ submit :: proc(
 	deadline: time.Time,
 ) -> net.Connection_Error {
 	s := cast(^Transport)p
-	if !owns(s) {
+	if !owns(s) || fault(s._executor) != .None {
 		return {kind = .Invalid_Connection}
 	}
 	if op == nil || op.callback == nil {
@@ -262,7 +332,7 @@ submit :: proc(
 @(private)
 cancel :: proc(p: rawptr, op: ^net.Async_Operation) -> net.Connection_Error {
 	s := cast(^Transport)p
-	if !owns(s) {
+	if !owns(s) || fault(s._executor) != .None {
 		return {kind = .Invalid_Connection}
 	}
 
@@ -389,8 +459,25 @@ translate :: proc(error: async.Error, write: bool) -> net.Connection_Error {
 // Run once per owner resume. Only entry-queued callbacks run; notifications and
 // schedules produced here remain deferred to the next resume. Protocol code must
 // keep calling drive until its explicit TLS close callback, then retire the Task.
+//
+// A contract violation fails this connection instead of the process: drive
+// stops running callbacks and returns Done (see fault). Return that result from
+// the task's resume and on_cancel so the runtime retires the task.
 drive :: proc(e: ^Executor) -> async.Resume_Result {
-	assert(owns_executor(e) && !e._driving)
+	if !owns_executor(e) {
+		// Nothing of this executor may be touched here. The calling callback is
+		// retired; the owner, if there is one, fails on its own next resume.
+		raise(e, .Wrong_Owner)
+		return .Done
+	}
+	if e._driving {
+		// The outer drive observes the fault when this callback returns.
+		raise(e, .Reentrant_Drive)
+		return .Yield
+	}
+	if fault(e) != .None {
+		return fail(e)
+	}
 	e._driving = true
 	defer {
 		e._driving = false
@@ -406,17 +493,25 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 		if read_ready {
 			emit(e, &s._read)
 		}
-		if write_ready {
+		if write_ready && fault(e) == .None {
 			emit(e, &s._write)
 		}
 	}
 
 	for _ in 0 ..< jobs {
+		if fault(e) != .None {
+			break
+		}
 		job := e._jobs[e._head]
 		e._jobs[e._head] = {}
 		e._head = (e._head + 1) % len(e._jobs)
 		e._count -= 1
 		job.callback(job.data)
+	}
+
+	// A callback above broke the contract, or another thread did meanwhile.
+	if fault(e) != .None {
+		return fail(e)
 	}
 
 	if s != nil {
@@ -459,6 +554,31 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 	}
 
 	return suspend(s)
+}
+
+// Owner only. Terminal teardown after a fault: protocol state can no longer be
+// trusted to make progress, so nothing is delivered to it. Accepted operations
+// and deferred callbacks are dropped and the stream is closed now.
+@(private)
+fail :: proc(e: ^Executor) -> async.Resume_Result {
+	e._jobs = {}
+	e._head, e._count = 0, 0
+
+	if s := e._active; s != nil {
+		if !s._closed {
+			if error := async.close(s._socket); error.kind != .None && error.kind != .Closed {
+				s.close_error = {
+					kind = .Close_Failed,
+				}
+			}
+		}
+
+		s._closing, s._closed = true, true
+		s._read, s._write, s._close = {}, {}, {}
+		e._active = nil
+	}
+
+	return .Done
 }
 
 @(private)
@@ -521,8 +641,12 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 
 // The owner's on_cancel initiates TLS close, calls abort and keeps driving its
 // deferred protocol/transport callbacks until close completion. No IO is replayed.
+// Outside the owning task this is a fault and changes nothing else.
 abort :: proc(e: ^Executor) {
-	assert(owns_executor(e))
+	if !owns_executor(e) {
+		raise(e, .Wrong_Owner)
+		return
+	}
 	s := e._active
 	if s == nil {
 		return
@@ -532,8 +656,13 @@ abort :: proc(e: ^Executor) {
 	finish_pending(&s._write, {kind = .Cancelled})
 }
 
+// True once the bound transport has completed its close, or failed, and no
+// deferred callback remains. Outside the owning task this is a fault and false.
 quiescent :: proc(e: ^Executor) -> bool {
-	assert(owns_executor(e))
+	if !owns_executor(e) {
+		raise(e, .Wrong_Owner)
+		return false
+	}
 
 	return e._bound && e._active == nil && e._count == 0
 }
@@ -551,6 +680,9 @@ set_request_budget :: proc(e: ^Executor, budget: async.Deadline) -> async.Error 
 	}
 	if async.cancelled(e._task) {
 		return {kind = .Cancelled}
+	}
+	if fault(e) != .None {
+		return {kind = .Closed}
 	}
 	if e._driving || e._count != 0 {
 		return {kind = .Task_Busy}
@@ -599,7 +731,7 @@ effective_budget :: proc(e: ^Executor) -> async.Deadline {
 	return budget
 }
 
-// Nonconsuming point-in-time queue observation on a live owner-thread transport.
+// Nonconsuming point-in-time queue observation on a live owner-task transport.
 // This exposes no borrowed Socket or native descriptor. Establish protocol and
 // operation idleness separately before using Empty to permit another exchange;
 // bytes or closure can still arrive after the observation. No drive, wait,

@@ -38,7 +38,7 @@ Session :: struct {
 
 handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	s := cast(^Session)op.user_data
-	assert(sync.current_thread_id() == s.owner && op.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.err.kind == .None)
 	assert(adapter.budget_error(&s.loop).kind == .None)
 	state := tls.server_async_connection_state(s.server)
 	assert(state.handshake_complete && state.negotiated_protocol == "http/1.1")
@@ -48,7 +48,7 @@ handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 
 read_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Session)op.user_data
-	assert(sync.current_thread_id() == s.owner && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
 	assert(op.result.count > 0 && op.result.count <= len(s.input) - s.used)
 	for c, i in s.input[s.used:s.used + op.result.count] {
 		assert(c == u8((s.used + i) % 251))
@@ -66,14 +66,14 @@ read_done :: proc(op: ^net.Async_Operation) {
 
 write_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Session)op.user_data
-	assert(sync.current_thread_id() == s.owner && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
 	assert(op.result.count == len(s.output))
 	s.writes += 1
 }
 
 close_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Session)op.user_data
-	assert(sync.current_thread_id() == s.owner && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
 	s.stats = tls.server_async_stats(s.server)
 	assert(s.stats.live_bytes == 0)
 	owner := s.server

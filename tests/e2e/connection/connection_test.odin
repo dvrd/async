@@ -31,7 +31,7 @@ Probe :: struct {
 
 probe_complete :: proc(op: ^net.Async_Operation) {
 	s := cast(^Probe)op.user_data
-	assert(!s.submitting && s.owner == sync.current_thread_id())
+	assert(!s.submitting && async.is_current_task(&s.task))
 
 	switch op.kind {
 	case .Read:

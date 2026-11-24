@@ -66,7 +66,7 @@ Client :: struct {
 
 handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 	s := cast(^Client)op.user_data
-	assert(sync.current_thread_id() == s.owner)
+	assert(async.is_current_task(&s.task))
 	s.hs_error, s.tls_error, s.auth_error = op.err.kind, op.result.kind, op.result.authentication.kind
 	s.x509_error = op.result.authentication.x509
 	s.request_error = adapter.budget_error(&s.loop).kind
@@ -116,7 +116,7 @@ read_done :: proc(op: ^net.Async_Operation) {
 		return
 	}
 
-	assert(sync.current_thread_id() == s.owner && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
 	assert(op.result.count > 0 && op.result.count <= len(s.rx) - s.used)
 	s.reads += 1
 	s.used += op.result.count
@@ -141,14 +141,14 @@ read_done :: proc(op: ^net.Async_Operation) {
 
 write_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Client)op.user_data
-	assert(sync.current_thread_id() == s.owner && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
 	assert(op.result.count == len(s.tx))
 	s.writes += 1
 }
 
 close_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Client)op.user_data
-	assert(sync.current_thread_id() == s.owner && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
 	s.closes += 1
 }
 
