@@ -62,6 +62,9 @@ probe_reports_empty_data_and_closed_without_consuming :: proc(t: ^testing.T) {
 	testing.expect_value(t, received, 1)
 	testing.expect_value(t, receive_error, nil)
 	testing.expect_value(t, byte[0], 42)
+
+	// The peer's close travels separately from its byte: wait for it as well.
+	testing.expect_value(t, posix.poll(&descriptor, 1, 5000), 1)
 	state, error = socket_probe_once(client)
 	testing.expect_value(t, state, Stream_Probe.Closed)
 	testing.expect_value(t, error.kind, Error_Kind.None)
