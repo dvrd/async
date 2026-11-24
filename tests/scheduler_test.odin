@@ -389,3 +389,129 @@ affinity_queue_selects_earliest_eligible_without_reordering_skipped_tasks :: pro
 		testing.expect_value(t, task, nil)
 	}
 }
+
+Poll_Handoff_Task :: struct {
+	owner:         ^Poll_Handoff_Probe,
+	task:          Task,
+	thread, calls: int,
+}
+
+Poll_Handoff_Probe :: struct {
+	r:                               Runtime,
+	tasks:                           [2]Poll_Handoff_Task,
+	entered, gate, blocked, release: sync.Sema,
+	poll_entered, poll_wake:         sync.Sema,
+	poller:                          int,
+}
+
+// First resume: pin to this worker and return to Waiting. Second resume: hold
+// this worker inside the callback until released.
+poll_handoff_resume :: proc(data: rawptr) -> Resume_Result {
+	s := cast(^Poll_Handoff_Task)data
+	p := s.owner
+	s.calls += 1
+
+	if s.calls == 1 {
+		id, error := pin_current_task()
+		assert(error.kind == .None)
+		s.thread = id
+		sync.post(&p.entered)
+		assert(sync.sema_wait_with_timeout(&p.gate, 2 * time.Second))
+		return .Waiting
+	}
+
+	sync.post(&p.blocked)
+	assert(sync.sema_wait_with_timeout(&p.release, 5 * time.Second))
+
+	return .Done
+}
+
+// A blocking wait that, like a kernel wait, takes a while to return after its
+// interrupt: a parked worker woken for the same task runs before the poll ends.
+poll_handoff_driver :: proc(data: rawptr, block: bool) {
+	p := cast(^Poll_Handoff_Probe)data
+
+	if block {
+		intrinsics.atomic_store(&p.poller, sync.current_thread_id())
+		sync.post(&p.poll_entered)
+		sync.sema_wait(&p.poll_wake)
+		time.sleep(20 * time.Millisecond)
+		intrinsics.atomic_store(&p.poller, 0)
+	}
+
+	_scheduler_driver_awake(&p.r.scheduler)
+}
+
+poll_handoff_interrupt :: proc(data: rawptr) {
+	sync.post(&(cast(^Poll_Handoff_Probe)data).poll_wake)
+}
+
+@(test)
+poller_entering_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := new(Poll_Handoff_Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}).kind == .None)
+	assert(
+		_scheduler_set_driver(
+			&p.r.scheduler,
+			{data = p, poll = poll_handoff_driver, interrupt = poll_handoff_interrupt},
+		) ==
+		.None,
+	)
+
+	for &state in p.tasks {
+		state.owner = p
+		state.task = {
+			data   = &state,
+			resume = poll_handoff_resume,
+		}
+
+		assert(spawn(&p.r, &state.task).kind == .None)
+	}
+
+	// Both tasks stay in their first callback until each has entered, so they
+	// are pinned to different workers.
+	assert(start(&p.r).kind == .None)
+	for _ in p.tasks {
+		assert(sync.sema_wait_with_timeout(&p.entered, 2 * time.Second))
+	}
+	for _ in p.tasks {
+		sync.post(&p.gate)
+	}
+
+	// One worker now blocks in the driver and the other parks.
+	assert(sync.sema_wait_with_timeout(&p.poll_entered, 2 * time.Second))
+	parked := false
+
+	for start := time.tick_now(); !parked && time.tick_since(start) < 2 * time.Second; {
+		sync.lock(&p.r.scheduler.mu)
+		parked = p.r.scheduler.idle == 1
+		sync.unlock(&p.r.scheduler.mu)
+		time.sleep(time.Millisecond)
+	}
+
+	assert(parked)
+	first := intrinsics.atomic_load(&p.poller)
+	testing.expect(t, first != 0 && p.tasks[0].thread != p.tasks[1].thread)
+
+	// Wake the task that only the polling worker may run. It leaves the driver
+	// and stays in the callback.
+	for &state in p.tasks {
+		if state.thread == first {
+			assert(wake(&p.r, &state.task))
+		}
+	}
+
+	assert(sync.sema_wait_with_timeout(&p.blocked, 2 * time.Second))
+
+	// The parked worker takes over the poll instead of sleeping through it.
+	testing.expect(t, sync.sema_wait_with_timeout(&p.poll_entered, 2 * time.Second), "no worker polls")
+	second := intrinsics.atomic_load(&p.poller)
+	testing.expect(t, second != 0 && second != first)
+
+	sync.post(&p.release)
+	shutdown(&p.r)
+	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
+}

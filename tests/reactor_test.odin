@@ -35,7 +35,9 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 
 	when size_of(rawptr) == 8 {
 		testing.expect_value(t, size_of(Waiter), 56)
-		testing.expect_value(t, size_of(Runtime), 328)
+		// 328 before the scheduler gained its dedicated poller thread handle
+		// and its count of parked workers.
+		testing.expect_value(t, size_of(Runtime), 344)
 	}
 }
 
