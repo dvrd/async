@@ -273,21 +273,23 @@ fixture :: proc(allocator: mem.Allocator) -> Fixture {
 	}
 
 	report := m.O {
-		"schema_version" = I(1),
+		"schema_version" = I(2),
 		"complete" = B(true),
 		"repetitions" = I(3),
-		"clock" = S("python.monotonic_ns"),
-		"request_clock" = S("go.monotonic_since_process_start_ns"),
-		"boundary_method" = S("python-command-to-measured-line"),
+		"clock" = S("odin.monotonic_ns"),
+		"request_clock" = S("odin.monotonic_since_process_start_ns"),
+		"boundary_method" = S("odin-command-to-measured-line"),
+		"references_external" = B(true),
 		"inputs" = m.A{copy_witness(witness)},
 		"inputs_unchanged" = B(true),
 		"compiler" = witness,
 		"binaries" = binaries,
 		"tool_binaries" = m.O {
+			"odin" = copy_witness(witness),
 			"go" = copy_witness(witness),
-			"cargo" = copy_witness(witness),
-			"rustc" = copy_witness(witness),
+			"tokio" = copy_witness(witness),
 		},
+		"reference_commands" = m.O{"go" = copy_witness(witness), "tokio" = copy_witness(witness)},
 		"dependency_inputs" = m.A{copy_witness(witness)},
 		"runs" = runs,
 		"budgets" = m.O {
@@ -377,7 +379,7 @@ case_run :: proc(t: ^testing.T, kind: int) {
 		put(arr(get(f.report, "inputs"))[0], "sha256", S(strings.repeat("0", 64)))
 		_ = inspect_case(t, &f, false)
 	case 5:
-		put(get(get(f.report, "tool_binaries"), "cargo"), "sha256", S(strings.repeat("0", 64)))
+		put(get(get(f.report, "tool_binaries"), "tokio"), "sha256", S(strings.repeat("0", 64)))
 		_ = inspect_case(t, &f, false)
 	case 6:
 		put(arr(get(f.report, "dependency_inputs"))[0], "sha256", S(strings.repeat("0", 64)))
@@ -432,18 +434,15 @@ case_run :: proc(t: ^testing.T, kind: int) {
 		put(get(foreign_cells[0], "state_before"), "io_capacity", I(0))
 		_ = inspect_case(t, &f, false)
 	case 23:
-		witness := get(f.report, "compiler")
-		put(f.report, "schema_version", I(2))
-		put(f.report, "clock", S("odin.monotonic_ns"))
-		put(f.report, "request_clock", S("odin.monotonic_since_process_start_ns"))
-		put(f.report, "boundary_method", S("odin-command-to-measured-line"))
-		put(f.report, "references_external", B(true))
-		put(f.report, "tool_binaries", m.O{"odin" = witness, "go" = witness, "tokio" = witness})
-		put(f.report, "dependency_inputs", m.A{})
-		put(f.report, "reference_commands", m.O{"go" = witness, "tokio" = witness})
-		summary := inspect_case(t, &f, true)
-		defer json.destroy_value(summary, allocator = previous.allocator)
+		put(f.report, "schema_version", I(1))
+		_ = inspect_case(t, &f, false)
 	case 24:
+		put(f.report, "references_external", B(false))
+		_ = inspect_case(t, &f, false)
+	case 25:
+		put(get(get(f.report, "reference_commands"), "go"), "sha256", S(strings.repeat("0", 64)))
+		_ = inspect_case(t, &f, false)
+	case 26:
 		check: m.Check
 		rows := m.read_rows(&check, fmt.aprintf("%s/1024-cheap.jsonl", f.root))
 		put(rows[0], "end_ns", I(2000000001))
@@ -491,12 +490,14 @@ opaque_metrics_not_fabricated :: proc(t: ^testing.T) {
 	case_run(t, 22)
 }
 @(test)
-native_clock_external_reference_schema :: proc(t: ^testing.T) {
-	case_run(t, 23)
+superseded_schema_and_reference_identity_rejected :: proc(t: ^testing.T) {
+	for n in 23 ..= 25 {
+		case_run(t, n)
+	}
 }
 @(test)
 fresh_hash_does_not_hide_out_of_window_rows :: proc(t: ^testing.T) {
-	case_run(t, 24)
+	case_run(t, 26)
 }
 @(test)
 nearest_rank_and_variance :: proc(t: ^testing.T) {

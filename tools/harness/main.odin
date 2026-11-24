@@ -62,8 +62,7 @@ require :: proc(condition: bool, message: string) {
 			save(failed_path, report^)
 		}
 
-		cleanup_children()
-		os.exit(1)
+		quit(1)
 	}
 }
 now_ns :: proc() -> i64 {
@@ -258,23 +257,44 @@ read_line :: proc(file: ^os.File, limit := 1 << 20) -> (string, bool) {
 	return "", false
 }
 main :: proc() {
-	defer cleanup_children()
 	require(len(os.args) >= 2, "expected a tool command")
 
 	if flag("--help") || flag("-h") || os.args[1] == "help" {
 		fmt.println(
-			"Native async tools: generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
+			"Native async tools: test, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
+		)
+		fmt.println(
+			"Test: [--package async|connection|offload|signal] [--unit|--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
 		)
 		fmt.println(
 			"Common: --odin PATH --report PATH [--sanitize address|thread]. TLS: --reference-server PATH --reference-client PATH [--counts 1,16,256]. Outbound: --reference-server PATH. References are independently supplied executables implementing the established owned TLS peer CLI.",
 		)
 		fmt.println(
-			"Load107: --reference-go PATH --reference-tokio PATH --shared-root PATH [--core-root PATH] [--smoke --smoke-all] [--repetitions 3 --duration-ms 2000 --warmup-ms 250]. Reference hosts implement --protocol, --payload, --workers, --capacity and ready/state/growth/stopped JSON controls. Deadline: --baseline PATH [--candidate PATH --loads 1 16 128 1024 4096 --repetitions 3].",
+			"Load107: --reference-go PATH --reference-tokio PATH [--shared-root PATH] [--core-root PATH] [--smoke --smoke-all] [--repetitions 3 --duration-ms 2000 --warmup-ms 250]. Reference hosts implement --protocol, --payload, --workers, --capacity and ready/state/growth/stopped JSON controls. Deadline: --baseline PATH [--candidate PATH --loads 1 16 128 1024 4096 --repetitions 3].",
 		)
 		return
 	}
 
+	// Children inherit the selected Core source root and C toolchain.
+	if core := option("--core-root"); core != "" {
+		require(os.set_env("ODIN_ROOT", core) == nil, "Core source root selection failed")
+	}
+
+	if clang := option("--clang-dir"); clang != "" {
+		path := fmt.tprintf("%s:%s", clang, os.get_env("PATH", context.temp_allocator))
+		require(os.set_env("PATH", path) == nil, "C toolchain selection failed")
+	}
+
+	// Suites keep the caller's temporary directory; controllers work inside the job.
+	job_begin(os.args[1] != "test")
+	defer job_end()
+	defer cleanup_children()
+
 	switch os.args[1] {
+	case "test":
+		test_main()
+	case "connect-compatibility":
+		compatibility_main()
 	case "generator":
 		generator_main()
 	case "vendor-project":
@@ -570,7 +590,6 @@ run :: proc(command: []string, folder, label: string, timeout := 120 * time.Seco
 source_extension :: proc(path: string) -> bool {
 	for extension in ([]string {
 			".odin",
-			".sh",
 			".s",
 			".S",
 			".asm",
@@ -596,11 +615,11 @@ collect_sources :: proc(root: string, paths: ^[dynamic]string) {
 
 	for file in files {
 		// Metrics qualification tests are not compiled into these controllers.
-		if strings.has_suffix(root, "/tests/load107/metrics") && file.name == "tests" {
+		if strings.has_suffix(root, "/tests/e2e/load107/metrics") && file.name == "tests" {
 			continue
 		}
 
-		if strings.has_prefix(file.name, ".") || file.name == "target" || file.name == "__pycache__" {
+		if strings.has_prefix(file.name, ".") || file.name == "target" {
 			continue
 		}
 
@@ -649,7 +668,7 @@ copy_tree :: proc(source, destination: string) {
 	defer os.file_info_slice_delete(files, context.allocator)
 
 	for file in files {
-		if strings.has_prefix(file.name, ".") || file.name == "target" || file.name == "__pycache__" {
+		if strings.has_prefix(file.name, ".") || file.name == "target" {
 			continue
 		}
 
@@ -699,6 +718,9 @@ budget_main :: proc() {
 	defer j.destroy_value(standard)
 	compiler_hash := sha(compiler())
 	defer delete(compiler_hash)
+	tool, tool_error := os.get_executable_path(context.allocator)
+	require(tool_error == nil, "tool path")
+	defer delete(tool)
 	sanitizers := argument_values("--sanitizers", {"address", "thread"})
 	defer delete(sanitizers)
 	report := object()
@@ -715,7 +737,7 @@ budget_main :: proc() {
 	for sanitizer in sanitizers {
 		require(sanitizer == "address" || sanitizer == "thread", "unsupported sanitizer")
 
-		for pkg, index in ([]string{"connection", "tests/connection"}) {
+		for pkg, index in ([]string{"connection", "tests/e2e/connection"}) {
 			expected := 2 if index == 0 else 5
 			label := fmt.tprintf("%s-%d", sanitizer, index)
 			binary := join(work, label)
@@ -724,13 +746,15 @@ budget_main :: proc() {
 			if index == 0 {
 				append(
 					&command,
-					"bash",
-					join(copy, "tests/run.sh"),
+					tool,
+					"test",
+					"--root",
+					copy,
 					"--odin",
 					compiler(),
 					"--package",
 					"connection",
-					"--internal-only",
+					"--unit",
 					"--",
 				)
 			} else {

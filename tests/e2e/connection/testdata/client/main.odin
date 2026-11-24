@@ -1,7 +1,7 @@
 package main
 
-import adapter "../../../../src/connection"
-import async "../../../../src"
+import adapter "../../../../../src/connection"
+import async "../../../../../src"
 import "base:intrinsics"
 import "core:bytes"
 import "core:crypto/tls"

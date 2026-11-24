@@ -1,4 +1,5 @@
 # Generated build output
+.build/
 *.o
 *.obj
 *.exe
@@ -9,9 +10,6 @@
 *.so.*
 *.dSYM/
 .DS_Store
-__pycache__/
-*.py[cod]
-node_modules/
 
 # Local credentials and runtime state
 .env

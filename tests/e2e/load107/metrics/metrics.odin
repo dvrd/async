@@ -720,36 +720,21 @@ inspect :: proc(c: ^Check, path: string) -> V {
 	root := filepath.dir(path)
 	report := parse(c, read_bytes(c, path))
 	version := whole(c, get(report, "schema_version"))
-	require(c, (version == 1 || version == 2) && flag(c, get(report, "complete")), "incomplete or unsupported report")
+	require(c, version == 2 && flag(c, get(report, "complete")), "incomplete or unsupported report")
 	repetitions := whole(c, get(report, "repetitions"), 3)
 	require(c, repetitions <= 4096, "too many repetitions")
-
-	if version == 1 {
-		require(c, text(c, get(report, "clock")) == "python.monotonic_ns", "unknown sampler clock")
-		require(
-			c,
-			text(c, get(report, "request_clock")) == "go.monotonic_since_process_start_ns",
-			"unknown request clock",
-		)
-		require(
-			c,
-			text(c, get(report, "boundary_method")) == "python-command-to-measured-line",
-			"unknown phase boundary method",
-		)
-	} else {
-		require(c, text(c, get(report, "clock")) == "odin.monotonic_ns", "unknown sampler clock")
-		require(
-			c,
-			text(c, get(report, "request_clock")) == "odin.monotonic_since_process_start_ns",
-			"unknown request clock",
-		)
-		require(
-			c,
-			text(c, get(report, "boundary_method")) == "odin-command-to-measured-line",
-			"unknown phase boundary method",
-		)
-		require(c, flag(c, get(report, "references_external")), "external reference identity required")
-	}
+	require(c, text(c, get(report, "clock")) == "odin.monotonic_ns", "unknown sampler clock")
+	require(
+		c,
+		text(c, get(report, "request_clock")) == "odin.monotonic_since_process_start_ns",
+		"unknown request clock",
+	)
+	require(
+		c,
+		text(c, get(report, "boundary_method")) == "odin-command-to-measured-line",
+		"unknown phase boundary method",
+	)
+	require(c, flag(c, get(report, "references_external")), "external reference identity required")
 
 	budgets := get(report, "budgets")
 	expected_budgets := [7]struct {
@@ -788,15 +773,8 @@ inspect :: proc(c: ^Check, path: string) -> V {
 	binaries := get(report, "binaries")
 	exact_keys(c, binaries, []string{"odin", "go", "tokio", "generator"}, "missing host/generator binary")
 	tools := get(report, "tool_binaries")
-
-	if version == 1 {
-		exact_keys(c, tools, []string{"go", "cargo", "rustc"}, "missing compiler tool binaries")
-	} else {
-		exact_keys(c, tools, []string{"odin", "go", "tokio"}, "missing native/reference tool binaries")
-	}
-
+	exact_keys(c, tools, []string{"odin", "go", "tokio"}, "missing native/reference tool binaries")
 	dependencies := array(c, get(report, "dependency_inputs"))
-	require(c, version != 1 || len(dependencies) > 0, "registry dependency provenance missing")
 	witness(c, root, get(report, "compiler"), "compiler changed")
 
 	for _, item in object(c, binaries) {
@@ -811,19 +789,17 @@ inspect :: proc(c: ^Check, path: string) -> V {
 		witness(c, root, item, "dependency changed")
 	}
 
-	if version == 2 {
-		references := get(report, "reference_commands")
-		exact_keys(c, references, []string{"go", "tokio"}, "reference commands missing")
+	references := get(report, "reference_commands")
+	exact_keys(c, references, []string{"go", "tokio"}, "reference commands missing")
 
-		for name in ([]string{"go", "tokio"}) {
-			command, binary := get(references, name), get(binaries, name)
-			require(
-				c,
-				text(c, get(command, "path")) == text(c, get(binary, "path")) &&
-				text(c, get(command, "sha256")) == text(c, get(binary, "sha256")),
-				"reference identity mismatch",
-			)
-		}
+	for name in ([]string{"go", "tokio"}) {
+		command, binary := get(references, name), get(binaries, name)
+		require(
+			c,
+			text(c, get(command, "path")) == text(c, get(binary, "path")) &&
+			text(c, get(command, "sha256")) == text(c, get(binary, "sha256")),
+			"reference identity mismatch",
+		)
 	}
 
 	if c.failure != "" {

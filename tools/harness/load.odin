@@ -1,6 +1,6 @@
 package main
 
-import metrics "../load107/metrics"
+import metrics "../../tests/e2e/load107/metrics"
 import j "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -209,8 +209,7 @@ load_main :: proc() {
 		delete(out)
 	}
 
-	shared := option("--shared-root")
-	require(shared != "", "--shared-root required")
+	shared := shared_root()
 	inputs := manifest({ROOT, join(shared, "async"), join(shared, "http"), join(core, "core"), join(core, "base")})
 	// De-duplicate paths when operating directly in the canonical async repository.
 	unique := array()
@@ -291,7 +290,7 @@ load_main :: proc() {
 		{
 			compiler(),
 			"build",
-			join(ROOT, "tests/load107"),
+			join(ROOT, "tests/e2e/load107"),
 			"-o:speed",
 			"-thread-count:1",
 			"-warnings-as-errors",

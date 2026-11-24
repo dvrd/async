@@ -1,0 +1,132 @@
+version: '3'
+
+silent: true
+
+# ODIN selects the compiler. WEBTOOLS_SHARED selects the shared collection that
+# provides dependencies; it defaults to the compiler's own shared/ directory.
+vars:
+  COMPILER: '{{.ODIN | default "odin"}}'
+  BUILD: .build
+  TOOLS: .build/tools
+
+tasks:
+  check:
+    desc: Run every library test suite; arguments after -- are Odin flags
+    aliases: [default, test]
+    cmds:
+      - task: test:odin
+        vars:
+          ARGS: '-- {{.CLI_ARGS}}'
+      - task: test:metrics
+      - task: test:release
+
+  test:odin:
+    desc: Stage the checkout and run its suites [--package NAME] [--unit|--e2e] [--shared DIR] [-- Odin flags]
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} test --odin {{.COMPILER}} {{.ARGS | default .CLI_ARGS}}'
+
+  test:metrics:
+    desc: Run the load107 metrics qualification tests
+    deps: [build:directory]
+    cmds:
+      - '{{.COMPILER}} test tests/e2e/load107/metrics/tests -out:{{.BUILD}}/metrics-tests'
+
+  test:release:
+    desc: Run the release tool tests
+    deps: [build:directory]
+    cmds:
+      - '{{.COMPILER}} test tools/release/tests -vet -warnings-as-errors -out:{{.BUILD}}/release-tests'
+
+  test:vendor-project:
+    desc: Build and exercise a project that vendors the runtime as a plain copy
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} vendor-project --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  test:connect-lifecycle:
+    desc: Run the connect lifecycle fixture under the address sanitizer
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} connect-lifecycle --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  test:connect-compatibility:
+    desc: Prove connect is Unsupported on an older Core source root (--old-core-root PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} connect-compatibility --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  gate:tls:
+    desc: Run the TLS gate (--report PATH --reference-server PATH --reference-client PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} tls-gate --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  gate:outbound:
+    desc: Run the outbound connection gate (--report PATH --reference-server PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} outbound-gate --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  gate:request-budget:
+    desc: Run the request budget gate on a physical copy (--report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} request-budget-gate --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  load:deadline-growth:
+    desc: Run the deadline growth load (--baseline PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} deadline-growth-load --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  profile:deadline:
+    desc: Profile the deadline fixture
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} profile-run --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  load107:
+    desc: Run the load107 comparison (--reference-go PATH --reference-tokio PATH --report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} load107 --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  load107:validate:
+    desc: Validate a load107 report
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} validate --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  tools:
+    desc: Run any native tool command, such as task tools -- --help
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} {{.CLI_ARGS | default "--help"}}'
+
+  tools:build:
+    internal: true
+    run: once
+    deps: [build:directory]
+    cmds:
+      - '{{.COMPILER}} build tools/harness -thread-count:1 -vet -warnings-as-errors -out:{{.TOOLS}}'
+
+  build:directory:
+    internal: true
+    run: once
+    cmds:
+      - mkdir -p {{.BUILD}}
+
+  version:
+    desc: Show the current version and the one the pending commits produce
+    cmds:
+      - '{{.COMPILER}} run tools/release -out:{{.BUILD}}/release -- version {{.CLI_ARGS}}'
+    deps: [build:directory]
+
+  release:
+    desc: Test, then tag the next semantic version on main [--bump major|minor|patch]
+    deps: [build:directory]
+    cmds:
+      - '{{.COMPILER}} run tools/release -out:{{.BUILD}}/release -- verify {{.CLI_ARGS}}'
+      - task: check
+      - '{{.COMPILER}} run tools/release -out:{{.BUILD}}/release -- release {{.CLI_ARGS}}'

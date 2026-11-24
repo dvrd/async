@@ -1,6 +1,6 @@
 package main
 
-import metrics "../load107/metrics"
+import metrics "../../tests/e2e/load107/metrics"
 import j "core:encoding/json"
 import "core:fmt"
 import "core:net"
@@ -56,18 +56,41 @@ copy_runtime :: proc(source, destination: string) {
 		}
 	}
 }
+// compiler returns the absolute path of the selected compiler: reports hash
+// it, and children run it from other working directories.
+compiler_path: string
 compiler :: proc() -> string {
-	value := option("--odin")
-
-	if value != "" {
-		return value
+	if compiler_path != "" {
+		return compiler_path
 	}
 
-	env := os.get_env("ODIN", context.temp_allocator)
+	value := option("--odin")
 
-	if env != "" {
-		return env
-	}; return "odin"
+	if value == "" {
+		value = os.get_env("ODIN", context.temp_allocator)
+	}
+
+	if value == "" {
+		value = "odin"
+	}
+
+	if !strings.contains(value, "/") {
+		search := os.get_env("PATH", context.temp_allocator)
+
+		for directory in strings.split_iterator(&search, ":") {
+			candidate := join(directory if directory != "" else ".", value)
+
+			if os.is_file(candidate) {
+				value = candidate
+				break
+			}
+		}
+	}
+
+	absolute, error := os.get_absolute_path(value, context.allocator)
+	compiler_path = absolute if error == nil else strings.clone(value)
+
+	return compiler_path
 }
 workspace :: proc() -> string {
 	path, error := os.make_directory_temp("", "async-native-tools-", context.allocator)
@@ -94,7 +117,7 @@ vendor_main :: proc() {
 	require(os.make_directory_all(example) == nil, "example directory")
 	require(os.copy_file(join(example, "main.odin"), join(ROOT, "examples/echo/main.odin")) == nil, "example source")
 	require(
-		os.copy_file(join(work, "main.odin"), join(ROOT, "tests/testdata/vendor_project/main.odin")) == nil,
+		os.copy_file(join(work, "main.odin"), join(ROOT, "tests/e2e/testdata/vendor_project/main.odin")) == nil,
 		"CPU fixture source",
 	)
 	cpu := join(work, "jobs")
@@ -160,7 +183,7 @@ connect_lifecycle_main :: proc() {
 		{
 			compiler(),
 			"build",
-			join(ROOT, "tests/testdata/connect_lifecycle"),
+			join(ROOT, "tests/e2e/testdata/connect_lifecycle"),
 			"-sanitize:address",
 			"-thread-count:1",
 			"-warnings-as-errors",
@@ -550,10 +573,10 @@ deadline_main :: proc() {
 		name := "baseline" if index == 0 else "candidate"
 		copied := join(work, name)
 		copy_runtime(source, copied)
-		entry := join(copied, "tests/testdata/deadline_load")
+		entry := join(copied, "tests/e2e/testdata/deadline_load")
 		require(os.make_directory_all(entry) == nil, "deadline fixture folder")
 		require(
-			os.copy_file(join(entry, "main.odin"), join(ROOT, "tests/testdata/deadline_load/main.odin")) == nil,
+			os.copy_file(join(entry, "main.odin"), join(ROOT, "tests/e2e/testdata/deadline_load/main.odin")) == nil,
 			"deadline fixture copy",
 		)
 		binaries[index] = strings.clone(join(work, fmt.tprintf("%s.bin", name)))
@@ -610,7 +633,7 @@ profile_run_main :: proc() {
 	require(
 		os.copy_file(
 			join(copied, "deadline_profile_test.odin"),
-			join(ROOT, "tests/testdata/deadline_profile/fixture.odin.txt"),
+			join(ROOT, "tests/e2e/testdata/deadline_profile/fixture.odin.txt"),
 		) ==
 		nil,
 		"profile fixture copy",
