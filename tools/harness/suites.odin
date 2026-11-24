@@ -1,0 +1,702 @@
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:slice"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+
+// The suite runner tests the library in its src/ layout without modifying the
+// checkout. The staged src/ provides the shared:async self-imports; every
+// other shared:<dependency> is copied from the shared collection.
+LIBRARY :: "async"
+SUITE_TIMEOUT :: 300 * time.Second
+
+// Only the runtime packages own suites; the harness and load107 metrics
+// tests have their own tasks.
+SUITE_OWNERS :: [?]string{"", "connection", "offload", "signal"}
+
+Suite :: struct {
+	relative: string,
+	owner:    string,
+	unit:     bool,
+}
+
+// The job directory owns every temporary file of one tool invocation.
+job_directory: string
+job_begin :: proc(redirect_temporaries: bool) {
+	path, error := os.make_directory_temp("", "async-native-tools-", context.allocator)
+	require(error == nil, "temporary directory failed")
+	job_directory = path
+
+	if redirect_temporaries {
+		require(os.set_env("TMPDIR", path) == nil, "temporary directory selection failed")
+	}
+}
+job_end :: proc() {
+	if job_directory != "" {
+		os.remove_all(job_directory)
+		job_directory = ""
+	}
+}
+quit :: proc(code: int) -> ! {
+	cleanup_children()
+	job_end()
+	os.exit(code)
+}
+stop :: proc(code: int, format: string, args: ..any) -> ! {
+	fmt.eprintfln(format, ..args)
+	quit(code)
+}
+
+// shared_root selects the collection that provides dependencies.
+shared_root :: proc(selected: string = "") -> string {
+	if selected != "" {
+		return selected
+	}
+
+	if value := option("--shared-root"); value != "" {
+		return value
+	}
+
+	if value := os.get_env("WEBTOOLS_SHARED", context.allocator); value != "" {
+		return value
+	}
+
+	return strings.concatenate({compiler_root(), "/shared"})
+}
+compiler_root :: proc() -> string {
+	state, output, errors, error := os.process_exec({command = {compiler(), "root"}}, context.allocator)
+	defer delete(errors)
+
+	if error != nil || state.exit_code != 0 {
+		stop(2, "Cannot run the Odin compiler: %s", compiler())
+	}
+
+	return strings.trim_right(strings.trim_space(string(output)), "/")
+}
+
+// A child in its own process group, so a timeout or an interrupt also stops
+// the test binary that the compiler started.
+interrupt: posix.Signal
+group: posix.pid_t
+on_interrupt :: proc "c" (signal: posix.Signal) {
+	interrupt = signal
+}
+group_stop :: proc() {
+	if group <= 0 {
+		return
+	}
+
+	status: i32
+	posix.kill(-group, .SIGTERM)
+
+	for _ in 0 ..< 250 {
+		if posix.waitpid(group, &status, {.NOHANG}) != 0 {
+			group = 0
+			return
+		}
+
+		time.sleep(20 * time.Millisecond)
+	}
+
+	posix.kill(-group, .SIGKILL)
+	posix.waitpid(group, &status, {})
+	group = 0
+}
+group_run :: proc(command: []string, directory: string, timeout: time.Duration, label: string) -> int {
+	arguments := make([]cstring, len(command) + 1)
+	defer delete(arguments)
+
+	for argument, index in command {
+		arguments[index] = strings.clone_to_cstring(argument, context.temp_allocator)
+	}
+
+	folder := strings.clone_to_cstring(directory, context.temp_allocator)
+	pid := posix.fork()
+
+	if pid < 0 {
+		stop(2, "Cannot start %s", label)
+	}
+
+	if pid == 0 {
+		posix.setpgid(0, 0)
+
+		if posix.chdir(folder) != .OK {
+			posix._exit(127)
+		}
+
+		if null := posix.open("/dev/null", {}); null >= 0 {
+			posix.dup2(null, 0)
+		}
+
+		posix.execvp(arguments[0], raw_data(arguments))
+		posix._exit(127)
+	}
+
+	posix.setpgid(pid, pid)
+	group = pid
+	until := now_ns() + i64(timeout)
+	status: i32
+
+	for {
+		if posix.waitpid(pid, &status, {.NOHANG}) == pid {
+			group = 0
+			break
+		}
+
+		if interrupt != .NONE {
+			group_stop()
+			quit(128 + int(interrupt))
+		}
+
+		if now_ns() > until {
+			fmt.eprintfln("Test timeout: %s", label)
+			group_stop()
+			return 124
+		}
+
+		time.sleep(20 * time.Millisecond)
+	}
+
+	if posix.WIFEXITED(status) {
+		return int(posix.WEXITSTATUS(status))
+	}
+
+	return 128 + int(posix.WTERMSIG(status))
+}
+
+// stage_tree copies the tracked and untracked unignored files of a Git
+// checkout, or every non-hidden file of a plain directory (an imported copy).
+stage_tree :: proc(source, target: string) {
+	if os.exists(join(source, ".git")) {
+		state, listing, errors, error := os.process_exec(
+			{command = {"git", "-C", source, "ls-files", "--cached", "--others", "--exclude-standard", "-z"}},
+			context.allocator,
+		)
+		defer delete(listing)
+		defer delete(errors)
+
+		if error != nil || state.exit_code != 0 {
+			stop(2, "Cannot list the files of %s", source)
+		}
+
+		remaining := string(listing)
+
+		for path in strings.split_iterator(&remaining, "\x00") {
+			from := join(source, path)
+
+			if path == "" || !os.is_file(from) {
+				continue
+			}
+
+			to := join(target, path)
+			made := os.make_directory_all(filepath.dir(to))
+
+			if (made != nil && made != .Exist) || os.copy_file(to, from) != nil {
+				stop(2, "Cannot stage %s", from)
+			}
+		}
+
+		return
+	}
+
+	made := os.make_directory_all(target)
+
+	if made != nil && made != .Exist {
+		stop(2, "Cannot stage %s", source)
+	}
+
+	files, error := os.read_directory_by_path(source, -1, context.allocator)
+
+	if error != nil {
+		stop(2, "Cannot read %s", source)
+	}
+
+	defer os.file_info_slice_delete(files, context.allocator)
+
+	for file in files {
+		if strings.has_prefix(file.name, ".") {
+			continue
+		}
+
+		if os.is_directory(file.fullpath) {
+			stage_tree(file.fullpath, join(target, file.name))
+		} else if os.is_file(file.fullpath) && os.copy_file(join(target, file.name), file.fullpath) != nil {
+			stop(2, "Cannot stage %s", file.fullpath)
+		}
+	}
+}
+
+// import_path returns the quoted path of an import declaration.
+import_path :: proc(line: string) -> (string, bool) {
+	rest := strings.trim_left(line, " \t")
+
+	if !strings.has_prefix(rest, "import ") && !strings.has_prefix(rest, "import\t") {
+		return "", false
+	}
+
+	open := strings.index_byte(rest, '"')
+
+	if open < 0 {
+		return "", false
+	}
+
+	close := strings.index_byte(rest[open + 1:], '"')
+
+	if close < 0 {
+		return "", false
+	}
+
+	return rest[open + 1:][:close], true
+}
+
+Import :: struct {
+	file, path: string,
+}
+
+// collect_imports gathers the import declarations of every Odin file in a
+// tree. An SDK scan skips its test packages.
+collect_imports :: proc(root: string, imports: ^[dynamic]Import, sdk := false) {
+	files, error := os.read_directory_by_path(root, -1, context.allocator)
+
+	if error != nil {
+		return
+	}
+
+	defer os.file_info_slice_delete(files, context.allocator)
+
+	for file in files {
+		if strings.has_prefix(file.name, ".") {
+			continue
+		}
+
+		if os.is_directory(file.fullpath) {
+			if !sdk || file.name != "tests" {
+				collect_imports(file.fullpath, imports, sdk)
+			}
+
+			continue
+		}
+
+		if !strings.has_suffix(file.name, ".odin") || (sdk && strings.has_suffix(file.name, "_test.odin")) {
+			continue
+		}
+
+		data, read_error := os.read_entire_file(file.fullpath, context.allocator)
+
+		if read_error != nil {
+			continue
+		}
+
+		defer delete(data)
+		remaining := string(data)
+
+		for line in strings.split_lines_iterator(&remaining) {
+			if path, found := import_path(line); found {
+				append(imports, Import{strings.clone(file.fullpath), strings.clone(path)})
+			}
+		}
+	}
+}
+imports_delete :: proc(imports: ^[dynamic]Import) {
+	for item in imports {
+		delete(item.file)
+		delete(item.path)
+	}
+
+	delete(imports^)
+}
+
+// shared_name returns the library that a shared:<name> import selects.
+shared_name :: proc(path: string) -> (string, bool) {
+	if !strings.has_prefix(path, "shared:") {
+		return "", false
+	}
+
+	name := path[len("shared:"):]
+
+	if slash := strings.index_byte(name, '/'); slash >= 0 {
+		name = name[:slash]
+	}
+
+	return name, name != ""
+}
+
+// relative_target resolves a relative import lexically against its file.
+relative_target :: proc(item: Import) -> (string, bool) {
+	if !strings.has_prefix(item.path, "./") && !strings.has_prefix(item.path, "../") {
+		return "", false
+	}
+
+	resolved, _ := filepath.clean(join(filepath.dir(item.file), item.path), context.temp_allocator)
+
+	return resolved, true
+}
+inside :: proc(path, tree: string) -> bool {
+	return path == tree || (strings.has_prefix(path, tree) && path[len(tree)] == '/')
+}
+
+// escapes reports the relative imports of a scan that leave a tree. The
+// library's own sources must reach other libraries through shared:<name>.
+escapes :: proc(tree, scan: string) -> bool {
+	imports: [dynamic]Import
+	defer imports_delete(&imports)
+	collect_imports(scan, &imports)
+	found := false
+
+	for item in imports {
+		if resolved, relative := relative_target(item); relative && !inside(resolved, tree) {
+			if !found {
+				fmt.eprintln("Relative imports leave the repository; use shared:<library> instead:")
+			}
+
+			fmt.eprintfln("%s\t%s", item.file, resolved)
+			found = true
+		}
+	}
+
+	return found
+}
+
+// stage_dependencies copies the transitive closure of shared:<name> imports
+// from the shared collection. The library itself resolves to its staged src/.
+stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
+	pending: [dynamic]string
+	seen: [dynamic]string
+	defer delete(pending)
+	defer delete(seen)
+	imports: [dynamic]Import
+	collect_imports(join(repository, "src"), &imports)
+	collect_imports(join(repository, "tests"), &imports)
+	// The compiler's own packages may import shared:<name> too (core:net/quic
+	// imports shared:async); those dependencies are staged as well.
+	collect_imports(join(sdk, "core"), &imports, true)
+	collect_imports(join(sdk, "vendor"), &imports, true)
+
+	for item in imports {
+		if name, valid := shared_name(item.path); valid {
+			append(&pending, strings.clone(name))
+		}
+	}
+
+	imports_delete(&imports)
+	append(&seen, LIBRARY)
+	names := strings.builder_make()
+
+	for len(pending) > 0 {
+		name := pop(&pending)
+
+		if slice.contains(seen[:], name) {
+			continue
+		}
+
+		append(&seen, name)
+		origin := join(source, name)
+
+		if !os.is_directory(origin) {
+			stop(2, "Missing dependency shared:%s in %s", name, source)
+		}
+
+		target := strings.clone(join(shared, name))
+		stage_tree(origin, target)
+		fmt.sbprintf(&names, " %s", name)
+		nested: [dynamic]Import
+		collect_imports(target, &nested)
+
+		for item in nested {
+			if next, valid := shared_name(item.path); valid {
+				append(&pending, strings.clone(next))
+			} else if resolved, relative := relative_target(item); relative && !inside(resolved, target) {
+				// Old-layout libraries import their siblings as "../surf".
+				if !inside(resolved, shared) || resolved == shared {
+					stop(2, "shared:%s imports outside the collection: %s", name, resolved)
+				}
+
+				sibling := resolved[len(shared) + 1:]
+
+				if slash := strings.index_byte(sibling, '/'); slash >= 0 {
+					sibling = sibling[:slash]
+				}
+
+				append(&pending, strings.clone(sibling))
+			}
+		}
+
+		imports_delete(&nested)
+	}
+
+	return strings.to_string(names)
+}
+
+// unit_directory holds one <source>_test.odin for each source file of a
+// package. Unit tests compile inside their package.
+unit_directory :: proc(owner: string) -> string {
+	return "tests" if owner == "" else strings.concatenate({"tests/", owner})
+}
+
+// e2e_directory holds the integration suite of a package: tests over its
+// public interface with real sockets, threads and processes.
+e2e_directory :: proc(owner: string) -> string {
+	return "tests/e2e/runtime" if owner == "" else strings.concatenate({"tests/e2e/", owner})
+}
+odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
+	names: [dynamic]string
+	files, error := os.read_directory_by_path(directory, -1, context.allocator)
+
+	if error != nil {
+		return names
+	}
+
+	defer os.file_info_slice_delete(files, context.allocator)
+
+	for file in files {
+		if strings.has_suffix(file.name, ".odin") && strings.has_suffix(file.name, "_test.odin") == tests {
+			append(&names, strings.clone(file.name))
+		}
+	}
+
+	slice.sort(names[:])
+
+	return names
+}
+
+// layout_valid requires exactly one unit test file for each source file.
+layout_valid :: proc(root: string) -> bool {
+	valid := true
+
+	for owner in SUITE_OWNERS {
+		source := "src" if owner == "" else strings.concatenate({"src/", owner})
+		unit := unit_directory(owner)
+		sources := odin_files(join(root, source), false)
+		tests := odin_files(join(root, unit), true)
+
+		for name in sources {
+			expected := strings.concatenate({strings.trim_suffix(name, ".odin"), "_test.odin"})
+
+			if !slice.contains(tests[:], expected) {
+				fmt.eprintfln("Missing unit tests for %s/%s: expected %s/%s", source, name, unit, expected)
+				valid = false
+			}
+		}
+
+		for name in tests {
+			expected := strings.concatenate({strings.trim_suffix(name, "_test.odin"), ".odin"})
+
+			if !slice.contains(sources[:], expected) {
+				fmt.eprintfln("Missing source for %s/%s: expected %s/%s", unit, name, source, expected)
+				valid = false
+			}
+		}
+	}
+
+	return valid
+}
+
+// select_suites lists the test directories of the selected package.
+select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite {
+	suites: [dynamic]Suite
+
+	for owner in SUITE_OWNERS {
+		if selected != "all" && selected != owner {
+			continue
+		}
+
+		if tests := odin_files(join(root, unit_directory(owner)), true); unit && len(tests) > 0 {
+			append(&suites, Suite{unit_directory(owner), owner, true})
+		}
+
+		if tests := odin_files(join(root, e2e_directory(owner)), true); e2e && len(tests) > 0 {
+			append(&suites, Suite{e2e_directory(owner), owner, false})
+		}
+	}
+
+	slice.sort_by(suites[:], proc(a, b: Suite) -> bool {return a.relative < b.relative if a.unit == b.unit else a.unit})
+
+	return suites
+}
+package_directory :: proc(repository, owner: string) -> string {
+	return join(repository, "src" if owner == "" else strings.concatenate({"src/", owner}))
+}
+
+// test_main stages the checkout and runs the selected suites.
+test_main :: proc() {
+	root := strings.clone(ROOT)
+	selected := "all"
+	dependency_source := ""
+	unit, e2e := true, true
+	flags: [dynamic]string
+	arguments := os.args[2:]
+
+	for index := 0; index < len(arguments); index += 1 {
+		argument := arguments[index]
+		value := arguments[index + 1] if index + 1 < len(arguments) else ""
+
+		switch argument {
+		case "--odin":
+			index += 1
+		case "--shared", "--shared-root":
+			dependency_source = value
+			index += 1
+		case "--package":
+			selected = value
+			index += 1
+		case "--root":
+			root = value
+			index += 1
+		case "--unit":
+			e2e = false
+		case "--e2e":
+			unit = false
+		case "--":
+		case:
+			if strings.has_prefix(argument, "-collection:shared=") {
+				dependency_source = argument[len("-collection:shared="):]
+			} else {
+				append(&flags, argument)
+			}
+		}
+	}
+
+	if selected == LIBRARY || selected == "." {
+		selected = ""
+	}
+
+	absolute, root_error := os.get_absolute_path(root, context.allocator)
+
+	if root_error != nil || !os.is_directory(join(absolute, "src")) {
+		stop(2, "No src/ in %s", root)
+	}
+
+	root, _ = filepath.clean(absolute)
+	dependency_source = shared_root(dependency_source)
+
+	if !os.is_directory(dependency_source) {
+		stop(2, "No shared collection at %s", dependency_source)
+	}
+
+	if !layout_valid(root) {
+		quit(2)
+	}
+
+	suites := select_suites(root, selected, unit, e2e)
+
+	if len(suites) == 0 {
+		stop(2, "No matching test suites")
+	}
+
+	posix.signal(.SIGINT, on_interrupt)
+	posix.signal(.SIGTERM, on_interrupt)
+	posix.signal(.SIGHUP, on_interrupt)
+
+	// Stage the repository with its geometry intact (src/ beside tests/), so
+	// paths relative to tests/<package>/ resolve as they do in the checkout.
+	// Symbolic links are resolved first: the compiler reports resolved paths.
+	work, work_error := os.get_absolute_path(job_directory, context.allocator)
+	require(work_error == nil, "temporary directory path")
+
+	if resolved := posix.realpath(strings.clone_to_cstring(work, context.temp_allocator)); resolved != nil {
+		work = strings.clone_from_cstring(resolved)
+		posix.free(rawptr(resolved))
+	}
+
+	repository := strings.concatenate({work, "/repository"})
+	shared := strings.concatenate({work, "/shared"})
+	stage_tree(root, repository)
+	require(os.make_directory_all(shared) == nil, "shared collection staging failed")
+	require(
+		os.symlink(strings.concatenate({repository, "/src"}), strings.concatenate({shared, "/", LIBRARY})) == nil,
+		"library staging failed",
+	)
+
+	if escapes(join(repository, "src"), join(repository, "src")) || escapes(repository, join(repository, "tests")) {
+		quit(2)
+	}
+
+	names := stage_dependencies(repository, shared, dependency_source, compiler_root())
+	fmt.printfln("Library %s from %s/src; dependencies from %s:%s", LIBRARY, root, dependency_source, names)
+
+	// Unit tests compile inside their package: tests/ into src/ and
+	// tests/<package>/ into src/<package>/.
+	for owner in SUITE_OWNERS {
+		directory := join(repository, unit_directory(owner))
+		target := package_directory(repository, owner)
+		tests := odin_files(directory, true)
+
+		for name in tests {
+			if os.copy_file(join(target, name), join(directory, name)) != nil {
+				stop(2, "Cannot stage %s/%s", unit_directory(owner), name)
+			}
+		}
+	}
+	has_output := false
+
+	for flag in flags {
+		has_output ||= strings.has_prefix(flag, "-out:")
+	}
+
+	for suite in suites {
+		target := package_directory(repository, suite.owner) if suite.unit else join(repository, suite.relative)
+		command: [dynamic]string
+		defer delete(command)
+		append(&command, compiler(), "test", strings.clone(target), fmt.aprintf("-collection:shared=%s", shared))
+		append(&command, ..flags[:])
+
+		if !has_output {
+			append(&command, fmt.aprintf("-out:%s/tests", work))
+		}
+
+		fmt.printfln("Testing %s", suite.relative)
+		status := group_run(command[:], repository, SUITE_TIMEOUT, suite.relative)
+
+		if status != 0 {
+			quit(status)
+		}
+	}
+}
+
+// compatibility_main proves that an older Core source root reports connect as
+// Unsupported while existing TCP and available UDP remain usable.
+compatibility_main :: proc() {
+	old_core := option("--old-core-root")
+
+	if !os.is_directory(join(old_core, "core")) || !os.is_directory(join(old_core, "base")) {
+		stop(2, "A selected older Core source root is required: --old-core-root PATH")
+	}
+
+	posix.signal(.SIGINT, on_interrupt)
+	posix.signal(.SIGTERM, on_interrupt)
+	posix.signal(.SIGHUP, on_interrupt)
+	packages := strings.concatenate({job_directory, "/packages"})
+	probe := strings.concatenate({job_directory, "/probe"})
+	require(os.make_directory_all(packages) == nil, "fixture collection staging failed")
+	require(os.symlink(SOURCE, strings.concatenate({packages, "/", LIBRARY})) == nil, "library staging failed")
+	require(os.set_env("ODIN_ROOT", old_core) == nil, "older Core selection failed")
+	status := group_run(
+		{
+			compiler(),
+			"build",
+			ROOT + "/tests/e2e/testdata/connect_compatibility",
+			fmt.tprintf("-collection:fixture=%s", packages),
+			"-thread-count:1",
+			"-sanitize:address",
+			"-warnings-as-errors",
+			fmt.tprintf("-out:%s", probe),
+		},
+		ROOT,
+		120 * time.Second,
+		"connect compatibility build",
+	)
+
+	if status == 0 {
+		status = group_run({probe}, ROOT, 120 * time.Second, "connect compatibility probe")
+	}
+
+	if status != 0 {
+		quit(status)
+	}
+
+	fmt.println("Older-Core connect Unsupported; existing TCP and available UDP remain usable")
+}

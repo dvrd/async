@@ -11,7 +11,8 @@ Scheduler_Error :: Error_Kind
 
 SCHEDULER_POLL_BUDGET :: time.Millisecond
 
-// Optional readiness driver. Only one worker polls at a time. poll may call
+// Optional readiness driver. Only one thread polls at a time: a worker between
+// callbacks, or the dedicated poller thread when one is configured. poll may call
 // _scheduler_driver_awake followed by _scheduler_wake; interrupt must not acquire scheduler locks.
 Driver :: struct {
 	data:      rawptr,
@@ -32,10 +33,15 @@ Scheduler :: struct {
 	ready:                                               []^Task,
 	head, count:                                         int,
 	active:                                              int,
+	// Workers parked on ready_changed with nothing to run and no poll to take.
+	idle:                                                int,
 	tasks:                                               ^Task,
 	registered:                                          int,
 	retiring:                                            int,
 	threads:                                             []^thread.Thread,
+	// With dedicated set, poller alone runs the driver and workers never poll.
+	poller:                                              ^thread.Thread,
+	dedicated:                                           bool,
 	initialized:                                         bool,
 	started:                                             bool,
 	starting:                                            bool,
@@ -184,7 +190,11 @@ enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
 	} else {
 		sync.cond_broadcast(&s.ready_changed)
 	}
-	interrupt_poll_locked(s)
+	// A polling worker must return to run the task. A dedicated poller never
+	// runs tasks, so it keeps waiting for readiness.
+	if !s.dedicated {
+		interrupt_poll_locked(s)
+	}
 }
 
 // Workers wait at a startup gate until the entire pool exists. Partial thread
@@ -228,6 +238,14 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 		}
 	}
 
+	if !failed && s.dedicated {
+		saved_allocator := context.allocator
+		context.allocator = s.allocator
+		s.poller = thread.create_and_start_with_poly_data(s, poller_loop)
+		context.allocator = saved_allocator
+		failed = s.poller == nil
+	}
+
 	sync.lock(&s.mu)
 	s.started = !failed
 	s.starting = false
@@ -242,6 +260,11 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 			}
 		}
 
+		if s.poller != nil {
+			thread.destroy(s.poller)
+			s.poller = nil
+		}
+
 		return .Thread_Creation_Failed
 	}
 
@@ -249,7 +272,9 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 }
 
 // Configure before _scheduler_start. A driver is optional for CPU-only users.
-_scheduler_set_driver :: proc(s: ^Scheduler, driver: Driver) -> Scheduler_Error {
+// dedicated moves every poll to one extra thread that only publishes ready tasks,
+// so readiness, timers and deadlines advance while all workers are in callbacks.
+_scheduler_set_driver :: proc(s: ^Scheduler, driver: Driver, dedicated := false) -> Scheduler_Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {
@@ -262,6 +287,7 @@ _scheduler_set_driver :: proc(s: ^Scheduler, driver: Driver) -> Scheduler_Error 
 		return .Invalid_Driver
 	}
 	s.driver = driver
+	s.dedicated = dedicated
 
 	return .None
 }
@@ -320,6 +346,23 @@ poll_locked :: proc(s: ^Scheduler, block: bool) {
 	s.polling = false
 }
 
+// The dedicated poller blocks in the driver and never executes a task. Stop
+// interrupts its wait; wakes are rejected from then on, so it has nothing left
+// to publish and exits without draining.
+@(private)
+poller_loop :: proc(s: ^Scheduler) {
+	sync.lock(&s.mu)
+	for s.starting {
+		sync.cond_wait(&s.ready_changed, &s.mu)
+	}
+
+	for s.started && !s.stopping {
+		poll_locked(s, true)
+	}
+
+	sync.unlock(&s.mu)
+}
+
 @(private)
 worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	previous_worker := _worker_number
@@ -345,15 +388,18 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	}
 	dispatched := 0
 	poll_started: time.Tick
-	if s.driver.poll != nil {
+	// Immutable after start. False for CPU-only runtimes and dedicated pollers.
+	polls := s.driver.poll != nil && !s.dedicated
+	if polls {
 		poll_started = time.tick_now()
 	}
 
 	for {
 		sync.lock(&s.mu)
 		// Bound time between polls after callbacks return; this does not
-		// preempt a callback. CPU-only runtimes never sample this clock.
-		if s.driver.poll != nil &&
+		// preempt a callback, which is what a dedicated poller is for.
+		// CPU-only runtimes never sample this clock.
+		if polls &&
 		   !s.polling &&
 		   dispatched > 0 &&
 		   (dispatched >= 32 || time.tick_since(poll_started) >= SCHEDULER_POLL_BUDGET) {
@@ -363,14 +409,18 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		}
 
 		task := take_ready_locked(s, worker)
+		polled := false
 
 		for task == nil && !s.stopping {
-			if s.driver.poll != nil && !s.polling {
+			if polls && !s.polling {
 				poll_locked(s, true)
+				polled = true
 				dispatched = 0
 				poll_started = time.tick_now()
 			} else {
+				s.idle += 1
 				sync.cond_wait(&s.ready_changed, &s.mu)
+				s.idle -= 1
 			}
 
 			task = take_ready_locked(s, worker)
@@ -379,6 +429,14 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		if task == nil && s.stopping {
 			sync.unlock(&s.mu)
 			return
+		}
+
+		// This worker was the poller and now enters a callback. A parked worker
+		// may have been woken for this task while the poll was still held, seen
+		// nothing it could take (the task is pinned here) and parked again.
+		// Hand it the poll, or nobody waits for readiness until this returns.
+		if polled && s.idle > 0 {
+			sync.cond_signal(&s.ready_changed)
 		}
 
 		assert(task.state == .Queued && task.owner == s)
@@ -520,6 +578,10 @@ _scheduler_join :: proc(s: ^Scheduler) -> Scheduler_Error {
 		}
 	}
 
+	if s.poller != nil {
+		thread.join(s.poller)
+	}
+
 	sync.lock(&s.mu)
 	s.joined = true
 	sync.unlock(&s.mu)
@@ -547,6 +609,10 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 		if handle != nil {
 			thread.destroy(handle)
 		}
+	}
+
+	if s.poller != nil {
+		thread.destroy(s.poller)
 	}
 
 	task := s.tasks

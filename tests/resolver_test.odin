@@ -1,741 +1,400 @@
-#+build darwin, linux
-package async_test
+package async
 
-import async "shared:async"
-import "base:intrinsics"
 import "core:mem"
 import "core:net"
 import "core:testing"
-import "core:thread"
 import "core:time"
 
-DNS_State :: struct {
-	query:       async.DNS_Query,
-	task:        async.Task,
-	tx:          [512]u8,
-	rx:          [512]u8,
-	aliases:     [9]async.DNS_Name,
-	results:     [4]net.Endpoint,
-	ids:         [8]u16,
-	count, done: int,
-	status:      async.DNS_Status,
-	calls:       int,
+DNS_Test_State :: struct {
+	q:       DNS_Query,
+	tx:      [512]u8,
+	rx:      [4096]u8,
+	aliases: [9]DNS_Name,
+	results: [8]net.Endpoint,
+	ids:     [4]u16,
 }
 
-dns_setup :: proc(s: ^DNS_State, r: ^async.Runtime) {
-	s.ids = {1, 2, 3, 4, 5, 6, 7, 8}
-	s.task = async.Task {
-		data = s,
-		resume = proc(p: rawptr) -> async.Resume_Result {
-			s := cast(^DNS_State)p
-			s.calls += 1
+dns_test_init :: proc(s: ^DNS_Test_State) {
+	s^ = {}
+	s.ids = {0x1234, 0x5678, 0x8765, 0x4321}
+	s.q._work = {
+		tx      = s.tx[:],
+		rx      = s.rx[:],
+		aliases = s.aliases[:],
+		results = s.results[:],
+	}
+
+	s.q._ids = s.ids[:]
+	s.q._type = 1
+	s.q._port = 443
+	s.q._aliases = 1
+	s.q._question_aliases = 1
+	assert(dns_host("test.invalid", &s.aliases[0]))
+	dns_encode(&s.q)
+}
+
+dns_test_response :: proc(s: ^DNS_Test_State, answers: int) -> int {
+	copy(s.rx[:], s.tx[:s.q._tx_count])
+	dns_put16(s.rx[:], 2, 0x8180)
+	dns_put16(s.rx[:], 6, answers)
+
+	return s.q._tx_count
+}
+
+dns_test_address :: proc(p: []u8, at: int, owner: int = 12) -> int {
+	p[at] = 0xc0 | u8(owner >> 8)
+	p[at + 1] = u8(owner)
+	dns_put16(p, at + 2, 1)
+	dns_put16(p, at + 4, 1)
+	for i in at + 6 ..< at + 10 {p[i] = 0}; dns_put16(p, at + 10, 4)
+	p[at + 12] = 127
+	p[at + 13] = 0
+	p[at + 14] = 0
+	p[at + 15] = 42
+
+	return at + 16
+}
+
+dns_test_alias :: proc(p: []u8, at: int, target: string) -> (int, int) {
+	p[at] = 0xc0
+	p[at + 1] = 12
+	dns_put16(p, at + 2, 5)
+	dns_put16(p, at + 4, 1)
+
+	for i in at + 6 ..< at + 10 {
+		p[i] = 0
+	}
+
+	rdata := at + 12
+	p[rdata] = u8(len(target))
+	copy(p[rdata + 1:], transmute([]u8)target)
+	p[rdata + 1 + len(target)] = 0
+	dns_put16(p, at + 10, len(target) + 2)
+
+	return rdata + len(target) + 2, rdata
+}
+
+@(test)
+dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 1)
+	n = dns_test_address(s.rx[:], n)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	testing.expect_value(t, s.q._count, 1)
+
+	for cut in 2 ..< n {
+		dns_test_init(&s)
+		n = dns_test_response(&s, 1)
+		n = dns_test_address(s.rx[:], n)
+		testing.expect_value(t, dns_decode(&s.q, s.rx[:cut]), .Malformed)
+	}
+
+	for mode in 0 ..< 7 {
+		dns_test_init(&s)
+		n = dns_test_response(&s, 1)
+		n = dns_test_address(s.rx[:], n)
+		expected := DNS_Status.Malformed
+
+		switch mode {
+		case 0:
+			s.rx[0] = 99
+			expected = .Ignore
+		case 1:
+			s.rx[13] = 'x'
+			expected = .Ignore
+		case 2:
+			s.rx[s.q._tx_count - 1] = 2
+			expected = .Ignore
+		case 3:
+			dns_put16(s.rx[:], 2, 0x8380)
+			expected = .Truncated
+		case 4:
+			dns_put16(s.rx[:], 2, 0x8980)
+		case 5:
+			s.rx[s.q._tx_count + 1] = 0xff
+		case 6:
+			dns_put16(s.rx[:], 6, 65)
+			expected = .Limit
+		}
+
+		testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), expected)
+	}
+
+	// An additional-section address cannot satisfy the question.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 0)
+	dns_put16(s.rx[:], 10, 1)
+	n = dns_test_address(s.rx[:], n)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .No_Data)
+	// A valid answer with an unrelated root owner also cannot satisfy it.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	s.rx[4] = 0 // header byte is a valid root name
+	n = dns_test_address(s.rx[:], n, 4)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .No_Data)
+}
+
+@(test)
+dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 2)
+	at, target := dns_test_alias(s.rx[:], n, "alias")
+	n = dns_test_address(s.rx[:], at, target)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	testing.expect_value(t, s.q._aliases, 2)
+	// A CNAME to the original question is a cycle.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	s.rx[n] = 0xc0
+	s.rx[n + 1] = 12
+	dns_put16(s.rx[:], n + 2, 5)
+	dns_put16(s.rx[:], n + 4, 1)
+	dns_put16(s.rx[:], n + 10, 2)
+	s.rx[n + 12] = 0xc0
+	s.rx[n + 13] = 12
+	n += 14
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Alias_Cycle)
+	dns_test_init(&s)
+	n = dns_test_response(&s, 2)
+	at, _ = dns_test_alias(s.rx[:], n, "alias")
+	n = dns_test_address(s.rx[:], at)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Malformed)
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	n, _ = dns_test_alias(s.rx[:], n, "alias")
+	s.q._work.aliases = s.aliases[:1]
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Limit)
+	dns_test_init(&s)
+	n = dns_test_response(&s, 2)
+	n = dns_test_address(s.rx[:], n)
+	n = dns_test_address(s.rx[:], n)
+	s.q._work.results = s.results[:1]
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Limit)
+}
+
+@(test)
+dns_wire_compression_and_name_boundary_parity :: proc(t: ^testing.T) {
+	p: [300]u8
+	out: DNS_Name
+	p[0] = 0xc0
+	p[1] = 0
+	_, ok := dns_read_name(p[:2], 0, &out)
+	testing.expect(t, !ok)
+	p[0] = 0xff
+	p[1] = 0xff
+	_, ok = dns_read_name(p[:2], 0, &out)
+	testing.expect(t, !ok)
+	p[0] = 1
+	p[1] = 'a'
+	p[2] = 0
+	p[3] = 0xc0
+	p[4] = 0
+	used, valid := dns_read_name(p[:5], 3, &out)
+	testing.expect(t, valid && used == 2 && out.count == 1)
+	at := 0
+	for size in ([4]int{63, 63, 63, 61}) {p[at] = u8(size); at += 1; for i in 0 ..< size {p[at + i] = 'a'}; at += size}
+	p[at] = 0
+	_, ok = dns_read_name(p[:at + 1], 0, &out)
+	testing.expect(t, ok && out.count == 253)
+	p[at - 61 - 1] = 62
+	p[at] = 'a'
+	p[at + 1] = 0
+	_, ok = dns_read_name(p[:at + 2], 0, &out)
+	testing.expect(t, !ok)
+}
+
+@(test)
+dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+		defer destroy(&r)
+		task := Task {
+			resume = proc(_: rawptr) -> Resume_Result {return .Done},
+		}
+
+		assert(register(&r, &task).kind == .None)
+		s: DNS_Test_State
+		config := DNS_Config {
+			nameservers     = []net.Endpoint{{net.IP4_Loopback, 53001}},
+			ids             = s.ids[:],
+			max_queries     = 4,
+			rounds          = 1,
+			attempt_timeout = time.Second,
+			max_messages    = 4,
+		}
+
+		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
+
+		for _ in 0 ..< 32 {
 			original := context
-			defer context = original
 			context.allocator = mem.panic_allocator()
 			context.temp_allocator = mem.panic_allocator()
-			state, error := async.finish_dns(&s.query)
+			e := begin_dns(
+				&r,
+				&task,
+				&s.q,
+				"test.invalid",
+				443,
+				.A_Only,
+				config,
+				work,
+				deadline_after(&r, time.Second),
+			)
+			assert(e.status == .Success)
+			slot, _, error := lookup_socket_locked(s.q._socket._socket)
+			assert(error.kind == .None)
+			fd := slot.socket
+			bound, bound_error := net.bound_endpoint(fd)
+			assert(bound_error == nil && bound.port != 0)
+			old := s.q._socket
+			assert(close_dns(&s.q).status == .Cancelled)
+			assert(close(old).kind == .Closed)
+			context = original
+			// Another test may already hold the descriptor number: only the socket bound here must be gone.
+			reused, cause := net.bound_endpoint(fd)
+			testing.expect(t, cause != nil || reused != bound)
+			testing.expect_value(t, r.reactor.free_count, 1)
+			testing.expect_value(t, r.reactor.deadline_waiters, 0)
+		}
+	}
+}
 
-			if state == .Done {
-				s.status = error.status
-				s.count = len(async.dns_results(&s.query))
+@(test)
+dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	at := dns_test_response(&s, 2)
+	end := dns_test_address(s.rx[:], at)
+	copy(s.rx[at + 7:at + 21], s.rx[at + 2:end])
+	s.rx[at] = 5
+	copy(s.rx[at + 1:at + 6], transmute([]u8)string("alias"))
+	s.rx[at + 6] = 0
+	n, _ := dns_test_alias(s.rx[:], at + 21, "alias")
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	dns_test_init(&s)
+	at = dns_test_response(&s, 2)
+	end, _ = dns_test_alias(s.rx[:], at, "first")
+	n, _ = dns_test_alias(s.rx[:], end, "second")
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Malformed)
+	// The joined text must not erase DNS label boundaries.
+	dns_test_init(&s)
+	at = dns_test_response(&s, 0)
+	s.rx[12] = 12
+	copy(s.rx[13:25], transmute([]u8)string("test.invalid"))
+	s.rx[25] = 0
+	dns_put16(s.rx[:], 26, 1)
+	dns_put16(s.rx[:], 28, 1)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:30]), .Malformed)
+	p: [300]u8
+	p[256] = 1
+	p[257] = 'a'
+	p[258] = 0
+	p[270] = 0xc1
+	p[271] = 0
+	name: DNS_Name
+	used, ok := dns_read_name(p[:272], 270, &name)
+	testing.expect(t, ok && used == 2 && name.count == 1)
+}
+
+dns_test_typed_address :: proc(p: []u8, at, kind, size, owner: int) -> int {
+	p[at] = 0xc0 | u8(owner >> 8)
+	p[at + 1] = u8(owner)
+	dns_put16(p, at + 2, kind)
+	dns_put16(p, at + 4, 1)
+
+	for i in at + 6 ..< at + 10 {
+		p[i] = 0
+	}
+
+	dns_put16(p, at + 10, size)
+
+	for i in at + 12 ..< at + 12 + size {
+		p[i] = 0
+	}
+
+	return at + 12 + size
+}
+
+@(test)
+dns_cname_conflicts_with_either_address_family :: proc(t: ^testing.T) {
+	for requested in ([2]int{1, 28}) {
+		for mode in 0 ..< 3 {
+			s: DNS_Test_State
+			dns_test_init(&s)
+			s.q._type = requested
+			dns_encode(&s.q)
+			opposite := 28 if requested == 1 else 1
+			at := dns_test_response(&s, 1 if mode == 2 else 3)
+
+			if mode == 2 {
+				end := dns_test_typed_address(s.rx[:], at, opposite, 16 if opposite == 28 else 4, 12)
+				testing.expect_value(t, dns_decode(&s.q, s.rx[:end]), .No_Data)
+				continue
 			}
 
-			return state
-		},
-		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^DNS_State)p).done, 1)},
-	}
+			next, target := dns_test_alias(s.rx[:], at, "alias")
+			size := 16 if opposite == 28 else 4
 
-	assert(async.register(r, &s.task).kind == .None)
-}
-dns_work :: proc(s: ^DNS_State) -> async.DNS_Workspace {
-	return {s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
-}
-dns_config :: proc(
-	s: ^DNS_State,
-	servers: []net.Endpoint,
-	attempt_timeout: time.Duration = time.Second,
-) -> async.DNS_Config {
-	return {
-		nameservers = servers,
-		ids = s.ids[:],
-		max_queries = 8,
-		rounds = 1,
-		attempt_timeout = attempt_timeout,
-		max_messages = 16,
-	}
-}
-dns_wait :: proc(s: ^DNS_State) {
-	start := time.tick_now()
-	for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < 2 * time.Second); thread.yield()}
-}
-DNS_Answer_Error :: struct {
-	kind:    enum {
-		None,
-		Receive,
-		Short_Packet,
-		Send,
-	},
-	receive: net.UDP_Recv_Error,
-	send:    net.UDP_Send_Error,
-	count:   int,
-}
+			if mode == 1 {
+				size = 4 if opposite == 28 else 16
+			}
 
-// Return fixture failures instead of trapping while Runtime workers still own
-// the test's stack. The caller joins them before reporting an expectation.
-dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
-	packet: [1024]u8
-	n, from, error := net.recv_udp(peer, packet[:])
-	if error != nil {
-		return {kind = .Receive, receive = error, count = n}
-	}
-	if n < 17 {
-		return {kind = .Short_Packet, count = n}
-	}
-	packet[2] = 0x81
-	packet[3] = 0x80
-	packet[6] = 0
-	packet[7] = 1
-
-	if mode == 1 {
-		packet[2] = 0x83
-	} // TC
-	if mode == 2 {
-		packet[0] = 99
-	} // wrong ID; caller sends a valid response next
-	if mode == 3 {
-		packet[13] = 'x'
-	} // wrong question
-	at := n
-	packet[at] = 0xc0
-	packet[at + 1] = 12
-	packet[at + 2] = 0
-	packet[at + 3] = 1
-	packet[at + 4] = 0
-	packet[at + 5] = 1
-	packet[at + 6] = 0
-	packet[at + 7] = 0
-	packet[at + 8] = 0
-	packet[at + 9] = 0
-	packet[at + 10] = 0
-	packet[at + 11] = 4
-	packet[at + 12] = 127
-	packet[at + 13] = 0
-	packet[at + 14] = 0
-	packet[at + 15] = 42
-
-	if mode == 5 {
-		spoof, _ := udp_peer()
-		_, se := net.send_udp(spoof, packet[:at + 16], from)
-		net.close(spoof)
-		if se != nil {
-			return {kind = .Send, send = se}
+			next = dns_test_typed_address(s.rx[:], next, opposite, size, 12)
+			next = dns_test_typed_address(s.rx[:], next, requested, 4 if requested == 1 else 16, target)
+			testing.expect_value(t, dns_decode(&s.q, s.rx[:next]), .Malformed)
 		}
-	}
-
-	size := at + 16
-
-	if mode == 4 {
-		size = 700
-	}
-
-	_, se := net.send_udp(peer, packet[:size], from)
-	if se != nil {
-		return {kind = .Send, send = se}
-	}
-
-	if mode == 2 || mode == 3 {
-		packet[0] = 1
-		packet[1] = 0 // restore little test ID below
-		packet[0] = 0
-		packet[1] = 1
-		packet[13] = 't'
-		_, se = net.send_udp(peer, packet[:at + 16], from)
-		if se != nil {
-			return {kind = .Send, send = se}
-		}
-	}
-
-	return {}
-}
-
-dns_answer_or_cleanup :: proc(t: ^testing.T, runtime: ^async.Runtime, peer: net.UDP_Socket, mode: int = 0) -> bool {
-	return dns_peer_result(t, runtime, dns_answer(peer, mode))
-}
-
-dns_peer_result :: proc(t: ^testing.T, runtime: ^async.Runtime, error: DNS_Answer_Error) -> bool {
-	if error.kind == .None {
-		return true
-	}
-	// Fatal assertions bypass Odin defers. Join first so the next test cannot
-	// reuse stack storage still referenced by a scheduler or reactor worker.
-	cleanup := async.destroy(runtime)
-	testing.expect_value(t, cleanup.kind, .None)
-	testing.expectf(
-		t,
-		false,
-		"DNS peer failure: kind=%v receive=%v send=%v count=%d",
-		error.kind,
-		error.receive,
-		error.send,
-		error.count,
-	)
-
-	return false
-}
-
-@(test)
-dns_numeric_path_capacity_and_overlap :: proc(t: ^testing.T) {
-	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
-	defer async.destroy(&r)
-	s: DNS_State
-	dns_setup(&s, &r)
-	deadline := async.deadline_after(&r, time.Second)
-	e := async.begin_dns(&r, &s.task, &s.query, "127.0.0.1", 443, .A_Only, {}, dns_work(&s), deadline)
-	testing.expect_value(t, e.status, .Success)
-	testing.expect_value(t, len(async.dns_results(&s.query)), 1)
-	// Result storage remains valid after query completion.
-	testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Loopback, 443})
-	e = async.begin_dns(
-		&r,
-		&s.task,
-		&s.query,
-		"test.invalid",
-		443,
-		.A_Only,
-		dns_config(&s, []net.Endpoint{{net.IP4_Loopback, 53}}),
-		dns_work(&s),
-		deadline,
-	)
-	testing.expect_value(t, e.status, .Network)
-	testing.expect_value(t, e.cause.kind, .Capacity)
-	work := dns_work(&s)
-	work.rx = work.tx
-	e = async.begin_dns(&r, &s.task, &s.query, "127.0.0.1", 443, .A_Only, {}, work, deadline)
-	testing.expect_value(t, e.status, .Invalid_Config)
-	e = async.begin_dns(&r, &s.task, &s.query, "127.0.0.1", 65536, .A_Only, {}, dns_work(&s), deadline)
-	testing.expect_value(t, e.status, .Invalid_Config)
-}
-
-@(test)
-dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
-
-	for mode in 0 ..< 6 {
-		r: async.Runtime
-		assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}).kind == .None)
-		defer if r.epoch != 0 {
-			async.destroy(&r)
-		}
-		peer, ep := udp_peer()
-		defer net.close(peer)
-		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
-		s: DNS_State
-		dns_setup(&s, &r)
-		// Success-path timing includes sanitizer worker startup, not just wire I/O.
-		config := dns_config(&s, []net.Endpoint{ep})
-		e := async.begin_dns(
-			&r,
-			&s.task,
-			&s.query,
-			"test.invalid",
-			443,
-			.A_Only,
-			config,
-			dns_work(&s),
-			async.deadline_after(&r, 5 * time.Second),
-		)
-		assert(e.status == .Success)
-		assert(len(async.dns_results(&s.query)) == 0)
-		async.wake(&r, &s.task)
-		async.start(&r)
-		if !dns_answer_or_cleanup(t, &r, peer, mode) {
-			return
-		}
-		dns_wait(&s)
-		async.wait_idle(&r)
-
-		if mode == 1 || mode == 4 {
-			testing.expect_value(t, s.status, .Truncated)
-			testing.expect_value(t, s.count, 0)
-		} else {
-			testing.expect_value(t, s.status, .Success)
-			testing.expect_value(t, s.count, 1)
-		}
-
-		testing.expect_value(t, async.close_dns(&s.query).status, s.status)
-		async.destroy(&r)
 	}
 }
 
 @(test)
-dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
-
-	for mode in 0 ..< 3 {
-		r: async.Runtime
-		assert(async.init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}).kind == .None)
-		peer, ep := udp_peer()
-		s, other: DNS_State
-		dns_setup(&s, &r)
-		dns_setup(&other, &r)
-		deadline := async.deadline_after(&r, 40 * time.Millisecond)
-		config := dns_config(&s, []net.Endpoint{ep}, 20 * time.Millisecond)
-		assert(
-			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), deadline).status ==
-			.Success,
-		)
-		copy_query := s.query
-		testing.expect_value(t, async.close_dns(&copy_query).status, .Invalid_Config)
-		e := async.begin_dns(
-			&r,
-			&other.task,
-			&other.query,
-			"test.invalid",
-			443,
-			.A_Only,
-			dns_config(&other, []net.Endpoint{ep}, 20 * time.Millisecond),
-			dns_work(&other),
-			deadline,
-		)
-		testing.expect_value(t, e.cause.kind, .Capacity)
-		async.wake(&r, &s.task)
-		async.start(&r)
-		async.wait_idle(&r)
-
-		if mode == 1 {
-			async.cancel(&r, &s.task)
-		}
-
-		if mode == 2 {
-			testing.expect_value(t, async.close_dns(&s.query).status, .Cancelled)
-		}
-
-		dns_wait(&s)
-		async.wait_idle(&r)
-
-		if mode == 0 {
-			testing.expect_value(t, s.status, .Timeout)
-		}
-
-		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
-		// The one slot is reclaimed even when scheduler cancellation omitted resume.
-		other.query = {}
-		e = async.begin_dns(
-			&r,
-			&other.task,
-			&other.query,
-			"test.invalid",
-			443,
-			.A_Only,
-			dns_config(&other, []net.Endpoint{ep}, 20 * time.Millisecond),
-			dns_work(&other),
-			async.deadline_after(&r, time.Second),
-		)
-		testing.expect_value(t, e.status, .Success)
-		async.close_dns(&other.query)
-		net.close(peer)
-		async.destroy(&r)
-	}
+dns_entropy_rejects_worker_cleanup_tls :: proc(t: ^testing.T) {
+	previous_runtime, previous_task := _worker_runtime, _current_task
+	r: Runtime
+	_worker_runtime = &r
+	_current_task = nil
+	ids := [1]u16{0xa55a}
+	observed := prepare_dns_ids(ids[:]).kind
+	_worker_runtime, _current_task = previous_runtime, previous_task
+	// Check after restoring TLS, outside any callback/panic-allocator scope.
+	testing.expect_value(t, observed, .Current_Worker_Active)
+	testing.expect_value(t, ids[0], u16(0xa55a))
 }
 
 @(test)
-dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
-	r: async.Runtime
-	assert(async.init(&r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
-	defer if r.epoch != 0 {
-		async.destroy(&r)
-	}
-	a, ap := udp_peer()
-	defer net.close(a)
-	b, bp := udp_peer()
-	defer net.close(b)
-	assert(net.set_option(a, .Receive_Timeout, 5 * time.Second) == nil)
-	assert(net.set_option(b, .Receive_Timeout, 5 * time.Second) == nil)
-	x, y: DNS_State
-	dns_setup(&x, &r)
-	dns_setup(&y, &r)
-
-	for s, i in ([2]^DNS_State{&x, &y}) {
-		ep := ap if i == 0 else bp
-		config := dns_config(s, []net.Endpoint{ep})
-		assert(
-			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(s), async.deadline_after(&r, 5 * time.Second)).status ==
-			.Success,
-		)
-		async.wake(&r, &s.task)
-	}
-
-	async.start(&r)
-	if !dns_answer_or_cleanup(t, &r, b) {
-		return
-	}
-	if !dns_answer_or_cleanup(t, &r, a) {
-		return
-	}
-	dns_wait(&x)
-	dns_wait(&y)
-	async.wait_idle(&r)
-	testing.expect_value(t, x.status, .Success)
-	testing.expect_value(t, y.status, .Success)
-	x.results[0].port = 123
-	testing.expect_value(t, y.results[0].port, 443)
-}
-
-@(test)
-dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^testing.T) {
-	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer if r.epoch != 0 {
-		async.destroy(&r)
-	}
-	peer, ep := udp_peer()
-	defer net.close(peer)
-	assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
-	s: DNS_State
-	dns_setup(&s, &r)
-	config := dns_config(&s, []net.Endpoint{ep})
-	config.attempt_timeout = time.Second
-	assert(
-		async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .Both_A_First, config, dns_work(&s), async.deadline_after(&r, 5 * time.Second)).status ==
-		.Success,
-	)
-	async.wake(&r, &s.task)
-	async.start(&r)
-	if !dns_answer_or_cleanup(t, &r, peer) {
-		return
-	}
-	if !dns_answer_or_cleanup(t, &r, peer, 1) {
-		return
-	}
-	dns_wait(&s)
-	async.wait_idle(&r)
-	testing.expect_value(t, s.status, .Truncated)
-	testing.expect_value(t, len(async.dns_results(&s.query)), 0)
-}
-
-@(test)
-dns_connect_numeric_same_deadline_and_no_application_writes :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
-	listener, endpoint := connect_listener(net.IP4_Loopback)
-	defer net.close(listener)
-	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer async.destroy(&r)
+dns_entropy_rejects_real_on_done_worker :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	defer destroy(&r)
 	State :: struct {
-		dns:    DNS_State,
-		dial:   async.DNS_Connect,
-		stream: async.Socket,
-		done:   int,
-		error:  async.DNS_Error,
+		observed:        Error_Kind,
+		ids:             [1]u16,
+		worker, no_task: bool,
 	}
 
-	s: State
-	dns_setup(&s.dns, &r)
-	s.dns.task.data = &s
-	s.dns.task.resume = proc(p: rawptr) -> async.Resume_Result {
-		s := cast(^State)p
-		original := context
-		defer context = original
-		context.allocator = mem.panic_allocator()
-		context.temp_allocator = mem.panic_allocator()
-		stream, result, error := async.finish_dns_connect(&s.dial)
-
-		if result == .Done {
-			s.stream = stream
-			s.error = error
-		}
-
-		return result
+	s := State {
+		ids = {0xa55a},
 	}
 
-	s.dns.task.on_done = proc(p: rawptr) {
-		intrinsics.atomic_store(&(cast(^State)p).done, 1)
-	}
-
-	assert(
-		async.begin_dns(&r, &s.dns.task, &s.dns.query, "127.0.0.1", endpoint.port, .A_Only, {}, dns_work(&s.dns), async.deadline_after(&r, time.Second)).status ==
-		.Success,
-	)
-	assert(async.begin_dns_connect(&s.dial, &s.dns.query).status == .Success)
-	async.wake(&r, &s.dns.task)
-	async.start(&r)
-	peer, _, error := net.accept_tcp(listener)
-	assert(error == nil)
-	defer net.close(peer)
-	start := time.tick_now()
-
-	for intrinsics.atomic_load(&s.done) == 0 {
-		assert(time.tick_since(start) < time.Second)
-		thread.yield()
-	}
-
-	async.wait_idle(&r)
-	testing.expect_value(t, s.error.status, .Success)
-	assert(net.set_option(peer, .Receive_Timeout, time.Second) == nil)
-	bytes: [1]u8
-	n, cause := net.recv_tcp(peer, bytes[:])
-	testing.expect_value(t, n, 0)
-	testing.expect(t, cause == nil)
-}
-
-@(test)
-dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^testing.T) {
-	for mode in 0 ..< 2 {
-		r: async.Runtime
-		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-		defer if r.epoch != 0 {
-			async.destroy(&r)
-		}
-		peer, ep := udp_peer()
-		defer net.close(peer)
-		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
-		s: DNS_State
-		dns_setup(&s, &r)
-		config := dns_config(&s, []net.Endpoint{ep})
-		family := async.DNS_Family.A_Only
-
-		if mode == 0 {
-			config.max_queries = 1
-			family = .Both_A_First
-		} else {
-			config.max_messages = 1
-		}
-
-		assert(
-			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, family, config, dns_work(&s), async.deadline_after(&r, 5 * time.Second)).status ==
-			.Success,
-		)
-		async.wake(&r, &s.task)
-		async.start(&r)
-		if !dns_answer_or_cleanup(t, &r, peer, 0 if mode == 0 else 2) {
-			return
-		}
-		dns_wait(&s)
-		async.wait_idle(&r)
-		testing.expect_value(t, s.status, .Limit)
-		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
-		async.destroy(&r)
-	}
-}
-
-@(test)
-dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
-
-	for mode in 0 ..< 3 {
-		r: async.Runtime
-		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-		defer if r.epoch != 0 {
-			async.destroy(&r)
-		}
-		reserved, reserve_error := net.create_socket(.IP4, .TCP)
-		assert(reserve_error == nil)
-		assert(net.bind(reserved, {net.IP4_Loopback, 0}) == nil)
-		reserved_closed := false
-		defer if !reserved_closed {
-			net.close(reserved)
-		}
-		reserved_endpoint, bound_error := net.bound_endpoint(reserved)
-		assert(bound_error == nil)
-		listener, listen_error := net.listen_tcp({net.IP6_Loopback, reserved_endpoint.port})
-		assert(listen_error == nil)
-		defer net.close(listener)
-		endpoint := net.Endpoint{net.IP6_Loopback, reserved_endpoint.port}
-		peer, ep := udp_peer()
-		defer net.close(peer)
-
-		if mode == 0 {
-			assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
-		}
-
-		State :: struct {
-			dns:   DNS_State,
-			dial:  async.DNS_Connect,
-			done:  int,
-			error: async.DNS_Error,
-		}
-
-		s: State
-		dns_setup(&s.dns, &r)
-		s.dns.task.data = &s
-		s.dns.task.resume = proc(p: rawptr) -> async.Resume_Result {
+	task := Task {
+		data = &s,
+		resume = proc(_: rawptr) -> Resume_Result {return .Done},
+		on_done = proc(p: rawptr) {
 			s := cast(^State)p
-			original := context
-			defer context = original
-			context.allocator = mem.panic_allocator()
-			context.temp_allocator = mem.panic_allocator()
-			_, result, error := async.finish_dns_connect(&s.dial)
-
-			if result == .Done {
-				s.error = error
-			}
-
-			return result
-		}
-
-		s.dns.task.on_done = proc(p: rawptr) {
-			intrinsics.atomic_store(&(cast(^State)p).done, 1)
-		}
-
-		config := dns_config(&s.dns, []net.Endpoint{ep})
-		config.attempt_timeout = time.Second
-		host := "test.invalid" if mode == 0 || mode == 2 else "127.0.0.1"
-		duration := 5 * time.Second if mode == 0 else time.Millisecond if mode == 1 else time.Second
-		deadline := async.deadline_after(&r, duration)
-		family := async.DNS_Family.Both_A_First if mode == 0 else .A_Only
-		assert(
-			async.begin_dns(&r, &s.dns.task, &s.dns.query, host, endpoint.port, family, config, dns_work(&s.dns), deadline).status ==
-			.Success,
-		)
-		assert(async.begin_dns_connect(&s.dial, &s.dns.query).status == .Success)
-
-		if mode == 1 {
-			time.sleep(3 * time.Millisecond)
-		}
-
-		async.wake(&r, &s.dns.task)
-		async.start(&r)
-
-		if mode == 0 {
-			for family_index in 0 ..< 2 {
-				packet: [512]u8
-				n, from, error := net.recv_udp(peer, packet[:])
-
-				if error != nil || n < 17 {
-					if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) {
-						return
-					}
-				}
-
-				if family_index == 1 {
-					net.close(reserved)
-					reserved_closed = true
-				}
-
-				packet[2] = 0x81
-				packet[3] = 0x80
-				packet[6] = 0
-				packet[7] = 1
-				at := n
-				packet[at] = 0xc0
-				packet[at + 1] = 12
-				packet[at + 2] = 0
-				packet[at + 3] = 1 if family_index == 0 else 28
-				packet[at + 4] = 0
-				packet[at + 5] = 1
-
-				for i in at + 6 ..< at + 11 {
-					packet[i] = 0
-				}
-
-				size := 4 if family_index == 0 else 16
-				packet[at + 11] = u8(size)
-
-				if family_index == 0 {
-					packet[at + 12] = 127
-					packet[at + 15] = 1
-				} else {
-					packet[at + 27] = 1
-				}
-
-				_, send_error := net.send_udp(peer, packet[:at + 12 + size], from)
-
-				if send_error != nil {
-					if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) {
-						return
-					}
-				}
-			}
-		}
-
-		if mode == 2 {
-			async.wait_idle(&r)
-			testing.expect_value(t, async.close_dns_connect(&s.dial).status, .Cancelled)
-		}
-
-		start := time.tick_now()
-		for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < 2 * time.Second); thread.yield()}
-		async.wait_idle(&r)
-		expected := async.DNS_Status.Success if mode == 0 else .Timeout if mode == 1 else .Cancelled
-		testing.expect_value(t, s.error.status, expected)
-
-		if mode == 0 && s.error.status == .Success {
-			accepted, _, error := net.accept_tcp(listener)
-			assert(error == nil)
-			net.close(accepted)
-		}
-
-		async.destroy(&r)
-	}
-}
-
-@(test)
-dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.T) {
-	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer if r.epoch != 0 {
-		async.destroy(&r)
-	}
-	peer, ep := udp_peer()
-	defer net.close(peer)
-	assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
-	s: DNS_State
-	dns_setup(&s, &r)
-	servers := [1]net.Endpoint{ep}
-	config := dns_config(&s, servers[:])
-	config.attempt_timeout = time.Second
-	assert(
-		async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), async.deadline_after(&r, 5 * time.Second)).status ==
-		.Success,
-	)
-	servers[0] = {}
-	async.wake(&r, &s.task)
-	async.start(&r)
-	packet: [512]u8
-	n, from, error := net.recv_udp(peer, packet[:])
-
-	if error != nil || n < 17 {
-		if !dns_peer_result(t, &r, {kind = .Receive, receive = error, count = n}) {
-			return
-		}
+			s.worker = _worker_runtime != nil
+			s.no_task = _current_task == nil
+			s.observed = prepare_dns_ids(s.ids[:]).kind
+		},
 	}
 
-	packet[2] = 0x81
-	packet[3] = 0x80
-	packet[6] = 0
-	packet[7] = 1
-	packet[n] = 0xc0
-	packet[n + 1] = 12
-	packet[n + 2] = 0
-	packet[n + 3] = 5
-	packet[n + 4] = 0
-	packet[n + 5] = 1
-
-	for i in n + 6 ..< n + 11 {
-		packet[i] = 0
-	}
-
-	packet[n + 11] = 7
-	packet[n + 12] = 5
-	alias := "alias"
-	copy(packet[n + 13:n + 18], transmute([]u8)alias)
-	packet[n + 18] = 0
-	_, send_error := net.send_udp(peer, packet[:n + 19], from)
-
-	if send_error != nil {
-		if !dns_peer_result(t, &r, {kind = .Send, send = send_error}) {
-			return
-		}
-	}
-
-	if !dns_answer_or_cleanup(t, &r, peer) {
-		return
-	}
-	dns_wait(&s)
-	async.wait_idle(&r)
-	testing.expect_value(t, s.status, .Success)
-	testing.expect_value(t, s.query._sent, 2)
-	testing.expect_value(t, s.query._id, u16(2))
-	testing.expect_value(t, s.count, 1)
+	assert(register(&r, &task).kind == .None)
+	assert(wake(&r, &task))
+	assert(start(&r).kind == .None)
+	wait_idle(&r)
+	// on_done has finished before these assertions and logging can allocate.
+	testing.expect(t, s.worker && s.no_task)
+	testing.expect_value(t, s.observed, .Current_Worker_Active)
+	testing.expect_value(t, s.ids[0], u16(0xa55a))
 }

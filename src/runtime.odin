@@ -55,6 +55,12 @@ Config :: struct {
 	// Zero permits a CPU-only runtime on platforms without an I/O backend.
 	io_capacity:   int,
 	allocator:     mem.Allocator,
+	// Run the reactor on one extra thread instead of on workers between
+	// callbacks. Accepts, timers and deadlines then become ready on time even
+	// while every worker is inside a callback; a ready task still waits for a
+	// worker. Each readiness costs one thread handoff. No effect when
+	// io_capacity is zero.
+	dedicated_poller: bool,
 }
 
 DEFAULT_CONFIG :: Config {
@@ -132,7 +138,11 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	}
 
 	if config.io_capacity > 0 {
-		_scheduler_set_driver(&r.scheduler, {data = &r.reactor, poll = reactor_poll, interrupt = reactor_interrupt})
+		_scheduler_set_driver(
+			&r.scheduler,
+			{data = &r.reactor, poll = reactor_poll, interrupt = reactor_interrupt},
+			config.dedicated_poller,
+		)
 	}
 
 	return {}
@@ -832,6 +842,8 @@ runtime_snapshot :: proc(r: ^Runtime) -> (Runtime_Snapshot, Error) {
 // Bind the running Task to this worker for its remaining registered lifetime.
 // This preserves strict executor-thread ownership; ordinary tasks stay movable.
 // Initialize a thread-confined session only after this call succeeds.
+// A pinned task waits for its own worker even when others are idle, so pin only
+// state that is truly thread-affine. The connection bridge does not pin.
 pin_current_task :: proc() -> (int, Error) {
 	task := _current_task
 
