@@ -5,11 +5,11 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 
-// Releases are annotated Git tags named vMAJOR.MINOR.PATCH. The commits since
-// the last tag choose the next version: a breaking change raises the major
-// number, a feature the minor number and anything else the patch number.
-LIBRARY :: "async"
-RELEASE_BRANCH :: "main"
+// Releases are Git tags named vMAJOR.MINOR.PATCH, published when a pull request
+// merges into main. This tool previews the version that the commits since the
+// last tag produce, by the rules of .github/workflows/release.yml: a breaking
+// change raises the major number, a feature the minor number and anything else
+// the patch number.
 
 Version :: struct {
 	major, minor, patch: int,
@@ -182,70 +182,14 @@ pending :: proc(tag: string) -> []string {
 
 	return messages[:]
 }
-option :: proc(name: string) -> string {
-	for value, index in os.args {
-		if value == name && index + 1 < len(os.args) {
-			return os.args[index + 1]
-		}
-	}
-
-	return ""
-}
 main :: proc() {
-	command := os.args[1] if len(os.args) > 1 else "help"
-
-	if command != "version" && command != "verify" && command != "release" {
-		fmt.println("Usage: release version | release verify|release [--bump major|minor|patch]")
-		os.exit(0 if command == "help" || command == "--help" || command == "-h" else 2)
-	}
-
 	current, tag, released := latest()
 	messages := pending(tag)
-	bump := commits_bump(messages)
+	fmt.printfln("current: %s", tag if released else "unreleased")
+	fmt.printfln("pending: %d commits", len(messages))
 
-	switch option("--bump") {
-	case "":
-	case "major":
-		bump = .Major
-	case "minor":
-		bump = .Minor
-	case "patch":
-		bump = .Patch
-	case:
-		fail("--bump takes major, minor or patch")
+	if len(messages) > 0 {
+		bump := commits_bump(messages)
+		fmt.printfln("next:    %s (%v)", version_tag(version_next(current, bump)), bump)
 	}
-
-	next := version_tag(version_next(current, bump))
-
-	if command == "version" {
-		fmt.printfln("current: %s", tag if released else "unreleased")
-		fmt.printfln("pending: %d commits", len(messages))
-
-		if len(messages) > 0 {
-			fmt.printfln("next:    %s (%v)", next, bump)
-		}
-
-		return
-	}
-
-	if len(messages) == 0 {
-		fail("Nothing to release: %s already contains HEAD", tag)
-	}
-
-	if branch := git("rev-parse", "--abbrev-ref", "HEAD"); branch != RELEASE_BRANCH {
-		fail("Releases are cut from %s; the current branch is %s", RELEASE_BRANCH, branch)
-	}
-
-	if git("status", "--porcelain", "--untracked-files=all") != "" {
-		fail("Commit or discard local changes before releasing")
-	}
-
-	// verify checks the release conditions before the tests run.
-	if command == "verify" {
-		fmt.printfln("Releasing %s %s (%v) from %d commits", LIBRARY, next, bump, len(messages))
-		return
-	}
-
-	git("tag", "--annotate", next, "--message", fmt.aprintf("%s %s", LIBRARY, next))
-	fmt.printfln("Tagged %s %s", LIBRARY, next)
 }

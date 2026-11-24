@@ -118,15 +118,8 @@ tasks:
       - mkdir -p {{.BUILD}}
 
   version:
-    desc: Show the current version and the one the pending commits produce
+    desc: Show the current version and the one a release of the pending commits produces
     cmds:
-      - '{{.COMPILER}} run tools/release -out:{{.BUILD}}/release -- version {{.CLI_ARGS}}'
+      - '{{.COMPILER}} run tools/release -out:{{.BUILD}}/release'
     deps: [build:directory]
 
-  release:
-    desc: Test, then tag the next semantic version on main [--bump major|minor|patch]
-    deps: [build:directory]
-    cmds:
-      - '{{.COMPILER}} run tools/release -out:{{.BUILD}}/release -- verify {{.CLI_ARGS}}'
-      - task: check
-      - '{{.COMPILER}} run tools/release -out:{{.BUILD}}/release -- release {{.CLI_ARGS}}'
