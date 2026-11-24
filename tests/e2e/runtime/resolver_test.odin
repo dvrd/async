@@ -739,3 +739,101 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	testing.expect_value(t, s.query._id, u16(2))
 	testing.expect_value(t, s.count, 1)
 }
+
+// 0.0.0.1 cannot be sent to: the kernel refuses the datagram at once.
+DNS_UNREACHABLE :: net.Endpoint{net.IP4_Address{0, 0, 0, 1}, 53}
+
+@(test)
+dns_unreachable_nameserver_fails_over_to_the_next_one :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer if r.epoch != 0 {
+		async.destroy(&r)
+	}
+	peer, ep := udp_peer()
+	defer net.close(peer)
+	assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
+	s: DNS_State
+	dns_setup(&s, &r)
+	config := dns_config(&s, []net.Endpoint{DNS_UNREACHABLE, ep})
+	e := async.begin_dns(
+		&r,
+		&s.task,
+		&s.query,
+		"test.invalid",
+		443,
+		.A_Only,
+		config,
+		dns_work(&s),
+		async.deadline_after(&r, 5 * time.Second),
+	)
+	assert(e.status == .Success)
+	async.wake(&r, &s.task)
+	async.start(&r)
+	if !dns_answer_or_cleanup(t, &r, peer) {
+		return
+	}
+	dns_wait(&s)
+	async.wait_idle(&r)
+	testing.expect_value(t, s.status, async.DNS_Status.Success)
+	testing.expect_value(t, s.count, 1)
+	async.destroy(&r)
+}
+
+@(test)
+dns_reports_the_network_failure_when_every_nameserver_is_unreachable :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer if r.epoch != 0 {
+		async.destroy(&r)
+	}
+	s: DNS_State
+	dns_setup(&s, &r)
+	config := dns_config(&s, []net.Endpoint{DNS_UNREACHABLE, DNS_UNREACHABLE})
+	config.rounds = 2
+	e := async.begin_dns(
+		&r,
+		&s.task,
+		&s.query,
+		"test.invalid",
+		443,
+		.A_Only,
+		config,
+		dns_work(&s),
+		async.deadline_after(&r, 5 * time.Second),
+	)
+	assert(e.status == .Success)
+	async.wake(&r, &s.task)
+	async.start(&r)
+	dns_wait(&s)
+	async.wait_idle(&r)
+
+	// Two servers, two rounds: each was tried before the lookup gave up.
+	testing.expect_value(t, s.status, async.DNS_Status.Network)
+	testing.expect_value(t, s.count, 0)
+	testing.expect_value(t, s.query._sent, 4)
+	async.destroy(&r)
+}
+
+@(test)
+dns_host_with_a_port_or_a_short_numeric_form_is_not_an_address :: proc(t: ^testing.T) {
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer async.destroy(&r)
+	s: DNS_State
+	dns_setup(&s, &r)
+
+	// Without nameservers only a literal can succeed; nothing here may be
+	// taken for 127.0.0.1:443 or 100.0.0.100:443.
+	for host in ([]string{"127.0.0.1:9999", "[::1]:9999", "100.100", "10.10.10", "1.2.3.4."}) {
+		e := async.begin_dns(&r, &s.task, &s.query, host, 443, .Both_A_First, {}, dns_work(&s), async.deadline_after(&r, time.Second))
+		testing.expectf(t, e.status == .Invalid_Config, "%q: %v", host, e.status)
+		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+	}
+
+	e := async.begin_dns(&r, &s.task, &s.query, "127.0.0.1", 443, .Both_A_First, {}, dns_work(&s), async.deadline_after(&r, time.Second))
+	testing.expect_value(t, e.status, async.DNS_Status.Success)
+	testing.expect_value(t, len(async.dns_results(&s.query)), 1)
+}

@@ -398,3 +398,63 @@ dns_entropy_rejects_real_on_done_worker :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.observed, .Current_Worker_Active)
 	testing.expect_value(t, s.ids[0], u16(0xa55a))
 }
+
+@(test)
+dns_only_plain_address_literals_skip_resolution :: proc(t: ^testing.T) {
+	for host in ([]string{"127.0.0.1", "0.0.0.0", "255.255.255.255", "10.0.200.9"}) {
+		_, literal := dns_literal4(host)
+		testing.expectf(t, literal, "%q is an IPv4 literal", host)
+	}
+
+	// A port, brackets, short forms, a trailing dot, octal and hexadecimal.
+	for host in ([]string {
+			"127.0.0.1:9999",
+			"[10.0.0.1]:1",
+			"100.100",
+			"10.10.10",
+			"1.2.3.4.",
+			".1.2.3.4",
+			"1..2.3",
+			"010.0.0.1",
+			"0x7f.0.0.1",
+			"1.2.3.256",
+			"1.2.3.4.5",
+			"",
+		}) {
+		_, literal := dns_literal4(host)
+		testing.expectf(t, !literal, "%q is not an IPv4 literal", host)
+	}
+
+	for host in ([]string{"::1", "2001:db8::1", "::ffff:1.2.3.4"}) {
+		_, literal := dns_literal6(host)
+		testing.expectf(t, literal, "%q is an IPv6 literal", host)
+	}
+
+	for host in ([]string{"[::1]:9999", "[::1]", "1.2.3.4", "localhost", ""}) {
+		_, literal := dns_literal6(host)
+		testing.expectf(t, !literal, "%q is not an IPv6 literal", host)
+	}
+}
+
+@(test)
+dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	header := [12]u8{}
+	header[0], header[1] = u8(s.q._id >> 8), u8(s.q._id)
+
+	// SERVFAIL and REFUSED without a question section.
+	for rcode in ([]u8{2, 5}) {
+		header[2], header[3] = 0x81, 0x80 | rcode
+		testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Retry)
+	}
+
+	// Any other header-only answer, or one for another query, is not accepted.
+	header[3] = 0x80
+	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Malformed)
+	header[3] = 0x83
+	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Malformed)
+	header[3] = 0x82
+	header[1] ~= 1
+	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Ignore)
+}
