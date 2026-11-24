@@ -44,7 +44,9 @@ Config :: struct {
 	// Zero selects the process heap, never a transient callback allocator.
 	allocator:         mem.Allocator,
 	// Zero is unlimited. Otherwise submit returns Abandoned_Limit while more
-	// than this many jobs are abandoned (see Stats.abandoned).
+	// than this many jobs are abandoned (see Stats.abandoned). At most workers
+	// jobs can be abandoned, so a limit of workers or more could never apply
+	// and is rejected.
 	max_abandoned:     int,
 }
 
@@ -96,6 +98,9 @@ Stats :: struct {
 	accepted, disposed, notifications:                           u64,
 	// Running jobs whose handle was released. Cancellation cannot interrupt them:
 	// each keeps its slot and its worker until run returns. Included in running.
+	// A job released an instant before it returns counts until it has returned.
+	// A job released while still queued is not counted: it never runs, but it
+	// keeps its slot until a worker reaches it.
 	abandoned:                                                   int,
 }
 Pool :: struct {
@@ -163,7 +168,8 @@ init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error 
 	   config.workers > MAX_WORKERS ||
 	   config.capacity < config.workers ||
 	   config.capacity > MAX_CAPACITY ||
-	   config.max_abandoned < 0 {
+	   config.max_abandoned < 0 ||
+	   config.max_abandoned >= config.workers {
 		return .Invalid_Config
 	}
 
@@ -817,7 +823,9 @@ resource_phase :: proc(slot: ^Slot, phase: budget.Job_Phase) {
 		return
 	}
 
-	assert(budget.set_job_phase(&slot.resources, phase) == .None)
+	// Not inside the assert: a build without assertions would drop the call.
+	error := budget.set_job_phase(&slot.resources, phase)
+	assert(error == .None)
 }
 
 // Borrowed only until Work.run returns. Retain explicitly before publishing an

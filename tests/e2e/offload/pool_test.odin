@@ -417,6 +417,10 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 	testing.set_fail_timeout(t, 10 * time.Second)
 	p: pool.Pool
 	testing.expect_value(t, pool.init(&p, {workers = 1, capacity = 1, max_abandoned = -1}), pool.Error.Invalid_Config)
+
+	// No more than workers jobs can be abandoned: such a limit never applies.
+	testing.expect_value(t, pool.init(&p, {workers = 2, capacity = 4, max_abandoned = 2}), pool.Error.Invalid_Config)
+	testing.expect_value(t, pool.init(&p, {workers = 1, capacity = 1, max_abandoned = 1}), pool.Error.Invalid_Config)
 	assert(pool.init(&p, {workers = 2, capacity = 4, max_abandoned = 1}) == .None)
 	counts: Counts
 	entered, proceed: sync.Sema
@@ -441,6 +445,9 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 
 		if expected == 1 {
 			testing.expect_value(t, error, pool.Error.None)
+
+			// Released while it ran, this job would itself count as abandoned.
+			testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
 			assert(pool.release(&handle) == .None)
 		} else {
 			testing.expect_value(t, error, pool.Error.Abandoned_Limit)
