@@ -29,6 +29,8 @@ Error :: enum {
 	Resource_Limit,
 	Resources_Closed,
 	Invalid_Resources,
+	// Config.max_abandoned is exceeded: released jobs still occupy workers.
+	Abandoned_Limit,
 }
 Outcome :: enum {
 	Pending,
@@ -41,6 +43,9 @@ Config :: struct {
 	workers, capacity: int,
 	// Zero selects the process heap, never a transient callback allocator.
 	allocator:         mem.Allocator,
+	// Zero is unlimited. Otherwise submit returns Abandoned_Limit while more
+	// than this many jobs are abandoned (see Stats.abandoned).
+	max_abandoned:     int,
 }
 
 // Success transfers this data to the pool and clears the source. run may block;
@@ -89,6 +94,9 @@ View :: struct {
 Stats :: struct {
 	workers, capacity, queued, running, retained, held, retired: int,
 	accepted, disposed, notifications:                           u64,
+	// Running jobs whose handle was released. Cancellation cannot interrupt them:
+	// each keeps its slot and its worker until run returns. Included in running.
+	abandoned:                                                   int,
 }
 Pool :: struct {
 	_resources:                                                        budget.Scope,
@@ -101,6 +109,7 @@ Pool :: struct {
 	_slots:                                                            []Slot,
 	_ready, _free:                                                     []int,
 	_head, _count, _free_count, _live, _running, _retired, _callbacks: int,
+	_abandoned, _max_abandoned:                                        int,
 	_stopping, _joined:                                                bool,
 	_accepted, _disposed, _notifications:                              u64,
 }
@@ -108,6 +117,8 @@ Pool :: struct {
 Slot :: struct {
 	generation:                              u64,
 	live, leased, done, cancelled, notified: bool,
+	// running spans Work.run; abandoned marks a release during that span.
+	running, abandoned:                      bool,
 	notifying:                               int,
 	outcome:                                 Outcome,
 	deadline:                                time.Tick,
@@ -151,7 +162,8 @@ init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error 
 	if config.workers < 1 ||
 	   config.workers > MAX_WORKERS ||
 	   config.capacity < config.workers ||
-	   config.capacity > MAX_CAPACITY {
+	   config.capacity > MAX_CAPACITY ||
+	   config.max_abandoned < 0 {
 		return .Invalid_Config
 	}
 
@@ -181,6 +193,7 @@ init_scoped :: proc(p: ^Pool, config: Config, resources: budget.Scope) -> Error 
 
 	p._resources = retained
 	p._self, p._epoch, p._allocator = p, epoch, allocator
+	p._max_abandoned = config.max_abandoned
 
 	if error := allocate_storage(p, config); error != .None {
 		free_storage(p)
@@ -247,6 +260,7 @@ free_storage :: proc(p: ^Pool) {
 // Deadline is an absolute core:time monotonic Tick, not an async epoch-relative
 // Deadline. Rejection preserves both source owners. Retained completed results
 // consume slots too, so callers cannot create unbounded unclaimed output.
+// Abandoned_Limit is temporary: it clears as abandoned jobs return.
 submit_scoped :: proc(
 	p: ^Pool,
 	work: ^Work,
@@ -280,6 +294,9 @@ submit_scoped :: proc(
 	}
 	if expired(deadline) {
 		return {}, .Expired
+	}
+	if p._max_abandoned > 0 && p._abandoned > p._max_abandoned {
+		return {}, .Abandoned_Limit
 	}
 	if p._free_count == 0 {
 		return {}, .Full
@@ -420,6 +437,7 @@ stats :: proc(p: ^Pool) -> Stats {
 		retained = p._live,
 		held = p._live - p._count - p._running,
 		retired = p._retired,
+		abandoned = p._abandoned,
 		accepted = p._accepted,
 		disposed = p._disposed,
 		notifications = p._notifications,
@@ -460,6 +478,7 @@ worker_loop :: proc(p: ^Pool) {
 			slot.outcome = .Expired
 		}
 		run := slot.outcome == .Pending
+		slot.running = run
 		work := slot.work
 		sync.unlock(&p._mu)
 		success := false
@@ -478,7 +497,14 @@ finish_work :: proc(p: ^Pool, index: int, generation: u64, success: bool) {
 	slot := &p._slots[index]
 	assert(slot.live && slot.generation == generation && !slot.done)
 	slot.done = true
+	slot.running = false
 	p._running -= 1
+
+	if slot.abandoned {
+		slot.abandoned = false
+		p._abandoned -= 1
+	}
+
 	resource_phase(slot, .Held)
 
 	if slot.outcome == .Pending {
@@ -617,6 +643,12 @@ release :: proc(handle: ^Handle) -> Error {
 	if slot.outcome == .Pending {
 		slot.outcome, slot.cancelled = .Cancelled, true
 	}
+
+	if slot.running {
+		slot.abandoned = true
+		p._abandoned += 1
+	}
+
 	disposal := take_disposal_locked(p, old._index)
 	sync.unlock(&p._mu)
 	dispose(p, disposal)

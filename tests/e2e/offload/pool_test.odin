@@ -344,3 +344,122 @@ blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: pr
 	assert(pool.join(&p) == .None)
 	assert(pool.destroy(&p) == .None)
 }
+
+// Returns once the pool reports the wanted abandoned count and free capacity.
+wait_abandoned :: proc(p: ^pool.Pool, abandoned, retained: int) -> bool {
+	start := time.tick_now()
+
+	for time.tick_since(start) < 3 * time.Second {
+		stats := pool.stats(p)
+		if stats.abandoned == abandoned && stats.retained == retained {
+			return true
+		}
+		thread.yield()
+	}
+
+	return false
+}
+
+@(test)
+released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	counts: Counts
+	entered, proceed: sync.Sema
+	data := new(Payload)
+	data.allocator, data.counts = context.allocator, &counts
+	data.entered, data.proceed = &entered, &proceed
+	work := pool.Work{data, blocked_run, drop_payload}
+	p: pool.Pool
+	assert(pool.init(&p, {workers = 1, capacity = 1}) == .None)
+	handle, error := pool.submit(&p, &work)
+	assert(error == .None)
+	assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	testing.expect_value(t, pool.stats(&p).abandoned, 0)
+
+	// A cancelled job that still has an owner is not abandoned.
+	assert(pool.cancel(handle) == .None)
+	testing.expect_value(t, pool.stats(&p).abandoned, 0)
+	assert(pool.release(&handle) == .None)
+	stats := pool.stats(&p)
+	testing.expect_value(t, stats.abandoned, 1)
+	testing.expect_value(t, stats.running, 1)
+	testing.expect_value(t, stats.retained, 1)
+	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 0)
+
+	// The only slot is still held by the abandoned job.
+	blocked := pool.Work {
+		run = proc(_: rawptr, _: pool.Work_Context) -> bool {return true},
+	}
+
+	_, error = pool.submit(&p, &blocked)
+	testing.expect_value(t, error, pool.Error.Full)
+
+	sync.post(&proceed)
+	testing.expect(t, wait_abandoned(&p, 0, 0))
+	stats = pool.stats(&p)
+	testing.expect_value(t, stats.running, 0)
+	testing.expect_value(t, intrinsics.atomic_load(&counts.cancelled), 1)
+	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 1)
+
+	// The returned slot accepts work again.
+	handle, error = pool.submit(&p, &blocked)
+	testing.expect_value(t, error, pool.Error.None)
+	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
+	assert(pool.release(&handle) == .None)
+	testing.expect_value(t, pool.stats(&p).abandoned, 0)
+	pool.shutdown(&p)
+	assert(pool.join(&p) == .None)
+	assert(pool.destroy(&p) == .None)
+}
+
+@(test)
+submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p: pool.Pool
+	testing.expect_value(t, pool.init(&p, {workers = 1, capacity = 1, max_abandoned = -1}), pool.Error.Invalid_Config)
+	assert(pool.init(&p, {workers = 2, capacity = 4, max_abandoned = 1}) == .None)
+	counts: Counts
+	entered, proceed: sync.Sema
+	quick := pool.Work {
+		run = proc(_: rawptr, _: pool.Work_Context) -> bool {return true},
+	}
+
+	for expected in 1 ..= 2 {
+		data := new(Payload)
+		data.allocator, data.counts = context.allocator, &counts
+		data.entered, data.proceed = &entered, &proceed
+		work := pool.Work{data, blocked_run, drop_payload}
+		handle, error := pool.submit(&p, &work)
+		assert(error == .None)
+		assert(sync.sema_wait_with_timeout(&entered, time.Second))
+		assert(pool.release(&handle) == .None)
+		testing.expect_value(t, pool.stats(&p).abandoned, expected)
+
+		// One abandoned job is within the limit; the second exceeds it.
+		work = quick
+		handle, error = pool.submit(&p, &work)
+
+		if expected == 1 {
+			testing.expect_value(t, error, pool.Error.None)
+			assert(pool.release(&handle) == .None)
+		} else {
+			testing.expect_value(t, error, pool.Error.Abandoned_Limit)
+			testing.expect(t, work.run != nil)
+		}
+	}
+
+	// One job returning brings the count back within the limit.
+	sync.post(&proceed)
+	testing.expect(t, wait_abandoned(&p, 1, 1))
+	work := quick
+	handle, error := pool.submit(&p, &work)
+	testing.expect_value(t, error, pool.Error.None)
+	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
+	assert(pool.release(&handle) == .None)
+	sync.post(&proceed)
+	testing.expect(t, wait_abandoned(&p, 0, 0))
+	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 2)
+	pool.shutdown(&p)
+	assert(pool.join(&p) == .None)
+	assert(pool.destroy(&p) == .None)
+}
