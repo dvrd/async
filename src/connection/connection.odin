@@ -139,6 +139,9 @@ owns_executor :: proc(e: ^Executor) -> bool {
 // runtime retires that one task. No protocol callback runs after a fault, not
 // even the TLS close callback; Task.on_done must free the connection's state by
 // itself when this is not None. Callable from the owner and from on_done.
+// The TLS engine has no teardown that works without its close callback: give
+// each connection an allocator that on_done can release as a whole, and clear
+// that memory first, because it holds the connection's traffic keys.
 fault :: proc(e: ^Executor) -> Fault {
 	if e == nil {
 		return .None
@@ -147,12 +150,21 @@ fault :: proc(e: ^Executor) -> Fault {
 	return intrinsics.atomic_load(&e._fault)
 }
 
+// True once the owning task has finished: in its on_done and afterwards. No
+// connection is left to fail then, so a query from on_done is not a fault.
+@(private)
+retired :: proc(e: ^Executor) -> bool {
+	state, error := async.task_state(e._runtime, e._task)
+
+	return error.kind == .Not_Registered || state == .Done
+}
+
 // Records the first fault and makes the owner run again to act on it. A caller
 // that is not the owner touches nothing else. An uninitialized executor has no
 // connection to fail.
 @(private)
 raise :: proc(e: ^Executor, kind: Fault) {
-	if e == nil || e._self != e {
+	if e == nil || e._self != e || retired(e) {
 		return
 	}
 
@@ -531,6 +543,11 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 		}
 
 		if s._close.op != nil && s._closed && s._read.op == nil && s._write.op == nil {
+			// Another thread may have raised a fault since the check above.
+			if fault(e) != .None {
+				return fail(e)
+			}
+
 			if s._close.done && e._count == 0 {
 				// Raw close is the last use of Transport. The callback may free it and
 				// schedule final protocol work on the independent Executor.
@@ -657,9 +674,13 @@ abort :: proc(e: ^Executor) {
 }
 
 // True once the bound transport has completed its close, or failed, and no
-// deferred callback remains. Outside the owning task this is a fault and false.
+// deferred callback remains. Also answers in the task's on_done. Anywhere else
+// outside the owning task this is a fault and false.
 quiescent :: proc(e: ^Executor) -> bool {
 	if !owns_executor(e) {
+		if e != nil && e._self == e && retired(e) {
+			return e._bound && e._active == nil && e._count == 0
+		}
 		raise(e, .Wrong_Owner)
 		return false
 	}
