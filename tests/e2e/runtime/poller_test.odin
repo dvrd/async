@@ -157,8 +157,9 @@ dedicated_poller_starts_and_stops_with_background_and_foreground_workers :: proc
 					return .Waiting if error.kind == .Pending else .Yield
 				}
 
-				sync.post(&p.finished)
+				// Stop before reporting: the test joins as soon as it hears.
 				async.shutdown(&p.r)
+				sync.post(&p.finished)
 
 				return .Done
 			},
