@@ -127,7 +127,7 @@ echo_initialize :: proc(s: ^Echo_Session) {
 
 	assert(
 		tls.server_async_server(s.server, adapter.stream(&s.backend), adapter.executor(&s.loop), config, s.allocator) ==
-		.None,
+		nil,
 	)
 	s.hs = {
 		callback  = echo_handshake_done,
@@ -149,7 +149,7 @@ echo_initialize :: proc(s: ^Echo_Session) {
 		user_data = s,
 	}
 
-	assert(tls.server_async_handshake(s.server, &s.hs).kind == .None)
+	assert(tls.server_async_handshake(s.server, &s.hs) == nil)
 	s.initialized = true
 }
 
@@ -241,7 +241,7 @@ echo_store :: proc(allocator: mem.Allocator) -> ^store.Store {
 echo_client :: proc(t: ^testing.T, client: net.TCP_Socket, allocator: mem.Allocator) -> (echoed: int) {
 	roots := new(tls.Root_Pool, allocator)
 	defer free(roots, allocator)
-	assert(tls.root_pool_parse(roots, #load("testdata/peer/credentials/pss-root.pem"), allocator).kind == .None)
+	assert(tls.root_pool_parse(roots, #load("testdata/peer/credentials/pss-root.pem"), allocator) == nil)
 	defer tls.root_pool_destroy(roots)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)

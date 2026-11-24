@@ -232,7 +232,7 @@ wrap :: proc(s: ^Flow) -> bool {
 			{server_name = name, root_cas = s.roots.roots[:s.roots.count]},
 			s.allocator,
 		) ==
-		.None,
+		nil,
 	)
 	s.hs = {
 		callback  = handshake_done,
@@ -254,7 +254,7 @@ wrap :: proc(s: ^Flow) -> bool {
 		user_data = s,
 	}
 
-	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)).kind == .None)
+	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)) == nil)
 	s.wrapped = true
 	intrinsics.atomic_store(&s.signal, 2)
 	assert(async.wake(&s.r, &s.heartbeat))
@@ -489,7 +489,7 @@ main :: proc() {
 	s.port, s.duration = port, time.Duration(duration) * time.Millisecond
 	assert(async.prepare_dns_ids(s.ids[:]).kind == .None)
 	s.roots = new(tls.Root_Pool, allocator)
-	assert(tls.root_pool_parse(s.roots, #load("../client/root.pem"), allocator).kind == .None)
+	assert(tls.root_pool_parse(s.roots, #load("../client/root.pem"), allocator) == nil)
 	s.fds_before = count_fds()
 	run(s)
 	s.fds_after = count_fds()

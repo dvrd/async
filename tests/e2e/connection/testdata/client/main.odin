@@ -165,7 +165,7 @@ wrap :: proc(s: ^Client, socket: async.Socket) {
 			{server_name = name, root_cas = s.roots.roots[:s.roots.count]},
 			s.allocator,
 		) ==
-		.None,
+		nil,
 	)
 	s.hs = {
 		callback  = handshake_done,
@@ -187,7 +187,7 @@ wrap :: proc(s: ^Client, socket: async.Socket) {
 		user_data = s,
 	}
 
-	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)).kind == .None)
+	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)) == nil)
 	s.wrapped = true
 	intrinsics.atomic_store(&s.wrapped_signal, 1)
 }
@@ -310,7 +310,7 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 	pool := new(tls.Root_Pool, allocator)
 	defer free(pool, allocator)
 	root := #load("wrong-root.pem") if mode == .Wrong_Root else #load("root.pem")
-	assert(tls.root_pool_parse(pool, root, allocator).kind == .None)
+	assert(tls.root_pool_parse(pool, root, allocator) == nil)
 	defer tls.root_pool_destroy(pool)
 	coordinator: Coordinator
 	clients := make([]Client, count, allocator)

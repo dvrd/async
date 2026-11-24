@@ -104,7 +104,7 @@ initialize :: proc(s: ^Session) {
 			config,
 			s.allocator,
 		) ==
-		.None,
+		nil,
 	)
 	s.hs = {
 		callback  = handshake_done,
@@ -126,7 +126,7 @@ initialize :: proc(s: ^Session) {
 		user_data = s,
 	}
 
-	assert(tls.server_async_handshake(s.server, &s.hs, adapter.wall_budget(&s.loop)).kind == .None)
+	assert(tls.server_async_handshake(s.server, &s.hs, adapter.wall_budget(&s.loop)) == nil)
 	s.initialized = true
 }
 
