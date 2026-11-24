@@ -137,15 +137,21 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	return err
 }
 
+REACTOR_KERNEL_WAIT_LIMIT :: 24 * time.Hour
+
 reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Duration) -> (int, Error) {
 	events: [128]kq.KEvent
 	ts: posix.timespec
 	ptr: ^posix.timespec
 
 	if timeout >= 0 {
+		// The kernel rejects a timespec too far in the future (EINVAL from about
+		// 100 years), and a failed wait stops the runtime. A capped wait only
+		// returns early: the next poll computes its timeout again.
+		wait := min(timeout, REACTOR_KERNEL_WAIT_LIMIT)
 		ts = {
-			tv_sec  = posix.time_t(timeout / time.Second),
-			tv_nsec = c.long(timeout % time.Second),
+			tv_sec  = posix.time_t(wait / time.Second),
+			tv_nsec = c.long(wait % time.Second),
 		}; ptr = &ts
 	}
 
