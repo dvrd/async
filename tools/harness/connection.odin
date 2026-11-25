@@ -214,9 +214,9 @@ tls_main :: proc() {
 
 		switch scenario {
 		case "wrong-host":
-			require(text(get(session, "x509_error")) == "Hostname_Mismatch", "hostname verification")
+			require(text(get(session, "tls_error")) == "Bad_Certificate", "hostname verification")
 		case "wrong-root":
-			require(text(get(session, "x509_error")) == "Unknown_Authority", "root verification")
+			require(text(get(session, "tls_error")) == "Unknown_Ca", "root verification")
 		case "timeout":
 			require(
 				text(get(session, "hs_error")) == "Timeout" && text(get(session, "request_error")) == "Timeout",
@@ -651,7 +651,7 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 		case "auth":
 			if integer(get(r, "hs_calls")) != 1 ||
 			   integer(get(r, "closes")) != 1 ||
-			   text(get(r, "x509")) != "Hostname_Mismatch" {
+			   text(get(r, "tls")) != "Bad_Certificate" {
 				return false
 			}
 		}

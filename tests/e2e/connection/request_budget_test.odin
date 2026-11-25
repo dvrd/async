@@ -64,15 +64,15 @@ lease_io :: proc(op: ^net.Async_Operation) {
 
 	if op.kind == .Read {
 		if s.mode == 2 || s.phase == 6 {
-			assert(op.result.err.kind == .Timeout)
+			assert(op.result.err == net.TCP_Recv_Error.Timeout)
 		}
 		if s.mode != 2 && s.phase != 6 {
-			assert(op.result.err.kind == .None && op.result.count == 1 && s.rx[0] == 'B')
+			assert(op.result.err == nil && op.result.count == 1 && s.rx[0] == 'B')
 		}
 	}
 
 	if s.mode == 2 && op.kind == .Write {
-		assert(op.result.err.kind == .Timeout && op.result.count > 0 && op.result.count < len(s.tx))
+		assert(op.result.err == net.TCP_Send_Error.Timeout && op.result.count > 0 && op.result.count < len(s.tx))
 	}
 
 	s.callbacks += 1
@@ -80,7 +80,7 @@ lease_io :: proc(op: ^net.Async_Operation) {
 }
 lease_close :: proc(op: ^net.Async_Operation) {
 	s := cast(^Lease_Probe)op.user_data
-	assert(op.result.err.kind == .None)
+	assert(op.result.err == nil)
 	s.closes += 1
 	assert(async.wake(&s.r, &s.task))
 }
@@ -98,7 +98,7 @@ lease_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	adapter.abort(&s.loop)
 
 	if s.phase != 9 {
-		assert(net.async_close(adapter.stream(&s.transport), &s.close).kind == .None)
+		assert(net.async_close(adapter.stream(&s.transport), &s.close) == nil)
 		s.phase = 9
 	}
 
@@ -165,13 +165,13 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		bad = s.cap
 		bad.at = 1
 		lease_set(s, bad, .Timeout)
-		assert(adapter.budget_error(&s.loop).kind == .None)
+		assert(adapter.budget_error(&s.loop) == nil)
 		assert(async.wake(&s.r, &s.other_task))
 		s.wait = async.deadline_after(&s.r, 20 * time.Millisecond)
 
 		if s.mode == 2 {
-			assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]).kind == .None)
-			assert(net.async_write(adapter.stream(&s.transport), &s.write, s.tx).kind == .None)
+			assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]) == nil)
+			assert(net.async_write(adapter.stream(&s.transport), &s.write, s.tx) == nil)
 			lease_set(s, async.deadline_after(&s.r, time.Second), .Task_Busy)
 			s.phase = 2
 			return adapter.drive(&s.loop)
@@ -189,7 +189,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			return .Yield
 		}
 
-		assert(adapter.budget_error(&s.loop).kind == .Timeout)
+		assert(adapter.budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 
 		if s.mode == 1 {
 			lease_set(s, {}, .Timeout)
@@ -199,9 +199,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			// This same socket/task survives requestA's expired cap.
 			s.cap = async.deadline_after(&s.r, 60 * time.Millisecond)
 			lease_set(s, s.cap, .None)
-			assert(adapter.budget_error(&s.loop).kind == .None)
-			assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]).kind == .None)
-			assert(net.async_write(adapter.stream(&s.transport), &s.write, s.marker[:]).kind == .None)
+			assert(adapter.budget_error(&s.loop) == nil)
+			assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]) == nil)
+			assert(net.async_write(adapter.stream(&s.transport), &s.write, s.marker[:]) == nil)
 			lease_set(s, {}, .Task_Busy)
 			s.phase = 3
 			return adapter.drive(&s.loop)
@@ -215,7 +215,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		}
 
 		// Completed timed-out A cannot extend its accepted cutoff via a new lease.
-		assert(adapter.budget_error(&s.loop).kind == .Timeout)
+		assert(adapter.budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 		lease_set(s, async.deadline_after(&s.r, time.Second), .None)
 		s.phase = 4
 	}
@@ -226,7 +226,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			return adapter.drive(&s.loop)
 		}
 
-		assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]).kind == .None)
+		assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]) == nil)
 		s.phase = 6
 		return adapter.drive(&s.loop)
 	}
@@ -235,7 +235,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		if s.callbacks != 3 {
 			return adapter.drive(&s.loop)
 		}
-		assert(adapter.budget_error(&s.loop).kind == .Timeout)
+		assert(adapter.budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 		lease_set(s, {}, .None)
 		assert(adapter.wall_budget(&s.loop) == (time.Time{}))
 		s.phase = 4
@@ -273,7 +273,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		if intrinsics.atomic_load(&s.foreign_done) == 0 {
 			return .Waiting
 		}
-		assert(net.async_close(adapter.stream(&s.transport), &s.close).kind == .None)
+		assert(net.async_close(adapter.stream(&s.transport), &s.close) == nil)
 		lease_set(s, {}, .Closed)
 		s.phase = 9
 	}

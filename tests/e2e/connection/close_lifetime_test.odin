@@ -28,7 +28,7 @@ Release_Probe :: struct {
 
 release_transport :: proc(op: ^net.Async_Operation) {
 	s := cast(^Release_Probe)op.user_data
-	assert(op.result.err.kind == .None)
+	assert(op.result.err == nil)
 	assert(s.old_jobs == 32 && s.io_callbacks == 2)
 	owner := s.backend
 	s.backend = nil
@@ -55,8 +55,8 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 			user_data = s,
 		}
 
-		assert(net.async_read(stream, &s.read, nil).kind == .None)
-		assert(net.async_write(stream, &s.write, nil).kind == .None)
+		assert(net.async_read(stream, &s.read, nil) == nil)
+		assert(net.async_write(stream, &s.write, nil) == nil)
 		e := adapter.executor(&s.loop)
 
 		for _ in 0 ..< 32 {
@@ -68,7 +68,7 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 			user_data = s,
 		}
 
-		assert(net.async_close(adapter.stream(s.backend), &s.close).kind == .None)
+		assert(net.async_close(adapter.stream(s.backend), &s.close) == nil)
 		s.initialized = true
 	}
 
@@ -122,6 +122,6 @@ raw_close_callback_may_free_transport_while_task_data_survives :: proc(t: ^testi
 
 release_io :: proc(op: ^net.Async_Operation) {
 	s := cast(^Release_Probe)op.user_data
-	assert(op.result.err.kind == .Closed && s.closed == 0)
+	assert(op.result.err == net.Connection_Error.Closed && s.closed == 0)
 	s.io_callbacks += 1
 }

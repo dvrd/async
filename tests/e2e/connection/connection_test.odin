@@ -48,7 +48,7 @@ probe_complete :: proc(op: ^net.Async_Operation) {
 		s.write_at = time.tick_now()
 	case .Close:
 		assert(s.read_calls == 1 && s.write_calls == 1)
-		assert(op.result.err.kind == .None)
+		assert(op.result.err == nil)
 		s.close_calls += 1
 	}
 }
@@ -98,18 +98,18 @@ probe_start :: proc(s: ^Probe) {
 	if s.mode == 6 {
 		deadline = time.time_add(time.now(), 5 * time.Millisecond)
 	}
-	assert(net.async_read(stream, &s.read_op, rx, deadline).kind == .None)
-	assert(net.async_write(stream, &s.write_op, tx).kind == .None)
+	assert(net.async_read(stream, &s.read_op, rx, deadline) == nil)
+	assert(net.async_write(stream, &s.write_op, tx) == nil)
 	assert(s.read_calls == 0 && s.write_calls == 0)
 	if s.mode == 6 {
 		sync.post(&s.peer_begin)
 	}
 	if s.mode == 2 {
-		assert(net.async_cancel(stream, &s.read_op).kind == .None)
+		assert(net.async_cancel(stream, &s.read_op) == nil)
 	}
 
 	if s.mode == 4 {
-		assert(net.async_close(stream, &s.close_op).kind == .None)
+		assert(net.async_close(stream, &s.close_op) == nil)
 		s.close_submitted = true
 	}
 }
@@ -129,7 +129,7 @@ probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 	result := adapter.drive(&s.loop)
 
 	if s.read_calls == 1 && s.write_calls == 1 && !s.close_submitted {
-		assert(net.async_close(adapter.stream(&s.backend), &s.close_op).kind == .None)
+		assert(net.async_close(adapter.stream(&s.backend), &s.close_op) == nil)
 		s.close_submitted = true
 		return .Yield
 	}
@@ -150,7 +150,7 @@ probe_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	adapter.abort(&s.loop)
 
 	if !s.close_submitted {
-		assert(net.async_close(adapter.stream(&s.backend), &s.close_op).kind == .None)
+		assert(net.async_close(adapter.stream(&s.backend), &s.close_op) == nil)
 		s.close_submitted = true
 	}
 
@@ -277,13 +277,13 @@ check_probe :: proc(t: ^testing.T, s: ^Probe) {
 		testing.expect_value(t, s.read_result.count, 3)
 		testing.expect_value(t, s.rx, [3]u8{'a', 'b', 'c'})
 		testing.expect_value(t, s.write_result.count, 40000)
-		testing.expect_value(t, s.read_result.err.kind, .None)
+		testing.expect_value(t, s.read_result.err, nil)
 	case 1:
-		testing.expect_value(t, s.read_result.err.kind, .None)
+		testing.expect_value(t, s.read_result.err, nil)
 	case 2, 5:
-		testing.expect_value(t, s.read_result.err.kind, .Cancelled)
+		testing.expect(t, s.read_result.err == net.Connection_Error.Cancelled)
 	case 3:
-		testing.expect_value(t, s.read_result.err.kind, .Timeout)
+		testing.expect(t, s.read_result.err == net.TCP_Recv_Error.Timeout)
 	case 6:
 		fmt.eprintf(
 			"deadline overlap read=%v write=%v pending=%d read-before-write=%v " + "read-peer=%v write-peer=%v\n",
@@ -295,14 +295,14 @@ check_probe :: proc(t: ^testing.T, s: ^Probe) {
 			time.tick_diff(s.peer_at, s.write_at),
 		)
 		testing.expect(t, s.read_before_write)
-		testing.expect_value(t, s.read_result.err.kind, .Timeout)
-		testing.expect_value(t, s.write_result.err.kind, .None)
+		testing.expect(t, s.read_result.err == net.TCP_Recv_Error.Timeout)
+		testing.expect_value(t, s.write_result.err, nil)
 		testing.expect_value(t, s.write_result.count, 32 << 20)
 		testing.expect(t, s.loop.write_waits > 0)
 		testing.expect(t, s.loop.partial_writes > 0)
 	case 4:
-		testing.expect_value(t, s.read_result.err.kind, .Closed)
-		testing.expect_value(t, s.write_result.err.kind, .Closed)
+		testing.expect(t, s.read_result.err == net.Connection_Error.Closed)
+		testing.expect(t, s.write_result.err == net.Connection_Error.Closed)
 	}
 }
 

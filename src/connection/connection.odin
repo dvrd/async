@@ -54,7 +54,7 @@ Transport :: struct {
 	_socket:               async.Socket,
 	_read, _write, _close: Operation,
 	_closing, _closed:     bool,
-	close_error:           net.Connection_Error,
+	close_error:           net.Network_Error,
 }
 
 @(private)
@@ -69,7 +69,7 @@ Operation :: struct {
 	deadline: i64,
 	count:    int,
 	done:     bool,
-	error:    net.Connection_Error,
+	error:    net.Network_Error,
 }
 
 // Initialize the independent loop owner from its running task, then bind one
@@ -271,17 +271,17 @@ monotonic_deadline :: proc(s: ^Executor, wall: time.Time, sample: Clock_Sample) 
 
 // Check after non-preemptible protocol work and before publishing success.
 // A wall-clock TLS deadline cannot replace this retained monotonic budget.
-budget_error :: proc(s: ^Executor) -> net.Connection_Error {
+budget_error :: proc(s: ^Executor) -> net.Network_Error {
 	if !owns_executor(s) || fault(s) != .None {
-		return {kind = .Invalid_Connection}
+		return net.Connection_Error.Invalid_Connection
 	}
 	if async.cancelled(s._task) {
-		return {kind = .Cancelled}
+		return net.Connection_Error.Cancelled
 	}
 	budget := effective_budget(s)
 
 	if budget.epoch != 0 && async.deadline_after(s._runtime, 0).at >= budget.at {
-		return {kind = .Timeout}
+		return net.TCP_Recv_Error.Timeout
 	}
 
 	return {}
@@ -294,19 +294,19 @@ submit :: proc(
 	kind: net.Async_Operation_Kind,
 	buffer: []u8,
 	deadline: time.Time,
-) -> net.Connection_Error {
+) -> net.Network_Error {
 	s := cast(^Transport)p
 	if !owns(s) || fault(s._executor) != .None {
-		return {kind = .Invalid_Connection}
+		return net.Connection_Error.Invalid_Connection
 	}
 	if op == nil || op.callback == nil {
-		return {kind = .Invalid_Operation}
+		return net.Connection_Error.Invalid_Operation
 	}
 	if op.pending {
-		return {kind = .Operation_Pending}
+		return net.Connection_Error.Operation_Pending
 	}
 	if kind != .Close && (s._closing || s._closed) {
-		return {kind = .Closed}
+		return net.Connection_Error.Closed
 	}
 	channel: ^Operation
 	switch kind {
@@ -317,10 +317,10 @@ submit :: proc(
 	case .Close:
 		channel = &s._close
 	case:
-		return {kind = .Invalid_Operation}
+		return net.Connection_Error.Invalid_Operation
 	}
 	if channel.op != nil {
-		return {kind = .Operation_Pending}
+		return net.Connection_Error.Operation_Pending
 	}
 	sample := Clock_Sample {
 		at = async.deadline_after(s._executor._runtime, 0).at,
@@ -335,34 +335,34 @@ submit :: proc(
 	op._owner, op._backend = s, channel
 	if kind == .Close {
 		s._closing = true
-		finish_pending(&s._read, {kind = .Closed})
-		finish_pending(&s._write, {kind = .Closed})
+		finish_pending(&s._read, net.Connection_Error.Closed)
+		finish_pending(&s._write, net.Connection_Error.Closed)
 	}
 	return {}
 }
 
 @(private)
-cancel :: proc(p: rawptr, op: ^net.Async_Operation) -> net.Connection_Error {
+cancel :: proc(p: rawptr, op: ^net.Async_Operation) -> net.Network_Error {
 	s := cast(^Transport)p
 	if !owns(s) || fault(s._executor) != .None {
-		return {kind = .Invalid_Connection}
+		return net.Connection_Error.Invalid_Connection
 	}
 
 	if op == nil || !op.pending || op._owner != s || op.kind == .Close {
-		return {kind = .Invalid_Operation}
+		return net.Connection_Error.Invalid_Operation
 	}
 
 	channel := &s._read if op.kind == .Read else &s._write
 	if channel.op != op {
-		return {kind = .Invalid_Operation}
+		return net.Connection_Error.Invalid_Operation
 	}
-	finish_pending(channel, {kind = .Cancelled})
+	finish_pending(channel, net.Connection_Error.Cancelled)
 
 	return {}
 }
 
 @(private)
-finish_pending :: proc(op: ^Operation, error: net.Connection_Error) {
+finish_pending :: proc(op: ^Operation, error: net.Network_Error) {
 	if op.op != nil && !op.done {
 		op.done = true
 		op.error = error
@@ -401,7 +401,7 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 	}
 
 	if channel.deadline > 0 && async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
-		finish_pending(channel, {kind = .Timeout})
+		finish_pending(channel, timed_out(write))
 		return
 	}
 
@@ -420,7 +420,7 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 	}
 
 	if n < 0 || n > len(channel.buffer) - channel.count {
-		finish_pending(channel, {kind = .Invalid_Count})
+		finish_pending(channel, net.Connection_Error.Invalid_Count)
 		return
 	}
 
@@ -449,23 +449,40 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 }
 
 @(private)
-translate :: proc(error: async.Error, write: bool) -> net.Connection_Error {
+translate :: proc(error: async.Error, write: bool) -> net.Network_Error {
 	#partial switch error.kind {
 	case .None:
-		return {}
+		return nil
 	case .Peer_Closed:
-		return {kind = .Peer_Closed}
+		return net.Connection_Error.Peer_Closed
 	case .Closed:
-		return {kind = .Closed}
+		return net.Connection_Error.Closed
 	case .Timeout:
-		return {kind = .Timeout}
+		return timed_out(write)
 	case .Cancelled:
-		return {kind = .Cancelled}
+		return net.Connection_Error.Cancelled
 	case .No_Progress:
-		return {kind = .No_Progress}
+		return net.Connection_Error.No_Progress
 	case:
-		return {kind = .Write_Failed if write else .Read_Failed}
+		// Keep what the socket reported when the runtime recorded it.
+		if error.network_cause != nil {
+			return error.network_cause
+		}
+		if write {
+			return net.TCP_Send_Error.Unknown
+		}
+		return net.TCP_Recv_Error.Unknown
 	}
+}
+
+// net has no timeout of its own for a connection: an expired operation reports
+// the timeout of the socket call it stands for, as core:net's transports do.
+@(private)
+timed_out :: proc(write: bool) -> net.Network_Error {
+	if write {
+		return net.TCP_Send_Error.Timeout
+	}
+	return net.TCP_Recv_Error.Timeout
 }
 
 // Run once per owner resume. Only entry-queued callbacks run; notifications and
@@ -534,9 +551,7 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 			error := async.close(s._socket)
 
 			if error.kind != .None && error.kind != .Closed {
-				s.close_error = {
-					kind = .Close_Failed,
-				}
+				s.close_error = net.Connection_Error.Close_Failed
 			}
 
 			s._closed = true
@@ -584,9 +599,7 @@ fail :: proc(e: ^Executor) -> async.Resume_Result {
 	if s := e._active; s != nil {
 		if !s._closed {
 			if error := async.close(s._socket); error.kind != .None && error.kind != .Closed {
-				s.close_error = {
-					kind = .Close_Failed,
-				}
+				s.close_error = net.Connection_Error.Close_Failed
 			}
 		}
 
@@ -669,8 +682,8 @@ abort :: proc(e: ^Executor) {
 		return
 	}
 	s._closing = true
-	finish_pending(&s._read, {kind = .Cancelled})
-	finish_pending(&s._write, {kind = .Cancelled})
+	finish_pending(&s._read, net.Connection_Error.Cancelled)
+	finish_pending(&s._write, net.Connection_Error.Cancelled)
 }
 
 // True once the bound transport has completed its close, or failed, and no

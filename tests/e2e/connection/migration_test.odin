@@ -4,9 +4,9 @@ import adapter "shared:async/connection"
 import async "shared:async"
 import "base:intrinsics"
 import "base:runtime"
-import "core:crypto/tls"
-import credentials "core:crypto/tls/credentials"
-import store "core:crypto/tls/credentials/store"
+import "shared:async/tls"
+import credentials "shared:async/tls/credentials"
+import store "shared:async/tls/credentials/store"
 import "core:mem"
 import "core:net"
 import "core:sync"
@@ -63,7 +63,7 @@ Echo_Session :: struct {
 	handshake_thread, close_thread:                   int,
 	echoed, handshakes, closes:                       int,
 	initialized, reading, peer_done, closing:         bool,
-	failure:                                          net.Connection_Error,
+	failure:                                          net.Network_Error,
 }
 
 echo_handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {
@@ -71,7 +71,7 @@ echo_handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	assert(async.is_current_task(&s.task))
 	s.handshake_thread = sync.current_thread_id()
 
-	if op.err.kind != .None {
+	if op.err != nil {
 		s.failure, s.peer_done = op.err, true
 		return
 	}
@@ -84,26 +84,26 @@ echo_read_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Echo_Session)op.user_data
 	assert(async.is_current_task(&s.task))
 
-	if op.result.err.kind != .None || op.result.count == 0 {
+	if op.result.err != nil || op.result.count == 0 {
 		s.peer_done = true
 		return
 	}
 
 	stream := tls.server_async_connection(s.server)
-	assert(net.async_write(stream, &s.write_op, s.buffer[:op.result.count]).kind == .None)
+	assert(net.async_write(stream, &s.write_op, s.buffer[:op.result.count]) == nil)
 }
 
 echo_write_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Echo_Session)op.user_data
 	assert(async.is_current_task(&s.task))
 
-	if op.result.err.kind != .None {
+	if op.result.err != nil {
 		s.failure, s.peer_done = op.result.err, true
 		return
 	}
 
 	s.echoed += op.result.count
-	assert(net.async_read(tls.server_async_connection(s.server), &s.read_op, s.buffer[:]).kind == .None)
+	assert(net.async_read(tls.server_async_connection(s.server), &s.read_op, s.buffer[:]) == nil)
 }
 
 echo_close_done :: proc(op: ^net.Async_Operation) {
@@ -157,13 +157,13 @@ echo_step :: proc(s: ^Echo_Session) -> async.Resume_Result {
 	result := adapter.drive(&s.loop)
 
 	if s.handshakes == 1 && !s.reading {
-		assert(net.async_read(tls.server_async_connection(s.server), &s.read_op, s.buffer[:]).kind == .None)
+		assert(net.async_read(tls.server_async_connection(s.server), &s.read_op, s.buffer[:]) == nil)
 		s.reading = true
 		return .Yield
 	}
 
 	if s.peer_done && !s.closing {
-		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op).kind == .None)
+		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op) == nil)
 		s.closing = true
 		return .Yield
 	}
@@ -210,7 +210,7 @@ echo_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if !s.closing {
-		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op).kind == .None)
+		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op) == nil)
 		s.closing = true
 	}
 
@@ -381,7 +381,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	testing.expect_value(t, echoed, MIGRATION_PAYLOAD)
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
 	testing.expect_value(t, blockers[0].calls + blockers[1].calls, 3)
-	testing.expect_value(t, s.failure.kind, net.Connection_Error_Kind.None)
+	testing.expect_value(t, s.failure, nil)
 	testing.expect_value(t, s.handshakes, 1)
 	testing.expect_value(t, s.echoed, MIGRATION_PAYLOAD)
 	testing.expect_value(t, s.closes, 1)

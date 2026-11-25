@@ -4,8 +4,7 @@ import adapter "../../../../../src/connection"
 import async "../../../../../src"
 import "base:intrinsics"
 import "core:bytes"
-import "core:crypto/tls"
-import "core:crypto/x509"
+import "shared:async/tls"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -34,11 +33,9 @@ Client :: struct {
 	mode:                                                            Mode,
 	wrapped_signal:                                                  int,
 	handshake_finished:                                              bool,
-	hs_error:                                                        net.Connection_Error_Kind,
-	tls_error:                                                       tls.Handshake_Error_Kind,
-	auth_error:                                                      tls.Authentication_Error_Kind,
-	x509_error:                                                      x509.Error,
-	request_error:                                                   net.Connection_Error_Kind,
+	hs_error, request_error:                                         Outcome,
+	// What the handshake reported: nil, or why the peer was not accepted.
+	tls_error:                                                       tls.Error,
 	coordinator:                                                     ^Coordinator,
 	read_submitting:                                                 bool,
 	first_read_callbacks:                                            u64,
@@ -64,34 +61,54 @@ Client :: struct {
 	elapsed:                                                         i64,
 }
 
+// How an operation ended, as the gate reads it.
+Outcome :: enum {
+	None,
+	Timeout,
+	Cancelled,
+	Failed,
+}
+
+outcome :: proc(error: net.Network_Error) -> Outcome {
+	if error == nil {
+		return .None
+	}
+	if error == net.TCP_Recv_Error.Timeout || error == net.TCP_Send_Error.Timeout {
+		return .Timeout
+	}
+	if error == net.Connection_Error.Cancelled {
+		return .Cancelled
+	}
+	return .Failed
+}
+
 handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 	s := cast(^Client)op.user_data
 	assert(async.is_current_task(&s.task))
-	s.hs_error, s.tls_error, s.auth_error = op.err.kind, op.result.kind, op.result.authentication.kind
-	s.x509_error = op.result.authentication.x509
-	s.request_error = adapter.budget_error(&s.loop).kind
+	s.hs_error, s.tls_error = outcome(op.err), tls.async_handshake_error(op)
+	s.request_error = outcome(adapter.budget_error(&s.loop))
 	s.handshakes += 1
 	s.handshake_finished = true
 	s.handshake_elapsed = i64(time.tick_since(s.start))
 
 	if s.mode == .Normal || s.mode == .Read_Cancel {
-		assert(op.err.kind == .None && op.result.kind == .None)
-		assert(adapter.budget_error(&s.loop).kind == .None)
+		assert(op.err == nil && s.tls_error == nil)
+		assert(adapter.budget_error(&s.loop) == nil)
 		assert(tls.async_connection_state(&s.protocol).handshake_complete)
 		s.authenticated = true
 		intrinsics.atomic_add(&s.coordinator.authenticated, 1)
 	} else {
-		assert(op.err.kind != .None)
+		assert(op.err != nil)
 		assert(!tls.async_connection_state(&s.protocol).handshake_complete)
 
 		if s.mode == .Wrong_Host || s.mode == .Wrong_Root {
-			assert(op.result.kind == .Authentication_Failed)
-			expected := x509.Error.Hostname_Mismatch if s.mode == .Wrong_Host else .Unknown_Authority
-			assert(s.x509_error == expected)
+			// A name the certificate does not cover, or a chain to no trusted root.
+			expected := tls.Protocol_Error.Bad_Certificate if s.mode == .Wrong_Host else .Unknown_Ca
+			assert(s.tls_error == expected)
 		}
 
 		if s.mode == .Timeout {
-			assert(op.err.kind == .Timeout && s.request_error == .Timeout)
+			assert(outcome(op.err) == .Timeout && s.request_error == .Timeout)
 		}
 		if s.mode == .Cancel {
 			assert(s.request_error == .Cancelled)
@@ -103,20 +120,19 @@ read_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Client)op.user_data
 	assert(!s.read_submitting)
 
-	if op.result.err.kind == .Cancelled && s.mode == .Read_Cancel {
+	if op.result.err == net.Connection_Error.Cancelled && s.mode == .Read_Cancel {
 		assert(s.read_cancel_issued && s.read_cancels == 0 && op.result.count == 0)
 		assert(s.protocol.rx_used == s.partial_rx && s.partial_rx > 0)
 		s.read_cancels += 1
 		s.read_submitting = true
 		assert(
-			net.async_read(tls.async_connection(&s.protocol), op, s.rx[:1], adapter.wall_budget(&s.loop)).kind ==
-			.None,
+			net.async_read(tls.async_connection(&s.protocol), op, s.rx[:1], adapter.wall_budget(&s.loop)) == nil,
 		)
 		s.read_submitting = false
 		return
 	}
 
-	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err == nil)
 	assert(op.result.count > 0 && op.result.count <= len(s.rx) - s.used)
 	s.reads += 1
 	s.used += op.result.count
@@ -132,8 +148,7 @@ read_done :: proc(op: ^net.Async_Operation) {
 		s.read_submitting = true
 		end := 2 if s.used == 1 else len(s.rx)
 		assert(
-			net.async_read(tls.async_connection(&s.protocol), op, s.rx[s.used:end], adapter.wall_budget(&s.loop)).kind ==
-			.None,
+			net.async_read(tls.async_connection(&s.protocol), op, s.rx[s.used:end], adapter.wall_budget(&s.loop)) == nil,
 		)
 		s.read_submitting = false
 	}
@@ -141,14 +156,14 @@ read_done :: proc(op: ^net.Async_Operation) {
 
 write_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Client)op.user_data
-	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err == nil)
 	assert(op.result.count == len(s.tx))
 	s.writes += 1
 }
 
 close_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Client)op.user_data
-	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err == nil)
 	s.closes += 1
 }
 
@@ -228,7 +243,7 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 	result := adapter.drive(&s.loop)
 
 	if s.mode != .Normal && s.mode != .Read_Cancel && s.handshake_finished && !s.closing {
-		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op).kind == .None)
+		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op) == nil)
 		s.closing = true
 		return .Yield
 	}
@@ -239,8 +254,8 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 		}
 		stream := tls.async_connection(&s.protocol)
 		deadline := adapter.wall_budget(&s.loop)
-		assert(net.async_read(stream, &s.read_op, s.rx[:1], deadline).kind == .None)
-		assert(net.async_write(stream, &s.write_op, s.tx[:], deadline).kind == .None)
+		assert(net.async_read(stream, &s.read_op, s.rx[:1], deadline) == nil)
+		assert(net.async_write(stream, &s.write_op, s.tx[:], deadline) == nil)
 		s.io_started = true
 		return .Yield
 	}
@@ -253,14 +268,14 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 	   s.protocol.rx.pending {
 		s.partial_rx = s.protocol.rx_used
 		s.read_cancel_issued = true
-		assert(net.async_cancel(tls.async_connection(&s.protocol), &s.read_op).kind == .None)
+		assert(net.async_cancel(tls.async_connection(&s.protocol), &s.read_op) == nil)
 		return .Yield
 	}
 
 	if s.used == len(s.rx) && s.writes == 1 && !s.closing {
 		assert(bytes.equal(s.tx[:], s.rx[:]))
-		assert(adapter.budget_error(&s.loop).kind == .None)
-		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op).kind == .None)
+		assert(adapter.budget_error(&s.loop) == nil)
+		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op) == nil)
 		s.closing = true
 		return .Yield
 	}
@@ -282,7 +297,7 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if !s.closing {
-		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op).kind == .None)
+		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op) == nil)
 		s.closing = true
 	}
 
@@ -391,8 +406,7 @@ report_clients :: proc(clients: []Client, mode: Mode) {
 		fmt.printf("\"handshake_ns\":%d,\"buffered_reads\":%d,", s.handshake_elapsed, 1 if positive else 0)
 		fmt.printf("\"read_cancels\":%d,\"partial_rx\":%d,", s.read_cancels, s.partial_rx)
 		fmt.printf("\"mode\":\"%v\",\"hs_error\":\"%v\",", mode, s.hs_error)
-		fmt.printf("\"tls_error\":\"%v\",\"auth_error\":\"%v\",", s.tls_error, s.auth_error)
-		fmt.printf("\"x509_error\":\"%v\",\"request_error\":\"%v\",", s.x509_error, s.request_error)
+		fmt.printf("\"tls_error\":\"%v\",\"request_error\":\"%v\",", s.tls_error, s.request_error)
 		fmt.printf("\"index\":%d,\"owner\":%d,\"elapsed_ns\":%d,\"reads\":%d,", i, s.owner, s.elapsed, s.reads)
 		fmt.printf(
 			"\"handshakes\":%d,\"writes\":%d,\"closes\":%d,\"callbacks\":%d,",

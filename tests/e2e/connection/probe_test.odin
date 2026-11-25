@@ -38,7 +38,7 @@ transport_probe_observe :: proc(p: ^Transport_Probe, want: async.Stream_Probe, k
 transport_probe_callback :: proc(op: ^net.Async_Operation) {
 	p := cast(^Transport_Probe)op.user_data
 	assert(async.is_current_task(&p.task))
-	assert(op.result.err.kind == .None)
+	assert(op.result.err == nil)
 
 	switch op.kind {
 	case .Read:
@@ -96,7 +96,7 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 			user_data = p,
 		}
 
-		assert(net.async_read(adapter.stream(&p.transport), &p.read_op, p.rx[:p.length]).kind == .None)
+		assert(net.async_read(adapter.stream(&p.transport), &p.read_op, p.rx[:p.length]) == nil)
 		assert(p.read_calls == 0)
 		p.read_submissions += 1
 		p.phase = 2
@@ -105,14 +105,14 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 	result := adapter.drive(&p.loop)
 
 	if p.phase == 2 && p.offset < p.length && p.read_calls == p.read_submissions {
-		assert(net.async_read(adapter.stream(&p.transport), &p.read_op, p.rx[p.offset:p.length]).kind == .None)
+		assert(net.async_read(adapter.stream(&p.transport), &p.read_op, p.rx[p.offset:p.length]) == nil)
 		p.read_submissions += 1
 		return .Yield
 	}
 
 	if p.phase == 2 && p.offset == p.length {
 		transport_probe_observe(p, .Empty)
-		assert(net.async_close(adapter.stream(&p.transport), &p.close_op).kind == .None)
+		assert(net.async_close(adapter.stream(&p.transport), &p.close_op) == nil)
 		transport_probe_observe(p, .Invalid, .Closed)
 		p.phase = 3
 		return .Yield

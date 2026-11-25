@@ -158,7 +158,7 @@ fault_probe_reenter :: proc(p: rawptr) {
 
 fault_probe_read :: proc(op: ^net.Async_Operation) {
 	s := cast(^Fault_Probe)op.user_data
-	assert(op.result.err.kind == .None && op.result.count == len(s.rx))
+	assert(op.result.err == nil && op.result.count == len(s.rx))
 	s.reads += 1
 }
 
@@ -170,7 +170,7 @@ fault_probe_start :: proc(s: ^Fault_Probe) {
 		user_data = s,
 	}
 
-	assert(net.async_read(stream(&s.backend), &s.read_op, s.rx[:]).kind == .None)
+	assert(net.async_read(stream(&s.backend), &s.read_op, s.rx[:]) == nil)
 	loop := executor(&s.loop)
 
 	switch s.mode {
@@ -215,7 +215,7 @@ fault_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 		// The failed bridge is terminal and refuses further protocol work.
 		assert(s.result == .Done && quiescent(&s.loop))
 		assert(stream(&s.backend) == {} && executor(&s.loop) == {})
-		assert(budget_error(&s.loop).kind == .Invalid_Connection)
+		assert(budget_error(&s.loop) == net.Connection_Error.Invalid_Connection)
 		assert(set_request_budget(&s.loop, {}).kind == .Closed)
 		assert(drive(&s.loop) == .Done)
 		_, closed := async.read(s.socket, s.rx[:])
