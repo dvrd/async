@@ -3,6 +3,7 @@
 // tick is one millisecond so RFC 9002 constants apply directly. Storage is the
 // caller's fixed packet and stream tables (at most 64 packets in each number
 // space and 32 streams). Datagram bytes are not retained.
+
 package harness
 
 import "core:bytes"
@@ -475,4 +476,124 @@ darwin_vs_linux_gate :: proc() -> (peer_compared, harness_ok: bool) {
 	peer_compared = false
 	harness_ok = self_check()
 	return
+}
+
+// A validated change of network starts a new congestion epoch. Retained packets
+// and packet numbers survive, but old-path ACK/loss cannot tune the new path.
+migrate_path :: proc(m: ^Model, now: i64) {
+	if m == nil || !m.initialized {
+		return
+	}
+	m.path_epoch += 1
+	m.bytes_in_flight = 0
+	m.congestion_window = initial_window(m.max_datagram_size)
+	m.ssthresh = -1
+	m.latest_rtt = 0
+	m.smoothed_rtt = K_INITIAL_RTT_MS
+	m.rttvar = K_INITIAL_RTT_MS / 2
+	m.min_rtt = 0
+	m.has_first_rtt = false
+	m.first_rtt_sample = now
+	m.in_recovery = false
+	m.recovery_start = 0
+	m.pto_count = 0
+}
+
+// Apply only validated ECN feedback attributed to this congestion epoch.
+ecn_congestion :: proc(m: ^Model, now, sent_at: i64) {
+	if m != nil && m.initialized {
+		on_congestion_event(m, now, sent_at)
+	}
+}
+
+@(private)
+floor_log2 :: proc(v: u64) -> int {
+	n := 0
+	x := v
+	for x > 1 {
+		x >>= 1
+		n += 1
+	}
+	return n
+}
+
+// RFC 9000 Appendix A.2. Truncation keeps the least significant nbytes.
+pn_wire_length :: proc(full_pn: u64, has_largest_acked: bool, largest_acked: u64) -> (nbytes: int, truncated: u64, err: Error) {
+	if full_pn >= u64(1) << 62 {
+		return 0, 0, .Invalid_Input
+	}
+	unacked: u64
+	if !has_largest_acked {
+		unacked = full_pn + 1
+	} else if full_pn <= largest_acked || largest_acked >= u64(1) << 62 {
+		return 0, 0, .Invalid_Input
+	} else {
+		unacked = full_pn - largest_acked
+	}
+	min_bits := floor_log2(unacked) + 1
+	nbytes = (min_bits + 7) / 8
+	if nbytes < 1 {
+		nbytes = 1
+	}
+	if nbytes > 4 {
+		return 0, 0, .Invalid_Input
+	}
+	truncated = full_pn & ((u64(1) << uint(nbytes * 8)) - 1)
+	return nbytes, truncated, .None
+}
+
+// RFC 9000 Appendix A.3. has_largest false means no packet has been processed
+// (expected number 0). Time 0 and "no sample" are not overloaded onto one sentinel.
+pn_decode :: proc(has_largest: bool, largest, truncated: u64, pn_nbits: int) -> (u64, bool) {
+	if pn_nbits != 8 && pn_nbits != 16 && pn_nbits != 24 && pn_nbits != 32 {
+		return 0, false
+	}
+	pn_win := u64(1) << uint(pn_nbits)
+	if truncated >= pn_win {
+		return 0, false
+	}
+	expected: u64
+	if has_largest {
+		if largest >= (u64(1) << 62) - 1 {
+			return 0, false
+		}
+		expected = largest + 1
+	}
+	pn_hwin := pn_win / 2
+	pn_mask := pn_win - 1
+	candidate := (expected & ~pn_mask) | truncated
+	limit := (u64(1) << 62) - pn_win
+	if expected >= pn_hwin && candidate <= expected - pn_hwin && candidate < limit {
+		candidate += pn_win
+	} else if expected <= max(u64) - pn_hwin && candidate > expected + pn_hwin && candidate >= pn_win {
+		candidate -= pn_win
+	}
+	if candidate >= u64(1) << 62 {
+		return 0, false
+	}
+	return candidate, true
+}
+
+// Rejection abandons only pre-confirmation Application packets, preserving the
+// shared packet-number sequence and caller-owned stream offset accounting.
+reject_early_packets :: proc(model: ^Model) -> Error {
+	if model == nil || !model.initialized {
+		return .Invalid_State
+	}
+	for i in 0 ..< len(model.packets[int(Space.Application)]) {
+		if model.packets[int(Space.Application)][i].active {
+			retire_packet(model, int(Space.Application), i)
+		}
+	}
+	model.spaces[int(Space.Application)].has_loss_at = false
+	model.spaces[int(Space.Application)].ack_eliciting_flight = 0
+	model.pto_count = 0
+	return .None
+}
+
+// Use the same variance/ACK-delay/backoff policy as recovery, with saturating
+// arithmetic, when retaining server early keys for reordered packets.
+early_key_discard_at :: proc(model: ^Model, now: i64) -> i64 {
+	duration := pto_duration(model, .Application)
+	return saturating_add(now, saturating_add(duration, saturating_add(duration, duration)))
 }

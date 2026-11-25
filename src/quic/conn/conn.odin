@@ -17,18 +17,19 @@
 //
 // Do not copy a Connection after init. The harness borrows its packet tables.
 // Caller-owned datagram buffers are borrowed only for the call that uses them.
+
 package conn
 
 import "core:bytes"
-import "core:net"
-import "shared:async/quic/idle"
 import "core:crypto"
-import "shared:async/tls"
 import "core:crypto/x509"
-import "shared:async/quic"
-import "shared:async/quic/harness"
-import ecn "shared:async/quic/ecn"
+import "core:net"
 import "core:time"
+import "shared:async/quic"
+import ecn "shared:async/quic/ecn"
+import "shared:async/quic/harness"
+import "shared:async/quic/idle"
+import "shared:async/tls"
 
 STREAMS :: 32
 
@@ -2059,4 +2060,800 @@ send_header_len :: proc(c: ^Connection, space: harness.Space, pn_len, plain_len:
 		return 0
 	}
 	return n
+}
+
+// Records free for streams that are open at the same time. A stream gives its
+// record back once it is closed in both directions and acknowledged.
+remaining_stream_records :: proc(c: ^Connection) -> int {
+	if c == nil || !c.initialized {
+		return 0
+	}
+	buffers, model := 0, 0
+	for b in c.bufs {
+		if !b.used {
+			buffers += 1
+		}
+	}
+	for s in c.model.streams {
+		if !s.active {
+			model += 1
+		}
+	}
+	return min(buffers, model)
+}
+
+// Admission is read-only. A closed ID reports Protocol; an ID that would skip
+// the next stream of its kind reports Stream_Order.
+stream_admission :: proc(c: ^Connection, id: u64) -> Error {
+	if e := usable(c); e != .None {
+		return e
+	}
+	if id >= u64(1) << 62 {
+		return .Invalid
+	}
+	if !our_stream(c, id) {
+		if find_buf(c, id) != nil {
+			return .None
+		}
+		return .Invalid
+	}
+	if id >> 2 < c.opened[id & 3] {
+		if find_buf(c, id) != nil {
+			return .None
+		}
+		return .Protocol
+	}
+	if id >> 2 > c.opened[id & 3] {
+		return .Stream_Order
+	}
+	_, limit := send_limits(c, id)
+	if id / 4 >= limit {
+		return .Flow_Control
+	}
+	if find_buf(c, id) == nil && remaining_stream_records(c) <= 0 {
+		return .Capacity
+	}
+	return .None
+}
+
+close_with_application_error :: proc(c: ^Connection, code: u64) -> Error {
+	if e := usable(c); e != .None {
+		return e
+	}
+	if code >= u64(1) << 62 || !c.hs.have_one_rtt || !c.hs.one_rtt_write.initialized {
+		return .Invalid
+	}
+	c.close_application = true
+	c.close_error = code
+	c.want_close = true
+	return .None
+}
+
+// Read-only terminal deadline query for event loops that poll at/after expiry.
+drain_complete :: proc(c: ^Connection, now: i64) -> bool {
+	return c != nil &&
+		c.initialized &&
+		(c.phase == .Closed || c.phase == .Failed || c.phase == .Draining && now >= c.draining_until)
+}
+
+stop_sending_with_error :: proc(c: ^Connection, id, code: u64) -> Error {
+	if e := usable(c); e != .None {
+		return e
+	}
+	if code >= u64(1) << 62 {
+		return .Invalid
+	}
+	// A closed stream has nothing left to stop.
+	if stream_closed(c, id) {
+		return .None
+	}
+	b := find_buf(c, id)
+	if b == nil {
+		return .Protocol
+	}
+	if b.want_stop {
+		if b.stop_error == code {
+			return .None
+		}
+		return .Protocol
+	}
+	// The receive side may already have ended; then nothing else holds the record.
+	b.want_stop = true
+	b.stop_error = code
+	reap(c)
+	return .None
+}
+
+receive_reset_error :: proc(c: ^Connection, id: u64) -> (u64, bool) {
+	if c != nil {
+		if b := find_buf(c, id); b != nil && b.recv_reset {
+			return b.recv_reset_error, true
+		}
+	}
+	return 0, false
+}
+
+receive_stop_error :: proc(c: ^Connection, id: u64) -> (u64, bool) {
+	if c != nil {
+		if b := find_buf(c, id); b != nil && b.stop {
+			return b.received_stop_error, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, bool) {
+	if !journal_room(c) {
+		return 0, .None, false
+	}
+	for &b in c.bufs {
+		if !b.used || !b.want_stop || b.stop_acked || b.stop_sent && !b.stop_retry {
+			continue
+		}
+		frame: [64]u8
+		frame[0] = 0x05
+		at, ok := put_varint(frame[:], 1, b.id)
+		if ok {
+			at, ok = put_varint(frame[:], at, b.stop_error)
+		}
+		if !ok {
+			return 0, .Capacity, true
+		}
+		pn := c.model.spaces[2].next_send
+		n, e := seal_and_emit(
+			c,
+			now,
+			dst,
+			harness.Emit{space = .Application, ping = true, probe = c.force_probe},
+			frame[:at],
+			0,
+		)
+		if e != .None {
+			return n, e, true
+		}
+		c.force_probe = false
+		if !record_tx(c, {pn = pn, id = b.id, stop = true}) {
+			fail(c, "stop retention")
+			return 0, .Failed, true
+		}
+		b.stop_sent = true
+		b.stop_retry = false
+		return n, .None, true
+	}
+	return 0, .None, false
+}
+
+Timing_Stats :: struct {
+	negotiated_timeout_ms:                           u64,
+	effective_timeout_ms, remaining_ms, base_pto_ms: i64,
+	expired:                                         bool,
+}
+
+// Transfer the wire driver's clock without restarting activity at TLS adoption.
+configure_timing :: proc(c: ^Connection, state: idle.State, peer_max_ack_delay_ms: u64 = 25) -> Error {
+	if c == nil || !c.initialized || peer_max_ack_delay_ms >= 1 << 14 {
+		return .Invalid
+	}
+	c.idle = state
+	c.model.max_ack_delay = i64(peer_max_ack_delay_ms)
+	return .None
+}
+
+timing_stats :: proc(c: ^Connection, now: i64) -> Timing_Stats {
+	if c == nil {
+		return {}
+	}
+	pto := harness.base_pto(&c.model)
+	if c.idle_expired {
+		pto = c.idle_expiry_pto
+	}
+	result := Timing_Stats {
+		negotiated_timeout_ms = idle.negotiated(&c.idle),
+		effective_timeout_ms  = idle.period(&c.idle, pto),
+		base_pto_ms           = pto,
+		expired               = c.idle_expired,
+	}
+	if at, armed := idle.deadline(&c.idle, pto); armed {
+		result.remaining_ms = max(0, at - now)
+	}
+	return result
+}
+
+// Call only after successful datagram transmission; output preparation is not I/O.
+output_sent :: proc(c: ^Connection, now: i64, ack_eliciting: bool) {
+	if c != nil && !idle_tick(c, now) && !c.idle_expired {
+		idle.sent(&c.idle, now, ack_eliciting)
+	}
+}
+
+output_ack_eliciting :: proc(c: ^Connection) -> bool {return c != nil && c.output_eliciting}
+
+idle_tick :: proc(c: ^Connection, now: i64) -> bool {
+	if c == nil || !c.initialized {
+		return false
+	}
+	if c.idle_expired {
+		return true
+	}
+	if c.phase == .Closed || c.phase == .Draining || c.phase == .Failed || c.want_close {
+		return false
+	}
+	pto := harness.base_pto(&c.model)
+	if !idle.expired(&c.idle, pto, now) {
+		return false
+	}
+	clock := c.idle
+	destroy(c)
+	c.idle = clock
+	c.idle_expired = true
+	c.idle_expiry_pto = pto
+	c.initialized = true
+	c.phase = .Closed
+	c.reason = "idle timeout"
+	return true
+}
+
+@(private)
+application_pto_confirmed :: proc(c: ^Connection) -> bool {
+	return c != nil && !early(c) && (c.role == .Server || c.seen_done)
+}
+
+@(private)
+reset_now :: proc() -> i64 {return time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond)}
+
+@(private)
+migration_release_local :: proc(c: ^Connection, entry: ^CID_Entry) {
+	if c.migration.reset_secrets != nil && entry.reset_lease.held {
+		_ = quic.reset_cid_release(c.migration.reset_secrets, &entry.reset_lease, reset_now())
+	}
+}
+
+@(private)
+migration_release_secrets :: proc(c: ^Connection) {
+	for &entry in c.migration.local {migration_release_local(c, &entry)}
+}
+
+was_stateless_reset :: proc(c: ^Connection) -> bool {return c != nil && c.stateless_reset}
+
+@(private)
+reset_terminal :: proc(c: ^Connection) {
+	cancel(c)
+	harness.destroy(&c.model)
+	crypto.zero_explicit(&c.migration, size_of(c.migration))
+	crypto.zero_explicit(&c.crypto_mem, size_of(c.crypto_mem))
+	crypto.zero_explicit(&c.udp_hold, size_of(c.udp_hold))
+	crypto.zero_explicit(&c.tx, size_of(c.tx))
+	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
+	c.stateless_reset = true
+}
+
+@(private)
+discard_reset :: proc(c: ^Connection, packet: []u8) -> Error {
+	if observe_unrouted_reset(c, packet) {
+		return .Stateless_Reset
+	}
+	return .Discarded
+}
+
+// Unknown CID prefixes are normal in stateless resets. Authentication is tried
+// with copied read keys first: valid packets never trigger suffix matching and
+// an unknown-CID key update must not change the live read generation.
+observe_unrouted_reset :: proc(c: ^Connection, packet: []u8) -> bool {
+	if c == nil ||
+	   !c.initialized ||
+	   c.phase != .Established ||
+	   !c.hs.have_one_rtt ||
+	   len(packet) < 21 ||
+	   len(packet) > MAX_DATAGRAM ||
+	   packet[0] & 0xc0 != 0x40 {
+		return false
+	}
+	tokens: [CID_SLOTS][16]u8
+	n := peer_reset_tokens(c, tokens[:])
+	if n == 0 {
+		return false
+	}
+	if reset_packet_authenticated(c, packet) {
+		return false
+	}
+	matched := 0
+	for i in 0 ..< n {matched |= crypto.compare_constant_time(packet[len(packet) - 16:], tokens[i][:])}
+	crypto.zero_explicit(&tokens, size_of(tokens))
+	if matched != 0 {
+		reset_terminal(c)
+		return true
+	}
+	return false
+}
+
+@(private)
+reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
+	keys := c.hs.one_rtt_read
+	defer quic.packet_keys_clear(&keys)
+	buf: [MAX_DATAGRAM]u8
+	copy(buf[:], packet)
+	raw := buf[:len(packet)]
+	if quic.header_protection_remove(raw, &keys, .One_RTT, c.local_cid_len) != .None {
+		return false
+	}
+	view, consumed, e := quic.packet_decode_v1(raw, c.local_cid_len)
+	if e != .None || consumed != len(raw) || view.kind != .One_RTT {
+		return false
+	}
+	fields, fe := quic.unprotected_fields_decode(view, raw)
+	if fe != .None {
+		return false
+	}
+	pn, pe := quic.handshake_reconstruct_pn(
+		&c.hs,
+		.One_RTT,
+		u64(fields.packet_number),
+		fields.packet_number_length * 8,
+	); if pe != .None {
+		return false
+	}
+	end := fields_header_end(raw, c.local_cid_len)
+	if end <= 0 || end >= len(raw) {
+		return false
+	}
+	plain: [MAX_DATAGRAM]u8
+	defer crypto.zero_explicit(&plain, size_of(plain))
+	_, oe := quic.payload_open(plain[:], raw[:end], raw[end:], &keys, pn)
+	return oe == .None || oe == .Invalid_Header && fields.reserved_bits != 0
+}
+
+// Shadow datagrams exist only so harness.receive/emit can account for a real
+// UDP length. They are not sent and they are not a second recovery model.
+structured_size :: proc(req: harness.Emit) -> int {
+	n := 6
+	if req.attach_ack {
+		n += 33
+	}
+	if req.stream {
+		n += 19 + req.stream_len
+	}
+	if req.reset {
+		n += 16
+	}
+	if req.max_data {
+		n += 8
+	}
+	if req.stop_sending {
+		n += 8
+	}
+	return n
+}
+
+long_header_len :: proc(c: ^Connection, space: harness.Space, pn_len, body: int) -> (int, bool) {
+	token := 0
+	if space == .Initial {
+		token = 1
+	}
+	length := u64(pn_len + body)
+	lw, err := quic.varint_size(length)
+	if err != .None {
+		return 0, false
+	}
+	return 7 + c.model.peer_cid_len + c.model.local_cid_len + token + lw + pn_len, true
+}
+
+// Size harness.emit would accept for req.bytes == 0, including the Initial floor.
+harness_natural :: proc(c: ^Connection, req: harness.Emit) -> (int, int, u64, bool) {
+	sp := c.model.spaces[int(req.space)]
+	pn_len, trunc, err := harness.pn_wire_length(sp.next_send, sp.has_largest_acked, sp.largest_acked)
+	if err != .None {
+		return 0, 0, 0, false
+	}
+	structured := structured_size(req)
+	eliciting := req.ping || req.stream || req.reset || req.stop_sending || req.max_data || req.handshake_confirmed
+	min_size := 0
+	if req.space == .Initial && (c.model.role == .Client || eliciting) {
+		min_size = harness.K_MIN_INITIAL_DATAGRAM
+	}
+	if req.space == .Application && (c.model.handshake_confirmed||req.connection_close) {
+		header := 1 + c.model.peer_cid_len + pn_len
+		natural := header + structured
+		if natural < min_size {
+			natural = min_size
+		}
+		return natural, pn_len, trunc, natural <= c.model.max_datagram_size && natural >= header + structured
+	}
+	// A 2-byte length varint can push the Initial floor from 1200 to 1201.
+	// Clamp to max_datagram and solve again. harness.emit accepts 1200.
+	body := structured
+	for _ in 0 ..< 4 {
+		header, ok := long_header_len(c, req.space, pn_len, body)
+		if !ok {
+			return 0, 0, 0, false
+		}
+		natural := header + body
+		want := natural
+		if want < min_size {
+			want = min_size
+		}
+		if want > c.model.max_datagram_size {
+			want = c.model.max_datagram_size
+		}
+		if want < min_size || want < header + structured || want > c.model.max_datagram_size {
+			return 0, 0, 0, false
+		}
+		if natural == want {
+			return want, pn_len, trunc, true
+		}
+		body = want - header
+	}
+	return 0, 0, 0, false
+}
+
+put_u16 :: proc(dst: []u8, v: u16) {
+	dst[0] = u8(v >> 8)
+	dst[1] = u8(v)
+}
+
+put_u32 :: proc(dst: []u8, v: u32) {
+	for i in 0 ..< 4 {
+		dst[i] = u8((v >> uint((3 - i) * 8)) & 255)
+	}
+}
+
+put_u64 :: proc(dst: []u8, v: u64) {
+	for i in 0 ..< 8 {
+		dst[i] = u8((v >> uint((7 - i) * 8)) & 255)
+	}
+}
+
+write_body :: proc(dst: []u8, req: harness.Emit, stream_off: u64) -> (int, bool) {
+	need := structured_size(req)
+	if len(dst) < need {
+		return 0, false
+	}
+	for i in 0 ..< need {
+		dst[i] = 0
+	}
+	put_u32(dst, harness.HARNESS_MAGIC)
+	dst[4] = harness.HARNESS_VERSION
+	flags: u8
+	at := 6
+	if req.attach_ack {
+		flags |= harness.FLAG_ACK
+		put_u64(dst[at:], req.ack_largest)
+		put_u64(dst[at + 8:], req.ack_smallest)
+		put_u64(dst[at + 16:], u64(req.ack_delay))
+		dst[at + 24] = 0
+		put_u64(dst[at + 25:], 0)
+		at += 33
+	}
+	if req.ping {
+		flags |= harness.FLAG_PING
+	}
+	if req.stream {
+		flags |= harness.FLAG_STREAM
+		put_u64(dst[at:], req.stream_id)
+		put_u64(dst[at + 8:], stream_off)
+		put_u16(dst[at + 16:], u16(req.stream_len))
+		dst[at + 18] = 1 if req.fin else 0
+		at += 19 + req.stream_len
+	}
+	if req.reset {
+		flags |= harness.FLAG_RESET
+		put_u64(dst[at:], req.stream_id)
+		put_u64(dst[at + 8:], req.reset_final)
+		at += 16
+	}
+	if req.max_data {
+		flags |= harness.FLAG_MAX_DATA
+		put_u64(dst[at:], req.max_data_value)
+		at += 8
+	}
+	if req.stop_sending {
+		flags |= harness.FLAG_STOP
+		put_u64(dst[at:], req.stream_id)
+		at += 8
+	}
+	if req.connection_close {
+		flags |= harness.FLAG_CLOSE
+	}
+	if req.handshake_confirmed {
+		flags |= harness.FLAG_CONFIRM
+	}
+	dst[5] = flags
+	return need, true
+}
+
+// already_received mirrors the harness receive window without mutating it.
+already_received :: proc(sp: harness.Space_State, pn: u64) -> bool {
+	if !sp.has_recv {
+		return false
+	}
+	if pn < sp.recv_base {
+		return sp.recv_base - pn >= u64(harness.K_RECV_WINDOW)
+	}
+	if pn >= sp.recv_base + u64(harness.K_RECV_WINDOW) {
+		return false
+	}
+	bit := uint(pn - sp.recv_base)
+	return sp.recv_bits & (u64(1) << bit) != 0
+}
+
+// Unprotected datagram of exactly len(dst) bytes. Destination CID is local.
+shadow_packet :: proc(
+	c: ^Connection,
+	dst: []u8,
+	space: harness.Space,
+	pn_len: int,
+	truncated: u64,
+	req: harness.Emit,
+	stream_off: u64,
+) -> bool {
+	if len(dst) == 0 || pn_len < 1 || pn_len > 4 {
+		return false
+	}
+	header := 0
+	if space == .Application {
+		n, _, err := quic.short_header_encode_v1(dst, {
+			destination_id = c.local_cid[:c.local_cid_len],
+			packet_number = u32(truncated),
+			packet_number_length = pn_len,
+		})
+		if err != .None || n >= len(dst) {
+			return false
+		}
+		header = n
+	} else {
+		kind := quic.Packet_Kind.Initial
+		if space == .Handshake {
+			kind = .Handshake
+		}
+		solved := 0
+		for _ in 0 ..< 4 {
+			if solved >= len(dst) {
+				return false
+			}
+			next, ok := long_header_len(c, space, pn_len, len(dst) - solved)
+			if !ok {
+				return false
+			}
+			if next == solved && solved != 0 {
+				break
+			}
+			solved = next
+		}
+		if solved <= 0 || solved >= len(dst) {
+			return false
+		}
+		n, _, err := quic.long_header_encode_v1(dst, {
+			kind = kind,
+			destination_id = c.local_cid[:c.local_cid_len],
+			source_id = c.peer_cid[:c.peer_cid_len],
+			packet_number = u32(truncated),
+			packet_number_length = pn_len,
+			ciphertext_length = u64(len(dst) - solved),
+		})
+		if err != .None || n != solved {
+			return false
+		}
+		header = n
+	}
+	written, ok := write_body(dst[header:], req, stream_off)
+	if !ok {
+		return false
+	}
+	for i in header + written ..< len(dst) {
+		dst[i] = 0
+	}
+	return true
+}
+
+POST_HANDSHAKE_CAP :: 4096
+
+@(private)
+Post_Handshake_Packet :: struct {
+	active:     bool,
+	pn, offset: u64,
+	n:          int,
+}
+
+@(private)
+Post_Handshake_State :: struct {
+	send, receive:           [POST_HANDSHAKE_CAP]u8,
+	acked, present:          [POST_HANDSHAKE_CAP]bool,
+	send_base, receive_base: u64,
+	send_n, send_off:        int,
+	packets:                 [PACKETS]Post_Handshake_Packet,
+}
+
+// Copies Application-level TLS handshake bytes. Capacity failure is atomic;
+// accepted bytes remain owned until their containing packets are acknowledged.
+queue_post_handshake :: proc(c: ^Connection, bytes: []u8) -> Error {
+	if c == nil || !c.initialized {
+		return .Invalid
+	}
+	if c.cancelled || c.phase == .Closed || c.phase == .Failed {
+		return .Closed
+	}
+	state := &c.post_handshake
+	if len(bytes) > POST_HANDSHAKE_CAP - state.send_n ||
+	   u64(len(bytes)) > max(u64) - state.send_base - u64(state.send_n) {
+		return .Capacity
+	}
+	copy(state.send[state.send_n:], bytes)
+	state.send_n += len(bytes)
+	return .None
+}
+
+// Borrow until the next connection mutation. Consumption, never this query,
+// advances the Application CRYPTO stream; retransmitted bytes are not redelivered.
+peek_post_handshake :: proc(c: ^Connection) -> []u8 {
+	if c == nil || !c.initialized || c.cancelled {
+		return nil
+	}
+	n := 0
+	for n < POST_HANDSHAKE_CAP && c.post_handshake.present[n] {n += 1}; return c.post_handshake.receive[:n]
+}
+
+consume_post_handshake :: proc(c: ^Connection, n: int) -> Error {
+	if n < 0 || n > len(peek_post_handshake(c)) {
+		return .Invalid
+	}
+	if n == 0 {
+		return .None
+	}
+	state := &c.post_handshake
+	copy(state.receive[:], state.receive[n:])
+	copy(state.present[:], state.present[n:])
+	for i in POST_HANDSHAKE_CAP - n ..< POST_HANDSHAKE_CAP {state.receive[i] = 0; state.present[i] = false}
+	state.receive_base += u64(n)
+	return .None
+}
+
+@(private)
+post_handshake_clear :: proc(c: ^Connection) {crypto.zero_explicit(&c.post_handshake, size_of(c.post_handshake))}
+
+@(private)
+post_handshake_rewind :: proc(c: ^Connection) {c.post_handshake.send_off = 0}
+
+@(private)
+post_handshake_received :: proc(c: ^Connection, p: Parsed) -> Error {
+	state := &c.post_handshake
+	offset := p.crypto_off
+	data := p.crypto_data
+	if u64(len(data)) > max(u64) - offset {
+		return .Protocol
+	}
+	if offset < state.receive_base {
+		skip := min(u64(len(data)), state.receive_base - offset)
+		data = data[int(skip):]
+		offset += skip
+	}
+	if len(data) == 0 {
+		return .None
+	}
+	if offset - state.receive_base > POST_HANDSHAKE_CAP ||
+	   u64(len(data)) > POST_HANDSHAKE_CAP - (offset - state.receive_base) {
+		return .Capacity
+	}
+	start := int(offset - state.receive_base)
+	// Validate every overlap before changing any bytes.
+	for b, i in data {
+		at := start + i
+		if state.present[at] && state.receive[at] != b {
+			return .Protocol
+		}
+	}
+	for b, i in data {at := start + i; state.receive[at] = b; state.present[at] = true}
+	return .None
+}
+
+@(private)
+post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
+	if !p.ack {
+		return
+	}
+	state := &c.post_handshake
+	for &sent in state.packets {
+		if !sent.active {
+			continue
+		}
+		matched := false
+		for ri in 0 ..< p.ack_n {
+			interval := p.ack_ranges[ri]
+			if sent.pn >= interval[0] && sent.pn <= interval[1] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for i in 0 ..< sent.n {
+			off := sent.offset + u64(i)
+			if off >= state.send_base && off < state.send_base + u64(state.send_n) {
+				state.acked[int(off - state.send_base)] = true
+			}
+		}
+		sent = {}
+	}
+	prefix := 0
+	for prefix < state.send_n && state.acked[prefix] {prefix += 1}
+	if prefix > 0 {
+		copy(state.send[:], state.send[prefix:])
+		copy(state.acked[:], state.acked[prefix:])
+		for i in state.send_n - prefix ..< state.send_n {state.send[i] = 0; state.acked[i] = false}
+		state.send_n -= prefix
+		state.send_off = max(0, state.send_off - prefix)
+		state.send_base += u64(prefix)
+	}
+}
+
+@(private)
+post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, bool) {
+	state := &c.post_handshake
+	for state.send_off < state.send_n && state.acked[state.send_off] {state.send_off += 1}
+	if state.send_off == state.send_n {
+		return 0, .None, false
+	}
+	// Retire lost journal entries; their bytes remain queued for PTO replay.
+	for &sent in state.packets {
+		if sent.active {
+			live := false
+			for packet in c.model.packets[int(harness.Space.Application)] {
+				if packet.active && packet.number == sent.pn {
+					live = true
+					break
+				}
+			}
+			if !live {
+				sent = {}
+			}
+		}
+	}
+	slot: ^Post_Handshake_Packet
+	for &sent in state.packets {
+		if !sent.active {
+			slot = &sent
+			break
+		}
+	}
+	if slot == nil {
+		return 0, .Capacity, true
+	}
+	n := min(state.send_n - state.send_off, c.max_datagram / 2)
+	for i in 1 ..< n {
+		if state.acked[state.send_off + i] {
+			n = i
+			break
+		}
+	}
+	request := harness.Emit {
+		space     = .Application,
+		ping      = true,
+		more_data = state.send_off + n < state.send_n,
+		probe     = c.force_probe,
+	}
+	attach_ack(c, &request, .Application)
+	frame: [MAX_DATAGRAM]u8
+	at, ok := encode_ack_if(c, frame[:], 0, request)
+	if !ok {
+		return 0, .Protocol, true
+	}
+	offset := state.send_base + u64(state.send_off)
+	at, ok = encode_crypto(frame[:], at, offset, state.send[state.send_off:state.send_off + n])
+	if !ok {
+		return 0, .Protocol, true
+	}
+	pn := c.model.spaces[int(harness.Space.Application)].next_send
+	written, e := seal_and_emit(c, now, dst, request, frame[:at], 0)
+	if e != .None {
+		return 0, e, true
+	}
+	slot^ = {
+		active = true,
+		pn     = pn,
+		offset = offset,
+		n      = n,
+	}
+	state.send_off += n
+	c.force_probe = false
+	return written, .None, true
 }

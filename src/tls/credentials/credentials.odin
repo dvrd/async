@@ -1,12 +1,14 @@
 // Immutable, bounded native RSA/P-256 server credential snapshots. No transport or file I/O.
+
 package credentials
 
 import "core:bytes"
 import "core:crypto"
-import "core:crypto/hash"
 import "core:crypto/ecdsa"
+import "core:crypto/hash"
 import "core:crypto/rsa"
 import "core:crypto/x509"
+import "core:encoding/asn1"
 import "core:encoding/pem"
 import "core:mem"
 import "core:slice"
@@ -421,4 +423,364 @@ certificate_algorithms :: proc(credential: ^Credential, index: int) -> (Certific
 	if index < 0 || index >= owner.count {return {}, .Invalid_Index}
 	cert := &owner.certs[index]
 	return {cert.signature_algorithm, cert.public_key_algorithm}, .None
+}
+
+@(private)
+EC_KEY_OID :: []u8{0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1}
+
+@(private)
+P256_OID :: []u8{0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7}
+
+@(private)
+RSA_KEY_OID :: []u8{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1}
+
+// Narrow allocation-free import; caller's unpublished owner is wiped on failure.
+// SEC1 requires named P-256 parameters; PKCS8 supplies them in AlgorithmIdentifier.
+// If an inner curve/public point is present it must agree, never override policy.
+@(private)
+parse_credential_key :: proc(owner: ^Owner, label: string, der: []u8) -> Error {
+	if label == "RSA PRIVATE KEY" {
+		if x509.parse_pkcs1_rsa(&owner.key, der).kind != .None {
+			return .Malformed_Key
+		}
+		return finish_rsa_key(owner)
+	}
+	if label == "EC PRIVATE KEY" {
+		return parse_ec_key(owner, der, false)
+	}
+	if label != "PRIVATE KEY" {
+		return .Unsupported_Key
+	}
+	outer := asn1.Cursor {
+		data = der,
+	}
+	info, e := asn1.read_sequence(&outer)
+	if e != .None || asn1.done(&outer) != .None {
+		return .Malformed_Key
+	}
+	version, ve := asn1.read_i64(&info)
+	if ve != .None || version != 0 {
+		return .Malformed_Key
+	}
+	algorithm, ae := asn1.read_sequence(&info)
+	if ae != .None {
+		return .Malformed_Key
+	}
+	oid, oe := asn1.read_oid(&algorithm)
+	if oe != .None {
+		return .Malformed_Key
+	}
+	if bytes.equal(oid, RSA_KEY_OID) {
+		if x509.parse_pkcs8_rsa(&owner.key, der).kind != .None {
+			return .Malformed_Key
+		}
+		return finish_rsa_key(owner)
+	}
+	if !bytes.equal(oid, EC_KEY_OID) {
+		return .Unsupported_Key
+	}
+	curve, ce := asn1.read_oid(&algorithm)
+	if ce != .None || asn1.done(&algorithm) != .None {
+		return .Malformed_Key
+	}
+	if !bytes.equal(curve, P256_OID) {
+		return .Unsupported_Key
+	}
+	encoded, ke := asn1.read_octet_string(&info)
+	if ke != .None || asn1.done(&info) != .None {
+		return .Malformed_Key
+	}
+	return parse_ec_key(owner, encoded, true)
+}
+
+@(private)
+finish_rsa_key :: proc(owner: ^Owner) -> Error {
+	modulus: [512]u8
+	n := rsa.private_key_n(&owner.key, modulus[:])
+	if n < 256 || n > 512 || n == 256 && modulus[0] < 0x80 {
+		return .Unsupported_Key
+	}
+	owner.scheme = .RSA_PSS_RSAE_SHA256
+	return .None
+}
+
+@(private)
+parse_ec_key :: proc(owner: ^Owner, der: []u8, outer_p256: bool) -> Error {
+	if len(der) > 512 {
+		return .Input_Limit
+	}
+	outer := asn1.Cursor {
+		data = der,
+	}
+	info, e := asn1.read_sequence(&outer)
+	if e != .None || asn1.done(&outer) != .None {
+		return .Malformed_Key
+	}
+	version, ve := asn1.read_i64(&info)
+	if ve != .None || version != 1 {
+		return .Malformed_Key
+	}
+	scalar, se := asn1.read_octet_string(&info)
+	if se != .None || len(scalar) != 32 {
+		return .Malformed_Key
+	}
+	parameters, present, pe := asn1.read_explicit(&info, 0)
+	if pe != .None {
+		return .Malformed_Key
+	}
+	if present {
+		oid, oe := asn1.read_oid(&parameters)
+		if oe != .None || asn1.done(&parameters) != .None {
+			return .Malformed_Key
+		}
+		if !bytes.equal(oid, P256_OID) {
+			return .Unsupported_Key
+		}
+	} else if !outer_p256 {
+		return .Unsupported_Key
+	}
+	public, has_public, pue := asn1.read_explicit(&info, 1)
+	if pue != .None || asn1.done(&info) != .None {
+		return .Malformed_Key
+	}
+	if !ecdsa.private_key_set_bytes(&owner.ec, .SECP256R1, scalar) {
+		return .Malformed_Key
+	}
+	if has_public {
+		point, be := asn1.read_bit_string_octets(&public)
+		if be != .None || asn1.done(&public) != .None {
+			return .Malformed_Key
+		}
+		expected: [65]u8
+		ecdsa.private_key_public_bytes(&owner.ec, expected[:])
+		// Exact match to the natively derived point also rejects invalid,
+		// infinity, compressed, noncanonical or mismatched public points.
+		if !bytes.equal(point, expected[:]) {
+			return .Key_Mismatch
+		}
+	}
+	owner.scheme = .ECDSA_SECP256R1_SHA256
+	return .None
+}
+
+// Construction-time values, not a signature/trust verdict. Only meaningful for
+// RSA_PSS certificates. X509 already checked the parameter DER/trailer field.
+Certificate_PSS_Parameters :: struct {
+	digest, mgf_digest: hash.Algorithm,
+	salt_length:        int,
+}
+
+certificate_pss_parameters :: proc(credential: ^Credential, index: int) -> (Certificate_PSS_Parameters, Error) {
+	if credential == nil {
+		return {}, .Invalid_Handle
+	}
+	owner := cast(^Owner)credential
+	if index < 0 || index >= owner.count {
+		return {}, .Invalid_Index
+	}
+	cert := &owner.certs[index]
+	if cert.signature_algorithm != .RSA_PSS {
+		return {}, .Unsupported_Signature_Scheme
+	}
+	return {cert.pss_hash, cert.pss_mgf_hash, cert.pss_salt_len}, .None
+}
+
+// Wire identifiers, deliberately independent of the parent TLS package.
+Signature_Scheme :: enum u16 {
+	None                   = 0,
+	ECDSA_SECP256R1_SHA256 = 0x0403,
+	RSA_PSS_RSAE_SHA256    = 0x0804,
+}
+
+signature_scheme :: proc(credential: ^Credential) -> Signature_Scheme {
+	if credential == nil {
+		return .None
+	}
+	return (cast(^Owner)credential).scheme
+}
+
+// Hashes message exactly once with SHA256. Scheme must match the admitted key.
+// Output is canonical DER for ECDSA, fixed-width PSS for RSA; failure preserves
+// out. Immutable concurrent signing uses distinct per-call stack/output storage.
+// Hedged native ECDSA requires OS entropy; no deterministic fallback is exposed.
+@(require_results)
+sign_sha256 :: proc(credential: ^Credential, scheme: Signature_Scheme, message, out: []u8) -> (int, Error) {
+	if credential == nil {
+		return 0, .Invalid_Handle
+	}
+	owner := cast(^Owner)credential
+	if scheme == .None || scheme != owner.scheme {
+		return 0, .Unsupported_Signature_Scheme
+	}
+	if !crypto.HAS_RAND_BYTES {
+		return 0, .Entropy_Unavailable
+	}
+	if scheme == .RSA_PSS_RSAE_SHA256 {
+		digest: [32]u8
+		defer crypto.zero_explicit(&digest, size_of(digest))
+		hash.hash_bytes_to_buffer(.SHA256, message, digest[:])
+		return sign_digest_pss_sha256(credential, digest, out)
+	}
+	// Require the maximum encoded size before invoking entropy/signing.
+	if len(out) < 72 {
+		return 0, .Output_Too_Small
+	}
+	if overlaps(raw_data(out), len(out), owner, size_of(Owner)) {
+		return 0, .Output_Aliases_Owner
+	}
+	for a in owner.allocations {
+		if a.pointer != nil && overlaps(raw_data(out), len(out), a.pointer, a.size) {
+			return 0, .Output_Aliases_Owner
+		}
+	}
+	raw: [64]u8
+	encoded: [72]u8
+	defer crypto.zero_explicit(&raw, size_of(raw))
+	defer crypto.zero_explicit(&encoded, size_of(encoded))
+	if !ecdsa.sign_raw(&owner.ec, .SHA256, message, raw[:], deterministic = false) {
+		return 0, .Signing_Failed
+	}
+	encoded[0] = 0x30
+	n := 2
+	for i in 0 ..< 2 {
+		integer := raw[i * 32:(i + 1) * 32]
+		for len(integer) > 1 && integer[0] == 0 {integer = integer[1:]}
+		pad := 1 if integer[0] & 0x80 != 0 else 0
+		encoded[n], encoded[n + 1] = 2, u8(len(integer) + pad)
+		n += 2
+		if pad != 0 {
+			encoded[n] = 0
+			n += 1
+		}
+		copy(encoded[n:], integer)
+		n += len(integer)
+	}
+	encoded[1] = u8(n - 2)
+	copy(out, encoded[:n])
+	return n, .None
+}
+
+// Free the whole granted range, including abnormal allocator returns.
+@(private)
+wipe_grant :: proc(allocator: mem.Allocator, grant: []u8, alignment: int) {
+	if raw_data(grant) == nil {
+		return
+	}
+	crypto.zero_explicit(raw_data(grant), len(grant))
+	_, _ = allocator.procedure(allocator.data, .Free, 0, alignment, raw_data(grant), len(grant))
+}
+
+@(private)
+release :: proc(owner: ^Owner, a: ^Allocation) {
+	wipe_grant(owner.backing, (cast([^]u8)a.pointer)[:a.size], a.alignment)
+	owner.used -= a.size
+	a^ = {}
+}
+
+// Fixed metadata lives inside the prepaid owner. Resize charges the overlap
+// before wiping/freeing the old grant; parser temporaries share the same budget.
+@(private)
+budget_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	owner := cast(^Owner)data
+	switch mode {
+	case .Query_Features:
+		(cast(^mem.Allocator_Mode_Set)old)^ = {
+			.Alloc,
+			.Alloc_Non_Zeroed,
+			.Resize,
+			.Resize_Non_Zeroed,
+			.Free,
+			.Query_Features,
+			.Query_Info,
+		}
+		return nil, .None
+	case .Query_Info:
+		info := cast(^mem.Allocator_Query_Info)old
+		for a in owner.allocations {
+			if a.pointer == info.pointer && a.pointer != nil {
+				info.size = a.size
+				info.alignment = a.alignment
+				return nil, .None
+			}
+		}
+		return nil, .Invalid_Pointer
+	case .Free_All:
+		return nil, .Mode_Not_Implemented
+	case .Free:
+		if old == nil {
+			return nil, .None
+		}
+		for &a in owner.allocations {
+			if a.pointer == old {
+				release(owner, &a)
+				return nil, .None
+			}
+		}
+		return nil, .Invalid_Pointer
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size < 0 || alignment <= 0 {
+			return nil, .Invalid_Argument
+		}
+		prior: ^Allocation
+		if mode == .Resize || mode == .Resize_Non_Zeroed {
+			if old != nil {
+				for &a in owner.allocations {
+					if a.pointer == old {
+						prior = &a
+						break
+					}
+				}
+				if prior == nil {
+					return nil, .Invalid_Pointer
+				}
+			}
+		}
+		if size == 0 {
+			if prior != nil {
+				release(owner, prior)
+			}
+			return nil, .None
+		}
+		if size > owner.limits.max_storage_bytes - owner.used {
+			owner.limit_hit = true
+			return nil, .Out_Of_Memory
+		}
+		slot: ^Allocation
+		for &a in owner.allocations {
+			if a.pointer == nil {
+				slot = &a
+				break
+			}
+		}
+		if slot == nil {
+			owner.limit_hit = true
+			return nil, .Out_Of_Memory
+		}
+		allocated, error := owner.backing.procedure(owner.backing.data, .Alloc, size, alignment, nil, 0, loc)
+		if error != nil || len(allocated) != size || raw_data(allocated) == nil {
+			wipe_grant(owner.backing, allocated, alignment)
+			owner.allocation_failed = true
+			return nil, .Out_Of_Memory
+		}
+		for &b in allocated {b = 0}
+		slot^ = {raw_data(allocated), size, alignment}
+		owner.used += size
+		owner.peak = max(owner.peak, owner.used)
+		if prior != nil {
+			copy(allocated, (cast([^]u8)prior.pointer)[:min(prior.size, size)])
+			release(owner, prior)
+		}
+		return allocated, .None
+	}
+	return nil, .Mode_Not_Implemented
 }

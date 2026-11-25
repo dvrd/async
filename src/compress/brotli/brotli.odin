@@ -1,4 +1,58 @@
+/*
+`Brotli` (RFC 7932) compression and decompression of data held in memory.
+
+Example:
+	package main
+
+	import "core:bytes"
+	import "shared:async/compress/brotli"
+	import "core:fmt"
+
+	main :: proc() {
+		INPUT := "Brotli packs repeated text such as Brotli packs repeated text well."
+
+		packed: [dynamic]u8
+		defer delete(packed)
+
+		compress_err := brotli.compress(&packed, transmute([]u8)INPUT, .Default)
+
+		if compress_err != nil {
+			fmt.printf("\nCompress error: %v\n", compress_err)
+			return
+		}
+
+		unpacked: [dynamic]u8
+		defer delete(unpacked)
+
+		decompress_err := brotli.decompress(&unpacked, packed[:], expected_output_size = len(INPUT))
+
+		if decompress_err != nil {
+			fmt.printf("\nDecompress error: %v\n", decompress_err)
+			return
+		}
+
+		fmt.printf("Input: %v bytes, packed: %v bytes, unpacked: %v bytes\n", len(INPUT), len(packed), len(unpacked))
+		assert(bytes.equal(unpacked[:], transmute([]u8)INPUT))
+	}
+*/
+
 package compress_brotli
+
+import "base:runtime"
+import "core:compress"
+import "core:io"
+import "core:math/bits"
+
+/*
+	Copyright 2021 Jeroen van Rijn <nom@duclavier.com>.
+	Made available under Odin's license.
+
+	List of contributors:
+		Jeroen van Rijn: Initial implementation.
+
+	Brotli decoder and encoder. `brotli.decompress` decodes, `brotli.compress`
+	encodes, and `brotli.Level` selects the speed/ratio trade-off of the encoder.
+*/
 
 /*
 	This package implements the Brotli compressed data format,
@@ -8,10 +62,6 @@ package compress_brotli
 	output and reports `Error`.
 */
 
-import "base:runtime"
-import "core:io"
-import "core:compress"
-import "core:math/bits"
 
 // What this package returns: the general errors every codec of `core:compress`
 // shares, the ways a Brotli stream can be wrong, and failures of its reader or
@@ -1160,4 +1210,579 @@ uppercase :: proc(text: []u8) -> int {
 	}
 
 	return 3
+}
+
+// RFC 7932 section 7.1 literal context lookup: for mode m, the context id of
+// previous bytes p1 (last) and p2 is LOOKUP[m*512 + p1] | LOOKUP[m*512 + 256 + p2].
+// Modes: 0 LSB6, 1 MSB6, 2 UTF8, 3 Signed.
+
+@(rodata)
+CONTEXT_LOOKUP := [2048]u8 {
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+	32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+	32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+	32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+	32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+	4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+	8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11,
+	12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+	16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19,
+	20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 23, 23, 23, 23,
+	24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26, 27, 27, 27, 27,
+	28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30, 31, 31, 31, 31,
+	32, 32, 32, 32, 33, 33, 33, 33, 34, 34, 34, 34, 35, 35, 35, 35,
+	36, 36, 36, 36, 37, 37, 37, 37, 38, 38, 38, 38, 39, 39, 39, 39,
+	40, 40, 40, 40, 41, 41, 41, 41, 42, 42, 42, 42, 43, 43, 43, 43,
+	44, 44, 44, 44, 45, 45, 45, 45, 46, 46, 46, 46, 47, 47, 47, 47,
+	48, 48, 48, 48, 49, 49, 49, 49, 50, 50, 50, 50, 51, 51, 51, 51,
+	52, 52, 52, 52, 53, 53, 53, 53, 54, 54, 54, 54, 55, 55, 55, 55,
+	56, 56, 56, 56, 57, 57, 57, 57, 58, 58, 58, 58, 59, 59, 59, 59,
+	60, 60, 60, 60, 61, 61, 61, 61, 62, 62, 62, 62, 63, 63, 63, 63,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12,
+	44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12,
+	12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48,
+	52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+	12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56,
+	60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+	0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+	0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+	0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+	0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+	2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+	2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+	2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+	2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+	1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+	1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+	3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	0, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+	16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+	16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+	16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+	24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+	32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+	32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+	32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+	40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+	40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+	40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+	48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 56,
+	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+	3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+	3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+	3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+	4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+	4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+	4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+	4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+	5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+	5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+	5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+	6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
+}
+
+// RFC 7932 Appendix B: the 121 word transforms applied to static dictionary
+// words, as (prefix, operation, suffix).
+
+Transform_Kind :: enum u8 {
+	Identity        = 0,
+	Omit_Last_1     = 1,
+	Omit_Last_9     = 9,
+	Uppercase_First = 10,
+	Uppercase_All   = 11,
+	Omit_First_1    = 12,
+	Omit_First_9    = 20,
+}
+
+Transform :: struct {
+	prefix: string,
+	kind:   u8,
+	suffix: string,
+}
+
+TRANSFORM_COUNT :: 121
+
+@(rodata)
+TRANSFORMS := [TRANSFORM_COUNT]Transform {
+	{"", 0, ""},
+	{"", 0, " "},
+	{" ", 0, " "},
+	{"", 12, ""},
+	{"", 10, " "},
+	{"", 0, " the "},
+	{" ", 0, ""},
+	{"s ", 0, " "},
+	{"", 0, " of "},
+	{"", 10, ""},
+	{"", 0, " and "},
+	{"", 13, ""},
+	{"", 1, ""},
+	{", ", 0, " "},
+	{"", 0, ", "},
+	{" ", 10, " "},
+	{"", 0, " in "},
+	{"", 0, " to "},
+	{"e ", 0, " "},
+	{"", 0, "\""},
+	{"", 0, "."},
+	{"", 0, "\">"},
+	{"", 0, "\n"},
+	{"", 3, ""},
+	{"", 0, "]"},
+	{"", 0, " for "},
+	{"", 14, ""},
+	{"", 2, ""},
+	{"", 0, " a "},
+	{"", 0, " that "},
+	{" ", 10, ""},
+	{"", 0, ". "},
+	{".", 0, ""},
+	{" ", 0, ", "},
+	{"", 15, ""},
+	{"", 0, " with "},
+	{"", 0, "'"},
+	{"", 0, " from "},
+	{"", 0, " by "},
+	{"", 16, ""},
+	{"", 17, ""},
+	{" the ", 0, ""},
+	{"", 4, ""},
+	{"", 0, ". The "},
+	{"", 11, ""},
+	{"", 0, " on "},
+	{"", 0, " as "},
+	{"", 0, " is "},
+	{"", 7, ""},
+	{"", 1, "ing "},
+	{"", 0, "\n\t"},
+	{"", 0, ":"},
+	{" ", 0, ". "},
+	{"", 0, "ed "},
+	{"", 20, ""},
+	{"", 18, ""},
+	{"", 6, ""},
+	{"", 0, "("},
+	{"", 10, ", "},
+	{"", 8, ""},
+	{"", 0, " at "},
+	{"", 0, "ly "},
+	{" the ", 0, " of "},
+	{"", 5, ""},
+	{"", 9, ""},
+	{" ", 10, ", "},
+	{"", 10, "\""},
+	{".", 0, "("},
+	{"", 11, " "},
+	{"", 10, "\">"},
+	{"", 0, "=\""},
+	{" ", 0, "."},
+	{".com/", 0, ""},
+	{" the ", 0, " of the "},
+	{"", 10, "'"},
+	{"", 0, ". This "},
+	{"", 0, ","},
+	{".", 0, " "},
+	{"", 10, "("},
+	{"", 10, "."},
+	{"", 0, " not "},
+	{" ", 0, "=\""},
+	{"", 0, "er "},
+	{" ", 11, " "},
+	{"", 0, "al "},
+	{" ", 11, ""},
+	{"", 0, "='"},
+	{"", 11, "\""},
+	{"", 10, ". "},
+	{" ", 0, "("},
+	{"", 0, "ful "},
+	{" ", 10, ". "},
+	{"", 0, "ive "},
+	{"", 0, "less "},
+	{"", 11, "'"},
+	{"", 0, "est "},
+	{" ", 10, "."},
+	{"", 11, "\">"},
+	{" ", 0, "='"},
+	{"", 10, ","},
+	{"", 0, "ize "},
+	{"", 11, "."},
+	{"\xc2\xa0", 0, ""},
+	{" ", 0, ","},
+	{"", 10, "=\""},
+	{"", 11, "=\""},
+	{"", 0, "ous "},
+	{"", 11, ", "},
+	{"", 10, "='"},
+	{" ", 10, ","},
+	{" ", 11, "=\""},
+	{" ", 11, ", "},
+	{"", 11, ","},
+	{"", 11, "("},
+	{"", 11, ". "},
+	{" ", 11, "."},
+	{"", 11, "='"},
+	{" ", 11, ". "},
+	{" ", 10, "=\""},
+	{" ", 11, "='"},
+	{" ", 10, "='"},
+}
+
+// Bounded streaming encoder: fixed memory, no allocation, any partition of
+// the input. Each STREAM_BLOCK of input becomes one meta-block with its own
+// prefix codes, matched against the last STREAM_WINDOW bytes. For a better
+// ratio on data held in memory use `compress`.
+
+STREAM_WINDOW_BITS :: 16
+STREAM_WINDOW :: 1 << STREAM_WINDOW_BITS
+STREAM_BLOCK :: 1 << 14
+STREAM_HASH_BITS :: 13
+// Copies are at least four bytes; the trailing literals take one more command.
+STREAM_COMMANDS_MAX :: STREAM_BLOCK / 4 + 1
+// A coded block stays below 18 bits per input byte plus its prefix codes.
+STREAM_OUTPUT_MAX :: 3 * STREAM_BLOCK
+
+Stream_Encoder :: struct {
+	// History followed by the block being filled.
+	data:        [STREAM_WINDOW + STREAM_BLOCK]u8,
+	head:        [1 << STREAM_HASH_BITS]u32,
+	commands:    [STREAM_COMMANDS_MAX]Command,
+	out:         [STREAM_OUTPUT_MAX]u8,
+	scratch:     Huffman_Scratch,
+	accumulator: u64,
+	count:       uint,
+	out_len:     int,
+	out_off:     int,
+	block_start: int,
+	filled:      int,
+	produced:    int,
+	max_output:  int,
+	ring:        Ring,
+	opened:      bool,
+	finished:    bool,
+	overflow:    bool,
+}
+
+// Upper bound of the stream for `n` bytes of input.
+stream_bound :: proc(n: int) -> int {
+	if n < 0 {
+		return 0
+	}
+
+	return n + 5 * (n / STREAM_BLOCK + 1) + 2
+}
+
+// Readies `e` for a new stream; `max_output` > 0 caps the stream size.
+stream_reset :: proc(e: ^Stream_Encoder, max_output := 0) {
+	e.accumulator = 0
+	e.count = 0
+	e.out_len = 0
+	e.out_off = 0
+	e.block_start = 0
+	e.filled = 0
+	e.produced = 0
+	e.max_output = max_output
+	e.ring = {4, 11, 15, 16}
+	e.opened = false
+	e.finished = false
+	e.overflow = false
+
+	for &slot in e.head {
+		slot = NIL
+	}
+}
+
+// A fixed-capacity dynamic array over `backing`; it must never grow.
+stream_buffer :: proc(backing: []$T, length: int) -> [dynamic]T {
+	return transmute([dynamic]T)runtime.Raw_Dynamic_Array{raw_data(backing), length, len(backing), runtime.panic_allocator()}
+}
+
+// Drops the history that fell out of the window to make room for a block.
+stream_slide :: proc(e: ^Stream_Encoder) {
+	shift := e.block_start - STREAM_WINDOW
+
+	if shift <= 0 {
+		return
+	}
+
+	copy(e.data[:], e.data[shift:e.filled])
+	e.block_start -= shift
+	e.filled -= shift
+
+	for &slot in e.head {
+		slot = slot - u32(shift) if slot != NIL && slot >= u32(shift) else NIL
+	}
+}
+
+// Greedy parse of the pending block into x.commands.
+stream_parse :: proc(e: ^Stream_Encoder, x: ^Encoder, start, end: int) #no_bounds_check {
+	src := x.src
+	literal_start := start
+
+	for position := start; position + 4 <= end; {
+		limit := end - position
+		slot := hash4(src, position) >> (32 - STREAM_HASH_BITS)
+		candidate := e.head[slot]
+		e.head[slot] = u32(position)
+		length := 0
+		distance := int(x.ring[0])
+
+		if distance <= position {
+			length = common_length(src, position - distance, position, limit)
+		}
+
+		if length < 4 && candidate != NIL && position - int(candidate) <= x.window_max {
+			distance = position - int(candidate)
+			length = common_length(src, int(candidate), position, limit)
+		}
+
+		if length < 4 {
+			position += 1
+			continue
+		}
+
+		// Cannot fail: the command buffer holds the worst case.
+		_ = push_command(x, position, position - literal_start, length, distance, 0)
+
+		for covered := position + 1; covered < position + length && covered + 4 <= end; covered += 1 {
+			e.head[hash4(src, covered) >> (32 - STREAM_HASH_BITS)] = u32(covered)
+		}
+
+		position += length
+		literal_start = position
+	}
+
+	if literal_start < end {
+		_ = push_command(x, end, end - literal_start, 0, 0, 0)
+	}
+}
+
+// Codes the pending block into e.out, which must be empty.
+stream_emit :: proc(e: ^Stream_Encoder) {
+	start := e.block_start
+	end := e.filled
+	length := end - start
+
+	x: Encoder
+	x.src = e.data[:end]
+	x.ring = e.ring
+	x.window_max = STREAM_WINDOW - 16
+	x.huffman = &e.scratch
+	x.commands = stream_buffer(e.commands[:], 0)
+	x.writer = {stream_buffer(e.out[:], e.out_len), e.accumulator, e.count, nil}
+	w := &x.writer
+
+	if !e.opened {
+		// WBITS 16.
+		write_bits(w, 0, 1)
+		e.opened = true
+	}
+
+	if length > 0 {
+		ring := x.ring
+		stream_parse(e, &x, start, end)
+		// Cannot fail: the output buffer holds the worst case.
+		_ = write_plain_meta_block(&x, start, end, false, ring)
+		e.ring = x.ring
+	}
+
+	e.accumulator = w.accumulator
+	e.count = w.count
+	stream_account(e, len(w.out))
+	e.block_start = end
+}
+
+stream_account :: proc(e: ^Stream_Encoder, out_len: int) {
+	e.produced += out_len - e.out_len
+	e.out_len = out_len
+
+	if e.max_output > 0 && e.produced > e.max_output {
+		e.overflow = true
+	}
+}
+
+// Takes bytes of `src` into the stream and returns how many; fewer than
+// len(src) means the output must be pulled first.
+stream_write :: proc(e: ^Stream_Encoder, src: []u8) -> int {
+	if e.finished || e.overflow {
+		return 0
+	}
+
+	consumed := 0
+
+	for consumed < len(src) {
+		if e.filled - e.block_start == STREAM_BLOCK {
+			if e.out_len != e.out_off {
+				break
+			}
+
+			stream_emit(e)
+
+			if e.overflow {
+				return 0
+			}
+		}
+
+		stream_slide(e)
+		count := min(len(src) - consumed, e.block_start + STREAM_BLOCK - e.filled)
+		copy(e.data[e.filled:][:count], src[consumed:][:count])
+		e.filled += count
+		consumed += count
+	}
+
+	return consumed
+}
+
+// Ends the stream; false while pending output must be pulled first, or after
+// an overflow.
+stream_finish :: proc(e: ^Stream_Encoder) -> bool {
+	if e.finished {
+		return true
+	}
+
+	if e.overflow || e.out_len != e.out_off {
+		return false
+	}
+
+	stream_emit(e)
+
+	// An empty last meta-block.
+	w := Bit_Writer{stream_buffer(e.out[:], e.out_len), e.accumulator, e.count, nil}
+	write_bits(&w, 3, 2)
+	flush_bits(&w)
+	e.accumulator = 0
+	e.count = 0
+	stream_account(e, len(w.out))
+	e.finished = !e.overflow
+
+	return e.finished
+}
+
+// Moves pending output into `dst` and returns how many bytes.
+stream_pull :: proc(e: ^Stream_Encoder, dst: []u8) -> int {
+	count := min(len(dst), e.out_len - e.out_off)
+
+	if count <= 0 {
+		return 0
+	}
+
+	copy(dst[:count], e.out[e.out_off:][:count])
+	e.out_off += count
+
+	if e.out_off == e.out_len {
+		e.out_off = 0
+		e.out_len = 0
+	}
+
+	return count
+}
+
+// Encodes all of `src` as a complete stream into `dst`.
+stream_encode_into :: proc(e: ^Stream_Encoder, src, dst: []u8) -> (written: int, ok: bool) {
+	offset := 0
+
+	for !e.finished {
+		if e.overflow {
+			return 0, false
+		}
+
+		if e.out_len != e.out_off {
+			count := stream_pull(e, dst[written:])
+
+			if count == 0 {
+				return 0, false
+			}
+
+			written += count
+			continue
+		}
+
+		if offset < len(src) {
+			offset += stream_write(e, src[offset:])
+
+			if offset < len(src) {
+				continue
+			}
+		}
+
+		stream_finish(e)
+	}
+
+	for e.out_len != e.out_off {
+		count := stream_pull(e, dst[written:])
+
+		if count == 0 {
+			return 0, false
+		}
+
+		written += count
+	}
+
+	return written, !e.overflow
 }
