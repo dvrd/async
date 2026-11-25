@@ -2,6 +2,7 @@ package main
 
 import j "core:encoding/json"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -96,6 +97,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-tls-offer":
+		interop_offer(work, &report)
 	case "interop-tls-tcp":
 		interop_tcp(work, &report)
 	case "interop-tls-flight":
@@ -398,4 +401,118 @@ interop_tcp :: proc(work: string, report: ^j.Object) {
 		}
 	}
 	require(matched > 0, "no matching cases")
+}
+
+Interop_Cred :: struct { cert, key, roots, host: string }
+OFFER_SUITES := [?]string{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"}
+OFFER_GROUPS := [?]string{"X25519MLKEM768", "X448", "P-384", "X25519", "P-256"}
+
+offer_row :: proc(report: ^j.Object, name, output: string) {
+	row := object()
+	put(&row, "name", S(name))
+	put(&row, "output", S(strings.trim_space(output)))
+	cases, _ := report^["cases"].(j.Array)
+	append(&cases, row)
+	report^["cases"] = cases
+	fmt.printfln("%s: pass", name)
+}
+
+offer_client :: proc(work: string, report: ^j.Object, name, program, suite, group, sigalg: string, cred: Interop_Cred) {
+	listener, err := net.listen_tcp({net.IP4_Loopback, 0})
+	require(err == nil, "allocate loopback port")
+	ep, endpoint_error := net.bound_endpoint(listener)
+	net.close(listener)
+	require(endpoint_error == nil, "read loopback port")
+	port := fmt.tprintf("%d", ep.port)
+	args := make([dynamic]string)
+	defer delete(args)
+	append(&args, option("--openssl","openssl"), "s_server", "-accept", fmt.tprintf("127.0.0.1:%s",port), "-cert",cred.cert,"-key",cred.key,"-tls1_3","-ciphersuites",suite)
+	if program == "socket" {
+		append(&args, "-alpn","http/1.1")
+	} else {
+		append(&args, "-groups",group)
+	}
+	append(&args, "-rev","-quiet")
+	if sigalg != "" { append(&args, "-sigalgs",sigalg) }
+	server := child_start(args[:], work, interop_label(fmt.tprintf("%s-listen",name)))
+	defer child_stop(server)
+	os.close(server.input)
+	server.input = nil
+	ready := false
+	for _ in 0..<200 {
+		socket, dial_error := net.dial_tcp_until(ep, time.time_add(time.now(),200*time.Millisecond))
+		if dial_error == nil {
+			net.close(socket)
+			ready = true
+			break
+		}
+		time.sleep(20*time.Millisecond)
+	}
+	require(ready, "OpenSSL server never listened")
+	resize(&args,0)
+	append(&args,join(work,program),"127.0.0.1",port,cred.roots,cred.host)
+	if program == "client" { append(&args,suite,group) }
+	output := strings.trim_space(run(args[:], work, interop_label(name),30*time.Second))
+	if program == "client" {
+		require(strings.has_prefix(output,"OK "), output)
+	} else {
+		require(output == fmt.tprintf("OK %s Http_1_1",suite), output)
+	}
+	offer_row(report,name,output)
+}
+
+offer_server :: proc(work: string, report: ^j.Object, name, suite, group: string, cred: Interop_Cred, hellos := 1) {
+	server := child_start({join(work,"server"),cred.cert,cred.key},work,interop_label(fmt.tprintf("%s-listen",name)))
+	defer child_stop(server)
+	line := child_line(server)
+	require(strings.has_prefix(line,"READY "),line)
+	feed := interop_feed(work,name,"from openssl\n")
+	defer os.close(feed)
+	client := child_start({option("--openssl","openssl"),"s_client","-connect",strings.trim_space(line[6:]),"-tls1_3","-ciphersuites",suite,"-groups",group,"-CAfile",cred.roots,"-verify_return_error","-servername",cred.host,"-ign_eof","-msg"},work,interop_label(name),feed)
+	out, _ := child_drain(client,30*time.Second)
+	log, code := child_drain(server,30*time.Second)
+	require(code == 0 && strings.contains(out,"served by odin") && strings.contains(out,"Verify return code: 0 (ok)") && strings.count(out,", ClientHello") == hellos && strings.contains(out,suite),fmt.tprintf("offer failed: %s",name))
+	last := strings.trim_space(log)
+	if idx := strings.last_index(last,"\n"); idx >= 0 { last = last[idx+1:] }
+	offer_row(report,name,last)
+}
+
+interop_offer :: proc(work: string, report: ^j.Object) {
+	base :: ROOT + "/tests/e2e/tls"
+	fix :: base + "/credentials/testdata"
+	mtls :: ROOT + "/tests/tls/testdata/mtls"
+	for program in ([]string{"client","server","socket"}) {
+		build_program(join(base+"/offer_matrix",program),join(work,program),work,interop_label(fmt.tprintf("build-%s",program)),{})
+	}
+	put(report,"openssl",S(interop_output({option("--openssl","openssl"),"version"},work,"openssl-version")))
+	ed := Interop_Cred{base+"/testdata/leaf.pem",base+"/testdata/key.pem",base+"/testdata/root.pem","localhost"}
+	rsa := Interop_Cred{mtls+"/server.pem",mtls+"/server-key.pem",mtls+"/root.pem","localhost"}
+	p256 := Interop_Cred{fix+"/p256-valid.pem",fix+"/p256.pem",fix+"/p256-valid.pem","synthetic.invalid"}
+	p384 := Interop_Cred{fix+"/p384-valid.pem",fix+"/p384.pem",fix+"/p384-valid.pem","synthetic.invalid"}
+	for suite in OFFER_SUITES {
+		for group in OFFER_GROUPS {
+			offer_client(work,report,fmt.tprintf("client %s %s ed25519",suite,group),"client",suite,group,"ed25519",ed)
+		}
+	}
+	for sig, i in ([]string{"rsa_pss_rsae_sha256","rsa_pss_rsae_sha384","rsa_pss_rsae_sha512","ecdsa_secp256r1_sha256","ecdsa_secp384r1_sha384"}) {
+		for suite in OFFER_SUITES {
+			offer_client(work,report,fmt.tprintf("client %s X25519 %s",suite,sig),"client",suite,"X25519",sig,rsa if i<3 else p256 if i==3 else p384)
+		}
+	}
+	for cred,i in ([]Interop_Cred{ed,rsa,p256,p384}) {
+		labels := [4]string{"ed25519","rsa","ecdsa-p256","ecdsa-p384"}
+		label := labels[i]
+		for suite in OFFER_SUITES {
+			offer_client(work,report,fmt.tprintf("socket %s %s",suite,label),"socket",suite,"","",cred)
+		}
+	}
+	for suite in OFFER_SUITES {
+		for group in OFFER_GROUPS {
+			offer_server(work,report,fmt.tprintf("server %s %s rsa",suite,group),suite,group,rsa)
+		}
+		offer_server(work,report,fmt.tprintf("server %s X25519 ecdsa-p256",suite),suite,"X25519",p256)
+	}
+	for groups in ([]string{"P-521:X25519MLKEM768","P-521:X448","P-521:P-384:P-256"}) {
+		offer_server(work,report,fmt.tprintf("server retry %s",groups),OFFER_SUITES[1],groups,rsa,2)
+	}
 }
