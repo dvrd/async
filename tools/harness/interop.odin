@@ -99,6 +99,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-quic-cross-path":
+		interop_cross_path(work, &report)
 	case "interop-tls-verify":
 		interop_verify(work, &report)
 	case "interop-tls-resumption":
@@ -906,4 +908,31 @@ interop_verify :: proc(work: string, report: ^j.Object) {
 	put(&measured, "retry_peak_grant_bytes", I(peak))
 	put(&measured, "simultaneous_grants", I(grants))
 	put(report, "measured_engine", measured)
+}
+
+interop_quic_version :: proc(work: string, report: ^j.Object, zero_rtt: bool) -> string {
+	python := option("--python", "python3")
+	version_check := "import aioquic,sys;assert aioquic.__version__=='1.3.0';print(sys.version);print(aioquic.__version__)" if zero_rtt else
+	                 "import aioquic;assert aioquic.__version__=='1.3.0';print(aioquic.__version__)"
+	put(report, "sanitize", interop_nullable(option("--sanitize")))
+	put(report, "compiler_sha256", j.String(sha(compiler())))
+	put(report, "commands", array())
+	version := interop_record(report, {python, "-c", version_check}, work, "peer-version", 40*time.Second)
+	put(report, "peer_version", S(version))
+	return python
+}
+
+interop_cross_path :: proc(work: string, report: ^j.Object) {
+	source := join(ROOT, "tests/e2e/quic/cross_path")
+	fixtures := join(ROOT, "tests/tls/testdata/mtls")
+	before := interop_manifest(source, fixtures, os.args[1])
+	python := interop_quic_version(work, report, false)
+	native := join(work, "native")
+	interop_matrix_build(report, source, native, work, true, 120*time.Second)
+	pair := interop_pair(work, "cross-path", {python, join(source, "peer.py"), "--fixtures", fixtures}, 20*time.Second)
+	addresses := strings.fields(pair.endpoint, context.temp_allocator)
+	require(len(addresses) == 2, "expected two peer addresses")
+	interop_record(report, {native, fixtures, addresses[0], addresses[1]}, work, "native", 40*time.Second)
+	interop_record_child(report, pair.server, pair.args, work, pair.label, 25*time.Second, fmt.tprintf("%s\n", pair.line))
+	interop_check_manifest(report, before, source, fixtures)
 }
