@@ -6,6 +6,7 @@ import "core:net"
 import "core:path/filepath"
 import "core:os"
 import "core:strings"
+import "core:strconv"
 import "core:sys/posix"
 import "core:time"
 
@@ -98,6 +99,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-tls-verify":
+		interop_verify(work, &report)
 	case "interop-tls-resumption":
 		interop_resumption(work, &report)
 	case "interop-tls-mtls":
@@ -816,4 +819,91 @@ interop_alpn :: proc(work: string) {
 		log,_ := os.read_entire_file(join(work,fmt.tprintf("%s.stderr",interop_label("checks"))),context.temp_allocator)
 		require(false,fmt.tprintf("ALPN checks exited %d: %s",code,string(log)))
 	}
+}
+
+interop_verify_check :: proc(report: ^j.Object, work, name: string, command: []string) -> string {
+	label := interop_label(name)
+	started := now_ns()
+	child := child_start(command, work, label)
+	stdout, code := child_drain(child, 600 * time.Second)
+	stderr, err := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+	require(err == nil, "read verification stderr")
+	row := object()
+	args := array()
+	for arg in command { append(&args, S(arg)) }
+	put(&row, "name", S(name))
+	put(&row, "command", args)
+	put(&row, "seconds", j.Float(f64(now_ns() - started) / 1e9))
+	put(&row, "returncode", I(i64(code)))
+	put(&row, "stdout", S(stdout))
+	put(&row, "stderr", S(string(stderr)))
+	checks := report^["checks"].(j.Array)
+	append(&checks, row)
+	report^["checks"] = checks
+	save(option("--report"), report^)
+	require(code == 0, fmt.tprintf("%s failed: %s\n%s", name, stdout, string(stderr)))
+	fmt.printfln("%s: pass", name)
+	return strings.trim_space(stdout)
+}
+
+interop_measurements :: proc(output, prefix, middle, suffix: string) -> (i64, i64) {
+	start := strings.index(output, prefix)
+	require(start >= 0, "missing server memory measurement evidence")
+	line := output[start + len(prefix):]
+	split := strings.index(line, middle)
+	require(split > 0, "missing measurement separator")
+	first, ok := strconv.parse_i64(line[:split])
+	require(ok, "invalid first measurement")
+	rest := line[split + len(middle):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' { end += 1 }
+	second, valid := strconv.parse_i64(rest[:end])
+	require(valid && strings.has_prefix(rest[end:], suffix), "invalid second measurement")
+	return first, second
+}
+
+interop_verify :: proc(work: string, report: ^j.Object) {
+	sanitize := option("--sanitize", "address")
+	require(sanitize == "address" || sanitize == "thread", "expected address or thread sanitizer")
+	flag := fmt.tprintf("-sanitize:%s", sanitize)
+	openssl := option("--openssl", "openssl")
+	put(report, "checks", array())
+	put(report, "scope", S("native credentials/recordless engine/async TCP correctness and ownership; no platform/throughput certification"))
+	put(report, "platform", S(interop_output({"uname", "-srm"}, work, "platform")))
+	put(report, "machine", S(interop_output({"uname", "-m"}, work, "machine")))
+	put(report, "compiler_sha256", j.String(sha(compiler())))
+	put(report, "sanitizer", S(sanitize))
+	put(report, "compiler_version", S(interop_verify_check(report, work, "compiler", {compiler(), "version"})))
+	put(report, "openssl_version", S(interop_verify_check(report, work, "OpenSSL", {openssl, "version"})))
+	server := ""
+	packages := [3]string{"server", "credentials", "credential-store"}
+	for pkg, i in ([]string{"tls", "tls/credentials", "tls/credentials/store"}) {
+		name := packages[i]
+		output := interop_verify_check(report, work, name, {os.args[0], "test", "--odin", compiler(), "--package", pkg, "--",
+			"-warnings-as-errors", flag, "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"})
+		if i == 0 { server = output }
+	}
+	interop_verify_check(report, work, "public-owner", {compiler(), "run", ROOT + "/tests/e2e/tls/server_owner",
+		"-warnings-as-errors", flag, fmt.tprintf("-collection:shared=%s", interop_collection(work, "")), fmt.tprintf("-out:%s", join(work, "owner"))})
+	go := interop_go(work)
+	keys := [3]string{"peers", "signing", "tcp"}
+	checks := [3]string{"independent-peers", "concurrent-signing", "async-tcp"}
+	for cmd, i in ([]string{"interop-tls-flight", "interop-tls-signing", "interop-tls-tcp"}) {
+		key := keys[i]
+		name := checks[i]
+		path := join(work, fmt.tprintf("%s.json", key))
+		interop_verify_check(report, work, name, {os.args[0], cmd, "--odin", compiler(), "--go", go,
+			"--go-root", os.get_env("GOROOT", context.temp_allocator), "--openssl", openssl, "--sanitize", sanitize, "--report", path})
+		raw, err := os.read_entire_file(path, context.temp_allocator)
+		require(err == nil, "read verification subreport")
+		put(report, key, value_json(string(raw)))
+	}
+	owner, event := interop_measurements(server, "retry fixed owner=", " event=", "")
+	peak, grants := interop_measurements(server, "retry max first+second hello+scratch=", " bytes/", " grants")
+	measured := object()
+	put(&measured, "owner_bytes", I(owner))
+	put(&measured, "event_bytes", I(event))
+	put(&measured, "retry_peak_grant_bytes", I(peak))
+	put(&measured, "simultaneous_grants", I(grants))
+	put(report, "measured_engine", measured)
 }
