@@ -1536,11 +1536,17 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 			}
 			b.send_limit = max(b.send_limit, credit.value)
 		} else {
-			// Stale for a closed stream. Credit for a local stream that is not
-			// open yet waits in a record until the application opens it.
+			// Stale for a closed stream. Credit for a peer-initiated stream not
+			// seen yet waits in a record.
 			if !stream_closed(c, credit.id) {
 				if !send_direction(c, credit.id) {
 					c.reason = "MAX_STREAM_DATA direction new"
+					return .Protocol
+				}
+				// Credit for a stream this endpoint has not opened is a
+				// STREAM_STATE_ERROR (RFC 9000 section 19.10).
+				if credit.id & 1 == (0 if c.role == .Client else 1) {
+					c.reason = "MAX_STREAM_DATA for unopened stream"
 					return .Protocol
 				}
 				new_buf := new_record(c, credit.id)

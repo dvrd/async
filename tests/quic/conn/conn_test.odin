@@ -859,6 +859,22 @@ parse_accepts_an_ack_with_70_ranges :: proc(t: ^testing.T) {
 }
 
 @(test)
+max_stream_data_for_unopened_local_stream_is_an_error :: proc(t: ^testing.T) {
+	c: Connection
+	cid_fixture(&c)
+	p := Parsed {
+		credit_n        = 1,
+		max_stream_data = true,
+	}
+	p.credits[0] = {
+		id    = 0,
+		value = 100,
+	}
+	testing.expect_value(t, apply_parsed(&c, .One_RTT, p), Error.Protocol)
+	testing.expect_value(t, c.reason, "MAX_STREAM_DATA for unopened stream")
+}
+
+@(test)
 path_candidate_budget_expiry_and_active_path_survive_exhaustion :: proc(t: ^testing.T) {
 	c: Connection
 	cid_fixture(&c)
