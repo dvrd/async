@@ -213,7 +213,7 @@ io_done :: proc(op: ^net.Async_Operation) {
 				tls.async_connection(&s.protocol),
 				op,
 				s.body[s.used:],
-				adapter.wall_budget(&s.loop),
+				adapter.tick_budget(&s.loop),
 			)
 			assert(error == nil)
 		}
@@ -305,7 +305,7 @@ finish_tls :: proc(s: ^Flow) -> async.Resume_Result {
 	if s.authenticated && !s.io_started {
 		s.io_started = true
 		stream := tls.async_connection(&s.protocol)
-		deadline := adapter.wall_budget(&s.loop)
+		deadline := adapter.tick_budget(&s.loop)
 		assert(net.async_read(stream, &s.read_op, s.body[:], deadline) == nil)
 		assert(net.async_write(stream, &s.write_op, transmute([]u8)string("abc"), deadline) == nil)
 		return .Yield

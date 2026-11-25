@@ -93,12 +93,12 @@ probe_start :: proc(s: ^Probe) {
 	if s.mode == 6 {
 		tx = s.payload
 	}
-	deadline := time.Time{}
+	deadline := time.Tick{}
 	if s.mode == 3 {
-		deadline = time.time_add(time.now(), -time.Second)
+		deadline = time.tick_add(time.tick_now(), -time.Second)
 	}
 	if s.mode == 6 {
-		deadline = time.time_add(time.now(), 5 * time.Millisecond)
+		deadline = time.tick_add(time.tick_now(), 5 * time.Millisecond)
 	}
 	assert(net.async_read(stream, &s.read_op, rx, deadline) == nil)
 	assert(net.async_write(stream, &s.write_op, tx) == nil)
@@ -781,6 +781,11 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		lease_set(s, s.cap, .None)
 		assert(adapter.wall_budget(&s.loop) != (time.Time{}))
 
+		// The tick form of the budget is the same distance ahead as the wall form.
+		ahead := time.tick_diff(time.tick_now(), adapter.tick_budget(&s.loop))
+		wall_ahead := time.diff(time.now(), adapter.wall_budget(&s.loop))
+		assert(ahead > 0 && abs(ahead - wall_ahead) < 50 * time.Millisecond)
+
 		if s.mode == 1 {
 			lease_set(s, async.deadline_after(&s.r, time.Second), .None)
 			assert(adapter.wall_budget(&s.loop) == lifetime_wall)
@@ -888,6 +893,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		assert(adapter.budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 		lease_set(s, {}, .None)
 		assert(adapter.wall_budget(&s.loop) == (time.Time{}))
+		assert(adapter.tick_budget(&s.loop) == (time.Tick{}))
 		s.phase = 4
 	}
 
