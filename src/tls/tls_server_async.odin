@@ -106,6 +106,8 @@ Server_Async_Conn :: struct {
 	_failure, _close_error:                                             net.Network_Error,
 	_detail:                                                            Server_Async_Failure,
 	_queued, _closing, _transport_closing, _transport_closed, _cleaned: bool,
+	// Set by abandon: nothing is scheduled, submitted or called back any more.
+	_abandoned:                                                         bool,
 	_notify_allowed, _notify_sent, _peer_closed:                        bool,
 	_fatal_alert_allowed, _fatal_alert_sent:                            bool,
 	_fatal_alert:                                                       u8,
@@ -411,7 +413,7 @@ server_async_keys :: proc(s: ^Server_Async_Conn) -> ^Server_Async_Keys {
 
 @(private)
 server_async_queue :: proc(s: ^Server_Async_Conn) {
-	if !s._queued {
+	if !s._queued && !s._abandoned {
 		s._queued = true
 		s._executor.schedule(s._executor.data, server_async_pump, s)
 	}
@@ -474,6 +476,10 @@ server_async_submit :: proc(
 	s := cast(^Server_Async_Conn)data
 	if !server_async_valid(s) {
 		return net.Connection_Error.Invalid_Connection
+	}
+	if s._abandoned {
+		// Not even close: its callback could never be delivered.
+		return net.Connection_Error.Closed
 	}
 	if kind != .Close {
 		if s._closing || s._transport_closed {
@@ -543,6 +549,9 @@ server_async_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Netwo
 server_async_pump :: proc(data: rawptr) {
 	s := cast(^Server_Async_Conn)data
 	s._queued = false
+	if s._abandoned {
+		return
+	}
 	if s._tx_done {
 		s._tx_done = false
 		server_async_send_process(s)
@@ -593,6 +602,45 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 	s._read_keys, s._write_keys, s._key_update_pending, s._key_update_request = false, false, false, false
 	s._config = {}
 	s._phase = .Closed
+}
+
+// The cleanup of a completed close, without the close. The normal close needs
+// the transport and the executor to deliver its callbacks; when they have
+// failed and never will, this is the only way to erase the keys and return the
+// connection's memory. Accepted operations are dropped: their pending flags
+// are cleared and no callback runs, now or later.
+@(private)
+engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
+	if !server_async_valid(s) || s._abandoned {
+		return
+	}
+	s._abandoned = true
+	server_async_cleanup(s)
+	closed := net.Network_Error(net.Connection_Error.Closed)
+
+	if op := s._handshake_op; op != nil {
+		op.pending, op.err = false, closed
+		s._handshake_op = nil
+	}
+
+	for slot in ([3]^^net.Async_Operation{&s._read_op, &s._write_op, &s._close_op}) {
+		if op := slot^; op != nil {
+			op.pending, op._owner, op.result = false, nil, {err = closed}
+			slot^ = nil
+		}
+	}
+
+	// The transport no longer refers to the connection's own operations.
+	for op in ([3]^net.Async_Operation{&s._rx, &s._tx, &s._shutdown}) {
+		op.pending, op._owner, op._backend = false, nil, nil
+	}
+
+	s._read_buffer, s._write_buffer = nil, nil
+	s._closing, s._transport_closing, s._transport_closed = true, true, true
+	s._tx_done, s._notify_allowed, s._fatal_alert_allowed = false, false, false
+	if s._failure == nil {
+		s._failure = closed
+	}
 }
 
 @(private)

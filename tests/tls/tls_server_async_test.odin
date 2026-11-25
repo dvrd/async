@@ -918,3 +918,137 @@ server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
 		tcp_test_close(t, &s, &stream, &a)
 	}
 }
+
+// Abandon must release what a completed close releases, with the transport and
+// the executor unusable: a submission or a scheduled callback fails the test.
+tcp_test_expect_abandoned :: proc(
+	t: ^testing.T,
+	s: ^Server_Async_Conn,
+	stream: ^TCP_Test_Stream,
+	a: ^TCP_Test_Audit,
+	store: ^credential_store.Store,
+) {
+	submitted, scheduled := stream.close_calls, len(stream.work)
+	engine_server_async_abandon(s)
+	tcp_test_clean(t, s, a)
+	leases, _ := credential_store.stats(store)
+	testing.expect_value(t, leases.active_leases, 0)
+	testing.expect_value(t, s._phase, Server_Async_Phase.Closed)
+	testing.expect(t, !server_async_connection_state(s).handshake_complete)
+	testing.expect(t, !s._rx.pending && !s._tx.pending && !s._shutdown.pending)
+
+	// Refused without reaching the transport or the executor, close included.
+	late: TCP_Test_Result
+	op := tcp_test_op(&late)
+	buffer: [8]u8
+	api := server_async_connection(s)
+	testing.expect(t, net.async_read(api, &op, buffer[:]) == net.Connection_Error.Closed)
+	testing.expect(t, net.async_write(api, &op, buffer[:]) == net.Connection_Error.Closed)
+	testing.expect(t, net.async_close(api, &op) == net.Connection_Error.Closed)
+	handshake := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &late,
+	}
+	testing.expect(t, engine_server_async_handshake(s, &handshake) == net.Connection_Error.Closed)
+	testing.expect(t, engine_server_async_key_update(s) == net.Connection_Error.Invalid_Connection)
+	testing.expect(t, !op.pending && !handshake.pending)
+	testing.expect_value(t, late.calls, 0)
+
+	// Again, and a pump the dead executor still held, change nothing.
+	engine_server_async_abandon(s)
+	server_async_pump(s)
+	tcp_test_clean(t, s, a)
+	testing.expect_value(t, stream.close_calls, submitted)
+	testing.expect_value(t, len(stream.work), scheduled)
+}
+
+@(test)
+server_async_abandon_releases_a_handshake_without_transport_or_callbacks :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+
+	// Nothing to release before initialization.
+	engine_server_async_abandon(nil)
+	engine_server_async_abandon(&s)
+	testing.expect(t, s._self == nil)
+
+	tcp_test_init(t, &s, &stream, &a, store)
+	storage: [1024]u8
+	hello, _ := flight_test_hello(storage[:])
+	tcp_test_plain(&stream, .Handshake, hello)
+	result: TCP_Test_Result
+	op := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &result,
+	}
+	testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+	tcp_test_run(&stream)
+
+	// The server flight is out and the connection waits for the client's
+	// Finished, holding handshake state, keys and record buffers.
+	testing.expect_value(t, result.calls, 0)
+	testing.expect(t, op.pending && s._rx.pending && a.live > 0)
+	testing.expect_value(t, s._phase, Server_Async_Phase.Handshaking)
+	tcp_test_expect_abandoned(t, &s, &stream, &a, store)
+	testing.expect_value(t, result.calls, 0)
+	testing.expect(t, !op.pending)
+	testing.expect(t, op.err == net.Connection_Error.Closed)
+}
+
+@(test)
+server_async_abandon_releases_an_established_connection_and_drops_its_operations :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	tcp_test_establish(t, &s, &stream, &a, store)
+
+	// A read waiting for a record, a write stuck in the transport and a close
+	// behind them: the state a failed transport leaves.
+	read_result, write_result, close_result: TCP_Test_Result
+	rop, wop, cop := tcp_test_op(&read_result), tcp_test_op(&write_result), tcp_test_op(&close_result)
+	input, output: [64]u8
+	stream.hold_write = true
+	api := server_async_connection(&s)
+	testing.expect_value(t, net.async_read(api, &rop, input[:]), nil)
+	testing.expect_value(t, net.async_write(api, &wop, output[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, net.async_close(api, &cop), nil)
+	testing.expect(t, rop.pending && wop.pending && cop.pending)
+	testing.expect(t, s._rx.pending && s._tx.pending && a.live > 0)
+
+	tcp_test_expect_abandoned(t, &s, &stream, &a, store)
+	testing.expect_value(t, read_result.calls + write_result.calls + close_result.calls, 0)
+	testing.expect(t, !rop.pending && !wop.pending && !cop.pending)
+	testing.expect(t, rop._owner == nil && wop._owner == nil && cop._owner == nil)
+	testing.expect(t, cop.result.err == net.Connection_Error.Closed)
+	testing.expect_value(t, stream.close_calls, 0)
+}
+
+@(test)
+server_async_abandon_after_a_completed_close_changes_nothing :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	tcp_test_establish(t, &s, &stream, &a, store)
+	tcp_test_close(t, &s, &stream, &a)
+	freed := a.freed
+	engine_server_async_abandon(&s)
+	testing.expect_value(t, a.freed, freed)
+	tcp_test_clean(t, &s, &a)
+}

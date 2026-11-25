@@ -27,6 +27,13 @@ cross-platform certification.
 5. Submit close even after terminal failure and keep running the executor until
    its callback. Only that callback may free the connection owner. Other
    callbacks may submit operations but must keep owner/backend alive.
+6. If the transport or the executor has failed and will deliver no further
+   callback, close cannot complete. Call `server_async_abandon(&conn)` instead:
+   it erases and frees what the connection owns, as a completed close does,
+   without the transport. No callback runs afterwards, accepted operations are
+   dropped with `pending` cleared, and the owner may be freed on return. Use it
+   only when no late callback can arrive; a connection that can still close
+   must be closed. `async_abandon` is the same for a client `Async_Conn`.
 
 All calls/callbacks run serially on the executor thread. The executor must defer
 scheduled work, and the transport must honor accepted operation deadlines,

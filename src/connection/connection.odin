@@ -139,9 +139,9 @@ owns_executor :: proc(e: ^Executor) -> bool {
 // runtime retires that one task. No protocol callback runs after a fault, not
 // even the TLS close callback; Task.on_done must free the connection's state by
 // itself when this is not None. Callable from the owner and from on_done.
-// The TLS engine has no teardown that works without its close callback: give
-// each connection an allocator that on_done can release as a whole, and clear
-// that memory first, because it holds the connection's traffic keys.
+// For a TLS connection that means tls.server_async_abandon or tls.async_abandon
+// before freeing it: they erase the keys and release the engine's buffers
+// without the close that can no longer complete.
 fault :: proc(e: ^Executor) -> Fault {
 	if e == nil {
 		return .None

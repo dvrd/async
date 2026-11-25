@@ -82,6 +82,33 @@ server_async_failure :: proc(s: ^Server_Async_Conn) -> Error {
 	return server_async_failure_error(engine_server_async_failure(s))
 }
 
+/*
+server_async_abandon releases a connection that can no longer be closed.
+
+A close completes through the transport and the executor. When they have failed
+and will deliver no further callback, the close callback never arrives and the
+connection would keep its buffers and its traffic keys. This erases and frees
+everything the connection owns, as a completed close does, without the
+transport: nothing is sent and the transport is not closed.
+
+No callback runs, now or later. Operations the connection had accepted are
+dropped with `pending` cleared; their storage and the connection itself may be
+freed when this returns. Every later operation, close included, is refused.
+
+Call it on the executor's thread, and only once the transport and the executor
+are certain not to call back: a late callback would use a connection that the
+caller has freed. A connection that can still close must be closed instead.
+Calling it again, or after a completed close, does nothing more.
+*/
+server_async_abandon :: proc(s: ^Server_Async_Conn) {
+	engine_server_async_abandon(s)
+}
+
+// async_abandon is `server_async_abandon` for a client.
+async_abandon :: proc(conn: ^Async_Conn) {
+	engine_async_abandon(conn)
+}
+
 // async_handshake_error returns how a completed handshake operation ended:
 // nil, or the error. Read it in the operation's callback.
 @(require_results)

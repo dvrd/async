@@ -64,6 +64,9 @@ Echo_Session :: struct {
 	echoed, handshakes, closes:                       int,
 	initialized, reading, peer_done, closing:         bool,
 	failure:                                          net.Network_Error,
+	// What on_done saw of a failed bridge and of the TLS engine's memory.
+	fault:                                            adapter.Fault,
+	live_at_fault, live_abandoned:                    int,
 }
 
 echo_handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {

@@ -506,6 +506,8 @@ Async_Conn :: struct {
 	executor:                                                          net.Async_Executor,
 	allocator:                                                         mem.Allocator,
 	initialized, queued, closing, transport_closing, transport_closed: bool,
+	// Set by abandon: nothing is scheduled, submitted or called back any more.
+	abandoned:                                                         bool,
 	notify_allowed, notify_sent:                                       bool,
 	failure:                                                           net.Network_Error,
 	io_error:                                                          IO_Error,
@@ -710,6 +712,7 @@ async_queue :: proc(conn: ^Async_Conn) {
 @(private)
 async_pump :: proc(data: rawptr) {
 	conn := cast(^Async_Conn)data
+	if conn.abandoned do return
 	conn.queued = false
 	if conn.tx_done {
 		conn.tx_done = false
@@ -810,6 +813,20 @@ async_shutdown_drive :: proc(conn: ^Async_Conn) {
 		}
 	}
 	if !conn.transport_closed || conn.queued do return
+	async_cleanup(conn)
+	if conn.close_op != nil {
+		op := conn.close_op
+		conn.close_op = nil
+		conn.protocol.phase = .Closed
+		op.pending, op._owner, op.result.err = false, nil, conn.close_error
+		op.callback(op)
+		// conn and op may have been freed by callback.
+	}
+}
+
+// Erases the keys and buffers and frees what the connection allocated.
+@(private)
+async_cleanup :: proc(conn: ^Async_Conn) {
 	alpn_clear(&conn.protocol)
 	application_clear(&conn.protocol.application)
 	handshake_keys_clear(&conn.protocol)
@@ -820,14 +837,40 @@ async_shutdown_drive :: proc(conn: ^Async_Conn) {
 		crypto.zero_explicit(raw_data(conn.flight), len(conn.flight))
 		delete(conn.flight, conn.allocator); conn.flight = nil
 	}
-	if conn.close_op != nil {
-		op := conn.close_op
-		conn.close_op = nil
-		conn.protocol.phase = .Closed
-		op.pending, op._owner, op.result.err = false, nil, conn.close_error
-		op.callback(op)
-		// conn and op may have been freed by callback.
+}
+
+// The cleanup of a completed close, without the close: see server_async_abandon.
+// Accepted operations are dropped with pending cleared and no callback runs.
+// closing then makes every later operation, close included, return Closed, and
+// queued keeps the dead executor from being asked to run the pump again.
+@(private)
+engine_async_abandon :: proc(conn: ^Async_Conn) {
+	if conn == nil || !conn.initialized || conn.abandoned do return
+	conn.abandoned = true
+	async_cleanup(conn)
+	closed := net.Network_Error(net.Connection_Error.Closed)
+
+	if op := conn.handshake_op; op != nil {
+		op.pending, op.err = false, closed
+		conn.handshake_op = nil
 	}
+
+	for slot in ([3]^^net.Async_Operation{&conn.read_op, &conn.write_op, &conn.close_op}) {
+		if op := slot^; op != nil {
+			op.pending, op._owner, op.result = false, nil, {err = closed}
+			slot^ = nil
+		}
+	}
+
+	for op in ([3]^net.Async_Operation{&conn.rx, &conn.tx, &conn.shutdown}) {
+		op.pending, op._owner, op._backend = false, nil, nil
+	}
+
+	conn.read_buffer, conn.write_buffer = nil, nil
+	conn.closing, conn.transport_closing, conn.transport_closed = true, true, true
+	conn.queued, conn.tx_done, conn.notify_allowed = true, false, false
+	conn.protocol.phase = .Closed
+	if conn.failure == nil do conn.failure = closed
 }
 
 @(private)

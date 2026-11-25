@@ -233,3 +233,62 @@ async_idle_terminal_state_precedes_busy_and_never_means_callbacks_drained :: pro
 		idle_test_expect(t, &c, .Closed)
 	}
 }
+
+@(test)
+async_abandon_releases_a_client_without_io_scheduling_or_callbacks :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	// Nothing to release before initialization.
+	blank: Async_Conn
+	engine_async_abandon(nil)
+	engine_async_abandon(&blank)
+	testing.expect(t, !blank.abandoned)
+
+	// The fixture's transport and executor panic when used.
+	c := new(Async_Conn)
+	defer free(c)
+	c^ = idle_test_ready()
+	c.allocator = mem.tracking_allocator(&track)
+	c.flight = make([]u8, 512, c.allocator)
+	for &b in c.flight {b = 0xa5}
+	for &b in c.rx_plain[:64] {b = 0xa5}
+	for &b in c.tx_wire[:64] {b = 0xa5}
+
+	calls := 0
+	count :: proc(op: ^net.Async_Operation) {(cast(^int)op.user_data)^ += 1}
+	rop := net.Async_Operation{callback = count, user_data = &calls, kind = .Read, pending = true, _owner = c}
+	wop := net.Async_Operation{callback = count, user_data = &calls, kind = .Write, pending = true, _owner = c}
+	hop := Async_Handshake_Operation{callback = proc(_: ^Async_Handshake_Operation) {panic("handshake callback")}, pending = true}
+	c.read_op, c.write_op, c.handshake_op = &rop, &wop, &hop
+	c.rx.pending, c.tx.pending, c.tx_done = true, true, true
+
+	engine_async_abandon(c)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+	testing.expect(t, raw_data(c.flight) == nil)
+	testing.expect(t, mem.check_zero(c.rx_plain[:]) && mem.check_zero(c.tx_wire[:]) && mem.check_zero(c.rx_wire[:]))
+	testing.expect(t, !c.protocol.application.initialized)
+	testing.expect_value(t, calls, 0)
+	testing.expect(t, !rop.pending && !wop.pending && !hop.pending)
+	testing.expect(t, rop._owner == nil && wop._owner == nil)
+	testing.expect(t, !c.rx.pending && !c.tx.pending && !c.shutdown.pending)
+	testing.expect_value(t, async_idle_state(c), Async_Idle_State.Closed)
+
+	// Refused without reaching the transport or the executor, close included.
+	api := async_connection(c)
+	buffer: [8]u8
+	late := net.Async_Operation{callback = count, user_data = &calls}
+	testing.expect(t, net.async_read(api, &late, buffer[:]) == net.Connection_Error.Closed)
+	testing.expect(t, net.async_write(api, &late, buffer[:]) == net.Connection_Error.Closed)
+	testing.expect(t, net.async_close(api, &late) == net.Connection_Error.Closed)
+	testing.expect(t, engine_async_handshake(c, &hop) == net.Connection_Error.Closed)
+	testing.expect(t, !late.pending && !hop.pending)
+
+	// Again, and a pump the dead executor still held, change nothing.
+	engine_async_abandon(c)
+	async_pump(c)
+	testing.expect_value(t, calls, 0)
+	testing.expect_value(t, len(track.allocation_map), 0)
+}
