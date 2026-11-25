@@ -101,6 +101,8 @@ interop_main :: proc() {
 	switch os.args[1] {
 	case "interop-quic-cross-path":
 		interop_cross_path(work, &report)
+	case "interop-quic-zero-rtt":
+		interop_zero_rtt(work, &report)
 	case "interop-tls-verify":
 		interop_verify(work, &report)
 	case "interop-tls-resumption":
@@ -934,5 +936,45 @@ interop_cross_path :: proc(work: string, report: ^j.Object) {
 	require(len(addresses) == 2, "expected two peer addresses")
 	interop_record(report, {native, fixtures, addresses[0], addresses[1]}, work, "native", 40*time.Second)
 	interop_record_child(report, pair.server, pair.args, work, pair.label, 25*time.Second, fmt.tprintf("%s\n", pair.line))
+	interop_check_manifest(report, before, source, fixtures)
+}
+
+interop_zero_rtt :: proc(work: string, report: ^j.Object) {
+	source := join(ROOT, "tests/e2e/quic/zero_rtt")
+	fixtures := join(ROOT, "tests/tls/testdata/mtls")
+	before := interop_manifest(source, fixtures, os.args[1])
+	put(report, "cases", array())
+	python := interop_quic_version(work, report, true)
+	peer := join(source, "peer.py")
+	native := join(work, "native")
+	interop_matrix_build(report, source, native, work, true, 120*time.Second)
+	for family in ([]string{"nativeHTTP3/aioquic", "Surf/aioquic", "aioquic/Saba", "nativeHTTP3/Saba"}) {
+		scenarios: []string
+		switch family {
+		case "nativeHTTP3/aioquic": scenarios = {"accepted", "reject", "retry", "large", "large-retry"}
+		case "Surf/aioquic": scenarios = {"accepted", "reject", "default"}
+		case "aioquic/Saba": scenarios = {"accepted", "replay", "deny", "default", "mtls", "zero"}
+		case "nativeHTTP3/Saba": scenarios = {"retry", "large", "large-retry"}
+		}
+		for scenario in scenarios {
+			name := fmt.tprintf("%s/%s", family, scenario)
+			server: []string = {native, fixtures, "server", scenario}
+			if strings.has_suffix(family, "/aioquic") {
+				server = {python, peer, "server", "--fixtures", fixtures, "--scenario", scenario}
+			}
+			pair := interop_pair(work, name, server, 20*time.Second)
+			mode := fmt.tprintf("surf-%s", scenario) if family == "Surf/aioquic" else scenario
+			client: []string = {native, fixtures, pair.endpoint, mode}
+			if family == "aioquic/Saba" {
+				port := strings.last_index(pair.endpoint, ":")
+				require(port >= 0, "missing Saba port")
+				client = {python, peer, "client", "--fixtures", fixtures, "--port", pair.endpoint[port+1:], "--scenario", scenario}
+			}
+			label, _ := strings.replace_all(name, "/", "-", context.temp_allocator)
+			interop_record(report, client, work, fmt.tprintf("%s-client", label), 40*time.Second)
+			interop_paired(report, pair, 25*time.Second)
+		}
+	}
+	require(len(report^["cases"].(j.Array)) == 17, "expected 17 QUIC 0-RTT cases")
 	interop_check_manifest(report, before, source, fixtures)
 }
