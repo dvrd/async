@@ -193,6 +193,8 @@ Connection :: struct {
 	pings:                                       int,
 	update_from:                                 u64,
 	await_update:                                bool,
+	// The peer moved to a key phase our send keys must still follow.
+	follow_peer_update:                          bool,
 	udp_hold:                                    [MAX_DATAGRAM]u8,
 	udp_hold_len:                                int,
 	udp_hold_eliciting:                          bool,
@@ -848,6 +850,12 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 		}
 	}
 	if c.hs.one_rtt_read.update_pending {
+		// The peer moved to a new key phase. If our send keys are not on it,
+		// follow it (RFC 9001 section 6.2), as soon as our own previous
+		// update is confirmed.
+		if c.hs.one_rtt_write.phase != c.hs.one_rtt_read.phase {
+			c.follow_peer_update = true
+		}
 		_ = quic.packet_keys_confirm_update(&c.hs.one_rtt_read)
 	}
 	if c.await_update {
@@ -857,6 +865,15 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 				c.await_update = false
 			}
 		}
+	}
+	if c.follow_peer_update && !c.hs.one_rtt_write.update_pending {
+		if quic.handshake_advance_one_rtt(&c.hs) != .None {
+			c.reason = "key update"
+			return .Protocol
+		}
+		c.follow_peer_update = false
+		c.update_from = c.model.spaces[int(harness.Space.Application)].next_send
+		c.await_update = true
 	}
 	if e := advance_crypto(c); e != .None {
 		return e
