@@ -85,6 +85,8 @@ Brotli_Error :: enum {
 	Invalid_Dictionary_Reference,
 	Invalid_Padding,
 	Trailing_Data,
+	// The prefix codes a meta-block declares need more than `max_table_bytes`.
+	Table_Limit,
 }
 
 E_General :: compress.General_Error
@@ -147,6 +149,14 @@ LITERAL_TABLE_SIZE :: 630
 SMALL_TABLE_SIZE   :: 662
 LARGE_TABLE_SIZE   :: 1080
 
+// Default bound on the prefix-code tables of one meta-block. A meta-block may
+// declare up to 256 trees of each kind, which would need about 2.9 MiB from a
+// header of about 100 bytes.
+DEFAULT_MAX_TABLE_BYTES :: 512 * 1024
+
+// Default bound on the output of `decompress`.
+DEFAULT_MAX_OUTPUT_SIZE :: 64 * 1024 * 1024
+
 // Prefix code table entry. In the root table an entry with `bits` above
 // ROOT_BITS points at a second-level table that starts at `value` and is
 // indexed by the next `bits - ROOT_BITS` bits.
@@ -176,6 +186,8 @@ Load_Decoder :: struct {
 	short:         bool,
 	// Most bytes the output may hold.
 	limit:         int,
+	// Most bytes the prefix-code tables of one meta-block may hold.
+	table_limit:   int,
 	literal:       Block_State,
 	command:       Block_State,
 	distance:      Block_State,
@@ -199,22 +211,28 @@ command_entry :: proc(symbol: int) -> Command_Entry {
 decompress :: proc{decompress_from_bytes, decompress_from_context}
 
 // Decodes the complete Brotli stream `input` into `output`, which is
-// overwritten and grown as needed with `allocator`.
-decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, max_output_size := compress.COMPRESS_OUTPUT_ALLOCATE_MAX, allocator := context.allocator) -> (err: Error) {
+// overwritten and grown as needed with `allocator`. The limits are those of
+// `decompress_from_context`; the output is at most 64 MiB unless
+// `max_output_size` says otherwise.
+decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, max_output_size := DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
 	input := input
 	ctx := compress.init_context_from_slice(&input, output = output)
 
-	return decompress_from_context(&ctx, expected_output_size, max_output_size, allocator)
+	return decompress_from_context(&ctx, expected_output_size, max_output_size, allocator, max_table_bytes)
 }
 
 // Decodes one complete Brotli stream from `z` into `z.output`, which is
 // overwritten. Bytes after the end of the stream are an error.
 //
-// The output never exceeds `max_output_size`, nor `expected_output_size` (or
-// `z.size_unpacked`) when that is positive: a stream that holds more fails
-// with `.Output_Too_Short`. What was decoded before an error stays in
+// The output never exceeds `max_output_size` (64 MiB unless given), nor
+// `expected_output_size` (or `z.size_unpacked`) when that is positive: a
+// stream that holds more fails with `.Output_Too_Short`. The output grows with the data decoded, not with
+// the lengths the stream declares. What was decoded before an error stays in
 // `z.output`.
-decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, max_output_size := compress.COMPRESS_OUTPUT_ALLOCATE_MAX, allocator := context.allocator) -> (err: Error) {
+//
+// The prefix-code tables of one meta-block never exceed `max_table_bytes`: a
+// meta-block that declares more trees fails with `.Table_Limit`.
+decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, max_output_size := DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
 	context.allocator = allocator
 
 	if z.output == nil || max_output_size < 0 {
@@ -245,6 +263,7 @@ decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1
 	defer delete(d.tables)
 
 	d.limit = limit
+	d.table_limit = max_table_bytes
 	d.tables = make([dynamic]Entry) or_return
 
 	for &entry, symbol in d.commands {
@@ -836,7 +855,6 @@ decode_stream :: proc(z: ^compress.Context, d: ^Load_Decoder) -> Error {
 			continue
 		}
 
-		reserve_output(z, d, length) or_return
 		decode_meta_block(z, d, length, window_max, &distances, dictionary_offsets[:]) or_return
 	}
 
@@ -949,7 +967,13 @@ decode_meta_block :: proc(
 
 	command_base := literal_trees * LITERAL_TABLE_SIZE
 	distance_base := command_base + command_trees * LARGE_TABLE_SIZE
-	resize(&d.tables, distance_base + distance_trees * LARGE_TABLE_SIZE) or_return
+	total := distance_base + distance_trees * LARGE_TABLE_SIZE
+
+	if total * size_of(Entry) > d.table_limit {
+		return E_Brotli.Table_Limit
+	}
+
+	resize(&d.tables, total) or_return
 
 	tables := d.tables[:]
 	distance_alphabet := 16 + direct + 48 << postfix
@@ -1000,6 +1024,13 @@ decode_meta_block :: proc(
 		if insert_length > remaining {
 			return E_Brotli.Invalid_Command
 		}
+
+		// Output grows with the commands decoded, not with the length the
+		// header declares. The reservation covers the literals and any copy,
+		// which must fit in the meta-block; a longer copy is rejected below.
+		z.bytes_written = i64(position)
+		reserve_output(z, d, min(insert_length + copy_length, remaining)) or_return
+		out = z.output[:]
 
 		remaining -= insert_length
 
@@ -1111,6 +1142,11 @@ decode_meta_block :: proc(
 			if produced > remaining {
 				return E_Brotli.Invalid_Dictionary_Reference
 			}
+
+			// A transformed word can be longer than the copy length reserved above.
+			z.bytes_written = i64(position)
+			reserve_output(z, d, produced) or_return
+			out = z.output[:]
 
 			copy(out[position:], word[:produced])
 			position += produced

@@ -97,12 +97,13 @@ Code_Target :: enum u8 {
 }
 
 // The decoder borrows `window` for its whole life and owns `tables`, which
-// grows to at most 2.9 MiB (prefix codes of one meta-block) from the allocator
-// given to decoder_init. It retains no input or output slice. Call
+// grows to at most `max_table_bytes` (prefix codes of one meta-block) from the
+// allocator given to decoder_init. It retains no input or output slice. Call
 // decoder_destroy to release the tables.
 Decoder :: struct {
 	window:                    []u8,
 	tables:                    [dynamic]Entry,
+	max_table_bytes:           int,
 	max_encoded_bytes:         u64,
 	max_decoded_bytes:         u64,
 	encoded_bytes:             u64,
@@ -202,11 +203,16 @@ Decoder :: struct {
 // A stream whose WBITS needs more than len(window) - 15 bytes of history ends
 // with Invalid_Config in decoder_step. Reinitializing keeps the table storage
 // (and its allocator) of an initialized decoder.
+//
+// A meta-block whose prefix codes need more than `max_table_bytes` of tables
+// ends with Memory_Limit; a table allocation that fails ends with
+// Allocation_Failed.
 decoder_init :: proc(
 	d: ^Decoder,
 	window: []u8,
 	max_encoded_bytes, max_decoded_bytes: u64,
 	allocator := context.allocator,
+	max_table_bytes := DEFAULT_MAX_TABLE_BYTES,
 ) -> step.Decode_Error {
 	if d == nil {
 		return .Invalid_State
@@ -227,6 +233,7 @@ decoder_init :: proc(
 	d^ = Decoder {
 		window            = window,
 		tables            = tables,
+		max_table_bytes   = max_table_bytes,
 		max_encoded_bytes = max_encoded_bytes,
 		max_decoded_bytes = max_decoded_bytes,
 		phase             = .Window_1,
@@ -1034,9 +1041,14 @@ decoder_step :: proc(
 			d.distance_base = d.command_base + d.command_trees * LARGE_TABLE_SIZE
 			total := d.distance_base + d.distance_trees * LARGE_TABLE_SIZE
 
+			if total * size_of(Entry) > d.max_table_bytes {
+				r.err = .Memory_Limit
+				break
+			}
+
 			if total > len(d.tables) {
 				if resize(&d.tables, total) != nil {
-					r.err = .Invalid_State
+					r.err = .Allocation_Failed
 					break
 				}
 			}

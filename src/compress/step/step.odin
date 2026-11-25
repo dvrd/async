@@ -35,6 +35,8 @@ Decode_Error :: enum {
 	Metadata_Limit,
 	Member_Limit,
 	Trailing_Data,
+	Allocation_Failed,
+	Memory_Limit,
 }
 Decode_Result :: struct {
 	consumed, produced, work: int,
