@@ -1,0 +1,434 @@
+{
+  "source": "https://www.rfc-editor.org/rfc/rfc7541.txt",
+  "source_sha256": "2239d7f8fb839b69ae2e928e685559b11376888269f131512197a0e3bacf7f7a",
+  "vectors": [
+    {
+      "section": "C.2.1",
+      "wire": "400a637573746f6d2d6b65790d637573746f6d2d686561646572",
+      "fields": [
+        {
+          "name": "custom-key",
+          "value": "custom-header",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": false
+    },
+    {
+      "section": "C.2.2",
+      "wire": "040c2f73616d706c652f70617468",
+      "fields": [
+        {
+          "name": ":path",
+          "value": "/sample/path",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": false
+    },
+    {
+      "section": "C.2.3",
+      "wire": "100870617373776f726406736563726574",
+      "fields": [
+        {
+          "name": "password",
+          "value": "secret",
+          "never_indexed": true
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": false
+    },
+    {
+      "section": "C.2.4",
+      "wire": "82",
+      "fields": [
+        {
+          "name": ":method",
+          "value": "GET",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": false
+    },
+    {
+      "section": "C.3.1",
+      "wire": "828684410f7777772e6578616d706c652e636f6d",
+      "fields": [
+        {
+          "name": ":method",
+          "value": "GET",
+          "never_indexed": false
+        },
+        {
+          "name": ":scheme",
+          "value": "http",
+          "never_indexed": false
+        },
+        {
+          "name": ":path",
+          "value": "/",
+          "never_indexed": false
+        },
+        {
+          "name": ":authority",
+          "value": "www.example.com",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": false
+    },
+    {
+      "section": "C.3.2",
+      "wire": "828684be58086e6f2d6361636865",
+      "fields": [
+        {
+          "name": ":method",
+          "value": "GET",
+          "never_indexed": false
+        },
+        {
+          "name": ":scheme",
+          "value": "http",
+          "never_indexed": false
+        },
+        {
+          "name": ":path",
+          "value": "/",
+          "never_indexed": false
+        },
+        {
+          "name": ":authority",
+          "value": "www.example.com",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "no-cache",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": false
+    },
+    {
+      "section": "C.3.3",
+      "wire": "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565",
+      "fields": [
+        {
+          "name": ":method",
+          "value": "GET",
+          "never_indexed": false
+        },
+        {
+          "name": ":scheme",
+          "value": "https",
+          "never_indexed": false
+        },
+        {
+          "name": ":path",
+          "value": "/index.html",
+          "never_indexed": false
+        },
+        {
+          "name": ":authority",
+          "value": "www.example.com",
+          "never_indexed": false
+        },
+        {
+          "name": "custom-key",
+          "value": "custom-value",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": false
+    },
+    {
+      "section": "C.4.1",
+      "wire": "828684418cf1e3c2e5f23a6ba0ab90f4ff",
+      "fields": [
+        {
+          "name": ":method",
+          "value": "GET",
+          "never_indexed": false
+        },
+        {
+          "name": ":scheme",
+          "value": "http",
+          "never_indexed": false
+        },
+        {
+          "name": ":path",
+          "value": "/",
+          "never_indexed": false
+        },
+        {
+          "name": ":authority",
+          "value": "www.example.com",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": true
+    },
+    {
+      "section": "C.4.2",
+      "wire": "828684be5886a8eb10649cbf",
+      "fields": [
+        {
+          "name": ":method",
+          "value": "GET",
+          "never_indexed": false
+        },
+        {
+          "name": ":scheme",
+          "value": "http",
+          "never_indexed": false
+        },
+        {
+          "name": ":path",
+          "value": "/",
+          "never_indexed": false
+        },
+        {
+          "name": ":authority",
+          "value": "www.example.com",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "no-cache",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": true
+    },
+    {
+      "section": "C.4.3",
+      "wire": "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf",
+      "fields": [
+        {
+          "name": ":method",
+          "value": "GET",
+          "never_indexed": false
+        },
+        {
+          "name": ":scheme",
+          "value": "https",
+          "never_indexed": false
+        },
+        {
+          "name": ":path",
+          "value": "/index.html",
+          "never_indexed": false
+        },
+        {
+          "name": ":authority",
+          "value": "www.example.com",
+          "never_indexed": false
+        },
+        {
+          "name": "custom-key",
+          "value": "custom-value",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 4096,
+      "huffman": true
+    },
+    {
+      "section": "C.5.1",
+      "wire": "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d",
+      "fields": [
+        {
+          "name": ":status",
+          "value": "302",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "private",
+          "never_indexed": false
+        },
+        {
+          "name": "date",
+          "value": "Mon, 21 Oct 2013 20:13:21 GMT",
+          "never_indexed": false
+        },
+        {
+          "name": "location",
+          "value": "https://www.example.com",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 256,
+      "huffman": false
+    },
+    {
+      "section": "C.5.2",
+      "wire": "4803333037c1c0bf",
+      "fields": [
+        {
+          "name": ":status",
+          "value": "307",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "private",
+          "never_indexed": false
+        },
+        {
+          "name": "date",
+          "value": "Mon, 21 Oct 2013 20:13:21 GMT",
+          "never_indexed": false
+        },
+        {
+          "name": "location",
+          "value": "https://www.example.com",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 256,
+      "huffman": false
+    },
+    {
+      "section": "C.5.3",
+      "wire": "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31",
+      "fields": [
+        {
+          "name": ":status",
+          "value": "200",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "private",
+          "never_indexed": false
+        },
+        {
+          "name": "date",
+          "value": "Mon, 21 Oct 2013 20:13:22 GMT",
+          "never_indexed": false
+        },
+        {
+          "name": "location",
+          "value": "https://www.example.com",
+          "never_indexed": false
+        },
+        {
+          "name": "content-encoding",
+          "value": "gzip",
+          "never_indexed": false
+        },
+        {
+          "name": "set-cookie",
+          "value": "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 256,
+      "huffman": false
+    },
+    {
+      "section": "C.6.1",
+      "wire": "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+      "fields": [
+        {
+          "name": ":status",
+          "value": "302",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "private",
+          "never_indexed": false
+        },
+        {
+          "name": "date",
+          "value": "Mon, 21 Oct 2013 20:13:21 GMT",
+          "never_indexed": false
+        },
+        {
+          "name": "location",
+          "value": "https://www.example.com",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 256,
+      "huffman": true
+    },
+    {
+      "section": "C.6.2",
+      "wire": "4883640effc1c0bf",
+      "fields": [
+        {
+          "name": ":status",
+          "value": "307",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "private",
+          "never_indexed": false
+        },
+        {
+          "name": "date",
+          "value": "Mon, 21 Oct 2013 20:13:21 GMT",
+          "never_indexed": false
+        },
+        {
+          "name": "location",
+          "value": "https://www.example.com",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 256,
+      "huffman": true
+    },
+    {
+      "section": "C.6.3",
+      "wire": "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007",
+      "fields": [
+        {
+          "name": ":status",
+          "value": "200",
+          "never_indexed": false
+        },
+        {
+          "name": "cache-control",
+          "value": "private",
+          "never_indexed": false
+        },
+        {
+          "name": "date",
+          "value": "Mon, 21 Oct 2013 20:13:22 GMT",
+          "never_indexed": false
+        },
+        {
+          "name": "location",
+          "value": "https://www.example.com",
+          "never_indexed": false
+        },
+        {
+          "name": "content-encoding",
+          "value": "gzip",
+          "never_indexed": false
+        },
+        {
+          "name": "set-cookie",
+          "value": "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
+          "never_indexed": false
+        }
+      ],
+      "initial_table_bytes": 256,
+      "huffman": true
+    }
+  ]
+}
