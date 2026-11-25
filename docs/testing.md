@@ -11,7 +11,7 @@ Run `task check` for every suite. `task test:odin -- --unit` runs only the unit 
 | `tests/<module>/`, `tests/e2e/<module>/` | Tests of a module package: `tls`, `quic`, `http`, `websocket`, `compress`, `mem/budget`, `mem/owned`, `sync/budget` and their subpackages |
 | `tools/harness/` | The suite runner and the gate, load and profile controllers |
 
-Each source file of the runtime packages (`src/*.odin`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`.
+Each source file of the runtime packages (`src/*.odin`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
 
 ## Modules
 

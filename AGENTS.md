@@ -8,6 +8,7 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 
 ## Before you start
 
+- Packages under `src/` are capsules with layers (`docs/architecture.md`); `task test` fails on an import that breaks them.
 - The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
 - Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
 - `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--e2e`).
