@@ -777,6 +777,37 @@ parse_accepts_two_crypto_frames :: proc(t: ^testing.T) {
 }
 
 @(test)
+parse_accepts_two_reset_stream_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for id in ([2]u64{0, 4}) {
+		frame[at] = 0x04
+		at += 1
+		at, _ = put_varint(frame[:], at, id)
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.reset_n, 2)
+}
+
+@(test)
+parse_accepts_two_stop_sending_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for id in ([2]u64{0, 4}) {
+		frame[at] = 0x05
+		at += 1
+		at, _ = put_varint(frame[:], at, id)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.stop_n, 2)
+}
+
+@(test)
 path_candidate_budget_expiry_and_active_path_survive_exhaustion :: proc(t: ^testing.T) {
 	c: Connection
 	cid_fixture(&c)

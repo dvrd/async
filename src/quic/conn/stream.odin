@@ -1252,6 +1252,14 @@ Crypto_Frame :: struct {
 	data: []u8,
 }
 
+Reset_Frame :: struct {
+	id, final, error: u64,
+}
+
+Stop_Frame :: struct {
+	id, error: u64,
+}
+
 CID_Frame :: struct {
 	sequence, retire_prior_to: u64,
 	id:                        []u8,
@@ -1277,6 +1285,10 @@ Parsed :: struct {
 	credit_n:                                      int,
 	cryptos:                                       [32]Crypto_Frame,
 	crypto_n:                                      int,
+	resets:                                        [32]Reset_Frame,
+	reset_n:                                       int,
+	stops:                                         [32]Stop_Frame,
+	stop_n:                                        int,
 	control_eliciting:                             bool,
 	path_challenge:                                bool,
 	path_token:                                    [8]u8,
@@ -1539,14 +1551,17 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			final, at, ok = take_varint(src, at)
-			if !ok || parsed.reset {
+			if !ok || parsed.reset_n == len(parsed.resets) {
 				return {}, false
 			}
-			_ = app
-			parsed.reset = true
-			parsed.reset_id = id
-			parsed.reset_error = app
-			parsed.reset_final = final
+			parsed.resets[parsed.reset_n] = {id, final, app}
+			parsed.reset_n += 1
+			if !parsed.reset {
+				parsed.reset = true
+				parsed.reset_id = id
+				parsed.reset_error = app
+				parsed.reset_final = final
+			}
 		case 0x05:
 			at += 1
 			id, app: u64
@@ -1555,13 +1570,16 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			app, at, ok = take_varint(src, at)
-			if !ok || parsed.stop {
+			if !ok || parsed.stop_n == len(parsed.stops) {
 				return {}, false
 			}
-			_ = app
-			parsed.stop = true
-			parsed.stop_id = id
-			parsed.stop_error = app
+			parsed.stops[parsed.stop_n] = {id, app}
+			parsed.stop_n += 1
+			if !parsed.stop {
+				parsed.stop = true
+				parsed.stop_id = id
+				parsed.stop_error = app
+			}
 		case 0x06:
 			at += 1
 			off, n: u64

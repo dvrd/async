@@ -1571,34 +1571,39 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 		}
 	}
 
-	if parsed.reset {
-		buf, closed, err := peer_record(c, parsed.reset_id)
+	for ri in 0 ..< parsed.reset_n {
+		f := parsed.resets[ri]
+		buf, closed, err := peer_record(c, f.id)
 		if err != .None {
 			fail(c, "reset stream")
 			return err
 		}
 		if !closed {
-			if e := harness.stream_receive_reset(&c.model, parsed.reset_id, parsed.reset_final); e != .None {
+			if e := harness.stream_receive_reset(&c.model, f.id, f.final); e != .None {
 				return map_harness(e)
 			}
 			buf.recv_reset = true
-			buf.recv_reset_error = parsed.reset_error
-			buf.recv_final = parsed.reset_final
+			buf.recv_reset_error = f.error
+			buf.recv_final = f.final
 			buf.recv_n = 0
 			buf.recv_held = 0
 			win_clear(c, buf, .Recv)
 		}
 	}
-	if parsed.stop && !stream_closed(c, parsed.stop_id) {
-		if !send_direction(c, parsed.stop_id) || find_buf(c, parsed.stop_id) == nil {
+	for si in 0 ..< parsed.stop_n {
+		f := parsed.stops[si]
+		if stream_closed(c, f.id) {
+			continue
+		}
+		if !send_direction(c, f.id) || find_buf(c, f.id) == nil {
 			c.reason = "STOP_SENDING direction"
 			return .Protocol
 		}
-		if buf := find_buf(c, parsed.stop_id); buf != nil {
+		if buf := find_buf(c, f.id); buf != nil {
 			buf.stop = true
-			buf.received_stop_error = parsed.stop_error
+			buf.received_stop_error = f.error
 			if !buf.reset {
-				buf.reset_error = parsed.stop_error
+				buf.reset_error = f.error
 			}
 			buf.reset = true
 			buf.reset_final = buf.send_base + u64(buf.n)
