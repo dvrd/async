@@ -114,6 +114,75 @@ compiler_root :: proc() -> string {
 	return strings.trim_right(strings.trim_space(string(output)), "/")
 }
 
+// run_text runs a command and returns its trimmed standard output.
+run_text :: proc(command: []string) -> (string, bool) {
+	state, output, errors, error := os.process_exec({command = command}, context.allocator)
+	defer delete(errors)
+
+	if error != nil || state.exit_code != 0 {
+		return "", false
+	}
+
+	return strings.trim_space(string(output)), true
+}
+
+// binary_sha extracts the commit after the colon in `odin version`.
+binary_sha :: proc(version: string) -> string {
+	index := strings.last_index_byte(version, ':')
+
+	if index < 0 {
+		return ""
+	}
+
+	return version[index + 1:]
+}
+
+binary_matches :: proc(version, pin: string) -> bool {
+	sha := binary_sha(version)
+	return sha != "" && strings.has_prefix(pin, sha)
+}
+
+// odin_pin_check says whether the Odin fork and compiler match the commit in
+// <repository>/ODIN_COMMIT, which CI tests with. ASYNC_STRICT_ODIN=1 makes a
+// mismatch fatal.
+odin_pin_check :: proc(repository: string) {
+	strict := os.get_env("ASYNC_STRICT_ODIN", context.temp_allocator) == "1"
+
+	data, read_error := os.read_entire_file(join(repository, "ODIN_COMMIT"), context.allocator)
+
+	if read_error != nil {
+		fmt.println("No ODIN_COMMIT: the Odin fork commit is not pinned")
+		return
+	}
+
+	pin := strings.trim_space(string(data))
+	fork := compiler_root()
+	head, known := run_text({"git", "-C", fork, "rev-parse", "HEAD"})
+
+	if !known {
+		fmt.printfln("Odin fork commit unknown; pinned %s", pin)
+		return
+	}
+
+	message: string
+
+	if head != pin {
+		message = fmt.tprintf("Odin fork at %s, pinned %s: results may differ from CI", head, pin)
+	} else if version, ok := run_text({compiler(), "version"}); ok && !binary_matches(version, pin) {
+		message = fmt.tprintf("Odin binary built from %s, pinned %s: rebuild the compiler", binary_sha(version), pin)
+	} else if status, _ := run_text({"git", "-C", fork, "status", "--porcelain", "--untracked-files=no"}); status != "" {
+		message = fmt.tprintf("Odin fork at %s with uncommitted changes", pin)
+	}
+
+	if message == "" {
+		fmt.printfln("Odin fork at %s (pinned)", pin)
+	} else if strict {
+		stop(2, "%s", message)
+	} else {
+		fmt.println(message)
+	}
+}
+
 // A child in its own process group, so a timeout or an interrupt also stops
 // the test binary that the compiler started.
 interrupt: posix.Signal
@@ -682,6 +751,7 @@ test_main :: proc() {
 
 	names := stage_dependencies(repository, shared, dependency_source, compiler_root())
 	fmt.printfln("Library %s from %s/src; dependencies from %s:%s", LIBRARY, root, dependency_source, names)
+	odin_pin_check(root)
 
 	// A suite that builds its own fixture programs invokes $ODIN: give it a
 	// compiler that sees the staged collection.
