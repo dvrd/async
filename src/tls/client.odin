@@ -1724,7 +1724,7 @@ async_idle_state :: proc(conn: ^Async_Conn) -> Async_Idle_State {
 	// These directions cannot process another old-key record. Do not invoke
 	// protection_state_validate: its key-usage failure path mutates the owner.
 	if state.send.seq >= record_protection_limit(&state.send) ||
-	   state.receive.seq >= record_protection_limit(&state.receive) {
+	   state.receive.seq >= record_receive_limit(&state.receive) {
 		return .Closed
 	}
 	if conn.handshake_op != nil ||

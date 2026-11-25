@@ -1,5 +1,6 @@
 package tls
 
+import "core:crypto/aead"
 import "core:crypto/x25519"
 import "core:fmt"
 import "core:mem"
@@ -275,6 +276,36 @@ tcp_test_record :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection
 	n, e := engine_record_seal(protection, wire[:], kind, body)
 	assert(e == .None)
 	append(&stream.input, ..wire[:n])
+	tcp_test_wake(stream)
+}
+
+// engine_record_seal without protection_state_validate: a peer that ignores
+// the rekey bound, as most TLS stacks do.
+tcp_test_record_past_limit :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection, kind: TLS_Content_Type, body: []u8) {
+	assert(protection.initialized && protection.failure == .None)
+	assert(protection_content_validate(kind, len(body)) == .None)
+	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+	inner_size := len(body) + 1
+	encrypted_size := inner_size + GCM_TAG_SIZE
+	wire_size := RECORD_HEADER_SIZE + encrypted_size
+	header := record_header_encode(
+		{content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = u16(encrypted_size)},
+	)
+	copy(wire[:RECORD_HEADER_SIZE], header[:])
+	inner := wire[RECORD_HEADER_SIZE:][:inner_size]
+	copy(inner, body)
+	inner[len(body)] = u8(kind)
+	nonce := protection_nonce(protection)
+	aead.seal_ctx(
+		&protection.ctx,
+		inner,
+		wire[RECORD_HEADER_SIZE + inner_size:wire_size],
+		nonce[:],
+		wire[:RECORD_HEADER_SIZE],
+		inner,
+	)
+	protection.seq += 1
+	append(&stream.input, ..wire[:wire_size])
 	tcp_test_wake(stream)
 }
 
@@ -568,6 +599,75 @@ server_async_key_update_role_order_and_boundaries :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x01")
 	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 2)
 	testing.expect_value(t, server_async_stats(&s).received_key_updates, 1)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// The rekey bound binds the sender (RFC 8446 section 5.5). A peer that keeps
+// its key past it is still accepted until the abort bound.
+@(test)
+server_async_peer_records_past_the_rekey_bound_are_accepted :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	server_async_keys(&s).read.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	peer.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_record_past_limit(&stream, &peer, .Application_Data, []u8{1, 2})
+	tcp_test_record_past_limit(&stream, &peer, .Application_Data, []u8{3, 4})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02")
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 2)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x03\x04")
+	testing.expect_value(t, server_async_keys(&s).read.seq, AEAD_REKEY_SEQ[.AES_GCM_128] + 1)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Most TLS stacks never rekey on their own, so the server asks the peer to
+// once the peer's key reaches the rekey bound.
+@(test)
+server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	server_async_keys(&s).read.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	peer.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	at := len(stream.output)
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{5, 6})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x05\x06")
+	testing.expect(t, len(stream.output) > at, "no KeyUpdate sent")
+	plain: [128]u8
+	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
+	testing.expect_value(t, e, .None)
+	testing.expect_value(t, kind, .Handshake)
+	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x01")
+	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 1)
 	tcp_test_close(t, &s, &stream, &a)
 }
 

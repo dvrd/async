@@ -229,7 +229,7 @@ async_idle_terminal_state_precedes_busy_and_never_means_callbacks_drained :: pro
 		case 7:
 			c.protocol.application.send.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
 		case 8:
-			c.protocol.application.receive.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
+			c.protocol.application.receive.seq = AEAD_ABORT_SEQ[.AES_GCM_128]
 		}
 		idle_test_expect(t, &c, .Closed)
 	}

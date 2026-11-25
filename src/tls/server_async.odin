@@ -136,6 +136,7 @@ Server_Async_Conn :: struct {
 	_post:                                                              [5]u8,
 	_post_used:                                                         int,
 	_key_update_pending, _key_update_request:                           bool,
+	_peer_rekey_requested:                                              bool,
 	_alpn:                                                              [255]u8,
 	_name:                                                              [253]u8,
 	_alpn_size, _name_size:                                             int,
@@ -1232,6 +1233,7 @@ server_async_rotate :: proc(s: ^Server_Async_Conn, direction: Server_Handshake_D
 	update_connection_secret(&keys.application, direction == .Write)
 	if direction == .Read {
 		record_protection_init(&keys.read, &keys.application.client_aead)
+		s._peer_rekey_requested = false
 	} else {
 		record_protection_init(&keys.write, &keys.application.server_aead)
 	}
@@ -1351,6 +1353,12 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		return
 	}
 	keys := server_async_keys(s)
+	// The peer reached its rekey bound: ask it once per key to update, before
+	// it reaches the abort bound where its records are refused.
+	if !s._peer_rekey_requested && keys.read.seq >= record_protection_limit(&keys.read) && record_protection_can_rekey(&keys.read) {
+		s._key_update_pending, s._key_update_request = true, true
+		s._peer_rekey_requested = true
+	}
 	if s._key_update_pending || s._write_op != nil && keys.write.seq >= record_protection_limit(&keys.write) - 1 {
 		request := u8(1) if s._key_update_request else u8(0)
 		s._key_update_pending, s._key_update_request = false, false
