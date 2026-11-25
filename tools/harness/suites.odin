@@ -39,6 +39,7 @@ MODULE_OWNERS :: [?]string {
 	"http/v3",
 	"compress",
 	"compress/incremental",
+	"websocket",
 	"mem/budget",
 	"mem/owned",
 	"sync/budget",
