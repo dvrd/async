@@ -4,6 +4,9 @@
 *.obj
 *.exe
 *.bin
+# Data the compress module and its tests load
+!src/compress/brotli/dictionary.bin
+!tests/e2e/compress/incremental/testdata/**/*.bin
 *.a
 *.dylib
 *.so

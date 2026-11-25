@@ -18,6 +18,42 @@ SUITE_TIMEOUT :: 300 * time.Second
 // tests have their own tasks.
 SUITE_OWNERS :: [?]string{"", "connection", "offload", "signal"}
 
+// Module packages keep the test layout they were written with: unit tests
+// grouped by topic in tests/<package>/, not one file for each source file.
+MODULE_OWNERS :: [?]string {
+	"tls",
+	"tls/credentials",
+	"tls/credentials/store",
+	"quic",
+	"quic/conn",
+	"quic/ecn",
+	"quic/harness",
+	"quic/idle",
+	"quic/sim",
+	"http",
+	"http/exchange",
+	"http/v1",
+	"http/v2",
+	"http/v2/hpack",
+	"http/v2/interop",
+	"http/v3",
+	"compress",
+	"compress/incremental",
+	"mem/budget",
+	"mem/owned",
+	"sync/budget",
+}
+
+// suite_owners lists every package that owns a suite.
+suite_owners :: proc() -> []string {
+	@(static) owners: [len(SUITE_OWNERS) + len(MODULE_OWNERS)]string
+	runtime := SUITE_OWNERS
+	modules := MODULE_OWNERS
+	copy(owners[:], runtime[:])
+	copy(owners[len(runtime):], modules[:])
+	return owners[:]
+}
+
 Suite :: struct {
 	relative: string,
 	owner:    string,
@@ -463,7 +499,8 @@ odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 	return names
 }
 
-// layout_valid requires exactly one unit test file for each source file.
+// layout_valid requires exactly one unit test file for each source file of a
+// runtime package. Module packages are exempt.
 layout_valid :: proc(root: string) -> bool {
 	valid := true
 
@@ -499,7 +536,7 @@ layout_valid :: proc(root: string) -> bool {
 select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite {
 	suites: [dynamic]Suite
 
-	for owner in SUITE_OWNERS {
+	for owner in suite_owners() {
 		if selected != "all" && selected != owner {
 			continue
 		}
@@ -603,9 +640,12 @@ test_main :: proc() {
 	}
 
 	repository := strings.concatenate({work, "/repository"})
-	shared := strings.concatenate({work, "/shared"})
+	// The collection is the staged repository itself, with the library linked
+	// beside src/ at the same depth. A unit test compiled through the
+	// collection (shared:async/<package>) then resolves a relative #load the
+	// same way it does when compiled through src/<package>.
+	shared := repository
 	stage_tree(root, repository)
-	require(os.make_directory_all(shared) == nil, "shared collection staging failed")
 	require(
 		os.symlink(strings.concatenate({repository, "/src"}), strings.concatenate({shared, "/", LIBRARY})) == nil,
 		"library staging failed",
@@ -618,9 +658,23 @@ test_main :: proc() {
 	names := stage_dependencies(repository, shared, dependency_source, compiler_root())
 	fmt.printfln("Library %s from %s/src; dependencies from %s:%s", LIBRARY, root, dependency_source, names)
 
+	// A suite that builds its own fixture programs invokes $ODIN: give it a
+	// compiler that sees the staged collection.
+	real := compiler()
+	wrapper := strings.concatenate({work, "/odin"})
+	script := fmt.aprintf(
+		"#!/bin/sh\ncase \"$1\" in version|root) exec '%s' \"$@\" ;; esac\nexec '%s' \"$@\" '-collection:shared=%s'\n",
+		real,
+		real,
+		shared,
+	)
+	require(os.write_entire_file(wrapper, transmute([]u8)script) == nil, "compiler wrapper write")
+	require(posix.chmod(strings.clone_to_cstring(wrapper), {.IRUSR, .IWUSR, .IXUSR}) == .OK, "compiler wrapper mode")
+	require(os.set_env("ODIN", wrapper) == nil, "compiler wrapper selection")
+
 	// Unit tests compile inside their package: tests/ into src/ and
 	// tests/<package>/ into src/<package>/.
-	for owner in SUITE_OWNERS {
+	for owner in suite_owners() {
 		directory := join(repository, unit_directory(owner))
 		target := package_directory(repository, owner)
 		tests := odin_files(directory, true)
