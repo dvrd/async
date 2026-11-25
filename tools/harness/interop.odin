@@ -96,6 +96,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-tls-tcp":
+		interop_tcp(work, &report)
 	case "interop-tls-flight":
 		interop_flight(work, &report)
 	case:
@@ -247,4 +249,153 @@ interop_flight :: proc(work: string, report: ^j.Object) {
 			interop_case(report, name, interop_output({peer, binary, c, k, work}, work, name))
 		}
 	}
+}
+
+Interop_TCP_Case :: struct {
+	name, cert, key, groups, mode: string,
+	count: int,
+}
+
+INTEROP_TCP_CASES := [?]Interop_TCP_Case{
+	{"go-x25519", "rsa2048-valid.pem", "rsa2048.pem", "", "normal", 1},
+	{"go-rsa4096", "rsa4096-valid.pem", "rsa4096.pem", "", "normal", 1},
+	{"go-chain16", "@chain", "rsa2048.pem", "", "normal", 1},
+	{"go-p256", "rsa2048-valid.pem", "rsa2048.pem", "", "p256", 1},
+	{"go-retry", "rsa2048-valid.pem", "rsa2048.pem", "", "retry", 1},
+	{"go-retry-p256", "rsa2048-valid.pem", "rsa2048.pem", "", "retry-p256", 1},
+	{"go-concurrent", "rsa2048-valid.pem", "rsa2048.pem", "", "normal", 8},
+	{"go-key-update", "rsa2048-valid.pem", "rsa2048.pem", "", "key-update", 1},
+	{"go-fragment", "rsa2048-valid.pem", "rsa2048.pem", "", "fragment", 1},
+	{"go-backpressure", "rsa2048-valid.pem", "rsa2048.pem", "", "backpressure", 1},
+	{"go-rotate", "rsa2048-valid.pem", "rsa2048.pem", "", "rotate", 8},
+	{"go-raw-oversize", "rsa2048-valid.pem", "rsa2048.pem", "", "raw-oversize", 1},
+	{"go-raw-type", "rsa2048-valid.pem", "rsa2048.pem", "", "raw-type", 1},
+	{"go-raw-truncate", "rsa2048-valid.pem", "rsa2048.pem", "", "raw-truncate", 1},
+	{"go-timeout", "rsa2048-valid.pem", "rsa2048.pem", "", "timeout", 1},
+	{"go-cancel", "rsa2048-valid.pem", "rsa2048.pem", "", "cancel", 1},
+	{"go-close-active", "rsa2048-valid.pem", "rsa2048.pem", "", "close-active", 1},
+	{"go-trust", "rsa2048-valid.pem", "rsa2048.pem", "", "trust", 1},
+	{"go-hostname", "rsa2048-valid.pem", "rsa2048.pem", "", "hostname", 1},
+	{"go-time", "rsa2048-valid.pem", "rsa2048.pem", "", "time", 1},
+	{"go-before", "rsa2048-valid.pem", "rsa2048.pem", "", "before", 1},
+	{"go-no-alpn", "rsa2048-valid.pem", "rsa2048.pem", "", "no-alpn", 1},
+	{"go-no-overlap", "rsa2048-valid.pem", "rsa2048.pem", "", "no-overlap", 1},
+	{"go-bad-record", "rsa2048-valid.pem", "rsa2048.pem", "", "bad-record", 1},
+	{"go-ecdsa", "p256-valid.pem", "p256.pem", "", "normal", 1},
+	{"go-ecdsa-sec1", "p256-valid.pem", "p256-sec1.pem", "", "normal", 1},
+	{"go-ecdsa-p256", "p256-valid.pem", "p256.pem", "", "p256", 1},
+	{"go-ecdsa-retry", "p256-valid.pem", "p256.pem", "", "retry", 1},
+	{"go-ecdsa-retry-p256", "p256-valid.pem", "p256.pem", "", "retry-p256", 1},
+	{"go-ecdsa-key-update", "p256-valid.pem", "p256.pem", "", "key-update", 1},
+	{"go-ecdsa-fragment", "p256-valid.pem", "p256.pem", "", "fragment", 1},
+	{"go-ecdsa-backpressure", "p256-valid.pem", "p256.pem", "", "backpressure", 1},
+	{"go-ecdsa-rotate", "p256-valid.pem", "p256.pem", "", "rotate", 8},
+	{"go-ecdsa-concurrent", "p256-valid.pem", "p256.pem", "", "normal", 8},
+	{"go-ecdsa-bad-record", "p256-valid.pem", "p256.pem", "", "bad-record", 1},
+	{"go-ecdsa-trust", "p256-valid.pem", "p256.pem", "", "trust", 1},
+	{"go-ecdsa-hostname", "p256-valid.pem", "p256.pem", "", "hostname", 1},
+	{"go-ecdsa-time", "p256-valid.pem", "p256.pem", "", "time", 1},
+	{"go-ecdsa-before", "p256-valid.pem", "p256.pem", "", "before", 1},
+	{"go-ecdsa-no-overlap", "p256-valid.pem", "p256.pem", "", "no-overlap", 1},
+	{"go-pss-rsa", "pss-rsa-chain.pem", "rsa2048.pem", "", "normal", 1},
+	{"go-pss-ec", "pss-ec-chain.pem", "p256.pem", "", "normal", 1},
+	{"go-pss-rsa-p256", "pss-rsa-chain.pem", "rsa2048.pem", "", "p256", 1},
+	{"go-pss-ec-retry", "pss-ec-chain.pem", "p256.pem", "", "retry", 1},
+	{"go-pss-rsa-fragment", "pss-rsa-chain.pem", "rsa2048.pem", "", "fragment", 1},
+	{"go-pss-ec-key-update", "pss-ec-chain.pem", "p256.pem", "", "key-update", 1},
+	{"go-pss-unsupported-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
+	{"go-pss-unsupported-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
+	{"go-pss-unsupported-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
+	{"go-pss-unsupported-wrong-issuer", "pss-wrong-issuer-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
+	{"go-pss-tampered", "pss-tampered-chain.pem", "rsa2048.pem", "", "bad-chain", 1},
+	{"openssl-x25519", "rsa2048-valid.pem", "rsa2048.pem", "X25519", "normal", 1},
+	{"openssl-rsa4096", "rsa4096-valid.pem", "rsa4096.pem", "X25519", "normal", 1},
+	{"openssl-chain16", "@chain", "rsa2048.pem", "X25519", "normal", 1},
+	{"openssl-p256", "rsa2048-valid.pem", "rsa2048.pem", "P-256", "normal", 1},
+	{"openssl-retry", "rsa2048-valid.pem", "rsa2048.pem", "P-256:X25519", "normal", 1},
+	{"openssl-retry-p256", "rsa2048-valid.pem", "rsa2048.pem", "P-384:P-256", "normal", 1},
+	{"openssl-key-update", "rsa2048-valid.pem", "rsa2048.pem", "X25519", "key-update-peer", 1},
+	{"openssl-trust", "rsa2048-valid.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-hostname", "rsa2048-valid.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-time", "rsa2048-valid.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-before", "rsa2048-valid.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-ecdsa", "p256-valid.pem", "p256.pem", "X25519", "normal", 1},
+	{"openssl-ecdsa-sec1", "p256-valid.pem", "p256-sec1.pem", "X25519", "normal", 1},
+	{"openssl-ecdsa-p256", "p256-valid.pem", "p256.pem", "P-256", "normal", 1},
+	{"openssl-ecdsa-retry", "p256-valid.pem", "p256.pem", "P-256:X25519", "normal", 1},
+	{"openssl-ecdsa-retry-p256", "p256-valid.pem", "p256.pem", "P-384:P-256", "normal", 1},
+	{"openssl-ecdsa-key-update", "p256-valid.pem", "p256.pem", "X25519", "key-update-peer", 1},
+	{"openssl-ecdsa-trust", "p256-valid.pem", "p256.pem", "X25519", "peer-reject", 1},
+	{"openssl-ecdsa-hostname", "p256-valid.pem", "p256.pem", "X25519", "peer-reject", 1},
+	{"openssl-ecdsa-time", "p256-valid.pem", "p256.pem", "X25519", "peer-reject", 1},
+	{"openssl-ecdsa-before", "p256-valid.pem", "p256.pem", "X25519", "peer-reject", 1},
+	{"openssl-pss-rsa", "pss-rsa-chain.pem", "rsa2048.pem", "X25519", "normal", 1},
+	{"openssl-pss-ec", "pss-ec-chain.pem", "p256.pem", "X25519", "normal", 1},
+	{"openssl-pss-rsa-p256", "pss-rsa-chain.pem", "rsa2048.pem", "P-256", "normal", 1},
+	{"openssl-pss-ec-retry", "pss-ec-chain.pem", "p256.pem", "P-256:X25519", "normal", 1},
+	{"openssl-pss-ec-key-update", "pss-ec-chain.pem", "p256.pem", "X25519", "key-update-peer", 1},
+	{"openssl-pss-unsupported-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-pss-unsupported-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-pss-unsupported-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-pss-unsupported-wrong-issuer", "pss-wrong-issuer-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-pss-ec-no-offer", "pss-ec-chain.pem", "p256.pem", "X25519", "peer-reject", 1},
+	{"openssl-pss-tampered", "pss-tampered-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+}
+
+interop_tcp :: proc(work: string, report: ^j.Object) {
+	source := ROOT + "/tests/e2e/tls/server_tcp"
+	fixtures := ROOT + "/tests/e2e/tls/credentials/testdata"
+	go, openssl := interop_go(work), option("--openssl", "openssl")
+	sanitize, filter := option("--sanitize"), option("--case")
+	put(report, "scope", S("actual native async TCP record adapter; owned peers, not broad platform/performance certification"))
+	put(report, "sanitizer", interop_nullable(sanitize))
+	put(report, "case_filter", interop_nullable(filter))
+	put(report, "compiler_sha256", j.String(sha(compiler())))
+	put(report, "compiler", S(interop_output({compiler(), "version"}, work, "odin-version")))
+	put(report, "go", S(interop_output({go, "version"}, work, "go-version")))
+	put(report, "openssl", S(interop_output({openssl, "version"}, work, "openssl-version")))
+	flags := make([dynamic]string)
+	defer delete(flags)
+	append(&flags, "-warnings-as-errors")
+	if sanitize != "" { append(&flags, fmt.tprintf("-sanitize:%s", sanitize)) }
+	native, peer, client := join(work, "server"), join(work, "peer"), join(work, "openssl-client")
+	build_program(source, native, work, interop_label("build"), flags[:])
+	interop_output({go,"build","-o",peer,join(source,"peer.go")}, work, "build-go", 100*time.Second)
+	interop_openssl_client(work, join(source, "openssl_client.c"), client)
+	chain := interop_chain(work, peer, fixtures)
+	matched := 0
+	for spec in INTEROP_TCP_CASES {
+		if !strings.has_prefix(spec.name, filter) { continue }
+		matched += 1
+		cert := chain if spec.cert == "@chain" else join(fixtures, spec.cert)
+		key := join(fixtures, spec.key)
+		if spec.groups == "" {
+			args := make([dynamic]string)
+			defer delete(args)
+			append(&args, peer, native, cert, key, fmt.tprintf("%d", spec.count), spec.mode)
+			if spec.mode == "rotate" {
+				ec := strings.has_prefix(spec.name, "go-ecdsa")
+				append(&args, join(fixtures, "p256-other-valid.pem" if ec else "rsa4096-valid.pem"), join(fixtures, "p256-other.pem" if ec else "rsa4096.pem"))
+			}
+			start := now_ns()
+			output := interop_output(args[:], work, spec.name, 100*time.Second)
+			row := interop_case(report, spec.name, output)
+			put(&row, "seconds", N(f64(now_ns()-start)/1e9))
+		} else {
+			label := interop_label(fmt.tprintf("%s-server", spec.name))
+			server := child_start({native, cert, key, "1", spec.mode}, work, label)
+			defer child_stop(server)
+			line := child_line(server, 5*time.Second)
+			require(strings.has_prefix(line, "READY "), line)
+			name := spec.name[len("openssl-"):]
+			ca := join(fixtures, "rsa4096-valid.pem") if strings.has_suffix(name, "trust") else join(fixtures, "pss-root.pem") if strings.has_prefix(name, "pss-") else cert
+			output := interop_output({client, strings.trim_space(line[6:]), ca, spec.groups, name}, work, spec.name, 100*time.Second)
+			stdout, code := child_drain(server, 25*time.Second)
+			require(code == 0 && strings.contains(stdout, "DONE 1"), fmt.tprintf("%s: %s", spec.name, stdout))
+			stderr, err := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+			require(err == nil, "read server diagnostics")
+			interop_case(report, spec.name, fmt.tprintf("%s\n%s%s", output, stdout, string(stderr)))
+		}
+	}
+	require(matched > 0, "no matching cases")
 }
