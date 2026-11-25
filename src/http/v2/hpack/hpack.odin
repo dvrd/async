@@ -431,6 +431,9 @@ Block_Result :: struct {
 // OR processes one complete representation. A token can scan a configured-size
 // literal/Huffman string and copy it into the bounded table. Thus work is NOT a
 // byte-proportional CPU limit; a host accounts that finite worst-case cost.
+// The bytes copied while decoding one block (names, values, table entries) are
+// bounded separately by Limits.copied_bytes, discarded blocks included; past it
+// the block fails with Limit_Exceeded and the decoder is poisoned.
 // Input is never retained. No allocation follows successful initialization.
 Decoder :: struct {
 	_self:                                  ^Decoder,
@@ -444,6 +447,7 @@ Decoder :: struct {
 	_required, _discard:                    bool,
 	_required_min:                          u32,
 	_updates:                               u8,
+	_copied:                                u64,
 }
 
 // initial_table_bytes is explicit compression context, normally RFC7541's4096.
@@ -541,6 +545,7 @@ decoder_begin :: proc(d: ^Decoder, s: ^Field_Section) -> Error {
 	d._fields_seen = false
 	d._discard = false
 	d._updates = 0
+	d._copied = 0
 
 	return {}
 }
@@ -764,8 +769,8 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 			if _, _, found := table_sizes(&d._table, index); !found {
 				return false, {kind = .Invalid_Index}
 			}
-		} else if failure = decoder_append(d, index); failure.kind != .None {
-			return failure.kind == .Limit_Exceeded, failure
+		} else if full, appended := decoder_append(d, index); appended.kind != .None {
+			return full, appended
 		}
 
 		d._at += count
@@ -803,6 +808,10 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 
 			held = false
 		} else {
+			if !decoder_charge(d, name_size) {
+				return false, {kind = .Limit_Exceeded}
+			}
+
 			name, _ = table_name(&d._table, index, s._storage[used:])
 			used += name_size
 		}
@@ -815,6 +824,10 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 
 		if !fits && !d._discard {
 			return true, {kind = .Limit_Exceeded}
+		}
+
+		if !decoder_charge(d, len(value)) {
+			return false, {kind = .Limit_Exceeded}
 		}
 
 		held &&= fits
@@ -831,6 +844,10 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 
 	if !fits && !d._discard {
 		return true, {kind = .Limit_Exceeded}
+	}
+
+	if !decoder_charge(d, len(value)) {
+		return false, {kind = .Limit_Exceeded}
 	}
 
 	held &&= fits
@@ -858,6 +875,8 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 		if !held {
 			// Larger than the scratch, so larger than the table (decoder_token).
 			table_empty(&d._table)
+		} else if !decoder_charge(d, len(name) + len(value)) {
+			return false, {kind = .Limit_Exceeded}
 		} else if failure = table_insert(&d._table, field); failure.kind != .None {
 			return false, failure
 		}
@@ -868,12 +887,14 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 	return false, {}
 }
 // Appends the table entry at index to the section, copied into its storage.
-decoder_append :: proc(d: ^Decoder, index: u64) -> Error {
+// oversized as in decoder_token_apply: the section cannot take the entry and
+// nothing changed. An exhausted copy budget is an error, never oversized.
+decoder_append :: proc(d: ^Decoder, index: u64) -> (oversized: bool, error: Error) {
 	s := d._section
 	name_size, value_size, found := table_sizes(&d._table, index)
 
 	if !found {
-		return {kind = .Invalid_Index}
+		return false, {kind = .Invalid_Index}
 	}
 
 	size := name_size + value_size
@@ -882,14 +903,37 @@ decoder_append :: proc(d: ^Decoder, index: u64) -> Error {
 	   u64(s._used) + u64(size) + u64(s._count + 1) * 32 > u64(d._limits.decoded_field_bytes) ||
 	   u64(name_size) > u64(d._limits.string_bytes) ||
 	   u64(value_size) > u64(d._limits.string_bytes) {
-		return {kind = .Limit_Exceeded}
+		return true, {kind = .Limit_Exceeded}
+	}
+
+	if !decoder_charge(d, size) {
+		return false, {kind = .Limit_Exceeded}
 	}
 
 	s._fields[s._count], _ = table_get(&d._table, index, s._storage[s._used:])
 	s._used += size
 	s._count += 1
 
-	return {}
+	return false, {}
+}
+// Bytes the decoder may copy while decoding one block (Limits.copied_bytes).
+decoder_copy_budget :: proc(l: Limits) -> u64 {
+	if l.copied_bytes != 0 {
+		return u64(l.copied_bytes)
+	}
+
+	return 4 * (u64(l.encoded_block_bytes) + u64(l.decoded_field_bytes))
+}
+// Charges size copied bytes to the current block; false when that would exceed
+// the budget, in which case nothing is charged and the block must fail.
+decoder_charge :: proc(d: ^Decoder, size: int) -> bool {
+	if d._copied + u64(size) > decoder_copy_budget(d._limits) {
+		return false
+	}
+
+	d._copied += u64(size)
+
+	return true
 }
 decoder_fail :: proc(d: ^Decoder, error: Error, consumed: int, work: u32) -> Block_Result {
 	if d._section != nil {
@@ -1251,6 +1295,10 @@ Limits :: struct {
 	decoded_field_bytes: u32,
 	fields:              u32,
 	string_bytes:        u32,
+	// Bytes the decoder may copy (names, values, table entries) while decoding
+	// one block; it bounds blocks whose fields are discarded. Zero means
+	// 4 * (encoded_block_bytes + decoded_field_bytes).
+	copied_bytes:        u32,
 	integer_octets:      u8,
 }
 

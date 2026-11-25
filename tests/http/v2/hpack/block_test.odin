@@ -649,3 +649,41 @@ block_test_reentrant_disposal :: proc(t: ^testing.T) {
 		mem.tracking_allocator_destroy(&track)
 	}
 }
+// A discarded block still applies every representation to the table, so a
+// 2-octet literal naming a large table entry must not copy that entry without
+// bound: the block fails once its copies exceed the per-block budget.
+@(test)
+hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()).kind, .None)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()).kind, .None)
+	defer section_destroy(&s)
+
+	// One entry of 4000 + 0 + 32 octets whose name is 4000 octets.
+	first := make([dynamic]u8, 0, 4005, rt.heap_allocator())
+	defer delete(first)
+	append(&first, 0x40, 0x7f, 0xa1, 0x1e)
+	for _ in 0 ..< 4000 {
+		append(&first, 'a')
+	}
+	append(&first, 0x00)
+	testing.expect_value(t, block_test_decode(&d, &s, first[:]).status, .Ready)
+	testing.expect_value(t, section_reset(&s).kind, .None)
+
+	// 129 indexed fields overflow the section (discard mode), then each
+	// literal with incremental indexing names entry 62, the 4000-octet name.
+	second := make([dynamic]u8, 0, 129 + 2 * 20_000, rt.heap_allocator())
+	defer delete(second)
+	for _ in 0 ..< 129 {
+		append(&second, 0x82)
+	}
+	for _ in 0 ..< 20_000 {
+		append(&second, 0x7e, 0x00)
+	}
+	testing.expect(t, len(second) <= int(DEFAULT_LIMITS.encoded_block_bytes))
+	result := block_test_decode(&d, &s, second[:])
+	testing.expect_value(t, result.status, .Failed)
+	testing.expect_value(t, result.error.kind, .Limit_Exceeded)
+}
