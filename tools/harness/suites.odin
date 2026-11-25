@@ -45,6 +45,47 @@ MODULE_OWNERS :: [?]string {
 	"sync/budget",
 }
 
+// Capsule layers (docs/architecture.md). Only the root composes every layer.
+Layer :: struct {
+	name:  string,
+	layer: int,
+}
+LAYERS :: [?]Layer {
+	{"compress/step", 0},
+	{"http", 0},
+	{"http/v2/hpack", 0},
+	{"mem/owned", 0},
+	{"sync/budget", 0},
+	{"tls/credentials", 0},
+	{"quic/ecn", 0},
+	{"quic/idle", 0},
+	{"quic/sim", 0},
+	{"connection", 0},
+	{"signal", 0},
+	{"compress/brotli", 1},
+	{"http/v1", 1},
+	{"mem/budget", 1},
+	{"tls/credentials/store", 1},
+	{"websocket", 1},
+	{"http/exchange", 2},
+	{"http/v2", 2},
+	{"offload", 2},
+	{"tls", 2},
+	{"quic", 3},
+	{"quic/harness", 4},
+	{"quic/conn", 5},
+	{"http/v3", 6},
+}
+
+Layer_Exception :: struct {from, to: string}
+LAYER_EXCEPTIONS :: [?]Layer_Exception {
+	{"connection", ""},           // plan 018
+	{"signal", ""},               // plan 018
+	{"offload", ""},              // plan 018
+	{"quic/conn", ""},            // plan 018
+	{"http/v3", "http/v2/hpack"}, // plan 019
+}
+
 // suite_owners lists every package that owns a suite.
 suite_owners :: proc() -> []string {
 	@(static) owners: [len(SUITE_OWNERS) + len(MODULE_OWNERS)]string
@@ -627,6 +668,93 @@ layout_valid :: proc(root: string) -> bool {
 	return valid
 }
 
+capsule_layer :: proc(name: string) -> int {
+	for entry in LAYERS {
+		if entry.name == name {
+			return entry.layer
+		}
+	}
+	return -1
+}
+
+capsule_name :: proc(src, directory: string) -> string {
+	if directory == src {
+		return ""
+	}
+	return directory[len(src) + 1:] if inside(directory, src) else directory
+}
+
+capsule_display :: proc(name: string) -> string {
+	return "(root)" if name == "" else name
+}
+
+layers_valid :: proc(root: string) -> bool {
+	src := join(root, "src")
+	imports: [dynamic]Import
+	defer imports_delete(&imports)
+	collect_imports(src, &imports)
+
+	exceptions := LAYER_EXCEPTIONS
+	matched: [len(LAYER_EXCEPTIONS)]bool
+	violations := 0
+	for item in imports {
+		directory := filepath.dir(item.file)
+		from := capsule_name(src, directory)
+		if from == "" {
+			continue
+		}
+
+		from_layer := capsule_layer(from)
+		to := item.path
+		reason: string
+		switch {
+		case from_layer < 0:
+			reason = "package has no layer"
+		case strings.has_prefix(to, "base:"), strings.has_prefix(to, "core:"), strings.has_prefix(to, "vendor:"):
+			continue
+		case to == "shared:async":
+			to = ""
+		case strings.has_prefix(to, "shared:async/"):
+			to = strings.trim_prefix(to, "shared:async/")
+		case strings.contains(to, ":"):
+			reason = "capsules depend only on core and lower capsules"
+		case:
+			resolved, _ := filepath.clean(join(directory, to), context.temp_allocator)
+			to = capsule_name(src, resolved)
+		}
+
+		if reason == "" {
+			if to == from { // A doc-comment example can name its own package.
+				continue
+			}
+			to_layer := capsule_layer(to)
+			if to != "" && to_layer < 0 {
+				reason = "target has no layer"
+			} else if index, found := slice.linear_search(exceptions[:], Layer_Exception{from, to}); found {
+				matched[index] = true
+				continue
+			} else if to == "" {
+				reason = "capsules never import the root package"
+			} else if to_layer >= from_layer {
+				reason = fmt.tprintf("layer %d may only import lower layers, %s is %d", from_layer, to, to_layer)
+			} else {
+				continue
+			}
+		}
+
+		fmt.eprintfln("Capsule violation: %s imports %s (%s)", from, capsule_display(to), reason)
+		violations += 1
+	}
+
+	for entry, i in LAYER_EXCEPTIONS {
+		if !matched[i] {
+			fmt.eprintfln("Stale capsule exception: %s -> %s; delete it", entry.from, capsule_display(entry.to))
+			violations += 1
+		}
+	}
+	return violations == 0
+}
+
 // select_suites lists the test directories of the selected package.
 select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite {
 	suites: [dynamic]Suite
@@ -710,6 +838,10 @@ test_main :: proc() {
 	}
 
 	if !layout_valid(root) {
+		quit(2)
+	}
+
+	if !layers_valid(root) {
 		quit(2)
 	}
 
