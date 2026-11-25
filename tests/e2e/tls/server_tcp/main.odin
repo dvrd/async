@@ -41,7 +41,7 @@ hook_submit :: proc(
 	op: ^net.Async_Operation,
 	kind: net.Async_Operation_Kind,
 	buffer: []u8,
-	deadline: time.Time,
+	deadline: time.Tick,
 ) -> net.Network_Error {
 	h := cast(^Hook)data
 	if kind == .Write &&

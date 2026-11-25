@@ -229,7 +229,8 @@ try_schedule :: proc(s: ^Executor, callback: proc(_: rawptr), data: rawptr) -> a
 	return {}
 }
 
-// Export the effective lifetime/request cap using the initialization clock pair.
+// Export the effective lifetime/request cap as a wall-clock time, using the
+// initialization clock pair, for calls that take one, such as a TLS handshake.
 // Accepted operations retain their own monotonic cutoff if wall time moves.
 // Outside the owning task this is a fault and the result is already expired.
 wall_budget :: proc(s: ^Executor) -> time.Time {
@@ -246,18 +247,42 @@ wall_budget :: proc(s: ^Executor) -> time.Time {
 	return time.Time{_nsec = i64(clamp(ns, i128(min(i64)), i128(max(i64))))}
 }
 
+// The same cap as a monotonic tick, which is what net.async_read and
+// net.async_write take. Zero when there is no budget. Outside the owning task
+// this is a fault and the result is already expired.
+tick_budget :: proc(s: ^Executor) -> time.Tick {
+	now := time.tick_now()
+	if !owns_executor(s) {
+		raise(s, .Wrong_Owner)
+		return time.tick_add(now, -time.Nanosecond)
+	}
+	budget := effective_budget(s)
+	if budget.epoch == 0 {
+		return {}
+	}
+	left := budget.at - async.deadline_after(s._runtime, 0).at
+	tick := time.tick_add(now, time.Duration(left))
+
+	// Zero means no deadline: a budget that lands exactly there stays a deadline.
+	return tick if tick != {} else time.Tick{_nsec = 1}
+}
+
+// The runtime clock and the tick clock read at one instant.
 @(private)
 Clock_Sample :: struct {
 	at:   i64,
-	wall: time.Time,
+	tick: time.Tick,
 }
 
+// Both clocks are monotonic and advance together, so a tick deadline passes
+// through as the same distance from the sample: no wall clock is involved.
 @(private)
-monotonic_deadline :: proc(s: ^Executor, wall: time.Time, sample: Clock_Sample) -> i64 {
+monotonic_deadline :: proc(s: ^Executor, deadline: time.Tick, sample: Clock_Sample) -> i64 {
 	at := i64(0)
 
-	if wall != (time.Time{}) {
-		ns := i128(sample.at) + i128(time.time_to_unix_nano(wall)) - i128(time.time_to_unix_nano(sample.wall))
+	if deadline != {} {
+		// Widened by hand: time.tick_diff would wrap for ticks far apart.
+		ns := i128(sample.at) + i128(deadline._nsec) - i128(sample.tick._nsec)
 		at = i64(clamp(ns, i128(1), i128(max(i64))))
 	}
 
@@ -293,7 +318,7 @@ submit :: proc(
 	op: ^net.Async_Operation,
 	kind: net.Async_Operation_Kind,
 	buffer: []u8,
-	deadline: time.Time,
+	deadline: time.Tick,
 ) -> net.Network_Error {
 	s := cast(^Transport)p
 	if !owns(s) || fault(s._executor) != .None {
@@ -325,7 +350,7 @@ submit :: proc(
 	sample := Clock_Sample {
 		at = async.deadline_after(s._executor._runtime, 0).at,
 	}
-	sample.wall = time.now()
+	sample.tick = time.tick_now()
 	channel^ = {
 		op       = op,
 		buffer   = buffer,

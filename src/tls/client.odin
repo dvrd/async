@@ -650,9 +650,10 @@ async_submit :: proc(
 	op: ^trans.Async_Operation,
 	kind: trans.Async_Operation_Kind,
 	buffer: []u8,
-	deadline: time.Time,
+	tick: time.Tick,
 ) -> trans.Network_Error {
 	conn := cast(^Async_Conn)data
+	deadline := deadline_time(tick)
 	if conn.closing || conn.transport_closed && kind != .Close do return trans.Connection_Error.Closed
 	if kind != .Close {
 		if conn.failure != nil do return conn.failure

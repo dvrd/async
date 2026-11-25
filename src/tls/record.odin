@@ -9,6 +9,24 @@ import "core:crypto/hmac"
 import transport "core:net"
 import "core:time"
 
+// The engine keeps its deadlines on the wall clock; a connection takes a
+// monotonic tick. Each is the other, the same time from now.
+@(private)
+deadline_time :: proc(tick: time.Tick) -> time.Time {
+	if tick == {} {
+		return {}
+	}
+	return time.time_add(time.now(), time.tick_diff(time.tick_now(), tick))
+}
+
+@(private)
+deadline_tick :: proc(deadline: time.Time) -> time.Tick {
+	if deadline == {} {
+		return {}
+	}
+	return time.tick_add(time.tick_now(), time.diff(time.now(), deadline))
+}
+
 // Record headers and plaintext validation
 
 RECORD_HEADER_SIZE :: TLS_RECORD_HEADER_SIZE
@@ -580,7 +598,7 @@ async_receive_start :: proc(conn: ^Async_Conn, deadline: time.Time) {
 		conn.transport,
 		&conn.rx,
 		conn.rx_wire[conn.rx_used:conn.rx_expected],
-		deadline,
+		deadline_tick(deadline),
 	)
 	if error != nil {
 		conn.rx_error = error; async_queue(conn)
@@ -666,7 +684,7 @@ async_send_start :: proc(
 	deadline: time.Time,
 ) {
 	conn.tx_kind, conn.tx_size = kind, size
-	error := transport.async_write(conn.transport, &conn.tx, conn.tx_wire[:size], deadline)
+	error := transport.async_write(conn.transport, &conn.tx, conn.tx_wire[:size], deadline_tick(deadline))
 	if error != nil {
 		conn.tx.result = {
 			err = error,

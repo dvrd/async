@@ -126,7 +126,7 @@ read_done :: proc(op: ^net.Async_Operation) {
 		s.read_cancels += 1
 		s.read_submitting = true
 		assert(
-			net.async_read(tls.async_connection(&s.protocol), op, s.rx[:1], adapter.wall_budget(&s.loop)) == nil,
+			net.async_read(tls.async_connection(&s.protocol), op, s.rx[:1], adapter.tick_budget(&s.loop)) == nil,
 		)
 		s.read_submitting = false
 		return
@@ -148,7 +148,7 @@ read_done :: proc(op: ^net.Async_Operation) {
 		s.read_submitting = true
 		end := 2 if s.used == 1 else len(s.rx)
 		assert(
-			net.async_read(tls.async_connection(&s.protocol), op, s.rx[s.used:end], adapter.wall_budget(&s.loop)) == nil,
+			net.async_read(tls.async_connection(&s.protocol), op, s.rx[s.used:end], adapter.tick_budget(&s.loop)) == nil,
 		)
 		s.read_submitting = false
 	}
@@ -253,7 +253,7 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 			return result
 		}
 		stream := tls.async_connection(&s.protocol)
-		deadline := adapter.wall_budget(&s.loop)
+		deadline := adapter.tick_budget(&s.loop)
 		assert(net.async_read(stream, &s.read_op, s.rx[:1], deadline) == nil)
 		assert(net.async_write(stream, &s.write_op, s.tx[:], deadline) == nil)
 		s.io_started = true

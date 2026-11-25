@@ -39,7 +39,7 @@ test_submit :: proc(
 	op: ^net.Async_Operation,
 	kind: net.Async_Operation_Kind,
 	buffer: []u8,
-	deadline: time.Time,
+	deadline: time.Tick,
 ) -> net.Network_Error {
 	s := cast(^Test_Stream)data
 	op.kind, op.pending, op.result, op._owner = kind, true, {}, s
@@ -680,7 +680,7 @@ async_go_interoperability :: proc(t: ^testing.T) {
 			s.error = op.result.err
 			if s.error == nil && s.used < len(s.buffer) {
 				assert(
-					net.async_read(s.stream, op, s.buffer[s.used:], time.time_add(time.now(), time.Second)) ==
+					net.async_read(s.stream, op, s.buffer[s.used:], time.tick_add(time.tick_now(), time.Second)) ==
 					nil,
 				)
 			}
@@ -691,7 +691,7 @@ async_go_interoperability :: proc(t: ^testing.T) {
 		callback  = completed,
 		user_data = &written,
 	}
-	deadline := time.time_add(time.now(), 2 * time.Second)
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
 	testing.expect_value(t, net.async_read(stream, &read_op, destination, deadline), nil)
 	testing.expect_value(t, net.async_write(stream, &write_op, payload, deadline), nil)
 	testing.expect(t, nbio.run() == nil)

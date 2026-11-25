@@ -13,13 +13,13 @@ fresh_operation_deadlines_follow_current_clock_pair :: proc(t: ^testing.T) {
 		_wall = {_nsec = 1000000},
 	}
 
-	// Forward and backward wall adjustments: a fresh +10s remains exactly +10s.
+	// Wherever the tick clock stands, a fresh +10s remains exactly +10s.
 	walls := [2]i64{1000000000000, -1000000000000}
 
 	for wall in walls {
 		sample := Clock_Sample {
 			at = 5000000000,
-			wall = {_nsec = wall},
+			tick = {_nsec = wall},
 		}
 
 		cutoff := monotonic_deadline(&s, {_nsec = wall + 10000000000}, sample)
@@ -35,7 +35,7 @@ fresh_operation_deadlines_follow_current_clock_pair :: proc(t: ^testing.T) {
 
 	sample := Clock_Sample {
 		at = 5000,
-		wall = {_nsec = 1000000},
+		tick = {_nsec = 1000000},
 	}
 
 	testing.expect_value(t, monotonic_deadline(&s, {}, sample), i64(0))
@@ -43,7 +43,7 @@ fresh_operation_deadlines_follow_current_clock_pair :: proc(t: ^testing.T) {
 	testing.expect_value(t, monotonic_deadline(&s, {_nsec = min(i64)}, sample), i64(1))
 	testing.expect_value(
 		t,
-		monotonic_deadline(&s, {_nsec = max(i64)}, {at = 5000, wall = {_nsec = min(i64)}}),
+		monotonic_deadline(&s, {_nsec = max(i64)}, {at = 5000, tick = {_nsec = min(i64)}}),
 		max(i64),
 	)
 	s._budget = {
@@ -87,7 +87,7 @@ request_and_lifetime_caps_compose_without_rebasing :: proc(t: ^testing.T) {
 			for wall in ([3]i64{-1000000000000, 10000, 1000000000000}) {
 				sample := Clock_Sample {
 					at = 30,
-					wall = {_nsec = wall},
+					tick = {_nsec = wall},
 				}
 
 				testing.expect_value(t, monotonic_deadline(&e, {}, sample), want)
@@ -110,7 +110,7 @@ request_and_lifetime_caps_compose_without_rebasing :: proc(t: ^testing.T) {
 
 	sample := Clock_Sample {
 		at = 30,
-		wall = {_nsec = 0},
+		tick = {_nsec = 0},
 	}
 
 	testing.expect_value(t, monotonic_deadline(&e, {_nsec = max(i64)}, sample), i64(50))
@@ -378,6 +378,8 @@ use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t:
 	testing.expect(t, !quiescent(&owner.loop))
 	abort(&owner.loop)
 	testing.expect_value(t, wall_budget(&owner.loop), time.Time{_nsec = 1})
+	expired := tick_budget(&owner.loop)
+	testing.expect(t, time.tick_diff(time.tick_now(), expired) < 0)
 	testing.expect_value(t, drive(&owner.loop), async.Resume_Result.Done)
 	testing.expect_value(t, try_schedule(&owner.loop, fault_probe_job, owner).kind, async.Error_Kind.Wrong_Task)
 	testing.expect(t, executor(&owner.loop) == {})

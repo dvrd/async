@@ -58,7 +58,7 @@ read_done :: proc(op: ^net.Async_Operation) {
 
 	if s.used < len(s.input) {
 		assert(
-			net.async_read(tls.server_async_connection(s.server), op, s.input[s.used:], adapter.wall_budget(&s.loop)) == nil,
+			net.async_read(tls.server_async_connection(s.server), op, s.input[s.used:], adapter.tick_budget(&s.loop)) == nil,
 		)
 	}
 }
@@ -139,7 +139,7 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	if s.authenticated && !s.io_started {
 		stream := tls.server_async_connection(s.server)
-		deadline := adapter.wall_budget(&s.loop)
+		deadline := adapter.tick_budget(&s.loop)
 		assert(net.async_read(stream, &s.read_op, s.input[:], deadline) == nil)
 		assert(net.async_write(stream, &s.write_op, s.output[:], deadline) == nil)
 		s.io_started = true
