@@ -175,7 +175,7 @@ gzip_argument_atomicity_sticky_failure_and_terminal_state :: proc(t: ^testing.T)
 	testing.expect_value(t, r.err, .Trailing_Data)
 }
 
-// Streams were produced by the reference `brotli` CLI (generate_brotli_vectors.py)
+// Streams were produced by the reference `brotli` CLI (generate/main.go)
 // at qualities 0, 1, 5, 9, 11 and lgwin 10, 16, 22 from six inputs.
 BROTLI_VECTORS := #load_directory("testdata/brotli")
 

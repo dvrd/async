@@ -19,19 +19,25 @@ Each source file of the runtime packages (`src/*.odin`, `connection`, `offload`,
 
 A program outside the harness that imports `shared:async/...` needs a shared collection whose `async` entry is this checkout's `src` directory: `-collection:shared=DIR`, where `DIR/async` links to `src`.
 
-## Interop scripts
+## Interoperability checks
 
-The Python scripts under `tests/e2e/tls` and `tests/e2e/quic` check the library against independent peers. `task test` does not run them. Each builds its programs against this checkout through `tests/e2e/interop_layout.py`.
+Run these commands separately from `task test`. The harness stages this checkout as `shared:async`. Pass arguments after `--`, for example `task interop:tls-tcp -- --report /tmp/tcp.json`. Every command writes a JSON report to `--report PATH`. The path is optional for ClientHello capture and ALPN.
 
-| Script | Needs |
+| Command | Coverage and dependencies |
 | --- | --- |
-| `tls/server_flight.py`, `tls/server_tcp.py` | Go, OpenSSL with headers, `pkg-config`, `clang` |
-| `tls/credentials/concurrency.py` | Go, OpenSSL; `--sanitize address` or `thread` |
-| `tls/offer_matrix.py` | OpenSSL |
-| `tls/client_hello_capture.py` | Go, OpenSSL with headers; builds with the address sanitizer |
-| `tls/server_verification.py` | Everything above; runs the TLS suites and the four scripts |
-| `quic/cross_path.py` | Python with `aioquic` 1.3.0 |
-| `tls/mtls.py`, `tls/resumption_wire.py`, `tls/alpn_loopback.py`, `quic/zero_rtt.py` | `--shared-root` with surf and saba, which must import TLS from `shared:async/tls` |
+| `task interop:tls-flight` | 16 Go cases. Add `--openssl PATH` for 11 OpenSSL cases, which also need OpenSSL headers, pkg-config and clang. |
+| `task interop:tls-tcp` | 83 TCP cases using Go and OpenSSL, including headers, pkg-config and clang. Use `--case PREFIX` to select cases. |
+| `task interop:tls-offer` | 63 client and server offer cases with the OpenSSL CLI. |
+| `task interop:tls-signing` | Three profiles with 64 concurrent signatures each, verified by Go and OpenSSL. Defaults to the address sanitizer. |
+| `task interop:tls-hello` | Go and OpenSSL ClientHello captures. Needs OpenSSL headers, pkg-config, a C compiler and the address sanitizer. |
+| `task interop:tls-mtls` | Mutual TLS across 25 cases. Needs Go, surf and saba. |
+| `task interop:tls-resumption` | 14 wire resumption cases. Needs Go, OpenSSL and saba. |
+| `task interop:tls-alpn` | Loopback ALPN with Go, surf and the address sanitizer. The current fixture fails its no-overlap handshake assertion. |
+| `task interop:tls-verify` | TLS and credential suites, public owner, flight, signing and TCP checks. Requires the flight, signing and TCP toolchains. Use `--sanitize address` (default) or `thread`. |
+| `task interop:quic-cross-path` | Independent QUIC peer. Select a Python interpreter with aioquic 1.3.0 using `--python PATH`. |
+| `task interop:quic-zero-rtt` | 17 resumption and early-data cases. Requires aioquic 1.3.0, surf and saba. |
+
+Use `--shared-root DIR` for a collection containing the required consumer libraries. A surf build failure blocks mTLS, ALPN and QUIC 0-RTT. A saba build failure also blocks TLS resumption.
 
 ## The Odin fork
 
