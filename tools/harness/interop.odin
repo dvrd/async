@@ -3,6 +3,7 @@ package main
 import j "core:encoding/json"
 import "core:fmt"
 import "core:net"
+import "core:path/filepath"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -97,6 +98,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-tls-mtls":
+		interop_mtls(work, &report)
 	case "interop-tls-hello":
 		interop_hello(work)
 	case "interop-tls-signing":
@@ -600,4 +603,120 @@ interop_hello :: proc(work: string) {
 	binary := join(work,"check")
 	build_program(ROOT+"/tests/e2e/tls/testdata/server_hello",binary,work,interop_label("build"),{"-sanitize:address","-warnings-as-errors"})
 	fmt.println(interop_output({binary,join(captures,"server_go_client_hello.wire"),join(captures,"server_openssl_client_hello.wire")},work,"check",60*time.Second))
+}
+
+interop_files :: proc(inventory: ^j.Object, dir: string, recursive, absolute: bool) {
+	entries, err := os.read_directory_by_path(dir,-1,context.allocator)
+	require(err==nil,fmt.tprintf("inventory %s",dir))
+	defer os.file_info_slice_delete(entries,context.allocator)
+	for entry in entries {
+		path := join(dir,entry.name)
+		if entry.type == .Directory && recursive {
+			interop_files(inventory,path,true,absolute)
+		} else if entry.type == .Regular && (!recursive || strings.has_suffix(entry.name,".odin")) {
+			interop_hash(inventory,path,absolute)
+		}
+	}
+}
+
+interop_hash :: proc(inventory: ^j.Object,path: string,absolute: bool) {
+	key := path
+	if !absolute {
+		relative, err := filepath.rel(ROOT,path,context.temp_allocator)
+		require(err == .None,"relative manifest path")
+		key = relative
+	}
+	inventory^[strings.clone(key)] = j.String(sha(path))
+}
+
+interop_manifest :: proc(source, fixture, command: string) -> j.Object {
+	out := object()
+	quic := strings.has_prefix(command,"interop-quic")
+	interop_files(&out,source,false,quic)
+	interop_files(&out,fixture,false,quic)
+	interop_files(&out,join(ROOT,"src/tls"),true,quic)
+	switch command {
+	case "interop-tls-mtls":
+		for path in ([]string{"src/quic/handshake.odin","src/quic/conn/conn.odin"}) {
+			interop_hash(&out,join(ROOT,path),false)
+		}
+	case "interop-tls-resumption":
+		interop_hash(&out,join(ROOT,"src/quic/conn/post_handshake.odin"),false)
+	case "interop-quic-cross-path":
+		interop_files(&out,join(ROOT,"src"),true,true)
+		interop_hash(&out,join(ROOT,"tools/harness/interop.odin"),true)
+	case "interop-quic-zero-rtt":
+		for dir in ([]string{join(ROOT,"src/quic"),join(ROOT,"src/http/v3"),join(shared_root(),"surf"),join(shared_root(),"saba/core")}) {
+			interop_files(&out,dir,true,true)
+		}
+		interop_hash(&out,join(ROOT,"tools/harness/interop.odin"),true)
+	}
+	return out
+}
+
+interop_check_manifest :: proc(report: ^j.Object,before: j.Object,source,fixture: string) {
+	after := interop_manifest(source,fixture,os.args[1])
+	unchanged := len(before)==len(after)
+	for key, value in before {
+		unchanged = unchanged && text(value)==text(after[key])
+	}
+	put(report,"source_unchanged",B(unchanged))
+	require(unchanged,"source changed during interop matrix")
+	put(report,"source_sha256",before)
+}
+
+interop_record_child :: proc(report: ^j.Object,c: ^Child,args: []string,work,label: string,timeout: time.Duration,prefix := "") -> string {
+	out,code := child_drain(c,timeout)
+	errlog, err := os.read_entire_file(join(work,fmt.tprintf("%s.stderr",label)),context.temp_allocator)
+	require(err==nil,"read peer diagnostics")
+	stdout := fmt.tprintf("%s%s",prefix,out)
+	row := object()
+	argv := array()
+	for arg in args { append(&argv,S(arg)) }
+	put(&row,"command",argv)
+	put(&row,"returncode",I(i64(code)))
+	put(&row,"stdout",S(stdout))
+	put(&row,"stderr",S(string(errlog)))
+	commands,_ := report^["commands"].(j.Array)
+	append(&commands,row)
+	report^["commands"] = commands
+	if code!=0 { save(option("--report"),report^) }
+	require(code==0,fmt.tprintf("%s: %s%s",label,stdout,string(errlog)))
+	return stdout
+}
+
+interop_record :: proc(report: ^j.Object,args: []string,work,name: string,timeout: time.Duration,feed: ^os.File=nil) -> string {
+	label := interop_label(name)
+	c := child_start(args,work,label,feed)
+	return interop_record_child(report,c,args,work,label,timeout)
+}
+
+interop_matrix_build :: proc(report: ^j.Object,source,binary,work: string,vet: bool,timeout: time.Duration) {
+	sanitize := option("--sanitize")
+	put(report,"sanitize",interop_nullable(sanitize))
+	put(report,"compiler_sha256",j.String(sha(compiler())))
+	args := make([dynamic]string)
+	defer delete(args)
+	append(&args,compiler(),"build",source)
+	if vet { append(&args,"-vet") }
+	append(&args,"-warnings-as-errors",fmt.tprintf("-collection:shared=%s",interop_collection(work,shared_root())),fmt.tprintf("-out:%s",binary))
+	if sanitize!="" { append(&args,fmt.tprintf("-sanitize:%s",sanitize)) }
+	interop_record(report,args[:],work,"build",timeout)
+}
+
+interop_mtls :: proc(work: string,report: ^j.Object) {
+	source := join(ROOT,"tests/e2e/tls/mtls")
+	fixtures := join(ROOT,"tests/tls/testdata/mtls")
+	before := interop_manifest(source,fixtures,os.args[1])
+	native,peer := join(work,"native"),join(work,"peer")
+	interop_matrix_build(report,source,native,work,false,180*time.Second)
+	interop_record(report,{interop_go(work),"build","-o",peer,join(source,"peer.go")},work,"build-go",180*time.Second)
+	output := interop_record(report,{peer,native,fixtures},work,"matrix",180*time.Second)
+	cases := array()
+	for line in strings.split_lines_iterator(&output) {
+		if strings.has_prefix(line,"PASS Go-") || strings.has_prefix(line,"PASS native-Surf/") { append(&cases,S(line)) }
+	}
+	put(report,"cases",cases)
+	require(len(cases)==25,"expected 25 mTLS cases")
+	interop_check_manifest(report,before,source,fixtures)
 }
