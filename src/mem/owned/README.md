@@ -76,8 +76,8 @@ explicitly initialized again.
 ## Verification
 
 ```sh
-odin test core/mem/owned/tests -thread-count:1 -warnings-as-errors
-odin test core/mem/owned/tests -thread-count:1 -warnings-as-errors -sanitize:address
+task test:odin -- --package mem/owned -- -thread-count:1 -warnings-as-errors
+task test:odin -- --package mem/owned -- -thread-count:1 -warnings-as-errors -sanitize:address
 ```
 
 Public-interface tests cover delayed ACK-like retention, full-capacity budget

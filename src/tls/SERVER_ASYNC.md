@@ -117,7 +117,7 @@ connection pooling is supplied. QUIC consumes recordless events separately.
 Run the actual async TCP gate from the checkout:
 
 ```sh
-python3 tests/core/crypto/tls/server_tcp.py --odin ./odin \
+python3 tests/e2e/tls/server_tcp.py --odin ./odin \
   --go /path/to/go --go-root /path/to/matching/go/libexec \
   --openssl /path/to/openssl --sanitize address --report /tmp/server-tcp-asan.json
 ```

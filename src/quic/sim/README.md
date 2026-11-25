@@ -1,6 +1,6 @@
 # Deterministic QUIC driver test link
 
-`core:net/quic/sim` is an optional test utility. It imports no QUIC connection,
+`shared:async/quic/sim` is an optional test utility. It imports no QUIC connection,
 TLS, socket, thread or wall-clock implementation. It does not implement a peer.
 
 Call `init` with stable, exclusive packet slots, exactly `slots * max_datagram`
@@ -50,16 +50,16 @@ the allocator.
 Tests exercise real v1 header datagrams through loss, duplication, reordering,
 and address changes, plus timer ABA, capacity, and nil-allocator runs. Handshake
 levels, packet-number spaces, ACK/loss/PTO, flow control, congestion, and
-anti-amplification live in the separate harness model (`core:net/quic/harness`),
+anti-amplification live in the separate harness model (`shared:async/quic/harness`),
 which a test may host on this link. That model is not the production connection.
 Looping it back is not an independent peer. Linux remains an unsupported peer
-platform; `core/net/quic/harness/peer` skips that comparison and fails only when
+platform; `src/quic/harness/peer` skips that comparison and fails only when
 the local harness vectors fail.
 
 ```sh
-./odin test core/net/quic/sim/tests -warnings-as-errors \
+task test:odin -- --package quic/sim -- -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-./odin test core/net/quic/harness/tests -warnings-as-errors \
+task test:odin -- --package quic/harness -- -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-./odin run core/net/quic/harness/peer -warnings-as-errors -sanitize:address
+odin run tests/e2e/quic/programs/harness_peer -collection:shared=SHARED -warnings-as-errors -sanitize:address
 ```

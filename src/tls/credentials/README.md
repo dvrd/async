@@ -1,6 +1,6 @@
 # Immutable native server credentials
 
-`core:crypto/tls/credentials` owns a leaf-first certificate list and one native
+`shared:async/tls/credentials` owns a leaf-first certificate list and one native
 RSA or P-256 ECDSA private key. It does not import its parent TLS package, create sockets, read
 files, discover trust roots or start workers. X509 currently imports `core:net`
 transitively for hostname verification helpers; constructing credentials invokes
@@ -95,9 +95,9 @@ X509/RSA/PEM routines and compiler/sanitizer frames add their own stack usage.
 From an Odin checkout containing this package:
 
 ```sh
-odin test core/crypto/tls/credentials -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1
-python3 tests/core/crypto/tls/credentials/concurrency.py --odin /path/to/odin --go /path/to/local/go --report /path/to/report.json
-python3 tests/core/crypto/tls/credentials/concurrency.py --odin /path/to/odin --go /path/to/local/go --sanitize thread --report /path/to/report-tsan.json
+task test:odin -- --package tls/credentials --unit -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1
+python3 tests/e2e/tls/credentials/concurrency.py --odin /path/to/odin --go /path/to/local/go --report /path/to/report.json
+python3 tests/e2e/tls/credentials/concurrency.py --odin /path/to/odin --go /path/to/local/go --sanitize thread --report /path/to/report-tsan.json
 ```
 
 Eleven tests cover ownership, every fixture allocation failure position, unusual

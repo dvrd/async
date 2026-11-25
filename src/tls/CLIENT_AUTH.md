@@ -57,9 +57,9 @@ also retain authenticated peer identity, expiry and policy scope.
 Verification:
 
 ```sh
-ODIN_ROOT=/matching/Odin /matching/odin test core/crypto/tls \
+task test:odin -- --package tls --unit -- \
   -collection:shared=/matching/shared -sanitize:address
-python3 tests/core/crypto/tls/mtls.py --odin /matching/odin \
+python3 tests/e2e/tls/mtls.py --odin /matching/odin \
   --go /matching/go --shared-root /matching/shared \
   --sanitize address --report /tmp/mtls-wire.json
 ```

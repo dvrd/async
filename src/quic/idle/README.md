@@ -10,7 +10,7 @@ successful ack-eliciting datagram transmission; only the first such send after a
 receive advances activity. Packet preparation, ACK-only output and unauthenticated
 traffic do not advance it. Peer-parameter updates preserve existing activity.
 
-For `core:net/quic/conn`, a wire handshake driver retains this state before key
+For `shared:async/quic/conn`, a wire handshake driver retains this state before key
 adoption, then calls `conn.configure_timing(connection, state, peer_max_ack_delay)`.
 The ACK-delay default is25ms; an explicitly advertised zero remains zero. Generic
 Core drivers must forward these validated values just as they forward flow limits.

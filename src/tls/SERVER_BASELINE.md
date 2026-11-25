@@ -1,7 +1,7 @@
 # Native TLS server acceptance contract
 
-The server backend is native Odin in core:crypto/tls, selected by the shared
-native-network-stack architecture. core:crypto/tls/credentials owns immutable
+The server backend is native Odin in shared:async/tls, selected by the shared
+native-network-stack architecture. shared:async/tls/credentials owns immutable
 bounded RSA/P-256 snapshots; credentials/store publishes bounded generations
 and leases; Server_Handshake owns recordless TLS1.3 handshake state/events;
 Server_Async_Conn adapts those events to an existing asynchronous TCP connection

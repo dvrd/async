@@ -1,6 +1,6 @@
 # Working on async
 
-async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. This file describes how a change travels from a worktree to a published version.
+async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. It also carries the protocol modules built on them: `tls`, `quic`, `http`, `compress` and the `mem` and `sync` budget packages, each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
 
 ```
 worktree branch ──rebase, fast-forward──▶ develop ──pull request, merge commit──▶ main ──workflow──▶ vMAJOR.MINOR.PATCH
@@ -8,7 +8,8 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 
 ## Before you start
 
-- The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The fork changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/crypto/tls` and `core/net` first.
+- The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
+- Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
 - `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--e2e`).
 - `docs/releases.md` is the short version of the release rules below.
 
@@ -26,7 +27,7 @@ Keep worktrees outside the repository directory: the test harness stages a copy 
 
 In the worktree:
 
-1. Make the change. Every behavior change needs a test. Each source file has exactly one unit test file (`tests/<source>_test.odin` or `tests/<package>/<source>_test.odin`); tests over the public interface go in `tests/e2e/<suite>/`.
+1. Make the change. Every behavior change needs a test. In the runtime packages (`src/*.odin`, `connection`, `offload`, `signal`) each source file has exactly one unit test file (`tests/<source>_test.odin` or `tests/<package>/<source>_test.odin`). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
 2. Run `task test` and read the result. A test that fails only sometimes is a finding: reproduce it on an untouched `develop` before deciding whether your change caused it.
 3. Commit with a conventional subject, because the subjects choose the next version (see the table in step 3). Explain why in the body.
 

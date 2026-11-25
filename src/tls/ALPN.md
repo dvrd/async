@@ -83,13 +83,13 @@ chain. Generic certificate/receive buffering keeps its existing limits.
 
 ```sh
 export PATH=/opt/homebrew/opt/llvm@22/bin:$PATH # match the tested compiler's ASan toolchain
-./odin test tests/core/crypto/tls -thread-count:1 -warnings-as-errors \
+task test:odin -- --package tls --e2e -- -thread-count:1 -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-./odin test core/crypto/tls -thread-count:1 -warnings-as-errors \
+task test:odin -- --package tls --unit -- -thread-count:1 -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 ./odin test shared/surf/tests -thread-count:1 -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-python3 tests/core/crypto/tls/alpn_loopback.py --odin ./odin
+python3 tests/e2e/tls/alpn_loopback.py --odin ./odin
 ```
 
 The independent owned Go TLS1.3 peer requires only the local Go toolchain, with

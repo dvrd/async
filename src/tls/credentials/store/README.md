@@ -1,6 +1,6 @@
 # Bounded credential publication and leases
 
-`core:crypto/tls/credentials/store` publishes immutable RSA/P-256 credentials and pins
+`shared:async/tls/credentials/store` publishes immutable RSA/P-256 credentials and pins
 retired owners while handshakes still borrow them. It is independent of the
 parent TLS client, TCP executor, files, environment and background workers.
 It adds no implicit clock, certificate policy, trust store or handshake.
@@ -128,8 +128,8 @@ other targets do not establish runtime portability. No production throughput,
 lock contention or full TLS interoperability claim follows from these tests.
 
 ```sh
-odin test core/crypto/tls/credentials/store -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1
-odin test core/crypto/tls/credentials/store -sanitize:thread -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1
+task test:odin -- --package tls/credentials/store --unit -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1
+task test:odin -- --package tls/credentials/store --unit -- -sanitize:thread -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1
 ```
 
 `certificate_pss_parameters` forwards construction-time PSS metadata by value

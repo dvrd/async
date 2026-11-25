@@ -67,7 +67,7 @@ existing per-stream transport retention and8192-byte pre-Finished Application
 packet holding. Applications can safely decline early data when these conditions
 are not supported. TLS-over-TCP0RTT is not enabled by this QUIC feature.
 
-Reproduction: tests/core/net/quic/zero_rtt.py builds a fresh paired native binary
+Reproduction: tests/e2e/quic/zero_rtt.py builds a fresh paired native binary
 and runs published aioquic1.3.0 peers with trusted synthetic credentials. The
 matrix covers native HTTP3 and public Surf accepted/rejected/default behavior,
 normal Saba early policy/replayed ticket/deferred denial/nil default/mTLS identity,

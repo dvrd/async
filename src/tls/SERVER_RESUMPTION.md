@@ -56,6 +56,6 @@ tickets are ignored safely. Server-issued tickets are 269 bytes regardless of
 certificate-chain size. Fixed bounds remain explicit capacity constraints.
 
 Synthetic fixtures and the independent Go/OpenSSL interoperability runner live
-under tests/core/crypto/tls/resumption_wire. Unit tests additionally exercise
+under tests/e2e/tls/resumption_wire. Unit tests additionally exercise
 binder tampering, unknown/expired/revoked tickets, key rotation, context isolation,
 owned ACK/reorder/cancellation cleanup and authenticated resumption metadata.

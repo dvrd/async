@@ -77,7 +77,7 @@ Free, including rejected short/oversized/error-bearing grants. These exclude
 shared credentials, allocator metadata, compiled/transitive stack, registers and
 consumer copies, and are not production memory/performance claims.
 
-The independent fixture extends `tests/core/crypto/tls/server_flight.py` with
+The independent fixture extends `tests/e2e/tls/server_flight.py` with
 server-preferred and binary opaque ALPN through Go TLS and a Go `QUICClient`
 recordless exchange: fragmented handshake bytes, both opaque parameter blobs,
 four matching directional secrets and actual client Finished/native Complete.

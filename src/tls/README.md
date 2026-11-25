@@ -1,6 +1,6 @@
 # Native TLS
 
-Import `core:crypto/tls`. This package implements a TLS 1.3 client using
+Import `shared:async/tls`. This package implements a TLS 1.3 client using
 X25519 and AES-128-GCM/SHA-256. It authenticates the server with
 `core:crypto/x509` and verifies CertificateVerify and Finished before exposing
 application data. Ed25519, ECDSA P-256/SHA-256 and RSA-PSS-RSAE/SHA-256
@@ -94,7 +94,7 @@ The separate restricted server API is described below. Certificate policy and re
 
 ## Verification
 
-Run `./odin test tests/core/crypto/tls`. Tests cover an independent RFC 8448
+Run `task test:odin -- --package tls --e2e`. Tests cover an independent RFC 8448
 record/key vector, fragmented input, deferred buffered completion, cancellation
 and resumption, record tampering, partial write failure, key updates, and
 close_notify versus truncation. The tests use deterministic test-only keys.
@@ -104,9 +104,9 @@ modified CertificateVerify signatures/transcripts, and modified Finished MACs.
 Independent Go interoperability is optional and uses only Go's standard library:
 
 ```sh
-GOCACHE=/tmp/odin-tls-go-cache go run tests/core/crypto/tls/testdata/server.go -dir tests/core/crypto/tls/testdata
+GOCACHE=/tmp/odin-tls-go-cache go run tests/e2e/tls/testdata/server.go -dir tests/e2e/tls/testdata
 # In another terminal, use the printed loopback address:
-./odin test tests/core/crypto/tls -define:TLS_TEST_ENDPOINT=127.0.0.1:PORT
+task test:odin -- --package tls --e2e -- -define:TLS_TEST_ENDPOINT=127.0.0.1:PORT
 ```
 
 It checks an authenticated handshake, overlapping read/write with a 40 KB echo,

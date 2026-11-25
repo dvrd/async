@@ -72,7 +72,7 @@ fixtures unchanged (requires installed Go, OpenSSL development files and
 `pkg-config`):
 
 ```sh
-python3 tests/core/crypto/tls/client_hello_capture.py --odin ./odin
+python3 tests/e2e/tls/client_hello_capture.py --odin ./odin
 ```
 
 Use `--go /path/to/go --go-root /path/to/libexec` to select a complete installed

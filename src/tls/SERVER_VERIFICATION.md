@@ -3,7 +3,7 @@
 Run the owned independent-peer, lifetime and memory gate from the Odin checkout:
 
 ```sh
-python3 tests/core/crypto/tls/server_verification.py --odin ./odin \
+python3 tests/e2e/tls/server_verification.py --odin ./odin \
   --go /path/to/installed/go --go-root /path/to/matching/go/libexec \
   --openssl /path/to/openssl --sanitize address --report /tmp/server-verify-asan.json
 ```

@@ -98,8 +98,7 @@ the real process heap for both payload and tracking internals, and return to zer
 Run against the matching compiler with this source tree selected by ODIN_ROOT:
 
 ```sh
-ODIN_ROOT=/absolute/matching/source /absolute/matching/odin test \
-  /absolute/matching/source/core/mem/budget/tests -sanitize:address -vet \
+task test:odin -- --package mem/budget -- -sanitize:address -vet \
   -warnings-as-errors -thread-count:1 -define:ODIN_TEST_THREADS=1 \
   -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:/tmp/charged-budget-tests
 ```

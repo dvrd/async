@@ -171,8 +171,8 @@ post-handshake authentication state is retained.
 Run package lifecycle/fault tests with:
 
 ```sh
-./odin test core/crypto/tls -warnings-as-errors -sanitize:address -out:/tmp/tls-owner-tests
-./odin run tests/core/crypto/tls/server_owner -warnings-as-errors -sanitize:address -out:/tmp/tls-owner-consumer
+task test:odin -- --package tls --unit -- -warnings-as-errors -sanitize:address -out:/tmp/tls-owner-tests
+odin run tests/e2e/tls/server_owner -collection:shared=SHARED -warnings-as-errors -sanitize:address -out:/tmp/tls-owner-consumer
 ```
 
 Reviewed semantic references: [RFC8446 sections4 and4.4.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-4),
@@ -182,7 +182,7 @@ This API follows the local native-stack architecture; no Go implementation was c
 Independent offline client gate (explicit locally installed Go source/toolchain):
 
 ```sh
-python3 tests/core/crypto/tls/server_flight.py --odin ./odin \
+python3 tests/e2e/tls/server_flight.py --odin ./odin \
   --go /path/to/go --go-root /path/to/go/root --sanitize address \
   --report /tmp/server-flight.json
 ```

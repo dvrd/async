@@ -1,8 +1,8 @@
 # QUIC wire foundation
 
-`core:net/quic` provides allocation-free QUIC v1 codecs, Initial/Handshake/1-RTT
+`shared:async/quic` provides allocation-free QUIC v1 codecs, Initial/Handshake/1-RTT
 packet protection, bounded CRYPTO reassembly and a handshake key owner.
-`core:net/quic/conn` is the connection: it owns UDP, packet protection and
+`shared:async/quic/conn` is the connection: it owns UDP, packet protection and
 stream bytes. ACK, loss, PTO, flow control, congestion and anti-amplification
 stay in the harness model. `core:net` does not import this package. There is
 no HTTP API. 0-RTT stays off unless `handshake_install_zero_rtt` is called with a
@@ -57,8 +57,8 @@ ChaCha20 packet, and AES Handshake/1-RTT round trips from the TLS secret seam.
 Run from an Odin root containing this package:
 
 ```sh
-./odin test core/net/quic/tests -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-./odin test core/net/quic/tests -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+task test:odin -- --package quic --e2e -- -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+task test:odin -- --package quic --e2e -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 ```
 
 ## Initial packet protection
@@ -112,7 +112,7 @@ sends Handshake, or a server first accepts Handshake, and discards Handshake key
 on confirm. Other cancellation remains caller policy.
 
 Initial protection is AES-128-GCM plus AES-ECB header protection. Handshake and
-1-RTT AES keys come from `core:crypto/tls` traffic secrets (`quic key` / `quic iv`
+1-RTT AES keys come from `shared:async/tls` traffic secrets (`quic key` / `quic iv`
 / `quic hp`), not from TLS record keys. A 1-RTT update installs
 `HKDF-Expand-Label(secret, "quic ku", "", 32)`, then `quic key` and `quic iv`
 from that secret. `quic hp` stays in place (RFC 9001 §§5.4 and 6) so header
@@ -133,7 +133,7 @@ Definitions and vectors: [RFC 9001 sections 5.2–5.4 and Appendix A](https://ww
 
 ## Connection
 
-`core:net/quic/conn` owns bounded reliable application streams. Authenticated
+`shared:async/quic/conn` owns bounded reliable application streams. Authenticated
 wire TLS drivers transfer keys, packet numbers, CIDs and directional flow limits
 through `adopt_established`; the legacy Material initializer is a precomputed
 handshake fixture. Lost STREAM/FIN/RESET and receive-credit frames are retained
@@ -152,19 +152,19 @@ PTO base, not a full idle timeout. A fixture pair or harness loopback is not an
 independent peer; real TLS-driver and external-peer evidence is separate.
 
 ```sh
-./odin test core/net/quic/sim/tests -warnings-as-errors \
+task test:odin -- --package quic/sim -- -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 ```
 
 ## Harness model
 
-`core:net/quic/harness` is a deterministic test model. It is not the production
+`shared:async/quic/harness` is a deterministic test model. It is not the production
 connection API, not a UDP socket, and not TLS. Packet protection, header
 protection, and Retry integrity stay outside the harness and are not applied to
 its datagrams. The model borrows caller packet and stream tables,
 keeps no datagram bytes, and advances only when the test passes a tick.
 
-It hosts on `core:net/quic/sim`. The link injects time, loss, duplication,
+It hosts on `shared:async/quic/sim`. The link injects time, loss, duplication,
 reordering, address changes, and allocation failure. The model covers v1 header
 levels, the three packet-number spaces, ACK/loss/PTO, flow control, congestion,
 bounded retention, reset/close, and the server anti-amplification limit.
@@ -173,15 +173,15 @@ PTO constants, and §7.6.3 persistent-congestion arithmetic. The integer Initial
 PTO is 997 ms. The RFC's real-valued expression is 999 ms and is described as
 one second; the model follows the pseudocode assignment order.
 
-There is no independent Linux peer in this tree. `core/net/quic/harness/peer`
+There is no independent Linux peer in this tree. `src/quic/harness/peer`
 prints that Linux is unsupported, skips the Darwin-vs-Linux comparison, and
 exits non-zero only when `self_check` fails. A loopback of this model is not
 that peer.
 
 ```sh
-./odin test core/net/quic/tests -warnings-as-errors \
+task test:odin -- --package quic --e2e -- -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-./odin test core/net/quic/harness/tests -warnings-as-errors \
+task test:odin -- --package quic/harness -- -warnings-as-errors \
   -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-./odin run core/net/quic/harness/peer -warnings-as-errors -sanitize:address
+odin run tests/e2e/quic/programs/harness_peer -collection:shared=SHARED -warnings-as-errors -sanitize:address
 ```
