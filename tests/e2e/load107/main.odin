@@ -1,7 +1,7 @@
 package main
 
 import async "shared:async"
-import http "shared:http"
+import http "shared:async/http"
 import rt "base:runtime"
 import "core:fmt"
 import "core:mem"

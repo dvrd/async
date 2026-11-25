@@ -210,7 +210,7 @@ load_main :: proc() {
 	}
 
 	shared := shared_root()
-	inputs := manifest({ROOT, join(shared, "async"), join(shared, "http"), join(core, "core"), join(core, "base")})
+	inputs := manifest({ROOT, join(shared, "async"), join(core, "core"), join(core, "base")})
 	// De-duplicate paths when operating directly in the canonical async repository.
 	unique := array()
 	seen := make(map[string]bool)

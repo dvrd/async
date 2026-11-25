@@ -397,6 +397,27 @@ escapes :: proc(tree, scan: string) -> bool {
 	return found
 }
 
+// Interop programs that build against libraries which themselves use this one
+// (surf, saba). No suite compiles them, so the suites must not need those
+// libraries: their imports are not staged. The scripts beside them take the
+// libraries from --shared-root.
+CONSUMER_PROGRAMS :: [?]string {
+	"tests/e2e/tls/mtls",
+	"tests/e2e/tls/resumption_wire",
+	"tests/e2e/tls/testdata/alpn",
+	"tests/e2e/quic/zero_rtt",
+}
+
+consumer_program :: proc(repository, file: string) -> bool {
+	for program in CONSUMER_PROGRAMS {
+		if inside(file, join(repository, program)) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // stage_dependencies copies the transitive closure of shared:<name> imports
 // from the shared collection. The library itself resolves to its staged src/.
 stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
@@ -413,6 +434,10 @@ stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
 	collect_imports(join(sdk, "vendor"), &imports, true)
 
 	for item in imports {
+		if consumer_program(repository, item.file) {
+			continue
+		}
+
 		if name, valid := shared_name(item.path); valid {
 			append(&pending, strings.clone(name))
 		}
