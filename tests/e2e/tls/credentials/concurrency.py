@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline native immutable signing, independently verified by Go/OpenSSL."""
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[2])); import interop_layout
 import argparse,hashlib,json,os,pathlib,subprocess,tempfile
 p=argparse.ArgumentParser();p.add_argument('--odin',required=True);p.add_argument('--sanitize',choices=['address','thread'],default='address');p.add_argument('--go',required=True);p.add_argument('--go-root');p.add_argument('--openssl',default='openssl');p.add_argument('--report',required=True);args=p.parse_args()
 root=pathlib.Path(__file__).resolve().parent;fixture=root/'testdata';report=pathlib.Path(args.report).resolve();report.parent.mkdir(parents=True,exist_ok=True)
@@ -15,7 +16,7 @@ try:
  receipt.update(compiler=run([args.odin,'version']),go=run([args.go,'version'],env),openssl=run([args.openssl,'version']))
  with tempfile.TemporaryDirectory(dir=report.parent,prefix='signing-') as directory:
   work=pathlib.Path(directory);binary=work/'native';peer=work/'peer'
-  run([pathlib.Path(args.odin).resolve(),'build',fixture/'concurrent','-sanitize:'+args.sanitize,'-out:'+str(binary),'-thread-count:1','-warnings-as-errors'])
+  run([pathlib.Path(args.odin).resolve(),'build',fixture/'concurrent','-sanitize:'+args.sanitize,interop_layout.flag(work),'-out:'+str(binary),'-thread-count:1','-warnings-as-errors'])
   run([args.go,'build','-o',peer,fixture/'verify.go'],env)
   for profile in ('rsa2048','rsa4096','p256'):
    target=work/profile;target.mkdir();cert=fixture/f'{profile}-valid.pem';key=fixture/f'{profile}.pem'

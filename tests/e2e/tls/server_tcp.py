@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Owned Go/OpenSSL interoperability for the actual native async TCP adapter."""
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1])); import interop_layout
 import argparse, hashlib, json, os, pathlib, select, shlex, subprocess, tempfile, time
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--odin',required=True);p.add_argument('--go',required=True);p.add_argument('--go-root',required=True);p.add_argument('--openssl',required=True);p.add_argument('--sanitize',choices=['address','thread']);p.add_argument('--report',required=True);p.add_argument('--case');a=p.parse_args()
-    root=pathlib.Path(__file__).resolve().parents[4];source=root/'tests/core/crypto/tls/server_tcp';fixtures=root/'tests/core/crypto/tls/credentials/testdata'
+    root=pathlib.Path(__file__).resolve().parents[3];source=root/'tests/e2e/tls/server_tcp';fixtures=root/'tests/e2e/tls/credentials/testdata'
     env=os.environ.copy();env.update(GOROOT=a.go_root,GOTOOLCHAIN='local',GOPROXY='off',GOSUMDB='off')
     report={'scope':'actual native async TCP record adapter; owned peers, not broad platform/performance certification','sanitizer':a.sanitize,'compiler_sha256':hashlib.sha256(pathlib.Path(a.odin).read_bytes()).hexdigest(),'case_filter':a.case,'cases':[],'passed':False}
     def run(command,environment=None):
@@ -15,7 +16,7 @@ def main():
         report['compiler']=run([a.odin,'version']).strip();report['go']=run([a.go,'version'],env).strip();report['openssl']=run([a.openssl,'version']).strip()
         with tempfile.TemporaryDirectory(prefix='webtools-tcp147-') as td:
             temp=pathlib.Path(td);native=temp/'server';peer=temp/'peer';client=temp/'openssl-client'
-            run([a.odin,'build',source,'-warnings-as-errors','-out:'+str(native)]+(['-sanitize:'+a.sanitize] if a.sanitize else []))
+            run([a.odin,'build',source,'-warnings-as-errors',interop_layout.flag(temp),'-out:'+str(native)]+(['-sanitize:'+a.sanitize] if a.sanitize else []))
             run([a.go,'build','-o',peer,source/'peer.go'],env)
             flags=shlex.split(run(['pkg-config','--cflags','--libs','openssl']));run(['clang','-Wall','-Wextra','-Werror',source/'openssl_client.c','-o',client,*flags])
             large=temp/'large.pem';run([peer,'--large-cert',fixtures/'rsa2048.pem',large]);chain=temp/'chain.pem';chain.write_bytes(large.read_bytes()*16)

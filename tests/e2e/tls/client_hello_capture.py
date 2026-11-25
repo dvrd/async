@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Generate independent Go/OpenSSL ClientHellos in temporary storage; no network."""
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1])); import interop_layout
 import argparse
 import os
 from pathlib import Path
@@ -12,12 +13,12 @@ parser.add_argument('--odin', required=True)
 parser.add_argument('--go', default='go')
 parser.add_argument('--go-root')
 args = parser.parse_args()
-root = Path(__file__).resolve().parents[4]
-generators = root / 'core/crypto/tls/testdata'
-checker = root / 'tests/core/crypto/tls/testdata/server_hello'
+root = Path(__file__).resolve().parents[3]
+generators = root / 'tests/tls/testdata'
+checker = root / 'tests/e2e/tls/testdata/server_hello'
 with tempfile.TemporaryDirectory(prefix='odin-clienthello-') as temporary:
     temp = Path(temporary)
-    captures = temp / 'core/crypto/tls/testdata'
+    captures = temp / 'tests/tls/testdata'
     captures.mkdir(parents=True)
     environment = dict(os.environ, GOTOOLCHAIN='local', GOPROXY='off', GOSUMDB='off',
                        GOCACHE=str(temp / 'go-cache'), GOTMPDIR=str(temp))
@@ -36,6 +37,6 @@ with tempfile.TemporaryDirectory(prefix='odin-clienthello-') as temporary:
          '-o', str(temp / 'openssl-capture'), *shlex.split(flags)])
     run([str(temp / 'openssl-capture')], cwd=temp)
     run([str(Path(args.odin).resolve()), 'build', str(checker), '-sanitize:address',
-         '-warnings-as-errors', '-out:' + str(temp / 'check')])
+         '-warnings-as-errors', interop_layout.flag(temp), '-out:' + str(temp / 'check')])
     run([str(temp / 'check'), str(captures / 'server_go_client_hello.wire'),
          str(captures / 'server_openssl_client_hello.wire')])

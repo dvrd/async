@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Owned TLS1.3 resumption peers: normal Saba, native blocking/async, Go/OpenSSL."""
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1])); import interop_layout
 import argparse, hashlib, json, os, subprocess, tempfile
 from pathlib import Path
 
@@ -12,14 +13,14 @@ def main():
     parser.add_argument('--sanitize',choices=['address','thread'])
     parser.add_argument('--report',required=True,type=Path)
     args=parser.parse_args()
-    root=Path(__file__).resolve().parents[4]
-    fixture=root/'core/crypto/tls/testdata/mtls'
-    source=root/'tests/core/crypto/tls/resumption_wire'
-    files=list((root/'core/crypto/tls').rglob('*.odin'))+list(fixture.glob('*'))+list(source.glob('*'))+[root/'core/net/quic/conn/post_handshake.odin']
+    root=Path(__file__).resolve().parents[3]
+    fixture=root/'tests/tls/testdata/mtls'
+    source=root/'tests/e2e/tls/resumption_wire'
+    files=list((root/'src/tls').rglob('*.odin'))+list(fixture.glob('*'))+list(source.glob('*'))+[root/'src/quic/conn/post_handshake.odin']
     def manifest():return {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_file()}
     before=manifest()
     report={'passed':False,'sanitize':args.sanitize,'cases':[],'commands':[],'compiler_sha256':hashlib.sha256(args.odin.read_bytes()).hexdigest()}
-    env=os.environ.copy();env['ODIN_ROOT']=str(root)
+    env=os.environ.copy()
     def run(command,timeout=45,stdin=None):
         result=subprocess.run([str(x) for x in command],cwd=root,env=env,capture_output=True,text=True,input=stdin,timeout=timeout)
         report['commands'].append({'command':[str(x) for x in command],'returncode':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
@@ -39,7 +40,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix='webtools-resumption-') as temp:
             temp=Path(temp);env['GOCACHE']=str(temp/'go-cache');native=temp/'native';go=temp/'peer'
-            run([args.odin,'build',source,'-warnings-as-errors','-collection:shared='+str(args.shared_root.resolve()),'-out:'+str(native)]+(['-sanitize:'+args.sanitize] if args.sanitize else []))
+            run([args.odin,'build',source,'-warnings-as-errors',interop_layout.flag(temp,args.shared_root),'-out:'+str(native)]+(['-sanitize:'+args.sanitize] if args.sanitize else []))
             run([args.go,'build','-o',go,source/'peer.go'],timeout=120)
             for mode in ['normal','rotate','credential','policy']:
                 for policy in ['anonymous','mtls']:

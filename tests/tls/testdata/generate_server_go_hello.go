@@ -1,4 +1,4 @@
-// Run locally: go run core/crypto/tls/testdata/generate_server_go_hello.go
+// Run locally: go run tests/tls/testdata/generate_server_go_hello.go
 // No sockets are opened: a capture-only net.Conn stops at the first read.
 package main
 
@@ -26,7 +26,7 @@ func main(){
  var hello []byte
  for p:=c.wire;len(p)>=5; {n:=int(p[3])<<8|int(p[4]);if len(p)<5+n {panic("truncated capture")};if p[0]==22 {hello=append(hello,p[5:5+n]...)};p=p[5+n:]}
  if len(hello)<4||hello[0]!=1 {panic("no ClientHello")}
- path:="core/crypto/tls/testdata/server_go_client_hello.wire"
+ path:="tests/tls/testdata/server_go_client_hello.wire"
  if err:=os.WriteFile(path,hello,0644);err!=nil {panic(err)}
  fmt.Printf("wrote %s: %d bytes; %s\n",path,len(hello),tls.VersionName(tls.VersionTLS13))
 }

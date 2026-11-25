@@ -12,6 +12,7 @@ credentials (the only keys the credential store signs with).
 
 Everything runs on loopback with fixtures from this repository.
 """
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1])); import interop_layout
 import argparse, json, pathlib, socket, subprocess, time
 
 SUITES = ['TLS_AES_128_GCM_SHA256', 'TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256']
@@ -103,14 +104,19 @@ def main():
     p.add_argument('--report', required=True)
     a = p.parse_args()
 
-    root = pathlib.Path(__file__).resolve().parents[4]
-    here = root / 'tests/core/crypto/tls'
+    root = pathlib.Path(__file__).resolve().parents[3]
+    here = root / 'tests/e2e/tls'
     credentials = here / 'credentials/testdata'
-    mtls = root / 'core/crypto/tls/testdata/mtls'
+    mtls = root / 'tests/tls/testdata/mtls'
     build = pathlib.Path(a.build)
     build.mkdir(parents=True, exist_ok=True)
+    library = build / 'library'
+    if not (library / 'shared').exists():
+        library.mkdir(exist_ok=True)
+        interop_layout.collection(library)
     for program in ['client', 'server', 'socket']:
-        subprocess.run([a.odin, 'build', str(here / 'offer_matrix' / program), '-out:' + str(build / program)], check=True)
+        subprocess.run([a.odin, 'build', str(here / 'offer_matrix' / program),
+                        '-collection:shared=' + str(library / 'shared'), '-out:' + str(build / program)], check=True)
 
     ed25519 = (here / 'testdata/leaf.pem', here / 'testdata/key.pem', here / 'testdata/root.pem', 'localhost')
     rsa = (mtls / 'server.pem', mtls / 'server-key.pem', mtls / 'root.pem', 'localhost')

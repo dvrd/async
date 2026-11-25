@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Owned native Saba/Surf/async mutual-TLS matrix against independent Go peers."""
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1])); import interop_layout
 import argparse
 import hashlib
 import json
@@ -17,15 +18,15 @@ def main():
     parser.add_argument('--sanitize', choices=['address', 'thread'])
     parser.add_argument('--report', required=True, type=Path)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[4]
-    source = root / 'tests/core/crypto/tls/mtls'
-    fixtures = root / 'core/crypto/tls/testdata/mtls'
+    root = Path(__file__).resolve().parents[3]
+    source = root / 'tests/e2e/tls/mtls'
+    fixtures = root / 'tests/tls/testdata/mtls'
     report = {'passed': False, 'sanitize': args.sanitize, 'commands': [],
               'compiler_sha256': hashlib.sha256(args.odin.read_bytes()).hexdigest()}
     def manifest():
-        paths = list((root / 'core/crypto/tls').rglob('*.odin'))
+        paths = list((root / 'src/tls').rglob('*.odin'))
         paths += list(fixtures.glob('*')) + list(source.glob('*'))
-        paths += [root / 'core/net/quic/handshake.odin', root / 'core/net/quic/conn/conn.odin']
+        paths += [root / 'src/quic/handshake.odin', root / 'src/quic/conn/conn.odin']
         return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in paths if p.is_file()}
     before = manifest()
@@ -42,11 +43,10 @@ def main():
         with tempfile.TemporaryDirectory(prefix='webtools-mtls-') as temporary:
             work = Path(temporary)
             env = os.environ.copy()
-            env['ODIN_ROOT'] = str(root)
             env['GOCACHE'] = str(work / 'go-cache')
             native, peer = work / 'native', work / 'peer'
             run([args.odin, 'build', source, '-warnings-as-errors',
-                 '-collection:shared=' + str(args.shared_root.resolve()), '-out:' + str(native)]
+                 interop_layout.flag(work, args.shared_root), '-out:' + str(native)]
                 + (['-sanitize:' + args.sanitize] if args.sanitize else []), env)
             run([args.go, 'build', '-o', peer, source / 'peer.go'], env)
             output = run([peer, native, fixtures], env)

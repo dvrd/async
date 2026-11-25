@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Offline independent Go TLS client / public Odin handshake API. No TCP listener."""
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1])); import interop_layout
 import argparse, hashlib, json, os, pathlib, subprocess, tempfile, resource, time, shlex
 
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--odin',required=True);ap.add_argument('--go',required=True);ap.add_argument('--go-root',required=True);ap.add_argument('--sanitize',choices=['address','thread']);ap.add_argument('--report',required=True);ap.add_argument('--openssl');a=ap.parse_args()
-    root=pathlib.Path(__file__).resolve().parents[4];source=root/'tests/core/crypto/tls/server_flight';fixtures=root/'tests/core/crypto/tls/credentials/testdata'
+    root=pathlib.Path(__file__).resolve().parents[3];source=root/'tests/e2e/tls/server_flight';fixtures=root/'tests/e2e/tls/credentials/testdata'
     env=os.environ.copy();env.update(GOROOT=a.go_root,GOTOOLCHAIN='local')
     def run(cmd,**kwargs):
         p=subprocess.run([str(x) for x in cmd],capture_output=True,text=True,timeout=120,**kwargs)
@@ -13,7 +14,7 @@ def main():
     report={'odin':run([a.odin,'version']).strip(),'odin_sha256':hashlib.sha256(pathlib.Path(a.odin).read_bytes()).hexdigest(),'go':run([a.go,'version'],env=env).strip(),'sanitize':a.sanitize,'cases':[]}
     with tempfile.TemporaryDirectory(prefix='webtools-finished154-') as td:
         temp=pathlib.Path(td);binary=temp/'flight';peer=temp/'peer'
-        run([a.odin,'build',source,'-out:'+str(binary)]+(['-sanitize:'+a.sanitize] if a.sanitize else []))
+        run([a.odin,'build',source,interop_layout.flag(temp),'-out:'+str(binary)]+(['-sanitize:'+a.sanitize] if a.sanitize else []))
         run([a.go,'build','-o',peer,source/'peer.go',source/'quic_peer.go',source/'openssl_peer.go'],env=env)
         large=temp/'large.pem';run([peer,'--large-cert',fixtures/'rsa2048.pem',large])
         chain=temp/'chain.pem';chain.write_bytes(large.read_bytes()*16)

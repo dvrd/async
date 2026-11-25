@@ -22,7 +22,7 @@ int main(void) {
  if(result!=-1 || SSL_get_error(ssl,result)!=SSL_ERROR_WANT_READ) return 4;
  unsigned char records[65536];
  int n=BIO_read(write_bio,records,sizeof(records));
- FILE *f=fopen("core/crypto/tls/testdata/server_openssl_client_hello.wire","wb");
+ FILE *f=fopen("tests/tls/testdata/server_openssl_client_hello.wire","wb");
  if(!f) return 5;
  for(int at=0;at<n;) {
    if(n-at<5) return 6;

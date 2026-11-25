@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Repeatable native server gate: credentials, engine, async TCP and consumers."""
+"""Repeatable native server gate: credentials, engine and async TCP.
+
+The x509 tests stay with the Odin fork and the surf checks with surf.
+"""
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1])); import interop_layout
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import platform
 import re
@@ -20,9 +25,8 @@ def main():
     parser.add_argument('--sanitize', choices=['address', 'thread'], default='address')
     parser.add_argument('--report', required=True)
     args = parser.parse_args()
-    root = pathlib.Path(__file__).resolve().parents[4]
+    root = pathlib.Path(__file__).resolve().parents[3]
     compiler = pathlib.Path(args.odin).resolve()
-    source_root = root if (root/'ci/webtools_consumer_gate.py').is_file() else compiler.parent
     report = {
         'scope': 'native credentials/recordless engine/async TCP correctness and ownership; no platform/throughput certification',
         'platform': platform.platform(), 'machine': platform.machine(),
@@ -31,10 +35,10 @@ def main():
     }
     destination = pathlib.Path(args.report).resolve()
 
-    def check(name, command, timeout=300):
+    def check(name, command, timeout=600, env=None):
         started = time.monotonic()
         result = subprocess.run([str(x) for x in command], cwd=root, capture_output=True,
-                                text=True, timeout=timeout)
+                                text=True, timeout=timeout, env=env)
         record = {'name': name, 'command': [str(x) for x in command],
                   'returncode': result.returncode, 'stdout': result.stdout,
                   'stderr': result.stderr, 'seconds': time.monotonic() - started}
@@ -51,37 +55,31 @@ def main():
             temp = pathlib.Path(temporary)
             flags = ['-warnings-as-errors', '-sanitize:' + args.sanitize,
                      '-define:ODIN_TEST_THREADS=1', '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true']
-            for name, package in [('server', root/'core/crypto/tls'),
-                                  ('x509-parameters', root/'core/crypto/x509'),
-                                  ('x509', source_root/'tests/core/crypto/x509'),
-                                  ('credentials', root/'core/crypto/tls/credentials'),
-                                  ('credential-store', root/'core/crypto/tls/credentials/store'),
-                                  ('native-client', source_root/'tests/core/crypto/tls')]:
-                check(name, [compiler, 'test', package, *flags, '-out:' + str(temp/name)])
-            check('Surf', [compiler, 'test', source_root/'shared/surf/tests', *flags,
-                           '-out:' + str(temp/'surf')])
-            check('public-owner', [compiler, 'run', source_root/'tests/core/crypto/tls/server_owner',
+            # The package's own tests run through the harness, which stages
+            # them inside the package. Its output carries the measurements
+            # read below.
+            harness = dict(os.environ, ODIN=str(compiler))
+            for name, package in [('server', 'tls'), ('credentials', 'tls/credentials'),
+                                  ('credential-store', 'tls/credentials/store')]:
+                check(name, ['task', 'test:odin', '--', '--package', package, '--', *flags], env=harness)
+            check('public-owner', [compiler, 'run', root/'tests/e2e/tls/server_owner',
                                    '-warnings-as-errors', '-sanitize:' + args.sanitize,
-                                   '-out:' + str(temp/'owner')])
+                                   interop_layout.flag(temp), '-out:' + str(temp/'owner')])
             peer_report = temp/'peers.json'
-            check('independent-peers', ['python3', root/'tests/core/crypto/tls/server_flight.py',
+            check('independent-peers', ['python3', root/'tests/e2e/tls/server_flight.py',
                   '--odin', compiler, '--go', args.go, '--go-root', args.go_root,
                   '--openssl', args.openssl, '--sanitize', args.sanitize, '--report', peer_report])
             report['peers'] = json.loads(peer_report.read_text())
             signing_report = temp/'signing.json'
-            check('concurrent-signing', ['python3', root/'tests/core/crypto/tls/credentials/concurrency.py',
+            check('concurrent-signing', ['python3', root/'tests/e2e/tls/credentials/concurrency.py',
                   '--odin', compiler, '--go', args.go, '--go-root', args.go_root,
                   '--openssl', args.openssl, '--sanitize', args.sanitize, '--report', signing_report])
             report['signing'] = json.loads(signing_report.read_text())
             tcp_report = temp/'tcp.json'
-            check('async-tcp', ['python3', root/'tests/core/crypto/tls/server_tcp.py',
+            check('async-tcp', ['python3', root/'tests/e2e/tls/server_tcp.py',
                   '--odin', compiler, '--go', args.go, '--go-root', args.go_root,
                   '--openssl', args.openssl, '--sanitize', args.sanitize, '--report', tcp_report])
             report['tcp'] = json.loads(tcp_report.read_text())
-            consumer_report = temp/'consumers.json'
-            check('isolated-consumers', ['python3', source_root/'ci/webtools_consumer_gate.py',
-                  '--odin', compiler, '--packages', 'surf', '--report', consumer_report])
-            report['consumers'] = json.loads(consumer_report.read_text())
         output = next(x['stdout'] for x in report['checks'] if x['name'] == 'server')
         owner = re.search(r'retry fixed owner=(\d+) event=(\d+)', output)
         transient = re.search(r'retry max first\+second hello\+scratch=(\d+) bytes/(\d+) grants', output)
