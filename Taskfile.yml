@@ -20,6 +20,11 @@ tasks:
       - task: test:metrics
       - task: test:release
 
+  odin:pin:
+    desc: Record the Odin fork commit the suites are tested with
+    cmds:
+      - git -C "$({{.COMPILER}} root)" rev-parse HEAD > ODIN_COMMIT
+
   test:odin:
     desc: Stage the checkout and run its suites [--package NAME] [--unit|--e2e] [--shared DIR] [-- Odin flags]
     deps: [tools:build]
