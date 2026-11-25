@@ -98,6 +98,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-tls-resumption":
+		interop_resumption(work, &report)
 	case "interop-tls-mtls":
 		interop_mtls(work, &report)
 	case "interop-tls-hello":
@@ -641,7 +643,9 @@ interop_manifest :: proc(source, fixture, command: string) -> j.Object {
 			interop_hash(&out,join(ROOT,path),false)
 		}
 	case "interop-tls-resumption":
-		interop_hash(&out,join(ROOT,"src/quic/conn/post_handshake.odin"),false)
+		if path := join(ROOT,"src/quic/conn/post_handshake.odin"); os.is_file(path) {
+			interop_hash(&out,path,false)
+		}
 	case "interop-quic-cross-path":
 		interop_files(&out,join(ROOT,"src"),true,true)
 		interop_hash(&out,join(ROOT,"tools/harness/interop.odin"),true)
@@ -719,4 +723,68 @@ interop_mtls :: proc(work: string,report: ^j.Object) {
 	put(report,"cases",cases)
 	require(len(cases)==25,"expected 25 mTLS cases")
 	interop_check_manifest(report,before,source,fixtures)
+}
+
+Interop_Pair :: struct {
+	server: ^Child,
+	args: []string,
+	work, name, label, line, endpoint: string,
+}
+
+interop_pair :: proc(work,name: string,args: []string,timeout: time.Duration) -> Interop_Pair {
+	clean, _ := strings.replace_all(name,"/","-",context.temp_allocator)
+	label := interop_label(fmt.tprintf("%s-server",clean))
+	c := child_start(args,work,label)
+	line := child_line(c,timeout)
+	require(strings.has_prefix(line,"READY "),fmt.tprintf("%s: %s",name,line))
+	return {c,args,work,name,label,line,strings.trim_space(line[6:])}
+}
+
+interop_paired :: proc(report: ^j.Object,pair: Interop_Pair,timeout: time.Duration) {
+	interop_record_child(report,pair.server,pair.args,pair.work,pair.label,timeout,fmt.tprintf("%s\n",pair.line))
+	cases,_ := report^["cases"].(j.Array)
+	append(&cases,S(pair.name))
+	report^["cases"] = cases
+}
+
+interop_resumption :: proc(work: string, report: ^j.Object) {
+	source := join(ROOT,"tests/e2e/tls/resumption_wire")
+	fixture := join(ROOT,"tests/tls/testdata/mtls")
+	before := interop_manifest(source,fixture,os.args[1])
+	native,peer := join(work,"native"),join(work,"peer")
+	interop_matrix_build(report,source,native,work,false,45*time.Second)
+	interop_record(report,{interop_go(work),"build","-o",peer,join(source,"peer.go")},work,"build-go",120*time.Second)
+	for mode in ([]string{"normal","rotate","credential","policy"}) {
+		for policy in ([]string{"anonymous","mtls"}) {
+			pair := interop_pair(work,fmt.tprintf("Go-client/Saba/%s/%s",mode,policy),{native,fixture,mode,policy},30*time.Second)
+			expected := "full" if mode=="credential" || mode=="policy" else "resume"
+			interop_record(report,{peer,"client",pair.endpoint,fixture,policy,expected},work,fmt.tprintf("%s-%s-client",mode,policy),45*time.Second)
+			interop_paired(report,pair,30*time.Second)
+		}
+	}
+	for kind in ([]string{"blocking","async"}) {
+		for policy in ([]string{"anonymous","mtls"}) {
+			mode := fmt.tprintf("client%s%s","-async" if kind=="async" else "","-mtls" if policy=="mtls" else "")
+			pair := interop_pair(work,fmt.tprintf("native-%s/Go-server/%s",kind,policy),{peer,"server","-",fixture,policy},30*time.Second)
+			interop_record(report,{native,fixture,mode,pair.endpoint},work,fmt.tprintf("%s-%s-client",kind,policy),45*time.Second)
+			interop_paired(report,pair,30*time.Second)
+		}
+	}
+	for policy in ([]string{"anonymous","mtls"}) {
+		pair := interop_pair(work,fmt.tprintf("OpenSSL-client/Saba/%s",policy),{native,fixture,"normal",policy},30*time.Second)
+		session := join(work,fmt.tprintf("session-%s.pem",policy))
+		for i in 0..<2 {
+			args := make([dynamic]string)
+			defer delete(args)
+			append(&args,option("--openssl","openssl"),"s_client","-connect",pair.endpoint,"-servername","localhost","-CAfile",join(fixture,"root.pem"),"-verify_return_error","-tls1_3","-alpn","http/1.1","-quiet","-sess_out" if i==0 else "-sess_in",session)
+			if policy=="mtls" { append(&args,"-cert",join(fixture,"client.pem"),"-key",join(fixture,"client-key.pem")) }
+			name := fmt.tprintf("openssl-%s-%d",policy,i)
+			input := interop_feed(work,name,"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+			defer os.close(input)
+			out := interop_record(report,args[:],work,name,45*time.Second,input)
+			require(strings.has_suffix(out,"OK"),out)
+		}
+		interop_paired(report,pair,30*time.Second)
+	}
+	interop_check_manifest(report,before,source,fixture)
 }
