@@ -1,0 +1,805 @@
+package tests
+
+import "core:mem"
+import "core:testing"
+import "core:time"
+import "shared:async/quic/conn"
+import "shared:async/quic/harness"
+import "shared:async/quic/sim"
+
+@(private)
+four_stream_limits :: proc() -> harness.Limits {
+	limits := wide_limits()
+	limits.max_streams = 4
+	limits.recv_max_streams = 4
+	return limits
+}
+
+// One round of traffic. When nothing moves, the earliest timer fires.
+@(private)
+pair_round :: proc(t: ^testing.T, p: ^Pair) {
+	cn, ce := post(p, p.client, {})
+	sn, se := post(p, p.server, {})
+	testing.expect(t, (ce == .None || ce == .Congestion) && (se == .None || se == .Congestion))
+	testing.expect_value(t, deliver(p, i64(p.link.now)), conn.Error.None)
+	if cn != 0 || sn != 0 {
+		return
+	}
+	packet: [conn.MAX_DATAGRAM]u8
+	for c in ([2]^conn.Connection{p.client, p.server}) {
+		timer := conn.timer(c, i64(p.link.now))
+		if !timer.armed {
+			continue
+		}
+		p.link.now = max(p.link.now, sim.Tick(timer.at))
+		if n, e := conn.on_timeout(c, i64(p.link.now), packet[:]); e == .None && n > 0 {
+			src, dst := endpoint(c, p)
+			_ = sim.send(&p.link, src, dst, packet[:n], {})
+		}
+	}
+}
+
+// A request and response on a client bidirectional stream, read to the end.
+@(private)
+exchange :: proc(t: ^testing.T, p: ^Pair, id: u64) -> bool {
+	got: [8]u8
+	n, e := conn.write(p.client, id, []u8{'q'}, true)
+	if !testing.expect(t, n == 1 && e == .None) {
+		return false
+	}
+	settle(t, p)
+	rn, fin, re := conn.read(p.server, id, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None)
+	n, e = conn.write(p.server, id, []u8{'r'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	rn, fin, re = conn.read(p.client, id, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None)
+	return true
+}
+
+@(test)
+conn_stream_limit_is_for_life_unless_the_caller_asks_to_raise_it :: proc(t: ^testing.T) {
+	p := open_pair(t, four_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	for i in 0 ..< 4 {
+		if !exchange(t, p, u64(i) * 4) {
+			return
+		}
+	}
+	settle(t, p)
+	// Every record is free again, yet no MAX_STREAMS is sent and none is due.
+	testing.expect_value(t, conn.remaining_stream_records(p.server), conn.STREAMS)
+	testing.expect(t, p.server.recv_streams == [2]u64{4, 4} && p.server.max_streams_dirty == {})
+	testing.expect_value(t, conn.stream_admission(p.client, 16), conn.Error.Flow_Control)
+	_, e := conn.write(p.client, 16, []u8{'q'}, true)
+	testing.expect_value(t, e, conn.Error.Flow_Control)
+	// A peer that opens a fifth stream anyway exceeds the limit.
+	frame: [16]u8
+	at, ok := conn.encode_stream(frame[:], 0, 16, 0, []u8{'q'}, true)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.Flow_Control)
+}
+
+@(test)
+conn_max_streams_is_emitted_lost_and_retransmitted :: proc(t: ^testing.T) {
+	p := open_pair(t, four_stream_limits(), false, {}, true)
+	defer close_pair(p)
+	settle(t, p)
+	// Use up the four streams; finish only the first.
+	for id in ([]u64{0, 4, 8, 12}) {
+		_, e := conn.write(p.client, id, nil, false)
+		testing.expect_value(t, e, conn.Error.None)
+	}
+	testing.expect_value(t, conn.stream_admission(p.client, 16), conn.Error.Flow_Control)
+	got: [8]u8
+	n, e := conn.write(p.client, 0, []u8{'q'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	rn, fin, re := conn.read(p.server, 0, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None)
+	n, e = conn.write(p.server, 0, []u8{'r'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	// The client's acknowledgment of the response releases the server's record
+	// and makes MAX_STREAMS due. Lose the packet that carries it.
+	lost := false
+	for _ in 0 ..< 200 {
+		if p.server.max_streams_dirty[0] && !lost {
+			testing.expect_value(t, p.server.recv_streams[0], 5)
+			sent, se := post(p, p.server, {drop = true})
+			testing.expect(t, sent > 0 && se == .None)
+			testing.expect(t, !p.server.max_streams_dirty[0])
+			lost = true
+			// The client has not heard of it.
+			testing.expect_value(t, conn.stream_admission(p.client, 16), conn.Error.Flow_Control)
+			continue
+		}
+		if lost && conn.stream_admission(p.client, 16) == .None {
+			break
+		}
+		_, _, _ = conn.read(p.client, 0, got[:])
+		pair_round(t, p)
+	}
+	testing.expect(t, lost, "MAX_STREAMS never became due")
+	testing.expect_value(t, conn.stream_admission(p.client, 16), conn.Error.None)
+	// Only the bidirectional limit moved, and only by the one closed stream.
+	testing.expect(t, p.server.recv_streams == [2]u64{5, 4})
+	testing.expect_value(t, conn.stream_admission(p.client, 20), conn.Error.Stream_Order)
+	if !exchange(t, p, 16) {
+		return
+	}
+}
+
+@(test)
+conn_raised_stream_limits_carry_many_streams_of_both_kinds :: proc(t: ^testing.T) {
+	p := open_pair(t, four_stream_limits(), false, {}, true)
+	defer close_pair(p)
+	settle(t, p)
+	got: [8]u8
+	for i in 0 ..< 3 * conn.STREAMS {
+		id := u64(i) * 4
+		for round := 0; round < 400 && conn.stream_admission(p.client, id) != .None; round += 1 {
+			pair_round(t, p)
+		}
+		if !exchange(t, p, id) {
+			return
+		}
+		// One-way streams from each side have their own limit.
+		n, e := conn.write(p.client, id + 2, []u8{'u'}, true)
+		testing.expect(t, n == 1 && e == .None, "client uni")
+		n, e = conn.write(p.server, id + 3, []u8{'v'}, true)
+		testing.expect(t, n == 1 && e == .None, "server uni")
+		settle(t, p)
+		rn, fin, re := conn.read(p.server, id + 2, got[:])
+		testing.expect(t, rn == 1 && fin && re == .None)
+		rn, fin, re = conn.read(p.client, id + 3, got[:])
+		testing.expect(t, rn == 1 && fin && re == .None)
+		settle(t, p)
+		if !testing.expect(t, p.server.recv_streams == [2]u64{u64(i) + 5, u64(i) + 5}) ||
+		   !testing.expect(t, p.client.recv_streams == [2]u64{4, u64(i) + 5}) {
+			return
+		}
+	}
+	// The peer never had more than four of a kind open, and may not now.
+	frame: [16]u8
+	next := u64(3 * conn.STREAMS)
+	at, ok := conn.encode_stream(frame[:], 0, (next + 4) * 4, 0, []u8{'q'}, true)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.Flow_Control)
+	at, ok = conn.encode_stream(frame[:], 0, (next + 3) * 4, 0, []u8{'q'}, true)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	testing.expect_value(t, conn.remaining_stream_records(p.server), conn.STREAMS - 4)
+}
+
+@(private)
+many_stream_limits :: proc() -> harness.Limits {
+	limits := wide_limits()
+	limits.max_streams = 1000
+	limits.recv_max_streams = 1000
+	return limits
+}
+
+@(private)
+has_record :: proc(c: ^conn.Connection, id: u64) -> bool {
+	for b in c.bufs {
+		if b.used && b.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+// A real protected packet from the client that the client's model never sent.
+@(private)
+inject_from_client :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> conn.Error {
+	packet := raw_application_packet(t, p, content)
+	defer delete(packet)
+	p.client.model.spaces[2].next_send += 1
+	return conn.ingest(p.server, i64(p.link.now), p.server.model.path, packet)
+}
+
+@(test)
+conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	free := conn.remaining_stream_records(p.client)
+	testing.expect_value(t, free, conn.STREAMS)
+	got: [16]u8
+	// Four times the record table, as request/response pairs and one-way streams.
+	for i in 0 ..< 4 * conn.STREAMS {
+		id := u64(i) * 4
+		testing.expect_value(t, conn.stream_admission(p.client, id), conn.Error.None)
+		n, e := conn.write(p.client, id, []u8{'q', u8(i)}, true)
+		testing.expect(t, n == 2 && e == .None)
+		n, e = conn.write(p.client, id + 2, []u8{'u', u8(i)}, true)
+		testing.expect(t, n == 2 && e == .None)
+		settle(t, p)
+		rn, fin, re := conn.read(p.server, id, got[:])
+		testing.expect(t, rn == 2 && fin && re == .None && got[1] == u8(i))
+		rn, fin, re = conn.read(p.server, id + 2, got[:])
+		testing.expect(t, rn == 2 && fin && re == .None && got[0] == 'u')
+		n, e = conn.write(p.server, id, []u8{'r', u8(i), '!'}, true)
+		testing.expect(t, n == 3 && e == .None)
+		settle(t, p)
+		rn, fin, re = conn.read(p.client, id, got[:])
+		testing.expect(t, rn == 3 && fin && re == .None && got[1] == u8(i))
+		settle(t, p)
+		if !testing.expect_value(t, conn.remaining_stream_records(p.client), free) ||
+		   !testing.expect_value(t, conn.remaining_stream_records(p.server), free) {
+			return
+		}
+	}
+	for c in ([2]^conn.Connection{p.client, p.server}) {
+		testing.expect_value(t, conn.stats(c).live_streams, 0)
+		testing.expect_value(t, conn.stats(c).retained, 0)
+		_, readable := conn.next_readable(c, nil)
+		testing.expect(t, !readable)
+	}
+
+	// The table still bounds streams that are open at once.
+	next := u64(4 * conn.STREAMS) * 4
+	for i in 0 ..< conn.STREAMS {
+		_, e := conn.write(p.client, next + u64(i) * 4, []u8{'x'}, false)
+		testing.expect_value(t, e, conn.Error.None)
+	}
+	testing.expect_value(t, conn.remaining_stream_records(p.client), 0)
+	full := next + u64(conn.STREAMS) * 4
+	testing.expect_value(t, conn.stream_admission(p.client, full), conn.Error.Capacity)
+	_, e := conn.write(p.client, full, []u8{'x'}, false)
+	testing.expect_value(t, e, conn.Error.Capacity)
+	// Capacity did not open the stream: it is still the next one.
+	testing.expect_value(t, conn.reset_stream_with_error(p.client, next, 7), conn.Error.None)
+	settle(t, p)
+	testing.expect(t, conn.receive_reset(p.server, next))
+	testing.expect_value(t, conn.stop_sending_with_error(p.server, next, 7), conn.Error.None)
+	testing.expect_value(t, conn.reset_stream_with_error(p.server, next, 7), conn.Error.None)
+	settle(t, p)
+	_, _, re := conn.read(p.client, next, got[:])
+	testing.expect_value(t, re, conn.Error.Protocol)
+	settle(t, p)
+	testing.expect(t, !has_record(p.client, next) && !has_record(p.server, next))
+	_, e = conn.write(p.client, full, []u8{'x'}, false)
+	testing.expect_value(t, e, conn.Error.None)
+}
+
+@(test)
+conn_stale_frames_for_a_released_stream_are_ignored :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	got: [16]u8
+	n, e := conn.write(p.client, 0, []u8{'a', 'b'}, true)
+	testing.expect(t, n == 2 && e == .None)
+	settle(t, p)
+	rn, fin, re := conn.read(p.server, 0, got[:])
+	testing.expect(t, rn == 2 && fin && re == .None)
+	n, e = conn.write(p.server, 0, []u8{'c'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	rn, fin, re = conn.read(p.client, 0, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None)
+	settle(t, p)
+	testing.expect(t, !has_record(p.server, 0) && !has_record(p.client, 0))
+	free := conn.remaining_stream_records(p.server)
+	limit := p.server.model.recv_max_data
+	received := p.server.model.recv_data
+
+	// A retransmitted STREAM frame, then RESET_STREAM, MAX_STREAM_DATA and
+	// STOP_SENDING, all for the stream that is gone. Even data that would have
+	// contradicted the stream is not looked at.
+	frame: [64]u8
+	at, ok := conn.encode_stream(frame[:], 0, 0, 0, []u8{'a', 'b'}, true)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	at, ok = conn.encode_stream(frame[:], 0, 0, 0, []u8{'z', 'z', 'z', 'z'}, false)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	at, ok = conn.encode_reset(frame[:], 0, 0, 2, 9)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	at, ok = conn.encode_reset(frame[:], 0, 0, 5000, 9)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	frame[0] = 0x11
+	frame[1] = 0
+	at, ok = conn.put_varint(frame[:], 2, 9999)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	frame[0] = 0x05
+	frame[1] = 0
+	frame[2] = 9
+	testing.expect_value(t, inject_from_client(t, p, frame[:3]), conn.Error.None)
+
+	testing.expect(t, conn.established(p.server) && !has_record(p.server, 0))
+	testing.expect_value(t, conn.remaining_stream_records(p.server), free)
+	testing.expect_value(t, conn.stats(p.server).live_streams, 0)
+	testing.expect(t, p.server.model.recv_max_data == limit && p.server.model.recv_data == received)
+	_, readable := conn.next_readable(p.server, nil)
+	testing.expect(t, !readable)
+	testing.expect(t, !conn.receive_reset(p.server, 0))
+
+	// Calls about the closed stream have defined answers and reopen nothing.
+	rn, fin, re = conn.read(p.server, 0, got[:])
+	testing.expect(t, rn == 0 && !fin && re == .None)
+	_, e = conn.write(p.server, 0, []u8{'x'}, false)
+	testing.expect_value(t, e, conn.Error.Protocol)
+	_, e = conn.write(p.client, 0, []u8{'x'}, false)
+	testing.expect_value(t, e, conn.Error.Protocol)
+	testing.expect_value(t, conn.stream_admission(p.client, 0), conn.Error.Protocol)
+	for c in ([2]^conn.Connection{p.client, p.server}) {
+		testing.expect_value(t, conn.reset_stream_with_error(c, 0, 1), conn.Error.None)
+		testing.expect_value(t, conn.stop_sending_with_error(c, 0, 1), conn.Error.None)
+		testing.expect(t, !has_record(c, 0))
+	}
+	// The connection carries on with the next stream.
+	n, e = conn.write(p.client, 4, []u8{'n'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	rn, fin, re = conn.read(p.server, 4, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None)
+}
+
+@(test)
+conn_local_streams_open_in_order_and_peer_streams_open_the_lower_ones :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	free := conn.remaining_stream_records(p.client)
+	// Skipping an ID is refused by name and opens nothing.
+	testing.expect_value(t, conn.stream_admission(p.client, 4), conn.Error.Stream_Order)
+	_, e := conn.write(p.client, 4, []u8{'x'}, false)
+	testing.expect_value(t, e, conn.Error.Stream_Order)
+	testing.expect_value(t, conn.reset_stream_with_error(p.client, 6, 1), conn.Error.Stream_Order)
+	testing.expect_value(t, conn.remaining_stream_records(p.client), free)
+	// Each kind of stream counts on its own.
+	for id in ([]u64{0, 2, 4, 6}) {
+		_, e = conn.write(p.client, id, []u8{'x'}, false)
+		testing.expect_value(t, e, conn.Error.None)
+	}
+	_, e = conn.write(p.server, 3, []u8{'x'}, false)
+	testing.expect_value(t, e, conn.Error.None)
+	_, e = conn.write(p.server, 11, []u8{'x'}, false)
+	testing.expect_value(t, e, conn.Error.Stream_Order)
+
+	// The peer's packets can arrive in any order: stream 16 opens 8 and 12 too,
+	// so the late frame for 12 is new data, not a stale frame for a closed stream.
+	settle(t, p)
+	before := conn.remaining_stream_records(p.server)
+	frame: [64]u8
+	at, ok := conn.encode_stream(frame[:], 0, 16, 0, []u8{'s'}, true)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	testing.expect_value(t, conn.remaining_stream_records(p.server), before - 3)
+	testing.expect(t, has_record(p.server, 8) && has_record(p.server, 12) && has_record(p.server, 16))
+	at, ok = conn.encode_stream(frame[:], 0, 12, 0, []u8{'t'}, true)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
+	got: [4]u8
+	rn, fin, re := conn.read(p.server, 12, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None && got[0] == 't')
+}
+
+@(test)
+conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	data: [200]u8
+	n, e := conn.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 200 && e == .None)
+	settle(t, p)
+	limit := p.server.model.recv_max_data
+	// The client abandons the stream; the server never reads the 200 bytes.
+	testing.expect_value(t, conn.reset_stream_with_error(p.client, 0, 3), conn.Error.None)
+	testing.expect_value(t, conn.stop_sending_with_error(p.client, 0, 3), conn.Error.None)
+	settle(t, p)
+	testing.expect(t, conn.receive_reset(p.server, 0))
+	testing.expect_value(t, conn.stop_sending_with_error(p.server, 0, 3), conn.Error.None)
+	testing.expect_value(t, conn.reset_stream_with_error(p.server, 0, 3), conn.Error.None)
+	// The MAX_DATA that returns the credit is lost once and sent again.
+	lost := false
+	for _ in 0 ..< 200 {
+		if !has_record(p.server, 0) && p.server.max_data_dirty && !lost {
+			sent, se := post(p, p.server, {drop = true})
+			testing.expect(t, sent > 0 && se == .None)
+			lost = true
+			continue
+		}
+		cn, _ := post(p, p.client, {})
+		sn, _ := post(p, p.server, {})
+		testing.expect_value(t, deliver(p, i64(p.link.now)), conn.Error.None)
+		if cn == 0 && sn == 0 {
+			if p.client.model.max_data == limit + 200 {
+				break
+			}
+			for c in ([2]^conn.Connection{p.client, p.server}) {
+				if timer := conn.timer(c, i64(p.link.now)); timer.armed {
+					p.link.now = max(p.link.now, sim_tick(timer.at))
+					packet: [conn.MAX_DATAGRAM]u8
+					if tn, te := conn.on_timeout(c, i64(p.link.now), packet[:]); te == .None && tn > 0 {
+						src, dst := endpoint(c, p)
+						_ = sim_send(p, src, dst, packet[:tn])
+					}
+				}
+			}
+		}
+	}
+	testing.expect(t, lost && !has_record(p.server, 0) && !has_record(p.client, 0))
+	testing.expect_value(t, p.server.model.recv_max_data, limit + 200)
+	testing.expect_value(t, p.client.model.max_data, limit + 200)
+}
+
+@(private)
+sim_tick :: proc(at: i64) -> sim.Tick {return sim.Tick(at)}
+
+@(private)
+sim_send :: proc(p: ^Pair, src, dst: sim.Address, packet: []u8) -> sim.Error {
+	return sim.send(&p.link, src, dst, packet, {})
+}
+
+@(test)
+conn_stream_waiting_for_credit_stays_open_and_keeps_later_streams_in_order :: proc(t: ^testing.T) {
+	limits := many_stream_limits()
+	limits.max_stream_data = 1
+	p := open_pair(t, limits, false)
+	defer close_pair(p)
+	settle(t, p)
+	_, e := conn.write(p.client, 2, []u8{'a', 'b'}, false)
+	testing.expect_value(t, e, conn.Error.Flow_Control)
+	// The blocked stream counts as opened, so the next one is not out of order.
+	n: int
+	n, e = conn.write(p.client, 6, []u8{'c'}, false)
+	testing.expect(t, n == 1 && e == .None)
+	n, e = conn.write(p.client, 2, []u8{'a'}, false)
+	testing.expect(t, n == 1 && e == .None)
+	// A stream the peer's stream limit refuses is not opened.
+	limits.max_streams = 1
+	q := open_pair(t, limits, false)
+	defer close_pair(q)
+	settle(t, q)
+	n, e = conn.write(q.client, 0, []u8{'a'}, false)
+	testing.expect(t, n == 1 && e == .None)
+	free := conn.remaining_stream_records(q.client)
+	_, e = conn.write(q.client, 4, []u8{'a'}, false)
+	testing.expect_value(t, e, conn.Error.Flow_Control)
+	testing.expect_value(t, conn.remaining_stream_records(q.client), free)
+	testing.expect_value(t, conn.stream_admission(q.client, 4), conn.Error.Flow_Control)
+}
+
+BULK_WINDOW :: 64 * 1024
+BULK_BYTES :: 200_000
+
+@(private)
+bulk_windows :: proc() -> conn.Stream_Windows {
+	return {send = BULK_WINDOW, recv = BULK_WINDOW, allocator = context.allocator}
+}
+
+@(private)
+bulk_byte :: proc(seed, i: int) -> u8 {
+	return u8((i * 131 + i >> 9 + seed) % 251)
+}
+
+@(private)
+bulk_random :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+	return state^
+}
+
+// One direction of a bulk transfer on stream 0.
+@(private)
+Bulk_Side :: struct {
+	c:             ^conn.Connection,
+	seed:          int,
+	written, got:  int,
+	fin:           bool,
+	largest_write: int,
+}
+
+@(private)
+bulk_step :: proc(t: ^testing.T, side, other: ^Bulk_Side) {
+	chunk: [4096]u8
+	for side.written < BULK_BYTES {
+		n := min(conn.stream_send_room(side.c, 0), BULK_BYTES - side.written, len(chunk))
+		if n == 0 {
+			break
+		}
+		for &v, i in chunk[:n] {v = bulk_byte(side.seed, side.written + i)}
+		wn, e := conn.write(side.c, 0, chunk[:n], side.written + n == BULK_BYTES)
+		if e == .Flow_Control {
+			break
+		}
+		if !testing.expect(t, e == .None && wn == n) {
+			return
+		}
+		side.written += n
+		side.largest_write = max(side.largest_write, n)
+	}
+	for !side.fin {
+		n, fin, e := conn.read(side.c, 0, chunk[:])
+		if !testing.expect_value(t, e, conn.Error.None) {
+			return
+		}
+		for v, i in chunk[:n] {
+			if v != bulk_byte(other.seed, side.got + i) {
+				testing.expectf(t, false, "byte %d differs", side.got + i)
+				return
+			}
+		}
+		side.got += n
+		side.fin = fin
+		if n == 0 {
+			break
+		}
+	}
+}
+
+@(test)
+conn_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	limits := wide_limits()
+	limits.max_stream_data = BULK_WINDOW
+	limits.recv_max_stream_data = BULK_WINDOW
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	bulk_transfer(t, p)
+}
+
+// The connections a real TLS driver would hand over: both ends adopted, with
+// heap windows drawn from pools smaller than every stream's full window.
+@(test)
+conn_adopted_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	limits := wide_limits()
+	limits.recv_max_stream_data = BULK_WINDOW
+	limits.max_stream_data = BULK_WINDOW
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	windows := bulk_windows()
+	windows.send_pool = 2 * BULK_WINDOW
+	windows.recv_pool = 2 * BULK_WINDOW
+	for old in ([2]^^conn.Connection{&p.client, &p.server}) {
+		space := old^.model.spaces[2]
+		adopted := new(conn.Connection)
+		e := conn.adopt_established(
+			adopted,
+			&old^.hs,
+			{
+				role = old^.role,
+				local_cid = old^.local_cid[:old^.local_cid_len],
+				peer_cid = old^.peer_cid[:old^.peer_cid_len],
+				limits = limits,
+				next_send_pn = space.next_send,
+				have_largest_recv = space.has_largest_recv,
+				largest_recv_pn = space.largest_recv,
+				recv_bits = 1,
+				windows = windows,
+				raise_stream_limits = true,
+			},
+		)
+		if !testing.expect_value(t, e, conn.Error.None) {
+			free(adopted)
+			return
+		}
+		// The sim addresses each end by the path its first connection learned.
+		adopted.model.path = old^.model.path
+		conn.destroy(old^)
+		free(old^)
+		old^ = adopted
+	}
+	settle(t, p)
+	testing.expect(t, p.client.streams.heap && p.server.streams.heap)
+	testing.expect(t, p.client.streams.quota[.Send] < conn.STREAMS * p.client.streams.slots[.Send])
+	bulk_transfer(t, p)
+}
+
+@(private)
+bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
+	send, recv := conn.stream_windows(p.client)
+	testing.expect(t, send == BULK_WINDOW && recv == BULK_WINDOW)
+
+	client := Bulk_Side {
+		c    = p.client,
+		seed = 1,
+	}
+	server := Bulk_Side {
+		c    = p.server,
+		seed = 2,
+	}
+	random := u64(0x9e3779b97f4a7c15)
+	packet: [conn.MAX_DATAGRAM]u8
+	dropped, delayed, duplicated := 0, 0, 0
+	rounds := 0
+	for ; rounds < 200_000 && !(client.fin && server.fin); rounds += 1 {
+		bulk_step(t, &client, &server)
+		bulk_step(t, &server, &client)
+		sent := 0
+		for c in ([2]^conn.Connection{p.client, p.server}) {
+			for _ in 0 ..< 12 {
+				n, e := conn.pump(c, i64(p.link.now), packet[:])
+				if !testing.expect(t, e == .None || e == .Congestion, c.reason) {
+					return
+				}
+				if n == 0 {
+					break
+				}
+				sent += 1
+				plan: sim.Plan
+				roll := bulk_random(&random) % 100
+				switch {
+				case roll < 5:
+					plan.drop = true
+					dropped += 1
+				case roll < 20:
+					plan.delay = sim.Tick(1 + bulk_random(&random) % 30)
+					delayed += 1
+				case roll < 23:
+					plan.duplicate = true
+					plan.duplicate_delay = sim.Tick(bulk_random(&random) % 10)
+					duplicated += 1
+				}
+				src, dst := endpoint(c, p)
+				// A full link is one more loss.
+				_ = sim.send(&p.link, src, dst, packet[:n], plan)
+			}
+		}
+		until := i64(p.link.now) + 1
+		if sent == 0 && p.link.stats.packets == 0 {
+			// Nothing moves until a timer does.
+			for c in ([2]^conn.Connection{p.client, p.server}) {
+				if timer := conn.timer(c, i64(p.link.now)); timer.armed && timer.at > until {
+					until = timer.at
+				}
+			}
+		}
+		if e := deliver(p, until); e != .None {
+			testing.expectf(
+				t,
+				false,
+				"round %d: %v, client %q, server %q",
+				rounds,
+				e,
+				p.client.reason,
+				p.server.reason,
+			)
+			return
+		}
+		for c in ([2]^conn.Connection{p.client, p.server}) {
+			timer := conn.timer(c, i64(p.link.now))
+			if !timer.armed || timer.at > i64(p.link.now) {
+				continue
+			}
+			n, e := conn.on_timeout(c, i64(p.link.now), packet[:])
+			if !testing.expect(t, e == .None || e == .Congestion, c.reason) {
+				return
+			}
+			if n > 0 {
+				src, dst := endpoint(c, p)
+				_ = sim.send(&p.link, src, dst, packet[:n], {})
+			}
+		}
+	}
+	testing.expect(t, client.fin && server.fin, "transfer did not finish")
+	testing.expect_value(t, client.got, BULK_BYTES)
+	testing.expect_value(t, server.got, BULK_BYTES)
+	testing.expect(t, dropped > 20 && delayed > 60 && duplicated > 10)
+	// One write took far more than the old 256-byte window.
+	testing.expect(t, client.largest_write > conn.STREAM_BYTES && server.largest_write > conn.STREAM_BYTES)
+	// Let the last acknowledgments land; every block then returns to the pool.
+	for _ in 0 ..< 64 {
+		for c in ([2]^conn.Connection{p.client, p.server}) {
+			if n, e := conn.pump(c, i64(p.link.now), packet[:]); e == .None && n > 0 {
+				src, dst := endpoint(c, p)
+				_ = sim.send(&p.link, src, dst, packet[:n], {})
+			}
+		}
+		testing.expect_value(t, deliver(p, i64(p.link.now) + 30), conn.Error.None)
+	}
+	for c in ([2]^conn.Connection{p.client, p.server}) {
+		testing.expect_value(t, c.streams.held[.Send], 0)
+		testing.expect_value(t, c.streams.held[.Recv], 0)
+		testing.expect_value(t, conn.stats(c).retained, 0)
+	}
+}
+
+@(private)
+adopt_from :: proc(p: ^Pair, windows: conn.Stream_Windows, recv_max_stream_data: u64) -> conn.Adopt_Config {
+	limits := wide_limits()
+	limits.recv_max_stream_data = recv_max_stream_data
+	return {
+		role = .Client,
+		local_cid = p.client.local_cid[:p.client.local_cid_len],
+		peer_cid = p.client.peer_cid[:p.client.peer_cid_len],
+		limits = limits,
+		next_send_pn = p.client.model.spaces[2].next_send,
+		windows = windows,
+	}
+}
+
+@(test)
+conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	candidate := new(conn.Connection)
+	defer free(candidate)
+	wide := conn.Stream_Windows {
+		send = BULK_WINDOW,
+		recv = BULK_WINDOW,
+	}
+
+	// A window above the embedded one needs an allocator, and the advertised
+	// stream credit must fit the receive window. Neither failure moves the keys.
+	testing.expect_value(
+		t,
+		conn.adopt_established(candidate, &p.client.hs, adopt_from(p, wide, BULK_WINDOW)),
+		conn.Error.Invalid,
+	)
+	wide.allocator = context.allocator
+	testing.expect_value(
+		t,
+		conn.adopt_established(candidate, &p.client.hs, adopt_from(p, wide, BULK_WINDOW + 1)),
+		conn.Error.Invalid,
+	)
+	testing.expect_value(
+		t,
+		conn.adopt_established(candidate, &p.client.hs, adopt_from(p, {send_pool = 4096}, 256)),
+		conn.Error.Invalid,
+	)
+	testing.expect(t, p.client.hs.have_one_rtt && !candidate.initialized)
+
+	// A shared pool smaller than every stream's full window: one stream can
+	// fill its window, the next is refused until bytes are acknowledged.
+	wide.send_pool = BULK_WINDOW
+	testing.expect_value(
+		t,
+		conn.adopt_established(candidate, &p.client.hs, adopt_from(p, wide, BULK_WINDOW)),
+		conn.Error.None,
+	)
+	testing.expect(t, !p.client.hs.have_one_rtt && candidate.streams.heap)
+	send, recv := conn.stream_windows(candidate)
+	testing.expect(t, send == BULK_WINDOW && recv == BULK_WINDOW)
+	previous := context.allocator
+	context.allocator = mem.panic_allocator()
+	data := make([]u8, BULK_WINDOW + 1, previous)
+	defer delete(data, previous)
+	for &v, i in data {v = bulk_byte(3, i)}
+	testing.expect_value(t, conn.stream_send_room(candidate, 0), BULK_WINDOW)
+	n, e := conn.write(candidate, 0, data, false)
+	testing.expect(t, n == 0 && e == .Capacity)
+	n, e = conn.write(candidate, 0, data[:BULK_WINDOW], false)
+	testing.expect(t, n == BULK_WINDOW && e == .None)
+	testing.expect_value(t, conn.stream_send_room(candidate, 0), 0)
+	testing.expect_value(t, conn.stream_send_room(candidate, 4), conn.POOL_BLOCK)
+	n, e = conn.write(candidate, 4, data[:conn.POOL_BLOCK + 1], false)
+	testing.expect(t, n == 0 && e == .Capacity)
+	n, e = conn.write(candidate, 4, data[:conn.POOL_BLOCK], false)
+	testing.expect(t, n == conn.POOL_BLOCK && e == .None)
+	// The first packet carries a datagram's worth, not 256 bytes.
+	packet: [conn.MAX_DATAGRAM]u8
+	pn, pe := conn.pump(candidate, i64(p.link.now), packet[:])
+	testing.expect(t, pe == .None && pn > 1000 && pn <= 1200)
+	context.allocator = previous
+	conn.destroy(candidate)
+
+	// The default takes nothing from any allocator and keeps the old bound.
+	q := open_pair(t, wide_limits(), false)
+	defer close_pair(q)
+	settle(t, q)
+	context.allocator = mem.panic_allocator()
+	testing.expect_value(t, conn.adopt_established(candidate, &q.client.hs, adopt_from(q, {}, 256)), conn.Error.None)
+	send, recv = conn.stream_windows(candidate)
+	testing.expect(t, send == conn.STREAM_BYTES && recv == conn.STREAM_BYTES && !candidate.streams.heap)
+	n, e = conn.write(candidate, 0, data[:conn.STREAM_BYTES + 1], false)
+	testing.expect(t, n == 0 && e == .Capacity)
+	n, e = conn.write(candidate, 0, data[:conn.STREAM_BYTES], false)
+	testing.expect(t, n == conn.STREAM_BYTES && e == .None)
+	conn.destroy(candidate)
+	context.allocator = previous
+}
