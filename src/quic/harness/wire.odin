@@ -440,10 +440,11 @@ mark_received :: proc(sp: ^Space_State, pn: u64) -> bool {
 		return false
 	}
 	if pn < sp.recv_base {
-		shift := sp.recv_base - pn
-		if shift >= u64(K_RECV_WINDOW) {
+		// Too old to place without losing the largest packet: a duplicate.
+		if sp.largest_recv - pn >= u64(K_RECV_WINDOW) {
 			return true
 		}
+		shift := sp.recv_base - pn
 		sp.recv_bits <<= uint(shift)
 		sp.recv_base -= shift
 	}

@@ -2567,7 +2567,7 @@ already_received :: proc(sp: harness.Space_State, pn: u64) -> bool {
 		return false
 	}
 	if pn < sp.recv_base {
-		return sp.recv_base - pn >= u64(harness.K_RECV_WINDOW)
+		return sp.largest_recv - pn >= u64(harness.K_RECV_WINDOW)
 	}
 	if pn >= sp.recv_base + u64(harness.K_RECV_WINDOW) {
 		return false
