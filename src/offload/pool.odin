@@ -3,9 +3,9 @@ package offload
 import async ".."
 import rt "base:runtime"
 import "core:mem"
-import charged "core:mem/budget"
+import charged "shared:async/mem/budget"
 import "core:sync"
-import budget "core:sync/budget"
+import budget "shared:async/sync/budget"
 import "core:thread"
 import "core:time"
 
