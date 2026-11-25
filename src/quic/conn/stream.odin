@@ -1481,6 +1481,9 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			parsed.ping = true
 			at += 1
 		case 0x02, 0x03:
+			// Only the first ACK frame of a packet is used; later ones are
+			// validated and skipped.
+			first_ack := !parsed.ack
 			at += 1
 			largest, delay, count, first: u64
 			largest, at, ok = take_varint(src, at)
@@ -1492,15 +1495,17 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			count, at, ok = take_varint(src, at)
-			if !ok || count > 64 {
+			if !ok {
 				return {}, false
 			}
 			first, at, ok = take_varint(src, at)
 			if !ok || first > largest {
 				return {}, false
 			}
-			parsed.ack_ranges[0] = {largest - first, largest}
-			parsed.ack_n = 1
+			if first_ack {
+				parsed.ack_ranges[0] = {largest - first, largest}
+				parsed.ack_n = 1
+			}
 			low := largest - first
 			for _ in 0 ..< count {
 				gap, span: u64
@@ -1514,31 +1519,35 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 					return {}, false
 				}
 				low = hi - span
-				parsed.ack_ranges[parsed.ack_n] = {low, hi}
-				parsed.ack_n += 1
+				// Ranges beyond the array are validated but not kept.
+				if first_ack && parsed.ack_n < len(parsed.ack_ranges) {
+					parsed.ack_ranges[parsed.ack_n] = {low, hi}
+					parsed.ack_n += 1
+				}
 			}
+			counts: ecn.Counts
 			if kind == 0x03 {
-				parsed.ack_ecn = true
-				parsed.ecn_counts.ect0, at, ok = take_varint(src, at)
+				counts.ect0, at, ok = take_varint(src, at)
 				if !ok {
 					return {}, false
 				}
-				parsed.ecn_counts.ect1, at, ok = take_varint(src, at)
+				counts.ect1, at, ok = take_varint(src, at)
 				if !ok {
 					return {}, false
 				}
-				parsed.ecn_counts.ce, at, ok = take_varint(src, at)
+				counts.ce, at, ok = take_varint(src, at)
 				if !ok {
 					return {}, false
 				}
 			}
 			_ = delay
-			if parsed.ack {
-				return {}, false
+			if first_ack {
+				parsed.ack = true
+				parsed.ack_ecn = kind == 0x03
+				parsed.ecn_counts = counts
+				parsed.ack_largest = largest
+				parsed.ack_smallest = largest - first
 			}
-			parsed.ack = true
-			parsed.ack_largest = largest
-			parsed.ack_smallest = largest - first
 		case 0x04:
 			at += 1
 			id, app, final: u64
@@ -1644,11 +1653,12 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			at += 1
 			value: u64
 			value, at, ok = take_varint(src, at)
-			if !ok || parsed.max_data {
+			if !ok {
 				return {}, false
 			}
+			// The largest of several MAX_DATA frames is the limit.
+			parsed.max_data_v = max(parsed.max_data_v, value)
 			parsed.max_data = true
-			parsed.max_data_v = value
 		case 0x07:
 			parsed.new_token = true
 			// NEW_TOKEN is opaque and optional for subsequent connections.

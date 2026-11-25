@@ -808,6 +808,57 @@ parse_accepts_two_stop_sending_frames :: proc(t: ^testing.T) {
 }
 
 @(test)
+parse_accepts_two_max_data_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for value in ([2]u64{1000, 2000}) {
+		frame[at] = 0x10
+		at += 1
+		at, _ = put_varint(frame[:], at, value)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.max_data_v, 2000)
+}
+
+@(test)
+parse_accepts_two_ack_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for _ in 0 ..< 2 {
+		frame[at] = 0x02
+		at += 1
+		at, _ = put_varint(frame[:], at, 10)
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.ack_largest, 10)
+}
+
+@(test)
+parse_accepts_an_ack_with_70_ranges :: proc(t: ^testing.T) {
+	frame: [256]u8
+	at := 0
+	frame[at] = 0x02
+	at += 1
+	at, _ = put_varint(frame[:], at, 1000)
+	at, _ = put_varint(frame[:], at, 0)
+	at, _ = put_varint(frame[:], at, 70)
+	at, _ = put_varint(frame[:], at, 0)
+	for _ in 0 ..< 70 {
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.ack_n, 65)
+	testing.expect_value(t, p.ack_largest, 1000)
+}
+
+@(test)
 path_candidate_budget_expiry_and_active_path_survive_exhaustion :: proc(t: ^testing.T) {
 	c: Connection
 	cid_fixture(&c)
