@@ -61,6 +61,61 @@ tasks:
     cmds:
       - '{{.TOOLS}} connect-compatibility --odin {{.COMPILER}} {{.CLI_ARGS}}'
 
+  interop:tls-flight:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-flight --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-tcp:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-tcp --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-offer:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-offer --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-signing:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-signing --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-hello:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-hello --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-mtls:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-mtls --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-resumption:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-resumption --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-alpn:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-alpn --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:tls-verify:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-tls-verify --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:quic-cross-path:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-quic-cross-path --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:quic-zero-rtt:
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-quic-zero-rtt --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
   gate:tls:
     desc: Run the TLS gate (--report PATH --reference-server PATH --reference-client PATH)
     deps: [tools:build]
