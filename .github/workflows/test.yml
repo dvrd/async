@@ -1,0 +1,45 @@
+name: Test async
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      ASYNC_STRICT_ODIN: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Read the pinned Odin fork commit
+        run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
+
+      - name: Check out the Odin fork
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ vars.ODIN_FORK_REPOSITORY }}
+          ref: ${{ env.ODIN_COMMIT }}
+          path: odin
+          token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+
+      - name: Install dependencies
+        run: brew install llvm go-task go openssl@3 curl libnghttp2 libnghttp3 libngtcp2 brotli
+
+      - name: Check curl supports HTTP/3
+        run: /opt/homebrew/opt/curl/bin/curl -V | grep -q HTTP3
+
+      - name: Build the Odin compiler
+        run: cd odin && PATH="$(brew --prefix llvm)/bin:$PATH" ./build_odin.sh release
+
+      - name: Create an empty shared collection
+        run: mkdir -p "$RUNNER_TEMP/shared"
+
+      - name: Run the suites
+        run: WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" task test
