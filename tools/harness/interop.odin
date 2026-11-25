@@ -102,6 +102,8 @@ interop_main :: proc() {
 		interop_resumption(work, &report)
 	case "interop-tls-mtls":
 		interop_mtls(work, &report)
+	case "interop-tls-alpn":
+		interop_alpn(work)
 	case "interop-tls-hello":
 		interop_hello(work)
 	case "interop-tls-signing":
@@ -787,4 +789,31 @@ interop_resumption :: proc(work: string, report: ^j.Object) {
 		interop_paired(report,pair,30*time.Second)
 	}
 	interop_check_manifest(report,before,source,fixture)
+}
+
+interop_alpn :: proc(work: string) {
+	source :: ROOT + "/tests/e2e/tls/testdata"
+	go := interop_go(work)
+	interop_env("GOTMPDIR",work)
+	peer, binary := join(work,"peer"), join(work,"checks")
+	interop_output({go,"build","-o",peer,source+"/alpn_peer.go"},work,"build-go")
+	build_program(source+"/alpn",binary,work,interop_label("build"),{"-thread-count:1","-warnings-as-errors","-sanitize:address"},shared_root())
+	server := child_start({peer,"-dir",source},work,interop_label("peer"))
+	defer child_stop(server)
+	endpoints := value_json(child_line(server,3*time.Second))
+	cmd := make([dynamic]string)
+	defer delete(cmd)
+	append(&cmd,binary)
+	for name in ([]string{"ordered","none","incompatible","http1"}) {
+		address := text(get(endpoints,name))
+		require(address!="",fmt.tprintf("missing %s endpoint",name))
+		append(&cmd,address)
+	}
+	c := child_start(cmd[:],work,interop_label("checks"))
+	output,code := child_drain(c,20*time.Second)
+	fmt.print(output)
+	if code!=0 {
+		log,_ := os.read_entire_file(join(work,fmt.tprintf("%s.stderr",interop_label("checks"))),context.temp_allocator)
+		require(false,fmt.tprintf("ALPN checks exited %d: %s",code,string(log)))
+	}
 }
