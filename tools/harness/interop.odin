@@ -97,6 +97,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-tls-hello":
+		interop_hello(work)
 	case "interop-tls-signing":
 		interop_signing(work, &report)
 	case "interop-tls-offer":
@@ -574,4 +576,28 @@ interop_signing :: proc(work: string, report: ^j.Object) {
 		append(&results,row)
 	}
 	put(report,"results",results)
+}
+
+interop_hello :: proc(work: string) {
+	generators :: ROOT + "/tests/tls/testdata"
+	go := interop_go(work)
+	interop_env("GOTMPDIR",work)
+	captures := join(work,"tests/tls/testdata")
+	require(os.make_directory_all(captures)==nil,"create capture directory")
+	previous,err := os.get_working_directory(context.temp_allocator)
+	require(err==nil && os.set_working_directory(work)==nil,"enter capture directory")
+	defer os.set_working_directory(previous)
+	interop_output({go,"version"},work,"go-version",60*time.Second)
+	interop_output({go,"run",generators+"/generate_server_go_hello.go"},work,"go-capture",60*time.Second)
+	flags := strings.fields(interop_output({"pkg-config","--cflags","--libs","openssl"},work,"openssl-flags",10*time.Second),context.temp_allocator)
+	cmd := make([dynamic]string)
+	defer delete(cmd)
+	capture := join(work,"openssl-capture")
+	append(&cmd,"cc",generators+"/generate_server_openssl_hello.c","-o",capture)
+	append(&cmd,..flags)
+	interop_output(cmd[:],work,"build-openssl",60*time.Second)
+	interop_output({capture},work,"openssl-capture",60*time.Second)
+	binary := join(work,"check")
+	build_program(ROOT+"/tests/e2e/tls/testdata/server_hello",binary,work,interop_label("build"),{"-sanitize:address","-warnings-as-errors"})
+	fmt.println(interop_output({binary,join(captures,"server_go_client_hello.wire"),join(captures,"server_openssl_client_hello.wire")},work,"check",60*time.Second))
 }
