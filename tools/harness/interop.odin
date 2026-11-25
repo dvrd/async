@@ -90,6 +90,15 @@ interop_feed :: proc(work, label, input: string) -> ^os.File {
 }
 
 interop_main :: proc() {
+	if os.args[1] == "interop-quic-ecn" {
+		work := job_directory
+		source := join(ROOT, "tests/e2e/quic/programs/ecn_interop")
+		fixture, peer := join(work, "fixture"), join(work, "peer")
+		build_program(source, fixture, work, interop_label("build-fixture"), {})
+		interop_output({"clang", "-std=c11", "-Wall", "-Wextra", "-Werror", join(source, "peer.c"), "-o", peer}, work, "build-peer")
+		fmt.println(interop_output({peer, fixture}, work, "ecn"))
+		return
+	}
 	require(option("--report") != "" || os.args[1] == "interop-tls-hello" || os.args[1] == "interop-tls-alpn", fmt.tprintf("%s requires --report", os.args[1]))
 	work := job_directory
 	report := object()
