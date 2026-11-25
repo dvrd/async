@@ -1866,8 +1866,13 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 			true,
 		)
 	case .End:
-		// Keep the admitted generation pinned through client Finished. Shared
-		// cleanup releases it on verified completion or any terminal failure.
+		// The flight is signed and tickets are bound to the credential, so the
+		// lease is no longer needed; holding it until Finished would let clients
+		// that never finish exhaust the store.
+		if owner._flight.store != nil {
+			_ = credential_store.release(owner._flight.store, &owner._flight.lease)
+			owner._flight.store = nil
+		}
 		crypto.zero_explicit(&f.application, size_of(f.application))
 		f.stage = .None
 		owner._phase = .Await_Client_Finished

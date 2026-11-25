@@ -2108,12 +2108,13 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
 			testing.expect_value(t, transcript_snapshot(&o._transcript), transcript_snapshot(&reference))
 			// Closing the store retires the generation, but every pending DER
-			// chunk/signature still succeeds under the same live lease.
+			// chunk/signature still succeeds under the same live lease. The
+			// lease is returned once the flight is done and Finished is awaited.
 			if events == 0 {
 				testing.expect_value(t, credential_store.close(store).kind, .None)
 			}
 			stats, _ := credential_store.stats(store)
-			testing.expect_value(t, stats.active_leases, 1)
+			testing.expect_value(t, stats.active_leases, 0 if o._phase == .Await_Client_Finished else 1)
 		}
 		testing.expect_value(t, secret_index, 4)
 		testing.expect_value(t, o._phase, .Await_Client_Finished)
@@ -2123,9 +2124,11 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 			mem.check_zero_ptr(&o._flight.server_handshake_secret, size_of(o._flight.server_handshake_secret)),
 		)
 		testing.expect(t, mem.check_zero_ptr(&o._flight.application, size_of(o._flight.application)))
+		// The store was closed, so releasing the last lease destroys the
+		// retired generation.
 		ss, _ := credential_store.stats(store)
-		testing.expect_value(t, ss.active_leases, 1)
-		testing.expect_value(t, ss.generations, 1)
+		testing.expect_value(t, ss.active_leases, 0)
+		testing.expect_value(t, ss.generations, 0)
 		// Decode concatenated test output independently of producer stages.
 		at := 0
 		expected_types := []u8{8, 11, 15, 20}
@@ -2536,7 +2539,7 @@ server_finished_wrong_level_partial_cancel_and_pending_complete_teardown :: proc
 }
 
 @(test)
-server_finished_retains_credential_generation_through_authentication :: proc(t: ^testing.T) {
+server_finished_binds_the_credential_generation_without_holding_it :: proc(t: ^testing.T) {
 	for mode in 0 ..< 5 {
 		store := flight_test_store(t)
 		a := Owner_Test_Audit {
@@ -2545,12 +2548,12 @@ server_finished_retains_credential_generation_through_authentication :: proc(t: 
 		o: Server_Handshake
 		wire := finished_test_start(t, &o, &a, store)
 		ss, _ := credential_store.stats(store)
-		testing.expect_value(t, ss.active_leases, 1)
-		// Host retirement cannot free the pinned immutable generation before
-		// authentication/abort, even with all DER/output events accepted.
+		testing.expect_value(t, ss.active_leases, 0)
+		// The signed flight no longer pins the generation: host retirement
+		// frees it while the handshake awaits the client's Finished.
 		testing.expect_value(t, credential_store.close(store).kind, .None)
 		ss, _ = credential_store.stats(store)
-		testing.expect_value(t, ss.generations, 1)
+		testing.expect_value(t, ss.generations, 0)
 		if mode < 2 {
 			if mode == 1 {
 				wire[35] ~= 1
@@ -2574,6 +2577,50 @@ server_finished_retains_credential_generation_through_authentication :: proc(t: 
 		testing.expect_value(t, ss.active_leases, 0)
 		credential_store.destroy(&store)
 	}
+}
+
+@(test)
+server_handshake_returns_the_lease_before_client_finished :: proc(t: ^testing.T) {
+	// A store admitting one lease: a client that never sends Finished must not
+	// keep the next handshake from signing its flight.
+	cert := #load("../../tests/e2e/tls/credentials/testdata/rsa2048-valid.pem")
+	key := #load("../../tests/e2e/tls/credentials/testdata/rsa2048.pem")
+	c, ce := credentials.create(cert, key, {}, context.allocator)
+	assert(ce == .None)
+	store, se := credential_store.create({max_leases = 1}, context.allocator)
+	assert(se.kind == .None)
+	assert(credential_store.replace(store, &c).kind == .None)
+	a1 := Owner_Test_Audit {
+		backing = context.allocator,
+	}
+	o1: Server_Handshake
+	_ = finished_test_start(t, &o1, &a1, store)
+	testing.expect_value(t, o1._phase, .Await_Client_Finished)
+	ss, _ := credential_store.stats(store)
+	testing.expect_value(t, ss.active_leases, 0)
+
+	storage: [1024]u8
+	hello, _ := flight_test_hello(storage[:])
+	a2 := Owner_Test_Audit {
+		backing = context.allocator,
+	}
+	o2: Server_Handshake
+	owner_test_ready(t, &o2, &a2, hello)
+	testing.expect_value(
+		t,
+		engine_server_handshake_start_flight(&o2, store, time.from_nanoseconds(1790000000 * 1000000000)),
+		.None,
+	)
+	ss, _ = credential_store.stats(store)
+	testing.expect_value(t, ss.active_leases, 1)
+
+	engine_server_handshake_destroy(&o2)
+	owner_test_clean(t, &a2)
+	engine_server_handshake_destroy(&o1)
+	owner_test_clean(t, &a1)
+	ss, _ = credential_store.stats(store)
+	testing.expect_value(t, ss.active_leases, 0)
+	credential_store.destroy(&store)
 }
 
 @(test)
@@ -2828,7 +2875,7 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 			testing.expect(t, saw_verify)
 			testing.expect_value(t, o._phase, .Await_Client_Finished)
 			snap, _ := credential_store.stats(store)
-			testing.expect_value(t, snap.active_leases, 1)
+			testing.expect_value(t, snap.active_leases, 0)
 		}
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
