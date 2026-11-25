@@ -32,3 +32,7 @@ The Python scripts under `tests/e2e/tls` and `tests/e2e/quic` check the library 
 | `tls/server_verification.py` | Everything above; runs the TLS suites and the four scripts |
 | `quic/cross_path.py` | Python with `aioquic` 1.3.0 |
 | `tls/mtls.py`, `tls/resumption_wire.py`, `tls/alpn_loopback.py`, `quic/zero_rtt.py` | `--shared-root` with surf and saba, which must import TLS from `shared:async/tls` |
+
+## The Odin fork
+
+`ODIN_COMMIT` names the Odin fork commit that CI tests with. The harness prints, at the start of every run, whether the local fork, the compiler binary and the fork working tree match it. `task odin:pin` records the current fork commit in `ODIN_COMMIT`. `ASYNC_STRICT_ODIN=1` makes a mismatch fatal; CI sets it. CI sets `WEBTOOLS_SHARED` to an empty directory because the suites need no shared libraries other than `async` itself.

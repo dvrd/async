@@ -11,6 +11,7 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 - The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
 - Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
 - `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--e2e`).
+- `ODIN_COMMIT` records the fork commit that CI tests with. When the fork moves and the suites pass against it, run `task odin:pin` and commit `ODIN_COMMIT` with the change.
 - `docs/releases.md` is the short version of the release rules below.
 
 ## 1. Work in a worktree
