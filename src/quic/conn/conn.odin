@@ -1557,13 +1557,14 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 	if parsed.max_streams_uni {
 		c.peer_uni_streams = max(c.peer_uni_streams, parsed.max_streams_uni_value)
 	}
-	if parsed.crypto {
+	for fi in 0 ..< parsed.crypto_n {
+		f := parsed.cryptos[fi]
 		if level == .One_RTT {
-			if e := post_handshake_received(c, parsed); e != .None {
+			if e := post_handshake_received(c, f.off, f.data); e != .None {
 				return e
 			}
 		} else {
-			if quic.handshake_ingest_crypto(&c.hs, level, parsed.crypto_off, parsed.crypto_data) != .None {
+			if quic.handshake_ingest_crypto(&c.hs, level, f.off, f.data) != .None {
 				fail(c, "crypto")
 				return .Handshake
 			}
@@ -2714,34 +2715,34 @@ post_handshake_clear :: proc(c: ^Connection) {crypto.zero_explicit(&c.post_hands
 post_handshake_rewind :: proc(c: ^Connection) {c.post_handshake.send_off = 0}
 
 @(private)
-post_handshake_received :: proc(c: ^Connection, p: Parsed) -> Error {
+post_handshake_received :: proc(c: ^Connection, offset: u64, data: []u8) -> Error {
 	state := &c.post_handshake
-	offset := p.crypto_off
-	data := p.crypto_data
-	if u64(len(data)) > max(u64) - offset {
+	off := offset
+	rest := data
+	if u64(len(rest)) > max(u64) - off {
 		return .Protocol
 	}
-	if offset < state.receive_base {
-		skip := min(u64(len(data)), state.receive_base - offset)
-		data = data[int(skip):]
-		offset += skip
+	if off < state.receive_base {
+		skip := min(u64(len(rest)), state.receive_base - off)
+		rest = rest[int(skip):]
+		off += skip
 	}
-	if len(data) == 0 {
+	if len(rest) == 0 {
 		return .None
 	}
-	if offset - state.receive_base > POST_HANDSHAKE_CAP ||
-	   u64(len(data)) > POST_HANDSHAKE_CAP - (offset - state.receive_base) {
+	if off - state.receive_base > POST_HANDSHAKE_CAP ||
+	   u64(len(rest)) > POST_HANDSHAKE_CAP - (off - state.receive_base) {
 		return .Capacity
 	}
-	start := int(offset - state.receive_base)
+	start := int(off - state.receive_base)
 	// Validate every overlap before changing any bytes.
-	for b, i in data {
+	for b, i in rest {
 		at := start + i
 		if state.present[at] && state.receive[at] != b {
 			return .Protocol
 		}
 	}
-	for b, i in data {at := start + i; state.receive[at] = b; state.present[at] = true}
+	for b, i in rest {at := start + i; state.receive[at] = b; state.present[at] = true}
 	return .None
 }
 

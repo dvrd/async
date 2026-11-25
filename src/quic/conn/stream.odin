@@ -1247,6 +1247,11 @@ Credit_Frame :: struct {
 	id, value: u64,
 }
 
+Crypto_Frame :: struct {
+	off:  u64,
+	data: []u8,
+}
+
 CID_Frame :: struct {
 	sequence, retire_prior_to: u64,
 	id:                        []u8,
@@ -1270,6 +1275,8 @@ Parsed :: struct {
 	stream_n:                                      int,
 	credits:                                       [32]Credit_Frame,
 	credit_n:                                      int,
+	cryptos:                                       [32]Crypto_Frame,
+	crypto_n:                                      int,
 	control_eliciting:                             bool,
 	path_challenge:                                bool,
 	path_token:                                    [8]u8,
@@ -1563,12 +1570,17 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			n, at, ok = take_varint(src, at)
-			if !ok || n > u64(len(src) - at) || parsed.crypto {
+			if !ok || n > u64(len(src) - at) || parsed.crypto_n == len(parsed.cryptos) {
 				return {}, false
 			}
-			parsed.crypto = true
-			parsed.crypto_off = off
-			parsed.crypto_data = src[at:at + int(n)]
+			data := src[at:at + int(n)]
+			parsed.cryptos[parsed.crypto_n] = {off, data}
+			parsed.crypto_n += 1
+			if !parsed.crypto {
+				parsed.crypto = true
+				parsed.crypto_off = off
+				parsed.crypto_data = data
+			}
 			at += int(n)
 		case 0x08 ..= 0x0f:
 			fin := kind & 0x01 != 0

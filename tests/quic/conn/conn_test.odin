@@ -754,6 +754,29 @@ path_frames_parse_all_nonces_and_reject_invalid_ids :: proc(t: ^testing.T) {
 }
 
 @(test)
+parse_accepts_two_crypto_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	ok: bool
+	frame[at] = 0x06
+	at += 1
+	at, _ = put_varint(frame[:], at, 0)
+	at, _ = put_varint(frame[:], at, 5)
+	copy(frame[at:], []u8{1, 2, 3, 4, 5})
+	at += 5
+	frame[at] = 0x06
+	at += 1
+	at, _ = put_varint(frame[:], at, 5)
+	at, _ = put_varint(frame[:], at, 3)
+	copy(frame[at:], []u8{6, 7, 8})
+	at += 3
+	p: Parsed
+	p, ok = parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.crypto_n, 2)
+}
+
+@(test)
 path_candidate_budget_expiry_and_active_path_survive_exhaustion :: proc(t: ^testing.T) {
 	c: Connection
 	cid_fixture(&c)
@@ -780,13 +803,13 @@ post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	input := [?]u8{4, 0, 0, 3, 1, 2, 3}
 	testing.expect_value(
 		t,
-		post_handshake_received(c, {crypto = true, crypto_off = 3, crypto_data = input[3:]}),
+		post_handshake_received(c, 3, input[3:]),
 		.None,
 	)
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
 	testing.expect_value(
 		t,
-		post_handshake_received(c, {crypto = true, crypto_off = 0, crypto_data = input[:4]}),
+		post_handshake_received(c, 0, input[:4]),
 		.None,
 	)
 	testing.expect_value(t, string(peek_post_handshake(c)), string(input[:]))
@@ -795,19 +818,19 @@ post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	bad := [?]u8{8, 9}
 	testing.expect_value(
 		t,
-		post_handshake_received(c, {crypto = true, crypto_off = 4, crypto_data = bad[:]}),
+		post_handshake_received(c, 4, bad[:]),
 		.Protocol,
 	)
 	testing.expect_value(t, peek_post_handshake(c)[4], u8(1))
 	testing.expect_value(t, consume_post_handshake(c, 7), .None)
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
-	testing.expect_value(t, post_handshake_received(c, {crypto = true, crypto_off = 0, crypto_data = input[:]}), .None)
+	testing.expect_value(t, post_handshake_received(c, 0, input[:]), .None)
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
-	testing.expect_value(t, post_handshake_received(c, {crypto = true, crypto_off = 7, crypto_data = bad[:]}), .None)
+	testing.expect_value(t, post_handshake_received(c, 7, bad[:]), .None)
 	testing.expect_value(t, string(peek_post_handshake(c)), string(bad[:]))
 	testing.expect_value(
 		t,
-		post_handshake_received(c, {crypto = true, crypto_off = 7 + POST_HANDSHAKE_CAP, crypto_data = bad[:]}),
+		post_handshake_received(c, 7 + POST_HANDSHAKE_CAP, bad[:]),
 		.Capacity,
 	)
 	post_handshake_clear(c)
