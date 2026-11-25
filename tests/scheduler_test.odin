@@ -515,3 +515,127 @@ poller_entering_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^
 	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
 	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
 }
+
+Budget_Handoff_Probe :: struct {
+	r:                               Runtime,
+	pinned, other:                   Task,
+	gate, in_budget, release_budget: sync.Sema,
+	second, release:                 sync.Sema,
+	hold, held, other_started:       bool,
+	runs:                            int,
+}
+
+// Blocking polls wait for an interrupt. The first non-blocking (budget) poll
+// after hold is set keeps the poll lease until the test releases it.
+budget_handoff_driver :: proc(data: rawptr, block: bool) {
+	p := cast(^Budget_Handoff_Probe)data
+
+	if block {
+		sync.sema_wait(&p.gate)
+	} else if intrinsics.atomic_load(&p.hold) {
+		if _, first := intrinsics.atomic_compare_exchange_strong(&p.held, false, true); first {
+			sync.post(&p.in_budget)
+			sync.sema_wait(&p.release_budget)
+		}
+	}
+
+	_scheduler_driver_awake(&p.r.scheduler)
+}
+
+budget_handoff_interrupt :: proc(data: rawptr) {
+	sync.post(&(cast(^Budget_Handoff_Probe)data).gate)
+}
+
+// First run: pin here, outlast the poll budget and yield, so this worker makes a
+// budget poll with the task queued behind it. Second run: hold the worker.
+budget_handoff_pinned :: proc(data: rawptr) -> Resume_Result {
+	p := cast(^Budget_Handoff_Probe)data
+	p.runs += 1
+
+	if p.runs == 1 {
+		_, error := pin_current_task()
+		assert(error.kind == .None)
+
+		for !intrinsics.atomic_load(&p.other_started) {
+			time.sleep(100 * time.Microsecond)
+		}
+
+		time.sleep(3 * SCHEDULER_POLL_BUDGET)
+		intrinsics.atomic_store(&p.hold, true)
+		return .Yield
+	}
+
+	sync.post(&p.second)
+	assert(sync.sema_wait_with_timeout(&p.release, 5 * time.Second))
+
+	return .Done
+}
+
+// Keeps the second worker busy until the first is inside its budget poll.
+budget_handoff_other :: proc(data: rawptr) -> Resume_Result {
+	p := cast(^Budget_Handoff_Probe)data
+	intrinsics.atomic_store(&p.other_started, true)
+	assert(sync.sema_wait_with_timeout(&p.in_budget, 5 * time.Second))
+
+	return .Waiting
+}
+
+@(test)
+budget_poll_before_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := new(Budget_Handoff_Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}).kind == .None)
+	assert(
+		_scheduler_set_driver(
+			&p.r.scheduler,
+			{data = p, poll = budget_handoff_driver, interrupt = budget_handoff_interrupt},
+		) ==
+		.None,
+	)
+	p.pinned = {
+		data   = p,
+		resume = budget_handoff_pinned,
+	}
+
+	p.other = {
+		data   = p,
+		resume = budget_handoff_other,
+	}
+
+	assert(spawn(&p.r, &p.pinned).kind == .None)
+	assert(spawn(&p.r, &p.other).kind == .None)
+	assert(start(&p.r).kind == .None)
+	s := &p.r.scheduler
+
+	// The other worker finds the poll taken and the queued task pinned
+	// elsewhere, so it parks behind the budget poll.
+	parked := false
+
+	for start := time.tick_now(); !parked && time.tick_since(start) < 5 * time.Second; {
+		sync.lock(&s.mu)
+		parked = s.idle == 1 && s.polling
+		sync.unlock(&s.mu)
+		time.sleep(100 * time.Microsecond)
+	}
+
+	assert(parked)
+	sync.post(&p.release_budget)
+	assert(sync.sema_wait_with_timeout(&p.second, 5 * time.Second))
+
+	// The pinned callback now holds its worker. The parked one must poll.
+	polling := false
+
+	for start := time.tick_now(); !polling && time.tick_since(start) < 2 * time.Second; {
+		sync.lock(&s.mu)
+		polling = s.polling && s.idle == 0
+		sync.unlock(&s.mu)
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect(t, polling, "no worker polls while the pinned callback runs")
+	sync.post(&p.release)
+	shutdown(&p.r)
+	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
+}

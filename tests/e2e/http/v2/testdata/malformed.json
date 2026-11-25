@@ -1,0 +1,152 @@
+{
+  "seed": 20261109,
+  "cases": [
+    {
+      "name": "ping-stream-nonzero",
+      "role": "both",
+      "wire_hex": "0000080600000000016162636465666768",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "ping-short",
+      "role": "both",
+      "wire_hex": "00000706000000000061626364656667",
+      "expected_code": 6,
+      "open_local": false
+    },
+    {
+      "name": "settings-ack-payload",
+      "role": "both",
+      "wire_hex": "000006040100000000000100000000",
+      "expected_code": 6,
+      "open_local": false
+    },
+    {
+      "name": "settings-partial-entry",
+      "role": "both",
+      "wire_hex": "0000050400000000003132333435",
+      "expected_code": 6,
+      "open_local": false
+    },
+    {
+      "name": "connection-window-zero",
+      "role": "both",
+      "wire_hex": "00000408000000000000000000",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "window-short",
+      "role": "both",
+      "wire_hex": "000003080000000000313233",
+      "expected_code": 6,
+      "open_local": false
+    },
+    {
+      "name": "data-stream-zero",
+      "role": "both",
+      "wire_hex": "000000000000000000",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "headers-stream-zero",
+      "role": "both",
+      "wire_hex": "000000010000000000",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "orphan-continuation",
+      "role": "both",
+      "wire_hex": "000000090400000001",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "goaway-short",
+      "role": "both",
+      "wire_hex": "00000707000000000031323334353637",
+      "expected_code": 6,
+      "open_local": false
+    },
+    {
+      "name": "reset-stream-zero",
+      "role": "both",
+      "wire_hex": "00000403000000000000000008",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "server-enable-push-one",
+      "role": "client",
+      "wire_hex": "000006040000000000000200000001",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "client-push-promise",
+      "role": "server",
+      "wire_hex": "00000405040000000100000002",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "hpack-index-zero",
+      "role": "both",
+      "wire_hex": "00000101040000000180",
+      "expected_code": 9,
+      "open_local": true
+    },
+    {
+      "name": "hpack-truncated-index",
+      "role": "both",
+      "wire_hex": "000001010400000001ff",
+      "expected_code": 9,
+      "open_local": true
+    },
+    {
+      "name": "priority-stream-zero",
+      "role": "both",
+      "wire_hex": "0000050200000000000000000100",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "max-frame-below-minimum",
+      "role": "both",
+      "wire_hex": "000006040000000000000500003fff",
+      "expected_code": 1,
+      "open_local": false
+    },
+    {
+      "name": "initial-window-overflow",
+      "role": "both",
+      "wire_hex": "000006040000000000000480000000",
+      "expected_code": 3,
+      "open_local": false
+    },
+    {
+      "name": "unknown-extension-ignore",
+      "role": "both",
+      "wire_hex": "000003faff0000000778797a",
+      "expected_code": 0,
+      "open_local": false
+    },
+    {
+      "name": "unknown-setting-ignore",
+      "role": "both",
+      "wire_hex": "000006040000000000ffff00000020",
+      "expected_code": 0,
+      "open_local": false
+    },
+    {
+      "name": "ping-unknown-flags-ignore",
+      "role": "both",
+      "wire_hex": "00000806fe000000006162636465666768",
+      "expected_code": 0,
+      "open_local": false
+    }
+  ]
+}

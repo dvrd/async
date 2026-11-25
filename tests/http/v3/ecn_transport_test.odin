@@ -1,0 +1,254 @@
+package http3
+import "shared:async/tls"
+import credential_store "shared:async/tls/credentials/store"
+import "core:net"
+import "core:fmt"
+import "core:os"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+import "core:time"
+
+ECN_Relay :: struct {
+	socket:                                 net.UDP_Socket,
+	server, client:                         net.Endpoint,
+	mode:                                   int,
+	stop:                                   bool,
+	marked, ce, unmarked, handshake_marked: int,
+}
+ecn_relay_step :: proc(r: ^ECN_Relay) {
+	data: [4096]u8
+	n, from, metadata, error := net.recv_udp_metadata(r.socket, data[:])
+
+	if error != nil || n == 0 {
+		return
+	}
+
+	destination := r.server
+
+	if from == r.server {
+		if r.client.address == nil {
+			return
+		}; destination = r.client
+	} else {
+		r.client = from
+	}
+
+	mark := metadata.ecn
+
+	if !metadata.ecn_valid {
+		mark = .Not_ECT
+	}
+
+	if mark != .Not_ECT {
+		r.marked += 1
+
+		if data[0] & 0x80 != 0 {
+			r.handshake_marked += 1
+		}
+	}
+
+	if data[0] & 0x80 == 0 {
+		if r.mode == 1 && mark != .Not_ECT {
+			mark = .CE
+			r.ce += 1
+		}
+
+		if r.mode == 2 {
+			mark = .Not_ECT
+			r.unmarked += 1
+		}
+	}
+
+	_, _ = net.send_udp_ecn(r.socket, data[:n], destination, mark)
+}
+@(test)
+h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+
+	for mode in 0 ..< 4 {
+		store := retry_test_store(t)
+		server := new(Retry_Server)
+		probe: Retry_Probe
+		server.listener.config = {
+			endpoint        = {net.IP4_Loopback, 0},
+			credentials     = store,
+			on_request      = retry_test_handler,
+			on_request_user = &probe,
+			ecn             = mode != 3,
+		}
+
+		port, ok := listener_listen(&server.listener)
+		assert(ok)
+		worker := thread.create_and_start_with_poly_data(
+			server,
+			proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
+		)
+		relay := ECN_Relay {
+			socket = migration_relay_socket(),
+			server = {net.IP4_Loopback, port},
+			mode   = mode,
+		}
+
+		assert(net.udp_enable_ecn(relay.socket, .IP4))
+		endpoint, ee := net.bound_endpoint(relay.socket)
+		assert(ee == .None)
+		relay_worker := thread.create_and_start_with_poly_data(
+			&relay,
+			proc(r: ^ECN_Relay) {for !sync.atomic_load(&r.stop) {ecn_relay_step(r); thread.yield()}},
+		)
+		roots: tls.Root_Pool
+		assert(tls.root_pool_parse(&roots, #load("../../../tests/e2e/http/v3/testdata/rsa2048-valid.pem")) == nil)
+		pool: Pool
+		request := Client_Request {
+			method    = "GET",
+			target    = "/",
+			authority = "synthetic.invalid",
+			ecn       = mode != 3,
+		}
+
+		for _ in 0 ..< 2 {
+			result := pool_exchange_request(
+				&pool,
+				endpoint,
+				"synthetic.invalid",
+				request,
+				roots.roots[:roots.count],
+				time.time_add(time.now(), 8 * time.Second),
+			)
+			testing.expect_value(t, result.error, .None)
+			testing.expect_value(t, string(result.body[:result.body_len]), "retry-validated")
+		}
+
+		client := pool.slots[0].client
+
+		if mode != 3 {
+			testing.expect(t, client.handshake_ecn.received[0].ect0 > 0 && client.handshake_ecn.received[1].ect0 > 0)
+		}
+
+		if mode == 1 {
+			testing.expect(t, client.transport.ecn.received[2].ce > 0)
+			testing.expect_value(t, client.transport.ecn.sender.state, .Capable)
+			testing.expect(t, client.transport.model.in_recovery)
+		} else if mode == 2 {
+			testing.expect_value(t, client.transport.ecn.sender.state, .Failed)
+		} else if mode == 3 {
+			testing.expect_value(t, client.transport.ecn.sender.state, .Disabled)
+		} else {
+			testing.expect_value(t, client.transport.ecn.sender.state, .Capable)
+		}
+
+		sync.atomic_store(&relay.stop, true)
+		thread.join(relay_worker)
+		thread.destroy(relay_worker)
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+		thread.destroy(worker)
+		testing.expect_value(t, probe.calls, 2)
+
+		if mode != 3 {
+			testing.expect(t, relay.marked > 0 && relay.handshake_marked > 0)
+		}
+
+		if mode == 1 {
+			testing.expect(t, relay.ce > 0)
+		}
+
+		if mode == 2 {
+			testing.expect(t, relay.unmarked > 0)
+		}
+
+		pool_close(&pool)
+		tls.root_pool_destroy(&roots)
+		net.close(relay.socket)
+		listener_close(&server.listener)
+		free(server)
+		credential_store.destroy(&store)
+	}
+}
+
+@(test)
+h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 15 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Retry_Server)
+	defer free(server)
+	probe: Retry_Probe
+	server.listener.config = {
+		endpoint        = {net.IP4_Loopback, 0},
+		credentials     = store,
+		on_request      = retry_test_handler,
+		on_request_user = &probe,
+		ecn             = true,
+	}
+
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(
+		server,
+		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
+	)
+	defer thread.destroy(worker)
+	defer {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+
+	relay := ECN_Relay {
+		socket = migration_relay_socket(),
+		server = {net.IP4_Loopback, port},
+		mode   = 1,
+	}
+
+	defer net.close(relay.socket); assert(net.udp_enable_ecn(relay.socket, .IP4))
+	endpoint, ee := net.bound_endpoint(relay.socket)
+	assert(ee == .None)
+	relay_worker := thread.create_and_start_with_poly_data(
+		&relay,
+		proc(r: ^ECN_Relay) {for !sync.atomic_load(&r.stop) {ecn_relay_step(r); thread.yield()}},
+	)
+	defer thread.destroy(relay_worker)
+	defer {
+		sync.atomic_store(&relay.stop, true)
+		thread.join(relay_worker)
+	}
+
+	output, oe := os.open("/tmp/webtools388-curl-ecn.txt", {.Read, .Write, .Create, .Trunc})
+	assert(oe == nil)
+	defer os.close(output)
+	storage: [96]u8
+	url := fmt.bprintf(storage[:], "https://127.0.0.1:%d/", endpoint.port)
+	process, pe := os.process_start(
+		{
+			command = []string {
+				"/opt/homebrew/opt/curl/bin/curl",
+				"--http3-only",
+				"--insecure",
+				"--noproxy",
+				"*",
+				"--max-time",
+				"10",
+				"-sS",
+				url,
+				url,
+			},
+			stdout = output,
+			stderr = output,
+		},
+	)
+	assert(pe == nil)
+	status, we := os.process_wait(process)
+	sync.atomic_store(&relay.stop, true)
+	thread.join(relay_worker)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	_, _ = os.seek(output, 0, .Start)
+	body: [4096]u8
+	n, _ := os.read(output, body[:])
+	testing.expect(t, we == nil && status.exit_code == 0, string(body[:n]))
+	testing.expect_value(t, string(body[:n]), "retry-validatedretry-validated")
+	testing.expect_value(t, probe.calls, 2)
+	testing.expect(t, relay.marked > 0 && relay.handshake_marked > 0)
+}

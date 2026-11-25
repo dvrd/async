@@ -1,0 +1,807 @@
+package tls
+
+import "core:mem"
+import "core:net"
+import "core:testing"
+import "core:time"
+import credential_store "credentials/store"
+
+idle_test_submit :: proc(
+	_: rawptr,
+	_: ^net.Async_Operation,
+	_: net.Async_Operation_Kind,
+	_: []u8,
+	_: time.Time,
+) -> net.Network_Error {panic("classification performed IO")}
+
+idle_test_cancel :: proc(_: rawptr, _: ^net.Async_Operation) -> net.Network_Error {
+	panic("classification cancelled IO")
+}
+
+idle_test_schedule :: proc(_: rawptr, _: proc(rawptr), _: rawptr) {panic("classification scheduled work")}
+
+// A local-state fixture, not a claim that a cryptographic handshake occurred.
+idle_test_ready :: proc() -> Async_Conn {
+	result: Async_Conn
+	result.initialized = true
+	result.transport = {
+		submit = idle_test_submit,
+		cancel = idle_test_cancel,
+	}
+	result.executor = {
+		schedule = idle_test_schedule,
+	}
+	result.protocol.phase = .Established
+	result.protocol.handshake_complete = true
+	result.protocol.application.initialized = true
+	record_protection_init(&result.protocol.application.send, [16]u8{}, [12]u8{})
+	record_protection_init(&result.protocol.application.receive, [16]u8{}, [12]u8{})
+	return result
+}
+
+idle_test_expect :: proc(t: ^testing.T, c: ^Async_Conn, want: Async_Idle_State) {
+	before := c^
+	previous := context
+	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
+	actual := async_idle_state(c)
+	context = previous
+	testing.expect_value(t, actual, want)
+	testing.expect_value(t, mem.compare(mem.byte_slice(c, size_of(c^)), mem.byte_slice(&before, size_of(before))), 0)
+}
+
+@(test)
+async_idle_local_ready_is_pure_and_ignores_consumed_history :: proc(t: ^testing.T) {
+	c := idle_test_ready()
+	idle_test_expect(t, &c, .Ready)
+	c.finishing = true
+	c.flight_used = 37
+	c.tx_size = 87
+	c.tx_plain_count = 19
+	c.read_cancel = true
+	c.write_cancel = true
+	c.read_deadline = {
+		_nsec = 9,
+	}
+	c.write_deadline = {
+		_nsec = 17,
+	}
+	c.rx.result = {
+		count = 5,
+		err = net.Connection_Error.Cancelled,
+	}
+	c.tx.result = {
+		count = 7,
+	}
+	c.shutdown.result = {
+		err = net.TCP_Send_Error.Timeout,
+	}
+	c.protocol.application.inbound_at = 13
+	c.protocol.application.inbound_size = 13
+	c.rx_wire[0] = 91
+	c.rx_plain[0] = 73
+	c.tx_wire[0] = 37
+	idle_test_expect(t, &c, .Ready)
+}
+
+@(test)
+async_idle_invalid_local_shapes_and_unauthenticated_state_fail_closed :: proc(t: ^testing.T) {
+	testing.expect_value(t, async_idle_state(nil), .Invalid)
+	zero: Async_Conn
+	idle_test_expect(t, &zero, .Invalid)
+	c := idle_test_ready()
+	c.transport.submit = nil
+	idle_test_expect(t, &c, .Invalid)
+	c = idle_test_ready()
+	c.executor.schedule = nil
+	idle_test_expect(t, &c, .Invalid)
+	c = idle_test_ready()
+	c.protocol.handshake_complete = false
+	idle_test_expect(t, &c, .Invalid)
+	c = idle_test_ready()
+	c.protocol.application.initialized = false
+	idle_test_expect(t, &c, .Invalid)
+	c = idle_test_ready()
+	c.protocol.application.receive.initialized = false
+	idle_test_expect(t, &c, .Invalid)
+	for field in 0 ..< 7 {
+		c = idle_test_ready()
+		switch field {
+		case 0:
+			c.rx_used = -1
+		case 1:
+			c.rx_expected = len(c.rx_wire) + 1
+		case 2:
+			c.tx_size = len(c.tx_wire) + 1
+		case 3:
+			c.protocol.application.inbound_at = 1
+		case 4:
+			c.protocol.application.inbound_size = len(c.protocol.application.inbound) + 1
+		case 5:
+			c.protocol.application.post_used = -1
+		case 6:
+			c.protocol.application.post_expected = len(c.protocol.application.post_handshake) + 1
+		}
+		idle_test_expect(t, &c, .Invalid)
+	}
+}
+
+@(test)
+async_idle_pending_callbacks_and_protocol_work_are_busy :: proc(t: ^testing.T) {
+	c := idle_test_ready()
+	operation: net.Async_Operation
+	handshake: Async_Handshake_Operation
+	for field in 0 ..< 9 {
+		c = idle_test_ready()
+		switch field {
+		case 0:
+			c.handshake_op = &handshake
+		case 1:
+			c.read_op = &operation
+		case 2:
+			c.write_op = &operation
+		case 3:
+			c.close_op = &operation
+		case 4:
+			c.rx.pending = true
+		case 5:
+			c.tx.pending = true
+		case 6:
+			c.shutdown.pending = true
+		case 7:
+			c.queued = true
+		case 8:
+			c.tx_done = true
+		}
+		idle_test_expect(t, &c, .Busy)
+	}
+	c = idle_test_ready()
+	c.protocol.phase = .Handshake_Pending
+	c.protocol.handshake_complete = false
+	c.protocol.application = {}
+	idle_test_expect(t, &c, .Busy)
+}
+
+@(test)
+async_idle_partial_plaintext_records_control_and_key_update_are_buffered :: proc(t: ^testing.T) {
+	c := idle_test_ready()
+	storage: [8]u8
+	for field in 0 ..< 16 {
+		c = idle_test_ready()
+		switch field {
+		case 0:
+			c.protocol.application.inbound_size = 1
+		case 1:
+			c.protocol.application.post_used = 1
+		case 2:
+			c.protocol.application.post_expected = 4
+		case 3:
+			c.protocol.application.key_update_pending = true
+		case 4:
+			c.rx_used = 1
+		case 5:
+			c.rx_expected = 5
+		case 6:
+			c.rx_error = net.Connection_Error.Cancelled
+		case 7:
+			c.tx_kind = .Key_Update
+		case 8:
+			c.read_buffer = storage[:0]
+		case 9:
+			c.write_buffer = storage[:0]
+		case 10:
+			c.flight = storage[:0]
+		case 11:
+			c.hello_used = 1
+		case 12:
+			c.protocol.server_handshake_header_used = 1
+		case 13:
+			c.protocol.server_handshake_remaining = 1
+		case 14:
+			c.protocol.handshake_receive.initialized = true
+		case 15:
+			c.protocol.application.send.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+		}
+		idle_test_expect(t, &c, .Buffered)
+	}
+}
+
+@(test)
+async_idle_terminal_state_precedes_busy_and_never_means_callbacks_drained :: proc(t: ^testing.T) {
+	c := idle_test_ready()
+	for field in 0 ..< 9 {
+		c = idle_test_ready()
+		c.rx.pending = true
+		switch field {
+		case 0:
+			c.closing = true
+		case 1:
+			c.transport_closing = true
+		case 2:
+			c.transport_closed = true
+		case 3:
+			c.protocol.phase = .Failed
+		case 4:
+			c.protocol.application.peer_closed = true
+		case 5:
+			c.failure = net.Connection_Error.Cancelled
+		case 6:
+			c.close_error = net.TCP_Send_Error.Timeout
+		case 7:
+			c.protocol.application.send.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
+		case 8:
+			c.protocol.application.receive.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
+		}
+		idle_test_expect(t, &c, .Closed)
+	}
+}
+
+@(test)
+async_abandon_releases_a_client_without_io_scheduling_or_callbacks :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	// Nothing to release before initialization.
+	blank: Async_Conn
+	engine_async_abandon(nil)
+	engine_async_abandon(&blank)
+	testing.expect(t, !blank.abandoned)
+
+	// The fixture's transport and executor panic when used.
+	c := new(Async_Conn)
+	defer free(c)
+	c^ = idle_test_ready()
+	c.allocator = mem.tracking_allocator(&track)
+	c.flight = make([]u8, 512, c.allocator)
+	for &b in c.flight {b = 0xa5}
+	for &b in c.rx_plain[:64] {b = 0xa5}
+	for &b in c.tx_wire[:64] {b = 0xa5}
+
+	calls := 0
+	count :: proc(op: ^net.Async_Operation) {(cast(^int)op.user_data)^ += 1}
+	rop := net.Async_Operation{callback = count, user_data = &calls, kind = .Read, pending = true, _owner = c}
+	wop := net.Async_Operation{callback = count, user_data = &calls, kind = .Write, pending = true, _owner = c}
+	hop := Async_Handshake_Operation{callback = proc(_: ^Async_Handshake_Operation) {panic("handshake callback")}, pending = true}
+	c.read_op, c.write_op, c.handshake_op = &rop, &wop, &hop
+	c.rx.pending, c.tx.pending, c.tx_done = true, true, true
+
+	engine_async_abandon(c)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+	testing.expect(t, raw_data(c.flight) == nil)
+	testing.expect(t, mem.check_zero(c.rx_plain[:]) && mem.check_zero(c.tx_wire[:]) && mem.check_zero(c.rx_wire[:]))
+	testing.expect(t, !c.protocol.application.initialized)
+	testing.expect_value(t, calls, 0)
+	testing.expect(t, !rop.pending && !wop.pending && !hop.pending)
+	testing.expect(t, rop._owner == nil && wop._owner == nil)
+	testing.expect(t, !c.rx.pending && !c.tx.pending && !c.shutdown.pending)
+	testing.expect_value(t, async_idle_state(c), Async_Idle_State.Closed)
+
+	// Refused without reaching the transport or the executor, close included.
+	api := async_connection(c)
+	buffer: [8]u8
+	late := net.Async_Operation{callback = count, user_data = &calls}
+	testing.expect(t, net.async_read(api, &late, buffer[:]) == net.Connection_Error.Closed)
+	testing.expect(t, net.async_write(api, &late, buffer[:]) == net.Connection_Error.Closed)
+	testing.expect(t, net.async_close(api, &late) == net.Connection_Error.Closed)
+	testing.expect(t, engine_async_handshake(c, &hop) == net.Connection_Error.Closed)
+	testing.expect(t, !late.pending && !hop.pending)
+
+	// Again, and a pump the dead executor still held, change nothing.
+	engine_async_abandon(c)
+	async_pump(c)
+	testing.expect_value(t, calls, 0)
+	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+// The client engine (Conn, Upstream offer) against the server engine
+// (Server_Async_Conn, Upstream offer) in one process and one thread: the
+// client's blocking transport runs the server's executor whenever it has to
+// wait, so every byte crosses both record layers.
+Matrix_Loop :: struct {
+	stream: TCP_Test_Stream,
+	// Bytes of stream.output the client already read.
+	taken:  int,
+}
+
+matrix_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	loop := cast(^Matrix_Loop)data
+	tcp_test_run(&loop.stream)
+
+	available := len(loop.stream.output) - loop.taken
+	if available == 0 {
+		return 0, net.Connection_Error.Peer_Closed
+	}
+
+	n := min(len(dst), available)
+	copy(dst, loop.stream.output[loop.taken:loop.taken + n])
+	loop.taken += n
+	return n, {}
+}
+
+matrix_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	loop := cast(^Matrix_Loop)data
+	append(&loop.stream.input, ..src)
+	tcp_test_wake(&loop.stream)
+	tcp_test_run(&loop.stream)
+	return len(src), {}
+}
+
+matrix_close :: proc(data: rawptr) -> net.Network_Error {
+	return {}
+}
+
+Matrix_Case :: struct {
+	suite:       Cipher_Suite,
+	group:       Named_Group,
+	// ECDSA P-256 server credential instead of RSA (RSA-PSS-SHA256).
+	ecdsa:       bool,
+	// Leave the client's offer unrestricted: the server's order decides.
+	unrestricted: bool,
+}
+
+matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^credential_store.Store {
+	if ecdsa {
+		return mtls_store(
+			t,
+			#load("../../tests/e2e/tls/credentials/testdata/p256-valid.pem"),
+			#load("../../tests/e2e/tls/credentials/testdata/p256.pem"),
+		)
+	}
+	return mtls_store(t, #load("../../tests/tls/testdata/mtls/server.pem"), #load("../../tests/tls/testdata/mtls/server-key.pem"))
+}
+
+matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
+	trust := #load("../../tests/tls/testdata/mtls/root.pem")
+	if ecdsa {
+		// A self-signed leaf, trusted as its own anchor.
+		trust = #load("../../tests/e2e/tls/credentials/testdata/p256-valid.pem")
+	}
+
+	parsed := engine_root_pool_parse(roots, trust)
+	assert(parsed.kind == .None)
+}
+
+// One full connection: handshake, a record each way, a client KeyUpdate
+// forced at the suite's limit, then another record each way.
+matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_location) {
+	store := matrix_server_store(t, entry.ecdsa)
+	defer credential_store.destroy(&store)
+
+	roots: Root_Pool
+	matrix_roots(&roots, entry.ecdsa)
+	defer root_pool_destroy(&roots)
+
+	loop := new(Matrix_Loop)
+	defer free(loop)
+	defer tcp_test_destroy(&loop.stream)
+
+	audit := TCP_Test_Audit{backing = context.allocator}
+	server := new(Server_Async_Conn)
+	defer free(server)
+
+	server_config := Server_Async_Config{store = store, credential_time = time.now()}
+	server_config.handshake = SERVER_HANDSHAKE_DEFAULT_CONFIG
+	server_config.handshake.offer = .Upstream
+	transport := net.Async_Connection{data = &loop.stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
+	executor := net.Async_Executor{data = &loop.stream, schedule = tcp_test_schedule}
+	testing.expect_value(t, engine_server_async_server(server, transport, executor, server_config, {tcp_test_allocate, &audit}), Server_Async_Init_Error.None, loc)
+
+	accepted: TCP_Test_Result
+	accept := Server_Async_Handshake_Operation{callback = tcp_test_handshake, user_data = &accepted}
+	testing.expect_value(t, engine_server_async_handshake(server, &accept), nil, loc)
+
+	suites := [1]Cipher_Suite{entry.suite}
+	groups := [1]Named_Group{entry.group}
+	config := Config{server_name = "localhost", root_cas = roots.roots[:roots.count], offer = .Upstream}
+	if entry.ecdsa {
+		config.server_name = "synthetic.invalid"
+	}
+	if !entry.unrestricted {
+		config._cipher_suites = suites[:]
+		config._groups = groups[:]
+	}
+
+	conn := new(Conn)
+	defer free(conn)
+	wire := net.Connection{data = loop, read = matrix_read, write = matrix_write, close = matrix_close}
+	testing.expect_value(t, engine_client(conn, wire, config), Client_Error.None, loc)
+
+	established := engine_handshake(conn)
+	testing.expect_value(t, established.kind, Handshake_Error_Kind.None, loc)
+	if established.kind != .None {
+		testing.expectf(t, false, "handshake failed: %v / accept %v", established, accepted, loc = loc)
+		engine_abort(conn)
+		tcp_test_run(&loop.stream)
+		return
+	}
+
+	tcp_test_run(&loop.stream)
+	testing.expect_value(t, accepted.calls, 1, loc)
+	testing.expect_value(t, accepted.error, nil, loc)
+
+	state := connection_state(conn)
+	testing.expect_value(t, state.handshake_complete, true, loc)
+	testing.expect_value(t, state.version, VERSION_TLS_1_3, loc)
+	testing.expect_value(t, server_async_connection_state(server).cipher_suite, state.cipher_suite, loc)
+	if !entry.unrestricted {
+		testing.expect_value(t, state.cipher_suite, entry.suite, loc)
+		testing.expect_value(t, conn.server_parameters.group, entry.group, loc)
+	}
+
+	matrix_echo(t, conn, server, loop, "ping", "pong", loc)
+
+	// The next client record must be a KeyUpdate under the old key.
+	// Both ends of that direction jump to the last sequence number of the key.
+	conn.application.send.seq = record_protection_limit(&conn.application.send) - 1
+	server_async_keys(server).read.seq = conn.application.send.seq
+	matrix_echo(t, conn, server, loop, "after update", "updated", loc)
+	testing.expect_value(t, server_async_stats(server).received_key_updates, 1, loc)
+	testing.expect_value(t, conn.application.send.seq < 4, true, loc)
+
+	testing.expect_value(t, engine_close(conn).kind, IO_Error_Kind.None, loc)
+	tcp_test_run(&loop.stream)
+
+	closed: TCP_Test_Result
+	closing := tcp_test_op(&closed)
+	testing.expect_value(t, net.async_close(server_async_connection(server), &closing), nil, loc)
+	tcp_test_run(&loop.stream)
+	testing.expect_value(t, closed.calls, 1, loc)
+	testing.expect_value(t, audit.live, 0, loc)
+}
+
+matrix_echo :: proc(
+	t: ^testing.T,
+	conn: ^Conn,
+	server: ^Server_Async_Conn,
+	loop: ^Matrix_Loop,
+	request, response: string,
+	loc := #caller_location,
+) {
+	written, write_error := engine_write(conn, transmute([]u8)request)
+	testing.expect_value(t, write_error.kind, IO_Error_Kind.None, loc)
+	testing.expect_value(t, written, len(request), loc)
+
+	storage: [64]u8
+	received: TCP_Test_Result
+	reading := tcp_test_op(&received)
+	testing.expect_value(t, net.async_read(server_async_connection(server), &reading, storage[:]), nil, loc)
+	tcp_test_run(&loop.stream)
+	testing.expect_value(t, received.calls, 1, loc)
+	testing.expect_value(t, string(storage[:received.count]), request, loc)
+
+	sent: TCP_Test_Result
+	sending := tcp_test_op(&sent)
+	testing.expect_value(t, net.async_write(server_async_connection(server), &sending, transmute([]u8)response), nil, loc)
+	tcp_test_run(&loop.stream)
+	testing.expect_value(t, sent.calls, 1, loc)
+
+	answer: [64]u8
+	count, read_error := engine_read(conn, answer[:])
+	testing.expect_value(t, read_error.kind, IO_Error_Kind.None, loc)
+	testing.expect_value(t, string(answer[:count]), response, loc)
+}
+
+@(test)
+engine_matrix_every_suite_over_every_group :: proc(t: ^testing.T) {
+	for suite in CIPHER_SUITES {
+		for group in SUPPORTED_GROUPS {
+			matrix_connection(t, {suite = suite, group = group})
+		}
+	}
+}
+
+@(test)
+engine_matrix_ecdsa_credential_and_unrestricted_offer :: proc(t: ^testing.T) {
+	for suite in CIPHER_SUITES {
+		matrix_connection(t, {suite = suite, group = .X25519, ecdsa = true})
+	}
+
+	// Upstream's whole offer: the server takes the client's first suite and
+	// its own first group, the hybrid.
+	matrix_connection(t, {unrestricted = true})
+}
+
+// The asynchronous client (Async_Conn) against the same server: two test
+// streams joined by a pump that carries each side's output to the other and
+// runs both executors until neither has work.
+Matrix_Pipe :: struct {
+	client, server:             TCP_Test_Stream,
+	client_taken, server_taken: int,
+}
+
+matrix_pump :: proc(pipe: ^Matrix_Pipe) {
+	for {
+		tcp_test_run(&pipe.client)
+		tcp_test_run(&pipe.server)
+
+		moved := false
+		if len(pipe.client.output) > pipe.client_taken {
+			append(&pipe.server.input, ..pipe.client.output[pipe.client_taken:])
+			pipe.client_taken = len(pipe.client.output)
+			tcp_test_wake(&pipe.server)
+			moved = true
+		}
+
+		if len(pipe.server.output) > pipe.server_taken {
+			append(&pipe.client.input, ..pipe.server.output[pipe.server_taken:])
+			pipe.server_taken = len(pipe.server.output)
+			tcp_test_wake(&pipe.client)
+			moved = true
+		}
+
+		if !moved && pipe.client.at == len(pipe.client.work) && pipe.server.at == len(pipe.server.work) {
+			return
+		}
+	}
+}
+
+Matrix_Async_Result :: struct {
+	calls: int,
+	error: net.Network_Error,
+	cause: Handshake_Error,
+}
+
+matrix_async_handshake_done :: proc(op: ^Async_Handshake_Operation) {
+	result := cast(^Matrix_Async_Result)op.user_data
+	result.calls += 1
+	result.error = op.err
+	result.cause = op.result
+}
+
+// One byte stream exchange from side `from` to side `to`.
+matrix_async_transfer :: proc(t: ^testing.T, pipe: ^Matrix_Pipe, from, to: net.Async_Connection, text: string, loc := #caller_location) {
+	sent, received: TCP_Test_Result
+	sending, receiving := tcp_test_op(&sent), tcp_test_op(&received)
+	storage: [64]u8
+
+	testing.expect_value(t, net.async_read(to, &receiving, storage[:]), nil, loc)
+	testing.expect_value(t, net.async_write(from, &sending, transmute([]u8)text), nil, loc)
+	matrix_pump(pipe)
+	testing.expect_value(t, sent.calls, 1, loc)
+	testing.expect_value(t, sent.error, nil, loc)
+	testing.expect_value(t, received.calls, 1, loc)
+	testing.expect_value(t, string(storage[:received.count]), text, loc)
+}
+
+matrix_async_connection :: proc(t: ^testing.T, suite: Cipher_Suite, group: Named_Group, loc := #caller_location) {
+	store := matrix_server_store(t, false)
+	defer credential_store.destroy(&store)
+
+	roots: Root_Pool
+	matrix_roots(&roots, false)
+	defer root_pool_destroy(&roots)
+
+	pipe := new(Matrix_Pipe)
+	defer free(pipe)
+	defer tcp_test_destroy(&pipe.client)
+	defer tcp_test_destroy(&pipe.server)
+
+	audit := TCP_Test_Audit{backing = context.allocator}
+	server := new(Server_Async_Conn)
+	defer free(server)
+
+	server_config := Server_Async_Config{store = store, credential_time = time.now()}
+	server_config.handshake = SERVER_HANDSHAKE_DEFAULT_CONFIG
+	server_config.handshake.offer = .Upstream
+	server_transport := net.Async_Connection{data = &pipe.server, submit = tcp_test_submit, cancel = tcp_test_cancel}
+	server_executor := net.Async_Executor{data = &pipe.server, schedule = tcp_test_schedule}
+	testing.expect_value(t, engine_server_async_server(server, server_transport, server_executor, server_config, {tcp_test_allocate, &audit}), Server_Async_Init_Error.None, loc)
+
+	accepted: TCP_Test_Result
+	accept := Server_Async_Handshake_Operation{callback = tcp_test_handshake, user_data = &accepted}
+	testing.expect_value(t, engine_server_async_handshake(server, &accept), nil, loc)
+
+	suites := [1]Cipher_Suite{suite}
+	groups := [1]Named_Group{group}
+	config := Config {
+		server_name   = "localhost",
+		root_cas      = roots.roots[:roots.count],
+		offer         = .Upstream,
+		_cipher_suites = suites[:],
+		_groups        = groups[:],
+	}
+
+	conn := new(Async_Conn)
+	defer free(conn)
+	client_transport := net.Async_Connection{data = &pipe.client, submit = tcp_test_submit, cancel = tcp_test_cancel}
+	client_executor := net.Async_Executor{data = &pipe.client, schedule = tcp_test_schedule}
+	testing.expect_value(t, engine_async_client(conn, client_transport, client_executor, config), Client_Error.None, loc)
+
+	connected: Matrix_Async_Result
+	connect := Async_Handshake_Operation{callback = matrix_async_handshake_done, user_data = &connected}
+	testing.expect_value(t, engine_async_handshake(conn, &connect), nil, loc)
+	matrix_pump(pipe)
+
+	testing.expect_value(t, connected.calls, 1, loc)
+	testing.expectf(t, connected.error == nil, "%v over %v: %v", suite, group, connected.cause, loc = loc)
+	testing.expect_value(t, accepted.calls, 1, loc)
+	testing.expect_value(t, accepted.error, nil, loc)
+	if connected.error == nil && accepted.error == nil {
+		testing.expect_value(t, connection_state(&conn.protocol).cipher_suite, suite, loc)
+		testing.expect_value(t, server_async_connection_state(server).cipher_suite, suite, loc)
+		testing.expect_value(t, conn.protocol.server_parameters.group, group, loc)
+
+		matrix_async_transfer(t, pipe, async_connection(conn), server_async_connection(server), "from the client", loc)
+		matrix_async_transfer(t, pipe, server_async_connection(server), async_connection(conn), "from the server", loc)
+	}
+
+	client_closed, server_closed: TCP_Test_Result
+	client_closing, server_closing := tcp_test_op(&client_closed), tcp_test_op(&server_closed)
+	testing.expect_value(t, net.async_close(async_connection(conn), &client_closing), nil, loc)
+	matrix_pump(pipe)
+	testing.expect_value(t, net.async_close(server_async_connection(server), &server_closing), nil, loc)
+	matrix_pump(pipe)
+	testing.expect_value(t, client_closed.calls, 1, loc)
+	testing.expect_value(t, server_closed.calls, 1, loc)
+	testing.expect_value(t, audit.live, 0, loc)
+}
+
+@(test)
+engine_matrix_async_client_every_suite_over_every_group :: proc(t: ^testing.T) {
+	for suite in CIPHER_SUITES {
+		for group in SUPPORTED_GROUPS {
+			matrix_async_connection(t, suite, group)
+		}
+	}
+}
+
+Deadline_Test_Transport :: struct {
+	first: time.Time,
+	delay: time.Duration,
+	writes: int,
+}
+deadline_test_set :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+	s := cast(^Deadline_Test_Transport)data
+	if deadline != (time.Time{}) && s.first == (time.Time{}) {
+		s.first = deadline
+		if s.delay > 0 {time.sleep(s.delay)}
+	}
+	return {}
+}
+deadline_test_close :: proc(data: rawptr) -> net.Network_Error {return {}}
+deadline_test_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {return 0,net.Connection_Error.Peer_Closed}
+deadline_test_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	s := cast(^Deadline_Test_Transport)data
+	s.writes += 1
+	return 0,net.Connection_Error.Peer_Closed
+}
+deadline_test_conn :: proc(state: ^Deadline_Test_Transport) -> Conn {
+	return {
+		phase=.Handshake_Pending,
+		config={server_name="fixture.invalid"},
+		transport={data=state,read=deadline_test_read,write=deadline_test_write,close=deadline_test_close,set_read_deadline=deadline_test_set,set_write_deadline=deadline_test_set},
+	}
+}
+
+@(test)
+handshake_absolute_deadline_is_not_rebased :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	deadline := time.time_add(time.now(),time.Second)
+	error := engine_handshake_until(&conn,deadline)
+	testing.expect(t,error.kind != .None)
+	testing.expect_value(t,state.first,deadline)
+	testing.expect_value(t,state.writes,1)
+}
+
+@(test)
+handshake_configured_limit_still_caps_absolute_budget :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	conn.config.handshake_timeout=time.Millisecond*20
+	start := time.now()
+	_ = engine_handshake_until(&conn,time.time_add(start,time.Second))
+	testing.expect(t,time.diff(start,state.first) >= 20*time.Millisecond)
+	testing.expect(t,time.diff(start,state.first) < 100*time.Millisecond)
+}
+
+@(test)
+handshake_slow_deadline_callback_cannot_start_io_after_expiry :: proc(t: ^testing.T) {
+	state := Deadline_Test_Transport{delay=20*time.Millisecond}
+	conn := deadline_test_conn(&state)
+	error := engine_handshake_until(&conn,time.time_add(time.now(),time.Millisecond))
+	testing.expect_value(t,error.kind,.Deadline_Failed)
+	testing.expect_value(t,error.transport,net.Network_Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t,state.writes,0)
+}
+
+@(test)
+handshake_until_requires_bounded_transport_and_preserves_old_signature :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	conn.transport.set_read_deadline=nil
+	conn.transport.set_write_deadline=nil
+	error := engine_handshake_until(&conn,time.time_add(time.now(),time.Second))
+	testing.expect_value(t,error.transport,net.Network_Error(net.Connection_Error.Deadline_Unsupported))
+	testing.expect_value(t,state.writes,0)
+	conn=deadline_test_conn(&state)
+	conn.transport.set_read_deadline=nil
+	conn.transport.set_write_deadline=nil
+	error=engine_handshake_until(&conn,{})
+	testing.expect(t,error.kind != .None && state.writes == 1)
+}
+
+@(test)
+handshake_until_expired_terminal_success_cannot_expose_application_state :: proc(t: ^testing.T) {
+	conn := Conn{phase=.Established,handshake_complete=true}
+	error := engine_handshake_until(&conn,time.time_add(time.now(),-time.Second))
+	testing.expect_value(t,error.kind,.Deadline_Failed)
+	testing.expect_value(t,conn.phase,.Failed)
+	testing.expect(t,!conn.handshake_complete)
+}
+
+// Every failure the engine can name reaches the caller as an error, and no
+// failure reaches it as nil: a mapping that forgot a case would report success.
+@(test)
+error_mappings_report_every_failure_and_only_failures :: proc(t: ^testing.T) {
+	check :: proc(t: ^testing.T, none: bool, err: Error, name: string, loc := #caller_location) {
+		testing.expectf(t, none == (err == nil), "%s maps to %v", name, err, loc = loc)
+	}
+
+	for kind in Client_Error {
+		check(t, kind == .None, client_error(kind), "Client_Error")
+	}
+	for kind in Handshake_Error_Kind {
+		check(t, kind == .None, handshake_error({kind = kind}), "Handshake_Error")
+	}
+	for kind in IO_Error_Kind {
+		check(t, kind == .None, io_error({kind = kind}), "IO_Error")
+	}
+	for kind in Server_Handshake_Error {
+		check(t, kind == .None, server_handshake_error(kind), "Server_Handshake_Error")
+	}
+	for kind in Server_Ticket_Error {
+		check(t, kind == .None, ticket_error(kind), "Server_Ticket_Error")
+	}
+	for kind in Anti_Replay_Error {
+		check(t, kind == .None, anti_replay_error(kind), "Anti_Replay_Error")
+	}
+	for kind in Server_Async_Init_Error {
+		check(t, kind == .None, server_async_init_error(kind), "Server_Async_Init_Error")
+	}
+	for kind in Server_Async_Failure_Kind {
+		check(t, kind == .None, server_async_failure_error({kind = kind}), "Server_Async_Failure")
+	}
+	for kind in Root_Error_Kind {
+		check(t, kind == .None, root_error({kind = kind}), "Root_Error")
+	}
+	for kind in Quic_Secret_Kind {
+		check(t, kind == .None, quic_secret_error({kind = kind}), "Quic_Secret_Error")
+	}
+	for kind in Key_Schedule_Error {
+		check(t, kind == .None, key_schedule_error(kind), "Key_Schedule_Error")
+	}
+	for kind in Finished_Error {
+		check(t, kind == .None, finished_error(kind), "Finished_Error")
+	}
+	for kind in Client_Hello_Error {
+		check(t, kind == .None, client_hello_encode_error(kind), "Client_Hello_Error")
+	}
+	for kind in Client_Hello_Send_Error_Kind {
+		check(t, kind == .None, client_hello_send_error({kind = kind}), "Client_Hello_Send_Error")
+	}
+	for kind in Authentication_Error_Kind {
+		check(t, kind == .None, authentication_error({kind = kind}), "Authentication_Error")
+	}
+	for kind in Record_Protection_Error {
+		check(t, kind == .None, record_protection_error(kind), "Record_Protection_Error")
+	}
+	for kind in Server_Hello_Error {
+		check(t, kind == .None, socket_server_hello_decode_error(kind), "Server_Hello_Error")
+	}
+}
+
+// The values a caller is most likely to branch on.
+@(test)
+error_mappings_name_the_conditions_callers_branch_on :: proc(t: ^testing.T) {
+	testing.expect_value(t, io_error({kind = .EOF}), Error(Protocol_Error.Close_Notify))
+	testing.expect_value(t, client_error(.Missing_Trust_Roots), Error(General_Error.Invalid_Trust_Roots))
+	testing.expect_value(t, client_error(.Invalid_Server_Name), Error(General_Error.Invalid_SNI_Hostname))
+	testing.expect_value(t, server_handshake_error(.No_Application_Protocol), Error(Protocol_Error.No_Application_Protocol))
+	testing.expect_value(t, server_handshake_error(.Limit), Error(General_Error.Limit_Exceeded))
+	testing.expect_value(t, anti_replay_error(.Replayed), Error(General_Error.Early_Data_Rejected))
+	testing.expect_value(t, handshake_error({kind = .Unsupported_Extension}), Error(Protocol_Error.Unsupported_Extension))
+	testing.expect_value(t, transport_error(net.TCP_Recv_Error.Timeout), Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t, transport_error(net.Connection_Error.Cancelled), Error(General_Error.Cancelled))
+}

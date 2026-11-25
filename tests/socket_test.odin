@@ -595,3 +595,26 @@ stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^test
 	clear_wait_locked(&r, p)
 	testing.expect_value(t, r.deadline_waiters, 0)
 }
+
+@(test)
+adopt_and_listen_refuse_a_missing_runtime_and_an_unusable_backlog :: proc(t: ^testing.T) {
+	task: Task
+	socket, error := listen(nil, &task, {net.IP4_Loopback, 0})
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, socket, Socket{})
+
+	// adopt consumes the descriptor even when it refuses it.
+	raw, create_error := net.create_socket(.IP4, .TCP)
+	assert(create_error == nil)
+	socket, error = adopt(nil, &task, raw.(net.TCP_Socket))
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer destroy(&r)
+
+	for backlog in ([]int{0, -1, int(max(i32)), int(max(i32)) + 1}) {
+		_, error = listen(&r, &task, {net.IP4_Loopback, 0}, backlog)
+		testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	}
+}

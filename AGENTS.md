@@ -1,0 +1,110 @@
+# Working on async
+
+async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. It also carries the protocol modules built on them: `tls`, `quic`, `http`, `compress` and the `mem` and `sync` budget packages, each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
+
+```
+worktree branch ──rebase, fast-forward──▶ develop ──pull request, merge commit──▶ main ──workflow──▶ vMAJOR.MINOR.PATCH
+```
+
+## Before you start
+
+- The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
+- Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
+- `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--e2e`).
+- `docs/releases.md` is the short version of the release rules below.
+
+## 1. Work in a worktree
+
+Do not edit the main checkout, which stays on `develop`. Create one worktree per piece of work, beside the repository and branched from the current `develop`. A batch of fixes, such as the findings of one review, shares a single worktree with one commit per fix:
+
+```sh
+git fetch origin
+git worktree add ../async-<topic> -b <topic> origin/develop
+cd ../async-<topic>
+```
+
+Keep worktrees outside the repository directory: the test harness stages a copy of the whole checkout, so a worktree inside it would be copied with it.
+
+In the worktree:
+
+1. Make the change. Every behavior change needs a test. In the runtime packages (`src/*.odin`, `connection`, `offload`, `signal`) each source file has exactly one unit test file (`tests/<source>_test.odin` or `tests/<package>/<source>_test.odin`). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
+2. Run `task test` and read the result. A test that fails only sometimes is a finding: reproduce it on an untouched `develop` before deciding whether your change caused it.
+3. Commit with a conventional subject, because the subjects choose the next version (see the table in step 3). Explain why in the body.
+
+Commit messages, tag messages, pull request descriptions and files carry no tool attribution: no `Co-Authored-By` trailer and no "generated with" line.
+
+## 2. Merge into develop
+
+`develop` has a linear history. Bring the branch up to date, then fast-forward `develop` to it from the main checkout:
+
+```sh
+# in the worktree
+git fetch origin
+git rebase origin/develop
+task test
+
+# in the main checkout
+git switch develop
+git merge --ff-only origin/develop
+git merge --ff-only <topic>
+git push origin develop
+```
+
+Do not squash commits whose subjects differ in kind: a `feat:` folded into a `fix:` commit loses its version bump.
+
+Then remove the worktree and its branch:
+
+```sh
+git worktree remove ../async-<topic>
+git branch -d <topic>
+```
+
+Pushing to `develop` publishes nothing. Push as often as needed.
+
+## 3. Release through a pull request into main
+
+A release is one pull request from `develop` into `main`, merged with a merge commit. Never tag by hand: the **Release async** workflow (`.github/workflows/release.yml`) creates the tag and the GitHub Release when the pull request merges.
+
+The commits since the last tag choose the version. The largest change wins:
+
+| Commit subject | Bump | From `v0.2.0` |
+| --- | --- | --- |
+| `feat!: …`, `fix(scope)!: …`, or a `BREAKING CHANGE:` footer | major | `v1.0.0` |
+| `feat: …` or `feat(scope): …` | minor | `v0.3.0` |
+| Anything else (`fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`) | patch | `v0.2.1` |
+
+Steps:
+
+1. Run `task version` on `develop`. It prints the current version, the number of pending commits and the version a release would publish. If that is not the version you intend, fix the commit subjects before going on.
+2. Run `task test` on the exact commit you are about to release.
+3. Open the pull request. Its description says what changes, what hosts such as Saba must check before they bump their pin, and the test result.
+
+   ```sh
+   gh pr create --base main --head develop --title "Release vX.Y.Z: <summary>"
+   ```
+
+4. Merge it with a merge commit. A squash or a rebase discards the subjects that choose the version.
+
+   ```sh
+   gh pr merge <number> --merge
+   ```
+
+5. Confirm the publication.
+
+   ```sh
+   gh run list --limit 1        # Release async, completed successfully
+   gh release list --limit 1    # async vX.Y.Z, Latest
+   git fetch origin --tags
+   ```
+
+6. Bring the merge commit back into `develop`. The tag sits on that commit, and `task version` only sees tags that `develop` contains; without this step it keeps reporting the previous version.
+
+   ```sh
+   git switch develop
+   git merge --ff-only origin/main
+   git push origin develop
+   ```
+
+If the workflow fails, rerun **Release async** in GitHub Actions. A later merge also publishes every commit that a failed run left unpublished.
+
+Merging into `main` publishes a version that consumers pin through KRS. Do it only when a release was asked for.

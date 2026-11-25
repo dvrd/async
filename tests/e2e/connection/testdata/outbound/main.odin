@@ -5,8 +5,7 @@ import async "../../../../../src"
 import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
-import "core:crypto/tls"
-import "core:crypto/x509"
+import "shared:async/tls"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -50,8 +49,9 @@ Flow :: struct {
 	dns_heartbeat_at, tls_heartbeat_at:                    i64,
 	dns_error:                                             async.DNS_Status,
 	connect_error, handoff_error:                          async.Error_Kind,
-	x509_error:                                            x509.Error,
-	hs_error, request_error:                               net.Connection_Error_Kind,
+	// What the handshake reported: nil, or why the peer was not accepted.
+	tls_error:                                             tls.Error,
+	hs_error, request_error:                               Outcome,
 	authenticated:                                         bool,
 	reads, writes, closes, hs_calls, used, connect_yields: int,
 	body:                                                  [3]u8,
@@ -162,16 +162,37 @@ finish_dial :: proc(s: ^Flow) -> async.Resume_Result {
 	return .Yield
 }
 
+// How an operation ended, as the gate reads it.
+Outcome :: enum {
+	None,
+	Timeout,
+	Cancelled,
+	Failed,
+}
+
+outcome :: proc(error: net.Network_Error) -> Outcome {
+	if error == nil {
+		return .None
+	}
+	if error == net.TCP_Recv_Error.Timeout || error == net.TCP_Send_Error.Timeout {
+		return .Timeout
+	}
+	if error == net.Connection_Error.Cancelled {
+		return .Cancelled
+	}
+	return .Failed
+}
+
 handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 	s := cast(^Flow)op.user_data
 	s.hs_calls += 1
 	s.hs_done = true
-	s.hs_error = op.err.kind
-	s.request_error = adapter.budget_error(&s.loop).kind
-	s.x509_error = op.result.authentication.x509
+	s.hs_error = outcome(op.err)
+	s.request_error = outcome(adapter.budget_error(&s.loop))
+	s.tls_error = tls.async_handshake_error(op)
 
-	if op.err.kind == .None && s.request_error == .None {
-		assert(op.result.kind == .None)
+	if op.err == nil && s.request_error == .None {
+		assert(s.tls_error == nil)
 		assert(tls.async_connection_state(&s.protocol).handshake_complete)
 		s.authenticated, s.auth_at = true, now(s)
 	}
@@ -179,7 +200,7 @@ handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 
 io_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Flow)op.user_data
-	assert(op.result.err.kind == .None)
+	assert(op.result.err == nil)
 
 	switch op.kind {
 	case .Read:
@@ -194,7 +215,7 @@ io_done :: proc(op: ^net.Async_Operation) {
 				s.body[s.used:],
 				adapter.wall_budget(&s.loop),
 			)
-			assert(error.kind == .None)
+			assert(error == nil)
 		}
 	case .Write:
 		assert(op.result.count == 3)
@@ -232,7 +253,7 @@ wrap :: proc(s: ^Flow) -> bool {
 			{server_name = name, root_cas = s.roots.roots[:s.roots.count]},
 			s.allocator,
 		) ==
-		.None,
+		nil,
 	)
 	s.hs = {
 		callback  = handshake_done,
@@ -254,7 +275,7 @@ wrap :: proc(s: ^Flow) -> bool {
 		user_data = s,
 	}
 
-	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)).kind == .None)
+	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)) == nil)
 	s.wrapped = true
 	intrinsics.atomic_store(&s.signal, 2)
 	assert(async.wake(&s.r, &s.heartbeat))
@@ -266,7 +287,7 @@ submit_close :: proc(s: ^Flow) {
 	if s.closing {
 		return
 	}
-	assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op).kind == .None)
+	assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op) == nil)
 	s.closing = true
 }
 
@@ -285,14 +306,14 @@ finish_tls :: proc(s: ^Flow) -> async.Resume_Result {
 		s.io_started = true
 		stream := tls.async_connection(&s.protocol)
 		deadline := adapter.wall_budget(&s.loop)
-		assert(net.async_read(stream, &s.read_op, s.body[:], deadline).kind == .None)
-		assert(net.async_write(stream, &s.write_op, transmute([]u8)string("abc"), deadline).kind == .None)
+		assert(net.async_read(stream, &s.read_op, s.body[:], deadline) == nil)
+		assert(net.async_write(stream, &s.write_op, transmute([]u8)string("abc"), deadline) == nil)
 		return .Yield
 	}
 
 	if s.used == 3 && s.writes == 1 && !s.closing {
 		assert(bytes.equal(s.body[:], transmute([]u8)string("abc")))
-		assert(adapter.budget_error(&s.loop).kind == .None)
+		assert(adapter.budget_error(&s.loop) == nil)
 		submit_close(s)
 		return .Yield
 	}
@@ -439,7 +460,7 @@ report :: proc(s: ^Flow, peak, retained: i64) {
 	fmt.printf("\"fds_runtime_before\":%d,\"fds_runtime_after\":%d,", s.fds_runtime_before, s.fds_runtime_after)
 	fmt.printf("\"connect_yields\":%d,", s.connect_yields)
 	fmt.printf("\"mode\":\"%s\",\"dns\":\"%v\",\"connect\":\"%v\",", s.mode, s.dns_error, s.connect_error)
-	fmt.printf("\"handoff\":\"%v\",\"x509\":\"%v\",", s.handoff_error, s.x509_error)
+	fmt.printf("\"handoff\":\"%v\",\"tls\":\"%v\",", s.handoff_error, s.tls_error)
 	fmt.printf("\"handshake\":\"%v\",\"request\":\"%v\",", s.hs_error, s.request_error)
 	fmt.printf(
 		"\"authenticated\":%t,\"hs_calls\":%d,\"writes\":%d,\"closes\":%d,",
@@ -489,7 +510,7 @@ main :: proc() {
 	s.port, s.duration = port, time.Duration(duration) * time.Millisecond
 	assert(async.prepare_dns_ids(s.ids[:]).kind == .None)
 	s.roots = new(tls.Root_Pool, allocator)
-	assert(tls.root_pool_parse(s.roots, #load("../client/root.pem"), allocator).kind == .None)
+	assert(tls.root_pool_parse(s.roots, #load("../client/root.pem"), allocator) == nil)
 	s.fds_before = count_fds()
 	run(s)
 	s.fds_after = count_fds()

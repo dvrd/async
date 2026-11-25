@@ -3,9 +3,9 @@ package main
 import adapter "../../../../../src/connection"
 import async "../../../../../src"
 import "base:intrinsics"
-import "core:crypto/tls"
-import credentials "core:crypto/tls/credentials"
-import store "core:crypto/tls/credentials/store"
+import "shared:async/tls"
+import credentials "shared:async/tls/credentials"
+import store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -38,8 +38,8 @@ Session :: struct {
 
 handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	s := cast(^Session)op.user_data
-	assert(async.is_current_task(&s.task) && op.err.kind == .None)
-	assert(adapter.budget_error(&s.loop).kind == .None)
+	assert(async.is_current_task(&s.task) && op.err == nil)
+	assert(adapter.budget_error(&s.loop) == nil)
 	state := tls.server_async_connection_state(s.server)
 	assert(state.handshake_complete && state.negotiated_protocol == "http/1.1")
 	s.handshakes += 1
@@ -48,7 +48,7 @@ handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 
 read_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Session)op.user_data
-	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err == nil)
 	assert(op.result.count > 0 && op.result.count <= len(s.input) - s.used)
 	for c, i in s.input[s.used:s.used + op.result.count] {
 		assert(c == u8((s.used + i) % 251))
@@ -58,22 +58,21 @@ read_done :: proc(op: ^net.Async_Operation) {
 
 	if s.used < len(s.input) {
 		assert(
-			net.async_read(tls.server_async_connection(s.server), op, s.input[s.used:], adapter.wall_budget(&s.loop)).kind ==
-			.None,
+			net.async_read(tls.server_async_connection(s.server), op, s.input[s.used:], adapter.wall_budget(&s.loop)) == nil,
 		)
 	}
 }
 
 write_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Session)op.user_data
-	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err == nil)
 	assert(op.result.count == len(s.output))
 	s.writes += 1
 }
 
 close_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Session)op.user_data
-	assert(async.is_current_task(&s.task) && op.result.err.kind == .None)
+	assert(async.is_current_task(&s.task) && op.result.err == nil)
 	s.stats = tls.server_async_stats(s.server)
 	assert(s.stats.live_bytes == 0)
 	owner := s.server
@@ -104,7 +103,7 @@ initialize :: proc(s: ^Session) {
 			config,
 			s.allocator,
 		) ==
-		.None,
+		nil,
 	)
 	s.hs = {
 		callback  = handshake_done,
@@ -126,7 +125,7 @@ initialize :: proc(s: ^Session) {
 		user_data = s,
 	}
 
-	assert(tls.server_async_handshake(s.server, &s.hs, adapter.wall_budget(&s.loop)).kind == .None)
+	assert(tls.server_async_handshake(s.server, &s.hs, adapter.wall_budget(&s.loop)) == nil)
 	s.initialized = true
 }
 
@@ -141,15 +140,15 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 	if s.authenticated && !s.io_started {
 		stream := tls.server_async_connection(s.server)
 		deadline := adapter.wall_budget(&s.loop)
-		assert(net.async_read(stream, &s.read_op, s.input[:], deadline).kind == .None)
-		assert(net.async_write(stream, &s.write_op, s.output[:], deadline).kind == .None)
+		assert(net.async_read(stream, &s.read_op, s.input[:], deadline) == nil)
+		assert(net.async_write(stream, &s.write_op, s.output[:], deadline) == nil)
 		s.io_started = true
 		return .Yield
 	}
 
 	if s.used == len(s.input) && s.writes == 1 && !s.closing {
-		assert(adapter.budget_error(&s.loop).kind == .None)
-		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op).kind == .None)
+		assert(adapter.budget_error(&s.loop) == nil)
+		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op) == nil)
 		s.closing = true
 		return .Yield
 	}
@@ -171,7 +170,7 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	if !s.closing {
-		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op).kind == .None)
+		assert(net.async_close(tls.server_async_connection(s.server), &s.close_op) == nil)
 		s.closing = true
 	}
 

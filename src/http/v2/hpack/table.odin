@@ -1,0 +1,879 @@
+package hpack
+
+import "core:mem"
+
+// One dynamic entry: its octets start at offset in the byte ring, name first,
+// value right after, either of which may continue at offset 0.
+Table_Entry :: struct {
+	offset, name_size, value_size: u32,
+}
+
+// Stable-address, serialized, single owner. Do not copy, relocate or edit fields.
+// _self rejects copied owners; raw aliases to the same address remain a caller
+// obligation. Allocator storage must outlive destroy.
+// Two rings are reserved once: capacity octets and capacity/32 entry slots.
+// Insertion appends at _tail and at the slot after the newest; eviction drops
+// the oldest. Neither moves a live octet nor allocates. Entry octets can wrap,
+// so no procedure hands out a view of the storage: readers copy or compare.
+Table :: struct {
+	_self:                                   ^Table,
+	_allocator:                              mem.Allocator,
+	_storage:                                []u8,
+	_entries:                                []Table_Entry,
+	_capacity, _allowed, _maximum, _logical: u32,
+	// _oldest is the slot of the oldest live entry, _tail the next free octet.
+	_count, _oldest, _used, _tail:           int,
+}
+Table_Stats :: struct {
+	capacity_bytes, allowed_bytes, max_bytes, logical_bytes: u32,
+	entries, entry_capacity:                                 int,
+	// Requested allocation payloads; excludes owner/wrapper/alignment overhead
+	// that a charged allocator independently accounts. This is not process RSS.
+	storage_bytes, metadata_bytes, reserved_bytes:           u64,
+}
+
+// Publishes only after complete allocation. Failure/reinit preserves the owner.
+// Zero capacity needs no allocator/backing and still permits static lookups.
+table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator) -> Error {
+	if table == nil || table._self != nil || table._storage != nil || table._entries != nil {
+		return {kind = .Invalid_Input}
+	}
+
+	if capacity_bytes > MAX_TABLE_BYTES || capacity_bytes > 0 && allocator.procedure == nil {
+		return {kind = .Invalid_Config}
+	}
+
+	storage: []u8
+	entries: []Table_Entry
+
+	if capacity_bytes > 0 {
+		allocated, error := table_allocate_exact(allocator, int(capacity_bytes), align_of(u8))
+
+		if error != nil {
+			return {kind = .Allocation_Failed, allocation = error}
+		}
+
+		storage = allocated
+	}
+
+	if slots := int(capacity_bytes / 32); slots > 0 {
+		allocated, error := table_allocate_exact(allocator, slots * size_of(Table_Entry), align_of(Table_Entry))
+
+		if error != nil {
+			delete(storage, allocator)
+			return {kind = .Allocation_Failed, allocation = error}
+		}
+
+		entries = (cast([^]Table_Entry)raw_data(allocated))[:slots]
+	}
+
+	table^ = {
+		_self      = table,
+		_allocator = allocator,
+		_storage   = storage,
+		_entries   = entries,
+		_capacity  = capacity_bytes,
+		_allowed   = capacity_bytes,
+		_maximum   = capacity_bytes,
+	}
+
+	return {}
+}
+
+// Changes only the negotiated ceiling. Preserve the old compression context
+// until the owning encoder/decoder applies its ordered wire/ACK size update.
+// A pending shrink may leave max>allowed; the block owner must require the
+// mandatory start-of-block update rather than accept missing-update fields.
+table_set_allowed :: proc(table: ^Table, bytes: u32) -> Error {
+	if !table_owns(table) {
+		return {kind = .Invalid_Input}
+	}
+
+	if bytes > table._capacity {
+		return {kind = .Invalid_Table_Update}
+	}
+
+	table._allowed = bytes
+
+	return {}
+}
+table_set_max :: proc(table: ^Table, bytes: u32) -> Error {
+	if !table_owns(table) {
+		return {kind = .Invalid_Input}
+	}
+
+	if bytes > table._allowed {
+		return {kind = .Invalid_Table_Update}
+	}
+
+	table._maximum = bytes
+
+	for table._count > 0 && table._logical > bytes {
+		table_evict_last(table)
+	}
+
+	return {}
+}
+
+// Global indices:1..61 static,62 newest dynamic, then progressively older.
+table_sizes :: proc(table: ^Table, index: u64) -> (name_size, value_size: int, found: bool) {
+	if !table_owns(table) || index == 0 {
+		return
+	}
+
+	if index <= STATIC_TABLE_SIZE {
+		field := HPACK_STATIC_TABLE[int(index) - 1]
+
+		return len(field.name), len(field.value), true
+	}
+
+	position := index - STATIC_TABLE_SIZE - 1
+
+	if position >= u64(table._count) {
+		return
+	}
+
+	entry := table._entries[table_slot(table, int(position))]
+
+	return int(entry.name_size), int(entry.value_size), true
+}
+
+// Copies the name then the value into dst. The field borrows dst, never the
+// table, so it survives every later mutation. False when the index is not live
+// or dst is shorter than both strings together (see table_sizes).
+table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
+	name_size, value_size, found := table_sizes(table, index)
+	size := name_size + value_size
+
+	if !found || len(dst) < size {
+		return {}, false
+	}
+
+	if index <= STATIC_TABLE_SIZE {
+		field := HPACK_STATIC_TABLE[int(index) - 1]
+		copy(dst, field.name)
+		copy(dst[name_size:], field.value)
+	} else {
+		entry := table._entries[table_slot(table, int(index - STATIC_TABLE_SIZE - 1))]
+		table_read(table, int(entry.offset), dst[:size])
+	}
+
+	return {name = string(dst[:name_size]), value = string(dst[name_size:size])}, true
+}
+
+// table_get for the name alone: dst needs only the name's octets.
+table_name :: proc(table: ^Table, index: u64, dst: []u8) -> (string, bool) {
+	name_size, _, found := table_sizes(table, index)
+
+	if !found || len(dst) < name_size {
+		return "", false
+	}
+
+	if index <= STATIC_TABLE_SIZE {
+		copy(dst, HPACK_STATIC_TABLE[int(index) - 1].name)
+	} else {
+		entry := table._entries[table_slot(table, int(index - STATIC_TABLE_SIZE - 1))]
+		table_read(table, int(entry.offset), dst[:name_size])
+	}
+
+	return string(dst[:name_size]), true
+}
+
+// First full (name and value) match and first name match among the dynamic
+// entries, newest first, as global indices; 0 when there is none.
+table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
+	entries := table._entries
+	slot := table_slot(table, 0)
+
+	for position in 0 ..< table._count {
+		entry := entries[slot]
+
+		if int(entry.name_size) == len(field.name) && table_equal(table, int(entry.offset), field.name) {
+			index := STATIC_TABLE_SIZE + 1 + u64(position)
+
+			if name == 0 {
+				name = index
+			}
+
+			if int(entry.value_size) == len(field.value) &&
+			   table_equal(table, int(entry.offset + entry.name_size), field.value) {
+				return index, name
+			}
+		}
+
+		slot -= 1
+
+		if slot < 0 {
+			slot = len(entries) - 1
+		}
+	}
+
+	return 0, name
+}
+
+// never_indexed is a local policy rejection, leaving the table unchanged, and
+// so is a name/value that overlaps table storage (nothing here hands one out).
+// A valid ordinary entry larger than current max empties the table and succeeds
+// (RFC7541 section4.4). Raw octets are not HTTP field-semantic validation here.
+table_insert :: proc(table: ^Table, field: Field) -> Error {
+	if !table_owns(table) || field.never_indexed {
+		return {kind = .Invalid_Input}
+	}
+
+	name_size, value_size := len(field.name), len(field.value)
+
+	if name_size > 0 && raw_data(field.name) == nil || value_size > 0 && raw_data(field.value) == nil {
+		return {kind = .Invalid_Input}
+	}
+
+	if table_overlaps(table, field.name) || table_overlaps(table, field.value) {
+		return {kind = .Overlapping_Buffers}
+	}
+
+	if u64(name_size) + u64(value_size) + 32 > u64(table._maximum) {
+		table_empty(table)
+		return {}
+	}
+
+	cost := u32(name_size + value_size + 32)
+
+	for table._count > 0 && table._logical > table._maximum - cost {
+		table_evict_last(table)
+	}
+
+	slot := table._oldest + table._count
+
+	if slot >= len(table._entries) {
+		slot -= len(table._entries)
+	}
+
+	table._entries[slot] = {u32(table._tail), u32(name_size), u32(value_size)}
+	table_write(table, field.name)
+	table_write(table, field.value)
+	table._count += 1
+	table._used += name_size + value_size
+	table._logical += cost
+
+	return {}
+}
+
+table_stats :: proc(table: ^Table) -> (Table_Stats, bool) {
+	if !table_owns(table) {
+		return {}, false
+	}
+
+	storage := u64(len(table._storage))
+	metadata := u64(len(table._entries)) * u64(size_of(Table_Entry))
+
+	return {
+			capacity_bytes = table._capacity,
+			allowed_bytes = table._allowed,
+			max_bytes = table._maximum,
+			logical_bytes = table._logical,
+			entries = table._count,
+			entry_capacity = len(table._entries),
+			storage_bytes = storage,
+			metadata_bytes = metadata,
+			reserved_bytes = storage + metadata,
+		},
+		true
+}
+
+// Clear before frees. Repeated/nil/copied-owner destruction is a no-op; no
+// allocation or owner access follows the first allocator callback. Destroying a
+// copied owner does not release the original. Same-address pointer aliases are
+// not separate owners and must not destroy or reinitialize each other's object.
+table_destroy :: proc(table: ^Table) {
+	if !table_owns(table) {
+		return
+	}
+
+	storage, entries, allocator := table._storage, table._entries, table._allocator
+	table^ = {}
+
+	if len(entries) > 0 {
+		delete(entries, allocator)
+	}
+
+	if len(storage) > 0 {
+		delete(storage, allocator)
+	}
+}
+
+// Use the raw grant, not make's requested-length slice. Even an allocation
+// error can accompany unpublished storage. Validate exact length/alignment
+// before zeroing or casting; otherwise a short success can corrupt memory.
+table_allocate_exact :: proc(
+	allocator: mem.Allocator,
+	size, alignment: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	grant, error := allocator.procedure(allocator.data, .Alloc, size, alignment, nil, 0, location)
+	if error != nil ||
+	   raw_data(grant) == nil ||
+	   len(grant) != size ||
+	   uintptr(raw_data(grant)) % uintptr(alignment) != 0 {
+		if raw_data(grant) != nil {
+			_, _ = allocator.procedure(allocator.data, .Free, 0, 0, raw_data(grant), len(grant), location)
+		}
+		if error == nil {
+			error = .Out_Of_Memory
+		}
+		return nil, error
+	}
+	mem.zero(raw_data(grant), size)
+	return grant, nil
+}
+
+table_owns :: proc(table: ^Table) -> bool {
+	return table != nil && table._self == table
+}
+
+// Slot of the live entry at position (0 newest). Meaningless on an empty table.
+table_slot :: proc(table: ^Table, position: int) -> int {
+	slot := table._oldest + table._count - 1 - position
+
+	if slot >= len(table._entries) {
+		slot -= len(table._entries)
+	}
+
+	return slot
+}
+
+// Ring offset of the octet `distance` after offset; distance <= capacity.
+table_advance :: proc(table: ^Table, offset, distance: int) -> int {
+	next := offset + distance
+
+	if next >= len(table._storage) {
+		next -= len(table._storage)
+	}
+
+	return next
+}
+
+// Appends src at _tail, continuing at offset 0 past the end of the storage.
+table_write :: proc(table: ^Table, src: string) {
+	storage := table._storage
+	first := copy(storage[table._tail:], src)
+	copy(storage, src[first:])
+	table._tail = table_advance(table, table._tail, len(src))
+}
+
+// Fills dst with the octets that start at offset, joining a wrapped run.
+table_read :: proc(table: ^Table, offset: int, dst: []u8) {
+	storage := table._storage
+	first := copy(dst, storage[offset:])
+	copy(dst[first:], storage)
+}
+
+// Compares value with the equally long run that starts at offset or, when
+// offset is past the end, at its wrapped position.
+table_equal :: proc(table: ^Table, offset: int, value: string) -> bool {
+	storage := table._storage
+	start := offset
+
+	if start >= len(storage) {
+		start -= len(storage)
+	}
+
+	first := len(storage) - start
+
+	if len(value) <= first {
+		return string(storage[start:start + len(value)]) == value
+	}
+
+	return string(storage[start:]) == value[:first] && string(storage[:len(value) - first]) == value[first:]
+}
+
+table_overlaps :: proc(table: ^Table, value: string) -> bool {
+	start, base := uintptr(raw_data(value)), uintptr(raw_data(table._storage))
+
+	return len(value) > 0 && start < base + uintptr(len(table._storage)) && base < start + uintptr(len(value))
+}
+
+table_evict_last :: proc(table: ^Table) {
+	entry := table._entries[table._oldest]
+	table._logical -= entry.name_size + entry.value_size + 32
+	table._used -= int(entry.name_size + entry.value_size)
+	table._count -= 1
+	table._oldest += 1
+
+	if table._oldest == len(table._entries) {
+		table._oldest = 0
+	}
+
+	if table._count == 0 {
+		table._oldest, table._tail = 0, 0
+	}
+}
+table_empty :: proc(table: ^Table) {
+	table._count, table._oldest, table._used, table._tail, table._logical = 0, 0, 0, 0, 0
+}
+
+// RFC7541 AppendixA protocol constants, not a mutable compression context.
+STATIC_TABLE_SIZE :: u64(61)
+@(rodata)
+HPACK_STATIC_TABLE := [?]Field {
+	{":authority", "", false},
+	{":method", "GET", false},
+	{":method", "POST", false},
+	{":path", "/", false},
+	{":path", "/index.html", false},
+	{":scheme", "http", false},
+	{":scheme", "https", false},
+	{":status", "200", false},
+	{":status", "204", false},
+	{":status", "206", false},
+	{":status", "304", false},
+	{":status", "400", false},
+	{":status", "404", false},
+	{":status", "500", false},
+	{"accept-charset", "", false},
+	{"accept-encoding", "gzip, deflate", false},
+	{"accept-language", "", false},
+	{"accept-ranges", "", false},
+	{"accept", "", false},
+	{"access-control-allow-origin", "", false},
+	{"age", "", false},
+	{"allow", "", false},
+	{"authorization", "", false},
+	{"cache-control", "", false},
+	{"content-disposition", "", false},
+	{"content-encoding", "", false},
+	{"content-language", "", false},
+	{"content-length", "", false},
+	{"content-location", "", false},
+	{"content-range", "", false},
+	{"content-type", "", false},
+	{"cookie", "", false},
+	{"date", "", false},
+	{"etag", "", false},
+	{"expect", "", false},
+	{"expires", "", false},
+	{"from", "", false},
+	{"host", "", false},
+	{"if-match", "", false},
+	{"if-modified-since", "", false},
+	{"if-none-match", "", false},
+	{"if-range", "", false},
+	{"if-unmodified-since", "", false},
+	{"last-modified", "", false},
+	{"link", "", false},
+	{"location", "", false},
+	{"max-forwards", "", false},
+	{"proxy-authenticate", "", false},
+	{"proxy-authorization", "", false},
+	{"range", "", false},
+	{"referer", "", false},
+	{"refresh", "", false},
+	{"retry-after", "", false},
+	{"server", "", false},
+	{"set-cookie", "", false},
+	{"strict-transport-security", "", false},
+	{"transfer-encoding", "", false},
+	{"user-agent", "", false},
+	{"vary", "", false},
+	{"via", "", false},
+	{"www-authenticate", "", false},
+}
+
+// Static table lookup without scanning: name length selects a few candidates,
+// then a string switch finds the name. Returns the first full (name and value)
+// match and the first name match, exactly as a scan of indices 1..61 would.
+static_find :: proc(field: Field) -> (full, name: u64) {
+	switch len(field.name) {
+	case 3:
+		switch field.name {
+		case "age":
+			if field.value == "" {
+				return 21, 21
+			}
+
+			return 0, 21
+		case "via":
+			if field.value == "" {
+				return 60, 60
+			}
+
+			return 0, 60
+		}
+	case 4:
+		switch field.name {
+		case "date":
+			if field.value == "" {
+				return 33, 33
+			}
+
+			return 0, 33
+		case "etag":
+			if field.value == "" {
+				return 34, 34
+			}
+
+			return 0, 34
+		case "from":
+			if field.value == "" {
+				return 37, 37
+			}
+
+			return 0, 37
+		case "host":
+			if field.value == "" {
+				return 38, 38
+			}
+
+			return 0, 38
+		case "link":
+			if field.value == "" {
+				return 45, 45
+			}
+
+			return 0, 45
+		case "vary":
+			if field.value == "" {
+				return 59, 59
+			}
+
+			return 0, 59
+		}
+	case 5:
+		switch field.name {
+		case ":path":
+			switch field.value {
+			case "/":
+				return 4, 4
+			case "/index.html":
+				return 5, 4
+			}
+
+			return 0, 4
+		case "allow":
+			if field.value == "" {
+				return 22, 22
+			}
+
+			return 0, 22
+		case "range":
+			if field.value == "" {
+				return 50, 50
+			}
+
+			return 0, 50
+		}
+	case 6:
+		switch field.name {
+		case "accept":
+			if field.value == "" {
+				return 19, 19
+			}
+
+			return 0, 19
+		case "cookie":
+			if field.value == "" {
+				return 32, 32
+			}
+
+			return 0, 32
+		case "expect":
+			if field.value == "" {
+				return 35, 35
+			}
+
+			return 0, 35
+		case "server":
+			if field.value == "" {
+				return 54, 54
+			}
+
+			return 0, 54
+		}
+	case 7:
+		switch field.name {
+		case ":method":
+			switch field.value {
+			case "GET":
+				return 2, 2
+			case "POST":
+				return 3, 2
+			}
+
+			return 0, 2
+		case ":scheme":
+			switch field.value {
+			case "http":
+				return 6, 6
+			case "https":
+				return 7, 6
+			}
+
+			return 0, 6
+		case ":status":
+			switch field.value {
+			case "200":
+				return 8, 8
+			case "204":
+				return 9, 8
+			case "206":
+				return 10, 8
+			case "304":
+				return 11, 8
+			case "400":
+				return 12, 8
+			case "404":
+				return 13, 8
+			case "500":
+				return 14, 8
+			}
+
+			return 0, 8
+		case "expires":
+			if field.value == "" {
+				return 36, 36
+			}
+
+			return 0, 36
+		case "referer":
+			if field.value == "" {
+				return 51, 51
+			}
+
+			return 0, 51
+		case "refresh":
+			if field.value == "" {
+				return 52, 52
+			}
+
+			return 0, 52
+		}
+	case 8:
+		switch field.name {
+		case "if-match":
+			if field.value == "" {
+				return 39, 39
+			}
+
+			return 0, 39
+		case "if-range":
+			if field.value == "" {
+				return 42, 42
+			}
+
+			return 0, 42
+		case "location":
+			if field.value == "" {
+				return 46, 46
+			}
+
+			return 0, 46
+		}
+	case 10:
+		switch field.name {
+		case ":authority":
+			if field.value == "" {
+				return 1, 1
+			}
+
+			return 0, 1
+		case "set-cookie":
+			if field.value == "" {
+				return 55, 55
+			}
+
+			return 0, 55
+		case "user-agent":
+			if field.value == "" {
+				return 58, 58
+			}
+
+			return 0, 58
+		}
+	case 11:
+		switch field.name {
+		case "retry-after":
+			if field.value == "" {
+				return 53, 53
+			}
+
+			return 0, 53
+		}
+	case 12:
+		switch field.name {
+		case "content-type":
+			if field.value == "" {
+				return 31, 31
+			}
+
+			return 0, 31
+		case "max-forwards":
+			if field.value == "" {
+				return 47, 47
+			}
+
+			return 0, 47
+		}
+	case 13:
+		switch field.name {
+		case "accept-ranges":
+			if field.value == "" {
+				return 18, 18
+			}
+
+			return 0, 18
+		case "authorization":
+			if field.value == "" {
+				return 23, 23
+			}
+
+			return 0, 23
+		case "cache-control":
+			if field.value == "" {
+				return 24, 24
+			}
+
+			return 0, 24
+		case "content-range":
+			if field.value == "" {
+				return 30, 30
+			}
+
+			return 0, 30
+		case "if-none-match":
+			if field.value == "" {
+				return 41, 41
+			}
+
+			return 0, 41
+		case "last-modified":
+			if field.value == "" {
+				return 44, 44
+			}
+
+			return 0, 44
+		}
+	case 14:
+		switch field.name {
+		case "accept-charset":
+			if field.value == "" {
+				return 15, 15
+			}
+
+			return 0, 15
+		case "content-length":
+			if field.value == "" {
+				return 28, 28
+			}
+
+			return 0, 28
+		}
+	case 15:
+		switch field.name {
+		case "accept-encoding":
+			if field.value == "gzip, deflate" {
+				return 16, 16
+			}
+
+			return 0, 16
+		case "accept-language":
+			if field.value == "" {
+				return 17, 17
+			}
+
+			return 0, 17
+		}
+	case 16:
+		switch field.name {
+		case "content-encoding":
+			if field.value == "" {
+				return 26, 26
+			}
+
+			return 0, 26
+		case "content-language":
+			if field.value == "" {
+				return 27, 27
+			}
+
+			return 0, 27
+		case "content-location":
+			if field.value == "" {
+				return 29, 29
+			}
+
+			return 0, 29
+		case "www-authenticate":
+			if field.value == "" {
+				return 61, 61
+			}
+
+			return 0, 61
+		}
+	case 17:
+		switch field.name {
+		case "if-modified-since":
+			if field.value == "" {
+				return 40, 40
+			}
+
+			return 0, 40
+		case "transfer-encoding":
+			if field.value == "" {
+				return 57, 57
+			}
+
+			return 0, 57
+		}
+	case 18:
+		switch field.name {
+		case "proxy-authenticate":
+			if field.value == "" {
+				return 48, 48
+			}
+
+			return 0, 48
+		}
+	case 19:
+		switch field.name {
+		case "content-disposition":
+			if field.value == "" {
+				return 25, 25
+			}
+
+			return 0, 25
+		case "if-unmodified-since":
+			if field.value == "" {
+				return 43, 43
+			}
+
+			return 0, 43
+		case "proxy-authorization":
+			if field.value == "" {
+				return 49, 49
+			}
+
+			return 0, 49
+		}
+	case 25:
+		switch field.name {
+		case "strict-transport-security":
+			if field.value == "" {
+				return 56, 56
+			}
+
+			return 0, 56
+		}
+	case 27:
+		switch field.name {
+		case "access-control-allow-origin":
+			if field.value == "" {
+				return 20, 20
+			}
+
+			return 0, 20
+		}
+	}
+
+	return 0, 0
+}

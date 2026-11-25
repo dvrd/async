@@ -175,8 +175,8 @@ begin_dns :: proc(
 	// Parse before mutating any caller storage, including a hostname borrowed
 	// from a previous result/name buffer.
 	name: DNS_Name
-	a4, ip4 := net.parse_ip4_address(host)
-	a6, ip6 := net.parse_ip6_address(host)
+	a4, ip4 := dns_literal4(host)
+	a6, ip6 := dns_literal6(host)
 	if !ip4 && !ip6 && !dns_host(host, &name) {
 		return {status = .Invalid_Config}
 	}
@@ -263,6 +263,56 @@ begin_dns :: proc(
 	return dns_open(q)
 }
 
+// Only a plain address literal skips DNS. core:net also accepts a port
+// ("127.0.0.1:9999", "[::1]:9999"), which would be dropped here, and the
+// short and non-decimal IPv4 forms ("100.100" is 100.0.0.100), which a caller's
+// host filter would not read as that address. Those are host names or invalid.
+dns_literal4 :: proc(host: string) -> (net.IP4_Address, bool) {
+	parts, digits := 1, 0
+
+	for c, i in transmute([]u8)host {
+		switch c {
+		case '.':
+			if digits == 0 {
+				return {}, false
+			}
+			parts += 1
+			digits = 0
+		case '0' ..= '9':
+			// A leading zero selects octal in the permissive parser.
+			if digits == 1 && host[i - 1] == '0' {
+				return {}, false
+			}
+			digits += 1
+		case:
+			return {}, false
+		}
+	}
+
+	if parts != 4 || digits == 0 {
+		return {}, false
+	}
+
+	return net.parse_ip4_address(host)
+}
+
+dns_literal6 :: proc(host: string) -> (net.IP6_Address, bool) {
+	colon := false
+
+	for c in transmute([]u8)host {
+		if c == '[' || c == ']' {
+			return {}, false
+		}
+		colon ||= c == ':'
+	}
+
+	if !colon {
+		return {}, false
+	}
+
+	return net.parse_ip6_address(host)
+}
+
 dns_terminal :: proc(q: ^DNS_Query, error: DNS_Error) -> DNS_Error {
 	_ = close(q._socket)
 	q._socket = {}
@@ -274,12 +324,24 @@ dns_terminal :: proc(q: ^DNS_Query, error: DNS_Error) -> DNS_Error {
 
 	return error
 }
+// Opens the current server, moving past servers that cannot be opened.
 dns_open :: proc(q: ^DNS_Query) -> DNS_Error {
+	error, skip := dns_open_server(q)
+	if skip {
+		return dns_retry(q, error)
+	}
+
+	return error
+}
+
+// A failure of this one server alone (skip) leaves the query live for the next
+// server. Every other failure is terminal.
+dns_open_server :: proc(q: ^DNS_Query) -> (error: DNS_Error, skip: bool) {
 	if reactor_now(&q._runtime.reactor) >= q._deadline.at {
-		return dns_terminal(q, {status = .Timeout})
+		return dns_terminal(q, {status = .Timeout}), false
 	}
 	if q._sent >= q._max_queries {
-		return dns_terminal(q, {status = .Limit})
+		return dns_terminal(q, {status = .Limit}), false
 	}
 	r := q._runtime
 	sync.lock(&r.reactor.mu)
@@ -288,7 +350,7 @@ dns_open :: proc(q: ^DNS_Query) -> DNS_Error {
 	sync.unlock(&r.scheduler.mu)
 	sync.unlock(&r.reactor.mu)
 	if admission.kind != .None {
-		return dns_terminal(q, {status = .Network, cause = admission})
+		return dns_terminal(q, {status = .Network, cause = admission}), false
 	}
 	ep := q._servers[q._server]
 	bind: net.Endpoint
@@ -298,9 +360,10 @@ dns_open :: proc(q: ^DNS_Query) -> DNS_Error {
 		bind = {net.IP6_Any, 0}
 	}
 
-	socket, error := bind_udp(q._runtime, q._owner, bind)
-	if error.kind != .None {
-		return dns_terminal(q, {status = .Network, cause = error})
+	socket, bind_error := bind_udp(q._runtime, q._owner, bind)
+	if bind_error.kind != .None {
+		// For example no IPv6 on this host: a server of the other family may work.
+		return {status = .Network, cause = bind_error}, dns_server_failure(bind_error)
 	}
 	q._socket = socket
 	now := reactor_now(&q._runtime.reactor)
@@ -313,23 +376,41 @@ dns_open :: proc(q: ^DNS_Query) -> DNS_Error {
 	dns_encode(q)
 	q._phase = .Sending
 
-	return {}
+	return {}, false
 }
-dns_retry :: proc(q: ^DNS_Query) -> DNS_Error {
+
+// True for an error that concerns the one server tried (unreachable, refused,
+// no route for its family), not the query, the task or the runtime.
+dns_server_failure :: proc(error: Error) -> bool {
+	return error.kind == .Network_Error || error.kind == .System_Error
+}
+
+// Moves to the next server, and to the next round after the last one. With
+// every round spent the query ends with exhausted: Timeout unless the last
+// server failed in its own way.
+dns_retry :: proc(q: ^DNS_Query, exhausted: DNS_Error = {status = .Timeout}) -> DNS_Error {
 	_ = close(q._socket)
 	q._socket = {}
-	q._server += 1
+	last := exhausted
 
-	if q._server == q._server_count {
-		q._server = 0
-		q._round += 1
+	for {
+		q._server += 1
+
+		if q._server == q._server_count {
+			q._server = 0
+			q._round += 1
+		}
+
+		if q._round >= q._rounds {
+			return dns_terminal(q, last)
+		}
+
+		error, skip := dns_open_server(q)
+		if !skip {
+			return error
+		}
+		last = error
 	}
-
-	if q._round >= q._rounds {
-		return dns_terminal(q, {status = .Timeout})
-	}
-
-	return dns_open(q)
 }
 
 // Returned results become visible only after validated whole-query success.
@@ -379,6 +460,16 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 				return .Yield, {status = .Pending}
 			}
 
+			if dns_server_failure(error) {
+				e := dns_retry(q, {status = .Network, cause = error})
+
+				if e.status != .Success {
+					return .Done, e
+				}
+
+				return .Yield, {status = .Pending}
+			}
+
 			if error.kind != .None {
 				return .Done, dns_terminal(q, {status = .Network, cause = error})
 			}
@@ -395,6 +486,16 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 
 		if error.kind == .Timeout {
 			e := dns_retry(q)
+
+			if e.status != .Success {
+				return .Done, e
+			}
+
+			return .Yield, {status = .Pending}
+		}
+
+		if dns_server_failure(error) {
+			e := dns_retry(q, {status = .Network, cause = error})
 
 			if e.status != .Success {
 				return .Done, e
@@ -734,7 +835,15 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8) -> DNS_Status {
 		return .Malformed
 	}
 	flags := dns_u16(p, 2)
-	if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x0040 != 0 || dns_u16(p, 4) != 1 {
+	if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x0040 != 0 {
+		return .Malformed
+	}
+	// Some servers and rate limiters refuse with the header alone. That says
+	// nothing about the name: try the next server, as for a full refusal.
+	if dns_u16(p, 4) == 0 && len(p) == 12 && (flags & 15 == 2 || flags & 15 == 5) {
+		return .Retry
+	}
+	if dns_u16(p, 4) != 1 {
 		return .Malformed
 	}
 	question: DNS_Name

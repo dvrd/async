@@ -28,7 +28,7 @@ adopt_socket :: proc(
 	Socket,
 	Error,
 ) {
-	if !r.scheduler.initialized {
+	if r == nil || !r.scheduler.initialized {
 		net.close(socket)
 		return {}, {kind = .Not_Initialized}
 	}
@@ -81,10 +81,11 @@ adopt_socket :: proc(
 }
 
 listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int = 128) -> (Socket, Error) {
-	if !r.scheduler.initialized {
+	if r == nil || !r.scheduler.initialized {
 		return {}, {kind = .Not_Initialized}
 	}
-	if backlog <= 0 || backlog > int(max(i32)) {
+	// core:net requires a backlog below max(i32).
+	if backlog <= 0 || backlog >= int(max(i32)) {
 		return {}, {kind = .Invalid_Config}
 	}
 	socket, err := net.listen_tcp(endpoint, backlog)
@@ -160,13 +161,15 @@ operation_socket :: proc(
 	if err.kind != .None {
 		return {}, err
 	}
-	if deadline.epoch != 0 {
-		if deadline.epoch != r.epoch {
-			return {}, {kind = .Invalid_Config}
-		}
-		if reactor_now(&r.reactor) >= deadline.at {
-			return {}, {kind = .Timeout}
-		}
+	// A deadline without an epoch is not from this runtime's clock.
+	if !deadline_valid(r, deadline) {
+		return {}, {kind = .Invalid_Config}
+	}
+	if deadline.epoch != 0 && reactor_now(&r.reactor) >= deadline.at {
+		// This reports the expiry the reactor recorded for the wait, so
+		// consume it: left set, the next operation would time out as well.
+		slot.expired -= {direction}
+		return {}, {kind = .Timeout}
 	}
 	if direction in slot.expired {
 		slot.expired -= {direction}
@@ -955,18 +958,21 @@ wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) 
 	slot, error := owned_socket_locked(socket, .Stream)
 
 	if error.kind == .None {
+		directions: Directions
+		if read {
+			directions += {.Read}
+		}
+		if write {
+			directions += {.Write}
+		}
+
 		if deadline.epoch != 0 && deadline.at <= reactor_now(&r.reactor) {
+			// As in operation_socket: this Timeout consumes the recorded expiry.
+			slot.expired -= directions
 			error = {
 				kind = .Timeout,
 			}
 		} else {
-			directions: Directions
-			if read {
-				directions += {.Read}
-			}
-			if write {
-				directions += {.Write}
-			}
 			error = stream_wait_locked(&r.reactor, slot, directions, deadline.at)
 		}
 	}

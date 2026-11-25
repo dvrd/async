@@ -141,6 +141,9 @@ Fault_Probe :: struct {
 	inner, result:           async.Resume_Result,
 	seen:                    Fault,
 	closed_stream:           bool,
+	// What on_done observed, where the task is no longer the running one.
+	done_quiescent:          bool,
+	done_fault:              Fault,
 	started, finished:       sync.Sema,
 }
 
@@ -155,7 +158,7 @@ fault_probe_reenter :: proc(p: rawptr) {
 
 fault_probe_read :: proc(op: ^net.Async_Operation) {
 	s := cast(^Fault_Probe)op.user_data
-	assert(op.result.err.kind == .None && op.result.count == len(s.rx))
+	assert(op.result.err == nil && op.result.count == len(s.rx))
 	s.reads += 1
 }
 
@@ -167,7 +170,7 @@ fault_probe_start :: proc(s: ^Fault_Probe) {
 		user_data = s,
 	}
 
-	assert(net.async_read(stream(&s.backend), &s.read_op, s.rx[:]).kind == .None)
+	assert(net.async_read(stream(&s.backend), &s.read_op, s.rx[:]) == nil)
 	loop := executor(&s.loop)
 
 	switch s.mode {
@@ -212,7 +215,7 @@ fault_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 		// The failed bridge is terminal and refuses further protocol work.
 		assert(s.result == .Done && quiescent(&s.loop))
 		assert(stream(&s.backend) == {} && executor(&s.loop) == {})
-		assert(budget_error(&s.loop).kind == .Invalid_Connection)
+		assert(budget_error(&s.loop) == net.Connection_Error.Invalid_Connection)
 		assert(set_request_budget(&s.loop, {}).kind == .Closed)
 		assert(drive(&s.loop) == .Done)
 		_, closed := async.read(s.socket, s.rx[:])
@@ -247,7 +250,14 @@ fault_fixture_start :: proc(f: ^Fault_Fixture, mode: Fault_Mode) {
 			data = &s,
 			resume = fault_probe_resume,
 			on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done},
-			on_done = proc(p: rawptr) {sync.post(&(cast(^Fault_Probe)p).finished)},
+			on_done = proc(p: rawptr) {
+				s := cast(^Fault_Probe)p
+				abort(&s.loop)
+				_ = wall_budget(&s.loop)
+				s.done_quiescent = quiescent(&s.loop)
+				s.done_fault = fault(&s.loop)
+				sync.post(&s.finished)
+			},
 		}
 
 		client, dial_error := net.dial_tcp(endpoint)
@@ -288,6 +298,12 @@ fault_fixture_finish :: proc(t: ^testing.T, f: ^Fault_Fixture, expected: Fault) 
 	testing.expect(t, sync.sema_wait_with_timeout(&healthy.finished, 5 * time.Second))
 	testing.expect_value(t, healthy.reads, 1)
 	testing.expect_value(t, healthy.seen, Fault.None)
+
+	// Asking a finished executor from on_done is not a violation: it reports
+	// the fault that ended the connection, or none.
+	testing.expect_value(t, healthy.done_fault, Fault.None)
+	testing.expect_value(t, failed.done_fault, expected)
+	testing.expect(t, failed.done_quiescent)
 	testing.expect_value(t, healthy.rx, [3]u8{'a', 'b', 'c'})
 
 	for peer in f.peers {

@@ -399,17 +399,21 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		// Bound time between polls after callbacks return; this does not
 		// preempt a callback, which is what a dedicated poller is for.
 		// CPU-only runtimes never sample this clock.
+		// Set by either poll below: this worker held the poll since it last ran
+		// a task, so workers that looked meanwhile found it taken and parked.
+		polled := false
+
 		if polls &&
 		   !s.polling &&
 		   dispatched > 0 &&
 		   (dispatched >= 32 || time.tick_since(poll_started) >= SCHEDULER_POLL_BUDGET) {
 			poll_locked(s, false)
+			polled = true
 			dispatched = 0
 			poll_started = time.tick_now()
 		}
 
 		task := take_ready_locked(s, worker)
-		polled := false
 
 		for task == nil && !s.stopping {
 			if polls && !s.polling {
@@ -432,9 +436,9 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		}
 
 		// This worker was the poller and now enters a callback. A parked worker
-		// may have been woken for this task while the poll was still held, seen
-		// nothing it could take (the task is pinned here) and parked again.
-		// Hand it the poll, or nobody waits for readiness until this returns.
+		// may have looked for work while the poll was still held, seen nothing
+		// it could take (the task is pinned here) and parked. Hand it the
+		// poll, or nobody waits for readiness until this returns.
 		if polled && s.idle > 0 {
 			sync.cond_signal(&s.ready_changed)
 		}
