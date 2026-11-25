@@ -74,6 +74,7 @@ Receive_State :: struct {
 	_terminal:                                                                         Error,
 	_goaway_pending, _terminal_event_pending:                                          bool,
 	_unproductive_left:                                                                int,
+	_completed_seen:                                                                   u64,
 	_priority_left:                                                                    int,
 }
 inbound_init :: proc(s: ^Connection_State) -> Error {
@@ -1386,6 +1387,8 @@ receive_unproductive_spend :: proc(s: ^Connection_State) -> bool {
 		return false
 	}
 
+	receive_unproductive_settle(s)
+
 	if s._inbound._unproductive_left == 0 {
 		return true
 	}
@@ -1393,6 +1396,17 @@ receive_unproductive_spend :: proc(s: ^Connection_State) -> bool {
 	s._inbound._unproductive_left -= 1
 
 	return false
+}
+// Adds the tokens earned by streams completed since the last call.
+receive_unproductive_settle :: proc(s: ^Connection_State) {
+	completed := s._streams._completed
+	if completed == s._inbound._completed_seen {
+		return
+	}
+	earned := (completed - s._inbound._completed_seen) * u64(s._config.limits.unproductive_refund)
+	s._inbound._completed_seen = completed
+	room := u64(s._config.limits.unproductive_frames - s._inbound._unproductive_left)
+	s._inbound._unproductive_left += int(min(earned, room))
 }
 receive_connection_error :: proc(code: Error_Code) -> Error {
 	return {kind = .Protocol_Violation, scope = .Connection, code = code}

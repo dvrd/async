@@ -184,10 +184,14 @@ Limits :: struct {
 	// HEADERS for a stream that is refused or already closed, DATA for a closed
 	// stream, and every stream error the peer provokes. PRIORITY_UPDATE spends
 	// its own allowance first (see FRAME_PRIORITY_UPDATE). Each spends one token; with
-	// none left the connection ends with ENHANCE_YOUR_CALM. The engine has no
-	// clock, so the driver restores tokens with connection_unproductive_refill
-	// at the rate it allows. Zero disables the budget.
+	// none left the connection ends with ENHANCE_YOUR_CALM. Completed streams
+	// restore unproductive_refund tokens each. A host whose connections stay
+	// open with few requests (keepalive PINGs) must also call
+	// connection_unproductive_refill on its own clock. Zero disables the budget.
 	unproductive_frames:                                     int,
+	// Tokens returned to unproductive_frames each time a stream completes
+	// normally (END_STREAM both ways), never above the limit. Zero returns none.
+	unproductive_refund:                                     int,
 }
 DEFAULT_LIMITS :: Limits {
 	frame_payload_bytes = 16384,
@@ -205,6 +209,8 @@ DEFAULT_LIMITS :: Limits {
 	pending_pings       = 16,
 	continuation_frames = 32,
 	work_per_feed       = 128,
+	unproductive_frames = 256,
+	unproductive_refund = 4,
 }
 
 // Explicit zero byte/stream/table/body/ping limits remain zero. Positive work,
@@ -229,6 +235,10 @@ limits_validate :: proc(limits: Limits) -> Error {
 	}
 
 	if limits.unproductive_frames < 0 || limits.unproductive_frames > MAX_LOCAL_ITEMS {
+		return {kind = .Invalid_Config}
+	}
+
+	if limits.unproductive_refund < 0 || limits.unproductive_refund > MAX_LOCAL_ITEMS {
 		return {kind = .Invalid_Config}
 	}
 

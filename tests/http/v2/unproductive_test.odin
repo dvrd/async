@@ -424,3 +424,77 @@ h2_padding_only_data_spends_the_budget :: proc(t: ^testing.T) {
 	testing.expect(t, result.error.code == .Enhance_Your_Calm && capture.terminals == 1)
 	assert(connection_destroy(&c).kind == .None)
 }
+
+// Rapid reset (CVE-2023-44487): DEFAULT_LIMITS alone ends a connection whose
+// peer opens streams and cancels them at once. The requests carry
+// content-length 0 so END_STREAM is valid and every reset is the peer's.
+@(test)
+h2_default_limits_stop_a_reset_flood :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	config := Config {
+		role                    = .Server,
+		limits                  = DEFAULT_LIMITS,
+		initial_stream_capacity = 128,
+	}
+	assert(connection_init(&c, config, {}, rt.heap_allocator()).kind == .None)
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error.kind == .None)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	id: u32 = 1
+	code := -1
+
+	for _ in 0 ..< 10 {
+		batch: Test_Receive_Wire
+
+		for _ in 0 ..< 40 {
+			test_receive_frame(&batch, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, block[:n])
+			test_receive_frame(&batch, 3, 0, id, []u8{0, 0, 0, 8})
+			id += 2
+		}
+
+		result := test_receive_drive(t, &c, &capture, batch.bytes[:batch.n])
+
+		if result.error.kind != .None {
+			testing.expectf(
+				t,
+				result.error.scope == .Connection && result.error.code == .Enhance_Your_Calm,
+				"flood ended with %v",
+				result.error,
+			)
+		}
+
+		code, _ = test_goaway_code(&capture)
+
+		if code == int(Error_Code.Enhance_Your_Calm) {
+			break
+		}
+
+		// The host reaps every stream the peer reset, so the stream table
+		// never holds the flood back and only the budget can end it.
+		for reset := id - 80; reset < id; reset += 2 {
+			handle, found := stream_map_find(&c._state._streams, reset)
+			testing.expectf(t, found && connection_reap(&c, handle).kind == .None, "stream %d was not reaped", reset)
+		}
+	}
+
+	testing.expect_value(t, code, int(Error_Code.Enhance_Your_Calm))
+	assert(connection_destroy(&c).kind == .None)
+}
+
+// Each stream that completes normally returns unproductive_refund tokens,
+// never above the limit.
+@(test)
+h2_completed_streams_refund_the_budget :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	test_unproductive_server(t, &c, &capture, 4)
+	c._state._config.limits.unproductive_refund = 2
+	c._state._inbound._unproductive_left = 0
+	c._state._streams._completed += 3
+	testing.expect(t, !receive_unproductive_spend(c._state))
+	testing.expect_value(t, c._state._inbound._unproductive_left, 3)
+	assert(connection_destroy(&c).kind == .None)
+}

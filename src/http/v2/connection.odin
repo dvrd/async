@@ -393,6 +393,7 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 	}
 
 	s := c._state
+	receive_unproductive_settle(s)
 	map_stats, _ := stream_map_stats(&s._streams)
 	pending, _ := settings_pending_stats(&s._local_settings)
 	output_bytes := 0
@@ -1304,6 +1305,8 @@ Stream_Map :: struct {
 	_active, _reserved, _occupied: int,
 	_local_active, _remote_active: int,
 	_last_local, _last_remote:     u32,
+	// Streams closed by END_STREAM in both directions, ever.
+	_completed:                    u64,
 }
 stream_owner_mutex: sync.Mutex
 stream_owner_serial: u64
@@ -1658,6 +1661,10 @@ stream_map_step :: proc(
 		if action == .Receive_Reset {
 			slot.info.close_reason = .Remote_Reset
 			slot.info.grace = false
+		}
+
+		if slot.info.close_reason == .End_Stream {
+			registry._completed += 1
 		}
 	}
 	return next.disposition, {}
