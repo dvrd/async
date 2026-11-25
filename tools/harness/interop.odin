@@ -97,6 +97,8 @@ interop_main :: proc() {
 		save(path, report)
 	}
 	switch os.args[1] {
+	case "interop-tls-signing":
+		interop_signing(work, &report)
 	case "interop-tls-offer":
 		interop_offer(work, &report)
 	case "interop-tls-tcp":
@@ -515,4 +517,61 @@ interop_offer :: proc(work: string, report: ^j.Object) {
 	for groups in ([]string{"P-521:X25519MLKEM768","P-521:X448","P-521:P-384:P-256"}) {
 		offer_server(work,report,fmt.tprintf("server retry %s",groups),OFFER_SUITES[1],groups,rsa,2)
 	}
+}
+
+interop_signing :: proc(work: string, report: ^j.Object) {
+	fixture :: ROOT + "/tests/e2e/tls/credentials/testdata"
+	go, openssl := interop_go(work), option("--openssl","openssl")
+	interop_env("GO111MODULE","off")
+	interop_env("GOTMPDIR",work)
+	sanitizer := option("--sanitize","address")
+	put(report,"sanitizer",S(sanitizer))
+	put(report,"compiler_sha256",j.String(sha(compiler())))
+	put(report,"compiler",S(interop_output({compiler(),"version"},work,"odin-version")))
+	put(report,"go",S(interop_output({go,"version"},work,"go-version")))
+	put(report,"openssl",S(interop_output({openssl,"version"},work,"openssl-version")))
+	binary, peer := join(work,"native"), join(work,"peer")
+	build_program(fixture+"/concurrent",binary,work,interop_label("build"),{fmt.tprintf("-sanitize:%s",sanitizer),"-thread-count:1","-warnings-as-errors"})
+	interop_output({go,"build","-o",peer,fixture+"/verify.go"},work,"build-go",180*time.Second)
+	results := array()
+	for profile in ([]string{"rsa2048","rsa4096","p256"}) {
+		target := join(work,profile)
+		require(os.make_directory(target)==nil,"create signing directory")
+		cert := join(fixture,fmt.tprintf("%s-valid.pem",profile))
+		key := join(fixture,fmt.tprintf("%s.pem",profile))
+		native := interop_output({binary,cert,key,target},work,profile,180*time.Second)
+		files, err := os.glob(join(target,"*.sig"),context.temp_allocator)
+		require(err == nil && len(files)==64,"expected 64 signatures")
+		hashes := make(map[string]bool)
+		defer delete(hashes)
+		for file in files { hashes[sha(file)] = true }
+		require(len(hashes)==64,"hedged signing repeated signatures")
+		cmd := make([dynamic]string)
+		defer delete(cmd)
+		append(&cmd,peer,cert)
+		append(&cmd,..files)
+		go_result := interop_output(cmd[:],work,fmt.tprintf("%s-go",profile),180*time.Second)
+		public := join(target,"public.pem")
+		pem := fmt.tprintf("%s\n",interop_output({openssl,"x509","-in",cert,"-pubkey","-noout"},work,fmt.tprintf("%s-public",profile),180*time.Second))
+		require(os.write_entire_file(public,transmute([]u8)pem)==nil,"write public key")
+		message := join(target,"message")
+		require(os.write_entire_file(message,transmute([]u8)string("credential-concurrency-fixture"))==nil,"write signing message")
+		for file,i in files {
+			resize(&cmd,0)
+			append(&cmd,openssl,"dgst","-sha256","-verify",public,"-signature",file)
+			if strings.has_prefix(profile,"rsa") { append(&cmd,"-sigopt","rsa_padding_mode:pss","-sigopt","rsa_pss_saltlen:32","-sigopt","rsa_mgf1_md:sha256") }
+			append(&cmd,message)
+			output := interop_output(cmd[:],work,fmt.tprintf("%s-verify-%d",profile,i),180*time.Second)
+			require(output=="Verified OK", output)
+		}
+		row := object()
+		put(&row,"profile",S(profile))
+		put(&row,"native",S(native))
+		put(&row,"go",S(go_result))
+		put(&row,"signatures",I(i64(len(files))))
+		put(&row,"unique_signatures",I(i64(len(hashes))))
+		put(&row,"openssl_verified",I(i64(len(files))))
+		append(&results,row)
+	}
+	put(report,"results",results)
 }
