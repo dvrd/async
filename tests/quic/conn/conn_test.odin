@@ -123,6 +123,16 @@ early_authenticated_frame_admission_and_reserved_bits :: proc(t: ^testing.T) {
 }
 
 @(test)
+encode_close_writes_the_error_code :: proc(t: ^testing.T) {
+	buf: [8]u8
+	n, ok := encode_close(buf[:], 0, 0x7)
+	testing.expect(t, ok)
+	testing.expect_value(t, n, 4)
+	want := [4]u8{0x1c, 0x07, 0x00, 0x00}
+	testing.expect_value(t, [4]u8{buf[0], buf[1], buf[2], buf[3]}, want)
+}
+
+@(test)
 early_padding_is_nonempty_and_not_ack_eliciting :: proc(t: ^testing.T) {
 	c := early_protocol_fixture()
 	defer {destroy(c); free(c)}

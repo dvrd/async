@@ -460,7 +460,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 				return amount, e, true
 			}
 			if !record_tx(c, {pn = pn, id = b.id, credit = true, credit_value = b.recv_credit}) {
-				fail(c, "retention journal full")
+				fail(c, "retention journal full", 0x1)
 				return 0, .Failed, true
 			}
 			b.credit_dirty = false
@@ -530,7 +530,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 			return amount, e, true
 		}
 		if !record_tx(c, {pn = pn, id = b.id, offset = b.send_base + u64(off), n = n, fin = fin, reset = reset}) {
-			fail(c, "retention journal full")
+			fail(c, "retention journal full", 0x1)
 			return 0, .Failed, true
 		}
 		win_set(c, &b, .Send, .Retry, b.send_base + u64(off), n, false)
@@ -632,7 +632,7 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Err
 		return n, e, true
 	}
 	if !record_tx(c, {pn = pn, max_data = c.max_data_dirty, max_streams = c.max_streams_dirty}) {
-		fail(c, "retention journal full")
+		fail(c, "retention journal full", 0x1)
 		return 0, .Failed, true
 	}
 	c.max_data_dirty = false
@@ -1440,7 +1440,7 @@ encode_done :: proc(dst: []u8, start: int) -> (int, bool) {
 	return start + 1, true
 }
 
-encode_close :: proc(dst: []u8, start: int) -> (int, bool) {
+encode_close :: proc(dst: []u8, start: int, code: u64 = 0) -> (int, bool) {
 	at := start
 	if at >= len(dst) {
 		return at, false
@@ -1448,7 +1448,7 @@ encode_close :: proc(dst: []u8, start: int) -> (int, bool) {
 	dst[at] = 0x1c
 	at += 1
 	ok: bool
-	at, ok = put_varint(dst, at, 0)
+	at, ok = put_varint(dst, at, code)
 	if !ok {
 		return at, false
 	}

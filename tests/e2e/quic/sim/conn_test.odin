@@ -1652,6 +1652,30 @@ conn_authenticated_retirement_of_never_advertised_cid_is_rejected :: proc(t: ^te
 }
 
 @(test)
+failed_connection_sends_its_error_code :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	// 0x40 starts a two-byte frame type that never arrives: FRAME_ENCODING_ERROR.
+	packet: [128]u8
+	n := migration_peer_packet(p, packet[:], []u8{0x40}, p.server.model.spaces[2].next_send + 8)
+	testing.expect_value(t, conn.ingest(p.client, i64(p.link.now), 2, packet[:n]), .Protocol)
+	testing.expect_value(t, p.client.phase, .Failed)
+	out: [1500]u8
+	m, e := conn.pump(p.client, i64(p.link.now), out[:])
+	testing.expect_value(t, e, .None)
+	testing.expect(t, m > 0)
+	if m > 0 {
+		_ = conn.ingest(p.server, i64(p.link.now), 1, out[:m])
+		testing.expect_value(t, p.server.phase, .Draining)
+	}
+	m, e = conn.pump(p.client, i64(p.link.now), out[:])
+	testing.expect_value(t, m, 0)
+	testing.expect_value(t, e, .Failed)
+	testing.expect_value(t, p.client.phase, .Failed)
+}
+
+@(test)
 conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)

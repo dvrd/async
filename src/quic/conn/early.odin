@@ -395,7 +395,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Err
 	}
 	if !duplicate {
 		if re := early_defer_control(c, parsed, destination); re != .None {
-			fail(c, "early control capacity")
+			fail(c, "early control capacity", 0x1)
 			return re
 		}
 		ecn_received(c, 2)

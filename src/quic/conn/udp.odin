@@ -99,7 +99,10 @@ flush_udp :: proc(
 		n, err := send_hold(c, socket, peer, deadline, now)
 		return n, err != .None, err
 	}
-	if len(send_buf) == 0 || c.phase == .Draining || c.phase == .Closed || c.phase == .Failed {
+	if len(send_buf) == 0 ||
+	   c.phase == .Draining ||
+	   c.phase == .Closed ||
+	   c.phase == .Failed && !c.fail_close_pending {
 		return 0, false, .None
 	}
 	target := peer

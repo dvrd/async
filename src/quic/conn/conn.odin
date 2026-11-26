@@ -187,6 +187,10 @@ Connection :: struct {
 	close_application:                           bool,
 	close_error:                                 u64,
 	close_sent:                                  bool,
+	// The transport error code a failed connection reports in its one
+	// CONNECTION_CLOSE, and whether that close still has to go out.
+	fail_code:                                   u64,
+	fail_close_pending:                          bool,
 	cancelled:                                   bool,
 	force_probe:                                 bool,
 	draining_until:                              i64,
@@ -432,7 +436,7 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Error) {
 	}
 	buf.send_limit = limit
 	if !win_reserve(c, buf, .Send, end, end + u64(len(data))) {
-		fail(c, "stream send pool")
+		fail(c, "stream send pool", 0x1)
 		return 0, .Failed
 	}
 	win_write(c, buf, .Send, end, data)
@@ -721,7 +725,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 	}
 	parsed, ok := parse_frames(plain[:pn])
 	if !ok {
-		fail(c, "frame")
+		fail(c, "frame", 0x7)
 		return .Protocol
 	}
 	if level == .One_RTT && !early_ack_valid(c, parsed) {
@@ -811,7 +815,14 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 		if err == .Discarded {
 			return .None
 		}
-		fail(c, "harness receive")
+		code: u64 = 0xa
+		#partial switch err {
+		case .Flow_Control:
+			code = 0x3
+		case .Capacity, .Allocation:
+			code = 0x1
+		}
+		fail(c, "harness receive", code)
 		return map_harness(err)
 	} else if err == .Closed {
 		enter_drain(c, now)
@@ -898,7 +909,19 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
 		return 0, .Cancelled
 	}
 	if c.phase == .Failed {
-		return 0, .Failed
+		if !c.fail_close_pending {
+			return 0, .Failed
+		}
+		// One CONNECTION_CLOSE tells the peer why; then the model closes for good.
+		c.fail_close_pending = false
+		reason := c.reason
+		n, err := send_close_with(c, now, dst, c.fail_code, false)
+		c.reason = reason
+		c.model.closed = true
+		if err != .None {
+			return 0, .Failed
+		}
+		return n, .None
 	}
 	if c.phase == .Closed || c.model.closed && c.close_sent {
 		return 0, .Closed
@@ -999,12 +1022,19 @@ usable :: proc(c: ^Connection) -> Error {
 }
 
 @(private)
-fail :: proc(c: ^Connection, reason: string) {
+fail :: proc(c: ^Connection, reason: string, code: u64 = 0xa) {
 	migration_release_secrets(c)
 	post_handshake_clear(c)
 	c.phase = .Failed
 	c.reason = reason
-	c.model.closed = true
+	c.fail_code = code
+	// With Handshake or 1-RTT keys the peer can read a CONNECTION_CLOSE, so the
+	// model stays open until pump sends it (RFC 9000 section 10.2).
+	if !c.model.closed && (c.model.handshake_armed || c.model.handshake_confirmed) {
+		c.fail_close_pending = true
+	} else {
+		c.model.closed = true
+	}
 }
 
 @(private)
@@ -1598,7 +1628,7 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 		f := parsed.resets[ri]
 		buf, closed, err := peer_record(c, f.id)
 		if err != .None {
-			fail(c, "reset stream")
+			fail(c, "reset stream", 0x5)
 			return err
 		}
 		if !closed {
@@ -1762,7 +1792,7 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
 		return 0, err
 	}
 	if !record_tx(c, {pn = pn, done = true}) {
-		fail(c, "retention journal full")
+		fail(c, "retention journal full", 0x1)
 		return 0, .Failed
 	}
 	c.done_sent = true
@@ -1818,8 +1848,15 @@ send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: harness.Space) 
 
 @(private)
 send_close :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
+	return send_close_with(c, now, dst, c.close_error, c.close_application)
+}
+
+// Sends one CONNECTION_CLOSE: a transport close (0x1c) carrying code, or an
+// application close (0x1d) when application is set.
+@(private)
+send_close_with :: proc(c: ^Connection, now: i64, dst: []u8, code: u64, application: bool) -> (int, Error) {
 	space := harness.Space.Initial
-	if c.close_application || c.model.handshake_confirmed {
+	if application || c.model.handshake_confirmed {
 		space = .Application
 	} else if c.model.handshake_armed {
 		space = .Handshake
@@ -1829,10 +1866,10 @@ send_close :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
 		connection_close = true,
 	}
 	frame: [32]u8
-	at, ok := encode_close(frame[:], 0)
-	if c.close_application {
+	at, ok := encode_close(frame[:], 0, 0 if application else code)
+	if application {
 		frame[0] = 0x1d
-		at, ok = put_varint(frame[:], 1, c.close_error)
+		at, ok = put_varint(frame[:], 1, code)
 		if ok {
 			at, ok = put_varint(frame[:], at, 0)
 		}
@@ -2243,7 +2280,7 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, 
 		}
 		c.force_probe = false
 		if !record_tx(c, {pn = pn, id = b.id, stop = true}) {
-			fail(c, "stop retention")
+			fail(c, "stop retention", 0x1)
 			return 0, .Failed, true
 		}
 		b.stop_sent = true

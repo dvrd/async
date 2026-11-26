@@ -768,6 +768,10 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Erro
 	if c.phase == .Draining {
 		return 0, m.paths[m.active].endpoint, .None
 	}
+	if c.phase == .Failed && c.fail_close_pending {
+		n, e := pump(c, now, dst)
+		return n, m.paths[m.active].endpoint, e
+	}
 	if e := usable(c); e != .None {
 		return 0, m.paths[m.active].endpoint, e
 	}
