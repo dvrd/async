@@ -1376,6 +1376,14 @@ h2_driver_finished :: proc(d: ^H2_Driver) -> bool {
 	if d.failed {
 		return true
 	}
+	// A stream the role let go of may still hold output the engine has not
+	// framed yet, such as the END_STREAM of a tunnel that ended both ways:
+	// closing now would leave the peer a stream that never ended.
+	for handle in d.reap[:d.reap_count] {
+		if pending, ok := http2.connection_stream_output_pending(&d.engine, handle); ok && pending {
+			return false
+		}
+	}
 	if d.hooks.streams(d.hooks.owner) || !d.shutdown {
 		return false
 	}
