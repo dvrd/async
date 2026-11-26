@@ -264,7 +264,7 @@ main :: proc() {
 			"Native async tools: test, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
 		)
 		fmt.println(
-			"Test: [--package async|connection|offload|signal] [--unit|--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
+			"Test: [--package async|runtime|connection|offload|signal] [--unit|--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
 		)
 		fmt.println(
 			"Common: --odin PATH --report PATH [--sanitize address|thread]. TLS: --reference-server PATH --reference-client PATH [--counts 1,16,256]. Outbound: --reference-server PATH. References are independently supplied executables implementing the established owned TLS peer CLI.",

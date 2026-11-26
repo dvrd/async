@@ -1,5 +1,5 @@
 #+feature using-stmt
-package async
+package async_runtime
 
 import "core:net"
 import "core:sync"

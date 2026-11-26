@@ -16,7 +16,7 @@ SUITE_TIMEOUT :: 300 * time.Second
 
 // Only the runtime packages own suites; the harness and load107 metrics
 // tests have their own tasks.
-SUITE_OWNERS :: [?]string{"", "connection", "offload", "signal"}
+SUITE_OWNERS :: [?]string{"", "runtime", "connection", "offload", "signal"}
 
 // Module packages keep the test layout they were written with: unit tests
 // grouped by topic in tests/<package>/, not one file for each source file.
@@ -60,11 +60,12 @@ LAYERS :: [?]Layer {
 	{"quic/ecn", 0},
 	{"quic/idle", 0},
 	{"quic/sim", 0},
-	{"connection", 0},
-	{"signal", 0},
+	{"runtime", 0},
 	{"compress/brotli", 1},
+	{"connection", 1},
 	{"http/v1", 1},
 	{"mem/budget", 1},
+	{"signal", 1},
 	{"tls/credentials/store", 1},
 	{"websocket", 1},
 	{"http/exchange", 2},
@@ -79,10 +80,6 @@ LAYERS :: [?]Layer {
 
 Layer_Exception :: struct {from, to: string}
 LAYER_EXCEPTIONS :: [?]Layer_Exception {
-	{"connection", ""},           // plan 018
-	{"signal", ""},               // plan 018
-	{"offload", ""},              // plan 018
-	{"quic/conn", ""},            // plan 018
 	{"http/v3", "http/v2/hpack"}, // plan 019
 }
 
@@ -612,7 +609,7 @@ unit_directory :: proc(owner: string) -> string {
 // e2e_directory holds the integration suite of a package: tests over its
 // public interface with real sockets, threads and processes.
 e2e_directory :: proc(owner: string) -> string {
-	return "tests/e2e/runtime" if owner == "" else strings.concatenate({"tests/e2e/", owner})
+	return strings.concatenate({"tests/e2e/", owner})
 }
 odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 	names: [dynamic]string

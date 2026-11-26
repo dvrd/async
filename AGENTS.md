@@ -1,6 +1,6 @@
 # Working on async
 
-async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. It also carries the protocol modules built on them: `tls`, `quic`, `http`, `websocket`, `compress` and the `mem` and `sync` budget packages, each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
+async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. The runtime (scheduler, reactor, sockets, resolver) lives in `shared:async/runtime` (`src/runtime`) and is re-exported by `shared:async`. It also carries the protocol modules built on them: `tls`, `quic`, `http`, `websocket`, `compress` and the `mem` and `sync` budget packages, each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
 
 ```
 worktree branch ──rebase, fast-forward──▶ develop ──pull request, merge commit──▶ main ──workflow──▶ vMAJOR.MINOR.PATCH
@@ -29,7 +29,7 @@ Keep worktrees outside the repository directory: the test harness stages a copy 
 
 In the worktree:
 
-1. Make the change. Every behavior change needs a test. In the runtime packages (`src/*.odin`, `connection`, `offload`, `signal`) each source file has exactly one unit test file (`tests/<source>_test.odin` or `tests/<package>/<source>_test.odin`). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
+1. Make the change. Every behavior change needs a test. In the runtime packages (the root `src/async.odin`, `runtime`, `connection`, `offload`, `signal`) each source file has exactly one unit test file (`tests/async_test.odin` or `tests/<package>/<source>_test.odin`). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
 2. Run `task test` and read the result. A test that fails only sometimes is a finding: reproduce it on an untouched `develop` before deciding whether your change caused it.
 3. Commit with a conventional subject, because the subjects choose the next version (see the table in step 3). Explain why in the body.
 

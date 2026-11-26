@@ -1,5 +1,5 @@
 #+build linux
-package async
+package async_runtime
 
 import "core:net"
 import linux "core:sys/linux"

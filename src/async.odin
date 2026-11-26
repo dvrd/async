@@ -1,0 +1,190 @@
+// shared:async is the library's one import. It re-exports the runtime
+// (src/runtime) and, in later work, composes the modules into facades.
+// Capsules never import this package (docs/architecture.md).
+package async
+
+// Relative, so the root builds under any collection name (vendored copies,
+// the fixture: collection).
+import rt "runtime"
+
+// runtime/reactor.odin
+Direction :: rt.Direction
+Directions :: rt.Directions
+Socket_Kind :: rt.Socket_Kind
+Waiter :: rt.Waiter
+Reactor :: rt.Reactor
+Ready_Event :: rt.Ready_Event
+reactor_init :: rt.reactor_init
+reactor_now :: rt.reactor_now
+deadline_token :: rt.deadline_token
+remove_deadline_locked :: rt.remove_deadline_locked
+set_wait_deadline_locked :: rt.set_wait_deadline_locked
+clear_wait_locked :: rt.clear_wait_locked
+remove_timer_locked :: rt.remove_timer_locked
+reactor_prepare_task :: rt.reactor_prepare_task
+close_slot_locked :: rt.close_slot_locked
+reactor_release_task_locked :: rt.reactor_release_task_locked
+reactor_release_task :: rt.reactor_release_task
+reactor_wait_locked :: rt.reactor_wait_locked
+reactor_sleep :: rt.reactor_sleep
+reactor_interrupt :: rt.reactor_interrupt
+reactor_poll :: rt.reactor_poll
+reactor_destroy :: rt.reactor_destroy
+
+// runtime/reactor_bsd.odin, reactor_linux.odin, reactor_unsupported.odin:
+// every platform defines these five.
+reactor_kernel_init :: rt.reactor_kernel_init
+reactor_kernel_attach :: rt.reactor_kernel_attach
+reactor_kernel_interrupt :: rt.reactor_kernel_interrupt
+reactor_kernel_wait :: rt.reactor_kernel_wait
+reactor_kernel_destroy :: rt.reactor_kernel_destroy
+
+// runtime/resolver.odin
+DNS_Family :: rt.DNS_Family
+DNS_Status :: rt.DNS_Status
+DNS_Error :: rt.DNS_Error
+DNS_Config :: rt.DNS_Config
+DNS_Workspace :: rt.DNS_Workspace
+DNS_Query :: rt.DNS_Query
+prepare_dns_ids :: rt.prepare_dns_ids
+DNS_Region :: rt.DNS_Region
+dns_region :: rt.dns_region
+dns_overlap :: rt.dns_overlap
+dns_workspace_valid :: rt.dns_workspace_valid
+begin_dns :: rt.begin_dns
+dns_literal4 :: rt.dns_literal4
+dns_literal6 :: rt.dns_literal6
+dns_terminal :: rt.dns_terminal
+dns_open :: rt.dns_open
+dns_open_server :: rt.dns_open_server
+dns_server_failure :: rt.dns_server_failure
+dns_retry :: rt.dns_retry
+dns_results :: rt.dns_results
+finish_dns :: rt.finish_dns
+close_dns :: rt.close_dns
+dns_close_locked :: rt.dns_close_locked
+DNS_Name :: rt.DNS_Name
+dns_u16 :: rt.dns_u16
+dns_put16 :: rt.dns_put16
+dns_lower :: rt.dns_lower
+dns_label_byte :: rt.dns_label_byte
+dns_equal :: rt.dns_equal
+dns_host :: rt.dns_host
+dns_read_name :: rt.dns_read_name
+dns_encode :: rt.dns_encode
+DNS_RR :: rt.DNS_RR
+dns_rr :: rt.dns_rr
+dns_decode :: rt.dns_decode
+DNS_Connect :: rt.DNS_Connect
+begin_dns_connect :: rt.begin_dns_connect
+finish_dns_connect :: rt.finish_dns_connect
+dns_connect_failure :: rt.dns_connect_failure
+close_dns_connect :: rt.close_dns_connect
+
+// runtime/runtime.odin
+Error_Kind :: rt.Error_Kind
+Error :: rt.Error
+Config :: rt.Config
+DEFAULT_CONFIG :: rt.DEFAULT_CONFIG
+Runtime :: rt.Runtime
+Deadline :: rt.Deadline
+init :: rt.init
+register :: rt.register
+spawn :: rt.spawn
+wake :: rt.wake
+register_group :: rt.register_group
+retire_group_unstarted :: rt.retire_group_unstarted
+cancel :: rt.cancel
+cancelled :: rt.cancelled
+unregister :: rt.unregister
+start :: rt.start
+run :: rt.run
+shutdown :: rt.shutdown
+join :: rt.join
+wait_idle :: rt.wait_idle
+task_state :: rt.task_state
+deadline_after :: rt.deadline_after
+sleep_until :: rt.sleep_until
+sleep_until_earlier :: rt.sleep_until_earlier
+destroy :: rt.destroy
+Task_State :: rt.Task_State
+Resume_Result :: rt.Resume_Result
+Task :: rt.Task
+Capacity :: rt.Capacity
+capacity :: rt.capacity
+reserve :: rt.reserve
+Reserve_Metrics :: rt.Reserve_Metrics
+reserve_measured :: rt.reserve_measured
+Runtime_Snapshot :: rt.Runtime_Snapshot
+runtime_snapshot :: rt.runtime_snapshot
+pin_current_task :: rt.pin_current_task
+is_current_task :: rt.is_current_task
+worker_thread_active :: rt.worker_thread_active
+
+// runtime/scheduler.odin
+Scheduler_Error :: rt.Scheduler_Error
+SCHEDULER_POLL_BUDGET :: rt.SCHEDULER_POLL_BUDGET
+Driver :: rt.Driver
+Scheduler :: rt.Scheduler
+_scheduler_init :: rt._scheduler_init
+_scheduler_register_locked :: rt._scheduler_register_locked
+_scheduler_unregister_locked :: rt._scheduler_unregister_locked
+_scheduler_wake :: rt._scheduler_wake
+_scheduler_start :: rt._scheduler_start
+_scheduler_set_driver :: rt._scheduler_set_driver
+_scheduler_driver_awake :: rt._scheduler_driver_awake
+_scheduler_run_current :: rt._scheduler_run_current
+_scheduler_request_stop :: rt._scheduler_request_stop
+_scheduler_join :: rt._scheduler_join
+_scheduler_destroy :: rt._scheduler_destroy
+
+// runtime/socket.odin
+Socket :: rt.Socket
+adopt :: rt.adopt
+adopt_socket :: rt.adopt_socket
+listen :: rt.listen
+lookup_socket_locked :: rt.lookup_socket_locked
+owned_socket_locked :: rt.owned_socket_locked
+deadline_valid :: rt.deadline_valid
+operation_socket :: rt.operation_socket
+wait_socket :: rt.wait_socket
+accept :: rt.accept
+read :: rt.read
+write :: rt.write
+close_stream :: rt.close_stream
+close_datagram :: rt.close_datagram
+close :: rt.close
+close_socket_kind :: rt.close_socket_kind
+bound_endpoint :: rt.bound_endpoint
+set_option :: rt.set_option
+socket_admission_locked :: rt.socket_admission_locked
+Connecting_Socket :: rt.Connecting_Socket
+begin_connect :: rt.begin_connect
+finish_connect :: rt.finish_connect
+close_connect :: rt.close_connect
+connect_bound_endpoint :: rt.connect_bound_endpoint
+connect_operation_deadline :: rt.connect_operation_deadline
+Datagram_Socket :: rt.Datagram_Socket
+MAX_DATAGRAM_PAYLOAD :: rt.MAX_DATAGRAM_PAYLOAD
+adopt_udp :: rt.adopt_udp
+bind_udp :: rt.bind_udp
+receive_udp :: rt.receive_udp
+send_udp :: rt.send_udp
+udp_bound_endpoint :: rt.udp_bound_endpoint
+udp_set_option :: rt.udp_set_option
+receive_udp_metadata :: rt.receive_udp_metadata
+send_udp_ecn :: rt.send_udp_ecn
+udp_enable_ecn :: rt.udp_enable_ecn
+udp_disable_fragmentation :: rt.udp_disable_fragmentation
+udp_fragmentation_policy :: rt.udp_fragmentation_policy
+udp_fragmentation_policy_locked :: rt.udp_fragmentation_policy_locked
+wait_stream :: rt.wait_stream
+stream_wait_locked :: rt.stream_wait_locked
+check_stream_owner :: rt.check_stream_owner
+Stream_Probe :: rt.Stream_Probe
+probe_stream :: rt.probe_stream
+connect_supported :: rt.connect_supported
+connect_native_begin :: rt.connect_native_begin
+connect_native_poll :: rt.connect_native_poll
+callback_transport_supported :: rt.callback_transport_supported
+udp_supported :: rt.udp_supported

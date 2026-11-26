@@ -1,5 +1,5 @@
 #+build darwin, freebsd, openbsd, netbsd
-package async
+package async_runtime
 
 import "core:net"
 import "core:testing"

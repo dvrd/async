@@ -1,7 +1,7 @@
 package conn
 
 import "core:net"
-import "shared:async"
+import async "shared:async/runtime"
 import ecn "shared:async/quic/ecn"
 import "shared:async/quic/harness"
 

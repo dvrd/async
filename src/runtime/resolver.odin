@@ -1,4 +1,4 @@
-package async
+package async_runtime
 
 import "core:crypto"
 import "core:mem"

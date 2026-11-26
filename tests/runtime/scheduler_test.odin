@@ -1,4 +1,4 @@
-package async
+package async_runtime
 
 import "base:intrinsics"
 import "core:sync"

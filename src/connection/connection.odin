@@ -1,6 +1,6 @@
 package connection
 
-import async ".."
+import async "shared:async/runtime"
 import "base:intrinsics"
 import "core:net"
 import "core:time"

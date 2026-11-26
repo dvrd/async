@@ -1,6 +1,6 @@
 package signal
 
-import async ".."
+import async "shared:async/runtime"
 import rt "base:runtime"
 import "core:mem"
 import "core:sync"

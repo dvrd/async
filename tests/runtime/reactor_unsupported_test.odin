@@ -3,7 +3,7 @@
 #+build !freebsd
 #+build !openbsd
 #+build !netbsd
-package async
+package async_runtime
 
 import "core:net"
 import "core:testing"

@@ -42,7 +42,16 @@ echo_check :: proc(c: ^Echo_Check) {
 	count, valid := wire_read(socket, received, until)
 	c.valid = valid && count == len(payload) && slice.equal(payload, received)
 }
+// copy_runtime copies the root package and the runtime it re-exports
+// (src/runtime), which the root imports relatively. A baseline source from
+// before the runtime moved has no runtime directory.
 copy_runtime :: proc(source, destination: string) {
+	copy_package(source, destination)
+	if nested := join(source, "runtime"); os.is_directory(nested) {
+		copy_package(nested, join(destination, "runtime"))
+	}
+}
+copy_package :: proc(source, destination: string) {
 	require(os.make_directory_all(destination) == nil, "cannot make runtime copy")
 	files, error := os.read_directory_by_path(source, -1, context.allocator)
 	require(error == nil, "cannot inspect runtime source")
