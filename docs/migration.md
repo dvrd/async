@@ -80,6 +80,37 @@ Behaviour to check before switching:
 - `stream_wait` drives the bridge again when TLS work is pending; call `stream_drive` once at the start of each resume and `stream_wait` once before returning.
 - The task given to a TLS begin call needs `on_cancel`; it must abort, drive and return `.Done` only once `stream_quiescent` is true.
 
+## HTTP/2 server (plan 021)
+
+`shared:async` now serves HTTP/2 on a `Stream` (`src/http2_server.odin`). It replaces the connection driver in Saba's `src/core/http2.odin`; what stays in Saba is policy: dispatch, the 503 under resource pressure, content coding, observation, the 413 body limit, `Host` from `:authority`, the query split and the request arenas. The connection task calls `h2_server_begin` once the Stream is open (ALPN `h2`, or cleartext with prior knowledge), returns `h2_server_resume` from every resume, `h2_server_cancel` from `on_cancel`, and calls `h2_server_destroy` then `stream_destroy` from `on_done`.
+
+| Saba `core/http2.odin` | Facade |
+| --- | --- |
+| `H2_*` constants, `h2_make_limits`, `h2_stream_allowance` (19-129) | `H2_SERVER_DEFAULT_LIMITS` (100 streams instead of 32), `H2_Server_Config{limits, scope, stream_limits, ...}`; a managed scope lowers the streams and scales the body buffers as Saba did |
+| `HTTP2_Session`, `h2_begin` (44-177) | `H2_Server`, `h2_server_begin` |
+| `h2_destroy`, `h2_session_free` (179-224) | `h2_server_destroy` |
+| `h2_shutdown` (226-235), `server_is_draining` | `h2_server_shutdown(s, deadline)`, from any thread |
+| `h2_remember`, `h2_settle` (237-290), `h2_pump_events` (310-410), `h2_refill` (412-426) | internal to the resume loop |
+| `h2_next_deadline`, `h2_write_deadline`, `h2_check_deadlines` (428-528) | `idle_timeout`, `settings_timeout`, `response_timeout`; the loop arms only the earliest deadline |
+| `h2_read`, `h2_feed`, `h2_write`, `h2_pump_engine`, `h2_finished` (530-756) | internal; the loop reads and writes the `Stream` |
+| `h2_step` (758-854) with its 1 ms sleeps (822-829, 842-847) | `h2_server_resume`: no fixed sleep; the task wakes on the Stream, a deadline or the connection's signal |
+| `H2_Request` with its pseudo `Connection_Task` (1464-1478), `h2_request_open`, `h2_request_decode` (1525-1602, 2080-2224) | `H2_Handler(server, request, user) -> Resume_Result` with `H2_Request{id, method, scheme, authority, path, protocol, headers, trailers, content_length, scope, allocator, user, closed, reset}` |
+| `h2_request_data`, `h2_request_body_reserve` (1747-1805) | `h2_request_read(s, id, buffer)`: streamed, credit returned as read, `.Peer_Closed` at the end |
+| `h2_request_trailers` (1723-1746) | `H2_Request.trailers` |
+| `h2_queue_response`, `h2_request_headers`, `h2_request_output` (1656-1722, 1807-2023) | `h2_respond(s, id, ^exchange.Exchange)`, `h2_respond_trailers` |
+| `poll_deferred` on a timer (2024-2078) | the handler runs again when its request changes; work done elsewhere wakes the connection task (`h2_request_defer`, with plan 025's `Deferred`) |
+| `h2_skip_response_header` (292-299) | `http.response_header_forbidden_h2_h3`; the driver also drops `content-length` and writes it from the head |
+| `H2_Upgrade`, `h2_upgrade_*` (856-1463) | `h2_tunnel_accept` and `H2_Tunnel`: `h2_tunnel_read/write/finish/reset/readable/writable`, `h2_tunnel_attach` for a session stepped by the connection |
+
+Behaviour to check before switching:
+
+- The handler is called for a new request and again on every change of it (body bytes, its end, trailers, exchange room, tunnel readiness, close). It returns `.Done` only once `request.closed`; an earlier `.Done` resets the stream with `CANCEL`.
+- The exchange given to `h2_respond` stays the handler's: keep it until `request.closed`, then destroy it. Initialise it with `.HEAD` for `HEAD` and `.GET` otherwise, as Saba does.
+- A response that ends before the request body did is followed by `RST_STREAM(NO_ERROR)` once it drained, as Saba's `awaiting_reset` did.
+- `response_timeout` resets a request whose response has not moved for that long, and bounds the GOAWAY flush and a stalled write; `body_timeout` resets a request whose body has not moved. Accepted tunnels have neither.
+- `h2_tunnel_writable` means "the engine takes a frame of this size now", not the peer's flow-control window.
+- Every `h2_` call, handler and tunnel step runs on the connection task; another thread reaches it only through `h2_server_shutdown` (and, with plan 025, a `Deferred`).
+
 ## Budgets, owned and hpack (plan 019)
 
 Resource scopes and the allocator that charges them are now one package, and two packages left the directories they had no tie to. Behaviour is unchanged.
