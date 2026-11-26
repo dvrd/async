@@ -13,9 +13,12 @@ import "core:strings"
 //   struct field, a union variant, a constant's value) may use a capsule's
 //   type pkg.Name only when the root aliases it (X :: pkg.Name), so a consumer
 //   can name everything a root signature hands it. Fields whose name starts
-//   with _ are skipped: they are internal by convention. Types are not
-//   followed through: an alias's own fields are reached by implicit
-//   selectors, so they need no root name.
+//   with _ are skipped: they are internal by convention. An alias's struct
+//   fields are not followed: they are reached by implicit selectors, so they
+//   need no root name. The variants of an aliased union are followed, nested
+//   unions included: a type switch must name each variant, so for
+//   X :: pkg.Name with a union Name, every variant of Name that a capsule
+//   declares needs a root alias too.
 // - api_snapshot_valid: the public names, each with its kind and the first
 //   line of its declaration, match the committed api/async.txt, so a change to
 //   the public API is a visible diff. task api:update rewrites the file.
@@ -511,7 +514,222 @@ root_names_valid :: proc(root: string) -> bool {
 		)
 	}
 
-	return len(keys) == 0
+	variants_ok := root_union_variants_named(root, &api)
+
+	return len(keys) == 0 && variants_ok
+}
+
+// api_capsule_source returns the comment- and string-free source of every
+// non-test file of a capsule, and the capsule paths its imports select.
+api_capsule_source :: proc(root, capsule: string) -> (sources: [dynamic]string, imports: map[string]string) {
+	directory := join(join(root, "src"), capsule)
+	files, error := os.read_directory_by_path(directory, -1, context.allocator)
+
+	if error != nil {
+		return
+	}
+
+	for file in files {
+		if file.type == .Directory || !strings.has_suffix(file.name, ".odin") || strings.has_suffix(file.name, "_test.odin") {
+			continue
+		}
+
+		data, read_error := os.read_entire_file(file.fullpath, context.allocator)
+
+		if read_error != nil {
+			continue
+		}
+
+		code := api_clean(string(data), false)
+		append(&sources, strings.concatenate({"\n", code}))
+		remaining := code
+
+		for line in strings.split_lines_iterator(&remaining) {
+			path, found := import_path(line)
+
+			if !found {
+				continue
+			}
+
+			rest := strings.trim_space(strings.trim_prefix(strings.trim_left(line, " \t"), "import"))
+			local := path[strings.last_index_byte(path, '/') + 1:]
+
+			if !strings.has_prefix(rest, "\"") {
+				local = rest[:strings.index_any(rest, " \t")]
+			}
+
+			prefix :: "shared:" + LIBRARY + "/"
+
+			if strings.has_prefix(path, prefix) {
+				imports[local] = path[len(prefix):]
+			} else if !strings.contains_rune(path, ':') {
+				imports[local] = join(capsule, path)
+			}
+		}
+	}
+
+	return
+}
+
+// api_declared reports whether a capsule's sources declare name at column 0.
+api_declared :: proc(sources: []string, name: string) -> bool {
+	needle := strings.concatenate({"\n", name, " ::"})
+
+	for code in sources {
+		if strings.contains(code, needle) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// api_union_body returns the text between the braces of the union name.
+api_union_body :: proc(sources: []string, name: string) -> (body: string, ok: bool) {
+	needle := strings.concatenate({"\n", name, " :: union"})
+
+	for code in sources {
+		at := strings.index(code, needle)
+
+		if at < 0 {
+			continue
+		}
+
+		open := strings.index_byte(code[at:], '{')
+
+		if open < 0 {
+			continue
+		}
+
+		depth := 0
+
+		for i := at + open; i < len(code); i += 1 {
+			if code[i] == '{' {
+				depth += 1
+			} else if code[i] == '}' {
+				depth -= 1
+
+				if depth == 0 {
+					return code[at + open + 1:i], true
+				}
+			}
+		}
+	}
+
+	return
+}
+
+// api_short drops the directories of a capsule path: tls/api.Error -> api.Error.
+api_short :: proc(key: string) -> string {
+	return key[strings.last_index_byte(key, '/') + 1:]
+}
+
+// root_union_variants_named fails for each variant of a union that the root
+// aliases and that has no root alias itself, following nested unions.
+root_union_variants_named :: proc(root: string, api: ^Root_API) -> bool {
+	missing: [dynamic]string
+	keys: [dynamic]string
+
+	for key in api.aliases {
+		append(&keys, key)
+	}
+
+	slice.sort(keys[:])
+
+	for key in keys {
+		seen: map[string]bool
+		pending: [dynamic]string
+		append(&pending, key)
+
+		for len(pending) > 0 {
+			current := pop_front(&pending)
+
+			if current in seen {
+				continue
+			}
+
+			seen[current] = true
+			dot := strings.last_index_byte(current, '.')
+			capsule, name := current[:dot], current[dot + 1:]
+			sources, imports := api_capsule_source(root, capsule)
+			body, is_union := api_union_body(sources[:], name)
+
+			if !is_union {
+				continue
+			}
+
+			depth := 0
+			start := 0
+
+			for i := 0; i <= len(body); i += 1 {
+				if i < len(body) {
+					switch body[i] {
+					case '(', '[', '{':
+						depth += 1
+						continue
+					case ')', ']', '}':
+						depth -= 1
+						continue
+					case ',', '\n':
+						if depth > 0 {
+							continue
+						}
+					case:
+						continue
+					}
+				}
+
+				item := strings.trim_space(body[start:i])
+				start = i + 1
+
+				for strings.has_prefix(item, "^") {
+					item = strings.trim_space(item[1:])
+				}
+
+				if strings.has_prefix(item, "#") {
+					if space := strings.index_byte(item, ' '); space >= 0 {
+						item = strings.trim_space(item[space:])
+					}
+				}
+
+				variant := ""
+
+				if pkg, variant_name, qualified := api_qualified(item); qualified {
+					if path, capsule_import := imports[pkg]; capsule_import {
+						variant = fmt.aprintf("%s.%s", path, variant_name)
+					}
+				} else if api_identifier(item) && api_declared(sources[:], item) {
+					variant = fmt.aprintf("%s.%s", capsule, item)
+				}
+
+				if variant == "" {
+					continue
+				}
+
+				if variant not_in api.aliases {
+					line := fmt.aprintf(
+						"Root API aliases %s, whose variant %s has no root name; alias it in src/async.odin",
+						api_short(key),
+						api_short(variant),
+					)
+
+					if !slice.contains(missing[:], line) {
+						append(&missing, line)
+					}
+				}
+
+				append(&pending, variant)
+			}
+		}
+	}
+
+	slice.sort(missing[:])
+
+	for line in missing {
+		fmt.eprintln(line)
+	}
+
+	return len(missing) == 0
 }
 
 
