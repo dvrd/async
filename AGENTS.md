@@ -71,11 +71,13 @@ A release is one pull request from `develop` into `main`, merged with a merge co
 
 The commits since the last tag choose the version. The largest change wins:
 
-| Commit subject | Bump | From `v0.2.0` |
-| --- | --- | --- |
-| `feat!: …`, `fix(scope)!: …`, or a `BREAKING CHANGE:` footer | major | `v1.0.0` |
-| `feat: …` or `feat(scope): …` | minor | `v0.3.0` |
-| Anything else (`fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`) | patch | `v0.2.1` |
+| Commit subject | Bump | From `v0.3.1` | From `v1.2.0` |
+| --- | --- | --- | --- |
+| `feat!: …`, `fix(scope)!: …`, or a `BREAKING CHANGE:` footer | minor before v1.0.0, major after | `v0.4.0` | `v2.0.0` |
+| `feat: …` or `feat(scope): …` | minor | `v0.4.0` | `v1.3.0` |
+| Anything else (`fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`) | patch | `v0.3.2` | `v1.2.1` |
+
+While the major number is 0 a breaking change bumps the minor number, so no release is v1.0.0 by accident. v1.0.0 is cut by changing this rule (`.github/workflows/release.yml` and `tools/release`) when the owner declares the API stable.
 
 Steps:
 

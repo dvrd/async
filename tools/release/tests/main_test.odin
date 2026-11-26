@@ -20,10 +20,22 @@ version_next_resets_lower_numbers :: proc(t: ^testing.T) {
 	version := release.Version{0, 2, 4}
 	testing.expect_value(t, release.version_next(version, .Patch), release.Version{0, 2, 5})
 	testing.expect_value(t, release.version_next(version, .Minor), release.Version{0, 3, 0})
-	testing.expect_value(t, release.version_next(version, .Major), release.Version{1, 0, 0})
 	tag := release.version_tag(release.version_next(version, .Minor))
 	defer delete(tag)
 	testing.expect_value(t, tag, "v0.3.0")
+}
+
+@(test)
+version_next_keeps_the_major_at_zero_until_it_is_changed_on_purpose :: proc(t: ^testing.T) {
+	before := release.Version{0, 3, 1}
+	testing.expect_value(t, release.version_next(before, .Major), release.Version{0, 4, 0})
+	testing.expect_value(t, release.version_next(before, .Minor), release.Version{0, 4, 0})
+	testing.expect_value(t, release.version_next(before, .Patch), release.Version{0, 3, 2})
+
+	after := release.Version{1, 2, 3}
+	testing.expect_value(t, release.version_next(after, .Major), release.Version{2, 0, 0})
+	testing.expect_value(t, release.version_next(after, .Minor), release.Version{1, 3, 0})
+	testing.expect_value(t, release.version_next(after, .Patch), release.Version{1, 2, 4})
 }
 
 @(test)

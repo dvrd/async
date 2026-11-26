@@ -6,11 +6,13 @@ To release, open one pull request from this repository's `develop` into `main` a
 
 The commits of the pull request determine the bump. The largest change wins:
 
-| Commit subject | Example starting at `v0.2.0` |
-| --- | --- |
-| `feat: add connect deadlines` or `feat(connection): add deadlines` | `v0.3.0` |
-| `feat!: change the connect API`, `fix(connection)!: change close results` or a `BREAKING CHANGE:` footer | `v1.0.0` |
-| Any other subject, including `fix:`, `docs:` and `test:` | `v0.2.1` |
+| Commit subject | From `v0.3.1` | From `v1.2.0` |
+| --- | --- | --- |
+| `feat: add connect deadlines` or `feat(connection): add deadlines` | `v0.4.0` | `v1.3.0` |
+| `feat!: change the connect API`, `fix(connection)!: change close results` or a `BREAKING CHANGE:` footer | `v0.4.0` | `v2.0.0` |
+| Any other subject, including `fix:`, `docs:` and `test:` | `v0.3.2` | `v1.2.1` |
+
+While the major number is 0, a breaking change bumps the minor number. v1.0.0 is cut by changing this rule (`.github/workflows/release.yml` and `tools/release`) when the owner declares the API stable.
 
 Run `task version` on `develop` to see the version that a release would publish.
 
