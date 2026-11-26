@@ -510,6 +510,216 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 	return {}
 }
 
+// Accepts an extended CONNECT request (RFC 8441) as a tunnel: sends a 2xx
+// head with headers (filtered like a response head) and fills out. The
+// request's body, from then on, is the tunnel's input. A request that is not
+// an extended CONNECT is .Invalid_Config, as is a status outside 200-299 (answer
+// those with h2_respond). .Pending: the engine cannot take the head right
+// now; the handler runs again shortly.
+h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error {
+	st, error := h2_server_stream(s, id)
+	if error.kind != .None {
+		return error
+	}
+	if out == nil || st.request.protocol == "" || status < 200 || status > 299 {
+		return {kind = .Invalid_Config}
+	}
+	if st.request.closed {
+		return {kind = .Closed}
+	}
+	if st.exchange != nil || st.tunnel != nil || st.final_sent {
+		return {kind = .Already_Initialized}
+	}
+	d := &s._driver
+	fields, ok := h2_response_fields(d.fields, d.names, status, headers, -1, false)
+	if !ok {
+		return {kind = .Invalid_Config}
+	}
+	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
+	if sent.kind == .Limit_Exceeded {
+		st.dirty = true
+		return {kind = .Pending}
+	}
+	if sent.kind != .None {
+		return h2_engine_error(sent)
+	}
+	state, created := h2_tunnel_create(d, st.handle, st)
+	if !created {
+		_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+		h2_server_close(s, st, true)
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+	// The request body so far is the tunnel's first input.
+	state.input = st.input
+	st.input = {}
+	st.tunnel = state
+	st.deadline = {}
+	out^ = state.view
+
+	return {}
+}
+
+// Reads tunnel bytes into buffer, handing the peer credit for them.
+// .Pending: nothing buffered yet. .Peer_Closed: the peer finished (END_STREAM).
+// .Cancelled: the peer reset the stream. .Closed: the tunnel closed here.
+h2_tunnel_read :: proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error) {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None {
+		return 0, error
+	}
+	if state.remote_reset {
+		return 0, {kind = .Cancelled}
+	}
+	if state.head_pending {
+		return 0, {kind = .Pending}
+	}
+	n := h2_input_read(state.driver, &state.input, buffer)
+	if n > 0 {
+		return n, {}
+	}
+	if state.reset_sent || (state.closed && state.input.count == 0 && !state.input.end) {
+		return 0, {kind = .Closed}
+	}
+	if len(buffer) == 0 && state.input.count > 0 {
+		return 0, {}
+	}
+	if state.input.end && state.input.count == 0 {
+		return 0, {kind = .Peer_Closed}
+	}
+
+	return 0, {kind = .Pending}
+}
+
+// Sends a prefix of data, at most the frame payload size (16 KiB by default),
+// and returns its length. .Pending: the stream's previous frame has not left
+// yet; the tunnel's readiness changes when it has. .Closed after
+// h2_tunnel_finish or a reset; .Cancelled after a peer reset.
+h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None {
+		return 0, error
+	}
+	if state.remote_reset {
+		return 0, {kind = .Cancelled}
+	}
+	if state.closed || state.fin_sent || state.reset_sent {
+		return 0, {kind = .Closed}
+	}
+	if state.head_pending {
+		return 0, {kind = .Pending}
+	}
+	if len(data) == 0 {
+		return 0, {}
+	}
+	d := state.driver
+	if h2_tunnel_room(state) == 0 {
+		return 0, {kind = .Pending}
+	}
+	amount := min(len(data), d.limits.frame_payload_bytes)
+	chunk, copied := owned.copy_bounded(data[:amount], amount, d.allocator)
+	if copied.kind != .None {
+		return 0, {kind = .Allocation_Failed, allocation_cause = copied.allocation}
+	}
+	sent := http2.connection_send_data(&d.engine, state.handle, &chunk, false)
+	if sent.kind != .None {
+		owned.destroy(&chunk)
+		if sent.kind == .Limit_Exceeded {
+			state.dirty = true
+			return 0, {kind = .Pending}
+		}
+		return 0, h2_engine_error(sent)
+	}
+
+	return amount, {}
+}
+
+// Ends the tunnel's output with END_STREAM. Reading goes on until the peer
+// finishes too; the tunnel closes once both sides finished and the output
+// drained. .Pending: retry (the step or handler runs again).
+h2_tunnel_finish :: proc(t: ^H2_Tunnel) -> Error {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None {
+		return error
+	}
+	if state.fin_sent {
+		return {}
+	}
+	if state.remote_reset {
+		return {kind = .Cancelled}
+	}
+	if state.closed || state.reset_sent {
+		return {kind = .Closed}
+	}
+	if state.head_pending {
+		return {kind = .Pending}
+	}
+	d := state.driver
+	empty: owned.Chunk
+	empty, _ = owned.copy_bounded(nil, 0, d.allocator)
+	sent := http2.connection_send_data(&d.engine, state.handle, &empty, true)
+	if sent.kind != .None {
+		owned.destroy(&empty)
+		if sent.kind == .Limit_Exceeded {
+			state.dirty = true
+			return {kind = .Pending}
+		}
+		return h2_engine_error(sent)
+	}
+	state.fin_sent = true
+
+	return {}
+}
+
+// Resets the tunnel's stream with code (an HTTP/2 error code) and closes the
+// tunnel. Unread input is dropped.
+h2_tunnel_reset :: proc(t: ^H2_Tunnel, code: u32) {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None || state.closed {
+		return
+	}
+	d := state.driver
+	_ = http2.connection_reset(&d.engine, state.handle, http2.Error_Code(code))
+	state.reset_sent, state.closed = true, true
+	h2_input_discard(d, &state.input)
+	h2_driver_remember(d, state.handle)
+}
+
+// The input buffered and not yet read, and whether the peer finished after it.
+h2_tunnel_readable :: proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool) {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None {
+		return 0, false
+	}
+
+	return state.input.bytes, state.input.end
+}
+
+// The bytes a write would hand the engine now: the frame payload size when
+// the stream has no frame waiting to leave, 0 otherwise or once the output
+// ended. It is "the engine takes a frame of this size now", not the peer's
+// flow-control window: a frame the window holds back stays waiting and the
+// next write is .Pending until it left.
+h2_tunnel_writable :: proc(t: ^H2_Tunnel) -> int {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None {
+		return 0
+	}
+
+	return h2_tunnel_room(state)
+}
+
+// Attaches step: the connection's resume loop calls it on the connection task
+// after dispatching events and before flushing, whenever the tunnel's
+// readiness changes, and once more when the tunnel closes. Nil detaches.
+h2_tunnel_attach :: proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr) {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None {
+		return
+	}
+	state.step, state.step_user = step, user
+	state.dirty = true
+}
+
 // ---------------------------------------------------------------------------
 // The connection core both HTTP/2 facades share (the server here, the client
 // in plan 022): the engine, the Stream, the ingress buffer, the event pump,

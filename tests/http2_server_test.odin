@@ -179,12 +179,24 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	testing.expect_value(t, read.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, h2_respond(&s, {}, nil).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, h2_respond_trailers(&s, {}, nil).kind, Error_Kind.Invalid_Config)
+	tunnel: H2_Tunnel
+	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
 	h2_server_shutdown(&s, {})
 	h2_server_destroy(&s)
 
+	_, tunnel_read := h2_tunnel_read(&tunnel, buffer[:])
+	testing.expect_value(t, tunnel_read.kind, Error_Kind.Invalid_Config)
+	_, tunnel_write := h2_tunnel_write(&tunnel, buffer[:])
+	testing.expect_value(t, tunnel_write.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_tunnel_finish(&tunnel).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_tunnel_writable(&tunnel), 0)
+	bytes, fin := h2_tunnel_readable(&tunnel)
+	testing.expect(t, bytes == 0 && !fin)
+	h2_tunnel_reset(&tunnel, 8)
+	h2_tunnel_attach(&tunnel, nil, nil)
 }
 
 @(test)

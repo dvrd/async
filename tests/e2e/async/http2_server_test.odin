@@ -360,8 +360,8 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		return .Done
 	}
 
-	#partial switch q.route {
-	case .Unknown, .Direct, .Step:
+	switch q.route {
+	case .Unknown:
 		if !q.responded && !h2e_respond(server, request, q, 404, 0) {
 			return .Done
 		}
@@ -394,7 +394,85 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			return .Done
 		}
 		_ = h2e_submit(q, http.DEFAULT_MAX_BODY_SIZE, nil)
+	case .Direct:
+		if !q.accepted {
+			error := async.h2_tunnel_accept(server, request.id, 200, []http.Header{{"Sec-WebSocket-Protocol", "echo"}}, &q.tunnel)
+			if error.kind == .Pending {
+				return .Yield
+			}
+			if error.kind != .None {
+				return .Done
+			}
+			q.accepted = true
+		}
+		h2e_tunnel_echo(q, &app.direct)
+	case .Step:
+		if !q.accepted {
+			error := async.h2_tunnel_accept(server, request.id, 200, nil, &q.tunnel)
+			if error.kind == .Pending {
+				return .Yield
+			}
+			if error.kind != .None {
+				return .Done
+			}
+			q.accepted = true
+			async.h2_tunnel_attach(&q.tunnel, h2e_step, q)
+		}
 	}
+
+	return .Waiting
+}
+
+// Echoes tunnel input back prefixed with "echo:", finishing after the peer
+// did. Records what readable and writable reported.
+h2e_tunnel_echo :: proc(q: ^H2E_Req, seen: ^H2E_Tunnel_Seen) {
+	seen.calls += 1
+	if !async.is_current_task(q.task) {
+		seen.off_task += 1
+	}
+	for {
+		if q.out_at < q.out_len {
+			n, error := async.h2_tunnel_write(&q.tunnel, q.out[q.out_at:q.out_len])
+			q.out_at += n
+			if error.kind != .None {
+				return
+			}
+			if q.out_at < q.out_len {
+				return
+			}
+			seen.echoed += q.out_len - 5
+			q.out_at, q.out_len = 0, 0
+			if seen.writable_after_write < 0 {
+				seen.writable_after_write = async.h2_tunnel_writable(&q.tunnel)
+			}
+			continue
+		}
+		bytes, _ := async.h2_tunnel_readable(&q.tunnel)
+		if bytes > 0 && seen.readable_first < 0 {
+			seen.readable_first = bytes
+			seen.writable_first = async.h2_tunnel_writable(&q.tunnel)
+		}
+		buffer: [64]u8
+		n, error := async.h2_tunnel_read(&q.tunnel, buffer[:])
+		if n > 0 {
+			copy(q.out[:], "echo:")
+			q.out_len = 5 + copy(q.out[5:], buffer[:n])
+			continue
+		}
+		if error.kind == .Peer_Closed && !q.finished {
+			if async.h2_tunnel_finish(&q.tunnel).kind == .None {
+				q.finished = true
+				seen.finished = true
+			}
+		}
+		return
+	}
+}
+
+// The attached step: the same echo, run by the connection's resume loop.
+h2e_step :: proc(t: ^async.H2_Tunnel, user: rawptr) -> async.Resume_Result {
+	q := cast(^H2E_Req)user
+	h2e_tunnel_echo(q, &q.app.step)
 
 	return .Waiting
 }
@@ -835,4 +913,63 @@ h2_server_idle_connection_sleeps :: proc(t: ^testing.T) {
 	net.close(socket)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
+}
+
+// RFC 8441 tunnels: an extended CONNECT echoed once by the handler through
+// h2_tunnel_read/write and once by an attached step that runs only on the
+// connection task.
+@(test)
+h2_server_tunnels_both_ways :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {enable_connect_protocol = true})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		send, _, _ := http2.connection_connect_protocol(&cl.c)
+		if send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	allowed, _, _ := http2.connection_connect_protocol(&cl.c)
+	testing.expect(t, allowed, "the server enabled extended CONNECT")
+
+	for path in ([]string{"/direct", "/step"}) {
+		st := h2e_client_open(&cl, "CONNECT", path, false, "websocket")
+		if !testing.expectf(t, st != nil, "%s opened", path) {
+			continue
+		}
+		testing.expectf(t, h2e_client_until(&cl, st, h2e_headed), "%s answered", path)
+		testing.expect_value(t, st.status, 200)
+
+		testing.expect(t, h2e_client_send(&cl, st, "hello", false), "sent hello")
+		echoed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return len(st.data) >= len("echo:hello") || h2e_ended(cl, st)
+		}
+		testing.expectf(t, h2e_client_until(&cl, st, echoed), "%s echoed", path)
+		testing.expect_value(t, string(st.data[:]), "echo:hello")
+
+		testing.expect(t, h2e_client_send(&cl, st, "", true), "sent END_STREAM")
+		testing.expectf(t, h2e_client_until(&cl, st, h2e_ended), "%s ended", path)
+		testing.expect(t, st.ended && !st.reset, "ended cleanly")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	for seen, i in ([]H2E_Tunnel_Seen{app.direct, app.step}) {
+		name := "direct" if i == 0 else "step"
+		testing.expectf(t, seen.calls > 0, "%s: ran", name)
+		testing.expectf(t, seen.off_task == 0, "%s: always on the connection task (%d off)", name, seen.off_task)
+		testing.expectf(t, seen.readable_first == 5, "%s: readable reported %d bytes", name, seen.readable_first)
+		testing.expectf(t, seen.writable_first == 16384, "%s: writable reported %d", name, seen.writable_first)
+		testing.expectf(t, seen.writable_after_write == 0, "%s: writable after a write %d", name, seen.writable_after_write)
+		testing.expectf(t, seen.echoed == 5, "%s: echoed %d bytes", name, seen.echoed)
+		testing.expectf(t, seen.finished, "%s: finished", name)
+	}
 }
