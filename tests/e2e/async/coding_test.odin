@@ -60,7 +60,7 @@ coding_decode :: proc(
 	max_decoded: u64 = 0,
 ) -> (
 	[dynamic]u8,
-	async.Decode_Error,
+	async.Coding_Decode_Error,
 ) {
 	output := make([dynamic]u8, runtime.heap_allocator())
 	d: async.Body_Decoder
@@ -98,7 +98,7 @@ body_round_trips_through_encoder_and_decoder :: proc(t: ^testing.T) {
 		testing.expectf(t, len(encoded) > 0 && len(encoded) < len(input), "%v: %d encoded bytes", coding, len(encoded))
 		decoded, error := coding_decode(t, coding, encoded[:])
 		defer delete(decoded)
-		testing.expect_value(t, error, async.Decode_Error.None)
+		testing.expect_value(t, error, async.Coding_Decode_Error.None)
 		testing.expectf(t, string(decoded[:]) == string(input), "%v round trip differs", coding)
 	}
 }
@@ -115,7 +115,7 @@ encode_smaller_decodes_through_body_decoder :: proc(t: ^testing.T) {
 			testing.expect(t, encoded != nil)
 			decoded, error := coding_decode(t, coding, encoded)
 			defer delete(decoded)
-			testing.expect_value(t, error, async.Decode_Error.None)
+			testing.expect_value(t, error, async.Coding_Decode_Error.None)
 			testing.expectf(t, string(decoded[:]) == string(input), "%v best=%v differs", coding, best)
 		}
 	}
@@ -134,7 +134,7 @@ body_decoder_stops_at_its_size_limit :: proc(t: ^testing.T) {
 		testing.expectf(t, len(encoded) < 4096, "%v: %d encoded bytes", coding, len(encoded))
 		decoded, error := coding_decode(t, coding, encoded[:], LIMIT)
 		defer delete(decoded)
-		testing.expect_value(t, error, async.Decode_Error.Decoded_Limit)
+		testing.expect_value(t, error, async.Coding_Decode_Error.Decoded_Limit)
 		testing.expectf(t, len(decoded) <= LIMIT, "%v produced %d bytes", coding, len(decoded))
 	}
 }

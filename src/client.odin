@@ -119,7 +119,7 @@ Client_Response :: struct {
 Client_Failure :: struct {
 	protocol: Protocol,
 	http:     Http_Error,
-	decode:   Decode_Error,
+	decode:   Coding_Decode_Error,
 	h2:       H2_Failure,
 	h3:       H3_Failure,
 	tls:      TLS_Error,

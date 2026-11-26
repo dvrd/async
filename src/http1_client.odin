@@ -121,7 +121,7 @@ H1_Exchange :: struct {
 	_decoded_done:      bool,
 	_error:             Error,
 	_failure:           http.Error,
-	_decode_failure:    Decode_Error,
+	_decode_failure:    Coding_Decode_Error,
 }
 
 // Bytes of coded body read from the wire per decoder step.
@@ -346,7 +346,7 @@ h1_response_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 // h1_exchange_wait. .Peer_Closed: the body ended. A framing, limit or decoding
 // failure is {.Network_Error, Protocol_Failed}; h1_exchange_failure says
 // which (a decoding failure is Content_Decoding_Failed with the decoder's
-// Decode_Error).
+// Coding_Decode_Error).
 h1_response_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) || !x._have_head {
 		return 0, {kind = .Invalid_Config}
@@ -436,7 +436,7 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 H1_DECODE_STALLS :: 64
 
 @(private)
-h1_exchange_decode_fail :: proc(x: ^H1_Exchange, failure: Decode_Error) -> Error {
+h1_exchange_decode_fail :: proc(x: ^H1_Exchange, failure: Coding_Decode_Error) -> Error {
 	if x._decode_failure == .None {
 		x._decode_failure = failure
 	}
@@ -575,7 +575,7 @@ h1_exchange_reusable :: proc(x: ^H1_Exchange) -> bool {
 
 // Why the exchange failed: the encoder's, framing or limit error, and the
 // body decoder's error when decoding failed.
-h1_exchange_failure :: proc(x: ^H1_Exchange) -> (http.Error, Decode_Error) {
+h1_exchange_failure :: proc(x: ^H1_Exchange) -> (http.Error, Coding_Decode_Error) {
 	if x == nil {
 		return {}, .None
 	}

@@ -13,7 +13,9 @@ import http2_api "http/v2"
 import http3_api "http/v3"
 import offload_api "offload"
 import owned_api "owned"
+import quic_api "quic"
 import signal_api "signal"
+import step_api "compress/step"
 import websocket_api "websocket"
 
 // A name missing from src/async.odin fails to compile here; a name that
@@ -235,6 +237,43 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	general: tls_api.General_Error = TLS_General_Error.Cancelled
 	testing.expect(t, general == .Cancelled)
 	testing.expect(t, tls_api.General_Error.Invalid_Config == TLS_General_Error.Invalid_Config)
+}
+
+// The re-exports that moved into src/async.odin keep their targets; the two
+// renamed groups take their capsule's prefix.
+@(test)
+root_aliases_the_coding_http2_http3_and_quic_names :: proc(t: ^testing.T) {
+	result: step_api.Decode_Result = Coding_Decode_Result{status = Coding_Decode_Status.Done, err = Coding_Decode_Error.None}
+	testing.expect(t, result.status == step_api.Decode_Status.Done && result.err == .None)
+	coding: http_api.Content_Coding = Coding.Gzip
+	testing.expect_value(t, coding_token(coding), "gzip")
+
+	out: [2]Http_Alt_Svc
+	view: []http_api.Alt_Svc = out[:]
+	count, clear, error := http_alt_svc_parse(`h3=":8443"; ma=60`, view)
+	testing.expect(t, count == 1 && !clear && error.kind == .None && out[0].port == 8443 && out[0].max_age == 60)
+	_ = http_api.alt_svc_parse == http_alt_svc_parse
+
+	limits: http2_api.Limits = H2_Limits{}
+	_ = limits
+	idle: http3_api.Idle_Config = H3_Idle_Config{timeout = time.Second}
+	qpack: http3_api.Qpack_Config = H3_Qpack_Config{table_capacity = 4096}
+	phases: http3_api.Request_Phase_Policy = H3_Request_Phases{enabled = false}
+	testing.expect(t, idle.timeout == time.Second && qpack.table_capacity == 4096 && !phases.enabled)
+
+	tokens: ^quic_api.Retry_Tokens = (^QUIC_Retry_Tokens)(nil)
+	secrets: ^quic_api.Reset_Secrets = (^QUIC_Reset_Secrets)(nil)
+	reset_config: quic_api.Reset_Config = QUIC_Reset_Config{}
+	token_error: quic_api.Retry_Token_Error = QUIC_Retry_Token_Error(0)
+	reset_error: quic_api.Reset_Error = QUIC_Reset_Error(0)
+	_, _, _ = reset_config, token_error, reset_error
+	testing.expect(t, tokens == nil && secrets == nil)
+	_ = quic_api.retry_tokens_init == quic_retry_tokens_init
+	_ = quic_api.retry_tokens_rotate == quic_retry_tokens_rotate
+	_ = quic_api.retry_tokens_destroy == quic_retry_tokens_destroy
+	_ = quic_api.reset_secrets_init == quic_reset_secrets_init
+	_ = quic_api.reset_secrets_rotate == quic_reset_secrets_rotate
+	_ = quic_api.reset_secrets_destroy == quic_reset_secrets_destroy
 }
 
 // The protocol errors that H2_Failure, H3_Failure, WS_Close, WS_Refusal and

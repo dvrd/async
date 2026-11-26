@@ -12,15 +12,6 @@ import brotli "compress/brotli"
 import step "compress/step"
 import http_api "http"
 
-// A content coding this library encodes and decodes: Identity, Gzip or Brotli.
-Coding :: http_api.Content_Coding
-// The coding's Content-Encoding token: "identity", "gzip" or "br".
-coding_token :: http_api.content_coding_token
-
-Decode_Result :: step.Decode_Result
-Decode_Status :: step.Decode_Status
-Decode_Error :: step.Decode_Error
-
 // The largest input coding_encode_smaller compresses; larger bodies go through
 // a Body_Encoder, which bounds the work of each step.
 CODING_ONE_SHOT_MAX_INPUT :: 1 << 20
@@ -306,7 +297,7 @@ Body_Decoder :: struct {
 	_max_encoded:        u64,
 	_max_decoded:        u64,
 	_decoded:            u64,
-	_error:              Decode_Error,
+	_error:              Coding_Decode_Error,
 	_done, _initialized: bool,
 }
 
@@ -389,7 +380,7 @@ body_decoder_step :: proc(
 	input, output: []u8,
 	final_input: bool,
 	work_limit := 4096,
-) -> Decode_Result {
+) -> Coding_Decode_Result {
 	if d == nil || !d._initialized {
 		return {err = .Invalid_State}
 	}
@@ -429,7 +420,7 @@ body_decoder_identity :: proc(
 	final_input: bool,
 	work_limit: int,
 ) -> (
-	r: Decode_Result,
+	r: Coding_Decode_Result,
 ) {
 	r.status = .Progress
 	if work_limit <= 0 || work_limit > step.DECODE_MAX_WORK {
@@ -452,7 +443,7 @@ body_decoder_identity :: proc(
 		}
 		return
 	}
-	limit, limit_error := d._max_decoded, Decode_Error.Decoded_Limit
+	limit, limit_error := d._max_decoded, Coding_Decode_Error.Decoded_Limit
 	if d._max_encoded < limit {
 		limit, limit_error = d._max_encoded, .Encoded_Limit
 	}

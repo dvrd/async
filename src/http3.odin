@@ -34,27 +34,7 @@ import "core:time"
 import http "http"
 import exchange "http/exchange"
 import http3 "http/v3"
-import quic "quic"
 import signal_api "signal"
-
-// ---- Names a host needs to configure a listener, from the capsules ----
-
-H3_Idle_Config :: http3.Idle_Config
-H3_Qpack_Config :: http3.Qpack_Config
-H3_Request_Phases :: http3.Request_Phase_Policy
-QUIC_Retry_Tokens :: quic.Retry_Tokens
-QUIC_Retry_Token_Error :: quic.Retry_Token_Error
-quic_retry_tokens_init :: quic.retry_tokens_init
-quic_retry_tokens_rotate :: quic.retry_tokens_rotate
-quic_retry_tokens_destroy :: quic.retry_tokens_destroy
-QUIC_Reset_Secrets :: quic.Reset_Secrets
-QUIC_Reset_Config :: quic.Reset_Config
-QUIC_Reset_Error :: quic.Reset_Error
-quic_reset_secrets_init :: quic.reset_secrets_init
-quic_reset_secrets_rotate :: quic.reset_secrets_rotate
-quic_reset_secrets_destroy :: quic.reset_secrets_destroy
-Alt_Svc :: http.Alt_Svc
-alt_svc_parse :: http.alt_svc_parse
 
 // A request of one H3_Listener. QUIC stream ids repeat across connections, so
 // it names the listener's record of the request, checked by generation: a

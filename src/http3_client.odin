@@ -83,7 +83,7 @@ H3_Failure :: struct {
 	http:          http.Error,
 	// What the capsule reported.
 	client:        http3.Client_Error,
-	decode:        Decode_Error,
+	decode:        Coding_Decode_Error,
 	// The server did not process the request (it was refused before
 	// processing, or never reached it): safe to retry elsewhere.
 	not_processed: bool,

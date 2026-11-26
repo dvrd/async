@@ -138,7 +138,7 @@ body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = brotli.DECODER_WINDOW_MIN - 1}).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = brotli.DECODER_WINDOW_MAX + 1}).kind, Error_Kind.Invalid_Config)
 	testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
-	testing.expect_value(t, body_decoder_step(&d, nil, nil, true).err, Decode_Error.Invalid_State)
+	testing.expect_value(t, body_decoder_step(&d, nil, nil, true).err, Coding_Decode_Error.Invalid_State)
 
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
 		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = brotli.DECODER_WINDOW_MIN}).kind == .None)
@@ -162,18 +162,18 @@ body_decoder_identity_copies_within_its_limits :: proc(t: ^testing.T) {
 	testing.expect(t, r.err == .None && r.consumed == 1 && r.status == .Need_Output)
 	r = body_decoder_step(&d, input[5:], output[5:], true)
 	testing.expect(t, r.consumed == 1 && r.err == .Decoded_Limit)
-	testing.expect_value(t, body_decoder_step(&d, input[6:], output[6:], true).err, Decode_Error.Decoded_Limit)
+	testing.expect_value(t, body_decoder_step(&d, input[6:], output[6:], true).err, Coding_Decode_Error.Decoded_Limit)
 	testing.expect_value(t, output, [8]u8{1, 2, 3, 4, 5, 6, 0, 0})
 	body_decoder_destroy(&d)
 
 	testing.expect(t, body_decoder_init(&d, {coding = .Identity, max_encoded_bytes = 2}).kind == .None)
-	testing.expect_value(t, body_decoder_step(&d, input[:], output[:], true).err, Decode_Error.Encoded_Limit)
+	testing.expect_value(t, body_decoder_step(&d, input[:], output[:], true).err, Coding_Decode_Error.Encoded_Limit)
 	body_decoder_destroy(&d)
 
 	testing.expect(t, body_decoder_init(&d, {coding = .Identity}).kind == .None)
 	r = body_decoder_step(&d, input[:], output[:], true)
 	testing.expect(t, r.err == .None && r.status == .Done && r.produced == 8)
-	testing.expect_value(t, body_decoder_step(&d, input[:], input[2:], true).err, Decode_Error.Overlapping_Buffers)
-	testing.expect_value(t, body_decoder_step(&d, input[:1], output[:], true).err, Decode_Error.Trailing_Data)
+	testing.expect_value(t, body_decoder_step(&d, input[:], input[2:], true).err, Coding_Decode_Error.Overlapping_Buffers)
+	testing.expect_value(t, body_decoder_step(&d, input[:1], output[:], true).err, Coding_Decode_Error.Trailing_Data)
 	body_decoder_destroy(&d)
 }

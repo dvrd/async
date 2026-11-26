@@ -35,9 +35,6 @@ import http2 "http/v2"
 import owned "owned"
 import signal_api "signal"
 
-// The engine's resource limits for one HTTP/2 connection.
-H2_Limits :: http2.Limits
-
 // The limits h2_server_begin uses when H2_Server_Config.limits is nil, from
 // Saba's h2_make_limits (core/http2.odin:19-84). Where they differ from
 // http2.DEFAULT_LIMITS:

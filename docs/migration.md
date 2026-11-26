@@ -14,6 +14,17 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 | `H3_Client_Error` | `http/v3` `Client_Error` | `H3_Failure.client` |
 | `WS_Frame_Error`, `WS_Message_Error`, `WS_Upgrade_Error` | `websocket` `Frame_Error`, `Message_Error`, `Upgrade_Error` | `WS_Close`, `WS_Refusal`, `ws_dial_failure` |
 
+### Renamed root names
+
+Every re-export now lives in `src/async.odin` under one header per capsule, and a capsule's names take its prefix. Two groups did not and are renamed:
+
+| Before | After |
+| --- | --- |
+| `Decode_Result`, `Decode_Status`, `Decode_Error` | `Coding_Decode_Result`, `Coding_Decode_Status`, `Coding_Decode_Error` |
+| `Alt_Svc`, `alt_svc_parse` | `Http_Alt_Svc`, `http_alt_svc_parse` |
+
+surf names `async.Decode_Error` (`src/surf.odin`); rewrite it as `async.Coding_Decode_Error`. `Coding`, `coding_token`, `H2_Limits`, the `H3_*` configuration names and the `QUIC_*` and `quic_*` names keep their names.
+
 ### Moved to `shared:async/runtime`
 
 The same names, now reached as `rt.<name>` through `shared:async/runtime`:
@@ -135,7 +146,7 @@ Behaviour to check before switching:
 - HTTP/1.0 always closes; a 1.0 response of unknown length is close-delimited. The caller closes the Stream after `h1_server_resume` returns `.Done`; the facade never does.
 - The server answers 100 Continue at the first `h1_request_read`, not before dispatch, and only when no body bytes arrived with the head; `no_continue` turns it off.
 - The client refuses a chunked upload (`content_length = -1`) and request trailers with `.Unsupported`, and a `request.body` or `request.trailers` given in the request with `.Invalid_Config`: push the body with `h1_request_write`.
-- A response whose Content-Encoding is outside `H1_Client_Config.decode` fails at the head with `Unsupported_Content_Encoding`. A coding in `decode` (`{.Gzip, .Brotli}`) is decoded by `h1_response_read` through a `Body_Decoder` bounded by `max_decoded_bytes`; a decoding failure is `Content_Decoding_Failed`, and `h1_exchange_failure` returns the decoder's `Decode_Error` with it. `H1_Response.content_length` stays the length on the wire.
+- A response whose Content-Encoding is outside `H1_Client_Config.decode` fails at the head with `Unsupported_Content_Encoding`. A coding in `decode` (`{.Gzip, .Brotli}`) is decoded by `h1_response_read` through a `Body_Decoder` bounded by `max_decoded_bytes`; a decoding failure is `Content_Decoding_Failed`, and `h1_exchange_failure` returns the decoder's `Coding_Decode_Error` with it. `H1_Response.content_length` stays the length on the wire.
 - Protocol failures on either side are `Error{kind = .Network_Error, network_cause = Protocol_Failed}`; the accessors give the `http.Error`.
 
 ## HTTP/2 server (plan 021)
@@ -212,7 +223,7 @@ Behaviour to check before switching:
 | Saba `http3_field_valid`, `http3_skip_response_header` (590-617) | the checks in `h3_respond` and `h3_tunnel_accept`: `.Invalid_Config` for an invalid name or value; forbidden fields and `content-length` dropped, the length written from the head |
 | Saba deferred responses polled from the listener step | `h3_request_defer`: the producer's `deferred_complete` wakes the listener task and the handler runs again |
 | Saba CONNECT tunnel (755-918) reading `Connect_Stream.cancelled` (832, 897), `input_n`/`remote_fin` (905), `output_n` (909) | `h3_tunnel_accept` and `H3_Server_Tunnel`: `h3_tunnel_read/write/finish/reset/readable/writable`, `h3_tunnel_attach` for a step run on the listener task; in the capsule, `http3.connect_stream_status` and `http3.connect_reset_code` |
-| surf `alt_svc_h3` (`src/http3.odin` 665-720) | `alt_svc_parse` (`http.alt_svc_parse`): every alternative, `clear`, `ma`, `persist` |
+| surf `alt_svc_h3` (`src/http3.odin` 665-720) | `http_alt_svc_parse` (`http.alt_svc_parse`): every alternative, `clear`, `ma`, `persist` |
 | surf `http3_pool_reuse` (375-426) | `http3.pool_lookup(pool, name, port, request, roots, tunnel)`: read-only, no drained lanes |
 | surf `wire.owner` (832, 1016, 1092), `&wire.stream` (1043, 1058), `wire.headers[:wire.header_count]` (982) | `http3.client_connect_open`, `http3.client_connect_stream`, `http3.client_connect_headers` (status and the regular fields) |
 | quic retry and reset setup through `shared:async/quic` | `QUIC_Retry_Tokens`, `quic_retry_tokens_init/rotate/destroy`, `QUIC_Reset_Secrets`, `QUIC_Reset_Config`, `quic_reset_secrets_init/rotate/destroy`; `H3_Idle_Config`, `H3_Qpack_Config`, `H3_Request_Phases` |
@@ -376,7 +387,7 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 | | `qpack_config_valid` | **missing**: checked by `h3_pool_init` only |
 | `shared:async/compress/brotli`, `shared:async/compress/step` (Saba core/content_coding) | `Stream_Encoder`, `stream_write`, `stream_pull`, `stream_finish`, `stream_reset`, `compress`, `Deflate_Encoder`, `deflate_encoder_*` | `Body_Encoder`, `body_encoder_*`; `coding_encode_smaller` for one-shot bodies |
 | | `brotli.Level` (Saba's levels 4 and 11) | one-shot: `coding_encode_smaller(..., best)` (4 or 11); streaming: **missing** (one brotli level) |
-| `shared:async/compress/step` (surf async/exchange, http) | `Gzip_Decoder`, `inflate_gzip_decoder_init`, `inflate_gzip_decoder_step`, `Decode_Error` | `Body_Decoder`, `body_decoder_init/step`, `Decode_Error` |
+| `shared:async/compress/step` (surf async/exchange, http) | `Gzip_Decoder`, `inflate_gzip_decoder_init`, `inflate_gzip_decoder_step`, `Decode_Error` | `Body_Decoder`, `body_decoder_init/step`, `Coding_Decode_Error` |
 
 ## surf: `execute` over the async client (plan 032)
 

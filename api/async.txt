@@ -4,7 +4,6 @@ ALPN_H2	const	"h2"
 ALPN_HTTP1	const	"http/1.1"
 Accept_TLS_Config	struct	struct
 Address_Policy	alias	tls_api.Address_Policy
-Alt_Svc	alias	http.Alt_Svc
 BODY_DECODER_BROTLI_WINDOW	const	1 << 22 - 16
 BODY_DECODER_DEFAULT_LIMIT	const	64 << 20
 BUDGET_MAX_DEPTH	alias	budget.MAX_DEPTH
@@ -32,6 +31,9 @@ Client_Exchange	struct	struct
 Client_Failure	struct	struct
 Client_Response	struct	struct
 Coding	alias	http_api.Content_Coding
+Coding_Decode_Error	alias	step_api.Decode_Error
+Coding_Decode_Result	alias	step_api.Decode_Result
+Coding_Decode_Status	alias	step_api.Decode_Status
 Config	alias	rt.Config
 Connecting_Socket	alias	rt.Connecting_Socket
 Credential_Error	alias	credential_store.Error
@@ -50,9 +52,6 @@ DNS_Status	alias	rt.DNS_Status
 DNS_Workspace	alias	rt.DNS_Workspace
 Datagram_Socket	alias	rt.Datagram_Socket
 Deadline	alias	rt.Deadline
-Decode_Error	alias	step.Decode_Error
-Decode_Result	alias	step.Decode_Result
-Decode_Status	alias	step.Decode_Status
 Deferred	struct	struct
 Deferred_Producer	struct	struct
 Dial_Config	struct	struct
@@ -84,7 +83,7 @@ H2_Engine_Error	alias	http2_api.Error
 H2_Exchange	struct	struct
 H2_Failure	struct	struct
 H2_Handler	type	#type proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
-H2_Limits	alias	http2.Limits
+H2_Limits	alias	http2_api.Limits
 H2_Request	struct	struct
 H2_Response	struct	struct
 H2_SERVER_DEFAULT_LIMITS	const	H2_Limits
@@ -101,14 +100,14 @@ H3_Early_Policy	type	#type proc(request: ^H3_Request, user: rawptr) -> bool
 H3_Exchange	struct	struct
 H3_Failure	struct	struct
 H3_Handler	type	#type proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result
-H3_Idle_Config	alias	http3.Idle_Config
+H3_Idle_Config	alias	http3_api.Idle_Config
 H3_Listen_Config	struct	struct
 H3_Listener	struct	struct
 H3_Pool	struct	struct
 H3_Pool_Config	struct	struct
-H3_Qpack_Config	alias	http3.Qpack_Config
+H3_Qpack_Config	alias	http3_api.Qpack_Config
 H3_Request	struct	struct
-H3_Request_Phases	alias	http3.Request_Phase_Policy
+H3_Request_Phases	alias	http3_api.Request_Phase_Policy
 H3_Response	struct	struct
 H3_Server_Tunnel	struct	struct
 H3_Server_Tunnel_Step	type	#type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result
@@ -119,6 +118,7 @@ HTTP_MAX_HEADERS	alias	http_api.MAX_HEADERS
 HTTP_MAX_HEADER_SIZE	alias	http_api.MAX_HEADER_SIZE
 HTTP_MAX_REDIRECTS	alias	http_api.MAX_REDIRECTS
 Handler	type	#type proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result
+Http_Alt_Svc	alias	http_api.Alt_Svc
 Http_Error	alias	http_api.Error
 Http_Error_Kind	alias	http_api.Error_Kind
 Http_Header	alias	http_api.Header
@@ -137,11 +137,11 @@ Owned_Chunk	alias	owned_api.Chunk
 Owned_Error	alias	owned_api.Error
 Peer_Identity	alias	tls_api.Peer_Identity
 Protocol	enum	enum
-QUIC_Reset_Config	alias	quic.Reset_Config
-QUIC_Reset_Error	alias	quic.Reset_Error
-QUIC_Reset_Secrets	alias	quic.Reset_Secrets
-QUIC_Retry_Token_Error	alias	quic.Retry_Token_Error
-QUIC_Retry_Tokens	alias	quic.Retry_Tokens
+QUIC_Reset_Config	alias	quic_api.Reset_Config
+QUIC_Reset_Error	alias	quic_api.Reset_Error
+QUIC_Reset_Secrets	alias	quic_api.Reset_Secrets
+QUIC_Retry_Token_Error	alias	quic_api.Retry_Token_Error
+QUIC_Retry_Tokens	alias	quic_api.Retry_Tokens
 Reserve_Metrics	alias	rt.Reserve_Metrics
 Resolve	struct	struct
 Resume_Result	alias	rt.Resume_Result
@@ -196,7 +196,6 @@ accept_tls_finish	proc	proc(s: ^Stream) -> Error
 address_public_only	proc	proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool
 adopt	alias	rt.adopt
 adopt_udp	alias	rt.adopt_udp
-alt_svc_parse	alias	http.alt_svc_parse
 begin_connect	alias	rt.begin_connect
 begin_dns	alias	rt.begin_dns
 begin_dns_connect	alias	rt.begin_dns_connect
@@ -302,7 +301,7 @@ finish_dns_connect	alias	rt.finish_dns_connect
 h1_exchange_begin	proc	proc(
 h1_exchange_destroy	proc	proc(x: ^H1_Exchange)
 h1_exchange_detach	proc	proc(x: ^H1_Exchange) -> H1_Upgrade
-h1_exchange_failure	proc	proc(x: ^H1_Exchange) -> (http.Error, Decode_Error)
+h1_exchange_failure	proc	proc(x: ^H1_Exchange) -> (http.Error, Coding_Decode_Error)
 h1_exchange_reusable	proc	proc(x: ^H1_Exchange) -> bool
 h1_exchange_sent	proc	proc(x: ^H1_Exchange) -> (request_bytes: u64, response_started: bool)
 h1_exchange_wait	proc	proc(x: ^H1_Exchange) -> Error
@@ -413,6 +412,7 @@ h3_tunnel_resume	proc	proc(t: ^H3_Client_Tunnel) -> Resume_Result
 h3_tunnel_wake_at	proc	proc
 h3_tunnel_writable	proc	proc
 h3_tunnel_write	proc	proc
+http_alt_svc_parse	alias	http_api.alt_svc_parse
 http_header_name_valid	alias	http_api.header_name_valid
 http_header_value_valid	alias	http_api.header_value_valid
 http_method_text	alias	http_api.method_text
@@ -442,12 +442,12 @@ owned_valid	alias	owned_api.valid
 pin_current_task	alias	rt.pin_current_task
 prepare_dns_ids	alias	rt.prepare_dns_ids
 probe_stream	alias	rt.probe_stream
-quic_reset_secrets_destroy	alias	quic.reset_secrets_destroy
-quic_reset_secrets_init	alias	quic.reset_secrets_init
-quic_reset_secrets_rotate	alias	quic.reset_secrets_rotate
-quic_retry_tokens_destroy	alias	quic.retry_tokens_destroy
-quic_retry_tokens_init	alias	quic.retry_tokens_init
-quic_retry_tokens_rotate	alias	quic.retry_tokens_rotate
+quic_reset_secrets_destroy	alias	quic_api.reset_secrets_destroy
+quic_reset_secrets_init	alias	quic_api.reset_secrets_init
+quic_reset_secrets_rotate	alias	quic_api.reset_secrets_rotate
+quic_retry_tokens_destroy	alias	quic_api.retry_tokens_destroy
+quic_retry_tokens_init	alias	quic_api.retry_tokens_init
+quic_retry_tokens_rotate	alias	quic_api.retry_tokens_rotate
 read	alias	rt.read
 register	alias	rt.register
 register_group	alias	rt.register_group

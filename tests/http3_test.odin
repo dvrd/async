@@ -8,35 +8,6 @@ import "core:time"
 import http "http"
 import exchange "http/exchange"
 import http3 "http/v3"
-import quic "quic"
-
-// The configuration names alias the capsules' declarations.
-@(test)
-h3_aliases_name_the_capsule_declarations :: proc(t: ^testing.T) {
-	idle: http3.Idle_Config = H3_Idle_Config{timeout = time.Second}
-	qpack: http3.Qpack_Config = H3_Qpack_Config{table_capacity = 4096}
-	phases: http3.Request_Phase_Policy = H3_Request_Phases{enabled = false}
-	testing.expect(t, idle.timeout == time.Second && qpack.table_capacity == 4096 && !phases.enabled)
-	tokens: ^quic.Retry_Tokens = (^QUIC_Retry_Tokens)(nil)
-	secrets: ^quic.Reset_Secrets = (^QUIC_Reset_Secrets)(nil)
-	testing.expect(t, tokens == nil && secrets == nil)
-	reset_config: quic.Reset_Config = QUIC_Reset_Config{}
-	_ = reset_config
-	token_error: quic.Retry_Token_Error = QUIC_Retry_Token_Error(0)
-	reset_error: quic.Reset_Error = QUIC_Reset_Error(0)
-	_, _ = token_error, reset_error
-	_ = quic.retry_tokens_init == quic_retry_tokens_init
-	_ = quic.retry_tokens_rotate == quic_retry_tokens_rotate
-	_ = quic.retry_tokens_destroy == quic_retry_tokens_destroy
-	_ = quic.reset_secrets_init == quic_reset_secrets_init
-	_ = quic.reset_secrets_rotate == quic_reset_secrets_rotate
-	_ = quic.reset_secrets_destroy == quic_reset_secrets_destroy
-
-	out: [2]Alt_Svc
-	count, clear, error := alt_svc_parse(`h3=":8443"; ma=60`, out[:])
-	parsed: http.Alt_Svc = out[0]
-	testing.expect(t, count == 1 && !clear && error.kind == .None && parsed.port == 8443 && parsed.max_age == 60)
-}
 
 // Zero fields take the capsule's defaults; set fields pass through; what the
 // capsule would refuse is refused before binding.

@@ -38,7 +38,7 @@ Client :: struct {
 	status:         int,
 	length:         i64,
 	coding:         Coding,
-	decode_failure: Decode_Error,
+	decode_failure: Coding_Decode_Error,
 	received:       [8192]u8,
 	received_n:     int,
 	reusable:       bool,
