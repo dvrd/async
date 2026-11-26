@@ -1434,10 +1434,26 @@ h2_client_failure_keeps_the_goaway_code :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.end_failure.peer_code, u32(0xb))
 	testing.expect_value(t, len(f.body), 0)
 	testing.expect_value(t, run.client_failure.peer_code, u32(0xb))
-	// Left out, reported as a finding: once the client retired, its Error is
-	// .None although the server ended it with GOAWAY (h2_client_failure's
-	// comment names the server's GOAWAY among the Errors).
+	testing.expectf(t, run.final.error.kind == .Peer_Closed, "h2_client_failure at the end: %v", run.final)
 	testing.expect_value(t, run.final.peer_code, u32(0xb))
+	h2c_fetch_free(f)
+}
+
+// The server answers the request with a graceful GOAWAY (NO_ERROR, last
+// stream 0): the exchange is not processed and ends .Peer_Closed, and once
+// the connection ended h2_client_failure says .Peer_Closed too (docs/errors.md
+// row 12, whatever the GOAWAY's code), with no code.
+@(test)
+h2_client_failure_after_a_graceful_goaway_is_peer_closed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	run: H2C_Raw_Run
+	h2c_raw_run(t, .Goaway, 0, &run)
+	f := &run.fetch
+	testing.expectf(t, f.done && f.end.kind == .Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
+	testing.expectf(t, f.end_failure.not_processed, "not processed: %v", f.end_failure)
+	testing.expectf(t, run.final.error.kind == .Peer_Closed, "h2_client_failure at the end: %v", run.final)
+	testing.expect_value(t, run.final.peer_code, u32(0))
 	h2c_fetch_free(f)
 }
 

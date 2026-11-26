@@ -500,6 +500,12 @@ h2_client_failure :: proc(c: ^H2_Client) -> H2_Failure {
 	}
 	failure := c._failure
 	failure.error = c._driver.error
+	if failure.error.kind == .None && c._goaway && c._driver.closing {
+		// The connection ended after the server's GOAWAY, with no error of
+		// its own: the peer ended it (docs/errors.md row 12), whatever the
+		// GOAWAY's code. While requests drain it is still zero.
+		failure.error = {kind = .Peer_Closed}
+	}
 	if c._driver.transport_failed && failure.http.kind == .None {
 		failure.http.kind = .IO_Failed
 	}
