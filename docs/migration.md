@@ -98,7 +98,7 @@ Behaviour to check before switching:
 | `h2_request_data`, `h2_request_body_reserve` (1747-1805) | `h2_request_read(s, id, buffer)`: streamed, credit returned as read, `.Peer_Closed` at the end |
 | `h2_request_trailers` (1723-1746) | `H2_Request.trailers` |
 | `h2_queue_response`, `h2_request_headers`, `h2_request_output` (1656-1722, 1807-2023) | `h2_respond(s, id, ^exchange.Exchange)`, `h2_respond_trailers` |
-| `poll_deferred` on a timer (2024-2078) | the handler runs again when its request changes; work done elsewhere wakes the connection task (`h2_request_defer`, with plan 025's `Deferred`) |
+| `poll_deferred` on a timer (2024-2078) | the handler runs again when its request changes; work done elsewhere completes the request's `Deferred` from `h2_request_defer`, which wakes the connection task |
 | `h2_skip_response_header` (292-299) | `http.response_header_forbidden_h2_h3`; the driver also drops `content-length` and writes it from the head |
 | `H2_Upgrade`, `h2_upgrade_*` (856-1463) | `h2_tunnel_accept` and `H2_Tunnel`: `h2_tunnel_read/write/finish/reset/readable/writable`, `h2_tunnel_attach` for a session stepped by the connection |
 
@@ -109,7 +109,7 @@ Behaviour to check before switching:
 - A response that ends before the request body did is followed by `RST_STREAM(NO_ERROR)` once it drained, as Saba's `awaiting_reset` did.
 - `response_timeout` resets a request whose response has not moved for that long, and bounds the GOAWAY flush and a stalled write; `body_timeout` resets a request whose body has not moved. Accepted tunnels have neither.
 - `h2_tunnel_writable` means "the engine takes a frame of this size now", not the peer's flow-control window.
-- Every `h2_` call, handler and tunnel step runs on the connection task; another thread reaches it only through `h2_server_shutdown` (and, with plan 025, a `Deferred`).
+- Every `h2_` call, handler and tunnel step runs on the connection task; another thread reaches it only through `h2_server_shutdown` and the producers of `h2_request_defer`.
 
 ## Budgets, owned and hpack (plan 019)
 

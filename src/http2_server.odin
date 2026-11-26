@@ -87,12 +87,10 @@ H2_Server_Config :: struct {
 	// body_chunks to max(8, 2*streams) and retained_body_bytes to
 	// max(64 KiB, 2*streams*frame_payload_bytes), as Saba does. Borrowed: it
 	// must outlive h2_server_destroy.
-	// TODO(025): the type becomes Budget_Scope, an alias of budget.Scope.
-	scope:                   budget.Scope,
+	scope:                   Budget_Scope,
 	// With a managed scope: each request gets a child scope with these limits
 	// (H2_Request.scope). Nil shares the connection scope.
-	// TODO(025): the type becomes Maybe(Budget_Limits), an alias of budget.Limits.
-	stream_limits:           Maybe(budget.Limits),
+	stream_limits:           Maybe(Budget_Limits),
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441), so a client may
 	// open tunnels with :protocol (h2_tunnel_accept).
 	enable_connect_protocol: bool,
@@ -162,7 +160,7 @@ H2_Request :: struct {
 	content_length: i64,
 	// The request's budget scope: a child with H2_Server_Config.stream_limits,
 	// or the connection scope. Zero when the connection is unbudgeted.
-	scope:          budget.Scope,
+	scope:          Budget_Scope,
 	// Allocates per-request memory charged to scope (the configured allocator
 	// when unbudgeted). The handler frees what it allocates.
 	allocator:      mem.Allocator,
@@ -448,10 +446,34 @@ h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, 
 	return 0, {kind = .Pending}
 }
 
-// TODO(025): h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
-// begins one Deferred per stream on the connection task; the resume loop
-// polls it (deferred_poll) and calls the handler when it completes. It lands
-// with plan 025's Deferred.
+// A producer for work on another thread that answers this request: the
+// request's one Deferred, begun on the connection task at the first call.
+// Hand the producer to the worker; its deferred_complete wakes the connection,
+// whose resume loop sees the completion (deferred_poll) and calls the handler
+// again, which then answers on the connection task. Each call returns a new
+// producer; release each with deferred_producer_release. The Deferred ends
+// when the request is released: a later completion wakes nothing.
+h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error) {
+	st, error := h2_server_stream(s, id)
+	if error.kind != .None {
+		return {}, error
+	}
+	if st.request.closed {
+		return {}, {kind = .Closed}
+	}
+	if !st.deferred_begun {
+		if begun := deferred_begin(&st.deferred, s._driver.runtime, s._driver.task); begun.kind != .None {
+			return {}, begun
+		}
+		st.deferred_begun = true
+	}
+	producer, ok := deferred_producer(&st.deferred)
+	if !ok {
+		return {}, {kind = .Allocation_Failed}
+	}
+
+	return producer, {}
+}
 
 // Answers the request with x, whose head is committed (exchange.respond) and
 // whose body the handler goes on submitting. The server sends the head
@@ -1660,7 +1682,7 @@ H2_Server_Stream :: struct {
 	// The request's own copies: pseudo-headers and headers, then trailers.
 	storage:                  []u8,
 	trailer_storage:          []u8,
-	binding:                  budget.Binding,
+	binding:                  Budget_Binding,
 	// The response, while the server still uses it.
 	exchange:                 ^exchange.Exchange,
 	// Bytes of the exchange's front chunk already sent.
@@ -1674,9 +1696,10 @@ H2_Server_Stream :: struct {
 	deadline:                 Deadline,
 	// Call the handler at the next handler pass.
 	dirty:                    bool,
-	// TODO(025): deferred: Deferred, begun by h2_request_defer on the
-	// connection task; each pass polls it (deferred_poll) and a completion
-	// marks the stream dirty. h2_server_free_stream ends it (deferred_end).
+	// h2_request_defer's Deferred: each handler pass polls it, and its
+	// completion calls the handler again. Ended when the stream is freed.
+	deferred:                 Deferred,
+	deferred_begun:           bool,
 }
 
 // Resolves a configuration: defaults, validity and the limits.
@@ -2137,6 +2160,10 @@ h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 @(private)
 h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	d := &s._driver
+	if st.deferred_begun {
+		deferred_end(&st.deferred)
+		st.deferred_begun = false
+	}
 	h2_input_discard(d, &st.input)
 	if st.tunnel != nil {
 		h2_tunnel_release(d, st.tunnel)
@@ -2168,7 +2195,13 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 
 	for i in 0 ..< count {
 		st := s._requests[(start + i) % count]
-		if st == nil || !st.dirty {
+		if st == nil {
+			continue
+		}
+		if st.deferred_begun && deferred_poll(&st.deferred) {
+			st.dirty = true
+		}
+		if !st.dirty {
 			continue
 		}
 		st.dirty = false

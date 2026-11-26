@@ -39,6 +39,8 @@ H2E_Route :: enum {
 	Drain,
 	Direct,
 	Step,
+	Defer,
+	Hold,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -55,6 +57,8 @@ H2E_Tunnel_Seen :: struct {
 H2E_App :: struct {
 	r:          ^async.Runtime,
 	config:     async.H2_Server_Config,
+	// Non-nil: connections are TLS with this configuration.
+	tls:        ^async.Accept_TLS_Config,
 	listener:   net.TCP_Socket,
 	port:       int,
 	acceptor:   ^thread.Thread,
@@ -65,6 +69,14 @@ H2E_App :: struct {
 	retired:    sync.Sema,
 	// Each connection's counters when it retired, by accept order.
 	final:      [H2E_CONNS]async.H2_Server_Stats,
+	// Each connection's Stream was quiescent when its task retired.
+	quiescent:  [H2E_CONNS]bool,
+	// /defer: answered on the connection task after the worker completed.
+	deferred:   int,
+	off_task:   int,
+	// /hold: the handler is waiting; then it saw closed and reset.
+	hold_open:  bool,
+	hold_reset: bool,
 	resets:     int,
 	drain_open: bool,
 	direct:     H2E_Tunnel_Seen,
@@ -79,6 +91,7 @@ H2E_Conn :: struct {
 	stream:      async.Stream,
 	server:      async.H2_Server,
 	begun:       bool,
+	handshaking: bool,
 	serving:     bool,
 	begin_error: async.Error,
 }
@@ -95,6 +108,9 @@ H2E_Req :: struct {
 	produced:  int,
 	tunnel:    async.H2_Tunnel,
 	accepted:  bool,
+	// /defer: the worker ran.
+	worked:    bool,
+	deferring: bool,
 	finished:  bool,
 	out:       [128]u8,
 	out_at:    int,
@@ -117,6 +133,10 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Direct
 	case "/step":
 		return .Step
+	case "/defer":
+		return .Defer
+	case "/hold":
+		return .Hold
 	}
 
 	return .Unknown
@@ -178,11 +198,35 @@ h2e_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H2E_Conn)data
 	if !c.begun {
 		c.begun = true
-		if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error.kind != .None {
+		if c.app.tls != nil {
+			if error := async.accept_tls_begin(&c.stream, &c.task, c.socket, c.app.tls^); error.kind != .None {
+				c.begin_error = error
+				_ = async.close(c.socket)
+				return .Done
+			}
+			c.handshaking = true
+		} else if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error.kind != .None {
 			c.begin_error = error
 			_ = async.close(c.socket)
 			return .Done
 		}
+	}
+	if c.handshaking {
+		if error := async.stream_drive(&c.stream); error.kind != .None {
+			c.begin_error = error
+			return h2e_conn_abort(c)
+		}
+		error := async.accept_tls_finish(&c.stream)
+		if error.kind == .Pending {
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+		}
+		if error.kind != .None || c.stream.protocol != async.ALPN_H2 {
+			c.begin_error = error if error.kind != .None else async.Error{kind = .Invalid_Config}
+			return h2e_conn_abort(c)
+		}
+		c.handshaking = false
+	}
+	if !intrinsics.atomic_load(&c.serving) {
 		if error := async.h2_server_begin(&c.server, &c.task, &c.stream, c.app.config, h2e_handler, c.app);
 		   error.kind != .None {
 			c.begin_error = error
@@ -195,13 +239,25 @@ h2e_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return async.h2_server_resume(&c.server)
 }
 
+// Tears down a Stream that never served: abort, drive, retire once quiescent.
+h2e_conn_abort :: proc(c: ^H2E_Conn) -> async.Resume_Result {
+	async.stream_abort(&c.stream)
+	_ = async.stream_drive(&c.stream)
+	if async.stream_quiescent(&c.stream) {
+		return .Done
+	}
+
+	return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+}
+
 h2e_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H2E_Conn)data
 	if !intrinsics.atomic_load(&c.serving) {
 		if !c.begun {
 			_ = async.close(c.socket)
+			return .Done
 		}
-		return .Done
+		return h2e_conn_abort(c)
 	}
 
 	return async.h2_server_cancel(&c.server)
@@ -210,6 +266,7 @@ h2e_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 h2e_conn_done :: proc(data: rawptr) {
 	c := cast(^H2E_Conn)data
 	c.app.final[c.index] = async.h2_server_stats(&c.server)
+	c.app.quiescent[c.index] = async.stream_quiescent(&c.stream)
 	async.h2_server_destroy(&c.server)
 	async.stream_destroy(&c.stream)
 	sync.post(&c.app.retired)
@@ -353,6 +410,9 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		if request.reset && q.route == .Endless {
 			intrinsics.atomic_add(&app.resets, 1)
 		}
+		if q.route == .Hold {
+			intrinsics.atomic_store(&app.hold_reset, request.reset)
+		}
 		exchange.destroy(&q.x)
 		delete(q.body)
 		free(q, q.allocator)
@@ -394,6 +454,33 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			return .Done
 		}
 		_ = h2e_submit(q, http.DEFAULT_MAX_BODY_SIZE, nil)
+	case .Defer:
+		if !q.deferring {
+			producer, error := async.h2_request_defer(server, request.id)
+			if error.kind != .None {
+				return .Done
+			}
+			q.deferring = true
+			job := new(H2E_Job, runtime.heap_allocator())
+			job^ = {producer = producer, worked = &q.worked}
+			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
+			return .Waiting
+		}
+		if !intrinsics.atomic_load(&q.worked) {
+			return .Waiting
+		}
+		if !q.responded {
+			if !async.is_current_task(q.task) {
+				intrinsics.atomic_add(&app.off_task, 1)
+			}
+			if !h2e_respond(server, request, q, 200, 9) {
+				return .Done
+			}
+			intrinsics.atomic_add(&app.deferred, 1)
+		}
+		_ = h2e_submit(q, 9, transmute([]u8)string("deferred\n"))
+	case .Hold:
+		intrinsics.atomic_store(&app.hold_open, true)
 	case .Direct:
 		if !q.accepted {
 			error := async.h2_tunnel_accept(server, request.id, 200, []http.Header{{"Sec-WebSocket-Protocol", "echo"}}, &q.tunnel)
@@ -421,6 +508,22 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	}
 
 	return .Waiting
+}
+
+// Work for another thread: it completes the request's Deferred.
+H2E_Job :: struct {
+	producer: async.Deferred_Producer,
+	worked:   ^bool,
+}
+
+// Runs off the connection task: sleeps, marks the work done and completes the
+// Deferred, which wakes the connection.
+h2e_worker :: proc(job: ^H2E_Job) {
+	time.sleep(50 * time.Millisecond)
+	intrinsics.atomic_store(job.worked, true)
+	_ = async.deferred_complete(&job.producer)
+	async.deferred_producer_release(&job.producer)
+	free(job, runtime.heap_allocator())
 }
 
 // Echoes tunnel input back prefixed with "echo:", finishing after the peer
@@ -972,4 +1075,30 @@ h2_server_tunnels_both_ways :: proc(t: ^testing.T) {
 		testing.expectf(t, seen.echoed == 5, "%s: echoed %d bytes", name, seen.echoed)
 		testing.expectf(t, seen.finished, "%s: finished", name)
 	}
+}
+
+// A handler hands work to another thread through h2_request_defer; the
+// worker's completion wakes the connection and the handler answers on the
+// connection task.
+@(test)
+h2_server_answers_after_deferred_work :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	st := h2e_client_open(&cl, "GET", "/defer", true)
+	testing.expect(t, st != nil && h2e_client_until(&cl, st, h2e_ended), "the deferred request completed")
+	if st != nil {
+		testing.expect_value(t, st.status, 200)
+		testing.expect_value(t, string(st.data[:]), "deferred\n")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect_value(t, app.deferred, 1)
+	testing.expect_value(t, app.off_task, 0)
 }
