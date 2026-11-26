@@ -106,11 +106,27 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 		time.sleep(100 * time.Millisecond)
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/301"}, budget = 3 * time.Second, result = result)
 		testing.expectf(t, result.error == .None && result.body_len == 301 && result.requests == 2, "round %d reuse: %v %q requests %d", round, result.error, e2e_reason(result), result.requests)
+		// The server's idle period stretches with its RTT estimate (RFC 9000
+		// 10.1: max(negotiated, 3 x PTO)), so wait the negotiated timeout out
+		// first, then poll until the server lets go.
 		time.sleep(900 * time.Millisecond)
-		sync.lock(&f.lock)
-		occupied := listener_occupied(&f.listener)
-		sync.unlock(&f.lock)
-		testing.expectf(t, occupied == 0, "round %d: the server still holds %d connections after its idle timeout", round, occupied)
+		waited := time.now()
+		occupied := 0
+
+		for {
+			sync.lock(&f.lock)
+			occupied = listener_occupied(&f.listener)
+			sync.unlock(&f.lock)
+
+			if occupied == 0 || time.since(waited) >= 5 * time.Second {
+				break
+			}
+
+			time.sleep(25 * time.Millisecond)
+		}
+
+		fmt.eprintfln("round %d: the server let go %v after the minimum wait", round, time.since(waited))
+		testing.expectf(t, occupied == 0, "round %d: the server still holds %d connections 5 s after its idle timeout", round, occupied)
 		// How the client saw its lane when it chose one for the next request.
 		lane := e2e_lane_timing(pool)
 		fmt.eprintfln("round %d before the request: %s", round, lane)
