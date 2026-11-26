@@ -2334,17 +2334,17 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 			headers = d._headers,
 		}
 		if error := h1_exchange_begin(&d._exchange, d._task, d._stream, &request, 0, d._exchange_config); error.kind != .None {
-			d._failure, _ = h1_exchange_failure(&d._exchange)
+			d._failure = h1_exchange_failure(&d._exchange).http
 			return ws_dial_fail(d, error)
 		}
 		d._phase = .Exchanging
 	}
-	response, error := h1_response_head(&d._exchange)
+	response, error := h1_exchange_head(&d._exchange)
 	if error.kind == .Pending {
 		return error
 	}
 	if error.kind != .None {
-		d._failure, _ = h1_exchange_failure(&d._exchange)
+		d._failure = h1_exchange_failure(&d._exchange).http
 		return ws_dial_fail(d, error)
 	}
 	d._status = response.status
@@ -2363,7 +2363,8 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 		return ws_dial_fail(d, begun)
 	}
 	out._protocol_n = copy(out._protocol[:], upgrade.subprotocol)
-	if bound := ws_session_bind(out, h1_exchange_detach(&d._exchange)); bound.kind != .None {
+	detached, _ := h1_exchange_detach(&d._exchange)
+	if bound := ws_session_bind(out, detached); bound.kind != .None {
 		ws_session_destroy(out)
 		return ws_dial_fail(d, bound)
 	}

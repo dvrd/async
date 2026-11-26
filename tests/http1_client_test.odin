@@ -32,6 +32,8 @@ Client :: struct {
 	body:           []u8,
 	body_sent:      int,
 	config:         H1_Client_Config,
+	// Cancel the exchange once its head arrived, then try to read the body.
+	cancel_at_head: bool,
 	// Results.
 	error:          Error,
 	early:          bool,
@@ -43,7 +45,7 @@ Client :: struct {
 	received_n:     int,
 	reusable:       bool,
 	failure:        http.Error,
-	request_bytes:  u64,
+	on_wire:        bool,
 	started:        bool,
 	prefetched:     [64]u8,
 	prefetched_n:   int,
@@ -75,7 +77,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				error = h1_exchange_begin(&c.x, &c.task, &c.stream, &c.request, c.content_length, c.config)
 			}
 			if error.kind != .None {
-				c.failure, _ = h1_exchange_failure(&c.x)
+				c.failure = h1_exchange_failure(&c.x).http
 				client_record(c, error)
 				continue
 			}
@@ -86,7 +88,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				continue
 			}
 			n: int
-			n, error = h1_request_write(&c.x, c.body[c.body_sent:])
+			n, error = h1_exchange_write(&c.x, c.body[c.body_sent:])
 			#partial switch error.kind {
 			case .None:
 				c.body_sent += n
@@ -101,7 +103,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				continue
 			}
 		case .Finish:
-			error = h1_request_finish(&c.x)
+			error = h1_exchange_finish(&c.x)
 			if error.kind == .Closed {
 				c.early = true
 				error = {}
@@ -116,10 +118,13 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Head:
 			response: H1_Response
-			response, error = h1_response_head(&c.x)
+			response, error = h1_exchange_head(&c.x)
 			if error.kind == .None {
 				c.status, c.length, c.coding = response.status, response.content_length, response.coding
 				c.step = .Body
+				if c.cancel_at_head {
+					h1_exchange_cancel(&c.x)
+				}
 				continue
 			}
 			if error.kind != .Pending {
@@ -128,7 +133,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Body:
 			n: int
-			n, error = h1_response_read(&c.x, c.received[c.received_n:])
+			n, error = h1_exchange_read(&c.x, c.received[c.received_n:])
 			#partial switch error.kind {
 			case .None:
 				c.received_n += n
@@ -143,9 +148,10 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Done:
 			c.reusable = h1_exchange_reusable(&c.x)
-			c.failure, c.decode_failure = h1_exchange_failure(&c.x)
-			c.request_bytes, c.started = h1_exchange_sent(&c.x)
-			up := h1_exchange_detach(&c.x)
+			failure := h1_exchange_failure(&c.x)
+			c.failure, c.decode_failure = failure.http, failure.decode
+			c.on_wire, c.started = h1_exchange_sent(&c.x)
+			up, _ := h1_exchange_detach(&c.x)
 			c.prefetched_n = copy(c.prefetched[:], up.prefetched)
 			_ = stream_close(&c.stream, {})
 			stream_destroy(&c.stream)
@@ -249,25 +255,25 @@ h1_client_request_check :: proc(t: ^testing.T) {
 		url     = "http://example.test/a",
 		headers = {{"X-A", "b"}},
 	}
-	testing.expect_value(t, h1_request_check(&ok, 10).kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_exchange_check(&ok, 10).kind, http.Error_Kind.None)
 	reserved := http.Request {
 		url     = "http://example.test/",
 		headers = {{"Connection", "close"}},
 	}
-	testing.expect_value(t, h1_request_check(&reserved, 0).kind, http.Error_Kind.Reserved_Header)
+	testing.expect_value(t, h1_exchange_check(&reserved, 0).kind, http.Error_Kind.Reserved_Header)
 	bad := http.Request {
 		url = "ftp://example.test/",
 	}
-	testing.expect_value(t, h1_request_check(&bad, 0).kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, h1_exchange_check(&bad, 0).kind, http.Error_Kind.Invalid_URL)
 	upgrade := http.Request {
 		url     = "http://example.test/",
 		headers = {{"Upgrade", "websocket"}},
 	}
-	testing.expect_value(t, h1_request_check(&upgrade, 0).kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_exchange_check(&upgrade, 0).kind, http.Error_Kind.None)
 	testing.expect_value(t, h1_request_profile(&upgrade, true), v1.Request_Profile.Upgrade)
 	testing.expect_value(t, h1_request_profile(&ok, true), v1.Request_Profile.Close)
 	testing.expect_value(t, h1_request_profile(&ok, false), v1.Request_Profile.Keep_Alive)
-	testing.expect_value(t, h1_request_check(nil, 0).kind, http.Error_Kind.Invalid_Config)
+	testing.expect_value(t, h1_exchange_check(nil, 0).kind, http.Error_Kind.Invalid_Config)
 }
 
 @(test)
@@ -383,7 +389,26 @@ h1_client_writes_head_and_body :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.error.kind, Error_Kind.None)
 	testing.expect_value(t, c.status, 201)
 	testing.expect(t, c.reusable)
-	testing.expect_value(t, c.request_bytes, u64(len(head)))
+	testing.expect(t, c.on_wire, "the request is on the wire")
+}
+
+// h1_exchange_cancel abandons the exchange: the body read after it fails
+// .Cancelled, and the exchange is not reusable although its response was fine.
+@(test)
+h1_client_cancel_abandons_the_exchange :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {url = "http://example.test/"}
+	c.cancel_at_head = true
+	script := Server_Script {
+		response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+	}
+	run_client(t, c, &script)
+	testing.expect_value(t, c.status, 200)
+	testing.expect_value(t, c.error.kind, Error_Kind.Cancelled)
+	testing.expect_value(t, c.received_n, 0)
+	testing.expect(t, !c.reusable, "a cancelled exchange is not reused")
 }
 
 // A final response that arrives while the upload is blocked stops it: the
@@ -447,13 +472,16 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 
 	// Calls on an exchange that never began refuse.
 	x: H1_Exchange
-	_, error := h1_request_write(&x, {1})
+	_, error := h1_exchange_write(&x, {1})
 	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h1_request_finish(&x).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h1_request_finish(&x, {{"A", "b"}}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h1_exchange_finish(&x).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h1_exchange_finish(&x, {{"A", "b"}}).kind, Error_Kind.Invalid_Config)
 	testing.expect(t, !h1_exchange_reusable(&x))
-	detached := h1_exchange_detach(&x)
-	testing.expect(t, detached.stream == nil && detached.prefetched == nil)
+	detached, done := h1_exchange_detach(&x)
+	testing.expect(t, !done && detached.stream == nil && detached.prefetched == nil)
+	on_wire, started := h1_exchange_sent(&x)
+	testing.expect(t, !on_wire && !started)
+	h1_exchange_cancel(&x)
 	h1_exchange_destroy(&x)
 }
 

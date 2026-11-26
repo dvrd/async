@@ -716,7 +716,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.sent = 0
 			if error = async.h1_exchange_begin(&c.x, &c.task, &c.stream, &request, i64(spec.upload), {decode = spec.decode}); error.kind != .None {
 				result.error = error
-				result.failure, _ = async.h1_exchange_failure(&c.x)
+				result.failure = async.h1_exchange_failure(&c.x).http
 				c.step = .Close
 				continue
 			}
@@ -729,26 +729,26 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 				continue
 			}
 			n: int
-			n, error = async.h1_request_write(&c.x, c.upload[c.sent:spec.upload])
+			n, error = async.h1_exchange_write(&c.x, c.upload[c.sent:spec.upload])
 			if error.kind == .None {
 				c.sent += n
 				continue
 			}
 		case .Finish:
-			if error = async.h1_request_finish(&c.x); error.kind == .None {
+			if error = async.h1_exchange_finish(&c.x); error.kind == .None {
 				c.step = .Head
 				continue
 			}
 		case .Head:
 			response: async.H1_Response
-			if response, error = async.h1_response_head(&c.x); error.kind == .None {
+			if response, error = async.h1_exchange_head(&c.x); error.kind == .None {
 				result.status, result.length = response.status, response.content_length
 				c.step = .Body
 				continue
 			}
 		case .Body:
 			n: int
-			n, error = async.h1_response_read(&c.x, result.body[result.body_n:])
+			n, error = async.h1_exchange_read(&c.x, result.body[result.body_n:])
 			if error.kind == .None {
 				result.body_n += n
 				continue
@@ -759,9 +759,9 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 		case .Next:
 			result.reusable = async.h1_exchange_reusable(&c.x)
-			result.failure, _ = async.h1_exchange_failure(&c.x)
+			result.failure = async.h1_exchange_failure(&c.x).http
 			if result.status == 101 {
-				up := async.h1_exchange_detach(&c.x)
+				up, _ := async.h1_exchange_detach(&c.x)
 				c.prefetched = copy(c.tunnel[:], up.prefetched)
 				c.tunnel_in = c.prefetched
 				async.h1_exchange_destroy(&c.x)
@@ -833,7 +833,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			error = wait
 		}
 		result.error = error
-		result.failure, _ = async.h1_exchange_failure(&c.x)
+		result.failure = async.h1_exchange_failure(&c.x).http
 		c.step = .Close
 	}
 }

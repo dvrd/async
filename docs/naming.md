@@ -144,7 +144,7 @@ and `client.client_close` are a capsule's and its own upstream client's).
 
 The private `h1_exchange_head` and `h1_exchange_read` in
 src/http1_client.odin take other names (`h1_exchange_decode_head`,
-`h1_exchange_read_body`).
+`h1_exchange_read_input`).
 
 Shape changes under the same name (all three approved):
 

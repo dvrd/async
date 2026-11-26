@@ -28,11 +28,17 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `h3_listen_begin`, `H3_Listen_Config` | `h3_listener_begin`, `H3_Listener_Config` | |
 | `h3_listener_close` | `h3_listener_destroy`; an on_cancel returns `h3_listener_cancel` first | |
 | `h3_client_tunnel_failure` | `h3_tunnel_failure` | |
+| `h1_request_write`, `h1_request_finish` | `h1_exchange_write`, `h1_exchange_finish` | |
+| `h1_response_head`, `h1_response_read` | `h1_exchange_head`, `h1_exchange_read` | |
+| `h1_request_check` | `h1_exchange_check` | |
 
 ### Changed shapes
 
 | Name | Change |
 | --- | --- |
+| `h1_exchange_sent` | Returns `(on_wire: bool, response_started: bool)`, as the HTTP/2, HTTP/3 and unified client's do; `on_wire` is what `request_bytes > 0` said. |
+| `h1_exchange_failure` | Returns the new `H1_Failure` struct (`http`, `decode`) instead of two values. |
+| `h1_exchange_detach` | Returns `(H1_Upgrade, bool)`; false (was a zero `H1_Upgrade`) before the exchange is done. |
 | `H3_Request` | Fields in the order `method, scheme, authority, path, protocol` (was `method, path, authority, scheme`), and `allocator, user, closed, reset` last. Named struct literals need no change. |
 
 ### New names
@@ -40,6 +46,7 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | Name | What it does |
 | --- | --- |
 | `dial_wait(s)`, `accept_tls_wait(s)` | Arm what `dial_finish` and `accept_tls_finish` wait for, with the dial's or the handshake's deadline. Both `*_finish` procs now drive the Stream themselves. |
+| `h1_exchange_cancel(x)` | Abandons an HTTP/1.1 exchange: later calls fail `.Cancelled` and it is not reusable. The `h1_exchange_*` calls that move bytes drive the Stream themselves. |
 | `h3_listener_cancel(l)` | The listener task's on_cancel: closes the listener at once (the first half of the old `h3_listener_close`); `h3_listener_destroy` frees the rest. |
 | `h3_tunnel_destroy(t)` | Frees an HTTP/3 client tunnel now, resetting it with H3_REQUEST_CANCELLED when it is still open; nothing for a tunnel that already freed itself. |
 

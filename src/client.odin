@@ -557,7 +557,7 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 		if x._error.kind != .None {
 			return 0, x._error
 		}
-		n, error = h1_request_write(&x._h1, data)
+		n, error = h1_exchange_write(&x._h1, data)
 	case .H2:
 		n, error = h2_exchange_write(&x._h2, data)
 	case .H3:
@@ -585,7 +585,7 @@ client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = ni
 		if x._error.kind != .None {
 			return x._error
 		}
-		error = h1_request_finish(&x._h1, trailers)
+		error = h1_exchange_finish(&x._h1, trailers)
 	case .H2:
 		error = h2_exchange_finish(&x._h2, trailers)
 	case .H3:
@@ -614,7 +614,7 @@ client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 		if x._error.kind != .None {
 			return {}, x._error
 		}
-		head, error := h1_response_head(&x._h1)
+		head, error := h1_exchange_head(&x._h1)
 		if error.kind != .None {
 			return {}, error
 		}
@@ -652,7 +652,7 @@ client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 		if x._error.kind != .None {
 			return 0, x._error
 		}
-		return h1_response_read(&x._h1, buffer)
+		return h1_exchange_read(&x._h1, buffer)
 	case .H2:
 		return h2_exchange_read(&x._h2, buffer)
 	case .H3:
@@ -773,8 +773,7 @@ client_exchange_sent :: proc(x: ^Client_Exchange) -> (on_wire: bool, response_st
 	}
 	#partial switch x._state {
 	case .HTTP1:
-		bytes, started := h1_exchange_sent(&x._h1)
-		return bytes > 0, started
+		return h1_exchange_sent(&x._h1)
 	case .H2:
 		return h2_exchange_sent(&x._h2)
 	case .H3:
@@ -796,7 +795,8 @@ client_exchange_failure :: proc(x: ^Client_Exchange) -> Client_Failure {
 	#partial switch x._state {
 	case .HTTP1:
 		failure.protocol = .HTTP1
-		failure.http, failure.decode = h1_exchange_failure(&x._h1)
+		h1 := h1_exchange_failure(&x._h1)
+		failure.http, failure.decode = h1.http, h1.decode
 	case .H2:
 		failure.protocol = .H2
 		failure.h2 = h2_exchange_failure(&x._h2)
@@ -1253,7 +1253,7 @@ client_stale :: proc(conn: ^Client_Connection) -> bool {
 client_h1_wait :: proc(c: ^Client, x: ^Client_Exchange) -> Resume_Result {
 	h1 := &x._h1
 	if x._replay {
-		error := h1_request_finish(h1)
+		error := h1_exchange_finish(h1)
 		if error.kind != .Pending {
 			x._replay = false
 			c._changed = true

@@ -69,6 +69,7 @@ H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
 H1_DEFAULT_MAX_REQUESTS	const	100
 H1_DEFAULT_TIMEOUT	const	5 * time.Second
 H1_Exchange	struct	struct
+H1_Failure	struct	struct
 H1_Handler	type	#type proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result
 H1_Request	struct	struct
 H1_Response	struct	struct
@@ -301,20 +302,21 @@ finish_connect	alias	rt.finish_connect
 finish_dns	alias	rt.finish_dns
 finish_dns_connect	alias	rt.finish_dns_connect
 h1_exchange_begin	proc	proc(
+h1_exchange_cancel	proc	proc(x: ^H1_Exchange)
+h1_exchange_check	proc	proc(request: ^http.Request, content_length: i64) -> http.Error
 h1_exchange_destroy	proc	proc(x: ^H1_Exchange)
-h1_exchange_detach	proc	proc(x: ^H1_Exchange) -> H1_Upgrade
-h1_exchange_failure	proc	proc(x: ^H1_Exchange) -> (http.Error, Coding_Decode_Error)
+h1_exchange_detach	proc	proc(x: ^H1_Exchange) -> (H1_Upgrade, bool)
+h1_exchange_failure	proc	proc(x: ^H1_Exchange) -> H1_Failure
+h1_exchange_finish	proc	proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error
+h1_exchange_head	proc	proc(x: ^H1_Exchange) -> (H1_Response, Error)
+h1_exchange_read	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error)
 h1_exchange_reusable	proc	proc(x: ^H1_Exchange) -> bool
-h1_exchange_sent	proc	proc(x: ^H1_Exchange) -> (request_bytes: u64, response_started: bool)
+h1_exchange_sent	proc	proc(x: ^H1_Exchange) -> (on_wire: bool, response_started: bool)
 h1_exchange_wait	proc	proc(x: ^H1_Exchange) -> Error
-h1_request_check	proc	proc(request: ^http.Request, content_length: i64) -> http.Error
-h1_request_finish	proc	proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error
+h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 h1_request_read	proc	proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error)
-h1_request_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 h1_respond	proc	proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error
 h1_respond_upgrade	proc	proc(c: ^H1_Server_Connection, headers: []http.Header) -> Error
-h1_response_head	proc	proc(x: ^H1_Exchange) -> (H1_Response, Error)
-h1_response_read	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error)
 h1_server_begin	proc	proc(
 h1_server_destroy	proc	proc(c: ^H1_Server_Connection)
 h1_server_failure	proc	proc(c: ^H1_Server_Connection) -> http.Error
