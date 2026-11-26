@@ -42,8 +42,6 @@ coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gz
 // strongest level (for assets encoded once) over a quick one (per request).
 // Scratch space comes from the process heap, so an arena allocator is charged
 // only for the result.
-// Lifted from Saba core/content_coding.odin:47-131 (encode_smaller,
-// brotli_compress, gzip_compress).
 coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false) -> []u8 {
 	if allocator.procedure == nil || len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT {
 		return nil
@@ -117,8 +115,6 @@ Body_Encoder :: struct {
 // is left as it was; .Invalid_Config for Identity, a negative max_output or a
 // gzip_level outside 0-10; .Allocation_Failed when the state cannot be
 // allocated. Any other failure leaves e zero.
-// Lifted from Saba core/content_coding.odin:528-628 (Coding_Stream and its
-// encoder adapters).
 body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Error {
 	if e == nil {
 		return {kind = .Invalid_Config}

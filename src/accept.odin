@@ -118,7 +118,6 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		return stream_unwind(s, {kind = .Allocation_Failed, allocation_cause = allocation})
 	}
 
-	// Lifted from Saba's tls_begin (src/core/connection.odin:817-891).
 	server := tls_api.Server_Async_Config {
 		store = config.store,
 		handshake_timeout = accept_default(config.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT),

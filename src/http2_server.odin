@@ -876,7 +876,7 @@ h2_tunnel_wake_at :: proc(t: ^H2_Tunnel, deadline: Deadline) {
 
 // ---------------------------------------------------------------------------
 // The connection core both HTTP/2 facades share (the server here, the client
-// in plan 022): the engine, the Stream, the ingress buffer, the event pump,
+// in http2_client.odin): the engine, the Stream, the ingress buffer, the event pump,
 // the tunnel registry, flush, lifecycle, reaping, output writing and the
 // waits. A role plugs in through H2_Driver_Hooks.
 
@@ -1018,7 +1018,7 @@ H2_Tunnel_State :: struct {
 	input:                                      H2_Input,
 	step:                                       H2_Tunnel_Step,
 	step_user:                                  rawptr,
-	// Client only (plan 022): the response head has not arrived. Reads and
+	// Client only: the response head has not arrived. Reads and
 	// writes are .Pending; a non-2xx head closes the tunnel.
 	head_pending:                               bool,
 	// Client only: a non-2xx head closed it. The stream's events go to the
@@ -1110,7 +1110,7 @@ h2_driver_destroy :: proc(d: ^H2_Driver) {
 		}
 	}
 	if d.engine_ready {
-		// Saba h2_destroy (core/http2.odin:207-221): end every borrow first.
+		// End every borrow first.
 		if view, borrowed := http2.connection_output_front(&d.engine); borrowed {
 			_ = http2.connection_output_advance(&d.engine, view.token, 0)
 		}
@@ -1995,7 +1995,7 @@ h2_tunnel_readiness :: proc(state: ^H2_Tunnel_State) -> H2_Tunnel_Readiness {
 	}
 }
 
-// Client only (plan 022): the response head of a tunnel arrived. A 2xx opens
+// Client only: the response head of a tunnel arrived. A 2xx opens
 // it; anything else closes it.
 @(private)
 h2_tunnel_head_received :: proc(state: ^H2_Tunnel_State, status: int) {
@@ -2084,7 +2084,6 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	   result.response_timeout < 0 {
 		return result, limits, false
 	}
-	// Saba h2_stream_allowance and h2_begin (core/http2.odin:90-129).
 	if streams, managed, ok := h2_scope_streams(config.scope, config.connection_limits); !ok {
 		return result, limits, false
 	} else if managed {
@@ -2904,7 +2903,7 @@ h2_response_fields :: proc(
 	return fields[:count], true
 }
 
-// One pass of the resume loop (plan 021, design: steps 2-6 after the drive).
+// One pass of the resume loop, run after the connection has been driven.
 @(private)
 h2_server_pass :: proc(s: ^H2_Server) -> bool {
 	d := &s._driver

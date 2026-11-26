@@ -2258,7 +2258,7 @@ ws_refusal :: proc(failure: websocket.Upgrade_Error, extended: bool) -> WS_Refus
 	return refusal
 }
 
-// Origin and subprotocol policy (Saba websocket.odin:951-980): the selected
+// Origin and subprotocol policy: the selected
 // subprotocol, or a refusal.
 @(private)
 ws_policy_apply :: proc(policy: WS_Accept_Policy, upgrade: websocket.Upgrade_Request) -> (string, WS_Refusal) {

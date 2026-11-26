@@ -35,15 +35,14 @@ import "http"
 import "http/exchange"
 import v1 "http/v1"
 
-// Saba REQUEST_HEADER_LIMIT, core/request.odin:16.
+// The longest request head accepted by default.
 H1_DEFAULT_HEAD_BYTES :: 8 * mem.Kilobyte
-// Saba DEFAULT_KEEP_ALIVE_REQUESTS, core/connection.odin:1340.
+// Requests served on one connection by default.
 H1_DEFAULT_MAX_REQUESTS :: 100
-// Saba REQUEST_HEADER_TIMEOUT, REQUEST_BODY_TIMEOUT and RESPONSE_SEND_TIMEOUT,
-// core/connection.odin:1284-1286.
+// The default head, body and write timeouts.
 H1_DEFAULT_TIMEOUT :: 5 * time.Second
 
-// The longest timeout a configuration may name (Saba MAX_SERVER_TIMEOUT).
+// The longest timeout a configuration may name.
 @(private)
 H1_MAX_TIMEOUT :: 24 * time.Hour
 
@@ -83,9 +82,8 @@ H1_Server_Config :: struct {
 	// Stall windows for the request body and the response, re-armed by every
 	// byte of progress. Zero is H1_DEFAULT_TIMEOUT.
 	body_timeout, write_timeout:        time.Duration,
-	// Bytes per second a transfer must average after its first stall window
-	// (Saba MIN_TRANSFER_RATE, core/server.odin:683-786): a peer that trickles is
-	// cut off once it falls behind. Zero is off.
+	// Bytes per second a transfer must average after its first stall window:
+	// a peer that trickles is cut off once it falls behind. Zero is off.
 	min_transfer_rate:                  int,
 	// Never send 100 Continue. The zero value sends it before the first body read
 	// of a request that expects it, as Saba does.
@@ -1322,7 +1320,7 @@ h1_transfer_begin :: proc(c: ^H1_Server_Connection, t: ^H1_Transfer, stall: time
 
 // Re-arms the transfer's window after count bytes of progress: one stall
 // window, but never past the point where the bytes moved so far fall below
-// min_transfer_rate on average (Saba transfer_window, core/server.odin:757).
+// min_transfer_rate on average.
 @(private)
 h1_transfer_progress :: proc(c: ^H1_Server_Connection, t: ^H1_Transfer, count: int) {
 	if t.started == {} {
@@ -1381,7 +1379,7 @@ h1_request_upgrade :: proc(headers: []http.Header) -> string {
 
 // HTTP/1.0 closes after each exchange (its keep-alive extension is not
 // offered); so does a Connection field naming close, or one that is not a
-// clean token list (Saba request_wants_close, core/connection.odin:1375).
+// clean token list.
 @(private)
 h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 	if request.version == v1.HTTP_VERSION_1_0 {

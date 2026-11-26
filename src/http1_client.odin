@@ -192,7 +192,7 @@ h1_exchange_begin :: proc(
 		return stream_phase_error(stream)
 	}
 	if content_length == -1 {
-		// TODO: chunked uploads and request trailers (plan 026 finding F1).
+		// TODO: chunked uploads and request trailers are not supported.
 		return {kind = .Unsupported}
 	}
 	if content_length < -1 || len(request.body) > 0 || len(request.trailers) > 0 {

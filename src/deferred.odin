@@ -46,8 +46,6 @@ Deferred_Producer :: struct {
 // Ties d to task on r. task must be the task that will poll d; it may still be
 // unregistered (a wake before registration is lost, but the completion is not).
 // .Already_Initialized if d has begun and not ended.
-// Lifted from the signal handling of Saba offload/response.odin:81-115 and
-// surf async/coordinator.odin:20-24, 55-79.
 deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	if d == nil || r == nil || task == nil {
 		return {kind = .Invalid_Config}
@@ -147,7 +145,6 @@ deferred_destroy :: proc(d: ^Deferred) {
 // deadline_to_tick; zero means none. scope and unmanaged_bytes are passed to
 // offload_submit_scoped. On success work is transferred to the pool; on an
 // error both work and d are unchanged.
-// Lifted from Saba offload/response.odin:89-115 (start).
 offload_submit_deferred :: proc(
 	p: ^Offload_Pool,
 	d: ^Deferred,
