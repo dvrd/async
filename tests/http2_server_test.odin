@@ -1,0 +1,199 @@
+package async
+
+import "core:mem"
+import "core:testing"
+import "core:time"
+import budget "budget"
+import http "http"
+import hpack "http/hpack"
+import http2 "http/v2"
+
+@(test)
+h2_server_default_limits_are_valid :: proc(t: ^testing.T) {
+	testing.expect_value(t, http2.limits_validate(H2_SERVER_DEFAULT_LIMITS).kind, http2.Error_Kind.None)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.streams, 100)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.reserved_streams, 0)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.work_per_feed, 32768)
+}
+
+// A zero configuration takes every default.
+@(test)
+h2_server_config_defaults :: proc(t: ^testing.T) {
+	config, limits, valid := h2_server_config_resolve({})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits, H2_SERVER_DEFAULT_LIMITS)
+	testing.expect(t, config.allocator.procedure != nil)
+	testing.expect_value(t, config.ingress_bytes, 16 * mem.Kilobyte)
+	testing.expect_value(t, config.idle_timeout, 5 * time.Second)
+	testing.expect_value(t, config.settings_timeout, 10 * time.Second)
+	testing.expect_value(t, config.body_timeout, 30 * time.Second)
+	testing.expect_value(t, config.response_timeout, 5 * time.Second)
+	resolved, present := config.limits.?
+	testing.expect(t, present && resolved == limits)
+}
+
+@(test)
+h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
+	broken := H2_SERVER_DEFAULT_LIMITS
+	broken.frame_payload_bytes = 0
+	for config in ([]H2_Server_Config {
+			{ingress_bytes = 8},
+			{ingress_bytes = -1},
+			{idle_timeout = -time.Second},
+			{settings_timeout = -time.Second},
+			{body_timeout = -time.Second},
+			{response_timeout = -time.Second},
+			{limits = broken},
+		}) {
+		_, _, valid := h2_server_config_resolve(config)
+		testing.expectf(t, !valid, "%v is invalid", config)
+	}
+}
+
+// A managed scope lowers the stream allowance to its stream limit and scales
+// the body buffers with it (Saba h2_begin).
+@(test)
+h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
+	scope, error := budget.create_root({bytes = 1 << 30, streams = 10, jobs = 1})
+	testing.expect_value(t, error, budget.Error.None)
+	defer budget.release_scope(&scope)
+
+	_, limits, valid := h2_server_config_resolve({scope = scope})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits.streams, 10)
+	testing.expect_value(t, limits.body_chunks, 20)
+	testing.expect_value(t, limits.retained_body_bytes, 2 * 10 * 16384)
+
+	// A scope that allows more streams than the limits keeps the limits'.
+	wide, wide_error := budget.create_root({bytes = 1 << 30, streams = 1000, jobs = 1})
+	testing.expect_value(t, wide_error, budget.Error.None)
+	defer budget.release_scope(&wide)
+	_, kept, kept_valid := h2_server_config_resolve({scope = wide})
+	testing.expect(t, kept_valid)
+	testing.expect_value(t, kept.streams, 100)
+}
+
+// Names are lowercased, connection fields and content-length dropped, and
+// content-length written from the head.
+@(test)
+h2_response_fields_filter_and_add_content_length :: proc(t: ^testing.T) {
+	fields: [8]hpack.Field
+	names: [256]u8
+	headers := []http.Header {
+		{"Content-Type", "text/plain"},
+		{"Connection", "close"},
+		{"Content-Length", "99"},
+		{"Transfer-Encoding", "chunked"},
+		{"X-Custom", "Value"},
+	}
+	result, ok := h2_response_fields(fields[:], names[:], 200, headers, 5, true, "GET")
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 4)
+	if len(result) == 4 {
+		testing.expect_value(t, result[0].name, ":status")
+		testing.expect_value(t, result[0].value, "200")
+		testing.expect_value(t, result[1].name, "content-type")
+		testing.expect_value(t, result[1].value, "text/plain")
+		testing.expect_value(t, result[2].name, "x-custom")
+		testing.expect_value(t, result[2].value, "Value")
+		testing.expect_value(t, result[3].name, "content-length")
+		testing.expect_value(t, result[3].value, "5")
+	}
+}
+
+// HEAD keeps the representation's length; 204 and 304 carry none, nor does a
+// head of unknown length (-1).
+@(test)
+h2_response_fields_content_length_rules :: proc(t: ^testing.T) {
+	fields: [4]hpack.Field
+	names: [64]u8
+	for item in ([]struct {
+			status: int,
+			length: i64,
+			method: string,
+			want:   bool,
+		} {
+			{200, 10, "HEAD", true},
+			{200, 0, "GET", true},
+			{200, -1, "GET", false},
+			{204, 0, "GET", false},
+			{304, 10, "GET", false},
+		}) {
+		result, ok := h2_response_fields(fields[:], names[:], item.status, nil, item.length, true, item.method)
+		testing.expect(t, ok)
+		has := false
+		for field in result {
+			has = has || field.name == "content-length"
+		}
+		testing.expectf(t, has == item.want, "%v: content-length %v", item, has)
+	}
+}
+
+// Trailers (status 0) carry no :status, and a section that does not fit fails.
+@(test)
+h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
+	fields: [3]hpack.Field
+	names: [32]u8
+	result, ok := h2_response_fields(fields[:], names[:], 0, []http.Header{{"Grpc-Status", "0"}}, -1, false)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 1)
+	if len(result) == 1 {
+		testing.expect_value(t, result[0].name, "grpc-status")
+	}
+
+	_, too_many := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a", "1"}, {"b", "2"}, {"c", "3"}}, -1, false)
+	testing.expect(t, !too_many)
+	_, too_long := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a-very-long-header-name-indeed-yes", "1"}}, -1, false)
+	testing.expect(t, !too_long)
+}
+
+@(test)
+h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&r).kind == .None)
+	handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		return .Done
+	}
+	s: H2_Server
+	task := Task {
+		runtime = &r,
+	}
+	stream: Stream
+
+	testing.expect_value(t, h2_server_begin(nil, &task, &stream, {}, handler, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, nil, &stream, {}, handler, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, nil, {}, handler, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, nil, nil).kind, Error_Kind.Invalid_Config)
+	// The test thread runs no task.
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil).kind, Error_Kind.Wrong_Task)
+}
+
+// Calls on a server or tunnel that was never begun fail without touching
+// anything.
+@(test)
+h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
+	s: H2_Server
+	buffer: [4]u8
+	_, read := h2_request_read(&s, {}, buffer[:])
+	testing.expect_value(t, read.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_respond(&s, {}, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_respond_trailers(&s, {}, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
+	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
+	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
+	h2_server_shutdown(&s, {})
+	h2_server_destroy(&s)
+
+}
+
+@(test)
+h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
+	a := Deadline{at = 10, epoch = 1}
+	b := Deadline{at = 20, epoch = 1}
+	testing.expect_value(t, h2_earlier(a, b), a)
+	testing.expect_value(t, h2_earlier(b, a), a)
+	testing.expect_value(t, h2_earlier({}, b), b)
+	testing.expect_value(t, h2_earlier(a, {}), a)
+	testing.expect_value(t, h2_earlier({}, {}), Deadline{})
+}
