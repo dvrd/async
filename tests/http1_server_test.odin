@@ -38,6 +38,11 @@ Fixture :: struct {
 	hold:        bool,
 	// Answer after a Deferred completes (h1_request_defer).
 	defer_it:    bool,
+	// Answer 200 with stream_total body bytes, produced as the exchange has
+	// room, and shrink both socket buffers to a few KiB (a stalled reader).
+	stream_total: int,
+	streamed:    int,
+	streaming:   bool,
 	// on_cancel returns h1_server_cancel.
 	use_cancel:  bool,
 	// Per request.
@@ -95,6 +100,33 @@ fixture_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: ra
 	if f.hold {
 		sync.atomic_store(&f.holding, true)
 		return .Waiting
+	}
+	if f.stream_total > 0 {
+		if !f.streaming {
+			f.streaming = true
+			assert(exchange.init(&f.x, .GET, {max_body_bytes = i64(f.stream_total)}).kind == .None)
+			assert(exchange.respond(&f.x, {status = 200, content_length = i64(f.stream_total)}).kind == .None)
+			assert(h1_respond(c, &f.x).kind == .None)
+		}
+		for f.streamed < f.stream_total {
+			size := min(16 << 10, f.stream_total - f.streamed)
+			chunk, error := owned.allocate(size)
+			assert(error.kind == .None)
+			#partial switch exchange.submit(&f.x, &chunk) {
+			case .Accepted:
+				f.streamed += size
+				continue
+			case .Backpressure:
+				owned.destroy(&chunk)
+				return .Waiting
+			}
+			owned.destroy(&chunk)
+			f.in_request = false
+			return .Done
+		}
+		assert(exchange.finish(&f.x).kind == .None)
+		f.in_request = false
+		return .Done
 	}
 	if f.defer_it && !f.deferred {
 		// Completed at once: the wake alone must bring the handler back.
@@ -206,6 +238,10 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 	accepted, _, accept_error := net.accept_tcp(listener)
 	assert(accept_error == .None)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+	if f.stream_total > 0 {
+		assert(net.set_option(client, .Receive_Buffer_Size, 4096) == .None)
+		assert(net.set_option(accepted, .Send_Buffer_Size, 4096) == .None)
+	}
 
 	f.r = r
 	f.task = {
@@ -646,6 +682,163 @@ h1_server_shutdown_deadline_ends_an_open_request :: proc(t: ^testing.T) {
 	testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
 	testing.expect_value(t, f.failure.kind, http.Error_Kind.Deadline_Failed)
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 5 * time.Second, "ended after %v", elapsed)
+}
+
+// Waits for the connection task to finish on its own, and returns how long it
+// took from start. The client socket stays open meanwhile, so the end is the
+// server's doing and not a close by the peer.
+@(private = "file")
+wait_for_server_end :: proc(f: ^Fixture, start: time.Tick, limit: time.Duration) -> time.Duration {
+	for sync.atomic_load(&f.step) != .Finished && time.tick_since(start) < limit {
+		time.sleep(time.Millisecond)
+	}
+
+	return time.tick_since(start)
+}
+
+// A peer that stops inside the head: after head_timeout the connection answers
+// 408 and closes, and h1_server_failure says .Timeout (docs/errors.md row 15)
+// with .Deadline_Failed as the HTTP detail. The handler never saw a request.
+@(test)
+h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status = 200
+	f.config = {head_timeout = 100 * time.Millisecond}
+	@(static) elapsed: time.Duration
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		start := time.tick_now()
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		elapsed = time.tick_since(start)
+		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
+	})
+	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
+	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.failure.kind, http.Error_Kind.Deadline_Failed)
+	testing.expect_value(t, f.requests, 0)
+}
+
+// A peer that stops inside the body: h1_request_read fails with .Timeout after
+// body_timeout, the connection answers 408 and closes.
+@(test)
+h1_server_body_timeout_fails_the_read :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.read_body = 200, true
+	f.config = {body_timeout = 100 * time.Millisecond}
+	@(static) elapsed: time.Duration
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		start := time.tick_now()
+		send_all(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		elapsed = time.tick_since(start)
+		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
+	})
+	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
+	testing.expect_value(t, f.read_error.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.received_n, 3)
+	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.failure.kind, http.Error_Kind.Deadline_Failed)
+}
+
+// A peer that never reads the response: once the socket buffers are full the
+// write stalls, and write_timeout ends the connection with .Timeout. The
+// client socket stays open, so the server ended it.
+@(test)
+h1_server_write_timeout_ends_the_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.stream_total = 32 << 20
+	f.config = {write_timeout = 200 * time.Millisecond}
+	@(static) fixture: ^Fixture
+	@(static) elapsed: time.Duration
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		start := time.tick_now()
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		elapsed = wait_for_server_end(fixture, start, 5 * time.Second)
+	})
+	testing.expectf(t, elapsed >= 150 * time.Millisecond && elapsed < 3 * time.Second, "ended after %v", elapsed)
+	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.failure.kind, http.Error_Kind.Deadline_Failed)
+}
+
+// A trickling peer that never stalls for body_timeout: one byte every 40 ms
+// re-arms the 200 ms window each time, and only min_transfer_rate (the stall
+// window plus what the rate allows for the bytes so far) cuts it.
+@(test)
+h1_server_min_transfer_rate_cuts_a_trickle :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.read_body = 200, true
+	f.config = {body_timeout = 200 * time.Millisecond, min_transfer_rate = 100}
+	@(static) elapsed: time.Duration
+	@(static) sent: int
+	sent = 0
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		start := time.tick_now()
+		send_all(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4000\r\n\r\n")
+		one := "x"
+		for sent < 100 {
+			n, error := net.send_tcp(client, transmute([]u8)one)
+			if error != nil || n != 1 {
+				break
+			}
+			sent += 1
+			time.sleep(40 * time.Millisecond)
+		}
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		elapsed = time.tick_since(start)
+		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
+	})
+	testing.expectf(t, sent < 100, "the server never cut the trickle: %d bytes sent", sent)
+	testing.expectf(t, elapsed >= 200 * time.Millisecond && elapsed < 3 * time.Second, "cut after %v", elapsed)
+	testing.expect_value(t, f.read_error.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+}
+
+// h1_server_shutdown with a request in flight lets the request finish: the
+// response goes out and then the connection closes, without a failure, well
+// before the shutdown deadline.
+@(test)
+h1_server_shutdown_lets_an_open_request_finish :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body, f.hold = 200, -2, "ok", true
+	@(static) fixture: ^Fixture
+	@(static) elapsed: time.Duration
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /held HTTP/1.1\r\nHost: a\r\n\r\n")
+		for !sync.atomic_load(&fixture.holding) {
+			time.sleep(time.Millisecond)
+		}
+		start := time.tick_now()
+		h1_server_shutdown(&fixture.conn, deadline_after(fixture.r, 10 * time.Second))
+		// The request is not cut while it is open.
+		time.sleep(50 * time.Millisecond)
+		testing.expect(t, sync.atomic_load(&fixture.step) == .Serve, "the connection ended with its request open")
+		sync.atomic_store(&fixture.hold, false)
+		testing.expect(t, wake(fixture.r, &fixture.task))
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		elapsed = time.tick_since(start)
+		testing.expectf(t, len(got) >= 15 && got[:15] == "HTTP/1.1 200 OK", "got %q", got)
+		testing.expectf(t, got[len(got) - 2:] == "ok", "got %q", got)
+	})
+	testing.expect(t, elapsed < 5 * time.Second, "the request waited for the deadline")
+	testing.expect_value(t, f.ended.kind, Error_Kind.None)
+	testing.expect_value(t, f.failure.kind, http.Error_Kind.None)
+	testing.expect_value(t, f.stats.requests, u64(1))
 }
 
 // h1_request_defer wakes the connection, which calls the handler again; the
