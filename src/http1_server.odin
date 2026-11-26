@@ -1064,6 +1064,9 @@ h1_request_end :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more
 		c._requests >= c._config.max_requests ||
 		sync.atomic_load(&c._shutdown)
 	h1_request_release(c)
+	// No request is held any more: a close now must not call the handler again
+	// with request.closed (its request returned .Done).
+	c._phase = .Head
 	if close {
 		return h1_server_close(c), false
 	}
@@ -1076,7 +1079,6 @@ h1_request_end :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more
 		c._used = 0
 	}
 	c._at, c._staged_at, c._staged_used = 0, 0, 0
-	c._phase = .Head
 	c._idle = deadline_after(c._runtime, c._config.idle_timeout)
 	if c._used > 0 {
 		c._head = deadline_after(c._runtime, c._config.head_timeout)

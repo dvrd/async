@@ -68,6 +68,8 @@ Fixture :: struct {
 	prefetched_n: int,
 	holding:     bool,
 	closed_seen: bool,
+	// How many calls carried request.closed.
+	closed_calls: int,
 	reset_seen:  bool,
 	deferred:    bool,
 	defer_error: Error,
@@ -82,6 +84,7 @@ fixture_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: ra
 	if request.closed {
 		// The connection ended the request: the last call.
 		f.closed_seen, f.reset_seen = true, request.reset
+		f.closed_calls += 1
 		f.in_request = false
 		return .Done
 	}
@@ -651,6 +654,7 @@ h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, f.requests, 1)
 	testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
+	testing.expect_value(t, f.closed_calls, 1)
 	testing.expect(t, f.cancel_done, "h1_server_cancel finished")
 }
 
@@ -839,6 +843,7 @@ h1_server_shutdown_lets_an_open_request_finish :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.ended.kind, Error_Kind.None)
 	testing.expect_value(t, f.failure.kind, http.Error_Kind.None)
 	testing.expect_value(t, f.stats.requests, u64(1))
+	testing.expect(t, !f.closed_seen, "a request that finished before the shutdown gets no closed call")
 }
 
 // h1_request_defer wakes the connection, which calls the handler again; the
@@ -858,6 +863,42 @@ h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
 	testing.expect(t, !f.closed_seen, "a request that ended normally gets no closed call")
 	_, refused := h1_request_defer(&f.conn)
 	testing.expect_value(t, refused.kind, Error_Kind.Not_Initialized)
+}
+
+// A request whose handler returned .Done is finished: the connection closing
+// after it (Connection: close) does not call the handler again with
+// request.closed (H1_Handler's doc).
+@(test)
+h1_server_finished_request_gets_no_closed_call :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+		buffer: [256]u8
+		_ = read_to_end(client, buffer[:])
+	})
+	testing.expect(t, !f.closed_seen, "a request that finished gets no closed call")
+	testing.expect_value(t, f.requests, 1)
+}
+
+// As above, when max_requests ends the connection after its last request.
+@(test)
+h1_server_last_request_of_max_requests_gets_no_closed_call :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	f.config = {max_requests = 1}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expectf(t, len(got) >= 15 && got[:15] == "HTTP/1.1 200 OK", "got %q", got)
+	})
+	testing.expect(t, !f.closed_seen, "the last request max_requests allows gets no closed call")
+	testing.expect_value(t, f.stats.requests, u64(1))
 }
 
 // A managed scope with zero connection and request limits charges the server
