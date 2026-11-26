@@ -1,6 +1,6 @@
 package connection
 
-import async ".."
+import async "../runtime"
 import "core:net"
 import "core:sync"
 import "core:testing"
