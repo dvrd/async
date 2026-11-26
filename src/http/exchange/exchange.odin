@@ -68,7 +68,8 @@ Exchange :: struct {
 	_body:            owned.Queue,
 	_body_allowed:    bool,
 	_managed:         bool,
-	_binding:         budget.Binding,
+	// The exchange's operation: its scope and the Binding that charges it.
+	_tree:            budget.Scope_Tree,
 	_stream:          budget.Lease,
 	_charges:         []budget.Lease,
 	_admission_error: budget.Error,
@@ -448,13 +449,13 @@ active :: proc(exchange: ^Exchange) -> bool {
 release_storage :: proc(exchange: ^Exchange) {
 	queue := exchange._body
 	headers, storage, allocator := exchange._head.headers, exchange._head_storage, exchange._allocator
-	charges, binding, stream := exchange._charges, exchange._binding, exchange._stream
+	charges, tree, stream := exchange._charges, exchange._tree, exchange._stream
 	exchange._body = {}
 	exchange._head = {}
 	exchange._head_storage = nil
 	exchange._allocator = {}
 	exchange._charges = nil
-	exchange._binding = {}
+	exchange._tree = {}
 	exchange._stream = {}
 	exchange._managed = false
 	// All owners detach before callbacks; reentrant teardown is harmless.
@@ -470,7 +471,7 @@ release_storage :: proc(exchange: ^Exchange) {
 		delete(charges, allocator)
 	}
 
-	budget.binding_release(&binding)
+	budget.scope_tree_close(&tree)
 	budget.release(&stream)
 }
 
@@ -491,26 +492,13 @@ prepare_resources :: proc(item: ^Exchange) -> Error {
 		return {kind = .Budget_Rejected, budget = error}
 	}
 	item._stream = lease
-	binding: budget.Binding
-	allocation: budget.Allocator_Error
-
-	if budget.is_managed_allocator(item._allocator) {
-		scope, valid := budget.allocator_scope(item._allocator)
-		if !valid || !budget.covers(scope, item._config.scope) {
-			return {kind = .Invalid_Config}
-		}
-		binding, allocation = budget.retain_allocator(item._allocator)
-	} else {
-		if .Free not_in mem.query_features(item._allocator) {
-			return {kind = .Invalid_Config}
-		}
-		binding, allocation = budget.create(item._config.scope, {backing = item._allocator})
-	}
-
+	// A managed allocator must already charge a scope covering the exchange's;
+	// any other allocator gets a Binding on the exchange's scope.
+	allocator, allocation := budget.scope_tree_adopt_operation(&item._tree, item._config.scope, item._allocator)
 	if allocation.kind != .None {
 		return resource_error(allocation)
 	}
-	item._binding, item._allocator = binding, budget.allocator(binding)
+	item._allocator = allocator
 
 	return {}
 }
@@ -521,24 +509,13 @@ allocate_slice :: proc(item: ^Exchange, $T: typeid, count: int) -> ([]T, Error) 
 		return nil, {kind = .Invalid_Config}
 	}
 
-	if item._managed {
-		bytes, error := budget.allocate(item._binding, count * size_of(T), align_of(T))
-		if error.kind != .None {
-			return nil, resource_error(error)
-		}
-		return (cast([^]T)raw_data(bytes))[:count], {}
+	// A managed allocator reports the scope's refusal rather than Out_Of_Memory.
+	bytes, error := budget.allocate_pinned(item._allocator, count * size_of(T), align_of(T))
+	if error.kind != .None {
+		return nil, resource_error(error)
 	}
 
-	data, error := make([]T, count, item._allocator)
-	if error != nil {
-		return nil, {kind = .Allocation_Failed, allocation = error}
-	}
-
-	if count > 0 && raw_data(data) == nil {
-		return nil, {kind = .Allocation_Failed, allocation = .Out_Of_Memory}
-	}
-
-	return data, {}
+	return (cast([^]T)raw_data(bytes))[:count], {}
 }
 
 @(private)

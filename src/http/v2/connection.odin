@@ -507,33 +507,14 @@ connection_bytes :: proc(s: ^Connection_State, size, alignment: int) -> ([]u8, E
 		return nil, {}
 	}
 
-	if s._resources._binding != (budget.Binding{}) {
-		storage, error := budget.allocate(s._resources._binding, size, alignment)
+	// s._allocator is the Binding's allocator whenever s._resources has one.
+	storage, error := budget.allocate_pinned(s._allocator, size, alignment)
 
-		if error.kind != .None {
-			return nil, resource_error(error)
-		}
-
-		return storage, {}
+	if error.kind != .None {
+		return nil, resource_error(error)
 	}
 
-	grant, error := s._allocator.procedure(s._allocator.data, .Alloc, size, alignment, nil, 0)
-	if error != nil ||
-	   raw_data(grant) == nil ||
-	   len(grant) != size ||
-	   uintptr(raw_data(grant)) % uintptr(alignment) != 0 {
-		if raw_data(grant) != nil {
-			_, _ = s._allocator.procedure(s._allocator.data, .Free, 0, alignment, raw_data(grant), len(grant))
-		}
-		if error == nil {
-			error = .Out_Of_Memory
-		}
-		return nil, {kind = .Allocation_Failed, allocation = error}
-	}
-
-	mem.zero_slice(grant)
-
-	return grant, {}
+	return storage, {}
 }
 
 // RFC8441 permission is directional: only a client that received the server's
@@ -943,48 +924,18 @@ resources_init :: proc(owner: ^Resources, scope: budget.Scope = {}, allocator :=
 		return {kind = .Invalid_Config}
 	}
 
-	retained: budget.Scope
-	binding: budget.Binding
-	selected := allocator
-
-	if scope != (budget.Scope{}) {
-		error: budget.Error
-		retained, error = budget.retain_scope(scope)
-
-		if error != .None {
-			return {kind = .Budget_Rejected, budget = error}
-		}
-	}
-
-	failure: budget.Allocator_Error
-
-	if budget.is_managed_allocator(allocator) {
-		if scope != (budget.Scope{}) {
-			current, valid := budget.allocator_scope(allocator)
-
-			if !valid || !budget.covers(current, scope) {
-				budget.release_scope(&retained)
-				return {kind = .Invalid_Config}
-			}
-		}
-
-		// The allocator stores a Binding pointer even when this component has
-		// no additional admission scope. Retain it before its caller retires.
-		binding, failure = budget.retain_allocator(allocator)
-	} else if scope != (budget.Scope{}) {
-		binding, failure = budget.create(scope, {backing = allocator})
-	}
+	// The scope is retained, never closed here. A managed allocator must charge
+	// a scope covering it and is retained even without a scope: the allocator
+	// stores a Binding pointer that must outlive its caller. Any other allocator
+	// gets a Binding on the scope.
+	tree: budget.Scope_Tree
+	selected, failure := budget.scope_tree_adopt_operation(&tree, scope, allocator)
 
 	if failure.kind != .None {
-		budget.release_scope(&retained)
 		return resource_error(failure)
 	}
 
-	if binding != (budget.Binding{}) {
-		selected = budget.allocator(binding)
-	}
-
-	owner^ = {owner, retained, binding, selected}
+	owner^ = {owner, tree.operation, tree.binding, selected}
 
 	return {}
 }
