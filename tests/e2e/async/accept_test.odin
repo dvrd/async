@@ -36,7 +36,7 @@ accept_tls_negotiates_h2 :: proc(t: ^testing.T) {
 	testing.expect_value(t, echoed, ECHO_BYTES)
 	testing.expect_value(t, peer_protocol(server), "h2")
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
-	testing.expect_value(t, server.error.kind, async.Error_Kind.None)
+	peer_expect_no_error(t, "server", server)
 	testing.expect(t, server.quiescent_at_done)
 	end_runtime(t, &r)
 	testing.expect(t, async.credential_store_destroy(store).kind == .None)

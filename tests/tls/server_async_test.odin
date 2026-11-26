@@ -723,6 +723,45 @@ server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
+// close_notify erases the peer's read key. The cleared key must not look like
+// one at its rekey bound: a KeyUpdate sent to a peer that has closed, and
+// often already shut its socket, makes it reset the connection, and the
+// server's own close_notify then fails.
+@(test)
+server_async_sends_nothing_after_the_peer_closes :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	at := len(stream.output)
+	tcp_test_record(&stream, &peer, .Alert, []u8{1, 0})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Peer_Closed))
+	testing.expect_value(t, len(stream.output), at)
+	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 0)
+
+	// Close sends exactly one record: the server's close_notify.
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect(t, len(stream.output) > at, "no close_notify sent")
+	plain: [128]u8
+	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
+	testing.expect_value(t, e, .None)
+	testing.expect_value(t, kind, .Alert)
+	testing.expect_value(t, string(body), "\x01\x00")
+	size := 5 + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
+	testing.expect_value(t, len(stream.output), at + size)
+}
+
 @(test)
 server_async_protocol_truncation_close_and_post_handshake_failure :: proc(t: ^testing.T) {
 	store := flight_test_store(t)

@@ -1412,8 +1412,12 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 	}
 	keys := server_async_keys(s)
 	// The peer reached its rekey bound: ask it once per key to update, before
-	// it reaches the abort bound where its records are refused.
-	if !s._peer_rekey_requested && keys.read.seq >= record_protection_limit(&keys.read) && record_protection_can_rekey(&keys.read) {
+	// it reaches the abort bound where its records are refused. A peer that sent
+	// close_notify has no key left: its cleared one is not at the bound.
+	if !s._peer_rekey_requested &&
+	   keys.read.initialized &&
+	   keys.read.seq >= record_protection_limit(&keys.read) &&
+	   record_protection_can_rekey(&keys.read) {
 		s._key_update_pending, s._key_update_request = true, true
 		s._peer_rekey_requested = true
 	}

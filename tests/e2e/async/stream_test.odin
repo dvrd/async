@@ -62,6 +62,9 @@ Peer :: struct {
 	begin_error:              async.Error,
 	finish_error:             async.Error,
 	error:                    async.Error,
+	// The TLS failure behind error, and the step it happened at.
+	tls_error:                async.TLS_Error,
+	failed_at:                Step,
 	// Set when the handshake first waits.
 	waiting:                  sync.Sema,
 	waited:                   bool,
@@ -104,7 +107,29 @@ peer_dial :: proc(p: ^Peer, r: ^async.Runtime) {
 peer_record :: proc(p: ^Peer, error: async.Error) {
 	if p.error.kind == .None {
 		p.error = error
+		p.failed_at = p.step
+		if p.step != .Begin && p.step != .Finished {
+			p.tls_error = async.stream_tls_error(&p.stream)
+		}
 	}
+}
+
+// Fails t with everything known about p's error when it has one.
+peer_expect_no_error :: proc(t: ^testing.T, name: string, p: ^Peer) {
+	testing.expectf(
+		t,
+		p.error.kind == .None,
+		"%s: %v at step %v (network_cause %v, system_code %d, tls %v); sent %d received %d echoed %d",
+		name,
+		p.error.kind,
+		p.failed_at,
+		p.error.network_cause,
+		p.error.system_code,
+		p.tls_error,
+		p.sent,
+		p.received,
+		p.echoed,
+	)
 }
 
 // Fails the exchange: teardown starts and the task waits for quiescence.

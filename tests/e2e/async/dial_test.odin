@@ -123,8 +123,8 @@ dial_tls_to_accept :: proc(t: ^testing.T) {
 
 	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
-	testing.expect_value(t, client.error.kind, async.Error_Kind.None)
-	testing.expect_value(t, server.error.kind, async.Error_Kind.None)
+	peer_expect_no_error(t, "client", client)
+	peer_expect_no_error(t, "server", server)
 	testing.expect_value(t, peer_protocol(client), "h2")
 	testing.expect_value(t, peer_protocol(server), "h2")
 	testing.expect_value(t, client.received, ECHO_BYTES)
