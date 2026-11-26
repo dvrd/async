@@ -128,6 +128,26 @@ header_name_valid :: proc(s: string) -> bool {
 
 	return true
 }
+// True for a response field that HTTP/2 and HTTP/3 forbid (RFC 9113 section
+// 8.2.2, RFC 9114 section 4.2): the connection-specific fields connection,
+// proxy-connection, keep-alive, upgrade, transfer-encoding and te, in any case,
+// and every name starting with ':', which only the adapter writes as a
+// pseudo-header. content-length is not listed: each adapter decides itself
+// whether it writes the field from the response head.
+response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
+	if len(name) > 0 && name[0] == ':' {
+		return true
+	}
+
+	for forbidden in ([?]string{"connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding", "te"}) {
+		if strings.equal_fold(name, forbidden) {
+			return true
+		}
+	}
+
+	return false
+}
+
 header_value_valid :: proc(s: string) -> bool {
 	for c in s {
 		if c < 32 && c != 9 || c == 127 {
