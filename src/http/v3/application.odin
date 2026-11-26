@@ -60,10 +60,26 @@ Request_Release :: #type proc(user: rawptr, request: ^Server_Request)
 
 // A source must produce exactly content_length bytes. False or early EOF fails
 // the request; the transport never retries the producer for bytes it accepted.
+//
+// With next set, read is not used and the body is pushed: next returns .Data
+// with bytes, .Pending when it has none yet (the request waits, and next is
+// asked again on a later pump), .End once the body is whole (bytes returned
+// with it are sent first), .Failed to cancel the request. content_length may
+// then be -1 (unknown): no content-length field is added, and the request's
+// own fields carry one or none. A known length must be met exactly. trailers,
+// when set, is asked once after .End and replaces Client_Request.trailers.
+Upload_Status :: enum {
+	Data,
+	Pending,
+	End,
+	Failed,
+}
 Upload_Source :: struct {
 	data:           rawptr,
 	read:           proc(data: rawptr, destination: []u8) -> (n: int, ok: bool),
 	content_length: i64,
+	next:           proc(data: rawptr, destination: []u8) -> (int, Upload_Status),
+	trailers:       proc(data: rawptr) -> []Field,
 }
 Client_Request :: struct {
 	body_sink:                 ^Body_Sink,
@@ -1530,8 +1546,18 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 		return false
 	}
 
-	if r.upload != nil && (len(r.body) > 0 || r.upload.read == nil || r.upload.content_length < 0) {
-		return false
+	if r.upload != nil {
+		if len(r.body) > 0 {
+			return false
+		}
+
+		if r.upload.next != nil {
+			if r.upload.content_length < -1 {
+				return false
+			}
+		} else if r.upload.read == nil || r.upload.content_length < 0 {
+			return false
+		}
 	}
 
 	// A field the section rules refuse is the caller's mistake, found before
@@ -1933,7 +1959,9 @@ client_application_request :: proc(c: ^Client) -> bool {
 			}
 		}
 
-		if !have_length {
+		pushed := c.request.upload != nil && c.request.upload.next != nil
+
+		if !have_length && !(pushed && c.request.upload.content_length < 0) {
 			n := i64(len(c.request.body))
 
 			if c.request.upload != nil {
@@ -2012,7 +2040,42 @@ client_application_request :: proc(c: ^Client) -> bool {
 		chunk: [1024]u8
 		n := 0
 
-		if c.request.upload != nil {
+		if upload := c.request.upload; upload != nil && upload.next != nil {
+			if !c.upload_ended {
+				status: Upload_Status
+				n, status = upload.next(upload.data, chunk[:])
+				failed := status == .Failed || n < 0 || n > len(chunk)
+
+				if !failed && upload.content_length >= 0 {
+					failed = i64(n) > upload.content_length - c.upload_read
+				}
+
+				if !failed && status == .End && upload.content_length >= 0 {
+					failed = c.upload_read + i64(n) != upload.content_length
+				}
+
+				if failed {
+					if stream := client_stream(c, c.want_id); stream != nil && c.adopted {
+						client_exchange_error(c, stream, .Source, "upload source", .H3_Request_Cancelled)
+						c.request_fin = true
+						return true
+					}
+
+					return client_fail(c, .Source, "upload source")
+				}
+
+				// Nothing yet: the request waits for the source.
+				if n == 0 && status != .End {
+					return true
+				}
+
+				if status == .End {
+					c.upload_ended = true
+				}
+
+				c.upload_read += i64(n)
+			}
+		} else if c.request.upload != nil {
 			left := c.request.upload.content_length - c.upload_read
 
 			if left > 0 {
@@ -2050,14 +2113,20 @@ client_application_request :: proc(c: ^Client) -> bool {
 			continue
 		}
 
-		if !c.request_trailers_sent && len(c.request.trailers) > 0 {
+		trailers := c.request.trailers
+
+		if upload := c.request.upload; upload != nil && upload.next != nil && upload.trailers != nil && !c.request_trailers_sent {
+			trailers = upload.trailers(upload.data)
+		}
+
+		if !c.request_trailers_sent && len(trailers) > 0 {
 			frame_n, trailer_error := trailer_frame(
 				&c.qpack,
 				&c.enc,
 				&c.encoder_out,
 				c.want_id,
 				c.request_wire[:],
-				c.request.trailers,
+				trailers,
 			)
 
 			if trailer_error.kind != .None {
@@ -2945,7 +3014,8 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 	for slot in pool.slots {
 		c := slot.client
 
-		if c == nil || c.dead {
+		// A held lane is its holder's to drive.
+		if c == nil || c.dead || slot.holds > 0 {
 			continue
 		}
 

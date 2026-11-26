@@ -204,6 +204,7 @@ pool_allocator :: proc(p: ^Pool) -> mem.Allocator {
 pool_has_retiring_lane :: proc(p: ^Pool) -> bool {
 	for slot in p.slots {
 		if slot.client != nil &&
+		   slot.holds == 0 &&
 		   !client_has_tunnels(slot.client) &&
 		   slot.client.shutdown.local_draining &&
 		   !client_retire_ready(slot.client) {

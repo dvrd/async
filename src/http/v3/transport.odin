@@ -512,6 +512,12 @@ client_transmit_owned :: proc(c: ^Client, flight: ^Client_Flight) -> bool {
 	mark := handshake_ecn_mark(&c.handshake_ecn, flight.level)
 	written, error := net.send_udp_ecn(c.socket, packet[:n], c.peer, mark)
 
+	// A non-blocking socket with a full send buffer loses the packet, as the
+	// network might: the flight is retransmitted on its timer.
+	if c.nonblocking && error == .Would_Block {
+		written, error = n, nil
+	}
+
 	if error != nil || written != n {
 		return client_fail(c, .Network, "send")
 	}
