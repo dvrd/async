@@ -273,7 +273,8 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 // .None means progress is possible now: retry, or return .Yield. .Pending
 // means the wait is armed: return .Waiting. Any other error is the Stream's
 // failure. During handshake and teardown pass read = write = false: the Stream
-// waits for what it needs itself.
+// waits for what it needs itself. On an open TCP Stream with read = write =
+// false only the deadline (and whatever else wakes the task) ends the wait.
 stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error {
 	if !stream_valid(s) || !deadline_valid(s._runtime, deadline) {
 		return {kind = .Invalid_Config}
@@ -294,6 +295,12 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	if s._bridge == nil {
 		if open && (read || write) {
 			return wait_stream(s._socket, read, write, deadline)
+		}
+		if open {
+			// Neither direction on an open TCP Stream: the socket has nothing
+			// to wake the task for, only the deadline does (or the task's own
+			// wakes, such as a Deferred's). As on TLS, not a yield.
+			return stream_sleep(s, wake)
 		}
 		if s._resume != .Waiting {
 			return {}

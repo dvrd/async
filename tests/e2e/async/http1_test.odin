@@ -6,6 +6,7 @@ package async_e2e
 
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "core:os"
 import "core:strconv"
@@ -55,6 +56,8 @@ H1_Site :: struct {
 	deferred_waits: int,
 	// The thread that answered a /deferred request is not the connection's.
 	answered_elsewhere: bool,
+	// /deferred-slow: the connection's resumes while its handler waited.
+	slow_resumes: int,
 	ready:       sync.Sema,
 	stopped:     sync.Sema,
 	error:       async.Error,
@@ -90,6 +93,9 @@ H1_Site_Conn :: struct {
 	waiting:    bool,
 	answer:     [64]u8,
 	answer_n:   int,
+	// Resumes of the connection task; their count when a wait began.
+	resumes:    int,
+	resumes_at: int,
 	finished:   sync.Sema,
 }
 
@@ -196,6 +202,7 @@ h1_site_conn_release :: proc(c: ^H1_Site_Conn) {
 
 h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H1_Site_Conn)data
+	c.resumes += 1
 
 	for {
 		switch c.step {
@@ -337,6 +344,9 @@ h1_site_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Re
 	if path == "/deferred" {
 		return h1_site_deferred(conn, c, request)
 	}
+	if path == "/deferred-slow" {
+		return h1_site_deferred(conn, c, request, 200 * time.Millisecond)
+	}
 	h1_site_respond(conn, c, request, {path}, i64(len(path)))
 
 	return .Done
@@ -350,6 +360,7 @@ H1_Deferred_Job :: struct {
 	producer: async.Deferred_Producer,
 	conn:     ^H1_Site_Conn,
 	task:     ^async.Task,
+	pause:    time.Duration,
 }
 
 // /deferred: the answer is computed on another thread. The handler begins a
@@ -360,17 +371,19 @@ h1_site_deferred :: proc(
 	conn: ^async.H1_Server_Connection,
 	c: ^H1_Site_Conn,
 	request: ^async.H1_Request,
+	pause := 20 * time.Millisecond,
 ) -> async.Resume_Result {
 	if !c.waiting {
 		c.waiting = true
 		c.answer_n = 0
+		c.resumes_at = c.resumes
 		assert(async.deferred_begin(&c.deferred, c.site.r, async.h1_server_task(conn)).kind == .None)
 		producer, ok := async.deferred_producer(&c.deferred)
 		assert(ok)
 		job := new(H1_Deferred_Job, runtime.heap_allocator())
-		job^ = {producer, c, async.h1_server_task(conn)}
+		job^ = {producer, c, async.h1_server_task(conn), pause}
 		thread.run_with_poly_data(job, proc(job: ^H1_Deferred_Job) {
-			time.sleep(20 * time.Millisecond)
+			time.sleep(job.pause)
 			c := job.conn
 			if !async.is_current_task(job.task) {
 				sync.atomic_store(&c.site.answered_elsewhere, true)
@@ -390,6 +403,9 @@ h1_site_deferred :: proc(
 	}
 	async.deferred_end(&c.deferred)
 	c.waiting = false
+	if pause > 20 * time.Millisecond {
+		sync.atomic_store(&c.site.slow_resumes, c.resumes - c.resumes_at)
+	}
 	h1_site_respond(conn, c, request, {string(c.answer[:c.answer_n])}, i64(c.answer_n))
 
 	return .Done
@@ -436,6 +452,44 @@ h1_new_runtime :: proc() -> ^async.Runtime {
 h1_end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 	end_runtime(t, r)
 	free(r, runtime.heap_allocator())
+}
+
+// A handler that waits 200 ms on a Deferred over plain TCP: the connection
+// sleeps until the completion wakes it, rather than yielding all along.
+@(test)
+h1_server_sleeps_while_a_handler_waits :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r := h1_new_runtime()
+	site := new(H1_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.slow_resumes = -1
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+	if testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		request := "GET /deferred-slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+		sent, send_error := net.send_tcp(socket, transmute([]u8)request)
+		testing.expect(t, send_error == nil && sent == len(request), "request sent")
+		buffer: [1024]u8
+		total := 0
+		for total < len(buffer) {
+			n, error := net.recv_tcp(socket, buffer[total:])
+			if error != nil || n == 0 {
+				break
+			}
+			total += n
+		}
+		answer := string(buffer[:total])
+		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.has_suffix(answer, H1_DEFERRED_ANSWER), "answer: %q", answer)
+		net.close(socket)
+	}
+	h1_site_stop(t, site)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
+	resumes := sync.atomic_load(&site.slow_resumes)
+	log.infof("an HTTP/1.1 handler waiting 200 ms over TCP: %d connection resumes", resumes)
+	testing.expectf(t, resumes >= 0 && resumes < 20, "%d connection resumes while the handler waited", resumes)
 }
 
 // curl fetches three URLs in one call over one kept-alive connection.
