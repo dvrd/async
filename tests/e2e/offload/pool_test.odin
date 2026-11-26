@@ -8,9 +8,8 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import pool "shared:async/offload"
-import budget "shared:async/sync/budget"
 
 Counts :: struct {
 	runs, drops, wakes, notice_drops, cancelled: int,
@@ -983,7 +982,7 @@ implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: pro
 	assert(error == .None)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
 	release_original_scopes(&f)
-	info, valid := charged.allocation_info(result.allocator, raw_data(result.bytes))
+	info, valid := budget.allocation_info(result.allocator, raw_data(result.bytes))
 	testing.expect(t, valid && info.backing_bytes > u64(len(result.bytes)))
 	testing.expect(t, result.bytes[0] == 42 && result.bytes[1023] == 43)
 	testing.expect_value(

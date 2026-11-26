@@ -3,8 +3,7 @@ package http2
 import "shared:async/owned"
 import "core:mem"
 import "core:sync"
-import charged "shared:async/mem/budget"
-import scopes "shared:async/sync/budget"
+import "shared:async/budget"
 import "shared:async/http/hpack"
 
 Lifecycle_Result :: struct {
@@ -1583,8 +1582,8 @@ Stream_Lifetime :: struct {
 	_mu:                    sync.Mutex,
 	_references:            u64,
 	_allocator:             mem.Allocator,
-	_lease:                 scopes.Lease,
-	_scope:                 scopes.Scope,
+	_lease:                 budget.Lease,
+	_scope:                 budget.Scope,
 	_retirement:            ^Stream_Retirement,
 	_admitted, _activating: bool,
 }
@@ -1600,9 +1599,9 @@ Stream_Retirement :: struct {
 
 // Keep typed budget failures in tracked mode instead of flattening a managed
 // allocator's rejection into its ordinary Allocator_Error interface.
-stream_lifetime_storage :: proc($T: typeid, allocator: mem.Allocator, binding: charged.Binding) -> (^T, Error) {
-	if binding != (charged.Binding{}) {
-		storage, error := charged.allocate(binding, size_of(T), align_of(T))
+stream_lifetime_storage :: proc($T: typeid, allocator: mem.Allocator, binding: budget.Binding) -> (^T, Error) {
+	if binding != (budget.Binding{}) {
+		storage, error := budget.allocate(binding, size_of(T), align_of(T))
 
 		if error.kind != .None {
 			return nil, resource_error(error)
@@ -1633,9 +1632,9 @@ stream_lifetime_create_tracked :: proc(
 		return nil, nil, {kind = .Invalid_State}
 	}
 	binding, original_scope := resources._binding, resources._scope
-	scope: scopes.Scope
-	if original_scope != (scopes.Scope{}) {
-		retained, error := scopes.retain_scope(original_scope)
+	scope: budget.Scope
+	if original_scope != (budget.Scope{}) {
+		retained, error := budget.retain_scope(original_scope)
 
 		if error != .None {
 			return nil, nil, {kind = .Budget_Rejected, budget = error}
@@ -1643,12 +1642,12 @@ stream_lifetime_create_tracked :: proc(
 
 		scope = retained
 	}
-	lease: scopes.Lease
-	if admitted && scope != (scopes.Scope{}) {
-		acquired, error := scopes.reserve(scope, {streams = 1})
+	lease: budget.Lease
+	if admitted && scope != (budget.Scope{}) {
+		acquired, error := budget.reserve(scope, {streams = 1})
 
 		if error != .None {
-			scopes.release_scope(&scope)
+			budget.release_scope(&scope)
 			return nil, nil, {kind = .Budget_Rejected, budget = error}
 		}
 
@@ -1656,8 +1655,8 @@ stream_lifetime_create_tracked :: proc(
 	}
 	witness, error := stream_lifetime_storage(Stream_Retirement, allocator, binding)
 	if error.kind != .None {
-		scopes.release(&lease)
-		scopes.release_scope(&scope)
+		budget.release(&lease)
+		budget.release_scope(&scope)
 		return nil, nil, error
 	}
 	witness._references = 1
@@ -1665,8 +1664,8 @@ stream_lifetime_create_tracked :: proc(
 	cell, cell_error := stream_lifetime_storage(Stream_Lifetime, allocator, binding)
 	if cell_error.kind != .None {
 		stream_retirement_release(&witness)
-		scopes.release(&lease)
-		scopes.release_scope(&scope)
+		budget.release(&lease)
+		budget.release_scope(&scope)
 		return nil, nil, cell_error
 	}
 	// Publication owns one runtime witness ref and one independent cell ref.
@@ -1684,7 +1683,7 @@ stream_lifetime_create_tracked :: proc(
 // reserved; commit attaches the lease, while cancel restores retryable state.
 Stream_Activation :: struct {
 	cell:   ^Stream_Lifetime,
-	lease:  scopes.Lease,
+	lease:  budget.Lease,
 	active: bool,
 }
 
@@ -1709,10 +1708,10 @@ stream_lifetime_activation_prepare :: proc(cell: ^Stream_Lifetime) -> (Stream_Ac
 	cell._activating = true
 	scope := cell._scope
 	sync.mutex_unlock(&cell._mu)
-	lease: scopes.Lease
+	lease: budget.Lease
 
-	if scope != (scopes.Scope{}) {
-		acquired, error := scopes.reserve(scope, {streams = 1})
+	if scope != (budget.Scope{}) {
+		acquired, error := budget.reserve(scope, {streams = 1})
 
 		if error != .None {
 			failure := Error {
@@ -1767,7 +1766,7 @@ stream_lifetime_activation_cancel :: proc(owner: ^Stream_Activation) {
 	assert(cell._activating && !cell._admitted)
 	cell._activating = false
 	sync.mutex_unlock(&cell._mu)
-	scopes.release(&guard.lease)
+	budget.release(&guard.lease)
 	stream_lifetime_release(&cell)
 }
 
@@ -1807,8 +1806,8 @@ stream_lifetime_release :: proc(owner: ^^Stream_Lifetime) {
 		// Keep the cell's witness ref through every physical/admission callback.
 		// Such a callback may free the runtime and release its other witness ref.
 		free(cell, allocator)
-		scopes.release(&lease)
-		scopes.release_scope(&scope)
+		budget.release(&lease)
+		budget.release_scope(&scope)
 
 		if witness != nil {
 			sync.mutex_lock(&witness._mu)
@@ -1900,7 +1899,7 @@ Incoming_Data :: struct {
 detached_pool_create :: proc(
 	header_capacity, data_capacity: int,
 	limits: hpack.Limits,
-	scope: scopes.Scope = {},
+	scope: budget.Scope = {},
 	allocator := context.allocator,
 	data_byte_limit: int = MAX_LOCAL_BYTES,
 ) -> (
@@ -2033,8 +2032,8 @@ detached_pool_destroy_final :: proc(pool: ^Detached_Pool) {
 
 	delete(data, allocator)
 	delete(headers, allocator)
-	charged.release(&binding)
-	scopes.release_scope(&scope)
+	budget.binding_release(&binding)
+	budget.release_scope(&scope)
 	free(pool, allocator)
 }
 
@@ -2237,7 +2236,7 @@ detached_pool_data_acquire :: proc(
 	}
 	source^ = {}
 	sync.mutex_unlock(&pool._mu)
-	scopes.release_scope(&previous)
+	budget.release_scope(&previous)
 	return result, {}
 }
 incoming_data_bytes :: proc(owner: ^Incoming_Data) -> ([]u8, bool) {
@@ -2323,13 +2322,13 @@ incoming_data_lifetime_retain :: proc(owner: ^Incoming_Data) -> (^Stream_Lifetim
 // A return-to-pool callback alone is not physical disposal. Normal chunks leave
 // this zero, so their allocator must individually free whole backing storage,
 // unless allocator_scope names a covering scope already charged for it.
-Chunk_Backing :: charged.Chunk_Backing
+Chunk_Backing :: budget.Chunk_Backing
 
 // Move-only by convention, like owned.Chunk. Byte credit follows physical
 // disposal, including after taking a buffer out of a destroyed connection.
 Owned_Buffer :: struct {
 	chunk:  owned.Chunk,
-	_lease: scopes.Lease,
+	_lease: budget.Lease,
 }
 
 owned_buffer_destroy :: proc(buffer: ^Owned_Buffer) {
@@ -2340,7 +2339,7 @@ owned_buffer_destroy :: proc(buffer: ^Owned_Buffer) {
 	chunk, lease := buffer.chunk, buffer._lease
 	buffer^ = {}
 	owned.destroy(&chunk)
-	scopes.release(&lease)
+	budget.release(&lease)
 }
 
 Owned_Queue :: struct {
@@ -2354,7 +2353,7 @@ Owned_Queue :: struct {
 owned_queue_init :: proc(
 	queue: ^Owned_Queue,
 	capacity, byte_limit: int,
-	scope: scopes.Scope = {},
+	scope: budget.Scope = {},
 	allocator := context.allocator,
 ) -> Error {
 	if queue == nil ||
@@ -2419,7 +2418,7 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 	queue._bytes += len(source.storage)
 	source^ = {}
 	// All queue/source writes precede potentially reentrant metadata disposal.
-	scopes.release_scope(&previous)
+	budget.release_scope(&previous)
 
 	return {}
 }
@@ -2460,20 +2459,20 @@ owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 	}
 
 	delete(slots, allocator)
-	charged.release(&binding)
-	scopes.release_scope(&scope)
+	budget.binding_release(&binding)
+	budget.release_scope(&scope)
 }
 
 owned_chunk_admit :: proc(
-	scope: scopes.Scope,
+	scope: budget.Scope,
 	chunk: ^owned.Chunk,
 	backing: Chunk_Backing,
 ) -> (
-	scopes.Lease,
-	scopes.Scope,
+	budget.Lease,
+	budget.Scope,
 	Error,
 ) {
-	lease, previous, error, budget := charged.admit_chunk(
+	lease, previous, error, rejection := budget.admit_chunk(
 		scope,
 		chunk.storage,
 		chunk.allocator,
@@ -2485,7 +2484,7 @@ owned_chunk_admit :: proc(
 	case .Invalid:
 		return {}, {}, {kind = .Invalid_Input}
 	case .Budget_Rejected:
-		return {}, {}, {kind = .Budget_Rejected, budget = budget}
+		return {}, {}, {kind = .Budget_Rejected, budget = rejection}
 	}
 
 	return lease, previous, {}

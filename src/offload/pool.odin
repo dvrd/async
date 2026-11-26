@@ -3,9 +3,8 @@ package offload
 import async "shared:async/runtime"
 import rt "base:runtime"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "core:sync"
-import budget "shared:async/sync/budget"
 import "core:thread"
 import "core:time"
 
@@ -539,19 +538,19 @@ finish_work :: proc(p: ^Pool, index: int, generation: u64, success: bool) {
 @(private)
 run_work :: proc(p: ^Pool, work: Work, ctx: Work_Context) -> bool {
 	backing := p._allocator
-	binding: charged.Binding
+	binding: budget.Binding
 	scope := resources(ctx)
 
 	if scope_managed(scope) {
-		owner, error := charged.create(scope)
+		owner, error := budget.create(scope)
 		if error.kind != .None {
 			return false
 		}
 		binding = owner
-		backing = charged.allocator(owner)
+		backing = budget.allocator(owner)
 	}
 
-	defer charged.release(&binding)
+	defer budget.binding_release(&binding)
 	temporary: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
 		&temporary,

@@ -4,13 +4,12 @@ import exchange "shared:async/http/exchange"
 import http "shared:async/http"
 import rt "base:runtime"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "shared:async/owned"
-import scopes "shared:async/sync/budget"
 import "core:testing"
 
 Physical :: struct {
-	scope: scopes.Scope,
+	scope: budget.Scope,
 	item:  ^exchange.Exchange,
 	calls: int,
 }
@@ -27,7 +26,7 @@ physical_free :: proc(storage: []u8, data: rawptr) {
 
 @(test)
 external_physical_free_reentry_keeps_charge_through_callback_return :: proc(t: ^testing.T) {
-	root, e := scopes.create_root({bytes = 100_000, streams = 1})
+	root, e := budget.create_root({bytes = 100_000, streams = 1})
 	assert(e == .None)
 	item: exchange.Exchange
 	managed_exchange(&item, root, rt.heap_allocator())
@@ -43,9 +42,9 @@ external_physical_free_reentry_keeps_charge_through_callback_return :: proc(t: ^
 	testing.expect(t, chunk.release == nil && chunk.data == nil)
 	assert(exchange.release_body(&item))
 	testing.expect_value(t, state.calls, 1)
-	testing.expect_value(t, budget_view(root).used, scopes.Usage{})
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	exchange.destroy(&item)
-	scopes.release_scope(&root)
+	budget.release_scope(&root)
 }
 
 Metadata_Reentry :: struct {
@@ -93,19 +92,19 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 		backing = allocator,
 	}
 
-	root, e := scopes.create_root({bytes = 100_000, streams = 1}, {metadata_reentry, &callback})
+	root, e := budget.create_root({bytes = 100_000, streams = 1}, {metadata_reentry, &callback})
 	assert(e == .None)
-	old, o := scopes.create_child(root, {bytes = 100_000})
+	old, o := budget.create_child(root, {bytes = 100_000})
 	assert(o == .None)
-	destination, d := scopes.create_child(root, {bytes = 100_000, streams = 1})
+	destination, d := budget.create_child(root, {bytes = 100_000, streams = 1})
 	assert(d == .None)
-	binding, created := charged.create(root, {backing = allocator, metadata_allocator = allocator})
+	binding, created := budget.create(root, {backing = allocator, metadata_allocator = allocator})
 	assert(created.kind == .None)
-	bytes, allocated := charged.allocate(binding, 64)
+	bytes, allocated := budget.allocate(binding, 64)
 	assert(allocated.kind == .None)
-	assert(charged.rebind_allocation(charged.allocator(binding), raw_data(bytes), old).kind == .None)
-	scopes.release_scope(&old) // Allocation lease is now the old node's sole owner.
-	chunk, adopted := owned.take_slice(&bytes, charged.allocator(binding))
+	assert(budget.rebind_allocation(budget.allocator(binding), raw_data(bytes), old).kind == .None)
+	budget.release_scope(&old) // Allocation lease is now the old node's sole owner.
+	chunk, adopted := owned.take_slice(&bytes, budget.allocator(binding))
 	assert(adopted.kind == .None)
 	item := new(exchange.Exchange, allocator)
 	managed_exchange(item, destination, allocator)
@@ -114,22 +113,22 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 	assert(exchange.submit(item, &chunk) == .Accepted)
 	testing.expect_value(t, callback.calls, 1)
 	testing.expect_value(t, callback.item, nil)
-	testing.expect_value(t, budget_view(root).used, scopes.Usage{})
-	charged.release(&binding)
-	scopes.release_scope(&destination)
-	scopes.release_scope(&root)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	budget.binding_release(&binding)
+	budget.release_scope(&destination)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
 @(test)
 foreign_root_rejection_preserves_allocation_owner_and_original_accounting :: proc(t: ^testing.T) {
-	root, r := scopes.create_root({bytes = 100_000, streams = 1})
+	root, r := budget.create_root({bytes = 100_000, streams = 1})
 	assert(r == .None)
-	other, o := scopes.create_root({bytes = 100_000})
+	other, o := budget.create_root({bytes = 100_000})
 	assert(o == .None)
-	binding, created := charged.create(other)
+	binding, created := budget.create(other)
 	assert(created.kind == .None)
-	chunk, allocated := owned.allocate(64, charged.allocator(binding))
+	chunk, allocated := owned.allocate(64, budget.allocator(binding))
 	assert(allocated.kind == .None)
 	item: exchange.Exchange
 	managed_exchange(&item, root, rt.heap_allocator())
@@ -140,9 +139,9 @@ foreign_root_rejection_preserves_allocation_owner_and_original_accounting :: pro
 	testing.expect_value(t, budget_view(other).used, before)
 	owned.destroy(&chunk)
 	exchange.destroy(&item)
-	charged.release(&binding)
-	scopes.release_scope(&other)
-	scopes.release_scope(&root)
+	budget.binding_release(&binding)
+	budget.release_scope(&other)
+	budget.release_scope(&root)
 }
 
 Fail_Backing :: struct {
@@ -173,16 +172,16 @@ backing_oom_is_distinct_from_budget_rejection_and_head_can_retry :: proc(t: ^tes
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, r := scopes.create_root({bytes = 100_000, streams = 1}, allocator)
+	root, r := budget.create_root({bytes = 100_000, streams = 1}, allocator)
 	assert(r == .None)
 	state := Fail_Backing {
 		backing = allocator,
 	}
 
-	binding, b := charged.create(root, {backing = {reject_backing, &state}, metadata_allocator = allocator})
+	binding, b := budget.create(root, {backing = {reject_backing, &state}, metadata_allocator = allocator})
 	assert(b.kind == .None)
 	item: exchange.Exchange
-	assert(exchange.init(&item, .GET, {chunk_capacity = 1, scope = root}, charged.allocator(binding)).kind == .None)
+	assert(exchange.init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding)).kind == .None)
 	before := budget_view(root).used
 	state.reject = true
 	fields := []http.Header{{"X", "abc"}}
@@ -194,8 +193,8 @@ backing_oom_is_distinct_from_budget_rejection_and_head_can_retry :: proc(t: ^tes
 	state.reject = false
 	assert(exchange.respond(&item, {status = 200, headers = fields, content_length = 0}).kind == .None)
 	exchange.destroy(&item)
-	charged.release(&binding)
-	scopes.release_scope(&root)
+	budget.binding_release(&binding)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -205,49 +204,49 @@ failed_init_releases_stream_and_matching_binding_owners :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, r := scopes.create_root({streams = 1}, allocator)
+	root, r := budget.create_root({streams = 1}, allocator)
 	assert(r == .None)
-	binding, b := charged.create(root, {backing = allocator, metadata_allocator = allocator})
+	binding, b := budget.create(root, {backing = allocator, metadata_allocator = allocator})
 	assert(b.kind == .None)
 	item: exchange.Exchange
-	error := exchange.init(&item, .GET, {chunk_capacity = 1, scope = root}, charged.allocator(binding))
+	error := exchange.init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding))
 	testing.expect_value(t, error.kind, .Budget_Rejected)
 	testing.expect_value(t, item.state, .Uninitialized)
-	testing.expect_value(t, budget_view(root).used, scopes.Usage{})
-	testing.expect_value(t, charged.stats(binding).allocations, u64(0))
-	charged.release(&binding)
-	scopes.release_scope(&root)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	testing.expect_value(t, budget.stats(binding).allocations, u64(0))
+	budget.binding_release(&binding)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
 @(test)
 managed_empty_chunk_needs_no_backing_charge_and_keeps_normal_queue_semantics :: proc(t: ^testing.T) {
-	root, r := scopes.create_root({bytes = 100_000, streams = 1})
+	root, r := budget.create_root({bytes = 100_000, streams = 1})
 	assert(r == .None)
-	binding, b := charged.create(root)
+	binding, b := budget.create(root)
 	assert(b.kind == .None)
 	item: exchange.Exchange
 	managed_exchange(&item, root, rt.heap_allocator())
-	chunk, allocated := owned.allocate(0, charged.allocator(binding))
+	chunk, allocated := owned.allocate(0, budget.allocator(binding))
 	assert(allocated.kind == .None)
-	charged.release(&binding) // Empty owner retains no allocation/header references.
+	budget.binding_release(&binding) // Empty owner retains no allocation/header references.
 	before := budget_view(root).used
-	live_binding, live := charged.create(root)
+	live_binding, live := budget.create(root)
 	assert(live.kind == .None)
-	truncated, allocated_live := owned.allocate(64, charged.allocator(live_binding))
+	truncated, allocated_live := owned.allocate(64, budget.allocator(live_binding))
 	assert(allocated_live.kind == .None)
 	whole := truncated.storage
 	truncated.data, truncated.storage = truncated.data[:0], truncated.storage[:0]
 	testing.expect_value(t, exchange.submit(&item, &truncated), .Invalid)
 	truncated.storage = whole
 	owned.destroy(&truncated)
-	charged.release(&live_binding)
+	budget.binding_release(&live_binding)
 	assert(exchange.submit(&item, &chunk) == .Accepted)
 	testing.expect_value(t, budget_view(root).used, before)
 	assert(exchange.release_body(&item))
 	exchange.destroy(&item)
-	charged.release(&binding)
-	scopes.release_scope(&root)
+	budget.binding_release(&binding)
+	budget.release_scope(&root)
 }
 
 @(test)
@@ -256,14 +255,14 @@ exchange_lifetime_survives_original_scope_owner_release :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, r := scopes.create_root({bytes = 100_000, streams = 1}, allocator)
+	root, r := budget.create_root({bytes = 100_000, streams = 1}, allocator)
 	assert(r == .None)
 	item: exchange.Exchange
 	managed_exchange(&item, root, allocator)
 	chunk := plain_chunk(64)
 	assert(exchange.submit(&item, &chunk) == .Accepted)
 	borrowed := root // The committed stream/charge owners keep this borrow valid.
-	scopes.release_scope(&root)
+	budget.release_scope(&root)
 	assert(exchange.finish(&item).kind == .None)
 	testing.expect(t, budget_view(borrowed).used.bytes >= 64)
 	assert(exchange.release_body(&item))
@@ -278,7 +277,7 @@ managed_cancel_failure_and_length_mismatch_release_retained_bytes_and_stream :: 
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 		allocator := mem.tracking_allocator(&track)
-		root, r := scopes.create_root({bytes = 100_000, streams = 1}, allocator)
+		root, r := budget.create_root({bytes = 100_000, streams = 1}, allocator)
 		assert(r == .None)
 		item: exchange.Exchange
 		assert(exchange.init(&item, .GET, {chunk_capacity = 1, scope = root}, allocator).kind == .None)
@@ -296,10 +295,10 @@ managed_cancel_failure_and_length_mismatch_release_retained_bytes_and_stream :: 
 			testing.expect_value(t, exchange.finish(&item).kind, .Length_Mismatch)
 		}
 
-		testing.expect_value(t, budget_view(root).used, scopes.Usage{})
+		testing.expect_value(t, budget_view(root).used, budget.Usage{})
 		exchange.destroy(&item)
 		exchange.destroy(&item)
-		scopes.release_scope(&root)
+		budget.release_scope(&root)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect_value(t, len(track.bad_free_array), 0)
 		mem.tracking_allocator_destroy(&track)

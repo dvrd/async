@@ -4,7 +4,7 @@ import rt "base:runtime"
 import "core:bytes"
 import "core:mem"
 import "shared:async/owned"
-import scopes "shared:async/sync/budget"
+import "shared:async/budget"
 import "core:testing"
 import "shared:async/http/hpack"
 
@@ -141,7 +141,7 @@ h2_send_aggregate_body :: proc(t: ^testing.T) {
 Test_Send_Reentry :: struct {
 	c:              ^Connection,
 	allocator:      mem.Allocator,
-	scope:          scopes.Scope,
+	scope:          budget.Scope,
 	calls:          int,
 	inside_streams: u64,
 	inside_bytes:   int,
@@ -150,7 +150,7 @@ Test_Send_Reentry :: struct {
 test_send_release_connection :: proc(storage: []u8, user_data: rawptr) {
 	probe := cast(^Test_Send_Reentry)user_data
 	probe.calls += 1
-	view, _ := scopes.snapshot(probe.scope)
+	view, _ := budget.snapshot(probe.scope)
 	probe.inside_streams = view.used.streams
 	send, _ := connection_send_stats(probe.c)
 	probe.inside_bytes = send.retained_bytes
@@ -164,7 +164,7 @@ h2_send_physical_callback :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	allocator := mem.tracking_allocator(&track)
-	root, error := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+	root, error := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 	assert(error == .None)
 	config := test_receive_config(.Client)
 	config.scope = root
@@ -192,9 +192,9 @@ h2_send_physical_callback :: proc(t: ^testing.T) {
 	result := connection_flush(c, 128)
 	testing.expect(t, result.error.kind == .None && probe.c == nil && probe.calls == 1)
 	testing.expect(t, probe.inside_streams == 1 && probe.inside_bytes == 80)
-	view, _ := scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	mem.tracking_allocator_destroy(&track)
 }
@@ -256,7 +256,7 @@ h2_send_reset_retention :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	allocator := mem.tracking_allocator(&track)
-	root, error := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+	root, error := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 	assert(error == .None)
 	config := test_receive_config(.Client)
 	config.scope = root
@@ -277,22 +277,22 @@ h2_send_reset_retention :: proc(t: ^testing.T) {
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	assert(received.error.kind == .None && capture.resets == 1)
-	held, _ := scopes.snapshot(root)
+	held, _ := budget.snapshot(root)
 	testing.expect_value(t, held.used.streams, u64(1))
 	send, ok := connection_send_stats(&c)
 	testing.expect(t, ok && send.retained_bytes == 80)
 	flushed := connection_flush(&c, 1)
 	testing.expect(t, flushed.error.kind == .None)
-	held, _ = scopes.snapshot(root)
+	held, _ = budget.snapshot(root)
 	testing.expect_value(t, held.used.streams, u64(0))
 	send, ok = connection_send_stats(&c)
 	testing.expect(t, ok && send.retained_bytes == 0 && send.retained_chunks == 0)
 	test_send_output(t, &c, &tape)
 	testing.expect_value(t, test_send_data_bytes(&tape, 1), 0)
 	assert(connection_destroy(&c).kind == .None)
-	held, _ = scopes.snapshot(root)
-	testing.expect_value(t, held.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	held, _ = budget.snapshot(root)
+	testing.expect_value(t, held.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	mem.tracking_allocator_destroy(&track)
 }

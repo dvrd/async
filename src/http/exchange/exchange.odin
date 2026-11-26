@@ -2,9 +2,8 @@ package exchange
 
 import http "shared:async/http"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "shared:async/owned"
-import scopes "shared:async/sync/budget"
 
 State :: enum {
 	Uninitialized,
@@ -29,7 +28,7 @@ Error :: struct {
 	kind:       Error_Kind,
 	protocol:   http.Error,
 	allocation: mem.Allocator_Error,
-	budget:     scopes.Error,
+	budget:     budget.Error,
 }
 Submit_Result :: enum {
 	Accepted,
@@ -50,7 +49,7 @@ Config :: struct {
 	max_body_bytes:                i64,
 	max_header_bytes, max_headers: int,
 	// Optional retained hierarchy; zero preserves unmanaged compatibility.
-	scope:                         scopes.Scope,
+	scope:                         budget.Scope,
 }
 
 // One serialized application request/response lifetime. It stores only the
@@ -69,10 +68,10 @@ Exchange :: struct {
 	_body:            owned.Queue,
 	_body_allowed:    bool,
 	_managed:         bool,
-	_binding:         charged.Binding,
-	_stream:          scopes.Lease,
-	_charges:         []scopes.Lease,
-	_admission_error: scopes.Error,
+	_binding:         budget.Binding,
+	_stream:          budget.Lease,
+	_charges:         []budget.Lease,
+	_admission_error: budget.Error,
 }
 
 init :: proc(exchange: ^Exchange, method: http.Method, config: Config = {}, allocator := context.allocator) -> Error {
@@ -117,7 +116,7 @@ init :: proc(exchange: ^Exchange, method: http.Method, config: Config = {}, allo
 	}
 
 	if limits.chunk_capacity > max(int) / size_of(owned.Chunk) ||
-	   limits.chunk_capacity > max(int) / size_of(scopes.Lease) {
+	   limits.chunk_capacity > max(int) / size_of(budget.Lease) {
 		return {kind = .Invalid_Config}
 	}
 
@@ -147,7 +146,7 @@ init :: proc(exchange: ^Exchange, method: http.Method, config: Config = {}, allo
 	}
 
 	if candidate._managed {
-		charges, allocation := allocate_slice(&candidate, scopes.Lease, limits.chunk_capacity)
+		charges, allocation := allocate_slice(&candidate, budget.Lease, limits.chunk_capacity)
 
 		if allocation.kind != .None {
 			release_storage(&candidate)
@@ -302,7 +301,7 @@ submit_backing :: proc(exchange: ^Exchange, chunk: ^owned.Chunk, backing: Backin
 		exchange._charges[index] = admission.lease
 	}
 	exchange.produced_bytes += bytes
-	scopes.release_scope(&admission.previous)
+	budget.release_scope(&admission.previous)
 
 	return .Accepted
 }
@@ -360,7 +359,7 @@ release_body :: proc(exchange: ^Exchange) -> bool {
 		return false
 	}
 
-	charge: scopes.Lease
+	charge: budget.Lease
 
 	if exchange._managed {
 		index := exchange._body.head
@@ -371,7 +370,7 @@ release_body :: proc(exchange: ^Exchange) -> bool {
 	// Release callbacks may reenter terminal teardown. Touch no exchange after
 	// invoking them; the detached charge persists through physical release.
 	released := owned.queue_release_front(&exchange._body)
-	scopes.release(&charge)
+	budget.release(&charge)
 
 	return released
 }
@@ -462,7 +461,7 @@ release_storage :: proc(exchange: ^Exchange) {
 	owned.queue_destroy(&queue)
 
 	for &charge in charges {
-		scopes.release(&charge)
+		budget.release(&charge)
 	}
 
 	if allocator.procedure != nil {
@@ -471,47 +470,47 @@ release_storage :: proc(exchange: ^Exchange) {
 		delete(charges, allocator)
 	}
 
-	charged.release(&binding)
-	scopes.release(&stream)
+	budget.binding_release(&binding)
+	budget.release(&stream)
 }
 
 // Custom chunks identify individually charged whole backing, or assert that
 // release physically frees the entire storage. Return-to-pool is not a free.
 // Storage already charged within a scope covering the exchange's scope, such
 // as an arena charged to it, sets allocator_scope and is not charged again.
-Backing :: charged.Chunk_Backing
+Backing :: budget.Chunk_Backing
 
 @(private)
 prepare_resources :: proc(item: ^Exchange) -> Error {
-	if item._config.scope == (scopes.Scope{}) {
+	if item._config.scope == (budget.Scope{}) {
 		return {}
 	}
 	item._managed = true
-	lease, error := scopes.reserve(item._config.scope, {streams = 1})
+	lease, error := budget.reserve(item._config.scope, {streams = 1})
 	if error != .None {
 		return {kind = .Budget_Rejected, budget = error}
 	}
 	item._stream = lease
-	binding: charged.Binding
-	allocation: charged.Error
+	binding: budget.Binding
+	allocation: budget.Allocator_Error
 
-	if charged.is_managed_allocator(item._allocator) {
-		scope, valid := charged.allocator_scope(item._allocator)
-		if !valid || !scopes.covers(scope, item._config.scope) {
+	if budget.is_managed_allocator(item._allocator) {
+		scope, valid := budget.allocator_scope(item._allocator)
+		if !valid || !budget.covers(scope, item._config.scope) {
 			return {kind = .Invalid_Config}
 		}
-		binding, allocation = charged.retain_allocator(item._allocator)
+		binding, allocation = budget.retain_allocator(item._allocator)
 	} else {
 		if .Free not_in mem.query_features(item._allocator) {
 			return {kind = .Invalid_Config}
 		}
-		binding, allocation = charged.create(item._config.scope, {backing = item._allocator})
+		binding, allocation = budget.create(item._config.scope, {backing = item._allocator})
 	}
 
 	if allocation.kind != .None {
 		return resource_error(allocation)
 	}
-	item._binding, item._allocator = binding, charged.allocator(binding)
+	item._binding, item._allocator = binding, budget.allocator(binding)
 
 	return {}
 }
@@ -523,7 +522,7 @@ allocate_slice :: proc(item: ^Exchange, $T: typeid, count: int) -> ([]T, Error) 
 	}
 
 	if item._managed {
-		bytes, error := charged.allocate(item._binding, count * size_of(T), align_of(T))
+		bytes, error := budget.allocate(item._binding, count * size_of(T), align_of(T))
 		if error.kind != .None {
 			return nil, resource_error(error)
 		}
@@ -543,7 +542,7 @@ allocate_slice :: proc(item: ^Exchange, $T: typeid, count: int) -> ([]T, Error) 
 }
 
 @(private)
-resource_error :: proc(error: charged.Error) -> Error {
+resource_error :: proc(error: budget.Allocator_Error) -> Error {
 	if error.kind == .Budget_Rejected {
 		return {kind = .Budget_Rejected, budget = error.budget}
 	}
@@ -560,17 +559,17 @@ resource_error :: proc(error: charged.Error) -> Error {
 
 @(private)
 Chunk_Admission :: struct {
-	lease:    scopes.Lease,
-	previous: scopes.Scope,
+	lease:    budget.Lease,
+	previous: budget.Scope,
 }
 
 @(private)
 admit_backing :: proc(item: ^Exchange, chunk: ^owned.Chunk, backing: Backing) -> (Chunk_Admission, Submit_Result) {
-	scope: scopes.Scope
+	scope: budget.Scope
 	if item._managed {
 		scope = item._config.scope
 	}
-	lease, previous, error, budget := charged.admit_chunk(
+	lease, previous, error, rejection := budget.admit_chunk(
 		scope,
 		chunk.storage,
 		chunk.allocator,
@@ -582,7 +581,7 @@ admit_backing :: proc(item: ^Exchange, chunk: ^owned.Chunk, backing: Backing) ->
 	case .Invalid:
 		return {}, .Invalid
 	case .Budget_Rejected:
-		item._admission_error = budget
+		item._admission_error = rejection
 		return {}, .Budget_Rejected
 	}
 
@@ -590,7 +589,7 @@ admit_backing :: proc(item: ^Exchange, chunk: ^owned.Chunk, backing: Backing) ->
 }
 
 // Last scope rejection; local payload/queue limits remain separate results.
-admission_error :: proc(item: ^Exchange) -> scopes.Error {
+admission_error :: proc(item: ^Exchange) -> budget.Error {
 	if item == nil {
 		return .Invalid_Handle
 	}

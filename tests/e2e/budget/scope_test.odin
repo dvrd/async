@@ -6,7 +6,7 @@ import "core:mem"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import budget "shared:async/sync/budget"
+import "shared:async/budget"
 
 view :: proc(scope: budget.Scope) -> budget.Snapshot {
 	snapshot, error := budget.snapshot(scope)

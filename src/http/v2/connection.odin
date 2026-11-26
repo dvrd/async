@@ -1,10 +1,9 @@
 package http2
 
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "shared:async/http/hpack"
 import "core:bytes"
-import scopes "shared:async/sync/budget"
 import "core:sync"
 
 // Protocol table reserve is separate from the eventual advertised target.
@@ -78,7 +77,7 @@ Connection_Stats :: struct {
 	// alignment, plus separately reported Binding metadata. If caller supplied
 	// a shared managed allocator these are BINDING-WIDE, not exclusive to c.
 	managed_binding:                                                     bool,
-	binding:                                                             charged.Stats,
+	binding:                                                             budget.Stats,
 }
 
 connection_options_resolve :: proc(
@@ -423,8 +422,8 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 			output_generation_exhausted = s._output._generation_exhausted,
 			local_settings_pending = pending.count,
 			unproductive_left = s._inbound._unproductive_left,
-			managed_binding = binding != (charged.Binding{}),
-			binding = charged.stats(binding),
+			managed_binding = binding != (budget.Binding{}),
+			binding = budget.stats(binding),
 		},
 		true
 }
@@ -508,8 +507,8 @@ connection_bytes :: proc(s: ^Connection_State, size, alignment: int) -> ([]u8, E
 		return nil, {}
 	}
 
-	if s._resources._binding != (charged.Binding{}) {
-		storage, error := charged.allocate(s._resources._binding, size, alignment)
+	if s._resources._binding != (budget.Binding{}) {
+		storage, error := budget.allocate(s._resources._binding, size, alignment)
 
 		if error.kind != .None {
 			return nil, resource_error(error)
@@ -930,59 +929,59 @@ settings_pending_ack :: proc(pending: ^Settings_Pending) -> (Settings_Preview, E
 // The scope is retained independently of the caller's connection/request arena.
 Resources :: struct {
 	_self:      ^Resources,
-	_scope:     scopes.Scope,
-	_binding:   charged.Binding,
+	_scope:     budget.Scope,
+	_binding:   budget.Binding,
 	_allocator: mem.Allocator,
 }
 
-resources_init :: proc(owner: ^Resources, scope: scopes.Scope = {}, allocator := context.allocator) -> Error {
+resources_init :: proc(owner: ^Resources, scope: budget.Scope = {}, allocator := context.allocator) -> Error {
 	if owner == nil || owner._self != nil || allocator.procedure == nil {
 		return {kind = .Invalid_Config}
 	}
 
-	if charged.is_cached_allocator(allocator) || .Free not_in mem.query_features(allocator) {
+	if budget.is_cached_allocator(allocator) || .Free not_in mem.query_features(allocator) {
 		return {kind = .Invalid_Config}
 	}
 
-	retained: scopes.Scope
-	binding: charged.Binding
+	retained: budget.Scope
+	binding: budget.Binding
 	selected := allocator
 
-	if scope != (scopes.Scope{}) {
-		error: scopes.Error
-		retained, error = scopes.retain_scope(scope)
+	if scope != (budget.Scope{}) {
+		error: budget.Error
+		retained, error = budget.retain_scope(scope)
 
 		if error != .None {
 			return {kind = .Budget_Rejected, budget = error}
 		}
 	}
 
-	failure: charged.Error
+	failure: budget.Allocator_Error
 
-	if charged.is_managed_allocator(allocator) {
-		if scope != (scopes.Scope{}) {
-			current, valid := charged.allocator_scope(allocator)
+	if budget.is_managed_allocator(allocator) {
+		if scope != (budget.Scope{}) {
+			current, valid := budget.allocator_scope(allocator)
 
-			if !valid || !scopes.covers(current, scope) {
-				scopes.release_scope(&retained)
+			if !valid || !budget.covers(current, scope) {
+				budget.release_scope(&retained)
 				return {kind = .Invalid_Config}
 			}
 		}
 
 		// The allocator stores a Binding pointer even when this component has
 		// no additional admission scope. Retain it before its caller retires.
-		binding, failure = charged.retain_allocator(allocator)
-	} else if scope != (scopes.Scope{}) {
-		binding, failure = charged.create(scope, {backing = allocator})
+		binding, failure = budget.retain_allocator(allocator)
+	} else if scope != (budget.Scope{}) {
+		binding, failure = budget.create(scope, {backing = allocator})
 	}
 
 	if failure.kind != .None {
-		scopes.release_scope(&retained)
+		budget.release_scope(&retained)
 		return resource_error(failure)
 	}
 
-	if binding != (charged.Binding{}) {
-		selected = charged.allocator(binding)
+	if binding != (budget.Binding{}) {
+		selected = budget.allocator(binding)
 	}
 
 	owner^ = {owner, retained, binding, selected}
@@ -1002,16 +1001,16 @@ resources_allocator :: proc(owner: ^Resources) -> mem.Allocator {
 // exchange must use this existing admission rather than reserve a second stream.
 // The returned move-only lease survives resources_destroy; release after all
 // stream owners have finished, including detached application buffers if needed.
-resources_stream_acquire :: proc(owner: ^Resources) -> (scopes.Lease, Error) {
+resources_stream_acquire :: proc(owner: ^Resources) -> (budget.Lease, Error) {
 	if owner == nil || owner._self != owner {
 		return {}, {kind = .Invalid_State}
 	}
 
-	if owner._scope == (scopes.Scope{}) {
+	if owner._scope == (budget.Scope{}) {
 		return {}, {}
 	}
 
-	lease, error := scopes.reserve(owner._scope, {streams = 1})
+	lease, error := budget.reserve(owner._scope, {streams = 1})
 
 	if error != .None {
 		return {}, {kind = .Budget_Rejected, budget = error}
@@ -1027,11 +1026,11 @@ resources_destroy :: proc(owner: ^Resources) {
 
 	binding, scope := owner._binding, owner._scope
 	owner^ = {}
-	charged.release(&binding)
-	scopes.release_scope(&scope)
+	budget.binding_release(&binding)
+	budget.release_scope(&scope)
 }
 
-resource_error :: proc(error: charged.Error) -> Error {
+resource_error :: proc(error: budget.Allocator_Error) -> Error {
 	if error.kind == .Budget_Rejected {
 		return {kind = .Budget_Rejected, budget = error.budget}
 	}

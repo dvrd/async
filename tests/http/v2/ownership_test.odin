@@ -2,25 +2,24 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "shared:async/owned"
-import scopes "shared:async/sync/budget"
 import "core:testing"
 
 @(test)
 h2_owned_chunk_contract :: proc(t: ^testing.T) {
-	root, e := scopes.create_root({bytes = 100000, streams = 1})
+	root, e := budget.create_root({bytes = 100000, streams = 1})
 	assert(e == .None)
 	q: Owned_Queue
 	testing.expect_value(t, owned_queue_init(&q, 2, 128, root, rt.heap_allocator()).kind, .None)
-	baseline, _ := scopes.snapshot(root)
+	baseline, _ := budget.snapshot(root)
 	testing.expect_value(t, baseline.used.streams, u64(0))
 	chunk, ce := owned.allocate(96, rt.heap_allocator())
 	assert(ce.kind == .None)
 	chunk.data = chunk.data[:1]
 	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
 	testing.expect(t, chunk.allocator.procedure == nil)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.bytes, baseline.used.bytes + 96)
 	second, se := owned.allocate(33, rt.heap_allocator())
 	assert(se.kind == .None)
@@ -31,13 +30,13 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	buffer, ok := owned_queue_take(&q)
 	testing.expect(t, ok)
 	owned_queue_destroy(&q)
-	view, _ = scopes.snapshot(root)
+	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.bytes, u64(96))
 	testing.expect_value(t, len(buffer.chunk.data), 1)
 	owned_buffer_destroy(&buffer)
 	owned_buffer_destroy(&buffer)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
 	// Explicit zero capacity is a real bound, not a default substitution.
 	testing.expect_value(t, owned_queue_init(&q, 0, 0, root, rt.heap_allocator()).kind, .None)
 	empty, ee := owned.allocate(0, rt.heap_allocator())
@@ -45,59 +44,59 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	testing.expect_value(t, owned_queue_submit(&q, &empty).kind, .Limit_Exceeded)
 	owned.destroy(&empty)
 	owned_queue_destroy(&q)
-	scopes.release_scope(&root)
+	budget.release_scope(&root)
 }
 
 @(test)
 h2_owned_managed_rebind :: proc(t: ^testing.T) {
-	root, e := scopes.create_root({bytes = 100000})
+	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
-	a, ea := scopes.create_child(root, {bytes = 10000})
+	a, ea := budget.create_child(root, {bytes = 10000})
 	assert(ea == .None)
-	b, eb := scopes.create_child(root, {bytes = 10000})
+	b, eb := budget.create_child(root, {bytes = 10000})
 	assert(eb == .None)
-	binding, be := charged.create(a)
+	binding, be := budget.create(a)
 	assert(be.kind == .None)
-	allocator := charged.allocator(binding)
-	data, de := charged.allocate(binding, 64)
+	allocator := budget.allocator(binding)
+	data, de := budget.allocate(binding, 64)
 	assert(de.kind == .None)
 	chunk, ce := owned.take_slice(&data, allocator)
 	assert(ce.kind == .None)
 	q: Owned_Queue
 	assert(owned_queue_init(&q, 1, 64, b, rt.heap_allocator()).kind == .None)
-	before, _ := scopes.snapshot(root)
+	before, _ := budget.snapshot(root)
 	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
-	after, _ := scopes.snapshot(root)
+	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used.bytes, before.used.bytes)
-	info, valid := charged.allocation_info(allocator, raw_data(q._slots[0].chunk.storage))
-	testing.expect(t, valid && scopes.covers(info.scope, b))
-	after_a, _ := scopes.snapshot(a)
+	info, valid := budget.allocation_info(allocator, raw_data(q._slots[0].chunk.storage))
+	testing.expect(t, valid && budget.covers(info.scope, b))
+	after_a, _ := budget.snapshot(a)
 	testing.expect_value(t, after_a.used.bytes, u64(0))
 	buffer, ok := owned_queue_take(&q)
 	assert(ok)
 	owned_queue_close(&q)
 	testing.expect_value(t, owned_queue_submit(&q, &buffer.chunk).kind, .Closed)
 	owned_queue_destroy(&q)
-	charged.release(&binding)
-	scopes.release_scope(&a)
-	scopes.release_scope(&b)
+	budget.binding_release(&binding)
+	budget.release_scope(&a)
+	budget.release_scope(&b)
 	testing.expect_value(t, len(buffer.chunk.storage), 64)
 	owned_buffer_destroy(&buffer)
-	final, _ := scopes.snapshot(root)
-	testing.expect_value(t, final.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	final, _ := budget.snapshot(root)
+	testing.expect_value(t, final.used, budget.Usage{})
+	budget.release_scope(&root)
 }
 
 Queue_Disposal :: struct {
 	queue:      ^Owned_Queue,
-	scope:      scopes.Scope,
+	scope:      budget.Scope,
 	calls:      int,
 	free_queue: bool,
 }
 queue_physical_release :: proc(storage: []u8, data: rawptr) {
 	state := cast(^Queue_Disposal)data
 	state.calls += 1
-	view, _ := scopes.snapshot(state.scope)
+	view, _ := budget.snapshot(state.scope)
 	assert(view.used.bytes >= u64(len(storage)))
 	queue := state.queue
 	state.queue = nil
@@ -111,7 +110,7 @@ queue_physical_release :: proc(storage: []u8, data: rawptr) {
 }
 @(test)
 h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
-	root, e := scopes.create_root({bytes = 100000})
+	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
 	q: Owned_Queue
 	assert(owned_queue_init(&q, 2, 128, root, rt.heap_allocator()).kind == .None)
@@ -130,14 +129,14 @@ h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
 
 	testing.expect(t, owned_queue_release(&q))
 	testing.expect_value(t, state.calls, 2)
-	view, _ := scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 }
 
 @(test)
 h2_owned_physical_owner_disposal :: proc(t: ^testing.T) {
-	root, e := scopes.create_root({bytes = 100000})
+	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
 	queue := new(Owned_Queue, rt.heap_allocator())
 	assert(owned_queue_init(queue, 2, 128, root, rt.heap_allocator()).kind == .None)
@@ -157,46 +156,46 @@ h2_owned_physical_owner_disposal :: proc(t: ^testing.T) {
 	testing.expect(t, owned_queue_release(queue))
 	testing.expect_value(t, state.calls, 2)
 	testing.expect(t, state.queue == nil)
-	view, _ := scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 }
 
 @(test)
 h2_owned_rejection_preserves_provenance :: proc(t: ^testing.T) {
-	root, e := scopes.create_root({bytes = 100000})
+	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
-	a, ae := scopes.create_child(root, {bytes = 10000})
+	a, ae := budget.create_child(root, {bytes = 10000})
 	assert(ae == .None)
-	b, be := scopes.create_child(root, {bytes = 10000})
+	b, be := budget.create_child(root, {bytes = 10000})
 	assert(be == .None)
-	other_root, fe := scopes.create_root({bytes = 100000})
+	other_root, fe := budget.create_root({bytes = 100000})
 	assert(fe == .None)
-	defer scopes.release_scope(&root); defer scopes.release_scope(&a)
-	defer scopes.release_scope(&b); defer scopes.release_scope(&other_root)
-	binding, ce := charged.create(a)
+	defer budget.release_scope(&root); defer budget.release_scope(&a)
+	defer budget.release_scope(&b); defer budget.release_scope(&other_root)
+	binding, ce := budget.create(a)
 	assert(ce.kind == .None)
-	defer charged.release(&binding)
-	allocator := charged.allocator(binding)
-	bytes, allocation := charged.allocate(binding, 96)
+	defer budget.binding_release(&binding)
+	allocator := budget.allocator(binding)
+	bytes, allocation := budget.allocate(binding, 96)
 	assert(allocation.kind == .None)
 	chunk, adopted := owned.take_slice(&bytes, allocator)
 	assert(adopted.kind == .None)
 	pointer := raw_data(chunk.storage)
 	q: Owned_Queue
 	assert(owned_queue_init(&q, 2, 1000, other_root, rt.heap_allocator()).kind == .None)
-	before, _ := scopes.snapshot(root)
+	before, _ := budget.snapshot(root)
 	testing.expect_value(t, owned_queue_submit(&q, &chunk).budget, .Foreign_Root)
 	testing.expect_value(t, raw_data(chunk.storage), pointer)
-	after, _ := scopes.snapshot(root)
+	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
 	owned_queue_destroy(&q)
 	assert(owned_queue_init(&q, 2, 1000, b, rt.heap_allocator()).kind == .None)
-	assert(scopes.close(b) == .None)
+	assert(budget.close(b) == .None)
 	testing.expect_value(t, owned_queue_submit(&q, &chunk).budget, .Closed)
 	testing.expect_value(t, raw_data(chunk.storage), pointer)
-	info, valid := charged.allocation_info(allocator, pointer)
-	testing.expect(t, valid && scopes.same_scope(info.scope, a))
+	info, valid := budget.allocation_info(allocator, pointer)
+	testing.expect(t, valid && budget.same_scope(info.scope, a))
 	owned_queue_destroy(&q)
 	// An interior storage view cannot masquerade as an independently charged
 	// whole allocation, even if the visible data lies inside the original grant.
@@ -271,11 +270,11 @@ queue_grant_fault :: proc(
 h2_owned_constructor_grants :: proc(t: ^testing.T) {
 	for managed in ([2]bool{false, true}) {
 		for mode in ([8]int{0, 1, 2, 4, 5, 6, 7, 8}) {
-			root: scopes.Scope
+			root: budget.Scope
 
 			if managed {
-				error: scopes.Error
-				root, error = scopes.create_root({bytes = 100000})
+				error: budget.Error
+				root, error = budget.create_root({bytes = 100000})
 				assert(error == .None)
 			}
 
@@ -298,9 +297,9 @@ h2_owned_constructor_grants :: proc(t: ^testing.T) {
 			}
 
 			if managed {
-				view, _ := scopes.snapshot(root)
-				testing.expect_value(t, view.used, scopes.Usage{})
-				scopes.release_scope(&root)
+				view, _ := budget.snapshot(root)
+				testing.expect_value(t, view.used, budget.Usage{})
+				budget.release_scope(&root)
 			}
 		}
 	}

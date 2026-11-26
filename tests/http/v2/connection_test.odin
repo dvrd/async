@@ -3,7 +3,7 @@ package http2
 import rt "base:runtime"
 import "core:mem"
 import "shared:async/owned"
-import scopes "shared:async/sync/budget"
+import "shared:async/budget"
 import "core:testing"
 import "shared:async/http/hpack"
 
@@ -140,7 +140,7 @@ h2_connection_ownership :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+	root, re := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 	assert(re == .None)
 	baseline := track.current_memory_allocated
 	config := connection_fixture_config(.Client)
@@ -149,14 +149,14 @@ h2_connection_ownership :: proc(t: ^testing.T) {
 	assert(
 		connection_init(&connection, config, {max_stream_capacity = 64, header_sections = 1}, allocator).kind == .None,
 	)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect(t, view.used.bytes > 0 && view.used.streams == 0)
 	// Metadata growth preserves stream admission, caller output and owner identity.
 	cell := connection._state._runtime[0]
 	queue := &cell._send_queue
 	assert(connection_reserve_streams(&connection, 64).kind == .None)
 	testing.expect(t, connection._state._runtime[0] == cell && &cell._send_queue == queue && queue._self == queue)
-	view, _ = scopes.snapshot(root)
+	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(0))
 	testing.expect(t, connection_reserve_streams(&connection, 65).kind != .None)
 	copy_owner := connection
@@ -165,10 +165,10 @@ h2_connection_ownership :: proc(t: ^testing.T) {
 	testing.expect(t, valid)
 	_ = stats
 	assert(connection_destroy(&connection).kind == .None)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
 	testing.expect_value(t, track.current_memory_allocated, baseline)
-	scopes.release_scope(&root)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
@@ -237,7 +237,7 @@ h2_connection_bootstrap :: proc(t: ^testing.T) {
 
 @(test)
 h2_detached_stream_owners :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 1_000_000, streams = 1})
+	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
 	assert(re == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, rt.heap_allocator()).kind == .None)
@@ -287,20 +287,20 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	stream_lifetime_release(&lifetime)
 	resources_destroy(&resources)
 	detached_pool_release(&pool)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	bytes, live := incoming_data_bytes(&data)
 	testing.expect(t, live && len(bytes) == 1 && bytes[0] == 42)
 	fields, ready = headers_owner_fields(&header)
 	testing.expect(t, ready && fields[1].value == "http")
 	assert(headers_owner_destroy(&header).kind == .None)
-	view, _ = scopes.snapshot(root)
+	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	incoming_data_destroy(&data)
 	incoming_data_destroy(&data)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 }
 
 Connection_Fault :: struct {
@@ -396,7 +396,7 @@ h2_connection_failure_rollback :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+	root, re := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 	assert(re == .None)
 	baseline := track.current_memory_allocated
 	config := connection_fixture_config(.Client)
@@ -434,8 +434,8 @@ h2_connection_failure_rollback :: proc(t: ^testing.T) {
 				testing.expect_value(t, fault.failed_frees, 1)
 			}
 
-			view, _ := scopes.snapshot(root)
-			testing.expect_value(t, view.used, scopes.Usage{})
+			view, _ := budget.snapshot(root)
+			testing.expect_value(t, view.used, budget.Usage{})
 			// The same header must support retry after complete rollback.
 			fault.fail_at = 0
 			assert(
@@ -447,7 +447,7 @@ h2_connection_failure_rollback :: proc(t: ^testing.T) {
 		}
 	}
 
-	scopes.release_scope(&root)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
@@ -458,7 +458,7 @@ h2_connection_physical_header_disposal :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+	root, re := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 	assert(re == .None)
 	baseline := track.current_memory_allocated
 	fault := Connection_Fault {
@@ -475,15 +475,15 @@ h2_connection_physical_header_disposal :: proc(t: ^testing.T) {
 	assert(connection_destroy(owner).kind == .None)
 	testing.expect(t, fault.dispose == nil && !fault.dispose_armed)
 	testing.expect_value(t, track.current_memory_allocated, baseline)
-	view, _ := scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
 @(test)
 h2_event_receipt_and_borrow :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 1_000_000, streams = 1})
+	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
 	assert(re == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, rt.heap_allocator()).kind == .None)
@@ -538,12 +538,12 @@ h2_event_receipt_and_borrow :: proc(t: ^testing.T) {
 	stream_lifetime_release(&lifetime)
 	resources_destroy(&resources)
 	detached_pool_release(&pool)
-	snapshot, _ := scopes.snapshot(root)
+	snapshot, _ := budget.snapshot(root)
 	testing.expect_value(t, snapshot.used.streams, u64(1))
 	incoming_data_destroy(&taken)
-	snapshot, _ = scopes.snapshot(root)
-	testing.expect_value(t, snapshot.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	snapshot, _ = budget.snapshot(root)
+	testing.expect_value(t, snapshot.used, budget.Usage{})
+	budget.release_scope(&root)
 	// Generic ring borrowing is also enforced at the public connection boundary.
 	connection: Connection
 	assert(
@@ -561,7 +561,7 @@ h2_event_receipt_and_borrow :: proc(t: ^testing.T) {
 Connection_Event_Disposal :: struct {
 	owner:     ^Connection,
 	allocator: mem.Allocator,
-	scope:     scopes.Scope,
+	scope:     budget.Scope,
 	calls:     int,
 }
 connection_event_disposal :: proc(storage: []u8, data: rawptr) {
@@ -573,7 +573,7 @@ connection_event_disposal :: proc(storage: []u8, data: rawptr) {
 	free(owner, state.allocator)
 	// The returning pool slot protects both stream credit and backing while
 	// this callback runs after Connection and its event ring are physically gone.
-	view, _ := scopes.snapshot(state.scope)
+	view, _ := budget.snapshot(state.scope)
 	assert(view.used.streams == 1 && view.used.bytes >= u64(len(storage)))
 	delete(storage, state.allocator)
 }
@@ -583,7 +583,7 @@ h2_connection_event_physical_disposal :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+	root, re := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 	assert(re == .None)
 	baseline := track.current_memory_allocated
 	owner := new(Connection, allocator)
@@ -605,8 +605,8 @@ h2_connection_event_physical_disposal :: proc(t: ^testing.T) {
 	assert(connection_event_release(owner, view.token).kind == .None)
 	testing.expect(t, state.owner == nil && state.calls == 1)
 	testing.expect_value(t, track.current_memory_allocated, baseline)
-	snapshot, _ := scopes.snapshot(root)
-	testing.expect_value(t, snapshot.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	snapshot, _ := budget.snapshot(root)
+	testing.expect_value(t, snapshot.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }

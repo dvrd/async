@@ -2,9 +2,8 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "core:testing"
-import scopes "shared:async/sync/budget"
 
 Test_Receive_Wire :: struct {
 	bytes: [4096]u8,
@@ -337,7 +336,7 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 2}, allocator)
+	root, re := budget.create_root({bytes = 4_000_000, streams = 2}, allocator)
 	assert(re == .None)
 	config := test_receive_config(.Server)
 	config.scope = root
@@ -378,9 +377,9 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error.kind, .None)
 	testing.expect_value(t, capture.resets, 0)
 	assert(connection_destroy(&connection).kind == .None)
-	view, _ := scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -576,7 +575,7 @@ h2_receive_parity_before_metadata :: proc(t: ^testing.T) {
 
 @(test)
 h2_receive_semantic_hpack_sync :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 1})
+	root, re := budget.create_root({bytes = 4_000_000, streams = 1})
 	assert(re == .None)
 	config := test_receive_config(.Server)
 	config.scope = root
@@ -603,12 +602,12 @@ h2_receive_semantic_hpack_sync :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error.kind, .None)
 	testing.expect(t, capture.resets == 1 && capture.last_reset == .Protocol_Error)
 	testing.expect(t, capture.headers == 1 && capture.field_count == 8)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	assert(connection_destroy(&connection).kind == .None)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 }
 
 @(test)
@@ -617,7 +616,7 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 		allocator := mem.tracking_allocator(&track)
-		root, re := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+		root, re := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 		assert(re == .None)
 		config := test_receive_config(.Server)
 		config.scope = root
@@ -635,15 +634,15 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 		filler: []u8
 
 		if close_scope {
-			assert(scopes.close(root) == .None)
+			assert(budget.close(root) == .None)
 		} else {
-			view, _ := scopes.snapshot(root)
+			view, _ := budget.snapshot(root)
 			available := view.limits.bytes - view.used.bytes
-			one, _ := charged.allocation_cost(1, mem.DEFAULT_ALIGNMENT)
+			one, _ := budget.allocation_cost(1, mem.DEFAULT_ALIGNMENT)
 			overhead := one - 1
 			assert(available > overhead + 16)
-			allocation: charged.Error
-			filler, allocation = charged.allocate(binding, int(available - overhead - 16))
+			allocation: budget.Allocator_Error
+			filler, allocation = budget.allocate(binding, int(available - overhead - 16))
 			assert(allocation.kind == .None)
 		}
 
@@ -651,23 +650,23 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 		test_receive_frame(&body, 0, 0, 1, []u8{'a', 'b', 'c'})
 		result = test_receive_drive(t, &connection, &capture, body.bytes[:body.n])
 		testing.expect_value(t, result.error.kind, .Budget_Rejected)
-		testing.expect_value(t, result.error.budget, scopes.Error.Closed if close_scope else .Limit_Exceeded)
+		testing.expect_value(t, result.error.budget, budget.Error.Closed if close_scope else .Limit_Exceeded)
 		testing.expect_value(t, capture.data, 0)
 
 		if close_scope {
 			testing.expect(t, result.error.scope == .Connection && result.error.code == .No_Error)
 		} else {
 			testing.expect_value(t, result.error.scope, .Local)
-			assert(charged.deallocate(binding, raw_data(filler)).kind == .None)
+			assert(budget.deallocate(binding, raw_data(filler)).kind == .None)
 			result = test_receive_drive(t, &connection, &capture, body.bytes[result.consumed:body.n])
 			testing.expect_value(t, result.error.kind, .None)
 			testing.expect(t, capture.data == 1 && capture.body_n == 3 && capture.resets == 0)
 		}
 
 		assert(connection_destroy(&connection).kind == .None)
-		view, _ := scopes.snapshot(root)
-		testing.expect_value(t, view.used, scopes.Usage{})
-		scopes.release_scope(&root)
+		view, _ := budget.snapshot(root)
+		testing.expect_value(t, view.used, budget.Usage{})
+		budget.release_scope(&root)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		mem.tracking_allocator_destroy(&track)
 	}

@@ -1,4 +1,4 @@
-package mem_budget_test
+package budget_test
 
 import "base:intrinsics"
 import rt "base:runtime"
@@ -7,12 +7,11 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "shared:async/owned"
-import scopes "shared:async/sync/budget"
 
-usage :: proc(scope: scopes.Scope) -> scopes.Snapshot {
-	snapshot, error := scopes.snapshot(scope)
+usage :: proc(scope: budget.Scope) -> budget.Snapshot {
+	snapshot, error := budget.snapshot(scope)
 	assert(error == .None)
 	return snapshot
 }
@@ -23,82 +22,82 @@ budget_denial_and_backing_failure_have_distinct_typed_errors_and_rollback :: pro
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	cost, valid := charged.allocation_cost(32, 64)
+	cost, valid := budget.allocation_cost(32, 64)
 	assert(valid.kind == .None)
-	root, se := scopes.create_root({bytes = cost}, allocator)
+	root, se := budget.create_root({bytes = cost}, allocator)
 	assert(se == .None)
-	binding, be := charged.create(root, {backing = allocator, metadata_allocator = allocator})
+	binding, be := budget.create(root, {backing = allocator, metadata_allocator = allocator})
 	assert(be.kind == .None)
-	first, e1 := charged.allocate(binding, 32, 64)
+	first, e1 := budget.allocate(binding, 32, 64)
 	assert(e1.kind == .None)
-	_, denied := charged.allocate(binding, 32, 64)
+	_, denied := budget.allocate(binding, 32, 64)
 	testing.expect_value(t, denied.kind, .Budget_Rejected)
 	testing.expect_value(t, denied.budget, .Limit_Exceeded)
 	testing.expect_value(t, usage(root).used.bytes, cost)
 	testing.expect_value(t, usage(root).rejected, u64(1))
-	assert(charged.deallocate(binding, raw_data(first)).kind == .None)
-	second, e2 := charged.allocate(binding, 32, 64)
+	assert(budget.deallocate(binding, raw_data(first)).kind == .None)
+	second, e2 := budget.allocate(binding, 32, 64)
 	assert(e2.kind == .None)
-	assert(charged.deallocate(binding, raw_data(second)).kind == .None)
-	missing, me := charged.create(root, {metadata_allocator = mem.nil_allocator()})
+	assert(budget.deallocate(binding, raw_data(second)).kind == .None)
+	missing, me := budget.create(root, {metadata_allocator = mem.nil_allocator()})
 	testing.expect_value(t, me.kind, .Allocation_Failed)
-	charged.release(&missing)
-	failed, fe := charged.create(root, {backing = mem.nil_allocator(), metadata_allocator = allocator})
+	budget.binding_release(&missing)
+	failed, fe := budget.create(root, {backing = mem.nil_allocator(), metadata_allocator = allocator})
 	assert(fe.kind == .None)
-	_, failure := charged.allocate(failed, 32, 64)
+	_, failure := budget.allocate(failed, 32, 64)
 	testing.expect_value(t, failure.kind, .Allocation_Failed)
 	testing.expect_value(t, failure.allocation, .Out_Of_Memory)
 	testing.expect_value(t, failure.budget, .None)
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
-	testing.expect_value(t, charged.stats(binding).rejected, u64(1))
-	testing.expect_value(t, charged.stats(failed).allocation_failures, u64(1))
-	charged.release(&binding)
-	charged.release(&failed)
-	scopes.release_scope(&root)
+	testing.expect_value(t, budget.stats(binding).rejected, u64(1))
+	testing.expect_value(t, budget.stats(failed).allocation_failures, u64(1))
+	budget.binding_release(&binding)
+	budget.binding_release(&failed)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
 @(test)
 zero_alignment_overflow_and_wrong_provenance_never_change_owners :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 8192})
+	root, re := budget.create_root({bytes = 8192})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	binding, error := charged.create(root)
+	defer budget.release_scope(&root)
+	binding, error := budget.create(root)
 	assert(error.kind == .None)
-	defer charged.release(&binding)
-	other, oe := charged.create(root)
+	defer budget.binding_release(&binding)
+	other, oe := budget.create(root)
 	assert(oe.kind == .None)
-	defer charged.release(&other)
-	zero, ze := charged.allocate(binding, 0)
+	defer budget.binding_release(&other)
+	zero, ze := budget.allocate(binding, 0)
 	assert(ze.kind == .None && zero == nil)
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
-	_, invalid := charged.allocate(binding, -1)
+	_, invalid := budget.allocate(binding, -1)
 	testing.expect_value(t, invalid.kind, .Invalid_Argument)
-	_, invalid = charged.allocate(binding, 1, 3)
+	_, invalid = budget.allocate(binding, 1, 3)
 	testing.expect_value(t, invalid.kind, .Invalid_Argument)
-	_, overflow := charged.allocate(binding, max(int), 64)
+	_, overflow := budget.allocate(binding, max(int), 64)
 	testing.expect_value(t, overflow.kind, .Overflow)
-	bytes, accepted := charged.allocate(binding, 17, 256)
+	bytes, accepted := budget.allocate(binding, 17, 256)
 	assert(accepted.kind == .None)
 	testing.expect_value(t, uintptr(raw_data(bytes)) % 256, uintptr(0))
-	allocator := charged.allocator(binding)
-	borrowed, managed := charged.allocator_scope(allocator)
+	allocator := budget.allocator(binding)
+	borrowed, managed := budget.allocator_scope(allocator)
 	assert(managed)
-	testing.expect(t, scopes.same_scope(borrowed, root))
-	retained, held := charged.retain_allocator(allocator)
+	testing.expect(t, budget.same_scope(borrowed, root))
+	retained, held := budget.retain_allocator(allocator)
 	assert(held.kind == .None)
-	charged.release(&retained)
-	info, known := charged.allocation_info(allocator, raw_data(bytes))
+	budget.binding_release(&retained)
+	info, known := budget.allocation_info(allocator, raw_data(bytes))
 	assert(known)
 	testing.expect_value(t, info.size, 17)
 	testing.expect_value(t, info.alignment, 256)
-	_, interior := charged.allocation_info(allocator, rawptr(uintptr(raw_data(bytes)) + 1))
+	_, interior := budget.allocation_info(allocator, rawptr(uintptr(raw_data(bytes)) + 1))
 	testing.expect(t, !interior)
 	unrelated: u8
-	_, unknown := charged.allocation_info(allocator, &unrelated)
+	_, unknown := budget.allocation_info(allocator, &unrelated)
 	testing.expect(t, !unknown)
-	testing.expect_value(t, charged.deallocate(other, raw_data(bytes)).kind, .Invalid_Pointer)
+	testing.expect_value(t, budget.deallocate(other, raw_data(bytes)).kind, .Invalid_Pointer)
 	query := mem.query_info(raw_data(bytes), allocator)
 	queried, ok := query.size.(int)
 	testing.expect(t, ok)
@@ -108,7 +107,7 @@ zero_alignment_overflow_and_wrong_provenance_never_change_owners :: proc(t: ^tes
 	_, unsupported := allocator.procedure(allocator.data, .Free_All, 0, 0, nil, 0)
 	testing.expect_value(t, unsupported, .Mode_Not_Implemented)
 	testing.expect_value(t, usage(root).used.bytes, info.backing_bytes)
-	assert(charged.deallocate(binding, raw_data(bytes)).kind == .None)
+	assert(budget.deallocate(binding, raw_data(bytes)).kind == .None)
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
 }
 
@@ -118,13 +117,13 @@ owned_dynamic_body_outlives_binding_scope_owners_and_frees_real_heap :: proc(t: 
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 8192}, allocator)
+	root, re := budget.create_root({bytes = 8192}, allocator)
 	assert(re == .None)
-	child, ce := scopes.create_child(root, {bytes = 8192})
+	child, ce := budget.create_child(root, {bytes = 8192})
 	assert(ce == .None)
-	binding, be := charged.create(child, {backing = allocator, metadata_allocator = allocator})
+	binding, be := budget.create(child, {backing = allocator, metadata_allocator = allocator})
 	assert(be.kind == .None)
-	managed := charged.allocator(binding)
+	managed := budget.allocator(binding)
 	body, ae := make([dynamic]u8, 4, 64, managed)
 	assert(ae == nil)
 	empty, ee := make([dynamic]u8, 0, 0, managed)
@@ -132,15 +131,15 @@ owned_dynamic_body_outlives_binding_scope_owners_and_frees_real_heap :: proc(t: 
 	empty_chunk, et := owned.take_dynamic(&empty)
 	assert(et.kind == .None)
 	copy(body[:], "body")
-	charged.release(&binding)
-	scopes.release_scope(&root)
-	scopes.release_scope(&child)
+	budget.binding_release(&binding)
+	budget.release_scope(&root)
+	budget.release_scope(&child)
 	extra: [80]u8
 	_, grown := append(&body, ..extra[:])
 	assert(grown == nil)
 	chunk, taken := owned.take_dynamic(&body)
 	assert(taken.kind == .None)
-	info, valid := charged.allocation_info(managed, raw_data(chunk.storage))
+	info, valid := budget.allocation_info(managed, raw_data(chunk.storage))
 	assert(valid)
 	testing.expect_value(t, info.size, len(chunk.storage))
 	testing.expect(t, info.backing_bytes > u64(len(chunk.data)))
@@ -151,7 +150,7 @@ owned_dynamic_body_outlives_binding_scope_owners_and_frees_real_heap :: proc(t: 
 	owned.destroy(&chunk)
 	owned.destroy(&chunk)
 	// State is truly freed now; nil-owner cleanup must not read allocator.data.
-	_, empty_info := charged.allocation_info(managed, nil)
+	_, empty_info := budget.allocation_info(managed, nil)
 	testing.expect(t, !empty_info)
 	_, empty_free := managed.procedure(managed.data, .Free, 0, 0, nil, 0)
 	testing.expect_value(t, empty_free, nil)
@@ -163,70 +162,70 @@ owned_dynamic_body_outlives_binding_scope_owners_and_frees_real_heap :: proc(t: 
 
 @(test)
 rebind_keeps_common_ancestor_charge_once_and_resize_uses_current_scope :: proc(t: ^testing.T) {
-	old_cost, _ := charged.allocation_cost(32, 64)
-	new_cost, _ := charged.allocation_cost(64, 128)
+	old_cost, _ := budget.allocation_cost(32, 64)
+	new_cost, _ := budget.allocation_cost(64, 128)
 	limit := old_cost + new_cost
-	root, re := scopes.create_root({bytes = limit})
+	root, re := budget.create_root({bytes = limit})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	a, ae := scopes.create_child(root, {bytes = limit})
+	defer budget.release_scope(&root)
+	a, ae := budget.create_child(root, {bytes = limit})
 	assert(ae == .None)
-	defer scopes.release_scope(&a)
-	b, be := scopes.create_child(root, {bytes = limit})
+	defer budget.release_scope(&a)
+	b, be := budget.create_child(root, {bytes = limit})
 	assert(be == .None)
-	defer scopes.release_scope(&b)
-	binding, error := charged.create(a)
+	defer budget.release_scope(&b)
+	binding, error := budget.create(a)
 	assert(error.kind == .None)
-	defer charged.release(&binding)
-	bytes, allocated := charged.allocate(binding, 32, 64)
+	defer budget.binding_release(&binding)
+	bytes, allocated := budget.allocate(binding, 32, 64)
 	assert(allocated.kind == .None)
 	for &byte in bytes do byte = 42
-	managed := charged.allocator(binding)
-	assert(charged.rebind_allocation(managed, raw_data(bytes), b).kind == .None)
+	managed := budget.allocator(binding)
+	assert(budget.rebind_allocation(managed, raw_data(bytes), b).kind == .None)
 	testing.expect_value(t, usage(a).used.bytes, u64(0))
 	testing.expect_value(t, usage(b).used.bytes, old_cost)
 	testing.expect_value(t, usage(root).used.bytes, old_cost)
-	testing.expect(t, charged.allocation_covers(managed, raw_data(bytes), root))
-	testing.expect(t, !charged.allocation_covers(managed, raw_data(bytes), a))
-	assert(scopes.close(a) == .None)
-	resized, grown := charged.resize(binding, bytes, 64, 128)
+	testing.expect(t, budget.allocation_covers(managed, raw_data(bytes), root))
+	testing.expect(t, !budget.allocation_covers(managed, raw_data(bytes), a))
+	assert(budget.close(a) == .None)
+	resized, grown := budget.resize(binding, bytes, 64, 128)
 	assert(grown.kind == .None)
 	for byte in resized[:32] do testing.expect_value(t, byte, u8(42))
 	for byte in resized[32:] do testing.expect_value(t, byte, u8(0))
-	current, valid := charged.allocation_scope(managed, raw_data(resized))
+	current, valid := budget.allocation_scope(managed, raw_data(resized))
 	assert(valid)
-	testing.expect(t, scopes.same_scope(current, b))
+	testing.expect(t, budget.same_scope(current, b))
 	testing.expect_value(t, usage(root).used.bytes, new_cost)
 	testing.expect_value(t, usage(root).peak.bytes, limit)
-	other_root, fe := scopes.create_root({bytes = limit})
+	other_root, fe := budget.create_root({bytes = limit})
 	assert(fe == .None)
-	defer scopes.release_scope(&other_root)
-	rejected := charged.rebind_allocation(managed, raw_data(resized), other_root)
+	defer budget.release_scope(&other_root)
+	rejected := budget.rebind_allocation(managed, raw_data(resized), other_root)
 	testing.expect_value(t, rejected.budget, .Foreign_Root)
 	testing.expect_value(t, usage(root).used.bytes, new_cost)
-	assert(charged.deallocate(binding, raw_data(resized)).kind == .None)
+	assert(budget.deallocate(binding, raw_data(resized)).kind == .None)
 }
 
 @(test)
 resize_overlap_budget_failure_preserves_original_bytes_and_identity :: proc(t: ^testing.T) {
-	cost, _ := charged.allocation_cost(32, 64)
-	root, re := scopes.create_root({bytes = cost})
+	cost, _ := budget.allocation_cost(32, 64)
+	root, re := budget.create_root({bytes = cost})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	binding, error := charged.create(root)
+	defer budget.release_scope(&root)
+	binding, error := budget.create(root)
 	assert(error.kind == .None)
-	defer charged.release(&binding)
-	bytes, allocated := charged.allocate(binding, 32, 64)
+	defer budget.binding_release(&binding)
+	bytes, allocated := budget.allocate(binding, 32, 64)
 	assert(allocated.kind == .None)
 	for &byte in bytes do byte = 23
-	_, rejected := charged.resize(binding, bytes, 32, 64)
+	_, rejected := budget.resize(binding, bytes, 32, 64)
 	testing.expect_value(t, rejected.kind, .Budget_Rejected)
 	testing.expect_value(t, usage(root).used.bytes, cost)
-	info, valid := charged.allocation_info(charged.allocator(binding), raw_data(bytes))
+	info, valid := budget.allocation_info(budget.allocator(binding), raw_data(bytes))
 	assert(valid)
 	testing.expect_value(t, info.size, 32)
 	for byte in bytes do testing.expect_value(t, byte, u8(23))
-	assert(charged.deallocate(binding, raw_data(bytes)).kind == .None)
+	assert(budget.deallocate(binding, raw_data(bytes)).kind == .None)
 }
 
 @(test)
@@ -235,21 +234,21 @@ dynamic_arena_block_cycle_failure_preserves_previous_owner_and_managed_recovery 
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 65536}, allocator)
+	root, re := budget.create_root({bytes = 65536}, allocator)
 	assert(re == .None)
-	payload, pe := scopes.create_child(root, {bytes = 65536})
+	payload, pe := budget.create_child(root, {bytes = 65536})
 	assert(pe == .None)
-	tables, te := scopes.create_child(root, {})
+	tables, te := budget.create_child(root, {})
 	assert(te == .None)
-	blocks, be := charged.create(payload, {backing = allocator, metadata_allocator = allocator})
+	blocks, be := budget.create(payload, {backing = allocator, metadata_allocator = allocator})
 	assert(be.kind == .None)
-	denied, de := charged.create(tables, {backing = allocator, metadata_allocator = allocator})
+	denied, de := budget.create(tables, {backing = allocator, metadata_allocator = allocator})
 	assert(de.kind == .None)
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
 		&arena,
-		block_allocator = charged.allocator(blocks),
-		array_allocator = charged.allocator(denied),
+		block_allocator = budget.allocator(blocks),
+		array_allocator = budget.allocator(denied),
 		block_size = 1024,
 		out_band_size = 2048,
 	)
@@ -265,7 +264,7 @@ dynamic_arena_block_cycle_failure_preserves_previous_owner_and_managed_recovery 
 	for byte in previous do testing.expect_value(t, byte, u8(39))
 	mem.dynamic_arena_destroy(&arena)
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
-	managed := charged.allocator(blocks)
+	managed := budget.allocator(blocks)
 	mem.dynamic_arena_init(
 		&arena,
 		block_allocator = managed,
@@ -280,11 +279,11 @@ dynamic_arena_block_cycle_failure_preserves_previous_owner_and_managed_recovery 
 	testing.expect(t, usage(root).used.bytes > u64(64 + 4096))
 	mem.dynamic_arena_destroy(&arena)
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
-	charged.release(&blocks)
-	charged.release(&denied)
-	scopes.release_scope(&payload)
-	scopes.release_scope(&tables)
-	scopes.release_scope(&root)
+	budget.binding_release(&blocks)
+	budget.binding_release(&denied)
+	budget.release_scope(&payload)
+	budget.release_scope(&tables)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -294,12 +293,12 @@ dynamic_arena_out_of_band_table_denial_releases_already_allocated_payload :: pro
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	cost, _ := charged.allocation_cost(4096, mem.DEFAULT_ALIGNMENT)
-	root, re := scopes.create_root({bytes = cost}, allocator)
+	cost, _ := budget.allocation_cost(4096, mem.DEFAULT_ALIGNMENT)
+	root, re := budget.create_root({bytes = cost}, allocator)
 	assert(re == .None)
-	binding, be := charged.create(root, {backing = allocator, metadata_allocator = allocator})
+	binding, be := budget.create(root, {backing = allocator, metadata_allocator = allocator})
 	assert(be.kind == .None)
-	managed := charged.allocator(binding)
+	managed := budget.allocator(binding)
 	baseline := track.current_memory_allocated
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
@@ -316,8 +315,8 @@ dynamic_arena_out_of_band_table_denial_releases_already_allocated_payload :: pro
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
 	testing.expect_value(t, track.current_memory_allocated, baseline)
 	mem.dynamic_arena_destroy(&arena)
-	charged.release(&binding)
-	scopes.release_scope(&root)
+	budget.binding_release(&binding)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -396,51 +395,51 @@ rejected_backing_grants_release_full_reported_extent :: proc(t: ^testing.T) {
 			armed   = true,
 			variant = variant,
 		}
-		root, re := scopes.create_root({bytes = 10000})
+		root, re := budget.create_root({bytes = 10000})
 		assert(re == .None)
-		binding, be := charged.create(root, {backing = {grant_fault, &state}})
+		binding, be := budget.create(root, {backing = {grant_fault, &state}})
 		assert(be.kind == .None)
-		bytes, error := charged.allocate(binding, 64, 64)
+		bytes, error := budget.allocate(binding, 64, 64)
 		testing.expect_value(t, error.kind, .Allocation_Failed)
 		testing.expect(t, raw_data(bytes) == nil)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		if variant != 7 {
 			testing.expect_value(t, state.frees, 1)
 		}
-		view, _ := scopes.snapshot(root)
+		view, _ := budget.snapshot(root)
 		testing.expect_value(t, view.used.bytes, u64(0))
-		testing.expect_value(t, charged.stats(binding).allocations, u64(0))
+		testing.expect_value(t, budget.stats(binding).allocations, u64(0))
 		if raw_data(state.storage) != nil {
 			delete(state.storage, allocator)
 		}
-		charged.release(&binding)
-		scopes.release_scope(&root)
+		budget.binding_release(&binding)
+		budget.release_scope(&root)
 		mem.tracking_allocator_destroy(&track)
 	}
 }
 
 Worker :: struct {
-	binding:     charged.Binding,
-	destination: scopes.Scope,
+	binding:     budget.Binding,
+	destination: budget.Scope,
 	start:       ^sync.Sema,
 }
 
 worker :: proc(state: ^Worker) {
 	assert(sync.sema_wait_with_timeout(state.start, 3 * time.Second))
-	defer charged.release(&state.binding)
+	defer budget.binding_release(&state.binding)
 	for _ in 0 ..< 500 {
-		bytes, allocated := charged.allocate(state.binding, 32, 64)
+		bytes, allocated := budget.allocate(state.binding, 32, 64)
 		assert(allocated.kind == .None)
 		for &byte in bytes do byte = 19
-		managed := charged.allocator(state.binding)
-		assert(charged.rebind_allocation(managed, raw_data(bytes), state.destination).kind == .None)
-		resized, grown := charged.resize(state.binding, bytes, 128, 128)
+		managed := budget.allocator(state.binding)
+		assert(budget.rebind_allocation(managed, raw_data(bytes), state.destination).kind == .None)
+		resized, grown := budget.resize(state.binding, bytes, 128, 128)
 		assert(grown.kind == .None)
 		for byte in resized[:32] do assert(byte == 19)
-		info, known := charged.allocation_info(managed, raw_data(resized))
+		info, known := budget.allocation_info(managed, raw_data(resized))
 		assert(known)
-		assert(scopes.same_scope(info.scope, state.destination))
-		assert(charged.deallocate(state.binding, raw_data(resized)).kind == .None)
+		assert(budget.same_scope(info.scope, state.destination))
+		assert(budget.deallocate(state.binding, raw_data(resized)).kind == .None)
 	}
 }
 
@@ -451,33 +450,33 @@ concurrent_allocations_rebind_resize_and_reference_retirement_release_all_heap :
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 1024 * 1024}, allocator)
+	root, re := budget.create_root({bytes = 1024 * 1024}, allocator)
 	assert(re == .None)
-	a, ae := scopes.create_child(root, {bytes = 1024 * 1024})
+	a, ae := budget.create_child(root, {bytes = 1024 * 1024})
 	assert(ae == .None)
-	b, be := scopes.create_child(root, {bytes = 1024 * 1024})
+	b, be := budget.create_child(root, {bytes = 1024 * 1024})
 	assert(be == .None)
-	binding, error := charged.create(a, {backing = allocator, metadata_allocator = allocator})
+	binding, error := budget.create(a, {backing = allocator, metadata_allocator = allocator})
 	assert(error.kind == .None)
 	start: sync.Sema
 	states: [8]Worker
 	threads: [8]^thread.Thread
 	for &state, i in states {
-		retained, valid := charged.retain(binding)
+		retained, valid := budget.retain(binding)
 		assert(valid.kind == .None)
 		state = {retained, b, &start}
 		threads[i] = thread.create_and_start_with_poly_data(&state, worker)
 		assert(threads[i] != nil)
 	}
-	charged.release(&binding) // Only worker owners and allocation headers remain.
+	budget.binding_release(&binding) // Only worker owners and allocation headers remain.
 	for _ in 0 ..< len(threads) do sync.post(&start)
 	for handle in threads {thread.join(handle); thread.destroy(handle)}
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
 	testing.expect_value(t, usage(a).used.bytes, u64(0))
 	testing.expect_value(t, usage(b).used.bytes, u64(0))
-	scopes.release_scope(&a)
-	scopes.release_scope(&b)
-	scopes.release_scope(&root)
+	budget.release_scope(&a)
+	budget.release_scope(&b)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
@@ -515,74 +514,74 @@ resize_backing_oom_preserves_old_backing_scope_and_bytes :: proc(t: ^testing.T) 
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 8192}, allocator)
+	root, re := budget.create_root({bytes = 8192}, allocator)
 	assert(re == .None)
 	backend := Fail_Backend {
 		backing = allocator,
 	}
-	binding, be := charged.create(root, {backing = {fail_backend, &backend}, metadata_allocator = allocator})
+	binding, be := budget.create(root, {backing = {fail_backend, &backend}, metadata_allocator = allocator})
 	assert(be.kind == .None)
-	bytes, allocated := charged.allocate(binding, 32)
+	bytes, allocated := budget.allocate(binding, 32)
 	assert(allocated.kind == .None)
 	for &byte in bytes do byte = 31
 	before := usage(root).used.bytes
 	backend.fail = true
-	_, failed := charged.resize(binding, bytes, 64)
+	_, failed := budget.resize(binding, bytes, 64)
 	testing.expect_value(t, failed.kind, .Allocation_Failed)
 	testing.expect_value(t, failed.allocation, .Out_Of_Memory)
 	testing.expect_value(t, usage(root).used.bytes, before)
 	for byte in bytes do testing.expect_value(t, byte, u8(31))
-	info, known := charged.allocation_info(charged.allocator(binding), raw_data(bytes))
+	info, known := budget.allocation_info(budget.allocator(binding), raw_data(bytes))
 	assert(known)
-	testing.expect(t, scopes.same_scope(info.scope, root))
-	assert(charged.deallocate(binding, raw_data(bytes)).kind == .None)
-	charged.release(&binding)
-	scopes.release_scope(&root)
+	testing.expect(t, budget.same_scope(info.scope, root))
+	assert(budget.deallocate(binding, raw_data(bytes)).kind == .None)
+	budget.binding_release(&binding)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
 @(test)
 rebind_full_root_succeeds_and_failed_destination_admission_is_atomic :: proc(t: ^testing.T) {
-	cost, _ := charged.allocation_cost(32, 64)
-	root, re := scopes.create_root({bytes = cost})
+	cost, _ := budget.allocation_cost(32, 64)
+	root, re := budget.create_root({bytes = cost})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	a, ae := scopes.create_child(root, {bytes = cost})
+	defer budget.release_scope(&root)
+	a, ae := budget.create_child(root, {bytes = cost})
 	assert(ae == .None)
-	defer scopes.release_scope(&a)
-	b, be := scopes.create_child(root, {bytes = cost})
+	defer budget.release_scope(&a)
+	b, be := budget.create_child(root, {bytes = cost})
 	assert(be == .None)
-	defer scopes.release_scope(&b)
-	small, se := scopes.create_child(root, {bytes = cost - 1})
+	defer budget.release_scope(&b)
+	small, se := budget.create_child(root, {bytes = cost - 1})
 	assert(se == .None)
-	defer scopes.release_scope(&small)
-	binding, error := charged.create(a)
+	defer budget.release_scope(&small)
+	binding, error := budget.create(a)
 	assert(error.kind == .None)
-	defer charged.release(&binding)
-	bytes, allocated := charged.allocate(binding, 32, 64)
+	defer budget.binding_release(&binding)
+	bytes, allocated := budget.allocate(binding, 32, 64)
 	assert(allocated.kind == .None)
-	managed := charged.allocator(binding)
-	assert(charged.rebind_allocation(managed, raw_data(bytes), b).kind == .None)
+	managed := budget.allocator(binding)
+	assert(budget.rebind_allocation(managed, raw_data(bytes), b).kind == .None)
 	testing.expect_value(t, usage(root).used.bytes, cost)
 	testing.expect_value(t, usage(root).peak.bytes, cost)
-	failed := charged.rebind_allocation(managed, raw_data(bytes), small)
+	failed := budget.rebind_allocation(managed, raw_data(bytes), small)
 	testing.expect_value(t, failed.budget, .Limit_Exceeded)
 	testing.expect_value(t, usage(b).used.bytes, cost)
 	testing.expect_value(t, usage(small).used.bytes, u64(0))
-	assert(scopes.close(a) == .None)
-	closed := charged.rebind_allocation(managed, raw_data(bytes), a)
+	assert(budget.close(a) == .None)
+	closed := budget.rebind_allocation(managed, raw_data(bytes), a)
 	testing.expect_value(t, closed.budget, .Closed)
-	current, valid := charged.allocation_scope(managed, raw_data(bytes))
+	current, valid := budget.allocation_scope(managed, raw_data(bytes))
 	assert(valid)
-	testing.expect(t, scopes.same_scope(current, b))
-	assert(charged.deallocate(binding, raw_data(bytes)).kind == .None)
+	testing.expect(t, budget.same_scope(current, b))
+	assert(budget.deallocate(binding, raw_data(bytes)).kind == .None)
 }
 
 Reentrant_Backend :: struct {
 	backing:            mem.Allocator,
-	binding:            charged.Binding,
-	owner:              ^charged.Binding,
-	scope:              scopes.Scope,
+	binding:            budget.Binding,
+	owner:              ^budget.Binding,
+	scope:              budget.Scope,
 	pointer:            rawptr,
 	allocations, frees: int,
 }
@@ -600,15 +599,15 @@ reentrant_backend :: proc(
 ) {
 	state := cast(^Reentrant_Backend)p
 	if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Free {
-		assert(charged.stats(state.binding).metadata_bytes > 0)
-		snapshot, error := scopes.snapshot(state.scope)
+		assert(budget.stats(state.binding).metadata_bytes > 0)
+		snapshot, error := budget.snapshot(state.scope)
 		assert(error == .None)
 		assert(snapshot.used.bytes > 0) // Lease covers callbacks through actual free.
 		if mode == .Free {
-			_, valid := charged.allocation_info(charged.allocator(state.binding), state.pointer)
+			_, valid := budget.allocation_info(budget.allocator(state.binding), state.pointer)
 			assert(!valid)
-			assert(charged.deallocate(state.binding, state.pointer).kind == .Invalid_Pointer)
-			charged.release(state.owner)
+			assert(budget.deallocate(state.binding, state.pointer).kind == .Invalid_Pointer)
+			budget.binding_release(state.owner)
 			state.frees += 1
 		} else {
 			state.allocations += 1
@@ -623,46 +622,46 @@ backing_callbacks_query_reenter_and_release_binding_without_lock_or_lifetime_fai
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 8192}, allocator)
+	root, re := budget.create_root({bytes = 8192}, allocator)
 	assert(re == .None)
 	backend := Reentrant_Backend {
 		backing = allocator,
 		scope   = root,
 	}
-	binding, be := charged.create(root, {backing = {reentrant_backend, &backend}, metadata_allocator = allocator})
+	binding, be := budget.create(root, {backing = {reentrant_backend, &backend}, metadata_allocator = allocator})
 	assert(be.kind == .None)
 	backend.binding, backend.owner = binding, &binding
-	bytes, allocated := charged.allocate(binding, 32)
+	bytes, allocated := budget.allocate(binding, 32)
 	assert(allocated.kind == .None)
 	backend.pointer = raw_data(bytes)
-	assert(charged.deallocate(binding, raw_data(bytes)).kind == .None)
+	assert(budget.deallocate(binding, raw_data(bytes)).kind == .None)
 	testing.expect_value(t, backend.allocations, 1)
 	testing.expect_value(t, backend.frees, 1)
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
-	scopes.release_scope(&root)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
 @(test)
 reference_exhaustion_is_nonwrapping_and_preserves_existing_binding :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 8192})
+	root, re := budget.create_root({bytes = 8192})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	binding, be := charged.create(root)
+	defer budget.release_scope(&root)
+	binding, be := budget.create(root)
 	assert(be.kind == .None)
-	defer charged.release(&binding)
+	defer budget.binding_release(&binding)
 	// Test-only private boundary injection avoids performing 2^63 real retains.
 	intrinsics.atomic_store(&binding._state.references, max(i64))
-	_, retained := charged.retain(binding)
+	_, retained := budget.retain(binding)
 	testing.expect_value(t, retained.kind, .Overflow)
-	_, allocated := charged.allocate(binding, 32)
+	_, allocated := budget.allocate(binding, 32)
 	testing.expect_value(t, allocated.kind, .Overflow)
 	testing.expect_value(t, intrinsics.atomic_load(&binding._state.references), max(i64))
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
 	intrinsics.atomic_store(&binding._state.references, i64(1))
-	bytes, accepted := charged.allocate(binding, 1)
+	bytes, accepted := budget.allocate(binding, 1)
 	assert(accepted.kind == .None)
-	assert(charged.deallocate(binding, raw_data(bytes)).kind == .None)
+	assert(budget.deallocate(binding, raw_data(bytes)).kind == .None)
 }
 
 @(test)
@@ -671,103 +670,103 @@ non_consuming_free_failure_rolls_back_temporary_resize_and_keeps_source :: proc(
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 8192}, allocator)
+	root, re := budget.create_root({bytes = 8192}, allocator)
 	assert(re == .None)
 	backend := Fail_Backend {
 		backing = allocator,
 	}
-	binding, be := charged.create(root, {backing = {fail_backend, &backend}, metadata_allocator = allocator})
+	binding, be := budget.create(root, {backing = {fail_backend, &backend}, metadata_allocator = allocator})
 	assert(be.kind == .None)
-	bytes, allocated := charged.allocate(binding, 32)
+	bytes, allocated := budget.allocate(binding, 32)
 	assert(allocated.kind == .None)
 	for &byte in bytes do byte = 71
 	before := usage(root).used.bytes
 	backend.fail_free = true
-	_, failed := charged.resize(binding, bytes, 64)
+	_, failed := budget.resize(binding, bytes, 64)
 	testing.expect_value(t, failed.kind, .Backing_Failed)
 	testing.expect_value(t, usage(root).used.bytes, before)
-	testing.expect_value(t, charged.stats(binding).allocations, u64(1))
+	testing.expect_value(t, budget.stats(binding).allocations, u64(1))
 	for byte in bytes do testing.expect_value(t, byte, u8(71))
-	_, valid := charged.allocation_info(charged.allocator(binding), raw_data(bytes))
+	_, valid := budget.allocation_info(budget.allocator(binding), raw_data(bytes))
 	testing.expect(t, valid)
-	assert(charged.deallocate(binding, raw_data(bytes)).kind == .None)
-	charged.release(&binding)
-	scopes.release_scope(&root)
+	assert(budget.deallocate(binding, raw_data(bytes)).kind == .None)
+	budget.binding_release(&binding)
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
 @(test)
 admit_chunk_charges_only_storage_not_already_charged :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 100000})
+	root, re := budget.create_root({bytes = 100000})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	child, ce := scopes.create_child(root, {bytes = 10000})
+	defer budget.release_scope(&root)
+	child, ce := budget.create_child(root, {bytes = 10000})
 	assert(ce == .None)
-	defer scopes.release_scope(&child)
+	defer budget.release_scope(&child)
 	storage := make([]u8, 64, rt.heap_allocator())
 	defer delete(storage, rt.heap_allocator())
 	heap := rt.heap_allocator()
 
 	// An unscoped caller charges nothing.
-	lease, previous, error, budget := charged.admit_chunk({}, storage, heap, false, {})
-	testing.expect_value(t, error, charged.Admission_Error.None)
-	testing.expect_value(t, budget, scopes.Error.None)
+	lease, previous, error, scope_error := budget.admit_chunk({}, storage, heap, false, {})
+	testing.expect_value(t, error, budget.Admission_Error.None)
+	testing.expect_value(t, scope_error, budget.Error.None)
 	testing.expect(t, lease == {} && previous == {})
 
 	// Storage already charged within a covering scope is not charged again.
-	lease, previous, error, _ = charged.admit_chunk(root, storage, heap, false, {allocator_scope = child})
-	testing.expect_value(t, error, charged.Admission_Error.None)
+	lease, previous, error, _ = budget.admit_chunk(root, storage, heap, false, {allocator_scope = child})
+	testing.expect_value(t, error, budget.Admission_Error.None)
 	testing.expect(t, lease == {} && previous == {})
-	testing.expect_value(t, usage(root).used, scopes.Usage{})
+	testing.expect_value(t, usage(root).used, budget.Usage{})
 
 	// A scope below the caller's does not cover it.
-	lease, previous, error, _ = charged.admit_chunk(child, storage, heap, false, {allocator_scope = root})
-	testing.expect_value(t, error, charged.Admission_Error.Invalid)
+	lease, previous, error, _ = budget.admit_chunk(child, storage, heap, false, {allocator_scope = root})
+	testing.expect_value(t, error, budget.Admission_Error.Invalid)
 	testing.expect(t, lease == {} && previous == {})
 
 	// At most one backing field may be set.
-	lease, _, error, _ = charged.admit_chunk(
+	lease, _, error, _ = budget.admit_chunk(
 		root,
 		storage,
 		heap,
 		true,
 		{allocator_scope = root, release_frees_storage = true},
 	)
-	testing.expect_value(t, error, charged.Admission_Error.Invalid)
+	testing.expect_value(t, error, budget.Admission_Error.Invalid)
 	testing.expect(t, lease == {})
 
 	// A plain heap chunk is charged its whole storage length.
-	lease, previous, error, _ = charged.admit_chunk(root, storage, heap, false, {})
-	testing.expect_value(t, error, charged.Admission_Error.None)
+	lease, previous, error, _ = budget.admit_chunk(root, storage, heap, false, {})
+	testing.expect_value(t, error, budget.Admission_Error.None)
 	testing.expect(t, previous == {})
-	testing.expect_value(t, scopes.cost_of(lease).bytes, u64(64))
+	testing.expect_value(t, budget.cost_of(lease).bytes, u64(64))
 	testing.expect_value(t, usage(root).used.bytes, u64(64))
-	scopes.release(&lease)
-	testing.expect_value(t, usage(root).used, scopes.Usage{})
+	budget.release(&lease)
+	testing.expect_value(t, usage(root).used, budget.Usage{})
 }
 
 @(test)
 admit_chunk_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 100000})
+	root, re := budget.create_root({bytes = 100000})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	binding, be := charged.create(root)
+	defer budget.release_scope(&root)
+	binding, be := budget.create(root)
 	assert(be.kind == .None)
-	defer charged.release(&binding)
-	data, de := charged.allocate(binding, 64)
+	defer budget.binding_release(&binding)
+	data, de := budget.allocate(binding, 64)
 	assert(de.kind == .None)
 	before := usage(root).used
 
 	// Managed storage carries its own scope; claiming another one is invalid.
-	lease, previous, error, _ := charged.admit_chunk(
+	lease, previous, error, _ := budget.admit_chunk(
 		root,
 		data,
-		charged.allocator(binding),
+		budget.allocator(binding),
 		false,
 		{allocator_scope = root},
 	)
-	testing.expect_value(t, error, charged.Admission_Error.Invalid)
+	testing.expect_value(t, error, budget.Admission_Error.Invalid)
 	testing.expect(t, lease == {} && previous == {})
 	testing.expect_value(t, usage(root).used, before)
-	testing.expect_value(t, charged.deallocate(binding, raw_data(data)).kind, charged.Error_Kind.None)
+	testing.expect_value(t, budget.deallocate(binding, raw_data(data)).kind, budget.Allocator_Error_Kind.None)
 }

@@ -2,9 +2,8 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "shared:async/owned"
-import scopes "shared:async/sync/budget"
 import "shared:async/http/hpack"
 import "core:testing"
 
@@ -20,20 +19,20 @@ foundation_owner_id :: proc(a: mem.Allocator) -> u64 {
 Foundation_Wire_Disposal :: struct {
 	c:        ^Connection,
 	a:        mem.Allocator,
-	scope:    scopes.Scope,
+	scope:    budget.Scope,
 	expected: u64,
 	calls:    int,
 }
 foundation_wire_dispose :: proc(storage: []u8, user: rawptr) {
 	d := cast(^Foundation_Wire_Disposal)user
 	d.calls += 1
-	before, _ := scopes.snapshot(d.scope)
+	before, _ := budget.snapshot(d.scope)
 	assert(before.used.streams == d.expected)
 	c := d.c
 	d.c = nil
 	assert(connection_destroy(c).kind == .None)
 	free(c, d.a)
-	after, _ := scopes.snapshot(d.scope)
+	after, _ := budget.snapshot(d.scope)
 	assert(after.used.streams == d.expected)
 	delete(storage, d.a)
 }
@@ -44,7 +43,7 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 		a := mem.tracking_allocator(&track)
-		root, re := scopes.create_root({bytes = 4_000_000, streams = 2}, a)
+		root, re := budget.create_root({bytes = 4_000_000, streams = 2}, a)
 		assert(re == .None)
 		config := test_receive_config(.Client)
 		config.scope = root
@@ -106,21 +105,21 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		assert(pending)
 		assert(connection_output_advance(c, last.token, len(last.bytes)).kind == .None)
 		testing.expect(t, d.c == nil && d.calls == 1)
-		view, _ := scopes.snapshot(root)
-		testing.expect_value(t, view.used, scopes.Usage{})
-		scopes.release_scope(&root)
+		view, _ := budget.snapshot(root)
+		testing.expect_value(t, view.used, budget.Usage{})
+		budget.release_scope(&root)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect_value(t, len(track.bad_free_array), 0)
 		mem.tracking_allocator_destroy(&track)
 	}
 }
 
-foundation_usage :: proc(scope: scopes.Scope, streams: u64) {
-	s, ok := scopes.snapshot(scope)
+foundation_usage :: proc(scope: budget.Scope, streams: u64) {
+	s, ok := budget.snapshot(scope)
 	assert(ok == .None && s.used.streams == streams)
 }
 foundation_scalar :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
-	root, e := scopes.create_root({bytes = 1_000_000, streams = 2}, a)
+	root, e := budget.create_root({bytes = 1_000_000, streams = 2}, a)
 	assert(e == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, a).kind == .None)
@@ -193,12 +192,12 @@ foundation_scalar :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
 	assert(events_release(&state, v.token).kind == .None)
 	assert(events_enqueue(&state, Reset_Event{}, nil).kind == .None)
 	assert(events_destroy(&state).kind == .None)
-	s, _ := scopes.snapshot(root)
-	assert(s.used == scopes.Usage{})
-	scopes.release_scope(&root)
+	s, _ := budget.snapshot(root)
+	assert(s.used == budget.Usage{})
+	budget.release_scope(&root)
 }
 foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
-	root, e := scopes.create_root({bytes = 1_000_000, streams = 2}, a)
+	root, e := budget.create_root({bytes = 1_000_000, streams = 2}, a)
 	assert(e == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, a).kind == .None)
@@ -279,14 +278,14 @@ foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator
 	assert(fr && len(f) == 4 && f[3].value == "a")
 	assert(headers_owner_destroy(&taken).kind == .None)
 	foundation_usage(root, 0)
-	s, _ := scopes.snapshot(root)
-	assert(s.used == scopes.Usage{})
-	scopes.release_scope(&root)
+	s, _ := budget.snapshot(root)
+	assert(s.used == budget.Usage{})
+	budget.release_scope(&root)
 }
 Foundation_Event_Dispose :: struct {
 	state:     ^Event_State,
 	allocator: mem.Allocator,
-	scope:     scopes.Scope,
+	scope:     budget.Scope,
 	calls:     int,
 }
 foundation_event_dispose :: proc(storage: []u8, user: rawptr) {
@@ -301,7 +300,7 @@ foundation_event_dispose :: proc(storage: []u8, user: rawptr) {
 	delete(storage, d.allocator)
 }
 foundation_event_physical_free :: proc(a: mem.Allocator) {
-	root, e := scopes.create_root({bytes = 1_000_000, streams = 2}, a)
+	root, e := budget.create_root({bytes = 1_000_000, streams = 2}, a)
 	assert(e == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, a).kind == .None)
@@ -339,9 +338,9 @@ foundation_event_physical_free :: proc(a: mem.Allocator) {
 	assert(ok)
 	assert(events_release(state, view.token).kind == .None)
 	assert(d.calls == 1 && d.state == nil)
-	s, _ := scopes.snapshot(root)
-	assert(s.used == scopes.Usage{})
-	scopes.release_scope(&root)
+	s, _ := budget.snapshot(root)
+	assert(s.used == budget.Usage{})
+	budget.release_scope(&root)
 }
 
 @(test)
@@ -368,32 +367,32 @@ h2_retained_event_ownership :: proc(t: ^testing.T) {
 	mem.tracking_allocator_destroy(&track)
 }
 
-// HTTP/2 admits body chunks with the same rule as exchange (mem/budget admit_chunk).
+// HTTP/2 admits body chunks with the same rule as exchange (budget.admit_chunk).
 @(test)
 h2_admit_accepts_storage_charged_within_covering_scope :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 100000})
+	root, re := budget.create_root({bytes = 100000})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	child, ce := scopes.create_child(root, {bytes = 10000})
+	defer budget.release_scope(&root)
+	child, ce := budget.create_child(root, {bytes = 10000})
 	assert(ce == .None)
-	defer scopes.release_scope(&child)
+	defer budget.release_scope(&child)
 	chunk, error := owned.allocate(64, rt.heap_allocator())
 	assert(error.kind == .None)
 	defer owned.destroy(&chunk)
-	before, _ := scopes.snapshot(root)
+	before, _ := budget.snapshot(root)
 	// No release callback, yet already charged within child, which covers root.
 	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = child})
 	testing.expect_value(t, admitted.kind, Error_Kind.None)
 	testing.expect(t, lease == {} && previous == {})
-	after, _ := scopes.snapshot(root)
+	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
 }
 
 @(test)
 h2_admit_accepts_backing_mode_when_nothing_is_charged :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 100000})
+	root, re := budget.create_root({bytes = 100000})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
+	defer budget.release_scope(&root)
 	chunk, error := owned.allocate(64, rt.heap_allocator())
 	assert(error.kind == .None)
 	defer owned.destroy(&chunk)
@@ -408,28 +407,28 @@ h2_admit_accepts_backing_mode_when_nothing_is_charged :: proc(t: ^testing.T) {
 	lease, previous, admitted = owned_chunk_admit(root, &empty, {release_frees_storage = true})
 	testing.expect_value(t, admitted.kind, Error_Kind.None)
 	testing.expect(t, lease == {} && previous == {})
-	view, _ := scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
 }
 
 @(test)
 h2_admit_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 100000})
+	root, re := budget.create_root({bytes = 100000})
 	assert(re == .None)
-	defer scopes.release_scope(&root)
-	binding, be := charged.create(root)
+	defer budget.release_scope(&root)
+	binding, be := budget.create(root)
 	assert(be.kind == .None)
-	defer charged.release(&binding)
-	data, de := charged.allocate(binding, 64)
+	defer budget.binding_release(&binding)
+	data, de := budget.allocate(binding, 64)
 	assert(de.kind == .None)
-	chunk, ce := owned.take_slice(&data, charged.allocator(binding))
+	chunk, ce := owned.take_slice(&data, budget.allocator(binding))
 	assert(ce.kind == .None)
 	defer owned.destroy(&chunk)
-	before, _ := scopes.snapshot(root)
+	before, _ := budget.snapshot(root)
 	// A managed allocation carries its own scope and cannot claim another.
 	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = root})
 	testing.expect_value(t, admitted.kind, Error_Kind.Invalid_Input)
 	testing.expect(t, lease == {} && previous == {})
-	after, _ := scopes.snapshot(root)
+	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
 }

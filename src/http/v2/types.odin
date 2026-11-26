@@ -2,7 +2,7 @@ package http2
 
 import "core:mem"
 import "shared:async/http/hpack"
-import scopes "shared:async/sync/budget"
+import "shared:async/budget"
 import "core:bytes"
 
 FRAME_HEADER_SIZE :: 9
@@ -101,7 +101,7 @@ Error :: struct {
 	code:       Error_Code,
 	stream_id:  u32,
 	allocation: mem.Allocator_Error,
-	budget:     scopes.Error,
+	budget:     budget.Error,
 }
 Status :: enum u8 {
 	Ready,
@@ -310,13 +310,13 @@ Config :: struct {
 	// change stream admission or the concurrency setting advertised to a peer.
 	initial_stream_capacity: Maybe(int),
 	// Borrowed until an eventual engine constructor retains its own reference.
-	scope:                   scopes.Scope,
+	scope:                   budget.Scope,
 }
 Resolved_Config :: struct {
 	role:                    Role,
 	limits:                  Limits,
 	initial_stream_capacity: int,
-	scope:                   scopes.Scope,
+	scope:                   budget.Scope,
 }
 // Pure configuration normalization. No allocation, scope retain/admission,
 // network/protocol action or initialized connection is implied by success.

@@ -21,6 +21,7 @@ SUITE_OWNERS :: [?]string{"", "runtime", "connection", "offload", "signal"}
 // Module packages keep the test layout they were written with: unit tests
 // grouped by topic in tests/<package>/, not one file for each source file.
 MODULE_OWNERS :: [?]string {
+	"budget",
 	"tls",
 	"tls/credentials",
 	"tls/credentials/store",
@@ -40,9 +41,7 @@ MODULE_OWNERS :: [?]string {
 	"compress",
 	"compress/incremental",
 	"websocket",
-	"mem/budget",
 	"owned",
-	"sync/budget",
 }
 
 // Capsule layers (docs/architecture.md). Only the root composes every layer.
@@ -51,11 +50,11 @@ Layer :: struct {
 	layer: int,
 }
 LAYERS :: [?]Layer {
+	{"budget", 0},
 	{"compress/step", 0},
 	{"http", 0},
 	{"http/hpack", 0},
 	{"owned", 0},
-	{"sync/budget", 0},
 	{"tls/credentials", 0},
 	{"quic/ecn", 0},
 	{"quic/idle", 0},
@@ -64,13 +63,12 @@ LAYERS :: [?]Layer {
 	{"compress/brotli", 1},
 	{"connection", 1},
 	{"http/v1", 1},
-	{"mem/budget", 1},
 	{"signal", 1},
 	{"tls/credentials/store", 1},
 	{"websocket", 1},
-	{"http/exchange", 2},
-	{"http/v2", 2},
-	{"offload", 2},
+	{"http/exchange", 1},
+	{"http/v2", 1},
+	{"offload", 1},
 	{"tls", 2},
 	{"quic", 3},
 	{"quic/harness", 4},
