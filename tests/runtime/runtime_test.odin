@@ -728,3 +728,21 @@ affinity_retains_existing_hot_task_offsets_and_adds_one_pointer :: proc(t: ^test
 		testing.expect_value(t, offset_of(Task, on_cancel), uintptr(120))
 	}
 }
+
+// task_caller tells a call from the task itself, from no task (the host's
+// thread, on_done) and from another task apart: the facades let the first two
+// tear a handle down and refuse the third.
+@(test)
+task_caller_names_owner_none_and_other :: proc(t: ^testing.T) {
+	owner, other: Task
+	previous := _current_task
+	defer _current_task = previous
+
+	_current_task = nil
+	testing.expect_value(t, task_caller(&owner), Task_Caller.None)
+	_current_task = &owner
+	testing.expect_value(t, task_caller(&owner), Task_Caller.Owner)
+	_current_task = &other
+	testing.expect_value(t, task_caller(&owner), Task_Caller.Other)
+	testing.expect_value(t, task_caller(nil), Task_Caller.Other)
+}

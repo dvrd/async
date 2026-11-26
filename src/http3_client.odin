@@ -1010,9 +1010,23 @@ h3_client_tunnel_finish :: proc(t: ^H3_Client_Tunnel) -> Error {
 
 // Resets the tunnel's stream with code and closes the tunnel at once: its
 // lane is given back and everything it held freed (call it from on_cancel
-// too). Unread input is dropped.
+// too). Unread input is dropped. Call it on the tunnel's task or on no task
+// (on_done); a call from another task panics (docs/errors.md, section 4).
 h3_client_tunnel_reset :: proc(t: ^H3_Client_Tunnel, code: u64) {
-	if t == nil || t._self != t || !is_current_task(t._task) {
+	h3_tunnel_reset_as(t, code, "h3_client_tunnel_reset")
+}
+
+// Frees the tunnel, from on_done for example: one that has not closed is
+// reset with H3_REQUEST_CANCELLED first, as h3_client_tunnel_reset does. A
+// tunnel frees itself once closed, so this does nothing then. Call it on the
+// tunnel's task or on no task; a call from another task panics.
+h3_tunnel_destroy :: proc(t: ^H3_Client_Tunnel) {
+	h3_tunnel_reset_as(t, u64(http3.Error_Code.H3_Request_Cancelled), "h3_tunnel_destroy")
+}
+
+@(private)
+h3_tunnel_reset_as :: proc(t: ^H3_Client_Tunnel, code: u64, name: string) {
+	if t == nil || t._self != t || !owner_or_idle(t._task, name) {
 		return
 	}
 	if t._connect != nil && t._state == .Running {
@@ -1023,13 +1037,6 @@ h3_client_tunnel_reset :: proc(t: ^H3_Client_Tunnel, code: u64) {
 	}
 	t._reset_sent = true
 	h3_tunnel_close(t, {kind = .Closed}, .Cancelled)
-}
-
-// Frees the tunnel now on its task, from on_done for example: one that has not
-// closed is reset with H3_REQUEST_CANCELLED first, as h3_client_tunnel_reset
-// does. A tunnel frees itself once closed, so this does nothing then.
-h3_tunnel_destroy :: proc(t: ^H3_Client_Tunnel) {
-	h3_client_tunnel_reset(t, u64(http3.Error_Code.H3_Request_Cancelled))
 }
 
 // The input buffered and not yet read, and whether the peer finished after it.

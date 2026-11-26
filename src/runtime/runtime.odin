@@ -872,6 +872,25 @@ is_current_task :: proc(task: ^Task) -> bool {
 	return task != nil && _current_task == task
 }
 
+// Who is calling, relative to task: the task itself, no task at all (a thread
+// outside the runtime's callbacks, or on_done), or another task.
+Task_Caller :: enum {
+	Owner,
+	None,
+	Other,
+}
+
+task_caller :: proc(task: ^Task) -> Task_Caller {
+	switch {
+	case _current_task == nil:
+		return .None
+	case _current_task == task:
+		return .Owner
+	}
+
+	return .Other
+}
+
 // True throughout a runtime worker's loop, including on_done cleanup. Optional
 // blocking adapters use this probe without exposing raw task/runtime pointers.
 worker_thread_active :: proc() -> bool {

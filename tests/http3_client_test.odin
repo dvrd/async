@@ -345,3 +345,79 @@ h3_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 	testing.expect_value(t, yields, 0)
 	testing.expect(t, error.kind != .None, "the wait's error is returned")
 }
+
+@(private = "file")
+H3_Foreign_Destroy_Probe :: struct {
+	r:      ^Runtime,
+	owner:  Task,
+	other:  Task,
+	pool:   ^H3_Pool,
+	tunnel: ^H3_Client_Tunnel,
+	opened: Error,
+	kept:   bool,
+	done:   sync.Sema,
+}
+
+// h3_tunnel_destroy from a task that does not own the tunnel is a programming
+// error: it reaches wrong_task (a panic outside this test) and leaves the
+// tunnel alone. Before, it returned silently and the tunnel, its lane and the
+// pool's user count leaked, so h3_pool_destroy refused forever. From no task
+// (here the test's thread, as from on_done) it frees the tunnel.
+@(test)
+h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 4}).kind == .None)
+	testing.expect(t, start(&r).kind == .None)
+	pool := new(H3_Pool)
+	defer free(pool)
+	testing.expect(t, h3_pool_init(pool, {}).kind == .None)
+	p := new(H3_Foreign_Destroy_Probe)
+	defer free(p)
+	p.r, p.pool = &r, pool
+	p.tunnel = new(H3_Client_Tunnel)
+	defer free(p.tunnel)
+	p.owner = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^H3_Foreign_Destroy_Probe)data
+			dial := Dial_Config {
+				host     = "127.0.0.1",
+				port     = 443,
+				deadline = deadline_after(p.r, time.Second),
+				tls      = Dial_TLS{server_name = "example.invalid"},
+			}
+			p.opened = h3_tunnel_open(p.pool, p.tunnel, &p.owner, "example.invalid", "/chat", "websocket", nil, dial)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Foreign_Destroy_Probe)data).done)},
+	}
+	p.other = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^H3_Foreign_Destroy_Probe)data
+			h3_tunnel_destroy(p.tunnel)
+			p.kept = p.tunnel._self == p.tunnel
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Foreign_Destroy_Probe)data).done)},
+	}
+	testing.expect(t, spawn(&r, &p.owner).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the owner ran")
+	testing.expect_value(t, p.opened.kind, Error_Kind.None)
+
+	wrong_task_observe_begin()
+	testing.expect(t, spawn(&r, &p.other).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the other task ran")
+	seen := wrong_task_observe_end()
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.name, "h3_tunnel_destroy")
+	testing.expect(t, p.kept, "the other task's destroy left the tunnel alone")
+
+	h3_tunnel_destroy(p.tunnel)
+	testing.expect(t, p.tunnel._self == nil, "destroyed from no task")
+	testing.expect_value(t, h3_pool_destroy(pool).kind, Error_Kind.None)
+	testing.expect(t, wait_idle(&r).kind == .None)
+	shutdown(&r)
+	testing.expect(t, join(&r).kind == .None)
+	testing.expect(t, destroy(&r).kind == .None)
+}
