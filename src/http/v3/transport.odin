@@ -1928,7 +1928,8 @@ client_early_config :: proc(c: ^Client) -> conn.Adopt_Config {
 			send = SEND_STREAM_WINDOW,
 			recv = RECEIVE_STREAM_WINDOW,
 			send_pool = RECEIVE_CONNECTION_WINDOW,
-			recv_pool = RECEIVE_CONNECTION_WINDOW,
+			// Automatic sizing is bounded by recv_max_data and cannot run out.
+			recv_pool = 0,
 			allocator = context.allocator,
 		},
 		max_datagram = 1200,

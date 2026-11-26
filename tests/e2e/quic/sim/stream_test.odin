@@ -3,6 +3,7 @@ package tests
 import "core:mem"
 import "core:testing"
 import "core:time"
+import http3 "shared:async/http/v3"
 import "shared:async/quic/conn"
 import "shared:async/quic/harness"
 import "shared:async/quic/sim"
@@ -802,4 +803,140 @@ conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t:
 	testing.expect(t, n == conn.STREAM_BYTES && e == .None)
 	conn.destroy(candidate)
 	context.allocator = previous
+}
+
+POOL_STREAMS :: 16
+POOL_LEAD :: 100
+
+// A peer that keeps within the flow-control windows HTTP/3 advertises cannot
+// exhaust the receive pool: 16 streams, each read POOL_LEAD bytes in so that
+// its window starts inside a block, then filled to the window and left unread.
+// Together they take most of the connection window and one partial block more
+// per stream than the window's bytes. A pool without room for them drops each
+// packet that does not fit, unacknowledged, and the transfer never finishes.
+@(test)
+conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	live := new(http3.Live)
+	defer free(live)
+	adopt := http3.live_adopt_config(live)
+	client := new(http3.Client)
+	defer free(client)
+	early := http3.client_early_config(client)
+	testing.expect_value(t, early.windows, adopt.windows)
+	testing.expect_value(t, early.limits.recv_max_data, adopt.limits.recv_max_data)
+	window := u64(adopt.windows.recv)
+	limits := wide_limits()
+	limits.max_data = adopt.limits.recv_max_data
+	limits.recv_max_data = adopt.limits.recv_max_data
+	limits.max_stream_data = adopt.limits.recv_max_stream_data
+	limits.recv_max_stream_data = adopt.limits.recv_max_stream_data
+	testing.expect(t, POOL_STREAMS * window <= limits.recv_max_data)
+	p := open_pair(t, limits, false, adopt.windows)
+	defer close_pair(p)
+	settle(t, p)
+
+	chunk: [4096]u8
+	for i in 0 ..< POOL_STREAMS {
+		for &v, k in chunk[:POOL_LEAD] {v = bulk_byte(i, k)}
+		n, e := conn.write(p.client, u64(4 * i), chunk[:POOL_LEAD], false)
+		testing.expect(t, n == POOL_LEAD && e == .None)
+	}
+	settle(t, p)
+	for i in 0 ..< POOL_STREAMS {
+		n, _, e := conn.read(p.server, u64(4 * i), chunk[:])
+		testing.expect(t, n == POOL_LEAD && e == .None)
+	}
+	settle(t, p)
+
+	// Each stream may now hold [POOL_LEAD, POOL_LEAD + window) unread.
+	written: [POOL_STREAMS]int
+	total := POOL_STREAMS * int(window)
+	sent := 0
+	packet: [conn.MAX_DATAGRAM]u8
+	for rounds := 0; rounds < 100_000; rounds += 1 {
+		for i in 0 ..< POOL_STREAMS {
+			for written[i] < int(window) {
+				n := min(conn.stream_send_room(p.client, u64(4 * i)), int(window) - written[i], len(chunk))
+				if n == 0 {
+					break
+				}
+				for &v, k in chunk[:n] {v = bulk_byte(i, POOL_LEAD + written[i] + k)}
+				wn, e := conn.write(p.client, u64(4 * i), chunk[:n], false)
+				if e == .Flow_Control {
+					break
+				}
+				if !testing.expect(t, e == .None && wn == n, p.client.reason) {
+					return
+				}
+				written[i] += n
+				sent += n
+			}
+		}
+		moved := 0
+		for c in ([2]^conn.Connection{p.client, p.server}) {
+			for _ in 0 ..< 12 {
+				n, e := conn.pump(c, i64(p.link.now), packet[:])
+				if !testing.expectf(t, e == .None || e == .Congestion, "round %d pump on %s: %v, server %q, client %q", rounds, "client" if c == p.client else "server", e, p.server.reason, p.client.reason) {
+					return
+				}
+				if n == 0 {
+					break
+				}
+				moved += 1
+				src, dst := endpoint(c, p)
+				_ = sim.send(&p.link, src, dst, packet[:n], {})
+			}
+		}
+		until := i64(p.link.now) + 1
+		if moved == 0 && p.link.stats.packets == 0 {
+			if sent == total && p.client.streams.held[.Send] == 0 {
+				break
+			}
+			for c in ([2]^conn.Connection{p.client, p.server}) {
+				if timer := conn.timer(c, i64(p.link.now)); timer.armed && timer.at > until {
+					until = timer.at
+				}
+			}
+		}
+		if e := deliver(p, until); e != .None {
+			testing.expectf(t, false, "round %d: %v, server %q, client %q", rounds, e, p.server.reason, p.client.reason)
+			return
+		}
+		for c in ([2]^conn.Connection{p.client, p.server}) {
+			timer := conn.timer(c, i64(p.link.now))
+			if !timer.armed || timer.at > i64(p.link.now) {
+				continue
+			}
+			n, e := conn.on_timeout(c, i64(p.link.now), packet[:])
+			if !testing.expectf(t, e == .None || e == .Congestion, "round %d timeout on %s: %v, server %q, client %q", rounds, "client" if c == p.client else "server", e, p.server.reason, p.client.reason) {
+				return
+			}
+			if n > 0 {
+				src, dst := endpoint(c, p)
+				_ = sim.send(&p.link, src, dst, packet[:n], {})
+			}
+		}
+	}
+	testing.expect_value(t, sent, total)
+	testing.expect_value(t, p.server.reason, "")
+	// Every window is full and unread at once, one block past its bytes.
+	testing.expect_value(t, p.server.streams.held[.Recv], POOL_STREAMS * (int(window) / conn.POOL_BLOCK + 1))
+	for i in 0 ..< POOL_STREAMS {
+		got := 0
+		for {
+			n, _, e := conn.read(p.server, u64(4 * i), chunk[:])
+			if !testing.expect_value(t, e, conn.Error.None) || n == 0 {
+				break
+			}
+			for v, k in chunk[:n] {
+				if v != bulk_byte(i, POOL_LEAD + got + k) {
+					testing.expectf(t, false, "stream %d byte %d differs", 4 * i, POOL_LEAD + got + k)
+					return
+				}
+			}
+			got += n
+		}
+		testing.expect_value(t, got, int(window))
+	}
 }
