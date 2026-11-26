@@ -1,8 +1,7 @@
 # Facade naming
 
-> **Draft for review (plan 035, step 1).** Nothing in `src/` follows this file
-> yet. Sections 2 and 3 list what step 2 would change; each item marked
-> *decide* needs the owner's answer before it lands.
+> Approved in plan 035 (step 1 review), with the decisions recorded in
+> sections 2 and 3. Plan 035 applied it; docs/migration.md lists the renames.
 
 The root package (`shared:async`, `src/*.odin`) composes the capsules into
 facades: transport, HTTP/1.1, HTTP/2, HTTP/3, websocket, the unified server
@@ -147,7 +146,7 @@ The private `h1_exchange_head` and `h1_exchange_read` in
 src/http1_client.odin take other names (`h1_exchange_decode_head`,
 `h1_exchange_read_body`).
 
-Shape changes under the same name (*decide* each):
+Shape changes under the same name (all three approved):
 
 | Name | Today | Proposed | Uses in async |
 | --- | --- | --- | --- |
@@ -232,19 +231,19 @@ Kept: `body_encoder_init`, `body_decoder_init` and `h3_pool_init` (passive:
 
 ## 3. Additions for parity
 
-| Item | Proposal | Why |
+| Item | Decision | Why |
 | --- | --- | --- |
 | `dial_wait(s) -> Error`, `accept_tls_wait(s) -> Error` | **Add.** `stream_wait(s, false, false, s._deadline)`, the wait the two docs tell the caller to arm today. | Pairs every caller-facing `*_finish` with its `*_wait`. |
 | `dial_finish`, `accept_tls_finish`, `h1_exchange_*` drive the Stream | **Add.** One `stream_drive` at entry. | The `stream_drive` rule; harmless for callers that keep driving. |
 | `h1_server_cancel(c) -> Resume_Result` | **Add.** Runs the handler once more with `request.closed = request.reset = true` when it holds a request, aborts the Stream and drives it until quiescent, as `h2_server_cancel` does. Wires `stream_abort`/`stream_drive`/`stream_wait` and the abandon step `server.odin` already runs for its HTTP/1.1 connections. | Cancel coverage. |
-| `H1_Request.user`, `closed`, `reset` | **Add.** `user` is free for the handler, zero per request. `closed`/`reset` are set only for the final handler call of `h1_server_cancel`. *Decide:* also give the handler that final call when the connection fails or the peer closes while the handler holds a request? Today the HTTP/1.1 handler is never called again then; that would be a behaviour change, so the default is no. | Parity with `H2_Request`/`H3_Request`. |
+| `H1_Request.user`, `closed`, `reset` | **Add.** `user` is free for the handler, zero per request. `closed`/`reset` are set for a final handler call whenever the connection ends while the handler still holds a request: `h1_server_cancel`, a connection failure, the peer closing, or the shutdown deadline (approved behaviour change; before 035 the HTTP/1.1 handler was not called again then). The unified server's own emulation of that call goes where it became redundant; what `Server` handlers see stays the same. | Parity with `H2_Request`/`H3_Request`. |
 | `h1_request_defer(c) -> (Deferred_Producer, Error)` | **Add.** The request's one Deferred, begun on the connection task at the first call and ended with the request; lifted from `request_defer`'s HTTP/1.1 branch in src/server.odin, which then calls it. `h1_server_task` stays (nothing public is removed). | Parity with `h2_request_defer`/`h3_request_defer`. |
 | `h1_exchange_cancel(x)` | **Add.** Fails the exchange with `.Cancelled` through the existing `h1_exchange_fail`; the exchange is then not reusable and the caller aborts the Stream. | Cancel coverage for the H1 exchange. |
 | `h3_listener_cancel(l) -> Resume_Result` | **Add.** The first half of today's `h3_listener_close` (connections told and closed, each held request's handler run with `request.closed`, records freed), returning `.Done`. `h3_listener_destroy` (today's close) runs it first when it has not run, then frees the rest and zeroes. | Cancel coverage; `server_cancel` uses it. |
 | `h3_tunnel_destroy(t)` (client tunnel) | **Add.** Resets a tunnel that has not freed itself with RFC 9114's H3_REQUEST_CANCELLED (0x010c) and frees it now, through `h3_client_tunnel_reset`, which already closes and frees at once; does nothing on a tunnel that already freed itself. | Every handle has a destroy; a task cancelled mid-tunnel can free it from `on_done`. |
 | `H1_Failure` | **Add** (see the shape change above). | One failure shape per protocol. |
 | One `*_exchange_sent` shape | **Add** (see above). The byte count goes: src/client.odin reads only `bytes > 0`, surf does not call it, and the one unit test that checks the exact count (tests/http1_client_test.odin) checks `on_wire` instead. | One retry rule for every protocol. |
-| `h1_server_shutdown(c, deadline)` | **Drop.** The HTTP/1.1 connection has no stop deadline today; adding one means capping every wait at it and closing at it, a behaviour change larger than wiring. It holds one request at a time, its body and write timeouts bound the drain, and a caller that needs a hard stop cancels the task (`h1_server_cancel`). Its doc says so; it stays the one `*_shutdown` without a deadline. *Decide:* add it anyway as a separate change. | — |
+| `h1_server_shutdown(c, deadline)` | **Add** (owner's decision, against the draft's drop). The first call's deadline stands (instant and epoch, as `h2_server_shutdown`); every wait the connection arms ends by it, and once it passed with a request still open the connection aborts the way `h1_server_cancel` does. Zero: no deadline, the request's own timeouts bound the drain. | One `*_shutdown(handle, deadline)` shape. |
 | Moving `H1_Client_Config.deadline` to a parameter | **Drop.** `H1_Client_Config` is per exchange, and it is embedded in `Client_Config.http1` and `WS_Dial_Config.exchange`; moving it would add a deadline to `WS_Dial_Config` for no caller's benefit. The parameter-order rule states where the deadline lives. | — |
 | `h3_listener_stats` | **Drop.** `h3_listener_open_requests` answers what callers ask; the stats of each protocol count different things. | — |
 | `h3_listener_error` → `h3_listener_failure` | **Drop.** It returns the `Error` itself, not the detail behind one, which is what every `*_failure` returns. | — |
