@@ -58,6 +58,8 @@ H1_Site :: struct {
 	answered_elsewhere: bool,
 	// /deferred-slow: the connection's resumes while its handler waited.
 	slow_resumes: int,
+	// Handlers called once more because their connection ended the request.
+	closed_calls: int,
 	ready:       sync.Sema,
 	stopped:     sync.Sema,
 	error:       async.Error,
@@ -222,7 +224,7 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			if result != .Done {
 				return result
 			}
-			if up, upgraded := async.h1_server_take_upgrade(&c.conn); upgraded {
+			if up, upgraded := async.h1_server_detach(&c.conn); upgraded {
 				// Bytes the client sent behind the request start the tunnel.
 				c.tunnel_in = copy(c.tunnel[:], up.prefetched)
 				sync.atomic_add(&c.site.upgrades, 1)
@@ -290,6 +292,12 @@ h1_site_tunnel :: proc(c: ^H1_Site_Conn) -> (async.Resume_Result, bool) {
 // answers with itself.
 h1_site_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^H1_Site_Conn)user
+	if request.closed {
+		// The connection ended while the request was held: the last call.
+		c.in_request = false
+		sync.atomic_add(&c.site.closed_calls, 1)
+		return .Done
+	}
 	if !c.in_request {
 		c.in_request = true
 		c.received, c.sum = 0, 0

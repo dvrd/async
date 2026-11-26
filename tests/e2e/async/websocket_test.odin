@@ -346,7 +346,7 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			if result != .Done {
 				return result
 			}
-			up, upgraded := async.h1_server_take_upgrade(&c.conn)
+			up, upgraded := async.h1_server_detach(&c.conn)
 			if !upgraded || !c.accepted {
 				c.step = .Close
 				continue

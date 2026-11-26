@@ -1142,7 +1142,7 @@ server_connection_shutdown :: proc(conn: ^Server_Connection) {
 	}
 	switch conn.protocol {
 	case .HTTP1:
-		h1_server_shutdown(&conn.h1)
+		h1_server_shutdown(&conn.h1, {})
 	case .H2:
 		h2_server_shutdown(&conn.h2, conn.server._stop)
 	case .H3:
@@ -1215,7 +1215,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			// A shutdown that came while the connection began is seen here.
 			if server_stopping(s) {
 				if conn.phase == .Serve_H1 {
-					h1_server_shutdown(&conn.h1)
+					h1_server_shutdown(&conn.h1, {})
 				} else {
 					h2_server_shutdown(&conn.h2, {at = sync.atomic_load(&s._stop_at), epoch = sync.atomic_load(&s._stop_epoch)})
 				}
@@ -1226,13 +1226,15 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 				return result
 			}
 			if conn.active && conn.request._ws != nil {
-				if up, upgraded := h1_server_take_upgrade(&conn.h1); upgraded {
+				if up, upgraded := h1_server_detach(&conn.h1); upgraded {
 					if ws_session_bind(conn.request._ws, up).kind == .None {
 						conn.phase = .Serve_WS
 						continue
 					}
 				}
 			}
+			// A request the facade ended had its last call already (request_closed);
+			// a 101 whose session could not be bound has it here.
 			server_h1_abandon(conn)
 			conn.phase = .Close
 		case .Serve_WS:
@@ -1320,15 +1322,17 @@ server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 		return .Done
 	case .Serve_H2:
 		return h2_server_cancel(&conn.h2)
+	case .Serve_H1:
+		// The facade calls the handler once more (request_closed) and aborts
+		// the Stream.
+		conn.aborted = true
+		return h1_server_cancel(&conn.h1)
 	case .Serve_WS:
 		if result := ws_session_cancel(conn.request._ws); result != .Done {
 			return result
 		}
 		server_h1_abandon(conn)
-	case .Handshake, .Choose, .Serve_H1, .Close, .Abort, .Quiesce:
-	}
-	if conn.phase == .Serve_H1 {
-		server_h1_abandon(conn)
+	case .Handshake, .Choose, .Close, .Abort, .Quiesce:
 	}
 	if !conn.aborted {
 		conn.aborted = true
@@ -1416,14 +1420,19 @@ stream_wait_retry :: proc(r: ^Runtime) -> Resume_Result {
 // ---------------------------------------------------------------------------
 // The per-protocol handlers, adapted to Handler.
 
-// HTTP/1.1. The facade has no request_closed: the adapter holds the facade's
-// handler (.Waiting) until the response exchange ended, then marks the record
-// closed (reset unless it completed) and calls the handler once more.
+// HTTP/1.1. The adapter holds the facade's handler (.Waiting) until the
+// response exchange ended, then marks the record closed (reset unless it
+// completed) and calls the handler once more. When the connection ends first,
+// the facade's last call (request.closed) closes and resets the record.
 @(private)
 server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)user
 	s := conn.server
 	rec := &conn.request
+	if request.closed {
+		server_h1_abandon(conn)
+		return .Done
+	}
 	if !conn.active {
 		conn.active = true
 		rec^ = {
@@ -1449,7 +1458,7 @@ server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: 
 }
 
 // The connection ended with a request in progress: its handler runs once more
-// with the request closed and reset.
+// with the request closed and reset. Nothing when no request is in progress.
 @(private)
 server_h1_abandon :: proc(conn: ^Server_Connection) {
 	if !conn.active {

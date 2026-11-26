@@ -31,6 +31,7 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `h1_request_write`, `h1_request_finish` | `h1_exchange_write`, `h1_exchange_finish` | |
 | `h1_response_head`, `h1_response_read` | `h1_exchange_head`, `h1_exchange_read` | |
 | `h1_request_check` | `h1_exchange_check` | |
+| `h1_server_take_upgrade` | `h1_server_detach` | |
 
 ### Changed shapes
 
@@ -39,6 +40,9 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `h1_exchange_sent` | Returns `(on_wire: bool, response_started: bool)`, as the HTTP/2, HTTP/3 and unified client's do; `on_wire` is what `request_bytes > 0` said. |
 | `h1_exchange_failure` | Returns the new `H1_Failure` struct (`http`, `decode`) instead of two values. |
 | `h1_exchange_detach` | Returns `(H1_Upgrade, bool)`; false (was a zero `H1_Upgrade`) before the exchange is done. |
+| `h1_server_shutdown` | Takes a deadline: `h1_server_shutdown(c, deadline)`. Zero keeps the old behaviour; past a nonzero deadline a request still open is ended as `h1_server_cancel` ends it and the Stream is aborted. |
+| `H1_Request` | Fields in the order `method, scheme, authority, path, version` (was `method, path, authority, scheme, version`), and new `user`, `closed`, `reset` last. |
+| `H1_Handler` | Called once more, with `request.closed` and `request.reset`, when the connection ends while the handler holds a request (cancel, a failure, the peer closing, the shutdown deadline). Before 035 it was not called again; a handler that keeps per-request state releases it there and returns `.Done`. |
 | `H3_Request` | Fields in the order `method, scheme, authority, path, protocol` (was `method, path, authority, scheme`), and `allocator, user, closed, reset` last. Named struct literals need no change. |
 
 ### New names
@@ -47,6 +51,8 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | --- | --- |
 | `dial_wait(s)`, `accept_tls_wait(s)` | Arm what `dial_finish` and `accept_tls_finish` wait for, with the dial's or the handshake's deadline. Both `*_finish` procs now drive the Stream themselves. |
 | `h1_exchange_cancel(x)` | Abandons an HTTP/1.1 exchange: later calls fail `.Cancelled` and it is not reusable. The `h1_exchange_*` calls that move bytes drive the Stream themselves. |
+| `h1_server_cancel(c)` | The HTTP/1.1 connection task's on_cancel: the handler's last call, then the Stream aborted and driven until quiescent. |
+| `h1_request_defer(c)` | A Deferred producer for the request, as `h2_request_defer` and `h3_request_defer`; `h1_server_task` stays. |
 | `h3_listener_cancel(l)` | The listener task's on_cancel: closes the listener at once (the first half of the old `h3_listener_close`); `h3_listener_destroy` frees the rest. |
 | `h3_tunnel_destroy(t)` | Frees an HTTP/3 client tunnel now, resetting it with H3_REQUEST_CANCELLED when it is still open; nothing for a tunnel that already freed itself. |
 

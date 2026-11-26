@@ -10,7 +10,7 @@ package async
 // quiescent, arm_wake), so the same engine runs over:
 //
 // - H1_Upgrade: a TCP or TLS Stream taken out of HTTP/1.1 by a 101, with the
-//   bytes read past the upgrade (h1_server_take_upgrade, h1_exchange_detach).
+//   bytes read past the upgrade (h1_server_detach, h1_exchange_detach).
 //   The task that owns the Stream steps the session.
 // - H2_Tunnel of an H2_Server (RFC 8441): engine calls run only on the
 //   connection task, so the session attaches itself to the tunnel
@@ -1927,7 +1927,7 @@ WS_Refusal :: struct {
 // server session and answers 101 (h1_respond_upgrade). A refusal returns its
 // answer, which the handler sends with h1_respond; s is not initialised then.
 // After the 101, h1_server_resume returns .Done: take the Stream with
-// h1_server_take_upgrade and give it to ws_session_bind, then step the session
+// h1_server_detach and give it to ws_session_bind, then step the session
 // on the connection's task. Saba prepare_upgrade/upgrade, websocket.odin:
 // 944-1082.
 ws_accept_h1 :: proc(

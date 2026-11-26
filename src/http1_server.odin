@@ -17,10 +17,12 @@ package async
 //
 // Lifetime: begin the Stream (accept_tcp, accept_tls_begin/finish), then
 // h1_server_begin on the Stream's task, and call h1_server_resume from every
-// resume of that task after nothing else; it drives the Stream itself. When it
-// returns .Done the connection is finished: take an upgrade if one happened,
-// close the Stream (stream_close or stream_abort, then drive it to
-// stream_quiescent) and call h1_server_destroy, which never touches the Stream.
+// resume of that task after nothing else; it drives the Stream itself. The
+// task's on_cancel returns h1_server_cancel. When h1_server_resume returns
+// .Done the connection is finished: take an upgrade if one happened
+// (h1_server_detach), close the Stream (stream_close or stream_abort, then
+// drive it to stream_quiescent) and call h1_server_destroy, which never touches
+// the Stream.
 
 import "core:mem"
 import "core:net"
@@ -91,11 +93,11 @@ H1_Server_Config :: struct {
 // until the request ends (the handler returned .Done and its response was
 // written).
 H1_Request :: struct {
-	// path is the request-target as received: origin-form path and query, or an
-	// absolute-form target unchanged. authority is the absolute-form authority,
-	// or Host. scheme is "https" on TLS, "http" otherwise. version is "HTTP/1.1"
-	// or "HTTP/1.0".
-	method, path, authority, scheme, version: string,
+	// scheme is "https" on TLS, "http" otherwise. authority is the
+	// absolute-form authority, or Host. path is the request-target as received:
+	// origin-form path and query, or an absolute-form target unchanged. version
+	// is "HTTP/1.1" or "HTTP/1.0".
+	method, scheme, authority, path, version: string,
 	headers:                                  []http.Header,
 	// -1 for a chunked body, 0 for none.
 	content_length:                           i64,
@@ -105,12 +107,21 @@ H1_Request :: struct {
 	upgrade:                                  string,
 	// The request's operation scope; valid until the request ends.
 	allocator:                                mem.Allocator,
+	// Free for the handler: its per-request state, zero for each request.
+	user:                                     rawptr,
+	// The connection ended while the handler held the request: cancelled
+	// (h1_server_cancel), failed, closed by the peer, or past the shutdown
+	// deadline. The handler runs once more with both set; nothing it does
+	// reaches the peer any more, and what it returns is ignored.
+	closed, reset:                            bool,
 }
 
 // Called on the connection task when a head is decoded, and again on every
 // resume until it returns .Done: after body bytes, after response bytes were
-// written (exchange room), and after any wake of the task (a Deferred begun for
-// h1_server_task(c)). .Waiting: an h1_request_read returned .Pending, the
+// written (exchange room), and after any wake of the task (h1_request_defer's
+// completion, or a Deferred begun for h1_server_task(c)). If the connection
+// ends before it returned .Done, it is called once more with request.closed.
+// .Waiting: an h1_request_read returned .Pending, the
 // exchange pushed back, or the handler waits for something that wakes the
 // task. .Yield: call again in this resume (bounded). .Done: the handler is
 // finished with the request; one that never responded gets a 500 (or the 400,
@@ -188,7 +199,15 @@ H1_Server_Connection :: struct {
 	_upgraded:      bool,
 	_taken:         bool,
 	_prefetched:    []u8,
+	// h1_server_shutdown, from any thread: the flag, then its deadline.
 	_shutdown:      bool,
+	_stop_at:       i64,
+	_stop_epoch:    u64,
+	// h1_server_cancel, or the shutdown deadline, aborted the Stream.
+	_aborted:       bool,
+	// The request's Deferred (h1_request_defer), ended with the request.
+	_deferred:      Deferred,
+	_deferred_on:   bool,
 	_failure:       http.Error,
 	_stats:         H1_Server_Stats,
 }
@@ -297,6 +316,14 @@ h1_server_resume :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 	}
 	if error := stream_drive(c._stream); error.kind != .None {
 		return h1_server_fail(c, error)
+	}
+	if c._phase == .Request {
+		if stop := h1_server_stop(c); stop != {} && deadline_expired(c._runtime, stop) {
+			// The shutdown deadline passed with the request still open.
+			h1_server_record(c, {kind = .Deadline_Failed})
+			h1_server_abort(c)
+			return .Done
+		}
 	}
 
 	for _ in 0 ..< H1_STEP_LIMIT {
@@ -468,7 +495,7 @@ h1_respond :: proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error {
 // Answers the request with 101 Switching Protocols and headers, which name the
 // protocol in Upgrade (the Upgrade response profile). The request must have
 // asked to upgrade and its body must have been read to its end. Once the 101
-// is written h1_server_resume returns .Done and h1_server_take_upgrade hands
+// is written h1_server_resume returns .Done and h1_server_detach hands
 // the Stream back; the handler is not called again.
 h1_respond_upgrade :: proc(c: ^H1_Server_Connection, headers: []http.Header) -> Error {
 	if !h1_server_valid(c) || c._phase != .Request || c._responded {
@@ -494,7 +521,7 @@ h1_respond_upgrade :: proc(c: ^H1_Server_Connection, headers: []http.Header) -> 
 // The Stream and the bytes read past the upgraded request, once
 // h1_server_resume returned .Done after a 101; false otherwise, and after the
 // first call.
-h1_server_take_upgrade :: proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool) {
+h1_server_detach :: proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool) {
 	if !h1_server_valid(c) || !c._upgraded || c._taken {
 		return {}, false
 	}
@@ -505,13 +532,76 @@ h1_server_take_upgrade :: proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool) {
 
 // Asks the connection to finish: from any thread. An idle connection closes at
 // its next resume; one with a request in progress finishes it and closes
-// after its response.
-h1_server_shutdown :: proc(c: ^H1_Server_Connection) {
+// after its response. If the request is still open at deadline, the
+// connection ends it as h1_server_cancel does: the handler runs once more with
+// request.closed and request.reset, the Stream is aborted, and h1_server_resume
+// returns .Done (drive the Stream to stream_quiescent before destroying it).
+// Zero: no deadline; the request's own timeouts bound it. The first call's
+// deadline stands.
+h1_server_shutdown :: proc(c: ^H1_Server_Connection, deadline: Deadline) {
 	if c == nil || c._self != c {
 		return
 	}
-	sync.atomic_store(&c._shutdown, true)
+	if !sync.atomic_load(&c._shutdown) {
+		sync.atomic_store(&c._stop_at, deadline.at)
+		sync.atomic_store(&c._stop_epoch, deadline.epoch)
+		sync.atomic_store(&c._shutdown, true)
+	}
 	_ = wake(c._runtime, c._task)
+}
+
+// The task's on_cancel: ends the connection at once. A handler that holds a
+// request runs once more with request.closed and request.reset; the Stream is
+// aborted and driven until it is quiescent, as h2_server_cancel does. Return
+// its result from on_cancel, then call h1_server_destroy and stream_destroy. A
+// Stream an upgrade handed on (h1_server_detach) is its new owner's and is
+// left alone.
+h1_server_cancel :: proc(c: ^H1_Server_Connection) -> Resume_Result {
+	if !h1_server_valid(c) {
+		return .Done
+	}
+	if c._taken {
+		_ = h1_server_close(c)
+		return .Done
+	}
+	h1_server_abort(c)
+	_ = stream_drive(c._stream)
+	if stream_quiescent(c._stream) {
+		return .Done
+	}
+	if c._stream._bridge != nil && stream_wait(c._stream, false, false, {}).kind == .Pending {
+		return .Waiting
+	}
+
+	return .Yield
+}
+
+// A producer for work on another thread that answers this request: the
+// request's one Deferred, begun on the connection task at the first call. Hand
+// the producer to the worker; its deferred_complete wakes the connection,
+// which calls the handler again, and the handler answers there. Each call
+// returns a new producer; release each with deferred_producer_release. The
+// Deferred ends with the request: a later completion wakes nothing. .Closed
+// once the connection ended.
+h1_request_defer :: proc(c: ^H1_Server_Connection) -> (Deferred_Producer, Error) {
+	if !h1_server_valid(c) {
+		return {}, {kind = .Invalid_Config}
+	}
+	if c._phase != .Request {
+		return {}, {kind = .Closed} if c._phase == .Closed else Error{kind = .Invalid_Config}
+	}
+	if !c._deferred_on {
+		if begun := deferred_begin(&c._deferred, c._runtime, c._task); begun.kind != .None {
+			return {}, begun
+		}
+		c._deferred_on = true
+	}
+	producer, ok := deferred_producer(&c._deferred)
+	if !ok {
+		return {}, {kind = .Allocation_Failed}
+	}
+
+	return producer, {}
 }
 
 // The connection's task, for a Deferred or anything else that wakes it.
@@ -933,6 +1023,10 @@ h1_request_end :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more
 // Releases a request's storage and resets every per-request field.
 @(private)
 h1_request_release :: proc(c: ^H1_Server_Connection) {
+	if c._deferred_on {
+		deferred_destroy(&c._deferred)
+		c._deferred_on = false
+	}
 	if c._headers != nil {
 		delete(c._headers, c._request.allocator if c._request.allocator.procedure != nil else c._backing)
 	}
@@ -1046,9 +1140,16 @@ h1_body_fail :: proc(c: ^H1_Server_Connection, error: Error, status: http.HTTP_S
 	return error
 }
 
-// Arms the Stream's wait. A failure finishes the connection.
+// Arms the Stream's wait, ending it by the shutdown deadline while a request
+// is open. A failure finishes the connection.
 @(private)
 h1_server_wait :: proc(c: ^H1_Server_Connection, read, write: bool, deadline: Deadline) -> Resume_Result {
+	deadline := deadline
+	if c._phase == .Request {
+		if stop := h1_server_stop(c); stop != {} && (deadline == {} || stop.at < deadline.at) {
+			deadline = stop
+		}
+	}
 	error := stream_wait(c._stream, read, write, deadline)
 
 	#partial switch error.kind {
@@ -1068,11 +1169,41 @@ h1_server_fail :: proc(c: ^H1_Server_Connection, error: Error) -> Resume_Result 
 	return h1_server_close(c)
 }
 
+// Finishes the connection. A handler that still holds a request runs once
+// more with request.closed and request.reset; the phase is already Closed then,
+// so nothing it does reaches the peer.
 @(private)
 h1_server_close :: proc(c: ^H1_Server_Connection) -> Resume_Result {
+	holding := c._phase == .Request && !c._handler_done
 	c._phase = .Closed
+	if holding {
+		c._handler_done = true
+		c._request.closed, c._request.reset = true, true
+		_ = c._handler(c, &c._request, c._user)
+	}
 
 	return .Done
+}
+
+// Ends the connection now: the handler's last call, then the Stream aborted,
+// once.
+@(private)
+h1_server_abort :: proc(c: ^H1_Server_Connection) {
+	_ = h1_server_close(c)
+	if !c._aborted && !c._taken {
+		c._aborted = true
+		stream_abort(c._stream)
+	}
+}
+
+// The shutdown deadline; zero without one, or before h1_server_shutdown.
+@(private)
+h1_server_stop :: proc(c: ^H1_Server_Connection) -> Deadline {
+	if !sync.atomic_load(&c._shutdown) {
+		return {}
+	}
+
+	return {at = sync.atomic_load(&c._stop_at), epoch = sync.atomic_load(&c._stop_epoch)}
 }
 
 // Keeps the first failure.

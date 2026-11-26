@@ -314,16 +314,18 @@ h1_exchange_reusable	proc	proc(x: ^H1_Exchange) -> bool
 h1_exchange_sent	proc	proc(x: ^H1_Exchange) -> (on_wire: bool, response_started: bool)
 h1_exchange_wait	proc	proc(x: ^H1_Exchange) -> Error
 h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
+h1_request_defer	proc	proc(c: ^H1_Server_Connection) -> (Deferred_Producer, Error)
 h1_request_read	proc	proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error)
 h1_respond	proc	proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error
 h1_respond_upgrade	proc	proc(c: ^H1_Server_Connection, headers: []http.Header) -> Error
 h1_server_begin	proc	proc(
+h1_server_cancel	proc	proc(c: ^H1_Server_Connection) -> Resume_Result
 h1_server_destroy	proc	proc(c: ^H1_Server_Connection)
+h1_server_detach	proc	proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool)
 h1_server_failure	proc	proc(c: ^H1_Server_Connection) -> http.Error
 h1_server_resume	proc	proc(c: ^H1_Server_Connection) -> Resume_Result
-h1_server_shutdown	proc	proc(c: ^H1_Server_Connection)
+h1_server_shutdown	proc	proc(c: ^H1_Server_Connection, deadline: Deadline)
 h1_server_stats	proc	proc(c: ^H1_Server_Connection) -> H1_Server_Stats
-h1_server_take_upgrade	proc	proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool)
 h1_server_task	proc	proc(c: ^H1_Server_Connection) -> ^Task
 h2_client_begin	proc	proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_Client_Config) -> Error
 h2_client_can_open	proc	proc(c: ^H2_Client) -> bool

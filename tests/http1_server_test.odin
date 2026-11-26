@@ -33,6 +33,12 @@ Fixture :: struct {
 	echo:        bool,
 	read_body:   bool,
 	upgrade:     bool,
+	// Hold every request (.Waiting) until the connection ends it.
+	hold:        bool,
+	// Answer after a Deferred completes (h1_request_defer).
+	defer_it:    bool,
+	// on_cancel returns h1_server_cancel.
+	use_cancel:  bool,
 	// Per request.
 	x:           exchange.Exchange,
 	in_request:  bool,
@@ -52,12 +58,25 @@ Fixture :: struct {
 	upgraded:    bool,
 	prefetched:  [64]u8,
 	prefetched_n: int,
+	holding:     bool,
+	closed_seen: bool,
+	reset_seen:  bool,
+	deferred:    bool,
+	defer_error: Error,
+	user_kept:   bool,
+	cancel_done: bool,
 	finished:    sync.Sema,
 }
 
 @(private = "file")
 fixture_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result {
 	f := cast(^Fixture)user
+	if request.closed {
+		// The connection ended the request: the last call.
+		f.closed_seen, f.reset_seen = true, request.reset
+		f.in_request = false
+		return .Done
+	}
 	if !f.in_request {
 		f.in_request = true
 		f.body_read, f.received_n, f.read_error = false, 0, {}
@@ -69,6 +88,25 @@ fixture_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: ra
 			f.paths[f.requests] = string(f.path_text[f.requests][:m])
 		}
 		f.requests += 1
+	}
+	if f.hold {
+		sync.atomic_store(&f.holding, true)
+		return .Waiting
+	}
+	if f.defer_it && !f.deferred {
+		// Completed at once: the wake alone must bring the handler back.
+		f.deferred = true
+		request.user = f
+		producer, error := h1_request_defer(c)
+		f.defer_error = error
+		if error.kind == .None {
+			_ = deferred_complete(&producer)
+			deferred_producer_release(&producer)
+			return .Waiting
+		}
+	}
+	if f.defer_it {
+		f.user_kept = request.user == f
 	}
 	if (f.read_body || f.echo) && !f.body_read {
 		for {
@@ -138,7 +176,7 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 		}
 		f.failure = h1_server_failure(&f.conn)
 		f.stats = h1_server_stats(&f.conn)
-		if up, ok := h1_server_take_upgrade(&f.conn); ok {
+		if up, ok := h1_server_detach(&f.conn); ok {
 			f.upgraded = up.stream == &f.stream
 			f.prefetched_n = copy(f.prefetched[:], up.prefetched)
 		}
@@ -171,6 +209,12 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 		resume    = fixture_resume,
 		on_cancel = proc(data: rawptr) -> Resume_Result {
 			f := cast(^Fixture)data
+			if f.use_cancel {
+				if result := h1_server_cancel(&f.conn); result != .Done {
+					return result
+				}
+				f.cancel_done = true
+			}
 			stream_abort(&f.stream)
 			stream_destroy(&f.stream)
 			h1_server_destroy(&f.conn)
@@ -535,10 +579,83 @@ h1_server_shutdown_closes_idle :: proc(t: ^testing.T) {
 		for sync.atomic_load(&fixture.step) == .Begin {
 			time.sleep(time.Millisecond)
 		}
-		h1_server_shutdown(&fixture.conn)
+		h1_server_shutdown(&fixture.conn, {})
 		buffer: [16]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 	})
 	testing.expect_value(t, f.requests, 0)
 	testing.expect_value(t, f.stats.requests, u64(0))
+}
+
+// h1_server_cancel, as on_cancel, calls a handler that holds a request once
+// more with request.closed and request.reset, and aborts the Stream.
+@(test)
+h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.hold, f.use_cancel = true, true
+	@(static) fixture: ^Fixture
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /held HTTP/1.1\r\nHost: a\r\n\r\n")
+		for !sync.atomic_load(&fixture.holding) {
+			time.sleep(time.Millisecond)
+		}
+		testing.expect_value(t, cancel(fixture.r, &fixture.task).kind, Error_Kind.None)
+		buffer: [16]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "")
+	})
+	testing.expect_value(t, f.requests, 1)
+	testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
+	testing.expect(t, f.cancel_done, "h1_server_cancel finished")
+}
+
+// A request still open at the shutdown deadline is ended as h1_server_cancel
+// ends it: the handler runs once more, closed and reset, and the connection
+// finishes with Deadline_Failed.
+@(test)
+h1_server_shutdown_deadline_ends_an_open_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.hold = true
+	@(static) fixture: ^Fixture
+	@(static) elapsed: time.Duration
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /held HTTP/1.1\r\nHost: a\r\n\r\n")
+		for !sync.atomic_load(&fixture.holding) {
+			time.sleep(time.Millisecond)
+		}
+		start := time.tick_now()
+		h1_server_shutdown(&fixture.conn, deadline_after(fixture.r, 100 * time.Millisecond))
+		// A later call does not move the deadline.
+		h1_server_shutdown(&fixture.conn, deadline_after(fixture.r, time.Hour))
+		buffer: [16]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "")
+		elapsed = time.tick_since(start)
+	})
+	testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
+	testing.expect_value(t, f.failure.kind, http.Error_Kind.Deadline_Failed)
+	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 5 * time.Second, "ended after %v", elapsed)
+}
+
+// h1_request_defer wakes the connection, which calls the handler again; the
+// handler's request.user stays set between the calls.
+@(test)
+h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body, f.defer_it = 200, -2, "ok", true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+	})
+	testing.expect_value(t, f.defer_error.kind, Error_Kind.None)
+	testing.expect(t, f.user_kept, "request.user kept between calls")
+	testing.expect(t, !f.closed_seen, "a request that ended normally gets no closed call")
+	_, refused := h1_request_defer(&f.conn)
+	testing.expect_value(t, refused.kind, Error_Kind.Invalid_Config)
 }
