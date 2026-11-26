@@ -741,6 +741,22 @@ h2_tunnel_attach :: proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr) {
 	}
 	state.step, state.step_user = step, user
 	state.dirty = true
+	if step == nil {
+		state.wake_at = {}
+	}
+}
+
+// Steps the tunnel's attached step once deadline passed, for a session's own
+// timers (idle, ping, close): the connection wakes at the earliest such
+// deadline of its tunnels. A past deadline steps it at the next pass, which is
+// how work queued outside the step (a send from a handler) is flushed. Zero
+// clears it; detaching the step clears it too. On the connection task.
+h2_tunnel_wake_at :: proc(t: ^H2_Tunnel, deadline: Deadline) {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None {
+		return
+	}
+	h2_tunnel_wake_set(state, deadline)
 }
 
 // ---------------------------------------------------------------------------
@@ -882,6 +898,8 @@ H2_Tunnel_State :: struct {
 	// Run the step (or tell the role) at the next tunnel pass.
 	dirty:                                      bool,
 	readiness:                                  H2_Tunnel_Readiness,
+	// h2_tunnel_wake_at: step the attached step once this passed.
+	wake_at:                                    Deadline,
 }
 
 @(private)
@@ -1353,6 +1371,10 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 		if state == nil {
 			continue
 		}
+		if state.wake_at != {} && deadline_expired(d.runtime, state.wake_at) {
+			state.wake_at = {}
+			state.dirty = true
+		}
 		if !state.closed {
 			if state.remote_reset || state.reset_sent {
 				state.closed = true
@@ -1379,6 +1401,7 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 			result := state.step(&state.view, state.step_user)
 			if result == .Done {
 				state.step, state.step_user = nil, nil
+				state.wake_at = {}
 				break
 			}
 			if result == .Waiting {
@@ -1392,6 +1415,7 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 		if state.closed && state.step != nil {
 			// The step saw the close once; it is detached now.
 			state.step, state.step_user = nil, nil
+			state.wake_at = {}
 		}
 		state.readiness = h2_tunnel_readiness(state)
 		if state.step == nil {
@@ -1460,8 +1484,25 @@ h2_driver_next_deadline :: proc(d: ^H2_Driver) -> Deadline {
 	if d.close_deadline == {} && !d.hooks.streams(d.hooks.owner) {
 		wake = h2_earlier(wake, d.idle_deadline)
 	}
+	// What the attached steps asked for (h2_tunnel_wake_at).
+	for state in d.tunnels {
+		if state != nil && state.step != nil {
+			wake = h2_earlier(wake, state.wake_at)
+		}
+	}
 
 	return wake
+}
+
+// Sets a tunnel's wake. A deadline already past marks it for the next pass.
+@(private)
+h2_tunnel_wake_set :: proc(state: ^H2_Tunnel_State, deadline: Deadline) {
+	if deadline != {} && deadline_expired(state.driver.runtime, deadline) {
+		state.wake_at = {}
+		state.dirty = true
+		return
+	}
+	state.wake_at = deadline
 }
 
 // When the connection next counts as idle: idle_timeout from now, or none.

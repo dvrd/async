@@ -248,3 +248,71 @@ h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
 	h2_tunnel_head_received(&state, 404)
 	testing.expect(t, state.closed && state.refused, "a 404 closes and refuses it")
 }
+
+// h2_tunnel_wake_at (plan 024): the connection wakes at the earliest deadline
+// of its attached steps, steps a tunnel once its deadline passed, and a past
+// deadline steps it at the next pass. A detached tunnel's deadline counts for
+// nothing.
+@(test)
+h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&r).kind == .None)
+
+	Seen :: struct {
+		steps: int,
+	}
+	step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
+		(cast(^Seen)user).steps += 1
+		return .Waiting
+	}
+	d: H2_Driver
+	d.runtime = &r
+	d.hooks = {
+		streams = proc(owner: rawptr) -> bool {return true},
+		tunnel = proc(owner: rawptr, state: ^H2_Tunnel_State) {},
+	}
+	// fin_sent keeps the readiness checks off the (absent) engine.
+	a := H2_Tunnel_State {
+		driver   = &d,
+		fin_sent = true,
+	}
+	b := a
+	tunnels := []^H2_Tunnel_State{&a, &b}
+	d.tunnels = tunnels
+	seen_a, seen_b: Seen
+	a.step, a.step_user = step, &seen_a
+	b.step, b.step_user = step, &seen_b
+
+	later := deadline_after(&r, time.Hour)
+	sooner := deadline_after(&r, time.Minute)
+	h2_tunnel_wake_set(&a, later)
+	h2_tunnel_wake_set(&b, sooner)
+	testing.expect_value(t, h2_driver_next_deadline(&d), sooner)
+	testing.expect(t, !h2_driver_tunnels(&d), "nothing is due yet")
+	testing.expect_value(t, seen_a.steps + seen_b.steps, 0)
+
+	// A past deadline is due at once and clears.
+	h2_tunnel_wake_set(&b, deadline_after(&r, 0))
+	testing.expect(t, b.dirty && b.wake_at == {})
+	testing.expect(t, h2_driver_tunnels(&d))
+	testing.expect_value(t, seen_b.steps, 1)
+	testing.expect_value(t, seen_a.steps, 0)
+	testing.expect_value(t, h2_driver_next_deadline(&d), later)
+
+	// A deadline that passes while armed steps the tunnel.
+	h2_tunnel_wake_set(&a, deadline_after(&r, 5 * time.Millisecond))
+	time.sleep(10 * time.Millisecond)
+	testing.expect(t, h2_driver_tunnels(&d))
+	testing.expect_value(t, seen_a.steps, 1)
+	testing.expect_value(t, a.wake_at, Deadline{})
+
+	// A detached step's deadline is ignored, and zero clears.
+	h2_tunnel_wake_set(&a, sooner)
+	a.step = nil
+	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
+	b.step = step
+	h2_tunnel_wake_set(&b, later)
+	h2_tunnel_wake_set(&b, {})
+	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
+}

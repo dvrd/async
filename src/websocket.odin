@@ -31,6 +31,7 @@ import "core:mem"
 import "core:time"
 import "core:unicode/utf8"
 import budget "budget"
+import http "http"
 import websocket "websocket"
 
 // Defaults and bounds of WS_Config (Saba DEFAULT_FRAME_BYTES,
@@ -189,6 +190,8 @@ WS_Session :: struct {
 	_allocator:        mem.Allocator,
 	_binding:          budget.Binding,
 	_tunnel:           WS_Tunnel,
+	// The HTTP/2 tunnel, addressable for the h2_tunnel_ calls.
+	_h2:               H2_Tunnel,
 	_transport:        WS_Transport,
 	_ops:              WS_Ops,
 	_ops_user:         rawptr,
@@ -1495,23 +1498,718 @@ ws_stream_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> 
 }
 
 // ---------------------------------------------------------------------------
-// HTTP/2 tunnels (step 4).
+// HTTP/2 tunnels (RFC 8441), lifted from Saba's adapter (core/http2.odin
+// 856-1234) and surf's (http2_websocket.odin 38-640).
 
 @(private)
+WS_H2_SERVER_OPS :: WS_Ops {
+	read      = ws_h2_read,
+	write     = ws_h2_write,
+	finish    = ws_h2_finish,
+	abort     = ws_h2_abort,
+	quiescent = ws_h2_quiescent,
+	arm_wake  = ws_h2_server_arm,
+}
+
+@(private)
+WS_H2_CLIENT_OPS :: WS_Ops {
+	read      = ws_h2_read,
+	write     = ws_h2_write,
+	finish    = ws_h2_finish,
+	abort     = ws_h2_abort,
+	quiescent = ws_h2_quiescent,
+	arm_wake  = ws_h2_client_arm,
+}
+
+// A server's tunnel gets the session attached as its step; a client's is
+// stepped by the client's task and opens once its response head was checked.
+@(private)
 ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
-	return {kind = .Unsupported}
+	t := t
+	state, error := h2_tunnel_get(&t)
+	if error.kind != .None {
+		return error
+	}
+	if state.closed {
+		return {kind = .Closed}
+	}
+	d := state.driver
+	client := d.hooks.tunnel == h2_client_tunnel_changed
+	if client != (s._role == .Client) {
+		return {kind = .Invalid_Config}
+	}
+	s._tunnel, s._h2 = t, t
+	if client {
+		s._h2_exchange = cast(^H2_Exchange)state.owner
+		if bound := ws_session_bind_ops(s, WS_H2_CLIENT_OPS, nil, d.runtime, .H2_Client, nil); bound.kind != .None {
+			return bound
+		}
+		s._phase = .Opening
+		return {}
+	}
+	if bound := ws_session_bind_ops(s, WS_H2_SERVER_OPS, nil, d.runtime, .H2_Server, nil); bound.kind != .None {
+		return bound
+	}
+	h2_tunnel_attach(&s._h2, ws_h2_step, s)
+
+	return {}
+}
+
+// The attached step of a server's tunnel.
+@(private)
+ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
+	return ws_session_step(cast(^WS_Session)user)
 }
 
 @(private)
 ws_h2_client :: proc(s: ^WS_Session) -> ^H2_Client {
-	return nil
+	if s._transport != .H2_Client || s._h2_exchange == nil || s._h2_exchange._self != s._h2_exchange {
+		return nil
+	}
+
+	return s._h2_exchange._client
 }
 
 @(private)
 ws_h2_wake :: proc(s: ^WS_Session, deadline: Deadline) {
+	if s._transport == .H2_Server {
+		h2_tunnel_wake_at(&s._h2, deadline)
+	}
+}
+
+// A client tunnel's response head: a 2xx whose fields pass
+// upgrade_response_headers_validate opens the session; anything else ends it
+// as Refused, and the response body stays readable through the exchange.
+@(private)
+ws_open_step :: proc(s: ^WS_Session) -> bool {
+	if deadline_expired(s._runtime, s._idle) {
+		ws_fail(s, .Timeout, {kind = .Timeout})
+		return true
+	}
+	response, error := h2_response_head(s._h2_exchange)
+	if error.kind == .Pending {
+		return false
+	}
+	if error.kind != .None {
+		ws_fail(s, .Transport, error)
+		return true
+	}
+	upgrade, failure := websocket.upgrade_response_headers_validate(response.status, response.headers, s._key, s._offered, true)
+	if failure != .None {
+		s._close.reason = .Refused
+		s._close.status = response.status
+		s._close.upgrade = failure
+		ws_teardown_begin(s, true)
+		return true
+	}
+	s._protocol_n = copy(s._protocol[:], upgrade.subprotocol)
+	s._phase = .Open
+	ws_activity(s)
+
+	return true
 }
 
 @(private)
-ws_open_step :: proc(s: ^WS_Session) -> bool {
-	return false
+ws_h2_read :: proc(s: ^WS_Session, buffer: []u8) -> (int, Error) {
+	return h2_tunnel_read(&s._h2, buffer)
+}
+
+@(private)
+ws_h2_write :: proc(s: ^WS_Session, data: []u8) -> (int, Error) {
+	return h2_tunnel_write(&s._h2, data)
+}
+
+@(private)
+ws_h2_finish :: proc(s: ^WS_Session) -> Error {
+	return h2_tunnel_finish(&s._h2)
+}
+
+@(private)
+ws_h2_abort :: proc(s: ^WS_Session) {
+	h2_tunnel_reset(&s._h2, WS_H2_CANCEL)
+}
+
+@(private)
+ws_h2_quiescent :: proc(s: ^WS_Session) -> bool {
+	return true
+}
+
+// The connection steps the session on readiness; its timers come back
+// through h2_tunnel_wake_at.
+@(private)
+ws_h2_server_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
+	h2_tunnel_wake_at(&s._h2, deadline)
+
+	return .Waiting
+}
+
+// The session's timer, then the client's own resume, which arms the
+// connection's waits and yields when the tunnel changed.
+@(private)
+ws_h2_client_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
+	c := ws_h2_client(s)
+	if c == nil {
+		ws_fail(s, .Transport, {kind = .Closed})
+		return .Yield
+	}
+	yield := false
+	if deadline != {} && sleep_until_earlier(s._runtime, deadline).kind == .None {
+		yield = true
+	}
+	result := h2_client_resume(c)
+	if yield || result != .Waiting {
+		// .Done: the connection ended; the next step sees the tunnel closed.
+		return .Yield
+	}
+
+	return .Waiting
+}
+
+// ---------------------------------------------------------------------------
+// Server upgrades.
+
+// What the server's policy decides for an upgrade request.
+WS_Accept_Policy :: struct {
+	// Whether a request that carries Origin may open a session. Nil refuses
+	// every request with an Origin (403); requests without one pass.
+	origin:             proc(origin: string, user: rawptr) -> bool,
+	// The subprotocol to select from the offer, "" for none; false refuses the
+	// request (400). Nil selects none. A name not offered refuses it too.
+	choose_subprotocol: proc(offered: []string, user: rawptr) -> (string, bool),
+	user:               rawptr,
+}
+
+// A refused upgrade: answer it with status and headers (the 426 of an
+// unsupported version names version 13). status 0: not refused.
+WS_Refusal :: struct {
+	status:       int,
+	upgrade:      websocket.Upgrade_Error,
+	headers:      [2]http.Header,
+	header_count: int,
+}
+
+// Answers an HTTP/1.1 upgrade request from the handler: validates it
+// (upgrade_request_validate, and no body), applies policy, initialises s as a
+// server session and answers 101 (h1_respond_upgrade). A refusal returns its
+// answer, which the handler sends with h1_respond; s is not initialised then.
+// After the 101, h1_server_resume returns .Done: take the Stream with
+// h1_server_take_upgrade and give it to ws_session_bind, then step the session
+// on the connection's task. Saba prepare_upgrade/upgrade, websocket.odin:
+// 944-1082.
+ws_accept_h1 :: proc(
+	c: ^H1_Server_Connection,
+	request: ^H1_Request,
+	policy: WS_Accept_Policy,
+	s: ^WS_Session,
+	config: WS_Config,
+) -> (
+	WS_Refusal,
+	Error,
+) {
+	if c == nil || request == nil || s == nil {
+		return {}, {kind = .Invalid_Config}
+	}
+	offered: [websocket.MAX_SUBPROTOCOLS]string
+	upgrade, failure := websocket.upgrade_request_validate(request.method, request.version, request.headers, offered[:])
+	if failure == .None && request.content_length != 0 {
+		failure = .Unexpected_Field
+	}
+	if failure != .None {
+		return ws_refusal(failure, false), {}
+	}
+	protocol, refusal := ws_policy_apply(policy, upgrade)
+	if refusal.status != 0 {
+		return refusal, {}
+	}
+	if error := ws_session_init(s, .Server, config); error.kind != .None {
+		return {}, error
+	}
+	s._protocol_n = copy(s._protocol[:], protocol)
+	accept := websocket.upgrade_accept_encoded(upgrade.key)
+	headers: [3]http.Header
+	n := websocket.upgrade_response_headers(string(accept[:]), ws_session_protocol(s), headers[:])
+	if error := h1_respond_upgrade(c, headers[:n]); error.kind != .None {
+		ws_session_destroy(s)
+		return {}, error
+	}
+
+	return {}, {}
+}
+
+// Answers an extended CONNECT (RFC 8441) from the handler: validates it
+// (extended_connect_validate), applies policy, accepts the tunnel with 200
+// (h2_tunnel_accept) and binds s to it as a server session, which the
+// connection steps from then on. .Pending: the head could not be queued yet;
+// call again from the handler's next run (s stays initialised). A refusal
+// returns its answer for h2_respond. Keep calling the handler's work until
+// request.closed, then destroy s.
+ws_accept_h2 :: proc(
+	server: ^H2_Server,
+	request: ^H2_Request,
+	policy: WS_Accept_Policy,
+	s: ^WS_Session,
+	config: WS_Config,
+) -> (
+	WS_Refusal,
+	Error,
+) {
+	if server == nil || request == nil || s == nil {
+		return {}, {kind = .Invalid_Config}
+	}
+	offered: [websocket.MAX_SUBPROTOCOLS]string
+	upgrade, failure := websocket.extended_connect_validate(
+		request.method,
+		request.protocol,
+		request.authority,
+		request.path,
+		request.headers,
+		offered[:],
+	)
+	if failure != .None {
+		return ws_refusal(failure, true), {}
+	}
+	protocol, refusal := ws_policy_apply(policy, upgrade)
+	if refusal.status != 0 {
+		return refusal, {}
+	}
+	if s._self != s {
+		if error := ws_session_init(s, .Server, config); error.kind != .None {
+			return {}, error
+		}
+	} else if s._phase != .Unbound || s._role != .Server {
+		return {}, {kind = .Already_Initialized}
+	}
+	s._protocol_n = copy(s._protocol[:], protocol)
+	headers: [1]http.Header
+	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])
+	tunnel: H2_Tunnel
+	if error := h2_tunnel_accept(server, request.id, 200, headers[:n], &tunnel); error.kind != .None {
+		if error.kind != .Pending {
+			ws_session_destroy(s)
+		}
+		return {}, error
+	}
+	if error := ws_session_bind(s, tunnel); error.kind != .None {
+		h2_tunnel_reset(&tunnel, WS_H2_CANCEL)
+		ws_session_destroy(s)
+		return {}, error
+	}
+
+	return {}, {}
+}
+
+// The refusal of an invalid request. HTTP/2 carries no Upgrade field.
+@(private)
+ws_refusal :: proc(failure: websocket.Upgrade_Error, extended: bool) -> WS_Refusal {
+	refusal := WS_Refusal {
+		status  = websocket.upgrade_error_status(failure),
+		upgrade = failure,
+	}
+	fields: [2]http.Header
+	count := websocket.upgrade_refusal_headers(failure, fields[:])
+	for field in fields[:count] {
+		if extended && field.name == "Upgrade" {
+			continue
+		}
+		refusal.headers[refusal.header_count] = field
+		refusal.header_count += 1
+	}
+
+	return refusal
+}
+
+// Origin and subprotocol policy (Saba websocket.odin:951-980): the selected
+// subprotocol, or a refusal.
+@(private)
+ws_policy_apply :: proc(policy: WS_Accept_Policy, upgrade: websocket.Upgrade_Request) -> (string, WS_Refusal) {
+	if upgrade.has_origin && (policy.origin == nil || !policy.origin(upgrade.origin, policy.user)) {
+		return "", {status = 403, upgrade = .Invalid_Origin}
+	}
+	if policy.choose_subprotocol == nil {
+		return "", {}
+	}
+	selected, ok := policy.choose_subprotocol(upgrade.subprotocols, policy.user)
+	if !ok {
+		return "", {status = 400, upgrade = .Unoffered_Subprotocol}
+	}
+	if selected == "" {
+		return "", {}
+	}
+	for offered in upgrade.subprotocols {
+		if offered == selected {
+			return offered, {}
+		}
+	}
+
+	return "", {status = 400, upgrade = .Unoffered_Subprotocol}
+}
+
+// ---------------------------------------------------------------------------
+// Client upgrades.
+
+// What a client asks for. The upgrade copies what it needs later, except the
+// strings of headers, which are borrowed until it finished (ws_dial_finish
+// returned other than .Pending, or ws_connect_h2 returned).
+WS_Client_Options :: struct {
+	// The server's host[:port], sent as Host (:authority), and the target, ""
+	// for "/".
+	authority, path: string,
+	// Sent as Origin when not "".
+	origin:          string,
+	// The subprotocols offered, in preference order.
+	subprotocols:    []string,
+	// More request fields; none may repeat the handshake's own.
+	headers:         []http.Header,
+}
+
+WS_Dial_Config :: struct {
+	// Nil: the Stream given to ws_dial_begin is already open. Otherwise it is
+	// dialed with this configuration; a TLS dial offers ALPN http/1.1 only.
+	dial:     Maybe(Dial_Config),
+	options:  WS_Client_Options,
+	// The upgrade request's exchange.
+	exchange: H1_Client_Config,
+	// The session's settings.
+	session:  WS_Config,
+}
+
+// An HTTP/1.1 client upgrade in progress. Never copy or move it between
+// ws_dial_begin and ws_dial_end.
+WS_Dial :: struct {
+	_self:     ^WS_Dial,
+	_task:     ^Task,
+	_stream:   ^Stream,
+	// What the dial keeps of its configuration: options are copied into
+	// _storage.
+	_exchange_config: H1_Client_Config,
+	_session_config:  WS_Config,
+	_exchange: H1_Exchange,
+	_key:      [16]u8,
+	// The URL, the origin, the offer, the encoded key and the joined offer.
+	_storage:  []u8,
+	_url:      string,
+	_headers:  []http.Header,
+	_offered:  []string,
+	_phase:    WS_Dial_Phase,
+	_error:    Error,
+	_status:   int,
+	_upgrade:  websocket.Upgrade_Error,
+	_failure:  http.Error,
+}
+
+@(private)
+WS_Dial_Phase :: enum u8 {
+	Dialing,
+	Begin,
+	Exchanging,
+	Done,
+	Failed,
+}
+
+// The ALPN a websocket dial offers.
+@(private)
+ws_alpn := [1]string{ALPN_HTTP1}
+
+// Starts an HTTP/1.1 upgrade on stream from task, the running task: dials it
+// first when config.dial is set, otherwise stream must be open and idle.
+// Then call ws_dial_finish from every resume until it is not .Pending.
+// stream stays the caller's: on failure it closes it.
+ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial_Config) -> Error {
+	if d == nil || task == nil || stream == nil {
+		return {kind = .Invalid_Config}
+	}
+	if d._self == d {
+		return {kind = .Already_Initialized}
+	}
+	options := config.options
+	path := options.path if options.path != "" else "/"
+	if options.authority == "" || path[0] != '/' {
+		return {kind = .Invalid_Config}
+	}
+	allocator := context.allocator
+	if config.exchange.allocator.procedure != nil {
+		allocator = config.exchange.allocator
+	}
+	scheme := "http://"
+	// The URL, the origin and each offered subprotocol are copied; the
+	// encoded key and the joined offer are written by upgrade_request_headers.
+	protocols := 0
+	for protocol, i in options.subprotocols {
+		protocols += 2 * len(protocol) + (2 if i > 0 else 0)
+	}
+	size := len(scheme) + len(options.authority) + len(path) + len(options.origin) + 24 + protocols
+	storage, allocation := make([]u8, size, allocator)
+	if allocation != nil {
+		return {kind = .Allocation_Failed, allocation_cause = allocation}
+	}
+	headers, refused := make([]http.Header, 5 + len(options.headers), allocator)
+	offered, unmade := make([]string, len(options.subprotocols), allocator)
+	if refused != nil || unmade != nil {
+		delete(offered, allocator)
+		delete(headers, allocator)
+		delete(storage, allocator)
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+	candidate := WS_Dial {
+		_task            = task,
+		_stream          = stream,
+		_exchange_config = config.exchange,
+		_session_config  = config.session,
+		_storage         = storage,
+		_headers         = headers,
+		_offered         = offered,
+		_phase           = .Begin,
+	}
+	candidate._exchange_config.allocator = allocator
+	crypto.rand_bytes(candidate._key[:])
+	at := copy(storage, scheme)
+	at += copy(storage[at:], options.authority)
+	at += copy(storage[at:], path)
+	candidate._url = string(storage[:at])
+	origin_at := at
+	at += copy(storage[at:], options.origin)
+	origin := string(storage[origin_at:at])
+	for protocol, i in options.subprotocols {
+		start := at
+		at += copy(storage[at:], protocol)
+		offered[i] = string(storage[start:at])
+	}
+	count, failure := websocket.upgrade_request_headers(candidate._key, origin, offered, false, storage[at:], headers)
+	if failure == .None {
+		copy(headers[count:], options.headers)
+		candidate._headers = headers[:count + len(options.headers)]
+	}
+	error: Error
+	if failure != .None {
+		error = {kind = .Invalid_Config}
+	} else if dial, ok := config.dial.?; ok {
+		if tls, secure := dial.tls.?; secure {
+			tls.alpn = ws_alpn[:]
+			dial.tls = tls
+		}
+		error = dial_begin(stream, task, dial)
+		candidate._phase = .Dialing
+	} else if !stream_valid(stream) {
+		error = {kind = .Invalid_Config}
+	} else if stream._phase != .Open {
+		error = stream_phase_error(stream)
+	}
+	if error.kind != .None {
+		delete(offered, allocator)
+		delete(headers, allocator)
+		delete(storage, allocator)
+		return error
+	}
+	d^ = candidate
+	d._self = d
+
+	return {}
+}
+
+// Advances the upgrade: the dial, the request, the 101 and its fields
+// (upgrade_response_headers_validate). It drives the Stream itself. .Pending:
+// call ws_dial_wait and return what it says. .None: out is a client session
+// bound to the Stream, with the bytes that followed the 101; step it from now
+// on. A refused or invalid answer is {.Network_Error, Protocol_Failed}, and
+// ws_dial_failure says why.
+ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
+	if d == nil || d._self != d || out == nil {
+		return {kind = .Invalid_Config}
+	}
+	if d._phase == .Done {
+		return {}
+	}
+	if d._phase == .Failed {
+		return d._error
+	}
+	if error := stream_drive(d._stream); error.kind != .None {
+		return ws_dial_fail(d, error)
+	}
+	if d._phase == .Dialing {
+		error := dial_finish(d._stream)
+		if error.kind == .Pending {
+			return error
+		}
+		if error.kind != .None {
+			return ws_dial_fail(d, error)
+		}
+		d._phase = .Begin
+	}
+	if d._phase == .Begin {
+		request := http.Request {
+			method  = .GET,
+			url     = d._url,
+			headers = d._headers,
+		}
+		if error := h1_exchange_begin(&d._exchange, d._task, d._stream, &request, 0, d._exchange_config); error.kind != .None {
+			d._failure, _ = h1_exchange_failure(&d._exchange)
+			return ws_dial_fail(d, error)
+		}
+		d._phase = .Exchanging
+	}
+	response, error := h1_response_head(&d._exchange)
+	if error.kind == .Pending {
+		return error
+	}
+	if error.kind != .None {
+		d._failure, _ = h1_exchange_failure(&d._exchange)
+		return ws_dial_fail(d, error)
+	}
+	d._status = response.status
+	upgrade, failure := websocket.upgrade_response_headers_validate(
+		response.status,
+		response.headers,
+		d._key,
+		d._offered,
+		false,
+	)
+	if failure != .None {
+		d._upgrade = failure
+		return ws_dial_fail(d, h1_protocol_failed())
+	}
+	if begun := ws_session_init(out, .Client, d._session_config); begun.kind != .None {
+		return ws_dial_fail(d, begun)
+	}
+	out._protocol_n = copy(out._protocol[:], upgrade.subprotocol)
+	if bound := ws_session_bind(out, h1_exchange_detach(&d._exchange)); bound.kind != .None {
+		ws_session_destroy(out)
+		return ws_dial_fail(d, bound)
+	}
+	d._phase = .Done
+
+	return {}
+}
+
+// Arms what ws_dial_finish waits for: .Pending means return .Waiting, .None
+// return .Yield, as every *_wait call.
+ws_dial_wait :: proc(d: ^WS_Dial) -> Error {
+	if d == nil || d._self != d {
+		return {kind = .Invalid_Config}
+	}
+	#partial switch d._phase {
+	case .Dialing:
+		return stream_wait(d._stream, false, false, {})
+	case .Exchanging:
+		return h1_exchange_wait(&d._exchange)
+	}
+
+	return {}
+}
+
+// Why the upgrade failed: the answer's status, the handshake field that was
+// wrong, and the exchange's HTTP failure.
+ws_dial_failure :: proc(d: ^WS_Dial) -> (status: int, upgrade: websocket.Upgrade_Error, http_failure: http.Error) {
+	if d == nil || d._self != d {
+		return
+	}
+
+	return d._status, d._upgrade, d._failure
+}
+
+// Releases the upgrade's state. It never touches the Stream or the session.
+ws_dial_end :: proc(d: ^WS_Dial) {
+	if d == nil || d._self != d {
+		return
+	}
+	allocator := d._exchange_config.allocator
+	h1_exchange_destroy(&d._exchange)
+	delete(d._offered, allocator)
+	delete(d._headers, allocator)
+	delete(d._storage, allocator)
+	d^ = {}
+}
+
+@(private)
+ws_dial_fail :: proc(d: ^WS_Dial, error: Error) -> Error {
+	d._phase = .Failed
+	d._error = error
+
+	return error
+}
+
+// Opens a websocket over an RFC 8441 tunnel on c, the caller's HTTP/2 client,
+// with x its zeroed exchange: h2_tunnel_open with the extended CONNECT fields,
+// then s is initialised and bound as a client session. .Pending: the server's
+// SETTINGS have not arrived; call again in a later resume (s stays
+// initialised). The response head is checked in ws_session_step: a refusal
+// ends the session with WS_Close.reason .Refused and its status. Destroy x
+// after ws_session_destroy.
+ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error {
+	if c == nil || x == nil || s == nil {
+		return {kind = .Invalid_Config}
+	}
+	if s._self != s {
+		if error := ws_session_init(s, .Client, config); error.kind != .None {
+			return error
+		}
+	} else if s._phase != .Unbound || s._role != .Client {
+		return {kind = .Already_Initialized}
+	}
+	allocator := s._allocator
+	if s._offered == nil && len(options.subprotocols) > 0 {
+		if error := ws_offer_copy(s, options.subprotocols); error.kind != .None {
+			ws_session_destroy(s)
+			return error
+		}
+	}
+	protocols := 0
+	for protocol, i in options.subprotocols {
+		protocols += len(protocol) + (2 if i > 0 else 0)
+	}
+	storage, allocation := make([]u8, protocols, allocator)
+	headers, refused := make([]http.Header, 3 + len(options.headers), allocator)
+	defer delete(storage, allocator)
+	defer delete(headers, allocator)
+	if allocation != nil || refused != nil {
+		ws_session_destroy(s)
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+	count, failure := websocket.upgrade_request_headers({}, options.origin, options.subprotocols, true, storage, headers)
+	if failure != .None {
+		ws_session_destroy(s)
+		return {kind = .Invalid_Config}
+	}
+	copy(headers[count:], options.headers)
+	tunnel: H2_Tunnel
+	opened := h2_tunnel_open(c, x, options.authority, options.path, "websocket", headers[:count + len(options.headers)], &tunnel)
+	if opened.kind != .None {
+		if opened.kind != .Pending {
+			ws_session_destroy(s)
+		}
+		return opened
+	}
+	if error := ws_session_bind(s, tunnel); error.kind != .None {
+		ws_session_destroy(s)
+		return error
+	}
+
+	return {}
+}
+
+// Keeps a copy of the offered subprotocols for the response check.
+@(private)
+ws_offer_copy :: proc(s: ^WS_Session, subprotocols: []string) -> Error {
+	bytes := 0
+	for protocol in subprotocols {
+		bytes += len(protocol)
+	}
+	allocator := s._allocator
+	storage, allocation := make([]u8, bytes, allocator)
+	if allocation != nil {
+		return {kind = .Allocation_Failed, allocation_cause = allocation}
+	}
+	offered, refused := make([]string, len(subprotocols), allocator)
+	if refused != nil {
+		delete(storage, allocator)
+		return {kind = .Allocation_Failed, allocation_cause = refused}
+	}
+	at := 0
+	for protocol, i in subprotocols {
+		start := at
+		at += copy(storage[at:], protocol)
+		offered[i] = string(storage[start:at])
+	}
+	s._offered, s._offered_storage = offered, storage
+
+	return {}
 }
