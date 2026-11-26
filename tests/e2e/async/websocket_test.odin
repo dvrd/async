@@ -2,14 +2,16 @@ package async_e2e
 
 // The websocket facade (src/websocket.odin) over real loopback sockets: the
 // facade server against the facade client over HTTP/1.1 (ws_accept_h1,
-// ws_dial_*) and over HTTP/2 extended CONNECT (ws_accept_h2, ws_connect_h2),
-// with text, binary, fragmented messages, ping/pong and the close handshake;
-// the independent RFC 6455 peer program (tests/e2e/websocket/peer) and curl's
-// ws:// client against the facade server; a raw client whose first frame
-// travels in the same segment as its upgrade request (prefetched bytes); a
-// version 8 request refused with 426; and an HTTP/2 server session whose idle
-// timeout fires with no traffic (h2_tunnel_wake_at). No independent RFC 8441
-// peer exists, so HTTP/2 is tested facade against facade.
+// ws_dial_*), HTTP/2 extended CONNECT (ws_accept_h2, ws_connect_h2) and
+// HTTP/3 extended CONNECT (ws_accept_h3, ws_connect_h3), with text, binary,
+// fragmented messages, ping/pong and the close handshake; the independent
+// RFC 6455 peer program (tests/e2e/websocket/peer) and curl's ws:// client
+// against the facade server; a raw client whose first frame travels in the
+// same segment as its upgrade request (prefetched bytes); a version 8 request
+// refused with 426; and HTTP/2 and HTTP/3 server sessions whose idle timeout
+// fires with no traffic (h2_tunnel_wake_at, h3_tunnel_wake_at). No independent
+// RFC 8441 or RFC 9220 peer exists, so HTTP/2 and HTTP/3 are tested facade
+// against facade.
 
 import "base:runtime"
 import "core:bytes"
@@ -128,8 +130,8 @@ wse_on_close :: proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr)
 
 // What the client sends once open: text, a small binary, a binary of WSE_BIG
 // bytes (fragmented at WSE_FRAME), and a Ping.
-wse_send_script :: proc(s: ^async.WS_Session) -> bool {
-	big := make([]u8, WSE_BIG, runtime.heap_allocator())
+wse_send_script :: proc(s: ^async.WS_Session, size := WSE_BIG) -> bool {
+	big := make([]u8, size, runtime.heap_allocator())
 	defer delete(big, runtime.heap_allocator())
 	for &c, i in big {
 		c = wse_big_byte(i)
@@ -144,30 +146,32 @@ wse_send_script :: proc(s: ^async.WS_Session) -> bool {
 // The echoes the script expects, and the frames each side reads: three
 // messages (the big one in 25 frames), plus the Pong or the Ping, plus the
 // Close.
-WSE_SCRIPT_FRAMES :: 1 + 1 + (WSE_BIG + WSE_FRAME - 1) / WSE_FRAME + 1 + 1
+wse_script_frames :: proc(size: int) -> u64 {
+	return u64(1 + 1 + (size + WSE_FRAME - 1) / WSE_FRAME + 1 + 1)
+}
 
-wse_expect_script :: proc(t: ^testing.T, name: string, client, server: ^WSE_Seen) {
+wse_expect_script :: proc(t: ^testing.T, name: string, client, server: ^WSE_Seen, size := WSE_BIG) {
 	testing.expectf(t, len(client.texts) == 1 && client.texts[0] == "hello", "%s: the text came back: %v", name, client.texts[:])
 	testing.expectf(t, len(client.binaries) == 2, "%s: both binaries came back", name)
 	if len(client.binaries) == 2 {
 		testing.expectf(t, bytes.equal(client.binaries[0], []u8{1, 2, 3}), "%s: the small binary", name)
 		big := client.binaries[1]
-		same := len(big) == WSE_BIG
+		same := len(big) == size
 		for c, i in big {
 			if !same {
 				break
 			}
 			same = c == wse_big_byte(i)
 		}
-		testing.expectf(t, same, "%s: the %d byte binary came back intact (%d bytes)", name, WSE_BIG, len(big))
+		testing.expectf(t, same, "%s: the %d byte binary came back intact (%d bytes)", name, size, len(big))
 	}
 	testing.expectf(t, client.closed && server.closed, "%s: both sides reported the close", name)
 	testing.expectf(t, client.close.reason == .Local_Close && client.close.clean, "%s: client close %v", name, client.close)
 	testing.expectf(t, client.close.code == 1000 && client.close.peer_code == 1000, "%s: client codes %v", name, client.close)
 	testing.expectf(t, server.close.reason == .Peer_Close && server.close.clean, "%s: server close %v", name, server.close)
 	testing.expectf(t, server.close.peer_code == 1000, "%s: server peer code %v", name, server.close)
-	testing.expectf(t, client.stats.frames_in == WSE_SCRIPT_FRAMES, "%s: client frames in %d", name, client.stats.frames_in)
-	testing.expectf(t, server.stats.frames_in == WSE_SCRIPT_FRAMES, "%s: server frames in %d", name, server.stats.frames_in)
+	testing.expectf(t, client.stats.frames_in == wse_script_frames(size), "%s: client frames in %d", name, client.stats.frames_in)
+	testing.expectf(t, server.stats.frames_in == wse_script_frames(size), "%s: server frames in %d", name, server.stats.frames_in)
 	testing.expectf(t, client.stats.messages_out == 3 && server.stats.messages_out == 3, "%s: messages out %v %v", name, client.stats, server.stats)
 	testing.expectf(t, string(client.protocol[:client.protocol_n]) == "chat", "%s: client protocol %q", name, string(client.protocol[:client.protocol_n]))
 	testing.expectf(t, string(server.protocol[:server.protocol_n]) == "chat", "%s: server protocol %q", name, string(server.protocol[:server.protocol_n]))
@@ -1071,6 +1075,248 @@ ws_h2_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	testing.expectf(t, client.seen.closed && client.seen.close.reason == .Peer_Close, "the client saw the peer close: %v", client.seen.close)
 	testing.expect_value(t, client.seen.close.peer_code, 1001)
 	testing.expectf(t, elapsed >= 300 * time.Millisecond && elapsed < 10 * time.Second, "after the idle timeout: %v", elapsed)
+	wse_seen_free(&client.seen)
+	wse_seen_free(&server.seen)
+}
+
+// --- HTTP/3: a listener and a client tunnel on a pool (RFC 9220) ---
+
+WSE_H3_Server :: struct {
+	r:           ^async.Runtime,
+	task:        async.Task,
+	listener:    async.H3_Listener,
+	store:       ^async.Credential_Store,
+	config:      async.WS_Config,
+	port:        int,
+	begun:       bool,
+	begin_error: async.Error,
+	stop:        bool,
+	seen:        WSE_Seen,
+	accepts:     int,
+	released:    int,
+	ready:       sync.Sema,
+	done:        sync.Sema,
+}
+
+WSE_H3_Request :: struct {
+	session:  async.WS_Session,
+	x:        exchange.Exchange,
+	accepted: bool,
+	refused:  bool,
+}
+
+wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
+	s := cast(^WSE_H3_Server)data
+	if !s.begun {
+		s.begun = true
+		config := async.H3_Listen_Config {
+			endpoint                = {net.IP4_Loopback, 0},
+			credentials             = s.store,
+			enable_connect_protocol = true,
+		}
+		s.begin_error = async.h3_listen_begin(&s.listener, &s.task, config, wse_h3_handler, s)
+		if s.begin_error.kind == .None {
+			s.port = async.h3_listener_port(&s.listener)
+		}
+		sync.post(&s.ready)
+		if s.begin_error.kind != .None {
+			return .Done
+		}
+	}
+	if sync.atomic_load(&s.stop) {
+		async.h3_listener_close(&s.listener)
+		return .Done
+	}
+
+	return async.h3_listener_resume(&s.listener)
+}
+
+wse_h3_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
+	s := cast(^WSE_H3_Server)user
+	q := cast(^WSE_H3_Request)request.user
+	if q == nil {
+		q = new(WSE_H3_Request, runtime.heap_allocator())
+		request.user = q
+	}
+	if request.closed {
+		async.ws_session_destroy(&q.session)
+		exchange.destroy(&q.x)
+		free(q, runtime.heap_allocator())
+		request.user = nil
+		sync.atomic_add(&s.released, 1)
+		return .Done
+	}
+	if q.accepted || q.refused {
+		return .Waiting
+	}
+	config := s.config
+	config.events = wse_echo_events(&s.seen)
+	refusal, error := async.ws_accept_h3(l, request, WSE_POLICY, &q.session, config)
+	if error.kind == .None && refusal.status == 0 {
+		q.accepted = true
+		sync.atomic_add(&s.accepts, 1)
+		return .Waiting
+	}
+	q.refused = true
+	status := refusal.status if refusal.status != 0 else 500
+	assert(exchange.init(&q.x, .GET).kind == .None)
+	assert(exchange.respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}).kind == .None)
+	assert(exchange.finish(&q.x).kind == .None)
+	_ = async.h3_respond(l, request.id, &q.x)
+
+	return .Waiting
+}
+
+WSE_H3_Client :: struct {
+	r:        ^async.Runtime,
+	task:     async.Task,
+	pool:     ^async.H3_Pool,
+	roots:    ^async.Root_Pool,
+	port:     int,
+	config:   async.WS_Config,
+	script:   bool,
+	size:     int,
+	tunnel:   async.H3_Client_Tunnel,
+	session:  async.WS_Session,
+	opened:   bool,
+	error:    async.Error,
+	seen:     WSE_Seen,
+	finished: sync.Sema,
+}
+
+wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
+	c := cast(^WSE_H3_Client)data
+	if !c.opened {
+		c.opened = true
+		dial := async.Dial_Config {
+			host     = "127.0.0.1",
+			port     = c.port,
+			deadline = async.deadline_after(c.r, 20 * time.Second),
+			tls      = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots},
+		}
+		options := async.WS_Client_Options {
+			authority    = "synthetic.invalid",
+			path         = "/echo",
+			origin       = "http://127.0.0.1",
+			subprotocols = {"chat", "superchat"},
+		}
+		if error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, options, dial, &c.session, c.config); error.kind != .None {
+			c.error = error
+			return .Done
+		}
+		if c.script && !wse_send_script(&c.session, c.size) {
+			c.error = {kind = .Invalid_Config}
+		}
+	}
+	result := async.ws_session_step(&c.session)
+	if result == .Done {
+		async.ws_session_destroy(&c.session)
+	}
+
+	return result
+}
+
+// Runs the listener and the client against it until the client finished and
+// the listener released the request, then stops the listener.
+wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, client: ^WSE_H3_Client) {
+	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+	assert(store_error.kind == .None)
+	server.r, server.store = r, store
+	server.task = {
+		data    = server,
+		resume  = wse_h3_server_resume,
+		on_done = proc(data: rawptr) {sync.post(&(cast(^WSE_H3_Server)data).done)},
+	}
+	assert(async.register(r, &server.task).kind == .None)
+	assert(async.wake(r, &server.task))
+	ready := sync.sema_wait_with_timeout(&server.ready, 5 * time.Second)
+	if testing.expectf(t, ready && server.begin_error.kind == .None, "the listener began: %v", server.begin_error) {
+		roots: async.Root_Pool
+		assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+		pool := new(async.H3_Pool, runtime.heap_allocator())
+		assert(async.h3_pool_init(pool, {}, runtime.heap_allocator()).kind == .None)
+		client.r, client.pool, client.roots, client.port = r, pool, &roots, server.port
+		defer client.roots = nil
+		client.task = {
+			data    = client,
+			resume  = wse_h3_client_resume,
+			on_done = proc(data: rawptr) {sync.post(&(cast(^WSE_H3_Client)data).finished)},
+		}
+		assert(async.register(r, &client.task).kind == .None)
+		assert(async.wake(r, &client.task))
+		testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 30 * time.Second), "the client retired")
+		for i := 0; i < 500 && sync.atomic_load(&server.released) < sync.atomic_load(&server.accepts); i += 1 {
+			time.sleep(10 * time.Millisecond)
+		}
+		released, accepts := sync.atomic_load(&server.released), sync.atomic_load(&server.accepts)
+		testing.expectf(t, released >= accepts, "the listener released the request: %d of %d", released, accepts)
+		async.h3_pool_close(pool)
+		free(pool, runtime.heap_allocator())
+		async.root_pool_destroy(&roots)
+	}
+	sync.atomic_store(&server.stop, true)
+	async.h3_listener_wake(&server.listener)
+	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 10 * time.Second), "the listener retired")
+	end_runtime(t, r)
+	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+}
+
+wse_h3_runtime :: proc(r: ^async.Runtime) {
+	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
+	assert(async.start(r).kind == .None)
+}
+
+// The facade client against the facade listener over HTTP/3 extended CONNECT
+// (RFC 9220): the same script as over HTTP/1.1 and HTTP/2.
+@(test)
+ws_h3_facade_client_against_facade_server :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r: async.Runtime
+	wse_h3_runtime(&r)
+	server := new(WSE_H3_Server, allocator)
+	defer free(server, allocator)
+	server.config = {max_frame_bytes = WSE_FRAME}
+	client := new(WSE_H3_Client, allocator)
+	defer free(client, allocator)
+	client.config = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&client.seen)}
+	client.seen.close_after = 3
+	client.script = true
+	client.size = WSE_BIG
+	wse_h3_run(t, &r, server, client)
+
+	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
+	testing.expect_value(t, server.accepts, 1)
+	wse_expect_script(t, "HTTP/3", &client.seen, &server.seen)
+	wse_seen_free(&client.seen)
+	wse_seen_free(&server.seen)
+}
+
+// An HTTP/3 server session with nothing to read times out by itself: the
+// listener steps it at its idle deadline (h3_tunnel_wake_at), it sends Close
+// 1001 and the client answers it.
+@(test)
+ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r: async.Runtime
+	wse_h3_runtime(&r)
+	server := new(WSE_H3_Server, allocator)
+	defer free(server, allocator)
+	server.config = {idle_timeout = 300 * time.Millisecond, ping_interval = -1}
+	client := new(WSE_H3_Client, allocator)
+	defer free(client, allocator)
+	client.config = {ping_interval = -1, events = wse_client_events(&client.seen)}
+	started := time.tick_now()
+	wse_h3_run(t, &r, server, client)
+	elapsed := time.tick_since(started)
+
+	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
+	testing.expectf(t, server.seen.closed && server.seen.close.reason == .Timeout, "the server timed out: %v", server.seen.close)
+	testing.expectf(t, server.seen.close.code == 1001 && server.seen.close.clean, "with a clean 1001: %v", server.seen.close)
+	testing.expectf(t, client.seen.closed && client.seen.close.reason == .Peer_Close, "the client saw the peer close: %v", client.seen.close)
+	testing.expect_value(t, client.seen.close.peer_code, 1001)
+	testing.expectf(t, elapsed >= 300 * time.Millisecond && elapsed < 20 * time.Second, "after the idle timeout: %v", elapsed)
 	wse_seen_free(&client.seen)
 	wse_seen_free(&server.seen)
 }
