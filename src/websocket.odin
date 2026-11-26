@@ -62,10 +62,6 @@ WS_CLOSE_ABNORMAL :: 1006
 WS_H2_CANCEL :: 0x8
 @(private)
 WS_H3_CANCEL :: 0x10c
-// How soon an HTTP/3 session blocked on write room is stepped again
-// (ws_h3_arm).
-@(private)
-WS_H3_WRITE_RETRY :: time.Millisecond
 
 WS_Role :: enum {
 	// Reads masked frames and writes unmasked ones; closes the transport first.
@@ -258,8 +254,6 @@ WS_Session :: struct {
 	_finished:         bool,
 	_close:            WS_Close,
 	_closed:           bool,
-	// Input arrived in this step (an HTTP/3 tunnel is stepped once more).
-	_read_moved:       bool,
 	// What the last pumps waited on.
 	_want_read:        bool,
 	_want_write:       bool,
@@ -453,7 +447,6 @@ ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
 	}
 	s._stepping = true
 	defer s._stepping = false
-	s._read_moved = false
 
 	if s._transport == .Stream {
 		if error := stream_drive(ws_stream(s)); error.kind != .None {
@@ -969,7 +962,6 @@ ws_fill :: proc(s: ^WS_Session) -> bool {
 	n, error := s._ops.read(s, s._in[s._in_used:])
 	if n > 0 {
 		s._in_used += n
-		s._read_moved = true
 		ws_activity(s)
 	}
 
@@ -1899,29 +1891,10 @@ ws_h3_client_abort :: proc(s: ^WS_Session) {
 }
 
 // The tunnel steps the session on readiness changes; its timers come back
-// through h3_tunnel_wake_at. Two nudges cover what the HTTP/3 tunnels do not
-// yet step on by themselves (TODO: drop them once they do):
-//
-// - A step that read input asks to run again at once: reading frees room in
-//   the tunnel's input queue, but more of what the peer sent is taken in only
-//   on a pass that something else asked for.
-// - While a write waits for room it asks to run again within
-//   WS_H3_WRITE_RETRY: room that comes back as the output queue drains does
-//   not always step the tunnel.
-//
-// Without them a message larger than the tunnel's queues stalls until a
-// timeout.
+// through h3_tunnel_wake_at.
 @(private)
 ws_h3_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
-	wake := deadline
-	if write {
-		wake = h2_earlier(wake, deadline_after(s._runtime, WS_H3_WRITE_RETRY))
-	}
-	if s._read_moved {
-		s._read_moved = false
-		wake = deadline_after(s._runtime, 0)
-	}
-	ws_tunnel_wake(s, wake)
+	ws_tunnel_wake(s, deadline)
 
 	return .Waiting
 }
@@ -2489,10 +2462,8 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 	tunnel: H2_Tunnel
 	opened := h2_tunnel_open(c, x, options.authority, options.path, "websocket", headers[:count + len(options.headers)], &tunnel)
 	if opened.kind == .Pending {
-		// Before the server's SETTINGS nothing else may make the client yield:
-		// ask it to, as h2_request_begin does, so the caller retries once they
-		// arrived. TODO: h2_tunnel_open should do this itself.
-		c._open_blocked = true
+		// Before the server's SETTINGS: the client yields once they arrived,
+		// and the caller retries.
 		return opened
 	}
 	if opened.kind != .None {
