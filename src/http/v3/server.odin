@@ -2581,19 +2581,23 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 			}
 		}
 
-		if established {
+		// A connection holding a refused datagram serves no QUIC timer until
+		// the socket takes it (live_send_application), so it waits on write
+		// readiness instead of a timer that is already due.
+		if established && p.pending_output.n == 0 {
 			timer := conn.timer(&p.transport, now)
 
 			if timer.armed {
 				note(&earliest, timer.at)
 			}
-		} else if p.idle.initialized {
+		} else if !established && p.idle.initialized {
 			if at, idle_armed := clock.deadline(&p.idle, 1000); idle_armed {
 				note(&earliest, at)
 			}
 		}
 
-		if !p.complete && p.idle.initialized {
+		// Past it, the connection is closing (timeout_until above).
+		if !p.complete && p.idle.initialized && !p.timeout_closing {
 			note(&earliest, p.handshake_deadline)
 		}
 
