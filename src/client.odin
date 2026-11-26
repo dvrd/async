@@ -412,8 +412,9 @@ client_close :: proc(c: ^Client, deadline: Deadline) -> Error {
 
 // Releases what the client holds. Call it from the task's on_done, after
 // client_resume or client_cancel returned .Done. Exchanges not destroyed yet
-// are detached: every call on them returns .Closed (or their error) until
-// client_exchange_destroy.
+// are detached: their connection or lane is released, every call on them
+// returns .Closed (or their error), and the response head and trailers the
+// caller already holds stay valid until client_exchange_destroy.
 client_destroy :: proc(c: ^Client) {
 	if c == nil || c._self != c {
 		return
@@ -421,10 +422,12 @@ client_destroy :: proc(c: ^Client) {
 	for x in c._exchanges {
 		#partial switch x._state {
 		case .HTTP1:
-			h1_exchange_destroy(&x._h1)
+			// The connection goes with the client; the exchange keeps its
+			// buffers, the head among them, for client_exchange_destroy.
 			x._state = .Failed
 		case .H3:
-			h3_exchange_end(&x._h3)
+			// The lane goes back to the pool now; the head and trailers stay.
+			h3_exchange_release(&x._h3)
 			x._state = .Failed
 		case .Queued, .Idle:
 			x._state = .Failed
@@ -718,6 +721,14 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 		h2_exchange_destroy(&x._h2)
 	case .H3:
 		h3_exchange_end(&x._h3)
+	}
+	// What a detached exchange kept for its caller (client_destroy).
+	if h1_exchange_valid(&x._h1) {
+		h1_exchange_destroy(&x._h1)
+	}
+	if x._h3._self == &x._h3 {
+		h3_exchange_release(&x._h3)
+		h3_exchange_free(&x._h3)
 	}
 	if c != nil {
 		client_unregister(c, x)

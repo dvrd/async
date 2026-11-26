@@ -640,3 +640,53 @@ client_cancel_fails_later_calls_on_each_protocol :: proc(t: ^testing.T) {
 	}
 	uc_site_stop(t, site)
 }
+
+// A client destroyed (from on_done, after client_cancel) under exchanges that
+// hold a response head: the head's fields stay readable until
+// client_exchange_destroy, on each protocol, and client_exchange_destroy
+// frees them. Every allocation goes through one tracking allocator.
+@(test)
+client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}, allocator).kind == .None)
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}, http1 = {allocator = allocator}, allocator = allocator},
+		{dial = dial, protocols = {.H2}, allocator = allocator},
+		{dial = dial, protocols = {.H3}, h3_pool = pool, allocator = allocator},
+	}
+	run := new(UC_Probe, runtime.heap_allocator())
+	defer free(run, runtime.heap_allocator())
+	run.port, run.path, run.configs, run.track = port, "/hello", configs[:], &track
+	uc_probe_spawn(run, &r)
+	testing.expect(t, sync.sema_wait_with_timeout(&run.heads_in, 30 * time.Second), "every head arrived")
+	_ = async.cancel(&r, &run.task)
+	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 30 * time.Second), "the client task finished")
+	testing.expectf(t, run.begin_error.kind == .None, "begin: %v", run.begin_error)
+	for config, i in configs {
+		testing.expectf(t, run.have[i], "%v: a head", config.protocols)
+		testing.expectf(t, run.live[i], "%v: the head's fields are live after client_destroy", config.protocols)
+		testing.expectf(t, run.same[i], "%v: and read as they did (%s)", config.protocols, string(run.field[i][:run.field_len[i]]))
+	}
+	testing.expect_value(t, async.h3_pool_close(pool).kind, async.Error_Kind.None)
+	sync.mutex_lock(&track.mutex)
+	left := len(track.allocation_map)
+	sync.mutex_unlock(&track.mutex)
+	testing.expectf(t, left == 0, "%d allocations left after every exchange was destroyed", left)
+	uc_site_stop(t, site)
+}
