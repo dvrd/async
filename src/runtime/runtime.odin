@@ -40,6 +40,15 @@ Error_Kind :: enum {
 	No_Progress,
 	Datagram_Truncated,
 	Partial_Datagram,
+	// The call is never valid in the handle's current state (write after
+	// finish, respond twice, I/O before a handshake ended).
+	Wrong_Phase,
+	// The peer reset the stream (HTTP/2 RST_STREAM, an HTTP/3 stream reset);
+	// a clean end is .Peer_Closed.
+	Peer_Reset,
+	// A local policy refused, and any answer the refusal needed was sent: an
+	// address policy, a refused websocket upgrade.
+	Refused,
 }
 
 Error :: struct {

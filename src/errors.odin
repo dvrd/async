@@ -1,9 +1,99 @@
 package async
 
 import "core:fmt"
+import "core:mem"
+import "core:net"
+import "budget"
 import rt "runtime"
 
 // The helpers behind the facades' error model (docs/errors.md).
+
+// Invalid data from the peer (docs/errors.md, row 19): a malformed frame or
+// head, a framing conflict, a coding error, a truncated body. The handle's
+// failure says what was wrong.
+@(private)
+protocol_failed :: proc() -> Error {
+	return {kind = .Network_Error, network_cause = net.Connection_Error.Protocol_Failed}
+}
+
+// A fault in the library's own contract (docs/errors.md, row 21): a capsule
+// refusing what the facade built, a bridge fault, an unreachable branch.
+@(private)
+internal_fault :: proc(cause := net.Connection_Error.Invalid_Operation) -> Error {
+	return {kind = .Network_Error, network_cause = cause}
+}
+
+// A budget's answer as the runtime's Error (docs/errors.md, rows 1, 8, 9): a
+// refusal is .Capacity, a backing failure .Allocation_Failed, a misused scope
+// .Invalid_Config. The budget.Error itself belongs in the failure's budget.
+@(private)
+budget_failure :: proc(error: budget.Error) -> Error {
+	switch error {
+	case .None:
+		return {}
+	case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
+		return {kind = .Invalid_Config}
+	case .Limit_Exceeded, .Closed, .Depth_Exceeded, .Overflow:
+		return {kind = .Capacity}
+	case .Allocation_Failed:
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+
+	return {kind = .Capacity}
+}
+
+// A budget allocator's answer as the runtime's Error, as budget_failure.
+@(private)
+budget_allocator_failure :: proc(error: budget.Allocator_Error) -> Error {
+	switch error.kind {
+	case .None:
+		return {}
+	case .Budget_Rejected, .Overflow:
+		return {kind = .Capacity}
+	case .Allocation_Failed, .Backing_Failed:
+		cause := error.allocation
+		if cause == nil {
+			cause = .Out_Of_Memory
+		}
+		return {kind = .Allocation_Failed, allocation_cause = cause}
+	case .Invalid_Config, .Invalid_Handle, .Invalid_Argument, .Invalid_Pointer:
+		return {kind = .Invalid_Config}
+	case .Unsupported_Mode:
+		return {kind = .Unsupported}
+	}
+
+	return {kind = .Invalid_Config}
+}
+
+// The refusals a budget allocator counted so far; zero for any other
+// allocator. Read it before an allocation, then pass it to allocation_failure.
+@(private)
+budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
+	binding, error := budget.retain_allocator(allocator)
+	if error.kind != .None {
+		return 0
+	}
+	defer budget.binding_release(&binding)
+
+	return budget.stats(binding).rejected
+}
+
+// An allocation through allocator that failed with cause: .Capacity when a
+// budget allocator refused it (its refusal count moved past before, read by
+// budget_rejections), .Allocation_Failed with the allocator's own cause
+// otherwise (docs/errors.md, rows 8 and 9). A budget allocator reports both as
+// .Out_Of_Memory, so the count is what tells them apart.
+@(private)
+allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error, before: u64) -> Error {
+	if budget.is_managed_allocator(allocator) && budget_rejections(allocator) > before {
+		return {kind = .Capacity}
+	}
+	if cause == nil {
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+
+	return {kind = .Allocation_Failed, allocation_cause = cause}
+}
 
 // A teardown or query proc on a handle may run on the handle's task or on no
 // task at all (the host's thread, on_done); a call from another task is a
