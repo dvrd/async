@@ -308,3 +308,30 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, join(&r).kind, Error_Kind.None)
 	testing.expect_value(t, destroy(&r).kind, Error_Kind.None)
 }
+
+// A wait the HTTP/1.1 exchange cannot arm fails the exchange with the
+// Stream's error, once: the client does not resume in a loop.
+@(test)
+client_h1_wait_fails_the_exchange_when_its_wait_fails :: proc(t: ^testing.T) {
+	yields, error, _ := run_on_task(t, proc(p: ^Wait_Probe) {
+		stream: Stream
+		failing_wait_stream(&stream)
+		c := new(Client)
+		defer free(c)
+		x := new(Client_Exchange)
+		defer free(x)
+		x._state = .HTTP1
+		h1 := &x._h1
+		h1._self = h1
+		h1._stream = &stream
+		h1._request_finished = true
+		for _ in 0 ..< 8 {
+			if client_h1_wait(c, x) == .Yield {
+				p.yields += 1
+			}
+		}
+		p.error = h1._error
+	})
+	testing.expectf(t, yields <= 1, "yielded %d times", yields)
+	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+}

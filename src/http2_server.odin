@@ -1491,7 +1491,9 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 }
 
 // Arms the waits of a closing connection: the Stream's own teardown, and the
-// handlers' deadlines.
+// handlers' deadlines. A teardown wait that fails records the transport
+// failure: a Stream not closed yet is aborted on the next pass, and one
+// already closed is looked at again after a short sleep, never in a loop.
 @(private)
 h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	if !d.stream_closed || !stream_quiescent(d.stream) {
@@ -1499,8 +1501,19 @@ h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Resu
 			return .Yield
 		}
 		error := stream_wait(d.stream, false, false, {})
-		if error.kind != .Pending {
+		#partial switch error.kind {
+		case .Pending:
+		case .None:
 			return .Yield
+		case:
+			d.peer_gone, d.transport_failed = true, true
+			if !d.stream_closed {
+				return .Yield
+			}
+			if deadline != {} {
+				_ = sleep_until_earlier(d.runtime, deadline)
+			}
+			return stream_wait_retry(d.runtime)
 		}
 	}
 	if deadline != {} {

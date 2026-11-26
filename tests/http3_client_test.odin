@@ -143,7 +143,7 @@ h3_wait_probe_resume :: proc(data: rawptr) -> Resume_Result {
 			return .Done
 		}
 		// ...then an exchange whose lane is not watched yet waits 500 ms.
-		p.armed = h3_wait(p.r, {}, false, 500 * time.Millisecond, true, false, {})
+		p.armed, _ = h3_wait(p.r, {}, false, 500 * time.Millisecond, true, false, {})
 		return p.armed
 	}
 	p.resumed = time.tick_now()
@@ -323,4 +323,19 @@ h3_pool_close_refuses_live_users :: proc(t: ^testing.T) {
 	shutdown(&r)
 	testing.expect(t, join(&r).kind == .None)
 	testing.expect(t, destroy(&r).kind == .None)
+}
+
+// h3_wait on a watched socket whose wait fails reports it instead of asking
+// to run again.
+@(test)
+h3_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
+	yields, error, _ := run_on_task(t, proc(p: ^Wait_Probe) {
+		result, error := h3_wait(&p.r, {}, true, time.Second, true, false, {})
+		if result == .Yield {
+			p.yields += 1
+		}
+		p.error = error
+	})
+	testing.expect_value(t, yields, 0)
+	testing.expect(t, error.kind != .None, "the wait's error is returned")
 }

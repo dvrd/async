@@ -447,7 +447,14 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	wait, armed, write := http3.client_next_wait(c)
 	sync.unlock(&p._mutex)
 
-	return h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, {})
+	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, {})
+	if error.kind != .None {
+		h3_exchange_release(x)
+		h3_exchange_fail(x, error, .None)
+		return .Done
+	}
+
+	return result
 }
 
 // Queues a prefix of data as request body and returns its length: as much as
@@ -882,7 +889,12 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 		wait, armed, write := http3.client_next_wait(c)
 		sync.unlock(&p._mutex)
 
-		return h3_wait(t._runtime, t._watch, t._watched, wait, armed, write, t._wake_at)
+		result, error := h3_wait(t._runtime, t._watch, t._watched, wait, armed, write, t._wake_at)
+		if error.kind != .None {
+			h3_tunnel_close(t, error, .None)
+			return .Done
+		}
+		return result
 	}
 
 	return .Yield
@@ -1586,7 +1598,7 @@ h3_wait :: proc(
 	wait: time.Duration,
 	armed, write: bool,
 	extra: Deadline,
-) -> Resume_Result {
+) -> (Resume_Result, Error) {
 	deadline := extra
 	if armed {
 		timer := deadline_after(r, wait)
@@ -1598,17 +1610,22 @@ h3_wait :: proc(
 		if deadline != {} {
 			// Never later than a timer the task armed already.
 			if sleep_until_earlier(r, deadline).kind == .Pending {
-				return .Waiting
+				return .Waiting, {}
 			}
 		}
-		return .Yield
+		return .Yield, {}
 	}
-	#partial switch wait_datagram(watch, true, write, deadline).kind {
+	error := wait_datagram(watch, true, write, deadline)
+	#partial switch error.kind {
 	case .Pending:
-		return .Waiting
+		return .Waiting, {}
+	case .None, .Timeout:
+		// Readable, or the lane's timer is due: step it.
+		return .Yield, {}
 	}
 
-	return .Yield
+	// The socket cannot be waited on: the caller fails its exchange or tunnel.
+	return .Done, error
 }
 
 // The open tunnel's readiness, under the pool's lock.

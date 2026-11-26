@@ -1226,10 +1226,17 @@ client_h1_wait :: proc(c: ^Client, x: ^Client_Exchange) -> Resume_Result {
 		// the rest of its body yet.
 		return .Waiting
 	}
-	#partial switch h1_exchange_wait(h1).kind {
+	error := h1_exchange_wait(h1)
+	#partial switch error.kind {
 	case .Pending:
 		return .Waiting
+	case .None:
+		return .Yield
 	}
+	// The Stream cannot be waited on: the exchange fails with its error (its
+	// calls return it) and its owner is told once.
+	h1_exchange_fail(h1, error, h1_io_failure(error))
+	c._changed = true
 
 	return .Yield
 }
@@ -1255,7 +1262,12 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 	case .Closing:
 		error := stream_close(&conn.stream, conn.deadline)
 		if error.kind == .Pending {
-			return server_stream_wait(&conn.stream), false
+			result, failed := server_stream_wait(c._runtime, &conn.stream)
+			if failed.kind == .None {
+				return result, false
+			}
+			// The close cannot be waited for: abort it.
+			stream_abort(&conn.stream)
 		}
 		conn.state = .Quiesce
 		fallthrough
@@ -1267,7 +1279,9 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 		if conn.stream._bridge == nil {
 			return .Yield, false
 		}
-		return server_stream_wait(&conn.stream), false
+		// A failed wait has armed a short sleep: look again then.
+		result, _ := server_stream_wait(c._runtime, &conn.stream)
+		return result, false
 	}
 
 	return .Waiting, false

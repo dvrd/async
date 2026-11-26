@@ -143,6 +143,8 @@ H3_Listener :: struct {
 	_stop_epoch: u64,
 	// The task began draining (GOAWAY sent, new connections refused).
 	_draining:   bool,
+	// Why the listener closed itself (h3_listener_error); kept after close.
+	_error:      Error,
 }
 
 // One request as the handler sees it. Strings and headers belong to the
@@ -385,10 +387,25 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 	case .Pending:
 		return .Waiting
 	case .None, .Timeout:
+		// Readable, or a timer is due: step again.
 		return .Yield
 	}
+	// The socket cannot be waited on any more: the listener closes, as
+	// h3_listener_close does, and h3_listener_error says why.
+	h3_listener_close(l)
+	l._error = error
 
-	return .Yield
+	return .Done
+}
+
+// Why the listener closed itself: a wait on its socket failed. Zero while it
+// runs, and after h3_listener_close or a shutdown.
+h3_listener_error :: proc(l: ^H3_Listener) -> Error {
+	if l == nil {
+		return {}
+	}
+
+	return l._error
 }
 
 // Wakes the listener task from any thread: its next resume steps the

@@ -1180,7 +1180,11 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			error := accept_tls_finish(&conn.stream)
 			if error.kind == .Pending {
-				return server_stream_wait(&conn.stream)
+				result, failed := server_stream_wait(s._runtime, &conn.stream)
+				if failed.kind == .None {
+					return result
+				}
+				error = failed
 			}
 			if error.kind != .None {
 				conn.phase = .Abort
@@ -1247,7 +1251,13 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			error := stream_close(&conn.stream, conn.closing)
 			if error.kind == .Pending {
-				return server_stream_wait(&conn.stream)
+				result, failed := server_stream_wait(s._runtime, &conn.stream)
+				if failed.kind == .None {
+					return result
+				}
+				// The close cannot be waited for: abort it.
+				conn.phase = .Abort
+				continue
 			}
 			conn.phase = .Quiesce
 		case .Abort:
@@ -1257,7 +1267,9 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 		case .Quiesce:
 			_ = stream_drive(&conn.stream)
 			if !stream_quiescent(&conn.stream) {
-				return server_stream_wait(&conn.stream)
+				// A failed wait has armed a short sleep: look again then.
+				result, _ := server_stream_wait(s._runtime, &conn.stream)
+				return result
 			}
 			conn.phase = .Finished
 		case .Finished:
@@ -1366,9 +1378,38 @@ server_connection_done :: proc(data: rawptr) {
 	signal_api.release(&signal)
 }
 
+// Arms the wait of a Stream that is handshaking or tearing down. A wait that
+// cannot be armed is returned as the error, with a short sleep armed
+// (stream_wait_retry): the caller fails or aborts the connection, and a
+// failed wait never turns into a yield loop.
 @(private)
-server_stream_wait :: proc(stream: ^Stream) -> Resume_Result {
-	return .Waiting if stream_wait(stream, false, false, {}).kind == .Pending else .Yield
+server_stream_wait :: proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error) {
+	error := stream_wait(stream, false, false, {})
+	#partial switch error.kind {
+	case .Pending:
+		return .Waiting, {}
+	case .None:
+		return .Yield, {}
+	}
+
+	return stream_wait_retry(r), error
+}
+
+// How long a driver whose Stream cannot be waited on sleeps before it looks
+// at that Stream again, while it settles after an abort.
+@(private)
+STREAM_WAIT_RETRY :: 10 * time.Millisecond
+
+// Sleeps STREAM_WAIT_RETRY (or less, when the task armed an earlier timer):
+// the result for a driver whose wait failed and which has nothing else to
+// wait for.
+@(private)
+stream_wait_retry :: proc(r: ^Runtime) -> Resume_Result {
+	if sleep_until_earlier(r, deadline_after(r, STREAM_WAIT_RETRY)).kind == .Pending {
+		return .Waiting
+	}
+
+	return .Yield
 }
 
 // ---------------------------------------------------------------------------

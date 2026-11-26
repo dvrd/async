@@ -2,6 +2,7 @@ package async
 
 import "core:mem"
 import "core:net"
+import "core:sync"
 import "core:testing"
 import "core:time"
 import http "http"
@@ -231,4 +232,94 @@ h3_early_policy_allocates_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, r.user_data == nil, "no record attached to the request")
 	testing.expect_value(t, track.total_allocation_count, 0)
 	testing.expect_value(t, track.current_memory_allocated, 0)
+}
+
+@(private = "file")
+H3_Watch_Probe :: struct {
+	r:           Runtime,
+	task:        Task,
+	l:           H3_Listener,
+	store:       ^Credential_Store,
+	begun:       bool,
+	begin_error: Error,
+	resumes:     int,
+	yields:      int,
+	ended:       bool,
+	error:       Error,
+	done:        sync.Sema,
+}
+
+// The listener's watched socket closed under it: the wait fails, and the
+// listener closes instead of yielding in a loop.
+@(test)
+h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	p := new(H3_Watch_Probe)
+	defer free(p)
+	store, loaded := credential_store_from_pem(
+		#load("../tests/e2e/http/v3/testdata/rsa2048-valid.pem"),
+		#load("../tests/e2e/http/v3/testdata/rsa2048.pem"),
+		context.allocator,
+	)
+	testing.expectf(t, loaded.kind == .None, "credentials: %v", loaded)
+	p.store = store
+	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}).kind == .None)
+	testing.expect(t, start(&p.r).kind == .None)
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^H3_Watch_Probe)data
+			if !p.begun {
+				p.begun = true
+				config := H3_Listen_Config {
+					endpoint    = {net.IP4_Loopback, 0},
+					credentials = p.store,
+				}
+				handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+					return .Done
+				}
+				p.begin_error = h3_listen_begin(&p.l, &p.task, config, handler, nil)
+				if p.begin_error.kind != .None {
+					return .Done
+				}
+				_ = close(p.l._watch)
+			}
+			p.resumes += 1
+			if p.resumes > 200 {
+				h3_listener_close(&p.l)
+				return .Done
+			}
+			result := h3_listener_resume(&p.l)
+			switch result {
+			case .Yield:
+				p.yields += 1
+			case .Done:
+				p.ended = true
+				p.error = h3_listener_error(&p.l)
+			case .Waiting:
+			}
+			return result
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			h3_listener_close(&(cast(^H3_Watch_Probe)data).l)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Watch_Probe)data).done)},
+	}
+	testing.expect(t, spawn(&p.r, &p.task).kind == .None)
+	finished := sync.sema_wait_with_timeout(&p.done, 10 * time.Second)
+	testing.expect(t, finished, "the listener task finished")
+	if !finished {
+		_ = cancel(&p.r, &p.task)
+		_ = sync.sema_wait_with_timeout(&p.done, 5 * time.Second)
+	}
+	testing.expect_value(t, p.begin_error.kind, Error_Kind.None)
+	testing.expectf(t, p.ended, "the listener ended (%d resumes, %d yields)", p.resumes, p.yields)
+	testing.expectf(t, p.yields <= 4, "yielded %d times", p.yields)
+	testing.expectf(t, p.error.kind != .None, "h3_listener_error says why: %v", p.error)
+	testing.expect(t, wait_idle(&p.r).kind == .None)
+	shutdown(&p.r)
+	testing.expect(t, join(&p.r).kind == .None)
+	testing.expect(t, destroy(&p.r).kind == .None)
+	testing.expect(t, credential_store_destroy(store).kind == .None)
 }

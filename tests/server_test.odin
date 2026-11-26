@@ -1,7 +1,9 @@
 package async
 
 import "core:net"
+import "core:sync"
 import "core:testing"
+import "core:time"
 import exchange "http/exchange"
 
 // Defaults, the TLS that HTTP/3 needs, and the budget the HTTP/1.1 facade
@@ -234,4 +236,69 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 		_via = Server_H2{nil, &h2},
 	}
 	testing.expect_value(t, server_websocket_accept(&record, cast(^Server_Response)&record, {}, &session, {}).kind, Error_Kind.Closed)
+}
+
+// Runs check once from the resume of a task on a fresh runtime, so it may arm
+// waits and sleeps as a driver does. The unit tests of failed waits use it:
+// check records what it saw in p.yields and p.error, and the test thread
+// asserts on them.
+Wait_Probe :: struct {
+	r:     Runtime,
+	task:  Task,
+	t:     ^testing.T,
+	check:  proc(p: ^Wait_Probe),
+	yields: int,
+	error:  Error,
+	flag:   bool,
+	done:   sync.Sema,
+}
+
+run_on_task :: proc(t: ^testing.T, check: proc(p: ^Wait_Probe)) -> (yields: int, error: Error, flag: bool) {
+	p := new(Wait_Probe)
+	defer free(p)
+	p.t, p.check = t, check
+	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 4}).kind == .None)
+	testing.expect(t, start(&p.r).kind == .None)
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Wait_Probe)data
+			p.check(p)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^Wait_Probe)data).done)},
+	}
+	testing.expect(t, spawn(&p.r, &p.task).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the check ran")
+	testing.expect(t, wait_idle(&p.r).kind == .None)
+	shutdown(&p.r)
+	testing.expect(t, join(&p.r).kind == .None)
+	testing.expect(t, destroy(&p.r).kind == .None)
+
+	return p.yields, p.error, p.flag
+}
+
+// A Stream whose wait cannot be armed: valid enough for the drivers, but
+// stream_wait refuses it (no runtime).
+failing_wait_stream :: proc(s: ^Stream) {
+	s^ = {}
+	s._self = s
+	s._phase = .Closing
+}
+
+// server_stream_wait returns a wait it could not arm as an error, not as a
+// yield: the connection then aborts instead of resuming in a loop.
+@(test)
+server_stream_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
+	yields, error, _ := run_on_task(t, proc(p: ^Wait_Probe) {
+		stream: Stream
+		failing_wait_stream(&stream)
+		result, error := server_stream_wait(&p.r, &stream)
+		if result == .Yield {
+			p.yields += 1
+		}
+		p.error = error
+	})
+	testing.expect_value(t, yields, 0)
+	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
 }

@@ -337,3 +337,31 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	h2_tunnel_wake_set(&b, {})
 	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
 }
+
+// A closing connection whose Stream cannot be waited on any more: the driver
+// records the transport failure and sleeps between looks, never yields in a
+// loop.
+@(test)
+h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
+	yields, _, failed := run_on_task(t, proc(p: ^Wait_Probe) {
+		stream := new(Stream)
+		defer free(stream)
+		failing_wait_stream(stream)
+		pending := new(Stream_Bridge)
+		defer free(pending)
+		// Not quiescent: its close never completed.
+		stream._bridge = pending
+		d := new(H2_Driver)
+		defer free(d)
+		d.stream, d.runtime = stream, &p.r
+		d.closing, d.stream_closed = true, true
+		for _ in 0 ..< 8 {
+			if h2_driver_wait_closing(d, {}) == .Yield {
+				p.yields += 1
+			}
+		}
+		p.flag = d.transport_failed
+	})
+	testing.expectf(t, yields <= 1, "yielded %d times", yields)
+	testing.expect(t, failed, "the transport failure is recorded")
+}
