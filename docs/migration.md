@@ -142,6 +142,37 @@ Behaviour to check before switching:
 - `h2_tunnel_writable` means "the engine takes a frame of this size now", not the peer's flow-control window.
 - Every `h2_` call, handler and tunnel step runs on the connection task; another thread reaches it only through `h2_server_shutdown` and the producers of `h2_request_defer`.
 
+## HTTP/2 client (plan 022)
+
+`shared:async` now runs HTTP/2 client connections on a `Stream` (`src/http2_client.odin`), on the same connection core as the server. It replaces the engine pump in surf's `src/http2.odin`; connection pooling, redirects, retries and the blocking buffered path stay in surf. The connection task calls `h2_client_begin` once `dial_finish` returned `.None` (TLS with ALPN `h2`, or TCP with prior knowledge), makes its `h2_` calls on every resume and then returns `h2_client_resume`, returns `h2_client_cancel` from `on_cancel`, and calls `h2_client_destroy` then `stream_destroy` from `on_done`. Request fields come from `http.request_fields`, which the HTTP/3 client can share.
+
+| surf `src/http2.odin` | Facade |
+| --- | --- |
+| `HTTP_Lane` engine fields (51-70), `h2_engine_open` (659-685) | `H2_Client`, `h2_client_begin`; `H2_CLIENT_DEFAULT_LIMITS` holds surf's values, `H2_Client_Config{limits, scope, ingress_bytes, settings_timeout, max_body_bytes, max_informational, decode, allocator}` |
+| `h2_boot` (813-883) | none: exchanges may begin at once; `h2_tunnel_open` is `.Pending` until the server's SETTINGS |
+| `h2_drive`, `h2_service`, `h2_poll`, `h2_feed`, `h2_read`, `h2_write_all` (885-986, 1305-1405, 1666-1831) | `h2_client_resume`: nothing blocks; the task wakes on the Stream, a deadline or the connection's signal, and `.Yield` means an exchange changed |
+| `h2_engine_close`, `h2_reset_open` (687-720, 1653-1664) | `h2_client_cancel`, `h2_client_destroy`; `h2_client_close(c, deadline)` sends GOAWAY and lets open exchanges finish |
+| `H2_Job` (72-89), `h2_submit`, `h2_open` (1029-1089) | `H2_Exchange` (caller memory), `h2_request_begin(c, x, request, content_length, deadline)`: `.Pending` at the stream limit, `.Closed` after GOAWAY |
+| `h2_fields`, `h2_field`, `field_name_lower`, `h2_name_forbidden` (1091-1205, 1835-1850) | `http.request_fields`; `http` URLs and `te: trailers` are allowed; sensitive fields are still never indexed |
+| `h2_send_body` with `Upload_Source` (1207-1303) | pushed: `h2_request_write` (one frame outstanding, `.Pending` until it left), `h2_request_finish(x, trailers)` |
+| `h2_apply`, `h2_copy_headers` (1407-1651) | `h2_response_head(x) -> H2_Response{status, headers, content_length, coding}`, 1xx skipped up to `max_informational` |
+| `body_storage` (1485-1534) | `h2_response_read(x, buffer)`: streamed, credit returned as read, `.Peer_Closed` at the end; decoded when `decode` names the content-encoding |
+| trailers dropped (1441-1447) | `h2_response_trailers(x)` |
+| `h2_fail`, `h2_map_error`, `h2_effect` (726-811) | the exchange's `Error`, `h2_exchange_failure(x) -> H2_Failure{http, engine, peer_code, not_processed}`, `h2_exchange_sent(x) -> (on_wire, response_started)`, `h2_client_failure(c)` |
+| `lane.reusable`, `h2_active` (1017-1050, 1416-1428, 1544) | `h2_client_can_open(c)` |
+| `h2_retire_request`, `h2_retired_requests_reap` (1947-2030) | internal: `h2_exchange_cancel`, `h2_exchange_destroy`; the driver reaps |
+| `http2_websocket.odin` (100-325) | `h2_tunnel_open(c, x, authority, path, protocol, headers, out)`, then the server's `H2_Tunnel` calls |
+
+Behaviour to check before switching:
+
+- Every `h2_` call on a client, its exchanges and tunnels runs on the connection task. A pool that hands exchanges to other tasks wakes the connection task instead.
+- `request.body` and `request.trailers` must be empty: push the body. GET and HEAD, and a `content_length` of 0, end the stream with the head; any other request ends with `h2_request_finish`.
+- Response heads and trailers live until `h2_exchange_destroy`; copy what outlives the exchange. Destroy every exchange: the connection retires only once none is left.
+- An exchange the caller does not read keeps its credit, so the server stops sending it; other exchanges go on until the connection window (256 KiB by default) is held by unread bodies.
+- A failed exchange whose `h2_exchange_failure(x).not_processed` is true was not processed by the server and may be retried on another connection; check `h2_exchange_sent` before retrying anything else.
+- A non-2xx answer to `h2_tunnel_open` closes the tunnel; read the body from the exchange.
+- surf's buffered (blocking) HTTP/2 path is surf's to migrate: the facade does not adopt an existing `tls.Conn`.
+
 ## Budgets, owned and hpack (plan 019)
 
 Resource scopes and the allocator that charges them are now one package, and two packages left the directories they had no tie to. Behaviour is unchanged.
