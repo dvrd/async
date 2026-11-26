@@ -320,15 +320,17 @@ destroy :: proc(m: ^Model) {
 	m^ = {}
 }
 
-inject_allocation_failure :: proc(m: ^Model, count: int) -> Error {
-	if m == nil || !m.initialized || count < 0 {
-		return .Invalid_State
+when ODIN_TEST {
+	inject_allocation_failure :: proc(m: ^Model, count: int) -> Error {
+		if m == nil || !m.initialized || count < 0 {
+			return .Invalid_State
+		}
+		if count > max(int) - m.allocation_failures {
+			return .Invalid_Input
+		}
+		m.allocation_failures += count
+		return .None
 	}
-	if count > max(int) - m.allocation_failures {
-		return .Invalid_Input
-	}
-	m.allocation_failures += count
-	return .None
 }
 
 stats :: proc(m: ^Model) -> Stats {

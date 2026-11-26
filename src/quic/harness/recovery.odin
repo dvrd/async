@@ -972,9 +972,11 @@ commit_recv_data :: proc(m: ^Model, id: u64, offset: u64, n: int, fin: bool) -> 
 		_, err := accept_recv_stream(m, id)
 		// Capacity is an admission. Injection wins over a full stream table.
 		// Flow-control and stream-id rejection above are not admissions.
-		if err == .Capacity && m.allocation_failures > 0 {
-			m.allocation_failures -= 1
-			return .Allocation
+		when ODIN_TEST {
+			if err == .Capacity && m.allocation_failures > 0 {
+				m.allocation_failures -= 1
+				return .Allocation
+			}
 		}
 		if err != .None {
 			return err
@@ -987,9 +989,11 @@ commit_recv_data :: proc(m: ^Model, id: u64, offset: u64, n: int, fin: bool) -> 
 		   m.recv_data + u64(n) > m.recv_max_data {
 			return .Flow_Control
 		}
-		if m.allocation_failures > 0 {
-			m.allocation_failures -= 1
-			return .Allocation
+		when ODIN_TEST {
+			if m.allocation_failures > 0 {
+				m.allocation_failures -= 1
+				return .Allocation
+			}
 		}
 		slot = open_recv_stream(m, id)
 	}
@@ -1037,9 +1041,11 @@ commit_recv_data :: proc(m: ^Model, id: u64, offset: u64, n: int, fin: bool) -> 
 @(private)
 commit_recv_reset :: proc(m: ^Model, id, final_size: u64) -> Error {
 	slot, err := accept_recv_stream(m, id)
-	if err == .Capacity && m.allocation_failures > 0 {
-		m.allocation_failures -= 1
-		return .Allocation
+	when ODIN_TEST {
+		if err == .Capacity && m.allocation_failures > 0 {
+			m.allocation_failures -= 1
+			return .Allocation
+		}
 	}
 	if err != .None {
 		return err
@@ -1062,9 +1068,11 @@ commit_recv_reset :: proc(m: ^Model, id, final_size: u64) -> Error {
 	} else if final_size > m.recv_max_data - m.recv_data || final_size > m.max_stream_data_recv {
 		return .Flow_Control
 	}
-	if slot < 0 && m.allocation_failures > 0 {
-		m.allocation_failures -= 1
-		return .Allocation
+	when ODIN_TEST {
+		if slot < 0 && m.allocation_failures > 0 {
+			m.allocation_failures -= 1
+			return .Allocation
+		}
 	}
 	slot = open_recv_stream(m, id)
 	s := &m.streams[slot]

@@ -348,11 +348,13 @@ pending_ack :: proc(c: ^Connection, space: harness.Space) -> (u64, u64, bool) {
 	return harness.pending_ack(&c.model, space)
 }
 
-inject_allocation_failure :: proc(c: ^Connection, count: int) -> Error {
-	if c == nil || !c.initialized {
-		return .Invalid
+when ODIN_TEST {
+	inject_allocation_failure :: proc(c: ^Connection, count: int) -> Error {
+		if c == nil || !c.initialized {
+			return .Invalid
+		}
+		return map_harness(harness.inject_allocation_failure(&c.model, count))
 	}
-	return map_harness(harness.inject_allocation_failure(&c.model, count))
 }
 
 refuse_zero_rtt :: proc(c: ^Connection) -> Error {
