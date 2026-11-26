@@ -56,9 +56,16 @@ WS_PUMP_ROUNDS :: 32
 WS_CLOSE_NO_STATUS :: 1005
 @(private)
 WS_CLOSE_ABNORMAL :: 1006
-// HTTP/2 CANCEL, for a tunnel the session abandons.
+// HTTP/2 CANCEL and HTTP/3 H3_REQUEST_CANCELLED, for a tunnel the session
+// abandons.
 @(private)
 WS_H2_CANCEL :: 0x8
+@(private)
+WS_H3_CANCEL :: 0x10c
+// How soon an HTTP/3 session blocked on write room is stepped again
+// (ws_h3_arm).
+@(private)
+WS_H3_WRITE_RETRY :: time.Millisecond
 
 WS_Role :: enum {
 	// Reads masked frames and writes unmasked ones; closes the transport first.
@@ -174,6 +181,8 @@ WS_Config :: struct {
 WS_Tunnel :: union {
 	H1_Upgrade,
 	H2_Tunnel,
+	H3_Server_Tunnel,
+	^H3_Client_Tunnel,
 }
 
 WS_Stats :: struct {
@@ -190,8 +199,10 @@ WS_Session :: struct {
 	_allocator:        mem.Allocator,
 	_binding:          budget.Binding,
 	_tunnel:           WS_Tunnel,
-	// The HTTP/2 tunnel, addressable for the h2_tunnel_ calls.
+	// The HTTP/2 and HTTP/3 tunnels, addressable for the tunnel calls.
 	_h2:               H2_Tunnel,
+	_h3s:              H3_Server_Tunnel,
+	_h3c:              ^H3_Client_Tunnel,
 	_transport:        WS_Transport,
 	_ops:              WS_Ops,
 	_ops_user:         rawptr,
@@ -247,6 +258,8 @@ WS_Session :: struct {
 	_finished:         bool,
 	_close:            WS_Close,
 	_closed:           bool,
+	// Input arrived in this step (an HTTP/3 tunnel is stepped once more).
+	_read_moved:       bool,
 	// What the last pumps waited on.
 	_want_read:        bool,
 	_want_write:       bool,
@@ -274,6 +287,8 @@ WS_Transport :: enum u8 {
 	Stream,
 	H2_Server,
 	H2_Client,
+	H3_Server,
+	H3_Client,
 	// A test's in-memory tunnel.
 	Custom,
 }
@@ -382,6 +397,10 @@ ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 		return ws_session_bind_ops(s, WS_STREAM_OPS, nil, stream._runtime, .Stream, t.prefetched)
 	case H2_Tunnel:
 		return ws_session_bind_h2(s, t)
+	case H3_Server_Tunnel:
+		return ws_session_bind_h3_server(s, t)
+	case ^H3_Client_Tunnel:
+		return ws_session_bind_h3_client(s, t)
 	}
 
 	return {kind = .Invalid_Config}
@@ -401,16 +420,40 @@ ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 // other h2_ calls: it ends with h2_client_resume and returns .Yield when either
 // yields. After .Done the caller resumes the client itself again.
 //
-// A server's HTTP/2 tunnel steps the session itself; do not call this then.
+// Over an HTTP/3 client tunnel, call it from every resume of the tunnel's task
+// and return its result: it runs h3_tunnel_resume, which steps the session
+// (attached to the tunnel). .Done comes once the session ended and the tunnel
+// closed and freed itself.
+//
+// A server's HTTP/2 or HTTP/3 tunnel steps the session itself; do not call
+// this then.
 ws_session_step :: proc(s: ^WS_Session) -> Resume_Result {
-	if !ws_session_valid(s) || s._phase == .Unbound || s._closed {
+	if !ws_session_valid(s) || s._phase == .Unbound {
+		return .Done
+	}
+	if s._transport == .H3_Client {
+		return ws_h3_client_resume(s)
+	}
+	if s._closed {
 		return .Done
 	}
 	if s._stepping {
 		return .Yield
 	}
+
+	return ws_session_run(s)
+}
+
+// The engine's step itself: what ws_session_step runs, and what an attached
+// tunnel step runs.
+@(private)
+ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
+	if s._closed {
+		return .Done
+	}
 	s._stepping = true
 	defer s._stepping = false
+	s._read_moved = false
 
 	if s._transport == .Stream {
 		if error := stream_drive(ws_stream(s)); error.kind != .None {
@@ -472,7 +515,8 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 			}
 			return .Yield
 		}
-	case .None, .H2_Server, .Custom:
+	case .None, .H2_Server, .H3_Server, .H3_Client, .Custom:
+		// The abort reset the tunnel; an HTTP/3 client tunnel freed itself.
 	}
 
 	return .Done
@@ -925,6 +969,7 @@ ws_fill :: proc(s: ^WS_Session) -> bool {
 	n, error := s._ops.read(s, s._in[s._in_used:])
 	if n > 0 {
 		s._in_used += n
+		s._read_moved = true
 		ws_activity(s)
 	}
 
@@ -1290,7 +1335,12 @@ ws_teardown_begin :: proc(s: ^WS_Session, abort: bool) {
 ws_abort :: proc(s: ^WS_Session) {
 	if !s._aborted {
 		s._aborted = true
+		// An HTTP/3 client tunnel runs its step once more as it closes: the
+		// session is mid-step for it.
+		stepping := s._stepping
+		s._stepping = true
 		s._ops.abort(s)
+		s._stepping = stepping
 	}
 }
 
@@ -1412,9 +1462,7 @@ ws_flush_outside :: proc(s: ^WS_Session) {
 		return
 	}
 	_ = ws_write_pump(s)
-	if s._transport == .H2_Server {
-		ws_h2_wake(s, deadline_after(s._runtime, 0))
-	}
+	ws_tunnel_wake(s, deadline_after(s._runtime, 0))
 }
 
 @(private)
@@ -1425,6 +1473,11 @@ ws_on_owner_task :: proc(s: ^WS_Session) -> bool {
 	case .H2_Server, .H2_Client:
 		t := s._tunnel.(H2_Tunnel)
 		return t._driver != nil && is_current_task(t._driver.task)
+	case .H3_Server:
+		return s._h3s._listener != nil && is_current_task(s._h3s._listener._task)
+	case .H3_Client:
+		t := s._h3c
+		return t != nil && t._self == t && is_current_task(t._task)
 	case .None, .Custom:
 	}
 
@@ -1570,14 +1623,21 @@ ws_h2_client :: proc(s: ^WS_Session) -> ^H2_Client {
 	return s._h2_exchange._client
 }
 
+// Steps an attached session again at deadline (a past one: at the next
+// pass of its owner).
 @(private)
-ws_h2_wake :: proc(s: ^WS_Session, deadline: Deadline) {
-	if s._transport == .H2_Server {
+ws_tunnel_wake :: proc(s: ^WS_Session, deadline: Deadline) {
+	#partial switch s._transport {
+	case .H2_Server:
 		h2_tunnel_wake_at(&s._h2, deadline)
+	case .H3_Server:
+		h3_tunnel_wake_at(&s._h3s, deadline)
+	case .H3_Client:
+		h3_tunnel_wake_at(s._h3c, deadline)
 	}
 }
 
-// A client tunnel's response head: a 2xx whose fields pass
+// A client tunnel's response head (HTTP/2 or HTTP/3): a 2xx whose fields pass
 // upgrade_response_headers_validate opens the session; anything else ends it
 // as Refused, and the response body stays readable through the exchange.
 @(private)
@@ -1586,7 +1646,24 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 		ws_fail(s, .Timeout, {kind = .Timeout})
 		return true
 	}
-	response, error := h2_response_head(s._h2_exchange)
+	status: int
+	headers: []http.Header
+	error: Error
+	if s._transport == .H3_Client {
+		t := s._h3c
+		status, headers = h3_tunnel_response(t)
+		if status == 0 {
+			error = {kind = .Pending}
+			if t._self != t {
+				// The tunnel closed before any answer.
+				error = t._error if t._error.kind != .None else Error{kind = .Closed}
+			}
+		}
+	} else {
+		response: H2_Response
+		response, error = h2_response_head(s._h2_exchange)
+		status, headers = response.status, response.headers
+	}
 	if error.kind == .Pending {
 		return false
 	}
@@ -1594,10 +1671,10 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 		ws_fail(s, .Transport, error)
 		return true
 	}
-	upgrade, failure := websocket.upgrade_response_headers_validate(response.status, response.headers, s._key, s._offered, true)
+	upgrade, failure := websocket.upgrade_response_headers_validate(status, headers, s._key, s._offered, true)
 	if failure != .None {
 		s._close.reason = .Refused
-		s._close.status = response.status
+		s._close.status = status
 		s._close.upgrade = failure
 		ws_teardown_begin(s, true)
 		return true
@@ -1661,6 +1738,190 @@ ws_h2_client_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) 
 		// .Done: the connection ended; the next step sees the tunnel closed.
 		return .Yield
 	}
+
+	return .Waiting
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/3 tunnels (RFC 9220), lifted from Saba's adapter (core/http3.odin
+// 755-918) and surf's (http3.odin 821-1119). Both ends attach the session as
+// the tunnel's step: a server's is run by the listener, a client's by
+// h3_tunnel_resume on the tunnel's own task. Timers come back through
+// h3_tunnel_wake_at.
+
+@(private)
+WS_H3_SERVER_OPS :: WS_Ops {
+	read      = ws_h3_server_read,
+	write     = ws_h3_server_write,
+	finish    = ws_h3_server_finish,
+	abort     = ws_h3_server_abort,
+	quiescent = ws_h2_quiescent,
+	arm_wake  = ws_h3_arm,
+}
+
+@(private)
+WS_H3_CLIENT_OPS :: WS_Ops {
+	read      = ws_h3_client_read,
+	write     = ws_h3_client_write,
+	finish    = ws_h3_client_finish,
+	abort     = ws_h3_client_abort,
+	quiescent = ws_h2_quiescent,
+	arm_wake  = ws_h3_arm,
+}
+
+@(private)
+ws_session_bind_h3_server :: proc(s: ^WS_Session, t: H3_Server_Tunnel) -> Error {
+	t := t
+	rec, error := h3_tunnel_record(&t)
+	if error.kind != .None {
+		return error
+	}
+	if s._role != .Server {
+		return {kind = .Invalid_Config}
+	}
+	s._tunnel, s._h3s = t, t
+	if bound := ws_session_bind_ops(s, WS_H3_SERVER_OPS, nil, rec.listener._runtime, .H3_Server, nil); bound.kind != .None {
+		return bound
+	}
+	h3_tunnel_attach(&s._h3s, ws_h3_server_step, s)
+
+	return {}
+}
+
+@(private)
+ws_session_bind_h3_client :: proc(s: ^WS_Session, t: ^H3_Client_Tunnel) -> Error {
+	if t == nil || t._self != t {
+		return {kind = .Invalid_Config}
+	}
+	if !is_current_task(t._task) {
+		return {kind = .Wrong_Task}
+	}
+	if s._role != .Client {
+		return {kind = .Invalid_Config}
+	}
+	s._tunnel, s._h3c = t, t
+	if bound := ws_session_bind_ops(s, WS_H3_CLIENT_OPS, nil, t._runtime, .H3_Client, nil); bound.kind != .None {
+		return bound
+	}
+	s._phase = .Opening
+	h3_tunnel_attach(t, ws_h3_client_step, s)
+
+	return {}
+}
+
+// The attached steps. A step the tunnel runs while the session is already
+// stepping (an abort that closes the tunnel runs it once more) does nothing.
+@(private)
+ws_h3_server_step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
+	s := cast(^WS_Session)user
+	if s._stepping {
+		return .Waiting
+	}
+
+	return ws_session_run(s)
+}
+
+@(private)
+ws_h3_client_step :: proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result {
+	s := cast(^WS_Session)user
+	if s._stepping {
+		return .Waiting
+	}
+
+	return ws_session_run(s)
+}
+
+// ws_session_step over an HTTP/3 client tunnel: the tunnel's resume, which
+// runs the session as its step; then, once the session ended, the tunnel's
+// resume until it closed and freed itself.
+@(private)
+ws_h3_client_resume :: proc(s: ^WS_Session) -> Resume_Result {
+	t := s._h3c
+	if t._self != t {
+		// The tunnel closed: the session sees it in its own calls and ends.
+		for _ in 0 ..< 4 {
+			if s._closed {
+				break
+			}
+			_ = ws_session_run(s)
+		}
+		return .Done if s._closed else .Yield
+	}
+	result := h3_tunnel_resume(t)
+	if result != .Done {
+		return result
+	}
+	if !s._closed {
+		return .Yield
+	}
+
+	return .Done
+}
+
+@(private)
+ws_h3_server_read :: proc(s: ^WS_Session, buffer: []u8) -> (int, Error) {
+	return h3_tunnel_read(&s._h3s, buffer)
+}
+
+@(private)
+ws_h3_server_write :: proc(s: ^WS_Session, data: []u8) -> (int, Error) {
+	return h3_tunnel_write(&s._h3s, data)
+}
+
+@(private)
+ws_h3_server_finish :: proc(s: ^WS_Session) -> Error {
+	return h3_tunnel_finish(&s._h3s)
+}
+
+@(private)
+ws_h3_server_abort :: proc(s: ^WS_Session) {
+	h3_tunnel_reset(&s._h3s, WS_H3_CANCEL)
+}
+
+@(private)
+ws_h3_client_read :: proc(s: ^WS_Session, buffer: []u8) -> (int, Error) {
+	return h3_tunnel_read(s._h3c, buffer)
+}
+
+@(private)
+ws_h3_client_write :: proc(s: ^WS_Session, data: []u8) -> (int, Error) {
+	return h3_tunnel_write(s._h3c, data)
+}
+
+@(private)
+ws_h3_client_finish :: proc(s: ^WS_Session) -> Error {
+	return h3_tunnel_finish(s._h3c)
+}
+
+@(private)
+ws_h3_client_abort :: proc(s: ^WS_Session) {
+	h3_tunnel_reset(s._h3c, WS_H3_CANCEL)
+}
+
+// The tunnel steps the session on readiness changes; its timers come back
+// through h3_tunnel_wake_at. Two nudges cover what the HTTP/3 tunnels do not
+// yet step on by themselves (TODO: drop them once they do):
+//
+// - A step that read input asks to run again at once: reading frees room in
+//   the tunnel's input queue, but more of what the peer sent is taken in only
+//   on a pass that something else asked for.
+// - While a write waits for room it asks to run again within
+//   WS_H3_WRITE_RETRY: room that comes back as the output queue drains does
+//   not always step the tunnel.
+//
+// Without them a message larger than the tunnel's queues stalls until a
+// timeout.
+@(private)
+ws_h3_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
+	wake := deadline
+	if write {
+		wake = h2_earlier(wake, deadline_after(s._runtime, WS_H3_WRITE_RETRY))
+	}
+	if s._read_moved {
+		s._read_moved = false
+		wake = deadline_after(s._runtime, 0)
+	}
+	ws_tunnel_wake(s, wake)
 
 	return .Waiting
 }
@@ -1791,6 +2052,61 @@ ws_accept_h2 :: proc(
 	}
 	if error := ws_session_bind(s, tunnel); error.kind != .None {
 		h2_tunnel_reset(&tunnel, WS_H2_CANCEL)
+		ws_session_destroy(s)
+		return {}, error
+	}
+
+	return {}, {}
+}
+
+// Answers an extended CONNECT (RFC 9220) from the listener's handler:
+// validates it (extended_connect_validate), applies policy, accepts the tunnel
+// with 200 (h3_tunnel_accept) and binds s to it as a server session, which the
+// listener steps from then on. A refusal returns its answer for h3_respond.
+// Keep returning .Waiting from the handler until request.closed, then destroy
+// s.
+ws_accept_h3 :: proc(
+	l: ^H3_Listener,
+	request: ^H3_Request,
+	policy: WS_Accept_Policy,
+	s: ^WS_Session,
+	config: WS_Config,
+) -> (
+	WS_Refusal,
+	Error,
+) {
+	if l == nil || request == nil || s == nil {
+		return {}, {kind = .Invalid_Config}
+	}
+	offered: [websocket.MAX_SUBPROTOCOLS]string
+	upgrade, failure := websocket.extended_connect_validate(
+		request.method,
+		request.protocol,
+		request.authority,
+		request.path,
+		request.headers,
+		offered[:],
+	)
+	if failure != .None {
+		return ws_refusal(failure, true), {}
+	}
+	protocol, refusal := ws_policy_apply(policy, upgrade)
+	if refusal.status != 0 {
+		return refusal, {}
+	}
+	if error := ws_session_init(s, .Server, config); error.kind != .None {
+		return {}, error
+	}
+	s._protocol_n = copy(s._protocol[:], protocol)
+	headers: [1]http.Header
+	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])
+	tunnel: H3_Server_Tunnel
+	if error := h3_tunnel_accept(l, request.id, 200, headers[:n], &tunnel); error.kind != .None {
+		ws_session_destroy(s)
+		return {}, error
+	}
+	if error := ws_session_bind(s, tunnel); error.kind != .None {
+		h3_tunnel_reset(&tunnel, WS_H3_CANCEL)
 		ws_session_destroy(s)
 		return {}, error
 	}
@@ -2179,6 +2495,68 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 		return opened
 	}
 	if error := ws_session_bind(s, tunnel); error.kind != .None {
+		ws_session_destroy(s)
+		return error
+	}
+
+	return {}
+}
+
+// Opens a websocket over an RFC 9220 tunnel from p: h3_tunnel_open into t
+// (the caller's zeroed tunnel) with the extended CONNECT fields, from task,
+// the running task, dialing as dial says (its deadline bounds the open). s is
+// initialised and bound as a client session attached to t. From then on the
+// task returns ws_session_step from every resume: the response head is
+// checked there, and a refusal ends the session as .Refused with its status.
+// The tunnel frees itself once closed; destroy s after ws_session_step
+// returned .Done.
+ws_connect_h3 :: proc(
+	p: ^H3_Pool,
+	t: ^H3_Client_Tunnel,
+	task: ^Task,
+	options: WS_Client_Options,
+	dial: Dial_Config,
+	s: ^WS_Session,
+	config: WS_Config,
+) -> Error {
+	if p == nil || t == nil || task == nil || s == nil {
+		return {kind = .Invalid_Config}
+	}
+	if error := ws_session_init(s, .Client, config); error.kind != .None {
+		return error
+	}
+	allocator := s._allocator
+	if len(options.subprotocols) > 0 {
+		if error := ws_offer_copy(s, options.subprotocols); error.kind != .None {
+			ws_session_destroy(s)
+			return error
+		}
+	}
+	protocols := 0
+	for protocol, i in options.subprotocols {
+		protocols += len(protocol) + (2 if i > 0 else 0)
+	}
+	storage, allocation := make([]u8, protocols, allocator)
+	headers, refused := make([]http.Header, 3 + len(options.headers), allocator)
+	defer delete(storage, allocator)
+	defer delete(headers, allocator)
+	if allocation != nil || refused != nil {
+		ws_session_destroy(s)
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+	count, failure := websocket.upgrade_request_headers({}, options.origin, options.subprotocols, true, storage, headers)
+	if failure != .None {
+		ws_session_destroy(s)
+		return {kind = .Invalid_Config}
+	}
+	copy(headers[count:], options.headers)
+	path := options.path if options.path != "" else "/"
+	if error := h3_tunnel_open(p, t, task, options.authority, path, "websocket", headers[:count + len(options.headers)], dial); error.kind != .None {
+		ws_session_destroy(s)
+		return error
+	}
+	if error := ws_session_bind(s, t); error.kind != .None {
+		h3_tunnel_reset(t, WS_H3_CANCEL)
 		ws_session_destroy(s)
 		return error
 	}
