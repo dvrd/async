@@ -146,3 +146,36 @@ owner_or_idle_refuses_only_another_task :: proc(t: ^testing.T) {
 	testing.expect(t, join(&p.r).kind == .None)
 	testing.expect(t, destroy(&p.r).kind == .None)
 }
+
+// Every task-bound proc refuses a task that does not own its handle
+// (docs/errors.md, section 4): an I/O proc returns .Wrong_Task and changes
+// nothing; a void proc, which has no Error to return, reaches wrong_task (a
+// panic outside this test). Before plan 036 the HTTP/1.1 exchange took both
+// calls from any task.
+@(test)
+task_bound_procs_refuse_another_task :: proc(t: ^testing.T) {
+	wrong_task_observe_begin()
+	_, _, refused := run_on_task(t, proc(p: ^Wait_Probe) {
+		owner := new(Task)
+		defer free(owner)
+		stream := new(Stream)
+		defer free(stream)
+		stream^ = {
+			_self    = stream,
+			_runtime = &p.r,
+			_task    = owner,
+			_phase   = .Open,
+		}
+		_, read := stream_read(stream, nil, {})
+		x := new(H1_Exchange)
+		defer free(x)
+		x._self, x._task, x._stream = x, owner, stream
+		_, write := h1_exchange_write(x, {1})
+		h1_exchange_cancel(x)
+		p.flag = read.kind == .Wrong_Task && write.kind == .Wrong_Task && x._error.kind == .None
+	})
+	seen := wrong_task_observe_end()
+	testing.expect(t, refused, "the I/O procs answered .Wrong_Task and the cancel changed nothing")
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.name, "h1_exchange_cancel")
+}

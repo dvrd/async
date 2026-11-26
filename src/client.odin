@@ -245,6 +245,9 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 	if !client_valid(c) {
 		return .Done
 	}
+	if !owner_resume(c._task, "client_resume") {
+		return .Done
+	}
 	client_enter(c)
 	defer c._driven = false
 	result := Resume_Result.Waiting
@@ -349,6 +352,9 @@ client_cancel :: proc(c: ^Client) -> Resume_Result {
 	if !client_valid(c) {
 		return .Done
 	}
+	if !owner_resume(c._task, "client_cancel") {
+		return .Done
+	}
 	if !c._cancelled {
 		c._cancelled = true
 		for x in c._exchanges {
@@ -432,6 +438,9 @@ client_shutdown :: proc(c: ^Client, deadline: Deadline) -> Error {
 // caller already holds stay valid until client_exchange_destroy.
 client_destroy :: proc(c: ^Client) {
 	if c == nil || c._self != c {
+		return
+	}
+	if !owner_or_idle(c._task, "client_destroy") {
 		return
 	}
 	for x in c._exchanges {
@@ -679,6 +688,9 @@ client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 // The response trailers once they arrived; nil before, without any, and on
 // HTTP/1.1. They live until client_exchange_destroy.
 client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
+	if x != nil && x._self == x && client_valid(x._client) && !owner_or_idle(x._client._task, "client_exchange_trailers") {
+		return nil
+	}
 	if client_exchange_check(x).kind != .None {
 		return nil
 	}
@@ -697,7 +709,7 @@ client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 // .Cancelled at once (a head or body not read yet is dropped). Destroy it
 // afterwards as usual.
 client_exchange_cancel :: proc(x: ^Client_Exchange) {
-	if x == nil || x._self != x || x._client == nil || !is_current_task(x._client._task) {
+	if x == nil || x._self != x || x._client == nil || !owner_or_idle(x._client._task, "client_exchange_cancel") {
 		return
 	}
 	x._cancelled = true
@@ -768,6 +780,9 @@ client_exchange_protocol :: proc(x: ^Client_Exchange) -> (Protocol, bool) {
 	if x == nil || x._self != x {
 		return .HTTP1, false
 	}
+	if c := x._client; client_valid(c) && !owner_or_idle(c._task, "client_exchange_protocol") {
+		return .HTTP1, false
+	}
 	#partial switch x._state {
 	case .HTTP1:
 		return .HTTP1, true
@@ -785,6 +800,9 @@ client_exchange_protocol :: proc(x: ^Client_Exchange) -> (Protocol, bool) {
 // arrived.
 client_exchange_sent :: proc(x: ^Client_Exchange) -> (on_wire: bool, response_started: bool) {
 	if x == nil || x._self != x {
+		return false, false
+	}
+	if c := x._client; client_valid(c) && !owner_or_idle(c._task, "client_exchange_sent") {
 		return false, false
 	}
 	#partial switch x._state {
@@ -813,6 +831,9 @@ client_exchange_failure :: proc(x: ^Client_Exchange) -> Client_Failure {
 		failure := x._failure
 		failure.error = x._error
 		return failure
+	}
+	if c := x._client; client_valid(c) && !owner_or_idle(c._task, "client_exchange_failure") {
+		return {}
 	}
 	failure := x._failure
 	failure.error = x._error

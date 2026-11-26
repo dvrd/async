@@ -182,6 +182,9 @@ dial_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
+	}
 	if s.kind == .TLS_Server {
 		return {kind = .Invalid_Config}
 	}
@@ -264,6 +267,9 @@ dial_finish :: proc(s: ^Stream) -> Error {
 dial_wait :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
+	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
 	}
 	if s.kind == .TLS_Server {
 		return {kind = .Invalid_Config}
@@ -493,6 +499,9 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 resolve_wait :: proc(r: ^Resolve) -> Error {
 	if r == nil || r._self != r {
 		return {kind = .Not_Initialized}
+	}
+	if error := task_check(r._task); error.kind != .None {
+		return error
 	}
 	if r._done || r._resume != .Waiting {
 		return {}

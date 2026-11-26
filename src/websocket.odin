@@ -388,6 +388,9 @@ ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 		if !stream_valid(stream) || stream._handed {
 			return {kind = .Not_Initialized}
 		}
+		if error := task_check(stream._task); error.kind != .None {
+			return error
+		}
 		if stream._phase != .Open {
 			return stream_phase_error(stream)
 		}
@@ -427,6 +430,9 @@ ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 // this then.
 ws_session_resume :: proc(s: ^WS_Session) -> Resume_Result {
 	if !ws_session_valid(s) || s._phase == .Unbound {
+		return .Done
+	}
+	if !owner_resume(ws_owner_task(s), "ws_session_resume") {
 		return .Done
 	}
 	if s._transport == .H3_Client {
@@ -484,6 +490,9 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 	if !ws_session_valid(s) || s._phase == .Unbound {
 		return .Done
 	}
+	if !owner_resume(ws_owner_task(s), "ws_session_cancel") {
+		return .Done
+	}
 	if s._transport == .Stream {
 		_ = stream_drive(ws_stream(s))
 	}
@@ -536,6 +545,9 @@ ws_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) ->
 	if !ws_session_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(ws_owner_task(s)); error.kind != .None {
+		return error
+	}
 	if s._phase == .Unbound {
 		return {kind = .Wrong_Phase}
 	}
@@ -575,6 +587,9 @@ ws_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 	if !ws_session_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(ws_owner_task(s)); error.kind != .None {
+		return error
+	}
 	if s._phase == .Unbound {
 		return {kind = .Wrong_Phase}
 	}
@@ -603,6 +618,9 @@ ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 	}
 	if !ws_session_valid(s) {
 		return {kind = .Not_Initialized}
+	}
+	if error := task_check(ws_owner_task(s)); error.kind != .None {
+		return error
 	}
 	ws_release_taken(s)
 	if !s._held {
@@ -654,6 +672,9 @@ ws_close :: proc(s: ^WS_Session, code: u16, reason: string) -> Error {
 	if !ws_session_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(ws_owner_task(s)); error.kind != .None {
+		return error
+	}
 	if s._phase == .Unbound {
 		return {kind = .Wrong_Phase}
 	}
@@ -688,6 +709,9 @@ ws_session_protocol :: proc(s: ^WS_Session) -> string {
 	if !ws_session_valid(s) {
 		return ""
 	}
+	if !owner_or_idle(ws_owner_task(s), "ws_session_protocol") {
+		return ""
+	}
 
 	return string(s._protocol[:s._protocol_n])
 }
@@ -697,12 +721,18 @@ ws_session_closed :: proc(s: ^WS_Session) -> (WS_Close, bool) {
 	if !ws_session_valid(s) {
 		return {}, false
 	}
+	if !owner_or_idle(ws_owner_task(s), "ws_session_closed") {
+		return {}, false
+	}
 
 	return s._close, s._closed
 }
 
 ws_session_stats :: proc(s: ^WS_Session) -> WS_Stats {
 	if !ws_session_valid(s) {
+		return {}
+	}
+	if !owner_or_idle(ws_owner_task(s), "ws_session_stats") {
 		return {}
 	}
 
@@ -716,6 +746,9 @@ ws_session_stats :: proc(s: ^WS_Session) -> WS_Stats {
 // still steps it.
 ws_session_destroy :: proc(s: ^WS_Session) {
 	if s == nil || s._self != s {
+		return
+	}
+	if !owner_or_idle(ws_owner_task(s), "ws_session_destroy") {
 		return
 	}
 	allocator := s._allocator
@@ -1530,6 +1563,33 @@ ws_flush_outside :: proc(s: ^WS_Session) {
 	ws_tunnel_wake(s, deadline_after(s._runtime, 0))
 }
 
+// The task that steps the session: the Stream's, the tunnel's connection or
+// listener task. nil while it has none.
+@(private)
+ws_owner_task :: proc(s: ^WS_Session) -> ^Task {
+	switch s._transport {
+	case .Stream:
+		return ws_stream(s)._task
+	case .H2_Server, .H2_Client:
+		if t := s._tunnel.(H2_Tunnel); t._driver != nil {
+			return t._driver.task
+		}
+	case .H3_Server:
+		if s._h3s._listener != nil {
+			return s._h3s._listener._task
+		}
+	case .H3_Client:
+		if t := s._h3c; t != nil && t._self == t {
+			return t._task
+		}
+	case .None, .Custom:
+	}
+
+	// Unbound, or over a transport no task owns: any caller.
+	return nil
+}
+
+// Whether the running task steps the session.
 @(private)
 ws_on_owner_task :: proc(s: ^WS_Session) -> bool {
 	switch s._transport {
@@ -2405,6 +2465,9 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 	if d == nil || d._self != d {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(d._task); error.kind != .None {
+		return error
+	}
 	if d._phase == .Done {
 		return {}
 	}
@@ -2488,6 +2551,9 @@ ws_dial_wait :: proc(d: ^WS_Dial) -> Error {
 	if d == nil || d._self != d {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(d._task); error.kind != .None {
+		return error
+	}
 	#partial switch d._phase {
 	case .Dialing:
 		return stream_wait(d._stream, false, false, {})
@@ -2503,7 +2569,7 @@ ws_dial_wait :: proc(d: ^WS_Dial) -> Error {
 // the dial's TLS failure. error is zero while it has not failed; valid until
 // ws_dial_destroy, after a failed ws_dial_begin too.
 ws_dial_failure :: proc(d: ^WS_Dial) -> WS_Failure {
-	if d == nil {
+	if d == nil || (d._self == d && !owner_or_idle(d._task, "ws_dial_failure")) {
 		return {}
 	}
 
@@ -2528,6 +2594,9 @@ ws_dial_begin_failed :: proc(d: ^WS_Dial, error: Error, upgrade: websocket.Upgra
 // Releases the upgrade's state. It never touches the Stream or the session.
 ws_dial_destroy :: proc(d: ^WS_Dial) {
 	if d == nil || d._self != d {
+		return
+	}
+	if !owner_or_idle(d._task, "ws_dial_destroy") {
 		return
 	}
 	allocator := d._exchange_config.allocator

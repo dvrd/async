@@ -184,6 +184,9 @@ stream_drive :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
+	}
 	if s._bridge == nil {
 		return {}
 	}
@@ -305,6 +308,9 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
+	}
 	if !deadline_valid(s._runtime, deadline) {
 		return {kind = .Invalid_Config}
 	}
@@ -373,6 +379,9 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
+	}
 	if !deadline_valid(s._runtime, deadline) {
 		return {kind = .Invalid_Config}
 	}
@@ -411,7 +420,7 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 // .Cancelled and the socket is closed. Keep driving until stream_quiescent.
 // Call it from on_cancel, or after a terminal error.
 stream_abort :: proc(s: ^Stream) {
-	if !stream_valid(s) {
+	if !stream_valid(s) || !owner_or_idle(s._task, "stream_abort") {
 		return
 	}
 	if s._bridge == nil {
@@ -445,6 +454,9 @@ stream_quiescent :: proc(s: ^Stream) -> bool {
 	if s == nil || s._self != s {
 		return true
 	}
+	if !owner_or_idle(s._task, "stream_quiescent") {
+		return false
+	}
 	if b := s._bridge; b != nil {
 		return b.close_done && (b.abandoned || bridge.quiescent(&b.executor))
 	}
@@ -465,6 +477,9 @@ stream_quiescent :: proc(s: ^Stream) -> bool {
 // Stream's task, between resumes of the code that drives it.
 stream_idle :: proc(s: ^Stream) -> bool {
 	if !stream_valid(s) || s._phase != .Open || s._handed || s._error.kind != .None || s._tls_error != nil {
+		return false
+	}
+	if !owner_or_idle(s._task, "stream_idle") {
 		return false
 	}
 	if b := s._bridge; b != nil && (b.abandoned || b.aborted || b.close_submitted) {
@@ -506,6 +521,9 @@ stream_destroy :: proc(s: ^Stream) {
 		s^ = {}
 		return
 	}
+	if !owner_or_idle(s._task, "stream_destroy") {
+		return
+	}
 	allocator := s._allocator
 	stream_dial_release(s)
 
@@ -540,6 +558,9 @@ stream_connection :: proc(s: ^Stream) -> (net.Async_Connection, Error) {
 	if !stream_valid(s) {
 		return {}, {kind = .Not_Initialized}
 	}
+	if error := task_check(s._task); error.kind != .None {
+		return {}, error
+	}
 	if s._phase != .Open {
 		return {}, stream_phase_error(s)
 	}
@@ -567,6 +588,9 @@ stream_peer :: proc(s: ^Stream) -> Peer_Identity {
 	if !stream_valid(s) || s._tls == nil || s._tls.server == nil || s._phase != .Open {
 		return {}
 	}
+	if !owner_or_idle(s._task, "stream_peer") {
+		return {}
+	}
 
 	return tls_api.server_async_connection_state(s._tls.server).peer_identity
 }
@@ -575,7 +599,7 @@ stream_peer :: proc(s: ^Stream) -> Peer_Identity {
 // Stream's own error, while the engine reports a failure the Stream has not
 // returned yet.
 stream_failure :: proc(s: ^Stream) -> Stream_Failure {
-	if s == nil || s._self != s {
+	if s == nil || s._self != s || !owner_or_idle(s._task, "stream_failure") {
 		return {}
 	}
 
@@ -820,6 +844,9 @@ stream_note_tls :: proc(s: ^Stream) {
 stream_io_check :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !stream_valid(s) || s._handed {
 		return {kind = .Not_Initialized}
+	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
 	}
 	if !deadline_valid(s._runtime, deadline) {
 		return {kind = .Invalid_Config}

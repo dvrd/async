@@ -322,6 +322,9 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 	if !h2_client_valid(c) {
 		return .Done
 	}
+	if !owner_resume(c._driver.task, "h2_client_resume") {
+		return .Done
+	}
 	d := &c._driver
 	h2_client_enter(c)
 	defer c._driven = false
@@ -381,6 +384,9 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 	if !h2_client_valid(c) {
 		return .Done
 	}
+	if !owner_resume(c._driver.task, "h2_client_cancel") {
+		return .Done
+	}
 	d := &c._driver
 	_ = stream_drive(d.stream)
 
@@ -410,6 +416,9 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 // before stream_destroy. The client is zero after it.
 h2_client_destroy :: proc(c: ^H2_Client) {
 	if c == nil || c._self != c {
+		return
+	}
+	if !owner_or_idle(c._driver.task, "h2_client_destroy") {
 		return
 	}
 	d := &c._driver
@@ -461,7 +470,7 @@ h2_client_shutdown :: proc(c: ^H2_Client, deadline: Deadline) -> Error {
 // no GOAWAY arrived or was sent, and fewer exchanges are open than the local
 // and the server's stream limits allow. For a pool's reuse decision.
 h2_client_can_open :: proc(c: ^H2_Client) -> bool {
-	if !h2_client_valid(c) || !is_current_task(c._driver.task) {
+	if !h2_client_valid(c) || !owner_or_idle(c._driver.task, "h2_client_can_open") {
 		return false
 	}
 
@@ -474,6 +483,9 @@ h2_client_can_open :: proc(c: ^H2_Client) -> bool {
 // runs; valid until h2_client_destroy.
 h2_client_failure :: proc(c: ^H2_Client) -> H2_Failure {
 	if !h2_client_valid(c) {
+		return {}
+	}
+	if !owner_or_idle(c._driver.task, "h2_client_failure") {
 		return {}
 	}
 	failure := c._failure
@@ -681,6 +693,9 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 // The response trailers once they arrived, nil before or without any. They
 // live until h2_exchange_destroy.
 h2_exchange_trailers :: proc(x: ^H2_Exchange) -> []http.Header {
+	if !h2_exchange_owner_or_idle(x, "h2_exchange_trailers") {
+		return nil
+	}
 	if _, error := h2_exchange_client(x); error.kind != .None {
 		return nil
 	}
@@ -692,6 +707,9 @@ h2_exchange_trailers :: proc(x: ^H2_Exchange) -> []http.Header {
 // ended, drops unread input and fails later calls with .Cancelled. Destroy it
 // afterwards as usual.
 h2_exchange_cancel :: proc(x: ^H2_Exchange) {
+	if !h2_exchange_owner_or_idle(x, "h2_exchange_cancel") {
+		return
+	}
 	if _, error := h2_exchange_client(x); error.kind != .None {
 		return
 	}
@@ -753,6 +771,9 @@ h2_exchange_sent :: proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: b
 	if x == nil || x._self != x {
 		return false, false
 	}
+	if c := x._client; c != nil && c._self == c && !owner_or_idle(c._driver.task, "h2_exchange_sent") {
+		return false, false
+	}
 
 	return x._on_wire, x._started
 }
@@ -761,6 +782,9 @@ h2_exchange_sent :: proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: b
 // has not failed; valid until h2_exchange_destroy.
 h2_exchange_failure :: proc(x: ^H2_Exchange) -> H2_Failure {
 	if x == nil || x._self != x {
+		return {}
+	}
+	if c := x._client; c != nil && c._self == c && !owner_or_idle(c._driver.task, "h2_exchange_failure") {
 		return {}
 	}
 	failure := x._failure
@@ -890,6 +914,19 @@ h2_client_enter :: proc(c: ^H2_Client) {
 // The error of an exchange or tunnel that cannot open: h2_client_shutdown ran
 // (.Closed), the server sent GOAWAY (.Peer_Closed), or the connection's own
 // failure.
+// owner_or_idle for a live exchange's client task.
+@(private)
+h2_exchange_owner_or_idle :: proc(x: ^H2_Exchange, name: string) -> bool {
+	if x == nil || x._self != x {
+		return true
+	}
+	if c := x._client; c != nil && c._self == c {
+		return owner_or_idle(c._driver.task, name)
+	}
+
+	return true
+}
+
 @(private)
 h2_client_closed_error :: proc(c: ^H2_Client) -> Error {
 	d := &c._driver

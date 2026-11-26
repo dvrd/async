@@ -326,6 +326,9 @@ h1_server_resume :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 	if !h1_server_valid(c) || c._phase == .Closed {
 		return .Done
 	}
+	if !owner_resume(c._task, "h1_server_resume") {
+		return .Done
+	}
 	if error := stream_drive(c._stream); error.kind != .None {
 		return h1_server_fail(c, error)
 	}
@@ -371,6 +374,9 @@ h1_server_resume :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 h1_request_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) {
 	if !h1_server_valid(c) {
 		return 0, {kind = .Not_Initialized}
+	}
+	if error := task_check(c._task); error.kind != .None {
+		return 0, error
 	}
 	if c._phase != .Request {
 		return 0, {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
@@ -477,6 +483,9 @@ h1_respond :: proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error {
 	if !h1_server_valid(c) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(c._task); error.kind != .None {
+		return error
+	}
 	if x == nil {
 		return {kind = .Invalid_Config}
 	}
@@ -527,6 +536,9 @@ h1_respond_upgrade :: proc(c: ^H1_Server_Connection, headers: []http.Header) -> 
 	if !h1_server_valid(c) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(c._task); error.kind != .None {
+		return error
+	}
 	if c._phase != .Request || c._responded {
 		return {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
 	}
@@ -551,6 +563,9 @@ h1_respond_upgrade :: proc(c: ^H1_Server_Connection, headers: []http.Header) -> 
 // first call.
 h1_server_detach :: proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool) {
 	if !h1_server_valid(c) || !c._upgraded || c._taken {
+		return {}, false
+	}
+	if !owner_or_idle(c._task, "h1_server_detach") {
 		return {}, false
 	}
 	c._taken = true
@@ -588,6 +603,9 @@ h1_server_cancel :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 	if !h1_server_valid(c) {
 		return .Done
 	}
+	if !owner_resume(c._task, "h1_server_cancel") {
+		return .Done
+	}
 	if c._taken {
 		_ = h1_server_close(c)
 		return .Done
@@ -607,6 +625,9 @@ h1_server_cancel :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 h1_request_defer :: proc(c: ^H1_Server_Connection) -> (Deferred_Producer, Error) {
 	if !h1_server_valid(c) {
 		return {}, {kind = .Not_Initialized}
+	}
+	if error := task_check(c._task); error.kind != .None {
+		return {}, error
 	}
 	if c._phase != .Request {
 		return {}, {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
@@ -638,6 +659,9 @@ h1_server_failure :: proc(c: ^H1_Server_Connection) -> H1_Failure {
 	if c == nil {
 		return {}
 	}
+	if !owner_or_idle(c._task, "h1_server_failure") {
+		return {}
+	}
 
 	return {error = c._error, http = c._failure, budget = c._budget_failure}
 }
@@ -655,6 +679,9 @@ h1_server_stats :: proc(c: ^H1_Server_Connection) -> H1_Server_Stats {
 // it does nothing). It never touches the Stream.
 h1_server_destroy :: proc(c: ^H1_Server_Connection) {
 	if c == nil || c._self != c {
+		return
+	}
+	if !owner_or_idle(c._task, "h1_server_destroy") {
 		return
 	}
 	h1_request_release(c)

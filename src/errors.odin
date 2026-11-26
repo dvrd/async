@@ -123,7 +123,33 @@ allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error,
 // (docs/errors.md, section 4).
 @(private)
 owner_or_idle :: proc(task: ^Task, name: string) -> bool {
-	if rt.task_caller(task) != .Other {
+	// A handle no task owns yet (never bound) takes any caller.
+	if task == nil || rt.task_caller(task) != .Other {
+		return true
+	}
+	wrong_task(name)
+
+	return false
+}
+
+// The check of an I/O or state-changing proc (docs/errors.md, section 4):
+// .Wrong_Task unless the handle's task is the one running. A handle no task
+// owns yet (task nil) takes any caller. Nothing is touched before it.
+@(private)
+task_check :: proc(task: ^Task) -> Error {
+	if task != nil && !is_current_task(task) {
+		return {kind = .Wrong_Task}
+	}
+
+	return {}
+}
+
+// The check of a resume or on_cancel driver: true on the owning task. From
+// another task it is a programming error, reported as wrong_task's panic; the
+// handle is left alone.
+@(private)
+owner_resume :: proc(task: ^Task, name: string) -> bool {
+	if task == nil || is_current_task(task) {
 		return true
 	}
 	wrong_task(name)

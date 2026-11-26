@@ -161,6 +161,9 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
+	}
 	if s.kind != .TLS_Server {
 		return {kind = .Invalid_Config}
 	}
@@ -203,6 +206,9 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 accept_tls_wait :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
+	}
+	if error := task_check(s._task); error.kind != .None {
+		return error
 	}
 	if s.kind != .TLS_Server {
 		return {kind = .Invalid_Config}

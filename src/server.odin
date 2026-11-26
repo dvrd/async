@@ -360,6 +360,9 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 	if !server_valid(s) {
 		return .Done
 	}
+	if !owner_resume(s._task, "server_resume") {
+		return .Done
+	}
 	result := Resume_Result.Waiting
 
 	if sync.atomic_load(&s._shutdown) && !s._draining {
@@ -436,6 +439,9 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 	if !server_valid(s) {
 		return .Done
 	}
+	if !owner_resume(s._task, "server_cancel") {
+		return .Done
+	}
 	if !s._cancelled {
 		s._cancelled = true
 		if s._listening {
@@ -464,6 +470,9 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 // after it.
 server_destroy :: proc(s: ^Server) {
 	if s == nil || s._self != s {
+		return
+	}
+	if !owner_or_idle(s._task, "server_destroy") {
 		return
 	}
 	server_release(s)
@@ -784,6 +793,9 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 	switch via in r._via {
 	case Server_H1:
 		conn := r._owner
+		if error := task_check(&conn.task); error.kind != .None {
+			return {}, error
+		}
 		if r._closed {
 			return {}, server_h1_closed(r)
 		}
@@ -908,6 +920,12 @@ server_websocket_accept :: proc(
 ) -> Error {
 	if r == nil || w == nil || out == nil || r != &w._request {
 		return {kind = .Invalid_Config}
+	}
+	if _, h1 := r._via.(Server_H1); h1 && r._owner != nil {
+		// Checked before the handshake builds a session.
+		if error := task_check(&r._owner.task); error.kind != .None {
+			return error
+		}
 	}
 	if request_closed(r) {
 		return request_failure(r) if request_reset(r) else Error{kind = .Closed}

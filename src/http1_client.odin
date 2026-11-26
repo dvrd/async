@@ -255,6 +255,9 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) {
 		return 0, {kind = .Not_Initialized}
 	}
+	if error := task_check(x._task); error.kind != .None {
+		return 0, error
+	}
 	if x._request_finished {
 		return 0, {kind = .Wrong_Phase}
 	}
@@ -308,6 +311,9 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 	if !h1_exchange_valid(x) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(x._task); error.kind != .None {
+		return error
+	}
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
 	if len(trailers) > 0 {
@@ -343,6 +349,9 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if !h1_exchange_valid(x) {
 		return {}, {kind = .Not_Initialized}
+	}
+	if error := task_check(x._task); error.kind != .None {
+		return {}, error
 	}
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
@@ -383,6 +392,9 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 h1_exchange_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) {
 		return 0, {kind = .Not_Initialized}
+	}
+	if error := task_check(x._task); error.kind != .None {
+		return 0, error
 	}
 	if !x._have_head {
 		return 0, {kind = .Wrong_Phase}
@@ -586,6 +598,9 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	if !h1_exchange_valid(x) {
 		return {kind = .Not_Initialized}
 	}
+	if error := task_check(x._task); error.kind != .None {
+		return error
+	}
 	read, write := x._want_read, x._want_write
 	if !read && !write {
 		sending := !x._request_finished && !x._early
@@ -629,6 +644,9 @@ h1_exchange_failure :: proc(x: ^H1_Exchange) -> H1_Failure {
 	if x == nil {
 		return {}
 	}
+	if !owner_or_idle(x._task, "h1_exchange_failure") {
+		return {}
+	}
 
 	return {error = x._error, http = x._failure, decode = x._decode_failure, budget = x._budget_failure}
 }
@@ -640,6 +658,9 @@ h1_exchange_sent :: proc(x: ^H1_Exchange) -> (on_wire: bool, response_started: b
 	if !h1_exchange_valid(x) {
 		return false, false
 	}
+	if !owner_or_idle(x._task, "h1_exchange_sent") {
+		return false, false
+	}
 
 	return x._request_bytes > 0, x._response_started
 }
@@ -649,6 +670,9 @@ h1_exchange_sent :: proc(x: ^H1_Exchange) -> (on_wire: bool, response_started: b
 // until h1_exchange_destroy; the Stream stays the caller's. False before that.
 h1_exchange_detach :: proc(x: ^H1_Exchange) -> (H1_Upgrade, bool) {
 	if !h1_exchange_valid(x) || !x._have_head || !x._body_done || (x._decoding && !x._decoded_done) {
+		return {}, false
+	}
+	if !owner_or_idle(x._task, "h1_exchange_detach") {
 		return {}, false
 	}
 
@@ -663,12 +687,18 @@ h1_exchange_cancel :: proc(x: ^H1_Exchange) {
 	if !h1_exchange_valid(x) {
 		return
 	}
+	if !owner_or_idle(x._task, "h1_exchange_cancel") {
+		return
+	}
 	_ = h1_exchange_fail(x, {kind = .Cancelled}, {})
 }
 
 // Releases what the exchange owns and zeroes it. It never touches the Stream.
 h1_exchange_destroy :: proc(x: ^H1_Exchange) {
 	if x == nil {
+		return
+	}
+	if x._self == x && !owner_or_idle(x._task, "h1_exchange_destroy") {
 		return
 	}
 	if x._self == x {

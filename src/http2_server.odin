@@ -301,6 +301,9 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	if !h2_server_valid(s) {
 		return .Done
 	}
+	if !owner_resume(s._driver.task, "h2_server_resume") {
+		return .Done
+	}
 	d := &s._driver
 	intrinsics.atomic_add_explicit(&s._stats.resumes, 1, .Relaxed)
 	d.yield = false
@@ -347,6 +350,9 @@ h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 	if !h2_server_valid(s) {
 		return .Done
 	}
+	if !owner_resume(s._driver.task, "h2_server_cancel") {
+		return .Done
+	}
 	d := &s._driver
 	_ = stream_drive(d.stream)
 
@@ -381,6 +387,9 @@ h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 // from the task's on_done, before stream_destroy. The server is zero after it.
 h2_server_destroy :: proc(s: ^H2_Server) {
 	if s == nil || s._self != s {
+		return
+	}
+	if !owner_or_idle(s._driver.task, "h2_server_destroy") {
 		return
 	}
 	d := &s._driver
@@ -434,6 +443,9 @@ h2_server_failure :: proc(s: ^H2_Server) -> H2_Failure {
 	if !h2_server_valid(s) {
 		return {}
 	}
+	if !owner_or_idle(s._driver.task, "h2_server_failure") {
+		return {}
+	}
 	d := &s._driver
 	failure := H2_Failure {
 		error     = d.error,
@@ -451,6 +463,9 @@ h2_server_failure :: proc(s: ^H2_Server) -> H2_Failure {
 // peer_code, .Closed when it was reset or closed here. Zero while it is open,
 // and once released (the stream freed, or its exchange destroyed).
 h2_tunnel_failure :: proc(t: ^H2_Tunnel) -> H2_Failure {
+	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_failure") {
+		return {}
+	}
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None || !state.closed {
 		return {}
@@ -757,6 +772,9 @@ h2_tunnel_finish :: proc(t: ^H2_Tunnel) -> Error {
 // Resets the tunnel's stream with code (an HTTP/2 error code) and closes the
 // tunnel. Unread input is dropped.
 h2_tunnel_reset :: proc(t: ^H2_Tunnel, code: u32) {
+	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_reset") {
+		return
+	}
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None || state.closed {
 		return
@@ -770,6 +788,9 @@ h2_tunnel_reset :: proc(t: ^H2_Tunnel, code: u32) {
 
 // The input buffered and not yet read, and whether the peer finished after it.
 h2_tunnel_readable :: proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool) {
+	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_readable") {
+		return 0, false
+	}
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None {
 		return 0, false
@@ -784,6 +805,9 @@ h2_tunnel_readable :: proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool) {
 // flow-control window: a frame the window holds back stays waiting and the
 // next write is .Pending until it left.
 h2_tunnel_writable :: proc(t: ^H2_Tunnel) -> int {
+	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_writable") {
+		return 0
+	}
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None {
 		return 0
@@ -796,6 +820,9 @@ h2_tunnel_writable :: proc(t: ^H2_Tunnel) -> int {
 // after dispatching events and before flushing, whenever the tunnel's
 // readiness changes, and once more when the tunnel closes. Nil detaches.
 h2_tunnel_attach :: proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr) {
+	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_attach") {
+		return
+	}
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None {
 		return
@@ -813,6 +840,9 @@ h2_tunnel_attach :: proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr) {
 // how work queued outside the step (a send from a handler) is flushed. Zero
 // clears it; detaching the step clears it too. On the connection task.
 h2_tunnel_wake_at :: proc(t: ^H2_Tunnel, deadline: Deadline) {
+	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_wake_at") {
+		return
+	}
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None {
 		return
@@ -1822,6 +1852,17 @@ h2_tunnel_find :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> ^H2_Tunnel
 }
 
 // The live tunnel t names, on its connection's task.
+// owner_or_idle for a tunnel's connection task, before h2_tunnel_get looks
+// at that connection's tables.
+@(private)
+h2_tunnel_owner_or_idle :: proc(t: ^H2_Tunnel, name: string) -> bool {
+	if t == nil || t._driver == nil {
+		return true
+	}
+
+	return owner_or_idle(t._driver.task, name)
+}
+
 @(private)
 h2_tunnel_get :: proc(t: ^H2_Tunnel) -> (^H2_Tunnel_State, Error) {
 	if t == nil || t._driver == nil || t._state == nil {

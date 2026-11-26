@@ -368,6 +368,9 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	if x == nil || x._self != x {
 		return .Done
 	}
+	if !owner_resume(x._task, "h3_exchange_resume") {
+		return .Done
+	}
 	context.allocator = x._allocator
 
 	if x._state == .Resolving {
@@ -608,6 +611,9 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 // The response trailers once the response completed; nil before or without
 // any. They live until h3_exchange_destroy.
 h3_exchange_trailers :: proc(x: ^H3_Exchange) -> []http.Header {
+	if x != nil && x._self == x && !owner_or_idle(x._task, "h3_exchange_trailers") {
+		return nil
+	}
 	if h3_exchange_check(x).kind != .None {
 		return nil
 	}
@@ -619,6 +625,9 @@ h3_exchange_trailers :: proc(x: ^H3_Exchange) -> []http.Header {
 // response head arrived. Nothing on the wire means the request can be sent
 // again elsewhere.
 h3_exchange_sent :: proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: bool) {
+	if x != nil && x._self == x && !owner_or_idle(x._task, "h3_exchange_sent") {
+		return false, false
+	}
 	if h3_exchange_check(x).kind != .None {
 		return false, false
 	}
@@ -633,7 +642,7 @@ h3_exchange_failure :: proc(x: ^H3_Exchange) -> H3_Failure {
 	if x == nil {
 		return {}
 	}
-	if x._self == x && h3_exchange_check(x).kind != .None {
+	if x._self == x && !owner_or_idle(x._task, "h3_exchange_failure") {
 		return {}
 	}
 	failure := x._failure
@@ -656,6 +665,9 @@ h3_exchange_begin_failed :: proc(x: ^H3_Exchange, error: Error, failure: H3_Fail
 // given back, and later calls fail with .Cancelled. End it afterwards as
 // usual.
 h3_exchange_cancel :: proc(x: ^H3_Exchange) {
+	if x != nil && x._self == x && !owner_or_idle(x._task, "h3_exchange_cancel") {
+		return
+	}
 	if h3_exchange_check(x).kind != .None || x._state == .Done {
 		return
 	}
@@ -667,6 +679,9 @@ h3_exchange_cancel :: proc(x: ^H3_Exchange) {
 // x is zero after it.
 h3_exchange_destroy :: proc(x: ^H3_Exchange) {
 	if x == nil || x._self != x {
+		return
+	}
+	if !owner_or_idle(x._task, "h3_exchange_destroy") {
 		return
 	}
 	h3_exchange_release(x)
@@ -786,6 +801,9 @@ h3_tunnel_open :: proc(
 // h3_tunnel_read); everything it held is freed by then.
 h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 	if t == nil || t._self != t {
+		return .Done
+	}
+	if !owner_resume(t._task, "h3_tunnel_resume") {
 		return .Done
 	}
 	context.allocator = t._allocator
@@ -946,6 +964,9 @@ h3_tunnel_response :: proc(t: ^H3_Client_Tunnel) -> (status: int, headers: []htt
 	if t == nil {
 		return 0, nil
 	}
+	if t._self == t && !owner_or_idle(t._task, "h3_tunnel_response") {
+		return 0, nil
+	}
 	if t._self != t {
 		// Closed: the status stays, the fields went with the tunnel.
 		return t._status, nil
@@ -959,6 +980,9 @@ h3_tunnel_response :: proc(t: ^H3_Client_Tunnel) -> (status: int, headers: []htt
 // itself, after a failed open too.
 h3_tunnel_failure :: proc(t: ^H3_Client_Tunnel) -> H3_Failure {
 	if t == nil {
+		return {}
+	}
+	if t._self == t && !owner_or_idle(t._task, "h3_tunnel_failure") {
 		return {}
 	}
 	if t._self == t && t._state != .Done {
@@ -1087,6 +1111,9 @@ h3_tunnel_reset_as :: proc(t: ^H3_Client_Tunnel, code: u64, name: string) {
 
 // The input buffered and not yet read, and whether the peer finished after it.
 h3_client_tunnel_readable :: proc(t: ^H3_Client_Tunnel) -> (bytes: int, remote_fin: bool) {
+	if t != nil && t._self == t && !owner_or_idle(t._task, "h3_client_tunnel_readable") {
+		return 0, false
+	}
 	stream, error := h3_client_tunnel_stream(t)
 	if error.kind != .None {
 		return 0, false
@@ -1102,6 +1129,9 @@ h3_client_tunnel_readable :: proc(t: ^H3_Client_Tunnel) -> (bytes: int, remote_f
 // The bytes h3_tunnel_write takes now; 0 before the tunnel opened and once
 // its output ended.
 h3_client_tunnel_writable :: proc(t: ^H3_Client_Tunnel) -> int {
+	if t != nil && t._self == t && !owner_or_idle(t._task, "h3_client_tunnel_writable") {
+		return 0
+	}
 	stream, error := h3_client_tunnel_stream(t)
 	if error.kind != .None || t._finished {
 		return 0
@@ -1121,6 +1151,9 @@ h3_client_tunnel_attach :: proc(t: ^H3_Client_Tunnel, step: H3_Client_Tunnel_Ste
 	if t == nil || t._self != t {
 		return
 	}
+	if !owner_or_idle(t._task, "h3_client_tunnel_attach") {
+		return
+	}
 	t._step, t._step_user = step, user
 	t._step_done = false
 	t._step_again = true
@@ -1131,6 +1164,9 @@ h3_client_tunnel_attach :: proc(t: ^H3_Client_Tunnel, step: H3_Client_Tunnel_Ste
 // Deadline clears it; one already past steps the tunnel on the next resume.
 h3_client_tunnel_wake_at :: proc(t: ^H3_Client_Tunnel, deadline: Deadline) {
 	if t == nil || t._self != t {
+		return
+	}
+	if !owner_or_idle(t._task, "h3_client_tunnel_wake_at") {
 		return
 	}
 	t._wake_at = deadline

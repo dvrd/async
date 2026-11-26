@@ -294,6 +294,9 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 	if !h3_listener_valid(l) || l._stopped {
 		return .Done
 	}
+	if !owner_resume(l._task, "h3_listener_resume") {
+		return .Done
+	}
 	intrinsics.atomic_store_explicit(&l._wake, false, .Relaxed)
 	context.allocator = l._config.allocator
 
@@ -401,6 +404,9 @@ h3_listener_failure :: proc(l: ^H3_Listener) -> H3_Failure {
 	if l == nil {
 		return {}
 	}
+	if l._self == l && !owner_or_idle(l._task, "h3_listener_failure") {
+		return {}
+	}
 
 	return {error = l._error}
 }
@@ -436,7 +442,7 @@ h3_listener_shutdown :: proc(l: ^H3_Listener, deadline: Deadline) {
 // The requests the listener holds: those whose handler has not finished,
 // tunnels included. On the listener task.
 h3_listener_open_requests :: proc(l: ^H3_Listener) -> int {
-	if !h3_listener_valid(l) || !is_current_task(l._task) {
+	if !h3_listener_valid(l) || !owner_or_idle(l._task, "h3_listener_open_requests") {
 		return 0
 	}
 
@@ -453,6 +459,9 @@ h3_listener_cancel :: proc(l: ^H3_Listener) -> Resume_Result {
 	if l == nil || l._self != l {
 		return .Done
 	}
+	if !owner_resume(l._task, "h3_listener_cancel") {
+		return .Done
+	}
 	h3_listener_stop(l)
 
 	return .Done
@@ -462,6 +471,9 @@ h3_listener_cancel :: proc(l: ^H3_Listener) -> Resume_Result {
 // when that has not run. The listener is zero after it.
 h3_listener_destroy :: proc(l: ^H3_Listener) {
 	if l == nil || l._self != l {
+		return
+	}
+	if !owner_or_idle(l._task, "h3_listener_destroy") {
 		return
 	}
 	h3_listener_stop(l)
@@ -522,6 +534,9 @@ h3_request_read :: proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int
 
 // The request's trailer fields; nil when it had none.
 h3_request_trailers :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> []http.Header {
+	if h3_listener_valid(l) && !owner_or_idle(l._task, "h3_request_trailers") {
+		return nil
+	}
 	rec, error := h3_record_get(l, id)
 	if error.kind != .None {
 		return nil
@@ -719,6 +734,9 @@ h3_server_tunnel_finish :: proc(t: ^H3_Server_Tunnel) -> Error {
 // Resets the tunnel's stream with code (an HTTP/3 application error code)
 // and closes the tunnel. Unread input is dropped.
 h3_server_tunnel_reset :: proc(t: ^H3_Server_Tunnel, code: u64) {
+	if !h3_server_tunnel_owner_or_idle(t, "h3_server_tunnel_reset") {
+		return
+	}
 	rec, error := h3_tunnel_record(t)
 	if error.kind != .None {
 		return
@@ -730,6 +748,9 @@ h3_server_tunnel_reset :: proc(t: ^H3_Server_Tunnel, code: u64) {
 
 // The input buffered and not yet read, and whether the peer finished after it.
 h3_server_tunnel_readable :: proc(t: ^H3_Server_Tunnel) -> (bytes: int, remote_fin: bool) {
+	if !h3_server_tunnel_owner_or_idle(t, "h3_server_tunnel_readable") {
+		return 0, false
+	}
 	rec, error := h3_tunnel_record(t)
 	if error.kind != .None {
 		return 0, false
@@ -741,6 +762,9 @@ h3_server_tunnel_readable :: proc(t: ^H3_Server_Tunnel) -> (bytes: int, remote_f
 
 // The bytes h3_tunnel_write takes now; 0 once the output ended.
 h3_server_tunnel_writable :: proc(t: ^H3_Server_Tunnel) -> int {
+	if !h3_server_tunnel_owner_or_idle(t, "h3_server_tunnel_writable") {
+		return 0
+	}
 	rec, error := h3_tunnel_record(t)
 	if error.kind != .None || rec.finished {
 		return 0
@@ -754,6 +778,9 @@ h3_server_tunnel_writable :: proc(t: ^H3_Server_Tunnel) -> int {
 // callback whenever the tunnel's readiness changes, and once more when the
 // tunnel closes. Nil detaches; the handler then runs on readiness changes.
 h3_server_tunnel_attach :: proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Step, user: rawptr) {
+	if !h3_server_tunnel_owner_or_idle(t, "h3_server_tunnel_attach") {
+		return
+	}
 	rec, error := h3_tunnel_record(t)
 	if error.kind != .None {
 		return
@@ -769,6 +796,9 @@ h3_server_tunnel_attach :: proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Ste
 // the tunnel on the next listener resume (so does a send made outside the
 // step, followed by this call).
 h3_server_tunnel_wake_at :: proc(t: ^H3_Server_Tunnel, deadline: Deadline) {
+	if !h3_server_tunnel_owner_or_idle(t, "h3_server_tunnel_wake_at") {
+		return
+	}
 	rec, error := h3_tunnel_record(t)
 	if error.kind != .None {
 		return
@@ -1009,6 +1039,16 @@ h3_record_closed_error :: proc(rec: ^H3_Record) -> Error {
 	}
 
 	return {kind = .Closed}
+}
+
+// owner_or_idle for a server tunnel's listener task.
+@(private)
+h3_server_tunnel_owner_or_idle :: proc(t: ^H3_Server_Tunnel, name: string) -> bool {
+	if t == nil || !h3_listener_valid(t._listener) {
+		return true
+	}
+
+	return owner_or_idle(t._listener._task, name)
 }
 
 @(private)
