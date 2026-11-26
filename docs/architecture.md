@@ -40,6 +40,18 @@ The TLS capsule's blocking `dial_until` is the same dial for blocking callers: o
 - `Body_Encoder` and `Body_Decoder` drive the `compress` capsule's gzip and brotli codecs a step at a time; `coding_negotiate` and `Coding` come from the `http` capsule's Accept-Encoding parser; `coding_encode_smaller` encodes a whole body once.
 - `Scope_Tree` and `allocate_pinned` live in the `budget` capsule, because `http/exchange` and `http/v2` use them too; the root re-exports them with the budget, owned, signal and offload names a host needs.
 
+### HTTP (`src/http1_*.odin`, `src/http2_*.odin`, `src/http3*.odin`, `src/server.odin`, `src/client.odin`)
+
+| Facade | Composes | Driven by |
+| --- | --- | --- |
+| `H1_Server_Connection`, `H1_Exchange` (`http1_server.odin`, `http1_client.odin`) | `http/v1`, `http/exchange`, `budget` over a `Stream` | the connection's task |
+| `H2_Server`, `H2_Client` on the shared `H2_Driver` (`http2_server.odin`, `http2_client.odin`) | `http/v2`, `http/hpack`, `http/exchange`, `owned`, `signal` over a `Stream` | the connection's task |
+| `H3_Listener`, `H3_Pool` with `H3_Exchange` and the tunnels (`http3.odin`, `http3_client.odin`) | `http/v3`, `quic`, `http/exchange`, `signal` over the capsule's UDP sockets, watched with `wait_datagram` | the listener's task; each exchange's task |
+| `Server` (`server.odin`) | a TCP listener with a task per connection, ALPN to `H1_Server_Connection` or `H2_Server`, an optional `H3_Listener` on the accept task, one `Handler` over `Server_Request`/`Server_Response` | the accept task and the connection tasks |
+| `Client` (`client.odin`) | one origin's `H1_Exchange` connections and `H2_Client`, dialed with ALPN, and `H3_Exchange`s on a shared `H3_Pool` with surf's fallback to TCP; `Client_Exchange` over all three | the client's task |
+
+The per-protocol facades share one vocabulary: a handler or step returns `Resume_Result` and runs again on every change of its request, the end of a body is `.Peer_Closed`, a closed or reset stream `.Closed`, and a response is an `http/exchange` `Exchange` (`Exchange_Body` in the root) the handler keeps until the request is closed. `Server` and `Client` add no protocol of their own: they pick a facade per connection or request and adapt its calls, so `Server_Request` carries the facade's own request and copies no body. A consumer such as Saba or surf imports `shared:async` alone; `tests/e2e/consumer/` is such a program, and the harness fails a run in which it imports `shared:async/<package>`.
+
 ## Temporary exceptions
 
 There are none. An exception is a `{from, to}` entry in `LAYER_EXCEPTIONS` (`tools/harness/suites.odin`) for an import that breaks the layers until a planned move removes it. When the last import matching an exception disappears, the harness reports the stale entry so it can be deleted.
