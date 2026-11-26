@@ -7,6 +7,7 @@ Run `task check` for every suite. `task test:odin -- --unit` runs only the unit 
 | `tests/async_test.odin` | Unit test of the root package `src/async.odin`, which re-exports the runtime |
 | `tests/<package>/<source>_test.odin` | Unit tests of `src/<package>/<source>.odin` |
 | `tests/e2e/<suite>/` | Integration suites over the public interface, with real sockets, threads and processes |
+| `tests/e2e/consumer/` | A program that imports only `shared:async`, as Saba and surf will: the unified server and client and a websocket echo over HTTP/1.1, HTTP/2 and HTTP/3; the run fails if it imports `shared:async/<package>` (`--package consumer`) |
 | `tests/e2e/testdata/`, `tests/e2e/load107/` | Fixture programs and the load comparison that the harness builds |
 | `tests/<module>/`, `tests/e2e/<module>/` | Tests of a module package: `tls`, `quic`, `http`, `websocket`, `compress`, `budget`, `owned` and their subpackages |
 | `tools/harness/` | The suite runner and the gate, load and profile controllers |

@@ -269,7 +269,10 @@ Behaviour to check before switching:
 | surf `src/http.odin` 380-392 and `src/http2.odin` 534-545: the ALPN branch after the dial | `Client` dials with ALPN from `protocols`; `h2` makes the connection HTTP/2, anything else HTTP/1.1 (idle HTTP/1.1 connections are reused, at most `max_connections`) |
 | surf's per-request exchange calls on each protocol | `Client_Exchange`: `client_request_write/finish`, `client_response_head -> (Client_Response{protocol, status, headers, content_length, coding}, Error)`, `client_response_read`, `client_response_trailers`, `client_exchange_cancel/destroy/protocol/sent/failure` |
 
-surf's blocking buffered path (`src/buffered.odin` 407-410), its cross-origin pool, redirects, retries and cookies stay surf's. The websocket accept and dial over the unified server and client come with plan 024 (`server_websocket_accept`).
+| Saba `websocket/websocket.odin` `prepare_upgrade`/`upgrade` (944-1082) and its HTTP/1, HTTP/2 and HTTP/3 upgrade adapters (`core/response.odin` 693-768, `core/http2.odin` 856-1234, `core/http3.odin` 755-918) | `server_websocket_accept(request, response, WS_Accept_Policy, ^WS_Session, WS_Config)` from the one handler, over any protocol; `Server_Config.websocket` advertises extended CONNECT on HTTP/2 and HTTP/3. Over HTTP/1.1 the connection hands the Stream (and the bytes read past the request) to the session after the 101 and steps it on its task |
+| surf's websocket dials (`websocket.odin`, `websocket_async.odin`, `http2_websocket.odin`, `http3.odin` 821-1119) | plan 024's `ws_dial_begin/finish/wait/end` (HTTP/1.1), `ws_connect_h2` on an `H2_Client`, `ws_connect_h3` on an `H3_Pool`; the `Client` does not open websockets itself |
+
+surf's blocking buffered path (`src/buffered.odin` 407-410), its cross-origin pool, redirects, retries and cookies stay surf's.
 
 ### Migration order
 
@@ -277,13 +280,13 @@ Saba:
 
 1. Move to the plan 019 imports and the plan 025 re-exports (budget, owned, signal, offload through `async.`).
 2. Replace the accept task, the HTTP/3 listener task and the ALPN dispatch with one `Server` on the accept task. Keep Saba's router: its handler reads the request through the `request_` procedures and answers with an `Exchange_Body` through `response_send`, for all three protocols at once. Saba's admission, observability and content coding stay in that handler.
-3. Move the websocket upgrade to `server_websocket_accept` once plan 024 lands, then drop the `connection`, `tls`, `http/v1`, `http/v2`, `http/v3` and `quic` imports.
+3. Move the websocket upgrade to `server_websocket_accept` in the same handler, then drop the `connection`, `tls`, `http/v1`, `http/v2`, `http/v3` and `quic` imports.
 
 surf:
 
 1. Move to the plan 019 imports and the plan 025 re-exports.
 2. Give each origin of the asynchronous client a `Client` (surf keeps the map from origin to `Client`); requests go through `client_request_begin` and the `client_` calls, and the HTTP/3 attempt and fallback come with it.
-3. Keep the blocking buffered path as it is; move the websocket dial to plan 024's `ws_dial_*`/`ws_connect_*`.
+3. Keep the blocking buffered path as it is; move the websocket dial to `ws_dial_*`, `ws_connect_h2` and `ws_connect_h3`.
 
 Behaviour to check before switching:
 
@@ -291,6 +294,7 @@ Behaviour to check before switching:
 - The exchange given to `response_send` stays the handler's: destroy it once `request_closed`, before `.Done`. `response_exchange_init` allocates it from `request_allocator`.
 - Each TCP connection is a task allocated from `Server_Config.allocator`: the runtime's task capacity bounds `max_connections` (zero takes all of it).
 - `server_begin` and `client_begin` run on their task (`.Wrong_Task` otherwise), so the first resume begins them.
+- A websocket handler calls `server_websocket_accept`, keeps returning `.Waiting`, and once `request_closed` calls `ws_session_destroy` and returns `.Done`. A refused request (`.Unsupported`) was answered by the server (400, 403 or 426). Over HTTP/2 a session that closed cleanly may still see `request_reset` when the client drops its exchange right away; `ws_session_closed` tells how the session ended. A shutdown does not close open sessions: they end at its deadline (a zero deadline waits for them).
 - `client_request_begin`'s default `content_length` is -1. HTTP/1.1 has no chunked uploads yet: a GET or HEAD sends no body, any other method with -1 is `.Unsupported` there.
 - Every `client_` call before the request has a connection is `.Pending`; the client yields once it has one.
 
@@ -334,13 +338,13 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 | `shared:async/http/v1` (surf async/exchange, coordinator, redirect, session) | `Chunk_Decoder`, `Request_Accept_Encoding`, `Response_Head`, `chunk_decoder_feed`, `chunk_decoder_init`, `request_encode_content`, `response_apply_method`, `response_header_decode`, `response_reuse_allowed` | replaced by `Client` (the HTTP/1.1 facade behind it) |
 | `shared:async/http/v1` (surf http, http2, upload: the blocking path) | `chunk_size_decode`, `forbidden_trailer`, `header_line_decode`, `request_encode`, `reserved_header`, `Response_Head`, `response_header_decode` | **missing**: no blocking HTTP/1.1 codec in the root |
 | `shared:async/http/v2`, `shared:async/http/hpack`, `shared:async/http/v2/hpack` (Saba core/http2; surf http2) | the engine (`Connection`, `connection_*`, the event types, `Limits`, `DEFAULT_LIMITS`, `Engine_Options`, `Stream_Handle`, `Data_Token`, `Incoming_Data`, `incoming_data_*`, `limits_validate`, `Error`, `Error_Kind`, `Header_Summary`), `hpack.Field` | replaced by `Server` and `Client` (the HTTP/2 facades behind them); `H2_Limits` for the limits |
-| `shared:async/http/v2` (surf http2_websocket) | `connection_connect_protocol`, `connection_open`, `headers_validate` and the tunnel's event handling | replaced by `h2_tunnel_open`; through the `Client` with plan 024 |
+| `shared:async/http/v2` (surf http2_websocket) | `connection_connect_protocol`, `connection_open`, `headers_validate` and the tunnel's event handling | replaced by `h2_tunnel_open`, and for websockets by `ws_connect_h2` |
 | `shared:async/http/v3` (Saba core/http3) | `Listener`, `listener_close`, `listener_drain`, `listener_listen`, `listener_pending`, `listener_step`, `Server_Request`, `Server_Response`, `Response_Status`, `Stream_Status`, `Field` | replaced by `Server` (the HTTP/3 listener behind it) |
 | | `Idle_Config`, `Qpack_Config`, `Request_Phase_Policy`, `Early_Request_Policy` | `H3_Idle_Config`, `H3_Qpack_Config`, `H3_Request_Phases`, `H3_Early_Policy` |
-| | `Connect_Stream`, `Connect_IO_Status`, `Duplex_Status`, `connect_read`, `connect_write` | `H3_Server_Tunnel` (`h3_tunnel_accept`); **missing** from `Server` until `server_websocket_accept` (plan 024) |
+| | `Connect_Stream`, `Connect_IO_Status`, `Duplex_Status`, `connect_read`, `connect_write` | `H3_Server_Tunnel` (`h3_tunnel_accept`); for websockets `server_websocket_accept` |
 | | `LISTENER_CONNECTIONS`, `MAX_LISTENER_CONNECTIONS`, `MAX_REQUEST_FIELDS`, `MAX_REQUEST_FIELD_BYTES`, `REQUEST_FIELD_BYTES` | **missing**: zero `H3_Listen_Config` fields take the defaults, but the bounds are not exported |
 | `shared:async/http/v3` (surf http, http3) | `Pool`, `Client_Request`, `Client_Result`, `Upload_Source`, `Body_Sink`, `Body_Status`, `pool_pick`, `pool_exchange_request`, `client_exchange_request`, `client_result_header`, `client_result_trailer`, `trailers_check`, `Field` | replaced by `H3_Pool` and the `Client` (or `H3_Exchange`) |
-| | `Client_Connect`, `client_connect_abort`, `client_connect_detach`, `client_connect_finish`, `client_connect_step`, `pool_connect_open`, `connect_read`, `connect_write` | `H3_Client_Tunnel` (`h3_tunnel_open`); through the `Client` with plan 024 |
+| | `Client_Connect`, `client_connect_abort`, `client_connect_detach`, `client_connect_finish`, `client_connect_step`, `pool_connect_open`, `connect_read`, `connect_write` | `H3_Client_Tunnel` (`h3_tunnel_open`); for websockets `ws_connect_h3` |
 | | `Qpack_Config` | `H3_Qpack_Config` |
 | | `qpack_config_valid` | **missing**: checked by `h3_pool_init` only |
 | `shared:async/compress/brotli`, `shared:async/compress/step` (Saba core/content_coding) | `Stream_Encoder`, `stream_write`, `stream_pull`, `stream_finish`, `stream_reset`, `compress`, `Deflate_Encoder`, `deflate_encoder_*` | `Body_Encoder`, `body_encoder_*`; `coding_encode_smaller` for one-shot bodies |
