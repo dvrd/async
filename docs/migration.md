@@ -21,14 +21,27 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `client_close` | `client_shutdown` | surf src/origin.odin:263 |
 | `client_request_begin`, `client_request_write`, `client_request_finish` | `client_exchange_begin`, `client_exchange_write`, `client_exchange_finish` | surf src/request.odin:176, 218, 239 |
 | `client_response_head`, `client_response_read`, `client_response_trailers` | `client_exchange_head`, `client_exchange_read`, `client_exchange_trailers` | surf src/request.odin:267, 376, 450, 466; src/stream.odin:217 |
+| `h3_pool_close` | `h3_pool_destroy` | surf src/client.odin:430 |
+| `h3_exchange_end` | `h3_exchange_destroy` | |
+| `h3_request_write`, `h3_request_finish` | `h3_exchange_write`, `h3_exchange_finish` | |
+| `h3_response_head`, `h3_response_read`, `h3_response_trailers` | `h3_exchange_head`, `h3_exchange_read`, `h3_exchange_trailers` | |
+| `h3_listen_begin`, `H3_Listen_Config` | `h3_listener_begin`, `H3_Listener_Config` | |
+| `h3_listener_close` | `h3_listener_destroy`; an on_cancel returns `h3_listener_cancel` first | |
+| `h3_client_tunnel_failure` | `h3_tunnel_failure` | |
 
 ### Changed shapes
+
+| Name | Change |
+| --- | --- |
+| `H3_Request` | Fields in the order `method, scheme, authority, path, protocol` (was `method, path, authority, scheme`), and `allocator, user, closed, reset` last. Named struct literals need no change. |
 
 ### New names
 
 | Name | What it does |
 | --- | --- |
 | `dial_wait(s)`, `accept_tls_wait(s)` | Arm what `dial_finish` and `accept_tls_finish` wait for, with the dial's or the handshake's deadline. Both `*_finish` procs now drive the Stream themselves. |
+| `h3_listener_cancel(l)` | The listener task's on_cancel: closes the listener at once (the first half of the old `h3_listener_close`); `h3_listener_destroy` frees the rest. |
+| `h3_tunnel_destroy(t)` | Frees an HTTP/3 client tunnel now, resetting it with H3_REQUEST_CANCELLED when it is still open; nothing for a tunnel that already freed itself. |
 
 ## The root covers the common case (plan 034)
 

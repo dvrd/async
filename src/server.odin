@@ -74,7 +74,7 @@ Server_Config :: struct {
 	// nil http3.credentials is taken from tls.store.
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
-	http3:             H3_Listen_Config,
+	http3:             H3_Listener_Config,
 	// Accept websockets (server_websocket_accept) over HTTP/2 and HTTP/3 too:
 	// sets http2.enable_connect_protocol and http3.enable_connect_protocol, so
 	// the server advertises extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1
@@ -313,7 +313,7 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 		if h3.allocator.procedure == nil {
 			h3.allocator = settings.allocator
 		}
-		if error := h3_listen_begin(&s._h3, task, h3, server_h3_handler, s); error.kind != .None {
+		if error := h3_listener_begin(&s._h3, task, h3, server_h3_handler, s); error.kind != .None {
 			server_release(s)
 			return error
 		}
@@ -344,7 +344,7 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 	}
 	if s._h3_on {
 		if step := h3_listener_resume(&s._h3); step == .Done {
-			h3_listener_close(&s._h3)
+			h3_listener_destroy(&s._h3)
 			s._h3_on = false
 		} else {
 			result = server_combine(result, step)
@@ -411,7 +411,8 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 			s._listening = false
 		}
 		if s._h3_on {
-			h3_listener_close(&s._h3)
+			_ = h3_listener_cancel(&s._h3)
+			h3_listener_destroy(&s._h3)
 			s._h3_on = false
 		}
 	}
@@ -1118,7 +1119,7 @@ server_release :: proc(s: ^Server) {
 		s._listening = false
 	}
 	if s._h3_on {
-		h3_listener_close(&s._h3)
+		h3_listener_destroy(&s._h3)
 		s._h3_on = false
 	}
 	if s._signal != {} {

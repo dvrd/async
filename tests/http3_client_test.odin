@@ -17,7 +17,7 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_pool_init(p, {max_lanes = 2}).kind, Error_Kind.None)
 	testing.expect(t, p._pool.config.nonblocking, "the capsule pool is non-blocking")
 	testing.expect_value(t, h3_pool_init(p, {}).kind, Error_Kind.Already_Initialized)
-	h3_pool_close(p)
+	h3_pool_destroy(p)
 	testing.expect(t, p._self == nil, "closed")
 }
 
@@ -28,7 +28,7 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	p := new(H3_Pool)
 	defer free(p)
 	assert(h3_pool_init(p, {decode = {.Gzip}}).kind == .None)
-	defer h3_pool_close(p)
+	defer h3_pool_destroy(p)
 
 	x := new(H3_Exchange)
 	defer free(x)
@@ -226,13 +226,13 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 			}
 			p.begun = h3_exchange_begin(p.pool, x, &p.task, &request, -1, dial)
 			p.exchange = h3_exchange_failure(x)
-			h3_exchange_end(x)
+			h3_exchange_destroy(x)
 
 			tunnel := new(H3_Client_Tunnel)
 			defer free(tunnel)
 			headers := []http.Header{{"x-bad", "a\r\nb"}}
 			p.opened = h3_tunnel_open(p.pool, tunnel, &p.task, "example.invalid", "/chat", "websocket", headers, dial)
-			p.tunnel = h3_client_tunnel_failure(tunnel)
+			p.tunnel = h3_tunnel_failure(tunnel)
 			return .Done
 		},
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Begin_Probe)data).done)},
@@ -243,7 +243,7 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.exchange.http.kind, http.Error_Kind.Invalid_URL)
 	testing.expect_value(t, p.opened.kind, Error_Kind.Invalid_Config)
 	testing.expectf(t, p.tunnel.http.kind != .None, "the tunnel's failure: %v", p.tunnel.http)
-	h3_pool_close(pool)
+	h3_pool_destroy(pool)
 	testing.expect(t, wait_idle(&r).kind == .None)
 	shutdown(&r)
 	testing.expect(t, join(&r).kind == .None)
@@ -252,23 +252,24 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 
 @(private = "file")
 H3_Close_Probe :: struct {
-	r:         ^Runtime,
-	task:      Task,
-	pool:      ^H3_Pool,
-	begun:     Error,
-	opened:    Error,
-	kept:      bool,
-	kept_one:  bool,
-	refused:   Error,
-	after_one: Error,
-	done:      sync.Sema,
+	r:            ^Runtime,
+	task:         Task,
+	pool:         ^H3_Pool,
+	begun:        Error,
+	opened:       Error,
+	kept:         bool,
+	kept_one:     bool,
+	refused:      Error,
+	after_one:    Error,
+	tunnel_freed: bool,
+	done:         sync.Sema,
 }
 
-// h3_pool_close refuses while an exchange or a tunnel is still on the pool,
+// h3_pool_destroy refuses while an exchange or a tunnel is still on the pool,
 // and leaves the pool (its mutex and lanes) as it was; once both ended it
 // closes.
 @(test)
-h3_pool_close_refuses_live_users :: proc(t: ^testing.T) {
+h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 4}).kind == .None)
 	testing.expect(t, start(&r).kind == .None)
@@ -299,12 +300,16 @@ h3_pool_close_refuses_live_users :: proc(t: ^testing.T) {
 			defer free(tunnel)
 			p.opened = h3_tunnel_open(p.pool, tunnel, &p.task, "example.invalid", "/chat", "websocket", nil, dial)
 
-			p.refused = h3_pool_close(p.pool)
+			p.refused = h3_pool_destroy(p.pool)
 			p.kept = p.pool._self == p.pool
-			h3_exchange_end(x)
-			p.after_one = h3_pool_close(p.pool)
+			h3_exchange_destroy(x)
+			p.after_one = h3_pool_destroy(p.pool)
 			p.kept_one = p.pool._self == p.pool
-			h3_client_tunnel_reset(tunnel, 0)
+			// The task frees the tunnel it no longer wants; a second destroy
+			// does nothing.
+			h3_tunnel_destroy(tunnel)
+			p.tunnel_freed = tunnel._self == nil
+			h3_tunnel_destroy(tunnel)
 			return .Done
 		},
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Close_Probe)data).done)},
@@ -317,7 +322,8 @@ h3_pool_close_refuses_live_users :: proc(t: ^testing.T) {
 	testing.expect(t, p.kept_one, "and while the tunnel is")
 	testing.expect_value(t, p.refused.kind, Error_Kind.Task_Busy)
 	testing.expect_value(t, p.after_one.kind, Error_Kind.Task_Busy)
-	testing.expect_value(t, h3_pool_close(pool).kind, Error_Kind.None)
+	testing.expect(t, p.tunnel_freed, "h3_tunnel_destroy freed the open tunnel")
+	testing.expect_value(t, h3_pool_destroy(pool).kind, Error_Kind.None)
 	testing.expect(t, pool._self == nil, "closed once both ended")
 	testing.expect(t, wait_idle(&r).kind == .None)
 	shutdown(&r)

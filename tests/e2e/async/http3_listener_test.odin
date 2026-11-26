@@ -56,7 +56,7 @@ H3E_App :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
 	listener:    async.H3_Listener,
-	config:      async.H3_Listen_Config,
+	config:      async.H3_Listener_Config,
 	store:       ^async.Credential_Store,
 	begun:       bool,
 	begin_error: async.Error,
@@ -147,7 +147,7 @@ h3e_byte :: proc(i: int) -> u8 {
 }
 
 // Starts a runtime and the listener task; returns once the listener is bound.
-h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Listen_Config) -> bool {
+h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Listener_Config) -> bool {
 	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
 	assert(async.start(r).kind == .None)
 	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
@@ -170,7 +170,7 @@ h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async
 		return false
 	}
 
-	return testing.expectf(t, app.begin_error.kind == .None && app.port > 0, "h3_listen_begin: %v port %d", app.begin_error, app.port)
+	return testing.expectf(t, app.begin_error.kind == .None && app.port > 0, "h3_listener_begin: %v port %d", app.begin_error, app.port)
 }
 
 h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
@@ -178,7 +178,7 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 	intrinsics.atomic_add(&app.resumes, 1)
 	if !app.begun {
 		app.begun = true
-		app.begin_error = async.h3_listen_begin(&app.listener, &app.task, app.config, h3e_handler, app)
+		app.begin_error = async.h3_listener_begin(&app.listener, &app.task, app.config, h3e_handler, app)
 		if app.begin_error.kind == .None {
 			app.port = async.h3_listener_port(&app.listener)
 		}
@@ -188,7 +188,7 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if intrinsics.atomic_load(&app.stop) {
-		async.h3_listener_close(&app.listener)
+		async.h3_listener_destroy(&app.listener)
 		return .Done
 	}
 

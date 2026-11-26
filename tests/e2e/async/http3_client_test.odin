@@ -81,8 +81,8 @@ h3c_end_job :: proc(c: ^H3C_Client, j: ^H3C_Job, error: async.Error) {
 	j.error = error
 	j.on_wire, _ = async.h3_exchange_sent(&c.x)
 	j.failure = async.h3_exchange_failure(&c.x)
-	j.trailers = len(async.h3_response_trailers(&c.x))
-	async.h3_exchange_end(&c.x)
+	j.trailers = len(async.h3_exchange_trailers(&c.x))
+	async.h3_exchange_destroy(&c.x)
 	c.begun = false
 	c.job += 1
 }
@@ -120,7 +120,7 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.have_head = false
 		}
 		for c.sent < len(j.body) {
-			n, error := async.h3_request_write(&c.x, j.body[c.sent:])
+			n, error := async.h3_exchange_write(&c.x, j.body[c.sent:])
 			if error.kind == .Pending {
 				break
 			}
@@ -134,10 +134,10 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		}
 		if c.sent == len(j.body) {
-			_ = async.h3_request_finish(&c.x)
+			_ = async.h3_exchange_finish(&c.x)
 		}
 		if !c.have_head {
-			head, error := async.h3_response_head(&c.x)
+			head, error := async.h3_exchange_head(&c.x)
 			if error.kind == .None {
 				c.have_head = true
 				j.status = head.status
@@ -151,7 +151,7 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 			buffer: [8192]u8
 			ended := false
 			for {
-				n, error := async.h3_response_read(&c.x, buffer[:])
+				n, error := async.h3_exchange_read(&c.x, buffer[:])
 				if n > 0 {
 					append(&j.received, ..buffer[:n])
 					continue
@@ -212,7 +212,7 @@ h3c_free_jobs :: proc(jobs: []H3C_Job) {
 	}
 }
 
-// A 1 MiB request body pushed through h3_request_write comes back whole;
+// A 1 MiB request body pushed through h3_exchange_write comes back whole;
 // the next exchanges reuse the lane and resolve nothing; after the lane died,
 // the next exchange resolves again and succeeds on a new lane.
 @(test)
@@ -256,7 +256,7 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 2)
 	}
 
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	free(pool)
 	async.root_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -306,7 +306,7 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 		free(clients[i])
 	}
 
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	free(pool)
 	async.root_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -338,7 +338,7 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 		testing.expectf(t, string(j.received[:]) == H3E_GZIP_TEXT, "decoded %q", string(j.received[:]))
 	}
 
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	free(pool)
 	async.root_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -519,7 +519,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.off_task, 0)
 	}
 
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	free(pool)
 	async.root_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -565,7 +565,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 		testing.expect(t, c.finished, "the client finished")
 	}
 
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	free(pool)
 	async.root_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -598,7 +598,7 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	finished := sync.sema_wait_with_timeout(&c.done, 30 * time.Second)
 	testing.expect(t, finished, "the tunnel task finished")
 
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	free(pool)
 	async.root_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -670,8 +670,8 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.open_seen, 1)
 	testing.expect(t, app.allocator, "the request carries the listener's allocator")
 
-	async.h3_pool_close(first_pool)
-	async.h3_pool_close(second_pool)
+	async.h3_pool_destroy(first_pool)
+	async.h3_pool_destroy(second_pool)
 	free(first_pool)
 	free(second_pool)
 	async.root_pool_destroy(&roots)

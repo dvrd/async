@@ -469,7 +469,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, intrinsics.atomic_load(&site.closed[p]) == 2, "%v: both requests closed after their answer", p)
 		testing.expectf(t, intrinsics.atomic_load(&site.ws_closed[p]) == 1, "%v: the server's websocket session closed cleanly", p)
 	}
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	async.root_pool_destroy(roots)
 	testing.expect_value(t, async.wait_idle(&r).kind, async.Error_Kind.None)
 	async.shutdown(&r)

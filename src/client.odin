@@ -561,7 +561,7 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 	case .H2:
 		n, error = h2_exchange_write(&x._h2, data)
 	case .H3:
-		n, error = h3_request_write(&x._h3, data)
+		n, error = h3_exchange_write(&x._h3, data)
 	}
 	x._written += i64(max(n, 0))
 
@@ -589,7 +589,7 @@ client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = ni
 	case .H2:
 		error = h2_exchange_finish(&x._h2, trailers)
 	case .H3:
-		error = h3_request_finish(&x._h3, trailers)
+		error = h3_exchange_finish(&x._h3, trailers)
 	}
 	if error.kind == .None {
 		x._finished = true
@@ -626,7 +626,7 @@ client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 		}
 		return {.H2, head.status, head.headers, head.content_length, head.coding}, {}
 	case .H3:
-		head, error := h3_response_head(&x._h3)
+		head, error := h3_exchange_head(&x._h3)
 		if error.kind != .None {
 			return {}, error
 		}
@@ -656,7 +656,7 @@ client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 	case .H2:
 		return h2_exchange_read(&x._h2, buffer)
 	case .H3:
-		return h3_response_read(&x._h3, buffer)
+		return h3_exchange_read(&x._h3, buffer)
 	}
 
 	return 0, {kind = .Invalid_Config}
@@ -672,7 +672,7 @@ client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 	case .H2:
 		return h2_exchange_trailers(&x._h2)
 	case .H3:
-		return h3_response_trailers(&x._h3)
+		return h3_exchange_trailers(&x._h3)
 	}
 
 	return nil
@@ -729,7 +729,7 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 	case .H2:
 		h2_exchange_destroy(&x._h2)
 	case .H3:
-		h3_exchange_end(&x._h3)
+		h3_exchange_destroy(&x._h3)
 	}
 	// What a detached exchange kept for its caller (client_destroy).
 	if h1_exchange_valid(&x._h1) {
@@ -1009,7 +1009,7 @@ client_h3_fallback :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 		return false
 	}
 	x._failure.h3 = h3_exchange_failure(h3)
-	h3_exchange_end(h3)
+	h3_exchange_destroy(h3)
 	x._fell_back = true
 	x._replay = x._finished
 	x._state = .Queued

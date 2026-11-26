@@ -872,7 +872,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
-	async.h3_pool_close(pool)
+	async.h3_pool_destroy(pool)
 	async.root_pool_destroy(roots)
 	us_end(t, app)
 }

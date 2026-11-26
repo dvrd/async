@@ -1149,12 +1149,12 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	s := cast(^WSE_H3_Server)data
 	if !s.begun {
 		s.begun = true
-		config := async.H3_Listen_Config {
+		config := async.H3_Listener_Config {
 			endpoint                = {net.IP4_Loopback, 0},
 			credentials             = s.store,
 			enable_connect_protocol = true,
 		}
-		s.begin_error = async.h3_listen_begin(&s.listener, &s.task, config, wse_h3_handler, s)
+		s.begin_error = async.h3_listener_begin(&s.listener, &s.task, config, wse_h3_handler, s)
 		if s.begin_error.kind == .None {
 			s.port = async.h3_listener_port(&s.listener)
 		}
@@ -1164,7 +1164,7 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if sync.atomic_load(&s.stop) {
-		async.h3_listener_close(&s.listener)
+		async.h3_listener_destroy(&s.listener)
 		return .Done
 	}
 
@@ -1290,7 +1290,7 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		}
 		released, accepts := sync.atomic_load(&server.released), sync.atomic_load(&server.accepts)
 		testing.expectf(t, released >= accepts, "the listener released the request: %d of %d", released, accepts)
-		async.h3_pool_close(pool)
+		async.h3_pool_destroy(pool)
 		free(pool, runtime.heap_allocator())
 		async.root_pool_destroy(&roots)
 	}

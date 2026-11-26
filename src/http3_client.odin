@@ -15,8 +15,8 @@ package async
 // Lifetime, for one exchange (a tunnel is the same with h3_tunnel_open):
 //
 // - The task calls h3_exchange_begin, then on every resume makes its h3_
-//   calls (h3_request_write, h3_response_head, h3_response_read, ...) first
-//   and returns h3_exchange_resume. h3_exchange_end, on the task, frees it.
+//   calls (h3_exchange_write, h3_exchange_head, h3_exchange_read, ...) first
+//   and returns h3_exchange_resume. h3_exchange_destroy, on the task, frees it.
 // - Never copy or move an H3_Exchange or H3_Client_Tunnel after it began.
 // - An exchange or tunnel holds its lane while it runs: no other exchange or
 //   tunnel uses that QUIC connection meanwhile, and a pool of max_lanes lanes
@@ -45,7 +45,7 @@ H3_Pool_Config :: struct {
 	// The largest response body accepted, in octets as sent; zero: no limit.
 	max_response_bytes: int,
 	// Codings to decode: accept-encoding is advertised when a request has
-	// none, and h3_response_read decodes a body sent with one of them.
+	// none, and h3_exchange_read decodes a body sent with one of them.
 	decode:             bit_set[Coding],
 }
 
@@ -65,13 +65,13 @@ H3_Pool :: struct {
 }
 
 // A response head. headers (lowercase, without pseudo-headers) live until
-// h3_exchange_end.
+// h3_exchange_destroy.
 H3_Response :: struct {
 	status:         int,
 	headers:        []http.Header,
 	// From content-length, or -1 without one or when the body is decoded.
 	content_length: i64,
-	// The coding h3_response_read decodes (H3_Pool_Config.decode), or
+	// The coding h3_exchange_read decodes (H3_Pool_Config.decode), or
 	// .Identity when the body arrives as sent.
 	coding:         Coding,
 }
@@ -90,7 +90,7 @@ H3_Failure :: struct {
 }
 
 // One request and its response on an H3_Pool. Caller memory: zero it before
-// h3_exchange_begin and never move it until h3_exchange_end.
+// h3_exchange_begin and never move it until h3_exchange_destroy.
 H3_Exchange :: struct {
 	_self:            ^H3_Exchange,
 	_pool:            ^H3_Pool,
@@ -201,9 +201,9 @@ h3_pool_init :: proc(p: ^H3_Pool, config: H3_Pool_Config, allocator := context.a
 
 // Closes every lane (each says so to its server) and frees the system roots.
 // p is zero after it. Every exchange and tunnel on the pool must have ended
-// first (h3_exchange_end, or a tunnel closed): while one has not, nothing is
+// first (h3_exchange_destroy, or a tunnel closed): while one has not, nothing is
 // closed and the result is .Task_Busy.
-h3_pool_close :: proc(p: ^H3_Pool) -> Error {
+h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 	if p == nil || p._self != p {
 		return {kind = .Invalid_Config}
 	}
@@ -223,7 +223,7 @@ h3_pool_close :: proc(p: ^H3_Pool) -> Error {
 
 // Begins request on p from task, which then owns x. content_length is the
 // body's length, or -1 when unknown (no content-length is sent then); the
-// body is pushed with h3_request_write and ended with h3_request_finish (also
+// body is pushed with h3_exchange_write and ended with h3_exchange_finish (also
 // for a request without one). request.url must be https; request.body and
 // request.trailers are ignored. dial says where to connect: host and port,
 // the deadline (required: it bounds DNS, the handshake and the exchange), DNS
@@ -410,13 +410,13 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		x._on_wire = x._on_wire || c.request_on_wire
 		if !x._head {
 			if status, ready := http3.client_response_status(c); ready {
-				h3_exchange_head(x, c, status)
+				h3_exchange_on_head(x, c, status)
 			}
 		}
 	}
 	if done {
 		if e == .None && c != nil {
-			h3_exchange_trailers(x, c)
+			h3_exchange_on_trailers(x, c)
 			x._in_end = true
 		}
 		http3.pool_exchange_end(&x._px)
@@ -460,8 +460,8 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 // Queues a prefix of data as request body and returns its length: as much as
 // the facade's buffer takes now. .Pending: the buffer is full (the exchange's
 // resume sends it). .Invalid_Config past the declared content length;
-// .Closed after h3_request_finish; the exchange's error once it failed.
-h3_request_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
+// .Closed after h3_exchange_finish; the exchange's error once it failed.
+h3_exchange_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
 	if error := h3_exchange_check(x); error.kind != .None {
 		return 0, error
 	}
@@ -487,7 +487,7 @@ h3_request_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
 // Ends the request body, with trailers (names lowercased, checked as HTTP
 // fields; nil for none). .Invalid_Config when the body is shorter than the
 // declared content length or a trailer is invalid.
-h3_request_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Error {
+h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Error {
 	if error := h3_exchange_check(x); error.kind != .None {
 		return error
 	}
@@ -536,7 +536,7 @@ h3_request_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Err
 
 // The response head once it arrived. .Pending before it; the exchange's
 // error when it failed first.
-h3_response_head :: proc(x: ^H3_Exchange) -> (H3_Response, Error) {
+h3_exchange_head :: proc(x: ^H3_Exchange) -> (H3_Response, Error) {
 	if error := h3_exchange_check(x); error.kind != .None {
 		return {}, error
 	}
@@ -557,7 +557,7 @@ h3_response_head :: proc(x: ^H3_Exchange) -> (H3_Response, Error) {
 // when the response's coding is one the pool decodes. .Pending: nothing yet
 // (the exchange's resume brings more). .Peer_Closed: the body ended. The
 // exchange's error once it failed.
-h3_response_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
+h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 	if error := h3_exchange_check(x); error.kind != .None {
 		return 0, error
 	}
@@ -589,8 +589,8 @@ h3_response_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 }
 
 // The response trailers once the response completed; nil before or without
-// any. They live until h3_exchange_end.
-h3_response_trailers :: proc(x: ^H3_Exchange) -> []http.Header {
+// any. They live until h3_exchange_destroy.
+h3_exchange_trailers :: proc(x: ^H3_Exchange) -> []http.Header {
 	if h3_exchange_check(x).kind != .None {
 		return nil
 	}
@@ -638,7 +638,7 @@ h3_exchange_cancel :: proc(x: ^H3_Exchange) {
 
 // Frees the exchange on its task (cancelling it first when it still runs).
 // x is zero after it.
-h3_exchange_end :: proc(x: ^H3_Exchange) {
+h3_exchange_destroy :: proc(x: ^H3_Exchange) {
 	if x == nil || x._self != x {
 		return
 	}
@@ -692,7 +692,7 @@ h3_tunnel_open :: proc(
 	}
 	if built := h3_target_fields(&t._target, request, -1, protocol, ""); built.kind != .None {
 		h3_tunnel_free(t)
-		// t holds nothing, but h3_client_tunnel_failure still says why.
+		// t holds nothing, but h3_tunnel_failure still says why.
 		t._failure.http = built
 		return {kind = .Invalid_Config}
 	}
@@ -916,7 +916,7 @@ h3_tunnel_response :: proc(t: ^H3_Client_Tunnel) -> (status: int, headers: []htt
 }
 
 // Why the tunnel failed; zero while it has not.
-h3_client_tunnel_failure :: proc(t: ^H3_Client_Tunnel) -> H3_Failure {
+h3_tunnel_failure :: proc(t: ^H3_Client_Tunnel) -> H3_Failure {
 	if t == nil {
 		return {}
 	}
@@ -1025,6 +1025,13 @@ h3_client_tunnel_reset :: proc(t: ^H3_Client_Tunnel, code: u64) {
 	h3_tunnel_close(t, {kind = .Closed}, .Cancelled)
 }
 
+// Frees the tunnel now on its task, from on_done for example: one that has not
+// closed is reset with H3_REQUEST_CANCELLED first, as h3_client_tunnel_reset
+// does. A tunnel frees itself once closed, so this does nothing then.
+h3_tunnel_destroy :: proc(t: ^H3_Client_Tunnel) {
+	h3_client_tunnel_reset(t, u64(http3.Error_Code.H3_Request_Cancelled))
+}
+
 // The input buffered and not yet read, and whether the peer finished after it.
 h3_client_tunnel_readable :: proc(t: ^H3_Client_Tunnel) -> (bytes: int, remote_fin: bool) {
 	stream, error := h3_client_tunnel_stream(t)
@@ -1083,7 +1090,7 @@ h3_client_tunnel_wake_at :: proc(t: ^H3_Client_Tunnel, deadline: Deadline) {
 // Internals.
 
 // Request body bytes the facade buffers ahead of the lane, and response body
-// bytes it buffers ahead of h3_response_read.
+// bytes it buffers ahead of h3_exchange_read.
 @(private)
 H3_UPLOAD_BUFFER :: 16 * 1024
 @(private)
@@ -1361,7 +1368,7 @@ h3_exchange_free :: proc(x: ^H3_Exchange) {
 
 // Copies the response head out of the lane, and sets up decoding.
 @(private)
-h3_exchange_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
+h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 	headers, storage, ok := h3_lane_fields(c, http3.client_response_field, x._allocator)
 	if !ok {
 		h3_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, .None)
@@ -1413,7 +1420,7 @@ h3_exchange_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 }
 
 @(private)
-h3_exchange_trailers :: proc(x: ^H3_Exchange, c: ^http3.Client) {
+h3_exchange_on_trailers :: proc(x: ^H3_Exchange, c: ^http3.Client) {
 	if _, have := http3.client_trailer_field(c, 0); !have {
 		return
 	}

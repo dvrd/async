@@ -286,7 +286,7 @@ uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocol
 
 uc_site_stop :: proc(t: ^testing.T, site: ^UC_Site) {
 	us_stop(t, &site.app)
-	async.h3_pool_close(&site.pool)
+	async.h3_pool_destroy(&site.pool)
 	us_end(t, &site.app)
 	async.root_pool_destroy(&site.roots)
 }
@@ -710,7 +710,7 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 		testing.expectf(t, run.live[i], "%v: the head's fields are live after client_destroy", config.protocols)
 		testing.expectf(t, run.same[i], "%v: and read as they did (%s)", config.protocols, string(run.field[i][:run.field_len[i]]))
 	}
-	testing.expect_value(t, async.h3_pool_close(pool).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.h3_pool_destroy(pool).kind, async.Error_Kind.None)
 	sync.mutex_lock(&track.mutex)
 	left := len(track.allocation_map)
 	sync.mutex_unlock(&track.mutex)
