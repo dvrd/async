@@ -209,3 +209,42 @@ h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_earlier(a, {}), a)
 	testing.expect_value(t, h2_earlier({}, {}), Deadline{})
 }
+
+// --- the driver's role options, for the client (plan 022) ---
+
+// A zero idle timeout means the connection never counts as idle.
+@(test)
+h2_driver_without_idle_timeout_has_no_idle_deadline :: proc(t: ^testing.T) {
+	d: H2_Driver
+	testing.expect_value(t, h2_driver_idle(&d), Deadline{})
+}
+
+// After the peer's end, input already read is fed while that moves; the
+// connection is finished once it is fed, stalls or the engine failed.
+@(test)
+h2_driver_feeds_read_input_before_finishing :: proc(t: ^testing.T) {
+	d: H2_Driver
+	input: [4]u8
+	d.engine_ready, d.peer_gone = true, true
+	d.ingress, d.ingress_len, d.fed = input[:], 4, true
+	testing.expect(t, !h2_driver_finished(&d), "unfed input that still moves")
+	d.fed = false
+	testing.expect(t, h2_driver_finished(&d), "unfed input that stalled")
+	d.fed, d.ingress_len = true, 0
+	testing.expect(t, h2_driver_finished(&d), "all input fed")
+	d.ingress_len, d.failed = 4, true
+	testing.expect(t, h2_driver_finished(&d), "a failed engine")
+}
+
+// A refused tunnel head closes the tunnel and hands its stream's events back
+// to the role.
+@(test)
+h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
+	state: H2_Tunnel_State
+	state.head_pending = true
+	h2_tunnel_head_received(&state, 200)
+	testing.expect(t, !state.head_pending && !state.closed && !state.refused, "a 2xx opens it")
+	state = {head_pending = true}
+	h2_tunnel_head_received(&state, 404)
+	testing.expect(t, state.closed && state.refused, "a 404 closes and refuses it")
+}

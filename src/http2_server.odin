@@ -256,6 +256,7 @@ h2_server_begin :: proc(
 		enable_connect_protocol = settings.enable_connect_protocol,
 	}
 	driver := H2_Driver_Config {
+		role             = .Server,
 		limits           = limits,
 		options          = options,
 		scope            = settings.scope,
@@ -784,10 +785,13 @@ H2_Driver_Hooks :: struct {
 
 @(private)
 H2_Driver_Config :: struct {
+	role:                                     http2.Role,
 	limits:                                   H2_Limits,
 	options:                                  http2.Engine_Options,
 	scope:                                    budget.Scope,
 	ingress_bytes:                            int,
+	// A zero idle_timeout never closes the connection for being idle (the
+	// client's choice).
 	idle_timeout, settings_timeout:           time.Duration,
 	close_timeout:                            time.Duration,
 	tunnels:                                  int,
@@ -828,6 +832,9 @@ H2_Driver :: struct {
 	yield:                                      bool,
 	// The pump stopped at an event a stream could not take yet.
 	deferred:                                   bool,
+	// The last feed made progress: after the peer's end, input already read
+	// is still fed before the connection counts as finished.
+	fed:                                        bool,
 }
 
 @(private)
@@ -868,6 +875,9 @@ H2_Tunnel_State :: struct {
 	// Client only (plan 022): the response head has not arrived. Reads and
 	// writes are .Pending; a non-2xx head closes the tunnel.
 	head_pending:                               bool,
+	// Client only: a non-2xx head closed it. The stream's events go to the
+	// role, which reads the response body through its exchange.
+	refused:                                    bool,
 	remote_reset, fin_sent, reset_sent, closed: bool,
 	// Run the step (or tell the role) at the next tunnel pass.
 	dirty:                                      bool,
@@ -906,7 +916,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 	}
 	capacity := config.options.max_stream_capacity.? or_else max(2, 2 * config.limits.streams)
 	engine := http2.Config {
-		role                    = .Server,
+		role                    = config.role,
 		limits                  = config.limits,
 		initial_stream_capacity = min(8, capacity),
 		scope                   = config.scope,
@@ -925,7 +935,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 	}
 	now := deadline_after(d.runtime, 0)
 	d.refill_at = now
-	d.idle_deadline = deadline_after(d.runtime, d.idle_timeout)
+	d.idle_deadline = h2_driver_idle(d)
 	d.settings_deadline = deadline_after(d.runtime, d.settings_timeout)
 
 	return {}
@@ -1079,7 +1089,7 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	n, error := stream_read(d.stream, d.ingress[d.ingress_len:], {})
 	if n > 0 {
 		d.ingress_len += n
-		d.idle_deadline = deadline_after(d.runtime, d.idle_timeout)
+		d.idle_deadline = h2_driver_idle(d)
 	}
 	#partial switch error.kind {
 	case .None, .Pending:
@@ -1134,7 +1144,9 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 
-	return progress || fed.work_used > 0
+	d.fed = progress || fed.work_used > 0
+
+	return d.fed
 }
 
 // Polls the engine's events (Saba h2_pump_events 310-410). A tunnel's DATA,
@@ -1191,7 +1203,11 @@ h2_driver_event_tunnel :: proc(d: ^H2_Driver, payload: http2.Event_Payload) -> ^
 		return nil
 	}
 
-	return h2_tunnel_find(d, handle)
+	if state := h2_tunnel_find(d, handle); state != nil && !state.refused {
+		return state
+	}
+
+	return nil
 }
 
 // Flushes queued frames and runs the engine's lifecycle work (Saba
@@ -1269,7 +1285,7 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	// Still answering what the peer sent, or still sending what it owes: not
 	// idle. A peer that never reads is bounded by the write deadline.
 	if !streams && (d.ingress_len > 0 || h2_driver_output_pending(d)) {
-		d.idle_deadline = deadline_after(d.runtime, d.idle_timeout)
+		d.idle_deadline = h2_driver_idle(d)
 	}
 	if d.settings_deadline != {} {
 		stats, ok := http2.connection_stats(&d.engine)
@@ -1306,8 +1322,12 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 // h2_finished 722-756).
 @(private)
 h2_driver_finished :: proc(d: ^H2_Driver) -> bool {
-	if !d.engine_ready || d.peer_gone {
+	if !d.engine_ready {
 		return true
+	}
+	if d.peer_gone {
+		// What the peer sent before it went is fed first, while that moves.
+		return d.failed || d.ingress_len == 0 || !d.fed
 	}
 	if h2_driver_output_pending(d) {
 		return false
@@ -1442,6 +1462,16 @@ h2_driver_next_deadline :: proc(d: ^H2_Driver) -> Deadline {
 	}
 
 	return wake
+}
+
+// When the connection next counts as idle: idle_timeout from now, or none.
+@(private)
+h2_driver_idle :: proc(d: ^H2_Driver) -> Deadline {
+	if d.idle_timeout <= 0 {
+		return {}
+	}
+
+	return deadline_after(d.runtime, d.idle_timeout)
 }
 
 // The earlier of two deadlines; zero is none.
@@ -1665,7 +1695,7 @@ h2_tunnel_readiness :: proc(state: ^H2_Tunnel_State) -> H2_Tunnel_Readiness {
 h2_tunnel_head_received :: proc(state: ^H2_Tunnel_State, status: int) {
 	state.head_pending = false
 	if status < 200 || status > 299 {
-		state.closed = true
+		state.closed, state.refused = true, true
 	}
 	state.dirty = true
 }
@@ -2128,7 +2158,7 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 		h2_input_discard(d, &state.input)
 	}
 	h2_driver_remember(d, st.handle)
-	d.idle_deadline = deadline_after(d.runtime, d.idle_timeout)
+	d.idle_deadline = h2_driver_idle(d)
 }
 
 // Closes every open request with a reset: the connection ended.
