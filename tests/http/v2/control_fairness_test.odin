@@ -22,9 +22,9 @@ package http2
 //   task test -- --package v2 --internal-only -- -define:ODIN_TEST_NAMES=http2.zz_starve_reset_single_slot
 
 import rt "base:runtime"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(private = "file")
 Sv :: struct {
@@ -135,6 +135,7 @@ sv_start :: proc(s: ^Sv, control_frames: int) {
 	s.order.allocator = heap
 	limits := DEFAULT_LIMITS
 	limits.control_frames = control_frames
+	limits.receive_window_bytes = 65535
 	assert(connection_init(&s.c, {role = .Server, limits = limits}, {}, heap).kind == .None)
 	append(&s.inbox, CLIENT_PREFACE)
 	sv_frame(s, 4, 0, 0, nil)

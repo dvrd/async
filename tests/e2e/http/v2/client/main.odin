@@ -1,13 +1,13 @@
 package main
 import h2 "shared:async/http/v2"
-import hp "shared:async/http/v2/hpack"
+import hp "shared:async/http/hpack"
 import rt "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:os"
-import owned "shared:async/mem/owned"
-import scopes "shared:async/sync/budget"
+import "shared:async/owned"
+import "shared:async/budget"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -48,7 +48,7 @@ State :: struct {
 	c:                                                                   h2.Connection,
 	socket:                                                              net.TCP_Socket,
 	allocator:                                                           mem.Allocator,
-	scope:                                                               scopes.Scope,
+	scope:                                                               budget.Scope,
 	records:                                                             [32]Record,
 	count, expected, completed, headers_started:                         int,
 	input:                                                               [65536]u8,
@@ -495,7 +495,7 @@ write_output :: proc(s: ^State) -> bool {
 	return progress
 }
 run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> bool {
-	scope, error := scopes.create_root({bytes = 64_000_000, streams = 32}, allocator)
+	scope, error := budget.create_root({bytes = 64_000_000, streams = 32}, allocator)
 	assert(error == .None)
 	s := new(State, allocator)
 	s.socket = socket
@@ -715,9 +715,9 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	assert(h2.connection_destroy(&s.c).kind == .None)
 	for &r in s.records {owned.destroy(&r.chunk); h2.incoming_data_destroy(&r.pending)}
 	delete(s.large, allocator)
-	snapshot, se := scopes.snapshot(scope)
-	assert(se == .None && snapshot.used == scopes.Usage{})
-	scopes.release_scope(&scope)
+	snapshot, se := budget.snapshot(scope)
+	assert(se == .None && snapshot.used == budget.Usage{})
+	budget.release_scope(&scope)
 	free(s, allocator)
 
 	return successful

@@ -1,18 +1,22 @@
 # Generated build output
-.build/
 *.o
 *.obj
 *.exe
 *.bin
-# Data the compress module and its tests load
-!src/compress/brotli/dictionary.bin
-!tests/e2e/compress/incremental/testdata/**/*.bin
 *.a
 *.dylib
 *.so
 *.so.*
-*.dSYM/
+
+# Data the compress module and its tests load
+!src/compress/brotli/dictionary.bin
+!tests/e2e/compress/incremental/testdata/**/*.bin
+
 .DS_Store
+*.dSYM/
+.build/
+.claude/
+plans/
 
 # Local credentials and runtime state
 .env
@@ -24,4 +28,3 @@
 *.sqlite-journal
 *.db
 *.db-*
-__pycache__/

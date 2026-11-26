@@ -2,7 +2,7 @@ package http2
 
 import rt "base:runtime"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(private)
 test_local_ack :: proc(t: ^testing.T, c: ^Connection) {

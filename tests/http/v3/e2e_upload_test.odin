@@ -1,6 +1,7 @@
 package http3
 
 import "core:fmt"
+import "shared:async/quic/conn"
 import "core:strconv"
 import "core:sync"
 import "core:testing"
@@ -189,6 +190,86 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.listener.admitted, u64(1))
 }
 
+// One mebibyte each way on one connection, which both ends adopted with the
+// flow-control windows they advertise.
+@(test)
+e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	SIZE :: 1 << 20
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {max_request_body = SIZE}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	data := make([]u8, SIZE)
+	defer delete(data)
+	e2e_fill(data, 0)
+
+	// Upload: the server echoes the body, so every returned byte is checked
+	// against what was sent.
+	echo := e2e_sink()
+	echo_sink := Body_Sink {
+		data  = &echo,
+		write = e2e_sink_write,
+	}
+	e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, body_sink = &echo_sink, max_response_bytes = 2 * SIZE}, budget = 30 * time.Second, result = result)
+	testing.expectf(t, result.error == .None && result.status == 200, "upload: %v %q status %d", result.error, e2e_reason(result), result.status)
+	length, _ := e2e_header(result, "x-len")
+	sum, _ := e2e_header(result, "x-sum")
+	seen, _ := strconv.parse_int(length, 10)
+	seen_sum, _ := strconv.parse_u64_of_base(sum, 16)
+	testing.expectf(t, seen == SIZE, "upload: server saw %d bytes", seen)
+	testing.expectf(t, seen_sum == e2e_sum(data), "upload: server saw other bytes")
+	testing.expectf(t, echo.bytes == SIZE && echo.bad_at < 0, "upload: echoed %d bytes, first bad at %d", echo.bytes, echo.bad_at)
+
+	// Download.
+	sink := e2e_sink()
+	download_sink := Body_Sink {
+		data  = &sink,
+		write = e2e_sink_write,
+	}
+	e2e_exchange(f, pool, {method = "GET", target = fmt.tprintf("/fix/%d", SIZE), body_sink = &download_sink, max_response_bytes = 2 * SIZE}, budget = 30 * time.Second, result = result)
+	testing.expectf(t, result.error == .None && result.status == 200, "download: %v %q status %d", result.error, e2e_reason(result), result.status)
+	testing.expectf(t, sink.bytes == SIZE && sink.bad_at < 0, "download: %d bytes, first bad at %d", sink.bytes, sink.bad_at)
+	testing.expect_value(t, result.handshakes, 1)
+
+	// Both ends adopted the connection with the windows they advertise.
+	client_windows := 0
+
+	for &slot in pool.slots {
+		if slot.client != nil && slot.client.adopted {
+			send, recv := conn.stream_windows(&slot.client.transport)
+			testing.expect_value(t, send, SEND_STREAM_WINDOW)
+			testing.expect_value(t, recv, RECEIVE_STREAM_WINDOW)
+			client_windows += 1
+		}
+	}
+
+	testing.expect_value(t, client_windows, 1)
+	server_windows := 0
+	sync.lock(&f.lock)
+
+	for peer in f.listener.peers {
+		if peer != nil && !peer.dead {
+			send, recv := conn.stream_windows(&peer.transport)
+			testing.expect_value(t, send, SEND_STREAM_WINDOW)
+			testing.expect_value(t, recv, RECEIVE_STREAM_WINDOW)
+			server_windows += 1
+		}
+	}
+
+	sync.unlock(&f.lock)
+	testing.expect_value(t, server_windows, 1)
+}
+
 e2e_follow :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, data: []u8, after: string) {
 
 	e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:333]}, budget = 2 * time.Second, result = result)
@@ -329,6 +410,37 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.drops, 6)
 	testing.expect_value(t, f.listener.admitted, u64(1))
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
+}
+
+// A response stream the server resets (a failing handler or producer): the
+// client keeps the reset's code in client_result's reset_code, which the
+// transport forgets once the stream is reaped; an exchange that ends normally
+// carries none.
+@(test)
+e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+
+	for target in ([?]string{"/fail", "/pfail/0", "/pfail/3000"}) {
+		e2e_exchange(f, pool, {method = "GET", target = target, max_response_bytes = 1 << 20}, result = result)
+		testing.expectf(t, result.error == .Protocol, "%s: %v %q", target, result.error, e2e_reason(result))
+		code, reset := result.reset_code.?
+		testing.expectf(t, reset && code == u64(Error_Code.H3_Internal_Error), "%s: reset code %v (%q)", target, result.reset_code, e2e_reason(result))
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
+		testing.expectf(t, result.error == .None && result.reset_code == nil, "%s: the next exchange: %v reset code %v", target, result.error, result.reset_code)
+	}
 }
 
 // Scenario 2c: a request the server answers before reading its upload (431

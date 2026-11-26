@@ -1,7 +1,7 @@
 package http2
 
-import owned "shared:async/mem/owned"
-import hpack "hpack"
+import "shared:async/owned"
+import "shared:async/http/hpack"
 import "core:bytes"
 import "core:mem"
 
@@ -1295,6 +1295,8 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 
 // Owner-serialized, read-only backpressure query. A producer can retain one
 // bounded payload per stream without filling the connection's shared send pool.
+// An END_STREAM queued without payload (a zero-byte final DATA) is pending
+// too until a flush has framed it.
 connection_stream_output_pending :: proc(c: ^Connection, handle: Stream_Handle) -> (bool, bool) {
 	if !connection_valid(c) || c._busy {
 		return false, false
@@ -1308,6 +1310,11 @@ connection_stream_output_pending :: proc(c: ^Connection, handle: Stream_Handle) 
 	}
 
 	if runtime._send_queue._count > 0 {
+		return true, true
+	}
+
+	// The END_STREAM marker of a zero-byte final DATA: no queue entry holds it.
+	if runtime._send.final_queued && runtime._handle == handle {
 		return true, true
 	}
 

@@ -3,10 +3,10 @@ package main
 import rt "base:runtime"
 import "core:fmt"
 import "core:mem"
-import owned "shared:async/mem/owned"
-import scopes "shared:async/sync/budget"
+import "shared:async/owned"
+import "shared:async/budget"
 import h2 "shared:async/http/v2"
-import hpack "shared:async/http/v2/hpack"
+import "shared:async/http/hpack"
 
 Fault :: struct {
 	backing:                   mem.Allocator,
@@ -73,7 +73,7 @@ fault_allocator :: proc(
 	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-config_for :: proc(role: h2.Role, scope: scopes.Scope) -> h2.Config {
+config_for :: proc(role: h2.Role, scope: budget.Scope) -> h2.Config {
 	limits := h2.DEFAULT_LIMITS
 	limits.streams = 2
 	limits.reserved_streams = 0
@@ -92,7 +92,7 @@ config_for :: proc(role: h2.Role, scope: scopes.Scope) -> h2.Config {
 }
 
 constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) -> (int, int) {
-	root, error := scopes.create_root({bytes = 16_000_000, streams = 4}, a)
+	root, error := budget.create_root({bytes = 16_000_000, streams = 4}, a)
 	assert(error == .None)
 	total, budget_rejections := 0, 0
 
@@ -123,15 +123,15 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 				assert(fault.returned == (0 if mode < 2 else 1))
 				_, valid := h2.connection_stats(&c)
 				assert(!valid)
-				snapshot, se := scopes.snapshot(root)
-				assert(se == .None && snapshot.used == (scopes.Usage{}))
+				snapshot, se := budget.snapshot(root)
+				assert(se == .None && snapshot.used == (budget.Usage{}))
 				// No fixture destructor hides an unpublished allocation or charge.
 				assert(tracking.current_memory_allocated == baseline && len(tracking.bad_free_array) == 0)
 				total += 1
 			}
 		}
 
-		zero, ze := scopes.create_child(root, {})
+		zero, ze := budget.create_child(root, {})
 		assert(ze == .None)
 		zero_baseline := tracking.current_memory_allocated
 		limited := h2.connection_init(&c, config_for(role, zero), {header_sections = 1}, a)
@@ -139,36 +139,36 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 			limited.kind == .Budget_Rejected && limited.budget == .Limit_Exceeded ||
 			limited.kind == .Allocation_Failed && limited.allocation == .Out_Of_Memory,
 		)
-		zero_view, zv := scopes.snapshot(zero)
+		zero_view, zv := budget.snapshot(zero)
 		assert(
 			zv == .None &&
-			zero_view.used == (scopes.Usage{}) &&
+			zero_view.used == (budget.Usage{}) &&
 			zero_view.rejected > 0 &&
 			tracking.current_memory_allocated == zero_baseline,
 		)
 		budget_rejections += 1
-		scopes.release_scope(&zero)
+		budget.release_scope(&zero)
 		// Separate positive control: the same budget constructs successfully before
 		// closure. A zero quota cannot account for this subsequent admission denial.
-		closed_scope, cse := scopes.create_child(root, {bytes = 8_000_000, streams = 2})
+		closed_scope, cse := budget.create_child(root, {bytes = 8_000_000, streams = 2})
 		assert(cse == .None)
 		closed_baseline := tracking.current_memory_allocated
 		assert(h2.connection_init(&c, config_for(role, closed_scope), {header_sections = 1}, a).kind == .None)
 		assert(h2.connection_destroy(&c).kind == .None && tracking.current_memory_allocated == closed_baseline)
-		assert(scopes.close(closed_scope) == .None)
+		assert(budget.close(closed_scope) == .None)
 		closed := h2.connection_init(&c, config_for(role, closed_scope), {header_sections = 1}, a)
 		assert(
 			(closed.kind == .Budget_Rejected && closed.budget == .Closed ||
 				closed.kind == .Allocation_Failed && closed.allocation == .Out_Of_Memory) &&
 			tracking.current_memory_allocated == closed_baseline,
 		)
-		closed_view, cve := scopes.snapshot(closed_scope)
-		assert(cve == .None && closed_view.closed && closed_view.rejected > 0 && closed_view.used == (scopes.Usage{}))
+		closed_view, cve := budget.snapshot(closed_scope)
+		assert(cve == .None && closed_view.closed && closed_view.rejected > 0 && closed_view.used == (budget.Usage{}))
 		budget_rejections += 1
-		scopes.release_scope(&closed_scope)
+		budget.release_scope(&closed_scope)
 	}
 
-	scopes.release_scope(&root)
+	budget.release_scope(&root)
 
 	return total, budget_rejections
 }
@@ -324,11 +324,11 @@ fields_for :: proc(method, length: string) -> [5]hpack.Field {
 }
 
 mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
-	root, error := scopes.create_root({bytes = 16_000_000, streams = 4}, a)
+	root, error := budget.create_root({bytes = 16_000_000, streams = 4}, a)
 	assert(error == .None)
-	client_scope, ce := scopes.create_child(root, {bytes = 8_000_000, streams = 2})
+	client_scope, ce := budget.create_child(root, {bytes = 8_000_000, streams = 2})
 	assert(ce == .None)
-	server_scope, se := scopes.create_child(root, {bytes = 8_000_000, streams = 2})
+	server_scope, se := budget.create_child(root, {bytes = 8_000_000, streams = 2})
 	assert(se == .None)
 	p: Pair
 	p.client.role = .Client
@@ -383,7 +383,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	copy(original_bytes[:], oversized.storage)
 	before_send, bs := h2.connection_send_stats(&p.client.connection)
 	assert(bs)
-	before_scope, bse := scopes.snapshot(client_scope)
+	before_scope, bse := budget.snapshot(client_scope)
 	assert(bse == .None)
 	rejected := h2.connection_send_data(&p.client.connection, slow, &oversized, true, {release_frees_storage = true})
 	assert(rejected.kind == .Limit_Exceeded && owned.valid(&oversized) && release_record.calls == 0)
@@ -403,7 +403,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 
 	after_send, as := h2.connection_send_stats(&p.client.connection)
 	assert(as && after_send == before_send)
-	after_scope, ase := scopes.snapshot(client_scope)
+	after_scope, ase := budget.snapshot(client_scope)
 	assert(ase == .None && after_scope.used == before_scope.used)
 	owned.destroy(&oversized)
 	assert(release_record.calls == 1)
@@ -523,15 +523,15 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	held, valid := h2.incoming_data_bytes(&p.server.data)
 	assert(valid && len(held) == 8)
 	for byte, i in held {assert(byte == expected[i])}
-	before, ve := scopes.snapshot(root)
+	before, ve := budget.snapshot(root)
 	assert(ve == .None && before.used.streams == 1 && before.used.bytes > 0)
 	peak := before.peak.bytes
 	h2.incoming_data_destroy(&p.server.data)
-	after, ae := scopes.snapshot(root)
-	assert(ae == .None && after.used == (scopes.Usage{}))
-	scopes.release_scope(&client_scope)
-	scopes.release_scope(&server_scope)
-	scopes.release_scope(&root)
+	after, ae := budget.snapshot(root)
+	assert(ae == .None && after.used == (budget.Usage{}))
+	budget.release_scope(&client_scope)
+	budget.release_scope(&server_scope)
+	budget.release_scope(&root)
 
 	return p.client.cheap_responses, p.steps, peak
 }

@@ -3,7 +3,7 @@ package http3
 import "core:bytes"
 import "core:mem"
 import "core:strings"
-import hpack "shared:async/http/v2/hpack"
+import "shared:async/http/hpack"
 
 // QPACK block and instruction codec, RFC 9204. Dynamic table storage, blocked
 // stream slots and outstanding section refs are caller-owned. A blocked

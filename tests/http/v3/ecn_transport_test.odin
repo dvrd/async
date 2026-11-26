@@ -215,7 +215,7 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 		thread.join(relay_worker)
 	}
 
-	output, oe := os.open("/tmp/webtools388-curl-ecn.txt", {.Read, .Write, .Create, .Trunc})
+	output, oe := os.open(temp_path("webtools388-curl-ecn.txt"), {.Read, .Write, .Create, .Trunc})
 	assert(oe == nil)
 	defer os.close(output)
 	storage: [96]u8

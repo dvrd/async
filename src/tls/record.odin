@@ -24,7 +24,12 @@ deadline_tick :: proc(deadline: time.Time) -> time.Tick {
 	if deadline == {} {
 		return {}
 	}
-	return time.tick_add(time.tick_now(), time.diff(time.now(), deadline))
+	tick := time.tick_add(time.tick_now(), time.diff(time.now(), deadline))
+	// The zero tick means no deadline; a real one never maps onto it.
+	if tick == {} {
+		return time.Tick{_nsec = 1}
+	}
+	return tick
 }
 
 // Record headers and plaintext validation
@@ -338,6 +343,15 @@ record_protection_limit :: proc(state: ^Record_Protection) -> u64 {
 	return AEAD_REKEY_SEQ[aead.algorithm(&state.ctx)]
 }
 
+// Records a peer may send under one key before this endpoint stops
+// accepting them. The rekey bound binds the sender; the receiver fails
+// only at the abort bound (RFC 8446 section 5.5). Zero means no bound.
+@(private)
+record_receive_limit :: proc(state: ^Record_Protection) -> u64 {
+	limit := AEAD_ABORT_SEQ[aead.algorithm(&state.ctx)]
+	return limit if limit != 0 else AEAD_REKEY_SEQ[aead.algorithm(&state.ctx)]
+}
+
 // Whether a direction may take another key. RFC 8446, section 4.7.3 stops
 // AES-128-GCM after 2^48 of them; the other suites have no such bound.
 @(private)
@@ -361,7 +375,7 @@ engine_record_seal :: proc(
 	written: int,
 	error: Record_Protection_Error,
 ) {
-	if err := protection_state_validate(state); err != .None {
+	if err := protection_state_validate(state, false); err != .None {
 		return 0, err
 	}
 
@@ -419,7 +433,7 @@ engine_record_open :: proc(
 	body: []u8,
 	error: Record_Protection_Error,
 ) {
-	if err := protection_state_validate(state); err != .None {
+	if err := protection_state_validate(state, true); err != .None {
 		return {}, nil, err
 	}
 
@@ -542,7 +556,7 @@ protection_content_validate :: proc(
 }
 
 @(private)
-protection_state_validate :: proc(state: ^Record_Protection) -> Record_Protection_Error {
+protection_state_validate :: proc(state: ^Record_Protection, receive: bool) -> Record_Protection_Error {
 	if state == nil {
 		return .Invalid_State
 	}
@@ -555,7 +569,8 @@ protection_state_validate :: proc(state: ^Record_Protection) -> Record_Protectio
 		return .Invalid_State
 	}
 
-	if state.seq >= record_protection_limit(state) {
+	limit := record_receive_limit(state) if receive else record_protection_limit(state)
+	if state.seq >= limit {
 		return protection_fail(state, .Key_Usage_Limit)
 	}
 
@@ -710,15 +725,18 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	if conn.tx.result.count != conn.tx_size || error != nil {
 		if error == nil do error = transport.TCP_Send_Error.Unknown
 		if kind == .Notify do conn.close_error = error
-		async_terminal(
-			conn,
-			error,
-			{
-				kind = .Transport_Write_Failed,
-				transport = error,
-				transferred = conn.tx.result.count,
-			},
-		)
+		details := IO_Error {
+			kind        = .Transport_Write_Failed,
+			transport   = error,
+			transferred = conn.tx.result.count,
+		}
+		// A torn application record corrupts only the send direction. Every
+		// other record (handshake, KeyUpdate, alert, close_notify) ends both.
+		if kind == .Data && conn.protocol.phase == .Established {
+			async_write_terminal(conn, error, details)
+		} else {
+			async_terminal(conn, error, details)
+		}
 		return
 	}
 	switch kind {

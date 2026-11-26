@@ -92,6 +92,8 @@ General_Error :: enum {
 	Early_Data_Rejected,
 	// The local certificate or its private key could not be used.
 	Credential_Failed,
+	// dial_until's address policy refused the resolved addresses.
+	Address_Refused,
 }
 
 // Socket is a TLS socket.  It MUST NOT be copied as the internal state
@@ -424,6 +426,88 @@ dial :: proc(conn: ^Conn, host: string, port: int, config: Config, allocator := 
 		return handshake_error(failure.handshake)
 	}
 	return Protocol_Error.Internal_Error
+}
+
+// Address_Policy decides whether a dial may connect to the addresses `host`
+// resolved to. Returning false refuses every address; `user` is the caller's.
+Address_Policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool
+
+// dial_until is `dial` with one absolute deadline over name resolution, TCP
+// connect and the handshake, and an address policy that sees the resolved
+// addresses before any connect. A nil policy allows all; a refusal is
+// General_Error.Address_Refused. The zero time is no deadline. Reaching the
+// deadline before the handshake starts is Dial_Error.Timeout.
+@(require_results)
+dial_until :: proc(
+	conn: ^Conn,
+	host: string,
+	port: int,
+	config: Config,
+	deadline: time.Time,
+	policy: Address_Policy,
+	user: rawptr,
+	allocator := context.allocator,
+) -> Error {
+	if conn == nil || conn.phase != .Uninitialized {
+		return General_Error.Invalid_State
+	}
+	settings := config
+	if settings.server_name == "" {
+		settings.server_name = host
+	}
+	if failure := engine_config_validate(settings); failure != .None {
+		return client_error(failure)
+	}
+	// Before any socket, as engine_dial: h3 never enters this record stack.
+	if failure := alpn_tcp_rejects_h3(settings.alpn_protocols); failure != .None {
+		return client_error(failure)
+	}
+	if settings.handshake_timeout < 0 {
+		return General_Error.Invalid_Config
+	}
+
+	endpoints, resolve_error := net.resolve_endpoints_until(host, port, deadline, allocator = allocator)
+	if resolve_error != nil {
+		return dial_network_error(resolve_error)
+	}
+	if policy != nil && !policy(host, endpoints.items[:endpoints.count], user) {
+		return General_Error.Address_Refused
+	}
+	socket, dial_error := net.dial_tcp_candidates_until(endpoints, deadline)
+	if dial_error != nil {
+		return dial_network_error(dial_error)
+	}
+
+	// client overwrites Conn, so the socket goes in after wrapping the stable
+	// embedded adapter, as engine_dial does.
+	underlying := net.tcp_connection(&conn.tcp)
+	if failure := engine_client(conn, underlying, settings, allocator); failure != .None {
+		net.close(socket)
+		return client_error(failure)
+	}
+	conn.tcp = {
+		socket = socket,
+	}
+	if failure := engine_handshake_until(conn, deadline); failure.kind != .None {
+		engine_close(conn)
+		return handshake_error(failure)
+	}
+
+	return nil
+}
+
+// A resolution or connect failure of dial_until. Every timeout is the dial's.
+@(private, require_results)
+dial_network_error :: proc(failure: net.Network_Error) -> Error {
+	#partial switch cause in failure {
+	case net.Dial_Error:
+		return cause
+	case net.DNS_Error:
+		if cause == .Timeout {
+			return net.Dial_Error.Timeout
+		}
+	}
+	return General_Error.Name_Resolution_Failed
 }
 
 // handshake completes the handshake. It blocks on the transport.

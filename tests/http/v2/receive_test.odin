@@ -2,9 +2,8 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "core:testing"
-import scopes "shared:async/sync/budget"
 
 Test_Receive_Wire :: struct {
 	bytes: [4096]u8,
@@ -337,7 +336,7 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 2}, allocator)
+	root, re := budget.create_root({bytes = 4_000_000, streams = 2}, allocator)
 	assert(re == .None)
 	config := test_receive_config(.Server)
 	config.scope = root
@@ -378,9 +377,9 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error.kind, .None)
 	testing.expect_value(t, capture.resets, 0)
 	assert(connection_destroy(&connection).kind == .None)
-	view, _ := scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -389,6 +388,7 @@ h2_receive_padding_without_body_slots :: proc(t: ^testing.T) {
 	config := test_receive_config(.Server)
 	limits, _ := config.limits.?
 	limits.body_chunks, limits.retained_body_bytes = 0, 0
+	limits.receive_window_bytes = 65535
 	config.limits = limits
 	connection: Connection
 	assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()).kind == .None)
@@ -575,7 +575,7 @@ h2_receive_parity_before_metadata :: proc(t: ^testing.T) {
 
 @(test)
 h2_receive_semantic_hpack_sync :: proc(t: ^testing.T) {
-	root, re := scopes.create_root({bytes = 4_000_000, streams = 1})
+	root, re := budget.create_root({bytes = 4_000_000, streams = 1})
 	assert(re == .None)
 	config := test_receive_config(.Server)
 	config.scope = root
@@ -602,12 +602,12 @@ h2_receive_semantic_hpack_sync :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error.kind, .None)
 	testing.expect(t, capture.resets == 1 && capture.last_reset == .Protocol_Error)
 	testing.expect(t, capture.headers == 1 && capture.field_count == 8)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	assert(connection_destroy(&connection).kind == .None)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 }
 
 @(test)
@@ -616,7 +616,7 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 		allocator := mem.tracking_allocator(&track)
-		root, re := scopes.create_root({bytes = 4_000_000, streams = 1}, allocator)
+		root, re := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
 		assert(re == .None)
 		config := test_receive_config(.Server)
 		config.scope = root
@@ -634,15 +634,15 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 		filler: []u8
 
 		if close_scope {
-			assert(scopes.close(root) == .None)
+			assert(budget.close(root) == .None)
 		} else {
-			view, _ := scopes.snapshot(root)
+			view, _ := budget.snapshot(root)
 			available := view.limits.bytes - view.used.bytes
-			one, _ := charged.allocation_cost(1, mem.DEFAULT_ALIGNMENT)
+			one, _ := budget.allocation_cost(1, mem.DEFAULT_ALIGNMENT)
 			overhead := one - 1
 			assert(available > overhead + 16)
-			allocation: charged.Error
-			filler, allocation = charged.allocate(binding, int(available - overhead - 16))
+			allocation: budget.Allocator_Error
+			filler, allocation = budget.allocate(binding, int(available - overhead - 16))
 			assert(allocation.kind == .None)
 		}
 
@@ -650,23 +650,23 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 		test_receive_frame(&body, 0, 0, 1, []u8{'a', 'b', 'c'})
 		result = test_receive_drive(t, &connection, &capture, body.bytes[:body.n])
 		testing.expect_value(t, result.error.kind, .Budget_Rejected)
-		testing.expect_value(t, result.error.budget, scopes.Error.Closed if close_scope else .Limit_Exceeded)
+		testing.expect_value(t, result.error.budget, budget.Error.Closed if close_scope else .Limit_Exceeded)
 		testing.expect_value(t, capture.data, 0)
 
 		if close_scope {
 			testing.expect(t, result.error.scope == .Connection && result.error.code == .No_Error)
 		} else {
 			testing.expect_value(t, result.error.scope, .Local)
-			assert(charged.deallocate(binding, raw_data(filler)).kind == .None)
+			assert(budget.deallocate(binding, raw_data(filler)).kind == .None)
 			result = test_receive_drive(t, &connection, &capture, body.bytes[result.consumed:body.n])
 			testing.expect_value(t, result.error.kind, .None)
 			testing.expect(t, capture.data == 1 && capture.body_n == 3 && capture.resets == 0)
 		}
 
 		assert(connection_destroy(&connection).kind == .None)
-		view, _ := scopes.snapshot(root)
-		testing.expect_value(t, view.used, scopes.Usage{})
-		scopes.release_scope(&root)
+		view, _ := budget.snapshot(root)
+		testing.expect_value(t, view.used, budget.Usage{})
+		budget.release_scope(&root)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		mem.tracking_allocator_destroy(&track)
 	}
@@ -716,6 +716,7 @@ h2_receive_refused_stream_data :: proc(t: ^testing.T) {
 	limits, _ := config.limits.?
 	limits.streams, limits.reserved_streams = 0, 0
 	limits.body_chunks, limits.retained_body_bytes = 0, 0
+	limits.receive_window_bytes = 65535
 	config.limits = limits
 	connection: Connection
 	assert(
@@ -745,6 +746,7 @@ h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 		config := test_receive_config(.Server)
 		limits, _ := config.limits.?
 		limits.body_chunks, limits.retained_body_bytes = cap[0], cap[1]
+		limits.receive_window_bytes = 65535
 		config.limits = limits
 		connection: Connection
 		assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()).kind == .None)
@@ -766,4 +768,61 @@ h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 		testing.expect_value(t, test_receive_window_total(&capture, .Server, 1), u64(0))
 		assert(connection_destroy(&connection).kind == .None)
 	}
+}
+
+// Value of the SETTINGS_INITIAL_WINDOW_SIZE entry in the first non-ACK
+// SETTINGS frame the server wrote, or -1.
+test_receive_initial_window_setting :: proc(capture: ^Test_Receive_Capture) -> i64 {
+	at := 0
+
+	for at < capture.output_n {
+		assert(capture.output_n - at >= 9)
+		p := capture.output[at:capture.output_n]
+		length := int(p[0]) << 16 | int(p[1]) << 8 | int(p[2])
+		assert(len(p) >= 9 + length)
+
+		if p[3] == 4 && p[4] & 1 == 0 {
+			for entry := 9; entry + 6 <= 9 + length; entry += 6 {
+				if u16(p[entry]) << 8 | u16(p[entry + 1]) == 0x4 {
+					return i64(u32(p[entry + 2]) << 24 | u32(p[entry + 3]) << 16 | u32(p[entry + 4]) << 8 | u32(p[entry + 5]))
+				}
+			}
+		}
+
+		at += 9 + length
+	}
+
+	return -1
+}
+
+// With the default limits the server advertises a 1 MiB stream window and
+// raises the connection window from 65535 to 1 MiB with one WINDOW_UPDATE.
+@(test)
+h2_receive_default_window_is_advertised :: proc(t: ^testing.T) {
+	connection: Connection
+	assert(connection_init(&connection, {role = .Server, limits = DEFAULT_LIMITS}, {}, rt.heap_allocator()).kind == .None)
+	capture: Test_Receive_Capture
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	result := test_receive_drive(t, &connection, &capture, wire.bytes[:wire.n])
+	testing.expect_value(t, result.error.kind, .None)
+	testing.expect_value(t, test_receive_initial_window_setting(&capture), i64(1048576))
+	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(983041))
+	testing.expect_value(t, connection._state._inbound._receive_window, i64(1048576))
+	testing.expect_value(t, connection._state._inbound._discard_credit, u64(0))
+	assert(connection_destroy(&connection).kind == .None)
+}
+
+@(test)
+h2_receive_window_effective_bounds :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	limits.receive_window_bytes = 0
+	testing.expect_value(t, receive_window_effective(limits), i64(65535))
+	limits.receive_window_bytes = 1 << 20
+	limits.retained_body_bytes = 128
+	testing.expect_value(t, receive_window_effective(limits), i64(65535))
+	limits.retained_body_bytes = 0
+	testing.expect_value(t, receive_window_effective(limits), i64(1 << 20))
+	limits.retained_body_bytes = 300000
+	testing.expect_value(t, receive_window_effective(limits), i64(300000))
 }

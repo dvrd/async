@@ -4,31 +4,91 @@ Run `task check` for every suite. `task test:odin -- --unit` runs only the unit 
 
 | Location | Contents |
 | --- | --- |
-| `tests/<source>_test.odin` | Unit tests of `src/<source>.odin` |
+| `tests/async_test.odin` | Unit test of the root package `src/async.odin`, which re-exports the runtime |
 | `tests/<package>/<source>_test.odin` | Unit tests of `src/<package>/<source>.odin` |
 | `tests/e2e/<suite>/` | Integration suites over the public interface, with real sockets, threads and processes |
+| `tests/e2e/consumer/` | A program that imports only `shared:async`, as Saba and surf will: the unified server and client and a websocket echo over HTTP/1.1, HTTP/2 and HTTP/3; the run fails if it imports `shared:async/<package>` (`--package consumer`) |
 | `tests/e2e/testdata/`, `tests/e2e/load107/` | Fixture programs and the load comparison that the harness builds |
-| `tests/<module>/`, `tests/e2e/<module>/` | Tests of a module package: `tls`, `quic`, `http`, `compress`, `mem/budget`, `mem/owned`, `sync/budget` and their subpackages |
+| `tests/<module>/`, `tests/e2e/<module>/` | Tests of a module package: `tls`, `quic`, `http`, `websocket`, `compress`, `budget`, `owned` and their subpackages |
 | `tools/harness/` | The suite runner and the gate, load and profile controllers |
 
-Each source file of the runtime packages (`src/*.odin`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`.
+Each source file of the runtime packages (the root `src/async.odin`, `runtime`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
+
+## The public root API
+
+Two checks guard what a consumer sees through `shared:async`, and `task test` runs both.
+
+- **Root names**: a public root declaration (a procedure signature, a struct field, a union variant, a constant's value) may use a capsule's type `pkg.Name` only when the root aliases it (`X :: pkg.Name`), so a consumer can name everything a root signature hands it. Fields whose name starts with `_` are skipped.
+- **The snapshot**: `api/async.txt` lists every public root name with its kind and the first line of its declaration. `task test` fails when it differs from the tree; `task api:update` rewrites it. A change to the public API is therefore a diff of that file: review it like code, because it is what a consumer's build sees.
+
+## Examples and the API reference
+
+`task examples` compiles every program under `examples/` against this checkout and checks that each `odin` block of `README.md` is a verbatim excerpt of one of them, so a renamed or removed name fails the run instead of leaving the README stale. `task test` ends with it, and each example imports `shared:async` alone. The tool needs `python3` for the README check.
+
+`task docs:api` runs `odin doc` on `src` and writes the root package's reference to `.build/api/async.txt`. It works on the Odin fork at `ODIN_COMMIT`; it is not part of `task test`.
+
+## Prerequisites for `task test`
+
+CI (`.github/workflows/test.yml`, macOS with Homebrew) installs these, and the suites that need them fail, rather than skip, when one is missing under `CI` or `ASYNC_STRICT=1`. Locally a missing tool skips its test with a `Skipping:` log line.
+
+| Needed | Homebrew formula | Used by |
+| --- | --- | --- |
+| The Odin fork at `ODIN_COMMIT` | built from source with `llvm` | every suite |
+| `clang` | `llvm` | the C peers (nghttp3, nghttp2, ngtcp2) the suites build |
+| curl built with HTTP/3 (`curl -V` lists `HTTP3`) and HTTP/2 | `curl` | HTTP/3 and WebSocket e2e suites; `/opt/homebrew/opt/curl/bin/curl` |
+| libnghttp2 | `libnghttp2` | HTTP/2 interop and the async HTTP/2 client suite |
+| libnghttp3 | `libnghttp3` | the HTTP/3 QPACK peer |
+| libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
+| Brotli | `brotli` | compress suites |
+| Go | `go` | TLS fixtures |
+| `task` | `go-task` | the commands in this file |
+
+Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
+
+Environment overrides:
+
+| Variable | Meaning |
+| --- | --- |
+| `HTTP2_TEST_CURL` | A curl built with nghttp2, for the HTTP/2 suites |
+| `HTTP2_TEST_NGHTTP2` | A libnghttp2 prefix other than Homebrew's |
+| `ASYNC_CURL` | The curl the async WebSocket suite runs |
+| `WEBTOOLS_HTTP3_CURL` | An HTTP/3-capable curl for the owned HTTP/3 peer tests |
+| `ASYNC_STRICT` | `1` makes a missing tool a failure, as `CI` does |
+| `ASYNC_STRICT_ODIN` | `1` makes an Odin fork mismatch fatal |
+
+## Fuzz tests
+
+The network parsers have seeded mutation tests (`fuzz_test.odin` and `*_fuzz_test.odin` in their test directories): HTTP/1.1 heads and the chunk decoder, HPACK blocks, QPACK sections and instructions, Alt-Svc, Accept-Encoding, WebSocket frame headers, HTTP/2 frames and HTTP/3 frames and SETTINGS. Each starts from valid encodings, flips, inserts and truncates bytes, and asserts an error or a value within bounds. The seed is fixed and a file runs in well under two seconds; a crash is reproducible from the seed in the file.
+
+A directory under `tests/` that holds `*_test.odin` files but belongs to no suite fails `task test:odin` instead of silently never running; add its package to `MODULE_OWNERS`.
 
 ## Modules
 
-`src/tls`, `src/quic`, `src/http`, `src/compress`, `src/mem` and `src/sync` are imported as `shared:async/<module>`. Run one with `task test:odin -- --package tls`, a subpackage with `--package tls/credentials`, and pass compiler flags after a second `--`.
+`src/tls`, `src/quic`, `src/http`, `src/websocket` and `src/compress` are imported as `shared:async/<module>`, and the budget packages `budget` and `owned` are tested beside them. Run one with `task test:odin -- --package tls`, a subpackage with `--package tls/credentials`, and pass compiler flags after a second `--`.
 
 A program outside the harness that imports `shared:async/...` needs a shared collection whose `async` entry is this checkout's `src` directory: `-collection:shared=DIR`, where `DIR/async` links to `src`.
 
-## Interop scripts
+## Interoperability checks
 
-The Python scripts under `tests/e2e/tls` and `tests/e2e/quic` check the library against independent peers. `task test` does not run them. Each builds its programs against this checkout through `tests/e2e/interop_layout.py`.
+Run these commands separately from `task test`. The harness stages this checkout as `shared:async`. Pass arguments after `--`, for example `task interop:tls-tcp -- --report /tmp/tcp.json`. Every command writes a JSON report to `--report PATH`. The path is optional for ClientHello capture and ALPN.
 
-| Script | Needs |
+| Command | Coverage and dependencies |
 | --- | --- |
-| `tls/server_flight.py`, `tls/server_tcp.py` | Go, OpenSSL with headers, `pkg-config`, `clang` |
-| `tls/credentials/concurrency.py` | Go, OpenSSL; `--sanitize address` or `thread` |
-| `tls/offer_matrix.py` | OpenSSL |
-| `tls/client_hello_capture.py` | Go, OpenSSL with headers; builds with the address sanitizer |
-| `tls/server_verification.py` | Everything above; runs the TLS suites and the four scripts |
-| `quic/cross_path.py` | Python with `aioquic` 1.3.0 |
-| `tls/mtls.py`, `tls/resumption_wire.py`, `tls/alpn_loopback.py`, `quic/zero_rtt.py` | `--shared-root` with surf and saba, which must import TLS from `shared:async/tls` |
+| `task interop:tls-flight` | 16 Go cases. Add `--openssl PATH` for 11 OpenSSL cases, which also need OpenSSL headers, pkg-config and clang. |
+| `task interop:tls-tcp` | 83 TCP cases using Go and OpenSSL, including headers, pkg-config and clang. Use `--case PREFIX` to select cases. |
+| `task interop:tls-offer` | 63 client and server offer cases with the OpenSSL CLI. |
+| `task interop:tls-signing` | Three profiles with 64 concurrent signatures each, verified by Go and OpenSSL. Defaults to the address sanitizer. |
+| `task interop:tls-hello` | Go and OpenSSL ClientHello captures. Needs OpenSSL headers, pkg-config, a C compiler and the address sanitizer. |
+| `task interop:tls-mtls` | Mutual TLS across 25 cases. Needs Go, surf and saba. |
+| `task interop:tls-resumption` | 14 wire resumption cases. Needs Go, OpenSSL and saba. |
+| `task interop:tls-alpn` | Loopback ALPN with Go, surf and the address sanitizer. The current fixture fails its no-overlap handshake assertion. |
+| `task interop:tls-verify` | TLS and credential suites, public owner, flight, signing and TCP checks. Requires the flight, signing and TCP toolchains. Use `--sanitize address` (default) or `thread`. |
+| `task interop:quic-ecn` | IPv4 and IPv6 ECN echo checks with a C peer built by clang. |
+| `task interop:quic-cross-path` | Independent HTTP/3 server and UDP relay. Requires clang and pkg-config with ngtcp2, libngtcp2_crypto_ossl, nghttp3 and OpenSSL. |
+| `task interop:quic-zero-rtt` | 17 resumption and early-data cases. Requires the same C libraries and build tools as cross-path, plus surf and saba. |
+
+Use `--shared-root DIR` for a collection containing the required consumer libraries. A surf build failure blocks mTLS, ALPN and QUIC 0-RTT. A saba build failure also blocks TLS resumption.
+
+## The Odin fork
+
+`ODIN_COMMIT` names the Odin fork commit that CI tests with. The harness prints, at the start of every run, whether the local fork, the compiler binary and the fork working tree match it. `task odin:pin` records the current fork commit in `ODIN_COMMIT`. `ASYNC_STRICT_ODIN=1` makes a mismatch fatal; CI sets it. CI sets `WEBTOOLS_SHARED` to an empty directory because the suites need no shared libraries other than `async` itself.

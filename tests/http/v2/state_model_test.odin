@@ -5,8 +5,8 @@ import "core:fmt"
 import "core:bytes"
 import "core:mem"
 import "core:testing"
-import scopes "shared:async/sync/budget"
-import hpack "hpack"
+import "shared:async/budget"
+import "shared:async/http/hpack"
 
 // Independent abstract states: a zero-body exchange either awaits its reply or
 // is absent. Closing/reaping is checked through public outcomes and scope usage,
@@ -37,7 +37,7 @@ h2_state_model :: proc(t: ^testing.T) {
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 			a := mem.tracking_allocator(&track)
-			scope, se := scopes.create_root({bytes = 8_000_000, streams = 4}, a)
+			scope, se := budget.create_root({bytes = 8_000_000, streams = 4}, a)
 			assert(se == .None)
 			c: Connection
 			assert(
@@ -195,7 +195,7 @@ h2_state_model :: proc(t: ^testing.T) {
 				}
 
 				adversarial_settle(&c, &seed, &capture)
-				usage, _ := scopes.snapshot(scope)
+				usage, _ := budget.snapshot(scope)
 
 				if usage.used.streams != u64(state_model_live(records[:])) {
 					fmt.printf(
@@ -222,12 +222,12 @@ h2_state_model :: proc(t: ^testing.T) {
 			}
 
 			adversarial_settle(&c, &seed, &capture)
-			usage, _ := scopes.snapshot(scope)
+			usage, _ := budget.snapshot(scope)
 			testing.expect_value(t, usage.used.streams, u64(0))
 			assert(connection_destroy(&c).kind == .None)
-			usage, _ = scopes.snapshot(scope)
-			testing.expect_value(t, usage.used, scopes.Usage{})
-			scopes.release_scope(&scope)
+			usage, _ = budget.snapshot(scope)
+			testing.expect_value(t, usage.used, budget.Usage{})
+			budget.release_scope(&scope)
 			testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 			mem.tracking_allocator_destroy(&track)
 		}
@@ -242,7 +242,7 @@ h2_state_model :: proc(t: ^testing.T) {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 		a := mem.tracking_allocator(&track)
-		scope, se := scopes.create_root({bytes = 4_000_000, streams = 4}, a)
+		scope, se := budget.create_root({bytes = 4_000_000, streams = 4}, a)
 		assert(se == .None)
 		c: Connection
 		assert(connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 1}, a).kind == .None)
@@ -277,12 +277,12 @@ h2_state_model :: proc(t: ^testing.T) {
 			bytes.equal(transmute([]u8)fields[0].name, expected_name[:name_n]) &&
 			bytes.equal(transmute([]u8)fields[0].value, expected_value[:value_n]),
 		)
-		usage, _ := scopes.snapshot(scope)
+		usage, _ := budget.snapshot(scope)
 		testing.expect_value(t, usage.used.streams, u64(1))
 		assert(headers_owner_destroy(&capture.held).kind == .None)
-		usage, _ = scopes.snapshot(scope)
-		testing.expect_value(t, usage.used, scopes.Usage{})
-		scopes.release_scope(&scope)
+		usage, _ = budget.snapshot(scope)
+		testing.expect_value(t, usage.used, budget.Usage{})
+		budget.release_scope(&scope)
 		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 		mem.tracking_allocator_destroy(&track)
 		late_headers += 1

@@ -187,12 +187,18 @@ Connection :: struct {
 	close_application:                           bool,
 	close_error:                                 u64,
 	close_sent:                                  bool,
+	// The transport error code a failed connection reports in its one
+	// CONNECTION_CLOSE, and whether that close still has to go out.
+	fail_code:                                   u64,
+	fail_close_pending:                          bool,
 	cancelled:                                   bool,
 	force_probe:                                 bool,
 	draining_until:                              i64,
 	pings:                                       int,
 	update_from:                                 u64,
 	await_update:                                bool,
+	// The peer moved to a key phase our send keys must still follow.
+	follow_peer_update:                          bool,
 	udp_hold:                                    [MAX_DATAGRAM]u8,
 	udp_hold_len:                                int,
 	udp_hold_eliciting:                          bool,
@@ -342,11 +348,13 @@ pending_ack :: proc(c: ^Connection, space: harness.Space) -> (u64, u64, bool) {
 	return harness.pending_ack(&c.model, space)
 }
 
-inject_allocation_failure :: proc(c: ^Connection, count: int) -> Error {
-	if c == nil || !c.initialized {
-		return .Invalid
+when ODIN_TEST {
+	inject_allocation_failure :: proc(c: ^Connection, count: int) -> Error {
+		if c == nil || !c.initialized {
+			return .Invalid
+		}
+		return map_harness(harness.inject_allocation_failure(&c.model, count))
 	}
-	return map_harness(harness.inject_allocation_failure(&c.model, count))
 }
 
 refuse_zero_rtt :: proc(c: ^Connection) -> Error {
@@ -430,7 +438,7 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Error) {
 	}
 	buf.send_limit = limit
 	if !win_reserve(c, buf, .Send, end, end + u64(len(data))) {
-		fail(c, "stream send pool")
+		fail(c, "stream send pool", 0x1)
 		return 0, .Failed
 	}
 	win_write(c, buf, .Send, end, data)
@@ -719,7 +727,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 	}
 	parsed, ok := parse_frames(plain[:pn])
 	if !ok {
-		fail(c, "frame")
+		fail(c, "frame", 0x7)
 		return .Protocol
 	}
 	if level == .One_RTT && !early_ack_valid(c, parsed) {
@@ -809,7 +817,14 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 		if err == .Discarded {
 			return .None
 		}
-		fail(c, "harness receive")
+		code: u64 = 0xa
+		#partial switch err {
+		case .Flow_Control:
+			code = 0x3
+		case .Capacity, .Allocation:
+			code = 0x1
+		}
+		fail(c, "harness receive", code)
 		return map_harness(err)
 	} else if err == .Closed {
 		enter_drain(c, now)
@@ -848,6 +863,12 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 		}
 	}
 	if c.hs.one_rtt_read.update_pending {
+		// The peer moved to a new key phase. If our send keys are not on it,
+		// follow it (RFC 9001 section 6.2), as soon as our own previous
+		// update is confirmed.
+		if c.hs.one_rtt_write.phase != c.hs.one_rtt_read.phase {
+			c.follow_peer_update = true
+		}
 		_ = quic.packet_keys_confirm_update(&c.hs.one_rtt_read)
 	}
 	if c.await_update {
@@ -857,6 +878,15 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 				c.await_update = false
 			}
 		}
+	}
+	if c.follow_peer_update && !c.hs.one_rtt_write.update_pending {
+		if quic.handshake_advance_one_rtt(&c.hs) != .None {
+			c.reason = "key update"
+			return .Protocol
+		}
+		c.follow_peer_update = false
+		c.update_from = c.model.spaces[int(harness.Space.Application)].next_send
+		c.await_update = true
 	}
 	if e := advance_crypto(c); e != .None {
 		return e
@@ -881,7 +911,19 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
 		return 0, .Cancelled
 	}
 	if c.phase == .Failed {
-		return 0, .Failed
+		if !c.fail_close_pending {
+			return 0, .Failed
+		}
+		// One CONNECTION_CLOSE tells the peer why; then the model closes for good.
+		c.fail_close_pending = false
+		reason := c.reason
+		n, err := send_close_with(c, now, dst, c.fail_code, false)
+		c.reason = reason
+		c.model.closed = true
+		if err != .None {
+			return 0, .Failed
+		}
+		return n, .None
 	}
 	if c.phase == .Closed || c.model.closed && c.close_sent {
 		return 0, .Closed
@@ -982,12 +1024,19 @@ usable :: proc(c: ^Connection) -> Error {
 }
 
 @(private)
-fail :: proc(c: ^Connection, reason: string) {
+fail :: proc(c: ^Connection, reason: string, code: u64 = 0xa) {
 	migration_release_secrets(c)
 	post_handshake_clear(c)
 	c.phase = .Failed
 	c.reason = reason
-	c.model.closed = true
+	c.fail_code = code
+	// With Handshake or 1-RTT keys the peer can read a CONNECTION_CLOSE, so the
+	// model stays open until pump sends it (RFC 9000 section 10.2).
+	if !c.model.closed && (c.model.handshake_armed || c.model.handshake_confirmed) {
+		c.fail_close_pending = true
+	} else {
+		c.model.closed = true
+	}
 }
 
 @(private)
@@ -1148,25 +1197,6 @@ reap :: proc(c: ^Connection) {
 		win_clear(c, &b, .Recv)
 		b = {}
 	}
-}
-
-@(private)
-find_model_stream :: proc(c: ^Connection, id: u64) -> int {
-	for s, i in c.model.streams {
-		if s.active && s.id == id {
-			return i
-		}
-	}
-	return -1
-}
-
-@(private)
-stream_next :: proc(c: ^Connection, id: u64) -> u64 {
-	i := find_model_stream(c, id)
-	if i < 0 {
-		return 0
-	}
-	return c.model.streams[i].next_offset
 }
 
 @(private)
@@ -1536,11 +1566,17 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 			}
 			b.send_limit = max(b.send_limit, credit.value)
 		} else {
-			// Stale for a closed stream. Credit for a local stream that is not
-			// open yet waits in a record until the application opens it.
+			// Stale for a closed stream. Credit for a peer-initiated stream not
+			// seen yet waits in a record.
 			if !stream_closed(c, credit.id) {
 				if !send_direction(c, credit.id) {
 					c.reason = "MAX_STREAM_DATA direction new"
+					return .Protocol
+				}
+				// Credit for a stream this endpoint has not opened is a
+				// STREAM_STATE_ERROR (RFC 9000 section 19.10).
+				if credit.id & 1 == (0 if c.role == .Client else 1) {
+					c.reason = "MAX_STREAM_DATA for unopened stream"
 					return .Protocol
 				}
 				new_buf := new_record(c, credit.id)
@@ -1557,47 +1593,53 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 	if parsed.max_streams_uni {
 		c.peer_uni_streams = max(c.peer_uni_streams, parsed.max_streams_uni_value)
 	}
-	if parsed.crypto {
+	for fi in 0 ..< parsed.crypto_n {
+		f := parsed.cryptos[fi]
 		if level == .One_RTT {
-			if e := post_handshake_received(c, parsed); e != .None {
+			if e := post_handshake_received(c, f.off, f.data); e != .None {
 				return e
 			}
 		} else {
-			if quic.handshake_ingest_crypto(&c.hs, level, parsed.crypto_off, parsed.crypto_data) != .None {
+			if quic.handshake_ingest_crypto(&c.hs, level, f.off, f.data) != .None {
 				fail(c, "crypto")
 				return .Handshake
 			}
 		}
 	}
 
-	if parsed.reset {
-		buf, closed, err := peer_record(c, parsed.reset_id)
+	for ri in 0 ..< parsed.reset_n {
+		f := parsed.resets[ri]
+		buf, closed, err := peer_record(c, f.id)
 		if err != .None {
-			fail(c, "reset stream")
+			fail(c, "reset stream", 0x5)
 			return err
 		}
 		if !closed {
-			if e := harness.stream_receive_reset(&c.model, parsed.reset_id, parsed.reset_final); e != .None {
+			if e := harness.stream_receive_reset(&c.model, f.id, f.final); e != .None {
 				return map_harness(e)
 			}
 			buf.recv_reset = true
-			buf.recv_reset_error = parsed.reset_error
-			buf.recv_final = parsed.reset_final
+			buf.recv_reset_error = f.error
+			buf.recv_final = f.final
 			buf.recv_n = 0
 			buf.recv_held = 0
 			win_clear(c, buf, .Recv)
 		}
 	}
-	if parsed.stop && !stream_closed(c, parsed.stop_id) {
-		if !send_direction(c, parsed.stop_id) || find_buf(c, parsed.stop_id) == nil {
+	for si in 0 ..< parsed.stop_n {
+		f := parsed.stops[si]
+		if stream_closed(c, f.id) {
+			continue
+		}
+		if !send_direction(c, f.id) || find_buf(c, f.id) == nil {
 			c.reason = "STOP_SENDING direction"
 			return .Protocol
 		}
-		if buf := find_buf(c, parsed.stop_id); buf != nil {
+		if buf := find_buf(c, f.id); buf != nil {
 			buf.stop = true
-			buf.received_stop_error = parsed.stop_error
+			buf.received_stop_error = f.error
 			if !buf.reset {
-				buf.reset_error = parsed.stop_error
+				buf.reset_error = f.error
 			}
 			buf.reset = true
 			buf.reset_final = buf.send_base + u64(buf.n)
@@ -1733,7 +1775,7 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
 		return 0, err
 	}
 	if !record_tx(c, {pn = pn, done = true}) {
-		fail(c, "retention journal full")
+		fail(c, "retention journal full", 0x1)
 		return 0, .Failed
 	}
 	c.done_sent = true
@@ -1789,8 +1831,15 @@ send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: harness.Space) 
 
 @(private)
 send_close :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
+	return send_close_with(c, now, dst, c.close_error, c.close_application)
+}
+
+// Sends one CONNECTION_CLOSE: a transport close (0x1c) carrying code, or an
+// application close (0x1d) when application is set.
+@(private)
+send_close_with :: proc(c: ^Connection, now: i64, dst: []u8, code: u64, application: bool) -> (int, Error) {
 	space := harness.Space.Initial
-	if c.close_application || c.model.handshake_confirmed {
+	if application || c.model.handshake_confirmed {
 		space = .Application
 	} else if c.model.handshake_armed {
 		space = .Handshake
@@ -1800,10 +1849,10 @@ send_close :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
 		connection_close = true,
 	}
 	frame: [32]u8
-	at, ok := encode_close(frame[:], 0)
-	if c.close_application {
+	at, ok := encode_close(frame[:], 0, 0 if application else code)
+	if application {
 		frame[0] = 0x1d
-		at, ok = put_varint(frame[:], 1, c.close_error)
+		at, ok = put_varint(frame[:], 1, code)
 		if ok {
 			at, ok = put_varint(frame[:], at, 0)
 		}
@@ -2214,7 +2263,7 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, 
 		}
 		c.force_probe = false
 		if !record_tx(c, {pn = pn, id = b.id, stop = true}) {
-			fail(c, "stop retention")
+			fail(c, "stop retention", 0x1)
 			return 0, .Failed, true
 		}
 		b.stop_sent = true
@@ -2567,7 +2616,7 @@ already_received :: proc(sp: harness.Space_State, pn: u64) -> bool {
 		return false
 	}
 	if pn < sp.recv_base {
-		return sp.recv_base - pn >= u64(harness.K_RECV_WINDOW)
+		return sp.largest_recv - pn >= u64(harness.K_RECV_WINDOW)
 	}
 	if pn >= sp.recv_base + u64(harness.K_RECV_WINDOW) {
 		return false
@@ -2714,34 +2763,34 @@ post_handshake_clear :: proc(c: ^Connection) {crypto.zero_explicit(&c.post_hands
 post_handshake_rewind :: proc(c: ^Connection) {c.post_handshake.send_off = 0}
 
 @(private)
-post_handshake_received :: proc(c: ^Connection, p: Parsed) -> Error {
+post_handshake_received :: proc(c: ^Connection, offset: u64, data: []u8) -> Error {
 	state := &c.post_handshake
-	offset := p.crypto_off
-	data := p.crypto_data
-	if u64(len(data)) > max(u64) - offset {
+	off := offset
+	rest := data
+	if u64(len(rest)) > max(u64) - off {
 		return .Protocol
 	}
-	if offset < state.receive_base {
-		skip := min(u64(len(data)), state.receive_base - offset)
-		data = data[int(skip):]
-		offset += skip
+	if off < state.receive_base {
+		skip := min(u64(len(rest)), state.receive_base - off)
+		rest = rest[int(skip):]
+		off += skip
 	}
-	if len(data) == 0 {
+	if len(rest) == 0 {
 		return .None
 	}
-	if offset - state.receive_base > POST_HANDSHAKE_CAP ||
-	   u64(len(data)) > POST_HANDSHAKE_CAP - (offset - state.receive_base) {
+	if off - state.receive_base > POST_HANDSHAKE_CAP ||
+	   u64(len(rest)) > POST_HANDSHAKE_CAP - (off - state.receive_base) {
 		return .Capacity
 	}
-	start := int(offset - state.receive_base)
+	start := int(off - state.receive_base)
 	// Validate every overlap before changing any bytes.
-	for b, i in data {
+	for b, i in rest {
 		at := start + i
 		if state.present[at] && state.receive[at] != b {
 			return .Protocol
 		}
 	}
-	for b, i in data {at := start + i; state.receive[at] = b; state.present[at] = true}
+	for b, i in rest {at := start + i; state.receive[at] = b; state.present[at] = true}
 	return .None
 }
 

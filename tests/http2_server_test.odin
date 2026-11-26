@@ -1,0 +1,410 @@
+package async
+
+import "core:mem"
+import "core:testing"
+import "core:time"
+import budget "budget"
+import http "http"
+import hpack "http/hpack"
+import http2 "http/v2"
+
+@(test)
+h2_server_default_limits_are_valid :: proc(t: ^testing.T) {
+	testing.expect_value(t, http2.limits_validate(H2_SERVER_DEFAULT_LIMITS).kind, http2.Error_Kind.None)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.streams, 100)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.reserved_streams, 0)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.work_per_feed, 32768)
+}
+
+// A zero configuration takes every default.
+@(test)
+h2_server_config_defaults :: proc(t: ^testing.T) {
+	config, limits, valid := h2_server_config_resolve({})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits, H2_SERVER_DEFAULT_LIMITS)
+	testing.expect(t, config.allocator.procedure != nil)
+	testing.expect_value(t, config.ingress_bytes, 16 * mem.Kilobyte)
+	testing.expect_value(t, config.idle_timeout, 5 * time.Second)
+	testing.expect_value(t, config.settings_timeout, 10 * time.Second)
+	testing.expect_value(t, config.body_timeout, 30 * time.Second)
+	testing.expect_value(t, config.response_timeout, 5 * time.Second)
+	testing.expect_value(t, config.idle_timeout, H2_DEFAULT_IDLE_TIMEOUT)
+	testing.expect_value(t, config.body_timeout, H2_DEFAULT_BODY_TIMEOUT)
+	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
+	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, config.limits, limits)
+}
+
+@(test)
+h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
+	broken := H2_SERVER_DEFAULT_LIMITS
+	broken.frame_payload_bytes = 0
+	for config in ([]H2_Server_Config {
+			{ingress_bytes = 8},
+			{ingress_bytes = -1},
+			{idle_timeout = -time.Second},
+			{settings_timeout = -time.Second},
+			{body_timeout = -time.Second},
+			{response_timeout = -time.Second},
+			{max_request_body_bytes = -1},
+			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
+			{limits = broken},
+		}) {
+		_, _, valid := h2_server_config_resolve(config)
+		testing.expectf(t, !valid, "%v is invalid", config)
+	}
+}
+
+// A managed scope lowers the stream allowance to its stream limit and scales
+// the body buffers with it (Saba h2_begin).
+@(test)
+h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
+	scope, error := budget.create_root({bytes = 1 << 30, streams = 10, jobs = 1})
+	testing.expect_value(t, error, budget.Error.None)
+	defer budget.release_scope(&scope)
+
+	_, limits, valid := h2_server_config_resolve({scope = scope})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits.streams, 10)
+	testing.expect_value(t, limits.body_chunks, 20)
+	testing.expect_value(t, limits.retained_body_bytes, 2 * 10 * 16384)
+
+	// A scope that allows more streams than the limits keeps the limits'.
+	wide, wide_error := budget.create_root({bytes = 1 << 30, streams = 1000, jobs = 1})
+	testing.expect_value(t, wide_error, budget.Error.None)
+	defer budget.release_scope(&wide)
+	_, kept, kept_valid := h2_server_config_resolve({scope = wide})
+	testing.expect(t, kept_valid)
+	testing.expect_value(t, kept.streams, 100)
+}
+
+// Names are lowercased, connection fields and content-length dropped, and
+// content-length written from the head.
+@(test)
+h2_response_fields_filter_and_add_content_length :: proc(t: ^testing.T) {
+	fields: [8]hpack.Field
+	names: [256]u8
+	headers := []http.Header {
+		{"Content-Type", "text/plain"},
+		{"Connection", "close"},
+		{"Content-Length", "99"},
+		{"Transfer-Encoding", "chunked"},
+		{"X-Custom", "Value"},
+	}
+	result, ok := h2_response_fields(fields[:], names[:], 200, headers, 5, true, "GET")
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 4)
+	if len(result) == 4 {
+		testing.expect_value(t, result[0].name, ":status")
+		testing.expect_value(t, result[0].value, "200")
+		testing.expect_value(t, result[1].name, "content-type")
+		testing.expect_value(t, result[1].value, "text/plain")
+		testing.expect_value(t, result[2].name, "x-custom")
+		testing.expect_value(t, result[2].value, "Value")
+		testing.expect_value(t, result[3].name, "content-length")
+		testing.expect_value(t, result[3].value, "5")
+	}
+}
+
+// HEAD keeps the representation's length; 204 and 304 carry none, nor does a
+// head of unknown length (-1).
+@(test)
+h2_response_fields_content_length_rules :: proc(t: ^testing.T) {
+	fields: [4]hpack.Field
+	names: [64]u8
+	for item in ([]struct {
+			status: int,
+			length: i64,
+			method: string,
+			want:   bool,
+		} {
+			{200, 10, "HEAD", true},
+			{200, 0, "GET", true},
+			{200, -1, "GET", false},
+			{204, 0, "GET", false},
+			{304, 10, "GET", false},
+		}) {
+		result, ok := h2_response_fields(fields[:], names[:], item.status, nil, item.length, true, item.method)
+		testing.expect(t, ok)
+		has := false
+		for field in result {
+			has = has || field.name == "content-length"
+		}
+		testing.expectf(t, has == item.want, "%v: content-length %v", item, has)
+	}
+}
+
+// Trailers (status 0) carry no :status, and a section that does not fit fails.
+@(test)
+h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
+	fields: [3]hpack.Field
+	names: [32]u8
+	result, ok := h2_response_fields(fields[:], names[:], 0, []http.Header{{"Grpc-Status", "0"}}, -1, false)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 1)
+	if len(result) == 1 {
+		testing.expect_value(t, result[0].name, "grpc-status")
+	}
+
+	_, too_many := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a", "1"}, {"b", "2"}, {"c", "3"}}, -1, false)
+	testing.expect(t, !too_many)
+	_, too_long := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a-very-long-header-name-indeed-yes", "1"}}, -1, false)
+	testing.expect(t, !too_long)
+}
+
+@(test)
+h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&r).kind == .None)
+	handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		return .Done
+	}
+	s: H2_Server
+	task := Task {
+		runtime = &r,
+	}
+	stream: Stream
+
+	testing.expect_value(t, h2_server_begin(nil, &task, &stream, {}, handler, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, nil, &stream, {}, handler, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, nil, {}, handler, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, nil, nil).kind, Error_Kind.Invalid_Config)
+	// The test thread runs no task.
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil).kind, Error_Kind.Wrong_Task)
+}
+
+// Calls on a server or tunnel that was never begun fail without touching
+// anything.
+@(test)
+h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
+	s: H2_Server
+	buffer: [4]u8
+	_, read := h2_request_read(&s, {}, buffer[:])
+	testing.expect_value(t, read.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_respond(&s, {}, nil).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_respond_trailers(&s, {}, nil).kind, Error_Kind.Not_Initialized)
+	tunnel: H2_Tunnel
+	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
+	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
+	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
+	h2_server_shutdown(&s, {})
+	h2_server_destroy(&s)
+
+	_, tunnel_read := h2_tunnel_read(&tunnel, buffer[:])
+	testing.expect_value(t, tunnel_read.kind, Error_Kind.Not_Initialized)
+	_, tunnel_write := h2_tunnel_write(&tunnel, buffer[:])
+	testing.expect_value(t, tunnel_write.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_tunnel_finish(&tunnel).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_tunnel_writable(&tunnel), 0)
+	bytes, fin := h2_tunnel_readable(&tunnel)
+	testing.expect(t, bytes == 0 && !fin)
+	h2_tunnel_reset(&tunnel, 8)
+	h2_tunnel_attach(&tunnel, nil, nil)
+}
+
+@(test)
+h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
+	a := Deadline{at = 10, epoch = 1}
+	b := Deadline{at = 20, epoch = 1}
+	testing.expect_value(t, h2_earlier(a, b), a)
+	testing.expect_value(t, h2_earlier(b, a), a)
+	testing.expect_value(t, h2_earlier({}, b), b)
+	testing.expect_value(t, h2_earlier(a, {}), a)
+	testing.expect_value(t, h2_earlier({}, {}), Deadline{})
+}
+
+// h2_server_shutdown keeps the first call's deadline, epoch included, as
+// server_shutdown and h3_listener_shutdown do: the drain uses it as given.
+@(test)
+h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	first := Deadline {
+		at    = deadline_after(&r, time.Hour).at,
+		epoch = r.epoch + 1,
+	}
+	h2_server_shutdown(s, first)
+	h2_server_shutdown(s, deadline_after(&r, time.Second))
+	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
+	testing.expect_value(t, s._drain, first)
+}
+
+// --- the driver's role options, for the client (plan 022) ---
+
+// A zero idle timeout means the connection never counts as idle.
+@(test)
+h2_driver_without_idle_timeout_has_no_idle_deadline :: proc(t: ^testing.T) {
+	d: H2_Driver
+	testing.expect_value(t, h2_driver_idle(&d), Deadline{})
+}
+
+// After the peer's end, input already read is fed while that moves; the
+// connection is finished once it is fed, stalls or the engine failed.
+@(test)
+h2_driver_feeds_read_input_before_finishing :: proc(t: ^testing.T) {
+	d: H2_Driver
+	input: [4]u8
+	d.engine_ready, d.peer_gone = true, true
+	d.ingress, d.ingress_len, d.fed = input[:], 4, true
+	testing.expect(t, !h2_driver_finished(&d), "unfed input that still moves")
+	d.fed = false
+	testing.expect(t, h2_driver_finished(&d), "unfed input that stalled")
+	d.fed, d.ingress_len = true, 0
+	testing.expect(t, h2_driver_finished(&d), "all input fed")
+	d.ingress_len, d.failed = 4, true
+	testing.expect(t, h2_driver_finished(&d), "a failed engine")
+}
+
+// A refused tunnel head closes the tunnel and hands its stream's events back
+// to the role.
+@(test)
+h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
+	state: H2_Tunnel_State
+	state.head_pending = true
+	h2_tunnel_head_received(&state, 200)
+	testing.expect(t, !state.head_pending && !state.closed && !state.refused, "a 2xx opens it")
+	state = {head_pending = true}
+	h2_tunnel_head_received(&state, 404)
+	testing.expect(t, state.closed && state.refused, "a 404 closes and refuses it")
+}
+
+// h2_tunnel_wake_at (plan 024): the connection wakes at the earliest deadline
+// of its attached steps, steps a tunnel once its deadline passed, and a past
+// deadline steps it at the next pass. A detached tunnel's deadline counts for
+// nothing.
+@(test)
+h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&r).kind == .None)
+
+	Seen :: struct {
+		steps: int,
+	}
+	step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
+		(cast(^Seen)user).steps += 1
+		return .Waiting
+	}
+	d: H2_Driver
+	d.runtime = &r
+	d.hooks = {
+		streams = proc(owner: rawptr) -> bool {return true},
+		tunnel = proc(owner: rawptr, state: ^H2_Tunnel_State) {},
+	}
+	// fin_sent keeps the readiness checks off the (absent) engine.
+	a := H2_Tunnel_State {
+		driver   = &d,
+		fin_sent = true,
+	}
+	b := a
+	tunnels := []^H2_Tunnel_State{&a, &b}
+	d.tunnels = tunnels
+	seen_a, seen_b: Seen
+	a.step, a.step_user = step, &seen_a
+	b.step, b.step_user = step, &seen_b
+
+	later := deadline_after(&r, time.Hour)
+	sooner := deadline_after(&r, time.Minute)
+	h2_tunnel_wake_set(&a, later)
+	h2_tunnel_wake_set(&b, sooner)
+	testing.expect_value(t, h2_driver_next_deadline(&d), sooner)
+	testing.expect(t, !h2_driver_tunnels(&d), "nothing is due yet")
+	testing.expect_value(t, seen_a.steps + seen_b.steps, 0)
+
+	// A past deadline is due at once and clears.
+	h2_tunnel_wake_set(&b, deadline_after(&r, 0))
+	testing.expect(t, b.dirty && b.wake_at == {})
+	testing.expect(t, h2_driver_tunnels(&d))
+	testing.expect_value(t, seen_b.steps, 1)
+	testing.expect_value(t, seen_a.steps, 0)
+	testing.expect_value(t, h2_driver_next_deadline(&d), later)
+
+	// A deadline that passes while armed steps the tunnel.
+	h2_tunnel_wake_set(&a, deadline_after(&r, 5 * time.Millisecond))
+	time.sleep(10 * time.Millisecond)
+	testing.expect(t, h2_driver_tunnels(&d))
+	testing.expect_value(t, seen_a.steps, 1)
+	testing.expect_value(t, a.wake_at, Deadline{})
+
+	// A detached step's deadline is ignored, and zero clears.
+	h2_tunnel_wake_set(&a, sooner)
+	a.step = nil
+	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
+	b.step = step
+	h2_tunnel_wake_set(&b, later)
+	h2_tunnel_wake_set(&b, {})
+	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
+}
+
+// A closing connection whose closed Stream cannot be waited on any more: its
+// teardown ends at once (stream_teardown), the Stream counts as settled and
+// the close step can finish; the driver never yields in a loop. Before plan
+// 036 it slept 10 ms between looks (STREAM_WAIT_RETRY).
+@(test)
+h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
+	yields, _, failed := run_on_task(t, proc(p: ^Wait_Probe) {
+		stream := new(Stream)
+		defer free(stream)
+		failing_wait_stream(stream)
+		pending := new(Stream_Bridge)
+		defer free(pending)
+		// Not quiescent: its close never completed.
+		stream._bridge = pending
+		d := new(H2_Driver)
+		defer free(d)
+		d.stream, d.runtime = stream, &p.r
+		d.closing, d.stream_closed = true, true
+		for _ in 0 ..< 8 {
+			if h2_driver_wait_closing(d, {}) == .Yield {
+				p.yields += 1
+			}
+		}
+		p.flag = d.stream_settled
+	})
+	testing.expectf(t, yields <= 1, "yielded %d times", yields)
+	testing.expect(t, failed, "the Stream counts as settled")
+}
+
+// A tunnel the server resets itself (a deadline, the handler abandoning it,
+// the connection ending, a cancel) reads .Closed, as a tunnel reset with
+// h2_tunnel_reset does. Before, h2_server_close marked every such reset as the
+// peer's, and the tunnel read .Cancelled, the kind a peer RST_STREAM gives.
+@(test)
+h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
+	_, error, peer := run_on_task(t, proc(p: ^Wait_Probe) {
+		s := new(H2_Server)
+		defer free(s)
+		d := &s._driver
+		d.task = &p.task
+		state := new(H2_Tunnel_State)
+		defer free(state)
+		state.driver = d
+		state.handle.stream_id = 1
+		tunnels := []^H2_Tunnel_State{state}
+		d.tunnels = tunnels
+		st := new(H2_Server_Stream)
+		defer free(st)
+		st.tunnel = state
+		st.handle = state.handle
+
+		h2_server_close(s, st, true)
+		tunnel := H2_Tunnel {
+			_driver = d,
+			_state  = state,
+			_handle = state.handle,
+		}
+		buffer: [4]u8
+		_, p.error = h2_tunnel_read(&tunnel, buffer[:])
+		p.flag = state.remote_reset
+		d.tunnels = nil
+	})
+	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect(t, !peer, "not marked as the peer's reset")
+}

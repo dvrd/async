@@ -2,7 +2,7 @@ package http2
 
 import rt "base:runtime"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(private = "file")
 crossing_config :: proc(role: Role) -> Config {

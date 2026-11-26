@@ -42,6 +42,11 @@ echo_check :: proc(c: ^Echo_Check) {
 	count, valid := wire_read(socket, received, until)
 	c.valid = valid && count == len(payload) && slice.equal(payload, received)
 }
+// copy_runtime copies the whole library tree (src/): the root composes the
+// capsules (connection, tls and the rest), and those import each other as
+// shared:async/<capsule>, so a vendored copy is all of src/ under a shared
+// collection named async. Unit tests stay behind; data files a capsule loads
+// with #load come along.
 copy_runtime :: proc(source, destination: string) {
 	require(os.make_directory_all(destination) == nil, "cannot make runtime copy")
 	files, error := os.read_directory_by_path(source, -1, context.allocator)
@@ -49,10 +54,13 @@ copy_runtime :: proc(source, destination: string) {
 	defer os.file_info_slice_delete(files, context.allocator)
 
 	for file in files {
-		if file.type == .Regular &&
-		   strings.has_suffix(file.name, ".odin") &&
-		   !strings.has_suffix(file.name, "_test.odin") {
-			require(os.copy_file(join(destination, file.name), file.fullpath) == nil, "runtime copy failed")
+		#partial switch file.type {
+		case .Directory:
+			copy_runtime(file.fullpath, join(destination, file.name))
+		case .Regular:
+			if !strings.has_suffix(file.name, "_test.odin") {
+				require(os.copy_file(join(destination, file.name), file.fullpath) == nil, "runtime copy failed")
+			}
 		}
 	}
 }
@@ -122,7 +130,18 @@ vendor_main :: proc() {
 	)
 	cpu := join(work, "jobs")
 	echo := join(work, "echo")
-	run({compiler(), "build", work, "-thread-count:1", fmt.tprintf("-out:%s", cpu)}, work, "build-cpu")
+	run(
+		{
+			compiler(),
+			"build",
+			work,
+			"-thread-count:1",
+			fmt.tprintf("-collection:shared=%s", join(work, "deps")),
+			fmt.tprintf("-out:%s", cpu),
+		},
+		work,
+		"build-cpu",
+	)
 	run({cpu}, work, "cpu")
 	run(
 		{
@@ -571,7 +590,9 @@ deadline_main :: proc() {
 
 	for source, index in ([]string{baseline, candidate}) {
 		name := "baseline" if index == 0 else "candidate"
-		copied := join(work, name)
+		// Each copy is its own shared collection, so its capsules resolve to it.
+		collection := join(work, name)
+		copied := join(collection, "async")
 		copy_runtime(source, copied)
 		entry := join(copied, "tests/e2e/testdata/deadline_load")
 		require(os.make_directory_all(entry) == nil, "deadline fixture folder")
@@ -588,6 +609,7 @@ deadline_main :: proc() {
 				"-o:speed",
 				"-thread-count:1",
 				"-warnings-as-errors",
+				fmt.tprintf("-collection:shared=%s", collection),
 				fmt.tprintf("-out:%s", binaries[index]),
 			},
 			work,
@@ -650,6 +672,7 @@ profile_run_main :: proc() {
 			"-warnings-as-errors",
 			"-define:ODIN_TEST_THREADS=1",
 			"-define:ODIN_TEST_NAMES=async.deadline_growth_profile",
+			fmt.tprintf("-collection:shared=%s", work),
 			fmt.tprintf("-out:%s", binary),
 		},
 		work,

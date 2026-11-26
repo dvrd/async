@@ -1,7 +1,7 @@
 package http2
 
 import "core:bytes"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 // Pure RFC9113 envelope decoding. Caller checks error before status. Nothing is
 // allocated or retained; incomplete input consumes0, a complete header consumes9.

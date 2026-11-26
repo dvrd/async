@@ -1,0 +1,352 @@
+// shared:async is the library's one import. It re-exports the runtime
+// (src/runtime) and the names its facades need, and composes the modules into
+// facades: transport, the per-protocol HTTP facades, and on top of them one
+// server (server.odin) and one client (client.odin) that pick the protocol.
+// Capsules never import this package (docs/architecture.md).
+//
+// Every re-export lives in this file, under one header per capsule. The
+// runtime's names keep their own; a capsule's names take its prefix (Budget_,
+// Owned_, Offload_, Http_ and HTTP_, Exchange_, H2_, H3_, QUIC_, Coding_, WS_,
+// TLS_), so they cannot collide with the runtime's or the facades'. A few
+// established names predate the rule and keep it: Signal, Scope_Tree, the
+// tls names a transport caller builds, Coding and coding_token. Every type a
+// public root declaration uses has a root name here; the harness fails the run
+// otherwise, and api/async.txt records the public names.
+package async
+
+// Relative, so the root builds under any collection name (vendored copies,
+// the fixture: collection).
+import rt "runtime"
+import tls_api "tls"
+import credential_store "tls/credentials/store"
+import "budget"
+import owned_api "owned"
+import signal_api "signal"
+import offload_api "offload"
+import http_api "http"
+import exchange_api "http/exchange"
+import http2_api "http/v2"
+import http3_api "http/v3"
+import quic_api "quic"
+import step_api "compress/step"
+import websocket_api "websocket"
+
+// ---- runtime (shared:async/runtime) ----
+// What a facade's caller needs. The reactor, kernel, scheduler, DNS wire codec,
+// lock-held helpers, platform probes and raw UDP stay public in
+// shared:async/runtime for the few hosts that drive them directly.
+
+// runtime/resolver.odin
+DNS_Family :: rt.DNS_Family
+DNS_Status :: rt.DNS_Status
+DNS_Error :: rt.DNS_Error
+DNS_Config :: rt.DNS_Config
+DNS_Workspace :: rt.DNS_Workspace
+DNS_Query :: rt.DNS_Query
+prepare_dns_ids :: rt.prepare_dns_ids
+begin_dns :: rt.begin_dns
+dns_results :: rt.dns_results
+finish_dns :: rt.finish_dns
+close_dns :: rt.close_dns
+DNS_Name :: rt.DNS_Name
+DNS_Connect :: rt.DNS_Connect
+begin_dns_connect :: rt.begin_dns_connect
+finish_dns_connect :: rt.finish_dns_connect
+close_dns_connect :: rt.close_dns_connect
+
+// runtime/runtime.odin
+Error_Kind :: rt.Error_Kind
+Error :: rt.Error
+Config :: rt.Config
+DEFAULT_CONFIG :: rt.DEFAULT_CONFIG
+Runtime :: rt.Runtime
+Deadline :: rt.Deadline
+init :: rt.init
+register :: rt.register
+spawn :: rt.spawn
+wake :: rt.wake
+register_group :: rt.register_group
+retire_group_unstarted :: rt.retire_group_unstarted
+cancel :: rt.cancel
+cancelled :: rt.cancelled
+unregister :: rt.unregister
+start :: rt.start
+run :: rt.run
+shutdown :: rt.shutdown
+join :: rt.join
+wait_idle :: rt.wait_idle
+task_state :: rt.task_state
+deadline_after :: rt.deadline_after
+sleep_until :: rt.sleep_until
+sleep_until_earlier :: rt.sleep_until_earlier
+destroy :: rt.destroy
+Task_State :: rt.Task_State
+Resume_Result :: rt.Resume_Result
+Task :: rt.Task
+Capacity :: rt.Capacity
+capacity :: rt.capacity
+reserve :: rt.reserve
+Reserve_Metrics :: rt.Reserve_Metrics
+reserve_measured :: rt.reserve_measured
+Runtime_Snapshot :: rt.Runtime_Snapshot
+runtime_snapshot :: rt.runtime_snapshot
+pin_current_task :: rt.pin_current_task
+is_current_task :: rt.is_current_task
+worker_thread_active :: rt.worker_thread_active
+
+// runtime/socket.odin
+Socket :: rt.Socket
+adopt :: rt.adopt
+listen :: rt.listen
+deadline_valid :: rt.deadline_valid
+accept :: rt.accept
+read :: rt.read
+write :: rt.write
+close_stream :: rt.close_stream
+close :: rt.close
+bound_endpoint :: rt.bound_endpoint
+Connecting_Socket :: rt.Connecting_Socket
+begin_connect :: rt.begin_connect
+finish_connect :: rt.finish_connect
+close_connect :: rt.close_connect
+connect_bound_endpoint :: rt.connect_bound_endpoint
+Datagram_Socket :: rt.Datagram_Socket
+adopt_udp :: rt.adopt_udp
+wait_stream :: rt.wait_stream
+wait_datagram :: rt.wait_datagram
+check_stream_owner :: rt.check_stream_owner
+Stream_Probe :: rt.Stream_Probe
+probe_stream :: rt.probe_stream
+
+// ---- tls (shared:async/tls, tls/credentials/store) ----
+// The transport facade's TLS and credential names (transport.odin, dial.odin,
+// accept.odin). A consumer builds trust roots, credentials and ticket keys with
+// these and never imports the tls capsule itself. The build-tagged
+// root_pool_*_darwin procedures stay inside the capsule.
+
+// tls/api.odin
+TLS_Error :: tls_api.Error
+TLS_General_Error :: tls_api.General_Error
+// Decides whether a dial may connect to host's resolved addresses (dial.odin
+// and the TLS capsule's dial_until). Returning false refuses every address;
+// user is Dial_Config.policy_user. It runs on the dialing task and must not
+// block.
+Address_Policy :: tls_api.Address_Policy
+Peer_Identity :: tls_api.Peer_Identity
+Client_Auth_Mode :: tls_api.Client_Auth_Mode
+Client_Auth_Config :: tls_api.Client_Auth_Config
+Server_Ticket_Config :: tls_api.Server_Ticket_Config
+Server_Ticket_Keys :: tls_api.Server_Ticket_Keys
+server_ticket_keys_init :: tls_api.server_ticket_keys_init
+server_ticket_keys_rotate :: tls_api.server_ticket_keys_rotate
+server_ticket_keys_destroy :: tls_api.server_ticket_keys_close
+Session :: tls_api.Session
+Session_Cache :: tls_api.Session_Cache
+Root_Pool :: tls_api.Root_Pool
+root_pool_parse :: tls_api.root_pool_parse
+root_pool_load_file :: tls_api.root_pool_load_file
+root_pool_load_system :: tls_api.root_pool_load_system
+root_pool_destroy :: tls_api.root_pool_destroy
+
+// tls/credentials/store
+Credential_Store :: credential_store.Store
+Credential_Error :: credential_store.Error
+
+// ---- budget (shared:async/budget) ----
+// The helpers built on budgets, owned chunks, signals and the offload pool are
+// in deferred.odin and coding.odin.
+
+// budget/scope.odin
+Budget_Scope :: budget.Scope
+Budget_Error :: budget.Error
+Budget_Lease :: budget.Lease
+Budget_Limits :: budget.Limits
+Budget_Cost :: budget.Cost
+Budget_Snapshot :: budget.Snapshot
+BUDGET_MAX_DEPTH :: budget.MAX_DEPTH
+budget_close :: budget.close
+budget_cost_of :: budget.cost_of
+budget_covers :: budget.covers
+budget_create_child :: budget.create_child
+budget_create_root :: budget.create_root
+budget_phase_of :: budget.phase_of
+budget_release :: budget.release
+budget_release_scope :: budget.release_scope
+budget_reserve :: budget.reserve
+budget_retain_scope :: budget.retain_scope
+budget_same_root :: budget.same_root
+budget_same_scope :: budget.same_scope
+budget_scope_of :: budget.scope_of
+budget_snapshot :: budget.snapshot
+budget_managed :: budget.managed
+
+// budget/allocator.odin
+Budget_Binding :: budget.Binding
+Budget_Allocator_Error :: budget.Allocator_Error
+budget_allocate :: budget.allocate
+budget_allocation_info :: budget.allocation_info
+budget_allocator :: budget.allocator
+budget_allocator_scope :: budget.allocator_scope
+budget_binding_create :: budget.create
+budget_is_managed_allocator :: budget.is_managed_allocator
+budget_binding_release :: budget.binding_release
+budget_retain_allocator :: budget.retain_allocator
+budget_stats :: budget.stats
+budget_allocate_pinned :: budget.allocate_pinned
+budget_pin_allocator :: budget.pin_allocator
+
+// budget/tree.odin
+Scope_Tree :: budget.Scope_Tree
+scope_tree_open_connection :: budget.scope_tree_open_connection
+scope_tree_share_connection :: budget.scope_tree_share_connection
+scope_tree_open_operation :: budget.scope_tree_open_operation
+scope_tree_adopt_operation :: budget.scope_tree_adopt_operation
+scope_tree_connection_allocator :: budget.scope_tree_connection_allocator
+scope_tree_close_operation :: budget.scope_tree_close_operation
+scope_tree_close :: budget.scope_tree_close
+
+// ---- owned (shared:async/owned) ----
+
+// owned/chunk.odin
+Owned_Chunk :: owned_api.Chunk
+Owned_Error :: owned_api.Error
+owned_allocate :: owned_api.allocate
+owned_copy_bounded :: owned_api.copy_bounded
+owned_destroy :: owned_api.destroy
+owned_move :: owned_api.move
+owned_take_dynamic :: owned_api.take_dynamic
+owned_valid :: owned_api.valid
+
+// ---- signal (shared:async/signal) ----
+
+// signal/signal.odin
+Signal :: signal_api.Signal
+signal_create :: signal_api.create
+signal_detach :: signal_api.detach
+signal_release :: signal_api.release
+signal_retain :: signal_api.retain
+signal_wake :: signal_api.wake
+
+// ---- offload (shared:async/offload) ----
+
+// offload/pool.odin
+Offload_Error :: offload_api.Error
+Offload_Handle :: offload_api.Handle
+Offload_Notification :: offload_api.Notification
+Offload_Pool :: offload_api.Pool
+Offload_Work :: offload_api.Work
+Offload_Work_Context :: offload_api.Work_Context
+offload_cancel :: offload_api.cancel
+offload_cancelled :: offload_api.cancelled
+offload_init :: offload_api.init
+offload_shutdown :: offload_api.shutdown
+offload_join :: offload_api.join
+offload_destroy :: offload_api.destroy
+offload_poll :: offload_api.poll
+offload_release :: offload_api.release
+offload_submit_scoped :: offload_api.submit_scoped
+
+// ---- http (shared:async/http) ----
+// The names a handler of the unified server (server.odin) or a caller of the
+// unified client (client.odin) needs, so a consumer never imports
+// shared:async/http itself: the request vocabulary, the protocol limits, the
+// status and method vocabulary, the validators, Alt-Svc and content codings.
+
+// http/http.odin
+Http_Request :: http_api.Request
+Http_Header :: http_api.Header
+Http_Method :: http_api.Method
+Http_URL :: http_api.URL
+Http_Error :: http_api.Error
+Http_Error_Kind :: http_api.Error_Kind
+Http_Response_Head :: http_api.Response_Head
+http_url_parse :: http_api.url_parse
+HTTP_MAX_HEADER_SIZE :: http_api.MAX_HEADER_SIZE
+HTTP_MAX_HEADERS :: http_api.MAX_HEADERS
+HTTP_MAX_BODY_SIZE :: http_api.MAX_BODY_SIZE
+HTTP_DEFAULT_MAX_BODY_SIZE :: http_api.DEFAULT_MAX_BODY_SIZE
+HTTP_MAX_REDIRECTS :: http_api.MAX_REDIRECTS
+Http_Status :: http_api.HTTP_Status
+http_status_text :: http_api.status_text
+http_method_text :: http_api.method_text
+http_header_name_valid :: http_api.header_name_valid
+http_header_value_valid :: http_api.header_value_valid
+http_request_body_allowed :: http_api.request_body_allowed
+
+// http/alt_svc.odin: an Alt-Svc header value, every alternative with clear,
+// ma and persist.
+Http_Alt_Svc :: http_api.Alt_Svc
+http_alt_svc_parse :: http_api.alt_svc_parse
+
+// http/coding.odin: the content codings coding.odin encodes and decodes. Named
+// for the coding helpers, before the prefix rule.
+// A content coding this library encodes and decodes: Identity, Gzip or Brotli.
+Coding :: http_api.Content_Coding
+// The coding's Content-Encoding token: "identity", "gzip" or "br".
+coding_token :: http_api.content_coding_token
+
+// ---- http/exchange (shared:async/http/exchange) ----
+
+// http/exchange/exchange.odin: a response body a handler produces. Named
+// Exchange_Body because Exchange alone would read as the client's exchange.
+Exchange_Body :: exchange_api.Exchange
+Exchange_State :: exchange_api.State
+Exchange_Config :: exchange_api.Config
+Exchange_Error :: exchange_api.Error
+Exchange_Error_Kind :: exchange_api.Error_Kind
+Exchange_Submit_Result :: exchange_api.Submit_Result
+exchange_init :: exchange_api.init
+exchange_respond :: exchange_api.respond
+exchange_submit :: exchange_api.submit
+exchange_finish :: exchange_api.finish
+exchange_head :: exchange_api.head
+exchange_cancel :: exchange_api.cancel
+exchange_fail :: exchange_api.fail
+exchange_destroy :: exchange_api.destroy
+
+// ---- http/v2 (shared:async/http/v2) ----
+
+// The engine's resource limits for one HTTP/2 connection (H2_Server_Config,
+// H2_Client_Config).
+H2_Limits :: http2_api.Limits
+// The engine's failure that H2_Failure.engine carries.
+H2_Engine_Error :: http2_api.Error
+
+// ---- http/v3 (shared:async/http/v3) ----
+// The names a host needs to configure a listener or a pool.
+
+H3_Idle_Config :: http3_api.Idle_Config
+H3_Qpack_Config :: http3_api.Qpack_Config
+H3_Request_Phases :: http3_api.Request_Phase_Policy
+// The client failure that H3_Failure.client carries.
+H3_Client_Error :: http3_api.Client_Error
+
+// ---- quic (shared:async/quic) ----
+// Retry tokens and stateless reset secrets a listener host keeps across
+// listeners (H3_Listener_Config).
+
+QUIC_Retry_Tokens :: quic_api.Retry_Tokens
+QUIC_Retry_Token_Error :: quic_api.Retry_Token_Error
+quic_retry_tokens_init :: quic_api.retry_tokens_init
+quic_retry_tokens_rotate :: quic_api.retry_tokens_rotate
+quic_retry_tokens_destroy :: quic_api.retry_tokens_destroy
+QUIC_Reset_Secrets :: quic_api.Reset_Secrets
+QUIC_Reset_Config :: quic_api.Reset_Config
+QUIC_Reset_Error :: quic_api.Reset_Error
+quic_reset_secrets_init :: quic_api.reset_secrets_init
+quic_reset_secrets_rotate :: quic_api.reset_secrets_rotate
+quic_reset_secrets_destroy :: quic_api.reset_secrets_destroy
+
+// ---- compress/step (shared:async/compress/step) ----
+// A Body_Decoder step's result and failure (coding.odin).
+
+Coding_Decode_Result :: step_api.Decode_Result
+Coding_Decode_Status :: step_api.Decode_Status
+Coding_Decode_Error :: step_api.Decode_Error
+
+// ---- websocket (shared:async/websocket) ----
+// The failures that WS_Close, WS_Refusal and ws_dial_failure carry.
+
+WS_Frame_Error :: websocket_api.Frame_Error
+WS_Message_Error :: websocket_api.Message_Error
+WS_Upgrade_Error :: websocket_api.Upgrade_Error

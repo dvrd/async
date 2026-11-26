@@ -5,7 +5,7 @@ package http2
 
 import rt "base:runtime"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(private = "file")
 Reset_Order_Pair :: struct {

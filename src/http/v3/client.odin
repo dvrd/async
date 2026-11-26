@@ -11,6 +11,7 @@ import clock "shared:async/quic/idle"
 import "core:mem"
 import "shared:async/quic"
 import "shared:async/quic/conn"
+import "shared:async/quic/harness"
 import "core:time"
 
 // QUIC HTTP/3 client over core:net/quic and this package's QPACK.
@@ -75,6 +76,8 @@ Client_Result :: struct {
 	reason_len:                          int,
 	altsvc:                              [160]u8,
 	altsvc_len:                          int,
+	// The peer's RESET_STREAM error code when it reset the response stream.
+	reset_code:                          Maybe(u64),
 }
 
 Pool_Slot :: struct {
@@ -88,11 +91,22 @@ Pool_Slot :: struct {
 	origin:                [256]u8,
 	origin_len:            int,
 	client:                ^Client,
+	// Who holds the lane, and how many times (pool_admit with a holder):
+	// a held lane is used, drained, evicted and maintained only by its
+	// holder, and pool_lookup skips it. Released by pool_exchange_end and
+	// when a tunnel leaves the lane.
+	holder:                rawptr,
+	holds:                 int,
 }
 
 Pool_Config :: struct {
-	max_lanes: int,
-	idle:      Idle_Config,
+	max_lanes:   int,
+	idle:        Idle_Config,
+	// Lane sockets are non-blocking and nothing waits: pool_exchange_begin,
+	// pool_exchange_step, pool_connect_begin and client_connect_poll drive
+	// lanes, and the blocking entry points (pool_exchange_request,
+	// pool_connect_open) refuse with .Invalid_Request.
+	nonblocking: bool,
 }
 Pool :: struct {
 	config:         Pool_Config,
@@ -128,6 +142,9 @@ Client_Stream :: struct {
 	id:                                          u64,
 	n, parsed:                                   int,
 	buf:                                         [8192]u8,
+	// The peer's RESET_STREAM error code, once it reset this stream. Kept
+	// here because the transport forgets the stream once it is reaped.
+	reset_code:                                  Maybe(u64),
 }
 
 Client :: struct {
@@ -240,6 +257,9 @@ Client :: struct {
 	have_status:                                                                  bool,
 	dead:                                                                         bool,
 	err:                                                                          Client_Error,
+	// The peer's RESET_STREAM error code when it reset the current request's
+	// stream (client_result's reset_code).
+	reset_code:                                                                   Maybe(u64),
 	handshakes:                                                                   int,
 	requests:                                                                     int,
 	next_bidi:                                                                    u64,
@@ -268,6 +288,12 @@ Client :: struct {
 	held:                                                                         [2048]u8,
 	held_n:                                                                       int,
 	saw_odcid:                                                                    bool,
+	// The lane's socket is non-blocking (Pool_Config.nonblocking).
+	nonblocking:                                                                  bool,
+	// The last client_pump found the socket empty (or did not read it).
+	recv_idle:                                                                    bool,
+	// An Upload_Source.next reported End.
+	upload_ended:                                                                 bool,
 }
 
 // Pool lanes are finite; pinned CONNECT/WebSocket owners are never evicted.
@@ -281,6 +307,7 @@ pool_pick :: proc(
 	ecn: bool = false,
 	roots_identity: [32]u8 = {},
 	tunnel: bool = false,
+	holder: rawptr = nil,
 ) -> (
 	index: int,
 	reuse: bool,
@@ -308,7 +335,17 @@ pool_pick :: proc(
 			continue
 		}
 
+		// A lane another holder drives is left alone: not used, not drained.
+		if slot.holds > 0 && (holder == nil || slot.holder != holder) {
+			continue
+		}
+
 		c := slot.client
+
+		// One exchange at a time on a lane: its request is one field.
+		if slot.holds > 0 && !tunnel && c != nil && c.request_queued {
+			continue
+		}
 
 		// A lane whose tunnel table is full cannot carry one more tunnel. It
 		// is healthy and keeps its tunnels; the new one goes to another lane.
@@ -350,6 +387,10 @@ pool_pick :: proc(
 		index = (pool.evict + offset) % limit
 		c := pool.slots[index].client
 
+		if pool.slots[index].holds > 0 {
+			continue
+		}
+
 		if !client_has_tunnels(c) && client_retire_ready(c) {
 			pool.evict = index + 1
 			return index, false
@@ -368,7 +409,7 @@ pool_pick :: proc(
 		index = (pool.evict + offset) % limit
 		c := pool.slots[index].client
 
-		if client_has_tunnels(c) {
+		if client_has_tunnels(c) || pool.slots[index].holds > 0 {
 			continue
 		}
 
@@ -402,6 +443,116 @@ pool_pick :: proc(
 	return -1, false
 }
 
+// Whether a request with these keys would reuse a lane now, without changing
+// the pool: pool_pick's match (origin, port, QPACK, ECN, roots identity, client
+// credentials and their generation, tunnel room) and its health check, read
+// only. Unlike pool_pick it drains no lane, hands out no slot and runs no
+// lane's timers: idle expiry is read from the clock. A lane with an exchange in
+// flight does not count. The credential generation is taken as pool_admit
+// takes it (a lease acquired, or retained from request.client_credential_lease,
+// then released). Use it to decide whether a request needs its name resolved.
+pool_lookup :: proc(
+	pool: ^Pool,
+	name: string,
+	port: int,
+	request: Client_Request,
+	roots: []^x509.Certificate,
+	tunnel := false,
+) -> bool {
+	if pool == nil || pool.draining || len(name) == 0 || len(name) > 256 || port <= 0 {
+		return false
+	}
+
+	limit := pool.config.max_lanes
+	if limit == 0 {
+		limit = DEFAULT_POOL_LANES
+	}
+	if limit < 1 || limit > POOL_CAP {
+		return false
+	}
+
+	generation: u64
+
+	if request.client_credentials != nil {
+		pin: credential_store.Lease
+		pin_error: credential_store.Error
+
+		if request.client_credential_lease != nil {
+			pin, pin_error = credential_store.retain(request.client_credentials, request.client_credential_lease^)
+		} else {
+			pin, pin_error = credential_store.acquire(request.client_credentials)
+		}
+
+		if pin_error.kind != .None {
+			return false
+		}
+
+		lease_generation, lease_error := credential_store.lease_generation(request.client_credentials, pin)
+		_ = credential_store.release(request.client_credentials, &pin)
+
+		if lease_error.kind != .None {
+			return false
+		}
+
+		generation = lease_generation
+	} else if request.client_credential_lease != nil {
+		return false
+	}
+
+	roots_identity := tls.quic_roots_identity(roots)
+	now := transport_now()
+
+	for i in 0 ..< limit {
+		slot := &pool.slots[i]
+		if !slot.used ||
+		   slot.port != port ||
+		   slot.qpack != request.qpack ||
+		   slot.ecn != request.ecn ||
+		   slot.roots_identity != roots_identity ||
+		   slot.client_credentials != request.client_credentials ||
+		   slot.credential_generation != generation ||
+		   string(slot.origin[:slot.origin_len]) != name {
+			continue
+		}
+
+		c := slot.client
+
+		if slot.holds > 0 || c == nil || c.dead || !c.authed || c.request_queued {
+			continue
+		}
+
+		if tunnel && client_tunnels_full(c) {
+			continue
+		}
+
+		if client_idle_expired(c, now) {
+			continue
+		}
+
+		if client_accepts_new(c) && client_stream_budget(c) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// client_timing_tick's expiry test without its side effects.
+client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
+	if c.adopted || c.early_started {
+		t := &c.transport
+		if !t.initialized || t.idle_expired {
+			return true
+		}
+		if t.phase == .Closed || t.phase == .Draining || t.phase == .Failed || t.want_close {
+			return false
+		}
+		return clock.expired(&t.idle, harness.base_pto(&t.model), now)
+	}
+
+	return clock.expired(&c.idle, 1000, now)
+}
+
 pool_close :: proc(pool: ^Pool) {
 	if pool == nil {
 		return
@@ -418,6 +569,8 @@ pool_close :: proc(pool: ^Pool) {
 		}
 
 		slot.used = false
+		slot.holder = nil
+		slot.holds = 0
 	}
 
 	// A closed pool is as good as new: a drain that preceded the close does
@@ -437,6 +590,8 @@ pool_admit :: proc(
 	deadline: time.Time,
 	pin: ^credential_store.Lease,
 	tunnel: bool = false,
+	reuse_only := false,
+	holder: rawptr = nil,
 ) -> (
 	slot: ^Pool_Slot,
 	reuse: bool,
@@ -475,7 +630,11 @@ pool_admit :: proc(
 	}
 
 	context.allocator = pool_allocator(pool)
-	_ = pool_maintain(pool, deadline)
+	// Reuse only touches no other lane: nothing is sent for this request
+	// unless a live lane takes it.
+	if !reuse_only {
+		_ = pool_maintain(pool, deadline)
+	}
 	index, picked := pool_pick(
 		pool,
 		name,
@@ -486,9 +645,18 @@ pool_admit :: proc(
 		request.ecn,
 		roots_identity,
 		tunnel,
+		holder,
 	)
 
-	for index < 0 && pool_has_retiring_lane(pool) && !pool.draining && time.diff(time.now(), deadline) > 0 {
+	if reuse_only && (index < 0 || !picked) {
+		return nil, false, .Capacity
+	}
+
+	// A non-blocking pool never waits for a draining lane: the caller retries.
+	for !reuse_only &&
+	    !pool.config.nonblocking &&
+	    index < 0 &&
+	    pool_has_retiring_lane(pool) && !pool.draining && time.diff(time.now(), deadline) > 0 {
 		if maintain_error := pool_maintain(pool, deadline); maintain_error != .None {
 			return nil, false, maintain_error
 		}
@@ -503,6 +671,7 @@ pool_admit :: proc(
 			request.ecn,
 			roots_identity,
 			tunnel,
+			holder,
 		)
 	}
 
@@ -541,6 +710,11 @@ pool_admit :: proc(
 	slot.credential_generation = generation
 	slot.used = true
 
+	if holder != nil {
+		slot.holder = holder
+		slot.holds += 1
+	}
+
 	return slot, picked, {}
 }
 
@@ -553,7 +727,8 @@ pool_exchange_request :: proc(
 	deadline: time.Time,
 ) -> Client_Result {
 	result: Client_Result
-	if !client_request_valid(request) || pool != nil && !idle_config_valid(pool.config.idle) {
+	if !client_request_valid(request) ||
+	   pool != nil && (!idle_config_valid(pool.config.idle) || pool.config.nonblocking) {
 		result.error = .Invalid_Request
 		return result
 	}
@@ -660,6 +835,7 @@ client_result :: proc(c: ^Client) -> Client_Result {
 	}
 
 	result.rejected = c.err == .Request_Rejected
+	result.reset_code = c.reset_code
 
 	if c.shutdown.received {
 		result.goaway = c.shutdown.received_id
@@ -791,7 +967,33 @@ client_start :: proc(
 	identity_pin: ^credential_store.Lease = nil,
 	idle_config: Idle_Config = {},
 ) -> bool {
+	if !client_start_open(c, address, name, roots, deadline, request, identity_pin, idle_config, false) {
+		return false
+	}
+	for !c.authed {
+		if !client_pump(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// client_start up to the first flight: the socket is made and the Initial
+// sent; the handshake goes on in client_pump. A non-blocking client gets a
+// non-blocking socket and no receive timeout.
+client_start_open :: proc(
+	c: ^Client,
+	address: net.Endpoint,
+	name: string,
+	roots: []^x509.Certificate,
+	deadline: time.Time,
+	request: ^Client_Request,
+	identity_pin: ^credential_store.Lease,
+	idle_config: Idle_Config,
+	nonblocking: bool,
+) -> bool {
 	c^ = {}
+	c.nonblocking = nonblocking
 	if !idle_config_valid(idle_config) {
 		return client_fail(c, .Invalid_Request, "idle config")
 	}
@@ -873,7 +1075,11 @@ client_start :: proc(
 	if net.bind(socket, bind_address) != .None {
 		return client_fail(c, .Network, "bind")
 	}
-	if net.set_option(socket, .Receive_Timeout, 40 * time.Millisecond) != nil {
+	if nonblocking {
+		if net.set_blocking(socket, false) != nil {
+			return client_fail(c, .Network, "nonblocking")
+		}
+	} else if net.set_option(socket, .Receive_Timeout, 40 * time.Millisecond) != nil {
 		return client_fail(c, .Network, "timeout")
 	}
 	if !client_send_initial(c) {
@@ -884,26 +1090,32 @@ client_start :: proc(
 			return false
 		}
 	}
-	for !c.authed {
-		if !client_pump(c) {
-			return false
-		}
-	}
 	return true
 }
 
 client_request :: proc(c: ^Client, request: Client_Request, deadline: time.Time) -> bool {
+	if !client_request_open(c, request, deadline) {
+		return false
+	}
+
+	for !c.response_ready {
+		if !client_pump(c) {
+			return false
+		}
+	}
+
+	return c.err == .None
+}
+
+// client_request without waiting: the request is queued on its stream (or,
+// sent as early data, already is) and client_pump carries it. False when it
+// could not be queued; c.err says why.
+client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.Time) -> bool {
 	if c.early_request_queued {
 		c.early_request_queued = false
 		c.deadline = deadline
 
-		for !c.response_ready {
-			if !client_pump(c) {
-				return false
-			}
-		}
-
-		return c.err == .None
+		return true
 	}
 
 	method, path := request.method, request.target
@@ -915,12 +1127,14 @@ client_request :: proc(c: ^Client, request: Client_Request, deadline: time.Time)
 	c.request_at = 0
 	c.request_body_at = 0
 	c.upload_read = 0
+	c.upload_ended = false
 	c.request_fin = false
 	c.request_trailers_sent = false
 	c.trailer_count = 0
 	c.trailer_bytes = 0
 	c.err = .None
 	c.reason_len = 0
+	c.reset_code = nil
 	// Nothing of the previous exchange is reported for this one, whichever
 	// way it ends.
 	c.request_on_wire = false
@@ -999,16 +1213,12 @@ client_request :: proc(c: ^Client, request: Client_Request, deadline: time.Time)
 	stream.id = c.want_id
 	c.requests += 1
 
-	for !c.response_ready {
-		if !client_pump(c) {
-			return false
-		}
-	}
-
-	return c.err == .None
+	return true
 }
 
 client_pump :: proc(c: ^Client) -> bool {
+	c.recv_idle = false
+
 	if c.dead {
 		return false
 	}
@@ -1071,6 +1281,7 @@ client_pump :: proc(c: ^Client) -> bool {
 	}
 
 	if c.response_ready && !client_has_tunnels(c) && !client_shutdown_pending(c) {
+		c.recv_idle = true
 		return true
 	}
 
@@ -1085,6 +1296,8 @@ client_pump :: proc(c: ^Client) -> bool {
 	n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
 	// Linux reports a receive timeout as EAGAIN, which is Would_Block.
 	if rerr == .Timeout || rerr == .Would_Block || rerr == .Interrupted {
+		c.recv_idle = true
+
 		if c.early_started && !c.finished_sent {
 			if !client_early_drive(c) {
 				return false
@@ -2351,6 +2564,14 @@ Client_Connect :: struct {
 	header_count:    int,
 	wire:            [8192]u8,
 	wire_n, wire_at: int,
+	// pool_connect_begin: the lane has not reached the point where the
+	// stream opens. request is borrowed until then.
+	opening:         bool,
+	request:         Client_Request,
+	// The lane the tunnel holds (pool_admit with a holder), released when
+	// the tunnel leaves the lane.
+	slot:            ^Pool_Slot,
+	holder:          rawptr,
 }
 client_has_tunnels :: proc(c: ^Client) -> bool {
 	if c != nil {
@@ -2387,9 +2608,24 @@ extended_client_detach :: proc(c: ^Client) {
 			t.stream.cancelled = true
 			t.stream.transport = nil
 			t.owner = nil
+			client_connect_release(t)
 			t = nil
 		}
 	}
+}
+
+// Gives back the tunnel's hold on its lane.
+client_connect_release :: proc(t: ^Client_Connect) {
+	if t.slot != nil && t.holder != nil && t.slot.holder == t.holder && t.slot.holds > 0 {
+		t.slot.holds -= 1
+		if t.slot.holds == 0 {
+			t.slot.holder = nil
+		}
+	}
+	t.slot = nil
+	t.holder = nil
+	t.opening = false
+	t.request = {}
 }
 client_connect_abort :: proc(t: ^Client_Connect) {
 	if t == nil {
@@ -2457,7 +2693,7 @@ client_connect_finish :: proc(t: ^Client_Connect, deadline: time.Time) -> Client
 }
 extended_client_pump :: proc(c: ^Client) -> bool {
 	for t in c.tunnels {
-		if t == nil {
+		if t == nil || t.opening {
 			continue
 		}
 
@@ -2511,6 +2747,10 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 	s.connect_backpressure = false
 
 	if conn.receive_reset(&c.transport, s.id) {
+		if code, ok := conn.receive_reset_error(&c.transport, s.id); ok {
+			s.reset_code = code
+			t.stream.reset_code = code
+		}
 		t.stream.cancelled = true
 		s.discard = true
 		return true, true
@@ -2721,38 +2961,13 @@ pool_connect_open :: proc(
 	deadline: time.Time,
 	tunnel: ^Client_Connect,
 ) -> Client_Error {
-	if pool == nil ||
-	   tunnel == nil ||
-	   tunnel.owner != nil ||
-	   len(name) == 0 ||
-	   len(name) > 256 ||
-	   address.port <= 0 ||
-	   request.method != "CONNECT" ||
-	   request.protocol == "" ||
-	   len(request.authority) == 0 ||
-	   len(request.authority) > 300 ||
-	   len(request.body) > 0 ||
-	   request.upload != nil ||
-	   len(request.trailers) > 0 ||
-	   !qpack_config_valid(request.qpack) ||
-	   len(request.headers) > 58 {
+	if pool == nil || pool.config.nonblocking || tunnel == nil || tunnel.owner != nil {
 		return .Invalid_Request
-	}
-
-	// A deadline the caller let pass costs nothing: no connection is touched.
-	if time.diff(time.now(), deadline) <= 0 {
-		return .Deadline
 	}
 	fields: [64]Field
-	fields[0] = {":method", "CONNECT", false}
-	fields[1] = {":protocol", request.protocol, false}
-	fields[2] = {":scheme", "https", false}
-	fields[3] = {":authority", request.authority, false}
-	fields[4] = {":path", request.target, false}
-	copy(fields[5:], request.headers)
-	count := 5 + len(request.headers)
-	if section_check(fields[:count], .Request, true).kind != .None {
-		return .Invalid_Request
+	count, checked := pool_connect_check(address, name, request, deadline, fields[:])
+	if checked != .None {
+		return checked
 	}
 	pin: credential_store.Lease
 	defer if request.client_credentials != nil {
@@ -2782,58 +2997,15 @@ pool_connect_open :: proc(
 			return c.err
 		}
 	}
-	if !c.connect_allowed {
-		return .Invalid_Request
-	}
-	if !client_accepts_new(c) {
-		return .Request_Rejected
-	}
-	if conn.stream_admission(&c.transport, c.next_bidi) != .None {
-		return .Capacity
-	}
-	free_slot := -1
-	for entry, i in c.tunnels {
-		if entry == nil {
-			free_slot = i
-			break
-		}
-	}
-	if free_slot < 0 {
-		return .Capacity
-	}
-	id := c.next_bidi
-	c.next_bidi += 4
-	s := client_stream(c, id)
-	if s == nil {
-		c.next_bidi -= 4
-		return .Capacity
-	}
-	s^ = {
-		used = true,
-		id   = id,
-	}
-	tunnel^ = {
-		owner = c,
-		stream = {transport = &c.transport, id = id},
+	tunnel^ = {}
+	if e := client_connect_start(c, tunnel, fields[:count]); e != .None {
+		client_connect_abort(tunnel)
+		return e
 	}
 	committed := false
 	defer if !committed {
 		client_connect_abort(tunnel)
 	}
-	block: [7000]u8
-	if e := qpack_prepare_fields(&c.qpack, &c.enc, &c.encoder_out, fields[:count]); e.kind != .None {
-		return .Protocol
-	}
-	bn, be := headers_encode(&c.enc, id, block[:], fields[:count], .Request, true)
-	if be.kind != .None {
-		return .Invalid_Request
-	}
-	n, fe := frame_encode(tunnel.wire[:], FRAME_HEADERS, block[:bn])
-	if fe.kind != .None {
-		return .Invalid_Request
-	}
-	tunnel.wire_n = n
-	c.tunnels[free_slot] = tunnel
 	for !tunnel.ready {
 		// The caller may give up while the server has not answered yet.
 		if request.cancel != nil && request.cancel(request.cancel_data) {
@@ -2854,6 +3026,116 @@ pool_connect_open :: proc(
 	return .None
 }
 
+// The checks pool_connect_open and pool_connect_begin make before a lane is
+// touched, and the request's field section in fields.
+pool_connect_check :: proc(
+	address: net.Endpoint,
+	name: string,
+	request: Client_Request,
+	deadline: time.Time,
+	fields: []Field,
+) -> (
+	int,
+	Client_Error,
+) {
+	if len(name) == 0 ||
+	   len(name) > 256 ||
+	   address.port <= 0 ||
+	   request.method != "CONNECT" ||
+	   request.protocol == "" ||
+	   len(request.authority) == 0 ||
+	   len(request.authority) > 300 ||
+	   len(request.body) > 0 ||
+	   request.upload != nil ||
+	   len(request.trailers) > 0 ||
+	   !qpack_config_valid(request.qpack) ||
+	   len(request.headers) > 58 ||
+	   len(fields) < 5 + len(request.headers) {
+		return 0, .Invalid_Request
+	}
+
+	// A deadline the caller let pass costs nothing: no connection is touched.
+	if time.diff(time.now(), deadline) <= 0 {
+		return 0, .Deadline
+	}
+	fields[0] = {":method", "CONNECT", false}
+	fields[1] = {":protocol", request.protocol, false}
+	fields[2] = {":scheme", "https", false}
+	fields[3] = {":authority", request.authority, false}
+	fields[4] = {":path", request.target, false}
+	copy(fields[5:], request.headers)
+	count := 5 + len(request.headers)
+	if section_check(fields[:count], .Request, true).kind != .None {
+		return 0, .Invalid_Request
+	}
+
+	return count, .None
+}
+
+// Opens the tunnel's stream on an adopted lane whose SETTINGS arrived and
+// queues its HEADERS. A tunnel registered while it was opening keeps its
+// entry; otherwise it takes a free one. On failure the tunnel is left as it
+// was given (the caller aborts it).
+client_connect_start :: proc(c: ^Client, tunnel: ^Client_Connect, fields: []Field) -> Client_Error {
+	if !c.connect_allowed {
+		return .Invalid_Request
+	}
+	if !client_accepts_new(c) {
+		return .Request_Rejected
+	}
+	if conn.stream_admission(&c.transport, c.next_bidi) != .None {
+		return .Capacity
+	}
+	entry := -1
+	for t, i in c.tunnels {
+		if t == tunnel {
+			entry = i
+			break
+		}
+	}
+	if entry < 0 {
+		for t, i in c.tunnels {
+			if t == nil {
+				entry = i
+				break
+			}
+		}
+	}
+	if entry < 0 {
+		return .Capacity
+	}
+	id := c.next_bidi
+	c.next_bidi += 4
+	s := client_stream(c, id)
+	if s == nil {
+		c.next_bidi -= 4
+		return .Capacity
+	}
+	s^ = {
+		used = true,
+		id   = id,
+	}
+	tunnel.owner = c
+	tunnel.opening = false
+	tunnel.stream = {transport = &c.transport, id = id}
+	c.tunnels[entry] = tunnel
+	block: [7000]u8
+	if e := qpack_prepare_fields(&c.qpack, &c.enc, &c.encoder_out, fields); e.kind != .None {
+		return .Protocol
+	}
+	bn, be := headers_encode(&c.enc, id, block[:], fields, .Request, true)
+	if be.kind != .None {
+		return .Invalid_Request
+	}
+	n, fe := frame_encode(tunnel.wire[:], FRAME_HEADERS, block[:bn])
+	if fe.kind != .None {
+		return .Invalid_Request
+	}
+	tunnel.wire_n = n
+
+	return .None
+}
+
 client_connect_settings :: proc(c: ^Client) -> bool {
 	for &s in c.streams {
 		if s.used && s.opened && s.class == .Control && s.message.settings_seen {
@@ -2865,6 +3147,39 @@ client_connect_settings :: proc(c: ^Client) -> bool {
 }
 // Removes a gracefully finished handle without issuing RESET_STREAM. Stream
 // tombstones remain in the client so late FIN/DATA cannot become another request.
+// The tunnel belongs to a live lane: pool_connect_open succeeded and neither
+// side has detached it.
+client_connect_open :: proc(t: ^Client_Connect) -> bool {
+	return t != nil && t.owner != nil
+}
+
+// The tunnel's byte stream, for connect_read, connect_write and
+// connect_stream_status.
+client_connect_stream :: proc(t: ^Client_Connect) -> ^Connect_Stream {
+	if t == nil {
+		return nil
+	}
+
+	return &t.stream
+}
+
+// The final response status and its regular fields (pseudo-fields left out),
+// once the server answered; zero and nil before. The fields live in t.
+client_connect_headers :: proc(t: ^Client_Connect) -> (status: int, headers: []Field) {
+	if t == nil || !t.ready {
+		return 0, nil
+	}
+
+	fields := t.headers[:t.header_count]
+	first := 0
+
+	for first < len(fields) && len(fields[first].name) > 0 && fields[first].name[0] == ':' {
+		first += 1
+	}
+
+	return t.status, fields[first:]
+}
+
 client_connect_detach :: proc(t: ^Client_Connect) {
 	if t == nil {
 		return
@@ -2888,6 +3203,7 @@ client_connect_detach :: proc(t: ^Client_Connect) {
 
 	t.owner = nil
 	t.stream.transport = nil
+	client_connect_release(t)
 }
 
 CONNECT_BUFFER :: 8192
@@ -2917,6 +3233,10 @@ Connect_Stream :: struct {
 	input_n, output_n, output_at:                                 int,
 	remote_fin, local_fin, fin_sent, cancelled, failed, accepted: bool,
 	app_done, dropped:                                            bool,
+	// A client tunnel's: the peer's RESET_STREAM error code, once it reset the
+	// stream (cancelled is set then too). Kept here: the transport forgets the
+	// stream once it is reaped.
+	reset_code:                                                   Maybe(u64),
 	// The peer opened this stream or has sent on it.
 	peer_known:                                                   bool,
 	frame_remaining, frame_type:                                  u64,
@@ -2999,6 +3319,12 @@ connect_finish :: proc(s: ^Connect_Stream) -> Connect_IO_Status {
 	return .None
 }
 connect_reset :: proc(s: ^Connect_Stream) {
+	connect_reset_code(s, u64(Error_Code.H3_Request_Cancelled))
+}
+
+// connect_reset with the application error code sent in RESET_STREAM and
+// STOP_SENDING.
+connect_reset_code :: proc(s: ^Connect_Stream, code: u64) {
 	if s == nil {
 		return
 	}
@@ -3011,11 +3337,43 @@ connect_reset :: proc(s: ^Connect_Stream) {
 	// for a stream-state error of the connection (see client_exchange_error).
 	if s.transport != nil {
 		if s.peer_known {
-			_ = conn.stop_sending_with_error(s.transport, s.id, u64(Error_Code.H3_Request_Cancelled))
+			_ = conn.stop_sending_with_error(s.transport, s.id, code)
 		}
 
-		_ = conn.reset_stream_with_error(s.transport, s.id, u64(Error_Code.H3_Request_Cancelled))
+		_ = conn.reset_stream_with_error(s.transport, s.id, code)
 	}
+}
+
+// A tunnel's state without reaching into its fields. readable: octets
+// connect_read returns now. writable: octets a loop of connect_write accepts
+// now, counting the compaction connect_write does and the frame header each
+// call spends. remote_fin: the peer ended its side (input may still be
+// readable). cancelled: the stream was reset, either way.
+connect_stream_status :: proc(s: ^Connect_Stream) -> (readable, writable: int, remote_fin, cancelled: bool) {
+	if s == nil {
+		return 0, 0, false, true
+	}
+
+	readable = s.input_n
+	remote_fin = s.remote_fin
+	cancelled = s.cancelled || s.transport == nil
+
+	if cancelled || s.failed || s.local_fin {
+		return
+	}
+
+	// connect_write compacts the queue first, then frames at most 1024 octets
+	// a call into the room left after a 4-octet allowance.
+	room := len(s.output) - (s.output_n - s.output_at)
+
+	for room > 4 {
+		count := min(1024, room - 4)
+		length, _ := varint_size(u64(count))
+		writable += count
+		room -= count + 1 + length
+	}
+
+	return
 }
 connect_flush :: proc(s: ^Connect_Stream) -> bool {
 	if s.cancelled || s.failed || s.transport == nil {

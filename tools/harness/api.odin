@@ -1,0 +1,585 @@
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+
+// The public root API: every top-level declaration of src/*.odin that is not
+// @(private), which a consumer names through shared:async alone. Two checks
+// guard it in every test run:
+//
+// - root_names_valid: a public root declaration (a procedure signature, a
+//   struct field, a union variant, a constant's value) may use a capsule's
+//   type pkg.Name only when the root aliases it (X :: pkg.Name), so a consumer
+//   can name everything a root signature hands it. Fields whose name starts
+//   with _ are skipped: they are internal by convention. Types are not
+//   followed through: an alias's own fields are reached by implicit
+//   selectors, so they need no root name.
+// - api_snapshot_valid: the public names, each with its kind and the first
+//   line of its declaration, match the committed api/async.txt, so a change to
+//   the public API is a visible diff. task api:update rewrites the file.
+//
+// Only top-level declarations at column 0 count: a declaration inside a
+// top-level when block is not listed.
+
+API_SNAPSHOT :: "api/async.txt"
+API_SNAPSHOT_HEADER :: "# The public names of shared:async (src/*.odin): name, kind, first line.\n# task test fails when it differs from the tree; task api:update rewrites it.\n"
+
+Root_Declaration :: struct {
+	name, kind, first, file: string,
+	// The part a caller sees: a procedure's signature, a type's body or a
+	// constant's value. Empty for an alias.
+	visible:                 string,
+	private:                 bool,
+}
+
+Root_Use :: struct {
+	file, declaration, package_name, key: string,
+}
+
+Root_API :: struct {
+	declarations: [dynamic]Root_Declaration,
+	uses:         [dynamic]Root_Use,
+	// Capsule path "." name -> the root alias that names it.
+	aliases:      map[string]string,
+}
+
+api_ident_byte :: proc(c: u8) -> bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// api_clean blanks comments, and string and rune literals when blank_strings
+// is set, keeping every newline so offsets and lines stay aligned.
+api_clean :: proc(source: string, blank_strings: bool) -> string {
+	out := transmute([]u8)strings.clone(source)
+	n := len(out)
+	i := 0
+
+	for i < n {
+		c := out[i]
+
+		if c == '/' && i + 1 < n && out[i + 1] == '/' {
+			for i < n && out[i] != '\n' {
+				out[i] = ' '
+				i += 1
+			}
+		} else if c == '/' && i + 1 < n && out[i + 1] == '*' {
+			depth := 0
+
+			for i < n {
+				if out[i] == '/' && i + 1 < n && out[i + 1] == '*' {
+					depth += 1
+					out[i], out[i + 1] = ' ', ' '
+					i += 2
+				} else if out[i] == '*' && i + 1 < n && out[i + 1] == '/' {
+					depth -= 1
+					out[i], out[i + 1] = ' ', ' '
+					i += 2
+
+					if depth == 0 {
+						break
+					}
+				} else {
+					if out[i] != '\n' {
+						out[i] = ' '
+					}
+
+					i += 1
+				}
+			}
+		} else if c == '"' || c == '\'' || c == '`' {
+			i += 1
+
+			for i < n && out[i] != c {
+				if c != '`' && out[i] == '\\' && i + 1 < n {
+					if blank_strings {
+						out[i] = ' '
+
+						if out[i + 1] != '\n' {
+							out[i + 1] = ' '
+						}
+					}
+
+					i += 2
+					continue
+				}
+
+				if blank_strings && out[i] != '\n' {
+					out[i] = ' '
+				}
+
+				i += 1
+			}
+
+			i += 1
+		} else {
+			i += 1
+		}
+	}
+
+	return string(out)
+}
+
+// api_extent returns where the visible part of a declaration that starts at
+// from ends, and where the whole declaration ends: after a procedure's body,
+// after a type's closing brace, or at the first newline outside brackets.
+api_extent :: proc(text: string, from: int, procedure: bool) -> (visible, end: int) {
+	round, square, curly := 0, 0, 0
+
+	for i := from; i < len(text); i += 1 {
+		switch text[i] {
+		case '(':
+			round += 1
+		case ')':
+			round -= 1
+		case '[':
+			square += 1
+		case ']':
+			square -= 1
+		case '{':
+			if procedure && round == 0 && square == 0 && curly == 0 {
+				depth := 0
+
+				for j := i; j < len(text); j += 1 {
+					if text[j] == '{' {
+						depth += 1
+					} else if text[j] == '}' {
+						depth -= 1
+
+						if depth == 0 {
+							return i, j
+						}
+					}
+				}
+
+				return i, len(text)
+			}
+
+			curly += 1
+		case '}':
+			curly -= 1
+		case '-':
+			if procedure && round == 0 && curly == 0 && strings.has_prefix(text[i:], "---") {
+				return i, i + 3
+			}
+		case '\n':
+			if round == 0 && square == 0 && curly == 0 {
+				return i, i
+			}
+		}
+	}
+
+	return len(text), len(text)
+}
+
+// api_word reports whether text starts with word as a whole identifier.
+api_word :: proc(text, word: string) -> bool {
+	return strings.has_prefix(text, word) && (len(text) == len(word) || !api_ident_byte(text[len(word)]))
+}
+
+// api_kind classifies a declaration by the text after its :: or :.
+api_kind :: proc(value: string, variable: bool) -> (kind: string, procedure: bool) {
+	if variable {
+		return "var", false
+	}
+
+	rest := strings.trim_left(value, " \t")
+	directive := ""
+
+	for strings.has_prefix(rest, "#") {
+		word := 1
+
+		for word < len(rest) && api_ident_byte(rest[word]) {
+			word += 1
+		}
+
+		directive = rest[:word]
+		rest = strings.trim_left(rest[word:], " \t")
+	}
+
+	switch {
+	case api_word(rest, "proc"):
+		if strings.has_prefix(strings.trim_left(rest[4:], " \t"), "{") {
+			return "proc", false // a procedure group
+		}
+
+		return "type" if directive == "#type" else "proc", true
+	case api_word(rest, "struct"):
+		return "struct", false
+	case api_word(rest, "union"):
+		return "union", false
+	case api_word(rest, "enum"):
+		return "enum", false
+	case api_word(rest, "bit_field"):
+		return "bit_field", false
+	case api_word(rest, "distinct"), api_word(rest, "bit_set"), api_word(rest, "matrix"), api_word(rest, "map"), strings.has_prefix(rest, "["), strings.has_prefix(rest, "^"):
+		return "type", false
+	}
+
+	line := rest
+
+	if newline := strings.index_byte(line, '\n'); newline >= 0 {
+		line = line[:newline]
+	}
+
+	line = strings.trim_right(line, " \t\r")
+
+	if _, _, qualified := api_qualified(line); qualified || api_identifier(line) {
+		return "alias", false
+	}
+
+	return "const", false
+}
+
+api_identifier :: proc(text: string) -> bool {
+	if text == "" || (text[0] >= '0' && text[0] <= '9') {
+		return false
+	}
+
+	for i in 0 ..< len(text) {
+		if !api_ident_byte(text[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// api_qualified splits an alias target pkg.Name.
+api_qualified :: proc(text: string) -> (pkg, name: string, ok: bool) {
+	dot := strings.index_byte(text, '.')
+
+	if dot < 0 || !api_identifier(text[:dot]) || !api_identifier(text[dot + 1:]) {
+		return "", "", false
+	}
+
+	return text[:dot], text[dot + 1:], true
+}
+
+// api_capsule_path returns the capsule an import selects, or false for core:,
+// base:, vendor: and other libraries.
+api_capsule_path :: proc(path: string) -> (string, bool) {
+	prefix :: "shared:" + LIBRARY + "/"
+
+	if strings.has_prefix(path, prefix) {
+		return path[len(prefix):], true
+	}
+
+	return path, !strings.contains_rune(path, ':')
+}
+
+// api_internal_field reports a line that declares a field or parameter whose
+// name starts with _.
+api_internal_field :: proc(line: string) -> bool {
+	rest := strings.trim_left(line, " \t")
+
+	if !strings.has_prefix(rest, "_") {
+		return false
+	}
+
+	i := 0
+
+	for i < len(rest) && api_ident_byte(rest[i]) {
+		i += 1
+	}
+
+	rest = strings.trim_left(rest[i:], " \t")
+
+	return strings.has_prefix(rest, ":") || strings.has_prefix(rest, ",")
+}
+
+// root_api_parse reads the top-level declarations of the root package.
+root_api_parse :: proc(root: string) -> Root_API {
+	api: Root_API
+	source := join(root, "src")
+	files, error := os.read_directory_by_path(source, -1, context.allocator)
+
+	if error != nil {
+		stop(2, "Cannot read %s", source)
+	}
+
+	defer os.file_info_slice_delete(files, context.allocator)
+
+	for file in files {
+		if file.type == .Directory || !strings.has_suffix(file.name, ".odin") || strings.has_suffix(file.name, "_test.odin") {
+			continue
+		}
+
+		data, read_error := os.read_entire_file(file.fullpath, context.allocator)
+
+		if read_error != nil {
+			stop(2, "Cannot read %s", file.fullpath)
+		}
+
+		root_api_parse_file(&api, strings.clone(file.name), string(data))
+	}
+
+	return api
+}
+
+root_api_parse_file :: proc(api: ^Root_API, name, source: string) {
+	code := api_clean(source, false)
+	bare := api_clean(source, true)
+	imports: map[string]string
+	file_private := false
+
+	remaining := code
+
+	for line in strings.split_lines_iterator(&remaining) {
+		if strings.has_prefix(line, "#+private") {
+			file_private = true
+		}
+
+		if path, found := import_path(line); found {
+			if capsule, ok := api_capsule_path(path); ok {
+				rest := strings.trim_space(strings.trim_prefix(strings.trim_left(line, " \t"), "import"))
+				local := capsule[strings.last_index_byte(capsule, '/') + 1:]
+
+				if !strings.has_prefix(rest, "\"") {
+					local = rest[:strings.index_any(rest, " \t")]
+				}
+
+				imports[local] = capsule
+			}
+		}
+	}
+
+	private := false
+	p := 0
+
+	for p < len(bare) {
+		line_end := strings.index_byte(bare[p:], '\n')
+		line_end = len(bare) if line_end < 0 else p + line_end
+		line := bare[p:line_end]
+
+		if strings.has_prefix(line, "@(") {
+			private ||= strings.contains(line, "private")
+			p = line_end + 1
+			continue
+		}
+
+		length := 0
+
+		for length < len(line) && api_ident_byte(line[length]) {
+			length += 1
+		}
+
+		value := -1
+		variable := false
+
+		if length > 0 && !(line[0] >= '0' && line[0] <= '9') {
+			k := length
+
+			for k < len(line) && (line[k] == ' ' || line[k] == '\t') {
+				k += 1
+			}
+
+			if k + 1 < len(line) && line[k] == ':' && line[k + 1] == ':' {
+				value = k + 2
+			} else if k < len(line) && line[k] == ':' {
+				value, variable = k + 1, true
+			}
+		}
+
+		if value < 0 || line[:length] == "package" || line[:length] == "import" {
+			private = false
+			_, end := api_extent(bare, p, false)
+			next := strings.index_byte(bare[end:], '\n') if end < len(bare) else -1
+			p = len(bare) if next < 0 else end + next + 1
+			continue
+		}
+
+		start := p + value
+		kind, procedure := api_kind(bare[start:], variable)
+		visible, end := api_extent(bare, start, procedure)
+		first := strings.trim_space(code[start:min(visible, line_end)])
+		first = strings.trim_space(strings.trim_suffix(first, "{"))
+		declaration := Root_Declaration {
+			name    = strings.clone(line[:length]),
+			kind    = kind,
+			first   = strings.clone(first),
+			file    = name,
+			private = private || file_private,
+		}
+
+		target := strings.trim_space(bare[start:line_end])
+
+		if kind == "alias" {
+			if pkg, target_name, qualified := api_qualified(target); qualified && !declaration.private {
+				if path, capsule := imports[pkg]; capsule {
+					api.aliases[fmt.aprintf("%s.%s", path, target_name)] = declaration.name
+				}
+			}
+		} else {
+			declaration.visible = bare[start:visible]
+		}
+
+		if !declaration.private && declaration.visible != "" {
+			text := declaration.visible
+
+			for visible_line in strings.split_lines_iterator(&text) {
+				if api_internal_field(visible_line) {
+					continue
+				}
+
+				for i := 0; i < len(visible_line); i += 1 {
+					if !api_ident_byte(visible_line[i]) || (i > 0 && (api_ident_byte(visible_line[i - 1]) || visible_line[i - 1] == '.')) {
+						continue
+					}
+
+					j := i
+
+					for j < len(visible_line) && api_ident_byte(visible_line[j]) {
+						j += 1
+					}
+
+					if j + 1 < len(visible_line) && visible_line[j] == '.' && api_ident_byte(visible_line[j + 1]) {
+						k := j + 1
+
+						for k < len(visible_line) && api_ident_byte(visible_line[k]) {
+							k += 1
+						}
+
+						if path, capsule := imports[visible_line[i:j]]; capsule {
+							append(
+								&api.uses,
+								Root_Use {
+									file = name,
+									declaration = declaration.name,
+									package_name = strings.clone(visible_line[i:j]),
+									key = fmt.aprintf("%s.%s", path, visible_line[j + 1:k]),
+								},
+							)
+						}
+
+						i = k
+					} else {
+						i = j
+					}
+				}
+			}
+		}
+
+		append(&api.declarations, declaration)
+		private = false
+		next := strings.index_byte(bare[end:], '\n') if end < len(bare) else -1
+		p = len(bare) if next < 0 else end + next + 1
+	}
+}
+
+// root_names_valid fails when a public root declaration uses a capsule type
+// that the root does not alias.
+root_names_valid :: proc(root: string) -> bool {
+	api := root_api_parse(root)
+	missing: map[string][dynamic]string
+	names: map[string]string
+
+	for use in api.uses {
+		if use.key in api.aliases {
+			continue
+		}
+
+		if use.key not_in missing {
+			missing[use.key] = {}
+			names[use.key] = fmt.aprintf("%s.%s", use.package_name, use.key[strings.last_index_byte(use.key, '.') + 1:])
+		}
+
+		user := fmt.aprintf("%s %s", use.file, use.declaration)
+		users := missing[use.key]
+
+		if !slice.contains(users[:], user) {
+			append(&users, user)
+			missing[use.key] = users
+		}
+	}
+
+	keys: [dynamic]string
+	defer delete(keys)
+
+	for key in missing {
+		append(&keys, key)
+	}
+
+	slice.sort(keys[:])
+
+	for key in keys {
+		fmt.eprintfln(
+			"Root API uses %s, which has no root name (%s); alias it in src/async.odin",
+			names[key],
+			strings.join(missing[key][:], ", ", context.temp_allocator),
+		)
+	}
+
+	return len(keys) == 0
+}
+
+
+// api_snapshot renders the public root names, sorted, one per line.
+api_snapshot :: proc(root: string) -> string {
+	api := root_api_parse(root)
+	lines: [dynamic]string
+
+	for declaration in api.declarations {
+		if !declaration.private {
+			append(&lines, fmt.aprintf("%s\t%s\t%s", declaration.name, declaration.kind, declaration.first))
+		}
+	}
+
+	slice.sort(lines[:])
+	builder := strings.builder_make()
+	strings.write_string(&builder, API_SNAPSHOT_HEADER)
+
+	for line in lines {
+		strings.write_string(&builder, line)
+		strings.write_byte(&builder, '\n')
+	}
+
+	return strings.to_string(builder)
+}
+
+// api_snapshot_valid compares the tree with the committed snapshot and lists
+// the lines that differ.
+api_snapshot_valid :: proc(root: string) -> bool {
+	current := api_snapshot(root)
+	data, error := os.read_entire_file(join(root, API_SNAPSHOT), context.allocator)
+
+	if error != nil {
+		fmt.eprintfln("No %s: run task api:update and commit it", API_SNAPSHOT)
+		return false
+	}
+
+	recorded := string(data)
+
+	if recorded == current {
+		return true
+	}
+
+	fmt.eprintfln("The public root API differs from %s; if the change is intended, run task api:update and commit it:", API_SNAPSHOT)
+	old_lines := strings.split_lines(recorded)
+	new_lines := strings.split_lines(current)
+
+	for line in old_lines {
+		if line != "" && !slice.contains(new_lines, line) {
+			fmt.eprintfln("- %s", line)
+		}
+	}
+
+	for line in new_lines {
+		if line != "" && !slice.contains(old_lines, line) {
+			fmt.eprintfln("+ %s", line)
+		}
+	}
+
+	return false
+}
+
+// api_update_main rewrites the snapshot from the tree.
+api_update_main :: proc() {
+	root := option("--root", ROOT)
+	path := join(root, API_SNAPSHOT)
+	made := os.make_directory_all(join(root, "api"))
+	require(made == nil || made == .Exist, "api directory")
+	require(os.write_entire_file(path, transmute([]u8)api_snapshot(root)) == nil, "api snapshot write")
+	fmt.printfln("Wrote %s", path)
+}

@@ -1,0 +1,34 @@
+#+build !darwin
+#+build !linux
+#+build !freebsd
+#+build !openbsd
+#+build !netbsd
+package async_runtime
+
+import "core:net"
+import "core:testing"
+
+@(test)
+unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^testing.T) {
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+
+	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.Unsupported)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(0), 1).kind, Error_Kind.Unsupported)
+	testing.expect_value(t, reactor_kernel_interrupt(&r).kind, Error_Kind.Unsupported)
+	events: [1]Ready_Event
+	count, error := reactor_kernel_wait(&r, events[:], 0)
+	testing.expect_value(t, count, 0)
+	testing.expect_value(t, error.kind, Error_Kind.Unsupported)
+	reactor_kernel_destroy(&r)
+	testing.expect_value(t, r.kernel, i32(-1))
+	testing.expect_value(t, r.wake_fd, i32(-1))
+	sent, send_error := socket_send_once(net.TCP_Socket(0), {1})
+	testing.expect_value(t, sent, 0)
+	testing.expect_value(t, send_error.kind, Error_Kind.Unsupported)
+	state, probe_error := socket_probe_once(net.TCP_Socket(0))
+	testing.expect_value(t, state, Stream_Probe.Invalid)
+	testing.expect_value(t, probe_error.kind, Error_Kind.Unsupported)
+}

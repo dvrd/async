@@ -1,8 +1,8 @@
 package http2
 
 import "core:mem"
-import hpack "hpack"
-import scopes "shared:async/sync/budget"
+import "shared:async/http/hpack"
+import "shared:async/budget"
 import "core:bytes"
 
 FRAME_HEADER_SIZE :: 9
@@ -101,7 +101,7 @@ Error :: struct {
 	code:       Error_Code,
 	stream_id:  u32,
 	allocation: mem.Allocator_Error,
-	budget:     scopes.Error,
+	budget:     budget.Error,
 }
 Status :: enum u8 {
 	Ready,
@@ -184,10 +184,18 @@ Limits :: struct {
 	// HEADERS for a stream that is refused or already closed, DATA for a closed
 	// stream, and every stream error the peer provokes. PRIORITY_UPDATE spends
 	// its own allowance first (see FRAME_PRIORITY_UPDATE). Each spends one token; with
-	// none left the connection ends with ENHANCE_YOUR_CALM. The engine has no
-	// clock, so the driver restores tokens with connection_unproductive_refill
-	// at the rate it allows. Zero disables the budget.
+	// none left the connection ends with ENHANCE_YOUR_CALM. Completed streams
+	// restore unproductive_refund tokens each. A host whose connections stay
+	// open with few requests (keepalive PINGs) must also call
+	// connection_unproductive_refill on its own clock. Zero disables the budget.
 	unproductive_frames:                                     int,
+	// Tokens returned to unproductive_frames each time a stream completes
+	// normally (END_STREAM both ways), never above the limit. Zero returns none.
+	unproductive_refund:                                     int,
+	// Receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE)
+	// and for the connection. Zero means 65535. The effective value is at
+	// most retained_body_bytes and never below 65535 (see receive_window_effective).
+	receive_window_bytes:                                    int,
 }
 DEFAULT_LIMITS :: Limits {
 	frame_payload_bytes = 16384,
@@ -205,6 +213,9 @@ DEFAULT_LIMITS :: Limits {
 	pending_pings       = 16,
 	continuation_frames = 32,
 	work_per_feed       = 128,
+	unproductive_frames = 256,
+	unproductive_refund = 4,
+	receive_window_bytes = 1048576,
 }
 
 // Explicit zero byte/stream/table/body/ping limits remain zero. Positive work,
@@ -229,6 +240,14 @@ limits_validate :: proc(limits: Limits) -> Error {
 	}
 
 	if limits.unproductive_frames < 0 || limits.unproductive_frames > MAX_LOCAL_ITEMS {
+		return {kind = .Invalid_Config}
+	}
+
+	if limits.unproductive_refund < 0 || limits.unproductive_refund > MAX_LOCAL_ITEMS {
+		return {kind = .Invalid_Config}
+	}
+
+	if limits.receive_window_bytes < 0 || limits.receive_window_bytes > int(MAX_WINDOW_SIZE) {
 		return {kind = .Invalid_Config}
 	}
 
@@ -262,6 +281,15 @@ limits_validate :: proc(limits: Limits) -> Error {
 
 	return {}
 }
+// The receive window advertised per stream and for the connection: never more
+// than the body bytes the connection retains, never below the RFC 9113 default.
+receive_window_effective :: proc(limits: Limits) -> i64 {
+	window := i64(limits.receive_window_bytes)
+	if limits.retained_body_bytes > 0 {
+		window = min(window, i64(limits.retained_body_bytes))
+	}
+	return max(window, INITIAL_WINDOW_SIZE)
+}
 limits_resolve :: proc(input: Maybe(Limits)) -> (Limits, Error) {
 	limits := DEFAULT_LIMITS
 
@@ -282,13 +310,13 @@ Config :: struct {
 	// change stream admission or the concurrency setting advertised to a peer.
 	initial_stream_capacity: Maybe(int),
 	// Borrowed until an eventual engine constructor retains its own reference.
-	scope:                   scopes.Scope,
+	scope:                   budget.Scope,
 }
 Resolved_Config :: struct {
 	role:                    Role,
 	limits:                  Limits,
 	initial_stream_capacity: int,
-	scope:                   scopes.Scope,
+	scope:                   budget.Scope,
 }
 // Pure configuration normalization. No allocation, scope retain/admission,
 // network/protocol action or initialized connection is implied by success.

@@ -6,7 +6,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import async ".."
+import async "../runtime"
 import rt "base:runtime"
 
 Prepared_Group_Owner :: struct {

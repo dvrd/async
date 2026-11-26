@@ -1,19 +1,27 @@
 # Incremental decoder reference vectors
 
-`generate_vectors.py` regenerates the positive fixtures using Python standard-library gzip/zlib, independently of
-Odin's decoder. The manifest records hashes, sizes and the reference zlib version.
-They cover stored/fixed/dynamic DEFLATE, history wrap, gzip optional header fields
-and FHCRC, concatenated empty members and corrupt trailers.
+The committed gzip and positive DEFLATE fixtures preserve the original Python
+zlib 1.2.12 output. The accompanying payloads, gzip header and trailer
+corruptions, and top-level `manifest.json` are also fixed reference artifacts.
+They cover stored, fixed and dynamic DEFLATE blocks, history wrap, gzip
+optional headers and FHCRC, concatenated empty members and corrupt trailers.
 
-`generate_adversarial.py` creates bit-level malformed DEFLATE cases and requires
-Python zlib to reject every result before writing the manifest. Run it from any
-working directory; it writes only this directory's testdata/raw-invalid-* files.
-It does not generate or modify production code.
+Regenerate the malformed DEFLATE and Brotli fixtures from the repository root
+with Go and the reference `brotli` CLI on PATH.
 
-`generate_brotli_vectors.py` writes `testdata/brotli/`: six inputs (empty, one byte,
-text, binary-ish, repetitive, a 240 KiB mix with incompressible and zero runs) compressed
-by the reference `brotli` CLI at qualities 0/1/5/9/11 and lgwin 10/16/22, plus a manifest
-with hashes and the CLI version. Qualities 0/1 emit WBITS 18 for small lgwin, so the
+```sh
+GOTOOLCHAIN=local go run ./tests/e2e/compress/incremental/generate/main.go -out tests/e2e/compress/incremental/testdata
+```
+
+The generator writes explicit bit patterns for the malformed DEFLATE streams
+and requires Go’s `compress/flate` to reject each one. The manifest records
+both the current Go diagnostic and the historical Python zlib diagnostic.
+
+The generator reproduces the original seeded Brotli inputs and writes
+`testdata/brotli/`. It compresses six inputs (empty, one byte, text,
+binary, repetitive and mixed) at qualities 0/1/5/9/11 and lgwin 10/16/22.
+The manifest records the CLI version, sizes and hashes.
+Qualities 0/1 emit WBITS 18 for small lgwin, so the
 tests size each window from the stream header. `brotli_incremental_test.odin` checks them
 across input/output partitions and work budgets, against `brotli.load`, every truncation
 point, trailing bytes, limits, bit flips, and hand-assembled metadata/uncompressed

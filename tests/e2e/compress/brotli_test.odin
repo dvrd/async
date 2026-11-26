@@ -3,6 +3,7 @@ package test_core_compress
 import "base:runtime"
 import "core:bytes"
 import "core:compress"
+import "core:mem"
 import "core:testing"
 import "shared:async/compress/brotli"
 
@@ -524,4 +525,187 @@ brotli_corpus_levels_stay_monotonic :: proc(t: ^testing.T) {
 		testing.expectf(t, len(packed) <= previous + previous / 50, "level %v grew to %d from %d", level, len(packed), previous)
 		previous = len(packed)
 	}
+}
+
+// Hand-assembled streams the reference encoder never emits.
+Bit_Writer :: struct {
+	bytes:  [dynamic]u8,
+	accum:  u64,
+	count:  uint,
+}
+
+put_bits :: proc(w: ^Bit_Writer, value: u64, width: uint) {
+	w.accum |= value << w.count
+	w.count += width
+
+	for w.count >= 8 {
+		append(&w.bytes, u8(w.accum))
+		w.accum >>= 8
+		w.count -= 8
+	}
+}
+
+put_padding :: proc(w: ^Bit_Writer) {
+	if w.count > 0 {
+		put_bits(w, 0, 8 - w.count)
+	}
+}
+
+// RFC 7932 section 9.2 VarLenUInt8 for 255: 1, width 7, 255 - 128.
+put_var_255 :: proc(w: ^Bit_Writer) {
+	put_bits(w, 1, 1)
+	put_bits(w, 7, 3)
+	put_bits(w, 127, 7)
+}
+
+// A one-symbol simple prefix code whose symbol takes `width` bits.
+put_single_symbol_code :: proc(w: ^Bit_Writer, width: uint) {
+	put_bits(w, 1, 2)
+	put_bits(w, 0, 2)
+	put_bits(w, 0, width)
+}
+
+// A compressed meta-block header that declares 256 block types of each
+// category and 256 literal and distance trees: about 100 bytes that ask for
+// 256 * (630 + 1080 + 1080) table entries before a single symbol is decoded.
+put_tree_count_bomb :: proc(w: ^Bit_Writer) {
+	// WBITS 16, ISLAST 0, MNIBBLES 4, MLEN - 1 = 0, ISUNCOMPRESSED 0.
+	put_bits(w, 0, 1)
+	put_bits(w, 0, 1)
+	put_bits(w, 0, 2)
+	put_bits(w, 0, 16)
+	put_bits(w, 0, 1)
+
+	// Literal, command and distance block types: 256 each, one-symbol type
+	// code (alphabet 258, 9-bit symbols), one-symbol count code (alphabet 26,
+	// 5-bit symbols), first block count 1.
+	for _ in 0 ..< 3 {
+		put_var_255(w)
+		put_single_symbol_code(w, 9)
+		put_single_symbol_code(w, 5)
+		put_bits(w, 0, 2)
+	}
+
+	// NPOSTFIX 0, NDIRECT 0, then a context mode per literal block type.
+	put_bits(w, 0, 2)
+	put_bits(w, 0, 4)
+
+	for _ in 0 ..< 256 {
+		put_bits(w, 0, 2)
+	}
+
+	// Literal, then distance context map: 256 trees, no run lengths, a
+	// one-symbol code (every value takes no bits), no inverse move-to-front.
+	for _ in 0 ..< 2 {
+		put_var_255(w)
+		put_bits(w, 0, 1)
+		put_single_symbol_code(w, 8)
+		put_bits(w, 0, 1)
+	}
+
+	put_padding(w)
+}
+
+@(test)
+brotli_declared_length_does_not_preallocate :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	tracked := mem.tracking_allocator(&track)
+
+	w: Bit_Writer
+	defer delete(w.bytes)
+
+	// WBITS 22, ISLAST 0, MNIBBLES 6, MLEN - 1 = 16 MiB - 1, ISUNCOMPRESSED 0,
+	// then nothing: the stream ends before the first prefix code.
+	put_bits(&w, 1, 1)
+	put_bits(&w, 5, 3)
+	put_bits(&w, 0, 1)
+	put_bits(&w, 2, 2)
+	put_bits(&w, 1 << 24 - 1, 24)
+	put_bits(&w, 0, 1)
+	put_padding(&w)
+
+	output := make([dynamic]u8, tracked)
+	err := brotli.decompress(&output, w.bytes[:], allocator = tracked)
+	delete(output)
+
+	testing.expect(t, err != nil)
+	testing.expectf(t, track.peak_memory_allocated < 2 << 20, "peak %d bytes for %d input bytes", track.peak_memory_allocated, len(w.bytes))
+}
+
+@(test)
+brotli_tree_counts_are_bounded :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	tracked := mem.tracking_allocator(&track)
+
+	w: Bit_Writer
+	defer delete(w.bytes)
+
+	put_tree_count_bomb(&w)
+
+	output := make([dynamic]u8, tracked)
+	err := brotli.decompress(&output, w.bytes[:], allocator = tracked)
+	delete(output)
+
+	testing.expect_value(t, err, brotli.Error(brotli.E_Brotli.Table_Limit))
+	testing.expectf(t, track.peak_memory_allocated < 1 << 20, "peak %d bytes for %d input bytes", track.peak_memory_allocated, len(w.bytes))
+}
+
+@(test)
+brotli_stream_encoder_reports_pending_finished_and_overflow :: proc(t: ^testing.T) {
+	e := new(brotli.Stream_Encoder)
+	defer free(e)
+
+	sample := deflate_sample(1, 3 * brotli.STREAM_BLOCK)
+	defer delete(sample)
+
+	brotli.stream_reset(e)
+	testing.expect_value(t, brotli.stream_pending(e), 0)
+	testing.expect(t, !brotli.stream_finished(e) && !brotli.stream_overflow(e))
+
+	packed := make([dynamic]u8)
+	defer delete(packed)
+	scratch: [97]u8
+	saw_pending := false
+	for offset := 0; offset < len(sample); {
+		offset += brotli.stream_write(e, sample[offset:])
+		pending := brotli.stream_pending(e)
+		saw_pending ||= pending > 0
+		count := brotli.stream_pull(e, scratch[:])
+		testing.expect_value(t, count, min(pending, len(scratch)))
+		testing.expect_value(t, brotli.stream_pending(e), pending - count)
+		append(&packed, ..scratch[:count])
+	}
+	testing.expect(t, saw_pending, "full blocks produce output before finish")
+	testing.expect(t, !brotli.stream_finished(e))
+	for !brotli.stream_finish(e) {
+		testing.expect(t, brotli.stream_pending(e) > 0, "finish waits only for pending output")
+		append(&packed, ..scratch[:brotli.stream_pull(e, scratch[:])])
+	}
+	// The last meta-block is pending after a successful finish.
+	testing.expect(t, brotli.stream_finished(e) && !brotli.stream_overflow(e))
+	testing.expect(t, brotli.stream_pending(e) > 0)
+	for brotli.stream_pending(e) > 0 {
+		append(&packed, ..scratch[:brotli.stream_pull(e, scratch[:])])
+	}
+	unpacked, err := brotli_decode(packed[:])
+	defer delete(unpacked)
+	testing.expect(t, err == nil && bytes.equal(unpacked, sample))
+
+	// A ceiling below the stream's size fails it until the next reset.
+	brotli.stream_reset(e, 8)
+	output := make([]u8, brotli.stream_bound(len(sample)))
+	defer delete(output)
+	_, ok := brotli.stream_encode_into(e, sample, output)
+	testing.expect(t, !ok)
+	testing.expect(t, brotli.stream_overflow(e) && !brotli.stream_finished(e))
+	testing.expect(t, !brotli.stream_finish(e) && brotli.stream_write(e, sample) == 0)
+	brotli.stream_reset(e)
+	testing.expect(t, !brotli.stream_overflow(e) && !brotli.stream_finished(e))
+	testing.expect_value(t, brotli.stream_pending(e), 0)
 }

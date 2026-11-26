@@ -1,6 +1,6 @@
 package connection
 
-import async ".."
+import async "shared:async/runtime"
 import "base:intrinsics"
 import "core:net"
 import "core:time"
@@ -55,6 +55,10 @@ Transport :: struct {
 	_read, _write, _close: Operation,
 	_closing, _closed:     bool,
 	close_error:           net.Network_Error,
+	// The first runtime Error that core:net had no value for (a system_code,
+	// an allocation_cause, a kind such as .Wrong_Task): the operation saw
+	// TCP_*_Error.Unknown or Close_Failed, and the Stream reports this instead.
+	cause:                 async.Error,
 }
 
 @(private)
@@ -74,7 +78,12 @@ Operation :: struct {
 
 // Initialize the independent loop owner from its running task, then bind one
 // stream. A failed bind leaves the stream and executor available to the caller.
-init_executor :: proc(e: ^Executor, r: ^async.Runtime, task: ^async.Task, budget: async.Deadline = {}) -> async.Error {
+init_executor :: proc(
+	e: ^Executor,
+	r: ^async.Runtime,
+	task: ^async.Task,
+	budget: async.Deadline = {},
+) -> async.Error {
 	if e == nil || r == nil || task == nil {
 		return {kind = .Invalid_Config}
 	}
@@ -89,7 +98,8 @@ init_executor :: proc(e: ^Executor, r: ^async.Runtime, task: ^async.Task, budget
 	}
 	now := async.deadline_after(r, 0)
 
-	if (budget.epoch == 0 && budget.at != 0) || (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
+	if (budget.epoch == 0 && budget.at != 0) ||
+	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
 		return {kind = .Invalid_Config}
 	}
 
@@ -425,7 +435,8 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 		return
 	}
 
-	if channel.deadline > 0 && async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
+	if channel.deadline > 0 &&
+	   async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
 		finish_pending(channel, timed_out(write))
 		return
 	}
@@ -464,12 +475,38 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 	}
 
 	if error.kind != .None {
-		finish_pending(channel, translate(error, write))
+		finish_pending(channel, translate_kept(s, error, write))
 		return
 	}
 
 	if !write || channel.count == len(channel.buffer) {
 		channel.done = true
+	}
+}
+
+// translate, keeping the runtime Error in s.cause when core:net cannot carry
+// it (the first one wins).
+@(private)
+translate_kept :: proc(s: ^Transport, error: async.Error, write: bool) -> net.Network_Error {
+	result := translate(error, write)
+	#partial switch cause in result {
+	case net.TCP_Send_Error:
+		if cause == .Unknown {
+			keep_cause(s, error)
+		}
+	case net.TCP_Recv_Error:
+		if cause == .Unknown {
+			keep_cause(s, error)
+		}
+	}
+
+	return result
+}
+
+@(private)
+keep_cause :: proc(s: ^Transport, error: async.Error) {
+	if s.cause.kind == .None {
+		s.cause = error
 	}
 }
 
@@ -577,6 +614,7 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 
 			if error.kind != .None && error.kind != .Closed {
 				s.close_error = net.Connection_Error.Close_Failed
+				keep_cause(s, error)
 			}
 
 			s._closed = true
@@ -625,6 +663,7 @@ fail :: proc(e: ^Executor) -> async.Resume_Result {
 		if !s._closed {
 			if error := async.close(s._socket); error.kind != .None && error.kind != .Closed {
 				s.close_error = net.Connection_Error.Close_Failed
+				keep_cause(s, error)
 			}
 		}
 
@@ -679,13 +718,16 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 	}
 
 	if error.kind != .Pending {
-		finish_pending(&s._read, translate(error, false))
-		finish_pending(&s._write, translate(error, true))
+		finish_pending(&s._read, translate_kept(s, error, false))
+		finish_pending(&s._write, translate_kept(s, error, true))
 		return .Yield
 	}
 
 	if deadline > 0 {
-		error = async.sleep_until_earlier(s._executor._runtime, {epoch = s._executor._anchor.epoch, at = deadline})
+		error = async.sleep_until_earlier(
+			s._executor._runtime,
+			{epoch = s._executor._anchor.epoch, at = deadline},
+		)
 		if error.kind != .Pending {
 			return .Yield
 		}
@@ -763,13 +805,15 @@ set_request_budget :: proc(e: ^Executor, budget: async.Deadline) -> async.Error 
 
 	now := async.deadline_after(e._runtime, 0)
 
-	if (budget.epoch == 0 && budget.at != 0) || (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
+	if (budget.epoch == 0 && budget.at != 0) ||
+	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
 		return {kind = .Invalid_Config}
 	}
 
 	// An expired old request can be replaced after drain; an expired lifetime
 	// cannot. No accepted operation deadline or cancellation state is changed.
-	if (e._budget.epoch != 0 && e._budget.at <= now.at) || (budget.epoch != 0 && budget.at <= now.at) {
+	if (e._budget.epoch != 0 && e._budget.at <= now.at) ||
+	   (budget.epoch != 0 && budget.at <= now.at) {
 		return {kind = .Timeout}
 	}
 

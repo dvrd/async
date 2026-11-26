@@ -5,6 +5,7 @@ import "core:net"
 import "shared:async/quic/conn"
 import "core:testing"
 import "shared:async"
+import rt "shared:async/runtime"
 
 @(test)
 conn_udp_facade_configures_each_borrowed_socket_generation :: proc(t: ^testing.T) {
@@ -18,17 +19,17 @@ conn_udp_facade_configures_each_borrowed_socket_generation :: proc(t: ^testing.T
 	}
 	assert(async.register(&r, &owner).kind == .None)
 	for endpoint in ([]net.Endpoint{{net.IP4_Loopback, 0}, {net.IP6_Loopback, 0}}) {
-		socket, error := async.bind_udp(&r, &owner, endpoint)
+		socket, error := rt.bind_udp(&r, &owner, endpoint)
 		assert(error.kind == .None)
 		family := net.family_from_endpoint(endpoint)
-		before, be := async.udp_fragmentation_policy(socket, family)
+		before, be := rt.udp_fragmentation_policy(socket, family)
 		assert(be.kind == .None)
 		testing.expect(t, before.status == .Not_Configured)
 		// A zero-buffer exchange performs no UDP read/write, but validates the socket
 		// policy before the facade is permitted to emit future protected datagrams.
 		sent, received, cause := conn.exchange_udp(p.client, socket, endpoint, nil, nil, 0)
 		testing.expect(t, cause == .None && sent == 0 && received == 0)
-		after, ae := async.udp_fragmentation_policy(socket, family)
+		after, ae := rt.udp_fragmentation_policy(socket, family)
 		testing.expect(t, ae.kind == .None && after.status == .Configured)
 		assert(async.close(socket).kind == .None)
 		_, _, closed := conn.exchange_udp(p.client, socket, endpoint, nil, nil, 0)

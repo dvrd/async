@@ -3,7 +3,7 @@ package http2
 import rt "base:runtime"
 import "core:mem"
 import "core:testing"
-import scopes "shared:async/sync/budget"
+import "shared:async/budget"
 
 test_lifecycle_pump :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, acknowledge: bool = true) {
 	at := 0
@@ -43,7 +43,7 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	a := mem.tracking_allocator(&track)
-	root, e := scopes.create_root({bytes = 4_000_000, streams = 1}, a)
+	root, e := budget.create_root({bytes = 4_000_000, streams = 1}, a)
 	assert(e == .None)
 	config := test_receive_config(.Client)
 	config.scope = root
@@ -61,7 +61,7 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &capture)
 	testing.expect(t, capture.resets == 1 && capture.not_processed == 0)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(0))
 	assert(connection_reap(&c, handle).kind == .None)
 	testing.expect(t, connection_reap(&c, handle).kind != .None)
@@ -124,13 +124,13 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, done)
-	view, _ = scopes.snapshot(root)
+	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(0))
 	assert(connection_reap(&c, last).kind == .None)
 	assert(connection_destroy(&c).kind == .None)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 	mem.tracking_allocator_destroy(&track)

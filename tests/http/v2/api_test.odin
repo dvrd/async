@@ -2,7 +2,7 @@ package http2
 
 import "core:mem"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 // Protocol initial values come from RFC9113 5.2/6.5.2, independently of local
 // finite admission. This gate tests actual pure normalization/validation only.
@@ -53,7 +53,7 @@ h2_api_contract :: proc(t: ^testing.T) {
 	}
 
 	// Every configured dimension rejects signed/overflow-sized local values.
-	for dimension in 0 ..< 15 {
+	for dimension in 0 ..< 17 {
 		for value in ([2]int{-1, max(int)}) {
 			limits := DEFAULT_LIMITS
 
@@ -88,6 +88,10 @@ h2_api_contract :: proc(t: ^testing.T) {
 				limits.continuation_frames = value
 			case 14:
 				limits.work_per_feed = value
+			case 15:
+				limits.unproductive_refund = value
+			case 16:
+				limits.receive_window_bytes = value
 			}
 
 			_, e := limits_resolve(limits)

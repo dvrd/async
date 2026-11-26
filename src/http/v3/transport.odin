@@ -512,6 +512,12 @@ client_transmit_owned :: proc(c: ^Client, flight: ^Client_Flight) -> bool {
 	mark := handshake_ecn_mark(&c.handshake_ecn, flight.level)
 	written, error := net.send_udp_ecn(c.socket, packet[:n], c.peer, mark)
 
+	// A non-blocking socket with a full send buffer loses the packet, as the
+	// network might: the flight is retransmitted on its timer.
+	if c.nonblocking && error == .Would_Block {
+		written, error = n, nil
+	}
+
 	if error != nil || written != n {
 		return client_fail(c, .Network, "send")
 	}
@@ -1920,9 +1926,17 @@ client_early_config :: proc(c: ^Client) -> conn.Adopt_Config {
 			max_data = c.peer_data,
 			max_stream_data = c.peer_bidi,
 			max_streams = 32,
-			recv_max_data = 8192,
-			recv_max_stream_data = 256,
+			recv_max_data = RECEIVE_CONNECTION_WINDOW,
+			recv_max_stream_data = RECEIVE_STREAM_WINDOW,
 			recv_max_streams = 32,
+		},
+		windows = {
+			send = SEND_STREAM_WINDOW,
+			recv = RECEIVE_STREAM_WINDOW,
+			send_pool = RECEIVE_CONNECTION_WINDOW,
+			// Automatic sizing is bounded by recv_max_data and cannot run out.
+			recv_pool = 0,
+			allocator = context.allocator,
 		},
 		max_datagram = 1200,
 		next_send_pn = c.next_pn[2],

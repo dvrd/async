@@ -35,6 +35,8 @@ Decode_Error :: enum {
 	Metadata_Limit,
 	Member_Limit,
 	Trailing_Data,
+	Allocation_Failed,
+	Memory_Limit,
 }
 Decode_Result :: struct {
 	consumed, produced, work: int,
@@ -210,6 +212,16 @@ deflate_encoder_accepts_input :: proc(e: ^Deflate_Encoder) -> bool {
 // nil, or why the encoder stopped. A failed encoder takes no input and never finishes.
 deflate_encoder_error :: proc(e: ^Deflate_Encoder) -> deflate.Error {
 	return e.err
+}
+
+// The stream has been finished; its last output may still be pending.
+deflate_encoder_finished :: proc(e: ^Deflate_Encoder) -> bool {
+	return e.finished
+}
+
+// The stream would have passed `max_output`. The encoder has failed.
+deflate_encoder_overflow :: proc(e: ^Deflate_Encoder) -> bool {
+	return e.overflow
 }
 
 @(private)

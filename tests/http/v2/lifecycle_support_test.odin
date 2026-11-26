@@ -4,15 +4,14 @@ import rt "base:runtime"
 import "core:mem"
 import "core:sync"
 import "core:testing"
-import scopes "shared:async/sync/budget"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 
 Support_Witness_Owner :: struct {
 	witness: ^Stream_Retirement,
 }
 Support_Disposal :: struct {
 	backing: mem.Allocator,
-	scope:   scopes.Scope,
+	scope:   budget.Scope,
 	owner:   ^Support_Witness_Owner,
 	monitor: ^Stream_Retirement,
 	armed:   bool,
@@ -33,7 +32,7 @@ support_disposal_allocator :: proc(
 	if mode == .Free && d.armed {
 		d.armed = false
 		d.calls += 1
-		view, error := scopes.snapshot(d.scope)
+		view, error := budget.snapshot(d.scope)
 		assert(error == .None && view.used.streams == 1)
 		assert(!stream_retirement_retired(d.monitor))
 		owner := d.owner
@@ -49,7 +48,7 @@ h2_retirement_witness :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	a := mem.tracking_allocator(&track)
-	root, e := scopes.create_root({bytes = 1_000_000, streams = 1}, a)
+	root, e := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(e == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, a).kind == .None)
@@ -66,19 +65,19 @@ h2_retirement_witness :: proc(t: ^testing.T) {
 	resources_destroy(&resources)
 	stream_lifetime_release(&cell)
 	stream_retirement_release(&witness)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect(t, view.used.streams == 1 && !stream_retirement_retired(monitor))
 	stream_lifetime_release(&extra)
-	view, _ = scopes.snapshot(root)
+	view, _ = budget.snapshot(root)
 	testing.expect(t, view.used.streams == 0 && view.used.bytes > 0 && stream_retirement_retired(monitor))
 	stream_retirement_release(&monitor)
 	stream_retirement_release(&monitor)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	// The physical cell-free callback can dispose the runtime's witness owner.
 	// Its separate cell ref keeps the witness safe until lease refund is complete.
-	callback_root, cre := scopes.create_root({bytes = 1_000_000, streams = 1}, a)
+	callback_root, cre := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(cre == .None)
 	d := Support_Disposal {
 		backing = a,
@@ -99,9 +98,9 @@ h2_retirement_witness :: proc(t: ^testing.T) {
 	stream_lifetime_release(&callback_cell)
 	testing.expect(t, d.calls == 1 && d.owner == nil && stream_retirement_retired(callback_monitor))
 	stream_retirement_release(&callback_monitor)
-	callback_view, _ := scopes.snapshot(callback_root)
-	testing.expect_value(t, callback_view.used, scopes.Usage{})
-	scopes.release_scope(&callback_root)
+	callback_view, _ := budget.snapshot(callback_root)
+	testing.expect_value(t, callback_view.used, budget.Usage{})
+	budget.release_scope(&callback_root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 	mem.tracking_allocator_destroy(&track)
@@ -112,7 +111,7 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	a := mem.tracking_allocator(&track)
-	root, e := scopes.create_root({bytes = 1_000_000, streams = 1}, a)
+	root, e := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(e == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, a).kind == .None)
@@ -128,18 +127,18 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	testing.expect(t, stream_lifetime_activate(reserved).kind == .None && stream_lifetime_admitted(reserved))
 	count := track.total_allocation_count
 	testing.expect(t, stream_lifetime_activate(reserved).kind != .None && track.total_allocation_count == count)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	stream_lifetime_release(&reserved)
 	testing.expect(t, stream_retirement_retired(witness))
 	stream_retirement_release(&witness)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
 	// Closed-scope rejection cannot activate or leak the still-reserved cell.
 	assert(resources_init(&resources, root, a).kind == .None)
 	closed, closed_witness, ce := stream_lifetime_create_tracked(&resources, false)
 	assert(ce.kind == .None)
-	assert(scopes.close(root) == .None)
+	assert(budget.close(root) == .None)
 	rejected := stream_lifetime_activate(closed)
 	testing.expect(
 		t,
@@ -150,29 +149,29 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	resources_destroy(&resources)
 	stream_lifetime_release(&closed)
 	stream_retirement_release(&closed_witness)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	// A binding charged only to an ancestor cannot satisfy child admission.
 	// Reject that configuration before any reserved owner can be published.
-	parent, pre := scopes.create_root({bytes = 1_000_000, streams = 1}, a)
+	parent, pre := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(pre == .None)
-	child, ch := scopes.create_child(parent, {bytes = 1_000_000, streams = 1})
+	child, ch := budget.create_child(parent, {bytes = 1_000_000, streams = 1})
 	assert(ch == .None)
-	binding, be := charged.create(parent, {backing = a})
+	binding, be := budget.create(parent, {backing = a})
 	assert(be.kind == .None)
-	testing.expect(t, resources_init(&resources, child, charged.allocator(binding)).kind == .Invalid_Config)
-	assert(scopes.close(child) == .None)
+	testing.expect(t, resources_init(&resources, child, budget.allocator(binding)).kind == .Invalid_Config)
+	assert(budget.close(child) == .None)
 	child_cell, child_witness, child_error := stream_lifetime_create_tracked(&resources, false)
 	testing.expect(t, child_error.kind == .Invalid_State && child_cell == nil && child_witness == nil)
 	stream_lifetime_release(&child_cell)
 	stream_retirement_release(&child_witness)
 	resources_destroy(&resources)
-	charged.release(&binding)
-	parent_view, _ := scopes.snapshot(parent)
-	testing.expect_value(t, parent_view.used, scopes.Usage{})
-	scopes.release_scope(&child)
-	scopes.release_scope(&parent)
+	budget.binding_release(&binding)
+	parent_view, _ := budget.snapshot(parent)
+	testing.expect_value(t, parent_view.used, budget.Usage{})
+	budget.release_scope(&child)
+	budget.release_scope(&parent)
 	// Scope{} still has a real activation state despite its zero lease.
 	assert(resources_init(&resources, {}, a).kind == .None)
 	unscoped, unscoped_witness, ue := stream_lifetime_create_tracked(&resources, false)
@@ -283,7 +282,7 @@ h2_prepared_activation :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	a := mem.tracking_allocator(&track)
-	root, e := scopes.create_root({bytes = 1_000_000, streams = 1}, a)
+	root, e := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(e == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, a).kind == .None)
@@ -292,13 +291,13 @@ h2_prepared_activation :: proc(t: ^testing.T) {
 	before := track.total_allocation_count
 	first, prepared := stream_lifetime_activation_prepare(cell)
 	assert(prepared.kind == .None)
-	view, _ := scopes.snapshot(root)
+	view, _ := budget.snapshot(root)
 	testing.expect(t, view.used.streams == 1 && !stream_lifetime_admitted(cell))
 	_, duplicate := stream_lifetime_activation_prepare(cell)
 	testing.expect(t, duplicate.kind != .None)
 	stream_lifetime_activation_cancel(&first)
 	stream_lifetime_activation_cancel(&first)
-	view, _ = scopes.snapshot(root)
+	view, _ = budget.snapshot(root)
 	testing.expect(t, view.used.streams == 0 && !stream_lifetime_admitted(cell))
 	second, retry := stream_lifetime_activation_prepare(cell)
 	assert(retry.kind == .None)
@@ -325,9 +324,9 @@ h2_prepared_activation :: proc(t: ^testing.T) {
 	stream_lifetime_activation_cancel(&guard)
 	testing.expect(t, stream_retirement_retired(cancelled_witness))
 	stream_retirement_release(&cancelled_witness)
-	view, _ = scopes.snapshot(root)
-	testing.expect_value(t, view.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 	mem.tracking_allocator_destroy(&track)
@@ -349,7 +348,7 @@ stream_lifetime_create :: proc(resources: ^Resources) -> (^Stream_Lifetime, Erro
 	storage, allocation := stream_metadata_allocate(Stream_Lifetime, 1, allocator)
 
 	if allocation != nil {
-		scopes.release(&lease)
+		budget.release(&lease)
 		return nil, {kind = .Allocation_Failed, allocation = allocation}
 	}
 

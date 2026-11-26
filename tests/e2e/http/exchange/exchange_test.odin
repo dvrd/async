@@ -4,7 +4,7 @@ import exchange "shared:async/http/exchange"
 import http "shared:async/http"
 import v1 "shared:async/http/v1"
 import "core:mem"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import "core:strings"
 import "core:testing"
 

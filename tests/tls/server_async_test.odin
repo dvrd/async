@@ -1,5 +1,6 @@
 package tls
 
+import "core:crypto/aead"
 import "core:crypto/x25519"
 import "core:fmt"
 import "core:mem"
@@ -278,6 +279,36 @@ tcp_test_record :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection
 	tcp_test_wake(stream)
 }
 
+// engine_record_seal without protection_state_validate: a peer that ignores
+// the rekey bound, as most TLS stacks do.
+tcp_test_record_past_limit :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection, kind: TLS_Content_Type, body: []u8) {
+	assert(protection.initialized && protection.failure == .None)
+	assert(protection_content_validate(kind, len(body)) == .None)
+	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+	inner_size := len(body) + 1
+	encrypted_size := inner_size + GCM_TAG_SIZE
+	wire_size := RECORD_HEADER_SIZE + encrypted_size
+	header := record_header_encode(
+		{content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = u16(encrypted_size)},
+	)
+	copy(wire[:RECORD_HEADER_SIZE], header[:])
+	inner := wire[RECORD_HEADER_SIZE:][:inner_size]
+	copy(inner, body)
+	inner[len(body)] = u8(kind)
+	nonce := protection_nonce(protection)
+	aead.seal_ctx(
+		&protection.ctx,
+		inner,
+		wire[RECORD_HEADER_SIZE + inner_size:wire_size],
+		nonce[:],
+		wire[:RECORD_HEADER_SIZE],
+		inner,
+	)
+	protection.seq += 1
+	append(&stream.input, ..wire[:wire_size])
+	tcp_test_wake(stream)
+}
+
 // A separate client-side transcript/keys, using only emitted TLS records and
 // the fixture's client key, constructs an actual Finished for driver tests.
 tcp_test_establish :: proc(
@@ -513,10 +544,13 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 		tcp_test_run(&stream)
 		testing.expect_value(t, r.calls, 1)
 		if mode < 2 {
+			// Terminal for the write direction only: the transport stays
+			// open for reads and later writes fail at once.
 			testing.expect(t, r.error != nil)
 			testing.expect_value(t, r.count, 0)
-			testing.expect(t, stream.closed)
-			tcp_test_clean(t, &s, &a)
+			testing.expect(t, !stream.closed)
+			testing.expect_value(t, net.async_write(server_async_connection(&s), &op, []u8{4}), r.error)
+			testing.expect_value(t, engine_server_async_failure(&s).kind, Server_Async_Failure_Kind.Transport)
 		} else {
 			testing.expect_value(t, r.error, nil)
 			testing.expect_value(t, r.count, 3)
@@ -525,6 +559,55 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 		stream.max_write = 0
 		tcp_test_close(t, &s, &stream, &a)
 	}
+}
+
+// The response stalls in a held record and is cancelled partway; the client's
+// next request and its close_notify still reach the reader, and close sends
+// nothing more.
+@(test)
+server_async_torn_write_keeps_reading :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	api := server_async_connection(&s)
+	stream.hold_write = true
+
+	written, read: TCP_Test_Result
+	wop, rop := tcp_test_op(&written), tcp_test_op(&read)
+	buffer: [16]u8
+	testing.expect_value(t, net.async_write(api, &wop, []u8{1, 2, 3}), nil)
+	testing.expect_value(t, net.async_read(api, &rop, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, net.async_cancel(api, &wop), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, written.calls, 1)
+	testing.expect_value(t, written.error, net.Network_Error(net.Connection_Error.Cancelled))
+	testing.expect_value(t, read.calls, 0)
+	sent := len(stream.output)
+
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{7, 8, 9})
+	tcp_test_record(&stream, &peer, .Alert, []u8{1, 0})
+	tcp_test_run(&stream)
+	testing.expect_value(t, read.calls, 1)
+	testing.expect_value(t, read.error, nil)
+	testing.expect_value(t, string(buffer[:read.count]), "\x07\x08\x09")
+	testing.expect_value(t, net.async_read(api, &rop, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, read.calls, 2)
+	testing.expect_value(t, read.error, net.Network_Error(net.Connection_Error.Peer_Closed))
+
+	testing.expect_value(t, net.async_write(api, &wop, []u8{4}), net.Connection_Error.Cancelled)
+	testing.expect_value(t, engine_server_async_key_update(&s), net.Connection_Error.Cancelled)
+	stream.hold_write = false
+	stream.write_error, stream.max_write = {}, 0
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect_value(t, len(stream.output), sent)
 }
 
 @(test)
@@ -569,6 +652,114 @@ server_async_key_update_role_order_and_boundaries :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 2)
 	testing.expect_value(t, server_async_stats(&s).received_key_updates, 1)
 	tcp_test_close(t, &s, &stream, &a)
+}
+
+// The rekey bound binds the sender (RFC 8446 section 5.5). A peer that keeps
+// its key past it is still accepted until the abort bound.
+@(test)
+server_async_peer_records_past_the_rekey_bound_are_accepted :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	server_async_keys(&s).read.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	peer.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_record_past_limit(&stream, &peer, .Application_Data, []u8{1, 2})
+	tcp_test_record_past_limit(&stream, &peer, .Application_Data, []u8{3, 4})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02")
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 2)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x03\x04")
+	testing.expect_value(t, server_async_keys(&s).read.seq, AEAD_REKEY_SEQ[.AES_GCM_128] + 1)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Most TLS stacks never rekey on their own, so the server asks the peer to
+// once the peer's key reaches the rekey bound.
+@(test)
+server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	server_async_keys(&s).read.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	peer.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	at := len(stream.output)
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{5, 6})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x05\x06")
+	testing.expect(t, len(stream.output) > at, "no KeyUpdate sent")
+	plain: [128]u8
+	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
+	testing.expect_value(t, e, .None)
+	testing.expect_value(t, kind, .Handshake)
+	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x01")
+	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 1)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// close_notify erases the peer's read key. The cleared key must not look like
+// one at its rekey bound: a KeyUpdate sent to a peer that has closed, and
+// often already shut its socket, makes it reset the connection, and the
+// server's own close_notify then fails.
+@(test)
+server_async_sends_nothing_after_the_peer_closes :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	at := len(stream.output)
+	tcp_test_record(&stream, &peer, .Alert, []u8{1, 0})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Peer_Closed))
+	testing.expect_value(t, len(stream.output), at)
+	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 0)
+
+	// Close sends exactly one record: the server's close_notify.
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect(t, len(stream.output) > at, "no close_notify sent")
+	plain: [128]u8
+	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
+	testing.expect_value(t, e, .None)
+	testing.expect_value(t, kind, .Alert)
+	testing.expect_value(t, string(body), "\x01\x00")
+	size := 5 + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
+	testing.expect_value(t, len(stream.output), at + size)
 }
 
 @(test)

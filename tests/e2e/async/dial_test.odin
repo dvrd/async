@@ -1,0 +1,258 @@
+package async_e2e
+
+import "base:runtime"
+import "core:net"
+import "core:sync"
+import "core:testing"
+import "core:time"
+import async "shared:async"
+
+// A task that resolves one name through the facade's Resolve.
+Resolver :: struct {
+	task:      async.Task,
+	r:         ^async.Runtime,
+	config:    async.Dial_Config,
+	resolve:   async.Resolve,
+	begun:     bool,
+	addresses: [4]net.Endpoint,
+	count:     int,
+	error:     async.Error,
+	finished:  sync.Sema,
+}
+
+resolver_resume :: proc(data: rawptr) -> async.Resume_Result {
+	p := cast(^Resolver)data
+	if !p.begun {
+		p.begun = true
+		p.config.deadline = async.deadline_after(p.r, 5 * time.Second)
+		if error := async.resolve_begin(&p.resolve, &p.task, p.config); error.kind != .None {
+			p.error = error
+			return .Done
+		}
+	}
+	addresses, error := async.resolve_finish(&p.resolve)
+	if error.kind == .Pending {
+		return .Waiting if async.resolve_wait(&p.resolve).kind == .Pending else .Yield
+	}
+	p.error = error
+	p.count = copy(p.addresses[:], addresses)
+	async.resolve_destroy(&p.resolve)
+
+	return .Done
+}
+
+resolve_once :: proc(r: ^async.Runtime, config: async.Dial_Config) -> (result: [4]net.Endpoint, count: int, error: async.Error) {
+	p := new(Resolver, runtime.heap_allocator())
+	defer free(p, runtime.heap_allocator())
+	p.r, p.config = r, config
+	p.task = {
+		data    = p,
+		resume  = resolver_resume,
+		on_done = proc(data: rawptr) {sync.post(&(cast(^Resolver)data).finished)},
+	}
+	assert(async.spawn(r, &p.task).kind == .None)
+	assert(sync.sema_wait_with_timeout(&p.finished, 10 * time.Second))
+
+	return p.addresses, p.count, p.error
+}
+
+@(test)
+resolve_applies_policy :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	new_runtime(&r)
+
+	config := async.Dial_Config {
+		host           = "127.0.0.1",
+		port           = 8443,
+		address_policy = async.address_public_only,
+	}
+	_, count, error := resolve_once(&r, config)
+	testing.expect_value(t, error.kind, async.Error_Kind.Refused)
+	testing.expect_value(t, count, 0)
+
+	config.address_policy = nil
+	addresses: [4]net.Endpoint
+	addresses, count, error = resolve_once(&r, config)
+	testing.expect_value(t, error.kind, async.Error_Kind.None)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, addresses[0], net.Endpoint{net.IP4_Loopback, 8443})
+
+	end_runtime(t, &r)
+}
+
+// A client and a server Stream in one runtime: the dial resolves the literal,
+// connects, and both ends negotiate h2 before the client's payload echoes back.
+@(test)
+dial_tls_to_accept :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	assert(store_error.kind == .None)
+	roots := new(async.Root_Pool, allocator)
+	defer free(roots, allocator)
+	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
+	defer async.root_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	payload: [ECHO_BYTES]u8
+	test_payload(payload[:])
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client, client.payload = true, payload[:]
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots, alpn = ALPN_OFFER},
+	}
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server := new(Peer, allocator)
+	defer free(server, allocator)
+	server.role = .Accept_TLS
+	server.accept = {
+		store = store,
+		alpn  = ALPN_OFFER,
+	}
+	peer_accept(server, &r, accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	peer_expect_no_error(t, "client", client)
+	peer_expect_no_error(t, "server", server)
+	testing.expect_value(t, peer_protocol(client), "h2")
+	testing.expect_value(t, peer_protocol(server), "h2")
+	testing.expect_value(t, client.received, ECHO_BYTES)
+	testing.expect(t, client.back == payload)
+	testing.expect_value(t, server.echoed, ECHO_BYTES)
+	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
+
+	end_runtime(t, &r)
+	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+}
+
+// address_public_only refuses 127.0.0.1 after resolution and before any
+// connect: the listener never sees a connection.
+@(test)
+dial_policy_rejects_loopback :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.dial = {
+		host           = "127.0.0.1",
+		port           = port,
+		address_policy = async.address_public_only,
+	}
+	peer_dial(client, &r)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect_value(t, client.finish_error.kind, async.Error_Kind.Refused)
+	testing.expect_value(t, client.handshakes, 0)
+	testing.expect(t, client.quiescent_at_done)
+
+	assert(net.set_blocking(listener, false) == nil)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	testing.expect_value(t, accept_error, net.Accept_Error.Would_Block)
+	if accept_error == .None {
+		net.close(accepted)
+	}
+
+	end_runtime(t, &r)
+}
+
+// The listener accepts and never answers: the TLS dial fails at its deadline,
+// not at the engine's ten-second default.
+@(test)
+dial_handshake_deadline :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	roots := new(async.Root_Pool, allocator)
+	defer free(roots, allocator)
+	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
+	defer async.root_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.timeout = 300 * time.Millisecond
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots},
+	}
+	start := time.tick_now()
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	defer net.close(accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	elapsed := time.tick_since(start)
+	testing.expect_value(t, client.finish_error.kind, async.Error_Kind.Timeout)
+	testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "failed after %v", elapsed)
+	testing.expect(t, client.quiescent_at_done)
+
+	end_runtime(t, &r)
+}
+
+// A certificate the client's roots do not trust: dial_finish fails with a
+// network error, not .Invalid_Config, and stream_failure has the TLS cause.
+@(test)
+dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	assert(store_error.kind == .None)
+	// Roots of another CA: the server's chain does not lead to them.
+	roots := new(async.Root_Pool, allocator)
+	defer free(roots, allocator)
+	assert(async.root_pool_parse(roots, H3E_CERT, allocator) == nil)
+	defer async.root_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots},
+	}
+	peer_dial(client, &r)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server := new(Peer, allocator)
+	defer free(server, allocator)
+	server.role = .Accept_TLS
+	server.accept = {store = store}
+	peer_accept(server, &r, accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expectf(t, client.finish_error.kind == .Network_Error, "dial_finish: %v", client.finish_error)
+	testing.expectf(t, client.tls_error != nil, "stream_failure(...).tls: %v", client.tls_error)
+	testing.expect(t, client.quiescent_at_done)
+
+	end_runtime(t, &r)
+	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+}

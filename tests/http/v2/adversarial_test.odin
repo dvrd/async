@@ -5,8 +5,8 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:testing"
-import scopes "shared:async/sync/budget"
-import hpack "hpack"
+import "shared:async/budget"
+import "shared:async/http/hpack"
 
 // These helpers build literal wire and observe public surfaces. No production
 // frame/HPACK/state codec is used as the expected-result oracle.
@@ -210,7 +210,7 @@ adversarial_settle :: proc(c: ^Connection, seed: ^u64, capture: ^Adversarial_Cap
 
 	assert(false, "finite lifecycle schedule stalled")
 }
-adversarial_config :: proc(role: Role, scope: scopes.Scope, capacity: int) -> Config {
+adversarial_config :: proc(role: Role, scope: budget.Scope, capacity: int) -> Config {
 	limits := DEFAULT_LIMITS
 	limits.streams = 4
 	limits.reserved_streams = 2
@@ -340,7 +340,7 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 					track: mem.Tracking_Allocator
 					mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 					a := mem.tracking_allocator(&track)
-					scope, se := scopes.create_root({bytes = 4_000_000, streams = 8}, a)
+					scope, se := budget.create_root({bytes = 4_000_000, streams = 8}, a)
 					assert(se == .None)
 					c: Connection
 					assert(
@@ -382,9 +382,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 
 					testing.expect(t, valid)
 					assert(connection_destroy(&c).kind == .None)
-					usage, _ := scopes.snapshot(scope)
-					testing.expect_value(t, usage.used, scopes.Usage{})
-					scopes.release_scope(&scope)
+					usage, _ := budget.snapshot(scope)
+					testing.expect_value(t, usage.used, budget.Usage{})
+					budget.release_scope(&scope)
 					testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 					mem.tracking_allocator_destroy(&track)
 					cases += 1
@@ -401,7 +401,7 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 			a := mem.tracking_allocator(&track)
-			scope, se := scopes.create_root({bytes = 4_000_000, streams = 8}, a)
+			scope, se := budget.create_root({bytes = 4_000_000, streams = 8}, a)
 			assert(se == .None)
 			c: Connection
 			assert(connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 2}, a).kind == .None)
@@ -457,9 +457,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 			assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture).kind == .None)
 			testing.expect(t, capture.headers == 1 && capture.sync_seen == 1 && capture.terminals == 0)
 			assert(connection_destroy(&c).kind == .None)
-			usage, _ := scopes.snapshot(scope)
-			testing.expect_value(t, usage.used, scopes.Usage{})
-			scopes.release_scope(&scope)
+			usage, _ := budget.snapshot(scope)
+			testing.expect_value(t, usage.used, budget.Usage{})
+			budget.release_scope(&scope)
 			testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 			mem.tracking_allocator_destroy(&track)
 			cases += 1
@@ -477,7 +477,7 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 				track: mem.Tracking_Allocator
 				mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 				a := mem.tracking_allocator(&track)
-				scope, se := scopes.create_root({bytes = 4_000_000, streams = 8}, a)
+				scope, se := budget.create_root({bytes = 4_000_000, streams = 8}, a)
 				assert(se == .None)
 				config := adversarial_config(role, scope, 1)
 				limits, _ := config.limits.?
@@ -549,9 +549,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 					error.scope == .Connection && error.code == .Enhance_Your_Calm && capture.terminals == 1,
 				)
 				assert(connection_destroy(&c).kind == .None)
-				usage, _ := scopes.snapshot(scope)
-				testing.expect_value(t, usage.used, scopes.Usage{})
-				scopes.release_scope(&scope)
+				usage, _ := budget.snapshot(scope)
+				testing.expect_value(t, usage.used, budget.Usage{})
+				budget.release_scope(&scope)
 				testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 				mem.tracking_allocator_destroy(&track)
 				resource_caps += 1
@@ -568,7 +568,7 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 			a := mem.tracking_allocator(&track)
-			scope, se := scopes.create_root({bytes = 4_000_000, streams = 8}, a)
+			scope, se := budget.create_root({bytes = 4_000_000, streams = 8}, a)
 			assert(se == .None)
 			config := adversarial_config(role, scope, 1)
 			limits, _ := config.limits.?
@@ -627,9 +627,9 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 			error := adversarial_drive(&c, wire.data[:wire.n], &seed, &capture)
 			testing.expect(t, error.scope == .Connection && error.code == .Compression_Error && capture.terminals == 1)
 			assert(connection_destroy(&c).kind == .None)
-			usage, _ := scopes.snapshot(scope)
-			testing.expect_value(t, usage.used, scopes.Usage{})
-			scopes.release_scope(&scope)
+			usage, _ := budget.snapshot(scope)
+			testing.expect_value(t, usage.used, budget.Usage{})
+			budget.release_scope(&scope)
 			testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 			mem.tracking_allocator_destroy(&track)
 			table_zero += 1

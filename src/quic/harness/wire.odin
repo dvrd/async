@@ -175,9 +175,11 @@ emit :: proc(m: ^Model, now: i64, dst: []u8, req: Emit) -> (int, Error) {
 			m.flow_limited = true
 		}
 		// A full stream table is still an admission. Injection wins over Capacity.
-		if err == .Capacity && m.allocation_failures > 0 {
-			m.allocation_failures -= 1
-			return 0, .Allocation
+		when ODIN_TEST {
+			if err == .Capacity && m.allocation_failures > 0 {
+				m.allocation_failures -= 1
+				return 0, .Allocation
+			}
 		}
 		if err != .None {
 			return 0, err
@@ -299,10 +301,12 @@ emit :: proc(m: ^Model, now: i64, dst: []u8, req: Emit) -> (int, Error) {
 	if m.role == .Server && !m.address_validated && target > amplification_budget(m) {
 		return 0, .Anti_Amplification
 	}
-	needs_slot := in_flight || stream_fresh
-	if needs_slot && m.allocation_failures > 0 {
-		m.allocation_failures -= 1
-		return 0, .Allocation
+	when ODIN_TEST {
+		needs_slot := in_flight || stream_fresh
+		if needs_slot && m.allocation_failures > 0 {
+			m.allocation_failures -= 1
+			return 0, .Allocation
+		}
 	}
 	packet_index := -1
 	if in_flight {
@@ -440,10 +444,11 @@ mark_received :: proc(sp: ^Space_State, pn: u64) -> bool {
 		return false
 	}
 	if pn < sp.recv_base {
-		shift := sp.recv_base - pn
-		if shift >= u64(K_RECV_WINDOW) {
+		// Too old to place without losing the largest packet: a duplicate.
+		if sp.largest_recv - pn >= u64(K_RECV_WINDOW) {
 			return true
 		}
+		shift := sp.recv_base - pn
 		sp.recv_bits <<= uint(shift)
 		sp.recv_base -= shift
 	}
@@ -712,9 +717,11 @@ stream_send_admit :: proc(m: ^Model, id: u64, n: int, fin: bool, limit, count_li
 		return .Flow_Control
 	}
 	if slot < 0 {
-		if m.allocation_failures > 0 {
-			m.allocation_failures -= 1
-			return .Allocation
+		when ODIN_TEST {
+			if m.allocation_failures > 0 {
+				m.allocation_failures -= 1
+				return .Allocation
+			}
 		}
 		if free_stream_slots(m) == 0 {
 			return .Capacity
@@ -833,9 +840,11 @@ stream_receive_admit :: proc(m: ^Model, id, offset: u64, n, unique: int, contigu
 		return .Flow_Control
 	}
 	if slot < 0 {
-		if m.allocation_failures > 0 {
-			m.allocation_failures -= 1
-			return .Allocation
+		when ODIN_TEST {
+			if m.allocation_failures > 0 {
+				m.allocation_failures -= 1
+				return .Allocation
+			}
 		}
 		if free_stream_slots(m) == 0 {
 			return .Capacity

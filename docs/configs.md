@@ -1,0 +1,457 @@
+# Facade config rules
+
+> Approved in plan 037 (step 1 review, decisions in section 8) and applied by
+> plan 037. Sections 1-3 are the rules, section 4 decides each nested field
+> the unified server and client overwrite today, section 5 is the
+> field-by-field change table, section 6 the additions, section 7 what
+> consumers use. Line numbers are at b20905e and drift. docs/migration.md
+> lists the changes for consumers.
+
+The root package (`shared:async`, `src/*.odin`) has fifteen public config
+structs and one private one:
+
+| Struct | File | Begin call |
+| --- | --- | --- |
+| `Stream_Config` | src/transport.odin:50 | every Stream begin (`accept_tcp`, `accept_tls_begin`, `dial_begin`) |
+| `Dial_Config` | src/dial.odin:33 | `dial_begin` |
+| `Accept_TLS_Config` | src/accept.odin:14 | `accept_tls_begin` |
+| `Body_Encoder_Config` | src/coding.odin:76 | `body_encoder_init` |
+| `Body_Decoder_Config` | src/coding.odin:302 | `body_decoder_init` |
+| `H1_Client_Config` | src/http1_client.odin:36 | `h1_exchange_begin` |
+| `H1_Server_Config` | src/http1_server.odin:55 | `h1_server_begin` |
+| `H2_Client_Config` | src/http2_client.odin:76 | `h2_client_begin` |
+| `H2_Server_Config` | src/http2_server.odin:79 | `h2_server_begin` |
+| `H2_Driver_Config` | src/http2_server.odin:894 | `@(private)`, filled from the two above; not public surface, these rules do not apply to it |
+| `H3_Listener_Config` | src/http3.odin:56 | `h3_listener_begin` |
+| `H3_Pool_Config` | src/http3_client.odin:40 | `h3_pool_init` |
+| `WS_Config` | src/websocket.odin:146 | `ws_session_init` |
+| `WS_Dial_Config` | src/websocket.odin:2289 | `ws_dial_begin` |
+| `Server_Config` | src/server.odin:47 | `server_begin` |
+| `Client_Config` | src/client.odin:51 | `client_begin` |
+
+Capsule config types reached through these (`H2_Limits` = `http2_api.Limits`,
+`Budget_Limits`, `H3_Idle_Config`, `H3_Qpack_Config`, `H3_Request_Phases`,
+`Client_Auth_Config`, `Server_Ticket_Config`) are out of scope and do not
+change.
+
+## 1. Rules
+
+**R1. The zero value of every field is a documented, safe default.** A
+zeroed config (`{}`) plus the fields a facade marks *Required* is always a
+valid, bounded configuration. A size or count limit never means "no limit"
+at zero. Where "no limit" or "off" is a real choice, it is a named constant
+(R6), never zero and never an undocumented negative. One exception (D4):
+`Body_Encoder_Config.max_output` zero is unlimited, because the encoder's
+output is bounded by input the caller itself supplies.
+
+**R2. One name and one type per concept.**
+
+| Concept | Name | Type | Zero is | Bound |
+| --- | --- | --- | --- | --- |
+| Request body a server accepts | `max_request_body_bytes` | `i64` | `HTTP_DEFAULT_MAX_BODY_SIZE` (8 MiB); the one exception is HTTP/3, `H3_DEFAULT_REQUEST_BODY_BYTES` (64 KiB), because the HTTP/3 capsule buffers each request body whole (D2) | at most `HTTP_MAX_BODY_SIZE` (64 MiB), negative refused |
+| Response body a client accepts, as received (encoded) | `max_response_body_bytes` | `i64` | `HTTP_DEFAULT_MAX_BODY_SIZE` | at most `HTTP_MAX_BODY_SIZE`, negative refused |
+| Response body once decoded | `max_decoded_bytes` | `i64` | the config's `max_response_body_bytes` | at most `HTTP_MAX_BODY_SIZE`, negative refused |
+| A head (H1) | `max_head_bytes` | `int` | as today | unchanged |
+| Allocator | `allocator` | `mem.Allocator` | R4 | - |
+| Budget | `scope` + `*_limits` | `Budget_Scope`, `Budget_Limits` | R5 | - |
+| A relative bound in time | `<phase>_timeout` | `time.Duration` | a named default (R6) | negative refused; at most the facade's `*_MAX_TIMEOUT` where it has one |
+| An absolute bound in time | `deadline` | `Deadline` | none (the runtime-wide `Deadline` convention; unchanged) | - |
+
+`i64` because a body length is `i64` everywhere else in the root
+(`content_length` of every request and response struct). `Body_Decoder_Config`
+follows (`max_encoded_bytes`, `max_decoded_bytes` become `i64`), so the H1, H2
+and H3 clients pass their limits to it without a conversion. Other byte sizes
+(`max_head_bytes`, `ingress_bytes`, `staging_bytes`, websocket sizes) stay `int`:
+they size buffers, not wire lengths.
+
+**R3. Doc wording.** Every field's comment ends its default with
+"Zero is X." (not "Zero uses", "zero selects", "zero:" or an inline default
+without the word zero). X is a named constant, another field ("Zero is
+`head_timeout`."), or a fixed phrase for allocators (R4). A struct's comment
+does not list the defaults again; the field comments are the reference.
+Required fields say "Required." and the begin returns `.Invalid_Config`
+without them. A field a parent fills (section 4) says which parent and what.
+
+**R4. `allocator: mem.Allocator` on every config whose facade allocates**,
+documented "Zero is context.allocator at `<begin>`." A facade must not take
+its allocator as a separate parameter. Exception (D5): the coding
+configs, whose zero is the process heap, because an encoder or decoder may be
+created on one task and stepped from an offload worker.
+
+**R5. Optional values.**
+
+- `Maybe(T)` only where T's zero value is itself a meaningful choice
+  (`Dial_Config.family`: `DNS_Family`'s zero is `.A_Only`) or where absence
+  switches the mode (`Server_Config.tls`, `Dial_Config.tls`: cleartext;
+  `WS_Dial_Config.dial`: the Stream is already open).
+- A borrowed pointer for an object the caller owns, may share and must keep
+  alive (`^Credential_Store`, `^H3_Pool`, `^Client_Auth_Config`,
+  `^Server_Ticket_Config`, `^QUIC_Reset_Secrets`, `^QUIC_Retry_Tokens`,
+  `^Root_Pool`, `^Session`, `^Session_Cache`). Nil is "not used", except where
+  the field says *Required*.
+- A plain value otherwise. `H2_*.limits` becomes plain: `H2_Limits{}` is not a
+  usable limit set (every bound zero), so `{}` can mean the defaults, and a
+  non-zero value is taken whole as today (per-field defaults are not used
+  because some zeros are meaningful choices, such as `hpack_table_bytes = 0`).
+
+**R6. Named defaults.** Every default a field doc names is a public constant
+`<PREFIX>_DEFAULT_<WHAT>` (as `H1_DEFAULT_TIMEOUT`, `CLIENT_DEFAULT_DIAL_TIMEOUT`
+already are), so a caller can compute with it. Literal defaults in resolve
+procs (`5 * time.Second` in `h2_server_config_resolve`, `60 * time.Second` in
+`ws_config_resolve`, ...) move to constants. A sentinel that turns a bound off
+is a named constant of the field's type (`WS_PING_OFF :: time.Duration(-1)`);
+any other negative value is `.Invalid_Config`.
+
+**R7. Rejection.** A begin refuses a config the facade cannot honour with
+`.Invalid_Config` (docs/errors.md row 1) and changes nothing: out of range,
+negative where not a named sentinel, over the facade's maximum, and a nested
+field set that a parent owns (section 4).
+
+**R8. One `scope` meaning** (section 2).
+
+**R9. Nested configs.** A parent config that embeds a child config
+(`Server_Config.http1/http2/http3/tls`, `Client_Config.dial/http1/http2`,
+`WS_Dial_Config.dial/exchange/session`) either passes each child field
+through unchanged, or owns it. A field the parent owns must be left zero by
+the caller; a non-zero value is `.Invalid_Config` from the parent's begin
+(never silently overwritten). A child field whose zero the parent fills
+(`allocator`, a nil `http3.credentials`) is a *derived default*: zero takes the
+parent's value, non-zero is used as given. Section 4 assigns each field.
+
+## 2. Budget scopes
+
+Today three meanings exist:
+
+| Config | `scope` today | Child opened by the facade |
+| --- | --- | --- |
+| `H1_Server_Config` | the server's scope (parent) | connection child with `connection_limits`; per request an operation child with `request_limits` (src/http1_server.odin:286, 795) |
+| `H2_Server_Config` | the connection's scope, created by the caller (src/server.odin:1400 creates it for the unified server) | per request a child with `stream_limits` when present, else requests share it (src/http2_server.odin:2234-2251) |
+| `H2_Client_Config` | the connection's scope, charged directly | none |
+| `H1_Client_Config`, `WS_Config` | charged directly through a binding (src/http1_client.odin:212, src/websocket.odin:357) | none |
+| `H3_Listener_Config` | none | the capsule has no budget hook |
+
+**Found at b20905e:** a zero `Budget_Limits` is a child that admits nothing:
+`admit` compares every charge with `limits.bytes - used` (src/budget/scope.odin:370),
+so `create_child(parent, {})` refuses the first byte. An `H1_Server_Config`
+(or `Server_Config`) with a managed `scope` and zero `connection_limits`
+therefore fails every connection at begin (its head buffers are charged to
+that child, src/http1_server.odin:291-306), and zero `request_limits` answers
+every request 503. That breaks R1.
+
+**Rule.** `scope` is always the **parent** the caller owns. Each `*_limits`
+field next to it names a child the facade opens under it, and **zero limits
+means no child: the facade charges the parent directly** (retaining it, as
+`budget.scope_tree_share_connection` already does). A facade opens only the
+children its limits fields ask for.
+
+| Config | After |
+| --- | --- |
+| `H1_Server_Config` | unchanged fields; zero `connection_limits` shares `scope`, zero `request_limits` shares the connection scope (**behaviour change**: today both refuse everything) |
+| `H2_Server_Config` | `scope` becomes the parent; **new** `connection_limits: Budget_Limits` (zero shares `scope`, which is today's behaviour for a caller that passes the connection scope); `stream_limits: Maybe(Budget_Limits)` **renamed** `request_limits: Budget_Limits` (zero shares the connection scope, which is today's nil). The facade opens and releases the connection child; `server_connection_h2` stops creating it |
+| `H2_Client_Config` | `scope` is the parent; **new** `connection_limits` (zero = charge `scope`, today's behaviour) |
+| `H1_Client_Config`, `WS_Config` | unchanged: `scope` is charged directly, no limits field (an exchange or session is the operation; a caller who wants a child creates it) |
+| `H3_Listener_Config` | no `scope`: the HTTP/3 capsule allocates through `allocator` only, and adding a budget needs a capsule change (out of scope). Its memory is bounded by `max_connections`, the request field limits and `max_request_body_bytes` (which the capsule buffers whole per request). Documented on the struct and on `Server_Config.scope` |
+
+## 3. Timeouts
+
+The names stay per protocol where the phases differ; R1, R3 and R6 apply.
+Zero meanings at b20905e, checked in code:
+
+| Config | Field | Zero is (code) | Change |
+| --- | --- | --- | --- |
+| `Stream_Config` | `lifetime` (`Deadline`) | none (transport.odin:58) | none (R2 `Deadline` convention) |
+| `Accept_TLS_Config` | `handshake_timeout`, `close_timeout` | handshake ten seconds (private `STREAM_DEFAULT_HANDSHAKE`, transport.odin:41); close documented as ten seconds but one second in the TLS server (src/tls/server_async.odin:174) | `ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT` (10 s), `ACCEPT_DEFAULT_CLOSE_TIMEOUT` (1 s), filled by the facade |
+| `Dial_Config` | `deadline` | Required | none |
+| `Dial_Config` | `dns_attempt_timeout` | `DIAL_DNS_ATTEMPT_TIMEOUT` | wording only |
+| `H1_Client_Config` | `deadline` | none | none |
+| `H1_Server_Config` | `head_timeout`, `body_timeout`, `write_timeout` | `H1_DEFAULT_TIMEOUT` (http1_server.odin:713-723) | none |
+| `H1_Server_Config` | `idle_timeout` | `head_timeout` | none |
+| `H2_Client_Config` | `settings_timeout` | literal 10 s (http2_client.odin:967) | `H2_DEFAULT_SETTINGS_TIMEOUT` |
+| `H2_Server_Config` | `idle_timeout`, `settings_timeout`, `body_timeout`, `response_timeout` | literals 5, 10, 30, 5 s (http2_server.odin:1995-2005) | `H2_DEFAULT_IDLE_TIMEOUT`, `H2_DEFAULT_SETTINGS_TIMEOUT`, `H2_DEFAULT_BODY_TIMEOUT`, `H2_DEFAULT_RESPONSE_TIMEOUT` |
+| `H3_Listener_Config` | `handshake_timeout`, `request_timeout` | the capsule's 30 s (`http3.listener_config_default`, src/http/v3/server.odin:167-168; facade http3.odin:952-957); undocumented on the fields | field docs say "Zero is `H3_DEFAULT_TIMEOUT` (30 s)"; new public constant equal to the capsule's |
+| `WS_Config` | five timeouts | literals 60, 5, 30, 5, 1 s (websocket.odin:792-805) | `WS_DEFAULT_IDLE_TIMEOUT`, `..._FRAME_...`, `..._MESSAGE_...`, `..._WRITE_...`, `..._CLOSE_...`; field docs "Zero is ..." |
+| `WS_Config` | `ping_interval` | `idle_timeout / 2`; negative = off | negative other than `WS_PING_OFF` is `.Invalid_Config` (today any negative is off) |
+| `Client_Config` | `dial_timeout` | `CLIENT_DEFAULT_DIAL_TIMEOUT` | none |
+
+## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
+
+Checked in code at b20905e. "Reject" means R9: the parent's begin returns
+`.Invalid_Config` for a non-zero value and the caller must leave it zero.
+
+| Parent | Nested field | Today (code) | Decision | Why |
+| --- | --- | --- | --- | --- |
+| `Server_Config` | `http1.scope` | overwritten with `scope` (server.odin:1023) | **reject** | the server's budget tree has one root; a second scope for one protocol would split it. `scope` is the place |
+| `Server_Config` | `http1.connection_limits` | overwritten with `connection_limits` (server.odin:1024) | **reject** | same; `connection_limits` covers every TCP connection whatever it negotiates |
+| `Server_Config` | `http2.scope` | replaced by a child the server creates, or zeroed (server.odin:1398-1406) | **reject** | as `http1.scope` |
+| `Server_Config` | `http2.connection_limits` (new, section 2) | - | **reject** | as `http1.connection_limits`; the server passes `scope` and `connection_limits` to both facades |
+| `Server_Config` | `http1.request_limits`, `http2.request_limits` | passed through (H1); `stream_limits` passed through (H2) | **pass through** | per-protocol choice, no conflict |
+| `Server_Config` | `http3.endpoint` | overwritten from `endpoint.address` and `quic_port` (server.odin:335) | **reject** | `quic_port` is the field; a second endpoint would disagree with `server_quic_port` |
+| `Server_Config` | `http3.credentials` | nil takes `tls.store` (server.odin:336-338) | **derived default** | a separate QUIC certificate is legitimate; "Zero is `tls.store`." |
+| `Server_Config` | `http2.allocator`, `http3.allocator`, `http1.allocator` (new, section 6) | nil takes `allocator` (server.odin:1409, 339) | **derived default** | "Zero is `Server_Config.allocator`." |
+| `Server_Config` | `tls.alpn` | overwritten from `protocols` (server.odin:1273) | **reject** | the server chooses the facade from the negotiated ALPN (`server_choose`); a caller's list could negotiate a protocol nothing serves |
+| `Server_Config` | `tls.require_alpn` | overwritten (server.odin:1274) | **reject** | derived from `protocols` (required when HTTP/1.1 is not offered); documented as such |
+| `Server_Config` | `http2.enable_connect_protocol`, `http3.enable_connect_protocol` | set true when `websocket` (server.odin:1020-1021); never cleared | **derived (or)** | not an overwrite: `websocket` only adds. Documented as "true when `websocket` is set or this is" |
+| `Client_Config` | `dial.deadline` | zeroed (client.odin:914); each dial gets `dial_timeout` (client.odin:1222) | **reject** | `dial_timeout` is the field: one Deadline cannot serve dials made later |
+| `Client_Config` | `dial.dns_ids` | zeroed (client.odin:916) | **ignored, documented as derived** (D1) | every dial draws fresh query IDs, so a value given there has nothing to override; rejecting it would break surf (src/origin.odin:146) for no safety gain |
+| `Client_Config` | `dial.tls.alpn` | overwritten from `protocols` (client.odin:1224; nil for the H3 attempt, 1033) | **reject** | as `Server_Config.tls.alpn` |
+| `Client_Config` | `dial.stream.allocator`, `http2.allocator` | nil takes `allocator` (client.odin:1227, 1264) | **derived default** | as the server |
+| `Client_Config` | `http1.deadline` | overwritten with the request's deadline (client.odin:1125) | **reject** | not in the plan's list but the same defect: `client_exchange_begin` takes the deadline |
+| `WS_Dial_Config` | `dial.tls.alpn` | overwritten with `{http/1.1}` (websocket.odin:2431-2433) | **reject** | the upgrade is HTTP/1.1 only |
+| `WS_Dial_Config` | `exchange`, `session`, the rest of `dial` | passed through | **pass through** | - |
+
+Moving a field out of the nested struct instead (the plan's second option) was
+considered for `dial.deadline`/`dns_ids`/`tls.alpn`: `Dial_Config` is used by
+`dial_begin` directly, where all three are needed, so it cannot lose them.
+Rejection keeps one `Dial_Config` type.
+
+## 5. Change table
+
+Area order follows step 2's commits. "Tests" lists the files that set or read
+the field (grep at b20905e); "Docs" the doc lines. Behaviour changes need a
+test that fails first (step 2).
+
+### 5.1 Transport, dial, accept
+
+| Struct | Field | Old (name, type, zero) | New | Behaviour | Tests, docs |
+| --- | --- | --- | --- | --- | --- |
+| `Stream_Config` | `allocator` | "Zero uses context.allocator" | "Zero is context.allocator at the begin call." | none | - |
+| `Stream_Config` | `staging_bytes` | "Zero uses STREAM_DEFAULT_STAGING" (already public) | "Zero is `STREAM_DEFAULT_STAGING`." | none | - |
+| `Accept_TLS_Config` | `handshake_timeout`, `close_timeout` | "Zero uses ten seconds" | "Zero is `ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT`." / "Zero is `ACCEPT_DEFAULT_CLOSE_TIMEOUT`." (the close default stays one second; only its doc was wrong) | none | tests/accept_test.odin |
+| `Accept_TLS_Config` | `max_owned_bytes`, `max_handshake_records` | "Zero uses the TLS server's defaults" | "Zero is ..." | none | - |
+| `Dial_Config` | `family` | `Maybe(DNS_Family)`, nil = `.Both_A_First` | unchanged (R5) | none | - |
+| `Dial_Config` | `dns_rounds`, `dns_attempt_timeout` | "Zero uses" | "Zero is" | none | - |
+
+### 5.2 Coding
+
+| Struct | Field | Old | New | Behaviour | Tests, docs |
+| --- | --- | --- | --- | --- | --- |
+| `Body_Decoder_Config` | `max_encoded_bytes`, `max_decoded_bytes` | `u64`, zero `BODY_DECODER_DEFAULT_LIMIT` (64 MiB) | `i64`, same zero; negative `.Invalid_Config` | type only | tests/coding_test.odin:159, tests/e2e/async/coding_test.odin:67 |
+| `Body_Encoder_Config` | `max_output` | `int`, **zero = unlimited** | unchanged: zero is unlimited (D4) | wording | tests/coding_test.odin, tests/e2e/async/coding_test.odin |
+| both | `allocator` | "Zero selects the process heap" | "Zero is the process heap." (D5) | none | - |
+| `Body_Encoder_Config` | `gzip_level` | "zero selects 6" | "Zero is `CODING_DEFAULT_GZIP_LEVEL` (6)." | none | - |
+
+### 5.3 HTTP/1.1
+
+| Struct | Field | Old | New | Behaviour | Tests, docs |
+| --- | --- | --- | --- | --- | --- |
+| `H1_Client_Config` | `max_body_bytes` | `u64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE` | `max_response_body_bytes: i64`, same zero, at most `HTTP_MAX_BODY_SIZE` | rename, type | src/http1_client.odin (resolve 721, checks 585, 899, 915, 922), src/client.odin (via `http1`), src/websocket.odin (`exchange`); tests/http1_client_test.odin:288, 295; surf src/origin.odin:151 |
+| `H1_Client_Config` | `max_decoded_bytes` | `u64`, zero = `max_body_bytes` | `i64`, zero = `max_response_body_bytes` | type | tests/http1_client_test.odin:289, 607; surf none (its `max_decoded_bytes` is its own) |
+| `H1_Server_Config` | `max_body_bytes` | `i64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE`, 413 above | `max_request_body_bytes: i64`, same | rename | src/http1_server.odin:707, 730-731, 821; src/server.odin (via `http1`); tests/http1_server_test.odin:298, 312, 517; docs/migration.md:250 |
+| `H1_Server_Config` | `connection_limits`, `request_limits` | zero = a child that admits nothing | zero = no child, charge the parent (section 2) | **yes** | tests/server_test.odin:31-32; new tests |
+| `H1_Server_Config` | `allocator` | absent; `context.allocator` at `h1_server_begin` (http1_server.odin:284) | **new** `allocator: mem.Allocator`, "Zero is context.allocator at h1_server_begin." | none at zero | section 6.3 |
+
+### 5.4 HTTP/2
+
+| Struct | Field | Old | New | Behaviour | Tests, docs |
+| --- | --- | --- | --- | --- | --- |
+| `H2_Client_Config` | `max_body_bytes` | `u64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE` | `max_response_body_bytes: i64`, same zero, at most `HTTP_MAX_BODY_SIZE` (today unchecked above) | rename, type; a value over 64 MiB becomes `.Invalid_Config` | src/http2_client.odin:970, 1304, 1394, 1420-1421; tests/http2_client_test.odin:30; surf src/origin.odin:152; docs/migration.md:309 |
+| `H2_Client_Config` | `max_decoded_bytes` | absent: decoded bound = `max_body_bytes` (http2_client.odin:1421) | **new** `i64`, zero = `max_response_body_bytes` | none at zero | section 6.2 |
+| `H2_Client_Config` | `limits` | `Maybe(H2_Limits)`, nil = `H2_CLIENT_DEFAULT_LIMITS` | `H2_Limits`, `{}` = `H2_CLIENT_DEFAULT_LIMITS`, else taken whole (R5) | none | tests/http2_client_test.odin:47-48 and tests/http2_server_test.odin:46 pass non-zero invalid limit sets and expect a refusal: unchanged (only `{}` changes meaning, and it was the nil case's job) |
+| `H2_Client_Config` | `scope` | the connection scope, charged directly | the parent (section 2); **new** `connection_limits` | none at zero | - |
+| `H2_Client_Config` | `ingress_bytes`, `settings_timeout`, `max_informational` | "Zero uses 16 KiB / ten seconds / 7" | "Zero is `H2_DEFAULT_INGRESS` / `H2_DEFAULT_SETTINGS_TIMEOUT` / `H2_DEFAULT_INFORMATIONAL`." (public) | none | - |
+| `H2_Server_Config` | `max_request_body_bytes` | absent: **no request body limit** | **new** `i64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE` | **yes** (section 6.1) | new tests |
+| `H2_Server_Config` | `limits` | as the client | as the client | none | docs/migration.md:278 |
+| `H2_Server_Config` | `scope` | the connection scope | the parent; **new** `connection_limits` | the unified server passes its own `scope` and `connection_limits` instead of creating the child (server.odin:1398-1406 removed) | tests/e2e/async/http2_server_test.odin (scoped cases, re-check) |
+| `H2_Server_Config` | `stream_limits` | `Maybe(Budget_Limits)`, nil = share | `request_limits: Budget_Limits`, zero = share | rename | src/http2_server.odin:2235-2249 |
+| `H2_Server_Config` | timeouts, `ingress_bytes` | literal defaults | named constants (section 3) | none | - |
+
+### 5.5 HTTP/3
+
+| Struct | Field | Old | New | Behaviour | Tests, docs |
+| --- | --- | --- | --- | --- | --- |
+| `H3_Listener_Config` | `max_request_body` | `int`, zero = the capsule's 64 KiB (src/http/v3/application.odin:531-536, 567-571), undocumented | `max_request_body_bytes: i64`, zero per D2, at most `HTTP_MAX_BODY_SIZE` | rename, type; D2 | src/http3.odin:964, 985; tests/http3_test.odin:40, 51, 61; tests/e2e/async/http3_client_test.odin:223 |
+| `H3_Listener_Config` | `handshake_timeout`, `request_timeout` | zero = 30 s, undocumented | "Zero is `H3_DEFAULT_TIMEOUT`." | none | - |
+| `H3_Listener_Config` | `max_connections`, `max_request_fields`, `max_request_field_bytes` | zero = capsule defaults, named only in the struct comment | "Zero is `H3_DEFAULT_CONNECTIONS` (32) / `H3_DEFAULT_REQUEST_FIELDS` (128) / `H3_DEFAULT_REQUEST_FIELD_BYTES` (16 KiB)." | none | - |
+| `H3_Listener_Config` | `max_connections_per_address` | zero = no per-address limit | unchanged, documented as a count bounded by `max_connections` (R1 covers sizes) | none | - |
+| `H3_Pool_Config` | `max_response_bytes` | `int`, **zero = no limit** (capsule src/http/v3/application.odin:127) | `max_response_body_bytes: i64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE`, at most `HTTP_MAX_BODY_SIZE` | **yes**: a zero config now refuses a response over 8 MiB with `.Capacity` | src/http3_client.odin:191, 313, 1505; tests/http3_client_test.odin:17; surf src/origin.odin:228 (sets `HTTP_MAX_BODY_SIZE`, unaffected in value); docs/migration.md:365 |
+| `H3_Pool_Config` | `max_decoded_bytes` | absent: decoded bound = `max_response_bytes`, or 64 MiB (`BODY_DECODER_DEFAULT_LIMIT`) at zero (http3_client.odin:1505-1509) | **new** `i64`, zero = `max_response_body_bytes` | at zero, 64 MiB becomes 8 MiB | section 6.2 |
+| `H3_Pool_Config` | `allocator` | absent; `h3_pool_init(p, config, allocator := context.allocator)` parameter | **new** field "Zero is context.allocator at h3_pool_init."; the parameter is removed (R4) | signature | api/async.txt:401; every `h3_pool_init` call: tests/e2e/consumer/consumer_test.odin:334, tests/e2e/async/client_test.odin:278, 692, tests/e2e/async/server_test.odin:836, tests/e2e/async/websocket_test.odin:1277, tests/e2e/async/http3_client_test.odin:229, 278, 327, 507, 548, 593, 632, 633, tests/http3_client_test.odin:16-31, 227, 301, 396; surf src/origin.odin:231; docs/naming.md:228 (name kept) |
+| `H3_Pool_Config` | `max_lanes` | "zero: 4" | "Zero is `H3_DEFAULT_LANES`." | none | - |
+
+### 5.6 WebSocket
+
+| Struct | Field | Old | New | Behaviour | Tests, docs |
+| --- | --- | --- | --- | --- | --- |
+| `WS_Config` | sizes | defaults inline ("64 KiB and 1 MiB") | "Zero is `WS_DEFAULT_FRAME_BYTES`." etc. (constants exist) | none | - |
+| `WS_Config` | timeouts | literal defaults | section 3 | none | - |
+| `WS_Config` | `ping_interval` | negative = off | `WS_PING_OFF` = off; other negatives `.Invalid_Config` | **yes** for negatives other than -1 | tests/websocket_test.odin:175-176, 488; tests/e2e/async/websocket_test.odin:1103, 1106, 1346, 1349 (all use -1, unchanged in value); surf src/websocket_async.odin:842 passes its own value through (surf validates it at 228; a negative there would now be refused) |
+| `WS_Dial_Config` | `dial.tls.alpn` | overwritten | rejected (section 4) | **yes** | new test |
+
+### 5.7 Unified server and client
+
+| Struct | Field | Old | New | Behaviour | Tests, docs |
+| --- | --- | --- | --- | --- | --- |
+| `Server_Config` | nested fields | section 4 | section 4 | **yes** (rejections) | tests/server_test.odin:31-32 (expects the overwrite: becomes a rejection test plus a pass-through test), 219-222 (unchanged) |
+| `Server_Config` | `http1.allocator` | - | derived default | none | - |
+| `Server_Config` | `connection_limits` zero | a child that admits nothing | no child (section 2) | **yes** | new test |
+| `Client_Config` | nested fields | section 4 | section 4 | **yes** (rejections) | tests/client_test.odin:12-17 (passes a `dial.deadline` and expects it cleared: becomes `.Invalid_Config`); tests/e2e/async/client_test.odin:767-790 (`client_dials_with_fresh_dns_ids` passes `dns_ids` and checks that two dials send different IDs: kept, D1); surf src/origin.odin:146 |
+
+## 6. Additions
+
+### 6.1 `H2_Server_Config.max_request_body_bytes`
+
+Today an HTTP/2 request body has no size limit at the facade (only the
+engine's retained-buffer limits in `H2_Limits`, which bound what is held
+unread, not the total), so the unified server bounds request bodies on
+HTTP/1.1 and HTTP/3 but not on HTTP/2.
+
+Enforced in the facade, no capsule change:
+
+1. **Declared too large.** At the request's HEADERS (`h2_server_open`,
+   http2_server.odin:2216-2219), a `content-length` above the limit: the
+   handler is never called. The facade answers `413` (HEADERS with
+   END_STREAM) and, since the peer may still be sending, then resets the
+   stream with `NO_ERROR` (RFC 9113 section 8.1: a server may answer before
+   the request is complete and reset with NO_ERROR). The connection lives on.
+   This mirrors HTTP/1.1, which answers 413 before the handler
+   (http1_server.odin:821-824).
+2. **Received too much** (no `content-length`, the handler already runs). At
+   the DATA event that crosses the limit (`h2_server_event`, the
+   `Data_Event` case, http2_server.odin:2137), the facade releases the DATA
+   (flow-control credit returned), records the request's reason
+   `{kind = .Capacity}` (docs/errors.md row 7) with `Body_Oversized` as the
+   protocol detail, and resets the stream: `413` then `NO_ERROR` if no
+   response head was committed, otherwise `RST_STREAM(CANCEL)`. The handler's
+   next `h2_request_read` returns `.Capacity` (the existing `st.reason` path,
+   http2_server.odin:2060), and `request_failure` on the unified server
+   returns the same.
+3. `content-length` larger than the bytes then sent, or the reverse, stays
+   the engine's protocol error (unchanged).
+
+Decided (D3): case 2 answers 413 when no head was committed.
+
+Tests (fail first): a declared body over the limit gets 413 and the handler
+count stays zero; a body without `content-length` crossing the limit makes
+`h2_request_read` return `.Capacity` and the peer sees 413 (or the reset);
+the unified server enforces `http2.max_request_body_bytes`.
+
+### 6.2 `max_decoded_bytes` on the H2 and H3 clients
+
+The plan assumed the H2 and H3 clients decode without a decoded-size bound.
+**At b20905e both are bounded, just not separately:** the H2 client passes
+`max_body_bytes` as both `max_encoded_bytes` and `max_decoded_bytes`
+(http2_client.odin:1420-1421); the H3 client passes `max_response_bytes`
+as both, which at zero falls to the decoder's own 64 MiB default
+(http3_client.odin:1505-1509, coding.odin `BODY_DECODER_DEFAULT_LIMIT`).
+
+Addition: `max_decoded_bytes: i64` on `H2_Client_Config` and `H3_Pool_Config`,
+zero = `max_response_body_bytes`, as `H1_Client_Config` has it. Over it,
+`*_exchange_read` fails with `.Capacity` and `decode = .Decoded_Limit`
+(docs/errors.md 6.3:426 split). The unified `Client_Config` reaches them
+through `http1`, `http2` and the pool. Tests (fail first): a gzip body whose
+decoded size is above `max_decoded_bytes` but whose encoded size is below
+`max_response_body_bytes` fails with `.Capacity` on H2 and H3.
+
+### 6.3 Allocators
+
+| Config | What the facade allocates today, and from where | Change |
+| --- | --- | --- |
+| `H1_Server_Config` | `context.allocator` at `h1_server_begin` (`_backing`, http1_server.odin:284) backs the connection's budget tree: the head input and staging buffers (`max_head_bytes` each) and the response head buffer (`HTTP_MAX_HEADER_SIZE`) (300-305), each request's header array (806) and the request operation scope's binding (795). The unified server's connection runs on a task, so this is the context of the connection task's first resume | **add** `allocator`, zero = context.allocator at `h1_server_begin`; in `Server_Config`, a derived default from `Server_Config.allocator` (as http2/http3 already do) |
+| `H3_Pool_Config` | the `allocator` parameter of `h3_pool_init` (http3_client.odin:184): the capsule pool's lanes (195), each exchange's upload and response buffers (293-294), heads, trailers, field storage (527-528, 1554-1555), tunnels (749), decoders (1510). Used from every task that runs on the pool, so it must be thread-safe | **move** into the config (R4); the parameter goes |
+| others | already have `allocator` | wording (R3) only |
+
+## 7. What consumers use
+
+Read-only inventory at b20905e of `~/dev/projects/surf` and
+`~/dev/projects/saba` (no edits).
+
+**Saba** uses none of the sixteen structs: it imports `shared:async` for the
+runtime and capsules, and its `max_request_body`, `connection_limits`,
+`enable_connect_protocol` and `max_body_bytes` hits are its own types and the
+`http/v3` and `http/exchange` capsules (src/core/http3.odin:195-207,
+src/core/response.odin:227, src/core/content_coding.odin:791-808), which this
+plan does not touch. Nothing for Saba to change.
+
+**surf** must change, when it bumps its pin:
+
+| surf site | Today | After |
+| --- | --- | --- |
+| src/origin.odin:146 | `Client_Config.dial.dns_ids = o.dns_ids[:]` (ignored by the client) | nothing (D1: ignored, as today). The IDs are unused and may go |
+| src/origin.odin:151-152 | `http1/http2 = {max_body_bytes = limit, ...}` | `max_response_body_bytes = i64(limit)` |
+| src/origin.odin:225-231 | `H3_Pool_Config{max_response_bytes = HTTP_MAX_BODY_SIZE}`, `h3_pool_init(pool, config, s.allocator)` | `max_response_body_bytes = HTTP_MAX_BODY_SIZE, allocator = s.allocator`; `h3_pool_init(pool, config)` |
+| src/websocket_async.odin:773-842 | `Dial_Config` with `dns_ids` for `ws_dial_begin` (kept: the WS dial uses them), no `tls.alpn` (fine), `ping_interval` passed through | nothing, unless surf passes a negative `ping_interval` other than -1 |
+| tests/support/site/site.odin:96-100 | `Server_Config{endpoint, tls = {store}, protocols, quic_port}` | nothing |
+
+`docs/migration.md` gets a "Config rules (plan 037)" table with these rows
+(step 3).
+
+## 8. Decisions (step 1 review)
+
+Decided by the reviewer on b40795d:
+
+- **D1. Reject** every row marked *reject* in section 4, including
+  `Client_Config.http1.deadline`, **except `Client_Config.dial.dns_ids`**,
+  which stays *ignored, documented as derived*: every dial draws fresh query
+  IDs, so a value given there has nothing to override, and rejecting it would
+  break surf (src/origin.odin:146) for no safety gain. A test asserts that a
+  client given `dns_ids` still dials with fresh IDs.
+- **D2.** `H3_Listener_Config.max_request_body_bytes` zero stays 64 KiB, named
+  `H3_DEFAULT_REQUEST_BODY_BYTES`; R2 lists it as the one exception (the
+  capsule buffers each request body whole).
+- **D3.** An HTTP/2 body over the limit mid-stream: `413` then
+  `RST_STREAM(NO_ERROR)` when no response head was committed, `CANCEL` once
+  one was. The handler sees `.Capacity`.
+- **D4.** `Body_Encoder_Config.max_output` zero stays unlimited, a documented
+  exception in R1: the output is bounded by input the caller supplies.
+- **D5.** The coding configs keep the process heap as their zero allocator, an
+  exception written in R4.
+- **D6.** Zero `Budget_Limits` shares the parent; a managed H1 server with
+  zero limits gets a failing-first test.
+- **D7.** `H2_*.limits` is a plain `H2_Limits`; `{}` means the defaults.
+- **D8.** Every named default is a public constant (owner rule: nothing is
+  private).
+
+The HTTP/2 scope change (`scope` is the parent, plus `connection_limits` and
+`request_limits`) and the unified server no longer creating the HTTP/2
+connection child are approved.
+
+## 9. Step 2 commits
+
+One commit per area, each `feat!:` with a `BREAKING CHANGE:` footer naming
+its renamed or re-meant fields: transport/dial/accept (wording, constants),
+coding (`i64` limits, D4, D5), HTTP/1.1 (rename, zero limits, allocator),
+HTTP/2 (rename, server body limit, decoded bound, scope, limits), HTTP/3
+(renames, pool zero, decoded bound, allocator), websocket (constants,
+`WS_PING_OFF`, ALPN rejection), unified server and client (section 4). Tests
+that must fail first: H2 server body limit (6.1, both cases); H3 pool zero no
+longer unlimited; each rejection in section 4; the H2 and H3 decoded bounds
+(6.2); zero `Budget_Limits` on a managed H1 server (D6).
+
+## 10. How plan 037 applied it
+
+Applied in one commit per area on top of b20905e. Where the result differs
+from sections 1-9 or adds to them:
+
+- **Accept.** One `ACCEPT_DEFAULT_TIMEOUT` became four constants
+  (`ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT`, `ACCEPT_DEFAULT_CLOSE_TIMEOUT`,
+  `ACCEPT_DEFAULT_MAX_OWNED_BYTES`, `ACCEPT_DEFAULT_HANDSHAKE_RECORDS`),
+  because the TLS server's close default is one second, not the ten the field
+  documented. The facade fills each zero itself, so the constants are what
+  runs. Negative sizes are now refused.
+- **Constants.** Besides the ones section 3 names: `SERVER_DEFAULT_BACKLOG`,
+  `WS_DEFAULT_OUTPUT_BYTES`, `WS_DEFAULT_FRAGMENTS`, and
+  `H1_DEFAULT_INFORMATIONAL` and `H2_DEFAULT_INGRESS`, which were private.
+  The H3 listener's constants alias the capsule's
+  (`http3.LISTENER_CONNECTIONS`, `REQUEST_FIELDS`, `REQUEST_FIELD_BYTES`,
+  `DEFAULT_POOL_LANES`), and the facade now fills those zeros itself.
+- **HTTP/2 scopes.** The shared driver opens the connection's child (with
+  `connection_limits`) and releases it with the engine, for both roles; a
+  request's scope is a child of that effective scope. With nonzero
+  `connection_limits`, the stream allowance comes from them rather than from
+  a snapshot of `scope`.
+- **HTTP/2 body limit.** As 6.1 and D3. It is not applied to extended
+  CONNECT: a declared length is ignored when `:protocol` is set, and DATA
+  stops being counted once a tunnel is attached (what arrives before the
+  tunnel is accepted still counts). `h2_respond` on an oversized request
+  returns its `.Capacity`.
+- **HTTP/2 decoded bound.** At zero it is `max_response_body_bytes`, which is
+  what the client already used, so only an explicit value changes anything.
+- **Unified server.** `http1.allocator` is now a derived default from
+  `Server_Config.allocator`, like `http2` and `http3`.
+- **Tests.** The e2e HTTP/3 test server answers with an exchange allowing
+  `HTTP_MAX_BODY_SIZE`, so a client's own limit is what the pool test meets.
+  The client unit test that passed a `dial.deadline` now expects it refused.
+  `client_dials_with_fresh_dns_ids` is unchanged and covers D1.
+- **API snapshot.** The diff from b20905e is 27 new constants plus
+  `h3_pool_init` losing its allocator parameter. Field renames do not show
+  there: they are listed in docs/migration.md, "Config rules (plan 037)".

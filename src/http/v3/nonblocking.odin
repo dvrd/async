@@ -1,0 +1,489 @@
+package http3
+
+// The pool without waiting (Pool_Config.nonblocking): an exchange or a tunnel
+// is begun, then stepped by its owner whenever the lane's socket or its next
+// timer is due, and nothing here ever blocks. The owner waits on the lane's
+// socket (client_socket) for read, and for write while client_next_wait says
+// a datagram is held, with client_next_wait's timer.
+//
+// The blocking forms (pool_exchange_request, pool_connect_open) run the same
+// steps in a loop; a non-blocking pool refuses them.
+
+import "core:crypto/x509"
+import "core:net"
+import "core:time"
+import credential_store "shared:async/tls/credentials/store"
+import "shared:async/quic/conn"
+
+// Pump turns client_pump_once takes before it reports more to do.
+CLIENT_PUMP_TURNS :: 32
+// What client_next_wait reports at most: before adoption, the handshake's
+// timers run on the old 40 ms receive timeout; after it, every timer the
+// transport does not arm (idle, drains) is looked at once a second.
+CLIENT_HANDSHAKE_WAIT :: 40 * time.Millisecond
+CLIENT_MAX_WAIT :: time.Second
+
+@(private = "file")
+EXCHANGE_HANDSHAKE :: 1
+@(private = "file")
+EXCHANGE_REQUEST :: 2
+@(private = "file")
+EXCHANGE_DONE :: 3
+
+// One request on a non-blocking pool, from pool_exchange_begin to
+// pool_exchange_end. The request (and what it points to: fields, upload
+// source, body sink) is borrowed until pool_exchange_end.
+Pool_Exchange :: struct {
+	slot:    ^Pool_Slot,
+	client:  ^Client,
+	pin:     credential_store.Lease,
+	request: Client_Request,
+	holder:  rawptr,
+	phase:   u8,
+}
+
+// Pumps the lane until its socket is empty or CLIENT_PUMP_TURNS turns ran.
+// alive: the lane lives. idle: the socket was found empty and no request body
+// moved on the last turn, so wait (client_next_wait) before the next call;
+// otherwise call again soon.
+client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
+	if c == nil || c.dead {
+		return false, true
+	}
+
+	for _ in 0 ..< CLIENT_PUMP_TURNS {
+		upload, at, n, fin := c.upload_read, c.request_at, c.request_n, c.request_fin
+		_ = client_pump(c)
+
+		if c.dead {
+			return false, true
+		}
+
+		if !c.recv_idle {
+			continue
+		}
+
+		if c.request_queued && (upload != c.upload_read || at != c.request_at || n != c.request_n || fin != c.request_fin) {
+			continue
+		}
+
+		return true, true
+	}
+
+	return true, false
+}
+
+// The lane's socket, to wait on; borrowed (the lane closes it).
+client_socket :: proc(c: ^Client) -> (socket: net.UDP_Socket, ok: bool) {
+	if c == nil || c.dead || !c.have_socket {
+		return {}, false
+	}
+
+	return c.socket, true
+}
+
+// How long the lane may sleep before it must be pumped again, whether a timer
+// is armed at all, and whether it holds a datagram the socket refused (wait
+// for write as well). At most CLIENT_HANDSHAKE_WAIT before adoption and
+// CLIENT_MAX_WAIT after.
+client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool) {
+	if c == nil || c.dead || !c.have_socket {
+		return 0, false, false
+	}
+
+	write = c.pending_output.n > 0
+
+	if !c.adopted {
+		return CLIENT_HANDSHAKE_WAIT, true, write
+	}
+
+	now := transport_now()
+	earliest := now + i64(CLIENT_MAX_WAIT / time.Millisecond)
+
+	// A held datagram blocks the transport's timers until the socket takes it.
+	if !write {
+		if timer := conn.timer(&c.transport, now); timer.armed && timer.at < earliest {
+			earliest = timer.at
+		}
+	}
+
+	if c.request_queued && !c.response_ready && c.deadline != (time.Time{}) {
+		left := i64(time.diff(time.now(), c.deadline) / time.Millisecond)
+		earliest = min(earliest, now + max(left, 0))
+	}
+
+	return time.Duration(max(earliest - now, 0)) * time.Millisecond, true, write
+}
+
+// The final response status of the lane's request, once its head arrived.
+client_response_status :: proc(c: ^Client) -> (status: int, ready: bool) {
+	if c == nil || !c.have_status {
+		return 0, false
+	}
+
+	return c.status, true
+}
+
+// The index-th regular field of the response head, borrowed from the lane
+// until its next request.
+client_response_field :: proc(c: ^Client, index: int) -> (Field, bool) {
+	if c == nil || index < 0 || index >= c.header_count {
+		return {}, false
+	}
+
+	h := c.header_offsets[index]
+
+	return {
+			name = string(c.header_storage[h.name:h.name + h.length_name]),
+			value = string(c.header_storage[h.value:h.value + h.length_value]),
+		},
+		true
+}
+
+// The index-th response trailer field, borrowed like client_response_field.
+client_trailer_field :: proc(c: ^Client, index: int) -> (Field, bool) {
+	if c == nil || index < 0 || index >= c.trailer_count {
+		return {}, false
+	}
+
+	h := c.trailer_offsets[index]
+
+	return {
+			name = string(c.trailer_storage[h.name:h.name + h.length_name]),
+			value = string(c.trailer_storage[h.value:h.value + h.length_value]),
+		},
+		true
+}
+
+// Begins request on a non-blocking pool: admits it to a lane (reusing one,
+// or opening a connection to address), sends what can be sent now and
+// returns. With reuse_only, a request no live lane takes is .Capacity with
+// nothing sent and no connection opened (address is then never used). With
+// holder, the lane is held for this exchange until pool_exchange_end.
+// On an error x holds nothing.
+pool_exchange_begin :: proc(
+	pool: ^Pool,
+	x: ^Pool_Exchange,
+	address: net.Endpoint,
+	name: string,
+	request: Client_Request,
+	roots: []^x509.Certificate,
+	deadline: time.Time,
+	reuse_only: bool,
+	holder: rawptr,
+) -> Client_Error {
+	if x == nil {
+		return .Invalid_Request
+	}
+	x^ = {}
+	if pool == nil ||
+	   !pool.config.nonblocking ||
+	   !client_request_valid(request) ||
+	   !idle_config_valid(pool.config.idle) ||
+	   pool.config.max_lanes < 0 ||
+	   pool.config.max_lanes > POOL_CAP {
+		return .Invalid_Request
+	}
+	if request.cancel != nil && request.cancel(request.cancel_data) {
+		return .Cancelled
+	}
+	if len(name) == 0 || len(name) > 256 || address.port <= 0 {
+		return .Protocol
+	}
+	if time.diff(time.now(), deadline) <= 0 {
+		return .Deadline
+	}
+
+	x.request = request
+	x.holder = holder
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &x.pin, false, reuse_only, holder)
+	if admit_error != .None {
+		if request.client_credentials != nil {
+			_ = credential_store.release(request.client_credentials, &x.pin)
+		}
+		x^ = {}
+		return admit_error
+	}
+	x.slot = slot
+	x.client = slot.client
+	context.allocator = pool_allocator(pool)
+	c := slot.client
+
+	if !reuse {
+		initial := request
+		initial.session_cache = request.session_cache
+		if initial.session_cache == nil {
+			initial.session_cache = &pool.sessions
+		}
+		if !client_start_open(c, address, name, roots, deadline, &initial, &x.pin, pool.config.idle, true) {
+			error := c.err if c.err != .None else Client_Error.Network
+			pool_exchange_end(x)
+			return error
+		}
+		x.phase = EXCHANGE_HANDSHAKE
+		return .None
+	}
+
+	c.deadline = deadline
+	c.roots = roots
+	if !client_request_open(c, request, deadline) {
+		error := c.err if c.err != .None else Client_Error.Protocol
+		pool_exchange_end(x)
+		return error
+	}
+	x.phase = EXCHANGE_REQUEST
+
+	return .None
+}
+
+// Moves the exchange on without waiting: done once the response is complete
+// (error .None) or the exchange failed; idle when the lane's socket is empty
+// (wait before the next step, see client_next_wait).
+pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Client_Error) {
+	if x == nil || x.client == nil {
+		return true, true, .Invalid_Request
+	}
+	c := x.client
+
+	if x.phase == EXCHANGE_DONE {
+		return true, true, c.err
+	}
+
+	if x.phase == EXCHANGE_HANDSHAKE {
+		alive, quiet := client_pump_once(c)
+		if !alive {
+			x.phase = EXCHANGE_DONE
+			return true, true, c.err if c.err != .None else .Network
+		}
+		if !c.authed {
+			return false, quiet, .None
+		}
+		if !client_request_open(c, x.request, c.deadline) {
+			x.phase = EXCHANGE_DONE
+			return true, true, c.err if c.err != .None else .Protocol
+		}
+		x.phase = EXCHANGE_REQUEST
+	}
+
+	alive, quiet := client_pump_once(c)
+	if c.response_ready {
+		x.phase = EXCHANGE_DONE
+		return true, true, c.err
+	}
+	if !alive {
+		x.phase = EXCHANGE_DONE
+		return true, true, c.err if c.err != .None else .Network
+	}
+
+	return false, quiet, .None
+}
+
+// Ends the exchange: a request still running is cancelled (its stream reset),
+// the lane is released for the next request and the credential pin given
+// back. x is zero after it.
+pool_exchange_end :: proc(x: ^Pool_Exchange) {
+	if x == nil {
+		return
+	}
+	c := x.client
+	if c != nil && !c.dead {
+		if c.request_queued && !c.response_ready && c.adopted {
+			if stream := client_stream(c, c.want_id); stream != nil {
+				client_exchange_error(c, stream, .Cancelled, "cancelled", .H3_Request_Cancelled)
+				client_drive(c)
+			}
+		}
+		client_request_abandon(c)
+	}
+	if c != nil {
+		c.request_queued = false
+		c.request = {}
+	}
+	if slot := x.slot; slot != nil && x.holder != nil && slot.holder == x.holder && slot.holds > 0 {
+		slot.holds -= 1
+		if slot.holds == 0 {
+			slot.holder = nil
+		}
+	}
+	if x.request.client_credentials != nil {
+		_ = credential_store.release(x.request.client_credentials, &x.pin)
+	}
+	x^ = {}
+}
+
+// Begins an extended CONNECT (RFC 9220) on a non-blocking pool, as
+// pool_connect_open does but without waiting: tunnel is registered on its
+// lane at once and client_connect_poll moves it on. reuse_only and holder as
+// in pool_exchange_begin; the tunnel holds its lane until it leaves it
+// (client_connect_detach, client_connect_abort, or the lane's end). request
+// is borrowed until client_connect_poll reports the tunnel ready.
+pool_connect_begin :: proc(
+	pool: ^Pool,
+	address: net.Endpoint,
+	name: string,
+	request: Client_Request,
+	roots: []^x509.Certificate,
+	deadline: time.Time,
+	tunnel: ^Client_Connect,
+	reuse_only: bool,
+	holder: rawptr,
+) -> Client_Error {
+	if pool == nil || !pool.config.nonblocking || tunnel == nil || tunnel.owner != nil {
+		return .Invalid_Request
+	}
+	fields: [64]Field
+	if _, checked := pool_connect_check(address, name, request, deadline, fields[:]); checked != .None {
+		return checked
+	}
+	pin: credential_store.Lease
+	defer if request.client_credentials != nil {
+		_ = credential_store.release(request.client_credentials, &pin)
+	}
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &pin, true, reuse_only, holder)
+	if admit_error != .None {
+		return admit_error
+	}
+	context.allocator = pool_allocator(pool)
+	c := slot.client
+	tunnel^ = {
+		owner   = c,
+		opening = true,
+		request = request,
+		slot    = slot,
+		holder  = holder,
+		// No stream yet: an id no stream has, past any GOAWAY boundary.
+		stream  = {id = max(u64)},
+	}
+
+	if !reuse {
+		open_request := Client_Request {
+			qpack              = request.qpack,
+			ecn                = request.ecn,
+			cancel             = request.cancel,
+			cancel_data        = request.cancel_data,
+			client_credentials = request.client_credentials,
+			session_cache      = request.session_cache,
+		}
+		if open_request.session_cache == nil {
+			open_request.session_cache = &pool.sessions
+		}
+		if !client_start_open(c, address, name, roots, deadline, &open_request, &pin, pool.config.idle, true) {
+			error := c.err if c.err != .None else Client_Error.Network
+			client_connect_release(tunnel)
+			tunnel^ = {}
+			return error
+		}
+	} else {
+		c.deadline = deadline
+	}
+
+	entry := -1
+	for t, i in c.tunnels {
+		if t == nil {
+			entry = i
+			break
+		}
+	}
+	if entry < 0 {
+		client_connect_release(tunnel)
+		tunnel^ = {}
+		return .Capacity
+	}
+	c.tunnels[entry] = tunnel
+
+	return .None
+}
+
+// Moves a tunnel of pool_connect_begin on without waiting. ready: the server
+// answered (client_connect_headers); with an error other than .None the
+// tunnel was refused or failed and has left its lane. Once ready and open it
+// pumps the lane, so the tunnel's data moves (connect_read, connect_write).
+// idle as in pool_exchange_step.
+client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, idle: bool, error: Client_Error) {
+	if t == nil {
+		return false, true, .Invalid_Request
+	}
+	if t.owner == nil {
+		if t.error != .None {
+			return t.ready, true, t.error
+		}
+		return t.ready, true, .Cancelled
+	}
+	c := t.owner
+
+	if time.diff(time.now(), deadline) <= 0 && (t.opening || !t.ready) {
+		client_connect_abort(t)
+		return false, true, .Deadline
+	}
+
+	if t.opening {
+		if c.authed {
+			c.deadline = time.time_add(time.now(), time.Second)
+		}
+		alive, quiet := client_pump_once(c)
+		if !alive || t.owner == nil {
+			failure := c.err if c.err != .None else Client_Error.Network
+			if t.error != .None {
+				failure = t.error
+			}
+			client_connect_abort(t)
+			return false, true, failure
+		}
+		if t.ready && t.error != .None {
+			// Turned away (GOAWAY) before its stream opened.
+			failure := t.error
+			client_connect_abort(t)
+			return true, true, failure
+		}
+		if !c.adopted || !client_connect_settings(c) {
+			return false, quiet, .None
+		}
+		fields: [64]Field
+		count, checked := pool_connect_check({port = 1}, "-", t.request, deadline, fields[:])
+		if checked == .None {
+			checked = client_connect_start(c, t, fields[:count])
+		}
+		t.request = {}
+		if checked != .None {
+			client_connect_abort(t)
+			return false, true, checked
+		}
+		return false, false, .None
+	}
+
+	c.deadline = time.time_add(time.now(), time.Second)
+	c.request.cancel = nil
+	c.request.cancel_data = nil
+	alive, quiet := client_pump_once(c)
+
+	if !t.ready {
+		if !alive {
+			failure := c.err if c.err != .None else Client_Error.Network
+			client_connect_abort(t)
+			return false, true, failure
+		}
+		failure := Client_Error.None
+		if t.error != .None && t.stream.cancelled {
+			failure = t.error
+		} else if t.stream.cancelled {
+			failure = .Cancelled
+		} else if t.stream.failed {
+			failure = .Protocol
+		}
+		if failure != .None {
+			client_connect_abort(t)
+			return false, true, failure
+		}
+		if !t.ready {
+			return false, quiet, .None
+		}
+	}
+
+	if t.error != .None {
+		failure := t.error
+		client_connect_abort(t)
+		return true, true, failure
+	}
+
+	return true, quiet || !alive, .None
+}

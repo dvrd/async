@@ -8,9 +8,8 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import pool "shared:async/offload"
-import budget "shared:async/sync/budget"
 
 Counts :: struct {
 	runs, drops, wakes, notice_drops, cancelled: int,
@@ -362,6 +361,21 @@ wait_abandoned :: proc(p: ^pool.Pool, abandoned, retained: int) -> bool {
 	return false
 }
 
+// wait_drops waits for the drop callbacks: the count of abandoned jobs falls
+// before a worker has necessarily finished dropping the job's data.
+wait_drops :: proc(counts: ^Counts, drops: int) -> bool {
+	start := time.tick_now()
+
+	for time.tick_since(start) < 3 * time.Second {
+		if intrinsics.atomic_load(&counts.drops) == drops {
+			return true
+		}
+		thread.yield()
+	}
+
+	return false
+}
+
 @(test)
 released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
@@ -401,6 +415,7 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 	stats = pool.stats(&p)
 	testing.expect_value(t, stats.running, 0)
 	testing.expect_value(t, intrinsics.atomic_load(&counts.cancelled), 1)
+	testing.expect(t, wait_drops(&counts, 1), "the abandoned job was dropped")
 	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 1)
 
 	// The returned slot accepts work again.
@@ -467,6 +482,7 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 	assert(pool.release(&handle) == .None)
 	sync.post(&proceed)
 	testing.expect(t, wait_abandoned(&p, 0, 0))
+	testing.expect(t, wait_drops(&counts, 2), "both abandoned jobs were dropped")
 	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 2)
 	pool.shutdown(&p)
 	assert(pool.join(&p) == .None)
@@ -983,7 +999,7 @@ implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: pro
 	assert(error == .None)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
 	release_original_scopes(&f)
-	info, valid := charged.allocation_info(result.allocator, raw_data(result.bytes))
+	info, valid := budget.allocation_info(result.allocator, raw_data(result.bytes))
 	testing.expect(t, valid && info.backing_bytes > u64(len(result.bytes)))
 	testing.expect(t, result.bytes[0] == 42 && result.bytes[1023] == 43)
 	testing.expect_value(
@@ -1092,4 +1108,68 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 	assert(pool.destroy(&lane) == .None)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+Walk_Race :: struct {
+	started, release_blocker, entered, proceed, dropped: sync.Sema,
+}
+walk_race_blocker_run :: proc(p: rawptr, _: pool.Work_Context) -> bool {
+	state := cast(^Walk_Race)p
+	sync.post(&state.started)
+	assert(sync.sema_wait_with_timeout(&state.release_blocker, 5 * time.Second))
+
+	return true
+}
+walk_race_noop :: proc(_: rawptr) {}
+walk_race_wake :: proc(p: rawptr) {
+	state := cast(^Walk_Race)p
+	sync.post(&state.entered)
+	assert(sync.sema_wait_with_timeout(&state.proceed, 5 * time.Second))
+}
+walk_race_drop :: proc(p: rawptr) {
+	sync.post(&(cast(^Walk_Race)p).dropped)
+}
+walk_race_shutdown :: proc(p: ^pool.Pool) {
+	pool.shutdown(p)
+}
+
+// shutdown delivers notifications while it walks every slot. Once the last
+// callback returns the owner can join and destroy on another thread, and the
+// walk must not go on to index freed or zeroed slot storage.
+@(test)
+destroy_refuses_while_shutdown_walks :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	state: Walk_Race
+	p: pool.Pool
+	assert(pool.init(&p, {workers = 1, capacity = pool.MAX_CAPACITY}) == .None)
+	blocker_work := pool.Work{&state, walk_race_blocker_run, walk_race_noop}
+	blocker, error := pool.submit(&p, &blocker_work)
+	assert(error == .None)
+	assert(sync.sema_wait_with_timeout(&state.started, time.Second))
+
+	// Queued behind the blocker, the target sits early in the walk; its
+	// notification holds the walk until the owner has joined.
+	target_work := pool.Work{&state, walk_race_blocker_run, walk_race_noop}
+	notice := pool.Notification{&state, walk_race_wake, walk_race_drop}
+	target, target_error := pool.submit(&p, &target_work, &notice)
+	assert(target_error == .None)
+	walker := thread.create_and_start_with_poly_data(&p, walk_race_shutdown)
+	assert(walker != nil)
+	assert(sync.sema_wait_with_timeout(&state.entered, 5 * time.Second))
+	assert(pool.release(&target) == .None)
+	sync.post(&state.release_blocker)
+	assert(pool.release(&blocker) == .None)
+	testing.expect_value(t, pool.join(&p), pool.Error.None)
+	sync.post(&state.proceed)
+	assert(sync.sema_wait_with_timeout(&state.dropped, 5 * time.Second))
+
+	result := pool.destroy(&p)
+	for result == .Busy {
+		thread.yield()
+		result = pool.destroy(&p)
+	}
+
+	testing.expect_value(t, result, pool.Error.None)
+	thread.join(walker)
+	thread.destroy(walker)
 }

@@ -1,6 +1,6 @@
 # Working on async
 
-async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. It also carries the protocol modules built on them: `tls`, `quic`, `http`, `compress` and the `mem` and `sync` budget packages, each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
+async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. The runtime (scheduler, reactor, sockets, resolver) lives in `shared:async/runtime` (`src/runtime`) and `shared:async` re-exports the names a consumer needs from it (the internals stay public in `shared:async/runtime`). It also carries the protocol modules built on them: `tls`, `quic`, `http`, `websocket`, `compress`, `budget` (resource scopes and the allocator that charges them) and `owned` (owned byte chunks and queues), each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
 
 ```
 worktree branch ──rebase, fast-forward──▶ develop ──pull request, merge commit──▶ main ──workflow──▶ vMAJOR.MINOR.PATCH
@@ -8,9 +8,13 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 
 ## Before you start
 
+- Packages under `src/` are capsules with layers (`docs/architecture.md`); `task test` fails on an import that breaks them.
+- Consumers such as Saba and surf import `shared:async` alone: the root re-exports what they need and composes the capsules into facades, up to one HTTP server (`src/server.odin`) and one HTTP client (`src/client.odin`). A name a consumer needs belongs in the root, not in a new `shared:async/<package>` import. `tests/e2e/consumer/` is a consumer program; `task test` fails when it imports `shared:async/<package>` or reaches into `src/`. `docs/migration.md` lists what Saba and surf still import.
+- The API rules (nothing public is made private; the root covers the common case) are in `docs/architecture.md`; the README is the consumer's entry point.
 - The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
 - Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
 - `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--e2e`).
+- `ODIN_COMMIT` records the fork commit that CI tests with. When the fork moves and the suites pass against it, run `task odin:pin` and commit `ODIN_COMMIT` with the change.
 - `docs/releases.md` is the short version of the release rules below.
 
 ## 1. Work in a worktree
@@ -27,7 +31,7 @@ Keep worktrees outside the repository directory: the test harness stages a copy 
 
 In the worktree:
 
-1. Make the change. Every behavior change needs a test. In the runtime packages (`src/*.odin`, `connection`, `offload`, `signal`) each source file has exactly one unit test file (`tests/<source>_test.odin` or `tests/<package>/<source>_test.odin`). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
+1. Make the change. Every behavior change needs a test. In the runtime packages (the root `src/async.odin`, `runtime`, `connection`, `offload`, `signal`) each source file has exactly one unit test file (`tests/async_test.odin` or `tests/<package>/<source>_test.odin`). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
 2. Run `task test` and read the result. A test that fails only sometimes is a finding: reproduce it on an untouched `develop` before deciding whether your change caused it.
 3. Commit with a conventional subject, because the subjects choose the next version (see the table in step 3). Explain why in the body.
 
@@ -67,11 +71,13 @@ A release is one pull request from `develop` into `main`, merged with a merge co
 
 The commits since the last tag choose the version. The largest change wins:
 
-| Commit subject | Bump | From `v0.2.0` |
-| --- | --- | --- |
-| `feat!: …`, `fix(scope)!: …`, or a `BREAKING CHANGE:` footer | major | `v1.0.0` |
-| `feat: …` or `feat(scope): …` | minor | `v0.3.0` |
-| Anything else (`fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`) | patch | `v0.2.1` |
+| Commit subject | Bump | From `v0.3.1` | From `v1.2.0` |
+| --- | --- | --- | --- |
+| `feat!: …`, `fix(scope)!: …`, or a `BREAKING CHANGE:` footer | minor before v1.0.0, major after | `v0.4.0` | `v2.0.0` |
+| `feat: …` or `feat(scope): …` | minor | `v0.4.0` | `v1.3.0` |
+| Anything else (`fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`) | patch | `v0.3.2` | `v1.2.1` |
+
+While the major number is 0 a breaking change bumps the minor number, so no release is v1.0.0 by accident. v1.0.0 is cut by changing this rule (`.github/workflows/release.yml` and `tools/release`) when the owner declares the API stable.
 
 Steps:
 

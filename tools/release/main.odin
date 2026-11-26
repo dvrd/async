@@ -9,7 +9,9 @@ import "core:strings"
 // merges into main. This tool previews the version that the commits since the
 // last tag produce, by the rules of .github/workflows/release.yml: a breaking
 // change raises the major number, a feature the minor number and anything else
-// the patch number.
+// the patch number. While the major number is 0 a breaking change raises the
+// minor number instead: v1.0.0 is published only after this rule is changed on
+// purpose, when the API is declared stable.
 
 Version :: struct {
 	major, minor, patch: int,
@@ -60,6 +62,10 @@ version_tag :: proc(version: Version, allocator := context.allocator) -> string 
 version_next :: proc(version: Version, bump: Bump) -> Version {
 	switch bump {
 	case .Major:
+		if version.major == 0 {
+			return {0, version.minor + 1, 0}
+		}
+
 		return {version.major + 1, 0, 0}
 	case .Minor:
 		return {version.major, version.minor + 1, 0}

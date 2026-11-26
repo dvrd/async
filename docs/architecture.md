@@ -1,0 +1,66 @@
+# Capsule layers
+
+The goal is for consumers such as Saba and surf to import only `shared:async`. The root package (`src/async.odin`) re-exports the runtime names a consumer needs (`src/runtime` keeps its internals public in `shared:async/runtime`), composes the modules into facades and may import any package.
+
+Each other directory of Odin source files under `src/` is a capsule. A capsule may import `base:`, `core:`, `vendor:` and capsules in strictly lower layers. Imports of the root, an unlisted package or another shared library fail the harness check unless covered by a listed exception.
+
+| Layer | Packages |
+| --- | --- |
+| 0 | `budget`, `compress/step`, `http`, `http/hpack`, `owned`, `tls/credentials`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
+| 1 | `compress/brotli`, `connection`, `http/exchange`, `http/v1`, `http/v2`, `offload`, `signal`, `tls/credentials/store`, `websocket` |
+| 2 | `tls` |
+| 3 | `quic` |
+| 4 | `quic/harness` |
+| 5 | `quic/conn` |
+| 6 | `http/v3` |
+
+Adding a package: give it a layer in `LAYERS` (`tools/harness/suites.odin`) equal to one more than the highest layer it imports. An import that would need a higher layer means the code belongs in a higher package or in the root. A package with no capsule dependencies belongs in layer 0. Exclude the temporary exceptions below when computing depth.
+
+A vendored copy of the library needs all of `src/` under a `shared` collection named `async` (`<collection>/async`), because the root composes capsules that import each other as `shared:async/<capsule>`.
+
+## Facades
+
+A facade is root code that composes capsules into what a host would otherwise wire by hand. Capsules never import one another to build one.
+
+### Transport (`src/transport.odin`, `src/dial.odin`, `src/accept.odin`)
+
+A `Stream` is a duplex byte stream, plain TCP or TLS, that one task reads, writes and waits on. It composes the runtime (sockets, timers, DNS), the connection bridge (`connection`) and the non-blocking TLS client and server (`tls`).
+
+- Begin: `accept_tcp` over an adopted socket; `accept_tls_begin`/`accept_tls_finish` for a TLS server with ALPN; `dial_begin`/`dial_finish` for DNS (an IP literal skips the query), an `Address_Policy` over the resolved set, connect to exactly that set and an optional TLS client handshake. `Resolve` is the DNS and policy step alone, for transports that are not TCP; the dial uses it.
+- Each resume: `stream_drive` first; then `stream_read`, `stream_write` and the begin's `finish` call. `.Pending` from any of them means call `stream_wait` once and return `.Waiting` when it reports `.Pending` or `.Yield` when it reports `.None`.
+- Teardown: `stream_close` (graceful) or `stream_abort`; keep driving until `stream_quiescent`, then `stream_destroy`. The task's `on_cancel` aborts, drives and retires only when quiescent.
+- A Stream never moves after its begin call. A TLS Stream owns a bridge, a TLS engine and two plaintext buffers (`Stream_Config.staging_bytes`). A plain TCP Stream uses the runtime's socket calls directly and binds a bridge only when `stream_connection` hands its byte stream to code written against `net.Async_Connection`.
+- Deadlines are runtime `Deadline`s; `deadline_to_tick`, `deadline_to_time`, `deadline_from_tick`, `deadline_from_time` and `deadline_expired` convert them for calls that take another clock. `error_from_net` and `error_from_tls` turn `core:net` and TLS errors into the runtime's `Error`.
+
+The TLS capsule's blocking `dial_until` is the same dial for blocking callers: one wall-clock deadline over resolution, connect and handshake, and the same `Address_Policy`.
+
+### Helpers (`src/deferred.odin`, `src/coding.odin`, the budget block of `src/async.odin`)
+
+- `Deferred` wakes a task once when work on another thread completes. The task owns the Deferred and ends it in `on_done`; each producer owns a `Deferred_Producer` with its own `Signal`, so a producer may outlive the task and the runtime. `offload_submit_deferred` completes one from an offload job.
+- `Body_Encoder` and `Body_Decoder` drive the `compress` capsule's gzip and brotli codecs a step at a time; `coding_negotiate` and `Coding` come from the `http` capsule's Accept-Encoding parser; `coding_encode_smaller` encodes a whole body once.
+- `Scope_Tree` and `allocate_pinned` live in the `budget` capsule, because `http/exchange` and `http/v2` use them too; the root re-exports them with the budget, owned, signal and offload names a host needs.
+
+### HTTP (`src/http1_*.odin`, `src/http2_*.odin`, `src/http3*.odin`, `src/server.odin`, `src/client.odin`)
+
+| Facade | Composes | Driven by |
+| --- | --- | --- |
+| `H1_Server_Connection`, `H1_Exchange` (`http1_server.odin`, `http1_client.odin`) | `http/v1`, `http/exchange`, `budget` over a `Stream` | the connection's task |
+| `H2_Server`, `H2_Client` on the shared `H2_Driver` (`http2_server.odin`, `http2_client.odin`) | `http/v2`, `http/hpack`, `http/exchange`, `owned`, `signal` over a `Stream` | the connection's task |
+| `H3_Listener`, `H3_Pool` with `H3_Exchange` and the tunnels (`http3.odin`, `http3_client.odin`) | `http/v3`, `quic`, `http/exchange`, `signal` over the capsule's UDP sockets, watched with `wait_datagram` | the listener's task; each exchange's task |
+| `WS_Session` (`websocket.odin`) | the `websocket` capsule's codec over a Stream after a 101 (`H1_Upgrade`), an `H2_Tunnel` or an HTTP/3 tunnel; `ws_accept_h1/h2/h3`, `ws_dial_*`, `ws_connect_h2/h3` | the Stream's task, or the connection or listener that owns the tunnel |
+| `Server` (`server.odin`) | a TCP listener with a task per connection, ALPN to `H1_Server_Connection` or `H2_Server`, an optional `H3_Listener` on the accept task, one `Handler` over `Server_Request`/`Server_Response`, and `server_websocket_accept` onto `WS_Session` for any of the three (an HTTP/1.1 connection steps the session after the 101) | the accept task and the connection tasks |
+| `Client` (`client.odin`) | one origin's `H1_Exchange` connections and `H2_Client`, dialed with ALPN, and `H3_Exchange`s on a shared `H3_Pool` with surf's fallback to TCP; `Client_Exchange` over all three | the client's task |
+
+The per-protocol facades share one vocabulary: a handler or step returns `Resume_Result` and runs again on every change of its request, the end of a body is `.Peer_Closed`, a closed or reset stream `.Closed`, and a response is an `http/exchange` `Exchange` (`Exchange_Body` in the root) the handler keeps until the request is closed. `Server` and `Client` add no protocol of their own: they pick a facade per connection or request and adapt its calls, so `Server_Request` carries the facade's own request and copies no body. A consumer such as Saba or surf imports `shared:async` alone; `tests/e2e/consumer/` is such a program, and the harness fails a run in which it imports `shared:async/<package>`.
+
+## API rules
+
+Three rules decide where a name lives:
+
+1. Nothing public is made private. A name that leaves the root stays public in its own package; the fix for an untidy API is renaming, aligning or documenting it, never `@(private)`.
+2. `shared:async` covers the common case, about 90% of programs, and a consumer imports it alone. A niche customisation may import a deeper public package (`shared:async/runtime`, `shared:async/http/v2`, `shared:async/tls`, ...). When a consumer needs many deep names, the facade has a gap and the fix is in the facade.
+3. Breaking changes land before v1.0.0 without deprecation aliases ([releases.md](releases.md) has the policy after v1.0.0).
+
+## Temporary exceptions
+
+There are none. An exception is a `{from, to}` entry in `LAYER_EXCEPTIONS` (`tools/harness/suites.odin`) for an import that breaks the layers until a planned move removes it. When the last import matching an exception disappears, the harness reports the stale entry so it can be deleted.

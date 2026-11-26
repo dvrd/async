@@ -1,13 +1,13 @@
 package main
 import h2 "shared:async/http/v2"
-import hp "shared:async/http/v2/hpack"
+import hp "shared:async/http/hpack"
 import rt "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:os"
-import owned "shared:async/mem/owned"
-import scopes "shared:async/sync/budget"
+import "shared:async/owned"
+import "shared:async/budget"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -48,7 +48,7 @@ State :: struct {
 	c:                                                                   h2.Connection,
 	socket:                                                              net.TCP_Socket,
 	allocator:                                                           mem.Allocator,
-	scope:                                                               scopes.Scope,
+	scope:                                                               budget.Scope,
 	records:                                                             [32]Record,
 	count, expected, completed, headers_started:                         int,
 	input:                                                               [65536]u8,
@@ -103,6 +103,19 @@ finish_record :: proc(s: ^State, r: ^Record) {
 			s.cheap_done_ms = r.done_ms
 		}
 	}
+}
+// stream_gone reports a send refused because the peer already ended the
+// stream: curl resets a stream at --max-filesize, so a send racing that reset
+// finds the stream closed. The Reset_Event follows and finds the record done.
+stream_gone :: proc(error: h2.Error) -> bool {
+	return error.kind == .Closed || error.kind == .Invalid_State || error.kind == .Invalid_Input
+}
+// abandon_record drops what a record still holds once its stream is gone.
+abandon_record :: proc(s: ^State, r: ^Record) {
+	r.reset_sent = true
+	owned.destroy(&r.chunk)
+	h2.incoming_data_destroy(&r.pending)
+	finish_record(s, r)
 }
 poll_events :: proc(s: ^State) -> bool {
 	progress := false
@@ -337,6 +350,11 @@ server_headers :: proc(s: ^State, r: ^Record) -> bool {
 
 	if error.kind == .Limit_Exceeded {
 		return false
+	}
+
+	if stream_gone(error) {
+		abandon_record(s, r)
+		return true
 	}; assert(error.kind == .None); r.headers_sent = true; return true
 }
 submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
@@ -351,6 +369,11 @@ submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 
 	if error.kind == .Limit_Exceeded {
 		return false
+	}
+
+	if stream_gone(error) {
+		abandon_record(s, r)
+		return true
 	}; assert(error.kind == .None); r.body_at += amount; return true
 }
 app_step :: proc(s: ^State) -> bool {
@@ -424,6 +447,12 @@ app_step :: proc(s: ^State) -> bool {
 						continue
 					}
 
+					if stream_gone(error) {
+						abandon_record(s, &r)
+						progress = true
+						continue
+					}
+
 					assert(error.kind == .None)
 					r.body_at += n
 				}
@@ -455,6 +484,12 @@ app_step :: proc(s: ^State) -> bool {
 				error := h2.connection_send_trailers(&s.c, r.handle, fields[:])
 
 				if error.kind == .Limit_Exceeded {
+					continue
+				}
+
+				if stream_gone(error) {
+					abandon_record(s, &r)
+					progress = true
 					continue
 				}
 
@@ -495,7 +530,7 @@ write_output :: proc(s: ^State) -> bool {
 	return progress
 }
 run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> bool {
-	scope, error := scopes.create_root({bytes = 64_000_000, streams = 32}, allocator)
+	scope, error := budget.create_root({bytes = 64_000_000, streams = 32}, allocator)
 	assert(error == .None)
 	s := new(State, allocator)
 	s.socket = socket
@@ -715,9 +750,9 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	assert(h2.connection_destroy(&s.c).kind == .None)
 	for &r in s.records {owned.destroy(&r.chunk); h2.incoming_data_destroy(&r.pending)}
 	delete(s.large, allocator)
-	snapshot, se := scopes.snapshot(scope)
-	assert(se == .None && snapshot.used == scopes.Usage{})
-	scopes.release_scope(&scope)
+	snapshot, se := budget.snapshot(scope)
+	assert(se == .None && snapshot.used == budget.Usage{})
+	budget.release_scope(&scope)
 	free(s, allocator)
 
 	return successful

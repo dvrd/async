@@ -2,7 +2,7 @@ package http2
 
 import rt "base:runtime"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 // A field section larger than this endpoint's header list limit fails its own
 // stream (RFC 9113 section 10.5.1). The block is still decoded, so entries it

@@ -2,16 +2,16 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
-import scopes "shared:async/sync/budget"
+import "shared:async/budget"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(test)
 h2_push_state :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	a := mem.tracking_allocator(&track)
-	root, e := scopes.create_root({bytes = 4_000_000, streams = 2}, a)
+	root, e := budget.create_root({bytes = 4_000_000, streams = 2}, a)
 	assert(e == .None)
 	config := test_receive_config(.Server)
 	config.scope = root
@@ -39,7 +39,7 @@ h2_push_state :: proc(t: ^testing.T) {
 		{use_huffman = false, indexing = .Without},
 	)
 	assert(promised.kind == .None && child.stream_id == 2)
-	usage, _ := scopes.snapshot(root)
+	usage, _ := budget.snapshot(root)
 	testing.expect_value(t, usage.used.streams, u64(1))
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
@@ -56,20 +56,20 @@ h2_push_state :: proc(t: ^testing.T) {
 	)
 	response := [2]hpack.Field{{":status", "200", false}, {"content-length", "0", false}}
 	assert(connection_send_headers(&c, child, response[:], true).kind == .None)
-	usage, _ = scopes.snapshot(root)
+	usage, _ = budget.snapshot(root)
 	testing.expect_value(t, usage.used.streams, u64(2))
 	child_capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &child_capture)
-	usage, _ = scopes.snapshot(root)
+	usage, _ = budget.snapshot(root)
 	testing.expect_value(t, usage.used.streams, u64(1))
 	assert(connection_reap(&c, child).kind == .None)
 	assert(connection_send_headers(&c, parent, response[:], true).kind == .None)
 	parent_capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &parent_capture)
 	assert(connection_reap(&c, parent).kind == .None && connection_destroy(&c).kind == .None)
-	usage, _ = scopes.snapshot(root)
-	testing.expect_value(t, usage.used, scopes.Usage{})
-	scopes.release_scope(&root)
+	usage, _ = budget.snapshot(root)
+	testing.expect_value(t, usage.used, budget.Usage{})
+	budget.release_scope(&root)
 
 	// Incoming offer must yield before a coalesced child response. The host's
 	// decision returns the child and needs its own explicit policy attestation.

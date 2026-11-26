@@ -208,7 +208,7 @@ async_idle_partial_plaintext_records_control_and_key_update_are_buffered :: proc
 @(test)
 async_idle_terminal_state_precedes_busy_and_never_means_callbacks_drained :: proc(t: ^testing.T) {
 	c := idle_test_ready()
-	for field in 0 ..< 9 {
+	for field in 0 ..< 10 {
 		c = idle_test_ready()
 		c.rx.pending = true
 		switch field {
@@ -229,7 +229,9 @@ async_idle_terminal_state_precedes_busy_and_never_means_callbacks_drained :: pro
 		case 7:
 			c.protocol.application.send.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
 		case 8:
-			c.protocol.application.receive.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
+			c.protocol.application.receive.seq = AEAD_ABORT_SEQ[.AES_GCM_128]
+		case 9:
+			c.write_failure = net.Connection_Error.Cancelled
 		}
 		idle_test_expect(t, &c, .Closed)
 	}
@@ -804,4 +806,251 @@ error_mappings_name_the_conditions_callers_branch_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, handshake_error({kind = .Unsupported_Extension}), Error(Protocol_Error.Unsupported_Extension))
 	testing.expect_value(t, transport_error(net.TCP_Recv_Error.Timeout), Error(net.TCP_Recv_Error.Timeout))
 	testing.expect_value(t, transport_error(net.Connection_Error.Cancelled), Error(General_Error.Cancelled))
+}
+
+// An established Async_Conn on a TCP_Test_Stream. Both directions use the
+// all-zero AES-128-GCM key, so the test plays the server with its own copy.
+write_split_conn :: proc(stream: ^TCP_Test_Stream) -> ^Async_Conn {
+	c := new(Async_Conn)
+	c^ = idle_test_ready()
+	c.transport = {data = stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
+	c.executor = {data = stream, schedule = tcp_test_schedule}
+	c.allocator = context.allocator
+	c.protocol.defer_key_updates = true
+	c.rx = {callback = async_receive_done, user_data = c}
+	c.tx = {callback = async_send_done, user_data = c}
+	c.shutdown = {callback = async_shutdown_done, user_data = c}
+	return c
+}
+
+write_split_peer :: proc() -> (peer_send, peer_receive: Record_Protection) {
+	record_protection_init(&peer_send, [16]u8{}, [12]u8{})
+	record_protection_init(&peer_receive, [16]u8{}, [12]u8{})
+	return
+}
+
+write_split_read :: proc(t: ^testing.T, c: ^Async_Conn, stream: ^TCP_Test_Stream, want: string, want_error: net.Network_Error, loc := #caller_location) {
+	result: TCP_Test_Result
+	op := tcp_test_op(&result)
+	storage: [64]u8
+	testing.expect_value(t, net.async_read(async_connection(c), &op, storage[:]), nil, loc)
+	tcp_test_run(stream)
+	testing.expect_value(t, result.calls, 1, loc)
+	testing.expect_value(t, result.error, want_error, loc)
+	testing.expect_value(t, string(storage[:result.count]), want, loc)
+}
+
+write_split_close :: proc(t: ^testing.T, c: ^Async_Conn, stream: ^TCP_Test_Stream, loc := #caller_location) {
+	closed: TCP_Test_Result
+	closing := tcp_test_op(&closed)
+	testing.expect_value(t, net.async_close(async_connection(c), &closing), nil, loc)
+	tcp_test_run(stream)
+	testing.expect_value(t, closed.calls, 1, loc)
+	testing.expect_value(t, stream.close_calls, 1, loc)
+}
+
+// The upload stalls with one record sent and the next one held by the
+// transport; the read waits for the response. `tear` ends the held record
+// partway, the way a cancel or an expired deadline does.
+write_split_torn :: proc(
+	t: ^testing.T,
+	tear: proc(c: ^Async_Conn, stream: ^TCP_Test_Stream, op: ^net.Async_Operation),
+	want: net.Network_Error,
+	deadline: time.Tick,
+	loc := #caller_location,
+) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	stream.hold_write = true
+	c := write_split_conn(stream)
+	defer free(c)
+	api := async_connection(c)
+	peer_send, peer_receive := write_split_peer()
+
+	upload := make([]u8, MAX_PLAINTEXT_SIZE + 100)
+	defer delete(upload)
+	written: TCP_Test_Result
+	writing := tcp_test_op(&written)
+	testing.expect_value(t, net.async_write(api, &writing, upload, deadline), nil, loc)
+	tcp_test_run(stream)
+	tcp_test_send(stream) // The first record, whole.
+	tcp_test_run(stream)
+	testing.expect(t, stream.write != nil, loc = loc) // The second record, held.
+
+	read: TCP_Test_Result
+	reading := tcp_test_op(&read)
+	storage: [64]u8
+	testing.expect_value(t, net.async_read(api, &reading, storage[:]), nil, loc)
+	tcp_test_run(stream)
+
+	tear(c, stream, &writing)
+	tcp_test_run(stream)
+	testing.expect_value(t, written.calls, 1, loc)
+	testing.expect_value(t, written.error, want, loc)
+	testing.expect_value(t, written.count, MAX_PLAINTEXT_SIZE, loc)
+	testing.expect_value(t, read.calls, 0, loc)
+
+	// The server answers early and closes.
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("413 too large"))
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("goodbye"))
+	tcp_test_record(stream, &peer_send, .Alert, []u8{1, 0})
+	tcp_test_run(stream)
+	testing.expect_value(t, read.calls, 1, loc)
+	testing.expect_value(t, read.error, nil, loc)
+	testing.expect_value(t, string(storage[:read.count]), "413 too large", loc)
+	write_split_read(t, c, stream, "goodbye", nil, loc)
+	write_split_read(t, c, stream, "", net.Connection_Error.Peer_Closed, loc)
+
+	// The first record decrypts: the torn one was never resent.
+	plain: [MAX_CIPHERTEXT_SIZE]u8
+	first_size := RECORD_HEADER_SIZE + MAX_PLAINTEXT_SIZE + 1 + GCM_TAG_SIZE
+	testing.expect(t, len(stream.output) > first_size, loc = loc)
+	_, first, open_error := engine_record_open(&peer_receive, plain[:], stream.output[:first_size])
+	testing.expect_value(t, open_error, Record_Protection_Error.None, loc)
+	testing.expect_value(t, len(first), MAX_PLAINTEXT_SIZE, loc)
+	sent := len(stream.output)
+
+	// The send side stays dead and close adds nothing to the wire.
+	again: TCP_Test_Result
+	retry := tcp_test_op(&again)
+	testing.expect_value(t, net.async_write(api, &retry, upload[:1]), want, loc)
+	testing.expect_value(t, again.calls, 0, loc)
+	testing.expect_value(t, engine_async_failure(c).kind, IO_Error_Kind.Transport_Write_Failed, loc)
+	write_split_close(t, c, stream, loc)
+	testing.expect_value(t, len(stream.output), sent, loc)
+}
+
+@(test)
+async_write_cancel_mid_record_keeps_reading :: proc(t: ^testing.T) {
+	write_split_torn(t, proc(c: ^Async_Conn, _: ^TCP_Test_Stream, op: ^net.Async_Operation) {
+		cancelled := net.async_cancel(async_connection(c), op)
+		assert(cancelled == nil)
+	}, net.Connection_Error.Cancelled, {})
+}
+
+@(test)
+async_write_timeout_mid_record_keeps_reading :: proc(t: ^testing.T) {
+	write_split_torn(t, proc(_: ^Async_Conn, stream: ^TCP_Test_Stream, _: ^net.Async_Operation) {
+		// The transport's write deadline expires with part of the record sent.
+		stream.max_write = 7
+		stream.write_error = net.TCP_Send_Error.Timeout
+		tcp_test_send(stream)
+	}, net.TCP_Send_Error.Timeout, time.tick_add(time.tick_now(), time.Minute))
+}
+
+// After a torn record nothing more is sent: later writes fail at once and
+// close goes without close_notify.
+@(test)
+async_write_failure_refuses_writes_and_closes_silently :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	stream.hold_write = true
+	c := write_split_conn(stream)
+	defer free(c)
+	api := async_connection(c)
+
+	written: TCP_Test_Result
+	writing := tcp_test_op(&written)
+	testing.expect_value(t, net.async_write(api, &writing, transmute([]u8)string("request body")), nil)
+	tcp_test_run(stream)
+	testing.expect_value(t, net.async_cancel(api, &writing), nil)
+	tcp_test_run(stream)
+	testing.expect_value(t, written.calls, 1)
+	testing.expect_value(t, written.error, net.Network_Error(net.Connection_Error.Cancelled))
+	testing.expect_value(t, written.count, 0)
+	testing.expect_value(t, len(stream.output), 1)
+	testing.expect(t, !c.protocol.application.key_update_pending)
+
+	again: TCP_Test_Result
+	retry := tcp_test_op(&again)
+	testing.expect_value(t, net.async_write(api, &retry, transmute([]u8)string("more")), net.Connection_Error.Cancelled)
+	testing.expect_value(t, again.calls, 0)
+	testing.expect_value(t, async_idle_state(c), Async_Idle_State.Closed)
+
+	// A requested KeyUpdate is not answered either.
+	c.protocol.application.key_update_pending = true
+	stream.hold_write = false
+	stream.write_error, stream.max_write = nil, 0
+	write_split_close(t, c, stream)
+	testing.expect_value(t, len(stream.output), 1)
+}
+
+// A record the client cannot open still ends both directions.
+@(test)
+async_read_failure_still_fails_both_directions :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	stream.hold_write = true
+	c := write_split_conn(stream)
+	defer free(c)
+	api := async_connection(c)
+	peer_send, _ := write_split_peer()
+
+	written: TCP_Test_Result
+	writing := tcp_test_op(&written)
+	testing.expect_value(t, net.async_write(api, &writing, transmute([]u8)string("request")), nil)
+	read: TCP_Test_Result
+	reading := tcp_test_op(&read)
+	storage: [64]u8
+	testing.expect_value(t, net.async_read(api, &reading, storage[:]), nil)
+	tcp_test_run(stream)
+
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("response"))
+	stream.input[len(stream.input) - 1] ~= 1
+	tcp_test_run(stream)
+	failed := net.Network_Error(net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, read.calls, 1)
+	testing.expect_value(t, read.error, failed)
+	testing.expect_value(t, written.calls, 1)
+	testing.expect_value(t, written.error, failed)
+	testing.expect_value(t, engine_async_failure(c).kind, IO_Error_Kind.Decryption_Failed)
+
+	again: TCP_Test_Result
+	retry := tcp_test_op(&again)
+	testing.expect(t, net.async_read(api, &retry, storage[:]) != nil)
+	testing.expect(t, net.async_write(api, &retry, storage[:1]) != nil)
+	testing.expect_value(t, again.calls, 0)
+	write_split_close(t, c, stream)
+}
+
+// Plaintext decrypted before a fatal error reaches the reader first.
+@(test)
+async_fatal_error_delivers_buffered_plaintext_first :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	stream.hold_write = true
+	c := write_split_conn(stream)
+	defer free(c)
+	api := async_connection(c)
+	state := &c.protocol.application
+
+	// A KeyUpdate in flight: its failure ends the whole connection.
+	size, seal_error := engine_record_seal(&state.send, c.tx_wire[:], .Handshake, []u8{24, 0, 0, 1, 0})
+	testing.expect_value(t, seal_error, Record_Protection_Error.None)
+	async_send_start(c, .Key_Update, size, {})
+	state.inbound_size = copy(state.inbound[:], "buffered")
+	state.inbound_at = 0
+
+	// The send fails before the pump that serves the read runs.
+	stream.max_write = 3
+	stream.write_error = net.TCP_Send_Error.Timeout
+	tcp_test_send(stream)
+	read: TCP_Test_Result
+	reading := tcp_test_op(&read)
+	storage: [64]u8
+	testing.expect_value(t, net.async_read(api, &reading, storage[:]), nil)
+	tcp_test_run(stream)
+	testing.expect_value(t, read.calls, 1)
+	testing.expect_value(t, read.error, nil)
+	testing.expect_value(t, string(storage[:read.count]), "buffered")
+
+	again: TCP_Test_Result
+	retry := tcp_test_op(&again)
+	testing.expect_value(t, net.async_read(api, &retry, storage[:]), net.TCP_Send_Error.Timeout)
+	testing.expect_value(t, again.calls, 0)
+	write_split_close(t, c, stream)
 }

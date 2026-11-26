@@ -13,6 +13,7 @@ import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async"
+import rt "shared:async/runtime"
 import "shared:async/quic"
 import "shared:async/quic/conn"
 import "shared:async/quic/harness"
@@ -715,6 +716,74 @@ conn_cancel_version_path_and_key_update :: proc(t: ^testing.T) {
 	testing.expect_value(t, re, .Cancelled)
 }
 
+// Moves one datagram from each endpoint in turn, starting with the first.
+key_update_rounds :: proc(t: ^testing.T, p: ^Pair, first: ^conn.Connection, rounds: int) {
+	from := first
+	for _ in 0 ..< rounds {
+		_, e := post(p, from, {})
+		testing.expect_value(t, e, .None)
+		testing.expect_value(t, deliver(p, i64(p.link.now)), .None)
+		from = p.server if from == p.client else p.client
+	}
+}
+
+// Writes four bytes on a new stream each way and reads them back intact.
+key_update_exchange :: proc(t: ^testing.T, p: ^Pair, client_id, server_id: u64) {
+	payload := [?]u8{'p', 'i', 'n', 'g'}
+	reply := [?]u8{'p', 'o', 'n', 'g'}
+	n, we := conn.write(p.client, client_id, payload[:], true)
+	testing.expect(t, we == .None && n == len(payload))
+	n, we = conn.write(p.server, server_id, reply[:], true)
+	testing.expect(t, we == .None && n == len(reply))
+	settle(t, p)
+	got: [8]u8
+	rn, fin, re := conn.read(p.server, client_id, got[:])
+	testing.expect(t, re == .None && fin && rn == len(payload) && bytes.equal(got[:rn], payload[:]))
+	rn, fin, re = conn.read(p.client, server_id, got[:])
+	testing.expect(t, re == .None && fin && rn == len(reply) && bytes.equal(got[:rn], reply[:]))
+}
+
+// The client starts a key update and the server must follow it with its send
+// keys (RFC 9001 section 6.2).
+peer_key_update :: proc(t: ^testing.T, p: ^Pair) {
+	before := p.server.hs.one_rtt_write.phase
+	testing.expect_value(t, conn.update_keys(p.client), .None)
+	testing.expect_value(t, conn.queue_ping(p.client), .None)
+	key_update_rounds(t, p, p.client, 3)
+	testing.expect(t, p.server.hs.one_rtt_write.phase != before)
+	testing.expect_value(t, p.server.hs.one_rtt_write.phase, p.client.hs.one_rtt_write.phase)
+}
+
+@(test)
+peer_started_key_update_updates_both_directions :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	peer_key_update(t, p)
+	key_update_exchange(t, p, 0, 1)
+}
+
+@(test)
+peer_update_while_ours_is_pending_still_converges :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	peer_key_update(t, p)
+	// The server's own update, made to follow the first one, still awaits its
+	// acknowledgment when the client updates again (RFC 9001 section 6.5).
+	testing.expect(t, p.server.hs.one_rtt_write.update_pending)
+	testing.expect_value(t, conn.update_keys(p.client), .None)
+	testing.expect_value(t, conn.queue_ping(p.client), .None)
+	// The server's PING makes the client acknowledge a packet sent under the
+	// server's pending keys, which confirms them and lets it follow again.
+	testing.expect_value(t, conn.queue_ping(p.server), .None)
+	key_update_rounds(t, p, p.client, 4)
+	testing.expect_value(t, p.server.hs.one_rtt_write.phase, p.client.hs.one_rtt_write.phase)
+	key_update_exchange(t, p, 0, 1)
+}
+
 @(test)
 review_stream_loss_must_retransmit_data :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
@@ -935,7 +1004,7 @@ conn_mixed_frames_reassemble_overlaps_and_preserve_credit :: proc(t: ^testing.T)
 	assert(ok)
 	at, ok = conn.encode_stream(frame[:], at, 2, 0, []u8{'u'}, true)
 	assert(ok)
-	at, ok = conn.encode_credit(frame[:], at, 1, 7777, 9999)
+	at, ok = conn.encode_credit(frame[:], at, 0, 7777, 9999)
 	assert(ok)
 	packet := raw_application_packet(t, p, frame[:at])
 	defer delete(packet)
@@ -1263,7 +1332,7 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 		},
 	}
 	assert(async.register(&r, &owner).kind == .None)
-	socket, se := async.bind_udp(&r, &owner, {net.IP4_Loopback, 0})
+	socket, se := rt.bind_udp(&r, &owner, {net.IP4_Loopback, 0})
 	assert(se.kind == .None)
 	node.socket = socket
 	assert(async.wake(&r, &owner) && async.start(&r).kind == .None && async.wait_idle(&r).kind == .None)
@@ -1581,6 +1650,30 @@ conn_authenticated_retirement_of_never_advertised_cid_is_rejected :: proc(t: ^te
 	)
 	testing.expect_value(t, p.client.phase, .Failed)
 	testing.expect(t, p.client.migration.local[1].used)
+}
+
+@(test)
+failed_connection_sends_its_error_code :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	// 0x40 starts a two-byte frame type that never arrives: FRAME_ENCODING_ERROR.
+	packet: [128]u8
+	n := migration_peer_packet(p, packet[:], []u8{0x40}, p.server.model.spaces[2].next_send + 8)
+	testing.expect_value(t, conn.ingest(p.client, i64(p.link.now), 2, packet[:n]), .Protocol)
+	testing.expect_value(t, p.client.phase, .Failed)
+	out: [1500]u8
+	m, e := conn.pump(p.client, i64(p.link.now), out[:])
+	testing.expect_value(t, e, .None)
+	testing.expect(t, m > 0)
+	if m > 0 {
+		_ = conn.ingest(p.server, i64(p.link.now), 1, out[:m])
+		testing.expect_value(t, p.server.phase, .Draining)
+	}
+	m, e = conn.pump(p.client, i64(p.link.now), out[:])
+	testing.expect_value(t, m, 0)
+	testing.expect_value(t, e, .Failed)
+	testing.expect_value(t, p.client.phase, .Failed)
 }
 
 @(test)

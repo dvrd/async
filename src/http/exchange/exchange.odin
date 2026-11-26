@@ -2,9 +2,8 @@ package exchange
 
 import http "shared:async/http"
 import "core:mem"
-import charged "shared:async/mem/budget"
-import owned "shared:async/mem/owned"
-import scopes "shared:async/sync/budget"
+import "shared:async/budget"
+import "shared:async/owned"
 
 State :: enum {
 	Uninitialized,
@@ -29,7 +28,7 @@ Error :: struct {
 	kind:       Error_Kind,
 	protocol:   http.Error,
 	allocation: mem.Allocator_Error,
-	budget:     scopes.Error,
+	budget:     budget.Error,
 }
 Submit_Result :: enum {
 	Accepted,
@@ -50,7 +49,7 @@ Config :: struct {
 	max_body_bytes:                i64,
 	max_header_bytes, max_headers: int,
 	// Optional retained hierarchy; zero preserves unmanaged compatibility.
-	scope:                         scopes.Scope,
+	scope:                         budget.Scope,
 }
 
 // One serialized application request/response lifetime. It stores only the
@@ -69,10 +68,11 @@ Exchange :: struct {
 	_body:            owned.Queue,
 	_body_allowed:    bool,
 	_managed:         bool,
-	_binding:         charged.Binding,
-	_stream:          scopes.Lease,
-	_charges:         []scopes.Lease,
-	_admission_error: scopes.Error,
+	// The exchange's operation: its scope and the Binding that charges it.
+	_tree:            budget.Scope_Tree,
+	_stream:          budget.Lease,
+	_charges:         []budget.Lease,
+	_admission_error: budget.Error,
 }
 
 init :: proc(exchange: ^Exchange, method: http.Method, config: Config = {}, allocator := context.allocator) -> Error {
@@ -117,7 +117,7 @@ init :: proc(exchange: ^Exchange, method: http.Method, config: Config = {}, allo
 	}
 
 	if limits.chunk_capacity > max(int) / size_of(owned.Chunk) ||
-	   limits.chunk_capacity > max(int) / size_of(scopes.Lease) {
+	   limits.chunk_capacity > max(int) / size_of(budget.Lease) {
 		return {kind = .Invalid_Config}
 	}
 
@@ -147,7 +147,7 @@ init :: proc(exchange: ^Exchange, method: http.Method, config: Config = {}, allo
 	}
 
 	if candidate._managed {
-		charges, allocation := allocate_slice(&candidate, scopes.Lease, limits.chunk_capacity)
+		charges, allocation := allocate_slice(&candidate, budget.Lease, limits.chunk_capacity)
 
 		if allocation.kind != .None {
 			release_storage(&candidate)
@@ -302,7 +302,7 @@ submit_backing :: proc(exchange: ^Exchange, chunk: ^owned.Chunk, backing: Backin
 		exchange._charges[index] = admission.lease
 	}
 	exchange.produced_bytes += bytes
-	scopes.release_scope(&admission.previous)
+	budget.release_scope(&admission.previous)
 
 	return .Accepted
 }
@@ -360,7 +360,7 @@ release_body :: proc(exchange: ^Exchange) -> bool {
 		return false
 	}
 
-	charge: scopes.Lease
+	charge: budget.Lease
 
 	if exchange._managed {
 		index := exchange._body.head
@@ -371,7 +371,7 @@ release_body :: proc(exchange: ^Exchange) -> bool {
 	// Release callbacks may reenter terminal teardown. Touch no exchange after
 	// invoking them; the detached charge persists through physical release.
 	released := owned.queue_release_front(&exchange._body)
-	scopes.release(&charge)
+	budget.release(&charge)
 
 	return released
 }
@@ -449,20 +449,20 @@ active :: proc(exchange: ^Exchange) -> bool {
 release_storage :: proc(exchange: ^Exchange) {
 	queue := exchange._body
 	headers, storage, allocator := exchange._head.headers, exchange._head_storage, exchange._allocator
-	charges, binding, stream := exchange._charges, exchange._binding, exchange._stream
+	charges, tree, stream := exchange._charges, exchange._tree, exchange._stream
 	exchange._body = {}
 	exchange._head = {}
 	exchange._head_storage = nil
 	exchange._allocator = {}
 	exchange._charges = nil
-	exchange._binding = {}
+	exchange._tree = {}
 	exchange._stream = {}
 	exchange._managed = false
 	// All owners detach before callbacks; reentrant teardown is harmless.
 	owned.queue_destroy(&queue)
 
 	for &charge in charges {
-		scopes.release(&charge)
+		budget.release(&charge)
 	}
 
 	if allocator.procedure != nil {
@@ -471,50 +471,34 @@ release_storage :: proc(exchange: ^Exchange) {
 		delete(charges, allocator)
 	}
 
-	charged.release(&binding)
-	scopes.release(&stream)
+	budget.scope_tree_close(&tree)
+	budget.release(&stream)
 }
 
 // Custom chunks identify individually charged whole backing, or assert that
 // release physically frees the entire storage. Return-to-pool is not a free.
-// Normal allocator-owned chunks carry provenance and use the default value.
-Backing :: struct {
-	allocator:             mem.Allocator,
-	allocator_scope:       scopes.Scope,
-	release_frees_storage: bool,
-}
+// Storage already charged within a scope covering the exchange's scope, such
+// as an arena charged to it, sets allocator_scope and is not charged again.
+Backing :: budget.Chunk_Backing
 
 @(private)
 prepare_resources :: proc(item: ^Exchange) -> Error {
-	if item._config.scope == (scopes.Scope{}) {
+	if item._config.scope == (budget.Scope{}) {
 		return {}
 	}
 	item._managed = true
-	lease, error := scopes.reserve(item._config.scope, {streams = 1})
+	lease, error := budget.reserve(item._config.scope, {streams = 1})
 	if error != .None {
 		return {kind = .Budget_Rejected, budget = error}
 	}
 	item._stream = lease
-	binding: charged.Binding
-	allocation: charged.Error
-
-	if charged.is_managed_allocator(item._allocator) {
-		scope, valid := charged.allocator_scope(item._allocator)
-		if !valid || !scopes.covers(scope, item._config.scope) {
-			return {kind = .Invalid_Config}
-		}
-		binding, allocation = charged.retain_allocator(item._allocator)
-	} else {
-		if .Free not_in mem.query_features(item._allocator) {
-			return {kind = .Invalid_Config}
-		}
-		binding, allocation = charged.create(item._config.scope, {backing = item._allocator})
-	}
-
+	// A managed allocator must already charge a scope covering the exchange's;
+	// any other allocator gets a Binding on the exchange's scope.
+	allocator, allocation := budget.scope_tree_adopt_operation(&item._tree, item._config.scope, item._allocator)
 	if allocation.kind != .None {
 		return resource_error(allocation)
 	}
-	item._binding, item._allocator = binding, charged.allocator(binding)
+	item._allocator = allocator
 
 	return {}
 }
@@ -525,28 +509,17 @@ allocate_slice :: proc(item: ^Exchange, $T: typeid, count: int) -> ([]T, Error) 
 		return nil, {kind = .Invalid_Config}
 	}
 
-	if item._managed {
-		bytes, error := charged.allocate(item._binding, count * size_of(T), align_of(T))
-		if error.kind != .None {
-			return nil, resource_error(error)
-		}
-		return (cast([^]T)raw_data(bytes))[:count], {}
+	// A managed allocator reports the scope's refusal rather than Out_Of_Memory.
+	bytes, error := budget.allocate_pinned(item._allocator, count * size_of(T), align_of(T))
+	if error.kind != .None {
+		return nil, resource_error(error)
 	}
 
-	data, error := make([]T, count, item._allocator)
-	if error != nil {
-		return nil, {kind = .Allocation_Failed, allocation = error}
-	}
-
-	if count > 0 && raw_data(data) == nil {
-		return nil, {kind = .Allocation_Failed, allocation = .Out_Of_Memory}
-	}
-
-	return data, {}
+	return (cast([^]T)raw_data(bytes))[:count], {}
 }
 
 @(private)
-resource_error :: proc(error: charged.Error) -> Error {
+resource_error :: proc(error: budget.Allocator_Error) -> Error {
 	if error.kind == .Budget_Rejected {
 		return {kind = .Budget_Rejected, budget = error.budget}
 	}
@@ -563,121 +536,40 @@ resource_error :: proc(error: charged.Error) -> Error {
 
 @(private)
 Chunk_Admission :: struct {
-	lease:    scopes.Lease,
-	previous: scopes.Scope,
+	lease:    budget.Lease,
+	previous: budget.Scope,
 }
 
 @(private)
 admit_backing :: proc(item: ^Exchange, chunk: ^owned.Chunk, backing: Backing) -> (Chunk_Admission, Submit_Result) {
-	modes := 0
-	if backing.allocator.procedure != nil {
-		modes += 1
+	scope: budget.Scope
+	if item._managed {
+		scope = item._config.scope
 	}
-	if backing.allocator_scope != (scopes.Scope{}) {
-		modes += 1
-	}
-	if backing.release_frees_storage {
-		modes += 1
-	}
-	if modes > 1 {
+	lease, previous, error, rejection := budget.admit_chunk(
+		scope,
+		chunk.storage,
+		chunk.allocator,
+		chunk.release != nil,
+		backing,
+	)
+	switch error {
+	case .None:
+	case .Invalid:
 		return {}, .Invalid
-	}
-	zero_backing := len(chunk.storage) == 0 && raw_data(chunk.storage) == nil
-	if !item._managed || zero_backing {
-		return {}, .Accepted
-	}
-	allocator := chunk.allocator
-
-	if backing.allocator_scope != (scopes.Scope{}) {
-		if charged.is_managed_allocator(allocator) {
-			return {}, .Invalid
-		}
-		if !scopes.covers(backing.allocator_scope, item._config.scope) {
-			return {}, .Invalid
-		}
-		return {}, .Accepted
-	}
-
-	if chunk.release != nil {
-		if modes == 0 {
-			return {}, .Invalid
-		}
-		allocator = backing.allocator
-	} else if modes != 0 {
-		return {}, .Invalid
-	}
-
-	if charged.is_managed_allocator(allocator) {
-		return admit_managed(item, chunk, allocator)
-	}
-	if chunk.release != nil && !backing.release_frees_storage {
-		return {}, .Invalid
-	}
-	if chunk.release == nil && known_cached_allocator(allocator) {
-		return {}, .Invalid
-	}
-	lease, error := scopes.reserve(item._config.scope, {bytes = u64(len(chunk.storage))})
-
-	if error != .None {
-		item._admission_error = error
+	case .Budget_Rejected:
+		item._admission_error = rejection
 		return {}, .Budget_Rejected
 	}
 
-	return {lease = lease}, .Accepted
-}
-
-@(private)
-admit_managed :: proc(
-	item: ^Exchange,
-	chunk: ^owned.Chunk,
-	allocator: mem.Allocator,
-) -> (
-	Chunk_Admission,
-	Submit_Result,
-) {
-	if len(chunk.storage) == 0 && raw_data(chunk.storage) == nil {
-		return {}, .Accepted
-	}
-	info, valid := charged.allocation_info(allocator, raw_data(chunk.storage))
-	if !valid || info.size != len(chunk.storage) {
-		return {}, .Invalid
-	}
-	if scopes.covers(info.scope, item._config.scope) {
-		return {}, .Accepted
-	}
-	previous, retained := scopes.retain_scope(info.scope)
-	if retained != .None {
-		item._admission_error = retained
-		return {}, .Budget_Rejected
-	}
-	error := charged.rebind_allocation(allocator, raw_data(chunk.storage), item._config.scope)
-	if error.kind != .None {
-		scopes.release_scope(&previous)
-		item._admission_error = error.budget
-		return {}, .Budget_Rejected
-	}
-	// Hold old scope through the infallible commit, preventing metadata-free
-	// callback reentry after validation but before the source owner moves.
-	return {previous = previous}, .Accepted
+	return {lease = lease, previous = previous}, .Accepted
 }
 
 // Last scope rejection; local payload/queue limits remain separate results.
-admission_error :: proc(item: ^Exchange) -> scopes.Error {
+admission_error :: proc(item: ^Exchange) -> budget.Error {
 	if item == nil {
 		return .Invalid_Handle
 	}
 
 	return item._admission_error
-}
-
-// Callback-free identities for common aggregating allocators. Other normal
-// allocators still promise individually/physically released whole backing.
-@(private)
-known_cached_allocator :: proc(allocator: mem.Allocator) -> bool {
-	return(
-		allocator.procedure == mem.arena_allocator_proc ||
-		allocator.procedure == mem.dynamic_arena_allocator_proc ||
-		allocator.procedure == mem.scratch_allocator_proc ||
-		allocator.procedure == mem.stack_allocator_proc \
-	)
 }

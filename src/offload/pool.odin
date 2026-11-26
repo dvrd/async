@@ -1,11 +1,10 @@
 package offload
 
-import async ".."
+import async "shared:async/runtime"
 import rt "base:runtime"
 import "core:mem"
-import charged "shared:async/mem/budget"
+import "shared:async/budget"
 import "core:sync"
-import budget "shared:async/sync/budget"
 import "core:thread"
 import "core:time"
 
@@ -115,6 +114,8 @@ Pool :: struct {
 	_ready, _free:                                                     []int,
 	_head, _count, _free_count, _live, _running, _retired, _callbacks: int,
 	_abandoned, _max_abandoned:                                        int,
+	// shutdown calls still walking the slots after the lock is released.
+	_walking_shutdowns:                                                int,
 	_stopping, _joined:                                                bool,
 	_accepted, _disposed, _notifications:                              u64,
 }
@@ -344,6 +345,8 @@ shutdown :: proc(p: ^Pool) {
 	}
 
 	p._stopping = true
+	// destroy refuses while this walk runs: it would free the slots it indexes.
+	p._walking_shutdowns += 1
 
 	for &slot in p._slots {
 		if slot.live && slot.outcome == .Pending {
@@ -370,6 +373,10 @@ shutdown :: proc(p: ^Pool) {
 			deliver_notice(p, index, generation, notice)
 		}
 	}
+
+	sync.lock(&p._mu)
+	p._walking_shutdowns -= 1
+	sync.unlock(&p._mu)
 }
 
 // May block for non-interruptible work; must follow shutdown. Handles/results
@@ -417,7 +424,7 @@ destroy :: proc(p: ^Pool) -> Error {
 	}
 	sync.lock(&p._mu)
 
-	if !p._joined || p._live != 0 || p._callbacks != 0 {
+	if !p._joined || p._live != 0 || p._callbacks != 0 || p._walking_shutdowns != 0 {
 		sync.unlock(&p._mu)
 		return .Busy
 	}
@@ -531,19 +538,19 @@ finish_work :: proc(p: ^Pool, index: int, generation: u64, success: bool) {
 @(private)
 run_work :: proc(p: ^Pool, work: Work, ctx: Work_Context) -> bool {
 	backing := p._allocator
-	binding: charged.Binding
+	binding: budget.Binding
 	scope := resources(ctx)
 
 	if scope_managed(scope) {
-		owner, error := charged.create(scope)
+		owner, error := budget.create(scope)
 		if error.kind != .None {
 			return false
 		}
 		binding = owner
-		backing = charged.allocator(owner)
+		backing = budget.allocator(owner)
 	}
 
-	defer charged.release(&binding)
+	defer budget.binding_release(&binding)
 	temporary: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
 		&temporary,

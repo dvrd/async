@@ -8,6 +8,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
+import rt "shared:async/runtime"
 
 @(test)
 tasks_coalesce_wakes_yield_fairly_and_release_capacity :: proc(t: ^testing.T) {
@@ -709,14 +710,14 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 
 			if p.phase == 0 {
 				// A deadline that is not from this runtime's clock is refused.
-				_, _, error := async.receive_udp(p.socket, p.buffer[:], async.Deadline{at = 5})
+				_, _, error := rt.receive_udp(p.socket, p.buffer[:], async.Deadline{at = 5})
 				p.results[0] = error.kind
 				p.deadline = async.deadline_after(&p.r, 30 * time.Millisecond)
 				p.phase = 1
 			}
 
 			if p.phase == 1 {
-				_, _, error := async.receive_udp(p.socket, p.buffer[:], p.deadline)
+				_, _, error := rt.receive_udp(p.socket, p.buffer[:], p.deadline)
 				if error.kind == .Pending {
 					return .Waiting
 				}
@@ -726,7 +727,7 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 
 			// No datagram ever arrives: with no deadline these can only wait.
 			for index in 2 ..< 4 {
-				_, _, error := async.receive_udp(p.socket, p.buffer[:])
+				_, _, error := rt.receive_udp(p.socket, p.buffer[:])
 				p.results[index] = error.kind
 			}
 
@@ -738,7 +739,7 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 
 	assert(async.register(&p.r, &p.task).kind == .None)
 	bound: async.Error
-	p.socket, bound = async.bind_udp(&p.r, &p.task, {net.IP4_Loopback, 0})
+	p.socket, bound = rt.bind_udp(&p.r, &p.task, {net.IP4_Loopback, 0})
 	assert(bound.kind == .None)
 	assert(async.wake(&p.r, &p.task))
 	assert(async.start(&p.r).kind == .None)

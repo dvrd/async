@@ -175,7 +175,7 @@ gzip_argument_atomicity_sticky_failure_and_terminal_state :: proc(t: ^testing.T)
 	testing.expect_value(t, r.err, .Trailing_Data)
 }
 
-// Streams were produced by the reference `brotli` CLI (generate_brotli_vectors.py)
+// Streams were produced by the reference `brotli` CLI (generate/main.go)
 // at qualities 0, 1, 5, 9, 11 and lgwin 10, 16, 22 from six inputs.
 BROTLI_VECTORS := #load_directory("testdata/brotli")
 
@@ -624,6 +624,85 @@ put_last_empty :: proc(w: ^Bit_Writer) {
 	put_bits(w, 1, 1)
 	put_bits(w, 1, 1)
 	put_padding(w)
+}
+
+// RFC 7932 section 9.2 VarLenUInt8 for 255: 1, width 7, 255 - 128.
+put_var_255 :: proc(w: ^Bit_Writer) {
+	put_bits(w, 1, 1)
+	put_bits(w, 7, 3)
+	put_bits(w, 127, 7)
+}
+
+// A one-symbol simple prefix code whose symbol takes `width` bits.
+put_single_symbol_code :: proc(w: ^Bit_Writer, width: uint) {
+	put_bits(w, 1, 2)
+	put_bits(w, 0, 2)
+	put_bits(w, 0, width)
+}
+
+// A compressed meta-block header that declares 256 block types of each
+// category and 256 literal and distance trees: about 100 bytes that ask for
+// 256 * (630 + 1080 + 1080) table entries before a single symbol is decoded.
+put_tree_count_bomb :: proc(w: ^Bit_Writer) {
+	// WBITS 16, ISLAST 0, MNIBBLES 4, MLEN - 1 = 0, ISUNCOMPRESSED 0.
+	put_bits(w, 0, 1)
+	put_bits(w, 0, 1)
+	put_bits(w, 0, 2)
+	put_bits(w, 0, 16)
+	put_bits(w, 0, 1)
+
+	// Literal, command and distance block types: 256 each, one-symbol type
+	// code (alphabet 258, 9-bit symbols), one-symbol count code (alphabet 26,
+	// 5-bit symbols), first block count 1.
+	for _ in 0 ..< 3 {
+		put_var_255(w)
+		put_single_symbol_code(w, 9)
+		put_single_symbol_code(w, 5)
+		put_bits(w, 0, 2)
+	}
+
+	// NPOSTFIX 0, NDIRECT 0, then a context mode per literal block type.
+	put_bits(w, 0, 2)
+	put_bits(w, 0, 4)
+
+	for _ in 0 ..< 256 {
+		put_bits(w, 0, 2)
+	}
+
+	// Literal, then distance context map: 256 trees, no run lengths, a
+	// one-symbol code (every value takes no bits), no inverse move-to-front.
+	for _ in 0 ..< 2 {
+		put_var_255(w)
+		put_bits(w, 0, 1)
+		put_single_symbol_code(w, 8)
+		put_bits(w, 0, 1)
+	}
+
+	put_padding(w)
+}
+
+@(test)
+brotli_tree_counts_are_bounded :: proc(t: ^testing.T) {
+	window := make([]u8, brotli_window_size(16))
+	defer delete(window)
+
+	w: Bit_Writer
+	defer delete(w.bytes)
+
+	put_tree_count_bomb(&w)
+
+	for input_size in ([2]int{1, 1 << 30}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+
+		run := run_brotli(w.bytes[:], input_size, 64, step.DECODE_MAX_WORK, window, u64(len(w.bytes)), 1 << 20, mem.tracking_allocator(&track))
+		delete(run.output)
+
+		testing.expect_value(t, run.err, step.Decode_Error.Memory_Limit)
+		testing.expect_value(t, run.violations, 0)
+		testing.expectf(t, track.peak_memory_allocated < 1 << 20, "input %d: peak %d bytes for %d input bytes", input_size, track.peak_memory_allocated, len(w.bytes))
+	}
 }
 
 @(test)

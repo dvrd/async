@@ -460,7 +460,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 				return amount, e, true
 			}
 			if !record_tx(c, {pn = pn, id = b.id, credit = true, credit_value = b.recv_credit}) {
-				fail(c, "retention journal full")
+				fail(c, "retention journal full", 0x1)
 				return 0, .Failed, true
 			}
 			b.credit_dirty = false
@@ -530,7 +530,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 			return amount, e, true
 		}
 		if !record_tx(c, {pn = pn, id = b.id, offset = b.send_base + u64(off), n = n, fin = fin, reset = reset}) {
-			fail(c, "retention journal full")
+			fail(c, "retention journal full", 0x1)
 			return 0, .Failed, true
 		}
 		win_set(c, &b, .Send, .Retry, b.send_base + u64(off), n, false)
@@ -632,7 +632,7 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Err
 		return n, e, true
 	}
 	if !record_tx(c, {pn = pn, max_data = c.max_data_dirty, max_streams = c.max_streams_dirty}) {
-		fail(c, "retention journal full")
+		fail(c, "retention journal full", 0x1)
 		return 0, .Failed, true
 	}
 	c.max_data_dirty = false
@@ -1247,6 +1247,19 @@ Credit_Frame :: struct {
 	id, value: u64,
 }
 
+Crypto_Frame :: struct {
+	off:  u64,
+	data: []u8,
+}
+
+Reset_Frame :: struct {
+	id, final, error: u64,
+}
+
+Stop_Frame :: struct {
+	id, error: u64,
+}
+
 CID_Frame :: struct {
 	sequence, retire_prior_to: u64,
 	id:                        []u8,
@@ -1270,6 +1283,12 @@ Parsed :: struct {
 	stream_n:                                      int,
 	credits:                                       [32]Credit_Frame,
 	credit_n:                                      int,
+	cryptos:                                       [32]Crypto_Frame,
+	crypto_n:                                      int,
+	resets:                                        [32]Reset_Frame,
+	reset_n:                                       int,
+	stops:                                         [32]Stop_Frame,
+	stop_n:                                        int,
 	control_eliciting:                             bool,
 	path_challenge:                                bool,
 	path_token:                                    [8]u8,
@@ -1421,7 +1440,7 @@ encode_done :: proc(dst: []u8, start: int) -> (int, bool) {
 	return start + 1, true
 }
 
-encode_close :: proc(dst: []u8, start: int) -> (int, bool) {
+encode_close :: proc(dst: []u8, start: int, code: u64 = 0) -> (int, bool) {
 	at := start
 	if at >= len(dst) {
 		return at, false
@@ -1429,7 +1448,7 @@ encode_close :: proc(dst: []u8, start: int) -> (int, bool) {
 	dst[at] = 0x1c
 	at += 1
 	ok: bool
-	at, ok = put_varint(dst, at, 0)
+	at, ok = put_varint(dst, at, code)
 	if !ok {
 		return at, false
 	}
@@ -1462,6 +1481,9 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			parsed.ping = true
 			at += 1
 		case 0x02, 0x03:
+			// Only the first ACK frame of a packet is used; later ones are
+			// validated and skipped.
+			first_ack := !parsed.ack
 			at += 1
 			largest, delay, count, first: u64
 			largest, at, ok = take_varint(src, at)
@@ -1473,15 +1495,17 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			count, at, ok = take_varint(src, at)
-			if !ok || count > 64 {
+			if !ok {
 				return {}, false
 			}
 			first, at, ok = take_varint(src, at)
 			if !ok || first > largest {
 				return {}, false
 			}
-			parsed.ack_ranges[0] = {largest - first, largest}
-			parsed.ack_n = 1
+			if first_ack {
+				parsed.ack_ranges[0] = {largest - first, largest}
+				parsed.ack_n = 1
+			}
 			low := largest - first
 			for _ in 0 ..< count {
 				gap, span: u64
@@ -1495,31 +1519,35 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 					return {}, false
 				}
 				low = hi - span
-				parsed.ack_ranges[parsed.ack_n] = {low, hi}
-				parsed.ack_n += 1
+				// Ranges beyond the array are validated but not kept.
+				if first_ack && parsed.ack_n < len(parsed.ack_ranges) {
+					parsed.ack_ranges[parsed.ack_n] = {low, hi}
+					parsed.ack_n += 1
+				}
 			}
+			counts: ecn.Counts
 			if kind == 0x03 {
-				parsed.ack_ecn = true
-				parsed.ecn_counts.ect0, at, ok = take_varint(src, at)
+				counts.ect0, at, ok = take_varint(src, at)
 				if !ok {
 					return {}, false
 				}
-				parsed.ecn_counts.ect1, at, ok = take_varint(src, at)
+				counts.ect1, at, ok = take_varint(src, at)
 				if !ok {
 					return {}, false
 				}
-				parsed.ecn_counts.ce, at, ok = take_varint(src, at)
+				counts.ce, at, ok = take_varint(src, at)
 				if !ok {
 					return {}, false
 				}
 			}
 			_ = delay
-			if parsed.ack {
-				return {}, false
+			if first_ack {
+				parsed.ack = true
+				parsed.ack_ecn = kind == 0x03
+				parsed.ecn_counts = counts
+				parsed.ack_largest = largest
+				parsed.ack_smallest = largest - first
 			}
-			parsed.ack = true
-			parsed.ack_largest = largest
-			parsed.ack_smallest = largest - first
 		case 0x04:
 			at += 1
 			id, app, final: u64
@@ -1532,14 +1560,17 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			final, at, ok = take_varint(src, at)
-			if !ok || parsed.reset {
+			if !ok || parsed.reset_n == len(parsed.resets) {
 				return {}, false
 			}
-			_ = app
-			parsed.reset = true
-			parsed.reset_id = id
-			parsed.reset_error = app
-			parsed.reset_final = final
+			parsed.resets[parsed.reset_n] = {id, final, app}
+			parsed.reset_n += 1
+			if !parsed.reset {
+				parsed.reset = true
+				parsed.reset_id = id
+				parsed.reset_error = app
+				parsed.reset_final = final
+			}
 		case 0x05:
 			at += 1
 			id, app: u64
@@ -1548,13 +1579,16 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			app, at, ok = take_varint(src, at)
-			if !ok || parsed.stop {
+			if !ok || parsed.stop_n == len(parsed.stops) {
 				return {}, false
 			}
-			_ = app
-			parsed.stop = true
-			parsed.stop_id = id
-			parsed.stop_error = app
+			parsed.stops[parsed.stop_n] = {id, app}
+			parsed.stop_n += 1
+			if !parsed.stop {
+				parsed.stop = true
+				parsed.stop_id = id
+				parsed.stop_error = app
+			}
 		case 0x06:
 			at += 1
 			off, n: u64
@@ -1563,12 +1597,17 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			n, at, ok = take_varint(src, at)
-			if !ok || n > u64(len(src) - at) || parsed.crypto {
+			if !ok || n > u64(len(src) - at) || parsed.crypto_n == len(parsed.cryptos) {
 				return {}, false
 			}
-			parsed.crypto = true
-			parsed.crypto_off = off
-			parsed.crypto_data = src[at:at + int(n)]
+			data := src[at:at + int(n)]
+			parsed.cryptos[parsed.crypto_n] = {off, data}
+			parsed.crypto_n += 1
+			if !parsed.crypto {
+				parsed.crypto = true
+				parsed.crypto_off = off
+				parsed.crypto_data = data
+			}
 			at += int(n)
 		case 0x08 ..= 0x0f:
 			fin := kind & 0x01 != 0
@@ -1614,11 +1653,12 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			at += 1
 			value: u64
 			value, at, ok = take_varint(src, at)
-			if !ok || parsed.max_data {
+			if !ok {
 				return {}, false
 			}
+			// The largest of several MAX_DATA frames is the limit.
+			parsed.max_data_v = max(parsed.max_data_v, value)
 			parsed.max_data = true
-			parsed.max_data_v = value
 		case 0x07:
 			parsed.new_token = true
 			// NEW_TOKEN is opaque and optional for subsequent connections.

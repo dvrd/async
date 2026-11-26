@@ -16,11 +16,12 @@ SUITE_TIMEOUT :: 300 * time.Second
 
 // Only the runtime packages own suites; the harness and load107 metrics
 // tests have their own tasks.
-SUITE_OWNERS :: [?]string{"", "connection", "offload", "signal"}
+SUITE_OWNERS :: [?]string{"", "runtime", "connection", "offload", "signal"}
 
 // Module packages keep the test layout they were written with: unit tests
 // grouped by topic in tests/<package>/, not one file for each source file.
 MODULE_OWNERS :: [?]string {
+	"budget",
 	"tls",
 	"tls/credentials",
 	"tls/credentials/store",
@@ -32,17 +33,54 @@ MODULE_OWNERS :: [?]string {
 	"quic/sim",
 	"http",
 	"http/exchange",
+	"http/hpack",
 	"http/v1",
 	"http/v2",
-	"http/v2/hpack",
 	"http/v2/interop",
 	"http/v3",
 	"compress",
 	"compress/incremental",
-	"mem/budget",
-	"mem/owned",
-	"sync/budget",
+	"websocket",
+	"owned",
 }
+
+// Test directories that no suite owner selects but another task runs.
+UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/e2e/load107/metrics/tests"} // task test:metrics
+
+// Capsule layers (docs/architecture.md). Only the root composes every layer.
+Layer :: struct {
+	name:  string,
+	layer: int,
+}
+LAYERS :: [?]Layer {
+	{"budget", 0},
+	{"compress/step", 0},
+	{"http", 0},
+	{"http/hpack", 0},
+	{"owned", 0},
+	{"tls/credentials", 0},
+	{"quic/ecn", 0},
+	{"quic/idle", 0},
+	{"quic/sim", 0},
+	{"runtime", 0},
+	{"compress/brotli", 1},
+	{"connection", 1},
+	{"http/v1", 1},
+	{"signal", 1},
+	{"tls/credentials/store", 1},
+	{"websocket", 1},
+	{"http/exchange", 1},
+	{"http/v2", 1},
+	{"offload", 1},
+	{"tls", 2},
+	{"quic", 3},
+	{"quic/harness", 4},
+	{"quic/conn", 5},
+	{"http/v3", 6},
+}
+
+Layer_Exception :: struct {from, to: string}
+LAYER_EXCEPTIONS :: [?]Layer_Exception{}
 
 // suite_owners lists every package that owns a suite.
 suite_owners :: proc() -> []string {
@@ -112,6 +150,75 @@ compiler_root :: proc() -> string {
 	}
 
 	return strings.trim_right(strings.trim_space(string(output)), "/")
+}
+
+// run_text runs a command and returns its trimmed standard output.
+run_text :: proc(command: []string) -> (string, bool) {
+	state, output, errors, error := os.process_exec({command = command}, context.allocator)
+	defer delete(errors)
+
+	if error != nil || state.exit_code != 0 {
+		return "", false
+	}
+
+	return strings.trim_space(string(output)), true
+}
+
+// binary_sha extracts the commit after the colon in `odin version`.
+binary_sha :: proc(version: string) -> string {
+	index := strings.last_index_byte(version, ':')
+
+	if index < 0 {
+		return ""
+	}
+
+	return version[index + 1:]
+}
+
+binary_matches :: proc(version, pin: string) -> bool {
+	sha := binary_sha(version)
+	return sha != "" && strings.has_prefix(pin, sha)
+}
+
+// odin_pin_check says whether the Odin fork and compiler match the commit in
+// <repository>/ODIN_COMMIT, which CI tests with. ASYNC_STRICT_ODIN=1 makes a
+// mismatch fatal.
+odin_pin_check :: proc(repository: string) {
+	strict := os.get_env("ASYNC_STRICT_ODIN", context.temp_allocator) == "1"
+
+	data, read_error := os.read_entire_file(join(repository, "ODIN_COMMIT"), context.allocator)
+
+	if read_error != nil {
+		fmt.println("No ODIN_COMMIT: the Odin fork commit is not pinned")
+		return
+	}
+
+	pin := strings.trim_space(string(data))
+	fork := compiler_root()
+	head, known := run_text({"git", "-C", fork, "rev-parse", "HEAD"})
+
+	if !known {
+		fmt.printfln("Odin fork commit unknown; pinned %s", pin)
+		return
+	}
+
+	message: string
+
+	if head != pin {
+		message = fmt.tprintf("Odin fork at %s, pinned %s: results may differ from CI", head, pin)
+	} else if version, ok := run_text({compiler(), "version"}); ok && !binary_matches(version, pin) {
+		message = fmt.tprintf("Odin binary built from %s, pinned %s: rebuild the compiler", binary_sha(version), pin)
+	} else if status, _ := run_text({"git", "-C", fork, "status", "--porcelain", "--untracked-files=no"}); status != "" {
+		message = fmt.tprintf("Odin fork at %s with uncommitted changes", pin)
+	}
+
+	if message == "" {
+		fmt.printfln("Odin fork at %s (pinned)", pin)
+	} else if strict {
+		stop(2, "%s", message)
+	} else {
+		fmt.println(message)
+	}
 }
 
 // A child in its own process group, so a timeout or an interrupt also stops
@@ -397,6 +504,34 @@ escapes :: proc(tree, scan: string) -> bool {
 	return found
 }
 
+// The suite that imports the library as a consumer does.
+CONSUMER_SUITE :: "tests/e2e/consumer"
+
+// A consumer needs no subpackage: every import of the consumer suite is
+// shared:async itself, core: or base:. One of shared:async/<package>, or a
+// relative path into the library's sources, reports the file and fails the
+// run once the whole suite was scanned.
+consumer_imports_valid :: proc(repository, shared: string) -> bool {
+	imports: [dynamic]Import
+	defer imports_delete(&imports)
+	collect_imports(join(repository, CONSUMER_SUITE), &imports)
+	library := join(shared, LIBRARY)
+	valid := true
+
+	for item in imports {
+		reaches := strings.has_prefix(item.path, strings.concatenate({"shared:", LIBRARY, "/"}, context.temp_allocator))
+		if resolved, relative := relative_target(item); relative {
+			reaches ||= inside(resolved, join(repository, "src")) || inside(resolved, library)
+		}
+		if reaches {
+			fmt.eprintfln("Consumer test imports %s; use the facade (%s)", item.path, item.file)
+			valid = false
+		}
+	}
+
+	return valid
+}
+
 // Interop programs that build against libraries which themselves use this one
 // (surf, saba). No suite compiles them, so the suites must not need those
 // libraries: their imports are not staged. The scripts beside them take the
@@ -500,8 +635,9 @@ unit_directory :: proc(owner: string) -> string {
 
 // e2e_directory holds the integration suite of a package: tests over its
 // public interface with real sockets, threads and processes.
+// The root package's suite is tests/e2e/async.
 e2e_directory :: proc(owner: string) -> string {
-	return "tests/e2e/runtime" if owner == "" else strings.concatenate({"tests/e2e/", owner})
+	return strings.concatenate({"tests/e2e/", owner if owner != "" else "async"})
 }
 odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 	names: [dynamic]string
@@ -557,6 +693,144 @@ layout_valid :: proc(root: string) -> bool {
 	return valid
 }
 
+capsule_layer :: proc(name: string) -> int {
+	for entry in LAYERS {
+		if entry.name == name {
+			return entry.layer
+		}
+	}
+	return -1
+}
+
+capsule_name :: proc(src, directory: string) -> string {
+	if directory == src {
+		return ""
+	}
+	return directory[len(src) + 1:] if inside(directory, src) else directory
+}
+
+capsule_display :: proc(name: string) -> string {
+	return "(root)" if name == "" else name
+}
+
+// suites_complete fails when a directory under tests/ holds a *_test.odin file
+// that no suite owner selects: select_suites would never run it, silently.
+suites_complete :: proc(root: string) -> bool {
+	owned: [dynamic]string
+	defer delete(owned)
+
+	for owner in suite_owners() {
+		append(&owned, unit_directory(owner), e2e_directory(owner))
+	}
+
+	append(&owned, CONSUMER_SUITE)
+
+	for allowed in UNOWNED_TEST_DIRECTORIES {
+		append(&owned, allowed)
+	}
+
+	orphans: [dynamic]string
+	defer delete(orphans)
+	find_orphan_suites(root, "tests", owned[:], &orphans)
+	slice.sort(orphans[:])
+
+	for orphan in orphans {
+		fmt.eprintfln("Test directory %s belongs to no suite and would never run; add its package to MODULE_OWNERS", orphan)
+	}
+
+	return len(orphans) == 0
+}
+
+find_orphan_suites :: proc(root, directory: string, owned: []string, orphans: ^[dynamic]string) {
+	files, error := os.read_directory_by_path(join(root, directory), -1, context.allocator)
+
+	if error != nil {
+		return
+	}
+
+	defer os.file_info_slice_delete(files, context.allocator)
+	holds_tests := false
+
+	for file in files {
+		if file.type == .Directory {
+			find_orphan_suites(root, strings.concatenate({directory, "/", file.name}, context.temp_allocator), owned, orphans)
+		} else if strings.has_suffix(file.name, "_test.odin") {
+			holds_tests = true
+		}
+	}
+
+	if holds_tests && !slice.contains(owned, directory) {
+		append(orphans, strings.clone(directory))
+	}
+}
+
+layers_valid :: proc(root: string) -> bool {
+	src := join(root, "src")
+	imports: [dynamic]Import
+	defer imports_delete(&imports)
+	collect_imports(src, &imports)
+
+	exceptions := LAYER_EXCEPTIONS
+	matched: [len(LAYER_EXCEPTIONS)]bool
+	violations := 0
+	for item in imports {
+		directory := filepath.dir(item.file)
+		from := capsule_name(src, directory)
+		if from == "" {
+			continue
+		}
+
+		from_layer := capsule_layer(from)
+		to := item.path
+		reason: string
+		switch {
+		case from_layer < 0:
+			reason = "package has no layer"
+		case strings.has_prefix(to, "base:"), strings.has_prefix(to, "core:"), strings.has_prefix(to, "vendor:"):
+			continue
+		case to == "shared:async":
+			to = ""
+		case strings.has_prefix(to, "shared:async/"):
+			to = strings.trim_prefix(to, "shared:async/")
+		case strings.contains(to, ":"):
+			reason = "capsules depend only on core and lower capsules"
+		case:
+			resolved, _ := filepath.clean(join(directory, to), context.temp_allocator)
+			to = capsule_name(src, resolved)
+		}
+
+		if reason == "" {
+			if to == from { // A doc-comment example can name its own package.
+				continue
+			}
+			to_layer := capsule_layer(to)
+			if to != "" && to_layer < 0 {
+				reason = "target has no layer"
+			} else if index, found := slice.linear_search(exceptions[:], Layer_Exception{from, to}); found {
+				matched[index] = true
+				continue
+			} else if to == "" {
+				reason = "capsules never import the root package"
+			} else if to_layer >= from_layer {
+				reason = fmt.tprintf("layer %d may only import lower layers, %s is %d", from_layer, to, to_layer)
+			} else {
+				continue
+			}
+		}
+
+		fmt.eprintfln("Capsule violation: %s imports %s (%s)", from, capsule_display(to), reason)
+		violations += 1
+	}
+
+	for entry, i in LAYER_EXCEPTIONS {
+		if !matched[i] {
+			fmt.eprintfln("Stale capsule exception: %s -> %s; delete it", entry.from, capsule_display(entry.to))
+			violations += 1
+		}
+	}
+	return violations == 0
+}
+
 // select_suites lists the test directories of the selected package.
 select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite {
 	suites: [dynamic]Suite
@@ -573,6 +847,12 @@ select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite
 		if tests := odin_files(join(root, e2e_directory(owner)), true); e2e && len(tests) > 0 {
 			append(&suites, Suite{e2e_directory(owner), owner, false})
 		}
+	}
+
+	// The consumer suite: a program that imports only shared:async, as Saba
+	// and surf will (consumer_imports_valid checks it).
+	if e2e && (selected == "all" || selected == "consumer") {
+		append(&suites, Suite{CONSUMER_SUITE, "", false})
 	}
 
 	slice.sort_by(suites[:], proc(a, b: Suite) -> bool {return a.relative < b.relative if a.unit == b.unit else a.unit})
@@ -643,6 +923,18 @@ test_main :: proc() {
 		quit(2)
 	}
 
+	if !layers_valid(root) {
+		quit(2)
+	}
+
+	if !suites_complete(root) {
+		quit(2)
+	}
+
+	if !root_names_valid(root) || !api_snapshot_valid(root) {
+		quit(2)
+	}
+
 	suites := select_suites(root, selected, unit, e2e)
 
 	if len(suites) == 0 {
@@ -680,8 +972,13 @@ test_main :: proc() {
 		quit(2)
 	}
 
+	if !consumer_imports_valid(repository, shared) {
+		quit(2)
+	}
+
 	names := stage_dependencies(repository, shared, dependency_source, compiler_root())
 	fmt.printfln("Library %s from %s/src; dependencies from %s:%s", LIBRARY, root, dependency_source, names)
+	odin_pin_check(root)
 
 	// A suite that builds its own fixture programs invokes $ODIN: give it a
 	// compiler that sees the staged collection.
