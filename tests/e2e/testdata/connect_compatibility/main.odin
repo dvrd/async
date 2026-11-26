@@ -1,6 +1,6 @@
 package main
 import "core:net"
-import async "fixture:async"
+import async "fixture:async/runtime"
 main :: proc() {
 	assert(!async.connect_supported())
 	runtime: async.Runtime
