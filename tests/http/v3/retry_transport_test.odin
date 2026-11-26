@@ -199,7 +199,7 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 		}
 	})
 	defer thread.destroy(worker)
-	output, error := os.open("/tmp/webtools-h3-retry-curl.txt", {.Read, .Write, .Create, .Trunc})
+	output, error := os.open(temp_path("webtools-h3-retry-curl.txt"), {.Read, .Write, .Create, .Trunc})
 
 	if !testing.expect(t, error == nil) {
 		sync.atomic_store(&server.stop, true)

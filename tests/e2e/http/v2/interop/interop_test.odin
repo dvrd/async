@@ -14,7 +14,7 @@ import "core:time"
 // HTTP/2 with prior knowledge on loopback, so no TLS stands between the codecs.
 //
 // The suite needs a curl built with nghttp2, clang and libnghttp2. A missing
-// tool skips its test with a warning. HTTP2_TEST_CURL and HTTP2_TEST_NGHTTP2
+// tool skips its test with a warning, or fails it under CI or ASYNC_STRICT=1. HTTP2_TEST_CURL and HTTP2_TEST_NGHTTP2
 // name a curl binary and a libnghttp2 prefix other than Homebrew's.
 
 DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
@@ -22,6 +22,27 @@ DEFAULT_NGHTTP2 :: "/opt/homebrew/opt/libnghttp2"
 UPLOAD_BYTES :: 131072
 STREAM_BYTES :: 262144
 LARGE_FIELD :: 50000
+
+// strict_tools is true under CI or ASYNC_STRICT=1: a missing tool or library
+// then fails the test instead of skipping it.
+@(private)
+strict_tools :: proc() -> bool {
+	return os.get_env("CI", context.temp_allocator) != "" || os.get_env("ASYNC_STRICT", context.temp_allocator) == "1"
+}
+
+// tool_missing reports a missing tool: a failure under strict_tools, a logged
+// skip otherwise. The caller returns after it.
+@(private)
+tool_missing :: proc(t: ^testing.T, format: string, args: ..any) {
+	message := fmt.tprintf(format, ..args)
+
+	if strict_tools() {
+		testing.expectf(t, false, "%s", message)
+		return
+	}
+
+	log.warnf("Skipping: %s", message)
+}
 
 @(private)
 setting :: proc(name, fallback: string) -> string {
@@ -136,7 +157,7 @@ curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^tes
 	curl := setting("HTTP2_TEST_CURL", DEFAULT_CURL)
 
 	if exit, version, ok := execute({curl, "--version"}); !ok || exit != 0 || !strings.contains(version, "nghttp2/") {
-		log.warnf("Skipping: %s is not a curl built with nghttp2 (set HTTP2_TEST_CURL)", curl)
+		tool_missing(t, "%s is not a curl built with nghttp2 (set HTTP2_TEST_CURL)", curl)
 		return
 	}
 
@@ -231,7 +252,7 @@ native_client_completes_its_matrix_against_an_nghttp2_server :: proc(t: ^testing
 	library := strings.concatenate({prefix, "/lib/libnghttp2.a"}, context.temp_allocator)
 
 	if !os.exists(library) {
-		log.warnf("Skipping: no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
+		tool_missing(t, "no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
 		return
 	}
 

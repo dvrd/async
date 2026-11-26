@@ -1,12 +1,29 @@
 package http3
 
+import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:testing"
 
 // libnghttp3 is the peer. These bytes are either that library's output or
 // RFC 9204 appendix B literals. This package does not encode them first.
 
-PEER_BIN :: "/tmp/okami94-nghttp3-peer"
+// temp_path names a file in the run's own temporary directory. The harness
+// gives every run its own TMPDIR, so concurrent runs and worktrees never share
+// a file. The path lives in the temporary allocator.
+temp_path :: proc(name: string) -> string {
+	tmp := os.get_env("TMPDIR", context.temp_allocator)
+
+	if tmp == "" {
+		tmp = "/tmp"
+	}
+
+	return fmt.tprintf("%s/%s", strings.trim_right(tmp, "/"), name)
+}
+
+peer_bin :: proc() -> string {
+	return temp_path("okami94-nghttp3-peer")
+}
 
 take_line :: proc(src: ^string) -> (line: string, ok: bool) {
 	if src == nil || len(src^) == 0 {
@@ -56,7 +73,7 @@ peer_build :: proc(t: ^testing.T) -> bool {
 				#directory + "/../../../tests/e2e/http/v3/peer_nghttp3.c",
 				"/opt/homebrew/opt/libnghttp3/lib/libnghttp3.a",
 				"-o",
-				PEER_BIN,
+				peer_bin(),
 			},
 		},
 		context.allocator,
@@ -80,7 +97,7 @@ peer_exec :: proc(t: ^testing.T, dst: []u8, args: ..string) -> (out: string, ok:
 		return "", false
 	}
 
-	argv[0] = PEER_BIN
+	argv[0] = peer_bin()
 	for arg, index in args {
 		argv[index + 1] = arg
 	}

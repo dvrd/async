@@ -173,7 +173,7 @@ h3_wait_keeps_an_earlier_timer :: proc(t: ^testing.T) {
 	if finished {
 		took := time.tick_diff(p.start, p.resumed)
 		log.infof("a task with a 50 ms timer, then h3_wait for 500 ms, resumed after %v", took)
-		testing.expectf(t, took >= 50 * time.Millisecond && took < 300 * time.Millisecond, "resumed after %v", took)
+		testing.expectf(t, took >= 50 * time.Millisecond && took < 500 * time.Millisecond, "resumed after %v, before the 500 ms h3_wait ends", took)
 	}
 	testing.expect(t, wait_idle(&r).kind == .None)
 	shutdown(&r)

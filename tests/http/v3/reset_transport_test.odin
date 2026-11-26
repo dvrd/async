@@ -364,8 +364,7 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 		thread.join(worker)
 	}
 
-	path_buf: [128]u8
-	path := fmt.bprintf(path_buf[:], "/tmp/webtools387-curl-%d.txt", port)
+	path := temp_path(fmt.tprintf("webtools387-curl-%d.txt", port))
 	output, oe := os.open(path, {.Read, .Write, .Create, .Trunc})
 	assert(oe == nil)
 	defer os.close(output)

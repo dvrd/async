@@ -643,7 +643,9 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	testing.expect(t, field_is(got[:reply.headers], ":status", "200"))
 }
 
-CURL_LOG_DIR :: "/tmp/webtools-h3-tests"
+curl_log_dir :: proc() -> string {
+	return temp_path("webtools-h3-tests")
+}
 
 @(test)
 h3_quic_curl_get :: proc(t: ^testing.T) {
@@ -657,7 +659,7 @@ h3_qpack_independent_curl_zero_capacity_fallback :: proc(t: ^testing.T) {
 
 curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	_ = os.make_directory(CURL_LOG_DIR)
+	_ = os.make_directory(curl_log_dir())
 	server := new(Live)
 	defer free(server)
 	defer live_close(server)
@@ -729,8 +731,8 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	// Both curl cases and sanitizer processes can run concurrently. The bound
 	// listener port distinguishes their live output files without shared truncation.
 	output_path_buffer, error_path_buffer: [256]u8
-	out_path := fmt.bprintf(output_path_buffer[:], "%s/h3-curl-%d-stdout.txt", CURL_LOG_DIR, port)
-	err_path := fmt.bprintf(error_path_buffer[:], "%s/h3-curl-%d-stderr.txt", CURL_LOG_DIR, port)
+	out_path := fmt.bprintf(output_path_buffer[:], "%s/h3-curl-%d-stdout.txt", curl_log_dir(), port)
+	err_path := fmt.bprintf(error_path_buffer[:], "%s/h3-curl-%d-stderr.txt", curl_log_dir(), port)
 	stdout, oerr := os.open(out_path, {.Read, .Write, .Create, .Trunc})
 	testing.expect(t, oerr == nil)
 	if oerr != nil {

@@ -362,7 +362,7 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 			state,
 			proc(s: ^Application_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener)}},
 		)
-		path := fmt.tprintf("/tmp/webtools-mtls-h3-curl-%v.txt", present)
+		path := temp_path(fmt.tprintf("webtools-mtls-h3-curl-%v.txt", present))
 		file, oe := os.open(path, {.Read, .Write, .Create, .Trunc})
 		assert(oe == nil)
 		command := []string {

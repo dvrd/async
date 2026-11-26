@@ -44,6 +44,9 @@ MODULE_OWNERS :: [?]string {
 	"owned",
 }
 
+// Test directories that no suite owner selects but another task runs.
+UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/e2e/load107/metrics/tests"} // task test:metrics
+
 // Capsule layers (docs/architecture.md). Only the root composes every layer.
 Layer :: struct {
 	name:  string,
@@ -710,6 +713,57 @@ capsule_display :: proc(name: string) -> string {
 	return "(root)" if name == "" else name
 }
 
+// suites_complete fails when a directory under tests/ holds a *_test.odin file
+// that no suite owner selects: select_suites would never run it, silently.
+suites_complete :: proc(root: string) -> bool {
+	owned: [dynamic]string
+	defer delete(owned)
+
+	for owner in suite_owners() {
+		append(&owned, unit_directory(owner), e2e_directory(owner))
+	}
+
+	append(&owned, CONSUMER_SUITE)
+
+	for allowed in UNOWNED_TEST_DIRECTORIES {
+		append(&owned, allowed)
+	}
+
+	orphans: [dynamic]string
+	defer delete(orphans)
+	find_orphan_suites(root, "tests", owned[:], &orphans)
+	slice.sort(orphans[:])
+
+	for orphan in orphans {
+		fmt.eprintfln("Test directory %s belongs to no suite and would never run; add its package to MODULE_OWNERS", orphan)
+	}
+
+	return len(orphans) == 0
+}
+
+find_orphan_suites :: proc(root, directory: string, owned: []string, orphans: ^[dynamic]string) {
+	files, error := os.read_directory_by_path(join(root, directory), -1, context.allocator)
+
+	if error != nil {
+		return
+	}
+
+	defer os.file_info_slice_delete(files, context.allocator)
+	holds_tests := false
+
+	for file in files {
+		if file.type == .Directory {
+			find_orphan_suites(root, strings.concatenate({directory, "/", file.name}, context.temp_allocator), owned, orphans)
+		} else if strings.has_suffix(file.name, "_test.odin") {
+			holds_tests = true
+		}
+	}
+
+	if holds_tests && !slice.contains(owned, directory) {
+		append(orphans, strings.clone(directory))
+	}
+}
+
 layers_valid :: proc(root: string) -> bool {
 	src := join(root, "src")
 	imports: [dynamic]Import
@@ -870,6 +924,10 @@ test_main :: proc() {
 	}
 
 	if !layers_valid(root) {
+		quit(2)
+	}
+
+	if !suites_complete(root) {
 		quit(2)
 	}
 

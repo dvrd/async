@@ -361,6 +361,21 @@ wait_abandoned :: proc(p: ^pool.Pool, abandoned, retained: int) -> bool {
 	return false
 }
 
+// wait_drops waits for the drop callbacks: the count of abandoned jobs falls
+// before a worker has necessarily finished dropping the job's data.
+wait_drops :: proc(counts: ^Counts, drops: int) -> bool {
+	start := time.tick_now()
+
+	for time.tick_since(start) < 3 * time.Second {
+		if intrinsics.atomic_load(&counts.drops) == drops {
+			return true
+		}
+		thread.yield()
+	}
+
+	return false
+}
+
 @(test)
 released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
@@ -400,6 +415,7 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 	stats = pool.stats(&p)
 	testing.expect_value(t, stats.running, 0)
 	testing.expect_value(t, intrinsics.atomic_load(&counts.cancelled), 1)
+	testing.expect(t, wait_drops(&counts, 1), "the abandoned job was dropped")
 	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 1)
 
 	// The returned slot accepts work again.
@@ -466,6 +482,7 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 	assert(pool.release(&handle) == .None)
 	sync.post(&proceed)
 	testing.expect(t, wait_abandoned(&p, 0, 0))
+	testing.expect(t, wait_drops(&counts, 2), "both abandoned jobs were dropped")
 	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 2)
 	pool.shutdown(&p)
 	assert(pool.join(&p) == .None)

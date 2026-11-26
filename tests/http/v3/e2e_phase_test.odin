@@ -185,7 +185,8 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 
 		if wait > 400 {
 			testing.expectf(t, result.error == .Protocol && result.status == 0, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
-			testing.expectf(t, took >= 380 * time.Millisecond && took < 800 * time.Millisecond, "%s: ended after %v, budget 400ms", what, took)
+			// The reset must come from the 400 ms budget, not from the handler's 1500 ms wait.
+			testing.expectf(t, took >= 380 * time.Millisecond && took < 1500 * time.Millisecond, "%s: ended after %v, budget 400ms", what, took)
 		} else {
 			testing.expectf(t, result.error == .None && result.status == 200, "%s: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, took)
 		}

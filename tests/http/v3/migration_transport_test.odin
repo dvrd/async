@@ -246,7 +246,7 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 		thread.join(relay_worker)
 	}
 
-	output, oe := os.open("/tmp/webtools-h3-migration-curl.txt", {.Read, .Write, .Create, .Trunc})
+	output, oe := os.open(temp_path("webtools-h3-migration-curl.txt"), {.Read, .Write, .Create, .Trunc})
 	assert(oe == nil)
 	defer os.close(output)
 	url_buf: [96]u8

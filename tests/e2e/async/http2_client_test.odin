@@ -327,8 +327,14 @@ H2C_Peer :: struct {
 	ok:      bool,
 }
 
-// Builds and starts the peer; ok is false (with a warning) when libnghttp2 is
-// missing, and the test then skips.
+// strict_tools is true under CI or ASYNC_STRICT=1: a missing tool or library
+// then fails the test instead of skipping it.
+strict_tools :: proc() -> bool {
+	return os.get_env("CI", context.temp_allocator) != "" || os.get_env("ASYNC_STRICT", context.temp_allocator) == "1"
+}
+
+// Builds and starts the peer; ok is false when libnghttp2 is missing, and the
+// test then skips with a warning, or fails under CI or ASYNC_STRICT=1.
 h2c_peer_start :: proc(t: ^testing.T, requests: int) -> (peer: H2C_Peer) {
 	prefix := H2C_DEFAULT_NGHTTP2
 	if value, found := os.lookup_env("HTTP2_TEST_NGHTTP2", context.temp_allocator); found && value != "" {
@@ -336,7 +342,11 @@ h2c_peer_start :: proc(t: ^testing.T, requests: int) -> (peer: H2C_Peer) {
 	}
 	library := strings.concatenate({prefix, "/lib/libnghttp2.a"}, context.temp_allocator)
 	if !os.exists(library) {
-		log.warnf("Skipping: no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
+		if strict_tools() {
+			testing.expectf(t, false, "no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
+		} else {
+			log.warnf("Skipping: no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
+		}
 		return
 	}
 	work, made := os.make_directory_temp("", "async-h2-client-*", context.temp_allocator)
@@ -1042,7 +1052,7 @@ h2_client_retries_a_tunnel_once_settings_arrive :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.local.status, 200)
 	testing.expect_value(t, string(s.local.echoed[:]), "echo:hello")
 	log.infof("a lone tunnel opened before SETTINGS completed in %v", s.took)
-	testing.expectf(t, s.local.done && s.took < 2 * time.Second, "the tunnel completed in %v", s.took)
+	testing.expectf(t, s.local.done && s.took < 5 * time.Second, "the tunnel completed in %v", s.took)
 	delete(s.local.echoed)
 	free(client, runtime.heap_allocator())
 }

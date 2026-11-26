@@ -14,7 +14,7 @@ deadline_conversions_round_trip :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
 	defer testing.expect(t, destroy(&r).kind == .None)
-	slack :: 50 * time.Millisecond
+	slack :: 500 * time.Millisecond // Ten times the conversions; a busy runner stalls longer than 50 ms.
 
 	d := deadline_after(&r, 2 * time.Second)
 	tick := deadline_to_tick(&r, d)

@@ -265,7 +265,7 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	file := [5]hpack.Field {
 		{":method", "GET", false},
 		{":scheme", "file", false},
-		{":path", "/tmp/resource", false},
+		{":path", "/srv/resource", false},
 		{":authority", "", false},
 		{"host", "", false},
 	}

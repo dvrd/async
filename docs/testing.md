@@ -14,9 +14,44 @@ Run `task check` for every suite. `task test:odin -- --unit` runs only the unit 
 
 Each source file of the runtime packages (the root `src/async.odin`, `runtime`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
 
+## Prerequisites for `task test`
+
+CI (`.github/workflows/test.yml`, macOS with Homebrew) installs these, and the suites that need them fail, rather than skip, when one is missing under `CI` or `ASYNC_STRICT=1`. Locally a missing tool skips its test with a `Skipping:` log line.
+
+| Needed | Homebrew formula | Used by |
+| --- | --- | --- |
+| The Odin fork at `ODIN_COMMIT` | built from source with `llvm` | every suite |
+| `clang` | `llvm` | the C peers (nghttp3, nghttp2, ngtcp2) the suites build |
+| curl built with HTTP/3 (`curl -V` lists `HTTP3`) and HTTP/2 | `curl` | HTTP/3 and WebSocket e2e suites; `/opt/homebrew/opt/curl/bin/curl` |
+| libnghttp2 | `libnghttp2` | HTTP/2 interop and the async HTTP/2 client suite |
+| libnghttp3 | `libnghttp3` | the HTTP/3 QPACK peer |
+| libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
+| Brotli | `brotli` | compress suites |
+| Go | `go` | TLS fixtures |
+| `task` | `go-task` | the commands in this file |
+
+Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
+
+Environment overrides:
+
+| Variable | Meaning |
+| --- | --- |
+| `HTTP2_TEST_CURL` | A curl built with nghttp2, for the HTTP/2 suites |
+| `HTTP2_TEST_NGHTTP2` | A libnghttp2 prefix other than Homebrew's |
+| `ASYNC_CURL` | The curl the async WebSocket suite runs |
+| `WEBTOOLS_HTTP3_CURL` | An HTTP/3-capable curl for the owned HTTP/3 peer tests |
+| `ASYNC_STRICT` | `1` makes a missing tool a failure, as `CI` does |
+| `ASYNC_STRICT_ODIN` | `1` makes an Odin fork mismatch fatal |
+
+## Fuzz tests
+
+The network parsers have seeded mutation tests (`fuzz_test.odin` and `*_fuzz_test.odin` in their test directories): HTTP/1.1 heads and the chunk decoder, HPACK blocks, QPACK sections and instructions, Alt-Svc, Accept-Encoding, WebSocket frame headers, HTTP/2 frames and HTTP/3 frames and SETTINGS. Each starts from valid encodings, flips, inserts and truncates bytes, and asserts an error or a value within bounds. The seed is fixed and a file runs in well under two seconds; a crash is reproducible from the seed in the file.
+
+A directory under `tests/` that holds `*_test.odin` files but belongs to no suite fails `task test:odin` instead of silently never running; add its package to `MODULE_OWNERS`.
+
 ## Modules
 
-`src/tls`, `src/quic`, `src/http`, `src/websocket`, `src/compress`, `src/mem` and `src/sync` are imported as `shared:async/<module>`. Run one with `task test:odin -- --package tls`, a subpackage with `--package tls/credentials`, and pass compiler flags after a second `--`.
+`src/tls`, `src/quic`, `src/http`, `src/websocket` and `src/compress` are imported as `shared:async/<module>`, and the budget packages `budget` and `owned` are tested beside them. Run one with `task test:odin -- --package tls`, a subpackage with `--package tls/credentials`, and pass compiler flags after a second `--`.
 
 A program outside the harness that imports `shared:async/...` needs a shared collection whose `async` entry is this checkout's `src` directory: `-collection:shared=DIR`, where `DIR/async` links to `src`.
 

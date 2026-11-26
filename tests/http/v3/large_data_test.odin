@@ -203,8 +203,7 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 		sync.atomic_store(&s.stop, true); thread.join(worker)
 	}
 
-	pathbuf: [100]u8
-	path := fmt.bprintf(pathbuf[:], "/tmp/webtools392-large-%d.bin", port)
+	path := temp_path(fmt.tprintf("webtools392-large-%d.bin", port))
 	output, oe := os.open(path, {.Read, .Write, .Create, .Trunc})
 	assert(oe == nil)
 	defer os.close(output)
