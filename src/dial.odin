@@ -486,13 +486,19 @@ resolve_wait :: proc(r: ^Resolve) -> Error {
 }
 
 // Closes the query and frees the workspace. Call it once, also after a failure
-// or before completion.
+// or before completion, on the resolving task or on no task once that task no
+// longer runs (on_done). A call from another task, or while the task runs
+// elsewhere, panics (docs/errors.md, section 4): the query still borrows the
+// workspace, which cannot be freed under it.
 resolve_destroy :: proc(r: ^Resolve) {
-	if r == nil || r._self != r {
+	if r == nil || r._self != r || !owner_or_idle(r._task, "resolve_destroy") {
 		return
 	}
 	if r._query._self == &r._query {
-		_ = close_dns(&r._query)
+		if closed := close_dns(&r._query); closed.status == .Network && closed.cause.kind == .Task_Busy {
+			wrong_task("resolve_destroy")
+			return
+		}
 	}
 	resolve_free(r)
 }

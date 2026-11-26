@@ -93,3 +93,32 @@ dns_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, error_from_dns({status = .Network, cause = cause}), cause)
 }
+
+// resolve_destroy from a task that does not own the Resolve keeps the
+// workspace: the query it would close belongs to the other task, whose
+// resolver still writes into those buffers. Before, it ignored close_dns's
+// refusal and freed them anyway (a use after free for the open query); now it
+// reaches wrong_task (a panic outside this test).
+@(test)
+resolve_destroy_from_another_task_keeps_the_workspace :: proc(t: ^testing.T) {
+	wrong_task_observe_begin()
+	_, _, kept := run_on_task(t, proc(p: ^Wait_Probe) {
+		owner := new(Task)
+		defer free(owner)
+		r := new(Resolve)
+		defer free(r)
+		r._self = r
+		r._task = owner
+		r._allocator = context.allocator
+		r._query._self = &r._query
+		assert(resolve_workspace(r).kind == .None)
+		resolve_destroy(r)
+		p.flag = r._self == r && r._workspace.tx != nil
+		r._query = {}
+		resolve_free(r)
+	})
+	seen := wrong_task_observe_end()
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.name, "resolve_destroy")
+	testing.expect(t, kept, "the Resolve and its workspace were left alone")
+}
