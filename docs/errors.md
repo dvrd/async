@@ -1,9 +1,8 @@
 # Facade error model
 
-> **Draft for review (plan 036, step 1).** Nothing in `src/` follows this
-> yet. Sections 1-5 are the rules; section 6 is the site-by-site change list,
-> written against commit a5561e6 (line numbers drift). Decisions the reviewer
-> must take are marked **D1**...**D9** and collected in section 7.
+> Approved in plan 036 (step 1 review), with the decisions recorded in
+> section 7. Sections 1-5 are the rules; section 6 is the site-by-site change
+> list, written against commit a5561e6 (line numbers drift).
 
 The root package (`shared:async`, `src/*.odin`) returns one `Error` from
 every facade: transport, HTTP/1.1, HTTP/2, HTTP/3, websocket, the unified
@@ -224,8 +223,8 @@ one helper in src/runtime (`check_owner(task) -> Error`, beside
   host's thread, `on_done`). A call from another running task is a
   programming error that cannot be made safe or reported later (the handle
   belongs to a task that may run at the same moment): it **panics** through
-  `ensure` (kept with `-disable-assert`), with the proc's name. **D5**:
-  panic, or keep a silent no-op and document it. Today such a call is a
+  `ensure` (kept with `-disable-assert`), with the proc's name (D5). Each
+  such proc's doc comment says so. Today such a call is a
   silent no-op that leaks (`h2_exchange_destroy`, `client_exchange_destroy`,
   `h3_tunnel_destroy`, which leaves `h3_pool_destroy` at `.Task_Busy` forever)
   or a data race (`h2_client_destroy`, `h3_listener_destroy`,
@@ -262,7 +261,7 @@ quiescent) can therefore only yield, so every cancel path spins:
 a *non-cancelled* driver whose aborted Stream has nothing to wait on; for a
 cancelled task its sleep fails too and it yields as well.
 
-**Proposed (the clean fix, D6).** A cancelled task may wait, with a deadline:
+**Decided (D6).** A cancelled task may wait, with a deadline:
 
 1. `sleep_current_task` accepts a cancelled task when the deadline is set
    (a zero deadline still returns `.Cancelled`).
@@ -275,7 +274,9 @@ cancelled task its sleep fails too and it yields as well.
 4. The facades pass their teardown bound as the deadline (`close_timeout`,
    the shutdown deadline, or a new `CANCEL_TEARDOWN_MAX` of 1 s where none
    exists) and return `.Waiting`; once the deadline passes they abort and end.
-   `STREAM_WAIT_RETRY` stays for the non-cancelled case it was added for.
+   `STREAM_WAIT_RETRY` (plan 033's bounded retry) goes once the wait works,
+   and a cancel test counts resumes to show that teardown no longer
+   busy-yields.
 
 Risk: a cancelled task can now sit in `.Waiting`. Runtime shutdown cancels
 every task and enqueues the waiting ones (scheduler.odin:534-541); a task
@@ -290,11 +291,6 @@ of a cancelled task is `.Cancelled`) changes to "with a deadline: `.Pending`";
 tests/runtime/socket_test.odin:277 (`.Cancelled` probe) is checked again.
 The STOP condition of plan 036 applies if a runtime test cannot be reconciled.
 
-**Fallback (if D6 is declined).** Keep the yields and bound them: every cancel
-path uses one helper that yields at most `CANCEL_YIELDS` (64) times, then
-aborts the Stream outright and returns `.Done`; document that a cancelled
-task's teardown cannot wait and costs a short spin.
-
 ## 6. Site-by-site change list
 
 At a5561e6. "→" gives the new kind and the cause that must be filled. Sites
@@ -307,7 +303,7 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | --- | --- | --- | --- |
 | transport.odin:163, 182, 230, 280, 345, 509 | `stream_drive`, `stream_read`, `stream_write`, `stream_wait`, `stream_close`, `stream_connection` | `.Invalid_Config` for invalid Stream, foreign deadline and handed Stream alike | invalid Stream → `.Not_Initialized`; handed → `.Not_Initialized`; foreign deadline → `.Invalid_Config` |
 | transport.odin:769-771 | `stream_phase_error` | `.Not_Initialized`, `.Not_Started` | `.Not_Initialized`; still connecting/handshaking → `.Wrong_Phase` |
-| transport.odin:773 | `stream_phase_error` | `{}` for an Open Stream, so `dial_finish` (dial.odin:253) and `accept_tls_finish` (accept.odin:167) succeed again after open | unchanged for `stream_read`/`write`; the two `*_finish` return `.None` once and `.Wrong_Phase` after (**D7**: or keep returning `.None`, documented) |
+| transport.odin:773 | `stream_phase_error` | `{}` for an Open Stream, so `dial_finish` (dial.odin:253) and `accept_tls_finish` (accept.odin:167) succeed again after open | unchanged for `stream_read`/`write`; the two `*_finish` keep returning `.None` once open (idempotent, D7), documented |
 | transport.odin:516 | `stream_connection` | `.Task_Busy` (own TLS op in flight) | `.Wrong_Phase` |
 | transport.odin:525 | `stream_connection` | `.Closed` (engine returned no connection) | `.Network_Error` + `Invalid_Connection` |
 | transport.odin:317-318 | `stream_wait` | submit-read error swallowed | returned (the sticky copy stays) |
@@ -595,16 +591,20 @@ surf:
 | tests/support/site/site.odin:87-88, 116, 133, 223 | `credential_store_*` `.kind`; `response_exchange_init(...).kind` | D4 (kept); section 3 (`Error.kind` still compiles) |
 | tests/support/cancel/main.odin:308-315, 468-491 | `close_connect`/`finish_connect` kinds | runtime aliases, unchanged |
 
-## 7. Decisions for the reviewer
+## 7. Decisions
 
-| # | Question | Recommendation |
+Approved at step 1 of plan 036 (review of commit 83a5f1c).
+
+| # | Question | Decision |
 | --- | --- | --- |
-| D1 | Three new kinds (`Wrong_Phase`, `Peer_Reset`, `Refused`)? | Yes, all three. |
-| D2 | Add `h2_tunnel_failure` (peer RST code), and give `WS_Session` a failure accessor for a failed `ws_session_init` (budget detail), or let `WS_Close.error` carry it? | Add `h2_tunnel_failure`; keep `ws_session_closed` as the session's accessor and let a failed init's detail go only into `Error` (`.Capacity` vs `.Allocation_Failed` is enough there). |
-| D3 | Add `server_failure(s) -> Server_Failure` and `request_failure(r) -> Error`? Not asked for by the audit, but they close the last "cause dropped" gaps of the unified server. | Yes for `request_failure` (the reason behind `request_reset`); `server_failure` too. |
-| D4 | Keep `Credential_Error` (`credential_store_*`) and `Offload_Error` (`offload_submit_deferred`) at the root? | Keep: no handle holds a failure for them, and their sibling aliases return the same capsule types. |
-| D5 | Wrong-task call to a void or query proc: panic through `ensure`, or silent no-op? | Panic. |
-| D6 | Let a cancelled task wait with a deadline (runtime change, section 5), or keep a bounded yield? | The runtime change. |
-| D7 | `dial_finish`/`accept_tls_finish` after open: `.None` again, or `.Wrong_Phase`? | `.None` again (idempotent finish; callers poll it), documented. |
-| D8 | The fork's `Resolve_Error` cannot carry the DNS status. Keep it in `Stream_Failure.dns` (and the `Resolve` handle's `resolve_finish` result), or drop it? | Keep it in `Stream_Failure.dns` (`DNS_Error` already has a root name). |
-| D9 | Capsule changes needed for causes (`signal_api.create` returns a bool; `http3.listener_listen` returns a bool) are out of plan 036's scope. | Map to the closest row now (allocation → `.Allocation_Failed` + `.Out_Of_Memory` only where allocation is the only failure); file the capsule changes separately. |
+| D1 | New kinds | Add `Wrong_Phase`, `Peer_Reset` and `Refused`, appended to `Error_Kind`. |
+| D2 | `h2_tunnel_failure`; a failed `ws_session_init` | Add `h2_tunnel_failure`. `WS_Session` keeps `ws_session_closed` as its accessor; a failed init's detail goes only into the returned `Error`. |
+| D3 | `server_failure`, `request_failure` | Add both: `request_failure(r) -> Error`, `server_failure(s) -> Server_Failure`. |
+| D4 | `Credential_Error`, `Offload_Error` at the root | Keep both. |
+| D5 | Wrong-task call to a void or query proc | Panics through `ensure`: it is a programming error, and a silent no-op leaks. Each affected doc comment says so. |
+| D6 | Cancelled-task teardown | The runtime change of section 5: a cancelled task may wait with a deadline. `STREAM_WAIT_RETRY` goes once the wait works; a cancel test counts resumes to show teardown no longer busy-yields. |
+| D7 | `dial_finish`/`accept_tls_finish` after open | Return `.None` again (idempotent), documented. |
+| D8 | DNS status | Kept in `Stream_Failure.dns`. |
+| D9 | `signal_api.create` and `http3.listener_listen` return bools | Map to the closest row now; the capsule changes are a finding for their owner, not made here. |
+
+The signature changes of section 6.9 are approved as listed.
