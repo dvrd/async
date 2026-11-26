@@ -59,6 +59,9 @@ H3_Pool :: struct {
 	_config:            H3_Pool_Config,
 	_allocator:         mem.Allocator,
 	_self:              ^H3_Pool,
+	// Exchanges and tunnels begun on the pool and not freed yet; atomic, as
+	// they run on other tasks' workers.
+	_users:             int,
 }
 
 // A response head. headers (lowercase, without pseudo-headers) live until
@@ -197,11 +200,15 @@ h3_pool_init :: proc(p: ^H3_Pool, config: H3_Pool_Config, allocator := context.a
 }
 
 // Closes every lane (each says so to its server) and frees the system roots.
-// Every exchange and tunnel on the pool must have ended first. p is zero
-// after it.
-h3_pool_close :: proc(p: ^H3_Pool) {
+// p is zero after it. Every exchange and tunnel on the pool must have ended
+// first (h3_exchange_end, or a tunnel closed): while one has not, nothing is
+// closed and the result is .Task_Busy.
+h3_pool_close :: proc(p: ^H3_Pool) -> Error {
 	if p == nil || p._self != p {
-		return
+		return {kind = .Invalid_Config}
+	}
+	if sync.atomic_load(&p._users) > 0 {
+		return {kind = .Task_Busy}
 	}
 	sync.lock(&p._mutex)
 	http3.pool_close(&p._pool)
@@ -210,6 +217,8 @@ h3_pool_close :: proc(p: ^H3_Pool) {
 	}
 	sync.unlock(&p._mutex)
 	p^ = {}
+
+	return {}
 }
 
 // Begins request on p from task, which then owns x. content_length is the
@@ -257,9 +266,10 @@ h3_exchange_begin :: proc(
 		_content_length = content_length,
 	}
 	context.allocator = x._allocator
+	sync.atomic_add(&p._users, 1)
 
 	if error := h3_target_init(&x._target, p, task.runtime, dial); error.kind != .None {
-		x^ = {}
+		h3_exchange_free(x)
 		return error
 	}
 	pushed_length, built := h3_exchange_fields(x, request^, content_length)
@@ -662,8 +672,9 @@ h3_tunnel_open :: proc(
 		_readiness = {readable = -1},
 	}
 	context.allocator = t._allocator
+	sync.atomic_add(&p._users, 1)
 	if error := h3_target_init(&t._target, p, task.runtime, dial); error.kind != .None {
-		t^ = {}
+		h3_tunnel_free(t)
 		return error
 	}
 	url := strings.concatenate({"https://", authority, path}, context.temp_allocator)
@@ -1330,6 +1341,9 @@ h3_exchange_free :: proc(x: ^H3_Exchange) {
 	delete(x._header_storage, allocator)
 	delete(x._trailers, allocator)
 	delete(x._trailer_storage, allocator)
+	if x._pool != nil {
+		sync.atomic_sub(&x._pool._users, 1)
+	}
 	x^ = {}
 }
 
@@ -1733,5 +1747,8 @@ h3_tunnel_free :: proc(t: ^H3_Client_Tunnel) {
 	h3_target_free(&t._target, allocator)
 	delete(t._headers, allocator)
 	delete(t._header_storage, allocator)
+	if t._pool != nil {
+		sync.atomic_sub(&t._pool._users, 1)
+	}
 	t^ = {}
 }
