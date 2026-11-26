@@ -27,6 +27,10 @@ H3C_Job :: struct {
 	body:      []u8,
 	// Close every lane of the pool before this job begins.
 	kill:      bool,
+	// Above zero: h3_exchange_cancel once this many body bytes arrived.
+	cancel_after: int,
+	// What h3_exchange_read and h3_exchange_write returned right after it.
+	after_read, after_write: async.Error_Kind,
 	// Results.
 	status:    int,
 	coding:    async.Coding,
@@ -154,6 +158,17 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 				n, error := async.h3_exchange_read(&c.x, buffer[:])
 				if n > 0 {
 					append(&j.received, ..buffer[:n])
+					if j.cancel_after > 0 && len(j.received) >= j.cancel_after {
+						// Mid-response: abandon the exchange, then see what its
+						// calls say.
+						async.h3_exchange_cancel(&c.x)
+						_, read := async.h3_exchange_read(&c.x, buffer[:])
+						_, write := async.h3_exchange_write(&c.x, buffer[:1])
+						j.after_read, j.after_write = read.kind, write.kind
+						h3c_end_job(c, j, read)
+						ended = true
+						break
+					}
 					continue
 				}
 				if error.kind == .Peer_Closed {
@@ -260,6 +275,58 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	free(pool)
 	async.root_pool_destroy(&roots)
 	h3e_stop(t, &app)
+}
+
+// h3_exchange_cancel in the middle of a response: its read and write return
+// .Cancelled at once (docs/errors.md row 13), the exchange's failure is the
+// cancel, the listener sees its request reset, and the lane is usable: the
+// next exchange completes on it without resolving the host again.
+@(test)
+h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
+
+	jobs := []H3C_Job {
+		{path = "/big", method = .GET, cancel_after = 1},
+		{path = "/hello", method = .GET},
+		{path = "/big", method = .GET},
+	}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	finished := sync.sema_wait_with_timeout(&client.done, 60 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if finished {
+		cancelled := &jobs[0]
+		testing.expectf(t, len(cancelled.received) >= 1, "body bytes before the cancel: %d", len(cancelled.received))
+		testing.expect_value(t, cancelled.error.kind, async.Error_Kind.Cancelled)
+		testing.expect_value(t, cancelled.after_read, async.Error_Kind.Cancelled)
+		testing.expect_value(t, cancelled.after_write, async.Error_Kind.Cancelled)
+		testing.expectf(t, cancelled.failure.error.kind == .Cancelled, "h3_exchange_failure(...).error: %v", cancelled.failure.error)
+		testing.expect(t, cancelled.on_wire, "the cancelled request was on the wire")
+		hello := &jobs[1]
+		testing.expectf(t, hello.error.kind == .None && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
+		big := &jobs[2]
+		testing.expectf(t, big.error.kind == .None && big.status == 200 && len(big.received) == H3E_BIG, "big: %v %d %d bytes", big.error, big.status, len(big.received))
+		// Only the first exchange resolved the host: the lane served the rest.
+		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 1)
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+	testing.expect_value(t, app.requests, 3)
+	testing.expect_value(t, app.resets, 1)
 }
 
 // Two tasks run exchanges on one pool at the same time: each holds its own
