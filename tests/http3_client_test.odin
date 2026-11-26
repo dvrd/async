@@ -1,6 +1,9 @@
 package async
 
+import "core:log"
+import "core:sync"
 import "core:testing"
+import "core:time"
 import http "http"
 import http3 "http/v3"
 
@@ -118,4 +121,62 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.Capacity).kind, Error_Kind.Capacity)
 	testing.expect_value(t, h3_client_error(.Request_Rejected).kind, Error_Kind.Network_Error)
 	testing.expect_value(t, h3_client_error(.Certificate).kind, Error_Kind.Network_Error)
+}
+
+@(private = "file")
+H3_Wait_Probe :: struct {
+	r:       ^Runtime,
+	task:    Task,
+	start:   time.Tick,
+	resumed: time.Tick,
+	armed:   Resume_Result,
+	done:    sync.Sema,
+}
+
+@(private = "file")
+h3_wait_probe_resume :: proc(data: rawptr) -> Resume_Result {
+	p := cast(^H3_Wait_Probe)data
+	if p.start == {} {
+		p.start = time.tick_now()
+		// Another component of the task wants it back in 50 ms...
+		if sleep_until(p.r, deadline_after(p.r, 50 * time.Millisecond)).kind != .Pending {
+			return .Done
+		}
+		// ...then an exchange whose lane is not watched yet waits 500 ms.
+		p.armed = h3_wait(p.r, {}, false, 500 * time.Millisecond, true, false, {})
+		return p.armed
+	}
+	p.resumed = time.tick_now()
+
+	return .Done
+}
+
+// h3_wait before a lane's socket is watched keeps an earlier timer the task
+// armed: the task still resumes at ~50 ms, not at the lane's 500 ms.
+@(test)
+h3_wait_keeps_an_earlier_timer :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 2}).kind == .None)
+	testing.expect(t, start(&r).kind == .None)
+	p := new(H3_Wait_Probe)
+	defer free(p)
+	p.r = &r
+	p.task = {
+		data    = p,
+		resume  = h3_wait_probe_resume,
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Wait_Probe)data).done)},
+	}
+	testing.expect(t, spawn(&r, &p.task).kind == .None)
+	finished := sync.sema_wait_with_timeout(&p.done, 5 * time.Second)
+	testing.expect(t, finished, "the task finished")
+	testing.expect_value(t, p.armed, Resume_Result.Waiting)
+	if finished {
+		took := time.tick_diff(p.start, p.resumed)
+		log.infof("a task with a 50 ms timer, then h3_wait for 500 ms, resumed after %v", took)
+		testing.expectf(t, took >= 50 * time.Millisecond && took < 300 * time.Millisecond, "resumed after %v", took)
+	}
+	testing.expect(t, wait_idle(&r).kind == .None)
+	shutdown(&r)
+	testing.expect(t, join(&r).kind == .None)
+	testing.expect(t, destroy(&r).kind == .None)
 }

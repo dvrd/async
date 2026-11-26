@@ -1573,7 +1573,8 @@ h3_wait :: proc(
 	}
 	if !watched {
 		if deadline != {} {
-			if sleep_until(r, deadline).kind == .Pending {
+			// Never later than a timer the task armed already.
+			if sleep_until_earlier(r, deadline).kind == .Pending {
 				return .Waiting
 			}
 		}
