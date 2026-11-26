@@ -116,17 +116,17 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	l: H3_Listener
 	_, error := h3_request_read(&l, {}, nil)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
 	x: exchange.Exchange
-	testing.expect_value(t, h3_respond(&l, {}, &x).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h3_respond(&l, {}, &x).kind, Error_Kind.Not_Initialized)
 	_, error = h3_request_defer(&l, {})
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
 	tunnel: H3_Server_Tunnel
 	_, error = h3_tunnel_read(&tunnel, nil)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
 	_, error = h3_tunnel_write(&tunnel, nil)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h3_tunnel_finish(&tunnel).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h3_tunnel_finish(&tunnel).kind, Error_Kind.Not_Initialized)
 	bytes, fin := h3_tunnel_readable(&tunnel)
 	testing.expect(t, bytes == 0 && !fin)
 	testing.expect_value(t, h3_tunnel_writable(&tunnel), 0)
@@ -225,7 +225,7 @@ H3_Watch_Probe :: struct {
 
 // The listener's watched socket closed under it: the wait fails, and the
 // listener closes instead of yielding in a loop. It stays a listener until
-// h3_listener_destroy, which clears h3_listener_error with the rest.
+// h3_listener_destroy, which clears h3_listener_failure with the rest.
 @(test)
 h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -270,10 +270,10 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 				p.yields += 1
 			case .Done:
 				p.ended = true
-				p.error = h3_listener_error(&p.l)
+				p.error = h3_listener_failure(&p.l).error
 				p.kept = p.l._self == &p.l
 				h3_listener_destroy(&p.l)
-				p.cleared = h3_listener_error(&p.l).kind == .None && p.l._self == nil
+				p.cleared = h3_listener_failure(&p.l).error.kind == .None && p.l._self == nil
 			case .Waiting:
 			}
 			return result
@@ -294,7 +294,7 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.begin_error.kind, Error_Kind.None)
 	testing.expectf(t, p.ended, "the listener ended (%d resumes, %d yields)", p.resumes, p.yields)
 	testing.expectf(t, p.yields <= 4, "yielded %d times", p.yields)
-	testing.expectf(t, p.error.kind != .None, "h3_listener_error says why: %v", p.error)
+	testing.expectf(t, p.error.kind != .None, "h3_listener_failure says why: %v", p.error)
 	testing.expect(t, p.kept, "the failed listener stays until h3_listener_destroy")
 	testing.expect(t, p.cleared, "h3_listener_destroy clears it, its error included")
 	testing.expect(t, wait_idle(&p.r).kind == .None)

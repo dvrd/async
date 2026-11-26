@@ -1,6 +1,7 @@
 package async
 
 import "core:log"
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -119,8 +120,28 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.Invalid_Request).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, h3_client_error(.Cancelled).kind, Error_Kind.Cancelled)
 	testing.expect_value(t, h3_client_error(.Capacity).kind, Error_Kind.Capacity)
-	testing.expect_value(t, h3_client_error(.Request_Rejected).kind, Error_Kind.Network_Error)
-	testing.expect_value(t, h3_client_error(.Certificate).kind, Error_Kind.Network_Error)
+	testing.expect_value(t, h3_client_error(.Request_Rejected).kind, Error_Kind.Peer_Reset)
+	testing.expect_value(t, h3_client_error(.Body_Limit).kind, Error_Kind.Capacity)
+	// Every .Network_Error carries a cause (docs/errors.md, rows 17-21): the
+	// capsule's .Source is the facade's own fault, not the caller's config.
+	protocol := net.Network_Error(net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, h3_client_error(.Certificate), Error{kind = .Network_Error, network_cause = protocol})
+	testing.expect_value(t, h3_client_error(.Protocol), Error{kind = .Network_Error, network_cause = protocol})
+	testing.expect_value(t, h3_client_error(.Source), Error{kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Operation})
+	testing.expect_value(t, h3_client_error(.Network), Error{kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Connection})
+}
+
+// A socket that cannot be duplicated reports the system's code, not a bare
+// .System_Error (docs/errors.md, row 20).
+@(test)
+h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
+	_, error := h3_duplicate(net.UDP_Socket(-1))
+	when ODIN_OS == .Windows {
+		testing.expect_value(t, error.kind, Error_Kind.Unsupported)
+	} else {
+		testing.expect_value(t, error.kind, Error_Kind.System_Error)
+		testing.expect(t, error.system_code != 0, "the errno is kept")
+	}
 }
 
 @(private = "file")
@@ -241,6 +262,8 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the task finished")
 	testing.expect_value(t, p.begun.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.exchange.http.kind, http.Error_Kind.Invalid_URL)
+	// The failure of a failed begin carries its Error too (section 2).
+	testing.expect_value(t, p.exchange.error.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.opened.kind, Error_Kind.Invalid_Config)
 	testing.expectf(t, p.tunnel.http.kind != .None, "the tunnel's failure: %v", p.tunnel.http)
 	h3_pool_destroy(pool)

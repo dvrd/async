@@ -389,7 +389,7 @@ h3_exchange_write	proc	proc(x: ^H3_Exchange, data: []u8) -> (int, Error)
 h3_listener_begin	proc	proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Config, handler: H3_Handler, user: rawptr) -> Error
 h3_listener_cancel	proc	proc(l: ^H3_Listener) -> Resume_Result
 h3_listener_destroy	proc	proc(l: ^H3_Listener)
-h3_listener_error	proc	proc(l: ^H3_Listener) -> Error
+h3_listener_failure	proc	proc(l: ^H3_Listener) -> H3_Failure
 h3_listener_open_requests	proc	proc(l: ^H3_Listener) -> int
 h3_listener_port	proc	proc(l: ^H3_Listener) -> int
 h3_listener_resume	proc	proc(l: ^H3_Listener) -> Resume_Result

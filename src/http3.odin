@@ -123,7 +123,7 @@ H3_Listener :: struct {
 	_stop_epoch: u64,
 	// The task began draining (GOAWAY sent, new connections refused).
 	_draining:   bool,
-	// Why the listener closed itself (h3_listener_error); kept after close.
+	// Why the listener closed itself (h3_listener_failure); kept after close.
 	_error:      Error,
 	// h3_listener_cancel closed it; h3_listener_destroy frees the rest.
 	_stopped:    bool,
@@ -195,7 +195,9 @@ H3_Server_Tunnel_Step :: #type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resum
 // Binds the listener and starts serving HTTP/3. task runs this call and owns
 // the listener; handler runs on task for every request, with user. On error
 // nothing was kept: .Invalid_Config for a configuration the capsule refuses,
-// .Network_Error when the endpoint cannot be bound.
+// .Network_Error when the endpoint cannot be bound (network_cause
+// Bind_Error.Unknown: the capsule does not say why), .Unsupported where the
+// listener's socket cannot be watched (Windows).
 h3_listener_begin :: proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Config, handler: H3_Handler, user: rawptr) -> Error {
 	if l == nil || task == nil || task.runtime == nil || handler == nil {
 		return {kind = .Invalid_Config}
@@ -206,6 +208,8 @@ h3_listener_begin :: proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Conf
 	if !is_current_task(task) {
 		return {kind = .Wrong_Task}
 	}
+	// A failure of an earlier listener on l is not this one's.
+	l._error = {}
 	settings := config
 	if settings.allocator.procedure == nil {
 		settings.allocator = context.allocator
@@ -238,15 +242,16 @@ h3_listener_begin :: proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Conf
 		http3.listener_close(&l._live)
 		delete(l._records)
 		l^ = {}
-		return {kind = .Network_Error}
+		// listener_listen answers a bool; its usual failure is the bind.
+		return {kind = .Network_Error, network_cause = net.Bind_Error.Unknown}
 	}
 	socket, _ := http3.listener_socket(&l._live)
 	watch, watched := h3_duplicate(socket)
-	if !watched {
+	if watched.kind != .None {
 		http3.listener_close(&l._live)
 		delete(l._records)
 		l^ = {}
-		return {kind = .System_Error}
+		return watched
 	}
 	adopted, adopt_error := adopt_udp(l._runtime, task, watch)
 	if adopt_error.kind != .None {
@@ -262,6 +267,7 @@ h3_listener_begin :: proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Conf
 		_ = close(adopted)
 		delete(l._records)
 		l^ = {}
+		// Its arguments are valid here: what is left is its allocation.
 		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
 	}
 	l._watch = adopted
@@ -307,6 +313,12 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 		l._again = false
 		alive, drained := http3.listener_step_drained(&l._live)
 		if !alive {
+			// The capsule's listener died (its socket failed); it answers a
+			// bool, so the cause is unknown.
+			if l._error.kind == .None {
+				l._error = {kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Connection}
+			}
+			h3_listener_stop(l)
 			return .Done
 		}
 		ran := h3_run_changed(l)
@@ -373,7 +385,7 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 		return .Yield
 	}
 	// The socket cannot be waited on any more: the listener closes, as
-	// h3_listener_cancel does, and h3_listener_error says why until
+	// h3_listener_cancel does, and h3_listener_failure says why until
 	// h3_listener_destroy.
 	l._error = error
 	h3_listener_stop(l)
@@ -381,15 +393,16 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 	return .Done
 }
 
-// Why the listener closed itself: a wait on its socket failed. Zero while it
-// runs and after a shutdown; kept after the failure until h3_listener_destroy,
-// which clears it with the rest.
-h3_listener_error :: proc(l: ^H3_Listener) -> Error {
+// Why the listener closed itself (docs/errors.md, section 2): a wait on its
+// socket failed, or the capsule's listener died. Zero while it runs and after
+// a shutdown; kept after the failure until h3_listener_destroy, which clears it
+// with the rest.
+h3_listener_failure :: proc(l: ^H3_Listener) -> H3_Failure {
 	if l == nil {
 		return {}
 	}
 
-	return l._error
+	return {error = l._error}
 }
 
 // Wakes the listener task from any thread: its next resume steps the
@@ -484,17 +497,18 @@ h3_listener_stop :: proc(l: ^H3_Listener) {
 // Reads request body bytes into buffer and returns their count. HTTP/3
 // delivers a body whole before the handler runs, so this never waits: it reads
 // out of the delivered body. .Peer_Closed: the body ended. .Closed: the stream
-// closed or was reset. .Invalid_Config for a tunnel (h3_tunnel_read).
+// closed; .Peer_Reset: it was reset. .Wrong_Phase for a tunnel
+// (h3_tunnel_read).
 h3_request_read :: proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int, Error) {
 	rec, error := h3_record_get(l, id)
 	if error.kind != .None {
 		return 0, error
 	}
 	if rec.request.closed || rec.capsule == nil {
-		return 0, {kind = .Closed}
+		return 0, h3_record_closed_error(rec)
 	}
 	if rec.request.protocol != "" {
-		return 0, {kind = .Invalid_Config}
+		return 0, {kind = .Wrong_Phase}
 	}
 	body := rec.capsule.body
 	if rec.body_at >= len(body) {
@@ -529,7 +543,7 @@ h3_request_defer :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Produce
 		return {}, error
 	}
 	if rec.request.closed {
-		return {}, {kind = .Closed}
+		return {}, h3_record_closed_error(rec)
 	}
 	if !rec.deferred_begun {
 		if begun := deferred_begin(&rec.deferred, l._runtime, l._task); begun.kind != .None {
@@ -545,8 +559,10 @@ h3_request_defer :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Produce
 // (names lowercased, the fields HTTP/3 forbids and content-length dropped,
 // content-length written from the head), then each body chunk, releasing it
 // and calling the handler for more, then FIN once x is Finishing, and
-// completes x. .Invalid_Config: x is not producing, its status is outside
-// 200-599, or a header name or value is not valid HTTP (nothing was sent).
+// completes x. .Wrong_Phase: the request was answered, or x is not producing
+// or has no head. .Invalid_Config: its status is outside 200-599, or a header
+// name or value is not valid HTTP; .Capacity: more fields than a response
+// holds (nothing was sent).
 //
 // x stays the caller's: keep it alive until request.closed, then destroy it.
 // A cancelled or failed x resets the stream.
@@ -555,17 +571,23 @@ h3_respond :: proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> 
 	if error.kind != .None {
 		return error
 	}
-	if rec.request.closed || rec.capsule == nil {
-		return {kind = .Closed}
-	}
-	if rec.exchange != nil || rec.answered {
-		return {kind = .Already_Initialized}
-	}
-	if x == nil || (x.state != .Producing && x.state != .Finishing) {
+	if x == nil {
 		return {kind = .Invalid_Config}
 	}
+	if rec.request.closed || rec.capsule == nil {
+		return h3_record_closed_error(rec)
+	}
+	if rec.exchange != nil || rec.answered {
+		return {kind = .Wrong_Phase}
+	}
+	if x.state != .Producing && x.state != .Finishing {
+		return {kind = .Wrong_Phase}
+	}
 	head, have := exchange.head(x)
-	if !have || head.status < 200 || head.status > 599 {
+	if !have {
+		return {kind = .Wrong_Phase}
+	}
+	if head.status < 200 || head.status > 599 {
 		return {kind = .Invalid_Config}
 	}
 	if built := h3_record_fields(rec, head.headers, head.content_length, head.status, rec.request.method, true); built.kind != .None {
@@ -582,21 +604,25 @@ h3_respond :: proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> 
 
 // Accepts an extended CONNECT request (RFC 9220) as a tunnel: sends a 2xx head
 // with headers (filtered and checked like a response head) and fills out. A
-// request that is not an extended CONNECT is .Invalid_Config, as is a status
-// outside 200-299 (answer those with h3_respond).
+// request that is not an extended CONNECT, or one already answered, is
+// .Wrong_Phase; a status outside 200-299 .Invalid_Config (answer those with
+// h3_respond).
 h3_tunnel_accept :: proc(l: ^H3_Listener, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error {
 	rec, error := h3_record_get(l, id)
 	if error.kind != .None {
 		return error
 	}
-	if out == nil || rec.request.protocol == "" || status < 200 || status > 299 {
+	if out == nil || status < 200 || status > 299 {
 		return {kind = .Invalid_Config}
 	}
+	if rec.request.protocol == "" {
+		return {kind = .Wrong_Phase}
+	}
 	if rec.request.closed || rec.capsule == nil || rec.connect == nil {
-		return {kind = .Closed}
+		return h3_record_closed_error(rec)
 	}
 	if rec.exchange != nil || rec.answered {
-		return {kind = .Already_Initialized}
+		return {kind = .Wrong_Phase}
 	}
 	if built := h3_record_fields(rec, headers, -1, status, "", false); built.kind != .None {
 		return built
@@ -940,16 +966,16 @@ h3_listener_valid :: proc(l: ^H3_Listener) -> bool {
 
 // A close-on-exec duplicate of socket for the runtime to watch.
 @(private)
-h3_duplicate :: proc(socket: net.UDP_Socket) -> (net.UDP_Socket, bool) {
+h3_duplicate :: proc(socket: net.UDP_Socket) -> (net.UDP_Socket, Error) {
 	when ODIN_OS == .Windows {
-		return {}, false
+		return {}, {kind = .Unsupported}
 	} else {
 		fd := posix.fcntl(posix.FD(socket), .DUPFD_CLOEXEC, i32(0))
 		if fd < 0 {
-			return {}, false
+			return {}, {kind = .System_Error, system_code = i32(posix.errno())}
 		}
 
-		return net.UDP_Socket(fd), true
+		return net.UDP_Socket(fd), {}
 	}
 }
 
@@ -957,7 +983,7 @@ h3_duplicate :: proc(socket: net.UDP_Socket) -> (net.UDP_Socket, bool) {
 @(private)
 h3_record_get :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (^H3_Record, Error) {
 	if !h3_listener_valid(l) {
-		return nil, {kind = .Invalid_Config}
+		return nil, {kind = .Not_Initialized}
 	}
 	if !is_current_task(l._task) {
 		return nil, {kind = .Wrong_Task}
@@ -970,26 +996,35 @@ h3_record_get :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (^H3_Record, Error) 
 		}
 	}
 
-	return nil, {kind = .Closed}
+	// A stale or zero id: the record was freed (its handler returned .Done).
+	return nil, {kind = .Not_Initialized}
+}
+
+// Why a closed request closed: .Peer_Reset when it was reset (not by this
+// side), .Closed otherwise.
+@(private)
+h3_record_closed_error :: proc(rec: ^H3_Record) -> Error {
+	if rec.request.reset && !rec.reset_sent {
+		return {kind = .Peer_Reset}
+	}
+
+	return {kind = .Closed}
 }
 
 @(private)
 h3_tunnel_record :: proc(t: ^H3_Server_Tunnel) -> (^H3_Record, Error) {
 	if t == nil {
-		return nil, {kind = .Invalid_Config}
+		return nil, {kind = .Not_Initialized}
 	}
 	rec, error := h3_record_get(t._listener, {t._record, t._generation})
 	if error.kind != .None {
 		return nil, error
 	}
 	if !rec.tunnel {
-		return nil, {kind = .Invalid_Config}
+		return nil, {kind = .Wrong_Phase}
 	}
 	if rec.connect == nil {
-		if rec.request.reset && !rec.reset_sent {
-			return nil, {kind = .Cancelled}
-		}
-		return nil, {kind = .Closed}
+		return nil, h3_record_closed_error(rec)
 	}
 
 	return rec, {}
@@ -1006,18 +1041,19 @@ h3_tunnel_error :: proc(rec: ^H3_Record, status: http3.Connect_IO_Status) -> Err
 	case .End:
 		if rec.finished {
 			// Writing after h3_tunnel_finish; reading past the peer's end.
-			return {kind = .Closed}
+			return {kind = .Wrong_Phase}
 		}
 		return {kind = .Peer_Closed}
 	case .Cancelled:
 		if rec.reset_sent {
 			return {kind = .Closed}
 		}
-		return {kind = .Cancelled}
+		return {kind = .Peer_Reset}
 	case .Failed:
 	}
 
-	return {kind = .Closed}
+	// The capsule's stream failed under the tunnel (its connection).
+	return internal_fault(.Invalid_Connection)
 }
 
 // A record for the capsule's request: the strings and fields copied, so they
@@ -1146,12 +1182,18 @@ h3_record_fields :: proc(
 	if fields_failed != nil || names_failed != nil {
 		delete(fields, allocator)
 		delete(names, allocator)
-		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		cause := fields_failed if fields_failed != nil else names_failed
+		return {kind = .Allocation_Failed, allocation_cause = cause}
 	}
 	count, ok := h3_response_fields(fields, names, headers, content_length, status, method, with_length)
 	if !ok {
 		delete(fields, allocator)
 		delete(names, allocator)
+		// More fields than a response holds is a bound reached; otherwise a
+		// name or value is not valid HTTP.
+		if len(headers) + 2 >= H3_RESPONSE_FIELDS {
+			return {kind = .Capacity}
+		}
 		return {kind = .Invalid_Config}
 	}
 	delete(rec.fields, allocator)
