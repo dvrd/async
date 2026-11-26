@@ -523,11 +523,6 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 	return {kind = .Network_Error, network_cause = net.Resolve_Error.Unable_To_Resolve}
 }
 
-// Decides whether a dial may connect to host's resolved addresses. Returning
-// false refuses every address. user is Dial_Config.policy_user. The policy
-// runs on the dialing task and must not block.
-Address_Policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool
-
 // An address policy that refuses loopback, private, link-local, shared,
 // multicast, reserved and unspecified addresses, IPv4 and IPv6 (with
 // IPv4-mapped and NAT64 forms), so a dial reaches only the public internet. One

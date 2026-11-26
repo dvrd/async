@@ -70,6 +70,8 @@ root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
 	pool: ^tls_api.Root_Pool = (^Root_Pool)(nil)
 	store: ^credential_store.Store = (^Credential_Store)(nil)
 	testing.expect(t, tickets == nil && keys == nil && session == nil && cache == nil && pool == nil && store == nil)
+	policy: tls_api.Address_Policy = Address_Policy(proc(_: string, _: []net.Endpoint, _: rawptr) -> bool {return true})
+	testing.expect(t, policy != nil)
 	store_error: credential_store.Error = Credential_Error{kind = .Busy}
 	testing.expect(t, store_error.kind == .Busy)
 	_ = tls_api.server_ticket_keys_init == server_ticket_keys_init

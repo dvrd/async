@@ -196,6 +196,11 @@ udp_supported :: rt.udp_supported
 // these and never imports the tls capsule itself. The build-tagged
 // root_pool_*_darwin procedures stay inside the capsule.
 TLS_Error :: tls_api.Error
+// Decides whether a dial may connect to host's resolved addresses (dial.odin
+// and the TLS capsule's dial_until). Returning false refuses every address;
+// user is Dial_Config.policy_user. It runs on the dialing task and must not
+// block.
+Address_Policy :: tls_api.Address_Policy
 Peer_Identity :: tls_api.Peer_Identity
 Client_Auth_Mode :: tls_api.Client_Auth_Mode
 Client_Auth_Config :: tls_api.Client_Auth_Config

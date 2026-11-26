@@ -8,8 +8,11 @@ import "core:encoding/pem"
 import "core:nbio"
 import "core:net"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "shared:async/tls"
+import credentials "shared:async/tls/credentials"
+import store "shared:async/tls/credentials/store"
 
 Work :: struct {
 	callback: proc(_: rawptr),
@@ -830,4 +833,187 @@ rfc8448_record_vector :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(body), "ABCDEF")
 	tls.record_protection_clear(&reader)
 	tls.record_protection_clear(&writer)
+}
+
+// One TLS server session on its own thread and nbio loop: accept, handshake,
+// close. Serves dial_until's success test with the synthetic.invalid chain the
+// connection suite uses (this suite's Ed25519 leaf is for Go peers).
+Dial_Server :: struct {
+	listener:  net.TCP_Socket,
+	store:     ^store.Store,
+	server:    tls.Server_Async_Conn,
+	tcp:       nbio.TCP_Async_Connection,
+	handshake: tls.Server_Async_Handshake_Operation,
+	close:     net.Async_Operation,
+	result:    net.Network_Error,
+	handshook: bool,
+	closed:    bool,
+}
+
+dial_server_run :: proc(s: ^Dial_Server) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	socket, _, accept_error := net.accept_tcp(s.listener)
+	assert(accept_error == nil)
+	assert(nbio.tcp_async_connection_init(&s.tcp, socket) == nil)
+	config := tls.Server_Async_Config {
+		store             = s.store,
+		handshake_timeout = 5 * time.Second,
+	}
+	assert(tls.server_async_server(&s.server, nbio.tcp_async_connection(&s.tcp), nbio.async_executor(), config, context.allocator) == nil)
+	s.close = {
+		user_data = s,
+		callback = proc(op: ^net.Async_Operation) {(cast(^Dial_Server)op.user_data).closed = true},
+	}
+	s.handshake = {
+		user_data = s,
+		callback = proc(op: ^tls.Server_Async_Handshake_Operation) {
+			s := cast(^Dial_Server)op.user_data
+			s.result, s.handshook = op.err, true
+			assert(net.async_close(tls.server_async_connection(&s.server), &s.close) == nil)
+		},
+	}
+	assert(tls.server_async_handshake(&s.server, &s.handshake) == nil)
+	assert(nbio.run() == nil)
+}
+
+dial_store :: proc() -> ^store.Store {
+	credential, failure := credentials.create(
+		#load("../connection/testdata/peer/credentials/pss-ec-chain.pem"),
+		#load("../connection/testdata/peer/credentials/p256.pem"),
+		{},
+		context.allocator,
+	)
+	assert(failure == .None)
+	result, error := store.create({}, context.allocator)
+	assert(error.kind == .None)
+	assert(store.replace(result, &credential).kind == .None)
+	return result
+}
+
+dial_listener :: proc() -> (net.TCP_Socket, int) {
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(listen_error == nil)
+	endpoint, endpoint_error := net.bound_endpoint(listener)
+	assert(endpoint_error == nil)
+	return listener, endpoint.port
+}
+
+@(test)
+dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	credentials_store := dial_store()
+	defer store.destroy(&credentials_store)
+	listener, port := dial_listener()
+	defer net.close(listener)
+	server := new(Dial_Server)
+	defer free(server)
+	server.listener, server.store = listener, credentials_store
+	worker := thread.create_and_start_with_poly_data(server, dial_server_run)
+
+	pool := new(tls.Root_Pool)
+	defer free(pool)
+	defer tls.root_pool_destroy(pool)
+	assert(tls.root_pool_parse(pool, #load("../connection/testdata/peer/credentials/pss-root.pem")) == nil)
+	conn := new(tls.Conn)
+	defer free(conn)
+	Policy_Calls :: struct {
+		calls: int,
+		seen:  net.Endpoint,
+	}
+	calls: Policy_Calls
+	allow :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
+		calls := cast(^Policy_Calls)user
+		calls.calls += 1
+		calls.seen = addresses[0]
+		return host == "127.0.0.1" && len(addresses) == 1
+	}
+	result := tls.dial_until(
+		conn,
+		"127.0.0.1",
+		port,
+		{server_name = "synthetic.invalid", root_cas = pool.roots[:pool.count]},
+		time.time_add(time.now(), 5 * time.Second),
+		allow,
+		&calls,
+	)
+	testing.expect_value(t, result, nil)
+	testing.expect_value(t, calls.calls, 1)
+	testing.expect_value(t, calls.seen, net.Endpoint{net.IP4_Loopback, port})
+	if result == nil {
+		testing.expect(t, tls.connection_state(conn).handshake_complete)
+		_ = tls.conn_close(conn)
+	}
+
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, server.handshook && server.closed)
+	testing.expect_value(t, server.result, nil)
+	testing.expect_value(t, store.close(credentials_store).kind, store.Error_Kind.None)
+}
+
+// The policy sees the resolved set before any connect: the listener never
+// receives a connection.
+@(test)
+dial_until_policy_refuses_before_connecting :: proc(t: ^testing.T) {
+	listener, port := dial_listener()
+	defer net.close(listener)
+	conn := new(tls.Conn)
+	defer free(conn)
+	refuse :: proc(_: string, _: []net.Endpoint, _: rawptr) -> bool {return false}
+	result := tls.dial_until(
+		conn,
+		"127.0.0.1",
+		port,
+		{server_name = "localhost", unsafe_skip_verify = true},
+		time.time_add(time.now(), 5 * time.Second),
+		refuse,
+		nil,
+	)
+	testing.expect_value(t, result, tls.Error(tls.General_Error.Address_Refused))
+
+	assert(net.set_blocking(listener, false) == nil)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	testing.expect_value(t, accept_error, net.Accept_Error.Would_Block)
+	if accept_error == nil {
+		net.close(accepted)
+	}
+}
+
+// The peer accepts and never answers: the handshake ends at the deadline, not
+// after its default ten seconds.
+@(test)
+dial_until_stops_at_its_deadline :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	listener, port := dial_listener()
+	defer net.close(listener)
+	conn := new(tls.Conn)
+	defer free(conn)
+	start := time.tick_now()
+	result := tls.dial_until(
+		conn,
+		"127.0.0.1",
+		port,
+		{server_name = "localhost", unsafe_skip_verify = true},
+		time.time_add(time.now(), 300 * time.Millisecond),
+		nil,
+		nil,
+	)
+	elapsed := time.tick_since(start)
+	testing.expect(t, result != nil)
+	testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "failed after %v", elapsed)
+
+	// An expired deadline stops before resolution or connect.
+	expired := new(tls.Conn)
+	defer free(expired)
+	result = tls.dial_until(
+		expired,
+		"127.0.0.1",
+		port,
+		{server_name = "localhost", unsafe_skip_verify = true},
+		time.time_add(time.now(), -time.Second),
+		nil,
+		nil,
+	)
+	testing.expect_value(t, result, tls.Error(net.Dial_Error.Timeout))
 }
