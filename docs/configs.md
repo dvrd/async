@@ -160,7 +160,7 @@ Zero meanings at b20905e, checked in code:
 | Config | Field | Zero is (code) | Change |
 | --- | --- | --- | --- |
 | `Stream_Config` | `lifetime` (`Deadline`) | none (transport.odin:58) | none (R2 `Deadline` convention) |
-| `Accept_TLS_Config` | `handshake_timeout`, `close_timeout` | ten seconds, private `STREAM_DEFAULT_HANDSHAKE` (transport.odin:41) | public `ACCEPT_DEFAULT_TIMEOUT` |
+| `Accept_TLS_Config` | `handshake_timeout`, `close_timeout` | handshake ten seconds (private `STREAM_DEFAULT_HANDSHAKE`, transport.odin:41); close documented as ten seconds but one second in the TLS server (src/tls/server_async.odin:174) | `ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT` (10 s), `ACCEPT_DEFAULT_CLOSE_TIMEOUT` (1 s), filled by the facade |
 | `Dial_Config` | `deadline` | Required | none |
 | `Dial_Config` | `dns_attempt_timeout` | `DIAL_DNS_ATTEMPT_TIMEOUT` | wording only |
 | `H1_Client_Config` | `deadline` | none | none |
@@ -215,8 +215,8 @@ test that fails first (step 2).
 | Struct | Field | Old (name, type, zero) | New | Behaviour | Tests, docs |
 | --- | --- | --- | --- | --- | --- |
 | `Stream_Config` | `allocator` | "Zero uses context.allocator" | "Zero is context.allocator at the begin call." | none | - |
-| `Stream_Config` | `staging_bytes` | "Zero uses STREAM_DEFAULT_STAGING" (private) | "Zero is `STREAM_DEFAULT_STAGING`." made public (R6) | none | - |
-| `Accept_TLS_Config` | `handshake_timeout`, `close_timeout` | "Zero uses ten seconds" | "Zero is `ACCEPT_DEFAULT_TIMEOUT`." | none | - |
+| `Stream_Config` | `staging_bytes` | "Zero uses STREAM_DEFAULT_STAGING" (already public) | "Zero is `STREAM_DEFAULT_STAGING`." | none | - |
+| `Accept_TLS_Config` | `handshake_timeout`, `close_timeout` | "Zero uses ten seconds" | "Zero is `ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT`." / "Zero is `ACCEPT_DEFAULT_CLOSE_TIMEOUT`." (the close default stays one second; only its doc was wrong) | none | tests/accept_test.odin |
 | `Accept_TLS_Config` | `max_owned_bytes`, `max_handshake_records` | "Zero uses the TLS server's defaults" | "Zero is ..." | none | - |
 | `Dial_Config` | `family` | `Maybe(DNS_Family)`, nil = `.Both_A_First` | unchanged (R5) | none | - |
 | `Dial_Config` | `dns_rounds`, `dns_attempt_timeout` | "Zero uses" | "Zero is" | none | - |
@@ -416,3 +416,42 @@ HTTP/2 (rename, server body limit, decoded bound, scope, limits), HTTP/3
 that must fail first: H2 server body limit (6.1, both cases); H3 pool zero no
 longer unlimited; each rejection in section 4; the H2 and H3 decoded bounds
 (6.2); zero `Budget_Limits` on a managed H1 server (D6).
+
+## 10. How plan 037 applied it
+
+Applied in one commit per area on top of b20905e. Where the result differs
+from sections 1-9 or adds to them:
+
+- **Accept.** One `ACCEPT_DEFAULT_TIMEOUT` became four constants
+  (`ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT`, `ACCEPT_DEFAULT_CLOSE_TIMEOUT`,
+  `ACCEPT_DEFAULT_MAX_OWNED_BYTES`, `ACCEPT_DEFAULT_HANDSHAKE_RECORDS`),
+  because the TLS server's close default is one second, not the ten the field
+  documented. The facade fills each zero itself, so the constants are what
+  runs. Negative sizes are now refused.
+- **Constants.** Besides the ones section 3 names: `SERVER_DEFAULT_BACKLOG`,
+  `WS_DEFAULT_OUTPUT_BYTES`, `WS_DEFAULT_FRAGMENTS`, and
+  `H1_DEFAULT_INFORMATIONAL` and `H2_DEFAULT_INGRESS`, which were private.
+  The H3 listener's constants alias the capsule's
+  (`http3.LISTENER_CONNECTIONS`, `REQUEST_FIELDS`, `REQUEST_FIELD_BYTES`,
+  `DEFAULT_POOL_LANES`), and the facade now fills those zeros itself.
+- **HTTP/2 scopes.** The shared driver opens the connection's child (with
+  `connection_limits`) and releases it with the engine, for both roles; a
+  request's scope is a child of that effective scope. With nonzero
+  `connection_limits`, the stream allowance comes from them rather than from
+  a snapshot of `scope`.
+- **HTTP/2 body limit.** As 6.1 and D3. It is not applied to extended
+  CONNECT: a declared length is ignored when `:protocol` is set, and DATA
+  stops being counted once a tunnel is attached (what arrives before the
+  tunnel is accepted still counts). `h2_respond` on an oversized request
+  returns its `.Capacity`.
+- **HTTP/2 decoded bound.** At zero it is `max_response_body_bytes`, which is
+  what the client already used, so only an explicit value changes anything.
+- **Unified server.** `http1.allocator` is now a derived default from
+  `Server_Config.allocator`, like `http2` and `http3`.
+- **Tests.** The e2e HTTP/3 test server answers with an exchange allowing
+  `HTTP_MAX_BODY_SIZE`, so a client's own limit is what the pool test meets.
+  The client unit test that passed a `dial.deadline` now expects it refused.
+  `client_dials_with_fresh_dns_ids` is unchanged and covers D1.
+- **API snapshot.** The diff from b20905e is 27 new constants plus
+  `h3_pool_init` losing its allocator parameter. Field renames do not show
+  there: they are listed in docs/migration.md, "Config rules (plan 037)".

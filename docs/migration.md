@@ -2,6 +2,43 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## One set of config rules (plan 037)
+
+Every root config follows `docs/configs.md`: a zero field is a documented, safe default named by a public constant; one name and type per body limit; `allocator` in the config; `scope` is always the parent and `*_limits` name the child the facade opens; a nested field the unified server or client sets itself is refused instead of overwritten. Nothing is kept under its old name.
+
+### Config rules (plan 037)
+
+| Config | Before | After |
+| --- | --- | --- |
+| `H1_Client_Config` | `max_body_bytes: u64`; `max_decoded_bytes: u64` | `max_response_body_bytes: i64`; `max_decoded_bytes: i64`; over `HTTP_MAX_BODY_SIZE` or negative is `.Invalid_Config` |
+| `H1_Server_Config` | `max_body_bytes: i64` | `max_request_body_bytes: i64` |
+| `H1_Server_Config` | a managed `scope` with zero `connection_limits` or `request_limits` made a child that admitted nothing (every connection failed at begin, every request got 503) | zero limits open no child: the connection charges `scope`, a request the connection's scope |
+| `H1_Server_Config` | allocated through `context.allocator` at `h1_server_begin` | `allocator` field, zero is `context.allocator` at `h1_server_begin`; in `Server_Config` zero is `Server_Config.allocator` |
+| `H2_Client_Config` | `max_body_bytes: u64`, decoded bound the same | `max_response_body_bytes: i64`, at most `HTTP_MAX_BODY_SIZE`; new `max_decoded_bytes: i64` (zero is `max_response_body_bytes`) |
+| `H2_Client_Config`, `H2_Server_Config` | `limits: Maybe(H2_Limits)`, nil the defaults | `limits: H2_Limits`, `{}` the defaults, otherwise taken whole |
+| `H2_Client_Config`, `H2_Server_Config` | `scope` was the connection's own scope | `scope` is the parent; new `connection_limits` name the connection's child (zero: the engine charges `scope`, as before) |
+| `H2_Server_Config` | `stream_limits: Maybe(Budget_Limits)`, nil shares | `request_limits: Budget_Limits`, zero shares |
+| `H2_Server_Config` | no request body limit | `max_request_body_bytes` (zero is `HTTP_DEFAULT_MAX_BODY_SIZE`, 8 MiB): a declared body over it is answered 413 without the handler; a body that grows past it makes `h2_request_read` return `.Capacity` and is answered 413 then `RST_STREAM(NO_ERROR)`, or reset with `CANCEL` once a response head left |
+| `H3_Listener_Config` | `max_request_body: int`, zero the capsule's 64 KiB | `max_request_body_bytes: i64`, zero `H3_DEFAULT_REQUEST_BODY_BYTES` (64 KiB), at most `HTTP_MAX_BODY_SIZE` |
+| `H3_Pool_Config` | `max_response_bytes: int`, **zero no limit** | `max_response_body_bytes: i64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE`: a zero config refuses a response over 8 MiB with `.Capacity`; new `max_decoded_bytes` (zero: 64 MiB before, `max_response_body_bytes` now) |
+| `h3_pool_init(p, config, allocator)` | allocator parameter | `h3_pool_init(p, config)`; set `H3_Pool_Config.allocator` |
+| `Body_Decoder_Config` | `max_encoded_bytes`, `max_decoded_bytes: u64` | `i64`; negative is `.Invalid_Config` |
+| `Accept_TLS_Config` | documented `close_timeout` zero as ten seconds | zero is `ACCEPT_DEFAULT_CLOSE_TIMEOUT` (one second, what the TLS server always used); negative sizes are `.Invalid_Config` |
+| `WS_Config.ping_interval` | any negative value sends no Ping | `WS_PING_OFF` (-1) sends none; another negative value is `.Invalid_Config` |
+| `WS_Dial_Config.dial.tls.alpn` | overwritten with http/1.1 | must be nil, else `.Invalid_Config` |
+| `Server_Config` | `http1.scope`, `http1.connection_limits`, `http2.scope`, `http3.endpoint`, `tls.alpn`, `tls.require_alpn` overwritten | each must be zero (also the new `http2.connection_limits`), else `.Invalid_Config` from `server_begin`; HTTP/2 connections open their child themselves |
+| `Client_Config` | `dial.deadline`, `dial.tls.alpn`, `http1.deadline` overwritten; `dial.dns_ids` ignored | the first three must be zero, else `.Invalid_Config` from `client_begin`; `dial.dns_ids` is still ignored (every dial draws fresh IDs) |
+
+New constants, each the default its field names: `ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT`, `ACCEPT_DEFAULT_CLOSE_TIMEOUT`, `ACCEPT_DEFAULT_MAX_OWNED_BYTES`, `ACCEPT_DEFAULT_HANDSHAKE_RECORDS`, `CODING_DEFAULT_GZIP_LEVEL`, `H1_DEFAULT_INFORMATIONAL`, `H2_DEFAULT_INGRESS`, `H2_DEFAULT_INFORMATIONAL`, `H2_DEFAULT_SETTINGS_TIMEOUT`, `H2_DEFAULT_IDLE_TIMEOUT`, `H2_DEFAULT_BODY_TIMEOUT`, `H2_DEFAULT_RESPONSE_TIMEOUT`, `H3_DEFAULT_TIMEOUT`, `H3_DEFAULT_CONNECTIONS`, `H3_DEFAULT_REQUEST_FIELDS`, `H3_DEFAULT_REQUEST_FIELD_BYTES`, `H3_DEFAULT_REQUEST_BODY_BYTES`, `H3_DEFAULT_LANES`, `SERVER_DEFAULT_BACKLOG`, `WS_DEFAULT_OUTPUT_BYTES`, `WS_DEFAULT_FRAGMENTS`, `WS_DEFAULT_IDLE_TIMEOUT`, `WS_DEFAULT_FRAME_TIMEOUT`, `WS_DEFAULT_MESSAGE_TIMEOUT`, `WS_DEFAULT_WRITE_TIMEOUT`, `WS_DEFAULT_CLOSE_TIMEOUT`, `WS_PING_OFF`.
+
+### What Saba and surf check
+
+- surf `src/origin.odin:151-152`: `http1`/`http2` `max_body_bytes = limit` becomes `max_response_body_bytes = i64(limit)`.
+- surf `src/origin.odin:225-231`: `H3_Pool_Config{max_response_bytes = async.HTTP_MAX_BODY_SIZE}` becomes `max_response_body_bytes`, and `h3_pool_init(pool, config, s.allocator)` becomes `h3_pool_init(pool, config)` with `allocator = s.allocator` in the config.
+- surf `src/origin.odin:146`: `Client_Config.dial.dns_ids` keeps working and keeps being ignored; the IDs it draws there are unused.
+- surf `src/websocket_async.odin:842`: a negative `ping_interval` other than -1 is now refused (surf validates it at 228).
+- Saba uses none of the root config structs (its `max_request_body`, `connection_limits` and `max_body_bytes` are capsule and Saba types): nothing to change.
+
 ## One error model (plan 036)
 
 Every facade now gives a condition the same `Error_Kind`, fills the cause that kind promises, and has one failure accessor (`docs/errors.md`). Three kinds are new, appended to `Error_Kind`: `Wrong_Phase`, `Peer_Reset`, `Refused`. Nothing is kept under its old name.
