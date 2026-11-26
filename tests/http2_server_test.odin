@@ -210,6 +210,27 @@ h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_earlier({}, {}), Deadline{})
 }
 
+// h2_server_shutdown keeps the first call's deadline, epoch included, as
+// server_shutdown and h3_listener_shutdown do: the drain uses it as given.
+@(test)
+h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	first := Deadline {
+		at    = deadline_after(&r, time.Hour).at,
+		epoch = r.epoch + 1,
+	}
+	h2_server_shutdown(s, first)
+	h2_server_shutdown(s, deadline_after(&r, time.Second))
+	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
+	testing.expect_value(t, s._drain, first)
+}
+
 // --- the driver's role options, for the client (plan 022) ---
 
 // A zero idle timeout means the connection never counts as idle.

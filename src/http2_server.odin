@@ -124,9 +124,11 @@ H2_Server :: struct {
 	_user:        rawptr,
 	_requests:    []^H2_Server_Stream,
 	_cursor:      int,
-	// h2_server_shutdown, from any thread: the deadline's at, then the flag.
-	_shutdown_at: i64,
-	_shutdown:    bool,
+	// h2_server_shutdown, from any thread: the first call's deadline, then
+	// the flag.
+	_shutdown_at:    i64,
+	_shutdown_epoch: u64,
+	_shutdown:       bool,
 	// The task has seen the shutdown and set the drain deadline.
 	_draining:    bool,
 	_drain:       Deadline,
@@ -395,13 +397,16 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 // Starts a graceful shutdown from any thread: the server sends GOAWAY, takes
 // no new request, lets open ones finish until deadline (zero: the response
 // timeout from when the task sees it), resets those still open then and
-// closes the connection.
+// closes the connection. The first call's deadline stands.
 h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 	if s == nil || s._self != s {
 		return
 	}
-	intrinsics.atomic_store_explicit(&s._shutdown_at, deadline.at, .Relaxed)
-	intrinsics.atomic_store_explicit(&s._shutdown, true, .Release)
+	if !intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {
+		intrinsics.atomic_store_explicit(&s._shutdown_at, deadline.at, .Relaxed)
+		intrinsics.atomic_store_explicit(&s._shutdown_epoch, deadline.epoch, .Relaxed)
+		intrinsics.atomic_store_explicit(&s._shutdown, true, .Release)
+	}
 	_ = signal_api.wake(s._driver.signal)
 }
 
@@ -2652,9 +2657,10 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 			return false
 		}
 		at := intrinsics.atomic_load_explicit(&s._shutdown_at, .Relaxed)
+		epoch := intrinsics.atomic_load_explicit(&s._shutdown_epoch, .Relaxed)
 		s._draining = true
 		if at != 0 {
-			s._drain = {at = at, epoch = d.runtime.epoch}
+			s._drain = {at = at, epoch = epoch}
 		} else {
 			s._drain = deadline_after(d.runtime, s._config.response_timeout)
 		}
