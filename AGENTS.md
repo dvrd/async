@@ -1,6 +1,6 @@
 # Working on async
 
-async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. The runtime (scheduler, reactor, sockets, resolver) lives in `shared:async/runtime` (`src/runtime`) and is re-exported by `shared:async`. It also carries the protocol modules built on them: `tls`, `quic`, `http`, `websocket`, `compress`, `budget` (resource scopes and the allocator that charges them) and `owned` (owned byte chunks and queues), each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
+async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. The runtime (scheduler, reactor, sockets, resolver) lives in `shared:async/runtime` (`src/runtime`) and `shared:async` re-exports the names a consumer needs from it (the internals stay public in `shared:async/runtime`). It also carries the protocol modules built on them: `tls`, `quic`, `http`, `websocket`, `compress`, `budget` (resource scopes and the allocator that charges them) and `owned` (owned byte chunks and queues), each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
 
 ```
 worktree branch ──rebase, fast-forward──▶ develop ──pull request, merge commit──▶ main ──workflow──▶ vMAJOR.MINOR.PATCH
@@ -10,6 +10,7 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 
 - Packages under `src/` are capsules with layers (`docs/architecture.md`); `task test` fails on an import that breaks them.
 - Consumers such as Saba and surf import `shared:async` alone: the root re-exports what they need and composes the capsules into facades, up to one HTTP server (`src/server.odin`) and one HTTP client (`src/client.odin`). A name a consumer needs belongs in the root, not in a new `shared:async/<package>` import. `tests/e2e/consumer/` is a consumer program; `task test` fails when it imports `shared:async/<package>` or reaches into `src/`. `docs/migration.md` lists what Saba and surf still import.
+- The API rules (nothing public is made private; the root covers the common case) are in `docs/architecture.md`; the README is the consumer's entry point.
 - The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
 - Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
 - `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--e2e`).

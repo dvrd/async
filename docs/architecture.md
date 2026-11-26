@@ -1,6 +1,6 @@
 # Capsule layers
 
-The goal is for consumers such as Saba and surf to import only `shared:async`. The root package (`src/async.odin`) re-exports the runtime (`src/runtime`, `shared:async/runtime`), composes the modules into facades and may import any package.
+The goal is for consumers such as Saba and surf to import only `shared:async`. The root package (`src/async.odin`) re-exports the runtime names a consumer needs (`src/runtime` keeps its internals public in `shared:async/runtime`), composes the modules into facades and may import any package.
 
 Each other directory of Odin source files under `src/` is a capsule. A capsule may import `base:`, `core:`, `vendor:` and capsules in strictly lower layers. Imports of the root, an unlisted package or another shared library fail the harness check unless covered by a listed exception.
 
@@ -52,6 +52,14 @@ The TLS capsule's blocking `dial_until` is the same dial for blocking callers: o
 | `Client` (`client.odin`) | one origin's `H1_Exchange` connections and `H2_Client`, dialed with ALPN, and `H3_Exchange`s on a shared `H3_Pool` with surf's fallback to TCP; `Client_Exchange` over all three | the client's task |
 
 The per-protocol facades share one vocabulary: a handler or step returns `Resume_Result` and runs again on every change of its request, the end of a body is `.Peer_Closed`, a closed or reset stream `.Closed`, and a response is an `http/exchange` `Exchange` (`Exchange_Body` in the root) the handler keeps until the request is closed. `Server` and `Client` add no protocol of their own: they pick a facade per connection or request and adapt its calls, so `Server_Request` carries the facade's own request and copies no body. A consumer such as Saba or surf imports `shared:async` alone; `tests/e2e/consumer/` is such a program, and the harness fails a run in which it imports `shared:async/<package>`.
+
+## API rules
+
+Three rules decide where a name lives:
+
+1. Nothing public is made private. A name that leaves the root stays public in its own package; the fix for an untidy API is renaming, aligning or documenting it, never `@(private)`.
+2. `shared:async` covers the common case, about 90% of programs, and a consumer imports it alone. A niche customisation may import a deeper public package (`shared:async/runtime`, `shared:async/http/v2`, `shared:async/tls`, ...). When a consumer needs many deep names, the facade has a gap and the fix is in the facade.
+3. Breaking changes land before v1.0.0 without deprecation aliases ([releases.md](releases.md) has the policy after v1.0.0).
 
 ## Temporary exceptions
 

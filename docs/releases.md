@@ -15,3 +15,14 @@ The commits of the pull request determine the bump. The largest change wins:
 Run `task version` on `develop` to see the version that a release would publish.
 
 If publication fails, rerun **Release async** in GitHub Actions. A later merge also releases every commit that an earlier failed run left unpublished.
+
+## Compatibility
+
+Before v1.0.0 any release may break: every break is listed in [migration.md](migration.md) with what a host must check before it bumps its pin, and nothing is kept under its old name.
+
+From v1.0.0:
+
+- A breaking change ships only in a major release (`feat!:`, `fix!:` or a `BREAKING CHANGE:` footer).
+- `feat:` adds names, fields and behaviour without breaking a program that compiled and ran before.
+- `fix:` changes behaviour only to match what the documentation already says.
+- `api/async.txt` is the review gate: a pull request that removes or changes a line of it is a major, and a pull request that only adds lines is at most a minor. Nothing is made private to avoid that (`docs/architecture.md`, "API rules").

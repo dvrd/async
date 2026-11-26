@@ -14,6 +14,19 @@ Run `task check` for every suite. `task test:odin -- --unit` runs only the unit 
 
 Each source file of the runtime packages (the root `src/async.odin`, `runtime`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
 
+## The public root API
+
+Two checks guard what a consumer sees through `shared:async`, and `task test` runs both.
+
+- **Root names**: a public root declaration (a procedure signature, a struct field, a union variant, a constant's value) may use a capsule's type `pkg.Name` only when the root aliases it (`X :: pkg.Name`), so a consumer can name everything a root signature hands it. Fields whose name starts with `_` are skipped.
+- **The snapshot**: `api/async.txt` lists every public root name with its kind and the first line of its declaration. `task test` fails when it differs from the tree; `task api:update` rewrites it. A change to the public API is therefore a diff of that file: review it like code, because it is what a consumer's build sees.
+
+## Examples and the API reference
+
+`task examples` compiles every program under `examples/` against this checkout and checks that each `odin` block of `README.md` is a verbatim excerpt of one of them, so a renamed or removed name fails the run instead of leaving the README stale. `task test` ends with it, and each example imports `shared:async` alone. The tool needs `python3` for the README check.
+
+`task docs:api` runs `odin doc` on `src` and writes the root package's reference to `.build/api/async.txt`. It works on the Odin fork at `ODIN_COMMIT`; it is not part of `task test`.
+
 ## Prerequisites for `task test`
 
 CI (`.github/workflows/test.yml`, macOS with Homebrew) installs these, and the suites that need them fail, rather than skip, when one is missing under `CI` or `ASYNC_STRICT=1`. Locally a missing tool skips its test with a `Skipping:` log line.
