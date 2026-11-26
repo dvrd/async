@@ -71,6 +71,34 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	}
 }
 
+// A second init of a live encoder or decoder is refused and keeps its state,
+// which would otherwise leak; destroy makes it initializable again.
+@(test)
+body_codec_init_refuses_live_state :: proc(t: ^testing.T) {
+	for coding in ([]Coding{.Gzip, .Brotli}) {
+		e: Body_Encoder
+		testing.expect(t, body_encoder_init(&e, {coding = coding}).kind == .None)
+		live := e
+		testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip}).kind, Error_Kind.Already_Initialized)
+		testing.expect_value(t, body_encoder_init(&e, {coding = .Identity}).kind, Error_Kind.Already_Initialized)
+		testing.expectf(t, e == live, "%v: the live encoder is kept", coding)
+		body_encoder_destroy(&e)
+		testing.expect(t, body_encoder_init(&e, {coding = coding}).kind == .None)
+		body_encoder_destroy(&e)
+	}
+	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
+		d: Body_Decoder
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = brotli.DECODER_WINDOW_MIN}).kind == .None)
+		live := d
+		testing.expect_value(t, body_decoder_init(&d, {coding = .Gzip}).kind, Error_Kind.Already_Initialized)
+		kept := d._initialized && d._coding == coding && d._gzip == live._gzip && d._brotli == live._brotli && raw_data(d._window) == raw_data(live._window)
+		testing.expectf(t, kept, "%v: the live decoder is kept", coding)
+		body_decoder_destroy(&d)
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = brotli.DECODER_WINDOW_MIN}).kind == .None)
+		body_decoder_destroy(&d)
+	}
+}
+
 // An encoder whose output passes max_output fails and takes no more input.
 @(test)
 body_encoder_fails_past_max_output :: proc(t: ^testing.T) {

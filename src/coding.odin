@@ -115,13 +115,20 @@ Body_Encoder :: struct {
 	_allocator: mem.Allocator,
 }
 
-// .Invalid_Config for Identity, a negative max_output or a gzip_level outside
-// 0-10; .Allocation_Failed when the state cannot be allocated. A failure leaves
-// e zero.
+// .Already_Initialized for an encoder not destroyed since its last init, which
+// is left as it was; .Invalid_Config for Identity, a negative max_output or a
+// gzip_level outside 0-10; .Allocation_Failed when the state cannot be
+// allocated. Any other failure leaves e zero.
 // Lifted from Saba core/content_coding.odin:528-628 (Coding_Stream and its
 // encoder adapters).
 body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Error {
-	if e == nil || config.max_output < 0 || config.gzip_level < 0 || config.gzip_level > 10 {
+	if e == nil {
+		return {kind = .Invalid_Config}
+	}
+	if e._gzip != nil || e._brotli != nil {
+		return {kind = .Already_Initialized}
+	}
+	if config.max_output < 0 || config.gzip_level < 0 || config.gzip_level > 10 {
 		return {kind = .Invalid_Config}
 	}
 	e^ = {}
@@ -303,13 +310,18 @@ Body_Decoder :: struct {
 	_done, _initialized: bool,
 }
 
-// .Invalid_Config for a brotli_window outside its range; .Allocation_Failed
-// when the state cannot be allocated. A failure leaves d zero.
+// .Already_Initialized for a decoder not destroyed since its last init, which
+// is left as it was; .Invalid_Config for a brotli_window outside its range;
+// .Allocation_Failed when the state cannot be allocated. Any other failure
+// leaves d zero.
 // Lifted from surf async/exchange/exchange.odin:1015-1030 and 1382-1424, which
 // drive the gzip decoder the same way.
 body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Error {
 	if d == nil {
 		return {kind = .Invalid_Config}
+	}
+	if d._initialized {
+		return {kind = .Already_Initialized}
 	}
 	d^ = {}
 	window := config.brotli_window
