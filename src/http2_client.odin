@@ -94,7 +94,7 @@ H2_Client_Config :: struct {
 	max_informational: int,
 	// Content codings the client decodes. Not empty: a request without an
 	// accept-encoding field gets one listing them, and a response whose
-	// content-encoding is one of them is decoded by h2_response_read
+	// content-encoding is one of them is decoded by h2_exchange_read
 	// (H2_Response.coding says which).
 	decode:            bit_set[Coding],
 	// Allocates the engine, the buffers and the exchanges' heads and trailers.
@@ -121,14 +121,14 @@ H2_Client :: struct {
 	_ready:        bool,
 	// The server sent GOAWAY: no new exchange.
 	_goaway:       bool,
-	// h2_client_close was called; the pass has acted on it.
+	// h2_client_shutdown was called; the pass has acted on it.
 	_closing:      bool,
 	_close_seen:   bool,
 	// stream_drive ran in this resume.
 	_driven:       bool,
 	// A tunnel changed, or an exchange slot opened.
 	_changed:      bool,
-	// h2_request_begin or h2_tunnel_open returned .Pending: the next resume
+	// h2_exchange_begin or h2_tunnel_open returned .Pending: the next resume
 	// that moves anything yields, so the caller retries.
 	_open_blocked: bool,
 }
@@ -155,13 +155,13 @@ H2_Response :: struct {
 	headers:        []http.Header,
 	// From content-length, or -1 without one or when the body is decoded.
 	content_length: i64,
-	// The coding h2_response_read decodes (H2_Client_Config.decode), or
+	// The coding h2_exchange_read decodes (H2_Client_Config.decode), or
 	// .Identity when the body arrives as sent.
 	coding:         Coding,
 }
 
 // One request and its response on an H2_Client. Caller memory: zero it before
-// h2_request_begin or h2_tunnel_open, and never move it until
+// h2_exchange_begin or h2_tunnel_open, and never move it until
 // h2_exchange_destroy.
 H2_Exchange :: struct {
 	_self:            ^H2_Exchange,
@@ -302,7 +302,7 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 //
 // .Yield: an exchange changed (or a tunnel without a step did), or there is
 // more work; look at the exchanges again. .Done comes only after the
-// connection closed (h2_client_close, the server's GOAWAY or a failure), the
+// connection closed (h2_client_shutdown, the server's GOAWAY or a failure), the
 // Stream is quiescent and every exchange was destroyed; then call
 // h2_client_destroy (from on_done).
 h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
@@ -431,11 +431,11 @@ h2_client_destroy :: proc(c: ^H2_Client) {
 	c^ = {}
 }
 
-// Closes the connection gracefully: the client sends GOAWAY and takes no new
-// exchange (h2_request_begin is .Closed); open exchanges go on until deadline,
+// Shuts the connection down gracefully: the client sends GOAWAY, takes no new
+// exchange (h2_exchange_begin is .Closed); open exchanges go on until deadline,
 // when the ones still open are reset and fail with .Timeout. A zero deadline
 // waits until they end. The connection closes once none is open.
-h2_client_close :: proc(c: ^H2_Client, deadline: Deadline) -> Error {
+h2_client_shutdown :: proc(c: ^H2_Client, deadline: Deadline) -> Error {
 	if !h2_client_valid(c) {
 		return {kind = .Invalid_Config}
 	}
@@ -451,7 +451,7 @@ h2_client_close :: proc(c: ^H2_Client, deadline: Deadline) -> Error {
 	return {}
 }
 
-// True when h2_request_begin would open a stream now: the connection is open,
+// True when h2_exchange_begin would open a stream now: the connection is open,
 // no GOAWAY arrived or was sent, and fewer exchanges are open than the local
 // and the server's stream limits allow. For a pool's reuse decision.
 h2_client_can_open :: proc(c: ^H2_Client) -> bool {
@@ -478,7 +478,7 @@ h2_client_failure :: proc(c: ^H2_Client) -> H2_Failure {
 // Opens a request stream for request on c and sends its head (http.request_fields;
 // authorization, proxy-authorization, cookie and set-cookie are never indexed).
 // x is the caller's zeroed exchange. request.body and request.trailers must be
-// empty: the body is pushed with h2_request_write and h2_request_finish.
+// empty: the body is pushed with h2_exchange_write and h2_exchange_finish.
 // content_length is the body's length, -1 when unknown; GET and HEAD, and a
 // content_length of 0, end the stream with the head. A nonzero deadline
 // resets the exchange and fails it with .Timeout when it is not complete by
@@ -488,7 +488,7 @@ h2_client_failure :: proc(c: ^H2_Client) -> H2_Failure {
 // client yields when one ends. .Capacity: no exchange is open and none can be.
 // .Closed: the connection closed or is closing (GOAWAY either way).
 // .Invalid_Config: the request does not map to HTTP/2 fields.
-h2_request_begin :: proc(
+h2_exchange_begin :: proc(
 	c: ^H2_Client,
 	x: ^H2_Exchange,
 	request: ^http.Request,
@@ -526,7 +526,7 @@ h2_request_begin :: proc(
 // time: .Pending until the previous one left (the client yields then).
 // .Closed once the request ended, or once the response ended first; the
 // exchange's error after it failed.
-h2_request_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
+h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
 	if error.kind != .None {
 		return 0, error
@@ -570,9 +570,10 @@ h2_request_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 
 // Ends the request body: trailers as a final HEADERS with END_STREAM (names
 // lowercased, the fields HTTP/2 forbids dropped), or an empty DATA with
-// END_STREAM. .Pending until the last chunk left; a request that already
-// ended is not an error.
-h2_request_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error {
+// END_STREAM. .Pending until the last chunk left: h2_client_resume sends it,
+// so call again on a later resume. A request that already ended is not an
+// error.
+h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error {
 	c, error := h2_exchange_client(x)
 	if error.kind != .None {
 		return error
@@ -598,7 +599,7 @@ h2_request_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Err
 
 // The response head once it arrived, skipping up to max_informational 1xx
 // heads. .Pending before it; the exchange's error when it failed first.
-h2_response_head :: proc(x: ^H2_Exchange) -> (H2_Response, Error) {
+h2_exchange_head :: proc(x: ^H2_Exchange) -> (H2_Response, Error) {
 	_, error := h2_exchange_client(x)
 	if error.kind != .None {
 		return {}, error
@@ -621,7 +622,7 @@ h2_response_head :: proc(x: ^H2_Exchange) -> (H2_Response, Error) {
 // the bytes are decoded. .Pending: nothing yet (the client yields when bytes
 // arrive). .Peer_Closed: the body ended. .Closed: the stream closed before
 // it did. A 2xx tunnel's exchange is .Invalid_Config: read the tunnel.
-h2_response_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
+h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
 	if error.kind != .None {
 		return 0, error
@@ -661,7 +662,7 @@ h2_response_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 
 // The response trailers once they arrived, nil before or without any. They
 // live until h2_exchange_destroy.
-h2_response_trailers :: proc(x: ^H2_Exchange) -> []http.Header {
+h2_exchange_trailers :: proc(x: ^H2_Exchange) -> []http.Header {
 	if _, error := h2_exchange_client(x); error.kind != .None {
 		return nil
 	}
@@ -749,13 +750,13 @@ h2_exchange_failure :: proc(x: ^H2_Exchange) -> H2_Failure {
 // "websocket", to authority and path (which starts with '/', or is empty
 // for "/"), with headers, and fills out. The scheme follows the Stream: https
 // over TLS, http over TCP. x is the caller's zeroed exchange; its head arrives
-// through h2_response_head(x). Until then the tunnel's reads and writes are
+// through h2_exchange_head(x). Until then the tunnel's reads and writes are
 // .Pending. A 2xx head opens the tunnel, which then carries the DATA both ways
-// (h2_response_read(x) is .Invalid_Config); any other head closes it, and the
+// (h2_exchange_read(x) is .Invalid_Config); any other head closes it, and the
 // response body is read from x.
 //
 // .Pending until the server's SETTINGS arrived; .Unsupported when they did not
-// enable the extended CONNECT protocol. Other errors as h2_request_begin.
+// enable the extended CONNECT protocol. Other errors as h2_exchange_begin.
 h2_tunnel_open :: proc(
 	c: ^H2_Client,
 	x: ^H2_Exchange,
@@ -777,7 +778,7 @@ h2_tunnel_open :: proc(
 		return {kind = .Closed}
 	}
 	if !c._ready {
-		// As h2_request_begin's .Pending: the resume that takes the
+		// As h2_exchange_begin's .Pending: the resume that takes the
 		// server's SETTINGS yields, so the caller retries.
 		c._open_blocked = true
 		return {kind = .Pending}
@@ -1493,7 +1494,7 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 }
 
 // Per-exchange upkeep after the events: deadlines, finished tunnels, ended
-// streams, and the drain of h2_client_close.
+// streams, and the drain of h2_client_shutdown.
 @(private)
 h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 	d := &c._driver

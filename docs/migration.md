@@ -13,6 +13,9 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `resolve_end` | `resolve_destroy` | |
 | `deferred_end` | `deferred_destroy` | |
 | `server_ticket_keys_close` | `server_ticket_keys_destroy` (still the `tls` capsule's `server_ticket_keys_close`) | |
+| `h2_request_begin`, `h2_request_write`, `h2_request_finish` | `h2_exchange_begin`, `h2_exchange_write`, `h2_exchange_finish` | |
+| `h2_response_head`, `h2_response_read`, `h2_response_trailers` | `h2_exchange_head`, `h2_exchange_read`, `h2_exchange_trailers` | |
+| `h2_client_close` | `h2_client_shutdown` | |
 
 ### Changed shapes
 

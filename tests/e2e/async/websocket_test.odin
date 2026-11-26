@@ -929,7 +929,7 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if error.kind != .None {
 			c.error = error
 			c.session_done = true
-			_ = async.h2_client_close(&c.client, {})
+			_ = async.h2_client_shutdown(&c.client, {})
 			return async.h2_client_resume(&c.client)
 		}
 		c.connected = true
@@ -945,7 +945,7 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		async.ws_session_destroy(&c.session)
 		async.h2_exchange_destroy(&c.x)
 		c.session_done = true
-		_ = async.h2_client_close(&c.client, {})
+		_ = async.h2_client_shutdown(&c.client, {})
 	}
 
 	return async.h2_client_resume(&c.client)

@@ -1653,7 +1653,7 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 		}
 	} else {
 		response: H2_Response
-		response, error = h2_response_head(s._h2_exchange)
+		response, error = h2_exchange_head(s._h2_exchange)
 		status, headers = response.status, response.headers
 	}
 	if error.kind == .Pending {

@@ -326,24 +326,24 @@ h1_server_task	proc	proc(c: ^H1_Server_Connection) -> ^Task
 h2_client_begin	proc	proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_Client_Config) -> Error
 h2_client_can_open	proc	proc(c: ^H2_Client) -> bool
 h2_client_cancel	proc	proc(c: ^H2_Client) -> Resume_Result
-h2_client_close	proc	proc(c: ^H2_Client, deadline: Deadline) -> Error
 h2_client_destroy	proc	proc(c: ^H2_Client)
 h2_client_failure	proc	proc(c: ^H2_Client) -> H2_Failure
 h2_client_resume	proc	proc(c: ^H2_Client) -> Resume_Result
+h2_client_shutdown	proc	proc(c: ^H2_Client, deadline: Deadline) -> Error
+h2_exchange_begin	proc	proc(
 h2_exchange_cancel	proc	proc(x: ^H2_Exchange)
 h2_exchange_destroy	proc	proc(x: ^H2_Exchange)
 h2_exchange_failure	proc	proc(x: ^H2_Exchange) -> H2_Failure
+h2_exchange_finish	proc	proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error
+h2_exchange_head	proc	proc(x: ^H2_Exchange) -> (H2_Response, Error)
+h2_exchange_read	proc	proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error)
 h2_exchange_sent	proc	proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: bool)
-h2_request_begin	proc	proc(
+h2_exchange_trailers	proc	proc(x: ^H2_Exchange) -> []http.Header
+h2_exchange_write	proc	proc(x: ^H2_Exchange, data: []u8) -> (int, Error)
 h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
-h2_request_finish	proc	proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error
 h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
-h2_request_write	proc	proc(x: ^H2_Exchange, data: []u8) -> (int, Error)
 h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Error
 h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
-h2_response_head	proc	proc(x: ^H2_Exchange) -> (H2_Response, Error)
-h2_response_read	proc	proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error)
-h2_response_trailers	proc	proc(x: ^H2_Exchange) -> []http.Header
 h2_server_begin	proc	proc(
 h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
 h2_server_destroy	proc	proc(s: ^H2_Server)

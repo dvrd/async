@@ -86,7 +86,7 @@ h2c_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	if !h.closed && h.step(h) {
 		h.closed = true
-		_ = async.h2_client_close(&h.client, {})
+		_ = async.h2_client_shutdown(&h.client, {})
 	}
 
 	return async.h2_client_resume(&h.client)
@@ -239,7 +239,7 @@ h2c_fetch_end :: proc(f: ^H2C_Fetch, error: async.Error) {
 		f.error = error
 		f.failure = async.h2_exchange_failure(&f.x)
 	}
-	h2c_clone_headers(&f.response_trail, async.h2_response_trailers(&f.x))
+	h2c_clone_headers(&f.response_trail, async.h2_exchange_trailers(&f.x))
 	async.h2_exchange_destroy(&f.x)
 	f.done = true
 }
@@ -251,7 +251,7 @@ h2c_fetch_step :: proc(h: ^H2C, f: ^H2C_Fetch) -> bool {
 		return true
 	}
 	if !f.begun {
-		error := async.h2_request_begin(&h.client, &f.x, &f.request, f.content_length)
+		error := async.h2_exchange_begin(&h.client, &f.x, &f.request, f.content_length)
 		if error.kind == .Pending {
 			return false
 		}
@@ -264,20 +264,20 @@ h2c_fetch_step :: proc(h: ^H2C, f: ^H2C_Fetch) -> bool {
 	}
 	for !f.finished {
 		if f.uploaded < len(f.upload) {
-			n, error := async.h2_request_write(&f.x, f.upload[f.uploaded:])
+			n, error := async.h2_exchange_write(&f.x, f.upload[f.uploaded:])
 			f.uploaded += n
 			if error.kind != .None || n == 0 {
 				break
 			}
 			continue
 		}
-		if async.h2_request_finish(&f.x, f.trailers).kind == .None {
+		if async.h2_exchange_finish(&f.x, f.trailers).kind == .None {
 			f.finished = true
 		}
 		break
 	}
 	if !f.headed {
-		response, error := async.h2_response_head(&f.x)
+		response, error := async.h2_exchange_head(&f.x)
 		if error.kind == .Pending {
 			return false
 		}
@@ -291,7 +291,7 @@ h2c_fetch_step :: proc(h: ^H2C, f: ^H2C_Fetch) -> bool {
 	}
 	buffer: [8192]u8
 	for f.read_limit == 0 || len(f.body) < f.read_limit {
-		n, error := async.h2_response_read(&f.x, buffer[:])
+		n, error := async.h2_exchange_read(&f.x, buffer[:])
 		if n > 0 {
 			append(&f.body, ..buffer[:n])
 			continue
@@ -589,7 +589,7 @@ h2c_cancel_step :: proc(h: ^H2C) -> bool {
 			return false
 		}
 		async.h2_exchange_cancel(&s.big.x)
-		_, s.read_err = async.h2_response_read(&s.big.x, nil)
+		_, s.read_err = async.h2_exchange_read(&s.big.x, nil)
 		async.h2_exchange_destroy(&s.big.x)
 		s.cancelled = true
 	}
@@ -655,7 +655,7 @@ h2c_goaway_step :: proc(h: ^H2C) -> bool {
 			method = .GET,
 			url    = fmt.tprintf("http://127.0.0.1:%d/stream?bytes=1", h.port),
 		}
-		s.refused = async.h2_request_begin(&h.client, &s.x, &request)
+		s.refused = async.h2_exchange_begin(&h.client, &s.x, &request)
 		if s.refused.kind == .None {
 			async.h2_exchange_destroy(&s.x)
 		}
@@ -707,7 +707,7 @@ H2C_Unread :: struct {
 h2c_unread_step :: proc(h: ^H2C) -> bool {
 	s := cast(^H2C_Unread)h.user
 	if !s.begun {
-		if async.h2_request_begin(&h.client, &s.idle.x, &s.idle.request).kind != .None {
+		if async.h2_exchange_begin(&h.client, &s.idle.x, &s.idle.request).kind != .None {
 			return false
 		}
 		s.begun = true
@@ -719,7 +719,7 @@ h2c_unread_step :: proc(h: ^H2C) -> bool {
 		s.at_end = h.resumes
 	}
 	response: async.H2_Response
-	response, s.idle.error = async.h2_response_head(&s.idle.x)
+	response, s.idle.error = async.h2_exchange_head(&s.idle.x)
 	s.idle.status = response.status
 	async.h2_exchange_destroy(&s.idle.x)
 
@@ -816,7 +816,7 @@ h2c_refused_step :: proc(h: ^H2C, s: ^H2C_Refused) {
 		s.opened = true
 	}
 	if s.status == 0 {
-		response, error := async.h2_response_head(&s.x)
+		response, error := async.h2_exchange_head(&s.x)
 		if error.kind == .Pending {
 			return
 		}
@@ -831,7 +831,7 @@ h2c_refused_step :: proc(h: ^H2C, s: ^H2C_Refused) {
 		_, s.tunnel_err = async.h2_tunnel_read(&s.tunnel, buffer[:])
 	}
 	buffer: [64]u8
-	n, error := async.h2_response_read(&s.x, buffer[:])
+	n, error := async.h2_exchange_read(&s.x, buffer[:])
 	if n > 0 || error.kind == .Pending {
 		return
 	}
@@ -854,7 +854,7 @@ h2c_tunnel_step :: proc(h: ^H2C, s: ^H2C_Local) {
 		s.opened = true
 	}
 	if s.status == 0 {
-		response, error := async.h2_response_head(&s.x)
+		response, error := async.h2_exchange_head(&s.x)
 		if error.kind == .Pending {
 			return
 		}
@@ -1177,7 +1177,7 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 }
 
 // The client advertises accept-encoding from its decode set and decodes a
-// gzip response in h2_response_read.
+// gzip response in h2_exchange_read.
 @(test)
 h2_client_decodes_a_gzip_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

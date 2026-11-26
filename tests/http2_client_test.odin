@@ -142,14 +142,14 @@ h2_client_fields_respect_capacity :: proc(t: ^testing.T) {
 @(test)
 h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	x: H2_Exchange
-	_, error := h2_response_head(&x)
+	_, error := h2_exchange_head(&x)
 	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
-	n, read := h2_response_read(&x, nil)
+	n, read := h2_exchange_read(&x, nil)
 	testing.expect(t, n == 0 && read.kind == .Invalid_Config)
-	_, write := h2_request_write(&x, {1})
+	_, write := h2_exchange_write(&x, {1})
 	testing.expect_value(t, write.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_request_finish(&x).kind, Error_Kind.Invalid_Config)
-	testing.expect(t, h2_response_trailers(&x) == nil)
+	testing.expect_value(t, h2_exchange_finish(&x).kind, Error_Kind.Invalid_Config)
+	testing.expect(t, h2_exchange_trailers(&x) == nil)
 	on_wire, started := h2_exchange_sent(&x)
 	testing.expect(t, !on_wire && !started)
 	h2_exchange_cancel(&x)
@@ -157,7 +157,7 @@ h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	c: H2_Client
 	testing.expect(t, !h2_client_can_open(&c))
 	testing.expect_value(t, h2_client_resume(&c), Resume_Result.Done)
-	testing.expect_value(t, h2_client_close(&c, {}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_client_shutdown(&c, {}).kind, Error_Kind.Invalid_Config)
 	request := http.Request{method = .GET, url = "https://h/"}
-	testing.expect_value(t, h2_request_begin(&c, &x, &request).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_exchange_begin(&c, &x, &request).kind, Error_Kind.Invalid_Config)
 }

@@ -282,7 +282,7 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 	}
 	for x in c._exchanges {
 		if x._state == .H2 && x._replay && x._error.kind == .None {
-			if h2_request_finish(&x._h2).kind != .Pending {
+			if h2_exchange_finish(&x._h2).kind != .Pending {
 				x._replay = false
 				changed = true
 			}
@@ -405,7 +405,7 @@ client_close :: proc(c: ^Client, deadline: Deadline) -> Error {
 			stream_abort(&conn.stream)
 			conn.state = .Quiesce
 		case .H2:
-			_ = h2_client_close(&conn.h2, deadline)
+			_ = h2_client_shutdown(&conn.h2, deadline)
 		}
 	}
 	for x in c._exchanges {
@@ -559,7 +559,7 @@ client_request_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 		}
 		n, error = h1_request_write(&x._h1, data)
 	case .H2:
-		n, error = h2_request_write(&x._h2, data)
+		n, error = h2_exchange_write(&x._h2, data)
 	case .H3:
 		n, error = h3_request_write(&x._h3, data)
 	}
@@ -586,7 +586,7 @@ client_request_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil
 		}
 		error = h1_request_finish(&x._h1, trailers)
 	case .H2:
-		error = h2_request_finish(&x._h2, trailers)
+		error = h2_exchange_finish(&x._h2, trailers)
 	case .H3:
 		error = h3_request_finish(&x._h3, trailers)
 	}
@@ -619,7 +619,7 @@ client_response_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 		}
 		return {.HTTP1, head.status, head.headers, head.content_length, head.coding}, {}
 	case .H2:
-		head, error := h2_response_head(&x._h2)
+		head, error := h2_exchange_head(&x._h2)
 		if error.kind != .None {
 			return {}, error
 		}
@@ -653,7 +653,7 @@ client_response_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 		}
 		return h1_response_read(&x._h1, buffer)
 	case .H2:
-		return h2_response_read(&x._h2, buffer)
+		return h2_exchange_read(&x._h2, buffer)
 	case .H3:
 		return h3_response_read(&x._h3, buffer)
 	}
@@ -669,7 +669,7 @@ client_response_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 	}
 	#partial switch x._state {
 	case .H2:
-		return h2_response_trailers(&x._h2)
+		return h2_exchange_trailers(&x._h2)
 	case .H3:
 		return h3_response_trailers(&x._h3)
 	}
@@ -1034,7 +1034,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 		if conn.state != .H2 || !h2_client_can_open(&conn.h2) {
 			continue
 		}
-		begun := h2_request_begin(&conn.h2, &x._h2, request, x._content_length, x._deadline)
+		begun := h2_exchange_begin(&conn.h2, &x._h2, request, x._content_length, x._deadline)
 		#partial switch begun.kind {
 		case .None:
 			x._state, x._conn = .H2, conn

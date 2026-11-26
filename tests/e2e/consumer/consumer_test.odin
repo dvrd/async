@@ -634,7 +634,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			if error.kind != .None {
 				c.error, c.ended = error, true
-				_ = async.h2_client_close(&c.h2, {})
+				_ = async.h2_client_shutdown(&c.h2, {})
 				return async.h2_client_resume(&c.h2)
 			}
 			c.connected = true
@@ -648,7 +648,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			async.ws_session_destroy(&c.session)
 			async.h2_exchange_destroy(&c.x)
 			c.ended = true
-			_ = async.h2_client_close(&c.h2, {})
+			_ = async.h2_client_shutdown(&c.h2, {})
 		}
 		return async.h2_client_resume(&c.h2)
 	case .H3:
