@@ -524,6 +524,51 @@ ws_session_pings_a_quiet_peer :: proc(t: ^testing.T) {
 	testing.expect(t, ok && header.opcode == .Ping, "a Ping went out")
 }
 
+// A peer that never answers the Pings: they keep going out while it stays
+// silent, and the idle deadline (a Ping sent does not move it) ends the
+// session with Close 1001; when the peer never answers that either, the close
+// timeout aborts the transport and on_close reports .Timeout as both the
+// reason and the error (docs/errors.md row 15).
+@(test)
+ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 120 * time.Millisecond, ping_interval = 20 * time.Millisecond, close_timeout = 30 * time.Millisecond})
+	defer ws_session_destroy(&s)
+
+	pings := 0
+	for _ in 0 ..< 3 {
+		_ = ws_session_resume(&s)
+		time.sleep(30 * time.Millisecond)
+	}
+	_ = ws_session_resume(&s)
+	for {
+		header, _, ok := ws_memory_next(&m)
+		if !ok {
+			break
+		}
+		testing.expect_value(t, header.opcode, websocket.Opcode.Ping)
+		pings += 1
+	}
+	testing.expectf(t, pings >= 2, "%d Pings went out to the silent peer", pings)
+	testing.expect(t, !m.aborted && !m.finished, "the session is still open")
+
+	// Past the idle deadline: Close 1001, then the close timeout.
+	time.sleep(60 * time.Millisecond)
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1001)
+	time.sleep(40 * time.Millisecond)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	testing.expect(t, m.aborted)
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
+	testing.expect_value(t, m.close.error.kind, Error_Kind.Timeout)
+	testing.expect(t, !m.close.clean)
+}
+
 // A write that takes nothing arms the write deadline and waits for room;
 // one byte at a time still gets the frame out.
 @(test)
