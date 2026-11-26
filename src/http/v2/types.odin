@@ -192,6 +192,10 @@ Limits :: struct {
 	// Tokens returned to unproductive_frames each time a stream completes
 	// normally (END_STREAM both ways), never above the limit. Zero returns none.
 	unproductive_refund:                                     int,
+	// Receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE)
+	// and for the connection. Zero means 65535. The effective value is at
+	// most retained_body_bytes and never below 65535 (see receive_window_effective).
+	receive_window_bytes:                                    int,
 }
 DEFAULT_LIMITS :: Limits {
 	frame_payload_bytes = 16384,
@@ -211,6 +215,7 @@ DEFAULT_LIMITS :: Limits {
 	work_per_feed       = 128,
 	unproductive_frames = 256,
 	unproductive_refund = 4,
+	receive_window_bytes = 1048576,
 }
 
 // Explicit zero byte/stream/table/body/ping limits remain zero. Positive work,
@@ -239,6 +244,10 @@ limits_validate :: proc(limits: Limits) -> Error {
 	}
 
 	if limits.unproductive_refund < 0 || limits.unproductive_refund > MAX_LOCAL_ITEMS {
+		return {kind = .Invalid_Config}
+	}
+
+	if limits.receive_window_bytes < 0 || limits.receive_window_bytes > int(MAX_WINDOW_SIZE) {
 		return {kind = .Invalid_Config}
 	}
 
@@ -271,6 +280,15 @@ limits_validate :: proc(limits: Limits) -> Error {
 	}
 
 	return {}
+}
+// The receive window advertised per stream and for the connection: never more
+// than the body bytes the connection retains, never below the RFC 9113 default.
+receive_window_effective :: proc(limits: Limits) -> i64 {
+	window := i64(limits.receive_window_bytes)
+	if limits.retained_body_bytes > 0 {
+		window = min(window, i64(limits.retained_body_bytes))
+	}
+	return max(window, INITIAL_WINDOW_SIZE)
 }
 limits_resolve :: proc(input: Maybe(Limits)) -> (Limits, Error) {
 	limits := DEFAULT_LIMITS

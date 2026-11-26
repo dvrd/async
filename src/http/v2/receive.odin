@@ -87,6 +87,11 @@ inbound_init :: proc(s: ^Connection_State) -> Error {
 	r := &s._inbound
 	r._scratch = storage
 	r._receive_window = INITIAL_WINDOW_SIZE
+	// The connection window starts at 65535 for both ends; the rest of a
+	// larger window goes out as one stream-0 WINDOW_UPDATE once output has room.
+	if w := receive_window_effective(s._config.limits); w > INITIAL_WINDOW_SIZE {
+		r._discard_credit += u64(w - INITIAL_WINDOW_SIZE)
+	}
 	r._send_window = INITIAL_WINDOW_SIZE
 	r._peer_goaway_cutoff = MAX_STREAM_ID
 	r._unproductive_left = s._config.limits.unproductive_frames
@@ -1534,7 +1539,7 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 		{.Header_Table_Size, u32(s._config.limits.hpack_table_bytes)},
 		{.Enable_Push, 1 if s._options.enable_push else 0},
 		{.Max_Concurrent_Streams, u32(s._config.limits.streams)},
-		{.Initial_Window_Size, u32(INITIAL_WINDOW_SIZE)},
+		{.Initial_Window_Size, u32(receive_window_effective(s._config.limits))},
 		{.Max_Frame_Size, u32(s._config.limits.frame_payload_bytes)},
 		{.Max_Header_List_Size, u32(s._config.limits.header_list_bytes)},
 		{},

@@ -389,6 +389,7 @@ h2_receive_padding_without_body_slots :: proc(t: ^testing.T) {
 	config := test_receive_config(.Server)
 	limits, _ := config.limits.?
 	limits.body_chunks, limits.retained_body_bytes = 0, 0
+	limits.receive_window_bytes = 65535
 	config.limits = limits
 	connection: Connection
 	assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()).kind == .None)
@@ -716,6 +717,7 @@ h2_receive_refused_stream_data :: proc(t: ^testing.T) {
 	limits, _ := config.limits.?
 	limits.streams, limits.reserved_streams = 0, 0
 	limits.body_chunks, limits.retained_body_bytes = 0, 0
+	limits.receive_window_bytes = 65535
 	config.limits = limits
 	connection: Connection
 	assert(
@@ -745,6 +747,7 @@ h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 		config := test_receive_config(.Server)
 		limits, _ := config.limits.?
 		limits.body_chunks, limits.retained_body_bytes = cap[0], cap[1]
+		limits.receive_window_bytes = 65535
 		config.limits = limits
 		connection: Connection
 		assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()).kind == .None)
@@ -766,4 +769,61 @@ h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 		testing.expect_value(t, test_receive_window_total(&capture, .Server, 1), u64(0))
 		assert(connection_destroy(&connection).kind == .None)
 	}
+}
+
+// Value of the SETTINGS_INITIAL_WINDOW_SIZE entry in the first non-ACK
+// SETTINGS frame the server wrote, or -1.
+test_receive_initial_window_setting :: proc(capture: ^Test_Receive_Capture) -> i64 {
+	at := 0
+
+	for at < capture.output_n {
+		assert(capture.output_n - at >= 9)
+		p := capture.output[at:capture.output_n]
+		length := int(p[0]) << 16 | int(p[1]) << 8 | int(p[2])
+		assert(len(p) >= 9 + length)
+
+		if p[3] == 4 && p[4] & 1 == 0 {
+			for entry := 9; entry + 6 <= 9 + length; entry += 6 {
+				if u16(p[entry]) << 8 | u16(p[entry + 1]) == 0x4 {
+					return i64(u32(p[entry + 2]) << 24 | u32(p[entry + 3]) << 16 | u32(p[entry + 4]) << 8 | u32(p[entry + 5]))
+				}
+			}
+		}
+
+		at += 9 + length
+	}
+
+	return -1
+}
+
+// With the default limits the server advertises a 1 MiB stream window and
+// raises the connection window from 65535 to 1 MiB with one WINDOW_UPDATE.
+@(test)
+h2_receive_default_window_is_advertised :: proc(t: ^testing.T) {
+	connection: Connection
+	assert(connection_init(&connection, {role = .Server, limits = DEFAULT_LIMITS}, {}, rt.heap_allocator()).kind == .None)
+	capture: Test_Receive_Capture
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	result := test_receive_drive(t, &connection, &capture, wire.bytes[:wire.n])
+	testing.expect_value(t, result.error.kind, .None)
+	testing.expect_value(t, test_receive_initial_window_setting(&capture), i64(1048576))
+	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(983041))
+	testing.expect_value(t, connection._state._inbound._receive_window, i64(1048576))
+	testing.expect_value(t, connection._state._inbound._discard_credit, u64(0))
+	assert(connection_destroy(&connection).kind == .None)
+}
+
+@(test)
+h2_receive_window_effective_bounds :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	limits.receive_window_bytes = 0
+	testing.expect_value(t, receive_window_effective(limits), i64(65535))
+	limits.receive_window_bytes = 1 << 20
+	limits.retained_body_bytes = 128
+	testing.expect_value(t, receive_window_effective(limits), i64(65535))
+	limits.retained_body_bytes = 0
+	testing.expect_value(t, receive_window_effective(limits), i64(1 << 20))
+	limits.retained_body_bytes = 300000
+	testing.expect_value(t, receive_window_effective(limits), i64(300000))
 }

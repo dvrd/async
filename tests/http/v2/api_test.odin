@@ -53,7 +53,7 @@ h2_api_contract :: proc(t: ^testing.T) {
 	}
 
 	// Every configured dimension rejects signed/overflow-sized local values.
-	for dimension in 0 ..< 16 {
+	for dimension in 0 ..< 17 {
 		for value in ([2]int{-1, max(int)}) {
 			limits := DEFAULT_LIMITS
 
@@ -90,6 +90,8 @@ h2_api_contract :: proc(t: ^testing.T) {
 				limits.work_per_feed = value
 			case 15:
 				limits.unproductive_refund = value
+			case 16:
+				limits.receive_window_bytes = value
 			}
 
 			_, e := limits_resolve(limits)
