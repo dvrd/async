@@ -26,6 +26,11 @@ LIVE_PN_LEN :: 2
 LIVE_SCID_LEN :: 16
 LIVE_STREAMS :: 32
 SERVER_REQUEST_STREAM_LIMIT :: u64(16)
+// Flow-control windows this endpoint advertises and adopts with.
+RECEIVE_STREAM_WINDOW :: 256 * 1024
+RECEIVE_CONNECTION_WINDOW :: 4 * 1024 * 1024
+// Bytes one stream may hold unacknowledged when sending.
+SEND_STREAM_WINDOW :: 256 * 1024
 LIVE_STREAM_BUF :: 8192
 LIVE_OUT :: 1024
 
@@ -2124,10 +2129,10 @@ live_put_param_int :: proc(dst: []u8, at: ^int, id, value: u64) {
 live_put_limits :: proc(dst: []u8, at: ^int, local_idle_ms, bidi_streams, uni_streams: u64) {
 	live_put_param_int(dst, at, 0x01, local_idle_ms)
 	live_put_param_int(dst, at, 0x03, RECEIVE_DATAGRAM_CAP)
-	live_put_param_int(dst, at, 0x04, 8192)
-	live_put_param_int(dst, at, 0x05, 256)
-	live_put_param_int(dst, at, 0x06, 256)
-	live_put_param_int(dst, at, 0x07, 256)
+	live_put_param_int(dst, at, 0x04, RECEIVE_CONNECTION_WINDOW)
+	live_put_param_int(dst, at, 0x05, RECEIVE_STREAM_WINDOW)
+	live_put_param_int(dst, at, 0x06, RECEIVE_STREAM_WINDOW)
+	live_put_param_int(dst, at, 0x07, RECEIVE_STREAM_WINDOW)
 	live_put_param_int(dst, at, 0x08, bidi_streams)
 	live_put_param_int(dst, at, 0x09, uni_streams)
 	live_put_param_int(dst, at, 0x0e, 4)
