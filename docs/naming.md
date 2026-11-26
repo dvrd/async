@@ -248,13 +248,15 @@ Kept: `body_encoder_init`, `body_decoder_init` and `h3_pool_init` (passive:
 | `h3_listener_stats` | **Drop.** `h3_listener_open_requests` answers what callers ask; the stats of each protocol count different things. | — |
 | `h3_listener_error` → `h3_listener_failure` | **Drop.** It returns the `Error` itself, not the detail behind one, which is what every `*_failure` returns. | — |
 
-## 4. Step 2 commits
+## 4. How plan 035 applied it
 
-One commit per area, each `refactor!:` (renames, shape changes) or `feat!:`
-(renames with additions) with a `BREAKING CHANGE:` footer listing its renames:
-transport (`resolve_destroy`, `dial_wait`, `accept_tls_wait`, the drive
-rule), HTTP/1.1, HTTP/2, HTTP/3, websocket, unified server and client, coding
-and deferred (with the ticket key alias). Each updates its tests and adds its
-rows to one "Renamed in 035" table in docs/migration.md. Then
-`task api:update`: the snapshot diff shows exactly the names of sections 2
-and 3.
+One commit per area (transport; deferred and keys; HTTP/2; websocket; the
+unified client; HTTP/3; the HTTP/1.1 client; the HTTP/1.1 server), each
+`refactor!:` or `feat!:` with a `BREAKING CHANGE:` footer naming its renames
+and surf's call sites. docs/migration.md's "One naming scheme (plan 035)"
+lists every change for consumers. The public snapshot (`api/async.txt`)
+changed by exactly the 36 renames of section 2, the four signature changes
+(`h1_exchange_sent`, `h1_exchange_failure`, `h1_exchange_detach`,
+`h1_server_shutdown`) and eight new names: `dial_wait`, `accept_tls_wait`,
+`h1_exchange_cancel`, `H1_Failure`, `h1_server_cancel`, `h1_request_defer`,
+`h3_listener_cancel`, `h3_tunnel_destroy`.
