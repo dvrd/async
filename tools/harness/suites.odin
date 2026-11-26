@@ -931,6 +931,10 @@ test_main :: proc() {
 		quit(2)
 	}
 
+	if !root_names_valid(root) {
+		quit(2)
+	}
+
 	suites := select_suites(root, selected, unit, e2e)
 
 	if len(suites) == 0 {

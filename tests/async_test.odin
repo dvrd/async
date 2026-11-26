@@ -9,9 +9,12 @@ import credential_store "tls/credentials/store"
 import "budget"
 import http_api "http"
 import exchange_api "http/exchange"
+import http2_api "http/v2"
+import http3_api "http/v3"
 import offload_api "offload"
 import owned_api "owned"
 import signal_api "signal"
+import websocket_api "websocket"
 
 // A name missing from src/async.odin fails to compile here; a name that
 // aliases a different declaration fails the type checks.
@@ -238,4 +241,22 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	general: tls_api.General_Error = TLS_General_Error.Cancelled
 	testing.expect(t, general == .Cancelled)
 	testing.expect(t, tls_api.General_Error.Invalid_Config == TLS_General_Error.Invalid_Config)
+}
+
+// The protocol errors that H2_Failure, H3_Failure, WS_Close, WS_Refusal and
+// ws_dial_failure carry have root names.
+@(test)
+root_names_the_protocol_errors_of_its_failures :: proc(t: ^testing.T) {
+	engine: http2_api.Error = H2_Engine_Error{}
+	h2: H2_Failure = {engine = engine}
+	client: http3_api.Client_Error = H3_Client_Error(0)
+	h3: H3_Failure = {client = client}
+	frame: websocket_api.Frame_Error = WS_Frame_Error(0)
+	message: websocket_api.Message_Error = WS_Message_Error{}
+	upgrade: websocket_api.Upgrade_Error = WS_Upgrade_Error(0)
+	closed: WS_Close = {frame = frame, message = message, upgrade = upgrade}
+	refusal: WS_Refusal = {upgrade = upgrade}
+	_ = h2
+	testing.expect(t, h3.client == client)
+	testing.expect(t, closed.frame == frame && closed.upgrade == upgrade && refusal.upgrade == upgrade)
 }

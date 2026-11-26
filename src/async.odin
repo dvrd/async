@@ -13,9 +13,12 @@ import credential_store "tls/credentials/store"
 import "budget"
 import http_api "http"
 import exchange_api "http/exchange"
+import http2_api "http/v2"
+import http3_api "http/v3"
 import offload_api "offload"
 import owned_api "owned"
 import signal_api "signal"
+import websocket_api "websocket"
 
 // runtime/reactor.odin
 Direction :: rt.Direction
@@ -369,3 +372,19 @@ http_request_body_allowed :: http_api.request_body_allowed
 
 // tls/api.odin
 TLS_General_Error :: tls_api.General_Error
+
+// ---- Protocol errors that root failures carry ----
+// H2_Failure.engine, H3_Failure.client, WS_Close, WS_Refusal and
+// ws_dial_failure hand a caller these; the harness fails a root declaration
+// that uses a capsule type without a root name.
+
+// http/v2
+H2_Engine_Error :: http2_api.Error
+
+// http/v3
+H3_Client_Error :: http3_api.Client_Error
+
+// websocket
+WS_Frame_Error :: websocket_api.Frame_Error
+WS_Message_Error :: websocket_api.Message_Error
+WS_Upgrade_Error :: websocket_api.Upgrade_Error
