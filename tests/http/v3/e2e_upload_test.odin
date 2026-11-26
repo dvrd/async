@@ -412,6 +412,37 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
 }
 
+// A response stream the server resets (a failing handler or producer): the
+// client keeps the reset's code in client_result's reset_code, which the
+// transport forgets once the stream is reaped; an exchange that ends normally
+// carries none.
+@(test)
+e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+
+	for target in ([?]string{"/fail", "/pfail/0", "/pfail/3000"}) {
+		e2e_exchange(f, pool, {method = "GET", target = target, max_response_bytes = 1 << 20}, result = result)
+		testing.expectf(t, result.error == .Protocol, "%s: %v %q", target, result.error, e2e_reason(result))
+		code, reset := result.reset_code.?
+		testing.expectf(t, reset && code == u64(Error_Code.H3_Internal_Error), "%s: reset code %v (%q)", target, result.reset_code, e2e_reason(result))
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
+		testing.expectf(t, result.error == .None && result.reset_code == nil, "%s: the next exchange: %v reset code %v", target, result.error, result.reset_code)
+	}
+}
+
 // Scenario 2c: a request the server answers before reading its upload (431
 // for the field section): the response arrives and the lane goes on.
 @(test)

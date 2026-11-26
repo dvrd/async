@@ -76,6 +76,8 @@ Client_Result :: struct {
 	reason_len:                          int,
 	altsvc:                              [160]u8,
 	altsvc_len:                          int,
+	// The peer's RESET_STREAM error code when it reset the response stream.
+	reset_code:                          Maybe(u64),
 }
 
 Pool_Slot :: struct {
@@ -140,6 +142,9 @@ Client_Stream :: struct {
 	id:                                          u64,
 	n, parsed:                                   int,
 	buf:                                         [8192]u8,
+	// The peer's RESET_STREAM error code, once it reset this stream. Kept
+	// here because the transport forgets the stream once it is reaped.
+	reset_code:                                  Maybe(u64),
 }
 
 Client :: struct {
@@ -252,6 +257,9 @@ Client :: struct {
 	have_status:                                                                  bool,
 	dead:                                                                         bool,
 	err:                                                                          Client_Error,
+	// The peer's RESET_STREAM error code when it reset the current request's
+	// stream (client_result's reset_code).
+	reset_code:                                                                   Maybe(u64),
 	handshakes:                                                                   int,
 	requests:                                                                     int,
 	next_bidi:                                                                    u64,
@@ -827,6 +835,7 @@ client_result :: proc(c: ^Client) -> Client_Result {
 	}
 
 	result.rejected = c.err == .Request_Rejected
+	result.reset_code = c.reset_code
 
 	if c.shutdown.received {
 		result.goaway = c.shutdown.received_id
@@ -1125,6 +1134,7 @@ client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.
 	c.trailer_bytes = 0
 	c.err = .None
 	c.reason_len = 0
+	c.reset_code = nil
 	// Nothing of the previous exchange is reported for this one, whichever
 	// way it ends.
 	c.request_on_wire = false
@@ -2737,6 +2747,10 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 	s.connect_backpressure = false
 
 	if conn.receive_reset(&c.transport, s.id) {
+		if code, ok := conn.receive_reset_error(&c.transport, s.id); ok {
+			s.reset_code = code
+			t.stream.reset_code = code
+		}
 		t.stream.cancelled = true
 		s.discard = true
 		return true, true
@@ -3219,6 +3233,10 @@ Connect_Stream :: struct {
 	input_n, output_n, output_at:                                 int,
 	remote_fin, local_fin, fin_sent, cancelled, failed, accepted: bool,
 	app_done, dropped:                                            bool,
+	// A client tunnel's: the peer's RESET_STREAM error code, once it reset the
+	// stream (cancelled is set then too). Kept here: the transport forgets the
+	// stream once it is reaped.
+	reset_code:                                                   Maybe(u64),
 	// The peer opened this stream or has sent on it.
 	peer_known:                                                   bool,
 	frame_remaining, frame_type:                                  u64,

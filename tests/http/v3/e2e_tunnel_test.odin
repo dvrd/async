@@ -201,6 +201,11 @@ e2e_tunnel_half_close_and_reset_each_way :: proc(t: ^testing.T) {
 		// write (Protocol); otherwise as Cancelled. Either ends only the tunnel.
 		testing.expectf(t, !r.timed_out && (r.error == .Cancelled || r.error == .Protocol || r.read_status == .Cancelled || r.write_status == .Cancelled), "server reset after %d: error %v read %v write %v received %d ended %v", size, r.error, r.read_status, r.write_status, r.received, r.ended)
 		testing.expectf(t, r.received <= size && r.bad_at < 0 && !r.ended, "server reset after %d: received %d bad at %d ended %v", size, r.received, r.bad_at, r.ended)
+		if r.read_status == .Cancelled && !tunnel.stream.failed {
+			// The read saw the peer's reset: its code stays on the stream.
+			code, reset := tunnel.stream.reset_code.?
+			testing.expectf(t, reset && code == u64(Error_Code.H3_Request_Cancelled), "server reset after %d: reset code %v", size, tunnel.stream.reset_code)
+		}
 		client_connect_abort(tunnel)
 		e2e_tunnel_request(t, &x, "after a server reset")
 	}
