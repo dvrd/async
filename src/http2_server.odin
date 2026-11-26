@@ -2238,6 +2238,12 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 h2_server_close_all :: proc(s: ^H2_Server) {
 	for st in s._requests {
 		if st != nil && !st.request.closed {
+			if t := st.tunnel; t != nil && t.closed && !t.remote_reset && !t.reset_sent {
+				// The tunnel ended both ways in this pass, before
+				// h2_server_outputs saw it: a clean close, not a reset.
+				h2_server_close(s, st, false)
+				continue
+			}
 			if s._driver.engine_ready && !s._driver.aborted {
 				_ = http2.connection_reset(&s._driver.engine, st.handle, .Cancel)
 			}
