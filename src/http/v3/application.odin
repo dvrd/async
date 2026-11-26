@@ -23,6 +23,8 @@ Server_Request :: struct {
 	peer:                      net.Endpoint,
 	deadline:                  time.Time,
 	method, target, authority: string,
+	// :scheme as the client sent it; empty for a CONNECT without :protocol.
+	scheme:                    string,
 	headers:                   []Field,
 	body:                      []u8,
 	user_data:                 rawptr,
@@ -735,6 +737,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				case ":authority":
 					slot.request.authority = field.value
 				case ":scheme":
+					slot.request.scheme = field.value
 				case ":protocol":
 					slot.request.protocol = field.value
 				case:

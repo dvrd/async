@@ -157,6 +157,44 @@ TRAILER_FIELDS :: 32
 TRAILER_FIELD_BYTES :: 4096
 RESPONSE_WIRE :: 8192
 
+// A Live_Config with every field at its documented default: a 30 s idle
+// timeout, handshake and request budgets, LISTENER_CONNECTIONS connections and
+// REQUEST_FIELDS fields of REQUEST_FIELD_BYTES octets per request. endpoint and
+// credentials are unset: a listener needs both.
+listener_config_default :: proc() -> Live_Config {
+	return {
+		idle = {timeout = 30 * time.Second},
+		handshake_timeout = 30 * time.Second,
+		request_timeout = 30 * time.Second,
+		max_connections = LISTENER_CONNECTIONS,
+		max_request_fields = REQUEST_FIELDS,
+		max_request_field_bytes = REQUEST_FIELD_BYTES,
+	}
+}
+
+// Whether listener_listen and live_prepare accept config: credentials set,
+// every bound and policy in range. Whether a socket is already bound is not
+// part of the configuration and is not checked here.
+live_config_valid :: proc(config: Live_Config) -> bool {
+	return(
+		request_phases_valid(config.request_phases) &&
+		request_field_limits_valid(config) &&
+		config.max_connections >= 0 &&
+		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
+		config.max_connections_per_address >= 0 &&
+		config.retry_above >= 0 &&
+		idle_config_valid(config.idle) &&
+		config.handshake_timeout >= 0 &&
+		config.endpoint.port >= 0 &&
+		config.endpoint.port <= 65535 &&
+		config.credentials != nil &&
+		reset_config_valid(config.reset, config.retry) &&
+		live_early_policy_valid(config.tickets, config.early_request_policy) &&
+		tls.client_auth_config_valid(config.client_auth) &&
+		qpack_config_valid(config.qpack) \
+	)
+}
+
 request_field_limits_valid :: proc(config: Live_Config) -> bool {
 	return(
 		config.max_request_fields >= 0 &&
@@ -519,17 +557,7 @@ live_listen :: proc(state: ^Live) -> (port: int, ok: bool) {
 // QUIC handshake state, QPACK and the server's unidirectional stream preambles.
 // A listener prepares each admitted peer this way and lends it its own socket.
 live_prepare :: proc(state: ^Live) -> bool {
-	if state == nil ||
-	   !request_phases_valid(state.config.request_phases) ||
-	   !idle_config_valid(state.config.idle) ||
-	   !request_field_limits_valid(state.config) ||
-	   state.config.handshake_timeout < 0 ||
-	   state.config.credentials == nil ||
-	   !reset_config_valid(state.config.reset, state.config.retry) ||
-	   !live_early_policy_valid(state.config.tickets, state.config.early_request_policy) ||
-	   !tls.client_auth_config_valid(state.config.client_auth) ||
-	   state.config.endpoint.port < 0 ||
-	   state.config.endpoint.port > 65535 {
+	if state == nil || !live_config_valid(state.config) {
 		return false
 	}
 
@@ -2337,23 +2365,9 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 }
 
 listener_listen :: proc(s: ^Listener) -> (int, bool) {
-	if s == nil ||
-	   !request_phases_valid(s.config.request_phases) ||
-	   !request_field_limits_valid(s.config) ||
-	   s.config.max_connections_per_address < 0 ||
-	   s.config.retry_above < 0 ||
-	   // What live_prepare would refuse for every connection is refused here,
-	   // once, instead of dropping each Initial in silence.
-	   !idle_config_valid(s.config.idle) ||
-	   s.config.handshake_timeout < 0 ||
-	   s.config.endpoint.port < 0 ||
-	   s.config.endpoint.port > 65535 ||
-	   s.config.credentials == nil ||
-	   !reset_config_valid(s.config.reset, s.config.retry) ||
-	   !live_early_policy_valid(s.config.tickets, s.config.early_request_policy) ||
-	   !tls.client_auth_config_valid(s.config.client_auth) ||
-	   !qpack_config_valid(s.config.qpack) ||
-	   s.have_socket {
+	// What live_prepare would refuse for every connection is refused here,
+	// once, instead of dropping each Initial in silence.
+	if s == nil || !live_config_valid(s.config) || s.have_socket {
 		return 0, false
 	}
 
@@ -2361,10 +2375,6 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 
 	if capacity == 0 {
 		capacity = LISTENER_CONNECTIONS
-	}
-
-	if capacity < 1 || capacity > MAX_LISTENER_CONNECTIONS {
-		return 0, false
 	}
 
 	s.allocator = context.allocator
@@ -2469,23 +2479,156 @@ listener_close :: proc(s: ^Listener) {
 	}
 }
 LISTENER_RECEIVE_STEPS :: 32
+// The longest listener_next_wait reports while any connection is held.
+LISTENER_MAX_WAIT :: time.Second
 
 // Each turn makes touched-peer and timer progress per receive, then services
 // every sender before yielding. TLS setup attempts still end the turn early.
 listener_step :: proc(s: ^Listener) -> bool {
-	for index in 0 ..< LISTENER_RECEIVE_STEPS {
-		alive, consumed, attempted := listener_step_once(s, index == LISTENER_RECEIVE_STEPS - 1)
+	alive, _ := listener_step_drained(s)
 
-		if !alive {
-			return false
+	return alive
+}
+
+// listener_step that also reports whether the socket was drained: the turn
+// ended because a receive found nothing. A turn that stopped after
+// LISTENER_RECEIVE_STEPS datagrams or a TLS setup attempt may have left
+// datagrams queued; step again before waiting on the socket.
+listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
+	for index in 0 ..< LISTENER_RECEIVE_STEPS {
+		step_alive, consumed, attempted := listener_step_once(s, index == LISTENER_RECEIVE_STEPS - 1)
+
+		if !step_alive {
+			return false, false
 		}
 
-		if !consumed || attempted {
-			return true
+		if !consumed {
+			return true, true
+		}
+
+		if attempted {
+			return true, false
 		}
 	}
 
-	return true
+	return true, false
+}
+
+// The listener's socket, borrowed: listener_close still closes it. ok is
+// false before listener_listen succeeds and after listener_close.
+listener_socket :: proc(s: ^Listener) -> (socket: net.UDP_Socket, ok: bool) {
+	if s == nil || !s.have_socket {
+		return {}, false
+	}
+
+	return s.socket, true
+}
+
+// How long the listener may sleep before its next timer is due, for a caller
+// that waits on listener_socket instead of stepping in a loop. armed is false
+// when no timer is set: only a datagram needs a step. write: a connection
+// holds a datagram the socket would not take; wait for the socket to become
+// writable too. Every connection timer is counted (QUIC loss and idle timers,
+// the handshake flight, handshake and closing deadlines, the pre-adoption idle
+// clock, request phase and handler deadlines, request deadlines and CONNECT
+// closing deadlines); while any connection is held the wait is capped at
+// LISTENER_MAX_WAIT. A dead connection is due now: the next step frees it.
+listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: bool) {
+	if s == nil || !s.have_socket {
+		return 0, false, false
+	}
+
+	now := transport_now()
+	wall := time.now()
+	earliest := i64(max(i64))
+	held := false
+
+	note :: proc(earliest: ^i64, at: i64) {
+		if at < earliest^ {
+			earliest^ = at
+		}
+	}
+	note_time :: proc(earliest: ^i64, now: i64, wall, at: time.Time) {
+		if at == (time.Time{}) {
+			return
+		}
+		left := i64(time.diff(wall, at) / time.Millisecond)
+		note(earliest, now + max(left, 0))
+	}
+
+	for p in s.peers {
+		if p == nil {
+			continue
+		}
+
+		held = true
+
+		if p.pending_output.n > 0 {
+			write = true
+		}
+
+		if p.dead {
+			note(&earliest, now)
+			continue
+		}
+
+		established := p.adopted || p.early_started
+
+		if p.timeout_closing && !p.adopted {
+			note(&earliest, p.timeout_until)
+			if p.timeout_sent {
+				note(&earliest, p.timeout_last_sent + 1000)
+			}
+		}
+
+		if established {
+			timer := conn.timer(&p.transport, now)
+
+			if timer.armed {
+				note(&earliest, timer.at)
+			}
+		} else if p.idle.initialized {
+			if at, idle_armed := clock.deadline(&p.idle, 1000); idle_armed {
+				note(&earliest, at)
+			}
+		}
+
+		if !p.complete && p.idle.initialized {
+			note(&earliest, p.handshake_deadline)
+		}
+
+		if !p.adopted && p.validated && p.flight_at != 0 {
+			note(&earliest, p.flight_at + p.flight_pto)
+		}
+
+		for &slot in p.in_streams {
+			if !slot.used || slot.released {
+				continue
+			}
+
+			if p.config.request_phases.enabled {
+				if slot.phase != .None && slot.phase != .Tunnel && slot.phase != .Terminal {
+					note(&earliest, slot.phase_until)
+				}
+			} else if slot.opened && !slot.extended {
+				note_time(&earliest, now, wall, slot.request.deadline)
+			}
+
+			if slot.connect != nil {
+				note_time(&earliest, now, wall, slot.connect.closing_deadline)
+			}
+		}
+	}
+
+	if held {
+		note(&earliest, now + i64(LISTENER_MAX_WAIT / time.Millisecond))
+	}
+
+	if earliest == max(i64) {
+		return 0, false, write
+	}
+
+	return time.Duration(max(earliest - now, 0)) * time.Millisecond, true, write
 }
 
 listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, attempted: bool) {

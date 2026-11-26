@@ -11,6 +11,7 @@ import clock "shared:async/quic/idle"
 import "core:mem"
 import "shared:async/quic"
 import "shared:async/quic/conn"
+import "shared:async/quic/harness"
 import "core:time"
 
 // QUIC HTTP/3 client over core:net/quic and this package's QPACK.
@@ -400,6 +401,116 @@ pool_pick :: proc(
 	}
 
 	return -1, false
+}
+
+// Whether a request with these keys would reuse a lane now, without changing
+// the pool: pool_pick's match (origin, port, QPACK, ECN, roots identity, client
+// credentials and their generation, tunnel room) and its health check, read
+// only. Unlike pool_pick it drains no lane, hands out no slot and runs no
+// lane's timers: idle expiry is read from the clock. A lane with an exchange in
+// flight does not count. The credential generation is taken as pool_admit
+// takes it (a lease acquired, or retained from request.client_credential_lease,
+// then released). Use it to decide whether a request needs its name resolved.
+pool_lookup :: proc(
+	pool: ^Pool,
+	name: string,
+	port: int,
+	request: Client_Request,
+	roots: []^x509.Certificate,
+	tunnel := false,
+) -> bool {
+	if pool == nil || pool.draining || len(name) == 0 || len(name) > 256 || port <= 0 {
+		return false
+	}
+
+	limit := pool.config.max_lanes
+	if limit == 0 {
+		limit = DEFAULT_POOL_LANES
+	}
+	if limit < 1 || limit > POOL_CAP {
+		return false
+	}
+
+	generation: u64
+
+	if request.client_credentials != nil {
+		pin: credential_store.Lease
+		pin_error: credential_store.Error
+
+		if request.client_credential_lease != nil {
+			pin, pin_error = credential_store.retain(request.client_credentials, request.client_credential_lease^)
+		} else {
+			pin, pin_error = credential_store.acquire(request.client_credentials)
+		}
+
+		if pin_error.kind != .None {
+			return false
+		}
+
+		lease_generation, lease_error := credential_store.lease_generation(request.client_credentials, pin)
+		_ = credential_store.release(request.client_credentials, &pin)
+
+		if lease_error.kind != .None {
+			return false
+		}
+
+		generation = lease_generation
+	} else if request.client_credential_lease != nil {
+		return false
+	}
+
+	roots_identity := tls.quic_roots_identity(roots)
+	now := transport_now()
+
+	for i in 0 ..< limit {
+		slot := &pool.slots[i]
+		if !slot.used ||
+		   slot.port != port ||
+		   slot.qpack != request.qpack ||
+		   slot.ecn != request.ecn ||
+		   slot.roots_identity != roots_identity ||
+		   slot.client_credentials != request.client_credentials ||
+		   slot.credential_generation != generation ||
+		   string(slot.origin[:slot.origin_len]) != name {
+			continue
+		}
+
+		c := slot.client
+
+		if c == nil || c.dead || !c.authed || c.request_queued {
+			continue
+		}
+
+		if tunnel && client_tunnels_full(c) {
+			continue
+		}
+
+		if client_idle_expired(c, now) {
+			continue
+		}
+
+		if client_accepts_new(c) && client_stream_budget(c) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// client_timing_tick's expiry test without its side effects.
+client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
+	if c.adopted || c.early_started {
+		t := &c.transport
+		if !t.initialized || t.idle_expired {
+			return true
+		}
+		if t.phase == .Closed || t.phase == .Draining || t.phase == .Failed || t.want_close {
+			return false
+		}
+		return clock.expired(&t.idle, harness.base_pto(&t.model), now)
+	}
+
+	return clock.expired(&c.idle, 1000, now)
 }
 
 pool_close :: proc(pool: ^Pool) {
@@ -2865,6 +2976,39 @@ client_connect_settings :: proc(c: ^Client) -> bool {
 }
 // Removes a gracefully finished handle without issuing RESET_STREAM. Stream
 // tombstones remain in the client so late FIN/DATA cannot become another request.
+// The tunnel belongs to a live lane: pool_connect_open succeeded and neither
+// side has detached it.
+client_connect_open :: proc(t: ^Client_Connect) -> bool {
+	return t != nil && t.owner != nil
+}
+
+// The tunnel's byte stream, for connect_read, connect_write and
+// connect_stream_status.
+client_connect_stream :: proc(t: ^Client_Connect) -> ^Connect_Stream {
+	if t == nil {
+		return nil
+	}
+
+	return &t.stream
+}
+
+// The final response status and its regular fields (pseudo-fields left out),
+// once the server answered; zero and nil before. The fields live in t.
+client_connect_headers :: proc(t: ^Client_Connect) -> (status: int, headers: []Field) {
+	if t == nil || !t.ready {
+		return 0, nil
+	}
+
+	fields := t.headers[:t.header_count]
+	first := 0
+
+	for first < len(fields) && len(fields[first].name) > 0 && fields[first].name[0] == ':' {
+		first += 1
+	}
+
+	return t.status, fields[first:]
+}
+
 client_connect_detach :: proc(t: ^Client_Connect) {
 	if t == nil {
 		return
@@ -2999,6 +3143,12 @@ connect_finish :: proc(s: ^Connect_Stream) -> Connect_IO_Status {
 	return .None
 }
 connect_reset :: proc(s: ^Connect_Stream) {
+	connect_reset_code(s, u64(Error_Code.H3_Request_Cancelled))
+}
+
+// connect_reset with the application error code sent in RESET_STREAM and
+// STOP_SENDING.
+connect_reset_code :: proc(s: ^Connect_Stream, code: u64) {
 	if s == nil {
 		return
 	}
@@ -3011,11 +3161,43 @@ connect_reset :: proc(s: ^Connect_Stream) {
 	// for a stream-state error of the connection (see client_exchange_error).
 	if s.transport != nil {
 		if s.peer_known {
-			_ = conn.stop_sending_with_error(s.transport, s.id, u64(Error_Code.H3_Request_Cancelled))
+			_ = conn.stop_sending_with_error(s.transport, s.id, code)
 		}
 
-		_ = conn.reset_stream_with_error(s.transport, s.id, u64(Error_Code.H3_Request_Cancelled))
+		_ = conn.reset_stream_with_error(s.transport, s.id, code)
 	}
+}
+
+// A tunnel's state without reaching into its fields. readable: octets
+// connect_read returns now. writable: octets a loop of connect_write accepts
+// now, counting the compaction connect_write does and the frame header each
+// call spends. remote_fin: the peer ended its side (input may still be
+// readable). cancelled: the stream was reset, either way.
+connect_stream_status :: proc(s: ^Connect_Stream) -> (readable, writable: int, remote_fin, cancelled: bool) {
+	if s == nil {
+		return 0, 0, false, true
+	}
+
+	readable = s.input_n
+	remote_fin = s.remote_fin
+	cancelled = s.cancelled || s.transport == nil
+
+	if cancelled || s.failed || s.local_fin {
+		return
+	}
+
+	// connect_write compacts the queue first, then frames at most 1024 octets
+	// a call into the room left after a 4-octet allowance.
+	room := len(s.output) - (s.output_n - s.output_at)
+
+	for room > 4 {
+		count := min(1024, room - 4)
+		length, _ := varint_size(u64(count))
+		writable += count
+		room -= count + 1 + length
+	}
+
+	return
 }
 connect_flush :: proc(s: ^Connect_Stream) -> bool {
 	if s.cancelled || s.failed || s.transport == nil {
