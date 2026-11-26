@@ -40,6 +40,7 @@ H3E_Route :: enum {
 	Gzip,
 	Slow,
 	Timer,
+	Bulk,
 }
 
 H3E_Tunnel_Seen :: struct {
@@ -87,6 +88,9 @@ H3E_App :: struct {
 	// carried the listener's allocator.
 	open_seen:   int,
 	allocator:   bool,
+	// The /bulk tunnel: bytes echoed, and whether it finished.
+	bulk_echoed:   int,
+	bulk_finished: bool,
 }
 
 // One request's handler state, in request.user.
@@ -105,6 +109,10 @@ H3E_Req :: struct {
 	out:       [128]u8,
 	out_at:    int,
 	out_len:   int,
+	// /bulk: the bytes read and not yet echoed.
+	bulk:      [4096]u8,
+	bulk_at:   int,
+	bulk_len:  int,
 }
 
 h3e_route :: proc(path: string) -> H3E_Route {
@@ -127,6 +135,8 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Slow
 	case "/timer":
 		return .Timer
+	case "/bulk":
+		return .Bulk
 	}
 
 	return .Unknown
@@ -348,6 +358,14 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			return .Done
 		}
 		h3e_submit(q, 5, transmute([]u8)string("slow\n"))
+	case .Bulk:
+		if !q.accepted {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+				return .Done
+			}
+			q.accepted = true
+			async.h3_tunnel_attach(&q.tunnel, h3e_bulk_step, q)
+		}
 	case .Timer:
 		if !q.accepted {
 			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
@@ -493,6 +511,36 @@ h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
 			}
 		}
 		return
+	}
+}
+
+// The /bulk tunnel's step: echoes every byte as it comes, finishes after the
+// peer did. It never asks for a wake-up: only the tunnel's readiness steps it.
+h3e_bulk_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Result {
+	q := cast(^H3E_Req)user
+	app := q.app
+	for {
+		for q.bulk_at < q.bulk_len {
+			n, error := async.h3_tunnel_write(t, q.bulk[q.bulk_at:q.bulk_len])
+			if error.kind != .None {
+				return .Waiting
+			}
+			q.bulk_at += n
+			app.bulk_echoed += n
+		}
+		q.bulk_at, q.bulk_len = 0, 0
+		n, error := async.h3_tunnel_read(t, q.bulk[:])
+		if n > 0 {
+			q.bulk_len = n
+			continue
+		}
+		if error.kind == .Peer_Closed && !q.finished {
+			if async.h3_tunnel_finish(t).kind == .None {
+				q.finished = true
+				app.bulk_finished = true
+			}
+		}
+		return .Waiting
 	}
 }
 

@@ -10,6 +10,7 @@ package async_e2e
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -363,6 +364,10 @@ H3C_Tunnel :: struct {
 	end:       async.Error,
 	steps:     int,
 	off_task:  int,
+	// /bulk: the bytes to send, how many went, and the echo.
+	bulk:      []u8,
+	sent:      int,
+	echo:      [dynamic]u8,
 	done:      sync.Sema,
 }
 
@@ -397,6 +402,37 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 	return .Waiting
 }
 
+// The /bulk tunnel's step: writes all of c.bulk as room allows, reads the
+// echo, finishes once everything went. It never asks for a wake-up.
+h3c_bulk_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.Resume_Result {
+	c := cast(^H3C_Tunnel)user
+	c.steps += 1
+	for c.sent < len(c.bulk) {
+		n, error := async.h3_tunnel_write(tunnel, c.bulk[c.sent:])
+		if error.kind != .None {
+			break
+		}
+		c.sent += n
+	}
+	buffer: [4096]u8
+	for {
+		n, error := async.h3_tunnel_read(tunnel, buffer[:])
+		if n > 0 {
+			append(&c.echo, ..buffer[:n])
+			continue
+		}
+		if error.kind != .Pending && error.kind != .None && c.end.kind == .None {
+			c.end = error
+		}
+		break
+	}
+	if !c.finished && c.sent == len(c.bulk) {
+		c.finished = async.h3_tunnel_finish(tunnel).kind == .None
+	}
+
+	return .Waiting
+}
+
 h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H3C_Tunnel)data
 	if !c.opened {
@@ -412,7 +448,7 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.error = error
 			return .Done
 		}
-		async.h3_tunnel_attach(&c.tunnel, h3c_tunnel_step, c)
+		async.h3_tunnel_attach(&c.tunnel, h3c_bulk_step if c.path == "/bulk" else h3c_tunnel_step, c)
 	}
 	if c.status == 0 {
 		c.status, _ = async.h3_tunnel_response(&c.tunnel)
@@ -435,13 +471,15 @@ h3c_tunnel_done :: proc(data: rawptr) {
 	sync.post(&c.done)
 }
 
-h3c_tunnel_run :: proc(c: ^H3C_Tunnel, app: ^H3E_App, pool: ^async.H3_Pool, roots: ^async.Root_Pool, path: string) {
+h3c_tunnel_run :: proc(c: ^H3C_Tunnel, app: ^H3E_App, pool: ^async.H3_Pool, roots: ^async.Root_Pool, path: string, bulk: []u8 = nil) {
 	c^ = {
 		r     = app.r,
 		pool  = pool,
 		roots = roots,
 		port  = app.port,
 		path  = path,
+		bulk  = bulk,
+		echo  = make([dynamic]u8, 0, len(bulk), runtime.heap_allocator()),
 	}
 	c.task = {
 		data    = c,
@@ -488,6 +526,54 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.step.echoed, 10)
 	testing.expect(t, app.step.finished, "the server's step finished")
 	testing.expect_value(t, app.resets, 0)
+}
+
+H3C_BULK :: 256 * 1024
+
+// 256 KiB each way through raw HTTP/3 tunnels, far more than a tunnel's
+// queues hold, with steps on both sides that never ask for a wake-up: a read
+// that frees input under backpressure, and room that comes back as the
+// output drains, step the tunnels on by themselves.
+@(test)
+h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {}, runtime.heap_allocator()).kind == .None)
+	bulk := h3c_pattern(H3C_BULK)
+	defer delete(bulk, runtime.heap_allocator())
+
+	c := new(H3C_Tunnel)
+	defer free(c)
+	start := time.tick_now()
+	h3c_tunnel_run(c, &app, pool, &roots, "/bulk", bulk)
+	finished := sync.sema_wait_with_timeout(&c.done, 20 * time.Second)
+	took := time.tick_since(start)
+	log.infof("256 KiB each way through an HTTP/3 tunnel: finished %v in %v, %d sent, %d echoed back, %d client steps", finished, took, c.sent, len(c.echo), c.steps)
+	if testing.expectf(t, finished, "the tunnel task finished (%d of %d sent, %d echoed)", c.sent, H3C_BULK, len(c.echo)) {
+		testing.expectf(t, c.error.kind == .None, "tunnel: %v", c.error)
+		testing.expect_value(t, c.status, 200)
+		testing.expect_value(t, c.sent, H3C_BULK)
+		testing.expect(t, len(c.echo) == H3C_BULK && string(c.echo[:]) == string(bulk), "the echo is the bulk, whole")
+		testing.expectf(t, c.end.kind == .Peer_Closed, "the server finished: %v", c.end)
+		testing.expect(t, c.finished, "the client finished")
+	}
+
+	async.h3_pool_close(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+	delete(c.echo)
+	if finished {
+		testing.expect_value(t, app.bulk_echoed, H3C_BULK)
+		testing.expect(t, app.bulk_finished, "the server's step finished")
+	}
 }
 
 // A server tunnel's step that only asks for a wake-up 200 ms away is stepped

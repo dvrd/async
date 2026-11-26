@@ -154,6 +154,9 @@ H3_Client_Tunnel :: struct {
 	_step_user:      rawptr,
 	_step_again:     bool,
 	_step_done:      bool,
+	// A read freed input or a write queued output: the lane needs another
+	// pass to take in what waits behind the input, or to send the output.
+	_again:          bool,
 	_readiness:      H3_Readiness,
 	_finished:       bool,
 	_reset_sent:     bool,
@@ -783,12 +786,8 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 		ended := false
 		if ready {
 			stream := http3.client_connect_stream(t._connect)
-			readable, writable, remote_fin, cancelled := http3.connect_stream_status(stream)
-			if t._finished {
-				writable = 0
-			}
-			readiness = {readable, writable, remote_fin, cancelled, false}
-			ended = cancelled || stream.fin_sent && remote_fin && readable == 0
+			readiness = h3_client_tunnel_readiness(t)
+			ended = readiness.cancelled || stream.fin_sent && readiness.remote_fin && readiness.readable == 0
 		}
 		sync.unlock(&p._mutex)
 
@@ -819,6 +818,12 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 						t._step_again = true
 					}
 				}
+				// What the step left is the readiness to compare with: a
+				// queue it emptied and the next pass refilled to the same
+				// count is a change.
+				sync.lock(&p._mutex)
+				t._readiness = h3_client_tunnel_readiness(t)
+				sync.unlock(&p._mutex)
 			}
 			if ended {
 				error := Error{}
@@ -831,8 +836,11 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 				return .Done
 			}
 		}
-		if !idle || t._step_again {
+		again := t._again
+		t._again = false
+		if !idle || t._step_again || again {
 			if pass == H3_PASSES - 1 {
+				t._again = t._again || again
 				return .Yield
 			}
 			continue
@@ -896,6 +904,11 @@ h3_client_tunnel_read :: proc(t: ^H3_Client_Tunnel, buffer: []u8) -> (int, Error
 	sync.lock(&p._mutex)
 	n, status := http3.connect_read(stream, buffer)
 	sync.unlock(&p._mutex)
+	if n > 0 {
+		// Room in the input: what the peer sent behind it is parsed on the
+		// next pass, which nothing else would ask for.
+		t._again = true
+	}
 	if status == .End {
 		// The peer's end, whether or not this side finished.
 		return 0, {kind = .Peer_Closed}
@@ -934,6 +947,8 @@ h3_client_tunnel_write :: proc(t: ^H3_Client_Tunnel, data: []u8) -> (int, Error)
 	if total == 0 && len(data) > 0 {
 		return 0, {kind = .Pending}
 	}
+	// The next pass sends it, and the room its flush returns steps the tunnel.
+	t._again = true
 
 	return total, {}
 }
@@ -956,6 +971,7 @@ h3_client_tunnel_finish :: proc(t: ^H3_Client_Tunnel) -> Error {
 		return h3_client_tunnel_error(t, status)
 	}
 	t._finished = true
+	t._again = true
 
 	return {}
 }
@@ -1569,6 +1585,18 @@ h3_wait :: proc(
 	}
 
 	return .Yield
+}
+
+// The open tunnel's readiness, under the pool's lock.
+@(private)
+h3_client_tunnel_readiness :: proc(t: ^H3_Client_Tunnel) -> H3_Readiness {
+	stream := http3.client_connect_stream(t._connect)
+	readable, writable, remote_fin, cancelled := http3.connect_stream_status(stream)
+	if t._finished {
+		writable = 0
+	}
+
+	return {readable, writable, remote_fin, cancelled, false}
 }
 
 // The server's answer, copied out of the tunnel.

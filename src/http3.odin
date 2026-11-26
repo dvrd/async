@@ -600,6 +600,11 @@ h3_server_tunnel_read :: proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error
 		return 0, error
 	}
 	n, status := http3.connect_read(rec.connect, buffer)
+	if n > 0 {
+		// Room in the input: what the peer sent behind it is parsed on the
+		// next listener step, which nothing else would ask for.
+		rec.listener._again = true
+	}
 	if status == .End {
 		// The peer's end, whether or not this side finished.
 		return 0, {kind = .Peer_Closed}
@@ -1227,6 +1232,10 @@ h3_run_changed :: proc(l: ^H3_Listener) -> bool {
 			ran = true
 			answered := rec.answered
 			h3_record_run(l, rec)
+			if rec.tunnel && rec.connect != nil {
+				// As after an attached step: compare with what it left.
+				rec.readiness = h3_record_readiness(rec, rec.connect)
+			}
 			if rec.answered && !answered {
 				// The capsule takes the answer at its next look at the request.
 				l._again = true
@@ -1391,14 +1400,8 @@ h3_duplex_resume :: proc(data: rawptr, endpoint: ^http3.Connect_Stream) -> http3
 	if rec.capsule != nil {
 		rec.connect = endpoint
 	}
-	readable, writable, remote_fin, cancelled := http3.connect_stream_status(endpoint)
-	readiness := H3_Readiness {
-		readable   = readable,
-		writable   = writable,
-		remote_fin = remote_fin,
-		cancelled  = cancelled,
-		closed     = rec.request.closed,
-	}
+	readiness := h3_record_readiness(rec, endpoint)
+	remote_fin := readiness.remote_fin
 	changed := readiness != rec.readiness
 	rec.readiness = readiness
 
@@ -1420,6 +1423,9 @@ h3_duplex_resume :: proc(data: rawptr, endpoint: ^http3.Connect_Stream) -> http3
 					l._again = true
 				}
 			}
+			// What the step left is the readiness to compare with: a queue it
+			// emptied and the next step refilled to the same count is a change.
+			rec.readiness = h3_record_readiness(rec, endpoint)
 		}
 	} else if changed {
 		rec.dirty = true
@@ -1431,6 +1437,14 @@ h3_duplex_resume :: proc(data: rawptr, endpoint: ^http3.Connect_Stream) -> http3
 	}
 
 	return .Pending
+}
+
+// A tunnel's readiness as its stream callback compares it.
+@(private)
+h3_record_readiness :: proc(rec: ^H3_Record, endpoint: ^http3.Connect_Stream) -> H3_Readiness {
+	readable, writable, remote_fin, cancelled := http3.connect_stream_status(endpoint)
+
+	return {readable = readable, writable = writable, remote_fin = remote_fin, cancelled = cancelled, closed = rec.request.closed}
 }
 
 @(private)
