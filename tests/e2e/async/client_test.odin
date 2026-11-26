@@ -8,7 +8,6 @@ package async_e2e
 import "base:runtime"
 import "core:fmt"
 import "core:log"
-import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -249,16 +248,12 @@ uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocol
 	us_runtime(r)
 	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
-	port := us_shared_port()
-	quic := port if .H3 in protocols else 0
 	config := async.Server_Config {
-		endpoint  = {net.IP4_Loopback, port},
 		tls       = us_tls(&site.app),
 		protocols = protocols,
-		quic_port = quic,
 	}
 
-	return us_start(t, &site.app, r, config)
+	return us_start_shared(t, &site.app, r, config)
 }
 
 uc_site_stop :: proc(t: ^testing.T, site: ^UC_Site) {

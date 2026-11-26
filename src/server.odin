@@ -75,6 +75,11 @@ Server_Config :: struct {
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
 	http3:             H3_Listen_Config,
+	// Accept websockets (server_websocket_accept) over HTTP/2 and HTTP/3 too:
+	// sets http2.enable_connect_protocol and http3.enable_connect_protocol, so
+	// the server advertises extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1
+	// upgrades need nothing.
+	websocket:         bool,
 	// Allocates connection records, connection tasks and request records. Zero
 	// is context.allocator at server_begin. It must be usable from any worker.
 	allocator:         mem.Allocator,
@@ -99,6 +104,12 @@ Server_Request :: struct {
 	_closed:   bool,
 	_reset:    bool,
 	_exchange: ^Exchange_Body,
+	// HTTP/1.1: the session server_websocket_accept answered with a 101; the
+	// connection binds it once the 101 is out.
+	_ws:       ^WS_Session,
+	// The answer to a refused websocket request.
+	_refusal:  Exchange_Body,
+	_refused:  bool,
 }
 
 // The answer side of a request: the same record as its Server_Request.
@@ -204,6 +215,8 @@ Server_Connection_Phase :: enum u8 {
 	Choose,
 	Serve_H1,
 	Serve_H2,
+	// A websocket session over the Stream an HTTP/1.1 101 handed over.
+	Serve_WS,
 	Close,
 	Abort,
 	Quiesce,
@@ -778,6 +791,84 @@ response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 	return {kind = .Unsupported}
 }
 
+// Answers a websocket request with a session: an HTTP/1.1 upgrade (101), or
+// an extended CONNECT over HTTP/2 or HTTP/3 (200; Server_Config.websocket must
+// be set so the server advertises it). It validates the handshake, applies
+// policy and initialises out as a server session with config: ws_accept_h1,
+// ws_accept_h2 or ws_accept_h3.
+//
+// The handler then keeps returning .Waiting; the session runs on the task that
+// owns the request (over HTTP/1.1 the connection binds it to the Stream once
+// the 101 is out). Once request_closed (the session ended, or the request was
+// reset), the handler calls ws_session_destroy(out) and returns .Done. out
+// must stay where it is until then.
+//
+// .Unsupported: the handshake or the policy refused the request, and the
+// server answered it (400, 403 or 426 with its headers); out is not
+// initialised, and the handler waits for request_closed as for any answer.
+// .Pending (HTTP/2): the tunnel's head could not be queued yet; call again
+// from the handler's next run.
+server_websocket_accept :: proc(
+	r: ^Server_Request,
+	w: ^Server_Response,
+	policy: WS_Accept_Policy,
+	out: ^WS_Session,
+	config: WS_Config,
+) -> Error {
+	if r == nil || w == nil || out == nil || r != &w._request {
+		return {kind = .Invalid_Config}
+	}
+	if request_closed(r) {
+		return {kind = .Closed}
+	}
+	refusal: WS_Refusal
+	error: Error
+	switch via in r._via {
+	case Server_H1:
+		refusal, error = ws_accept_h1(via.connection, via.request, policy, out, config)
+		if error.kind == .None && refusal.status == 0 {
+			r._ws = out
+		}
+	case Server_H2:
+		refusal, error = ws_accept_h2(via.server, via.request, policy, out, config)
+	case Server_H3:
+		refusal, error = ws_accept_h3(via.listener, via.request, policy, out, config)
+	case:
+		return {kind = .Invalid_Config}
+	}
+	if error.kind != .None || refusal.status == 0 {
+		return error
+	}
+	if answered := server_ws_refuse(w, refusal); answered.kind != .None {
+		return answered
+	}
+
+	return {kind = .Unsupported}
+}
+
+// Sends a websocket refusal as the request's answer, from the record's own
+// exchange.
+@(private)
+server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
+	refusal := answer
+	r := &w._request
+	x := &r._refusal
+	if response_exchange_init(w, x).kind != .None {
+		return {kind = .Allocation_Failed}
+	}
+	r._refused = true
+	head := Http_Response_Head {
+		status         = refusal.status,
+		headers        = refusal.headers[:refusal.header_count],
+		content_length = 0,
+	}
+	if exchange_respond(x, head).kind != .None || exchange_finish(x).kind != .None {
+		return {kind = .Invalid_Config}
+	}
+
+	return response_send(w, x)
+}
+
 // ---------------------------------------------------------------------------
 // The accept task.
 
@@ -814,6 +905,10 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	}
 	if result.quic_port < 0 || result.quic_port > 65535 || result.endpoint.port < 0 || result.endpoint.port > 65535 {
 		return result, false
+	}
+	if result.websocket {
+		result.http2.enable_connect_protocol = true
+		result.http3.enable_connect_protocol = true
 	}
 	result.http1.scope = result.scope
 	result.http1.connection_limits = result.connection_limits
@@ -1125,8 +1220,24 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			if result != .Done {
 				return result
 			}
+			if conn.active && conn.request._ws != nil {
+				if up, upgraded := h1_server_take_upgrade(&conn.h1); upgraded {
+					if ws_session_bind(conn.request._ws, up).kind == .None {
+						conn.phase = .Serve_WS
+						continue
+					}
+				}
+			}
 			server_h1_abandon(conn)
 			conn.phase = .Close
+		case .Serve_WS:
+			// The session drives the Stream and closes it.
+			result := ws_session_step(conn.request._ws)
+			if result != .Done {
+				return result
+			}
+			server_ws_end(conn)
+			conn.phase = .Quiesce
 		case .Serve_H2:
 			// .Done comes once the Stream is closed and quiescent.
 			return h2_server_resume(&conn.h2)
@@ -1196,6 +1307,11 @@ server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 		return .Done
 	case .Serve_H2:
 		return h2_server_cancel(&conn.h2)
+	case .Serve_WS:
+		if result := ws_session_cancel(conn.request._ws); result != .Done {
+			return result
+		}
+		server_h1_abandon(conn)
 	case .Handshake, .Choose, .Serve_H1, .Close, .Abort, .Quiesce:
 	}
 	if conn.phase == .Serve_H1 {
@@ -1304,9 +1420,24 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 	server_h1_end(conn)
 }
 
+// The websocket session over an HTTP/1.1 connection ended: the handler runs
+// once more with the request closed (reset unless the close was clean).
+@(private)
+server_ws_end :: proc(conn: ^Server_Connection) {
+	s := conn.server
+	rec := &conn.request
+	closing, _ := ws_session_closed(rec._ws)
+	rec._closed, rec._reset = true, !closing.clean
+	_ = s._handler(rec, cast(^Server_Response)rec, s._user)
+	server_h1_end(conn)
+}
+
 @(private)
 server_h1_end :: proc(conn: ^Server_Connection) {
 	conn.active = false
+	if conn.request._refused {
+		exchange_destroy(&conn.request._refusal)
+	}
 	conn.request = {}
 	if conn.deferred_begun {
 		deferred_end(&conn.deferred)
@@ -1337,6 +1468,9 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 	result := s._handler(rec, cast(^Server_Response)rec, s._user)
 	if result == .Done {
 		request.user = nil
+		if rec._refused {
+			exchange_destroy(&rec._refusal)
+		}
 		free(rec, s._allocator)
 	}
 
@@ -1363,6 +1497,9 @@ server_h3_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -
 	result := s._handler(rec, cast(^Server_Response)rec, s._user)
 	if result == .Done {
 		request.user = nil
+		if rec._refused {
+			exchange_destroy(&rec._refusal)
+		}
 		free(rec, s._allocator)
 	}
 

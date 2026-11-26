@@ -9,6 +9,7 @@ package async_e2e
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -29,6 +30,8 @@ US_Route :: enum {
 	Echo,
 	Slow,
 	Hold,
+	Ws,
+	Ws_Strict,
 }
 
 // A unified server on its accept task, and what its handler saw.
@@ -53,6 +56,11 @@ US_App :: struct {
 	// /hold: the handler is waiting; then it saw the request reset.
 	hold_open:   bool,
 	hold_reset:  bool,
+	// Websocket sessions that ended cleanly, per protocol, and requests the
+	// policy refused.
+	ws_closed:   [async.Protocol]int,
+	ws_resets:   [async.Protocol]int,
+	ws_refused:  int,
 }
 
 // One request's handler state, in request.user.
@@ -65,6 +73,8 @@ US_Req :: struct {
 	started:  time.Tick,
 	deferred: bool,
 	out:      [160]u8,
+	session:  async.WS_Session,
+	ws:       bool,
 }
 
 us_route :: proc(path: string) -> US_Route {
@@ -79,6 +89,10 @@ us_route :: proc(path: string) -> US_Route {
 		return .Echo
 	case "/slow":
 		return .Slow
+	case "/ws":
+		return .Ws
+	case "/ws-strict":
+		return .Ws_Strict
 	case "/hold":
 		return .Hold
 	}
@@ -157,6 +171,47 @@ us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.S
 	return testing.expectf(t, app.begin_error.kind == .None && (app.port > 0 || app.quic_port > 0), "server_begin: %v", app.begin_error)
 }
 
+// us_start at a port free for both TCP and UDP (us_shared_port), with QUIC at
+// the same port when .H3 is offered. Tests run in parallel, so another may
+// take the port between the probe and the bind: a bind failure tries another.
+us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.Server_Config) -> bool {
+	for _ in 0 ..< 8 {
+		port := us_shared_port()
+		settings := config
+		settings.endpoint = {net.IP4_Loopback, port}
+		if .H3 in settings.protocols {
+			settings.quic_port = port
+		}
+		app.r = r
+		app.config = settings
+		app.task = {
+			data      = app,
+			resume    = us_resume,
+			on_cancel = proc(data: rawptr) -> async.Resume_Result {
+				return async.server_cancel(&(cast(^US_App)data).server)
+			},
+			on_done   = proc(data: rawptr) {
+				app := cast(^US_App)data
+				async.server_destroy(&app.server)
+				intrinsics.atomic_store(&app.finished, true)
+				sync.post(&app.done)
+			},
+		}
+		assert(async.spawn(r, &app.task).kind == .None)
+		if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the server began") {
+			return false
+		}
+		if app.begin_error.kind != .Network_Error {
+			break
+		}
+		// The task retires; start over with a fresh record.
+		testing.expect(t, sync.sema_wait_with_timeout(&app.done, 5 * time.Second), "the failed server retired")
+		app.begun, app.finished, app.begin_error = false, false, {}
+	}
+
+	return testing.expectf(t, app.begin_error.kind == .None && app.port > 0, "server_begin: %v", app.begin_error)
+}
+
 us_resume :: proc(data: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)data
 	if !app.begun {
@@ -207,6 +262,17 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				}
 			} else if q.answered {
 				intrinsics.atomic_add(&app.closed[protocol], 1)
+			}
+			if q.ws {
+				// The session's own view: HTTP/2 may see the stream reset after
+				// a clean close, when the client drops its exchange.
+				if closing, ended := async.ws_session_closed(&q.session); ended && closing.clean {
+					intrinsics.atomic_add(&app.ws_closed[protocol], 1)
+				}
+				if async.request_reset(r) {
+					intrinsics.atomic_add(&app.ws_resets[protocol], 1)
+				}
+				async.ws_session_destroy(&q.session)
 			}
 			async.exchange_destroy(&q.x)
 			delete(q.body)
@@ -270,6 +336,30 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		}
 		text := fmt.bprintf(q.out[:], "slow %s", us_protocol_name(protocol))
 		us_answer(w, q, 200, transmute([]u8)text)
+	case .Ws, .Ws_Strict:
+		// /ws accepts any origin; /ws-strict has no origin policy, so a
+		// request that carries an Origin is refused with 403.
+		policy: async.WS_Accept_Policy
+		if q.route == .Ws {
+			policy.origin = proc(origin: string, user: rawptr) -> bool {return true}
+		}
+		config := async.WS_Config {
+			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
+					_ = async.ws_message_send(s, message.kind, message.payload)
+				}},
+		}
+		error := async.server_websocket_accept(r, w, policy, &q.session, config)
+		#partial switch error.kind {
+		case .None:
+			q.ws = true
+			q.answered = true
+		case .Pending:
+		case .Unsupported:
+			intrinsics.atomic_add(&app.ws_refused, 1)
+			q.answered = true
+		case:
+			return .Done
+		}
 	case .Hold:
 		intrinsics.atomic_store(&app.hold_open, true)
 		return .Waiting
@@ -465,4 +555,324 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, intrinsics.atomic_load(&app.hold_reset), "the held request was reset")
 	net.close(client)
 	end_runtime(t, &r)
+}
+
+// A websocket client over one protocol, on its own task: HTTP/1.1 through
+// ws_dial_*, HTTP/2 through ws_connect_h2 on its own H2_Client, HTTP/3
+// through ws_connect_h3 on a pool. It sends one text, closes once the echo
+// came back, and records what it saw.
+USW_Client :: struct {
+	r:         ^async.Runtime,
+	task:      async.Task,
+	protocol:  async.Protocol,
+	port:      int,
+	path:      string,
+	origin:    string,
+	roots:     ^async.Root_Pool,
+	pool:      ^async.H3_Pool,
+	alpn:      [1]string,
+	stream:    async.Stream,
+	dial:      async.WS_Dial,
+	h2:        async.H2_Client,
+	x:         async.H2_Exchange,
+	tunnel:    async.H3_Client_Tunnel,
+	session:   async.WS_Session,
+	started:   bool,
+	h2_on:     bool,
+	connected: bool,
+	ended:     bool,
+	failed:    bool,
+	// Results.
+	status:    int,
+	sent:      [32]u8,
+	sent_n:    int,
+	echo:      [32]u8,
+	echo_n:    int,
+	close:     async.WS_Close,
+	closed:    bool,
+	error:     async.Error,
+	finished:  sync.Sema,
+}
+
+usw_events :: proc(c: ^USW_Client) -> async.WS_Events {
+	return {
+		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
+			c := cast(^USW_Client)user
+			c.echo_n = copy(c.echo[:], message.payload)
+			_ = async.ws_close(s, 1000, "done")
+		},
+		on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
+			c := cast(^USW_Client)user
+			c.close, c.closed = close^, true
+		},
+		user = c,
+	}
+}
+
+usw_dial :: proc(c: ^USW_Client) -> async.Dial_Config {
+	return {
+		host     = "127.0.0.1",
+		port     = c.port,
+		deadline = async.deadline_after(c.r, 15 * time.Second),
+		tls      = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots, alpn = c.alpn[:] if c.protocol == .H2 else nil},
+	}
+}
+
+usw_options :: proc(c: ^USW_Client) -> async.WS_Client_Options {
+	return {authority = "synthetic.invalid", path = c.path, origin = c.origin}
+}
+
+usw_send :: proc(c: ^USW_Client) {
+	text := fmt.bprintf(c.sent[:], "hello over %s", us_protocol_name(c.protocol))
+	c.sent_n = len(text)
+	if error := async.ws_message_send(&c.session, .Text, transmute([]u8)text); error.kind != .None {
+		c.error = error
+	}
+}
+
+usw_resume :: proc(data: rawptr) -> async.Resume_Result {
+	c := cast(^USW_Client)data
+	switch c.protocol {
+	case .HTTP1:
+		if !c.started {
+			c.started = true
+			config := async.WS_Dial_Config {
+				dial    = usw_dial(c),
+				options = usw_options(c),
+				session = {events = usw_events(c)},
+			}
+			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error.kind != .None {
+				c.error, c.failed = error, true
+				return .Done
+			}
+		}
+		if !c.connected && !c.failed {
+			error := async.ws_dial_finish(&c.dial, &c.session)
+			if error.kind == .Pending {
+				wait := async.ws_dial_wait(&c.dial)
+				if wait.kind == .Pending {
+					return .Waiting
+				}
+				if wait.kind == .None {
+					return .Yield
+				}
+				error = wait
+			}
+			c.status, _, _ = async.ws_dial_failure(&c.dial)
+			async.ws_dial_end(&c.dial)
+			if error.kind != .None {
+				c.error, c.failed = error, true
+				async.stream_abort(&c.stream)
+			} else {
+				c.connected = true
+				usw_send(c)
+			}
+		}
+		if c.failed {
+			_ = async.stream_drive(&c.stream)
+			if async.stream_quiescent(&c.stream) {
+				return .Done
+			}
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+		}
+		result := async.ws_session_step(&c.session)
+		if result == .Done {
+			async.ws_session_destroy(&c.session)
+			c.ended = true
+		}
+		return result
+	case .H2:
+		if !c.started {
+			c.started = true
+			if error := async.dial_begin(&c.stream, &c.task, usw_dial(c)); error.kind != .None {
+				c.error, c.failed = error, true
+				return .Done
+			}
+		}
+		if !c.h2_on {
+			_ = async.stream_drive(&c.stream)
+			error := async.dial_finish(&c.stream)
+			if error.kind == .Pending {
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			}
+			if error.kind == .None {
+				error = async.h2_client_begin(&c.h2, &c.task, &c.stream, {})
+			}
+			if error.kind != .None {
+				c.error, c.failed = error, true
+				async.stream_abort(&c.stream)
+				return .Done
+			}
+			c.h2_on = true
+		}
+		if !c.connected && !c.ended {
+			error := async.ws_connect_h2(&c.h2, &c.x, usw_options(c), &c.session, {events = usw_events(c)})
+			if error.kind == .Pending {
+				return async.h2_client_resume(&c.h2)
+			}
+			if error.kind != .None {
+				c.error, c.ended = error, true
+				_ = async.h2_client_close(&c.h2, {})
+				return async.h2_client_resume(&c.h2)
+			}
+			c.connected = true
+			usw_send(c)
+		}
+		if c.connected && !c.ended {
+			result := async.ws_session_step(&c.session)
+			if result != .Done {
+				return result
+			}
+			async.ws_session_destroy(&c.session)
+			async.h2_exchange_destroy(&c.x)
+			c.ended = true
+			_ = async.h2_client_close(&c.h2, {})
+		}
+		return async.h2_client_resume(&c.h2)
+	case .H3:
+		if !c.started {
+			c.started = true
+			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, {events = usw_events(c)})
+			if error.kind != .None {
+				c.error, c.failed = error, true
+				return .Done
+			}
+			c.connected = true
+			usw_send(c)
+		}
+		result := async.ws_session_step(&c.session)
+		if result == .Done {
+			async.ws_session_destroy(&c.session)
+			c.ended = true
+		}
+		return result
+	}
+
+	return .Done
+}
+
+usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
+	c.r = r
+	c.alpn = {async.ALPN_H2}
+	c.task = {
+		data      = c,
+		resume    = usw_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			c := cast(^USW_Client)data
+			if c.connected && !c.ended {
+				if result := async.ws_session_cancel(&c.session); result != .Done {
+					return result
+				}
+				async.ws_session_destroy(&c.session)
+				if c.protocol == .H2 {
+					async.h2_exchange_destroy(&c.x)
+				}
+				c.ended = true
+			}
+			if c.h2_on {
+				return async.h2_client_cancel(&c.h2)
+			}
+			if c.protocol != .H3 && c.started {
+				async.ws_dial_end(&c.dial)
+				async.stream_abort(&c.stream)
+				_ = async.stream_drive(&c.stream)
+				if !async.stream_quiescent(&c.stream) {
+					return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+				}
+			}
+			return .Done
+		},
+		on_done   = proc(data: rawptr) {
+			c := cast(^USW_Client)data
+			if c.h2_on {
+				async.h2_client_destroy(&c.h2)
+			}
+			if c.protocol != .H3 && c.started {
+				async.stream_destroy(&c.stream)
+			}
+			sync.post(&c.finished)
+		},
+	}
+	assert(async.spawn(r, &c.task).kind == .None)
+}
+
+usw_wait :: proc(t: ^testing.T, c: ^USW_Client) {
+	finished := sync.sema_wait_with_timeout(&c.finished, 30 * time.Second)
+	testing.expectf(t, finished, "the %v websocket client finished", c.protocol)
+	if !finished {
+		_ = async.cancel(c.r, &c.task)
+		_ = sync.sema_wait_with_timeout(&c.finished, 10 * time.Second)
+	}
+}
+
+// server_websocket_accept over each protocol at one port: the HTTP/1.1
+// upgrade hands its Stream to the session, HTTP/2 and HTTP/3 accept extended
+// CONNECT (Server_Config.websocket); every session echoes and closes cleanly,
+// and its handler sees request_closed with the session ended cleanly. A
+// request the policy refuses is answered 403.
+@(test)
+server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .H2, .H3},
+		websocket = true,
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Root_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+	port := app.port
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}).kind == .None)
+
+	clients := new([4]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, i in clients {
+		c.protocol = async.Protocol(min(i, 2))
+		c.port, c.roots, c.pool, c.path = port, roots, pool, "/ws"
+	}
+	// The fourth asks /ws-strict with an Origin over HTTP/1.1: refused.
+	clients[3].protocol = .HTTP1
+	clients[3].path, clients[3].origin = "/ws-strict", "https://elsewhere.invalid"
+	for &c in clients {
+		usw_start(&c, &r)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+	}
+	for &c in clients[:3] {
+		testing.expectf(t, c.error.kind == .None, "%v: %v", c.protocol, c.error)
+		testing.expectf(
+			t,
+			c.echo_n > 0 && string(c.echo[:c.echo_n]) == string(c.sent[:c.sent_n]),
+			"%v echoed %q",
+			c.protocol,
+			string(c.echo[:c.echo_n]),
+		)
+		testing.expectf(t, c.closed && c.close.clean, "%v closed cleanly: %v", c.protocol, c.close)
+	}
+	refused := &clients[3]
+	testing.expectf(t, refused.error.kind != .None && refused.status == 403, "refused with 403: %v %d", refused.error, refused.status)
+
+	us_stop(t, app)
+	for p in async.Protocol {
+		testing.expectf(t, us_count(&app.ws_closed, p) == 1, "%v: the server's session closed cleanly (%d)", p, us_count(&app.ws_closed, p))
+	}
+	testing.expect_value(t, intrinsics.atomic_load(&app.ws_refused), 1)
+	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
+	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
+	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
+	async.h3_pool_close(pool)
+	async.root_pool_destroy(roots)
+	us_end(t, app)
 }

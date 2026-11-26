@@ -207,3 +207,31 @@ server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 	server_h1_abandon(&conn)
 	testing.expect_value(t, seen.calls, 2)
 }
+
+// Server_Config.websocket advertises extended CONNECT on HTTP/2 and HTTP/3,
+// and server_websocket_accept refuses what is not a request record.
+@(test)
+server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
+	resolved, valid := server_config_resolve(nil, {websocket = true})
+	testing.expect(t, valid, "valid")
+	testing.expect(t, resolved.http2.enable_connect_protocol, "HTTP/2 advertises extended CONNECT")
+	testing.expect(t, resolved.http3.enable_connect_protocol, "HTTP/3 advertises extended CONNECT")
+	resolved, _ = server_config_resolve(nil, {})
+	testing.expect(t, !resolved.http2.enable_connect_protocol && !resolved.http3.enable_connect_protocol, "off by default")
+
+	session: WS_Session
+	record, other: Server_Request
+	testing.expect_value(t, server_websocket_accept(nil, nil, {}, &session, {}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(
+		t,
+		server_websocket_accept(&record, cast(^Server_Response)&other, {}, &session, {}).kind,
+		Error_Kind.Invalid_Config,
+	)
+	h2 := H2_Request {
+		closed = true,
+	}
+	record = {
+		_via = Server_H2{nil, &h2},
+	}
+	testing.expect_value(t, server_websocket_accept(&record, cast(^Server_Response)&record, {}, &session, {}).kind, Error_Kind.Closed)
+}
