@@ -2,6 +2,72 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## One error model (plan 036)
+
+Every facade now gives a condition the same `Error_Kind`, fills the cause that kind promises, and has one failure accessor (`docs/errors.md`). Three kinds are new, appended to `Error_Kind`: `Wrong_Phase`, `Peer_Reset`, `Refused`. Nothing is kept under its old name.
+
+### Error model (plan 036)
+
+| Condition | Before | After |
+| --- | --- | --- |
+| Invalid, never-begun or destroyed handle, stale request id, Stream handed to `stream_connection` | `.Invalid_Config`; `.Closed` for a stale H2/H3 id | `.Not_Initialized` |
+| Call in the wrong phase: write after finish, finish short of `content_length`, read before the head, respond twice, a request answered as a tunnel, I/O on a Stream still handshaking | `.Invalid_Config`, `.Closed` (H2 write after finish), `.Already_Initialized` (H2/H3 respond twice), `.Not_Started` (Stream) | `.Wrong_Phase` |
+| Peer reset the stream (H2 `RST_STREAM`, H3 stream reset, `REFUSED_STREAM`, H3_REQUEST_REJECTED) | `.Closed` (H2 exchanges and requests), `.Cancelled` (H2/H3 tunnels), `.Network_Error` (H3 rejected) | `.Peer_Reset`; the code in `*_Failure.peer_code` |
+| Peer closed: GOAWAY, an early final response that stops the upload | `.Closed` | `.Peer_Closed` |
+| Address policy refused the resolved addresses | `.Invalid_Config` | `.Refused` |
+| Websocket upgrade refused and answered (`server_websocket_accept`), or refused by the server (`ws_dial_finish`, an answer other than 101) | `.Unsupported`; `{.Network_Error, Protocol_Failed}` | `.Refused` |
+| Body, head, field section, message or informational count over its limit | `{.Network_Error, Protocol_Failed}` (HTTP/1.1, H2 informational), `.Invalid_Config` (websocket send) | `.Capacity`; the HTTP detail in the failure |
+| Budget refused | `.Allocation_Failed` with a hard-coded `.Out_Of_Memory` | `.Capacity`; `*_Failure.budget` where the facade holds the budget's answer |
+| Resolver busy (DNS `.Busy`) | `.Invalid_Config` | `.Capacity` |
+| No room now, with a wake (websocket send queue, H2 tunnel slots) | `.Capacity` | `.Pending` |
+| Allocation failure | cause hard-coded or dropped | `.Allocation_Failed` with the allocator's cause |
+| Deadline: H2 settings timeout, close and write deadlines | `.Network_Error`, `.Closed` | `.Timeout` |
+| TLS configuration the engine refused (`error_from_tls`, `accept_tls_begin`) | `{.Network_Error, Protocol_Failed}` | `.Invalid_Config`; the TLS error in `stream_failure(s).tls` |
+| Server's ALPN choice the H2 client cannot use | `.Invalid_Config` | `.Unsupported` |
+| A bridge fault, a capsule refusing what the facade built, H3 `.Source` | `{.Closed, Protocol_Failed}`, `.Invalid_Config` | `.Network_Error` with `Invalid_Operation` or `Invalid_Connection` |
+| Transport or system failure | cause sometimes dropped | `.Network_Error` / `.System_Error` with its cause, also through the TLS bridge |
+| A cancelled client's `client_exchange_begin` | `.Closed` | `.Cancelled` (`.Closed` stays for a client shutting down) |
+| A request read after it was reset (unified server) | `.Closed` | why it was reset (`request_failure`) |
+
+### Changed shapes
+
+| Name | Change |
+| --- | --- |
+| `stream_tls_error(s)` | Now `stream_failure(s) -> Stream_Failure {error, tls, dns}`. The TLS failure is kept after close and after a failed `accept_tls_begin`. |
+| `h3_listener_error(l)` | Now `h3_listener_failure(l) -> H3_Failure`; its `error` is what `h3_listener_error` returned. |
+| `ws_dial_failure(d)` | Returns `WS_Failure {error, status, upgrade, http, decode, tls}` instead of three values. |
+| `h1_server_failure(c)` | Returns `H1_Failure`: `.http` is what it returned; `.error` keeps the connection's Error with its cause. |
+| `h1_exchange_check` | Returns `H1_Failure`: `.http` is what it returned. |
+| `H1_Failure`, `H2_Failure`, `H3_Failure`, `Client_Failure` | Gain `error` (and `budget`; `H2_Failure` also `decode`). Valid after a failed begin. |
+| `ws_message_next(s, out)` | Returns `Error`: `.None` with a message, `.Pending` while none waits, how the session ended once it did. |
+| `body_encoder_failed(e) -> bool` | Now `body_encoder_failure(e) -> Error`; `body_encoder_finish(e)` returns `Error` (`.Pending`: pull first). |
+| `deferred_producer(d)` | Returns `(Deferred_Producer, Error)`. |
+| `response_exchange_init` | Returns `Error` instead of `Exchange_Error`. |
+| `sleep_until`, `sleep_until_earlier`, `wait_stream`, `wait_datagram` | A cancelled task may wait with a deadline: `.Pending` where it got `.Cancelled`. An on_cancel that armed such a wait and returns `.Waiting` is resumed when it fires (runtime still stopping: as before). |
+
+### New names
+
+| Name | What it does |
+| --- | --- |
+| `Error_Kind.Wrong_Phase`, `.Peer_Reset`, `.Refused` | The new kinds above. |
+| `h2_server_failure(s)` | Why an HTTP/2 server connection ended. |
+| `h2_tunnel_failure(t)` | Why an HTTP/2 tunnel closed, with the peer's RST code. |
+| `request_failure(r)` | Why a request of the unified server was reset. |
+| `server_failure(s) -> Server_Failure` | Why the unified server stopped serving on its own. |
+
+### Task affinity
+
+Every task-bound proc checks its caller. An I/O proc called from a task that does not own the handle returns `.Wrong_Task` and changes nothing (every `h1_*` proc, the websocket session's calls and the Stream's now do too). A void or query proc (`*_destroy`, `*_cancel` of a child, `*_failure`, `*_sent`, readable/writable, attach) runs on the owner or on no task (on_done) and panics from another task, where it returned silently.
+
+### What Saba and surf check
+
+- surf `src/request.odin:353-356`: an early final response stops the upload with `.Peer_Closed`, not `.Closed`.
+- surf `src/request.odin:641-654` (`begin_error`): a cancelled client gives `.Cancelled`; a URL the client cannot parse stays `.Invalid_Config` (its `http` error is in `client_exchange_failure`).
+- surf `src/request.odin:658-718`: `Client_Failure` keeps its fields and gains `error`; a TLS configuration rejection reaches the exchange as `.Invalid_Config` with `tls` set, a certificate failure as `.Network_Error`/`Protocol_Failed` with `tls` set.
+- surf `src/websocket_async.odin`: `ws_dial_failure` returns `WS_Failure` (902-910); `stream_tls_error` is `stream_failure(...).tls` (929-960); a refused upgrade is `.Refused`; `ws_message_send` answers a full queue with `.Pending` and a message over the limit with `.Capacity` (1025-1037); `ws_message_next` returns an `Error` (996).
+- surf tests: `response_exchange_init(...).kind` still compiles; a refused upgrade's kind is `.Refused`.
+- Saba builds `async.Error` values in its own upgrade adapters: a peer's stream reset is `.Peer_Reset` in the library now (`src/core/http2.odin:1114-1219`, `src/core/http3.odin:860-871`), and its tests count resets as `.Cancelled` (`tests/http2_connect`, `http2_multiplex`, `http3_connect`, `http3_shutdown`, `http3_phases`). `observe_io_error` (`src/core/server.odin:1740-1758`) maps unknown kinds to Failed, so `.Peer_Reset` needs a case.
+
 ## One naming scheme (plan 035)
 
 The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin` starts what a task drives and `*_init` prepares what none does, `*_resume` drives, `*_shutdown(…, deadline)` drains, `*_cancel` is the task's on_cancel, `*_destroy` frees, and `*_close` only sends a closing message. A client exchange's procs are `hN_exchange_*` and `client_exchange_*`; `hN_request_*` is the server side only. Every facade drives its Stream itself, so a caller's own `stream_drive` before it is harmless and no longer needed. Nothing is kept under its old name.

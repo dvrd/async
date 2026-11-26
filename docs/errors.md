@@ -1,8 +1,10 @@
 # Facade error model
 
 > Approved in plan 036 (step 1 review), with the decisions recorded in
-> section 7. Sections 1-5 are the rules; section 6 is the site-by-site change
-> list, written against commit a5561e6 (line numbers drift).
+> section 7, and applied by plan 036: section 8 says where the result differs
+> from the draft and what was left as it was. Sections 1-5 are the rules;
+> section 6 is the site-by-site change list, written against commit a5561e6
+> (line numbers drift). docs/migration.md lists the changes for consumers.
 
 The root package (`shared:async`, `src/*.odin`) returns one `Error` from
 every facade: transport, HTTP/1.1, HTTP/2, HTTP/3, websocket, the unified
@@ -206,17 +208,20 @@ Kept as bools (they answer a question, they do not report success):
 
 ## 4. Task affinity
 
-Every task-bound proc checks its caller **before it touches any state**, with
-one helper in src/runtime (`check_owner(task) -> Error`, beside
-`check_stream_owner`):
+Every task-bound proc checks its caller **before it touches any state**. The
+runtime's `task_caller(task)` tells the owner, no task and another task
+apart; src/errors.odin's `task_check`, `owner_resume` and `owner_or_idle`
+apply the rules below. A handle no task owns yet (an unbound websocket
+session) takes any caller.
 
 - **I/O and state-changing procs** (`*_begin`, `*_resume`, `*_write`,
   `*_read`, `*_finish`, `*_head`, `*_wait`, `*_respond*`, `*_accept`,
   `*_open`, `*_defer`, `*_bind`, `*_send`, `ws_ping`, `ws_close`,
   `ws_message_next`, `stream_*` except `stream_destroy`): the running task
-  must be the owner. Otherwise `.Wrong_Task`, nothing changed. Procs returning
-  `Resume_Result` return `.Done` after a failed check and leave the handle
-  untouched; the owner's next resume runs normally.
+  must be the owner. Otherwise `.Wrong_Task`, nothing changed. A resume or
+  on_cancel driver (`*_resume`, `*_cancel` returning `Resume_Result`) from
+  another task reaches `wrong_task` (a panic, as below) and, under a test's
+  probe, returns `.Done` with the handle untouched.
 - **Teardown and accessors** (`*_cancel` on a child handle, `*_destroy`,
   `*_reset`, `*_failure`, `*_trailers`, `*_readable`, `*_writable`,
   `*_attach`, `*_wake_at`, `*_sent`): the owner, **or no task at all** (the
@@ -608,3 +613,46 @@ Approved at step 1 of plan 036 (review of commit 83a5f1c).
 | D9 | `signal_api.create` and `http3.listener_listen` return bools | Map to the closest row now; the capsule changes are a finding for their owner, not made here. |
 
 The signature changes of section 6.9 are approved as listed.
+
+## 8. How plan 036 applied it
+
+One commit per area, `fix:` for the seven bugs section 6 found, `feat!:`
+with a `BREAKING CHANGE:` footer for the rest: the new kinds and helpers, the
+cancelled-task wait (D6), transport, coding and deferred, HTTP/1.1, HTTP/2,
+HTTP/3, websocket, the unified server and client, then task affinity (D5).
+The public snapshot changed by the signatures of section 6.9.
+
+Where the result differs from the draft:
+
+| Draft | Applied | Why |
+| --- | --- | --- |
+| `Server_Failure { tls }` | `Server_Failure { error, h3 }` | A TLS failure is always one connection's, and one connection never fails the server; the HTTP/3 listener's failure is the server's. |
+| `H2_Failure { http, engine, peer_code, not_processed, budget }` | also `decode` | The unified client's `Client_Failure.decode` now comes from HTTP/2 as from HTTP/1.1 and HTTP/3. |
+| Row 11: a TCP reset is `.Peer_Reset` | `.Peer_Closed`, unchanged | core:net reports a TCP reset as `Connection_Closed`, the value of a close. |
+| Row 1 vs row 2 for a nil pointer | A nil argument to a begin or init is `.Invalid_Config`; any other call on a nil or never-begun handle `.Not_Initialized` | A nil handle passed to its own begin is the caller's argument. |
+| Section 5, rule 3 | The scheduler keeps `.Waiting` only from the task's `on_cancel`, and not while the runtime stops | A plain resume that arms a wait while a cancel is pending must still see on_cancel promptly; during a stop workers leave once nothing is ready. |
+| Section 5, rule 4 | One helper, `stream_teardown`, with `STREAM_TEARDOWN_TIMEOUT` (1 s) | The facades share it; a Stream that cannot be waited on, or does not settle in time, ends the teardown and `stream_destroy` releases the rest. |
+| `body_decoder_init` refusals of a validated config are row 21 | `.Invalid_Config`, unchanged | `max_encoded_bytes` and `max_decoded_bytes` reach the capsule unchecked: a refusal can be the caller's. |
+| `stream_dial_tls` allocation failure | `.Allocation_Failed` with its cause, through `error_from_tls` | As drafted; noted because the dial used to report it as `.Invalid_Config`. |
+
+Left as they were (each reports the closest row, not the exact cause):
+
+- `h2_fields_clone`, `h2_headers_clone`, `h2_tunnel_create` and the HTTP/3
+  lane-field copies answer a bool: their allocation failures report
+  `.Out_Of_Memory` (a budget refusal through the request allocator is
+  told apart by `allocation_failure` where the facade calls it).
+- An HTTP/3 request record or trailer copy that cannot be allocated inside the
+  capsule's callbacks still resets the stream without a recorded Error
+  (http3.odin `h3_on_request`, http3_client.odin `h3_exchange_on_trailers`,
+  `h3_tunnel_head`).
+- The websocket teardown still drops a finish or drain error once the
+  session is tearing down (`ws_teardown_step`, `ws_drain`), and
+  `ws_stream_arm` still ignores a sleep it cannot arm.
+- The HTTP/2 server's output still resets a stream with INTERNAL_ERROR for
+  an engine refusal without recording which (`h2_server_output`).
+
+D9 findings for the capsules' owners (not changed here): `signal_api.create`
+answers a bool (its only failure past its arguments is its allocation, so
+`.Out_Of_Memory` is exact); `http3.listener_listen` answers a bool (a failed
+bind is reported as `Bind_Error.Unknown`); `http3.listener_step_drained`'s
+`alive = false` carries no cause (`Invalid_Connection`).
