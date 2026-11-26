@@ -6,13 +6,13 @@ package async_e2e
 
 import "base:runtime"
 import "core:fmt"
-import "core:log"
 import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
 import "shared:async/http"
@@ -51,6 +51,10 @@ H1_Site :: struct {
 	accepted:    int,
 	continues:   int,
 	upgrades:    int,
+	// Resumes of a /deferred handler that found its answer not ready yet.
+	deferred_waits: int,
+	// The thread that answered a /deferred request is not the connection's.
+	answered_elsewhere: bool,
 	ready:       sync.Sema,
 	stopped:     sync.Sema,
 	error:       async.Error,
@@ -80,6 +84,12 @@ H1_Site_Conn :: struct {
 	tunnel:     [4]u8,
 	tunnel_in:  int,
 	tunnel_out: int,
+	// /deferred: the answer another thread computes, and the Deferred that
+	// wakes this task when it is ready.
+	deferred:   async.Deferred,
+	waiting:    bool,
+	answer:     [64]u8,
+	answer_n:   int,
 	finished:   sync.Sema,
 }
 
@@ -177,6 +187,7 @@ h1_site_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 }
 
 h1_site_conn_release :: proc(c: ^H1_Site_Conn) {
+	async.deferred_end(&c.deferred)
 	async.stream_destroy(&c.stream)
 	async.h1_server_destroy(&c.conn)
 	exchange.destroy(&c.x)
@@ -316,7 +327,70 @@ h1_site_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Re
 		h1_site_respond(conn, c, request, parts[:], -1)
 		return .Done
 	}
+	if path == "/gzip" {
+		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), runtime.heap_allocator())
+		defer delete(encoded, runtime.heap_allocator())
+		assert(len(encoded) > 0)
+		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), {{"Content-Encoding", "gzip"}})
+		return .Done
+	}
+	if path == "/deferred" {
+		return h1_site_deferred(conn, c, request)
+	}
 	h1_site_respond(conn, c, request, {path}, i64(len(path)))
+
+	return .Done
+}
+
+H1_GZIP_TEXT :: "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade."
+H1_DEFERRED_ANSWER :: "answered from another thread"
+
+// What the other thread of a /deferred request holds.
+H1_Deferred_Job :: struct {
+	producer: async.Deferred_Producer,
+	conn:     ^H1_Site_Conn,
+	task:     ^async.Task,
+}
+
+// /deferred: the answer is computed on another thread. The handler begins a
+// Deferred on the connection's task (h1_server_task) and returns .Waiting
+// until the thread completes it; the completion wakes the task, the
+// connection resumes the handler, and the handler answers.
+h1_site_deferred :: proc(
+	conn: ^async.H1_Server_Connection,
+	c: ^H1_Site_Conn,
+	request: ^async.H1_Request,
+) -> async.Resume_Result {
+	if !c.waiting {
+		c.waiting = true
+		c.answer_n = 0
+		assert(async.deferred_begin(&c.deferred, c.site.r, async.h1_server_task(conn)).kind == .None)
+		producer, ok := async.deferred_producer(&c.deferred)
+		assert(ok)
+		job := new(H1_Deferred_Job, runtime.heap_allocator())
+		job^ = {producer, c, async.h1_server_task(conn)}
+		thread.run_with_poly_data(job, proc(job: ^H1_Deferred_Job) {
+			time.sleep(20 * time.Millisecond)
+			c := job.conn
+			if !async.is_current_task(job.task) {
+				sync.atomic_store(&c.site.answered_elsewhere, true)
+			}
+			c.answer_n = copy(c.answer[:], H1_DEFERRED_ANSWER)
+			async.deferred_complete(&job.producer)
+			async.deferred_producer_release(&job.producer)
+			free(job, runtime.heap_allocator())
+		})
+		sync.atomic_add(&c.site.deferred_waits, 1)
+		return .Waiting
+	}
+	if !async.deferred_poll(&c.deferred) {
+		// A spurious resume: the answer is not ready yet.
+		sync.atomic_add(&c.site.deferred_waits, 1)
+		return .Waiting
+	}
+	async.deferred_end(&c.deferred)
+	c.waiting = false
+	h1_site_respond(conn, c, request, {string(c.answer[:c.answer_n])}, i64(c.answer_n))
 
 	return .Done
 }
@@ -327,11 +401,12 @@ h1_site_respond :: proc(
 	request: ^async.H1_Request,
 	parts: []string,
 	length: i64,
+	headers: []http.Header = nil,
 ) {
 	c.in_request = false
 	method := http.Method.HEAD if request.method == "HEAD" else .GET
 	assert(exchange.init(&c.x, method).kind == .None)
-	assert(exchange.respond(&c.x, {status = 200, content_length = length}).kind == .None)
+	assert(exchange.respond(&c.x, {status = 200, headers = headers, content_length = length}).kind == .None)
 	if method != .HEAD {
 		for part in parts {
 			chunk, error := owned.copy_bounded(transmute([]u8)part, len(part))
@@ -469,6 +544,7 @@ H1_Spec :: struct {
 	path:    string,
 	headers: []http.Header,
 	upload:  int,
+	decode:  bit_set[async.Coding],
 }
 
 H1_Result :: struct {
@@ -584,7 +660,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 				headers = spec.headers,
 			}
 			c.sent = 0
-			if error = async.h1_exchange_begin(&c.x, &c.task, &c.stream, &request, i64(spec.upload), {}); error.kind != .None {
+			if error = async.h1_exchange_begin(&c.x, &c.task, &c.stream, &request, i64(spec.upload), {decode = spec.decode}); error.kind != .None {
 				result.error = error
 				result.failure, _ = async.h1_exchange_failure(&c.x)
 				c.step = .Close
@@ -749,6 +825,8 @@ h1_client_against_server :: proc(t: ^testing.T) {
 		{method = .GET, path = "/a"},
 		{method = .GET, path = "/chunked"},
 		{method = .PUT, path = "/upload", upload = len(payload)},
+		{method = .GET, path = "/gzip", decode = {.Gzip, .Brotli}},
+		{method = .GET, path = "/deferred"},
 		{method = .GET, path = "/tunnel", headers = {{"Upgrade", "example/1"}}},
 	}
 	c := new(H1_Client, allocator)
@@ -767,6 +845,8 @@ h1_client_against_server :: proc(t: ^testing.T) {
 		{200, 2, "/a", true},
 		{200, -1, "chunked response body", true},
 		{200, -1, fmt.tprintf("%d %d", len(payload), h1_checksum(0, payload)), true},
+		{200, -2, H1_GZIP_TEXT, true},
+		{200, i64(len(H1_DEFERRED_ANSWER)), H1_DEFERRED_ANSWER, true},
 		{101, 0, "", false},
 	}
 	for want, i in expected {
@@ -784,14 +864,14 @@ h1_client_against_server :: proc(t: ^testing.T) {
 	h1_site_stop(t, site)
 	testing.expect_value(t, site.accepted, 1)
 	testing.expect_value(t, site.upgrades, 1)
+	testing.expect(t, site.deferred_waits >= 1)
+	testing.expect(t, site.answered_elsewhere)
 	if site.accepted == 1 {
 		conn := site.conns[0]
 		testing.expect_value(t, string(conn.tunnel[:conn.tunnel_in]), "ping")
 	}
 	h1_site_free(site)
 	h1_end_runtime(t, r)
-	// TODO(025): a gzip response decoded through Body_Decoder.
-	log.debugf("prefetched after the 101: %d bytes", c.prefetched)
 }
 
 // Malformed responses from a raw TCP peer fail the exchange with
