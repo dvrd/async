@@ -1,5 +1,6 @@
 package async
 
+import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
@@ -175,4 +176,59 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_listen_begin(&l, &task, {}, nil, nil).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, h3_listen_begin(&l, &task, {}, handler, nil).kind, Error_Kind.Wrong_Task)
 	testing.expect(t, l._self == nil, "nothing kept")
+}
+
+@(private = "file")
+H3_Early_Probe :: struct {
+	calls, accepted: int,
+	method, path:    rawptr,
+	early:           bool,
+}
+
+// The early-data policy runs over a view on the stack: accepting or refusing,
+// any number of times, it allocates nothing and opens no request record.
+@(test)
+h3_early_policy_allocates_nothing :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+
+	probe: H3_Early_Probe
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = allocator
+	l._config.early_user = &probe
+	l._config.early = proc(request: ^H3_Request, user: rawptr) -> bool {
+		p := cast(^H3_Early_Probe)user
+		p.calls += 1
+		p.method, p.path = raw_data(request.method), raw_data(request.path)
+		p.early = request.early && request.id == {} && request.user == nil
+		if p.calls % 2 == 0 {
+			p.accepted += 1
+			return true
+		}
+		return false
+	}
+	r := http3.Server_Request {
+		method    = "GET",
+		target    = "/early",
+		authority = "synthetic.invalid",
+		scheme    = "https",
+		early     = true,
+	}
+
+	context.allocator = allocator
+	for i in 0 ..< 1000 {
+		accepted := h3_on_early(&l, &r)
+		testing.expect(t, accepted == (i % 2 == 1))
+	}
+	testing.expect_value(t, probe.calls, 1000)
+	testing.expect_value(t, probe.accepted, 500)
+	testing.expect(t, probe.method == raw_data(r.method) && probe.path == raw_data(r.target), "the view borrows the capsule's strings")
+	testing.expect(t, probe.early, "an early view with no id")
+	testing.expect_value(t, len(l._records), 0)
+	testing.expect(t, r.user_data == nil, "no record attached to the request")
+	testing.expect_value(t, track.total_allocation_count, 0)
+	testing.expect_value(t, track.current_memory_allocated, 0)
 }

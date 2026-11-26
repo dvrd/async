@@ -1157,7 +1157,11 @@ h3_on_release :: proc(user: rawptr, r: ^http3.Server_Request) {
 	l._again = true
 }
 
-// The capsule's early-data policy: the host's, over a view of the request.
+// The capsule's early-data policy: the host's, over a view of the request on
+// this frame with strings borrowed from the capsule. It allocates nothing and
+// opens no record: records are created only in h3_on_request, whose request
+// the capsule always releases (h3_on_release), so a request the policy holds
+// back or that the connection drops before its handler runs leaves nothing.
 @(private)
 h3_on_early :: proc(data: rawptr, r: ^http3.Server_Request) -> bool {
 	l := cast(^H3_Listener)data
