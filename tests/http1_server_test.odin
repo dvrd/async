@@ -1,0 +1,544 @@
+package async
+
+import "base:runtime"
+import "core:net"
+import "core:sync"
+import "core:testing"
+import "core:time"
+import "http"
+import "http/exchange"
+import "owned"
+
+// A server connection on one task over a loopback pair; the test thread is the
+// client and speaks raw bytes. The handler answers every request with status,
+// length and body (or echoes the request body when echo is set).
+@(private = "file")
+Fixture :: struct {
+	task:        Task,
+	r:           ^Runtime,
+	socket:      Socket,
+	stream:      Stream,
+	conn:        H1_Server_Connection,
+	config:      H1_Server_Config,
+	step:        enum {
+		Begin,
+		Serve,
+		Finished,
+	},
+	// What the handler answers.
+	status:      int,
+	length:      i64,
+	body:        string,
+	headers:     []http.Header,
+	echo:        bool,
+	read_body:   bool,
+	upgrade:     bool,
+	// Per request.
+	x:           exchange.Exchange,
+	in_request:  bool,
+	body_read:   bool,
+	received:    [4096]u8,
+	received_n:  int,
+	read_error:  Error,
+	requests:    int,
+	methods:     [4]string,
+	paths:       [4]string,
+	method_text: [4][16]u8,
+	path_text:   [4][64]u8,
+	// When the connection finished.
+	begin_error: Error,
+	failure:     http.Error,
+	stats:       H1_Server_Stats,
+	upgraded:    bool,
+	prefetched:  [64]u8,
+	prefetched_n: int,
+	finished:    sync.Sema,
+}
+
+@(private = "file")
+fixture_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result {
+	f := cast(^Fixture)user
+	if !f.in_request {
+		f.in_request = true
+		f.body_read, f.received_n, f.read_error = false, 0, {}
+		exchange.destroy(&f.x)
+		if f.requests < len(f.methods) {
+			n := copy(f.method_text[f.requests][:], request.method)
+			f.methods[f.requests] = string(f.method_text[f.requests][:n])
+			m := copy(f.path_text[f.requests][:], request.path)
+			f.paths[f.requests] = string(f.path_text[f.requests][:m])
+		}
+		f.requests += 1
+	}
+	if (f.read_body || f.echo) && !f.body_read {
+		for {
+			n, error := h1_request_read(c, f.received[f.received_n:])
+			#partial switch error.kind {
+			case .None:
+				f.received_n += n
+				continue
+			case .Pending:
+				return .Waiting
+			case .Peer_Closed:
+				f.body_read = true
+			case:
+				f.read_error = error
+				f.in_request = false
+				return .Done
+			}
+			break
+		}
+	}
+	f.in_request = false
+	if f.upgrade && request.upgrade != "" {
+		_ = h1_respond_upgrade(c, {{"Upgrade", request.upgrade}})
+		return .Done
+	}
+
+	method := http.Method.HEAD if request.method == "HEAD" else .GET
+	body := string(f.received[:f.received_n]) if f.echo else f.body
+	length := i64(len(body)) if f.length == -2 else f.length
+	assert(exchange.init(&f.x, method).kind == .None)
+	assert(exchange.respond(&f.x, {status = f.status, headers = f.headers, content_length = length}).kind == .None)
+	if len(body) > 0 && http.response_body_allowed(f.status, request.method) {
+		chunk, error := owned.copy_bounded(transmute([]u8)body, len(body))
+		assert(error.kind == .None)
+		assert(exchange.submit(&f.x, &chunk) == .Accepted)
+	}
+	assert(exchange.finish(&f.x).kind == .None)
+	assert(h1_respond(c, &f.x).kind == .None)
+
+	return .Done
+}
+
+@(private = "file")
+fixture_resume :: proc(data: rawptr) -> Resume_Result {
+	f := cast(^Fixture)data
+
+	switch f.step {
+	case .Begin:
+		if error := accept_tcp(&f.stream, &f.task, f.socket, {}); error.kind != .None {
+			f.begin_error = error
+			f.step = .Finished
+			return .Done
+		}
+		if error := h1_server_begin(&f.conn, &f.task, &f.stream, f.config, fixture_handler, f); error.kind != .None {
+			f.begin_error = error
+			stream_abort(&f.stream)
+			stream_destroy(&f.stream)
+			f.step = .Finished
+			return .Done
+		}
+		f.step = .Serve
+		fallthrough
+	case .Serve:
+		result := h1_server_resume(&f.conn)
+		if result != .Done {
+			return result
+		}
+		f.failure = h1_server_failure(&f.conn)
+		f.stats = h1_server_stats(&f.conn)
+		if up, ok := h1_server_take_upgrade(&f.conn); ok {
+			f.upgraded = up.stream == &f.stream
+			f.prefetched_n = copy(f.prefetched[:], up.prefetched)
+		}
+		_ = stream_close(&f.stream, {})
+		stream_destroy(&f.stream)
+		h1_server_destroy(&f.conn)
+		exchange.destroy(&f.x)
+		f.step = .Finished
+	case .Finished:
+	}
+
+	return .Done
+}
+
+@(private = "file")
+fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(listen_error == nil)
+	defer net.close(listener)
+	endpoint, _ := net.bound_endpoint(listener)
+	client, dial_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, endpoint.port})
+	assert(dial_error == nil)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+
+	f.r = r
+	f.task = {
+		data      = f,
+		resume    = fixture_resume,
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			f := cast(^Fixture)data
+			stream_abort(&f.stream)
+			stream_destroy(&f.stream)
+			h1_server_destroy(&f.conn)
+			exchange.destroy(&f.x)
+			return .Done
+		},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^Fixture)data).finished)},
+	}
+	assert(register(r, &f.task).kind == .None)
+	adopted: Error
+	f.socket, adopted = adopt(r, &f.task, accepted)
+	assert(adopted.kind == .None)
+	assert(wake(r, &f.task))
+
+	return client
+}
+
+@(private = "file")
+with_server :: proc(t: ^testing.T, f: ^Fixture, exchange_bytes: proc(t: ^testing.T, client: net.TCP_Socket)) {
+	r := new(Runtime, runtime.heap_allocator())
+	defer free(r, runtime.heap_allocator())
+	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}).kind == .None)
+	assert(start(r).kind == .None)
+	client := fixture_start(f, r)
+	exchange_bytes(t, client)
+	net.close(client)
+	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second))
+	testing.expect_value(t, f.begin_error.kind, Error_Kind.None)
+	testing.expect_value(t, wait_idle(r).kind, Error_Kind.None)
+	shutdown(r)
+	testing.expect_value(t, join(r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(r).kind, Error_Kind.None)
+}
+
+@(private = "file")
+send_all :: proc(client: net.TCP_Socket, text: string) {
+	sent, error := net.send_tcp(client, transmute([]u8)text)
+	assert(error == nil && sent == len(text))
+}
+
+// Reads exactly len(expected) bytes and compares them.
+@(private = "file")
+expect_bytes :: proc(t: ^testing.T, client: net.TCP_Socket, expected: string, location := #caller_location) {
+	buffer := make([]u8, len(expected), runtime.heap_allocator())
+	defer delete(buffer, runtime.heap_allocator())
+	got := 0
+	for got < len(buffer) {
+		n, error := net.recv_tcp(client, buffer[got:])
+		if error != nil || n <= 0 {
+			break
+		}
+		got += n
+	}
+	testing.expectf(t, string(buffer[:got]) == expected, "got %q, want %q", string(buffer[:got]), expected, loc = location)
+}
+
+// Reads until the peer closes and returns what arrived.
+@(private = "file")
+read_to_end :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
+	got := 0
+	for got < len(buffer) {
+		n, error := net.recv_tcp(client, buffer[got:])
+		if error != nil || n <= 0 {
+			break
+		}
+		got += n
+	}
+
+	return string(buffer[:got])
+}
+
+@(test)
+h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
+	resolved, valid := h1_server_config({})
+	testing.expect(t, valid)
+	testing.expect_value(t, resolved.max_head_bytes, H1_DEFAULT_HEAD_BYTES)
+	testing.expect_value(t, resolved.max_headers, http.MAX_HEADERS)
+	testing.expect_value(t, resolved.max_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.max_requests, H1_DEFAULT_MAX_REQUESTS)
+	testing.expect_value(t, resolved.head_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.idle_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.body_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.write_timeout, H1_DEFAULT_TIMEOUT)
+
+	inherited, _ := h1_server_config({head_timeout = 2 * time.Second})
+	testing.expect_value(t, inherited.idle_timeout, 2 * time.Second)
+
+	for config in ([]H1_Server_Config {
+			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
+			{max_head_bytes = -1},
+			{max_headers = http.MAX_HEADERS + 1},
+			{max_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_requests = -1},
+			{body_timeout = -time.Second},
+			{write_timeout = 25 * time.Hour},
+			{min_transfer_rate = -1},
+		}) {
+		_, ok := h1_server_config(config)
+		testing.expectf(t, !ok, "%v accepted", config)
+	}
+}
+
+@(test)
+h1_server_request_helpers :: proc(t: ^testing.T) {
+	testing.expect_value(t, h1_request_target("GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n"), "/a?b=c")
+	testing.expect_value(t, h1_request_target("\r\nGET http://h/p HTTP/1.1\r\n\r\n"), "http://h/p")
+
+	close_cases := []struct {
+		version: string,
+		headers: []http.Header,
+		close:   bool,
+	} {
+		{"HTTP/1.1", nil, false},
+		{"HTTP/1.0", nil, true},
+		{"HTTP/1.1", {{"Connection", "keep-alive"}}, false},
+		{"HTTP/1.1", {{"connection", "Keep-Alive, Close"}}, true},
+		{"HTTP/1.1", {{"Connection", ""}}, true},
+		{"HTTP/1.1", {{"Connection", "upgrade,"}}, true},
+		{"HTTP/1.1", {{"Connection", "a b"}}, true},
+	}
+	for test in close_cases {
+		request := H1_Request {
+			version = test.version,
+			headers = test.headers,
+		}
+		testing.expectf(t, h1_request_wants_close(&request) == test.close, "%v %v", test.version, test.headers)
+	}
+
+	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}), "websocket")
+	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}}), "")
+	testing.expect_value(t, h1_request_upgrade({{"Connection", "upgrade"}}), "")
+}
+
+// Content-Length on keep-alive: two pipelined requests in one write get two
+// responses on the same connection, and the leftover bytes carry over.
+@(test)
+h1_server_frames_length_and_keeps_alive :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two?x HTTP/1.1\r\nHost: a\r\n\r\n")
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		expect_bytes(t, client, response)
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.paths[0], "/one")
+	testing.expect_value(t, f.paths[1], "/two?x")
+	testing.expect_value(t, f.stats.requests, u64(2))
+	testing.expect_value(t, f.failure.kind, http.Error_Kind.None)
+}
+
+// Unknown length on HTTP/1.1 is chunked; HEAD and 204 and 304 carry no body.
+@(test)
+h1_server_frames_chunked_head_204_304 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -1, "hello"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(
+			t,
+			client,
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		)
+		send_all(client, "HEAD / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n")
+	})
+
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	g.status, g.length = 204, 0
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "DELETE /x HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+	})
+
+	h := new(Fixture, runtime.heap_allocator())
+	defer free(h, runtime.heap_allocator())
+	h.status, h.length = 304, -1
+	with_server(t, h, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\nIf-None-Match: \"a\"\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n")
+	})
+}
+
+// HTTP/1.0 with unknown length is close-delimited; Connection: close closes.
+@(test)
+h1_server_frames_close_delimited :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -1, "legacy"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.0\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nlegacy")
+	})
+
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	g.status, g.length, g.body = 200, -2, "ok"
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	})
+	testing.expect_value(t, g.requests, 1)
+}
+
+// Request bodies: Content-Length and chunked, read through h1_request_read.
+@(test)
+h1_server_reads_length_and_chunked_bodies :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nabc")
+		time.sleep(20 * time.Millisecond)
+		send_all(client, "def")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nabcdef")
+		send_all(client, "POST /b HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n")
+		time.sleep(20 * time.Millisecond)
+		send_all(client, "2;ext=1\r\n12\r\n0\r\nX-Trailer: v\r\n\r\nGET /c HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nxyz12")
+		// The request after the chunked body was read with it and carried over.
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+	})
+	testing.expect_value(t, f.requests, 3)
+	testing.expect_value(t, f.paths[2], "/c")
+}
+
+// Expect: 100-continue is answered at the first body read; a body the handler
+// leaves unread closes the connection after the response.
+@(test)
+h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "PUT /u HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 100 Continue\r\n\r\n")
+		send_all(client, "data")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndata")
+	})
+
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	g.status, g.length, g.body = 200, -2, "no"
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno")
+	})
+}
+
+// Heads and bodies the server refuses: 413 for a declared body over the limit,
+// 400 for a malformed head, 431 for a head over the limit, each with close.
+@(test)
+h1_server_answers_errors :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	cases := []struct {
+		request:  string,
+		response: string,
+		failure:  http.Error_Kind,
+	} {
+		{
+			"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
+			"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Body_Oversized,
+		},
+		{
+			"GET / HTTP/1.1\r\n\r\n",
+			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Invalid_Header,
+		},
+		{
+			// Exactly max_head_bytes without the end of the head: nothing stays
+			// unread when the server closes.
+			"GET / HTTP/1.1\r\nHost: a\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Header_Oversized,
+		},
+	}
+	for test in cases {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length = 200, 0
+		f.config = {max_body_bytes = 10, max_head_bytes = 64}
+		@(static) current: string
+		@(static) expected: string
+		current, expected = test.request, test.response
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, current)
+			buffer: [512]u8
+			testing.expect_value(t, read_to_end(client, buffer[:]), expected)
+		})
+		testing.expect_value(t, f.requests, 0)
+		testing.expect_value(t, f.failure.kind, test.failure)
+	}
+}
+
+// A malformed chunked body fails the read; the handler gives up without a
+// response and the connection answers 400 and closes.
+@(test)
+h1_server_bad_chunk_answers_400 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+		buffer: [512]u8
+		testing.expect_value(
+			t,
+			read_to_end(client, buffer[:]),
+			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		)
+	})
+	testing.expect_value(t, f.read_error.kind, Error_Kind.Network_Error)
+	testing.expect_value(t, f.failure.kind, http.Error_Kind.Invalid_Chunk)
+}
+
+// A 101 hands the Stream back with the bytes that followed the request.
+@(test)
+h1_server_upgrade_keeps_prefetched :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.upgrade = true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /chat HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: example/1\r\n\r\nframe-bytes")
+		expect_bytes(
+			t,
+			client,
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: example/1\r\nConnection: Upgrade\r\n\r\n",
+		)
+	})
+	testing.expect(t, f.upgraded)
+	testing.expect_value(t, string(f.prefetched[:f.prefetched_n]), "frame-bytes")
+	testing.expect_value(t, f.stats.requests, u64(1))
+}
+
+// An idle connection closes once shut down, without a response.
+@(test)
+h1_server_shutdown_closes_idle :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status = 200
+	@(static) fixture: ^Fixture
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		for sync.atomic_load(&fixture.step) == .Begin {
+			time.sleep(time.Millisecond)
+		}
+		h1_server_shutdown(&fixture.conn)
+		buffer: [16]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "")
+	})
+	testing.expect_value(t, f.requests, 0)
+	testing.expect_value(t, f.stats.requests, u64(0))
+}
