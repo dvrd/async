@@ -1102,3 +1102,164 @@ h2_server_answers_after_deferred_work :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.deferred, 1)
 	testing.expect_value(t, app.off_task, 0)
 }
+
+// The facade over a TLS Stream: accept_tls_begin offering only "h2", then
+// h2_server_begin; curl --http2 -k gets a GET answered.
+@(test)
+h2_server_serves_over_tls :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	curl := h2e_curl()
+	exit, version, ran := h2e_execute({curl, "--version"})
+	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+		return
+	}
+	allocator := runtime.heap_allocator()
+	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	assert(store_error.kind == .None)
+	alpn := []string{async.ALPN_H2}
+	tls := async.Accept_TLS_Config {
+		store = store,
+		alpn  = alpn,
+	}
+
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	app.tls = &tls
+	h2e_app_start(&app, &r, {})
+	command := [?]string {
+		curl, "-sS", "-k", "--http2", "--max-time", "20",
+		"-w", "%{http_version} %{response_code}", "-o", "-", fmt.tprintf("https://127.0.0.1:%d/hello", app.port),
+	}
+	code, output, ok := h2e_execute(command[:])
+	testing.expectf(t, ok && code == 0, "TLS curl: %d %s", code, output)
+	testing.expectf(t, output == "hello\n2 200", "an HTTP/2 answer over TLS: %q", output)
+
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect_value(t, app.final[0].streams_total, 1)
+	testing.expect(t, app.quiescent[0], "the TLS Stream was quiescent when its task retired")
+	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+}
+
+// A peer that never acknowledges the server's SETTINGS gets GOAWAY with
+// SETTINGS_TIMEOUT once settings_timeout passed, and the connection closes.
+@(test)
+h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {settings_timeout = 300 * time.Millisecond})
+
+	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(error == nil)
+	assert(net.set_option(socket, .Receive_Timeout, 5 * time.Second) == nil)
+	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
+	testing.expect(t, send_error == .None && sent == len(hello), "preface and SETTINGS sent")
+
+	start := time.tick_now()
+	received: [dynamic]u8
+	defer delete(received)
+	buffer: [4096]u8
+	for time.tick_since(start) < 5 * time.Second {
+		n, recv_error := net.recv_tcp(socket, buffer[:])
+		if recv_error != .None || n == 0 {
+			break
+		}
+		append(&received, ..buffer[:n])
+	}
+	elapsed := time.tick_since(start)
+	testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 4 * time.Second, "closed after %v", elapsed)
+
+	// Walk the frames for a GOAWAY and its error code.
+	code := -1
+	for at := 0; at + 9 <= len(received); {
+		length := int(received[at]) << 16 | int(received[at + 1]) << 8 | int(received[at + 2])
+		if at + 9 + length > len(received) {
+			break
+		}
+		if received[at + 3] == 7 && length >= 8 {
+			payload := received[at + 9:]
+			code = int(payload[4]) << 24 | int(payload[5]) << 16 | int(payload[6]) << 8 | int(payload[7])
+		}
+		at += 9 + length
+	}
+	testing.expectf(t, code == int(http2.Error_Code.Settings_Timeout), "GOAWAY code %d", code)
+
+	net.close(socket)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A request whose body stalls past body_timeout is reset; another request on
+// the same connection is answered.
+@(test)
+h2_server_body_timeout_resets_one_stream :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {body_timeout = 300 * time.Millisecond})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	stalled := h2e_client_open(&cl, "POST", "/echo", false)
+	testing.expect(t, stalled != nil, "opened the stalled POST")
+	if stalled != nil {
+		start := time.tick_now()
+		reset :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return st.reset || st.ended
+		}
+		testing.expect(t, h2e_client_until(&cl, stalled, reset), "the stalled stream ended")
+		testing.expect(t, stalled.reset, "it was reset")
+		testing.expect_value(t, stalled.reset_code, http2.Error_Code.Cancel)
+		elapsed := time.tick_since(start)
+		testing.expectf(t, elapsed >= 250 * time.Millisecond, "reset after %v", elapsed)
+	}
+	hello := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
+	if hello != nil {
+		testing.expect_value(t, hello.status, 200)
+		testing.expect(t, !hello.reset, "not reset")
+	}
+	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// Cancelling the connection task mid-request: the handler sees closed and
+// reset, and the task retires only once the Stream is quiescent.
+@(test)
+h2_server_cancel_mid_request :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	st := h2e_client_open(&cl, "GET", "/hold", true)
+	start := time.tick_now()
+	for !intrinsics.atomic_load(&app.hold_open) && time.tick_since(start) < 10 * time.Second {
+		h2e_client_pump(&cl)
+	}
+	testing.expect(t, st != nil && intrinsics.atomic_load(&app.hold_open), "the request reached its handler")
+	sync.lock(&app.mu)
+	c := app.conns[0]
+	sync.unlock(&app.mu)
+	if c != nil {
+		async.cancel(&r, &c.task)
+		closed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return cl.eof
+		}
+		testing.expect(t, h2e_client_until(&cl, st, closed), "the connection closed")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
+	testing.expect(t, app.quiescent[0], "the Stream was quiescent when the task retired")
+}
