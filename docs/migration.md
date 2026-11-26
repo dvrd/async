@@ -173,6 +173,31 @@ Behaviour to check before switching:
 - A non-2xx answer to `h2_tunnel_open` closes the tunnel; read the body from the exchange.
 - surf's buffered (blocking) HTTP/2 path is surf's to migrate: the facade does not adopt an existing `tls.Conn`.
 
+## HTTP/3 listener (plan 023, phase A)
+
+`shared:async` now serves HTTP/3 from one task (`src/http3.odin`). It replaces the listener driver in Saba's `src/core/http3.odin`; dispatch and the rest of the policy stay in Saba. The task calls `h3_listen_begin` once, returns `h3_listener_resume` from every resume, and calls `h3_listener_close` before it returns `.Done` (its own shutdown, or `on_cancel`). The client side (an exchange and client tunnels over a non-blocking pool) is phase B; until then surf keeps the capsule's blocking pool and can already drop its own copies of the lookups below.
+
+| Today | Facade or capsule |
+| --- | --- |
+| Saba `http3_listen` (151-220) assigning the 24 `Live_Config` fields (187-212) | `H3_Listen_Config` (zero fields take `http3.listener_config_default`), checked by `http3.live_config_valid` in `h3_listen_begin`; `h3_listener_port` |
+| Saba `http3_resume` (222-252) with its 1 ms sleep | `h3_listener_resume`: steps until the socket is drained, then `wait_datagram` on the socket with `http3.listener_next_wait`; `h3_listener_wake` from any thread |
+| Saba request and response conversion (261-689) | `H3_Handler(l, request, user) -> Resume_Result` with `H3_Request{id, method, path, authority, scheme, protocol, headers, trailers, content_length, peer, early, closed, reset, user}`; `h3_request_read` (`.Peer_Closed` at the end), `h3_request_trailers`, `h3_respond(l, id, ^exchange.Exchange)` |
+| Saba `http3_field_valid`, `http3_skip_response_header` (590-617) | the checks in `h3_respond` and `h3_tunnel_accept`: `.Invalid_Config` for an invalid name or value; forbidden fields and `content-length` dropped, the length written from the head |
+| Saba deferred responses polled from the listener step | `h3_request_defer`: the producer's `deferred_complete` wakes the listener task and the handler runs again |
+| Saba CONNECT tunnel (755-918) reading `Connect_Stream.cancelled` (832, 897), `input_n`/`remote_fin` (905), `output_n` (909) | `h3_tunnel_accept` and `H3_Server_Tunnel`: `h3_tunnel_read/write/finish/reset/readable/writable`, `h3_tunnel_attach` for a step run on the listener task; in the capsule, `http3.connect_stream_status` and `http3.connect_reset_code` |
+| surf `alt_svc_h3` (`src/http3.odin` 665-720) | `alt_svc_parse` (`http.alt_svc_parse`): every alternative, `clear`, `ma`, `persist` |
+| surf `http3_pool_reuse` (375-426) | `http3.pool_lookup(pool, name, port, request, roots, tunnel)`: read-only, no drained lanes |
+| surf `wire.owner` (832, 1016, 1092), `&wire.stream` (1043, 1058), `wire.headers[:wire.header_count]` (982) | `http3.client_connect_open`, `http3.client_connect_stream`, `http3.client_connect_headers` (status and the regular fields) |
+| quic retry and reset setup through `shared:async/quic` | `QUIC_Retry_Tokens`, `quic_retry_tokens_init/rotate/destroy`, `QUIC_Reset_Secrets`, `QUIC_Reset_Config`, `quic_reset_secrets_init/rotate/destroy`; `H3_Idle_Config`, `H3_Qpack_Config`, `H3_Request_Phases` |
+
+Behaviour to check before switching:
+
+- The handler runs once a request is complete (HTTP/3 delivers the body whole; an extended CONNECT runs at its headers) and again on every listener step until it answers, then on exchange room, a Deferred completion, tunnel readiness when no step is attached, and close. It returns `.Done` only once `request.closed`; an earlier `.Done` resets the stream.
+- The exchange given to `h3_respond` stays the handler's: keep it until `request.closed`, then destroy it. `h3_respond` refuses a status outside 200-599.
+- `h3_tunnel_write` queues into the tunnel's 8 KiB output buffer and returns what it took; `h3_tunnel_writable` is exactly what a write takes now, counting the frame headers. After `h3_tunnel_finish` the tunnel keeps reading until the peer finishes.
+- The listener watches a close-on-exec duplicate of its UDP socket; the capsule still owns and closes the socket itself. `http3.listener_step` is unchanged; `http3.listener_step_drained` also says whether the socket was drained.
+- `live_prepare` and `listener_listen` now refuse `max_connections` outside 0-256 through `live_config_valid`.
+
 ## Budgets, owned and hpack (plan 019)
 
 Resource scopes and the allocator that charges them are now one package, and two packages left the directories they had no tie to. Behaviour is unchanged.
