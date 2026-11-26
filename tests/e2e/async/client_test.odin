@@ -722,8 +722,8 @@ client_cancel_fails_later_calls_on_each_protocol :: proc(t: ^testing.T) {
 }
 
 // client_exchange_cancel in the middle of a response (the head and five of a
-// hundred body bytes arrived) on each protocol: a later read or write returns
-// .Cancelled at once (docs/errors.md row 13), and the exchange's destroy and
+// hundred body bytes arrived) on each protocol: a later head, read or write
+// returns .Cancelled at once (docs/errors.md row 13), and the exchange's destroy and
 // the client's free everything, tracked through one allocator. The server sees
 // its request reset, not closed.
 @(test)
@@ -764,10 +764,7 @@ client_cancel_mid_response_frees_everything :: proc(t: ^testing.T) {
 	testing.expectf(t, run.begin_error.kind == .None, "begin: %v", run.begin_error)
 	for config, i in configs {
 		testing.expectf(t, run.got[i] > 0, "%v: body bytes before the cancel: %d (read: %v)", config.protocols, run.got[i], run.read_error[i])
-		// The head call is left out: after the head was delivered, HTTP/1.1
-		// answers it .Cancelled and HTTP/2 and HTTP/3 return the head again
-		// (reported as a finding: client_exchange_cancel's comment says every
-		// later call fails).
+		testing.expectf(t, run.cancelled[i][0] == .Cancelled, "%v: head after cancel: %v", config.protocols, run.cancelled[i][0])
 		testing.expectf(t, run.cancelled[i][1] == .Cancelled, "%v: read after cancel: %v", config.protocols, run.cancelled[i][1])
 		testing.expectf(t, run.cancelled[i][2] == .Cancelled, "%v: write after cancel: %v", config.protocols, run.cancelled[i][2])
 	}

@@ -572,6 +572,9 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 	if error := client_exchange_check(x); error.kind != .None {
 		return 0, error
 	}
+	if x._cancelled {
+		return 0, client_exchange_cancelled(x)
+	}
 	n: int
 	error: Error
 	switch x._state {
@@ -600,6 +603,9 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error {
 	if error := client_exchange_check(x); error.kind != .None {
 		return error
+	}
+	if x._cancelled {
+		return client_exchange_cancelled(x)
 	}
 	error: Error
 	switch x._state {
@@ -630,6 +636,9 @@ client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = ni
 client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 	if error := client_exchange_check(x); error.kind != .None {
 		return {}, error
+	}
+	if x._cancelled {
+		return {}, client_exchange_cancelled(x)
 	}
 	switch x._state {
 	case .Idle, .Failed:
@@ -669,6 +678,9 @@ client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 	if error := client_exchange_check(x); error.kind != .None {
 		return 0, error
 	}
+	if x._cancelled {
+		return 0, client_exchange_cancelled(x)
+	}
 	switch x._state {
 	case .Idle, .Failed:
 		return 0, x._error if x._error.kind != .None else internal_fault()
@@ -694,7 +706,7 @@ client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 	if x != nil && x._self == x && client_valid(x._client) && !owner_or_idle(x._client._task, "client_exchange_trailers") {
 		return nil
 	}
-	if client_exchange_check(x).kind != .None {
+	if client_exchange_check(x).kind != .None || x._cancelled {
 		return nil
 	}
 	#partial switch x._state {
@@ -952,6 +964,13 @@ client_enter :: proc(c: ^Client) {
 			conn.state = .Quiesce
 		}
 	}
+}
+
+// What every call on a cancelled exchange returns: the error it failed with
+// before the cancel, else .Cancelled, on every protocol.
+@(private)
+client_exchange_cancelled :: proc(x: ^Client_Exchange) -> Error {
+	return x._error if x._error.kind != .None else Error{kind = .Cancelled}
 }
 
 @(private)
