@@ -1,0 +1,153 @@
+# async
+
+async is a task scheduler, reactor, sockets, TLS, QUIC and offload pool for Odin, with HTTP/1.1, HTTP/2, HTTP/3 and WebSocket servers and clients on top. It is the runtime of the Saba web server and the surf client. A program imports `shared:async` and nothing else of it: one `Server` and one `Client` speak all three HTTP versions, and the per-protocol, transport and codec layers they are built from are in the same package.
+
+## Requirements
+
+The library builds only against the Odin fork at `~/dev/oss/Odin`; `odin` on `PATH` must be that compiler, or set `ODIN` to it. `ODIN_COMMIT` records the fork commit that CI tests with. The library takes `core:net`, `core:crypto/x509` and `core:encoding/pem` from the fork, so a stock Odin does not compile it. Running the suites needs Homebrew tools (curl with HTTP/3, nghttp2, ngtcp2, Go and more; [docs/testing.md](docs/testing.md) lists them); using the library needs only the compiler.
+
+## Depending on it
+
+Releases are tags named `vMAJOR.MINOR.PATCH` ([docs/releases.md](docs/releases.md)). A consumer pins a tag in KRS and builds with a `shared` collection whose `async` entry is that checkout's `src`:
+
+```sh
+odin build . -collection:shared=DIR     # DIR/async is this repository's src
+```
+
+```odin
+import async "shared:async"
+```
+
+Before v1.0.0 any release may break; [docs/migration.md](docs/migration.md) lists what changed in each release and what a host must check before it bumps its pin.
+
+## A server
+
+A handler runs again on every change of its request and returns `.Waiting`, `.Yield` or `.Done`. It keeps its response in `request.user` until `request_closed`. The complete program is [examples/server/main.odin](examples/server/main.odin); this is its handler:
+
+```odin
+handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	state := cast(^Request)r.user
+	if async.request_closed(r) {
+		if state != nil {
+			async.exchange_destroy(&state.exchange)
+			free(state)
+			r.user = nil
+		}
+		return .Done
+	}
+	if state == nil {
+		state = new(Request)
+		r.user = state
+	}
+	if state.answered {
+		return .Waiting
+	}
+	body := fmt.tprintf("hello %s\n", async.request_path(r))
+	if async.response_exchange_init(w, &state.exchange).kind != .None {
+		return .Done
+	}
+	async.exchange_respond(&state.exchange, {status = 200, content_length = i64(len(body))})
+	chunk, _ := async.owned_copy_bounded(transmute([]u8)body, len(body))
+	async.exchange_submit(&state.exchange, &chunk)
+	async.exchange_finish(&state.exchange)
+	async.response_send(w, &state.exchange)
+	state.answered = true
+	return .Waiting
+}
+```
+
+`server_begin` runs on the server's task. Leave `Server_Config.tls` nil for cleartext HTTP/1.1; with a credential store from `credential_store_from_pem` and `protocols = {.HTTP1, .H2, .H3}` the same handler serves all three versions at one port.
+
+## A client
+
+A `Client` is one origin's connections. `client_exchange_begin` starts a request; `client_exchange_head` and `client_exchange_read` return `.Pending` until the I/O they wait for resumes the task. The complete program is [examples/client/main.odin](examples/client/main.odin); this starts the request:
+
+```odin
+	config := async.Client_Config {
+		dial = {host = "127.0.0.1", port = 8080},
+	}
+	f.error = async.client_begin(&f.client, &f.task, config)
+	if f.error.kind == .None {
+		f.request = {
+			method = .GET,
+			url    = "http://127.0.0.1:8080/hello",
+		}
+		deadline := async.deadline_after(f.runtime, 10 * time.Second)
+		f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, deadline)
+	}
+```
+
+## A websocket
+
+`server_websocket_accept` turns a request into a `WS_Session` over HTTP/1.1, HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220). The complete echo server is [examples/websocket/main.odin](examples/websocket/main.odin):
+
+```odin
+echo :: proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
+	async.ws_message_send(s, message.kind, message.payload)
+}
+
+handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	state := cast(^Session)r.user
+	if async.request_closed(r) {
+		if state != nil {
+			if state.open {
+				async.ws_session_destroy(&state.session)
+			}
+			free(state)
+			r.user = nil
+		}
+		return .Done
+	}
+	if async.request_path(r) != "/ws" {
+		return .Done
+	}
+	if state == nil {
+		state = new(Session)
+		r.user = state
+	}
+	if state.open {
+		return .Waiting
+	}
+	error := async.server_websocket_accept(r, w, {}, &state.session, {events = {on_message = echo}})
+	#partial switch error.kind {
+	case .None:
+		state.open = true
+	case .Pending:
+	case:
+		return .Done
+	}
+	return .Waiting
+}
+```
+
+`ws_dial_begin`, `ws_connect_h2` and `ws_connect_h3` are the client side.
+
+`task examples` compiles the three programs and checks that every `odin` block above is a verbatim excerpt of one of them.
+
+## Where things are
+
+Start at the top and go down only when the common case does not fit:
+
+| Layer | Names | What it is |
+| --- | --- | --- |
+| Unified | `Server`, `server_*`, `Client`, `client_*` | One handler or one request API over HTTP/1.1, HTTP/2 and HTTP/3 |
+| Per protocol | `H1_*`, `H2_*`, `H3_*` | The protocol facades the unified ones pick from, for a host that wants one version |
+| Transport | `Stream`, `dial_*`, `accept_*`, `stream_*` | A plain or TLS byte stream with DNS, an address policy and ALPN |
+| WebSocket | `WS_Session`, `ws_*` | Sessions over any of the three versions |
+| Helpers | `Deferred`, `Body_Encoder`, `Body_Decoder`, `coding_*`, `Budget_*`, `owned_*` | Wake a task from another thread, gzip and brotli a step at a time, resource scopes, owned byte chunks |
+| Runtime | `Runtime`, `Task`, `init`, `spawn`, `register`, `listen`, `read`, `write` | The scheduler, the reactor and sockets |
+
+`api/async.txt` lists every public name of the root. A name the root does not have is public in its own package (`shared:async/runtime`, `shared:async/http/v2`, `shared:async/tls`, ...): nothing is made private to tidy the API.
+
+## API rules
+
+`shared:async` covers the common case, about 90% of programs. A niche customisation may import a deeper public package; when a consumer needs many deep names, the facade has a gap and the fix is in the facade. Breaking changes land before v1.0.0 without deprecation aliases.
+
+## Documentation
+
+- [docs/naming.md](docs/naming.md): the prefixes, lifecycle verbs and parameter order every facade follows.
+- [docs/errors.md](docs/errors.md): one `Error` with one kind per condition, failure accessors and teardown after cancel.
+- [docs/configs.md](docs/configs.md): the rules every config follows, budget scopes and timeouts.
+- [docs/migration.md](docs/migration.md): what each release changed and what to check.
+- [docs/architecture.md](docs/architecture.md): the capsule layers and the facades.
+- [docs/testing.md](docs/testing.md), [docs/releases.md](docs/releases.md) and [AGENTS.md](AGENTS.md): for contributors.
