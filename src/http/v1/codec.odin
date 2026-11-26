@@ -155,6 +155,14 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 }
 
 request_validate :: proc(request: http.Request) -> http.Error {
+	return request_validate_profile(request, false)
+}
+
+// request_validate, with the Upgrade field of the Upgrade request profile
+// admitted when upgrade is set: then exactly one nonempty Upgrade field is
+// required (RFC 9110 section 7.8).
+@(private)
+request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.Error {
 	if len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
 	}
@@ -175,12 +183,19 @@ request_validate :: proc(request: http.Request) -> http.Error {
 		return {kind = .Header_Limit}
 	}
 
+	upgrades := 0
+
 	for h, i in request.headers {
 		if !http.header_name_valid(h.name) || !http.header_value_valid(h.value) {
 			return {kind = .Invalid_Header}
 		}
 
-		if reserved_header(h.name) {
+		if upgrade && strings.equal_fold(h.name, "Upgrade") {
+			if strings.trim_space(h.value) == "" {
+				return {kind = .Invalid_Header}
+			}
+			upgrades += 1
+		} else if reserved_header(h.name) {
 			return {kind = .Reserved_Header}
 		}
 
@@ -189,6 +204,10 @@ request_validate :: proc(request: http.Request) -> http.Error {
 				return {kind = .Invalid_Header}
 			}
 		}
+	}
+
+	if upgrade && upgrades != 1 {
+		return {kind = .Invalid_Header}
 	}
 
 	return {}
@@ -289,21 +308,60 @@ request_encode_content :: proc(
 	written: int,
 	err: http.Error,
 ) {
-	accept_encoding := ""
+	accept: bit_set[http.Content_Coding]
 	switch encoding {
 	case .Identity:
-		accept_encoding = "identity"
 	case .Gzip:
-		accept_encoding = "gzip, identity"
+		accept = {.Gzip}
 	case:
 		return 0, {kind = .Invalid_Config}
 	}
+
+	return request_encode_profile(dst, request, profile, accept, content_length)
+}
+
+// The Accept-Encoding value advertising accept: its codings, then identity,
+// which is always acceptable. The Identity member adds nothing.
+request_accept_encoding_value :: proc(accept: bit_set[http.Content_Coding]) -> string {
+	gzip, brotli := .Gzip in accept, .Brotli in accept
+
+	if gzip && brotli {
+		return "gzip, br, identity"
+	}
+	if gzip {
+		return "gzip, identity"
+	}
+	if brotli {
+		return "br, identity"
+	}
+
+	return "identity"
+}
+
+// request_encode_content with the content codings to advertise as a set, for
+// every request profile. Under Upgrade the caller's headers carry exactly one
+// nonempty Upgrade field, written as given, and the encoder writes
+// "Connection: Upgrade": a 101 then takes the connection out of HTTP/1. Every
+// other reserved field stays refused under every profile.
+request_encode_profile :: proc(
+	dst: []u8,
+	request: http.Request,
+	profile: Request_Profile,
+	accept: bit_set[http.Content_Coding],
+	content_length: i64 = -1,
+) -> (
+	written: int,
+	err: http.Error,
+) {
+	accept_encoding := request_accept_encoding_value(accept)
 	connection := ""
 	switch profile {
 	case .Close:
 		connection = "close"
 	case .Keep_Alive:
 		connection = "keep-alive"
+	case .Upgrade:
+		connection = "Upgrade"
 	case:
 		return 0, {kind = .Invalid_Config}
 	}
@@ -312,7 +370,7 @@ request_encode_content :: proc(
 		return 0, e
 	}
 
-	if validation_error := request_validate(request); validation_error.kind != .None {
+	if validation_error := request_validate_profile(request, profile == .Upgrade); validation_error.kind != .None {
 		return 0, validation_error
 	}
 	if content_length < -1 || (content_length >= 0 && len(request.body) != 0) {

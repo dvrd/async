@@ -5,9 +5,12 @@ import "core:strings"
 import "core:bytes"
 import "core:strconv"
 
+// Upgrade asks to switch protocols (RFC 9110 section 7.8): the request names
+// them in its own Upgrade field and the encoder writes "Connection: Upgrade".
 Request_Profile :: enum {
 	Close,
 	Keep_Alive,
+	Upgrade,
 }
 
 // Response metadata eligibility only. The caller must have requested persistence,
