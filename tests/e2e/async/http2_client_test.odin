@@ -18,6 +18,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
 import http "shared:async/http"
@@ -47,6 +48,8 @@ H2C :: struct {
 	error:     async.Error,
 	resumes:   int,
 	quiescent: bool,
+	// h2_client_failure when the task retired, before h2_client_destroy.
+	final:     async.H2_Failure,
 	finished:  sync.Sema,
 }
 
@@ -114,6 +117,7 @@ h2c_cancel :: proc(data: rawptr) -> async.Resume_Result {
 h2c_done :: proc(data: rawptr) {
 	h := cast(^H2C)data
 	if h.serving {
+		h.final = async.h2_client_failure(&h.client)
 		async.h2_client_destroy(&h.client)
 	}
 	h.quiescent = async.stream_quiescent(&h.stream)
@@ -180,6 +184,10 @@ H2C_Fetch :: struct {
 	// What ended the read other than .Peer_Closed.
 	error:          async.Error,
 	failure:        async.H2_Failure,
+	// What ended the exchange, a clean end (.Peer_Closed) included, and its
+	// h2_exchange_failure then.
+	end:            async.Error,
+	end_failure:    async.H2_Failure,
 }
 
 h2c_fetch_init :: proc(f: ^H2C_Fetch, method: http.Method, url: string) {
@@ -235,6 +243,7 @@ h2c_count :: proc(headers: []http.Header, name: string) -> int {
 
 // Ends the fetch: keeps what failed and destroys the exchange.
 h2c_fetch_end :: proc(f: ^H2C_Fetch, error: async.Error) {
+	f.end, f.end_failure = error, async.h2_exchange_failure(&f.x)
 	if error.kind != .Peer_Closed {
 		f.error = error
 		f.failure = async.h2_exchange_failure(&f.x)
@@ -1300,4 +1309,154 @@ h2_client_decodes_a_gzip_response :: proc(t: ^testing.T) {
 	h2c_fetch_free(f)
 	free(client, runtime.heap_allocator())
 	free(server, runtime.heap_allocator())
+}
+
+// --- a raw peer that ends the connection ---
+
+H2C_Raw_Mode :: enum {
+	// Send SETTINGS, wait for the request, answer GOAWAY with code (last
+	// stream 0: the request was not processed).
+	Goaway,
+	// Send SETTINGS, wait for the request, close the TCP connection.
+	Close,
+}
+
+H2C_Raw :: struct {
+	listener: net.TCP_Socket,
+	mode:     H2C_Raw_Mode,
+	code:     u32,
+	worker:   ^thread.Thread,
+	saw:      bool,
+}
+
+// Whether input (the client's preface and frames) holds a whole HEADERS frame.
+h2c_raw_has_headers :: proc(input: []u8) -> bool {
+	PREFACE :: 24
+	at := PREFACE
+	for at + 9 <= len(input) {
+		length := int(input[at]) << 16 | int(input[at + 1]) << 8 | int(input[at + 2])
+		if at + 9 + length > len(input) {
+			return false
+		}
+		if input[at + 3] == 1 {
+			return true
+		}
+		at += 9 + length
+	}
+
+	return false
+}
+
+h2c_raw_serve :: proc(p: ^H2C_Raw) {
+	conn, _, accepted := net.accept_tcp(p.listener)
+	if accepted != nil {
+		return
+	}
+	defer net.close(conn)
+	_ = net.set_option(conn, .Receive_Timeout, 5 * time.Second)
+	settings := [9]u8{0, 0, 0, 4, 0, 0, 0, 0, 0}
+	_, _ = net.send_tcp(conn, settings[:])
+	input: [4096]u8
+	have := 0
+	for !h2c_raw_has_headers(input[:have]) {
+		n, error := net.recv_tcp(conn, input[have:])
+		if error != nil || n <= 0 {
+			return
+		}
+		have += n
+	}
+	sync.atomic_store(&p.saw, true)
+	if p.mode == .Goaway {
+		goaway := [17]u8{0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, u8(p.code >> 24), u8(p.code >> 16), u8(p.code >> 8), u8(p.code)}
+		_, _ = net.send_tcp(conn, goaway[:])
+		// Keep the connection open until the client lets go of it.
+		for {
+			n, error := net.recv_tcp(conn, input[:])
+			if error != nil || n <= 0 {
+				return
+			}
+		}
+	}
+}
+
+H2C_Raw_Run :: struct {
+	fetch:          H2C_Fetch,
+	// h2_client_failure when the fetch ended, and when the client retired.
+	client_failure: async.H2_Failure,
+	final:          async.H2_Failure,
+}
+
+h2c_raw_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Raw_Run)h.user
+	if !h2c_fetch_step(h, &s.fetch) {
+		return false
+	}
+	s.client_failure = async.h2_client_failure(&h.client)
+
+	return true
+}
+
+// Runs one GET against a raw peer in the given mode.
+h2c_raw_run :: proc(t: ^testing.T, mode: H2C_Raw_Mode, code: u32, run: ^H2C_Raw_Run) {
+	r: async.Runtime
+	h2c_runtime(&r)
+	listener, port := loopback_listener()
+	peer := H2C_Raw {
+		listener = listener,
+		mode     = mode,
+		code     = code,
+	}
+	peer.worker = thread.create_and_start_with_poly_data(&peer, h2c_raw_serve)
+	h2c_fetch_init(&run.fetch, .GET, fmt.tprintf("http://127.0.0.1:%d/anything", port))
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, port, {}, h2c_raw_step, run)
+	run.final = client.final
+	thread.join(peer.worker)
+	thread.destroy(peer.worker)
+	net.close(listener)
+	end_runtime(t, &r)
+	free(client, runtime.heap_allocator())
+	testing.expect(t, sync.atomic_load(&peer.saw), "the peer saw the request")
+}
+
+// The server answers the request with GOAWAY (ENHANCE_YOUR_CALM, last stream
+// 0): the exchange ends as a clean end by the peer (docs/errors.md row 12),
+// not processed, with the GOAWAY's code, and h2_client_failure keeps the code.
+@(test)
+h2_client_failure_keeps_the_goaway_code :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	run: H2C_Raw_Run
+	h2c_raw_run(t, .Goaway, 0xb, &run)
+	f := &run.fetch
+	testing.expectf(t, f.done && f.end.kind == .Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
+	testing.expectf(t, f.end_failure.not_processed, "not processed: %v", f.end_failure)
+	testing.expect_value(t, f.end_failure.peer_code, u32(0xb))
+	testing.expect_value(t, len(f.body), 0)
+	testing.expect_value(t, run.client_failure.peer_code, u32(0xb))
+	// Left out, reported as a finding: once the client retired, its Error is
+	// .None although the server ended it with GOAWAY (h2_client_failure's
+	// comment names the server's GOAWAY among the Errors).
+	testing.expect_value(t, run.final.peer_code, u32(0xb))
+	h2c_fetch_free(f)
+}
+
+// The server closes the TCP connection after the request, with no GOAWAY: the
+// Stream fails, and h2_client_failure keeps the Stream's own error, a clean
+// end by the peer too (EOF, row 12) with the transport's cause filled; the
+// exchange fails with the same kind and no GOAWAY code.
+@(test)
+h2_client_failure_keeps_the_stream_error :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	run: H2C_Raw_Run
+	h2c_raw_run(t, .Close, 0, &run)
+	f := &run.fetch
+	testing.expectf(t, f.done && f.end.kind == .Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
+	testing.expect_value(t, len(f.body), 0)
+	testing.expect_value(t, f.end_failure.peer_code, u32(0))
+	testing.expectf(t, run.client_failure.error.kind == .Peer_Closed, "h2_client_failure: %v", run.client_failure)
+	testing.expect_value(t, run.client_failure.peer_code, u32(0))
+	testing.expectf(t, run.final.error.kind == .Peer_Closed, "h2_client_failure at the end: %v", run.final)
+	h2c_fetch_free(f)
 }
