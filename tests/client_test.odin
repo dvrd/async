@@ -9,12 +9,24 @@ import owned "owned"
 // Defaults, and the pool HTTP/3 needs.
 @(test)
 client_config_fills_defaults :: proc(t: ^testing.T) {
-	resolved, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80, deadline = {at = 5, epoch = 1}}})
+	ids := []u16{1, 2, 3}
+	resolved, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80, dns_ids = ids}})
 	testing.expect(t, valid, "valid")
 	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .H2})
 	testing.expect_value(t, resolved.max_connections, CLIENT_DEFAULT_CONNECTIONS)
 	testing.expect_value(t, resolved.dial_timeout, CLIENT_DEFAULT_DIAL_TIMEOUT)
-	testing.expect(t, resolved.dial.deadline == {}, "each dial has its own deadline")
+	testing.expect(t, resolved.dial.dns_ids == nil, "dns_ids are ignored: each dial draws its own")
+
+	// A nested field the client sets itself is refused, never overwritten.
+	alpn := []string{ALPN_H2}
+	for config in ([]Client_Config {
+			{dial = {host = "127.0.0.1", port = 80, deadline = {at = 5, epoch = 1}}},
+			{dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{server_name = "a", alpn = alpn}}},
+			{dial = {host = "127.0.0.1", port = 80}, http1 = {deadline = {at = 5, epoch = 1}}},
+		}) {
+		_, refused := client_config_resolve(config)
+		testing.expectf(t, !refused, "%v is refused", config)
+	}
 
 	_, valid = client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.H3}})
 	testing.expect(t, !valid, "HTTP/3 needs a pool")

@@ -31,6 +31,33 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	resolved, valid = server_config_resolve(nil, {connection_limits = limits, http1 = {max_requests = 7}})
 	testing.expect(t, valid && resolved.http1.connection_limits == limits, "HTTP/1.1 takes the connection limits")
 	testing.expect_value(t, resolved.http1.max_requests, 7)
+	// The per-protocol fields the server does not own pass through.
+	resolved, valid = server_config_resolve(nil, {http1 = {request_limits = limits}, http2 = {request_limits = limits}})
+	testing.expect(t, valid && resolved.http1.request_limits == limits && resolved.http2.request_limits == limits, "request limits pass through")
+}
+
+// A nested field the server sets itself is the caller's to leave zero: a
+// value there is refused, never silently overwritten (docs/configs.md
+// section 4).
+@(test)
+server_config_refuses_fields_it_owns :: proc(t: ^testing.T) {
+	scope, created := budget_create_root({bytes = 1 << 20, streams = 4, jobs = 4})
+	testing.expect_value(t, created, Budget_Error.None)
+	defer budget_release_scope(&scope)
+	store := (^Credential_Store)(uintptr(8))
+	alpn := []string{ALPN_HTTP1}
+	for config in ([]Server_Config {
+			{http1 = {scope = scope}},
+			{http1 = {connection_limits = {bytes = 1}}},
+			{http2 = {scope = scope}},
+			{http2 = {connection_limits = {bytes = 1}}},
+			{http3 = {endpoint = {net.IP4_Loopback, 4433}}},
+			{tls = Accept_TLS_Config{store = store, alpn = alpn}},
+			{tls = Accept_TLS_Config{store = store, require_alpn = true}},
+		}) {
+		_, valid := server_config_resolve(nil, config)
+		testing.expectf(t, !valid, "%v is refused", config)
+	}
 }
 
 // ALPN in server preference order, and the facade each connection gets.

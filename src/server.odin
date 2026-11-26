@@ -52,7 +52,8 @@ Server_Config :: struct {
 	backlog:           int,
 	// TLS for the TCP connections. Nil serves cleartext. The server sets alpn
 	// from protocols ({ALPN_H2, ALPN_HTTP1}, in that order) and require_alpn
-	// when HTTP/1.1 is not offered; every other field is used as given.
+	// when HTTP/1.1 is not offered, so both must be left zero
+	// (.Invalid_Config otherwise); every other field is used as given.
 	tls:               Maybe(Accept_TLS_Config),
 	// What the server speaks. Empty is {.HTTP1, .H2}. Cleartext HTTP/2 (prior
 	// knowledge) is served only when protocols is exactly {.H2}; otherwise a
@@ -63,22 +64,26 @@ Server_Config :: struct {
 	// TCP connections served at once; one more is closed as soon as it is
 	// accepted. Zero is the runtime's task capacity.
 	max_connections:   int,
-	// The server's budget scope and each connection's limits: HTTP/1.1 opens a
-	// child scope per connection itself, HTTP/2 gets one created here. The
-	// HTTP/3 listener has no scope. Zero is unmanaged.
+	// The server's budget scope, the parent of every TCP connection's, and the
+	// limits of the child each connection opens under it (zero limits: the
+	// connection charges scope; docs/configs.md section 2). The HTTP/3
+	// listener takes no scope. Zero is unmanaged.
 	scope:             Budget_Scope,
 	connection_limits: Budget_Limits,
-	// The per-protocol settings. http1.scope and http1.connection_limits, and
-	// http2.scope, are overwritten from scope and connection_limits.
-	// http3.endpoint is overwritten from endpoint.address and quic_port, and a
-	// nil http3.credentials is taken from tls.store.
+	// The per-protocol settings, used as given except for what the server
+	// sets itself, which must be left zero (.Invalid_Config otherwise):
+	// http1.scope, http1.connection_limits, http2.scope and
+	// http2.connection_limits come from scope and connection_limits, and
+	// http3.endpoint from endpoint.address and quic_port. Derived defaults: a
+	// zero http1.allocator, http2.allocator or http3.allocator is allocator,
+	// and a nil http3.credentials is tls.store.
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
 	http3:             H3_Listener_Config,
 	// Accept websockets (server_websocket_accept) over HTTP/2 and HTTP/3 too:
-	// sets http2.enable_connect_protocol and http3.enable_connect_protocol, so
-	// the server advertises extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1
-	// upgrades need nothing.
+	// sets http2.enable_connect_protocol and http3.enable_connect_protocol
+	// (each stays set when the caller set it), so the server advertises
+	// extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1 upgrades need nothing.
 	websocket:         bool,
 	// Allocates connection records, connection tasks and request records. Zero
 	// is context.allocator at server_begin. It must be usable from any worker.
@@ -1014,12 +1019,27 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if result.quic_port < 0 || result.quic_port > 65535 || result.endpoint.port < 0 || result.endpoint.port > 65535 {
 		return result, false
 	}
+	// What the server sets itself is refused rather than overwritten.
+	if budget.managed(config.http1.scope) ||
+	   config.http1.connection_limits != {} ||
+	   budget.managed(config.http2.scope) ||
+	   config.http2.connection_limits != {} ||
+	   config.http3.endpoint.address != nil ||
+	   config.http3.endpoint.port != 0 {
+		return result, false
+	}
+	if tls, secure := config.tls.?; secure && (tls.alpn != nil || tls.require_alpn) {
+		return result, false
+	}
 	if result.websocket {
 		result.http2.enable_connect_protocol = true
 		result.http3.enable_connect_protocol = true
 	}
 	result.http1.scope = result.scope
 	result.http1.connection_limits = result.connection_limits
+	if result.http1.allocator.procedure == nil {
+		result.http1.allocator = result.allocator
+	}
 
 	return result, true
 }

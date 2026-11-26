@@ -50,10 +50,12 @@ CLIENT_CLOSE_TIMEOUT :: 5 * time.Second
 // Settings of a Client. Zero values select the defaults named.
 Client_Config :: struct {
 	// Where the origin is: host, port, DNS, the address policy and TLS. Nil
-	// tls dials cleartext. The deadline is ignored (dial_timeout bounds each
-	// dial), tls.alpn is set from protocols, and dns_ids is ignored: every
-	// dial draws fresh query IDs (Dial_Config.dns_ids), so a long-lived
-	// client never repeats them.
+	// tls dials cleartext. What the client sets itself must be left zero
+	// (.Invalid_Config otherwise): deadline (dial_timeout bounds each dial)
+	// and tls.alpn (set from protocols). dns_ids is ignored: every dial draws
+	// fresh query IDs, so a long-lived client never repeats them, and a value
+	// given here has nothing to override. A zero stream.allocator is
+	// allocator.
 	dial:            Dial_Config,
 	// Bounds each dial. Zero is CLIENT_DEFAULT_DIAL_TIMEOUT.
 	dial_timeout:    time.Duration,
@@ -63,9 +65,11 @@ Client_Config :: struct {
 	protocols:       bit_set[Protocol],
 	// HTTP/1.1 connections kept at once. Zero is CLIENT_DEFAULT_CONNECTIONS.
 	max_connections: int,
-	// Each HTTP/1.1 exchange's settings; deadline is the request's.
+	// Each HTTP/1.1 exchange's settings. deadline is the request's
+	// (client_exchange_begin) and must be left zero (.Invalid_Config
+	// otherwise).
 	http1:           H1_Client_Config,
-	// The HTTP/2 connection's settings.
+	// The HTTP/2 connection's settings. A zero allocator is allocator.
 	http2:           H2_Client_Config,
 	// The pool HTTP/3 exchanges run on. Required with .H3; borrowed, and may
 	// be shared with other clients and tasks.
@@ -911,10 +915,16 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
-	result.dial.deadline = {}
 	// Each dial draws its own query IDs.
 	result.dial.dns_ids = nil
+	_, alpn := config.dial.tls.?
+	if alpn {
+		alpn = config.dial.tls.?.alpn != nil
+	}
 	valid :=
+		config.dial.deadline == {} &&
+		config.http1.deadline == {} &&
+		!alpn &&
 		result.dial.host != "" &&
 		result.dial.port > 0 &&
 		result.dial.port <= 65535 &&
