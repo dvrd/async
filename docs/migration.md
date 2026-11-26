@@ -221,9 +221,9 @@ Behaviour to check before switching:
 - Only the first resolved address is dialed.
 - Attached tunnel steps also run at their `h3_tunnel_wake_at` deadline; a deadline already past steps the tunnel on the next resume.
 
-## Websocket (plan 024, stage 1)
+## Websocket (plan 024)
 
-`shared:async` now runs websocket sessions (`src/websocket.odin`) and the `websocket` capsule validates both sides of the handshake. One session engine, `WS_Session`, runs over a Stream taken out of HTTP/1.1 by a 101 (`H1_Upgrade`) and over an RFC 8441 tunnel of the HTTP/2 server or client (`H2_Tunnel`). It replaces Saba's session (`websocket/websocket.odin`), its second session and hand-written frame codec (`development/development.odin` 825-1060) and its HTTP/1 and HTTP/2 upgrade adapters, and surf's two client engines and its HTTP/1.1 and RFC 8441 upgrades. HTTP/3 (RFC 9220: `ws_accept_h3`, `ws_connect_h3`) follows once the HTTP/3 client lands. Origin and subprotocol policy, routing and the application stay the consumers'.
+`shared:async` now runs websocket sessions (`src/websocket.odin`) and the `websocket` capsule validates both sides of the handshake. One session engine, `WS_Session`, runs over a Stream taken out of HTTP/1.1 by a 101 (`H1_Upgrade`), over an RFC 8441 tunnel of the HTTP/2 server or client (`H2_Tunnel`) and over an RFC 9220 tunnel of the HTTP/3 listener or pool (`H3_Server_Tunnel`, `^H3_Client_Tunnel`). It replaces Saba's session (`websocket/websocket.odin`), its second session and hand-written frame codec (`development/development.odin` 825-1060) and its HTTP/1, HTTP/2 and HTTP/3 upgrade adapters, and surf's two client engines and its HTTP/1.1, RFC 8441 and RFC 9220 upgrades. Origin and subprotocol policy, routing and the application stay the consumers'.
 
 | Today | Facade or capsule |
 | --- | --- |
@@ -239,11 +239,15 @@ Behaviour to check before switching:
 | Saba `send`, `close`, `subprotocol` (436-509) | `ws_message_send(s, kind, payload)` (`.Capacity` above `max_output_bytes`), `ws_ping`, `ws_close(s, code, reason)`, `ws_session_protocol`, `ws_session_closed` |
 | surf blocking and non-blocking HTTP/1.1 dial (`websocket.odin` 356-470, `websocket_async.odin` 900-1035) | `WS_Dial`: `ws_dial_begin(d, task, stream, WS_Dial_Config{dial, options, exchange, session})`, `ws_dial_finish(d, out)` until not `.Pending` with `ws_dial_wait`, `ws_dial_failure`, `ws_dial_end` |
 | surf RFC 8441 client (`http2_websocket.odin` 38-640) | `ws_connect_h2(c, x, options, s, config)` on the caller's `H2_Client`; the head is checked in `ws_session_step`, a refusal ends the session as `.Refused` with its status |
+| Saba `core/http3.odin` CONNECT adapter (755-918) | `ws_accept_h3(l, request, policy, s, config)`: accepts the tunnel with 200 and attaches the session, which the listener steps (`h3_tunnel_attach`, timers through `h3_tunnel_wake_at`) |
+| surf RFC 9220 client (`http3.odin` 821-1119) | `ws_connect_h3(p, t, task, options, dial, s, config)`: opens `t` on the caller's `H3_Pool` and attaches the session; the task returns `ws_session_step`, which runs `h3_tunnel_resume`, and the head is checked there as for HTTP/2 |
 
 Behaviour to check before switching:
 
 - A session over a Stream is stepped by the Stream's task: return `ws_session_step` from every resume and `ws_session_cancel` from `on_cancel`. It drives the Stream itself and closes it: the server first, the client after the server's close or `close_timeout` (RFC 6455 section 7.1.1). Destroy the session, then the Stream, once the step returned `.Done`.
 - A server's HTTP/2 session is stepped by its connection; the handler keeps returning `.Waiting` and destroys the session once `request.closed`. A client's HTTP/2 session is stepped by the client's task, after its other `h2_` calls: `ws_session_step` ends with `h2_client_resume`. After `.Done`, destroy the session, then the exchange, and resume the client yourself.
+- A server's HTTP/3 session is stepped by its listener, as on HTTP/2. A client's HTTP/3 session is stepped through its tunnel: return `ws_session_step` from every resume of the tunnel's task; `.Done` comes once the session ended and the tunnel closed and freed itself, then destroy the session. On `on_cancel`, `ws_session_cancel` resets the tunnel and returns `.Done`.
+- An HTTP/3 session asks its tunnel to step it again right after it read input, and every millisecond while a write waits for room: the HTTP/3 tunnels do not yet step on regained room by themselves, and a message larger than their queues would otherwise stall.
 - `on_close` is called once, when the session ended and its transport is finished or aborted; the step then returns `.Done`. Messages received after this side sent Close are dropped.
 - Protocol violations close with 1002 (frames, sequence), 1007 (invalid UTF-8) or 1009 (frame, message or fragment limits, or an allocation the budget refused); the idle, frame and message timeouts close with 1001.
 - `ws_message_send` copies the message; called outside a step on the session's own task it writes at once what the tunnel takes. A client masks every frame with a fresh key from `core:crypto`.
