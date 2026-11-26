@@ -1,11 +1,117 @@
 package async
 
+import "core:io"
+import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
+import tls_api "tls"
 
-// The facade's declarations keep the shapes plans 021-024 build on. The
-// procedures are not called until they are implemented.
+// A deadline converts to a tick and to wall time and back within one runtime,
+// to within the time the conversions themselves take.
+@(test)
+deadline_conversions_round_trip :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&r).kind == .None)
+	slack :: 50 * time.Millisecond
+
+	d := deadline_after(&r, 2 * time.Second)
+	tick := deadline_to_tick(&r, d)
+	ahead := time.tick_diff(time.tick_now(), tick)
+	testing.expectf(t, ahead > 2 * time.Second - slack && ahead <= 2 * time.Second, "tick %v ahead", ahead)
+	back := deadline_from_tick(&r, tick)
+	testing.expect_value(t, back.epoch, r.epoch)
+	testing.expectf(t, abs(back.at - d.at) < i64(slack), "tick round trip off by %v", back.at - d.at)
+
+	wall := deadline_to_time(&r, d)
+	later := time.diff(time.now(), wall)
+	testing.expectf(t, later > 2 * time.Second - slack && later <= 2 * time.Second, "time %v ahead", later)
+	again := deadline_from_time(&r, wall)
+	testing.expect_value(t, again.epoch, r.epoch)
+	testing.expectf(t, abs(again.at - d.at) < i64(slack), "time round trip off by %v", again.at - d.at)
+
+	// Zero is no deadline both ways, and never expires.
+	testing.expect_value(t, deadline_to_tick(&r, {}), time.Tick{})
+	testing.expect_value(t, deadline_to_time(&r, {}), time.Time{})
+	testing.expect_value(t, deadline_from_tick(&r, {}), Deadline{})
+	testing.expect_value(t, deadline_from_time(&r, {}), Deadline{})
+	testing.expect(t, !deadline_expired(&r, {}))
+
+	testing.expect(t, !deadline_expired(&r, d))
+	past := deadline_from_time(&r, time.time_add(time.now(), -time.Second))
+	testing.expect(t, past.at > 0 && deadline_expired(&r, past))
+	testing.expect(t, deadline_expired(&r, deadline_from_tick(&r, time.tick_add(time.tick_now(), -time.Second))))
+}
+
+// A deadline from another runtime's epoch means nothing on this clock: it
+// converts as already expired.
+@(test)
+deadline_of_another_runtime_is_expired :: proc(t: ^testing.T) {
+	a, b: Runtime
+	testing.expect(t, init(&a, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&a).kind == .None)
+	testing.expect(t, init(&b, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&b).kind == .None)
+	testing.expect(t, a.epoch != b.epoch)
+
+	elsewhere := deadline_after(&b, time.Hour)
+	testing.expect(t, deadline_expired(&a, elsewhere))
+	// Read the clock after converting: the result is already behind it.
+	tick := deadline_to_tick(&a, elsewhere)
+	testing.expect(t, tick != {} && time.tick_diff(time.tick_now(), tick) < 0)
+	wall := deadline_to_time(&a, elsewhere)
+	testing.expect(t, wall != {} && time.diff(time.now(), wall) < 0)
+	testing.expect(t, !deadline_expired(&b, elsewhere))
+}
+
+@(test)
+net_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
+	testing.expect_value(t, error_from_net(nil), Error{})
+	testing.expect_value(t, error_from_net(net.Connection_Error.None), Error{})
+	Case :: struct {
+		cause: net.Network_Error,
+		kind:  Error_Kind,
+	}
+	cases := []Case {
+		{net.TCP_Recv_Error.Timeout, .Timeout},
+		{net.TCP_Send_Error.Timeout, .Timeout},
+		{net.Dial_Error.Timeout, .Timeout},
+		{net.Connection_Error.Cancelled, .Cancelled},
+		{net.Connection_Error.Peer_Closed, .Peer_Closed},
+		{net.TCP_Recv_Error.Connection_Closed, .Peer_Closed},
+		{net.TCP_Send_Error.Connection_Closed, .Peer_Closed},
+		{net.Connection_Error.Closed, .Closed},
+		{net.Connection_Error.No_Progress, .No_Progress},
+		{net.Dial_Error.Refused, .Network_Error},
+		{net.Connection_Error.Protocol_Failed, .Network_Error},
+	}
+	for c in cases {
+		e := error_from_net(c.cause)
+		testing.expectf(t, e.kind == c.kind && e.network_cause == c.cause, "%v -> %v", c.cause, e)
+	}
+}
+
+@(test)
+tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
+	testing.expect_value(t, error_from_tls(nil), Error{})
+	testing.expect_value(t, error_from_tls(net.TCP_Recv_Error.Timeout).kind, Error_Kind.Timeout)
+	refused := error_from_tls(net.Dial_Error.Refused)
+	testing.expect(t, refused.kind == .Network_Error && refused.network_cause == net.Network_Error(net.Dial_Error.Refused))
+	testing.expect_value(t, error_from_tls(tls_api.Protocol_Error.Close_Notify).kind, Error_Kind.Peer_Closed)
+	testing.expect_value(t, error_from_tls(tls_api.General_Error.Cancelled).kind, Error_Kind.Cancelled)
+	testing.expect_value(t, error_from_tls(io.Error.EOF).kind, Error_Kind.Peer_Closed)
+	allocation := error_from_tls(mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, allocation.kind == .Allocation_Failed && allocation.allocation_cause == .Out_Of_Memory)
+	protocol_failed := net.Network_Error(net.Connection_Error.Protocol_Failed)
+	failures := []TLS_Error{tls_api.Protocol_Error.Bad_Certificate, tls_api.General_Error.Invalid_Config, io.Error.Unknown}
+	for failure in failures {
+		e := error_from_tls(failure)
+		testing.expectf(t, e.kind == .Network_Error && e.network_cause == protocol_failed, "%v -> %v", failure, e)
+	}
+}
+
+// The facade's declarations keep the shapes plans 021-024 build on.
 @(test)
 transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	testing.expect(t, ALPN_HTTP1 == "http/1.1")
