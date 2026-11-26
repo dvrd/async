@@ -364,12 +364,12 @@ client_cancel :: proc(c: ^Client) -> Resume_Result {
 			}
 			continue
 		}
-		_ = stream_drive(&conn.stream)
-		if stream_quiescent(&conn.stream) {
+		result := stream_teardown(&conn.stream)
+		if result == .Done {
 			continue
 		}
 		done = false
-		if conn.stream._bridge != nil && stream_wait(&conn.stream, false, false, {}).kind == .Pending {
+		if result == .Waiting {
 			armed = true
 		}
 	}
@@ -1317,15 +1317,10 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 		conn.state = .Quiesce
 		fallthrough
 	case .Quiesce:
-		_ = stream_drive(&conn.stream)
-		if stream_quiescent(&conn.stream) {
+		result := stream_teardown(&conn.stream)
+		if result == .Done {
 			return .Yield, true
 		}
-		if conn.stream._bridge == nil {
-			return .Yield, false
-		}
-		// A failed wait has armed a short sleep: look again then.
-		result, _ := server_stream_wait(c._runtime, &conn.stream)
 		return result, false
 	}
 

@@ -338,9 +338,10 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
 }
 
-// A closing connection whose Stream cannot be waited on any more: the driver
-// records the transport failure and sleeps between looks, never yields in a
-// loop.
+// A closing connection whose closed Stream cannot be waited on any more: its
+// teardown ends at once (stream_teardown), the Stream counts as settled and
+// the close step can finish; the driver never yields in a loop. Before plan
+// 036 it slept 10 ms between looks (STREAM_WAIT_RETRY).
 @(test)
 h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
 	yields, _, failed := run_on_task(t, proc(p: ^Wait_Probe) {
@@ -360,10 +361,10 @@ h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
 				p.yields += 1
 			}
 		}
-		p.flag = d.transport_failed
+		p.flag = d.stream_settled
 	})
 	testing.expectf(t, yields <= 1, "yielded %d times", yields)
-	testing.expect(t, failed, "the transport failure is recorded")
+	testing.expect(t, failed, "the Stream counts as settled")
 }
 
 // A tunnel the server resets itself (a deadline, the handler abandoning it,

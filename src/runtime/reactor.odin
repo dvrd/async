@@ -184,6 +184,26 @@ reactor_prepare_task :: proc(r: ^Reactor, task: ^Task) {
 	remove_timer_locked(r, task)
 }
 
+// Whether task armed a timer or an I/O wait since reactor_prepare_task cleared
+// them before its callback: something will wake it.
+reactor_task_armed :: proc(r: ^Reactor, task: ^Task) -> bool {
+	if !r.enabled {
+		return false
+	}
+	sync.lock(&r.mu)
+	defer sync.unlock(&r.mu)
+	if task.timer_active {
+		return true
+	}
+	for index := task.io_head; index >= 0; index = r.slots[index].next {
+		if r.slots[index].waiting != {} {
+			return true
+		}
+	}
+
+	return false
+}
+
 close_slot_locked :: proc(r: ^Reactor, index: int) {
 	slot := &r.slots[index]
 	owner := slot.task

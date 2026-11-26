@@ -114,8 +114,10 @@ lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 }
 
 // A live slot of the expected kind, used by its own running, uncancelled task.
-// Caller holds the reactor lock.
-owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind) -> (^Waiter, Error) {
+// teardown_wait admits a cancelled task too: a wait with a deadline, which
+// lets its on_cancel wait for a close to finish instead of spinning. Caller
+// holds the reactor lock.
+owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind, teardown_wait := false) -> (^Waiter, Error) {
 	slot, _, err := lookup_socket_locked(socket)
 	if err.kind != .None {
 		return nil, err
@@ -126,7 +128,7 @@ owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind) -> (^Waiter, Erro
 	if slot.task != _current_task {
 		return nil, {kind = .Wrong_Task}
 	}
-	if cancelled(slot.task) {
+	if cancelled(slot.task) && !teardown_wait {
 		return nil, {kind = .Cancelled}
 	}
 
@@ -969,7 +971,9 @@ wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, de
 		return {kind = .Invalid_Config}
 	}
 	sync.lock(&r.reactor.mu)
-	slot, error := owned_socket_locked(socket, kind)
+	// A cancelled task may wait with a deadline: its teardown waits, bounded,
+	// instead of yielding until the socket settles.
+	slot, error := owned_socket_locked(socket, kind, teardown_wait = deadline.at != 0)
 
 	if error.kind == .None {
 		directions: Directions

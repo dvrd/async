@@ -504,10 +504,13 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 		}
 	case .Stream:
 		if !s._closed {
-			if stream_wait(ws_stream(s), false, false, {}).kind == .Pending {
-				return .Waiting
+			// Waits for the aborted Stream to settle, bounded; one that
+			// cannot be waited on ends the session now.
+			result := stream_teardown(ws_stream(s))
+			if result != .Done {
+				return result
 			}
-			return .Yield
+			ws_finish(s)
 		}
 	case .None, .H2_Server, .H3_Server, .H3_Client, .Custom:
 		// The abort reset the tunnel; an HTTP/3 client tunnel freed itself.

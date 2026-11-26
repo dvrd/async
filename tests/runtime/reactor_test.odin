@@ -150,8 +150,12 @@ composed_timer_validates_owner_epoch_cancellation_and_backend :: proc(t: ^testin
 	testing.expect_value(t, sleep_until_earlier(&r, deadline_after(&cpu, time.Hour)).kind, .Invalid_Config)
 	testing.expect_value(t, task.timer_deadline, original)
 	testing.expect_value(t, sleep_until_earlier(&r, {epoch = r.epoch, at = 0}).kind, .None)
+	// A cancelled task may still sleep with a deadline: its on_cancel waits
+	// for teardown instead of yielding (docs/errors.md, section 5). Without
+	// one it is refused.
 	intrinsics.atomic_store(&task.cancel_requested, true)
-	testing.expect_value(t, sleep_until_earlier(&r, deadline).kind, .Cancelled)
+	testing.expect_value(t, sleep_until_earlier(&r, deadline).kind, .Pending)
+	testing.expect_value(t, sleep_until_earlier(&r, {}).kind, .Cancelled)
 	intrinsics.atomic_store(&task.cancel_requested, false)
 	task.owner = &cpu.scheduler
 	testing.expect_value(t, sleep_until_earlier(&cpu, deadline_after(&cpu, time.Hour)).kind, .Unsupported)

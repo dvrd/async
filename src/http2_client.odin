@@ -385,16 +385,8 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 			_ = http2.connection_abort(&d.engine, {kind = .Closed})
 		}
 	}
-	if stream_quiescent(d.stream) {
-		return .Done
-	}
-	if d.stream._bridge != nil {
-		if stream_wait(d.stream, false, false, {}).kind == .Pending {
-			return .Waiting
-		}
-	}
 
-	return .Yield
+	return stream_teardown(d.stream)
 }
 
 // Releases everything the client holds: the engine, buffers and the wake
@@ -1638,7 +1630,7 @@ h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished:
 			}
 		}
 	}
-	if d.stream_closed && stream_quiescent(d.stream) {
+	if d.stream_closed && (d.stream_settled || stream_quiescent(d.stream)) {
 		for x in c._exchanges {
 			if x != nil {
 				return .Waiting, false

@@ -565,15 +565,8 @@ h1_server_cancel :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 		return .Done
 	}
 	h1_server_abort(c)
-	_ = stream_drive(c._stream)
-	if stream_quiescent(c._stream) {
-		return .Done
-	}
-	if c._stream._bridge != nil && stream_wait(c._stream, false, false, {}).kind == .Pending {
-		return .Waiting
-	}
 
-	return .Yield
+	return stream_teardown(c._stream)
 }
 
 // A producer for work on another thread that answers this request: the

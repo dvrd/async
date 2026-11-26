@@ -92,7 +92,14 @@ Stream :: struct {
 	// stream_connection handed the byte stream out.
 	_handed:    bool,
 	_protocol:  [ALPN_MAX]u8,
+	// stream_teardown waits no longer than this for the Stream to settle.
+	_teardown:  Deadline,
 }
+
+// How long an aborted Stream's teardown waits for it to settle before the
+// driver retires and stream_destroy releases what is left.
+@(private)
+STREAM_TEARDOWN_TIMEOUT :: time.Second
 
 @(private)
 Stream_Phase :: enum u8 {
@@ -965,13 +972,39 @@ stream_progress :: proc(s: ^Stream) -> [5]bool {
 	return result
 }
 
+// Drives an aborted or closing Stream toward quiescence, from a resume or an
+// on_cancel: .Done once it is quiescent, once it can no longer be waited on,
+// or once STREAM_TEARDOWN_TIMEOUT passed (stream_destroy then releases what is
+// left); .Waiting while it waits, a cancelled task included (the runtime lets
+// it wait with a deadline); .Yield when progress is possible now.
+@(private)
+stream_teardown :: proc(s: ^Stream) -> Resume_Result {
+	_ = stream_drive(s)
+	if stream_quiescent(s) || !stream_valid(s) {
+		return .Done
+	}
+	if s._teardown == {} {
+		s._teardown = deadline_after(s._runtime, STREAM_TEARDOWN_TIMEOUT)
+	}
+	if deadline_expired(s._runtime, s._teardown) {
+		return .Done
+	}
+	error := stream_wait(s, false, false, s._teardown)
+	#partial switch error.kind {
+	case .Pending:
+		return .Waiting
+	case .None:
+		return .Yield
+	}
+
+	return .Done
+}
+
 // Arms a timer at wake, if any, after the bridge or the resolver armed their
-// own waits. A cancelled task gets no timer: teardown runs on yields.
+// own waits. A cancelled task may sleep too (its teardown waits with a
+// deadline); without one it is woken only by what the bridge armed.
 @(private)
 stream_sleep :: proc(s: ^Stream, wake: Deadline) -> Error {
-	if cancelled(s._task) {
-		return {}
-	}
 	if wake == {} {
 		return {kind = .Pending}
 	}

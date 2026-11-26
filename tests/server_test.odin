@@ -286,6 +286,34 @@ failing_wait_stream :: proc(s: ^Stream) {
 	s._phase = .Closing
 }
 
+// An aborted connection whose Stream cannot be waited on retires on its first
+// resume: stream_teardown ends at once. Before plan 036 it slept
+// STREAM_WAIT_RETRY (10 ms) between looks, resuming for as long as the Stream
+// took to settle.
+@(test)
+server_connection_retires_an_unwaitable_stream_at_once :: proc(t: ^testing.T) {
+	calls, _, finished := run_on_task(t, proc(p: ^Wait_Probe) {
+		s := new(Server)
+		defer free(s)
+		s._runtime = &p.r
+		conn := new(Server_Connection)
+		defer free(conn)
+		conn.server = s
+		failing_wait_stream(&conn.stream)
+		conn.aborted = true
+		conn.phase = .Quiesce
+		for p.yields < 8 {
+			p.yields += 1
+			if server_connection_resume(conn) == .Done {
+				break
+			}
+		}
+		p.flag = conn.phase == .Finished
+	})
+	testing.expect_value(t, calls, 1)
+	testing.expect(t, finished, "the connection finished")
+}
+
 // server_stream_wait returns a wait it could not arm as an error, not as a
 // yield: the connection then aborts instead of resuming in a loop.
 @(test)

@@ -9,6 +9,7 @@ package async_e2e
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:os"
@@ -103,6 +104,9 @@ H2E_Conn :: struct {
 	handshaking: bool,
 	serving:     bool,
 	begin_error: async.Error,
+	// on_cancel calls: a teardown that waits costs a few, one that spins
+	// thousands.
+	cancels:     int,
 }
 
 // One request's handler state, in request.user.
@@ -270,6 +274,7 @@ h2e_conn_abort :: proc(c: ^H2E_Conn) -> async.Resume_Result {
 
 h2e_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H2E_Conn)data
+	intrinsics.atomic_add(&c.cancels, 1)
 	if !intrinsics.atomic_load(&c.serving) {
 		if !c.begun {
 			_ = async.close(c.socket)
@@ -1385,4 +1390,67 @@ h2_server_resets_a_stream_whose_body_it_cannot_copy :: proc(t: ^testing.T) {
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
+}
+
+H2E_Curl_Job :: struct {
+	command: []string,
+	exit:    int,
+}
+
+// Cancelling a TLS connection while its handler holds a request: the
+// teardown waits for the Stream to settle (a cancelled task may wait with a
+// deadline, docs/errors.md section 5) instead of yielding until it does, so
+// on_cancel runs a handful of times.
+@(test)
+h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	curl := h2e_curl()
+	exit, version, ran := h2e_execute({curl, "--version"})
+	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+		return
+	}
+	allocator := runtime.heap_allocator()
+	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	assert(store_error.kind == .None)
+	alpn := []string{async.ALPN_H2}
+	tls := async.Accept_TLS_Config {
+		store = store,
+		alpn  = alpn,
+	}
+
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	app.tls = &tls
+	h2e_app_start(&app, &r, {})
+	job := new(H2E_Curl_Job)
+	defer free(job)
+	job.command = []string{curl, "-sS", "-k", "--http2", "--max-time", "10", "-o", "/dev/null", fmt.aprintf("https://127.0.0.1:%d/hold", app.port, allocator = allocator)}
+	defer delete(job.command[len(job.command) - 1], allocator)
+	worker := thread.create_and_start_with_poly_data(job, proc(job: ^H2E_Curl_Job) {
+		job.exit, _, _ = h2e_execute(job.command)
+	})
+	start := time.tick_now()
+	for !intrinsics.atomic_load(&app.hold_open) && time.tick_since(start) < 10 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, intrinsics.atomic_load(&app.hold_open), "the request reached its handler")
+	sync.lock(&app.mu)
+	c := app.conns[0]
+	sync.unlock(&app.mu)
+	if c != nil {
+		async.cancel(&r, &c.task)
+	}
+	thread.join(worker)
+	thread.destroy(worker)
+
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	if c != nil {
+		cancels := intrinsics.atomic_load(&c.cancels)
+		log.infof("on_cancel ran %d times for a TLS connection", cancels)
+		testing.expectf(t, cancels <= 8, "on_cancel ran %d times", cancels)
+	}
+	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
+	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
 }

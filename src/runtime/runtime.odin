@@ -443,6 +443,9 @@ deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
 
 // Sleep must be called from a resume callback. Reuse the same absolute
 // deadline after spurious wakes; Pending means return Waiting to the runtime.
+// A cancelled task may sleep too, so its on_cancel can wait for teardown
+// instead of yielding; its .Waiting is kept while the runtime is not stopping.
+// A zero deadline is .Cancelled for it.
 sleep_until :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 	return sleep_current_task(r, deadline, false)
 }
@@ -460,7 +463,7 @@ sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bo
 	if r == nil || task == nil || task.owner != &r.scheduler {
 		return {kind = .Wrong_Task}
 	}
-	if cancelled(task) {
+	if cancelled(task) && deadline.at == 0 {
 		return {kind = .Cancelled}
 	}
 	if deadline.epoch != r.epoch {

@@ -452,7 +452,8 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		result := Resume_Result.Done
 		_current_task = task
 		callback := task.resume
-		if cancelled(task) {
+		tearing_down := cancelled(task)
+		if tearing_down {
 			callback = task.on_cancel
 		}
 
@@ -464,6 +465,14 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 			context = callback_context
 		}
 
+		// An on_cancel that armed a timer or an I/O wait (both carry a
+		// deadline for a cancelled task) waits for it instead of spinning.
+		// Checked before the scheduler lock: the reactor's is taken first.
+		armed := false
+		if tearing_down && callback != nil && result == .Waiting {
+			armed = reactor_task_armed(&s.runtime.reactor, task)
+		}
+
 		_current_task = nil
 		dispatched += 1
 
@@ -473,7 +482,10 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		if intrinsics.atomic_load_explicit(&task.cancel_requested, .Acquire) {
 			if task.on_cancel == nil {
 				result = .Done
-			} else if result != .Done {
+			} else if result != .Done && !(armed && !s.stopping) {
+				// While stopping, workers leave once nothing is ready: a
+				// waiting task would never finish, so teardown keeps
+				// running.
 				result = .Yield
 			}
 		}

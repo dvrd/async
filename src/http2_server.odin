@@ -359,16 +359,17 @@ h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 	_ = h2_server_run_handlers(s)
 	h2_server_publish_stats(s)
 
-	if stream_quiescent(d.stream) && !h2_server_any_request(s) {
+	teardown := stream_teardown(d.stream)
+	if teardown == .Done && !h2_server_any_request(s) {
 		return .Done
 	}
-	if d.stream._bridge != nil {
-		if stream_wait(d.stream, false, false, {}).kind == .Pending {
-			return .Waiting
-		}
+	if teardown == .Done {
+		// A handler still holds a request after its last call: run the
+		// handlers again until each returned .Done.
+		return .Yield
 	}
 
-	return .Yield
+	return teardown
 }
 
 // Releases everything the server holds: requests (without calling the
@@ -851,6 +852,8 @@ H2_Driver :: struct {
 	engine_ready, failed, peer_gone, shutdown:  bool,
 	transport_failed, closing, aborted:         bool,
 	stream_closed:                              bool,
+	// The closed Stream settled, or stream_teardown gave up waiting for it.
+	stream_settled:                             bool,
 	// An engine call or handler asked to run again in this resume.
 	yield:                                      bool,
 	// The pump stopped at an event a stream could not take yet.
@@ -1488,12 +1491,20 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 }
 
 // Arms the waits of a closing connection: the Stream's own teardown, and the
-// handlers' deadlines. A teardown wait that fails records the transport
-// failure: a Stream not closed yet is aborted on the next pass, and one
-// already closed is looked at again after a short sleep, never in a loop.
+// handlers' deadlines. A close wait that fails records the transport failure
+// (the Stream is aborted on the next pass); a closed Stream settles through
+// stream_teardown, which ends at once when it can no longer be waited on.
 @(private)
 h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
-	if !d.stream_closed || !stream_quiescent(d.stream) {
+	if d.stream_closed && !d.stream_settled && !stream_quiescent(d.stream) {
+		#partial switch stream_teardown(d.stream) {
+		case .Done:
+			d.stream_settled = true
+			return .Yield
+		case .Yield:
+			return .Yield
+		}
+	} else if !d.stream_closed {
 		if d.stream._bridge == nil {
 			return .Yield
 		}
@@ -1504,13 +1515,7 @@ h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Resu
 			return .Yield
 		case:
 			d.peer_gone, d.transport_failed = true, true
-			if !d.stream_closed {
-				return .Yield
-			}
-			if deadline != {} {
-				_ = sleep_until_earlier(d.runtime, deadline)
-			}
-			return stream_wait_retry(d.runtime)
+			return .Yield
 		}
 	}
 	if deadline != {} {
@@ -2718,7 +2723,7 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 			}
 		}
 	}
-	if d.stream_closed && stream_quiescent(d.stream) && !h2_server_any_request(s) {
+	if d.stream_closed && (d.stream_settled || stream_quiescent(d.stream)) && !h2_server_any_request(s) {
 		h2_server_publish_stats(s)
 		return .Done, true
 	}

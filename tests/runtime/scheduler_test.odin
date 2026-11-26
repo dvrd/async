@@ -639,3 +639,54 @@ budget_poll_before_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t
 	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
 	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
 }
+
+Teardown_Wait_Probe :: struct {
+	r:       Runtime,
+	task:    Task,
+	until:   Deadline,
+	cancels: int,
+	started: sync.Sema,
+	done:    sync.Sema,
+}
+
+// A cancelled task's on_cancel that arms a timer waits for it: the scheduler
+// keeps its .Waiting instead of turning it into .Yield, so a 50 ms teardown
+// costs a couple of calls, not a spin (docs/errors.md, section 5).
+@(test)
+cancelled_task_waits_for_its_teardown_timer :: proc(t: ^testing.T) {
+	p := new(Teardown_Wait_Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 2}).kind == .None)
+	assert(start(&p.r).kind == .None)
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Teardown_Wait_Probe)data
+			sync.post(&p.started)
+			return .Waiting
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Teardown_Wait_Probe)data
+			p.cancels += 1
+			if p.until == {} {
+				p.until = deadline_after(&p.r, 50 * time.Millisecond)
+			}
+			if sleep_until(&p.r, p.until).kind == .Pending {
+				return .Waiting
+			}
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^Teardown_Wait_Probe)data).done)},
+	}
+	assert(spawn(&p.r, &p.task).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.started, 5 * time.Second), "the task ran")
+	began := time.tick_now()
+	assert(cancel(&p.r, &p.task).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the teardown ended")
+	took := time.tick_since(began)
+	testing.expectf(t, p.cancels <= 3, "on_cancel ran %d times", p.cancels)
+	testing.expectf(t, took >= 45 * time.Millisecond, "the teardown waited its timer: %v", took)
+	shutdown(&p.r)
+	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
+}
