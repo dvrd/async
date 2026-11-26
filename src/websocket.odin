@@ -3,7 +3,7 @@ package async
 // The websocket facade: one RFC 6455 session engine over any tunnel a facade
 // hands out, and the upgrades that open one.
 //
-// The engine is a step machine with no sleeping inside: ws_session_step reads
+// The engine is a step machine with no sleeping inside: ws_session_resume reads
 // and parses frames, answers pings, runs the close handshake, writes queued
 // messages and arms exactly the wake the session needs. It sees its tunnel
 // only through a private operations table (read, write, finish, abort,
@@ -17,7 +17,7 @@ package async
 //   (h2_tunnel_attach) and the connection steps it; deadlines come back
 //   through h2_tunnel_wake_at.
 // - H2_Tunnel of an H2_Client: stepped by the task that owns the client;
-//   ws_session_step ends with that task's h2_client_resume.
+//   ws_session_resume ends with that task's h2_client_resume.
 //
 // Lifted from Saba's session (websocket/websocket.odin: Config 705-727,
 // config_normalize 14-88, Session 802-837, resume 639-703, wait 584-637,
@@ -77,7 +77,7 @@ WS_Message_Kind :: enum {
 
 // A complete message. payload borrows the session: in on_message until the
 // callback returns, from ws_message_next until the next ws_message_next or
-// ws_session_step.
+// ws_session_resume.
 WS_Message :: struct {
 	kind:    WS_Message_Kind,
 	payload: []u8,
@@ -125,7 +125,7 @@ WS_Close :: struct {
 	upgrade:   websocket.Upgrade_Error,
 }
 
-// The application's callbacks, called from ws_session_step (or
+// The application's callbacks, called from ws_session_resume (or
 // ws_session_cancel for on_close) on the task that steps the session.
 WS_Events :: struct {
 	// A complete message. Nil selects pull mode: the session holds each message
@@ -134,7 +134,7 @@ WS_Events :: struct {
 	// The queued output fell below max_output_bytes after ws_message_send
 	// returned .Capacity.
 	on_writable: proc(s: ^WS_Session, user: rawptr),
-	// Once, when the session ended; ws_session_step then returns .Done. close
+	// Once, when the session ended; ws_session_resume then returns .Done. close
 	// is valid during the call.
 	on_close:    proc(s: ^WS_Session, close: ^WS_Close, user: rawptr),
 	user:        rawptr,
@@ -373,7 +373,7 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Err
 // exchange that handed them out may be destroyed. A server's H2_Tunnel gets
 // the session attached as its step (h2_tunnel_attach): its connection steps
 // the session from then on. Every other tunnel is stepped by its own task
-// with ws_session_step.
+// with ws_session_resume.
 ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 	if !ws_session_valid(s) || s._phase != .Unbound {
 		return {kind = .Invalid_Config}
@@ -421,7 +421,7 @@ ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 //
 // A server's HTTP/2 or HTTP/3 tunnel steps the session itself; do not call
 // this then.
-ws_session_step :: proc(s: ^WS_Session) -> Resume_Result {
+ws_session_resume :: proc(s: ^WS_Session) -> Resume_Result {
 	if !ws_session_valid(s) || s._phase == .Unbound {
 		return .Done
 	}
@@ -438,7 +438,7 @@ ws_session_step :: proc(s: ^WS_Session) -> Resume_Result {
 	return ws_session_run(s)
 }
 
-// The engine's step itself: what ws_session_step runs, and what an attached
+// The engine's step itself: what ws_session_resume runs, and what an attached
 // tunnel step runs.
 @(private)
 ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
@@ -574,7 +574,7 @@ ws_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 
 // The next complete message in pull mode (WS_Events.on_message nil), false
 // when none waits. The message borrows the session until the next
-// ws_message_next or ws_session_step; reading resumes after it is taken.
+// ws_message_next or ws_session_resume; reading resumes after it is taken.
 ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> bool {
 	if !ws_session_valid(s) || out == nil {
 		return false
@@ -1603,7 +1603,7 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 // The attached step of a server's tunnel.
 @(private)
 ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
-	return ws_session_step(cast(^WS_Session)user)
+	return ws_session_resume(cast(^WS_Session)user)
 }
 
 @(private)
@@ -1823,7 +1823,7 @@ ws_h3_client_step :: proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result {
 	return ws_session_run(s)
 }
 
-// ws_session_step over an HTTP/3 client tunnel: the tunnel's resume, which
+// ws_session_resume over an HTTP/3 client tunnel: the tunnel's resume, which
 // runs the session as its step; then, once the session ended, the tunnel's
 // resume until it closed and freed itself.
 @(private)
@@ -2163,7 +2163,7 @@ WS_Dial_Config :: struct {
 }
 
 // An HTTP/1.1 client upgrade in progress. Never copy or move it between
-// ws_dial_begin and ws_dial_end.
+// ws_dial_begin and ws_dial_destroy.
 WS_Dial :: struct {
 	_self:     ^WS_Dial,
 	_task:     ^Task,
@@ -2399,7 +2399,7 @@ ws_dial_failure :: proc(d: ^WS_Dial) -> (status: int, upgrade: websocket.Upgrade
 }
 
 // Releases the upgrade's state. It never touches the Stream or the session.
-ws_dial_end :: proc(d: ^WS_Dial) {
+ws_dial_destroy :: proc(d: ^WS_Dial) {
 	if d == nil || d._self != d {
 		return
 	}
@@ -2423,7 +2423,7 @@ ws_dial_fail :: proc(d: ^WS_Dial, error: Error) -> Error {
 // with x its zeroed exchange: h2_tunnel_open with the extended CONNECT fields,
 // then s is initialised and bound as a client session. .Pending: the server's
 // SETTINGS have not arrived; call again in a later resume (s stays
-// initialised). The response head is checked in ws_session_step: a refusal
+// initialised). The response head is checked in ws_session_resume: a refusal
 // ends the session with WS_Close.reason .Refused and its status. Destroy x
 // after ws_session_destroy.
 ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error {
@@ -2485,9 +2485,9 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 // (the caller's zeroed tunnel) with the extended CONNECT fields, from task,
 // the running task, dialing as dial says (its deadline bounds the open). s is
 // initialised and bound as a client session attached to t. From then on the
-// task returns ws_session_step from every resume: the response head is
+// task returns ws_session_resume from every resume: the response head is
 // checked there, and a refusal ends the session as .Refused with its status.
-// The tunnel frees itself once closed; destroy s after ws_session_step
+// The tunnel frees itself once closed; destroy s after ws_session_resume
 // returned .Done.
 ws_connect_h3 :: proc(
 	p: ^H3_Pool,

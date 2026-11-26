@@ -659,7 +659,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 				error = wait
 			}
 			c.status, _, _ = async.ws_dial_failure(&c.dial)
-			async.ws_dial_end(&c.dial)
+			async.ws_dial_destroy(&c.dial)
 			if error.kind != .None {
 				c.error, c.failed = error, true
 				async.stream_abort(&c.stream)
@@ -675,7 +675,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
 		}
-		result := async.ws_session_step(&c.session)
+		result := async.ws_session_resume(&c.session)
 		if result == .Done {
 			async.ws_session_destroy(&c.session)
 			c.ended = true
@@ -719,7 +719,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			usw_send(c)
 		}
 		if c.connected && !c.ended {
-			result := async.ws_session_step(&c.session)
+			result := async.ws_session_resume(&c.session)
 			if result != .Done {
 				return result
 			}
@@ -740,7 +740,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.connected = true
 			usw_send(c)
 		}
-		result := async.ws_session_step(&c.session)
+		result := async.ws_session_resume(&c.session)
 		if result == .Done {
 			async.ws_session_destroy(&c.session)
 			c.ended = true
@@ -773,7 +773,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 				return async.h2_client_cancel(&c.h2)
 			}
 			if c.protocol != .H3 && c.started {
-				async.ws_dial_end(&c.dial)
+				async.ws_dial_destroy(&c.dial)
 				async.stream_abort(&c.stream)
 				_ = async.stream_drive(&c.stream)
 				if !async.stream_quiescent(&c.stream) {

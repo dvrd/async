@@ -1236,7 +1236,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			conn.phase = .Close
 		case .Serve_WS:
 			// The session drives the Stream and closes it.
-			result := ws_session_step(conn.request._ws)
+			result := ws_session_resume(conn.request._ws)
 			if result != .Done {
 				return result
 			}

@@ -365,7 +365,7 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			c.step = .Session
 		case .Session:
-			result := async.ws_session_step(&c.session)
+			result := async.ws_session_resume(&c.session)
 			if result != .Done {
 				return result
 			}
@@ -478,7 +478,7 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				error = wait
 			}
-			async.ws_dial_end(&c.dial)
+			async.ws_dial_destroy(&c.dial)
 			if error.kind != .None {
 				c.error = error
 				async.stream_abort(&c.stream)
@@ -490,7 +490,7 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			c.step = .Session
 		case .Session:
-			result := async.ws_session_step(&c.session)
+			result := async.ws_session_resume(&c.session)
 			if result != .Done {
 				return result
 			}
@@ -526,7 +526,7 @@ wse_client_run :: proc(t: ^testing.T, c: ^WSE_Client, r: ^async.Runtime, port: i
 				async.stream_destroy(&c.stream)
 				return .Done
 			}
-			async.ws_dial_end(&c.dial)
+			async.ws_dial_destroy(&c.dial)
 			async.stream_abort(&c.stream)
 			_ = async.stream_drive(&c.stream)
 			if async.stream_quiescent(&c.stream) {
@@ -938,7 +938,7 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if c.connected && !c.session_done {
-		result := async.ws_session_step(&c.session)
+		result := async.ws_session_resume(&c.session)
 		if result != .Done {
 			return result
 		}
@@ -1248,7 +1248,7 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.error = {kind = .Invalid_Config}
 		}
 	}
-	result := async.ws_session_step(&c.session)
+	result := async.ws_session_resume(&c.session)
 	if result == .Done {
 		async.ws_session_destroy(&c.session)
 	}

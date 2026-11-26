@@ -191,7 +191,7 @@ ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	ws_memory_send(&m, false, .Text, transmute([]u8)string("Hel"))
 	ws_memory_send(&m, false, .Continuation, transmute([]u8)string("l"))
 	ws_memory_send(&m, true, .Continuation, transmute([]u8)string("o!"))
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Waiting)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, len(m.messages), 1)
 	if len(m.messages) == 1 {
 		testing.expect_value(t, m.messages[0].kind, WS_Message_Kind.Text)
@@ -200,7 +200,7 @@ ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	testing.expect(t, m.armed_read, "the step waits for more input")
 
 	testing.expect_value(t, ws_message_send(&s, .Binary, transmute([]u8)string("abcdefghij")).kind, Error_Kind.None)
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Waiting)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	want := []struct {
 		fin:    bool,
 		opcode: websocket.Opcode,
@@ -237,7 +237,7 @@ ws_session_answers_pings :: proc(t: ^testing.T) {
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("abc"), false)
 	ws_memory_send(&m, true, .Pong, nil, false)
 	testing.expect_value(t, ws_ping(&s, transmute([]u8)string("hi")).kind, Error_Kind.None)
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	pong, pong_payload, pong_ok := ws_memory_next(&m, true)
 	testing.expect(t, pong_ok && pong.opcode == .Pong && pong.masked && string(pong_payload) == "abc", "the pong echoes the ping")
 	ping, ping_payload, ping_ok := ws_memory_next(&m, true)
@@ -263,7 +263,7 @@ ws_session_close_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_close(&s, 1000, "bye").kind, Error_Kind.None)
 	testing.expect_value(t, ws_close(&s, 1005, "").kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, ws_message_send(&s, .Text, transmute([]u8)string("late")).kind, Error_Kind.Closed)
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Waiting)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	text, text_payload, _ := ws_memory_next(&m)
 	testing.expect(t, text.opcode == .Text && string(text_payload) == "last", "queued messages go first")
 	close, close_payload, close_ok := ws_memory_next(&m)
@@ -278,7 +278,7 @@ ws_session_close_handshake :: proc(t: ^testing.T) {
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("dropped"))
 	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe8})
 	m.inbound_end = true
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, len(m.messages), 0)
 	testing.expect(t, m.finished && !m.aborted, "the transport was finished, not aborted")
 	testing.expect_value(t, m.closes, 1)
@@ -288,7 +288,7 @@ ws_session_close_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.peer_code, 1000)
 	reported, done := ws_session_closed(&s)
 	testing.expect(t, done && reported == m.close)
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, m.closes, 1)
 }
 
@@ -306,7 +306,7 @@ ws_session_echoes_the_peers_close :: proc(t: ^testing.T) {
 
 	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe9, 'g', 'o'})
 	m.inbound_end = true
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	close, payload, ok := ws_memory_next(&m)
 	testing.expect(t, ok && close.opcode == .Close && len(payload) == 2, "the code is echoed")
 	if ok && len(payload) == 2 {
@@ -348,12 +348,12 @@ ws_session_invalid_utf8_closes_1007 :: proc(t: ^testing.T) {
 	defer ws_session_destroy(&s)
 
 	ws_memory_send(&m, true, .Text, []u8{'o', 'k', 0xc3, 0x28})
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1007)
 	testing.expect_value(t, len(m.messages), 0)
 	ws_memory_send(&m, true, .Close, []u8{0x03, 0xef})
 	m.inbound_end = true
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Invalid_Data)
 	testing.expect_value(t, m.close.message.kind, websocket.Message_Error_Kind.Invalid_UTF8)
 	testing.expect_value(t, m.close.code, 1007)
@@ -382,11 +382,11 @@ ws_session_oversize_closes_1009 :: proc(t: ^testing.T) {
 			ws_memory_send(&m, false, .Continuation, payload[:1])
 			ws_memory_send(&m, true, .Continuation, payload[:1])
 		}
-		_ = ws_session_step(&s)
+		_ = ws_session_resume(&s)
 		ws_expect_close_code(t, &m, 1009)
 		ws_memory_send(&m, true, .Close, nil)
 		m.inbound_end = true
-		_ = ws_session_step(&s)
+		_ = ws_session_resume(&s)
 		closed, done := ws_session_closed(&s)
 		testing.expectf(t, done && closed.reason == .Too_Big, "case %d: %v", i, closed)
 		testing.expectf(t, len(m.messages) == 0, "case %d delivered nothing", i)
@@ -410,7 +410,7 @@ ws_session_protocol_error_closes_1002 :: proc(t: ^testing.T) {
 
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("plain"), false)
 	m.inbound_end = true
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	ws_expect_close_code(t, &m, 1002)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Protocol_Error)
 	testing.expect_value(t, m.close.frame, websocket.Frame_Error.Unexpected_Masking)
@@ -431,12 +431,12 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("one"))
 	ws_memory_send(&m, true, .Binary, transmute([]u8)string("two"))
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	message: WS_Message
 	testing.expect(t, ws_message_next(&s, &message))
 	testing.expect(t, message.kind == .Text && string(message.payload) == "one")
 	testing.expect(t, !ws_message_next(&s, &message), "the second waits for a step")
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	testing.expect(t, ws_message_next(&s, &message))
 	testing.expect(t, message.kind == .Binary && string(message.payload) == "two")
 }
@@ -454,16 +454,16 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 30 * time.Millisecond, ping_interval = -1, close_timeout = 30 * time.Millisecond})
 	defer ws_session_destroy(&s)
 
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Waiting)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, m.armed, s._idle)
 	testing.expect(t, m.armed != {})
 	time.sleep(40 * time.Millisecond)
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Waiting)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	ws_expect_close_code(t, &m, 1001)
 	testing.expect_value(t, m.armed, s._close_deadline)
 	// The peer never answers: the close timeout aborts the transport.
 	time.sleep(40 * time.Millisecond)
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
 	testing.expect_value(t, m.close.peer_code, 1006)
@@ -482,10 +482,10 @@ ws_session_pings_a_quiet_peer :: proc(t: ^testing.T) {
 	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = 20 * time.Millisecond})
 	defer ws_session_destroy(&s)
 
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	testing.expect_value(t, m.armed, s._ping_at)
 	time.sleep(30 * time.Millisecond)
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	header, _, ok := ws_memory_next(&m)
 	testing.expect(t, ok && header.opcode == .Ping, "a Ping went out")
 }
@@ -506,10 +506,10 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 	m.blocked = true
 	testing.expect_value(t, ws_message_send(&s, .Binary, transmute([]u8)string("12345")).kind, Error_Kind.None)
 	testing.expect_value(t, ws_message_send(&s, .Binary, transmute([]u8)string("67890")).kind, Error_Kind.Capacity)
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	testing.expect(t, s._write_deadline != {} && m.armed == s._write_deadline, "the write deadline is armed")
 	m.blocked, m.write_limit = false, 1
-	_ = ws_session_step(&s)
+	_ = ws_session_resume(&s)
 	header, payload, ok := ws_memory_next(&m)
 	testing.expect(t, ok && header.opcode == .Binary && string(payload) == "12345")
 	testing.expect_value(t, s._write_deadline, Deadline{})
@@ -521,7 +521,7 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 @(test)
 ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 	s: WS_Session
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, ws_session_cancel(&s), Resume_Result.Done)
 	testing.expect_value(t, ws_message_send(&s, .Text, nil).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, ws_close(&s, 1000, "").kind, Error_Kind.Invalid_Config)
@@ -532,7 +532,7 @@ ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, ws_session_init(&s, .Server, {}).kind, Error_Kind.None)
 	testing.expect_value(t, ws_session_init(&s, .Server, {}).kind, Error_Kind.Already_Initialized)
-	testing.expect_value(t, ws_session_step(&s), Resume_Result.Done)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, ws_message_send(&s, .Text, nil).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, ws_session_bind(&s, H1_Upgrade{}).kind, Error_Kind.Invalid_Config)
 	ws_session_destroy(&s)

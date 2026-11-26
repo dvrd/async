@@ -16,6 +16,8 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `h2_request_begin`, `h2_request_write`, `h2_request_finish` | `h2_exchange_begin`, `h2_exchange_write`, `h2_exchange_finish` | |
 | `h2_response_head`, `h2_response_read`, `h2_response_trailers` | `h2_exchange_head`, `h2_exchange_read`, `h2_exchange_trailers` | |
 | `h2_client_close` | `h2_client_shutdown` | |
+| `ws_session_step` | `ws_session_resume` | surf src/websocket_async.odin:968 |
+| `ws_dial_end` | `ws_dial_destroy` | surf src/websocket_async.odin:686, 882, 903 |
 
 ### Changed shapes
 
