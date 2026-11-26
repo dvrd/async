@@ -725,15 +725,18 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	if conn.tx.result.count != conn.tx_size || error != nil {
 		if error == nil do error = transport.TCP_Send_Error.Unknown
 		if kind == .Notify do conn.close_error = error
-		async_terminal(
-			conn,
-			error,
-			{
-				kind = .Transport_Write_Failed,
-				transport = error,
-				transferred = conn.tx.result.count,
-			},
-		)
+		details := IO_Error {
+			kind        = .Transport_Write_Failed,
+			transport   = error,
+			transferred = conn.tx.result.count,
+		}
+		// A torn application record corrupts only the send direction. Every
+		// other record (handshake, KeyUpdate, alert, close_notify) ends both.
+		if kind == .Data && conn.protocol.phase == .Established {
+			async_write_terminal(conn, error, details)
+		} else {
+			async_terminal(conn, error, details)
+		}
 		return
 	}
 	switch kind {

@@ -354,10 +354,15 @@ async_failed_record_write_is_terminal :: proc(t: ^testing.T) {
 	test_run(&s)
 	testing.expect_value(t, r.error, net.Network_Error(net.TCP_Send_Error.Unknown))
 	testing.expect_value(t, r.count, 0)
-	testing.expect(t, s.closed && !conn.protocol.application.initialized)
-	testing.expect_value(t, net.async_write(stream, &op, []u8{4}), net.Network_Error(net.Connection_Error.Closed))
-	net.async_close(stream, &op)
+	// Terminal for the send direction only: reads go on until close.
+	testing.expect(t, !s.closed && conn.protocol.application.initialized)
+	testing.expect_value(t, net.async_write(stream, &op, []u8{4}), net.Network_Error(net.TCP_Send_Error.Unknown))
+	testing.expect_value(t, tls.async_failure(conn), tls.Error(net.TCP_Send_Error.Unknown))
+	sent := len(s.output)
+	testing.expect_value(t, net.async_close(stream, &op), nil)
 	test_run(&s)
+	testing.expect(t, s.closed && !conn.protocol.application.initialized)
+	testing.expect_value(t, len(s.output), sent) // No close_notify after a torn record.
 }
 
 @(test)

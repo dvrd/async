@@ -509,7 +509,13 @@ Async_Conn :: struct {
 	// Set by abandon: nothing is scheduled, submitted or called back any more.
 	abandoned:                                                         bool,
 	notify_allowed, notify_sent:                                       bool,
+	// Ends both directions: a read-side, protocol or handshake failure.
 	failure:                                                           trans.Network_Error,
+	// Ends only the send direction: an application record failed or was torn
+	// after the handshake. TLS 1.3 keys each direction separately, so the
+	// receive side still works; nothing is sent again (see async_write_terminal).
+	write_failure:                                                     trans.Network_Error,
+	// The first failure of either kind.
 	io_error:                                                          IO_Error,
 	close_error:                                                       trans.Network_Error,
 	handshake_op:                                                      ^Async_Handshake_Operation,
@@ -654,9 +660,13 @@ async_submit :: proc(
 ) -> trans.Network_Error {
 	conn := cast(^Async_Conn)data
 	deadline := deadline_time(tick)
+	// A failure is reported to later reads and writes even once the transport
+	// has closed: a read that took the last buffered plaintext learns why here.
+	if kind != .Close && !conn.closing && conn.failure != nil do return conn.failure
 	if conn.closing || conn.transport_closed && kind != .Close do return trans.Connection_Error.Closed
 	if kind != .Close {
-		if conn.failure != nil do return conn.failure
+		// Reads go on after a write failure; writes never do.
+		if kind == .Write && conn.write_failure != nil do return conn.write_failure
 		if conn.protocol.phase != .Established do return trans.Connection_Error.Invalid_Connection
 	}
 	switch kind {
@@ -676,6 +686,7 @@ async_submit :: proc(
 		conn.notify_allowed =
 			conn.protocol.phase == .Established &&
 			conn.failure == nil &&
+			conn.write_failure == nil &&
 			!conn.tx.pending &&
 			!conn.tx_done
 	}
@@ -719,6 +730,8 @@ async_pump :: proc(data: rawptr) {
 		conn.tx_done = false
 		async_send_process(conn)
 	}
+	// A write failure alone leaves the connection to the application drive,
+	// which keeps reading and completes the failed write.
 	if conn.closing || conn.failure != nil {
 		async_shutdown_drive(conn)
 		return // close callback can free conn
@@ -735,7 +748,7 @@ async_pump :: proc(data: rawptr) {
 async_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: IO_Error) {
 	if conn.failure == nil {
 		conn.failure = error
-		conn.io_error = details
+		if conn.write_failure == nil do conn.io_error = details
 		if conn.handshake_op != nil && conn.protocol.handshake_error.kind == .None {
 			conn.protocol.handshake_error = {
 				kind      = .Server_Flight_Read_Failed,
@@ -749,6 +762,22 @@ async_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: I
 		crypto.zero_explicit(&conn.protocol.server_finished_transcript, size_of(conn.protocol.server_finished_transcript))
 		conn.protocol.have_server_finished_transcript = false
 	}
+	async_queue(conn)
+}
+
+// An outgoing application record failed after the handshake, possibly with
+// part of it on the wire. The send direction is corrupt: nothing is sent
+// again, not close_notify, not a KeyUpdate. The receive direction has its own
+// key and sequence number and keeps delivering plaintext until the peer
+// closes, a read fails or the caller closes. The phase stays Established, and
+// the application drive completes the pending write with this error.
+@(private)
+async_write_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: IO_Error) {
+	if conn.failure == nil && conn.write_failure == nil {
+		conn.write_failure = error
+		conn.io_error = details
+	}
+	conn.notify_allowed = false
 	async_queue(conn)
 }
 
@@ -791,9 +820,18 @@ async_shutdown_drive :: proc(conn: ^Async_Conn) {
 	error := conn.failure
 	if conn.closing do error = trans.Connection_Error.Closed
 	async_handshake_complete(conn, error)
+	// Plaintext decrypted before the failure goes to the reader first; the
+	// next read gets the failure from async_submit.
+	inbound := &conn.protocol.application
+	if !conn.closing && conn.read_op != nil && len(conn.read_buffer) > 0 && inbound.inbound_at < inbound.inbound_size {
+		n := copy(conn.read_buffer, inbound.inbound[inbound.inbound_at:inbound.inbound_size])
+		inbound.inbound_at += n
+		conn.read_op.result.count = n
+		async_emit(conn, .Read, {})
+	}
 	async_emit(conn, .Read, error)
 	async_emit(conn, .Write, error)
-	if conn.closing && conn.notify_allowed && !conn.notify_sent && conn.failure == nil {
+	if conn.closing && conn.notify_allowed && !conn.notify_sent && conn.failure == nil && conn.write_failure == nil {
 		size, seal_error := engine_record_seal(
 			&conn.protocol.application.send,
 			conn.tx_wire[:],
@@ -1588,6 +1626,13 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 		}
 	}
 	if conn.closing || conn.failure != nil || conn.tx.pending || conn.tx_done do return
+	if conn.write_failure != nil {
+		// Nothing is sent after a torn record. A KeyUpdate the peer requested
+		// needs no answer: our send key never protects another record.
+		state.key_update_pending = false
+		async_emit(conn, .Write, conn.write_failure)
+		return
+	}
 	if state.key_update_pending ||
 	   conn.write_op != nil && application_send_key_exhausted(state) {
 		size, err := engine_record_seal(&state.send, conn.tx_wire[:], .Handshake, []u8{24, 0, 0, 1, 0})
@@ -1670,6 +1715,7 @@ async_idle_state :: proc(conn: ^Async_Conn) -> Async_Idle_State {
 	   state.peer_closed ||
 	   conn.notify_sent ||
 	   conn.failure != nil ||
+	   conn.write_failure != nil ||
 	   conn.io_error.kind != .None ||
 	   conn.close_error != nil ||
 	   p.handshake_error.kind != .None ||
