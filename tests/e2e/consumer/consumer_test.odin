@@ -313,6 +313,19 @@ shared_port :: proc() -> int {
 	return 0
 }
 
+// A TLS certificate failure is told apart by the Protocol_Error variant of
+// TLS_Error, which a type switch names through the root.
+@(test)
+consumer_names_the_tls_protocol_error :: proc(t: ^testing.T) {
+	e: async.TLS_Error = async.TLS_Protocol_Error.Bad_Certificate
+	rejected := false
+	#partial switch v in e {
+	case async.TLS_Protocol_Error:
+		rejected = v == .Bad_Certificate
+	}
+	testing.expect(t, rejected)
+}
+
 // The server answers each protocol, the client picks each, and every answered
 // request saw request_closed: all through shared:async alone.
 @(test)

@@ -127,6 +127,7 @@ probe_stream :: rt.probe_stream
 // tls/api.odin
 TLS_Error :: tls_api.Error
 TLS_General_Error :: tls_api.General_Error
+TLS_Protocol_Error :: tls_api.Protocol_Error
 // Decides whether a dial may connect to host's resolved addresses (dial.odin
 // and the TLS capsule's dial_until). Returning false refuses every address;
 // user is Dial_Config.policy_user. It runs on the dialing task and must not

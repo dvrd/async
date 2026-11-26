@@ -188,6 +188,7 @@ Stream_Kind	enum	enum
 Stream_Probe	alias	rt.Stream_Probe
 TLS_Error	alias	tls_api.Error
 TLS_General_Error	alias	tls_api.General_Error
+TLS_Protocol_Error	alias	tls_api.Protocol_Error
 Task	alias	rt.Task
 Task_State	alias	rt.Task_State
 WS_Accept_Policy	struct	struct
