@@ -686,14 +686,16 @@ h2_exchange_cancel :: proc(x: ^H2_Exchange) {
 // Releases the exchange: resets its stream when it is still open, drops
 // unread input, closes its tunnel and frees its head and trailers. The engine
 // reaps the stream later (surf's retired requests, src/http2.odin:1947-2004).
-// x is zero after it and may begin again.
+// x is zero after it and may begin again. Call it on the client's task or on
+// no task (on_done); a call from another task panics (docs/errors.md, section
+// 4).
 h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 	if x == nil || x._self != x {
 		return
 	}
 	c := x._client
 	if c != nil && c._self == c {
-		if !is_current_task(c._driver.task) {
+		if !owner_or_idle(c._driver.task, "h2_exchange_destroy") {
 			return
 		}
 		d := &c._driver

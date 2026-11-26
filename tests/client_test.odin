@@ -339,3 +339,30 @@ client_h1_wait_fails_the_exchange_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.expectf(t, yields <= 1, "yielded %d times", yields)
 	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
 }
+
+// client_exchange_destroy from a task that does not run the client is a
+// programming error: it reaches wrong_task (a panic outside this test) and
+// leaves the exchange alone. Before, it returned silently and the exchange
+// stayed registered on the client.
+@(test)
+client_exchange_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
+	wrong_task_observe_begin()
+	_, _, kept := run_on_task(t, proc(p: ^Wait_Probe) {
+		owner := new(Task)
+		defer free(owner)
+		c := new(Client)
+		defer free(c)
+		x := new(Client_Exchange)
+		defer free(x)
+		c._self = c
+		c._task = owner
+		x._self = x
+		x._client = c
+		client_exchange_destroy(x)
+		p.flag = x._self == x
+	})
+	seen := wrong_task_observe_end()
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.name, "client_exchange_destroy")
+	testing.expect(t, kept, "the exchange was left alone")
+}

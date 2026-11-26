@@ -161,3 +161,30 @@ h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	request := http.Request{method = .GET, url = "https://h/"}
 	testing.expect_value(t, h2_exchange_begin(&c, &x, &request).kind, Error_Kind.Invalid_Config)
 }
+
+// h2_exchange_destroy from a task that does not run the client is a
+// programming error: it reaches wrong_task (a panic outside this test) and
+// leaves the exchange alone. Before, it returned silently: the caller thought
+// the exchange gone while it stayed registered on the client.
+@(test)
+h2_exchange_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
+	wrong_task_observe_begin()
+	_, _, kept := run_on_task(t, proc(p: ^Wait_Probe) {
+		owner := new(Task)
+		defer free(owner)
+		c := new(H2_Client)
+		defer free(c)
+		x := new(H2_Exchange)
+		defer free(x)
+		c._self = c
+		c._driver.task = owner
+		x._self = x
+		x._client = c
+		h2_exchange_destroy(x)
+		p.flag = x._self == x
+	})
+	seen := wrong_task_observe_end()
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.name, "h2_exchange_destroy")
+	testing.expect(t, kept, "the exchange was left alone")
+}

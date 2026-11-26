@@ -705,13 +705,15 @@ client_exchange_cancel :: proc(x: ^Client_Exchange) {
 
 // Releases the exchange: an HTTP/1.1 connection goes back to the client when
 // its exchange left it reusable and is closed otherwise; an HTTP/2 stream
-// still open is reset; an HTTP/3 lane is given back. x is zero after it.
+// still open is reset; an HTTP/3 lane is given back. x is zero after it. Call
+// it on the client's task or on no task (on_done); a call from another task
+// panics (docs/errors.md, section 4).
 client_exchange_destroy :: proc(x: ^Client_Exchange) {
 	if x == nil || x._self != x {
 		return
 	}
 	c := x._client
-	if c != nil && (!client_valid(c) || !is_current_task(c._task)) {
+	if c != nil && (!client_valid(c) || !owner_or_idle(c._task, "client_exchange_destroy")) {
 		return
 	}
 	#partial switch x._state {
