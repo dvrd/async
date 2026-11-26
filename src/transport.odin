@@ -35,10 +35,6 @@ ALPN_MAX :: 255
 // Bytes of TLS plaintext a Stream stages when Stream_Config.staging_bytes is zero.
 STREAM_DEFAULT_STAGING :: 16 * mem.Kilobyte
 
-// The TLS handshake bound when a configuration leaves it zero, as the TLS
-// engines default it.
-@(private)
-STREAM_DEFAULT_HANDSHAKE :: 10 * time.Second
 
 Stream_Kind :: enum {
 	TCP,
@@ -49,14 +45,14 @@ Stream_Kind :: enum {
 // Settings every begin call takes.
 Stream_Config :: struct {
 	// Allocates the Stream's TLS state, staging buffer and DNS workspace. It
-	// may be used from any worker. Zero uses context.allocator at the begin call.
+	// may be used from any worker. Zero is context.allocator at the begin call.
 	allocator:     mem.Allocator,
 	// TLS plaintext staging buffer: a pending TLS read keeps its buffer until
-	// its callback, so a Stream reads into its own and copies out. Zero uses
-	// STREAM_DEFAULT_STAGING. Ignored for TCP.
+	// its callback, so a Stream reads into its own and copies out. Ignored for
+	// TCP. Zero is STREAM_DEFAULT_STAGING.
 	staging_bytes: int,
 	// A cap on the whole life of the bridge, as connection.init_executor takes
-	// it. Zero for none.
+	// it. Zero is none.
 	lifetime:      Deadline,
 }
 

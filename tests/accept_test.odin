@@ -2,6 +2,8 @@ package async
 
 import "core:mem"
 import "core:testing"
+import "core:time"
+import tls_api "tls"
 
 @(test)
 accept_declares_tcp_and_tls :: proc(t: ^testing.T) {
@@ -19,4 +21,15 @@ accept_declares_tcp_and_tls :: proc(t: ^testing.T) {
 	from_pem: proc(_, _: []u8, _: mem.Allocator) -> (^Credential_Store, Credential_Error) = credential_store_from_pem
 	destroy: proc(_: ^Credential_Store) -> Credential_Error = credential_store_destroy
 	testing.expect(t, from_pem != nil && destroy != nil)
+}
+
+// The documented zero values are the TLS server's own defaults, and the
+// facade fills them itself.
+@(test)
+accept_defaults_are_the_tls_servers :: proc(t: ^testing.T) {
+	testing.expect_value(t, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT, 10 * time.Second)
+	testing.expect_value(t, ACCEPT_DEFAULT_CLOSE_TIMEOUT, time.Second)
+	testing.expect_value(t, ACCEPT_DEFAULT_MAX_OWNED_BYTES, tls_api.SERVER_ASYNC_MAX_OWNED_BYTES)
+	testing.expect_value(t, accept_default(time.Duration(0), ACCEPT_DEFAULT_CLOSE_TIMEOUT), time.Second)
+	testing.expect_value(t, accept_default(3, ACCEPT_DEFAULT_HANDSHAKE_RECORDS), 3)
 }

@@ -1,5 +1,9 @@
 # The public names of shared:async (src/*.odin): name, kind, first line.
 # task test fails when it differs from the tree; task api:update rewrites it.
+ACCEPT_DEFAULT_CLOSE_TIMEOUT	alias	time.Second
+ACCEPT_DEFAULT_HANDSHAKE_RECORDS	const	4096
+ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT	const	10 * time.Second
+ACCEPT_DEFAULT_MAX_OWNED_BYTES	alias	tls_api.SERVER_ASYNC_MAX_OWNED_BYTES
 ALPN_H2	const	"h2"
 ALPN_HTTP1	const	"http/1.1"
 Accept_TLS_Config	struct	struct

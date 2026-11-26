@@ -43,7 +43,8 @@ Dial_Config :: struct {
 	// handshake draws its random. Not needed for an IP literal.
 	nameservers:         []net.Endpoint,
 	dns_ids:             []u16,
-	// Zero uses DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
+	// Rounds over the nameservers, and the wait for one answer. Zero is
+	// DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
 	dns_rounds:          int,
 	dns_attempt_timeout: time.Duration,
 	// Which address families to resolve. Nil means .Both_A_First; a caller who

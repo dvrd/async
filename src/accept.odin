@@ -10,6 +10,12 @@ import tls_api "tls"
 import tls_credentials "tls/credentials"
 import credential_store "tls/credentials/store"
 
+// Accept_TLS_Config defaults, the TLS server's own (tls.server_async_server).
+ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT :: 10 * time.Second
+ACCEPT_DEFAULT_CLOSE_TIMEOUT :: time.Second
+ACCEPT_DEFAULT_MAX_OWNED_BYTES :: tls_api.SERVER_ASYNC_MAX_OWNED_BYTES
+ACCEPT_DEFAULT_HANDSHAKE_RECORDS :: 4096
+
 // What a TLS server Stream offers. Everything borrowed must outlive the Stream.
 Accept_TLS_Config :: struct {
 	// The certificate chain and key, from credential_store_from_pem or a store
@@ -20,10 +26,15 @@ Accept_TLS_Config :: struct {
 	// fails the handshake.
 	alpn:                                   []string,
 	require_alpn:                           bool,
-	// Zero uses ten seconds. The handshake also ends at the accept_tls_begin
-	// deadline when that is earlier.
-	handshake_timeout, close_timeout:       time.Duration,
-	// Zero uses the TLS server's defaults (tls.SERVER_ASYNC_MAX_OWNED_BYTES).
+	// The handshake, which also ends at the accept_tls_begin deadline when
+	// that is earlier. Zero is ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT.
+	handshake_timeout:                      time.Duration,
+	// The close_notify exchange of stream_close. Zero is
+	// ACCEPT_DEFAULT_CLOSE_TIMEOUT.
+	close_timeout:                          time.Duration,
+	// Bytes the TLS server owns at once, and records one handshake may take.
+	// Zero is ACCEPT_DEFAULT_MAX_OWNED_BYTES and
+	// ACCEPT_DEFAULT_HANDSHAKE_RECORDS.
 	max_owned_bytes, max_handshake_records: int,
 	// Optional client certificates and session tickets. Borrowed.
 	client_auth:                            ^Client_Auth_Config,
@@ -72,7 +83,10 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	if !valid || config.store == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
 		return {kind = .Invalid_Config}
 	}
-	if config.handshake_timeout < 0 || config.close_timeout < 0 {
+	if config.handshake_timeout < 0 ||
+	   config.close_timeout < 0 ||
+	   config.max_owned_bytes < 0 ||
+	   config.max_handshake_records < 0 {
 		return {kind = .Invalid_Config}
 	}
 	if error := check_stream_owner(socket); error.kind != .None {
@@ -107,10 +121,10 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	// Lifted from Saba's tls_begin (src/core/connection.odin:817-891).
 	server := tls_api.Server_Async_Config {
 		store = config.store,
-		handshake_timeout = config.handshake_timeout,
-		close_timeout = config.close_timeout,
-		max_owned_bytes = config.max_owned_bytes,
-		max_handshake_records = config.max_handshake_records,
+		handshake_timeout = accept_default(config.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT),
+		close_timeout = accept_default(config.close_timeout, ACCEPT_DEFAULT_CLOSE_TIMEOUT),
+		max_owned_bytes = accept_default(config.max_owned_bytes, ACCEPT_DEFAULT_MAX_OWNED_BYTES),
+		max_handshake_records = accept_default(config.max_handshake_records, ACCEPT_DEFAULT_HANDSHAKE_RECORDS),
 		parameters = {alpn_protocols = config.alpn, require_alpn = config.require_alpn},
 		handshake = {client_auth = config.client_auth, tickets = config.tickets},
 	}
@@ -132,7 +146,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		callback  = stream_server_handshake_done,
 		user_data = s,
 	}
-	duration := config.handshake_timeout if config.handshake_timeout > 0 else STREAM_DEFAULT_HANDSHAKE
+	duration := accept_default(config.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT)
 	s._deadline = deadline_after(r, duration)
 	if deadline != {} && deadline.at < s._deadline.at {
 		s._deadline = deadline
@@ -263,4 +277,10 @@ credential_store_destroy :: proc(s: ^Credential_Store) -> Credential_Error {
 	store := s
 
 	return credential_store.destroy(&store)
+}
+
+// value, or fallback when value is zero.
+@(private)
+accept_default :: proc(value, fallback: $T) -> T {
+	return fallback if value == 0 else value
 }
