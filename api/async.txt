@@ -352,11 +352,13 @@ h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.
 h2_server_begin	proc	proc(
 h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
 h2_server_destroy	proc	proc(s: ^H2_Server)
+h2_server_failure	proc	proc(s: ^H2_Server) -> H2_Failure
 h2_server_resume	proc	proc(s: ^H2_Server) -> Resume_Result
 h2_server_shutdown	proc	proc(s: ^H2_Server, deadline: Deadline)
 h2_server_stats	proc	proc(s: ^H2_Server) -> H2_Server_Stats
 h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error
 h2_tunnel_attach	proc	proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr)
+h2_tunnel_failure	proc	proc(t: ^H2_Tunnel) -> H2_Failure
 h2_tunnel_finish	proc	proc(t: ^H2_Tunnel) -> Error
 h2_tunnel_open	proc	proc(
 h2_tunnel_read	proc	proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error)

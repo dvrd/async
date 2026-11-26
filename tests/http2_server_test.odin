@@ -176,11 +176,11 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	s: H2_Server
 	buffer: [4]u8
 	_, read := h2_request_read(&s, {}, buffer[:])
-	testing.expect_value(t, read.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_respond(&s, {}, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_respond_trailers(&s, {}, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, read.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_respond(&s, {}, nil).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_respond_trailers(&s, {}, nil).kind, Error_Kind.Not_Initialized)
 	tunnel: H2_Tunnel
-	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel).kind, Error_Kind.Not_Initialized)
 	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
@@ -188,10 +188,10 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	h2_server_destroy(&s)
 
 	_, tunnel_read := h2_tunnel_read(&tunnel, buffer[:])
-	testing.expect_value(t, tunnel_read.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, tunnel_read.kind, Error_Kind.Not_Initialized)
 	_, tunnel_write := h2_tunnel_write(&tunnel, buffer[:])
-	testing.expect_value(t, tunnel_write.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_tunnel_finish(&tunnel).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, tunnel_write.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_tunnel_finish(&tunnel).kind, Error_Kind.Not_Initialized)
 	testing.expect_value(t, h2_tunnel_writable(&tunnel), 0)
 	bytes, fin := h2_tunnel_readable(&tunnel)
 	testing.expect(t, bytes == 0 && !fin)

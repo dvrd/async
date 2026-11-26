@@ -78,6 +78,10 @@ H2E_App :: struct {
 	final:      [H2E_CONNS]async.H2_Server_Stats,
 	// Each connection's Stream was quiescent when its task retired.
 	quiescent:  [H2E_CONNS]bool,
+	// Each connection's h2_server_failure when it retired.
+	failures:   [H2E_CONNS]async.H2_Failure,
+	// What h2_request_read said once /endless was reset by the peer.
+	reset_read: async.Error,
 	// /defer: answered on the connection task after the worker completed.
 	deferred:   int,
 	off_task:   int,
@@ -289,6 +293,7 @@ h2e_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 h2e_conn_done :: proc(data: rawptr) {
 	c := cast(^H2E_Conn)data
 	c.app.final[c.index] = async.h2_server_stats(&c.server)
+	c.app.failures[c.index] = async.h2_server_failure(&c.server)
 	c.app.quiescent[c.index] = async.stream_quiescent(&c.stream)
 	async.h2_server_destroy(&c.server)
 	async.stream_destroy(&c.stream)
@@ -431,6 +436,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	}
 	if request.closed {
 		if request.reset && q.route == .Endless {
+			_, app.reset_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_add(&app.resets, 1)
 		}
 		if q.route == .Hold {
@@ -1004,6 +1010,9 @@ h2_server_peer_reset_mid_response :: proc(t: ^testing.T) {
 			h2e_client_pump(&cl)
 		}
 		testing.expect_value(t, intrinsics.atomic_load(&app.resets), 1)
+		// The peer's RST_STREAM is .Peer_Reset, not .Closed or .Cancelled
+		// (docs/errors.md, row 11).
+		testing.expect_value(t, app.reset_read.kind, async.Error_Kind.Peer_Reset)
 	}
 
 	hello := h2e_client_open(&cl, "GET", "/hello", true)
@@ -1264,6 +1273,9 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	net.close(socket)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
+	// The settings timeout ended the connection: .Timeout, not the
+	// .Network_Error it was labelled before (docs/errors.md, row 15).
+	testing.expect_value(t, app.failures[0].error.kind, async.Error_Kind.Timeout)
 }
 
 // A request whose body stalls past body_timeout is reset; another request on

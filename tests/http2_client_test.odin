@@ -143,12 +143,12 @@ h2_client_fields_respect_capacity :: proc(t: ^testing.T) {
 h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	x: H2_Exchange
 	_, error := h2_exchange_head(&x)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
 	n, read := h2_exchange_read(&x, nil)
-	testing.expect(t, n == 0 && read.kind == .Invalid_Config)
+	testing.expect(t, n == 0 && read.kind == .Not_Initialized)
 	_, write := h2_exchange_write(&x, {1})
-	testing.expect_value(t, write.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_exchange_finish(&x).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, write.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_exchange_finish(&x).kind, Error_Kind.Not_Initialized)
 	testing.expect(t, h2_exchange_trailers(&x) == nil)
 	on_wire, started := h2_exchange_sent(&x)
 	testing.expect(t, !on_wire && !started)
@@ -157,9 +157,9 @@ h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	c: H2_Client
 	testing.expect(t, !h2_client_can_open(&c))
 	testing.expect_value(t, h2_client_resume(&c), Resume_Result.Done)
-	testing.expect_value(t, h2_client_shutdown(&c, {}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_client_shutdown(&c, {}).kind, Error_Kind.Not_Initialized)
 	request := http.Request{method = .GET, url = "https://h/"}
-	testing.expect_value(t, h2_exchange_begin(&c, &x, &request).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_exchange_begin(&c, &x, &request).kind, Error_Kind.Not_Initialized)
 }
 
 // h2_exchange_destroy from a task that does not run the client is a

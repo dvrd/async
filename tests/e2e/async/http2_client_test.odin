@@ -691,7 +691,7 @@ h2_client_honours_goaway_against_nghttp2 :: proc(t: ^testing.T) {
 		h2c_fetch_free(&f)
 	}
 	testing.expect(t, !s.can_open, "no exchange can open after GOAWAY")
-	testing.expect_value(t, s.refused.kind, async.Error_Kind.Closed)
+	testing.expect_value(t, s.refused.kind, async.Error_Kind.Peer_Closed)
 	testing.expectf(t, strings.contains(events, "\"requests\":2,\"closed\":2,\"resets\":0,\"goaway\":true"), "peer: %s", events)
 	free(h, runtime.heap_allocator())
 }

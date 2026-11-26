@@ -229,8 +229,11 @@ h2_server_begin :: proc(
 	if !is_current_task(task) {
 		return {kind = .Wrong_Task}
 	}
-	if !stream_valid(stream) || stream._task != task || stream._handed {
-		return {kind = .Invalid_Config}
+	if !stream_valid(stream) || stream._handed {
+		return {kind = .Not_Initialized}
+	}
+	if stream._task != task {
+		return {kind = .Wrong_Task}
 	}
 	if stream._phase != .Open {
 		return stream_phase_error(stream)
@@ -303,7 +306,7 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	d.yield = false
 
 	if error := stream_drive(d.stream); error.kind != .None && !d.closing {
-		d.peer_gone, d.transport_failed = true, true
+		h2_driver_lost(d, error)
 	}
 
 	// Passes run while they make progress; a budget spent with progress left
@@ -350,6 +353,7 @@ h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 	if !d.aborted {
 		d.aborted, d.closing = true, true
 		d.peer_gone = true
+		h2_driver_record(d, {kind = .Cancelled})
 		stream_abort(d.stream)
 		if d.engine_ready {
 			_ = http2.connection_abort(&d.engine, {kind = .Closed})
@@ -421,20 +425,62 @@ h2_server_stats :: proc(s: ^H2_Server) -> H2_Server_Stats {
 	}
 }
 
+// Why the connection ended (docs/errors.md, section 2): its Error (the
+// Stream's with its cause, the engine's failure, a timeout, the peer's
+// close, a cancel), the engine's error and the peer's GOAWAY code. Zero while
+// it runs; valid until h2_server_destroy. On the server's task, or on no task
+// (on_done).
+h2_server_failure :: proc(s: ^H2_Server) -> H2_Failure {
+	if !h2_server_valid(s) {
+		return {}
+	}
+	d := &s._driver
+	failure := H2_Failure {
+		error     = d.error,
+		engine    = d.engine_error,
+		peer_code = d.goaway_code,
+	}
+	if d.transport_failed {
+		failure.http.kind = .IO_Failed
+	}
+
+	return failure
+}
+
+// Why the tunnel closed: .Peer_Reset with the peer's RST_STREAM code in
+// peer_code, .Closed when it was reset or closed here. Zero while it is open,
+// and once released (the stream freed, or its exchange destroyed).
+h2_tunnel_failure :: proc(t: ^H2_Tunnel) -> H2_Failure {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None || !state.closed {
+		return {}
+	}
+	if state.remote_reset {
+		return {error = {kind = .Peer_Reset}, peer_code = state.reset_code}
+	}
+	if state.reset_sent {
+		return {error = {kind = .Closed}}
+	}
+
+	return {}
+}
+
 // Reads request body bytes into buffer and returns their count, handing the
 // peer flow-control credit for exactly those bytes. .Pending: no byte has
 // arrived yet (the handler runs again when one does). .Peer_Closed: the body
-// ended. .Closed: the stream closed or was reset.
+// ended. Once the request closed, why: .Peer_Reset for the peer's
+// RST_STREAM, .Timeout for a deadline, the connection's Error when it ended,
+// .Closed otherwise. A request accepted as a tunnel is .Wrong_Phase.
 h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error) {
 	st, error := h2_server_stream(s, id)
 	if error.kind != .None {
 		return 0, error
 	}
 	if st.request.closed {
-		return 0, {kind = .Closed}
+		return 0, h2_server_closed(st)
 	}
 	if st.tunnel != nil {
-		return 0, {kind = .Invalid_Config}
+		return 0, {kind = .Wrong_Phase}
 	}
 	n := h2_input_read(&s._driver, &st.input, buffer)
 	if n > 0 {
@@ -463,7 +509,7 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 		return {}, error
 	}
 	if st.request.closed {
-		return {}, {kind = .Closed}
+		return {}, h2_server_closed(st)
 	}
 	if !st.deferred_begun {
 		if begun := deferred_begin(&st.deferred, s._driver.runtime, s._driver.task); begun.kind != .None {
@@ -484,20 +530,23 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 // x stays the caller's: keep it alive until request.closed, then destroy it.
 // A response that ends before the request body did resets the stream with
 // NO_ERROR after it drains (RFC 9113 section 8.1). A cancelled or failed x
-// resets the stream.
+// resets the stream. A second answer, or an x not producing, is .Wrong_Phase.
 h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Error {
 	st, error := h2_server_stream(s, id)
 	if error.kind != .None {
 		return error
 	}
+	if x == nil {
+		return {kind = .Invalid_Config}
+	}
 	if st.request.closed {
-		return {kind = .Closed}
+		return h2_server_closed(st)
 	}
 	if st.exchange != nil || st.tunnel != nil || st.final_sent {
-		return {kind = .Already_Initialized}
+		return {kind = .Wrong_Phase}
 	}
-	if x == nil || (x.state != .Producing && x.state != .Finishing) {
-		return {kind = .Invalid_Config}
+	if x.state != .Producing && x.state != .Finishing {
+		return {kind = .Wrong_Phase}
 	}
 	st.exchange = x
 	st.offset = 0
@@ -515,15 +564,18 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 	if error.kind != .None {
 		return error
 	}
-	if st.request.closed || st.final_sent {
-		return {kind = .Closed}
+	if st.request.closed {
+		return h2_server_closed(st)
 	}
-	if st.tunnel != nil {
-		return {kind = .Invalid_Config}
+	if st.final_sent || st.tunnel != nil {
+		return {kind = .Wrong_Phase}
 	}
+	// The request's allocator charges its budget: a refusal is .Capacity, not
+	// out of memory (docs/errors.md, row 8).
+	rejected := budget_rejections(st.request.allocator)
 	copied, storage, ok := h2_headers_clone(trailers, st.request.allocator)
 	if !ok {
-		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		return allocation_failure(st.request.allocator, .Out_Of_Memory, rejected)
 	}
 	h2_headers_free(&st.response_trailers, &st.response_trailer_storage, st.request.allocator)
 	st.response_trailers, st.response_trailer_storage = copied, storage
@@ -534,27 +586,28 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 // Accepts an extended CONNECT request (RFC 8441) as a tunnel: sends a 2xx
 // head with headers (filtered like a response head) and fills out. The
 // request's body, from then on, is the tunnel's input. A request that is not
-// an extended CONNECT is .Invalid_Config, as is a status outside 200-299 (answer
-// those with h2_respond). .Pending: the engine cannot take the head right
-// now; the handler runs again shortly.
+// an extended CONNECT, or one already answered, is .Wrong_Phase; a status
+// outside 200-299 .Invalid_Config (answer those with h2_respond). .Pending:
+// the engine cannot take the head right now; the handler runs again shortly.
 h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error {
 	st, error := h2_server_stream(s, id)
 	if error.kind != .None {
 		return error
 	}
-	if out == nil || st.request.protocol == "" || status < 200 || status > 299 {
+	if out == nil || status < 200 || status > 299 {
 		return {kind = .Invalid_Config}
 	}
 	if st.request.closed {
-		return {kind = .Closed}
+		return h2_server_closed(st)
 	}
-	if st.exchange != nil || st.tunnel != nil || st.final_sent {
-		return {kind = .Already_Initialized}
+	if st.request.protocol == "" || st.exchange != nil || st.tunnel != nil || st.final_sent {
+		return {kind = .Wrong_Phase}
 	}
 	d := &s._driver
 	fields, ok := h2_response_fields(d.fields, d.names, status, headers, -1, false)
 	if !ok {
-		return {kind = .Invalid_Config}
+		// More headers than the field scratch holds.
+		return {kind = .Capacity}
 	}
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
 	if sent.kind == .Limit_Exceeded {
@@ -582,14 +635,15 @@ h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: 
 
 // Reads tunnel bytes into buffer, handing the peer credit for them.
 // .Pending: nothing buffered yet. .Peer_Closed: the peer finished (END_STREAM).
-// .Cancelled: the peer reset the stream. .Closed: the tunnel closed here.
+// .Peer_Reset: the peer reset the stream (h2_tunnel_failure has its code).
+// .Closed: the tunnel closed here.
 h2_tunnel_read :: proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error) {
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None {
 		return 0, error
 	}
 	if state.remote_reset {
-		return 0, {kind = .Cancelled}
+		return 0, {kind = .Peer_Reset}
 	}
 	if state.head_pending {
 		return 0, {kind = .Pending}
@@ -616,17 +670,21 @@ h2_tunnel_read :: proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error) {
 
 // Sends a prefix of data, at most the frame payload size (16 KiB by default),
 // and returns its length. .Pending: the stream's previous frame has not left
-// yet; the tunnel's readiness changes when it has. .Closed after
-// h2_tunnel_finish or a reset; .Cancelled after a peer reset.
+// yet; the tunnel's readiness changes when it has. .Wrong_Phase after
+// h2_tunnel_finish; .Closed after a reset here; .Peer_Reset after a peer
+// reset.
 h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 	state, error := h2_tunnel_get(t)
 	if error.kind != .None {
 		return 0, error
 	}
 	if state.remote_reset {
-		return 0, {kind = .Cancelled}
+		return 0, {kind = .Peer_Reset}
 	}
-	if state.closed || state.fin_sent || state.reset_sent {
+	if state.fin_sent {
+		return 0, {kind = .Wrong_Phase}
+	}
+	if state.closed || state.reset_sent {
 		return 0, {kind = .Closed}
 	}
 	if state.head_pending {
@@ -671,7 +729,7 @@ h2_tunnel_finish :: proc(t: ^H2_Tunnel) -> Error {
 		return {}
 	}
 	if state.remote_reset {
-		return {kind = .Cancelled}
+		return {kind = .Peer_Reset}
 	}
 	if state.closed || state.reset_sent {
 		return {kind = .Closed}
@@ -847,6 +905,13 @@ H2_Driver :: struct {
 	engine_ready, failed, peer_gone, shutdown:  bool,
 	transport_failed, closing, aborted:         bool,
 	stream_closed:                              bool,
+	// Why the connection ended, first wins (h2_client_failure,
+	// h2_server_failure): the Stream's Error with its cause, the engine's
+	// failure, a timeout, the peer's close.
+	error:                                      Error,
+	// The engine's terminal error and the peer's GOAWAY code.
+	engine_error:                               http2.Error,
+	goaway_code:                                u32,
 	// The closed Stream settled, or stream_teardown gave up waiting for it.
 	stream_settled:                             bool,
 	// An engine call or handler asked to run again in this resume.
@@ -900,6 +965,8 @@ H2_Tunnel_State :: struct {
 	// role, which reads the response body through its exchange.
 	refused:                                    bool,
 	remote_reset, fin_sent, reset_sent, closed: bool,
+	// The HTTP/2 error code of the peer's RST_STREAM (h2_tunnel_failure).
+	reset_code:                                 u32,
 	// Run the step (or tell the role) at the next tunnel pass.
 	dirty:                                      bool,
 	readiness:                                  H2_Tunnel_Readiness,
@@ -1021,20 +1088,55 @@ h2_driver_fatal :: proc(kind: http2.Error_Kind) -> bool {
 
 @(private)
 h2_engine_error :: proc(error: http2.Error) -> Error {
-	#partial switch error.kind {
+	switch error.kind {
 	case .None:
 		return {}
 	case .Allocation_Failed:
-		return {kind = .Allocation_Failed, allocation_cause = error.allocation}
+		cause := error.allocation if error.allocation != nil else .Out_Of_Memory
+		return {kind = .Allocation_Failed, allocation_cause = cause}
 	case .Closed:
 		return {kind = .Closed}
 	case .Limit_Exceeded, .Budget_Rejected:
+		// A bound reached; a budget's refusal keeps its reason in
+		// H2_Failure.budget.
 		return {kind = .Capacity}
 	case .Invalid_Config, .Invalid_Input:
 		return {kind = .Invalid_Config}
+	case .Invalid_State:
+		return {kind = .Wrong_Phase}
+	case .Protocol_Violation:
+		return protocol_failed()
+	case .Destination_Undersized, .Overlapping_Buffers:
+		return internal_fault()
 	}
 
-	return {kind = .Network_Error}
+	return internal_fault()
+}
+
+// The engine's terminal error as the connection's Error: the peer broke the
+// protocol (H2_Failure.engine says how), or a local resource ran out.
+@(private)
+h2_terminal_error :: proc(error: http2.Error) -> Error {
+	if mapped := h2_engine_error(error); mapped.kind != .None && mapped.kind != .Closed {
+		return mapped
+	}
+
+	return protocol_failed()
+}
+
+// Keeps why the connection ended: the first Error wins.
+@(private)
+h2_driver_record :: proc(d: ^H2_Driver, error: Error) {
+	if d.error.kind == .None {
+		d.error = error
+	}
+}
+
+// The transport under the connection failed with error.
+@(private)
+h2_driver_lost :: proc(d: ^H2_Driver, error: Error) {
+	d.peer_gone, d.transport_failed = true, true
+	h2_driver_record(d, error)
 }
 
 // Remembers a finished stream for connection_reap (Saba 237-253).
@@ -1116,11 +1218,16 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	}
 	#partial switch error.kind {
 	case .None, .Pending:
-	case:
+	case .Peer_Closed:
 		d.peer_gone = true
+		h2_driver_record(d, error)
+	case:
+		// A failed read is the transport's failure, not a clean close.
+		h2_driver_lost(d, error)
 	}
 	if error.kind == .None && n == 0 && len(d.ingress) > d.ingress_len {
 		d.peer_gone = true
+		h2_driver_record(d, {kind = .Peer_Closed})
 	}
 
 	return n > 0
@@ -1153,6 +1260,7 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	if fed.error.kind != .None && h2_driver_fatal(fed.error.kind) {
 		d.failed = true
 		d.ingress_len = 0
+		h2_driver_record(d, h2_terminal_error(fed.error))
 	}
 	if fed.status == .Yield {
 		d.yield = true
@@ -1196,8 +1304,9 @@ h2_driver_pump :: proc(d: ^H2_Driver) -> bool {
 			outcome = d.hooks.event(d.hooks.owner, event)
 		}
 		if outcome == .Deferred {
-			if http2.connection_event_defer(&d.engine, event.token).kind != .None {
+			if deferred := http2.connection_event_defer(&d.engine, event.token); deferred.kind != .None {
 				d.failed = true
+				h2_driver_record(d, h2_terminal_error(deferred))
 			}
 			d.deferred = true
 			break
@@ -1253,6 +1362,7 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 	life := http2.connection_lifecycle(&d.engine, H2_LIFECYCLE_WORK)
 	if h2_driver_fatal(flushed.error.kind) || h2_driver_fatal(life.error.kind) {
 		d.failed = true
+		h2_driver_record(d, h2_terminal_error(flushed.error if flushed.error.kind != .None else life.error))
 	}
 	if flushed.status == .Yield || life.status == .Yield {
 		d.yield = true
@@ -1295,11 +1405,12 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		}
 		if error.kind != .None {
 			_ = http2.connection_output_advance(&d.engine, view.token, 0)
-			d.peer_gone, d.transport_failed = true, true
+			h2_driver_lost(d, error)
 			break
 		}
-		if http2.connection_output_advance(&d.engine, view.token, n).kind != .None {
+		if advanced := http2.connection_output_advance(&d.engine, view.token, n); advanced.kind != .None {
 			d.failed = true
+			h2_driver_record(d, h2_terminal_error(advanced))
 			break
 		}
 		d.write_deadline = {}
@@ -1334,6 +1445,7 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 			d.settings_deadline = {}
 		} else if deadline_expired(d.runtime, d.settings_deadline) {
 			d.settings_deadline = {}
+			h2_driver_record(d, {kind = .Timeout})
 			if http2.connection_fail(&d.engine, .Settings_Timeout).kind == .None {
 				progress = true
 			}
@@ -1348,11 +1460,14 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		if !d.peer_gone && deadline_expired(d.runtime, d.close_deadline) {
 			// The peer neither read the GOAWAY nor closed.
 			d.peer_gone = true
+			h2_driver_record(d, {kind = .Timeout})
 			progress = true
 		}
 	}
 	if d.write_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.write_deadline) {
+		// The peer stopped reading: the write stalled past close_timeout.
 		d.peer_gone = true
+		h2_driver_record(d, {kind = .Timeout})
 		progress = true
 	}
 
@@ -1471,7 +1586,7 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 		case .None:
 			return .Yield
 		case:
-			d.peer_gone, d.transport_failed = true, true
+			h2_driver_lost(d, error)
 			return .Yield
 		}
 	}
@@ -1509,7 +1624,7 @@ h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Resu
 		case .None:
 			return .Yield
 		case:
-			d.peer_gone, d.transport_failed = true, true
+			h2_driver_lost(d, error)
 			return .Yield
 		}
 	}
@@ -1584,15 +1699,15 @@ h2_input_full :: proc(input: ^H2_Input) -> bool {
 
 // Takes a DATA event's owner into input (Saba h2_upgrade_data 1091-1113).
 @(private)
-h2_input_push :: proc(d: ^H2_Driver, input: ^H2_Input, view: http2.Event_View, value: http2.Data_Event) -> bool {
+h2_input_push :: proc(d: ^H2_Driver, input: ^H2_Input, view: http2.Event_View, value: http2.Data_Event) -> http2.Error {
 	if h2_input_full(input) {
-		return false
+		return {kind = .Limit_Exceeded}
 	}
 	at := (input.head + input.count) % len(input.entries)
 	entry := &input.entries[at]
-	if http2.connection_data_take(&d.engine, view.token, &entry.owner).kind != .None {
+	if taken := http2.connection_data_take(&d.engine, view.token, &entry.owner); taken.kind != .None {
 		entry^ = {}
-		return false
+		return taken
 	}
 	entry.credit = value.consumption
 	entry.offset = 0
@@ -1602,7 +1717,7 @@ h2_input_push :: proc(d: ^H2_Driver, input: ^H2_Input, view: http2.Event_View, v
 		input.end = true
 	}
 
-	return true
+	return {}
 }
 
 // Copies buffered input into buffer, returning credit for what it copied
@@ -1710,7 +1825,7 @@ h2_tunnel_find :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> ^H2_Tunnel
 @(private)
 h2_tunnel_get :: proc(t: ^H2_Tunnel) -> (^H2_Tunnel_State, Error) {
 	if t == nil || t._driver == nil || t._state == nil {
-		return nil, {kind = .Invalid_Config}
+		return nil, {kind = .Not_Initialized}
 	}
 	d := t._driver
 	for state in d.tunnels {
@@ -1721,8 +1836,8 @@ h2_tunnel_get :: proc(t: ^H2_Tunnel) -> (^H2_Tunnel_State, Error) {
 			return state, {}
 		}
 	}
-
-	return nil, {kind = .Closed}
+	// Released: the stream was freed or its exchange destroyed.
+	return nil, {kind = .Not_Initialized}
 }
 
 // A tunnel's events (Saba 325-333, 361-392).
@@ -1736,7 +1851,7 @@ h2_tunnel_event :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State, view: http2.Even
 		if h2_input_full(&state.input) {
 			return .Deferred
 		}
-		if !h2_input_push(d, &state.input, view, value) {
+		if taken := h2_input_push(d, &state.input, view, value); taken.kind != .None {
 			_ = http2.connection_reset(&d.engine, state.handle, .Cancel)
 			state.reset_sent, state.closed = true, true
 			return .Release
@@ -1746,6 +1861,7 @@ h2_tunnel_event :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State, view: http2.Even
 		state.input.end = true
 	case http2.Reset_Event:
 		state.remote_reset, state.closed = true, true
+		state.reset_code = u32(value.code)
 		h2_input_discard(d, &state.input)
 		h2_driver_remember(d, state.handle)
 	}
@@ -1817,6 +1933,9 @@ H2_Server_Stream :: struct {
 	// completion calls the handler again. Ended when the stream is freed.
 	deferred:                 Deferred,
 	deferred_begun:           bool,
+	// Why the request closed, once it did with a reset: the peer's
+	// RST_STREAM, a deadline, the connection's end, a refused allocation.
+	reason:                   Error,
 }
 
 // Resolves a configuration: defaults, validity and the limits.
@@ -1880,7 +1999,7 @@ h2_server_valid :: proc(s: ^H2_Server) -> bool {
 @(private)
 h2_server_stream :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream, Error) {
 	if !h2_server_valid(s) {
-		return nil, {kind = .Invalid_Config}
+		return nil, {kind = .Not_Initialized}
 	}
 	if !is_current_task(s._driver.task) {
 		return nil, {kind = .Wrong_Task}
@@ -1889,7 +2008,19 @@ h2_server_stream :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream,
 		return st, {}
 	}
 
-	return nil, {kind = .Closed}
+	// A stale id: the request was released (its handler returned .Done).
+	return nil, {kind = .Not_Initialized}
+}
+
+// Why a closed request closed: its reason when a reset closed it, .Closed
+// when it ended here.
+@(private)
+h2_server_closed :: proc(st: ^H2_Server_Stream) -> Error {
+	if st.reason.kind != .None {
+		return st.reason
+	}
+
+	return {kind = .Closed}
 }
 
 @(private)
@@ -1951,8 +2082,10 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			}
 		case .Trailers:
 			if st := h2_server_find(s, value.stream); st != nil && !st.request.closed && st.request.trailers == nil {
+				rejected := budget_rejections(st.request.allocator)
 				if !h2_server_trailers(st, value.summary.fields) {
 					_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+					st.reason = allocation_failure(st.request.allocator, .Out_Of_Memory, rejected)
 					h2_server_close(s, st, true)
 					break
 				}
@@ -1968,8 +2101,9 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		if h2_input_full(&st.input) {
 			return .Deferred
 		}
-		if !h2_input_push(d, &st.input, view, value) {
+		if taken := h2_input_push(d, &st.input, view, value); taken.kind != .None {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+			st.reason = h2_engine_error(taken)
 			h2_server_close(s, st, true)
 			return .Release
 		}
@@ -1987,15 +2121,22 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		if st := h2_server_find(s, value.stream); st != nil {
 			if st.tunnel != nil {
 				st.tunnel.remote_reset = true
+				st.tunnel.reset_code = u32(value.code)
+			}
+			if !st.request.closed {
+				st.reason = {kind = .Peer_Reset}
 			}
 			h2_server_close(s, st, true)
 		}
 		h2_driver_remember(d, value.stream)
 	case http2.Goaway_Event:
 		d.peer_gone = d.peer_gone || value.code != .No_Error
+		d.goaway_code = u32(value.code)
 		h2_driver_shutdown(d)
 	case http2.Terminal_Event:
 		d.failed = true
+		d.engine_error = value.error
+		h2_driver_record(d, h2_terminal_error(value.error))
 	case http2.Not_Processed_Event:
 		h2_driver_remember(d, value.stream)
 	}
@@ -2268,6 +2409,10 @@ h2_server_close_all :: proc(s: ^H2_Server) {
 			if s._driver.engine_ready && !s._driver.aborted {
 				_ = http2.connection_reset(&s._driver.engine, st.handle, .Cancel)
 			}
+			// The connection ended under the request: its Error says why.
+			if st.reason.kind == .None {
+				st.reason = s._driver.error if s._driver.error.kind != .None else Error{kind = .Closed}
+			}
 			h2_server_close(s, st, true)
 		}
 	}
@@ -2383,6 +2528,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 		}
 		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
+			st.reason = {kind = .Timeout}
 			h2_server_close(s, st, true)
 			progress = true
 			continue
