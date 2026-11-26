@@ -931,7 +931,7 @@ test_main :: proc() {
 		quit(2)
 	}
 
-	if !root_names_valid(root) {
+	if !root_names_valid(root) || !api_snapshot_valid(root) {
 		quit(2)
 	}
 

@@ -261,7 +261,7 @@ main :: proc() {
 
 	if flag("--help") || flag("-h") || os.args[1] == "help" {
 		fmt.println(
-			"Native async tools: test, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
+			"Native async tools: test, api-update, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
 		)
 		fmt.println(
 			"Test: [--package async|runtime|connection|offload|signal] [--unit|--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
@@ -293,6 +293,8 @@ main :: proc() {
 	switch os.args[1] {
 	case "test":
 		test_main()
+	case "api-update":
+		api_update_main()
 	case "connect-compatibility":
 		compatibility_main()
 	case "generator":

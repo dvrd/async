@@ -20,6 +20,12 @@ tasks:
       - task: test:metrics
       - task: test:release
 
+  api:update:
+    desc: Rewrite api/async.txt, the public root API snapshot that task test compares
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} api-update'
+
   odin:pin:
     desc: Record the Odin fork commit the suites are tested with
     cmds:

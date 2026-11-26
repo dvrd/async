@@ -6,8 +6,8 @@ import "core:slice"
 import "core:strings"
 
 // The public root API: every top-level declaration of src/*.odin that is not
-// @(private), which a consumer names through shared:async alone. The test run
-// guards it:
+// @(private), which a consumer names through shared:async alone. Two checks
+// guard it in every test run:
 //
 // - root_names_valid: a public root declaration (a procedure signature, a
 //   struct field, a union variant, a constant's value) may use a capsule's
@@ -16,6 +16,15 @@ import "core:strings"
 //   with _ are skipped: they are internal by convention. Types are not
 //   followed through: an alias's own fields are reached by implicit
 //   selectors, so they need no root name.
+// - api_snapshot_valid: the public names, each with its kind and the first
+//   line of its declaration, match the committed api/async.txt, so a change to
+//   the public API is a visible diff. task api:update rewrites the file.
+//
+// Only top-level declarations at column 0 count: a declaration inside a
+// top-level when block is not listed.
+
+API_SNAPSHOT :: "api/async.txt"
+API_SNAPSHOT_HEADER :: "# The public names of shared:async (src/*.odin): name, kind, first line.\n# task test fails when it differs from the tree; task api:update rewrites it.\n"
 
 Root_Declaration :: struct {
 	name, kind, first, file: string,
@@ -503,4 +512,74 @@ root_names_valid :: proc(root: string) -> bool {
 	}
 
 	return len(keys) == 0
+}
+
+
+// api_snapshot renders the public root names, sorted, one per line.
+api_snapshot :: proc(root: string) -> string {
+	api := root_api_parse(root)
+	lines: [dynamic]string
+
+	for declaration in api.declarations {
+		if !declaration.private {
+			append(&lines, fmt.aprintf("%s\t%s\t%s", declaration.name, declaration.kind, declaration.first))
+		}
+	}
+
+	slice.sort(lines[:])
+	builder := strings.builder_make()
+	strings.write_string(&builder, API_SNAPSHOT_HEADER)
+
+	for line in lines {
+		strings.write_string(&builder, line)
+		strings.write_byte(&builder, '\n')
+	}
+
+	return strings.to_string(builder)
+}
+
+// api_snapshot_valid compares the tree with the committed snapshot and lists
+// the lines that differ.
+api_snapshot_valid :: proc(root: string) -> bool {
+	current := api_snapshot(root)
+	data, error := os.read_entire_file(join(root, API_SNAPSHOT), context.allocator)
+
+	if error != nil {
+		fmt.eprintfln("No %s: run task api:update and commit it", API_SNAPSHOT)
+		return false
+	}
+
+	recorded := string(data)
+
+	if recorded == current {
+		return true
+	}
+
+	fmt.eprintfln("The public root API differs from %s; if the change is intended, run task api:update and commit it:", API_SNAPSHOT)
+	old_lines := strings.split_lines(recorded)
+	new_lines := strings.split_lines(current)
+
+	for line in old_lines {
+		if line != "" && !slice.contains(new_lines, line) {
+			fmt.eprintfln("- %s", line)
+		}
+	}
+
+	for line in new_lines {
+		if line != "" && !slice.contains(old_lines, line) {
+			fmt.eprintfln("+ %s", line)
+		}
+	}
+
+	return false
+}
+
+// api_update_main rewrites the snapshot from the tree.
+api_update_main :: proc() {
+	root := option("--root", ROOT)
+	path := join(root, API_SNAPSHOT)
+	made := os.make_directory_all(join(root, "api"))
+	require(made == nil || made == .Exist, "api directory")
+	require(os.write_entire_file(path, transmute([]u8)api_snapshot(root)) == nil, "api snapshot write")
+	fmt.printfln("Wrote %s", path)
 }
