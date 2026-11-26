@@ -103,6 +103,8 @@ Server_Request :: struct {
 	_owner:    ^Server_Connection,
 	_closed:   bool,
 	_reset:    bool,
+	// HTTP/1.1: why a reset request ended (request_failure).
+	_reason:   Error,
 	_exchange: ^Exchange_Body,
 	// HTTP/1.1: the session server_websocket_accept answered with a 101; the
 	// connection binds it once the 101 is out.
@@ -163,6 +165,28 @@ Server :: struct {
 	_stop:        Deadline,
 	_stragglers:  bool,
 	_cancelled:   bool,
+	// Why the server stopped serving on its own (server_failure).
+	_failure:     Server_Failure,
+}
+
+// Why a server stopped serving on its own (docs/errors.md, section 2): the
+// listener's fatal accept error, or the HTTP/3 listener's failure. One
+// connection's failure is never the server's.
+Server_Failure :: struct {
+	error: Error,
+	// The HTTP/3 listener's failure, when it ended the HTTP/3 side.
+	h3:    H3_Failure,
+}
+
+// Why the server stopped serving on its own: zero while it serves, after a
+// shutdown or cancel too; valid until server_destroy. On the server's task, or
+// on no task (on_done).
+server_failure :: proc(s: ^Server) -> Server_Failure {
+	if !server_valid(s) {
+		return {}
+	}
+
+	return s._failure
 }
 
 // A request over each protocol: the facade and its request.
@@ -283,6 +307,8 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 	if !created {
 		delete(s._connections)
 		s^ = {}
+		// signal_api.create's arguments are valid here: what is left is its
+		// allocation.
 		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
 	}
 	s._self = s
@@ -344,6 +370,12 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 	}
 	if s._h3_on {
 		if step := h3_listener_resume(&s._h3); step == .Done {
+			if failure := h3_listener_failure(&s._h3); failure.error.kind != .None {
+				s._failure.h3 = failure
+				if s._failure.error.kind == .None {
+					s._failure.error = failure.error
+				}
+			}
 			h3_listener_destroy(&s._h3)
 			s._h3_on = false
 		} else {
@@ -623,17 +655,17 @@ request_trailers :: proc(r: ^Server_Request) -> []Http_Header {
 
 // Reads request body bytes into buffer. .Pending: nothing yet (the handler
 // runs again when bytes arrive); .Peer_Closed: the body ended; .Closed: the
-// request closed or was reset. HTTP/3 delivers the body whole, so it never
-// waits. A body the handler leaves unread is dropped (HTTP/1.1 closes the
-// connection after the response).
+// request closed; a reset request's reason otherwise (request_failure).
+// HTTP/3 delivers the body whole, so it never waits. A body the handler leaves
+// unread is dropped (HTTP/1.1 closes the connection after the response).
 request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	if r == nil {
-		return 0, {kind = .Invalid_Config}
+		return 0, {kind = .Not_Initialized}
 	}
 	switch via in r._via {
 	case Server_H1:
 		if r._closed {
-			return 0, {kind = .Closed}
+			return 0, server_h1_closed(r)
 		}
 		return h1_request_read(via.connection, buffer)
 	case Server_H2:
@@ -642,7 +674,7 @@ request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 		return h3_request_read(via.listener, via.request.id, buffer)
 	}
 
-	return 0, {kind = .Invalid_Config}
+	return 0, {kind = .Not_Initialized}
 }
 
 // Allocates the handler's per-request memory: HTTP/1.1's request scope,
@@ -683,8 +715,47 @@ request_closed :: proc(r: ^Server_Request) -> bool {
 	return true
 }
 
+// Why the request was reset (request_reset): .Peer_Reset for the peer's
+// reset, .Timeout for a deadline, .Cancelled for a server cancel or a handler
+// that cancelled its response, the connection's Error when it ended under the
+// request, the websocket session's for an unclean close. Zero while the
+// request is open and after a clean end. On the request's task.
+request_failure :: proc(r: ^Server_Request) -> Error {
+	if r == nil || !request_reset(r) {
+		return {}
+	}
+	switch via in r._via {
+	case Server_H1:
+		return server_h1_closed(r)
+	case Server_H2:
+		st, error := h2_server_stream(via.server, via.request.id)
+		if error.kind != .None {
+			return error
+		}
+		return h2_server_closed(st)
+	case Server_H3:
+		rec, error := h3_record_get(via.listener, via.request.id)
+		if error.kind != .None {
+			return error
+		}
+		return h3_record_closed_error(rec)
+	}
+
+	return {}
+}
+
+// An HTTP/1.1 request's end: its reason when it was reset, .Closed otherwise.
+@(private)
+server_h1_closed :: proc(r: ^Server_Request) -> Error {
+	if r._reset && r._reason.kind != .None {
+		return r._reason
+	}
+
+	return {kind = .Closed}
+}
+
 // The request ended without its response: a reset, a lost connection, a
-// failed response, or the server cancelled it.
+// failed response, or the server cancelled it. request_failure says why.
 request_reset :: proc(r: ^Server_Request) -> bool {
 	if r == nil {
 		return false
@@ -708,13 +779,13 @@ request_reset :: proc(r: ^Server_Request) -> bool {
 // deferred_producer_release. The Deferred ends with the request.
 request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 	if r == nil {
-		return {}, {kind = .Invalid_Config}
+		return {}, {kind = .Not_Initialized}
 	}
 	switch via in r._via {
 	case Server_H1:
 		conn := r._owner
 		if r._closed {
-			return {}, {kind = .Closed}
+			return {}, server_h1_closed(r)
 		}
 		if !conn.deferred_begun {
 			if begun := deferred_begin(&conn.deferred, conn.server._runtime, &conn.task); begun.kind != .None {
@@ -729,21 +800,41 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 		return h3_request_defer(via.listener, via.request.id)
 	}
 
-	return {}, {kind = .Invalid_Config}
+	return {}, {kind = .Not_Initialized}
 }
 
 // Initialises x for the answer to the request: .HEAD for a HEAD request,
 // .GET otherwise (the method only selects the body rules), allocated from
 // request_allocator. Then exchange_respond, exchange_submit and
-// exchange_finish produce it, and response_send hands it over.
-response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Exchange_Error {
+// exchange_finish produce it, and response_send hands it over. .Wrong_Phase
+// for an x already initialised, .Capacity when the request's budget refuses,
+// .Allocation_Failed with its cause.
+response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error {
 	if w == nil || x == nil {
 		return {kind = .Invalid_Config}
 	}
 	r := &w._request
 	method := Http_Method.HEAD if request_method(r) == "HEAD" else .GET
 
-	return exchange_init(x, method, config, request_allocator(r))
+	return server_exchange_error(exchange_init(x, method, config, request_allocator(r)))
+}
+
+// An exchange capsule's Error as the runtime's (docs/errors.md, section 3).
+@(private)
+server_exchange_error :: proc(error: Exchange_Error) -> Error {
+	#partial switch error.kind {
+	case .None:
+		return {}
+	case .Invalid_State:
+		return {kind = .Wrong_Phase}
+	case .Allocation_Failed:
+		cause := error.allocation if error.allocation != nil else .Out_Of_Memory
+		return {kind = .Allocation_Failed, allocation_cause = cause}
+	case .Budget_Rejected:
+		return {kind = .Capacity}
+	}
+
+	return {kind = .Invalid_Config}
 }
 
 // Answers the request with x, whose head is committed (exchange_respond) and
@@ -758,7 +849,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 	switch via in r._via {
 	case Server_H1:
 		if r._closed {
-			return {kind = .Closed}
+			return server_h1_closed(r)
 		}
 		if error := h1_respond(via.connection, x); error.kind != .None {
 			return error
@@ -771,7 +862,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 		return h3_respond(via.listener, via.request.id, x)
 	}
 
-	return {kind = .Invalid_Config}
+	return {kind = .Not_Initialized}
 }
 
 // Sets the response trailers (copied), before the exchange reaches
@@ -783,6 +874,9 @@ response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 	r := &w._request
 	if via, h2 := r._via.(Server_H2); h2 {
 		return h2_respond_trailers(via.server, via.request.id, trailers)
+	}
+	if r._via == nil {
+		return {kind = .Not_Initialized}
 	}
 
 	return {kind = .Unsupported}
@@ -800,9 +894,9 @@ response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 // reset), the handler calls ws_session_destroy(out) and returns .Done. out
 // must stay where it is until then.
 //
-// .Unsupported: the handshake or the policy refused the request, and the
-// server answered it (400, 403 or 426 with its headers); out is not
-// initialised, and the handler waits for request_closed as for any answer.
+// .Refused: the handshake or the policy refused the request, and the server
+// answered it (400, 403 or 426 with its headers); out is not initialised, and
+// the handler waits for request_closed as for any answer.
 // .Pending (HTTP/2): the tunnel's head could not be queued yet; call again
 // from the handler's next run.
 server_websocket_accept :: proc(
@@ -816,7 +910,7 @@ server_websocket_accept :: proc(
 		return {kind = .Invalid_Config}
 	}
 	if request_closed(r) {
-		return {kind = .Closed}
+		return request_failure(r) if request_reset(r) else Error{kind = .Closed}
 	}
 	refusal: WS_Refusal
 	error: Error
@@ -831,7 +925,7 @@ server_websocket_accept :: proc(
 	case Server_H3:
 		refusal, error = ws_accept_h3(via.listener, via.request, policy, out, config)
 	case:
-		return {kind = .Invalid_Config}
+		return {kind = .Not_Initialized}
 	}
 	if error.kind != .None || refusal.status == 0 {
 		return error
@@ -840,7 +934,7 @@ server_websocket_accept :: proc(
 		return answered
 	}
 
-	return {kind = .Unsupported}
+	return {kind = .Refused}
 }
 
 // Sends a websocket refusal as the request's answer, from the record's own
@@ -850,8 +944,8 @@ server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 	refusal := answer
 	r := &w._request
 	x := &r._refusal
-	if response_exchange_init(w, x).kind != .None {
-		return {kind = .Allocation_Failed}
+	if initialised := response_exchange_init(w, x); initialised.kind != .None {
+		return initialised
 	}
 	r._refused = true
 	head := Http_Response_Head {
@@ -860,7 +954,8 @@ server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 		content_length = 0,
 	}
 	if exchange_respond(x, head).kind != .None || exchange_finish(x).kind != .None {
-		return {kind = .Invalid_Config}
+		// The refusal head is the server's own: a fault, not the caller's.
+		return internal_fault()
 	}
 
 	return response_send(w, x)
@@ -997,6 +1092,9 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 		case .Fatal:
 			_ = close(s._listener)
 			s._listening = false
+			if s._failure.error.kind == .None {
+				s._failure.error = error
+			}
 			return .Yield
 		case .Retry:
 			continue
@@ -1415,7 +1513,9 @@ server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: 
 		case .Complete:
 			rec._closed = true
 		case .Cancelled, .Failed:
+			// The handler cancelled or failed its own response.
 			rec._closed, rec._reset = true, true
+			rec._reason = {kind = .Cancelled}
 		}
 	}
 	result := s._handler(rec, cast(^Server_Response)rec, s._user)
@@ -1436,6 +1536,11 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 	s := conn.server
 	rec := &conn.request
 	rec._closed, rec._reset = true, true
+	if rec._reason.kind == .None {
+		// The connection ended under the request: its Error, else a cancel.
+		ended := h1_server_failure(&conn.h1).error
+		rec._reason = ended if ended.kind != .None else Error{kind = .Cancelled}
+	}
 	_ = s._handler(rec, cast(^Server_Response)rec, s._user)
 	server_h1_end(conn)
 }
@@ -1448,6 +1553,9 @@ server_ws_end :: proc(conn: ^Server_Connection) {
 	rec := &conn.request
 	closing, _ := ws_session_closed(rec._ws)
 	rec._closed, rec._reset = true, !closing.clean
+	if !closing.clean {
+		rec._reason = ws_end_error(rec._ws)
+	}
 	_ = s._handler(rec, cast(^Server_Response)rec, s._user)
 	server_h1_end(conn)
 }

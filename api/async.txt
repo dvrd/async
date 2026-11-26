@@ -153,6 +153,7 @@ STREAM_DEFAULT_STAGING	const	16 * mem.Kilobyte
 Scope_Tree	alias	budget.Scope_Tree
 Server	struct	struct
 Server_Config	struct	struct
+Server_Failure	struct	struct
 Server_Request	struct	struct
 Server_Response	struct	struct
 Server_Ticket_Config	alias	tls_api.Server_Ticket_Config
@@ -469,6 +470,7 @@ request_body_read	proc	proc(r: ^Server_Request, buffer: []u8) -> (int, Error)
 request_closed	proc	proc(r: ^Server_Request) -> bool
 request_content_length	proc	proc(r: ^Server_Request) -> i64
 request_defer	proc	proc(r: ^Server_Request) -> (Deferred_Producer, Error)
+request_failure	proc	proc(r: ^Server_Request) -> Error
 request_header	proc	proc(r: ^Server_Request, name: string) -> (string, bool)
 request_headers_next	proc	proc(r: ^Server_Request, iter: ^int) -> (Http_Header, bool)
 request_method	proc	proc(r: ^Server_Request) -> string
@@ -484,7 +486,7 @@ resolve_begin	proc	proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error
 resolve_destroy	proc	proc(r: ^Resolve)
 resolve_finish	proc	proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 resolve_wait	proc	proc(r: ^Resolve) -> Error
-response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Exchange_Error
+response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error
 response_send	proc	proc(w: ^Server_Response, x: ^Exchange_Body) -> Error
 response_trailers	proc	proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 retire_group_unstarted	alias	rt.retire_group_unstarted
@@ -504,6 +506,7 @@ scope_tree_share_connection	alias	budget.scope_tree_share_connection
 server_begin	proc	proc(s: ^Server, task: ^Task, config: Server_Config, handler: Handler, user: rawptr) -> Error
 server_cancel	proc	proc(s: ^Server) -> Resume_Result
 server_destroy	proc	proc(s: ^Server)
+server_failure	proc	proc(s: ^Server) -> Server_Failure
 server_port	proc	proc(s: ^Server) -> int
 server_quic_port	proc	proc(s: ^Server) -> int
 server_resume	proc	proc(s: ^Server) -> Resume_Result

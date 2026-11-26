@@ -238,6 +238,32 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, server_websocket_accept(&record, cast(^Server_Response)&record, {}, &session, {}).kind, Error_Kind.Closed)
 }
 
+// request_failure says why request_reset is true (docs/errors.md, D3): zero
+// for an open request or a clean end, the reason of a reset one. A server
+// that never began has no failure.
+@(test)
+request_failure_says_why_it_was_reset :: proc(t: ^testing.T) {
+	testing.expect_value(t, request_failure(nil), Error{})
+	conn := H1_Server_Connection{}
+	request := H1_Request{}
+	record := Server_Request {
+		_via = Server_H1{&conn, &request},
+	}
+	testing.expect_value(t, request_failure(&record), Error{})
+	record._closed = true
+	testing.expect_value(t, request_failure(&record), Error{})
+	_, read := request_body_read(&record, nil)
+	testing.expect_value(t, read.kind, Error_Kind.Closed)
+	record._reset = true
+	record._reason = {kind = .Peer_Closed}
+	testing.expect_value(t, request_failure(&record).kind, Error_Kind.Peer_Closed)
+	_, read = request_body_read(&record, nil)
+	testing.expect_value(t, read.kind, Error_Kind.Peer_Closed)
+
+	s: Server
+	testing.expect_value(t, server_failure(&s), Server_Failure{})
+}
+
 // Runs check once from the resume of a task on a fresh runtime, so it may arm
 // waits and sleeps as a driver does. The unit tests of failed waits use it:
 // check records what it saw in p.yields and p.error, and the test thread

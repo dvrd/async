@@ -354,7 +354,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			q.ws = true
 			q.answered = true
 		case .Pending:
-		case .Unsupported:
+		case .Refused:
 			intrinsics.atomic_add(&app.ws_refused, 1)
 			q.answered = true
 		case:
