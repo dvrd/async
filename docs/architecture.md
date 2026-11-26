@@ -16,6 +16,24 @@ Each other directory of Odin source files under `src/` is a capsule. A capsule m
 
 Adding a package: give it a layer in `LAYERS` (`tools/harness/suites.odin`) equal to one more than the highest layer it imports. An import that would need a higher layer means the code belongs in a higher package or in the root. A package with no capsule dependencies belongs in layer 0. Exclude the temporary exceptions below when computing depth.
 
+A vendored copy of the library needs all of `src/` under a `shared` collection named `async` (`<collection>/async`), because the root composes capsules that import each other as `shared:async/<capsule>`.
+
+## Facades
+
+A facade is root code that composes capsules into what a host would otherwise wire by hand. Capsules never import one another to build one.
+
+### Transport (`src/transport.odin`, `src/dial.odin`, `src/accept.odin`)
+
+A `Stream` is a duplex byte stream, plain TCP or TLS, that one task reads, writes and waits on. It composes the runtime (sockets, timers, DNS), the connection bridge (`connection`) and the non-blocking TLS client and server (`tls`).
+
+- Begin: `accept_tcp` over an adopted socket; `accept_tls_begin`/`accept_tls_finish` for a TLS server with ALPN; `dial_begin`/`dial_finish` for DNS (an IP literal skips the query), an `Address_Policy` over the resolved set, connect to exactly that set and an optional TLS client handshake. `Resolve` is the DNS and policy step alone, for transports that are not TCP; the dial uses it.
+- Each resume: `stream_drive` first; then `stream_read`, `stream_write` and the begin's `finish` call. `.Pending` from any of them means call `stream_wait` once and return `.Waiting` when it reports `.Pending` or `.Yield` when it reports `.None`.
+- Teardown: `stream_close` (graceful) or `stream_abort`; keep driving until `stream_quiescent`, then `stream_destroy`. The task's `on_cancel` aborts, drives and retires only when quiescent.
+- A Stream never moves after its begin call. A TLS Stream owns a bridge, a TLS engine and two plaintext buffers (`Stream_Config.staging_bytes`). A plain TCP Stream uses the runtime's socket calls directly and binds a bridge only when `stream_connection` hands its byte stream to code written against `net.Async_Connection`.
+- Deadlines are runtime `Deadline`s; `deadline_to_tick`, `deadline_to_time`, `deadline_from_tick`, `deadline_from_time` and `deadline_expired` convert them for calls that take another clock. `error_from_net` and `error_from_tls` turn `core:net` and TLS errors into the runtime's `Error`.
+
+The TLS capsule's blocking `dial_until` is the same dial for blocking callers: one wall-clock deadline over resolution, connect and handshake, and the same `Address_Policy`.
+
 ## Temporary exceptions
 
 There are none. An exception is a `{from, to}` entry in `LAYER_EXCEPTIONS` (`tools/harness/suites.odin`) for an import that breaks the layers until a planned move removes it. When the last import matching an exception disappears, the harness reports the stale entry so it can be deleted.
