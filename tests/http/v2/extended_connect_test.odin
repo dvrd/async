@@ -1,7 +1,7 @@
 package http2
 
 import rt "base:runtime"
-import hpack "hpack"
+import "shared:async/http/hpack"
 import "core:testing"
 
 @(test)

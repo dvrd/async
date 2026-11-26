@@ -1,7 +1,7 @@
 package http2
 
 import "core:mem"
-import hpack "hpack"
+import "shared:async/http/hpack"
 import scopes "shared:async/sync/budget"
 import "core:bytes"
 

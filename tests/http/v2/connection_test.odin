@@ -2,10 +2,10 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import scopes "shared:async/sync/budget"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 connection_fixture_config :: proc(role: Role) -> Config {
 	limits := DEFAULT_LIMITS

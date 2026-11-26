@@ -4,7 +4,7 @@ import rt "base:runtime"
 import "core:mem"
 import scopes "shared:async/sync/budget"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(test)
 h2_push_state :: proc(t: ^testing.T) {

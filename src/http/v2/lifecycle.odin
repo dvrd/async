@@ -1,11 +1,11 @@
 package http2
 
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import "core:mem"
 import "core:sync"
 import charged "shared:async/mem/budget"
 import scopes "shared:async/sync/budget"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 Lifecycle_Result :: struct {
 	work_used: u32,

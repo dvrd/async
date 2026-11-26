@@ -2,8 +2,8 @@ package http2
 
 import "core:bytes"
 import "core:mem"
-import owned "shared:async/mem/owned"
-import hpack "hpack"
+import "shared:async/owned"
+import "shared:async/http/hpack"
 
 Feed_Result :: struct {
 	consumed:  int,

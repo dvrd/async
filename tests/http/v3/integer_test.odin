@@ -1,6 +1,6 @@
 package http3
 
-import hpack "shared:async/http/v2/hpack"
+import "shared:async/http/hpack"
 import "core:testing"
 
 @(test)

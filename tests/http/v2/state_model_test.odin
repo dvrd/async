@@ -6,7 +6,7 @@ import "core:bytes"
 import "core:mem"
 import "core:testing"
 import scopes "shared:async/sync/budget"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 // Independent abstract states: a zero-body exchange either awaits its reply or
 // is absent. Closing/reaping is checked through public outcomes and scope usage,

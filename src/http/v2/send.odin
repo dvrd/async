@@ -1,7 +1,7 @@
 package http2
 
-import owned "shared:async/mem/owned"
-import hpack "hpack"
+import "shared:async/owned"
+import "shared:async/http/hpack"
 import "core:bytes"
 import "core:mem"
 

@@ -2,7 +2,7 @@ package http2
 import "core:mem"
 import rt "base:runtime"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(test)
 h2_headers_requests :: proc(t: ^testing.T) {

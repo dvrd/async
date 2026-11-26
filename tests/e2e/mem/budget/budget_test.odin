@@ -8,7 +8,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import charged "shared:async/mem/budget"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import scopes "shared:async/sync/budget"
 
 usage :: proc(scope: scopes.Scope) -> scopes.Snapshot {

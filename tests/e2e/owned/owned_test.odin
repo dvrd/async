@@ -2,7 +2,7 @@ package tests
 
 import "core:mem"
 import "core:testing"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 
 Pool_Slot :: struct {
 	bytes: [16]u8,

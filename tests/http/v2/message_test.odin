@@ -1,7 +1,7 @@
 package http2
 import "core:mem"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(test)
 h2_message_sequence :: proc(t: ^testing.T) {

@@ -1,7 +1,7 @@
 package http2
 
 import "core:net"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 Header_Kind :: enum {
 	Request,

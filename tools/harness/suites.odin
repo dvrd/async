@@ -32,16 +32,16 @@ MODULE_OWNERS :: [?]string {
 	"quic/sim",
 	"http",
 	"http/exchange",
+	"http/hpack",
 	"http/v1",
 	"http/v2",
-	"http/v2/hpack",
 	"http/v2/interop",
 	"http/v3",
 	"compress",
 	"compress/incremental",
 	"websocket",
 	"mem/budget",
-	"mem/owned",
+	"owned",
 	"sync/budget",
 }
 
@@ -53,8 +53,8 @@ Layer :: struct {
 LAYERS :: [?]Layer {
 	{"compress/step", 0},
 	{"http", 0},
-	{"http/v2/hpack", 0},
-	{"mem/owned", 0},
+	{"http/hpack", 0},
+	{"owned", 0},
 	{"sync/budget", 0},
 	{"tls/credentials", 0},
 	{"quic/ecn", 0},
@@ -79,9 +79,7 @@ LAYERS :: [?]Layer {
 }
 
 Layer_Exception :: struct {from, to: string}
-LAYER_EXCEPTIONS :: [?]Layer_Exception {
-	{"http/v3", "http/v2/hpack"}, // plan 019
-}
+LAYER_EXCEPTIONS :: [?]Layer_Exception{}
 
 // suite_owners lists every package that owns a suite.
 suite_owners :: proc() -> []string {

@@ -3,9 +3,9 @@ package http2
 import rt "base:runtime"
 import "core:mem"
 import charged "shared:async/mem/budget"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import scopes "shared:async/sync/budget"
-import hpack "hpack"
+import "shared:async/http/hpack"
 import "core:testing"
 
 foundation_owner_id :: proc(a: mem.Allocator) -> u64 {

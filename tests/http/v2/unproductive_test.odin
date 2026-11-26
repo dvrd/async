@@ -2,7 +2,7 @@ package http2
 
 import rt "base:runtime"
 import "core:testing"
-import "shared:async/http/v2/hpack"
+import "shared:async/http/hpack"
 
 // Error code of the last GOAWAY in captured output, or -1.
 @(private = "file")

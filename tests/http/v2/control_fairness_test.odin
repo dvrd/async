@@ -22,9 +22,9 @@ package http2
 //   task test -- --package v2 --internal-only -- -define:ODIN_TEST_NAMES=http2.zz_starve_reset_single_slot
 
 import rt "base:runtime"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 @(private = "file")
 Sv :: struct {

@@ -6,7 +6,7 @@ import "core:fmt"
 import "core:mem"
 import "core:testing"
 import scopes "shared:async/sync/budget"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 // These helpers build literal wire and observe public surfaces. No production
 // frame/HPACK/state codec is used as the expected-result oracle.

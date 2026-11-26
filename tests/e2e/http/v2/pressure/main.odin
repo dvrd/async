@@ -3,10 +3,10 @@ package main
 import rt "base:runtime"
 import "core:fmt"
 import "core:mem"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import scopes "shared:async/sync/budget"
 import h2 "shared:async/http/v2"
-import hpack "shared:async/http/v2/hpack"
+import "shared:async/http/hpack"
 
 Fault :: struct {
 	backing:                   mem.Allocator,

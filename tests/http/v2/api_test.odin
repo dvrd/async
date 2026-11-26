@@ -2,7 +2,7 @@ package http2
 
 import "core:mem"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 // Protocol initial values come from RFC9113 5.2/6.5.2, independently of local
 // finite admission. This gate tests actual pure normalization/validation only.

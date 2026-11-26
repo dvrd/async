@@ -654,7 +654,7 @@ RFC_BLOCK_VECTORS :: [?]Block_Vector {
 hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
-	sha2.update(&hash, transmute([]u8)#load("../../../../tests/e2e/http/v2/hpack/testdata/rfc7541.json"))
+	sha2.update(&hash, transmute([]u8)#load("../../../tests/e2e/http/hpack/testdata/rfc7541.json"))
 	digest: [32]u8
 	sha2.final(&hash, digest[:])
 	expected := [32]u8 {

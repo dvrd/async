@@ -3,7 +3,7 @@ package exchange
 import http "shared:async/http"
 import "core:mem"
 import charged "shared:async/mem/budget"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import scopes "shared:async/sync/budget"
 
 State :: enum {

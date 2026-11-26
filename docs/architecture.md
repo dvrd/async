@@ -6,7 +6,7 @@ Each other directory of Odin source files under `src/` is a capsule. A capsule m
 
 | Layer | Packages |
 | --- | --- |
-| 0 | `compress/step`, `http`, `http/v2/hpack`, `mem/owned`, `sync/budget`, `tls/credentials`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
+| 0 | `compress/step`, `http`, `http/hpack`, `owned`, `sync/budget`, `tls/credentials`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
 | 1 | `compress/brotli`, `connection`, `http/v1`, `mem/budget`, `signal`, `tls/credentials/store`, `websocket` |
 | 2 | `http/exchange`, `http/v2`, `offload`, `tls` |
 | 3 | `quic` |
@@ -18,8 +18,4 @@ Adding a package: give it a layer in `LAYERS` (`tools/harness/suites.odin`) equa
 
 ## Temporary exceptions
 
-| From | To | Removed by |
-| --- | --- | --- |
-| `http/v3` | `http/v2/hpack` | Plan 019 |
-
-HTTP/3 imports a lower layer but reaches inside HTTP/2 for its HPACK package. Plan 019 moves that package to `http/hpack`. When the last import matching an exception disappears, the harness reports the stale entry so it can be deleted.
+There are none. An exception is a `{from, to}` entry in `LAYER_EXCEPTIONS` (`tools/harness/suites.odin`) for an import that breaks the layers until a planned move removes it. When the last import matching an exception disappears, the harness reports the stale entry so it can be deleted.

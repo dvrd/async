@@ -4,7 +4,7 @@ import exchange "shared:async/http/exchange"
 import rt "base:runtime"
 import "core:mem"
 import charged "shared:async/mem/budget"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import scopes "shared:async/sync/budget"
 import "core:testing"
 

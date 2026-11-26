@@ -1,9 +1,9 @@
 package http2
 
 import rt "base:runtime"
-import owned "shared:async/mem/owned"
+import "shared:async/owned"
 import "core:testing"
-import hpack "hpack"
+import "shared:async/http/hpack"
 
 owned_send_fixture :: proc(n: int) -> (owned.Chunk, bool) {
 	chunk, error := owned.allocate(n, rt.heap_allocator())
