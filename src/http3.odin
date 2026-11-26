@@ -309,7 +309,10 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 
 	stop: Deadline
 	if intrinsics.atomic_load_explicit(&l._shutdown, .Acquire) {
-		stop = {at = l._stop_at, epoch = l._stop_epoch}
+		stop = {
+			at    = intrinsics.atomic_load_explicit(&l._stop_at, .Relaxed),
+			epoch = intrinsics.atomic_load_explicit(&l._stop_epoch, .Relaxed),
+		}
 		if !l._draining {
 			l._draining = true
 			http3.listener_drain(&l._live)
