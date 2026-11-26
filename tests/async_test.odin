@@ -6,6 +6,10 @@ import "core:time"
 import rt "runtime"
 import tls_api "tls"
 import credential_store "tls/credentials/store"
+import "budget"
+import offload_api "offload"
+import owned_api "owned"
+import signal_api "signal"
 
 // A name missing from src/async.odin fails to compile here; a name that
 // aliases a different declaration fails the type checks.
@@ -81,4 +85,89 @@ root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
 	_ = tls_api.root_pool_load_file == root_pool_load_file
 	_ = tls_api.root_pool_load_system == root_pool_load_system
 	_ = tls_api.root_pool_destroy == root_pool_destroy
+}
+
+// The budget, owned, signal and offload names alias the capsules'
+// declarations (plan 025's block of src/async.odin).
+@(test)
+root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
+	scope: budget.Scope = Budget_Scope{}
+	testing.expect(t, !budget_managed(scope))
+	limits: budget.Limits = Budget_Limits{}
+	cost: budget.Cost = Budget_Cost{}
+	lease: budget.Lease = Budget_Lease{}
+	snapshot: budget.Snapshot = Budget_Snapshot{}
+	failure: budget.Error = Budget_Error.None
+	binding: budget.Binding = Budget_Binding{}
+	allocation: budget.Allocator_Error = Budget_Allocator_Error{}
+	tree: budget.Scope_Tree = Scope_Tree{}
+	_, _, _, _, _, _, _, _ = limits, cost, lease, snapshot, failure, binding, allocation, tree
+	testing.expect(t, BUDGET_MAX_DEPTH == budget.MAX_DEPTH)
+	_ = budget.close == budget_close
+	_ = budget.cost_of == budget_cost_of
+	_ = budget.covers == budget_covers
+	_ = budget.create_child == budget_create_child
+	_ = budget.create_root == budget_create_root
+	_ = budget.phase_of == budget_phase_of
+	_ = budget.release == budget_release
+	_ = budget.release_scope == budget_release_scope
+	_ = budget.reserve == budget_reserve
+	_ = budget.retain_scope == budget_retain_scope
+	_ = budget.same_root == budget_same_root
+	_ = budget.same_scope == budget_same_scope
+	_ = budget.scope_of == budget_scope_of
+	_ = budget.snapshot == budget_snapshot
+	_ = budget.allocate == budget_allocate
+	_ = budget.allocation_info == budget_allocation_info
+	_ = budget.allocator == budget_allocator
+	_ = budget.allocator_scope == budget_allocator_scope
+	_ = budget.create == budget_binding_create
+	_ = budget.is_managed_allocator == budget_is_managed_allocator
+	_ = budget.binding_release == budget_binding_release
+	_ = budget.retain_allocator == budget_retain_allocator
+	_ = budget.stats == budget_stats
+	_ = budget.allocate_pinned == budget_allocate_pinned
+	_ = budget.pin_allocator == budget_pin_allocator
+	_ = budget.scope_tree_open_connection == scope_tree_open_connection
+	_ = budget.scope_tree_share_connection == scope_tree_share_connection
+	_ = budget.scope_tree_open_operation == scope_tree_open_operation
+	_ = budget.scope_tree_adopt_operation == scope_tree_adopt_operation
+	_ = budget.scope_tree_connection_allocator == scope_tree_connection_allocator
+	_ = budget.scope_tree_close_operation == scope_tree_close_operation
+	_ = budget.scope_tree_close == scope_tree_close
+
+	chunk: owned_api.Chunk = Owned_Chunk{}
+	testing.expect(t, !owned_valid(&chunk))
+	owned_failure: owned_api.Error = Owned_Error{}
+	_ = owned_failure
+	_ = owned_api.allocate == owned_allocate
+	_ = owned_api.copy_bounded == owned_copy_bounded
+	_ = owned_api.destroy == owned_destroy
+	_ = owned_api.move == owned_move
+	_ = owned_api.take_dynamic == owned_take_dynamic
+
+	s: signal_api.Signal = Signal{}
+	testing.expect(t, !signal_wake(s))
+	_ = signal_api.create == signal_create
+	_ = signal_api.detach == signal_detach
+	_ = signal_api.release == signal_release
+	_ = signal_api.retain == signal_retain
+
+	pool: ^offload_api.Pool = (^Offload_Pool)(nil)
+	handle: offload_api.Handle = Offload_Handle{}
+	work: offload_api.Work = Offload_Work{}
+	notice: offload_api.Notification = Offload_Notification{}
+	context_view: offload_api.Work_Context = Offload_Work_Context{}
+	offload_failure: offload_api.Error = Offload_Error.None
+	_, _, _, _, _ = handle, work, notice, context_view, offload_failure
+	testing.expect(t, pool == nil)
+	_ = offload_api.cancel == offload_cancel
+	_ = offload_api.cancelled == offload_cancelled
+	_ = offload_api.init == offload_init
+	_ = offload_api.shutdown == offload_shutdown
+	_ = offload_api.join == offload_join
+	_ = offload_api.destroy == offload_destroy
+	_ = offload_api.poll == offload_poll
+	_ = offload_api.release == offload_release
+	_ = offload_api.submit_scoped == offload_submit_scoped
 }

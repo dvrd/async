@@ -8,6 +8,10 @@ package async
 import rt "runtime"
 import tls_api "tls"
 import credential_store "tls/credentials/store"
+import "budget"
+import offload_api "offload"
+import owned_api "owned"
+import signal_api "signal"
 
 // runtime/reactor.odin
 Direction :: rt.Direction
@@ -218,3 +222,92 @@ root_pool_load_system :: tls_api.root_pool_load_system
 root_pool_destroy :: tls_api.root_pool_destroy
 Credential_Store :: credential_store.Store
 Credential_Error :: credential_store.Error
+
+// ---- Budgets, owned chunks, signals and the offload pool (plan 025) ----
+// The capsules a host otherwise imports as shared:async/budget, owned, signal
+// and offload, prefixed so they cannot collide with the runtime's names. The
+// helpers built on them are in deferred.odin and coding.odin.
+
+// budget/scope.odin
+Budget_Scope :: budget.Scope
+Budget_Error :: budget.Error
+Budget_Lease :: budget.Lease
+Budget_Limits :: budget.Limits
+Budget_Cost :: budget.Cost
+Budget_Snapshot :: budget.Snapshot
+BUDGET_MAX_DEPTH :: budget.MAX_DEPTH
+budget_close :: budget.close
+budget_cost_of :: budget.cost_of
+budget_covers :: budget.covers
+budget_create_child :: budget.create_child
+budget_create_root :: budget.create_root
+budget_phase_of :: budget.phase_of
+budget_release :: budget.release
+budget_release_scope :: budget.release_scope
+budget_reserve :: budget.reserve
+budget_retain_scope :: budget.retain_scope
+budget_same_root :: budget.same_root
+budget_same_scope :: budget.same_scope
+budget_scope_of :: budget.scope_of
+budget_snapshot :: budget.snapshot
+budget_managed :: budget.managed
+
+// budget/allocator.odin
+Budget_Binding :: budget.Binding
+Budget_Allocator_Error :: budget.Allocator_Error
+budget_allocate :: budget.allocate
+budget_allocation_info :: budget.allocation_info
+budget_allocator :: budget.allocator
+budget_allocator_scope :: budget.allocator_scope
+budget_binding_create :: budget.create
+budget_is_managed_allocator :: budget.is_managed_allocator
+budget_binding_release :: budget.binding_release
+budget_retain_allocator :: budget.retain_allocator
+budget_stats :: budget.stats
+budget_allocate_pinned :: budget.allocate_pinned
+budget_pin_allocator :: budget.pin_allocator
+
+// budget/tree.odin
+Scope_Tree :: budget.Scope_Tree
+scope_tree_open_connection :: budget.scope_tree_open_connection
+scope_tree_share_connection :: budget.scope_tree_share_connection
+scope_tree_open_operation :: budget.scope_tree_open_operation
+scope_tree_adopt_operation :: budget.scope_tree_adopt_operation
+scope_tree_connection_allocator :: budget.scope_tree_connection_allocator
+scope_tree_close_operation :: budget.scope_tree_close_operation
+scope_tree_close :: budget.scope_tree_close
+
+// owned/chunk.odin
+Owned_Chunk :: owned_api.Chunk
+Owned_Error :: owned_api.Error
+owned_allocate :: owned_api.allocate
+owned_copy_bounded :: owned_api.copy_bounded
+owned_destroy :: owned_api.destroy
+owned_move :: owned_api.move
+owned_take_dynamic :: owned_api.take_dynamic
+owned_valid :: owned_api.valid
+
+// signal/signal.odin
+Signal :: signal_api.Signal
+signal_create :: signal_api.create
+signal_detach :: signal_api.detach
+signal_release :: signal_api.release
+signal_retain :: signal_api.retain
+signal_wake :: signal_api.wake
+
+// offload/pool.odin
+Offload_Error :: offload_api.Error
+Offload_Handle :: offload_api.Handle
+Offload_Notification :: offload_api.Notification
+Offload_Pool :: offload_api.Pool
+Offload_Work :: offload_api.Work
+Offload_Work_Context :: offload_api.Work_Context
+offload_cancel :: offload_api.cancel
+offload_cancelled :: offload_api.cancelled
+offload_init :: offload_api.init
+offload_shutdown :: offload_api.shutdown
+offload_join :: offload_api.join
+offload_destroy :: offload_api.destroy
+offload_poll :: offload_api.poll
+offload_release :: offload_api.release
+offload_submit_scoped :: offload_api.submit_scoped
