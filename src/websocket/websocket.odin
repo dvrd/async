@@ -459,6 +459,447 @@ Upgrade_Error :: enum {
 	Duplicate_Accept,
 	Unoffered_Subprotocol,
 	Unsupported_Extensions,
+	// Server-side request validation (upgrade_request_validate,
+	// extended_connect_validate).
+	Invalid_Method,
+	Invalid_HTTP_Version,
+	Missing_Host,
+	Duplicate_Host,
+	Missing_Key,
+	Invalid_Key,
+	Duplicate_Key,
+	Missing_Version,
+	Duplicate_Version,
+	// A version other than 13: answered with 426 (upgrade_error_status).
+	Unsupported_Version,
+	Duplicate_Origin,
+	// An extended CONNECT whose :protocol is not "websocket".
+	Invalid_Protocol,
+	// A field an extended CONNECT must not carry: Sec-WebSocket-Key, Upgrade
+	// or Connection (RFC 8441 section 5).
+	Unexpected_Field,
+	Too_Many_Subprotocols,
+}
+
+// The most subprotocols one request may offer (Saba websocket.odin:18).
+MAX_SUBPROTOCOLS :: 32
+
+// A validated upgrade request. Strings borrow the request's headers; offered
+// subprotocols are a prefix of the caller's slice, in the order offered.
+Upgrade_Request :: struct {
+	// The Sec-WebSocket-Key as received, for upgrade_accept_encoded; "" for an
+	// extended CONNECT, which has none.
+	key:          string,
+	origin:       string,
+	has_origin:   bool,
+	subprotocols: []string,
+}
+
+// Validates an HTTP/1.1 upgrade request (RFC 6455 section 4.2.1): GET,
+// HTTP/1.1, exactly one valid Host, Upgrade listing websocket, Connection
+// listing upgrade, exactly one Sec-WebSocket-Key of 16 bytes in strict
+// base64, exactly one Sec-WebSocket-Version (other than 13 is
+// Unsupported_Version, a 426), at most one valid Origin, and every
+// Sec-WebSocket-Protocol field parsed into offered. Extensions are ignored:
+// none is ever accepted. Lifted from Saba's request_fields
+// (websocket/websocket.odin:855-942).
+upgrade_request_validate :: proc(
+	method, version: string,
+	headers: []http.Header,
+	offered: []string,
+) -> (
+	Upgrade_Request,
+	Upgrade_Error,
+) {
+	if method != "GET" {
+		return {}, .Invalid_Method
+	}
+	if version != "HTTP/1.1" {
+		return {}, .Invalid_HTTP_Version
+	}
+	fields: Upgrade_Request_Fields
+	fields.offered = offered
+
+	for header in headers {
+		name, value := header.name, upgrade_trim_ows(header.value)
+		switch {
+		case strings.equal_fold(name, "host"):
+			if fields.host_seen {
+				return {}, .Duplicate_Host
+			}
+			fields.host_seen = true
+			if !upgrade_host_valid(value) {
+				return {}, .Invalid_Host
+			}
+		case strings.equal_fold(name, "upgrade"):
+			found, valid := upgrade_list_contains(value, "websocket", true)
+			if !valid {
+				return {}, .Malformed_Header
+			}
+			fields.upgrade_seen = fields.upgrade_seen || found
+		case strings.equal_fold(name, "connection"):
+			found, valid := upgrade_list_contains(value, "upgrade", false)
+			if !valid {
+				return {}, .Malformed_Header
+			}
+			fields.connection_seen = fields.connection_seen || found
+		case strings.equal_fold(name, "sec-websocket-key"):
+			if fields.key_seen {
+				return {}, .Duplicate_Key
+			}
+			fields.key_seen = true
+			nonce: [16]u8
+			decoded, error := base64.decode_into_buf(nonce[:], value, options = {.Strict})
+			if error != nil || len(decoded) != len(nonce) {
+				return {}, .Invalid_Key
+			}
+			fields.request.key = value
+		case:
+			if error := upgrade_request_common_field(&fields, name, value); error != .None {
+				return {}, error
+			}
+		}
+	}
+
+	switch {
+	case !fields.host_seen:
+		return {}, .Missing_Host
+	case !fields.upgrade_seen:
+		return {}, .Missing_Upgrade
+	case !fields.connection_seen:
+		return {}, .Missing_Connection
+	case !fields.key_seen:
+		return {}, .Missing_Key
+	}
+	if error := upgrade_request_version_check(&fields); error != .None {
+		return {}, error
+	}
+	fields.request.subprotocols = offered[:fields.offered_count]
+
+	return fields.request, .None
+}
+
+// Validates an extended CONNECT that opens a WebSocket over HTTP/2 (RFC 8441
+// sections 4-5) or HTTP/3 (RFC 9220 section 3): CONNECT, :protocol
+// "websocket" (Invalid_Protocol otherwise), a valid :authority, a :path
+// starting with '/', exactly one sec-websocket-version of 13, and none of
+// sec-websocket-key, upgrade or connection (Unexpected_Field). Origin and
+// subprotocols as upgrade_request_validate. Lifted from Saba's
+// extended_connect (websocket/websocket.odin:847-853).
+extended_connect_validate :: proc(
+	method, protocol, authority, path: string,
+	headers: []http.Header,
+	offered: []string,
+) -> (
+	Upgrade_Request,
+	Upgrade_Error,
+) {
+	if method != "CONNECT" {
+		return {}, .Invalid_Method
+	}
+	if !strings.equal_fold(protocol, "websocket") {
+		return {}, .Invalid_Protocol
+	}
+	if authority == "" {
+		return {}, .Missing_Host
+	}
+	if !upgrade_host_valid(authority) {
+		return {}, .Invalid_Host
+	}
+	if path == "" || path[0] != '/' {
+		return {}, .Invalid_Target
+	}
+	fields: Upgrade_Request_Fields
+	fields.offered = offered
+
+	for header in headers {
+		name, value := header.name, upgrade_trim_ows(header.value)
+		switch {
+		case strings.equal_fold(name, "sec-websocket-key"),
+		     strings.equal_fold(name, "upgrade"),
+		     strings.equal_fold(name, "connection"):
+			return {}, .Unexpected_Field
+		case:
+			if error := upgrade_request_common_field(&fields, name, value); error != .None {
+				return {}, error
+			}
+		}
+	}
+	if error := upgrade_request_version_check(&fields); error != .None {
+		return {}, error
+	}
+	fields.request.subprotocols = offered[:fields.offered_count]
+
+	return fields.request, .None
+}
+
+// Parses one Sec-WebSocket-Protocol value, a comma-separated list of tokens
+// with optional whitespace, into out. Empty list members are skipped; a value
+// with no token, a member that is not a token or longer than
+// MAX_SUBPROTOCOL_SIZE is Invalid_Subprotocol, a repeated token
+// Duplicate_Subprotocol, and more tokens than out (or MAX_SUBPROTOCOLS) hold
+// Too_Many_Subprotocols.
+subprotocols_parse :: proc(value: string, out: []string) -> (int, Upgrade_Error) {
+	return subprotocols_parse_into(value, out, 0)
+}
+
+// The status a refused upgrade is answered with: 426 Upgrade Required for an
+// unsupported version (RFC 6455 section 4.4), 400 otherwise.
+upgrade_error_status :: proc(error: Upgrade_Error) -> int {
+	return 426 if error == .Unsupported_Version else 400
+}
+
+// The fields of a refusal: for Unsupported_Version, "Upgrade: websocket" and
+// "Sec-WebSocket-Version: 13" (RFC 6455 section 4.4); none otherwise. Returns
+// how many it wrote into out, at most len(out).
+upgrade_refusal_headers :: proc(error: Upgrade_Error, out: []http.Header) -> int {
+	if error != .Unsupported_Version {
+		return 0
+	}
+	fields := [2]http.Header{{"Upgrade", "websocket"}, {"Sec-WebSocket-Version", "13"}}
+
+	return copy(out, fields[:])
+}
+
+// The fields of an accepting response. With accept (upgrade_accept_encoded of
+// the request's key) it is the HTTP/1.1 101 form: Upgrade and
+// Sec-WebSocket-Accept (the encoder writes Connection). With accept "" it is
+// the extended CONNECT 2xx form, which carries neither. A protocol other than
+// "" adds Sec-WebSocket-Protocol. Returns how many it wrote, at most len(out).
+// The strings borrow accept and protocol.
+upgrade_response_headers :: proc(accept, protocol: string, out: []http.Header) -> int {
+	fields: [3]http.Header
+	count := 0
+	if accept != "" {
+		fields[0], fields[1] = {"Upgrade", "websocket"}, {"Sec-WebSocket-Accept", accept}
+		count = 2
+	}
+	if protocol != "" {
+		fields[count] = {"Sec-WebSocket-Protocol", protocol}
+		count += 1
+	}
+
+	return copy(out, fields[:count])
+}
+
+// The fields of a client's upgrade request. HTTP/1.1 (extended false): Upgrade,
+// Sec-WebSocket-Key (key in base64), Sec-WebSocket-Version; the encoder adds
+// Host and Connection. Extended CONNECT: sec-websocket-version only, in
+// lowercase. Both add Origin when origin is not "" and Sec-WebSocket-Protocol
+// listing subprotocols. The encoded key and the protocol list are written into
+// storage, which the returned fields borrow. Destination_Undersized when out
+// (5 fields at most) or storage is too small.
+upgrade_request_headers :: proc(
+	key: [16]u8,
+	origin: string,
+	subprotocols: []string,
+	extended: bool,
+	storage: []u8,
+	out: []http.Header,
+) -> (
+	count: int,
+	error: Upgrade_Error,
+) {
+	if !upgrade_origin_valid(origin) {
+		return 0, .Invalid_Origin
+	}
+	if len(subprotocols) > MAX_SUBPROTOCOLS {
+		return 0, .Too_Many_Subprotocols
+	}
+	if protocols_error := upgrade_protocols_validate(subprotocols); protocols_error != .None {
+		return 0, protocols_error
+	}
+	needed := 0 if extended else 24
+	for protocol, i in subprotocols {
+		needed += len(protocol) + (2 if i > 0 else 0)
+	}
+	fields := 1 + (0 if extended else 2) + (1 if origin != "" else 0) + (1 if len(subprotocols) > 0 else 0)
+	if len(storage) < needed || len(out) < fields {
+		return 0, .Destination_Undersized
+	}
+	at := 0
+	if extended {
+		out[count] = {"sec-websocket-version", "13"}
+		count += 1
+	} else {
+		key_copy := key
+		encoded, encode_error := base64.encode_into_buf(storage[:24], key_copy[:])
+		assert(encode_error == nil)
+		at = len(encoded)
+		out[0] = {"Upgrade", "websocket"}
+		out[1] = {"Sec-WebSocket-Key", string(encoded)}
+		out[2] = {"Sec-WebSocket-Version", "13"}
+		count = 3
+	}
+	if origin != "" {
+		out[count] = {"origin" if extended else "Origin", origin}
+		count += 1
+	}
+	if len(subprotocols) > 0 {
+		start := at
+		for protocol, i in subprotocols {
+			if i > 0 {
+				at += copy(storage[at:], ", ")
+			}
+			at += copy(storage[at:], protocol)
+		}
+		out[count] = {"sec-websocket-protocol" if extended else "Sec-WebSocket-Protocol", string(storage[start:at])}
+		count += 1
+	}
+
+	return count, .None
+}
+
+// Validates a server's answer to an upgrade request: for HTTP/1.1 a 101 with
+// Upgrade listing websocket, Connection listing upgrade and the
+// Sec-WebSocket-Accept that key expects (upgrade_response_field_validate); for
+// an extended CONNECT (extended true) any 2xx. Either way a selected
+// subprotocol must be one of offered and any Sec-WebSocket-Extensions is
+// Unsupported_Extensions, since none was offered. The response's subprotocol
+// borrows headers.
+upgrade_response_headers_validate :: proc(
+	status: int,
+	headers: []http.Header,
+	key: [16]u8,
+	offered: []string,
+	extended: bool,
+) -> (
+	Upgrade_Response,
+	Upgrade_Error,
+) {
+	if extended {
+		if status < 200 || status > 299 {
+			return {}, .Invalid_Status
+		}
+	} else if status != 101 {
+		return {}, .Invalid_Status
+	}
+	if error := upgrade_protocols_validate(offered); error != .None {
+		return {}, error
+	}
+	fields := Upgrade_Response_Fields {
+		offered_protocols = offered,
+	}
+	if !extended {
+		fields.expected = upgrade_accept(key)
+	}
+
+	for header in headers {
+		name, value := header.name, upgrade_trim_ows(header.value)
+		if extended &&
+		   !strings.equal_fold(name, "sec-websocket-protocol") &&
+		   !strings.equal_fold(name, "sec-websocket-extensions") {
+			continue
+		}
+		if error := upgrade_response_field_validate(&fields, name, value); error != .None {
+			return {}, error
+		}
+	}
+	if !extended {
+		switch {
+		case !fields.upgrade_seen:
+			return {}, .Missing_Upgrade
+		case !fields.connection_seen:
+			return {}, .Missing_Connection
+		case !fields.accept_seen:
+			return {}, .Missing_Accept
+		}
+	}
+
+	return fields.response, .None
+}
+
+// What request validation has seen so far.
+@(private)
+Upgrade_Request_Fields :: struct {
+	request:                                       Upgrade_Request,
+	offered:                                       []string,
+	offered_count:                                 int,
+	host_seen, upgrade_seen, connection_seen:      bool,
+	key_seen, version_seen, version_13:            bool,
+}
+
+// Origin, Sec-WebSocket-Version and Sec-WebSocket-Protocol, which both
+// request forms share. Other fields are ignored.
+@(private)
+upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, value: string) -> Upgrade_Error {
+	switch {
+	case strings.equal_fold(name, "sec-websocket-version"):
+		if fields.version_seen {
+			return .Duplicate_Version
+		}
+		fields.version_seen = true
+		fields.version_13 = value == "13"
+	case strings.equal_fold(name, "origin"):
+		if fields.request.has_origin {
+			return .Duplicate_Origin
+		}
+		if !upgrade_origin_valid(value) {
+			return .Invalid_Origin
+		}
+		fields.request.origin, fields.request.has_origin = value, true
+	case strings.equal_fold(name, "sec-websocket-protocol"):
+		count, error := subprotocols_parse_into(value, fields.offered, fields.offered_count)
+		if error != .None {
+			return error
+		}
+		fields.offered_count = count
+	}
+
+	return .None
+}
+
+@(private)
+upgrade_request_version_check :: proc(fields: ^Upgrade_Request_Fields) -> Upgrade_Error {
+	if !fields.version_seen {
+		return .Missing_Version
+	}
+	if !fields.version_13 {
+		return .Unsupported_Version
+	}
+
+	return .None
+}
+
+// Parses value's tokens into out[count:], checking duplicates against the
+// whole of out[:count] too. Returns the new count.
+@(private)
+subprotocols_parse_into :: proc(value: string, out: []string, count: int) -> (int, Upgrade_Error) {
+	count := count
+	limit := min(len(out), MAX_SUBPROTOCOLS)
+	at := 0
+	tokens := 0
+
+	for at <= len(value) {
+		end := strings.index_byte(value[at:], ',')
+		if end < 0 {
+			end = len(value) - at
+		}
+		token := upgrade_trim_ows(value[at:at + end])
+		at += end + 1
+		if len(token) == 0 {
+			continue
+		}
+		if len(token) > MAX_SUBPROTOCOL_SIZE || !http.header_name_valid(token) {
+			return count, .Invalid_Subprotocol
+		}
+		for previous in out[:count] {
+			if previous == token {
+				return count, .Duplicate_Subprotocol
+			}
+		}
+		if count >= limit {
+			return count, .Too_Many_Subprotocols
+		}
+		out[count] = token
+		count += 1
+		tokens += 1
+	}
+	if tokens == 0 {
+		return count, .Invalid_Subprotocol
+	}
+
+	return count, .None
 }
 
 // RFC 6455 section 4.1. SHA-1 is mandated here as a protocol challenge hash,
