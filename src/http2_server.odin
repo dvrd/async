@@ -598,6 +598,9 @@ h2_tunnel_read :: proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error) {
 	}
 	n := h2_input_read(state.driver, &state.input, buffer)
 	if n > 0 {
+		// Compare later readiness with what the reader left: input that
+		// refills to the same count is a change.
+		state.readiness = h2_tunnel_readiness(state)
 		return n, {}
 	}
 	if state.reset_sent || (state.closed && state.input.count == 0 && !state.input.end) {
@@ -652,6 +655,8 @@ h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 		}
 		return 0, h2_engine_error(sent)
 	}
+	// As after a read: the room this write took coming back is a change.
+	state.readiness = h2_tunnel_readiness(state)
 
 	return amount, {}
 }
@@ -1229,12 +1234,20 @@ h2_driver_event_tunnel :: proc(d: ^H2_Driver, payload: http2.Event_Payload) -> ^
 }
 
 // Flushes queued frames and runs the engine's lifecycle work (Saba
-// h2_pump_engine 686-704).
+// h2_pump_engine 686-704). True only on real progress: frames queued for
+// h2_driver_write, a shutdown phase reached, or streams the work let the
+// driver reap. Both calls count a visit of every open stream as work, even
+// with nothing to send or retire, so their work_used alone would keep a
+// connection with one quiet stream yielding forever. More work left over
+// (.Yield) asks for another resume through d.yield; events the work queued
+// are the next pump's progress.
 @(private)
 h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 	if !d.engine_ready {
 		return false
 	}
+	before, _ := http2.connection_stats(&d.engine)
+	phase_before, _ := http2.connection_shutdown_status(&d.engine)
 	work := u32(d.limits.work_per_feed)
 	flushed := http2.connection_flush(&d.engine, work)
 	life := http2.connection_lifecycle(&d.engine, H2_LIFECYCLE_WORK)
@@ -1244,8 +1257,18 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 	if flushed.status == .Yield || life.status == .Yield {
 		d.yield = true
 	}
+	after, _ := http2.connection_stats(&d.engine)
+	phase_after, _ := http2.connection_shutdown_status(&d.engine)
+	progress :=
+		after.output_count != before.output_count ||
+		after.output_bytes != before.output_bytes ||
+		after.local_settings_pending != before.local_settings_pending ||
+		phase_after.phase != phase_before.phase
+	if (flushed.work_used > 0 || life.work_used > 0) && h2_driver_reap(d) {
+		progress = true
+	}
 
-	return flushed.work_used > 0 || life.work_used > 0
+	return progress
 }
 
 // Writes the engine's output until the Stream takes no more (Saba h2_write

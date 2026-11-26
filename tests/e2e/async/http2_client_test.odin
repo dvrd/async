@@ -939,6 +939,58 @@ h2_client_talks_to_the_server_facade :: proc(t: ^testing.T) {
 	free(client, runtime.heap_allocator())
 }
 
+// --- waits that must not spin ---
+
+H2C_Slow :: struct {
+	fetch:     H2C_Fetch,
+	// The client's resumes when the request went out and when its head came.
+	begun_at:  int,
+	headed_at: int,
+}
+
+h2c_slow_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Slow)h.user
+	done := h2c_fetch_step(h, &s.fetch)
+	if s.fetch.begun && s.begun_at == 0 {
+		s.begun_at = h.resumes
+	}
+	if s.fetch.headed && s.headed_at == 0 {
+		s.headed_at = h.resumes
+	}
+
+	return done
+}
+
+// One open stream whose answer takes 200 ms (the server's handler waits on a
+// Deferred): neither the server's connection nor the client's yields its way
+// through the wait. Before the driver counted only real progress, both
+// resumed thousands of times.
+@(test)
+h2_facades_sleep_while_a_stream_waits :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	s: H2C_Slow
+	h2c_fetch_init(&s.fetch, .GET, fmt.tprintf("http://127.0.0.1:%d/slow", app.port))
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, app.port, {}, h2c_slow_step, &s)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	f := &s.fetch
+	testing.expectf(t, f.done && f.error.kind == .None && f.status == 200, "fetch: %d %v %v", f.status, f.error, f.failure)
+	testing.expect_value(t, string(f.body[:]), "slow\n")
+	waited := s.headed_at - s.begun_at
+	log.infof("one HTTP/2 stream waiting 200 ms: %d server resumes, %d client resumes", app.slow_resumes, waited)
+	testing.expectf(t, app.slow_resumes >= 0 && app.slow_resumes < 20, "%d server resumes while the handler waited", app.slow_resumes)
+	testing.expectf(t, s.headed_at > 0 && waited < 20, "%d client resumes while the stream waited", waited)
+	h2c_fetch_free(f)
+	free(client, runtime.heap_allocator())
+}
+
 // --- a gzip response, decoded ---
 
 H2C_GZIP_BYTES :: 100000

@@ -41,6 +41,7 @@ H2E_Route :: enum {
 	Step,
 	Defer,
 	Hold,
+	Slow,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -81,6 +82,9 @@ H2E_App :: struct {
 	drain_open: bool,
 	direct:     H2E_Tunnel_Seen,
 	step:       H2E_Tunnel_Seen,
+	// /slow: server resumes while its handler waited on the Deferred; -1
+	// until it answered.
+	slow_resumes: int,
 }
 
 H2E_Conn :: struct {
@@ -112,6 +116,8 @@ H2E_Req :: struct {
 	worked:    bool,
 	deferring: bool,
 	finished:  bool,
+	// /slow: the server's resumes when the handler began waiting.
+	resumes_at: u64,
 	out:       [128]u8,
 	out_at:    int,
 	out_len:   int,
@@ -137,6 +143,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Defer
 	case "/hold":
 		return .Hold
+	case "/slow":
+		return .Slow
 	}
 
 	return .Unknown
@@ -152,6 +160,7 @@ h2e_app_start :: proc(app: ^H2E_App, r: ^async.Runtime, config: async.H2_Server_
 	app.config = config
 	app.direct = {readable_first = -1, writable_first = -1, writable_after_write = -1}
 	app.step = {readable_first = -1, writable_first = -1, writable_after_write = -1}
+	app.slow_resumes = -1
 	app.listener, app.port = loopback_listener()
 	assert(net.set_blocking(app.listener, false) == .None)
 	app.acceptor = thread.create_and_start_with_poly_data(app, h2e_accept_loop)
@@ -479,6 +488,29 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			intrinsics.atomic_add(&app.deferred, 1)
 		}
 		_ = h2e_submit(q, 9, transmute([]u8)string("deferred\n"))
+	case .Slow:
+		if !q.deferring {
+			producer, error := async.h2_request_defer(server, request.id)
+			if error.kind != .None {
+				return .Done
+			}
+			q.deferring = true
+			q.resumes_at = async.h2_server_stats(server).resumes
+			job := new(H2E_Job, runtime.heap_allocator())
+			job^ = {producer = producer, worked = &q.worked, pause = 200 * time.Millisecond}
+			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
+			return .Waiting
+		}
+		if !intrinsics.atomic_load(&q.worked) {
+			return .Waiting
+		}
+		if !q.responded {
+			app.slow_resumes = int(async.h2_server_stats(server).resumes - q.resumes_at)
+			if !h2e_respond(server, request, q, 200, 5) {
+				return .Done
+			}
+		}
+		_ = h2e_submit(q, 5, transmute([]u8)string("slow\n"))
 	case .Hold:
 		intrinsics.atomic_store(&app.hold_open, true)
 	case .Direct:
@@ -514,12 +546,14 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 H2E_Job :: struct {
 	producer: async.Deferred_Producer,
 	worked:   ^bool,
+	// How long the work takes; zero: 50 ms.
+	pause:    time.Duration,
 }
 
 // Runs off the connection task: sleeps, marks the work done and completes the
 // Deferred, which wakes the connection.
 h2e_worker :: proc(job: ^H2E_Job) {
-	time.sleep(50 * time.Millisecond)
+	time.sleep(job.pause if job.pause > 0 else 50 * time.Millisecond)
 	intrinsics.atomic_store(job.worked, true)
 	_ = async.deferred_complete(&job.producer)
 	async.deferred_producer_release(&job.producer)
