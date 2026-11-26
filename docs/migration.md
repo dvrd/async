@@ -80,6 +80,37 @@ Behaviour to check before switching:
 - `stream_wait` drives the bridge again when TLS work is pending; call `stream_drive` once at the start of each resume and `stream_wait` once before returning.
 - The task given to a TLS begin call needs `on_cancel`; it must abort, drive and return `.Done` only once `stream_quiescent` is true.
 
+## HTTP/1.1 (plan 026)
+
+`shared:async` now serves and sends HTTP/1.1 over a `Stream`: `H1_Server_Connection` for one server connection (`src/http1_server.odin`) and `H1_Exchange` for one client exchange (`src/http1_client.odin`). The `http/v1` codec stays as it was and gains `Request_Profile.Upgrade` and `request_encode_profile`, which takes the advertised codings as a set; `request_encode_content` writes the same bytes as before.
+
+| Today | Facade |
+| --- | --- |
+| Saba `core/server.odin` `handle_http` (126-530): the Idle, Headers, Body, Chunked_Body and Write phases, pipelined bytes carried to the next head | `h1_server_begin`, then `h1_server_resume` from every resume of the connection task (it drives the Stream) |
+| Saba `prepare_request` (560-650), `request.odin` `parse_request` (23-28, `request_head_length`, `request_head_decode_framed`) | the decoded `H1_Request{method, path, authority, scheme, version, headers, content_length, expects_continue, upgrade, allocator}` handed to the `H1_Handler` |
+| Saba `task_read` (652-679), the chunk feed (~377) and `continue_write` (534-558) | `h1_request_read` (buffered bytes first, de-chunked; 100 Continue at the first read; `.Peer_Closed` at the end of the body) |
+| Saba `REQUEST_HEADER_LIMIT`, `REQUEST_BODY_LIMIT`, `Keep_Alive_Config`, `Timeout_Config`, `MIN_TRANSFER_RATE` (`connection.odin:1270-1350`, `server.odin:683-786`) | `H1_Server_Config{max_head_bytes, max_headers, max_body_bytes, max_requests, idle_timeout, head_timeout, body_timeout, write_timeout, min_transfer_rate, no_continue}` |
+| Saba `request_wants_close`, `response_can_reuse` (`connection.odin:1375-1417`) | internal: HTTP/1.0, Connection tokens, `max_requests` and `h1_server_shutdown` end keep-alive |
+| Saba `queue_response` (844-962), `response.odin` `queue_stream_response` (341-506), `produce_stream` (570-659), `stream_write_complete` (660-711) | `h1_respond(c, ^exchange.Exchange)`: Content-Length, chunked, or close-delimited for HTTP/1.0; HEAD, 204 and 304 without a body; the connection drains and completes the exchange |
+| Saba error answers (400, 408, 413, 417, 431, 501, 505, 500, 503) | written by the connection with `Connection: close`; `h1_server_failure` names the cause |
+| Saba `Upgrade`/`Upgrade_IO` and `release_upgrade_request` (`response.odin` ~693-768, `server.odin` 805-842) | `h1_respond_upgrade`, then `h1_server_take_upgrade` returns `H1_Upgrade{stream, prefetched}` after `.Done` |
+| surf `src/async/exchange/exchange.odin` `exchange_begin` (110-192), `stream_exchange_begin` (943-990): a scratch encode to validate, then the head write | `h1_request_check` (no buffer), `h1_exchange_begin` (encodes into the write buffer) |
+| surf `stream_write_step` (1548-1638), `stream_stop_upload` (1519-1546) | `h1_request_write` (`.Closed` after an early final response), `h1_request_finish` |
+| surf `exchange_head_step` (762-840): head parse, `MAX_INFORMATIONAL_RESPONSES`, reuse | `h1_response_head` returning `H1_Response{status, version, headers, content_length, coding}` |
+| surf `exchange_body_step`, `exchange_body_finished` (841-942) | `h1_response_read` (de-chunked; `.Peer_Closed` at the end), `h1_exchange_reusable` |
+| surf request validation by scratch encode (`src/http.odin:231`, `src/http2.odin:228`, `src/async/coordinator.odin:578, 2208`, `src/async/redirect.odin:978`, `src/async/session.odin:1507`) | `h1_request_check` |
+| surf retry classification inputs | `h1_exchange_sent` (request bytes, response started) and `h1_exchange_failure` |
+
+Behaviour to check before switching:
+
+- Handlers return `Resume_Result` and are called again on every resume until `.Done`; one that finishes without responding gets a 500 (or the 400, 408 or 413 its body read failed with) and the connection closes.
+- A request body the handler did not read to its end closes the connection after the response; Saba read every body before dispatch.
+- HTTP/1.0 always closes; a 1.0 response of unknown length is close-delimited. The caller closes the Stream after `h1_server_resume` returns `.Done`; the facade never does.
+- The server answers 100 Continue at the first `h1_request_read`, not before dispatch, and only when no body bytes arrived with the head; `no_continue` turns it off.
+- The client refuses a chunked upload (`content_length = -1`) and request trailers with `.Unsupported`, and a `request.body` or `request.trailers` given in the request with `.Invalid_Config`: push the body with `h1_request_write`.
+- A response whose Content-Encoding is outside `H1_Client_Config.decode` fails at the head with `Unsupported_Content_Encoding`. Decoding a coding in `decode` arrives with the root's `Body_Decoder` (plan 025); until then `h1_response_read` refuses such a body.
+- Protocol failures on either side are `Error{kind = .Network_Error, network_cause = Protocol_Failed}`; the accessors give the `http.Error`.
+
 ## HTTP/2 server (plan 021)
 
 `shared:async` now serves HTTP/2 on a `Stream` (`src/http2_server.odin`). It replaces the connection driver in Saba's `src/core/http2.odin`; what stays in Saba is policy: dispatch, the 503 under resource pressure, content coding, observation, the 413 body limit, `Host` from `:authority`, the query split and the request arenas. The connection task calls `h2_server_begin` once the Stream is open (ALPN `h2`, or cleartext with prior knowledge), returns `h2_server_resume` from every resume, `h2_server_cancel` from `on_cancel`, and calls `h2_server_destroy` then `stream_destroy` from `on_done`.

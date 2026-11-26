@@ -11,8 +11,8 @@ package async
 // Lifted from Saba's HTTP/1 connection (core/server.odin handle_http 126-530,
 // continue_write 534-558, prepare_request 560-650, task_read 652-679,
 // transfer_budget/transfer_window 735-786, queue_response 844-962;
-// core/connection.odin request_wants_close 1365-1392, response_can_reuse
-// 1394-1409; core/response.odin produce_stream 570-659). Routing, request
+// core/connection.odin request_wants_close 1375-1400, response_can_reuse
+// 1402-1417; core/response.odin produce_stream 570-659). Routing, request
 // contexts, response content coding, observability and admission stay Saba's.
 //
 // Lifetime: begin the Stream (accept_tcp, accept_tls_begin/finish), then
@@ -1179,7 +1179,7 @@ h1_request_upgrade :: proc(headers: []http.Header) -> string {
 
 // HTTP/1.0 closes after each exchange (its keep-alive extension is not
 // offered); so does a Connection field naming close, or one that is not a
-// clean token list (Saba request_wants_close, core/connection.odin:1365).
+// clean token list (Saba request_wants_close, core/connection.odin:1375).
 @(private)
 h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 	if request.version == v1.HTTP_VERSION_1_0 {
