@@ -59,6 +59,10 @@ H2E_Tunnel_Seen :: struct {
 	off_task:             int,
 	echoed:               int,
 	finished:             bool,
+	// The first read error other than .Pending and .Peer_Closed, and
+	// h2_tunnel_failure when it came.
+	read_error:           async.Error,
+	failure:              async.H2_Failure,
 }
 
 H2E_App :: struct {
@@ -449,6 +453,15 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			_, app.reset_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_add(&app.resets, 1)
 		}
+		if q.route == .Direct && q.accepted && app.direct.read_error.kind == .None {
+			// The tunnel's last word: what a read says once the stream closed.
+			buffer: [16]u8
+			_, error := async.h2_tunnel_read(&q.tunnel, buffer[:])
+			if error.kind != .None && error.kind != .Pending && error.kind != .Peer_Closed {
+				app.direct.read_error = error
+				app.direct.failure = async.h2_tunnel_failure(&q.tunnel)
+			}
+		}
 		if q.route == .Hold {
 			_, app.hold_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_store(&app.hold_reset, request.reset)
@@ -652,6 +665,10 @@ h2e_tunnel_echo :: proc(q: ^H2E_Req, seen: ^H2E_Tunnel_Seen) {
 			copy(q.out[:], "echo:")
 			q.out_len = 5 + copy(q.out[5:], buffer[:n])
 			continue
+		}
+		if error.kind != .None && error.kind != .Pending && error.kind != .Peer_Closed && seen.read_error.kind == .None {
+			seen.read_error = error
+			seen.failure = async.h2_tunnel_failure(&q.tunnel)
 		}
 		if error.kind == .Peer_Closed && !q.finished {
 			if async.h2_tunnel_finish(&q.tunnel).kind == .None {
@@ -1178,6 +1195,63 @@ h2_server_tunnels_both_ways :: proc(t: ^testing.T) {
 		testing.expectf(t, seen.writable_after_write == 0, "%s: writable after a write %d", name, seen.writable_after_write)
 		testing.expectf(t, seen.echoed == 5, "%s: echoed %d bytes", name, seen.echoed)
 		testing.expectf(t, seen.finished, "%s: finished", name)
+	}
+}
+
+// The client resets a live tunnel's stream (RST_STREAM CANCEL) after the
+// echo, on the handler-driven tunnel and on the attached step: the tunnel's
+// read says .Peer_Reset, not .Cancelled or .Closed, and h2_tunnel_failure
+// keeps it with the peer's code (docs/errors.md row 11). The connection goes
+// on: a later request is answered.
+@(test)
+h2_server_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {enable_connect_protocol = true})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		send, _, _ := http2.connection_connect_protocol(&cl.c)
+		if send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	for path in ([]string{"/direct", "/step"}) {
+		st := h2e_client_open(&cl, "CONNECT", path, false, "websocket")
+		if !testing.expectf(t, st != nil, "%s opened", path) {
+			continue
+		}
+		testing.expectf(t, h2e_client_until(&cl, st, h2e_headed), "%s answered", path)
+		testing.expect(t, h2e_client_send(&cl, st, "hello", false), "sent hello")
+		echoed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return len(st.data) >= len("echo:hello") || h2e_ended(cl, st)
+		}
+		testing.expectf(t, h2e_client_until(&cl, st, echoed), "%s echoed", path)
+		testing.expect_value(t, http2.connection_reset(&cl.c, st.handle, .Cancel).kind, http2.Error_Kind.None)
+		for _ in 0 ..< 20 {
+			h2e_client_pump(&cl)
+			time.sleep(5 * time.Millisecond)
+		}
+	}
+	hello := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
+	if hello != nil {
+		testing.expect_value(t, hello.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	for seen, i in ([]H2E_Tunnel_Seen{app.direct, app.step}) {
+		name := "direct" if i == 0 else "step"
+		testing.expectf(t, seen.read_error.kind == .Peer_Reset, "%s: the tunnel's read after the reset: %v", name, seen.read_error)
+		testing.expectf(t, seen.failure.error.kind == .Peer_Reset, "%s: h2_tunnel_failure(...).error: %v", name, seen.failure)
+		testing.expectf(t, seen.failure.peer_code == u32(http2.Error_Code.Cancel), "%s: the peer's code: %v", name, seen.failure.peer_code)
 	}
 }
 
