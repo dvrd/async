@@ -696,6 +696,12 @@ h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 			return
 		}
 		d := &c._driver
+		if state := x._tunnel; !x._closed && state != nil && state.fin_sent && state.input.end && !state.remote_reset && !state.reset_sent {
+			// A tunnel that ended both ways: the END_STREAM it queued still
+			// goes out and closes the stream. A reset now would cancel a
+			// stream the server saw end cleanly.
+			h2_exchange_close(x)
+		}
 		if !x._closed {
 			h2_exchange_fail(x, {kind = .Cancelled}, {}, true)
 		}

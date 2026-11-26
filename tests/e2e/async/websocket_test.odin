@@ -16,6 +16,7 @@ package async_e2e
 import "base:runtime"
 import "core:bytes"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -791,6 +792,8 @@ WSE_H2_Server :: struct {
 	serving: bool,
 	seen:    WSE_Seen,
 	accepts: int,
+	// Requests that closed with a reset.
+	resets:  int,
 	done:    sync.Sema,
 }
 
@@ -830,6 +833,9 @@ wse_h2_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, use
 		request.user = q
 	}
 	if request.closed {
+		if request.reset {
+			s.resets += 1
+		}
 		async.ws_session_destroy(&q.session)
 		exchange.destroy(&q.x)
 		free(q, runtime.heap_allocator())
@@ -1047,6 +1053,40 @@ ws_h2_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	wse_expect_script(t, "HTTP/2", &client.seen, &server.seen)
 	wse_seen_free(&client.seen)
 	wse_seen_free(&server.seen)
+}
+
+// A websocket session over HTTP/2 that closes cleanly on both sides (Close
+// frames exchanged) ends its stream with END_STREAM both ways: the client's
+// h2_exchange_destroy right after the session ended never resets it, and the
+// server's request never shows a reset. Twenty runs, since it is a race.
+@(test)
+ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	resets := 0
+	for run in 0 ..< 20 {
+		r := wse_runtime()
+		server := new(WSE_H2_Server, allocator)
+		server.config = {max_frame_bytes = WSE_FRAME}
+		client := new(WSE_H2_Client, allocator)
+		client.config = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&client.seen)}
+		client.seen.close_after = 3
+		client.script = true
+		wse_h2_run(t, r, server, client)
+		wse_end_runtime(t, r)
+
+		testing.expectf(t, client.error.kind == .None, "run %d: the client ran: %v", run, client.error)
+		testing.expectf(t, client.seen.closed && client.seen.close.clean, "run %d: the client closed cleanly: %v", run, client.seen.close)
+		testing.expectf(t, server.seen.closed && server.seen.close.clean, "run %d: the server closed cleanly: %v", run, server.seen.close)
+		testing.expectf(t, server.resets == 0, "run %d: the server's request was reset", run)
+		resets += server.resets
+		wse_seen_free(&client.seen)
+		wse_seen_free(&server.seen)
+		free(server, allocator)
+		free(client, allocator)
+	}
+	log.infof("clean websocket closes over HTTP/2: %d of 20 requests reset", resets)
 }
 
 // An HTTP/2 server session with nothing to read times out by itself: the
