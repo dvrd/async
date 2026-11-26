@@ -722,11 +722,7 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 			}
 			conn.deferred_begun = true
 		}
-		producer, ok := deferred_producer(&conn.deferred)
-		if !ok {
-			return {}, {kind = .Allocation_Failed}
-		}
-		return producer, {}
+		return deferred_producer(&conn.deferred)
 	case Server_H2:
 		return h2_request_defer(via.server, via.request.id)
 	case Server_H3:

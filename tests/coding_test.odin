@@ -56,13 +56,13 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, max_output = -1}).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, gzip_level = 11}).kind, Error_Kind.Invalid_Config)
 	testing.expect(t, e == {})
-	testing.expect(t, body_encoder_failed(&e))
+	testing.expect_value(t, body_encoder_failure(&e).kind, Error_Kind.Not_Initialized)
 	testing.expect_value(t, body_encoder_write(&e, {1, 2, 3}), 0)
-	testing.expect(t, !body_encoder_finish(&e))
+	testing.expect_value(t, body_encoder_finish(&e).kind, Error_Kind.Not_Initialized)
 
 	for coding in ([]Coding{.Gzip, .Brotli}) {
 		testing.expect(t, body_encoder_init(&e, {coding = coding, gzip_level = 1}).kind == .None)
-		testing.expect(t, !body_encoder_failed(&e))
+		testing.expect_value(t, body_encoder_failure(&e).kind, Error_Kind.None)
 		testing.expect(t, !body_encoder_finished(&e))
 		testing.expect_value(t, body_encoder_pending(&e), 0)
 		body_encoder_destroy(&e)
@@ -116,18 +116,19 @@ body_encoder_fails_past_max_output :: proc(t: ^testing.T) {
 		testing.expect(t, body_encoder_init(&e, {coding = coding, max_output = 1024}).kind == .None)
 		offset := 0
 		for _ in 0 ..< 10_000 {
-			if body_encoder_failed(&e) do break
+			if body_encoder_failure(&e).kind != .None do break
 			if offset < len(noise) {
 				offset += body_encoder_write(&e, noise[offset:])
-			} else if body_encoder_finish(&e) && body_encoder_pending(&e) == 0 {
+			} else if body_encoder_finish(&e).kind == .None && body_encoder_pending(&e) == 0 {
 				break
 			}
 			_ = body_encoder_pull(&e, sink[:])
 		}
-		testing.expectf(t, body_encoder_failed(&e), "%v did not fail", coding)
+		// Passing max_output is a bound reached (docs/errors.md, row 7).
+		testing.expectf(t, body_encoder_failure(&e).kind == .Capacity, "%v: %v", coding, body_encoder_failure(&e))
 		testing.expect(t, !body_encoder_finished(&e))
 		testing.expect_value(t, body_encoder_write(&e, noise[:16]), 0)
-		testing.expect(t, !body_encoder_finish(&e))
+		testing.expect_value(t, body_encoder_finish(&e).kind, Error_Kind.Capacity)
 		body_encoder_destroy(&e)
 	}
 }

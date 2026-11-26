@@ -471,12 +471,7 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 		}
 		st.deferred_begun = true
 	}
-	producer, ok := deferred_producer(&st.deferred)
-	if !ok {
-		return {}, {kind = .Allocation_Failed}
-	}
-
-	return producer, {}
+	return deferred_producer(&st.deferred)
 }
 
 // Answers the request with x, whose head is committed (exchange.respond) and

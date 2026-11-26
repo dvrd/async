@@ -589,12 +589,7 @@ h1_request_defer :: proc(c: ^H1_Server_Connection) -> (Deferred_Producer, Error)
 		}
 		c._deferred_on = true
 	}
-	producer, ok := deferred_producer(&c._deferred)
-	if !ok {
-		return {}, {kind = .Allocation_Failed}
-	}
-
-	return producer, {}
+	return deferred_producer(&c._deferred)
 }
 
 // The connection's task, for a Deferred or anything else that wakes it.

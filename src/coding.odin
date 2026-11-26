@@ -80,7 +80,7 @@ Body_Encoder_Config :: struct {
 	// level and ignores it.
 	gzip_level: int,
 	// Above zero, a ceiling on the whole encoded body: passing it fails the
-	// encoder (body_encoder_failed). Zero is unlimited.
+	// encoder with .Capacity (body_encoder_failure). Zero is unlimited.
 	max_output: int,
 	// Holds the encoder's state, which stays allocated until
 	// body_encoder_destroy. Zero selects the process heap.
@@ -92,9 +92,9 @@ Body_Encoder_Config :: struct {
 //     for consumed < len(input) {
 //         consumed += body_encoder_write(&e, input[consumed:])
 //         n := body_encoder_pull(&e, buffer[:]) // send buffer[:n]
-//         if body_encoder_failed(&e) do break
+//         if body_encoder_failure(&e).kind != .None do break
 //     }
-//     for !body_encoder_finish(&e) { pull; stop if failed }
+//     for body_encoder_finish(&e).kind == .Pending { pull }
 //     for body_encoder_pending(&e) > 0 { pull }
 //
 // A write takes nothing while output waits to be pulled. Not thread-safe; one
@@ -140,7 +140,7 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 		if failure := step.deflate_encoder_init(encoder, .Gzip, level, config.max_output, allocator); failure != nil {
 			step.deflate_encoder_destroy(encoder)
 			free(encoder, allocator)
-			return {kind = .Allocation_Failed}
+			return coding_deflate_error(failure)
 		}
 		e._gzip = encoder
 	case .Brotli:
@@ -200,20 +200,29 @@ body_encoder_pending :: proc(e: ^Body_Encoder) -> int {
 	return 0
 }
 
-// Ends the body. False while output must be pulled first (pull and call
-// again) and once the encoder has failed. Output can still be pending when it
-// returns true.
-body_encoder_finish :: proc(e: ^Body_Encoder) -> bool {
-	if e == nil {
-		return false
+// Ends the body: .None once ended (output can still be pending), .Pending
+// while output must be pulled first (pull and call again), the encoder's
+// failure once it failed (body_encoder_failure), .Not_Initialized for an
+// encoder that was never initialized.
+body_encoder_finish :: proc(e: ^Body_Encoder) -> Error {
+	if e == nil || (e._gzip == nil && e._brotli == nil) {
+		return {kind = .Not_Initialized}
 	}
+	finished := false
 	switch {
 	case e._gzip != nil:
-		return step.deflate_encoder_finish(e._gzip)
+		finished = step.deflate_encoder_finish(e._gzip)
 	case e._brotli != nil:
-		return brotli.stream_finish(e._brotli)
+		finished = brotli.stream_finish(e._brotli)
 	}
-	return false
+	if finished {
+		return {}
+	}
+	if failure := body_encoder_failure(e); failure.kind != .None {
+		return failure
+	}
+
+	return {kind = .Pending}
 }
 
 // body_encoder_finish has succeeded; output may still be pending.
@@ -230,19 +239,41 @@ body_encoder_finished :: proc(e: ^Body_Encoder) -> bool {
 	return false
 }
 
-// The encoder can make no more progress: the body passed max_output, or the
-// codec failed. Also true for an encoder that was never initialized.
-body_encoder_failed :: proc(e: ^Body_Encoder) -> bool {
-	if e == nil {
-		return true
+// Why the encoder can make no more progress, zero while it can: .Capacity
+// once the body passed max_output, .Allocation_Failed with its cause when the
+// codec could not allocate, .Not_Initialized for an encoder that was never
+// initialized.
+body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
+	if e == nil || (e._gzip == nil && e._brotli == nil) {
+		return {kind = .Not_Initialized}
 	}
 	switch {
 	case e._gzip != nil:
-		return step.deflate_encoder_overflow(e._gzip) || step.deflate_encoder_error(e._gzip) != nil
+		if step.deflate_encoder_overflow(e._gzip) {
+			return {kind = .Capacity}
+		}
+		if failure := step.deflate_encoder_error(e._gzip); failure != nil {
+			return coding_deflate_error(failure)
+		}
 	case e._brotli != nil:
-		return brotli.stream_overflow(e._brotli)
+		// The stream encoder's only failure is its max_output.
+		if brotli.stream_overflow(e._brotli) {
+			return {kind = .Capacity}
+		}
 	}
-	return true
+
+	return {}
+}
+
+// A deflate failure as the runtime's Error: an allocation's cause, or a fault
+// in how the encoder was set up (docs/errors.md, row 21).
+@(private)
+coding_deflate_error :: proc(failure: deflate.Error) -> Error {
+	if allocation, ok := failure.(runtime.Allocator_Error); ok {
+		return {kind = .Allocation_Failed, allocation_cause = allocation}
+	}
+
+	return internal_fault()
 }
 
 // Frees the encoder's state and leaves e zero. Idempotent.

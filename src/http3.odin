@@ -537,12 +537,7 @@ h3_request_defer :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Produce
 		}
 		rec.deferred_begun = true
 	}
-	producer, ok := deferred_producer(&rec.deferred)
-	if !ok {
-		return {}, {kind = .Allocation_Failed}
-	}
-
-	return producer, {}
+	return deferred_producer(&rec.deferred)
 }
 
 // Answers the request with x, whose head is committed (exchange.respond) and

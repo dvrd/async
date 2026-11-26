@@ -386,8 +386,8 @@ h1_site_deferred :: proc(
 		c.answer_n = 0
 		c.resumes_at = c.resumes
 		assert(async.deferred_begin(&c.deferred, c.site.r, async.h1_server_task(conn)).kind == .None)
-		producer, ok := async.deferred_producer(&c.deferred)
-		assert(ok)
+		producer, produced := async.deferred_producer(&c.deferred)
+		assert(produced.kind == .None)
 		job := new(H1_Deferred_Job, runtime.heap_allocator())
 		job^ = {producer, c, async.h1_server_task(conn), pause}
 		thread.run_with_poly_data(job, proc(job: ^H1_Deferred_Job) {

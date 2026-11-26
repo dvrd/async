@@ -61,8 +61,9 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	}
 	s, created := signal_api.create(r, task)
 	if !created {
+		// Its arguments were checked above: what is left is its allocation.
 		free(state, runtime.heap_allocator())
-		return {kind = .Allocation_Failed}
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
 	}
 	state.references = 1
 	d^ = {
@@ -73,17 +74,18 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	return {}
 }
 
-// A new producer for d, to hand to another thread. False if d has not begun.
-deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, bool) {
+// A new producer for d, to hand to another thread. .Not_Initialized if d has
+// not begun or has ended.
+deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 	if d == nil || d._state == nil {
-		return {}, false
+		return {}, {kind = .Not_Initialized}
 	}
 	retained, ok := signal_api.retain(d._signal)
 	if !ok {
-		return {}, false
+		return {}, {kind = .Not_Initialized}
 	}
 	intrinsics.atomic_add(&d._state.references, 1)
-	return {_signal = retained, _state = d._state}, true
+	return {_signal = retained, _state = d._state}, {}
 }
 
 // Marks the work complete and wakes the task. Any thread. True only for the
@@ -160,8 +162,8 @@ offload_submit_deferred :: proc(
 	if d == nil || d._state == nil {
 		return {}, .Invalid_Config
 	}
-	producer, ok := deferred_producer(d)
-	if !ok {
+	producer, produced := deferred_producer(d)
+	if produced.kind != .None {
 		return {}, .Invalid_Config
 	}
 	box, allocation := new(Deferred_Producer, runtime.heap_allocator())

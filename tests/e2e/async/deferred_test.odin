@@ -46,8 +46,8 @@ deferred_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if async.deferred_begin(&o.deferred, o.task.runtime, &o.task).kind != .None {
 			return .Done
 		}
-		spare, ok := async.deferred_producer(&o.deferred)
-		assert(ok)
+		spare, produced := async.deferred_producer(&o.deferred)
+		assert(produced.kind == .None)
 		o.spare = spare
 		job := new(Deferred_Job, runtime.heap_allocator())
 		work := async.Offload_Work{job, deferred_job_run, deferred_job_drop}
@@ -179,8 +179,8 @@ deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 		producers: [PRODUCERS]Racing_Producer
 		threads: [PRODUCERS]^thread.Thread
 		for &p, i in producers {
-			producer, ok := async.deferred_producer(&owner.deferred)
-			assert(ok)
+			producer, produced := async.deferred_producer(&owner.deferred)
+			assert(produced.kind == .None)
 			p = {producer, &start, &wins}
 			threads[i] = thread.create_and_start_with_poly_data(&p, racing_produce)
 		}
@@ -231,8 +231,8 @@ deferred_end_before_on_done_detaches_the_task :: proc(t: ^testing.T) {
 			on_done = abandoning_done,
 		}
 		assert(async.deferred_begin(&owner.deferred, r, &owner.task).kind == .None)
-		producer, ok := async.deferred_producer(&owner.deferred)
-		assert(ok)
+		producer, produced := async.deferred_producer(&owner.deferred)
+		assert(produced.kind == .None)
 		assert(async.spawn(r, &owner.task).kind == .None)
 		assert(async.start(r).kind == .None)
 		testing.expect(t, sync.sema_wait_with_timeout(&finished, 5 * time.Second))

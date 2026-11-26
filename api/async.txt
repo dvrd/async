@@ -206,8 +206,8 @@ body_decoder_destroy	proc	proc(d: ^Body_Decoder)
 body_decoder_init	proc	proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Error
 body_decoder_step	proc	proc(
 body_encoder_destroy	proc	proc(e: ^Body_Encoder)
-body_encoder_failed	proc	proc(e: ^Body_Encoder) -> bool
-body_encoder_finish	proc	proc(e: ^Body_Encoder) -> bool
+body_encoder_failure	proc	proc(e: ^Body_Encoder) -> Error
+body_encoder_finish	proc	proc(e: ^Body_Encoder) -> Error
 body_encoder_finished	proc	proc(e: ^Body_Encoder) -> bool
 body_encoder_init	proc	proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Error
 body_encoder_pending	proc	proc(e: ^Body_Encoder) -> int
@@ -282,7 +282,7 @@ deferred_begin	proc	proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error
 deferred_complete	proc	proc(p: ^Deferred_Producer) -> bool
 deferred_destroy	proc	proc(d: ^Deferred)
 deferred_poll	proc	proc(d: ^Deferred) -> bool
-deferred_producer	proc	proc(d: ^Deferred) -> (Deferred_Producer, bool)
+deferred_producer	proc	proc(d: ^Deferred) -> (Deferred_Producer, Error)
 deferred_producer_release	proc	proc(p: ^Deferred_Producer)
 destroy	alias	rt.destroy
 dial_begin	proc	proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error

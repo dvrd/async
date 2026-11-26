@@ -35,13 +35,13 @@ coding_encode :: proc(t: ^testing.T, coding: async.Coding, input: []u8) -> [dyna
 	buffer: [333]u8
 	offset := 0
 	for _ in 0 ..< 1_000_000 {
-		if async.body_encoder_failed(&e) {
+		if async.body_encoder_failure(&e).kind != .None {
 			testing.expectf(t, false, "%v encoder failed", coding)
 			return output
 		}
 		if offset < len(input) {
 			offset += async.body_encoder_write(&e, input[offset:min(len(input), offset + 5000)])
-		} else if async.body_encoder_finish(&e) && async.body_encoder_pending(&e) == 0 {
+		} else if async.body_encoder_finish(&e).kind == .None && async.body_encoder_pending(&e) == 0 {
 			break
 		}
 		count := async.body_encoder_pull(&e, buffer[:])

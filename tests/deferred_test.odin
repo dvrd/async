@@ -30,8 +30,8 @@ deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	deferred_destroy(&d)
 
 	// An idle Deferred has no producer and never completes.
-	_, ok := deferred_producer(&d)
-	testing.expect(t, !ok)
+	_, produced := deferred_producer(&d)
+	testing.expect_value(t, produced.kind, Error_Kind.Not_Initialized)
 	testing.expect(t, !deferred_poll(&d))
 	testing.expect(t, !deferred_complete(nil))
 	deferred_producer_release(nil)
@@ -48,9 +48,9 @@ deferred_completes_once_and_polls_once :: proc(t: ^testing.T) {
 	}
 	d: Deferred
 	testing.expect(t, deferred_begin(&d, &r, &task).kind == .None)
-	first, ok_first := deferred_producer(&d)
-	second, ok_second := deferred_producer(&d)
-	testing.expect(t, ok_first && ok_second)
+	first, first_error := deferred_producer(&d)
+	second, second_error := deferred_producer(&d)
+	testing.expect(t, first_error.kind == .None && second_error.kind == .None)
 	testing.expect_value(t, intrinsics.atomic_load(&d._state.references), 3)
 
 	testing.expect(t, !deferred_poll(&d))
@@ -84,8 +84,8 @@ deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
 	}
 	d: Deferred
 	testing.expect(t, deferred_begin(&d, &r, &task).kind == .None)
-	producer, ok := deferred_producer(&d)
-	testing.expect(t, ok)
+	producer, produced := deferred_producer(&d)
+	testing.expect_value(t, produced.kind, Error_Kind.None)
 	deferred_destroy(&d)
 	testing.expect(t, !signal_wake(producer._signal))
 	testing.expect(t, deferred_complete(&producer))
