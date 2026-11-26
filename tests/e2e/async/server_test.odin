@@ -30,6 +30,11 @@ US_Route :: enum {
 	Echo,
 	Slow,
 	Hold,
+	// A head and five of a hundred body bytes, then nothing.
+	Part,
+	// "trailed" and the trailer x-checksum: abc (HTTP/2 only; response_trailers
+	// says .Unsupported elsewhere).
+	Trailers,
 	Ws,
 	Ws_Strict,
 }
@@ -61,6 +66,8 @@ US_App :: struct {
 	ws_closed:   [async.Protocol]int,
 	ws_resets:   [async.Protocol]int,
 	ws_refused:  int,
+	// What response_trailers returned for /trailers, per protocol.
+	trailer_error: [async.Protocol]async.Error_Kind,
 }
 
 // One request's handler state, in request.user.
@@ -95,6 +102,10 @@ us_route :: proc(path: string) -> US_Route {
 		return .Ws_Strict
 	case "/hold":
 		return .Hold
+	case "/part":
+		return .Part
+	case "/trailers":
+		return .Trailers
 	}
 
 	return .Missing
@@ -363,6 +374,25 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	case .Hold:
 		intrinsics.atomic_store(&app.hold_open, true)
 		return .Waiting
+	case .Part:
+		assert(async.response_exchange_init(w, &q.x).kind == .None)
+		assert(async.exchange_respond(&q.x, {status = 200, content_length = 100}).kind == .None)
+		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
+		assert(copied.kind == .None)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		assert(async.response_send(w, &q.x).kind == .None)
+		q.answered = true
+	case .Trailers:
+		body := "trailed"
+		assert(async.response_exchange_init(w, &q.x).kind == .None)
+		assert(async.exchange_respond(&q.x, {status = 200, content_length = i64(len(body))}).kind == .None)
+		chunk, copied := async.owned_copy_bounded(transmute([]u8)body, len(body))
+		assert(copied.kind == .None)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		assert(async.response_send(w, &q.x).kind == .None)
+		app.trailer_error[protocol] = async.response_trailers(w, {{"x-checksum", "abc"}}).kind
+		assert(async.exchange_finish(&q.x).kind == .None)
+		q.answered = true
 	case .Missing:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
