@@ -398,10 +398,9 @@ client_keeps_several_waits_on_one_task :: proc(t: ^testing.T) {
 	}
 	// A client that spun on its waits would ask to run again thousands of
 	// times in the slow responses' 100 ms; one driven by its Streams' and its
-	// lane's events stays far below this. The HTTP/2 client is not held to it:
-	// its driver counts every open stream as engine work on each pass
-	// (h2_driver_engine), so it yields until its streams close.
+	// lane's events stays far below this.
 	testing.expectf(t, run.yields[0] < 300, "the HTTP/1.1 client yielded %d times", run.yields[0])
+	testing.expectf(t, run.yields[1] < 300, "the HTTP/2 client yielded %d times", run.yields[1])
 	testing.expectf(t, run.yields[2] < 300, "the HTTP/3 client yielded %d times", run.yields[2])
 	log.infof("resumed %d times in %v; yields per client %v", run.resumes, elapsed, run.yields)
 	testing.expect_value(t, us_count(&site.app.requests, .HTTP1), 2)
