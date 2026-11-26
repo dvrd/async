@@ -6,6 +6,8 @@ package async
 // Relative, so the root builds under any collection name (vendored copies,
 // the fixture: collection).
 import rt "runtime"
+import tls_api "tls"
+import credential_store "tls/credentials/store"
 
 // runtime/reactor.odin
 Direction :: rt.Direction
@@ -188,3 +190,26 @@ connect_native_begin :: rt.connect_native_begin
 connect_native_poll :: rt.connect_native_poll
 callback_transport_supported :: rt.callback_transport_supported
 udp_supported :: rt.udp_supported
+
+// The transport facade's TLS and credential names (transport.odin, dial.odin,
+// accept.odin). A consumer builds trust roots, credentials and ticket keys with
+// these and never imports the tls capsule itself. The build-tagged
+// root_pool_*_darwin procedures stay inside the capsule.
+TLS_Error :: tls_api.Error
+Peer_Identity :: tls_api.Peer_Identity
+Client_Auth_Mode :: tls_api.Client_Auth_Mode
+Client_Auth_Config :: tls_api.Client_Auth_Config
+Server_Ticket_Config :: tls_api.Server_Ticket_Config
+Server_Ticket_Keys :: tls_api.Server_Ticket_Keys
+server_ticket_keys_init :: tls_api.server_ticket_keys_init
+server_ticket_keys_rotate :: tls_api.server_ticket_keys_rotate
+server_ticket_keys_close :: tls_api.server_ticket_keys_close
+Session :: tls_api.Session
+Session_Cache :: tls_api.Session_Cache
+Root_Pool :: tls_api.Root_Pool
+root_pool_parse :: tls_api.root_pool_parse
+root_pool_load_file :: tls_api.root_pool_load_file
+root_pool_load_system :: tls_api.root_pool_load_system
+root_pool_destroy :: tls_api.root_pool_destroy
+Credential_Store :: credential_store.Store
+Credential_Error :: credential_store.Error

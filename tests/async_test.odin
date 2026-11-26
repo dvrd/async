@@ -4,6 +4,8 @@ import "core:net"
 import "core:testing"
 import "core:time"
 import rt "runtime"
+import tls_api "tls"
+import credential_store "tls/credentials/store"
 
 // A name missing from src/async.odin fails to compile here; a name that
 // aliases a different declaration fails the type checks.
@@ -50,4 +52,31 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	testing.expect(t, close(datagram).kind == .Closed)
 	_ = rt.read == read
 	_ = rt.write == write
+}
+
+// The transport facade's TLS names alias the capsules' declarations.
+@(test)
+root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
+	failure: tls_api.Error = TLS_Error(nil)
+	testing.expect(t, failure == nil)
+	peer: tls_api.Peer_Identity = Peer_Identity{authenticated = true}
+	testing.expect(t, peer.authenticated)
+	auth: tls_api.Client_Auth_Config = Client_Auth_Config{mode = Client_Auth_Mode.Disabled}
+	testing.expect(t, auth.mode == tls_api.Client_Auth_Mode.Disabled)
+	tickets: ^tls_api.Server_Ticket_Config = (^Server_Ticket_Config)(nil)
+	keys: ^tls_api.Server_Ticket_Keys = (^Server_Ticket_Keys)(nil)
+	session: ^tls_api.Session = (^Session)(nil)
+	cache: ^tls_api.Session_Cache = (^Session_Cache)(nil)
+	pool: ^tls_api.Root_Pool = (^Root_Pool)(nil)
+	store: ^credential_store.Store = (^Credential_Store)(nil)
+	testing.expect(t, tickets == nil && keys == nil && session == nil && cache == nil && pool == nil && store == nil)
+	store_error: credential_store.Error = Credential_Error{kind = .Busy}
+	testing.expect(t, store_error.kind == .Busy)
+	_ = tls_api.server_ticket_keys_init == server_ticket_keys_init
+	_ = tls_api.server_ticket_keys_rotate == server_ticket_keys_rotate
+	_ = tls_api.server_ticket_keys_close == server_ticket_keys_close
+	_ = tls_api.root_pool_parse == root_pool_parse
+	_ = tls_api.root_pool_load_file == root_pool_load_file
+	_ = tls_api.root_pool_load_system == root_pool_load_system
+	_ = tls_api.root_pool_destroy == root_pool_destroy
 }
