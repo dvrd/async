@@ -629,12 +629,6 @@ TLS12_Hello_Error :: enum {
 	Downgrade_Detected,
 }
 
-@(private)
-tls12_hello_extension :: proc(dst: []u8, at: ^int, kind: u16, size: int) {
-	hello_put_u16(dst, at, kind)
-	hello_put_u16(dst, at, u16(size))
-}
-
 // Validates complete handshake framing and exactly the offered extensions.
 // tls13_offered enables RFC8446 downgrade-sentinel enforcement for a future
 // dual-version offer; do not retry a failed TLS1.3 connection as TLS1.2.
