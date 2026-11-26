@@ -205,3 +205,37 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	_ = exchange_api.cancel == exchange_cancel
 	_ = exchange_api.fail == exchange_fail
 }
+
+// The limits, the status and method vocabulary, the validators and the TLS
+// error kinds a client built on the unified client needs alias their sources
+// (plan 032).
+@(test)
+root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
+	testing.expect_value(t, HTTP_MAX_HEADER_SIZE, 16384)
+	testing.expect_value(t, HTTP_MAX_HEADERS, 128)
+	testing.expect_value(t, HTTP_MAX_BODY_SIZE, 64 << 20)
+	testing.expect_value(t, HTTP_DEFAULT_MAX_BODY_SIZE, 8 << 20)
+	testing.expect_value(t, HTTP_MAX_REDIRECTS, 5)
+	testing.expect(t, HTTP_MAX_HEADER_SIZE == http_api.MAX_HEADER_SIZE)
+	testing.expect(t, HTTP_MAX_HEADERS == http_api.MAX_HEADERS)
+	testing.expect(t, HTTP_MAX_BODY_SIZE == http_api.MAX_BODY_SIZE)
+	testing.expect(t, HTTP_DEFAULT_MAX_BODY_SIZE == http_api.DEFAULT_MAX_BODY_SIZE)
+	testing.expect(t, HTTP_MAX_REDIRECTS == http_api.MAX_REDIRECTS)
+
+	status: http_api.HTTP_Status = Http_Status.Not_Found
+	testing.expect_value(t, int(status), 404)
+	testing.expect_value(t, http_status_text(.OK), http_api.status_text(.OK))
+	testing.expect_value(t, http_status_text(.Not_Found), http_api.status_text(.Not_Found))
+	testing.expect(t, http_status_text(.OK) != "")
+	testing.expect_value(t, http_method_text(.GET), "GET")
+	testing.expect_value(t, http_method_text(.OPTIONS), "OPTIONS")
+
+	testing.expect(t, http_header_name_valid("content-type"))
+	testing.expect(t, !http_header_name_valid("bad name") && !http_header_name_valid(""))
+	testing.expect(t, http_header_value_valid("text/plain") && !http_header_value_valid("a\r\nb"))
+	testing.expect(t, http_request_body_allowed(.POST) && !http_request_body_allowed(.GET) && !http_request_body_allowed(.HEAD))
+
+	general: tls_api.General_Error = TLS_General_Error.Cancelled
+	testing.expect(t, general == .Cancelled)
+	testing.expect(t, tls_api.General_Error.Invalid_Config == TLS_General_Error.Invalid_Config)
+}

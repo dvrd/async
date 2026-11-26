@@ -348,3 +348,24 @@ exchange_head :: exchange_api.head
 exchange_cancel :: exchange_api.cancel
 exchange_fail :: exchange_api.fail
 exchange_destroy :: exchange_api.destroy
+
+// ---- HTTP vocabulary and TLS errors (plan 032) ----
+// What a client built on the unified client still needs besides plan 027's
+// names: the protocol limits, the status and method vocabulary and the
+// validators, and the TLS error kinds a caller switches on.
+
+// http/http.odin
+HTTP_MAX_HEADER_SIZE :: http_api.MAX_HEADER_SIZE
+HTTP_MAX_HEADERS :: http_api.MAX_HEADERS
+HTTP_MAX_BODY_SIZE :: http_api.MAX_BODY_SIZE
+HTTP_DEFAULT_MAX_BODY_SIZE :: http_api.DEFAULT_MAX_BODY_SIZE
+HTTP_MAX_REDIRECTS :: http_api.MAX_REDIRECTS
+Http_Status :: http_api.HTTP_Status
+http_status_text :: http_api.status_text
+http_method_text :: http_api.method_text
+http_header_name_valid :: http_api.header_name_valid
+http_header_value_valid :: http_api.header_value_valid
+http_request_body_allowed :: http_api.request_body_allowed
+
+// tls/api.odin
+TLS_General_Error :: tls_api.General_Error
