@@ -208,7 +208,11 @@ H1_Server_Connection :: struct {
 	// The request's Deferred (h1_request_defer), ended with the request.
 	_deferred:      Deferred,
 	_deferred_on:   bool,
+	// Why the connection ended: the first Error, its HTTP detail and the
+	// budget's refusal behind a .Capacity (h1_server_failure).
+	_error:         Error,
 	_failure:       http.Error,
+	_budget_failure: budget.Error,
 	_stats:         H1_Server_Stats,
 }
 
@@ -254,14 +258,17 @@ h1_server_begin :: proc(
 	handler: H1_Handler,
 	user: rawptr,
 ) -> Error {
-	if c == nil || task == nil || task.runtime == nil || handler == nil || !stream_valid(stream) {
+	if c == nil || task == nil || task.runtime == nil || handler == nil {
 		return {kind = .Invalid_Config}
 	}
 	if c._self != nil {
 		return {kind = .Already_Initialized}
 	}
-	if stream._phase != .Open || stream._handed {
-		return stream_phase_error(stream) if stream._phase != .Open else Error{kind = .Invalid_Config}
+	if !stream_valid(stream) || stream._handed {
+		return {kind = .Not_Initialized}
+	}
+	if stream._phase != .Open {
+		return stream_phase_error(stream)
 	}
 	resolved, valid := h1_server_config(config)
 	if !valid {
@@ -278,15 +285,18 @@ h1_server_begin :: proc(
 	}
 	if failure := budget.scope_tree_open_connection(&candidate._tree, resolved.scope, resolved.connection_limits);
 	   failure != .None {
-		return h1_budget_error(failure)
+		c^ = {_error = budget_failure(failure), _budget_failure = failure}
+		return c._error
 	}
 	allocator, allocation := budget.scope_tree_connection_allocator(&candidate._tree, candidate._backing)
 	if allocation.kind != .None {
 		budget.scope_tree_close(&candidate._tree)
-		return h1_allocator_error(allocation)
+		c^ = {_error = budget_allocator_failure(allocation), _budget_failure = allocation.budget}
+		return c._error
 	}
 	candidate._allocator = allocator
 	error: mem.Allocator_Error
+	rejected := budget_rejections(allocator)
 	candidate._input, error = make([]u8, resolved.max_head_bytes, allocator)
 	if error == nil {
 		candidate._staging, error = make([]u8, resolved.max_head_bytes, allocator)
@@ -295,8 +305,10 @@ h1_server_begin :: proc(
 		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE, allocator)
 	}
 	if error != nil {
+		failure := allocation_failure(allocator, error, rejected)
 		h1_server_free(&candidate)
-		return {kind = .Allocation_Failed, allocation_cause = error}
+		c^ = {_error = failure}
+		return failure
 	}
 	c^ = candidate
 	c._self = c
@@ -320,7 +332,7 @@ h1_server_resume :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 	if c._phase == .Request {
 		if stop := h1_server_stop(c); stop != {} && deadline_expired(c._runtime, stop) {
 			// The shutdown deadline passed with the request still open.
-			h1_server_record(c, {kind = .Deadline_Failed})
+			h1_server_record(c, {kind = .Timeout}, {kind = .Deadline_Failed})
 			h1_server_abort(c)
 			return .Done
 		}
@@ -351,13 +363,17 @@ h1_server_resume :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 // Reads de-chunked request body bytes into buffer. The first read of a request
 // that expects 100-continue sends it, unless a response was already committed.
 // .Pending: return .Waiting from the handler; the connection waits for the
-// Stream. .Peer_Closed: the body ended. A framing or limit failure is
-// {.Network_Error, Protocol_Failed} (h1_server_failure says which) and a stall
-// .Timeout; if the handler then finishes without responding, the connection
-// answers 400, 413 or 408 and closes.
+// Stream. .Peer_Closed: the body ended. A framing failure is {.Network_Error,
+// Protocol_Failed}, a body over its limit .Capacity (h1_server_failure says
+// which) and a stall .Timeout; if the handler then finishes without
+// responding, the connection answers 400, 413 or 408 and closes. Once the
+// connection ended (the handler's last call) .Closed.
 h1_request_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) {
-	if !h1_server_valid(c) || c._phase != .Request {
-		return 0, {kind = .Invalid_Config}
+	if !h1_server_valid(c) {
+		return 0, {kind = .Not_Initialized}
+	}
+	if c._phase != .Request {
+		return 0, {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
 	}
 	if c._body_error.kind != .None {
 		return 0, c._body_error
@@ -428,8 +444,10 @@ h1_request_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) 
 				c._staged_at += consumed
 			}
 			if failure.kind != .None {
-				status := http.HTTP_Status.Content_Too_Large if failure.kind == .Body_Oversized else .Bad_Request
-				return 0, h1_body_fail(c, h1_protocol_failed(), status, failure)
+				if failure.kind == .Body_Oversized {
+					return 0, h1_body_fail(c, {kind = .Capacity}, .Content_Too_Large, failure)
+				}
+				return 0, h1_body_fail(c, protocol_failed(), .Bad_Request, failure)
 			}
 			if done {
 				c._body_done = true
@@ -443,7 +461,7 @@ h1_request_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) 
 		}
 	}
 
-	return 0, {kind = .Invalid_Config}
+	return 0, internal_fault()
 }
 
 // Commits x, whose head the handler set with exchange.respond, as the
@@ -452,14 +470,22 @@ h1_request_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) 
 // 204 and 304. The connection drains x and calls exchange.complete on it; x
 // stays where it is, and the caller's, until the handler is called next or
 // h1_server_resume returns .Done. A request body the handler did not read to
-// its end closes the connection after the response.
+// its end closes the connection after the response. A second response, or a
+// response whose head was not committed (exchange.respond), is .Wrong_Phase;
+// a head the encoder refuses .Invalid_Config.
 h1_respond :: proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error {
-	if !h1_server_valid(c) || c._phase != .Request || c._responded || x == nil {
+	if !h1_server_valid(c) {
+		return {kind = .Not_Initialized}
+	}
+	if x == nil {
 		return {kind = .Invalid_Config}
+	}
+	if c._phase != .Request || c._responded {
+		return {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
 	}
 	head, committed := exchange.head(x)
 	if !committed {
-		return {kind = .Invalid_Config}
+		return {kind = .Wrong_Phase}
 	}
 	request := &c._request
 	is_head := request.method == "HEAD"
@@ -477,7 +503,7 @@ h1_respond :: proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error {
 		n, failure = v1.response_stream_head_encode(c._out, head, profile, method)
 	}
 	if failure.kind != .None {
-		h1_server_record(c, failure)
+		// The handler's head: its answer, not the connection's end.
 		return {kind = .Invalid_Config}
 	}
 	c._body_allowed = http.response_body_allowed(head.status, request.method)
@@ -498,15 +524,17 @@ h1_respond :: proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error {
 // is written h1_server_resume returns .Done and h1_server_detach hands
 // the Stream back; the handler is not called again.
 h1_respond_upgrade :: proc(c: ^H1_Server_Connection, headers: []http.Header) -> Error {
-	if !h1_server_valid(c) || c._phase != .Request || c._responded {
-		return {kind = .Invalid_Config}
+	if !h1_server_valid(c) {
+		return {kind = .Not_Initialized}
+	}
+	if c._phase != .Request || c._responded {
+		return {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
 	}
 	if c._request.upgrade == "" || !c._body_done {
-		return {kind = .Invalid_Config}
+		return {kind = .Wrong_Phase}
 	}
 	n, failure := v1.response_head_encode_profile(c._out, {status = 101, headers = headers, content_length = -1}, .Upgrade)
 	if failure.kind != .None {
-		h1_server_record(c, failure)
 		return {kind = .Invalid_Config}
 	}
 	c._out_at, c._out_used = 0, n
@@ -578,10 +606,10 @@ h1_server_cancel :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 // once the connection ended.
 h1_request_defer :: proc(c: ^H1_Server_Connection) -> (Deferred_Producer, Error) {
 	if !h1_server_valid(c) {
-		return {}, {kind = .Invalid_Config}
+		return {}, {kind = .Not_Initialized}
 	}
 	if c._phase != .Request {
-		return {}, {kind = .Closed} if c._phase == .Closed else Error{kind = .Invalid_Config}
+		return {}, {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
 	}
 	if !c._deferred_on {
 		if begun := deferred_begin(&c._deferred, c._runtime, c._task); begun.kind != .None {
@@ -601,15 +629,17 @@ h1_server_task :: proc(c: ^H1_Server_Connection) -> ^Task {
 	return c._task
 }
 
-// Why the connection or its last request failed: the framing, limit or
-// encoding error, .IO_Failed for the Stream, .Deadline_Failed for a timeout.
-// .None when nothing failed.
-h1_server_failure :: proc(c: ^H1_Server_Connection) -> http.Error {
-	if !h1_server_valid(c) {
+// Why the connection ended (docs/errors.md, section 2): its first Error, the
+// HTTP detail (a framing or limit error, .IO_Failed for the Stream,
+// .Deadline_Failed for a timeout) and the budget's refusal. Zero while nothing
+// ended it; valid until h1_server_destroy, after a failed begin too. A
+// handler's own bad answer is returned by h1_respond, not recorded here.
+h1_server_failure :: proc(c: ^H1_Server_Connection) -> H1_Failure {
+	if c == nil {
 		return {}
 	}
 
-	return c._failure
+	return {error = c._error, http = c._failure, budget = c._budget_failure}
 }
 
 h1_server_stats :: proc(c: ^H1_Server_Connection) -> H1_Server_Stats {
@@ -695,7 +725,7 @@ h1_head_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more: 
 		return h1_server_close(c), false
 	}
 	if c._used == len(c._input) {
-		h1_answer(c, .Request_Header_Fields_Too_Large, {kind = .Header_Oversized})
+		h1_answer(c, .Request_Header_Fields_Too_Large, {kind = .Capacity}, {kind = .Header_Oversized})
 		return .Yield, true
 	}
 	deadline := c._idle if c._used == 0 else c._head
@@ -716,11 +746,12 @@ h1_head_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more: 
 			// An idle connection that times out has no request to answer.
 			return h1_server_close(c), false
 		}
-		h1_answer(c, .Request_Timeout, {kind = .Deadline_Failed})
+		h1_answer(c, .Request_Timeout, {kind = .Timeout}, {kind = .Deadline_Failed})
 		return .Yield, true
 	case .Peer_Closed:
 		if c._used > 0 {
-			h1_server_record(c, {kind = .Header_Incomplete})
+			// A head cut off by the peer's close is invalid peer data.
+			h1_server_record(c, protocol_failed(), {kind = .Header_Incomplete})
 		}
 		return h1_server_close(c), false
 	}
@@ -736,27 +767,33 @@ h1_request_begin :: proc(c: ^H1_Server_Connection, length: int) {
 	c._stats.requests += 1
 	allocator, allocation := budget.scope_tree_open_operation(&c._tree, c._config.request_limits, c._backing)
 	if allocation.kind != .None {
-		h1_answer(c, .Service_Unavailable, {kind = .Allocation_Failed})
+		if c._budget_failure == .None {
+			c._budget_failure = allocation.budget
+		}
+		h1_answer(c, .Service_Unavailable, budget_allocator_failure(allocation), {kind = .Allocation_Failed, allocation = allocation.allocation})
 		return
 	}
 	// Header entries follow the lines that arrived, not the maximum table.
 	count := min(strings.count(raw, v1.CRLF), c._config.max_headers)
+	rejected := budget_rejections(allocator)
 	headers, error := make([]http.Header, count, allocator)
 	if error != nil {
 		budget.scope_tree_close_operation(&c._tree)
-		h1_answer(c, .Service_Unavailable, {kind = .Allocation_Failed, allocation = error})
+		h1_answer(c, .Service_Unavailable, allocation_failure(allocator, error, rejected), {kind = .Allocation_Failed, allocation = error})
 		return
 	}
 	c._headers = headers
 	c._request.allocator = allocator
 	head, status := v1.request_head_decode_framed(raw, headers, true)
 	if status != .None {
-		h1_answer(c, status, {kind = .Invalid_Header})
+		// Too many headers is a bound reached; anything else the peer's head.
+		error := Error{kind = .Capacity} if status == .Request_Header_Fields_Too_Large else protocol_failed()
+		h1_answer(c, status, error, {kind = .Invalid_Header})
 		return
 	}
 	limit := c._config.max_body_bytes
 	if head.content_length > 0 && i64(head.content_length) > limit {
-		h1_answer(c, .Content_Too_Large, {kind = .Body_Oversized})
+		h1_answer(c, .Content_Too_Large, {kind = .Capacity}, {kind = .Body_Oversized})
 		return
 	}
 
@@ -780,7 +817,7 @@ h1_request_begin :: proc(c: ^H1_Server_Connection, length: int) {
 		c._framing = .Chunked
 		c._request.content_length = -1
 		if v1.chunk_decoder_init(&c._chunk, u64(limit)).kind != .None {
-			h1_answer(c, .Internal_Server_Error, {kind = .Invalid_Config})
+			h1_answer(c, .Internal_Server_Error, internal_fault(), {kind = .Invalid_Config})
 			return
 		}
 	case head.content_length > 0:
@@ -834,16 +871,20 @@ h1_request_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, mor
 
 	if c._handler_done {
 		if !c._responded {
+			// The handler finished without a response: the body's failure if one
+			// ended it, else a handler that never answered.
 			status := c._body_status if c._body_status != .None else .Internal_Server_Error
-			h1_answer(c, status, c._failure if c._failure.kind != .None else {kind = .Invalid_Config})
+			error := c._body_error if c._body_error.kind != .None else Error{kind = .Wrong_Phase}
+			h1_answer(c, status, error, c._failure if c._failure.kind != .None else {kind = .Invalid_Config})
 			return .Yield, true
 		}
 		if c._response_done {
 			return h1_request_end(c)
 		}
 		if c._out_at == c._out_used && c._view_at == len(c._view) && c._exchange.state == .Producing {
-			// Nothing will finish the response: its framing cannot end.
-			h1_server_record(c, {kind = .Unexpected_EOF})
+			// Nothing will finish the response: its framing cannot end. The
+			// handler returned .Done before finishing its exchange.
+			h1_server_record(c, {kind = .Wrong_Phase}, {kind = .Unexpected_EOF})
 			return h1_server_close(c), false
 		}
 	}
@@ -961,7 +1002,9 @@ h1_response_pump :: proc(c: ^H1_Server_Connection) -> (progress: bool, error: Er
 				continue
 			}
 			if failure := exchange.complete(x); failure.kind != .None {
-				return progress, {kind = .Invalid_Config}
+				// The handler's exchange was not in a state to complete.
+				h1_server_record(c, {kind = .Wrong_Phase}, failure.protocol)
+				return progress, {kind = .Wrong_Phase}
 			}
 			c._response_done = true
 			return true, {}
@@ -969,9 +1012,10 @@ h1_response_pump :: proc(c: ^H1_Server_Connection) -> (progress: bool, error: Er
 			c._response_done = true
 			return true, {}
 		}
-		// Cancelled or failed mid-response: its framing cannot be finished.
-		h1_server_record(c, x.failure if x.failure.kind != .None else {kind = .Unexpected_EOF})
-		return progress, {kind = .Closed}
+		// Cancelled or failed mid-response by the handler: its framing cannot be
+		// finished.
+		h1_server_record(c, {kind = .Cancelled}, x.failure if x.failure.kind != .None else {kind = .Unexpected_EOF})
+		return progress, {kind = .Cancelled}
 	}
 }
 
@@ -1048,8 +1092,8 @@ h1_request_release :: proc(c: ^H1_Server_Connection) {
 // Queues an error answer with Connection: close; the connection closes after
 // it. A request whose response already began cannot be answered: it closes.
 @(private)
-h1_answer :: proc(c: ^H1_Server_Connection, status: http.HTTP_Status, failure: http.Error) {
-	h1_server_record(c, failure)
+h1_answer :: proc(c: ^H1_Server_Connection, status: http.HTTP_Status, error: Error, failure: http.Error) {
+	h1_server_record(c, error, failure)
 	if c._responded {
 		c._phase = .Answer
 		c._out_at, c._out_used = 0, 0
@@ -1110,7 +1154,7 @@ h1_body_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) {
 		return 0, h1_body_fail(c, error, .Request_Timeout, {kind = .Deadline_Failed})
 	case .Peer_Closed:
 		// The peer ended the stream inside the body: a truncated message.
-		return 0, h1_body_fail(c, h1_protocol_failed(), .Bad_Request, {kind = .Unexpected_EOF})
+		return 0, h1_body_fail(c, protocol_failed(), .Bad_Request, {kind = .Unexpected_EOF})
 	}
 
 	return 0, h1_body_fail(c, error, .None, {kind = .IO_Failed})
@@ -1123,7 +1167,7 @@ h1_body_fail :: proc(c: ^H1_Server_Connection, error: Error, status: http.HTTP_S
 	c._body_error = error
 	c._body_status = status
 	c._close_after = true
-	h1_server_record(c, failure)
+	h1_server_record(c, error, failure)
 
 	return error
 }
@@ -1152,7 +1196,7 @@ h1_server_wait :: proc(c: ^H1_Server_Connection, read, write: bool, deadline: De
 
 @(private)
 h1_server_fail :: proc(c: ^H1_Server_Connection, error: Error) -> Resume_Result {
-	h1_server_record(c, {kind = .Deadline_Failed} if error.kind == .Timeout else {kind = .IO_Failed})
+	h1_server_record(c, error, {kind = .Deadline_Failed} if error.kind == .Timeout else {kind = .IO_Failed})
 
 	return h1_server_close(c)
 }
@@ -1194,9 +1238,12 @@ h1_server_stop :: proc(c: ^H1_Server_Connection) -> Deadline {
 	return {at = sync.atomic_load(&c._stop_at), epoch = sync.atomic_load(&c._stop_epoch)}
 }
 
-// Keeps the first failure.
+// Keeps the first failure: its Error and its HTTP detail.
 @(private)
-h1_server_record :: proc(c: ^H1_Server_Connection, failure: http.Error) {
+h1_server_record :: proc(c: ^H1_Server_Connection, error: Error, failure: http.Error) {
+	if c._error.kind == .None {
+		c._error = error
+	}
 	if c._failure.kind == .None {
 		c._failure = failure
 	}
@@ -1324,32 +1371,3 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 	return false
 }
 
-@(private)
-h1_protocol_failed :: proc() -> Error {
-	return {kind = .Network_Error, network_cause = net.Connection_Error.Protocol_Failed}
-}
-
-@(private)
-h1_budget_error :: proc(error: budget.Error) -> Error {
-	if error == .None {
-		return {}
-	}
-	if error == .Invalid_Config || error == .Invalid_Handle {
-		return {kind = .Invalid_Config}
-	}
-
-	return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
-}
-
-@(private)
-h1_allocator_error :: proc(error: budget.Allocator_Error) -> Error {
-	#partial switch error.kind {
-	case .None:
-		return {}
-	case .Invalid_Config, .Invalid_Argument, .Invalid_Handle:
-		return {kind = .Invalid_Config}
-	}
-	cause := error.allocation if error.allocation != nil else .Out_Of_Memory
-
-	return {kind = .Allocation_Failed, allocation_cause = cause}
-}

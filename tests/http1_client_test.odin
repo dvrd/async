@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import "budget"
 import "http"
 import v1 "http/v1"
 
@@ -45,6 +46,8 @@ Client :: struct {
 	received_n:     int,
 	reusable:       bool,
 	failure:        http.Error,
+	// h1_exchange_failure(x).error after a failed begin.
+	begun_failure:  Error,
 	on_wire:        bool,
 	started:        bool,
 	prefetched:     [64]u8,
@@ -77,6 +80,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				error = h1_exchange_begin(&c.x, &c.task, &c.stream, &c.request, c.content_length, c.config)
 			}
 			if error.kind != .None {
+				c.begun_failure = h1_exchange_failure(&c.x).error
 				c.failure = h1_exchange_failure(&c.x).http
 				client_record(c, error)
 				continue
@@ -94,7 +98,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				c.body_sent += n
 				continue
 			case .Pending:
-			case .Closed:
+			case .Peer_Closed:
 				c.early = true
 				c.step = .Head
 				continue
@@ -104,7 +108,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Finish:
 			error = h1_exchange_finish(&c.x)
-			if error.kind == .Closed {
+			if error.kind == .Peer_Closed {
 				c.early = true
 				error = {}
 			}
@@ -255,25 +259,25 @@ h1_client_request_check :: proc(t: ^testing.T) {
 		url     = "http://example.test/a",
 		headers = {{"X-A", "b"}},
 	}
-	testing.expect_value(t, h1_exchange_check(&ok, 10).kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_exchange_check(&ok, 10).http.kind, http.Error_Kind.None)
 	reserved := http.Request {
 		url     = "http://example.test/",
 		headers = {{"Connection", "close"}},
 	}
-	testing.expect_value(t, h1_exchange_check(&reserved, 0).kind, http.Error_Kind.Reserved_Header)
+	testing.expect_value(t, h1_exchange_check(&reserved, 0).http.kind, http.Error_Kind.Reserved_Header)
 	bad := http.Request {
 		url = "ftp://example.test/",
 	}
-	testing.expect_value(t, h1_exchange_check(&bad, 0).kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, h1_exchange_check(&bad, 0).http.kind, http.Error_Kind.Invalid_URL)
 	upgrade := http.Request {
 		url     = "http://example.test/",
 		headers = {{"Upgrade", "websocket"}},
 	}
-	testing.expect_value(t, h1_exchange_check(&upgrade, 0).kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_exchange_check(&upgrade, 0).http.kind, http.Error_Kind.None)
 	testing.expect_value(t, h1_request_profile(&upgrade, true), v1.Request_Profile.Upgrade)
 	testing.expect_value(t, h1_request_profile(&ok, true), v1.Request_Profile.Close)
 	testing.expect_value(t, h1_request_profile(&ok, false), v1.Request_Profile.Keep_Alive)
-	testing.expect_value(t, h1_exchange_check(nil, 0).kind, http.Error_Kind.Invalid_Config)
+	testing.expect_value(t, h1_exchange_check(nil, 0).http.kind, http.Error_Kind.Invalid_Config)
 }
 
 @(test)
@@ -328,7 +332,7 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "close asked", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "http/1.0", response = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
-		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Network_Error, failure = .Too_Many_Informational},
+		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
 		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = .Network_Error, failure = .Conflicting_Framing},
 		{name = "bad status", response = "HTTP/1.1 2000 OK\r\n\r\n", error = .Network_Error, failure = .Invalid_Status},
 		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = .Network_Error, failure = .Invalid_Chunk},
@@ -412,7 +416,8 @@ h1_client_cancel_abandons_the_exchange :: proc(t: ^testing.T) {
 }
 
 // A final response that arrives while the upload is blocked stops it: the
-// write reports .Closed, the response is read, and the Stream is not reused.
+// write reports .Peer_Closed, the response is read, and the Stream is not
+// reused.
 @(test)
 h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -439,6 +444,30 @@ h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 	testing.expect(t, !c.reusable)
 }
 
+// A budget too small for the exchange's buffers refuses it with .Capacity, not
+// an out-of-memory .Allocation_Failed (docs/errors.md, row 8); the failure
+// keeps the Error after the failed begin.
+@(test)
+h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	scope, created := budget.create_root({bytes = 64})
+	testing.expect_value(t, created, budget.Error.None)
+	defer budget.release_scope(&scope)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {
+		method = .GET,
+		url    = "http://example.test/",
+	}
+	c.config = {
+		scope = scope,
+	}
+	script: Server_Script
+	run_client(t, c, &script)
+	testing.expect_value(t, c.error.kind, Error_Kind.Capacity)
+	testing.expect_value(t, c.begun_failure.kind, Error_Kind.Capacity)
+}
+
 // Requests the facade does not send: a chunked upload, a body in the request,
 // a field the encoder refuses, fewer body bytes than declared.
 @(test)
@@ -455,7 +484,7 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		{"chunked upload", {method = .POST, url = "http://example.test/"}, -1, "", .Unsupported, .None},
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", .Invalid_Config, .None},
 		{"reserved field", {url = "http://example.test/", headers = {{"Connection", "x"}}}, 0, "", .Invalid_Config, .Reserved_Header},
-		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Invalid_Config, .None},
+		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Wrong_Phase, .None},
 	}
 	for test in cases {
 		c := new(Client, runtime.heap_allocator())
@@ -473,9 +502,9 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 	// Calls on an exchange that never began refuse.
 	x: H1_Exchange
 	_, error := h1_exchange_write(&x, {1})
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h1_exchange_finish(&x).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h1_exchange_finish(&x, {{"A", "b"}}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h1_exchange_finish(&x).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h1_exchange_finish(&x, {{"A", "b"}}).kind, Error_Kind.Not_Initialized)
 	testing.expect(t, !h1_exchange_reusable(&x))
 	detached, done := h1_exchange_detach(&x)
 	testing.expect(t, !done && detached.stream == nil && detached.prefetched == nil)
@@ -589,7 +618,10 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			testing.expectf(t, c.error.kind == .None, "%s: error %v", test.name, c.error.kind)
 			testing.expectf(t, string(c.received[:c.received_n]) == test.body, "%s: body of %d bytes", test.name, c.received_n)
 		} else {
-			testing.expectf(t, c.error.kind == .Network_Error, "%s: error %v", test.name, c.error.kind)
+			// A body over max_decoded_bytes is a bound reached; a corrupt one
+			// is invalid peer data.
+			want := Error_Kind.Capacity if test.name == "decoded limit" else .Network_Error
+			testing.expectf(t, c.error.kind == want, "%s: error %v", test.name, c.error.kind)
 		}
 	}
 }

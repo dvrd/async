@@ -982,7 +982,10 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 		net.close(peer)
 		testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 10 * time.Second))
 		got := &c.results[0]
-		testing.expectf(t, got.error.kind == .Network_Error, "%q: error %v", test.response, got.error.kind)
+		// A body over its limit is a bound reached (docs/errors.md, row 7); the
+		// rest is invalid peer data (row 19).
+		want := async.Error_Kind.Capacity if test.failure == .Body_Oversized else .Network_Error
+		testing.expectf(t, got.error.kind == want, "%q: error %v", test.response, got.error.kind)
 		testing.expectf(t, got.failure.kind == test.failure, "%q: failure %v", test.response, got.failure.kind)
 		testing.expect(t, !got.reusable)
 		net.close(listener)

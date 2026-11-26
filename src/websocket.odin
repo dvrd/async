@@ -357,7 +357,7 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Err
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
 		if error.kind != .None {
-			return h1_allocator_error(error)
+			return budget_allocator_failure(error)
 		}
 		candidate._binding = binding
 		candidate._allocator = budget.allocator(binding)
@@ -2361,7 +2361,7 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 	)
 	if failure != .None {
 		d._upgrade = failure
-		return ws_dial_fail(d, h1_protocol_failed())
+		return ws_dial_fail(d, protocol_failed())
 	}
 	detached, ok := h1_exchange_detach(&d._exchange)
 	if !ok {

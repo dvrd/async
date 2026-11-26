@@ -23,6 +23,27 @@ internal_fault :: proc(cause := net.Connection_Error.Invalid_Operation) -> Error
 	return {kind = .Network_Error, network_cause = cause}
 }
 
+// A body decoder's error as the runtime's Error: the peer's coded body (row
+// 19), a limit reached (row 7), an allocation (row 9), or a decoder the facade
+// misused (row 21). The Coding_Decode_Error itself goes in the failure.
+@(private)
+decode_failure :: proc(failure: Coding_Decode_Error) -> Error {
+	switch failure {
+	case .None:
+		return {}
+	case .Malformed, .Truncated, .Checksum_Mismatch, .Size_Mismatch, .Trailing_Data:
+		return protocol_failed()
+	case .Encoded_Limit, .Decoded_Limit, .Metadata_Limit, .Member_Limit, .Memory_Limit:
+		return {kind = .Capacity}
+	case .Allocation_Failed:
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	case .Invalid_State, .Invalid_Config, .Overlapping_Buffers:
+		return internal_fault()
+	}
+
+	return protocol_failed()
+}
+
 // A budget's answer as the runtime's Error (docs/errors.md, rows 1, 8, 9): a
 // refusal is .Capacity, a backing failure .Allocation_Failed, a misused scope
 // .Invalid_Config. The budget.Error itself belongs in the failure's budget.

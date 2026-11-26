@@ -304,7 +304,7 @@ finish_dns	alias	rt.finish_dns
 finish_dns_connect	alias	rt.finish_dns_connect
 h1_exchange_begin	proc	proc(
 h1_exchange_cancel	proc	proc(x: ^H1_Exchange)
-h1_exchange_check	proc	proc(request: ^http.Request, content_length: i64) -> http.Error
+h1_exchange_check	proc	proc(request: ^http.Request, content_length: i64) -> H1_Failure
 h1_exchange_destroy	proc	proc(x: ^H1_Exchange)
 h1_exchange_detach	proc	proc(x: ^H1_Exchange) -> (H1_Upgrade, bool)
 h1_exchange_failure	proc	proc(x: ^H1_Exchange) -> H1_Failure
@@ -323,7 +323,7 @@ h1_server_begin	proc	proc(
 h1_server_cancel	proc	proc(c: ^H1_Server_Connection) -> Resume_Result
 h1_server_destroy	proc	proc(c: ^H1_Server_Connection)
 h1_server_detach	proc	proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool)
-h1_server_failure	proc	proc(c: ^H1_Server_Connection) -> http.Error
+h1_server_failure	proc	proc(c: ^H1_Server_Connection) -> H1_Failure
 h1_server_resume	proc	proc(c: ^H1_Server_Connection) -> Resume_Result
 h1_server_shutdown	proc	proc(c: ^H1_Server_Connection, deadline: Deadline)
 h1_server_stats	proc	proc(c: ^H1_Server_Connection) -> H1_Server_Stats

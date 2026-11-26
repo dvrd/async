@@ -54,6 +54,8 @@ Fixture :: struct {
 	// When the connection finished.
 	begin_error: Error,
 	failure:     http.Error,
+	// h1_server_failure's Error: why the connection ended.
+	ended:       Error,
 	stats:       H1_Server_Stats,
 	upgraded:    bool,
 	prefetched:  [64]u8,
@@ -174,7 +176,8 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 		if result != .Done {
 			return result
 		}
-		f.failure = h1_server_failure(&f.conn)
+		ended := h1_server_failure(&f.conn)
+		f.failure, f.ended = ended.http, ended.error
 		f.stats = h1_server_stats(&f.conn)
 		if up, ok := h1_server_detach(&f.conn); ok {
 			f.upgraded = up.stream == &f.stream
@@ -544,6 +547,9 @@ h1_server_bad_chunk_answers_400 :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, f.read_error.kind, Error_Kind.Network_Error)
 	testing.expect_value(t, f.failure.kind, http.Error_Kind.Invalid_Chunk)
+	// h1_server_failure keeps the Error with its cause, not only the HTTP
+	// detail (docs/errors.md, section 2).
+	testing.expect_value(t, f.ended, Error{kind = .Network_Error, network_cause = net.Connection_Error.Protocol_Failed})
 }
 
 // A 101 hands the Stream back with the bytes that followed the request.
@@ -657,5 +663,5 @@ h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
 	testing.expect(t, f.user_kept, "request.user kept between calls")
 	testing.expect(t, !f.closed_seen, "a request that ended normally gets no closed call")
 	_, refused := h1_request_defer(&f.conn)
-	testing.expect_value(t, refused.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, refused.kind, Error_Kind.Not_Initialized)
 }
