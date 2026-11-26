@@ -122,7 +122,11 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, client_dial_more(&c).kind, Error_Kind.None)
 	testing.expect_value(t, len(c._conns), 1)
 
+	// An HTTP/2 connection that takes new streams (a draining one does not
+	// hold the requests back: client_dials_past_a_goaway).
 	dialing.state = .H2
+	dialing.h2._driver.engine_ready = true
+	testing.expect(t, h2_client_open_allowed(&dialing.h2))
 	testing.expect_value(t, client_dial_more(&c).kind, Error_Kind.None)
 	testing.expect_value(t, len(c._conns), 1)
 

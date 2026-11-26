@@ -42,6 +42,7 @@ H2E_Route :: enum {
 	Defer,
 	Hold,
 	Slow,
+	Goaway,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -145,6 +146,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Hold
 	case "/slow":
 		return .Slow
+	case "/goaway":
+		return .Goaway
 	}
 
 	return .Unknown
@@ -438,6 +441,15 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Hello:
 		if !q.responded && !h2e_respond(server, request, q, 200, 6) {
 			return .Done
+		}
+		_ = h2e_submit(q, 6, transmute([]u8)string("hello\n"))
+	case .Goaway:
+		// Answers, and sends GOAWAY: the connection takes no new request.
+		if !q.responded {
+			if !h2e_respond(server, request, q, 200, 6) {
+				return .Done
+			}
+			async.h2_server_shutdown(server, async.deadline_after(app.r, 2 * time.Second))
 		}
 		_ = h2e_submit(q, 6, transmute([]u8)string("hello\n"))
 	case .Echo, .Drain:

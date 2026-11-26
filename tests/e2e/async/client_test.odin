@@ -23,6 +23,10 @@ UC_Job :: struct {
 	body:     []u8,
 	// The exchange's deadline; zero is 15 seconds.
 	timeout:  time.Duration,
+	// Above zero: the job begins only once job after - 1 is done, and
+	// UC_Runner.gap after that.
+	after:    int,
+	ready_at: async.Deadline,
 	// Progress.
 	request:  async.Http_Request,
 	url:      [128]u8,
@@ -32,6 +36,8 @@ UC_Job :: struct {
 	head:     bool,
 	sent:     int,
 	done:     bool,
+	began:    time.Tick,
+	ended:    time.Tick,
 	// Results.
 	status:   int,
 	protocol: async.Protocol,
@@ -55,6 +61,10 @@ UC_Runner :: struct {
 	resumes:     int,
 	// Per client: resumes in which it asked to run again.
 	yields:      [UC_MAX_CLIENTS]int,
+	// Requests go to http://127.0.0.1 instead of https://synthetic.invalid.
+	cleartext:   bool,
+	// See UC_Job.after.
+	gap:         time.Duration,
 	done:        sync.Sema,
 }
 
@@ -123,6 +133,19 @@ uc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	all := true
 	for &j in run.jobs {
+		if !j.done && j.after > 0 && !j.begun {
+			if !run.jobs[j.after - 1].done {
+				all = false
+				continue
+			}
+			if j.ready_at == {} {
+				j.ready_at = async.deadline_after(run.r, run.gap)
+			}
+			if async.sleep_until_earlier(run.r, j.ready_at).kind == .Pending {
+				all = false
+				continue
+			}
+		}
 		if !j.done {
 			uc_step(run, &j)
 		}
@@ -156,9 +179,10 @@ uc_resume :: proc(data: rawptr) -> async.Resume_Result {
 uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 	c := &run.clients[j.client]
 	if !j.begun {
+		base := "http://127.0.0.1" if run.cleartext else "https://synthetic.invalid"
 		j.request = {
 			method = j.method,
-			url    = fmt.bprintf(j.url[:], "https://synthetic.invalid:%d%s", run.port, j.path),
+			url    = fmt.bprintf(j.url[:], "%s:%d%s", base, run.port, j.path),
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
@@ -168,6 +192,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 			return
 		}
 		j.begun = true
+		j.began = time.tick_now()
 	}
 	for j.sent < len(j.body) {
 		n, error := async.client_request_write(&j.x, j.body[j.sent:])
@@ -222,6 +247,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 }
 
 uc_end :: proc(j: ^UC_Job, error: async.Error) {
+	j.ended = time.tick_now()
 	j.error = error
 	j.protocol, j.bound = async.client_exchange_protocol(&j.x)
 	j.failure = async.client_exchange_failure(&j.x)
@@ -689,4 +715,48 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 	sync.mutex_unlock(&track.mutex)
 	testing.expectf(t, left == 0, "%d allocations left after every exchange was destroyed", left)
 	uc_site_stop(t, site)
+}
+
+// The server sends GOAWAY with its answer to /goaway while /hold stays open on
+// the same connection, which therefore drains for two seconds. The client
+// dials a new connection for the requests after the GOAWAY instead of leaving
+// them queued until the draining one is gone.
+@(test)
+client_dials_past_a_goaway :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}}}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/hold", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/goaway", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, after = 2},
+		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, after = 2},
+	}
+	run := UC_Runner {
+		port      = app.port,
+		configs   = configs[:],
+		jobs      = jobs[:],
+		cleartext = true,
+		// Time for the GOAWAY to reach the client.
+		gap       = 200 * time.Millisecond,
+	}
+	uc_run(t, &run, &r)
+	// /hold ends when the drain deadline resets it.
+	for &j, i in jobs[1:] {
+		took := time.tick_diff(j.began, j.ended)
+		testing.expectf(t, j.error.kind == .None && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
+		testing.expectf(t, string(j.received[:]) == "hello\n", "request %d: %q", i, string(j.received[:]))
+		testing.expectf(t, took < time.Second, "request %d took %v", i, took)
+	}
+	uc_free(&run)
+	sync.lock(&app.mu)
+	conns := app.conn_count
+	sync.unlock(&app.mu)
+	testing.expectf(t, conns >= 2, "connections: %d", conns)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }

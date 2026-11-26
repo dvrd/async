@@ -1085,7 +1085,13 @@ client_dial_more :: proc(c: ^Client) -> Error {
 		case .Idle, .Busy:
 			alive += 1
 		case .H2:
-			h2 = true
+			// Only a connection that still takes new streams (one that is
+			// merely full does) holds the requests back. One draining after a
+			// GOAWAY, closing or failed stays until its exchanges finish,
+			// while a replacement is dialed.
+			if h2_client_open_allowed(&conn.h2) {
+				h2 = true
+			}
 		}
 	}
 	for waiting > dialing {
