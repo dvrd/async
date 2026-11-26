@@ -13,6 +13,7 @@ import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async"
+import rt "shared:async/runtime"
 import "shared:async/quic"
 import "shared:async/quic/conn"
 import "shared:async/quic/harness"
@@ -1331,7 +1332,7 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 		},
 	}
 	assert(async.register(&r, &owner).kind == .None)
-	socket, se := async.bind_udp(&r, &owner, {net.IP4_Loopback, 0})
+	socket, se := rt.bind_udp(&r, &owner, {net.IP4_Loopback, 0})
 	assert(se.kind == .None)
 	node.socket = socket
 	assert(async.wake(&r, &owner) && async.start(&r).kind == .None && async.wait_idle(&r).kind == .None)

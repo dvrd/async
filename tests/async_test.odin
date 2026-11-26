@@ -31,28 +31,22 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	testing.expect(t, result == .Done)
 	testing.expect(t, destroy(&r).kind == .None)
 
-	// reactor.odin and the platform reactor files
-	directions: rt.Directions = Directions{.Read, Direction.Write}
-	testing.expect(t, card(directions) == 2)
-	_ = rt.reactor_kernel_init == reactor_kernel_init
-	_ = rt.reactor_now == reactor_now
+	state: rt.Task_State = Task_State.Done
+	testing.expect(t, state == .Done)
+	_ = rt.task_state == task_state
+	_ = rt.spawn == spawn
+	_ = rt.runtime_snapshot == runtime_snapshot
 
 	// resolver.odin
-	address, literal := dns_literal4("127.0.0.1")
-	testing.expect(t, literal && address == net.IP4_Address{127, 0, 0, 1})
 	family: rt.DNS_Family = DNS_Family.Both_A_First
 	testing.expect(t, family == .Both_A_First)
 	query: DNS_Query
 	_ = &query
 	_ = rt.begin_dns == begin_dns
-
-	// scheduler.odin
-	testing.expect(t, SCHEDULER_POLL_BUDGET == rt.SCHEDULER_POLL_BUDGET)
-	scheduler_error: rt.Scheduler_Error = Scheduler_Error.None
-	testing.expect(t, scheduler_error == .None)
+	_ = rt.finish_dns == finish_dns
+	_ = rt.begin_dns_connect == begin_dns_connect
 
 	// socket.odin
-	testing.expect(t, MAX_DATAGRAM_PAYLOAD == rt.MAX_DATAGRAM_PAYLOAD)
 	socket: rt.Socket = Socket{}
 	datagram: rt.Datagram_Socket = Datagram_Socket{}
 	probe: rt.Stream_Probe = Stream_Probe.Empty

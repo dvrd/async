@@ -46,8 +46,6 @@ DNS_Error	alias	rt.DNS_Error
 DNS_Family	alias	rt.DNS_Family
 DNS_Name	alias	rt.DNS_Name
 DNS_Query	alias	rt.DNS_Query
-DNS_RR	alias	rt.DNS_RR
-DNS_Region	alias	rt.DNS_Region
 DNS_Status	alias	rt.DNS_Status
 DNS_Workspace	alias	rt.DNS_Workspace
 Datagram_Socket	alias	rt.Datagram_Socket
@@ -59,9 +57,6 @@ Deferred	struct	struct
 Deferred_Producer	struct	struct
 Dial_Config	struct	struct
 Dial_TLS	struct	struct
-Direction	alias	rt.Direction
-Directions	alias	rt.Directions
-Driver	alias	rt.Driver
 Error	alias	rt.Error
 Error_Kind	alias	rt.Error_Kind
 Exchange_Body	alias	exchange_api.Exchange
@@ -132,7 +127,6 @@ Http_Request	alias	http_api.Request
 Http_Response_Head	alias	http_api.Response_Head
 Http_Status	alias	http_api.HTTP_Status
 Http_URL	alias	http_api.URL
-MAX_DATAGRAM_PAYLOAD	alias	rt.MAX_DATAGRAM_PAYLOAD
 Offload_Error	alias	offload_api.Error
 Offload_Handle	alias	offload_api.Handle
 Offload_Notification	alias	offload_api.Notification
@@ -148,18 +142,13 @@ QUIC_Reset_Error	alias	quic.Reset_Error
 QUIC_Reset_Secrets	alias	quic.Reset_Secrets
 QUIC_Retry_Token_Error	alias	quic.Retry_Token_Error
 QUIC_Retry_Tokens	alias	quic.Retry_Tokens
-Reactor	alias	rt.Reactor
-Ready_Event	alias	rt.Ready_Event
 Reserve_Metrics	alias	rt.Reserve_Metrics
 Resolve	struct	struct
 Resume_Result	alias	rt.Resume_Result
 Root_Pool	alias	tls_api.Root_Pool
 Runtime	alias	rt.Runtime
 Runtime_Snapshot	alias	rt.Runtime_Snapshot
-SCHEDULER_POLL_BUDGET	alias	rt.SCHEDULER_POLL_BUDGET
 STREAM_DEFAULT_STAGING	const	16 * mem.Kilobyte
-Scheduler	alias	rt.Scheduler
-Scheduler_Error	alias	rt.Scheduler_Error
 Scope_Tree	alias	budget.Scope_Tree
 Server	struct	struct
 Server_Config	struct	struct
@@ -171,7 +160,6 @@ Session	alias	tls_api.Session
 Session_Cache	alias	tls_api.Session_Cache
 Signal	alias	signal_api.Signal
 Socket	alias	rt.Socket
-Socket_Kind	alias	rt.Socket_Kind
 Stream	struct	struct
 Stream_Config	struct	struct
 Stream_Kind	enum	enum
@@ -201,31 +189,17 @@ WS_Session	struct	struct
 WS_Stats	struct	struct
 WS_Tunnel	union	union
 WS_Upgrade_Error	alias	websocket_api.Upgrade_Error
-Waiter	alias	rt.Waiter
-_scheduler_destroy	alias	rt._scheduler_destroy
-_scheduler_driver_awake	alias	rt._scheduler_driver_awake
-_scheduler_init	alias	rt._scheduler_init
-_scheduler_join	alias	rt._scheduler_join
-_scheduler_register_locked	alias	rt._scheduler_register_locked
-_scheduler_request_stop	alias	rt._scheduler_request_stop
-_scheduler_run_current	alias	rt._scheduler_run_current
-_scheduler_set_driver	alias	rt._scheduler_set_driver
-_scheduler_start	alias	rt._scheduler_start
-_scheduler_unregister_locked	alias	rt._scheduler_unregister_locked
-_scheduler_wake	alias	rt._scheduler_wake
 accept	alias	rt.accept
 accept_tcp	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Config) -> Error
 accept_tls_begin	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, deadline: Deadline = {}) -> Error
 accept_tls_finish	proc	proc(s: ^Stream) -> Error
 address_public_only	proc	proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool
 adopt	alias	rt.adopt
-adopt_socket	alias	rt.adopt_socket
 adopt_udp	alias	rt.adopt_udp
 alt_svc_parse	alias	http.alt_svc_parse
 begin_connect	alias	rt.begin_connect
 begin_dns	alias	rt.begin_dns
 begin_dns_connect	alias	rt.begin_dns_connect
-bind_udp	alias	rt.bind_udp
 body_decoder_destroy	proc	proc(d: ^Body_Decoder)
 body_decoder_init	proc	proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Error
 body_decoder_step	proc	proc(
@@ -264,12 +238,10 @@ budget_same_scope	alias	budget.same_scope
 budget_scope_of	alias	budget.scope_of
 budget_snapshot	alias	budget.snapshot
 budget_stats	alias	budget.stats
-callback_transport_supported	alias	rt.callback_transport_supported
 cancel	alias	rt.cancel
 cancelled	alias	rt.cancelled
 capacity	alias	rt.capacity
 check_stream_owner	alias	rt.check_stream_owner
-clear_wait_locked	alias	rt.clear_wait_locked
 client_begin	proc	proc(c: ^Client, task: ^Task, config: Client_Config) -> Error
 client_cancel	proc	proc(c: ^Client) -> Resume_Result
 client_close	proc	proc(c: ^Client, deadline: Deadline) -> Error
@@ -288,20 +260,13 @@ client_response_trailers	proc	proc(x: ^Client_Exchange) -> []Http_Header
 client_resume	proc	proc(c: ^Client) -> Resume_Result
 close	alias	rt.close
 close_connect	alias	rt.close_connect
-close_datagram	alias	rt.close_datagram
 close_dns	alias	rt.close_dns
 close_dns_connect	alias	rt.close_dns_connect
-close_slot_locked	alias	rt.close_slot_locked
-close_socket_kind	alias	rt.close_socket_kind
 close_stream	alias	rt.close_stream
 coding_encode_smaller	proc	proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false) -> []u8
 coding_negotiate	proc	proc(accept_encoding: string, offered := bit_set[Coding]{.Gzip, .Brotli}) -> Coding
 coding_token	alias	http_api.content_coding_token
 connect_bound_endpoint	alias	rt.connect_bound_endpoint
-connect_native_begin	alias	rt.connect_native_begin
-connect_native_poll	alias	rt.connect_native_poll
-connect_operation_deadline	alias	rt.connect_operation_deadline
-connect_supported	alias	rt.connect_supported
 credential_store_destroy	proc	proc(s: ^Credential_Store) -> Credential_Error
 credential_store_from_pem	proc	proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, Credential_Error)
 deadline_after	alias	rt.deadline_after
@@ -310,7 +275,6 @@ deadline_from_tick	proc	proc(r: ^Runtime, t: time.Tick) -> Deadline
 deadline_from_time	proc	proc(r: ^Runtime, t: time.Time) -> Deadline
 deadline_to_tick	proc	proc(r: ^Runtime, d: Deadline) -> time.Tick
 deadline_to_time	proc	proc(r: ^Runtime, d: Deadline) -> time.Time
-deadline_token	alias	rt.deadline_token
 deadline_valid	alias	rt.deadline_valid
 deferred_begin	proc	proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error
 deferred_complete	proc	proc(p: ^Deferred_Producer) -> bool
@@ -321,29 +285,7 @@ deferred_producer_release	proc	proc(p: ^Deferred_Producer)
 destroy	alias	rt.destroy
 dial_begin	proc	proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error
 dial_finish	proc	proc(s: ^Stream) -> Error
-dns_close_locked	alias	rt.dns_close_locked
-dns_connect_failure	alias	rt.dns_connect_failure
-dns_decode	alias	rt.dns_decode
-dns_encode	alias	rt.dns_encode
-dns_equal	alias	rt.dns_equal
-dns_host	alias	rt.dns_host
-dns_label_byte	alias	rt.dns_label_byte
-dns_literal4	alias	rt.dns_literal4
-dns_literal6	alias	rt.dns_literal6
-dns_lower	alias	rt.dns_lower
-dns_open	alias	rt.dns_open
-dns_open_server	alias	rt.dns_open_server
-dns_overlap	alias	rt.dns_overlap
-dns_put16	alias	rt.dns_put16
-dns_read_name	alias	rt.dns_read_name
-dns_region	alias	rt.dns_region
 dns_results	alias	rt.dns_results
-dns_retry	alias	rt.dns_retry
-dns_rr	alias	rt.dns_rr
-dns_server_failure	alias	rt.dns_server_failure
-dns_terminal	alias	rt.dns_terminal
-dns_u16	alias	rt.dns_u16
-dns_workspace_valid	alias	rt.dns_workspace_valid
 error_from_net	proc	proc(e: net.Network_Error) -> Error
 error_from_tls	proc	proc(e: TLS_Error) -> Error
 exchange_cancel	alias	exchange_api.cancel
@@ -481,7 +423,6 @@ init	alias	rt.init
 is_current_task	alias	rt.is_current_task
 join	alias	rt.join
 listen	alias	rt.listen
-lookup_socket_locked	alias	rt.lookup_socket_locked
 offload_cancel	alias	offload_api.cancel
 offload_cancelled	alias	offload_api.cancelled
 offload_destroy	alias	offload_api.destroy
@@ -492,12 +433,10 @@ offload_release	alias	offload_api.release
 offload_shutdown	alias	offload_api.shutdown
 offload_submit_deferred	proc	proc(
 offload_submit_scoped	alias	offload_api.submit_scoped
-operation_socket	alias	rt.operation_socket
 owned_allocate	alias	owned_api.allocate
 owned_copy_bounded	alias	owned_api.copy_bounded
 owned_destroy	alias	owned_api.destroy
 owned_move	alias	owned_api.move
-owned_socket_locked	alias	rt.owned_socket_locked
 owned_take_dynamic	alias	owned_api.take_dynamic
 owned_valid	alias	owned_api.valid
 pin_current_task	alias	rt.pin_current_task
@@ -509,28 +448,9 @@ quic_reset_secrets_rotate	alias	quic.reset_secrets_rotate
 quic_retry_tokens_destroy	alias	quic.retry_tokens_destroy
 quic_retry_tokens_init	alias	quic.retry_tokens_init
 quic_retry_tokens_rotate	alias	quic.retry_tokens_rotate
-reactor_destroy	alias	rt.reactor_destroy
-reactor_init	alias	rt.reactor_init
-reactor_interrupt	alias	rt.reactor_interrupt
-reactor_kernel_attach	alias	rt.reactor_kernel_attach
-reactor_kernel_destroy	alias	rt.reactor_kernel_destroy
-reactor_kernel_init	alias	rt.reactor_kernel_init
-reactor_kernel_interrupt	alias	rt.reactor_kernel_interrupt
-reactor_kernel_wait	alias	rt.reactor_kernel_wait
-reactor_now	alias	rt.reactor_now
-reactor_poll	alias	rt.reactor_poll
-reactor_prepare_task	alias	rt.reactor_prepare_task
-reactor_release_task	alias	rt.reactor_release_task
-reactor_release_task_locked	alias	rt.reactor_release_task_locked
-reactor_sleep	alias	rt.reactor_sleep
-reactor_wait_locked	alias	rt.reactor_wait_locked
 read	alias	rt.read
-receive_udp	alias	rt.receive_udp
-receive_udp_metadata	alias	rt.receive_udp_metadata
 register	alias	rt.register
 register_group	alias	rt.register_group
-remove_deadline_locked	alias	rt.remove_deadline_locked
-remove_timer_locked	alias	rt.remove_timer_locked
 request_allocator	proc	proc(r: ^Server_Request) -> mem.Allocator
 request_authority	proc	proc(r: ^Server_Request) -> string
 request_body_read	proc	proc(r: ^Server_Request, buffer: []u8) -> (int, Error)
@@ -569,8 +489,6 @@ scope_tree_connection_allocator	alias	budget.scope_tree_connection_allocator
 scope_tree_open_connection	alias	budget.scope_tree_open_connection
 scope_tree_open_operation	alias	budget.scope_tree_open_operation
 scope_tree_share_connection	alias	budget.scope_tree_share_connection
-send_udp	alias	rt.send_udp
-send_udp_ecn	alias	rt.send_udp_ecn
 server_begin	proc	proc(s: ^Server, task: ^Task, config: Server_Config, handler: Handler, user: rawptr) -> Error
 server_cancel	proc	proc(s: ^Server) -> Resume_Result
 server_destroy	proc	proc(s: ^Server)
@@ -582,8 +500,6 @@ server_ticket_keys_close	alias	tls_api.server_ticket_keys_close
 server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 server_websocket_accept	proc	proc(
-set_option	alias	rt.set_option
-set_wait_deadline_locked	alias	rt.set_wait_deadline_locked
 shutdown	alias	rt.shutdown
 signal_create	alias	signal_api.create
 signal_detach	alias	signal_api.detach
@@ -592,7 +508,6 @@ signal_retain	alias	signal_api.retain
 signal_wake	alias	signal_api.wake
 sleep_until	alias	rt.sleep_until
 sleep_until_earlier	alias	rt.sleep_until_earlier
-socket_admission_locked	alias	rt.socket_admission_locked
 spawn	alias	rt.spawn
 start	alias	rt.start
 stream_abort	proc	proc(s: ^Stream)
@@ -606,20 +521,11 @@ stream_quiescent	proc	proc(s: ^Stream) -> bool
 stream_read	proc	proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error)
 stream_tls_error	proc	proc(s: ^Stream) -> TLS_Error
 stream_wait	proc	proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error
-stream_wait_locked	alias	rt.stream_wait_locked
 stream_write	proc	proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 task_state	alias	rt.task_state
-udp_bound_endpoint	alias	rt.udp_bound_endpoint
-udp_disable_fragmentation	alias	rt.udp_disable_fragmentation
-udp_enable_ecn	alias	rt.udp_enable_ecn
-udp_fragmentation_policy	alias	rt.udp_fragmentation_policy
-udp_fragmentation_policy_locked	alias	rt.udp_fragmentation_policy_locked
-udp_set_option	alias	rt.udp_set_option
-udp_supported	alias	rt.udp_supported
 unregister	alias	rt.unregister
 wait_datagram	alias	rt.wait_datagram
 wait_idle	alias	rt.wait_idle
-wait_socket	alias	rt.wait_socket
 wait_stream	alias	rt.wait_stream
 wake	alias	rt.wake
 worker_thread_active	alias	rt.worker_thread_active

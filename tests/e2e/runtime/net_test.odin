@@ -8,6 +8,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
+import rt "shared:async/runtime"
 
 connect_listener :: proc(address: net.Address) -> (net.TCP_Socket, net.Endpoint) {
 	socket, error := net.listen_tcp({address, 0})
@@ -483,7 +484,7 @@ udp_cannot_be_used_through_tcp_operations :: proc(t: ^testing.T) {
 	}
 
 	assert(async.register(&r, &task).kind == .None)
-	v.socket, _ = async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+	v.socket, _ = rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	async.wake(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
@@ -521,7 +522,7 @@ udp_ipv6_roundtrip_empty_and_truncation :: proc(t: ^testing.T) {
 			v := cast(^State)p
 
 			if !v.writing {
-				n, source, error := async.receive_udp(v.socket, v.buffer[:])
+				n, source, error := rt.receive_udp(v.socket, v.buffer[:])
 
 				if error.kind == .Pending {
 					return .Waiting
@@ -539,7 +540,7 @@ udp_ipv6_roundtrip_empty_and_truncation :: proc(t: ^testing.T) {
 				v.writing = true
 			}
 
-			n, error := async.send_udp(v.socket, v.source, v.buffer[:v.size])
+			n, error := rt.send_udp(v.socket, v.source, v.buffer[:v.size])
 
 			if error.kind == .Pending {
 				return .Waiting
@@ -554,8 +555,8 @@ udp_ipv6_roundtrip_empty_and_truncation :: proc(t: ^testing.T) {
 	}
 
 	assert(async.register(&r, &task).kind == .None)
-	v.socket, _ = async.bind_udp(&r, &task, {net.IP6_Loopback, 0})
-	target, ee := async.udp_bound_endpoint(v.socket)
+	v.socket, _ = rt.bind_udp(&r, &task, {net.IP6_Loopback, 0})
+	target, ee := rt.udp_bound_endpoint(v.socket)
 	assert(ee.kind == .None)
 	async.wake(&r, &task)
 	async.start(&r)
@@ -621,7 +622,7 @@ udp_preserves_messages_sources_truncation_and_empty_payloads :: proc(t: ^testing
 			v := cast(^State)p
 
 			if !v.writing {
-				n, peer, error := async.receive_udp(v.socket, v.buffer[:])
+				n, peer, error := rt.receive_udp(v.socket, v.buffer[:])
 
 				if error.kind == .Pending {
 					return .Waiting
@@ -652,7 +653,7 @@ udp_preserves_messages_sources_truncation_and_empty_payloads :: proc(t: ^testing
 				data = nil
 			}
 
-			n, error := async.send_udp(v.socket, v.peer, data)
+			n, error := rt.send_udp(v.socket, v.peer, data)
 
 			if error.kind == .Pending {
 				return .Waiting
@@ -667,10 +668,10 @@ udp_preserves_messages_sources_truncation_and_empty_payloads :: proc(t: ^testing
 	}
 
 	assert(async.register(&r, &task).kind == .None)
-	socket, error := async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+	socket, error := rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(error.kind == .None)
 	v.socket = socket
-	ep, ee := async.udp_bound_endpoint(socket)
+	ep, ee := rt.udp_bound_endpoint(socket)
 	assert(ee.kind == .None)
 	async.wake(&r, &task)
 	async.start(&r)
@@ -738,7 +739,7 @@ udp_deadline_cancel_and_shutdown_close_owned_socket :: proc(t: ^testing.T) {
 				v := cast(^State)p
 				v.calls += 1
 				buffer: [8]u8
-				_, _, error := async.receive_udp(v.socket, buffer[:], v.deadline)
+				_, _, error := rt.receive_udp(v.socket, buffer[:], v.deadline)
 
 				if error.kind == .Pending {
 					return .Waiting
@@ -755,7 +756,7 @@ udp_deadline_cancel_and_shutdown_close_owned_socket :: proc(t: ^testing.T) {
 		}
 
 		assert(async.register(&r, &task).kind == .None)
-		v.socket, _ = async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+		v.socket, _ = rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 
 		if mode == 0 {
 			v.deadline = async.deadline_after(&r, 30 * time.Millisecond)
@@ -807,7 +808,7 @@ udp_rejected_adoption_closes_descriptor_and_bad_arguments_do_no_io :: proc(t: ^t
 	}
 
 	assert(async.register(&r, &task).kind == .None)
-	socket, error := async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+	socket, error := rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(error.kind == .None)
 	defer async.close(socket)
 	rejected, rejected_endpoint := udp_peer()
@@ -816,12 +817,12 @@ udp_rejected_adoption_closes_descriptor_and_bad_arguments_do_no_io :: proc(t: ^t
 	// Another test may already hold the descriptor number: only the socket bound here must be gone.
 	reused, cause := net.bound_endpoint(rejected)
 	testing.expect(t, cause != .None || reused != rejected_endpoint)
-	_, _, error = async.receive_udp(socket, nil)
+	_, _, error = rt.receive_udp(socket, nil)
 	testing.expect_value(t, error.kind, .Invalid_Config)
-	too_large: [async.MAX_DATAGRAM_PAYLOAD + 1]u8
-	_, error = async.send_udp(socket, {net.IP4_Loopback, 1}, too_large[:])
+	too_large: [rt.MAX_DATAGRAM_PAYLOAD + 1]u8
+	_, error = rt.send_udp(socket, {net.IP4_Loopback, 1}, too_large[:])
 	testing.expect_value(t, error.kind, .Invalid_Config)
-	_, error = async.send_udp(socket, {net.IP4_Loopback, 0}, nil)
+	_, error = rt.send_udp(socket, {net.IP4_Loopback, 0}, nil)
 	testing.expect_value(t, error.kind, .Invalid_Config)
 }
 
@@ -835,19 +836,19 @@ udp_wrong_owner_capacity_and_stale_handles :: proc(t: ^testing.T) {
 	}
 
 	assert(async.register(&r, &task).kind == .None)
-	socket, error := async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+	socket, error := rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(error.kind == .None)
-	_, error = async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+	_, error = rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	testing.expect_value(t, error.kind, .Capacity)
 	buffer: [8]u8
-	_, _, error = async.receive_udp(socket, buffer[:])
+	_, _, error = rt.receive_udp(socket, buffer[:])
 	testing.expect_value(t, error.kind, .Wrong_Task)
 	peer, ep := udp_peer()
 	defer net.close(peer)
-	_, error = async.send_udp(socket, ep, buffer[:])
+	_, error = rt.send_udp(socket, ep, buffer[:])
 	testing.expect_value(t, error.kind, .Wrong_Task)
 	testing.expect_value(t, async.close(socket).kind, .None)
-	replacement, re := async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+	replacement, re := rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(re.kind == .None)
 	testing.expect_value(t, async.close(socket).kind, .Closed)
 	testing.expect_value(t, async.close(replacement).kind, .None)
@@ -871,7 +872,7 @@ udp_burst_readiness_before_and_after_parking :: proc(t: ^testing.T) {
 			resume = proc(p: rawptr) -> async.Resume_Result {
 				v := cast(^State)p
 				buffer: [8]u8
-				n, _, error := async.receive_udp(v.socket, buffer[:])
+				n, _, error := rt.receive_udp(v.socket, buffer[:])
 
 				if error.kind == .Pending {
 					return .Waiting
@@ -885,8 +886,8 @@ udp_burst_readiness_before_and_after_parking :: proc(t: ^testing.T) {
 		}
 
 		assert(async.register(&r, &task).kind == .None)
-		v.socket, _ = async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
-		ep, error := async.udp_bound_endpoint(v.socket)
+		v.socket, _ = rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+		ep, error := rt.udp_bound_endpoint(v.socket)
 		assert(error.kind == .None)
 		peer, _ := udp_peer()
 
@@ -945,7 +946,7 @@ udp_metadata_ipv6_roundtrip_empty_and_truncation :: proc(t: ^testing.T) {
 			v := cast(^State)p
 
 			if !v.writing {
-				n, source, metadata, error := async.receive_udp_metadata(v.socket, v.buffer[:])
+				n, source, metadata, error := rt.receive_udp_metadata(v.socket, v.buffer[:])
 
 				if error.kind == .Pending {
 					return .Waiting
@@ -963,7 +964,7 @@ udp_metadata_ipv6_roundtrip_empty_and_truncation :: proc(t: ^testing.T) {
 				v.writing = true
 			}
 
-			n, error := async.send_udp_ecn(v.socket, v.source, v.buffer[:v.size], .ECT_0)
+			n, error := rt.send_udp_ecn(v.socket, v.source, v.buffer[:v.size], .ECT_0)
 
 			if error.kind == .Pending {
 				return .Waiting
@@ -978,10 +979,10 @@ udp_metadata_ipv6_roundtrip_empty_and_truncation :: proc(t: ^testing.T) {
 	}
 
 	assert(async.register(&r, &task).kind == .None)
-	v.socket, _ = async.bind_udp(&r, &task, {net.IP6_Loopback, 0})
-	enabled, enable_error := async.udp_enable_ecn(v.socket, .IP6)
+	v.socket, _ = rt.bind_udp(&r, &task, {net.IP6_Loopback, 0})
+	enabled, enable_error := rt.udp_enable_ecn(v.socket, .IP6)
 	assert(enabled && enable_error.kind == .None)
-	target, ee := async.udp_bound_endpoint(v.socket)
+	target, ee := rt.udp_bound_endpoint(v.socket)
 	assert(ee.kind == .None)
 	async.wake(&r, &task)
 	async.start(&r)
@@ -1033,7 +1034,7 @@ udp_metadata_deadline_cancel_and_shutdown :: proc(t: ^testing.T) {
 				v := cast(^State)p
 				v.calls += 1
 				buffer: [8]u8
-				_, _, _, error := async.receive_udp_metadata(v.socket, buffer[:], v.deadline)
+				_, _, _, error := rt.receive_udp_metadata(v.socket, buffer[:], v.deadline)
 
 				if error.kind == .Pending {
 					return .Waiting
@@ -1050,7 +1051,7 @@ udp_metadata_deadline_cancel_and_shutdown :: proc(t: ^testing.T) {
 		}
 
 		assert(async.register(&r, &task).kind == .None)
-		v.socket, _ = async.bind_udp(&r, &task, {net.IP4_Loopback, 0})
+		v.socket, _ = rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 
 		if mode == 0 {
 			v.deadline = async.deadline_after(&r, 30 * time.Millisecond)

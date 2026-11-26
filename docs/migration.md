@@ -2,6 +2,33 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## The root covers the common case (plan 034)
+
+`shared:async` names every type that a public root declaration uses, and its alias list no longer carries the runtime's internals. Nothing became private: every moved name is still public in `shared:async/runtime`, which a host that drives the reactor, the scheduler or raw UDP imports beside `shared:async` (`import rt "shared:async/runtime"`, then `rt.bind_udp`). Saba and surf used none of the moved names when this was written. `api/async.txt` lists every public root name; `task test` fails when the tree differs from it, and `task api:update` rewrites it.
+
+### New root names
+
+| Root name | Aliases | Used by |
+| --- | --- | --- |
+| `H2_Engine_Error` | `http/v2` `Error` | `H2_Failure.engine` |
+| `H3_Client_Error` | `http/v3` `Client_Error` | `H3_Failure.client` |
+| `WS_Frame_Error`, `WS_Message_Error`, `WS_Upgrade_Error` | `websocket` `Frame_Error`, `Message_Error`, `Upgrade_Error` | `WS_Close`, `WS_Refusal`, `ws_dial_failure` |
+
+### Moved to `shared:async/runtime`
+
+The same names, now reached as `rt.<name>` through `shared:async/runtime`:
+
+| Group | Names |
+| --- | --- |
+| Reactor | `Direction`, `Directions`, `Socket_Kind`, `Waiter`, `Reactor`, `Ready_Event`, `reactor_init`, `reactor_now`, `deadline_token`, `remove_deadline_locked`, `set_wait_deadline_locked`, `clear_wait_locked`, `remove_timer_locked`, `reactor_prepare_task`, `close_slot_locked`, `reactor_release_task_locked`, `reactor_release_task`, `reactor_wait_locked`, `reactor_sleep`, `reactor_interrupt`, `reactor_poll`, `reactor_destroy` |
+| Kernel | `reactor_kernel_init`, `reactor_kernel_attach`, `reactor_kernel_interrupt`, `reactor_kernel_wait`, `reactor_kernel_destroy` |
+| DNS internals and wire codec | `DNS_Region`, `dns_region`, `dns_overlap`, `dns_workspace_valid`, `dns_literal4`, `dns_literal6`, `dns_terminal`, `dns_open`, `dns_open_server`, `dns_server_failure`, `dns_retry`, `dns_close_locked`, `dns_u16`, `dns_put16`, `dns_lower`, `dns_label_byte`, `dns_equal`, `dns_host`, `dns_read_name`, `dns_encode`, `DNS_RR`, `dns_rr`, `dns_decode`, `dns_connect_failure` |
+| Scheduler | `Scheduler_Error`, `SCHEDULER_POLL_BUDGET`, `Driver`, `Scheduler`, `_scheduler_init`, `_scheduler_register_locked`, `_scheduler_unregister_locked`, `_scheduler_wake`, `_scheduler_start`, `_scheduler_set_driver`, `_scheduler_driver_awake`, `_scheduler_run_current`, `_scheduler_request_stop`, `_scheduler_join`, `_scheduler_destroy` |
+| Socket internals and platform probes | `adopt_socket`, `lookup_socket_locked`, `owned_socket_locked`, `operation_socket`, `wait_socket`, `close_datagram`, `close_socket_kind`, `set_option`, `socket_admission_locked`, `connect_operation_deadline`, `udp_fragmentation_policy_locked`, `stream_wait_locked`, `connect_supported`, `connect_native_begin`, `connect_native_poll`, `callback_transport_supported`, `udp_supported` |
+| Raw UDP | `bind_udp`, `receive_udp`, `send_udp`, `udp_bound_endpoint`, `udp_set_option`, `receive_udp_metadata`, `send_udp_ecn`, `udp_enable_ecn`, `udp_disable_fragmentation`, `udp_fragmentation_policy`, `MAX_DATAGRAM_PAYLOAD` |
+
+`Datagram_Socket`, `adopt_udp`, `wait_datagram`, `DNS_Status`, `Task_State`, `DEFAULT_CONFIG`, `Stream_Probe` and the diagnostics `reserve_measured`, `Reserve_Metrics`, `runtime_snapshot` and `Runtime_Snapshot` stay in the root.
+
 ## Helpers and re-exports (plan 025)
 
 Nothing is removed. `shared:async` now re-exports the budget, owned, signal and offload names Saba and surf use, and carries the patterns both wire by hand. A file can drop its `shared:async/budget`, `owned`, `signal` and `offload` imports once every call goes through `async.`.
@@ -304,7 +331,7 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 
 | Import (files) | Names used | In `shared:async` |
 | --- | --- | --- |
-| `shared:async` (Saba core, upstream, websocket, development; surf async, websocket_async) | `Deadline`, `Error`, `Resume_Result`, `Runtime`, `Socket`, `Task`, `Connecting_Socket`, the `DNS_*` types, `accept`, `adopt`, `begin_connect`, `begin_dns`, `begin_dns_connect`, `bound_endpoint`, `cancelled`, `close`, `close_dns`, `close_dns_connect`, `deadline_after`, `destroy`, `dns_results`, `finish_connect`, `finish_dns`, `finish_dns_connect`, `init`, `is_current_task`, `listen`, `pin_current_task`, `prepare_dns_ids`, `read`, `register`, `register_group`, `reserve`, `retire_group_unstarted`, `run`, `shutdown`, `sleep_until`, `sleep_until_earlier`, `spawn`, `unregister`, `wait_stream`, `wake`, `worker_thread_active`, `write` | already the root |
+| `shared:async` (Saba core, upstream, websocket, development; surf async, websocket_async) | `Deadline`, `Error`, `Resume_Result`, `Runtime`, `Socket`, `Task`, `Connecting_Socket`, `DNS_Family`, `DNS_Status`, `DNS_Error`, `DNS_Config`, `DNS_Workspace`, `DNS_Query`, `DNS_Name`, `DNS_Connect`, `accept`, `adopt`, `begin_connect`, `begin_dns`, `begin_dns_connect`, `bound_endpoint`, `cancelled`, `close`, `close_dns`, `close_dns_connect`, `deadline_after`, `destroy`, `dns_results`, `finish_connect`, `finish_dns`, `finish_dns_connect`, `init`, `is_current_task`, `listen`, `pin_current_task`, `prepare_dns_ids`, `read`, `register`, `register_group`, `reserve`, `retire_group_unstarted`, `run`, `shutdown`, `sleep_until`, `sleep_until_earlier`, `spawn`, `unregister`, `wait_stream`, `wake`, `worker_thread_active`, `write` | already the root |
 | `shared:async/budget` (surf async/client, coordinator, pool, redirect, session, stream/stream, buffered, http) | `Allocator_Error`, `Binding`, `Cost`, `Error`, `Lease`, `Scope`, `Snapshot`, `allocate`, `allocation_info`, `allocator`, `allocator_scope`, `binding_release`, `cost_of`, `covers`, `create`, `is_managed_allocator`, `phase_of`, `release`, `release_scope`, `reserve`, `retain_allocator`, `retain_scope`, `same_root`, `scope_of`, `snapshot` | `Budget_<Type>`, `budget_<name>`; `create` is `budget_binding_create` |
 | `shared:async/sync/budget`, pre-019 path (Saba assets, core, upstream, websocket) | `Error`, `Lease`, `Limits`, `MAX_DEPTH`, `Scope`, `Snapshot`, `close`, `covers`, `create_child`, `create_root`, `managed`, `release`, `release_scope`, `reserve`, `retain_scope`, `same_scope`, `snapshot` | `Budget_<Type>`, `BUDGET_MAX_DEPTH`, `budget_<name>` |
 | `shared:async/mem/budget`, pre-019 path (Saba assets, core/server, http2, http3, websocket) | `Binding`, `allocator`, `allocator_scope`, `create`, `is_managed_allocator`, `release`, `stats` | `Budget_Binding`, `budget_allocator`, `budget_allocator_scope`, `budget_binding_create`, `budget_is_managed_allocator`, `budget_binding_release`, `budget_stats` |
