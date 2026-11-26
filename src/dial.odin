@@ -141,3 +141,9 @@ Address_Policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) ->
 address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
 	unimplemented()
 }
+
+// Ends a dial's DNS query and connect attempt. Dialing arrives with dial_begin;
+// until then a Stream has no dial state to release.
+@(private)
+stream_dial_release :: proc(s: ^Stream) {
+}

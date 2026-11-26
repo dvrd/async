@@ -604,8 +604,9 @@ unit_directory :: proc(owner: string) -> string {
 
 // e2e_directory holds the integration suite of a package: tests over its
 // public interface with real sockets, threads and processes.
+// The root package's suite is tests/e2e/async.
 e2e_directory :: proc(owner: string) -> string {
-	return strings.concatenate({"tests/e2e/", owner})
+	return strings.concatenate({"tests/e2e/", owner if owner != "" else "async"})
 }
 odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 	names: [dynamic]string

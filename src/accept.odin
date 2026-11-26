@@ -3,7 +3,12 @@ package async
 // Accepting: a Stream over a socket the runtime already accepted and adopted,
 // plain or with a non-blocking TLS server handshake.
 
+import "core:mem"
 import "core:time"
+import bridge "connection"
+import tls_api "tls"
+import tls_credentials "tls/credentials"
+import credential_store "tls/credentials/store"
 
 // What a TLS server Stream offers. Everything borrowed must outlive the Stream.
 Accept_TLS_Config :: struct {
@@ -29,7 +34,29 @@ Accept_TLS_Config :: struct {
 // A plain TCP Stream over socket. task is the task running this call and owns
 // socket (adopt). Nothing is exchanged; the Stream is open on return.
 accept_tcp :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Config) -> Error {
-	unimplemented()
+	if error := stream_begin_check(s, task); error.kind != .None {
+		return error
+	}
+	settings, valid := stream_config(task.runtime, config)
+	if !valid {
+		return {kind = .Invalid_Config}
+	}
+	if error := check_stream_owner(socket); error.kind != .None {
+		return error
+	}
+	s^ = {
+		kind       = .TCP,
+		_self      = s,
+		_runtime   = task.runtime,
+		_task      = task,
+		_socket    = socket,
+		_phase     = .Open,
+		_allocator = settings.allocator,
+		_config    = settings,
+		_resume    = .Yield,
+	}
+
+	return {}
 }
 
 // Starts a TLS server handshake over socket. task is the task running this call,
@@ -37,7 +64,94 @@ accept_tcp :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Confi
 // handshake_timeout). On success the Stream owns socket; on failure the socket
 // is still the caller's.
 accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, deadline: Deadline = {}) -> Error {
-	unimplemented()
+	if error := stream_begin_check(s, task); error.kind != .None {
+		return error
+	}
+	r := task.runtime
+	settings, valid := stream_config(r, config.stream)
+	if !valid || config.store == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
+		return {kind = .Invalid_Config}
+	}
+	if config.handshake_timeout < 0 || config.close_timeout < 0 {
+		return {kind = .Invalid_Config}
+	}
+	if error := check_stream_owner(socket); error.kind != .None {
+		return error
+	}
+	s^ = {
+		kind       = .TLS_Server,
+		_self      = s,
+		_runtime   = r,
+		_task      = task,
+		_socket    = socket,
+		_phase     = .Handshaking,
+		_allocator = settings.allocator,
+		_config    = settings,
+		_resume    = .Yield,
+	}
+
+	if error := stream_tls_new(s); error.kind != .None {
+		stream_unwind(s)
+		return error
+	}
+	if error := stream_bind(s); error.kind != .None {
+		stream_unwind(s)
+		return error
+	}
+	t, b := s._tls, s._bridge
+	allocation: mem.Allocator_Error
+	t.server, allocation = new(tls_api.Server_Async_Conn, s._allocator)
+
+	if allocation != nil {
+		stream_unwind(s)
+		return {kind = .Allocation_Failed, allocation_cause = allocation}
+	}
+
+	// Lifted from Saba's tls_begin (src/core/connection.odin:817-891).
+	server := tls_api.Server_Async_Config {
+		store = config.store,
+		handshake_timeout = config.handshake_timeout,
+		close_timeout = config.close_timeout,
+		max_owned_bytes = config.max_owned_bytes,
+		max_handshake_records = config.max_handshake_records,
+		parameters = {alpn_protocols = config.alpn, require_alpn = config.require_alpn},
+		handshake = {client_auth = config.client_auth, tickets = config.tickets},
+	}
+
+	if failure := tls_api.server_async_server(
+		t.server,
+		bridge.stream(&b.transport),
+		bridge.executor(&b.executor),
+		server,
+		s._allocator,
+	); failure != nil {
+		free(t.server, s._allocator)
+		t.server = nil
+		stream_unwind(s)
+		return error_from_tls(failure) if failure != tls_api.General_Error.Invalid_Config else Error{kind = .Invalid_Config}
+	}
+	t.server_handshake = {
+		callback  = stream_server_handshake_done,
+		user_data = s,
+	}
+	duration := config.handshake_timeout if config.handshake_timeout > 0 else STREAM_DEFAULT_HANDSHAKE
+	s._deadline = deadline_after(r, duration)
+	if deadline != {} && deadline.at < s._deadline.at {
+		s._deadline = deadline
+	}
+
+	// The handshake's raw reads and writes end at its deadline too.
+	if error := bridge.set_request_budget(&b.executor, s._deadline); error.kind != .None {
+		stream_unwind(s)
+		return error
+	}
+	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, bridge.wall_budget(&b.executor));
+	   failure != nil {
+		stream_unwind(s)
+		return error_from_tls(failure)
+	}
+
+	return {}
 }
 
 // Advances the handshake. Call it after stream_drive on each resume until it
@@ -46,18 +160,84 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 // holds the negotiated ALPN protocol and stream_peer the client identity. A
 // TLS failure is .Network_Error; stream_tls_error has the alert.
 accept_tls_finish :: proc(s: ^Stream) -> Error {
-	unimplemented()
+	if !stream_valid(s) || s.kind != .TLS_Server {
+		return {kind = .Invalid_Config}
+	}
+	if s._phase != .Handshaking {
+		return stream_phase_error(s)
+	}
+	t, b := s._tls, s._bridge
+
+	if !t.handshake_done {
+		if deadline_expired(s._runtime, s._deadline) {
+			return stream_fail(s, {kind = .Timeout})
+		}
+		return {kind = .Pending}
+	}
+	if error := stream_handshake_error(s); error.kind != .None {
+		return error
+	}
+
+	// Lift the handshake budget from the raw operations (Saba ~1003). It can
+	// only change between operations; until then, run again.
+	if error := bridge.set_request_budget(&b.executor, {}); error.kind != .None {
+		if error.kind == .Task_Busy {
+			s._yield = true
+			return {kind = .Pending}
+		}
+		return stream_fail(s, error)
+	}
+	state := tls_api.server_async_connection_state(t.server)
+	stream_set_protocol(s, state.negotiated_protocol)
+	s._phase, s._deadline = .Open, {}
+
+	return {}
+}
+
+@(private)
+stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operation) {
+	s := cast(^Stream)op.user_data
+	t := s._tls
+	t.handshake_done = true
+	t.handshake_error = op.err
+	t.handshake_failed = tls_api.server_async_handshake_error(op)
+
+	if t.handshake_error == nil && t.handshake_failed == nil {
+		t.handshake_error = bridge.budget_error(&s._bridge.executor)
+	}
 }
 
 // A credential store holding one certificate chain and its private key, both
 // PEM, for Accept_TLS_Config.store or Dial_TLS.client_credentials. The PEM is
 // copied. Destroy it with credential_store_destroy once no Stream uses it.
 credential_store_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, Credential_Error) {
-	unimplemented()
+	credential, failure := tls_credentials.create(chain_pem, key_pem, {}, allocator)
+	if failure != .None {
+		return nil, {kind = .Credential_Failed, credential = failure}
+	}
+	result, error := credential_store.create({}, allocator)
+	if error.kind != .None {
+		tls_credentials.destroy(&credential)
+		return nil, error
+	}
+	if error = credential_store.replace(result, &credential); error.kind != .None {
+		if credential != nil {
+			tls_credentials.destroy(&credential)
+		}
+		_ = credential_store.destroy(&result)
+		return nil, error
+	}
+
+	return result, {}
 }
 
 // Closes and frees a store from credential_store_from_pem. .Busy while a TLS
 // connection still holds a lease on it.
 credential_store_destroy :: proc(s: ^Credential_Store) -> Credential_Error {
-	unimplemented()
+	if s == nil {
+		return {kind = .Invalid_Store}
+	}
+	store := s
+
+	return credential_store.destroy(&store)
 }
