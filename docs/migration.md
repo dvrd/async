@@ -2,6 +2,24 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## One naming scheme (plan 035)
+
+The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin` starts what a task drives and `*_init` prepares what none does, `*_resume` drives, `*_shutdown(…, deadline)` drains, `*_cancel` is the task's on_cancel, `*_destroy` frees, and `*_close` only sends a closing message. A client exchange's procs are `hN_exchange_*` and `client_exchange_*`; `hN_request_*` is the server side only. Every facade drives its Stream itself, so a caller's own `stream_drive` before it is harmless and no longer needed. Nothing is kept under its old name.
+
+### Renamed in 035
+
+| Before | After | surf call sites |
+| --- | --- | --- |
+| `resolve_end` | `resolve_destroy` | |
+
+### Changed shapes
+
+### New names
+
+| Name | What it does |
+| --- | --- |
+| `dial_wait(s)`, `accept_tls_wait(s)` | Arm what `dial_finish` and `accept_tls_finish` wait for, with the dial's or the handshake's deadline. Both `*_finish` procs now drive the Stream themselves. |
+
 ## The root covers the common case (plan 034)
 
 `shared:async` names every type that a public root declaration uses, and its alias list no longer carries the runtime's internals. Nothing became private: every moved name is still public in `shared:async/runtime`, which a host that drives the reactor, the scheduler or raw UDP imports beside `shared:async` (`import rt "shared:async/runtime"`, then `rt.bind_udp`). Saba and surf used none of the moved names when this was written. `api/async.txt` lists every public root name; `task test` fails when the tree differs from it, and `task api:update` rewrites it.

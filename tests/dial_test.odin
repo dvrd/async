@@ -15,12 +15,13 @@ dial_declares_dial_and_resolve :: proc(t: ^testing.T) {
 
 	begin: proc(_: ^Stream, _: ^Task, _: Dial_Config) -> Error = dial_begin
 	finish: proc(_: ^Stream) -> Error = dial_finish
-	testing.expect(t, begin != nil && finish != nil)
+	dial_waits: proc(_: ^Stream) -> Error = dial_wait
+	testing.expect(t, begin != nil && finish != nil && dial_waits != nil)
 
 	resolve: proc(_: ^Resolve, _: ^Task, _: Dial_Config) -> Error = resolve_begin
 	resolved: proc(_: ^Resolve) -> ([]net.Endpoint, Error) = resolve_finish
 	wait: proc(_: ^Resolve) -> Error = resolve_wait
-	end: proc(_: ^Resolve) = resolve_end
+	end: proc(_: ^Resolve) = resolve_destroy
 	testing.expect(t, resolve != nil && resolved != nil && wait != nil && end != nil)
 
 	policy: Address_Policy = address_public_only

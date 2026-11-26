@@ -160,7 +160,9 @@ peer_wait :: proc(p: ^Peer, read, write: bool) -> async.Resume_Result {
 peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Peer)data
 
-	if p.step != .Begin && p.step != .Finished {
+	// The handshake is left to dial_finish and accept_tls_finish, which drive
+	// the Stream themselves.
+	if p.step != .Begin && p.step != .Handshake && p.step != .Finished {
 		if error := async.stream_drive(&p.stream); error.kind != .None && p.step != .Quiesce {
 			return peer_fail(p, error)
 		}
@@ -206,7 +208,15 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 					p.waited = true
 					sync.post(&p.waiting)
 				}
-				return peer_wait(p, false, false)
+				waited := async.accept_tls_wait(&p.stream) if p.role == .Accept_TLS else async.dial_wait(&p.stream)
+				#partial switch waited.kind {
+				case .None:
+					return .Yield
+				case .Pending:
+					return .Waiting
+				}
+				p.finish_error = waited
+				return peer_fail(p, waited)
 			}
 			if error.kind != .None {
 				p.finish_error = error

@@ -374,7 +374,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 			return .Done
 		}
 		address := addresses[0]
-		resolve_end(&x._resolve)
+		resolve_destroy(&x._resolve)
 		x._resolving = false
 		p := x._pool
 		target := &x._target
@@ -770,7 +770,7 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 			return .Done
 		}
 		address := addresses[0]
-		resolve_end(&t._resolve)
+		resolve_destroy(&t._resolve)
 		t._resolving = false
 		p := t._pool
 		target := &t._target
@@ -1312,7 +1312,7 @@ h3_exchange_fail :: proc(x: ^H3_Exchange, error: Error, client: http3.Client_Err
 		x._failure.not_processed = client == .Request_Rejected || !x._on_wire
 	}
 	if x._resolving {
-		resolve_end(&x._resolve)
+		resolve_destroy(&x._resolve)
 		x._resolving = false
 	}
 	x._state = .Done
@@ -1330,7 +1330,7 @@ h3_exchange_release :: proc(x: ^H3_Exchange) {
 	}
 	h3_watch_close(&x._watch, &x._watched)
 	if x._resolving {
-		resolve_end(&x._resolve)
+		resolve_destroy(&x._resolve)
 		x._resolving = false
 	}
 }
@@ -1339,7 +1339,7 @@ h3_exchange_release :: proc(x: ^H3_Exchange) {
 h3_exchange_free :: proc(x: ^H3_Exchange) {
 	allocator := x._allocator
 	if x._resolving {
-		resolve_end(&x._resolve)
+		resolve_destroy(&x._resolve)
 	}
 	if x._decoding {
 		body_decoder_destroy(&x._decoder)
@@ -1756,7 +1756,7 @@ h3_tunnel_free :: proc(t: ^H3_Client_Tunnel) {
 	allocator := t._allocator
 	h3_watch_close(&t._watch, &t._watched)
 	if t._resolving {
-		resolve_end(&t._resolve)
+		resolve_destroy(&t._resolve)
 	}
 	if t._connect != nil {
 		free(t._connect, allocator)

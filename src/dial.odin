@@ -85,7 +85,7 @@ DIAL_HOST_MAX :: 253
 
 // DNS plus the address policy without connecting, for transports that are not
 // TCP (the HTTP/3 client). Never copy or move it between resolve_begin and
-// resolve_end.
+// resolve_destroy.
 Resolve :: struct {
 	_self:      ^Resolve,
 	_task:      ^Task,
@@ -173,15 +173,17 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 }
 
 // Advances the dial: DNS, the address policy, connect, then the TLS handshake.
-// Call it after stream_drive on each resume until it stops returning .Pending;
-// on .Pending call stream_wait(s, false, false, deadline), which has armed the
-// wait the dial needs (.Pending: return .Waiting) or asks to run again (.None:
-// return .Yield). .None means connected (and handshaken: s.protocol holds the
-// ALPN result). An address policy refusal is .Invalid_Config with no
-// connection made; the deadline is .Timeout.
+// Call it on each resume until it stops returning .Pending; it drives the
+// Stream itself (stream_drive). On .Pending call dial_wait and return what it
+// asks for. .None means connected (and handshaken: s.protocol holds the ALPN
+// result). An address policy refusal is .Invalid_Config with no connection
+// made; the deadline is .Timeout.
 dial_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) || s.kind == .TLS_Server {
 		return {kind = .Invalid_Config}
+	}
+	if error := stream_drive(s); error.kind != .None {
+		return error
 	}
 	d := s._dial
 
@@ -249,6 +251,16 @@ dial_finish :: proc(s: ^Stream) -> Error {
 	}
 
 	return stream_phase_error(s)
+}
+
+// Arms what dial_finish waits for, with the dial's deadline: .Pending means
+// return .Waiting, .None return .Yield, as every *_wait call.
+dial_wait :: proc(s: ^Stream) -> Error {
+	if !stream_valid(s) || s.kind == .TLS_Server {
+		return {kind = .Invalid_Config}
+	}
+
+	return stream_wait(s, false, false, s._deadline)
 }
 
 // Starts the TLS client over the connected socket (surf session.odin:865-935).
@@ -356,7 +368,7 @@ stream_dial_release :: proc(s: ^Stream) {
 		d.connecting = false
 	}
 	if d.resolving {
-		resolve_end(&d.resolve)
+		resolve_destroy(&d.resolve)
 		d.resolving = false
 	}
 }
@@ -428,7 +440,7 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 
 // .Pending until the query finished: call resolve_wait and return what it
 // says. On success the addresses passed the address policy; they borrow
-// the Resolve until resolve_end. A refusal is .Invalid_Config.
+// the Resolve until resolve_destroy. A refusal is .Invalid_Config.
 resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error) {
 	if r == nil || r._self != r {
 		return nil, {kind = .Invalid_Config}
@@ -475,7 +487,7 @@ resolve_wait :: proc(r: ^Resolve) -> Error {
 
 // Closes the query and frees the workspace. Call it once, also after a failure
 // or before completion.
-resolve_end :: proc(r: ^Resolve) {
+resolve_destroy :: proc(r: ^Resolve) {
 	if r == nil || r._self != r {
 		return
 	}

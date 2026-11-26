@@ -154,17 +154,20 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	return {}
 }
 
-// Advances the handshake. Call it after stream_drive on each resume until it
-// stops returning .Pending; on .Pending call stream_wait(s, false, false,
-// deadline) and return what it asks for. .None means established: s.protocol
-// holds the negotiated ALPN protocol and stream_peer the client identity. A
-// TLS failure is .Network_Error; stream_tls_error has the alert.
+// Advances the handshake. Call it on each resume until it stops returning
+// .Pending; it drives the Stream itself (stream_drive). On .Pending call
+// accept_tls_wait and return what it asks for. .None means established:
+// s.protocol holds the negotiated ALPN protocol and stream_peer the client
+// identity. A TLS failure is .Network_Error; stream_tls_error has the alert.
 accept_tls_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) || s.kind != .TLS_Server {
 		return {kind = .Invalid_Config}
 	}
 	if s._phase != .Handshaking {
 		return stream_phase_error(s)
+	}
+	if error := stream_drive(s); error.kind != .None {
+		return error
 	}
 	t, b := s._tls, s._bridge
 
@@ -192,6 +195,16 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 	s._phase, s._deadline = .Open, {}
 
 	return {}
+}
+
+// Arms what accept_tls_finish waits for, with the handshake's deadline:
+// .Pending means return .Waiting, .None return .Yield, as every *_wait call.
+accept_tls_wait :: proc(s: ^Stream) -> Error {
+	if !stream_valid(s) || s.kind != .TLS_Server {
+		return {kind = .Invalid_Config}
+	}
+
+	return stream_wait(s, false, false, s._deadline)
 }
 
 @(private)

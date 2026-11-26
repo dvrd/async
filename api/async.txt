@@ -193,6 +193,7 @@ accept	alias	rt.accept
 accept_tcp	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Config) -> Error
 accept_tls_begin	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, deadline: Deadline = {}) -> Error
 accept_tls_finish	proc	proc(s: ^Stream) -> Error
+accept_tls_wait	proc	proc(s: ^Stream) -> Error
 address_public_only	proc	proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool
 adopt	alias	rt.adopt
 adopt_udp	alias	rt.adopt_udp
@@ -284,6 +285,7 @@ deferred_producer_release	proc	proc(p: ^Deferred_Producer)
 destroy	alias	rt.destroy
 dial_begin	proc	proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error
 dial_finish	proc	proc(s: ^Stream) -> Error
+dial_wait	proc	proc(s: ^Stream) -> Error
 dns_results	alias	rt.dns_results
 error_from_net	proc	proc(e: net.Network_Error) -> Error
 error_from_tls	proc	proc(e: TLS_Error) -> Error
@@ -469,7 +471,7 @@ request_upgrade	proc	proc(r: ^Server_Request) -> string
 reserve	alias	rt.reserve
 reserve_measured	alias	rt.reserve_measured
 resolve_begin	proc	proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error
-resolve_end	proc	proc(r: ^Resolve)
+resolve_destroy	proc	proc(r: ^Resolve)
 resolve_finish	proc	proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 resolve_wait	proc	proc(r: ^Resolve) -> Error
 response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Exchange_Error

@@ -36,7 +36,7 @@ resolver_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	p.error = error
 	p.count = copy(p.addresses[:], addresses)
-	async.resolve_end(&p.resolve)
+	async.resolve_destroy(&p.resolve)
 
 	return .Done
 }
