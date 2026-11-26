@@ -1200,25 +1200,6 @@ reap :: proc(c: ^Connection) {
 }
 
 @(private)
-find_model_stream :: proc(c: ^Connection, id: u64) -> int {
-	for s, i in c.model.streams {
-		if s.active && s.id == id {
-			return i
-		}
-	}
-	return -1
-}
-
-@(private)
-stream_next :: proc(c: ^Connection, id: u64) -> u64 {
-	i := find_model_stream(c, id)
-	if i < 0 {
-		return 0
-	}
-	return c.model.streams[i].next_offset
-}
-
-@(private)
 map_harness :: proc(err: harness.Error) -> Error {
 	switch err {
 	case .None:

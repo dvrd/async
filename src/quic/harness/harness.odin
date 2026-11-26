@@ -1,5 +1,6 @@
-// Deterministic QUIC harness model. Not the production connection API and not
-// TLS or AEAD. core:net/quic/sim can host it. Ticks are explicit; the default
+// Deterministic QUIC transport model: loss recovery, congestion control, flow
+// control and packet-number state. Production connections (quic/conn) run on
+// it and quic/sim drives it in tests. Ticks are explicit; the default
 // tick is one millisecond so RFC 9002 constants apply directly. Storage is the
 // caller's fixed packet and stream tables (at most 64 packets in each number
 // space and 32 streams). Datagram bytes are not retained.
