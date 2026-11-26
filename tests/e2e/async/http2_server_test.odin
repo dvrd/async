@@ -88,6 +88,8 @@ H2E_App :: struct {
 	// /hold: the handler is waiting; then it saw closed and reset.
 	hold_open:  bool,
 	hold_reset: bool,
+	// What h2_request_read said once /hold closed.
+	hold_read:  async.Error,
 	resets:     int,
 	drain_open: bool,
 	direct:     H2E_Tunnel_Seen,
@@ -448,6 +450,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			intrinsics.atomic_add(&app.resets, 1)
 		}
 		if q.route == .Hold {
+			_, app.hold_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_store(&app.hold_reset, request.reset)
 		}
 		exchange.destroy(&q.x)
@@ -1331,6 +1334,47 @@ h2_server_body_timeout_resets_one_stream :: proc(t: ^testing.T) {
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
+}
+
+// A handler that never answers a complete request: response_timeout resets
+// that stream with CANCEL, the handler runs once more closed and reset and its
+// h2_request_read says .Timeout (docs/errors.md row 15), and another request on
+// the same connection is answered.
+@(test)
+h2_server_response_timeout_resets_an_unanswered_request :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {response_timeout = 300 * time.Millisecond})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	held := h2e_client_open(&cl, "GET", "/hold", true)
+	testing.expect(t, held != nil, "opened the GET")
+	if held != nil {
+		start := time.tick_now()
+		reset :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return st.reset || st.ended
+		}
+		testing.expect(t, h2e_client_until(&cl, held, reset), "the unanswered stream ended")
+		testing.expect(t, held.reset, "it was reset")
+		testing.expect_value(t, held.reset_code, http2.Error_Code.Cancel)
+		elapsed := time.tick_since(start)
+		testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "reset after %v", elapsed)
+	}
+	hello := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
+	if hello != nil {
+		testing.expect_value(t, hello.status, 200)
+		testing.expect(t, !hello.reset, "not reset")
+	}
+	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
+	testing.expect_value(t, app.hold_read.kind, async.Error_Kind.Timeout)
 }
 
 // A request that declares a body over max_request_body_bytes is answered 413
