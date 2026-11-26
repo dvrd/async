@@ -108,7 +108,7 @@ Behaviour to check before switching:
 - HTTP/1.0 always closes; a 1.0 response of unknown length is close-delimited. The caller closes the Stream after `h1_server_resume` returns `.Done`; the facade never does.
 - The server answers 100 Continue at the first `h1_request_read`, not before dispatch, and only when no body bytes arrived with the head; `no_continue` turns it off.
 - The client refuses a chunked upload (`content_length = -1`) and request trailers with `.Unsupported`, and a `request.body` or `request.trailers` given in the request with `.Invalid_Config`: push the body with `h1_request_write`.
-- A response whose Content-Encoding is outside `H1_Client_Config.decode` fails at the head with `Unsupported_Content_Encoding`. Decoding a coding in `decode` arrives with the root's `Body_Decoder` (plan 025); until then `h1_response_read` refuses such a body.
+- A response whose Content-Encoding is outside `H1_Client_Config.decode` fails at the head with `Unsupported_Content_Encoding`. A coding in `decode` (`{.Gzip, .Brotli}`) is decoded by `h1_response_read` through a `Body_Decoder` bounded by `max_decoded_bytes`; a decoding failure is `Content_Decoding_Failed`, and `h1_exchange_failure` returns the decoder's `Decode_Error` with it. `H1_Response.content_length` stays the length on the wire.
 - Protocol failures on either side are `Error{kind = .Network_Error, network_cause = Protocol_Failed}`; the accessors give the `http.Error`.
 
 ## HTTP/2 server (plan 021)

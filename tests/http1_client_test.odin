@@ -1,6 +1,7 @@
 package async
 
 import "base:runtime"
+import "core:fmt"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -36,7 +37,8 @@ Client :: struct {
 	early:          bool,
 	status:         int,
 	length:         i64,
-	coding:         http.Content_Coding,
+	coding:         Coding,
+	decode_failure: Decode_Error,
 	received:       [8192]u8,
 	received_n:     int,
 	reusable:       bool,
@@ -141,7 +143,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Done:
 			c.reusable = h1_exchange_reusable(&c.x)
-			c.failure, _ = h1_exchange_failure(&c.x)
+			c.failure, c.decode_failure = h1_exchange_failure(&c.x)
 			c.request_bytes, c.started = h1_exchange_sent(&c.x)
 			up := h1_exchange_detach(&c.x)
 			c.prefetched_n = copy(c.prefetched[:], up.prefetched)
@@ -453,4 +455,113 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 	detached := h1_exchange_detach(&x)
 	testing.expect(t, detached.stream == nil && detached.prefetched == nil)
 	h1_exchange_destroy(&x)
+}
+
+// Coded bodies are decoded through a Body_Decoder: gzip with Content-Length,
+// brotli in chunks, a corrupt gzip body, and one past max_decoded_bytes.
+@(test)
+h1_client_decodes_bodies :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	plain := strings.builder_make(allocator)
+	defer strings.builder_destroy(&plain)
+	for i in 0 ..< 150 {
+		fmt.sbprintf(&plain, "line %d of a body worth compressing\n", i)
+	}
+	text := strings.to_string(plain)
+	gzip := coding_encode_smaller(.Gzip, transmute([]u8)text, allocator)
+	defer delete(gzip, allocator)
+	brotli := coding_encode_smaller(.Brotli, transmute([]u8)text, allocator)
+	defer delete(brotli, allocator)
+	if !testing.expect(t, len(gzip) > 0 && len(brotli) > 0) {
+		return
+	}
+	corrupt := make([]u8, len(gzip), allocator)
+	defer delete(corrupt, allocator)
+	copy(corrupt, gzip)
+	for i in 20 ..< 40 {
+		corrupt[i] ~= 0x5a
+	}
+	half := len(brotli) / 2
+	length_form :: "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s"
+
+	cases := []struct {
+		name:           string,
+		response:       string,
+		decode:         bit_set[Coding],
+		max_decoded:    u64,
+		coding:         Coding,
+		body:           string,
+		reusable:       bool,
+		failure:        http.Error_Kind,
+		decode_failure: bool,
+	} {
+		{
+			name     = "gzip length",
+			response = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
+			decode   = {.Gzip},
+			coding   = .Gzip,
+			body     = text,
+			reusable = true,
+		},
+		{
+			name     = "brotli chunked",
+			response = fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n%x\r\n%s\r\n0\r\n\r\n",
+				half,
+				string(brotli[:half]),
+				len(brotli) - half,
+				string(brotli[half:]),
+				allocator = allocator,
+			),
+			decode   = {.Gzip, .Brotli},
+			coding   = .Brotli,
+			body     = text,
+			reusable = true,
+		},
+		{
+			name           = "corrupt gzip",
+			response       = fmt.aprintf(length_form, len(corrupt), string(corrupt), allocator = allocator),
+			decode         = {.Gzip},
+			coding         = .Gzip,
+			failure        = .Content_Decoding_Failed,
+			decode_failure = true,
+		},
+		{
+			name           = "decoded limit",
+			response       = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
+			decode         = {.Gzip},
+			max_decoded    = 100,
+			coding         = .Gzip,
+			failure        = .Content_Decoding_Failed,
+			decode_failure = true,
+		},
+	}
+	for test in cases {
+		defer delete(test.response, allocator)
+		c := new(Client, allocator)
+		defer free(c, allocator)
+		c.request = {
+			method = .GET,
+			url    = "http://example.test/coded",
+		}
+		c.config = {
+			decode            = test.decode,
+			max_decoded_bytes = test.max_decoded,
+		}
+		script := Server_Script {
+			response = test.response,
+		}
+		run_client(t, c, &script)
+		testing.expectf(t, c.coding == test.coding, "%s: coding %v", test.name, c.coding)
+		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v (%v)", test.name, c.failure.kind, c.decode_failure)
+		testing.expectf(t, (c.decode_failure != .None) == test.decode_failure, "%s: decode failure %v", test.name, c.decode_failure)
+		testing.expectf(t, c.reusable == test.reusable, "%s: reusable %v", test.name, c.reusable)
+		if test.failure == .None {
+			testing.expectf(t, c.error.kind == .None, "%s: error %v", test.name, c.error.kind)
+			testing.expectf(t, string(c.received[:c.received_n]) == test.body, "%s: body of %d bytes", test.name, c.received_n)
+		} else {
+			testing.expectf(t, c.error.kind == .Network_Error, "%s: error %v", test.name, c.error.kind)
+		}
+	}
 }

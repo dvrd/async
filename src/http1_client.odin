@@ -23,7 +23,6 @@ package async
 
 import "core:mem"
 import "core:strings"
-import step "compress/step"
 import "budget"
 import "http"
 import v1 "http/v1"
@@ -35,9 +34,8 @@ H1_DEFAULT_INFORMATIONAL :: 7
 
 // Settings of one exchange. Zero values select the defaults named.
 H1_Client_Config :: struct {
-	// Charges the exchange's buffers. Zero is unmanaged. TODO(025):
-	// Budget_Scope once the root re-exports it; it is this type.
-	scope:             budget.Scope,
+	// Charges the exchange's buffers and its body decoder. Zero is unmanaged.
+	scope:             Budget_Scope,
 	// The response head, 1xx heads each. Zero is http.MAX_HEADER_SIZE, the most.
 	max_head_bytes:    int,
 	// The response body as it travels. Zero is http.DEFAULT_MAX_BODY_SIZE; at
@@ -48,8 +46,9 @@ H1_Client_Config :: struct {
 	// 1xx responses skipped before the final one. Zero is 7.
 	max_informational: int,
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
-	// from the response. TODO(025): bit_set[Coding] and Body_Decoder.
-	decode:            bit_set[http.Content_Coding],
+	// from the response through a Body_Decoder. A response in any other coding
+	// fails at its head.
+	decode:            bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
 	close:             bool,
 	// Bounds the whole exchange. Zero is none.
@@ -68,7 +67,7 @@ H1_Response :: struct {
 	// 0 for a response that carries none (HEAD, 204, 304, 101).
 	content_length: i64,
 	// The Content-Encoding h1_response_read decodes.
-	coding:         http.Content_Coding,
+	coding:         Coding,
 }
 
 // One exchange. Never copy or move it after h1_exchange_begin.
@@ -110,10 +109,24 @@ H1_Exchange :: struct {
 	_upgraded:          bool,
 	_want_read:         bool,
 	_want_write:        bool,
+	// A coded body: the decoder, and wire bytes in [_encoded_at,
+	// _encoded_used) of _encoded waiting for it. _wire_done: the framing ended;
+	// _decoded_done: the decoder reported the end of the body.
+	_decoding:          bool,
+	_decoder:           Body_Decoder,
+	_encoded:           []u8,
+	_encoded_at:        int,
+	_encoded_used:      int,
+	_wire_done:         bool,
+	_decoded_done:      bool,
 	_error:             Error,
 	_failure:           http.Error,
-	_decode_failure:    step.Decode_Error,
+	_decode_failure:    Decode_Error,
 }
+
+// Bytes of coded body read from the wire per decoder step.
+@(private)
+H1_ENCODED_BYTES :: 16 * mem.Kilobyte
 
 // Checks request as h1_exchange_begin would encode it, without a buffer: the
 // method, the URL, every field and the size of the whole head. content_length
@@ -329,9 +342,11 @@ h1_response_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	return x._response, {}
 }
 
-// Reads de-chunked response body bytes into buffer. .Pending: call
-// h1_exchange_wait. .Peer_Closed: the body ended. A framing or limit failure is
-// {.Network_Error, Protocol_Failed}; h1_exchange_failure says which.
+// Reads de-chunked, decoded response body bytes into buffer. .Pending: call
+// h1_exchange_wait. .Peer_Closed: the body ended. A framing, limit or decoding
+// failure is {.Network_Error, Protocol_Failed}; h1_exchange_failure says
+// which (a decoding failure is Content_Decoding_Failed with the decoder's
+// Decode_Error).
 h1_response_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) || !x._have_head {
 		return 0, {kind = .Invalid_Config}
@@ -339,16 +354,101 @@ h1_response_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if x._error.kind != .None {
 		return 0, x._error
 	}
+	if x._decoding {
+		if x._decoded_done {
+			return 0, {kind = .Peer_Closed}
+		}
+		if len(buffer) == 0 {
+			return 0, {}
+		}
+		return h1_exchange_decode(x, buffer)
+	}
 	if x._body_done {
 		return 0, {kind = .Peer_Closed}
 	}
 	if len(buffer) == 0 {
 		return 0, {}
 	}
-	if x._response.coding != .Identity {
-		// TODO(025): decode through Body_Decoder (body_decoder_init/step) with
-		// max_decoded_bytes, recording its Decode_Error in _decode_failure.
-		return 0, h1_exchange_fail(x, {kind = .Unsupported}, {kind = .Unsupported_Content_Encoding})
+
+	return h1_exchange_wire(x, buffer)
+}
+
+// Decodes the coded body into buffer: wire bytes (de-chunked) go through the
+// Body_Decoder, which bounds the decoded size by max_decoded_bytes. The body
+// ends when the decoder and the framing both ended; bytes after the coded
+// body are an error.
+@(private)
+h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
+	stalls := 0
+	for {
+		if x._encoded_at == x._encoded_used && !x._wire_done {
+			n, error := h1_exchange_wire(x, x._encoded)
+			#partial switch error.kind {
+			case .None:
+				x._encoded_at, x._encoded_used = 0, n
+			case .Peer_Closed:
+				x._wire_done = true
+				x._encoded_at, x._encoded_used = 0, 0
+			case:
+				return 0, error
+			}
+		}
+		input := x._encoded[x._encoded_at:x._encoded_used]
+		if x._decoded_done {
+			if len(input) > 0 {
+				return 0, h1_exchange_decode_fail(x, .Trailing_Data)
+			}
+			if x._wire_done {
+				return 0, {kind = .Peer_Closed}
+			}
+			continue
+		}
+		result := body_decoder_step(&x._decoder, input, buffer, x._wire_done)
+		x._encoded_at += result.consumed
+		if result.err != .None {
+			return 0, h1_exchange_decode_fail(x, result.err)
+		}
+		if result.status == .Done {
+			x._decoded_done = true
+		}
+		if result.produced > 0 {
+			return result.produced, {}
+		}
+		if x._decoded_done {
+			continue
+		}
+		if result.consumed == 0 && x._wire_done && x._encoded_at == x._encoded_used {
+			// The framing ended and the decoder wants more: a cut-off body.
+			return 0, h1_exchange_decode_fail(x, .Truncated)
+		}
+		if result.consumed == 0 && len(input) > 0 {
+			stalls += 1
+			if stalls > H1_DECODE_STALLS {
+				return 0, h1_exchange_decode_fail(x, .Invalid_State)
+			}
+		}
+	}
+}
+
+// Steps in one read that may take no input and give no output before the
+// decoder counts as stuck.
+@(private)
+H1_DECODE_STALLS :: 64
+
+@(private)
+h1_exchange_decode_fail :: proc(x: ^H1_Exchange, failure: Decode_Error) -> Error {
+	if x._decode_failure == .None {
+		x._decode_failure = failure
+	}
+
+	return h1_exchange_fail(x, h1_protocol_failed(), {kind = .Content_Decoding_Failed})
+}
+
+// Reads de-chunked body bytes as they travel into buffer.
+@(private)
+h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
+	if x._body_done {
+		return 0, {kind = .Peer_Closed}
 	}
 
 	switch x._head.framing {
@@ -467,6 +567,7 @@ h1_exchange_reusable :: proc(x: ^H1_Exchange) -> bool {
 		x._error.kind == .None &&
 		x._have_head &&
 		x._body_done &&
+		(!x._decoding || x._decoded_done) &&
 		x._request_finished &&
 		x._reuse \
 	)
@@ -474,7 +575,7 @@ h1_exchange_reusable :: proc(x: ^H1_Exchange) -> bool {
 
 // Why the exchange failed: the encoder's, framing or limit error, and the
 // body decoder's error when decoding failed.
-h1_exchange_failure :: proc(x: ^H1_Exchange) -> (http.Error, step.Decode_Error) {
+h1_exchange_failure :: proc(x: ^H1_Exchange) -> (http.Error, Decode_Error) {
 	if x == nil {
 		return {}, .None
 	}
@@ -497,7 +598,7 @@ h1_exchange_sent :: proc(x: ^H1_Exchange) -> (request_bytes: u64, response_start
 // (its body ended, or a 101 ended it). prefetched is owned by the exchange
 // until h1_exchange_destroy; the Stream stays the caller's. Before that, zero.
 h1_exchange_detach :: proc(x: ^H1_Exchange) -> H1_Upgrade {
-	if !h1_exchange_valid(x) || !x._have_head || !x._body_done {
+	if !h1_exchange_valid(x) || !x._have_head || !x._body_done || (x._decoding && !x._decoded_done) {
 		return {}
 	}
 
@@ -695,7 +796,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		return h1_exchange_fail(x, h1_protocol_failed(), refused)
 	}
 	h := &x._head
-	coding := http.Content_Coding.Identity
+	coding := Coding.Identity
 
 	if h.status == 101 {
 		h.framing = .None
@@ -721,6 +822,24 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			if v1.chunk_decoder_init(&x._chunk, x._config.max_body_bytes).kind != .None {
 				return h1_exchange_fail(x, {kind = .Invalid_Config}, {kind = .Invalid_Config})
 			}
+		}
+		if coding != .Identity {
+			config := Body_Decoder_Config {
+				coding            = coding,
+				max_encoded_bytes = x._config.max_body_bytes,
+				max_decoded_bytes = x._config.max_decoded_bytes,
+				allocator         = x._allocator,
+			}
+			if error := body_decoder_init(&x._decoder, config); error.kind != .None {
+				return h1_exchange_fail(x, error, {kind = .Content_Decoding_Failed})
+			}
+			encoded, refused := make([]u8, H1_ENCODED_BYTES, x._allocator)
+			if refused != nil {
+				body_decoder_destroy(&x._decoder)
+				return h1_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = refused}, {kind = .Allocation_Failed})
+			}
+			x._encoded = encoded
+			x._decoding = true
 		}
 	}
 
@@ -789,7 +908,9 @@ h1_exchange_free :: proc(x: ^H1_Exchange) {
 		delete(x._out, allocator)
 		delete(x._in, allocator)
 		delete(x._head_bytes, allocator)
+		delete(x._encoded, allocator)
 	}
-	x._out, x._in, x._head_bytes = nil, nil, nil
+	body_decoder_destroy(&x._decoder)
+	x._out, x._in, x._head_bytes, x._encoded = nil, nil, nil, nil
 	budget.binding_release(&x._binding)
 }
