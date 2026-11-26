@@ -180,3 +180,72 @@ h3_wait_keeps_an_earlier_timer :: proc(t: ^testing.T) {
 	testing.expect(t, join(&r).kind == .None)
 	testing.expect(t, destroy(&r).kind == .None)
 }
+
+@(private = "file")
+H3_Begin_Probe :: struct {
+	r:        ^Runtime,
+	task:     Task,
+	pool:     ^H3_Pool,
+	begun:    Error,
+	opened:   Error,
+	exchange: H3_Failure,
+	tunnel:   H3_Failure,
+	done:     sync.Sema,
+}
+
+// h3_exchange_begin and h3_tunnel_open refused by the request's fields keep
+// the http.Error that says why, as h1_exchange_begin does: the failure
+// accessors return it although the exchange and the tunnel hold nothing.
+@(test)
+h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 2}).kind == .None)
+	testing.expect(t, start(&r).kind == .None)
+	pool := new(H3_Pool)
+	defer free(pool)
+	testing.expect(t, h3_pool_init(pool, {}).kind == .None)
+	p := new(H3_Begin_Probe)
+	defer free(p)
+	p.r, p.pool = &r, pool
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^H3_Begin_Probe)data
+			dial := Dial_Config {
+				host     = "127.0.0.1",
+				port     = 443,
+				deadline = deadline_after(p.r, time.Second),
+				tls      = Dial_TLS{server_name = "example.invalid"},
+			}
+			x := new(H3_Exchange)
+			defer free(x)
+			// HTTP/3 is https only.
+			request := http.Request {
+				method = .GET,
+				url    = "http://example.invalid/",
+			}
+			p.begun = h3_exchange_begin(p.pool, x, &p.task, &request, -1, dial)
+			p.exchange = h3_exchange_failure(x)
+			h3_exchange_end(x)
+
+			tunnel := new(H3_Client_Tunnel)
+			defer free(tunnel)
+			headers := []http.Header{{"x-bad", "a\r\nb"}}
+			p.opened = h3_tunnel_open(p.pool, tunnel, &p.task, "example.invalid", "/chat", "websocket", headers, dial)
+			p.tunnel = h3_client_tunnel_failure(tunnel)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Begin_Probe)data).done)},
+	}
+	testing.expect(t, spawn(&r, &p.task).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the task finished")
+	testing.expect_value(t, p.begun.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, p.exchange.http.kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, p.opened.kind, Error_Kind.Invalid_Config)
+	testing.expectf(t, p.tunnel.http.kind != .None, "the tunnel's failure: %v", p.tunnel.http)
+	h3_pool_close(pool)
+	testing.expect(t, wait_idle(&r).kind == .None)
+	shutdown(&r)
+	testing.expect(t, join(&r).kind == .None)
+	testing.expect(t, destroy(&r).kind == .None)
+}

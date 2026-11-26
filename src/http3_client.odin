@@ -264,8 +264,9 @@ h3_exchange_begin :: proc(
 	}
 	pushed_length, built := h3_exchange_fields(x, request^, content_length)
 	if built.kind != .None {
-		x._failure.http = built
 		h3_exchange_free(x)
+		// x holds nothing, but h3_exchange_failure still says why.
+		x._failure.http = built
 		return {kind = .Invalid_Config}
 	}
 	out, out_error := make([]u8, H3_UPLOAD_BUFFER, x._allocator)
@@ -591,8 +592,15 @@ h3_exchange_sent :: proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: b
 	return x._on_wire, x._head
 }
 
-// Why the exchange failed; zero while it has not.
+// Why the exchange failed; zero while it has not. After h3_exchange_begin
+// failed, why it did (x holds nothing else).
 h3_exchange_failure :: proc(x: ^H3_Exchange) -> H3_Failure {
+	if x == nil {
+		return {}
+	}
+	if x._self == nil {
+		return x._failure
+	}
 	if h3_exchange_check(x).kind != .None {
 		return {}
 	}
@@ -665,8 +673,9 @@ h3_tunnel_open :: proc(
 		headers = headers,
 	}
 	if built := h3_target_fields(&t._target, request, -1, protocol, ""); built.kind != .None {
-		t._failure.http = built
 		h3_tunnel_free(t)
+		// t holds nothing, but h3_client_tunnel_failure still says why.
+		t._failure.http = built
 		return {kind = .Invalid_Config}
 	}
 	connect, connect_error := new(http3.Client_Connect, t._allocator)

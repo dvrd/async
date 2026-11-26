@@ -506,6 +506,8 @@ client_request_begin :: proc(
 			x^ = {}
 			return error
 		}
+		x._failure.h3 = h3_exchange_failure(&x._h3)
+		x._h3 = {}
 		x._fell_back = true
 	}
 	if !client_tcp(c) {
