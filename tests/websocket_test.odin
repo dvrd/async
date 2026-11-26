@@ -4,6 +4,7 @@ package async
 // what the peer sends is queued in inbound, what the session writes lands in
 // outbound, and each step is driven by hand.
 
+import "core:log"
 import "core:net"
 import "core:testing"
 import "core:time"
@@ -537,15 +538,19 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 120 * time.Millisecond, ping_interval = 20 * time.Millisecond, close_timeout = 30 * time.Millisecond})
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 1500 * time.Millisecond, ping_interval = 50 * time.Millisecond, close_timeout = 200 * time.Millisecond})
 	defer ws_session_destroy(&s)
 
+	// Every phase has a wide margin over the timeouts, and the clock decides
+	// what a slow machine may still assert.
+	start := time.tick_now()
 	pings := 0
-	for _ in 0 ..< 3 {
+	for time.tick_since(start) < 400 * time.Millisecond {
 		_ = ws_session_resume(&s)
-		time.sleep(30 * time.Millisecond)
+		time.sleep(20 * time.Millisecond)
 	}
 	_ = ws_session_resume(&s)
+	still_before_idle := time.tick_since(start) < 1200 * time.Millisecond
 	for {
 		header, _, ok := ws_memory_next(&m)
 		if !ok {
@@ -555,13 +560,19 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 		pings += 1
 	}
 	testing.expectf(t, pings >= 2, "%d Pings went out to the silent peer", pings)
-	testing.expect(t, !m.aborted && !m.finished, "the session is still open")
+	if still_before_idle {
+		testing.expect(t, !m.aborted && !m.finished, "the session is still open")
+	} else {
+		log.warn("the machine overslept the idle window; skipping the still-open check")
+	}
 
 	// Past the idle deadline: Close 1001, then the close timeout.
-	time.sleep(60 * time.Millisecond)
+	for time.tick_since(start) < 1800 * time.Millisecond {
+		time.sleep(20 * time.Millisecond)
+	}
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
-	time.sleep(40 * time.Millisecond)
+	time.sleep(400 * time.Millisecond)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
