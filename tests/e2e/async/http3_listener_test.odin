@@ -1,0 +1,598 @@
+package async_e2e
+
+// The HTTP/3 listener facade (src/http3.odin) over loopback UDP: curl with
+// --http3-only as a client (a GET, a POST body echoed back, a response larger
+// than the exchange's retained window, an answer after deferred work), the
+// http/v3 capsule's client opening RFC 9220 tunnels echoed by the handler and
+// by an attached step, and an idle listener that must not cost resumes.
+
+import "base:intrinsics"
+import "base:runtime"
+import "core:fmt"
+import "core:net"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import async "shared:async"
+import http "shared:async/http"
+import exchange "shared:async/http/exchange"
+import http3 "shared:async/http/v3"
+import owned "shared:async/owned"
+
+H3E_CERT :: #load("../http/v3/testdata/rsa2048-valid.pem")
+H3E_KEY :: #load("../http/v3/testdata/rsa2048.pem")
+H3E_DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
+H3E_BIG :: 200000
+H3E_UPLOAD :: 20000
+H3E_CHUNK :: 16384
+
+H3E_Route :: enum {
+	Unknown,
+	Hello,
+	Echo,
+	Big,
+	Defer,
+	Direct,
+	Step,
+}
+
+H3E_Tunnel_Seen :: struct {
+	calls:          int,
+	readable_first: int,
+	writable_first: int,
+	off_task:       int,
+	echoed:         int,
+	finished:       bool,
+}
+
+H3E_App :: struct {
+	r:           ^async.Runtime,
+	task:        async.Task,
+	listener:    async.H3_Listener,
+	config:      async.H3_Listen_Config,
+	store:       ^async.Credential_Store,
+	begun:       bool,
+	begin_error: async.Error,
+	port:        int,
+	stop:        bool,
+	resumes:     int,
+	ready:       sync.Sema,
+	done:        sync.Sema,
+	// What the handlers saw, read once the listener retired.
+	requests:    int,
+	closed:      int,
+	resets:      int,
+	scheme:      [16]u8,
+	scheme_len:  int,
+	deferred:    int,
+	off_task:    int,
+	direct:      H3E_Tunnel_Seen,
+	step:        H3E_Tunnel_Seen,
+}
+
+// One request's handler state, in request.user.
+H3E_Req :: struct {
+	app:       ^H3E_App,
+	route:     H3E_Route,
+	x:         exchange.Exchange,
+	responded: bool,
+	body:      [dynamic]u8,
+	produced:  int,
+	tunnel:    async.H3_Server_Tunnel,
+	accepted:  bool,
+	finished:  bool,
+	deferring: bool,
+	worked:    bool,
+	out:       [128]u8,
+	out_at:    int,
+	out_len:   int,
+}
+
+h3e_route :: proc(path: string) -> H3E_Route {
+	switch path {
+	case "/hello":
+		return .Hello
+	case "/echo":
+		return .Echo
+	case "/big":
+		return .Big
+	case "/defer":
+		return .Defer
+	case "/direct":
+		return .Direct
+	case "/step":
+		return .Step
+	}
+
+	return .Unknown
+}
+
+h3e_byte :: proc(i: int) -> u8 {
+	return u8('A' + i % 26)
+}
+
+// Starts a runtime and the listener task; returns once the listener is bound.
+h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Listen_Config) -> bool {
+	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
+	assert(async.start(r).kind == .None)
+	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+	assert(store_error.kind == .None)
+	app.r = r
+	app.store = store
+	app.config = config
+	app.config.endpoint = {net.IP4_Loopback, 0}
+	app.config.credentials = store
+	app.direct = {readable_first = -1, writable_first = -1}
+	app.step = {readable_first = -1, writable_first = -1}
+	app.task = {
+		data    = app,
+		resume  = h3e_resume,
+		on_done = h3e_done,
+	}
+	assert(async.register(r, &app.task).kind == .None)
+	assert(async.wake(r, &app.task))
+	if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the listener began") {
+		return false
+	}
+
+	return testing.expectf(t, app.begin_error.kind == .None && app.port > 0, "h3_listen_begin: %v port %d", app.begin_error, app.port)
+}
+
+h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
+	app := cast(^H3E_App)data
+	intrinsics.atomic_add(&app.resumes, 1)
+	if !app.begun {
+		app.begun = true
+		app.begin_error = async.h3_listen_begin(&app.listener, &app.task, app.config, h3e_handler, app)
+		if app.begin_error.kind == .None {
+			app.port = async.h3_listener_port(&app.listener)
+		}
+		sync.post(&app.ready)
+		if app.begin_error.kind != .None {
+			return .Done
+		}
+	}
+	if intrinsics.atomic_load(&app.stop) {
+		async.h3_listener_close(&app.listener)
+		return .Done
+	}
+
+	return async.h3_listener_resume(&app.listener)
+}
+
+h3e_done :: proc(data: rawptr) {
+	app := cast(^H3E_App)data
+	sync.post(&app.done)
+}
+
+// Stops the listener task, waits for it to retire and ends the runtime.
+h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
+	intrinsics.atomic_store(&app.stop, true)
+	async.h3_listener_wake(&app.listener)
+	testing.expect(t, sync.sema_wait_with_timeout(&app.done, 10 * time.Second), "the listener retired")
+	end_runtime(t, app.r)
+	testing.expect(t, async.credential_store_destroy(app.store).kind == .None, "store destroyed")
+}
+
+h3e_respond :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
+	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
+	if exchange.init(&q.x, method, {}, runtime.heap_allocator()).kind != .None {
+		return false
+	}
+	headers := []http.Header{{"Content-Type", "application/octet-stream"}, {"X-Served-By", "h3"}}
+	if exchange.respond(&q.x, {status = status, headers = headers, content_length = length}).kind != .None {
+		return false
+	}
+	if async.h3_respond(l, request.id, &q.x).kind != .None {
+		return false
+	}
+	q.responded = true
+
+	return true
+}
+
+// Submits the body until the exchange pushes back; finishes it once whole.
+h3e_submit :: proc(q: ^H3E_Req, total: int, source: []u8) {
+	for q.produced < total {
+		amount := min(H3E_CHUNK, total - q.produced)
+		chunk, error := owned.allocate(amount, runtime.heap_allocator())
+		if error.kind != .None {
+			return
+		}
+		if source != nil {
+			copy(chunk.data, source[q.produced:q.produced + amount])
+		} else {
+			for &c, i in chunk.data {
+				c = h3e_byte(q.produced + i)
+			}
+		}
+		if exchange.submit(&q.x, &chunk) != .Accepted {
+			owned.destroy(&chunk)
+			return
+		}
+		q.produced += amount
+	}
+	if q.x.state == .Producing {
+		_ = exchange.finish(&q.x)
+	}
+}
+
+h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
+	app := cast(^H3E_App)user
+	q := cast(^H3E_Req)request.user
+	if q == nil {
+		q = new(H3E_Req, runtime.heap_allocator())
+		q.app = app
+		q.route = h3e_route(request.path)
+		q.body = make([dynamic]u8, runtime.heap_allocator())
+		request.user = q
+		app.requests += 1
+		app.scheme_len = copy(app.scheme[:], request.scheme)
+	}
+	if request.closed {
+		app.closed += 1
+		if request.reset {
+			app.resets += 1
+		}
+		exchange.destroy(&q.x)
+		delete(q.body)
+		free(q, runtime.heap_allocator())
+		request.user = nil
+		return .Done
+	}
+
+	switch q.route {
+	case .Unknown:
+		if !q.responded && !h3e_respond(l, request, q, 404, 0) {
+			return .Done
+		}
+		h3e_submit(q, 0, nil)
+	case .Hello:
+		if !q.responded && !h3e_respond(l, request, q, 200, 6) {
+			return .Done
+		}
+		h3e_submit(q, 6, transmute([]u8)string("hello\n"))
+	case .Echo:
+		if !q.responded {
+			buffer: [4096]u8
+			for {
+				n, error := async.h3_request_read(l, request.id, buffer[:])
+				if n > 0 {
+					append(&q.body, ..buffer[:n])
+					continue
+				}
+				if error.kind != .Peer_Closed {
+					return .Done
+				}
+				break
+			}
+			if !h3e_respond(l, request, q, 200, i64(len(q.body))) {
+				return .Done
+			}
+		}
+		h3e_submit(q, len(q.body), q.body[:])
+	case .Big:
+		if !q.responded && !h3e_respond(l, request, q, 200, H3E_BIG) {
+			return .Done
+		}
+		h3e_submit(q, H3E_BIG, nil)
+	case .Defer:
+		if !q.deferring {
+			producer, error := async.h3_request_defer(l, request.id)
+			if error.kind != .None {
+				return .Done
+			}
+			q.deferring = true
+			job := new(H3E_Job, runtime.heap_allocator())
+			job^ = {producer = producer, worked = &q.worked}
+			thread.create_and_start_with_poly_data(job, h3e_worker, self_cleanup = true)
+			return .Waiting
+		}
+		if !intrinsics.atomic_load(&q.worked) {
+			return .Waiting
+		}
+		if !q.responded {
+			if !async.is_current_task(&app.task) {
+				app.off_task += 1
+			}
+			if !h3e_respond(l, request, q, 200, 9) {
+				return .Done
+			}
+			app.deferred += 1
+		}
+		h3e_submit(q, 9, transmute([]u8)string("deferred\n"))
+	case .Direct:
+		if !q.accepted {
+			headers := []http.Header{{"Sec-WebSocket-Protocol", "echo"}}
+			if async.h3_tunnel_accept(l, request.id, 200, headers, &q.tunnel).kind != .None {
+				return .Done
+			}
+			q.accepted = true
+		}
+		h3e_tunnel_echo(q, &app.direct)
+	case .Step:
+		if !q.accepted {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+				return .Done
+			}
+			q.accepted = true
+			async.h3_tunnel_attach(&q.tunnel, h3e_step, q)
+		}
+	}
+
+	return .Waiting
+}
+
+H3E_Job :: struct {
+	producer: async.Deferred_Producer,
+	worked:   ^bool,
+}
+
+// Runs off the listener task: marks the work done and completes the Deferred.
+h3e_worker :: proc(job: ^H3E_Job) {
+	time.sleep(20 * time.Millisecond)
+	intrinsics.atomic_store(job.worked, true)
+	_ = async.deferred_complete(&job.producer)
+	async.deferred_producer_release(&job.producer)
+	free(job, runtime.heap_allocator())
+}
+
+// Echoes what the tunnel reads, prefixed with "echo:", and finishes after the
+// peer did.
+h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
+	seen.calls += 1
+	if !async.is_current_task(&q.app.task) {
+		seen.off_task += 1
+	}
+	if seen.writable_first < 0 {
+		seen.writable_first = async.h3_tunnel_writable(&q.tunnel)
+	}
+	for {
+		for q.out_at < q.out_len {
+			n, error := async.h3_tunnel_write(&q.tunnel, q.out[q.out_at:q.out_len])
+			if error.kind != .None {
+				return
+			}
+			q.out_at += n
+			seen.echoed += n
+		}
+		q.out_at, q.out_len = 0, 0
+		bytes, _ := async.h3_tunnel_readable(&q.tunnel)
+		if bytes > 0 && seen.readable_first < 0 {
+			seen.readable_first = bytes
+		}
+		buffer: [64]u8
+		n, error := async.h3_tunnel_read(&q.tunnel, buffer[:])
+		if n > 0 {
+			copy(q.out[:], "echo:")
+			q.out_len = 5 + copy(q.out[5:], buffer[:n])
+			continue
+		}
+		if error.kind == .Peer_Closed && !q.finished {
+			if async.h3_tunnel_finish(&q.tunnel).kind == .None {
+				q.finished = true
+				seen.finished = true
+			}
+		}
+		return
+	}
+}
+
+h3e_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Result {
+	q := cast(^H3E_Req)user
+	h3e_tunnel_echo(q, &q.app.step)
+
+	return .Waiting
+}
+
+h3e_curl :: proc() -> string {
+	if value, found := os.lookup_env("HTTP3_TEST_CURL", context.temp_allocator); found && value != "" {
+		return value
+	}
+
+	return H3E_DEFAULT_CURL
+}
+
+h3e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
+	state, stdout, stderr, err := os.process_exec({command = command}, context.temp_allocator)
+	if err != nil || !state.exited {
+		return -1, string(stderr), false
+	}
+
+	return state.exit_code, strings.concatenate({string(stdout), string(stderr)}, context.temp_allocator), true
+}
+
+// curl --http3-only against the facade: a GET, a POST body echoed back, a
+// 200 000-byte response the exchange hands over in several windows, a 404 and
+// an answer after work on another thread. The test fails, never skips,
+// without a curl that speaks HTTP/3.
+@(test)
+h3_listener_serves_curl :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl := h3e_curl()
+	exit, version, ran := h3e_execute({curl, "--version"})
+	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP3"), "%s is a curl with HTTP/3 (set HTTP3_TEST_CURL)", curl) {
+		return
+	}
+	work, made := os.make_directory_temp("", "async-h3-curl-*", context.temp_allocator)
+	if !testing.expect(t, made == nil, "work directory") {
+		return
+	}
+	defer os.remove_all(work)
+	path :: proc(work, name: string) -> string {
+		return strings.concatenate({work, "/", name}, context.temp_allocator)
+	}
+	upload := make([]u8, H3E_UPLOAD, context.temp_allocator)
+	for &c, i in upload {
+		c = u8((i * 7 + 3) % 251)
+	}
+	testing.expect(t, os.write_entire_file(path(work, "upload"), upload) == nil, "upload file")
+
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	base := fmt.tprintf("https://127.0.0.1:%d", app.port)
+
+	hello := [?]string {
+		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		"-w", "%{http_version} %{response_code}", "-o", "-", fmt.tprintf("%s/hello", base),
+	}
+	code, output, ok := h3e_execute(hello[:])
+	testing.expectf(t, ok && code == 0, "GET curl: %d %s", code, output)
+	testing.expectf(t, output == "hello\n3 200", "an HTTP/3 answer: %q", output)
+
+	post := [?]string {
+		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		"--data-binary", strings.concatenate({"@", path(work, "upload")}, context.temp_allocator),
+		"-o", path(work, "echoed"), fmt.tprintf("%s/echo", base),
+	}
+	code, output, ok = h3e_execute(post[:])
+	testing.expectf(t, ok && code == 0, "POST curl: %d %s", code, output)
+	echoed, read_error := os.read_entire_file_from_path(path(work, "echoed"), context.temp_allocator)
+	testing.expectf(t, read_error == nil && len(echoed) == H3E_UPLOAD, "echoed %d bytes", len(echoed))
+	testing.expect(t, read_error == nil && string(echoed) == string(upload), "the POST body came back unchanged")
+
+	big := [?]string {
+		curl, "--http3-only", "-k", "-sS", "--max-time", "30",
+		"-w", "%{http_version} %{response_code} %{size_download}",
+		"-o", path(work, "big"), fmt.tprintf("%s/big", base),
+	}
+	code, output, ok = h3e_execute(big[:])
+	testing.expectf(t, ok && code == 0, "big curl: %d %s", code, output)
+	testing.expectf(t, output == fmt.tprintf("3 200 %d", H3E_BIG), "big response: %q", output)
+	body, big_error := os.read_entire_file_from_path(path(work, "big"), context.temp_allocator)
+	same := big_error == nil && len(body) == H3E_BIG
+	for c, i in body {
+		if !same {
+			break
+		}
+		same = c == h3e_byte(i)
+	}
+	testing.expect(t, same, "the big body arrived intact")
+
+	others := [?]string {
+		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		"-w", "%{response_code}\n", "-o", "-", fmt.tprintf("%s/missing", base),
+		"-o", "-", fmt.tprintf("%s/defer", base),
+	}
+	code, output, ok = h3e_execute(others[:])
+	testing.expectf(t, ok && code == 0, "404 and deferred curl: %d %s", code, output)
+	testing.expectf(t, output == "404\ndeferred\n200\n", "a 404 and a deferred answer: %q", output)
+
+	h3e_stop(t, &app)
+	testing.expect_value(t, app.requests, 5)
+	testing.expect_value(t, app.closed, 5)
+	testing.expect_value(t, app.resets, 0)
+	testing.expect_value(t, string(app.scheme[:app.scheme_len]), "https")
+	testing.expect_value(t, app.deferred, 1)
+	testing.expect_value(t, app.off_task, 0)
+}
+
+// A listener nobody talks to sleeps: a handful of resumes in two seconds, not
+// one per millisecond.
+@(test)
+h3_listener_idle_sleeps :: proc(t: ^testing.T) {
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	before := intrinsics.atomic_load(&app.resumes)
+	time.sleep(2 * time.Second)
+	resumes := intrinsics.atomic_load(&app.resumes) - before
+	testing.expectf(t, resumes < 10, "%d resumes in 2 s of silence", resumes)
+	h3e_stop(t, &app)
+}
+
+// RFC 9220 tunnels opened by the http/v3 capsule's client: one echoed by the
+// handler through h3_tunnel_read/write, one by a step attached to the tunnel
+// and run from the listener's stream callback on the listener task.
+@(test)
+h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(http3.Pool)
+	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+
+	for target in ([]string{"/direct", "/step"}) {
+		tunnel := new(http3.Client_Connect)
+		defer free(tunnel)
+		deadline := time.time_add(time.now(), 10 * time.Second)
+		opened := http3.pool_connect_open(
+			pool,
+			{net.IP4_Loopback, app.port},
+			"synthetic.invalid",
+			{method = "CONNECT", protocol = "websocket", target = target, authority = "synthetic.invalid"},
+			roots.roots[:roots.count],
+			deadline,
+			tunnel,
+		)
+		if !testing.expectf(t, opened == .None, "%s opened: %v", target, opened) {
+			continue
+		}
+		status, headers := http3.client_connect_headers(tunnel)
+		testing.expectf(t, status == 200, "%s answered %d", target, status)
+		if target == "/direct" {
+			testing.expect(t, len(headers) == 1 && headers[0].name == "sec-websocket-protocol" && headers[0].value == "echo", "the accept headers, lowercased")
+		}
+		stream := http3.client_connect_stream(tunnel)
+		sent, wrote := http3.connect_write(stream, transmute([]u8)string("hello"))
+		testing.expect(t, wrote == .None && sent == 5, "sent hello")
+
+		received: [dynamic]u8
+		defer delete(received)
+		ended := false
+		finishing := false
+		for !ended && time.diff(time.now(), deadline) > 0 {
+			if step := http3.client_connect_step(tunnel, deadline); step != .None {
+				testing.expectf(t, false, "%s step: %v", target, step)
+				break
+			}
+			buffer: [64]u8
+			n, read_status := http3.connect_read(stream, buffer[:])
+			if n > 0 {
+				append(&received, ..buffer[:n])
+			}
+			if read_status == .End {
+				ended = true
+			}
+			if !finishing && len(received) >= len("echo:hello") {
+				finishing = true
+				_ = http3.connect_finish(stream)
+			}
+		}
+		testing.expectf(t, string(received[:]) == "echo:hello", "%s echoed %q", target, string(received[:]))
+		testing.expectf(t, ended, "%s ended cleanly", target)
+		testing.expect(t, http3.client_connect_open(tunnel), "the tunnel is still the lane's")
+		http3.client_connect_detach(tunnel)
+	}
+
+	http3.pool_close(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+
+	for seen, i in ([]H3E_Tunnel_Seen{app.direct, app.step}) {
+		name := "direct" if i == 0 else "step"
+		testing.expectf(t, seen.calls > 0, "%s: ran", name)
+		testing.expectf(t, seen.off_task == 0, "%s: always on the listener task (%d off)", name, seen.off_task)
+		testing.expectf(t, seen.readable_first == 5, "%s: readable reported %d bytes", name, seen.readable_first)
+		testing.expectf(t, seen.writable_first > 0, "%s: writable reported %d", name, seen.writable_first)
+		testing.expectf(t, seen.echoed == 10, "%s: echoed %d bytes", name, seen.echoed)
+		testing.expectf(t, seen.finished, "%s: finished", name)
+	}
+	testing.expect_value(t, app.closed, 2)
+	testing.expect_value(t, app.resets, 0)
+}
