@@ -5,6 +5,7 @@ import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import "budget"
 import "http"
 import "http/exchange"
 import "owned"
@@ -295,7 +296,7 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, valid)
 	testing.expect_value(t, resolved.max_head_bytes, H1_DEFAULT_HEAD_BYTES)
 	testing.expect_value(t, resolved.max_headers, http.MAX_HEADERS)
-	testing.expect_value(t, resolved.max_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_requests, H1_DEFAULT_MAX_REQUESTS)
 	testing.expect_value(t, resolved.head_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.idle_timeout, H1_DEFAULT_TIMEOUT)
@@ -309,7 +310,7 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
 			{max_headers = http.MAX_HEADERS + 1},
-			{max_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{max_requests = -1},
 			{body_timeout = -time.Second},
 			{write_timeout = 25 * time.Hour},
@@ -514,7 +515,7 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 		f := new(Fixture, runtime.heap_allocator())
 		defer free(f, runtime.heap_allocator())
 		f.status, f.length = 200, 0
-		f.config = {max_body_bytes = 10, max_head_bytes = 64}
+		f.config = {max_request_body_bytes = 10, max_head_bytes = 64}
 		@(static) current: string
 		@(static) expected: string
 		current, expected = test.request, test.response
@@ -664,4 +665,28 @@ h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
 	testing.expect(t, !f.closed_seen, "a request that ended normally gets no closed call")
 	_, refused := h1_request_defer(&f.conn)
 	testing.expect_value(t, refused.kind, Error_Kind.Not_Initialized)
+}
+
+// A managed scope with zero connection and request limits charges the server
+// scope itself (docs/configs.md section 2): the request is served, and what
+// it allocated was charged to the scope and given back.
+@(test)
+h1_server_zero_limits_share_the_scope :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	scope, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	defer budget.release_scope(&scope)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = {scope = scope}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+	})
+	testing.expect_value(t, f.requests, 1)
+	view, viewed := budget.snapshot(scope)
+	testing.expect_value(t, viewed, budget.Error.None)
+	testing.expect_value(t, view.used.bytes, u64(0))
+	testing.expect(t, view.peak.bytes > 0, "the connection charged the server scope")
 }

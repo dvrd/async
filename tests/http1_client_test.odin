@@ -285,14 +285,17 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	resolved, valid := h1_client_config(nil, {decode = {.Identity, .Gzip}})
 	testing.expect(t, valid)
 	testing.expect_value(t, resolved.max_head_bytes, http.MAX_HEADER_SIZE)
-	testing.expect_value(t, resolved.max_body_bytes, u64(http.DEFAULT_MAX_BODY_SIZE))
-	testing.expect_value(t, resolved.max_decoded_bytes, u64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_informational, H1_DEFAULT_INFORMATIONAL)
 	testing.expect(t, resolved.decode == {.Gzip})
 	for config in ([]H1_Client_Config {
 			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
-			{max_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_response_body_bytes = -1},
+			{max_decoded_bytes = http.MAX_BODY_SIZE + 1},
+			{max_decoded_bytes = -1},
 			{max_informational = -1},
 		}) {
 		_, ok := h1_client_config(nil, config)
@@ -546,7 +549,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		name:           string,
 		response:       string,
 		decode:         bit_set[Coding],
-		max_decoded:    u64,
+		max_decoded:    i64,
 		coding:         Coding,
 		body:           string,
 		reusable:       bool,

@@ -38,11 +38,12 @@ H1_Client_Config :: struct {
 	scope:             Budget_Scope,
 	// The response head, 1xx heads each. Zero is http.MAX_HEADER_SIZE, the most.
 	max_head_bytes:    int,
-	// The response body as it travels. Zero is http.DEFAULT_MAX_BODY_SIZE; at
-	// most http.MAX_BODY_SIZE.
-	max_body_bytes:    u64,
-	// The body once decoded. Zero is max_body_bytes.
-	max_decoded_bytes: u64,
+	// The response body as it travels, at most HTTP_MAX_BODY_SIZE. Zero is
+	// HTTP_DEFAULT_MAX_BODY_SIZE.
+	max_response_body_bytes: i64,
+	// The body once decoded, at most HTTP_MAX_BODY_SIZE. Zero is
+	// max_response_body_bytes.
+	max_decoded_bytes:       i64,
 	// 1xx responses skipped before the final one. Zero is 7.
 	max_informational: int,
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
@@ -582,7 +583,7 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			n = count
 		}
 		x._received += u64(n)
-		if x._received > x._config.max_body_bytes {
+		if x._received > u64(x._config.max_response_body_bytes) {
 			return 0, h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
 		}
 		return n, {}
@@ -718,11 +719,11 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Client_Config) -> (H1_Client_Co
 	if result.max_head_bytes == 0 {
 		result.max_head_bytes = http.MAX_HEADER_SIZE
 	}
-	if result.max_body_bytes == 0 {
-		result.max_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	if result.max_response_body_bytes == 0 {
+		result.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
 	if result.max_decoded_bytes == 0 {
-		result.max_decoded_bytes = result.max_body_bytes
+		result.max_decoded_bytes = result.max_response_body_bytes
 	}
 	if result.max_informational == 0 {
 		result.max_informational = H1_DEFAULT_INFORMATIONAL
@@ -734,7 +735,10 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Client_Config) -> (H1_Client_Co
 
 	return result, (result.max_head_bytes > 0 &&
 		result.max_head_bytes <= http.MAX_HEADER_SIZE &&
-		result.max_body_bytes <= http.MAX_BODY_SIZE &&
+		result.max_response_body_bytes > 0 &&
+		result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
+		result.max_decoded_bytes > 0 &&
+		result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
 		result.max_informational > 0 &&
 		deadline_valid(r, result.deadline))
 }
@@ -896,7 +900,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		x._upgraded = true
 		reuse = false
 	} else if h.framing != .None {
-		if h.framing == .Length && h.content_length > x._config.max_body_bytes {
+		if h.framing == .Length && h.content_length > u64(x._config.max_response_body_bytes) {
 			return h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
 		}
 		encodings := 0
@@ -912,15 +916,15 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			coding = parsed
 		}
 		if h.framing == .Chunked {
-			if v1.chunk_decoder_init(&x._chunk, x._config.max_body_bytes).kind != .None {
+			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)).kind != .None {
 				return h1_exchange_fail(x, internal_fault(), {kind = .Invalid_Config})
 			}
 		}
 		if coding != .Identity {
 			config := Body_Decoder_Config {
 				coding            = coding,
-				max_encoded_bytes = i64(x._config.max_body_bytes),
-				max_decoded_bytes = i64(x._config.max_decoded_bytes),
+				max_encoded_bytes = x._config.max_response_body_bytes,
+				max_decoded_bytes = x._config.max_decoded_bytes,
 				allocator         = x._allocator,
 			}
 			if error := body_decoder_init(&x._decoder, config); error.kind != .None {

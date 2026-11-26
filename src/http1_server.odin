@@ -53,11 +53,14 @@ H1_STEP_LIMIT :: 64
 
 // Settings of one connection. Zero values select the defaults named.
 H1_Server_Config :: struct {
-	// The server's budget scope. The connection opens a child scope with
-	// connection_limits and, for each request, an operation scope under it with
-	// request_limits, whose allocator is H1_Request.allocator. Zero is
-	// unmanaged.
+	// The server's budget scope, the parent of everything the connection
+	// charges (docs/configs.md section 2). Zero is unmanaged.
 	scope:                              Budget_Scope,
+	// With a managed scope: the connection opens a child scope with
+	// connection_limits and, for each request, an operation scope under it with
+	// request_limits, whose allocator is H1_Request.allocator. Zero limits open
+	// no child: the connection charges scope, and a request the connection's
+	// scope.
 	connection_limits, request_limits: Budget_Limits,
 	// A request head, leading empty lines included; above it a 431. Zero is
 	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
@@ -65,9 +68,9 @@ H1_Server_Config :: struct {
 	// Header fields of one request; above it a 431. Zero is http.MAX_HEADERS,
 	// which is also the most.
 	max_headers:                        int,
-	// A request body, declared or chunked; above it a 413. Zero is
-	// http.DEFAULT_MAX_BODY_SIZE; at most http.MAX_BODY_SIZE.
-	max_body_bytes:                     i64,
+	// A request body, declared or chunked, at most HTTP_MAX_BODY_SIZE; above it
+	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE.
+	max_request_body_bytes:             i64,
 	// Requests on one connection. Zero is H1_DEFAULT_MAX_REQUESTS; 1 disables
 	// keep-alive.
 	max_requests:                       int,
@@ -87,6 +90,10 @@ H1_Server_Config :: struct {
 	// Never send 100 Continue. The zero value sends it before the first body read
 	// of a request that expects it, as Saba does.
 	no_continue:                        bool,
+	// Backs the connection's buffers and each request's storage, charged to
+	// the budget scopes when scope is managed. Zero is context.allocator at
+	// h1_server_begin.
+	allocator:                          mem.Allocator,
 }
 
 // One request as the handler sees it. Strings borrow the connection's storage
@@ -281,9 +288,9 @@ h1_server_begin :: proc(
 		_config  = resolved,
 		_handler = handler,
 		_user    = user,
-		_backing = context.allocator,
+		_backing = resolved.allocator,
 	}
-	if failure := budget.scope_tree_open_connection(&candidate._tree, resolved.scope, resolved.connection_limits);
+	if failure := h1_server_open_connection(&candidate._tree, resolved.scope, resolved.connection_limits);
 	   failure != .None {
 		c^ = {_error = budget_failure(failure), _budget_failure = failure}
 		return c._error
@@ -704,8 +711,11 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	if result.max_headers == 0 {
 		result.max_headers = http.MAX_HEADERS
 	}
-	if result.max_body_bytes == 0 {
-		result.max_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	if result.max_request_body_bytes == 0 {
+		result.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	}
+	if result.allocator.procedure == nil {
+		result.allocator = context.allocator
 	}
 	if result.max_requests == 0 {
 		result.max_requests = H1_DEFAULT_MAX_REQUESTS
@@ -727,8 +737,8 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		result.max_head_bytes <= http.MAX_HEADER_SIZE &&
 		result.max_headers > 0 &&
 		result.max_headers <= http.MAX_HEADERS &&
-		result.max_body_bytes > 0 &&
-		result.max_body_bytes <= http.MAX_BODY_SIZE &&
+		result.max_request_body_bytes > 0 &&
+		result.max_request_body_bytes <= http.MAX_BODY_SIZE &&
 		result.max_requests > 0 &&
 		result.min_transfer_rate >= 0
 
@@ -792,7 +802,7 @@ h1_head_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more: 
 h1_request_begin :: proc(c: ^H1_Server_Connection, length: int) {
 	raw := string(c._input[:length])
 	c._stats.requests += 1
-	allocator, allocation := budget.scope_tree_open_operation(&c._tree, c._config.request_limits, c._backing)
+	allocator, allocation := h1_server_open_request(&c._tree, c._config.request_limits, c._backing)
 	if allocation.kind != .None {
 		if c._budget_failure == .None {
 			c._budget_failure = allocation.budget
@@ -818,7 +828,7 @@ h1_request_begin :: proc(c: ^H1_Server_Connection, length: int) {
 		h1_answer(c, status, error, {kind = .Invalid_Header})
 		return
 	}
-	limit := c._config.max_body_bytes
+	limit := c._config.max_request_body_bytes
 	if head.content_length > 0 && i64(head.content_length) > limit {
 		h1_answer(c, .Content_Too_Large, {kind = .Capacity}, {kind = .Body_Oversized})
 		return
@@ -1398,3 +1408,30 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 	return false
 }
 
+
+// The connection's scope: a child of server with limits, or, for zero limits,
+// server itself (docs/configs.md section 2).
+@(private)
+h1_server_open_connection :: proc(tree: ^budget.Scope_Tree, server: Budget_Scope, limits: Budget_Limits) -> Budget_Error {
+	if limits == {} {
+		return budget.scope_tree_share_connection(tree, server)
+	}
+	return budget.scope_tree_open_connection(tree, server, limits)
+}
+
+// A request's operation scope: a child of the connection's with limits, or,
+// for zero limits, the connection's scope itself.
+@(private)
+h1_server_open_request :: proc(
+	tree: ^budget.Scope_Tree,
+	limits: Budget_Limits,
+	backing: mem.Allocator,
+) -> (
+	mem.Allocator,
+	Budget_Allocator_Error,
+) {
+	if limits == {} {
+		return budget.scope_tree_adopt_operation(tree, tree.connection, backing)
+	}
+	return budget.scope_tree_open_operation(tree, limits, backing)
+}
