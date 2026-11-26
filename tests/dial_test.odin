@@ -84,6 +84,9 @@ dns_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_dns({status = .Timeout}).kind, Error_Kind.Timeout)
 	testing.expect_value(t, error_from_dns({status = .Cancelled}).kind, Error_Kind.Cancelled)
 	testing.expect_value(t, error_from_dns({status = .Invalid_Config}).kind, Error_Kind.Invalid_Config)
+	// Every query slot taken: a bound reached (docs/errors.md, row 7), not the
+	// caller's configuration.
+	testing.expect_value(t, error_from_dns({status = .Busy}).kind, Error_Kind.Capacity)
 	missing := error_from_dns({status = .Name_Error})
 	testing.expect_value(t, missing.kind, Error_Kind.Network_Error)
 	testing.expect_value(t, missing.network_cause, net.Network_Error(net.Resolve_Error.Unable_To_Resolve))

@@ -163,6 +163,7 @@ Signal	alias	signal_api.Signal
 Socket	alias	rt.Socket
 Stream	struct	struct
 Stream_Config	struct	struct
+Stream_Failure	struct	struct
 Stream_Kind	enum	enum
 Stream_Probe	alias	rt.Stream_Probe
 TLS_Error	alias	tls_api.Error
@@ -523,11 +524,11 @@ stream_close	proc	proc(s: ^Stream, deadline: Deadline) -> Error
 stream_connection	proc	proc(s: ^Stream) -> (net.Async_Connection, Error)
 stream_destroy	proc	proc(s: ^Stream)
 stream_drive	proc	proc(s: ^Stream) -> Error
+stream_failure	proc	proc(s: ^Stream) -> Stream_Failure
 stream_idle	proc	proc(s: ^Stream) -> bool
 stream_peer	proc	proc(s: ^Stream) -> Peer_Identity
 stream_quiescent	proc	proc(s: ^Stream) -> bool
 stream_read	proc	proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error)
-stream_tls_error	proc	proc(s: ^Stream) -> TLS_Error
 stream_wait	proc	proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error
 stream_write	proc	proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 task_state	alias	rt.task_state

@@ -94,6 +94,21 @@ Stream :: struct {
 	_protocol:  [ALPN_MAX]u8,
 	// stream_teardown waits no longer than this for the Stream to settle.
 	_teardown:  Deadline,
+	// A dial's resolver status when DNS failed, for stream_failure.
+	_dns_error: DNS_Error,
+	// The begin failed: the Stream holds only its failure, and a new begin
+	// starts over.
+	_begin_failed: bool,
+}
+
+// Why a Stream failed (docs/errors.md, section 2): its terminal Error, the TLS
+// failure behind it (an alert, a certificate rejection, a configuration the
+// engine refused) and a dial's resolver status. Zero until it failed; valid
+// until stream_destroy, after a failed begin too.
+Stream_Failure :: struct {
+	error: Error,
+	tls:   TLS_Error,
+	dns:   DNS_Error,
 }
 
 // How long an aborted Stream's teardown waits for it to settle before the
@@ -167,7 +182,7 @@ Stream_TLS :: struct {
 // stream_abort and keep driving until stream_quiescent.
 stream_drive :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
-		return {kind = .Invalid_Config}
+		return {kind = .Not_Initialized}
 	}
 	if s._bridge == nil {
 		return {}
@@ -183,10 +198,11 @@ stream_drive :: proc(s: ^Stream) -> Error {
 // The buffer is borrowed only during the call.
 //
 // After stream_connection the byte stream belongs to the returned connection
-// and this returns .Invalid_Config.
+// and this returns .Not_Initialized. A deadline of another runtime is
+// .Invalid_Config.
 stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error) {
-	if !stream_valid(s) || !deadline_valid(s._runtime, deadline) || s._handed {
-		return 0, {kind = .Invalid_Config}
+	if error := stream_io_check(s, deadline); error.kind != .None {
+		return 0, error
 	}
 	if s._phase != .Open {
 		return 0, stream_phase_error(s)
@@ -214,7 +230,8 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 			continue
 		}
 		if t.read_error != nil {
-			return 0, error_from_net(t.read_error)
+			stream_note_tls(s)
+			return 0, stream_net_error(s, t.read_error)
 		}
 		if deadline_expired(s._runtime, deadline) {
 			return 0, {kind = .Timeout}
@@ -231,10 +248,10 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 // be accepted yet: call stream_wait. For TLS the bytes are copied, so data is
 // borrowed only during the call. A zero deadline is none.
 //
-// After stream_connection this returns .Invalid_Config, as stream_read does.
+// After stream_connection this returns .Not_Initialized, as stream_read does.
 stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error) {
-	if !stream_valid(s) || !deadline_valid(s._runtime, deadline) || s._handed {
-		return 0, {kind = .Invalid_Config}
+	if error := stream_io_check(s, deadline); error.kind != .None {
+		return 0, error
 	}
 	if s._phase != .Open {
 		return 0, stream_phase_error(s)
@@ -251,7 +268,8 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 		}
 	}
 	if t.write_error != nil {
-		return 0, error_from_net(t.write_error)
+		stream_note_tls(s)
+		return 0, stream_net_error(s, t.write_error)
 	}
 	if len(data) == 0 {
 		return 0, {}
@@ -266,7 +284,8 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 
 	if error := net.async_write(stream_engine(s), &t.write, t.outgoing[:n]); error != nil {
 		t.write_error = error
-		return 0, error_from_net(error)
+		stream_note_tls(s)
+		return 0, stream_net_error(s, error)
 	}
 	t.write_started = true
 
@@ -283,7 +302,10 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 // waits for what it needs itself. On an open TCP Stream with read = write =
 // false only the deadline (and whatever else wakes the task) ends the wait.
 stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error {
-	if !stream_valid(s) || !deadline_valid(s._runtime, deadline) {
+	if !stream_valid(s) {
+		return {kind = .Not_Initialized}
+	}
+	if !deadline_valid(s._runtime, deadline) {
 		return {kind = .Invalid_Config}
 	}
 	if s._yield {
@@ -322,7 +344,7 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 				return {}
 			}
 			if error := stream_tls_submit_read(s); error.kind != .None {
-				return {}
+				return error
 			}
 		}
 		if write && (!t.write_started || t.write_done) {
@@ -348,7 +370,10 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 // which closes a bare Socket at once: this one closes the TLS session first and
 // leaves the Stream to stream_quiescent and stream_destroy.
 stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
-	if !stream_valid(s) || !deadline_valid(s._runtime, deadline) {
+	if !stream_valid(s) {
+		return {kind = .Not_Initialized}
+	}
+	if !deadline_valid(s._runtime, deadline) {
 		return {kind = .Invalid_Config}
 	}
 	if s._bridge == nil {
@@ -379,7 +404,7 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 		return {kind = .Timeout}
 	}
 
-	return error_from_net(b.close_error)
+	return stream_net_error(s, b.close_error)
 }
 
 // Starts teardown without close_notify: pending operations end with
@@ -513,14 +538,14 @@ stream_destroy :: proc(s: ^Stream) {
 // stream_abort and stream_quiescent stay the Stream's.
 stream_connection :: proc(s: ^Stream) -> (net.Async_Connection, Error) {
 	if !stream_valid(s) {
-		return {}, {kind = .Invalid_Config}
+		return {}, {kind = .Not_Initialized}
 	}
 	if s._phase != .Open {
 		return {}, stream_phase_error(s)
 	}
 	if t := s._tls; t != nil && (t.read_started || t.write_started || t.staged_at < t.staged_end) {
 		// The Stream's own operations still use the engine's slots or bytes.
-		return {}, {kind = .Task_Busy}
+		return {}, {kind = .Wrong_Phase}
 	}
 	if s._bridge == nil {
 		if error := stream_bind(s); error.kind != .None {
@@ -529,7 +554,7 @@ stream_connection :: proc(s: ^Stream) -> (net.Async_Connection, Error) {
 	}
 	connection := stream_engine(s)
 	if connection.submit == nil {
-		return {}, {kind = .Closed}
+		return {}, internal_fault(.Invalid_Connection)
 	}
 	s._handed = true
 
@@ -546,12 +571,21 @@ stream_peer :: proc(s: ^Stream) -> Peer_Identity {
 	return tls_api.server_async_connection_state(s._tls.server).peer_identity
 }
 
-// The TLS failure behind the Stream's last error (an alert, a certificate
-// rejection), or nil. Error.network_cause carries only the transport's part.
-stream_tls_error :: proc(s: ^Stream) -> TLS_Error {
-	if !stream_valid(s) {
-		return nil
+// Why the Stream failed: Stream_Failure. The TLS part may be set before the
+// Stream's own error, while the engine reports a failure the Stream has not
+// returned yet.
+stream_failure :: proc(s: ^Stream) -> Stream_Failure {
+	if s == nil || s._self != s {
+		return {}
 	}
+
+	return {error = s._error, tls = stream_tls_failure(s), dns = s._dns_error}
+}
+
+// The TLS failure behind the Stream's error: the one it recorded, else the
+// live engine's.
+@(private)
+stream_tls_failure :: proc(s: ^Stream) -> TLS_Error {
 	if s._tls_error != nil {
 		return s._tls_error
 	}
@@ -690,15 +724,12 @@ error_from_net :: proc(e: net.Network_Error) -> Error {
 	return {kind = kind, network_cause = e}
 }
 
-// A TLS error as the runtime's Error: its transport cause through
-// error_from_net, and a protocol or local TLS failure as .Network_Error with
-// network_cause Connection_Error.Protocol_Failed. nil is no error.
+// A TLS error as the runtime's Error (docs/errors.md, section 1): a
+// configuration the engine refused is .Invalid_Config, a certificate or
+// handshake failure .Network_Error with network_cause Protocol_Failed, its
+// transport cause through error_from_net. The TLS error itself is
+// Stream_Failure.tls. nil is no error.
 error_from_tls :: proc(e: TLS_Error) -> Error {
-	protocol_failed :: Error {
-		kind          = .Network_Error,
-		network_cause = net.Connection_Error.Protocol_Failed,
-	}
-
 	switch cause in e {
 	case nil:
 		return {}
@@ -708,10 +739,11 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 		#partial switch cause {
 		case .None:
 			return {}
-		case .EOF, .Unexpected_EOF:
-			return {kind = .Peer_Closed}
+		case .EOF:
+			return {kind = .Peer_Closed, network_cause = net.Connection_Error.Peer_Closed}
 		}
-		return protocol_failed
+		// A truncated record (Unexpected_EOF) is invalid peer data too.
+		return protocol_failed()
 	case net.TCP_Send_Error:
 		return error_from_net(cause)
 	case net.TCP_Recv_Error:
@@ -719,18 +751,81 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 	case net.Dial_Error:
 		return error_from_net(cause)
 	case tls_api.General_Error:
-		if cause == .Cancelled {
+		switch cause {
+		case .Invalid_Config, .Invalid_Trust_Roots, .Credential_Failed, .Invalid_SNI_Hostname:
+			return {kind = .Invalid_Config}
+		case .Deadline_Unsupported, .Nonblocking_Socket, .Unsupported_Client_Certificate_Requested:
+			return {kind = .Unsupported}
+		case .Invalid_State:
+			return {kind = .Wrong_Phase}
+		case .Limit_Exceeded:
+			return {kind = .Capacity}
+		case .Address_Refused:
+			return {kind = .Refused}
+		case .Name_Resolution_Failed:
+			return {kind = .Network_Error, network_cause = net.Resolve_Error.Unable_To_Resolve}
+		case .Cancelled:
 			return {kind = .Cancelled, network_cause = net.Connection_Error.Cancelled}
+		case .Entropy_Unavailable, .Clock_Unavailable, .Failed_Key_Share_Generation:
+			return {kind = .System_Error}
+		case .Early_Data_Rejected:
+			return protocol_failed()
 		}
-		return protocol_failed
+		return protocol_failed()
 	case tls_api.Protocol_Error:
 		if cause == .Close_Notify {
 			return {kind = .Peer_Closed, network_cause = net.Connection_Error.Peer_Closed}
 		}
-		return protocol_failed
+		return protocol_failed()
 	}
 
-	return protocol_failed
+	return protocol_failed()
+}
+
+// A transport error the TLS engine or the bridge reported, as the runtime's
+// Error: the runtime Error the bridge kept when it had to flatten it (a
+// system_code, an allocation_cause, a kind core:net has no value for), else
+// error_from_net.
+@(private)
+stream_net_error :: proc(s: ^Stream, e: net.Network_Error) -> Error {
+	if b := s._bridge; b != nil && b.transport.cause.kind != .None {
+		flattened := false
+		#partial switch cause in e {
+		case net.TCP_Send_Error:
+			flattened = cause == .Unknown
+		case net.TCP_Recv_Error:
+			flattened = cause == .Unknown
+		case net.Connection_Error:
+			flattened = cause == .Close_Failed
+		}
+		if flattened {
+			return b.transport.cause
+		}
+	}
+
+	return error_from_net(e)
+}
+
+// Keeps the engine's TLS failure once the Stream returns an error for it:
+// after close the engine is gone, and stream_failure still says why.
+@(private)
+stream_note_tls :: proc(s: ^Stream) {
+	if s._tls_error == nil && s._tls != nil {
+		s._tls_error = stream_tls_failure(s)
+	}
+}
+
+// The checks of stream_read and stream_write.
+@(private)
+stream_io_check :: proc(s: ^Stream, deadline: Deadline) -> Error {
+	if !stream_valid(s) || s._handed {
+		return {kind = .Not_Initialized}
+	}
+	if !deadline_valid(s._runtime, deadline) {
+		return {kind = .Invalid_Config}
+	}
+
+	return {}
 }
 
 @(private)
@@ -758,7 +853,7 @@ stream_begin_check :: proc(s: ^Stream, task: ^Task) -> Error {
 	if s == nil || task == nil || task.runtime == nil {
 		return {kind = .Invalid_Config}
 	}
-	if s._self != nil {
+	if s._self != nil && !s._begin_failed {
 		return {kind = .Already_Initialized}
 	}
 	if !is_current_task(task) {
@@ -775,7 +870,7 @@ stream_phase_error :: proc(s: ^Stream) -> Error {
 	case .Empty:
 		return {kind = .Not_Initialized}
 	case .Resolving, .Connecting, .Handshaking:
-		return {kind = .Not_Started}
+		return {kind = .Wrong_Phase}
 	case .Open:
 		return {}
 	case .Closing, .Closed:
@@ -796,7 +891,7 @@ stream_fail :: proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error
 	if s._error.kind == .None {
 		s._error = error
 		if s._error.kind == .None {
-			s._error = {kind = .Network_Error, network_cause = net.Connection_Error.Protocol_Failed}
+			s._error = internal_fault()
 		}
 	}
 	if s._tls_error == nil {
@@ -900,8 +995,9 @@ stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 // engine received any operation: nothing calls back, so the engine is abandoned
 // and everything freed. The socket stays the caller's.
 @(private)
-stream_unwind :: proc(s: ^Stream) {
+stream_unwind :: proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error {
 	allocator := s._allocator
+	kind, runtime, task := s.kind, s._runtime, s._task
 	if t := s._tls; t != nil {
 		if t.server != nil {
 			tls_api.server_async_abandon(t.server)
@@ -917,7 +1013,20 @@ stream_unwind :: proc(s: ^Stream) {
 	if d := s._dial; d != nil {
 		free(d, allocator)
 	}
-	s^ = {}
+	// What is left is the failure: stream_failure reads it, stream_destroy
+	// zeroes it, and a new begin starts over.
+	s^ = {
+		kind          = kind,
+		_self         = s,
+		_runtime      = runtime,
+		_task         = task,
+		_phase        = .Failed,
+		_error        = error,
+		_tls_error    = failure,
+		_begin_failed = true,
+	}
+
+	return error
 }
 
 // Releases the TLS engine without its close (erasing its keys); no callback
@@ -949,9 +1058,14 @@ stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 	}
 	result := bridge.drive(&b.executor)
 
-	if bridge.fault(&b.executor) != .None {
+	if fault := bridge.fault(&b.executor); fault != .None {
 		stream_abandon(s)
-		return .Done, stream_fail(s, {kind = .Closed, network_cause = net.Connection_Error.Protocol_Failed})
+		cause := net.Connection_Error.Invalid_Connection
+		#partial switch fault {
+		case .Wrong_Owner, .Reentrant_Drive:
+			cause = .Invalid_Operation
+		}
+		return .Done, stream_fail(s, internal_fault(cause))
 	}
 
 	return result, {}

@@ -386,3 +386,21 @@ use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t:
 	fault_fixture_finish(t, f, .Wrong_Owner)
 	testing.expect_value(t, owner.resumes, 2)
 }
+
+// core:net has no value for a system_code, an allocation_cause or a kind such
+// as .Wrong_Task: translate reports Unknown, and translate_kept keeps the
+// runtime Error on the Transport, first one wins, for the Stream to return.
+@(test)
+translate_kept_keeps_what_net_cannot_carry :: proc(t: ^testing.T) {
+	s: Transport
+	system := async.Error{kind = .System_Error, system_code = 54}
+	testing.expect_value(t, translate_kept(&s, system, false), net.Network_Error(net.TCP_Recv_Error.Unknown))
+	testing.expect_value(t, s.cause, system)
+	testing.expect_value(t, translate_kept(&s, {kind = .Wrong_Task}, true), net.Network_Error(net.TCP_Send_Error.Unknown))
+	testing.expect_value(t, s.cause, system)
+
+	// What core:net carries is not kept.
+	other: Transport
+	testing.expect_value(t, translate_kept(&other, {kind = .Peer_Closed}, false), net.Network_Error(net.Connection_Error.Peer_Closed))
+	testing.expect_value(t, other.cause.kind, async.Error_Kind.None)
+}

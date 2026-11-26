@@ -112,7 +112,7 @@ Client_Response :: struct {
 // Why an exchange failed, beyond its Error: the protocol it last ran on and
 // that protocol's details. h3 is also set when HTTP/3 failed and the request
 // fell back to TCP. tls is the TLS failure behind it (a certificate the roots
-// do not trust, an alert): stream_tls_error of the connection's Stream for
+// do not trust, an alert): stream_failure(...).tls of the connection's Stream for
 // HTTP/1.1 and HTTP/2, including a dial that failed in its handshake. HTTP/3
 // reports only that its certificate check failed (H3_Failure.client is
 // .Certificate), which tls gives as Protocol_Error.Bad_Certificate.
@@ -814,7 +814,7 @@ client_exchange_failure :: proc(x: ^Client_Exchange) -> Client_Failure {
 		#partial switch x._state {
 		case .HTTP1, .H2:
 			if conn := x._conn; conn != nil && x._client != nil {
-				failure.tls = stream_tls_error(&conn.stream)
+				failure.tls = stream_failure(&conn.stream).tls
 			}
 		}
 	}
@@ -1213,7 +1213,7 @@ client_dial_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result: Resum
 	}
 	// The dial failed: the requests waiting for it fail too, unless another
 	// connection may still serve them, with the TLS failure behind it.
-	tls := stream_tls_error(&conn.stream)
+	tls := stream_failure(&conn.stream).tls
 	stream_abort(&conn.stream)
 	conn.state = .Quiesce
 	others := false

@@ -91,20 +91,17 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	}
 
 	if error := stream_tls_new(s); error.kind != .None {
-		stream_unwind(s)
-		return error
+		return stream_unwind(s, error)
 	}
 	if error := stream_bind(s); error.kind != .None {
-		stream_unwind(s)
-		return error
+		return stream_unwind(s, error)
 	}
 	t, b := s._tls, s._bridge
 	allocation: mem.Allocator_Error
 	t.server, allocation = new(tls_api.Server_Async_Conn, s._allocator)
 
 	if allocation != nil {
-		stream_unwind(s)
-		return {kind = .Allocation_Failed, allocation_cause = allocation}
+		return stream_unwind(s, {kind = .Allocation_Failed, allocation_cause = allocation})
 	}
 
 	// Lifted from Saba's tls_begin (src/core/connection.odin:817-891).
@@ -127,8 +124,9 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	); failure != nil {
 		free(t.server, s._allocator)
 		t.server = nil
-		stream_unwind(s)
-		return error_from_tls(failure) if failure != tls_api.General_Error.Invalid_Config else Error{kind = .Invalid_Config}
+		// A refused configuration (credentials, limits) is .Invalid_Config;
+		// stream_failure(s).tls says which.
+		return stream_unwind(s, error_from_tls(failure), failure)
 	}
 	t.server_handshake = {
 		callback  = stream_server_handshake_done,
@@ -142,13 +140,11 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 
 	// The handshake's raw reads and writes end at its deadline too.
 	if error := bridge.set_request_budget(&b.executor, s._deadline); error.kind != .None {
-		stream_unwind(s)
-		return error
+		return stream_unwind(s, error)
 	}
 	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, bridge.wall_budget(&b.executor));
 	   failure != nil {
-		stream_unwind(s)
-		return error_from_tls(failure)
+		return stream_unwind(s, error_from_tls(failure), failure)
 	}
 
 	return {}
@@ -158,9 +154,14 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 // .Pending; it drives the Stream itself (stream_drive). On .Pending call
 // accept_tls_wait and return what it asks for. .None means established:
 // s.protocol holds the negotiated ALPN protocol and stream_peer the client
-// identity. A TLS failure is .Network_Error; stream_tls_error has the alert.
+// identity; later calls return .None again. A TLS failure is .Network_Error
+// (or .Invalid_Config for a refused configuration); stream_failure(s).tls has
+// the alert.
 accept_tls_finish :: proc(s: ^Stream) -> Error {
-	if !stream_valid(s) || s.kind != .TLS_Server {
+	if !stream_valid(s) {
+		return {kind = .Not_Initialized}
+	}
+	if s.kind != .TLS_Server {
 		return {kind = .Invalid_Config}
 	}
 	if s._phase != .Handshaking {
@@ -200,7 +201,10 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 // Arms what accept_tls_finish waits for, with the handshake's deadline:
 // .Pending means return .Waiting, .None return .Yield, as every *_wait call.
 accept_tls_wait :: proc(s: ^Stream) -> Error {
-	if !stream_valid(s) || s.kind != .TLS_Server {
+	if !stream_valid(s) {
+		return {kind = .Not_Initialized}
+	}
+	if s.kind != .TLS_Server {
 		return {kind = .Invalid_Config}
 	}
 

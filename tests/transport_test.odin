@@ -103,11 +103,35 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_tls(io.Error.EOF).kind, Error_Kind.Peer_Closed)
 	allocation := error_from_tls(mem.Allocator_Error.Out_Of_Memory)
 	testing.expect(t, allocation.kind == .Allocation_Failed && allocation.allocation_cause == .Out_Of_Memory)
+	// A certificate or handshake failure, and invalid peer data, are
+	// .Network_Error with Protocol_Failed (docs/errors.md, row 17).
 	protocol_failed := net.Network_Error(net.Connection_Error.Protocol_Failed)
-	failures := []TLS_Error{tls_api.Protocol_Error.Bad_Certificate, tls_api.General_Error.Invalid_Config, io.Error.Unknown}
+	failures := []TLS_Error{tls_api.Protocol_Error.Bad_Certificate, io.Error.Unknown, io.Error.Unexpected_EOF, tls_api.General_Error.Early_Data_Rejected}
 	for failure in failures {
 		e := error_from_tls(failure)
 		testing.expectf(t, e.kind == .Network_Error && e.network_cause == protocol_failed, "%v -> %v", failure, e)
+	}
+	// A configuration the engine refused is the caller's (row 16), and the
+	// other local General_Errors each take their row.
+	Row :: struct {
+		failure: TLS_Error,
+		kind:    Error_Kind,
+	}
+	rows := []Row {
+		{tls_api.General_Error.Invalid_Config, .Invalid_Config},
+		{tls_api.General_Error.Invalid_Trust_Roots, .Invalid_Config},
+		{tls_api.General_Error.Credential_Failed, .Invalid_Config},
+		{tls_api.General_Error.Invalid_SNI_Hostname, .Invalid_Config},
+		{tls_api.General_Error.Deadline_Unsupported, .Unsupported},
+		{tls_api.General_Error.Invalid_State, .Wrong_Phase},
+		{tls_api.General_Error.Limit_Exceeded, .Capacity},
+		{tls_api.General_Error.Address_Refused, .Refused},
+		{tls_api.General_Error.Name_Resolution_Failed, .Network_Error},
+		{tls_api.General_Error.Entropy_Unavailable, .System_Error},
+	}
+	for row in rows {
+		e := error_from_tls(row.failure)
+		testing.expectf(t, e.kind == row.kind, "%v -> %v", row.failure, e)
 	}
 }
 
@@ -131,12 +155,12 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	destroy: proc(_: ^Stream) = stream_destroy
 	connection: proc(_: ^Stream) -> (net.Async_Connection, Error) = stream_connection
 	peer: proc(_: ^Stream) -> Peer_Identity = stream_peer
-	tls_error: proc(_: ^Stream) -> TLS_Error = stream_tls_error
+	failure: proc(_: ^Stream) -> Stream_Failure = stream_failure
 	idle: proc(_: ^Stream) -> bool = stream_idle
 	testing.expect(t, idle != nil)
 	testing.expect(t, drive != nil && read != nil && write != nil && wait != nil && close != nil)
 	testing.expect(t, abort != nil && quiescent != nil && destroy != nil && connection != nil)
-	testing.expect(t, peer != nil && tls_error != nil)
+	testing.expect(t, peer != nil && failure != nil)
 
 	to_tick: proc(_: ^Runtime, _: Deadline) -> time.Tick = deadline_to_tick
 	to_time: proc(_: ^Runtime, _: Deadline) -> time.Time = deadline_to_time
@@ -155,4 +179,45 @@ stream_idle_is_false_without_an_open_stream :: proc(t: ^testing.T) {
 	testing.expect(t, !stream_idle(nil))
 	s: Stream
 	testing.expect(t, !stream_idle(&s))
+}
+
+// A begin that fails leaves the Stream holding only its failure
+// (docs/errors.md, section 2): stream_failure reads it, a new begin starts
+// over instead of answering .Already_Initialized, stream_destroy zeroes it.
+@(test)
+failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
+	_, error, restarted := run_on_task(t, proc(p: ^Wait_Probe) {
+		s := new(Stream)
+		defer free(s)
+		s^ = {
+			kind     = .TLS_Server,
+			_self    = s,
+			_runtime = &p.r,
+			_task    = &p.task,
+			_phase   = .Handshaking,
+		}
+		_ = stream_unwind(s, {kind = .Invalid_Config}, tls_api.General_Error.Credential_Failed)
+		failure := stream_failure(s)
+		p.error = failure.error
+		p.flag = failure.tls == TLS_Error(tls_api.General_Error.Credential_Failed) &&
+			stream_begin_check(s, &p.task).kind == .None
+		stream_destroy(s)
+		p.flag = p.flag && s._self == nil && stream_failure(s) == {}
+	})
+	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect(t, restarted, "the TLS failure is kept, a new begin may start, destroy zeroes it")
+}
+
+// The runtime Error a bridge kept when core:net could not carry it is what the
+// Stream returns for the Unknown the TLS engine reported.
+@(test)
+stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
+	s: Stream
+	b: Stream_Bridge
+	s._bridge = &b
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown).kind, Error_Kind.Network_Error)
+	b.transport.cause = {kind = .System_Error, system_code = 54}
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), b.transport.cause)
+	testing.expect_value(t, stream_net_error(&s, net.Connection_Error.Close_Failed), b.transport.cause)
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout).kind, Error_Kind.Timeout)
 }

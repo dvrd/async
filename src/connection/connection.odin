@@ -55,6 +55,10 @@ Transport :: struct {
 	_read, _write, _close: Operation,
 	_closing, _closed:     bool,
 	close_error:           net.Network_Error,
+	// The first runtime Error that core:net had no value for (a system_code,
+	// an allocation_cause, a kind such as .Wrong_Task): the operation saw
+	// TCP_*_Error.Unknown or Close_Failed, and the Stream reports this instead.
+	cause:                 async.Error,
 }
 
 @(private)
@@ -464,12 +468,38 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 	}
 
 	if error.kind != .None {
-		finish_pending(channel, translate(error, write))
+		finish_pending(channel, translate_kept(s, error, write))
 		return
 	}
 
 	if !write || channel.count == len(channel.buffer) {
 		channel.done = true
+	}
+}
+
+// translate, keeping the runtime Error in s.cause when core:net cannot carry
+// it (the first one wins).
+@(private)
+translate_kept :: proc(s: ^Transport, error: async.Error, write: bool) -> net.Network_Error {
+	result := translate(error, write)
+	#partial switch cause in result {
+	case net.TCP_Send_Error:
+		if cause == .Unknown {
+			keep_cause(s, error)
+		}
+	case net.TCP_Recv_Error:
+		if cause == .Unknown {
+			keep_cause(s, error)
+		}
+	}
+
+	return result
+}
+
+@(private)
+keep_cause :: proc(s: ^Transport, error: async.Error) {
+	if s.cause.kind == .None {
+		s.cause = error
 	}
 }
 
@@ -577,6 +607,7 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 
 			if error.kind != .None && error.kind != .Closed {
 				s.close_error = net.Connection_Error.Close_Failed
+				keep_cause(s, error)
 			}
 
 			s._closed = true
@@ -625,6 +656,7 @@ fail :: proc(e: ^Executor) -> async.Resume_Result {
 		if !s._closed {
 			if error := async.close(s._socket); error.kind != .None && error.kind != .Closed {
 				s.close_error = net.Connection_Error.Close_Failed
+				keep_cause(s, error)
 			}
 		}
 
@@ -679,8 +711,8 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 	}
 
 	if error.kind != .Pending {
-		finish_pending(&s._read, translate(error, false))
-		finish_pending(&s._write, translate(error, true))
+		finish_pending(&s._read, translate_kept(s, error, false))
+		finish_pending(&s._write, translate_kept(s, error, true))
 		return .Yield
 	}
 

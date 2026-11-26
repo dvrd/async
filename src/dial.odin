@@ -96,6 +96,8 @@ Resolve :: struct {
 	_user:      rawptr,
 	_host:      string,
 	_error:     Error,
+	// The resolver's status when the query failed.
+	_dns_error: DNS_Error,
 	_addresses: []net.Endpoint,
 	// What the last finish_dns asked of the task, for resolve_wait.
 	_resume:    Resume_Result,
@@ -146,8 +148,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	d, allocation := new(Stream_Dial, settings.allocator)
 
 	if allocation != nil {
-		s^ = {}
-		return {kind = .Allocation_Failed, allocation_cause = allocation}
+		return stream_unwind(s, {kind = .Allocation_Failed, allocation_cause = allocation})
 	}
 	s._dial = d
 	d.tls, d.deadline = config.tls, config.deadline
@@ -155,8 +156,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	if options, ok := config.tls.?; ok {
 		name := options.server_name if options.server_name != "" else config.host
 		if len(name) == 0 || len(name) > DIAL_HOST_MAX {
-			stream_unwind(s)
-			return {kind = .Invalid_Config}
+			return stream_unwind(s, {kind = .Invalid_Config})
 		}
 		d.name_size = copy(d.server_name[:], name)
 	}
@@ -164,8 +164,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	resolve.stream.allocator = settings.allocator
 
 	if error := resolve_begin(&d.resolve, task, resolve); error.kind != .None {
-		stream_unwind(s)
-		return error
+		return stream_unwind(s, error)
 	}
 	d.resolving = true
 
@@ -176,10 +175,14 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 // Call it on each resume until it stops returning .Pending; it drives the
 // Stream itself (stream_drive). On .Pending call dial_wait and return what it
 // asks for. .None means connected (and handshaken: s.protocol holds the ALPN
-// result). An address policy refusal is .Invalid_Config with no connection
-// made; the deadline is .Timeout.
+// result); later calls return .None again. An address policy refusal is
+// .Refused with no connection made; the deadline is .Timeout; a DNS failure
+// keeps the resolver's status in stream_failure(s).dns.
 dial_finish :: proc(s: ^Stream) -> Error {
-	if !stream_valid(s) || s.kind == .TLS_Server {
+	if !stream_valid(s) {
+		return {kind = .Not_Initialized}
+	}
+	if s.kind == .TLS_Server {
 		return {kind = .Invalid_Config}
 	}
 	if error := stream_drive(s); error.kind != .None {
@@ -194,11 +197,13 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			return error
 		}
 		if error.kind != .None {
+			s._dns_error = d.resolve._dns_error
 			stream_dial_release(s)
 			return stream_fail(s, error)
 		}
 		// Connect to the very set the policy accepted (surf session.odin:1313-1347).
 		if begin := begin_dns_connect(&d.connect, &d.resolve._query); begin.status != .Success {
+			s._dns_error = begin
 			stream_dial_release(s)
 			return stream_fail(s, error_from_dns(begin))
 		}
@@ -216,6 +221,7 @@ dial_finish :: proc(s: ^Stream) -> Error {
 		stream_dial_release(s)
 
 		if error.status != .Success {
+			s._dns_error = error
 			return stream_fail(s, error_from_dns(error))
 		}
 		s._socket = socket
@@ -256,7 +262,10 @@ dial_finish :: proc(s: ^Stream) -> Error {
 // Arms what dial_finish waits for, with the dial's deadline: .Pending means
 // return .Waiting, .None return .Yield, as every *_wait call.
 dial_wait :: proc(s: ^Stream) -> Error {
-	if !stream_valid(s) || s.kind == .TLS_Server {
+	if !stream_valid(s) {
+		return {kind = .Not_Initialized}
+	}
+	if s.kind == .TLS_Server {
 		return {kind = .Invalid_Config}
 	}
 
@@ -327,7 +336,9 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	); failure != nil {
 		free(t.client, s._allocator)
 		t.client = nil
-		return failed(s, {kind = .Invalid_Config}, failure)
+		// Trust roots, credentials, the server name: .Invalid_Config, and an
+		// allocation failure its own kind; stream_failure(s).tls says which.
+		return failed(s, error_from_tls(failure), failure)
 	}
 	t.client_handshake = {
 		callback  = stream_client_handshake_done,
@@ -440,13 +451,17 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 
 // .Pending until the query finished: call resolve_wait and return what it
 // says. On success the addresses passed the address policy; they borrow
-// the Resolve until resolve_destroy. A refusal is .Invalid_Config.
+// the Resolve until resolve_destroy. A refusal is .Refused. On the resolving
+// task only: another task gets .Wrong_Task and the query goes on.
 resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error) {
 	if r == nil || r._self != r {
-		return nil, {kind = .Invalid_Config}
+		return nil, {kind = .Not_Initialized}
 	}
 	if r._done {
 		return r._addresses, r._error
+	}
+	if !is_current_task(r._task) {
+		return nil, {kind = .Wrong_Task}
 	}
 	result, failure := finish_dns(&r._query)
 	r._resume = result
@@ -457,6 +472,7 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 	r._done = true
 
 	if failure.status != .Success {
+		r._dns_error = failure
 		r._error = error_from_dns(failure)
 		return nil, r._error
 	}
@@ -464,7 +480,7 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 
 	// One refused address refuses the set (surf session.odin:1313-1340).
 	if r._policy != nil && !r._policy(r._host, results, r._user) {
-		r._error = {kind = .Invalid_Config}
+		r._error = {kind = .Refused}
 		return nil, r._error
 	}
 	r._addresses = results
@@ -476,7 +492,7 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 // wait, return .Waiting; .None means return .Yield and call resolve_finish again.
 resolve_wait :: proc(r: ^Resolve) -> Error {
 	if r == nil || r._self != r {
-		return {kind = .Invalid_Config}
+		return {kind = .Not_Initialized}
 	}
 	if r._done || r._resume != .Waiting {
 		return {}
@@ -548,8 +564,11 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 		return {kind = .Timeout}
 	case .Cancelled:
 		return {kind = .Cancelled}
-	case .Invalid_Config, .Busy:
+	case .Invalid_Config:
 		return {kind = .Invalid_Config}
+	case .Busy:
+		// Every query slot is taken: a bound reached, not a wake to wait for.
+		return {kind = .Capacity}
 	case .Network:
 		if e.cause.kind != .None {
 			return e.cause

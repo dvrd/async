@@ -68,7 +68,7 @@ resolve_applies_policy :: proc(t: ^testing.T) {
 		address_policy = async.address_public_only,
 	}
 	_, count, error := resolve_once(&r, config)
-	testing.expect_value(t, error.kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, async.Error_Kind.Refused)
 	testing.expect_value(t, count, 0)
 
 	config.address_policy = nil
@@ -158,7 +158,7 @@ dial_policy_rejects_loopback :: proc(t: ^testing.T) {
 	peer_dial(client, &r)
 
 	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
-	testing.expect_value(t, client.finish_error.kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, client.finish_error.kind, async.Error_Kind.Refused)
 	testing.expect_value(t, client.handshakes, 0)
 	testing.expect(t, client.quiescent_at_done)
 
@@ -213,7 +213,7 @@ dial_handshake_deadline :: proc(t: ^testing.T) {
 }
 
 // A certificate the client's roots do not trust: dial_finish fails with a
-// network error, not .Invalid_Config, and stream_tls_error has the cause.
+// network error, not .Invalid_Config, and stream_failure has the TLS cause.
 @(test)
 dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -250,7 +250,7 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	testing.expectf(t, client.finish_error.kind == .Network_Error, "dial_finish: %v", client.finish_error)
-	testing.expectf(t, client.tls_error != nil, "stream_tls_error: %v", client.tls_error)
+	testing.expectf(t, client.tls_error != nil, "stream_failure(...).tls: %v", client.tls_error)
 	testing.expect(t, client.quiescent_at_done)
 
 	end_runtime(t, &r)

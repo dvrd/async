@@ -328,5 +328,5 @@ server_stream_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 		p.error = error
 	})
 	testing.expect_value(t, yields, 0)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
 }

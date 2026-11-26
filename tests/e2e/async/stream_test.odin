@@ -111,7 +111,7 @@ peer_record :: proc(p: ^Peer, error: async.Error) {
 		p.error = error
 		p.failed_at = p.step
 		if p.step != .Begin && p.step != .Finished {
-			p.tls_error = async.stream_tls_error(&p.stream)
+			p.tls_error = async.stream_failure(&p.stream).tls
 		}
 	}
 }
