@@ -353,13 +353,20 @@ pool_pick :: proc(
 			continue
 		}
 
-		if c != nil &&
-		   !c.dead &&
-		   client_timing_tick(c) &&
-		   c.authed &&
-		   client_accepts_new(c) &&
-		   client_stream_budget(c) {
+		alive := c != nil && !c.dead && client_timing_tick(c)
+		stale := alive && client_idle_stale(c, transport_now())
+
+		if alive && !stale && c.authed && client_accepts_new(c) && client_stream_budget(c) {
 			return i, true
+		}
+
+		// A lane quiet for the negotiated idle timeout may be gone at its peer
+		// (client_idle_stale). One no tunnel or holder needs is closed now, its
+		// CONNECTION_CLOSE releasing the connection if the peer still holds it,
+		// and gives its slot to its successor; another is drained below.
+		if stale && slot.holds == 0 && !client_has_tunnels(c) {
+			client_close(c)
+			_ = client_fail(c, .Deadline, "idle timeout")
 		}
 
 		// A lane of this origin that is gone gives its slot to its successor,
@@ -525,7 +532,7 @@ pool_lookup :: proc(
 			continue
 		}
 
-		if client_idle_expired(c, now) {
+		if client_idle_expired(c, now) || client_idle_stale(c, now) {
 			continue
 		}
 
@@ -551,6 +558,40 @@ client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
 	}
 
 	return clock.expired(&c.idle, 1000, now)
+}
+
+// Whether a lane has been quiet long enough that its peer may have discarded
+// it, so that a new request must not be given to it. RFC 9000 10.1 gives each
+// end an idle period of max(negotiated, 3 x PTO), each with its own PTO: a
+// client whose RTT estimate is inflated (a loaded machine delays its reads)
+// still holds a lane its peer dropped at the negotiated timeout, and a request
+// sent on it is answered by nothing and waits out its budget. The limit is the
+// negotiated timeout less the peer's max_ack_delay, a margin for the peer
+// having last heard from this end a little before this end last heard from it
+// (at most half the timeout). The connection's own idle timer keeps the PTO
+// floor (client_timing_tick); this only decides what a new request reuses.
+client_idle_stale :: proc(c: ^Client, now: i64) -> bool {
+	if c == nil {
+		return false
+	}
+
+	state := &c.idle
+	margin: i64 = 0
+
+	if c.adopted || c.early_started {
+		state = &c.transport.idle
+		margin = max(c.transport.model.max_ack_delay, 0)
+	}
+
+	negotiated := clock.negotiated(state)
+
+	if negotiated == 0 || negotiated > u64(max(i64)) {
+		return false
+	}
+
+	limit := max(i64(negotiated) - margin, i64(negotiated) / 2)
+
+	return now - state.last_activity >= limit
 }
 
 pool_close :: proc(pool: ^Pool) {
