@@ -125,7 +125,16 @@ h2c_done :: proc(data: rawptr) {
 
 // Runs a client against port until its step finished and the connection
 // retired. False when it did not retire in time (the task is then cancelled).
-h2c_run :: proc(t: ^testing.T, r: ^async.Runtime, h: ^H2C, port: int, config: async.H2_Client_Config, step: H2C_Step, user: rawptr) -> bool {
+h2c_run :: proc(
+	t: ^testing.T,
+	r: ^async.Runtime,
+	h: ^H2C,
+	port: int,
+	config: async.H2_Client_Config,
+	step: H2C_Step,
+	user: rawptr,
+	timeout := 30 * time.Second,
+) -> bool {
 	h.r, h.port, h.config, h.step, h.user = r, port, config, step, user
 	h.task = {
 		data      = h,
@@ -134,7 +143,7 @@ h2c_run :: proc(t: ^testing.T, r: ^async.Runtime, h: ^H2C, port: int, config: as
 		on_done   = h2c_done,
 	}
 	assert(async.spawn(r, &h.task).kind == .None)
-	if sync.sema_wait_with_timeout(&h.finished, 30 * time.Second) {
+	if sync.sema_wait_with_timeout(&h.finished, timeout) {
 		testing.expectf(t, h.error.kind == .None, "the client ran: %v", h.error)
 		testing.expect(t, h.quiescent, "the client's Stream was quiescent when it retired")
 		return true
@@ -988,6 +997,53 @@ h2_facades_sleep_while_a_stream_waits :: proc(t: ^testing.T) {
 	testing.expectf(t, app.slow_resumes >= 0 && app.slow_resumes < 20, "%d server resumes while the handler waited", app.slow_resumes)
 	testing.expectf(t, s.headed_at > 0 && waited < 20, "%d client resumes while the stream waited", waited)
 	h2c_fetch_free(f)
+	free(client, runtime.heap_allocator())
+}
+
+H2C_Lone :: struct {
+	local:   H2C_Local,
+	started: time.Tick,
+	took:    time.Duration,
+}
+
+h2c_lone_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Lone)h.user
+	if s.started == {} {
+		s.started = time.tick_now()
+	}
+	h2c_tunnel_step(h, &s.local)
+	if s.local.done && s.took == 0 {
+		s.took = time.tick_since(s.started)
+	}
+
+	return s.local.done
+}
+
+// A tunnel opened on the first resume, before the server's SETTINGS, is the
+// client's only work: h2_tunnel_open returns .Pending, and the client yields
+// once the SETTINGS arrive, so the caller retries at once instead of waiting
+// for a timeout.
+@(test)
+h2_client_retries_a_tunnel_once_settings_arrive :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {enable_connect_protocol = true})
+	s: H2C_Lone
+	s.local.echoed = make([dynamic]u8, runtime.heap_allocator())
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, app.port, {}, h2c_lone_step, &s, 10 * time.Second)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expectf(t, s.local.done && s.local.open_err.kind == .None, "tunnel: %v", s.local.open_err)
+	testing.expect_value(t, s.local.status, 200)
+	testing.expect_value(t, string(s.local.echoed[:]), "echo:hello")
+	log.infof("a lone tunnel opened before SETTINGS completed in %v", s.took)
+	testing.expectf(t, s.local.done && s.took < 2 * time.Second, "the tunnel completed in %v", s.took)
+	delete(s.local.echoed)
 	free(client, runtime.heap_allocator())
 }
 

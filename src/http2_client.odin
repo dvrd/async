@@ -128,8 +128,8 @@ H2_Client :: struct {
 	_driven:       bool,
 	// A tunnel changed, or an exchange slot opened.
 	_changed:      bool,
-	// h2_request_begin returned .Pending: the next resume that moves anything
-	// yields, so the caller retries.
+	// h2_request_begin or h2_tunnel_open returned .Pending: the next resume
+	// that moves anything yields, so the caller retries.
 	_open_blocked: bool,
 }
 
@@ -771,6 +771,9 @@ h2_tunnel_open :: proc(
 		return {kind = .Closed}
 	}
 	if !c._ready {
+		// As h2_request_begin's .Pending: the resume that takes the
+		// server's SETTINGS yields, so the caller retries.
+		c._open_blocked = true
 		return {kind = .Pending}
 	}
 	d := &c._driver
