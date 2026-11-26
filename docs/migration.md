@@ -2,11 +2,15 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## One set of config rules (plan 037)
+## Unreleased (next major)
+
+The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 037.
+
+### One set of config rules (plan 037)
 
 Every root config follows `docs/configs.md`: a zero field is a documented, safe default named by a public constant; one name and type per body limit; `allocator` in the config; `scope` is always the parent and `*_limits` name the child the facade opens; a nested field the unified server or client sets itself is refused instead of overwritten. Nothing is kept under its old name.
 
-### Config rules (plan 037)
+#### Config rules (plan 037)
 
 | Config | Before | After |
 | --- | --- | --- |
@@ -31,7 +35,7 @@ Every root config follows `docs/configs.md`: a zero field is a documented, safe 
 
 New constants, each the default its field names: `ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT`, `ACCEPT_DEFAULT_CLOSE_TIMEOUT`, `ACCEPT_DEFAULT_MAX_OWNED_BYTES`, `ACCEPT_DEFAULT_HANDSHAKE_RECORDS`, `CODING_DEFAULT_GZIP_LEVEL`, `H1_DEFAULT_INFORMATIONAL`, `H2_DEFAULT_INGRESS`, `H2_DEFAULT_INFORMATIONAL`, `H2_DEFAULT_SETTINGS_TIMEOUT`, `H2_DEFAULT_IDLE_TIMEOUT`, `H2_DEFAULT_BODY_TIMEOUT`, `H2_DEFAULT_RESPONSE_TIMEOUT`, `H3_DEFAULT_TIMEOUT`, `H3_DEFAULT_CONNECTIONS`, `H3_DEFAULT_REQUEST_FIELDS`, `H3_DEFAULT_REQUEST_FIELD_BYTES`, `H3_DEFAULT_REQUEST_BODY_BYTES`, `H3_DEFAULT_LANES`, `SERVER_DEFAULT_BACKLOG`, `WS_DEFAULT_OUTPUT_BYTES`, `WS_DEFAULT_FRAGMENTS`, `WS_DEFAULT_IDLE_TIMEOUT`, `WS_DEFAULT_FRAME_TIMEOUT`, `WS_DEFAULT_MESSAGE_TIMEOUT`, `WS_DEFAULT_WRITE_TIMEOUT`, `WS_DEFAULT_CLOSE_TIMEOUT`, `WS_PING_OFF`.
 
-### What Saba and surf check
+#### What Saba and surf check
 
 - surf `src/origin.odin:151-152`: `http1`/`http2` `max_body_bytes = limit` becomes `max_response_body_bytes = i64(limit)`.
 - surf `src/origin.odin:225-231`: `H3_Pool_Config{max_response_bytes = async.HTTP_MAX_BODY_SIZE}` becomes `max_response_body_bytes`, and `h3_pool_init(pool, config, s.allocator)` becomes `h3_pool_init(pool, config)` with `allocator = s.allocator` in the config.
@@ -39,11 +43,11 @@ New constants, each the default its field names: `ACCEPT_DEFAULT_HANDSHAKE_TIMEO
 - surf `src/websocket_async.odin:842`: a negative `ping_interval` other than -1 is now refused (surf validates it at 228).
 - Saba uses none of the root config structs (its `max_request_body`, `connection_limits` and `max_body_bytes` are capsule and Saba types): nothing to change.
 
-## One error model (plan 036)
+### One error model (plan 036)
 
 Every facade now gives a condition the same `Error_Kind`, fills the cause that kind promises, and has one failure accessor (`docs/errors.md`). Three kinds are new, appended to `Error_Kind`: `Wrong_Phase`, `Peer_Reset`, `Refused`. Nothing is kept under its old name.
 
-### Error model (plan 036)
+#### Error model (plan 036)
 
 | Condition | Before | After |
 | --- | --- | --- |
@@ -66,7 +70,7 @@ Every facade now gives a condition the same `Error_Kind`, fills the cause that k
 | A cancelled client's `client_exchange_begin` | `.Closed` | `.Cancelled` (`.Closed` stays for a client shutting down) |
 | A request read after it was reset (unified server) | `.Closed` | why it was reset (`request_failure`) |
 
-### Changed shapes
+#### Changed shapes
 
 | Name | Change |
 | --- | --- |
@@ -82,7 +86,7 @@ Every facade now gives a condition the same `Error_Kind`, fills the cause that k
 | `response_exchange_init` | Returns `Error` instead of `Exchange_Error`. |
 | `sleep_until`, `sleep_until_earlier`, `wait_stream`, `wait_datagram` | A cancelled task may wait with a deadline: `.Pending` where it got `.Cancelled`. An on_cancel that armed such a wait and returns `.Waiting` is resumed when it fires (runtime still stopping: as before). |
 
-### New names
+#### New names
 
 | Name | What it does |
 | --- | --- |
@@ -92,11 +96,11 @@ Every facade now gives a condition the same `Error_Kind`, fills the cause that k
 | `request_failure(r)` | Why a request of the unified server was reset. |
 | `server_failure(s) -> Server_Failure` | Why the unified server stopped serving on its own. |
 
-### Task affinity
+#### Task affinity
 
 Every task-bound proc checks its caller. An I/O proc called from a task that does not own the handle returns `.Wrong_Task` and changes nothing (every `h1_*` proc, the websocket session's calls and the Stream's now do too). A void or query proc (`*_destroy`, `*_cancel` of a child, `*_failure`, `*_sent`, readable/writable, attach) runs on the owner or on no task (on_done) and panics from another task, where it returned silently.
 
-### What Saba and surf check
+#### What Saba and surf check
 
 - surf `src/request.odin:353-356`: an early final response stops the upload with `.Peer_Closed`, not `.Closed`.
 - surf `src/request.odin:641-654` (`begin_error`): a cancelled client gives `.Cancelled`; a URL the client cannot parse stays `.Invalid_Config` (its `http` error is in `client_exchange_failure`).
@@ -105,11 +109,11 @@ Every task-bound proc checks its caller. An I/O proc called from a task that doe
 - surf tests: `response_exchange_init(...).kind` still compiles; a refused upgrade's kind is `.Refused`.
 - Saba builds `async.Error` values in its own upgrade adapters: a peer's stream reset is `.Peer_Reset` in the library now (`src/core/http2.odin:1114-1219`, `src/core/http3.odin:860-871`), and its tests count resets as `.Cancelled` (`tests/http2_connect`, `http2_multiplex`, `http3_connect`, `http3_shutdown`, `http3_phases`). `observe_io_error` (`src/core/server.odin:1740-1758`) maps unknown kinds to Failed, so `.Peer_Reset` needs a case.
 
-## One naming scheme (plan 035)
+### One naming scheme (plan 035)
 
 The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin` starts what a task drives and `*_init` prepares what none does, `*_resume` drives, `*_shutdown(…, deadline)` drains, `*_cancel` is the task's on_cancel, `*_destroy` frees, and `*_close` only sends a closing message. A client exchange's procs are `hN_exchange_*` and `client_exchange_*`; `hN_request_*` is the server side only. Every facade drives its Stream itself, so a caller's own `stream_drive` before it is harmless and no longer needed. Nothing is kept under its old name.
 
-### Renamed in 035
+#### Renamed in 035
 
 | Before | After | surf call sites |
 | --- | --- | --- |
@@ -136,7 +140,7 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `h1_request_check` | `h1_exchange_check` | |
 | `h1_server_take_upgrade` | `h1_server_detach` | |
 
-### Changed shapes
+#### Changed shapes
 
 | Name | Change |
 | --- | --- |
@@ -148,7 +152,7 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `H1_Handler` | Called once more, with `request.closed` and `request.reset`, when the connection ends while the handler holds a request (cancel, a failure, the peer closing, the shutdown deadline). Before 035 it was not called again; a handler that keeps per-request state releases it there and returns `.Done`. |
 | `H3_Request` | Fields in the order `method, scheme, authority, path, protocol` (was `method, path, authority, scheme`), and `allocator, user, closed, reset` last. Named struct literals need no change. |
 
-### New names
+#### New names
 
 | Name | What it does |
 | --- | --- |
@@ -159,11 +163,11 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `h3_listener_cancel(l)` | The listener task's on_cancel: closes the listener at once (the first half of the old `h3_listener_close`); `h3_listener_destroy` frees the rest. |
 | `h3_tunnel_destroy(t)` | Frees an HTTP/3 client tunnel now, resetting it with H3_REQUEST_CANCELLED when it is still open; nothing for a tunnel that already freed itself. |
 
-## The root covers the common case (plan 034)
+### The root covers the common case (plan 034)
 
 `shared:async` names every type that a public root declaration uses, and its alias list no longer carries the runtime's internals. Nothing became private: every moved name is still public in `shared:async/runtime`, which a host that drives the reactor, the scheduler or raw UDP imports beside `shared:async` (`import rt "shared:async/runtime"`, then `rt.bind_udp`). Saba and surf used none of the moved names when this was written. `api/async.txt` lists every public root name; `task test` fails when the tree differs from it, and `task api:update` rewrites it.
 
-### New root names
+#### New root names
 
 | Root name | Aliases | Used by |
 | --- | --- | --- |
@@ -171,7 +175,7 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | `H3_Client_Error` | `http/v3` `Client_Error` | `H3_Failure.client` |
 | `WS_Frame_Error`, `WS_Message_Error`, `WS_Upgrade_Error` | `websocket` `Frame_Error`, `Message_Error`, `Upgrade_Error` | `WS_Close`, `WS_Refusal`, `ws_dial_failure` |
 
-### Renamed root names
+#### Renamed root names
 
 Every re-export now lives in `src/async.odin` under one header per capsule, and a capsule's names take its prefix. Two groups did not and are renamed:
 
@@ -182,7 +186,7 @@ Every re-export now lives in `src/async.odin` under one header per capsule, and 
 
 surf names `async.Decode_Error` (`src/surf.odin`); rewrite it as `async.Coding_Decode_Error`. `Coding`, `coding_token`, `H2_Limits`, the `H3_*` configuration names and the `QUIC_*` and `quic_*` names keep their names.
 
-### Moved to `shared:async/runtime`
+#### Moved to `shared:async/runtime`
 
 The same names, now reached as `rt.<name>` through `shared:async/runtime`:
 
@@ -197,11 +201,11 @@ The same names, now reached as `rt.<name>` through `shared:async/runtime`:
 
 `Datagram_Socket`, `adopt_udp`, `wait_datagram`, `DNS_Status`, `Task_State`, `DEFAULT_CONFIG`, `Stream_Probe` and the diagnostics `reserve_measured`, `Reserve_Metrics`, `runtime_snapshot` and `Runtime_Snapshot` stay in the root.
 
-## Helpers and re-exports (plan 025)
+### Helpers and re-exports (plan 025)
 
 Nothing is removed. `shared:async` now re-exports the budget, owned, signal and offload names Saba and surf use, and carries the patterns both wire by hand. A file can drop its `shared:async/budget`, `owned`, `signal` and `offload` imports once every call goes through `async.`.
 
-### Re-exported names
+#### Re-exported names
 
 Prefix the name with the package, as below; types take a capitalized prefix. `Scope_Tree` and the `scope_tree_*` procedures keep their names.
 
@@ -217,7 +221,7 @@ Prefix the name with the package, as below; types take a capitalized prefix. `Sc
 | `offload.Error`, `Handle`, `Notification`, `Pool`, `Work`, `Work_Context` | `Offload_Error`, `Offload_Handle`, `Offload_Notification`, `Offload_Pool`, `Offload_Work`, `Offload_Work_Context` |
 | `offload.cancel`, `cancelled`, `init`, `shutdown`, `join`, `destroy`, `poll`, `release`, `submit_scoped` | `offload_cancel` … `offload_submit_scoped` (prefixed) |
 
-### Helpers that replace consumer code
+#### Helpers that replace consumer code
 
 | Today | Root |
 | --- | --- |
@@ -238,7 +242,7 @@ Behaviour to check before switching:
 - `Body_Encoder_Config.gzip_level` zero selects level 6; Saba's dynamic level is 4. Brotli's stream encoder has one level.
 - `Body_Decoder_Config` limits of zero select 64 MiB (`BODY_DECODER_DEFAULT_LIMIT`), not zero bytes. A brotli decoder keeps `BODY_DECODER_BROTLI_WINDOW` (4 MiB) of history by default; a stream that declares a larger window fails with `.Invalid_Config`.
 
-## Transport (plan 020)
+### Transport (plan 020)
 
 `shared:async` now has a transport facade (`docs/architecture.md`, "Facades"). Nothing is removed: the capsules keep their interfaces, and a consumer can move one piece at a time. The table maps code that Saba and surf carry today to the facade name that replaces it.
 
@@ -275,7 +279,7 @@ Behaviour to check before switching:
 - `stream_wait` drives the bridge again when TLS work is pending; call `stream_drive` once at the start of each resume and `stream_wait` once before returning.
 - The task given to a TLS begin call needs `on_cancel`; it must abort, drive and return `.Done` only once `stream_quiescent` is true.
 
-## HTTP/1.1 (plan 026)
+### HTTP/1.1 (plan 026)
 
 `shared:async` now serves and sends HTTP/1.1 over a `Stream`: `H1_Server_Connection` for one server connection (`src/http1_server.odin`) and `H1_Exchange` for one client exchange (`src/http1_client.odin`). The `http/v1` codec stays as it was and gains `Request_Profile.Upgrade` and `request_encode_profile`, which takes the advertised codings as a set; `request_encode_content` writes the same bytes as before.
 
@@ -306,7 +310,7 @@ Behaviour to check before switching:
 - A response whose Content-Encoding is outside `H1_Client_Config.decode` fails at the head with `Unsupported_Content_Encoding`. A coding in `decode` (`{.Gzip, .Brotli}`) is decoded by `h1_response_read` through a `Body_Decoder` bounded by `max_decoded_bytes`; a decoding failure is `Content_Decoding_Failed`, and `h1_exchange_failure` returns the decoder's `Coding_Decode_Error` with it. `H1_Response.content_length` stays the length on the wire.
 - Protocol failures on either side are `Error{kind = .Network_Error, network_cause = Protocol_Failed}`; the accessors give the `http.Error`.
 
-## HTTP/2 server (plan 021)
+### HTTP/2 server (plan 021)
 
 `shared:async` now serves HTTP/2 on a `Stream` (`src/http2_server.odin`). It replaces the connection driver in Saba's `src/core/http2.odin`; what stays in Saba is policy: dispatch, the 503 under resource pressure, content coding, observation, the 413 body limit, `Host` from `:authority`, the query split and the request arenas. The connection task calls `h2_server_begin` once the Stream is open (ALPN `h2`, or cleartext with prior knowledge), returns `h2_server_resume` from every resume, `h2_server_cancel` from `on_cancel`, and calls `h2_server_destroy` then `stream_destroy` from `on_done`.
 
@@ -319,7 +323,7 @@ Behaviour to check before switching:
 | `h2_remember`, `h2_settle` (237-290), `h2_pump_events` (310-410), `h2_refill` (412-426) | internal to the resume loop |
 | `h2_next_deadline`, `h2_write_deadline`, `h2_check_deadlines` (428-528) | `idle_timeout`, `settings_timeout`, `response_timeout`; the loop arms only the earliest deadline |
 | `h2_read`, `h2_feed`, `h2_write`, `h2_pump_engine`, `h2_finished` (530-756) | internal; the loop reads and writes the `Stream` |
-| `h2_step` (758-854) with its 1 ms sleeps (822-829, 842-847) | `h2_server_resume`: no fixed sleep; the task wakes on the Stream, a deadline or the connection's signal |
+| `h2_step` (758-854), which slept 1 ms between polls (822-829, 842-847) | `h2_server_resume`: no fixed sleep; the task wakes on the Stream, a deadline or the connection's signal |
 | `H2_Request` with its pseudo `Connection_Task` (1464-1478), `h2_request_open`, `h2_request_decode` (1525-1602, 2080-2224) | `H2_Handler(server, request, user) -> Resume_Result` with `H2_Request{id, method, scheme, authority, path, protocol, headers, trailers, content_length, scope, allocator, user, closed, reset}` |
 | `h2_request_data`, `h2_request_body_reserve` (1747-1805) | `h2_request_read(s, id, buffer)`: streamed, credit returned as read, `.Peer_Closed` at the end |
 | `h2_request_trailers` (1723-1746) | `H2_Request.trailers` |
@@ -337,7 +341,7 @@ Behaviour to check before switching:
 - `h2_tunnel_writable` means "the engine takes a frame of this size now", not the peer's flow-control window.
 - Every `h2_` call, handler and tunnel step runs on the connection task; another thread reaches it only through `h2_server_shutdown` and the producers of `h2_request_defer`.
 
-## HTTP/2 client (plan 022)
+### HTTP/2 client (plan 022)
 
 `shared:async` now runs HTTP/2 client connections on a `Stream` (`src/http2_client.odin`), on the same connection core as the server. It replaces the engine pump in surf's `src/http2.odin`; connection pooling, redirects, retries and the blocking buffered path stay in surf. The connection task calls `h2_client_begin` once `dial_finish` returned `.None` (TLS with ALPN `h2`, or TCP with prior knowledge), makes its `h2_` calls on every resume and then returns `h2_client_resume`, returns `h2_client_cancel` from `on_cancel`, and calls `h2_client_destroy` then `stream_destroy` from `on_done`. Request fields come from `http.request_fields`, which the HTTP/3 client can share.
 
@@ -368,14 +372,14 @@ Behaviour to check before switching:
 - A non-2xx answer to `h2_tunnel_open` closes the tunnel; read the body from the exchange.
 - surf's buffered (blocking) HTTP/2 path is surf's to migrate: the facade does not adopt an existing `tls.Conn`.
 
-## HTTP/3 listener (plan 023, phase A)
+### HTTP/3 listener (plan 023, phase A)
 
 `shared:async` now serves HTTP/3 from one task (`src/http3.odin`). It replaces the listener driver in Saba's `src/core/http3.odin`; dispatch and the rest of the policy stay in Saba. The task calls `h3_listen_begin` once, returns `h3_listener_resume` from every resume, and calls `h3_listener_close` before it returns `.Done` (its own shutdown, or `on_cancel`). The client side (an exchange and client tunnels over a non-blocking pool) is phase B; until then surf keeps the capsule's blocking pool and can already drop its own copies of the lookups below.
 
 | Today | Facade or capsule |
 | --- | --- |
 | Saba `http3_listen` (151-220) assigning the 24 `Live_Config` fields (187-212) | `H3_Listen_Config` (zero fields take `http3.listener_config_default`), checked by `http3.live_config_valid` in `h3_listen_begin`; `h3_listener_port` |
-| Saba `http3_resume` (222-252) with its 1 ms sleep | `h3_listener_resume`: steps until the socket is drained, then `wait_datagram` on the socket with `http3.listener_next_wait`; `h3_listener_wake` from any thread |
+| Saba `http3_resume` (222-252), which slept 1 ms between polls | `h3_listener_resume`: steps until the socket is drained, then `wait_datagram` on the socket with `http3.listener_next_wait`; `h3_listener_wake` from any thread |
 | Saba request and response conversion (261-689) | `H3_Handler(l, request, user) -> Resume_Result` with `H3_Request{id, method, path, authority, scheme, protocol, headers, trailers, content_length, peer, early, closed, reset, user}`; `h3_request_read` (`.Peer_Closed` at the end), `h3_request_trailers`, `h3_respond(l, id, ^exchange.Exchange)` |
 | Saba `http3_field_valid`, `http3_skip_response_header` (590-617) | the checks in `h3_respond` and `h3_tunnel_accept`: `.Invalid_Config` for an invalid name or value; forbidden fields and `content-length` dropped, the length written from the head |
 | Saba deferred responses polled from the listener step | `h3_request_defer`: the producer's `deferred_complete` wakes the listener task and the handler runs again |
@@ -393,7 +397,7 @@ Behaviour to check before switching:
 - The listener watches a close-on-exec duplicate of its UDP socket; the capsule still owns and closes the socket itself. `http3.listener_step` is unchanged; `http3.listener_step_drained` also says whether the socket was drained.
 - `live_prepare` and `listener_listen` now refuse `max_connections` outside 0-256 through `live_config_valid`.
 
-## HTTP/3 client (plan 023, phase B)
+### HTTP/3 client (plan 023, phase B)
 
 `shared:async` now runs HTTP/3 exchanges and RFC 9220 client tunnels without blocking a worker (`src/http3_client.odin`), over the capsule's pool in its new non-blocking mode. It replaces the blocking pool calls in surf's `src/http3.odin`; surf's Alt-Svc cache, redirects and retries stay in surf. The task calls `h3_exchange_begin` (or `h3_tunnel_open`), makes its `h3_` calls on every resume and then returns `h3_exchange_resume` (or `h3_tunnel_resume`); `h3_exchange_end` frees an exchange, a tunnel frees itself when it closes or on `h3_tunnel_reset`.
 
@@ -416,7 +420,7 @@ Behaviour to check before switching:
 - Only the first resolved address is dialed.
 - Attached tunnel steps also run at their `h3_tunnel_wake_at` deadline; a deadline already past steps the tunnel on the next resume.
 
-## Websocket (plan 024)
+### Websocket (plan 024)
 
 `shared:async` now runs websocket sessions (`src/websocket.odin`) and the `websocket` capsule validates both sides of the handshake. One session engine, `WS_Session`, runs over a Stream taken out of HTTP/1.1 by a 101 (`H1_Upgrade`), over an RFC 8441 tunnel of the HTTP/2 server or client (`H2_Tunnel`) and over an RFC 9220 tunnel of the HTTP/3 listener or pool (`H3_Server_Tunnel`, `^H3_Client_Tunnel`). It replaces Saba's session (`websocket/websocket.odin`), its second session and hand-written frame codec (`development/development.odin` 825-1060) and its HTTP/1, HTTP/2 and HTTP/3 upgrade adapters, and surf's two client engines and its HTTP/1.1, RFC 8441 and RFC 9220 upgrades. Origin and subprotocol policy, routing and the application stay the consumers'.
 
@@ -448,7 +452,7 @@ Behaviour to check before switching:
 - `ws_message_send` copies the message; called outside a step on the session's own task it writes at once what the tunnel takes. A client masks every frame with a fresh key from `core:crypto`.
 - No extension is negotiated: a `Sec-WebSocket-Extensions` answer fails a client's handshake, and a server ignores the offer.
 
-## One server and one client (plan 027)
+### One server and one client (plan 027)
 
 `shared:async` now has one HTTP server (`src/server.odin`) and one HTTP client (`src/client.odin`) on top of the per-protocol facades, and re-exports the HTTP vocabulary their callers need (`Http_Request`, `Http_Header`, `Http_Method`, `Http_URL`, `Http_Error`, `Http_Error_Kind`, `Http_Response_Head`, `http_url_parse`; `Exchange_Body` with `Exchange_State`, `Exchange_Config`, `Exchange_Error`, `Exchange_Error_Kind`, `Exchange_Submit_Result` and `exchange_init`, `respond`, `submit`, `finish`, `head`, `cancel`, `fail`, `destroy`). Nothing is removed: the per-protocol facades stay, and a consumer may keep using them. `tests/e2e/consumer/` is a program that imports `shared:async` and nothing else of the library; `task test` fails when it imports `shared:async/<package>`.
 
@@ -469,7 +473,7 @@ Behaviour to check before switching:
 
 surf's blocking buffered path (`src/buffered.odin` 407-410), its cross-origin pool, redirects, retries and cookies stay surf's.
 
-### Migration order
+#### Migration order
 
 Saba:
 
@@ -493,7 +497,7 @@ Behaviour to check before switching:
 - `client_request_begin`'s default `content_length` is -1. HTTP/1.1 has no chunked uploads yet: a GET or HEAD sends no body, any other method with -1 is `.Unsupported` there.
 - Every `client_` call before the request has a connection is `.Pending`; the client yields once it has one.
 
-### What Saba and surf import today
+#### What Saba and surf import today
 
 Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027), the names each file uses from it, and the name that replaces them in `shared:async`. "Replaced" names are the machinery of a driver the facade replaces as a whole; "missing" names have no replacement yet.
 
@@ -546,7 +550,7 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 | | `brotli.Level` (Saba's levels 4 and 11) | one-shot: `coding_encode_smaller(..., best)` (4 or 11); streaming: **missing** (one brotli level) |
 | `shared:async/compress/step` (surf async/exchange, http) | `Gzip_Decoder`, `inflate_gzip_decoder_init`, `inflate_gzip_decoder_step`, `Decode_Error` | `Body_Decoder`, `body_decoder_init/step`, `Coding_Decode_Error` |
 
-## surf: `execute` over the async client (plan 032)
+### surf: `execute` over the async client (plan 032)
 
 surf carries two HTTP clients: the asynchronous one (`src/async`) and a blocking one behind `execute` and `execute_with_upload` (`src/http.odin`, `http2.odin`, `buffered.odin`, `upload.odin`, `websocket.odin`) with its own blocking TLS, HTTP/1.1 codec and HTTP/2 driver. Everything the blocking path needs from `shared:async` and the async client does not already use is now exported (the names are in "What Saba and surf import today": the HTTP vocabulary as `HTTP_*`, `Http_Status` and `http_*`, `TLS_General_Error`, and `stream_idle` in place of `tls.async_idle_state`). The blocking path can go: `execute` becomes a wrapper that submits to the async client and waits. Callers of `execute` (`auth`, `google`) need no change, because the signatures and `Response` stay.
 
@@ -568,11 +572,11 @@ Behaviour to confirm exists in the async path before the switch, because `execut
 - One request per connection: `execute` documents a fresh connection per redirect hop and ties `server_name` to the URL host. A shared async client pools and reuses connections, so confirm that reuse, the pool's `max_connections` and the TLS session cache are acceptable for callers that relied on this (a per-call `Config.tls` with a different root pool must not share a pooled connection with another).
 - Error classification: `HTTP_Error.phase`, `write_effect` and `status` (the last status seen), which `execute_with_upload` fills after the call, come from `client_exchange_sent` and `client_exchange_failure`.
 
-## Budgets, owned and hpack (plan 019)
+### Budgets, owned and hpack (plan 019)
 
 Resource scopes and the allocator that charges them are now one package, and two packages left the directories they had no tie to. Behaviour is unchanged.
 
-### Imports
+#### Imports
 
 | Old import | New import |
 | --- | --- |
@@ -583,7 +587,7 @@ Resource scopes and the allocator that charges them are now one package, and two
 
 A file that imported both budget packages keeps one import. Drop the aliases: calls become `budget.X`.
 
-### Renamed names
+#### Renamed names
 
 Only the allocator side (the former `mem/budget`) changes names, where the two packages declared the same one. Every other name keeps its name.
 
@@ -595,7 +599,7 @@ Only the allocator side (the former `mem/budget`) changes names, where the two p
 
 The scope side's `budget.Error` and `budget.release` (which releases a `Lease`) are unchanged.
 
-### Mechanical rewrite
+#### Mechanical rewrite
 
 Apply these replacements in this order; the order matters, because the later, shorter patterns would otherwise catch the renamed names first:
 
@@ -624,6 +628,10 @@ Rewrite the import lines by hand. Beware:
 - A local named `budget` now shadows the package: a function that declares one cannot call `budget.X` after it. Rename the local.
 - `charged.release` used as a procedure value, without the `(`, needs the rename as well.
 
-### Private fields
+#### Private fields
 
 Fields that start with `_` are private and may change without notice. A consumer that reads one, such as the `_node` of a `Scope` or `Lease` (found as `charged._node` in the usage survey for this change) or the `_state` of a `Binding`, must stop. To ask whether a scope refers to a scope node, use `budget.managed(scope)`.
+
+## v0.3.1 and earlier
+
+This guide starts after `v0.3.1`: moving between earlier releases has no steps recorded here.
