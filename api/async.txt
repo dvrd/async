@@ -85,6 +85,12 @@ H1_Upgrade	struct	struct
 H2_CLIENT_DEFAULT_LIMITS	const	H2_Limits
 H2_Client	struct	struct
 H2_Client_Config	struct	struct
+H2_DEFAULT_BODY_TIMEOUT	const	30 * time.Second
+H2_DEFAULT_IDLE_TIMEOUT	const	5 * time.Second
+H2_DEFAULT_INFORMATIONAL	const	7
+H2_DEFAULT_INGRESS	const	16 * mem.Kilobyte
+H2_DEFAULT_RESPONSE_TIMEOUT	const	5 * time.Second
+H2_DEFAULT_SETTINGS_TIMEOUT	const	10 * time.Second
 H2_Engine_Error	alias	http2_api.Error
 H2_Exchange	struct	struct
 H2_Failure	struct	struct

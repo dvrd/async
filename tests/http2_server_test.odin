@@ -28,8 +28,11 @@ h2_server_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.settings_timeout, 10 * time.Second)
 	testing.expect_value(t, config.body_timeout, 30 * time.Second)
 	testing.expect_value(t, config.response_timeout, 5 * time.Second)
-	resolved, present := config.limits.?
-	testing.expect(t, present && resolved == limits)
+	testing.expect_value(t, config.idle_timeout, H2_DEFAULT_IDLE_TIMEOUT)
+	testing.expect_value(t, config.body_timeout, H2_DEFAULT_BODY_TIMEOUT)
+	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
+	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, config.limits, limits)
 }
 
 @(test)
@@ -43,6 +46,8 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{settings_timeout = -time.Second},
 			{body_timeout = -time.Second},
 			{response_timeout = -time.Second},
+			{max_request_body_bytes = -1},
+			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{limits = broken},
 		}) {
 		_, _, valid := h2_server_config_resolve(config)

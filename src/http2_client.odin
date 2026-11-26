@@ -71,34 +71,44 @@ H2_CLIENT_CLOSE_TIMEOUT :: 10 * time.Second
 @(private)
 H2_CLIENT_URL_BYTES :: 2048
 
-// Settings for one HTTP/2 client connection. Zero fields use the defaults
-// named on each.
+// Settings for one HTTP/2 client connection. Zero values select the defaults
+// named.
 H2_Client_Config :: struct {
-	// Nil uses H2_CLIENT_DEFAULT_LIMITS.
-	limits:            Maybe(H2_Limits),
-	// The connection's budget scope, charged by the engine. A managed scope
-	// lowers limits.streams to its stream limit. Borrowed: it must outlive
-	// h2_client_destroy.
-	scope:             Budget_Scope,
-	// Bytes read from the Stream before the engine takes them. Zero uses 16 KiB.
-	ingress_bytes:     int,
+	// The engine's limits, taken whole. Zero is H2_CLIENT_DEFAULT_LIMITS.
+	limits:                  H2_Limits,
+	// The budget scope the connection charges, the parent of its own child
+	// with connection_limits (docs/configs.md section 2). Zero limits open no
+	// child: the engine charges scope. A managed scope lowers limits.streams to
+	// the stream limit that applies. Borrowed: it must outlive
+	// h2_client_destroy. Zero is unmanaged.
+	scope:                   Budget_Scope,
+	connection_limits:       Budget_Limits,
+	// Bytes read from the Stream before the engine takes them. Zero is
+	// H2_DEFAULT_INGRESS.
+	ingress_bytes:           int,
 	// Fail the connection with SETTINGS_TIMEOUT when the server has not
-	// acknowledged the client's SETTINGS after this long. Zero uses ten seconds.
-	settings_timeout:  time.Duration,
-	// The most response body bytes one exchange takes, as received (encoded).
-	// A larger content-length, or more bytes, fails the exchange with
-	// .Capacity and resets its stream. Zero uses http.DEFAULT_MAX_BODY_SIZE.
-	max_body_bytes:    u64,
-	// The most 1xx heads one exchange skips before failing. Zero uses 7, as
-	// surf does.
-	max_informational: int,
+	// acknowledged the client's SETTINGS after this long. Zero is
+	// H2_DEFAULT_SETTINGS_TIMEOUT.
+	settings_timeout:        time.Duration,
+	// The most response body bytes one exchange takes, as received (encoded),
+	// at most HTTP_MAX_BODY_SIZE. A larger content-length, or more bytes, fails
+	// the exchange with .Capacity and resets its stream. Zero is
+	// HTTP_DEFAULT_MAX_BODY_SIZE.
+	max_response_body_bytes: i64,
+	// The body once decoded, at most HTTP_MAX_BODY_SIZE; over it
+	// h2_exchange_read fails with .Capacity (decode = .Decoded_Limit). Zero is
+	// max_response_body_bytes.
+	max_decoded_bytes:       i64,
+	// The most 1xx heads one exchange skips before failing. Zero is
+	// H2_DEFAULT_INFORMATIONAL, as surf does.
+	max_informational:       int,
 	// Content codings the client decodes. Not empty: a request without an
 	// accept-encoding field gets one listing them, and a response whose
 	// content-encoding is one of them is decoded by h2_exchange_read
 	// (H2_Response.coding says which).
 	decode:            bit_set[Coding],
 	// Allocates the engine, the buffers and the exchanges' heads and trailers.
-	// Zero uses context.allocator at h2_client_begin.
+	// Zero is context.allocator at h2_client_begin.
 	allocator:         mem.Allocator,
 }
 
@@ -278,6 +288,7 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 		limits           = limits,
 		options          = options,
 		scope            = settings.scope,
+		scope_limits     = settings.connection_limits,
 		ingress_bytes    = settings.ingress_bytes,
 		settings_timeout = settings.settings_timeout,
 		close_timeout    = H2_CLIENT_CLOSE_TIMEOUT,
@@ -955,8 +966,7 @@ h2_fields_error :: proc(mapped: http.Error) -> Error {
 @(private)
 h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config, H2_Limits, bool) {
 	result := config
-	limits := config.limits.? or_else H2_CLIENT_DEFAULT_LIMITS
-	result.limits = nil
+	limits := config.limits if config.limits != {} else H2_CLIENT_DEFAULT_LIMITS
 
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
@@ -965,25 +975,30 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 		result.ingress_bytes = H2_DEFAULT_INGRESS
 	}
 	if result.settings_timeout == 0 {
-		result.settings_timeout = 10 * time.Second
+		result.settings_timeout = H2_DEFAULT_SETTINGS_TIMEOUT
 	}
-	if result.max_body_bytes == 0 {
-		result.max_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	if result.max_response_body_bytes == 0 {
+		result.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	}
+	if result.max_decoded_bytes == 0 {
+		result.max_decoded_bytes = result.max_response_body_bytes
 	}
 	if result.max_informational == 0 {
-		result.max_informational = 7
+		result.max_informational = H2_DEFAULT_INFORMATIONAL
 	}
-	if result.ingress_bytes < http2.FRAME_HEADER_SIZE || result.settings_timeout < 0 || result.max_informational < 0 {
+	if result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
+	   result.settings_timeout < 0 ||
+	   result.max_informational < 0 ||
+	   result.max_response_body_bytes < 0 ||
+	   result.max_response_body_bytes > http.MAX_BODY_SIZE ||
+	   result.max_decoded_bytes < 0 ||
+	   result.max_decoded_bytes > http.MAX_BODY_SIZE {
 		return result, limits, false
 	}
-	if budget.managed(config.scope) {
-		view, error := budget.snapshot(config.scope)
-		if error != .None {
-			return result, limits, false
-		}
-		if view.limits.streams < u64(limits.streams) {
-			limits.streams = int(view.limits.streams)
-		}
+	if streams, managed, ok := h2_scope_streams(config.scope, config.connection_limits); !ok {
+		return result, limits, false
+	} else if managed && streams < u64(limits.streams) {
+		limits.streams = int(streams)
 	}
 	if limits.streams < 1 || http2.limits_validate(limits).kind != .None {
 		return result, limits, false
@@ -1301,7 +1316,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			h2_exchange_fail(x, protocol_failed(), {http = {kind = .Conflicting_Framing}}, true)
 			return .Release
 		}
-		if x._received + u64(len(value.data)) > c._config.max_body_bytes {
+		if x._received + u64(len(value.data)) > u64(c._config.max_response_body_bytes) {
 			h2_exchange_fail(x, {kind = .Capacity}, {http = {kind = .Body_Oversized}}, true)
 			return .Release
 		}
@@ -1391,7 +1406,7 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 	x._header_storage = storage
 	x._head = true
 	if length, present := value.summary.content_length.?; present {
-		if length > c._config.max_body_bytes {
+		if length > u64(c._config.max_response_body_bytes) {
 			h2_exchange_fail(x, {kind = .Capacity}, {http = {kind = .Body_Oversized}}, true)
 			return
 		}
@@ -1417,8 +1432,8 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			}
 			config := Body_Decoder_Config {
 				coding            = coding,
-				max_encoded_bytes = i64(c._config.max_body_bytes),
-				max_decoded_bytes = i64(c._config.max_body_bytes),
+				max_encoded_bytes = c._config.max_response_body_bytes,
+				max_decoded_bytes = c._config.max_decoded_bytes,
 				allocator         = x._allocator,
 			}
 			if error := body_decoder_init(&x._decoder, config); error.kind != .None {

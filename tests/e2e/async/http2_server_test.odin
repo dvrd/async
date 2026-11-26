@@ -95,6 +95,10 @@ H2E_App :: struct {
 	// /slow: server resumes while its handler waited on the Deferred; -1
 	// until it answered.
 	slow_resumes: int,
+	// Requests the handler saw, and the first error other than .Pending a
+	// body read returned.
+	handled:    int,
+	body_error: async.Error,
 }
 
 H2E_Conn :: struct {
@@ -417,6 +421,9 @@ h2e_read_body :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^
 			append(&q.body, ..buffer[:n])
 			continue
 		}
+		if error.kind != .Pending && error.kind != .Peer_Closed && q.app.body_error.kind == .None {
+			q.app.body_error = error
+		}
 
 		return error.kind == .Peer_Closed
 	}
@@ -433,6 +440,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		q.body = make([dynamic]u8, request.allocator)
 		q.task = &runtime.container_of(server, H2E_Conn, "server").task
 		request.user = q
+		intrinsics.atomic_add(&app.handled, 1)
 	}
 	if request.closed {
 		if request.reset && q.route == .Endless {
@@ -911,16 +919,26 @@ h2e_client_pump :: proc(cl: ^H2E_Client) {
 	}
 }
 
-h2e_client_open :: proc(cl: ^H2E_Client, method, path: string, end_stream: bool, protocol := "") -> ^H2E_Client_Stream {
-	fields: [5]hpack.Field
+h2e_client_open :: proc(
+	cl: ^H2E_Client,
+	method, path: string,
+	end_stream: bool,
+	protocol := "",
+	content_length := "",
+) -> ^H2E_Client_Stream {
+	fields: [6]hpack.Field
 	fields[0] = {":method", method, false}
 	fields[1] = {":scheme", "http", false}
 	fields[2] = {":authority", "localhost", false}
 	fields[3] = {":path", path, false}
 	count := 4
 	if protocol != "" {
-		fields[4] = {":protocol", protocol, false}
-		count = 5
+		fields[count] = {":protocol", protocol, false}
+		count += 1
+	}
+	if content_length != "" {
+		fields[count] = {"content-length", content_length, false}
+		count += 1
 	}
 	for _ in 0 ..< 1000 {
 		handle, error := http2.connection_open(&cl.c, fields[:count], end_stream)
@@ -1309,6 +1327,101 @@ h2_server_body_timeout_resets_one_stream :: proc(t: ^testing.T) {
 		testing.expect(t, !hello.reset, "not reset")
 	}
 	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A request that declares a body over max_request_body_bytes is answered 413
+// by the server itself, without the handler, and reset with NO_ERROR while
+// the client still has body to send; the connection goes on.
+@(test)
+h2_server_answers_413_to_a_declared_body_over_its_limit :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {max_request_body_bytes = 16})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	big := h2e_client_open(&cl, "POST", "/echo", false, content_length = "100")
+	testing.expect(t, big != nil, "opened the POST")
+	if big != nil {
+		testing.expect(t, h2e_client_until(&cl, big, h2e_ended), "the POST ended")
+		testing.expect_value(t, big.status, 413)
+		testing.expect(t, !big.reset || big.reset_code == .No_Error, "reset, if at all, with NO_ERROR")
+	}
+	testing.expect_value(t, intrinsics.atomic_load(&app.handled), 0)
+
+	hello := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
+	if hello != nil {
+		testing.expect_value(t, hello.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A body without content-length that grows past max_request_body_bytes: the
+// handler's read returns .Capacity, and since it had not answered, the server
+// answers 413 and resets the stream with NO_ERROR.
+@(test)
+h2_server_ends_a_body_that_grows_past_its_limit :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {max_request_body_bytes = 16})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	post := h2e_client_open(&cl, "POST", "/echo", false)
+	testing.expect(t, post != nil, "opened the POST")
+	if post != nil {
+		testing.expect(t, h2e_client_send(&cl, post, "0123456789", false), "first 10 bytes")
+		testing.expect(t, h2e_client_send(&cl, post, "0123456789", false), "10 more, past 16")
+		testing.expect(t, h2e_client_until(&cl, post, h2e_ended), "the POST ended")
+		testing.expect_value(t, post.status, 413)
+		testing.expect(t, !post.reset || post.reset_code == .No_Error, "reset, if at all, with NO_ERROR")
+	}
+	testing.expect_value(t, app.body_error.kind, async.Error_Kind.Capacity)
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A body that passes max_request_body_bytes after the handler's response head
+// left cannot be answered 413: the stream is reset with CANCEL, and the
+// handler, closed and reset, reads .Capacity.
+@(test)
+h2_server_cancels_an_answered_request_whose_body_grows_past_its_limit :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {max_request_body_bytes = 16})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	post := h2e_client_open(&cl, "POST", "/endless", false)
+	testing.expect(t, post != nil, "opened the POST")
+	if post != nil {
+		testing.expect(t, h2e_client_until(&cl, post, h2e_headed), "the response head arrived")
+		testing.expect_value(t, post.status, 200)
+		testing.expect(t, h2e_client_send(&cl, post, "01234567890123456789", false), "20 bytes, past 16")
+		reset :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return st.reset
+		}
+		testing.expect(t, h2e_client_until(&cl, post, reset), "the stream was reset")
+		testing.expect_value(t, post.reset_code, http2.Error_Code.Cancel)
+		start := time.tick_now()
+		for intrinsics.atomic_load(&app.resets) == 0 && time.tick_since(start) < 10 * time.Second {
+			h2e_client_pump(&cl)
+		}
+		testing.expect_value(t, app.reset_read.kind, async.Error_Kind.Capacity)
+	}
 
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)

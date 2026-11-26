@@ -70,45 +70,62 @@ H2_SERVER_DEFAULT_LIMITS :: H2_Limits {
 	receive_window_bytes = 1048576,
 }
 
-// Bytes of ingress buffer when H2_Server_Config.ingress_bytes is zero.
-@(private)
+// HTTP/2 defaults: the ingress buffer of either role, the 1xx heads a client
+// skips, and the timeouts of H2_Client_Config and H2_Server_Config.
 H2_DEFAULT_INGRESS :: 16 * mem.Kilobyte
+H2_DEFAULT_INFORMATIONAL :: 7
+H2_DEFAULT_SETTINGS_TIMEOUT :: 10 * time.Second
+H2_DEFAULT_IDLE_TIMEOUT :: 5 * time.Second
+H2_DEFAULT_BODY_TIMEOUT :: 30 * time.Second
+H2_DEFAULT_RESPONSE_TIMEOUT :: 5 * time.Second
 
-// Settings for one HTTP/2 server connection. Zero durations use the defaults
-// named on each field.
+// Settings for one HTTP/2 server connection. Zero values select the defaults
+// named.
 H2_Server_Config :: struct {
-	// Nil uses H2_SERVER_DEFAULT_LIMITS.
-	limits:                  Maybe(H2_Limits),
-	// The connection's budget scope, charged by the engine. With a managed
-	// scope, begin lowers limits.streams to the scope's stream limit and scales
-	// body_chunks to max(8, 2*streams) and retained_body_bytes to
+	// The engine's limits, taken whole. Zero is H2_SERVER_DEFAULT_LIMITS.
+	limits:                  H2_Limits,
+	// The budget scope the connection charges, the parent of its own child
+	// with connection_limits (docs/configs.md section 2); zero limits open no
+	// child and the engine charges scope. With a managed scope, begin lowers
+	// limits.streams to the stream limit that applies and scales body_chunks
+	// to max(8, 2*streams) and retained_body_bytes to
 	// max(64 KiB, 2*streams*frame_payload_bytes), as Saba does. Borrowed: it
-	// must outlive h2_server_destroy.
+	// must outlive h2_server_destroy. Zero is unmanaged.
 	scope:                   Budget_Scope,
-	// With a managed scope: each request gets a child scope with these limits
-	// (H2_Request.scope). Nil shares the connection scope.
-	stream_limits:           Maybe(Budget_Limits),
+	connection_limits:       Budget_Limits,
+	// With a managed scope: each request gets a child of the connection's
+	// scope with these limits (H2_Request.scope). Zero opens no child: a
+	// request charges the connection's scope.
+	request_limits:          Budget_Limits,
+	// A request body, declared or not, at most HTTP_MAX_BODY_SIZE. A declared
+	// content-length above it is answered 413 without calling the handler; a
+	// body that grows past it ends the request with .Capacity (413 when no
+	// response head was sent, else RST_STREAM CANCEL). Zero is
+	// HTTP_DEFAULT_MAX_BODY_SIZE.
+	max_request_body_bytes:  i64,
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441), so a client may
 	// open tunnels with :protocol (h2_tunnel_accept).
 	enable_connect_protocol: bool,
-	// Bytes read from the Stream before the engine takes them. Zero uses
-	// 16 KiB.
+	// Bytes read from the Stream before the engine takes them. Zero is
+	// H2_DEFAULT_INGRESS.
 	ingress_bytes:           int,
 	// Close a connection with no open request after this long without
-	// traffic. Zero uses five seconds.
+	// traffic. Zero is H2_DEFAULT_IDLE_TIMEOUT.
 	idle_timeout:            time.Duration,
 	// Fail the connection with SETTINGS_TIMEOUT when the peer has not
-	// acknowledged the server's SETTINGS after this long. Zero uses ten seconds.
+	// acknowledged the server's SETTINGS after this long. Zero is
+	// H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
-	// Reset a request whose body has not moved for this long. Zero uses thirty
-	// seconds.
+	// Reset a request whose body has not moved for this long. Zero is
+	// H2_DEFAULT_BODY_TIMEOUT.
 	body_timeout:            time.Duration,
 	// Reset a request whose response has not moved for this long once its
 	// body ended; also bounds the GOAWAY flush, a stalled write and the drain
-	// of h2_server_shutdown with a zero deadline. Zero uses five seconds.
+	// of h2_server_shutdown with a zero deadline. Zero is
+	// H2_DEFAULT_RESPONSE_TIMEOUT.
 	response_timeout:        time.Duration,
-	// Allocates the engine, the buffers and every request's storage. Zero uses
-	// context.allocator at h2_server_begin. It must be usable from any worker.
+	// Allocates the engine, the buffers and every request's storage. It must
+	// be usable from any worker. Zero is context.allocator at h2_server_begin.
 	allocator:               mem.Allocator,
 }
 
@@ -157,7 +174,7 @@ H2_Request :: struct {
 	trailers:       []http.Header,
 	// From content-length, or -1 when the request carried none.
 	content_length: i64,
-	// The request's budget scope: a child with H2_Server_Config.stream_limits,
+	// The request's budget scope: a child with H2_Server_Config.request_limits,
 	// or the connection scope. Zero when the connection is unbudgeted.
 	scope:          Budget_Scope,
 	// Allocates per-request memory charged to scope (the configured allocator
@@ -262,6 +279,7 @@ h2_server_begin :: proc(
 		limits           = limits,
 		options          = options,
 		scope            = settings.scope,
+		scope_limits     = settings.connection_limits,
 		ingress_bytes    = settings.ingress_bytes,
 		idle_timeout     = settings.idle_timeout,
 		settings_timeout = settings.settings_timeout,
@@ -497,6 +515,9 @@ h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, 
 	if st.tunnel != nil {
 		return 0, {kind = .Wrong_Phase}
 	}
+	if st.oversized {
+		return 0, st.reason
+	}
 	n := h2_input_read(&s._driver, &st.input, buffer)
 	if n > 0 {
 		return n, {}
@@ -556,6 +577,9 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Er
 	}
 	if st.request.closed {
 		return h2_server_closed(st)
+	}
+	if st.oversized {
+		return st.reason
 	}
 	if st.exchange != nil || st.tunnel != nil || st.final_sent {
 		return {kind = .Wrong_Phase}
@@ -895,7 +919,9 @@ H2_Driver_Config :: struct {
 	role:                                     http2.Role,
 	limits:                                   H2_Limits,
 	options:                                  http2.Engine_Options,
+	// The parent scope; nonzero scope_limits open a child the driver owns.
 	scope:                                    budget.Scope,
+	scope_limits:                             budget.Limits,
 	ingress_bytes:                            int,
 	// A zero idle_timeout never closes the connection for being idle (the
 	// client's choice).
@@ -948,6 +974,10 @@ H2_Driver :: struct {
 	yield:                                      bool,
 	// The pump stopped at an event a stream could not take yet.
 	deferred:                                   bool,
+	// The scope the engine and the requests charge: the configured scope, or
+	// the child the driver opened (scope_owned) with its limits.
+	scope:                                      budget.Scope,
+	scope_owned:                                bool,
 	// The last feed made progress: after the peer's end, input already read
 	// is still fed before the connection counts as finished.
 	fed:                                        bool,
@@ -1018,6 +1048,15 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 		settings_timeout = config.settings_timeout,
 		close_timeout    = config.close_timeout,
 	}
+	d.scope = config.scope
+	if budget.managed(config.scope) && config.scope_limits != {} {
+		child, refused := budget.create_child(config.scope, config.scope_limits)
+		if refused != .None {
+			d^ = {}
+			return budget_failure(refused)
+		}
+		d.scope, d.scope_owned = child, true
+	}
 	failed := false
 	allocation: mem.Allocator_Error
 	d.ingress, allocation = make([]u8, config.ingress_bytes, allocator)
@@ -1039,7 +1078,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 		role                    = config.role,
 		limits                  = config.limits,
 		initial_stream_capacity = min(8, capacity),
-		scope                   = config.scope,
+		scope                   = d.scope,
 	}
 	if error := http2.connection_init(&d.engine, engine, config.options, allocator); error.kind != .None {
 		h2_driver_free(d)
@@ -1101,6 +1140,29 @@ h2_driver_free :: proc(d: ^H2_Driver) {
 	delete(d.tunnels, allocator)
 	delete(d.reap, allocator)
 	d.ingress, d.fields, d.names, d.tunnels, d.reap = nil, nil, nil, nil, nil
+	if d.scope_owned {
+		budget.release_scope(&d.scope)
+		d.scope_owned = false
+	}
+	d.scope = {}
+}
+
+// The stream limit a connection's budget allows: the child's with nonzero
+// limits, else the scope's own. managed is false for an unmanaged scope; ok
+// is false when the scope cannot be read.
+@(private)
+h2_scope_streams :: proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool) {
+	if !budget.managed(scope) {
+		return 0, false, true
+	}
+	if limits != {} {
+		return limits.streams, true, true
+	}
+	view, error := budget.snapshot(scope)
+	if error != .None {
+		return 0, true, false
+	}
+	return view.limits.streams, true, true
 }
 
 // The engine error kinds that mean the connection is broken (Saba 706-720).
@@ -1977,14 +2039,20 @@ H2_Server_Stream :: struct {
 	// Why the request closed, once it did with a reset: the peer's
 	// RST_STREAM, a deadline, the connection's end, a refused allocation.
 	reason:                   Error,
+	// Request body bytes received, against max_request_body_bytes.
+	received:                 i64,
+	// The body passed max_request_body_bytes: reads return .Capacity, more
+	// DATA is released unread, and the server answers 413 itself unless a
+	// head was already sent. unhandled: it was declared too large, so the
+	// handler never sees the request.
+	oversized, unhandled:     bool,
 }
 
 // Resolves a configuration: defaults, validity and the limits.
 @(private)
 h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config, H2_Limits, bool) {
 	result := config
-	limits := config.limits.? or_else H2_SERVER_DEFAULT_LIMITS
-	result.limits = nil
+	limits := config.limits if config.limits != {} else H2_SERVER_DEFAULT_LIMITS
 
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
@@ -1993,18 +2061,23 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 		result.ingress_bytes = H2_DEFAULT_INGRESS
 	}
 	if result.idle_timeout == 0 {
-		result.idle_timeout = 5 * time.Second
+		result.idle_timeout = H2_DEFAULT_IDLE_TIMEOUT
 	}
 	if result.settings_timeout == 0 {
-		result.settings_timeout = 10 * time.Second
+		result.settings_timeout = H2_DEFAULT_SETTINGS_TIMEOUT
 	}
 	if result.body_timeout == 0 {
-		result.body_timeout = 30 * time.Second
+		result.body_timeout = H2_DEFAULT_BODY_TIMEOUT
 	}
 	if result.response_timeout == 0 {
-		result.response_timeout = 5 * time.Second
+		result.response_timeout = H2_DEFAULT_RESPONSE_TIMEOUT
 	}
-	if result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
+	if result.max_request_body_bytes == 0 {
+		result.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	}
+	if result.max_request_body_bytes < 0 ||
+	   result.max_request_body_bytes > http.MAX_BODY_SIZE ||
+	   result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
 	   result.idle_timeout < 0 ||
 	   result.settings_timeout < 0 ||
 	   result.body_timeout < 0 ||
@@ -2012,13 +2085,11 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 		return result, limits, false
 	}
 	// Saba h2_stream_allowance and h2_begin (core/http2.odin:90-129).
-	if budget.managed(config.scope) {
-		view, error := budget.snapshot(config.scope)
-		if error != .None {
-			return result, limits, false
-		}
-		if view.limits.streams < u64(limits.streams) {
-			limits.streams = int(view.limits.streams)
+	if streams, managed, ok := h2_scope_streams(config.scope, config.connection_limits); !ok {
+		return result, limits, false
+	} else if managed {
+		if streams < u64(limits.streams) {
+			limits.streams = int(streams)
 		}
 		limits.body_chunks = max(8, 2 * limits.streams)
 		limits.retained_body_bytes = max(64 * mem.Kilobyte, 2 * limits.streams * limits.frame_payload_bytes)
@@ -2136,7 +2207,11 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 	case http2.Data_Event:
 		st := h2_server_find(s, value.stream)
-		if st == nil || st.request.closed {
+		if st == nil || st.request.closed || st.oversized {
+			return .Release
+		}
+		if st.tunnel == nil && st.received + i64(len(value.data)) > s._config.max_request_body_bytes {
+			h2_server_oversized(s, st)
 			return .Release
 		}
 		if h2_input_full(&st.input) {
@@ -2148,6 +2223,7 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			h2_server_close(s, st, true)
 			return .Release
 		}
+		st.received += i64(len(value.data))
 		st.dirty = true
 		if st.exchange == nil || !st.input.end {
 			st.deadline = h2_server_stream_deadline(s, st)
@@ -2220,22 +2296,27 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	st.input.end = event.end_stream
 	st.dirty = true
 	st.deadline = h2_server_stream_deadline(s, st)
+	if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
+		// Answered 413 by h2_server_output; the handler never sees it.
+		st.unhandled = true
+		h2_server_oversized(s, st)
+	}
 	s._requests[slot] = st
 	intrinsics.atomic_add_explicit(&s._stats.streams_total, 1, .Relaxed)
 
 	return true
 }
 
-// The request's scope and allocator: a child scope with stream_limits, or
+// The request's scope and allocator: a child scope with request_limits, or
 // the connection's, and an allocator charged to it.
 @(private)
 h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	st.request.allocator = s._config.allocator
-	scope := s._config.scope
+	scope := s._driver.scope
 	if !budget.managed(scope) {
 		return true
 	}
-	if limits, present := s._config.stream_limits.?; present {
+	if limits := s._config.request_limits; limits != {} {
 		child, error := budget.create_child(scope, limits)
 		if error != .None {
 			return false
@@ -2513,6 +2594,13 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 		if st == nil {
 			continue
 		}
+		if st.unhandled {
+			if st.request.closed {
+				h2_server_release(s, st)
+				progress = true
+			}
+			continue
+		}
 		if st.deferred_begun && deferred_poll(&st.deferred) {
 			st.dirty = true
 		}
@@ -2602,7 +2690,28 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			_ = http2.connection_reset(&d.engine, st.handle, .No_Error)
 			st.reset_sent = true
 		}
-		h2_server_close(s, st, false)
+		h2_server_close(s, st, st.oversized)
+		return true
+	}
+	if st.oversized {
+		// 413 with END_STREAM in place of the handler's answer; the branch
+		// above then resets with NO_ERROR while the client still sends.
+		fields, built := h2_response_fields(d.fields, d.names, 413, nil, 0, true, st.request.method)
+		sent := http2.Error{kind = .Invalid_State}
+		if built {
+			sent = http2.connection_send_headers(&d.engine, st.handle, fields, true)
+		}
+		if sent.kind == .Limit_Exceeded {
+			d.yield = true
+			return false
+		}
+		if sent.kind != .None {
+			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+			h2_server_close(s, st, true)
+			return true
+		}
+		st.head_sent, st.final_sent = true, true
+		st.deadline = h2_server_stream_deadline(s, st)
 		return true
 	}
 	x := st.exchange
@@ -2935,4 +3044,25 @@ h2_server_publish_stats :: proc(s: ^H2_Server) {
 		}
 	}
 	intrinsics.atomic_store_explicit(&s._stats.streams_open, open, .Relaxed)
+}
+
+// The request's body passed max_request_body_bytes (docs/configs.md 6.1):
+// its reads return .Capacity and the DATA already queued is dropped. Before a
+// response head left, h2_server_output answers 413 and resets with NO_ERROR;
+// after, the stream is reset with CANCEL now.
+@(private)
+h2_server_oversized :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	d := &s._driver
+	st.oversized = true
+	st.reason = {kind = .Capacity}
+	h2_input_discard(d, &st.input)
+	st.dirty = true
+	if st.head_sent {
+		_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
+		st.reset_sent = true
+		h2_server_close(s, st, true)
+		return
+	}
+	// The handler's response, if it gave one, is never sent.
+	st.exchange = nil
 }

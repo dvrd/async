@@ -217,8 +217,6 @@ Server_Connection :: struct {
 	phase:    Server_Connection_Phase,
 	h1:       H1_Server_Connection,
 	h2:       H2_Server,
-	// HTTP/2's connection scope, a child of Server_Config.scope.
-	scope:    Budget_Scope,
 	// The facade serving the connection, then serving: set once it began.
 	protocol: Protocol,
 	serving:  bool,
@@ -1390,27 +1388,18 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 }
 
-// Begins HTTP/2 on the connection, with its own child of the server scope.
+// Begins HTTP/2 on the connection under the server scope: the facade opens
+// the connection's child with connection_limits itself.
 @(private)
 server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	s := conn.server
 	config := s._config.http2
-	config.scope = {}
-	if budget.managed(s._config.scope) {
-		child, error := budget.create_child(s._config.scope, s._config.connection_limits)
-		if error != .None {
-			return false
-		}
-		conn.scope = child
-		config.scope = child
-	}
+	config.scope = s._config.scope
+	config.connection_limits = s._config.connection_limits
 	if config.allocator.procedure == nil {
 		config.allocator = s._allocator
 	}
 	if h2_server_begin(&conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn).kind != .None {
-		if budget.managed(conn.scope) {
-			budget.release_scope(&conn.scope)
-		}
 		return false
 	}
 	conn.phase = .Serve_H2
@@ -1465,9 +1454,6 @@ server_connection_done :: proc(data: rawptr) {
 		conn.deferred_begun = false
 	}
 	stream_destroy(&conn.stream)
-	if budget.managed(conn.scope) {
-		budget.release_scope(&conn.scope)
-	}
 	signal := conn.signal
 	allocator := s._allocator
 

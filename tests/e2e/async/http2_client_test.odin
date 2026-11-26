@@ -1176,6 +1176,72 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 	return .Waiting
 }
 
+// Fetches /gzip with config from the file's one-connection server; f holds
+// what the fetch saw, and the result is the request's accept-encoding.
+h2c_gzip_fetch :: proc(t: ^testing.T, config: async.H2_Client_Config, f: ^H2C_Fetch) -> string {
+	r: async.Runtime
+	h2c_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	fetches := []H2C_Fetch{f^}
+	h2c_fetch_init(&fetches[0], .GET, fmt.tprintf("http://127.0.0.1:%d/gzip", port))
+	scenario := H2C_Fetches {
+		fetches = fetches,
+	}
+	client := new(H2C, runtime.heap_allocator())
+	defer free(client, runtime.heap_allocator())
+	client.r, client.port, client.config, client.step, client.user = &r, port, config, h2c_fetches_step, &scenario
+	client.task = {
+		data      = client,
+		resume    = h2c_resume,
+		on_cancel = h2c_cancel,
+		on_done   = h2c_done,
+	}
+	assert(async.spawn(&r, &client.task).kind == .None)
+
+	socket, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server := new(H2C_Server, runtime.heap_allocator())
+	defer free(server, runtime.heap_allocator())
+	server.task = {
+		data      = server,
+		resume    = h2c_server_resume,
+		on_cancel = h2c_server_cancel,
+		on_done   = h2c_server_done,
+	}
+	assert(async.register(&r, &server.task).kind == .None)
+	adopted: async.Error
+	server.socket, adopted = async.adopt(&r, &server.task, socket)
+	assert(adopted.kind == .None)
+	assert(async.wake(&r, &server.task))
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 30 * time.Second), "the client retired")
+	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 30 * time.Second), "the server retired")
+	end_runtime(t, &r)
+	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
+	f^ = fetches[0]
+
+	return fmt.tprint(string(server.accept[:server.accepted]))
+}
+
+// max_decoded_bytes bounds the decoded body apart from the encoded one: a
+// gzip body far under max_response_body_bytes that decodes past
+// max_decoded_bytes fails the read with .Capacity and Decoded_Limit.
+@(test)
+h2_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	f: H2C_Fetch
+	_ = h2c_gzip_fetch(t, {decode = {.Gzip}, max_decoded_bytes = 1000}, &f)
+	testing.expect(t, f.done, "the fetch ended")
+	testing.expect_value(t, f.status, 200)
+	testing.expect_value(t, f.error.kind, async.Error_Kind.Capacity)
+	testing.expect_value(t, f.failure.decode, async.Coding_Decode_Error.Decoded_Limit)
+	testing.expect(t, len(f.body) <= 1000, "no more than max_decoded_bytes was read")
+	h2c_fetch_free(&f)
+}
+
 // The client advertises accept-encoding from its decode set and decodes a
 // gzip response in h2_exchange_read.
 @(test)

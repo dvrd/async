@@ -27,10 +27,15 @@ h2_client_config_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, config.allocator.procedure != nil)
 	testing.expect_value(t, config.ingress_bytes, 16 * mem.Kilobyte)
 	testing.expect_value(t, config.settings_timeout, 10 * time.Second)
-	testing.expect_value(t, config.max_body_bytes, u64(http.DEFAULT_MAX_BODY_SIZE))
-	testing.expect_value(t, config.max_informational, 7)
-	resolved, present := config.limits.?
-	testing.expect(t, present && resolved == limits)
+	testing.expect_value(t, config.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, config.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, config.max_informational, H2_DEFAULT_INFORMATIONAL)
+	testing.expect_value(t, config.limits, limits)
+	// A limit set given whole is taken whole.
+	mine := H2_CLIENT_DEFAULT_LIMITS
+	mine.streams = 5
+	_, taken, _ := h2_client_config_resolve({limits = mine})
+	testing.expect_value(t, taken, mine)
 }
 
 @(test)
@@ -44,6 +49,10 @@ h2_client_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{ingress_bytes = -1},
 			{settings_timeout = -time.Second},
 			{max_informational = -1},
+			{max_response_body_bytes = -1},
+			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_decoded_bytes = -1},
+			{max_decoded_bytes = http.MAX_BODY_SIZE + 1},
 			{limits = broken},
 			{limits = none},
 		}) {
@@ -62,6 +71,10 @@ h2_client_config_follows_a_managed_scope :: proc(t: ^testing.T) {
 	_, limits, valid := h2_client_config_resolve({scope = scope})
 	testing.expect(t, valid)
 	testing.expect_value(t, limits.streams, 3)
+	// connection_limits name the child the connection opens: its streams apply.
+	_, limits, valid = h2_client_config_resolve({scope = scope, connection_limits = {bytes = 1 << 20, streams = 2}})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits.streams, 2)
 }
 
 @(test)
