@@ -19,6 +19,28 @@ tasks:
           ARGS: '-- {{.CLI_ARGS}}'
       - task: test:metrics
       - task: test:release
+      - task: examples
+
+  examples:
+    desc: Compile every program under examples/ against this checkout and check the README's code blocks
+    deps: [build:directory]
+    cmds:
+      - mkdir -p {{.BUILD}}/collection
+      - ln -sfn "$PWD/src" {{.BUILD}}/collection/async
+      - |
+        for dir in examples/*/; do
+          name=$(basename "$dir")
+          {{.COMPILER}} build "$dir" -warnings-as-errors -collection:shared={{.BUILD}}/collection -out:{{.BUILD}}/example-$name || exit 1
+        done
+      - python3 -I examples/check_readme.py
+
+  docs:api:
+    desc: Write the API reference of the root package (odin doc) to .build/api/async.txt
+    deps: [build:directory]
+    cmds:
+      - mkdir -p {{.BUILD}}/api {{.BUILD}}/collection
+      - ln -sfn "$PWD/src" {{.BUILD}}/collection/async
+      - '{{.COMPILER}} doc src -collection:shared={{.BUILD}}/collection > {{.BUILD}}/api/async.txt'
 
   api:update:
     desc: Rewrite api/async.txt, the public root API snapshot that task test compares
