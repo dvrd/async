@@ -23,11 +23,11 @@ deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, deferred_begin(&d, &r, nil).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, deferred_begin(&d, &r, &task).kind, Error_Kind.None)
 	testing.expect_value(t, deferred_begin(&d, &r, &task).kind, Error_Kind.Already_Initialized)
-	deferred_end(&d)
+	deferred_destroy(&d)
 	testing.expect(t, d == {})
-	deferred_end(&d)
+	deferred_destroy(&d)
 	testing.expect_value(t, deferred_begin(&d, &r, &task).kind, Error_Kind.None)
-	deferred_end(&d)
+	deferred_destroy(&d)
 
 	// An idle Deferred has no producer and never completes.
 	_, ok := deferred_producer(&d)
@@ -67,12 +67,12 @@ deferred_completes_once_and_polls_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, intrinsics.atomic_load(&d._state.references), 2)
 
 	// A producer outlives the Deferred; its state is freed by the last owner.
-	deferred_end(&d)
+	deferred_destroy(&d)
 	testing.expect(t, !deferred_complete(&first))
 	deferred_producer_release(&first)
 }
 
-// A producer that completes after deferred_end wakes nothing: the signal is
+// A producer that completes after deferred_destroy wakes nothing: the signal is
 // detached, so the task (here never registered) is not touched.
 @(test)
 deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
@@ -86,7 +86,7 @@ deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, deferred_begin(&d, &r, &task).kind == .None)
 	producer, ok := deferred_producer(&d)
 	testing.expect(t, ok)
-	deferred_end(&d)
+	deferred_destroy(&d)
 	testing.expect(t, !signal_wake(producer._signal))
 	testing.expect(t, deferred_complete(&producer))
 	deferred_producer_release(&producer)
@@ -111,7 +111,7 @@ offload_submit_deferred_rejection_keeps_both_owners :: proc(t: ^testing.T) {
 
 	d: Deferred
 	testing.expect(t, deferred_begin(&d, &r, &task).kind == .None)
-	defer deferred_end(&d)
+	defer deferred_destroy(&d)
 	uninitialized: Offload_Pool
 	_, error := offload_submit_deferred(&uninitialized, &d, &work)
 	testing.expect_value(t, error, Offload_Error.Not_Initialized)

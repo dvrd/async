@@ -79,7 +79,7 @@ deferred_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 deferred_owner_done :: proc(data: rawptr) {
 	o := cast(^Deferred_Owner)data
-	async.deferred_end(&o.deferred)
+	async.deferred_destroy(&o.deferred)
 	sync.post(&o.finished)
 }
 
@@ -136,7 +136,7 @@ racing_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 racing_owner_done :: proc(data: rawptr) {
 	o := cast(^Racing_Owner)data
-	async.deferred_end(&o.deferred)
+	async.deferred_destroy(&o.deferred)
 	sync.post(&o.finished)
 }
 
@@ -208,13 +208,13 @@ abandoning_resume :: proc(_: rawptr) -> async.Resume_Result {
 
 abandoning_done :: proc(data: rawptr) {
 	o := cast(^Abandoning_Owner)data
-	async.deferred_end(&o.deferred)
+	async.deferred_destroy(&o.deferred)
 	finished := o.finished
 	free(o, runtime.heap_allocator())
 	sync.post(finished)
 }
 
-// deferred_end in on_done leaves no live signal: a producer that completes
+// deferred_destroy in on_done leaves no live signal: a producer that completes
 // after the task, its memory and its runtime are freed touches none of them.
 @(test)
 deferred_end_before_on_done_detaches_the_task :: proc(t: ^testing.T) {

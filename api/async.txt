@@ -278,7 +278,7 @@ deadline_to_time	proc	proc(r: ^Runtime, d: Deadline) -> time.Time
 deadline_valid	alias	rt.deadline_valid
 deferred_begin	proc	proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error
 deferred_complete	proc	proc(p: ^Deferred_Producer) -> bool
-deferred_end	proc	proc(d: ^Deferred)
+deferred_destroy	proc	proc(d: ^Deferred)
 deferred_poll	proc	proc(d: ^Deferred) -> bool
 deferred_producer	proc	proc(d: ^Deferred) -> (Deferred_Producer, bool)
 deferred_producer_release	proc	proc(p: ^Deferred_Producer)
@@ -498,7 +498,7 @@ server_port	proc	proc(s: ^Server) -> int
 server_quic_port	proc	proc(s: ^Server) -> int
 server_resume	proc	proc(s: ^Server) -> Resume_Result
 server_shutdown	proc	proc(s: ^Server, deadline: Deadline)
-server_ticket_keys_close	alias	tls_api.server_ticket_keys_close
+server_ticket_keys_destroy	alias	tls_api.server_ticket_keys_close
 server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 server_websocket_accept	proc	proc(

@@ -193,7 +193,7 @@ h1_site_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 }
 
 h1_site_conn_release :: proc(c: ^H1_Site_Conn) {
-	async.deferred_end(&c.deferred)
+	async.deferred_destroy(&c.deferred)
 	async.stream_destroy(&c.stream)
 	async.h1_server_destroy(&c.conn)
 	exchange.destroy(&c.x)
@@ -401,7 +401,7 @@ h1_site_deferred :: proc(
 		sync.atomic_add(&c.site.deferred_waits, 1)
 		return .Waiting
 	}
-	async.deferred_end(&c.deferred)
+	async.deferred_destroy(&c.deferred)
 	c.waiting = false
 	if pause > 20 * time.Millisecond {
 		sync.atomic_store(&c.site.slow_resumes, c.resumes - c.resumes_at)

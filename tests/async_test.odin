@@ -82,7 +82,7 @@ root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
 	testing.expect(t, store_error.kind == .Busy)
 	_ = tls_api.server_ticket_keys_init == server_ticket_keys_init
 	_ = tls_api.server_ticket_keys_rotate == server_ticket_keys_rotate
-	_ = tls_api.server_ticket_keys_close == server_ticket_keys_close
+	_ = tls_api.server_ticket_keys_close == server_ticket_keys_destroy
 	_ = tls_api.root_pool_parse == root_pool_parse
 	_ = tls_api.root_pool_load_file == root_pool_load_file
 	_ = tls_api.root_pool_load_system == root_pool_load_system

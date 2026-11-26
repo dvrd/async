@@ -1088,7 +1088,7 @@ h3_record_free :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 		}
 	}
 	if rec.deferred_begun {
-		deferred_end(&rec.deferred)
+		deferred_destroy(&rec.deferred)
 	}
 	allocator := l._config.allocator
 	delete(rec.storage, allocator)

@@ -1354,7 +1354,7 @@ server_connection_done :: proc(data: rawptr) {
 	h2_server_destroy(&conn.h2)
 	h1_server_destroy(&conn.h1)
 	if conn.deferred_begun {
-		deferred_end(&conn.deferred)
+		deferred_destroy(&conn.deferred)
 		conn.deferred_begun = false
 	}
 	stream_destroy(&conn.stream)
@@ -1481,7 +1481,7 @@ server_h1_end :: proc(conn: ^Server_Connection) {
 	}
 	conn.request = {}
 	if conn.deferred_begun {
-		deferred_end(&conn.deferred)
+		deferred_destroy(&conn.deferred)
 		conn.deferred_begun = false
 	}
 }

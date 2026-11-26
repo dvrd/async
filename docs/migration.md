@@ -11,6 +11,8 @@ The facades name each lifecycle stage with one verb (`docs/naming.md`): `*_begin
 | Before | After | surf call sites |
 | --- | --- | --- |
 | `resolve_end` | `resolve_destroy` | |
+| `deferred_end` | `deferred_destroy` | |
+| `server_ticket_keys_close` | `server_ticket_keys_destroy` (still the `tls` capsule's `server_ticket_keys_close`) | |
 
 ### Changed shapes
 

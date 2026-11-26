@@ -2284,7 +2284,7 @@ h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	d := &s._driver
 	if st.deferred_begun {
-		deferred_end(&st.deferred)
+		deferred_destroy(&st.deferred)
 		st.deferred_begun = false
 	}
 	h2_input_discard(d, &st.input)

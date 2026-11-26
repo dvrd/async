@@ -6,10 +6,10 @@ package async
 // Ownership:
 //
 // - The waiting task owns the Deferred. deferred_begin ties it to the task;
-//   deferred_end detaches it and must run before the task's on_done returns,
+//   deferred_destroy detaches it and must run before the task's on_done returns,
 //   and before its runtime is destroyed.
 // - Each producer owns its own Deferred_Producer, never task memory. A producer
-//   may outlive the task and the runtime: deferred_complete after deferred_end
+//   may outlive the task and the runtime: deferred_complete after deferred_destroy
 //   wakes nothing. Release every producer with deferred_producer_release, on
 //   any thread.
 // - The task calls deferred_poll on each resume. It reports the completion
@@ -127,7 +127,7 @@ deferred_poll :: proc(d: ^Deferred) -> bool {
 
 // Detaches the task, so no producer can wake it any more, and returns d to the
 // zero value. Call it before the task's on_done returns. Idempotent.
-deferred_end :: proc(d: ^Deferred) {
+deferred_destroy :: proc(d: ^Deferred) {
 	if d == nil || d._state == nil {
 		return
 	}

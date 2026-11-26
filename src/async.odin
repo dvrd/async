@@ -139,7 +139,7 @@ Server_Ticket_Config :: tls_api.Server_Ticket_Config
 Server_Ticket_Keys :: tls_api.Server_Ticket_Keys
 server_ticket_keys_init :: tls_api.server_ticket_keys_init
 server_ticket_keys_rotate :: tls_api.server_ticket_keys_rotate
-server_ticket_keys_close :: tls_api.server_ticket_keys_close
+server_ticket_keys_destroy :: tls_api.server_ticket_keys_close
 Session :: tls_api.Session
 Session_Cache :: tls_api.Session_Cache
 Root_Pool :: tls_api.Root_Pool
