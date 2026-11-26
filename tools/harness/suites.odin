@@ -501,6 +501,34 @@ escapes :: proc(tree, scan: string) -> bool {
 	return found
 }
 
+// The suite that imports the library as a consumer does.
+CONSUMER_SUITE :: "tests/e2e/consumer"
+
+// A consumer needs no subpackage: every import of the consumer suite is
+// shared:async itself, core: or base:. One of shared:async/<package>, or a
+// relative path into the library's sources, reports the file and fails the
+// run once the whole suite was scanned.
+consumer_imports_valid :: proc(repository, shared: string) -> bool {
+	imports: [dynamic]Import
+	defer imports_delete(&imports)
+	collect_imports(join(repository, CONSUMER_SUITE), &imports)
+	library := join(shared, LIBRARY)
+	valid := true
+
+	for item in imports {
+		reaches := strings.has_prefix(item.path, strings.concatenate({"shared:", LIBRARY, "/"}, context.temp_allocator))
+		if resolved, relative := relative_target(item); relative {
+			reaches ||= inside(resolved, join(repository, "src")) || inside(resolved, library)
+		}
+		if reaches {
+			fmt.eprintfln("Consumer test imports %s; use the facade (%s)", item.path, item.file)
+			valid = false
+		}
+	}
+
+	return valid
+}
+
 // Interop programs that build against libraries which themselves use this one
 // (surf, saba). No suite compiles them, so the suites must not need those
 // libraries: their imports are not staged. The scripts beside them take the
@@ -767,6 +795,12 @@ select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite
 		}
 	}
 
+	// The consumer suite: a program that imports only shared:async, as Saba
+	// and surf will (consumer_imports_valid checks it).
+	if e2e && (selected == "all" || selected == "consumer") {
+		append(&suites, Suite{CONSUMER_SUITE, "", false})
+	}
+
 	slice.sort_by(suites[:], proc(a, b: Suite) -> bool {return a.relative < b.relative if a.unit == b.unit else a.unit})
 
 	return suites
@@ -873,6 +907,10 @@ test_main :: proc() {
 	)
 
 	if escapes(join(repository, "src"), join(repository, "src")) || escapes(repository, join(repository, "tests")) {
+		quit(2)
+	}
+
+	if !consumer_imports_valid(repository, shared) {
 		quit(2)
 	}
 
