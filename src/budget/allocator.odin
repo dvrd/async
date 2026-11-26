@@ -306,6 +306,49 @@ retain_allocator :: proc(source: mem.Allocator) -> (Binding, Allocator_Error) {
 	return {state}, {}
 }
 
+// Retains allocator's Binding if it is a Binding's allocator; the zero Binding
+// and no error otherwise. Release it with binding_release.
+pin_allocator :: proc(allocator: mem.Allocator) -> (Binding, Allocator_Error) {
+	if !is_managed_allocator(allocator) do return {}, {}
+	return retain_allocator(allocator)
+}
+
+// Allocates size zeroed bytes from allocator and says why it failed.
+// - For a Binding's allocator it retains the Binding for the call and charges
+//   through allocate. A refusal then names the scope error
+//   (Allocator_Error.budget) instead of the Out_Of_Memory that mem.Allocator
+//   reports. The allocation holds its own reference to the Binding, so the
+//   caller may release its handle first; free it through the Binding's
+//   allocator or deallocate.
+// - Any other allocator is called directly. A grant that comes with an error,
+//   or has the wrong length or alignment, is freed and reported as
+//   .Allocation_Failed.
+// Zero size returns nil and no error. Negative size, a non-power-of-two
+// alignment or an allocator without a procedure returns .Invalid_Argument.
+allocate_pinned :: proc(allocator: mem.Allocator, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Allocator_Error) {
+	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) || allocator.procedure == nil {
+		return nil, {kind = .Invalid_Argument}
+	}
+	if size == 0 do return nil, {}
+	if is_managed_allocator(allocator) {
+		binding, error := retain_allocator(allocator)
+		if error.kind != .None do return nil, error
+		defer binding_release(&binding)
+		return allocate(binding, size, alignment)
+	}
+	storage, error := mem.alloc_bytes(size, alignment, allocator)
+	if error != nil ||
+	   len(storage) != size ||
+	   raw_data(storage) == nil ||
+	   uintptr(raw_data(storage)) % uintptr(alignment) != 0 {
+		// A failed allocator may still report storage: return that exact extent.
+		if raw_data(storage) != nil do _ = mem.free_bytes(storage, allocator)
+		if error == nil do error = .Out_Of_Memory
+		return nil, {kind = .Allocation_Failed, allocation = error}
+	}
+	return storage, {}
+}
+
 // The standard allocator enum cannot carry budget errors. Both a denied budget
 // and backing OOM map to Out_Of_Memory; use typed allocate/resize for attribution.
 @(private)

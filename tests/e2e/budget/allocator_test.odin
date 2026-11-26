@@ -770,3 +770,101 @@ admit_chunk_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
 	testing.expect_value(t, usage(root).used, before)
 	testing.expect_value(t, budget.deallocate(binding, raw_data(data)).kind, budget.Allocator_Error_Kind.None)
 }
+
+@(test)
+allocate_pinned_keeps_the_binding_alive_across_a_release_of_the_callers_handle :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	heap := mem.tracking_allocator(&track)
+	cost, _ := budget.allocation_cost(64, 16)
+	root, re := budget.create_root({bytes = cost}, heap)
+	assert(re == .None)
+	binding, be := budget.create(root, {backing = heap, metadata_allocator = heap})
+	assert(be.kind == .None)
+	allocator := budget.allocator(binding)
+
+	bytes, error := budget.allocate_pinned(allocator, 64, 16)
+	testing.expect_value(t, error.kind, budget.Allocator_Error_Kind.None)
+	testing.expect_value(t, len(bytes), 64)
+	testing.expect_value(t, uintptr(raw_data(bytes)) % 16, uintptr(0))
+	testing.expect_value(t, usage(root).used.bytes, cost)
+
+	// A refusal names the scope error, not Out_Of_Memory.
+	_, refused := budget.allocate_pinned(allocator, 64, 16)
+	testing.expect_value(t, refused.kind, budget.Allocator_Error_Kind.Budget_Rejected)
+	testing.expect_value(t, refused.budget, budget.Error.Limit_Exceeded)
+
+	// The caller's handle goes first; the allocation still owns the Binding.
+	pin, pe := budget.pin_allocator(allocator)
+	testing.expect_value(t, pe.kind, budget.Allocator_Error_Kind.None)
+	testing.expect(t, pin == binding)
+	budget.binding_release(&binding)
+	budget.binding_release(&pin)
+	scope, managed := budget.allocator_scope(allocator)
+	testing.expect(t, managed && budget.same_scope(scope, root))
+	info, valid := budget.allocation_info(allocator, raw_data(bytes))
+	testing.expect(t, valid && info.size == 64)
+	testing.expect_value(t, mem.free_bytes(bytes, allocator), nil)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
+	budget.release_scope(&root)
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
+allocate_pinned_calls_plain_allocators_directly_and_checks_arguments :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	heap := mem.tracking_allocator(&track)
+
+	bytes, error := budget.allocate_pinned(heap, 100, 64)
+	testing.expect_value(t, error.kind, budget.Allocator_Error_Kind.None)
+	testing.expect_value(t, len(bytes), 100)
+	testing.expect_value(t, uintptr(raw_data(bytes)) % 64, uintptr(0))
+	for b in bytes do testing.expect_value(t, b, u8(0))
+	testing.expect_value(t, mem.free_bytes(bytes, heap), nil)
+
+	zero, ze := budget.allocate_pinned(heap, 0)
+	testing.expect(t, zero == nil && ze.kind == .None)
+	_, negative := budget.allocate_pinned(heap, -1)
+	testing.expect_value(t, negative.kind, budget.Allocator_Error_Kind.Invalid_Argument)
+	_, odd := budget.allocate_pinned(heap, 8, 3)
+	testing.expect_value(t, odd.kind, budget.Allocator_Error_Kind.Invalid_Argument)
+	_, missing := budget.allocate_pinned({}, 8)
+	testing.expect_value(t, missing.kind, budget.Allocator_Error_Kind.Invalid_Argument)
+	_, failed := budget.allocate_pinned(mem.nil_allocator(), 8)
+	testing.expect_value(t, failed.kind, budget.Allocator_Error_Kind.Allocation_Failed)
+	testing.expect_value(t, failed.allocation, mem.Allocator_Error.Out_Of_Memory)
+
+	// A grant that comes with an error is freed, not leaked.
+	_, reported := budget.allocate_pinned(mem.Allocator{grant_with_error, &track}, 32)
+	testing.expect_value(t, reported.kind, budget.Allocator_Error_Kind.Allocation_Failed)
+	testing.expect_value(t, reported.allocation, mem.Allocator_Error.Invalid_Argument)
+
+	plain, pe := budget.pin_allocator(heap)
+	testing.expect(t, plain == (budget.Binding{}) && pe.kind == .None)
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// Grants storage from the tracking allocator in data and reports an error with it.
+grant_with_error :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	backing := mem.tracking_allocator((^mem.Tracking_Allocator)(data))
+	bytes, error := backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, location)
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		if error == nil do error = .Invalid_Argument
+	}
+	return bytes, error
+}
