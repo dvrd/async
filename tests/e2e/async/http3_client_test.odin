@@ -497,6 +497,8 @@ H3C_Tunnel :: struct {
 	received:  [64]u8,
 	length:    int,
 	end:       async.Error,
+	// h3_tunnel_failure when the tunnel's task finished.
+	failure:   async.H3_Failure,
 	steps:     int,
 	off_task:  int,
 	// /bulk: the bytes to send, how many went, and the echo.
@@ -514,7 +516,7 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 	if !async.is_current_task(&c.task) {
 		c.off_task += 1
 	}
-	if c.path == "/step" && !c.wrote && async.h3_tunnel_writable(tunnel) >= 5 {
+	if (c.path == "/step" || c.path == "/reset" || c.path == "/local") && !c.wrote && async.h3_tunnel_writable(tunnel) >= 5 {
 		n, error := async.h3_tunnel_write(tunnel, transmute([]u8)string("hello"))
 		c.wrote = error.kind == .None && n == 5
 	}
@@ -529,6 +531,13 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 			c.end = error
 		}
 		break
+	}
+	if !c.finished && c.path == "/local" && c.length >= len("echo:hello") {
+		// The client resets its own tunnel, and reads once more.
+		c.finished = true
+		async.h3_client_tunnel_reset(tunnel, H3E_RESET_CODE)
+		buffer: [16]u8
+		_, c.end = async.h3_tunnel_read(tunnel, buffer[:])
 	}
 	if !c.finished && (c.path == "/timer" && c.end.kind == .Peer_Closed || c.length >= len("echo:hello")) {
 		c.finished = async.h3_tunnel_finish(tunnel).kind == .None
@@ -590,6 +599,7 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	result := async.h3_tunnel_resume(&c.tunnel)
 	if result == .Done {
+		c.failure = async.h3_tunnel_failure(&c.tunnel)
 		if c.tunnel._error.kind != .Closed {
 			c.error = c.tunnel._error
 		}
@@ -661,6 +671,71 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.step.echoed, 10)
 	testing.expect(t, app.step.finished, "the server's step finished")
 	testing.expect_value(t, app.resets, 0)
+}
+
+// The server resets a live tunnel's stream (after it read the client's first
+// bytes): the client's read says .Peer_Reset, not .Cancelled, and
+// h3_tunnel_failure keeps it (docs/errors.md row 11).
+@(test)
+h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+
+	c := new(H3C_Tunnel)
+	defer free(c)
+	h3c_tunnel_run(c, &app, pool, &roots, "/reset")
+	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
+		testing.expect_value(t, c.status, 200)
+		testing.expect(t, c.wrote, "the client wrote hello")
+		testing.expectf(t, c.end.kind == .Peer_Reset, "the first end the client read: %v", c.end)
+		testing.expectf(t, c.failure.error.kind == .Peer_Reset, "h3_tunnel_failure(...).error: %v", c.failure)
+		testing.expectf(t, c.error.kind == .Peer_Reset, "the tunnel's Error: %v", c.error)
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
+// The client resets its own tunnel after the echo: that is a local close, not
+// a peer reset (row 14): the read after it and h3_tunnel_failure say .Closed.
+// The server's request is the one that sees a reset.
+@(test)
+h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+
+	c := new(H3C_Tunnel)
+	defer free(c)
+	h3c_tunnel_run(c, &app, pool, &roots, "/local")
+	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
+		testing.expectf(t, string(c.received[:c.length]) == "echo:hello", "received %q", string(c.received[:c.length]))
+		testing.expectf(t, c.end.kind == .Closed, "the read after the local reset: %v", c.end)
+		testing.expectf(t, c.failure.error.kind == .Closed, "h3_tunnel_failure(...).error: %v", c.failure)
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+	testing.expect_value(t, app.resets, 1)
 }
 
 H3C_BULK :: 256 * 1024

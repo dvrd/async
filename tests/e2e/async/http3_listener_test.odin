@@ -41,7 +41,11 @@ H3E_Route :: enum {
 	Slow,
 	Timer,
 	Bulk,
+	// A tunnel that resets its stream with H3E_RESET_CODE after it read a byte.
+	Reset,
 }
+
+H3E_RESET_CODE :: 0x10c
 
 H3E_Tunnel_Seen :: struct {
 	calls:          int,
@@ -127,8 +131,10 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Defer
 	case "/direct":
 		return .Direct
-	case "/step":
+	case "/step", "/local":
 		return .Step
+	case "/reset":
+		return .Reset
 	case "/gzip":
 		return .Gzip
 	case "/slow":
@@ -416,6 +422,29 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			q.accepted = true
 			async.h3_tunnel_attach(&q.tunnel, h3e_step, q)
+		}
+	case .Reset:
+		if !q.accepted {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+				return .Done
+			}
+			q.accepted = true
+			async.h3_tunnel_attach(&q.tunnel, h3e_reset_step, q)
+		}
+	}
+
+	return .Waiting
+}
+
+// The /reset tunnel's step: the first byte the peer sends makes it reset the
+// stream.
+h3e_reset_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Result {
+	q := cast(^H3E_Req)user
+	if !q.finished {
+		buffer: [16]u8
+		if n, _ := async.h3_tunnel_read(t, buffer[:]); n > 0 {
+			q.finished = true
+			async.h3_tunnel_reset(t, H3E_RESET_CODE)
 		}
 	}
 
