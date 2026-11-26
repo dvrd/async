@@ -218,11 +218,14 @@ H3_Watch_Probe :: struct {
 	yields:      int,
 	ended:       bool,
 	error:       Error,
+	kept:        bool,
+	cleared:     bool,
 	done:        sync.Sema,
 }
 
 // The listener's watched socket closed under it: the wait fails, and the
-// listener closes instead of yielding in a loop.
+// listener closes instead of yielding in a loop. It stays a listener until
+// h3_listener_destroy, which clears h3_listener_error with the rest.
 @(test)
 h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -268,6 +271,9 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 			case .Done:
 				p.ended = true
 				p.error = h3_listener_error(&p.l)
+				p.kept = p.l._self == &p.l
+				h3_listener_destroy(&p.l)
+				p.cleared = h3_listener_error(&p.l).kind == .None && p.l._self == nil
 			case .Waiting:
 			}
 			return result
@@ -289,6 +295,8 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.expectf(t, p.ended, "the listener ended (%d resumes, %d yields)", p.resumes, p.yields)
 	testing.expectf(t, p.yields <= 4, "yielded %d times", p.yields)
 	testing.expectf(t, p.error.kind != .None, "h3_listener_error says why: %v", p.error)
+	testing.expect(t, p.kept, "the failed listener stays until h3_listener_destroy")
+	testing.expect(t, p.cleared, "h3_listener_destroy clears it, its error included")
 	testing.expect(t, wait_idle(&p.r).kind == .None)
 	shutdown(&p.r)
 	testing.expect(t, join(&p.r).kind == .None)

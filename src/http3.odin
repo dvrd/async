@@ -373,15 +373,17 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 		return .Yield
 	}
 	// The socket cannot be waited on any more: the listener closes, as
-	// h3_listener_cancel does, and h3_listener_error says why.
-	h3_listener_destroy(l)
+	// h3_listener_cancel does, and h3_listener_error says why until
+	// h3_listener_destroy.
 	l._error = error
+	h3_listener_stop(l)
 
 	return .Done
 }
 
 // Why the listener closed itself: a wait on its socket failed. Zero while it
-// runs, and after h3_listener_destroy or a shutdown.
+// runs and after a shutdown; kept after the failure until h3_listener_destroy,
+// which clears it with the rest.
 h3_listener_error :: proc(l: ^H3_Listener) -> Error {
 	if l == nil {
 		return {}
