@@ -2488,10 +2488,15 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 	copy(headers[count:], options.headers)
 	tunnel: H2_Tunnel
 	opened := h2_tunnel_open(c, x, options.authority, options.path, "websocket", headers[:count + len(options.headers)], &tunnel)
+	if opened.kind == .Pending {
+		// Before the server's SETTINGS nothing else may make the client yield:
+		// ask it to, as h2_request_begin does, so the caller retries once they
+		// arrived. TODO: h2_tunnel_open should do this itself.
+		c._open_blocked = true
+		return opened
+	}
 	if opened.kind != .None {
-		if opened.kind != .Pending {
-			ws_session_destroy(s)
-		}
+		ws_session_destroy(s)
 		return opened
 	}
 	if error := ws_session_bind(s, tunnel); error.kind != .None {
