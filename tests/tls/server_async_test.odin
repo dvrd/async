@@ -544,10 +544,13 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 		tcp_test_run(&stream)
 		testing.expect_value(t, r.calls, 1)
 		if mode < 2 {
+			// Terminal for the write direction only: the transport stays
+			// open for reads and later writes fail at once.
 			testing.expect(t, r.error != nil)
 			testing.expect_value(t, r.count, 0)
-			testing.expect(t, stream.closed)
-			tcp_test_clean(t, &s, &a)
+			testing.expect(t, !stream.closed)
+			testing.expect_value(t, net.async_write(server_async_connection(&s), &op, []u8{4}), r.error)
+			testing.expect_value(t, engine_server_async_failure(&s).kind, Server_Async_Failure_Kind.Transport)
 		} else {
 			testing.expect_value(t, r.error, nil)
 			testing.expect_value(t, r.count, 3)
@@ -556,6 +559,55 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 		stream.max_write = 0
 		tcp_test_close(t, &s, &stream, &a)
 	}
+}
+
+// The response stalls in a held record and is cancelled partway; the client's
+// next request and its close_notify still reach the reader, and close sends
+// nothing more.
+@(test)
+server_async_torn_write_keeps_reading :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	api := server_async_connection(&s)
+	stream.hold_write = true
+
+	written, read: TCP_Test_Result
+	wop, rop := tcp_test_op(&written), tcp_test_op(&read)
+	buffer: [16]u8
+	testing.expect_value(t, net.async_write(api, &wop, []u8{1, 2, 3}), nil)
+	testing.expect_value(t, net.async_read(api, &rop, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, net.async_cancel(api, &wop), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, written.calls, 1)
+	testing.expect_value(t, written.error, net.Network_Error(net.Connection_Error.Cancelled))
+	testing.expect_value(t, read.calls, 0)
+	sent := len(stream.output)
+
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{7, 8, 9})
+	tcp_test_record(&stream, &peer, .Alert, []u8{1, 0})
+	tcp_test_run(&stream)
+	testing.expect_value(t, read.calls, 1)
+	testing.expect_value(t, read.error, nil)
+	testing.expect_value(t, string(buffer[:read.count]), "\x07\x08\x09")
+	testing.expect_value(t, net.async_read(api, &rop, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, read.calls, 2)
+	testing.expect_value(t, read.error, net.Network_Error(net.Connection_Error.Peer_Closed))
+
+	testing.expect_value(t, net.async_write(api, &wop, []u8{4}), net.Connection_Error.Cancelled)
+	testing.expect_value(t, engine_server_async_key_update(&s), net.Connection_Error.Cancelled)
+	stream.hold_write = false
+	stream.write_error, stream.max_write = {}, 0
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect_value(t, len(stream.output), sent)
 }
 
 @(test)

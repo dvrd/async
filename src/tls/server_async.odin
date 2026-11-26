@@ -103,7 +103,10 @@ Server_Async_Conn :: struct {
 	_phase:                                                             Server_Async_Phase,
 	_engine:                                                            Server_Handshake,
 	_stats:                                                             Server_Async_Stats,
-	_failure, _close_error:                                             net.Network_Error,
+	// _failure ends both directions. _write_failure ends only the send
+	// direction: an application record failed or was torn after the handshake,
+	// and reads go on (see server_async_write_fail). _detail is the first.
+	_failure, _close_error, _write_failure:                             net.Network_Error,
 	_detail:                                                            Server_Async_Failure,
 	_queued, _closing, _transport_closing, _transport_closed, _cleaned: bool,
 	// Set by abandon: nothing is scheduled, submitted or called back any more.
@@ -333,6 +336,9 @@ engine_server_async_key_update :: proc(s: ^Server_Async_Conn, request_peer := fa
 	if s._failure != nil {
 		return s._failure
 	}
+	if s._write_failure != nil {
+		return s._write_failure
+	}
 	if s._key_update_pending || s._tx_kind == .Key_Update {
 		return net.Connection_Error.Operation_Pending
 	}
@@ -423,8 +429,13 @@ server_async_queue :: proc(s: ^Server_Async_Conn) {
 @(private)
 server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Server_Async_Failure) {
 	if s._failure == nil {
-		s._failure, s._detail = e, detail
-		if e == net.Connection_Error.Protocol_Failed &&
+		s._failure = e
+		if s._write_failure == nil {
+			s._detail = detail
+		}
+		// No alert follows a torn record: the send direction is corrupt.
+		if s._write_failure == nil &&
+		   e == net.Connection_Error.Protocol_Failed &&
 		   detail.kind != .Transport &&
 		   detail.kind != .Unexpected_EOF &&
 		   detail.kind != .Peer_Alert &&
@@ -435,6 +446,20 @@ server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: S
 			s._close_deadline = time.time_add(time.now(), s._config.close_timeout)
 		}
 	}
+	server_async_queue(s)
+}
+
+// An outgoing application record failed after the handshake, possibly with
+// part of it on the wire. Nothing is sent again, not close_notify, not an
+// alert, not a KeyUpdate; the read direction has its own key and sequence
+// number and keeps delivering plaintext until the peer closes, a read fails or
+// the caller closes. The application drive completes the pending write.
+@(private)
+server_async_write_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Server_Async_Failure) {
+	if s._failure == nil && s._write_failure == nil {
+		s._write_failure, s._detail = e, detail
+	}
+	s._notify_allowed = false
 	server_async_queue(s)
 }
 
@@ -484,11 +509,21 @@ server_async_submit :: proc(
 		return net.Connection_Error.Closed
 	}
 	if kind != .Close {
+		// A failure is reported to later reads and writes even once the
+		// transport has closed: a read that took the last buffered plaintext
+		// learns why here.
+		if !s._closing && s._failure != nil {
+			return s._failure
+		}
 		if s._closing || s._transport_closed {
 			return net.Connection_Error.Closed
 		}
 		if s._failure != nil {
 			return s._failure
+		}
+		// Reads go on after a write failure; writes never do.
+		if kind == .Write && s._write_failure != nil {
+			return s._write_failure
 		}
 		if s._phase != .Established {
 			return net.Connection_Error.Invalid_Connection
@@ -511,7 +546,8 @@ server_async_submit :: proc(
 		}
 		s._close_op, s._closing = op, true
 		s._close_deadline = time.time_add(time.now(), s._config.close_timeout)
-		s._notify_allowed = s._phase == .Established && s._failure == nil && !s._tx.pending && !s._tx_done
+		s._notify_allowed =
+			s._phase == .Established && s._failure == nil && s._write_failure == nil && !s._tx.pending && !s._tx_done
 	}
 	op.kind, op.pending, op.result, op._owner = kind, true, {}, s
 	server_async_queue(s)
@@ -647,6 +683,14 @@ engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
 
 @(private)
 server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
+	// Plaintext opened before the failure goes to the reader first; the next
+	// read gets the failure from server_async_submit.
+	if !s._closing && s._read_op != nil && len(s._read_buffer) > 0 && s._plain_at < s._plain_size {
+		n := copy(s._read_buffer, s._rx_plain[s._plain_at:s._plain_size])
+		s._plain_at += n
+		s._read_op.result.count = n
+		server_async_emit(s, .Read, {})
+	}
 	if s._rx.pending {
 		_ = net.async_cancel(s._transport, &s._rx)
 	}
@@ -668,6 +712,7 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 	if s._notify_allowed &&
 	   !s._notify_sent &&
 	   s._failure == nil &&
+	   s._write_failure == nil &&
 	   time.diff(time.now(), s._close_deadline) > 0 {
 		s._notify_allowed = false
 		if server_async_send_record(s, .Alert, []u8{1, 0}, .Notify, s._close_deadline) {
@@ -1140,7 +1185,13 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		if kind == .Notify {
 			s._close_error = e
 		}
-		server_async_fail(s, e, {kind = .Transport, transport = e, wire_transferred = n})
+		// A torn application record corrupts only the send direction. Every
+		// other record (handshake, KeyUpdate, alert, close_notify) ends both.
+		if kind == .Data && s._phase == .Established {
+			server_async_write_fail(s, e, {kind = .Transport, transport = e, wire_transferred = n})
+		} else {
+			server_async_fail(s, e, {kind = .Transport, transport = e, wire_transferred = n})
+		}
 		return
 	}
 	if s._stats.written_records < max(int) {
@@ -1350,6 +1401,13 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		}
 	}
 	if s._closing || s._failure != nil || s._tx.pending || s._tx_done {
+		return
+	}
+	if s._write_failure != nil {
+		// Nothing is sent after a torn record. A KeyUpdate the peer requested
+		// needs no answer: the write key never protects another record.
+		s._key_update_pending, s._key_update_request = false, false
+		server_async_emit(s, .Write, s._write_failure)
 		return
 	}
 	keys := server_async_keys(s)
