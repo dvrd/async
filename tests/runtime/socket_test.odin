@@ -618,3 +618,114 @@ adopt_and_listen_refuse_a_missing_runtime_and_an_unusable_backlog :: proc(t: ^te
 		testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
 	}
 }
+
+Datagram_Wait_Node :: struct {
+	task:                Task,
+	runtime:             ^Runtime,
+	socket:              Datagram_Socket,
+	stream:              Socket,
+	sender:              net.UDP_Socket,
+	phase:               int,
+	pendings, timeouts:  int,
+	got:                 [4]u8,
+	received:            int,
+	invalid, wrong_kind: Error_Kind,
+	stream_wrong_kind:   Error_Kind,
+	writable:            Error_Kind,
+	completed:           sync.Sema,
+}
+
+datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Datagram_Wait_Node)data
+
+	for {
+		switch n.phase {
+		case 0:
+			// No datagram yet: a short read wait parks, and its expiry is
+			// reported once by the next wait.
+			error := wait_datagram(n.socket, true, false, deadline_after(n.runtime, 20 * time.Millisecond))
+			if error.kind == .Pending {
+				n.pendings += 1
+				return .Waiting
+			}
+			if error.kind == .Timeout {
+				n.timeouts += 1
+				n.phase = 1
+				continue
+			}
+			assert(error.kind == .None)
+			return .Yield
+		case 1:
+			n.invalid = wait_datagram(n.socket, false, false).kind
+			n.wrong_kind = wait_datagram({_socket = n.stream}, true, false).kind
+			n.stream_wrong_kind = wait_stream(n.socket._socket, true, false).kind
+			n.writable = wait_datagram(n.socket, false, true).kind
+			endpoint, error := udp_bound_endpoint(n.socket)
+			assert(error.kind == .None)
+			payload := [4]u8{1, 2, 3, 4}
+			sent, cause := net.send_udp(n.sender, payload[:], endpoint)
+			assert(cause == nil && sent == 4)
+			n.phase = 2
+		case 2:
+			fd, error := operation_socket(n.socket._socket, {}, .Datagram, .Read)
+			assert(error.kind == .None)
+			count, _, cause := net.recv_udp(net.UDP_Socket(fd), n.got[:])
+			if cause == nil {
+				n.received = count
+				return .Done
+			}
+			assert(cause == .Would_Block)
+			// Read and write together, as a capsule holding a pending datagram does.
+			wait := wait_datagram(n.socket, true, true, deadline_after(n.runtime, time.Second))
+			if wait.kind == .Pending {
+				return .Waiting
+			}
+			assert(wait.kind == .None)
+		}
+	}
+}
+
+@(test)
+wait_datagram_arms_both_directions_on_an_owned_datagram_socket :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}).kind == .None)
+	n := Datagram_Wait_Node {
+		runtime = &r,
+	}
+	n.task = {
+		resume = datagram_wait_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Datagram_Wait_Node)data).completed)
+		},
+		data = &n,
+	}
+	assert(register(&r, &n.task).kind == .None)
+	socket, error := bind_udp(&r, &n.task, {net.IP4_Loopback, 0})
+	assert(error.kind == .None)
+	n.socket = socket
+	client, peer := probe_pair()
+	defer net.close(client)
+	n.stream, error = adopt(&r, &n.task, peer)
+	assert(error.kind == .None)
+	sender, cause := net.make_unbound_udp_socket(.IP4)
+	assert(cause == nil)
+	defer net.close(sender)
+	n.sender = sender
+
+	// Outside its task the socket refuses the wait.
+	testing.expect_value(t, wait_datagram(socket, true, false).kind, Error_Kind.Wrong_Task)
+	assert(wake(&r, &n.task) && start(&r).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 5 * time.Second), "datagram wait timed out")
+	assert(wait_idle(&r).kind == .None)
+	testing.expect(t, n.pendings >= 1)
+	testing.expect_value(t, n.timeouts, 1)
+	testing.expect_value(t, n.invalid, Error_Kind.Invalid_Config)
+	testing.expect_value(t, n.wrong_kind, Error_Kind.Invalid_Socket)
+	testing.expect_value(t, n.stream_wrong_kind, Error_Kind.Invalid_Socket)
+	testing.expect(t, n.writable == .None || n.writable == .Pending)
+	testing.expect_value(t, n.received, 4)
+	testing.expect_value(t, n.got, [4]u8{1, 2, 3, 4})
+	assert(destroy(&r).kind == .None)
+	testing.expect_value(t, wait_datagram(socket, true, false).kind, Error_Kind.Closed)
+}

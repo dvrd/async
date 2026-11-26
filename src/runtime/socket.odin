@@ -944,6 +944,20 @@ udp_fragmentation_policy_locked :: proc(
 // Use one earliest wake budget, then recheck each operation's own deadline.
 // Existing read/write calls retain their single-direction suspension contract.
 wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) -> Error {
+	return wait_directions(socket, .Stream, read, write, deadline)
+}
+
+// wait_stream for a datagram socket the current task owns: arms read and/or
+// write interest with one earliest deadline. None is a readiness hint, so
+// retry the I/O; Pending means the task returns Waiting. A caller that keeps a
+// datagram pending after Would_Block waits for both directions at once.
+wait_datagram :: proc(socket: Datagram_Socket, read, write: bool, deadline: Deadline = {}) -> Error {
+	return wait_directions(socket._socket, .Datagram, read, write, deadline)
+}
+
+// The body of wait_stream and wait_datagram, for a slot of kind.
+@(private)
+wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, deadline: Deadline) -> Error {
 	if !read && !write {
 		return {kind = .Invalid_Config}
 	}
@@ -955,7 +969,7 @@ wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) 
 		return {kind = .Invalid_Config}
 	}
 	sync.lock(&r.reactor.mu)
-	slot, error := owned_socket_locked(socket, .Stream)
+	slot, error := owned_socket_locked(socket, kind)
 
 	if error.kind == .None {
 		directions: Directions

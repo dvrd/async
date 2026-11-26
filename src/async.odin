@@ -185,6 +185,7 @@ udp_disable_fragmentation :: rt.udp_disable_fragmentation
 udp_fragmentation_policy :: rt.udp_fragmentation_policy
 udp_fragmentation_policy_locked :: rt.udp_fragmentation_policy_locked
 wait_stream :: rt.wait_stream
+wait_datagram :: rt.wait_datagram
 stream_wait_locked :: rt.stream_wait_locked
 check_stream_owner :: rt.check_stream_owner
 Stream_Probe :: rt.Stream_Probe

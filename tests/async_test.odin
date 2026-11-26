@@ -56,6 +56,7 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	testing.expect(t, close(datagram).kind == .Closed)
 	_ = rt.read == read
 	_ = rt.write == write
+	_ = rt.wait_datagram == wait_datagram
 }
 
 // The transport facade's TLS names alias the capsules' declarations.
