@@ -207,20 +207,20 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 	for run.round < 2 && !run.closing {
 		if !run.active {
 			run.request = {method = .GET, url = "http://127.0.0.1/"}
-			assert(client_request_begin(c, &run.x, &run.request).kind == .None)
+			assert(client_exchange_begin(c, &run.x, &run.request).kind == .None)
 			run.active = true
 		}
-		if error := client_request_finish(&run.x); error.kind == .Pending {
+		if error := client_exchange_finish(&run.x); error.kind == .Pending {
 			break
 		}
-		head, error := client_response_head(&run.x)
+		head, error := client_exchange_head(&run.x)
 		if error.kind == .Pending {
 			break
 		}
 		buffer: [8]u8
-		n, read := client_response_read(&run.x, buffer[:])
+		n, read := client_exchange_read(&run.x, buffer[:])
 		for read.kind == .None {
-			n, read = client_response_read(&run.x, buffer[:])
+			n, read = client_exchange_read(&run.x, buffer[:])
 		}
 		if read.kind == .Pending {
 			break
@@ -235,7 +235,7 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 	if run.round == 2 && !run.closing {
 		run.closing = true
-		_ = client_close(c, {})
+		_ = client_shutdown(c, {})
 	}
 
 	return client_resume(c)

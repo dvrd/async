@@ -155,7 +155,7 @@ uc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if all && !run.closing {
 		run.closing = true
 		for i in 0 ..< len(run.configs) {
-			_ = async.client_close(&run.clients[i], async.deadline_after(run.r, 2 * time.Second))
+			_ = async.client_shutdown(&run.clients[i], async.deadline_after(run.r, 2 * time.Second))
 		}
 	}
 	result := async.Resume_Result.Waiting
@@ -187,7 +187,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
-		if error := async.client_request_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, timeout)); error.kind != .None {
+		if error := async.client_exchange_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, timeout)); error.kind != .None {
 			j.error = error
 			j.done = true
 			return
@@ -196,7 +196,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		j.began = time.tick_now()
 	}
 	for j.sent < len(j.body) {
-		n, error := async.client_request_write(&j.x, j.body[j.sent:])
+		n, error := async.client_exchange_write(&j.x, j.body[j.sent:])
 		if error.kind == .Pending {
 			return
 		}
@@ -207,7 +207,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		j.sent += n
 	}
 	if !j.finished {
-		error := async.client_request_finish(&j.x)
+		error := async.client_exchange_finish(&j.x)
 		if error.kind == .Pending {
 			return
 		}
@@ -218,7 +218,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		j.finished = true
 	}
 	if !j.head {
-		head, error := async.client_response_head(&j.x)
+		head, error := async.client_exchange_head(&j.x)
 		if error.kind == .Pending {
 			return
 		}
@@ -231,7 +231,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 	}
 	buffer: [4096]u8
 	for {
-		n, error := async.client_response_read(&j.x, buffer[:])
+		n, error := async.client_exchange_read(&j.x, buffer[:])
 		#partial switch error.kind {
 		case .None:
 			append(&j.received, ..buffer[:n])
@@ -546,7 +546,7 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 				url    = fmt.bprintf(run.urls[i][:], "https://synthetic.invalid:%d%s", run.port, run.path),
 			}
 			deadline := async.deadline_after(run.r, 15 * time.Second)
-			if error := async.client_request_begin(&run.clients[i], &run.xs[i], &run.requests[i], -1, deadline); error.kind != .None {
+			if error := async.client_exchange_begin(&run.clients[i], &run.xs[i], &run.requests[i], -1, deadline); error.kind != .None {
 				run.begin_error = error
 				return .Done
 			}
@@ -563,11 +563,11 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 				all = false
 				continue
 			}
-			if async.client_request_finish(x).kind == .Pending {
+			if async.client_exchange_finish(x).kind == .Pending {
 				all = false
 				continue
 			}
-			head, error := async.client_response_head(x)
+			head, error := async.client_exchange_head(x)
 			if run.cancel {
 				if error.kind == .Pending {
 					run.waiting[i] = true
@@ -584,9 +584,9 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if run.cancel && run.waiting[i] {
 			async.client_exchange_cancel(x)
 			buffer: [16]u8
-			_, head := async.client_response_head(x)
-			_, read := async.client_response_read(x, buffer[:])
-			_, write := async.client_request_write(x, buffer[:])
+			_, head := async.client_exchange_head(x)
+			_, read := async.client_exchange_read(x, buffer[:])
+			_, write := async.client_exchange_write(x, buffer[:])
 			run.cancelled[i] = {head.kind, read.kind, write.kind}
 			async.client_exchange_destroy(x)
 			run.ended[i] = true
@@ -608,7 +608,7 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if run.cancel && all && !run.closing {
 		run.closing = true
 		for i in 0 ..< len(run.configs) {
-			_ = async.client_close(&run.clients[i], async.deadline_after(run.r, 2 * time.Second))
+			_ = async.client_shutdown(&run.clients[i], async.deadline_after(run.r, 2 * time.Second))
 		}
 	}
 	result := async.Resume_Result.Waiting

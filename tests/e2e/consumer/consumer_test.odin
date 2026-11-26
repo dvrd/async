@@ -206,7 +206,7 @@ runner_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if all && !run.closing {
 		run.closing = true
 		for i in 0 ..< len(run.configs) {
-			_ = async.client_close(&run.clients[i], async.deadline_after(run.r, 2 * time.Second))
+			_ = async.client_shutdown(&run.clients[i], async.deadline_after(run.r, 2 * time.Second))
 		}
 	}
 	result := async.Resume_Result.Waiting
@@ -230,7 +230,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 			url    = fmt.bprintf(j.url[:], "https://%s:%d%s", SERVER_NAME, run.port, j.path),
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
-		error := async.client_request_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, 15 * time.Second))
+		error := async.client_exchange_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, 15 * time.Second))
 		if error.kind != .None {
 			j.error, j.done = error, true
 			return
@@ -238,7 +238,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 		j.begun = true
 	}
 	for j.sent < len(j.body) {
-		n, error := async.client_request_write(&j.x, j.body[j.sent:])
+		n, error := async.client_exchange_write(&j.x, j.body[j.sent:])
 		if error.kind == .Pending {
 			return
 		}
@@ -249,7 +249,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 		j.sent += n
 	}
 	if !j.finished {
-		error := async.client_request_finish(&j.x)
+		error := async.client_exchange_finish(&j.x)
 		if error.kind == .Pending {
 			return
 		}
@@ -260,7 +260,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 		j.finished = true
 	}
 	if !j.head {
-		head, error := async.client_response_head(&j.x)
+		head, error := async.client_exchange_head(&j.x)
 		if error.kind == .Pending {
 			return
 		}
@@ -272,7 +272,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 	}
 	buffer: [4096]u8
 	for {
-		n, error := async.client_response_read(&j.x, buffer[:])
+		n, error := async.client_exchange_read(&j.x, buffer[:])
 		#partial switch error.kind {
 		case .None:
 			append(&j.received, ..buffer[:n])

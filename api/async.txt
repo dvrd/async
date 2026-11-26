@@ -244,20 +244,20 @@ capacity	alias	rt.capacity
 check_stream_owner	alias	rt.check_stream_owner
 client_begin	proc	proc(c: ^Client, task: ^Task, config: Client_Config) -> Error
 client_cancel	proc	proc(c: ^Client) -> Resume_Result
-client_close	proc	proc(c: ^Client, deadline: Deadline) -> Error
 client_destroy	proc	proc(c: ^Client)
+client_exchange_begin	proc	proc(
 client_exchange_cancel	proc	proc(x: ^Client_Exchange)
 client_exchange_destroy	proc	proc(x: ^Client_Exchange)
 client_exchange_failure	proc	proc(x: ^Client_Exchange) -> Client_Failure
+client_exchange_finish	proc	proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error
+client_exchange_head	proc	proc(x: ^Client_Exchange) -> (Client_Response, Error)
 client_exchange_protocol	proc	proc(x: ^Client_Exchange) -> (Protocol, bool)
+client_exchange_read	proc	proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error)
 client_exchange_sent	proc	proc(x: ^Client_Exchange) -> (on_wire: bool, response_started: bool)
-client_request_begin	proc	proc(
-client_request_finish	proc	proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error
-client_request_write	proc	proc(x: ^Client_Exchange, data: []u8) -> (int, Error)
-client_response_head	proc	proc(x: ^Client_Exchange) -> (Client_Response, Error)
-client_response_read	proc	proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error)
-client_response_trailers	proc	proc(x: ^Client_Exchange) -> []Http_Header
+client_exchange_trailers	proc	proc(x: ^Client_Exchange) -> []Http_Header
+client_exchange_write	proc	proc(x: ^Client_Exchange, data: []u8) -> (int, Error)
 client_resume	proc	proc(c: ^Client) -> Resume_Result
+client_shutdown	proc	proc(c: ^Client, deadline: Deadline) -> Error
 close	alias	rt.close
 close_connect	alias	rt.close_connect
 close_dns	alias	rt.close_dns

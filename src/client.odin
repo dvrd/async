@@ -105,7 +105,7 @@ Client_Response :: struct {
 	headers:        []Http_Header,
 	// The body's length: -1 when unknown (or when it is decoded), 0 for none.
 	content_length: i64,
-	// The coding client_response_read decodes, .Identity when none.
+	// The coding client_exchange_read decodes, .Identity when none.
 	coding:         Coding,
 }
 
@@ -126,7 +126,7 @@ Client_Failure :: struct {
 }
 
 // One request and its response on a Client. Zero it before
-// client_request_begin and never move it until client_exchange_destroy.
+// client_exchange_begin and never move it until client_exchange_destroy.
 Client_Exchange :: struct {
 	_self:           ^Client_Exchange,
 	_client:         ^Client,
@@ -232,7 +232,7 @@ client_begin :: proc(c: ^Client, task: ^Task, config: Client_Config) -> Error {
 // the waiting requests and the HTTP/2 connection, closes what is done, and
 // arms every wait: the Streams', the lanes' sockets and the deadlines. Return
 // its result. .Yield when something the caller has not seen changed. .Done
-// only after client_close, once every exchange was destroyed and every
+// only after client_shutdown, once every exchange was destroyed and every
 // connection closed.
 client_resume :: proc(c: ^Client) -> Resume_Result {
 	if !client_valid(c) {
@@ -380,12 +380,12 @@ client_cancel :: proc(c: ^Client) -> Resume_Result {
 	return .Waiting if armed else .Yield
 }
 
-// Closes the client gracefully: no new request (client_request_begin is
+// Shuts the client down gracefully: no new request (client_exchange_begin is
 // .Closed), idle connections close, the HTTP/2 connection sends GOAWAY, and
 // what is still open at deadline (zero: none) is cancelled. client_resume
 // returns .Done once every exchange was destroyed and every connection
 // closed.
-client_close :: proc(c: ^Client, deadline: Deadline) -> Error {
+client_shutdown :: proc(c: ^Client, deadline: Deadline) -> Error {
 	if !client_valid(c) {
 		return {kind = .Invalid_Config}
 	}
@@ -456,17 +456,17 @@ client_destroy :: proc(c: ^Client) {
 // Begins request on c. x is the caller's zeroed exchange. content_length is
 // the body's length, -1 when unknown (HTTP/1.1 then takes no body: a GET or
 // HEAD sends none, any other method is .Unsupported there); the body is
-// pushed with client_request_write and ended with client_request_finish
+// pushed with client_exchange_write and ended with client_exchange_finish
 // (also for a request without one). request.body and request.trailers must be
 // empty; request is borrowed until client_exchange_destroy. A nonzero
 // deadline bounds the whole exchange.
 //
 // The request then runs on HTTP/3 (see the file comment), on an HTTP/2
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
-// then every call on x is .Pending. .Closed after client_close;
+// then every call on x is .Pending. .Closed after client_shutdown;
 // .Invalid_Config for a request no protocol can send; .Unsupported for an
 // http URL on an HTTP/3-only client.
-client_request_begin :: proc(
+client_exchange_begin :: proc(
 	c: ^Client,
 	x: ^Client_Exchange,
 	request: ^Http_Request,
@@ -542,7 +542,7 @@ client_request_begin :: proc(
 // Pushes a prefix of data as request body and returns its length.
 // .Pending: the exchange takes nothing now (it waits for a connection, or the
 // connection's buffer is full); the client yields when that changes.
-client_request_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
+client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 	if error := client_exchange_check(x); error.kind != .None {
 		return 0, error
 	}
@@ -569,8 +569,9 @@ client_request_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 }
 
 // Ends the request body, with trailers (HTTP/2 and HTTP/3 only; HTTP/1.1
-// returns .Unsupported for them). .Pending: retry on a later resume.
-client_request_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error {
+// returns .Unsupported for them). .Pending: client_resume moves the body on;
+// retry on a later resume.
+client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error {
 	if error := client_exchange_check(x); error.kind != .None {
 		return error
 	}
@@ -600,7 +601,7 @@ client_request_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil
 
 // The final response head. .Pending before it arrived (the client yields when
 // it does); the exchange's error once it failed.
-client_response_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
+client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 	if error := client_exchange_check(x); error.kind != .None {
 		return {}, error
 	}
@@ -638,7 +639,7 @@ client_response_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 // Reads response body bytes, decoded when the response's coding is one the
 // protocol's settings decode. .Pending: nothing yet; .Peer_Closed: the body
 // ended; the exchange's error once it failed.
-client_response_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) {
+client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) {
 	if error := client_exchange_check(x); error.kind != .None {
 		return 0, error
 	}
@@ -663,7 +664,7 @@ client_response_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 
 // The response trailers once they arrived; nil before, without any, and on
 // HTTP/1.1. They live until client_exchange_destroy.
-client_response_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
+client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 	if client_exchange_check(x).kind != .None {
 		return nil
 	}
