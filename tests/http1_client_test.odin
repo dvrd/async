@@ -1,0 +1,456 @@
+package async
+
+import "base:runtime"
+import "core:net"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:time"
+import "http"
+import v1 "http/v1"
+
+// One exchange on a task over a loopback pair; the test thread is the server
+// and speaks raw bytes.
+@(private = "file")
+Client :: struct {
+	task:           Task,
+	r:              ^Runtime,
+	socket:         Socket,
+	stream:         Stream,
+	x:              H1_Exchange,
+	step:           enum {
+		Begin,
+		Write,
+		Finish,
+		Head,
+		Body,
+		Done,
+	},
+	request:        http.Request,
+	content_length: i64,
+	body:           []u8,
+	body_sent:      int,
+	config:         H1_Client_Config,
+	// Results.
+	error:          Error,
+	early:          bool,
+	status:         int,
+	length:         i64,
+	coding:         http.Content_Coding,
+	received:       [8192]u8,
+	received_n:     int,
+	reusable:       bool,
+	failure:        http.Error,
+	request_bytes:  u64,
+	started:        bool,
+	prefetched:     [64]u8,
+	prefetched_n:   int,
+	finished:       sync.Sema,
+}
+
+@(private = "file")
+client_record :: proc(c: ^Client, error: Error) {
+	if c.error.kind == .None {
+		c.error = error
+	}
+	c.step = .Done
+}
+
+@(private = "file")
+client_resume :: proc(data: rawptr) -> Resume_Result {
+	c := cast(^Client)data
+	if c.step != .Begin {
+		if error := stream_drive(&c.stream); error.kind != .None {
+			client_record(c, error)
+		}
+	}
+
+	for {
+		error: Error
+		switch c.step {
+		case .Begin:
+			if error = accept_tcp(&c.stream, &c.task, c.socket, {}); error.kind == .None {
+				error = h1_exchange_begin(&c.x, &c.task, &c.stream, &c.request, c.content_length, c.config)
+			}
+			if error.kind != .None {
+				c.failure, _ = h1_exchange_failure(&c.x)
+				client_record(c, error)
+				continue
+			}
+			c.step = .Write
+		case .Write:
+			if c.body_sent == len(c.body) {
+				c.step = .Finish
+				continue
+			}
+			n: int
+			n, error = h1_request_write(&c.x, c.body[c.body_sent:])
+			#partial switch error.kind {
+			case .None:
+				c.body_sent += n
+				continue
+			case .Pending:
+			case .Closed:
+				c.early = true
+				c.step = .Head
+				continue
+			case:
+				client_record(c, error)
+				continue
+			}
+		case .Finish:
+			error = h1_request_finish(&c.x)
+			if error.kind == .Closed {
+				c.early = true
+				error = {}
+			}
+			if error.kind == .None {
+				c.step = .Head
+				continue
+			}
+			if error.kind != .Pending {
+				client_record(c, error)
+				continue
+			}
+		case .Head:
+			response: H1_Response
+			response, error = h1_response_head(&c.x)
+			if error.kind == .None {
+				c.status, c.length, c.coding = response.status, response.content_length, response.coding
+				c.step = .Body
+				continue
+			}
+			if error.kind != .Pending {
+				client_record(c, error)
+				continue
+			}
+		case .Body:
+			n: int
+			n, error = h1_response_read(&c.x, c.received[c.received_n:])
+			#partial switch error.kind {
+			case .None:
+				c.received_n += n
+				continue
+			case .Pending:
+			case .Peer_Closed:
+				c.step = .Done
+				continue
+			case:
+				client_record(c, error)
+				continue
+			}
+		case .Done:
+			c.reusable = h1_exchange_reusable(&c.x)
+			c.failure, _ = h1_exchange_failure(&c.x)
+			c.request_bytes, c.started = h1_exchange_sent(&c.x)
+			up := h1_exchange_detach(&c.x)
+			c.prefetched_n = copy(c.prefetched[:], up.prefetched)
+			_ = stream_close(&c.stream, {})
+			stream_destroy(&c.stream)
+			h1_exchange_destroy(&c.x)
+			return .Done
+		}
+
+		wait := h1_exchange_wait(&c.x)
+		#partial switch wait.kind {
+		case .Pending:
+			return .Waiting
+		case .None:
+			return .Yield
+		}
+		client_record(c, wait)
+	}
+}
+
+@(private = "file")
+Server_Script :: struct {
+	// The response, written once the request head (and request_body bytes of
+	// body) arrived. close: the server closes after it; otherwise it waits for
+	// the client to close first.
+	response:     string,
+	request_body: int,
+	close:        bool,
+	// What the server read.
+	request:      [512]u8,
+	request_n:    int,
+}
+
+// Runs c against a raw server on the test thread that follows script.
+@(private = "file")
+run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
+	r := new(Runtime, runtime.heap_allocator())
+	defer free(r, runtime.heap_allocator())
+	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}).kind == .None)
+	assert(start(r).kind == .None)
+
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(listen_error == nil)
+	endpoint, _ := net.bound_endpoint(listener)
+	client, dial_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, endpoint.port})
+	assert(dial_error == nil)
+	server, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	net.close(listener)
+	assert(net.set_option(server, .Receive_Timeout, 5 * time.Second) == .None)
+
+	c.r = r
+	c.task = {
+		data      = c,
+		resume    = client_resume,
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			c := cast(^Client)data
+			stream_abort(&c.stream)
+			stream_destroy(&c.stream)
+			h1_exchange_destroy(&c.x)
+			return .Done
+		},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^Client)data).finished)},
+	}
+	assert(register(r, &c.task).kind == .None)
+	adopted: Error
+	c.socket, adopted = adopt(r, &c.task, client)
+	assert(adopted.kind == .None)
+	assert(wake(r, &c.task))
+
+	// Read the head and the expected part of the body, then answer.
+	for {
+		n, error := net.recv_tcp(server, script.request[script.request_n:])
+		if error != nil || n <= 0 {
+			break
+		}
+		script.request_n += n
+		head := strings.index(string(script.request[:script.request_n]), "\r\n\r\n")
+		if head >= 0 && script.request_n >= head + 4 + script.request_body {
+			break
+		}
+	}
+	if script.response != "" {
+		_, _ = net.send_tcp(server, transmute([]u8)script.response)
+	}
+	if script.close {
+		net.close(server)
+	}
+	testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 10 * time.Second))
+	if !script.close {
+		net.close(server)
+	}
+	testing.expect_value(t, wait_idle(r).kind, Error_Kind.None)
+	shutdown(r)
+	testing.expect_value(t, join(r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(r).kind, Error_Kind.None)
+}
+
+@(test)
+h1_client_request_check :: proc(t: ^testing.T) {
+	ok := http.Request {
+		method  = .POST,
+		url     = "http://example.test/a",
+		headers = {{"X-A", "b"}},
+	}
+	testing.expect_value(t, h1_request_check(&ok, 10).kind, http.Error_Kind.None)
+	reserved := http.Request {
+		url     = "http://example.test/",
+		headers = {{"Connection", "close"}},
+	}
+	testing.expect_value(t, h1_request_check(&reserved, 0).kind, http.Error_Kind.Reserved_Header)
+	bad := http.Request {
+		url = "ftp://example.test/",
+	}
+	testing.expect_value(t, h1_request_check(&bad, 0).kind, http.Error_Kind.Invalid_URL)
+	upgrade := http.Request {
+		url     = "http://example.test/",
+		headers = {{"Upgrade", "websocket"}},
+	}
+	testing.expect_value(t, h1_request_check(&upgrade, 0).kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_request_profile(&upgrade, true), v1.Request_Profile.Upgrade)
+	testing.expect_value(t, h1_request_profile(&ok, true), v1.Request_Profile.Close)
+	testing.expect_value(t, h1_request_profile(&ok, false), v1.Request_Profile.Keep_Alive)
+	testing.expect_value(t, h1_request_check(nil, 0).kind, http.Error_Kind.Invalid_Config)
+}
+
+@(test)
+h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
+	resolved, valid := h1_client_config(nil, {decode = {.Identity, .Gzip}})
+	testing.expect(t, valid)
+	testing.expect_value(t, resolved.max_head_bytes, http.MAX_HEADER_SIZE)
+	testing.expect_value(t, resolved.max_body_bytes, u64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.max_decoded_bytes, u64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.max_informational, H1_DEFAULT_INFORMATIONAL)
+	testing.expect(t, resolved.decode == {.Gzip})
+	for config in ([]H1_Client_Config {
+			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
+			{max_head_bytes = -1},
+			{max_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_informational = -1},
+		}) {
+		_, ok := h1_client_config(nil, config)
+		testing.expectf(t, !ok, "%v accepted", config)
+	}
+}
+
+@(private = "file")
+Framing_Case :: struct {
+	name:      string,
+	method:    http.Method,
+	headers:   []http.Header,
+	response:  string,
+	close:     bool,
+	status:    int,
+	length:    i64,
+	body:      string,
+	reusable:  bool,
+	error:     Error_Kind,
+	failure:   http.Error_Kind,
+	prefetch:  string,
+}
+
+// The response framing decisions: length, chunked, close-delimited, HEAD, 204,
+// 304, 1xx, and the responses that end reuse or fail the exchange.
+@(test)
+h1_client_framing :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	cases := []Framing_Case {
+		{name = "length", response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", status = 200, length = 5, body = "hello", reusable = true},
+		{name = "chunked", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", status = 200, length = -1, body = "abcde", reusable = true},
+		{name = "close-delimited", response = "HTTP/1.1 200 OK\r\n\r\nuntil the end", close = true, status = 200, length = -1, body = "until the end"},
+		{name = "head", method = .HEAD, response = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", status = 200, length = 0, reusable = true},
+		{name = "204", response = "HTTP/1.1 204 No Content\r\n\r\n", status = 204, length = 0, reusable = true},
+		{name = "304", response = "HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n", status = 304, length = 0, reusable = true},
+		{name = "1xx skipped", response = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		{name = "close asked", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status = 200, length = 2, body = "ok"},
+		{name = "http/1.0", response = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok"},
+		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
+		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Network_Error, failure = .Too_Many_Informational},
+		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = .Network_Error, failure = .Conflicting_Framing},
+		{name = "bad status", response = "HTTP/1.1 2000 OK\r\n\r\n", error = .Network_Error, failure = .Invalid_Status},
+		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = .Network_Error, failure = .Invalid_Chunk},
+		{name = "truncated", response = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", close = true, status = 200, length = 9, body = "short", error = .Network_Error, failure = .Unexpected_EOF},
+		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = .Network_Error, failure = .Invalid_Status},
+		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", error = .Network_Error, failure = .Unsupported_Content_Encoding},
+		{name = "upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nframes", status = 101, length = 0, prefetch = "frames"},
+	}
+	for test in cases {
+		c := new(Client, runtime.heap_allocator())
+		defer free(c, runtime.heap_allocator())
+		c.request = {
+			method  = test.method,
+			url     = "http://example.test/path?q",
+			headers = test.headers,
+		}
+		script := Server_Script {
+			response = test.response,
+			close    = test.close,
+		}
+		run_client(t, c, &script)
+		testing.expectf(t, c.error.kind == test.error, "%s: error %v", test.name, c.error.kind)
+		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v", test.name, c.failure.kind)
+		if test.error == .None || test.status != 0 {
+			testing.expectf(t, c.status == test.status, "%s: status %d", test.name, c.status)
+			testing.expectf(t, c.length == test.length, "%s: length %d", test.name, c.length)
+			testing.expectf(t, string(c.received[:c.received_n]) == test.body, "%s: body %q", test.name, string(c.received[:c.received_n]))
+		}
+		testing.expectf(t, c.reusable == test.reusable, "%s: reusable %v", test.name, c.reusable)
+		testing.expectf(t, string(c.prefetched[:c.prefetched_n]) == test.prefetch, "%s: prefetched %q", test.name, string(c.prefetched[:c.prefetched_n]))
+		testing.expectf(t, c.started, "%s: response not started", test.name)
+	}
+}
+
+// The head goes out as encoded: keep-alive, identity, the target and Host.
+@(test)
+h1_client_writes_head_and_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {
+		method  = .PUT,
+		url     = "http://example.test:8080/up?x=1",
+		headers = {{"X-Test", "1"}},
+	}
+	c.body = transmute([]u8)string("payload")
+	c.content_length = 7
+	c.config = {decode = {.Gzip, .Brotli}}
+	script := Server_Script {
+		response     = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
+		request_body = 7,
+	}
+	run_client(t, c, &script)
+	head :=
+		"PUT /up?x=1 HTTP/1.1\r\nHost: example.test:8080\r\nConnection: keep-alive\r\n" +
+		"Accept-Encoding: gzip, br, identity\r\nContent-Length: 7\r\nX-Test: 1\r\n\r\npayload"
+	testing.expect_value(t, string(script.request[:script.request_n]), head)
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.status, 201)
+	testing.expect(t, c.reusable)
+	testing.expect_value(t, c.request_bytes, u64(len(head)))
+}
+
+// A final response that arrives while the upload is blocked stops it: the
+// write reports .Closed, the response is read, and the Stream is not reused.
+@(test)
+h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	allocator := runtime.heap_allocator()
+	c := new(Client, allocator)
+	defer free(c, allocator)
+	body := make([]u8, 32 * 1024 * 1024, allocator)
+	defer delete(body, allocator)
+	c.request = {
+		method = .POST,
+		url    = "http://example.test/big",
+	}
+	c.body = body
+	c.content_length = i64(len(body))
+	script := Server_Script {
+		response = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+	}
+	run_client(t, c, &script)
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect(t, c.early)
+	testing.expect(t, c.body_sent < len(body))
+	testing.expect_value(t, c.status, 413)
+	testing.expect_value(t, string(c.received[:c.received_n]), "nope")
+	testing.expect(t, !c.reusable)
+}
+
+// Requests the facade does not send: a chunked upload, a body in the request,
+// a field the encoder refuses, fewer body bytes than declared.
+@(test)
+h1_client_refuses_requests :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	cases := []struct {
+		name:           string,
+		request:        http.Request,
+		content_length: i64,
+		body:           string,
+		error:          Error_Kind,
+		failure:        http.Error_Kind,
+	} {
+		{"chunked upload", {method = .POST, url = "http://example.test/"}, -1, "", .Unsupported, .None},
+		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", .Invalid_Config, .None},
+		{"reserved field", {url = "http://example.test/", headers = {{"Connection", "x"}}}, 0, "", .Invalid_Config, .Reserved_Header},
+		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Invalid_Config, .None},
+	}
+	for test in cases {
+		c := new(Client, runtime.heap_allocator())
+		defer free(c, runtime.heap_allocator())
+		c.request = test.request
+		c.content_length = test.content_length
+		c.body = transmute([]u8)test.body
+		script: Server_Script
+		run_client(t, c, &script)
+		testing.expectf(t, c.error.kind == test.error, "%s: error %v", test.name, c.error.kind)
+		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v", test.name, c.failure.kind)
+		testing.expect(t, !c.reusable)
+	}
+
+	// Calls on an exchange that never began refuse.
+	x: H1_Exchange
+	_, error := h1_request_write(&x, {1})
+	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h1_request_finish(&x).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h1_request_finish(&x, {{"A", "b"}}).kind, Error_Kind.Invalid_Config)
+	testing.expect(t, !h1_exchange_reusable(&x))
+	detached := h1_exchange_detach(&x)
+	testing.expect(t, detached.stream == nil && detached.prefetched == nil)
+	h1_exchange_destroy(&x)
+}
