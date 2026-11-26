@@ -360,3 +360,28 @@ h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 	testing.expect_value(t, connection_send_headers(&c, stream, response[:], true).kind, Error_Kind.None)
 	assert(connection_destroy(&c).kind == .None)
 }
+
+// A zero-byte final DATA holds no queue entry: the stream's output is still
+// pending until a flush framed its END_STREAM and the frame was taken.
+@(test)
+send_empty_final_counts_as_pending_output :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	test_send_start(t, &c, .Client, []u8{0, 4, 0, 0, 0, 1})
+	fields := test_send_fields("CUSTOM", "0")
+	stream, error := connection_open(&c, fields[:], false)
+	assert(error.kind == .None)
+	tape: Test_Send_Tape
+	test_send_drain(t, &c, &tape)
+	pending, ok := connection_stream_output_pending(&c, stream)
+	testing.expect(t, ok && !pending, "nothing queued after the head left")
+	source, allocation := owned_send_fixture(0)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	pending, ok = connection_stream_output_pending(&c, stream)
+	testing.expect(t, ok && pending, "the END_STREAM marker is pending before a flush")
+	test_send_drain(t, &c, &tape)
+	pending, ok = connection_stream_output_pending(&c, stream)
+	testing.expect(t, ok && !pending, "nothing pending once the END_STREAM left")
+	assert(connection_destroy(&c).kind == .None)
+}
