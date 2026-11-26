@@ -138,6 +138,22 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.Network), Error{kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Connection})
 }
 
+// An exchange the server reset with H3_REQUEST_REJECTED fails .Peer_Reset, not
+// processed, and its failure carries the peer's code (docs/errors.md row 11);
+// a failure that is not a peer reset carries none.
+@(test)
+h3_exchange_rejected_keeps_the_peer_code :: proc(t: ^testing.T) {
+	x: H3_Exchange
+	h3_exchange_fail(&x, h3_client_error(.Request_Rejected), .Request_Rejected)
+	testing.expect_value(t, x._error.kind, Error_Kind.Peer_Reset)
+	testing.expect(t, x._failure.not_processed, "not processed")
+	testing.expect_value(t, x._failure.peer_code, u64(http3.Error_Code.H3_Request_Rejected))
+
+	y: H3_Exchange
+	h3_exchange_fail(&y, h3_client_error(.Deadline), .Deadline)
+	testing.expect_value(t, y._failure.peer_code, u64(0))
+}
+
 // A socket that cannot be duplicated reports the system's code, not a bare
 // .System_Error (docs/errors.md, row 20).
 @(test)

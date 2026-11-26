@@ -329,6 +329,51 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.resets, 1)
 }
 
+// The server resets a response stream mid-body (its exchange was cancelled):
+// the client's exchange fails .Peer_Reset, not as a malformed response, and
+// h3_exchange_failure carries the peer's code (docs/errors.md row 11). The
+// request was processed, and the lane serves the next exchange.
+@(test)
+h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
+
+	jobs := []H3C_Job {
+		{path = "/abort", method = .GET},
+		{path = "/hello", method = .GET},
+	}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	finished := sync.sema_wait_with_timeout(&client.done, 60 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if finished {
+		reset := &jobs[0]
+		testing.expectf(t, reset.error.kind == .Peer_Reset, "the exchange's Error: %v", reset.error)
+		testing.expectf(t, reset.failure.error.kind == .Peer_Reset, "h3_exchange_failure(...).error: %v", reset.failure)
+		testing.expect_value(t, reset.failure.peer_code, u64(http3.Error_Code.H3_Internal_Error))
+		testing.expect(t, !reset.failure.not_processed, "the server processed the request")
+		testing.expect(t, !reset.finished, "the body did not end cleanly")
+		hello := &jobs[1]
+		testing.expectf(t, hello.error.kind == .None && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
+		testing.expect_value(t, hello.failure.peer_code, u64(0))
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
 // Two tasks run exchanges on one pool at the same time: each holds its own
 // lane, and every body arrives intact.
 @(test)
@@ -675,7 +720,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 
 // The server resets a live tunnel's stream (after it read the client's first
 // bytes): the client's read says .Peer_Reset, not .Cancelled, and
-// h3_tunnel_failure keeps it (docs/errors.md row 11).
+// h3_tunnel_failure keeps it with the peer's code (docs/errors.md row 11).
 @(test)
 h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -697,6 +742,7 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 		testing.expect(t, c.wrote, "the client wrote hello")
 		testing.expectf(t, c.end.kind == .Peer_Reset, "the first end the client read: %v", c.end)
 		testing.expectf(t, c.failure.error.kind == .Peer_Reset, "h3_tunnel_failure(...).error: %v", c.failure)
+		testing.expect_value(t, c.failure.peer_code, u64(H3E_RESET_CODE))
 		testing.expectf(t, c.error.kind == .Peer_Reset, "the tunnel's Error: %v", c.error)
 	}
 

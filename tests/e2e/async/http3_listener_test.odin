@@ -43,9 +43,14 @@ H3E_Route :: enum {
 	Bulk,
 	// A tunnel that resets its stream with H3E_RESET_CODE after it read a byte.
 	Reset,
+	// A response that cancels its exchange after five of its hundred bytes:
+	// the listener resets the request's stream.
+	Abort,
 }
 
-H3E_RESET_CODE :: 0x10c
+// H3_REQUEST_INCOMPLETE: not the capsule's default H3_REQUEST_CANCELLED, so a
+// peer_code that carries it came from the peer.
+H3E_RESET_CODE :: 0x10d
 
 H3E_Tunnel_Seen :: struct {
 	calls:          int,
@@ -143,6 +148,8 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Timer
 	case "/bulk":
 		return .Bulk
+	case "/abort":
+		return .Abort
 	}
 
 	return .Unknown
@@ -422,6 +429,14 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			q.accepted = true
 			async.h3_tunnel_attach(&q.tunnel, h3e_step, q)
+		}
+	case .Abort:
+		if !q.responded {
+			if !h3e_respond(l, request, q, 200, 100) {
+				return .Done
+			}
+			h3e_submit(q, 5, transmute([]u8)string("abort"))
+			_ = exchange.cancel(&q.x)
 		}
 	case .Reset:
 		if !q.accepted {

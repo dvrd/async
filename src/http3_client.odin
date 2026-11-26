@@ -102,6 +102,9 @@ H3_Failure :: struct {
 	// What the capsule reported.
 	client:        http3.Client_Error,
 	decode:        Coding_Decode_Error,
+	// The HTTP/3 error code of the peer's stream reset, when it reset the
+	// exchange's or tunnel's stream (.Peer_Reset); zero otherwise.
+	peer_code:     u64,
 	// The server did not process the request (it was refused before
 	// processing, or never reached it): safe to retry elsewhere.
 	not_processed: bool,
@@ -437,7 +440,9 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	sync.lock(&p._mutex)
 	done, idle, e := http3.pool_exchange_step(&x._px)
 	c := x._px.client
+	reset_code: Maybe(u64)
 	if c != nil {
+		reset_code = c.reset_code
 		x._on_wire = x._on_wire || c.request_on_wire
 		if !x._head {
 			if status, ready := http3.client_response_status(c); ready {
@@ -455,7 +460,14 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		sync.unlock(&p._mutex)
 		h3_watch_close(&x._watch, &x._watched)
 		if e != .None {
-			h3_exchange_fail(x, h3_client_error(e), e)
+			error := h3_client_error(e)
+			code, reset := reset_code.?
+			if reset && e == .Protocol {
+				// The capsule reports the peer's reset of the response stream
+				// as a malformed response; it is the peer's reset (row 11).
+				error = {kind = .Peer_Reset}
+			}
+			h3_exchange_fail(x, error, e, code if reset else 0)
 		}
 		x._state = .Done
 		return .Done
@@ -888,6 +900,10 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 			stream := http3.client_connect_stream(t._connect)
 			readiness = h3_client_tunnel_readiness(t)
 			ended = readiness.cancelled || stream.fin_sent && readiness.remote_fin && readiness.readable == 0
+			if code, reset := stream.reset_code.?; reset && !t._reset_sent {
+				// The capsule kept the peer's reset code on the stream.
+				t._failure.peer_code = code
+			}
 		}
 		sync.unlock(&p._mutex)
 
@@ -1429,11 +1445,18 @@ h3_exchange_check :: proc(x: ^H3_Exchange) -> Error {
 
 // Records the exchange's first failure.
 @(private)
-h3_exchange_fail :: proc(x: ^H3_Exchange, error: Error, client: http3.Client_Error) {
+h3_exchange_fail :: proc(x: ^H3_Exchange, error: Error, client: http3.Client_Error, peer_code: u64 = 0) {
 	if x._error.kind == .None {
 		x._error = error
 		x._failure.client = client
 		x._failure.not_processed = client == .Request_Rejected || !x._on_wire
+		if error.kind == .Peer_Reset {
+			x._failure.peer_code = peer_code
+			if peer_code == 0 && client == .Request_Rejected {
+				// The capsule tells a rejection by the reset's code.
+				x._failure.peer_code = u64(http3.Error_Code.H3_Request_Rejected)
+			}
+		}
 	}
 	if x._resolving {
 		resolve_destroy(&x._resolve)
