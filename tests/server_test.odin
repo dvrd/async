@@ -1,0 +1,209 @@
+package async
+
+import "core:net"
+import "core:testing"
+import exchange "http/exchange"
+
+// Defaults, the TLS that HTTP/3 needs, and the budget the HTTP/1.1 facade
+// takes from the server's.
+@(test)
+server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T) {
+	resolved, valid := server_config_resolve(nil, {})
+	testing.expect(t, valid, "the zero configuration is valid")
+	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .H2})
+	testing.expect_value(t, resolved.backlog, 128)
+	testing.expect(t, resolved.allocator.procedure != nil, "an allocator")
+
+	_, valid = server_config_resolve(nil, {protocols = {.H3}})
+	testing.expect(t, !valid, "HTTP/3 needs TLS")
+	_, valid = server_config_resolve(nil, {tls = Accept_TLS_Config{}})
+	testing.expect(t, !valid, "TLS needs a credential store")
+	_, valid = server_config_resolve(nil, {backlog = -1})
+	testing.expect(t, !valid, "a negative backlog")
+	_, valid = server_config_resolve(nil, {quic_port = 70000})
+	testing.expect(t, !valid, "a port out of range")
+
+	limits := Budget_Limits {
+		streams = 3,
+	}
+	resolved, valid = server_config_resolve(nil, {connection_limits = limits, http1 = {max_requests = 7}})
+	testing.expect(t, valid && resolved.http1.connection_limits == limits, "HTTP/1.1 takes the connection limits")
+	testing.expect_value(t, resolved.http1.max_requests, 7)
+}
+
+// ALPN in server preference order, and the facade each connection gets.
+@(test)
+server_dispatches_by_alpn_and_prior_knowledge :: proc(t: ^testing.T) {
+	alpn, count := server_alpn({.HTTP1, .H2, .H3})
+	testing.expect(t, count == 2 && alpn[0] == ALPN_H2 && alpn[1] == ALPN_HTTP1, "h2 first, then http/1.1")
+	alpn, count = server_alpn({.HTTP1})
+	testing.expect(t, count == 1 && alpn[0] == ALPN_HTTP1, "http/1.1 only")
+
+	// Cleartext: HTTP/2 only with prior knowledge, when nothing else is offered.
+	testing.expect_value(t, server_choose({.HTTP1, .H2}, false, ""), Protocol.HTTP1)
+	testing.expect_value(t, server_choose({.H2}, false, ""), Protocol.H2)
+	testing.expect_value(t, server_choose({.H2, .H3}, false, ""), Protocol.H2)
+	// TLS: what ALPN chose; a client that offered nothing gets HTTP/1.1 when
+	// it is offered.
+	testing.expect_value(t, server_choose({.HTTP1, .H2}, true, ALPN_H2), Protocol.H2)
+	testing.expect_value(t, server_choose({.HTTP1, .H2}, true, ALPN_HTTP1), Protocol.HTTP1)
+	testing.expect_value(t, server_choose({.HTTP1, .H2}, true, ""), Protocol.HTTP1)
+	testing.expect_value(t, server_choose({.H2}, true, ""), Protocol.H2)
+}
+
+// Saba's accept policy: a listener error is fatal, a lost connection is
+// retried at once, an exhausted resource after a pause.
+@(test)
+server_accept_errors_follow_sabas_policy :: proc(t: ^testing.T) {
+	failure :: proc(cause: net.Accept_Error) -> Error {
+		return {kind = .Network_Error, network_cause = cause}
+	}
+	testing.expect_value(t, server_accept_action({kind = .Invalid_Socket}, true), Server_Accept_Action.Fatal)
+	testing.expect_value(t, server_accept_action(failure(.Not_Listening), true), Server_Accept_Action.Fatal)
+	testing.expect_value(t, server_accept_action(failure(.Invalid_Argument), true), Server_Accept_Action.Fatal)
+	testing.expect_value(t, server_accept_action(failure(.Aborted), false), Server_Accept_Action.Retry)
+	testing.expect_value(t, server_accept_action(failure(.Network_Unreachable), false), Server_Accept_Action.Retry)
+	testing.expect_value(t, server_accept_action(failure(.Unsupported_Socket), false), Server_Accept_Action.Fatal)
+	testing.expect_value(t, server_accept_action(failure(.Unsupported_Socket), true), Server_Accept_Action.Retry)
+	testing.expect_value(t, server_accept_action(failure(.Insufficient_Resources), true), Server_Accept_Action.Backoff)
+}
+
+// The accessors read whichever request the record carries.
+@(test)
+server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
+	h1 := H1_Request {
+		method         = "POST",
+		path           = "/upload?x=1",
+		authority      = "example.invalid",
+		scheme         = "http",
+		headers        = {{"Content-Type", "text/plain"}, {"X-Two", "2"}},
+		content_length = -1,
+		upgrade        = "websocket",
+	}
+	record := Server_Request {
+		_via = Server_H1{nil, &h1},
+	}
+	r := &record
+	testing.expect_value(t, request_protocol(r), Protocol.HTTP1)
+	testing.expect_value(t, request_method(r), "POST")
+	testing.expect_value(t, request_path(r), "/upload?x=1")
+	testing.expect_value(t, request_authority(r), "example.invalid")
+	testing.expect_value(t, request_scheme(r), "http")
+	testing.expect_value(t, request_upgrade(r), "websocket")
+	testing.expect_value(t, request_content_length(r), i64(-1))
+	value, found := request_header(r, "content-type")
+	testing.expect(t, found && value == "text/plain", "a field found without case")
+	_, found = request_header(r, "missing")
+	testing.expect(t, !found, "a missing field")
+	iter, seen := 0, 0
+	for header in request_headers_next(r, &iter) {
+		testing.expect(t, header.name != "", "a field")
+		seen += 1
+	}
+	testing.expect_value(t, seen, 2)
+	testing.expect(t, request_trailers(r) == nil, "HTTP/1.1 has no trailers")
+	testing.expect(t, !request_closed(r) && !request_reset(r), "open")
+	testing.expect_value(t, response_trailers(cast(^Server_Response)r, nil).kind, Error_Kind.Unsupported)
+
+	h2 := H2_Request {
+		method         = "GET",
+		scheme         = "https",
+		authority      = "example.invalid",
+		path           = "/",
+		protocol       = "websocket",
+		headers        = {{"accept", "*/*"}},
+		trailers       = {{"x-sum", "1"}},
+		content_length = 12,
+		closed         = true,
+		reset          = true,
+	}
+	record = {
+		_via = Server_H2{nil, &h2},
+	}
+	testing.expect_value(t, request_protocol(r), Protocol.H2)
+	testing.expect_value(t, request_upgrade(r), "websocket")
+	testing.expect_value(t, request_content_length(r), i64(12))
+	testing.expect_value(t, len(request_trailers(r)), 1)
+	testing.expect(t, request_closed(r) && request_reset(r), "closed by a reset")
+
+	h3 := H3_Request {
+		method = "HEAD",
+		path   = "/h3",
+		scheme = "https",
+	}
+	record = {
+		_via = Server_H3{nil, &h3},
+	}
+	testing.expect_value(t, request_protocol(r), Protocol.H3)
+	testing.expect_value(t, request_method(r), "HEAD")
+	testing.expect_value(t, request_path(r), "/h3")
+}
+
+Server_Test_Calls :: struct {
+	calls:          int,
+	closed, reset:  bool,
+	// The exchange the handler answers with on its first call.
+	x:              ^exchange.Exchange,
+}
+
+server_test_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
+	seen := cast(^Server_Test_Calls)user
+	seen.calls += 1
+	seen.closed, seen.reset = request_closed(r), request_reset(r)
+	if seen.calls == 1 {
+		// What response_send records for HTTP/1.1.
+		r._exchange = seen.x
+	}
+
+	return .Done if request_closed(r) else .Waiting
+}
+
+// The HTTP/1.1 adapter holds the facade's handler until the response
+// exchange ended, then calls the handler once more with request_closed, and a
+// connection that ends first closes and resets the request.
+@(test)
+server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
+	seen: Server_Test_Calls
+	x: exchange.Exchange
+	seen.x = &x
+	s := Server {
+		_handler = server_test_handler,
+		_user    = &seen,
+	}
+	conn := Server_Connection {
+		server = &s,
+	}
+	request := H1_Request {
+		method = "GET",
+	}
+
+	x.state = .Producing
+	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Waiting)
+	testing.expect(t, conn.active && !seen.closed, "the request is open")
+	x.state = .Finishing
+	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Waiting)
+	testing.expect(t, !seen.closed, "still open while the response is written")
+	x.state = .Complete
+	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Done)
+	testing.expect(t, seen.closed && !seen.reset, "closed after its response, not reset")
+	testing.expect(t, !conn.active && conn.request._exchange == nil, "the record was released")
+	testing.expect_value(t, seen.calls, 3)
+
+	// A failed response closes and resets.
+	seen.calls = 0
+	x.state = .Producing
+	_ = server_h1_handler(nil, &request, &conn)
+	x.state = .Failed
+	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Done)
+	testing.expect(t, seen.closed && seen.reset, "a failed response resets")
+
+	// The connection ended with the request open.
+	seen.calls = 0
+	x.state = .Producing
+	_ = server_h1_handler(nil, &request, &conn)
+	server_h1_abandon(&conn)
+	testing.expect(t, seen.calls == 2 && seen.closed && seen.reset, "the handler saw the reset")
+	testing.expect(t, !conn.active, "released")
+	server_h1_abandon(&conn)
+	testing.expect_value(t, seen.calls, 2)
+}

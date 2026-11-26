@@ -1,5 +1,7 @@
 // shared:async is the library's one import. It re-exports the runtime
-// (src/runtime) and, in later work, composes the modules into facades.
+// (src/runtime) and the names its facades need, and composes the modules into
+// facades: transport, the per-protocol HTTP facades, and on top of them one
+// server (server.odin) and one client (client.odin) that pick the protocol.
 // Capsules never import this package (docs/architecture.md).
 package async
 
@@ -9,6 +11,8 @@ import rt "runtime"
 import tls_api "tls"
 import credential_store "tls/credentials/store"
 import "budget"
+import http_api "http"
+import exchange_api "http/exchange"
 import offload_api "offload"
 import owned_api "owned"
 import signal_api "signal"
@@ -312,3 +316,35 @@ offload_destroy :: offload_api.destroy
 offload_poll :: offload_api.poll
 offload_release :: offload_api.release
 offload_submit_scoped :: offload_api.submit_scoped
+
+// ---- HTTP vocabulary (plan 027) ----
+// The names a handler of the unified server (server.odin) or a caller of the
+// unified client (client.odin) needs, so a consumer never imports
+// shared:async/http or shared:async/http/exchange itself.
+
+// http/http.odin
+Http_Request :: http_api.Request
+Http_Header :: http_api.Header
+Http_Method :: http_api.Method
+Http_URL :: http_api.URL
+Http_Error :: http_api.Error
+Http_Error_Kind :: http_api.Error_Kind
+Http_Response_Head :: http_api.Response_Head
+http_url_parse :: http_api.url_parse
+
+// http/exchange/exchange.odin: a response body a handler produces. Named
+// Exchange_Body because Exchange alone would read as the client's exchange.
+Exchange_Body :: exchange_api.Exchange
+Exchange_State :: exchange_api.State
+Exchange_Config :: exchange_api.Config
+Exchange_Error :: exchange_api.Error
+Exchange_Error_Kind :: exchange_api.Error_Kind
+Exchange_Submit_Result :: exchange_api.Submit_Result
+exchange_init :: exchange_api.init
+exchange_respond :: exchange_api.respond
+exchange_submit :: exchange_api.submit
+exchange_finish :: exchange_api.finish
+exchange_head :: exchange_api.head
+exchange_cancel :: exchange_api.cancel
+exchange_fail :: exchange_api.fail
+exchange_destroy :: exchange_api.destroy

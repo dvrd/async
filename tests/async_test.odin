@@ -7,6 +7,8 @@ import rt "runtime"
 import tls_api "tls"
 import credential_store "tls/credentials/store"
 import "budget"
+import http_api "http"
+import exchange_api "http/exchange"
 import offload_api "offload"
 import owned_api "owned"
 import signal_api "signal"
@@ -171,4 +173,35 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	_ = offload_api.poll == offload_poll
 	_ = offload_api.release == offload_release
 	_ = offload_api.submit_scoped == offload_submit_scoped
+}
+
+// The HTTP names a handler or a client caller needs alias the http and
+// exchange capsules' declarations (plan 027).
+@(test)
+root_aliases_the_http_names :: proc(t: ^testing.T) {
+	request: http_api.Request = Http_Request{method = Http_Method.GET, url = "https://example.invalid/"}
+	header: http_api.Header = Http_Header{"accept", "*/*"}
+	head: http_api.Response_Head = Http_Response_Head{status = 204}
+	failure: http_api.Error = Http_Error{kind = Http_Error_Kind.Invalid_URL}
+	url, parse_error := http_url_parse(request.url)
+	testing.expect(t, parse_error.kind == .None && url.secure && url.host == "example.invalid")
+	alias: http_api.URL = Http_URL(url)
+	_, _, _, _ = header, head, failure, alias
+	_ = http_api.url_parse == http_url_parse
+
+	x: exchange_api.Exchange = Exchange_Body{}
+	state: exchange_api.State = Exchange_State.Uninitialized
+	config: exchange_api.Config = Exchange_Config{}
+	error: exchange_api.Error = Exchange_Error{kind = Exchange_Error_Kind.None}
+	submitted: exchange_api.Submit_Result = Exchange_Submit_Result.Accepted
+	_, _, _, _ = state, config, error, submitted
+	testing.expect(t, exchange_init(&x, .GET).kind == .None)
+	testing.expect(t, exchange_respond(&x, {status = 200, content_length = 0}).kind == .None)
+	testing.expect(t, exchange_finish(&x).kind == .None)
+	_, committed := exchange_head(&x)
+	testing.expect(t, committed)
+	exchange_destroy(&x)
+	_ = exchange_api.submit == exchange_submit
+	_ = exchange_api.cancel == exchange_cancel
+	_ = exchange_api.fail == exchange_fail
 }
