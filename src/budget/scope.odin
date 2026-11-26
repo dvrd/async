@@ -178,6 +178,11 @@ snapshot :: proc(scope: Scope) -> (Snapshot, Error) {
 
 same_scope :: proc(a, b: Scope) -> bool {return a._node != nil && a._node == b._node}
 
+// Whether scope refers to a scope node (not the zero Scope). release_scope
+// zeroes the Scope it releases; copies taken before the release are not
+// detected.
+managed :: proc(scope: Scope) -> bool {return same_scope(scope, scope)}
+
 same_root :: proc(a, b: Scope) -> bool {
 	return a._node != nil && b._node != nil && a._node.root == b._node.root
 }

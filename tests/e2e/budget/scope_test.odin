@@ -329,3 +329,13 @@ opposite_sibling_rebinds_keep_common_ancestor_charges_exact :: proc(t: ^testing.
 	budget.release_scope(&second)
 	budget.release_scope(&root)
 }
+
+@(test)
+managed_reports_whether_a_scope_refers_to_a_node :: proc(t: ^testing.T) {
+	testing.expect(t, !budget.managed(budget.Scope{}))
+	root, e := budget.create_root({bytes = 64})
+	assert(e == .None)
+	testing.expect(t, budget.managed(root))
+	budget.release_scope(&root)
+	testing.expect(t, !budget.managed(root))
+}
