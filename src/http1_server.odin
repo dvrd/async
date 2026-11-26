@@ -54,10 +54,9 @@ H1_Server_Config :: struct {
 	// The server's budget scope. The connection opens a child scope with
 	// connection_limits and, for each request, an operation scope under it with
 	// request_limits, whose allocator is H1_Request.allocator. Zero is
-	// unmanaged. TODO(025): Budget_Scope and Budget_Limits once the root
-	// re-exports them; they are these types.
-	scope:                              budget.Scope,
-	connection_limits, request_limits: budget.Limits,
+	// unmanaged.
+	scope:                              Budget_Scope,
+	connection_limits, request_limits: Budget_Limits,
 	// A request head, leading empty lines included; above it a 431. Zero is
 	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
 	max_head_bytes:                     int,
