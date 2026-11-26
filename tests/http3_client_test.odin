@@ -1,0 +1,121 @@
+package async
+
+import "core:testing"
+import http "http"
+import http3 "http/v3"
+
+// h3_pool_init refuses what the capsule would, and makes a non-blocking pool.
+@(test)
+h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
+	p := new(H3_Pool)
+	defer free(p)
+	testing.expect_value(t, h3_pool_init(p, {max_lanes = http3.POOL_CAP + 1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h3_pool_init(p, {max_response_bytes = -1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h3_pool_init(p, {max_lanes = 2}).kind, Error_Kind.None)
+	testing.expect(t, p._pool.config.nonblocking, "the capsule pool is non-blocking")
+	testing.expect_value(t, h3_pool_init(p, {}).kind, Error_Kind.Already_Initialized)
+	h3_pool_close(p)
+	testing.expect(t, p._self == nil, "closed")
+}
+
+// The request's fields: http.request_fields, accept-encoding for the codings
+// the pool decodes, https only, a content-length only when one is declared.
+@(test)
+h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
+	p := new(H3_Pool)
+	defer free(p)
+	assert(h3_pool_init(p, {decode = {.Gzip}}).kind == .None)
+	defer h3_pool_close(p)
+
+	x := new(H3_Exchange)
+	defer free(x)
+	x._pool = p
+	x._target.name = "example.invalid"
+	request := http.Request {
+		method  = .POST,
+		url     = "https://example.invalid:8443/upload?x=1",
+		headers = {{"X-Token", "abc"}, {"Cookie", "a=b"}},
+	}
+	length, error := h3_exchange_fields(x, request, 12)
+	testing.expect(t, error.kind == .None, "built")
+	testing.expect_value(t, length, i64(12))
+	target := &x._target
+	testing.expect_value(t, target.method, "POST")
+	testing.expect_value(t, target.path, "/upload?x=1")
+	testing.expect_value(t, target.authority, "example.invalid:8443")
+	testing.expect_value(t, target.name, "example.invalid")
+	seen := map[string]string{}
+	defer delete(seen)
+	for field in target.fields {
+		seen[field.name] = field.value
+		if field.name == "cookie" {
+			testing.expect(t, field.never_indexed, "a cookie is never indexed")
+		}
+	}
+	testing.expect_value(t, seen["content-length"], "12")
+	testing.expect_value(t, seen["accept-encoding"], "gzip")
+	testing.expect_value(t, seen["x-token"], "abc")
+	h3_target_free(&x._target, p._allocator)
+
+	// No length: nothing announced.
+	x._target.name = "example.invalid"
+	length, error = h3_exchange_fields(x, request, -1)
+	testing.expect(t, error.kind == .None && length == -1, "unknown length")
+	for field in x._target.fields {
+		testing.expect(t, field.name != "content-length", "no content-length")
+	}
+	h3_target_free(&x._target, p._allocator)
+
+	// HTTP/3 is https only.
+	x._target.name = "example.invalid"
+	plain := request
+	plain.url = "http://example.invalid/"
+	_, error = h3_exchange_fields(x, plain, -1)
+	testing.expect_value(t, error.kind, http.Error_Kind.Invalid_URL)
+}
+
+// The pushed upload and the response buffer the capsule's callbacks use.
+@(test)
+h3_exchange_buffers_feed_the_capsule :: proc(t: ^testing.T) {
+	x := new(H3_Exchange)
+	defer free(x)
+	out: [8]u8
+	input: [8]u8
+	x._out = out[:]
+	x._in = input[:]
+
+	copy(x._out, "abcdef")
+	x._out_n = 6
+	dst: [4]u8
+	n, status := h3_upload_next(x, dst[:])
+	testing.expect(t, n == 4 && status == .Data && string(dst[:]) == "abcd", "the first bytes")
+	n, status = h3_upload_next(x, dst[:])
+	testing.expect(t, n == 2 && status == .Data && string(dst[:2]) == "ef", "the rest")
+	n, status = h3_upload_next(x, dst[:])
+	testing.expect(t, n == 0 && status == .Pending, "pending until finished")
+	x._finished = true
+	n, status = h3_upload_next(x, dst[:])
+	testing.expect(t, n == 0 && status == .End, "the end")
+
+	taken, body := h3_sink_write(x, transmute([]u8)string("0123456789"), false)
+	testing.expect(t, taken == 8 && body == .Pending, "the buffer takes what fits")
+	taken, body = h3_sink_write(x, nil, false)
+	testing.expect(t, taken == 0 && body == .Pending, "still full")
+	x._in_at = 3
+	taken, body = h3_sink_write(x, nil, false)
+	testing.expect(t, taken == 0 && body == .Ready, "room after a read")
+	_, body = h3_sink_write(x, nil, true)
+	testing.expect(t, body == .Ready && x._in_end, "the end of the body")
+}
+
+// The capsule's errors as the runtime's.
+@(test)
+h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
+	testing.expect_value(t, h3_client_error(.None).kind, Error_Kind.None)
+	testing.expect_value(t, h3_client_error(.Deadline).kind, Error_Kind.Timeout)
+	testing.expect_value(t, h3_client_error(.Invalid_Request).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h3_client_error(.Cancelled).kind, Error_Kind.Cancelled)
+	testing.expect_value(t, h3_client_error(.Capacity).kind, Error_Kind.Capacity)
+	testing.expect_value(t, h3_client_error(.Request_Rejected).kind, Error_Kind.Network_Error)
+	testing.expect_value(t, h3_client_error(.Certificate).kind, Error_Kind.Network_Error)
+}

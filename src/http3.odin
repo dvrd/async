@@ -137,6 +137,12 @@ H3_Listener :: struct {
 	_again:      bool,
 	// Consecutive resumes that found a timer already due.
 	_due:        int,
+	// h3_listener_shutdown, from any thread: the flag, then its deadline.
+	_shutdown:   bool,
+	_stop_at:    i64,
+	_stop_epoch: u64,
+	// The task began draining (GOAWAY sent, new connections refused).
+	_draining:   bool,
 }
 
 // One request as the handler sees it. Strings and headers belong to the
@@ -169,6 +175,10 @@ H3_Request :: struct {
 	reset:          bool,
 	// Free for the handler: its per-request state.
 	user:           rawptr,
+	// For the handler's per-request allocations. The listener has no
+	// resource scope, so this is H3_Listen_Config.allocator (the listener's
+	// allocator), uncharged; the handler frees what it allocates.
+	allocator:      mem.Allocator,
 }
 
 // Runs once a request is complete (an HTTP/3 request body arrives whole; an
@@ -297,6 +307,15 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 	intrinsics.atomic_store_explicit(&l._wake, false, .Relaxed)
 	context.allocator = l._config.allocator
 
+	stop: Deadline
+	if intrinsics.atomic_load_explicit(&l._shutdown, .Acquire) {
+		stop = {at = l._stop_at, epoch = l._stop_epoch}
+		if !l._draining {
+			l._draining = true
+			http3.listener_drain(&l._live)
+		}
+	}
+
 	for pass in 0 ..< H3_PASSES {
 		l._again = false
 		alive, drained := http3.listener_step_drained(&l._live)
@@ -304,6 +323,9 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 			return .Done
 		}
 		ran := h3_run_changed(l)
+		if h3_tunnels_due(l) {
+			ran = true
+		}
 		if drained && !ran && !l._again {
 			break
 		}
@@ -312,7 +334,31 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 		}
 	}
 
+	if l._draining {
+		// Every request finished and every connection closed, or the
+		// deadline passed: the listener closes.
+		if len(l._records) == 0 && !http3.listener_pending(&l._live) || stop != {} && deadline_expired(l._runtime, stop) {
+			h3_listener_close(l)
+			return .Done
+		}
+	}
+
 	wait, armed, write := http3.listener_next_wait(&l._live)
+	// Tunnel wake-ups and the shutdown deadline count as timers too.
+	for rec in l._records {
+		if rec.wake_at != {} {
+			left := h3_deadline_left(l._runtime, rec.wake_at)
+			if !armed || left < wait {
+				wait, armed = left, true
+			}
+		}
+	}
+	if stop != {} {
+		left := h3_deadline_left(l._runtime, stop)
+		if !armed || left < wait {
+			wait, armed = left, true
+		}
+	}
 	if armed && wait <= 0 {
 		// A timer already due: step again at once, unless the capsule left it
 		// due across several resumes; then sleep a millisecond, not spin.
@@ -350,6 +396,34 @@ h3_listener_wake :: proc(l: ^H3_Listener) {
 	}
 	intrinsics.atomic_store_explicit(&l._wake, true, .Relaxed)
 	_ = signal_api.wake(l._signal)
+}
+
+// Stops the listener from any thread: it takes no new request (each
+// connection is sent GOAWAY, and a new connection is refused with
+// CONNECTION_REFUSED), lets the open requests and tunnels finish until
+// deadline, then closes as h3_listener_close does; h3_listener_resume returns
+// .Done once it closed. A zero deadline waits for the open requests however
+// long they take.
+h3_listener_shutdown :: proc(l: ^H3_Listener, deadline: Deadline) {
+	if l == nil || l._self != l {
+		return
+	}
+	if !intrinsics.atomic_load_explicit(&l._shutdown, .Acquire) {
+		intrinsics.atomic_store_explicit(&l._stop_at, deadline.at, .Relaxed)
+		intrinsics.atomic_store_explicit(&l._stop_epoch, deadline.epoch, .Relaxed)
+		intrinsics.atomic_store_explicit(&l._shutdown, true, .Release)
+	}
+	h3_listener_wake(l)
+}
+
+// The requests the listener holds: those whose handler has not finished,
+// tunnels included. On the listener task.
+h3_listener_open_requests :: proc(l: ^H3_Listener) -> int {
+	if !h3_listener_valid(l) || !is_current_task(l._task) {
+		return 0
+	}
+
+	return len(l._records)
 }
 
 // Closes the listener on its task: every connection is told and closed (the
@@ -526,6 +600,10 @@ h3_server_tunnel_read :: proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error
 		return 0, error
 	}
 	n, status := http3.connect_read(rec.connect, buffer)
+	if status == .End {
+		// The peer's end, whether or not this side finished.
+		return 0, {kind = .Peer_Closed}
+	}
 
 	return n, h3_tunnel_error(rec, status)
 }
@@ -630,27 +708,54 @@ h3_server_tunnel_attach :: proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Ste
 	rec.listener._again = true
 }
 
+// Steps the tunnel at deadline even when nothing else changes: the listener
+// folds it into its wait, then runs the attached step (or the handler, with
+// no step) and clears it. A zero Deadline clears it; one already past steps
+// the tunnel on the next listener resume (so does a send made outside the
+// step, followed by this call).
+h3_server_tunnel_wake_at :: proc(t: ^H3_Server_Tunnel, deadline: Deadline) {
+	rec, error := h3_tunnel_record(t)
+	if error.kind != .None {
+		return
+	}
+	rec.wake_at = deadline
+	if deadline != {} && deadline_expired(rec.listener._runtime, deadline) {
+		rec.listener._again = true
+	}
+}
+
 // The tunnel procedures, over every tunnel type.
 h3_tunnel_read :: proc {
 	h3_server_tunnel_read,
+	h3_client_tunnel_read,
 }
 h3_tunnel_write :: proc {
 	h3_server_tunnel_write,
+	h3_client_tunnel_write,
 }
 h3_tunnel_finish :: proc {
 	h3_server_tunnel_finish,
+	h3_client_tunnel_finish,
 }
 h3_tunnel_reset :: proc {
 	h3_server_tunnel_reset,
+	h3_client_tunnel_reset,
 }
 h3_tunnel_readable :: proc {
 	h3_server_tunnel_readable,
+	h3_client_tunnel_readable,
 }
 h3_tunnel_writable :: proc {
 	h3_server_tunnel_writable,
+	h3_client_tunnel_writable,
 }
 h3_tunnel_attach :: proc {
 	h3_server_tunnel_attach,
+	h3_client_tunnel_attach,
+}
+h3_tunnel_wake_at :: proc {
+	h3_server_tunnel_wake_at,
+	h3_client_tunnel_wake_at,
 }
 
 // ---------------------------------------------------------------------------
@@ -706,12 +811,47 @@ H3_Record :: struct {
 	abandoned:           bool,
 	deferred:            Deferred,
 	deferred_begun:      bool,
+	// h3_tunnel_wake_at.
+	wake_at:             Deadline,
 }
 
 @(private)
 H3_Readiness :: struct {
 	readable, writable:            int,
 	remote_fin, cancelled, closed: bool,
+}
+
+// Tunnels whose h3_tunnel_wake_at deadline passed: the step runs at the
+// next listener step (the handler, without a step). True when any was due.
+@(private)
+h3_tunnels_due :: proc(l: ^H3_Listener) -> bool {
+	due := false
+	for rec in l._records {
+		if rec.wake_at == {} || !deadline_expired(l._runtime, rec.wake_at) {
+			continue
+		}
+		rec.wake_at = {}
+		due = true
+		if rec.step != nil && !rec.step_done {
+			rec.step_again = true
+			l._again = true
+		} else {
+			rec.dirty = true
+		}
+	}
+
+	return due
+}
+
+// What is left until d; zero once it passed.
+@(private)
+h3_deadline_left :: proc(r: ^Runtime, d: Deadline) -> time.Duration {
+	if deadline_expired(r, d) {
+		return 0
+	}
+	now := deadline_after(r, 0)
+
+	return time.Duration(max(d.at - now.at, 0))
 }
 
 // The capsule configuration for config: defaults for zero values. False when
@@ -899,6 +1039,7 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 		content_length = -1,
 		peer           = r.peer,
 		early          = r.early,
+		allocator      = allocator,
 	}
 	for field, i in r.headers {
 		headers[i] = {clone(storage, &at, field.name), clone(storage, &at, field.value)}
@@ -1177,6 +1318,7 @@ h3_on_early :: proc(data: rawptr, r: ^http3.Server_Request) -> bool {
 		content_length = -1,
 		peer           = r.peer,
 		early          = true,
+		allocator      = l._config.allocator,
 	}
 
 	return l._config.early(&view, l._config.early_user)

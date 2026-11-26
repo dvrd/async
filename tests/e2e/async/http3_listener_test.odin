@@ -37,6 +37,9 @@ H3E_Route :: enum {
 	Defer,
 	Direct,
 	Step,
+	Gzip,
+	Slow,
+	Timer,
 }
 
 H3E_Tunnel_Seen :: struct {
@@ -71,6 +74,19 @@ H3E_App :: struct {
 	off_task:    int,
 	direct:      H3E_Tunnel_Seen,
 	step:        H3E_Tunnel_Seen,
+	// The /gzip route: whether the request offered gzip.
+	offered:     bool,
+	// The /timer tunnel (h3_tunnel_wake_at): ticks when each deadline was
+	// set and when the step ran past it; steps in all.
+	timer_set:   time.Tick,
+	timer_fired: time.Tick,
+	past_set:    time.Tick,
+	past_fired:  time.Tick,
+	timer_steps: int,
+	// The /slow route: h3_listener_open_requests and whether the request
+	// carried the listener's allocator.
+	open_seen:   int,
+	allocator:   bool,
 }
 
 // One request's handler state, in request.user.
@@ -105,6 +121,12 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Direct
 	case "/step":
 		return .Step
+	case "/gzip":
+		return .Gzip
+	case "/slow":
+		return .Slow
+	case "/timer":
+		return .Timer
 	}
 
 	return .Unknown
@@ -279,6 +301,61 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			return .Done
 		}
 		h3e_submit(q, H3E_BIG, nil)
+	case .Gzip:
+		if !q.responded {
+			for header in request.headers {
+				if header.name == "accept-encoding" && strings.contains(header.value, "gzip") {
+					app.offered = true
+				}
+			}
+			encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H3E_GZIP_TEXT), runtime.heap_allocator())
+			if encoded == nil {
+				return .Done
+			}
+			append(&q.body, ..encoded)
+			delete(encoded, runtime.heap_allocator())
+			if exchange.init(&q.x, .GET, {}, runtime.heap_allocator()).kind != .None {
+				return .Done
+			}
+			headers := []http.Header{{"Content-Encoding", "gzip"}}
+			if exchange.respond(&q.x, {status = 200, headers = headers, content_length = i64(len(q.body))}).kind != .None {
+				return .Done
+			}
+			if async.h3_respond(l, request.id, &q.x).kind != .None {
+				return .Done
+			}
+			q.responded = true
+		}
+		h3e_submit(q, len(q.body), q.body[:])
+	case .Slow:
+		if !q.deferring {
+			app.open_seen = async.h3_listener_open_requests(l)
+			app.allocator = request.allocator.procedure != nil && request.allocator.data == app.listener._config.allocator.data
+			producer, error := async.h3_request_defer(l, request.id)
+			if error.kind != .None {
+				return .Done
+			}
+			q.deferring = true
+			job := new(H3E_Job, runtime.heap_allocator())
+			job^ = {producer = producer, worked = &q.worked, pause = 600 * time.Millisecond}
+			thread.create_and_start_with_poly_data(job, h3e_worker, self_cleanup = true)
+			return .Waiting
+		}
+		if !intrinsics.atomic_load(&q.worked) {
+			return .Waiting
+		}
+		if !q.responded && !h3e_respond(l, request, q, 200, 5) {
+			return .Done
+		}
+		h3e_submit(q, 5, transmute([]u8)string("slow\n"))
+	case .Timer:
+		if !q.accepted {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+				return .Done
+			}
+			q.accepted = true
+			async.h3_tunnel_attach(&q.tunnel, h3e_timer_step, q)
+		}
 	case .Defer:
 		if !q.deferring {
 			producer, error := async.h3_request_defer(l, request.id)
@@ -329,11 +406,49 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 H3E_Job :: struct {
 	producer: async.Deferred_Producer,
 	worked:   ^bool,
+	// How long the work takes; zero: 20 ms.
+	pause:    time.Duration,
+}
+
+H3E_GZIP_TEXT :: "gzip over HTTP/3, gzip over HTTP/3, gzip over HTTP/3, gzip over HTTP/3, gzip over HTTP/3.\n"
+
+// The /timer tunnel: asks to be stepped 200 ms later and records when it is;
+// then asks for a deadline already past and records the next step; then
+// finishes.
+h3e_timer_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Result {
+	q := cast(^H3E_Req)user
+	app := q.app
+	app.timer_steps += 1
+	now := time.tick_now()
+	switch {
+	case app.timer_set == {}:
+		app.timer_set = now
+		async.h3_tunnel_wake_at(t, async.deadline_after(app.r, 200 * time.Millisecond))
+	case app.timer_fired == {}:
+		if time.tick_diff(app.timer_set, now) >= 200 * time.Millisecond {
+			app.timer_fired = now
+			app.past_set = time.tick_now()
+			async.h3_tunnel_wake_at(t, async.deadline_after(app.r, 0))
+		}
+	case app.past_fired == {}:
+		app.past_fired = now
+		_ = async.h3_tunnel_finish(t)
+	case:
+		buffer: [64]u8
+		for {
+			_, error := async.h3_tunnel_read(t, buffer[:])
+			if error.kind != .None {
+				break
+			}
+		}
+	}
+
+	return .Waiting
 }
 
 // Runs off the listener task: marks the work done and completes the Deferred.
 h3e_worker :: proc(job: ^H3E_Job) {
-	time.sleep(20 * time.Millisecond)
+	time.sleep(job.pause if job.pause > 0 else 20 * time.Millisecond)
 	intrinsics.atomic_store(job.worked, true)
 	_ = async.deferred_complete(&job.producer)
 	async.deferred_producer_release(&job.producer)

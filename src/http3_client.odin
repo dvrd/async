@@ -1,0 +1,1699 @@
+package async
+
+// The HTTP/3 client facade: exchanges and RFC 9220 tunnels over the http/v3
+// capsule's pool, each driven by one task that waits on its lane's socket and
+// next timer instead of blocking a worker. The capsule does the protocol and
+// keeps the lanes (QUIC connections); this file resolves names only when no
+// lane can take a request, pushes request bodies, buffers response bodies
+// (decoding them when asked), and arms exactly the waits a lane needs.
+//
+// Lifted from surf's src/http3.odin: execute_http3 (89-282) and its field
+// lowercasing (117-134), http3_pool_reuse (375-426) and the dummy 0.0.0.0
+// address it passed to pool_exchange_request on a reuse (189-207), and the
+// websocket CONNECT (821-1119).
+//
+// Lifetime, for one exchange (a tunnel is the same with h3_tunnel_open):
+//
+// - The task calls h3_exchange_begin, then on every resume makes its h3_
+//   calls (h3_request_write, h3_response_head, h3_response_read, ...) first
+//   and returns h3_exchange_resume. h3_exchange_end, on the task, frees it.
+// - Never copy or move an H3_Exchange or H3_Client_Tunnel after it began.
+// - An exchange or tunnel holds its lane while it runs: no other exchange or
+//   tunnel uses that QUIC connection meanwhile, and a pool of max_lanes lanes
+//   runs at most that many at once (more get .Capacity). An exchange gives its
+//   lane back once its response is complete; a tunnel when it closes.
+// - Each holder watches a close-on-exec duplicate of its lane's socket,
+//   adopted by its own task; the pool keeps and closes the socket itself.
+
+import "core:crypto/x509"
+import "core:mem"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:time"
+import http "http"
+import http3 "http/v3"
+
+// Settings for an H3_Pool. Zero values: 4 lanes, 30 s idle, the capsule's
+// QPACK defaults, no ECN, no response size limit, no decoding.
+H3_Pool_Config :: struct {
+	// QUIC connections kept at once, 1 to 32 (zero: 4).
+	max_lanes:          int,
+	idle:               H3_Idle_Config,
+	qpack:              H3_Qpack_Config,
+	ecn:                bool,
+	// The largest response body accepted, in octets as sent; zero: no limit.
+	max_response_bytes: int,
+	// Codings to decode: accept-encoding is advertised when a request has
+	// none, and h3_response_read decodes a body sent with one of them.
+	decode:             bit_set[Coding],
+}
+
+// A pool of HTTP/3 lanes shared by the tasks that run exchanges and tunnels
+// on it. Never copy or move it after h3_pool_init.
+H3_Pool :: struct {
+	_pool:              http3.Pool,
+	_mutex:             sync.Mutex,
+	_system_roots:      Root_Pool,
+	_have_system_roots: bool,
+	_config:            H3_Pool_Config,
+	_allocator:         mem.Allocator,
+	_self:              ^H3_Pool,
+}
+
+// A response head. headers (lowercase, without pseudo-headers) live until
+// h3_exchange_end.
+H3_Response :: struct {
+	status:         int,
+	headers:        []http.Header,
+	// From content-length, or -1 without one or when the body is decoded.
+	content_length: i64,
+	// The coding h3_response_read decodes (H3_Pool_Config.decode), or
+	// .Identity when the body arrives as sent.
+	coding:         Coding,
+}
+
+// Why an exchange or tunnel failed, past its Error.
+H3_Failure :: struct {
+	// A request the facade refused, or a body it could not decode
+	// (.Content_Decoding_Failed).
+	http:          http.Error,
+	// What the capsule reported.
+	client:        http3.Client_Error,
+	decode:        Decode_Error,
+	// The server did not process the request (it was refused before
+	// processing, or never reached it): safe to retry elsewhere.
+	not_processed: bool,
+}
+
+// One request and its response on an H3_Pool. Caller memory: zero it before
+// h3_exchange_begin and never move it until h3_exchange_end.
+H3_Exchange :: struct {
+	_self:            ^H3_Exchange,
+	_pool:            ^H3_Pool,
+	_task:            ^Task,
+	_runtime:         ^Runtime,
+	_allocator:       mem.Allocator,
+	_state:           H3_Client_State,
+	_target:          H3_Target,
+	_resolve:         Resolve,
+	_resolving:       bool,
+	_px:              http3.Pool_Exchange,
+	_begun:           bool,
+	_watch:           Datagram_Socket,
+	_watched:         bool,
+	_request:         http3.Client_Request,
+	_upload:          http3.Upload_Source,
+	_sink:            http3.Body_Sink,
+	_method:          http.Method,
+	_content_length:  i64,
+	_written:         i64,
+	_finished:        bool,
+	_out:             []u8,
+	_out_n:           int,
+	_request_trailers: []http3.Field,
+	_trailer_names:   []u8,
+	_in:              []u8,
+	_in_at, _in_n:    int,
+	_in_end:          bool,
+	_head:            bool,
+	_response:        H3_Response,
+	_header_storage:  []u8,
+	_trailers:        []http.Header,
+	_trailer_storage: []u8,
+	_decoder:         Body_Decoder,
+	_decoding:        bool,
+	_decode_done:     bool,
+	_on_wire:         bool,
+	_error:           Error,
+	_failure:         H3_Failure,
+}
+
+// An RFC 9220 tunnel opened by a client: the DATA frames of one extended
+// CONNECT stream as a byte stream. Caller memory: zero it before
+// h3_tunnel_open and never move it. It frees what it holds once it closes
+// (h3_tunnel_resume returns .Done); h3_tunnel_reset closes it at once.
+H3_Client_Tunnel :: struct {
+	_self:           ^H3_Client_Tunnel,
+	_pool:           ^H3_Pool,
+	_task:           ^Task,
+	_runtime:        ^Runtime,
+	_allocator:      mem.Allocator,
+	_state:          H3_Client_State,
+	_target:         H3_Target,
+	_resolve:        Resolve,
+	_resolving:      bool,
+	_connect:        ^http3.Client_Connect,
+	_request:        http3.Client_Request,
+	_watch:          Datagram_Socket,
+	_watched:        bool,
+	_status:         int,
+	_headers:        []http.Header,
+	_header_storage: []u8,
+	_step:           H3_Client_Tunnel_Step,
+	_step_user:      rawptr,
+	_step_again:     bool,
+	_step_done:      bool,
+	_readiness:      H3_Readiness,
+	_finished:       bool,
+	_reset_sent:     bool,
+	_wake_at:        Deadline,
+	_error:          Error,
+	_failure:        H3_Failure,
+}
+
+// Steps a session over a client tunnel on the tunnel's task, from
+// h3_tunnel_resume, whenever the tunnel's readiness changes, at a deadline set
+// with h3_tunnel_wake_at, and once more when it closes. .Done ends the
+// tunnel's output and detaches it; .Yield runs it again in this resume.
+H3_Client_Tunnel_Step :: #type proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result
+
+// Prepares a pool. allocator holds the lanes and must be usable from every
+// worker; the pool is shared by every task that runs exchanges on it.
+// .Invalid_Config for settings the capsule refuses.
+h3_pool_init :: proc(p: ^H3_Pool, config: H3_Pool_Config, allocator := context.allocator) -> Error {
+	if p == nil {
+		return {kind = .Invalid_Config}
+	}
+	if p._self != nil {
+		return {kind = .Already_Initialized}
+	}
+	if config.max_lanes < 0 || config.max_lanes > http3.POOL_CAP || config.max_response_bytes < 0 {
+		return {kind = .Invalid_Config}
+	}
+	p^ = {}
+	if http3.pool_init(&p._pool, {max_lanes = config.max_lanes, idle = config.idle, nonblocking = true}, allocator) != .None {
+		p^ = {}
+		return {kind = .Invalid_Config}
+	}
+	p._config = config
+	p._allocator = allocator
+	p._self = p
+
+	return {}
+}
+
+// Closes every lane (each says so to its server) and frees the system roots.
+// Every exchange and tunnel on the pool must have ended first. p is zero
+// after it.
+h3_pool_close :: proc(p: ^H3_Pool) {
+	if p == nil || p._self != p {
+		return
+	}
+	sync.lock(&p._mutex)
+	http3.pool_close(&p._pool)
+	if p._have_system_roots {
+		root_pool_destroy(&p._system_roots)
+	}
+	sync.unlock(&p._mutex)
+	p^ = {}
+}
+
+// Begins request on p from task, which then owns x. content_length is the
+// body's length, or -1 when unknown (no content-length is sent then); the
+// body is pushed with h3_request_write and ended with h3_request_finish (also
+// for a request without one). request.url must be https; request.body and
+// request.trailers are ignored. dial says where to connect: host and port,
+// the deadline (required: it bounds DNS, the handshake and the exchange), DNS
+// and the address policy; from dial.tls the server name (else dial.host),
+// roots (nil: the system's, loaded once per pool), client credentials and a
+// session cache. ALPN is always h3.
+//
+// When a lane already serves the origin no name is resolved: the request goes
+// on that lane, and only if it can no longer take it is dial.host resolved
+// (and the address policy run) for a new connection. On error x holds
+// nothing: .Invalid_Config for a request HTTP/3 or the capsule refuses,
+// .Capacity when every lane is held.
+h3_exchange_begin :: proc(
+	p: ^H3_Pool,
+	x: ^H3_Exchange,
+	task: ^Task,
+	request: ^http.Request,
+	content_length: i64,
+	dial: Dial_Config,
+) -> Error {
+	if p == nil || p._self != p || x == nil || request == nil || task == nil || task.runtime == nil {
+		return {kind = .Invalid_Config}
+	}
+	if x._self != nil {
+		return {kind = .Already_Initialized}
+	}
+	if !is_current_task(task) {
+		return {kind = .Wrong_Task}
+	}
+	if content_length < -1 {
+		return {kind = .Invalid_Config}
+	}
+	x^ = {
+		_self           = x,
+		_pool           = p,
+		_task           = task,
+		_runtime        = task.runtime,
+		_allocator      = p._allocator,
+		_method         = request.method,
+		_content_length = content_length,
+	}
+	context.allocator = x._allocator
+
+	if error := h3_target_init(&x._target, p, task.runtime, dial); error.kind != .None {
+		x^ = {}
+		return error
+	}
+	pushed_length, built := h3_exchange_fields(x, request^, content_length)
+	if built.kind != .None {
+		x._failure.http = built
+		h3_exchange_free(x)
+		return {kind = .Invalid_Config}
+	}
+	out, out_error := make([]u8, H3_UPLOAD_BUFFER, x._allocator)
+	input, in_error := make([]u8, H3_RESPONSE_BUFFER, x._allocator)
+	x._out, x._in = out, input
+	if out_error != nil || in_error != nil {
+		h3_exchange_free(x)
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+	x._upload = {
+		data           = x,
+		content_length = pushed_length,
+		next           = h3_upload_next,
+		trailers       = h3_upload_trailers,
+	}
+	x._sink = {
+		data  = x,
+		write = h3_sink_write,
+	}
+	x._request.upload = &x._upload
+	x._request.body_sink = &x._sink
+	x._request.max_response_bytes = p._config.max_response_bytes
+	x._request.qpack = p._config.qpack
+	x._request.ecn = p._config.ecn
+	h3_target_request(&x._target, &x._request)
+	if !http3.client_request_valid(x._request) {
+		h3_exchange_free(x)
+		return {kind = .Invalid_Config}
+	}
+
+	// A lane that serves the origin takes the request with no name resolved.
+	sync.lock(&p._mutex)
+	target := &x._target
+	hit := http3.pool_lookup(&p._pool, target.name, target.port, x._request, target.roots)
+	if hit {
+		e := http3.pool_exchange_begin(
+			&p._pool,
+			&x._px,
+			{port = target.port},
+			target.name,
+			x._request,
+			target.roots,
+			target.deadline,
+			true,
+			x,
+		)
+		if e == .None {
+			x._begun = true
+			x._state = .Running
+		} else if e != .Capacity {
+			sync.unlock(&p._mutex)
+			h3_exchange_free(x)
+			return h3_client_error(e)
+		}
+	}
+	sync.unlock(&p._mutex)
+	if x._begun {
+		return {}
+	}
+
+	if error := resolve_begin(&x._resolve, task, dial); error.kind != .None {
+		h3_exchange_free(x)
+		return error
+	}
+	x._resolving = true
+	x._state = .Resolving
+
+	return {}
+}
+
+// One resume of the exchange's task: resolves, then moves the exchange on
+// its lane until the lane's socket is empty, then waits on the socket and the
+// lane's next timer. .Done once the exchange ended (its response complete,
+// or failed): the rest of the body is read from the facade's buffer, with no
+// I/O. Return its result from the task's resume.
+h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
+	if x == nil || x._self != x {
+		return .Done
+	}
+	context.allocator = x._allocator
+
+	if x._state == .Resolving {
+		addresses, error := resolve_finish(&x._resolve)
+		if error.kind == .Pending {
+			if resolve_wait(&x._resolve).kind == .Pending {
+				return .Waiting
+			}
+			return .Yield
+		}
+		if error.kind == .None && len(addresses) == 0 {
+			error = {kind = .Network_Error}
+		}
+		if error.kind != .None {
+			h3_exchange_fail(x, error, .None)
+			return .Done
+		}
+		address := addresses[0]
+		resolve_end(&x._resolve)
+		x._resolving = false
+		p := x._pool
+		target := &x._target
+		sync.lock(&p._mutex)
+		e := http3.pool_exchange_begin(
+			&p._pool,
+			&x._px,
+			address,
+			target.name,
+			x._request,
+			target.roots,
+			target.deadline,
+			false,
+			x,
+		)
+		sync.unlock(&p._mutex)
+		if e != .None {
+			h3_exchange_fail(x, h3_client_error(e), e)
+			return .Done
+		}
+		x._begun = true
+		x._state = .Running
+	}
+	if x._state != .Running {
+		return .Done
+	}
+
+	p := x._pool
+	sync.lock(&p._mutex)
+	done, idle, e := http3.pool_exchange_step(&x._px)
+	c := x._px.client
+	if c != nil {
+		x._on_wire = x._on_wire || c.request_on_wire
+		if !x._head {
+			if status, ready := http3.client_response_status(c); ready {
+				h3_exchange_head(x, c, status)
+			}
+		}
+	}
+	if done {
+		if e == .None && c != nil {
+			h3_exchange_trailers(x, c)
+			x._in_end = true
+		}
+		http3.pool_exchange_end(&x._px)
+		x._begun = false
+		sync.unlock(&p._mutex)
+		h3_watch_close(&x._watch, &x._watched)
+		if e != .None {
+			h3_exchange_fail(x, h3_client_error(e), e)
+		}
+		x._state = .Done
+		return .Done
+	}
+	if !idle {
+		sync.unlock(&p._mutex)
+		return .Yield
+	}
+	if !x._watched {
+		if error := h3_watch_open(&x._watch, &x._watched, x._task, c); error.kind != .None {
+			if x._begun {
+				http3.pool_exchange_end(&x._px)
+				x._begun = false
+			}
+			sync.unlock(&p._mutex)
+			h3_exchange_fail(x, error, .None)
+			return .Done
+		}
+	}
+	wait, armed, write := http3.client_next_wait(c)
+	sync.unlock(&p._mutex)
+
+	return h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, {})
+}
+
+// Queues a prefix of data as request body and returns its length: as much as
+// the facade's buffer takes now. .Pending: the buffer is full (the exchange's
+// resume sends it). .Invalid_Config past the declared content length;
+// .Closed after h3_request_finish; the exchange's error once it failed.
+h3_request_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
+	if error := h3_exchange_check(x); error.kind != .None {
+		return 0, error
+	}
+	if x._error.kind != .None {
+		return 0, x._error
+	}
+	if x._finished || x._state == .Done {
+		return 0, {kind = .Closed}
+	}
+	if x._content_length >= 0 && i64(len(data)) > x._content_length - x._written {
+		return 0, {kind = .Invalid_Config}
+	}
+	n := copy(x._out[x._out_n:], data)
+	x._out_n += n
+	x._written += i64(n)
+	if n == 0 && len(data) > 0 {
+		return 0, {kind = .Pending}
+	}
+
+	return n, {}
+}
+
+// Ends the request body, with trailers (names lowercased, checked as HTTP
+// fields; nil for none). .Invalid_Config when the body is shorter than the
+// declared content length or a trailer is invalid.
+h3_request_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Error {
+	if error := h3_exchange_check(x); error.kind != .None {
+		return error
+	}
+	if x._error.kind != .None {
+		return x._error
+	}
+	if x._finished {
+		return {}
+	}
+	if x._content_length >= 0 && x._written != x._content_length {
+		return {kind = .Invalid_Config}
+	}
+	if len(trailers) > 0 {
+		bytes := 0
+		for header in trailers {
+			bytes += len(header.name)
+		}
+		fields, fields_error := make([]http3.Field, len(trailers), x._allocator)
+		names, names_error := make([]u8, bytes, x._allocator)
+		if fields_error != nil || names_error != nil {
+			delete(fields, x._allocator)
+			delete(names, x._allocator)
+			return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		}
+		used := 0
+		for header, i in trailers {
+			start := used
+			for c in transmute([]u8)header.name {
+				names[used] = c + 32 if c >= 'A' && c <= 'Z' else c
+				used += 1
+			}
+			name := string(names[start:used])
+			if !http.header_name_valid(name) || !http.header_value_valid(header.value) {
+				delete(fields, x._allocator)
+				delete(names, x._allocator)
+				return {kind = .Invalid_Config}
+			}
+			fields[i] = {name, header.value, false}
+		}
+		x._request_trailers, x._trailer_names = fields, names
+	}
+	x._finished = true
+
+	return {}
+}
+
+// The response head once it arrived. .Pending before it; the exchange's
+// error when it failed first.
+h3_response_head :: proc(x: ^H3_Exchange) -> (H3_Response, Error) {
+	if error := h3_exchange_check(x); error.kind != .None {
+		return {}, error
+	}
+	if x._head {
+		return x._response, {}
+	}
+	if x._error.kind != .None {
+		return {}, x._error
+	}
+	if x._state == .Done {
+		return {}, {kind = .Closed}
+	}
+
+	return {}, {kind = .Pending}
+}
+
+// Reads response body bytes into buffer and returns their count, decoded
+// when the response's coding is one the pool decodes. .Pending: nothing yet
+// (the exchange's resume brings more). .Peer_Closed: the body ended. The
+// exchange's error once it failed.
+h3_response_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
+	if error := h3_exchange_check(x); error.kind != .None {
+		return 0, error
+	}
+	if x._error.kind != .None {
+		return 0, x._error
+	}
+	if !x._head {
+		if x._state == .Done {
+			return 0, {kind = .Closed}
+		}
+		return 0, {kind = .Pending}
+	}
+	if x._decoding {
+		return h3_exchange_decode(x, buffer)
+	}
+	n := copy(buffer, x._in[x._in_at:x._in_n])
+	x._in_at += n
+	if n > 0 {
+		return n, {}
+	}
+	if x._in_end {
+		return 0, {kind = .Peer_Closed}
+	}
+	if len(buffer) == 0 {
+		return 0, {}
+	}
+
+	return 0, {kind = .Pending}
+}
+
+// The response trailers once the response completed; nil before or without
+// any. They live until h3_exchange_end.
+h3_response_trailers :: proc(x: ^H3_Exchange) -> []http.Header {
+	if h3_exchange_check(x).kind != .None {
+		return nil
+	}
+
+	return x._trailers
+}
+
+// Whether any request bytes may have reached the server, and whether the
+// response head arrived. Nothing on the wire means the request can be sent
+// again elsewhere.
+h3_exchange_sent :: proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: bool) {
+	if h3_exchange_check(x).kind != .None {
+		return false, false
+	}
+
+	return x._on_wire, x._head
+}
+
+// Why the exchange failed; zero while it has not.
+h3_exchange_failure :: proc(x: ^H3_Exchange) -> H3_Failure {
+	if h3_exchange_check(x).kind != .None {
+		return {}
+	}
+
+	return x._failure
+}
+
+// Abandons the exchange: a request still running is reset (CANCEL), its lane
+// given back, and later calls fail with .Cancelled. End it afterwards as
+// usual.
+h3_exchange_cancel :: proc(x: ^H3_Exchange) {
+	if h3_exchange_check(x).kind != .None || x._state == .Done {
+		return
+	}
+	h3_exchange_release(x)
+	h3_exchange_fail(x, {kind = .Cancelled}, .Cancelled)
+}
+
+// Frees the exchange on its task (cancelling it first when it still runs).
+// x is zero after it.
+h3_exchange_end :: proc(x: ^H3_Exchange) {
+	if x == nil || x._self != x {
+		return
+	}
+	h3_exchange_release(x)
+	h3_exchange_free(x)
+}
+
+// Opens an RFC 9220 tunnel on p from task: an extended CONNECT with
+// :protocol protocol (a token such as "websocket") to authority and path,
+// with headers (lowercased and checked as in http.request_fields). dial as in
+// h3_exchange_begin; its deadline bounds the open, not the open tunnel. The
+// task then returns h3_tunnel_resume on every resume; h3_tunnel_response
+// gives the answer once it came. The lane's server must enable the CONNECT
+// protocol (RFC 9220), or the tunnel fails .Invalid_Config.
+h3_tunnel_open :: proc(
+	p: ^H3_Pool,
+	t: ^H3_Client_Tunnel,
+	task: ^Task,
+	authority, path, protocol: string,
+	headers: []http.Header,
+	dial: Dial_Config,
+) -> Error {
+	if p == nil || p._self != p || t == nil || task == nil || task.runtime == nil || protocol == "" {
+		return {kind = .Invalid_Config}
+	}
+	if t._self != nil {
+		return {kind = .Already_Initialized}
+	}
+	if !is_current_task(task) {
+		return {kind = .Wrong_Task}
+	}
+	t^ = {
+		_self      = t,
+		_pool      = p,
+		_task      = task,
+		_runtime   = task.runtime,
+		_allocator = p._allocator,
+		_readiness = {readable = -1},
+	}
+	context.allocator = t._allocator
+	if error := h3_target_init(&t._target, p, task.runtime, dial); error.kind != .None {
+		t^ = {}
+		return error
+	}
+	url := strings.concatenate({"https://", authority, path}, context.temp_allocator)
+	request := http.Request {
+		method  = .GET,
+		url     = url,
+		headers = headers,
+	}
+	if built := h3_target_fields(&t._target, request, -1, protocol, ""); built.kind != .None {
+		t._failure.http = built
+		h3_tunnel_free(t)
+		return {kind = .Invalid_Config}
+	}
+	connect, connect_error := new(http3.Client_Connect, t._allocator)
+	if connect_error != nil {
+		h3_tunnel_free(t)
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+	}
+	t._connect = connect
+	t._request.qpack = p._config.qpack
+	t._request.ecn = p._config.ecn
+	h3_target_request(&t._target, &t._request)
+
+	sync.lock(&p._mutex)
+	target := &t._target
+	if http3.pool_lookup(&p._pool, target.name, target.port, t._request, target.roots, true) {
+		e := http3.pool_connect_begin(
+			&p._pool,
+			{port = target.port},
+			target.name,
+			t._request,
+			target.roots,
+			target.deadline,
+			t._connect,
+			true,
+			t,
+		)
+		if e == .None {
+			t._state = .Running
+		} else if e != .Capacity {
+			sync.unlock(&p._mutex)
+			h3_tunnel_free(t)
+			return h3_client_error(e)
+		}
+	}
+	sync.unlock(&p._mutex)
+	if t._state == .Running {
+		return {}
+	}
+
+	if error := resolve_begin(&t._resolve, task, dial); error.kind != .None {
+		h3_tunnel_free(t)
+		return error
+	}
+	t._resolving = true
+	t._state = .Resolving
+
+	return {}
+}
+
+// One resume of the tunnel's task: resolves, opens, then moves the tunnel's
+// lane on, runs the attached step (on readiness changes and at the deadline
+// of h3_tunnel_wake_at) and waits on the lane's socket and timers. .Done once
+// the tunnel closed (both sides finished, a reset, or a failure: see
+// h3_tunnel_read); everything it held is freed by then.
+h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
+	if t == nil || t._self != t {
+		return .Done
+	}
+	context.allocator = t._allocator
+
+	if t._state == .Resolving {
+		addresses, error := resolve_finish(&t._resolve)
+		if error.kind == .Pending {
+			if resolve_wait(&t._resolve).kind == .Pending {
+				return .Waiting
+			}
+			return .Yield
+		}
+		if error.kind == .None && len(addresses) == 0 {
+			error = {kind = .Network_Error}
+		}
+		if error.kind != .None {
+			h3_tunnel_close(t, error, .None)
+			return .Done
+		}
+		address := addresses[0]
+		resolve_end(&t._resolve)
+		t._resolving = false
+		p := t._pool
+		target := &t._target
+		sync.lock(&p._mutex)
+		e := http3.pool_connect_begin(
+			&p._pool,
+			address,
+			target.name,
+			t._request,
+			target.roots,
+			target.deadline,
+			t._connect,
+			false,
+			t,
+		)
+		sync.unlock(&p._mutex)
+		if e != .None {
+			h3_tunnel_close(t, h3_client_error(e), e)
+			return .Done
+		}
+		t._state = .Running
+	}
+	if t._state != .Running {
+		return .Done
+	}
+
+	for pass in 0 ..< H3_PASSES {
+		p := t._pool
+		sync.lock(&p._mutex)
+		ready, idle, e := http3.client_connect_poll(t._connect, t._target.deadline)
+		if ready && t._headers == nil && t._status == 0 {
+			h3_tunnel_head(t)
+		}
+		if e != .None {
+			sync.unlock(&p._mutex)
+			h3_tunnel_close(t, h3_client_error(e), e)
+			return .Done
+		}
+		readiness: H3_Readiness
+		ended := false
+		if ready {
+			stream := http3.client_connect_stream(t._connect)
+			readable, writable, remote_fin, cancelled := http3.connect_stream_status(stream)
+			if t._finished {
+				writable = 0
+			}
+			readiness = {readable, writable, remote_fin, cancelled, false}
+			ended = cancelled || stream.fin_sent && remote_fin && readable == 0
+		}
+		sync.unlock(&p._mutex)
+
+		if ready {
+			if t._wake_at != {} && deadline_expired(t._runtime, t._wake_at) {
+				t._wake_at = {}
+				t._step_again = true
+			}
+			changed := readiness != t._readiness
+			t._readiness = readiness
+			if t._step != nil && !t._step_done && (changed || t._step_again || ended) {
+				t._step_again = false
+				for call in 0 ..< H3_HANDLER_YIELDS {
+					result := t._step(t, t._step_user)
+					if t._self != t {
+						// The step reset the tunnel.
+						return .Done
+					}
+					if result == .Done {
+						t._step_done = true
+						_ = h3_client_tunnel_finish(t)
+						break
+					}
+					if result == .Waiting {
+						break
+					}
+					if call == H3_HANDLER_YIELDS - 1 {
+						t._step_again = true
+					}
+				}
+			}
+			if ended {
+				error := Error{}
+				failure := http3.Client_Error.None
+				if readiness.cancelled {
+					error = {kind = .Cancelled}
+					failure = .Cancelled
+				}
+				h3_tunnel_close(t, error, failure)
+				return .Done
+			}
+		}
+		if !idle || t._step_again {
+			if pass == H3_PASSES - 1 {
+				return .Yield
+			}
+			continue
+		}
+
+		sync.lock(&p._mutex)
+		c := t._connect.owner
+		if c == nil {
+			sync.unlock(&p._mutex)
+			continue
+		}
+		if !t._watched {
+			if error := h3_watch_open(&t._watch, &t._watched, t._task, c); error.kind != .None {
+				sync.unlock(&p._mutex)
+				h3_tunnel_close(t, error, .None)
+				return .Done
+			}
+		}
+		wait, armed, write := http3.client_next_wait(c)
+		sync.unlock(&p._mutex)
+
+		return h3_wait(t._runtime, t._watch, t._watched, wait, armed, write, t._wake_at)
+	}
+
+	return .Yield
+}
+
+// The server's answer to the tunnel: its status and regular fields
+// (lowercase), once it came; 0 and nil before. They live until the tunnel
+// closes.
+h3_tunnel_response :: proc(t: ^H3_Client_Tunnel) -> (status: int, headers: []http.Header) {
+	if t == nil {
+		return 0, nil
+	}
+	if t._self != t {
+		// Closed: the status stays, the fields went with the tunnel.
+		return t._status, nil
+	}
+
+	return t._status, t._headers
+}
+
+// Why the tunnel failed; zero while it has not.
+h3_client_tunnel_failure :: proc(t: ^H3_Client_Tunnel) -> H3_Failure {
+	if t == nil {
+		return {}
+	}
+
+	return t._failure
+}
+
+// Reads tunnel bytes into buffer. .Pending: nothing buffered yet (also while
+// the tunnel opens). .Peer_Closed: the peer finished. .Cancelled: the peer
+// reset the stream. .Closed: the tunnel closed here.
+h3_client_tunnel_read :: proc(t: ^H3_Client_Tunnel, buffer: []u8) -> (int, Error) {
+	stream, error := h3_client_tunnel_stream(t)
+	if error.kind != .None {
+		return 0, error
+	}
+	p := t._pool
+	sync.lock(&p._mutex)
+	n, status := http3.connect_read(stream, buffer)
+	sync.unlock(&p._mutex)
+	if status == .End {
+		// The peer's end, whether or not this side finished.
+		return 0, {kind = .Peer_Closed}
+	}
+
+	return n, h3_client_tunnel_error(t, status)
+}
+
+// Queues a prefix of data on the tunnel and returns its length, as
+// h3_server_tunnel_write does.
+h3_client_tunnel_write :: proc(t: ^H3_Client_Tunnel, data: []u8) -> (int, Error) {
+	stream, error := h3_client_tunnel_stream(t)
+	if error.kind != .None {
+		return 0, error
+	}
+	if t._finished {
+		return 0, {kind = .Closed}
+	}
+	p := t._pool
+	sync.lock(&p._mutex)
+	defer sync.unlock(&p._mutex)
+	total := 0
+	for total < len(data) {
+		n, status := http3.connect_write(stream, data[total:])
+		if status == .Pending || (status == .None && n == 0) {
+			break
+		}
+		if status != .None {
+			if total > 0 {
+				break
+			}
+			return 0, h3_client_tunnel_error(t, status)
+		}
+		total += n
+	}
+	if total == 0 && len(data) > 0 {
+		return 0, {kind = .Pending}
+	}
+
+	return total, {}
+}
+
+// Ends the tunnel's output with FIN once the queued bytes left; reading goes
+// on until the peer finishes too.
+h3_client_tunnel_finish :: proc(t: ^H3_Client_Tunnel) -> Error {
+	stream, error := h3_client_tunnel_stream(t)
+	if error.kind != .None {
+		return error
+	}
+	if t._finished {
+		return {}
+	}
+	p := t._pool
+	sync.lock(&p._mutex)
+	status := http3.connect_finish(stream)
+	sync.unlock(&p._mutex)
+	if status != .None {
+		return h3_client_tunnel_error(t, status)
+	}
+	t._finished = true
+
+	return {}
+}
+
+// Resets the tunnel's stream with code and closes the tunnel at once: its
+// lane is given back and everything it held freed (call it from on_cancel
+// too). Unread input is dropped.
+h3_client_tunnel_reset :: proc(t: ^H3_Client_Tunnel, code: u64) {
+	if t == nil || t._self != t || !is_current_task(t._task) {
+		return
+	}
+	if t._connect != nil && t._state == .Running {
+		p := t._pool
+		sync.lock(&p._mutex)
+		http3.connect_reset_code(http3.client_connect_stream(t._connect), code)
+		sync.unlock(&p._mutex)
+	}
+	t._reset_sent = true
+	h3_tunnel_close(t, {kind = .Closed}, .Cancelled)
+}
+
+// The input buffered and not yet read, and whether the peer finished after it.
+h3_client_tunnel_readable :: proc(t: ^H3_Client_Tunnel) -> (bytes: int, remote_fin: bool) {
+	stream, error := h3_client_tunnel_stream(t)
+	if error.kind != .None {
+		return 0, false
+	}
+	p := t._pool
+	sync.lock(&p._mutex)
+	readable, _, fin, _ := http3.connect_stream_status(stream)
+	sync.unlock(&p._mutex)
+
+	return readable, fin
+}
+
+// The bytes h3_tunnel_write takes now; 0 before the tunnel opened and once
+// its output ended.
+h3_client_tunnel_writable :: proc(t: ^H3_Client_Tunnel) -> int {
+	stream, error := h3_client_tunnel_stream(t)
+	if error.kind != .None || t._finished {
+		return 0
+	}
+	p := t._pool
+	sync.lock(&p._mutex)
+	_, writable, _, _ := http3.connect_stream_status(stream)
+	sync.unlock(&p._mutex)
+
+	return writable
+}
+
+// Attaches step: h3_tunnel_resume runs it on the tunnel's task whenever the
+// tunnel's readiness changes, at its h3_tunnel_wake_at deadline, and once
+// more when the tunnel closes. Nil detaches.
+h3_client_tunnel_attach :: proc(t: ^H3_Client_Tunnel, step: H3_Client_Tunnel_Step, user: rawptr) {
+	if t == nil || t._self != t {
+		return
+	}
+	t._step, t._step_user = step, user
+	t._step_done = false
+	t._step_again = true
+}
+
+// Steps the tunnel at deadline even when nothing else changes: its resume
+// sleeps no later than it, then runs the attached step and clears it. A zero
+// Deadline clears it; one already past steps the tunnel on the next resume.
+h3_client_tunnel_wake_at :: proc(t: ^H3_Client_Tunnel, deadline: Deadline) {
+	if t == nil || t._self != t {
+		return
+	}
+	t._wake_at = deadline
+	if deadline != {} && deadline_expired(t._runtime, deadline) {
+		t._step_again = true
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Internals.
+
+// Request body bytes the facade buffers ahead of the lane, and response body
+// bytes it buffers ahead of h3_response_read.
+@(private)
+H3_UPLOAD_BUFFER :: 16 * 1024
+@(private)
+H3_RESPONSE_BUFFER :: 64 * 1024
+// Fields one request carries (the capsule takes 60 besides the pseudo-fields).
+@(private)
+H3_REQUEST_FIELDS :: 64
+@(private)
+H3_REQUEST_NAMES :: 8 * 1024
+
+@(private)
+H3_Client_State :: enum {
+	Idle,
+	Resolving,
+	Running,
+	Done,
+}
+
+// Where an exchange or tunnel goes, and its request's strings and fields,
+// copied out of the caller's memory.
+@(private)
+H3_Target :: struct {
+	name:     string,
+	port:     int,
+	deadline: time.Time,
+	roots:    []^x509.Certificate,
+	tls:      Dial_TLS,
+	storage:  []u8,
+	fields:   []http3.Field,
+	method:   string,
+	path:     string,
+	authority: string,
+	protocol: string,
+}
+
+// The dial settings an exchange or tunnel needs: server name, port, deadline
+// and roots (the pool's system roots when dial.tls.roots is nil).
+@(private)
+h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> Error {
+	if dial.deadline == {} || !deadline_valid(r, dial.deadline) || dial.port <= 0 || dial.port > 65535 || dial.host == "" {
+		return {kind = .Invalid_Config}
+	}
+	settings := dial.tls.? or_else Dial_TLS{}
+	name := settings.server_name if settings.server_name != "" else dial.host
+	if len(name) > 256 {
+		return {kind = .Invalid_Config}
+	}
+	target.tls = settings
+	target.port = dial.port
+	target.deadline = deadline_to_time(r, dial.deadline)
+	if settings.roots != nil {
+		target.roots = settings.roots.roots[:settings.roots.count]
+	} else {
+		sync.lock(&p._mutex)
+		if !p._have_system_roots {
+			if root_pool_load_system(&p._system_roots) == nil {
+				p._have_system_roots = true
+			}
+		}
+		if p._have_system_roots {
+			target.roots = p._system_roots.roots[:p._system_roots.count]
+		}
+		sync.unlock(&p._mutex)
+	}
+	// The name is copied with the fields (h3_target_fields).
+	target.name = name
+
+	return {}
+}
+
+// Builds the request's field section with http.request_fields (plus
+// accept-encoding when accept is set and the request has none) and copies
+// the pseudo-fields, the name and every field into target.storage.
+@(private)
+h3_target_fields :: proc(
+	target: ^H3_Target,
+	request: http.Request,
+	content_length: i64,
+	protocol: string,
+	accept: string,
+) -> http.Error {
+	headers: [H3_REQUEST_FIELDS]http.Header
+	scratch: [H3_REQUEST_NAMES]u8
+	count, error := http.request_fields(request, scratch[:], headers[:H3_REQUEST_FIELDS - 1], content_length, protocol)
+	if error.kind != .None {
+		return error
+	}
+	if accept != "" {
+		present := false
+		for header in headers[:count] {
+			if header.name == "accept-encoding" {
+				present = true
+				break
+			}
+		}
+		if !present {
+			headers[count] = {"accept-encoding", accept}
+			count += 1
+		}
+	}
+	bytes := len(target.name)
+	for header in headers[:count] {
+		bytes += len(header.name) + len(header.value)
+	}
+	storage, storage_error := make([]u8, bytes, context.allocator)
+	fields, fields_error := make([]http3.Field, count, context.allocator)
+	if storage_error != nil || fields_error != nil {
+		delete(storage)
+		delete(fields)
+		return {kind = .Allocation_Failed, allocation = .Out_Of_Memory}
+	}
+	at := 0
+	clone :: proc(storage: []u8, at: ^int, value: string) -> string {
+		start := at^
+		at^ += copy(storage[start:], value)
+		return string(storage[start:at^])
+	}
+	target.name = clone(storage, &at, target.name)
+	regular := 0
+	for header in headers[:count] {
+		name := clone(storage, &at, header.name)
+		value := clone(storage, &at, header.value)
+		switch name {
+		case ":method":
+			target.method = value
+		case ":path":
+			target.path = value
+		case ":authority":
+			target.authority = value
+		case ":protocol":
+			target.protocol = value
+		case ":scheme":
+			if value != "https" {
+				delete(storage)
+				delete(fields)
+				return {kind = .Invalid_URL}
+			}
+		case:
+			fields[regular] = {
+				name          = name,
+				value         = value,
+				never_indexed = name == "authorization" || name == "proxy-authorization" || name == "cookie",
+			}
+			regular += 1
+		}
+	}
+	target.storage = storage
+	target.fields = fields[:regular]
+
+	return {}
+}
+
+// Fills the capsule request from target.
+@(private)
+h3_target_request :: proc(target: ^H3_Target, request: ^http3.Client_Request) {
+	request.method = target.method
+	request.target = target.path
+	request.authority = target.authority
+	request.protocol = target.protocol
+	request.headers = target.fields
+	request.client_credentials = target.tls.client_credentials
+	request.session_cache = target.tls.session_cache
+}
+
+@(private)
+h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
+	delete(target.storage, allocator)
+	delete(target.fields, allocator)
+	target^ = {}
+}
+
+// The exchange's fields; the length the capsule announces (-1: none).
+@(private)
+h3_exchange_fields :: proc(x: ^H3_Exchange, request: http.Request, content_length: i64) -> (i64, http.Error) {
+	accept := h2_accept_encoding(x._pool._config.decode)
+	if error := h3_target_fields(&x._target, request, content_length, "", accept); error.kind != .None {
+		return -1, error
+	}
+	for field in x._target.fields {
+		if field.name == "content-length" {
+			return content_length, {}
+		}
+	}
+
+	return -1, {}
+}
+
+// A capsule error as the runtime's Error.
+@(private)
+h3_client_error :: proc(e: http3.Client_Error) -> Error {
+	switch e {
+	case .None:
+		return {}
+	case .Deadline:
+		return {kind = .Timeout}
+	case .Invalid_Request, .Source:
+		return {kind = .Invalid_Config}
+	case .Cancelled:
+		return {kind = .Cancelled}
+	case .Capacity, .Body_Limit:
+		return {kind = .Capacity}
+	case .Network, .Certificate, .Protocol, .Request_Rejected:
+	}
+
+	return {kind = .Network_Error}
+}
+
+@(private)
+h3_exchange_check :: proc(x: ^H3_Exchange) -> Error {
+	if x == nil || x._self != x {
+		return {kind = .Invalid_Config}
+	}
+	if !is_current_task(x._task) {
+		return {kind = .Wrong_Task}
+	}
+
+	return {}
+}
+
+// Records the exchange's first failure.
+@(private)
+h3_exchange_fail :: proc(x: ^H3_Exchange, error: Error, client: http3.Client_Error) {
+	if x._error.kind == .None {
+		x._error = error
+		x._failure.client = client
+		x._failure.not_processed = client == .Request_Rejected || !x._on_wire
+	}
+	if x._resolving {
+		resolve_end(&x._resolve)
+		x._resolving = false
+	}
+	x._state = .Done
+}
+
+// Gives the lane back (cancelling a running request) and closes the watch.
+@(private)
+h3_exchange_release :: proc(x: ^H3_Exchange) {
+	if x._begun {
+		p := x._pool
+		sync.lock(&p._mutex)
+		http3.pool_exchange_end(&x._px)
+		sync.unlock(&p._mutex)
+		x._begun = false
+	}
+	h3_watch_close(&x._watch, &x._watched)
+	if x._resolving {
+		resolve_end(&x._resolve)
+		x._resolving = false
+	}
+}
+
+@(private)
+h3_exchange_free :: proc(x: ^H3_Exchange) {
+	allocator := x._allocator
+	if x._resolving {
+		resolve_end(&x._resolve)
+	}
+	if x._decoding {
+		body_decoder_destroy(&x._decoder)
+	}
+	h3_target_free(&x._target, allocator)
+	delete(x._out, allocator)
+	delete(x._in, allocator)
+	delete(x._request_trailers, allocator)
+	delete(x._trailer_names, allocator)
+	delete(x._response.headers, allocator)
+	delete(x._header_storage, allocator)
+	delete(x._trailers, allocator)
+	delete(x._trailer_storage, allocator)
+	x^ = {}
+}
+
+// Copies the response head out of the lane, and sets up decoding.
+@(private)
+h3_exchange_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
+	headers, storage, ok := h3_lane_fields(c, http3.client_response_field, x._allocator)
+	if !ok {
+		h3_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, .None)
+		return
+	}
+	x._head = true
+	x._header_storage = storage
+	x._response = {
+		status         = status,
+		headers        = headers,
+		content_length = -1,
+	}
+	for header in headers {
+		if header.name == "content-length" {
+			if value, valid := strconv.parse_i64_of_base(header.value, 10); valid && value >= 0 {
+				x._response.content_length = value
+			}
+		}
+	}
+	method := "HEAD" if x._method == .HEAD else ""
+	decode := x._pool._config.decode
+	if decode == {} || !http.response_body_allowed(status, method) {
+		return
+	}
+	for header in headers {
+		if header.name != "content-encoding" {
+			continue
+		}
+		coding, known := http.content_encoding_parse(header.value)
+		if !known || coding == .Identity || coding not_in decode {
+			break
+		}
+		limit := u64(x._pool._config.max_response_bytes)
+		config := Body_Decoder_Config {
+			coding            = coding,
+			max_encoded_bytes = limit,
+			max_decoded_bytes = limit,
+			allocator         = x._allocator,
+		}
+		if error := body_decoder_init(&x._decoder, config); error.kind != .None {
+			h3_exchange_fail(x, error, .None)
+			return
+		}
+		x._decoding = true
+		x._response.coding = coding
+		x._response.content_length = -1
+		break
+	}
+}
+
+@(private)
+h3_exchange_trailers :: proc(x: ^H3_Exchange, c: ^http3.Client) {
+	if _, have := http3.client_trailer_field(c, 0); !have {
+		return
+	}
+	trailers, storage, ok := h3_lane_fields(c, http3.client_trailer_field, x._allocator)
+	if ok {
+		x._trailers, x._trailer_storage = trailers, storage
+	}
+}
+
+// A copy of a lane's response fields or trailers in one block.
+@(private)
+h3_lane_fields :: proc(
+	c: ^http3.Client,
+	field: proc(c: ^http3.Client, index: int) -> (http3.Field, bool),
+	allocator: mem.Allocator,
+) -> (
+	[]http.Header,
+	[]u8,
+	bool,
+) {
+	count, bytes := 0, 0
+	for {
+		f, have := field(c, count)
+		if !have {
+			break
+		}
+		count += 1
+		bytes += len(f.name) + len(f.value)
+	}
+	headers, headers_error := make([]http.Header, count, allocator)
+	storage, storage_error := make([]u8, bytes, allocator)
+	if headers_error != nil || storage_error != nil {
+		delete(headers, allocator)
+		delete(storage, allocator)
+		return nil, nil, false
+	}
+	at := 0
+	for i in 0 ..< count {
+		f, _ := field(c, i)
+		name_at := at
+		at += copy(storage[at:], f.name)
+		value_at := at
+		at += copy(storage[at:], f.value)
+		headers[i] = {string(storage[name_at:value_at]), string(storage[value_at:at])}
+	}
+
+	return headers, storage, true
+}
+
+// Decodes buffered response bytes into buffer.
+@(private)
+h3_exchange_decode :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
+	read := 0
+	for read < len(buffer) && !x._decode_done {
+		input := x._in[x._in_at:x._in_n]
+		if len(input) == 0 && !x._in_end {
+			break
+		}
+		r := body_decoder_step(&x._decoder, input, buffer[read:], x._in_end)
+		if r.err != .None {
+			x._failure.decode = r.err
+			x._failure.http = {kind = .Content_Decoding_Failed}
+			h3_exchange_release(x)
+			h3_exchange_fail(x, {kind = .Network_Error}, .None)
+			return 0, x._error
+		}
+		x._in_at += r.consumed
+		read += r.produced
+		if r.status == .Done {
+			x._decode_done = true
+		} else if r.consumed == 0 && r.produced == 0 {
+			break
+		}
+	}
+	if x._decode_done && x._in_at < x._in_n {
+		// Bytes after the end of the coded body.
+		x._failure.http = {kind = .Content_Decoding_Failed}
+		h3_exchange_release(x)
+		h3_exchange_fail(x, {kind = .Network_Error}, .None)
+		return 0, x._error
+	}
+	if read > 0 {
+		return read, {}
+	}
+	if x._decode_done && x._in_end {
+		return 0, {kind = .Peer_Closed}
+	}
+	if len(buffer) == 0 {
+		return 0, {}
+	}
+
+	return 0, {kind = .Pending}
+}
+
+// Upload_Source.next: the buffered body, then End once finished.
+@(private)
+h3_upload_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Upload_Status) {
+	x := cast(^H3_Exchange)data
+	n := copy(dst, x._out[:x._out_n])
+	if n > 0 {
+		copy(x._out, x._out[n:x._out_n])
+		x._out_n -= n
+		return n, .Data
+	}
+	if x._finished {
+		return 0, .End
+	}
+
+	return 0, .Pending
+}
+
+@(private)
+h3_upload_trailers :: proc(data: rawptr) -> []http3.Field {
+	x := cast(^H3_Exchange)data
+
+	return x._request_trailers
+}
+
+// Body_Sink.write: response bytes into the buffer, Pending while it is full.
+@(private)
+h3_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Body_Status) {
+	x := cast(^H3_Exchange)data
+	if final {
+		x._in_end = true
+		return 0, .Ready
+	}
+	if x._in_at > 0 {
+		copy(x._in, x._in[x._in_at:x._in_n])
+		x._in_n -= x._in_at
+		x._in_at = 0
+	}
+	room := len(x._in) - x._in_n
+	if len(chunk) == 0 {
+		return 0, .Ready if room > 0 else .Pending
+	}
+	n := copy(x._in[x._in_n:], chunk)
+	x._in_n += n
+	if n < len(chunk) {
+		return n, .Pending
+	}
+
+	return n, .Ready
+}
+
+// Dups the lane's socket for task to wait on.
+@(private)
+h3_watch_open :: proc(watch: ^Datagram_Socket, watched: ^bool, task: ^Task, c: ^http3.Client) -> Error {
+	socket, ok := http3.client_socket(c)
+	if !ok {
+		return {kind = .Closed}
+	}
+	dup, duplicated := h3_duplicate(socket)
+	if !duplicated {
+		return {kind = .System_Error}
+	}
+	adopted, error := adopt_udp(task.runtime, task, dup)
+	if error.kind != .None {
+		return error
+	}
+	watch^ = adopted
+	watched^ = true
+
+	return {}
+}
+
+@(private)
+h3_watch_close :: proc(watch: ^Datagram_Socket, watched: ^bool) {
+	if watched^ {
+		_ = close(watch^)
+		watch^ = {}
+		watched^ = false
+	}
+}
+
+// Waits on the lane's socket (and for write while it holds a datagram) until
+// its next timer or extra, whichever is earlier.
+@(private)
+h3_wait :: proc(
+	r: ^Runtime,
+	watch: Datagram_Socket,
+	watched: bool,
+	wait: time.Duration,
+	armed, write: bool,
+	extra: Deadline,
+) -> Resume_Result {
+	deadline := extra
+	if armed {
+		timer := deadline_after(r, wait)
+		if deadline == {} || timer.at < deadline.at {
+			deadline = timer
+		}
+	}
+	if !watched {
+		if deadline != {} {
+			if sleep_until(r, deadline).kind == .Pending {
+				return .Waiting
+			}
+		}
+		return .Yield
+	}
+	#partial switch wait_datagram(watch, true, write, deadline).kind {
+	case .Pending:
+		return .Waiting
+	}
+
+	return .Yield
+}
+
+// The server's answer, copied out of the tunnel.
+@(private)
+h3_tunnel_head :: proc(t: ^H3_Client_Tunnel) {
+	status, fields := http3.client_connect_headers(t._connect)
+	t._status = status
+	bytes := 0
+	for f in fields {
+		bytes += len(f.name) + len(f.value)
+	}
+	headers, headers_error := make([]http.Header, len(fields), t._allocator)
+	storage, storage_error := make([]u8, bytes, t._allocator)
+	if headers_error != nil || storage_error != nil {
+		delete(headers, t._allocator)
+		delete(storage, t._allocator)
+		return
+	}
+	at := 0
+	for f, i in fields {
+		name_at := at
+		at += copy(storage[at:], f.name)
+		value_at := at
+		at += copy(storage[at:], f.value)
+		headers[i] = {string(storage[name_at:value_at]), string(storage[value_at:at])}
+	}
+	t._headers, t._header_storage = headers, storage
+}
+
+// The open tunnel's stream, on its task.
+@(private)
+h3_client_tunnel_stream :: proc(t: ^H3_Client_Tunnel) -> (^http3.Connect_Stream, Error) {
+	if t == nil {
+		return nil, {kind = .Invalid_Config}
+	}
+	if t._self != t || t._state == .Done {
+		if t._error.kind != .None {
+			return nil, t._error
+		}
+		return nil, {kind = .Closed}
+	}
+	if !is_current_task(t._task) {
+		return nil, {kind = .Wrong_Task}
+	}
+	if t._state != .Running || t._connect == nil || t._connect.opening || !t._connect.ready {
+		return nil, {kind = .Pending}
+	}
+
+	return http3.client_connect_stream(t._connect), {}
+}
+
+@(private)
+h3_client_tunnel_error :: proc(t: ^H3_Client_Tunnel, status: http3.Connect_IO_Status) -> Error {
+	switch status {
+	case .None:
+		return {}
+	case .Pending:
+		return {kind = .Pending}
+	case .End:
+		if t._finished {
+			return {kind = .Closed}
+		}
+		return {kind = .Peer_Closed}
+	case .Cancelled:
+		if t._reset_sent {
+			return {kind = .Closed}
+		}
+		return {kind = .Cancelled}
+	case .Failed:
+	}
+
+	return {kind = .Closed}
+}
+
+// Closes the tunnel: a tunnel that finished both ways leaves its lane
+// quietly, any other is reset; the step runs once more; everything is freed.
+// Later calls see error (.Closed for a clean end), and t keeps only that.
+@(private)
+h3_tunnel_close :: proc(t: ^H3_Client_Tunnel, error: Error, client: http3.Client_Error) {
+	p := t._pool
+	if t._connect != nil && t._state == .Running {
+		sync.lock(&p._mutex)
+		if t._connect.owner != nil {
+			stream := http3.client_connect_stream(t._connect)
+			if stream.fin_sent && stream.remote_fin {
+				http3.client_connect_detach(t._connect)
+			} else {
+				http3.client_connect_abort(t._connect)
+			}
+		} else {
+			http3.client_connect_release(t._connect)
+		}
+		sync.unlock(&p._mutex)
+	}
+	final := error
+	if final.kind == .None {
+		final = {kind = .Closed}
+	}
+	t._state = .Done
+	t._error = final
+	t._failure.client = client
+	t._failure.not_processed = client == .Request_Rejected
+	if t._step != nil && !t._step_done {
+		t._step_done = true
+		_ = t._step(t, t._step_user)
+	}
+	failure, status := t._failure, t._status
+	h3_tunnel_free(t)
+	t._error = final
+	t._failure = failure
+	t._status = status
+}
+
+@(private)
+h3_tunnel_free :: proc(t: ^H3_Client_Tunnel) {
+	allocator := t._allocator
+	h3_watch_close(&t._watch, &t._watched)
+	if t._resolving {
+		resolve_end(&t._resolve)
+	}
+	if t._connect != nil {
+		free(t._connect, allocator)
+	}
+	h3_target_free(&t._target, allocator)
+	delete(t._headers, allocator)
+	delete(t._header_storage, allocator)
+	t^ = {}
+}
