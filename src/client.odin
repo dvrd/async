@@ -50,7 +50,9 @@ CLIENT_CLOSE_TIMEOUT :: 5 * time.Second
 Client_Config :: struct {
 	// Where the origin is: host, port, DNS, the address policy and TLS. Nil
 	// tls dials cleartext. The deadline is ignored (dial_timeout bounds each
-	// dial) and tls.alpn is set from protocols.
+	// dial), tls.alpn is set from protocols, and dns_ids is ignored: every
+	// dial draws fresh query IDs (Dial_Config.dns_ids), so a long-lived
+	// client never repeats them.
 	dial:            Dial_Config,
 	// Bounds each dial. Zero is CLIENT_DEFAULT_DIAL_TIMEOUT.
 	dial_timeout:    time.Duration,
@@ -827,6 +829,8 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.allocator = context.allocator
 	}
 	result.dial.deadline = {}
+	// Each dial draws its own query IDs.
+	result.dial.dns_ids = nil
 	valid :=
 		result.dial.host != "" &&
 		result.dial.port > 0 &&

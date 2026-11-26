@@ -9,6 +9,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:mem"
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -759,4 +760,66 @@ client_dials_past_a_goaway :: proc(t: ^testing.T) {
 	testing.expectf(t, conns >= 2, "connections: %d", conns)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
+}
+
+// Two dials from one Client resolve its host through a nameserver that never
+// answers: each sends its query with a fresh ID, not the same one from
+// Client_Config.dial.dns_ids every time (a long-lived client would otherwise
+// repeat its query IDs, which helps an off-path spoofer).
+@(test)
+client_dials_with_fresh_dns_ids :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	us_runtime(&r)
+	nameserver, bound := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(bound == nil)
+	defer net.close(nameserver)
+	endpoint, named := net.bound_endpoint(nameserver)
+	assert(named == nil)
+	servers := []net.Endpoint{endpoint}
+	ids := []u16{0x1111, 0x2222, 0x3333, 0x4444}
+	dial := async.Dial_Config {
+		host                = "fresh-ids.test",
+		port                = 80,
+		nameservers         = servers,
+		dns_ids             = ids,
+		dns_rounds          = 1,
+		dns_attempt_timeout = 100 * time.Millisecond,
+		family              = async.DNS_Family.A_Only,
+	}
+	configs := [?]async.Client_Config{{dial = dial, protocols = {.HTTP1}, dial_timeout = 300 * time.Millisecond}}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/", timeout = 5 * time.Second, after = 1},
+	}
+	run := UC_Runner {
+		port      = 80,
+		configs   = configs[:],
+		jobs      = jobs[:],
+		cleartext = true,
+	}
+	uc_run(t, &run, &r)
+	for &j, i in jobs {
+		testing.expectf(t, j.error.kind != .None, "request %d failed with its dial: %v", i, j.error)
+	}
+	uc_free(&run)
+	end_runtime(t, &r)
+
+	// The queries wait in the nameserver's socket.
+	assert(net.set_blocking(nameserver, false) == nil)
+	seen: [dynamic]u16
+	defer delete(seen)
+	for _ in 0 ..< 16 {
+		packet: [512]u8
+		n, _, error := net.recv_udp(nameserver, packet[:])
+		if error != nil || n < 12 {
+			break
+		}
+		append(&seen, u16(packet[0]) << 8 | u16(packet[1]))
+	}
+	testing.expectf(t, len(seen) >= 2, "queries: %v", seen[:])
+	if len(seen) >= 2 {
+		testing.expectf(t, seen[0] != seen[1], "both dials sent query ID %4x", seen[0])
+	}
 }

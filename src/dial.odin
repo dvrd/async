@@ -3,6 +3,7 @@ package async
 // Dialing: DNS, an address policy, TCP connect and an optional TLS client
 // handshake, all non-blocking, as one Stream.
 
+import "core:crypto"
 import "core:mem"
 import "core:net"
 import "core:time"
@@ -35,9 +36,11 @@ Dial_Config :: struct {
 	port:                int,
 	// Bounds DNS, connect and the TLS handshake together. Required.
 	deadline:            Deadline,
-	// For a name: 1 to 8 nameservers, and query IDs prepared beforehand with
-	// prepare_dns_ids (which may block, so not from a callback). Not needed
-	// for an IP literal. Borrowed until the dial completes.
+	// For a name: 1 to 8 nameservers. dns_ids are the query IDs, prepared
+	// beforehand with prepare_dns_ids (which may block, so not from a
+	// callback) and borrowed until the dial completes. Empty: the dial draws
+	// DIAL_DNS_IDS fresh IDs of its own from the system's CSPRNG, as a TLS
+	// handshake draws its random. Not needed for an IP literal.
 	nameservers:         []net.Endpoint,
 	dns_ids:             []u16,
 	// Zero uses DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
@@ -54,6 +57,11 @@ Dial_Config :: struct {
 	tls:                 Maybe(Dial_TLS),
 	stream:              Stream_Config,
 }
+
+// The query IDs a dial draws for itself when Dial_Config.dns_ids is empty:
+// enough for every round, nameserver and family it may query, and the CNAME
+// follow-ups.
+DIAL_DNS_IDS :: 64
 
 // Resolver defaults when Dial_Config leaves them zero (surf's values).
 DIAL_DNS_ROUNDS :: 2
@@ -93,6 +101,8 @@ Resolve :: struct {
 	_resume:    Resume_Result,
 	_done:      bool,
 	_host_data: [DIAL_HOST_MAX]u8,
+	// The fresh query IDs, when the config brought none.
+	_id_data:   [DIAL_DNS_IDS]u16,
 }
 
 // Dial state of a Stream between dial_begin and the end of the handshake.
@@ -390,10 +400,18 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		return error
 	}
 	family := config.family.? or_else DNS_Family.Both_A_First
+	ids := config.dns_ids
+	if len(ids) == 0 {
+		// Unpredictable and new for every dial. crypto.rand_bytes does not
+		// block once the system's entropy pool is ready (only Linux's
+		// getrandom can, early in boot); TLS handshakes call it on tasks too.
+		crypto.rand_bytes(mem.slice_to_bytes(r._id_data[:]))
+		ids = r._id_data[:]
+	}
 	dns := DNS_Config {
 		nameservers     = config.nameservers,
-		ids             = config.dns_ids,
-		max_queries     = len(config.dns_ids),
+		ids             = ids,
+		max_queries     = len(ids),
 		rounds          = config.dns_rounds if config.dns_rounds != 0 else DIAL_DNS_ROUNDS,
 		attempt_timeout = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DNS_ATTEMPT_TIMEOUT,
 		max_messages    = DIAL_DNS_MESSAGES,
