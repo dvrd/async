@@ -31,6 +31,7 @@ package async
 import "core:mem"
 import "core:time"
 import http_api "http"
+import tls_api "tls"
 
 // HTTP/1.1 connections a client keeps when Client_Config.max_connections is
 // zero.
@@ -110,13 +111,18 @@ Client_Response :: struct {
 
 // Why an exchange failed, beyond its Error: the protocol it last ran on and
 // that protocol's details. h3 is also set when HTTP/3 failed and the request
-// fell back to TCP.
+// fell back to TCP. tls is the TLS failure behind it (a certificate the roots
+// do not trust, an alert): stream_tls_error of the connection's Stream for
+// HTTP/1.1 and HTTP/2, including a dial that failed in its handshake. HTTP/3
+// reports only that its certificate check failed (H3_Failure.client is
+// .Certificate), which tls gives as Protocol_Error.Bad_Certificate.
 Client_Failure :: struct {
 	protocol: Protocol,
 	http:     Http_Error,
 	decode:   Decode_Error,
 	h2:       H2_Failure,
 	h3:       H3_Failure,
+	tls:      TLS_Error,
 }
 
 // One request and its response on a Client. Zero it before
@@ -801,8 +807,30 @@ client_exchange_failure :: proc(x: ^Client_Exchange) -> Client_Failure {
 		}
 		failure.http, failure.decode = failure.h3.http, failure.h3.decode
 	}
+	if failure.tls == nil {
+		#partial switch x._state {
+		case .HTTP1, .H2:
+			if conn := x._conn; conn != nil && x._client != nil {
+				failure.tls = stream_tls_error(&conn.stream)
+			}
+		}
+	}
+	if failure.tls == nil {
+		failure.tls = client_h3_tls(failure.h3)
+	}
 
 	return failure
+}
+
+// HTTP/3's TLS failure as Client_Failure.tls: its handshake reports only that
+// the certificate check failed.
+@(private)
+client_h3_tls :: proc(failure: H3_Failure) -> TLS_Error {
+	if failure.client == .Certificate {
+		return tls_api.Protocol_Error.Bad_Certificate
+	}
+
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,7 +1209,8 @@ client_dial_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result: Resum
 		}
 	}
 	// The dial failed: the requests waiting for it fail too, unless another
-	// connection may still serve them.
+	// connection may still serve them, with the TLS failure behind it.
+	tls := stream_tls_error(&conn.stream)
 	stream_abort(&conn.stream)
 	conn.state = .Quiesce
 	others := false
@@ -1191,16 +1220,19 @@ client_dial_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result: Resum
 		}
 	}
 	if !others {
-		client_fail_queued(c, error)
+		client_fail_queued(c, error, tls)
 	}
 
 	return .Yield, true
 }
 
 @(private)
-client_fail_queued :: proc(c: ^Client, error: Error) {
+client_fail_queued :: proc(c: ^Client, error: Error, tls: TLS_Error = nil) {
 	for x in c._exchanges {
 		if x._state == .Queued {
+			if x._error.kind == .None && x._failure.tls == nil {
+				x._failure.tls = tls
+			}
 			client_exchange_fail(x, error)
 		}
 	}

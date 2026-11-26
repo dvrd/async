@@ -211,3 +211,48 @@ dial_handshake_deadline :: proc(t: ^testing.T) {
 
 	end_runtime(t, &r)
 }
+
+// A certificate the client's roots do not trust: dial_finish fails with a
+// network error, not .Invalid_Config, and stream_tls_error has the cause.
+@(test)
+dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	assert(store_error.kind == .None)
+	// Roots of another CA: the server's chain does not lead to them.
+	roots := new(async.Root_Pool, allocator)
+	defer free(roots, allocator)
+	assert(async.root_pool_parse(roots, H3E_CERT, allocator) == nil)
+	defer async.root_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots},
+	}
+	peer_dial(client, &r)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server := new(Peer, allocator)
+	defer free(server, allocator)
+	server.role = .Accept_TLS
+	server.accept = {store = store}
+	peer_accept(server, &r, accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expectf(t, client.finish_error.kind == .Network_Error, "dial_finish: %v", client.finish_error)
+	testing.expectf(t, client.tls_error != nil, "stream_tls_error: %v", client.tls_error)
+	testing.expect(t, client.quiescent_at_done)
+
+	end_runtime(t, &r)
+	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+}

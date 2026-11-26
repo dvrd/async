@@ -823,3 +823,49 @@ client_dials_with_fresh_dns_ids :: proc(t: ^testing.T) {
 		testing.expectf(t, seen[0] != seen[1], "both dials sent query ID %4x", seen[0])
 	}
 }
+
+// A server whose certificate the client's roots do not trust, on each
+// protocol: the request fails with a network error, never a bare
+// .Invalid_Config, and Client_Failure.tls has the TLS failure.
+@(test)
+client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	// Roots of another CA than the one behind the site's certificate.
+	other := new(async.Root_Pool, runtime.heap_allocator())
+	defer free(other, runtime.heap_allocator())
+	assert(async.root_pool_parse(other, ROOT) == nil)
+	defer async.root_pool_destroy(other)
+	port := site.app.port
+	dial := uc_dial(port, other)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second},
+		{client = 1, method = .GET, path = "/hello", timeout = 5 * time.Second},
+		{client = 2, method = .GET, path = "/hello", timeout = 5 * time.Second},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	for &j in jobs {
+		protocols := configs[j.client].protocols
+		testing.expectf(t, j.error.kind == .Network_Error, "%v: %v", protocols, j.error)
+		testing.expectf(t, j.failure.tls != nil, "%v: Client_Failure.tls: %v (%v)", protocols, j.failure.tls, j.failure)
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
