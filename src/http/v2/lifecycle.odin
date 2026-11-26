@@ -64,6 +64,8 @@ Lifecycle_State :: struct {
 	goaway_code:                                         Error_Code,
 	shutdown:                                            Shutdown_Stats,
 	shutdown_hold, aborted, abort_done, sweep_quiescent: bool,
+	// The shutdown sends the PING barrier (connection_shutdown_begin).
+	shutdown_barrier:                                    bool,
 	pending_commands:                                    int,
 	abort_cause:                                         Error,
 	// A local reset may still lack its RST_STREAM (lifecycle_resets_before_ack).
@@ -902,7 +904,15 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 	return {work_used = 1, status = .Yield}
 }
 
-connection_shutdown_begin :: proc(c: ^Connection) -> Error {
+// Begins a graceful shutdown: no new local stream opens, and the connection
+// completes once the streams it keeps have ended. With barrier (RFC 9113 6.8)
+// it sends GOAWAY with the largest stream ID, a PING, and once the peer
+// answered it the final GOAWAY with the last stream it processed, so streams
+// the peer opened meanwhile are not lost. Without barrier it sends the final
+// GOAWAY at once: for an endpoint whose peer opens no streams, such as a
+// client with push disabled, nothing can race it, and the shutdown does not
+// wait on the peer's PING answer.
+connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	if !connection_valid(c) || c._busy {
 		return {kind = .Invalid_State}
 	}
@@ -931,6 +941,7 @@ connection_shutdown_begin :: proc(c: ^Connection) -> Error {
 	}
 
 	s._lifecycle.shutdown_hold = true
+	s._lifecycle.shutdown_barrier = barrier
 
 	return {}
 }
@@ -957,6 +968,28 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 
 	switch shutdown.phase {
 	case .Initial:
+		if !state.shutdown_barrier {
+			// One GOAWAY with the last stream processed, then drain.
+			cutoff := max(s._inbound._last_processed_remote, s._streams._last_remote)
+
+			if error := lifecycle_goaway_enqueue(s, cutoff); error.kind != .None {
+				return {status = .Backpressure, reason = .Control}
+			}
+
+			if state.shutdown_hold {
+				state.shutdown_hold = false
+				control_mandatory_release(s)
+			}
+
+			shutdown.last_stream_id = cutoff
+			shutdown.initial_wire_watermark = s._output._group
+			shutdown.final_wire_watermark = s._output._group
+			shutdown.phase = .Draining
+			state.cursor_id = 0
+			state.sweep_quiescent = false
+			return {work_used = 1, status = .Yield}
+		}
+
 		if error := lifecycle_goaway_enqueue(s, MAX_STREAM_ID); error.kind != .None {
 			return {status = .Backpressure, reason = .Control}
 		}

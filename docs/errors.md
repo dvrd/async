@@ -682,8 +682,16 @@ Fixed later (plan 041, found by plan 039's tests):
   (`Protocol_Failed`); H3_REQUEST_REJECTED keeps `not_processed`. A tunnel
   the peer reset keeps the code in `h3_tunnel_failure`.
 
-Open finding (not investigated): after a graceful GOAWAY (NO_ERROR) from a
-peer that keeps its TCP connection open, the HTTP/2 client takes about 5 s to
-retire, the raw test peer's receive timeout
-(`h2_client_failure_after_a_graceful_goaway_is_peer_closed`): it seems to
-wait for the peer to close rather than close its side.
+Fixed later (plan 047):
+
+- **HTTP/2 client:** after a graceful GOAWAY (NO_ERROR) from a server that
+  keeps its connection open, the client ran the server's two-phase shutdown:
+  GOAWAY, a PING, and the final GOAWAY only once the PING was answered. A
+  server that ignored the PING held the client until it closed (about 5 s
+  against the raw test peer) or until the settings timeout ended the
+  connection as `.Timeout` (10 s); `h2_client_shutdown` waited the same way.
+  The barrier protects streams the peer may be opening, and a server opens
+  none to a client (push is disabled), so the client now sends one GOAWAY
+  (`http2.connection_shutdown_begin` with `barrier = false`) and closes once
+  no exchange is open; after the server's GOAWAY its failure is
+  `.Peer_Closed`. The server keeps the two-phase shutdown.

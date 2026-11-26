@@ -933,6 +933,7 @@ H2_Driver_Config :: struct {
 @(private)
 H2_Driver :: struct {
 	engine:                                     http2.Connection,
+	role:                                       http2.Role,
 	stream:                                     ^Stream,
 	runtime:                                    ^Runtime,
 	task:                                       ^Task,
@@ -1037,6 +1038,7 @@ H2_Tunnel_State :: struct {
 h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error {
 	allocator := config.allocator
 	d^ = {
+		role             = config.role,
 		stream           = stream,
 		runtime          = task.runtime,
 		task             = task,
@@ -1284,13 +1286,16 @@ h2_driver_output_pending :: proc(d: ^H2_Driver) -> bool {
 }
 
 // Begins the GOAWAY sequence; retried while SETTINGS are in flight (Saba
-// h2_shutdown 226-235).
+// h2_shutdown 226-235). The server sends the two-phase sequence with its PING
+// barrier, for streams the client may be opening. A client sends one GOAWAY:
+// the server opens no streams (push is disabled), so there is nothing to wait
+// for, and a server that ignores PINGs does not hold the close.
 @(private)
 h2_driver_shutdown :: proc(d: ^H2_Driver) {
 	if !d.engine_ready || d.shutdown || d.failed {
 		return
 	}
-	error := http2.connection_shutdown_begin(&d.engine)
+	error := http2.connection_shutdown_begin(&d.engine, barrier = d.role == .Server)
 	if error.kind == .None || error.kind == .Closed {
 		d.shutdown = true
 	}
