@@ -4,6 +4,7 @@ package async
 // what the peer sends is queued in inbound, what the session writes lands in
 // outbound, and each step is driven by hand.
 
+import "core:net"
 import "core:testing"
 import "core:time"
 import websocket "websocket"
@@ -537,4 +538,37 @@ ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_bind(&s, H1_Upgrade{}).kind, Error_Kind.Invalid_Config)
 	ws_session_destroy(&s)
 	testing.expect(t, s._self == nil)
+}
+
+// A valid 101 whose exchange will not hand its Stream over (here a body that
+// has not ended): ws_dial_finish fails as an internal fault and leaves the
+// session alone. Before, it ignored h1_exchange_detach's answer and bound the
+// session to a zero H1_Upgrade, which surfaced as .Invalid_Config, a caller's
+// configuration error.
+@(test)
+ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
+	r: Runtime
+	stream: Stream
+	stream._self = &stream
+	stream._runtime = &r
+	d := new(WS_Dial)
+	defer free(d)
+	d._self = d
+	d._stream = &stream
+	d._phase = .Exchanging
+	d._key = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	accept := websocket.upgrade_accept(d._key)
+	headers := []Http_Header{{"Upgrade", "websocket"}, {"Connection", "Upgrade"}, {"Sec-WebSocket-Accept", string(accept[:])}}
+	x := &d._exchange
+	x._self = x
+	x._stream = &stream
+	x._have_head = true
+	x._response = {status = 101, headers = headers}
+	out: WS_Session
+
+	error := ws_dial_finish(d, &out)
+	testing.expect_value(t, error.kind, Error_Kind.Network_Error)
+	testing.expect_value(t, error.network_cause, net.Network_Error(net.Connection_Error.Invalid_Operation))
+	testing.expect(t, out._self == nil, "no session was left initialised")
+	testing.expect_value(t, d._phase, WS_Dial_Phase.Failed)
 }

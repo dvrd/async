@@ -28,6 +28,7 @@ package async
 
 import "core:crypto"
 import "core:mem"
+import "core:net"
 import "core:time"
 import "core:unicode/utf8"
 import budget "budget"
@@ -2359,11 +2360,16 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 		d._upgrade = failure
 		return ws_dial_fail(d, h1_protocol_failed())
 	}
+	detached, ok := h1_exchange_detach(&d._exchange)
+	if !ok {
+		// A 101 ends its exchange at once, so the Stream is always handed
+		// over; an exchange that does not is a fault here, not the peer's.
+		return ws_dial_fail(d, {kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Operation})
+	}
 	if begun := ws_session_init(out, .Client, d._session_config); begun.kind != .None {
 		return ws_dial_fail(d, begun)
 	}
 	out._protocol_n = copy(out._protocol[:], upgrade.subprotocol)
-	detached, _ := h1_exchange_detach(&d._exchange)
 	if bound := ws_session_bind(out, detached); bound.kind != .None {
 		ws_session_destroy(out)
 		return ws_dial_fail(d, bound)
