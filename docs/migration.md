@@ -221,6 +221,34 @@ Behaviour to check before switching:
 - Only the first resolved address is dialed.
 - Attached tunnel steps also run at their `h3_tunnel_wake_at` deadline; a deadline already past steps the tunnel on the next resume.
 
+## Websocket (plan 024, stage 1)
+
+`shared:async` now runs websocket sessions (`src/websocket.odin`) and the `websocket` capsule validates both sides of the handshake. One session engine, `WS_Session`, runs over a Stream taken out of HTTP/1.1 by a 101 (`H1_Upgrade`) and over an RFC 8441 tunnel of the HTTP/2 server or client (`H2_Tunnel`). It replaces Saba's session (`websocket/websocket.odin`), its second session and hand-written frame codec (`development/development.odin` 825-1060) and its HTTP/1 and HTTP/2 upgrade adapters, and surf's two client engines and its HTTP/1.1 and RFC 8441 upgrades. HTTP/3 (RFC 9220: `ws_accept_h3`, `ws_connect_h3`) follows once the HTTP/3 client lands. Origin and subprotocol policy, routing and the application stay the consumers'.
+
+| Today | Facade or capsule |
+| --- | --- |
+| Saba `request_fields`, `extended_connect`, `Upgrade_Fields` (websocket.odin 839-942) | `websocket.upgrade_request_validate(method, version, headers, offered)`, `websocket.extended_connect_validate(method, protocol, authority, path, headers, offered)` -> `Upgrade_Request{key, origin, has_origin, subprotocols}`; `subprotocols_parse`; an unsupported version is `Unsupported_Version`, answered with `upgrade_error_status` (426) and `upgrade_refusal_headers` |
+| Saba response headers (1036-1063) | `websocket.upgrade_response_headers(accept, protocol, out)`: the 101 form with `upgrade_accept_encoded(key)`, or the extended CONNECT 2xx form with accept `""` |
+| surf `websocket.odin` upgrade helpers (36-309), `http2_websocket.odin` request fields | `websocket.upgrade_request_headers(key, origin, subprotocols, extended, storage, out)`, `websocket.upgrade_response_headers_validate(status, headers, key, offered, extended)` |
+| Saba `prepare_upgrade`/`upgrade` (944-1082) with its policy (951-980); `core/response.odin` 693-768 | `ws_accept_h1(c, request, policy, s, config) -> (WS_Refusal, Error)` from the HTTP/1.1 handler; after `h1_server_resume` returns `.Done`, `ws_session_bind(s, h1_server_take_upgrade(c))` |
+| Saba `core/http2.odin` upgrade adapter (856-1234) | `ws_accept_h2(server, request, policy, s, config)`: accepts the tunnel with 200 and attaches the session, which the connection steps (`h2_tunnel_attach`, timers through the new `h2_tunnel_wake_at`) |
+| Saba `check_origin`, `select_subprotocol` | `WS_Accept_Policy{origin, choose_subprotocol, user}`: a nil `origin` refuses any request that carries one (403); `choose_subprotocol` returns false to refuse (400) |
+| Saba `Config`, `config_normalize` (14-88, 705-727) | `WS_Config` with the same defaults; `max_output_bytes` bounds the queue, `ping_interval` 0 is `idle_timeout / 2` and negative sends none; `scope`, `allocator` |
+| Saba `Application` (730-737), `Close_Event`, `Close_Reason`, `Stats` (764-788) | `WS_Events{on_message, on_writable, on_close, user}` (a nil `on_message` is pull mode: `ws_message_next`), `WS_Close{reason, clean, code, peer_code, status, error, frame, message, upgrade}`, `WS_Close_Reason`, `ws_session_stats` |
+| Saba `Session`, `new_session`, `resume`, `wait`, `read_step`, `write_step` (89-131, 346-428, 584-703, 802-837, 1129-1268); surf's engines (`websocket.odin` 600-1213, `websocket_async.odin` 1149-1610) | `ws_session_init`, `ws_session_bind`, `ws_session_step` (no sleeping inside; arms the Stream, the tunnel's wake or the client's resume), `ws_session_cancel`, `ws_session_destroy` |
+| Saba `send`, `close`, `subprotocol` (436-509) | `ws_message_send(s, kind, payload)` (`.Capacity` above `max_output_bytes`), `ws_ping`, `ws_close(s, code, reason)`, `ws_session_protocol`, `ws_session_closed` |
+| surf blocking and non-blocking HTTP/1.1 dial (`websocket.odin` 356-470, `websocket_async.odin` 900-1035) | `WS_Dial`: `ws_dial_begin(d, task, stream, WS_Dial_Config{dial, options, exchange, session})`, `ws_dial_finish(d, out)` until not `.Pending` with `ws_dial_wait`, `ws_dial_failure`, `ws_dial_end` |
+| surf RFC 8441 client (`http2_websocket.odin` 38-640) | `ws_connect_h2(c, x, options, s, config)` on the caller's `H2_Client`; the head is checked in `ws_session_step`, a refusal ends the session as `.Refused` with its status |
+
+Behaviour to check before switching:
+
+- A session over a Stream is stepped by the Stream's task: return `ws_session_step` from every resume and `ws_session_cancel` from `on_cancel`. It drives the Stream itself and closes it: the server first, the client after the server's close or `close_timeout` (RFC 6455 section 7.1.1). Destroy the session, then the Stream, once the step returned `.Done`.
+- A server's HTTP/2 session is stepped by its connection; the handler keeps returning `.Waiting` and destroys the session once `request.closed`. A client's HTTP/2 session is stepped by the client's task, after its other `h2_` calls: `ws_session_step` ends with `h2_client_resume`. After `.Done`, destroy the session, then the exchange, and resume the client yourself.
+- `on_close` is called once, when the session ended and its transport is finished or aborted; the step then returns `.Done`. Messages received after this side sent Close are dropped.
+- Protocol violations close with 1002 (frames, sequence), 1007 (invalid UTF-8) or 1009 (frame, message or fragment limits, or an allocation the budget refused); the idle, frame and message timeouts close with 1001.
+- `ws_message_send` copies the message; called outside a step on the session's own task it writes at once what the tunnel takes. A client masks every frame with a fresh key from `core:crypto`.
+- No extension is negotiated: a `Sec-WebSocket-Extensions` answer fails a client's handshake, and a server ignores the offer.
+
 ## Budgets, owned and hpack (plan 019)
 
 Resource scopes and the allocator that charges them are now one package, and two packages left the directories they had no tie to. Behaviour is unchanged.
