@@ -605,3 +605,50 @@ ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
 	testing.expect(t, out._self == nil, "no session was left initialised")
 	testing.expect_value(t, d._phase, WS_Dial_Phase.Failed)
 }
+
+// A negative ping_interval other than WS_PING_OFF is refused.
+@(test)
+ws_config_refuses_other_negative_ping_intervals :: proc(t: ^testing.T) {
+	_, ok := ws_config_resolve({ping_interval = -2 * time.Second})
+	testing.expect(t, !ok, "a negative interval that is not WS_PING_OFF")
+	off, off_ok := ws_config_resolve({ping_interval = time.Duration(-1)})
+	testing.expect(t, off_ok && off.ping_interval == time.Duration(-1))
+}
+
+// The upgrade offers ALPN http/1.1 itself: a dial configuration that names
+// its own ALPN list is refused before anything is dialed (docs/configs.md
+// section 4).
+@(test)
+ws_dial_refuses_a_dial_alpn :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer destroy(&r)
+	task := Task {
+		resume = proc(_: rawptr) -> Resume_Result {return .Done},
+	}
+	testing.expect(t, register(&r, &task).kind == .None)
+	d: WS_Dial
+	s: Stream
+	alpn := []string{ALPN_H2}
+	config := WS_Dial_Config {
+		dial = Dial_Config {
+			host = "127.0.0.1",
+			port = 443,
+			deadline = deadline_after(&r, time.Second),
+			tls = Dial_TLS{server_name = "example.test", alpn = alpn},
+		},
+		options = {authority = "example.test"},
+	}
+	testing.expect_value(t, ws_dial_begin(&d, &task, &s, config).kind, Error_Kind.Invalid_Config)
+	testing.expect(t, d._self == nil, "nothing begun")
+	// The same dial without an ALPN list gets past the configuration check.
+	plain := config
+	plain_dial := config.dial.?
+	plain_tls := plain_dial.tls.?
+	plain_tls.alpn = nil
+	plain_dial.tls = plain_tls
+	plain.dial = plain_dial
+	other := ws_dial_begin(&d, &task, &s, plain)
+	testing.expectf(t, other.kind != .Invalid_Config, "without ALPN: %v", other)
+	ws_dial_destroy(&d)
+}

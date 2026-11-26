@@ -193,8 +193,15 @@ WS_Client_Options	struct	struct
 WS_Close	struct	struct
 WS_Close_Reason	enum	enum
 WS_Config	struct	struct
+WS_DEFAULT_CLOSE_TIMEOUT	alias	time.Second
+WS_DEFAULT_FRAGMENTS	const	1024
 WS_DEFAULT_FRAME_BYTES	const	64 * mem.Kilobyte
+WS_DEFAULT_FRAME_TIMEOUT	const	5 * time.Second
+WS_DEFAULT_IDLE_TIMEOUT	const	60 * time.Second
 WS_DEFAULT_MESSAGE_BYTES	const	1 * mem.Megabyte
+WS_DEFAULT_MESSAGE_TIMEOUT	const	30 * time.Second
+WS_DEFAULT_OUTPUT_BYTES	alias	WS_DEFAULT_MESSAGE_BYTES
+WS_DEFAULT_WRITE_TIMEOUT	const	5 * time.Second
 WS_Dial	struct	struct
 WS_Dial_Config	struct	struct
 WS_Events	struct	struct
@@ -204,6 +211,7 @@ WS_MAX_MESSAGE_BYTES	const	64 * mem.Megabyte
 WS_Message	struct	struct
 WS_Message_Error	alias	websocket_api.Message_Error
 WS_Message_Kind	enum	enum
+WS_PING_OFF	const	time.Duration(-1)
 WS_Refusal	struct	struct
 WS_Role	enum	enum
 WS_Session	struct	struct

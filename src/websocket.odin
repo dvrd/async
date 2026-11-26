@@ -40,6 +40,16 @@ import websocket "websocket"
 WS_DEFAULT_FRAME_BYTES :: 64 * mem.Kilobyte
 WS_DEFAULT_MESSAGE_BYTES :: 1 * mem.Megabyte
 WS_MAX_MESSAGE_BYTES :: 64 * mem.Megabyte
+WS_DEFAULT_OUTPUT_BYTES :: WS_DEFAULT_MESSAGE_BYTES
+WS_DEFAULT_FRAGMENTS :: 1024
+// The timeouts of WS_Config, as Saba's config_normalize sets them.
+WS_DEFAULT_IDLE_TIMEOUT :: 60 * time.Second
+WS_DEFAULT_FRAME_TIMEOUT :: 5 * time.Second
+WS_DEFAULT_MESSAGE_TIMEOUT :: 30 * time.Second
+WS_DEFAULT_WRITE_TIMEOUT :: 5 * time.Second
+WS_DEFAULT_CLOSE_TIMEOUT :: time.Second
+// WS_Config.ping_interval that sends no Ping.
+WS_PING_OFF :: time.Duration(-1)
 
 // The longest timeout or ping interval a configuration may name.
 @(private)
@@ -144,28 +154,33 @@ WS_Events :: struct {
 // Settings of one session; zero values select the defaults named, lifted from
 // Saba's config_normalize (websocket.odin:14-88).
 WS_Config :: struct {
-	// One received frame's payload and one whole message: 64 KiB and 1 MiB,
-	// at most WS_MAX_MESSAGE_BYTES. Above either the session closes with 1009.
-	// max_frame_bytes also bounds the frames this side writes.
+	// One received frame's payload and one whole message, each at most
+	// WS_MAX_MESSAGE_BYTES. Above either the session closes with 1009.
+	// max_frame_bytes also bounds the frames this side writes. Zero is
+	// WS_DEFAULT_FRAME_BYTES and WS_DEFAULT_MESSAGE_BYTES.
 	max_frame_bytes:   int,
 	max_message_bytes: int,
-	// Message bytes queued and not yet written: 1 MiB. Above it
-	// ws_message_send returns .Capacity.
+	// Message bytes queued and not yet written, at most WS_MAX_MESSAGE_BYTES.
+	// Above it ws_message_send returns .Capacity. Zero is
+	// WS_DEFAULT_OUTPUT_BYTES.
 	max_output_bytes:  int,
-	// Fragments of one received message: 1024, at most 65536.
+	// Fragments of one received message, at most 65536. Zero is
+	// WS_DEFAULT_FRAGMENTS.
 	max_fragments:     int,
-	// Without any received byte (60 s); one frame from its first byte (5 s);
-	// one fragmented message from its first fragment (30 s); one written frame
-	// without progress (5 s); the peer's Close after ours, and each step of
-	// the transport's teardown (1 s). Each at most 24 hours.
+	// Without any received byte; one frame from its first byte; one
+	// fragmented message from its first fragment; one written frame without
+	// progress; the peer's Close after ours, and each step of the transport's
+	// teardown. Each at most 24 hours. Zero is WS_DEFAULT_IDLE_TIMEOUT,
+	// WS_DEFAULT_FRAME_TIMEOUT, WS_DEFAULT_MESSAGE_TIMEOUT,
+	// WS_DEFAULT_WRITE_TIMEOUT and WS_DEFAULT_CLOSE_TIMEOUT.
 	idle_timeout:      time.Duration,
 	frame_timeout:     time.Duration,
 	message_timeout:   time.Duration,
 	write_timeout:     time.Duration,
 	close_timeout:     time.Duration,
 	// A Ping after this long without a received frame, so a peer that only
-	// listens keeps the session alive with its Pong. Zero is idle_timeout / 2;
-	// negative sends none.
+	// listens keeps the session alive with its Pong. WS_PING_OFF sends none;
+	// any other negative value is refused. Zero is idle_timeout / 2.
 	ping_interval:     time.Duration,
 	events:            WS_Events,
 	// Charges the session's buffers and messages. Zero is unmanaged.
@@ -784,25 +799,25 @@ ws_config_resolve :: proc(config: WS_Config) -> (WS_Config, bool) {
 		result.max_message_bytes = WS_DEFAULT_MESSAGE_BYTES
 	}
 	if result.max_output_bytes == 0 {
-		result.max_output_bytes = WS_DEFAULT_MESSAGE_BYTES
+		result.max_output_bytes = WS_DEFAULT_OUTPUT_BYTES
 	}
 	if result.max_fragments == 0 {
-		result.max_fragments = 1024
+		result.max_fragments = WS_DEFAULT_FRAGMENTS
 	}
 	if result.idle_timeout == 0 {
-		result.idle_timeout = 60 * time.Second
+		result.idle_timeout = WS_DEFAULT_IDLE_TIMEOUT
 	}
 	if result.frame_timeout == 0 {
-		result.frame_timeout = 5 * time.Second
+		result.frame_timeout = WS_DEFAULT_FRAME_TIMEOUT
 	}
 	if result.message_timeout == 0 {
-		result.message_timeout = 30 * time.Second
+		result.message_timeout = WS_DEFAULT_MESSAGE_TIMEOUT
 	}
 	if result.write_timeout == 0 {
-		result.write_timeout = 5 * time.Second
+		result.write_timeout = WS_DEFAULT_WRITE_TIMEOUT
 	}
 	if result.close_timeout == 0 {
-		result.close_timeout = time.Second
+		result.close_timeout = WS_DEFAULT_CLOSE_TIMEOUT
 	}
 	if result.ping_interval == 0 {
 		result.ping_interval = result.idle_timeout / 2
@@ -819,6 +834,7 @@ ws_config_resolve :: proc(config: WS_Config) -> (WS_Config, bool) {
 		result.max_output_bytes <= WS_MAX_MESSAGE_BYTES &&
 		result.max_fragments > 0 &&
 		result.max_fragments <= 65536 &&
+		(result.ping_interval >= 0 || result.ping_interval == WS_PING_OFF) &&
 		result.ping_interval <= WS_MAX_TIMEOUT
 
 	for timeout in ([5]time.Duration {
@@ -2288,7 +2304,8 @@ WS_Client_Options :: struct {
 
 WS_Dial_Config :: struct {
 	// Nil: the Stream given to ws_dial_begin is already open. Otherwise it is
-	// dialed with this configuration; a TLS dial offers ALPN http/1.1 only.
+	// dialed with this configuration; a TLS dial offers ALPN http/1.1 only,
+	// so dial.tls.alpn must be left nil (.Invalid_Config otherwise).
 	dial:     Maybe(Dial_Config),
 	options:  WS_Client_Options,
 	// The upgrade request's exchange.
@@ -2369,6 +2386,12 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 	path := options.path if options.path != "" else "/"
 	if options.authority == "" || path[0] != '/' {
 		return {kind = .Invalid_Config}
+	}
+	if dial, dialing := config.dial.?; dialing {
+		// The upgrade sets the ALPN offer itself (docs/configs.md section 4).
+		if tls, secure := dial.tls.?; secure && tls.alpn != nil {
+			return {kind = .Invalid_Config}
+		}
 	}
 	allocator := context.allocator
 	if config.exchange.allocator.procedure != nil {
