@@ -580,7 +580,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				error = wait
 			}
-			c.status, _, _ = async.ws_dial_failure(&c.dial)
+			c.status = async.ws_dial_failure(&c.dial).status
 			async.ws_dial_destroy(&c.dial)
 			if error.kind != .None {
 				c.error, c.failed = error, true

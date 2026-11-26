@@ -658,7 +658,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				error = wait
 			}
-			c.status, _, _ = async.ws_dial_failure(&c.dial)
+			c.status = async.ws_dial_failure(&c.dial).status
 			async.ws_dial_destroy(&c.dial)
 			if error.kind != .None {
 				c.error, c.failed = error, true
@@ -862,7 +862,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, c.closed && c.close.clean, "%v closed cleanly: %v", c.protocol, c.close)
 	}
 	refused := &clients[3]
-	testing.expectf(t, refused.error.kind != .None && refused.status == 403, "refused with 403: %v %d", refused.error, refused.status)
+	testing.expectf(t, refused.error.kind == .Refused && refused.status == 403, "refused with 403: %v %d", refused.error, refused.status)
 
 	us_stop(t, app)
 	for p in async.Protocol {
