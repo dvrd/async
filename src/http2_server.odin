@@ -2466,8 +2466,11 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		amount := min(len(source), d.limits.frame_payload_bytes)
 		chunk, copied := owned.copy_bounded(source[:amount], amount, d.allocator)
 		if copied.kind != .None {
-			d.yield = true
-			return false
+			// The allocator refused the frame's copy. Retrying would yield on
+			// every pass for as long as it refuses: the stream ends here.
+			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+			h2_server_close(s, st, true)
+			return true
 		}
 		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, false)
 		if sent.kind != .None {

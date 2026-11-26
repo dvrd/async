@@ -28,6 +28,9 @@ H2E_BIG :: 1048576
 H2E_UPLOAD :: 100000
 H2E_CHUNK :: 16384
 H2E_CONNS :: 8
+// /refused answers this many bytes, an allocation size h2e_refusing_allocator
+// refuses: the server cannot copy the body into a DATA frame.
+H2E_REFUSED_BYTES :: 4321
 H2E_DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
 
 H2E_Route :: enum {
@@ -43,6 +46,7 @@ H2E_Route :: enum {
 	Hold,
 	Slow,
 	Goaway,
+	Refused,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -148,6 +152,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Slow
 	case "/goaway":
 		return .Goaway
+	case "/refused":
+		return .Refused
 	}
 
 	return .Unknown
@@ -525,6 +531,23 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		_ = h2e_submit(q, 5, transmute([]u8)string("slow\n"))
 	case .Hold:
 		intrinsics.atomic_store(&app.hold_open, true)
+	case .Refused:
+		if !q.responded && !h2e_respond(server, request, q, 200, H2E_REFUSED_BYTES) {
+			return .Done
+		}
+		if q.produced == 0 {
+			// Built outside the server's allocator, which refuses this size.
+			chunk, error := owned.allocate(H2E_REFUSED_BYTES, runtime.heap_allocator())
+			if error.kind != .None {
+				return .Done
+			}
+			if exchange.submit(&q.x, &chunk) != .Accepted {
+				owned.destroy(&chunk)
+				return .Done
+			}
+			q.produced = H2E_REFUSED_BYTES
+			_ = exchange.finish(&q.x)
+		}
 	case .Direct:
 		if !q.accepted {
 			error := async.h2_tunnel_accept(server, request.id, 200, []http.Header{{"Sec-WebSocket-Protocol", "echo"}}, &q.tunnel)
@@ -1308,4 +1331,58 @@ h2_server_cancel_mid_request :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
 	testing.expect(t, app.quiescent[0], "the Stream was quiescent when the task retired")
+}
+
+// The heap, except that it refuses allocations of H2E_REFUSED_BYTES.
+h2e_refusing_allocator :: proc() -> mem.Allocator {
+	return {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old_memory: rawptr,
+			old_size: int,
+			location := #caller_location,
+		) -> (
+			[]byte,
+			mem.Allocator_Error,
+		) {
+			if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size == H2E_REFUSED_BYTES {
+				return nil, .Out_Of_Memory
+			}
+			return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, location)
+		},
+	}
+}
+
+// The server cannot copy a body chunk into a DATA frame (its allocator
+// refuses): the stream is reset with INTERNAL_ERROR, and the connection goes
+// on serving. Before, the server retried the copy on every pass, yielding
+// forever, and the client never heard back.
+@(test)
+h2_server_resets_a_stream_whose_body_it_cannot_copy :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {allocator = h2e_refusing_allocator()})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	refused := h2e_client_open(&cl, "GET", "/refused", true)
+	testing.expect(t, refused != nil, "opened /refused")
+	if refused != nil {
+		testing.expect(t, h2e_client_until(&cl, refused, h2e_ended, 5 * time.Second), "the stream ended")
+		testing.expect(t, refused.reset, "with a reset")
+		testing.expect_value(t, refused.reset_code, http2.Error_Code.Internal_Error)
+	}
+
+	hello := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
+	if hello != nil {
+		testing.expect_value(t, hello.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }
