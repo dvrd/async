@@ -365,3 +365,40 @@ h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
 	testing.expectf(t, yields <= 1, "yielded %d times", yields)
 	testing.expect(t, failed, "the transport failure is recorded")
 }
+
+// A tunnel the server resets itself (a deadline, the handler abandoning it,
+// the connection ending, a cancel) reads .Closed, as a tunnel reset with
+// h2_tunnel_reset does. Before, h2_server_close marked every such reset as the
+// peer's, and the tunnel read .Cancelled, the kind a peer RST_STREAM gives.
+@(test)
+h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
+	_, error, peer := run_on_task(t, proc(p: ^Wait_Probe) {
+		s := new(H2_Server)
+		defer free(s)
+		d := &s._driver
+		d.task = &p.task
+		state := new(H2_Tunnel_State)
+		defer free(state)
+		state.driver = d
+		state.handle.stream_id = 1
+		tunnels := []^H2_Tunnel_State{state}
+		d.tunnels = tunnels
+		st := new(H2_Server_Stream)
+		defer free(st)
+		st.tunnel = state
+		st.handle = state.handle
+
+		h2_server_close(s, st, true)
+		tunnel := H2_Tunnel {
+			_driver = d,
+			_state  = state,
+			_handle = state.handle,
+		}
+		buffer: [4]u8
+		_, p.error = h2_tunnel_read(&tunnel, buffer[:])
+		p.flag = state.remote_reset
+		d.tunnels = nil
+	})
+	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect(t, !peer, "not marked as the peer's reset")
+}

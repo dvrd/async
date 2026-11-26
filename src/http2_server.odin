@@ -1985,6 +1985,9 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 	case http2.Reset_Event:
 		if st := h2_server_find(s, value.stream); st != nil {
+			if st.tunnel != nil {
+				st.tunnel.remote_reset = true
+			}
 			h2_server_close(s, st, true)
 		}
 		h2_driver_remember(d, value.stream)
@@ -2239,8 +2242,11 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 	h2_input_discard(d, &st.input)
 	if state := st.tunnel; state != nil && !state.closed {
 		state.closed = true
-		if reset && !state.reset_sent {
-			state.remote_reset = true
+		if reset && !state.remote_reset {
+			// Reset here (a deadline, an abandoned handler, the connection
+			// ending, a cancel): the tunnel reads .Closed. A peer's
+			// RST_STREAM sets remote_reset before it closes the request.
+			state.reset_sent = true
 		}
 		h2_input_discard(d, &state.input)
 	}
