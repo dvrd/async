@@ -43,12 +43,15 @@ Protocol :: enum {
 	H3,
 }
 
+// The listen(2) backlog when Server_Config.backlog is zero.
+SERVER_DEFAULT_BACKLOG :: 128
+
 // Settings of a Server. Zero values select the defaults named.
 Server_Config :: struct {
 	// The TCP endpoint to listen on; port 0 picks one (server_port). Its
 	// address is also the HTTP/3 listener's.
 	endpoint:          net.Endpoint,
-	// The listen(2) backlog. Zero is 128.
+	// The listen(2) backlog. Zero is SERVER_DEFAULT_BACKLOG.
 	backlog:           int,
 	// TLS for the TCP connections. Nil serves cleartext. The server sets alpn
 	// from protocols ({ALPN_H2, ALPN_HTTP1}, in that order) and require_alpn
@@ -998,7 +1001,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		result.protocols = {.HTTP1, .H2}
 	}
 	if result.backlog == 0 {
-		result.backlog = 128
+		result.backlog = SERVER_DEFAULT_BACKLOG
 	}
 	if result.max_connections == 0 && r != nil {
 		result.max_connections = capacity(r).tasks

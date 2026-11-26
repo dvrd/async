@@ -71,6 +71,7 @@ Exchange_State	alias	exchange_api.State
 Exchange_Submit_Result	alias	exchange_api.Submit_Result
 H1_Client_Config	struct	struct
 H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
+H1_DEFAULT_INFORMATIONAL	const	7
 H1_DEFAULT_MAX_REQUESTS	const	100
 H1_DEFAULT_TIMEOUT	const	5 * time.Second
 H1_Exchange	struct	struct
@@ -166,6 +167,7 @@ Resume_Result	alias	rt.Resume_Result
 Root_Pool	alias	tls_api.Root_Pool
 Runtime	alias	rt.Runtime
 Runtime_Snapshot	alias	rt.Runtime_Snapshot
+SERVER_DEFAULT_BACKLOG	const	128
 STREAM_DEFAULT_STAGING	const	16 * mem.Kilobyte
 Scope_Tree	alias	budget.Scope_Tree
 Server	struct	struct

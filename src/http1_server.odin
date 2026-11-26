@@ -65,8 +65,8 @@ H1_Server_Config :: struct {
 	// A request head, leading empty lines included; above it a 431. Zero is
 	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
 	max_head_bytes:                     int,
-	// Header fields of one request; above it a 431. Zero is http.MAX_HEADERS,
-	// which is also the most.
+	// Header fields of one request, at most HTTP_MAX_HEADERS; above it a 431.
+	// Zero is HTTP_MAX_HEADERS.
 	max_headers:                        int,
 	// A request body, declared or chunked, at most HTTP_MAX_BODY_SIZE; above it
 	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE.

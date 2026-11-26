@@ -29,14 +29,14 @@ import v1 "http/v1"
 
 // Informational responses skipped before a final one (surf
 // MAX_INFORMATIONAL_RESPONSES).
-@(private)
 H1_DEFAULT_INFORMATIONAL :: 7
 
 // Settings of one exchange. Zero values select the defaults named.
 H1_Client_Config :: struct {
 	// Charges the exchange's buffers and its body decoder. Zero is unmanaged.
 	scope:             Budget_Scope,
-	// The response head, 1xx heads each. Zero is http.MAX_HEADER_SIZE, the most.
+	// The response head, 1xx heads each, at most HTTP_MAX_HEADER_SIZE. Zero is
+	// HTTP_MAX_HEADER_SIZE.
 	max_head_bytes:    int,
 	// The response body as it travels, at most HTTP_MAX_BODY_SIZE. Zero is
 	// HTTP_DEFAULT_MAX_BODY_SIZE.
@@ -44,11 +44,12 @@ H1_Client_Config :: struct {
 	// The body once decoded, at most HTTP_MAX_BODY_SIZE. Zero is
 	// max_response_body_bytes.
 	max_decoded_bytes:       i64,
-	// 1xx responses skipped before the final one. Zero is 7.
+	// 1xx responses skipped before the final one. Zero is
+	// H1_DEFAULT_INFORMATIONAL.
 	max_informational: int,
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
 	// from the response through a Body_Decoder. A response in any other coding
-	// fails at its head.
+	// fails at its head. Zero decodes none.
 	decode:            bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
 	close:             bool,
