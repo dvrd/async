@@ -420,6 +420,48 @@ stream_quiescent :: proc(s: ^Stream) -> bool {
 	return s._phase == .Empty || s._phase == .Closed || s._phase == .Failed
 }
 
+// For a pool deciding whether an idle connection can be reused: true when the
+// Stream is open, has no read or write in flight, holds no unread input (staged
+// plaintext, a finished read nobody consumed, or bytes or a close waiting in the
+// socket), and, for TLS, its engine is established with nothing pending
+// (tls.async_idle_state reports .Ready for a client; a TLS server Stream, whose
+// engine has no such report, must be established and not closing). False in every
+// other case, including a Stream that was never begun, was handed to
+// stream_connection, or was closed, aborted or failed.
+//
+// A point-in-time answer, never a promise about the peer. Call it only from the
+// Stream's task, between resumes of the code that drives it.
+stream_idle :: proc(s: ^Stream) -> bool {
+	if !stream_valid(s) || s._phase != .Open || s._handed || s._error.kind != .None || s._tls_error != nil {
+		return false
+	}
+	if b := s._bridge; b != nil && (b.abandoned || b.aborted || b.close_submitted) {
+		return false
+	}
+	if t := s._tls; t != nil {
+		if t.staged_at < t.staged_end ||
+		   t.read_started ||
+		   t.read_done ||
+		   t.read_error != nil ||
+		   t.write_error != nil ||
+		   (t.write_started && !t.write_done) ||
+		   (t.write_done && t.write.result.err != nil) ||
+		   !t.handshake_done {
+			return false
+		}
+		if t.server != nil {
+			if !tls_api.server_async_connection_state(t.server).handshake_complete {
+				return false
+			}
+		} else if t.client == nil || tls_api.async_idle_state(t.client) != .Ready {
+			return false
+		}
+	}
+	probe, error := probe_stream(s._socket)
+
+	return error.kind == .None && probe == .Empty
+}
+
 // Releases what the Stream owns (TLS state, staging buffer, DNS workspace) and
 // zeroes it. Call it once stream_quiescent is true, or from the task's on_done:
 // there, a Stream whose bridge failed (connection.fault) is abandoned (the TLS

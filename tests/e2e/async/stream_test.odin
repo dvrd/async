@@ -72,6 +72,8 @@ Peer :: struct {
 	// The Stream was quiescent when the task retired.
 	quiescent_at_done:        bool,
 	finished:                 sync.Sema,
+	// stream_idle checks (stream_idle_test.odin); off by default.
+	probe:                    Probe,
 }
 
 peer_protocol :: proc(p: ^Peer) -> string {
@@ -224,6 +226,14 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 
 		case .Close:
+			if p.probe.on && !p.probe.graceful && !p.probe.checked {
+				// stream_idle after stream_abort, then the abort's teardown.
+				async.stream_abort(&p.stream)
+				p.probe.aborted = async.stream_idle(&p.stream)
+				p.probe.checked = true
+				p.step = .Quiesce
+				continue
+			}
 			error := async.stream_close(&p.stream, {})
 			if error.kind == .Pending {
 				return peer_wait(p, false, false)
@@ -251,6 +261,12 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 // One step of the exchange. done reports that it ended (or failed: then the
 // step has moved on).
 peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
+	if p.probe.on && p.probe.stage <= 3 {
+		result, done := probe_run(p)
+		if !done {
+			return result, p.step != .Run
+		}
+	}
 	for {
 		if p.client {
 			if p.sent < len(p.payload) {

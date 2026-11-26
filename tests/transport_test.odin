@@ -132,6 +132,8 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	connection: proc(_: ^Stream) -> (net.Async_Connection, Error) = stream_connection
 	peer: proc(_: ^Stream) -> Peer_Identity = stream_peer
 	tls_error: proc(_: ^Stream) -> TLS_Error = stream_tls_error
+	idle: proc(_: ^Stream) -> bool = stream_idle
+	testing.expect(t, idle != nil)
 	testing.expect(t, drive != nil && read != nil && write != nil && wait != nil && close != nil)
 	testing.expect(t, abort != nil && quiescent != nil && destroy != nil && connection != nil)
 	testing.expect(t, peer != nil && tls_error != nil)
@@ -145,4 +147,12 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	from_tls: proc(_: TLS_Error) -> Error = error_from_tls
 	testing.expect(t, to_tick != nil && to_time != nil && from_tick != nil && from_time != nil)
 	testing.expect(t, expired != nil && from_net != nil && from_tls != nil)
+}
+
+// A Stream that is missing, never begun or copied from another is not idle.
+@(test)
+stream_idle_is_false_without_an_open_stream :: proc(t: ^testing.T) {
+	testing.expect(t, !stream_idle(nil))
+	s: Stream
+	testing.expect(t, !stream_idle(&s))
 }
