@@ -331,7 +331,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	assert(async.root_pool_parse(roots, CERT, allocator) == nil)
 	pool := new(async.H3_Pool, allocator)
 	defer free(pool, allocator)
-	assert(async.h3_pool_init(pool, {}, allocator).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = allocator}).kind == .None)
 
 	port := shared_port()
 	site := new(Site, allocator)

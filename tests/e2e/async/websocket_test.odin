@@ -1274,7 +1274,7 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		roots: async.Root_Pool
 		assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 		pool := new(async.H3_Pool, runtime.heap_allocator())
-		assert(async.h3_pool_init(pool, {}, runtime.heap_allocator()).kind == .None)
+		assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 		client.r, client.pool, client.roots, client.port = r, pool, &roots, server.port
 		defer client.roots = nil
 		client.task = {

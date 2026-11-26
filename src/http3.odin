@@ -49,31 +49,49 @@ H3_Stream_Id :: struct {
 // only; its id is zero. Requires tickets with early data enabled.
 H3_Early_Policy :: #type proc(request: ^H3_Request, user: rawptr) -> bool
 
-// Settings for one listener. Zero values use the capsule's defaults
-// (http3.listener_config_default): 30 s idle, handshake and request budgets,
-// 32 connections, 128 request fields of at most 16 KiB together, a 64 KiB
-// request body. Pointer fields are borrowed and must outlive the listener.
+// H3_Listener_Config defaults, the capsule's own
+// (http3.listener_config_default).
+H3_DEFAULT_TIMEOUT :: 30 * time.Second
+H3_DEFAULT_CONNECTIONS :: http3.LISTENER_CONNECTIONS
+H3_DEFAULT_REQUEST_FIELDS :: http3.REQUEST_FIELDS
+H3_DEFAULT_REQUEST_FIELD_BYTES :: http3.REQUEST_FIELD_BYTES
+// The request body an H3_Listener takes when max_request_body_bytes is zero.
+// Smaller than HTTP_DEFAULT_MAX_BODY_SIZE, the HTTP/1.1 and HTTP/2 default,
+// because the HTTP/3 capsule buffers each request body whole before the
+// handler reads it (docs/configs.md R2).
+H3_DEFAULT_REQUEST_BODY_BYTES :: 64 * mem.Kilobyte
+
+// Settings for one listener. Zero values select the defaults named. Pointer
+// fields are borrowed and must outlive the listener. The listener takes no
+// budget scope: the capsule allocates through allocator only, bounded by
+// max_connections, the request field limits and max_request_body_bytes.
 H3_Listener_Config :: struct {
 	// The UDP endpoint to bind; port 0 picks one (h3_listener_port).
 	endpoint:                    net.Endpoint,
 	// The server's certificate and key. Required.
 	credentials:                 ^Credential_Store,
+	// Zero is the capsule's 30 s.
 	idle:                        H3_Idle_Config,
-	// How long a handshake and a request may take.
+	// How long a handshake and a request may take. Zero is
+	// H3_DEFAULT_TIMEOUT.
 	handshake_timeout:           time.Duration,
 	request_timeout:             time.Duration,
 	// Per-phase request budgets; disabled by default.
 	request_phases:              H3_Request_Phases,
-	// Connections held at once (at most 256), per peer address (zero: no
-	// limit), and the count above which new connections must answer a Retry
-	// (with retry set; zero: always).
+	// Connections held at once, at most 256. Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
+	// Connections per peer address. Zero is no per-address limit
+	// (max_connections still bounds them all).
 	max_connections_per_address: int,
+	// The count above which new connections must answer a Retry (with retry
+	// set). Zero is always.
 	retry_above:                 int,
-	// The largest request body; a request over it fails its stream.
-	max_request_body:            int,
+	// The largest request body, at most HTTP_MAX_BODY_SIZE; a request over it
+	// fails its stream. Zero is H3_DEFAULT_REQUEST_BODY_BYTES.
+	max_request_body_bytes:      i64,
 	// Bounds of one request's field section: fields, and octets of names and
-	// values together. A request over either is answered 431.
+	// values together. A request over either is answered 431. Zero is
+	// H3_DEFAULT_REQUEST_FIELDS and H3_DEFAULT_REQUEST_FIELD_BYTES.
 	max_request_fields:          int,
 	max_request_field_bytes:     int,
 	// Session tickets (and early data), client certificates, stateless
@@ -90,9 +108,9 @@ H3_Listener_Config :: struct {
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220), so a client may
 	// open tunnels with :protocol (h3_tunnel_accept).
 	enable_connect_protocol:     bool,
-	// Allocates the facade's request records. Zero uses context.allocator at
-	// h3_listener_begin; the capsule takes the same allocator. It must be usable
-	// from any worker.
+	// Allocates the facade's request records; the capsule takes the same
+	// allocator. It must be usable from any worker. Zero is context.allocator
+	// at h3_listener_begin.
 	allocator:                   mem.Allocator,
 }
 
@@ -949,25 +967,16 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	if config.idle != {} {
 		live.idle = config.idle
 	}
-	if config.handshake_timeout != 0 {
-		live.handshake_timeout = config.handshake_timeout
-	}
-	if config.request_timeout != 0 {
-		live.request_timeout = config.request_timeout
-	}
+	live.handshake_timeout = config.handshake_timeout if config.handshake_timeout != 0 else H3_DEFAULT_TIMEOUT
+	live.request_timeout = config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_phases = config.request_phases
-	if config.max_connections != 0 {
-		live.max_connections = config.max_connections
-	}
+	live.max_connections = config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
 	live.max_connections_per_address = config.max_connections_per_address
 	live.retry_above = config.retry_above
-	live.max_request_body = config.max_request_body
-	if config.max_request_fields != 0 {
-		live.max_request_fields = config.max_request_fields
-	}
-	if config.max_request_field_bytes != 0 {
-		live.max_request_field_bytes = config.max_request_field_bytes
-	}
+	body := config.max_request_body_bytes if config.max_request_body_bytes != 0 else H3_DEFAULT_REQUEST_BODY_BYTES
+	live.max_request_body = int(min(max(body, 0), http.MAX_BODY_SIZE))
+	live.max_request_fields = config.max_request_fields if config.max_request_fields != 0 else H3_DEFAULT_REQUEST_FIELDS
+	live.max_request_field_bytes = config.max_request_field_bytes if config.max_request_field_bytes != 0 else H3_DEFAULT_REQUEST_FIELD_BYTES
 	live.tickets = config.tickets
 	live.client_auth = config.client_auth
 	live.reset = config.reset
@@ -982,7 +991,8 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	valid :=
 		config.endpoint.address != nil &&
 		config.request_timeout >= 0 &&
-		config.max_request_body >= 0 &&
+		config.max_request_body_bytes >= 0 &&
+		config.max_request_body_bytes <= http.MAX_BODY_SIZE &&
 		http3.live_config_valid(live)
 	live.early_request_policy = nil
 

@@ -689,7 +689,7 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 	}
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
-	assert(async.h3_pool_init(pool, {}, allocator).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = allocator}).kind == .None)
 	port := site.app.port
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {

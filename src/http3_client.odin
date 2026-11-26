@@ -35,19 +35,35 @@ import "core:time"
 import http "http"
 import http3 "http/v3"
 
-// Settings for an H3_Pool. Zero values: 4 lanes, 30 s idle, the capsule's
-// QPACK defaults, no ECN, no response size limit, no decoding.
+// The lanes an H3_Pool keeps when H3_Pool_Config.max_lanes is zero.
+H3_DEFAULT_LANES :: http3.DEFAULT_POOL_LANES
+
+// Settings for an H3_Pool. Zero values select the defaults named.
 H3_Pool_Config :: struct {
-	// QUIC connections kept at once, 1 to 32 (zero: 4).
-	max_lanes:          int,
-	idle:               H3_Idle_Config,
-	qpack:              H3_Qpack_Config,
-	ecn:                bool,
-	// The largest response body accepted, in octets as sent; zero: no limit.
-	max_response_bytes: int,
+	// QUIC connections kept at once, 1 to 32. Zero is H3_DEFAULT_LANES.
+	max_lanes:               int,
+	// Zero is the capsule's 30 s.
+	idle:                    H3_Idle_Config,
+	// Zero is the capsule's QPACK defaults.
+	qpack:                   H3_Qpack_Config,
+	// Send ECN marks when the path supports them. Zero is off.
+	ecn:                     bool,
+	// The largest response body accepted, in octets as sent, at most
+	// HTTP_MAX_BODY_SIZE; a larger one fails the exchange with .Capacity.
+	// Zero is HTTP_DEFAULT_MAX_BODY_SIZE.
+	max_response_body_bytes: i64,
+	// The body once decoded, at most HTTP_MAX_BODY_SIZE; over it
+	// h3_exchange_read fails with .Capacity (decode = .Decoded_Limit). Zero
+	// is max_response_body_bytes.
+	max_decoded_bytes:       i64,
 	// Codings to decode: accept-encoding is advertised when a request has
-	// none, and h3_exchange_read decodes a body sent with one of them.
-	decode:             bit_set[Coding],
+	// none, and h3_exchange_read decodes a body sent with one of them. Zero
+	// decodes none.
+	decode:                  bit_set[Coding],
+	// Holds the lanes and every exchange's and tunnel's buffers. It is used
+	// from every task that runs on the pool, so it must be usable from every
+	// worker. Zero is context.allocator at h3_pool_init.
+	allocator:               mem.Allocator,
 }
 
 // A pool of HTTP/3 lanes shared by the tasks that run exchanges and tunnels
@@ -178,25 +194,27 @@ H3_Client_Tunnel :: struct {
 // tunnel's output and detaches it; .Yield runs it again in this resume.
 H3_Client_Tunnel_Step :: #type proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result
 
-// Prepares a pool. allocator holds the lanes and must be usable from every
-// worker; the pool is shared by every task that runs exchanges on it.
-// .Invalid_Config for settings the capsule refuses.
-h3_pool_init :: proc(p: ^H3_Pool, config: H3_Pool_Config, allocator := context.allocator) -> Error {
+// Prepares a pool, shared by every task that runs exchanges on it.
+// .Invalid_Config for settings the capsule refuses and for limits out of
+// range.
+h3_pool_init :: proc(p: ^H3_Pool, config: H3_Pool_Config) -> Error {
 	if p == nil {
 		return {kind = .Invalid_Config}
 	}
 	if p._self != nil {
 		return {kind = .Already_Initialized}
 	}
-	if config.max_lanes < 0 || config.max_lanes > http3.POOL_CAP || config.max_response_bytes < 0 {
+	settings, valid := h3_pool_config_resolve(config)
+	if !valid {
 		return {kind = .Invalid_Config}
 	}
+	allocator := settings.allocator
 	p^ = {}
-	if http3.pool_init(&p._pool, {max_lanes = config.max_lanes, idle = config.idle, nonblocking = true}, allocator) != .None {
+	if http3.pool_init(&p._pool, {max_lanes = settings.max_lanes, idle = settings.idle, nonblocking = true}, allocator) != .None {
 		p^ = {}
 		return {kind = .Invalid_Config}
 	}
-	p._config = config
+	p._config = settings
 	p._allocator = allocator
 	p._self = p
 
@@ -310,7 +328,7 @@ h3_exchange_begin :: proc(
 	}
 	x._request.upload = &x._upload
 	x._request.body_sink = &x._sink
-	x._request.max_response_bytes = p._config.max_response_bytes
+	x._request.max_response_bytes = int(p._config.max_response_body_bytes)
 	x._request.qpack = p._config.qpack
 	x._request.ecn = p._config.ecn
 	h3_target_request(&x._target, &x._request)
@@ -1502,11 +1520,10 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 		if !known || coding == .Identity || coding not_in decode {
 			break
 		}
-		limit := i64(x._pool._config.max_response_bytes)
 		config := Body_Decoder_Config {
 			coding            = coding,
-			max_encoded_bytes = limit,
-			max_decoded_bytes = limit,
+			max_encoded_bytes = x._pool._config.max_response_body_bytes,
+			max_decoded_bytes = x._pool._config.max_decoded_bytes,
 			allocator         = x._allocator,
 		}
 		if error := body_decoder_init(&x._decoder, config); error.kind != .None {
@@ -1879,4 +1896,29 @@ h3_tunnel_free :: proc(t: ^H3_Client_Tunnel) {
 		sync.atomic_sub(&t._pool._users, 1)
 	}
 	t^ = {}
+}
+
+// The pool's configuration with its defaults filled; false when a limit is
+// out of range.
+@(private)
+h3_pool_config_resolve :: proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool) {
+	result := config
+	if result.max_response_body_bytes == 0 {
+		result.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	}
+	if result.max_decoded_bytes == 0 {
+		result.max_decoded_bytes = result.max_response_body_bytes
+	}
+	if result.allocator.procedure == nil {
+		result.allocator = context.allocator
+	}
+	valid :=
+		result.max_lanes >= 0 &&
+		result.max_lanes <= http3.POOL_CAP &&
+		result.max_response_body_bytes > 0 &&
+		result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
+		result.max_decoded_bytes > 0 &&
+		result.max_decoded_bytes <= http.MAX_BODY_SIZE
+
+	return result, valid
 }

@@ -24,6 +24,11 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, live.idle, want.idle)
 	testing.expect_value(t, live.handshake_timeout, want.handshake_timeout)
 	testing.expect_value(t, live.request_timeout, want.request_timeout)
+	// The named defaults are the capsule's, and the body's is 64 KiB.
+	testing.expect_value(t, H3_DEFAULT_TIMEOUT, want.request_timeout)
+	testing.expect_value(t, live.max_connections, H3_DEFAULT_CONNECTIONS)
+	testing.expect_value(t, live.max_request_body, H3_DEFAULT_REQUEST_BODY_BYTES)
+	testing.expect_value(t, H3_DEFAULT_REQUEST_BODY_BYTES, 64 * 1024)
 	testing.expect(t, live.endpoint == endpoint && live.credentials == store)
 	testing.expect(t, live.on_request == nil && live.early_request_policy == nil, "the facade installs its callbacks at begin")
 
@@ -37,7 +42,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			max_connections = 8,
 			max_connections_per_address = 2,
 			retry_above = 4,
-			max_request_body = 1 << 20,
+			max_request_body_bytes = 1 << 20,
 			max_request_fields = 64,
 			max_request_field_bytes = 8192,
 			qpack = {table_capacity = 4096, blocked_streams = 8},
@@ -58,7 +63,8 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = endpoint, credentials = store, max_connections = -1},
 			{endpoint = endpoint, credentials = store, request_timeout = -time.Second},
 			{endpoint = endpoint, credentials = store, handshake_timeout = -time.Second},
-			{endpoint = endpoint, credentials = store, max_request_body = -1},
+			{endpoint = endpoint, credentials = store, max_request_body_bytes = -1},
+			{endpoint = endpoint, credentials = store, max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{endpoint = endpoint, credentials = store, max_request_fields = 1000},
 			{endpoint = endpoint, credentials = store, idle = {timeout = time.Second, disable = true}},
 			{endpoint = {net.IP4_Loopback, 70000}, credentials = store},

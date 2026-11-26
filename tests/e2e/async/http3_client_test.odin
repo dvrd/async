@@ -220,13 +220,13 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	r: async.Runtime
 	app: H3E_App
-	if !h3e_start(t, &app, &r, {max_request_body = 2 * H3C_MIB}) {
+	if !h3e_start(t, &app, &r, {max_request_body_bytes = 2 * H3C_MIB}) {
 		return
 	}
 	roots: async.Root_Pool
 	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {max_lanes = 2}, runtime.heap_allocator()).kind == .None)
+	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}).kind == .None)
 	upload := h3c_pattern(H3C_MIB)
 	defer delete(upload, runtime.heap_allocator())
 
@@ -275,7 +275,7 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 	roots: async.Root_Pool
 	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {max_lanes = 2}, runtime.heap_allocator()).kind == .None)
+	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}).kind == .None)
 
 	jobs: [2][4]H3C_Job
 	clients: [2]^H3C_Client
@@ -312,6 +312,74 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
+// A zero pool config bounds a response at HTTP_DEFAULT_MAX_BODY_SIZE, never
+// "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity.
+@(test)
+h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	upload := h3c_pattern(9 * H3C_MIB)
+	defer delete(upload, runtime.heap_allocator())
+
+	jobs := []H3C_Job{{path = "/echo", method = .POST, body = upload}}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 90 * time.Second), "the client finished") {
+		j := &jobs[0]
+		testing.expectf(t, j.error.kind == .Capacity, "a 9 MiB response under a zero config: %v %d, %d bytes, %v", j.error, j.status, len(j.received), j.failure)
+		testing.expect(t, len(j.received) <= async.HTTP_DEFAULT_MAX_BODY_SIZE, "no more than the default was read")
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
+// max_decoded_bytes bounds the decoded body apart from the encoded one: the
+// gzip text decodes past 20 bytes, so the read fails with .Capacity and
+// Decoded_Limit.
+@(test)
+h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Root_Pool
+	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, max_decoded_bytes = 20, allocator = runtime.heap_allocator()}).kind == .None)
+
+	jobs := []H3C_Job{{path = "/gzip", method = .GET}}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+		j := &jobs[0]
+		testing.expectf(t, j.error.kind == .Capacity, "gzip past max_decoded_bytes: %v %d %v", j.error, j.status, j.failure)
+		testing.expect_value(t, j.failure.decode, async.Coding_Decode_Error.Decoded_Limit)
+		testing.expect(t, len(j.received) <= 20, "no more than max_decoded_bytes was read")
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.root_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
 // A pool that decodes gzip offers it and hands back the decoded body.
 @(test)
 h3_client_decodes_gzip :: proc(t: ^testing.T) {
@@ -324,7 +392,7 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	roots: async.Root_Pool
 	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {decode = {.Gzip}}, runtime.heap_allocator()).kind == .None)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}).kind == .None)
 
 	jobs := []H3C_Job{{path = "/gzip", method = .GET}}
 	defer h3c_free_jobs(jobs)
@@ -504,7 +572,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	roots: async.Root_Pool
 	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {}, runtime.heap_allocator()).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 
 	c := new(H3C_Tunnel)
 	defer free(c)
@@ -545,7 +613,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	roots: async.Root_Pool
 	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {}, runtime.heap_allocator()).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 	bulk := h3c_pattern(H3C_BULK)
 	defer delete(bulk, runtime.heap_allocator())
 
@@ -590,7 +658,7 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	roots: async.Root_Pool
 	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {}, runtime.heap_allocator()).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 
 	c := new(H3C_Tunnel)
 	defer free(c)
@@ -629,8 +697,8 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
 	first_pool := new(async.H3_Pool)
 	second_pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(first_pool, {}, runtime.heap_allocator()).kind == .None)
-	assert(async.h3_pool_init(second_pool, {}, runtime.heap_allocator()).kind == .None)
+	assert(async.h3_pool_init(first_pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(second_pool, {allocator = runtime.heap_allocator()}).kind == .None)
 
 	open := []H3C_Job{{path = "/slow", method = .GET}}
 	defer h3c_free_jobs(open)
