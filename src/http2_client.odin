@@ -1417,8 +1417,8 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			}
 			config := Body_Decoder_Config {
 				coding            = coding,
-				max_encoded_bytes = c._config.max_body_bytes,
-				max_decoded_bytes = c._config.max_body_bytes,
+				max_encoded_bytes = i64(c._config.max_body_bytes),
+				max_decoded_bytes = i64(c._config.max_body_bytes),
 				allocator         = x._allocator,
 			}
 			if error := body_decoder_init(&x._decoder, config); error.kind != .None {

@@ -919,8 +919,8 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		if coding != .Identity {
 			config := Body_Decoder_Config {
 				coding            = coding,
-				max_encoded_bytes = x._config.max_body_bytes,
-				max_decoded_bytes = x._config.max_decoded_bytes,
+				max_encoded_bytes = i64(x._config.max_body_bytes),
+				max_decoded_bytes = i64(x._config.max_decoded_bytes),
 				allocator         = x._allocator,
 			}
 			if error := body_decoder_init(&x._decoder, config); error.kind != .None {

@@ -1502,7 +1502,7 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 		if !known || coding == .Identity || coding not_in decode {
 			break
 		}
-		limit := u64(x._pool._config.max_response_bytes)
+		limit := i64(x._pool._config.max_response_bytes)
 		config := Body_Decoder_Config {
 			coding            = coding,
 			max_encoded_bytes = limit,

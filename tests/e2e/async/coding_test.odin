@@ -57,7 +57,7 @@ coding_decode :: proc(
 	t: ^testing.T,
 	coding: async.Coding,
 	encoded: []u8,
-	max_decoded: u64 = 0,
+	max_decoded: i64 = 0,
 ) -> (
 	[dynamic]u8,
 	async.Coding_Decode_Error,

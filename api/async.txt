@@ -25,6 +25,7 @@ Budget_Scope	alias	budget.Scope
 Budget_Snapshot	alias	budget.Snapshot
 CLIENT_DEFAULT_CONNECTIONS	const	6
 CLIENT_DEFAULT_DIAL_TIMEOUT	const	10 * time.Second
+CODING_DEFAULT_GZIP_LEVEL	const	6
 CODING_ONE_SHOT_MAX_INPUT	const	1 << 20
 Capacity	alias	rt.Capacity
 Client	struct	struct

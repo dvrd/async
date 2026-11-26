@@ -178,3 +178,14 @@ body_decoder_identity_copies_within_its_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, body_decoder_step(&d, input[:1], output[:], true).err, Coding_Decode_Error.Trailing_Data)
 	body_decoder_destroy(&d)
 }
+
+// A negative limit is refused and leaves the decoder untouched; the gzip
+// level's zero is the named default.
+@(test)
+body_decoder_refuses_negative_limits :: proc(t: ^testing.T) {
+	d: Body_Decoder
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Gzip, max_encoded_bytes = -1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Identity, max_decoded_bytes = -1}).kind, Error_Kind.Invalid_Config)
+	testing.expect(t, !d._initialized)
+	testing.expect_value(t, CODING_DEFAULT_GZIP_LEVEL, 6)
+}

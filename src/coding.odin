@@ -73,17 +73,24 @@ coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Alloca
 	return result
 }
 
+// The gzip level a Body_Encoder_Config takes when it leaves gzip_level zero.
+CODING_DEFAULT_GZIP_LEVEL :: 6
+
 Body_Encoder_Config :: struct {
 	// .Gzip or .Brotli.
 	coding:     Coding,
-	// 1 (fastest) to 10 (best); zero selects 6. Brotli's stream encoder has one
-	// level and ignores it.
+	// 1 (fastest) to 10 (best). Brotli's stream encoder has one level and
+	// ignores it. Zero is CODING_DEFAULT_GZIP_LEVEL.
 	gzip_level: int,
-	// Above zero, a ceiling on the whole encoded body: passing it fails the
-	// encoder with .Capacity (body_encoder_failure). Zero is unlimited.
+	// A ceiling on the whole encoded body: passing it fails the encoder with
+	// .Capacity (body_encoder_failure). Zero is unlimited, the one size limit
+	// whose zero is (docs/configs.md R1): the output is bounded by the input
+	// the caller supplies.
 	max_output: int,
 	// Holds the encoder's state, which stays allocated until
-	// body_encoder_destroy. Zero selects the process heap.
+	// body_encoder_destroy. Zero is the process heap (not context.allocator:
+	// an encoder may be created on one task and stepped from an offload
+	// worker).
 	allocator:  mem.Allocator,
 }
 
@@ -133,7 +140,7 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 		if allocation != nil || encoder == nil {
 			return {kind = .Allocation_Failed, allocation_cause = allocation}
 		}
-		level := deflate.Deflate_Level.Default
+		level := deflate.Deflate_Level(CODING_DEFAULT_GZIP_LEVEL)
 		if config.gzip_level > 0 {
 			level = deflate.Deflate_Level(config.gzip_level)
 		}
@@ -302,16 +309,16 @@ BODY_DECODER_BROTLI_WINDOW :: 1 << 22 - 16
 Body_Decoder_Config :: struct {
 	// .Identity copies the body through the same limits.
 	coding:            Coding,
-	// Bounds on the encoded and the decoded body; zero selects
-	// BODY_DECODER_DEFAULT_LIMIT. Passing either fails the step with
-	// .Encoded_Limit or .Decoded_Limit.
-	max_encoded_bytes: u64,
-	max_decoded_bytes: u64,
+	// Bounds on the encoded and the decoded body. Passing either fails the
+	// step with .Encoded_Limit or .Decoded_Limit. Negative is refused. Zero is
+	// BODY_DECODER_DEFAULT_LIMIT.
+	max_encoded_bytes: i64,
+	max_decoded_bytes: i64,
 	// Bytes of brotli history, from brotli.DECODER_WINDOW_MIN (1008) to
-	// brotli.DECODER_WINDOW_MAX; zero selects BODY_DECODER_BROTLI_WINDOW.
+	// brotli.DECODER_WINDOW_MAX. Zero is BODY_DECODER_BROTLI_WINDOW.
 	brotli_window:     int,
-	// Holds the decoder's state and window until body_decoder_destroy. Zero
-	// selects the process heap.
+	// Holds the decoder's state and window until body_decoder_destroy. Zero is
+	// the process heap, as for Body_Encoder_Config.
 	allocator:         mem.Allocator,
 }
 
@@ -333,7 +340,8 @@ Body_Decoder :: struct {
 }
 
 // .Already_Initialized for a decoder not destroyed since its last init, which
-// is left as it was; .Invalid_Config for a brotli_window outside its range;
+// is left as it was; .Invalid_Config for a brotli_window outside its range or
+// a negative limit;
 // .Allocation_Failed when the state cannot be allocated. Any other failure
 // leaves d zero.
 // Lifted from surf async/exchange/exchange.odin:1015-1030 and 1382-1424, which
@@ -344,6 +352,9 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 	}
 	if d._initialized {
 		return {kind = .Already_Initialized}
+	}
+	if config.max_encoded_bytes < 0 || config.max_decoded_bytes < 0 {
+		return {kind = .Invalid_Config}
 	}
 	d^ = {}
 	window := config.brotli_window
@@ -357,7 +368,7 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 	if allocator.procedure == nil {
 		allocator = runtime.heap_allocator()
 	}
-	max_encoded, max_decoded := config.max_encoded_bytes, config.max_decoded_bytes
+	max_encoded, max_decoded := u64(config.max_encoded_bytes), u64(config.max_decoded_bytes)
 	if max_encoded == 0 {
 		max_encoded = BODY_DECODER_DEFAULT_LIMIT
 	}
