@@ -543,6 +543,9 @@ client_request_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 	case .Queued:
 		return 0, {kind = .Pending}
 	case .HTTP1:
+		if x._error.kind != .None {
+			return 0, x._error
+		}
 		n, error = h1_request_write(&x._h1, data)
 	case .H2:
 		n, error = h2_request_write(&x._h2, data)
@@ -567,6 +570,9 @@ client_request_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil
 	case .Queued:
 		return {kind = .Pending}
 	case .HTTP1:
+		if x._error.kind != .None {
+			return x._error
+		}
 		error = h1_request_finish(&x._h1, trailers)
 	case .H2:
 		error = h2_request_finish(&x._h2, trailers)
@@ -593,6 +599,9 @@ client_response_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 	case .Queued:
 		return {}, {kind = .Pending}
 	case .HTTP1:
+		if x._error.kind != .None {
+			return {}, x._error
+		}
 		head, error := h1_response_head(&x._h1)
 		if error.kind != .None {
 			return {}, error
@@ -628,6 +637,9 @@ client_response_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 	case .Queued:
 		return 0, {kind = .Pending}
 	case .HTTP1:
+		if x._error.kind != .None {
+			return 0, x._error
+		}
 		return h1_response_read(&x._h1, buffer)
 	case .H2:
 		return h2_response_read(&x._h2, buffer)
@@ -656,7 +668,8 @@ client_response_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 
 // Abandons the exchange: its stream is reset (HTTP/2, HTTP/3) or its
 // connection closed when it is destroyed (HTTP/1.1), and later calls fail with
-// .Cancelled. Destroy it afterwards as usual.
+// .Cancelled at once (a head or body not read yet is dropped). Destroy it
+// afterwards as usual.
 client_exchange_cancel :: proc(x: ^Client_Exchange) {
 	if x == nil || x._self != x || x._client == nil || !is_current_task(x._client._task) {
 		return

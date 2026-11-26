@@ -8,6 +8,7 @@ package async_e2e
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -407,5 +408,235 @@ client_keeps_several_waits_on_one_task :: proc(t: ^testing.T) {
 	testing.expect_value(t, us_count(&site.app.requests, .H2), 2)
 	testing.expect_value(t, us_count(&site.app.requests, .H3), 1)
 	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
+// One exchange per client on one task, for the tests of cancel and of a
+// client destroyed under its exchanges.
+UC_Probe :: struct {
+	r:           ^async.Runtime,
+	task:        async.Task,
+	port:        int,
+	path:        string,
+	configs:     []async.Client_Config,
+	clients:     [UC_MAX_CLIENTS]async.Client,
+	requests:    [UC_MAX_CLIENTS]async.Http_Request,
+	urls:        [UC_MAX_CLIENTS][128]u8,
+	xs:          [UC_MAX_CLIENTS]async.Client_Exchange,
+	begun:       bool,
+	begin_error: async.Error,
+	// Cancel: what the exchange's calls returned right after
+	// client_exchange_cancel (head, read, write).
+	cancel:      bool,
+	waiting:     [UC_MAX_CLIENTS]bool,
+	cancelled:   [UC_MAX_CLIENTS][3]async.Error_Kind,
+	// Destroy: the head each exchange got, and a copy of its first field.
+	heads:       [UC_MAX_CLIENTS]async.Client_Response,
+	field:       [UC_MAX_CLIENTS][64]u8,
+	field_len:   [UC_MAX_CLIENTS]int,
+	have:        [UC_MAX_CLIENTS]bool,
+	ready:       bool,
+	heads_in:    sync.Sema,
+	// After client_destroy, before client_exchange_destroy: the head's
+	// field strings still in live memory, and equal to the copy.
+	track:       ^mem.Tracking_Allocator,
+	live:        [UC_MAX_CLIENTS]bool,
+	same:        [UC_MAX_CLIENTS]bool,
+	ended:       [UC_MAX_CLIENTS]bool,
+	closing:     bool,
+	done:        sync.Sema,
+}
+
+uc_probe_spawn :: proc(run: ^UC_Probe, r: ^async.Runtime) {
+	run.r = r
+	run.task = {
+		data      = run,
+		resume    = uc_probe_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			run := cast(^UC_Probe)data
+			done := true
+			for i in 0 ..< len(run.configs) {
+				if async.client_cancel(&run.clients[i]) != .Done {
+					done = false
+				}
+			}
+			return .Done if done else .Yield
+		},
+		on_done   = proc(data: rawptr) {
+			run := cast(^UC_Probe)data
+			for i in 0 ..< len(run.configs) {
+				async.client_destroy(&run.clients[i])
+			}
+			for i in 0 ..< len(run.configs) {
+				if run.have[i] {
+					run.live[i], run.same[i] = uc_probe_head_alive(run, i)
+				}
+				async.client_exchange_destroy(&run.xs[i])
+			}
+			sync.post(&run.done)
+		},
+	}
+	assert(async.spawn(r, &run.task).kind == .None)
+}
+
+// Whether the head's first field still lies in memory the tracker holds, and
+// still reads as it did when the head arrived.
+uc_probe_head_alive :: proc(run: ^UC_Probe, i: int) -> (live: bool, same: bool) {
+	headers := run.heads[i].headers
+	if len(headers) == 0 || run.track == nil {
+		return false, false
+	}
+	name := uintptr(raw_data(headers[0].name))
+	track := run.track
+	sync.mutex_lock(&track.mutex)
+	for pointer, entry in track.allocation_map {
+		start := uintptr(pointer)
+		if name >= start && name + uintptr(len(headers[0].name)) <= start + uintptr(entry.size) {
+			live = true
+			break
+		}
+	}
+	sync.mutex_unlock(&track.mutex)
+	if live {
+		text := fmt.tprintf("%s: %s", headers[0].name, headers[0].value)
+		same = text == string(run.field[i][:run.field_len[i]])
+	}
+
+	return live, same
+}
+
+uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
+	run := cast(^UC_Probe)data
+	if !run.begun {
+		run.begun = true
+		for config, i in run.configs {
+			if error := async.client_begin(&run.clients[i], &run.task, config); error.kind != .None {
+				run.begin_error = error
+				return .Done
+			}
+			run.requests[i] = {
+				method = .GET,
+				url    = fmt.bprintf(run.urls[i][:], "https://synthetic.invalid:%d%s", run.port, run.path),
+			}
+			deadline := async.deadline_after(run.r, 15 * time.Second)
+			if error := async.client_request_begin(&run.clients[i], &run.xs[i], &run.requests[i], -1, deadline); error.kind != .None {
+				run.begin_error = error
+				return .Done
+			}
+		}
+	}
+	all := true
+	for i in 0 ..< len(run.configs) {
+		if run.ended[i] {
+			continue
+		}
+		x := &run.xs[i]
+		if !run.waiting[i] && !run.have[i] {
+			if _, bound := async.client_exchange_protocol(x); !bound {
+				all = false
+				continue
+			}
+			if async.client_request_finish(x).kind == .Pending {
+				all = false
+				continue
+			}
+			head, error := async.client_response_head(x)
+			if run.cancel {
+				if error.kind == .Pending {
+					run.waiting[i] = true
+				}
+			} else if error.kind == .None {
+				run.heads[i] = head
+				run.have[i] = true
+				if len(head.headers) > 0 {
+					text := fmt.bprintf(run.field[i][:], "%s: %s", head.headers[0].name, head.headers[0].value)
+					run.field_len[i] = len(text)
+				}
+			}
+		}
+		if run.cancel && run.waiting[i] {
+			async.client_exchange_cancel(x)
+			buffer: [16]u8
+			_, head := async.client_response_head(x)
+			_, read := async.client_response_read(x, buffer[:])
+			_, write := async.client_request_write(x, buffer[:])
+			run.cancelled[i] = {head.kind, read.kind, write.kind}
+			async.client_exchange_destroy(x)
+			run.ended[i] = true
+			continue
+		}
+		all = false
+	}
+	if !run.cancel && !run.ready {
+		ready := true
+		for i in 0 ..< len(run.configs) {
+			ready = ready && run.have[i]
+		}
+		if ready {
+			// The test thread cancels the task now: the exchanges stay.
+			run.ready = true
+			sync.post(&run.heads_in)
+		}
+	}
+	if run.cancel && all && !run.closing {
+		run.closing = true
+		for i in 0 ..< len(run.configs) {
+			_ = async.client_close(&run.clients[i], async.deadline_after(run.r, 2 * time.Second))
+		}
+	}
+	result := async.Resume_Result.Waiting
+	finished := true
+	for i in 0 ..< len(run.configs) {
+		step := async.client_resume(&run.clients[i])
+		if step == .Yield {
+			result = .Yield
+		}
+		if step != .Done {
+			finished = false
+		}
+	}
+	if run.closing && finished {
+		return .Done
+	}
+
+	return result
+}
+
+// client_exchange_cancel on an exchange waiting for its response head: every
+// later call returns .Cancelled at once, on each protocol, HTTP/1.1 included
+// (it used to keep returning .Pending with no wait armed).
+@(test)
+client_cancel_fails_later_calls_on_each_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	run := new(UC_Probe, runtime.heap_allocator())
+	defer free(run, runtime.heap_allocator())
+	run.port, run.path, run.configs, run.cancel = port, "/hold", configs[:], true
+	uc_probe_spawn(run, &r)
+	finished := sync.sema_wait_with_timeout(&run.done, 30 * time.Second)
+	testing.expect(t, finished, "the client task finished")
+	if !finished {
+		_ = async.cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+	}
+	testing.expectf(t, run.begin_error.kind == .None, "begin: %v", run.begin_error)
+	for config, i in configs {
+		want := [3]async.Error_Kind{.Cancelled, .Cancelled, .Cancelled}
+		testing.expectf(t, run.cancelled[i] == want, "%v: head, read, write after cancel: %v", config.protocols, run.cancelled[i])
+	}
 	uc_site_stop(t, site)
 }
