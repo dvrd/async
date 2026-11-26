@@ -48,6 +48,8 @@ H2E_Route :: enum {
 	Slow,
 	Goaway,
 	Refused,
+	// A tunnel whose step only asks for wake-ups (h2_tunnel_wake_at).
+	Timer,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -104,6 +106,13 @@ H2E_App :: struct {
 	// Requests the handler saw, and the first error other than .Pending a
 	// body read returned.
 	handled:    int,
+	// The /timer tunnel: ticks when each deadline was set and when the step
+	// ran past it, and the steps in all.
+	timer_set:   time.Tick,
+	timer_fired: time.Tick,
+	past_set:    time.Tick,
+	past_fired:  time.Tick,
+	timer_steps: int,
 	body_error: async.Error,
 }
 
@@ -170,6 +179,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Slow
 	case "/goaway":
 		return .Goaway
+	case "/timer":
+		return .Timer
 	case "/refused":
 		return .Refused
 	}
@@ -607,6 +618,44 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			q.accepted = true
 			async.h2_tunnel_attach(&q.tunnel, h2e_step, q)
 		}
+	case .Timer:
+		if !q.accepted {
+			error := async.h2_tunnel_accept(server, request.id, 200, nil, &q.tunnel)
+			if error.kind == .Pending {
+				return .Yield
+			}
+			if error.kind != .None {
+				return .Done
+			}
+			q.accepted = true
+			async.h2_tunnel_attach(&q.tunnel, h2e_timer_step, q)
+		}
+	}
+
+	return .Waiting
+}
+
+// The /timer tunnel's step: asks to be stepped 200 ms later and records when
+// it was; then asks for a deadline already past and records the next step;
+// then finishes the tunnel.
+h2e_timer_step :: proc(t: ^async.H2_Tunnel, user: rawptr) -> async.Resume_Result {
+	q := cast(^H2E_Req)user
+	app := q.app
+	app.timer_steps += 1
+	now := time.tick_now()
+	switch {
+	case app.timer_set == {}:
+		app.timer_set = now
+		async.h2_tunnel_wake_at(t, async.deadline_after(app.r, 200 * time.Millisecond))
+	case app.timer_fired == {}:
+		if time.tick_diff(app.timer_set, now) >= 200 * time.Millisecond {
+			app.timer_fired = now
+			app.past_set = time.tick_now()
+			async.h2_tunnel_wake_at(t, async.deadline_after(app.r, 0))
+		}
+	case app.past_fired == {}:
+		app.past_fired = now
+		_ = async.h2_tunnel_finish(t)
 	}
 
 	return .Waiting
@@ -1196,6 +1245,46 @@ h2_server_tunnels_both_ways :: proc(t: ^testing.T) {
 		testing.expectf(t, seen.echoed == 5, "%s: echoed %d bytes", name, seen.echoed)
 		testing.expectf(t, seen.finished, "%s: finished", name)
 	}
+}
+
+// h2_tunnel_wake_at on a server tunnel whose step does nothing else: a
+// wake-up 200 ms away steps it again within [200 ms, 2 s) with no traffic at
+// all, and a deadline already past steps it at the next pass. Then the step
+// finishes the tunnel and the client sees the stream end.
+@(test)
+h2_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {enable_connect_protocol = true})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		send, _, _ := http2.connection_connect_protocol(&cl.c)
+		if send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	st := h2e_client_open(&cl, "CONNECT", "/timer", false, "websocket")
+	if testing.expect(t, st != nil, "/timer opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "/timer answered")
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the step finished the tunnel")
+		testing.expect(t, st.ended && !st.reset, "ended cleanly")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect(t, app.timer_fired != {}, "the 200 ms wake-up stepped the tunnel")
+	waited := time.tick_diff(app.timer_set, app.timer_fired)
+	testing.expectf(t, waited >= 200 * time.Millisecond && waited < 2 * time.Second, "stepped %v after the wake-up was set", waited)
+	testing.expect(t, app.past_fired != {}, "a past deadline stepped the tunnel")
+	late := time.tick_diff(app.past_set, app.past_fired)
+	testing.expectf(t, late < 2 * time.Second, "a past deadline stepped it after %v", late)
 }
 
 // The client resets a live tunnel's stream (RST_STREAM CANCEL) after the
