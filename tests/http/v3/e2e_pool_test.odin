@@ -1,6 +1,7 @@
 package http3
 
 import "shared:async/tls"
+import "shared:async/quic/conn"
 import "core:fmt"
 import "core:sync"
 import "core:testing"
@@ -110,10 +111,13 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 		occupied := listener_occupied(&f.listener)
 		sync.unlock(&f.lock)
 		testing.expectf(t, occupied == 0, "round %d: the server still holds %d connections after its idle timeout", round, occupied)
+		// How the client saw its lane when it chose one for the next request.
+		lane := e2e_lane_timing(pool)
+		fmt.eprintfln("round %d before the request: %s", round, lane)
 		started := time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/302"}, budget = 3 * time.Second, result = result)
-		testing.expectf(t, result.error == .None && result.body_len == 302, "round %d after the idle timeout: %v %q after %v", round, result.error, e2e_reason(result), time.since(started))
-		testing.expectf(t, result.requests == 1, "round %d after the idle timeout: served as request %d of its lane", round, result.requests)
+		testing.expectf(t, result.error == .None && result.body_len == 302, "round %d after the idle timeout: %v %q after %v; %s", round, result.error, e2e_reason(result), time.since(started), lane)
+		testing.expectf(t, result.requests == 1, "round %d after the idle timeout: served as request %d of its lane; %s", round, result.requests, lane)
 		time.sleep(900 * time.Millisecond)
 		used, alive := e2e_lanes(pool)
 		fmt.eprintfln("round %d: pool slots used %d, clients not dead %d", round, used, alive)
@@ -122,6 +126,38 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.listener.admitted, u64(14))
 	used, _ := e2e_lanes(pool)
 	testing.expectf(t, used <= 1, "%d lanes in use for one origin", used)
+}
+
+// The pool's first live lane as the client sees its idle lifetime: the base
+// PTO and RTT estimate behind it, the idle period they give (RFC 9000 10.1:
+// max(negotiated, 3 x PTO)), the negotiated and peer timeouts, and how long
+// the lane has been quiet.
+e2e_lane_timing :: proc(pool: ^Pool) -> string {
+	for slot in pool.slots {
+		c := slot.client
+
+		if !slot.used || c == nil || c.dead || !c.adopted {
+			continue
+		}
+
+		now := transport_now()
+		timing := conn.timing_stats(&c.transport, now)
+		model := &c.transport.model
+
+		return fmt.tprintf(
+			"lane: base PTO %d ms (smoothed_rtt %d, rttvar %d, max_ack_delay %d), idle period %d ms, negotiated %d ms, peer idle %d ms, quiet for %d ms",
+			timing.base_pto_ms,
+			model.smoothed_rtt,
+			model.rttvar,
+			model.max_ack_delay,
+			timing.effective_timeout_ms,
+			timing.negotiated_timeout_ms,
+			c.peer_idle_ms,
+			now - c.transport.idle.last_activity,
+		)
+	}
+
+	return "no live lane"
 }
 
 // Scenario 7c: the server restarts on the same port. The pooled lane is
