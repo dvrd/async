@@ -2202,7 +2202,10 @@ ws_alpn := [1]string{ALPN_HTTP1}
 // Starts an HTTP/1.1 upgrade on stream from task, the running task: dials it
 // first when config.dial is set, otherwise stream must be open and idle.
 // Then call ws_dial_finish from every resume until it is not .Pending.
-// stream stays the caller's: on failure it closes it.
+// stream stays the caller's and nothing here closes it: after a failure (of
+// this call, ws_dial_finish or ws_dial_wait) the caller aborts an open or
+// dialing stream (stream_abort), drives it until stream_quiescent and
+// destroys it, as after a failed dial.
 ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial_Config) -> Error {
 	if d == nil || task == nil || stream == nil {
 		return {kind = .Invalid_Config}
