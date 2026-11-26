@@ -6,12 +6,6 @@ import "core:os"
 import "core:sync"
 import async "shared:async"
 
-// One request's state, kept in request.user until the request closes.
-Request :: struct {
-	exchange: async.Exchange_Body,
-	answered: bool,
-}
-
 Site :: struct {
 	task:   async.Task,
 	server: async.Server,
@@ -22,33 +16,11 @@ Site :: struct {
 }
 
 handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
-	state := cast(^Request)r.user
-	if async.request_closed(r) {
-		if state != nil {
-			async.exchange_destroy(&state.exchange)
-			free(state)
-			r.user = nil
-		}
-		return .Done
-	}
-	if state == nil {
-		state = new(Request)
-		r.user = state
-	}
-	if state.answered {
-		return .Waiting
-	}
 	body := fmt.tprintf("hello %s\n", async.request_path(r))
-	if async.response_exchange_init(w, &state.exchange).kind != .None {
-		return .Done
-	}
-	async.exchange_respond(&state.exchange, {status = 200, content_length = i64(len(body))})
-	chunk, _ := async.owned_copy_bounded(transmute([]u8)body, len(body))
-	async.exchange_submit(&state.exchange, &chunk)
-	async.exchange_finish(&state.exchange)
-	async.response_send(w, &state.exchange)
-	state.answered = true
-	return .Waiting
+	// The body is copied and the server sends it: the handler is done. On an
+	// error nothing was answered, and .Done answers 500 or resets the stream.
+	_ = async.response_text(w, 200, body)
+	return .Done
 }
 
 resume :: proc(data: rawptr) -> async.Resume_Result {

@@ -513,8 +513,10 @@ resolve_begin	proc	proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error
 resolve_destroy	proc	proc(r: ^Resolve)
 resolve_finish	proc	proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 resolve_wait	proc	proc(r: ^Resolve) -> Error
+response_bytes	proc	proc(w: ^Server_Response, status: int, body: []u8, headers: []Http_Header = nil) -> Error
 response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error
 response_send	proc	proc(w: ^Server_Response, x: ^Exchange_Body) -> Error
+response_text	proc	proc(w: ^Server_Response, status: int, text: string, headers: []Http_Header = nil) -> Error
 response_trailers	proc	proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 retire_group_unstarted	alias	rt.retire_group_unstarted
 root_pool_destroy	alias	tls_api.root_pool_destroy

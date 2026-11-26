@@ -4,7 +4,16 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased (next major)
 
-The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 037.
+The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 048.
+
+### A fixed answer in one call (plan 048)
+
+An addition: nothing changes for a handler that answers through `response_exchange_init` and `response_send`.
+
+| Before | Now |
+| --- | --- |
+| A fixed body took a state record in `request.user`, `response_exchange_init`, `exchange_respond`, `owned_copy_bounded`, `exchange_submit`, `exchange_finish`, `response_send`, then `request_closed`, `exchange_destroy` and a free | `response_bytes(w, status, body, headers = nil) -> Error`, or `response_text` with a string body: the body is copied from `request_allocator` (charged to the request's budget), the server owns the exchange and frees it when the request closes, and the handler returns `.Done` at once. A HEAD request gets the head with `content-length` of the body and no body. Errors: `.Wrong_Phase` when the request was already answered, `.Closed` or the reset's reason when it closed, `.Capacity` when the budget refuses the copy, `.Allocation_Failed` with its cause, `.Invalid_Config` for a head the exchange refuses |
+| After `server_websocket_accept` returned `.Refused`, a handler that returned `.Done` before `request_closed` abandoned the request (HTTP/2 and HTTP/3 reset the stream after the refusal) | The server owns the refusal as it owns `response_bytes`' answer: `.Done` ends the handler's part, the refusal is sent whole, and the handler is not called again. A handler that waits for `request_closed` works as before |
 
 ### One set of config rules (plan 037)
 
