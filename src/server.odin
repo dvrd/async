@@ -5,11 +5,9 @@ package async
 // HTTP/1.1 or the HTTP/2 facade, and an optional HTTP/3 listener on the accept
 // task, all behind one handler that sees one request type.
 //
-// Lifted from Saba's server runtime (src/core/connection.odin): the accept
-// task and its listen and bound endpoint (462-500), the batched accept loop
-// (accept_connections 512-568) and its error policy (accept_error_action
-// 610-660), the HTTP/3 listener task beside it (441-460) and the ALPN dispatch
-// after the TLS handshake (1003-1024). Routing, admission, observability and
+// It follows Saba's server runtime: the accept task with its listen and bound
+// endpoint, the batched accept loop and its error policy, the HTTP/3 listener
+// beside it and the ALPN dispatch after the TLS handshake. Routing, admission, observability and
 // response content coding stay Saba's.
 //
 // Lifetime:

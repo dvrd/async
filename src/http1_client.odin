@@ -7,12 +7,9 @@ package async
 // chunked, or the close) and handed out de-chunked. The caller decides from
 // h1_exchange_reusable whether the Stream takes another exchange.
 //
-// Lifted from surf's async exchange (src/async/exchange/exchange.odin:
-// exchange_begin 110-192 and stream_exchange_begin 943-990 for the head
-// encode, stream_write_step 1548-1638 and stream_stop_upload 1519-1546 for the
-// pushed upload and its stop on an early response, exchange_head_step 762-840
-// for the head, the 1xx limit and reuse, exchange_body_finished/
-// exchange_body_step 841-942 for framing and limits) without surf's types.
+// The head encode, the pushed upload and its stop on an early response, the
+// head, the 1xx limit and reuse, and body framing and limits follow surf's
+// async exchange, without surf's types.
 // Pooling, redirects, retries, upload sources and response assembly stay
 // surf's.
 //

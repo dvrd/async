@@ -4,11 +4,10 @@ package async
 // the origin's connections on one task, picks the protocol for each request
 // and falls back from HTTP/3 to TCP when nothing was sent.
 //
-// Lifted from surf: the HTTP/3 attempt with half the remaining deadline and
-// its fallback rule (src/http.odin:257-302, src/http3.odin:83-88), and the
-// ALPN dispatch after the TLS handshake (src/http.odin:380-392,
-// src/http2.odin:534-545). Cross-origin pooling, redirects, retries, cookies
-// and the blocking buffered path stay surf's.
+// HTTP/3 is attempted with half the remaining deadline, with a fallback rule
+// for TCP, and the ALPN result after the TLS handshake picks the protocol, as
+// surf does. Cross-origin pooling, redirects, retries, cookies and the
+// blocking buffered path stay surf's.
 //
 // Lifetime:
 //
@@ -1052,8 +1051,7 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	return {}
 }
 
-// surf's rule for sending a request again over TCP after HTTP/3 failed
-// (src/http.odin:279-296, src/http3.odin:83-88).
+// surf's rule for sending a request again over TCP after HTTP/3 failed.
 @(private)
 client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) -> bool {
 	method := x._request.method

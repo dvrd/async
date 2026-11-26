@@ -205,7 +205,7 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			stream_dial_release(s)
 			return stream_fail(s, error)
 		}
-		// Connect to the very set the policy accepted (surf session.odin:1313-1347).
+		// Connect to the very set the policy accepted.
 		if begin := begin_dns_connect(&d.connect, &d.resolve._query); begin.status != .Success {
 			s._dns_error = begin
 			stream_dial_release(s)
@@ -279,7 +279,7 @@ dial_wait :: proc(s: ^Stream) -> Error {
 	return stream_wait(s, false, false, s._deadline)
 }
 
-// Starts the TLS client over the connected socket (surf session.odin:865-935).
+// Starts the TLS client over the connected socket.
 // A failure closes the socket and leaves the Stream failed and quiescent.
 @(private)
 stream_dial_tls :: proc(s: ^Stream) -> Error {
@@ -485,7 +485,7 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 	}
 	results := dns_results(&r._query)
 
-	// One refused address refuses the set (surf session.odin:1313-1340).
+	// One refused address refuses the set.
 	if r._policy != nil && !r._policy(r._host, results, r._user) {
 		r._error = {kind = .Refused}
 		return nil, r._error
@@ -595,8 +595,7 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 //
 // IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
 // 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 and 240.0.0.0/4. IPv6: ::, ::1,
-// fe80::/10, fc00::/7, ff00::/8 and 64:ff9b::/96. Lifted from surf's
-// address_policy_public_only (src/http.odin:1440-1535).
+// fe80::/10, fc00::/7, ff00::/8 and 64:ff9b::/96, as surf's public-only policy does.
 address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
 	ip4_refused :: proc(ip: net.IP4_Address) -> bool {
 		switch {

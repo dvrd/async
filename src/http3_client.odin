@@ -7,10 +7,8 @@ package async
 // lane can take a request, pushes request bodies, buffers response bodies
 // (decoding them when asked), and arms exactly the waits a lane needs.
 //
-// Lifted from surf's src/http3.odin: execute_http3 (89-282) and its field
-// lowercasing (117-134), http3_pool_reuse (375-426) and the dummy 0.0.0.0
-// address it passed to pool_exchange_request on a reuse (189-207), and the
-// websocket CONNECT (821-1119).
+// The exchange, its field lowercasing, pool reuse (with a dummy 0.0.0.0 address
+// on a reuse) and the websocket CONNECT follow surf's HTTP/3 client.
 //
 // Lifetime, for one exchange (a tunnel is the same with h3_tunnel_open):
 //

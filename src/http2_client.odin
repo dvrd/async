@@ -7,10 +7,9 @@ package async
 // this file adds the client role: requests, pushed request bodies, response
 // heads, bodies and trailers, and extended CONNECT tunnels (RFC 8441).
 //
-// Lifted from surf's blocking HTTP/2 client (src/http2.odin:614-2030): its
-// limits, request mapping, body send, event dispatch, header copy, error
-// mapping and stream reaping. Not its drive loop: nothing here blocks; every
-// call returns .Pending instead, and the connection task is woken by the
+// Limits, request mapping, body send, event dispatch, header copy, error
+// mapping and stream reaping follow surf's blocking HTTP/2 client, but not its
+// drive loop: nothing here blocks; every call returns .Pending instead, and the connection task is woken by the
 // Stream, a deadline or the connection's signal.
 //
 // Lifetime, for one connection:

@@ -340,8 +340,6 @@ Body_Decoder :: struct {
 // a negative limit;
 // .Allocation_Failed when the state cannot be allocated. Any other failure
 // leaves d zero.
-// Lifted from surf async/exchange/exchange.odin:1015-1030 and 1382-1424, which
-// drive the gzip decoder the same way.
 body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Error {
 	if d == nil {
 		return {kind = .Invalid_Config}

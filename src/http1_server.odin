@@ -8,11 +8,9 @@ package async
 // close-delimited for HTTP/1.0), keeps the connection alive between requests
 // and hands it back after a 101.
 //
-// Lifted from Saba's HTTP/1 connection (core/server.odin handle_http 126-530,
-// continue_write 534-558, prepare_request 560-650, task_read 652-679,
-// transfer_budget/transfer_window 735-786, queue_response 844-962;
-// core/connection.odin request_wants_close 1375-1400, response_can_reuse
-// 1402-1417; core/response.odin produce_stream 570-659). Routing, request
+// It follows Saba's HTTP/1 connection: request handling, writes, request
+// preparation, reads, transfer budgets and windows, response queueing, the
+// close and reuse rules and streamed bodies. Routing, request
 // contexts, response content coding, observability and admission stay Saba's.
 //
 // Lifetime: begin the Stream (accept_tcp, accept_tls_begin/finish), then

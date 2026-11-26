@@ -19,12 +19,9 @@ package async
 // - H2_Tunnel of an H2_Client: stepped by the task that owns the client;
 //   ws_session_resume ends with that task's h2_client_resume.
 //
-// Lifted from Saba's session (websocket/websocket.odin: Config 705-727,
-// config_normalize 14-88, Session 802-837, resume 639-703, wait 584-637,
-// read_step 346-428, write_step 1129-1268, send 436-480, close 482-502) and
-// its Upgrade_IO, which already ran one session over three transports; the
-// frame parsing follows surf's (websocket_async.odin 1149-1530) without its
-// executor. Routing, policy and application callbacks stay the caller's.
+// The session follows Saba's (its config, resume, wait, read, write, send and
+// close steps and an Upgrade_IO that already ran one session over three
+// transports); the frame parsing follows surf's, without its executor. Routing, policy and application callbacks stay the caller's.
 
 import "core:crypto"
 import "core:mem"
@@ -35,8 +32,7 @@ import budget "budget"
 import http "http"
 import websocket "websocket"
 
-// Defaults and bounds of WS_Config (Saba DEFAULT_FRAME_BYTES,
-// DEFAULT_MESSAGE_BYTES, MAX_MESSAGE_BYTES, websocket.odin:14-16).
+// Defaults and bounds of WS_Config (as Saba's).
 WS_DEFAULT_FRAME_BYTES :: 64 * mem.Kilobyte
 WS_DEFAULT_MESSAGE_BYTES :: 1 * mem.Megabyte
 WS_MAX_MESSAGE_BYTES :: 64 * mem.Megabyte
@@ -151,8 +147,8 @@ WS_Events :: struct {
 	user:        rawptr,
 }
 
-// Settings of one session; zero values select the defaults named, lifted from
-// Saba's config_normalize (websocket.odin:14-88).
+// Settings of one session; zero values select the defaults named, as Saba's
+// config normalisation does.
 WS_Config :: struct {
 	// One received frame's payload and one whole message, each at most
 	// WS_MAX_MESSAGE_BYTES. Above either the session closes with 1009.

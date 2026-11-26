@@ -7,8 +7,7 @@ package async
 // needs, so an idle connection costs nothing until a byte, a deadline or a
 // wake arrives.
 //
-// Lifted from Saba's driver (src/core/http2.odin), which polled every 1 ms
-// because its per-request pseudo-tasks could not be woken. Here every wake
+// Saba's driver polled every 1 ms because its per-request pseudo-tasks could not be woken. Here every wake
 // targets the connection's own task.
 //
 // Lifetime, for one connection:

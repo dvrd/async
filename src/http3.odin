@@ -7,9 +7,10 @@ package async
 // arms exactly the waits the listener needs, so an idle listener costs nothing
 // until a datagram, a timer or a wake arrives.
 //
-// Lifted from Saba's src/core/http3.odin, which assigned the capsule's 24
-// Live_Config fields itself (187-212), stepped the listener with a 1 ms sleep
-// (222-252) and converted requests and responses by hand (261-689).
+// Saba's listener assigned the capsule's 24 Live_Config fields itself, stepped
+// with a 1 ms sleep and converted requests and responses by hand; here the
+// config has defaults, the listener waits on its socket and requests are
+// converted by the facade.
 //
 // Lifetime, for one listener:
 //
