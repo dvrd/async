@@ -34,6 +34,12 @@ A `Stream` is a duplex byte stream, plain TCP or TLS, that one task reads, write
 
 The TLS capsule's blocking `dial_until` is the same dial for blocking callers: one wall-clock deadline over resolution, connect and handshake, and the same `Address_Policy`.
 
+### Helpers (`src/deferred.odin`, `src/coding.odin`, the budget block of `src/async.odin`)
+
+- `Deferred` wakes a task once when work on another thread completes. The task owns the Deferred and ends it in `on_done`; each producer owns a `Deferred_Producer` with its own `Signal`, so a producer may outlive the task and the runtime. `offload_submit_deferred` completes one from an offload job.
+- `Body_Encoder` and `Body_Decoder` drive the `compress` capsule's gzip and brotli codecs a step at a time; `coding_negotiate` and `Coding` come from the `http` capsule's Accept-Encoding parser; `coding_encode_smaller` encodes a whole body once.
+- `Scope_Tree` and `allocate_pinned` live in the `budget` capsule, because `http/exchange` and `http/v2` use them too; the root re-exports them with the budget, owned, signal and offload names a host needs.
+
 ## Temporary exceptions
 
 There are none. An exception is a `{from, to}` entry in `LAYER_EXCEPTIONS` (`tools/harness/suites.odin`) for an import that breaks the layers until a planned move removes it. When the last import matching an exception disappears, the harness reports the stale entry so it can be deleted.

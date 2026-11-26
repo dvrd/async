@@ -2,6 +2,47 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## Helpers and re-exports (plan 025)
+
+Nothing is removed. `shared:async` now re-exports the budget, owned, signal and offload names Saba and surf use, and carries the patterns both wire by hand. A file can drop its `shared:async/budget`, `owned`, `signal` and `offload` imports once every call goes through `async.`.
+
+### Re-exported names
+
+Prefix the name with the package, as below; types take a capitalized prefix. `Scope_Tree` and the `scope_tree_*` procedures keep their names.
+
+| Capsule call | Root name |
+| --- | --- |
+| `budget.Scope`, `Error`, `Lease`, `Limits`, `Cost`, `Snapshot`, `MAX_DEPTH` | `Budget_Scope`, `Budget_Error`, `Budget_Lease`, `Budget_Limits`, `Budget_Cost`, `Budget_Snapshot`, `BUDGET_MAX_DEPTH` |
+| `budget.close`, `cost_of`, `covers`, `create_child`, `create_root`, `phase_of`, `release`, `release_scope`, `reserve`, `retain_scope`, `same_root`, `same_scope`, `scope_of`, `snapshot`, `managed` | `budget_close` … `budget_managed` (the same names, prefixed) |
+| `budget.Binding`, `Allocator_Error` | `Budget_Binding`, `Budget_Allocator_Error` |
+| `budget.allocate`, `allocation_info`, `allocator`, `allocator_scope`, `is_managed_allocator`, `binding_release`, `retain_allocator`, `stats`, `allocate_pinned`, `pin_allocator` | `budget_allocate` … `budget_pin_allocator` (prefixed) |
+| `budget.create` (a Binding) | `budget_binding_create` |
+| `owned.Chunk`, `Error`, `allocate`, `copy_bounded`, `destroy`, `move`, `take_dynamic`, `valid` | `Owned_Chunk`, `Owned_Error`, `owned_allocate`, `owned_copy_bounded`, `owned_destroy`, `owned_move`, `owned_take_dynamic`, `owned_valid` |
+| `signal.Signal`, `create`, `detach`, `release`, `retain`, `wake` | `Signal`, `signal_create`, `signal_detach`, `signal_release`, `signal_retain`, `signal_wake` |
+| `offload.Error`, `Handle`, `Notification`, `Pool`, `Work`, `Work_Context` | `Offload_Error`, `Offload_Handle`, `Offload_Notification`, `Offload_Pool`, `Offload_Work`, `Offload_Work_Context` |
+| `offload.cancel`, `cancelled`, `init`, `shutdown`, `join`, `destroy`, `poll`, `release`, `submit_scoped` | `offload_cancel` … `offload_submit_scoped` (prefixed) |
+
+### Helpers that replace consumer code
+
+| Today | Root |
+| --- | --- |
+| Saba `core/server.odin:1494-1532`, `core/http2.odin:973-983, 1557-1567`, `core/http3.odin:277-282`; surf `src/http.odin:1593-1729`, `src/async/client.odin:515-624`, `src/async/coordinator.odin:1194-1260`: a connection scope under the server, an operation scope and its Binding, closed in order | `Scope_Tree`: `scope_tree_open_connection` (or `scope_tree_share_connection` for a stream under its connection), `scope_tree_open_operation` or `scope_tree_adopt_operation`, `scope_tree_connection_allocator`, `scope_tree_close_operation`, `scope_tree_close` |
+| surf `src/async/client.odin:637-645`, `redirect.odin:292, 383-390`, `stream/stream.odin:71-86`: `is_managed_allocator`, `retain_allocator`, `allocate`, `release` | `budget_allocate_pinned` (one allocation) or `budget_pin_allocator` (keep the Binding) |
+| Saba `offload/response.odin:81-171`: a `Notice` holding a retained `Signal`, `wake`/`drop_notice`, `submit_scoped` with a tick deadline | `Deferred` with `deferred_begin`, `offload_submit_deferred(pool, &d, &work, scope, deadline)`, `deferred_poll` each resume, `deferred_end` in `on_done` |
+| Saba `upstream/response.odin:160-380`; surf `src/async/coordinator.odin:20-24, 55-79`, `pool.odin:569-573`, `stream/stream.odin:302-305`: `signal.retain`, `wake`, poll, `release` | `deferred_producer` for the other thread, `deferred_complete` there, then `deferred_producer_release` |
+| Saba `core/content_coding.odin:133-380` (Accept-Encoding parse and negotiation); surf `src/async/exchange/exchange.odin:964-1038` | `coding_negotiate`; `Coding`, `coding_token` |
+| Saba `encode_smaller`, `brotli_compress`, `gzip_compress` (`core/content_coding.odin:47-131`) | `coding_encode_smaller(coding, input, allocator, best)` |
+| Saba `Coding_Stream`'s encoder adapters reading `brotli.Stream_Encoder` and `step.Deflate_Encoder` fields (`core/content_coding.odin:570-628`) | `Body_Encoder` with `body_encoder_write`, `pull`, `pending`, `finish`, `finished`, `failed` |
+| surf `deflate.inflate_gzip_decoder_step` and the identity copy with `max_decoded_bytes` (`src/async/exchange/exchange.odin:1015-1030, 1382-1424`) | `Body_Decoder` (gzip, brotli or identity) with `body_decoder_step` |
+
+Behaviour to check before switching:
+
+- `deferred_poll` is true once, on the first resume after the completion; a wake can be spurious, so a resume where it is false is not a completion. `deferred_complete` returns true only for the first completion of a Deferred, and it does not release the producer.
+- `offload_submit_deferred` takes a runtime `Deadline`, not a `time.Tick`; a deadline from another runtime counts as expired and the pool refuses the job with `.Expired`.
+- `coding_encode_smaller` returns nil for inputs over `CODING_ONE_SHOT_MAX_INPUT` (1 MiB), as Saba's `GZIP_MAX_INPUT` did; its quick levels are brotli 4 and gzip 4, its best levels brotli 11 and gzip 10.
+- `Body_Encoder_Config.gzip_level` zero selects level 6; Saba's dynamic level is 4. Brotli's stream encoder has one level.
+- `Body_Decoder_Config` limits of zero select 64 MiB (`BODY_DECODER_DEFAULT_LIMIT`), not zero bytes. A brotli decoder keeps `BODY_DECODER_BROTLI_WINDOW` (4 MiB) of history by default; a stream that declares a larger window fails with `.Invalid_Config`.
+
 ## Transport (plan 020)
 
 `shared:async` now has a transport facade (`docs/architecture.md`, "Facades"). Nothing is removed: the capsules keep their interfaces, and a consumer can move one piece at a time. The table maps code that Saba and surf carry today to the facade name that replaces it.
