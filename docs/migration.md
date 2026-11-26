@@ -198,6 +198,29 @@ Behaviour to check before switching:
 - The listener watches a close-on-exec duplicate of its UDP socket; the capsule still owns and closes the socket itself. `http3.listener_step` is unchanged; `http3.listener_step_drained` also says whether the socket was drained.
 - `live_prepare` and `listener_listen` now refuse `max_connections` outside 0-256 through `live_config_valid`.
 
+## HTTP/3 client (plan 023, phase B)
+
+`shared:async` now runs HTTP/3 exchanges and RFC 9220 client tunnels without blocking a worker (`src/http3_client.odin`), over the capsule's pool in its new non-blocking mode. It replaces the blocking pool calls in surf's `src/http3.odin`; surf's Alt-Svc cache, redirects and retries stay in surf. The task calls `h3_exchange_begin` (or `h3_tunnel_open`), makes its `h3_` calls on every resume and then returns `h3_exchange_resume` (or `h3_tunnel_resume`); `h3_exchange_end` frees an exchange, a tunnel frees itself when it closes or on `h3_tunnel_reset`.
+
+| Today | Facade or capsule |
+| --- | --- |
+| surf `execute_http3` (89-282) on the blocking `pool_exchange_request` | `H3_Pool` (`h3_pool_init/close`, `H3_Pool_Config{max_lanes, idle, qpack, ecn, max_response_bytes, decode}`) and `H3_Exchange`: `h3_exchange_begin(p, x, task, ^http.Request, content_length, Dial_Config)`, `h3_request_write/finish`, `h3_response_head -> (H3_Response{status, headers, content_length, coding}, Error)`, `h3_response_read` (`.Peer_Closed` at the end), `h3_response_trailers`, `h3_exchange_sent`, `h3_exchange_failure -> H3_Failure{http, client, decode, not_processed}`, `h3_exchange_cancel/end` |
+| surf field lowercasing (117-134) | `http.request_fields`, inside `h3_exchange_begin`; accept-encoding added for `decode` |
+| surf `http3_pool_reuse` (375-426) then the dummy `0.0.0.0` address (189-207) | `h3_exchange_begin` looks the lane up first (`http3.pool_lookup`) and resolves nothing on a hit; a lane that died in between gives `.Capacity` under `reuse_only` and the name is resolved then. In the capsule: `pool_exchange_begin(..., reuse_only, holder)` |
+| surf websocket CONNECT (821-1119) | `h3_tunnel_open(p, t, task, authority, path, protocol, headers, dial)`, `h3_tunnel_resume`, `h3_tunnel_response`, and the `h3_tunnel_*` groups (now also over `H3_Client_Tunnel`), with `h3_tunnel_attach` and `h3_tunnel_wake_at` |
+| capsule loops `client_start`, `client_request`, `pool_connect_open` | `Pool_Config.nonblocking`, `pool_exchange_begin/step/end`, `pool_connect_begin` + `client_connect_poll`, `client_pump_once`, `client_socket`, `client_next_wait`, `client_response_status/field`, `client_trailer_field`; `Upload_Source.next/trailers` with `Upload_Status` for a pushed body of known or unknown length |
+
+Listener additions, for hosts already on the phase A listener: `h3_listener_shutdown(l, deadline)` from any thread (GOAWAY to every connection, new connections refused, open requests finish, then the listener closes and `h3_listener_resume` returns `.Done`), `h3_listener_open_requests`, `H3_Request.allocator` (the listener's allocator: the listener has no resource scope, so nothing is charged), and `h3_tunnel_wake_at` for server tunnels.
+
+Behaviour to check before switching:
+
+- An exchange or a tunnel holds its lane while it runs: a pool of `max_lanes` lanes runs that many at once, and more get `.Capacity`. A tunnel holds its lane until it closes, so tunnels no longer share a QUIC connection.
+- A non-blocking pool refuses the blocking calls (`pool_exchange_request`, `pool_connect_open`) with `.Invalid_Request`; a blocking pool is unchanged.
+- Request bodies are pushed: write, then `h3_request_finish` (also without a body). With `content_length` -1 no content-length is sent; GET and HEAD send none.
+- `h3_tunnel_read` on either side returns `.Peer_Closed` for the peer's end, also after this side finished (it returned `.Closed` then).
+- Only the first resolved address is dialed.
+- Attached tunnel steps also run at their `h3_tunnel_wake_at` deadline; a deadline already past steps the tunnel on the next resume.
+
 ## Budgets, owned and hpack (plan 019)
 
 Resource scopes and the allocator that charges them are now one package, and two packages left the directories they had no tie to. Behaviour is unchanged.
