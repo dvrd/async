@@ -655,3 +655,57 @@ brotli_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, brotli.Error(brotli.E_Brotli.Table_Limit))
 	testing.expectf(t, track.peak_memory_allocated < 1 << 20, "peak %d bytes for %d input bytes", track.peak_memory_allocated, len(w.bytes))
 }
+
+@(test)
+brotli_stream_encoder_reports_pending_finished_and_overflow :: proc(t: ^testing.T) {
+	e := new(brotli.Stream_Encoder)
+	defer free(e)
+
+	sample := deflate_sample(1, 3 * brotli.STREAM_BLOCK)
+	defer delete(sample)
+
+	brotli.stream_reset(e)
+	testing.expect_value(t, brotli.stream_pending(e), 0)
+	testing.expect(t, !brotli.stream_finished(e) && !brotli.stream_overflow(e))
+
+	packed := make([dynamic]u8)
+	defer delete(packed)
+	scratch: [97]u8
+	saw_pending := false
+	for offset := 0; offset < len(sample); {
+		offset += brotli.stream_write(e, sample[offset:])
+		pending := brotli.stream_pending(e)
+		saw_pending ||= pending > 0
+		count := brotli.stream_pull(e, scratch[:])
+		testing.expect_value(t, count, min(pending, len(scratch)))
+		testing.expect_value(t, brotli.stream_pending(e), pending - count)
+		append(&packed, ..scratch[:count])
+	}
+	testing.expect(t, saw_pending, "full blocks produce output before finish")
+	testing.expect(t, !brotli.stream_finished(e))
+	for !brotli.stream_finish(e) {
+		testing.expect(t, brotli.stream_pending(e) > 0, "finish waits only for pending output")
+		append(&packed, ..scratch[:brotli.stream_pull(e, scratch[:])])
+	}
+	// The last meta-block is pending after a successful finish.
+	testing.expect(t, brotli.stream_finished(e) && !brotli.stream_overflow(e))
+	testing.expect(t, brotli.stream_pending(e) > 0)
+	for brotli.stream_pending(e) > 0 {
+		append(&packed, ..scratch[:brotli.stream_pull(e, scratch[:])])
+	}
+	unpacked, err := brotli_decode(packed[:])
+	defer delete(unpacked)
+	testing.expect(t, err == nil && bytes.equal(unpacked, sample))
+
+	// A ceiling below the stream's size fails it until the next reset.
+	brotli.stream_reset(e, 8)
+	output := make([]u8, brotli.stream_bound(len(sample)))
+	defer delete(output)
+	_, ok := brotli.stream_encode_into(e, sample, output)
+	testing.expect(t, !ok)
+	testing.expect(t, brotli.stream_overflow(e) && !brotli.stream_finished(e))
+	testing.expect(t, !brotli.stream_finish(e) && brotli.stream_write(e, sample) == 0)
+	brotli.stream_reset(e)
+	testing.expect(t, !brotli.stream_overflow(e) && !brotli.stream_finished(e))
+	testing.expect_value(t, brotli.stream_pending(e), 0)
+}

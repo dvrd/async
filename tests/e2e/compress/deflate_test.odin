@@ -450,3 +450,46 @@ deflate_vectors_decode_to_their_payload :: proc(t: ^testing.T) {
 		testing.expectf(t, done && at == len(vector) && produced == len(payload), "vector %d: resumable decode stopped at %d of %d", index, produced, len(payload))
 	}
 }
+
+@(test)
+deflate_encoder_reports_finished_and_overflow_through_accessors :: proc(t: ^testing.T) {
+	e: step.Deflate_Encoder
+	testing.expect_value(t, step.deflate_encoder_init(&e, .Gzip, .Level_6), nil)
+	defer step.deflate_encoder_destroy(&e)
+
+	plain := deflate_sample(1, 5000)
+	defer delete(plain)
+	testing.expect(t, !step.deflate_encoder_finished(&e) && !step.deflate_encoder_overflow(&e))
+	packed: [dynamic]u8
+	defer delete(packed)
+	buffer: [512]u8
+	for offset := 0; offset < len(plain); {
+		offset += step.deflate_encoder_write(&e, plain[offset:])
+		append(&packed, ..buffer[:step.deflate_encoder_pull(&e, buffer[:])])
+	}
+	testing.expect(t, !step.deflate_encoder_finished(&e), "not finished before finish")
+	for !step.deflate_encoder_finish(&e) {
+		append(&packed, ..buffer[:step.deflate_encoder_pull(&e, buffer[:])])
+	}
+	// Finished while the trailer may still wait to be pulled.
+	testing.expect(t, step.deflate_encoder_finished(&e) && !step.deflate_encoder_overflow(&e))
+	for step.deflate_encoder_pending(&e) > 0 {
+		append(&packed, ..buffer[:step.deflate_encoder_pull(&e, buffer[:])])
+	}
+	testing.expect(t, step.deflate_encoder_finished(&e))
+	unpacked: [dynamic]u8
+	defer delete(unpacked)
+	testing.expect_value(t, deflate_encoder_inflate(.Gzip, &unpacked, packed[:]), nil)
+	testing.expect(t, bytes.equal(unpacked[:], plain))
+
+	// A ceiling below the stream's size fails it and the failure stays.
+	testing.expect_value(t, step.deflate_encoder_reset(&e, .Gzip, .Level_6, 16), nil)
+	testing.expect(t, !step.deflate_encoder_finished(&e) && !step.deflate_encoder_overflow(&e))
+	clear(&packed)
+	deflate_encoder_drive(&e, plain, 700, 512, &packed)
+	testing.expect(t, step.deflate_encoder_overflow(&e) && !step.deflate_encoder_finished(&e))
+	testing.expect(t, !step.deflate_encoder_finish(&e) && step.deflate_encoder_overflow(&e))
+
+	testing.expect_value(t, step.deflate_encoder_reset(&e, .Gzip, .Level_6), nil)
+	testing.expect(t, !step.deflate_encoder_finished(&e) && !step.deflate_encoder_overflow(&e))
+}

@@ -1779,6 +1779,22 @@ stream_pull :: proc(e: ^Stream_Encoder, dst: []u8) -> int {
 	return count
 }
 
+// Bytes of output waiting for stream_pull.
+stream_pending :: proc(e: ^Stream_Encoder) -> int {
+	return e.out_len - e.out_off
+}
+
+// The stream has been finished; its last output may still be pending.
+stream_finished :: proc(e: ^Stream_Encoder) -> bool {
+	return e.finished
+}
+
+// The stream would have passed `max_output`. The encoder has failed: it takes
+// no more input and never finishes until stream_reset.
+stream_overflow :: proc(e: ^Stream_Encoder) -> bool {
+	return e.overflow
+}
+
 // Encodes all of `src` as a complete stream into `dst`.
 stream_encode_into :: proc(e: ^Stream_Encoder, src, dst: []u8) -> (written: int, ok: bool) {
 	offset := 0
