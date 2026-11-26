@@ -940,7 +940,7 @@ resources_init :: proc(owner: ^Resources, scope: scopes.Scope = {}, allocator :=
 		return {kind = .Invalid_Config}
 	}
 
-	if resource_cached_allocator(allocator) || .Free not_in mem.query_features(allocator) {
+	if charged.is_cached_allocator(allocator) || .Free not_in mem.query_features(allocator) {
 		return {kind = .Invalid_Config}
 	}
 
@@ -1048,15 +1048,6 @@ resource_error :: proc(error: charged.Error) -> Error {
 	}
 
 	return {kind = .Allocation_Failed, allocation = error.allocation}
-}
-
-resource_cached_allocator :: proc(allocator: mem.Allocator) -> bool {
-	return(
-		allocator.procedure == mem.arena_allocator_proc ||
-		allocator.procedure == mem.dynamic_arena_allocator_proc ||
-		allocator.procedure == mem.scratch_allocator_proc ||
-		allocator.procedure == mem.stack_allocator_proc \
-	)
 }
 
 Stream_Action :: enum {

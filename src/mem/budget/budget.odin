@@ -200,6 +200,100 @@ rebind_allocation :: proc(
 	return {}
 }
 
+// How a chunk's storage relates to its budget. At most one field is set. A
+// chunk without a release callback leaves it zero, unless its storage is
+// already charged within allocator_scope.
+Chunk_Backing :: struct {
+	allocator:             mem.Allocator, // the allocator release returns storage to
+	allocator_scope:       scopes.Scope, // storage already charged within this scope
+	release_frees_storage: bool, // release physically frees the whole storage
+}
+
+Admission_Error :: enum {
+	None,
+	Invalid,
+	Budget_Rejected,
+}
+
+// Decides how a chunk's whole storage is charged to scope. An unscoped caller
+// or empty storage is accepted without charge, as is storage already charged
+// within a scope that covers scope. A managed whole allocation is rebound to
+// scope: previous is its old scope, retained so the caller can release it once
+// it has taken the chunk. Other storage is charged with a new lease for its
+// length. budget is set only when error is .Budget_Rejected.
+admit_chunk :: proc(
+	scope: scopes.Scope,
+	storage: []u8,
+	allocator: mem.Allocator,
+	has_release: bool,
+	backing: Chunk_Backing,
+) -> (
+	lease: scopes.Lease,
+	previous: scopes.Scope,
+	error: Admission_Error,
+	budget: scopes.Error,
+) {
+	modes := 0
+	if backing.allocator.procedure != nil do modes += 1
+	if backing.allocator_scope != (scopes.Scope{}) do modes += 1
+	if backing.release_frees_storage do modes += 1
+	if modes > 1 do return {}, {}, .Invalid, .None
+	if scope == (scopes.Scope{}) || (len(storage) == 0 && raw_data(storage) == nil) {
+		return {}, {}, .None, .None
+	}
+
+	if backing.allocator_scope != (scopes.Scope{}) {
+		// A managed allocation carries its own scope; it cannot also claim one.
+		if is_managed_allocator(allocator) || !scopes.covers(backing.allocator_scope, scope) {
+			return {}, {}, .Invalid, .None
+		}
+		return {}, {}, .None, .None
+	}
+
+	owner := allocator
+	if has_release {
+		if modes == 0 do return {}, {}, .Invalid, .None
+		owner = backing.allocator
+	} else if modes != 0 {
+		return {}, {}, .Invalid, .None
+	}
+
+	if is_managed_allocator(owner) {
+		info, valid := allocation_info(owner, raw_data(storage))
+		if !valid || info.size != len(storage) do return {}, {}, .Invalid, .None
+		if scopes.covers(info.scope, scope) do return {}, {}, .None, .None
+		old, retained := scopes.retain_scope(info.scope)
+		if retained != .None do return {}, {}, .Budget_Rejected, retained
+		failure := rebind_allocation(owner, raw_data(storage), scope)
+		if failure.kind != .None {
+			scopes.release_scope(&old)
+			if failure.kind == .Budget_Rejected do return {}, {}, .Budget_Rejected, failure.budget
+			return {}, {}, .Invalid, .None
+		}
+		// Hold the old scope through the caller's infallible commit, preventing
+		// metadata-free callback reentry before the source owner moves.
+		return {}, old, .None, .None
+	}
+
+	if has_release && !backing.release_frees_storage do return {}, {}, .Invalid, .None
+	if !has_release && is_cached_allocator(owner) do return {}, {}, .Invalid, .None
+	charge, reserved := scopes.reserve(scope, {bytes = u64(len(storage))})
+	if reserved != .None do return {}, {}, .Budget_Rejected, reserved
+	return charge, {}, .None, .None
+}
+
+// Callback-free identities for common aggregating allocators, whose free does
+// not return a single allocation's storage. Other allocators are trusted to
+// release individual whole allocations.
+is_cached_allocator :: proc(allocator: mem.Allocator) -> bool {
+	return(
+		allocator.procedure == mem.arena_allocator_proc ||
+		allocator.procedure == mem.dynamic_arena_allocator_proc ||
+		allocator.procedure == mem.scratch_allocator_proc ||
+		allocator.procedure == mem.stack_allocator_proc \
+	)
+}
+
 // Recognizes a direct managed allocator only. The returned default scope is
 // borrowed; keep an allocator owner/allocation alive or retain_allocator first.
 allocator_scope :: proc(source: mem.Allocator) -> (scopes.Scope, bool) {

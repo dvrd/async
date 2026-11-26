@@ -2,6 +2,7 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
+import charged "shared:async/mem/budget"
 import owned "shared:async/mem/owned"
 import scopes "shared:async/sync/budget"
 import hpack "hpack"
@@ -365,4 +366,70 @@ h2_retained_event_ownership :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 	mem.tracking_allocator_destroy(&track)
+}
+
+// HTTP/2 admits body chunks with the same rule as exchange (mem/budget admit_chunk).
+@(test)
+h2_admit_accepts_storage_charged_within_covering_scope :: proc(t: ^testing.T) {
+	root, re := scopes.create_root({bytes = 100000})
+	assert(re == .None)
+	defer scopes.release_scope(&root)
+	child, ce := scopes.create_child(root, {bytes = 10000})
+	assert(ce == .None)
+	defer scopes.release_scope(&child)
+	chunk, error := owned.allocate(64, rt.heap_allocator())
+	assert(error.kind == .None)
+	defer owned.destroy(&chunk)
+	before, _ := scopes.snapshot(root)
+	// No release callback, yet already charged within child, which covers root.
+	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = child})
+	testing.expect_value(t, admitted.kind, Error_Kind.None)
+	testing.expect(t, lease == {} && previous == {})
+	after, _ := scopes.snapshot(root)
+	testing.expect_value(t, after.used, before.used)
+}
+
+@(test)
+h2_admit_accepts_backing_mode_when_nothing_is_charged :: proc(t: ^testing.T) {
+	root, re := scopes.create_root({bytes = 100000})
+	assert(re == .None)
+	defer scopes.release_scope(&root)
+	chunk, error := owned.allocate(64, rt.heap_allocator())
+	assert(error.kind == .None)
+	defer owned.destroy(&chunk)
+	// An unscoped owner charges nothing, so the backing mode is not examined.
+	lease, previous, admitted := owned_chunk_admit({}, &chunk, {release_frees_storage = true})
+	testing.expect_value(t, admitted.kind, Error_Kind.None)
+	testing.expect(t, lease == {} && previous == {})
+	// Neither does an empty chunk under a scope.
+	empty := owned.Chunk {
+		allocator = rt.heap_allocator(),
+	}
+	lease, previous, admitted = owned_chunk_admit(root, &empty, {release_frees_storage = true})
+	testing.expect_value(t, admitted.kind, Error_Kind.None)
+	testing.expect(t, lease == {} && previous == {})
+	view, _ := scopes.snapshot(root)
+	testing.expect_value(t, view.used, scopes.Usage{})
+}
+
+@(test)
+h2_admit_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
+	root, re := scopes.create_root({bytes = 100000})
+	assert(re == .None)
+	defer scopes.release_scope(&root)
+	binding, be := charged.create(root)
+	assert(be.kind == .None)
+	defer charged.release(&binding)
+	data, de := charged.allocate(binding, 64)
+	assert(de.kind == .None)
+	chunk, ce := owned.take_slice(&data, charged.allocator(binding))
+	assert(ce.kind == .None)
+	defer owned.destroy(&chunk)
+	before, _ := scopes.snapshot(root)
+	// A managed allocation carries its own scope and cannot claim another.
+	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = root})
+	testing.expect_value(t, admitted.kind, Error_Kind.Invalid_Input)
+	testing.expect(t, lease == {} && previous == {})
+	after, _ := scopes.snapshot(root)
+	testing.expect_value(t, after.used, before.used)
 }

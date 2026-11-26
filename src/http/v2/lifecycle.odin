@@ -2321,12 +2321,9 @@ incoming_data_lifetime_retain :: proc(owner: ^Incoming_Data) -> (^Stream_Lifetim
 // Exactly one provenance mode for custom chunks: a managed whole allocation,
 // an already charged enclosing scope, or physical disposal of the full storage.
 // A return-to-pool callback alone is not physical disposal. Normal chunks leave
-// this zero; their allocator must individually free whole backing storage.
-Chunk_Backing :: struct {
-	allocator:             mem.Allocator,
-	allocator_scope:       scopes.Scope,
-	release_frees_storage: bool,
-}
+// this zero, so their allocator must individually free whole backing storage,
+// unless allocator_scope names a covering scope already charged for it.
+Chunk_Backing :: charged.Chunk_Backing
 
 // Move-only by convention, like owned.Chunk. Byte credit follows physical
 // disposal, including after taking a buffer out of a destroyed connection.
@@ -2476,72 +2473,22 @@ owned_chunk_admit :: proc(
 	scopes.Scope,
 	Error,
 ) {
-	modes := 0
-	if backing.allocator.procedure != nil {
-		modes += 1
-	}
-	if backing.allocator_scope != (scopes.Scope{}) {
-		modes += 1
-	}
-	if backing.release_frees_storage {
-		modes += 1
-	}
-	if modes > 1 || (chunk.release == nil && modes != 0) {
+	lease, previous, error, budget := charged.admit_chunk(
+		scope,
+		chunk.storage,
+		chunk.allocator,
+		chunk.release != nil,
+		backing,
+	)
+	switch error {
+	case .None:
+	case .Invalid:
 		return {}, {}, {kind = .Invalid_Input}
+	case .Budget_Rejected:
+		return {}, {}, {kind = .Budget_Rejected, budget = budget}
 	}
-	if scope == (scopes.Scope{}) || (len(chunk.storage) == 0 && raw_data(chunk.storage) == nil) {
-		return {}, {}, {}
-	}
-	allocator := chunk.allocator
-	if backing.allocator_scope != (scopes.Scope{}) {
-		if !scopes.covers(backing.allocator_scope, scope) {
-			return {}, {}, {kind = .Invalid_Input}
-		}
 
-		return {}, {}, {}
-	}
-	if chunk.release != nil {
-		if modes == 0 {
-			return {}, {}, {kind = .Invalid_Input}
-		}
-
-		allocator = backing.allocator
-	}
-	if charged.is_managed_allocator(allocator) {
-		info, valid := charged.allocation_info(allocator, raw_data(chunk.storage))
-
-		if !valid || info.size != len(chunk.storage) {
-			return {}, {}, {kind = .Invalid_Input}
-		}
-
-		if scopes.covers(info.scope, scope) {
-			return {}, {}, {}
-		}
-
-		previous, error := scopes.retain_scope(info.scope)
-
-		if error != .None {
-			return {}, {}, {kind = .Budget_Rejected, budget = error}
-		}
-
-		failure := charged.rebind_allocation(allocator, raw_data(chunk.storage), scope)
-
-		if failure.kind != .None {
-			scopes.release_scope(&previous)
-			return {}, {}, resource_error(failure)
-		}
-
-		return {}, previous, {}
-	}
-	if (chunk.release != nil && !backing.release_frees_storage) ||
-	   (chunk.release == nil && resource_cached_allocator(allocator)) {
-		return {}, {}, {kind = .Invalid_Input}
-	}
-	lease, error := scopes.reserve(scope, {bytes = u64(len(chunk.storage))})
-	if error != .None {
-		return {}, {}, {kind = .Budget_Rejected, budget = error}
-	}
-	return lease, {}, {}
+	return lease, previous, {}
 }
 
 Send_Record_State :: enum {

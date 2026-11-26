@@ -477,12 +477,9 @@ release_storage :: proc(exchange: ^Exchange) {
 
 // Custom chunks identify individually charged whole backing, or assert that
 // release physically frees the entire storage. Return-to-pool is not a free.
-// Normal allocator-owned chunks carry provenance and use the default value.
-Backing :: struct {
-	allocator:             mem.Allocator,
-	allocator_scope:       scopes.Scope,
-	release_frees_storage: bool,
-}
+// Storage already charged within a scope covering the exchange's scope, such
+// as an arena charged to it, sets allocator_scope and is not charged again.
+Backing :: charged.Chunk_Backing
 
 @(private)
 prepare_resources :: proc(item: ^Exchange) -> Error {
@@ -569,96 +566,27 @@ Chunk_Admission :: struct {
 
 @(private)
 admit_backing :: proc(item: ^Exchange, chunk: ^owned.Chunk, backing: Backing) -> (Chunk_Admission, Submit_Result) {
-	modes := 0
-	if backing.allocator.procedure != nil {
-		modes += 1
+	scope: scopes.Scope
+	if item._managed {
+		scope = item._config.scope
 	}
-	if backing.allocator_scope != (scopes.Scope{}) {
-		modes += 1
-	}
-	if backing.release_frees_storage {
-		modes += 1
-	}
-	if modes > 1 {
+	lease, previous, error, budget := charged.admit_chunk(
+		scope,
+		chunk.storage,
+		chunk.allocator,
+		chunk.release != nil,
+		backing,
+	)
+	switch error {
+	case .None:
+	case .Invalid:
 		return {}, .Invalid
-	}
-	zero_backing := len(chunk.storage) == 0 && raw_data(chunk.storage) == nil
-	if !item._managed || zero_backing {
-		return {}, .Accepted
-	}
-	allocator := chunk.allocator
-
-	if backing.allocator_scope != (scopes.Scope{}) {
-		if charged.is_managed_allocator(allocator) {
-			return {}, .Invalid
-		}
-		if !scopes.covers(backing.allocator_scope, item._config.scope) {
-			return {}, .Invalid
-		}
-		return {}, .Accepted
-	}
-
-	if chunk.release != nil {
-		if modes == 0 {
-			return {}, .Invalid
-		}
-		allocator = backing.allocator
-	} else if modes != 0 {
-		return {}, .Invalid
-	}
-
-	if charged.is_managed_allocator(allocator) {
-		return admit_managed(item, chunk, allocator)
-	}
-	if chunk.release != nil && !backing.release_frees_storage {
-		return {}, .Invalid
-	}
-	if chunk.release == nil && known_cached_allocator(allocator) {
-		return {}, .Invalid
-	}
-	lease, error := scopes.reserve(item._config.scope, {bytes = u64(len(chunk.storage))})
-
-	if error != .None {
-		item._admission_error = error
+	case .Budget_Rejected:
+		item._admission_error = budget
 		return {}, .Budget_Rejected
 	}
 
-	return {lease = lease}, .Accepted
-}
-
-@(private)
-admit_managed :: proc(
-	item: ^Exchange,
-	chunk: ^owned.Chunk,
-	allocator: mem.Allocator,
-) -> (
-	Chunk_Admission,
-	Submit_Result,
-) {
-	if len(chunk.storage) == 0 && raw_data(chunk.storage) == nil {
-		return {}, .Accepted
-	}
-	info, valid := charged.allocation_info(allocator, raw_data(chunk.storage))
-	if !valid || info.size != len(chunk.storage) {
-		return {}, .Invalid
-	}
-	if scopes.covers(info.scope, item._config.scope) {
-		return {}, .Accepted
-	}
-	previous, retained := scopes.retain_scope(info.scope)
-	if retained != .None {
-		item._admission_error = retained
-		return {}, .Budget_Rejected
-	}
-	error := charged.rebind_allocation(allocator, raw_data(chunk.storage), item._config.scope)
-	if error.kind != .None {
-		scopes.release_scope(&previous)
-		item._admission_error = error.budget
-		return {}, .Budget_Rejected
-	}
-	// Hold old scope through the infallible commit, preventing metadata-free
-	// callback reentry after validation but before the source owner moves.
-	return {previous = previous}, .Accepted
+	return {lease = lease, previous = previous}, .Accepted
 }
 
 // Last scope rejection; local payload/queue limits remain separate results.
@@ -668,16 +596,4 @@ admission_error :: proc(item: ^Exchange) -> scopes.Error {
 	}
 
 	return item._admission_error
-}
-
-// Callback-free identities for common aggregating allocators. Other normal
-// allocators still promise individually/physically released whole backing.
-@(private)
-known_cached_allocator :: proc(allocator: mem.Allocator) -> bool {
-	return(
-		allocator.procedure == mem.arena_allocator_proc ||
-		allocator.procedure == mem.dynamic_arena_allocator_proc ||
-		allocator.procedure == mem.scratch_allocator_proc ||
-		allocator.procedure == mem.stack_allocator_proc \
-	)
 }

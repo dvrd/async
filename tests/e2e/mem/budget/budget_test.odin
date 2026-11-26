@@ -695,3 +695,79 @@ non_consuming_free_failure_rolls_back_temporary_resize_and_keeps_source :: proc(
 	scopes.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
+
+@(test)
+admit_chunk_charges_only_storage_not_already_charged :: proc(t: ^testing.T) {
+	root, re := scopes.create_root({bytes = 100000})
+	assert(re == .None)
+	defer scopes.release_scope(&root)
+	child, ce := scopes.create_child(root, {bytes = 10000})
+	assert(ce == .None)
+	defer scopes.release_scope(&child)
+	storage := make([]u8, 64, rt.heap_allocator())
+	defer delete(storage, rt.heap_allocator())
+	heap := rt.heap_allocator()
+
+	// An unscoped caller charges nothing.
+	lease, previous, error, budget := charged.admit_chunk({}, storage, heap, false, {})
+	testing.expect_value(t, error, charged.Admission_Error.None)
+	testing.expect_value(t, budget, scopes.Error.None)
+	testing.expect(t, lease == {} && previous == {})
+
+	// Storage already charged within a covering scope is not charged again.
+	lease, previous, error, _ = charged.admit_chunk(root, storage, heap, false, {allocator_scope = child})
+	testing.expect_value(t, error, charged.Admission_Error.None)
+	testing.expect(t, lease == {} && previous == {})
+	testing.expect_value(t, usage(root).used, scopes.Usage{})
+
+	// A scope below the caller's does not cover it.
+	lease, previous, error, _ = charged.admit_chunk(child, storage, heap, false, {allocator_scope = root})
+	testing.expect_value(t, error, charged.Admission_Error.Invalid)
+	testing.expect(t, lease == {} && previous == {})
+
+	// At most one backing field may be set.
+	lease, _, error, _ = charged.admit_chunk(
+		root,
+		storage,
+		heap,
+		true,
+		{allocator_scope = root, release_frees_storage = true},
+	)
+	testing.expect_value(t, error, charged.Admission_Error.Invalid)
+	testing.expect(t, lease == {})
+
+	// A plain heap chunk is charged its whole storage length.
+	lease, previous, error, _ = charged.admit_chunk(root, storage, heap, false, {})
+	testing.expect_value(t, error, charged.Admission_Error.None)
+	testing.expect(t, previous == {})
+	testing.expect_value(t, scopes.cost_of(lease).bytes, u64(64))
+	testing.expect_value(t, usage(root).used.bytes, u64(64))
+	scopes.release(&lease)
+	testing.expect_value(t, usage(root).used, scopes.Usage{})
+}
+
+@(test)
+admit_chunk_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
+	root, re := scopes.create_root({bytes = 100000})
+	assert(re == .None)
+	defer scopes.release_scope(&root)
+	binding, be := charged.create(root)
+	assert(be.kind == .None)
+	defer charged.release(&binding)
+	data, de := charged.allocate(binding, 64)
+	assert(de.kind == .None)
+	before := usage(root).used
+
+	// Managed storage carries its own scope; claiming another one is invalid.
+	lease, previous, error, _ := charged.admit_chunk(
+		root,
+		data,
+		charged.allocator(binding),
+		false,
+		{allocator_scope = root},
+	)
+	testing.expect_value(t, error, charged.Admission_Error.Invalid)
+	testing.expect(t, lease == {} && previous == {})
+	testing.expect_value(t, usage(root).used, before)
+	testing.expect_value(t, charged.deallocate(binding, raw_data(data)).kind, charged.Error_Kind.None)
+}
