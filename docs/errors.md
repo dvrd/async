@@ -656,3 +656,34 @@ answers a bool (its only failure past its arguments is its allocation, so
 `.Out_Of_Memory` is exact); `http3.listener_listen` answers a bool (a failed
 bind is reported as `Bind_Error.Unknown`); `http3.listener_step_drained`'s
 `alive = false` carries no cause (`Invalid_Connection`).
+
+Fixed later (plan 041, found by plan 039's tests):
+
+- **HTTP/1.1 server:** a request whose handler returned `.Done` was called
+  once more with `request.closed` when the connection closed right after it
+  (`Connection: close`, shutdown, `max_requests`). Only a connection that
+  ends before `.Done` gets that call now, as `H1_Handler` documents.
+- **Unified client:** after `client_exchange_cancel`, `client_exchange_head`
+  returned the head already received on HTTP/2 and HTTP/3. Head, read,
+  write, finish and trailers now refuse a cancelled exchange on every
+  protocol: the error it failed with before the cancel, else `.Cancelled`
+  (row 13).
+- **HTTP/2 client:** after the server's GOAWAY with an error code,
+  `h2_client_failure` kept the code but its Error was `.None`. Row 12 is read
+  this way: once a connection the server sent GOAWAY on has ended, and
+  recorded no error of its own, its failure is `.Peer_Closed` whatever the
+  GOAWAY's code (NO_ERROR included); while requests drain after a graceful
+  GOAWAY it is still zero, as for any connection that runs.
+- **HTTP/3:** `H3_Failure` gains `peer_code` (row 11). The capsule keeps the
+  peer's RESET_STREAM code (`Client_Stream`, `Connect_Stream`, `Client` and
+  `Client_Result`'s `reset_code`), because the QUIC connection forgets it
+  once the stream is reaped. An exchange whose response stream the peer reset
+  now fails `.Peer_Reset` with the code instead of `.Network_Error`
+  (`Protocol_Failed`); H3_REQUEST_REJECTED keeps `not_processed`. A tunnel
+  the peer reset keeps the code in `h3_tunnel_failure`.
+
+Open finding (not investigated): after a graceful GOAWAY (NO_ERROR) from a
+peer that keeps its TCP connection open, the HTTP/2 client takes about 5 s to
+retire, the raw test peer's receive timeout
+(`h2_client_failure_after_a_graceful_goaway_is_peer_closed`): it seems to
+wait for the peer to close rather than close its side.

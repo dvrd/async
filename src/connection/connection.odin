@@ -78,7 +78,12 @@ Operation :: struct {
 
 // Initialize the independent loop owner from its running task, then bind one
 // stream. A failed bind leaves the stream and executor available to the caller.
-init_executor :: proc(e: ^Executor, r: ^async.Runtime, task: ^async.Task, budget: async.Deadline = {}) -> async.Error {
+init_executor :: proc(
+	e: ^Executor,
+	r: ^async.Runtime,
+	task: ^async.Task,
+	budget: async.Deadline = {},
+) -> async.Error {
 	if e == nil || r == nil || task == nil {
 		return {kind = .Invalid_Config}
 	}
@@ -93,7 +98,8 @@ init_executor :: proc(e: ^Executor, r: ^async.Runtime, task: ^async.Task, budget
 	}
 	now := async.deadline_after(r, 0)
 
-	if (budget.epoch == 0 && budget.at != 0) || (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
+	if (budget.epoch == 0 && budget.at != 0) ||
+	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
 		return {kind = .Invalid_Config}
 	}
 
@@ -429,7 +435,8 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 		return
 	}
 
-	if channel.deadline > 0 && async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
+	if channel.deadline > 0 &&
+	   async.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
 		finish_pending(channel, timed_out(write))
 		return
 	}
@@ -717,7 +724,10 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 	}
 
 	if deadline > 0 {
-		error = async.sleep_until_earlier(s._executor._runtime, {epoch = s._executor._anchor.epoch, at = deadline})
+		error = async.sleep_until_earlier(
+			s._executor._runtime,
+			{epoch = s._executor._anchor.epoch, at = deadline},
+		)
 		if error.kind != .Pending {
 			return .Yield
 		}
@@ -795,13 +805,15 @@ set_request_budget :: proc(e: ^Executor, budget: async.Deadline) -> async.Error 
 
 	now := async.deadline_after(e._runtime, 0)
 
-	if (budget.epoch == 0 && budget.at != 0) || (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
+	if (budget.epoch == 0 && budget.at != 0) ||
+	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
 		return {kind = .Invalid_Config}
 	}
 
 	// An expired old request can be replaced after drain; an expired lifetime
 	// cannot. No accepted operation deadline or cancellation state is changed.
-	if (e._budget.epoch != 0 && e._budget.at <= now.at) || (budget.epoch != 0 && budget.at <= now.at) {
+	if (e._budget.epoch != 0 && e._budget.at <= now.at) ||
+	   (budget.epoch != 0 && budget.at <= now.at) {
 		return {kind = .Timeout}
 	}
 
