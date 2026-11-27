@@ -55,6 +55,9 @@ H3C_Client :: struct {
 	sent:     int,
 	have_head: bool,
 	policy:   int,
+	// Bounds the whole exchange (dial, handshake, upload and download); zero
+	// means 20 seconds.
+	deadline: time.Duration,
 	done:     sync.Sema,
 }
 
@@ -67,10 +70,12 @@ h3c_policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> boo
 }
 
 h3c_dial :: proc(c: ^H3C_Client) -> async.Dial_Config {
+	deadline := c.deadline if c.deadline > 0 else 20 * time.Second
+
 	return {
 		host = "127.0.0.1",
 		port = c.port,
-		deadline = async.deadline_after(c.r, 20 * time.Second),
+		deadline = async.deadline_after(c.r, deadline),
 		address_policy = h3c_policy,
 		policy_user = c,
 		tls = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots},
@@ -425,10 +430,13 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 }
 
 // A zero pool config bounds a response at HTTP_DEFAULT_MAX_BODY_SIZE, never
-// "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity.
+// "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity. The
+// exchange moves 18 MiB, which takes 6 s idle and over a minute on a loaded
+// machine: the client deadline (100 s) sits under the semaphore wait (110 s)
+// and the fail timeout (150 s).
 @(test)
 h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB}) {
@@ -445,8 +453,9 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	defer h3c_free_jobs(jobs)
 	client := new(H3C_Client)
 	defer free(client)
+	client.deadline = 100 * time.Second
 	h3c_run(client, &app, pool, &roots, jobs)
-	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 90 * time.Second), "the client finished") {
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 110 * time.Second), "the client finished") {
 		j := &jobs[0]
 		testing.expectf(t, j.error.kind == .Capacity, "a 9 MiB response under a zero config: %v %d, %d bytes, %v", j.error, j.status, len(j.received), j.failure)
 		testing.expect(t, len(j.received) <= async.HTTP_DEFAULT_MAX_BODY_SIZE, "no more than the default was read")
