@@ -796,6 +796,8 @@ WSE_H2_Server :: struct {
 	accepts: int,
 	// Requests that closed with a reset.
 	resets:  int,
+	// When the task retired (on_done).
+	retired: time.Tick,
 	done:    sync.Sema,
 }
 
@@ -884,6 +886,8 @@ WSE_H2_Client :: struct {
 	session_done: bool,
 	error:        async.Error,
 	seen:         WSE_Seen,
+	// When the task retired (on_done).
+	retired:      time.Tick,
 	finished:     sync.Sema,
 }
 
@@ -985,6 +989,7 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 			if c.dialing {
 				async.stream_destroy(&c.stream)
 			}
+			c.retired = time.tick_now()
 			sync.post(&c.finished)
 		},
 	}
@@ -1010,6 +1015,7 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 			if s.begun {
 				async.stream_destroy(&s.stream)
 			}
+			s.retired = time.tick_now()
 			sync.post(&s.done)
 		},
 	}
@@ -1092,6 +1098,37 @@ ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
 		free(client, allocator)
 	}
 	log.infof("clean websocket closes over HTTP/2: %d of 20 requests reset", resets)
+}
+
+// A websocket session over HTTP/2 that closes cleanly, then the client's
+// GOAWAY and close: the server connection retires promptly after the client
+// (h2_expect_close_gaps), twenty times over.
+@(test)
+ws_h2_server_retires_promptly_after_the_client_closes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	gaps: [20]time.Duration
+	for &gap, run in gaps {
+		r := wse_runtime()
+		server := new(WSE_H2_Server, allocator)
+		server.config = {max_frame_bytes = WSE_FRAME}
+		client := new(WSE_H2_Client, allocator)
+		client.config = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&client.seen)}
+		client.seen.close_after = 3
+		client.script = true
+		wse_h2_run(t, r, server, client)
+		wse_end_runtime(t, r)
+
+		testing.expectf(t, client.error.kind == .None, "run %d: the client ran: %v", run, client.error)
+		testing.expectf(t, server.seen.closed && server.seen.close.clean, "run %d: the server closed cleanly: %v", run, server.seen.close)
+		gap = max(time.tick_diff(client.retired, server.retired), 0)
+		wse_seen_free(&client.seen)
+		wse_seen_free(&server.seen)
+		free(server, allocator)
+		free(client, allocator)
+	}
+	h2_expect_close_gaps(t, "websocket over HTTP/2", gaps[:])
 }
 
 // A raw HTTP/2 client (the engine over a socket, http2_server_test.odin's

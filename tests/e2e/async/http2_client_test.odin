@@ -15,6 +15,7 @@ import "core:log"
 import "core:mem"
 import "core:net"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -1084,6 +1085,8 @@ H2C_Server :: struct {
 	serving:  bool,
 	accept:   [64]u8,
 	accepted: int,
+	// When the task retired (on_done).
+	retired:  time.Tick,
 	done:     sync.Sema,
 }
 
@@ -1123,6 +1126,7 @@ h2c_server_cancel :: proc(data: rawptr) -> async.Resume_Result {
 
 h2c_server_done :: proc(data: rawptr) {
 	s := cast(^H2C_Server)data
+	s.retired = time.tick_now()
 	if s.serving {
 		async.h2_server_destroy(&s.server)
 	}
@@ -1189,8 +1193,9 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 }
 
 // Fetches /gzip with config from the file's one-connection server; f holds
-// what the fetch saw, and the result is the request's accept-encoding.
-h2c_gzip_fetch :: proc(t: ^testing.T, config: async.H2_Client_Config, f: ^H2C_Fetch) -> string {
+// what the fetch saw, and the result is the request's accept-encoding. gap,
+// when given, receives how long the server retired after the client did.
+h2c_gzip_fetch :: proc(t: ^testing.T, config: async.H2_Client_Config, f: ^H2C_Fetch, gap: ^time.Duration = nil) -> string {
 	r: async.Runtime
 	h2c_runtime(&r)
 	listener, port := loopback_listener()
@@ -1233,8 +1238,47 @@ h2c_gzip_fetch :: proc(t: ^testing.T, config: async.H2_Client_Config, f: ^H2C_Fe
 	end_runtime(t, &r)
 	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
 	f^ = fetches[0]
+	if gap != nil {
+		gap^ = max(time.tick_diff(client.retired, server.retired), 0)
+	}
 
 	return fmt.tprint(string(server.accept[:server.accepted]))
+}
+
+// The closing bound of the HTTP/2 facades: how long a server connection
+// outlives a client that sent its GOAWAY and closed. The server reads the
+// client's end at once (well under a millisecond on loopback); 50 ms on the
+// median leaves room for a loaded CI host and is far below the 200-300 ms a
+// timer-bound close would take, and no single run may come near the close
+// timeout (5 s), which is what a server waiting on its GOAWAY PING barrier for
+// a peer that left would show.
+H2_CLOSE_MEDIAN :: 50 * time.Millisecond
+H2_CLOSE_MAX :: time.Second
+
+h2_expect_close_gaps :: proc(t: ^testing.T, label: string, gaps: []time.Duration) {
+	sorted := slice.clone(gaps, context.temp_allocator)
+	slice.sort(sorted)
+	median := sorted[len(sorted) / 2]
+	worst := sorted[len(sorted) - 1]
+	log.infof("%s: server retired after the client: min %v, median %v, max %v", label, sorted[0], median, worst)
+	testing.expectf(t, median <= H2_CLOSE_MEDIAN, "%s: median %v after the client closed", label, median)
+	testing.expectf(t, worst <= H2_CLOSE_MAX, "%s: one server retired %v after the client closed", label, worst)
+}
+
+// A plain HTTP/2 request, then h2_client_shutdown: the client sends GOAWAY and
+// closes, and the server connection retires promptly, twenty times over.
+@(test)
+h2_server_retires_promptly_after_the_client_closes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	gaps: [20]time.Duration
+	for &gap in gaps {
+		f: H2C_Fetch
+		_ = h2c_gzip_fetch(t, {decode = {.Gzip}}, &f, &gap)
+		testing.expect_value(t, f.status, 200)
+		h2c_fetch_free(&f)
+	}
+	h2_expect_close_gaps(t, "HTTP/2 request", gaps[:])
 }
 
 // max_decoded_bytes bounds the decoded body apart from the encoded one: a
