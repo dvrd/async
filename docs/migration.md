@@ -2,9 +2,18 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (next major)
+## Unreleased (v0.5.0)
 
-The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 060.
+The last release is `v0.4.0`. The sections down to the `v0.4.0` heading landed after it, so a consumer moving its pin from `v0.4.0` to the next release needs those. Before v1.0.0 a breaking change bumps the minor version, so the next release is `v0.5.0`. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
+
+### Consistency leftovers: HTTP/3 reset codes, websocket URLs, websockets at shutdown (plan 057)
+
+| Before | Now |
+| --- | --- |
+| An HTTP/3 server's reset of a response stream with any code but H3_REQUEST_REJECTED failed the capsule's exchange as `http3.Client_Error.Protocol` (the facade turned it into `.Peer_Reset`), and a client still sending its request reset it with H3_MESSAGE_ERROR | The capsule reports `Client_Error.Peer_Reset` (new value), `H3_Failure.client` is `.Peer_Reset` and `peer_code` the server's code (docs/errors.md row 11, unchanged for the facade); a request still being sent is reset with H3_REQUEST_CANCELLED and no STOP_SENDING follows (RFC 9114 section 4.1.1, RFC 9000 section 3.5). A capsule consumer that matched `.Protocol` for a reset matches `.Peer_Reset` |
+| The server side of an HTTP/3 tunnel (`http3.Connect_Stream`) left `reset_code` unset when the client reset it | `reset_code` holds the client's code in the resume that follows the reset, as on the client side |
+| `h1_exchange_begin`, `h2_exchange_begin` and `h3_exchange_begin` sent a request with a `ws://` or `wss://` URL (a `wss` URL went out as `https` on HTTP/2 and HTTP/3) | They refuse it, as the unified client does: `.Invalid_Config`, and the failure's `http.kind` is `.Invalid_URL`. `http_url_is_websocket(url)` (new; `http.url_is_websocket` below the root) is the test they share. `h2_exchange_failure` now returns that refusal for an exchange whose begin refused it |
+| `server_shutdown` never finished while an HTTP/1.1 websocket session was open (zero deadline), or cancelled the session at its deadline | The connection closes the session with 1001 (going away, RFC 6455 section 7.4.1); it ends as a clean close or at its `close_timeout`, and the handler sees `request_closed` as for any clean close |
 
 ### HTTP/1.1 chunked uploads and request trailers (plan 060)
 
@@ -51,6 +60,10 @@ An addition: nothing changes for a handler that answers through `response_exchan
 ### Every variant of an aliased union has a root name (plan 049)
 
 `TLS_Protocol_Error` (`tls.Protocol_Error`, the TLS alerts such as `.Bad_Certificate`, `.Unknown_Ca` and `.Certificate_Expired`) joins `TLS_Error` and `TLS_General_Error` at the root, so a type switch on a `TLS_Error` names every variant through `shared:async` alone. A consumer that imported `shared:async/tls` only for `Protocol_Error` drops that import. Nothing is renamed or removed; `task test` now fails when a union the root aliases has a variant without a root name.
+
+## v0.4.0
+
+`v0.4.0` carries every section below, down to the `v0.3.1` heading, so a consumer moving its pin from `v0.3.1` to `v0.4.0` needs all of them (nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 037.
 
 ### One set of config rules (plan 037)
 
