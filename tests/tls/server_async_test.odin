@@ -1459,3 +1459,59 @@ server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testin
 		tcp_test_close(t, &s, &stream, &a)
 	}
 }
+
+// An application_data record too short for the tag and the content type
+// cannot decrypt: it ends the handshake with bad_record_mac (RFC 8446 section
+// 5.2) and is never counted as skipped early data, so a run of them cannot
+// lower the count and let more than SERVER_SKIPPED_EARLY_DATA_MAX through.
+// Both skip modes: trial decryption, and after a HelloRetryRequest.
+@(test)
+server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	modes := [2]u8{1, 1}
+	psk := tcp_test_unknown_psk()
+	offered := []Hello_Test_Extension{{45, modes[:]}, {42, nil}, {41, psk[:]}}
+	retried := []Hello_Test_Extension{{45, modes[:]}, {41, psk[:]}}
+	first, second, storage: [1024]u8
+	ch1 := retry_test_hello(first[:], .X25519, false, offered)
+	ch2 := retry_test_hello(second[:], .X25519, true, retried)
+	hello, _ := tcp_test_early_hello(storage[:])
+	for retry in ([]bool{false, true}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		tcp_test_plain(&stream, .Handshake, ch1 if retry else hello)
+		// Were each one-byte record counted as 1 - 17 bytes, these 1000
+		// would make room for 16000 bytes past the bound.
+		for _ in 0 ..< 1000 {
+			append(&stream.input, 23, 3, 3, 0, 1, 0)
+		}
+		tcp_test_early_records(&stream.input, []int{16000, 16000, 385})
+		if retry {
+			tcp_test_plain(&stream, .Handshake, ch2)
+		}
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, 1)
+		failure := engine_server_async_failure(&s)
+		testing.expect_value(t, failure.protection, Record_Protection_Error.Ciphertext_Too_Short)
+		testing.expect_value(t, server_async_alert(failure), 20)
+		testing.expect(t, s._early_skipped >= 0 && s._early_skipped <= SERVER_SKIPPED_EARLY_DATA_MAX)
+		if retry && len(stream.output) > 5 {
+			hrr := 5 + int(hello_u16(stream.output[:], 3))
+			testing.expect_value(t, string(stream.output[hrr:]), "\x15\x03\x03\x00\x02\x02\x14")
+		}
+		tcp_test_clean(t, &s, &a)
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}

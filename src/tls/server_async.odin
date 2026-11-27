@@ -793,7 +793,7 @@ server_async_alert :: proc(detail: Server_Async_Failure) -> u8 {
 			return 80
 		}
 	}
-	if detail.protection == .Authentication_Failed {
+	if detail.protection == .Authentication_Failed || detail.protection == .Ciphertext_Too_Short {
 		return 20
 	}
 	if detail.protection == .Invalid_Legacy_Version {
@@ -1014,7 +1014,8 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 // SERVER_SKIPPED_EARLY_DATA_MAX the handshake fails with bad_record_mac.
 @(private)
 server_async_skip_early :: proc(s: ^Server_Async_Conn, header: Record_Header) -> bool {
-	s._early_skipped += int(header.length) - GCM_TAG_SIZE - 1
+	// The header check refuses shorter records; no record lowers the count.
+	s._early_skipped += max(0, int(header.length) - GCM_TAG_SIZE - 1)
 	if s._early_skipped > SERVER_SKIPPED_EARLY_DATA_MAX {
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Authentication_Failed})
 		return false
@@ -1092,8 +1093,15 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Invalid_State})
 				return {}, false
 			}
-			if int(h.length) > MAX_CIPHERTEXT_SIZE || int(h.length) < GCM_TAG_SIZE + 1 {
+			if int(h.length) > MAX_CIPHERTEXT_SIZE {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Record_Oversized})
+				return {}, false
+			}
+			// Too short for the tag and the content type: it cannot decrypt,
+			// which is bad_record_mac (RFC 8446 section 5.2). It is never
+			// skipped as early data either.
+			if int(h.length) < GCM_TAG_SIZE + 1 {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Ciphertext_Too_Short})
 				return {}, false
 			}
 		} else {
