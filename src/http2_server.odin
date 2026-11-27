@@ -981,6 +981,10 @@ H2_Driver :: struct {
 	// The last feed made progress: after the peer's end, input already read
 	// is still fed before the connection counts as finished.
 	fed:                                        bool,
+	// A write failed (the peer reset or closed the connection): nothing more
+	// is written, but what the peer sent before it went is still read, up to
+	// its end or a failed read, bounded by close_timeout.
+	write_failed:                               bool,
 }
 
 @(private)
@@ -1486,7 +1490,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	}
 	progress := false
 
-	for !d.peer_gone {
+	for !d.peer_gone && !d.write_failed {
 		view, borrowed := http2.connection_output_front(&d.engine)
 		if !borrowed {
 			break
@@ -1501,7 +1505,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		}
 		if error.kind != .None {
 			_ = http2.connection_output_advance(&d.engine, view.token, 0)
-			h2_driver_lost(d, error)
+			h2_driver_write_lost(d, error)
 			break
 		}
 		if advanced := http2.connection_output_advance(&d.engine, view.token, n); advanced.kind != .None {
@@ -1517,6 +1521,24 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	return progress
+}
+
+// A write failed: the transport failed, but the input still arriving or
+// already buffered is read and fed until the peer's end. A peer that ends a
+// stream and closes at once can make a write fail before that input was read
+// (its socket answers late frames with a reset); dropping the input then would
+// turn the stream it ended cleanly, such as a websocket tunnel whose END_STREAM
+// is in it, into a reset. close_timeout bounds the wait for the end.
+@(private)
+h2_driver_write_lost :: proc(d: ^H2_Driver, error: Error) {
+	if d.write_failed {
+		return
+	}
+	d.write_failed, d.transport_failed = true, true
+	h2_driver_record(d, error)
+	if d.close_deadline == {} {
+		d.close_deadline = deadline_after(d.runtime, d.close_timeout)
+	}
 }
 
 // Starts closing an idle, failed or finished connection and retires expired
@@ -1580,6 +1602,10 @@ h2_driver_finished :: proc(d: ^H2_Driver) -> bool {
 	if d.peer_gone {
 		// What the peer sent before it went is fed first, while that moves.
 		return d.failed || d.ingress_len == 0 || !d.fed
+	}
+	if d.write_failed {
+		// Until the peer's end has been read (h2_driver_write_lost).
+		return false
 	}
 	if h2_driver_output_pending(d) {
 		return false
@@ -1674,7 +1700,7 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 @(private)
 h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	read := d.ingress_len < len(d.ingress) && !d.peer_gone && !d.failed
-	write := !d.peer_gone && h2_driver_output_pending(d)
+	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
 	if read || write || d.stream._bridge != nil {
 		error := stream_wait(d.stream, read, write, {})
 		#partial switch error.kind {

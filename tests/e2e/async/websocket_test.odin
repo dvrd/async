@@ -1058,7 +1058,10 @@ ws_h2_facade_client_against_facade_server :: proc(t: ^testing.T) {
 // A websocket session over HTTP/2 that closes cleanly on both sides (Close
 // frames exchanged) ends its stream with END_STREAM both ways: the client's
 // h2_exchange_destroy right after the session ended never resets it, and the
-// server's request never shows a reset. Twenty runs, since it is a race.
+// server's request never shows a reset. Twenty runs, since it is a race: the
+// client closes the connection right after its END_STREAM, its socket answers
+// the server's late frames with a TCP reset, and a loaded server could fail a
+// write before it read that END_STREAM (it now reads on, h2_driver_write_lost).
 @(test)
 ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)

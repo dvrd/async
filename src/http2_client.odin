@@ -736,8 +736,12 @@ h2_exchange_cancel :: proc(x: ^H2_Exchange) {
 }
 
 // Releases the exchange: resets its stream when it is still open, drops
-// unread input, closes its tunnel and frees its head and trailers. The engine
-// reaps the stream later (surf's retired requests, src/http2.odin:1947-2004).
+// unread input, closes its tunnel and frees its head and trailers. A tunnel
+// that ended both ways (h2_tunnel_finish called and the server's END_STREAM
+// read, as after a websocket's clean close) is never reset: the END_STREAM it
+// queued still goes out, and the connection does not close before it left.
+// The engine reaps the stream later (surf's retired requests,
+// src/http2.odin:1947-2004).
 // x is zero after it and may begin again. Call it on the client's task or on
 // no task (on_done); a call from another task panics (docs/errors.md, section
 // 4).
@@ -1083,7 +1087,7 @@ h2_client_fields :: proc(
 h2_client_open_allowed :: proc(c: ^H2_Client) -> bool {
 	d := &c._driver
 
-	return !c._closing && !c._goaway && !d.closing && !d.failed && !d.peer_gone && !d.shutdown && d.engine_ready
+	return !c._closing && !c._goaway && !d.closing && !d.failed && !d.peer_gone && !d.write_failed && !d.shutdown && d.engine_ready
 }
 
 @(private)
