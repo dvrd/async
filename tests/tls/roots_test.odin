@@ -1,9 +1,14 @@
 package tls
 
 import "core:bytes"
+import "core:crypto/x509"
+import "core:log"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
+import "core:time"
 
 ROOTS_TEST_ROOT :: #load("../../tests/tls/testdata/mtls/root.pem")
 ROOTS_TEST_SERVER :: #load("../../tests/tls/testdata/mtls/server.pem")
@@ -195,4 +200,115 @@ ssl_cert_dir_file_names :: proc(t: ^testing.T) {
 	for name in ([]string{"a.txt", "README", "5ad8a5d6.r0", "5ad8a5d6.", "5ad8a5dz.0", "5ad8a5d.0", "pem"}) {
 		testing.expectf(t, !root_file_name_admitted(name), "%s should not be read", name)
 	}
+}
+
+// Calls of the loaders below. One counter per test: tests run in parallel.
+roots_cache_test_concurrent_calls: int
+roots_cache_test_retry_calls: int
+
+// A slow load, so that concurrent first uses overlap it.
+roots_cache_test_load_concurrent :: proc(pool: ^Root_Pool) -> (Root_Error, int) {
+	sync.atomic_add(&roots_cache_test_concurrent_calls, 1)
+	time.sleep(20 * time.Millisecond)
+	_, skipped, failure := root_pool_append_tolerant(pool, ROOTS_TEST_ROOT)
+	return failure, skipped
+}
+
+// Fails the first time, as a store that is not there yet.
+roots_cache_test_load_retry :: proc(pool: ^Root_Pool) -> (Root_Error, int) {
+	if sync.atomic_add(&roots_cache_test_retry_calls, 1) == 0 {
+		return {kind = .Read_Failed}, 0
+	}
+	_, skipped, failure := root_pool_append_tolerant(pool, ROOTS_TEST_ROOT)
+	return failure, skipped
+}
+
+Roots_Cache_Getter :: struct {
+	cache:   ^System_Roots_Cache,
+	start:   ^sync.Barrier,
+	results: [64]^Root_Pool,
+}
+
+// Eight threads ask for the roots at once, then 64 times each: one load,
+// and every caller gets the same pool.
+@(test)
+system_roots_load_once_under_concurrent_first_use :: proc(t: ^testing.T) {
+	cache: System_Roots_Cache
+	defer root_pool_destroy(&cache.pool)
+	start: sync.Barrier
+	sync.barrier_init(&start, 8)
+	getters: [8]Roots_Cache_Getter
+	workers: [8]^thread.Thread
+	for &getter, i in getters {
+		getter.cache = &cache
+		getter.start = &start
+		workers[i] = thread.create_and_start_with_poly_data(&getter, proc(g: ^Roots_Cache_Getter) {
+			sync.barrier_wait(g.start)
+			for &result in g.results {
+				result = system_roots_cache_get(g.cache, roots_cache_test_load_concurrent)
+			}
+		})
+	}
+	for worker in workers {thread.join(worker); thread.destroy(worker)}
+
+	testing.expect_value(t, sync.atomic_load(&roots_cache_test_concurrent_calls), 1)
+	testing.expect_value(t, cache.attempts, 1)
+	testing.expect_value(t, cache.loads, 1)
+	testing.expect_value(t, cache.pool.count, 1)
+	for getter in getters {
+		for result in getter.results {
+			testing.expect(t, result == &cache.pool)
+		}
+	}
+}
+
+// A failed load is not kept: the next use loads again, then keeps that.
+@(test)
+system_roots_failed_load_is_retried :: proc(t: ^testing.T) {
+	cache: System_Roots_Cache
+	defer root_pool_destroy(&cache.pool)
+	testing.expect(t, system_roots_cache_get(&cache, roots_cache_test_load_retry) == nil)
+	testing.expect_value(t, cache.pool.count, 0)
+	testing.expect(t, system_roots_cache_get(&cache, roots_cache_test_load_retry) == &cache.pool)
+	testing.expect(t, system_roots_cache_get(&cache, roots_cache_test_load_retry) == &cache.pool)
+	testing.expect_value(t, cache.attempts, 2)
+	testing.expect_value(t, cache.loads, 1)
+	testing.expect_value(t, sync.atomic_load(&roots_cache_test_retry_calls), 2)
+}
+
+// Client connections that ask for platform roots borrow the one process
+// pool instead of loading their own, and closing one leaves it intact.
+@(test)
+client_connections_share_the_system_roots :: proc(t: ^testing.T) {
+	// Non-nil and empty: the request for platform roots.
+	backing: [1]^x509.Certificate
+	no_roots := backing[:0]
+	testing.expect(t, raw_data(no_roots) != nil)
+	config := Config {
+		server_name = "example.com",
+		root_cas    = no_roots,
+	}
+	first, first_roots, first_err := client_trust(config, context.allocator)
+	if first_err == .Missing_Trust_Roots {
+		log.info("Skipping: this system has no trust store")
+		return
+	}
+	testing.expect_value(t, first_err, Client_Error.None)
+	second, second_roots, second_err := client_trust(config, context.allocator)
+	testing.expect_value(t, second_err, Client_Error.None)
+
+	testing.expect(t, first_roots == &system_roots_cache.pool)
+	testing.expect(t, second_roots == first_roots)
+	testing.expect(t, raw_data(first.root_cas) == raw_data(second.root_cas))
+	testing.expect(t, len(first.root_cas) == system_roots_cache.pool.count)
+	testing.expect_value(t, system_roots_cache.loads, 1)
+
+	conn: Conn
+	conn.config = first
+	conn.system_roots = first_roots
+	system_roots_release(&conn)
+	testing.expect(t, conn.config.root_cas == nil)
+	testing.expect(t, conn.system_roots == nil)
+	testing.expect(t, system_roots_cache.pool.count == len(second.root_cas))
+	testing.expect(t, second.root_cas[0] == &system_roots_cache.pool.certificates[0])
 }

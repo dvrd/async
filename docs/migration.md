@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 053.
 
+### System trust roots (plan 059)
+
+| Before | Now |
+| --- | --- |
+| Off Darwin, one certificate of the system bundle that could not be parsed failed the load, and every dial with nil `roots` failed | Such a certificate is left out and the others are trusted |
+| The bundle paths were fixed | Off Darwin, `SSL_CERT_FILE` replaces them and `SSL_CERT_DIR` (colon-separated) adds directories, as in Go. Darwin ignores both |
+| Each TLS client connection with nil `roots` loaded its own copy of the platform roots | The first such connection loads them into one process-wide pool that every later one borrows; it lives until the process exits, so a change to the store is seen after a restart. Nothing to change in a consumer |
+
 ### An HTTP/1.1 coding the client did not ask for passes through (plan 053)
 
 | Before | Now |

@@ -9,6 +9,7 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 
 MAX_ROOT_CERTIFICATES :: 512
 @(private)
@@ -408,6 +409,53 @@ root_pool_load_system_files :: proc(
 	if pool.count > 0 do return {}, skipped
 	if read_any do return {kind = .No_Certificates}, skipped
 	return last, skipped
+}
+
+// The platform roots that every client connection without its own roots
+// shares. Loaded on first use with the heap allocator and kept for the life
+// of the process: never written after the load and never freed, so each
+// connection only borrows it. A failed load is not kept; the next connection
+// tries again. A change to the store on disk is seen after a restart, as
+// with Go's SystemCertPool.
+@(private)
+System_Roots_Cache :: struct {
+	ready:    bool,
+	lock:     sync.Mutex,
+	pool:     Root_Pool,
+	// Certificates of the store left out as unreadable.
+	skipped:  int,
+	// Loads attempted and loads that succeeded, for tests.
+	attempts: int,
+	loads:    int,
+}
+
+@(private)
+system_roots_cache: System_Roots_Cache
+
+// The cached pool, loaded with load on first use; nil when that load fails.
+// Once loaded this is one acquire load, with no lock on the connection path.
+// The lock serializes first uses, so concurrent first use loads once.
+@(private)
+system_roots_cache_get :: proc(
+	cache: ^System_Roots_Cache,
+	load: proc(pool: ^Root_Pool) -> (Root_Error, int) = root_pool_load_system_counted,
+) -> ^Root_Pool {
+	if sync.atomic_load_explicit(&cache.ready, .Acquire) do return &cache.pool
+	sync.mutex_lock(&cache.lock)
+	defer sync.mutex_unlock(&cache.lock)
+	if sync.atomic_load_explicit(&cache.ready, .Relaxed) do return &cache.pool
+
+	context.allocator = runtime.heap_allocator()
+	cache.attempts += 1
+	failure, skipped := load(&cache.pool)
+	if failure.kind != .None || cache.pool.count == 0 {
+		root_pool_destroy(&cache.pool)
+		return nil
+	}
+	cache.skipped = skipped
+	cache.loads += 1
+	sync.atomic_store_explicit(&cache.ready, true, .Release)
+	return &cache.pool
 }
 
 // Whether a file of an SSL_CERT_DIR directory is read: `*.pem`, `*.crt`, or
