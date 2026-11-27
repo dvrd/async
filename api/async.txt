@@ -460,6 +460,7 @@ http_header_value_valid	alias	http_api.header_value_valid
 http_method_text	alias	http_api.method_text
 http_request_body_allowed	alias	http_api.request_body_allowed
 http_status_text	alias	http_api.status_text
+http_url_is_websocket	alias	http_api.url_is_websocket
 http_url_parse	alias	http_api.url_parse
 init	alias	rt.init
 is_current_task	alias	rt.is_current_task
