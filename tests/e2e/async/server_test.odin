@@ -19,6 +19,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
+import "shared:async/tls"
 
 US_ECHO_BYTES :: 20000
 // /slow answers this long after it arrived, from a Deferred another thread
@@ -1260,6 +1261,29 @@ US_EARLY_ROUNDS :: 20
 // whose client does not read yet.
 US_EARLY_PAGE :: 256 * 1024
 
+// The early-answer tests' handler: /long answers 413 with US_EARLY_PAGE bytes,
+// anything else 413 "too large", before a byte of the request body was read.
+us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	protocol := async.request_protocol(r)
+	intrinsics.atomic_add(&app.requests[protocol], 1)
+	error: async.Error
+	if async.request_path(r) == "/long" {
+		page := make([]u8, US_EARLY_PAGE, runtime.heap_allocator())
+		defer delete(page, runtime.heap_allocator())
+		for &b in page {
+			b = 'e'
+		}
+		error = async.response_bytes(w, 413, page)
+	} else {
+		error = async.response_text(w, 413, "too large")
+	}
+	if error.kind != .None {
+		intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
+	}
+	return .Done
+}
+
 // A 413 sent while the client still uploads (RFC 9112 section 9.6): the answer
 // ends the connection with most of the body unread, and the client goes on
 // sending before it reads. The server reads out what still comes before it
@@ -1275,26 +1299,7 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	app.handler = proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
-		app := cast(^US_App)user
-		protocol := async.request_protocol(r)
-		intrinsics.atomic_add(&app.requests[protocol], 1)
-		error: async.Error
-		if async.request_path(r) == "/long" {
-			page := make([]u8, US_EARLY_PAGE, runtime.heap_allocator())
-			defer delete(page, runtime.heap_allocator())
-			for &b in page {
-				b = 'e'
-			}
-			error = async.response_bytes(w, 413, page)
-		} else {
-			error = async.response_text(w, 413, "too large")
-		}
-		if error.kind != .None {
-			intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
-		}
-		return .Done
-	}
+	app.handler = us_early_handler
 	if !us_start(t, app, &r, {}) {
 		us_stop(t, app)
 		end_runtime(t, &r)
@@ -1376,4 +1381,123 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	testing.expect_value(t, us_count(&app.requests, .HTTP1), 2 * US_EARLY_ROUNDS)
 	testing.expect_value(t, us_count(&app.bytes_failed, .HTTP1), 0)
 	end_runtime(t, &r)
+}
+
+// One client of an early answer over TLS, as early_tcp_round: the fork's
+// blocking TLS client sends head and the body blocks, then reads until
+// close_notify (the clean end), another failure or the end of the stream.
+early_tls_round :: proc(
+	endpoint: net.Endpoint,
+	roots: ^tls.Root_Pool,
+	head: string,
+	status: string,
+	expected: string,
+) -> (
+	Early_Outcome,
+	int,
+	string,
+) {
+	allocator := runtime.heap_allocator()
+	socket, dialed := net.dial_tcp(endpoint)
+	if dialed != nil {
+		return .Lost, 0, fmt.tprintf("dial: %v", dialed)
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	_ = net.set_option(socket, .Send_Timeout, 10 * time.Second)
+	transport := new(net.TCP_Connection, allocator)
+	defer free(transport, allocator)
+	transport.socket = socket
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	config := tls.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = roots.roots[:roots.count],
+	}
+	if error := tls.client(conn, net.tcp_connection(transport), config, allocator); error != nil {
+		net.close(socket)
+		return .Lost, 0, fmt.tprintf("client: %v", error)
+	}
+	defer tls.conn_close(conn)
+	if error := tls.handshake_until(conn, time.time_add(time.now(), 10 * time.Second)); error != nil {
+		return .Lost, 0, fmt.tprintf("handshake: %v", error)
+	}
+	if _, error := tls.write(conn, transmute([]u8)head); error != nil {
+		return .Lost, 0, fmt.tprintf("head: %v", error)
+	}
+	body: [16 * 1024]u8
+	for &b in body {
+		b = 'x'
+	}
+	for _ in 0 ..< 17 {
+		// The server may already have answered and closed.
+		if _, more := tls.write(conn, body[:]); more != nil {
+			break
+		}
+	}
+	answer: [dynamic]u8
+	answer.allocator = allocator
+	defer delete(answer)
+	failure: tls.Error
+	for {
+		buffer: [16384]u8
+		n, error := tls.read(conn, buffer[:])
+		append(&answer, ..buffer[:max(n, 0)])
+		if error != nil {
+			failure = error
+			break
+		}
+		if n == 0 {
+			break
+		}
+	}
+	failed := failure != nil && failure != tls.Error(tls.Protocol_Error.Close_Notify)
+
+	return early_outcome(string(answer[:]), status, expected, failed), len(answer), fmt.tprintf("%v", failure)
+}
+
+// The early answer of us_early_handler over TLS: the unified server's close
+// sends close_notify, shuts its write side and reads out what the client still
+// sends before it closes, so every client reads the whole 413. Closed with
+// the upload unread, the socket would answer with a reset, which can cost
+// the client the part of the answer it had not read yet.
+@(test)
+server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = us_early_handler
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(tls.Root_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	assert(tls.root_pool_parse(roots, H3E_CERT, runtime.heap_allocator()) == nil)
+	defer tls.root_pool_destroy(roots)
+	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
+	long_page := strings.repeat("e", US_EARLY_PAGE, runtime.heap_allocator())
+	defer delete(long_page, runtime.heap_allocator())
+
+	for path in ([]string{"/short", "/long"}) {
+		expected := long_page if path == "/long" else "too large"
+		head := fmt.tprintf("POST %s HTTP/1.1\r\nHost: synthetic.invalid\r\nContent-Length: 1048576\r\n\r\n", path)
+		counts: [Early_Outcome]int
+		for round in 0 ..< US_EARLY_ROUNDS {
+			outcome, got, failure := early_tls_round(endpoint, roots, head, "HTTP/1.1 413", expected)
+			counts[outcome] += 1
+			if outcome != .Clean {
+				log.infof("%s over TLS round %d: %v, %d bytes, then %s", path, round, outcome, got, failure)
+			}
+		}
+		log.infof("early 413 (%s) over TLS during an upload: %v", path, counts)
+		testing.expectf(t, counts[.Lost] == 0, "every client read the 413 (%s) over TLS: %v", path, counts)
+	}
+
+	us_stop(t, app)
+	testing.expect_value(t, us_count(&app.requests, .HTTP1), 2 * US_EARLY_ROUNDS)
+	testing.expect_value(t, us_count(&app.bytes_failed, .HTTP1), 0)
+	us_end(t, app)
 }

@@ -92,6 +92,9 @@ Stream :: struct {
 	_protocol:  [ALPN_MAX]u8,
 	// stream_teardown waits no longer than this for the Stream to settle.
 	_teardown:  Deadline,
+	// A closing TCP Stream that no bridge holds reads out the peer's input
+	// before its socket closes (stream_linger).
+	_linger:    Stream_Linger,
 	// A dial's resolver status when DNS failed, for stream_failure.
 	_dns_error: DNS_Error,
 	// The begin failed: the Stream holds only its failure, and a new begin
@@ -324,6 +327,10 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	if s._phase != .Open && s._deadline != {} && (wake == {} || s._deadline.at < wake.at) {
 		wake = s._deadline
 	}
+	if s._linger.active {
+		// A lingering close armed the read; its bound wakes the task too.
+		wake = h2_earlier(wake, s._linger.until)
+	}
 
 	if s._bridge == nil {
 		if open && (read || write) {
@@ -369,10 +376,21 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	return stream_sleep(s, wake)
 }
 
-// Closes gracefully: TLS close_notify, then the socket. .Pending until the
-// close completed; keep driving and waiting. Not the runtime's close_stream,
-// which closes a bare Socket at once: this one closes the TLS session first and
-// leaves the Stream to stream_quiescent and stream_destroy.
+// Closes gracefully. A TLS Stream sends close_notify first. Then the write
+// side is shut, so the peer reads everything sent and then the end, and what
+// the peer still sends is read and dropped until its end, a failed read, one
+// second (STREAM_CLOSE_LINGER) or deadline, whichever comes first; only
+// then does the socket close. A socket closed with input unread is answered
+// with a TCP reset, and a reset can cost the peer what it had not read yet,
+// such as the end of the last response (RFC 9112 section 9.6). A peer that
+// closes when it sees the end, as most do, ends the wait at once.
+//
+// .Pending until the close completed; keep driving and waiting (stream_wait
+// with read = write = false wakes the task for the linger too). Past deadline
+// a TLS close is aborted and returns .Timeout. stream_abort closes at once,
+// without close_notify and without the linger. Not the runtime's close_stream,
+// which closes a bare Socket at once: this one leaves the Stream to
+// stream_quiescent and stream_destroy.
 stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !stream_valid(s) {
 		return {kind = .Not_Initialized}
@@ -384,8 +402,7 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 		return {kind = .Invalid_Config}
 	}
 	if s._bridge == nil {
-		error := stream_close_bare(s)
-		return error
+		return stream_close_tcp(s, deadline)
 	}
 	b := s._bridge
 
@@ -396,6 +413,10 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 			// close_notify goes out only after the record in flight.
 			return {kind = .Pending}
 		} else {
+			// The bridge shuts the write side once the engine's close (TLS:
+			// after close_notify) reaches the socket, and reads out the
+			// peer's input until the bound.
+			_ = bridge.linger(&b.transport, h2_earlier(deadline, deadline_after(s._runtime, STREAM_CLOSE_LINGER)))
 			stream_submit_close(s)
 		}
 	} else if !b.aborted && deadline_expired(s._runtime, deadline) {
@@ -422,6 +443,8 @@ stream_abort :: proc(s: ^Stream) {
 		return
 	}
 	if s._bridge == nil {
+		// A lingering close ends here too.
+		s._linger.active = false
 		_ = stream_close_bare(s)
 		return
 	}
@@ -1125,6 +1148,12 @@ stream_teardown :: proc(s: ^Stream) -> Resume_Result {
 	if s._teardown == {} {
 		s._teardown = deadline_after(s._runtime, STREAM_TEARDOWN_TIMEOUT)
 	}
+	if s._bridge == nil && s._linger.active {
+		// A lingering close goes on, bounded by the teardown too.
+		if stream_close_tcp(s, s._teardown).kind != .Pending {
+			return .Done
+		}
+	}
 	if deadline_expired(s._runtime, s._teardown) {
 		return .Done
 	}
@@ -1236,7 +1265,8 @@ stream_shutdown_write :: proc(s: ^Stream) -> Error {
 stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
 	scratch: [4096]u8
 	for _ in 0 ..< 16 {
-		_, error := stream_read(s, scratch[:], {})
+		// The socket itself: the closing Stream no longer reads.
+		_, error := read(s._socket, scratch[:], {})
 		#partial switch error.kind {
 		case .None:
 		case .Pending:
@@ -1249,10 +1279,10 @@ stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
 	return .Yield
 }
 
-// How long a closing TCP Stream reads out what the peer still sends before it
-// closes anyway (stream_linger). Go's HTTP/2 server gives a peer the same
-// second after its GOAWAY (goAwayTimeout); a peer that closes when it sees the
-// end, as most do, ends the wait at once.
+// How long stream_close reads out what the peer still sends before it closes
+// anyway (stream_linger, connection.linger). Go's HTTP/2 server gives a peer
+// the same second after its GOAWAY (goAwayTimeout); a peer that closes when it
+// sees the end, as most do, ends the wait at once.
 @(private)
 STREAM_CLOSE_LINGER :: time.Second
 
@@ -1269,10 +1299,11 @@ Stream_Linger :: struct {
 // is read and dropped until its end, a failed read, STREAM_CLOSE_LINGER or
 // deadline (RFC 9112 section 9.6). A socket closed with that input unread is
 // answered with a TCP reset, and a reset can cost the peer what it had not
-// read yet, such as the end of the last response. .Done once the Stream may
-// close; .Waiting while it lingers with the read armed (the caller also wakes
-// by l.until); .Yield when more input may be there. A TLS Stream closes through
-// its engine instead.
+// read yet, such as the end of the last response. The Stream is .Closing from
+// the shutdown on. .Done once the Stream may close; .Waiting while it lingers
+// with the read armed (the caller also wakes by l.until); .Yield when more
+// input may be there. A bridged Stream lingers in its bridge instead
+// (connection.linger), after its engine's close.
 @(private)
 stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resume_Result {
 	if l.done || s._bridge != nil {
@@ -1280,10 +1311,11 @@ stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resu
 	}
 	r := s._socket._runtime
 	if !l.active {
-		if stream_shutdown_write(s).kind != .None {
+		if s._phase != .Open || stream_shutdown_write(s).kind != .None {
 			l.done = true
 			return .Done
 		}
+		s._phase = .Closing
 		l.active = true
 		l.until = h2_earlier(deadline, deadline_after(r, STREAM_CLOSE_LINGER))
 	}
@@ -1294,6 +1326,19 @@ stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resu
 	}
 
 	return result
+}
+
+// stream_close of a Stream that no bridge holds: the linger, then the socket.
+@(private)
+stream_close_tcp :: proc(s: ^Stream, deadline: Deadline) -> Error {
+	result := stream_linger(s, &s._linger, deadline)
+	if result != .Done {
+		// stream_wait sleeps (.Waiting: the read is armed) or yields.
+		s._resume = result
+		return {kind = .Pending}
+	}
+
+	return stream_close_bare(s)
 }
 
 // Closes an unbridged Stream at once: its DNS state, then its socket.

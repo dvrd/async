@@ -992,9 +992,6 @@ H2_Driver :: struct {
 	// is written, but what the peer sent before it went is still read, up to
 	// its end or a failed read, bounded by close_timeout.
 	write_failed:                               bool,
-	// A closing TCP connection shut its write side and reads out what the
-	// peer still sends (h2_driver_linger, stream_linger).
-	linger:                                     Stream_Linger,
 }
 
 @(private)
@@ -1735,32 +1732,14 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	return .Waiting
 }
 
-// Before a TCP connection closes, its write side is shut, so the peer reads
-// the last frames and then the end, and what the peer still sends (a
-// WINDOW_UPDATE for the last DATA, a PING, a SETTINGS ACK) is read and
-// dropped (stream_linger): a reset could cost the peer frames it had not read
-// yet, such as the END_STREAM of the last response. False while it lingers:
-// d.linger.active then tells the wait to arm the read and the bound.
-@(private)
-h2_driver_linger :: proc(d: ^H2_Driver, deadline: Deadline) -> bool {
-	switch stream_linger(d.stream, &d.linger, deadline) {
-	case .Done:
-		return true
-	case .Yield:
-		d.yield = true
-	case .Waiting:
-	}
-
-	return false
-}
-
-// Arms the waits of a closing connection: the Stream's own teardown, and the
-// handlers' deadlines. A close wait that fails records the transport failure
-// (the Stream is aborted on the next pass); a closed Stream settles through
-// stream_teardown, which ends at once when it can no longer be waited on.
+// Arms the waits of a closing connection: the Stream's own close (whose linger
+// reads out what the peer still sends: a WINDOW_UPDATE for the last DATA, a
+// PING, a SETTINGS ACK) and teardown, and the handlers' deadlines. A close
+// wait that fails records the transport failure (the Stream is aborted on the
+// next pass); a closed Stream settles through stream_teardown, which ends at
+// once when it can no longer be waited on.
 @(private)
 h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
-	deadline := deadline
 	if d.stream_closed && !d.stream_settled && !stream_quiescent(d.stream) {
 		#partial switch stream_teardown(d.stream) {
 		case .Done:
@@ -1769,13 +1748,8 @@ h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Resu
 		case .Yield:
 			return .Yield
 		}
-	} else if !d.stream_closed && d.linger.active {
-		// h2_driver_linger armed the read: it or the linger bound wakes the task.
-		deadline = h2_earlier(deadline, d.linger.until)
 	} else if !d.stream_closed {
-		if d.stream._bridge == nil {
-			return .Yield
-		}
+		// stream_close is pending: its wait covers the linger's read and bound.
 		error := stream_wait(d.stream, false, false, {})
 		#partial switch error.kind {
 		case .Pending:
@@ -3117,9 +3091,6 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 			if deadline == {} {
 				deadline = deadline_after(d.runtime, d.close_timeout)
 				d.close_deadline = deadline
-			}
-			if !h2_driver_linger(d, deadline) {
-				return .Waiting, false
 			}
 			if stream_close(d.stream, deadline).kind != .Pending {
 				d.stream_closed = true

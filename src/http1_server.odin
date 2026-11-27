@@ -20,7 +20,11 @@ package async
 // .Done the connection is finished: take an upgrade if one happened
 // (h1_server_detach), close the Stream (stream_close or stream_abort, then
 // drive it to stream_quiescent) and call h1_server_destroy, which never touches
-// the Stream.
+// the Stream. Close it with stream_close: a response sent before the request
+// body ended (a 413 to an upload) leaves the client sending, and stream_close
+// reads out what still comes (up to 1 s) before the socket closes, so the
+// client reads the whole response; stream_abort closes at once and may reset
+// the connection, which can cost the client the response.
 
 import "core:mem"
 import "core:strconv"

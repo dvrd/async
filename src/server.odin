@@ -239,9 +239,6 @@ Server_Connection :: struct {
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
-	// .Close: the TCP Stream reads out what the client still sends before it
-	// closes (stream_linger).
-	linger:   Stream_Linger,
 	// HTTP/1.1: the record of the request in progress, whether the handler
 	// still holds it, and the Deferred of request_defer.
 	request:  Server_Request,
@@ -1514,19 +1511,9 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 				conn.closing = deadline_after(s._runtime, SERVER_CLOSE_TIMEOUT)
 			}
 			// A response sent before the request body ended (a 413 to an
-			// upload) leaves the client sending: read out what still comes,
-			// or the close resets the connection and the client may lose the
-			// response.
-			#partial switch stream_linger(&conn.stream, &conn.linger, conn.closing) {
-			case .Yield:
-				return .Yield
-			case .Waiting:
-				// The read is armed; the linger bound wakes the task too.
-				if error := sleep_until_earlier(s._runtime, conn.linger.until); error.kind == .None {
-					return .Yield
-				}
-				return .Waiting
-			}
+			// upload) leaves the client sending: stream_close reads out what
+			// still comes, so the close does not reset the connection and
+			// cost the client the response.
 			error := stream_close(&conn.stream, conn.closing)
 			if error.kind == .Pending {
 				result, failed := server_stream_wait(s._runtime, &conn.stream)

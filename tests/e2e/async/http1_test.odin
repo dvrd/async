@@ -349,6 +349,10 @@ h1_site_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Re
 		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), {{"Content-Encoding", "gzip"}})
 		return .Done
 	}
+	if path == "/early" {
+		h1_site_early(conn, c)
+		return .Done
+	}
 	if path == "/deferred" {
 		return h1_site_deferred(conn, c, request)
 	}
@@ -440,6 +444,126 @@ h1_site_respond :: proc(
 	}
 	assert(exchange.finish(&c.x).kind == .None)
 	assert(async.h1_respond(conn, &c.x).kind == .None)
+}
+
+// /early: a 413 with an H1_EARLY_PAGE body, answered before a byte of the
+// request body was read, so the connection closes after it.
+h1_site_early :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn) {
+	c.in_request = false
+	allocator := runtime.heap_allocator()
+	assert(exchange.init(&c.x, .POST, {max_retained_bytes = 2 * H1_EARLY_PAGE}).kind == .None)
+	assert(exchange.respond(&c.x, {status = 413, content_length = H1_EARLY_PAGE}).kind == .None)
+	page := make([]u8, H1_EARLY_PAGE, allocator)
+	defer delete(page, allocator)
+	for &b in page {
+		b = 'e'
+	}
+	chunk, error := owned.copy_bounded(page, len(page))
+	assert(error.kind == .None)
+	assert(exchange.submit(&c.x, &chunk) == .Accepted)
+	assert(exchange.finish(&c.x).kind == .None)
+	assert(async.h1_respond(conn, &c.x).kind == .None)
+}
+
+// The body of an /early answer: more than loopback takes in at once from a
+// server whose client does not read yet.
+H1_EARLY_PAGE :: 256 * 1024
+
+// What an early-answer client saw: the whole answer, then the end (clean),
+// the whole answer, then a failed read (reset), or less than the answer
+// (lost).
+Early_Outcome :: enum {
+	Clean,
+	Reset,
+	Lost,
+}
+
+// One client of an early answer over plain TCP: it sends head, then up to 17
+// blocks of 16 KiB of a body the server never reads (a send that fails ends
+// that), then reads until the end. The answer must be status with a body of
+// expected.
+early_tcp_round :: proc(endpoint: net.Endpoint, head: string, status: string, expected: string) -> (Early_Outcome, int, net.Network_Error) {
+	client, dialed := net.dial_tcp(endpoint)
+	if dialed != nil {
+		return .Lost, 0, dialed
+	}
+	defer net.close(client)
+	_ = net.set_option(client, .Receive_Timeout, 10 * time.Second)
+	_ = net.set_option(client, .Send_Timeout, 10 * time.Second)
+	body: [16 * 1024]u8
+	for &b in body {
+		b = 'x'
+	}
+	if _, sent := net.send_tcp(client, transmute([]u8)head); sent != nil {
+		return .Lost, 0, sent
+	}
+	for _ in 0 ..< 17 {
+		// The server may already have answered and closed.
+		if _, more := net.send_tcp(client, body[:]); more != nil {
+			break
+		}
+	}
+	answer: [dynamic]u8
+	answer.allocator = runtime.heap_allocator()
+	defer delete(answer)
+	failure: net.Network_Error
+	for {
+		buffer: [16384]u8
+		n, error := net.recv_tcp(client, buffer[:])
+		if error != nil {
+			failure = error
+			break
+		}
+		if n == 0 {
+			break
+		}
+		append(&answer, ..buffer[:n])
+	}
+
+	return early_outcome(string(answer[:]), status, expected, failure != nil), len(answer), failure
+}
+
+early_outcome :: proc(text: string, status: string, expected: string, failed: bool) -> Early_Outcome {
+	split := strings.index(text, "\r\n\r\n")
+	if !strings.has_prefix(text, status) || split < 0 || text[split + 4:] != expected {
+		return .Lost
+	}
+
+	return .Reset if failed else .Clean
+}
+
+// A standalone H1_Server_Connection answers 413 while its client still
+// uploads (RFC 9112 section 9.6) and closes the Stream itself with
+// stream_close: the close reads out what the client still sends, so every
+// client reads the whole 413 and then the end. Closed with that input unread,
+// the socket would answer with a reset, which can cost the client the part of
+// the answer it had not read yet.
+@(test)
+h1_server_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r := h1_new_runtime()
+	site := new(H1_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	endpoint := net.Endpoint{net.IP4_Loopback, site.port}
+	expected := strings.repeat("e", H1_EARLY_PAGE, runtime.heap_allocator())
+	defer delete(expected, runtime.heap_allocator())
+	head := "POST /early HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 1048576\r\n\r\n"
+	counts: [Early_Outcome]int
+	for round in 0 ..< H1_MAX_CONNECTIONS {
+		outcome, got, failure := early_tcp_round(endpoint, head, "HTTP/1.1 413", expected)
+		counts[outcome] += 1
+		if outcome != .Clean {
+			log.infof("/early round %d: %v, %d bytes, then %v", round, outcome, got, failure)
+		}
+	}
+	log.infof("early 413 from a standalone HTTP/1.1 connection: %v", counts)
+	testing.expectf(t, counts[.Clean] == H1_MAX_CONNECTIONS, "every client read the 413 and the end: %v", counts)
+	h1_site_stop(t, site)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
 }
 
 h1_execute :: proc(command: []string) -> (exit: int, stdout, stderr: string, ok: bool) {
