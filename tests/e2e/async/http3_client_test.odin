@@ -442,7 +442,10 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
-	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB}) {
+	// The listener's request timeout sits above the client's deadline, so only
+	// the client bounds the exchange: under load the 9 MiB echo can outlast
+	// H3_DEFAULT_TIMEOUT, and the listener would cancel it (H3_REQUEST_CANCELLED).
+	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 120 * time.Second}) {
 		return
 	}
 	roots: async.Root_Pool
