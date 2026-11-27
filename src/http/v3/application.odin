@@ -294,6 +294,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 
 	s.migration_ready = true
 	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
 }
@@ -1704,6 +1705,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 	}
 
 	conn.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
+	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	if !c.codec_ready {
 		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e.kind != .None {
@@ -2565,6 +2567,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		die(s, "early migration config"); return false
 	}; s.migration_ready = true
 	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
 }

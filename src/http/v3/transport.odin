@@ -676,6 +676,19 @@ handshake_ecn_init :: proc(h: ^Handshake_ECN, enabled, metadata_supported: bool)
 	h.metadata_supported = metadata_supported
 	ecn.init(&h.sender, enabled && metadata_supported)
 }
+// Hands the Initial and Handshake spaces' accounting to the connection that
+// adopted the handshake, right after its conn.ecn_enable: it numbers those
+// spaces on from here, and the peer's counts there include every packet this
+// side sent and received in them before.
+handshake_ecn_adopt :: proc(h: ^Handshake_ECN, transport: ^conn.Connection) {
+	if h == nil {
+		return
+	}
+
+	for level in 0 ..< 2 {
+		conn.ecn_continue_space(transport, level, h.sender.spaces[level], h.received[level], h.metadata_supported)
+	}
+}
 handshake_ecn_mark :: proc(h: ^Handshake_ECN, level: int) -> net.ECN_Codepoint {
 	if h == nil || level < 0 || level >= 2 {
 		return .Not_ECT
@@ -2121,6 +2134,7 @@ client_early_confirm :: proc(c: ^Client) -> bool {
 	}
 
 	conn.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
+	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	return true
 }
