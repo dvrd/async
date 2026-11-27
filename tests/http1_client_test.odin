@@ -35,6 +35,18 @@ Client :: struct {
 	config:         H1_Client_Config,
 	// Cancel the exchange once its head arrived, then try to read the body.
 	cancel_at_head: bool,
+	// Writes at most chunk bytes per h1_exchange_write (zero: all that is
+	// left). With signal set, the second write waits for it, then for the
+	// socket to be readable: loopback delivers the server's answer
+	// asynchronously.
+	chunk:          int,
+	signal:         ^sync.Sema,
+	signalled:      bool,
+	readable:       bool,
+	writes:         int,
+	// What the second h1_exchange_write returned.
+	second_n:       int,
+	second_error:   Error_Kind,
 	// Results.
 	error:          Error,
 	early:          bool,
@@ -93,8 +105,34 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				c.step = .Finish
 				continue
 			}
+			data := c.body[c.body_sent:]
+			if c.chunk > 0 && len(data) > c.chunk {
+				data = data[:c.chunk]
+			}
+			if c.signal != nil && c.writes == 1 && !c.readable {
+				if !c.signalled {
+					c.signalled = true
+					if !sync.sema_wait_with_timeout(c.signal, 10 * time.Second) {
+						client_record(c, {kind = .Timeout})
+						continue
+					}
+				}
+				readable := wait_stream(c.socket, true, false)
+				if readable.kind == .Pending {
+					return .Waiting
+				}
+				if readable.kind != .None {
+					client_record(c, readable)
+					continue
+				}
+				c.readable = true
+			}
 			n: int
-			n, error = h1_exchange_write(&c.x, c.body[c.body_sent:])
+			n, error = h1_exchange_write(&c.x, data)
+			c.writes += 1
+			if c.writes == 2 {
+				c.second_n, c.second_error = n, error.kind
+			}
 			#partial switch error.kind {
 			case .None:
 				c.body_sent += n
@@ -189,6 +227,10 @@ Server_Script :: struct {
 	response:     string,
 	request_body: int,
 	close:        bool,
+	// Posted once the response was sent.
+	signal:       ^sync.Sema,
+	// After the response, the server keeps reading until the client closes.
+	drain:        bool,
 	// What the server read.
 	request:      [512]u8,
 	request_n:    int,
@@ -245,6 +287,16 @@ run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
 	}
 	if script.response != "" {
 		_, _ = net.send_tcp(server, transmute([]u8)script.response)
+	}
+	if script.signal != nil {
+		sync.post(script.signal)
+	}
+	for script.drain {
+		scratch: [16 * 1024]u8
+		n, error := net.recv_tcp(server, scratch[:])
+		if error != nil || n <= 0 {
+			break
+		}
 	}
 	if script.close {
 		net.close(server)
@@ -451,6 +503,42 @@ h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 	testing.expect(t, c.body_sent < len(body))
 	testing.expect_value(t, c.status, 413)
 	testing.expect_value(t, string(c.received[:c.received_n]), "nope")
+	testing.expect(t, !c.reusable)
+}
+
+// A final response that arrived while the socket still takes the body stops
+// the upload at the next write, not after the whole body: the server reads
+// the head, answers 413 and keeps reading, and the write after its answer
+// reports .Peer_Closed.
+@(test)
+h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	allocator := runtime.heap_allocator()
+	c := new(Client, allocator)
+	defer free(c, allocator)
+	body := make([]u8, 1024 * 1024, allocator)
+	defer delete(body, allocator)
+	answered: sync.Sema
+	c.request = {
+		method = .POST,
+		url    = "http://example.test/upload",
+	}
+	c.body = body
+	c.content_length = i64(len(body))
+	c.chunk = 16 * 1024
+	c.signal = &answered
+	script := Server_Script {
+		response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		signal   = &answered,
+		drain    = true,
+	}
+	run_client(t, c, &script)
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.second_error, Error_Kind.Peer_Closed)
+	testing.expect_value(t, c.second_n, 0)
+	testing.expect(t, c.early)
+	testing.expect_value(t, c.body_sent, c.chunk)
+	testing.expect_value(t, c.status, 413)
 	testing.expect(t, !c.reusable)
 }
 

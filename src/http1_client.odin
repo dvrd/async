@@ -250,7 +250,8 @@ h1_exchange_begin :: proc(
 // first. .Pending: call h1_exchange_wait. More bytes than content_length left
 // is .Invalid_Config; a write after h1_exchange_finish .Wrong_Phase. A final
 // response that arrives while the body is still being sent stops the upload:
-// .Peer_Closed, and the exchange is not reusable; read the response with
+// each write first checks, without blocking, whether one arrived, and then
+// returns .Peer_Closed; the exchange is not reusable; read the response with
 // h1_exchange_head.
 h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) {
@@ -267,8 +268,11 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if x._error.kind != .None {
 		return 0, x._error
 	}
-	if x._early {
+	if x._early || h1_exchange_probe(x) {
 		return 0, {kind = .Peer_Closed}
+	}
+	if x._error.kind != .None {
+		return 0, x._error
 	}
 	if i64(len(data)) > x._content_length - x._body_sent {
 		return 0, {kind = .Invalid_Config}
@@ -328,6 +332,12 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 	}
 	if x._request_finished {
 		return {}
+	}
+	if h1_exchange_probe(x) {
+		return {kind = .Peer_Closed}
+	}
+	if x._error.kind != .None {
+		return x._error
 	}
 	if x._body_sent != x._content_length {
 		return {kind = .Wrong_Phase}
@@ -797,6 +807,44 @@ h1_exchange_early :: proc(x: ^H1_Exchange) -> bool {
 	x._reuse = false
 
 	return true
+}
+
+// Before a write while the request is still going out: true once a final
+// response head has arrived, so the server's early answer (a 413, a 401 with
+// Connection: close) stops the upload even while the socket keeps taking
+// bytes. Nothing is asked before the first request byte went out, nor once
+// the whole request did (a response then is the normal one). It never blocks
+// and keeps what it read in the exchange's input.
+//
+// On TCP, with no response byte buffered, it costs one recv(MSG_PEEK)
+// (probe_stream), which arms nothing; only when a byte is there does it read
+// the head. On TLS it takes what the Stream staged, or submits one read (no
+// system call while one is in flight), as h1_exchange_wait does during an
+// upload. A read interest the head read may arm is replaced by the next
+// h1_exchange_wait, and the read wish it records is dropped, so that wait
+// asks for what it asked before.
+@(private)
+h1_exchange_probe :: proc(x: ^H1_Exchange) -> bool {
+	if x._have_head || x._request_bytes == 0 {
+		return x._early
+	}
+	if x._out_at == x._out_used && x._body_sent == x._content_length {
+		return false
+	}
+	s := x._stream
+	if x._in_at == x._in_used && s.kind == .TCP && s._bridge == nil {
+		probe, error := probe_stream(s._socket)
+		if error.kind != .None || probe != .Data {
+			// Nothing to read; a closed or failed socket surfaces through the
+			// write.
+			return false
+		}
+	}
+	want_read := x._want_read
+	early := h1_exchange_early(x)
+	x._want_read = want_read
+
+	return early
 }
 
 // Reads from the Stream into buffer, counting what arrived.
