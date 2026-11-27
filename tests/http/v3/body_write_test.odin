@@ -47,6 +47,9 @@ h3_response_writer_fills_the_stream_on_one_drive :: proc(t: ^testing.T) {
 	body := make([]u8, 256 * 1024)
 	defer delete(body)
 	slot := &s.in_streams[0]
+	// No live_close runs on this bare Live: the slot's buffers (the response
+	// wire among them) are freed here.
+	defer live_slot_free(s, slot)
 	slot.used = true
 	slot.id = 0
 	slot.ready = true
