@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.4.0`. The sections down to the `v0.4.0` heading landed after it, so a consumer moving its pin from `v0.4.0` to the next release needs those. Before v1.0.0 a breaking change bumps the minor version, so the next release is `v0.5.0`. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
+### Closing connections linger up to 1 s (plans 066, 067)
+
+A behaviour change: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| A cleartext TCP connection of the unified server (HTTP/1.1, `server_begin`) or of the HTTP/2 server closed at once, input unread included. The kernel answered that input with a reset, which discarded what the server had not sent yet: a 413 sent while the client still uploaded could reach it cut short, or followed by `ECONNRESET` | Before it closes, the connection shuts its write side, then reads and drops what the client still sends until the client's end, a failed read, 1 s or the close deadline (RFC 9112 section 9.6). The client reads the whole response and then the end. A client that keeps the connection open without sending holds it up to 1 s longer than before. TLS connections still close through their engine. A standalone `H1_Server_Connection` user closes the Stream itself, as before |
+
 ### HTTP/2 shuts down like Go; websockets over HTTP/2 and HTTP/3 close with 1001 at shutdown (plan 062)
 
 A behaviour change: no name or shape changes.
