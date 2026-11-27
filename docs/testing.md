@@ -29,15 +29,15 @@ Two checks guard what a consumer sees through `shared:async`, and `task test` ru
 
 ## Prerequisites for `task test`
 
-CI (`.github/workflows/test.yml`, macOS with Homebrew) installs these, and the suites that need them fail, rather than skip, when one is missing under `CI` or `ASYNC_STRICT=1`. Locally a missing tool skips its test with a `Skipping:` log line.
+CI (`.github/workflows/test.yml`) installs these, and the suites that need them fail, rather than skip, when one is missing under `CI`, `ASYNC_STRICT=1` or `ASYNC_REQUIRE_INTEROP=1`. Locally a missing tool skips its test with a numbered `Skipping: interop test N of this package without its tool: …` warning that says what was looked for.
 
 | Needed | Homebrew formula | Used by |
 | --- | --- | --- |
 | The Odin fork at `ODIN_COMMIT` | built from source with `llvm` | every suite |
 | `clang` | `llvm` | the C peers (nghttp3, nghttp2, ngtcp2) the suites build |
-| curl built with HTTP/3 (`curl -V` lists `HTTP3`) and HTTP/2 | `curl` | HTTP/3 and WebSocket e2e suites; `/opt/homebrew/opt/curl/bin/curl` |
+| curl built with HTTP/3 (`curl -V` lists `HTTP3`), HTTP/2 and WebSocket (`ws`) | `curl` | HTTP/2, HTTP/3 and WebSocket suites |
 | libnghttp2 | `libnghttp2` | HTTP/2 interop and the async HTTP/2 client suite |
-| libnghttp3 | `libnghttp3` | the HTTP/3 QPACK peer |
+| libnghttp3 1.x | `libnghttp3` | the HTTP/3 QPACK peer |
 | libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
 | Brotli | `brotli` | compress suites |
 | Go | `go` | TLS fixtures |
@@ -45,15 +45,16 @@ CI (`.github/workflows/test.yml`, macOS with Homebrew) installs these, and the s
 
 Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
 
-Environment overrides:
+The suites find curl and the nghttp libraries on any platform (`interop_tools_test.odin`, the same file in `tests/http/v3`, `tests/e2e/async` and `tests/e2e/http/v2/interop`): a variable below first, then `pkg-config` (libraries) or Homebrew (`brew --prefix`), then `PATH` (curl). A curl must list the feature or protocol the test needs in `curl -V`. A variable that is set is the only candidate, so a wrong path fails or skips instead of falling back. Setting one to `none` declares the tool absent on purpose: its tests skip with the warning even under `CI`.
 
 | Variable | Meaning |
 | --- | --- |
-| `HTTP2_TEST_CURL` | A curl built with nghttp2, for the HTTP/2 suites |
-| `HTTP2_TEST_NGHTTP2` | A libnghttp2 prefix other than Homebrew's |
-| `ASYNC_CURL` | The curl the async WebSocket suite runs |
-| `WEBTOOLS_HTTP3_CURL` | An HTTP/3-capable curl for the owned HTTP/3 peer tests |
-| `ASYNC_STRICT` | `1` makes a missing tool a failure, as `CI` does |
+| `ASYNC_CURL` | A curl with HTTP/2 (nghttp2), for the HTTP/2 and HTTP/1.1 suites; `HTTP2_TEST_CURL` is the older name |
+| `ASYNC_WS_CURL` | A curl with the `ws` protocol, for the WebSocket interop test |
+| `ASYNC_HTTP3_CURL` | A curl with HTTP/3; `WEBTOOLS_HTTP3_CURL` and `HTTP3_TEST_CURL` are older names |
+| `ASYNC_NGHTTP2_PREFIX` | A libnghttp2 prefix (`include/`, `lib/`); `HTTP2_TEST_NGHTTP2` is the older name |
+| `ASYNC_NGHTTP3_PREFIX` | A libnghttp3 prefix (`include/`, `lib/`) |
+| `ASYNC_REQUIRE_INTEROP`, `ASYNC_STRICT` | `1` makes a missing tool a failure, as `CI` does |
 | `ASYNC_STRICT_ODIN` | `1` makes an Odin fork mismatch fatal |
 
 ## Fuzz tests

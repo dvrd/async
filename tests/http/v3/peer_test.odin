@@ -72,6 +72,10 @@ peer_once: sync.Once
 peer_built: bool
 
 peer_build :: proc(t: ^testing.T) -> bool {
+	if _, found := interop_library(t, .Nghttp3); !found {
+		return false
+	}
+
 	sync.once_do_without_data(&peer_once, peer_build_once)
 	testing.expect(t, peer_built, "the nghttp3 peer was built (the first build logged why not)")
 	return peer_built
@@ -79,21 +83,13 @@ peer_build :: proc(t: ^testing.T) -> bool {
 
 @(private = "file")
 peer_build_once :: proc() {
-	state, stdout, stderr, err := os.process_exec(
-		{
-			command = {
-				"clang",
-				"-std=c11",
-				"-O2",
-				"-I/opt/homebrew/opt/libnghttp3/include",
-				#directory + "/../../../tests/e2e/http/v3/peer_nghttp3.c",
-				"/opt/homebrew/opt/libnghttp3/lib/libnghttp3.a",
-				"-o",
-				peer_bin(),
-			},
-		},
-		context.allocator,
-	)
+	flags, _ := interop_library(nil, .Nghttp3)
+	command: [dynamic]string
+	defer delete(command)
+	append(&command, "clang", "-std=c11", "-O2", #directory + "/../../../tests/e2e/http/v3/peer_nghttp3.c")
+	append(&command, ..flags)
+	append(&command, "-o", peer_bin())
+	state, stdout, stderr, err := os.process_exec({command = command[:]}, context.allocator)
 	defer delete(stdout)
 	defer delete(stderr)
 

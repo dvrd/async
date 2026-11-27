@@ -177,6 +177,10 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 @(test)
 h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
+	peer_path, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
 	store := retry_test_store(t)
 	defer credential_store.destroy(&store)
 	s := new(Raw_Body_Server)
@@ -209,13 +213,6 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 	defer os.close(output)
 	urlbuf: [100]u8
 	url := fmt.bprintf(urlbuf[:], "https://127.0.0.1:%d/", port)
-	peer_buffer: [4096]u8
-	peer_path := owned_curl_path(t, peer_buffer[:])
-
-	if len(peer_path) == 0 {
-		return
-	}
-
 	process, pe := os.process_start(
 		{
 			command = []string {

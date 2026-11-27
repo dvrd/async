@@ -26,8 +26,6 @@ import http "shared:async/http"
 import exchange "shared:async/http/exchange"
 import owned "shared:async/owned"
 
-H2C_DEFAULT_NGHTTP2 :: "/opt/homebrew/opt/libnghttp2"
-
 // --- the client task ---
 
 // Runs on the client task before h2_client_resume, on every resume. True when
@@ -340,26 +338,11 @@ H2C_Peer :: struct {
 	ok:      bool,
 }
 
-// strict_tools is true under CI or ASYNC_STRICT=1: a missing tool or library
-// then fails the test instead of skipping it.
-strict_tools :: proc() -> bool {
-	return os.get_env("CI", context.temp_allocator) != "" || os.get_env("ASYNC_STRICT", context.temp_allocator) == "1"
-}
-
 // Builds and starts the peer; ok is false when libnghttp2 is missing, and the
-// test then skips with a warning, or fails under CI or ASYNC_STRICT=1.
+// test then skips with a warning, or fails under CI (interop_missing).
 h2c_peer_start :: proc(t: ^testing.T, requests: int) -> (peer: H2C_Peer) {
-	prefix := H2C_DEFAULT_NGHTTP2
-	if value, found := os.lookup_env("HTTP2_TEST_NGHTTP2", context.temp_allocator); found && value != "" {
-		prefix = value
-	}
-	library := strings.concatenate({prefix, "/lib/libnghttp2.a"}, context.temp_allocator)
-	if !os.exists(library) {
-		if strict_tools() {
-			testing.expectf(t, false, "no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
-		} else {
-			log.warnf("Skipping: no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
-		}
+	library, has_library := interop_library(t, .Nghttp2)
+	if !has_library {
 		return
 	}
 	work, made := os.make_directory_temp("", "async-h2-client-*", context.temp_allocator)
@@ -369,16 +352,10 @@ h2c_peer_start :: proc(t: ^testing.T, requests: int) -> (peer: H2C_Peer) {
 	peer.work = work
 	binary := strings.concatenate({work, "/peer"}, context.temp_allocator)
 	peer.log = strings.concatenate({work, "/peer.log"}, context.temp_allocator)
-	command := [?]string {
-		"clang",
-		"-std=c11",
-		"-O2",
-		strings.concatenate({"-I", prefix, "/include"}, context.temp_allocator),
-		#directory + "/../http/v2/peer_nghttp2.c",
-		library,
-		"-o",
-		binary,
-	}
+	command := make([dynamic]string, context.temp_allocator)
+	append(&command, "clang", "-std=c11", "-O2", #directory + "/../http/v2/peer_nghttp2.c")
+	append(&command, ..library)
+	append(&command, "-o", binary)
 	exit, output, ran := h2e_execute(command[:])
 	if !testing.expectf(t, ran && exit == 0, "building the nghttp2 peer: %s", output) {
 		return

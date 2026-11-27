@@ -32,7 +32,6 @@ H2E_CONNS :: 8
 // /refused answers this many bytes, an allocation size h2e_refusing_allocator
 // refuses: the server cannot copy the body into a DATA frame.
 H2E_REFUSED_BYTES :: 4321
-H2E_DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
 
 H2E_Route :: enum {
 	Unknown,
@@ -739,17 +738,6 @@ h2e_step :: proc(t: ^async.H2_Tunnel, user: rawptr) -> async.Resume_Result {
 
 // --- curl ---
 
-h2e_curl :: proc() -> string {
-	if value, found := os.lookup_env("HTTP2_TEST_CURL", context.temp_allocator); found && value != "" {
-		return value
-	}
-	if os.exists(H2E_DEFAULT_CURL) {
-		return H2E_DEFAULT_CURL
-	}
-
-	return "curl"
-}
-
 h2e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 	state, stdout, stderr, err := os.process_exec({command = command}, context.temp_allocator)
 	if err != nil || !state.exited {
@@ -766,9 +754,8 @@ h2e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) 
 @(test)
 h2_server_serves_curl :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	curl := h2e_curl()
-	exit, version, ran := h2e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
 		return
 	}
 	work, made := os.make_directory_temp("", "async-h2-curl-*", context.temp_allocator)
@@ -1597,9 +1584,8 @@ h2_server_answers_after_deferred_work :: proc(t: ^testing.T) {
 @(test)
 h2_server_serves_over_tls :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	curl := h2e_curl()
-	exit, version, ran := h2e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
 		return
 	}
 	allocator := runtime.heap_allocator()
@@ -1958,9 +1944,8 @@ H2E_Curl_Job :: struct {
 @(test)
 h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	curl := h2e_curl()
-	exit, version, ran := h2e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
 		return
 	}
 	allocator := runtime.heap_allocator()

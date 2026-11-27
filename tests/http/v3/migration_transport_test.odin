@@ -183,6 +183,10 @@ migration_relay_step :: proc(r: ^Migration_Relay) {
 @(test)
 h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
 	store := retry_test_store(t)
 	defer credential_store.destroy(&store)
 	probe: Retry_Probe
@@ -254,7 +258,7 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 	process, pe := os.process_start(
 		{
 			command = []string {
-				"/opt/homebrew/opt/curl/bin/curl",
+				curl,
 				"--http3-only",
 				"--insecure",
 				"--noproxy",

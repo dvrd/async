@@ -328,6 +328,10 @@ mutual_auth_relay_run :: proc(r: ^Mutual_Auth_Relay) {
 @(test)
 h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 25 * time.Second)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
 	server := h3_mutual_store(#load("../../../tests/e2e/http/v3/testdata/mtls/server.pem"), #load("../../../tests/e2e/http/v3/testdata/mtls/server-key.pem"))
 	defer store.destroy(&server)
 	client := h3_mutual_store(#load("../../../tests/e2e/http/v3/testdata/mtls/client.pem"), #load("../../../tests/e2e/http/v3/testdata/mtls/client-key.pem"))
@@ -366,7 +370,7 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 		file, oe := os.open(path, {.Read, .Write, .Create, .Trunc})
 		assert(oe == nil)
 		command := []string {
-			"/opt/homebrew/opt/curl/bin/curl",
+			curl,
 			"--http3-only",
 			"--noproxy",
 			"*",
@@ -381,7 +385,7 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 		}
 
 		with_identity := []string {
-			"/opt/homebrew/opt/curl/bin/curl",
+			curl,
 			"--http3-only",
 			"--noproxy",
 			"*",

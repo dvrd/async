@@ -496,9 +496,8 @@ us_count :: proc(counts: ^[async.Protocol]int, p: async.Protocol) -> int {
 server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := h3e_curl()
-	exit, version, ran := h3e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP3"), "%s is a curl with HTTP/3 (set HTTP3_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
 		return
 	}
 	work, made := os.make_directory_temp("", "async-server-curl-*", context.temp_allocator)
@@ -577,7 +576,10 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := h3e_curl()
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
+		return
+	}
 
 	r: async.Runtime
 	us_runtime(&r)
@@ -1092,9 +1094,8 @@ ub_fill :: proc(n: int) -> []u8 {
 server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := h3e_curl()
-	exit, version, ran := h3e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP3"), "%s is a curl with HTTP/3 (set HTTP3_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
 		return
 	}
 	began := time.tick_now()

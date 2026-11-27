@@ -24,7 +24,6 @@ import owned "shared:async/owned"
 
 H3E_CERT :: #load("../http/v3/testdata/rsa2048-valid.pem")
 H3E_KEY :: #load("../http/v3/testdata/rsa2048.pem")
-H3E_DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
 H3E_BIG :: 200000
 H3E_UPLOAD :: 20000
 H3E_CHUNK :: 16384
@@ -596,14 +595,6 @@ h3e_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_Resul
 	return .Waiting
 }
 
-h3e_curl :: proc() -> string {
-	if value, found := os.lookup_env("HTTP3_TEST_CURL", context.temp_allocator); found && value != "" {
-		return value
-	}
-
-	return H3E_DEFAULT_CURL
-}
-
 h3e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 	state, stdout, stderr, err := os.process_exec({command = command}, context.temp_allocator)
 	if err != nil || !state.exited {
@@ -621,9 +612,8 @@ h3e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) 
 h3_listener_serves_curl :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := h3e_curl()
-	exit, version, ran := h3e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP3"), "%s is a curl with HTTP/3 (set HTTP3_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
 		return
 	}
 	work, made := os.make_directory_temp("", "async-h3-curl-*", context.temp_allocator)

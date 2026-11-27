@@ -730,21 +730,14 @@ wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 	return string(out), string(err), run_error == nil && run_state.exited && run_state.exit_code == 0
 }
 
-WSE_DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
-
 // curl's ws:// client (a second independent HTTP/1.1 client) reads the
 // greeting the facade server sends, and the server's Close ends it.
 @(test)
 ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := os.get_env("ASYNC_CURL", context.temp_allocator)
-	if curl == "" {
-		curl = WSE_DEFAULT_CURL
-	}
-	if !os.exists(curl) {
-		log_skip := fmt.tprintf("no curl at %s", curl)
-		testing.expectf(t, false, "%s (set ASYNC_CURL)", log_skip)
+	curl, has_curl := interop_curl(t, .Curl_WebSocket)
+	if !has_curl {
 		return
 	}
 	allocator := runtime.heap_allocator()

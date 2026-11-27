@@ -659,6 +659,10 @@ h3_qpack_independent_curl_zero_capacity_fallback :: proc(t: ^testing.T) {
 
 curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	testing.set_fail_timeout(t, 20 * time.Second)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
 	_ = os.make_directory(curl_log_dir())
 	server := new(Live)
 	defer free(server)
@@ -727,7 +731,7 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	}
 	url: [80]u8
 	target := fmt.bprintf(url[:], "https://127.0.0.1:%d/", port)
-	command := [?]string{"/opt/homebrew/opt/curl/bin/curl", "--http3-only", "-k", "--max-time", "5", "-sS", target}
+	command := [?]string{curl, "--http3-only", "-k", "--max-time", "5", "-sS", target}
 	// Both curl cases and sanitizer processes can run concurrently. The bound
 	// listener port distinguishes their live output files without shared truncation.
 	output_path_buffer, error_path_buffer: [256]u8
