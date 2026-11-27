@@ -187,6 +187,8 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	alias: http_api.URL = Http_URL(url)
 	_, _, _, _ = header, head, failure, alias
 	_ = http_api.url_parse == http_url_parse
+	_ = http_api.url_is_websocket == http_url_is_websocket
+	testing.expect(t, !http_url_is_websocket(url))
 
 	x: exchange_api.Exchange = Exchange_Body{}
 	state: exchange_api.State = Exchange_State.Uninitialized

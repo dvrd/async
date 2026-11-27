@@ -153,8 +153,9 @@ Conn :: struct {
 	retry_message_hash_size:      int,
 	retry_client_hello:           [MAX_RETRY_CLIENT_HELLO_SIZE]u8,
 	retry_client_hello_size:      int,
-	// Owned only when the caller supplied no roots. Explicit roots are the
-	// sole trust set for that connection.
+	// The shared system roots (system_roots_cache), borrowed only when the
+	// caller supplied no roots. Explicit roots are the sole trust set for
+	// that connection.
 	system_roots:                 ^Root_Pool,
 	// Everything the connection allocates comes from here: given to `client`.
 	allocator:                    mem.Allocator,
@@ -249,7 +250,6 @@ engine_client :: proc(
 	}
 	// h3 is not a TCP record offer. Reject before any handshake write.
 	if err := alpn_tcp_rejects_h3(settings.alpn_protocols); err != .None {
-		system_roots_release_pool(roots, allocator)
 		return err
 	}
 
@@ -269,8 +269,10 @@ config_roots_optional :: proc(config: Config) -> bool {
 	return config.unsafe_skip_verify || config.no_system_roots
 }
 
-// Loads Darwin/Unix system anchors for a non-nil empty root list.
-// A nil list is omitted trust. An explicit slice is not combined with the system store.
+// Uses the Darwin/Unix system anchors for a non-nil empty root list: the
+// process-wide pool (system_roots_cache), loaded by the first connection
+// that needs it and borrowed read-only by every one after. A nil list is
+// omitted trust. An explicit slice is not combined with the system store.
 @(private)
 client_trust :: proc(
 	config: Config,
@@ -285,41 +287,26 @@ client_trust :: proc(
 		if raw_data(settings.root_cas) == nil {
 			return {}, nil, .Missing_Trust_Roots
 		}
-		allocated, allocation_error := new(Root_Pool, allocator)
-		if allocation_error != nil || allocated == nil {
+		shared := system_roots_cache_get(&system_roots_cache)
+		if shared == nil {
 			return {}, nil, .Missing_Trust_Roots
 		}
-		loaded := engine_root_pool_load_system(allocated)
-		if loaded.kind != .None || allocated.count == 0 {
-			root_pool_destroy(allocated)
-			free(allocated, allocator)
-			return {}, nil, .Missing_Trust_Roots
-		}
-		settings.root_cas = allocated.roots[:allocated.count]
-		roots = allocated
+		settings.root_cas = shared.roots[:shared.count]
+		roots = shared
 	}
 	if validate_error := engine_config_validate(settings); validate_error != .None {
-		system_roots_release_pool(roots, allocator)
 		return {}, nil, validate_error
 	}
 	return settings, roots, .None
 }
 
-@(private)
-system_roots_release_pool :: proc(pool: ^Root_Pool, allocator: mem.Allocator) {
-	if pool == nil do return
-	root_pool_destroy(pool)
-	free(pool, allocator)
-}
-
+// Drops the connection's view of the shared system roots. The pool itself
+// belongs to system_roots_cache and is never freed here.
 @(private)
 system_roots_release :: proc(conn: ^Conn) {
 	if conn == nil || conn.system_roots == nil do return
-	// root_cas borrows the pool. Drop that view before the bytes are freed.
 	conn.config.root_cas = nil
-	pool := conn.system_roots
 	conn.system_roots = nil
-	system_roots_release_pool(pool, conn.allocator)
 }
 
 // Connection establishment and inspection
@@ -575,7 +562,6 @@ engine_async_client :: proc(
 	settings, roots, trust_error := client_trust(config, allocator)
 	if trust_error != .None do return trust_error
 	if err := alpn_tcp_rejects_h3(settings.alpn_protocols); err != .None {
-		system_roots_release_pool(roots, allocator)
 		return err
 	}
 	conn^ = {

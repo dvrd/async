@@ -2,9 +2,85 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (next major)
+## Unreleased (v0.5.0)
 
-The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 037.
+The last release is `v0.4.0`. The sections down to the `v0.4.0` heading landed after it, so a consumer moving its pin from `v0.4.0` to the next release needs those. Before v1.0.0 a breaking change bumps the minor version, so the next release is `v0.5.0`. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
+
+### Every `stream_close` lingers up to 1 s, TLS included (plans 066, 067, 068)
+
+A behaviour change, and one addition below the root (`connection.linger`): no root name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| `stream_close` closed a TCP Stream at once, input unread included, and a TLS Stream right after its close_notify. The kernel answered that input with a reset, which discarded what the peer had not read yet: a 413 sent while the client still uploaded could reach it cut short, or followed by `ECONNRESET`. Plans 066 and 067 had added a lingering close to the cleartext TCP connections of the unified server (HTTP/1.1, `server_begin`) and of the HTTP/2 server only | `stream_close` on every TCP or TLS Stream (after close_notify on TLS) shuts the write side, then reads and drops what the peer still sends until the peer's end, a failed read, 1 s or the close deadline (RFC 9112 section 9.6), and only then closes the socket. The peer reads the whole response and then the end. Callers that close a Stream themselves, such as a standalone `H1_Server_Connection` user, get it without a change. A peer that keeps the connection open without sending holds the close up to 1 s longer than before; keep driving and waiting while `stream_close` returns `.Pending` (`stream_wait` with read = write = false wakes the task for it). A TLS close whose deadline ends the linger is aborted there and returns `.Timeout`. `stream_abort` still closes at once. Below the root, a `connection.Transport` lingers only when `connection.linger` set a bound before its close |
+
+### HTTP/2 shuts down like Go; websockets over HTTP/2 and HTTP/3 close with 1001 at shutdown (plan 062)
+
+A behaviour change: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| On its own shutdown (`h2_server_shutdown`, `server_shutdown`) and on a client's GOAWAY, the HTTP/2 server sent GOAWAY with the largest stream ID, a PING, and the final GOAWAY only once the client answered the PING. A client that sent GOAWAY, stayed connected and ignored the PING held the connection for the close timeout (`response_timeout`, 5 s by default) | The server sends one GOAWAY (NO_ERROR, last stream ID = the highest client stream it processed) and no PING barrier, as Go's server does. The connection closes once the streams it kept have ended. A stream the client opens after that GOAWAY left is ignored: a request racing a shutdown may come back not processed (`H2_Failure.not_processed` on our client), which the client may retry on a new connection. `http2.connection_shutdown_begin` keeps its `barrier` parameter; the facades pass `barrier = false` |
+| `server_shutdown` closed only an HTTP/1.1 websocket session with 1001. Over HTTP/2 the session's stream was reset at the drain deadline (the client saw 1006, `.Peer_Reset`); over HTTP/3 a zero deadline never finished while a session was open | Sessions over HTTP/2 and HTTP/3 tunnels are closed with 1001 too, as soon as the server (`h2_server_shutdown`) or the listener (`h3_listener_shutdown`) begins draining. They end as a clean close, and the handler sees `request_closed` without a reset |
+
+### Consistency leftovers: HTTP/3 reset codes, websocket URLs, websockets at shutdown (plan 057)
+
+| Before | Now |
+| --- | --- |
+| An HTTP/3 server's reset of a response stream with any code but H3_REQUEST_REJECTED failed the capsule's exchange as `http3.Client_Error.Protocol` (the facade turned it into `.Peer_Reset`), and a client still sending its request reset it with H3_MESSAGE_ERROR | The capsule reports `Client_Error.Peer_Reset` (new value), `H3_Failure.client` is `.Peer_Reset` and `peer_code` the server's code (docs/errors.md row 11, unchanged for the facade); a request still being sent is reset with H3_REQUEST_CANCELLED and no STOP_SENDING follows (RFC 9114 section 4.1.1, RFC 9000 section 3.5). A capsule consumer that matched `.Protocol` for a reset matches `.Peer_Reset` |
+| The server side of an HTTP/3 tunnel (`http3.Connect_Stream`) left `reset_code` unset when the client reset it | `reset_code` holds the client's code in the resume that follows the reset, as on the client side |
+| `h1_exchange_begin`, `h2_exchange_begin` and `h3_exchange_begin` sent a request with a `ws://` or `wss://` URL (a `wss` URL went out as `https` on HTTP/2 and HTTP/3) | They refuse it, as the unified client does: `.Invalid_Config`, and the failure's `http.kind` is `.Invalid_URL`. `http_url_is_websocket(url)` (new; `http.url_is_websocket` below the root) is the test they share. `h2_exchange_failure` now returns that refusal for an exchange whose begin refused it |
+| `server_shutdown` never finished while an HTTP/1.1 websocket session was open (zero deadline), or cancelled the session at its deadline | The connection closes the session with 1001 (going away, RFC 6455 section 7.4.1); it ends as a clean close or at its `close_timeout`, and the handler sees `request_closed` as for any clean close |
+
+### HTTP/1.1 chunked uploads and request trailers (plan 060)
+
+An addition: a request that worked before is sent as before.
+
+| Before | Now |
+| --- | --- |
+| `h1_exchange_begin` with `content_length = -1` returned `.Unsupported`, and so did `client_exchange_begin` with `-1` for a method with a body when the request went over HTTP/1.1 | The body is sent chunked: the head carries `Transfer-Encoding: chunked` and no Content-Length, each `h1_exchange_write` (`client_exchange_write`) is one chunk, an empty write sends nothing, and `h1_exchange_finish` sends the last chunk. A chunked upload finished cleanly leaves the connection reusable; an early final response stops it with `.Peer_Closed`, as for a fixed length. GET and HEAD with `-1` are `.Invalid_Config` (`Invalid_Method`) on `h1_exchange_begin`; the unified client sends them with 0, as before. A server that does not take chunked (HTTP/1.0, or one that wants a length) answers as it likes, often 411 or 400, and the exchange reads that answer: a fresh connection cannot know the server's version |
+| `h1_exchange_finish(x, trailers)` (and `client_exchange_finish` over HTTP/1.1) returned `.Unsupported` for any trailers | After a chunked upload the trailers follow the last chunk (RFC 9112 section 7.1.2). A field that is not a valid header, one that frames, routes or authenticates the message (Content-Length, Transfer-Encoding, Host, Authorization, ...), more than 32 of them or a section over 8 KiB is `.Invalid_Config`, and the exchange is not failed. Trailers after a Content-Length body stay `.Unsupported`: begin with `-1` to send them |
+| `h1_exchange_check(request, -1)` checked the head with `Content-Length` of `request.body`'s length | With an empty `request.body` it checks the chunked head `h1_exchange_begin` sends |
+| | `shared:async/http/v1` adds `request_encode_chunked`, `chunk_size_encode`, `chunk_last_encode`, `chunk_last_size`, `request_trailers_validate` and `CHUNK_SIZE_LINE_MAX` |
+
+### System trust roots (plan 059)
+
+| Before | Now |
+| --- | --- |
+| Off Darwin, one certificate of the system bundle that could not be parsed failed the load, and every dial with nil `roots` failed | Such a certificate is left out and the others are trusted |
+| The bundle paths were fixed | Off Darwin, `SSL_CERT_FILE` replaces them and `SSL_CERT_DIR` (colon-separated) adds directories, as in Go. Darwin ignores both |
+| Each TLS client connection with nil `roots` loaded its own copy of the platform roots | The first such connection loads them into one process-wide pool that every later one borrows; it lives until the process exits, so a change to the store is seen after a restart. Nothing to change in a consumer |
+
+### An HTTP/1.1 coding the client did not ask for passes through (plan 053)
+
+| Before | Now |
+| --- | --- |
+| An HTTP/1.1 response with an unknown Content-Encoding, a known one outside `H1_Client_Config.decode`, or more than one Content-Encoding field failed at `h1_exchange_head` (and `client_exchange_head`) with `{.Network_Error, Protocol_Failed}` and `Unsupported_Content_Encoding` | The body passes through as sent and `H1_Response.coding` (`Client_Response.coding`) is `.Identity`, as on HTTP/2 and HTTP/3; the Content-Encoding fields stay in the headers. Only a single field naming a coding in `decode` is decoded. A consumer that relied on the failure checks `coding` and the Content-Encoding header instead |
+
+### Consumer gaps: nil roots, three websocket names, ws:// URLs (plan 052)
+
+| Before | Now |
+| --- | --- |
+| A `Dial_TLS` with `roots = nil` failed before any dial with `.Invalid_Config` (the TLS cause `.Invalid_Trust_Roots`), although the field documents the platform's roots | A nil `roots` loads the platform's roots, as documented. A handshake against a certificate they do not trust fails with `.Network_Error` and the TLS cause `.Unknown_Ca` |
+| `WS_MAX_TIMEOUT`, `ws_config_resolve` and `ws_end_error` were private | They are public: validate a `WS_Config` early, and turn an ended session into an `Error` (`.Closed` for a session that has not ended) |
+| `http_url_parse` answered `.Invalid_URL` for `ws://` and `wss://` | It accepts both, case-insensitively: `ws` is port 80, `wss` is secure and port 443, and `url.scheme` keeps the case as written. The unified client still refuses them: `client_exchange_begin` returns `.Invalid_Config` and `client_exchange_failure(x).http.kind` is `.Invalid_URL` |
+
+### A fixed answer in one call (plan 048)
+
+An addition: nothing changes for a handler that answers through `response_exchange_init` and `response_send`.
+
+| Before | Now |
+| --- | --- |
+| A fixed body took a state record in `request.user`, `response_exchange_init`, `exchange_respond`, `owned_copy_bounded`, `exchange_submit`, `exchange_finish`, `response_send`, then `request_closed`, `exchange_destroy` and a free | `response_bytes(w, status, body, headers = nil) -> Error`, or `response_text` with a string body: the body is copied from `request_allocator` (charged to the request's budget), the server owns the exchange and frees it when the request closes, and the handler returns `.Done` at once. A HEAD request gets the head with `content-length` of the body and no body. Errors: `.Wrong_Phase` when the request was already answered, `.Closed` or the reset's reason when it closed, `.Capacity` when the budget refuses the copy, `.Allocation_Failed` with its cause, `.Invalid_Config` for a head the exchange refuses |
+| After `server_websocket_accept` returned `.Refused`, a handler that returned `.Done` before `request_closed` abandoned the request (HTTP/2 and HTTP/3 reset the stream after the refusal) | The server owns the refusal as it owns `response_bytes`' answer: `.Done` ends the handler's part, the refusal is sent whole, and the handler is not called again. A handler that waits for `request_closed` works as before |
+
+### Every variant of an aliased union has a root name (plan 049)
+
+`TLS_Protocol_Error` (`tls.Protocol_Error`, the TLS alerts such as `.Bad_Certificate`, `.Unknown_Ca` and `.Certificate_Expired`) joins `TLS_Error` and `TLS_General_Error` at the root, so a type switch on a `TLS_Error` names every variant through `shared:async` alone. A consumer that imported `shared:async/tls` only for `Protocol_Error` drops that import. Nothing is renamed or removed; `task test` now fails when a union the root aliases has a variant without a root name.
+
+## v0.4.0
+
+`v0.4.0` carries every section below, down to the `v0.3.1` heading, so a consumer moving its pin from `v0.3.1` to `v0.4.0` needs all of them (nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 037.
 
 ### One set of config rules (plan 037)
 

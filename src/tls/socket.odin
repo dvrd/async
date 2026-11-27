@@ -597,6 +597,11 @@ socket_handshake_alert :: proc(failure: Handshake_Error) -> (alert: Alert_Descri
 		if failure.server_hello.kind == .Record_Read_Failed && failure.server_hello.record.transport != nil {
 			return
 		}
+		// A peer's alert ends the connection; none answers it, as after the
+		// ServerHello.
+		if failure.server_hello.kind == .Peer_Alert {
+			return
+		}
 	case .Server_Flight_Read_Failed:
 		#partial switch failure.record.kind {
 		case .None, .Header_Read_Failed, .Body_Read_Failed, .Peer_Alert:
@@ -692,9 +697,12 @@ socket_server_hello_error :: proc(failure: Server_Hello_Read_Error) -> Error {
 			return Protocol_Error.Decode_Error
 		}
 		return Protocol_Error.Unexpected_Message
-	case .Peer_Alert, .Invalid_Change_Cipher_Spec, .Too_Many_Change_Cipher_Specs, .Interleaved_Record:
-		// Before the ServerHello upstream expects a handshake record and
-		// nothing else: the peer's alert is an unexpected message too.
+	case .Peer_Alert:
+		// The peer's alert keeps its meaning before the ServerHello as after
+		// it: a server without a common protocol answers the ClientHello
+		// with no_application_protocol (RFC 7301 section 3.2).
+		return socket_peer_alert_error(failure.alert_level, failure.alert_description)
+	case .Invalid_Change_Cipher_Spec, .Too_Many_Change_Cipher_Specs, .Interleaved_Record:
 		return Protocol_Error.Unexpected_Message
 	case .Message_Oversized, .Record_Boundary_Violation:
 		return Protocol_Error.Decode_Error

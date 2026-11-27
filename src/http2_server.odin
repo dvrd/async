@@ -422,10 +422,15 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	s^ = {}
 }
 
-// Starts a graceful shutdown from any thread: the server sends GOAWAY, takes
-// no new request, lets open ones finish until deadline (zero: the response
-// timeout from when the task sees it), resets those still open then and
-// closes the connection. The first call's deadline stands.
+// Starts a graceful shutdown from any thread: the server sends one GOAWAY
+// (NO_ERROR, last stream ID = the highest request it processed) with no PING
+// barrier, as Go's server does, takes no new request, lets open ones finish
+// until deadline (zero: the response timeout from when the task sees it),
+// resets those still open then and closes the connection once none is left.
+// A stream the client opens after the GOAWAY is ignored, so a request racing
+// the shutdown comes back not processed and may be retried. A websocket
+// session over one of its tunnels is closed with 1001 at once. The first
+// call's deadline stands.
 h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 	if s == nil || s._self != s {
 		return
@@ -841,7 +846,9 @@ h2_tunnel_writable :: proc(t: ^H2_Tunnel) -> int {
 
 // Attaches step: the connection's resume loop calls it on the connection task
 // after dispatching events and before flushing, whenever the tunnel's
-// readiness changes, and once more when the tunnel closes. Nil detaches.
+// readiness changes, and once more when the tunnel closes, before the
+// handler sees request.closed (a reset or the connection ending included). Nil
+// detaches.
 h2_tunnel_attach :: proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr) {
 	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_attach") {
 		return
@@ -933,6 +940,7 @@ H2_Driver_Config :: struct {
 @(private)
 H2_Driver :: struct {
 	engine:                                     http2.Connection,
+	role:                                       http2.Role,
 	stream:                                     ^Stream,
 	runtime:                                    ^Runtime,
 	task:                                       ^Task,
@@ -980,6 +988,10 @@ H2_Driver :: struct {
 	// The last feed made progress: after the peer's end, input already read
 	// is still fed before the connection counts as finished.
 	fed:                                        bool,
+	// A write failed (the peer reset or closed the connection): nothing more
+	// is written, but what the peer sent before it went is still read, up to
+	// its end or a failed read, bounded by close_timeout.
+	write_failed:                               bool,
 }
 
 @(private)
@@ -1037,6 +1049,7 @@ H2_Tunnel_State :: struct {
 h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error {
 	allocator := config.allocator
 	d^ = {
+		role             = config.role,
 		stream           = stream,
 		runtime          = task.runtime,
 		task             = task,
@@ -1284,13 +1297,19 @@ h2_driver_output_pending :: proc(d: ^H2_Driver) -> bool {
 }
 
 // Begins the GOAWAY sequence; retried while SETTINGS are in flight (Saba
-// h2_shutdown 226-235).
+// h2_shutdown 226-235). Both roles send one GOAWAY (NO_ERROR) with the last
+// stream they processed and no PING barrier, as Go's server does on its own
+// shutdown and on a peer's GOAWAY: a peer that ignores PINGs does not hold the
+// close, and frames on streams above that ID are ignored (the peer sees them
+// as not processed and may retry them). A client has nothing to wait for
+// anyway: the server opens no streams (push is disabled). The connection
+// closes once the streams it kept have ended (h2_driver_finished).
 @(private)
 h2_driver_shutdown :: proc(d: ^H2_Driver) {
 	if !d.engine_ready || d.shutdown || d.failed {
 		return
 	}
-	error := http2.connection_shutdown_begin(&d.engine)
+	error := http2.connection_shutdown_begin(&d.engine, barrier = false)
 	if error.kind == .None || error.kind == .Closed {
 		d.shutdown = true
 	}
@@ -1481,7 +1500,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	}
 	progress := false
 
-	for !d.peer_gone {
+	for !d.peer_gone && !d.write_failed {
 		view, borrowed := http2.connection_output_front(&d.engine)
 		if !borrowed {
 			break
@@ -1496,7 +1515,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		}
 		if error.kind != .None {
 			_ = http2.connection_output_advance(&d.engine, view.token, 0)
-			h2_driver_lost(d, error)
+			h2_driver_write_lost(d, error)
 			break
 		}
 		if advanced := http2.connection_output_advance(&d.engine, view.token, n); advanced.kind != .None {
@@ -1512,6 +1531,24 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	return progress
+}
+
+// A write failed: the transport failed, but the input still arriving or
+// already buffered is read and fed until the peer's end. A peer that ends a
+// stream and closes at once can make a write fail before that input was read
+// (its socket answers late frames with a reset); dropping the input then would
+// turn the stream it ended cleanly, such as a websocket tunnel whose END_STREAM
+// is in it, into a reset. close_timeout bounds the wait for the end.
+@(private)
+h2_driver_write_lost :: proc(d: ^H2_Driver, error: Error) {
+	if d.write_failed {
+		return
+	}
+	d.write_failed, d.transport_failed = true, true
+	h2_driver_record(d, error)
+	if d.close_deadline == {} {
+		d.close_deadline = deadline_after(d.runtime, d.close_timeout)
+	}
 }
 
 // Starts closing an idle, failed or finished connection and retires expired
@@ -1575,6 +1612,10 @@ h2_driver_finished :: proc(d: ^H2_Driver) -> bool {
 	if d.peer_gone {
 		// What the peer sent before it went is fed first, while that moves.
 		return d.failed || d.ingress_len == 0 || !d.fed
+	}
+	if d.write_failed {
+		// Until the peer's end has been read (h2_driver_write_lost).
+		return false
 	}
 	if h2_driver_output_pending(d) {
 		return false
@@ -1669,7 +1710,7 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 @(private)
 h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	read := d.ingress_len < len(d.ingress) && !d.peer_gone && !d.failed
-	write := !d.peer_gone && h2_driver_output_pending(d)
+	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
 	if read || write || d.stream._bridge != nil {
 		error := stream_wait(d.stream, read, write, {})
 		#partial switch error.kind {
@@ -1691,10 +1732,12 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	return .Waiting
 }
 
-// Arms the waits of a closing connection: the Stream's own teardown, and the
-// handlers' deadlines. A close wait that fails records the transport failure
-// (the Stream is aborted on the next pass); a closed Stream settles through
-// stream_teardown, which ends at once when it can no longer be waited on.
+// Arms the waits of a closing connection: the Stream's own close (whose linger
+// reads out what the peer still sends: a WINDOW_UPDATE for the last DATA, a
+// PING, a SETTINGS ACK) and teardown, and the handlers' deadlines. A close
+// wait that fails records the transport failure (the Stream is aborted on the
+// next pass); a closed Stream settles through stream_teardown, which ends at
+// once when it can no longer be waited on.
 @(private)
 h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	if d.stream_closed && !d.stream_settled && !stream_quiescent(d.stream) {
@@ -1706,9 +1749,7 @@ h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Resu
 			return .Yield
 		}
 	} else if !d.stream_closed {
-		if d.stream._bridge == nil {
-			return .Yield
-		}
+		// stream_close is pending: its wait covers the linger's read and bound.
 		error := stream_wait(d.stream, false, false, {})
 		#partial switch error.kind {
 		case .Pending:
@@ -1940,6 +1981,20 @@ h2_tunnel_get :: proc(t: ^H2_Tunnel) -> (^H2_Tunnel_State, Error) {
 	}
 	// Released: the stream was freed or its exchange destroyed.
 	return nil, {kind = .Not_Initialized}
+}
+
+// True once the server that owns the tunnel is shutting down
+// (h2_server_shutdown): a websocket session over it closes with 1001 before
+// the drain deadline would reset its stream. False for a client's tunnel.
+@(private)
+h2_tunnel_server_draining :: proc(t: ^H2_Tunnel) -> bool {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None || state.driver.role != .Server {
+		return false
+	}
+	server := cast(^H2_Server)state.driver.hooks.owner
+
+	return server != nil && server._draining
 }
 
 // A tunnel's events (Saba 325-333, 361-392).
@@ -2607,6 +2662,9 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 		}
 		st.dirty = false
 		progress = true
+		if st.request.closed {
+			h2_server_tunnel_closed_step(s, st)
+		}
 
 		for call in 0 ..< H2_HANDLER_YIELDS {
 			result := s._handler(s, &st.request, s._user)
@@ -2632,6 +2690,26 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	}
 
 	return progress
+}
+
+// A request closed under a tunnel whose step had not seen the close (a reset,
+// the connection ending): the step runs once more before the handler sees
+// request.closed, as h2_tunnel_attach says, and is detached. A websocket
+// session reads the end there and reports its close (a clean one when both
+// Close frames were exchanged) before its handler destroys it.
+@(private)
+h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	state := st.tunnel
+	if state == nil || state.step == nil {
+		return
+	}
+	for _ in 0 ..< H2_HANDLER_YIELDS {
+		if state.step(&state.view, state.step_user) != .Yield {
+			break
+		}
+	}
+	state.step, state.step_user = nil, nil
+	state.wake_at = {}
 }
 
 // Moves each answered request's response into the engine, one frame per
@@ -2978,6 +3056,13 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 			s._drain = deadline_after(d.runtime, s._config.response_timeout)
 		}
 		h2_driver_shutdown(d)
+		// Every tunnel steps in this pass: a websocket session sees the
+		// shutdown there and closes with 1001 (h2_tunnel_server_draining).
+		for state in d.tunnels {
+			if state != nil {
+				state.dirty = true
+			}
+		}
 		return true
 	}
 	h2_driver_shutdown(d)

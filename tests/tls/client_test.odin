@@ -1054,3 +1054,111 @@ async_fatal_error_delivers_buffered_plaintext_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, again.calls, 0)
 	write_split_close(t, c, stream)
 }
+
+// A server that refuses the ClientHello with a plaintext alert, before any
+// ServerHello: no_application_protocol (RFC 7301 section 3.2) and
+// handshake_failure.
+Early_Alert_Case :: struct {
+	description: u8,
+	expected:    Error,
+}
+
+EARLY_ALERT_CASES := [?]Early_Alert_Case {
+	{120, Protocol_Error.No_Application_Protocol},
+	{40, Protocol_Error.Handshake_Failure},
+}
+
+Early_Alert_Transport :: struct {
+	input:  [7]u8,
+	at:     int,
+	writes: int,
+}
+
+early_alert_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	s := cast(^Early_Alert_Transport)data
+	if s.at == len(s.input) {
+		return 0, net.Connection_Error.Peer_Closed
+	}
+	n := copy(dst, s.input[s.at:])
+	s.at += n
+	return n, nil
+}
+
+early_alert_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	s := cast(^Early_Alert_Transport)data
+	s.writes += 1
+	return len(src), nil
+}
+
+early_alert_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {return {}}
+early_alert_close :: proc(data: rawptr) -> net.Network_Error {return {}}
+
+// The peer's alert is the error, through the same mapping as an alert after
+// the ServerHello, and the client sends no alert of its own in reply.
+@(test)
+handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
+	for entry in EARLY_ALERT_CASES {
+		state := Early_Alert_Transport {
+			input = {21, 3, 3, 0, 2, 2, entry.description},
+		}
+		conn := Conn {
+			phase = .Handshake_Pending,
+			config = {server_name = "fixture.invalid", offer = .Upstream},
+			transport = {
+				data = &state,
+				read = early_alert_read,
+				write = early_alert_write,
+				close = early_alert_close,
+				set_read_deadline = early_alert_deadline,
+				set_write_deadline = early_alert_deadline,
+			},
+		}
+		failure := engine_handshake_until(&conn, time.Time{})
+		testing.expect_value(t, failure.kind, Handshake_Error_Kind.Server_Hello_Failed)
+		testing.expect_value(t, failure.server_hello.kind, Server_Hello_Read_Error_Kind.Peer_Alert)
+		testing.expect_value(t, socket_handshake_error(failure), entry.expected)
+		// The ClientHello only.
+		testing.expect_value(t, state.writes, 1)
+	}
+}
+
+@(test)
+async_handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
+	roots: Root_Pool
+	matrix_roots(&roots, false)
+	defer root_pool_destroy(&roots)
+	for entry in EARLY_ALERT_CASES {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		conn := new(Async_Conn)
+		defer free(conn)
+		transport := net.Async_Connection{data = &stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
+		executor := net.Async_Executor{data = &stream, schedule = tcp_test_schedule}
+		config := Config {
+			server_name = "fixture.invalid",
+			root_cas    = roots.roots[:roots.count],
+			offer       = .Upstream,
+		}
+		testing.expect_value(t, engine_async_client(conn, transport, executor, config), Client_Error.None)
+		append(&stream.input, 21, 3, 3, 0, 2, 2, entry.description)
+		result: Matrix_Async_Result
+		op := Async_Handshake_Operation {
+			callback  = matrix_async_handshake_done,
+			user_data = &result,
+		}
+		testing.expect_value(t, engine_async_handshake(conn, &op), nil)
+		tcp_test_run(&stream)
+		testing.expect_value(t, result.calls, 1)
+		testing.expect_value(t, result.cause.kind, Handshake_Error_Kind.Server_Hello_Failed)
+		testing.expect_value(t, result.cause.server_hello.kind, Server_Hello_Read_Error_Kind.Peer_Alert)
+		testing.expect_value(t, socket_handshake_error(result.cause), entry.expected)
+		testing.expect_value(t, async_failure(conn), entry.expected)
+		// The ClientHello is the only record the client wrote.
+		testing.expect(t, len(stream.output) > 5)
+		if len(stream.output) > 5 {
+			testing.expect_value(t, len(stream.output), 5 + int(hello_u16(stream.output[:], 3)))
+		}
+		engine_async_abandon(conn)
+		tcp_test_run(&stream)
+	}
+}

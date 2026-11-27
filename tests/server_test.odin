@@ -237,6 +237,116 @@ server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.calls, 2)
 }
 
+// response_bytes refuses, before it allocates, a request it cannot answer:
+// no record, one already answered (response_send, an answer the server
+// owns), one that closed.
+@(test)
+response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
+	testing.expect_value(t, response_bytes(nil, 200, nil).kind, Error_Kind.Invalid_Config)
+	record: Server_Request
+	w := cast(^Server_Response)&record
+	testing.expect_value(t, response_bytes(w, 200, nil).kind, Error_Kind.Not_Initialized)
+
+	h2 := H2_Request{}
+	record = {
+		_via      = Server_H2{nil, &h2},
+		_answered = true,
+	}
+	testing.expect_value(t, response_bytes(w, 200, nil).kind, Error_Kind.Wrong_Phase)
+	record = {
+		_via   = Server_H2{nil, &h2},
+		_owned = true,
+	}
+	testing.expect_value(t, response_text(w, 200, "again").kind, Error_Kind.Wrong_Phase)
+	h1 := H1_Request{}
+	x: exchange.Exchange
+	record = {
+		_via      = Server_H1{nil, &h1},
+		_exchange = &x,
+	}
+	testing.expect_value(t, response_bytes(w, 200, nil).kind, Error_Kind.Wrong_Phase)
+
+	h2.closed = true
+	record = {
+		_via = Server_H2{nil, &h2},
+	}
+	testing.expect_value(t, response_text(w, 200, "late").kind, Error_Kind.Closed)
+	testing.expect(t, !record._owned && record._answer.state == .Uninitialized, "nothing was kept")
+}
+
+Server_Owned_Calls :: struct {
+	calls: int,
+	// The answer the handler marks owned by the server, as response_bytes does.
+	owned: bool,
+}
+
+server_owned_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
+	seen := cast(^Server_Owned_Calls)user
+	seen.calls += 1
+	r._owned = seen.owned
+
+	return .Done
+}
+
+// After an answer the server owns, the handler's .Done does not abandon the
+// request: the server holds it without calling the handler again and releases
+// it once it closed. Without one, .Done stays an abandon.
+@(test)
+server_holds_a_request_it_answered :: proc(t: ^testing.T) {
+	seen := Server_Owned_Calls {
+		owned = true,
+	}
+	s := Server {
+		_handler = server_owned_handler,
+		_user    = &seen,
+	}
+	h2 := H2_Request{}
+	record := Server_Request {
+		_via = Server_H2{nil, &h2},
+	}
+	testing.expect_value(t, server_call(&s, &record), Resume_Result.Waiting)
+	testing.expect(t, record._finished, "the handler finished")
+	testing.expect_value(t, server_call(&s, &record), Resume_Result.Waiting)
+	h2.closed = true
+	testing.expect_value(t, server_call(&s, &record), Resume_Result.Done)
+	testing.expect_value(t, seen.calls, 1)
+	server_answer_release(&record)
+	testing.expect(t, !record._owned, "released")
+
+	seen = {}
+	h2 = {}
+	record = {
+		_via = Server_H2{nil, &h2},
+	}
+	testing.expect_value(t, server_call(&s, &record), Resume_Result.Done)
+	testing.expect(t, !record._finished, "an abandon")
+
+	// HTTP/1.1: held until the response exchange completed, or until the
+	// connection ended under it.
+	seen = {owned = true}
+	x: exchange.Exchange
+	conn := Server_Connection {
+		server = &s,
+	}
+	request := H1_Request {
+		method = "GET",
+	}
+	x.state = .Producing
+	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Waiting)
+	// What response_send records for HTTP/1.1.
+	conn.request._exchange = &x
+	testing.expect(t, conn.active && conn.request._finished, "held")
+	x.state = .Complete
+	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Done)
+	testing.expect(t, !conn.active && seen.calls == 1, "released without another call")
+
+	seen.calls = 0
+	x.state = .Producing
+	testing.expect_value(t, server_h1_handler(nil, &request, &conn), Resume_Result.Waiting)
+	server_h1_abandon(&conn)
+	testing.expect(t, !conn.active && seen.calls == 1, "released when the connection ended")
+}
+
 // Server_Config.websocket advertises extended CONNECT on HTTP/2 and HTTP/3,
 // and server_websocket_accept refuses what is not a request record.
 @(test)

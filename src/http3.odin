@@ -328,6 +328,14 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 		if !l._draining {
 			l._draining = true
 			http3.listener_drain(&l._live)
+			// Every attached step runs again: a websocket session sees the
+			// shutdown there and closes with 1001 (h3_tunnel_listener_draining).
+			for rec in l._records {
+				if rec.tunnel && rec.step != nil && !rec.step_done {
+					rec.step_again = true
+					l._again = true
+				}
+			}
 		}
 	}
 
@@ -445,7 +453,8 @@ h3_listener_wake :: proc(l: ^H3_Listener) {
 // CONNECTION_REFUSED), lets the open requests and tunnels finish until
 // deadline, then closes as h3_listener_cancel does; h3_listener_resume returns
 // .Done once it closed. A zero deadline waits for the open requests however
-// long they take.
+// long they take. A websocket session over one of its tunnels is closed with
+// 1001 (going away) at once.
 h3_listener_shutdown :: proc(l: ^H3_Listener, deadline: Deadline) {
 	if l == nil || l._self != l {
 		return
@@ -923,6 +932,15 @@ H3_Record :: struct {
 H3_Readiness :: struct {
 	readable, writable:            int,
 	remote_fin, cancelled, closed: bool,
+}
+
+// True once the listener that owns the tunnel is shutting down
+// (h3_listener_shutdown): a websocket session over it closes with 1001.
+@(private)
+h3_tunnel_listener_draining :: proc(t: ^H3_Server_Tunnel) -> bool {
+	rec, error := h3_tunnel_record(t)
+
+	return error.kind == .None && rec.listener._draining
 }
 
 // Tunnels whose h3_tunnel_wake_at deadline passed: the step runs at the

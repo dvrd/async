@@ -8,6 +8,18 @@ import credential_store "credentials/store"
 
 SERVER_ASYNC_MAX_OWNED_BYTES :: 256 * 1024
 
+// The TCP server never accepts 0-RTT. A ClientHello that offers early_data
+// gets a full 1-RTT answer without early_data, and the client's 0-RTT records
+// are skipped unread (RFC 8446 section 4.2.10): the records that fail to
+// decrypt under the handshake key, or after a HelloRetryRequest the
+// application_data records that precede the second ClientHello. This bounds
+// what is skipped, counted as each record's length less the 16-byte tag and
+// the content type byte; one byte more fails the handshake with
+// bad_record_mac. The server issues no ticket that allows early data over TCP,
+// so no ticket supplies a max_early_data_size; the bound is one record of
+// plaintext, the receive limit OpenSSL's server applies by default.
+SERVER_SKIPPED_EARLY_DATA_MAX :: 16384
+
 @(private)
 Server_Async_Init_Error :: enum {
 	None,
@@ -136,6 +148,11 @@ Server_Async_Conn :: struct {
 	_plain_at, _plain_size:                                             int,
 	_handshake_records, _non_application_records:                       int,
 	_ccs_allowed:                                                       bool,
+	// The ClientHello offered early_data, which is never accepted here: 0-RTT
+	// records are skipped until the first record that decrypts (see
+	// SERVER_SKIPPED_EARLY_DATA_MAX). _early_skipped counts their bytes.
+	_early_skip:                                                        bool,
+	_early_skipped:                                                     int,
 	_post:                                                              [5]u8,
 	_post_used:                                                         int,
 	_key_update_pending, _key_update_request:                           bool,
@@ -776,7 +793,7 @@ server_async_alert :: proc(detail: Server_Async_Failure) -> u8 {
 			return 80
 		}
 	}
-	if detail.protection == .Authentication_Failed {
+	if detail.protection == .Authentication_Failed || detail.protection == .Ciphertext_Too_Short {
 		return 20
 	}
 	if detail.protection == .Invalid_Legacy_Version {
@@ -809,10 +826,10 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			return
 		case .Peer_Parameters:
 			s._ccs_allowed = true
-			if s._engine._hello.early_data {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Unsupported})
-				return
-			}
+			// The ClientHello being answered. After a HelloRetryRequest it is
+			// the second one, which cannot offer early_data: nothing is
+			// skipped after it.
+			s._early_skip = s._engine._hello.early_data
 			s._name_size = copy(s._name[:], event.peer.server_name)
 			e := engine_server_handshake_select_parameters(&s._engine, event.id, s._config.parameters)
 			if e != .None {
@@ -828,12 +845,18 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = e})
 				return
 			}
-		case .Handshake_Bytes:
-			// A stateful HRR can precede Peer_Parameters. Reject early-data
-			// profiles explicitly; this TCP binding never skips/replays 0RTT.
-			if s._engine._hello.early_data {
+			// The engine accepts early data only in QUIC mode; this binding
+			// has no early traffic key and never delivers 0-RTT data.
+			if server_handshake_early_accepted(&s._engine) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Unsupported})
 				return
+			}
+		case .Handshake_Bytes:
+			// A stateful HRR can precede Peer_Parameters. When the first
+			// ClientHello offered early_data, the application_data records
+			// before the second one are 0-RTT data to skip.
+			if s._engine._hello.early_data {
+				s._early_skip = true
 			}
 			s._ccs_allowed = true
 			if event.level != .Application && (event.level == .Handshake) != s._write_keys {
@@ -894,6 +917,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			_ = engine_server_handshake_destroy(&s._engine)
 			s._phase = .Established
 			s._ccs_allowed = false
+			s._early_skip = false
 			s._non_application_records = 0
 			server_async_handshake_emit(s, {})
 			return
@@ -921,7 +945,34 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				continue
 			}
 			level := Server_Handshake_Level.Initial
-			if kind == .Application_Data {
+			if kind == .Application_Data && s._early_skip && server_retry_active(&s._engine) {
+				// After a HelloRetryRequest there is no key to try: every
+				// application_data record before the second ClientHello is
+				// 0-RTT data (RFC 8446 section 4.2.10).
+				if !server_async_skip_early(s, header) {
+					return
+				}
+				continue
+			} else if kind == .Application_Data && s._early_skip {
+				// Records that fail under the handshake key are 0-RTT data;
+				// the first one that decrypts starts the client's flight.
+				if !server_async_grant(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
+					return
+				}
+				k, b, e := record_trial_open(&server_async_keys(s).read, s._rx_plain, s._rx_wire[:s._rx_expected])
+				if e == .Authentication_Failed {
+					if !server_async_skip_early(s, header) {
+						return
+					}
+					continue
+				}
+				s._early_skip = false
+				if e != .None {
+					server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = e})
+					return
+				}
+				kind, body, level = k, b, .Handshake
+			} else if kind == .Application_Data {
 				k, b, ok := server_async_open(s)
 				if !ok {
 					return
@@ -957,6 +1008,20 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 		}
 	}
 	server_async_queue(s) // Bound one pump's in-memory work without losing progress.
+}
+
+// Drops the received record as skipped 0-RTT data. Past
+// SERVER_SKIPPED_EARLY_DATA_MAX the handshake fails with bad_record_mac.
+@(private)
+server_async_skip_early :: proc(s: ^Server_Async_Conn, header: Record_Header) -> bool {
+	// The header check refuses shorter records; no record lowers the count.
+	s._early_skipped += max(0, int(header.length) - GCM_TAG_SIZE - 1)
+	if s._early_skipped > SERVER_SKIPPED_EARLY_DATA_MAX {
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Authentication_Failed})
+		return false
+	}
+	server_async_record_consumed(s)
+	return true
 }
 
 @(private)
@@ -1023,12 +1088,20 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 			return {}, false
 		}
 		if h.content_type == .Application_Data {
-			if !s._read_keys {
+			// 0-RTT records that follow a HelloRetryRequest are skipped unread.
+			if !s._read_keys && !(s._phase == .Handshaking && s._early_skip && server_retry_active(&s._engine)) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Invalid_State})
 				return {}, false
 			}
-			if int(h.length) > MAX_CIPHERTEXT_SIZE || int(h.length) < GCM_TAG_SIZE + 1 {
+			if int(h.length) > MAX_CIPHERTEXT_SIZE {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Record_Oversized})
+				return {}, false
+			}
+			// Too short for the tag and the content type: it cannot decrypt,
+			// which is bad_record_mac (RFC 8446 section 5.2). It is never
+			// skipped as early data either.
+			if int(h.length) < GCM_TAG_SIZE + 1 {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Ciphertext_Too_Short})
 				return {}, false
 			}
 		} else {

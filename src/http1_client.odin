@@ -45,8 +45,9 @@ H1_Client_Config :: struct {
 	// H1_DEFAULT_INFORMATIONAL.
 	max_informational: int,
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
-	// from the response through a Body_Decoder. A response in any other coding
-	// fails at its head. Zero decodes none.
+	// from the response through a Body_Decoder. A body in any other coding,
+	// or with more than one Content-Encoding field, passes through as sent
+	// (H1_Response.coding .Identity). Zero decodes none.
 	decode:            bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
 	close:             bool,
@@ -65,7 +66,8 @@ H1_Response :: struct {
 	// The body's length on the wire: -1 unknown (chunked, or until the close),
 	// 0 for a response that carries none (HEAD, 204, 304, 101).
 	content_length: i64,
-	// The Content-Encoding h1_exchange_read decodes.
+	// The Content-Encoding h1_exchange_read decodes; .Identity when the body
+	// arrives as sent.
 	coding:         Coding,
 }
 
@@ -100,6 +102,11 @@ H1_Exchange :: struct {
 	_out_used:          int,
 	_content_length:    i64,
 	_body_sent:         i64,
+	// A chunked upload (content_length -1): _chunk_left data bytes of the
+	// chunk on the wire are still to write; _ending: the last chunk is in _out.
+	_chunked:           bool,
+	_chunk_left:        u64,
+	_ending:            bool,
 	_request_finished:  bool,
 	_request_bytes:     u64,
 	// Response bytes read: [_in_at, _in_used) is unread.
@@ -144,13 +151,15 @@ H1_ENCODED_BYTES :: 16 * mem.Kilobyte
 
 // Checks request as h1_exchange_begin would encode it, without a buffer: the
 // method, the URL, every field and the size of the whole head. content_length
-// is the body's (-1: request.body's own length). Zero when it would encode;
-// otherwise error is .Invalid_Config and http says which rule it broke.
+// is the body's: -1 with an empty request.body is a chunked upload, as
+// h1_exchange_begin sends it; -1 with a request.body is that body's own
+// length. Zero when it would encode; otherwise error is .Invalid_Config and
+// http says which rule it broke.
 h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> H1_Failure {
 	if request == nil {
 		return {error = {kind = .Invalid_Config}, http = {kind = .Invalid_Config}}
 	}
-	_, error := v1.request_encode_profile(nil, request^, h1_request_profile(request, false), {}, content_length)
+	_, error := h1_request_encode(nil, request, h1_request_profile(request, false), {}, content_length, content_length == -1 && len(request.body) == 0)
 	if error.kind == .None || error.kind == .Destination_Undersized {
 		return {}
 	}
@@ -162,10 +171,17 @@ h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> H1_Fai
 // (the running task). The request head is encoded into the exchange's write
 // buffer and written by the calls that follow. request.body and
 // request.trailers must be empty: the body, of exactly content_length bytes,
-// is pushed with h1_exchange_write. content_length -1 (a chunked upload) is
-// .Unsupported. A request with an Upgrade field asks to upgrade (Connection:
+// is pushed with h1_exchange_write. content_length -1 is a body of unknown
+// length, sent chunked (Transfer-Encoding: chunked, no Content-Length): each
+// write is one chunk and h1_exchange_finish sends the last one. A method
+// without a body (GET, HEAD) takes 0, not -1. A server known to speak
+// HTTP/1.0 must not be sent chunked (RFC 9112 section 7.1), but a fresh
+// connection cannot know the server's version: one that refuses chunked
+// answers as it likes (often 411 Length Required, or 400) and the exchange
+// reads that answer. A request with an Upgrade field asks to upgrade (Connection:
 // Upgrade); a 101 then ends the exchange and h1_exchange_detach hands the
-// Stream on. A request the encoder refuses is .Invalid_Config, and
+// Stream on. A request the encoder refuses, or a ws or wss URL
+// (http.url_is_websocket: .Invalid_URL), is .Invalid_Config, and
 // h1_exchange_failure says why; a failed begin keeps its failure until
 // h1_exchange_destroy or the next begin.
 h1_exchange_begin :: proc(
@@ -188,12 +204,13 @@ h1_exchange_begin :: proc(
 	if stream._phase != .Open {
 		return stream_phase_error(stream)
 	}
-	if content_length == -1 {
-		// TODO: chunked uploads and request trailers are not supported.
-		return {kind = .Unsupported}
-	}
 	if content_length < -1 || len(request.body) > 0 || len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
+	}
+	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+		// A WebSocket URL parses, but it is not an HTTP request.
+		x^ = {_error = {kind = .Invalid_Config}, _failure = {kind = .Invalid_URL}}
+		return x._error
 	}
 	resolved, valid := h1_client_config(task.runtime, config)
 	if !valid {
@@ -207,6 +224,7 @@ h1_exchange_begin :: proc(
 		_allocator      = resolved.allocator,
 		_method         = request.method,
 		_content_length = content_length,
+		_chunked        = content_length == -1,
 	}
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
@@ -231,7 +249,7 @@ h1_exchange_begin :: proc(
 	}
 	candidate._upgrade_requested = h1_request_profile(request, false) == .Upgrade
 	profile := h1_request_profile(request, resolved.close)
-	n, encoded := v1.request_encode_profile(candidate._out, request^, profile, resolved.decode, content_length)
+	n, encoded := h1_request_encode(candidate._out, request, profile, resolved.decode, content_length, candidate._chunked)
 	if encoded.kind != .None {
 		h1_exchange_free(&candidate)
 		x^ = {_error = {kind = .Invalid_Config}, _failure = encoded}
@@ -246,9 +264,14 @@ h1_exchange_begin :: proc(
 
 // Writes a prefix of data as request body and returns its length, the head
 // first. .Pending: call h1_exchange_wait. More bytes than content_length left
-// is .Invalid_Config; a write after h1_exchange_finish .Wrong_Phase. A final
+// is .Invalid_Config; a write after h1_exchange_finish .Wrong_Phase. On a
+// chunked upload each write opens a chunk of len(data) bytes (an empty write
+// sends nothing); when the Stream takes only a prefix, the writes that follow
+// complete that chunk first, from the start of their data, before the next
+// one opens. A final
 // response that arrives while the body is still being sent stops the upload:
-// .Peer_Closed, and the exchange is not reusable; read the response with
+// each write first checks, without blocking, whether one arrived, and then
+// returns .Peer_Closed; the exchange is not reusable; read the response with
 // h1_exchange_head.
 h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) {
@@ -257,7 +280,7 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if error := task_check(x._task); error.kind != .None {
 		return 0, error
 	}
-	if x._request_finished {
+	if x._request_finished || x._ending {
 		return 0, {kind = .Wrong_Phase}
 	}
 	// Its own Stream errors surface through the reads and writes below.
@@ -265,10 +288,13 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if x._error.kind != .None {
 		return 0, x._error
 	}
-	if x._early {
+	if x._early || h1_exchange_probe(x) {
 		return 0, {kind = .Peer_Closed}
 	}
-	if i64(len(data)) > x._content_length - x._body_sent {
+	if x._error.kind != .None {
+		return 0, x._error
+	}
+	if !x._chunked && i64(len(data)) > x._content_length - x._body_sent {
 		return 0, {kind = .Invalid_Config}
 	}
 	if error := h1_exchange_flush(x); error.kind != .None {
@@ -277,10 +303,35 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if len(data) == 0 {
 		return 0, {}
 	}
+	data := data
+	if x._chunked {
+		if x._chunk_left == 0 {
+			// The flush left _out empty: room for the size line.
+			size, encoded := v1.chunk_size_encode(h1_exchange_out_room(x), u64(len(data)))
+			if encoded.kind != .None {
+				return 0, h1_exchange_fail(x, internal_fault(), encoded)
+			}
+			x._out_used += size
+			x._chunk_left = u64(len(data))
+			if error := h1_exchange_flush(x); error.kind != .None {
+				return 0, error
+			}
+		}
+		if u64(len(data)) > x._chunk_left {
+			data = data[:x._chunk_left]
+		}
+	}
 	n, error := stream_write(x._stream, data, x._config.deadline)
 	if n > 0 {
 		x._body_sent += i64(n)
 		x._request_bytes += u64(n)
+		if x._chunked {
+			x._chunk_left -= u64(n)
+			if x._chunk_left == 0 {
+				// The CRLF that closes the chunk goes out with what follows.
+				x._out_used += copy(h1_exchange_out_room(x), "\r\n")
+			}
+		}
 	}
 
 	#partial switch error.kind {
@@ -302,9 +353,18 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 }
 
 // Ends the request once all of content_length was written, and flushes the
-// head of a request without a body. .Pending: call h1_exchange_wait. Fewer
-// bytes than content_length is .Wrong_Phase; trailers are .Unsupported
-// (chunked uploads are not offered yet). After an early final response,
+// head of a request without a body. A chunked upload ends with its last chunk
+// and trailers after it (RFC 9112 section 7.1.2); nil for none. .Pending: call
+// h1_exchange_wait, then call again (the trailers of the first call are the
+// ones sent). Fewer bytes than content_length, or a chunk not yet written
+// whole, is .Wrong_Phase. A trailer field that is not a valid header, one
+// that frames, routes or authenticates the message (Content-Length,
+// Transfer-Encoding, Host, Authorization, ...), or trailers past the chunk
+// decoder's bounds are .Invalid_Config (v1.request_trailers_validate says
+// which), and the exchange is not failed. Trailers on a Content-Length
+// upload are .Unsupported: HTTP/2 and HTTP/3 carry trailers after any body,
+// but an HTTP/1.1 body framed by its length has no place for them, so begin
+// with content_length -1 to send trailers. After an early final response,
 // .Peer_Closed.
 h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error {
 	if !h1_exchange_valid(x) {
@@ -315,7 +375,7 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 	}
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
-	if len(trailers) > 0 {
+	if len(trailers) > 0 && !x._chunked {
 		return {kind = .Unsupported}
 	}
 	if x._error.kind != .None {
@@ -327,7 +387,33 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 	if x._request_finished {
 		return {}
 	}
-	if x._body_sent != x._content_length {
+	if h1_exchange_probe(x) {
+		return {kind = .Peer_Closed}
+	}
+	if x._error.kind != .None {
+		return x._error
+	}
+	if x._chunked {
+		if !x._ending {
+			if x._chunk_left > 0 {
+				return {kind = .Wrong_Phase}
+			}
+			if invalid := v1.request_trailers_validate(trailers); invalid.kind != .None {
+				return {kind = .Invalid_Config}
+			}
+			// The head of an upload without a body may still be in _out: once
+			// it left, validated trailers fit the MAX_HEADER_SIZE bytes.
+			if error := h1_exchange_flush(x); error.kind != .None {
+				return error
+			}
+			last, encoded := v1.chunk_last_encode(h1_exchange_out_room(x), trailers)
+			if encoded.kind != .None {
+				return h1_exchange_fail(x, internal_fault(), encoded)
+			}
+			x._out_used += last
+			x._ending = true
+		}
+	} else if x._body_sent != x._content_length {
 		return {kind = .Wrong_Phase}
 	}
 	if error := h1_exchange_flush(x); error.kind != .None {
@@ -341,10 +427,11 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 // The final response head, after skipping up to max_informational 1xx heads.
 // A 101 is final only when the request asked to upgrade. A request whose body
 // is all written is finished first. .Pending: call h1_exchange_wait. A
-// malformed head, or a coding outside decode, is {.Network_Error,
-// Protocol_Failed}, a head over max_head_bytes or too many 1xx heads
-// .Capacity; h1_exchange_failure says which. Asked before the body was all
-// written: .Wrong_Phase.
+// malformed head is {.Network_Error, Protocol_Failed}, a head over
+// max_head_bytes or too many 1xx heads .Capacity; h1_exchange_failure says
+// which. A coding outside decode passes through (coding .Identity). Asked
+// before the body was all written, or on a chunked upload before
+// h1_exchange_finish: .Wrong_Phase.
 h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if !h1_exchange_valid(x) {
 		return {}, {kind = .Not_Initialized}
@@ -361,7 +448,8 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 		return {}, x._error
 	}
 	if !x._request_finished && !x._early {
-		if x._body_sent != x._content_length {
+		if x._chunked ? !x._ending : x._body_sent != x._content_length {
+			// A chunked upload ends only at h1_exchange_finish.
 			return {}, {kind = .Wrong_Phase}
 		}
 		if error := h1_exchange_finish(x); error.kind != .None {
@@ -780,6 +868,38 @@ h1_exchange_flush :: proc(x: ^H1_Exchange) -> Error {
 	return {}
 }
 
+// The free tail of _out, after what is still to write moved to its start.
+@(private)
+h1_exchange_out_room :: proc(x: ^H1_Exchange) -> []u8 {
+	if x._out_at > 0 {
+		x._out_used = copy(x._out, x._out[x._out_at:x._out_used])
+		x._out_at = 0
+	}
+
+	return x._out[x._out_used:]
+}
+
+// Encodes request's head: with Content-Length (content_length; -1 is
+// request.body's own length), or chunked for a body of unknown length.
+@(private)
+h1_request_encode :: proc(
+	dst: []u8,
+	request: ^http.Request,
+	profile: v1.Request_Profile,
+	accept: bit_set[Coding],
+	content_length: i64,
+	chunked: bool,
+) -> (
+	int,
+	http.Error,
+) {
+	if chunked {
+		return v1.request_encode_chunked(dst, request^, profile, accept)
+	}
+
+	return v1.request_encode_profile(dst, request^, profile, accept, content_length)
+}
+
 // While the request is still going out: true once a final response head has
 // arrived, which stops the upload.
 @(private)
@@ -795,6 +915,44 @@ h1_exchange_early :: proc(x: ^H1_Exchange) -> bool {
 	x._reuse = false
 
 	return true
+}
+
+// Before a write while the request is still going out: true once a final
+// response head has arrived, so the server's early answer (a 413, a 401 with
+// Connection: close) stops the upload even while the socket keeps taking
+// bytes. Nothing is asked before the first request byte went out, nor once
+// the whole request did (a response then is the normal one). It never blocks
+// and keeps what it read in the exchange's input.
+//
+// On TCP, with no response byte buffered, it costs one recv(MSG_PEEK)
+// (probe_stream), which arms nothing; only when a byte is there does it read
+// the head. On TLS it takes what the Stream staged, or submits one read (no
+// system call while one is in flight), as h1_exchange_wait does during an
+// upload. A read interest the head read may arm is replaced by the next
+// h1_exchange_wait, and the read wish it records is dropped, so that wait
+// asks for what it asked before.
+@(private)
+h1_exchange_probe :: proc(x: ^H1_Exchange) -> bool {
+	if x._have_head || x._request_bytes == 0 {
+		return x._early
+	}
+	if x._out_at == x._out_used && x._body_sent == x._content_length {
+		return false
+	}
+	s := x._stream
+	if x._in_at == x._in_used && s.kind == .TCP && s._bridge == nil {
+		probe, error := probe_stream(s._socket)
+		if error.kind != .None || probe != .Data {
+			// Nothing to read; a closed or failed socket surfaces through the
+			// write.
+			return false
+		}
+	}
+	want_read := x._want_read
+	early := h1_exchange_early(x)
+	x._want_read = want_read
+
+	return early
 }
 
 // Reads from the Stream into buffer, counting what arrived.
@@ -901,6 +1059,9 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		if h.framing == .Length && h.content_length > u64(x._config.max_response_body_bytes) {
 			return h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
 		}
+		// Decoded only when exactly one Content-Encoding field names a known
+		// coding in decode; any other body passes through as sent, as HTTP/2
+		// and HTTP/3 do. The field stays in the headers either way.
 		encodings := 0
 		for field in h.headers[:h.header_count] {
 			if !strings.equal_fold(field.name, "Content-Encoding") {
@@ -908,10 +1069,12 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			}
 			encodings += 1
 			parsed, known := http.content_encoding_parse(field.value)
-			if !known || encodings > 1 || (parsed != .Identity && parsed not_in x._config.decode) {
-				return h1_exchange_fail(x, protocol_failed(), {kind = .Unsupported_Content_Encoding})
+			if known && parsed in x._config.decode {
+				coding = parsed
 			}
-			coding = parsed
+		}
+		if encodings != 1 {
+			coding = .Identity
 		}
 		if h.framing == .Chunked {
 			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)).kind != .None {
@@ -932,11 +1095,11 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 				}
 				return h1_exchange_fail(x, error, detail)
 			}
-			rejected := budget_rejections(x._allocator)
+			rejections := budget_rejections(x._allocator)
 			encoded, refused := make([]u8, H1_ENCODED_BYTES, x._allocator)
 			if refused != nil {
 				body_decoder_destroy(&x._decoder)
-				return h1_exchange_fail(x, allocation_failure(x._allocator, refused, rejected), {kind = .Allocation_Failed, allocation = refused})
+				return h1_exchange_fail(x, allocation_failure(x._allocator, refused, rejections), {kind = .Allocation_Failed, allocation = refused})
 			}
 			x._encoded = encoded
 			x._decoding = true

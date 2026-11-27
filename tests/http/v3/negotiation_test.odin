@@ -2,6 +2,7 @@ package http3
 
 import "core:net"
 import "shared:async/quic"
+import "shared:async/quic/conn"
 import credential_store "shared:async/tls/credentials/store"
 import "core:testing"
 import "core:time"
@@ -509,4 +510,41 @@ h3_client_source_binding_survives_initial_key_discard :: proc(t: ^testing.T) {
 			testing.expect(t, !alive && c.dead && c.err == .Protocol)
 		}
 	}
+}
+
+// The peer's ack_delay_exponent transport parameter reaches the transport on
+// both sides: a peer advertising 5 counts its ACK Delay in units of 32
+// microseconds, not the default 8.
+@(test)
+h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.peer_ack_delay_ms = 25
+	c.peer_ack_delay_exponent = 3
+	c.odcid_len = copy(c.odcid[:], "original")
+	c.dcid_len = copy(c.dcid[:], "serverid")
+	parameters: [512]u8
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	live_put_param_int(parameters[:], &n, 0x0a, 5)
+	testing.expect(t, client_check_peer_params(c, parameters[:n]) && !c.dead)
+	testing.expect_value(t, c.peer_ack_delay_exponent, 5)
+	c.transport.initialized = true
+	testing.expect(t, client_timing_adopt(c))
+	testing.expect_value(t, c.transport.model.peer_ack_delay_exponent, 5)
+	testing.expect_value(t, conn.ack_delay_ms(1000, c.transport.model.peer_ack_delay_exponent), i64(32))
+
+	s := new(Live)
+	defer free(s)
+	s.peer_ack_delay_ms = 25
+	s.peer_ack_delay_exponent = 3
+	client_parameters: [512]u8
+	m := client_transport_parameters(client_parameters[:], []u8{1, 2})
+	live_parse_params(s, client_parameters[:m])
+	testing.expect_value(t, s.peer_ack_delay_exponent, 3)
+	live_put_param_int(client_parameters[:], &m, 0x0a, 5)
+	live_parse_params(s, client_parameters[:m])
+	testing.expect_value(t, s.peer_ack_delay_exponent, 5)
+	s.transport.initialized = true
+	testing.expect(t, live_timing_adopt(s))
+	testing.expect_value(t, s.transport.model.peer_ack_delay_exponent, 5)
 }

@@ -308,6 +308,8 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 Live :: struct {
 	idle:                                                      clock.State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
+	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
+	peer_ack_delay_exponent:                                   u64,
 	handshake_deadline, timeout_until, timeout_last_sent:      i64,
 	timeout_closing, timeout_sent, handshake_output_eliciting: bool,
 	shutdown:                                                  Goaway_State,
@@ -563,6 +565,8 @@ live_prepare :: proc(state: ^Live) -> bool {
 
 	state.store = state.config.credentials
 	state.peer_ack_delay_ms = 25
+	// RFC 9000's default, for a peer that does not advertise one.
+	state.peer_ack_delay_exponent = 3
 
 	if state.config.on_request != nil {
 		state.on_request = state.config.on_request
@@ -2101,6 +2105,10 @@ live_parse_params :: proc(state: ^Live, src: []u8) {
 			_ = clock.configure(&state.idle, idle_config_ms(state.config.idle), integer, transport_now())
 		case 0x0b:
 			state.peer_ack_delay_ms = integer
+		case 0x0a:
+			if whole {
+				state.peer_ack_delay_exponent = integer
+			}
 		case 0x04:
 			if whole {
 				state.peer_max_data = integer
@@ -2641,7 +2649,6 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	}
 
 	context.allocator = s.allocator
-	selected: ^Live
 	packet: [4096]u8
 	n, from, metadata, e := net.recv_udp_metadata(s.socket, packet[:])
 	now := time.now()
@@ -2829,7 +2836,6 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				p.bytes_in += n
 				p.incoming_peer = from
 				p.incoming_metadata = metadata
-				selected = p
 				live_ingest(p, packet[:n])
 
 				// CONNECTION_CLOSE with CONNECTION_REFUSED (RFC 9000 section
@@ -2848,12 +2854,17 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 		}
 	}
 
-	listener_service(s, selected, finish || !consumed || attempted)
+	listener_service(s, finish || !consumed || attempted)
 
 	return true, consumed, attempted
 }
 
-listener_service :: proc(s: ^Listener, selected: ^Live, complete: bool) {
+// Sends what each connection has. An established connection that took a
+// datagram waits for the turn's last step (complete: the socket is empty, or
+// the turn ends), so one ACK covers every packet the turn took in for it, where
+// a send per datagram would acknowledge each alone. A connection still in its
+// handshake is served on every step, and any whose timer is due.
+listener_service :: proc(s: ^Listener, complete: bool) {
 	context.allocator = s.allocator
 
 	for &p in s.peers {
@@ -2861,7 +2872,7 @@ listener_service :: proc(s: ^Listener, selected: ^Live, complete: bool) {
 			continue
 		}
 
-		ready := complete || p == selected || !p.adopted
+		ready := complete || !p.adopted
 
 		if !p.dead && !ready {
 			now := transport_now()

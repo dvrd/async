@@ -520,8 +520,14 @@ Error :: struct {
 	allocation: mem.Allocator_Error,
 }
 
-// Strict origin-form URL parser. No userinfo, fragments, bare IPv6, control
-// bytes, non-ASCII/IRI conversion or malformed percent escapes are accepted.
+// Strict origin-form URL parser. The scheme is http (port 80), https (port
+// 443), ws (port 80, a WebSocket URL as RFC 6455 section 3 names it) or wss
+// (secure, port 443), compared case-insensitively and kept as written in
+// URL.scheme. A ws or wss URL names the endpoint of an upgrade or extended
+// CONNECT request, not a plain HTTP request: the clients refuse it
+// (url_is_websocket).
+// No userinfo, fragments, bare IPv6, control bytes, non-ASCII/IRI conversion
+// or malformed percent escapes are accepted.
 url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	if len(src) > MAX_HEADER_SIZE {
 		return {}, {kind = .Invalid_URL}
@@ -534,9 +540,9 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 
 	url.scheme = src[:separator]
 
-	if strings.equal_fold(url.scheme, "https") {
+	if strings.equal_fold(url.scheme, "https") || strings.equal_fold(url.scheme, "wss") {
 		url.secure, url.port = true, 443
-	} else if strings.equal_fold(url.scheme, "http") {
+	} else if strings.equal_fold(url.scheme, "http") || strings.equal_fold(url.scheme, "ws") {
 		url.port = 80
 	} else {
 		return {}, {kind = .Invalid_URL}
@@ -558,6 +564,14 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	}
 
 	return url, {}
+}
+
+// Whether url is a WebSocket URL (scheme ws or wss, compared
+// case-insensitively). url_parse accepts one, but it is no plain HTTP
+// request: the unified, HTTP/1.1, HTTP/2 and HTTP/3 clients refuse it for a
+// request with .Invalid_URL.
+url_is_websocket :: proc(url: URL) -> bool {
+	return strings.equal_fold(url.scheme, "ws") || strings.equal_fold(url.scheme, "wss")
 }
 
 // Exactly four dec-octets separated by dots (RFC 3986 IPv4address).

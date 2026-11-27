@@ -175,6 +175,35 @@ h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_exchange_begin(&c, &x, &request).kind, Error_Kind.Not_Initialized)
 }
 
+// A ws or wss URL parses, but it is no plain request: h2_exchange_begin
+// refuses it with .Invalid_Config and h2_exchange_failure says .Invalid_URL,
+// as h1_exchange_begin, h3_exchange_begin and the unified client do.
+@(test)
+h2_exchange_begin_refuses_a_websocket_url :: proc(t: ^testing.T) {
+	_, error, refused := run_on_task(t, proc(p: ^Wait_Probe) {
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		c._driver.task = &p.task
+		// No Stream to drive: the URL is refused before the connection is used.
+		c._driven = true
+		p.flag = true
+		for url in ([]string{"ws://h/", "wss://h/chat", "WsS://h"}) {
+			x := new(H2_Exchange)
+			defer free(x)
+			request := http.Request{method = .GET, url = url}
+			begun := h2_exchange_begin(c, x, &request)
+			failure := h2_exchange_failure(x)
+			if begun.kind != .Invalid_Config || failure.error.kind != .Invalid_Config || failure.http.kind != .Invalid_URL {
+				p.error = begun
+				p.flag = false
+			}
+			testing.expectf(p.t, x._self != x, "%s: the exchange began", url)
+		}
+	})
+	testing.expectf(t, refused, "a websocket URL was not refused (%v)", error)
+}
+
 // h2_exchange_destroy from a task that does not run the client is a
 // programming error: it reaches wrong_task (a panic outside this test) and
 // leaves the exchange alone. Before, it returned silently: the caller thought

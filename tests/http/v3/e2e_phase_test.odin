@@ -154,7 +154,7 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 		what := fmt.tprintf("upload of %d at %v per KiB", c.size, c.delay)
 
 		if c.expire {
-			testing.expectf(t, result.error == .Protocol && result.status == 0, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
+			testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
 			budget := 300 * time.Millisecond if c.size <= 20000 else 2500 * time.Millisecond
 			budget_ms := i64(budget / time.Millisecond)
 			// The client sees the reset no earlier than the budget; how much later
@@ -184,7 +184,7 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 		what := fmt.tprintf("handler of %d ms", wait)
 
 		if wait > 400 {
-			testing.expectf(t, result.error == .Protocol && result.status == 0, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
+			testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "%s: %v %q status %d after %v, want a reset", what, result.error, e2e_reason(result), result.status, took)
 			// The reset must come from the 400 ms budget, not from the handler's 1500 ms wait.
 			testing.expectf(t, took >= 380 * time.Millisecond && took < 1500 * time.Millisecond, "%s: ended after %v, budget 400ms", what, took)
 		} else {
@@ -227,7 +227,7 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 		took := time.since(started)
 
 		if expire {
-			testing.expectf(t, result.error == .Protocol, "%s: %v %q status %d after %v (%d bytes), want a reset", what, result.error, e2e_reason(result), result.status, took, sink_state.bytes)
+			testing.expectf(t, result.error == .Peer_Reset, "%s: %v %q status %d after %v (%d bytes), want a reset", what, result.error, e2e_reason(result), result.status, took, sink_state.bytes)
 			testing.expectf(t, sink_state.finals == 0 && sink_state.bad_at < 0, "%s: sink finals %d bad at %d", what, sink_state.finals, sink_state.bad_at)
 		} else {
 			testing.expectf(t, result.error == .None && sink_state.bytes == 6000 && sink_state.bad_at < 0, "%s: %v %q %d bytes after %v", what, result.error, e2e_reason(result), sink_state.bytes, took)

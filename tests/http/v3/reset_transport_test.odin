@@ -344,6 +344,10 @@ h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testi
 @(test)
 h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
 	store := retry_test_store(t)
 	defer credential_store.destroy(&store)
 	secrets: quic.Reset_Secrets
@@ -373,7 +377,7 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 	process, pe := os.process_start(
 		{
 			command = []string {
-				"/opt/homebrew/opt/curl/bin/curl",
+				curl,
 				"--http3-only",
 				"--insecure",
 				"--noproxy",

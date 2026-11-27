@@ -1824,8 +1824,11 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	testing.expect_value(t, s.count, 1)
 }
 
-// 0.0.0.1 cannot be sent to: the kernel refuses the datagram at once.
-DNS_UNREACHABLE :: net.Endpoint{net.IP4_Address{0, 0, 0, 1}, 53}
+// The limited broadcast address cannot be sent to from a socket without
+// SO_BROADCAST: the kernel refuses the datagram at once (EACCES on Linux and
+// macOS). 0.0.0.1 did on macOS only; recent Linux kernels route 0.0.0.0/8 and
+// the datagram leaves, so each attempt waited out its timeout.
+DNS_UNREACHABLE :: net.Endpoint{net.IP4_Address{255, 255, 255, 255}, 53}
 
 @(test)
 dns_unreachable_nameserver_fails_over_to_the_next_one :: proc(t: ^testing.T) {

@@ -129,6 +129,10 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 	return err
 }
 
+// kqueue keys its filters on the descriptor and drops them when that
+// descriptor closes, a dup included: nothing to remove first.
+reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
+
 reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	change := [1]kq.KEvent{{ident = 0, filter = .User, fflags = {user = {.Trigger}}}}
 	zero: posix.timespec

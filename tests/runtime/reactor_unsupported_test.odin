@@ -17,6 +17,7 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 
 	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.Unsupported)
 	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(0), 1).kind, Error_Kind.Unsupported)
+	reactor_kernel_detach(&r, net.TCP_Socket(0))
 	testing.expect_value(t, reactor_kernel_interrupt(&r).kind, Error_Kind.Unsupported)
 	events: [1]Ready_Event
 	count, error := reactor_kernel_wait(&r, events[:], 0)

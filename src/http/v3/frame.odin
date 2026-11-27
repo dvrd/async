@@ -824,7 +824,11 @@ client_exchange_error :: proc(
 	if c.adopted {
 		_ = conn.reset_stream_with_error(&c.transport, stream.id, u64(code))
 
-		if finished || stream.n > 0 || stream.parsed > 0 || stream.frame_active || stream.message.headers > 0 {
+		// A direction the server reset needs no STOP_SENDING (RFC 9000
+		// section 3.5).
+		stopped := conn.receive_reset(&c.transport, stream.id)
+
+		if !stopped && (finished || stream.n > 0 || stream.parsed > 0 || stream.frame_active || stream.message.headers > 0) {
 			_ = conn.stop_sending_with_error(&c.transport, stream.id, u64(code))
 		}
 	}

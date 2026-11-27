@@ -171,6 +171,10 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 @(test)
 h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
 	store := retry_test_store(t)
 	defer credential_store.destroy(&store)
 	tokens: quic.Retry_Tokens
@@ -211,7 +215,7 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 	process, pe := os.process_start(
 		{
 			command = []string {
-				"/opt/homebrew/opt/curl/bin/curl",
+				curl,
 				"--http3-only",
 				"--insecure",
 				"--noproxy",

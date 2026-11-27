@@ -17,6 +17,10 @@ import "shared:async/quic/conn"
 
 // Pump turns client_pump_once takes before it reports more to do.
 CLIENT_PUMP_TURNS :: 32
+// Datagrams a non-blocking lane takes in on one turn before it drives again,
+// and so acknowledges them: half the transport's received-packet window
+// (harness.K_RECV_WINDOW), which one ACK range must cover.
+CLIENT_DRAIN_DATAGRAMS :: 32
 // What client_next_wait reports at most: before adoption, the handshake's
 // timers run on the old 40 ms receive timeout; after it, every timer the
 // transport does not arm (idle, drains) is looked at once a second.
@@ -51,6 +55,8 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 		return false, true
 	}
 
+	taken := c.upload_read
+
 	for _ in 0 ..< CLIENT_PUMP_TURNS {
 		upload, at, n, fin := c.upload_read, c.request_at, c.request_n, c.request_fin
 		_ = client_pump(c)
@@ -67,10 +73,20 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 			continue
 		}
 
-		return true, true
+		// A pushed body that ran dry on this call is refilled by the owner,
+		// which runs only after this returns: report more to do rather than
+		// wait on a socket that may stay silent.
+		return true, !client_upload_drained(c, taken)
 	}
 
 	return true, false
+}
+
+// The pushed request body moved since taken and its source has nothing more
+// yet: the owner may have more to give it.
+client_upload_drained :: proc(c: ^Client, taken: i64) -> bool {
+	upload := c.request.upload
+	return c.request_queued && upload != nil && upload.next != nil && !c.upload_ended && c.upload_read != taken
 }
 
 // The lane's socket, to wait on; borrowed (the lane closes it).

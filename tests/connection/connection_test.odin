@@ -404,3 +404,199 @@ translate_kept_keeps_what_net_cannot_carry :: proc(t: ^testing.T) {
 	testing.expect_value(t, translate_kept(&other, {kind = .Peer_Closed}, false), net.Network_Error(net.Connection_Error.Peer_Closed))
 	testing.expect_value(t, other.cause.kind, async.Error_Kind.None)
 }
+
+// One raw transport that closes with a linger: the task binds it, sets the
+// linger (until after the close, when nonzero), submits the Close operation
+// and drives until its callback; it aborts abort_after after the close, when
+// nonzero.
+Linger_Probe :: struct {
+	task:         async.Task,
+	loop:         Executor,
+	backend:      Transport,
+	socket:       async.Socket,
+	close_op:     net.Async_Operation,
+	until:        time.Duration,
+	abort_after:  time.Duration,
+	abort_at:     async.Deadline,
+	began:        bool,
+	aborted:      bool,
+	linger_error: async.Error,
+	closed:       bool,
+	close_error:  net.Network_Error,
+	began_at:     time.Tick,
+	closed_at:    time.Tick,
+	quiescent:    bool,
+	started:      sync.Sema,
+	finished:     sync.Sema,
+}
+
+linger_probe_closed :: proc(op: ^net.Async_Operation) {
+	s := cast(^Linger_Probe)op.user_data
+	s.close_error = op.result.err
+	s.closed_at = time.tick_now()
+	sync.atomic_store(&s.closed, true)
+}
+
+linger_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
+	s := cast(^Linger_Probe)p
+	r := s.task.runtime
+	if !s.began {
+		s.began = true
+		assert(init_executor(&s.loop, r, &s.task).kind == .None)
+		assert(init_transport(&s.backend, &s.loop, s.socket).kind == .None)
+		if s.until > 0 {
+			s.linger_error = linger(&s.backend, async.deadline_after(r, s.until))
+		}
+		s.close_op = {
+			callback  = linger_probe_closed,
+			user_data = s,
+		}
+		s.began_at = time.tick_now()
+		assert(net.async_close(stream(&s.backend), &s.close_op) == nil)
+		if s.abort_after > 0 {
+			s.abort_at = async.deadline_after(r, s.abort_after)
+		}
+		sync.post(&s.started)
+	}
+	if s.abort_at != {} && !s.aborted && async.deadline_after(r, 0).at >= s.abort_at.at {
+		s.aborted = true
+		abort(&s.loop)
+	}
+	result := drive(&s.loop)
+	if sync.atomic_load(&s.closed) {
+		s.quiescent = quiescent(&s.loop)
+		return .Done
+	}
+	if result == .Waiting && s.abort_at != {} && !s.aborted {
+		if async.sleep_until_earlier(r, s.abort_at).kind != .Pending {
+			return .Yield
+		}
+	}
+
+	return result
+}
+
+Linger_Fixture :: struct {
+	r:     async.Runtime,
+	probe: Linger_Probe,
+	peer:  net.TCP_Socket,
+}
+
+// A probe over loopback; peer is the blocking other end. The task waits for
+// linger_fixture_go.
+linger_fixture_start :: proc(f: ^Linger_Fixture, until, abort_after: time.Duration) {
+	assert(async.init(&f.r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
+	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(error == nil)
+	defer net.close(listener)
+	endpoint, cause := net.bound_endpoint(listener)
+	assert(cause == .None)
+	s := &f.probe
+	s.until, s.abort_after = until, abort_after
+	s.task = {
+		data      = s,
+		resume    = linger_probe_resume,
+		on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done},
+		on_done   = proc(p: rawptr) {sync.post(&(cast(^Linger_Probe)p).finished)},
+	}
+	client, dial_error := net.dial_tcp(endpoint)
+	assert(dial_error == nil)
+	accept_error: net.Accept_Error
+	f.peer, _, accept_error = net.accept_tcp(listener)
+	assert(accept_error == .None)
+	assert(net.set_option(f.peer, .Receive_Timeout, 5 * time.Second) == .None)
+	assert(async.register(&f.r, &s.task).kind == .None)
+	adopted: async.Error
+	s.socket, adopted = async.adopt(&f.r, &s.task, client)
+	assert(adopted.kind == .None)
+	assert(async.start(&f.r).kind == .None)
+}
+
+linger_fixture_end :: proc(t: ^testing.T, f: ^Linger_Fixture) {
+	net.close(f.peer)
+	testing.expect_value(t, async.wait_idle(&f.r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.destroy(&f.r).kind, async.Error_Kind.None)
+}
+
+// What the peer sent before the close and goes on sending after it is read
+// out: the peer reads the end (not a reset), and the close completes once the
+// peer closed its side.
+@(test)
+a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	f := new(Linger_Fixture)
+	defer free(f)
+	linger_fixture_start(f, 5 * time.Second, 0)
+	block: [16 * 1024]u8
+	for _ in 0 ..< 4 {
+		sent, error := net.send_tcp(f.peer, block[:])
+		assert(error == nil && sent == len(block))
+	}
+	assert(async.wake(&f.r, &f.probe.task))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.started, 5 * time.Second))
+	testing.expect_value(t, f.probe.linger_error.kind, async.Error_Kind.None)
+
+	// The write side was shut: the peer reads the end, then may still send.
+	buffer: [64]u8
+	received, error := net.recv_tcp(f.peer, buffer[:])
+	testing.expectf(t, received == 0 && error == nil, "the peer read the end: %d %v", received, error)
+	sent, send_error := net.send_tcp(f.peer, block[:])
+	testing.expect(t, send_error == nil && sent == len(block), "the peer still sends")
+	time.sleep(100 * time.Millisecond)
+	testing.expect(t, !sync.atomic_load(&f.probe.closed), "the close waits for the peer's end")
+	ended := time.tick_now()
+	net.shutdown(f.peer, .Send)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
+	testing.expect(t, f.probe.closed)
+	testing.expect_value(t, f.probe.close_error, nil)
+	testing.expect(t, f.probe.quiescent)
+	testing.expectf(t, time.tick_diff(ended, f.probe.closed_at) < 2 * time.Second, "the close followed the peer's end: %v", time.tick_diff(ended, f.probe.closed_at))
+	linger_fixture_end(t, f)
+}
+
+// A peer that never ends: the close completes at the linger's bound. Without
+// a linger the close is immediate.
+@(test)
+a_lingering_close_ends_at_its_bound :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	for until in ([2]time.Duration{200 * time.Millisecond, 0}) {
+		f := new(Linger_Fixture)
+		linger_fixture_start(f, until, 0)
+		assert(async.wake(&f.r, &f.probe.task))
+		testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
+		took := time.tick_diff(f.probe.began_at, f.probe.closed_at)
+		testing.expect(t, f.probe.closed)
+		testing.expect(t, f.probe.quiescent)
+		if until > 0 {
+			testing.expectf(t, took >= 150 * time.Millisecond && took < 2 * time.Second, "the close ended at its bound: %v", took)
+		} else {
+			testing.expectf(t, took < 150 * time.Millisecond, "the close was immediate: %v", took)
+		}
+		linger_fixture_end(t, f)
+		free(f)
+	}
+}
+
+// abort ends a linger at once.
+@(test)
+abort_ends_a_lingering_close :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	f := new(Linger_Fixture)
+	defer free(f)
+	linger_fixture_start(f, 5 * time.Second, 100 * time.Millisecond)
+	assert(async.wake(&f.r, &f.probe.task))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
+	took := time.tick_diff(f.probe.began_at, f.probe.closed_at)
+	testing.expect(t, f.probe.aborted)
+	testing.expectf(t, took >= 50 * time.Millisecond && took < 1 * time.Second, "the abort ended the linger: %v", took)
+	linger_fixture_end(t, f)
+}
+
+// linger refuses a transport that was never bound.
+@(test)
+linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
+	blank: Transport
+	testing.expect_value(t, linger(nil, {}).kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, linger(&blank, {}).kind, async.Error_Kind.Invalid_Config)
+}

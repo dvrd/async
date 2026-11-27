@@ -217,6 +217,26 @@ slow_start_app_limited_and_flow_limited :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && !flow.m.flow_limited && flow.m.retained == 4)
 }
 
+// A sender whose buffer is empty after each packet (more_data false) still uses
+// its window once half of it is in flight, and slow start grows it on the
+// ACKs; below half it is application-limited.
+@(test)
+slow_start_counts_half_the_window_in_flight_as_used :: proc(t: ^testing.T) {
+	h: Hold
+	boot(t, &h, .Client, 1, 2)
+	defer harness.destroy(&h.m)
+	dst: [1200]u8
+	// The initial window is 12000 bytes: five 1200-byte packets are half.
+	for i in 0 ..< 5 {
+		_, err := harness.emit(&h.m, 0, dst[:], {space = .Initial, ping = true, more_data = false, bytes = 1200})
+		testing.expect_value(t, err, .None)
+		testing.expect_value(t, h.m.app_limited, i < 4)
+	}
+	_, aerr := harness.acknowledge(&h.m, 100, .Initial, 0, 4, 0, false, 0, nil)
+	testing.expect_value(t, aerr, harness.Error.None)
+	testing.expect_value(t, h.m.congestion_window, 18000)
+}
+
 @(test)
 loss_recovery_epochs :: proc(t: ^testing.T) {
 	h: Hold

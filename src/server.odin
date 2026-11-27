@@ -32,6 +32,8 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import "budget"
+import http_api "http"
+import owned_api "owned"
 import signal_api "signal"
 
 // The protocols the server and the client speak.
@@ -115,9 +117,15 @@ Server_Request :: struct {
 	// HTTP/1.1: the session server_websocket_accept answered with a 101; the
 	// connection binds it once the 101 is out.
 	_ws:       ^WS_Session,
-	// The answer to a refused websocket request.
-	_refusal:  Exchange_Body,
-	_refused:  bool,
+	// The answer the server owns: a refused websocket request's, or
+	// response_bytes'. Destroyed when the request ends.
+	_answer:   Exchange_Body,
+	_owned:    bool,
+	// response_send handed an answer over.
+	_answered: bool,
+	// The handler returned .Done after an answer the server owns: it is not
+	// called again, and the server holds the request until it closes.
+	_finished: bool,
 }
 
 // The answer side of a request: the same record as its Server_Request.
@@ -131,7 +139,10 @@ Server_Response :: struct {
 // changes, .Yield to run again now, and .Done only once request_closed: the
 // response was sent whole, or the request was reset. An earlier .Done
 // abandons the request: HTTP/1.1 answers 500 if nothing was answered and
-// closes the connection, HTTP/2 and HTTP/3 reset the stream.
+// closes the connection, HTTP/2 and HTTP/3 reset the stream. The exception is
+// an answer the server owns (response_bytes, a websocket refusal): after it,
+// .Done ends the handler's part, the answer goes on, and the handler is not
+// called again.
 Handler :: #type proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result
 
 // One server. Never copy or move it after server_begin.
@@ -234,6 +245,8 @@ Server_Connection :: struct {
 	active:   bool,
 	deferred: Deferred,
 	deferred_begun: bool,
+	// Serve_WS: the shutdown's Close 1001 was queued.
+	going_away: bool,
 }
 
 @(private)
@@ -423,7 +436,13 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // Stops the server from any thread: it accepts no more, tells every
 // connection and the HTTP/3 listener to finish their open requests, and
 // cancels what is still open at deadline (zero: waits however long they take).
-// server_resume then returns .Done once everything finished.
+// An HTTP/2 connection sends one GOAWAY with the last request it processed
+// and no PING barrier (h2_server_shutdown): a request the client sends after
+// it comes back not processed. A websocket session never finishes by itself:
+// over HTTP/1.1, HTTP/2 and HTTP/3 alike the server closes it with 1001
+// (going away, RFC 6455 section 7.4.1), and it ends once the client answers
+// the Close or at the session's close_timeout. server_resume then returns
+// .Done once everything finished.
 server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 	if s == nil || s._self != s {
 		return
@@ -871,14 +890,114 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 			return error
 		}
 		r._exchange = x
+		r._answered = true
 		return {}
 	case Server_H2:
-		return h2_respond(via.server, via.request.id, x)
+		error := h2_respond(via.server, via.request.id, x)
+		r._answered = r._answered || error.kind == .None
+		return error
 	case Server_H3:
-		return h3_respond(via.listener, via.request.id, x)
+		error := h3_respond(via.listener, via.request.id, x)
+		r._answered = r._answered || error.kind == .None
+		return error
 	}
 
 	return {kind = .Not_Initialized}
+}
+
+// Answers the request with status, headers and body in one call. The body is
+// copied from request_allocator (charged to the request's budget), so the
+// caller's slice may go away. The server owns the exchange and frees it when
+// the request closes: the handler may return .Done right after, and is not
+// called again. A HEAD request, and a status without a body (304), get the
+// head with content-length len(body) and no body. On error nothing was
+// answered: .Wrong_Phase when the request was already answered
+// (response_send, a websocket refusal or response_bytes before), .Closed or
+// the reset's reason (request_failure) when it closed, .Capacity when the
+// budget refuses the copy, .Allocation_Failed with its cause, .Invalid_Config
+// for a head the exchange refuses (a body on a 204, an invalid field).
+response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []Http_Header = nil) -> Error {
+	if w == nil {
+		return {kind = .Invalid_Config}
+	}
+	r := &w._request
+	if r._via == nil {
+		return {kind = .Not_Initialized}
+	}
+	if r._owned || r._answered || r._exchange != nil {
+		return {kind = .Wrong_Phase}
+	}
+	if request_closed(r) {
+		return request_failure(r) if request_reset(r) else Error{kind = .Closed}
+	}
+	config: Exchange_Config
+	if len(body) > 0 {
+		// One chunk holds the whole body.
+		config.chunk_capacity = 1
+		config.max_retained_bytes = len(body)
+		config.max_body_bytes = i64(len(body))
+	}
+	x := &r._answer
+	if error := response_exchange_init(w, x, config); error.kind != .None {
+		return error
+	}
+	if error := server_answer_fill(r, x, status, body, headers); error.kind != .None {
+		exchange_destroy(x)
+		return error
+	}
+	if error := response_send(w, x); error.kind != .None {
+		exchange_destroy(x)
+		return error
+	}
+	r._owned = true
+
+	return {}
+}
+
+// response_bytes with a string body.
+response_text :: proc(w: ^Server_Response, status: int, text: string, headers: []Http_Header = nil) -> Error {
+	return response_bytes(w, status, transmute([]u8)text, headers)
+}
+
+// Commits the head of response_bytes' answer, submits its body copy and
+// finishes it.
+@(private)
+server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []Http_Header) -> Error {
+	head := Http_Response_Head {
+		status         = status,
+		headers        = headers,
+		content_length = i64(len(body)),
+	}
+	if error := exchange_respond(x, head); error.kind != .None {
+		return server_exchange_error(error)
+	}
+	method := "HEAD" if request_method(r) == "HEAD" else "GET"
+	if len(body) > 0 && http_api.response_body_allowed(status, method) {
+		allocator := request_allocator(r)
+		storage, allocation := budget.allocate_pinned(allocator, len(body))
+		if allocation.kind != .None {
+			return budget_allocator_failure(allocation)
+		}
+		copy(storage, body)
+		chunk, taken := owned_api.take_slice(&storage, allocator)
+		if taken.kind != .None {
+			// take_slice refuses only what allocate_pinned never returns.
+			mem.free_bytes(storage, allocator)
+			return internal_fault()
+		}
+		if submitted := exchange_submit(x, &chunk); submitted != .Accepted {
+			owned_api.destroy(&chunk)
+			if submitted == .Budget_Rejected {
+				return {kind = .Capacity}
+			}
+			return internal_fault()
+		}
+	}
+	if error := exchange_finish(x); error.kind != .None {
+		return server_exchange_error(error)
+	}
+
+	return {}
 }
 
 // Sets the response trailers (copied), before the exchange reaches
@@ -912,7 +1031,8 @@ response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 //
 // .Refused: the handshake or the policy refused the request, and the server
 // answered it (400, 403 or 426 with its headers); out is not initialised, and
-// the handler waits for request_closed as for any answer.
+// the server owns the answer, as with response_bytes: the handler may return
+// .Done at once.
 // .Pending (HTTP/2): the tunnel's head could not be queued yet; call again
 // from the handler's next run.
 server_websocket_accept :: proc(
@@ -965,11 +1085,11 @@ server_websocket_accept :: proc(
 server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 	refusal := answer
 	r := &w._request
-	x := &r._refusal
+	x := &r._answer
 	if initialised := response_exchange_init(w, x); initialised.kind != .None {
 		return initialised
 	}
-	r._refused = true
+	r._owned = true
 	head := Http_Response_Head {
 		status         = refusal.status,
 		headers        = refusal.headers[:refusal.header_count],
@@ -1029,7 +1149,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	   config.http3.endpoint.port != 0 {
 		return result, false
 	}
-	if tls, secure := config.tls.?; secure && (tls.alpn != nil || tls.require_alpn) {
+	if tls, configured := config.tls.?; configured && (tls.alpn != nil || tls.require_alpn) {
 		return result, false
 	}
 	if result.websocket {
@@ -1369,6 +1489,13 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			server_h1_abandon(conn)
 			conn.phase = .Close
 		case .Serve_WS:
+			// A session never ends by itself: a shutdown closes it with 1001
+			// (going away, RFC 6455 section 7.4.1), here on the task that
+			// drives it, and it ends as a clean close or at its close timeout.
+			if server_stopping(s) && !conn.going_away {
+				conn.going_away = true
+				_ = ws_close(conn.request._ws, 1001, "server shutdown")
+			}
 			// The session drives the Stream and closes it.
 			result := ws_session_resume(conn.request._ws)
 			if result != .Done {
@@ -1383,6 +1510,10 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			if conn.closing == {} {
 				conn.closing = deadline_after(s._runtime, SERVER_CLOSE_TIMEOUT)
 			}
+			// A response sent before the request body ended (a 413 to an
+			// upload) leaves the client sending: stream_close reads out what
+			// still comes, so the close does not reset the connection and
+			// cost the client the response.
 			error := stream_close(&conn.stream, conn.closing)
 			if error.kind == .Pending {
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
@@ -1543,12 +1674,37 @@ server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: 
 			rec._reason = {kind = .Cancelled}
 		}
 	}
-	result := s._handler(rec, cast(^Server_Response)rec, s._user)
+	result := server_call(s, rec)
 	if result == .Done {
 		server_h1_end(conn)
 	}
 
 	return result
+}
+
+// Calls the handler, unless it finished after an answer the server owns: then
+// the request is held (.Waiting) until it closes (.Done).
+@(private)
+server_call :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
+	if rec._finished {
+		return .Done if request_closed(rec) else .Waiting
+	}
+	result := s._handler(rec, cast(^Server_Response)rec, s._user)
+	if result == .Done && rec._owned && !request_closed(rec) {
+		rec._finished = true
+		return .Waiting
+	}
+
+	return result
+}
+
+// Releases the answer the server owns, if any.
+@(private)
+server_answer_release :: proc(rec: ^Server_Request) {
+	if rec._owned {
+		exchange_destroy(&rec._answer)
+		rec._owned = false
+	}
 }
 
 // The connection ended with a request in progress: its handler runs once more
@@ -1566,7 +1722,7 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 		ended := h1_server_failure(&conn.h1).error
 		rec._reason = ended if ended.kind != .None else Error{kind = .Cancelled}
 	}
-	_ = s._handler(rec, cast(^Server_Response)rec, s._user)
+	_ = server_call(s, rec)
 	server_h1_end(conn)
 }
 
@@ -1588,9 +1744,7 @@ server_ws_end :: proc(conn: ^Server_Connection) {
 @(private)
 server_h1_end :: proc(conn: ^Server_Connection) {
 	conn.active = false
-	if conn.request._refused {
-		exchange_destroy(&conn.request._refusal)
-	}
+	server_answer_release(&conn.request)
 	conn.request = {}
 	if conn.deferred_begun {
 		deferred_destroy(&conn.deferred)
@@ -1618,12 +1772,10 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 		rec = made
 		request.user = rec
 	}
-	result := s._handler(rec, cast(^Server_Response)rec, s._user)
+	result := server_call(s, rec)
 	if result == .Done {
 		request.user = nil
-		if rec._refused {
-			exchange_destroy(&rec._refusal)
-		}
+		server_answer_release(rec)
 		free(rec, s._allocator)
 	}
 
@@ -1647,12 +1799,10 @@ server_h3_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -
 		rec = made
 		request.user = rec
 	}
-	result := s._handler(rec, cast(^Server_Response)rec, s._user)
+	result := server_call(s, rec)
 	if result == .Done {
 		request.user = nil
-		if rec._refused {
-			exchange_destroy(&rec._refusal)
-		}
+		server_answer_release(rec)
 		free(rec, s._allocator)
 	}
 

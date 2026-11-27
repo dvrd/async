@@ -127,6 +127,7 @@ probe_stream :: rt.probe_stream
 // tls/api.odin
 TLS_Error :: tls_api.Error
 TLS_General_Error :: tls_api.General_Error
+TLS_Protocol_Error :: tls_api.Protocol_Error
 // Decides whether a dial may connect to host's resolved addresses (dial.odin
 // and the TLS capsule's dial_until). Returning false refuses every address;
 // user is Dial_Config.policy_user. It runs on the dialing task and must not
@@ -261,6 +262,7 @@ Http_Error :: http_api.Error
 Http_Error_Kind :: http_api.Error_Kind
 Http_Response_Head :: http_api.Response_Head
 http_url_parse :: http_api.url_parse
+http_url_is_websocket :: http_api.url_is_websocket
 HTTP_MAX_HEADER_SIZE :: http_api.MAX_HEADER_SIZE
 HTTP_MAX_HEADERS :: http_api.MAX_HEADERS
 HTTP_MAX_BODY_SIZE :: http_api.MAX_BODY_SIZE

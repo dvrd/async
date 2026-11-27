@@ -32,6 +32,8 @@ A `Stream` is a duplex byte stream, plain TCP or TLS, that one task reads, write
 - A Stream never moves after its begin call. A TLS Stream owns a bridge, a TLS engine and two plaintext buffers (`Stream_Config.staging_bytes`). A plain TCP Stream uses the runtime's socket calls directly and binds a bridge only when `stream_connection` hands its byte stream to code written against `net.Async_Connection`.
 - Deadlines are runtime `Deadline`s; `deadline_to_tick`, `deadline_to_time`, `deadline_from_tick`, `deadline_from_time` and `deadline_expired` convert them for calls that take another clock. `error_from_net` and `error_from_tls` turn `core:net` and TLS errors into the runtime's `Error`.
 
+A TLS dial without its own roots (`Dial_TLS.roots` nil) trusts the platform's roots: Security.framework on Darwin; elsewhere the distribution's PEM bundle, which `SSL_CERT_FILE` replaces and the directories in `SSL_CERT_DIR` (colon-separated; `*.pem`, `*.crt` and hash-named files) add to. As in Go, the two variables apply on Unix only, not on Darwin. A certificate of the store that cannot be parsed is left out instead of failing every dial.
+
 The TLS capsule's blocking `dial_until` is the same dial for blocking callers: one wall-clock deadline over resolution, connect and handshake, and the same `Address_Policy`.
 
 ### Helpers (`src/deferred.odin`, `src/coding.odin`, the budget block of `src/async.odin`)

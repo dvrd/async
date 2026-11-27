@@ -14,6 +14,7 @@ reactor_kernel_init :: proc(_: ^Reactor) -> Error {
 reactor_kernel_attach :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
 	return {kind = .Unsupported}
 }
+reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 reactor_kernel_interrupt :: proc(_: ^Reactor) -> Error {
 	return {kind = .Unsupported}
 }

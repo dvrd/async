@@ -158,10 +158,45 @@ Client_Test_Site :: struct {
 	r:        ^Runtime,
 	task:     Task,
 	server:   Server,
+	handler:  Handler,
 	begun:    bool,
 	port:     int,
 	ready:    sync.Sema,
 	done:     sync.Sema,
+}
+
+// Starts an HTTP/1.1 server with handler on a task of r, and waits until it
+// listens.
+client_test_site_spawn :: proc(t: ^testing.T, r: ^Runtime, site: ^Client_Test_Site, handler: Handler) {
+	site.r = r
+	site.handler = handler
+	site.task = {
+		data = site,
+		resume = proc(data: rawptr) -> Resume_Result {
+			site := cast(^Client_Test_Site)data
+			if !site.begun {
+				site.begun = true
+				config := Server_Config {
+					endpoint  = {net.IP4_Loopback, 0},
+					protocols = {.HTTP1},
+				}
+				assert(server_begin(&site.server, &site.task, config, site.handler, nil).kind == .None)
+				site.port = server_port(&site.server)
+				sync.post(&site.ready)
+			}
+			return server_resume(&site.server)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return server_cancel(&(cast(^Client_Test_Site)data).server)
+		},
+		on_done = proc(data: rawptr) {
+			site := cast(^Client_Test_Site)data
+			server_destroy(&site.server)
+			sync.post(&site.done)
+		},
+	}
+	assert(spawn(r, &site.task).kind == .None)
+	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 5 * time.Second), "the server began")
 }
 
 Client_Test_Answer :: struct {
@@ -262,34 +297,7 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 
 	site := new(Client_Test_Site)
 	defer free(site)
-	site.r = &r
-	site.task = {
-		data = site,
-		resume = proc(data: rawptr) -> Resume_Result {
-			site := cast(^Client_Test_Site)data
-			if !site.begun {
-				site.begun = true
-				config := Server_Config {
-					endpoint  = {net.IP4_Loopback, 0},
-					protocols = {.HTTP1},
-				}
-				assert(server_begin(&site.server, &site.task, config, client_test_handler, nil).kind == .None)
-				site.port = server_port(&site.server)
-				sync.post(&site.ready)
-			}
-			return server_resume(&site.server)
-		},
-		on_cancel = proc(data: rawptr) -> Resume_Result {
-			return server_cancel(&(cast(^Client_Test_Site)data).server)
-		},
-		on_done = proc(data: rawptr) {
-			site := cast(^Client_Test_Site)data
-			server_destroy(&site.server)
-			sync.post(&site.done)
-		},
-	}
-	assert(spawn(&r, &site.task).kind == .None)
-	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 5 * time.Second), "the server began")
+	client_test_site_spawn(t, &r, site, client_test_handler)
 
 	run := new(Client_Test_Runner)
 	defer free(run)
@@ -377,4 +385,258 @@ client_exchange_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.calls, 1)
 	testing.expect_value(t, seen.name, "client_exchange_destroy")
 	testing.expect(t, kept, "the exchange was left alone")
+}
+
+Client_Refusal_Run :: struct {
+	r:       ^Runtime,
+	task:    Task,
+	client:  Client,
+	begun:   bool,
+	request: Http_Request,
+	x:       Client_Exchange,
+	error:   Error,
+	http:    Http_Error_Kind,
+	done:    sync.Sema,
+}
+
+// http_url_parse accepts ws:// and wss://, but they are not HTTP requests: the
+// unified client refuses them with .Invalid_Config and an .Invalid_URL http
+// kind, as it refuses any URL it cannot send.
+@(test)
+client_refuses_websocket_urls :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}).kind == .None)
+	assert(start(&r).kind == .None)
+
+	run := new(Client_Refusal_Run)
+	defer free(run)
+	run.r = &r
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^Client_Refusal_Run)data
+			c := &run.client
+			if !run.begun {
+				run.begun = true
+				assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = 80}, protocols = {.HTTP1}}).kind == .None)
+				for url in ([]string{"ws://127.0.0.1/", "wss://127.0.0.1/", "WS://127.0.0.1/"}) {
+					run.request = {
+						method = .GET,
+						url    = url,
+					}
+					run.error = client_exchange_begin(c, &run.x, &run.request)
+					run.http = client_exchange_failure(&run.x).http.kind
+					if run.error.kind != .Invalid_Config || run.http != .Invalid_URL {
+						break
+					}
+					client_exchange_destroy(&run.x)
+				}
+				_ = client_shutdown(c, {})
+			}
+
+			return client_resume(c)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return client_cancel(&(cast(^Client_Refusal_Run)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^Client_Refusal_Run)data
+			client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(spawn(&r, &run.task).kind == .None)
+	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if !finished {
+		_ = cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+	testing.expect_value(t, run.error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, run.http, Http_Error_Kind.Invalid_URL)
+
+	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
+	shutdown(&r)
+	testing.expect_value(t, join(&r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(&r).kind, Error_Kind.None)
+}
+
+// The server side of client_uploads_a_body_of_unknown_length_over_http1:
+// reads the request body whole and answers with it.
+Client_Echo :: struct {
+	body: [256]u8,
+	n:    int,
+}
+
+client_echo_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
+	e := cast(^Client_Echo)r.user
+	if request_closed(r) {
+		free(e)
+		return .Done
+	}
+	if e == nil {
+		e = new(Client_Echo)
+		r.user = e
+	}
+	for {
+		n, error := request_body_read(r, e.body[e.n:])
+		#partial switch error.kind {
+		case .None:
+			e.n += n
+			continue
+		case .Pending:
+			return .Waiting
+		case .Peer_Closed:
+			_ = response_bytes(w, 200, e.body[:e.n])
+		}
+		free(e)
+		r.user = nil
+		return .Done
+	}
+}
+
+Client_Upload_Run :: struct {
+	task:     Task,
+	port:     int,
+	client:   Client,
+	begun:    bool,
+	step:     enum {
+		Begin,
+		Write,
+		Finish,
+		Head,
+		Body,
+		Done,
+	},
+	request:  Http_Request,
+	x:        Client_Exchange,
+	pieces:   []string,
+	piece:    int,
+	sent:     int,
+	trailers: []Http_Header,
+	error:    Error,
+	status:   int,
+	length:   i64,
+	body:     [256]u8,
+	body_n:   int,
+	idle:     bool,
+	done:     sync.Sema,
+}
+
+client_upload_resume :: proc(data: rawptr) -> Resume_Result {
+	run := cast(^Client_Upload_Run)data
+	c := &run.client
+	if !run.begun {
+		run.begun = true
+		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}}).kind == .None)
+	}
+	loop: for run.step != .Done {
+		error: Error
+		switch run.step {
+		case .Begin:
+			run.request = {method = .POST, url = "http://127.0.0.1/echo"}
+			error = client_exchange_begin(c, &run.x, &run.request, -1)
+			run.step = .Write
+		case .Write:
+			if run.piece == len(run.pieces) {
+				run.step = .Finish
+				continue
+			}
+			n: int
+			n, error = client_exchange_write(&run.x, transmute([]u8)run.pieces[run.piece][run.sent:])
+			if error.kind == .None {
+				run.sent += n
+				if run.sent == len(run.pieces[run.piece]) {
+					run.piece, run.sent = run.piece + 1, 0
+				}
+			}
+		case .Finish:
+			if error = client_exchange_finish(&run.x, run.trailers); error.kind == .None {
+				run.step = .Head
+			}
+		case .Head:
+			head: Client_Response
+			if head, error = client_exchange_head(&run.x); error.kind == .None {
+				run.status, run.length = head.status, head.content_length
+				run.step = .Body
+			}
+		case .Body:
+			n: int
+			n, error = client_exchange_read(&run.x, run.body[run.body_n:])
+			run.body_n += n
+			if error.kind == .Peer_Closed {
+				error = {}
+				client_exchange_destroy(&run.x)
+				run.idle = len(c._conns) == 1 && c._conns[0].state == .Idle
+				run.step = .Done
+				_ = client_shutdown(c, {})
+			}
+		case .Done:
+		}
+		#partial switch error.kind {
+		case .None:
+		case .Pending:
+			break loop
+		case:
+			run.error = error
+			client_exchange_destroy(&run.x)
+			run.step = .Done
+			_ = client_shutdown(c, {})
+		}
+	}
+
+	return client_resume(c)
+}
+
+// The unified client sends a body of unknown length over HTTP/1.1 chunked,
+// with a trailer: the server reads it whole, and the connection goes back to
+// the client idle.
+@(test)
+client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}).kind == .None)
+	assert(start(&r).kind == .None)
+
+	site := new(Client_Test_Site)
+	defer free(site)
+	client_test_site_spawn(t, &r, site, client_echo_handler)
+
+	run := new(Client_Upload_Run)
+	defer free(run)
+	run.port = site.port
+	run.pieces = {"hello ", "", "chunked ", "world"}
+	run.trailers = {{"X-Checksum", "abc"}}
+	run.task = {
+		data = run,
+		resume = client_upload_resume,
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return client_cancel(&(cast(^Client_Upload_Run)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^Client_Upload_Run)data
+			client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(spawn(&r, &run.task).kind == .None)
+	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if !finished {
+		_ = cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+	testing.expect_value(t, run.error.kind, Error_Kind.None)
+	testing.expect_value(t, run.status, 200)
+	testing.expect_value(t, run.length, i64(len("hello chunked world")))
+	testing.expect_value(t, string(run.body[:run.body_n]), "hello chunked world")
+	testing.expect(t, run.idle, "the connection went back to the client idle")
+
+	server_shutdown(&site.server, deadline_after(&r, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&site.done, 10 * time.Second), "the server finished")
+	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
+	shutdown(&r)
+	testing.expect_value(t, join(&r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(&r).kind, Error_Kind.None)
 }

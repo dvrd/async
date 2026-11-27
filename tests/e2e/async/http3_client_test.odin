@@ -55,6 +55,9 @@ H3C_Client :: struct {
 	sent:     int,
 	have_head: bool,
 	policy:   int,
+	// Bounds the whole exchange (dial, handshake, upload and download); zero
+	// means 20 seconds.
+	deadline: time.Duration,
 	done:     sync.Sema,
 }
 
@@ -67,10 +70,12 @@ h3c_policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> boo
 }
 
 h3c_dial :: proc(c: ^H3C_Client) -> async.Dial_Config {
+	deadline := c.deadline if c.deadline > 0 else 20 * time.Second
+
 	return {
 		host = "127.0.0.1",
 		port = c.port,
-		deadline = async.deadline_after(c.r, 20 * time.Second),
+		deadline = async.deadline_after(c.r, deadline),
 		address_policy = h3c_policy,
 		policy_user = c,
 		tls = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots},
@@ -280,7 +285,11 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 // h3_exchange_cancel in the middle of a response: its read and write return
 // .Cancelled at once (docs/errors.md row 13), the exchange's failure is the
 // cancel, the listener sees its request reset, and the lane is usable: the
-// next exchange completes on it without resolving the host again.
+// next exchange completes on it without resolving the host again. The
+// cancelled response is /stall, which never finishes: a lane that takes in
+// every waiting datagram can hold, and acknowledge, all of /big before the
+// task reads its first byte, and the listener would then see a request that
+// completed rather than one reset.
 @(test)
 h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -295,7 +304,7 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
 
 	jobs := []H3C_Job {
-		{path = "/big", method = .GET, cancel_after = 1},
+		{path = "/stall", method = .GET, cancel_after = 1},
 		{path = "/hello", method = .GET},
 		{path = "/big", method = .GET},
 	}
@@ -329,8 +338,9 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.resets, 1)
 }
 
-// The server resets a response stream mid-body (its exchange was cancelled):
-// the client's exchange fails .Peer_Reset, not as a malformed response, and
+// The server resets a response stream mid-body (its exchange was cancelled)
+// with H3_INTERNAL_ERROR: the client's exchange fails .Peer_Reset, not as a
+// malformed response, in the capsule's result as in the facade's, and
 // h3_exchange_failure carries the peer's code (docs/errors.md row 11). The
 // request was processed, and the lane serves the next exchange.
 @(test)
@@ -361,6 +371,8 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 		testing.expectf(t, reset.error.kind == .Peer_Reset, "the exchange's Error: %v", reset.error)
 		testing.expectf(t, reset.failure.error.kind == .Peer_Reset, "h3_exchange_failure(...).error: %v", reset.failure)
 		testing.expect_value(t, reset.failure.peer_code, u64(http3.Error_Code.H3_Internal_Error))
+		// The capsule itself reports the reset, not a malformed response.
+		testing.expect_value(t, reset.failure.client, http3.Client_Error.Peer_Reset)
 		testing.expect(t, !reset.failure.not_processed, "the server processed the request")
 		testing.expect(t, !reset.finished, "the body did not end cleanly")
 		hello := &jobs[1]
@@ -425,13 +437,19 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 }
 
 // A zero pool config bounds a response at HTTP_DEFAULT_MAX_BODY_SIZE, never
-// "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity.
+// "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity. The
+// exchange moves 18 MiB, which takes 6 s idle and over a minute on a loaded
+// machine: the client deadline (100 s) sits under the semaphore wait (110 s)
+// and the fail timeout (150 s).
 @(test)
 h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
-	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB}) {
+	// The listener's request timeout sits above the client's deadline, so only
+	// the client bounds the exchange: under load the 9 MiB echo can outlast
+	// H3_DEFAULT_TIMEOUT, and the listener would cancel it (H3_REQUEST_CANCELLED).
+	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 120 * time.Second}) {
 		return
 	}
 	roots: async.Root_Pool
@@ -445,8 +463,9 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	defer h3c_free_jobs(jobs)
 	client := new(H3C_Client)
 	defer free(client)
+	client.deadline = 100 * time.Second
 	h3c_run(client, &app, pool, &roots, jobs)
-	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 90 * time.Second), "the client finished") {
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 110 * time.Second), "the client finished") {
 		j := &jobs[0]
 		testing.expectf(t, j.error.kind == .Capacity, "a 9 MiB response under a zero config: %v %d, %d bytes, %v", j.error, j.status, len(j.received), j.failure)
 		testing.expect(t, len(j.received) <= async.HTTP_DEFAULT_MAX_BODY_SIZE, "no more than the default was read")

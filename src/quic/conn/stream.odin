@@ -440,12 +440,15 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 		}
 		if b.credit_dirty {
 			// A probe after a PTO is not held back by the congestion window.
+			// Credit says nothing of the data waiting to be sent, so it does
+			// not mark the sender application-limited (more_data).
 			req := harness.Emit {
-				space = .Application,
-				ping  = true,
-				probe = c.force_probe,
+				space     = .Application,
+				ping      = true,
+				more_data = true,
+				probe     = c.force_probe,
 			}
-			attach_ack(c, &req, .Application)
+			attach_ack(c, &req, .Application, now)
 			frame: [MAX_DATAGRAM]u8
 			at, ok := encode_ack_if(c, frame[:], 0, req)
 			if ok {
@@ -499,7 +502,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 			more_data = true,
 			probe     = c.force_probe,
 		}
-		attach_ack(c, &req, .Application)
+		attach_ack(c, &req, .Application, now)
 		frame: [MAX_DATAGRAM]u8
 		at, ok := encode_ack_if(c, frame[:], 0, req)
 		if !ok {
@@ -517,6 +520,9 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 				n = room
 				fin = false
 			}
+			// The sender is application-limited once the stream has nothing
+			// buffered past this packet.
+			req.more_data = off + n < b.n
 			payload: [MAX_DATAGRAM]u8
 			win_read(c, &b, .Send, b.send_base + u64(off), payload[:n])
 			at, ok = encode_stream(frame[:], at, b.id, b.send_base + u64(off), payload[:n], fin)
@@ -556,7 +562,7 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) 
 		ping  = true,
 		probe = c.force_probe,
 	}
-	attach_ack(c, &req, .Application)
+	attach_ack(c, &req, .Application, now)
 	frame: [64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if !ok || len(frame) - at < 9 {
@@ -607,12 +613,14 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Err
 	if !c.max_data_dirty && c.max_streams_dirty == {} || !journal_room(c) {
 		return 0, .None, false
 	}
+	// Like stream credit, the limits leave application-limited as it is.
 	req := harness.Emit {
-		space = .Application,
-		ping  = true,
-		probe = c.force_probe,
+		space     = .Application,
+		ping      = true,
+		more_data = true,
+		probe     = c.force_probe,
 	}
-	attach_ack(c, &req, .Application)
+	attach_ack(c, &req, .Application, now)
 	frame: [96]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if ok && c.max_data_dirty {
@@ -1296,6 +1304,8 @@ Parsed :: struct {
 	ack_ecn:                                       bool,
 	ecn_counts:                                    ecn.Counts,
 	ack_largest, ack_smallest:                     u64,
+	// The ACK Delay field as received, before the peer's exponent scales it.
+	ack_delay:                                     u64,
 	ack_ranges:                                    [65][2]u64,
 	ack_n:                                         int,
 	max_stream_data:                               bool,
@@ -1342,7 +1352,10 @@ put_varint :: proc(dst: []u8, at: int, value: u64) -> (int, bool) {
 	return at + n, true
 }
 
-encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64) -> (int, bool) {
+// encode_ack writes one ACK frame for largest down to smallest. delay is the ACK
+// Delay field as sent: microseconds scaled down by our ack_delay_exponent
+// (ack_delay_field).
+encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64, delay: u64 = 0) -> (int, bool) {
 	at := start
 	if largest < smallest || at >= len(dst) {
 		return at, false
@@ -1354,7 +1367,7 @@ encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64) -> (int, bool)
 	if !ok {
 		return at, false
 	}
-	at, ok = put_varint(dst, at, 0)
+	at, ok = put_varint(dst, at, delay)
 	if !ok {
 		return at, false
 	}
@@ -1540,9 +1553,9 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 					return {}, false
 				}
 			}
-			_ = delay
 			if first_ack {
 				parsed.ack = true
+				parsed.ack_delay = delay
 				parsed.ack_ecn = kind == 0x03
 				parsed.ecn_counts = counts
 				parsed.ack_largest = largest

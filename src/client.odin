@@ -473,8 +473,8 @@ client_destroy :: proc(c: ^Client) {
 }
 
 // Begins request on c. x is the caller's zeroed exchange. content_length is
-// the body's length, -1 when unknown (HTTP/1.1 then takes no body: a GET or
-// HEAD sends none, any other method is .Unsupported there); the body is
+// the body's length, -1 when unknown (HTTP/1.1 then sends it chunked; a GET
+// or HEAD sends none); the body is
 // pushed with client_exchange_write and ended with client_exchange_finish
 // (also for a request without one). request.body and request.trailers must be
 // empty; request is borrowed until client_exchange_destroy. A nonzero
@@ -515,6 +515,10 @@ client_exchange_begin :: proc(
 		return {kind = .Closed}
 	}
 	url, parsed := http_api.url_parse(request.url)
+	if parsed.kind == .None && http_api.url_is_websocket(url) {
+		// A WebSocket URL parses, but it is not an HTTP request.
+		parsed = {kind = .Invalid_URL}
+	}
 	if parsed.kind != .None {
 		// client_exchange_failure(x).http says what is wrong with the URL.
 		return client_begin_failed(x, {kind = .Invalid_Config}, {http = parsed})
@@ -597,9 +601,10 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 	return n, error
 }
 
-// Ends the request body, with trailers (HTTP/2 and HTTP/3 only; HTTP/1.1
-// returns .Unsupported for them). .Pending: client_resume moves the body on;
-// retry on a later resume.
+// Ends the request body, with trailers. HTTP/1.1 sends trailers only after a
+// chunked body (content_length -1); after one of a known length it returns
+// .Unsupported for them. .Pending: client_resume moves the body on; retry on
+// a later resume.
 client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error {
 	if error := client_exchange_check(x); error.kind != .None {
 		return error
@@ -1403,9 +1408,9 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 	case .Closing:
 		error := stream_close(&conn.stream, conn.deadline)
 		if error.kind == .Pending {
-			result, failed := server_stream_wait(c._runtime, &conn.stream)
+			waited, failed := server_stream_wait(c._runtime, &conn.stream)
 			if failed.kind == .None {
-				return result, false
+				return waited, false
 			}
 			// The close cannot be waited for: abort it.
 			stream_abort(&conn.stream)
@@ -1413,11 +1418,11 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 		conn.state = .Quiesce
 		fallthrough
 	case .Quiesce:
-		result := stream_teardown(&conn.stream)
-		if result == .Done {
+		torn := stream_teardown(&conn.stream)
+		if torn == .Done {
 			return .Yield, true
 		}
-		return result, false
+		return torn, false
 	}
 
 	return .Waiting, false

@@ -104,6 +104,42 @@ h2_goaway_state :: proc(t: ^testing.T) {
 	assert(connection_reap(&c, first).kind == .None && connection_destroy(&c).kind == .None)
 }
 
+// Without the barrier the shutdown sends one GOAWAY with the last stream
+// processed and no PING, and completes without any answer from the peer.
+@(test)
+h2_shutdown_without_barrier :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	defer connection_destroy(&c)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	assert(connection_shutdown_begin(&c, barrier = false).kind == .None)
+	fields := test_send_fields()
+	_, denied := connection_open(&c, fields[:], true)
+	testing.expect_value(t, denied.kind, Error_Kind.Closed)
+	capture: Test_Receive_Capture
+	test_lifecycle_pump(t, &c, &capture, false)
+	stats, _ := connection_shutdown_status(&c)
+	testing.expect_value(t, stats.phase, Shutdown_Phase.Complete)
+	testing.expect_value(t, stats.last_stream_id, u32(0))
+	goaways, pings := 0, 0
+	at := 0
+	for at + 9 <= capture.output_n {
+		wire := capture.output[at:capture.output_n]
+		n := int(wire[0]) << 16 | int(wire[1]) << 8 | int(wire[2])
+		switch wire[3] {
+		case 7:
+			goaways += 1
+			testing.expect_value(t, u32(wire[9]) << 24 | u32(wire[10]) << 16 | u32(wire[11]) << 8 | u32(wire[12]), u32(0))
+		case 6:
+			pings += 1
+		}
+		at += 9 + n
+	}
+	testing.expect_value(t, goaways, 1)
+	testing.expect_value(t, pings, 0)
+}
+
 @(test)
 idle_feed_stops_after_quiescent_shutdown_scan :: proc(t: ^testing.T) {
 	c: Connection

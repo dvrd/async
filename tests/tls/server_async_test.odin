@@ -318,6 +318,10 @@ tcp_test_establish :: proc(
 	a: ^TCP_Test_Audit,
 	store: ^credential_store.Store,
 	bad_finished := false,
+	// Offer early_data with a PSK the server does not know, and send early
+	// (the client's 0-RTT records) right after the ClientHello.
+	offer_early := false,
+	early: []u8 = nil,
 ) -> (
 	write: Record_Protection,
 	read: Record_Protection,
@@ -326,7 +330,11 @@ tcp_test_establish :: proc(
 	tcp_test_init(t, s, stream, a, store)
 	storage: [1024]u8
 	hello, private := flight_test_hello(storage[:])
+	if offer_early {
+		hello, private = tcp_test_early_hello(storage[:])
+	}
 	tcp_test_plain(stream, .Handshake, hello)
+	append(&stream.input, ..early)
 	result: TCP_Test_Result
 	op := Server_Async_Handshake_Operation {
 		callback  = tcp_test_handshake,
@@ -336,6 +344,9 @@ tcp_test_establish :: proc(
 	testing.expect_value(t, result.calls, 0)
 	tcp_test_run(stream)
 	testing.expect_value(t, result.calls, 0)
+	if result.calls != 0 {
+		return
+	}
 	assert(len(stream.output) > 5)
 	size := 5 + (int(stream.output[3]) << 8 | int(stream.output[4]))
 	sh := stream.output[5:size]
@@ -355,6 +366,9 @@ tcp_test_establish :: proc(
 		plain: [MAX_CIPHERTEXT_SIZE]u8
 		kind, body, error := engine_record_open(&server, plain[:], stream.output[at:at + n])
 		assert(error == .None && kind == .Handshake)
+		if at == size && offer_early {
+			testing.expect(t, !tcp_test_extensions_carry(body, 42))
+		}
 		transcript_update(&transcript, body)
 		at += n
 	}
@@ -376,6 +390,66 @@ tcp_test_establish :: proc(
 	record_protection_init(&write, secrets.client_key, secrets.client_iv)
 	record_protection_init(&read, secrets.server_key, secrets.server_iv)
 	return
+}
+
+// flight_test_hello plus psk_key_exchange_modes, early_data and a PSK whose
+// one-byte ticket no server knows: the handshake is a full one.
+tcp_test_early_hello :: proc(dst: []u8) -> ([]u8, [32]u8) {
+	private: [32]u8
+	for &b, i in private[:] {b = u8(i + 1)}
+	public: [32]u8
+	x25519.scalarmult_basepoint(public[:], private[:])
+	share := hello_test_share()
+	copy(share[6:], public[:])
+	base := hello_test_extensions(share[:])
+	signatures := [4]u8{0, 2, 4, 1}
+	modes := [2]u8{1, 1}
+	psk := tcp_test_unknown_psk()
+	extensions: [9]Hello_Test_Extension
+	copy(extensions[:], base[:])
+	extensions[5] = {50, signatures[:]}
+	extensions[6] = {45, modes[:]}
+	extensions[7] = {42, nil}
+	extensions[8] = {41, psk[:]}
+	return hello_test_wire(dst, extensions[:]), private
+}
+
+tcp_test_unknown_psk :: proc() -> [44]u8 {
+	psk: [44]u8
+	psk[0], psk[1], psk[2], psk[3], psk[4] = 0, 7, 0, 1, 'x'
+	psk[9], psk[10], psk[11] = 0, 33, 32
+	return psk
+}
+
+// Whether the first message of a decrypted flight (EncryptedExtensions)
+// carries the extension kind.
+tcp_test_extensions_carry :: proc(flight: []u8, kind: u16) -> bool {
+	assert(len(flight) >= 6 && flight[0] == 8)
+	end := 4 + (int(flight[1]) << 16 | int(flight[2]) << 8 | int(flight[3]))
+	for at := 6; at + 4 <= end; at += 4 + int(hello_u16(flight, at + 2)) {
+		if hello_u16(flight, at) == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// 0-RTT application records of the given plaintext sizes, sealed under a key
+// the server cannot derive; every byte of their plaintext is 0xee.
+tcp_test_early_records :: proc(dst: ^[dynamic]u8, sizes: []int) {
+	key: [16]u8
+	iv: [12]u8
+	for &b in key {b = 0x42}
+	protection: Record_Protection
+	record_protection_init(&protection, key, iv)
+	body: [MAX_PLAINTEXT_SIZE]u8
+	for &b in body {b = 0xee}
+	for size in sizes {
+		wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+		n, e := engine_record_seal(&protection, wire[:], .Application_Data, body[:size])
+		assert(e == .None)
+		append(dst, ..wire[:n])
+	}
 }
 
 @(test)
@@ -1242,4 +1316,202 @@ server_async_abandon_after_a_completed_close_changes_nothing :: proc(t: ^testing
 	engine_server_async_abandon(&s)
 	testing.expect_value(t, a.freed, freed)
 	tcp_test_clean(t, &s, &a)
+}
+
+// RFC 8446 section 4.2.10: a server that does not accept 0-RTT omits early_data
+// from EncryptedExtensions and skips the records it cannot decrypt with the
+// handshake key, up to SERVER_SKIPPED_EARLY_DATA_MAX bytes. None of their
+// plaintext reaches the application, and the handshake completes.
+@(test)
+server_async_skips_early_data_it_does_not_accept :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	early: [dynamic]u8
+	defer delete(early)
+	// Exactly the bound: the last skipped byte is still allowed.
+	tcp_test_early_records(&early, []int{16000, 383, 1})
+	s: Server_Async_Conn
+	writer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, offer_early = true, early = early[:])
+	testing.expect(t, server_async_connection_state(&s).handshake_complete)
+	if !server_async_connection_state(&s).handshake_complete {
+		return
+	}
+	testing.expect(t, !server_async_connection_state(&s).resumed)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_record(&stream, &writer, .Application_Data, transmute([]u8)string("after"))
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "after")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Past the bound, the records that fail to decrypt end the handshake with
+// bad_record_mac; one byte over is enough.
+@(test)
+server_async_early_data_past_the_skip_bound_is_bad_record_mac :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	tcp_test_init(t, &s, &stream, &a, store)
+	storage: [1024]u8
+	hello, _ := tcp_test_early_hello(storage[:])
+	tcp_test_plain(&stream, .Handshake, hello)
+	tcp_test_early_records(&stream.input, []int{16000, 385})
+	r: TCP_Test_Result
+	op := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &r,
+	}
+	testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+	failure := engine_server_async_failure(&s)
+	testing.expect_value(t, failure.kind, Server_Async_Failure_Kind.Record)
+	testing.expect_value(t, failure.protection, Record_Protection_Error.Authentication_Failed)
+	testing.expect_value(t, server_async_alert(failure), 20)
+	testing.expect(t, s._fatal_alert_sent)
+	// The server's flight went out, then the alert under its handshake key.
+	testing.expect_value(t, stream.output[0], 22)
+	last := 0
+	for at := 0; at + 5 <= len(stream.output); at += 5 + int(hello_u16(stream.output[:], at + 3)) {last = at}
+	testing.expect_value(t, stream.output[last], 23)
+	tcp_test_clean(t, &s, &a)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// After a HelloRetryRequest the server has no key to try the 0-RTT records
+// with: it skips application_data records until the second ClientHello, within
+// the same bound, and the handshake goes on (RFC 8446 section 4.2.10).
+@(test)
+server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	modes := [2]u8{1, 1}
+	psk := tcp_test_unknown_psk()
+	offered := []Hello_Test_Extension{{45, modes[:]}, {42, nil}, {41, psk[:]}}
+	retried := []Hello_Test_Extension{{45, modes[:]}, {41, psk[:]}}
+	first, second: [1024]u8
+	ch1 := retry_test_hello(first[:], .X25519, false, offered)
+	ch2 := retry_test_hello(second[:], .X25519, true, retried)
+	for over in ([]bool{false, true}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		tcp_test_plain(&stream, .Handshake, ch1)
+		tcp_test_early_records(&stream.input, []int{16000, 385 if over else 384})
+		tcp_test_plain(&stream, .Handshake, ch2)
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+		tcp_test_run(&stream)
+		// The HelloRetryRequest is the first record either way.
+		testing.expect(t, len(stream.output) > 43)
+		if len(stream.output) <= 43 {
+			engine_server_async_cancel_handshake(&s)
+			tcp_test_run(&stream)
+			tcp_test_close(t, &s, &stream, &a)
+			continue
+		}
+		testing.expect_value(t, stream.output[5], 2)
+		testing.expect_value(t, string(stream.output[11:43]), string(HELLO_RETRY_REQUEST_RANDOM))
+		hrr := 5 + int(hello_u16(stream.output[:], 3))
+		if over {
+			testing.expect_value(t, r.calls, 1)
+			failure := engine_server_async_failure(&s)
+			testing.expect_value(t, failure.protection, Record_Protection_Error.Authentication_Failed)
+			// No keys yet: the bad_record_mac alert is in plaintext.
+			testing.expect_value(t, string(stream.output[hrr:]), "\x15\x03\x03\x00\x02\x02\x14")
+		} else {
+			// The second ClientHello is answered with a ServerHello and the
+			// rest of the flight.
+			testing.expect_value(t, r.calls, 0)
+			testing.expect(t, len(stream.output) > hrr + 6)
+			if len(stream.output) > hrr + 6 {
+				testing.expect_value(t, stream.output[hrr], 22)
+				testing.expect_value(t, stream.output[hrr + 5], 2)
+			}
+			engine_server_async_cancel_handshake(&s)
+			tcp_test_run(&stream)
+		}
+		tcp_test_clean(t, &s, &a)
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
+// An application_data record too short for the tag and the content type
+// cannot decrypt: it ends the handshake with bad_record_mac (RFC 8446 section
+// 5.2) and is never counted as skipped early data, so a run of them cannot
+// lower the count and let more than SERVER_SKIPPED_EARLY_DATA_MAX through.
+// Both skip modes: trial decryption, and after a HelloRetryRequest.
+@(test)
+server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer credential_store.destroy(&store)
+	modes := [2]u8{1, 1}
+	psk := tcp_test_unknown_psk()
+	offered := []Hello_Test_Extension{{45, modes[:]}, {42, nil}, {41, psk[:]}}
+	retried := []Hello_Test_Extension{{45, modes[:]}, {41, psk[:]}}
+	first, second, storage: [1024]u8
+	ch1 := retry_test_hello(first[:], .X25519, false, offered)
+	ch2 := retry_test_hello(second[:], .X25519, true, retried)
+	hello, _ := tcp_test_early_hello(storage[:])
+	for retry in ([]bool{false, true}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		tcp_test_plain(&stream, .Handshake, ch1 if retry else hello)
+		// Were each one-byte record counted as 1 - 17 bytes, these 1000
+		// would make room for 16000 bytes past the bound.
+		for _ in 0 ..< 1000 {
+			append(&stream.input, 23, 3, 3, 0, 1, 0)
+		}
+		tcp_test_early_records(&stream.input, []int{16000, 16000, 385})
+		if retry {
+			tcp_test_plain(&stream, .Handshake, ch2)
+		}
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, 1)
+		failure := engine_server_async_failure(&s)
+		testing.expect_value(t, failure.protection, Record_Protection_Error.Ciphertext_Too_Short)
+		testing.expect_value(t, server_async_alert(failure), 20)
+		testing.expect(t, s._early_skipped >= 0 && s._early_skipped <= SERVER_SKIPPED_EARLY_DATA_MAX)
+		if retry && len(stream.output) > 5 {
+			hrr := 5 + int(hello_u16(stream.output[:], 3))
+			testing.expect_value(t, string(stream.output[hrr:]), "\x15\x03\x03\x00\x02\x02\x14")
+		}
+		tcp_test_clean(t, &s, &a)
+		tcp_test_close(t, &s, &stream, &a)
+	}
 }

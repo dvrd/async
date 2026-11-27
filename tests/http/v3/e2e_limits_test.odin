@@ -173,7 +173,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 				}
 			}
 		} else {
-			testing.expectf(t, result.error == .Protocol, "%d response fields: %v %q status %d", count, result.error, e2e_reason(result), result.status)
+			testing.expectf(t, result.error == .Peer_Reset, "%d response fields: %v %q status %d", count, result.error, e2e_reason(result), result.status)
 		}
 
 		after(t, f, pool, result, "fields", count, 4)
@@ -192,7 +192,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 			testing.expectf(t, first_bad == 0, "response value of %d accepted after %d was refused", size, first_bad)
 			last_ok = size
 		} else {
-			testing.expectf(t, result.error == .Protocol, "response value of %d: %v %q", size, result.error, e2e_reason(result))
+			testing.expectf(t, result.error == .Peer_Reset, "response value of %d: %v %q", size, result.error, e2e_reason(result))
 
 			if first_bad == 0 {
 				first_bad = size
@@ -214,7 +214,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 		if fits {
 			testing.expectf(t, result.error == .None && result.header_count == count, "%d x 1000 response octets: %v %q count %d", count, result.error, e2e_reason(result), result.header_count)
 		} else {
-			testing.expectf(t, result.error == .Protocol, "%d x 1000 response octets: %v %q", count, result.error, e2e_reason(result))
+			testing.expectf(t, result.error == .Peer_Reset, "%d x 1000 response octets: %v %q", count, result.error, e2e_reason(result))
 		}
 
 		after(t, f, pool, result, "fields", count, 1000)

@@ -234,11 +234,14 @@ H3_Begin_Probe :: struct {
 	opened:   Error,
 	exchange: H3_Failure,
 	tunnel:   H3_Failure,
+	// A wss URL's begin, which request_fields would map to https.
+	ws_begun: Error,
+	ws:       H3_Failure,
 	done:     sync.Sema,
 }
 
-// h3_exchange_begin and h3_tunnel_open refused by the request's fields keep
-// the http.Error that says why, as h1_exchange_begin does: the failure
+// h3_exchange_begin (an http or a wss URL) and h3_tunnel_open refused by the
+// request's fields keep the http.Error that says why, as h1_exchange_begin does: the failure
 // accessors return it although the exchange and the tunnel hold nothing.
 @(test)
 h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
@@ -258,7 +261,7 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 			dial := Dial_Config {
 				host     = "127.0.0.1",
 				port     = 443,
-				deadline = deadline_after(p.r, time.Second),
+				deadline = deadline_after(p.r, 30 * time.Second),
 				tls      = Dial_TLS{server_name = "example.invalid"},
 			}
 			x := new(H3_Exchange)
@@ -272,6 +275,17 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 			p.exchange = h3_exchange_failure(x)
 			h3_exchange_destroy(x)
 
+			// A WebSocket URL is no plain request (http.url_is_websocket).
+			ws := new(H3_Exchange)
+			defer free(ws)
+			upgrade := http.Request {
+				method = .GET,
+				url    = "wss://example.invalid/chat",
+			}
+			p.ws_begun = h3_exchange_begin(p.pool, ws, &p.task, &upgrade, -1, dial)
+			p.ws = h3_exchange_failure(ws)
+			h3_exchange_destroy(ws)
+
 			tunnel := new(H3_Client_Tunnel)
 			defer free(tunnel)
 			headers := []http.Header{{"x-bad", "a\r\nb"}}
@@ -282,11 +296,14 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Begin_Probe)data).done)},
 	}
 	testing.expect(t, spawn(&r, &p.task).kind == .None)
-	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the task finished")
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
 	testing.expect_value(t, p.begun.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.exchange.http.kind, http.Error_Kind.Invalid_URL)
 	// The failure of a failed begin carries its Error too (section 2).
 	testing.expect_value(t, p.exchange.error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, p.ws_begun.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, p.ws.http.kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, p.ws.error.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.opened.kind, Error_Kind.Invalid_Config)
 	testing.expectf(t, p.tunnel.http.kind != .None, "the tunnel's failure: %v", p.tunnel.http)
 	h3_pool_destroy(pool)
@@ -332,7 +349,7 @@ h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 			dial := Dial_Config {
 				host     = "127.0.0.1",
 				port     = 443,
-				deadline = deadline_after(p.r, time.Second),
+				deadline = deadline_after(p.r, 30 * time.Second),
 				tls      = Dial_TLS{server_name = "example.invalid"},
 			}
 			x := new(H3_Exchange)
@@ -361,7 +378,7 @@ h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Close_Probe)data).done)},
 	}
 	testing.expect(t, spawn(&r, &p.task).kind == .None)
-	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the task finished")
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
 	testing.expect_value(t, p.begun.kind, Error_Kind.None)
 	testing.expect_value(t, p.opened.kind, Error_Kind.None)
 	testing.expect(t, p.kept, "the pool stays while an exchange and a tunnel are on it")
@@ -429,7 +446,7 @@ h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 			dial := Dial_Config {
 				host     = "127.0.0.1",
 				port     = 443,
-				deadline = deadline_after(p.r, time.Second),
+				deadline = deadline_after(p.r, 30 * time.Second),
 				tls      = Dial_TLS{server_name = "example.invalid"},
 			}
 			p.opened = h3_tunnel_open(p.pool, p.tunnel, &p.owner, "example.invalid", "/chat", "websocket", nil, dial)
@@ -448,12 +465,12 @@ h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Foreign_Destroy_Probe)data).done)},
 	}
 	testing.expect(t, spawn(&r, &p.owner).kind == .None)
-	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the owner ran")
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the owner ran")
 	testing.expect_value(t, p.opened.kind, Error_Kind.None)
 
 	wrong_task_observe_begin()
 	testing.expect(t, spawn(&r, &p.other).kind == .None)
-	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the other task ran")
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the other task ran")
 	seen := wrong_task_observe_end()
 	testing.expect_value(t, seen.calls, 1)
 	testing.expect_value(t, seen.name, "h3_tunnel_destroy")

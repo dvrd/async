@@ -49,7 +49,7 @@ no field fits, the failure struct carries the detail.
 | 15 | Deadline passed (per call, per exchange, handshake, settings, close or write deadline) | `.Timeout` | none | `.Network_Error` (H2 settings timeout), `.Closed` (H2 close/write deadline), request `reset` bool (H2 server request deadline) |
 | 16 | TLS configuration rejected locally (trust roots, credentials, SNI name, ALPN set, `Invalid_Config`) | `.Invalid_Config` | `tls` in the failure struct (`Stream_Failure`, `Client_Failure`, `WS_Failure`) | `{.Network_Error, Protocol_Failed}` in `error_from_tls` and `accept_tls_begin`; detail lost on a failed accept |
 | 17 | TLS certificate or handshake failure (alerts, bad certificate, protocol version, no ALPN overlap) | `.Network_Error` | `network_cause = Connection_Error.Protocol_Failed` **and** `tls` in the failure struct | unchanged kind; the `tls` detail becomes reliable (accept, H3, websocket dial) |
-| 18 | Feature not supported (chunked upload on H1, trailers on H1/H3 responses, extended CONNECT not enabled by the peer, no I/O backend, no `dup` on the platform) | `.Unsupported` | none | `.Invalid_Config` (H3 `.Invalid_Request` from a peer without CONNECT), `.System_Error` (`dup` on Windows) |
+| 18 | Feature not supported (trailers after a Content-Length body on H1 (chunked uploads work since plan 060), trailers on H1/H3 responses, extended CONNECT not enabled by the peer, no I/O backend, no `dup` on the platform) | `.Unsupported` | none | `.Invalid_Config` (H3 `.Invalid_Request` from a peer without CONNECT), `.System_Error` (`dup` on Windows) |
 | 19 | Invalid peer data (malformed frame or head, framing conflict, coding error, truncated body, bad handshake answer) | `.Network_Error` | `network_cause = Connection_Error.Protocol_Failed` **and** the failure's protocol detail (`http`, `engine`, `client`, `decode`, `frame`) | `.Network_Error` with no cause (H2, H3), `.Invalid_Config` (H3 `.Source`), `.Closed` (H3 `.Failed`) |
 | 20 | Transport or system failure | `.Network_Error` / `.System_Error` | `network_cause` / `system_code`, always | the same kinds with the cause dropped (H2 driver, H3 dup, `connection.translate`) |
 | 21 | Internal contract fault (bridge fault, a capsule rejecting what the facade built, an "unreachable" branch) | `.Network_Error` | `network_cause` = the `Connection_Error` naming the fault (`Invalid_Connection`, `Invalid_Operation`, `Invalid_Count`) | `{.Closed, Protocol_Failed}` (bridge fault), `.Invalid_Config` (H3 `.Source`, exchange refusals) |
@@ -473,7 +473,7 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | client 475, 501 | `h3_exchange_write`, `_finish` | `.Invalid_Config` (over / short of `content_length`) | over → `.Invalid_Config`; short → `.Wrong_Phase` |
 | client 1025 | `h3_client_tunnel_reset` | `.Closed` with `client = .Cancelled` | `.Closed`, `client` zero |
 | client 1149 | `h3_target_init` | system roots load failure ignored | `.Invalid_Config` + `tls` (row 16), unless the caller gave roots |
-| client 1286-1298 | `h3_client_error` | `Source`/`Invalid_Request` → `.Invalid_Config`; `Body_Limit` → `.Capacity`; `Network`/`Certificate`/`Protocol`/`Request_Rejected` → `.Network_Error` without cause | `Source` → row 21; `Invalid_Request` → `.Invalid_Config` at begin, `.Unsupported` from a peer without CONNECT; `Certificate` → row 17 (`tls` = `Bad_Certificate`, as client.odin:829-835 does); `Protocol` → row 19; `Request_Rejected` → `.Peer_Reset` + `not_processed`; `Network` → `.Network_Error` + `Invalid_Connection` |
+| client 1286-1298 | `h3_client_error` | `Source`/`Invalid_Request` → `.Invalid_Config`; `Body_Limit` → `.Capacity`; `Network`/`Certificate`/`Protocol`/`Request_Rejected` → `.Network_Error` without cause | `Source` → row 21; `Invalid_Request` → `.Invalid_Config` at begin, `.Unsupported` from a peer without CONNECT; `Certificate` → row 17 (`tls` = `Bad_Certificate`, as client.odin:829-835 does); `Protocol` → row 19; `Request_Rejected` → `.Peer_Reset` + `not_processed`; `Peer_Reset` (any other reset of the response stream, plan 057; before, the capsule reported it as `Protocol`) → `.Peer_Reset` + `peer_code`; `Network` → `.Network_Error` + `Invalid_Connection` |
 | client 1487, 1502 | `h3_exchange_decode` | `.Network_Error` without cause | split as 6.3:426 |
 | client 1685 | `h3_client_tunnel_stream` | stored error returned before the task check | task check first |
 | h3_listener_resume/cancel/destroy, h3_exchange_resume/destroy, h3_tunnel_resume, h3_client_tunnel_attach/wake_at, h3_tunnel_failure | — | no task check | section 4 |
@@ -682,8 +682,18 @@ Fixed later (plan 041, found by plan 039's tests):
   (`Protocol_Failed`); H3_REQUEST_REJECTED keeps `not_processed`. A tunnel
   the peer reset keeps the code in `h3_tunnel_failure`.
 
-Open finding (not investigated): after a graceful GOAWAY (NO_ERROR) from a
-peer that keeps its TCP connection open, the HTTP/2 client takes about 5 s to
-retire, the raw test peer's receive timeout
-(`h2_client_failure_after_a_graceful_goaway_is_peer_closed`): it seems to
-wait for the peer to close rather than close its side.
+Fixed later (plan 047):
+
+- **HTTP/2 client:** after a graceful GOAWAY (NO_ERROR) from a server that
+  keeps its connection open, the client ran the server's two-phase shutdown:
+  GOAWAY, a PING, and the final GOAWAY only once the PING was answered. A
+  server that ignored the PING held the client until it closed (about 5 s
+  against the raw test peer) or until the settings timeout ended the
+  connection as `.Timeout` (10 s); `h2_client_shutdown` waited the same way.
+  The barrier protects streams the peer may be opening, and a server opens
+  none to a client (push is disabled), so the client now sends one GOAWAY
+  (`http2.connection_shutdown_begin` with `barrier = false`) and closes once
+  no exchange is open; after the server's GOAWAY its failure is
+  `.Peer_Closed`. (Plan 062 later gave the HTTP/2 server the same single
+  GOAWAY with no PING barrier, as Go's server does: both roles now shut down
+  that way.)

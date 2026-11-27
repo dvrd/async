@@ -22,39 +22,19 @@ Before v1.0.0 any release may break; [docs/migration.md](docs/migration.md) list
 
 ## A server
 
-A handler runs again on every change of its request and returns `.Waiting`, `.Yield` or `.Done`. It keeps its response in `request.user` until `request_closed`. The complete program is [examples/server/main.odin](examples/server/main.odin); this is its handler:
+A handler runs again on every change of its request and returns `.Waiting`, `.Yield` or `.Done`. A fixed answer takes one call: `response_bytes` (or `response_text`) copies the status, headers and body, the server owns the response until it is sent, and the handler returns `.Done` at once. The complete program is [examples/server/main.odin](examples/server/main.odin); this is its handler:
 
 ```odin
 handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
-	state := cast(^Request)r.user
-	if async.request_closed(r) {
-		if state != nil {
-			async.exchange_destroy(&state.exchange)
-			free(state)
-			r.user = nil
-		}
-		return .Done
-	}
-	if state == nil {
-		state = new(Request)
-		r.user = state
-	}
-	if state.answered {
-		return .Waiting
-	}
 	body := fmt.tprintf("hello %s\n", async.request_path(r))
-	if async.response_exchange_init(w, &state.exchange).kind != .None {
-		return .Done
-	}
-	async.exchange_respond(&state.exchange, {status = 200, content_length = i64(len(body))})
-	chunk, _ := async.owned_copy_bounded(transmute([]u8)body, len(body))
-	async.exchange_submit(&state.exchange, &chunk)
-	async.exchange_finish(&state.exchange)
-	async.response_send(w, &state.exchange)
-	state.answered = true
-	return .Waiting
+	// The body is copied and the server sends it: the handler is done. On an
+	// error nothing was answered, and .Done answers 500 or resets the stream.
+	_ = async.response_text(w, 200, body)
+	return .Done
 }
 ```
+
+A handler that streams its body or reads the request first keeps its state in `request.user` and its `Exchange_Body` alive until `request_closed`: `response_exchange_init`, `exchange_respond`, `exchange_submit`, `exchange_finish` and `response_send`, then `exchange_destroy` once the request closed.
 
 `server_begin` runs on the server's task. Leave `Server_Config.tls` nil for cleartext HTTP/1.1; with a credential store from `credential_store_from_pem` and `protocols = {.HTTP1, .H2, .H3}` the same handler serves all three versions at one port.
 

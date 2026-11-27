@@ -26,6 +26,8 @@ import "core:time"
 import async "shared:async"
 import http "shared:async/http"
 import exchange "shared:async/http/exchange"
+import hpack "shared:async/http/hpack"
+import http2 "shared:async/http/v2"
 import websocket "shared:async/websocket"
 
 WSE_MAX_CONNECTIONS :: 8
@@ -728,21 +730,14 @@ wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 	return string(out), string(err), run_error == nil && run_state.exited && run_state.exit_code == 0
 }
 
-WSE_DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
-
 // curl's ws:// client (a second independent HTTP/1.1 client) reads the
 // greeting the facade server sends, and the server's Close ends it.
 @(test)
 ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := os.get_env("ASYNC_CURL", context.temp_allocator)
-	if curl == "" {
-		curl = WSE_DEFAULT_CURL
-	}
-	if !os.exists(curl) {
-		log_skip := fmt.tprintf("no curl at %s", curl)
-		testing.expectf(t, false, "%s (set ASYNC_CURL)", log_skip)
+	curl, has_curl := interop_curl(t, .Curl_WebSocket)
+	if !has_curl {
 		return
 	}
 	allocator := runtime.heap_allocator()
@@ -794,6 +789,8 @@ WSE_H2_Server :: struct {
 	accepts: int,
 	// Requests that closed with a reset.
 	resets:  int,
+	// When the task retired (on_done).
+	retired: time.Tick,
 	done:    sync.Sema,
 }
 
@@ -882,6 +879,8 @@ WSE_H2_Client :: struct {
 	session_done: bool,
 	error:        async.Error,
 	seen:         WSE_Seen,
+	// When the task retired (on_done).
+	retired:      time.Tick,
 	finished:     sync.Sema,
 }
 
@@ -983,6 +982,7 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 			if c.dialing {
 				async.stream_destroy(&c.stream)
 			}
+			c.retired = time.tick_now()
 			sync.post(&c.finished)
 		},
 	}
@@ -1008,6 +1008,7 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 			if s.begun {
 				async.stream_destroy(&s.stream)
 			}
+			s.retired = time.tick_now()
 			sync.post(&s.done)
 		},
 	}
@@ -1058,7 +1059,10 @@ ws_h2_facade_client_against_facade_server :: proc(t: ^testing.T) {
 // A websocket session over HTTP/2 that closes cleanly on both sides (Close
 // frames exchanged) ends its stream with END_STREAM both ways: the client's
 // h2_exchange_destroy right after the session ended never resets it, and the
-// server's request never shows a reset. Twenty runs, since it is a race.
+// server's request never shows a reset. Twenty runs, since it is a race: the
+// client closes the connection right after its END_STREAM, its socket answers
+// the server's late frames with a TCP reset, and a loaded server could fail a
+// write before it read that END_STREAM (it now reads on, h2_driver_write_lost).
 @(test)
 ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -1087,6 +1091,141 @@ ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
 		free(client, allocator)
 	}
 	log.infof("clean websocket closes over HTTP/2: %d of 20 requests reset", resets)
+}
+
+// A websocket session over HTTP/2 that closes cleanly, then the client's
+// GOAWAY and close: the server connection retires promptly after the client
+// (h2_expect_close_gaps), twenty times over.
+@(test)
+ws_h2_server_retires_promptly_after_the_client_closes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	gaps: [20]time.Duration
+	for &gap, run in gaps {
+		r := wse_runtime()
+		server := new(WSE_H2_Server, allocator)
+		server.config = {max_frame_bytes = WSE_FRAME}
+		client := new(WSE_H2_Client, allocator)
+		client.config = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&client.seen)}
+		client.seen.close_after = 3
+		client.script = true
+		wse_h2_run(t, r, server, client)
+		wse_end_runtime(t, r)
+
+		testing.expectf(t, client.error.kind == .None, "run %d: the client ran: %v", run, client.error)
+		testing.expectf(t, server.seen.closed && server.seen.close.clean, "run %d: the server closed cleanly: %v", run, server.seen.close)
+		gap = max(time.tick_diff(client.retired, server.retired), 0)
+		wse_seen_free(&client.seen)
+		wse_seen_free(&server.seen)
+		free(server, allocator)
+		free(client, allocator)
+	}
+	h2_expect_close_gaps(t, "websocket over HTTP/2", gaps[:])
+}
+
+// A raw HTTP/2 client (the engine over a socket, http2_server_test.odin's
+// H2E_Client) opens a websocket, exchanges Close frames with the facade server
+// and gets the server's END_STREAM, then closes the connection without
+// sending its own END_STREAM. The connection ends under the request, which
+// closes reset, and the server's session still reports the close it
+// completed: clean, 1000 both ways. Before the fix the connection's end
+// reached the handler before the tunnel's step: the handler destroyed the
+// session, which never reported a close at all (a peer's RST_STREAM already
+// went through the step first).
+@(test)
+ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	r := wse_runtime()
+	server := new(WSE_H2_Server, allocator)
+	defer free(server, allocator)
+	server.config = {max_frame_bytes = WSE_FRAME, ping_interval = -1}
+
+	listener, port := loopback_listener()
+	cl: H2E_Client
+	h2e_client_init(&cl, port)
+	socket, _, accept_error := net.accept_tcp(listener)
+	net.close(listener)
+	assert(accept_error == nil)
+	server.task = {
+		data      = server,
+		resume    = wse_h2_server_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			s := cast(^WSE_H2_Server)data
+			if s.serving {
+				return async.h2_server_cancel(&s.server)
+			}
+			return .Done
+		},
+		on_done   = proc(data: rawptr) {
+			s := cast(^WSE_H2_Server)data
+			if s.serving {
+				async.h2_server_destroy(&s.server)
+			}
+			if s.begun {
+				async.stream_destroy(&s.stream)
+			}
+			sync.post(&s.done)
+		},
+	}
+	assert(async.register(r, &server.task).kind == .None)
+	adopted: async.Error
+	server.socket, adopted = async.adopt(r, &server.task, socket)
+	assert(adopted.kind == .None)
+	assert(async.wake(r, &server.task))
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		if send, _, _ := http2.connection_connect_protocol(&cl.c); send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	authority := fmt.tprintf("127.0.0.1:%d", port)
+	fields := [?]hpack.Field {
+		{":method", "CONNECT", false},
+		{":protocol", "websocket", false},
+		{":scheme", "http", false},
+		{":path", "/echo", false},
+		{":authority", authority, false},
+		{"sec-websocket-version", "13", false},
+		{"origin", "http://127.0.0.1", false},
+	}
+	handle, opened := http2.connection_open(&cl.c, fields[:], false)
+	testing.expect_value(t, opened.kind, http2.Error_Kind.None)
+	st := &cl.streams[0]
+	st^ = {handle = handle}
+	cl.count = 1
+	testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "the server answered the CONNECT")
+	testing.expect_value(t, st.status, 200)
+
+	// Close 1000, masked with a zero key (RFC 6455 section 5.3).
+	testing.expect(t, h2e_client_send(&cl, st, "\x88\x82\x00\x00\x00\x00\x03\xe8", false), "sent Close")
+	closed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+		return st.ended || st.reset
+	}
+	testing.expect(t, h2e_client_until(&cl, st, closed), "the server ended its side")
+	testing.expect(t, st.ended && !st.reset, "with END_STREAM")
+	testing.expectf(t, string(st.data[:]) == "\x88\x02\x03\xe8", "after its Close 1000: %v", st.data[:])
+	// The connection ends with the client's END_STREAM never sent.
+	h2e_client_destroy(&cl)
+
+	if !sync.sema_wait_with_timeout(&server.done, 30 * time.Second) {
+		testing.expect(t, false, "the server retired")
+		async.cancel(r, &server.task)
+		_ = sync.sema_wait_with_timeout(&server.done, 10 * time.Second)
+	}
+	wse_end_runtime(t, r)
+
+	testing.expect_value(t, server.accepts, 1)
+	testing.expect_value(t, server.resets, 1)
+	testing.expectf(t, server.seen.closed, "the server's session reported its close: %v", server.seen.close)
+	testing.expectf(t, server.seen.close.clean, "a clean one: %v", server.seen.close)
+	testing.expectf(t, server.seen.close.reason == .Peer_Close, "the peer closed: %v", server.seen.close)
+	testing.expectf(t, server.seen.close.code == 1000 && server.seen.close.peer_code == 1000, "1000 both ways: %v", server.seen.close)
+	wse_seen_free(&server.seen)
 }
 
 // An HTTP/2 server session with nothing to read times out by itself: the
@@ -1359,4 +1498,28 @@ ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	testing.expectf(t, elapsed >= 300 * time.Millisecond && elapsed < 20 * time.Second, "after the idle timeout: %v", elapsed)
 	wse_seen_free(&client.seen)
 	wse_seen_free(&server.seen)
+}
+
+// ws_config_resolve, WS_MAX_TIMEOUT and ws_end_error are public: a consumer
+// validates its own configuration and turns an ended session into an Error.
+@(test)
+ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
+	config, valid := async.ws_config_resolve({})
+	testing.expect(t, valid)
+	testing.expect_value(t, config.idle_timeout, async.WS_DEFAULT_IDLE_TIMEOUT)
+	testing.expect_value(t, config.ping_interval, async.WS_DEFAULT_IDLE_TIMEOUT / 2)
+
+	_, at_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT})
+	testing.expect(t, at_limit)
+	_, over_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT + time.Second})
+	testing.expect(t, !over_limit)
+
+	s: async.WS_Session
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Closed)
+	s._close.reason = .Peer_Close
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Peer_Closed)
+	s._close.reason = .Timeout
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Timeout)
+	s._close.error = {kind = .Network_Error}
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Network_Error)
 }

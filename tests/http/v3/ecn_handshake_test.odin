@@ -1,5 +1,6 @@
 package http3
 import "core:testing"
+import "shared:async/quic/conn"
 import ecn "shared:async/quic/ecn"
 
 @(test)
@@ -83,4 +84,49 @@ handshake_ecn_three_pto_probe_timeout_is_unmarked :: proc(t: ^testing.T) {
 	testing.expect_value(t, handshake_ecn_mark(&h, 0), .ECT_0)
 	handshake_ecn_tick(&h, 3100, 1000)
 	testing.expect_value(t, handshake_ecn_mark(&h, 0), .Not_ECT)
+}
+
+// The connection that adopts the handshake numbers the Handshake space on
+// from where the handshake stopped, and the peer's ACKs there count every
+// packet of the space: it takes over what the handshake sent and received, so
+// a late Handshake ACK that reports the handshake's packets is accepted. It
+// failed validation before (counts above what the connection had sent), and
+// a connection marked by a relay then ignored the CE marks that followed.
+@(test)
+handshake_ecn_adopt_carries_the_handshake_spaces :: proc(t: ^testing.T) {
+	h: Handshake_ECN
+	handshake_ecn_init(&h, true, true)
+	for pn in 0 ..< 3 {
+		handshake_ecn_sent(&h, 1, u64(pn), handshake_ecn_mark(&h, 1))
+	}
+	handshake_ecn_sent(&h, 0, 0, handshake_ecn_mark(&h, 0))
+	handshake_ecn_receive(&h, 1, 0, {ecn = .ECT_0, ecn_valid = true})
+	handshake_ecn_receive(&h, 1, 1, {ecn = .CE, ecn_valid = true})
+
+	transport := new(conn.Connection)
+	defer free(transport)
+	conn.ecn_enable(transport, true, 0)
+	handshake_ecn_adopt(&h, transport)
+	testing.expect_value(t, transport.ecn.sender.spaces[0].sent, ecn.Counts{ect0 = 1})
+	testing.expect_value(t, transport.ecn.sender.spaces[1].sent, ecn.Counts{ect0 = 3})
+	testing.expect_value(t, transport.ecn.received[1], ecn.Counts{ect0 = 1, ce = 1})
+	testing.expect(t, transport.ecn.receive_valid[1], "the adopted Handshake ACKs carry ECN counts")
+	testing.expect(t, !transport.ecn.receive_valid[2], "the application space starts empty")
+	testing.expect_value(t, transport.ecn.sender.state, ecn.State.Testing)
+
+	// The connection sends one Handshake packet of its own, then reads a
+	// Handshake ACK of the handshake's first two packets: two ECT(0) counted.
+	ecn.sent(&transport.ecn.sender, 1, .ECT_0)
+	f := ecn.validate(&transport.ecn.sender, 1, 1, {}, true, {ect0 = 2})
+	testing.expect(t, f.accepted && !f.disabled, "the late Handshake ACK is valid")
+	testing.expect_value(t, transport.ecn.sender.state, ecn.State.Testing)
+
+	// Without the handshake's accounting the same ACK reports more packets
+	// than the connection sent.
+	fresh := new(conn.Connection)
+	defer free(fresh)
+	conn.ecn_enable(fresh, true, 0)
+	ecn.sent(&fresh.ecn.sender, 1, .ECT_0)
+	f = ecn.validate(&fresh.ecn.sender, 1, 1, {}, true, {ect0 = 2})
+	testing.expect(t, f.disabled, "a connection that starts the space over fails it")
 }

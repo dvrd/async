@@ -32,7 +32,6 @@ H2E_CONNS :: 8
 // /refused answers this many bytes, an allocation size h2e_refusing_allocator
 // refuses: the server cannot copy the body into a DATA frame.
 H2E_REFUSED_BYTES :: 4321
-H2E_DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
 
 H2E_Route :: enum {
 	Unknown,
@@ -739,17 +738,6 @@ h2e_step :: proc(t: ^async.H2_Tunnel, user: rawptr) -> async.Resume_Result {
 
 // --- curl ---
 
-h2e_curl :: proc() -> string {
-	if value, found := os.lookup_env("HTTP2_TEST_CURL", context.temp_allocator); found && value != "" {
-		return value
-	}
-	if os.exists(H2E_DEFAULT_CURL) {
-		return H2E_DEFAULT_CURL
-	}
-
-	return "curl"
-}
-
 h2e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 	state, stdout, stderr, err := os.process_exec({command = command}, context.temp_allocator)
 	if err != nil || !state.exited {
@@ -766,9 +754,8 @@ h2e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) 
 @(test)
 h2_server_serves_curl :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	curl := h2e_curl()
-	exit, version, ran := h2e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
 		return
 	}
 	work, made := os.make_directory_temp("", "async-h2-curl-*", context.temp_allocator)
@@ -853,6 +840,8 @@ H2E_Client_Stream :: struct {
 	ended:      bool,
 	reset:      bool,
 	reset_code: http2.Error_Code,
+	// The server's GOAWAY left the stream unprocessed (Not_Processed_Event).
+	not_processed: bool,
 }
 
 H2E_Client :: struct {
@@ -864,6 +853,15 @@ H2E_Client :: struct {
 	eof:     bool,
 	failed:  bool,
 	goaway:  bool,
+	// A send failed: nothing more is written, but what the server sent
+	// before is still read, up to its end. read_error is the failed read
+	// that ended the input instead of the server's end, such as a reset.
+	write_failed: bool,
+	read_error:   net.Network_Error,
+	// GOAWAY frames the server sent, and the last one's stream ID and code.
+	goaways:     int,
+	goaway_last: u32,
+	goaway_code: http2.Error_Code,
 	streams: [4]H2E_Client_Stream,
 	count:   int,
 }
@@ -930,6 +928,12 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 			}
 		case http2.Goaway_Event:
 			cl.goaway = true
+			cl.goaways += 1
+			cl.goaway_last, cl.goaway_code = value.last_stream_id, value.code
+		case http2.Not_Processed_Event:
+			if st := h2e_client_find(cl, value.stream); st != nil {
+				st.not_processed = true
+			}
 		case http2.Terminal_Event:
 			cl.failed = true
 		}
@@ -943,7 +947,7 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 // nothing moved.
 h2e_client_pump :: proc(cl: ^H2E_Client) {
 	progress := false
-	for {
+	for !cl.write_failed {
 		view, ok := http2.connection_output_front(&cl.c)
 		if !ok {
 			break
@@ -951,8 +955,10 @@ h2e_client_pump :: proc(cl: ^H2E_Client) {
 		n, error := net.send_tcp(cl.socket, view.bytes)
 		if error != .None {
 			_ = http2.connection_output_advance(&cl.c, view.token, 0)
+			// The server's last frames may still wait to be read: a failed
+			// send ends the writing only.
 			if error != .Would_Block {
-				cl.eof = true
+				cl.write_failed = true
 			}
 			break
 		}
@@ -969,7 +975,7 @@ h2e_client_pump :: proc(cl: ^H2E_Client) {
 				progress = true
 			}
 		} else if error != .Would_Block && error != .Interrupted {
-			cl.eof = true
+			cl.eof, cl.read_error = true, error
 		}
 	}
 	fed := http2.connection_feed(&cl.c, cl.input[cl.at:cl.have], 0)
@@ -1044,7 +1050,9 @@ h2e_client_send :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream, data: string, e
 	return false
 }
 
-// Pumps the client until cond(cl, st) or the timeout.
+// Pumps the client until cond(cl, st) or the timeout. A connection that
+// failed is pumped once more and cond asked again: input read before the
+// failure may still hold what cond waits for.
 h2e_client_until :: proc(
 	cl: ^H2E_Client,
 	st: ^H2E_Client_Stream,
@@ -1053,7 +1061,11 @@ h2e_client_until :: proc(
 ) -> bool {
 	start := time.tick_now()
 	for !cond(cl, st) {
-		if time.tick_since(start) > timeout || cl.failed {
+		if cl.failed {
+			h2e_client_pump(cl)
+			return cond(cl, st)
+		}
+		if time.tick_since(start) > timeout {
 			return false
 		}
 		h2e_client_pump(cl)
@@ -1156,6 +1168,273 @@ h2_server_goaway_drains_open_requests :: proc(t: ^testing.T) {
 	testing.expect(t, h2e_client_until(&cl, drain, closed), "the server closed the connection")
 
 	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A closing server reads out what the client still sends instead of
+// resetting the connection: a client that answers the server's last frames
+// after their end (here with a PING, as it may with a WINDOW_UPDATE or a
+// SETTINGS ACK) reads the whole response, END_STREAM and then a clean end,
+// never a reset that could cost it frames it had not read yet.
+@(test)
+h2_server_close_reads_out_the_peer :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	// /goaway answers and shuts the connection down: it closes once the
+	// response has gone.
+	st := h2e_client_open(&cl, "GET", "/goaway", true)
+	testing.expect(t, st != nil && h2e_client_until(&cl, st, h2e_ended), "the response completed")
+	closed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+		return cl.eof
+	}
+	testing.expect(t, st != nil && h2e_client_until(&cl, st, closed), "the server ended the connection")
+	testing.expectf(t, cl.read_error == nil, "the server reset the connection: %v", cl.read_error)
+	if st != nil {
+		testing.expect_value(t, st.status, 200)
+		testing.expect(t, !st.reset, "not reset")
+		testing.expect_value(t, string(st.data[:]), "hello\n")
+	}
+
+	// A closed socket answers the first PING with a reset within a few
+	// milliseconds on loopback, which fails a later send or read; a server
+	// that reads the PINGs out leaves only the end to read.
+	ping := [17]u8{0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}
+	start := time.tick_now()
+	reset: net.Network_Error
+	for reset == nil && time.tick_since(start) < 200 * time.Millisecond {
+		sent, send_error := net.send_tcp(cl.socket, ping[:])
+		if send_error != nil {
+			reset = send_error
+			break
+		}
+		testing.expect_value(t, sent, len(ping))
+		time.sleep(10 * time.Millisecond)
+		scratch: [64]u8
+		n, error := net.recv_tcp(cl.socket, scratch[:])
+		if error != nil && error != .Would_Block && error != .Interrupted {
+			reset = error
+		}
+		testing.expect_value(t, n, 0)
+	}
+	testing.expectf(t, reset == nil, "the server reset the connection: %v", reset)
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// Our own shutdown, as Go's server does it: one GOAWAY (NO_ERROR) naming the
+// open request, and no PING barrier. A stream the client opened after that
+// GOAWAY left is ignored: the client's engine reports it not processed (the
+// client facade's H2_Failure.not_processed), and its handler never runs. The
+// open request completes, then the server closes the connection.
+@(test)
+h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	drain := h2e_client_open(&cl, "POST", "/drain", false)
+	testing.expect(t, drain != nil, "opened /drain")
+	start := time.tick_now()
+	for !intrinsics.atomic_load(&app.drain_open) && time.tick_since(start) < 10 * time.Second {
+		h2e_client_pump(&cl)
+	}
+	server := h2e_first_server(&app, time.Second)
+	if !testing.expect(t, server != nil && drain != nil, "the request reached its handler") {
+		h2e_client_destroy(&cl)
+		h2e_app_stop(t, &app)
+		end_runtime(t, &r)
+		return
+	}
+	async.h2_server_shutdown(server, async.deadline_after(&r, 10 * time.Second))
+	// The GOAWAY leaves while the client reads nothing; then the client opens
+	// a stream and writes its HEADERS before it reads the GOAWAY.
+	time.sleep(300 * time.Millisecond)
+	late := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, late != nil, "opened a stream after the server's GOAWAY")
+	_ = http2.connection_flush(&cl.c, 0)
+	for {
+		view, ok := http2.connection_output_front(&cl.c)
+		if !ok {
+			break
+		}
+		n, error := net.send_tcp(cl.socket, view.bytes)
+		_ = http2.connection_output_advance(&cl.c, view.token, n if error == .None else 0)
+		if error != .None {
+			break
+		}
+	}
+	answered :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+		return cl.goaway && (st == nil || st.not_processed || st.status != 0 || h2e_ended(cl, st))
+	}
+	testing.expect(t, h2e_client_until(&cl, late, answered), "GOAWAY arrived")
+	if late != nil {
+		testing.expect(t, late.not_processed, "the stream opened after the GOAWAY is not processed")
+		testing.expect_value(t, late.status, 0)
+	}
+	testing.expect_value(t, cl.goaway_last, drain.handle.stream_id)
+	testing.expect_value(t, cl.goaway_code, http2.Error_Code.No_Error)
+
+	testing.expect(t, h2e_client_send(&cl, drain, "drained", true), "body sent after GOAWAY")
+	testing.expect(t, h2e_client_until(&cl, drain, h2e_ended), "the open request completed")
+	testing.expect_value(t, drain.status, 200)
+	testing.expect(t, !drain.reset, "not reset")
+	testing.expect_value(t, string(drain.data[:]), "drained")
+
+	closed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+		return cl.eof
+	}
+	testing.expect(t, h2e_client_until(&cl, drain, closed), "the server closed the connection")
+	testing.expect_value(t, cl.goaways, 1)
+	testing.expect_value(t, intrinsics.atomic_load(&app.handled), 1)
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// --- a raw client that ends the connection ---
+
+// A raw HTTP/2 client over a blocking socket: whole frames, one at a time.
+H2E_Raw :: struct {
+	socket: net.TCP_Socket,
+	input:  [65536]u8,
+	have:   int,
+}
+
+H2E_Raw_Frame :: struct {
+	kind:    u8,
+	flags:   u8,
+	stream:  u32,
+	payload: []u8,
+}
+
+// The next whole frame; false at the end of the connection, on a read error
+// or timeout.
+h2e_raw_frame :: proc(p: ^H2E_Raw) -> (frame: H2E_Raw_Frame, ok: bool) {
+	for {
+		if p.have >= 9 {
+			length := int(p.input[0]) << 16 | int(p.input[1]) << 8 | int(p.input[2])
+			if p.have >= 9 + length {
+				frame.kind, frame.flags = p.input[3], p.input[4]
+				frame.stream = (u32(p.input[5]) & 0x7f) << 24 | u32(p.input[6]) << 16 | u32(p.input[7]) << 8 | u32(p.input[8])
+				frame.payload = make([]u8, length, context.temp_allocator)
+				copy(frame.payload, p.input[9:9 + length])
+				copy(p.input[:], p.input[9 + length:p.have])
+				p.have -= 9 + length
+				return frame, true
+			}
+		}
+		if p.have == len(p.input) {
+			return {}, false
+		}
+		n, error := net.recv_tcp(p.socket, p.input[p.have:])
+		if error != nil || n <= 0 {
+			return {}, false
+		}
+		p.have += n
+	}
+}
+
+h2e_raw_u32 :: proc(b: []u8) -> u32 {
+	return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3])
+}
+
+// A peer's GOAWAY, as Go's server takes it: the peer sends GOAWAY once its
+// request was answered, stays connected and answers no PING. The server sends
+// one GOAWAY (NO_ERROR, last stream ID 1: the request it processed), no PING
+// after it, and with no stream open closes the connection within a second, not at its
+// 5 s close timeout.
+@(test)
+h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+
+	p := new(H2E_Raw, runtime.heap_allocator())
+	defer free(p, runtime.heap_allocator())
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(dialed == nil)
+	p.socket = socket
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	// Preface, empty SETTINGS, and GET /hello on stream 1 (END_STREAM |
+	// END_HEADERS): :method GET (static 2), :scheme http (6), :path and
+	// :authority as literals without indexing.
+	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" +
+		"\x00\x00\x15\x01\x05\x00\x00\x00\x01" +
+		"\x82\x86\x04\x06/hello\x01\x09localhost"
+	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
+	testing.expect(t, send_error == .None && sent == len(hello), "preface, SETTINGS and the request sent")
+
+	settings_ack := "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+	answered := false
+	for !answered {
+		frame, ok := h2e_raw_frame(p)
+		if !ok {
+			break
+		}
+		switch {
+		case frame.kind == 4 && frame.flags & 1 == 0:
+			_, _ = net.send_tcp(socket, transmute([]u8)settings_ack)
+		case frame.stream == 1 && (frame.kind == 0 || frame.kind == 1) && frame.flags & 1 != 0:
+			answered = true
+		}
+	}
+	testing.expect(t, answered, "the request was answered")
+
+	goaway := "\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	_, _ = net.send_tcp(socket, transmute([]u8)goaway)
+	start := time.tick_now()
+	// PINGs after the server's GOAWAY: the barrier's. One before it may check
+	// that the peer saw the closed stream's last frame, which is not a barrier.
+	goaways, pings, early_pings: int
+	last, code: u32 = max(u32), max(u32)
+	for {
+		frame, ok := h2e_raw_frame(p)
+		if !ok {
+			break
+		}
+		switch frame.kind {
+		case 7:
+			goaways += 1
+			last, code = h2e_raw_u32(frame.payload[0:4]) & 0x7fffffff, h2e_raw_u32(frame.payload[4:8])
+		case 6:
+			if frame.flags & 1 == 0 {
+				if goaways > 0 {
+					pings += 1
+				} else {
+					early_pings += 1
+				}
+			}
+		case 4:
+			if frame.flags & 1 == 0 {
+				_, _ = net.send_tcp(socket, transmute([]u8)settings_ack)
+			}
+		}
+	}
+	closed := time.tick_since(start)
+	net.close(socket)
+	log.infof("the server closed %v after the peer's GOAWAY (PINGs before its GOAWAY: %d)", closed, early_pings)
+	testing.expect_value(t, goaways, 1)
+	testing.expect_value(t, last, u32(1))
+	testing.expect_value(t, code, u32(0))
+	testing.expect_value(t, pings, 0)
+	testing.expectf(t, closed < time.Second, "the server closed %v after the peer's GOAWAY", closed)
+
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 }
@@ -1375,9 +1654,8 @@ h2_server_answers_after_deferred_work :: proc(t: ^testing.T) {
 @(test)
 h2_server_serves_over_tls :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	curl := h2e_curl()
-	exit, version, ran := h2e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
 		return
 	}
 	allocator := runtime.heap_allocator()
@@ -1736,9 +2014,8 @@ H2E_Curl_Job :: struct {
 @(test)
 h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	curl := h2e_curl()
-	exit, version, ran := h2e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP2"), "%s is a curl with HTTP/2 (set HTTP2_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
 		return
 	}
 	allocator := runtime.heap_allocator()

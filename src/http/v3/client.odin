@@ -47,6 +47,11 @@ Client_Error :: enum {
 	Cancelled,
 	Capacity,
 	Request_Rejected,
+	// The server reset the response stream with a code other than
+	// H3_REQUEST_REJECTED (client_result's reset_code holds it): the request
+	// may have been processed. Not a malformed response (RFC 9114 sections
+	// 4.1.1 and 8.1).
+	Peer_Reset,
 }
 
 Header_Offset :: struct {
@@ -150,6 +155,8 @@ Client_Stream :: struct {
 Client :: struct {
 	idle:                                                                         clock.State,
 	peer_idle_ms, peer_ack_delay_ms:                                              u64,
+	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
+	peer_ack_delay_exponent:                                                      u64,
 	last_timing:                                                                  conn.Timing_Stats,
 	initial_at:                                                                   int,
 	received_bytes:                                                               u64,
@@ -290,6 +297,8 @@ Client :: struct {
 	saw_odcid:                                                                    bool,
 	// The lane's socket is non-blocking (Pool_Config.nonblocking).
 	nonblocking:                                                                  bool,
+	// client_pump is taking in a batch of datagrams and drives after it.
+	ingest_batch:                                                                 bool,
 	// The last client_pump found the socket empty (or did not read it).
 	recv_idle:                                                                    bool,
 	// An Upload_Source.next reported End.
@@ -353,13 +362,20 @@ pool_pick :: proc(
 			continue
 		}
 
-		if c != nil &&
-		   !c.dead &&
-		   client_timing_tick(c) &&
-		   c.authed &&
-		   client_accepts_new(c) &&
-		   client_stream_budget(c) {
+		alive := c != nil && !c.dead && client_timing_tick(c)
+		stale := alive && client_idle_stale(c, transport_now())
+
+		if alive && !stale && c.authed && client_accepts_new(c) && client_stream_budget(c) {
 			return i, true
+		}
+
+		// A lane quiet for the negotiated idle timeout may be gone at its peer
+		// (client_idle_stale). One no tunnel or holder needs is closed now, its
+		// CONNECTION_CLOSE releasing the connection if the peer still holds it,
+		// and gives its slot to its successor; another is drained below.
+		if stale && slot.holds == 0 && !client_has_tunnels(c) {
+			client_close(c)
+			_ = client_fail(c, .Deadline, "idle timeout")
 		}
 
 		// A lane of this origin that is gone gives its slot to its successor,
@@ -525,7 +541,7 @@ pool_lookup :: proc(
 			continue
 		}
 
-		if client_idle_expired(c, now) {
+		if client_idle_expired(c, now) || client_idle_stale(c, now) {
 			continue
 		}
 
@@ -551,6 +567,40 @@ client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
 	}
 
 	return clock.expired(&c.idle, 1000, now)
+}
+
+// Whether a lane has been quiet long enough that its peer may have discarded
+// it, so that a new request must not be given to it. RFC 9000 10.1 gives each
+// end an idle period of max(negotiated, 3 x PTO), each with its own PTO: a
+// client whose RTT estimate is inflated (a loaded machine delays its reads)
+// still holds a lane its peer dropped at the negotiated timeout, and a request
+// sent on it is answered by nothing and waits out its budget. The limit is the
+// negotiated timeout less the peer's max_ack_delay, a margin for the peer
+// having last heard from this end a little before this end last heard from it
+// (at most half the timeout). The connection's own idle timer keeps the PTO
+// floor (client_timing_tick); this only decides what a new request reuses.
+client_idle_stale :: proc(c: ^Client, now: i64) -> bool {
+	if c == nil {
+		return false
+	}
+
+	state := &c.idle
+	margin: i64 = 0
+
+	if c.adopted || c.early_started {
+		state = &c.transport.idle
+		margin = max(c.transport.model.max_ack_delay, 0)
+	}
+
+	negotiated := clock.negotiated(state)
+
+	if negotiated == 0 || negotiated > u64(max(i64)) {
+		return false
+	}
+
+	limit := max(i64(negotiated) - margin, i64(negotiated) / 2)
+
+	return now - state.last_activity >= limit
 }
 
 pool_close :: proc(pool: ^Pool) {
@@ -999,6 +1049,8 @@ client_start_open :: proc(
 	}
 	_ = clock.configure(&c.idle, idle_config_ms(idle_config), 0, transport_now())
 	c.peer_ack_delay_ms = 25
+	// RFC 9000's default, for a peer that does not advertise one.
+	c.peer_ack_delay_exponent = 3
 	c.qpack.config = request.qpack
 	c.session_cache = request.session_cache
 	c.request = request^
@@ -1292,50 +1344,76 @@ client_pump :: proc(c: ^Client) -> bool {
 		return false
 	}
 
+	// A non-blocking lane takes in every datagram already waiting before it
+	// drives again: a drive reads the upload and writes stream data, and an
+	// incoming ACK or packet that waits behind it inflates the peer's RTT and
+	// holds its window. A blocking socket would wait out its receive timeout
+	// on an empty queue, so it takes one per turn.
 	buf: [4096]u8
-	n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
-	// Linux reports a receive timeout as EAGAIN, which is Would_Block.
-	if rerr == .Timeout || rerr == .Would_Block || rerr == .Interrupted {
-		c.recv_idle = true
+	for taken := 1; ; taken += 1 {
+		n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
+		// Linux reports a receive timeout as EAGAIN, which is Would_Block.
+		if rerr == .Timeout || rerr == .Would_Block || rerr == .Interrupted {
+			if taken > 1 {
+				// The queue is drained: the next turn drives with all of it
+				// taken in, the upload included.
+				return true
+			}
 
-		if c.early_started && !c.finished_sent {
-			if !client_early_drive(c) {
-				return false
+			c.recv_idle = true
+
+			if c.early_started && !c.finished_sent {
+				if !client_early_drive(c) {
+					return false
+				}
+
+				return client_retransmit(c)
+			}
+
+			if c.adopted {
+				return client_application_drive(c)
 			}
 
 			return client_retransmit(c)
 		}
 
-		if c.adopted {
-			return client_application_drive(c)
+		// Nothing is known about the sender yet: an empty datagram, or one too
+		// large for the buffer, is dropped like any other that is not a packet of
+		// this connection. Only a failure of the socket itself ends it.
+		if rerr == .Excess_Truncated || rerr == nil && n <= 0 {
+			return true
 		}
 
-		return client_retransmit(c)
-	}
+		if rerr != nil {
+			if rerr == .Connection_Refused {
+				return client_fail(c, .Network, "refused")
+			}
 
-	// Nothing is known about the sender yet: an empty datagram, or one too
-	// large for the buffer, is dropped like any other that is not a packet of
-	// this connection. Only a failure of the socket itself ends it.
-	if rerr == .Excess_Truncated || rerr == nil && n <= 0 {
-		return true
-	}
-
-	if rerr != nil {
-		if rerr == .Connection_Refused {
-			return client_fail(c, .Network, "refused")
+			return client_fail(c, .Network, "recv")
 		}
 
-		return client_fail(c, .Network, "recv")
+		if !c.adopted && from != c.peer {
+			return true
+		}
+
+		c.incoming_peer = from
+		c.incoming_metadata = metadata
+		// Within a batch the drive waits for the batch: one ACK then covers
+		// every packet of it, where a drive per datagram sends one each.
+		batch := c.nonblocking && c.adopted
+		c.ingest_batch = batch
+		ingested := client_ingest(c, buf[:n])
+		c.ingest_batch = false
+
+		if !ingested {
+			return false
+		}
+
+		if !batch || c.dead || taken >= CLIENT_DRAIN_DATAGRAMS {
+			// The next turn starts with the drive the batch held back.
+			return true
+		}
 	}
-
-	if !c.adopted && from != c.peer {
-		return true
-	}
-
-	c.incoming_peer = from
-	c.incoming_metadata = metadata
-
-	return client_ingest(c, buf[:n])
 }
 
 client_drive :: proc(c: ^Client) {
@@ -1904,7 +1982,9 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 		}
 	}
 
-	client_drive(c)
+	if !c.ingest_batch {
+		client_drive(c)
+	}
 
 	return !c.dead
 }
@@ -2470,6 +2550,10 @@ client_check_peer_params :: proc(c: ^Client, src: []u8) -> bool {
 			_ = clock.configure(&c.idle, c.idle.local_ms, integer, transport_now())
 		case 0x0b:
 			c.peer_ack_delay_ms = integer
+		case 0x0a:
+			if whole {
+				c.peer_ack_delay_exponent = integer
+			}
 		case 0x00:
 			if len(value) != c.odcid_len || string(value) != string(c.odcid[:c.odcid_len]) {
 				return client_fail(c, .Protocol, "odcid")
@@ -3233,8 +3317,9 @@ Connect_Stream :: struct {
 	input_n, output_n, output_at:                                 int,
 	remote_fin, local_fin, fin_sent, cancelled, failed, accepted: bool,
 	app_done, dropped:                                            bool,
-	// A client tunnel's: the peer's RESET_STREAM error code, once it reset the
-	// stream (cancelled is set then too). Kept here: the transport forgets the
+	// The peer's RESET_STREAM error code, once it reset the stream: on a
+	// client tunnel cancelled is set then too; a server tunnel sees it in the
+	// resume that follows the reset. Kept here: the transport forgets the
 	// stream once it is reaped.
 	reset_code:                                                   Maybe(u64),
 	// The peer opened this stream or has sent on it.
@@ -3519,6 +3604,12 @@ extended_release :: proc(s: ^Live, slot: ^In_Stream) {
 
 	endpoint := slot.connect
 	endpoint.dropped = true
+
+	// The client's reset ends a tunnel here: its code is kept for the last
+	// resume below, as a client tunnel keeps the server's.
+	if code, reset := conn.receive_reset_error(&s.transport, slot.id); reset {
+		endpoint.reset_code = code
+	}
 
 	if !slot.request.completed {
 		connect_reset(endpoint)

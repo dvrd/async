@@ -385,9 +385,13 @@ emit :: proc(m: ^Model, now: i64, dst: []u8, req: Emit) -> (int, Error) {
 			sp.last_ack_eliciting_at = now
 		}
 		note_peaks(m)
-		if !req.more_data && m.bytes_in_flight < m.congestion_window {
+		// The window is in use once half of it is in flight (as Linux's
+		// tcp_is_cwnd_limited in slow start): a sender handed its data a piece
+		// at a time empties its buffer with many of its packets, yet keeps the
+		// window busy, and must not be held at its initial window.
+		if !req.more_data && m.bytes_in_flight < m.congestion_window / 2 {
 			m.app_limited = true
-		} else if m.bytes_in_flight >= m.congestion_window {
+		} else if m.bytes_in_flight >= m.congestion_window / 2 {
 			m.app_limited = false
 		}
 	}
@@ -431,6 +435,21 @@ pending_ack :: proc(m: ^Model, space: Space) -> (smallest, largest: u64, ok: boo
 		bot -= 1
 	}
 	return sp.recv_base + u64(bot), sp.recv_base + u64(top), true
+}
+
+// pending_ack_delay is the ACK Delay, in milliseconds, of an ACK sent at now for
+// the packets pending_ack names: the time since the largest of them arrived.
+// Initial and Handshake ACKs are sent at once and report 0 (RFC 9000 section
+// 13.2.1, RFC 9002 section 5.3), as does a space whose arrival time is unknown.
+pending_ack_delay :: proc(m: ^Model, space: Space, now: i64) -> i64 {
+	if m == nil || !m.initialized || space != .Application {
+		return 0
+	}
+	sp := m.spaces[int(space)]
+	if !sp.has_largest_recv_at || now <= sp.largest_recv_at {
+		return 0
+	}
+	return now - sp.largest_recv_at
 }
 
 @(private)
@@ -555,6 +574,10 @@ receive :: proc(m: ^Model, now: i64, path: u32, datagram: []u8) -> Error {
 	}
 	if mark_received(&m.spaces[int(space)], full) {
 		return .None
+	}
+	if m.spaces[int(space)].largest_recv == full {
+		m.spaces[int(space)].largest_recv_at = now
+		m.spaces[int(space)].has_largest_recv_at = true
 	}
 	body := datagram[packet.packet_number_offset + fields.packet_number_length:consumed]
 	magic, mok := get_u32(body)

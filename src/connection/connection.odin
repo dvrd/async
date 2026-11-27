@@ -3,6 +3,7 @@ package connection
 import async "shared:async/runtime"
 import "base:intrinsics"
 import "core:net"
+import "core:sync"
 import "core:time"
 
 // Why the bridge failed its connection: a broken contract between the bridge
@@ -59,7 +60,16 @@ Transport :: struct {
 	// an allocation_cause, a kind such as .Wrong_Task): the operation saw
 	// TCP_*_Error.Unknown or Close_Failed, and the Stream reports this instead.
 	cause:                 async.Error,
+	// linger: the raw close reads out the peer's input until this deadline;
+	// zero is none. _lingering once the write side is shut; _aborted by abort,
+	// which never lingers.
+	_linger:               async.Deadline,
+	_lingering, _aborted:  bool,
 }
+
+// Lingering reads per drive before it yields to other tasks.
+@(private)
+LINGER_ROUNDS :: 16
 
 @(private)
 Job :: struct {
@@ -605,11 +615,17 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 		return fail(e)
 	}
 
+	lingered := Linger_Step.Done
+
 	if s != nil {
 		progress(s, &s._read, false)
 		progress(s, &s._write, true)
 
 		if s._closing && !s._closed {
+			lingered = linger_step(s)
+		}
+
+		if s._closing && !s._closed && lingered == .Done {
 			error := async.close(s._socket)
 
 			if error.kind != .None && error.kind != .Closed {
@@ -645,6 +661,23 @@ drive :: proc(e: ^Executor) -> async.Resume_Result {
 	}
 
 	if s == nil {
+		return .Waiting
+	}
+
+	switch lingered {
+	case .Done:
+	case .Yield:
+		e.queue_hops += 1
+		return .Yield
+	case .Waiting:
+		// The read wait is armed; the linger's bound wakes the task too.
+		until := s._linger
+		if budget := effective_budget(e); budget.epoch != 0 && budget.at < until.at {
+			until = budget
+		}
+		if async.sleep_until_earlier(e._runtime, until).kind != .Pending {
+			return .Yield
+		}
 		return .Waiting
 	}
 
@@ -748,9 +781,108 @@ abort :: proc(e: ^Executor) {
 	if s == nil {
 		return
 	}
-	s._closing = true
+	s._closing, s._aborted = true, true
 	finish_pending(&s._read, net.Connection_Error.Cancelled)
 	finish_pending(&s._write, net.Connection_Error.Cancelled)
+}
+
+// Makes the transport's raw close linger. Once the protocol's Close operation
+// reaches the transport (a TLS engine submits it after its close_notify), the
+// write side is shut, so the peer reads everything sent and then the end, and
+// what the peer still sends is read and dropped until its end, a failed read,
+// until or the executor's budget; only then is the socket closed and the
+// close completed. A socket closed with input unread is answered with a TCP
+// reset, and a reset can cost the peer what it had not read yet. abort ends a
+// linger at once, and an aborted transport never lingers. A zero until is no
+// linger, the default: the close is immediate. Call it from the owning task
+// before the close; a deadline of another runtime is .Invalid_Config.
+linger :: proc(s: ^Transport, until: async.Deadline) -> async.Error {
+	if s == nil || s._self != s || s._executor == nil {
+		return {kind = .Invalid_Config}
+	}
+	if !owns(s) {
+		return {kind = .Wrong_Task}
+	}
+	if until != {} && until.epoch != s._executor._anchor.epoch {
+		return {kind = .Invalid_Config}
+	}
+	if s._closed || s._lingering {
+		return {kind = .Closed}
+	}
+	s._linger = until
+
+	return {}
+}
+
+// What one drive of a closing transport's linger asks for.
+@(private)
+Linger_Step :: enum u8 {
+	// The linger ended, or there is none: close the socket.
+	Done,
+	// Nothing to read yet: the read wait is armed.
+	Waiting,
+	// More may be there: run again.
+	Yield,
+}
+
+// One step of the linger of a closing transport (see linger).
+@(private)
+linger_step :: proc(s: ^Transport) -> Linger_Step {
+	if s._linger == {} || s._aborted || s._close.op == nil {
+		return .Done
+	}
+	e := s._executor
+	until := s._linger
+	if budget := effective_budget(e); budget.epoch != 0 && budget.at < until.at {
+		until = budget
+	}
+	if async.deadline_after(e._runtime, 0).at >= until.at {
+		s._linger = {}
+		return .Done
+	}
+	if !s._lingering {
+		s._lingering = true
+		if shutdown_write(s._socket).kind != .None {
+			s._linger = {}
+			return .Done
+		}
+	}
+	scratch: [4096]u8
+	for _ in 0 ..< LINGER_ROUNDS {
+		_, error := async.read(s._socket, scratch[:])
+		#partial switch error.kind {
+		case .None:
+		case .Pending:
+			return .Waiting
+		case:
+			// The peer's end, or a read that failed.
+			s._linger = {}
+			return .Done
+		}
+	}
+
+	return .Yield
+}
+
+// Shuts the write side of the transport's socket: the peer reads what was sent,
+// then the end, while this side can still read.
+@(private)
+shutdown_write :: proc(socket: async.Socket) -> async.Error {
+	r := socket._runtime
+	if r == nil {
+		return {kind = .Closed}
+	}
+	sync.lock(&r.reactor.mu)
+	defer sync.unlock(&r.reactor.mu)
+	slot, error := async.owned_socket_locked(socket, .Stream)
+	if error.kind != .None {
+		return error
+	}
+	if cause := net.shutdown(slot.socket, .Send); cause != nil {
+		return {kind = .Network_Error, network_cause = cause}
+	}
+
+	return {}
 }
 
 // True once the bound transport has completed its close, or failed, and no

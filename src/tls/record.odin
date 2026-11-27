@@ -433,6 +433,38 @@ engine_record_open :: proc(
 	body: []u8,
 	error: Record_Protection_Error,
 ) {
+	return record_open_any(state, dst, wire, false)
+}
+
+// engine_record_open for a record that may have been sealed under another key:
+// a client's 0-RTT record that the server skips (RFC 8446 section 4.2.10). An
+// authentication failure returns .Authentication_Failed with dst wiped and
+// leaves the state as it was, key and sequence number included. Every other
+// error poisons the state as engine_record_open does.
+@(private)
+record_trial_open :: proc(
+	state: ^Record_Protection,
+	dst: []u8,
+	wire: []u8,
+) -> (
+	content_type: TLS_Content_Type,
+	body: []u8,
+	error: Record_Protection_Error,
+) {
+	return record_open_any(state, dst, wire, true)
+}
+
+@(private)
+record_open_any :: proc(
+	state: ^Record_Protection,
+	dst: []u8,
+	wire: []u8,
+	trial: bool,
+) -> (
+	content_type: TLS_Content_Type,
+	body: []u8,
+	error: Record_Protection_Error,
+) {
 	if err := protection_state_validate(state, true); err != .None {
 		return {}, nil, err
 	}
@@ -464,6 +496,9 @@ engine_record_open :: proc(
 		// core:crypto/aead also clears this slice on failure. Keep the TLS
 		// boundary explicit so no unauthenticated plaintext can escape.
 		crypto.zero_explicit(raw_data(inner), len(inner))
+		if trial {
+			return {}, nil, .Authentication_Failed
+		}
 		return {}, nil, protection_fail(state, .Authentication_Failed)
 	}
 

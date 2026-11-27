@@ -294,6 +294,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 
 	s.migration_ready = true
 	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
 }
@@ -1123,6 +1124,13 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 	out.sent += n
 }
 
+// Steps a request or response body writer takes on one drive: each writes a
+// conn.STREAM_BYTES piece of a DATA frame or encodes the next frame, five to a
+// 1 KiB frame, so some 64 KiB. Writing until the drive's pump runs fills whole
+// packets; a writer that stopped after one piece sent a packet per piece. A
+// blocking read source still gives one chunk a drive.
+STREAM_WRITE_STEPS :: 320
+
 live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 	if !slot.ready || slot.released {
 		return
@@ -1133,14 +1141,10 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 		return
 	}
 
-	for _ in 0 ..< 8 {
+	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if slot.response_at < slot.response_n {
-			n, e := bounded_stream_write(
-				&s.transport,
-				slot.id,
-				slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + conn.STREAM_BYTES)],
-				false,
-			)
+			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + conn.STREAM_BYTES)]
+			n, e := bounded_stream_write(&s.transport, slot.id, piece, false)
 
 			if e != .None && !stream_write_wait(e) {
 				// A peer that asked for this one response to stop (it may do so
@@ -1156,8 +1160,14 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 			slot.response_at += n
 
-			if slot.response_at < slot.response_n {
+			// The stream took less than offered: it is full until the peer
+			// acknowledges or grants more.
+			if n < len(piece) {
 				return
+			}
+
+			if slot.response_at < slot.response_n {
+				continue
 			}
 		}
 
@@ -1695,6 +1705,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 	}
 
 	conn.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
+	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	if !c.codec_ready {
 		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e.kind != .None {
@@ -1790,7 +1801,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		}
 
 		if conn.receive_reset(&c.transport, id) {
-			if code, ok := conn.receive_reset_error(&c.transport, id); ok {
+			if code, reported := conn.receive_reset_error(&c.transport, id); reported {
 				stream.reset_code = code
 				if id == c.want_id {
 					c.reset_code = code
@@ -1818,7 +1829,12 @@ client_application_receive :: proc(c: ^Client) -> bool {
 					continue
 				}
 
-				client_message_error(c, stream, "response reset")
+				// Any other reset is the server's (RFC 9114 section 4.1.1), not a
+				// malformed response: a request still being sent is cancelled
+				// with H3_REQUEST_CANCELLED (section 4.1.1), and no STOP_SENDING
+				// answers a direction the server has already reset (RFC 9000
+				// section 3.5).
+				client_exchange_error(c, stream, .Peer_Reset, "response reset", .H3_Request_Cancelled)
 				continue
 			}
 
@@ -2011,14 +2027,14 @@ client_application_request :: proc(c: ^Client) -> bool {
 		c.request_headers_ready = true
 	}
 
-	for _ in 0 ..< 8 {
+	// A read source may block for each chunk: it gives one chunk a drive, so
+	// what it gave is sent before it is asked again.
+	pulled := false
+
+	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if c.request_at < c.request_n {
-			n, e := bounded_stream_write(
-				&c.transport,
-				c.want_id,
-				c.request_wire[c.request_at:min(c.request_n, c.request_at + conn.STREAM_BYTES)],
-				false,
-			); if e != .None && !stream_write_wait(e) {
+			piece := c.request_wire[c.request_at:min(c.request_n, c.request_at + conn.STREAM_BYTES)]
+			n, e := bounded_stream_write(&c.transport, c.want_id, piece, false); if e != .None && !stream_write_wait(e) {
 				// A server may answer before the request is complete and ask
 				// for the rest not to be sent (RFC 9114 section 4.1.2). The
 				// upload stops; the response is still read.
@@ -2036,8 +2052,14 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 			c.request_at += n
 
-			if c.request_at < c.request_n {
+			// The stream took less than offered: it is full until the peer
+			// acknowledges or grants more.
+			if n < len(piece) {
 				return true
+			}
+
+			if c.request_at < c.request_n {
+				continue
 			}
 		}
 
@@ -2084,7 +2106,12 @@ client_application_request :: proc(c: ^Client) -> bool {
 		} else if c.request.upload != nil {
 			left := c.request.upload.content_length - c.upload_read
 
+			if left > 0 && pulled {
+				return true
+			}
+
 			if left > 0 {
+				pulled = true
 				ok: bool
 				n, ok = c.request.upload.read(c.request.upload.data, chunk[:min(i64(len(chunk)), left)])
 
@@ -2540,6 +2567,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		die(s, "early migration config"); return false
 	}; s.migration_ready = true
 	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
 }

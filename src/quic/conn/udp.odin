@@ -230,6 +230,23 @@ ecn_enable :: proc(c: ^Connection, enabled: bool, now: i64 = 0) {
 	}
 }
 
+// Carries the ECN accounting of a handshake packet number space (Initial or
+// Handshake) that an owner ran before it adopted the connection: what it sent
+// and what its peer reported (sent), and what it received. The counts are
+// cumulative over the space (RFC 9000 §13.4.2.1), and an adopted connection
+// keeps numbering the space where the owner stopped, so an ACK it reads there
+// reports the owner's packets too: without them the counts exceed what this
+// side recorded as sent, and validation fails. Call after ecn_enable, which
+// starts the accounting over.
+ecn_continue_space :: proc(c: ^Connection, space: int, sent: ecn.Space, received: ecn.Counts, receive_valid: bool) {
+	if c == nil || space < 0 || space >= 2 {
+		return
+	}
+	c.ecn.sender.spaces[space] = sent
+	c.ecn.received[space] = received
+	c.ecn.receive_valid[space] = receive_valid
+}
+
 output_ecn :: proc(c: ^Connection) -> net.ECN_Codepoint {
 	if c == nil {
 		return .Not_ECT
@@ -294,11 +311,12 @@ encode_transport_ack :: proc(
 	start: int,
 	space: int,
 	largest, smallest: u64,
+	delay: u64 = 0,
 ) -> (
 	int,
 	bool,
 ) {
-	at, ok := encode_ack(dst, start, largest, smallest)
+	at, ok := encode_ack(dst, start, largest, smallest, delay)
 	if !ok || !c.ecn.receive_valid[space] {
 		return at, ok
 	}

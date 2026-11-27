@@ -227,6 +227,27 @@ e2e_tunnel_half_close_and_reset_each_way :: proc(t: ^testing.T) {
 
 	e2e_expect_idle(t, x.f, x.pool, "after client resets")
 
+	// The server's side of a tunnel keeps the code the client reset it with
+	// (H3_REQUEST_INCOMPLETE: not the H3_REQUEST_CANCELLED the server's own
+	// reset would carry), as the client's side keeps the server's.
+	if !testing.expect_value(t, e2e_tunnel_open(x.f, x.pool, "/tunnel/echo", tunnel), Client_Error.None) {
+		return
+	}
+
+	opened += 1
+	sync.lock(&x.f.lock)
+	x.f.tunnel_reset_code = nil
+	sync.unlock(&x.f.lock)
+	coded := e2e_tunnel_run(tunnel, 5000, 2500, false, false, 10 * time.Second)
+	testing.expectf(t, coded.error == .None && coded.bad_at < 0, "before a coded client reset: %v", coded.error)
+	connect_reset_code(&tunnel.stream, u64(Error_Code.H3_Request_Incomplete))
+	client_connect_detach(tunnel)
+	e2e_tunnel_request(t, &x, "after a coded client reset")
+	e2e_expect_idle(t, x.f, x.pool, "after a coded client reset")
+	sync.lock(&x.f.lock)
+	testing.expectf(t, x.f.tunnel_reset_code == u64(Error_Code.H3_Request_Incomplete), "the server tunnel's reset code: %v", x.f.tunnel_reset_code)
+	sync.unlock(&x.f.lock)
+
 	// A tunnel the server refuses.
 	refused := e2e_tunnel_open(x.f, x.pool, "/tunnel/refuse", tunnel)
 	testing.expect_value(t, refused, Client_Error.Protocol)

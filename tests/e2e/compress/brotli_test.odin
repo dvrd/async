@@ -470,12 +470,58 @@ Corpus_File :: struct {
 
 BROTLI_CORPUS := [?]Corpus_File {
 	{name = "LICENSE", data = #load(ODIN_ROOT + "LICENSE"), text = true},
-	{name = "tests/core/assets/XML/entities.html", data = #load(ODIN_ROOT + "tests/core/assets/XML/entities.html"), text = true},
-	{name = "tests/core/assets/I18N/nl_NL.po", data = #load(ODIN_ROOT + "tests/core/assets/I18N/nl_NL.po"), text = true},
-	{name = "tests/core/assets/I18N/mixed_context.mo", data = #load(ODIN_ROOT + "tests/core/assets/I18N/mixed_context.mo"), text = false},
+	{name = "ODIN_COMMIT", data = #load("../../../ODIN_COMMIT"), text = true},
+	{name = "docs/naming.md", data = #load("../../../docs/naming.md"), text = true},
+	{name = "api/async.txt", data = #load("../../../api/async.txt"), text = true},
+	{name = "tests/e2e/compress/incremental/testdata/payload.bin", data = #load("incremental/testdata/payload.bin"), text = false},
 	{name = "core/unicode/tables.odin", data = #load(ODIN_ROOT + "core/unicode/tables.odin"), text = true},
-	{name = "core/compress/brotli/dictionary.bin", data = #load("../../../src/compress/brotli/dictionary.bin"), text = false},
-	{name = "tests/core/assets/UCD/UnicodeData.txt", data = #load(ODIN_ROOT + "tests/core/assets/UCD/UnicodeData.txt"), text = true},
+	{name = "src/compress/brotli/dictionary.bin", data = #load("../../../src/compress/brotli/dictionary.bin"), text = false},
+	// No tracked file is near 2 MiB: the last entry is built by brotli_corpus_init from the sources below.
+	{name = "concatenated tracked sources", data = nil, text = true},
+}
+
+BROTLI_CORPUS_LARGE := [?][]u8 {
+	#load("../../../src/compress/brotli/dictionary_index.odin"),
+	#load("../../../tests/tls/server_test.odin"),
+	#load("../../../src/http/v3/client.odin"),
+	#load("../../../src/tls/server.odin"),
+	#load("../../../src/http2_server.odin"),
+	#load("../../../src/compress/brotli/encode.odin"),
+	#load("../../../src/tls/handshake.odin"),
+	#load("../../../src/http/v3/server.odin"),
+	#load("../../../src/websocket.odin"),
+	#load("../../../src/quic/conn/conn.odin"),
+	#load("../../../src/http/v3/application.odin"),
+	#load("../../../tests/e2e/quic/packet_test.odin"),
+	#load("../../../src/http/v2/lifecycle.odin"),
+	#load("../../../src/http/v2/receive.odin"),
+	#load("../../../src/http/v3/qpack.odin"),
+	#load("../../../tests/e2e/quic/sim/conn_test.odin"),
+	#load("../../../src/compress/brotli/match.odin"),
+	#load("../../../tests/tls/tls12_test.odin"),
+	#load("../../../src/tls/client.odin"),
+	#load("../../../docs/migration.md"),
+	#load("../../../docs/errors.md"),
+	#load("../../../docs/configs.md"),
+}
+
+@(init)
+brotli_corpus_init :: proc "contextless" () {
+	context = runtime.default_context()
+
+	total := 0
+	for part in BROTLI_CORPUS_LARGE {
+		total += len(part)
+	}
+
+	joined := make([]u8, total)
+	offset := 0
+	for part in BROTLI_CORPUS_LARGE {
+		copy(joined[offset:], part)
+		offset += len(part)
+	}
+
+	BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data = joined
 }
 
 // Above this size Optimal is too slow for the test budget.

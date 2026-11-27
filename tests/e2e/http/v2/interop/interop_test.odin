@@ -13,36 +13,13 @@ import "core:time"
 // server (tests/v2/peer_nghttp2.c) for tests/v2/client. Both run cleartext
 // HTTP/2 with prior knowledge on loopback, so no TLS stands between the codecs.
 //
-// The suite needs a curl built with nghttp2, clang and libnghttp2. A missing
-// tool skips its test with a warning, or fails it under CI or ASYNC_STRICT=1. HTTP2_TEST_CURL and HTTP2_TEST_NGHTTP2
-// name a curl binary and a libnghttp2 prefix other than Homebrew's.
+// The suite needs a curl built with nghttp2, clang and libnghttp2;
+// interop_tools_test.odin finds them and names the variables that override
+// them. A missing tool skips its test with a warning, or fails it under CI.
 
-DEFAULT_CURL :: "/opt/homebrew/opt/curl/bin/curl"
-DEFAULT_NGHTTP2 :: "/opt/homebrew/opt/libnghttp2"
 UPLOAD_BYTES :: 131072
 STREAM_BYTES :: 262144
 LARGE_FIELD :: 50000
-
-// strict_tools is true under CI or ASYNC_STRICT=1: a missing tool or library
-// then fails the test instead of skipping it.
-@(private)
-strict_tools :: proc() -> bool {
-	return os.get_env("CI", context.temp_allocator) != "" || os.get_env("ASYNC_STRICT", context.temp_allocator) == "1"
-}
-
-// tool_missing reports a missing tool: a failure under strict_tools, a logged
-// skip otherwise. The caller returns after it.
-@(private)
-tool_missing :: proc(t: ^testing.T, format: string, args: ..any) {
-	message := fmt.tprintf(format, ..args)
-
-	if strict_tools() {
-		testing.expectf(t, false, "%s", message)
-		return
-	}
-
-	log.warnf("Skipping: %s", message)
-}
 
 @(private)
 setting :: proc(name, fallback: string) -> string {
@@ -154,10 +131,14 @@ patterned :: proc(data: string) -> bool {
 @(test)
 curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	curl := setting("HTTP2_TEST_CURL", DEFAULT_CURL)
+	curl, has_curl := interop_curl(t, .Curl)
+
+	if !has_curl {
+		return
+	}
 
 	if exit, version, ok := execute({curl, "--version"}); !ok || exit != 0 || !strings.contains(version, "nghttp2/") {
-		tool_missing(t, "%s is not a curl built with nghttp2 (set HTTP2_TEST_CURL)", curl)
+		interop_missing(t, false, fmt.tprintf("%s is not a curl built with nghttp2 (set ASYNC_CURL)", curl))
 		return
 	}
 
@@ -248,11 +229,9 @@ curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^tes
 @(test)
 native_client_completes_its_matrix_against_an_nghttp2_server :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	prefix := setting("HTTP2_TEST_NGHTTP2", DEFAULT_NGHTTP2)
-	library := strings.concatenate({prefix, "/lib/libnghttp2.a"}, context.temp_allocator)
+	library, has_library := interop_library(t, .Nghttp2)
 
-	if !os.exists(library) {
-		tool_missing(t, "no %s (set HTTP2_TEST_NGHTTP2 to a libnghttp2 prefix)", library)
+	if !has_library {
 		return
 	}
 
@@ -266,18 +245,11 @@ native_client_completes_its_matrix_against_an_nghttp2_server :: proc(t: ^testing
 	peer := strings.concatenate({work, "/peer"}, context.temp_allocator)
 	client := strings.concatenate({work, "/client"}, context.temp_allocator)
 	peer_log := strings.concatenate({work, "/peer.log"}, context.temp_allocator)
-	exit, output, ok := execute(
-		{
-			"clang",
-			"-std=c11",
-			"-O2",
-			strings.concatenate({"-I", prefix, "/include"}, context.temp_allocator),
-			#directory + "/../peer_nghttp2.c",
-			library,
-			"-o",
-			peer,
-		},
-	)
+	command := make([dynamic]string, context.temp_allocator)
+	append(&command, "clang", "-std=c11", "-O2", #directory + "/../peer_nghttp2.c")
+	append(&command, ..library)
+	append(&command, "-o", peer)
+	exit, output, ok := execute(command[:])
 
 	if !testing.expectf(t, ok && exit == 0, "building the nghttp2 peer: %s", output) || !build_native(t, "client", client) {
 		return

@@ -10,6 +10,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -18,6 +19,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
+import "shared:async/tls"
 
 US_ECHO_BYTES :: 20000
 // /slow answers this long after it arrived, from a Deferred another thread
@@ -37,6 +39,10 @@ US_Route :: enum {
 	Trailers,
 	Ws,
 	Ws_Strict,
+	// ub_handler's routes (response_bytes).
+	Bytes,
+	Big,
+	Huge,
 }
 
 // A unified server on its accept task, and what its handler saw.
@@ -68,6 +74,16 @@ US_App :: struct {
 	ws_refused:  int,
 	// What response_trailers returned for /trailers, per protocol.
 	trailer_error: [async.Protocol]async.Error_Kind,
+	// The handler; nil is us_handler.
+	handler:       async.Handler,
+	// ub_handler: the bodies of /big and /huge, and per protocol the answers
+	// response_bytes refused, the second answers refused with .Wrong_Phase,
+	// and the refusals with .Capacity.
+	big:           []u8,
+	huge:          []u8,
+	bytes_failed:  [async.Protocol]int,
+	wrong_phase:   [async.Protocol]int,
+	capacity:      [async.Protocol]int,
 }
 
 // One request's handler state, in request.user.
@@ -106,6 +122,12 @@ us_route :: proc(path: string) -> US_Route {
 		return .Part
 	case "/trailers":
 		return .Trailers
+	case "/bytes":
+		return .Bytes
+	case "/big":
+		return .Big
+	case "/huge":
+		return .Huge
 	}
 
 	return .Missing
@@ -227,7 +249,8 @@ us_resume :: proc(data: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)data
 	if !app.begun {
 		app.begun = true
-		app.begin_error = async.server_begin(&app.server, &app.task, app.config, us_handler, app)
+		handler := app.handler if app.handler != nil else async.Handler(us_handler)
+		app.begin_error = async.server_begin(&app.server, &app.task, app.config, handler, app)
 		if app.begin_error.kind != .None {
 			sync.post(&app.ready)
 			return .Done
@@ -393,11 +416,58 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		app.trailer_error[protocol] = async.response_trailers(w, {{"x-checksum", "abc"}}).kind
 		assert(async.exchange_finish(&q.x).kind == .None)
 		q.answered = true
-	case .Missing:
+	case .Missing, .Bytes, .Big, .Huge:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
 
 	return .Waiting
+}
+
+// A handler with no state of its own: it answers through response_bytes and
+// returns .Done at once. /bytes: 201 with x-answer and a body naming the
+// protocol and method, from a buffer gone once it returns, then a second
+// answer, which must be refused. /big and /huge: app.big and app.huge.
+// Anything else: 404 through response_text.
+ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	protocol := async.request_protocol(r)
+	intrinsics.atomic_add(&app.requests[protocol], 1)
+	error: async.Error
+	switch us_route(async.request_path(r)) {
+	case .Bytes:
+		out: [64]u8
+		text := fmt.bprintf(out[:], "bytes %s %s", us_protocol_name(protocol), async.request_method(r))
+		error = async.response_bytes(w, 201, transmute([]u8)text, {{"x-answer", "one-call"}})
+		if again := async.response_text(w, 200, "again"); again.kind == .Wrong_Phase {
+			intrinsics.atomic_add(&app.wrong_phase[protocol], 1)
+		}
+	case .Big:
+		error = async.response_bytes(w, 200, app.big)
+	case .Huge:
+		error = async.response_bytes(w, 200, app.huge)
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict:
+		error = async.response_text(w, 404, "missing")
+	}
+	if error.kind != .None {
+		intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
+	}
+	if error.kind == .Capacity {
+		intrinsics.atomic_add(&app.capacity[protocol], 1)
+	}
+
+	return .Done
+}
+
+// A tracking allocator for a server's Server_Config.allocator: it must hold
+// nothing once the server retired.
+us_expect_no_leaks :: proc(t: ^testing.T, tracking: ^mem.Tracking_Allocator) {
+	sync.mutex_lock(&tracking.mutex)
+	defer sync.mutex_unlock(&tracking.mutex)
+	for _, entry in tracking.allocation_map {
+		log.errorf("left allocated: %d bytes at %v", entry.size, entry.location)
+	}
+	testing.expectf(t, len(tracking.allocation_map) == 0, "nothing left allocated (%d allocations)", len(tracking.allocation_map))
+	testing.expectf(t, len(tracking.bad_free_array) == 0, "no bad frees (%d)", len(tracking.bad_free_array))
 }
 
 us_answer :: proc(w: ^async.Server_Response, q: ^US_Req, status: int, body: []u8) {
@@ -427,9 +497,8 @@ us_count :: proc(counts: ^[async.Protocol]int, p: async.Protocol) -> int {
 server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := h3e_curl()
-	exit, version, ran := h3e_execute({curl, "--version"})
-	if !testing.expectf(t, ran && exit == 0 && strings.contains(version, "HTTP3"), "%s is a curl with HTTP/3 (set HTTP3_TEST_CURL)", curl) {
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
 		return
 	}
 	work, made := os.make_directory_temp("", "async-server-curl-*", context.temp_allocator)
@@ -508,7 +577,10 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	defer free_all(context.temp_allocator)
-	curl := h3e_curl()
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
+		return
+	}
 
 	r: async.Runtime
 	us_runtime(&r)
@@ -612,6 +684,10 @@ USW_Client :: struct {
 	connected: bool,
 	ended:     bool,
 	failed:    bool,
+	// Keep the session open after the echo (it never closes it itself);
+	// echoed is set once the echo came back.
+	hold:      bool,
+	echoed:    bool,
 	// Results.
 	status:    int,
 	sent:      [32]u8,
@@ -629,6 +705,10 @@ usw_events :: proc(c: ^USW_Client) -> async.WS_Events {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 			c := cast(^USW_Client)user
 			c.echo_n = copy(c.echo[:], message.payload)
+			if c.hold {
+				intrinsics.atomic_store(&c.echoed, true)
+				return
+			}
 			_ = async.ws_close(s, 1000, "done")
 		},
 		on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
@@ -904,5 +984,520 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
 	async.h3_pool_destroy(pool)
 	async.root_pool_destroy(roots)
+	us_end(t, app)
+}
+
+// A websocket session never ends by itself, so server_shutdown closes each
+// open one with 1001 (going away, RFC 6455 section 7.4.1), over HTTP/1.1,
+// HTTP/2 and HTTP/3 alike: with a zero deadline (wait however long the open
+// requests take) each client sees the server's Close 1001, answers it, and
+// the server retires; its handler sees each session end cleanly, not reset.
+@(test)
+server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .H2, .H3},
+		websocket = true,
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Root_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}).kind == .None)
+	clients := new([async.Protocol]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, p in clients {
+		c.protocol, c.port, c.roots, c.pool, c.path, c.hold = p, app.port, roots, pool, "/ws", true
+		usw_start(&c, &r)
+	}
+	start := time.tick_now()
+	open := false
+	for !open && time.tick_since(start) < 15 * time.Second {
+		open = true
+		for &c in clients {
+			open = open && intrinsics.atomic_load(&c.echoed)
+		}
+		time.sleep(time.Millisecond)
+	}
+	for &c in clients {
+		testing.expectf(t, intrinsics.atomic_load(&c.echoed), "%v: the session is open: the echo came back", c.protocol)
+	}
+	if !open {
+		for &c in clients {
+			_ = async.cancel(&r, &c.task)
+			usw_wait(t, &c)
+		}
+		us_stop(t, app)
+		async.h3_pool_destroy(pool)
+		async.root_pool_destroy(roots)
+		us_end(t, app)
+		return
+	}
+
+	async.server_shutdown(&app.server, {})
+	retired := sync.sema_wait_with_timeout(&app.done, 15 * time.Second)
+	testing.expect(t, retired, "the server retired after a shutdown with a zero deadline")
+	if !retired {
+		_ = async.cancel(&r, &app.task)
+		_ = sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+	}
+	for &c, p in clients {
+		testing.expectf(t, c.closed && c.close.peer_code == 1001, "%v: the client saw the server's Close 1001: %v", p, c.close)
+		testing.expectf(t, c.close.clean, "%v: the session closed cleanly: %v", p, c.close)
+		testing.expectf(t, us_count(&app.ws_closed, p) == 1, "%v: the server's session closed cleanly (%d)", p, us_count(&app.ws_closed, p))
+		testing.expectf(t, us_count(&app.ws_resets, p) == 0, "%v: the session's request was not reset (%d)", p, us_count(&app.ws_resets, p))
+	}
+	async.h3_pool_destroy(pool)
+	async.root_pool_destroy(roots)
+	us_end(t, app)
+}
+
+// /big's body where curl gives up once the head announced it: anything over
+// curl's --max-filesize.
+UB_ABANDONED :: 1 << 20
+// /big's body over a raw socket: more than loopback socket buffers hold, so a
+// client that stops reading leaves the response in progress.
+UB_BIG :: 4 << 20
+// /huge's body, over the HTTP/1.1 request budget, which /big fits.
+UB_HUGE :: 6 << 20
+UB_REQUEST_BYTES :: 5 << 20
+
+ub_fill :: proc(n: int) -> []u8 {
+	body := make([]u8, n, runtime.heap_allocator())
+	for &c, i in body {
+		c = u8('a' + i % 26)
+	}
+
+	return body
+}
+
+// response_bytes over HTTP/1.1, HTTP/2 and HTTP/3 from a handler that keeps no
+// state and returns .Done at once: status, header and body arrive, a HEAD gets
+// the head with the body's length and no body, a second answer is refused
+// with .Wrong_Phase, and a client that gives up on a large answer once its
+// head arrived ends the request. The server's allocator holds nothing once it
+// retired. The test fails, never skips, without a curl that speaks HTTP/3.
+@(test)
+server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
+	began := time.tick_now()
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&tracking)
+
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = ub_handler
+	app.big = ub_fill(UB_ABANDONED)
+	defer delete(app.big, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .H2, .H3},
+		allocator = mem.tracking_allocator(&tracking),
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	flags := [async.Protocol]string {
+		.HTTP1 = "--http1.1",
+		.H2    = "--http2",
+		.H3    = "--http3-only",
+	}
+	for p in async.Protocol {
+		port := app.quic_port if p == .H3 else app.port
+		base := fmt.tprintf("https://127.0.0.1:%d", port)
+		get := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "15", "-i", fmt.tprintf("%s/bytes", base)}
+		code, output, ok := h3e_execute(get[:])
+		testing.expectf(t, ok && code == 0, "%v GET: %d %s", p, code, output)
+		lower := strings.to_lower(output, context.temp_allocator)
+		body := fmt.tprintf("bytes %s GET", us_protocol_name(p))
+		testing.expectf(t, strings.contains(lower, " 201"), "%v: 201: %q", p, output)
+		testing.expectf(t, strings.contains(lower, "x-answer: one-call"), "%v: the header: %q", p, output)
+		testing.expectf(t, strings.has_suffix(output, body), "%v: the body: %q", p, output)
+
+		head := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "15", "-I", fmt.tprintf("%s/bytes", base)}
+		code, output, ok = h3e_execute(head[:])
+		testing.expectf(t, ok && code == 0, "%v HEAD: %d %s", p, code, output)
+		lower = strings.to_lower(output, context.temp_allocator)
+		length := len(fmt.tprintf("bytes %s HEAD", us_protocol_name(p)))
+		testing.expectf(t, strings.contains(lower, fmt.tprintf("content-length: %d", length)), "%v: HEAD has the length: %q", p, output)
+		testing.expectf(t, !strings.contains(output, "bytes "), "%v: HEAD has no body: %q", p, output)
+
+		// curl gives up once the head announces more than it accepts.
+		big := [?]string {
+			curl, flags[p], "-k", "-sS", "--max-time", "15", "--max-filesize", "1000",
+			"-o", "/dev/null", fmt.tprintf("%s/big", base),
+		}
+		code, output, ok = h3e_execute(big[:])
+		testing.expectf(t, ok && code == 63, "%v: curl gave up on /big (exit 63): %d %s", p, code, output)
+	}
+	us_stop(t, app)
+	for p in async.Protocol {
+		testing.expectf(t, us_count(&app.requests, p) == 3, "%v: three requests (%d)", p, us_count(&app.requests, p))
+		testing.expectf(t, us_count(&app.bytes_failed, p) == 0, "%v: every answer taken (%d refused)", p, us_count(&app.bytes_failed, p))
+		testing.expectf(t, us_count(&app.wrong_phase, p) == 2, "%v: both second answers refused (%d)", p, us_count(&app.wrong_phase, p))
+	}
+	us_expect_no_leaks(t, &tracking)
+	us_end(t, app)
+	log.infof("response_bytes over three protocols took %v", time.tick_since(began))
+}
+
+// HTTP/1.1 over a raw socket, under a request budget: an answer over the
+// budget is refused with .Capacity and the abandoned request is answered 500;
+// a client that resets in the middle of a large answer, and one that stops
+// reading until a shutdown's deadline cancels its request, both end the
+// request. The server's allocator holds nothing once it retired.
+@(test)
+server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	began := time.tick_now()
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&tracking)
+	scope, created := async.budget_create_root({bytes = 256 << 20, streams = 64, jobs = 64})
+	testing.expect_value(t, created, async.Budget_Error.None)
+	defer async.budget_release_scope(&scope)
+
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = ub_handler
+	app.big = ub_fill(UB_BIG)
+	defer delete(app.big, runtime.heap_allocator())
+	app.huge = ub_fill(UB_HUGE)
+	defer delete(app.huge, runtime.heap_allocator())
+	config := async.Server_Config {
+		allocator         = mem.tracking_allocator(&tracking),
+		scope             = scope,
+		connection_limits = {bytes = 128 << 20, streams = 16, jobs = 16},
+		http1             = {request_limits = {bytes = UB_REQUEST_BYTES, streams = 4, jobs = 4}},
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		end_runtime(t, &r)
+		return
+	}
+	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
+
+	// Over the budget: .Capacity, then the 500 of an abandoned request.
+	refused, dialed := net.dial_tcp(endpoint)
+	assert(dialed == nil)
+	request := "GET /huge HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+	_, sent := net.send_tcp(refused, transmute([]u8)request)
+	testing.expect(t, sent == nil, "the request went out")
+	answer: [dynamic]u8
+	answer.allocator = runtime.heap_allocator()
+	defer delete(answer)
+	for {
+		buffer: [4096]u8
+		n, error := net.recv_tcp(refused, buffer[:])
+		if error != nil || n == 0 {
+			break
+		}
+		append(&answer, ..buffer[:n])
+	}
+	net.close(refused)
+	testing.expectf(t, strings.has_prefix(string(answer[:]), "HTTP/1.1 500"), "answered 500: %q", string(answer[:min(len(answer), 80)]))
+	testing.expect_value(t, us_count(&app.capacity, .HTTP1), 1)
+
+	// A reset in the middle of the answer: the client reads a little and
+	// closes with unread bytes, which resets the connection.
+	reset, reset_dialed := net.dial_tcp(endpoint)
+	assert(reset_dialed == nil)
+	request = "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+	_, sent = net.send_tcp(reset, transmute([]u8)request)
+	testing.expect(t, sent == nil, "the request went out")
+	first: [1024]u8
+	n, received := net.recv_tcp(reset, first[:])
+	testing.expectf(t, received == nil && strings.has_prefix(string(first[:n]), "HTTP/1.1 200"), "the answer began: %q", string(first[:n]))
+	net.close(reset)
+
+	// A client that stops reading: the shutdown's deadline cancels it.
+	stuck, stuck_dialed := net.dial_tcp(endpoint)
+	assert(stuck_dialed == nil)
+	_, sent = net.send_tcp(stuck, transmute([]u8)request)
+	testing.expect(t, sent == nil, "the request went out")
+	n, received = net.recv_tcp(stuck, first[:])
+	testing.expectf(t, received == nil && n > 0, "the answer began")
+	start := time.tick_now()
+	us_stop(t, app, 200 * time.Millisecond)
+	testing.expect(t, time.tick_since(start) < 5 * time.Second, "the server finished soon after its deadline")
+	net.close(stuck)
+
+	testing.expect_value(t, us_count(&app.requests, .HTTP1), 3)
+	testing.expect_value(t, us_count(&app.bytes_failed, .HTTP1), 1)
+	us_expect_no_leaks(t, &tracking)
+	end_runtime(t, &r)
+	log.infof("response_bytes endings over HTTP/1.1 took %v", time.tick_since(began))
+}
+
+// Connections each pass of the early-answer test opens, one after another.
+US_EARLY_ROUNDS :: 20
+// The long answer's body: more than loopback takes in at once from a server
+// whose client does not read yet.
+US_EARLY_PAGE :: 256 * 1024
+
+// The early-answer tests' handler: /long answers 413 with US_EARLY_PAGE bytes,
+// anything else 413 "too large", before a byte of the request body was read.
+us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	protocol := async.request_protocol(r)
+	intrinsics.atomic_add(&app.requests[protocol], 1)
+	error: async.Error
+	if async.request_path(r) == "/long" {
+		page := make([]u8, US_EARLY_PAGE, runtime.heap_allocator())
+		defer delete(page, runtime.heap_allocator())
+		for &b in page {
+			b = 'e'
+		}
+		error = async.response_bytes(w, 413, page)
+	} else {
+		error = async.response_text(w, 413, "too large")
+	}
+	if error.kind != .None {
+		intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
+	}
+	return .Done
+}
+
+// A 413 sent while the client still uploads (RFC 9112 section 9.6): the answer
+// ends the connection with most of the body unread, and the client goes on
+// sending before it reads. The server reads out what still comes before it
+// closes, so every client reads the whole 413 and then the end: a socket closed
+// with input unread is answered with a reset, which can cost the client the
+// answer it had not read yet. /short answers "too large"; /long answers
+// US_EARLY_PAGE bytes, part of which may still be unsent when the server
+// closes.
+@(test)
+server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = us_early_handler
+	if !us_start(t, app, &r, {}) {
+		us_stop(t, app)
+		end_runtime(t, &r)
+		return
+	}
+	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
+	body: [16 * 1024]u8
+	for &b in body {
+		b = 'x'
+	}
+	long_page := strings.repeat("e", US_EARLY_PAGE, runtime.heap_allocator())
+	defer delete(long_page, runtime.heap_allocator())
+
+	for path in ([]string{"/short", "/long"}) {
+		expected := long_page if path == "/long" else "too large"
+		head_buffer: [128]u8
+		head := fmt.bprintf(head_buffer[:], "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n", path)
+		clean, reset, lost: int
+		for round in 0 ..< US_EARLY_ROUNDS {
+			client, dialed := net.dial_tcp(endpoint)
+			if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+				break
+			}
+			_, sent := net.send_tcp(client, transmute([]u8)head)
+			testing.expectf(t, sent == nil, "the head went out: %v", sent)
+			_, sent = net.send_tcp(client, body[:])
+			testing.expectf(t, sent == nil, "the first 16 KiB went out: %v", sent)
+			// More of the body: the server may already have answered and
+			// closed, and a send that fails ends it.
+			for _ in 0 ..< 16 {
+				if _, more := net.send_tcp(client, body[:]); more != nil {
+					break
+				}
+			}
+			answer: [dynamic]u8
+			answer.allocator = runtime.heap_allocator()
+			failure: net.TCP_Recv_Error
+			for {
+				buffer: [16384]u8
+				n, error := net.recv_tcp(client, buffer[:])
+				if error != nil {
+					failure = error
+					break
+				}
+				if n == 0 {
+					break
+				}
+				append(&answer, ..buffer[:n])
+			}
+			net.close(client)
+			text := string(answer[:])
+			split := strings.index(text, "\r\n\r\n")
+			whole := strings.has_prefix(text, "HTTP/1.1 413") && split >= 0 && text[split + 4:] == expected
+			switch {
+			case whole && failure == nil:
+				clean += 1
+			case whole:
+				reset += 1
+				log.infof("%s round %d: the 413, then %v", path, round, failure)
+			case:
+				lost += 1
+				log.infof("%s round %d: %d bytes of the answer, then %v", path, round, len(answer), failure)
+			}
+			delete(answer)
+		}
+		log.infof("early 413 (%s) during an upload: %d clean, %d reset after the answer, %d lost", path, clean, reset, lost)
+		testing.expectf(
+			t,
+			clean == US_EARLY_ROUNDS,
+			"every client read the 413 (%s) and the end: %d clean, %d reset, %d lost",
+			path,
+			clean,
+			reset,
+			lost,
+		)
+	}
+
+	us_stop(t, app)
+	testing.expect_value(t, us_count(&app.requests, .HTTP1), 2 * US_EARLY_ROUNDS)
+	testing.expect_value(t, us_count(&app.bytes_failed, .HTTP1), 0)
+	end_runtime(t, &r)
+}
+
+// One client of an early answer over TLS, as early_tcp_round: the fork's
+// blocking TLS client sends head and the body blocks, then reads until
+// close_notify (the clean end), another failure or the end of the stream.
+early_tls_round :: proc(
+	endpoint: net.Endpoint,
+	roots: ^tls.Root_Pool,
+	head: string,
+	status: string,
+	expected: string,
+) -> (
+	Early_Outcome,
+	int,
+	string,
+) {
+	allocator := runtime.heap_allocator()
+	socket, dialed := net.dial_tcp(endpoint)
+	if dialed != nil {
+		return .Lost, 0, fmt.tprintf("dial: %v", dialed)
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	_ = net.set_option(socket, .Send_Timeout, 10 * time.Second)
+	transport := new(net.TCP_Connection, allocator)
+	defer free(transport, allocator)
+	transport.socket = socket
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	config := tls.Config {
+		server_name = "synthetic.invalid",
+		root_cas    = roots.roots[:roots.count],
+	}
+	if error := tls.client(conn, net.tcp_connection(transport), config, allocator); error != nil {
+		net.close(socket)
+		return .Lost, 0, fmt.tprintf("client: %v", error)
+	}
+	defer tls.conn_close(conn)
+	if error := tls.handshake_until(conn, time.time_add(time.now(), 10 * time.Second)); error != nil {
+		return .Lost, 0, fmt.tprintf("handshake: %v", error)
+	}
+	if _, error := tls.write(conn, transmute([]u8)head); error != nil {
+		return .Lost, 0, fmt.tprintf("head: %v", error)
+	}
+	body: [16 * 1024]u8
+	for &b in body {
+		b = 'x'
+	}
+	for _ in 0 ..< 17 {
+		// The server may already have answered and closed.
+		if _, more := tls.write(conn, body[:]); more != nil {
+			break
+		}
+	}
+	answer: [dynamic]u8
+	answer.allocator = allocator
+	defer delete(answer)
+	failure: tls.Error
+	for {
+		buffer: [16384]u8
+		n, error := tls.read(conn, buffer[:])
+		append(&answer, ..buffer[:max(n, 0)])
+		if error != nil {
+			failure = error
+			break
+		}
+		if n == 0 {
+			break
+		}
+	}
+	failed := failure != nil && failure != tls.Error(tls.Protocol_Error.Close_Notify)
+
+	return early_outcome(string(answer[:]), status, expected, failed), len(answer), fmt.tprintf("%v", failure)
+}
+
+// The early answer of us_early_handler over TLS: the unified server's close
+// sends close_notify, shuts its write side and reads out what the client still
+// sends before it closes, so every client reads the whole 413. Closed with
+// the upload unread, the socket would answer with a reset, which can cost
+// the client the part of the answer it had not read yet.
+@(test)
+server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = us_early_handler
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(tls.Root_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	assert(tls.root_pool_parse(roots, H3E_CERT, runtime.heap_allocator()) == nil)
+	defer tls.root_pool_destroy(roots)
+	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
+	long_page := strings.repeat("e", US_EARLY_PAGE, runtime.heap_allocator())
+	defer delete(long_page, runtime.heap_allocator())
+
+	for path in ([]string{"/short", "/long"}) {
+		expected := long_page if path == "/long" else "too large"
+		head := fmt.tprintf("POST %s HTTP/1.1\r\nHost: synthetic.invalid\r\nContent-Length: 1048576\r\n\r\n", path)
+		counts: [Early_Outcome]int
+		for round in 0 ..< US_EARLY_ROUNDS {
+			outcome, got, failure := early_tls_round(endpoint, roots, head, "HTTP/1.1 413", expected)
+			counts[outcome] += 1
+			if outcome != .Clean {
+				log.infof("%s over TLS round %d: %v, %d bytes, then %s", path, round, outcome, got, failure)
+			}
+		}
+		log.infof("early 413 (%s) over TLS during an upload: %v", path, counts)
+		testing.expectf(t, counts[.Lost] == 0, "every client read the 413 (%s) over TLS: %v", path, counts)
+	}
+
+	us_stop(t, app)
+	testing.expect_value(t, us_count(&app.requests, .HTTP1), 2 * US_EARLY_ROUNDS)
+	testing.expect_value(t, us_count(&app.bytes_failed, .HTTP1), 0)
 	us_end(t, app)
 }

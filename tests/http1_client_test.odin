@@ -35,12 +35,33 @@ Client :: struct {
 	config:         H1_Client_Config,
 	// Cancel the exchange once its head arrived, then try to read the body.
 	cancel_at_head: bool,
+	// Writes at most chunk bytes per h1_exchange_write (zero: all that is
+	// left). With signal set, the second write waits for it, then for the
+	// socket to be readable: loopback delivers the server's answer
+	// asynchronously.
+	chunk:          int,
+	signal:         ^sync.Sema,
+	signalled:      bool,
+	readable:       bool,
+	writes:         int,
+	// With sizes set, write i pushes sizes[i] bytes (zero: an empty write),
+	// and the writes after the last size push what is left.
+	sizes:          []int,
+	piece:          int,
+	piece_sent:     int,
+	// Passed to h1_exchange_finish.
+	trailers:       []http.Header,
+	// What the second h1_exchange_write returned.
+	second_n:       int,
+	second_error:   Error_Kind,
 	// Results.
 	error:          Error,
 	early:          bool,
 	status:         int,
 	length:         i64,
 	coding:         Coding,
+	// Content-Encoding fields in the response head's headers.
+	encodings:      int,
 	decode_failure: Coding_Decode_Error,
 	received:       [8192]u8,
 	received_n:     int,
@@ -87,15 +108,60 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			c.step = .Write
 		case .Write:
-			if c.body_sent == len(c.body) {
+			if c.body_sent == len(c.body) && c.piece >= len(c.sizes) {
 				c.step = .Finish
 				continue
 			}
+			data := c.body[c.body_sent:]
+			if c.chunk > 0 && len(data) > c.chunk {
+				data = data[:c.chunk]
+			}
+			if c.piece < len(c.sizes) {
+				data = data[:c.sizes[c.piece] - c.piece_sent]
+				if len(data) == 0 {
+					// An empty write sends nothing.
+					n, empty := h1_exchange_write(&c.x, data)
+					if n != 0 || empty.kind != .None {
+						client_record(c, empty if empty.kind != .None else {kind = .Invalid_Config})
+						continue
+					}
+					c.piece += 1
+					continue
+				}
+			}
+			if c.signal != nil && c.writes == 1 && !c.readable {
+				if !c.signalled {
+					c.signalled = true
+					if !sync.sema_wait_with_timeout(c.signal, 10 * time.Second) {
+						client_record(c, {kind = .Timeout})
+						continue
+					}
+				}
+				readable := wait_stream(c.socket, true, false)
+				if readable.kind == .Pending {
+					return .Waiting
+				}
+				if readable.kind != .None {
+					client_record(c, readable)
+					continue
+				}
+				c.readable = true
+			}
 			n: int
-			n, error = h1_exchange_write(&c.x, c.body[c.body_sent:])
+			n, error = h1_exchange_write(&c.x, data)
+			c.writes += 1
+			if c.writes == 2 {
+				c.second_n, c.second_error = n, error.kind
+			}
 			#partial switch error.kind {
 			case .None:
 				c.body_sent += n
+				if c.piece < len(c.sizes) {
+					c.piece_sent += n
+					if c.piece_sent == c.sizes[c.piece] {
+						c.piece, c.piece_sent = c.piece + 1, 0
+					}
+				}
 				continue
 			case .Pending:
 			case .Peer_Closed:
@@ -107,7 +173,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				continue
 			}
 		case .Finish:
-			error = h1_exchange_finish(&c.x)
+			error = h1_exchange_finish(&c.x, c.trailers)
 			if error.kind == .Peer_Closed {
 				c.early = true
 				error = {}
@@ -125,6 +191,11 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			response, error = h1_exchange_head(&c.x)
 			if error.kind == .None {
 				c.status, c.length, c.coding = response.status, response.content_length, response.coding
+				for header in response.headers {
+					if strings.equal_fold(header.name, "Content-Encoding") {
+						c.encodings += 1
+					}
+				}
 				c.step = .Body
 				if c.cancel_at_head {
 					h1_exchange_cancel(&c.x)
@@ -182,9 +253,31 @@ Server_Script :: struct {
 	response:     string,
 	request_body: int,
 	close:        bool,
+	// Posted once the response was sent.
+	signal:       ^sync.Sema,
+	// After the response, the server keeps reading until the client closes.
+	drain:        bool,
+	// The request body is chunked: the server reads until it ended, and keeps
+	// it de-chunked in body.
+	chunked:      bool,
+	body:         [1024]u8,
+	body_n:       int,
 	// What the server read.
-	request:      [512]u8,
+	request:      [8192]u8,
 	request_n:    int,
+}
+
+// True once request[start:] holds a whole chunked body, de-chunked into
+// script.body.
+@(private = "file")
+script_chunked_done :: proc(script: ^Server_Script, start: int) -> bool {
+	decoder: v1.Chunk_Decoder
+	_ = v1.chunk_decoder_init(&decoder, u64(len(script.body)))
+	consumed, written, done, failure := v1.chunk_decoder_feed(&decoder, script.request[start:script.request_n], script.body[:])
+	_ = consumed
+	script.body_n = written
+
+	return done || failure.kind != .None
 }
 
 // Runs c against a raw server on the test thread that follows script.
@@ -232,12 +325,28 @@ run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
 		}
 		script.request_n += n
 		head := strings.index(string(script.request[:script.request_n]), "\r\n\r\n")
+		if head >= 0 && script.chunked {
+			if script_chunked_done(script, head + 4) {
+				break
+			}
+			continue
+		}
 		if head >= 0 && script.request_n >= head + 4 + script.request_body {
 			break
 		}
 	}
 	if script.response != "" {
 		_, _ = net.send_tcp(server, transmute([]u8)script.response)
+	}
+	if script.signal != nil {
+		sync.post(script.signal)
+	}
+	for script.drain {
+		scratch: [16 * 1024]u8
+		n, error := net.recv_tcp(server, scratch[:])
+		if error != nil || n <= 0 {
+			break
+		}
 	}
 	if script.close {
 		net.close(server)
@@ -260,6 +369,14 @@ h1_client_request_check :: proc(t: ^testing.T) {
 		headers = {{"X-A", "b"}},
 	}
 	testing.expect_value(t, h1_exchange_check(&ok, 10).http.kind, http.Error_Kind.None)
+	// -1 with an empty body is a chunked upload: GET sends no body.
+	testing.expect_value(t, h1_exchange_check(&ok, -1).http.kind, http.Error_Kind.None)
+	get := http.Request {
+		method = .GET,
+		url    = "http://example.test/",
+	}
+	testing.expect_value(t, h1_exchange_check(&get, -1).http.kind, http.Error_Kind.Invalid_Method)
+	testing.expect_value(t, h1_exchange_check(&get, -1).error.kind, Error_Kind.Invalid_Config)
 	reserved := http.Request {
 		url     = "http://example.test/",
 		headers = {{"Connection", "close"}},
@@ -341,7 +458,7 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = .Network_Error, failure = .Invalid_Chunk},
 		{name = "truncated", response = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", close = true, status = 200, length = 9, body = "short", error = .Network_Error, failure = .Unexpected_EOF},
 		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = .Network_Error, failure = .Invalid_Status},
-		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", error = .Network_Error, failure = .Unsupported_Content_Encoding},
+		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", status = 200, length = 1, body = "x", reusable = true},
 		{name = "upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nframes", status = 101, length = 0, prefetch = "frames"},
 	}
 	for test in cases {
@@ -399,6 +516,188 @@ h1_client_writes_head_and_body :: proc(t: ^testing.T) {
 	testing.expect(t, c.on_wire, "the request is on the wire")
 }
 
+// content_length -1 is a chunked upload: the head carries Transfer-Encoding:
+// chunked and no Content-Length, each write is one chunk, an empty write sends
+// nothing, and h1_exchange_finish sends the last chunk. The exchange is
+// reusable after it.
+@(test)
+h1_client_chunked_upload :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {
+		method  = .POST,
+		url     = "http://example.test/up",
+		headers = {{"X-Test", "1"}},
+	}
+	c.body = transmute([]u8)string("hello, chunked world")
+	c.sizes = {5, 0, 2, 13}
+	c.content_length = -1
+	script := Server_Script {
+		response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		chunked  = true,
+	}
+	run_client(t, c, &script)
+	wire :=
+		"POST /up HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive\r\nAccept-Encoding: identity\r\n" +
+		"Transfer-Encoding: chunked\r\nX-Test: 1\r\n\r\n" +
+		"5\r\nhello\r\n2\r\n, \r\nd\r\nchunked world\r\n0\r\n\r\n"
+	testing.expect_value(t, string(script.request[:script.request_n]), wire)
+	testing.expect_value(t, string(script.body[:script.body_n]), "hello, chunked world")
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.status, 200)
+	testing.expect_value(t, string(c.received[:c.received_n]), "ok")
+	testing.expect(t, c.reusable, "a chunked upload finished cleanly is reusable")
+}
+
+// h1_exchange_finish(trailers) on a chunked upload sends them after the last
+// chunk (RFC 9112 section 7.1.2), and the exchange stays reusable.
+@(test)
+h1_client_chunked_upload_with_trailers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {
+		method = .POST,
+		url    = "http://example.test/",
+	}
+	c.body = transmute([]u8)string("data")
+	c.content_length = -1
+	c.trailers = {{"X-Checksum", "abc"}, {"X-Count", "1"}}
+	script := Server_Script {
+		response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+		chunked  = true,
+	}
+	run_client(t, c, &script)
+	request := string(script.request[:script.request_n])
+	testing.expect(t, strings.has_suffix(request, "\r\n\r\n4\r\ndata\r\n0\r\nX-Checksum: abc\r\nX-Count: 1\r\n\r\n"), request)
+	testing.expect_value(t, string(script.body[:script.body_n]), "data")
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.status, 200)
+	testing.expect(t, c.reusable)
+}
+
+// Trailers h1_exchange_finish refuses: an invalid field or one that frames,
+// routes or authenticates the message is .Invalid_Config and leaves the
+// exchange unfailed; trailers on a Content-Length upload are .Unsupported.
+@(test)
+h1_client_refuses_trailers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	cases := []struct {
+		name:           string,
+		content_length: i64,
+		trailers:       []http.Header,
+		error:          Error_Kind,
+	} {
+		{"invalid name", -1, {{"Bad Name", "x"}}, .Invalid_Config},
+		{"invalid value", -1, {{"X-A", "a\r\nb"}}, .Invalid_Config},
+		{"content-length", -1, {{"Content-Length", "1"}}, .Invalid_Config},
+		{"transfer-encoding", -1, {{"Transfer-Encoding", "chunked"}}, .Invalid_Config},
+		{"host", -1, {{"host", "example.test"}}, .Invalid_Config},
+		{"fixed length", 1, {{"X-Checksum", "abc"}}, .Unsupported},
+	}
+	for test in cases {
+		c := new(Client, runtime.heap_allocator())
+		defer free(c, runtime.heap_allocator())
+		c.request = {
+			method = .POST,
+			url    = "http://example.test/",
+		}
+		c.body = transmute([]u8)string("x")
+		c.content_length = test.content_length
+		c.trailers = test.trailers
+		script: Server_Script
+		run_client(t, c, &script)
+		testing.expectf(t, c.error.kind == test.error, "%s: error %v", test.name, c.error.kind)
+		testing.expectf(t, c.failure.kind == .None, "%s: the exchange failed with %v", test.name, c.failure.kind)
+		testing.expect(t, !c.reusable)
+	}
+}
+
+// An empty chunked upload is the head and the last chunk alone.
+@(test)
+h1_client_chunked_upload_empty :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {
+		method = .PUT,
+		url    = "http://example.test/",
+	}
+	c.content_length = -1
+	script := Server_Script {
+		response = "HTTP/1.1 204 No Content\r\n\r\n",
+		chunked  = true,
+	}
+	run_client(t, c, &script)
+	request := string(script.request[:script.request_n])
+	testing.expect(t, strings.has_suffix(request, "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), request)
+	testing.expect(t, !strings.contains(request, "Content-Length"), request)
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.status, 204)
+	testing.expect(t, c.reusable)
+}
+
+// A final response that arrives during a chunked upload stops it as it stops
+// a fixed-length one: the next write reports .Peer_Closed.
+@(test)
+h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	allocator := runtime.heap_allocator()
+	c := new(Client, allocator)
+	defer free(c, allocator)
+	body := make([]u8, 1024 * 1024, allocator)
+	defer delete(body, allocator)
+	answered: sync.Sema
+	c.request = {
+		method = .POST,
+		url    = "http://example.test/upload",
+	}
+	c.body = body
+	c.content_length = -1
+	c.chunk = 16 * 1024
+	c.signal = &answered
+	script := Server_Script {
+		response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		signal   = &answered,
+		drain    = true,
+	}
+	run_client(t, c, &script)
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.second_error, Error_Kind.Peer_Closed)
+	testing.expect_value(t, c.second_n, 0)
+	testing.expect(t, c.early)
+	testing.expect_value(t, c.body_sent, c.chunk)
+	testing.expect_value(t, c.status, 413)
+	testing.expect(t, !c.reusable)
+}
+
+// A server that does not take chunked (an HTTP/1.0 server, or one that wants
+// a length) answers as it likes; the exchange reads that answer and is not
+// reused. The client cannot know the server's version before its first
+// response, so it does not avoid chunked on a fresh connection.
+@(test)
+h1_client_chunked_upload_refused_by_server :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {
+		method = .POST,
+		url    = "http://example.test/",
+	}
+	c.body = transmute([]u8)string("data")
+	c.content_length = -1
+	script := Server_Script {
+		response = "HTTP/1.0 411 Length Required\r\nContent-Length: 0\r\n\r\n",
+		chunked  = true,
+		drain    = true,
+	}
+	run_client(t, c, &script)
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.status, 411)
+	testing.expect(t, !c.reusable, "an HTTP/1.0 answer ends the connection")
+}
+
 // h1_exchange_cancel abandons the exchange: the body read after it fails
 // .Cancelled, and the exchange is not reusable although its response was fine.
 @(test)
@@ -447,6 +746,42 @@ h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 	testing.expect(t, !c.reusable)
 }
 
+// A final response that arrived while the socket still takes the body stops
+// the upload at the next write, not after the whole body: the server reads
+// the head, answers 413 and keeps reading, and the write after its answer
+// reports .Peer_Closed.
+@(test)
+h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	allocator := runtime.heap_allocator()
+	c := new(Client, allocator)
+	defer free(c, allocator)
+	body := make([]u8, 1024 * 1024, allocator)
+	defer delete(body, allocator)
+	answered: sync.Sema
+	c.request = {
+		method = .POST,
+		url    = "http://example.test/upload",
+	}
+	c.body = body
+	c.content_length = i64(len(body))
+	c.chunk = 16 * 1024
+	c.signal = &answered
+	script := Server_Script {
+		response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		signal   = &answered,
+		drain    = true,
+	}
+	run_client(t, c, &script)
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.second_error, Error_Kind.Peer_Closed)
+	testing.expect_value(t, c.second_n, 0)
+	testing.expect(t, c.early)
+	testing.expect_value(t, c.body_sent, c.chunk)
+	testing.expect_value(t, c.status, 413)
+	testing.expect(t, !c.reusable)
+}
+
 // A budget too small for the exchange's buffers refuses it with .Capacity, not
 // an out-of-memory .Allocation_Failed (docs/errors.md, row 8); the failure
 // keeps the Error after the failed begin.
@@ -471,8 +806,9 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.begun_failure.kind, Error_Kind.Capacity)
 }
 
-// Requests the facade does not send: a chunked upload, a body in the request,
-// a field the encoder refuses, fewer body bytes than declared.
+// Requests the facade does not send: a chunked GET, a body in the request,
+// a field the encoder refuses, fewer body bytes than declared, a ws or wss
+// URL.
 @(test)
 h1_client_refuses_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -484,10 +820,13 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		error:          Error_Kind,
 		failure:        http.Error_Kind,
 	} {
-		{"chunked upload", {method = .POST, url = "http://example.test/"}, -1, "", .Unsupported, .None},
+		{"chunked GET", {method = .GET, url = "http://example.test/"}, -1, "", .Invalid_Config, .Invalid_Method},
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", .Invalid_Config, .None},
 		{"reserved field", {url = "http://example.test/", headers = {{"Connection", "x"}}}, 0, "", .Invalid_Config, .Reserved_Header},
 		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Wrong_Phase, .None},
+		// A WebSocket URL parses, but it is no plain request (http.url_is_websocket).
+		{"ws URL", {url = "ws://example.test/"}, 0, "", .Invalid_Config, .Invalid_URL},
+		{"wss URL", {url = "WSS://example.test/chat"}, 0, "", .Invalid_Config, .Invalid_URL},
 	}
 	for test in cases {
 		c := new(Client, runtime.heap_allocator())
@@ -518,7 +857,9 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 }
 
 // Coded bodies are decoded through a Body_Decoder: gzip with Content-Length,
-// brotli in chunks, a corrupt gzip body, and one past max_decoded_bytes.
+// brotli in chunks, a corrupt gzip body, and one past max_decoded_bytes. A
+// coding outside decode, an unknown one, or two Content-Encoding fields pass
+// through as sent, with coding .Identity, as on HTTP/2 and HTTP/3.
 @(test)
 h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -580,6 +921,34 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			reusable = true,
 		},
 		{
+			name     = "gzip not asked",
+			response = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
+			coding   = .Identity,
+			body     = string(gzip),
+			reusable = true,
+		},
+		{
+			name     = "unknown coding",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: x-custom\r\nContent-Length: 5\r\n\r\nraw!!", allocator),
+			decode   = {.Gzip, .Brotli},
+			coding   = .Identity,
+			body     = "raw!!",
+			reusable = true,
+		},
+		{
+			name     = "two fields",
+			response = fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s",
+				len(gzip),
+				string(gzip),
+				allocator = allocator,
+			),
+			decode   = {.Gzip},
+			coding   = .Identity,
+			body     = string(gzip),
+			reusable = true,
+		},
+		{
 			name           = "corrupt gzip",
 			response       = fmt.aprintf(length_form, len(corrupt), string(corrupt), allocator = allocator),
 			decode         = {.Gzip},
@@ -614,6 +983,8 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		}
 		run_client(t, c, &script)
 		testing.expectf(t, c.coding == test.coding, "%s: coding %v", test.name, c.coding)
+		encodings := 2 if test.name == "two fields" else 1
+		testing.expectf(t, c.encodings == encodings, "%s: %d Content-Encoding fields", test.name, c.encodings)
 		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v (%v)", test.name, c.failure.kind, c.decode_failure)
 		testing.expectf(t, (c.decode_failure != .None) == test.decode_failure, "%s: decode failure %v", test.name, c.decode_failure)
 		testing.expectf(t, c.reusable == test.reusable, "%s: reusable %v", test.name, c.reusable)

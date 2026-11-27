@@ -47,6 +47,22 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 	}
 }
 
+// reactor_kernel_detach removes a descriptor before it is closed. epoll keeps
+// an interest until every descriptor of its open file description is closed,
+// so closing a dup of a socket that is still open elsewhere (the HTTP/3 client
+// watches its lane socket through one) would leave the interest behind: it
+// reports events with a stale token, and the next dup that reuses the number
+// fails to attach with EEXIST.
+reactor_kernel_detach :: proc(r: ^Reactor, socket: net.TCP_Socket) {
+	for {
+		err := linux.epoll_ctl(linux.Fd(r.kernel), .DEL, linux.Fd(socket), nil)
+		if err == .EINTR {
+			continue
+		}
+		return
+	}
+}
+
 reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	one := u64(1)
 

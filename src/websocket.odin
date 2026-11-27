@@ -47,8 +47,8 @@ WS_DEFAULT_CLOSE_TIMEOUT :: time.Second
 // WS_Config.ping_interval that sends no Ping.
 WS_PING_OFF :: time.Duration(-1)
 
-// The longest timeout or ping interval a configuration may name.
-@(private)
+// The longest timeout or ping interval a WS_Config may name: ws_config_resolve
+// refuses a larger one.
 WS_MAX_TIMEOUT :: 24 * time.Hour
 // Bytes read from the tunnel at a time.
 @(private)
@@ -650,9 +650,11 @@ ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 	return {}
 }
 
-// How an ended session ended, as an Error: its recorded Error, else the
-// reason's kind.
-@(private)
+// How an ended session ended, as an Error: the Error it recorded, else the one
+// its WS_Close.reason names (.Peer_Closed, .Refused, a protocol failure,
+// .Capacity, .Timeout, .Cancelled), else .Closed (a local close). A session
+// that has not ended has no reason, so it answers .Closed: check
+// ws_session_closed first.
 ws_end_error :: proc(s: ^WS_Session) -> Error {
 	if s._close.error.kind != .None {
 		return s._close.error
@@ -784,8 +786,13 @@ ws_session_valid :: proc(s: ^WS_Session) -> bool {
 	return s != nil && s._self == s
 }
 
-// Fills the defaults of a configuration and checks its bounds.
-@(private)
+// Returns the configuration with every zero field replaced by its default
+// (WS_DEFAULT_*, ping_interval half of idle_timeout, allocator
+// context.allocator), and whether the result is within bounds: sizes positive
+// and at most WS_MAX_MESSAGE_BYTES, at most 65536 fragments, every timeout
+// positive and at most WS_MAX_TIMEOUT, ping_interval WS_PING_OFF or in
+// [0, WS_MAX_TIMEOUT]. ws_connect_*, ws_dial_* and ws_accept_* run it
+// themselves; call it to validate a configuration early.
 ws_config_resolve :: proc(config: WS_Config) -> (WS_Config, bool) {
 	result := config
 	if result.max_frame_bytes == 0 {
@@ -1745,10 +1752,17 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 	return {}
 }
 
-// The attached step of a server's tunnel.
+// The attached step of a server's tunnel. A server shutting down closes the
+// session with 1001 (going away, RFC 6455 section 7.4.1), as the HTTP/1.1
+// connection does for a session over its Stream.
 @(private)
 ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
-	return ws_session_resume(cast(^WS_Session)user)
+	s := cast(^WS_Session)user
+	if h2_tunnel_server_draining(t) {
+		_ = ws_close(s, 1001, "server shutdown")
+	}
+
+	return ws_session_resume(s)
 }
 
 @(private)
@@ -1953,6 +1967,10 @@ ws_h3_server_step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
 	s := cast(^WS_Session)user
 	if s._stepping {
 		return .Waiting
+	}
+	// A listener shutting down closes the session with 1001, as ws_h2_step.
+	if h3_tunnel_listener_draining(t) {
+		_ = ws_close(s, 1001, "server shutdown")
 	}
 
 	return ws_session_run(s)

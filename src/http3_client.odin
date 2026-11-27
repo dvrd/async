@@ -247,7 +247,8 @@ h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 // Begins request on p from task, which then owns x. content_length is the
 // body's length, or -1 when unknown (no content-length is sent then); the
 // body is pushed with h3_exchange_write and ended with h3_exchange_finish (also
-// for a request without one). request.url must be https; request.body and
+// for a request without one). request.url must be https (a wss URL is refused
+// as ws is: http.url_is_websocket, .Invalid_URL); request.body and
 // request.trailers are ignored. dial says where to connect: host and port,
 // the deadline (required: it bounds DNS, the handshake and the exchange), DNS
 // and the address policy; from dial.tls the server name (else dial.host),
@@ -282,6 +283,10 @@ h3_exchange_begin :: proc(
 	}
 	if content_length < -1 {
 		return {kind = .Invalid_Config}
+	}
+	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+		// A WebSocket URL parses, but it is not an HTTP request.
+		return h3_exchange_begin_failed(x, {kind = .Invalid_Config}, {http = {kind = .Invalid_URL}})
 	}
 	x^ = {
 		_self           = x,
@@ -460,14 +465,8 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		sync.unlock(&p._mutex)
 		h3_watch_close(&x._watch, &x._watched)
 		if e != .None {
-			error := h3_client_error(e)
 			code, reset := reset_code.?
-			if reset && e == .Protocol {
-				// The capsule reports the peer's reset of the response stream
-				// as a malformed response; it is the peer's reset (row 11).
-				error = {kind = .Peer_Reset}
-			}
-			h3_exchange_fail(x, error, e, code if reset else 0)
+			h3_exchange_fail(x, h3_client_error(e), e, code if reset else 0)
 		}
 		x._state = .Done
 		return .Done
@@ -1420,8 +1419,9 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 	case .Certificate, .Protocol:
 		// A certificate or handshake failure, or invalid peer data.
 		return protocol_failed()
-	case .Request_Rejected:
-		// H3_REQUEST_REJECTED resets the stream before processing it.
+	case .Request_Rejected, .Peer_Reset:
+		// The peer reset the response stream (docs/errors.md row 11);
+		// H3_REQUEST_REJECTED resets it before processing the request.
 		return {kind = .Peer_Reset}
 	case .Network:
 		// The lane's connection failed; the capsule gives no cause.

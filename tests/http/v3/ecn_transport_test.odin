@@ -170,6 +170,10 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 @(test)
 h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
 	store := retry_test_store(t)
 	defer credential_store.destroy(&store)
 	server := new(Retry_Server)
@@ -223,7 +227,7 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 	process, pe := os.process_start(
 		{
 			command = []string {
-				"/opt/homebrew/opt/curl/bin/curl",
+				curl,
 				"--http3-only",
 				"--insecure",
 				"--noproxy",
