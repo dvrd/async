@@ -297,6 +297,8 @@ Client :: struct {
 	saw_odcid:                                                                    bool,
 	// The lane's socket is non-blocking (Pool_Config.nonblocking).
 	nonblocking:                                                                  bool,
+	// client_pump is taking in a batch of datagrams and drives after it.
+	ingest_batch:                                                                 bool,
 	// The last client_pump found the socket empty (or did not read it).
 	recv_idle:                                                                    bool,
 	// An Upload_Source.next reported End.
@@ -1342,50 +1344,76 @@ client_pump :: proc(c: ^Client) -> bool {
 		return false
 	}
 
+	// A non-blocking lane takes in every datagram already waiting before it
+	// drives again: a drive reads the upload and writes stream data, and an
+	// incoming ACK or packet that waits behind it inflates the peer's RTT and
+	// holds its window. A blocking socket would wait out its receive timeout
+	// on an empty queue, so it takes one per turn.
 	buf: [4096]u8
-	n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
-	// Linux reports a receive timeout as EAGAIN, which is Would_Block.
-	if rerr == .Timeout || rerr == .Would_Block || rerr == .Interrupted {
-		c.recv_idle = true
+	for taken := 1; ; taken += 1 {
+		n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
+		// Linux reports a receive timeout as EAGAIN, which is Would_Block.
+		if rerr == .Timeout || rerr == .Would_Block || rerr == .Interrupted {
+			if taken > 1 {
+				// The queue is drained: the next turn drives with all of it
+				// taken in, the upload included.
+				return true
+			}
 
-		if c.early_started && !c.finished_sent {
-			if !client_early_drive(c) {
-				return false
+			c.recv_idle = true
+
+			if c.early_started && !c.finished_sent {
+				if !client_early_drive(c) {
+					return false
+				}
+
+				return client_retransmit(c)
+			}
+
+			if c.adopted {
+				return client_application_drive(c)
 			}
 
 			return client_retransmit(c)
 		}
 
-		if c.adopted {
-			return client_application_drive(c)
+		// Nothing is known about the sender yet: an empty datagram, or one too
+		// large for the buffer, is dropped like any other that is not a packet of
+		// this connection. Only a failure of the socket itself ends it.
+		if rerr == .Excess_Truncated || rerr == nil && n <= 0 {
+			return true
 		}
 
-		return client_retransmit(c)
-	}
+		if rerr != nil {
+			if rerr == .Connection_Refused {
+				return client_fail(c, .Network, "refused")
+			}
 
-	// Nothing is known about the sender yet: an empty datagram, or one too
-	// large for the buffer, is dropped like any other that is not a packet of
-	// this connection. Only a failure of the socket itself ends it.
-	if rerr == .Excess_Truncated || rerr == nil && n <= 0 {
-		return true
-	}
-
-	if rerr != nil {
-		if rerr == .Connection_Refused {
-			return client_fail(c, .Network, "refused")
+			return client_fail(c, .Network, "recv")
 		}
 
-		return client_fail(c, .Network, "recv")
+		if !c.adopted && from != c.peer {
+			return true
+		}
+
+		c.incoming_peer = from
+		c.incoming_metadata = metadata
+		// Within a batch the drive waits for the batch: one ACK then covers
+		// every packet of it, where a drive per datagram sends one each.
+		batch := c.nonblocking && c.adopted
+		c.ingest_batch = batch
+		ingested := client_ingest(c, buf[:n])
+		c.ingest_batch = false
+
+		if !ingested {
+			return false
+		}
+
+		if !batch || c.dead || taken >= CLIENT_DRAIN_DATAGRAMS {
+			// The next turn starts with the drive the batch held back.
+			return true
+		}
 	}
-
-	if !c.adopted && from != c.peer {
-		return true
-	}
-
-	c.incoming_peer = from
-	c.incoming_metadata = metadata
-
-	return client_ingest(c, buf[:n])
 }
 
 client_drive :: proc(c: ^Client) {
@@ -1954,7 +1982,9 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 		}
 	}
 
-	client_drive(c)
+	if !c.ingest_batch {
+		client_drive(c)
+	}
 
 	return !c.dead
 }
