@@ -1149,7 +1149,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	   config.http3.endpoint.port != 0 {
 		return result, false
 	}
-	if tls, secure := config.tls.?; secure && (tls.alpn != nil || tls.require_alpn) {
+	if tls, configured := config.tls.?; configured && (tls.alpn != nil || tls.require_alpn) {
 		return result, false
 	}
 	if result.websocket {

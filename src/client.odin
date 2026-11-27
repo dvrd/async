@@ -1408,9 +1408,9 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 	case .Closing:
 		error := stream_close(&conn.stream, conn.deadline)
 		if error.kind == .Pending {
-			result, failed := server_stream_wait(c._runtime, &conn.stream)
+			waited, failed := server_stream_wait(c._runtime, &conn.stream)
 			if failed.kind == .None {
-				return result, false
+				return waited, false
 			}
 			// The close cannot be waited for: abort it.
 			stream_abort(&conn.stream)
@@ -1418,11 +1418,11 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 		conn.state = .Quiesce
 		fallthrough
 	case .Quiesce:
-		result := stream_teardown(&conn.stream)
-		if result == .Done {
+		torn := stream_teardown(&conn.stream)
+		if torn == .Done {
 			return .Yield, true
 		}
-		return result, false
+		return torn, false
 	}
 
 	return .Waiting, false

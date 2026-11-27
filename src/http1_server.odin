@@ -23,7 +23,6 @@ package async
 // the Stream.
 
 import "core:mem"
-import "core:net"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -907,8 +906,8 @@ h1_request_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, mor
 			// The handler finished without a response: the body's failure if one
 			// ended it, else a handler that never answered.
 			status := c._body_status if c._body_status != .None else .Internal_Server_Error
-			error := c._body_error if c._body_error.kind != .None else Error{kind = .Wrong_Phase}
-			h1_answer(c, status, error, c._failure if c._failure.kind != .None else {kind = .Invalid_Config})
+			cause := c._body_error if c._body_error.kind != .None else Error{kind = .Wrong_Phase}
+			h1_answer(c, status, cause, c._failure if c._failure.kind != .None else {kind = .Invalid_Config})
 			return .Yield, true
 		}
 		if c._response_done {

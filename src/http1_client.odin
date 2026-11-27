@@ -1095,11 +1095,11 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 				}
 				return h1_exchange_fail(x, error, detail)
 			}
-			rejected := budget_rejections(x._allocator)
+			rejections := budget_rejections(x._allocator)
 			encoded, refused := make([]u8, H1_ENCODED_BYTES, x._allocator)
 			if refused != nil {
 				body_decoder_destroy(&x._decoder)
-				return h1_exchange_fail(x, allocation_failure(x._allocator, refused, rejected), {kind = .Allocation_Failed, allocation = refused})
+				return h1_exchange_fail(x, allocation_failure(x._allocator, refused, rejections), {kind = .Allocation_Failed, allocation = refused})
 			}
 			x._encoded = encoded
 			x._decoding = true

@@ -30,7 +30,6 @@ package async
 
 import "core:mem"
 import "core:time"
-import budget "budget"
 import http "http"
 import hpack "http/hpack"
 import http2 "http/v2"
