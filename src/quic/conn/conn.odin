@@ -841,11 +841,19 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 			migration_ack(c, parsed)
 		}
 		acknowledge_tx(c, parsed)
+		// The peer's ACK Delay comes out of the RTT sample, which only the
+		// range holding the largest acknowledged packet takes (RFC 9002
+		// section 5.3). Initial and Handshake ACKs are not delayed, and
+		// their delay is ignored.
+		peer_delay: i64
+		if space == .Application {
+			peer_delay = ack_delay_ms(parsed.ack_delay, c.model.peer_ack_delay_exponent)
+		}
 		// Retire lower acknowledged ranges before the largest ACK can detect
 		// loss in intervening packet numbers.
 		for ri := parsed.ack_n - 1; ri >= 0; ri -= 1 {
 			r := parsed.ack_ranges[ri]
-			_, ae := harness.acknowledge(&c.model, now, space, r[0], r[1], 0, false, 0, nil)
+			_, ae := harness.acknowledge(&c.model, now, space, r[0], r[1], peer_delay if ri == 0 else 0, false, 0, nil)
 			if ae != .None {
 				c.reason = "ACK range accounting"
 				return map_harness(ae)
@@ -1714,7 +1722,7 @@ send_crypto :: proc(
 		more_data = off^ + chunk < len(data),
 		probe     = c.force_probe,
 	}
-	attach_ack(c, &req, space)
+	attach_ack(c, &req, space, now)
 	frame: [MAX_DATAGRAM]u8
 	at := 0
 	aok: bool
@@ -1759,7 +1767,7 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error) {
 		handshake_confirmed = true,
 		probe               = c.force_probe,
 	}
-	attach_ack(c, &req, .Application)
+	attach_ack(c, &req, .Application, now)
 	frame: [64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if !ok {
@@ -1808,7 +1816,7 @@ send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: harness.Space) 
 		more_data = c.pings > 1,
 		probe     = c.force_probe,
 	}
-	attach_ack(c, &req, space)
+	attach_ack(c, &req, space, now)
 	frame: [64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if !ok {
@@ -1888,9 +1896,10 @@ send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, bool)
 			attach_ack   = true,
 			ack_largest  = hi,
 			ack_smallest = lo,
+			ack_delay    = harness.pending_ack_delay(&c.model, space, now),
 		}
 		frame: [64]u8
-		at, ok := encode_transport_ack(c, frame[:], 0, int(space), hi, lo)
+		at, ok := encode_transport_ack(c, frame[:], 0, int(space), hi, lo, ack_delay_field(req.ack_delay))
 		if !ok {
 			return 0, .Protocol, true
 		}
@@ -1906,7 +1915,7 @@ send_stream_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error
 }
 
 @(private)
-attach_ack :: proc(c: ^Connection, req: ^harness.Emit, space: harness.Space) {
+attach_ack :: proc(c: ^Connection, req: ^harness.Emit, space: harness.Space, now: i64) {
 	lo, hi, ready := harness.pending_ack(&c.model, space)
 	if !ready || c.model.spaces[int(space)].discarded {
 		return
@@ -1914,6 +1923,7 @@ attach_ack :: proc(c: ^Connection, req: ^harness.Emit, space: harness.Space) {
 	req.attach_ack = true
 	req.ack_smallest = lo
 	req.ack_largest = hi
+	req.ack_delay = harness.pending_ack_delay(&c.model, space, now)
 }
 
 @(private)
@@ -1921,7 +1931,29 @@ encode_ack_if :: proc(c: ^Connection, dst: []u8, at: int, req: harness.Emit) -> 
 	if !req.attach_ack {
 		return at, true
 	}
-	return encode_transport_ack(c, dst, at, int(req.space), req.ack_largest, req.ack_smallest)
+	return encode_transport_ack(c, dst, at, int(req.space), req.ack_largest, req.ack_smallest, ack_delay_field(req.ack_delay))
+}
+
+// ack_delay_field is the ACK Delay field for a delay of ms milliseconds: in
+// microseconds, scaled down by our ack_delay_exponent, which we never advertise
+// and so is the default (RFC 9000 sections 18.2 and 19.3).
+ack_delay_field :: proc(ms: i64) -> u64 {
+	if ms <= 0 {
+		return 0
+	}
+	// 2^40 ms is decades: past it the value only has to stay a varint.
+	return u64(min(ms, i64(1) << 40)) * 1000 >> harness.K_ACK_DELAY_EXPONENT
+}
+
+// ack_delay_ms is a peer's ACK Delay field in milliseconds, scaled up by the
+// exponent it advertised.
+ack_delay_ms :: proc(field, exponent: u64) -> i64 {
+	if exponent > 20 {
+		return 0
+	}
+	// Past 2^40 units the delay is longer than any max_ack_delay; the
+	// receiver caps it once the handshake is confirmed.
+	return i64((min(field, u64(1) << 40) << exponent) / 1000)
 }
 
 @(private)
@@ -2280,12 +2312,18 @@ Timing_Stats :: struct {
 }
 
 // Transfer the wire driver's clock without restarting activity at TLS adoption.
-configure_timing :: proc(c: ^Connection, state: idle.State, peer_max_ack_delay_ms: u64 = 25) -> Error {
-	if c == nil || !c.initialized || peer_max_ack_delay_ms >= 1 << 14 {
+configure_timing :: proc(
+	c: ^Connection,
+	state: idle.State,
+	peer_max_ack_delay_ms: u64 = 25,
+	peer_ack_delay_exponent: u64 = harness.K_ACK_DELAY_EXPONENT,
+) -> Error {
+	if c == nil || !c.initialized || peer_max_ack_delay_ms >= 1 << 14 || peer_ack_delay_exponent > 20 {
 		return .Invalid
 	}
 	c.idle = state
 	c.model.max_ack_delay = i64(peer_max_ack_delay_ms)
+	c.model.peer_ack_delay_exponent = peer_ack_delay_exponent
 	return .None
 }
 
@@ -2880,7 +2918,7 @@ post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error,
 		more_data = state.send_off + n < state.send_n,
 		probe     = c.force_probe,
 	}
-	attach_ack(c, &request, .Application)
+	attach_ack(c, &request, .Application, now)
 	frame: [MAX_DATAGRAM]u8
 	at, ok := encode_ack_if(c, frame[:], 0, request)
 	if !ok {

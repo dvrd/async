@@ -2077,3 +2077,41 @@ conn_invalid_ecn_feedback_disables_marks_preserves_streams :: proc(t: ^testing.T
 	testing.expect_value(t, re, .None)
 	testing.expect(t, received == 1 && fin && got[0] == 2)
 }
+
+// An ACK reports how long its sender held the largest packet, and the
+// receiver takes that time out of its RTT sample (RFC 9002 section 5.3): an
+// ACK sent 20 ms after the packet arrived over a zero-delay link gives a 20 ms
+// latest_rtt but does not raise smoothed_rtt.
+@(test)
+conn_ack_delay_is_taken_out_of_the_rtt :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect(t, conn.established(p.client) && conn.established(p.server))
+	before := conn.stats(p.client)
+	now := i64(p.link.now)
+	payload := [?]u8{'d', 'e', 'l', 'a', 'y'}
+	_, we := conn.write(p.client, 0, payload[:], true)
+	testing.expect_value(t, we, conn.Error.None)
+	buf: [conn.MAX_DATAGRAM]u8
+	n, pe := conn.pump(p.client, now, buf[:])
+	testing.expect(t, pe == .None && n > 0)
+	testing.expect_value(t, conn.ingest(p.server, now, 1, buf[:n]), conn.Error.None)
+	testing.expect_value(t, harness.pending_ack_delay(&p.server.model, .Application, now + 20), i64(20))
+	n, pe = conn.pump(p.server, now + 20, buf[:])
+	testing.expect(t, pe == .None && n > 0)
+	testing.expect_value(t, conn.ingest(p.client, now + 20, 2, buf[:n]), conn.Error.None)
+	after := conn.stats(p.client)
+	testing.expect_value(t, after.latest_rtt, i64(20))
+	testing.expectf(
+		t,
+		after.smoothed_rtt <= before.smoothed_rtt,
+		"smoothed_rtt %d -> %d",
+		before.smoothed_rtt,
+		after.smoothed_rtt,
+	)
+	got: [8]u8
+	rn, fin, re := conn.read(p.server, 0, got[:])
+	testing.expect(t, re == .None && fin && rn == len(payload))
+}

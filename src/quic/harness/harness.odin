@@ -17,6 +17,9 @@ K_GRANULARITY_MS :: i64(1)
 K_INITIAL_RTT_MS :: i64(333)
 K_PERSISTENT_CONGESTION_THRESHOLD :: 3
 K_MAX_ACK_DELAY_MS :: i64(25)
+// The ack_delay_exponent both sides use while neither advertises one (RFC 9000
+// section 18.2): the ACK Delay field counts units of 8 microseconds.
+K_ACK_DELAY_EXPONENT :: u64(3)
 K_ANTI_AMPLIFICATION :: 3
 K_MIN_INITIAL_DATAGRAM :: 1200
 K_INITIAL_WINDOW_PACKETS :: 10
@@ -115,6 +118,10 @@ Space_State :: struct {
 	has_largest_acked:     bool,
 	largest_recv:          u64,
 	has_largest_recv:      bool,
+	// When largest_recv arrived: an ACK reports the time since then as its
+	// ACK Delay (RFC 9000 section 19.3).
+	largest_recv_at:       i64,
+	has_largest_recv_at:   bool,
 	last_ack_eliciting_at: i64,
 	ack_eliciting_flight:  int,
 	loss_at:               i64,
@@ -135,6 +142,8 @@ Model :: struct {
 	max_datagram_size:        int,
 	granularity:              i64,
 	max_ack_delay:            i64,
+	// The peer's ack_delay_exponent, which scales the ACK Delay it sends.
+	peer_ack_delay_exponent:  u64,
 	packets:                  [3][]Packet,
 	streams:                  []Stream,
 	spaces:                   [3]Space_State,
@@ -302,6 +311,7 @@ init :: proc(
 		next_send_stream  = 0 if role == .Client else 1,
 		next_recv_stream  = 1 if role == .Client else 0,
 	}
+	m.peer_ack_delay_exponent = K_ACK_DELAY_EXPONENT
 	copy(m.local_cid[:], local_cid)
 	copy(m.peer_cid[:], peer_cid)
 	m.packets[0] = initial_packets

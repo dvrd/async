@@ -294,11 +294,12 @@ encode_transport_ack :: proc(
 	start: int,
 	space: int,
 	largest, smallest: u64,
+	delay: u64 = 0,
 ) -> (
 	int,
 	bool,
 ) {
-	at, ok := encode_ack(dst, start, largest, smallest)
+	at, ok := encode_ack(dst, start, largest, smallest, delay)
 	if !ok || !c.ecn.receive_valid[space] {
 		return at, ok
 	}

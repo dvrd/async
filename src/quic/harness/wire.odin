@@ -433,6 +433,21 @@ pending_ack :: proc(m: ^Model, space: Space) -> (smallest, largest: u64, ok: boo
 	return sp.recv_base + u64(bot), sp.recv_base + u64(top), true
 }
 
+// pending_ack_delay is the ACK Delay, in milliseconds, of an ACK sent at now for
+// the packets pending_ack names: the time since the largest of them arrived.
+// Initial and Handshake ACKs are sent at once and report 0 (RFC 9000 section
+// 13.2.1, RFC 9002 section 5.3), as does a space whose arrival time is unknown.
+pending_ack_delay :: proc(m: ^Model, space: Space, now: i64) -> i64 {
+	if m == nil || !m.initialized || space != .Application {
+		return 0
+	}
+	sp := m.spaces[int(space)]
+	if !sp.has_largest_recv_at || now <= sp.largest_recv_at {
+		return 0
+	}
+	return now - sp.largest_recv_at
+}
+
 @(private)
 mark_received :: proc(sp: ^Space_State, pn: u64) -> bool {
 	if !sp.has_recv {
@@ -555,6 +570,10 @@ receive :: proc(m: ^Model, now: i64, path: u32, datagram: []u8) -> Error {
 	}
 	if mark_received(&m.spaces[int(space)], full) {
 		return .None
+	}
+	if m.spaces[int(space)].largest_recv == full {
+		m.spaces[int(space)].largest_recv_at = now
+		m.spaces[int(space)].has_largest_recv_at = true
 	}
 	body := datagram[packet.packet_number_offset + fields.packet_number_length:consumed]
 	magic, mok := get_u32(body)
