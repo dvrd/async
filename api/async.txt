@@ -211,6 +211,7 @@ WS_Events	struct	struct
 WS_Failure	struct	struct
 WS_Frame_Error	alias	websocket_api.Frame_Error
 WS_MAX_MESSAGE_BYTES	const	64 * mem.Megabyte
+WS_MAX_TIMEOUT	const	24 * time.Hour
 WS_Message	struct	struct
 WS_Message_Error	alias	websocket_api.Message_Error
 WS_Message_Kind	enum	enum
@@ -579,6 +580,7 @@ ws_accept_h1	proc	proc(
 ws_accept_h2	proc	proc(
 ws_accept_h3	proc	proc(
 ws_close	proc	proc(s: ^WS_Session, code: u16, reason: string) -> Error
+ws_config_resolve	proc	proc(config: WS_Config) -> (WS_Config, bool)
 ws_connect_h2	proc	proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error
 ws_connect_h3	proc	proc(
 ws_dial_begin	proc	proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial_Config) -> Error
@@ -586,6 +588,7 @@ ws_dial_destroy	proc	proc(d: ^WS_Dial)
 ws_dial_failure	proc	proc(d: ^WS_Dial) -> WS_Failure
 ws_dial_finish	proc	proc(d: ^WS_Dial, out: ^WS_Session) -> Error
 ws_dial_wait	proc	proc(d: ^WS_Dial) -> Error
+ws_end_error	proc	proc(s: ^WS_Session) -> Error
 ws_message_next	proc	proc(s: ^WS_Session, out: ^WS_Message) -> Error
 ws_message_send	proc	proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error
 ws_ping	proc	proc(s: ^WS_Session, payload: []u8) -> Error

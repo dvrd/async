@@ -1360,3 +1360,27 @@ ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	wse_seen_free(&client.seen)
 	wse_seen_free(&server.seen)
 }
+
+// ws_config_resolve, WS_MAX_TIMEOUT and ws_end_error are public: a consumer
+// validates its own configuration and turns an ended session into an Error.
+@(test)
+ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
+	config, valid := async.ws_config_resolve({})
+	testing.expect(t, valid)
+	testing.expect_value(t, config.idle_timeout, async.WS_DEFAULT_IDLE_TIMEOUT)
+	testing.expect_value(t, config.ping_interval, async.WS_DEFAULT_IDLE_TIMEOUT / 2)
+
+	_, at_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT})
+	testing.expect(t, at_limit)
+	_, over_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT + time.Second})
+	testing.expect(t, !over_limit)
+
+	s: async.WS_Session
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Closed)
+	s._close.reason = .Peer_Close
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Peer_Closed)
+	s._close.reason = .Timeout
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Timeout)
+	s._close.error = {kind = .Network_Error}
+	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Network_Error)
+}
