@@ -45,6 +45,9 @@ H3E_Route :: enum {
 	// A response that cancels its exchange after five of its hundred bytes:
 	// the listener resets the request's stream.
 	Abort,
+	// A response of H3E_BIG bytes that stops after its first chunk and waits
+	// for the client to give it up: the request is still open when it does.
+	Stall,
 }
 
 // H3_REQUEST_INCOMPLETE: not the capsule's default H3_REQUEST_CANCELLED, so a
@@ -149,6 +152,8 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Bulk
 	case "/abort":
 		return .Abort
+	case "/stall":
+		return .Stall
 	}
 
 	return .Unknown
@@ -324,6 +329,25 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			return .Done
 		}
 		h3e_submit(q, H3E_BIG, nil)
+	case .Stall:
+		if !q.responded && !h3e_respond(l, request, q, 200, H3E_BIG) {
+			return .Done
+		}
+		if q.produced == 0 {
+			// One chunk, never finished: the response stays open.
+			chunk, error := owned.allocate(H3E_CHUNK, runtime.heap_allocator())
+			if error.kind != .None {
+				return .Done
+			}
+			for &c, i in chunk.data {
+				c = h3e_byte(i)
+			}
+			if exchange.submit(&q.x, &chunk) != .Accepted {
+				owned.destroy(&chunk)
+				return .Done
+			}
+			q.produced = H3E_CHUNK
+		}
 	case .Gzip:
 		if !q.responded {
 			for header in request.headers {

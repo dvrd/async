@@ -285,7 +285,11 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 // h3_exchange_cancel in the middle of a response: its read and write return
 // .Cancelled at once (docs/errors.md row 13), the exchange's failure is the
 // cancel, the listener sees its request reset, and the lane is usable: the
-// next exchange completes on it without resolving the host again.
+// next exchange completes on it without resolving the host again. The
+// cancelled response is /stall, which never finishes: a lane that takes in
+// every waiting datagram can hold, and acknowledge, all of /big before the
+// task reads its first byte, and the listener would then see a request that
+// completed rather than one reset.
 @(test)
 h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -300,7 +304,7 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
 
 	jobs := []H3C_Job {
-		{path = "/big", method = .GET, cancel_after = 1},
+		{path = "/stall", method = .GET, cancel_after = 1},
 		{path = "/hello", method = .GET},
 		{path = "/big", method = .GET},
 	}
