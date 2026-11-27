@@ -853,6 +853,11 @@ H2E_Client :: struct {
 	eof:     bool,
 	failed:  bool,
 	goaway:  bool,
+	// A send failed: nothing more is written, but what the server sent
+	// before is still read, up to its end. read_error is the failed read
+	// that ended the input instead of the server's end, such as a reset.
+	write_failed: bool,
+	read_error:   net.Network_Error,
 	// GOAWAY frames the server sent, and the last one's stream ID and code.
 	goaways:     int,
 	goaway_last: u32,
@@ -942,7 +947,7 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 // nothing moved.
 h2e_client_pump :: proc(cl: ^H2E_Client) {
 	progress := false
-	for {
+	for !cl.write_failed {
 		view, ok := http2.connection_output_front(&cl.c)
 		if !ok {
 			break
@@ -950,8 +955,10 @@ h2e_client_pump :: proc(cl: ^H2E_Client) {
 		n, error := net.send_tcp(cl.socket, view.bytes)
 		if error != .None {
 			_ = http2.connection_output_advance(&cl.c, view.token, 0)
+			// The server's last frames may still wait to be read: a failed
+			// send ends the writing only.
 			if error != .Would_Block {
-				cl.eof = true
+				cl.write_failed = true
 			}
 			break
 		}
@@ -968,7 +975,7 @@ h2e_client_pump :: proc(cl: ^H2E_Client) {
 				progress = true
 			}
 		} else if error != .Would_Block && error != .Interrupted {
-			cl.eof = true
+			cl.eof, cl.read_error = true, error
 		}
 	}
 	fed := http2.connection_feed(&cl.c, cl.input[cl.at:cl.have], 0)
@@ -1043,7 +1050,9 @@ h2e_client_send :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream, data: string, e
 	return false
 }
 
-// Pumps the client until cond(cl, st) or the timeout.
+// Pumps the client until cond(cl, st) or the timeout. A connection that
+// failed is pumped once more and cond asked again: input read before the
+// failure may still hold what cond waits for.
 h2e_client_until :: proc(
 	cl: ^H2E_Client,
 	st: ^H2E_Client_Stream,
@@ -1052,7 +1061,11 @@ h2e_client_until :: proc(
 ) -> bool {
 	start := time.tick_now()
 	for !cond(cl, st) {
-		if time.tick_since(start) > timeout || cl.failed {
+		if cl.failed {
+			h2e_client_pump(cl)
+			return cond(cl, st)
+		}
+		if time.tick_since(start) > timeout {
 			return false
 		}
 		h2e_client_pump(cl)
