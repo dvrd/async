@@ -841,7 +841,9 @@ h2_tunnel_writable :: proc(t: ^H2_Tunnel) -> int {
 
 // Attaches step: the connection's resume loop calls it on the connection task
 // after dispatching events and before flushing, whenever the tunnel's
-// readiness changes, and once more when the tunnel closes. Nil detaches.
+// readiness changes, and once more when the tunnel closes, before the
+// handler sees request.closed (a reset or the connection ending included). Nil
+// detaches.
 h2_tunnel_attach :: proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr) {
 	if !h2_tunnel_owner_or_idle(t, "h2_tunnel_attach") {
 		return
@@ -2638,6 +2640,9 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 		}
 		st.dirty = false
 		progress = true
+		if st.request.closed {
+			h2_server_tunnel_closed_step(s, st)
+		}
 
 		for call in 0 ..< H2_HANDLER_YIELDS {
 			result := s._handler(s, &st.request, s._user)
@@ -2663,6 +2668,26 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	}
 
 	return progress
+}
+
+// A request closed under a tunnel whose step had not seen the close (a reset,
+// the connection ending): the step runs once more before the handler sees
+// request.closed, as h2_tunnel_attach says, and is detached. A websocket
+// session reads the end there and reports its close (a clean one when both
+// Close frames were exchanged) before its handler destroys it.
+@(private)
+h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	state := st.tunnel
+	if state == nil || state.step == nil {
+		return
+	}
+	for _ in 0 ..< H2_HANDLER_YIELDS {
+		if state.step(&state.view, state.step_user) != .Yield {
+			break
+		}
+	}
+	state.step, state.step_user = nil, nil
+	state.wake_at = {}
 }
 
 // Moves each answered request's response into the engine, one frame per
