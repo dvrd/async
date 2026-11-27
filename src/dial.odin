@@ -16,8 +16,9 @@ Dial_TLS :: struct {
 	// The name sent as SNI and checked against the certificate. Empty uses
 	// Dial_Config.host, which must then be a name, not an address.
 	server_name:        string,
-	// Trust anchors. Nil uses the platform's roots. Borrowed until the
-	// handshake completes.
+	// Trust anchors. Nil uses the platform's roots (on Unix other than
+	// Darwin, SSL_CERT_FILE and SSL_CERT_DIR override them, as in Go).
+	// Borrowed until the handshake completes.
 	roots:              ^Root_Pool,
 	// ALPN protocols in preference order, such as {ALPN_H2, ALPN_HTTP1}. Nil
 	// offers none. Borrowed until the handshake completes.

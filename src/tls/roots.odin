@@ -8,6 +8,7 @@ import "core:io"
 import "core:mem"
 import "core:os"
 import "core:slice"
+import "core:strings"
 
 MAX_ROOT_CERTIFICATES :: 512
 @(private)
@@ -290,7 +291,8 @@ root_pool_append_tolerant :: proc(
 // Uses the platform trust store, without shell commands or a bundled frozen
 // CA list. An explicit application path can use load_file and is not merged
 // with this store. Darwin reads Security.framework anchors; other systems
-// read the conventional PEM bundle (root_pool_load_system_files).
+// read the conventional PEM bundle, or the SSL_CERT_FILE and SSL_CERT_DIR
+// the environment names (root_pool_load_system_files).
 // Verification is never disabled.
 @(private)
 engine_root_pool_load_system :: proc(pool: ^Root_Pool) -> Root_Error {
@@ -316,16 +318,40 @@ root_pool_load_system_counted :: proc(pool: ^Root_Pool) -> (failure: Root_Error,
 		if pool.count > 0 {
 			return {}, 0
 		}
+		// As in Go's crypto/x509, SSL_CERT_FILE and SSL_CERT_DIR apply on
+		// Unix only: on Darwin the keychain is the store and the bundle
+		// paths only its fallback.
+		return root_pool_load_system_files(pool)
+	} else {
+		cert_file, _ := os.lookup_env_alloc("SSL_CERT_FILE", context.allocator)
+		defer delete(cert_file)
+		cert_dir, _ := os.lookup_env_alloc("SSL_CERT_DIR", context.allocator)
+		defer delete(cert_dir)
+		return root_pool_load_system_files(pool, cert_file, cert_dir)
 	}
-	return root_pool_load_system_files(pool)
 }
 
-// Loads the first bundle path that holds a certificate. An entry that
-// cannot be read is passed over, and a certificate that cannot be parsed is
-// skipped and counted (root_pool_append_tolerant). The result is an error
-// only when no certificate was admitted.
+// Loads the system store from files, as Go's crypto/x509 does on Unix:
+// - cert_file (SSL_CERT_FILE) non-empty: that file replaces the bundle
+//   paths. Empty: the first bundle path that holds a certificate.
+// - cert_dir (SSL_CERT_DIR) non-empty: each directory it names, separated
+//   by ':', adds its `*.pem`, `*.crt` and hash-named (`5ad8a5d6.0`) files in
+//   name order, after the bundle. Empty: no directory is read. Go also reads
+//   /etc/ssl/certs then, which on the common distributions repeats the
+//   bundle.
+// The caller passes the environment's values; tests pass their own. An
+// entry that cannot be read is passed over, and a certificate that cannot be
+// parsed is skipped and counted (root_pool_append_tolerant). The result is
+// an error only when no certificate was admitted.
 @(private)
-root_pool_load_system_files :: proc(pool: ^Root_Pool) -> (failure: Root_Error, skipped: int) {
+root_pool_load_system_files :: proc(
+	pool: ^Root_Pool,
+	cert_file := "",
+	cert_dir := "",
+) -> (
+	failure: Root_Error,
+	skipped: int,
+) {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
 		return {kind = .Invalid_State}, 0
 	}
@@ -339,19 +365,68 @@ root_pool_load_system_files :: proc(pool: ^Root_Pool) -> (failure: Root_Error, s
 		kind = .Read_Failed,
 	}
 	read_any := false
-	for path in paths {
-		added, file_skipped, err := root_pool_append_file(pool, path, &last, &read_any)
+	if len(cert_file) > 0 {
+		_, file_skipped, err := root_pool_append_file(pool, cert_file, &last, &read_any)
 		skipped += file_skipped
 		if err.kind != .None {
 			root_pool_destroy(pool)
 			return err, skipped
 		}
-		if added > 0 do break
+	} else {
+		for path in paths {
+			added, file_skipped, err := root_pool_append_file(pool, path, &last, &read_any)
+			skipped += file_skipped
+			if err.kind != .None {
+				root_pool_destroy(pool)
+				return err, skipped
+			}
+			if added > 0 do break
+		}
+	}
+
+	dirs := cert_dir
+	for dir in strings.split_iterator(&dirs, ":") {
+		if len(dir) == 0 do continue
+		entries, dir_err := os.read_all_directory_by_path(dir, context.allocator)
+		if dir_err != nil {
+			last = {kind = .Read_Failed, io = dir_err}
+			continue
+		}
+		defer os.file_info_slice_delete(entries, context.allocator)
+		slice.sort_by(entries, proc(a, b: os.File_Info) -> bool {return a.name < b.name})
+		for entry in entries {
+			if entry.type == .Directory || !root_file_name_admitted(entry.name) do continue
+			_, file_skipped, err := root_pool_append_file(pool, entry.fullpath, &last, &read_any)
+			skipped += file_skipped
+			if err.kind != .None {
+				root_pool_destroy(pool)
+				return err, skipped
+			}
+		}
 	}
 
 	if pool.count > 0 do return {}, skipped
 	if read_any do return {kind = .No_Certificates}, skipped
 	return last, skipped
+}
+
+// Whether a file of an SSL_CERT_DIR directory is read: `*.pem`, `*.crt`, or
+// a subject hash link as c_rehash makes them (eight hex digits, '.', digits).
+@(private)
+root_file_name_admitted :: proc(name: string) -> bool {
+	if strings.has_suffix(name, ".pem") || strings.has_suffix(name, ".crt") do return true
+	if len(name) < 10 || name[8] != '.' do return false
+	for c in name[:8] {
+		switch c {
+		case '0' ..= '9', 'a' ..= 'f', 'A' ..= 'F':
+		case:
+			return false
+		}
+	}
+	for c in name[9:] {
+		if c < '0' || c > '9' do return false
+	}
+	return true
 }
 
 // Reads path and appends its certificates. A file that cannot be read sets
@@ -394,7 +469,11 @@ root_pool_load_file :: proc(pool: ^Root_Pool, path: string) -> Error {
 	return root_error(engine_root_pool_load_file(pool, path))
 }
 
-// root_pool_load_system adds the trust roots of the operating system to the pool.
+// root_pool_load_system adds the trust roots of the operating system to the
+// pool: Security.framework on Darwin; elsewhere the distribution's bundle,
+// which SSL_CERT_FILE replaces and the directories of SSL_CERT_DIR
+// (colon-separated) add to, as in Go. A certificate of the store that cannot
+// be parsed is left out instead of failing the load.
 @(require_results)
 root_pool_load_system :: proc(pool: ^Root_Pool) -> Error {
 	return root_error(engine_root_pool_load_system(pool))
