@@ -208,8 +208,18 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 
 	if mode == 6 {
 		s.payload = make([]u8, 32 << 20)
-		assert(net.set_option(client, .Send_Buffer_Size, 4096) == .None)
-		assert(net.set_option(peer, .Receive_Buffer_Size, 16384) == .None)
+		// Small buffers force partial writes. Linux keeps its defaults: on
+		// loopback (MSS about 64 KiB) a 16 KiB receive buffer stays below one
+		// segment, so the receiver holds back window updates and the sender
+		// waits on its 200 ms persist timer, and a 4 KiB send buffer keeps one
+		// small segment in flight that the receiver acknowledges only on its
+		// 40 ms delayed-ACK timer. Either way 32 MiB cannot cross within the
+		// budget, and 32 MiB is far more than Linux's default buffers hold, so
+		// the writes are partial there anyway.
+		when ODIN_OS != .Linux {
+			assert(net.set_option(client, .Send_Buffer_Size, 4096) == .None)
+			assert(net.set_option(peer, .Receive_Buffer_Size, 16384) == .None)
+		}
 		for &c, i in s.payload {
 			c = u8(i % 251)
 		}
