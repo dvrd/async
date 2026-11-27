@@ -20,8 +20,10 @@ import "base:runtime"
 import "core:io"
 import "core:mem"
 import "core:net"
+import "core:sync"
 import "core:time"
 import bridge "connection"
+import rt "runtime"
 import tls_api "tls"
 
 // ALPN protocol names the HTTP facades offer and match.
@@ -1194,6 +1196,57 @@ stream_submit_close :: proc(s: ^Stream) {
 			bridge.abort(&b.executor)
 		}
 	}
+}
+
+// Ends the write side of an open TCP Stream that no bridge holds: the peer
+// reads what was sent and then its end, while this side can still read. Before
+// a close it lets the caller read out what the peer still sends: a socket
+// closed with input unread is answered with a reset, and a reset can cost the
+// peer what it had not read yet.
+@(private)
+stream_shutdown_write :: proc(s: ^Stream) -> Error {
+	if !stream_valid(s) {
+		return {kind = .Not_Initialized}
+	}
+	if s.kind != .TCP || s._bridge != nil || s._handed || s._phase != .Open {
+		return {kind = .Wrong_Phase}
+	}
+	r := s._socket._runtime
+	if r == nil {
+		return {kind = .Closed}
+	}
+	sync.lock(&r.reactor.mu)
+	defer sync.unlock(&r.reactor.mu)
+	slot, error := rt.owned_socket_locked(s._socket, .Stream)
+	if error.kind != .None {
+		return error
+	}
+	if cause := net.shutdown(slot.socket, .Send); cause != nil {
+		return {kind = .Network_Error, network_cause = cause}
+	}
+
+	return {}
+}
+
+// Reads and drops what the peer of a TCP Stream sent after
+// stream_shutdown_write. .Done once the peer's end or a failed read came;
+// .Waiting when nothing is there (the read wait is armed); .Yield when more
+// may be there and the task should run again.
+@(private)
+stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
+	scratch: [4096]u8
+	for _ in 0 ..< 16 {
+		_, error := stream_read(s, scratch[:], {})
+		#partial switch error.kind {
+		case .None:
+		case .Pending:
+			return .Waiting
+		case:
+			return .Done
+		}
+	}
+
+	return .Yield
 }
 
 // Closes an unbridged Stream at once: its DNS state, then its socket.

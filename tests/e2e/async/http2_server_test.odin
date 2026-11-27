@@ -1172,6 +1172,63 @@ h2_server_goaway_drains_open_requests :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// A closing server reads out what the client still sends instead of
+// resetting the connection: a client that answers the server's last frames
+// after their end (here with a PING, as it may with a WINDOW_UPDATE or a
+// SETTINGS ACK) reads the whole response, END_STREAM and then a clean end,
+// never a reset that could cost it frames it had not read yet.
+@(test)
+h2_server_close_reads_out_the_peer :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	// /goaway answers and shuts the connection down: it closes once the
+	// response has gone.
+	st := h2e_client_open(&cl, "GET", "/goaway", true)
+	testing.expect(t, st != nil && h2e_client_until(&cl, st, h2e_ended), "the response completed")
+	closed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+		return cl.eof
+	}
+	testing.expect(t, st != nil && h2e_client_until(&cl, st, closed), "the server ended the connection")
+	testing.expectf(t, cl.read_error == nil, "the server reset the connection: %v", cl.read_error)
+	if st != nil {
+		testing.expect_value(t, st.status, 200)
+		testing.expect(t, !st.reset, "not reset")
+		testing.expect_value(t, string(st.data[:]), "hello\n")
+	}
+
+	// A closed socket answers the first PING with a reset within a few
+	// milliseconds on loopback, which fails a later send or read; a server
+	// that reads the PINGs out leaves only the end to read.
+	ping := [17]u8{0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}
+	start := time.tick_now()
+	reset: net.Network_Error
+	for reset == nil && time.tick_since(start) < 200 * time.Millisecond {
+		sent, send_error := net.send_tcp(cl.socket, ping[:])
+		if send_error != nil {
+			reset = send_error
+			break
+		}
+		testing.expect_value(t, sent, len(ping))
+		time.sleep(10 * time.Millisecond)
+		scratch: [64]u8
+		n, error := net.recv_tcp(cl.socket, scratch[:])
+		if error != nil && error != .Would_Block && error != .Interrupted {
+			reset = error
+		}
+		testing.expect_value(t, n, 0)
+	}
+	testing.expectf(t, reset == nil, "the server reset the connection: %v", reset)
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
 // Our own shutdown, as Go's server does it: one GOAWAY (NO_ERROR) naming the
 // open request, and no PING barrier. A stream the client opened after that
 // GOAWAY left is ignored: the client's engine reports it not processed (the
