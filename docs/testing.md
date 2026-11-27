@@ -29,7 +29,7 @@ Two checks guard what a consumer sees through `shared:async`, and `task test` ru
 
 ## Prerequisites for `task test`
 
-CI (`.github/workflows/test.yml`) installs these, and the suites that need them fail, rather than skip, when one is missing under `CI`, `ASYNC_STRICT=1` or `ASYNC_REQUIRE_INTEROP=1`. Locally a missing tool skips its test with a numbered `Skipping: interop test N of this package without its tool: …` warning that says what was looked for.
+CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `test`) and on Ubuntu 24.04 with apt (job `test-linux`). Ubuntu's curl has neither HTTP/3 nor `ws`, so the Linux job sets `ASYNC_HTTP3_CURL=none` and `ASYNC_WS_CURL=none` and those interop tests skip there; it builds libnghttp3 1.x from its release tarball because Ubuntu's 0.8 lacks the API the QPACK peer uses. The suites that use `core:nbio` need io_uring on Linux, which a default Docker or Podman container refuses: run a local Linux check with `--privileged`. CI installs the tools below, and the suites that need them fail, rather than skip, when one is missing under `CI`, `ASYNC_STRICT=1` or `ASYNC_REQUIRE_INTEROP=1`. Locally a missing tool skips its test with a numbered `Skipping: interop test N of this package without its tool: …` warning that says what was looked for.
 
 | Needed | Homebrew formula | Used by |
 | --- | --- | --- |
