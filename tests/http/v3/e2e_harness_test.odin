@@ -81,6 +81,8 @@ E2E :: struct {
 	calls, releases, drops, live, failures: int,
 	tunnel_drops, tunnel_resumes:           int,
 	tunnel_seen:                            int,
+	// The client's reset code, as the last tunnel to see one found it.
+	tunnel_reset_code:                      Maybe(u64),
 	early_calls:                            int,
 	// When set, clients reach the listener through this port (a relay).
 	via:                                    int,
@@ -185,6 +187,10 @@ e2e_drop :: proc(data: rawptr) {
 e2e_tunnel_resume :: proc(data: rawptr, s: ^Connect_Stream) -> Duplex_Status {
 	call := cast(^E2E_Call)data
 	call.owner.tunnel_resumes += 1
+
+	if code, reset := s.reset_code.?; reset {
+		call.owner.tunnel_reset_code = code
+	}
 
 	for _ in 0 ..< 16 {
 		// What was read and not yet written goes first.

@@ -3279,8 +3279,9 @@ Connect_Stream :: struct {
 	input_n, output_n, output_at:                                 int,
 	remote_fin, local_fin, fin_sent, cancelled, failed, accepted: bool,
 	app_done, dropped:                                            bool,
-	// A client tunnel's: the peer's RESET_STREAM error code, once it reset the
-	// stream (cancelled is set then too). Kept here: the transport forgets the
+	// The peer's RESET_STREAM error code, once it reset the stream: on a
+	// client tunnel cancelled is set then too; a server tunnel sees it in the
+	// resume that follows the reset. Kept here: the transport forgets the
 	// stream once it is reaped.
 	reset_code:                                                   Maybe(u64),
 	// The peer opened this stream or has sent on it.
@@ -3565,6 +3566,12 @@ extended_release :: proc(s: ^Live, slot: ^In_Stream) {
 
 	endpoint := slot.connect
 	endpoint.dropped = true
+
+	// The client's reset ends a tunnel here: its code is kept for the last
+	// resume below, as a client tunnel keeps the server's.
+	if code, reset := conn.receive_reset_error(&s.transport, slot.id); reset {
+		endpoint.reset_code = code
+	}
 
 	if !slot.request.completed {
 		connect_reset(endpoint)
