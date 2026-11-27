@@ -4,6 +4,7 @@ package async
 // handshake, all non-blocking, as one Stream.
 
 import "core:crypto"
+import "core:crypto/x509"
 import "core:mem"
 import "core:net"
 import "core:time"
@@ -58,6 +59,11 @@ Dial_Config :: struct {
 	tls:                 Maybe(Dial_TLS),
 	stream:              Stream_Config,
 }
+
+// Backs the empty, non-nil root_cas that asks the TLS capsule for the platform's
+// roots. Nothing reads or writes it.
+@(private)
+dial_platform_roots: [1]^x509.Certificate
 
 // The query IDs a dial draws for itself when Dial_Config.dns_ids is empty:
 // enough for every round, nameserver and family it may query, and the CNAME
@@ -332,6 +338,10 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	if options.roots != nil {
 		config.root_cas = options.roots.roots[:options.roots.count]
 		config.no_system_roots = true
+	} else {
+		// The TLS capsule loads the platform's anchors for a non-nil empty
+		// slice; a nil slice is omitted trust and fails the dial.
+		config.root_cas = dial_platform_roots[:0]
 	}
 
 	if failure := tls_api.async_client(

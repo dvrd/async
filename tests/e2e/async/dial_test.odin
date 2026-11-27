@@ -256,3 +256,50 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 	testing.expect(t, async.credential_store_destroy(store).kind == .None)
 }
+
+// Dial_TLS.roots = nil means the platform's roots, as documented: the dial
+// reaches the handshake and fails because the platform does not trust the
+// synthetic certificate (an unknown CA), not before the dial with an
+// Invalid_Config for the omitted trust.
+@(test)
+dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	assert(store_error.kind == .None)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = nil},
+	}
+	peer_dial(client, &r)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server := new(Peer, allocator)
+	defer free(server, allocator)
+	server.role = .Accept_TLS
+	server.accept = {store = store}
+	peer_accept(server, &r, accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expectf(t, client.finish_error.kind == .Network_Error, "dial_finish: %v", client.finish_error)
+	testing.expectf(
+		t,
+		client.tls_error == async.TLS_Protocol_Error.Unknown_Ca,
+		"stream_failure(...).tls: %v",
+		client.tls_error,
+	)
+	testing.expect(t, client.quiescent_at_done)
+
+	end_runtime(t, &r)
+	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+}
