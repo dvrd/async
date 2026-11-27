@@ -453,7 +453,8 @@ h3_listener_wake :: proc(l: ^H3_Listener) {
 // CONNECTION_REFUSED), lets the open requests and tunnels finish until
 // deadline, then closes as h3_listener_cancel does; h3_listener_resume returns
 // .Done once it closed. A zero deadline waits for the open requests however
-// long they take.
+// long they take. A websocket session over one of its tunnels is closed with
+// 1001 (going away) at once.
 h3_listener_shutdown :: proc(l: ^H3_Listener, deadline: Deadline) {
 	if l == nil || l._self != l {
 		return

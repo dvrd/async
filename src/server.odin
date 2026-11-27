@@ -436,10 +436,13 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // Stops the server from any thread: it accepts no more, tells every
 // connection and the HTTP/3 listener to finish their open requests, and
 // cancels what is still open at deadline (zero: waits however long they take).
-// A websocket session an HTTP/1.1 upgrade handed over never finishes by
-// itself: its connection closes it with 1001 (going away, RFC 6455 section
-// 7.4.1), and it ends once the client answers the Close or at the session's
-// close_timeout. server_resume then returns .Done once everything finished.
+// An HTTP/2 connection sends one GOAWAY with the last request it processed
+// and no PING barrier (h2_server_shutdown): a request the client sends after
+// it comes back not processed. A websocket session never finishes by itself:
+// over HTTP/1.1, HTTP/2 and HTTP/3 alike the server closes it with 1001
+// (going away, RFC 6455 section 7.4.1), and it ends once the client answers
+// the Close or at the session's close_timeout. server_resume then returns
+// .Done once everything finished.
 server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 	if s == nil || s._self != s {
 		return

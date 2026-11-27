@@ -422,10 +422,15 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	s^ = {}
 }
 
-// Starts a graceful shutdown from any thread: the server sends GOAWAY, takes
-// no new request, lets open ones finish until deadline (zero: the response
-// timeout from when the task sees it), resets those still open then and
-// closes the connection. The first call's deadline stands.
+// Starts a graceful shutdown from any thread: the server sends one GOAWAY
+// (NO_ERROR, last stream ID = the highest request it processed) with no PING
+// barrier, as Go's server does, takes no new request, lets open ones finish
+// until deadline (zero: the response timeout from when the task sees it),
+// resets those still open then and closes the connection once none is left.
+// A stream the client opens after the GOAWAY is ignored, so a request racing
+// the shutdown comes back not processed and may be retried. A websocket
+// session over one of its tunnels is closed with 1001 at once. The first
+// call's deadline stands.
 h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 	if s == nil || s._self != s {
 		return

@@ -6,6 +6,15 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.4.0`. The sections down to the `v0.4.0` heading landed after it, so a consumer moving its pin from `v0.4.0` to the next release needs those. Before v1.0.0 a breaking change bumps the minor version, so the next release is `v0.5.0`. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
+### HTTP/2 shuts down like Go; websockets over HTTP/2 and HTTP/3 close with 1001 at shutdown (plan 062)
+
+A behaviour change: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| On its own shutdown (`h2_server_shutdown`, `server_shutdown`) and on a client's GOAWAY, the HTTP/2 server sent GOAWAY with the largest stream ID, a PING, and the final GOAWAY only once the client answered the PING. A client that sent GOAWAY, stayed connected and ignored the PING held the connection for the close timeout (`response_timeout`, 5 s by default) | The server sends one GOAWAY (NO_ERROR, last stream ID = the highest client stream it processed) and no PING barrier, as Go's server does. The connection closes once the streams it kept have ended. A stream the client opens after that GOAWAY left is ignored: a request racing a shutdown may come back not processed (`H2_Failure.not_processed` on our client), which the client may retry on a new connection. `http2.connection_shutdown_begin` keeps its `barrier` parameter; the facades pass `barrier = false` |
+| `server_shutdown` closed only an HTTP/1.1 websocket session with 1001. Over HTTP/2 the session's stream was reset at the drain deadline (the client saw 1006, `.Peer_Reset`); over HTTP/3 a zero deadline never finished while a session was open | Sessions over HTTP/2 and HTTP/3 tunnels are closed with 1001 too, as soon as the server (`h2_server_shutdown`) or the listener (`h3_listener_shutdown`) begins draining. They end as a clean close, and the handler sees `request_closed` without a reset |
+
 ### Consistency leftovers: HTTP/3 reset codes, websocket URLs, websockets at shutdown (plan 057)
 
 | Before | Now |
