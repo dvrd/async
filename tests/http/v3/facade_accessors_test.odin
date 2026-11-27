@@ -172,6 +172,10 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		return
 	}
 	defer e2e_stop(f)
+	// Destroyed once the pool closed: until then its lane holds a lease on
+	// the identity, and destroy refuses a store with leases (.Busy).
+	identity := retry_test_store(t)
+	defer testing.expect_value(t, credential_store.destroy(&identity).kind, credential_store.Error_Kind.None)
 	pool := new(Pool)
 	defer free(pool)
 	assert(pool_init(pool, {max_lanes = 2}, context.allocator) == .None)
@@ -179,8 +183,6 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 	result := new(Client_Result)
 	defer free(result)
 
-	identity := retry_test_store(t)
-	defer credential_store.destroy(&identity)
 	roots := f.roots.roots[:f.roots.count]
 	request := Client_Request {
 		method             = "GET",
