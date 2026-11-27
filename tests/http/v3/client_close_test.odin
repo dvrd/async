@@ -148,9 +148,12 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 		if s.prepared &&
 		   sync.atomic_load(&s.auth_sent) == 0 &&
 		   (s.mode != .Forged || sync.atomic_load(&s.release_auth)) {
+			// Recorded before the send: on Linux the client can read the close,
+			// finish and let the test check auth_sent before this thread runs
+			// again after send_udp returns.
+			sync.atomic_store(&s.auth_sent, 1)
 			count, error := net.send_udp(s.listener.socket, s.packet[:s.packet_n], s.destination)
 			assert(error == nil && count == s.packet_n)
-			sync.atomic_store(&s.auth_sent, 1)
 		}
 
 		thread.yield()
