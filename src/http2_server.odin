@@ -1292,16 +1292,19 @@ h2_driver_output_pending :: proc(d: ^H2_Driver) -> bool {
 }
 
 // Begins the GOAWAY sequence; retried while SETTINGS are in flight (Saba
-// h2_shutdown 226-235). The server sends the two-phase sequence with its PING
-// barrier, for streams the client may be opening. A client sends one GOAWAY:
-// the server opens no streams (push is disabled), so there is nothing to wait
-// for, and a server that ignores PINGs does not hold the close.
+// h2_shutdown 226-235). Both roles send one GOAWAY (NO_ERROR) with the last
+// stream they processed and no PING barrier, as Go's server does on its own
+// shutdown and on a peer's GOAWAY: a peer that ignores PINGs does not hold the
+// close, and frames on streams above that ID are ignored (the peer sees them
+// as not processed and may retry them). A client has nothing to wait for
+// anyway: the server opens no streams (push is disabled). The connection
+// closes once the streams it kept have ended (h2_driver_finished).
 @(private)
 h2_driver_shutdown :: proc(d: ^H2_Driver) {
 	if !d.engine_ready || d.shutdown || d.failed {
 		return
 	}
-	error := http2.connection_shutdown_begin(&d.engine, barrier = d.role == .Server)
+	error := http2.connection_shutdown_begin(&d.engine, barrier = false)
 	if error.kind == .None || error.kind == .Closed {
 		d.shutdown = true
 	}

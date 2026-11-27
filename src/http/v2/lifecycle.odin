@@ -911,7 +911,10 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 // the peer opened meanwhile are not lost. Without barrier it sends the final
 // GOAWAY at once: for an endpoint whose peer opens no streams, such as a
 // client with push disabled, nothing can race it, and the shutdown does not
-// wait on the peer's PING answer.
+// wait on the peer's PING answer. A stream the peer opens after that GOAWAY is
+// ignored, and the peer sees it as not processed. The HTTP/2 facades (the
+// server and the client in shared:async) use barrier = false, as Go's server
+// does.
 connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	if !connection_valid(c) || c._busy {
 		return {kind = .Invalid_State}
