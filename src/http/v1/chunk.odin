@@ -2,6 +2,7 @@ package v1
 
 import http "shared:async/http"
 import "core:strings"
+import "core:strconv"
 import "core:bytes"
 
 @(private)
@@ -364,4 +365,90 @@ chunk_decoder_read_limit :: proc(state: ^Chunk_Decoder, maximum: int) -> int {
 	}
 
 	return 1
+}
+
+// The longest line chunk_size_encode writes: 16 hex digits and CRLF.
+CHUNK_SIZE_LINE_MAX :: 18
+
+// Writes the line that opens a chunk of size data octets: the size in
+// lowercase hex and CRLF (RFC 9112 section 7.1). The data and a CRLF follow
+// it. A zero size is .Invalid_Config (chunk_last_encode ends the body); a dst
+// too short for the line is .Destination_Undersized.
+chunk_size_encode :: proc(dst: []u8, size: u64) -> (int, http.Error) {
+	if size == 0 {
+		return 0, {kind = .Invalid_Config}
+	}
+	digits: [16]u8
+	text := strconv.write_uint(digits[:], size, 16)
+	if len(dst) < len(text) + 2 {
+		return 0, {kind = .Destination_Undersized}
+	}
+	n := copy(dst, text)
+	n += copy(dst[n:], "\r\n")
+
+	return n, {}
+}
+
+// Checks request trailers as chunk_last_encode sends them, with the bounds
+// the chunk decoder applies on the other side: every name and value valid as
+// a header field (.Invalid_Header); none of the fields forbidden_trailer
+// names, which frame, route or authenticate the message (.Reserved_Header,
+// as for a reserved header); at most CHUNK_TRAILER_COUNT_LIMIT of them
+// (.Header_Limit), each field line at most CHUNK_LINE_LIMIT bytes and the
+// trailer section, its closing CRLF included, at most CHUNK_TRAILER_LIMIT
+// (.Header_Oversized).
+request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
+	if len(trailers) > CHUNK_TRAILER_COUNT_LIMIT {
+		return {kind = .Header_Limit}
+	}
+	section := 2
+	for field in trailers {
+		if !http.header_name_valid(field.name) || !http.header_value_valid(field.value) {
+			return {kind = .Invalid_Header}
+		}
+		if forbidden_trailer(field.name) {
+			return {kind = .Reserved_Header}
+		}
+		line := len(field.name) + len(field.value) + 4
+		section += line
+		if line > CHUNK_LINE_LIMIT || section > CHUNK_TRAILER_LIMIT {
+			return {kind = .Header_Oversized}
+		}
+	}
+
+	return {}
+}
+
+// The bytes chunk_last_encode writes for trailers, which request_trailers_validate
+// accepted.
+chunk_last_size :: proc(trailers: []http.Header) -> int {
+	n := len("0\r\n\r\n")
+	for field in trailers {
+		n += len(field.name) + len(field.value) + 4
+	}
+
+	return n
+}
+
+// Writes the end of a chunked body: the last chunk ("0" CRLF), the trailer
+// fields and the CRLF that closes them (RFC 9112 section 7.1.2). Trailers
+// request_trailers_validate refuses are refused with its error; a dst shorter
+// than chunk_last_size is .Destination_Undersized.
+chunk_last_encode :: proc(dst: []u8, trailers: []http.Header = nil) -> (int, http.Error) {
+	if error := request_trailers_validate(trailers); error.kind != .None {
+		return 0, error
+	}
+	if len(dst) < chunk_last_size(trailers) {
+		return 0, {kind = .Destination_Undersized}
+	}
+	n := copy(dst, "0\r\n")
+	for field in trailers {
+		n += copy(dst[n:], field.name)
+		n += copy(dst[n:], ": ")
+		n += copy(dst[n:], field.value)
+		n += copy(dst[n:], "\r\n")
+	}
+	n += copy(dst[n:], "\r\n")
+
+	return n, {}
 }

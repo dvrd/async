@@ -102,6 +102,11 @@ H1_Exchange :: struct {
 	_out_used:          int,
 	_content_length:    i64,
 	_body_sent:         i64,
+	// A chunked upload (content_length -1): _chunk_left data bytes of the
+	// chunk on the wire are still to write; _ending: the last chunk is in _out.
+	_chunked:           bool,
+	_chunk_left:        u64,
+	_ending:            bool,
 	_request_finished:  bool,
 	_request_bytes:     u64,
 	// Response bytes read: [_in_at, _in_used) is unread.
@@ -146,13 +151,15 @@ H1_ENCODED_BYTES :: 16 * mem.Kilobyte
 
 // Checks request as h1_exchange_begin would encode it, without a buffer: the
 // method, the URL, every field and the size of the whole head. content_length
-// is the body's (-1: request.body's own length). Zero when it would encode;
-// otherwise error is .Invalid_Config and http says which rule it broke.
+// is the body's: -1 with an empty request.body is a chunked upload, as
+// h1_exchange_begin sends it; -1 with a request.body is that body's own
+// length. Zero when it would encode; otherwise error is .Invalid_Config and
+// http says which rule it broke.
 h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> H1_Failure {
 	if request == nil {
 		return {error = {kind = .Invalid_Config}, http = {kind = .Invalid_Config}}
 	}
-	_, error := v1.request_encode_profile(nil, request^, h1_request_profile(request, false), {}, content_length)
+	_, error := h1_request_encode(nil, request, h1_request_profile(request, false), {}, content_length, content_length == -1 && len(request.body) == 0)
 	if error.kind == .None || error.kind == .Destination_Undersized {
 		return {}
 	}
@@ -164,8 +171,14 @@ h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> H1_Fai
 // (the running task). The request head is encoded into the exchange's write
 // buffer and written by the calls that follow. request.body and
 // request.trailers must be empty: the body, of exactly content_length bytes,
-// is pushed with h1_exchange_write. content_length -1 (a chunked upload) is
-// .Unsupported. A request with an Upgrade field asks to upgrade (Connection:
+// is pushed with h1_exchange_write. content_length -1 is a body of unknown
+// length, sent chunked (Transfer-Encoding: chunked, no Content-Length): each
+// write is one chunk and h1_exchange_finish sends the last one. A method
+// without a body (GET, HEAD) takes 0, not -1. A server known to speak
+// HTTP/1.0 must not be sent chunked (RFC 9112 section 7.1), but a fresh
+// connection cannot know the server's version: one that refuses chunked
+// answers as it likes (often 411 Length Required, or 400) and the exchange
+// reads that answer. A request with an Upgrade field asks to upgrade (Connection:
 // Upgrade); a 101 then ends the exchange and h1_exchange_detach hands the
 // Stream on. A request the encoder refuses is .Invalid_Config, and
 // h1_exchange_failure says why; a failed begin keeps its failure until
@@ -190,10 +203,6 @@ h1_exchange_begin :: proc(
 	if stream._phase != .Open {
 		return stream_phase_error(stream)
 	}
-	if content_length == -1 {
-		// TODO: chunked uploads and request trailers are not supported.
-		return {kind = .Unsupported}
-	}
 	if content_length < -1 || len(request.body) > 0 || len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
 	}
@@ -209,6 +218,7 @@ h1_exchange_begin :: proc(
 		_allocator      = resolved.allocator,
 		_method         = request.method,
 		_content_length = content_length,
+		_chunked        = content_length == -1,
 	}
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
@@ -233,7 +243,7 @@ h1_exchange_begin :: proc(
 	}
 	candidate._upgrade_requested = h1_request_profile(request, false) == .Upgrade
 	profile := h1_request_profile(request, resolved.close)
-	n, encoded := v1.request_encode_profile(candidate._out, request^, profile, resolved.decode, content_length)
+	n, encoded := h1_request_encode(candidate._out, request, profile, resolved.decode, content_length, candidate._chunked)
 	if encoded.kind != .None {
 		h1_exchange_free(&candidate)
 		x^ = {_error = {kind = .Invalid_Config}, _failure = encoded}
@@ -248,7 +258,11 @@ h1_exchange_begin :: proc(
 
 // Writes a prefix of data as request body and returns its length, the head
 // first. .Pending: call h1_exchange_wait. More bytes than content_length left
-// is .Invalid_Config; a write after h1_exchange_finish .Wrong_Phase. A final
+// is .Invalid_Config; a write after h1_exchange_finish .Wrong_Phase. On a
+// chunked upload each write opens a chunk of len(data) bytes (an empty write
+// sends nothing); when the Stream takes only a prefix, the writes that follow
+// complete that chunk first, from the start of their data, before the next
+// one opens. A final
 // response that arrives while the body is still being sent stops the upload:
 // each write first checks, without blocking, whether one arrived, and then
 // returns .Peer_Closed; the exchange is not reusable; read the response with
@@ -260,7 +274,7 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if error := task_check(x._task); error.kind != .None {
 		return 0, error
 	}
-	if x._request_finished {
+	if x._request_finished || x._ending {
 		return 0, {kind = .Wrong_Phase}
 	}
 	// Its own Stream errors surface through the reads and writes below.
@@ -274,7 +288,7 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if x._error.kind != .None {
 		return 0, x._error
 	}
-	if i64(len(data)) > x._content_length - x._body_sent {
+	if !x._chunked && i64(len(data)) > x._content_length - x._body_sent {
 		return 0, {kind = .Invalid_Config}
 	}
 	if error := h1_exchange_flush(x); error.kind != .None {
@@ -283,10 +297,35 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if len(data) == 0 {
 		return 0, {}
 	}
+	data := data
+	if x._chunked {
+		if x._chunk_left == 0 {
+			// The flush left _out empty: room for the size line.
+			size, encoded := v1.chunk_size_encode(h1_exchange_out_room(x), u64(len(data)))
+			if encoded.kind != .None {
+				return 0, h1_exchange_fail(x, internal_fault(), encoded)
+			}
+			x._out_used += size
+			x._chunk_left = u64(len(data))
+			if error := h1_exchange_flush(x); error.kind != .None {
+				return 0, error
+			}
+		}
+		if u64(len(data)) > x._chunk_left {
+			data = data[:x._chunk_left]
+		}
+	}
 	n, error := stream_write(x._stream, data, x._config.deadline)
 	if n > 0 {
 		x._body_sent += i64(n)
 		x._request_bytes += u64(n)
+		if x._chunked {
+			x._chunk_left -= u64(n)
+			if x._chunk_left == 0 {
+				// The CRLF that closes the chunk goes out with what follows.
+				x._out_used += copy(h1_exchange_out_room(x), "\r\n")
+			}
+		}
 	}
 
 	#partial switch error.kind {
@@ -308,9 +347,10 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 }
 
 // Ends the request once all of content_length was written, and flushes the
-// head of a request without a body. .Pending: call h1_exchange_wait. Fewer
-// bytes than content_length is .Wrong_Phase; trailers are .Unsupported
-// (chunked uploads are not offered yet). After an early final response,
+// head of a request without a body. A chunked upload ends with its last chunk
+// ("0" CRLF CRLF). .Pending: call h1_exchange_wait, then call again. Fewer
+// bytes than content_length, or a chunk not yet written whole, is
+// .Wrong_Phase; trailers are .Unsupported. After an early final response,
 // .Peer_Closed.
 h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error {
 	if !h1_exchange_valid(x) {
@@ -339,7 +379,19 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 	if x._error.kind != .None {
 		return x._error
 	}
-	if x._body_sent != x._content_length {
+	if x._chunked {
+		if !x._ending {
+			if x._chunk_left > 0 {
+				return {kind = .Wrong_Phase}
+			}
+			last, encoded := v1.chunk_last_encode(h1_exchange_out_room(x))
+			if encoded.kind != .None {
+				return h1_exchange_fail(x, internal_fault(), encoded)
+			}
+			x._out_used += last
+			x._ending = true
+		}
+	} else if x._body_sent != x._content_length {
 		return {kind = .Wrong_Phase}
 	}
 	if error := h1_exchange_flush(x); error.kind != .None {
@@ -356,7 +408,8 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 // malformed head is {.Network_Error, Protocol_Failed}, a head over
 // max_head_bytes or too many 1xx heads .Capacity; h1_exchange_failure says
 // which. A coding outside decode passes through (coding .Identity). Asked
-// before the body was all written: .Wrong_Phase.
+// before the body was all written, or on a chunked upload before
+// h1_exchange_finish: .Wrong_Phase.
 h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if !h1_exchange_valid(x) {
 		return {}, {kind = .Not_Initialized}
@@ -373,7 +426,8 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 		return {}, x._error
 	}
 	if !x._request_finished && !x._early {
-		if x._body_sent != x._content_length {
+		if x._chunked ? !x._ending : x._body_sent != x._content_length {
+			// A chunked upload ends only at h1_exchange_finish.
 			return {}, {kind = .Wrong_Phase}
 		}
 		if error := h1_exchange_finish(x); error.kind != .None {
@@ -790,6 +844,38 @@ h1_exchange_flush :: proc(x: ^H1_Exchange) -> Error {
 	}
 
 	return {}
+}
+
+// The free tail of _out, after what is still to write moved to its start.
+@(private)
+h1_exchange_out_room :: proc(x: ^H1_Exchange) -> []u8 {
+	if x._out_at > 0 {
+		x._out_used = copy(x._out, x._out[x._out_at:x._out_used])
+		x._out_at = 0
+	}
+
+	return x._out[x._out_used:]
+}
+
+// Encodes request's head: with Content-Length (content_length; -1 is
+// request.body's own length), or chunked for a body of unknown length.
+@(private)
+h1_request_encode :: proc(
+	dst: []u8,
+	request: ^http.Request,
+	profile: v1.Request_Profile,
+	accept: bit_set[Coding],
+	content_length: i64,
+	chunked: bool,
+) -> (
+	int,
+	http.Error,
+) {
+	if chunked {
+		return v1.request_encode_chunked(dst, request^, profile, accept)
+	}
+
+	return v1.request_encode_profile(dst, request^, profile, accept, content_length)
 }
 
 // While the request is still going out: true once a final response head has

@@ -474,8 +474,8 @@ client_destroy :: proc(c: ^Client) {
 }
 
 // Begins request on c. x is the caller's zeroed exchange. content_length is
-// the body's length, -1 when unknown (HTTP/1.1 then takes no body: a GET or
-// HEAD sends none, any other method is .Unsupported there); the body is
+// the body's length, -1 when unknown (HTTP/1.1 then sends it chunked; a GET
+// or HEAD sends none); the body is
 // pushed with client_exchange_write and ended with client_exchange_finish
 // (also for a request without one). request.body and request.trailers must be
 // empty; request is borrowed until client_exchange_destroy. A nonzero

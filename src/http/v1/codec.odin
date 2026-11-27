@@ -353,6 +353,48 @@ request_encode_profile :: proc(
 	written: int,
 	err: http.Error,
 ) {
+	return request_encode_framed(dst, request, profile, accept, content_length, false)
+}
+
+// request_encode_profile for a body of unknown length: the head carries
+// "Transfer-Encoding: chunked" in place of Content-Length, and the caller
+// frames the body it sends after it with chunk_size_encode and
+// chunk_last_encode (RFC 9112 section 7.1). request.body must be empty
+// (.Invalid_Content_Length otherwise) and the method must allow a body
+// (.Invalid_Method otherwise: GET and HEAD send none). A client must not send
+// chunked to a server it knows speaks HTTP/1.0 (RFC 9112 section 7.1); one on
+// a fresh connection cannot know the server's version, so that is the
+// caller's to avoid.
+request_encode_chunked :: proc(
+	dst: []u8,
+	request: http.Request,
+	profile: Request_Profile,
+	accept: bit_set[http.Content_Coding],
+) -> (
+	written: int,
+	err: http.Error,
+) {
+	return request_encode_framed(dst, request, profile, accept, 0, true)
+}
+
+// The framing field of request_encode_chunked's head, without its CRLF.
+@(private)
+CHUNKED_FIELD :: "Transfer-Encoding: chunked"
+
+// The head of request_encode_profile (content_length) or of
+// request_encode_chunked (chunked).
+@(private)
+request_encode_framed :: proc(
+	dst: []u8,
+	request: http.Request,
+	profile: Request_Profile,
+	accept: bit_set[http.Content_Coding],
+	content_length: i64,
+	chunked: bool,
+) -> (
+	written: int,
+	err: http.Error,
+) {
 	accept_encoding := request_accept_encoding_value(accept)
 	connection := ""
 	switch profile {
@@ -376,7 +418,10 @@ request_encode_profile :: proc(
 	if content_length < -1 || (content_length >= 0 && len(request.body) != 0) {
 		return 0, {kind = .Invalid_Content_Length}
 	}
-	if content_length > 0 && !http.request_body_allowed(request.method) {
+	if chunked && len(request.body) != 0 {
+		return 0, {kind = .Invalid_Content_Length}
+	}
+	if (content_length > 0 || chunked) && !http.request_body_allowed(request.method) {
 		return 0, {kind = .Invalid_Method}
 	}
 	declared_length := content_length
@@ -407,6 +452,10 @@ request_encode_profile :: proc(
 		connection,
 		accept_encoding,
 	)
+	if chunked && required <= http.MAX_HEADER_SIZE {
+		// Transfer-Encoding takes the place of the Content-Length field.
+		required += len(CHUNKED_FIELD) - len("Content-Length: ") - len(length_text)
+	}
 	if required > http.MAX_HEADER_SIZE {
 		return 0, {kind = .Header_Oversized}
 	}
@@ -434,7 +483,10 @@ request_encode_profile :: proc(
 		}) {
 		written += copy(dst[written:], part)
 	}
-	if http.request_body_allowed(request.method) {
+	if chunked {
+		written += copy(dst[written:], CHUNKED_FIELD)
+		written += copy(dst[written:], []u8{13, 10})
+	} else if http.request_body_allowed(request.method) {
 		written += copy(dst[written:], "Content-Length: ")
 		written += copy(dst[written:], transmute([]u8)length_text)
 		written += copy(dst[written:], []u8{13, 10})
