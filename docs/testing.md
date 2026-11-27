@@ -93,3 +93,5 @@ Use `--shared-root DIR` for a collection containing the required consumer librar
 ## The Odin fork
 
 `ODIN_COMMIT` names the Odin fork commit that CI tests with. The harness prints, at the start of every run, whether the local fork, the compiler binary and the fork working tree match it. `task odin:pin` records the current fork commit in `ODIN_COMMIT`. `ASYNC_STRICT_ODIN=1` makes a mismatch fatal; CI sets it. CI sets `WEBTOOLS_SHARED` to an empty directory because the suites need no shared libraries other than `async` itself.
+
+The fork's `core:nbio` loop on Linux (io_uring) blocks for a completion while a `next_tick` queued from another `next_tick` callback is still pending, so a TLS server driven through `nbio.async_executor` can stall there; servers in the suites run on the library's runtime and bridge executor instead, as production does.

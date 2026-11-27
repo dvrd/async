@@ -7,9 +7,12 @@ import "core:encoding/hex"
 import "core:encoding/pem"
 import "core:nbio"
 import "core:net"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import async "shared:async"
+import adapter "shared:async/connection"
 import "shared:async/tls"
 import credentials "shared:async/tls/credentials"
 import store "shared:async/tls/credentials/store"
@@ -840,46 +843,94 @@ rfc8448_record_vector :: proc(t: ^testing.T) {
 	tls.record_protection_clear(&writer)
 }
 
-// One TLS server session on its own thread and nbio loop: accept, handshake,
-// close. Serves dial_until's success test with the synthetic.invalid chain the
-// connection suite uses (this suite's Ed25519 leaf is for Go peers).
+// One TLS server session on the library's runtime, through the bridge executor
+// and transport as accept_tls_begin drives it: accept, handshake, close. Serves
+// dial_until's success test with the synthetic.invalid chain the connection
+// suite uses (this suite's Ed25519 leaf is for Go peers).
+//
+// It ran on the fork's core:nbio loop before. On Linux that loop (io_uring)
+// hung the test: its __tick blocks in io_uring_enter for a completion while a
+// next_tick queued from another next_tick callback, as an nbio.async_executor
+// schedule from inside a callback is, waits in its completed queue (the kqueue
+// loop on macOS polls instead). That is the fork's to fix; this suite tests
+// our TLS server, on the loop production runs it on.
 Dial_Server :: struct {
-	listener:  net.TCP_Socket,
-	store:     ^store.Store,
-	server:    tls.Server_Async_Conn,
-	tcp:       nbio.TCP_Async_Connection,
-	handshake: tls.Server_Async_Handshake_Operation,
-	close:     net.Async_Operation,
-	result:    net.Network_Error,
-	handshook: bool,
-	closed:    bool,
+	listener:                     net.TCP_Socket,
+	store:                        ^store.Store,
+	r:                            async.Runtime,
+	task:                         async.Task,
+	socket:                       async.Socket,
+	loop:                         adapter.Executor,
+	transport:                    adapter.Transport,
+	server:                       tls.Server_Async_Conn,
+	handshake:                    tls.Server_Async_Handshake_Operation,
+	close:                        net.Async_Operation,
+	result:                       net.Network_Error,
+	initialized, handshook:       bool,
+	closing, closed:              bool,
+	finished:                     sync.Sema,
 }
 
-dial_server_run :: proc(s: ^Dial_Server) {
-	assert(nbio.acquire_thread_event_loop() == nil)
-	defer nbio.release_thread_event_loop()
+// Accepts on its own thread, as dial_until blocks the test's, and hands the
+// socket to the runtime.
+dial_server_accept :: proc(s: ^Dial_Server) {
 	socket, _, accept_error := net.accept_tcp(s.listener)
 	assert(accept_error == nil)
-	assert(nbio.tcp_async_connection_init(&s.tcp, socket) == nil)
-	config := tls.Server_Async_Config {
-		store             = s.store,
-		handshake_timeout = 5 * time.Second,
+	assert(async.register(&s.r, &s.task).kind == .None)
+	adopted: async.Error
+	s.socket, adopted = async.adopt(&s.r, &s.task, socket)
+	assert(adopted.kind == .None)
+	assert(async.wake(&s.r, &s.task))
+}
+
+dial_server_resume :: proc(p: rawptr) -> async.Resume_Result {
+	s := cast(^Dial_Server)p
+	if !s.initialized {
+		s.initialized = true
+		assert(adapter.init_executor(&s.loop, &s.r, &s.task).kind == .None)
+		assert(adapter.init_transport(&s.transport, &s.loop, s.socket).kind == .None)
+		config := tls.Server_Async_Config {
+			store             = s.store,
+			handshake_timeout = 5 * time.Second,
+		}
+		assert(
+			tls.server_async_server(&s.server, adapter.stream(&s.transport), adapter.executor(&s.loop), config, context.allocator) ==
+			nil,
+		)
+		s.close = {
+			user_data = s,
+			callback = proc(op: ^net.Async_Operation) {(cast(^Dial_Server)op.user_data).closed = true},
+		}
+		s.handshake = {
+			user_data = s,
+			callback = proc(op: ^tls.Server_Async_Handshake_Operation) {
+				s := cast(^Dial_Server)op.user_data
+				s.result, s.handshook, s.closing = op.err, true, true
+				assert(net.async_close(tls.server_async_connection(&s.server), &s.close) == nil)
+			},
+		}
+		assert(tls.server_async_handshake(&s.server, &s.handshake) == nil)
 	}
-	assert(tls.server_async_server(&s.server, nbio.tcp_async_connection(&s.tcp), nbio.async_executor(), config, context.allocator) == nil)
-	s.close = {
-		user_data = s,
-		callback = proc(op: ^net.Async_Operation) {(cast(^Dial_Server)op.user_data).closed = true},
+	result := adapter.drive(&s.loop)
+	if s.closed {
+		assert(adapter.quiescent(&s.loop))
+		return .Done
 	}
-	s.handshake = {
-		user_data = s,
-		callback = proc(op: ^tls.Server_Async_Handshake_Operation) {
-			s := cast(^Dial_Server)op.user_data
-			s.result, s.handshook = op.err, true
-			assert(net.async_close(tls.server_async_connection(&s.server), &s.close) == nil)
-		},
+	return result
+}
+
+dial_server_cancel :: proc(p: rawptr) -> async.Resume_Result {
+	s := cast(^Dial_Server)p
+	if !s.initialized || s.closed {
+		return .Done
 	}
-	assert(tls.server_async_handshake(&s.server, &s.handshake) == nil)
-	assert(nbio.run() == nil)
+	if !s.closing {
+		s.closing = true
+		assert(net.async_close(tls.server_async_connection(&s.server), &s.close) == nil)
+	}
+	adapter.abort(&s.loop)
+	result := adapter.drive(&s.loop)
+	return .Done if s.closed else result
 }
 
 dial_store :: proc() -> ^store.Store {
@@ -914,7 +965,15 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	server := new(Dial_Server)
 	defer free(server)
 	server.listener, server.store = listener, credentials_store
-	worker := thread.create_and_start_with_poly_data(server, dial_server_run)
+	server.task = {
+		data = server,
+		resume = dial_server_resume,
+		on_cancel = dial_server_cancel,
+		on_done = proc(p: rawptr) {sync.post(&(cast(^Dial_Server)p).finished)},
+	}
+	assert(async.init(&server.r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	assert(async.start(&server.r).kind == .None)
+	worker := thread.create_and_start_with_poly_data(server, dial_server_accept)
 
 	pool := new(tls.Root_Pool)
 	defer free(pool)
@@ -952,8 +1011,13 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 
 	thread.join(worker)
 	thread.destroy(worker)
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	testing.expect(t, server.handshook && server.closed)
 	testing.expect_value(t, server.result, nil)
+	assert(async.wait_idle(&server.r).kind == .None)
+	async.shutdown(&server.r)
+	testing.expect_value(t, async.join(&server.r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.destroy(&server.r).kind, async.Error_Kind.None)
 	testing.expect_value(t, store.close(credentials_store).kind, store.Error_Kind.None)
 }
 
