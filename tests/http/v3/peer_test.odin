@@ -1,8 +1,10 @@
 package http3
 
 import "core:fmt"
+import "core:log"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 
 // libnghttp3 is the peer. These bytes are either that library's output or
@@ -62,7 +64,21 @@ hex_text :: proc(dst: []u8, src: []u8) -> string {
 	return string(dst[:len(src) * 2])
 }
 
+// The peer is one binary at one path: tests run concurrently, so one of them
+// builds it while the others wait, and none execs it while it is written.
+@(private = "file")
+peer_once: sync.Once
+@(private = "file")
+peer_built: bool
+
 peer_build :: proc(t: ^testing.T) -> bool {
+	sync.once_do_without_data(&peer_once, peer_build_once)
+	testing.expect(t, peer_built, "the nghttp3 peer was built (the first build logged why not)")
+	return peer_built
+}
+
+@(private = "file")
+peer_build_once :: proc() {
 	state, stdout, stderr, err := os.process_exec(
 		{
 			command = {
@@ -82,11 +98,11 @@ peer_build :: proc(t: ^testing.T) -> bool {
 	defer delete(stderr)
 
 	if err != nil || !state.exited || state.exit_code != 0 || !state.success {
-		testing.expect(t, false, string(stderr))
-		return false
+		log.errorf("building the nghttp3 peer: %v %s", err, string(stderr))
+		return
 	}
 
-	return true
+	peer_built = true
 }
 
 peer_exec :: proc(t: ^testing.T, dst: []u8, args: ..string) -> (out: string, ok: bool) {
