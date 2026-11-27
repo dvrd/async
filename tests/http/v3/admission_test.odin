@@ -23,6 +23,33 @@ admission_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: 
 	}
 }
 
+// How long a test steps the listener for datagrams it sent: on a loaded
+// machine they may not have reached the listener's socket yet when the test
+// starts stepping, so a fixed number of steps can see none of them.
+@(private = "file")
+ADMISSION_WAIT :: 5 * time.Second
+
+// Reads what has reached sender and counts the Retry packets among it.
+@(private = "file")
+admission_retries :: proc(sender: net.UDP_Socket) -> int {
+	count := 0
+
+	for {
+		packet: [4096]u8
+		n, _, error := net.recv_udp(sender, packet[:])
+
+		if error != nil || n <= 0 {
+			return count
+		}
+
+		view, _, decoded := quic.packet_decode_v1(packet[:n], LIVE_SCID_LEN)
+
+		if decoded == .None && view.kind == .Retry {
+			count += 1
+		}
+	}
+}
+
 @(private = "file")
 admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool) -> Client_Result {
 	return pool_exchange_request(
@@ -61,12 +88,11 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 	defer net.close(sender)
 	admission_strangers(t, sender, port, 4, 'a')
 
-	for _ in 0 ..< 64 {
-		if server.listener.admitted == 4 {
-			break
-		}
+	start := time.now()
 
+	for server.listener.admitted < 4 && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
+		thread.yield()
 	}
 
 	testing.expect_value(t, server.listener.admitted, u64(4))
@@ -122,9 +148,11 @@ h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 	// Without Retry nothing proves an address, so every Initial counts and
 	// none is given up for another.
 	admission_strangers(t, sender, port, 5, 'b')
+	start := time.now()
 
-	for _ in 0 ..< 64 {
+	for listener.admitted + listener.refused_address < 5 && time.since(start) < ADMISSION_WAIT {
 		listener_step(listener)
+		thread.yield()
 	}
 
 	testing.expect_value(t, listener.admitted, u64(2))
@@ -177,10 +205,16 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	// Two strangers are admitted unchallenged and fill the address's limit.
 	// More of them are challenged: they displace nothing and hold nothing.
 	admission_strangers(t, sender, port, 5, 'e')
+	start := time.now()
+	retries := 0
 
-	for _ in 0 ..< 64 {
+	for (server.listener.admitted < 2 || retries < 3) && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
+		retries += admission_retries(sender)
+		thread.yield()
 	}
+
+	testing.expect_value(t, retries, 3)
 
 	testing.expect_value(t, server.listener.admitted, u64(2))
 	testing.expect_value(t, server.listener.evicted, u64(0))
@@ -253,9 +287,11 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	defer net.close(sender)
 	// Two strangers are admitted unchallenged; the table then holds two.
 	admission_strangers(t, sender, port, 2, 'c')
+	start := time.now()
 
-	for _ in 0 ..< 64 {
+	for server.listener.admitted < 2 && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
+		thread.yield()
 	}
 
 	testing.expect_value(t, server.listener.admitted, u64(2))
@@ -299,11 +335,18 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	testing.expect_value(t, validated, 1)
 	// Strangers above the threshold are answered with a Retry and hold nothing.
 	admitted := server.listener.admitted
+	_ = admission_retries(sender)
 	admission_strangers(t, sender, port, 3, 'd')
+	start = time.now()
+	retries := 0
 
-	for _ in 0 ..< 64 {
+	for retries < 3 && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
+		retries += admission_retries(sender)
+		thread.yield()
 	}
+
+	testing.expect_value(t, retries, 3)
 
 	testing.expect_value(t, server.listener.admitted, admitted)
 	pool_close(direct)
