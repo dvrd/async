@@ -155,6 +155,8 @@ Client_Stream :: struct {
 Client :: struct {
 	idle:                                                                         clock.State,
 	peer_idle_ms, peer_ack_delay_ms:                                              u64,
+	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
+	peer_ack_delay_exponent:                                                      u64,
 	last_timing:                                                                  conn.Timing_Stats,
 	initial_at:                                                                   int,
 	received_bytes:                                                               u64,
@@ -1045,6 +1047,8 @@ client_start_open :: proc(
 	}
 	_ = clock.configure(&c.idle, idle_config_ms(idle_config), 0, transport_now())
 	c.peer_ack_delay_ms = 25
+	// RFC 9000's default, for a peer that does not advertise one.
+	c.peer_ack_delay_exponent = 3
 	c.qpack.config = request.qpack
 	c.session_cache = request.session_cache
 	c.request = request^
@@ -2516,6 +2520,10 @@ client_check_peer_params :: proc(c: ^Client, src: []u8) -> bool {
 			_ = clock.configure(&c.idle, c.idle.local_ms, integer, transport_now())
 		case 0x0b:
 			c.peer_ack_delay_ms = integer
+		case 0x0a:
+			if whole {
+				c.peer_ack_delay_exponent = integer
+			}
 		case 0x00:
 			if len(value) != c.odcid_len || string(value) != string(c.odcid[:c.odcid_len]) {
 				return client_fail(c, .Protocol, "odcid")

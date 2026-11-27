@@ -308,6 +308,8 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 Live :: struct {
 	idle:                                                      clock.State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
+	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
+	peer_ack_delay_exponent:                                   u64,
 	handshake_deadline, timeout_until, timeout_last_sent:      i64,
 	timeout_closing, timeout_sent, handshake_output_eliciting: bool,
 	shutdown:                                                  Goaway_State,
@@ -563,6 +565,8 @@ live_prepare :: proc(state: ^Live) -> bool {
 
 	state.store = state.config.credentials
 	state.peer_ack_delay_ms = 25
+	// RFC 9000's default, for a peer that does not advertise one.
+	state.peer_ack_delay_exponent = 3
 
 	if state.config.on_request != nil {
 		state.on_request = state.config.on_request
@@ -2101,6 +2105,10 @@ live_parse_params :: proc(state: ^Live, src: []u8) {
 			_ = clock.configure(&state.idle, idle_config_ms(state.config.idle), integer, transport_now())
 		case 0x0b:
 			state.peer_ack_delay_ms = integer
+		case 0x0a:
+			if whole {
+				state.peer_ack_delay_exponent = integer
+			}
 		case 0x04:
 			if whole {
 				state.peer_max_data = integer

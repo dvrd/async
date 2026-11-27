@@ -1245,7 +1245,7 @@ client_timing_adopt :: proc(c: ^Client) -> bool {
 		c.idle.sent_after_receive = c.transport.idle.sent_after_receive
 	}
 
-	return conn.configure_timing(&c.transport, c.idle, c.peer_ack_delay_ms) == .None
+	return conn.configure_timing(&c.transport, c.idle, c.peer_ack_delay_ms, c.peer_ack_delay_exponent) == .None
 }
 live_timing_start :: proc(s: ^Live, now: i64) {
 	if !s.idle.initialized {
@@ -1307,7 +1307,7 @@ live_timing_adopt :: proc(s: ^Live) -> bool {
 		s.idle.sent_after_receive = s.transport.idle.sent_after_receive
 	}
 
-	return conn.configure_timing(&s.transport, s.idle, s.peer_ack_delay_ms) == .None
+	return conn.configure_timing(&s.transport, s.idle, s.peer_ack_delay_ms, s.peer_ack_delay_exponent) == .None
 }
 // Closing is explicit for local budgets; idle expiry instead releases silently.
 live_deadline_close :: proc(s: ^Live) {
