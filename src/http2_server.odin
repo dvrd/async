@@ -993,10 +993,8 @@ H2_Driver :: struct {
 	// its end or a failed read, bounded by close_timeout.
 	write_failed:                               bool,
 	// A closing TCP connection shut its write side and reads out what the
-	// peer still sends, until linger_until (h2_driver_linger); lingered once
-	// that ended.
-	lingering, lingered:                        bool,
-	linger_until:                               Deadline,
+	// peer still sends (h2_driver_linger, stream_linger).
+	linger:                                     Stream_Linger,
 }
 
 @(private)
@@ -1737,41 +1735,20 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 	return .Waiting
 }
 
-// How long a closing TCP connection reads out what the peer still sends
-// before it closes anyway (h2_driver_linger). Go's server gives a peer the
-// same second after its GOAWAY (goAwayTimeout); a peer that closes when it
-// sees the end, as most do, ends the wait at once.
-@(private)
-H2_CLOSE_LINGER :: time.Second
-
 // Before a TCP connection closes, its write side is shut, so the peer reads
 // the last frames and then the end, and what the peer still sends (a
 // WINDOW_UPDATE for the last DATA, a PING, a SETTINGS ACK) is read and
-// dropped until its end, a failed read, H2_CLOSE_LINGER or deadline. A socket
-// closed with that input unread is answered with a TCP reset, and a reset can
-// cost the peer frames it had not read yet, such as the END_STREAM of the last
-// response. False while it lingers: d.lingering then tells the wait to arm the
-// read and the bound. A TLS Stream closes through its engine instead.
+// dropped (stream_linger): a reset could cost the peer frames it had not read
+// yet, such as the END_STREAM of the last response. False while it lingers:
+// d.linger.active then tells the wait to arm the read and the bound.
 @(private)
 h2_driver_linger :: proc(d: ^H2_Driver, deadline: Deadline) -> bool {
-	if d.lingered || d.stream._bridge != nil {
+	switch stream_linger(d.stream, &d.linger, deadline) {
+	case .Done:
 		return true
-	}
-	if !d.lingering {
-		if stream_shutdown_write(d.stream).kind != .None {
-			d.lingered = true
-			return true
-		}
-		d.lingering = true
-		d.linger_until = h2_earlier(deadline, deadline_after(d.runtime, H2_CLOSE_LINGER))
-	}
-	result := stream_discard_input(d.stream)
-	if result == .Done || deadline_expired(d.runtime, d.linger_until) {
-		d.lingering, d.lingered = false, true
-		return true
-	}
-	if result == .Yield {
+	case .Yield:
 		d.yield = true
+	case .Waiting:
 	}
 
 	return false
@@ -1792,9 +1769,9 @@ h2_driver_wait_closing :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Resu
 		case .Yield:
 			return .Yield
 		}
-	} else if !d.stream_closed && d.lingering {
+	} else if !d.stream_closed && d.linger.active {
 		// h2_driver_linger armed the read: it or the linger bound wakes the task.
-		deadline = h2_earlier(deadline, d.linger_until)
+		deadline = h2_earlier(deadline, d.linger.until)
 	} else if !d.stream_closed {
 		if d.stream._bridge == nil {
 			return .Yield

@@ -1253,3 +1253,127 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 	log.infof("response_bytes endings over HTTP/1.1 took %v", time.tick_since(began))
 }
+
+// Connections each pass of the early-answer test opens, one after another.
+US_EARLY_ROUNDS :: 20
+// The long answer's body: more than loopback takes in at once from a server
+// whose client does not read yet.
+US_EARLY_PAGE :: 256 * 1024
+
+// A 413 sent while the client still uploads (RFC 9112 section 9.6): the answer
+// ends the connection with most of the body unread, and the client goes on
+// sending before it reads. The server reads out what still comes before it
+// closes, so every client reads the whole 413 and then the end: a socket closed
+// with input unread is answered with a reset, which can cost the client the
+// answer it had not read yet. /short answers "too large"; /long answers
+// US_EARLY_PAGE bytes, part of which may still be unsent when the server
+// closes.
+@(test)
+server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+		app := cast(^US_App)user
+		protocol := async.request_protocol(r)
+		intrinsics.atomic_add(&app.requests[protocol], 1)
+		error: async.Error
+		if async.request_path(r) == "/long" {
+			page := make([]u8, US_EARLY_PAGE, runtime.heap_allocator())
+			defer delete(page, runtime.heap_allocator())
+			for &b in page {
+				b = 'e'
+			}
+			error = async.response_bytes(w, 413, page)
+		} else {
+			error = async.response_text(w, 413, "too large")
+		}
+		if error.kind != .None {
+			intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
+		}
+		return .Done
+	}
+	if !us_start(t, app, &r, {}) {
+		us_stop(t, app)
+		end_runtime(t, &r)
+		return
+	}
+	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
+	body: [16 * 1024]u8
+	for &b in body {
+		b = 'x'
+	}
+	long_page := strings.repeat("e", US_EARLY_PAGE, runtime.heap_allocator())
+	defer delete(long_page, runtime.heap_allocator())
+
+	for path in ([]string{"/short", "/long"}) {
+		expected := long_page if path == "/long" else "too large"
+		head_buffer: [128]u8
+		head := fmt.bprintf(head_buffer[:], "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n", path)
+		clean, reset, lost: int
+		for round in 0 ..< US_EARLY_ROUNDS {
+			client, dialed := net.dial_tcp(endpoint)
+			if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+				break
+			}
+			_, sent := net.send_tcp(client, transmute([]u8)head)
+			testing.expectf(t, sent == nil, "the head went out: %v", sent)
+			_, sent = net.send_tcp(client, body[:])
+			testing.expectf(t, sent == nil, "the first 16 KiB went out: %v", sent)
+			// More of the body: the server may already have answered and
+			// closed, and a send that fails ends it.
+			for _ in 0 ..< 16 {
+				if _, more := net.send_tcp(client, body[:]); more != nil {
+					break
+				}
+			}
+			answer: [dynamic]u8
+			answer.allocator = runtime.heap_allocator()
+			failure: net.TCP_Recv_Error
+			for {
+				buffer: [16384]u8
+				n, error := net.recv_tcp(client, buffer[:])
+				if error != nil {
+					failure = error
+					break
+				}
+				if n == 0 {
+					break
+				}
+				append(&answer, ..buffer[:n])
+			}
+			net.close(client)
+			text := string(answer[:])
+			split := strings.index(text, "\r\n\r\n")
+			whole := strings.has_prefix(text, "HTTP/1.1 413") && split >= 0 && text[split + 4:] == expected
+			switch {
+			case whole && failure == nil:
+				clean += 1
+			case whole:
+				reset += 1
+				log.infof("%s round %d: the 413, then %v", path, round, failure)
+			case:
+				lost += 1
+				log.infof("%s round %d: %d bytes of the answer, then %v", path, round, len(answer), failure)
+			}
+			delete(answer)
+		}
+		log.infof("early 413 (%s) during an upload: %d clean, %d reset after the answer, %d lost", path, clean, reset, lost)
+		testing.expectf(
+			t,
+			clean == US_EARLY_ROUNDS,
+			"every client read the 413 (%s) and the end: %d clean, %d reset, %d lost",
+			path,
+			clean,
+			reset,
+			lost,
+		)
+	}
+
+	us_stop(t, app)
+	testing.expect_value(t, us_count(&app.requests, .HTTP1), 2 * US_EARLY_ROUNDS)
+	testing.expect_value(t, us_count(&app.bytes_failed, .HTTP1), 0)
+	end_runtime(t, &r)
+}

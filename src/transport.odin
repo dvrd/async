@@ -1249,6 +1249,53 @@ stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
 	return .Yield
 }
 
+// How long a closing TCP Stream reads out what the peer still sends before it
+// closes anyway (stream_linger). Go's HTTP/2 server gives a peer the same
+// second after its GOAWAY (goAwayTimeout); a peer that closes when it sees the
+// end, as most do, ends the wait at once.
+@(private)
+STREAM_CLOSE_LINGER :: time.Second
+
+// The lingering close of one TCP Stream (stream_linger): active while it reads
+// out the peer's input until until, done once that ended.
+@(private)
+Stream_Linger :: struct {
+	active, done: bool,
+	until:        Deadline,
+}
+
+// Before a TCP Stream that no bridge holds closes, its write side is shut, so
+// the peer reads what was sent and then the end, and what the peer still sends
+// is read and dropped until its end, a failed read, STREAM_CLOSE_LINGER or
+// deadline (RFC 9112 section 9.6). A socket closed with that input unread is
+// answered with a TCP reset, and a reset can cost the peer what it had not
+// read yet, such as the end of the last response. .Done once the Stream may
+// close; .Waiting while it lingers with the read armed (the caller also wakes
+// by l.until); .Yield when more input may be there. A TLS Stream closes through
+// its engine instead.
+@(private)
+stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resume_Result {
+	if l.done || s._bridge != nil {
+		return .Done
+	}
+	r := s._socket._runtime
+	if !l.active {
+		if stream_shutdown_write(s).kind != .None {
+			l.done = true
+			return .Done
+		}
+		l.active = true
+		l.until = h2_earlier(deadline, deadline_after(r, STREAM_CLOSE_LINGER))
+	}
+	result := stream_discard_input(s)
+	if result == .Done || deadline_expired(r, l.until) {
+		l.active, l.done = false, true
+		return .Done
+	}
+
+	return result
+}
+
 // Closes an unbridged Stream at once: its DNS state, then its socket.
 @(private)
 stream_close_bare :: proc(s: ^Stream) -> Error {
