@@ -994,6 +994,9 @@ test_main :: proc() {
 	require(posix.chmod(strings.clone_to_cstring(wrapper), {.IRUSR, .IWUSR, .IXUSR}) == .OK, "compiler wrapper mode")
 	require(os.set_env("ODIN", wrapper) == nil, "compiler wrapper selection")
 
+	// The library itself is vetted before any test file is staged into it.
+	vet_library(join(repository, "src"), repository, shared)
+
 	// Unit tests compile inside their package: tests/ into src/ and
 	// tests/<package>/ into src/<package>/.
 	for owner in suite_owners() {
@@ -1029,6 +1032,36 @@ test_main :: proc() {
 
 		if status != 0 {
 			quit(status)
+		}
+	}
+}
+
+// vet_library checks every package under directory with -vet, tests excluded:
+// an unused import or a shadowed declaration fails the run. The packages are
+// checked one by one because odin check takes a single package.
+vet_library :: proc(directory, repository, shared: string) {
+	if len(odin_files(directory, false)) > 0 {
+		command := []string{compiler(), "check", directory, "-vet", "-no-entry-point", fmt.aprintf("-collection:shared=%s", shared)}
+		label := strings.trim_prefix(directory, repository)
+		fmt.printfln("Vetting %s", label)
+		status := group_run(command, repository, SUITE_TIMEOUT, strings.concatenate({"vet ", label}))
+
+		if status != 0 {
+			quit(status)
+		}
+	}
+
+	files, error := os.read_directory_by_path(directory, -1, context.allocator)
+
+	if error != nil {
+		return
+	}
+
+	defer os.file_info_slice_delete(files, context.allocator)
+
+	for file in files {
+		if os.is_directory(file.fullpath) && !strings.has_prefix(file.name, ".") {
+			vet_library(file.fullpath, repository, shared)
 		}
 	}
 }
