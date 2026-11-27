@@ -69,6 +69,8 @@ Flood_Sender :: struct {
 	// When the sending ended.
 	ended:   time.Tick,
 	done:    sync.Sema,
+	// Joined and destroyed by flood_free, after the sender has stopped.
+	worker:  ^thread.Thread,
 }
 
 flood_send :: proc(s: ^Flood_Sender) {
@@ -282,7 +284,7 @@ flood_run :: proc(t: ^testing.T, use_tls: bool, mode: Flood_Mode, close_after: t
 		secure = use_tls,
 		roots  = roots,
 	}
-	thread.run_with_poly_data(sender, flood_send)
+	sender.worker = thread.create_and_start_with_poly_data(sender, flood_send)
 
 	closer = new(Flood_Closer, allocator)
 	closer^ = {
@@ -318,6 +320,8 @@ flood_run :: proc(t: ^testing.T, use_tls: bool, mode: Flood_Mode, close_after: t
 
 flood_free :: proc(closer: ^Flood_Closer, sender: ^Flood_Sender) {
 	allocator := runtime.heap_allocator()
+	thread.join(sender.worker)
+	thread.destroy(sender.worker)
 	delete(sender.failure, allocator)
 	free(sender, allocator)
 	free(closer, allocator)
