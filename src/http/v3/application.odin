@@ -1790,7 +1790,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		}
 
 		if conn.receive_reset(&c.transport, id) {
-			if code, ok := conn.receive_reset_error(&c.transport, id); ok {
+			if code, reported := conn.receive_reset_error(&c.transport, id); reported {
 				stream.reset_code = code
 				if id == c.want_id {
 					c.reset_code = code
