@@ -71,12 +71,9 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 			sent, error := net.send_udp(sender, packet[:], {net.IP4_Loopback, port})
 			assert(error == nil && sent == len(packet))
 		}
-	} else {
-		batch_test_queue(sender, port, queued)
-	}
-
-	if queued > 0 || admission {
 		batch_test_ready(listener.socket)
+	} else if queued > 0 {
+		batch_test_queue_settled(sender, listener.socket, port, []u8{0}, queued)
 	}
 
 	assert(listener_step(listener))
@@ -145,8 +142,7 @@ h3_listener_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^
 		probe.remaining = batch_test_remaining(probe.socket)
 	}
 
-	batch_test_queue(sender, port, 40)
-	batch_test_ready(listener.socket)
+	batch_test_queue_settled(sender, listener.socket, port, []u8{0}, 40)
 	assert(listener_step(listener))
 	testing.expect_value(t, probe.calls, 1)
 	testing.expect_value(t, probe.remaining, 39)
@@ -214,14 +210,9 @@ h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T
 	datagram: [1 + LIVE_SCID_LEN + 40]u8
 	datagram[0] = 0x40
 	copy(datagram[1:], peer.scid[:])
-	for _ in 0 ..< 10 {
-		sent, error := net.send_udp(sender, datagram[:], {net.IP4_Loopback, port})
-		assert(error == nil && sent == len(datagram))
-	}
-	batch_test_ready(listener.socket)
-	// A turn ends when it finds the socket empty: let every datagram arrive
+	// A turn ends when it finds the socket empty: every datagram is queued
 	// before the step, as a loaded machine may deliver them late.
-	time.sleep(100 * time.Millisecond)
+	batch_test_queue_settled(sender, listener.socket, port, datagram[:], 10)
 
 	assert(listener_step(listener))
 	testing.expect_value(t, probe.calls, 1)

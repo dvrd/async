@@ -37,6 +37,34 @@ batch_test_ready :: proc(socket: net.UDP_Socket) {
 	assert(posix.poll(&descriptor, 1, 1000) == 1 && .IN in descriptor.revents)
 }
 
+// Sends count copies of datagram from sender to socket and returns once every
+// one is queued on socket. Readability promises one datagram, and loopback
+// may deliver the rest late on a loaded machine; a receive turn that finds the
+// socket empty ends, so a datagram still in flight splits the turn. One copy
+// sent and read first gives what a datagram adds to the buffer
+// (batch_test_queued_units).
+@(private)
+batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, datagram: []u8, count: int) {
+	sent, error := net.send_udp(sender, datagram, {net.IP4_Loopback, port})
+	assert(error == nil && sent == len(datagram))
+	batch_test_ready(socket)
+	unit := batch_test_queued_units(socket)
+	assert(unit > 0)
+	assert(batch_test_remaining(socket) == 1)
+	base := batch_test_queued_units(socket)
+
+	for _ in 0 ..< count {
+		sent, error = net.send_udp(sender, datagram, {net.IP4_Loopback, port})
+		assert(error == nil && sent == len(datagram))
+	}
+
+	until := time.tick_add(time.tick_now(), 5 * time.Second)
+	for batch_test_queued_units(socket) - base < count * unit {
+		assert(time.tick_diff(time.tick_now(), until) > 0, "the queued datagrams did not all arrive")
+		time.sleep(time.Millisecond)
+	}
+}
+
 @(private)
 batch_test_remaining :: proc(socket: net.UDP_Socket) -> int {
 	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Millisecond) == nil)
