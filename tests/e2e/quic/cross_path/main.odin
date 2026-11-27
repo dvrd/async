@@ -50,11 +50,30 @@ main :: proc() {
 		fmt.printf("FAIL %v %s\n", second.error, string(second.reason[:second.reason_len]))
 	}
 	assert(second.error == .None && second.status == 200 && string(second.body[:second.body_len]) == "OK")
+	// The candidate path is validated when its PATH_RESPONSE arrives, which can
+	// be after the second response: keep driving the connection with further
+	// exchanges until it is, or the deadline passes.
 	validated := false
-	for path in c.transport.migration.paths {
-		if path.used && path.endpoint == candidate {
-			validated = path.validated && !path.challenge_pending
+	until := time.time_add(time.now(), 10 * time.Second)
+	for {
+		for path in c.transport.migration.paths {
+			if path.used && path.endpoint == candidate {
+				validated = path.validated && !path.challenge_pending
+			}
 		}
+		if validated || time.diff(time.now(), until) <= 0 {
+			break
+		}
+		time.sleep(20 * time.Millisecond)
+		again := http3.pool_exchange_request(
+			&pool,
+			original,
+			"localhost",
+			request,
+			roots.roots[:roots.count],
+			time.time_add(time.now(), 8 * time.Second),
+		)
+		assert(again.error == .None && again.status == 200)
 	}
 	assert(validated)
 	assert(c.handshakes == 1)
