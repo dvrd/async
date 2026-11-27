@@ -245,6 +245,8 @@ Server_Connection :: struct {
 	active:   bool,
 	deferred: Deferred,
 	deferred_begun: bool,
+	// Serve_WS: the shutdown's Close 1001 was queued.
+	going_away: bool,
 }
 
 @(private)
@@ -434,7 +436,10 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // Stops the server from any thread: it accepts no more, tells every
 // connection and the HTTP/3 listener to finish their open requests, and
 // cancels what is still open at deadline (zero: waits however long they take).
-// server_resume then returns .Done once everything finished.
+// A websocket session an HTTP/1.1 upgrade handed over never finishes by
+// itself: its connection closes it with 1001 (going away, RFC 6455 section
+// 7.4.1), and it ends once the client answers the Close or at the session's
+// close_timeout. server_resume then returns .Done once everything finished.
 server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 	if s == nil || s._self != s {
 		return
@@ -1481,6 +1486,13 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			server_h1_abandon(conn)
 			conn.phase = .Close
 		case .Serve_WS:
+			// A session never ends by itself: a shutdown closes it with 1001
+			// (going away, RFC 6455 section 7.4.1), here on the task that
+			// drives it, and it ends as a clean close or at its close timeout.
+			if server_stopping(s) && !conn.going_away {
+				conn.going_away = true
+				_ = ws_close(conn.request._ws, 1001, "server shutdown")
+			}
 			// The session drives the Stream and closes it.
 			result := ws_session_resume(conn.request._ws)
 			if result != .Done {

@@ -681,6 +681,10 @@ USW_Client :: struct {
 	connected: bool,
 	ended:     bool,
 	failed:    bool,
+	// Keep the session open after the echo (it never closes it itself);
+	// echoed is set once the echo came back.
+	hold:      bool,
+	echoed:    bool,
 	// Results.
 	status:    int,
 	sent:      [32]u8,
@@ -698,6 +702,10 @@ usw_events :: proc(c: ^USW_Client) -> async.WS_Events {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 			c := cast(^USW_Client)user
 			c.echo_n = copy(c.echo[:], message.payload)
+			if c.hold {
+				intrinsics.atomic_store(&c.echoed, true)
+				return
+			}
 			_ = async.ws_close(s, 1000, "done")
 		},
 		on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
@@ -972,6 +980,64 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
 	async.h3_pool_destroy(pool)
+	async.root_pool_destroy(roots)
+	us_end(t, app)
+}
+
+// A websocket session never ends by itself, so server_shutdown closes each
+// open one with 1001 (going away, RFC 6455 section 7.4.1): with a zero
+// deadline (wait however long the open requests take) the client sees the
+// server's Close 1001, answers it, and the server retires; its handler sees
+// the session end cleanly.
+@(test)
+server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1},
+		websocket = true,
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Root_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+	c := new(USW_Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.protocol, c.port, c.roots, c.path, c.hold = .HTTP1, app.port, roots, "/ws", true
+	usw_start(c, &r)
+	start := time.tick_now()
+	for !intrinsics.atomic_load(&c.echoed) && time.tick_since(start) < 15 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	if !testing.expect(t, intrinsics.atomic_load(&c.echoed), "the session is open: the echo came back") {
+		_ = async.cancel(&r, &c.task)
+		usw_wait(t, c)
+		us_stop(t, app)
+		async.root_pool_destroy(roots)
+		us_end(t, app)
+		return
+	}
+
+	async.server_shutdown(&app.server, {})
+	retired := sync.sema_wait_with_timeout(&app.done, 15 * time.Second)
+	testing.expect(t, retired, "the server retired after a shutdown with a zero deadline")
+	if !retired {
+		_ = async.cancel(&r, &app.task)
+		_ = sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
+	}
+	usw_wait(t, c)
+	testing.expectf(t, c.closed && c.close.peer_code == 1001, "the client saw the server's Close 1001: %v", c.close)
+	testing.expectf(t, c.close.clean, "the session closed cleanly: %v", c.close)
+	testing.expect_value(t, us_count(&app.ws_closed, .HTTP1), 1)
+	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	async.root_pool_destroy(roots)
 	us_end(t, app)
 }
