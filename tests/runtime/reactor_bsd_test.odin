@@ -2,6 +2,7 @@
 package async_runtime
 
 import "core:net"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -94,4 +95,51 @@ kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) 
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in kqueue_collect(t, &r, token, {.Read}))
 	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token).kind != .None)
+}
+
+// kqueue drops a descriptor's filters when it closes, a dup included, so a
+// reused dup number attaches again with the new token; detach changes nothing.
+@(test)
+kqueue_reused_dup_number_attaches_again :: proc(t: ^testing.T) {
+	socket, socket_error := net.make_unbound_udp_socket(.IP4)
+
+	if !testing.expect_value(t, socket_error, nil) {
+		return
+	}
+
+	defer net.close(socket)
+	bind_error := net.bind(socket, {net.IP4_Loopback, 0})
+	testing.expect_value(t, bind_error, nil)
+	endpoint, _ := net.bound_endpoint(socket)
+	duplicate := posix.dup(posix.FD(socket))
+
+	if !testing.expect(t, duplicate >= 0) {
+		return
+	}
+
+	defer posix.close(duplicate)
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+
+	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.None)
+	defer reactor_kernel_destroy(&r)
+	first := u64(0x1_0000_0003)
+	second := u64(0x2_0000_0003)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first).kind, Error_Kind.None)
+	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
+	testing.expect_value(t, posix.dup2(posix.FD(socket), duplicate), duplicate)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second).kind, Error_Kind.None)
+	sender, sender_error := net.make_unbound_udp_socket(.IP4)
+
+	if !testing.expect_value(t, sender_error, nil) {
+		return
+	}
+
+	defer net.close(sender)
+	sent, send_error := net.send_udp(sender, {1}, endpoint)
+	testing.expect_value(t, sent, 1)
+	testing.expect_value(t, send_error, nil)
+	testing.expect(t, .Read in kqueue_collect(t, &r, second, {.Read}))
 }

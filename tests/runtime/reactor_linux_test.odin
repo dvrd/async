@@ -2,6 +2,7 @@
 package async_runtime
 
 import "core:net"
+import linux "core:sys/linux"
 import "core:testing"
 import "core:time"
 
@@ -97,4 +98,63 @@ epoll_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in epoll_collect(t, &r, token, {.Read}))
 	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token).kind != .None)
+}
+
+// A dup of a socket that stays open elsewhere keeps its epoll interest after
+// it closes. dup3 over the open dup closes and reuses its number in one step,
+// as a later dup that gets the same number would.
+@(test)
+epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
+	socket, socket_error := net.make_unbound_udp_socket(.IP4)
+
+	if !testing.expect_value(t, socket_error, nil) {
+		return
+	}
+
+	defer net.close(socket)
+	bind_error := net.bind(socket, {net.IP4_Loopback, 0})
+	testing.expect_value(t, bind_error, nil)
+	endpoint, _ := net.bound_endpoint(socket)
+	duplicate, dup_error := linux.dup(linux.Fd(socket))
+
+	if !testing.expect_value(t, dup_error, linux.Errno.NONE) {
+		return
+	}
+
+	defer linux.close(duplicate)
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+
+	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.None)
+	defer reactor_kernel_destroy(&r)
+	first := u64(0x1_0000_0003)
+	second := u64(0x2_0000_0003)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first).kind, Error_Kind.None)
+	// Without the detach the interest survives the reuse: EEXIST.
+	_, reuse_error := linux.dup3(linux.Fd(socket), duplicate, {})
+	testing.expect_value(t, reuse_error, linux.Errno.NONE)
+	attach_error := reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second)
+	testing.expect_value(t, attach_error.kind, Error_Kind.System_Error)
+	testing.expect_value(t, attach_error.system_code, i32(linux.Errno.EEXIST))
+	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
+	_, reuse_error = linux.dup3(linux.Fd(socket), duplicate, {})
+	testing.expect_value(t, reuse_error, linux.Errno.NONE)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second).kind, Error_Kind.None)
+	sender, sender_error := net.make_unbound_udp_socket(.IP4)
+
+	if !testing.expect_value(t, sender_error, nil) {
+		return
+	}
+
+	defer net.close(sender)
+	sent, send_error := net.send_udp(sender, {1}, endpoint)
+	testing.expect_value(t, sent, 1)
+	testing.expect_value(t, send_error, nil)
+	// epoll_collect fails on any token but second: the first interest is gone.
+	testing.expect(t, .Read in epoll_collect(t, &r, second, {.Read}))
+	// Detaching twice, or a descriptor never attached, is harmless.
+	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
+	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
 }

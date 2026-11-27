@@ -217,6 +217,7 @@ close_slot_locked :: proc(r: ^Reactor, index: int) {
 	if slot.next >= 0 {
 		r.slots[slot.next].previous = slot.previous
 	}
+	reactor_kernel_detach(r, slot.socket)
 	net.close(slot.socket)
 	slot.task = nil
 	r.free_slots[r.free_count] = index
