@@ -348,9 +348,17 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 
 // Ends the request once all of content_length was written, and flushes the
 // head of a request without a body. A chunked upload ends with its last chunk
-// ("0" CRLF CRLF). .Pending: call h1_exchange_wait, then call again. Fewer
-// bytes than content_length, or a chunk not yet written whole, is
-// .Wrong_Phase; trailers are .Unsupported. After an early final response,
+// and trailers after it (RFC 9112 section 7.1.2); nil for none. .Pending: call
+// h1_exchange_wait, then call again (the trailers of the first call are the
+// ones sent). Fewer bytes than content_length, or a chunk not yet written
+// whole, is .Wrong_Phase. A trailer field that is not a valid header, one
+// that frames, routes or authenticates the message (Content-Length,
+// Transfer-Encoding, Host, Authorization, ...), or trailers past the chunk
+// decoder's bounds are .Invalid_Config (v1.request_trailers_validate says
+// which), and the exchange is not failed. Trailers on a Content-Length
+// upload are .Unsupported: HTTP/2 and HTTP/3 carry trailers after any body,
+// but an HTTP/1.1 body framed by its length has no place for them, so begin
+// with content_length -1 to send trailers. After an early final response,
 // .Peer_Closed.
 h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error {
 	if !h1_exchange_valid(x) {
@@ -361,7 +369,7 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 	}
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
-	if len(trailers) > 0 {
+	if len(trailers) > 0 && !x._chunked {
 		return {kind = .Unsupported}
 	}
 	if x._error.kind != .None {
@@ -384,7 +392,15 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 			if x._chunk_left > 0 {
 				return {kind = .Wrong_Phase}
 			}
-			last, encoded := v1.chunk_last_encode(h1_exchange_out_room(x))
+			if invalid := v1.request_trailers_validate(trailers); invalid.kind != .None {
+				return {kind = .Invalid_Config}
+			}
+			// The head of an upload without a body may still be in _out: once
+			// it left, validated trailers fit the MAX_HEADER_SIZE bytes.
+			if error := h1_exchange_flush(x); error.kind != .None {
+				return error
+			}
+			last, encoded := v1.chunk_last_encode(h1_exchange_out_room(x), trailers)
 			if encoded.kind != .None {
 				return h1_exchange_fail(x, internal_fault(), encoded)
 			}

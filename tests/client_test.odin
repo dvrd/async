@@ -589,8 +589,9 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 	return client_resume(c)
 }
 
-// The unified client sends a body of unknown length over HTTP/1.1 chunked: the
-// server reads it whole, and the connection goes back to the client idle.
+// The unified client sends a body of unknown length over HTTP/1.1 chunked,
+// with a trailer: the server reads it whole, and the connection goes back to
+// the client idle.
 @(test)
 client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -606,6 +607,7 @@ client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 	defer free(run)
 	run.port = site.port
 	run.pieces = {"hello ", "", "chunked ", "world"}
+	run.trailers = {{"X-Checksum", "abc"}}
 	run.task = {
 		data = run,
 		resume = client_upload_resume,

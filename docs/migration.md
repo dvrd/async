@@ -4,7 +4,18 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased (next major)
 
-The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 053.
+The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 060.
+
+### HTTP/1.1 chunked uploads and request trailers (plan 060)
+
+An addition: a request that worked before is sent as before.
+
+| Before | Now |
+| --- | --- |
+| `h1_exchange_begin` with `content_length = -1` returned `.Unsupported`, and so did `client_exchange_begin` with `-1` for a method with a body when the request went over HTTP/1.1 | The body is sent chunked: the head carries `Transfer-Encoding: chunked` and no Content-Length, each `h1_exchange_write` (`client_exchange_write`) is one chunk, an empty write sends nothing, and `h1_exchange_finish` sends the last chunk. A chunked upload finished cleanly leaves the connection reusable; an early final response stops it with `.Peer_Closed`, as for a fixed length. GET and HEAD with `-1` are `.Invalid_Config` (`Invalid_Method`) on `h1_exchange_begin`; the unified client sends them with 0, as before. A server that does not take chunked (HTTP/1.0, or one that wants a length) answers as it likes, often 411 or 400, and the exchange reads that answer: a fresh connection cannot know the server's version |
+| `h1_exchange_finish(x, trailers)` (and `client_exchange_finish` over HTTP/1.1) returned `.Unsupported` for any trailers | After a chunked upload the trailers follow the last chunk (RFC 9112 section 7.1.2). A field that is not a valid header, one that frames, routes or authenticates the message (Content-Length, Transfer-Encoding, Host, Authorization, ...), more than 32 of them or a section over 8 KiB is `.Invalid_Config`, and the exchange is not failed. Trailers after a Content-Length body stay `.Unsupported`: begin with `-1` to send them |
+| `h1_exchange_check(request, -1)` checked the head with `Content-Length` of `request.body`'s length | With an empty `request.body` it checks the chunked head `h1_exchange_begin` sends |
+| | `shared:async/http/v1` adds `request_encode_chunked`, `chunk_size_encode`, `chunk_last_encode`, `chunk_last_size`, `request_trailers_validate` and `CHUNK_SIZE_LINE_MAX` |
 
 ### System trust roots (plan 059)
 

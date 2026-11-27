@@ -550,6 +550,70 @@ h1_client_chunked_upload :: proc(t: ^testing.T) {
 	testing.expect(t, c.reusable, "a chunked upload finished cleanly is reusable")
 }
 
+// h1_exchange_finish(trailers) on a chunked upload sends them after the last
+// chunk (RFC 9112 section 7.1.2), and the exchange stays reusable.
+@(test)
+h1_client_chunked_upload_with_trailers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	c := new(Client, runtime.heap_allocator())
+	defer free(c, runtime.heap_allocator())
+	c.request = {
+		method = .POST,
+		url    = "http://example.test/",
+	}
+	c.body = transmute([]u8)string("data")
+	c.content_length = -1
+	c.trailers = {{"X-Checksum", "abc"}, {"X-Count", "1"}}
+	script := Server_Script {
+		response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+		chunked  = true,
+	}
+	run_client(t, c, &script)
+	request := string(script.request[:script.request_n])
+	testing.expect(t, strings.has_suffix(request, "\r\n\r\n4\r\ndata\r\n0\r\nX-Checksum: abc\r\nX-Count: 1\r\n\r\n"), request)
+	testing.expect_value(t, string(script.body[:script.body_n]), "data")
+	testing.expect_value(t, c.error.kind, Error_Kind.None)
+	testing.expect_value(t, c.status, 200)
+	testing.expect(t, c.reusable)
+}
+
+// Trailers h1_exchange_finish refuses: an invalid field or one that frames,
+// routes or authenticates the message is .Invalid_Config and leaves the
+// exchange unfailed; trailers on a Content-Length upload are .Unsupported.
+@(test)
+h1_client_refuses_trailers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	cases := []struct {
+		name:           string,
+		content_length: i64,
+		trailers:       []http.Header,
+		error:          Error_Kind,
+	} {
+		{"invalid name", -1, {{"Bad Name", "x"}}, .Invalid_Config},
+		{"invalid value", -1, {{"X-A", "a\r\nb"}}, .Invalid_Config},
+		{"content-length", -1, {{"Content-Length", "1"}}, .Invalid_Config},
+		{"transfer-encoding", -1, {{"Transfer-Encoding", "chunked"}}, .Invalid_Config},
+		{"host", -1, {{"host", "example.test"}}, .Invalid_Config},
+		{"fixed length", 1, {{"X-Checksum", "abc"}}, .Unsupported},
+	}
+	for test in cases {
+		c := new(Client, runtime.heap_allocator())
+		defer free(c, runtime.heap_allocator())
+		c.request = {
+			method = .POST,
+			url    = "http://example.test/",
+		}
+		c.body = transmute([]u8)string("x")
+		c.content_length = test.content_length
+		c.trailers = test.trailers
+		script: Server_Script
+		run_client(t, c, &script)
+		testing.expectf(t, c.error.kind == test.error, "%s: error %v", test.name, c.error.kind)
+		testing.expectf(t, c.failure.kind == .None, "%s: the exchange failed with %v", test.name, c.failure.kind)
+		testing.expect(t, !c.reusable)
+	}
+}
+
 // An empty chunked upload is the head and the last chunk alone.
 @(test)
 h1_client_chunked_upload_empty :: proc(t: ^testing.T) {
