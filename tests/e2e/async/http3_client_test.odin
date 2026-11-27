@@ -334,8 +334,9 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.resets, 1)
 }
 
-// The server resets a response stream mid-body (its exchange was cancelled):
-// the client's exchange fails .Peer_Reset, not as a malformed response, and
+// The server resets a response stream mid-body (its exchange was cancelled)
+// with H3_INTERNAL_ERROR: the client's exchange fails .Peer_Reset, not as a
+// malformed response, in the capsule's result as in the facade's, and
 // h3_exchange_failure carries the peer's code (docs/errors.md row 11). The
 // request was processed, and the lane serves the next exchange.
 @(test)
@@ -366,6 +367,8 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 		testing.expectf(t, reset.error.kind == .Peer_Reset, "the exchange's Error: %v", reset.error)
 		testing.expectf(t, reset.failure.error.kind == .Peer_Reset, "h3_exchange_failure(...).error: %v", reset.failure)
 		testing.expect_value(t, reset.failure.peer_code, u64(http3.Error_Code.H3_Internal_Error))
+		// The capsule itself reports the reset, not a malformed response.
+		testing.expect_value(t, reset.failure.client, http3.Client_Error.Peer_Reset)
 		testing.expect(t, !reset.failure.not_processed, "the server processed the request")
 		testing.expect(t, !reset.finished, "the body did not end cleanly")
 		hello := &jobs[1]

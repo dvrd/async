@@ -1818,7 +1818,12 @@ client_application_receive :: proc(c: ^Client) -> bool {
 					continue
 				}
 
-				client_message_error(c, stream, "response reset")
+				// Any other reset is the server's (RFC 9114 section 4.1.1), not a
+				// malformed response: a request still being sent is cancelled
+				// with H3_REQUEST_CANCELLED (section 4.1.1), and no STOP_SENDING
+				// answers a direction the server has already reset (RFC 9000
+				// section 3.5).
+				client_exchange_error(c, stream, .Peer_Reset, "response reset", .H3_Request_Cancelled)
 				continue
 			}
 

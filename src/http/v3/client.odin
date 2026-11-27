@@ -47,6 +47,11 @@ Client_Error :: enum {
 	Cancelled,
 	Capacity,
 	Request_Rejected,
+	// The server reset the response stream with a code other than
+	// H3_REQUEST_REJECTED (client_result's reset_code holds it): the request
+	// may have been processed. Not a malformed response (RFC 9114 sections
+	// 4.1.1 and 8.1).
+	Peer_Reset,
 }
 
 Header_Offset :: struct {

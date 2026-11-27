@@ -382,7 +382,7 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	// A handler that fails.
 	for size in ([?]int{0, 5000, 200000}) {
 		e2e_exchange(f, pool, {method = "POST", target = "/fail", body = data[:size]}, result = result)
-		testing.expectf(t, result.error == .Protocol && result.status == 0, "failed handler with %d: %v %q status %d", size, result.error, e2e_reason(result), result.status)
+		testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "failed handler with %d: %v %q status %d", size, result.error, e2e_reason(result), result.status)
 		testing.expectf(t, result.header_count == 0 && result.body_len == 0, "failed handler with %d: reported headers %d body %d", size, result.header_count, result.body_len)
 		follow(t, f, pool, result, data, "after a failed handler")
 		calls += 2
@@ -397,7 +397,7 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 			write = e2e_sink_write,
 		}
 		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/pfail/%d", at), body_sink = &sink, max_response_bytes = 1 << 20}, result = result)
-		testing.expectf(t, result.error == .Protocol, "producer failing at %d: %v %q status %d", at, result.error, e2e_reason(result), result.status)
+		testing.expectf(t, result.error == .Peer_Reset, "producer failing at %d: %v %q status %d", at, result.error, e2e_reason(result), result.status)
 		testing.expectf(t, sink_state.bytes <= at && sink_state.bad_at < 0, "producer failing at %d: delivered %d bytes (bad at %d)", at, sink_state.bytes, sink_state.bad_at)
 		testing.expectf(t, sink_state.finals == 0, "producer failing at %d: the sink was told the body was complete", at)
 		follow(t, f, pool, result, data, "after a failed producer")
@@ -412,10 +412,11 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
 }
 
-// A response stream the server resets (a failing handler or producer): the
-// client keeps the reset's code in client_result's reset_code, which the
-// transport forgets once the stream is reaped; an exchange that ends normally
-// carries none.
+// A response stream the server resets (a failing handler or producer) is the
+// peer's reset, not a malformed response (RFC 9114 sections 4.1.1 and 8.1):
+// the exchange fails .Peer_Reset and client_result's reset_code keeps the
+// reset's code, which the transport forgets once the stream is reaped. An
+// exchange that ends normally carries no code.
 @(test)
 e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -435,12 +436,94 @@ e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
 
 	for target in ([?]string{"/fail", "/pfail/0", "/pfail/3000"}) {
 		e2e_exchange(f, pool, {method = "GET", target = target, max_response_bytes = 1 << 20}, result = result)
-		testing.expectf(t, result.error == .Protocol, "%s: %v %q", target, result.error, e2e_reason(result))
+		testing.expectf(t, result.error == .Peer_Reset, "%s: %v %q", target, result.error, e2e_reason(result))
 		code, reset := result.reset_code.?
 		testing.expectf(t, reset && code == u64(Error_Code.H3_Internal_Error), "%s: reset code %v (%q)", target, result.reset_code, e2e_reason(result))
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
 		testing.expectf(t, result.error == .None && result.reset_code == nil, "%s: the next exchange: %v reset code %v", target, result.error, result.reset_code)
 	}
+
+}
+
+// The server resets only its response (RESET_STREAM with H3_INTERNAL_ERROR,
+// no STOP_SENDING) while the request body is still being sent, as the hook
+// below does to every request stream it has received octets on.
+@(private = "file")
+response_reset_hook :: proc(f: ^E2E) {
+	for peer in f.listener.peers {
+		if peer == nil || !peer.adopted {
+			continue
+		}
+
+		for buffer in peer.transport.bufs {
+			if buffer.used && buffer.id & 3 == 0 && !buffer.reset && buffer.recv_base + u64(buffer.recv_n) > 0 {
+				_ = conn.reset_stream_with_error(&peer.transport, buffer.id, u64(Error_Code.H3_Internal_Error))
+			}
+		}
+	}
+}
+
+// The client answers a server's reset of the response, while its upload is
+// still being sent, by cancelling the request (RFC 9114 section 4.1.1:
+// RESET_STREAM with H3_REQUEST_CANCELLED), never with H3_MESSAGE_ERROR as if
+// the response were malformed, and sends no STOP_SENDING for the direction
+// the server already reset (RFC 9000 section 3.5).
+@(test)
+e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(E2E)
+	defer free(f)
+	f.hook = response_reset_hook
+
+	if !e2e_start(t, f, {max_request_body = 2 << 20}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	source := E2E_Upload {
+		total    = 1 << 20,
+		fail_at  = -1,
+		short_at = -1,
+		chunk    = 4096,
+		delay    = time.Millisecond,
+	}
+	upload := Upload_Source {
+		data           = &source,
+		read           = e2e_upload_read,
+		content_length = 1 << 20,
+	}
+	e2e_exchange(f, pool, {method = "POST", target = "/wait/5000", upload = &upload}, result = result)
+	testing.expectf(t, result.error == .Peer_Reset, "%v %q", result.error, e2e_reason(result))
+	code, reset := result.reset_code.?
+	testing.expectf(t, reset && code == u64(Error_Code.H3_Internal_Error), "reset code %v", result.reset_code)
+	testing.expectf(t, source.at < source.total, "the upload was whole (%d bytes) before the reset", source.at)
+
+	// The client is not pumped between exchanges: its record of the request
+	// stream still holds what it sent.
+	seen := false
+
+	for &slot in pool.slots {
+		if slot.client == nil || !slot.client.adopted {
+			continue
+		}
+
+		for buffer in slot.client.transport.bufs {
+			if !buffer.used || buffer.id != 0 {
+				continue
+			}
+
+			seen = true
+			testing.expectf(t, buffer.reset && buffer.reset_error == u64(Error_Code.H3_Request_Cancelled), "the client's reset: %v with %x", buffer.reset, buffer.reset_error)
+			testing.expectf(t, !buffer.want_stop, "the client asked the server to stop (code %x)", buffer.stop_error)
+		}
+	}
+
+	testing.expect(t, seen, "the client's record of the request stream")
 }
 
 // Scenario 2c: a request the server answers before reading its upload (431

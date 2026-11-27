@@ -460,14 +460,8 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		sync.unlock(&p._mutex)
 		h3_watch_close(&x._watch, &x._watched)
 		if e != .None {
-			error := h3_client_error(e)
 			code, reset := reset_code.?
-			if reset && e == .Protocol {
-				// The capsule reports the peer's reset of the response stream
-				// as a malformed response; it is the peer's reset (row 11).
-				error = {kind = .Peer_Reset}
-			}
-			h3_exchange_fail(x, error, e, code if reset else 0)
+			h3_exchange_fail(x, h3_client_error(e), e, code if reset else 0)
 		}
 		x._state = .Done
 		return .Done
@@ -1420,8 +1414,9 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 	case .Certificate, .Protocol:
 		// A certificate or handshake failure, or invalid peer data.
 		return protocol_failed()
-	case .Request_Rejected:
-		// H3_REQUEST_REJECTED resets the stream before processing it.
+	case .Request_Rejected, .Peer_Reset:
+		// The peer reset the response stream (docs/errors.md row 11);
+		// H3_REQUEST_REJECTED resets it before processing the request.
 		return {kind = .Peer_Reset}
 	case .Network:
 		// The lane's connection failed; the capsule gives no cause.
