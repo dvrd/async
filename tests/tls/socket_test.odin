@@ -630,8 +630,9 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 	handshakes := [?]Handshake_Case {
 		{{kind = .Client_Hello_Failed, client_hello = {kind = .Entropy_Unavailable}}, General_Error.Failed_Key_Share_Generation},
 		{{kind = .Client_Hello_Failed, client_hello = {kind = .Write_Failed, transport = refused}}, net.TCP_Send_Error.Connection_Closed},
-		// Upstream expects a handshake record: the peer's alert is not one.
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 40}}, Protocol_Error.Unexpected_Message},
+		// The peer's alert keeps its meaning before the ServerHello.
+		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 40}}, Protocol_Error.Handshake_Failure},
+		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 120}}, Protocol_Error.No_Application_Protocol},
 		{{kind = .Server_Hello_Failed, server_hello = {kind = .Too_Many_Change_Cipher_Specs}}, Protocol_Error.Unexpected_Message},
 		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {kind = .Invalid_Header, record = .Record_Oversized}}}, Protocol_Error.Record_Overflow},
 		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {kind = .Invalid_Header, record = .Unknown_Content_Type}}}, Protocol_Error.Unexpected_Message},
@@ -720,7 +721,7 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 	alerts := [?]Alert_Case {
 		{{kind = .Client_Hello_Failed, client_hello = {kind = .Write_Failed, transport = refused}}, {}, false, false},
 		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {transport = reset}}}, {}, false, false},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 40}}, .Unexpected_Message, false, true},
+		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 40}}, {}, false, false},
 		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Hello_Retry_Unsupported}}, .Unexpected_Message, false, true},
 		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Key_Share}}, .General_Error, false, true},
 		{{kind = .Server_Flight_Read_Failed, record = {kind = .Body_Read_Failed, transport = reset}}, {}, false, false},
