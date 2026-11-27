@@ -1752,10 +1752,17 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 	return {}
 }
 
-// The attached step of a server's tunnel.
+// The attached step of a server's tunnel. A server shutting down closes the
+// session with 1001 (going away, RFC 6455 section 7.4.1), as the HTTP/1.1
+// connection does for a session over its Stream.
 @(private)
 ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
-	return ws_session_resume(cast(^WS_Session)user)
+	s := cast(^WS_Session)user
+	if h2_tunnel_server_draining(t) {
+		_ = ws_close(s, 1001, "server shutdown")
+	}
+
+	return ws_session_resume(s)
 }
 
 @(private)
@@ -1960,6 +1967,10 @@ ws_h3_server_step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
 	s := cast(^WS_Session)user
 	if s._stepping {
 		return .Waiting
+	}
+	// A listener shutting down closes the session with 1001, as ws_h2_step.
+	if h3_tunnel_listener_draining(t) {
+		_ = ws_close(s, 1001, "server shutdown")
 	}
 
 	return ws_session_run(s)

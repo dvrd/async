@@ -1978,6 +1978,20 @@ h2_tunnel_get :: proc(t: ^H2_Tunnel) -> (^H2_Tunnel_State, Error) {
 	return nil, {kind = .Not_Initialized}
 }
 
+// True once the server that owns the tunnel is shutting down
+// (h2_server_shutdown): a websocket session over it closes with 1001 before
+// the drain deadline would reset its stream. False for a client's tunnel.
+@(private)
+h2_tunnel_server_draining :: proc(t: ^H2_Tunnel) -> bool {
+	state, error := h2_tunnel_get(t)
+	if error.kind != .None || state.driver.role != .Server {
+		return false
+	}
+	server := cast(^H2_Server)state.driver.hooks.owner
+
+	return server != nil && server._draining
+}
+
 // A tunnel's events (Saba 325-333, 361-392).
 @(private)
 h2_tunnel_event :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State, view: http2.Event_View) -> H2_Event_Outcome {
@@ -3037,6 +3051,13 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 			s._drain = deadline_after(d.runtime, s._config.response_timeout)
 		}
 		h2_driver_shutdown(d)
+		// Every tunnel steps in this pass: a websocket session sees the
+		// shutdown there and closes with 1001 (h2_tunnel_server_draining).
+		for state in d.tunnels {
+			if state != nil {
+				state.dirty = true
+			}
+		}
 		return true
 	}
 	h2_driver_shutdown(d)

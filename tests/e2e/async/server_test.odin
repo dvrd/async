@@ -985,20 +985,20 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 }
 
 // A websocket session never ends by itself, so server_shutdown closes each
-// open one with 1001 (going away, RFC 6455 section 7.4.1): with a zero
-// deadline (wait however long the open requests take) the client sees the
-// server's Close 1001, answers it, and the server retires; its handler sees
-// the session end cleanly.
+// open one with 1001 (going away, RFC 6455 section 7.4.1), over HTTP/1.1,
+// HTTP/2 and HTTP/3 alike: with a zero deadline (wait however long the open
+// requests take) each client sees the server's Close 1001, answers it, and
+// the server retires; its handler sees each session end cleanly, not reset.
 @(test)
 server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	r: async.Runtime
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
-		protocols = {.HTTP1},
+		protocols = {.HTTP1, .H2, .H3},
 		websocket = true,
 	}
 	if !us_start_shared(t, app, &r, config) {
@@ -1009,18 +1009,34 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	roots := new(async.Root_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
 	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
-	c := new(USW_Client, runtime.heap_allocator())
-	defer free(c, runtime.heap_allocator())
-	c.protocol, c.port, c.roots, c.path, c.hold = .HTTP1, app.port, roots, "/ws", true
-	usw_start(c, &r)
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}).kind == .None)
+	clients := new([async.Protocol]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, p in clients {
+		c.protocol, c.port, c.roots, c.pool, c.path, c.hold = p, app.port, roots, pool, "/ws", true
+		usw_start(&c, &r)
+	}
 	start := time.tick_now()
-	for !intrinsics.atomic_load(&c.echoed) && time.tick_since(start) < 15 * time.Second {
+	open := false
+	for !open && time.tick_since(start) < 15 * time.Second {
+		open = true
+		for &c in clients {
+			open = open && intrinsics.atomic_load(&c.echoed)
+		}
 		time.sleep(time.Millisecond)
 	}
-	if !testing.expect(t, intrinsics.atomic_load(&c.echoed), "the session is open: the echo came back") {
-		_ = async.cancel(&r, &c.task)
-		usw_wait(t, c)
+	for &c in clients {
+		testing.expectf(t, intrinsics.atomic_load(&c.echoed), "%v: the session is open: the echo came back", c.protocol)
+	}
+	if !open {
+		for &c in clients {
+			_ = async.cancel(&r, &c.task)
+			usw_wait(t, &c)
+		}
 		us_stop(t, app)
+		async.h3_pool_destroy(pool)
 		async.root_pool_destroy(roots)
 		us_end(t, app)
 		return
@@ -1033,11 +1049,16 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		_ = async.cancel(&r, &app.task)
 		_ = sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
 	}
-	usw_wait(t, c)
-	testing.expectf(t, c.closed && c.close.peer_code == 1001, "the client saw the server's Close 1001: %v", c.close)
-	testing.expectf(t, c.close.clean, "the session closed cleanly: %v", c.close)
-	testing.expect_value(t, us_count(&app.ws_closed, .HTTP1), 1)
-	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
+	for &c in clients {
+		usw_wait(t, &c)
+	}
+	for &c, p in clients {
+		testing.expectf(t, c.closed && c.close.peer_code == 1001, "%v: the client saw the server's Close 1001: %v", p, c.close)
+		testing.expectf(t, c.close.clean, "%v: the session closed cleanly: %v", p, c.close)
+		testing.expectf(t, us_count(&app.ws_closed, p) == 1, "%v: the server's session closed cleanly (%d)", p, us_count(&app.ws_closed, p))
+		testing.expectf(t, us_count(&app.ws_resets, p) == 0, "%v: the session's request was not reset (%d)", p, us_count(&app.ws_resets, p))
+	}
+	async.h3_pool_destroy(pool)
 	async.root_pool_destroy(roots)
 	us_end(t, app)
 }
