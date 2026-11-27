@@ -152,3 +152,79 @@ h3_listener_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^
 	testing.expect_value(t, probe.remaining, 39)
 	testing.expect(t, listener.peers[len(listener.peers) - 1] == nil)
 }
+
+Round_Batch_Probe :: struct {
+	socket:                   net.UDP_Socket,
+	calls, first_remaining:   int,
+}
+
+// An established connection that takes datagrams is sent to once the turn has
+// taken them all in, so one ACK covers them: a send per datagram acknowledged
+// each alone. The handler runs in that send and sees the socket empty.
+@(test)
+h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) {
+	identity := retry_test_store(t)
+	defer store.destroy(&identity)
+	listener := new(Listener)
+	defer free(listener)
+	listener.config = {
+		endpoint    = {net.IP4_Loopback, 0},
+		credentials = identity,
+	}
+
+	port, ready := listener_listen(listener)
+	assert(ready)
+	defer listener_close(listener)
+	assert(net.set_option(listener.socket, .Receive_Buffer_Size, 65536) == nil)
+	sender := batch_test_socket()
+	defer net.close(sender)
+	probe := Round_Batch_Probe {
+		socket          = listener.socket,
+		first_remaining = -1,
+	}
+
+	peer := new(Live)
+	listener.peers[len(listener.peers) - 1] = peer
+	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}).kind == .None)
+	for &b, i in peer.scid {
+		b = u8(0xa0 + i)
+	}
+	peer.socket = listener.socket
+	peer.have_peer = true
+	peer.installed = true
+	peer.adopted = true
+	peer.transport.initialized = true
+	peer.transport.phase = .Draining
+	peer.transport.draining_until = transport_now() + 10000
+	peer.shutdown.close_started = true
+	peer.in_streams[0].used = true
+	peer.in_streams[0].dispatched = true
+	peer.in_streams[0].request.deadline = time.time_add(time.now(), 5 * time.Second)
+	peer.on_request_user = &probe
+	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
+		probe := cast(^Round_Batch_Probe)data
+		if probe.calls == 0 {
+			probe.first_remaining = batch_test_remaining(probe.socket)
+		}
+		probe.calls += 1
+		return .Pending
+	}
+
+	// Short-header datagrams for the peer's connection ID.
+	datagram: [1 + LIVE_SCID_LEN + 40]u8
+	datagram[0] = 0x40
+	copy(datagram[1:], peer.scid[:])
+	for _ in 0 ..< 10 {
+		sent, error := net.send_udp(sender, datagram[:], {net.IP4_Loopback, port})
+		assert(error == nil && sent == len(datagram))
+	}
+	batch_test_ready(listener.socket)
+	// A turn ends when it finds the socket empty: let every datagram arrive
+	// before the step, as a loaded machine may deliver them late.
+	time.sleep(100 * time.Millisecond)
+
+	assert(listener_step(listener))
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, probe.first_remaining, 0)
+	testing.expect(t, !peer.dead)
+}
