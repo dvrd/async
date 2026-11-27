@@ -940,3 +940,31 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 		testing.expect_value(t, got, int(window))
 	}
 }
+
+// Stream credit says nothing of the data waiting to be sent: the packet that
+// carries it leaves the sender's application-limited state as it was. A
+// receiver that only returns credit is otherwise marked application-limited,
+// and the ACKs of its own data stop growing its window.
+@(test)
+conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	got: [8]u8
+	n, e := conn.write(p.client, 0, []u8{'q'}, false)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	rn, _, re := conn.read(p.server, 0, got[:])
+	testing.expect(t, rn == 1 && re == .None)
+	n, e = conn.write(p.server, 0, []u8{1, 2, 3}, false)
+	testing.expect(t, n == 3 && e == .None)
+	settle(t, p)
+	rn, _, re = conn.read(p.client, 0, got[:])
+	testing.expect(t, rn == 3 && re == .None)
+	p.client.model.app_limited = false
+	buf: [conn.MAX_DATAGRAM]u8
+	sent, pe := conn.pump(p.client, i64(p.link.now), buf[:])
+	testing.expect(t, sent > 0 && pe == .None)
+	testing.expect(t, p.client.model.live_packets > 0, "the credit went out")
+	testing.expect(t, !p.client.model.app_limited)
+}

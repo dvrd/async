@@ -385,9 +385,13 @@ emit :: proc(m: ^Model, now: i64, dst: []u8, req: Emit) -> (int, Error) {
 			sp.last_ack_eliciting_at = now
 		}
 		note_peaks(m)
-		if !req.more_data && m.bytes_in_flight < m.congestion_window {
+		// The window is in use once half of it is in flight (as Linux's
+		// tcp_is_cwnd_limited in slow start): a sender handed its data a piece
+		// at a time empties its buffer with many of its packets, yet keeps the
+		// window busy, and must not be held at its initial window.
+		if !req.more_data && m.bytes_in_flight < m.congestion_window / 2 {
 			m.app_limited = true
-		} else if m.bytes_in_flight >= m.congestion_window {
+		} else if m.bytes_in_flight >= m.congestion_window / 2 {
 			m.app_limited = false
 		}
 	}

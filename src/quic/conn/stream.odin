@@ -440,10 +440,13 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 		}
 		if b.credit_dirty {
 			// A probe after a PTO is not held back by the congestion window.
+			// Credit says nothing of the data waiting to be sent, so it does
+			// not mark the sender application-limited (more_data).
 			req := harness.Emit {
-				space = .Application,
-				ping  = true,
-				probe = c.force_probe,
+				space     = .Application,
+				ping      = true,
+				more_data = true,
+				probe     = c.force_probe,
 			}
 			attach_ack(c, &req, .Application, now)
 			frame: [MAX_DATAGRAM]u8
@@ -517,6 +520,9 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Error, b
 				n = room
 				fin = false
 			}
+			// The sender is application-limited once the stream has nothing
+			// buffered past this packet.
+			req.more_data = off + n < b.n
 			payload: [MAX_DATAGRAM]u8
 			win_read(c, &b, .Send, b.send_base + u64(off), payload[:n])
 			at, ok = encode_stream(frame[:], at, b.id, b.send_base + u64(off), payload[:n], fin)
@@ -607,10 +613,12 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Err
 	if !c.max_data_dirty && c.max_streams_dirty == {} || !journal_room(c) {
 		return 0, .None, false
 	}
+	// Like stream credit, the limits leave application-limited as it is.
 	req := harness.Emit {
-		space = .Application,
-		ping  = true,
-		probe = c.force_probe,
+		space     = .Application,
+		ping      = true,
+		more_data = true,
+		probe     = c.force_probe,
 	}
 	attach_ack(c, &req, .Application, now)
 	frame: [96]u8
