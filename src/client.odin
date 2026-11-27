@@ -28,7 +28,6 @@ package async
 //   sent once more over TCP.
 
 import "core:mem"
-import "core:strings"
 import "core:time"
 import http_api "http"
 import tls_api "tls"
@@ -516,7 +515,7 @@ client_exchange_begin :: proc(
 		return {kind = .Closed}
 	}
 	url, parsed := http_api.url_parse(request.url)
-	if parsed.kind == .None && (strings.equal_fold(url.scheme, "ws") || strings.equal_fold(url.scheme, "wss")) {
+	if parsed.kind == .None && http_api.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
 		parsed = {kind = .Invalid_URL}
 	}

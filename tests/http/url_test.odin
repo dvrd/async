@@ -42,3 +42,18 @@ url_parse_refuses_other_schemes :: proc(t: ^testing.T) {
 	url, error = url_parse("HTTPS://h")
 	testing.expect(t, error.kind == .None && url.secure && url.port == 443)
 }
+
+// url_is_websocket tells a ws or wss URL, in any case, from an http or https
+// one: the clients refuse the first for a plain request.
+@(test)
+url_is_websocket_names_ws_and_wss :: proc(t: ^testing.T) {
+	for src in ([]string{"ws://h/", "wss://h/p", "WS://h", "WsS://h:8443/"}) {
+		url, error := url_parse(src)
+		testing.expectf(t, error.kind == .None && url_is_websocket(url), "%q: %v", src, error.kind)
+	}
+	for src in ([]string{"http://h/", "https://h/", "HTTP://h"}) {
+		url, error := url_parse(src)
+		testing.expectf(t, error.kind == .None && !url_is_websocket(url), "%q: %v", src, error.kind)
+	}
+	testing.expect(t, !url_is_websocket({}))
+}

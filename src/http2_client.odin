@@ -526,7 +526,9 @@ h2_client_failure :: proc(c: ^H2_Client) -> H2_Failure {
 // client yields when one ends. .Capacity: no exchange is open and none can be,
 // or the request's fields do not fit. .Closed: h2_client_shutdown was called;
 // .Peer_Closed: the server sent GOAWAY; the connection's Error once it
-// failed. .Invalid_Config: the request does not map to HTTP/2 fields.
+// failed. .Invalid_Config: the request does not map to HTTP/2 fields, or its
+// URL is ws or wss (http.url_is_websocket; h2_exchange_failure's http is
+// .Invalid_URL then).
 h2_exchange_begin :: proc(
 	c: ^H2_Client,
 	x: ^H2_Exchange,
@@ -549,6 +551,13 @@ h2_exchange_begin :: proc(
 	h2_client_enter(c)
 	if len(request.body) > 0 || len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
+	}
+	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+		// A WebSocket URL parses, but it is not an HTTP request; the begin
+		// keeps the failure for h2_exchange_failure.
+		x._error = {kind = .Invalid_Config}
+		x._failure = {http = {kind = .Invalid_URL}}
+		return x._error
 	}
 	if !h2_client_open_allowed(c) {
 		return h2_client_closed_error(c)
@@ -799,10 +808,17 @@ h2_exchange_sent :: proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: b
 }
 
 // Why the exchange failed: its Error and the detail behind it. Zero while it
-// has not failed; valid until h2_exchange_destroy.
+// has not failed; valid until h2_exchange_destroy. After a begin that refused
+// a ws or wss URL, that refusal.
 h2_exchange_failure :: proc(x: ^H2_Exchange) -> H2_Failure {
-	if x == nil || x._self != x {
+	if x == nil {
 		return {}
+	}
+	if x._self != x {
+		// A begin that refused the request keeps why; a zero x has nothing.
+		failure := x._failure
+		failure.error = x._error
+		return failure
 	}
 	if c := x._client; c != nil && c._self == c && !owner_or_idle(c._driver.task, "h2_exchange_failure") {
 		return {}

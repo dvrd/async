@@ -180,7 +180,8 @@ h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> H1_Fai
 // answers as it likes (often 411 Length Required, or 400) and the exchange
 // reads that answer. A request with an Upgrade field asks to upgrade (Connection:
 // Upgrade); a 101 then ends the exchange and h1_exchange_detach hands the
-// Stream on. A request the encoder refuses is .Invalid_Config, and
+// Stream on. A request the encoder refuses, or a ws or wss URL
+// (http.url_is_websocket: .Invalid_URL), is .Invalid_Config, and
 // h1_exchange_failure says why; a failed begin keeps its failure until
 // h1_exchange_destroy or the next begin.
 h1_exchange_begin :: proc(
@@ -205,6 +206,11 @@ h1_exchange_begin :: proc(
 	}
 	if content_length < -1 || len(request.body) > 0 || len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
+	}
+	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+		// A WebSocket URL parses, but it is not an HTTP request.
+		x^ = {_error = {kind = .Invalid_Config}, _failure = {kind = .Invalid_URL}}
+		return x._error
 	}
 	resolved, valid := h1_client_config(task.runtime, config)
 	if !valid {

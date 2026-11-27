@@ -234,11 +234,14 @@ H3_Begin_Probe :: struct {
 	opened:   Error,
 	exchange: H3_Failure,
 	tunnel:   H3_Failure,
+	// A wss URL's begin, which request_fields would map to https.
+	ws_begun: Error,
+	ws:       H3_Failure,
 	done:     sync.Sema,
 }
 
-// h3_exchange_begin and h3_tunnel_open refused by the request's fields keep
-// the http.Error that says why, as h1_exchange_begin does: the failure
+// h3_exchange_begin (an http or a wss URL) and h3_tunnel_open refused by the
+// request's fields keep the http.Error that says why, as h1_exchange_begin does: the failure
 // accessors return it although the exchange and the tunnel hold nothing.
 @(test)
 h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
@@ -272,6 +275,17 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 			p.exchange = h3_exchange_failure(x)
 			h3_exchange_destroy(x)
 
+			// A WebSocket URL is no plain request (http.url_is_websocket).
+			ws := new(H3_Exchange)
+			defer free(ws)
+			upgrade := http.Request {
+				method = .GET,
+				url    = "wss://example.invalid/chat",
+			}
+			p.ws_begun = h3_exchange_begin(p.pool, ws, &p.task, &upgrade, -1, dial)
+			p.ws = h3_exchange_failure(ws)
+			h3_exchange_destroy(ws)
+
 			tunnel := new(H3_Client_Tunnel)
 			defer free(tunnel)
 			headers := []http.Header{{"x-bad", "a\r\nb"}}
@@ -287,6 +301,9 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.exchange.http.kind, http.Error_Kind.Invalid_URL)
 	// The failure of a failed begin carries its Error too (section 2).
 	testing.expect_value(t, p.exchange.error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, p.ws_begun.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, p.ws.http.kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, p.ws.error.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.opened.kind, Error_Kind.Invalid_Config)
 	testing.expectf(t, p.tunnel.http.kind != .None, "the tunnel's failure: %v", p.tunnel.http)
 	h3_pool_destroy(pool)

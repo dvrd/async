@@ -247,7 +247,8 @@ h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 // Begins request on p from task, which then owns x. content_length is the
 // body's length, or -1 when unknown (no content-length is sent then); the
 // body is pushed with h3_exchange_write and ended with h3_exchange_finish (also
-// for a request without one). request.url must be https; request.body and
+// for a request without one). request.url must be https (a wss URL is refused
+// as ws is: http.url_is_websocket, .Invalid_URL); request.body and
 // request.trailers are ignored. dial says where to connect: host and port,
 // the deadline (required: it bounds DNS, the handshake and the exchange), DNS
 // and the address policy; from dial.tls the server name (else dial.host),
@@ -282,6 +283,10 @@ h3_exchange_begin :: proc(
 	}
 	if content_length < -1 {
 		return {kind = .Invalid_Config}
+	}
+	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+		// A WebSocket URL parses, but it is not an HTTP request.
+		return h3_exchange_begin_failed(x, {kind = .Invalid_Config}, {http = {kind = .Invalid_URL}})
 	}
 	x^ = {
 		_self           = x,
