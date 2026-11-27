@@ -41,6 +41,8 @@ Client :: struct {
 	status:         int,
 	length:         i64,
 	coding:         Coding,
+	// Content-Encoding fields in the response head's headers.
+	encodings:      int,
 	decode_failure: Coding_Decode_Error,
 	received:       [8192]u8,
 	received_n:     int,
@@ -125,6 +127,11 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			response, error = h1_exchange_head(&c.x)
 			if error.kind == .None {
 				c.status, c.length, c.coding = response.status, response.content_length, response.coding
+				for header in response.headers {
+					if strings.equal_fold(header.name, "Content-Encoding") {
+						c.encodings += 1
+					}
+				}
 				c.step = .Body
 				if c.cancel_at_head {
 					h1_exchange_cancel(&c.x)
@@ -341,7 +348,7 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = .Network_Error, failure = .Invalid_Chunk},
 		{name = "truncated", response = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", close = true, status = 200, length = 9, body = "short", error = .Network_Error, failure = .Unexpected_EOF},
 		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = .Network_Error, failure = .Invalid_Status},
-		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", error = .Network_Error, failure = .Unsupported_Content_Encoding},
+		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", status = 200, length = 1, body = "x", reusable = true},
 		{name = "upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nframes", status = 101, length = 0, prefetch = "frames"},
 	}
 	for test in cases {
@@ -518,7 +525,9 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 }
 
 // Coded bodies are decoded through a Body_Decoder: gzip with Content-Length,
-// brotli in chunks, a corrupt gzip body, and one past max_decoded_bytes.
+// brotli in chunks, a corrupt gzip body, and one past max_decoded_bytes. A
+// coding outside decode, an unknown one, or two Content-Encoding fields pass
+// through as sent, with coding .Identity, as on HTTP/2 and HTTP/3.
 @(test)
 h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -580,6 +589,34 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			reusable = true,
 		},
 		{
+			name     = "gzip not asked",
+			response = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
+			coding   = .Identity,
+			body     = string(gzip),
+			reusable = true,
+		},
+		{
+			name     = "unknown coding",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: x-custom\r\nContent-Length: 5\r\n\r\nraw!!", allocator),
+			decode   = {.Gzip, .Brotli},
+			coding   = .Identity,
+			body     = "raw!!",
+			reusable = true,
+		},
+		{
+			name     = "two fields",
+			response = fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s",
+				len(gzip),
+				string(gzip),
+				allocator = allocator,
+			),
+			decode   = {.Gzip},
+			coding   = .Identity,
+			body     = string(gzip),
+			reusable = true,
+		},
+		{
 			name           = "corrupt gzip",
 			response       = fmt.aprintf(length_form, len(corrupt), string(corrupt), allocator = allocator),
 			decode         = {.Gzip},
@@ -614,6 +651,8 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		}
 		run_client(t, c, &script)
 		testing.expectf(t, c.coding == test.coding, "%s: coding %v", test.name, c.coding)
+		encodings := 2 if test.name == "two fields" else 1
+		testing.expectf(t, c.encodings == encodings, "%s: %d Content-Encoding fields", test.name, c.encodings)
 		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v (%v)", test.name, c.failure.kind, c.decode_failure)
 		testing.expectf(t, (c.decode_failure != .None) == test.decode_failure, "%s: decode failure %v", test.name, c.decode_failure)
 		testing.expectf(t, c.reusable == test.reusable, "%s: reusable %v", test.name, c.reusable)

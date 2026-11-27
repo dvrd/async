@@ -45,8 +45,9 @@ H1_Client_Config :: struct {
 	// H1_DEFAULT_INFORMATIONAL.
 	max_informational: int,
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
-	// from the response through a Body_Decoder. A response in any other coding
-	// fails at its head. Zero decodes none.
+	// from the response through a Body_Decoder. A body in any other coding,
+	// or with more than one Content-Encoding field, passes through as sent
+	// (H1_Response.coding .Identity). Zero decodes none.
 	decode:            bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
 	close:             bool,
@@ -65,7 +66,8 @@ H1_Response :: struct {
 	// The body's length on the wire: -1 unknown (chunked, or until the close),
 	// 0 for a response that carries none (HEAD, 204, 304, 101).
 	content_length: i64,
-	// The Content-Encoding h1_exchange_read decodes.
+	// The Content-Encoding h1_exchange_read decodes; .Identity when the body
+	// arrives as sent.
 	coding:         Coding,
 }
 
@@ -341,10 +343,10 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 // The final response head, after skipping up to max_informational 1xx heads.
 // A 101 is final only when the request asked to upgrade. A request whose body
 // is all written is finished first. .Pending: call h1_exchange_wait. A
-// malformed head, or a coding outside decode, is {.Network_Error,
-// Protocol_Failed}, a head over max_head_bytes or too many 1xx heads
-// .Capacity; h1_exchange_failure says which. Asked before the body was all
-// written: .Wrong_Phase.
+// malformed head is {.Network_Error, Protocol_Failed}, a head over
+// max_head_bytes or too many 1xx heads .Capacity; h1_exchange_failure says
+// which. A coding outside decode passes through (coding .Identity). Asked
+// before the body was all written: .Wrong_Phase.
 h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if !h1_exchange_valid(x) {
 		return {}, {kind = .Not_Initialized}
@@ -901,6 +903,9 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		if h.framing == .Length && h.content_length > u64(x._config.max_response_body_bytes) {
 			return h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
 		}
+		// Decoded only when exactly one Content-Encoding field names a known
+		// coding in decode; any other body passes through as sent, as HTTP/2
+		// and HTTP/3 do. The field stays in the headers either way.
 		encodings := 0
 		for field in h.headers[:h.header_count] {
 			if !strings.equal_fold(field.name, "Content-Encoding") {
@@ -908,10 +913,12 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			}
 			encodings += 1
 			parsed, known := http.content_encoding_parse(field.value)
-			if !known || encodings > 1 || (parsed != .Identity && parsed not_in x._config.decode) {
-				return h1_exchange_fail(x, protocol_failed(), {kind = .Unsupported_Content_Encoding})
+			if known && parsed in x._config.decode {
+				coding = parsed
 			}
-			coding = parsed
+		}
+		if encodings != 1 {
+			coding = .Identity
 		}
 		if h.framing == .Chunked {
 			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)).kind != .None {

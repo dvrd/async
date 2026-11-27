@@ -4,7 +4,13 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased (next major)
 
-The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 048.
+The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 053.
+
+### An HTTP/1.1 coding the client did not ask for passes through (plan 053)
+
+| Before | Now |
+| --- | --- |
+| An HTTP/1.1 response with an unknown Content-Encoding, a known one outside `H1_Client_Config.decode`, or more than one Content-Encoding field failed at `h1_exchange_head` (and `client_exchange_head`) with `{.Network_Error, Protocol_Failed}` and `Unsupported_Content_Encoding` | The body passes through as sent and `H1_Response.coding` (`Client_Response.coding`) is `.Identity`, as on HTTP/2 and HTTP/3; the Content-Encoding fields stay in the headers. Only a single field naming a coding in `decode` is decoded. A consumer that relied on the failure checks `coding` and the Content-Encoding header instead |
 
 ### Consumer gaps: nil roots, three websocket names, ws:// URLs (plan 052)
 
