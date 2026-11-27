@@ -378,3 +378,78 @@ client_exchange_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.name, "client_exchange_destroy")
 	testing.expect(t, kept, "the exchange was left alone")
 }
+
+Client_Refusal_Run :: struct {
+	r:       ^Runtime,
+	task:    Task,
+	client:  Client,
+	begun:   bool,
+	request: Http_Request,
+	x:       Client_Exchange,
+	error:   Error,
+	http:    Http_Error_Kind,
+	done:    sync.Sema,
+}
+
+// http_url_parse accepts ws:// and wss://, but they are not HTTP requests: the
+// unified client refuses them with .Invalid_Config and an .Invalid_URL http
+// kind, as it refuses any URL it cannot send.
+@(test)
+client_refuses_websocket_urls :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}).kind == .None)
+	assert(start(&r).kind == .None)
+
+	run := new(Client_Refusal_Run)
+	defer free(run)
+	run.r = &r
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^Client_Refusal_Run)data
+			c := &run.client
+			if !run.begun {
+				run.begun = true
+				assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = 80}, protocols = {.HTTP1}}).kind == .None)
+				for url in ([]string{"ws://127.0.0.1/", "wss://127.0.0.1/", "WS://127.0.0.1/"}) {
+					run.request = {
+						method = .GET,
+						url    = url,
+					}
+					run.error = client_exchange_begin(c, &run.x, &run.request)
+					run.http = client_exchange_failure(&run.x).http.kind
+					if run.error.kind != .Invalid_Config || run.http != .Invalid_URL {
+						break
+					}
+					client_exchange_destroy(&run.x)
+				}
+				_ = client_shutdown(c, {})
+			}
+
+			return client_resume(c)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return client_cancel(&(cast(^Client_Refusal_Run)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^Client_Refusal_Run)data
+			client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(spawn(&r, &run.task).kind == .None)
+	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if !finished {
+		_ = cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+	testing.expect_value(t, run.error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, run.http, Http_Error_Kind.Invalid_URL)
+
+	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
+	shutdown(&r)
+	testing.expect_value(t, join(&r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(&r).kind, Error_Kind.None)
+}

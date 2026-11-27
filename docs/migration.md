@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.3.1`, and every section below landed after it, so a consumer moving its pin from `v0.3.1` to the next release needs all of them (the release is a major: nothing is kept under its old name). The sections run newest first. Each "Before" column describes the names and shapes as they were before that plan, so a consumer that applies them in order starts at the bottom, with plan 019, and works up to plan 048.
 
+### Consumer gaps: nil roots, three websocket names, ws:// URLs (plan 052)
+
+| Before | Now |
+| --- | --- |
+| A `Dial_TLS` with `roots = nil` failed before any dial with `.Invalid_Config` (the TLS cause `.Invalid_Trust_Roots`), although the field documents the platform's roots | A nil `roots` loads the platform's roots, as documented. A handshake against a certificate they do not trust fails with `.Network_Error` and the TLS cause `.Unknown_Ca` |
+| `WS_MAX_TIMEOUT`, `ws_config_resolve` and `ws_end_error` were private | They are public: validate a `WS_Config` early, and turn an ended session into an `Error` (`.Closed` for a session that has not ended) |
+| `http_url_parse` answered `.Invalid_URL` for `ws://` and `wss://` | It accepts both, case-insensitively: `ws` is port 80, `wss` is secure and port 443, and `url.scheme` keeps the case as written. The unified client still refuses them: `client_exchange_begin` returns `.Invalid_Config` and `client_exchange_failure(x).http.kind` is `.Invalid_URL` |
+
 ### A fixed answer in one call (plan 048)
 
 An addition: nothing changes for a handler that answers through `response_exchange_init` and `response_send`.
