@@ -1,0 +1,143 @@
+package async_e2e
+
+// One hundred HTTP/2 responses at once on one connection: the server's
+// default stream limit (H2_SERVER_DEFAULT_LIMITS.streams, advertised as
+// SETTINGS_MAX_CONCURRENT_STREAMS) against its 64-chunk send pool, so more
+// streams send than the pool holds chunks. A send simulation of this
+// (h2_send_pool_serves_more_streams_than_chunks) once stalled; the stall was
+// the simulation's, which never released the engine's events. These runs
+// show the server finishing every response to the library's client, over
+// TCP and TLS, and to curl.
+
+import "base:runtime"
+import "core:fmt"
+import "core:log"
+import "core:strconv"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import async "shared:async"
+
+H2H_STREAMS :: 100
+H2H_BODY :: 256 << 10
+
+h2h_body: []u8
+
+// GET /size/N answers the first N octets of h2h_body.
+h2h_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	path := async.request_path(r)
+	n := len(h2h_body)
+	if strings.has_prefix(path, "/size/") {
+		n, _ = strconv.parse_int(path[len("/size/"):])
+	}
+	_ = async.response_bytes(w, 200, h2h_body[:min(n, len(h2h_body))])
+
+	return .Done
+}
+
+h2h_run :: proc(t: ^testing.T, tls: bool) {
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = h2h_handler
+	started := false
+	if tls {
+		started = uc_site_start(t, site, &r, {.H2})
+	} else {
+		us_runtime(&r)
+		assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+		assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+		started = us_start(t, &site.app, &r, {protocols = {.H2}})
+	}
+	if !started {
+		uc_site_stop(t, site)
+		return
+	}
+	limits := async.H2_CLIENT_DEFAULT_LIMITS
+	limits.streams = H2H_STREAMS
+	configs := [?]async.Client_Config{{protocols = {.H2}, http2 = {limits = limits}}}
+	if tls {
+		configs[0].dial = uc_dial(site.app.port, &site.roots)
+	} else {
+		configs[0].dial = {host = "127.0.0.1", port = site.app.port}
+	}
+	jobs := make([]UC_Job, H2H_STREAMS, runtime.heap_allocator())
+	defer delete(jobs, runtime.heap_allocator())
+	for &j in jobs {
+		j = {method = .GET, path = fmt.tprintf("/size/%d", H2H_BODY), timeout = 30 * time.Second}
+	}
+	run := UC_Runner {
+		port      = site.app.port,
+		configs   = configs[:],
+		jobs      = jobs,
+		cleartext = !tls,
+	}
+	began := time.tick_now()
+	uc_run(t, &run, &r)
+	log.infof("tls %v: %d responses of %d octets in %v", tls, H2H_STREAMS, H2H_BODY, time.tick_since(began))
+	complete := 0
+	for &j, i in jobs {
+		ok := j.error.kind == .None && j.status == 200 && len(j.received) == H2H_BODY
+		ok = ok && string(j.received[:]) == string(h2h_body[:H2H_BODY])
+		testing.expectf(t, ok, "job %d: %v %d %d octets (%v)", i, j.error, j.status, len(j.received), j.failure)
+		complete += int(ok)
+	}
+	testing.expect_value(t, complete, H2H_STREAMS)
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
+@(test)
+h2_hundred_concurrent_responses :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	defer free_all(context.temp_allocator)
+	h2h_body = ub_fill(H2H_BODY)
+	defer delete(h2h_body, runtime.heap_allocator())
+	h2h_run(t, false)
+	h2h_run(t, true)
+}
+
+// curl multiplexes 100 GETs of 1 MiB over one prior-knowledge connection to
+// the facade. The test fails, never skips, without a curl that speaks
+// HTTP/2.
+@(test)
+h2_server_serves_a_hundred_curl_transfers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
+		return
+	}
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	base := fmt.tprintf("http://127.0.0.1:%d", app.port)
+	command := make([dynamic]string, context.temp_allocator)
+	append(
+		&command,
+		curl,
+		"-sS",
+		"--http2-prior-knowledge",
+		"--max-time",
+		"60",
+		"-Z",
+		"--parallel-max",
+		fmt.tprint(H2H_STREAMS),
+		"-w",
+		"%{http_version} %{response_code} %{size_download}\n",
+	)
+	for _ in 0 ..< H2H_STREAMS {
+		append(&command, "-o", "/dev/null", fmt.tprintf("%s/big", base))
+	}
+	began := time.tick_now()
+	code, output, ok := h2e_execute(command[:])
+	log.infof("curl: %d transfers of %d octets in %v", H2H_STREAMS, H2E_BIG, time.tick_since(began))
+	testing.expectf(t, ok && code == 0, "curl: %d %s", code, output[:min(len(output), 400)])
+	want := fmt.tprintf("2 200 %d\n", H2E_BIG)
+	testing.expectf(t, strings.count(output, want) == H2H_STREAMS, "%d HTTP/2 200 responses of 1 MiB: %d", H2H_STREAMS, strings.count(output, want))
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expectf(t, app.conn_count == 1, "the transfers shared one connection: %d", app.conn_count)
+	log.infof("connections %d, first: %v", app.conn_count, app.final[0])
+}
