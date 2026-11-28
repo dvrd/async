@@ -2,7 +2,8 @@ package async
 
 // The HTTP/1.1 client facade: one request and its response over a Stream,
 // without blocking. The request head is encoded into the exchange's write
-// buffer and written with the body the caller pushes (h1_exchange_write); the
+// buffer and written ahead of the body the caller pushes (h1_exchange_write),
+// or by h1_exchange_wait and h1_exchange_head while the caller pushes none; the
 // response head is parsed after any 1xx, and its body framed (Content-Length,
 // chunked, or the close) and handed out de-chunked. The caller decides from
 // h1_exchange_reusable whether the Stream takes another exchange.
@@ -431,7 +432,10 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 // max_head_bytes or too many 1xx heads .Capacity; h1_exchange_failure says
 // which. A coding outside decode passes through (coding .Identity). Asked
 // before the body was all written, or on a chunked upload before
-// h1_exchange_finish: .Wrong_Phase.
+// h1_exchange_finish, it sends what is left of the request head and returns
+// a final response that already arrived (an early one: the upload stops, its
+// writes return .Peer_Closed); with none yet, .Wrong_Phase, and
+// h1_exchange_wait waits for one.
 h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if !h1_exchange_valid(x) {
 		return {}, {kind = .Not_Initialized}
@@ -449,10 +453,19 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	}
 	if !x._request_finished && !x._early {
 		if x._chunked ? !x._ending : x._body_sent != x._content_length {
-			// A chunked upload ends only at h1_exchange_finish.
-			return {}, {kind = .Wrong_Phase}
-		}
-		if error := h1_exchange_finish(x); error.kind != .None {
+			// A chunked upload ends only at h1_exchange_finish. Until then
+			// only an early final response answers: the head goes out so the
+			// server can send one, and one that h1_exchange_wait (or a write)
+			// saw arrive ends the upload. Looking here would cost a system
+			// call per call on TCP.
+			_ = h1_exchange_flush(x)
+			if !x._early {
+				if x._error.kind != .None {
+					return {}, x._error
+				}
+				return {}, {kind = .Wrong_Phase}
+			}
+		} else if error := h1_exchange_finish(x); error.kind != .None {
 			return {}, error
 		}
 	}
@@ -681,6 +694,9 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 // Arms the Stream's wait for what the exchange needs next, with the
 // exchange's deadline. .Pending: return .Waiting. .None: progress is possible
 // now; return .Yield. Any other error is the Stream's, and fails the exchange.
+// During an upload that waits for the caller's next write it sends what is
+// left of the request head (.None once it went out), and then waits for an
+// early final response, which h1_exchange_head then returns.
 h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	if !h1_exchange_valid(x) {
 		return {kind = .Not_Initialized}
@@ -691,8 +707,23 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	read, write := x._want_read, x._want_write
 	if !read && !write {
 		sending := !x._request_finished && !x._early
+		if sending && x._out_at < x._out_used {
+			// The head, and what else of the request is encoded, goes out
+			// without waiting for the caller's next write. Once it left, the
+			// Stream takes more: progress is possible, as when it waited for
+			// writable.
+			flushed := h1_exchange_flush(x)
+			if x._early || flushed.kind == .None {
+				return {}
+			}
+			if flushed.kind != .Pending {
+				return flushed
+			}
+		}
 		write = sending && x._out_at < x._out_used
-		read = !sending
+		// An upload waiting for the caller's body: an early final response
+		// is all there is to wait for.
+		read = !sending || (!write && h1_exchange_body_pending(x))
 	}
 	if write && !x._have_head {
 		// While the request goes out, an early response wakes the task too.
@@ -701,11 +732,28 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	x._want_read, x._want_write = false, false
 	error := stream_wait(x._stream, read, write, x._config.deadline)
 	#partial switch error.kind {
-	case .None, .Pending:
+	case .None:
+		if read && !x._request_finished && !x._early {
+			// The Stream may be readable during the upload: take a final head
+			// that arrived, which ends it, so that h1_exchange_head returns it
+			// even when the caller writes no more. On TCP this is one
+			// recv(MSG_PEEK) per wake, not per resume; on TLS it takes what
+			// the Stream staged, which would otherwise wake every resume.
+			_ = h1_exchange_probe(x)
+		}
+		return error
+	case .Pending:
 		return error
 	}
 
 	return h1_exchange_fail(x, error, h1_io_failure(error))
+}
+
+// True while the request body is still to come from the caller: some of a
+// Content-Length body, or a chunked body not yet ended.
+@(private)
+h1_exchange_body_pending :: proc(x: ^H1_Exchange) -> bool {
+	return !x._request_finished && !x._ending && (x._chunked || x._body_sent != x._content_length)
 }
 
 // True once the response ended and the Stream may carry another exchange: the

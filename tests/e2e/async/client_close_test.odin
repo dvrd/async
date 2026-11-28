@@ -45,7 +45,16 @@ CC_Mode :: enum {
 	Early,
 	// A complete 200 with Connection: close; then the client's end is read.
 	Complete,
+	// A 413 with a small body and Connection: close right after the request
+	// head, before any of the body (surf's early-final case), then a graceful
+	// close.
+	Refuse,
 }
+
+// The body of a Refuse answer.
+CC_REFUSE_BODY :: "no!"
+// The upload a Refuse answer interrupts.
+CC_REFUSE_UPLOAD :: 32 * 1024 * 1024
 
 cc_alpn := [1]string{async.ALPN_HTTP1}
 
@@ -67,6 +76,9 @@ CC_Conn :: struct {
 	},
 	input:      [8 * 1024]u8,
 	input_used: int,
+	// The request head's length once it was read, and every byte read.
+	head_len:   int,
+	read_total: int,
 	head:       [256]u8,
 	out:        []u8,
 	out_at:     int,
@@ -91,7 +103,9 @@ CC_Peer :: struct {
 	listener: net.TCP_Socket,
 	port:     int,
 	mode:     CC_Mode,
-	accept:   async.Accept_TLS_Config,
+	// Bytes of request body read before the answer; set before the start.
+	refuse_after: int,
+	accept:  async.Accept_TLS_Config,
 	secure:   bool,
 	expected: int,
 	accepted: int,
@@ -185,15 +199,15 @@ cc_conn_end :: proc(c: ^CC_Conn, error: async.Error) -> async.Resume_Result {
 	return .Yield
 }
 
-// The end of the request head in what was read.
-cc_head_end :: proc(data: []u8) -> bool {
+// The length of the request head in what was read; zero before its end.
+cc_head_length :: proc(data: []u8) -> int {
 	for i in 3 ..< len(data) {
 		if data[i - 3] == '\r' && data[i - 2] == '\n' && data[i - 1] == '\r' && data[i] == '\n' {
-			return true
+			return i + 1
 		}
 	}
 
-	return false
+	return 0
 }
 
 cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
@@ -240,18 +254,29 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			c.step = .Head
 		case .Head:
-			for !cc_head_end(c.input[:c.input_used]) {
-				if c.input_used == len(c.input) {
+			// The request head, then refuse_after bytes of body.
+			for {
+				if c.head_len == 0 {
+					c.head_len = cc_head_length(c.input[:c.input_used])
+				}
+				if c.head_len > 0 && c.read_total >= c.head_len + p.refuse_after {
+					break
+				}
+				if c.head_len == 0 && c.input_used == len(c.input) {
 					return cc_conn_end(c, {kind = .Capacity})
 				}
-				n, error := async.stream_read(&c.stream, c.input[c.input_used:], {})
+				buffer := c.input[c.input_used:] if c.head_len == 0 else c.input[:]
+				n, error := async.stream_read(&c.stream, buffer, {})
 				if error.kind == .Pending {
 					return cc_conn_wait(c, true, false)
 				}
 				if error.kind != .None {
 					return cc_conn_end(c, error)
 				}
-				c.input_used += n
+				c.read_total += n
+				if c.head_len == 0 {
+					c.input_used += n
+				}
 			}
 			switch p.mode {
 			case .Endless, .Trickle:
@@ -262,6 +287,8 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			case .Complete:
 				c.out = transmute([]u8)fmt.bprintf(c.head[:], "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", CC_COMPLETE_BODY)
 				c.body_left = CC_COMPLETE_BODY
+			case .Refuse:
+				c.out = transmute([]u8)fmt.bprintf(c.head[:], "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(CC_REFUSE_BODY), CC_REFUSE_BODY)
 			}
 			c.out_at = 0
 			c.began = time.tick_now()
@@ -299,9 +326,9 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				c.next = {}
 				c.out, c.out_at = p.block[:1024], 0
-			case .Early, .Complete:
+			case .Early, .Complete, .Refuse:
 				if c.body_left == 0 {
-					c.step = .Close if p.mode == .Early else .Drain
+					c.step = .Drain if p.mode == .Complete else .Close
 					continue
 				}
 				n := min(len(p.block), c.body_left)
@@ -378,7 +405,18 @@ CC_Job :: struct {
 	timeout:      time.Duration,
 	// Above zero: the exchange is cancelled once this much body arrived.
 	cancel_after: int,
-	request:      async.Http_Request,
+	// The caller pushes only pause bytes of the upload, then waits for the
+	// answer without finishing the request; chunked: content_length -1.
+	hold:         bool,
+	pause:        int,
+	chunked:      bool,
+	// How often client_exchange_head said .Wrong_Phase while holding, and
+	// what a write returned after the early head.
+	wrong_phase:  int,
+	late_write:   async.Error,
+	began:        time.Tick,
+	headed:       time.Tick,
+	request:     async.Http_Request,
 	url:          [128]u8,
 	x:            async.Client_Exchange,
 	begun:        bool,
@@ -477,18 +515,20 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 	if !j.begun {
 		j.request = {
-			method = .POST if j.upload > 0 else .GET,
+			method = .POST if j.upload > 0 || j.chunked else .GET,
 			url    = fmt.bprintf(j.url[:], "%s:%d%s", run.base, run.port, j.path),
 		}
-		length := i64(j.upload) if j.upload > 0 else -1
+		length := i64(j.upload) if j.upload > 0 && !j.chunked else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
 		if error := async.client_exchange_begin(&run.client, &j.x, &j.request, length, async.deadline_after(run.r, timeout)); error.kind != .None {
 			j.error, j.ended, j.done = error, time.tick_now(), true
 			return
 		}
 		j.begun = true
+		j.began = time.tick_now()
 	}
-	for !j.early && j.sent < j.upload {
+	limit := j.pause if j.hold else j.upload
+	for !j.early && j.sent < limit {
 		n, error := async.client_exchange_write(&j.x, run.upload[:min(len(run.upload), j.upload - j.sent)])
 		#partial switch error.kind {
 		case .None:
@@ -503,7 +543,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 		cc_end(j, error)
 		return
 	}
-	if !j.early && !j.finished {
+	if !j.early && !j.finished && !j.hold {
 		error := async.client_exchange_finish(&j.x)
 		#partial switch error.kind {
 		case .None:
@@ -522,11 +562,20 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 		if error.kind == .Pending {
 			return
 		}
+		if error.kind == .Wrong_Phase && j.hold {
+			// No early answer yet: the client yields when one arrives.
+			j.wrong_phase += 1
+			return
+		}
 		if error.kind != .None {
 			cc_end(j, error)
 			return
 		}
 		j.head, j.status = true, head.status
+		j.headed = time.tick_now()
+		if j.hold {
+			_, j.late_write = async.client_exchange_write(&j.x, run.upload[:1])
+		}
 	}
 	buffer: [16 * 1024]u8
 	for {
@@ -703,5 +752,60 @@ client_closes_cleanly_after_a_complete_response :: proc(t: ^testing.T) {
 		}
 		free(run, runtime.heap_allocator())
 		free(peer, runtime.heap_allocator())
+	}
+}
+
+// surf's early-final case: an upload of known length (32 MiB) with no body
+// pushed yet, the same after some of it, and a chunked one with nothing
+// pushed. The server answers 413 with a small body and Connection: close
+// right after the request head. The client sends the head without waiting
+// for a write, sees the answer while the caller pushes nothing, and
+// client_exchange_head returns it at once (well before the 5 s deadline);
+// the upload then stops.
+@(test)
+client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	cases := []struct {
+		name:    string,
+		pause:   int,
+		chunked: bool,
+	} {
+		{"nothing pushed", 0, false},
+		{"part pushed", 64 * 1024, false},
+		{"chunked, nothing pushed", 0, true},
+	}
+	for secure in ([]bool{false, true}) {
+		for test in cases {
+			name := fmt.tprintf("%s, %s", "TLS" if secure else "TCP", test.name)
+			peer := new(CC_Peer, runtime.heap_allocator())
+			run := new(CC_Runner, runtime.heap_allocator())
+			jobs := [?]CC_Job {
+				{
+					path = "/refuse",
+					upload = CC_REFUSE_UPLOAD,
+					timeout = 5 * time.Second,
+					hold = true,
+					pause = test.pause,
+					chunked = test.chunked,
+				},
+			}
+			// The server answers once it read what the caller pushes, so the
+			// answer arrives while the caller pushes nothing.
+			peer.refuse_after = test.pause
+			cc_scenario(t, peer, run, .Refuse, secure, jobs[:])
+			j := &jobs[0]
+			took := time.tick_diff(j.began, j.headed)
+			log.infof("%s: %d after %d bytes pushed, in %v (%d .Wrong_Phase), %d body bytes, %v", name, j.status, j.sent, took, j.wrong_phase, j.received, j.error)
+			testing.expectf(t, j.error.kind == .None && j.status == 413, "%s: %v %d", name, j.error, j.status)
+			testing.expectf(t, j.received == len(CC_REFUSE_BODY), "%s: %d of %d body bytes", name, j.received, len(CC_REFUSE_BODY))
+			testing.expectf(t, j.sent == test.pause, "%s: %d bytes pushed", name, j.sent)
+			testing.expectf(t, j.head && took < time.Second, "%s: the answer came after %v", name, took)
+			// The client waits for the answer instead of yielding in a loop.
+			testing.expectf(t, j.wrong_phase < 100, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
+			testing.expectf(t, j.late_write.kind == .Peer_Closed, "%s: a write after the early answer: %v", name, j.late_write)
+			testing.expectf(t, peer.accepted == 1 && !peer.conns[0].failed, "%s: the server's answer failed: %v", name, peer.conns[0].failure)
+			free(run, runtime.heap_allocator())
+			free(peer, runtime.heap_allocator())
+		}
 	}
 }

@@ -639,7 +639,12 @@ client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = ni
 }
 
 // The final response head. .Pending before it arrived (the client yields when
-// it does); the exchange's error once it failed.
+// it does); the exchange's error once it failed. On HTTP/1.1, asked while the
+// request body is still being pushed (before client_exchange_finish), it
+// returns a final response the server sent early (the upload then stops: its
+// writes return .Peer_Closed), and .Wrong_Phase while none arrived; the
+// client sends the request head without waiting for the first write and
+// yields when an early response arrives.
 client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 	if error := client_exchange_check(x); error.kind != .None {
 		return {}, error
@@ -1376,11 +1381,15 @@ client_h1_wait :: proc(c: ^Client, x: ^Client_Exchange) -> Resume_Result {
 	}
 	complete := h1._have_head && h1._body_done && (!h1._decoding || h1._decoded_done)
 	sending := !h1._request_finished && !h1._early
-	if complete || (sending && !h1._want_read && !h1._want_write && h1._out_at == h1._out_used) {
-		// Nothing to wait for: the response is in, or the caller has not pushed
-		// the rest of its body yet.
+	idle := sending && !h1._want_read && !h1._want_write && h1._out_at == h1._out_used
+	if complete || (idle && !h1_exchange_body_pending(h1)) {
+		// Nothing to wait for: the response is in, or the caller pushed its
+		// whole body and has not finished the request yet.
 		return .Waiting
 	}
+	// While the caller has not pushed the rest of its body, h1_exchange_wait
+	// sends the head if it has not gone out and waits for an early final
+	// response, which client_exchange_head then returns.
 	error := h1_exchange_wait(h1)
 	#partial switch error.kind {
 	case .Pending:

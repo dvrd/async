@@ -2,9 +2,21 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (v0.5.1)
+## Unreleased (v0.5.2)
 
-The last release is `v0.5.0`. The sections down to the `v0.5.0` heading landed after it, so a consumer moving its pin from `v0.5.0` to the next release needs those. They carry no breaking change, so the next release is `v0.5.1`.
+The last release is `v0.5.1`. The sections down to the `v0.5.1` heading landed after it, so a consumer moving its pin from `v0.5.1` to the next release needs those. They carry no breaking change, so the next release is `v0.5.2`.
+
+### An HTTP/1.1 upload sends its head before the body and sees an early final response (plan 072)
+
+A behaviour change: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| `client_exchange_begin` and `h1_exchange_begin` encoded the request head and sent it only with the first body write (or at finish). An upload whose caller had not pushed body bytes yet, or had pushed some and paused, armed no read: a server that answered at once (a `413` with `Connection: close` right after the head) went unseen until the caller wrote again, and an exchange whose caller waited for the answer before writing failed with its deadline. `client_exchange_head` and `h1_exchange_head` on an unfinished upload returned `.Wrong_Phase` without looking for a response | The client sends the head on the next `client_resume` (standalone: `h1_exchange_wait` or `h1_exchange_head`), without waiting for a write, and while the caller pushes nothing it keeps a read armed, so an early final response wakes the task, as Go's transport reads the response while the body is still going out. `client_exchange_head` (`h1_exchange_head`) on an unfinished upload then returns that response; the upload stops as an early response stops it today: writes and finish return `.Peer_Closed` and the connection is not reused. With no response yet it still returns `.Wrong_Phase`. Hosts check: `client_exchange_sent` (`h1_exchange_sent`) now reports `on_wire` once the head went out, before any body write, so a request that fails while its caller has not written yet is no longer reported as never sent. On TCP arming the read costs no system call (an exchange with a deadline arms that deadline on each resume, as every waiting exchange does); a wake that finds the socket readable costs one `recv(MSG_PEEK)`. On HTTP/2 and HTTP/3, `client_exchange_head` already returned a response that arrived during the upload |
+
+## v0.5.1
+
+`v0.5.1` carries every section below, down to the `v0.5.0` heading, so a consumer moving its pin from `v0.5.0` to `v0.5.1` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
 ### The client aborts an HTTP/1.1 connection whose response it did not read (plan 071)
 
