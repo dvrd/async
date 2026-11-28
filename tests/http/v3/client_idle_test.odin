@@ -34,6 +34,9 @@ Idle_Server :: struct {
 	slow:       bool,
 	pings:      int,
 	calls:      int,
+	// The idle period the server's connection computes now (RFC 9000
+	// section 10.1: never less than three PTOs, which grow under load).
+	effective:  time.Duration,
 }
 
 idle_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
@@ -46,7 +49,9 @@ idle_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_
 			s.slow_since = time.tick_now()
 		}
 
-		if time.tick_since(s.slow_since) < s.hold {
+		// Held past the idle period by another negotiated period, so that
+		// the connection outlives it only through the PINGs.
+		if held := time.tick_since(s.slow_since); held < s.hold || held < s.effective + CLIENT_IDLE {
 			return .Pending
 		}
 	} else {
@@ -66,6 +71,13 @@ idle_server_run :: proc(s: ^Idle_Server) {
 
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
+
+		for p in s.listener.peers {
+			if p != nil && p.adopted {
+				timing := conn.timing_stats(&p.transport, transport_now())
+				s.effective = time.Duration(timing.effective_timeout_ms) * time.Millisecond
+			}
+		}
 
 		if s.ping_every > 0 && s.slow && time.tick_since(last) >= s.ping_every {
 			last = time.tick_now()
@@ -111,7 +123,7 @@ idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool, target: str
 		"synthetic.invalid",
 		{method = "GET", target = target, authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 5 * time.Second),
+		time.time_add(time.now(), 10 * time.Second),
 	)
 }
 
@@ -159,8 +171,10 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	testing.set_fail_timeout(t, 30 * time.Second)
 	s := new(Idle_Server)
 	defer free(s)
-	// Three idle periods, a PING every fifth of one.
-	s.hold = 3 * CLIENT_IDLE
+	// Past the longest idle period the client may compute before it has an
+	// RTT sample (three PTOs of about a second each), a PING every fifth of
+	// the negotiated period.
+	s.hold = 3500 * time.Millisecond
 	s.ping_every = CLIENT_IDLE / 5
 	store: ^credential_store.Store
 	port, worker := idle_server_start(t, s, &store)
