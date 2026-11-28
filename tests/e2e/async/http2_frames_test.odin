@@ -36,8 +36,11 @@ h2f_count :: proc(c: ^H2F_Count, length: int) {
 }
 
 // Parses a byte stream of frames as it passes, after skip bytes (the client
-// preface), and counts its DATA frames.
+// preface), and counts its DATA frames; with tls, it parses TLS records
+// instead and counts the application data records (count.frames, and the
+// ciphertext bytes they carry).
 H2F_Parser :: struct {
+	tls:    bool,
 	skip:   int,
 	header: [9]u8,
 	have:   int,
@@ -63,7 +66,14 @@ h2f_parse :: proc(p: ^H2F_Parser, data: []u8) {
 		p.header[p.have] = data[i]
 		p.have += 1
 		i += 1
-		if p.have == 9 {
+		if p.tls && p.have == 5 {
+			length := int(p.header[3]) << 8 | int(p.header[4])
+			if p.header[0] == 23 {
+				h2f_count(&p.count, length)
+			}
+			p.left = length
+			p.have = 0
+		} else if !p.tls && p.have == 9 {
 			length := int(p.header[0]) << 16 | int(p.header[1]) << 8 | int(p.header[2])
 			if p.header[3] == 0 {
 				h2f_count(&p.count, length)
@@ -250,6 +260,14 @@ h2_client_facade_fills_data_frames :: proc(t: ^testing.T) {
 // --- the unified server and client, 16 MiB each way ---
 
 H2F_BIG :: 16 << 20
+// The transfers' timeouts. The facades' defaults (a 5 s response_timeout
+// bounds a stalled write, a 10 s settings_timeout the SETTINGS ACK) assume a
+// peer that keeps up; on a loaded machine, or under the address sanitizer, a
+// task can wait longer than that for a worker, and the server then closes
+// the connection (the client's write fails with EPIPE). Each exchange still
+// ends within uc_run's 40 s.
+H2F_PATIENCE :: 60 * time.Second
+H2F_EXCHANGE :: 38 * time.Second
 
 // GET /big answers app.big; POST /sink reads the body and answers its length.
 h2f_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
@@ -293,8 +311,10 @@ h2f_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	return .Done
 }
 
-// A TCP proxy for one connection that counts the DATA frames each way.
+// A TCP proxy for one connection that counts the DATA frames each way, or
+// with tls the application data records.
 H2F_Proxy :: struct {
+	tls:        bool,
 	listener:   net.TCP_Socket,
 	port:       int,
 	target:     int,
@@ -334,7 +354,10 @@ h2f_proxy_serve :: proc(p: ^H2F_Proxy) {
 		return
 	}
 	defer net.close(server)
-	p.up.skip = 24
+	p.up.tls, p.down.tls = p.tls, p.tls
+	if !p.tls {
+		p.up.skip = 24
+	}
 	down := H2F_Pump{server, client, &p.down}
 	downstream := thread.create_and_start_with_poly_data(&down, h2f_pump)
 	up := H2F_Pump{client, server, &p.up}
@@ -362,7 +385,13 @@ h2f_transfer :: proc(t: ^testing.T, tls: bool, proxied: bool, body: []u8) -> (re
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 	config := async.Server_Config {
 		protocols = {.H2},
-		http2     = {max_request_body_bytes = http.MAX_BODY_SIZE},
+		http2     = {
+			max_request_body_bytes = http.MAX_BODY_SIZE,
+			idle_timeout = H2F_PATIENCE,
+			settings_timeout = H2F_PATIENCE,
+			body_timeout = H2F_PATIENCE,
+			response_timeout = H2F_PATIENCE,
+		},
 	}
 	if tls {
 		config.tls = us_tls(&site.app)
@@ -378,16 +407,21 @@ h2f_transfer :: proc(t: ^testing.T, tls: bool, proxied: bool, body: []u8) -> (re
 		proxy = new(H2F_Proxy, runtime.heap_allocator())
 		proxy.listener, proxy.port = loopback_listener()
 		proxy.target = port
+		proxy.tls = tls
 		proxy.worker = thread.create_and_start_with_poly_data(proxy, h2f_proxy_serve)
 		port = proxy.port
 	}
 	dial := uc_dial(port, &site.roots) if tls else async.Dial_Config{host = "127.0.0.1", port = port}
 	configs := [?]async.Client_Config {
-		{dial = dial, protocols = {.H2}, http2 = {max_response_body_bytes = http.MAX_BODY_SIZE}},
+		{
+			dial = dial,
+			protocols = {.H2},
+			http2 = {max_response_body_bytes = http.MAX_BODY_SIZE, settings_timeout = H2F_PATIENCE},
+		},
 	}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/big", timeout = 30 * time.Second},
-		{client = 0, method = .POST, path = "/sink", body = body, timeout = 30 * time.Second, after = 1},
+		{client = 0, method = .GET, path = "/big", timeout = H2F_EXCHANGE},
+		{client = 0, method = .POST, path = "/sink", body = body, timeout = H2F_EXCHANGE, after = 1},
 	}
 	run := UC_Runner {
 		port      = port,
@@ -444,6 +478,17 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 		testing.expect_value(t, up.largest, 16384)
 		testing.expectf(t, up.frames == H2F_BIG / 16384 || up.frames == H2F_BIG / 16384 + 1, "upload: %d DATA frames", up.frames)
 		free(counted.frames, runtime.heap_allocator())
+	}
+	// Over TLS the proxy counts records instead: each carries at most 16384
+	// bytes of plaintext, and each write the Stream submits ends one.
+	records := h2f_transfer(t, true, true, body)
+	if records.frames != nil {
+		down, up := records.frames.down.count, records.frames.up.count
+		log.infof(
+			"TLS through the proxy: %d application data records toward the client (largest %d), %d toward the server (largest %d)",
+			down.frames, down.largest, up.frames, up.largest,
+		)
+		free(records.frames, runtime.heap_allocator())
 	}
 	for tls in ([]bool{false, true}) {
 		timed := h2f_transfer(t, tls, false, body)
