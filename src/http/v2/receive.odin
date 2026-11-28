@@ -1639,12 +1639,15 @@ connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 		output._generation += 1
 		output._borrowed = true
 		output._token = {c._state._streams._owner_id, output._generation, u32(output._head)}
-		output._lent = len(output_entry_rest(&output._entries[output._head]))
 	}
 
 	entry := &output._entries[output._head]
+	// An advance takes at most the last view lent, this one, even after a
+	// gather lent more under the same borrow.
+	view := output_entry_rest(entry)
+	output._lent = min(output._lent, len(view)) if output._lent > 0 else len(view)
 
-	return {output._token, output_entry_rest(entry)}, true
+	return {output._token, view}, true
 }
 
 // The most parts connection_output_gather lends at once; parts beyond it stay
@@ -1680,7 +1683,10 @@ connection_output_gather :: proc(c: ^Connection, parts: [][]u8) -> (Output_Token
 	limit := min(len(parts), OUTPUT_GATHER_PARTS)
 
 	if output._borrowed {
-		count, _ := output_gather_fill(output, parts[:limit], output._lent)
+		// The same bytes, cut where the last view lent ended; an advance takes
+		// at most what this call lends.
+		count, lent := output_gather_fill(output, parts[:limit], output._lent)
+		output._lent = lent
 		return output._token, count
 	}
 

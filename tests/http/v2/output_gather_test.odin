@@ -399,3 +399,33 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	testing.expect(t, !unknown)
 	assert(connection_destroy(&c).kind == .None)
 }
+
+// connection_output_front while a gather's borrow is live lends the head view
+// alone, and an advance is then bounded by that view, not by everything the
+// gather lent; a gather after it lends that view again.
+@(test)
+h2_output_front_after_a_gather_bounds_the_advance :: proc(t: ^testing.T) {
+	c: Connection
+	stream := test_gather_start(t, &c, 40000, rt.heap_allocator())
+	source, allocation := owned_send_fixture(40000)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	assert(connection_flush(&c, 1 << 20).error.kind == .None)
+	parts: [OUTPUT_GATHER_PARTS][]u8
+	token, count := connection_output_gather(&c, parts[:])
+	testing.expect_value(t, count, 6)
+	view, borrowed := connection_output_front(&c)
+	testing.expect(t, borrowed && view.token == token && len(view.bytes) == 9)
+	testing.expect_value(t, connection_output_advance(&c, token, 10).kind, Error_Kind.Invalid_Input)
+	again, same := connection_output_gather(&c, parts[:])
+	testing.expect(t, again == token && same == 1 && len(parts[0]) == 9)
+	assert(connection_output_advance(&c, token, 9).kind == .None)
+	token, count = connection_output_gather(&c, parts[:])
+	testing.expect_value(t, count, 5)
+	n := 0
+	for part in parts[:count] {
+		n += len(part)
+	}
+	assert(connection_output_advance(&c, token, n).kind == .None)
+	assert(connection_destroy(&c).kind == .None)
+}
