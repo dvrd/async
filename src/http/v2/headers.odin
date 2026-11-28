@@ -760,6 +760,7 @@ promise_receive_input :: proc(
 	runtime._receive_message = {}
 	runtime._send_window = i64(s._peer.initial_window_size)
 	runtime._receive_window = i64(policy.initial_window_size)
+	runtime._receive_held = 0
 	input.stream = child
 	input.runtime = runtime
 	cell, witness, created := stream_lifetime_create_tracked(&s._resources, false)
@@ -1193,6 +1194,7 @@ promise_send :: proc(
 	target._receive_message = {}
 	target._send_window = i64(s._peer.initial_window_size)
 	target._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
+	target._receive_held = 0
 	output_group_publish(s, reservation, &cleanup.wire, wire_len, &cleanup.parent, true, child, &cleanup.child)
 	s._send.wake = true
 	return child, {}, cleanup

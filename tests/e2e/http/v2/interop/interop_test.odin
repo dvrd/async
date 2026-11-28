@@ -17,8 +17,10 @@ import "core:time"
 // interop_tools_test.odin finds them and names the variables that override
 // them. A missing tool skips its test with a warning, or fails it under CI.
 
-UPLOAD_BYTES :: 131072
-STREAM_BYTES :: 262144
+// Several times half a 1 MiB receive window each way, so the receivers'
+// batched WINDOW_UPDATEs go out more than once.
+UPLOAD_BYTES :: 8 << 20
+STREAM_BYTES :: 8 << 20
 LARGE_FIELD :: 50000
 
 @(private)
@@ -185,8 +187,8 @@ curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^tes
 	}
 
 	// --next resets the per-transfer options, so each transfer repeats them.
-	// One connection carries all four: an upload echoed back, a 50000 octet
-	// response field, a 256 KiB download, and a download curl abandons.
+	// One connection carries all four: an 8 MiB upload echoed back, a 50000
+	// octet response field, an 8 MiB download, and a download curl abandons.
 	command := [?]string {
 		curl, "--parallel", "--parallel-max", "4",
 		"-sS", "--http2-prior-knowledge", "--max-time", "30", "-X", "CUSTOM", "-H", "Content-Type:",
@@ -195,7 +197,7 @@ curl_client_exchanges_multiplexed_streams_with_the_native_server :: proc(t: ^tes
 		"--next", "-sS", "--http2-prior-knowledge", "--max-time", "30",
 		"-D", path(work, "headers"), "-o", path(work, "headers.body"), url(base, "/headers"),
 		"--next", "-sS", "--http2-prior-knowledge", "--max-time", "30",
-		"-o", path(work, "stream"), url(base, "/stream"),
+		"-o", path(work, "stream"), url(base, fmt.tprintf("/stream?bytes=%d", STREAM_BYTES)),
 		"--next", "-sS", "--http2-prior-knowledge", "--max-time", "30", "--max-filesize", "1024",
 		"-o", path(work, "cancel"), url(base, "/cancel"),
 	}

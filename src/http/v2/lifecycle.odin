@@ -1133,6 +1133,7 @@ connection_abort :: proc(c: ^Connection, cause: Error = {kind = .Closed}) -> Err
 
 	s._inbound._credit = {}
 	s._inbound._discard_credit = 0
+	s._inbound._held_sweep = false
 	s._inbound._terminal = cause
 	s._inbound._goaway_pending = false
 	s._inbound._terminal_event_pending = true
@@ -1605,6 +1606,7 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	runtime._receive_message = {}
 	runtime._send_window = 0
 	runtime._receive_window = 0
+	runtime._receive_held = 0
 	s._send.wake = true
 	c._busy = false
 	stream_retirement_release(&witness)

@@ -65,6 +65,9 @@ Stream_Runtime :: struct {
 	_lifecycle:                      Stream_Lifecycle,
 	_promise:                        Promise_State,
 	_send_window, _receive_window:   i64,
+	// Consumed DATA credit not yet returned in a WINDOW_UPDATE: it goes out
+	// once it reaches half the stream's window (control_credit_step).
+	_receive_held:                   i64,
 	_send_message, _receive_message: Message_State,
 }
 Connection_Stats :: struct {
@@ -355,6 +358,7 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 		}
 
 		runtime._send_window, runtime._receive_window = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
+		runtime._receive_held = 0
 		next[i] = runtime
 		created += 1
 	}

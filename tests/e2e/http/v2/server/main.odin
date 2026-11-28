@@ -66,6 +66,15 @@ State :: struct {
 }
 method :: proc(r: ^Record) -> string {return string(r.method[:r.method_n])}
 path :: proc(r: ^Record) -> string {return string(r.path[:r.path_n])}
+// The ?bytes= of a path, as the nghttp2 peer reads it, or fallback.
+query_bytes :: proc(p: string, fallback: int) -> int {
+	at := strings.index(p, "bytes=")
+	if at < 0 {
+		return fallback
+	}
+	n, ok := strconv.parse_int(p[at + 6:])
+	return n if ok else fallback
+}
 set_request :: proc(r: ^Record, m, p: string, body, target: int, cancel: bool = false) {
 	assert(len(m) <= len(r.method) && len(p) <= len(r.path))
 	r.method_n = copy(r.method[:], transmute([]u8)m)
@@ -161,7 +170,7 @@ poll_events :: proc(s: ^State) -> bool {
 					p := path(r)
 
 					if strings.starts_with(p, "/stream") {
-						r.target = 262144
+						r.target = query_bytes(p, 262144)
 					}
 
 					if strings.starts_with(p, "/cancel") {
@@ -563,9 +572,11 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	when ROLE == .Client {
 		s.count = 6
 		s.expected = 6
-		set_request(&s.records[0], "GET", "/stream?bytes=262144", 0, 262144)
+		// Large enough both ways for the receivers' batched WINDOW_UPDATEs
+		// (half a 1 MiB window) to go out several times.
+		set_request(&s.records[0], "GET", "/stream?bytes=8388608", 0, 8388608)
 		set_request(&s.records[1], "GET", "/echo", 0, 0)
-		set_request(&s.records[2], "CUSTOM", "/echo?delay=200", 131072, 131072)
+		set_request(&s.records[2], "CUSTOM", "/echo?delay=200", 1048576, 1048576)
 		set_request(&s.records[3], "GET", "/headers", 0, 0)
 		set_request(&s.records[4], "POST", "/echo", 8193, 8193)
 		set_request(&s.records[5], "GET", "/cancel?bytes=8388608", 0, 0, true)

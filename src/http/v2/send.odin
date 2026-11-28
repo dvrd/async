@@ -99,6 +99,7 @@ connection_open :: proc(
 		runtime._promise = {}
 		runtime._send_window = i64(s._peer.initial_window_size)
 		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
+		runtime._receive_held = 0
 		runtime._send_message = message
 		runtime._receive_message = response
 		s._send.wake = true

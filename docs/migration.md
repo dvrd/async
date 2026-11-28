@@ -2,9 +2,21 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (v0.6.0)
+## Unreleased (v0.7.0)
 
-The last release is `v0.5.2`. The sections down to the `v0.5.2` heading landed after it, so a consumer moving its pin from `v0.5.2` to the next release needs those.
+The last release is `v0.6.0`. The sections down to the `v0.6.0` heading landed after it, so a consumer moving its pin from `v0.6.0` to the next release needs those.
+
+### The HTTP/2 receiver returns flow-control credit in batches (plan 076)
+
+A behaviour change on the wire, for every peer; below the root, additions: `http2.control_credit_threshold`, `http2.control_connection_window`, `http2.control_held_stream` and `Credit_Source.Held`.
+
+| Before | Now |
+| --- | --- |
+| The engine (and so the server facade, the client facade and the unified server and client) answered every consumed DATA frame with a WINDOW_UPDATE on the connection and one on its stream: a 1 MiB body in 16384-octet frames cost 128 WINDOW_UPDATEs. A sender that kept up with such a receiver was granted 16 KiB at a time and wrote one frame at a time | Consumed credit (DATA, its padding, and DATA discarded for a stream that is gone) is held per window and returned in one WINDOW_UPDATE once it reaches half that window's size, as nghttp2 does: the connection window is `Limits.receive_window_bytes` (bounded by `retained_body_bytes`, at least 65535), a stream's the acknowledged SETTINGS_INITIAL_WINDOW_SIZE. The same 1 MiB over 1 MiB windows costs 2 on each. The opening raise of the connection window past 65535 still goes out at once. A peer is never left waiting for held credit: what is held stays below half the window, so the peer can always send into the other half, less what the application has not consumed (which flow control holds back on purpose, as before). A stream that ended needs no stream credit back; its connection credit stays held and goes out with the next batch. A SETTINGS_INITIAL_WINDOW_SIZE that shrinks returns a stream's held credit at once when it reaches half the new window. Hosts check: a peer or test that counted one WINDOW_UPDATE per DATA frame, or waited for one after a small body, now sees none until half a window was consumed; nothing to configure |
+
+## v0.6.0
+
+`v0.6.0` carries every section below, down to the `v0.5.2` heading, so a consumer moving its pin from `v0.5.2` to `v0.6.0` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
 ### The HTTP/3 listener and client ask for a 4 MiB UDP receive buffer (plans 073, 075)
 

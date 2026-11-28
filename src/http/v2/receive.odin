@@ -64,6 +64,15 @@ Receive_State :: struct {
 	_credit:                                                                           Credit_Transaction,
 	_receive_window, _send_window:                                                     i64,
 	_discard_credit:                                                                   u64,
+	// Consumed connection credit not yet returned in a WINDOW_UPDATE: it goes
+	// out once it reaches half the connection's window (control_credit_step).
+	_receive_held:                                                                     i64,
+	// The raise of the connection window past 65535 at the start, which goes
+	// out at once whatever its size.
+	_window_raise:                                                                     bool,
+	// A stream's window shrank (SETTINGS_INITIAL_WINDOW_SIZE): streams whose
+	// held credit reached half their new window return it.
+	_held_sweep:                                                                       bool,
 	_reset:                                                                            Receive_Reset,
 	_frame_error:                                                                      Error,
 	// The frame being received is the one that reset its stream, and so the
@@ -91,6 +100,7 @@ inbound_init :: proc(s: ^Connection_State) -> Error {
 	// larger window goes out as one stream-0 WINDOW_UPDATE once output has room.
 	if w := receive_window_effective(s._config.limits); w > INITIAL_WINDOW_SIZE {
 		r._discard_credit += u64(w - INITIAL_WINDOW_SIZE)
+		r._window_raise = true
 	}
 	r._send_window = INITIAL_WINDOW_SIZE
 	r._peer_goaway_cutoff = MAX_STREAM_ID
@@ -810,6 +820,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		runtime._handle = handle
 		runtime._send_window = i64(s._peer.initial_window_size)
 		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
+		runtime._receive_held = 0
 		runtime._receive_message, _ = message_init(.Request, "", .Receive)
 		lifetime, witness, admission := stream_lifetime_create_tracked(&s._resources, true)
 
@@ -2071,6 +2082,11 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			} else {
 				if tx.mode == .Local_ACK {
 					runtime._receive_window += tx.preview.initial_window_delta
+					// A smaller window lowers the threshold the held credit
+					// waits for: it may have reached it already.
+					if tx.preview.initial_window_delta < 0 && runtime._receive_held > 0 {
+						s._inbound._held_sweep = true
+					}
 				} else {
 					runtime._send_window += tx.preview.initial_window_delta
 				}
@@ -2213,6 +2229,8 @@ Credit_Source :: enum {
 	Receipt,
 	Padding,
 	Connection_Discard,
+	// No new credit: a stream returns what it holds (_held_sweep).
+	Held,
 }
 Credit_Phase :: enum {
 	Idle,
@@ -2227,9 +2245,50 @@ Credit_Transaction :: struct {
 	stream:                 Stream_Handle,
 	wire_stream_id, amount: u32,
 	lifetime:               ^Stream_Lifetime,
+	// The connection window's first raise: it goes out whatever its size.
+	raise:                  bool,
 }
 control_credit_active :: proc(s: ^Connection_State) -> bool {
-	return s._inbound._credit.phase != .Idle || s._inbound._discard_credit > 0 || s._events._credit_head >= 0
+	return(
+		s._inbound._credit.phase != .Idle ||
+		s._inbound._discard_credit > 0 ||
+		s._events._credit_head >= 0 ||
+		s._inbound._held_sweep \
+	)
+}
+
+// The credit a window returns in one WINDOW_UPDATE: half its size, as
+// nghttp2 does (nghttp2_should_send_window_update), and at least one octet.
+// Consumed credit below it is held, so the peer always keeps at least half
+// the window it may send into, less what the application has not consumed;
+// a WINDOW_UPDATE per DATA frame made a sender whose receiver keeps up write
+// one frame at a time.
+control_credit_threshold :: proc(window: i64) -> i64 {
+	return max(1, window / 2)
+}
+
+// The connection window this endpoint maintains, the one its WINDOW_UPDATEs
+// return credit to.
+control_connection_window :: proc(s: ^Connection_State) -> i64 {
+	return receive_window_effective(s._config.limits)
+}
+
+// A stream that holds at least half its window's credit, after that window
+// shrank; nil when none does.
+control_held_stream :: proc(s: ^Connection_State) -> ^Stream_Runtime {
+	window := i64(s._local_settings._acknowledged.initial_window_size)
+
+	for runtime in s._runtime {
+		if runtime == nil || runtime._receive_held < control_credit_threshold(window) {
+			continue
+		}
+
+		if control_credit_runtime(s, runtime._handle) != nil {
+			return runtime
+		}
+	}
+
+	return nil
 }
 control_discard_credit :: proc(s: ^Connection_State, octets: u32) -> Error {
 	if u64(octets) > max(u64) - s._inbound._discard_credit {
@@ -2307,6 +2366,21 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					phase  = .Connection_Update,
 					source = .Connection_Discard,
 					amount = u32(min(s._inbound._discard_credit, u64(MAX_WINDOW_SIZE))),
+					raise  = s._inbound._window_raise,
+				}
+			} else if s._inbound._held_sweep {
+				runtime := control_held_stream(s)
+
+				if runtime == nil {
+					s._inbound._held_sweep = false
+					return result
+				}
+
+				tx^ = {
+					phase          = .Stream_Update,
+					source         = .Held,
+					stream         = runtime._handle,
+					wire_stream_id = runtime._handle.stream_id,
 				}
 			} else {
 				return result
@@ -2330,28 +2404,40 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			if s._inbound._receive_window > MAX_WINDOW_SIZE - i64(tx.amount) {
+			// Held until it reaches the threshold; the increment returns all
+			// of it at once (RFC 9113 section 6.9: 1 to 2^31-1).
+			pending := s._inbound._receive_held + i64(tx.amount)
+
+			if s._inbound._receive_window > MAX_WINDOW_SIZE - pending {
 				result.error = control_internal_error()
 				return result
 			}
 
-			payload: [4]u8
-			frame_put_u32(payload[:], 0, tx.amount)
-			error := control_enqueue_state(s, {kind = .Window_Update, length = 4}, payload[:])
+			if pending > 0 && (tx.raise || pending >= control_credit_threshold(control_connection_window(s))) {
+				payload: [4]u8
+				frame_put_u32(payload[:], 0, u32(pending))
+				error := control_enqueue_state(s, {kind = .Window_Update, length = 4}, payload[:])
 
-			if error.kind != .None {
-				result.status = .Backpressure
-				result.reason = .Control
-				return result
+				if error.kind != .None {
+					result.status = .Backpressure
+					result.reason = .Control
+					return result
+				}
+
+				s._inbound._receive_window += pending
+				s._inbound._receive_held = 0
+			} else {
+				s._inbound._receive_held = pending
 			}
 
-			s._inbound._receive_window += i64(tx.amount)
 			tx.phase = .Stream_Update
 		case .Stream_Update:
 			runtime := control_credit_runtime(s, tx.stream)
 
 			if tx.source != .Connection_Discard && runtime != nil {
-				if runtime._receive_window > MAX_WINDOW_SIZE - i64(tx.amount) {
+				pending := runtime._receive_held + i64(tx.amount)
+
+				if runtime._receive_window > MAX_WINDOW_SIZE - pending {
 					result.error = control_internal_error()
 					return result
 				}
@@ -2360,26 +2446,33 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				// every ordered pending IW increase without scanning those records here.
 				acknowledged := s._local_settings._acknowledged.initial_window_size
 
-				if runtime._receive_window + i64(tx.amount) > i64(acknowledged) {
+				if runtime._receive_window + pending > i64(acknowledged) {
 					result.error = control_internal_error()
 					return result
 				}
 
-				payload: [4]u8
-				frame_put_u32(payload[:], 0, tx.amount)
-				error := control_enqueue_state(
-					s,
-					{kind = .Window_Update, length = 4, stream_id = tx.wire_stream_id},
-					payload[:],
-				)
+				// Held until it reaches half the stream's window. A stream that
+				// ended needs none back: it no longer reaches this branch.
+				if pending > 0 && pending >= control_credit_threshold(i64(acknowledged)) {
+					payload: [4]u8
+					frame_put_u32(payload[:], 0, u32(pending))
+					error := control_enqueue_state(
+						s,
+						{kind = .Window_Update, length = 4, stream_id = tx.wire_stream_id},
+						payload[:],
+					)
 
-				if error.kind != .None {
-					result.status = .Backpressure
-					result.reason = .Control
-					return result
+					if error.kind != .None {
+						result.status = .Backpressure
+						result.reason = .Control
+						return result
+					}
+
+					runtime._receive_window += pending
+					runtime._receive_held = 0
+				} else {
+					runtime._receive_held = pending
 				}
-
-				runtime._receive_window += i64(tx.amount)
 			}
 
 			tx.phase = .Commit
@@ -2395,6 +2488,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				}
 			} else if source == .Connection_Discard {
 				s._inbound._discard_credit -= u64(amount)
+				s._inbound._window_raise = false
 			}
 
 			stream_lifetime_release(&lifetime)
