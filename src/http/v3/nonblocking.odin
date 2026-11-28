@@ -227,6 +227,7 @@ pool_exchange_begin :: proc(
 
 	if !reuse {
 		initial := request
+		initial.receive_buffer_bytes = pool.config.receive_buffer_bytes
 		initial.session_cache = request.session_cache
 		if initial.session_cache == nil {
 			initial.session_cache = &pool.sessions
@@ -373,12 +374,13 @@ pool_connect_begin :: proc(
 
 	if !reuse {
 		open_request := Client_Request {
-			qpack              = request.qpack,
-			ecn                = request.ecn,
-			cancel             = request.cancel,
-			cancel_data        = request.cancel_data,
-			client_credentials = request.client_credentials,
-			session_cache      = request.session_cache,
+			qpack                = request.qpack,
+			ecn                  = request.ecn,
+			cancel               = request.cancel,
+			cancel_data          = request.cancel_data,
+			client_credentials   = request.client_credentials,
+			session_cache        = request.session_cache,
+			receive_buffer_bytes = pool.config.receive_buffer_bytes,
 		}
 		if open_request.session_cache == nil {
 			open_request.session_cache = &pool.sessions

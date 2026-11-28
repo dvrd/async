@@ -1041,6 +1041,40 @@ udp_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, bool) {
 	return socket, true
 }
 
+// The UDP receive buffer a socket asks for when its receive_buffer_bytes is
+// zero (4 MiB), the largest it may ask for (1 GiB), and the value that leaves
+// the system's default. The same values as the LISTENER_RECEIVE_BUFFER
+// names, for a listener, a client (Client_Request) and a pool's lanes
+// (Pool_Config).
+RECEIVE_BUFFER :: LISTENER_RECEIVE_BUFFER
+RECEIVE_BUFFER_MAX :: LISTENER_RECEIVE_BUFFER_MAX
+RECEIVE_BUFFER_OFF :: LISTENER_RECEIVE_BUFFER_OFF
+
+// Whether bytes is a receive_buffer_bytes setting: RECEIVE_BUFFER_OFF, or
+// zero up to RECEIVE_BUFFER_MAX.
+receive_buffer_valid :: proc(bytes: int) -> bool {
+	return bytes == RECEIVE_BUFFER_OFF || bytes >= 0 && bytes <= RECEIVE_BUFFER_MAX
+}
+
+// The UDP receive buffer a socket set to bytes asks for: RECEIVE_BUFFER for
+// zero, nothing (zero) for RECEIVE_BUFFER_OFF.
+receive_buffer_wanted :: proc(bytes: int) -> int {
+	if bytes == RECEIVE_BUFFER_OFF {
+		return 0
+	}
+
+	return bytes if bytes > 0 else RECEIVE_BUFFER
+}
+
+// Asks socket for a receive buffer of wanted bytes (nothing for zero). Best
+// effort: the system caps the size, or refuses it, and the socket works with
+// what it has.
+udp_ask_receive_buffer :: proc(socket: net.UDP_Socket, wanted: int) {
+	if wanted > 0 {
+		_ = net.set_option(socket, .Receive_Buffer_Size, wanted)
+	}
+}
+
 udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 	if pending.n == 0 {
 		return true
@@ -1154,6 +1188,8 @@ client_migrate :: proc(c: ^Client) -> Client_Error {
 	if policy := net.udp_disable_fragmentation(socket, family); policy.status != .Configured {
 		return .Network
 	}
+
+	udp_ask_receive_buffer(socket, c.receive_buffer)
 
 	if net.bind(socket, local) != .None || net.set_option(socket, .Receive_Timeout, 40 * time.Millisecond) != nil {
 		return .Network

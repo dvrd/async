@@ -112,6 +112,10 @@ Pool_Config :: struct {
 	// lanes, and the blocking entry points (pool_exchange_request,
 	// pool_connect_open) refuse with .Invalid_Request.
 	nonblocking: bool,
+	// The UDP receive buffer each lane's socket asks for, in bytes, with the
+	// values of Client_Request.receive_buffer_bytes (zero is RECEIVE_BUFFER,
+	// 4 MiB); it replaces the request's when a lane opens.
+	receive_buffer_bytes: int,
 }
 Pool :: struct {
 	config:         Pool_Config,
@@ -181,6 +185,9 @@ Client :: struct {
 	connect_allowed:                                                              bool,
 	handshake_ecn:                                                                Handshake_ECN,
 	ecn_capable:                                                                  bool,
+	// The receive buffer the client's socket asked for (client_receive_buffer
+	// at start), asked again by a migration's new socket; zero asked nothing.
+	receive_buffer:                                                               int,
 	migration_ready:                                                              bool,
 	incoming_peer:                                                                net.Endpoint,
 	incoming_metadata:                                                            net.UDP_Metadata,
@@ -675,7 +682,10 @@ pool_admit :: proc(
 
 	roots_identity := tls.quic_roots_identity(roots)
 
-	if pool.config.max_lanes < 0 || pool.config.max_lanes > POOL_CAP || !idle_config_valid(pool.config.idle) {
+	if pool.config.max_lanes < 0 ||
+	   pool.config.max_lanes > POOL_CAP ||
+	   !idle_config_valid(pool.config.idle) ||
+	   !receive_buffer_valid(pool.config.receive_buffer_bytes) {
 		return nil, false, .Invalid_Request
 	}
 
@@ -815,13 +825,15 @@ pool_exchange_request :: proc(
 	if cache == nil {
 		cache = &pool.sessions
 	}
+	lane_request := request
+	lane_request.receive_buffer_bytes = pool.config.receive_buffer_bytes
 
 	return client_exchange(
 		slot.client,
 		reuse,
 		address,
 		name,
-		request,
+		lane_request,
 		cache,
 		roots,
 		deadline,
@@ -1003,6 +1015,12 @@ client_peer_closed :: proc(c: ^Client) -> bool {
 	return c.err == .None
 }
 
+// The UDP receive buffer a client that request opens asks for, in bytes;
+// zero when it leaves the system's default.
+client_receive_buffer :: proc(request: Client_Request) -> int {
+	return receive_buffer_wanted(request.receive_buffer_bytes)
+}
+
 client_due :: proc(c: ^Client) -> bool {
 	return time.diff(time.now(), c.deadline) <= 0
 }
@@ -1120,6 +1138,8 @@ client_start_open :: proc(
 	c.have_socket = true
 	c.ecn_capable = net.udp_enable_ecn(socket, net.family_from_endpoint(address))
 	handshake_ecn_init(&c.handshake_ecn, request.ecn, c.ecn_capable)
+	c.receive_buffer = client_receive_buffer(request^)
+	udp_ask_receive_buffer(socket, c.receive_buffer)
 	bind_address: net.Endpoint = {net.IP4_Any, 0}
 	if net.family_from_endpoint(address) == .IP6 {
 		bind_address.address = net.IP6_Any
@@ -3065,11 +3085,12 @@ pool_connect_open :: proc(
 	c := slot.client
 	if !reuse {
 		open_request := Client_Request {
-			qpack              = request.qpack,
-			ecn                = request.ecn,
-			cancel             = request.cancel,
-			cancel_data        = request.cancel_data,
-			client_credentials = request.client_credentials,
+			qpack                = request.qpack,
+			ecn                  = request.ecn,
+			cancel               = request.cancel,
+			cancel_data          = request.cancel_data,
+			client_credentials   = request.client_credentials,
+			receive_buffer_bytes = pool.config.receive_buffer_bytes,
 		}
 		if !client_start(c, address, name, roots, deadline, &open_request, &pin, pool.config.idle) {
 			return c.err

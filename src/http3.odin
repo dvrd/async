@@ -56,9 +56,9 @@ H3_DEFAULT_TIMEOUT :: 30 * time.Second
 H3_DEFAULT_CONNECTIONS :: http3.LISTENER_CONNECTIONS
 H3_DEFAULT_REQUEST_FIELDS :: http3.REQUEST_FIELDS
 H3_DEFAULT_REQUEST_FIELD_BYTES :: http3.REQUEST_FIELD_BYTES
-// The UDP receive buffer an H3_Listener asks for when receive_buffer_bytes is
-// zero (4 MiB), the largest it may ask for, and the value that leaves the
-// system's default.
+// The UDP receive buffer an H3_Listener, or an H3_Pool's lane, asks for when
+// receive_buffer_bytes is zero (4 MiB), the largest it may ask for, and the
+// value that leaves the system's default.
 H3_DEFAULT_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER
 H3_MAX_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER_MAX
 H3_RECEIVE_BUFFER_OFF :: http3.LISTENER_RECEIVE_BUFFER_OFF

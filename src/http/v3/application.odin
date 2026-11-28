@@ -96,6 +96,15 @@ Client_Request :: struct {
 	body:                      []u8,
 	upload:                    ^Upload_Source,
 	max_response_bytes:        int,
+	// The UDP receive buffer the client's socket asks for, in bytes, when
+	// this request opens a connection: a burst of response datagrams waits
+	// there while the client is busy, and what does not fit is dropped
+	// (Linux's default is about 208 KiB). Zero is RECEIVE_BUFFER (4 MiB);
+	// RECEIVE_BUFFER_OFF leaves the system's default; any other negative
+	// value, or one over RECEIVE_BUFFER_MAX, is refused. Best effort: the
+	// system caps it (net.core.rmem_max on Linux), and a refusal is no
+	// error. A pool's lanes take Pool_Config.receive_buffer_bytes instead.
+	receive_buffer_bytes:      int,
 	cancel:                    proc(data: rawptr) -> bool,
 	cancel_data:               rawptr,
 }
@@ -1552,7 +1561,8 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 	   len(r.authority) == 0 ||
 	   len(r.authority) > 300 ||
 	   len(r.headers) > 60 ||
-	   r.max_response_bytes < 0 {
+	   r.max_response_bytes < 0 ||
+	   !receive_buffer_valid(r.receive_buffer_bytes) {
 		return false
 	}
 

@@ -191,8 +191,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
 		config.max_connections_per_address >= 0 &&
 		config.retry_above >= 0 &&
-		(config.receive_buffer_bytes == LISTENER_RECEIVE_BUFFER_OFF ||
-				config.receive_buffer_bytes >= 0 && config.receive_buffer_bytes <= LISTENER_RECEIVE_BUFFER_MAX) &&
+		receive_buffer_valid(config.receive_buffer_bytes) &&
 		idle_config_valid(config.idle) &&
 		config.handshake_timeout >= 0 &&
 		config.endpoint.port >= 0 &&
@@ -2238,7 +2237,8 @@ LISTENER_CONNECTIONS :: 32
 MAX_LISTENER_CONNECTIONS :: 256
 // The UDP receive buffer a listener asks for when receive_buffer_bytes is
 // zero, the largest it may ask for, and the value that leaves the system's
-// default.
+// default. Clients and pool lanes take the same values under the general
+// names RECEIVE_BUFFER, RECEIVE_BUFFER_MAX and RECEIVE_BUFFER_OFF.
 LISTENER_RECEIVE_BUFFER :: 4 * 1024 * 1024
 LISTENER_RECEIVE_BUFFER_MAX :: 1024 * 1024 * 1024
 LISTENER_RECEIVE_BUFFER_OFF :: -1
@@ -2436,11 +2436,7 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	s.have_socket = true
 	s.ecn_capable = net.udp_enable_ecn(fd, net.family_from_endpoint(s.config.endpoint))
 
-	// Best effort: the system caps the size, or refuses it, and the listener
-	// works with what it has.
-	if wanted := listener_receive_buffer(s.config); wanted > 0 {
-		_ = net.set_option(fd, .Receive_Buffer_Size, wanted)
-	}
+	udp_ask_receive_buffer(fd, listener_receive_buffer(s.config))
 
 	if net.bind(fd, s.config.endpoint) != .None {
 		listener_close(s)
@@ -2459,11 +2455,7 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 // The UDP receive buffer a listener with config asks for, in bytes; zero when
 // it leaves the system's default.
 listener_receive_buffer :: proc(config: Live_Config) -> int {
-	if config.receive_buffer_bytes == LISTENER_RECEIVE_BUFFER_OFF {
-		return 0
-	}
-
-	return config.receive_buffer_bytes if config.receive_buffer_bytes > 0 else LISTENER_RECEIVE_BUFFER
+	return receive_buffer_wanted(config.receive_buffer_bytes)
 }
 listener_drain :: proc(s: ^Listener) {
 	if s == nil {

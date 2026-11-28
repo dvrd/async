@@ -221,6 +221,7 @@ pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.alloc
 	   config.max_lanes < 0 ||
 	   config.max_lanes > POOL_CAP ||
 	   !idle_config_valid(config.idle) ||
+	   !receive_buffer_valid(config.receive_buffer_bytes) ||
 	   allocator.procedure == nil ||
 	   .Free not_in mem.query_features(allocator) {
 		return .Invalid_Request

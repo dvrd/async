@@ -46,6 +46,14 @@ H3_Pool_Config :: struct {
 	qpack:                   H3_Qpack_Config,
 	// Send ECN marks when the path supports them. Zero is off.
 	ecn:                     bool,
+	// The UDP receive buffer each lane's socket asks for, in bytes: a burst
+	// of response datagrams waits there while the lane's task is busy, and
+	// what does not fit is dropped (Linux's default is about 208 KiB). Zero
+	// is H3_DEFAULT_RECEIVE_BUFFER_BYTES; H3_RECEIVE_BUFFER_OFF leaves the
+	// system's default; any other negative value, or one over
+	// H3_MAX_RECEIVE_BUFFER_BYTES, is .Invalid_Config. Best effort: the
+	// system caps it (net.core.rmem_max on Linux) and a refusal is no error.
+	receive_buffer_bytes:    int,
 	// The largest response body accepted, in octets as sent, at most
 	// HTTP_MAX_BODY_SIZE; a larger one fails the exchange with .Capacity.
 	// Zero is HTTP_DEFAULT_MAX_BODY_SIZE.
@@ -211,7 +219,13 @@ h3_pool_init :: proc(p: ^H3_Pool, config: H3_Pool_Config) -> Error {
 	}
 	allocator := settings.allocator
 	p^ = {}
-	if http3.pool_init(&p._pool, {max_lanes = settings.max_lanes, idle = settings.idle, nonblocking = true}, allocator) != .None {
+	pool_config := http3.Pool_Config {
+		max_lanes            = settings.max_lanes,
+		idle                 = settings.idle,
+		nonblocking          = true,
+		receive_buffer_bytes = settings.receive_buffer_bytes,
+	}
+	if http3.pool_init(&p._pool, pool_config, allocator) != .None {
 		p^ = {}
 		return {kind = .Invalid_Config}
 	}
@@ -1936,6 +1950,7 @@ h3_pool_config_resolve :: proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 	valid :=
 		result.max_lanes >= 0 &&
 		result.max_lanes <= http3.POOL_CAP &&
+		http3.receive_buffer_valid(result.receive_buffer_bytes) &&
 		result.max_response_body_bytes > 0 &&
 		result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
 		result.max_decoded_bytes > 0 &&
