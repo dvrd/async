@@ -12,13 +12,17 @@ import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
 
-CC_MAX_CONNS :: 8
+// Connections one server takes: a request that timed out before its head
+// arrived is tried again (CC_ATTEMPTS), on a new connection each time.
+CC_MAX_CONNS :: 32
+CC_ATTEMPTS :: 4
 // The body of an early or complete answer.
 CC_EARLY_BODY :: 300 * 1024
 CC_COMPLETE_BODY :: 64 * 1024
@@ -27,10 +31,6 @@ CC_UPLOAD :: 4 * 1024 * 1024
 // How soon the server must see an aborted connection end; a lingering close
 // takes about a second.
 CC_PROMPT :: 250 * time.Millisecond
-// The same for a trickling server, which sees the end only at a write after
-// its 20 ms timer; on a loaded runner that timer can be late by hundreds of
-// milliseconds. Still well short of the second a lingering close takes.
-CC_PROMPT_TRICKLE :: 600 * time.Millisecond
 // How long an endless sender goes on at most, should nothing stop it.
 CC_SEND_LIMIT :: 30 * time.Second
 
@@ -86,6 +86,10 @@ CC_Conn :: struct {
 	head_len:   int,
 	read_total: int,
 	head:       [256]u8,
+	// The job and attempt the request named (job=, attempt= in its target);
+	// -1 when it named none.
+	job:        int,
+	attempt:    int,
 	out:        []u8,
 	out_at:     int,
 	body_left:  int,
@@ -99,11 +103,20 @@ CC_Conn :: struct {
 	failed:     bool,
 	// When the server saw the connection end.
 	ended:      time.Tick,
+	// Trickle: c.out is a block of the body, not the head.
+	trickling:  bool,
+	// Trickle: the client's end was read as a clean end of input (its write
+	// side shut, as a lingering close does), and how many blocks the server
+	// still wrote whole after that. An aborted connection takes at most the
+	// one write that the client's reset answers; a lingering one takes them
+	// all until its linger ends.
+	read_end:   bool,
+	writes_after_end: int,
 	finished:   sync.Sema,
 }
 
-// A server on its own runtime: a thread accepts expected connections and
-// hands each to a task.
+// A server on its own runtime: a thread accepts connections and hands each to
+// a task, until cc_peer_stop.
 CC_Peer :: struct {
 	r:        ^async.Runtime,
 	listener: net.TCP_Socket,
@@ -113,21 +126,20 @@ CC_Peer :: struct {
 	refuse_after: int,
 	accept:  async.Accept_TLS_Config,
 	secure:   bool,
-	expected: int,
+	stop:     bool,
 	accepted: int,
 	acceptor: ^thread.Thread,
 	block:    [16 * 1024]u8,
 	conns:    [CC_MAX_CONNS]CC_Conn,
 }
 
-cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool, expected: int) {
-	assert(expected <= CC_MAX_CONNS)
-	p.mode, p.secure, p.expected = mode, secure, expected
+cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool) {
+	p.mode, p.secure = mode, secure
 	for &b, i in p.block {
 		b = u8('a' + i % 26)
 	}
 	p.r = new(async.Runtime, runtime.heap_allocator())
-	assert(async.init(p.r, {workers = 2, task_capacity = 16, io_capacity = 64}).kind == .None)
+	assert(async.init(p.r, {workers = 2, task_capacity = CC_MAX_CONNS + 8, io_capacity = 4 * CC_MAX_CONNS}).kind == .None)
 	assert(async.start(p.r).kind == .None)
 	if secure {
 		store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
@@ -135,15 +147,23 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool, expected: int) {
 		p.accept = {store = store, alpn = cc_alpn[:]}
 	}
 	p.listener, p.port = loopback_listener()
-	_ = net.set_option(p.listener, .Receive_Timeout, 10 * time.Second)
 	p.acceptor = thread.create_and_start_with_poly_data(p, proc(p: ^CC_Peer) {
-		for p.accepted < p.expected {
+		for {
 			socket, _, error := net.accept_tcp(p.listener)
 			if error != nil {
 				break
 			}
+			// cc_peer_stop's own connection, after every client's.
+			if sync.atomic_load(&p.stop) || p.accepted == CC_MAX_CONNS {
+				net.close(socket)
+				if sync.atomic_load(&p.stop) {
+					break
+				}
+				continue
+			}
 			c := &p.conns[p.accepted]
 			c.peer = p
+			c.job, c.attempt = -1, -1
 			c.task = {
 				data      = c,
 				resume    = cc_conn_resume,
@@ -160,8 +180,15 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool, expected: int) {
 	})
 }
 
-// Waits for the acceptor and every connection, then ends the runtime.
+// Stops the acceptor once the client is done: a connection of its own wakes
+// it, after every connection the client made (the listener queues them in
+// order). Then waits for every connection and ends the runtime.
 cc_peer_stop :: proc(t: ^testing.T, p: ^CC_Peer) {
+	sync.atomic_store(&p.stop, true)
+	wake, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, p.port})
+	if error == nil {
+		net.close(wake)
+	}
 	thread.join(p.acceptor)
 	thread.destroy(p.acceptor)
 	net.close(p.listener)
@@ -203,6 +230,25 @@ cc_conn_end :: proc(c: ^CC_Conn, error: async.Error) -> async.Resume_Result {
 	c.step = .Quiesce
 
 	return .Yield
+}
+
+// The number after key in a request head, or -1.
+cc_head_number :: proc(head: []u8, key: string) -> int {
+	text := string(head)
+	at := strings.index(text, key)
+	if at < 0 {
+		return -1
+	}
+	n, digits := 0, 0
+	for ch in transmute([]u8)text[at + len(key):] {
+		if ch < '0' || ch > '9' {
+			break
+		}
+		n = n * 10 + int(ch - '0')
+		digits += 1
+	}
+
+	return n if digits > 0 else -1
 }
 
 // The length of the request head in what was read; zero before its end.
@@ -264,6 +310,10 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			for {
 				if c.head_len == 0 {
 					c.head_len = cc_head_length(c.input[:c.input_used])
+					if c.head_len > 0 {
+						head := c.input[:c.head_len]
+						c.job, c.attempt = cc_head_number(head, "job="), cc_head_number(head, "attempt=")
+					}
 				}
 				after := 0 if p.mode == .Reset else p.refuse_after
 				if c.head_len > 0 && c.read_total >= c.head_len + after {
@@ -329,6 +379,9 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				c.out, c.out_at = p.block[:], 0
 			case .Trickle:
+				if c.trickling && c.read_end && c.next == {} {
+					c.writes_after_end += 1
+				}
 				if time.tick_since(c.began) > CC_SEND_LIMIT {
 					return cc_conn_end(c, {kind = .Timeout})
 				}
@@ -339,7 +392,19 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					return .Waiting
 				}
 				c.next = {}
-				c.out, c.out_at = p.block[:1024], 0
+				// What the client sent since the last block: a clean end is
+				// noted and the writing goes on; a reset ends the connection.
+				if !c.read_end {
+					_, error := async.stream_read(&c.stream, c.input[:], {})
+					#partial switch error.kind {
+					case .None, .Pending:
+					case .Peer_Closed:
+						c.read_end = true
+					case:
+						return cc_conn_end(c, error)
+					}
+				}
+				c.out, c.out_at, c.trickling = p.block[:1024], 0, true
 			case .Reset:
 				// Aborted at the head: never sends.
 				return cc_conn_end(c, {kind = .Invalid_Config})
@@ -416,6 +481,12 @@ cc_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 // One request of the client, run after the one before it ended.
 CC_Job :: struct {
 	path:         string,
+	// Named in the request's target (job=, attempt=), so the server's
+	// connection can be told apart. With retry, a request that timed out
+	// before its head arrived is made again, up to CC_ATTEMPTS times.
+	id:           int,
+	attempt:      int,
+	retry:        bool,
 	// Bytes of request body; zero is a GET.
 	upload:       int,
 	// The exchange's deadline; zero is 15 seconds.
@@ -467,6 +538,8 @@ CC_Runner :: struct {
 	closing:     bool,
 	// Resumes of the client's task.
 	resumes:     int,
+	// A job was reset to be tried again: resume once more.
+	again:       bool,
 	// When client_resume said .Done after the shutdown.
 	finished_at: time.Tick,
 	done:        sync.Sema,
@@ -516,6 +589,12 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		}
 		cc_step(run, &j)
+		if j.done && j.retry && j.error.kind == .Timeout && !j.head && j.attempt + 1 < CC_ATTEMPTS {
+			// The deadline fired before the head arrived (a loaded machine
+			// can take that long to connect): not the case under test.
+			j = {path = j.path, id = j.id, attempt = j.attempt + 1, retry = true, timeout = j.timeout}
+			run.again = true
+		}
 		if !j.done {
 			all = false
 			break
@@ -530,6 +609,10 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 		run.finished_at = time.tick_now()
 		return .Done
 	}
+	if run.again {
+		run.again = false
+		return .Yield
+	}
 
 	return .Yield if step == .Yield else .Waiting
 }
@@ -538,7 +621,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 	if !j.begun {
 		j.request = {
 			method = .POST if j.upload > 0 || j.chunked else .GET,
-			url    = fmt.bprintf(j.url[:], "%s:%d%s", run.base, run.port, j.path),
+			url    = fmt.bprintf(j.url[:], "%s:%d%s?job=%d&attempt=%d", run.base, run.port, j.path, j.id, j.attempt),
 		}
 		length := i64(j.upload) if j.upload > 0 && !j.chunked else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
@@ -633,7 +716,7 @@ cc_end :: proc(j: ^CC_Job, error: async.Error) {
 // Runs jobs on one client against a server in mode, over TCP or TLS, and
 // waits for the server's connections to finish.
 cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mode, secure: bool, jobs: []CC_Job) {
-	cc_peer_start(peer, mode, secure, len(jobs))
+	cc_peer_start(peer, mode, secure)
 	r := new(async.Runtime, runtime.heap_allocator())
 	defer free(r, runtime.heap_allocator())
 	us_runtime(r)
@@ -697,9 +780,13 @@ client_cancel_aborts_the_connection :: proc(t: ^testing.T) {
 
 // Requests in a row whose deadline fires while the server trickles an endless
 // body (surf: eight requests that time out at 150 ms over TLS took more than
-// two seconds). Each connection is aborted when its exchange is released,
-// so the server sees it end at once, and the client's shutdown after the
-// last one does not wait.
+// two seconds). Each connection is aborted when its exchange is released, and
+// the client's shutdown after the last one does not wait. The abort is told
+// from a lingering close by what the server's writes do, not by when it
+// notices: once it read the client's end, at most the one write the client's
+// reset answers succeeds, where a lingering client reads and drops a second of
+// them (50 at one per 20 ms). A request whose deadline fired before its head
+// arrived (a loaded machine can take that long to connect) is made again.
 @(test)
 client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -709,22 +796,31 @@ client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 		peer := new(CC_Peer, runtime.heap_allocator())
 		run := new(CC_Runner, runtime.heap_allocator())
 		jobs: [8]CC_Job
-		for &j in jobs[:count] {
-			j = {path = "/trickle", timeout = 150 * time.Millisecond}
+		for &j, i in jobs[:count] {
+			j = {path = "/trickle", id = i, retry = true, timeout = 150 * time.Millisecond}
 		}
 		cc_scenario(t, peer, run, .Trickle, secure, jobs[:count])
-		testing.expectf(t, peer.accepted == count, "%s: %d connections", name, peer.accepted)
 		for &j, i in jobs[:count] {
 			testing.expectf(t, j.error.kind == .Timeout, "%s request %d: %v", name, i, j.error)
-			if i < peer.accepted {
-				c := &peer.conns[i]
-				seen := time.tick_diff(j.ended, c.ended)
+			testing.expectf(t, j.head, "%s request %d: its deadline fired during the body, in %d attempts", name, i, j.attempt + 1)
+			// The connection of the request's last attempt, and only one.
+			c: ^CC_Conn
+			found := 0
+			for k in 0 ..< peer.accepted {
+				if peer.conns[k].job == i && peer.conns[k].attempt == j.attempt {
+					c = &peer.conns[k]
+					found += 1
+				}
+			}
+			testing.expectf(t, found == 1, "%s request %d: %d connections of its attempt %d (%d in all)", name, i, found, j.attempt, peer.accepted)
+			if c != nil {
+				log.infof("%s request %d (attempt %d): the server saw the connection end %v after the timeout (%v); %d writes after the client's end", name, i, j.attempt, time.tick_diff(j.ended, c.ended), c.failure, c.writes_after_end)
 				testing.expectf(t, c.failed && c.failure.kind != .Timeout, "%s request %d: the server's writes failed: %v", name, i, c.failure)
-				testing.expectf(t, seen < CC_PROMPT_TRICKLE, "%s request %d: the server saw the connection end %v after the timeout", name, i, seen)
+				testing.expectf(t, c.writes_after_end <= 1, "%s request %d: %d of the server's writes succeeded after it read the client's end", name, i, c.writes_after_end)
 			}
 		}
 		last := &jobs[count - 1]
-		log.infof("%s: %d timed-out requests; the shutdown ended %v after the last", name, count, time.tick_diff(last.ended, run.finished_at))
+		log.infof("%s: %d timed-out requests on %d connections; the shutdown ended %v after the last", name, count, peer.accepted, time.tick_diff(last.ended, run.finished_at))
 		testing.expectf(t, time.tick_diff(last.ended, run.finished_at) < CC_PROMPT, "%s: the client shut down %v after the last timeout", name, time.tick_diff(last.ended, run.finished_at))
 		free(run, runtime.heap_allocator())
 		free(peer, runtime.heap_allocator())
