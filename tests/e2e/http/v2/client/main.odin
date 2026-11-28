@@ -421,7 +421,9 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			if r.unread > 0 || len(r.chunk.storage) > 0 {
+			// A chunk kept after .Limit_Exceeded is the echo's only when this
+			// record echoes (target 0); a download keeps its own and sends below.
+			if r.unread > 0 || r.target == 0 && len(r.chunk.storage) > 0 {
 				if strings.contains(path(&r), "delay=200") && elapsed(s) < 250 {
 					continue
 				}
