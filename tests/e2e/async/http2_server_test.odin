@@ -968,7 +968,9 @@ h2e_client_pump :: proc(cl: ^H2E_Client) {
 		}
 		n, error := net.send_tcp(cl.socket, view.bytes)
 		if error != .None {
-			_ = http2.connection_output_advance(&cl.c, view.token, 0)
+			// A partial write reports its octets with the error: advance by
+			// them, or they would be sent twice.
+			_ = http2.connection_output_advance(&cl.c, view.token, max(n, 0))
 			// The server's last frames may still wait to be read: a failed
 			// send ends the writing only.
 			if error != .Would_Block {
@@ -1284,7 +1286,7 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 			break
 		}
 		n, error := net.send_tcp(cl.socket, view.bytes)
-		_ = http2.connection_output_advance(&cl.c, view.token, n if error == .None else 0)
+		_ = http2.connection_output_advance(&cl.c, view.token, max(n, 0))
 		if error != .None {
 			break
 		}

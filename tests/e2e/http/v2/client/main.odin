@@ -501,13 +501,15 @@ write_output :: proc(s: ^State) -> bool {
 
 		n, error := net.send_tcp(s.socket, view.bytes[:min(len(view.bytes), widths[s.writes % 3])])
 
+		// A partial write reports its octets with .Would_Block: advance by
+		// them, or the engine hands them out again and the wire repeats them.
 		if error == .Would_Block {
-			assert(h2.connection_output_advance(&s.c, view.token, 0).kind == .None)
+			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)).kind == .None)
 			break
 		}
 
 		if error != .None {
-			assert(h2.connection_output_advance(&s.c, view.token, 0).kind == .None); s.remote_eof = true; break
+			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)).kind == .None); s.remote_eof = true; break
 		}; assert(n > 0); assert(h2.connection_output_advance(&s.c, view.token, n).kind == .None); s.writes += 1
 		progress = true
 	}
