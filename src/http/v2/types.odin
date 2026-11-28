@@ -202,7 +202,11 @@ Limits :: struct {
 	// The connection's receive budget: its receive window, fixed, and so the
 	// most body octets its streams hold unread together, whatever the peer
 	// does. Zero means 65535. The effective value is at most
-	// retained_body_bytes and never below 65535 (see receive_window_effective).
+	// retained_body_bytes and never below 65535 (see receive_window_effective):
+	// the peer may send 65535 octets before any SETTINGS, so a
+	// retained_body_bytes below 65535 does not lower what is received below
+	// it. What the streams' buffers allocate passes the budget by at most
+	// receive_buffer_slack.
 	// Consumed credit goes back in WINDOW_UPDATEs of half a window
 	// (control_credit_threshold), not one per DATA frame.
 	receive_window_bytes:                                    int,
@@ -698,9 +702,10 @@ events_enqueue_data :: proc(state: ^Event_State, payload: Data_Event, lifetime: 
 
 	return {}
 }
-// Whether events_enqueue_data has room for a DATA notification of stream:
-// a free slot, or a tail event it folds into.
-events_data_room :: proc(state: ^Event_State, stream: Stream_Handle) -> bool {
+// Whether events_enqueue_data has room for a DATA notification of octets
+// of stream: a free slot, or a tail event it folds into (on the same terms,
+// the octets' sum included).
+events_data_room :: proc(state: ^Event_State, stream: Stream_Handle, octets: u32) -> bool {
 	if !events_valid(state) {
 		return false
 	}
@@ -708,7 +713,7 @@ events_data_room :: proc(state: ^Event_State, stream: Stream_Handle) -> bool {
 		tail := (state._head + state._count - 1) % len(state._slots)
 		borrowed := state._borrowed && tail == state._head
 		if queued, is_data := state._slots[tail].payload.(Data_Event); is_data && !borrowed {
-			if queued.stream == stream && !queued.end_stream {
+			if queued.stream == stream && !queued.end_stream && u64(queued.octets) + u64(octets) <= u64(max(u32)) {
 				return true
 			}
 		}

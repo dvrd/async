@@ -312,15 +312,42 @@ receive_stream_window :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) ->
 // The growth is what stream_receive_window_max_bytes adds to
 // stream_receive_window_bytes, whatever SETTINGS_INITIAL_WINDOW_SIZE the
 // application later submits: a stream grows by at most that on top of it.
+//
+// The window never passes MAX_WINDOW_SIZE: the growth stops where the
+// largest SETTINGS_INITIAL_WINDOW_SIZE acknowledged or submitted plus the
+// growth would (an application may raise the initial window near 2^31-1
+// with connection_submit_settings; control_settings_guard refuses a raise
+// that a stream's growth would push past it).
 @(private)
 receive_credit_read :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, octets: i64) {
 	limits := s._config.limits
 	growth := stream_receive_window_max_effective(limits) - stream_receive_window_effective(limits) - runtime._receive_grown
+	growth = min(growth, MAX_WINDOW_SIZE - receive_initial_window_largest(s) - runtime._receive_grown)
 	extra := clamp(growth, 0, octets)
 	runtime._receive_grown += extra
 	runtime._receive_held += octets + extra
 	s._inbound._receive_held += octets
 	s._inbound._held_sweep = true
+}
+
+// The largest SETTINGS_INITIAL_WINDOW_SIZE this side acknowledged or
+// submitted: what any stream's window may be raised to.
+@(private)
+receive_initial_window_largest :: proc(s: ^Connection_State) -> i64 {
+	pending := &s._local_settings
+	return i64(max(pending._acknowledged.initial_window_size, pending._advertised.initial_window_size))
+}
+
+// The most window any stream gained by growth (receive_credit_read).
+@(private)
+receive_grown_largest :: proc(s: ^Connection_State) -> i64 {
+	largest := i64(0)
+	for runtime in s._runtime {
+		if runtime != nil {
+			largest = max(largest, runtime._receive_grown)
+		}
+	}
+	return largest
 }
 
 // Drops a stream's unread octets: the connection's credit for them comes
@@ -1191,7 +1218,7 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	// stream's window, and the connection's, bound what the buffer holds. An
 	// event slot is all that may be missing, and only while the application
 	// leaves events unpolled.
-	if !events_data_room(&s._events, r._selected_handle) {
+	if !events_data_room(&s._events, r._selected_handle, u32(len(r._body_data))) {
 		return {status = .Backpressure, reason = .Events}
 	}
 

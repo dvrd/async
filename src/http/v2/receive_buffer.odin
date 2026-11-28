@@ -5,16 +5,16 @@ import "core:mem"
 // Received DATA a stream holds until the application reads it, in bytes: the
 // payloads of its DATA frames packed into chunks, in arrival order (Go's
 // pipe/dataBuffer model). The frame count limits nothing: a frame's payload
-// first fills the tail chunk's free room and the rest goes into a new chunk
-// sized to it, so a peer sending one-octet frames costs one allocation per
-// RECEIVE_CHUNK_MIN octets. The stream's receive window bounds the unread
-// bytes, and the connection window their sum (receive_window_effective).
-// Beyond the unread bytes a buffer holds the free room of its tail chunk
-// (less than RECEIVE_CHUNK_MIN past what the last frame needed), the read
-// part of its head chunk, and a chunk header (Receive_Chunk) per chunk.
+// first fills the tail chunk's free room and the rest goes into new chunks,
+// each at most RECEIVE_CHUNK_MAX and sized to what it takes in steps of
+// RECEIVE_CHUNK_MIN, so a peer sending one-octet frames costs one allocation
+// per RECEIVE_CHUNK_MIN octets, and a chunk is freed as soon as it is read.
+// The stream's receive window bounds the unread bytes, and the connection
+// window their sum (receive_window_effective). What a buffer allocates
+// beyond its unread bytes is bounded by receive_buffer_slack.
 Receive_Buffer :: struct {
 	_head, _tail: ^Receive_Chunk,
-	// A chunk receive_buffer_reserve allocated for the next append.
+	// Chunks receive_buffer_reserve allocated for the next append.
 	_spare:       ^Receive_Chunk,
 	// Unread octets over all chunks.
 	_bytes:       int,
@@ -31,42 +31,59 @@ Receive_Chunk :: struct {
 }
 
 // The smallest chunk a stream's buffer allocates, and the unit chunk sizes
-// round up to.
+// round up to; the largest.
 RECEIVE_CHUNK_MIN :: 1024
+RECEIVE_CHUNK_MAX :: 4096
 
-// Makes room for octets more: the tail chunk's free room and, when that is
-// short, one spare chunk sized to the rest. receive_buffer_append then cannot
-// fail for up to octets.
+// The octets a stream's buffer allocates beyond the unread octets it holds:
+// the read part of its head chunk (under RECEIVE_CHUNK_MAX), the free room of
+// its tail chunk (under RECEIVE_CHUNK_MIN) and a chunk header per chunk.
+// Every chunk but the head and the tail is full and holds at least
+// RECEIVE_CHUNK_MIN, so a stream holding unread octets has at most
+// unread / RECEIVE_CHUNK_MIN + 2 chunks. A connection's buffers together
+// allocate at most its unread octets (at most the connection budget) plus
+// the slack of every stream that holds some: for a 1 MiB budget and 100
+// streams about 1.6 MiB in all.
+receive_buffer_slack :: proc(unread, streams: int) -> int {
+	header := size_of(Receive_Chunk)
+	return (RECEIVE_CHUNK_MAX - 1) * streams + (RECEIVE_CHUNK_MIN - 1) * streams + header * (unread / RECEIVE_CHUNK_MIN + 2 * streams)
+}
+
+// Makes room for octets more: the tail chunk's free room, the spare chunks
+// and, when that is short, new spare chunks for the rest. receive_buffer_append
+// then cannot fail for up to octets.
 @(private)
 receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, octets: int) -> Error {
-	free_room := 0
+	room := 0
 	if buffer._tail != nil {
-		free_room = len(buffer._tail.data) - buffer._tail.end
+		room = len(buffer._tail.data) - buffer._tail.end
 	}
-	if buffer._spare != nil {
-		free_room += len(buffer._spare.data)
+	last: ^Receive_Chunk
+	for chunk := buffer._spare; chunk != nil; chunk = chunk.next {
+		room += len(chunk.data)
+		last = chunk
 	}
-	if octets <= free_room {
-		return {}
+	for room < octets {
+		need := octets - room
+		size := min(RECEIVE_CHUNK_MAX, (need + RECEIVE_CHUNK_MIN - 1) / RECEIVE_CHUNK_MIN * RECEIVE_CHUNK_MIN)
+		total := size_of(Receive_Chunk) + size
+		storage, error := connection_bytes(s, total, align_of(Receive_Chunk))
+		if error.kind != .None {
+			return error
+		}
+		chunk := cast(^Receive_Chunk)raw_data(storage)
+		chunk^ = {
+			data = storage[size_of(Receive_Chunk):],
+		}
+		if last != nil {
+			last.next = chunk
+		} else {
+			buffer._spare = chunk
+		}
+		last = chunk
+		buffer._allocated += total
+		room += size
 	}
-	need := octets - free_room
-	size := max(RECEIVE_CHUNK_MIN, (need + RECEIVE_CHUNK_MIN - 1) / RECEIVE_CHUNK_MIN * RECEIVE_CHUNK_MIN)
-	if buffer._spare != nil {
-		size += len(buffer._spare.data)
-		receive_chunk_free(s, buffer, buffer._spare)
-		buffer._spare = nil
-	}
-	total := size_of(Receive_Chunk) + size
-	storage, error := connection_bytes(s, total, align_of(Receive_Chunk))
-	if error.kind != .None {
-		return error
-	}
-	chunk := cast(^Receive_Chunk)raw_data(storage)
-	chunk^ = {
-		data = storage[size_of(Receive_Chunk):],
-	}
-	buffer._spare = chunk
-	buffer._allocated += total
 
 	return {}
 }
@@ -80,11 +97,13 @@ receive_buffer_append :: proc(buffer: ^Receive_Buffer, data: []u8) {
 		tail.end += n
 		left = left[n:]
 	}
-	if len(left) > 0 {
+	for len(left) > 0 {
 		chunk := buffer._spare
-		assert(chunk != nil && len(chunk.data) >= len(left), "receive_buffer_append without room")
-		buffer._spare = nil
+		assert(chunk != nil, "receive_buffer_append without room")
+		buffer._spare = chunk.next
+		chunk.next = nil
 		chunk.end = copy(chunk.data, left)
+		left = left[chunk.end:]
 		if buffer._tail != nil {
 			buffer._tail.next = chunk
 		} else {
@@ -143,8 +162,10 @@ receive_buffer_destroy :: proc(buffer: ^Receive_Buffer, allocator: mem.Allocator
 		buffer._head = chunk.next
 		receive_chunk_release(buffer, chunk, allocator)
 	}
-	if buffer._spare != nil {
-		receive_chunk_release(buffer, buffer._spare, allocator)
+	for buffer._spare != nil {
+		chunk := buffer._spare
+		buffer._spare = chunk.next
+		receive_chunk_release(buffer, chunk, allocator)
 	}
 	assert(buffer._allocated == 0)
 	buffer^ = {}

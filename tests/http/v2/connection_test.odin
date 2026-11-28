@@ -507,11 +507,14 @@ h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
 	testing.expect(t, is_data && payload.octets == 7 && payload.stream == one)
 	testing.expect(t, events_destroy(&state).kind != .None)
 	// The borrowed head takes no more octets; another stream's go behind it.
-	testing.expect(t, events_data_room(&state, one))
+	testing.expect(t, events_data_room(&state, one, 5))
 	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 5}, lifetime).kind == .None)
 	stats, _ = events_stats(&state)
 	testing.expect_value(t, stats.count, 2)
-	testing.expect(t, !events_data_room(&state, three))
+	testing.expect(t, !events_data_room(&state, three, 1))
+	// The tail folds no octets whose sum passes u32: no room, and no fold.
+	testing.expect(t, !events_data_room(&state, one, max(u32)))
+	testing.expect(t, events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = max(u32)}).kind == .Limit_Exceeded)
 	testing.expect(t, events_enqueue_data(&state, {stream = three, wire_stream_id = 3, octets = 1}).kind == .Limit_Exceeded)
 	assert(events_release(&state, view.token).kind == .None)
 	testing.expect(t, events_release(&state, view.token).kind != .None)

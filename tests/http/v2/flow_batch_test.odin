@@ -690,14 +690,14 @@ FB_BUDGET :: 1 << 20
 FB_STREAM :: 65536
 
 // What the streams hold unread never passes the connection budget, and what
-// their buffers allocate passes it by at most a chunk header and a minimum
-// chunk per stream holding octets.
+// their buffers allocate passes the unread octets by at most
+// receive_buffer_slack.
 @(private = "file")
 fb_expect_bounded :: proc(t: ^testing.T, f: ^Fb, streams: int, loc := #caller_location) {
 	unread, allocated := fb_held_bytes(f)
 	testing.expectf(t, unread <= FB_BUDGET, "unread %d over the budget", unread, loc = loc)
-	slack := streams * (RECEIVE_CHUNK_MIN + size_of(Receive_Chunk)) + 64 * size_of(Receive_Chunk)
-	testing.expectf(t, allocated <= FB_BUDGET + slack, "allocated %d over the budget and %d", allocated, slack, loc = loc)
+	slack := receive_buffer_slack(unread, streams)
+	testing.expectf(t, allocated <= unread + slack, "allocated %d for %d unread, over the slack %d", allocated, unread, slack, loc = loc)
 }
 
 // One stream left unread holds its 64 KiB window however much its peer
@@ -882,5 +882,44 @@ h2_flow_an_overrun_stream_is_reset :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.rsts[1], 1)
 	testing.expect_value(t, f.rst_code[1], u32(Error_Code.Flow_Control_Error))
 	fb_expect_bounded(t, f, 2)
+	fb_finish(f)
+}
+
+// An application raises SETTINGS_INITIAL_WINDOW_SIZE near 2^31-1: reads grow
+// a stream only as far as MAX_WINDOW_SIZE allows, and the connection goes on;
+// once a stream grew, a raise its growth would push past the maximum is
+// refused (Invalid_Input) instead of ending the connection.
+@(test)
+h2_flow_growth_stays_below_the_maximum_window :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	fb_start(f, FB_BUDGET, 0)
+	near := [1]Setting{{.Initial_Window_Size, u32(MAX_WINDOW_SIZE) - 1000}}
+	_, submitted := connection_submit_settings(&f.c, near[:])
+	testing.expect_value(t, submitted.kind, Error_Kind.None)
+	fb_settle(f)
+	fb_open(f, 1)
+	testing.expect(t, fb_transfer(f, 1, 2 << 20), "the stream was left waiting")
+	receive, _ := connection_stream_receive(&f.c, fb_handle(f, 1))
+	testing.expect(t, receive.size <= MAX_WINDOW_SIZE, "the stream window passed the maximum")
+	testing.expect_value(t, receive.size, MAX_WINDOW_SIZE)
+	testing.expect(t, f.c._state._inbound._terminal.kind == .None, "the connection ended")
+
+	g := new(Fb, rt.heap_allocator())
+	defer free(g, rt.heap_allocator())
+	fb_start(g, FB_BUDGET, 0)
+	fb_open(g, 1)
+	testing.expect(t, fb_transfer(g, 1, 1 << 20), "the stream was left waiting")
+	grown := g.c._state._runtime[fb_handle(g, 1).slot]._receive_grown
+	testing.expect(t, grown > 0, "the stream did not grow")
+	raise := [1]Setting{{.Initial_Window_Size, u32(MAX_WINDOW_SIZE - grown + 1)}}
+	_, refused := connection_submit_settings(&g.c, raise[:])
+	testing.expect_value(t, refused.kind, Error_Kind.Invalid_Input)
+	fine := [1]Setting{{.Initial_Window_Size, u32(MAX_WINDOW_SIZE - grown)}}
+	_, accepted := connection_submit_settings(&g.c, fine[:])
+	testing.expect_value(t, accepted.kind, Error_Kind.None)
+	fb_settle(g)
+	testing.expect(t, g.c._state._inbound._terminal.kind == .None, "the connection ended")
+	fb_finish(g)
 	fb_finish(f)
 }

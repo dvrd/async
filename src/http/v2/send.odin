@@ -719,6 +719,17 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 		return {kind = .Limit_Exceeded}
 	}
 
+	// A stream's window grew past the initial size while it was read
+	// (receive_credit_read): an initial size that growth would push past
+	// MAX_WINDOW_SIZE is refused.
+	grown := receive_grown_largest(s)
+
+	for entry in entries {
+		if entry.id == .Initial_Window_Size && i64(entry.value) + grown > MAX_WINDOW_SIZE {
+			return {kind = .Invalid_Input}
+		}
+	}
+
 	return {}
 }
 
