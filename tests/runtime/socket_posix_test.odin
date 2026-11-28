@@ -116,3 +116,23 @@ invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) 
 	testing.expect_value(t, probe_error.kind, Error_Kind.System_Error)
 	testing.expect_value(t, probe_error.system_code, i32(posix.Errno.EBADF))
 }
+
+@(test)
+set_close_on_exec_sets_the_flag_once_and_reports_a_bad_descriptor :: proc(t: ^testing.T) {
+	raw, create_error := net.create_socket(.IP4, .TCP)
+	assert(create_error == nil)
+	socket := raw.(net.TCP_Socket)
+	defer net.close(socket)
+	assert(posix.fcntl(posix.FD(socket), .SETFD, i32(0)) == 0)
+
+	testing.expect_value(t, set_close_on_exec(socket).kind, Error_Kind.None)
+	flags := posix.fcntl(posix.FD(socket), .GETFD)
+	testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0)
+	// Setting it again leaves it set.
+	testing.expect_value(t, set_close_on_exec(socket).kind, Error_Kind.None)
+	testing.expect_value(t, posix.fcntl(posix.FD(socket), .GETFD), flags)
+
+	error := set_close_on_exec(net.TCP_Socket(-1))
+	testing.expect_value(t, error.kind, Error_Kind.System_Error)
+	testing.expect_value(t, error.system_code, i32(posix.Errno.EBADF))
+}

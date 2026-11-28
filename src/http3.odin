@@ -1023,12 +1023,17 @@ h3_listener_valid :: proc(l: ^H3_Listener) -> bool {
 	return l != nil && l._self == l
 }
 
-// A close-on-exec duplicate of socket for the runtime to watch.
+// A close-on-exec duplicate of socket for the runtime to watch. It marks the
+// original close-on-exec as well: http/v3 creates it through core:net, which
+// leaves the flag clear on Darwin.
 @(private)
 h3_duplicate :: proc(socket: net.UDP_Socket) -> (net.UDP_Socket, Error) {
 	when ODIN_OS == .Windows {
 		return {}, {kind = .Unsupported}
 	} else {
+		if error := set_close_on_exec(net.TCP_Socket(socket)); error.kind != .None {
+			return {}, error
+		}
 		fd := posix.fcntl(posix.FD(socket), .DUPFD_CLOEXEC, i32(0))
 		if fd < 0 {
 			return {}, {kind = .System_Error, system_code = i32(posix.errno())}

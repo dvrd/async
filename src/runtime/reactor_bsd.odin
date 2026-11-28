@@ -110,6 +110,10 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 		return {kind = .System_Error, system_code = i32(err)}
 	}
 	r.kernel = i32(fd)
+	// A kqueue is not inherited across fork, but it survives an exec.
+	if error := set_close_on_exec(net.TCP_Socket(fd)); error.kind != .None {
+		return error
+	}
 	change := [1]kq.KEvent{{ident = 0, filter = .User, flags = {.Add, .Clear}}}
 	zero: posix.timespec
 	_, result := reactor_kevent(r, change[:], nil, &zero)

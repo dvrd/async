@@ -547,6 +547,7 @@ server_ticket_keys_destroy	alias	tls_api.server_ticket_keys_close
 server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 server_websocket_accept	proc	proc(
+set_close_on_exec	alias	rt.set_close_on_exec
 shutdown	alias	rt.shutdown
 signal_create	alias	signal_api.create
 signal_detach	alias	signal_api.detach

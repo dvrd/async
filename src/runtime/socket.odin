@@ -14,6 +14,8 @@ Socket :: struct {
 
 // adopt consumes the descriptor, including on failure. Register the owning
 // task before adoption, and wake it only after its state/socket is initialized.
+// It does not change the descriptor's close-on-exec flag: a descriptor the
+// caller created keeps the flag the caller gave it (set_close_on_exec sets it).
 adopt :: proc(r: ^Runtime, owner: ^Task, socket: net.TCP_Socket) -> (Socket, Error) {
 	return adopt_socket(r, owner, socket, .Stream)
 }
@@ -91,6 +93,10 @@ listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int =
 	socket, err := net.listen_tcp(endpoint, backlog)
 	if err != nil {
 		return {}, {kind = .Network_Error, network_cause = err}
+	}
+	if error := set_close_on_exec(socket); error.kind != .None {
+		net.close(socket)
+		return {}, error
 	}
 
 	return adopt_socket(r, owner, socket, .Listener)
@@ -195,8 +201,9 @@ wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) ->
 	return err
 }
 
-// accept returns a caller-owned native descriptor. Register a child task and
-// adopt the descriptor into it. Pending has already armed listener readiness.
+// accept returns a caller-owned native descriptor, close-on-exec. Register a
+// child task and adopt the descriptor into it. Pending has already armed
+// listener readiness.
 accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Error) {
 	socket, err := operation_socket(listener, deadline, .Listener, .Read)
 	if err.kind != .None {
@@ -219,6 +226,10 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 
 		if cause != .None {
 			return {}, {kind = .Network_Error, network_cause = cause}
+		}
+		if error := set_close_on_exec(client); error.kind != .None {
+			net.close(client)
+			return {}, error
 		}
 		return client, {}
 	}
@@ -439,6 +450,10 @@ begin_connect :: proc(
 	if error.kind != .None {
 		return {}, error
 	}
+	if cloexec := set_close_on_exec(socket); cloexec.kind != .None {
+		net.close(socket)
+		return {}, cloexec
+	}
 	handle, adopt_error := adopt_socket(r, owner, socket, .Connecting, connect_deadline_ns = deadline.at)
 	if adopt_error.kind != .None {
 		return {}, adopt_error
@@ -619,6 +634,7 @@ Datagram_Socket :: struct {
 MAX_DATAGRAM_PAYLOAD :: 65507 // Fits ordinary IPv4 and IPv6 UDP; no jumbograms.
 
 // Consumes the descriptor even on failure, matching adopt's ownership rule.
+// Like adopt, it leaves the descriptor's close-on-exec flag as the caller set it.
 adopt_udp :: proc(r: ^Runtime, owner: ^Task, socket: net.UDP_Socket) -> (Datagram_Socket, Error) {
 	if r == nil {
 		net.close(socket)
@@ -652,6 +668,11 @@ bind_udp :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint) -> (Datagram
 
 		if cause != nil {
 			return {}, {kind = .Network_Error, network_cause = cause}
+		}
+
+		if error := set_close_on_exec(net.TCP_Socket(socket)); error.kind != .None {
+			net.close(socket)
+			return {}, error
 		}
 
 		if error := net.bind(socket, endpoint); error != .None {

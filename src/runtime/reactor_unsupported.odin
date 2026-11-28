@@ -23,6 +23,11 @@ reactor_kernel_wait :: proc(_: ^Reactor, _: []Ready_Event, _: time.Duration) -> 
 }
 reactor_kernel_destroy :: proc(_: ^Reactor) {}
 
+// set_close_on_exec has nothing to mark without a reactor backend.
+set_close_on_exec :: proc(_: net.TCP_Socket) -> Error {
+	return {}
+}
+
 socket_send_once :: proc(_: net.TCP_Socket, _: []byte) -> (int, Error) {
 	return 0, {kind = .Unsupported}
 }

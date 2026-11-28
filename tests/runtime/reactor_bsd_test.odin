@@ -40,6 +40,9 @@ kqueue_interrupt_ends_a_wait_without_reporting_an_event :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.None)
 	testing.expect(t, r.kernel >= 0)
+	// The kqueue does not survive an exec.
+	flags := posix.fcntl(posix.FD(r.kernel), .GETFD)
+	testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0, "kqueue: FD_CLOEXEC clear")
 	events: [128]Ready_Event
 	count, error := reactor_kernel_wait(&r, events[:], 0)
 	testing.expect_value(t, count, 0)

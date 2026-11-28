@@ -2,9 +2,21 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (v0.5.2)
+## Unreleased (v0.6.0)
 
-The last release is `v0.5.1`. The sections down to the `v0.5.1` heading landed after it, so a consumer moving its pin from `v0.5.1` to the next release needs those. They carry no breaking change, so the next release is `v0.5.2`.
+The last release is `v0.5.2`. The sections down to the `v0.5.2` heading landed after it, so a consumer moving its pin from `v0.5.2` to the next release needs those.
+
+### Sockets the library creates are close-on-exec (plan 074)
+
+A behaviour change, and one new root name (`set_close_on_exec`).
+
+| Before | Now |
+| --- | --- |
+| `listen`, `accept`, `begin_connect` (and so every dial of the unified client) and `bind_udp` (and so the DNS resolver's queries) left the descriptor's close-on-exec flag as core:net created it: clear on Darwin for all of them, and clear on Linux for an accepted connection. A child process started with exec inherited those sockets and held their ports and connections open until it exited. A host could set the flag on the sockets it saw (its listener, its accepted connections), not on those async dialed for it | Each of them sets `FD_CLOEXEC` right after creating or accepting the descriptor; failing to set it fails the call with `.System_Error` and closes the descriptor. The HTTP/3 listener and client mark their UDP socket too, and the Darwin reactor its kqueue. `adopt` and `adopt_udp` do not change a descriptor the caller created: it keeps the flag the caller gave it, so a host that hands a descriptor to a child keeps doing so. `set_close_on_exec(socket)` (new, `runtime.set_close_on_exec` below the root) sets the flag on any descriptor; a host that already sets it on its own listener and accepted sockets may keep or drop that code. Hosts check: a process that relied on a child inheriting a socket from `listen` or `accept` (a restart that passes the listener to a new process) now clears the flag itself before the exec. The flag is set after the call, not atomically: a fork followed by exec on another thread in that window still inherits the descriptor |
+
+## v0.5.2
+
+`v0.5.2` carries every section below, down to the `v0.5.1` heading, so a consumer moving its pin from `v0.5.1` to `v0.5.2` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
 ### An HTTP/1.1 upload sends its head before the body and sees an early final response (plan 072)
 
