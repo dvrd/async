@@ -270,10 +270,11 @@ h2_client_facade_fills_data_frames :: proc(t: ^testing.T) {
 
 H2F_BIG :: 16 << 20
 // The TLS records a 16 MiB transfer may take toward its receiver: 1024 full
-// ones carry the payload, and margin over the 1085 measured for the headers,
-// control frames and the records a write ends before the next frame is
-// queued.
-H2F_RECORDS :: 1200
+// ones carry the payload; the headers, control frames and the records a write
+// ends before the next frame is queued made 1043 to 1099 more on macOS and up
+// to 1158 in a Linux container, and 1300 leaves a margin over that, far below
+// the 2058 to 2063 of a write per header and per payload.
+H2F_RECORDS :: 1300
 // The transfers' timeouts. The facades' defaults (a 5 s response_timeout
 // bounds a stalled write, a 10 s settings_timeout the SETTINGS ACK) assume a
 // peer that keeps up; on a loaded machine, or under the address sanitizer, a
@@ -535,10 +536,10 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 	// bytes of plaintext, and each write the Stream submits ends one. The
 	// driver writes the queued frames together and the Stream packs them into
 	// its 16 KiB staging buffer, so a frame's header rides in the record of the
-	// payload before it: about one full record per 16 KiB (1043 to 1085
-	// measured, 2058 to 2063 with a write per header and per payload). That
-	// needs frames queued behind the one being written, which the receiver's
-	// batched WINDOW_UPDATEs and the facades' one frame of lookahead give.
+	// payload before it: about one full record per 16 KiB (see H2F_RECORDS).
+	// That needs frames queued behind the one being written, which the
+	// receiver's batched WINDOW_UPDATEs and the facades' one frame of
+	// lookahead give.
 	// Each direction is counted alone, so the receiver's WINDOW_UPDATEs, which
 	// go the other way, are not in the count.
 	for exchanges in ([]H2F_Exchanges{.Get, .Post}) {
