@@ -1107,8 +1107,8 @@ client_start_open :: proc(
 	if !client_write_hello(c) {
 		return false
 	}
-	socket, serr := net.make_unbound_udp_socket(net.family_from_endpoint(address))
-	if serr != nil {
+	socket, opened := udp_socket_open(net.family_from_endpoint(address))
+	if !opened {
 		return client_fail(c, .Network, "socket")
 	}
 	if policy := net.udp_disable_fragmentation(socket, net.family_from_endpoint(address));

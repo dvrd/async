@@ -9,6 +9,7 @@ import "shared:async/tls"
 import "shared:async/quic/conn"
 import "core:time"
 import credential_store "shared:async/tls/credentials/store"
+import async_runtime "shared:async/runtime"
 
 Handshake_ACK :: struct {
 	largest, minimum, count: u64,
@@ -1022,6 +1023,24 @@ Pending_Datagram :: struct {
 	eliciting: bool,
 }
 
+// udp_socket_open creates an unbound UDP socket of family that is
+// close-on-exec, so a child process started with exec does not inherit it.
+// core:net creates sockets without the flag on Darwin; the flag is set after
+// the call, so a fork+exec on another thread in between still inherits the
+// descriptor. False when either step fails; the socket is then closed.
+udp_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, bool) {
+	socket, error := net.make_unbound_udp_socket(family)
+	if error != nil {
+		return {}, false
+	}
+	if async_runtime.set_close_on_exec(net.TCP_Socket(socket)).kind != .None {
+		net.close(socket)
+		return {}, false
+	}
+
+	return socket, true
+}
+
 udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 	if pending.n == 0 {
 		return true
@@ -1120,9 +1139,9 @@ client_migrate :: proc(c: ^Client) -> Client_Error {
 		local.address = net.IP6_Any
 	}
 
-	socket, se := net.make_unbound_udp_socket(family)
+	socket, opened := udp_socket_open(family)
 
-	if se != nil {
+	if !opened {
 		return .Network
 	}
 

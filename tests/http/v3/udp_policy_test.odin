@@ -1,6 +1,7 @@
 package http3
 
 import "core:net"
+@(require) import "core:sys/posix"
 import "core:testing"
 import credential_store "shared:async/tls/credentials/store"
 
@@ -23,6 +24,7 @@ h3_listener_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T)
 		defer listener_close(listener)
 		family := net.family_from_endpoint(endpoint)
 		testing.expect_value(t, net.udp_fragmentation_policy(listener.socket, family).status, .Configured)
+		testing.expectf(t, udp_close_on_exec(listener.socket), "the listener's %v socket is close-on-exec", family)
 		live := new(Live)
 		defer free(live)
 		live.config = {
@@ -34,5 +36,29 @@ h3_listener_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T)
 		assert(opened)
 		defer live_close(live)
 		testing.expect_value(t, net.udp_fragmentation_policy(live.socket, family).status, .Configured)
+		testing.expectf(t, udp_close_on_exec(live.socket), "the standalone %v socket is close-on-exec", family)
+	}
+}
+
+// Whether socket is close-on-exec (FD_CLOEXEC), so a child process started
+// with exec does not inherit it. Every UDP socket the capsule creates is.
+udp_close_on_exec :: proc(socket: net.UDP_Socket) -> bool {
+	when ODIN_OS == .Windows {
+		return true
+	} else {
+		flags := posix.fcntl(posix.FD(socket), .GETFD)
+		return flags >= 0 && flags & posix.FD_CLOEXEC != 0
+	}
+}
+
+@(test)
+udp_socket_open_marks_the_socket_close_on_exec :: proc(t: ^testing.T) {
+	for family in ([?]net.Address_Family{.IP4, .IP6}) {
+		socket, opened := udp_socket_open(family)
+		if !testing.expectf(t, opened, "a %v socket", family) {
+			continue
+		}
+		testing.expectf(t, udp_close_on_exec(socket), "the %v socket is close-on-exec", family)
+		net.close(socket)
 	}
 }

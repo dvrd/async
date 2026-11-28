@@ -526,9 +526,9 @@ live_listen :: proc(state: ^Live) -> (port: int, ok: bool) {
 		return 0, false
 	}
 
-	socket, serr := net.make_unbound_udp_socket(net.family_from_endpoint(state.config.endpoint))
+	socket, opened := udp_socket_open(net.family_from_endpoint(state.config.endpoint))
 
-	if serr != nil {
+	if !opened {
 		die(state, "socket")
 		return 0, false
 	}
@@ -2418,9 +2418,9 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	}
 
 	s.touched = touched
-	fd, e := net.make_unbound_udp_socket(net.family_from_endpoint(s.config.endpoint))
+	fd, opened := udp_socket_open(net.family_from_endpoint(s.config.endpoint))
 
-	if e != nil {
+	if !opened {
 		listener_close(s)
 		return 0, false
 	}
