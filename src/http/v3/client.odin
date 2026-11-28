@@ -3319,8 +3319,10 @@ Connect_Stream :: struct {
 	app_done, dropped:                                            bool,
 	// The peer's RESET_STREAM error code, once it reset the stream: on a
 	// client tunnel cancelled is set then too; a server tunnel sees it in the
-	// resume that follows the reset. Kept here: the transport forgets the
-	// stream once it is reaped.
+	// resume that follows the reset. A server tunnel that the client's
+	// STOP_SENDING ended before its RESET_STREAM arrived keeps the
+	// STOP_SENDING's code (a client's reset sends both, with one code). Kept
+	// here: the transport forgets the stream once it is reaped.
 	reset_code:                                                   Maybe(u64),
 	// The peer opened this stream or has sent on it.
 	peer_known:                                                   bool,
@@ -3606,9 +3608,15 @@ extended_release :: proc(s: ^Live, slot: ^In_Stream) {
 	endpoint.dropped = true
 
 	// The client's reset ends a tunnel here: its code is kept for the last
-	// resume below, as a client tunnel keeps the server's.
+	// resume below, as a client tunnel keeps the server's. A client that
+	// resets a tunnel also asks the server to stop sending, with the same
+	// code, and its STOP_SENDING can arrive in a datagram before its
+	// RESET_STREAM: the tunnel then ends on the STOP_SENDING, whose code is
+	// kept instead.
 	if code, reset := conn.receive_reset_error(&s.transport, slot.id); reset {
 		endpoint.reset_code = code
+	} else if stop_code, stopped := conn.receive_stop_error(&s.transport, slot.id); stopped {
+		endpoint.reset_code = stop_code
 	}
 
 	if !slot.request.completed {
