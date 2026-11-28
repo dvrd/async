@@ -106,6 +106,70 @@ send_reports_progress_then_pending_when_the_peer_stops_reading :: proc(t: ^testi
 }
 
 @(test)
+send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
+	client, peer, valid := posix_pair(t)
+
+	if !valid {
+		return
+	}
+
+	defer net.close(client)
+	defer net.close(peer)
+	head, body := "head", "body!"
+	parts := [5][]u8{{}, transmute([]u8)head, nil, transmute([]u8)body, {}}
+	count, error := socket_send_parts_once(client, parts[:])
+	testing.expect_value(t, count, 9)
+	testing.expect_value(t, error.kind, Error_Kind.None)
+	letters := "abcdefghijklmnopqrst"
+	many: [20][]u8
+	for &part, i in many {
+		part = transmute([]u8)(letters[i:i + 1])
+	}
+	count, error = socket_send_parts_once(client, many[:])
+	testing.expect_value(t, count, WRITE_PARTS_MAX)
+	testing.expect_value(t, error.kind, Error_Kind.None)
+	none := [2][]u8{}
+	count, error = socket_send_parts_once(client, none[:])
+	testing.expect(t, count == 0 && error.kind == .None)
+
+	got: [25]u8
+	have := 0
+	for have < len(got) {
+		n, received := net.recv_tcp(peer, got[have:])
+		if received != nil || n <= 0 {
+			break
+		}
+		have += n
+	}
+	testing.expect_value(t, string(got[:have]), "headbody!abcdefghijklmnop")
+
+	// The peer never reads, so bounded kernel buffers must fill.
+	chunk := make([]u8, 64 << 10)
+	defer delete(chunk)
+	big := [3][]u8{chunk[:9], chunk, chunk[:100]}
+	pending := false
+	for _ in 0 ..< 4096 {
+		count, error = socket_send_parts_once(client, big[:])
+
+		if error.kind == .Pending {
+			pending = true
+			testing.expect_value(t, count, 0)
+			break
+		}
+
+		if !testing.expect_value(t, error.kind, Error_Kind.None) || !testing.expect(t, count > 0) {
+			break
+		}
+	}
+
+	testing.expect(t, pending)
+	count, error = socket_send_parts_once(net.TCP_Socket(-1), parts[:])
+	testing.expect_value(t, count, 0)
+	testing.expect_value(t, error.kind, Error_Kind.System_Error)
+	testing.expect_value(t, error.system_code, i32(posix.Errno.EBADF))
+}
+
+@(test)
 invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) {
 	count, error := socket_send_once(net.TCP_Socket(-1), {1})
 	testing.expect_value(t, count, 0)

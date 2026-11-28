@@ -263,6 +263,59 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 	if s.kind == .TCP {
 		return write(s._socket, data, deadline)
 	}
+	if error := stream_tls_write_ready(s, len(data), deadline); error.kind != .None || len(data) == 0 {
+		return 0, error
+	}
+	t := s._tls
+	n := copy(t.outgoing, data)
+
+	return stream_tls_submit_write(s, n)
+}
+
+// Writes a prefix of the concatenation of parts, in order, and returns its
+// length, which may end inside a part; empty parts are skipped. One call
+// sends what it can at once: over TCP one system call (write_parts, sendmsg
+// with up to WRITE_PARTS_MAX parts, nothing copied), so a frame's header and
+// its payload leave together; over TLS the parts are copied into the
+// Stream's staging buffer (Stream_Config.staging_bytes) up to its size and go
+// out as one write, so small parts share a record with their neighbours
+// instead of each ending one. Otherwise as stream_write: .Pending means no
+// byte could be accepted yet, the parts are borrowed only during the call,
+// and after stream_connection it returns .Not_Initialized.
+stream_write_parts :: proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (int, Error) {
+	if error := stream_io_check(s, deadline); error.kind != .None {
+		return 0, error
+	}
+	if s._phase != .Open {
+		return 0, stream_phase_error(s)
+	}
+	if s.kind == .TCP {
+		return write_parts(s._socket, parts, deadline)
+	}
+	total := 0
+	for part in parts {
+		total += len(part)
+	}
+	if error := stream_tls_write_ready(s, total, deadline); error.kind != .None || total == 0 {
+		return 0, error
+	}
+	t := s._tls
+	n := 0
+	for part in parts {
+		n += copy(t.outgoing[n:], part)
+		if n == len(t.outgoing) {
+			break
+		}
+	}
+
+	return stream_tls_submit_write(s, n)
+}
+
+// Whether a TLS Stream can take a write of size bytes now: collects the write
+// that completed, reports a failed one, and is .Pending (or .Timeout past
+// deadline) while one is in flight. Nothing to write is always ready.
+@(private)
+stream_tls_write_ready :: proc(s: ^Stream, size: int, deadline: Deadline) -> Error {
 	t := s._tls
 
 	if t.write_done {
@@ -273,18 +326,25 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 	}
 	if t.write_error != nil {
 		stream_note_tls(s)
-		return 0, stream_net_error(s, t.write_error)
+		return stream_net_error(s, t.write_error)
 	}
-	if len(data) == 0 {
-		return 0, {}
+	if size == 0 {
+		return {}
 	}
 	if t.write_started {
 		if deadline_expired(s._runtime, deadline) {
-			return 0, {kind = .Timeout}
+			return {kind = .Timeout}
 		}
-		return 0, {kind = .Pending}
+		return {kind = .Pending}
 	}
-	n := copy(t.outgoing, data)
+
+	return {}
+}
+
+// Submits the first n bytes of the TLS Stream's outgoing buffer as one write.
+@(private)
+stream_tls_submit_write :: proc(s: ^Stream, n: int) -> (int, Error) {
+	t := s._tls
 
 	if error := net.async_write(stream_engine(s), &t.write, t.outgoing[:n]); error != nil {
 		t.write_error = error

@@ -290,6 +290,23 @@ test_receive_window_total :: proc(capture: ^Test_Receive_Capture, role: Role, id
 	return result
 }
 
+// The credit a window has handled: refunded in WINDOW_UPDATEs on capture, or
+// held until it reaches half the window (control_credit_threshold). id 0 is
+// the connection window; a stream's held credit counts while it is open.
+test_receive_credit_total :: proc(c: ^Connection, capture: ^Test_Receive_Capture, role: Role, id: u32) -> u64 {
+	held := i64(0)
+
+	if id == 0 {
+		held = c._state._inbound._receive_held
+	} else if handle, found := stream_map_find(&c._state._streams, id); found {
+		if runtime := receive_runtime(c._state, handle); runtime != nil {
+			held = runtime._receive_held
+		}
+	}
+
+	return test_receive_window_total(capture, role, id) + u64(held)
+}
+
 @(test)
 h2_receive_engine :: proc(t: ^testing.T) {
 	for role in Role {
@@ -364,9 +381,11 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	assert(connection_consume(&connection, capture.data_owner.consumption, 3).kind == .None)
 	result = test_receive_drive(t, &connection, &capture, nil)
 	testing.expect_value(t, result.error.kind, .None)
-	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(7))
-	testing.expect_value(t, test_receive_window_total(&capture, .Server, 1), u64(7))
-	// Credit is already returned, while the full seven-byte padded backing and
+	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 0), u64(7))
+	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(7))
+	// Below half a window the credit is held, not yet written.
+	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(0))
+	// Credit is already handled, while the full seven-byte padded backing and
 	// stream lifetime are still retained by the independently taken owner.
 	bytes, live := incoming_data_bytes(&capture.data_owner)
 	testing.expect(t, live && string(bytes) == "abc")
@@ -403,8 +422,8 @@ h2_receive_padding_without_body_slots :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error.kind, .None)
 	testing.expect_value(t, capture.data, 0)
 	testing.expect_value(t, capture.resets, 0)
-	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(4))
-	testing.expect_value(t, test_receive_window_total(&capture, .Server, 1), u64(4))
+	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 0), u64(4))
+	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(4))
 	pool, valid := detached_pool_stats(connection._state._pool)
 	testing.expect(t, valid && pool.data_used == 0 && pool.backing_bytes == 0)
 	ending: Test_Receive_Wire
@@ -735,8 +754,8 @@ h2_receive_refused_stream_data :: proc(t: ^testing.T) {
 	result := test_receive_drive(t, &connection, &capture, wire.bytes[:wire.n])
 	testing.expect_value(t, result.error.kind, .None)
 	testing.expect(t, capture.terminals == 0 && capture.headers == 0 && capture.data == 0)
-	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(3))
-	testing.expect_value(t, test_receive_window_total(&capture, .Server, 1), u64(0))
+	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 0), u64(3))
+	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(0))
 	assert(connection_destroy(&connection).kind == .None)
 }
 
@@ -764,8 +783,8 @@ h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 		testing.expect(t, result.status != .Backpressure && result.consumed == wire.n)
 		testing.expect(t, capture.resets == 1 && capture.last_reset == .Cancel)
 		testing.expect(t, capture.headers == 2 && capture.data == 0 && capture.terminals == 0)
-		testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(3))
-		testing.expect_value(t, test_receive_window_total(&capture, .Server, 1), u64(0))
+		testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 0), u64(3))
+		testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(0))
 		assert(connection_destroy(&connection).kind == .None)
 	}
 }

@@ -7,6 +7,9 @@ import budget "budget"
 import http "http"
 import hpack "http/hpack"
 import http2 "http/v2"
+import "base:runtime"
+import "core:log"
+import owned "owned"
 
 @(test)
 h2_server_default_limits_are_valid :: proc(t: ^testing.T) {
@@ -407,4 +410,270 @@ h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, error.kind, Error_Kind.Closed)
 	testing.expect(t, !peer, "not marked as the peer's reset")
+}
+
+// How the facades' send gate shares the send pool among many streams: a
+// server engine with H2_SERVER_DEFAULT_LIMITS (64 chunks, 1 MiB), a peer that
+// opened every window wide and sent 64 requests, and 64 responses of 8
+// chunks each queued round-robin while the socket takes 256 KiB a round.
+H2_Pool_Rule :: enum {
+	// connection_stream_output_pending: one chunk per stream (a6b7129).
+	One,
+	// A second chunk whenever one frame is queued (1d4fb27).
+	Always_Ahead,
+	// h2_output_room: a second chunk only while the pool keeps room for
+	// every active stream's first.
+	Gate,
+}
+
+H2_Pool_Result :: struct {
+	refused, rounds, latest_first: int,
+	// Refusals although Stream_Output.room said the pool had room.
+	room_refused:                  int,
+	finished:                      bool,
+}
+
+h2_pool_frame :: proc(wire: ^[dynamic]u8, kind, flags: u8, stream: u32, payload: []u8) {
+	n := len(payload)
+	header := [9]u8{u8(n >> 16), u8(n >> 8), u8(n), kind, flags, u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream)}
+	append(wire, ..header[:])
+	append(wire, ..payload)
+}
+
+// The peer's side of h2_pool_simulate: what the server wrote, parsed as it
+// arrives, and the PING acknowledgements owed (the engine waits for one
+// before it retires a stream that closed with grace).
+H2_Pool_Peer :: struct {
+	out:    [dynamic]u8,
+	parsed: int,
+	inbox:  [dynamic]u8,
+	at:     int,
+}
+
+h2_pool_answer :: proc(p: ^H2_Pool_Peer) {
+	for p.parsed + 9 <= len(p.out) {
+		b := p.out[p.parsed:]
+		n := int(b[0]) << 16 | int(b[1]) << 8 | int(b[2])
+		if p.parsed + 9 + n > len(p.out) {
+			break
+		}
+		if b[3] == 6 && b[4] & 1 == 0 {
+			h2_pool_frame(&p.inbox, 6, 1, 0, b[9:9 + n])
+		}
+		p.parsed += 9 + n
+	}
+	// Only the unparsed tail is kept.
+	if p.parsed > 1 << 20 {
+		remove_range(&p.out, 0, p.parsed)
+		p.parsed = 0
+	}
+}
+
+// Frames the queued output, writes up to budget octets of it, and feeds the
+// peer's answers.
+h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
+	defer {
+		h2_pool_answer(p)
+		if p.at < len(p.inbox) {
+			fed := http2.connection_feed(c, p.inbox[p.at:], 1 << 20)
+			assert(fed.error.kind == .None)
+			p.at += fed.consumed
+		}
+	}
+	written := 0
+	for _ in 0 ..< 100000 {
+		flushed := http2.connection_flush(c, 1 << 20)
+		assert(flushed.error.kind == .None)
+		_ = http2.connection_lifecycle(c, 1 << 20)
+		parts: [16][]u8
+		token, count := http2.connection_output_gather(c, parts[:])
+		if count == 0 {
+			if flushed.status != .Yield {
+				return
+			}
+			continue
+		}
+		lent := 0
+		for part in parts[:count] {
+			lent += len(part)
+		}
+		n := min(lent, budget - written)
+		left := n
+		for part in parts[:count] {
+			k := min(left, len(part))
+			append(&p.out, ..part[:k])
+			left -= k
+		}
+		assert(http2.connection_output_advance(c, token, n).kind == .None)
+		written += n
+		if written >= budget {
+			return
+		}
+	}
+}
+
+h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_Result) {
+	CHUNKS :: 8
+	CHUNK :: 16384
+	DRAIN :: 256 << 10
+	heap := runtime.heap_allocator()
+	c: http2.Connection
+	// The facade's engine options; every stream's metadata up front, as the
+	// facade reserves it on demand.
+	options := http2.Engine_Options {
+		max_stream_capacity = 2 * STREAMS,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = H2_SERVER_DEFAULT_LIMITS,
+		initial_stream_capacity = 2 * STREAMS,
+	}
+	assert(http2.connection_init(&c, config, options, heap).kind == .None)
+	defer assert(http2.connection_destroy(&c).kind == .None)
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	h2_pool_frame(&wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	block := [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+	for i in 0 ..< STREAMS {
+		h2_pool_frame(&wire, 1, 5, u32(1 + 2 * i), block[:])
+	}
+	handles: [STREAMS]http2.Stream_Handle
+	opened := 0
+	at := 0
+	for _ in 0 ..< 10000 {
+		fed := http2.connection_feed(&c, wire[at:], 1 << 20)
+		assert(fed.error.kind == .None)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&c)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handles[(event.wire_stream_id - 1) / 2] = event.stream
+				opened += 1
+			}
+			assert(http2.connection_event_release(&c, view.token).kind == .None)
+		}
+		h2_pool_drain(&c, &peer, 1 << 30)
+		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened == STREAMS)
+	fields := [1]hpack.Field{{":status", "200", false}}
+	for handle in handles {
+		for {
+			sent := http2.connection_send_headers(&c, handle, fields[:], false)
+			if sent.kind == .None {
+				break
+			}
+			assert(sent.kind == .Limit_Exceeded)
+			h2_pool_drain(&c, &peer, 1 << 30)
+		}
+	}
+	h2_pool_drain(&c, &peer, 1 << 30)
+	data: [CHUNK]u8
+	left: [STREAMS]int
+	first: [STREAMS]int
+	reaped: [STREAMS]bool
+	for i in 0 ..< STREAMS {
+		left[i], first[i] = CHUNKS, -1
+	}
+	for round in 0 ..< 10000 {
+		done := true
+		for k in 0 ..< STREAMS {
+			i := (k + round) % STREAMS
+			if left[i] == 0 {
+				continue
+			}
+			done = false
+			output, ok := http2.connection_stream_output(&c, handles[i])
+			assert(ok)
+			allowed := output.chunks == 0 && !output.end
+			switch rule {
+			case .One:
+				allowed = allowed && output.frames == 0
+			case .Always_Ahead:
+				allowed = allowed && output.frames <= 1
+			case .Gate:
+				allowed = h2_output_room(output)
+			}
+			if !allowed {
+				continue
+			}
+			chunk, made := owned.copy_bounded(data[:], CHUNK, heap)
+			assert(made.kind == .None)
+			sent := http2.connection_send_data(&c, handles[i], &chunk, left[i] == 1)
+			if sent.kind == .Limit_Exceeded {
+				owned.destroy(&chunk)
+				result.refused += 1
+				if output.room {
+					result.room_refused += 1
+				}
+				continue
+			}
+			assert(sent.kind == .None)
+			left[i] -= 1
+			if first[i] < 0 {
+				first[i] = round
+			}
+		}
+		h2_pool_drain(&c, &peer, DRAIN)
+		// As the facade does (h2_driver_reap): a stream that ended both ways
+		// gives its metadata back.
+		for i in 0 ..< STREAMS {
+			if left[i] == 0 && !reaped[i] && http2.connection_reap(&c, handles[i]).kind != .Invalid_State {
+				reaped[i] = true
+			}
+		}
+		result.rounds = round + 1
+		if done {
+			result.finished = true
+			break
+		}
+	}
+	for f in first {
+		result.latest_first = max(result.latest_first, f)
+	}
+	h2_pool_drain(&c, &peer, 1 << 30)
+
+	return
+}
+
+// 64 streams sending at once under the default limits: with the gate every
+// stream gets its first chunk as early as with one chunk per stream, none is
+// refused for the pool's limits more often, and all finish in as many
+// rounds; queueing a second chunk unconditionally (1d4fb27) takes the room
+// later streams need (27 refusals and 35 rounds against 0 and 31 when this
+// was written).
+@(test)
+h2_send_gate_keeps_room_for_every_stream :: proc(t: ^testing.T) {
+	one := h2_pool_simulate(.One, 64)
+	ahead := h2_pool_simulate(.Always_Ahead, 64)
+	gate := h2_pool_simulate(.Gate, 64)
+	log.infof("one chunk per stream: %v", one)
+	log.infof("always a second chunk: %v", ahead)
+	log.infof("the gate: %v", gate)
+	testing.expect(t, one.finished && gate.finished)
+	testing.expect(t, gate.refused <= one.refused, "the gate is refused more often than one chunk per stream")
+	testing.expect(t, gate.latest_first <= one.latest_first, "a stream waited longer for its first chunk")
+	testing.expect(t, gate.rounds <= one.rounds, "the gate took more rounds")
+	// What the client's and a tunnel's readiness report: room means the
+	// chunk is taken.
+	for result in ([3]H2_Pool_Result{one, ahead, gate}) {
+		testing.expect_value(t, result.room_refused, 0)
+	}
 }

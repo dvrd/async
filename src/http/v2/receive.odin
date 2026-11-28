@@ -64,6 +64,16 @@ Receive_State :: struct {
 	_credit:                                                                           Credit_Transaction,
 	_receive_window, _send_window:                                                     i64,
 	_discard_credit:                                                                   u64,
+	// Consumed connection credit not yet returned in a WINDOW_UPDATE: it goes
+	// out once it reaches half the connection's window (control_credit_step).
+	_receive_held:                                                                     i64,
+	// The raise of the connection window past 65535 at the start, which goes
+	// out at once whatever its size.
+	_window_raise:                                                                     bool,
+	// Held credit may be due without new credit (control_credit_due): a
+	// stream's window shrank (SETTINGS_INITIAL_WINDOW_SIZE), or DATA lowered
+	// what the peer may still send. The windows whose credit is due return it.
+	_held_sweep:                                                                       bool,
 	_reset:                                                                            Receive_Reset,
 	_frame_error:                                                                      Error,
 	// The frame being received is the one that reset its stream, and so the
@@ -91,6 +101,7 @@ inbound_init :: proc(s: ^Connection_State) -> Error {
 	// larger window goes out as one stream-0 WINDOW_UPDATE once output has room.
 	if w := receive_window_effective(s._config.limits); w > INITIAL_WINDOW_SIZE {
 		r._discard_credit += u64(w - INITIAL_WINDOW_SIZE)
+		r._window_raise = true
 	}
 	r._send_window = INITIAL_WINDOW_SIZE
 	r._peer_goaway_cutoff = MAX_STREAM_ID
@@ -810,6 +821,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		runtime._handle = handle
 		runtime._send_window = i64(s._peer.initial_window_size)
 		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
+		runtime._receive_held = 0
 		runtime._receive_message, _ = message_init(.Request, "", .Receive)
 		lifetime, witness, admission := stream_lifetime_create_tracked(&s._resources, true)
 
@@ -882,6 +894,10 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		r._receive_window = next
 		r._frame_connection_charged = true
+		// Held credit may be due now that the peer's window is smaller.
+		if control_connection_due(s) {
+			r._held_sweep = true
+		}
 		return {work_used = 1, status = .Yield}
 	}
 
@@ -953,6 +969,9 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		runtime._receive_window = next
 		r._frame_stream_charged = true
+		if runtime._receive_held > 0 && control_stream_due(s, runtime) {
+			r._held_sweep = true
+		}
 		payload, _ := data_payload_decode({r._header, r._scratch[:int(r._header.length)]})
 
 		// Content this endpoint can never hold fails its stream now, while the
@@ -1503,6 +1522,9 @@ Output_State :: struct {
 	_generation, _group:              u64,
 	_borrowed, _generation_exhausted: bool,
 	_token:                           Output_Token,
+	// The bytes the live borrow lent, from the head entry on: the view of
+	// connection_output_front, or every part of connection_output_gather.
+	_lent:                            int,
 	_submission:                      Control_Submission_State,
 }
 control_init :: proc(output: ^Output_State, capacity, slot_bytes: int, allocator: mem.Allocator) -> Error {
@@ -1620,8 +1642,98 @@ connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 	}
 
 	entry := &output._entries[output._head]
+	// An advance takes at most the last view lent, this one, even after a
+	// gather lent more under the same borrow.
+	view := output_entry_rest(entry)
+	output._lent = min(output._lent, len(view)) if output._lent > 0 else len(view)
 
-	return {output._token, output_entry_rest(entry)}, true
+	return {output._token, view}, true
+}
+
+// The most parts connection_output_gather lends at once; parts beyond it stay
+// unfilled.
+OUTPUT_GATHER_PARTS :: 32
+
+// Lends the queued output as parts, in wire order across frames, so a caller
+// can write several frames, and a DATA frame's header and payload, in one call
+// (a vectored write, or one TLS record): each part is contiguous wire bytes, a
+// whole control frame, a DATA frame's 9-byte header or its payload, or what is
+// left of one after a partial write. It fills parts[0:count], at most
+// OUTPUT_GATHER_PARTS of them, and returns the borrow's token and count; zero
+// when nothing is queued, parts is empty or the generations are exhausted (as
+// connection_output_front reports), and then nothing is borrowed.
+//
+// The borrow is the one connection_output_front takes: at most one at a time,
+// a repeated gather (or front) while borrowed returns the same bytes and token
+// (pass the same number of parts), and connection_output_advance ends it,
+// taking n bytes across the parts. Frames queued after the borrow began are
+// not lent until the next one. The parts point into the connection and its
+// queued chunks: they are valid until that advance.
+connection_output_gather :: proc(c: ^Connection, parts: [][]u8) -> (Output_Token, int) {
+	if !connection_valid(c) || c._busy || len(parts) == 0 {
+		return {}, 0
+	}
+
+	output := &c._state._output
+
+	if output._count == 0 {
+		return {}, 0
+	}
+
+	limit := min(len(parts), OUTPUT_GATHER_PARTS)
+
+	if output._borrowed {
+		// The same bytes, cut where the last view lent ended; an advance takes
+		// at most what this call lends.
+		count, lent := output_gather_fill(output, parts[:limit], output._lent)
+		output._lent = lent
+		return output._token, count
+	}
+
+	if output._generation == max(u64) {
+		output._generation_exhausted = true
+		return {}, 0
+	}
+
+	output._generation += 1
+	output._borrowed = true
+	output._token = {c._state._streams._owner_id, output._generation, u32(output._head)}
+	count, lent := output_gather_fill(output, parts[:limit], max(int))
+	output._lent = lent
+
+	return output._token, count
+}
+
+// Fills parts with the queued output from the head entry on, at most limit
+// bytes (the last part is cut there); returns how many parts and bytes.
+output_gather_fill :: proc(output: ^Output_State, parts: [][]u8, limit: int) -> (count, total: int) {
+	for i in 0 ..< output._count {
+		entry := &output._entries[(output._head + i) % len(output._entries)]
+		pieces := [2][]u8{}
+
+		if entry.offset < len(entry.wire) {
+			pieces = {entry.wire[entry.offset:], entry.tail}
+		} else {
+			pieces[0] = entry.tail[entry.offset - len(entry.wire):]
+		}
+
+		for piece in pieces {
+			if len(piece) == 0 {
+				continue
+			}
+
+			if count == len(parts) || total == limit {
+				return
+			}
+
+			n := min(len(piece), limit - total)
+			parts[count] = piece[:n]
+			count += 1
+			total += n
+		}
+	}
+
+	return
 }
 
 // The bytes of entry still to write, up to the end of its current part: the
@@ -1676,9 +1788,21 @@ output_hold_body :: proc(output: ^Output_State, stream: Stream_Handle, body: ^Ow
 	return false
 }
 
-// n denotes local transport acceptance, not remote processing. Every successful
-// advance ends the borrow, including n0. Partial progress retains exact bytes;
-// the next front returns a fresh generation. Errors preserve the owner/view.
+// What a written entry still owns, disposed once the advance is done with the
+// ring.
+Output_Disposal :: struct {
+	backing:           Owned_Buffer,
+	lifetime, related: ^Stream_Lifetime,
+}
+
+// n denotes local transport acceptance, not remote processing: at most the
+// bytes the borrow lent (the view of connection_output_front, or all the parts
+// of connection_output_gather), so it may complete several frames. Every
+// successful advance ends the borrow, including n0. Partial progress retains
+// exact bytes; the next front or gather returns a fresh generation. Errors
+// preserve the owner/view. The frames it completes are popped first and what
+// they own (a chunk whose release callback may destroy the connection) is
+// disposed last, in wire order.
 connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -> Error {
 	if !connection_valid(c) || c._busy {
 		return {kind = .Invalid_State}
@@ -1690,27 +1814,41 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 		return {kind = .Invalid_State}
 	}
 
-	entry := &output._entries[output._head]
-
-	if n < 0 || n > len(output_entry_rest(entry)) {
+	if n < 0 || n > output._lent {
 		return {kind = .Invalid_Input}
 	}
 
 	c._state._send.wake = true
-	entry.offset += n
 	output._borrowed = false
 	output._token = {}
+	output._lent = 0
+	// A borrow lends parts of at most OUTPUT_GATHER_PARTS entries.
+	done: [OUTPUT_GATHER_PARTS]Output_Disposal
+	completed := 0
 
-	if entry.offset == len(entry.wire) + len(entry.tail) {
-		backing, lifetime, related := entry.backing, entry._lifetime, entry.related_lifetime
+	for left := n; left > 0; {
+		entry := &output._entries[output._head]
+		rest := len(entry.wire) + len(entry.tail) - entry.offset
+
+		if left < rest {
+			entry.offset += left
+			break
+		}
+
+		left -= rest
+		done[completed] = {entry.backing, entry._lifetime, entry.related_lifetime}
+		completed += 1
 		entry^ = {}
 		output._head = (output._head + 1) % len(output._entries)
 		output._count -= 1
-		// The callback may destroy/free Connection and State. All remaining
-		// owners are local, and no connection/ring access follows disposal.
-		owned_buffer_destroy(&backing)
-		stream_lifetime_release(&lifetime)
-		stream_lifetime_release(&related)
+	}
+
+	// A callback may destroy/free Connection and State. All remaining owners
+	// are local, and no connection/ring access follows disposal.
+	for &disposal in done[:completed] {
+		owned_buffer_destroy(&disposal.backing)
+		stream_lifetime_release(&disposal.lifetime)
+		stream_lifetime_release(&disposal.related)
 	}
 
 	return {}
@@ -1958,6 +2096,11 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			} else {
 				if tx.mode == .Local_ACK {
 					runtime._receive_window += tx.preview.initial_window_delta
+					// A smaller window lowers the threshold the held credit
+					// waits for: it may have reached it already.
+					if tx.preview.initial_window_delta < 0 && runtime._receive_held > 0 {
+						s._inbound._held_sweep = true
+					}
 				} else {
 					runtime._send_window += tx.preview.initial_window_delta
 				}
@@ -2100,6 +2243,9 @@ Credit_Source :: enum {
 	Receipt,
 	Padding,
 	Connection_Discard,
+	// No new credit: the connection or a stream returns what it holds
+	// (_held_sweep).
+	Held,
 }
 Credit_Phase :: enum {
 	Idle,
@@ -2114,9 +2260,103 @@ Credit_Transaction :: struct {
 	stream:                 Stream_Handle,
 	wire_stream_id, amount: u32,
 	lifetime:               ^Stream_Lifetime,
+	// The connection window's first raise: it goes out whatever its size.
+	raise:                  bool,
 }
 control_credit_active :: proc(s: ^Connection_State) -> bool {
-	return s._inbound._credit.phase != .Idle || s._inbound._discard_credit > 0 || s._events._credit_head >= 0
+	return(
+		s._inbound._credit.phase != .Idle ||
+		s._inbound._discard_credit > 0 ||
+		s._events._credit_head >= 0 ||
+		s._inbound._held_sweep \
+	)
+}
+
+// The credit a window returns in one WINDOW_UPDATE: half its size, as
+// nghttp2 does (nghttp2_should_send_window_update), and at least one octet.
+// Consumed credit below it is held, unless unread DATA crowds the window
+// (control_credit_due); a WINDOW_UPDATE per DATA frame made a sender whose
+// receiver keeps up write one frame at a time.
+control_credit_threshold :: proc(window: i64) -> i64 {
+	return max(1, window / 2)
+}
+
+// The connection window this endpoint maintains, the one its WINDOW_UPDATEs
+// return credit to.
+control_connection_window :: proc(s: ^Connection_State) -> i64 {
+	return receive_window_effective(s._config.limits)
+}
+
+// Whether a window returns the credit it holds (pending, consumed and not yet
+// returned) now. remaining is what the peer may still send into it: the
+// window less the DATA received and not yet credited back, which is the DATA
+// the application has not consumed (unread) plus pending. window is the
+// window's size, frame the largest DATA payload this endpoint accepts.
+//
+// The batch is half the window (control_credit_threshold). Alone that rule
+// can strand a reader: when unread DATA, of other streams or of this one,
+// takes more than half the window, the peer runs out of window while pending
+// is still below half, and nothing is returned. So pending also goes back
+// once remaining fell below the threshold and pending is at least one frame
+// (or the threshold, if smaller), and whenever remaining reached 0. Tiny reads
+// into a crowded window then return credit a frame at a time, not an octet at
+// a time, and every increment is at least 1.
+//
+// Liveness: control_credit_step applies this when credit is consumed, and
+// receive_data_step requests a sweep (_held_sweep) when DATA lowers remaining
+// to where it applies, so a window whose remaining is 0 never keeps pending
+// credit. Then remaining = window - unread, and while unread < window the peer
+// may send: for any unread DATA short of the whole window, a reader makes
+// progress. Only a window filled with DATA nobody consumes stops the peer, as
+// flow control intends.
+control_credit_due :: proc(pending, remaining, window, frame: i64) -> bool {
+	if pending <= 0 {
+		return false
+	}
+
+	threshold := control_credit_threshold(window)
+
+	if pending >= threshold {
+		return true
+	}
+
+	return remaining < threshold && (pending >= min(threshold, frame) || remaining <= 0)
+}
+
+// The largest DATA payload this endpoint accepts, the unit control_credit_due
+// returns crowded credit in.
+control_credit_frame :: proc(s: ^Connection_State) -> i64 {
+	return i64(max(1, s._config.limits.frame_payload_bytes))
+}
+
+// Whether the connection's held credit is due (control_credit_due).
+control_connection_due :: proc(s: ^Connection_State) -> bool {
+	r := &s._inbound
+
+	return control_credit_due(r._receive_held, r._receive_window, control_connection_window(s), control_credit_frame(s))
+}
+
+// Whether a stream's held credit is due (control_credit_due).
+control_stream_due :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> bool {
+	window := i64(s._local_settings._acknowledged.initial_window_size)
+
+	return control_credit_due(runtime._receive_held, runtime._receive_window, window, control_credit_frame(s))
+}
+
+// A stream whose held credit is due, after its window shrank or DATA
+// crowded it; nil when none is.
+control_held_stream :: proc(s: ^Connection_State) -> ^Stream_Runtime {
+	for runtime in s._runtime {
+		if runtime == nil || runtime._receive_held <= 0 || !control_stream_due(s, runtime) {
+			continue
+		}
+
+		if control_credit_runtime(s, runtime._handle) != nil {
+			return runtime
+		}
+	}
+
+	return nil
 }
 control_discard_credit :: proc(s: ^Connection_State, octets: u32) -> Error {
 	if u64(octets) > max(u64) - s._inbound._discard_credit {
@@ -2194,6 +2434,25 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					phase  = .Connection_Update,
 					source = .Connection_Discard,
 					amount = u32(min(s._inbound._discard_credit, u64(MAX_WINDOW_SIZE))),
+					raise  = s._inbound._window_raise,
+				}
+			} else if s._inbound._held_sweep {
+				if control_connection_due(s) {
+					// The connection's held credit alone; no stream's.
+					tx^ = {
+						phase  = .Connection_Update,
+						source = .Held,
+					}
+				} else if runtime := control_held_stream(s); runtime != nil {
+					tx^ = {
+						phase          = .Stream_Update,
+						source         = .Held,
+						stream         = runtime._handle,
+						wire_stream_id = runtime._handle.stream_id,
+					}
+				} else {
+					s._inbound._held_sweep = false
+					return result
 				}
 			} else {
 				return result
@@ -2217,28 +2476,42 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			if s._inbound._receive_window > MAX_WINDOW_SIZE - i64(tx.amount) {
+			// Held until it reaches the threshold; the increment returns all
+			// of it at once (RFC 9113 section 6.9: 1 to 2^31-1).
+			pending := s._inbound._receive_held + i64(tx.amount)
+
+			if s._inbound._receive_window > MAX_WINDOW_SIZE - pending {
 				result.error = control_internal_error()
 				return result
 			}
 
-			payload: [4]u8
-			frame_put_u32(payload[:], 0, tx.amount)
-			error := control_enqueue_state(s, {kind = .Window_Update, length = 4}, payload[:])
+			window, frame := control_connection_window(s), control_credit_frame(s)
 
-			if error.kind != .None {
-				result.status = .Backpressure
-				result.reason = .Control
-				return result
+			if pending > 0 && (tx.raise || control_credit_due(pending, s._inbound._receive_window, window, frame)) {
+				payload: [4]u8
+				frame_put_u32(payload[:], 0, u32(pending))
+				error := control_enqueue_state(s, {kind = .Window_Update, length = 4}, payload[:])
+
+				if error.kind != .None {
+					result.status = .Backpressure
+					result.reason = .Control
+					return result
+				}
+
+				s._inbound._receive_window += pending
+				s._inbound._receive_held = 0
+			} else {
+				s._inbound._receive_held = pending
 			}
 
-			s._inbound._receive_window += i64(tx.amount)
 			tx.phase = .Stream_Update
 		case .Stream_Update:
 			runtime := control_credit_runtime(s, tx.stream)
 
 			if tx.source != .Connection_Discard && runtime != nil {
-				if runtime._receive_window > MAX_WINDOW_SIZE - i64(tx.amount) {
+				pending := runtime._receive_held + i64(tx.amount)
+
+				if runtime._receive_window > MAX_WINDOW_SIZE - pending {
 					result.error = control_internal_error()
 					return result
 				}
@@ -2247,26 +2520,34 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				// every ordered pending IW increase without scanning those records here.
 				acknowledged := s._local_settings._acknowledged.initial_window_size
 
-				if runtime._receive_window + i64(tx.amount) > i64(acknowledged) {
+				if runtime._receive_window + pending > i64(acknowledged) {
 					result.error = control_internal_error()
 					return result
 				}
 
-				payload: [4]u8
-				frame_put_u32(payload[:], 0, tx.amount)
-				error := control_enqueue_state(
-					s,
-					{kind = .Window_Update, length = 4, stream_id = tx.wire_stream_id},
-					payload[:],
-				)
+				// Held until it reaches half the stream's window, or unread DATA
+				// crowds it (control_credit_due). A stream that ended needs none
+				// back: it no longer reaches this branch.
+				if control_credit_due(pending, runtime._receive_window, i64(acknowledged), control_credit_frame(s)) {
+					payload: [4]u8
+					frame_put_u32(payload[:], 0, u32(pending))
+					error := control_enqueue_state(
+						s,
+						{kind = .Window_Update, length = 4, stream_id = tx.wire_stream_id},
+						payload[:],
+					)
 
-				if error.kind != .None {
-					result.status = .Backpressure
-					result.reason = .Control
-					return result
+					if error.kind != .None {
+						result.status = .Backpressure
+						result.reason = .Control
+						return result
+					}
+
+					runtime._receive_window += pending
+					runtime._receive_held = 0
+				} else {
+					runtime._receive_held = pending
 				}
-
-				runtime._receive_window += i64(tx.amount)
 			}
 
 			tx.phase = .Commit
@@ -2282,6 +2563,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				}
 			} else if source == .Connection_Discard {
 				s._inbound._discard_credit -= u64(amount)
+				s._inbound._window_raise = false
 			}
 
 			stream_lifetime_release(&lifetime)

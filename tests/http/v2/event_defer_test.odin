@@ -92,10 +92,11 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	// The borrow is over, so a second defer has nothing to end.
 	testing.expect_value(t, connection_event_defer(&c, first.token).kind, Error_Kind.Invalid_State)
 
-	// Deferring returned no flow-control credit.
+	// Deferring returned no flow-control credit, nor held any.
 	capture.output_n = 0
 	defer_settle(&c, &capture, nil)
 	testing.expect_value(t, defer_window_updates(&capture), 0)
+	testing.expect_value(t, c._state._inbound._receive_held, i64(0))
 
 	second, polled := connection_poll(&c)
 	testing.expect(t, polled && second.token == first.token)
@@ -104,10 +105,12 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	testing.expect(t, is_data && second_data.stream == first_data.stream && string(second_data.data) == "abc")
 	testing.expect(t, raw_data(second_data.data) == raw_data(first_data.data))
 
-	// Releasing it, as before, is what returns the credit.
+	// Releasing it, as before, is what returns the credit: below half the
+	// connection window it is held for the next WINDOW_UPDATE (the stream
+	// ended, so it needs none).
 	assert(connection_event_release(&c, second.token).kind == .None)
 	defer_settle(&c, &capture, nil)
-	testing.expect(t, defer_window_updates(&capture) > 0)
+	testing.expect_value(t, test_receive_credit_total(&c, &capture, .Server, 0), u64(3))
 	testing.expect_value(t, connection_event_defer(&c, second.token).kind, Error_Kind.Invalid_State)
 	invalid: Connection
 	testing.expect_value(t, connection_event_defer(&invalid, second.token).kind, Error_Kind.Invalid_State)

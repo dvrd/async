@@ -99,6 +99,7 @@ connection_open :: proc(
 		runtime._promise = {}
 		runtime._send_window = i64(s._peer.initial_window_size)
 		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
+		runtime._receive_held = 0
 		runtime._send_message = message
 		runtime._receive_message = response
 		s._send.wake = true
@@ -1301,6 +1302,74 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			return result, dispose, true
 		}
 	}
+}
+
+// What of one stream's output the connection still holds: body chunks queued
+// but not yet framed (chunks), a zero-byte END_STREAM not yet framed (end),
+// and the stream's frames in the output queue, written in part or not at all
+// (frames), and whether the send pool has room for a stream to queue ahead
+// (lookahead).
+Stream_Output :: struct {
+	chunks: int,
+	end:    bool,
+	frames: int,
+	// The send pool has room for one more chunk on top of one for every
+	// active stream (lookahead): a producer may queue a stream's next chunk
+	// behind a frame still queued without taking the room another stream's
+	// first chunk needs.
+	lookahead: bool,
+	// The send pool has room for one chunk of frame_payload_bytes now: a
+	// chunk that size queued now is not refused with Limit_Exceeded for the
+	// pool's limits.
+	room:      bool,
+}
+
+// Owner-serialized, read-only: the stream's output in detail, the parts
+// connection_stream_output_pending folds into one answer (pending is chunks >
+// 0 || end || frames > 0). A producer that queues its next chunk while
+// chunks == 0, !end and frames <= 1 with lookahead keeps a frame queued
+// behind the one being written, so a writer that gathers output
+// (connection_output_gather) can fill a write, a TLS record, across the two;
+// the stream then holds at most two chunks. lookahead holds only while the
+// pool's chunk and byte limits have room for a chunk of frame_payload_bytes
+// for every active stream and one more, so streams queueing ahead never take
+// the room another stream's first chunk needs.
+connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stream_Output, bool) {
+	if !connection_valid(c) || c._busy {
+		return {}, false
+	}
+
+	s := c._state
+	runtime := receive_runtime(s, handle)
+
+	if runtime == nil {
+		return {}, false
+	}
+
+	result := Stream_Output {
+		chunks = runtime._send_queue._count,
+		end    = runtime._send.final_queued && runtime._handle == handle,
+	}
+
+	if pool, valid := send_pool_stats(s._send._pool); valid {
+		streams, _ := stream_map_stats(&s._streams)
+		chunk := s._config.limits.frame_payload_bytes
+		wanted := streams.active + 1
+		result.lookahead =
+			pool.retained_chunks + wanted <= pool.chunk_limit &&
+			pool.retained_bytes <= pool.byte_limit - wanted * chunk
+		result.room = pool.retained_chunks < pool.chunk_limit && pool.retained_bytes <= pool.byte_limit - chunk
+	}
+
+	for i in 0 ..< s._output._count {
+		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
+
+		if entry.stream == handle || entry.related_stream == handle {
+			result.frames += 1
+		}
+	}
+
+	return result, true
 }
 
 // Owner-serialized, read-only backpressure query. A producer can retain one

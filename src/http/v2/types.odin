@@ -202,6 +202,8 @@ Limits :: struct {
 	// Receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE)
 	// and for the connection. Zero means 65535. The effective value is at
 	// most retained_body_bytes and never below 65535 (see receive_window_effective).
+	// Consumed credit goes back in WINDOW_UPDATEs of half a window
+	// (control_credit_threshold), not one per DATA frame.
 	receive_window_bytes:                                    int,
 }
 DEFAULT_LIMITS :: Limits {

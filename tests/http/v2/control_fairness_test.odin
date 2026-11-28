@@ -8,8 +8,13 @@ package http2
 // run the lifecycle, move output. The peer is a hand-written byte stream: one
 // DATA frame per round on stream 1, whatever the server answers.
 //
-// Without a fairness rule the WINDOW_UPDATE pair of every DATA frame takes the
-// only slot before anything else may use it: the RST_STREAM of a reset
+// The receiver returns credit in batches, a WINDOW_UPDATE pair once half a
+// window (32767 octets here) was consumed, so the peer's DATA frames carry
+// SV_DATA octets: a pair is due every 32 frames, and the window of 64 frames
+// leaves the credit room to lag.
+//
+// Without a fairness rule the WINDOW_UPDATE pairs take the only slot before
+// anything else may use it: the RST_STREAM of a reset
 // requested in that steady state is never written, nor is the GOAWAY of a
 // shutdown, and the server's own DATA waits for as long as the peer sends.
 // With output_turn the slot alternates between a credit transaction and one
@@ -37,6 +42,7 @@ Sv :: struct {
 	rst:     [8]int, // RST_STREAM frames by stream id
 	data:    [8]int, // DATA frames by stream id
 	updates: [8]int, // WINDOW_UPDATE frames by stream id
+	credit:  [8]int, // WINDOW_UPDATE increments by stream id
 	order:   [dynamic]u16, // type << 8 | stream, in wire order
 	stream:  [8]Stream_Handle,
 	got:     int, // DATA octets handed to the application
@@ -78,6 +84,7 @@ sv_take :: proc(s: ^Sv) {
 				s.rst[id] += 1
 			case 8:
 				s.updates[id] += 1
+				s.credit[id] += int(u32(b[9]) << 24 | u32(b[10]) << 16 | u32(b[11]) << 8 | u32(b[12]))
 			}
 		}
 		if b[3] == 6 && b[4] & 1 != 0 {
@@ -176,8 +183,24 @@ sv_finish :: proc(s: ^Sv) {
 }
 @(private = "file")
 sv_data :: proc(s: ^Sv, stream: u32) {
-	octet := [1]u8{'x'}
-	sv_frame(s, 0, 0, stream, octet[:])
+	octets: [SV_DATA]u8
+	sv_frame(s, 0, 0, stream, octets[:])
+}
+
+// The octets of each DATA frame the peer sends.
+SV_DATA :: 1024
+
+// The credit of a window the server has handled: returned in WINDOW_UPDATEs
+// or held until it reaches the threshold.
+@(private = "file")
+sv_credited :: proc(s: ^Sv, stream: u32) -> int {
+	if stream == 0 {
+		return s.credit[0] + int(s.c._state._inbound._receive_held)
+	}
+	runtime := receive_runtime(s.c._state, s.stream[stream])
+	held := 0 if runtime == nil else int(runtime._receive_held)
+
+	return s.credit[stream] + held
 }
 
 SV_ROUNDS :: #config(SV_ROUNDS, 400)
@@ -229,7 +252,7 @@ sv_starve :: proc(t: ^testing.T, k: Sv_Case) {
 	}
 
 	from := len(s.order)
-	updates := s.frames[8]
+	credited := [2]int{sv_credited(s, 0), sv_credited(s, 1)}
 	rst_round, data_round, goaway_round, ack_round := -1, -1, -1, -1
 	lag := 0
 	for round in 0 ..< SV_ROUNDS {
@@ -251,8 +274,11 @@ sv_starve :: proc(t: ^testing.T, k: Sv_Case) {
 		if ack_round < 0 && s.ack > 0 {
 			ack_round = round
 		}
-		// Two WINDOW_UPDATEs are due per round; how far is credit behind?
-		lag = max(lag, 2 * (round + 1) - (s.frames[8] - updates))
+		// A frame's credit is due per round on both windows; how many
+		// frames is credit behind?
+		for id, i in ([2]u32{0, 1}) {
+			lag = max(lag, (round + 1) - (sv_credited(s, id) - credited[i]) / SV_DATA)
+		}
 	}
 	when SV_TRACE {
 		for entry, i in s.order[from:] {
@@ -295,12 +321,18 @@ sv_starve :: proc(t: ^testing.T, k: Sv_Case) {
 		testing.expectf(t, rst_at >= 0 && rst_at < ack_at, "last RST_STREAM is frame %d, PING ACK is frame %d", rst_at, ack_at)
 	}
 	// Credit is not starved either: it never falls more than a few frames
-	// behind, and every consumed octet is refunded on both windows.
-	testing.expectf(t, lag <= 2 * SV_BOUND, "WINDOW_UPDATE fell %d frames behind", lag)
-	testing.expect_value(t, s.got, k.warm + SV_ROUNDS)
+	// behind, every consumed octet is refunded on both windows or held below
+	// the threshold, and the refunds went out as WINDOW_UPDATEs of at least
+	// the threshold each.
+	testing.expectf(t, lag <= SV_BOUND, "credit fell %d frames behind", lag)
+	consumed := (k.warm + SV_ROUNDS) * SV_DATA
+	testing.expect_value(t, s.got, consumed)
 	testing.expect_value(t, s.at, len(s.inbox))
-	testing.expect_value(t, s.updates[0], k.warm + SV_ROUNDS)
-	testing.expect_value(t, s.updates[1], k.warm + SV_ROUNDS)
+	for id in ([2]u32{0, 1}) {
+		testing.expect_value(t, sv_credited(s, id), consumed)
+		testing.expectf(t, s.updates[id] > 0 && s.credit[id] / s.updates[id] >= 65535 / 2, "stream %d: %d WINDOW_UPDATEs for %d octets", id, s.updates[id], s.credit[id])
+		testing.expect(t, consumed - s.credit[id] < 65535 / 2)
+	}
 	testing.expect_value(t, s.updates[3], 0)
 	sv_finish(s)
 }

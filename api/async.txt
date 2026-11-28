@@ -194,6 +194,7 @@ TLS_General_Error	alias	tls_api.General_Error
 TLS_Protocol_Error	alias	tls_api.Protocol_Error
 Task	alias	rt.Task
 Task_State	alias	rt.Task_State
+WRITE_PARTS_MAX	alias	rt.WRITE_PARTS_MAX
 WS_Accept_Policy	struct	struct
 WS_Client_Options	struct	struct
 WS_Close	struct	struct
@@ -573,6 +574,7 @@ stream_quiescent	proc	proc(s: ^Stream) -> bool
 stream_read	proc	proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error)
 stream_wait	proc	proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error
 stream_write	proc	proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
+stream_write_parts	proc	proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (int, Error)
 task_state	alias	rt.task_state
 unregister	alias	rt.unregister
 wait_datagram	alias	rt.wait_datagram
@@ -581,6 +583,7 @@ wait_stream	alias	rt.wait_stream
 wake	alias	rt.wake
 worker_thread_active	alias	rt.worker_thread_active
 write	alias	rt.write
+write_parts	alias	rt.write_parts
 ws_accept_h1	proc	proc(
 ws_accept_h2	proc	proc(
 ws_accept_h3	proc	proc(

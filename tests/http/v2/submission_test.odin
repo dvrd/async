@@ -428,6 +428,11 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	assert(submitted.kind == .None)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
+	// Credit returns in batches of half a window: as if earlier DATA had been
+	// consumed, the connection holds all but these three octets of a batch,
+	// so they complete it and its WINDOW_UPDATE is due at once.
+	batch := control_credit_threshold(control_connection_window(c._state))
+	c._state._inbound._receive_held = batch - 3
 	assert(connection_consume(&c, capture.data_owner.consumption, 3).kind == .None)
 	held: Output_View
 	has_held := false
@@ -488,7 +493,8 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	tape.n += copy(tape.bytes[tape.n:], more.output[:more.output_n])
 	credits: Test_Receive_Capture
 	credits.output_n = copy(credits.output[:], tape.bytes[:tape.n])
-	testing.expect_value(t, test_receive_window_total(&credits, .Server, 0), u64(3))
+	testing.expect_value(t, test_receive_window_total(&credits, .Server, 0), u64(batch))
+	// The stream's window is 0 now, so its threshold is one octet.
 	testing.expect_value(t, test_receive_window_total(&credits, .Server, 1), u64(3))
 	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(0))
 	testing.expect(t, connection_consume(&c, capture.data_owner.consumption, 1).kind != .None)

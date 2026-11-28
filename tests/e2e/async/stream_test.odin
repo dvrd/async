@@ -74,6 +74,49 @@ Peer :: struct {
 	finished:                 sync.Sema,
 	// stream_idle checks (stream_idle_test.odin); off by default.
 	probe:                    Probe,
+	// Writes go through stream_write_parts, the bytes cut into parts of
+	// uneven sizes, empty ones among them, more than WRITE_PARTS_MAX per call.
+	parts:                    bool,
+	// With parts: the calls that took bytes, and an expired deadline refused.
+	part_writes:              int,
+	part_deadline:            async.Error,
+}
+
+// Writes data with stream_write, or with p.parts through peer_write_parts.
+peer_write :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
+	if p.parts {
+		return peer_write_parts(p, data)
+	}
+
+	return async.stream_write(&p.stream, data, {})
+}
+
+// The sizes peer_write_parts cuts bytes into, in turn.
+PEER_PART_SIZES :: [?]int{0, 1, 7, 0, 50, 3, 13, 0, 2, 31}
+
+// Writes data through stream_write_parts, cut into PEER_PART_SIZES pieces
+// (up to 24 of them, the last one taking the rest).
+peer_write_parts :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
+	if p.part_writes == 0 && p.part_deadline.kind == .None {
+		// A deadline of another runtime is refused before anything is taken.
+		expired := async.Deadline{at = 1, epoch = ~u64(0)}
+		_, p.part_deadline = async.stream_write_parts(&p.stream, [][]u8{data}, expired)
+	}
+	sizes := PEER_PART_SIZES
+	parts: [24][]u8
+	at := 0
+	for i in 0 ..< len(parts) - 1 {
+		n := min(sizes[i % len(sizes)], len(data) - at)
+		parts[i] = data[at:at + n]
+		at += n
+	}
+	parts[len(parts) - 1] = data[at:]
+	n, error := async.stream_write_parts(&p.stream, parts[:], {})
+	if n > 0 {
+		p.part_writes += 1
+	}
+
+	return n, error
 }
 
 peer_protocol :: proc(p: ^Peer) -> string {
@@ -280,7 +323,7 @@ peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 	for {
 		if p.client {
 			if p.sent < len(p.payload) {
-				n, error := async.stream_write(&p.stream, p.payload[p.sent:], {})
+				n, error := peer_write(p, p.payload[p.sent:])
 				if error.kind == .Pending {
 					return peer_wait(p, false, true), p.step != .Run
 				}
@@ -305,7 +348,7 @@ peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 		}
 
 		if p.out < p.have {
-			n, error := async.stream_write(&p.stream, p.buffer[p.out:p.have], {})
+			n, error := peer_write(p, p.buffer[p.out:p.have])
 			if error.kind == .Pending {
 				return peer_wait(p, false, true), p.step != .Run
 			}
@@ -458,4 +501,102 @@ blocking_tls_client :: proc(
 	}
 
 	return
+}
+
+// A TLS client and server whose writes go through stream_write_parts: the
+// echo comes back whole although each call cuts the bytes into uneven parts,
+// empty ones and more than WRITE_PARTS_MAX among them, and may take a prefix
+// that ends inside a part.
+@(test)
+stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	assert(store_error.kind == .None)
+	roots := new(async.Root_Pool, allocator)
+	defer free(roots, allocator)
+	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
+	defer async.root_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	payload: [ECHO_BYTES]u8
+	test_payload(payload[:])
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client, client.payload, client.parts = true, payload[:], true
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots, alpn = ALPN_OFFER},
+	}
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server := new(Peer, allocator)
+	defer free(server, allocator)
+	server.role, server.parts = .Accept_TLS, true
+	server.accept = {
+		store = store,
+		alpn  = ALPN_OFFER,
+	}
+	peer_accept(server, &r, accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	peer_expect_no_error(t, "client", client)
+	peer_expect_no_error(t, "server", server)
+	testing.expect_value(t, client.received, ECHO_BYTES)
+	testing.expect(t, client.back == payload)
+	testing.expect_value(t, server.echoed, ECHO_BYTES)
+	testing.expect(t, client.part_writes > 0 && server.part_writes > 0)
+	testing.expect_value(t, client.part_deadline.kind, async.Error_Kind.Invalid_Config)
+	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
+
+	end_runtime(t, &r)
+	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+}
+
+// The same over TCP, where each call is one sendmsg of up to WRITE_PARTS_MAX
+// parts.
+@(test)
+stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	payload: [ECHO_BYTES]u8
+	test_payload(payload[:])
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client, client.payload, client.parts = true, payload[:], true
+	client.dial = {host = "127.0.0.1", port = port}
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server := new(Peer, allocator)
+	defer free(server, allocator)
+	server.role, server.parts = .Accept_TCP, true
+	peer_accept(server, &r, accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	peer_expect_no_error(t, "client", client)
+	peer_expect_no_error(t, "server", server)
+	testing.expect_value(t, client.received, ECHO_BYTES)
+	testing.expect(t, client.back == payload)
+	testing.expect_value(t, server.echoed, ECHO_BYTES)
+	// 1024 bytes in parts of at most 50, 24 to a call: more than one call.
+	testing.expect(t, client.part_writes > 1 && server.part_writes > 0)
+	testing.expect_value(t, client.part_deadline.kind, async.Error_Kind.Invalid_Config)
+	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
+
+	end_runtime(t, &r)
 }

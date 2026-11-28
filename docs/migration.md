@@ -2,9 +2,31 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (v0.6.0)
+## Unreleased (v0.7.0)
 
-The last release is `v0.5.2`. The sections down to the `v0.5.2` heading landed after it, so a consumer moving its pin from `v0.5.2` to the next release needs those.
+The last release is `v0.6.0`. The sections down to the `v0.6.0` heading landed after it, so a consumer moving its pin from `v0.6.0` to the next release needs those.
+
+### HTTP/2 output goes out in gathered writes (plan 076)
+
+Additions, and a behaviour change of the HTTP/2 facades. New root names: `stream_write_parts`, `write_parts` and `WRITE_PARTS_MAX`. Below the root: `runtime.write_parts`, `runtime.WRITE_PARTS_MAX` and `runtime.socket_send_parts_once`; `http2.connection_output_gather`, `http2.OUTPUT_GATHER_PARTS`, `http2.output_gather_fill`, `http2.Output_Disposal`, `http2.Stream_Output` (`chunks`, `end`, `frames`, `lookahead`, `room`) and `http2.connection_stream_output`.
+
+| Before | Now |
+| --- | --- |
+| A Stream wrote one buffer per call (`stream_write`), and the HTTP/2 driver wrote the engine's output one view at a time (`http2.connection_output_front`): a DATA frame's 9-byte header, then its payload. Over TCP that was two `send()` calls per frame; over TLS two records and two write completions, so a 16 MiB transfer took about 2060 records toward its receiver | `stream_write_parts(stream, parts, deadline)` writes a prefix of the concatenation of several buffers in one call: over TCP one `sendmsg` of up to `WRITE_PARTS_MAX` (16) non-empty parts (`write_parts` on a bare Socket), over TLS the parts packed into the Stream's staging buffer (`Stream_Config.staging_bytes`, 16 KiB by default) as one write. `http2.connection_output_gather` lends the queued frames as parts (a DATA frame as its header and payload, up to `OUTPUT_GATHER_PARTS`, 32), under the borrow `connection_output_front` takes, and `connection_output_advance` now accepts up to every byte the borrow lent, completing several frames at once; a borrow taken by `connection_output_front` still bounds it by its one view. The facades' driver writes through both, so a 16 MiB transfer over TLS takes about one full record per 16 KiB (1043 to 1099 records measured on macOS, 1107 to 1158 in a Linux container, against 2058 to 2063) and, on macOS loopback, a 16 MiB response went from 58 to 45 ms (TCP) and from 180 to 118 ms (TLS), an upload from 34 to 21 ms and from 155 to 101 ms (medians of 5) |
+| The facades queued a stream's next body chunk (or its end or trailers) only once the stream had nothing left in the engine (`http2.connection_stream_output_pending`), so the frame being written was always the only one | They queue it while at most one of the stream's frames waits for the wire and the send pool has room for a chunk for every active stream and one more (`http2.connection_stream_output`, its `lookahead`), so the writer can fill a record across two frames. Hosts check: a stream may hold two body chunks of `frame_payload_bytes` (16 KiB by default) at once instead of one, 32 KiB, but only while the pool has room to spare, so with many streams sending each still gets its first chunk as before (64 streams under the server's defaults: no refusals, as with one chunk per stream). The send pool's limits bound the connection, unchanged: `retained_body_bytes` and `body_chunks` (the server facade's defaults, 1 MiB and 64 chunks; with a managed scope `max(64 KiB, 2 * streams * frame_payload_bytes)` and `max(8, 2 * streams)`; the client facade's 256 KiB and 64 chunks) |
+| The client facade's readiness reported an exchange writable, and a tunnel room to write, while the send pool was full; the write then returned `.Pending` | Readiness (`writable`) and a tunnel's room also require room in the send pool (`Stream_Output.room`), so a caller that waits for writable is woken when a write can be taken |
+
+### The HTTP/2 receiver returns flow-control credit in batches (plan 076)
+
+A behaviour change on the wire, for every peer; below the root, additions: `http2.control_credit_threshold`, `http2.control_credit_due`, `http2.control_credit_frame`, `http2.control_connection_due`, `http2.control_stream_due`, `http2.control_connection_window`, `http2.control_held_stream` and `Credit_Source.Held`.
+
+| Before | Now |
+| --- | --- |
+| The engine (and so the server facade, the client facade and the unified server and client) answered every consumed DATA frame with a WINDOW_UPDATE on the connection and one on its stream: a 1 MiB body in 16384-octet frames cost 128 WINDOW_UPDATEs. A sender that kept up with such a receiver was granted 16 KiB at a time and wrote one frame at a time | Consumed credit (DATA, its padding, and DATA discarded for a stream that is gone) is held per window and returned in one WINDOW_UPDATE once it reaches half that window's size, as nghttp2 does: the connection window is `Limits.receive_window_bytes` (bounded by `retained_body_bytes`, at least 65535), a stream's the acknowledged SETTINGS_INITIAL_WINDOW_SIZE. The same 1 MiB over 1 MiB windows costs 2 on each. The opening raise of the connection window past 65535 still goes out at once. Credit also goes back early when DATA the application has not read crowds the window: once what the peer may still send falls below half the window, held credit returns as soon as it reaches one frame (`frame_payload_bytes`), and whenever the peer's window is spent. A peer is never left waiting for held credit: while the unread DATA, on any streams, is short of the whole window, the stream being read keeps receiving; only a window filled with DATA nobody consumes stops the peer, as flow control intends. Under such crowding the updates come a frame at a time, at worst one per read once the peer's window is spent, as before this change. A stream that ended needs no stream credit back; its connection credit stays held and goes out with the next batch. A SETTINGS_INITIAL_WINDOW_SIZE that shrinks returns a stream's held credit at once when it reaches half the new window. Hosts check: a peer or test that counted one WINDOW_UPDATE per DATA frame, or waited for one after a small body, now sees none until half a window was consumed; nothing to configure |
+
+## v0.6.0
+
+`v0.6.0` carries every section below, down to the `v0.5.2` heading, so a consumer moving its pin from `v0.5.2` to `v0.6.0` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
 ### The HTTP/3 listener and client ask for a 4 MiB UDP receive buffer (plans 073, 075)
 

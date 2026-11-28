@@ -43,6 +43,43 @@ socket_send_once :: proc(socket: net.TCP_Socket, src: []byte) -> (int, Error) {
 	}
 }
 
+// One sendmsg of up to WRITE_PARTS_MAX non-empty parts, in order.
+socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int, Error) {
+	vector: [WRITE_PARTS_MAX]posix.iovec
+	count := 0
+	for part in parts {
+		if len(part) == 0 {
+			continue
+		}
+		if count == len(vector) {
+			break
+		}
+		vector[count] = {raw_data(part), len(part)}
+		count += 1
+	}
+	if count == 0 {
+		return 0, {}
+	}
+	message: posix.msghdr
+	message.msg_iov = raw_data(vector[:])
+	message.msg_iovlen = auto_cast count
+
+	for {
+		n := posix.sendmsg(posix.FD(socket), &message, {.NOSIGNAL})
+		if n >= 0 {
+			return int(n), {}
+		}
+		err := posix.errno()
+		if err == .EINTR {
+			continue
+		}
+		if err == .EAGAIN {
+			return 0, {kind = .Pending}
+		}
+		return 0, {kind = .System_Error, system_code = i32(err)}
+	}
+}
+
 socket_probe_once :: proc(socket: net.TCP_Socket) -> (Stream_Probe, Error) {
 	byte: u8
 	count := posix.recv(posix.FD(socket), &byte, 1, {.PEEK})
