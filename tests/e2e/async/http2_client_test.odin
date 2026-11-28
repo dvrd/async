@@ -1358,7 +1358,11 @@ H2C_Raw_Mode :: enum {
 // How long Goaway_Answer keeps the request open after its GOAWAY.
 H2C_RAW_ANSWER_DELAY :: 100 * time.Millisecond
 
-// How soon a client retires once nothing keeps its connection open.
+// How soon a client ends its side once nothing keeps its connection open,
+// and how soon it retires once the peer closed. The peer's own time to close
+// after it read the client's end is not counted: a client's close lingers
+// until the peer's end (up to a second), and on a loaded machine the peer's
+// thread can be that late.
 H2C_RAW_PROMPT :: 500 * time.Millisecond
 
 H2C_Raw :: struct {
@@ -1367,8 +1371,11 @@ H2C_Raw :: struct {
 	code:     u32,
 	worker:   ^thread.Thread,
 	saw:      bool,
-	// When the peer sent its last frame (the GOAWAY, or the response).
+	// When the peer sent its last frame (the GOAWAY, or the response), read
+	// the client's end, and closed.
 	last:     time.Tick,
+	client_end: time.Tick,
+	closed:   time.Tick,
 	// What the client sent after its request: GOAWAY and PING (not ACK)
 	// frames, counted once it closed.
 	goaways:  int,
@@ -1398,7 +1405,10 @@ h2c_raw_serve :: proc(p: ^H2C_Raw) {
 	if accepted != nil {
 		return
 	}
-	defer net.close(conn)
+	open := true
+	defer if open {
+		net.close(conn)
+	}
 	// The lingering modes never close first: the client must.
 	linger := p.mode != .Goaway && p.mode != .Close
 	if !linger {
@@ -1452,6 +1462,10 @@ h2c_raw_serve :: proc(p: ^H2C_Raw) {
 			have += n
 		}
 	}
+	p.client_end = time.tick_now()
+	net.close(conn)
+	open = false
+	p.closed = time.tick_now()
 	h2c_raw_count(p, input[:have])
 }
 
@@ -1482,8 +1496,10 @@ H2C_Raw_Run :: struct {
 	// h2_client_failure when the fetch ended, and when the client retired.
 	client_failure: async.H2_Failure,
 	final:          async.H2_Failure,
-	// From the peer's last frame to the client's retirement.
-	after_last:     time.Duration,
+	// From the peer's last frame to the client's end, as the peer read it,
+	// and from the peer's close to the client's retirement.
+	client_end:     time.Duration,
+	retire:         time.Duration,
 	// The client's GOAWAY and PING frames the peer read.
 	goaways, pings: int,
 }
@@ -1517,7 +1533,9 @@ h2c_raw_run :: proc(t: ^testing.T, mode: H2C_Raw_Mode, code: u32, run: ^H2C_Raw_
 	thread.destroy(peer.worker)
 	net.close(listener)
 	end_runtime(t, &r)
-	run.after_last = time.tick_diff(peer.last, client.retired)
+	run.client_end = time.tick_diff(peer.last, peer.client_end)
+	run.retire = time.tick_diff(peer.closed, client.retired)
+	log.infof("%v: the client ended its side %v after the peer's last frame and retired %v after the peer closed (%v after that frame)", mode, run.client_end, run.retire, time.tick_diff(peer.last, client.retired))
 	run.goaways, run.pings = peer.goaways, peer.pings
 	free(client, runtime.heap_allocator())
 	testing.expect(t, sync.atomic_load(&peer.saw), "the peer saw the request")
@@ -1596,7 +1614,8 @@ h2_client_closes_promptly_after_a_graceful_goaway :: proc(t: ^testing.T) {
 	testing.expectf(t, f.done && f.end.kind == .Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
 	testing.expectf(t, f.end_failure.not_processed, "not processed: %v", f.end_failure)
 	testing.expectf(t, run.final.error.kind == .Peer_Closed, "h2_client_failure at the end: %v", run.final)
-	testing.expectf(t, run.after_last < H2C_RAW_PROMPT, "the client retired %v after the GOAWAY", run.after_last)
+	testing.expectf(t, run.client_end < H2C_RAW_PROMPT, "the client ended its side %v after the GOAWAY", run.client_end)
+	testing.expectf(t, run.retire < H2C_RAW_PROMPT, "the client retired %v after the peer closed", run.retire)
 	testing.expectf(t, run.goaways <= 1, "the client sent %d GOAWAYs", run.goaways)
 	testing.expectf(t, run.pings == 0, "the client sent %d PINGs", run.pings)
 	h2c_fetch_free(f)
@@ -1616,7 +1635,8 @@ h2_client_finishes_an_exchange_then_closes_after_goaway :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.status, 200)
 	testing.expectf(t, !f.end_failure.not_processed, "processed: %v", f.end_failure)
 	testing.expectf(t, run.final.error.kind == .Peer_Closed, "h2_client_failure at the end: %v", run.final)
-	testing.expectf(t, run.after_last < H2C_RAW_PROMPT, "the client retired %v after the response", run.after_last)
+	testing.expectf(t, run.client_end < H2C_RAW_PROMPT, "the client ended its side %v after the response", run.client_end)
+	testing.expectf(t, run.retire < H2C_RAW_PROMPT, "the client retired %v after the peer closed", run.retire)
 	testing.expectf(t, run.goaways <= 1, "the client sent %d GOAWAYs", run.goaways)
 	testing.expectf(t, run.pings == 0, "the client sent %d PINGs", run.pings)
 	h2c_fetch_free(f)
@@ -1634,7 +1654,8 @@ h2_client_shutdown_closes_promptly :: proc(t: ^testing.T) {
 	f := &run.fetch
 	testing.expectf(t, f.done && f.error.kind == .None, "the exchange: %v %v", f.error, f.failure)
 	testing.expect_value(t, f.status, 200)
-	testing.expectf(t, run.after_last < H2C_RAW_PROMPT, "the client retired %v after the response", run.after_last)
+	testing.expectf(t, run.client_end < H2C_RAW_PROMPT, "the client ended its side %v after the response", run.client_end)
+	testing.expectf(t, run.retire < H2C_RAW_PROMPT, "the client retired %v after the peer closed", run.retire)
 	testing.expect_value(t, run.goaways, 1)
 	testing.expectf(t, run.pings == 0, "the client sent %d PINGs", run.pings)
 	h2c_fetch_free(f)
