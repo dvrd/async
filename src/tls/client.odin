@@ -361,6 +361,9 @@ engine_dial :: proc(
 	if dial_err != nil {
 		return {kind = .TCP_Dial_Failed, network = dial_err}
 	}
+	if !dial_close_on_exec(socket) {
+		return {kind = .TCP_Dial_Failed, network = trans.Dial_Error.Unknown}
+	}
 
 	// client overwrites Conn, so install the socket after wrapping its stable
 	// embedded adapter address. No transport I/O happens inside client.
