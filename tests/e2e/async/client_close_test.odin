@@ -19,10 +19,8 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 
-// Connections one server takes: a request that timed out before its head
-// arrived is tried again (CC_ATTEMPTS), on a new connection each time.
+// Connections one server takes.
 CC_MAX_CONNS :: 32
-CC_ATTEMPTS :: 4
 // The body of an early or complete answer.
 CC_EARLY_BODY :: 300 * 1024
 CC_COMPLETE_BODY :: 64 * 1024
@@ -112,8 +110,14 @@ CC_Conn :: struct {
 	// all until its linger ends.
 	read_end:   bool,
 	writes_after_end: int,
+	// A /warm request is being answered: a 204 that keeps the connection,
+	// then the next request head is read.
+	warming:    bool,
 	finished:   sync.Sema,
 }
+
+// The answer to a /warm request: the connection stays open for the next one.
+CC_WARM_ANSWER :: "HTTP/1.1 204 No Content\r\n\r\n"
 
 // A server on its own runtime: a thread accepts connections and hands each to
 // a task, until cc_peer_stop.
@@ -335,6 +339,11 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					c.input_used += n
 				}
 			}
+			if strings.has_prefix(string(c.input[:c.head_len]), "GET /warm ") {
+				c.out, c.out_at, c.warming = transmute([]u8)string(CC_WARM_ANSWER), 0, true
+				c.step = .Send
+				continue
+			}
 			switch p.mode {
 			case .Endless, .Trickle:
 				c.out = transmute([]u8)fmt.bprintf(c.head[:], "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", async.HTTP_MAX_BODY_SIZE)
@@ -371,6 +380,15 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					return cc_conn_wait(c, false, true)
 				}
 				return cc_conn_end(c, error)
+			}
+			if c.warming {
+				// The client sends its next request only after this answer,
+				// so nothing of it was read yet.
+				c.warming = false
+				c.head_len, c.input_used, c.read_total = 0, 0, 0
+				c.job, c.attempt = -1, -1
+				c.step = .Head
+				continue
 			}
 			switch p.mode {
 			case .Endless:
@@ -482,15 +500,24 @@ cc_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 CC_Job :: struct {
 	path:         string,
 	// Named in the request's target (job=, attempt=), so the server's
-	// connection can be told apart. With retry, a request that timed out
-	// before its head arrived is made again, up to CC_ATTEMPTS times.
+	// connection can be told apart.
 	id:           int,
 	attempt:      int,
-	retry:        bool,
 	// Bytes of request body; zero is a GET.
 	upload:       int,
 	// The exchange's deadline; zero is 15 seconds.
 	timeout:      time.Duration,
+	// First a GET /warm on the same client, with a 15 s deadline, opens the
+	// connection (the dial, the TLS handshake) and leaves it idle; the
+	// request then reuses it, so its deadline covers neither.
+	warm:          bool,
+	warmed:        bool,
+	warm_begun:    bool,
+	warm_finished: bool,
+	warm_head:     bool,
+	warm_request:  async.Http_Request,
+	warm_url:      [128]u8,
+	warm_x:        async.Client_Exchange,
 	// Above zero: the exchange is cancelled once this much body arrived.
 	cancel_after: int,
 	// The caller pushes only pause bytes of the upload, then waits for the
@@ -538,8 +565,6 @@ CC_Runner :: struct {
 	closing:     bool,
 	// Resumes of the client's task.
 	resumes:     int,
-	// A job was reset to be tried again: resume once more.
-	again:       bool,
 	// When client_resume said .Done after the shutdown.
 	finished_at: time.Tick,
 	done:        sync.Sema,
@@ -558,6 +583,7 @@ cc_run :: proc(t: ^testing.T, run: ^CC_Runner, r: ^async.Runtime) {
 			run := cast(^CC_Runner)data
 			async.client_destroy(&run.client)
 			for &j in run.jobs {
+				async.client_exchange_destroy(&j.warm_x)
 				async.client_exchange_destroy(&j.x)
 			}
 			sync.post(&run.done)
@@ -589,12 +615,6 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		}
 		cc_step(run, &j)
-		if j.done && j.retry && j.error.kind == .Timeout && !j.head && j.attempt + 1 < CC_ATTEMPTS {
-			// The deadline fired before the head arrived (a loaded machine
-			// can take that long to connect): not the case under test.
-			j = {path = j.path, id = j.id, attempt = j.attempt + 1, retry = true, timeout = j.timeout}
-			run.again = true
-		}
 		if !j.done {
 			all = false
 			break
@@ -609,15 +629,77 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 		run.finished_at = time.tick_now()
 		return .Done
 	}
-	if run.again {
-		run.again = false
-		return .Yield
-	}
 
 	return .Yield if step == .Yield else .Waiting
 }
 
+// The job's /warm exchange (CC_Job.warm), to its end; true once it ended and
+// its connection is idle.
+cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
+	if !j.warm_begun {
+		j.warm_request = {
+			method = .GET,
+			url    = fmt.bprintf(j.warm_url[:], "%s:%d/warm", run.base, run.port),
+		}
+		if error := async.client_exchange_begin(&run.client, &j.warm_x, &j.warm_request, -1, async.deadline_after(run.r, 15 * time.Second)); error.kind != .None {
+			cc_warm_fail(j, error)
+			return false
+		}
+		j.warm_begun = true
+	}
+	if !j.warm_finished {
+		error := async.client_exchange_finish(&j.warm_x)
+		if error.kind == .Pending {
+			return false
+		}
+		if error.kind != .None {
+			cc_warm_fail(j, error)
+			return false
+		}
+		j.warm_finished = true
+	}
+	if !j.warm_head {
+		head, error := async.client_exchange_head(&j.warm_x)
+		if error.kind == .Pending {
+			return false
+		}
+		if error.kind != .None || head.status != 204 {
+			cc_warm_fail(j, error if error.kind != .None else async.Error{kind = .Invalid_Config})
+			return false
+		}
+		j.warm_head = true
+	}
+	buffer: [64]u8
+	for {
+		_, error := async.client_exchange_read(&j.warm_x, buffer[:])
+		#partial switch error.kind {
+		case .None:
+			continue
+		case .Pending:
+			return false
+		case .Peer_Closed:
+			// The answer's end: the connection goes back to the client.
+			async.client_exchange_destroy(&j.warm_x)
+			j.warmed = true
+			return true
+		}
+		cc_warm_fail(j, error)
+		return false
+	}
+}
+
+cc_warm_fail :: proc(j: ^CC_Job, error: async.Error) {
+	j.error = error
+	j.ended = time.tick_now()
+	j.failure = async.client_exchange_failure(&j.warm_x)
+	async.client_exchange_destroy(&j.warm_x)
+	j.done = true
+}
+
 cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
+	if j.warm && !j.warmed && !cc_warm(run, j) {
+		return
+	}
 	if !j.begun {
 		j.request = {
 			method = .POST if j.upload > 0 || j.chunked else .GET,
@@ -785,8 +867,10 @@ client_cancel_aborts_the_connection :: proc(t: ^testing.T) {
 // from a lingering close by what the server's writes do, not by when it
 // notices: once it read the client's end, at most the one write the client's
 // reset answers succeeds, where a lingering client reads and drops a second of
-// them (50 at one per 20 ms). A request whose deadline fired before its head
-// arrived (a loaded machine can take that long to connect) is made again.
+// them (50 at one per 20 ms). Each request runs on a connection a /warm
+// request opened (CC_Job.warm), so its 150 ms deadline covers neither the
+// dial nor the TLS handshake, which a loaded machine can take longer than
+// that for: the deadline fires during the body however long connecting took.
 @(test)
 client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -797,13 +881,16 @@ client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 		run := new(CC_Runner, runtime.heap_allocator())
 		jobs: [8]CC_Job
 		for &j, i in jobs[:count] {
-			j = {path = "/trickle", id = i, retry = true, timeout = 150 * time.Millisecond}
+			j = {path = "/trickle", id = i, warm = true, timeout = 150 * time.Millisecond}
 		}
 		cc_scenario(t, peer, run, .Trickle, secure, jobs[:count])
+		// One connection per request: the request reused the one its /warm
+		// request opened.
+		testing.expectf(t, peer.accepted == count, "%s: %d connections for %d requests", name, peer.accepted, count)
 		for &j, i in jobs[:count] {
 			testing.expectf(t, j.error.kind == .Timeout, "%s request %d: %v", name, i, j.error)
-			testing.expectf(t, j.head, "%s request %d: its deadline fired during the body, in %d attempts", name, i, j.attempt + 1)
-			// The connection of the request's last attempt, and only one.
+			testing.expectf(t, j.head, "%s request %d: its deadline fired before the head, %v after it began", name, i, time.tick_diff(j.began, j.ended))
+			// The connection that served the request, and only one.
 			c: ^CC_Conn
 			found := 0
 			for k in 0 ..< peer.accepted {
