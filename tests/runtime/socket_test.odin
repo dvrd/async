@@ -824,3 +824,81 @@ adopt_leaves_the_callers_close_on_exec_flag_as_it_was :: proc(t: ^testing.T) {
 	testing.expect(t, !socket_close_on_exec(datagram._socket), "adopt_udp set FD_CLOEXEC")
 	assert(close(datagram).kind == .None)
 }
+
+// write_parts sends the parts as one byte stream: empty parts are skipped, at
+// most WRITE_PARTS_MAX go out per call, nothing at all is 0 with no error, an
+// expired deadline is .Timeout, and a peer that stops reading makes it
+// .Pending with nothing taken.
+@(test)
+write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}).kind == .None)
+	defer destroy(&r)
+	task := Task {
+		resume = proc(_: rawptr) -> Resume_Result {return .Done},
+	}
+	assert(register(&r, &task).kind == .None)
+	previous := _current_task
+	previous_state := task.state
+	_current_task = &task
+	task.state = .Running
+	defer {
+		_current_task = previous
+		task.state = previous_state
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	socket, adopt_error := adopt(&r, &task, peer)
+	assert(adopt_error.kind == .None)
+
+	ab, cde := "ab", "cde"
+	first := [4][]u8{nil, transmute([]u8)ab, {}, transmute([]u8)cde}
+	n, error := write_parts(socket, first[:])
+	testing.expect_value(t, n, 5)
+	testing.expect_value(t, error.kind, Error_Kind.None)
+	letters := "0123456789ABCDEFGHIJ"
+	many: [20][]u8
+	for &part, i in many {
+		part = transmute([]u8)(letters[i:i + 1])
+	}
+	n, error = write_parts(socket, many[:])
+	testing.expect_value(t, n, WRITE_PARTS_MAX)
+	testing.expect_value(t, error.kind, Error_Kind.None)
+	empty := [3][]u8{}
+	n, error = write_parts(socket, empty[:])
+	testing.expect(t, n == 0 && error.kind == .None)
+	n, error = write_parts(socket, nil)
+	testing.expect(t, n == 0 && error.kind == .None)
+	n, error = write_parts(socket, first[:], Deadline{at = 1, epoch = r.epoch})
+	testing.expect(t, n == 0 && error.kind == .Timeout, "an expired deadline")
+
+	got: [21]u8
+	have := 0
+	for have < len(got) {
+		count, received := net.recv_tcp(client, got[have:])
+		if received != nil || count <= 0 {
+			break
+		}
+		have += count
+	}
+	testing.expect_value(t, string(got[:have]), "abcde0123456789ABCDEF")
+
+	// The peer stops reading: the kernel's buffers fill.
+	chunk := make([]u8, 64 << 10)
+	defer delete(chunk)
+	big := [2][]u8{chunk, chunk[:1000]}
+	pending := false
+	for _ in 0 ..< 4096 {
+		n, error = write_parts(socket, big[:])
+		if error.kind == .Pending {
+			pending = true
+			testing.expect_value(t, n, 0)
+			break
+		}
+		if !testing.expect_value(t, error.kind, Error_Kind.None) || !testing.expect(t, n > 0 && n <= len(chunk) + 1000) {
+			break
+		}
+	}
+	testing.expect(t, pending, "a full socket is .Pending")
+	assert(close(socket).kind == .None)
+}

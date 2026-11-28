@@ -148,6 +148,7 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	drive: proc(_: ^Stream) -> Error = stream_drive
 	read: proc(_: ^Stream, _: []u8, _: Deadline) -> (int, Error) = stream_read
 	write: proc(_: ^Stream, _: []u8, _: Deadline) -> (int, Error) = stream_write
+	write_parts: proc(_: ^Stream, _: [][]u8, _: Deadline) -> (int, Error) = stream_write_parts
 	wait: proc(_: ^Stream, _, _: bool, _: Deadline) -> Error = stream_wait
 	close: proc(_: ^Stream, _: Deadline) -> Error = stream_close
 	abort: proc(_: ^Stream) = stream_abort
@@ -157,7 +158,7 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	peer: proc(_: ^Stream) -> Peer_Identity = stream_peer
 	failure: proc(_: ^Stream) -> Stream_Failure = stream_failure
 	idle: proc(_: ^Stream) -> bool = stream_idle
-	testing.expect(t, idle != nil)
+	testing.expect(t, idle != nil && write_parts != nil)
 	testing.expect(t, drive != nil && read != nil && write != nil && wait != nil && close != nil)
 	testing.expect(t, abort != nil && quiescent != nil && destroy != nil && connection != nil)
 	testing.expect(t, peer != nil && failure != nil)
@@ -171,6 +172,21 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	from_tls: proc(_: TLS_Error) -> Error = error_from_tls
 	testing.expect(t, to_tick != nil && to_time != nil && from_tick != nil && from_time != nil)
 	testing.expect(t, expired != nil && from_net != nil && from_tls != nil)
+}
+
+// stream_write_parts refuses a Stream that is missing or was never begun, as
+// stream_write does, whatever the parts.
+@(test)
+stream_write_parts_needs_an_open_stream :: proc(t: ^testing.T) {
+	data := [3]u8{1, 2, 3}
+	parts := [2][]u8{data[:1], data[1:]}
+	n, error := stream_write_parts(nil, parts[:], {})
+	testing.expect(t, n == 0 && error.kind == .Not_Initialized)
+	s: Stream
+	n, error = stream_write_parts(&s, parts[:], {})
+	testing.expect(t, n == 0 && error.kind == .Not_Initialized)
+	n, error = stream_write_parts(&s, nil, {})
+	testing.expect(t, n == 0 && error.kind == .Not_Initialized)
 }
 
 // A Stream that is missing, never begun or copied from another is not idle.

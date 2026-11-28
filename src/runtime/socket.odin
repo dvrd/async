@@ -297,6 +297,47 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 	}
 }
 
+// The most parts write_parts hands the system in one call; it writes the
+// parts past them on a later call.
+WRITE_PARTS_MAX :: 16
+
+// Writes parts as one byte stream, in order, in one system call (sendmsg with
+// an I/O vector, so nothing is copied) and returns how many bytes the socket
+// took: a prefix of the concatenation, which may end inside a part. Empty
+// parts are skipped; at most WRITE_PARTS_MAX non-empty parts go out per call.
+// Otherwise as write: Pending has armed write readiness, nothing at all is 0
+// with no error, and the parts are borrowed only during the call.
+write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) -> (int, Error) {
+	fd, err := operation_socket(socket, deadline, .Stream, .Write)
+	if err.kind != .None {
+		return 0, err
+	}
+	total := 0
+	for part in parts {
+		total += len(part)
+	}
+	if total == 0 {
+		return 0, {}
+	}
+
+	for {
+		n, send_error := socket_send_parts_once(fd, parts)
+
+		if send_error.kind == .Pending {
+			pending := wait_socket(socket, .Write, deadline)
+			if pending.kind == .None {
+				continue
+			}
+			return 0, pending
+		}
+
+		if n == 0 && send_error.kind == .None {
+			return 0, {kind = .No_Progress}
+		}
+		return n, send_error
+	}
+}
+
 // A running task exclusively uses its socket. An outside caller can close a
 // suspended socket (waking its task), or cancel the task to stop running I/O.
 close_stream :: proc(socket: Socket) -> Error {

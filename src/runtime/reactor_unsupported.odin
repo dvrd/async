@@ -32,6 +32,26 @@ socket_send_once :: proc(_: net.TCP_Socket, _: []byte) -> (int, Error) {
 	return 0, {kind = .Unsupported}
 }
 
+// Without a vectored send: the parts one write at a time, as socket_send_once
+// writes them (which has nothing to write to here either).
+socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int, Error) {
+	total := 0
+	for part in parts {
+		if len(part) == 0 {
+			continue
+		}
+		n, error := socket_send_once(socket, part)
+		total += n
+		if error.kind != .None {
+			return total, {} if total > 0 else error
+		}
+		if n < len(part) {
+			break
+		}
+	}
+	return total, {}
+}
+
 socket_probe_once :: proc(_: net.TCP_Socket) -> (Stream_Probe, Error) {
 	return .Invalid, {kind = .Unsupported}
 }

@@ -102,6 +102,8 @@ deadline_valid :: rt.deadline_valid
 accept :: rt.accept
 read :: rt.read
 write :: rt.write
+write_parts :: rt.write_parts
+WRITE_PARTS_MAX :: rt.WRITE_PARTS_MAX
 close_stream :: rt.close_stream
 close :: rt.close
 bound_endpoint :: rt.bound_endpoint

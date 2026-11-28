@@ -29,6 +29,10 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 	sent, send_error := socket_send_once(net.TCP_Socket(0), {1})
 	testing.expect_value(t, sent, 0)
 	testing.expect_value(t, send_error.kind, Error_Kind.Unsupported)
+	parts := [2][]u8{{}, {1}}
+	sent, send_error = socket_send_parts_once(net.TCP_Socket(0), parts[:])
+	testing.expect_value(t, sent, 0)
+	testing.expect_value(t, send_error.kind, Error_Kind.Unsupported)
 	state, probe_error := socket_probe_once(net.TCP_Socket(0))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
 	testing.expect_value(t, probe_error.kind, Error_Kind.Unsupported)
