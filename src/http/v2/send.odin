@@ -1303,6 +1303,51 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 	}
 }
 
+// What of one stream's output the connection still holds: body chunks queued
+// but not yet framed (chunks), a zero-byte END_STREAM not yet framed (end),
+// and the stream's frames in the output queue, written in part or not at all
+// (frames).
+Stream_Output :: struct {
+	chunks: int,
+	end:    bool,
+	frames: int,
+}
+
+// Owner-serialized, read-only: the stream's output in detail, the parts
+// connection_stream_output_pending folds into one answer (pending is chunks >
+// 0 || end || frames > 0). A producer that queues its next chunk while
+// chunks == 0, !end and frames <= 1 keeps a frame queued behind the one being
+// written, so a writer that gathers output (connection_output_gather) can
+// fill a write, a TLS record, across the two; the stream then holds at most
+// two chunks, still within the send pool's limits.
+connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stream_Output, bool) {
+	if !connection_valid(c) || c._busy {
+		return {}, false
+	}
+
+	s := c._state
+	runtime := receive_runtime(s, handle)
+
+	if runtime == nil {
+		return {}, false
+	}
+
+	result := Stream_Output {
+		chunks = runtime._send_queue._count,
+		end    = runtime._send.final_queued && runtime._handle == handle,
+	}
+
+	for i in 0 ..< s._output._count {
+		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
+
+		if entry.stream == handle || entry.related_stream == handle {
+			result.frames += 1
+		}
+	}
+
+	return result, true
+}
+
 // Owner-serialized, read-only backpressure query. A producer can retain one
 // bounded payload per stream without filling the connection's shared send pool.
 // An END_STREAM queued without payload (a zero-byte final DATA) is pending

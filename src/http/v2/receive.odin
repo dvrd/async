@@ -1503,6 +1503,9 @@ Output_State :: struct {
 	_generation, _group:              u64,
 	_borrowed, _generation_exhausted: bool,
 	_token:                           Output_Token,
+	// The bytes the live borrow lent, from the head entry on: the view of
+	// connection_output_front, or every part of connection_output_gather.
+	_lent:                            int,
 	_submission:                      Control_Submission_State,
 }
 control_init :: proc(output: ^Output_State, capacity, slot_bytes: int, allocator: mem.Allocator) -> Error {
@@ -1617,11 +1620,95 @@ connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 		output._generation += 1
 		output._borrowed = true
 		output._token = {c._state._streams._owner_id, output._generation, u32(output._head)}
+		output._lent = len(output_entry_rest(&output._entries[output._head]))
 	}
 
 	entry := &output._entries[output._head]
 
 	return {output._token, output_entry_rest(entry)}, true
+}
+
+// The most parts connection_output_gather lends at once; parts beyond it stay
+// unfilled.
+OUTPUT_GATHER_PARTS :: 32
+
+// Lends the queued output as parts, in wire order across frames, so a caller
+// can write several frames, and a DATA frame's header and payload, in one call
+// (a vectored write, or one TLS record): each part is contiguous wire bytes, a
+// whole control frame, a DATA frame's 9-byte header or its payload, or what is
+// left of one after a partial write. It fills parts[0:count], at most
+// OUTPUT_GATHER_PARTS of them, and returns the borrow's token and count; zero
+// when nothing is queued, parts is empty or the generations are exhausted (as
+// connection_output_front reports), and then nothing is borrowed.
+//
+// The borrow is the one connection_output_front takes: at most one at a time,
+// a repeated gather (or front) while borrowed returns the same bytes and token
+// (pass the same number of parts), and connection_output_advance ends it,
+// taking n bytes across the parts. Frames queued after the borrow began are
+// not lent until the next one. The parts point into the connection and its
+// queued chunks: they are valid until that advance.
+connection_output_gather :: proc(c: ^Connection, parts: [][]u8) -> (Output_Token, int) {
+	if !connection_valid(c) || c._busy || len(parts) == 0 {
+		return {}, 0
+	}
+
+	output := &c._state._output
+
+	if output._count == 0 {
+		return {}, 0
+	}
+
+	limit := min(len(parts), OUTPUT_GATHER_PARTS)
+
+	if output._borrowed {
+		count, _ := output_gather_fill(output, parts[:limit], output._lent)
+		return output._token, count
+	}
+
+	if output._generation == max(u64) {
+		output._generation_exhausted = true
+		return {}, 0
+	}
+
+	output._generation += 1
+	output._borrowed = true
+	output._token = {c._state._streams._owner_id, output._generation, u32(output._head)}
+	count, lent := output_gather_fill(output, parts[:limit], max(int))
+	output._lent = lent
+
+	return output._token, count
+}
+
+// Fills parts with the queued output from the head entry on, at most limit
+// bytes (the last part is cut there); returns how many parts and bytes.
+output_gather_fill :: proc(output: ^Output_State, parts: [][]u8, limit: int) -> (count, total: int) {
+	for i in 0 ..< output._count {
+		entry := &output._entries[(output._head + i) % len(output._entries)]
+		pieces := [2][]u8{}
+
+		if entry.offset < len(entry.wire) {
+			pieces = {entry.wire[entry.offset:], entry.tail}
+		} else {
+			pieces[0] = entry.tail[entry.offset - len(entry.wire):]
+		}
+
+		for piece in pieces {
+			if len(piece) == 0 {
+				continue
+			}
+
+			if count == len(parts) || total == limit {
+				return
+			}
+
+			n := min(len(piece), limit - total)
+			parts[count] = piece[:n]
+			count += 1
+			total += n
+		}
+	}
+
+	return
 }
 
 // The bytes of entry still to write, up to the end of its current part: the
@@ -1676,9 +1763,21 @@ output_hold_body :: proc(output: ^Output_State, stream: Stream_Handle, body: ^Ow
 	return false
 }
 
-// n denotes local transport acceptance, not remote processing. Every successful
-// advance ends the borrow, including n0. Partial progress retains exact bytes;
-// the next front returns a fresh generation. Errors preserve the owner/view.
+// What a written entry still owns, disposed once the advance is done with the
+// ring.
+Output_Disposal :: struct {
+	backing:           Owned_Buffer,
+	lifetime, related: ^Stream_Lifetime,
+}
+
+// n denotes local transport acceptance, not remote processing: at most the
+// bytes the borrow lent (the view of connection_output_front, or all the parts
+// of connection_output_gather), so it may complete several frames. Every
+// successful advance ends the borrow, including n0. Partial progress retains
+// exact bytes; the next front or gather returns a fresh generation. Errors
+// preserve the owner/view. The frames it completes are popped first and what
+// they own (a chunk whose release callback may destroy the connection) is
+// disposed last, in wire order.
 connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -> Error {
 	if !connection_valid(c) || c._busy {
 		return {kind = .Invalid_State}
@@ -1690,27 +1789,41 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 		return {kind = .Invalid_State}
 	}
 
-	entry := &output._entries[output._head]
-
-	if n < 0 || n > len(output_entry_rest(entry)) {
+	if n < 0 || n > output._lent {
 		return {kind = .Invalid_Input}
 	}
 
 	c._state._send.wake = true
-	entry.offset += n
 	output._borrowed = false
 	output._token = {}
+	output._lent = 0
+	// A borrow lends parts of at most OUTPUT_GATHER_PARTS entries.
+	done: [OUTPUT_GATHER_PARTS]Output_Disposal
+	completed := 0
 
-	if entry.offset == len(entry.wire) + len(entry.tail) {
-		backing, lifetime, related := entry.backing, entry._lifetime, entry.related_lifetime
+	for left := n; left > 0; {
+		entry := &output._entries[output._head]
+		rest := len(entry.wire) + len(entry.tail) - entry.offset
+
+		if left < rest {
+			entry.offset += left
+			break
+		}
+
+		left -= rest
+		done[completed] = {entry.backing, entry._lifetime, entry.related_lifetime}
+		completed += 1
 		entry^ = {}
 		output._head = (output._head + 1) % len(output._entries)
 		output._count -= 1
-		// The callback may destroy/free Connection and State. All remaining
-		// owners are local, and no connection/ring access follows disposal.
-		owned_buffer_destroy(&backing)
-		stream_lifetime_release(&lifetime)
-		stream_lifetime_release(&related)
+	}
+
+	// A callback may destroy/free Connection and State. All remaining owners
+	// are local, and no connection/ring access follows disposal.
+	for &disposal in done[:completed] {
+		owned_buffer_destroy(&disposal.backing)
+		stream_lifetime_release(&disposal.lifetime)
+		stream_lifetime_release(&disposal.related)
 	}
 
 	return {}
