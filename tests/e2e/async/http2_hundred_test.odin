@@ -8,6 +8,11 @@ package async_e2e
 // the simulation's, which never released the engine's events. These runs
 // show the server finishing every response to the library's client, over
 // TCP and TLS, and to curl.
+//
+// The client's requests are answered only once all of them are open at
+// once (/gather), so the client must hold 100 streams open: its engine
+// starts with 8 stream slots, and before it grew them for its own requests
+// (h2_driver_grow) it never had more than 8 open, whatever its stream limit.
 
 import "base:runtime"
 import "core:fmt"
@@ -23,12 +28,42 @@ H2H_BODY :: 256 << 10
 
 h2h_body: []u8
 
-// GET /size/N answers the first N octets of h2h_body.
+// The /gather requests waiting for the rest (one connection task uses it).
+H2H_Gather :: struct {
+	waiting:  [H2H_STREAMS]async.Deferred_Producer,
+	arrived:  int,
+	complete: bool,
+}
+
+h2h_gather: H2H_Gather
+
+// GET /size/N answers the first N octets of h2h_body; GET /gather answers
+// all of it once H2H_STREAMS /gather requests are open at once.
 h2h_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	path := async.request_path(r)
 	n := len(h2h_body)
 	if strings.has_prefix(path, "/size/") {
 		n, _ = strconv.parse_int(path[len("/size/"):])
+	}
+	if path == "/gather" && !h2h_gather.complete {
+		g := &h2h_gather
+		if r.user != nil {
+			return .Waiting
+		}
+		if g.arrived + 1 < H2H_STREAMS {
+			producer, error := async.request_defer(r)
+			assert(error.kind == .None)
+			g.waiting[g.arrived] = producer
+			g.arrived += 1
+			r.user = rawptr(uintptr(g.arrived))
+			return .Waiting
+		}
+		// The last one wakes the others.
+		g.complete = true
+		for &producer in g.waiting[:g.arrived] {
+			_ = async.deferred_complete(&producer)
+			async.deferred_producer_release(&producer)
+		}
 	}
 	_ = async.response_bytes(w, 200, h2h_body[:min(n, len(h2h_body))])
 
@@ -63,8 +98,9 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	}
 	jobs := make([]UC_Job, H2H_STREAMS, runtime.heap_allocator())
 	defer delete(jobs, runtime.heap_allocator())
+	h2h_gather = {}
 	for &j in jobs {
-		j = {method = .GET, path = fmt.tprintf("/size/%d", H2H_BODY), timeout = 30 * time.Second}
+		j = {method = .GET, path = "/gather", timeout = 30 * time.Second}
 	}
 	run := UC_Runner {
 		port      = site.app.port,

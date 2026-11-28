@@ -1166,6 +1166,11 @@ h2_client_open :: proc(
 		return {kind = .Capacity}
 	}
 	handle, opened := http2.connection_open(&d.engine, fields, end_stream)
+	// The engine refuses a stream once its metadata slots are taken; it
+	// starts with 8 of them.
+	if opened.kind == .Limit_Exceeded && h2_driver_grow(d) {
+		handle, opened = http2.connection_open(&d.engine, fields, end_stream)
+	}
 	#partial switch opened.kind {
 	case .None:
 	case .Limit_Exceeded:

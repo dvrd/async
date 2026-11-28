@@ -1375,19 +1375,28 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	if fed.status == .Yield {
 		d.yield = true
 	}
-	if fed.status == .Backpressure && fed.reason == .Metadata {
-		stats, ok := http2.connection_stats(&d.engine)
-		if ok && stats.metadata_capacity < stats.max_stream_capacity {
-			capacity := min(stats.max_stream_capacity, max(2 * stats.metadata_capacity, 1))
-			if http2.connection_reserve_streams(&d.engine, capacity).kind == .None {
-				progress = true
-			}
-		}
+	if fed.status == .Backpressure && fed.reason == .Metadata && h2_driver_grow(d) {
+		progress = true
 	}
 
 	d.fed = progress || fed.work_used > 0
 
 	return d.fed
+}
+
+// Doubles the engine's stream metadata, up to its max_stream_capacity: the
+// engine starts with 8 slots and refuses a stream once they are taken, the
+// peer's (feed backpressure, .Metadata) or this side's own (connection_open,
+// .Limit_Exceeded). False when it holds them all already or could not grow.
+@(private)
+h2_driver_grow :: proc(d: ^H2_Driver) -> bool {
+	stats, ok := http2.connection_stats(&d.engine)
+	if !ok || stats.metadata_capacity >= stats.max_stream_capacity {
+		return false
+	}
+	capacity := min(stats.max_stream_capacity, max(2 * stats.metadata_capacity, 1))
+
+	return http2.connection_reserve_streams(&d.engine, capacity).kind == .None
 }
 
 // Polls the engine's events (Saba h2_pump_events 310-410). A tunnel's DATA,
