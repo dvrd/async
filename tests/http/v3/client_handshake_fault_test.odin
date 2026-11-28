@@ -581,3 +581,16 @@ h3_client_does_not_acknowledge_non_eliciting_handshake_packets :: proc(t: ^testi
 		handshake_fault_check(t, fault)
 	}
 }
+
+// Saba's former server-side http3_handshake cases, where an aioquic server
+// carried the fault and Saba's binary was the client.
+@(test)
+h3_client_handshake_faults :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+
+	for fault in Handshake_Fault {
+		if fault not_in HANDSHAKE_FAULT_CONTROLS {
+			handshake_fault_check(t, fault)
+		}
+	}
+}
