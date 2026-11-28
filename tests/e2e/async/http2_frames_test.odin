@@ -270,10 +270,14 @@ h2_client_facade_fills_data_frames :: proc(t: ^testing.T) {
 
 H2F_BIG :: 16 << 20
 // The TLS records a 16 MiB transfer may take toward its receiver: 1024 full
-// ones carry the payload; the headers, control frames and the records a write
-// ends before the next frame is queued made 1043 to 1099 more on macOS and up
-// to 1158 in a Linux container, and 1300 leaves a margin over that, far below
-// the 2058 to 2063 of a write per header and per payload.
+// ones carry the payload; with the headers, control frames and the records a
+// write ends before the next frame is queued they made 1043 to 1099 in all on
+// macOS and up to 1158 in a Linux container with v0.7.0's windows, and with
+// plan 079's growing stream windows 1039 to 1043 for the response and 1146 to
+// 1160 for the upload on macOS (the server's stream window grows from 64 KiB,
+// so the client's upload waits for credit more often at first). 1300 leaves a
+// margin over that, far below the 2058 to 2063 of a write per header and per
+// payload.
 H2F_RECORDS :: 1300
 // The transfers' timeouts. The facades' defaults (a 5 s response_timeout
 // bounds a stalled write, a 10 s settings_timeout the SETTINGS ACK) assume a
@@ -514,14 +518,19 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 			down.frames, down.largest, down.empty, up.frames, up.largest, up.empty,
 		)
 		// The receivers return credit in batches of half their window, on
-		// the connection and the stream: the client's window is 256 KiB (its
-		// retained_body_bytes), so 256 for the 16 MiB response; the server's
-		// 1 MiB, so 64 for the upload. One per DATA frame on each window made
-		// over 2000 each way.
+		// the connection and the stream, and a stream's window grows while it
+		// is read (plan 079). The client's budget is 16 MiB and its stream
+		// grows from 64 KiB to 4 MiB: 23 for the 16 MiB response when this was
+		// written (256 with v0.7.0's fixed 256 KiB windows). The server's
+		// budget is 1 MiB and its stream grows to 256 KiB: 164 for the upload
+		// (64 with v0.7.0's 1 MiB stream window). One per DATA frame on each
+		// window made over 2000 each way. The bounds leave room for timing.
 		log.infof(
 			"TCP through the proxy: %d WINDOW_UPDATEs toward the server, %d toward the client",
 			counted.frames.up.updates, counted.frames.down.updates,
 		)
+		testing.expectf(t, counted.frames.up.updates <= 64, "%d WINDOW_UPDATEs for the response", counted.frames.up.updates)
+		testing.expectf(t, counted.frames.down.updates <= 330, "%d WINDOW_UPDATEs for the upload", counted.frames.down.updates)
 		// The response to /big, then the answer to /sink: its length in digits.
 		answer := len(fmt.tprint(H2F_BIG))
 		testing.expect_value(t, down.bytes, H2F_BIG + answer)
