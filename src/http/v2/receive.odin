@@ -1634,10 +1634,14 @@ output_entry_rest :: proc(entry: ^Output_Entry) -> []u8 {
 	return entry.tail[entry.offset - len(entry.wire):]
 }
 
-// Hands body, a chunk that left its send queue, to the newest output entry
-// whose tail still points into it: the chunk then lives until that frame is
-// written or discarded. False when no queued frame uses it.
-output_hold_body :: proc(output: ^Output_State, body: ^Owned_Buffer) -> bool {
+// Hands body, a chunk of stream that left its send queue, to the newest
+// output entry that still sends from it: a DATA entry of the same stream whose
+// tail lies inside the chunk and that holds no chunk yet. The chunk then lives
+// until that frame is written or discarded. False when no entry qualifies; the
+// caller disposes the chunk as before. A held chunk is never replaced, so
+// chunks whose data overlap (which connection_send_data forbids) can at worst
+// be released before a frame that still points into them, never leaked.
+output_hold_body :: proc(output: ^Output_State, stream: Stream_Handle, body: ^Owned_Buffer) -> bool {
 	data := body.chunk.data
 
 	if len(data) == 0 {
@@ -1650,18 +1654,23 @@ output_hold_body :: proc(output: ^Output_State, body: ^Owned_Buffer) -> bool {
 	for i := output._count - 1; i >= 0; i -= 1 {
 		entry := &output._entries[(output._head + i) % len(output._entries)]
 
-		if len(entry.tail) == 0 {
+		if entry.header.kind != .Data || entry.stream != stream || len(entry.tail) == 0 {
 			continue
 		}
 
 		at := uintptr(raw_data(entry.tail))
 
-		if at >= start && at < end {
-			assert(!owned.valid(&entry.backing.chunk))
-			entry.backing = body^
-			body^ = {}
-			return true
+		if at < start || at + uintptr(len(entry.tail)) > end {
+			continue
 		}
+
+		if owned.valid(&entry.backing.chunk) {
+			return false
+		}
+
+		entry.backing = body^
+		body^ = {}
+		return true
 	}
 
 	return false

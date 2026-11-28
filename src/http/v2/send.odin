@@ -192,6 +192,12 @@ send_headers :: proc(
 	return error
 }
 
+// Queues source as the stream's next body chunk; the connection owns it from
+// here, on success. DATA frames send the chunk's own bytes, uncopied, so the
+// chunk lives until its last frame is written or discarded. Its data must not
+// overlap the data of another chunk the connection still owns (one buffer
+// submitted twice through a custom release): the connection may release one
+// of them while a frame of the other still points into the shared bytes.
 connection_send_data :: proc(
 	c: ^Connection,
 	handle: Stream_Handle,
@@ -1099,7 +1105,7 @@ output_sweep_dispose :: proc(
 	result.work_used += 1
 	result.status = .Yield
 	// Frames already cut from it still point into it: they keep it.
-	_ = output_hold_body(&s._output, &dispose)
+	_ = output_hold_body(&s._output, handle, &dispose)
 	return dispose
 }
 @(private)
@@ -1289,7 +1295,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			runtime._send.offset = 0
 			result.status = .Yield
 			// The frame just queued sends from the chunk: it owns it now.
-			if output_hold_body(output, &dispose) {
+			if output_hold_body(output, handle, &dispose) {
 				return result, {}, false
 			}
 			return result, dispose, true

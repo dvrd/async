@@ -2,6 +2,7 @@ package http2
 
 import rt "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:slice"
 import "shared:async/owned"
 import "core:testing"
@@ -366,4 +367,82 @@ h2_data_frames_stop_at_a_small_window :: proc(t: ^testing.T) {
 	testing.expect(t, blocked, "the connection waits for its window")
 	testing.expect_value(t, count, 4)
 	testing.expectf(t, slice.equal(sizes[:4], []int{16384, 16384, 16384, 16383}), "DATA frames: %v", sizes[:count])
+}
+
+test_send_count_release :: proc(storage: []u8, user_data: rawptr) {
+	(cast(^int)user_data)^ += 1
+}
+
+// Two chunks over one buffer, which connection_send_data forbids: stream 3
+// queues all 8 bytes and frames 4 (its window), then stream 1 queues the first
+// 4 and frames them, so its frame holds its chunk. Resetting stream 3 hands
+// its chunk only to its own frame, never to stream 1's (whose chunk it would
+// have replaced and leaked): both frames go out with their bytes and each
+// chunk is released once.
+@(test)
+h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.control_frames, limits.body_chunks, limits.retained_body_bytes = 8, 4, 1024
+	config.limits = limits
+	c: Connection
+	assert(connection_init(&c, config, {}, allocator).kind == .None)
+	// SETTINGS_INITIAL_WINDOW_SIZE 4: each stream frames 4 bytes at a time.
+	test_send_start(t, &c, .Client, []u8{0, 4, 0, 0, 0, 4})
+	short, long := test_send_fields("CUSTOM", "4"), test_send_fields("CUSTOM", "8")
+	first, first_error := connection_open(&c, short[:], false)
+	assert(first_error.kind == .None)
+	second, second_error := connection_open(&c, long[:], false)
+	assert(second_error.kind == .None)
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	test_send_output(t, &c, tape)
+
+	buffer := make([]u8, 8, rt.heap_allocator())
+	defer delete(buffer, rt.heap_allocator())
+	copy(buffer, "01234567")
+	releases := 0
+	whole, prefix := buffer[:], buffer[:4]
+	long_chunk, long_made := owned.take_custom(&whole, 8, test_send_count_release, &releases)
+	assert(long_made.kind == .None)
+	assert(connection_send_data(&c, second, &long_chunk, true).kind == .None)
+	assert(connection_flush(&c, 1 << 20).error.kind == .None)
+	short_chunk, short_made := owned.take_custom(&prefix, 4, test_send_count_release, &releases)
+	assert(short_made.kind == .None)
+	assert(connection_send_data(&c, first, &short_chunk, true).kind == .None)
+	assert(connection_flush(&c, 1 << 20).error.kind == .None)
+	testing.expect_value(t, releases, 0)
+
+	assert(connection_reset(&c, second, .Cancel).kind == .None)
+	for _ in 0 ..< 16 {
+		flushed := connection_flush(&c, 1 << 20)
+		assert(flushed.error.kind == .None)
+		life := connection_lifecycle(&c, 64)
+		assert(life.error.kind == .None)
+		if !test_send_output(t, &c, tape) && flushed.status != .Yield && life.status != .Yield {
+			break
+		}
+	}
+	testing.expect_value(t, releases, 2)
+	at := 0
+	sent: [2]string
+	for {
+		frame, ok := test_send_frame(tape, &at)
+		if !ok {
+			break
+		}
+		if frame.kind == 0 && len(frame.payload) > 0 {
+			sent[0 if frame.id == first.stream_id else 1] = string(frame.payload)
+		}
+	}
+	testing.expect_value(t, sent[0], "0123")
+	testing.expect_value(t, sent[1], "0123")
+	assert(connection_destroy(&c).kind == .None)
+	testing.expect_value(t, releases, 2)
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }
