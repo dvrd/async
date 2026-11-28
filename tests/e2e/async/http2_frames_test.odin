@@ -51,6 +51,8 @@ H2F_Parser :: struct {
 	have:   int,
 	left:   int,
 	count:  H2F_Count,
+	// Without tls: the WINDOW_UPDATE frames.
+	updates: int,
 }
 
 h2f_parse :: proc(p: ^H2F_Parser, data: []u8) {
@@ -82,6 +84,8 @@ h2f_parse :: proc(p: ^H2F_Parser, data: []u8) {
 			length := int(p.header[0]) << 16 | int(p.header[1]) << 8 | int(p.header[2])
 			if p.header[3] == 0 {
 				h2f_count(&p.count, length)
+			} else if p.header[3] == 8 {
+				p.updates += 1
 			}
 			p.left = length
 			p.have = 0
@@ -265,6 +269,11 @@ h2_client_facade_fills_data_frames :: proc(t: ^testing.T) {
 // --- the unified server and client, 16 MiB each way ---
 
 H2F_BIG :: 16 << 20
+// The TLS records a 16 MiB transfer may take toward its receiver: 1024 full
+// ones carry the payload, and margin over the 1085 measured for the headers,
+// control frames and the records a write ends before the next frame is
+// queued.
+H2F_RECORDS :: 1200
 // The transfers' timeouts. The facades' defaults (a 5 s response_timeout
 // bounds a stalled write, a 10 s settings_timeout the SETTINGS ACK) assume a
 // peer that keeps up; on a loaded machine, or under the address sanitizer, a
@@ -503,6 +512,15 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 			"TCP through the proxy: responses %d DATA frames (largest %d, %d empty), upload %d DATA frames (largest %d, %d empty)",
 			down.frames, down.largest, down.empty, up.frames, up.largest, up.empty,
 		)
+		// The receivers return credit in batches of half their window, on
+		// the connection and the stream: the client's window is 256 KiB (its
+		// retained_body_bytes), so 256 for the 16 MiB response; the server's
+		// 1 MiB, so 64 for the upload. One per DATA frame on each window made
+		// over 2000 each way.
+		log.infof(
+			"TCP through the proxy: %d WINDOW_UPDATEs toward the server, %d toward the client",
+			counted.frames.up.updates, counted.frames.down.updates,
+		)
 		// The response to /big, then the answer to /sink: its length in digits.
 		answer := len(fmt.tprint(H2F_BIG))
 		testing.expect_value(t, down.bytes, H2F_BIG + answer)
@@ -517,12 +535,12 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 	// bytes of plaintext, and each write the Stream submits ends one. The
 	// driver writes the queued frames together and the Stream packs them into
 	// its 16 KiB staging buffer, so a frame's header rides in the record of the
-	// payload before it when frames are queued. Here the receiver grants its
-	// window back one frame at a time, so the sender mostly writes each frame
-	// alone and a 16393-byte frame still takes a full record and one of 9
-	// bytes: the counts are logged, and every payload byte goes in full
-	// records. Each direction is counted alone, so the receiver's
-	// WINDOW_UPDATEs, which go the other way, are not in the count.
+	// payload before it: about one full record per 16 KiB (1043 to 1085
+	// measured, 2058 to 2063 with a write per header and per payload). That
+	// needs frames queued behind the one being written, which the receiver's
+	// batched WINDOW_UPDATEs and the facades' one frame of lookahead give.
+	// Each direction is counted alone, so the receiver's WINDOW_UPDATEs, which
+	// go the other way, are not in the count.
 	for exchanges in ([]H2F_Exchanges{.Get, .Post}) {
 		records := h2f_transfer(t, true, true, body, exchanges)
 		if records.frames == nil {
@@ -533,6 +551,7 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 			"TLS through the proxy, %v: %d application data records toward the receiver (%d full, largest %d)",
 			exchanges, toward.frames, toward.full, toward.largest,
 		)
+		testing.expectf(t, toward.frames <= H2F_RECORDS, "%v: %d records toward the receiver", exchanges, toward.frames)
 		testing.expectf(t, toward.full >= H2F_BIG / 16384, "%v: %d full records", exchanges, toward.full)
 		free(records.frames, runtime.heap_allocator())
 	}
