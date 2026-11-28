@@ -41,6 +41,10 @@ Fb :: struct {
 	pause:        bool,
 	owned:        [dynamic]Fb_Owned,
 	settings:     int,
+	// Above zero: the application consumes each DATA frame in reads of this
+	// many octets.
+	piece:        int,
+	reads:        int,
 }
 
 @(private = "file")
@@ -120,6 +124,18 @@ fb_take :: proc(f: ^Fb) -> bool {
 	return progress
 }
 
+// Serves the engine's credit and writes without new input.
+@(private = "file")
+fb_serve :: proc(f: ^Fb) {
+	for _ in 0 ..< 16 {
+		idle := connection_feed(&f.c, nil, 1 << 20)
+		assert(idle.error.kind == .None)
+		if !fb_take(f) && idle.status != .Yield {
+			return
+		}
+	}
+}
+
 // One turn of a transport loop; true on progress.
 @(private = "file")
 fb_round :: proc(f: ^Fb) -> bool {
@@ -143,6 +159,20 @@ fb_round :: proc(f: ^Fb) -> bool {
 				owned.flow = event.flow_bytes
 				assert(connection_data_take(&f.c, view.token, &owned.owner).kind == .None)
 				append(&f.owned, owned)
+				continue
+			}
+			if f.piece > 0 {
+				owner: Incoming_Data
+				assert(connection_data_take(&f.c, view.token, &owner).kind == .None)
+				for at := 0; at < int(event.flow_bytes); at += f.piece {
+					n := min(f.piece, int(event.flow_bytes) - at)
+					assert(connection_consume(&f.c, owner.consumption, u32(n)).kind == .None)
+					f.reads += 1
+					// Each read is its own turn of the loop: the credit it
+					// returns is served before the next read.
+					fb_serve(f)
+				}
+				incoming_data_destroy(&owner)
 				continue
 			}
 		}
@@ -281,9 +311,11 @@ fb_finish :: proc(f: ^Fb) {
 	delete(f.owned)
 }
 
-// 1 MiB over 1 MiB windows in 16384-octet frames: credit goes back in
-// WINDOW_UPDATEs of at least half a window, about two per window, where one
-// per DATA frame on each window made 128.
+// 1 MiB over 1 MiB windows in 16384-octet frames: credit goes back in a few
+// large WINDOW_UPDATEs, at most three per window, where one per DATA frame on
+// each window made 128. The peer here sends all its window at once, so the
+// window is crowded with DATA not yet read when the reads begin, and the last
+// batches go back before reaching half the window (control_credit_due).
 @(test)
 h2_flow_credit_returns_in_batches :: proc(t: ^testing.T) {
 	f := new(Fb, rt.heap_allocator())
@@ -298,7 +330,6 @@ h2_flow_credit_returns_in_batches :: proc(t: ^testing.T) {
 	log.infof("1 MiB received: %d connection and %d stream WINDOW_UPDATEs", f.updates[0], f.updates[1])
 	for id in ([2]u32{0, 1}) {
 		testing.expectf(t, f.updates[id] >= 1 && f.updates[id] <= 3, "window %d: %d WINDOW_UPDATEs", id, f.updates[id])
-		testing.expect(t, f.credit[id] / i64(f.updates[id]) >= WINDOW / 2)
 		testing.expect_value(t, fb_credited(f, id), i64(1 << 20))
 	}
 	fb_finish(f)
@@ -446,5 +477,87 @@ h2_flow_credit_waits_for_the_application :: proc(t: ^testing.T) {
 	testing.expect(t, f.updates[0] >= 1 && f.updates[1] >= 1)
 	testing.expect(t, fb_transfer(f, 1, 100000 - f.sent[1]))
 	testing.expect_value(t, fb_credited(f, 0), i64(100000))
+	fb_finish(f)
+}
+
+// Unread DATA on stream 3 takes more than half the connection window (and up
+// to all but 1000 octets of it) while the application reads stream 1: the
+// credit stream 1's reads return goes back once the peer's window runs low,
+// not only at half the window, so stream 1 keeps receiving. With the window's
+// half as the only rule the peer ran out of window with the credit held.
+// Windows: 64 KiB, the client facade's 256 KiB and the server facade's 1 MiB.
+@(test)
+h2_flow_credit_returns_when_unread_data_crowds_the_connection :: proc(t: ^testing.T) {
+	for window in ([3]i64{1 << 16, 256 << 10, 1 << 20}) {
+		for unread in ([2]i64{window * 3 / 5, window - 1000}) {
+			f := new(Fb, rt.heap_allocator())
+			fb_start(f, int(window))
+			fb_open(f, 1)
+			fb_open(f, 3)
+			f.pause = true
+			testing.expect_value(t, fb_send(f, 3, unread), unread)
+			fb_settle(f)
+			f.pause = false
+			ok := fb_transfer(f, 1, 2 * window)
+			testing.expectf(
+				t,
+				ok && f.sent[1] == 2 * window,
+				"window %d, %d unread: stream 1 got %d of %d (connection window left %d, held %d)",
+				window,
+				unread,
+				f.sent[1],
+				2 * window,
+				f.conn_avail,
+				f.c._state._inbound._receive_held,
+			)
+			fb_finish(f)
+			free(f, rt.heap_allocator())
+		}
+	}
+}
+
+// The same within one stream: the application holds more than half the
+// stream's window unread, then reads what follows as it comes. The stream's
+// credit goes back once its window runs low, so the stream keeps receiving.
+@(test)
+h2_flow_credit_returns_when_unread_data_crowds_the_stream :: proc(t: ^testing.T) {
+	for window in ([3]i64{1 << 16, 256 << 10, 1 << 20}) {
+		f := new(Fb, rt.heap_allocator())
+		fb_start(f, int(window))
+		fb_open(f, 1)
+		f.pause = true
+		testing.expect_value(t, fb_send(f, 1, window * 3 / 5), window * 3 / 5)
+		fb_settle(f)
+		f.pause = false
+		ok := fb_transfer(f, 1, 2 * window)
+		testing.expectf(t, ok, "window %d: stream 1 got %d (its window left %d)", window, f.sent[1], f.stream_avail[1])
+		fb_finish(f)
+		free(f, rt.heap_allocator())
+	}
+}
+
+// Tiny reads into a crowded window: stream 3 leaves 4096 octets of a 64 KiB
+// window, and the application reads stream 1 a hundred octets at a time.
+// Every WINDOW_UPDATE increments by at least 1 (fb_take checks), and there is
+// never more than one per read: credit goes back a frame at a time while the
+// window has room, and only once the peer's window is spent does each read
+// return what it read, the rate an immediate return had for every read.
+@(test)
+h2_flow_credit_with_tiny_reads_into_a_crowded_window :: proc(t: ^testing.T) {
+	f := new(Fb, rt.heap_allocator())
+	defer free(f, rt.heap_allocator())
+	fb_start(f, 1 << 16)
+	fb_open(f, 1)
+	fb_open(f, 3)
+	f.pause = true
+	testing.expect_value(t, fb_send(f, 3, (1 << 16) - 4096), i64((1 << 16) - 4096))
+	fb_settle(f)
+	f.pause = false
+	f.piece = 100
+	testing.expect(t, fb_transfer(f, 1, 50000), "stream 1 stalled")
+	log.infof("tiny reads: %d reads, %d connection and %d stream WINDOW_UPDATEs", f.reads, f.updates[0], f.updates[1])
+	testing.expect(t, f.updates[0] >= 1 && f.updates[0] <= f.reads)
+	testing.expect(t, f.updates[1] <= f.reads)
+	testing.expect_value(t, fb_credited(f, 1), i64(50000))
 	fb_finish(f)
 }

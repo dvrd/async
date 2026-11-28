@@ -70,8 +70,9 @@ Receive_State :: struct {
 	// The raise of the connection window past 65535 at the start, which goes
 	// out at once whatever its size.
 	_window_raise:                                                                     bool,
-	// A stream's window shrank (SETTINGS_INITIAL_WINDOW_SIZE): streams whose
-	// held credit reached half their new window return it.
+	// Held credit may be due without new credit (control_credit_due): a
+	// stream's window shrank (SETTINGS_INITIAL_WINDOW_SIZE), or DATA lowered
+	// what the peer may still send. The windows whose credit is due return it.
 	_held_sweep:                                                                       bool,
 	_reset:                                                                            Receive_Reset,
 	_frame_error:                                                                      Error,
@@ -893,6 +894,10 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		r._receive_window = next
 		r._frame_connection_charged = true
+		// Held credit may be due now that the peer's window is smaller.
+		if control_connection_due(s) {
+			r._held_sweep = true
+		}
 		return {work_used = 1, status = .Yield}
 	}
 
@@ -964,6 +969,9 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		runtime._receive_window = next
 		r._frame_stream_charged = true
+		if runtime._receive_held > 0 && control_stream_due(s, runtime) {
+			r._held_sweep = true
+		}
 		payload, _ := data_payload_decode({r._header, r._scratch[:int(r._header.length)]})
 
 		// Content this endpoint can never hold fails its stream now, while the
@@ -2229,7 +2237,8 @@ Credit_Source :: enum {
 	Receipt,
 	Padding,
 	Connection_Discard,
-	// No new credit: a stream returns what it holds (_held_sweep).
+	// No new credit: the connection or a stream returns what it holds
+	// (_held_sweep).
 	Held,
 }
 Credit_Phase :: enum {
@@ -2259,10 +2268,9 @@ control_credit_active :: proc(s: ^Connection_State) -> bool {
 
 // The credit a window returns in one WINDOW_UPDATE: half its size, as
 // nghttp2 does (nghttp2_should_send_window_update), and at least one octet.
-// Consumed credit below it is held, so the peer always keeps at least half
-// the window it may send into, less what the application has not consumed;
-// a WINDOW_UPDATE per DATA frame made a sender whose receiver keeps up write
-// one frame at a time.
+// Consumed credit below it is held, unless unread DATA crowds the window
+// (control_credit_due); a WINDOW_UPDATE per DATA frame made a sender whose
+// receiver keeps up write one frame at a time.
 control_credit_threshold :: proc(window: i64) -> i64 {
 	return max(1, window / 2)
 }
@@ -2273,13 +2281,67 @@ control_connection_window :: proc(s: ^Connection_State) -> i64 {
 	return receive_window_effective(s._config.limits)
 }
 
-// A stream that holds at least half its window's credit, after that window
-// shrank; nil when none does.
-control_held_stream :: proc(s: ^Connection_State) -> ^Stream_Runtime {
+// Whether a window returns the credit it holds (pending, consumed and not yet
+// returned) now. remaining is what the peer may still send into it: the
+// window less the DATA received and not yet credited back, which is the DATA
+// the application has not consumed (unread) plus pending. window is the
+// window's size, frame the largest DATA payload this endpoint accepts.
+//
+// The batch is half the window (control_credit_threshold). Alone that rule
+// can strand a reader: when unread DATA, of other streams or of this one,
+// takes more than half the window, the peer runs out of window while pending
+// is still below half, and nothing is returned. So pending also goes back
+// once remaining fell below the threshold and pending is at least one frame
+// (or the threshold, if smaller), and whenever remaining reached 0. Tiny reads
+// into a crowded window then return credit a frame at a time, not an octet at
+// a time, and every increment is at least 1.
+//
+// Liveness: control_credit_step applies this when credit is consumed, and
+// receive_data_step requests a sweep (_held_sweep) when DATA lowers remaining
+// to where it applies, so a window whose remaining is 0 never keeps pending
+// credit. Then remaining = window - unread, and while unread < window the peer
+// may send: for any unread DATA short of the whole window, a reader makes
+// progress. Only a window filled with DATA nobody consumes stops the peer, as
+// flow control intends.
+control_credit_due :: proc(pending, remaining, window, frame: i64) -> bool {
+	if pending <= 0 {
+		return false
+	}
+
+	threshold := control_credit_threshold(window)
+
+	if pending >= threshold {
+		return true
+	}
+
+	return remaining < threshold && (pending >= min(threshold, frame) || remaining <= 0)
+}
+
+// The largest DATA payload this endpoint accepts, the unit control_credit_due
+// returns crowded credit in.
+control_credit_frame :: proc(s: ^Connection_State) -> i64 {
+	return i64(max(1, s._config.limits.frame_payload_bytes))
+}
+
+// Whether the connection's held credit is due (control_credit_due).
+control_connection_due :: proc(s: ^Connection_State) -> bool {
+	r := &s._inbound
+
+	return control_credit_due(r._receive_held, r._receive_window, control_connection_window(s), control_credit_frame(s))
+}
+
+// Whether a stream's held credit is due (control_credit_due).
+control_stream_due :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> bool {
 	window := i64(s._local_settings._acknowledged.initial_window_size)
 
+	return control_credit_due(runtime._receive_held, runtime._receive_window, window, control_credit_frame(s))
+}
+
+// A stream whose held credit is due, after its window shrank or DATA
+// crowded it; nil when none is.
+control_held_stream :: proc(s: ^Connection_State) -> ^Stream_Runtime {
 	for runtime in s._runtime {
-		if runtime == nil || runtime._receive_held < control_credit_threshold(window) {
+		if runtime == nil || runtime._receive_held <= 0 || !control_stream_due(s, runtime) {
 			continue
 		}
 
@@ -2369,18 +2431,22 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					raise  = s._inbound._window_raise,
 				}
 			} else if s._inbound._held_sweep {
-				runtime := control_held_stream(s)
-
-				if runtime == nil {
+				if control_connection_due(s) {
+					// The connection's held credit alone; no stream's.
+					tx^ = {
+						phase  = .Connection_Update,
+						source = .Held,
+					}
+				} else if runtime := control_held_stream(s); runtime != nil {
+					tx^ = {
+						phase          = .Stream_Update,
+						source         = .Held,
+						stream         = runtime._handle,
+						wire_stream_id = runtime._handle.stream_id,
+					}
+				} else {
 					s._inbound._held_sweep = false
 					return result
-				}
-
-				tx^ = {
-					phase          = .Stream_Update,
-					source         = .Held,
-					stream         = runtime._handle,
-					wire_stream_id = runtime._handle.stream_id,
 				}
 			} else {
 				return result
@@ -2413,7 +2479,9 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return result
 			}
 
-			if pending > 0 && (tx.raise || pending >= control_credit_threshold(control_connection_window(s))) {
+			window, frame := control_connection_window(s), control_credit_frame(s)
+
+			if pending > 0 && (tx.raise || control_credit_due(pending, s._inbound._receive_window, window, frame)) {
 				payload: [4]u8
 				frame_put_u32(payload[:], 0, u32(pending))
 				error := control_enqueue_state(s, {kind = .Window_Update, length = 4}, payload[:])
@@ -2451,9 +2519,10 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					return result
 				}
 
-				// Held until it reaches half the stream's window. A stream that
-				// ended needs none back: it no longer reaches this branch.
-				if pending > 0 && pending >= control_credit_threshold(i64(acknowledged)) {
+				// Held until it reaches half the stream's window, or unread DATA
+				// crowds it (control_credit_due). A stream that ended needs none
+				// back: it no longer reaches this branch.
+				if control_credit_due(pending, runtime._receive_window, i64(acknowledged), control_credit_frame(s)) {
 					payload: [4]u8
 					frame_put_u32(payload[:], 0, u32(pending))
 					error := control_enqueue_state(
