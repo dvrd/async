@@ -51,6 +51,21 @@ Client :: struct {
 	piece_sent:     int,
 	// Passed to h1_exchange_finish.
 	trailers:       []http.Header,
+	// After pushing body (less than content_length, or a chunked body), ask
+	// for the head without finishing; the first .Wrong_Phase posts held.
+	hold:           bool,
+	held:           ^sync.Sema,
+	wrong_phase:    int,
+	// What a write after the head returned, while holding.
+	late_write:     Error_Kind,
+	// Resumes, when the exchange began and when it ended, and whether its
+	// response was read to its end (it then closes gracefully).
+	resumes:        int,
+	// Above zero: the exchange's deadline, from its begin.
+	timeout:        time.Duration,
+	began:          time.Tick,
+	ended:          time.Tick,
+	complete:       bool,
 	// What the second h1_exchange_write returned.
 	second_n:       int,
 	second_error:   Error_Kind,
@@ -81,12 +96,16 @@ client_record :: proc(c: ^Client, error: Error) {
 	if c.error.kind == .None {
 		c.error = error
 	}
+	if c.ended == {} {
+		c.ended = time.tick_now()
+	}
 	c.step = .Done
 }
 
 @(private = "file")
 client_resume :: proc(data: rawptr) -> Resume_Result {
 	c := cast(^Client)data
+	c.resumes += 1
 	if c.step != .Begin {
 		if error := stream_drive(&c.stream); error.kind != .None {
 			client_record(c, error)
@@ -97,6 +116,9 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 		error: Error
 		switch c.step {
 		case .Begin:
+			if c.timeout > 0 {
+				c.config.deadline = deadline_after(c.r, c.timeout)
+			}
 			if error = accept_tcp(&c.stream, &c.task, c.socket, {}); error.kind == .None {
 				error = h1_exchange_begin(&c.x, &c.task, &c.stream, &c.request, c.content_length, c.config)
 			}
@@ -106,10 +128,11 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				client_record(c, error)
 				continue
 			}
+			c.began = time.tick_now()
 			c.step = .Write
 		case .Write:
 			if c.body_sent == len(c.body) && c.piece >= len(c.sizes) {
-				c.step = .Finish
+				c.step = .Head if c.hold else .Finish
 				continue
 			}
 			data := c.body[c.body_sent:]
@@ -200,9 +223,20 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				if c.cancel_at_head {
 					h1_exchange_cancel(&c.x)
 				}
+				if c.hold {
+					late := [1]u8{'x'}
+					_, written := h1_exchange_write(&c.x, late[:])
+					c.late_write = written.kind
+				}
 				continue
 			}
-			if error.kind != .Pending {
+			if error.kind == .Wrong_Phase && c.hold {
+				// No early answer yet: h1_exchange_wait waits for one.
+				c.wrong_phase += 1
+				if c.wrong_phase == 1 && c.held != nil {
+					sync.post(c.held)
+				}
+			} else if error.kind != .Pending {
 				client_record(c, error)
 				continue
 			}
@@ -223,6 +257,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Done:
 			c.reusable = h1_exchange_reusable(&c.x)
+			c.complete = h1_exchange_response_complete(&c.x)
 			failure := h1_exchange_failure(&c.x)
 			c.failure, c.decode_failure = failure.http, failure.decode
 			c.on_wire, c.started = h1_exchange_sent(&c.x)
@@ -257,6 +292,10 @@ Server_Script :: struct {
 	signal:       ^sync.Sema,
 	// After the response, the server keeps reading until the client closes.
 	drain:        bool,
+	// Waited for before the response is written.
+	go:           ^sync.Sema,
+	// With close: the close resets the connection (SO_LINGER 0).
+	reset:        bool,
 	// The request body is chunked: the server reads until it ended, and keeps
 	// it de-chunked in body.
 	chunked:      bool,
@@ -335,6 +374,9 @@ run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
 			break
 		}
 	}
+	if script.go != nil {
+		testing.expect(t, sync.sema_wait_with_timeout(script.go, 10 * time.Second), "the client asked for the head first")
+	}
 	if script.response != "" {
 		_, _ = net.send_tcp(server, transmute([]u8)script.response)
 	}
@@ -349,6 +391,9 @@ run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
 		}
 	}
 	if script.close {
+		if script.reset {
+			_ = net.set_option(server, .Linger, time.Duration(0))
+		}
 		net.close(server)
 	}
 	testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 10 * time.Second))
@@ -670,6 +715,109 @@ h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.body_sent, c.chunk)
 	testing.expect_value(t, c.status, 413)
 	testing.expect(t, !c.reusable)
+}
+
+// An upload whose caller pushes nothing more (none of a 32 MiB body, part of
+// it, or nothing of a chunked one): h1_exchange_head sends the request head
+// and says .Wrong_Phase while no answer arrived; h1_exchange_wait then waits
+// for an early final response, which h1_exchange_head returns. The upload
+// stops: a write after it is .Peer_Closed.
+@(test)
+h1_client_early_response_before_the_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	cases := []struct {
+		name:           string,
+		content_length: i64,
+		pushed:         int,
+	} {
+		{"nothing pushed", 32 * 1024 * 1024, 0},
+		{"part pushed", 32 * 1024 * 1024, 4096},
+		{"chunked, nothing pushed", -1, 0},
+	}
+	allocator := runtime.heap_allocator()
+	for test in cases {
+		c := new(Client, allocator)
+		defer free(c, allocator)
+		body := make([]u8, test.pushed, allocator)
+		defer delete(body, allocator)
+		held: sync.Sema
+		c.request = {
+			method = .POST,
+			url    = "http://example.test/upload",
+		}
+		c.body = body
+		c.content_length = test.content_length
+		c.hold = true
+		c.held = &held
+		script := Server_Script {
+			response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nno!",
+			go       = &held,
+			drain    = true,
+		}
+		run_client(t, c, &script)
+		testing.expectf(t, c.error.kind == .None, "%s: error %v", test.name, c.error.kind)
+		testing.expectf(t, c.wrong_phase >= 1, "%s: no .Wrong_Phase before the answer", test.name)
+		testing.expectf(t, c.status == 413, "%s: status %d", test.name, c.status)
+		testing.expectf(t, string(c.received[:c.received_n]) == "no!", "%s: body %q", test.name, string(c.received[:c.received_n]))
+		testing.expectf(t, c.late_write == .Peer_Closed, "%s: a write after the answer: %v", test.name, c.late_write)
+		testing.expectf(t, c.body_sent == test.pushed, "%s: %d bytes pushed", test.name, c.body_sent)
+		testing.expectf(t, !c.reusable, "%s: reusable after an early answer", test.name)
+		request := string(script.request[:script.request_n])
+		testing.expectf(t, strings.has_prefix(request, "POST /upload HTTP/1.1\r\n"), "%s: the server read %q", test.name, request)
+	}
+}
+
+// The same uploads, but the server closes without answering, with an end or
+// a reset. The caller writes no more, so h1_exchange_wait's wake for read
+// fails the exchange at once instead of at its deadline; h1_exchange_head
+// returns the failure, the task does not spin, and the response was not read
+// to its end, so the Stream is aborted, not closed gracefully.
+@(test)
+h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	cases := []struct {
+		name:           string,
+		content_length: i64,
+		pushed:         int,
+		reset:          bool,
+	} {
+		{"end, nothing pushed", 32 * 1024 * 1024, 0, false},
+		{"end, part pushed", 32 * 1024 * 1024, 4096, false},
+		{"end, chunked, nothing pushed", -1, 0, false},
+		{"reset, nothing pushed", 32 * 1024 * 1024, 0, true},
+		{"reset, part pushed", 32 * 1024 * 1024, 4096, true},
+	}
+	allocator := runtime.heap_allocator()
+	for test in cases {
+		c := new(Client, allocator)
+		defer free(c, allocator)
+		body := make([]u8, test.pushed, allocator)
+		defer delete(body, allocator)
+		held: sync.Sema
+		c.request = {
+			method = .POST,
+			url    = "http://example.test/upload",
+		}
+		c.body = body
+		c.content_length = test.content_length
+		c.hold = true
+		c.held = &held
+		c.timeout = 5 * time.Second
+		script := Server_Script {
+			go    = &held,
+			close = true,
+			reset = test.reset,
+		}
+		run_client(t, c, &script)
+		took := time.tick_diff(c.began, c.ended)
+		testing.expectf(t, c.error.kind != .None && c.error.kind != .Timeout, "%s: error %v (%v)", test.name, c.error.kind, c.failure.kind)
+		testing.expectf(t, took < time.Second, "%s: failed after %v", test.name, took)
+		testing.expectf(t, c.wrong_phase >= 1 && c.wrong_phase < 10, "%s: %d .Wrong_Phase", test.name, c.wrong_phase)
+		testing.expectf(t, c.resumes < 20, "%s: %d resumes", test.name, c.resumes)
+		testing.expectf(t, c.status == 0 && !c.complete && !c.reusable, "%s: status %d, complete %v", test.name, c.status, c.complete)
+		testing.expectf(t, c.body_sent == test.pushed, "%s: %d bytes pushed", test.name, c.body_sent)
+		fmt.printfln("%s: %v (%v) after %v, %d .Wrong_Phase, %d resumes", test.name, c.error.kind, c.failure.kind, took, c.wrong_phase, c.resumes)
+	}
 }
 
 // A server that does not take chunked (an HTTP/1.0 server, or one that wants
