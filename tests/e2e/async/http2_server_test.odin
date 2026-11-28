@@ -85,6 +85,9 @@ H2E_App :: struct {
 	quiescent:  [H2E_CONNS]bool,
 	// Each connection's h2_server_failure when it retired.
 	failures:   [H2E_CONNS]async.H2_Failure,
+	// Each connection's on_cancel calls when it retired: h2e_app_stop frees
+	// the connection, so a test reads them here.
+	cancels:    [H2E_CONNS]int,
 	// What h2_request_read said once /endless was reset by the peer.
 	reset_read: async.Error,
 	// /defer: answered on the connection task after the worker completed.
@@ -315,6 +318,7 @@ h2e_conn_done :: proc(data: rawptr) {
 	c.app.final[c.index] = async.h2_server_stats(&c.server)
 	c.app.failures[c.index] = async.h2_server_failure(&c.server)
 	c.app.quiescent[c.index] = async.stream_quiescent(&c.stream)
+	c.app.cancels[c.index] = intrinsics.atomic_load(&c.cancels)
 	async.h2_server_destroy(&c.server)
 	async.stream_destroy(&c.stream)
 	sync.post(&c.app.retired)
@@ -2056,7 +2060,8 @@ h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 	if c != nil {
-		cancels := intrinsics.atomic_load(&c.cancels)
+		// c is freed by now (h2e_app_stop): its count, kept when it retired.
+		cancels := app.cancels[0]
 		log.infof("on_cancel ran %d times for a TLS connection", cancels)
 		testing.expectf(t, cancels <= 8, "on_cancel ran %d times", cancels)
 	}
