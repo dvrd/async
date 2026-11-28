@@ -1473,10 +1473,16 @@ Output_View :: struct {
 	token: Output_Token,
 	bytes: []u8,
 }
-// Immutable wire groups use fixed control/DATA workspace or owned header
-// backing, with independently retained primary and optional related streams.
+// Immutable wire groups use fixed control workspace or owned header backing,
+// with independently retained primary and optional related streams. A DATA
+// frame keeps only its 9-byte header in the control workspace (wire) and sends
+// its payload from the queued body chunk itself (tail, which payload equals):
+// the bytes go out after wire, uncopied. The chunk stays in its send queue
+// while frames are cut from it; once it leaves the queue the newest entry
+// whose tail points into it owns it (backing) until that entry is written.
 Output_Entry :: struct {
 	wire:                  []u8,
+	tail:                  []u8,
 	header:                Frame_Header,
 	payload:               []u8,
 	backing:               Owned_Buffer,
@@ -1587,8 +1593,9 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 }
 
 // Repeated front while borrowed returns exactly the same immutable view/token.
-// A new borrow consumes a never-wrapping generation, even after release without
-// byte progress. Exhaustion is observable in connection_stats and stops output;
+// A view is contiguous wire bytes, not always a whole frame: a DATA frame is
+// two views, its 9-byte header and then its payload. A new borrow consumes a
+// never-wrapping generation, even after release without byte progress. Exhaustion is observable in connection_stats and stops output;
 // the caller may release an existing borrow and destroy the connection safely.
 connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 	if !connection_valid(c) || c._busy {
@@ -1614,7 +1621,50 @@ connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 
 	entry := &output._entries[output._head]
 
-	return {output._token, entry.wire[entry.offset:]}, true
+	return {output._token, output_entry_rest(entry)}, true
+}
+
+// The bytes of entry still to write, up to the end of its current part: the
+// rest of wire, then the rest of tail.
+output_entry_rest :: proc(entry: ^Output_Entry) -> []u8 {
+	if entry.offset < len(entry.wire) {
+		return entry.wire[entry.offset:]
+	}
+
+	return entry.tail[entry.offset - len(entry.wire):]
+}
+
+// Hands body, a chunk that left its send queue, to the newest output entry
+// whose tail still points into it: the chunk then lives until that frame is
+// written or discarded. False when no queued frame uses it.
+output_hold_body :: proc(output: ^Output_State, body: ^Owned_Buffer) -> bool {
+	data := body.chunk.data
+
+	if len(data) == 0 {
+		return false
+	}
+
+	start := uintptr(raw_data(data))
+	end := start + uintptr(len(data))
+
+	for i := output._count - 1; i >= 0; i -= 1 {
+		entry := &output._entries[(output._head + i) % len(output._entries)]
+
+		if len(entry.tail) == 0 {
+			continue
+		}
+
+		at := uintptr(raw_data(entry.tail))
+
+		if at >= start && at < end {
+			assert(!owned.valid(&entry.backing.chunk))
+			entry.backing = body^
+			body^ = {}
+			return true
+		}
+	}
+
+	return false
 }
 
 // n denotes local transport acceptance, not remote processing. Every successful
@@ -1633,7 +1683,7 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 
 	entry := &output._entries[output._head]
 
-	if n < 0 || n > len(entry.wire) - entry.offset {
+	if n < 0 || n > len(output_entry_rest(entry)) {
 		return {kind = .Invalid_Input}
 	}
 
@@ -1642,7 +1692,7 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 	output._borrowed = false
 	output._token = {}
 
-	if entry.offset == len(entry.wire) {
+	if entry.offset == len(entry.wire) + len(entry.tail) {
 		backing, lifetime, related := entry.backing, entry._lifetime, entry.related_lifetime
 		entry^ = {}
 		output._head = (output._head + 1) % len(output._entries)

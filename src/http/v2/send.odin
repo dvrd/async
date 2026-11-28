@@ -1098,6 +1098,8 @@ output_sweep_dispose :: proc(
 	s._send.sweep_pending = false
 	result.work_used += 1
 	result.status = .Yield
+	// Frames already cut from it still point into it: they keep it.
+	_ = output_hold_body(&s._output, &dispose)
 	return dispose
 }
 @(private)
@@ -1211,12 +1213,10 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			return result, {}, false
 		}
 
-		payload := min(
-			remaining,
-			output._slot_bytes - FRAME_HEADER_SIZE,
-			int(s._peer.max_frame_size),
-			int(work - result.work_used),
-		)
+		// The payload goes out from the chunk itself (Output_Entry.tail), so
+		// neither the control slot nor the work budget bounds it: only the
+		// peer's SETTINGS_MAX_FRAME_SIZE, the chunk and the windows do.
+		payload := min(remaining, int(s._peer.max_frame_size))
 
 		if payload > 0 {
 			payload = min(payload, int(s._inbound._send_window), int(runtime._send_window))
@@ -1253,19 +1253,17 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		output_header_write(wire, u32(payload), .Data, flags, handle.stream_id)
-		copy(
-			wire[FRAME_HEADER_SIZE:FRAME_HEADER_SIZE + payload],
-			data[runtime._send.offset:runtime._send.offset + payload],
-		)
+		tail := data[runtime._send.offset:runtime._send.offset + payload]
 		s._inbound._send_window -= i64(payload)
 		runtime._send_window -= i64(payload)
 		_, map_error := stream_map_step(&s._streams, handle, .Send_Data, end_stream)
 		assert(map_error.kind == .None && transition.disposition == .Process)
 		output._group += 1
 		output._entries[index] = {
-			wire      = wire[:FRAME_HEADER_SIZE + payload],
+			wire      = wire[:FRAME_HEADER_SIZE],
+			tail      = tail,
 			header    = {u32(payload), .Data, flags, handle.stream_id},
-			payload   = wire[FRAME_HEADER_SIZE:FRAME_HEADER_SIZE + payload],
+			payload   = tail,
 			_lifetime = lifetime,
 			group     = output._group,
 			stream    = handle,
@@ -1281,13 +1279,19 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		send.cursor_id = handle.stream_id
 		send.sweep_left = s._streams._occupied
 		send.sweep_pending = false
-		result.work_used += u32(max(1, payload))
+		// A frame costs its payload, up to what the budget has left: framing a
+		// large payload copies nothing, so it may end the budget at once.
+		result.work_used += u32(min(max(1, payload), int(work - result.work_used)))
 
 		if present && runtime._send.offset == len(data) {
 			dispose, found := owned_queue_take(&runtime._send_queue)
 			assert(found)
 			runtime._send.offset = 0
 			result.status = .Yield
+			// The frame just queued sends from the chunk: it owns it now.
+			if output_hold_body(output, &dispose) {
+				return result, {}, false
+			}
 			return result, dispose, true
 		}
 	}

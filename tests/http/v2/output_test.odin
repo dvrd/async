@@ -1,6 +1,8 @@
 package http2
 
 import rt "base:runtime"
+import "core:fmt"
+import "core:slice"
 import "shared:async/owned"
 import "core:testing"
 import "shared:async/http/hpack"
@@ -261,4 +263,107 @@ h2_send_empty_end_debt :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, ends, 1)
 	assert(connection_destroy(&c).kind == .None)
+}
+
+// The payload sizes of the DATA frames of stream id on tape, at most
+// len(sizes) of them, and how many there were.
+test_send_data_sizes :: proc(tape: ^Test_Send_Tape, id: u32, sizes: []int) -> int {
+	at, n := 0, 0
+
+	for {
+		frame, ok := test_send_frame(tape, &at)
+
+		if !ok {
+			return n
+		}
+
+		if frame.kind == 0 && frame.id == id {
+			if n < len(sizes) {
+				sizes[n] = len(frame.payload)
+			}
+			n += 1
+		}
+	}
+}
+
+// Sends one chunk of body bytes, after peer SETTINGS (settings) and, when
+// window > 0, a connection WINDOW_UPDATE of window; returns the DATA frame
+// sizes the connection wrote, and whether it stopped on its window.
+test_send_body_frames :: proc(
+	t: ^testing.T,
+	body: int,
+	settings: []u8,
+	window: u32,
+	sizes: []int,
+) -> (
+	count: int,
+	blocked: bool,
+) {
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.retained_body_bytes = 1 << 20
+	config.limits = limits
+	c: Connection
+	assert(connection_init(&c, config, {}, rt.heap_allocator()).kind == .None)
+	defer assert(connection_destroy(&c).kind == .None)
+	test_send_start(t, &c, .Client, settings)
+	if window > 0 {
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 8, 0, 0, []u8{u8(window >> 24), u8(window >> 16), u8(window >> 8), u8(window)})
+		capture: Test_Receive_Capture
+		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error.kind == .None)
+	}
+	length: [16]u8
+	fields := test_send_fields("CUSTOM", fmt.bprint(length[:], body))
+	stream, error := connection_open(&c, fields[:], false)
+	assert(error.kind == .None)
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	test_send_output(t, &c, tape)
+	source, allocation := owned_send_fixture(body)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	result := test_send_drain(t, &c, tape, 1 << 20)
+	blocked = result.status == .Backpressure && result.reason == .Window
+	count = test_send_data_sizes(tape, stream.stream_id, sizes)
+
+	return
+}
+
+// SETTINGS_INITIAL_WINDOW_SIZE 2^31-1, so only the frame size bounds a frame.
+TEST_SEND_WIDE :: []u8{0, 4, 0x7f, 0xff, 0xff, 0xff}
+
+@(test)
+h2_data_frames_fill_the_default_frame_size :: proc(t: ^testing.T) {
+	sizes: [8]int
+	count, blocked := test_send_body_frames(t, 40000, TEST_SEND_WIDE, 1 << 20, sizes[:])
+	testing.expect(t, !blocked)
+	testing.expect_value(t, count, 3)
+	testing.expectf(t, slice.equal(sizes[:3], []int{16384, 16384, 7232}), "DATA frames: %v", sizes[:count])
+}
+
+@(test)
+h2_data_frames_grow_to_a_larger_peer_frame_size :: proc(t: ^testing.T) {
+	// The wide window, then SETTINGS_MAX_FRAME_SIZE 65536.
+	settings := []u8{0, 4, 0x7f, 0xff, 0xff, 0xff, 0, 5, 0, 1, 0, 0}
+	sizes: [8]int
+	count, blocked := test_send_body_frames(t, 98304, settings, 1 << 20, sizes[:])
+	testing.expect(t, !blocked)
+	testing.expect_value(t, count, 2)
+	testing.expectf(t, slice.equal(sizes[:2], []int{65536, 32768}), "DATA frames: %v", sizes[:count])
+}
+
+@(test)
+h2_data_frames_stop_at_a_small_window :: proc(t: ^testing.T) {
+	// SETTINGS_INITIAL_WINDOW_SIZE 1000: the stream may send 1000 bytes.
+	sizes: [8]int
+	count, blocked := test_send_body_frames(t, 40000, []u8{0, 4, 0, 0, 0x03, 0xe8}, 1 << 20, sizes[:])
+	testing.expect(t, blocked, "the stream waits for its window")
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, sizes[0], 1000)
+	// The connection window, at its initial 65535, bounds a frame the same way.
+	count, blocked = test_send_body_frames(t, 70000, TEST_SEND_WIDE, 0, sizes[:])
+	testing.expect(t, blocked, "the connection waits for its window")
+	testing.expect_value(t, count, 4)
+	testing.expectf(t, slice.equal(sizes[:4], []int{16384, 16384, 16384, 16383}), "DATA frames: %v", sizes[:count])
 }
