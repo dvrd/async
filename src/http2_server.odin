@@ -80,6 +80,11 @@ H2_DEFAULT_INFORMATIONAL :: 7
 H2_DEFAULT_SETTINGS_TIMEOUT :: 10 * time.Second
 H2_DEFAULT_IDLE_TIMEOUT :: 5 * time.Second
 H2_DEFAULT_BODY_TIMEOUT :: 30 * time.Second
+// The minimum-progress rule for request bodies (H2_Server_Config.body_min_rate,
+// body_rate_grace): Apache's mod_reqtimeout defaults, 500 octets a second
+// after 20 seconds.
+H2_DEFAULT_BODY_MIN_RATE :: 500
+H2_DEFAULT_BODY_RATE_GRACE :: 20 * time.Second
 H2_DEFAULT_RESPONSE_TIMEOUT :: 5 * time.Second
 
 // Settings for one HTTP/2 server connection. Zero values select the defaults
@@ -120,8 +125,20 @@ H2_Server_Config :: struct {
 	// H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
 	// Reset a request whose body has not moved for this long. Zero is
-	// H2_DEFAULT_BODY_TIMEOUT.
+	// H2_DEFAULT_BODY_TIMEOUT. Any octet moves it, so it does not bound a
+	// trickle; body_min_rate does.
 	body_timeout:            time.Duration,
+	// A request body must average at least body_min_rate octets a second once
+	// it was measured for body_rate_grace, or its stream is reset with CANCEL
+	// (h2_request_read then says .Timeout) and its octets are dropped. Only
+	// time the client had room to send a full frame, on the stream and the
+	// connection, is measured: while the application leaves the window full,
+	// the client is not the slow side. A one-octet trickle that keeps
+	// body_timeout from firing cannot hold a stream past the grace this way.
+	// Zero is H2_DEFAULT_BODY_MIN_RATE and H2_DEFAULT_BODY_RATE_GRACE; a
+	// negative body_min_rate turns the rule off.
+	body_min_rate:           int,
+	body_rate_grace:         time.Duration,
 	// Reset a request whose response has not moved for this long once its
 	// body ended; also bounds the GOAWAY flush, a stalled write and the drain
 	// of h2_server_shutdown with a zero deadline. Zero is
@@ -2079,6 +2096,11 @@ H2_Server_Stream :: struct {
 	tunnel:                   ^H2_Tunnel_State,
 	// When the stream is reset for not moving: its body, then its response.
 	deadline:                 Deadline,
+	// The minimum-progress rule (body_min_rate): the time the body was
+	// measured, the last sample, and when it fails if nothing more arrives.
+	rate_measured:            time.Duration,
+	rate_last:                time.Tick,
+	rate_check:               Deadline,
 	// Call the handler at the next handler pass.
 	dirty:                    bool,
 	// h2_request_defer's Deferred: each handler pass polls it, and its
@@ -2118,6 +2140,12 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	if result.body_timeout == 0 {
 		result.body_timeout = H2_DEFAULT_BODY_TIMEOUT
 	}
+	if result.body_min_rate == 0 {
+		result.body_min_rate = H2_DEFAULT_BODY_MIN_RATE
+	}
+	if result.body_rate_grace == 0 {
+		result.body_rate_grace = H2_DEFAULT_BODY_RATE_GRACE
+	}
 	if result.response_timeout == 0 {
 		result.response_timeout = H2_DEFAULT_RESPONSE_TIMEOUT
 	}
@@ -2130,6 +2158,7 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	   result.idle_timeout < 0 ||
 	   result.settings_timeout < 0 ||
 	   result.body_timeout < 0 ||
+	   result.body_rate_grace < 0 ||
 	   result.response_timeout < 0 {
 		return result, limits, false
 	}
@@ -2718,7 +2747,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			}
 			continue
 		}
-		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) {
+		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 			st.reason = {kind = .Timeout}
 			h2_server_close(s, st, true)
@@ -3103,10 +3132,56 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 	for st in s._requests {
 		if st != nil && !st.request.closed {
 			wake = h2_earlier(wake, st.deadline)
+			wake = h2_earlier(wake, st.rate_check)
 		}
 	}
 
 	return wake
+}
+
+// The minimum-progress rule (H2_Server_Config.body_min_rate): samples the
+// request body's progress and says whether it keeps the rate. The interval
+// since the last sample counts as measured when the client has room for a
+// full frame on the stream and the connection now; once the measured time
+// reached the grace, the octets received over it must average the rate.
+// rate_check is when the body fails if nothing more arrives while the
+// client keeps its room; with no room there is nothing to wait for (DATA,
+// or the application's reads, bring the next sample).
+@(private)
+h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+	config := &s._config
+	st.rate_check = {}
+	if config.body_min_rate < 0 || st.input.end || st.tunnel != nil || st.oversized {
+		return true
+	}
+	d := &s._driver
+	now := time.tick_now()
+	if st.rate_last == {} {
+		st.rate_last = now
+	}
+	elapsed := time.tick_diff(st.rate_last, now)
+	st.rate_last = now
+	receive, ok := http2.connection_stream_receive(&d.engine, st.handle)
+	if !ok {
+		return true
+	}
+	frame := i64(d.limits.frame_payload_bytes)
+	room := receive.window >= frame && receive.connection_window >= frame
+	if room {
+		st.rate_measured += elapsed
+	}
+	rate := i64(config.body_min_rate)
+	// The measured time the octets received so far cover at the rate.
+	covered := time.Duration(st.received * i64(time.Second) / rate)
+	due := max(config.body_rate_grace, covered)
+	if st.rate_measured >= config.body_rate_grace && st.rate_measured > covered {
+		return false
+	}
+	if room {
+		st.rate_check = deadline_after(d.runtime, due - st.rate_measured + time.Millisecond)
+	}
+
+	return true
 }
 
 @(private)

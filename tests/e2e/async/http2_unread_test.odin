@@ -39,6 +39,8 @@ H2U_State :: struct {
 	released:  bool,
 	sunk:      int,
 	read:      [H2U_MAX_UNREAD]int,
+	// /ignore requests answered.
+	ignored:   int,
 }
 
 h2u_state: ^H2U_State
@@ -74,6 +76,12 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	if strings.has_prefix(path, "/size/") {
 		n, _ := strconv.parse_int(path[len("/size/"):])
 		_ = async.response_bytes(w, 200, s.body[:min(n, len(s.body))])
+		return .Done
+	}
+	if path == "/ignore" {
+		// Answers without reading the body (h2u_ignored_case).
+		_ = async.response_text(w, 200, "ignored")
+		s.ignored += 1
 		return .Done
 	}
 	if path == "/release" {
@@ -176,6 +184,11 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 	}
 	uc_run(t, &run, &r)
 	for &j, i in jobs {
+		// The client of an /ignore request learns of the early answer from a
+		// write (.Peer_Closed): h2u_ignored_case checks the server's side.
+		if j.path == "/ignore" {
+			continue
+		}
 		testing.expectf(t, j.error.kind == .None && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
 	}
 	uc_site_stop(t, site)
@@ -318,4 +331,5 @@ h2_reads_one_stream_while_others_stay_unread :: proc(t: ^testing.T) {
 			h2u_client_case(t, tls, c.unread, c.full)
 		}
 	}
+	h2u_ignored_case(t)
 }

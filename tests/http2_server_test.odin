@@ -33,6 +33,8 @@ h2_server_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.response_timeout, 5 * time.Second)
 	testing.expect_value(t, config.idle_timeout, H2_DEFAULT_IDLE_TIMEOUT)
 	testing.expect_value(t, config.body_timeout, H2_DEFAULT_BODY_TIMEOUT)
+	testing.expect_value(t, config.body_min_rate, H2_DEFAULT_BODY_MIN_RATE)
+	testing.expect_value(t, config.body_rate_grace, H2_DEFAULT_BODY_RATE_GRACE)
 	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
 	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, config.limits, limits)
@@ -48,6 +50,7 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{idle_timeout = -time.Second},
 			{settings_timeout = -time.Second},
 			{body_timeout = -time.Second},
+			{body_rate_grace = -time.Second},
 			{response_timeout = -time.Second},
 			{max_request_body_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},

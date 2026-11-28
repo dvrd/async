@@ -86,6 +86,8 @@ H1_Upgrade	struct	struct
 H2_CLIENT_DEFAULT_LIMITS	const	H2_Limits
 H2_Client	struct	struct
 H2_Client_Config	struct	struct
+H2_DEFAULT_BODY_MIN_RATE	const	500
+H2_DEFAULT_BODY_RATE_GRACE	const	20 * time.Second
 H2_DEFAULT_BODY_TIMEOUT	const	30 * time.Second
 H2_DEFAULT_IDLE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_INFORMATIONAL	const	7

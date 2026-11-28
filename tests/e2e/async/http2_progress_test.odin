@@ -1,0 +1,134 @@
+package async_e2e
+
+// The minimum-progress rule for request bodies (H2_Server_Config.body_min_rate,
+// plan 079): a body that stops, or trickles, is reset once it was measured
+// for the grace, though each octet keeps body_timeout from firing; a slow
+// application that leaves the stream's window full is not the client's
+// fault and is never measured; a slow but steady upload above the rate
+// passes. And a handler that answers without reading the body gives its
+// connection credit back, so other requests go on.
+
+import "base:runtime"
+import "core:log"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import async "shared:async"
+import http2 "shared:async/http/v2"
+
+H2P_RATE :: 16 << 10
+H2P_GRACE :: time.Second
+
+// Pumps the client for d.
+h2p_pump_for :: proc(cl: ^H2E_Client, d: time.Duration) {
+	start := time.tick_now()
+	for time.tick_since(start) < d {
+		h2e_client_pump(cl)
+	}
+}
+
+@(test)
+h2_server_body_min_rate :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	// body_timeout is long: only the rate rule can end these streams soon.
+	h2e_app_start(&app, &r, {body_min_rate = H2P_RATE, body_rate_grace = H2P_GRACE, body_timeout = time.Minute})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	// A body that stops after 1 KiB is reset once measured for the grace.
+	stops := h2e_client_open(&cl, "POST", "/echo", false)
+	assert(stops != nil)
+	kib := strings.repeat("a", 1024, context.temp_allocator)
+	testing.expect(t, h2e_client_send(&cl, stops, kib, false))
+	began := time.tick_now()
+	testing.expect(t, h2e_client_until(&cl, stops, h2e_ended, 5 * time.Second), "the stopped body was not reset")
+	took := time.tick_since(began)
+	log.infof("a body that stopped: reset after %v (code %v)", took, stops.reset_code)
+	testing.expect(t, stops.reset && stops.reset_code == .Cancel, "the stopped body was not reset with CANCEL")
+	testing.expectf(t, took >= H2P_GRACE - 100 * time.Millisecond && took < H2P_GRACE + 1500 * time.Millisecond, "reset after %v", took)
+
+	// One octet every 100 ms keeps body_timeout from firing, not the rate.
+	trickle := h2e_client_open(&cl, "POST", "/echo", false)
+	assert(trickle != nil)
+	began = time.tick_now()
+	for !trickle.reset && time.tick_since(began) < 5 * time.Second {
+		if !h2e_client_send(&cl, trickle, "a", false) {
+			break
+		}
+		h2p_pump_for(&cl, 100 * time.Millisecond)
+	}
+	took = time.tick_since(began)
+	log.infof("a one-octet trickle: reset after %v (code %v)", took, trickle.reset_code)
+	testing.expect(t, trickle.reset && trickle.reset_code == .Cancel, "the trickle was not reset")
+	testing.expectf(t, took < H2P_GRACE + 1500 * time.Millisecond, "the trickle was reset after %v", took)
+
+	// A handler that does not read (/hold): the client fills the 64 KiB
+	// stream window and has no room; the stream is not reset, however long.
+	held := h2e_client_open(&cl, "POST", "/hold", false)
+	assert(held != nil)
+	block := strings.repeat("b", 16384, context.temp_allocator)
+	for _ in 0 ..< 4 {
+		testing.expect(t, h2e_client_send(&cl, held, block, false))
+	}
+	// More than the window: it waits in the client for credit that does not come.
+	testing.expect(t, h2e_client_send(&cl, held, block, false))
+	h2p_pump_for(&cl, 3 * H2P_GRACE)
+	testing.expect(t, !held.reset, "a stream the application left unread was reset")
+	testing.expect(t, !app.hold_reset, "the held handler saw a reset")
+	_ = http2.connection_reset(&cl.c, held.handle, .Cancel)
+
+	// 2 KiB every 50 ms (40 KiB/s) for 3 s, above the 16 KiB/s rate: it
+	// passes, and the echo comes back whole.
+	steady := h2e_client_open(&cl, "POST", "/echo", false)
+	assert(steady != nil)
+	piece := strings.repeat("c", 2048, context.temp_allocator)
+	sent := 0
+	began = time.tick_now()
+	for time.tick_since(began) < 3 * H2P_GRACE && !steady.reset {
+		testing.expect(t, h2e_client_send(&cl, steady, piece, false))
+		sent += len(piece)
+		h2p_pump_for(&cl, 50 * time.Millisecond)
+	}
+	testing.expect(t, h2e_client_send(&cl, steady, "", true))
+	testing.expect(t, h2e_client_until(&cl, steady, h2e_ended, 10 * time.Second))
+	log.infof("a steady upload: %d octets in %v, reset %v, %d echoed", sent, time.tick_since(began), steady.reset, len(steady.data))
+	testing.expect(t, !steady.reset, "a steady upload above the rate was reset")
+	testing.expect_value(t, len(steady.data), sent)
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// 16 uploads whose handler answers at once without reading them hold up to
+// 64 KiB each, the server's whole 1 MiB budget, until each stream is reset
+// with NO_ERROR after its answer and its octets dropped: their connection
+// credit comes back, and a 4 MiB upload read after them completes. It uses
+// h2u_state: h2_reads_one_stream_while_others_stay_unread runs it.
+h2u_ignored_case :: proc(t: ^testing.T) {
+	body := ub_fill(4 << 20)
+	defer delete(body, runtime.heap_allocator())
+	state := new(H2U_State, runtime.heap_allocator())
+	defer free(state, runtime.heap_allocator())
+	state.body = body
+	for tls in ([2]bool{false, true}) {
+		jobs := make([]UC_Job, 17, runtime.heap_allocator())
+		defer delete(jobs, runtime.heap_allocator())
+		for i in 0 ..< 16 {
+			jobs[i] = {method = .POST, path = "/ignore", body = body[:2 << 20], timeout = 30 * time.Second}
+		}
+		jobs[16] = {method = .POST, path = "/sink", body = body, timeout = 30 * time.Second, delay = 500 * time.Millisecond}
+		state^ = {body = body}
+		h2u_run(t, tls, jobs, state)
+		defer uc_free(&UC_Runner{jobs = jobs})
+		sink := &jobs[16]
+		took := time.tick_diff(sink.began, sink.ended)
+		log.infof("tls %v: 16 unread bodies answered, then a 4 MiB upload in %v", tls, took)
+		testing.expectf(t, state.sunk == 4 << 20 && took < 5 * time.Second, "tls %v: the upload after the ignored ones: %d octets in %v", tls, state.sunk, took)
+		testing.expectf(t, state.ignored == 16, "tls %v: %d of 16 answered without reading", tls, state.ignored)
+	}
+}
