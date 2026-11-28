@@ -93,8 +93,13 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		net.udp_fragmentation_policy(pool.slots[0].client.socket, net.family_from_endpoint(local)).status,
 		.Configured,
 	)
+	testing.expect(t, udp_close_on_exec(pool.slots[0].client.socket), "the client's socket is close-on-exec")
 	testing.expect_value(t, pool_migrate(&pool, "synthetic.invalid", port), .None)
 	current, _ := net.bound_endpoint(pool.slots[0].client.socket)
+	testing.expect(t, udp_close_on_exec(pool.slots[0].client.socket), "the migrated client's socket is close-on-exec")
+	// The new socket asks for the receive buffer the first one asked for.
+	migrated_buffer, _ := receive_buffer_of(pool.slots[0].client.socket)
+	testing.expect_value(t, migrated_buffer, receive_buffer_granted(t, RECEIVE_BUFFER))
 	testing.expect_value(
 		t,
 		net.udp_fragmentation_policy(pool.slots[0].client.socket, net.family_from_endpoint(local)).status,

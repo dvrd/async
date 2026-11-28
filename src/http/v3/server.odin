@@ -140,6 +140,14 @@ Live_Config :: struct {
 	// that many are held and challenges once the table is that full, so the
 	// round trip is paid only under pressure.
 	retry_above:             int,
+	// Listener only. The UDP receive buffer the listener asks its socket for,
+	// in bytes: a burst of handshakes arriving while the listener is busy
+	// waits there, and what does not fit is dropped (Linux's default is about
+	// 208 KiB). Zero is LISTENER_RECEIVE_BUFFER; LISTENER_RECEIVE_BUFFER_OFF
+	// leaves the system's default; any other negative value, or one over
+	// LISTENER_RECEIVE_BUFFER_MAX, is refused. The request is best effort: the
+	// system caps it (net.core.rmem_max on Linux), and a refusal is no error.
+	receive_buffer_bytes:    int,
 }
 
 // First wait before a validated peer's handshake flight is sent again, and
@@ -183,6 +191,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
 		config.max_connections_per_address >= 0 &&
 		config.retry_above >= 0 &&
+		receive_buffer_valid(config.receive_buffer_bytes) &&
 		idle_config_valid(config.idle) &&
 		config.handshake_timeout >= 0 &&
 		config.endpoint.port >= 0 &&
@@ -516,9 +525,9 @@ live_listen :: proc(state: ^Live) -> (port: int, ok: bool) {
 		return 0, false
 	}
 
-	socket, serr := net.make_unbound_udp_socket(net.family_from_endpoint(state.config.endpoint))
+	socket, opened := udp_socket_open(net.family_from_endpoint(state.config.endpoint))
 
-	if serr != nil {
+	if !opened {
 		die(state, "socket")
 		return 0, false
 	}
@@ -2226,6 +2235,13 @@ live_level_from_tls :: proc(level: tls.Server_Handshake_Level) -> Live_Level {
 // The fixed admission table refuses excess peers without allocating memory.
 LISTENER_CONNECTIONS :: 32
 MAX_LISTENER_CONNECTIONS :: 256
+// The UDP receive buffer a listener asks for when receive_buffer_bytes is
+// zero, the largest it may ask for, and the value that leaves the system's
+// default. Clients and pool lanes take the same values under the general
+// names RECEIVE_BUFFER, RECEIVE_BUFFER_MAX and RECEIVE_BUFFER_OFF.
+LISTENER_RECEIVE_BUFFER :: 4 * 1024 * 1024
+LISTENER_RECEIVE_BUFFER_MAX :: 1024 * 1024 * 1024
+LISTENER_RECEIVE_BUFFER_OFF :: -1
 Listener :: struct {
 	config:                Live_Config,
 	allocator:             mem.Allocator,
@@ -2402,9 +2418,9 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	}
 
 	s.touched = touched
-	fd, e := net.make_unbound_udp_socket(net.family_from_endpoint(s.config.endpoint))
+	fd, opened := udp_socket_open(net.family_from_endpoint(s.config.endpoint))
 
-	if e != nil {
+	if !opened {
 		listener_close(s)
 		return 0, false
 	}
@@ -2420,6 +2436,8 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	s.have_socket = true
 	s.ecn_capable = net.udp_enable_ecn(fd, net.family_from_endpoint(s.config.endpoint))
 
+	udp_ask_receive_buffer(fd, listener_receive_buffer(s.config))
+
 	if net.bind(fd, s.config.endpoint) != .None {
 		listener_close(s)
 		return 0, false
@@ -2433,6 +2451,11 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	ep, be := net.bound_endpoint(fd)
 
 	return int(ep.port), be == .None
+}
+// The UDP receive buffer a listener with config asks for, in bytes; zero when
+// it leaves the system's default.
+listener_receive_buffer :: proc(config: Live_Config) -> int {
+	return receive_buffer_wanted(config.receive_buffer_bytes)
 }
 listener_drain :: proc(s: ^Listener) {
 	if s == nil {

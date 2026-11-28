@@ -4,6 +4,28 @@ package async_runtime
 import "core:net"
 import "core:sys/posix"
 
+// set_close_on_exec marks a descriptor close-on-exec (FD_CLOEXEC), so a child
+// process started with exec does not inherit it. listen, accept, begin_connect
+// and bind_udp set it on every descriptor they create or accept; adopt and
+// adopt_udp leave a caller's descriptor as it is. core:net creates sockets
+// without the flag on Darwin and accepts without it everywhere, so the flag is
+// set after the call: a fork+exec on another thread in between still inherits
+// the descriptor.
+set_close_on_exec :: proc(socket: net.TCP_Socket) -> Error {
+	fd := posix.FD(socket)
+	flags := posix.fcntl(fd, .GETFD)
+	if flags < 0 {
+		return {kind = .System_Error, system_code = i32(posix.errno())}
+	}
+	if flags & posix.FD_CLOEXEC != 0 {
+		return {}
+	}
+	if posix.fcntl(fd, .SETFD, flags | posix.FD_CLOEXEC) < 0 {
+		return {kind = .System_Error, system_code = i32(posix.errno())}
+	}
+	return {}
+}
+
 socket_send_once :: proc(socket: net.TCP_Socket, src: []byte) -> (int, Error) {
 	for {
 		n := posix.send(posix.FD(socket), raw_data(src), len(src), {.NOSIGNAL})

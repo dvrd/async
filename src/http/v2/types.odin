@@ -176,6 +176,13 @@ Limits :: struct {
 	streams, reserved_streams:                               int,
 	header_block_bytes, header_list_bytes, header_fields:    int,
 	hpack_table_bytes:                                       int,
+	// Body chunks to send: each stream's send queue holds at most body_chunks
+	// chunks and retained_body_bytes of storage, and the connection's send
+	// pool as many in all. A queue stops counting a chunk once its last DATA
+	// frame is cut (the output queue then holds the chunk until that frame is
+	// written); the send pool and the budget scope count it until it is
+	// released. retained_body_bytes also caps the receive window and the
+	// received body bytes a connection keeps.
 	retained_body_bytes, body_chunks:                        int,
 	events, control_frames, pending_settings, pending_pings: int,
 	continuation_frames, work_per_feed:                      int,

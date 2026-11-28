@@ -10,6 +10,11 @@ import "core:sync"
 Engine_Options :: struct {
 	bootstrap_hpack_bytes:   Maybe(u32),
 	max_stream_capacity:     Maybe(int),
+	// The size of each control_frames output slot (default 256): the largest
+	// control frame (SETTINGS, PING, GOAWAY, RST_STREAM, WINDOW_UPDATE and the
+	// preface) the connection queues, header included. It does not bound DATA:
+	// a DATA frame keeps only its header in a slot and sends its payload from
+	// the body chunk, up to the peer's SETTINGS_MAX_FRAME_SIZE.
 	control_frame_bytes:     Maybe(int),
 	header_sections:         Maybe(int),
 	enable_push:             Maybe(bool),
@@ -399,7 +404,7 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 
 	for i in 0 ..< s._output._count {
 		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
-		output_bytes += len(entry.wire) - entry.offset
+		output_bytes += len(entry.wire) + len(entry.tail) - entry.offset
 	}
 
 	binding := s._resources._binding

@@ -56,6 +56,12 @@ H3_DEFAULT_TIMEOUT :: 30 * time.Second
 H3_DEFAULT_CONNECTIONS :: http3.LISTENER_CONNECTIONS
 H3_DEFAULT_REQUEST_FIELDS :: http3.REQUEST_FIELDS
 H3_DEFAULT_REQUEST_FIELD_BYTES :: http3.REQUEST_FIELD_BYTES
+// The UDP receive buffer an H3_Listener, or an H3_Pool's lane, asks for when
+// receive_buffer_bytes is zero (4 MiB), the largest it may ask for, and the
+// value that leaves the system's default.
+H3_DEFAULT_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER
+H3_MAX_RECEIVE_BUFFER_BYTES :: http3.LISTENER_RECEIVE_BUFFER_MAX
+H3_RECEIVE_BUFFER_OFF :: http3.LISTENER_RECEIVE_BUFFER_OFF
 // The request body an H3_Listener takes when max_request_body_bytes is zero.
 // Smaller than HTTP_DEFAULT_MAX_BODY_SIZE, the HTTP/1.1 and HTTP/2 default,
 // because the HTTP/3 capsule buffers each request body whole before the
@@ -87,6 +93,14 @@ H3_Listener_Config :: struct {
 	// The count above which new connections must answer a Retry (with retry
 	// set). Zero is always.
 	retry_above:                 int,
+	// The UDP receive buffer the listener asks its socket for, in bytes: a
+	// burst of handshakes waits there while the listener is busy, and what
+	// does not fit is dropped (Linux's default is about 208 KiB). Zero is
+	// H3_DEFAULT_RECEIVE_BUFFER_BYTES; H3_RECEIVE_BUFFER_OFF leaves the
+	// system's default; any other negative value, or one over
+	// H3_MAX_RECEIVE_BUFFER_BYTES, is .Invalid_Config. Best effort: the
+	// system caps it (net.core.rmem_max on Linux) and a refusal is no error.
+	receive_buffer_bytes:        int,
 	// The largest request body, at most HTTP_MAX_BODY_SIZE; a request over it
 	// fails its stream. Zero is H3_DEFAULT_REQUEST_BODY_BYTES.
 	max_request_body_bytes:      i64,
@@ -992,6 +1006,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.max_connections = config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
 	live.max_connections_per_address = config.max_connections_per_address
 	live.retry_above = config.retry_above
+	live.receive_buffer_bytes = config.receive_buffer_bytes
 	body := config.max_request_body_bytes if config.max_request_body_bytes != 0 else H3_DEFAULT_REQUEST_BODY_BYTES
 	live.max_request_body = int(min(max(body, 0), http.MAX_BODY_SIZE))
 	live.max_request_fields = config.max_request_fields if config.max_request_fields != 0 else H3_DEFAULT_REQUEST_FIELDS
@@ -1023,12 +1038,17 @@ h3_listener_valid :: proc(l: ^H3_Listener) -> bool {
 	return l != nil && l._self == l
 }
 
-// A close-on-exec duplicate of socket for the runtime to watch.
+// A close-on-exec duplicate of socket for the runtime to watch. It marks the
+// original close-on-exec as well: http/v3 creates it through core:net, which
+// leaves the flag clear on Darwin.
 @(private)
 h3_duplicate :: proc(socket: net.UDP_Socket) -> (net.UDP_Socket, Error) {
 	when ODIN_OS == .Windows {
 		return {}, {kind = .Unsupported}
 	} else {
+		if error := set_close_on_exec(net.TCP_Socket(socket)); error.kind != .None {
+			return {}, error
+		}
 		fd := posix.fcntl(posix.FD(socket), .DUPFD_CLOEXEC, i32(0))
 		if fd < 0 {
 			return {}, {kind = .System_Error, system_code = i32(posix.errno())}

@@ -7,6 +7,7 @@ import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -1062,4 +1063,36 @@ client_allocates_only_from_the_allocator_it_was_given :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, tracker.current_memory_allocated, 0)
 	testing.expect_value(t, len(tracker.bad_free_array), 0)
+}
+
+// Both blocking dials leave a close-on-exec socket: a child process started
+// with exec does not inherit the connection.
+@(test)
+dials_open_close_on_exec_sockets :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+
+	roots: Root_Pool
+	matrix_roots(&roots, false)
+	defer root_pool_destroy(&roots)
+	config := Config{root_cas = roots.roots[:roots.count], offer = .Upstream}
+
+	for until in ([?]bool{false, true}) {
+		server: Socket_Test_Server
+		if !socket_test_start(t, &server, .Sink) {
+			return
+		}
+		conn := new(Conn)
+		defer free(conn)
+		if until {
+			dialed := dial_until(conn, "localhost", server.endpoint.port, config, time.time_add(time.now(), 10 * time.Second), nil, nil)
+			testing.expect_value(t, dialed, nil)
+		} else {
+			dialed := engine_dial(conn, "localhost", server.endpoint.port, config)
+			testing.expect_value(t, dialed.kind, Dial_Error_Kind.None)
+		}
+		flags := posix.fcntl(posix.FD(conn.tcp.socket), .GETFD)
+		testing.expectf(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0, "dial_until %v: FD_CLOEXEC clear (%d)", until, flags)
+		testing.expect_value(t, close(conn), nil)
+		socket_test_join(&server)
+	}
 }

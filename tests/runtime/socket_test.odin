@@ -729,3 +729,98 @@ wait_datagram_arms_both_directions_on_an_owned_datagram_socket :: proc(t: ^testi
 	assert(destroy(&r).kind == .None)
 	testing.expect_value(t, wait_datagram(socket, true, false).kind, Error_Kind.Closed)
 }
+
+// socket_close_on_exec reports FD_CLOEXEC on the descriptor behind a handle.
+socket_close_on_exec :: proc(socket: Socket) -> bool {
+	sync.lock(&socket._runtime.reactor.mu)
+	slot, _, error := lookup_socket_locked(socket)
+	sync.unlock(&socket._runtime.reactor.mu)
+	assert(error.kind == .None)
+	flags := posix.fcntl(posix.FD(slot.socket), .GETFD)
+	assert(flags >= 0)
+	return flags & posix.FD_CLOEXEC != 0
+}
+
+@(test)
+listen_accept_connect_and_bind_udp_create_close_on_exec_descriptors :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 4}).kind == .None)
+	defer destroy(&r)
+	task := Task {
+		resume = proc(_: rawptr) -> Resume_Result {return .Done},
+	}
+	assert(register(&r, &task).kind == .None)
+	previous := _current_task
+	previous_state := task.state
+	_current_task = &task
+	task.state = .Running
+	defer {
+		_current_task = previous
+		task.state = previous_state
+	}
+
+	listener, listen_error := listen(&r, &task, {net.IP4_Loopback, 0})
+	assert(listen_error.kind == .None)
+	testing.expect(t, socket_close_on_exec(listener), "listen: FD_CLOEXEC clear")
+	endpoint, endpoint_error := bound_endpoint(listener)
+	assert(endpoint_error.kind == .None)
+
+	// A blocking dial, then a poll until the connection is in the accept
+	// queue, so accept answers at once.
+	peer, dial_error := net.dial_tcp(endpoint)
+	assert(dial_error == nil)
+	defer net.close(peer)
+	sync.lock(&r.reactor.mu)
+	listener_slot, _, lookup_error := lookup_socket_locked(listener)
+	sync.unlock(&r.reactor.mu)
+	assert(lookup_error.kind == .None)
+	ready := [1]posix.pollfd{{fd = posix.FD(listener_slot.socket), events = {.IN}}}
+	testing.expect_value(t, posix.poll(raw_data(ready[:]), 1, 5000), i32(1))
+	accepted, accept_error := accept(listener)
+	assert(accept_error.kind == .None)
+	flags := posix.fcntl(posix.FD(accepted), .GETFD)
+	testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0, "accept: FD_CLOEXEC clear")
+	net.close(accepted)
+
+	connecting, connect_error := begin_connect(&r, &task, endpoint, deadline_after(&r, time.Second))
+	assert(connect_error.kind == .None)
+	testing.expect(t, socket_close_on_exec(connecting._socket), "begin_connect: FD_CLOEXEC clear")
+	assert(close_connect(connecting).kind == .None)
+
+	for udp_endpoint in ([]net.Endpoint{{net.IP4_Loopback, 0}, {net.IP6_Loopback, 0}}) {
+		datagram, bind_error := bind_udp(&r, &task, udp_endpoint)
+		assert(bind_error.kind == .None)
+		testing.expect(t, socket_close_on_exec(datagram._socket), "bind_udp: FD_CLOEXEC clear")
+		assert(close(datagram).kind == .None)
+	}
+	assert(close(listener).kind == .None)
+}
+
+@(test)
+adopt_leaves_the_callers_close_on_exec_flag_as_it_was :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}).kind == .None)
+	defer destroy(&r)
+	task := Task {
+		resume = proc(_: rawptr) -> Resume_Result {return .Done},
+	}
+	assert(register(&r, &task).kind == .None)
+
+	raw, create_error := net.create_socket(.IP4, .TCP)
+	assert(create_error == nil)
+	tcp := raw.(net.TCP_Socket)
+	// Clear the flag, as a caller handing a descriptor to a child would.
+	assert(posix.fcntl(posix.FD(tcp), .SETFD, i32(0)) == 0)
+	stream, adopt_error := adopt(&r, &task, tcp)
+	assert(adopt_error.kind == .None)
+	testing.expect(t, !socket_close_on_exec(stream), "adopt set FD_CLOEXEC")
+	assert(close(stream).kind == .None)
+
+	udp, udp_error := net.make_unbound_udp_socket(.IP4)
+	assert(udp_error == nil)
+	assert(posix.fcntl(posix.FD(udp), .SETFD, i32(0)) == 0)
+	datagram, adopt_udp_error := adopt_udp(&r, &task, udp)
+	assert(adopt_udp_error.kind == .None)
+	testing.expect(t, !socket_close_on_exec(datagram._socket), "adopt_udp set FD_CLOEXEC")
+	assert(close(datagram).kind == .None)
+}

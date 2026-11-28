@@ -32,4 +32,6 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 	state, probe_error := socket_probe_once(net.TCP_Socket(0))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
 	testing.expect_value(t, probe_error.kind, Error_Kind.Unsupported)
+	// No reactor, no descriptor to mark: the call succeeds without effect.
+	testing.expect_value(t, set_close_on_exec(net.TCP_Socket(0)).kind, Error_Kind.None)
 }

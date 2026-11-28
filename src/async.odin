@@ -118,6 +118,9 @@ check_stream_owner :: rt.check_stream_owner
 Stream_Probe :: rt.Stream_Probe
 probe_stream :: rt.probe_stream
 
+// runtime/socket_posix.odin (a no-op where the runtime has no reactor)
+set_close_on_exec :: rt.set_close_on_exec
+
 // ---- tls (shared:async/tls, tls/credentials/store) ----
 // The transport facade's TLS and credential names (transport.odin, dial.odin,
 // accept.odin). A consumer builds trust roots, credentials and ticket keys with

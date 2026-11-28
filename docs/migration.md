@@ -2,9 +2,46 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (v0.5.2)
+## Unreleased (v0.6.0)
 
-The last release is `v0.5.1`. The sections down to the `v0.5.1` heading landed after it, so a consumer moving its pin from `v0.5.1` to the next release needs those. They carry no breaking change, so the next release is `v0.5.2`.
+The last release is `v0.5.2`. The sections down to the `v0.5.2` heading landed after it, so a consumer moving its pin from `v0.5.2` to the next release needs those.
+
+### The HTTP/3 listener and client ask for a 4 MiB UDP receive buffer (plans 073, 075)
+
+An addition and a default behaviour change: `H3_Listener_Config.receive_buffer_bytes` (also `Server_Config.http3`), `H3_Pool_Config.receive_buffer_bytes` (also the unified client's HTTP/3 exchanges, which run on `Client_Config.h3_pool`) and the constants `H3_DEFAULT_RECEIVE_BUFFER_BYTES`, `H3_MAX_RECEIVE_BUFFER_BYTES` and `H3_RECEIVE_BUFFER_OFF`; below the root, `http3.Live_Config.receive_buffer_bytes`, `http3.Client_Request.receive_buffer_bytes`, `http3.Pool_Config.receive_buffer_bytes`, `LISTENER_RECEIVE_BUFFER`, `LISTENER_RECEIVE_BUFFER_MAX`, `LISTENER_RECEIVE_BUFFER_OFF`, their general aliases `RECEIVE_BUFFER`, `RECEIVE_BUFFER_MAX`, `RECEIVE_BUFFER_OFF`, and `listener_receive_buffer`, `client_receive_buffer`, `receive_buffer_valid`, `receive_buffer_wanted` and `udp_ask_receive_buffer`.
+
+| Before | Now |
+| --- | --- |
+| The listener's UDP socket kept the system's receive buffer: about 208 KiB on Linux, 768 KiB on macOS. A burst of handshakes that arrived while the listener was busy overflowed it on Linux, the kernel dropped the datagrams (`RcvbufErrors`), and the clients waited out QUIC's retransmission backoff (1 s, 2 s, 4 s) | `listener_listen` asks for 4 MiB (`SO_RCVBUF`) when `receive_buffer_bytes` is zero, or for the size set, up to 1 GiB. The request is best effort: the system grants at most its cap and a refusal is not an error. Set `receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF` (`http3.LISTENER_RECEIVE_BUFFER_OFF`, -1) to keep the system's default; any other negative value is `.Invalid_Config`. Hosts check: on Linux the grant is capped by `net.core.rmem_max`, 208 KiB on a stock kernel, so a listener there keeps about the old buffer until the host raises it (`sysctl -w net.core.rmem_max=4194304`; Linux reports twice the size it grants). Memory is reserved only as datagrams queue, up to the grant |
+| An HTTP/3 client's socket (each `H3_Pool` lane, a capsule `http3.Client`) kept the system's receive buffer, so a download burst that arrived while the client's task was busy could overflow it on Linux the same way | Each lane asks for `H3_Pool_Config.receive_buffer_bytes` with the listener's values: zero is 4 MiB, `H3_RECEIVE_BUFFER_OFF` keeps the system's default, other negatives and values over 1 GiB make `h3_pool_init` return `.Invalid_Config`. Below the root, a client opened by a request asks for `Client_Request.receive_buffer_bytes` (an invalid value fails `client_request_valid`), a pool's lanes for `Pool_Config.receive_buffer_bytes` instead (refused by `pool_init` and at admission), and a migrating client's new socket for what the old one asked for. Hosts check: the same `net.core.rmem_max` cap applies; a host that runs many lanes reserves up to the grant per lane only as datagrams queue |
+
+### Sockets the library creates are close-on-exec (plan 074)
+
+A behaviour change, and one new root name (`set_close_on_exec`).
+
+| Before | Now |
+| --- | --- |
+| `listen`, `accept`, `begin_connect` (and so every dial of the unified client) and `bind_udp` (and so the DNS resolver's queries) left the descriptor's close-on-exec flag as core:net created it: clear on Darwin for all of them, and clear on Linux for an accepted connection. A child process started with exec inherited those sockets and held their ports and connections open until it exited. A host could set the flag on the sockets it saw (its listener, its accepted connections), not on those async dialed for it | Each of them sets `FD_CLOEXEC` right after creating or accepting the descriptor; failing to set it fails the call with `.System_Error` and closes the descriptor. The HTTP/3 capsule marks every UDP socket it creates too (the listener's, a client's or pool lane's, the standalone server's and a migrating client's new one, through `http3.udp_socket_open`, also for a program that imports `shared:async/http/v3` directly), the Darwin reactor its kqueue, and the TLS capsule's blocking dials (`tls.dial_until`, the Socket API's dial) their TCP socket. `adopt` and `adopt_udp` do not change a descriptor the caller created: it keeps the flag the caller gave it, so a host that hands a descriptor to a child keeps doing so. `set_close_on_exec(socket)` (new, `runtime.set_close_on_exec` below the root) sets the flag on any descriptor; a host that already sets it on its own listener and accepted sockets may keep or drop that code. Hosts check: a process that relied on a child inheriting a socket from `listen` or `accept` (a restart that passes the listener to a new process) now clears the flag itself before the exec. The flag is set after the call, not atomically: a fork followed by exec on another thread in that window still inherits the descriptor |
+
+### HTTP/2 DATA frames fill the peer's frame size (plan 074)
+
+A behaviour change: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| The HTTP/2 engine copied each DATA payload into one of its 256-byte control slots (`Engine_Options.control_frame_bytes`, which the server facade set to 256 and the client took by default), so the server facade, the client facade and the unified server and client sent DATA frames of at most 247 bytes: a 16 MiB body took about 68,600 frames, and each one cost a write (over TLS, a record and a write completion). The engine's work budget (`work_per_feed`) also bounded a frame | A DATA frame keeps only its 9-byte header in a control slot and sends its payload from the queued body chunk itself, uncopied, as large as the peer's SETTINGS_MAX_FRAME_SIZE (16384 unless the peer advertises more), the stream and connection windows and the chunk allow. The facades queue chunks of up to `frame_payload_bytes` (16384), so a 16 MiB body takes 1,024 frames; on loopback (`h2_unified_transfers_fill_data_frames`) a 16 MiB response went from 1.9 s to 53-93 ms over TCP and from 5.2 s to 0.17-0.47 s over TLS, and a 16 MiB upload from 1.3 s to 32-66 ms (TCP) and from 4.4 s to 0.22-0.63 s (TLS). No memory is added: a chunk whose last frame is queued but not yet written stays in the output queue until it is. The stream's send queue (its `body_chunks` and `retained_body_bytes`) stops counting it then, so the stream may queue its next chunk; the connection's send pool (the same two limits, for all streams) and the budget scope count it until it is released, as before. Hosts check: below the root, `http2.connection_output_front` now returns a DATA frame as two views, its header and then its payload, so a caller that expected a whole frame per view writes each view as it comes; a chunk's release callback runs when its last frame is written (`connection_output_advance`) or the connection is destroyed, not when it is framed; `control_frame_bytes` still sizes the control slots and no longer bounds DATA; a chunk's data must not overlap another chunk the connection still owns (one buffer submitted twice through a custom release), as `http2.connection_send_data` now states |
+
+### A server tunnel keeps the client's code when its STOP_SENDING ends the tunnel (plan 073)
+
+A behaviour change: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| A client that resets an HTTP/3 tunnel sends STOP_SENDING and RESET_STREAM with one code. When the STOP_SENDING arrived in an earlier datagram than the RESET_STREAM, the server ended its side of the tunnel on the STOP_SENDING, and the last resume of the duplex handler saw `http3.Connect_Stream.reset_code` unset (the capsule's duplex handlers; the root's `H3_Server_Tunnel` does not report the code) | The server's side keeps the STOP_SENDING's code in `reset_code` when the tunnel ends on it before a RESET_STREAM arrived; a RESET_STREAM's code still wins when both are known. A handler that tells the client's reset from the server's own cancellation by `reset_code` now sees the client's code whichever frame came first |
+
+## v0.5.2
+
+`v0.5.2` carries every section below, down to the `v0.5.1` heading, so a consumer moving its pin from `v0.5.1` to `v0.5.2` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
 ### An HTTP/1.1 upload sends its head before the body and sees an early final response (plan 072)
 

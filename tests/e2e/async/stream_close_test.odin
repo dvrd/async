@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:log"
 import "core:net"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -26,6 +27,14 @@ Flood_Mode :: enum {
 	Abort,
 }
 
+// When the peer ends the connection: never (it sends until a send fails),
+// before stream_close begins, or once stream_close is first .Pending.
+Peer_End :: enum {
+	Endless,
+	Before,
+	After,
+}
+
 // The side that closes: it accepts a TCP or TLS Stream, reads FLOOD_READ
 // bytes, then closes (or aborts) it while the peer keeps sending.
 Flood_Closer :: struct {
@@ -36,6 +45,17 @@ Flood_Closer :: struct {
 	accept:      async.Accept_TLS_Config,
 	stream:      async.Stream,
 	mode:        Flood_Mode,
+	// .Before: once it read FLOOD_READ, the closer waits until the peer's end
+	// is in its socket (peer_closed, then a poll of native) and only then
+	// closes. .After: it posts closing once stream_close is first .Pending,
+	// and the peer closes then.
+	peer_end:    Peer_End,
+	native:      net.TCP_Socket,
+	peer_closed: ^sync.Sema,
+	closing:     ^sync.Sema,
+	posted:      bool,
+	// When stream_close returned.
+	closed_at:   time.Tick,
 	// stream_close's deadline, from the first close; zero is none.
 	close_after: time.Duration,
 	deadline:    async.Deadline,
@@ -65,6 +85,14 @@ Flood_Sender :: struct {
 	secure:  bool,
 	roots:   ^tls.Root_Pool,
 	sent:    int,
+	// Above zero: the peer sends limit bytes, waits for close_when (when
+	// set), ends the connection (TLS: without close_notify, so only the TCP
+	// end follows the data), records ended and posts closed.
+	limit:      int,
+	close_when: ^sync.Sema,
+	closed:     ^sync.Sema,
+	// What close_when and closed point at.
+	closing_sema, closed_sema: sync.Sema,
 	failure: string,
 	// When the sending ended.
 	ended:   time.Tick,
@@ -83,14 +111,20 @@ flood_send :: proc(s: ^Flood_Sender) {
 	}
 	began := time.tick_now()
 	if !s.secure {
-		defer net.close(s.socket)
+		defer if s.limit == 0 {
+			net.close(s.socket)
+		}
 		for time.tick_since(began) < FLOOD_LIMIT {
-			n, error := net.send_tcp(s.socket, block[:])
+			n, error := net.send_tcp(s.socket, flood_next(s, block[:]))
 			if error != nil {
 				s.failure = fmt.aprintf("%v", error, allocator = allocator)
 				break
 			}
 			s.sent += n
+			if s.limit > 0 && s.sent >= s.limit {
+				flood_end(s, nil)
+				return
+			}
 		}
 		s.ended = time.tick_now()
 		return
@@ -117,14 +151,44 @@ flood_send :: proc(s: ^Flood_Sender) {
 		return
 	}
 	for time.tick_since(began) < FLOOD_LIMIT {
-		n, error := tls.write(conn, block[:])
+		n, error := tls.write(conn, flood_next(s, block[:]))
 		if error != nil {
 			s.failure = fmt.aprintf("%v", error, allocator = allocator)
 			break
 		}
 		s.sent += n
+		if s.limit > 0 && s.sent >= s.limit {
+			flood_end(s, conn)
+			return
+		}
 	}
 	s.ended = time.tick_now()
+}
+
+// What the sender sends next: block, or what is left of its limit.
+flood_next :: proc(s: ^Flood_Sender, block: []u8) -> []u8 {
+	if s.limit > 0 && s.limit - s.sent < len(block) {
+		return block[:s.limit - s.sent]
+	}
+
+	return block
+}
+
+// A limited sender's end: once close_when is posted, the connection ends (a
+// TLS one without close_notify: only the TCP end follows the data).
+flood_end :: proc(s: ^Flood_Sender, conn: ^tls.Conn) {
+	if s.close_when != nil && !sync.sema_wait_with_timeout(s.close_when, 10 * time.Second) {
+		s.failure = "the closer never began its close"
+	}
+	if conn != nil {
+		_ = tls.abort(conn)
+	} else {
+		net.close(s.socket)
+	}
+	s.ended = time.tick_now()
+	if s.closed != nil {
+		sync.post(s.closed)
+	}
 }
 
 flood_closer_wait :: proc(c: ^Flood_Closer, read: bool) -> async.Resume_Result {
@@ -142,6 +206,18 @@ flood_closer_wait :: proc(c: ^Flood_Closer, read: bool) -> async.Resume_Result {
 	}
 
 	return .Yield
+}
+
+// Waits, on the closer's worker, until the peer ended the connection and its
+// end is in the closer's socket: readable with nothing but the end to read,
+// since the peer sent exactly what the closer read.
+flood_peer_end_arrived :: proc(c: ^Flood_Closer) -> bool {
+	if !sync.sema_wait_with_timeout(c.peer_closed, 10 * time.Second) {
+		return false
+	}
+	fds := [1]posix.pollfd{{fd = posix.FD(c.native), events = {.IN}}}
+
+	return posix.poll(raw_data(fds[:]), 1, 5000) == 1
 }
 
 flood_closer_fail :: proc(c: ^Flood_Closer, error: async.Error) -> async.Resume_Result {
@@ -205,6 +281,9 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				c.read += n
 			}
+			if c.peer_end == .Before && !flood_peer_end_arrived(c) {
+				return flood_closer_fail(c, {kind = .Timeout})
+			}
 			c.started = time.tick_now()
 			if c.close_after > 0 {
 				c.deadline = async.deadline_after(c.r, c.close_after)
@@ -218,9 +297,16 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			error := async.stream_close(&c.stream, c.deadline)
 			if error.kind == .Pending {
+				if c.peer_end == .After && !c.posted {
+					// The close began (TCP: the write side is shut and the
+					// linger's read armed): the peer ends now.
+					c.posted = true
+					sync.post(c.closing)
+				}
 				return flood_closer_wait(c, false)
 			}
 			c.error = error
+			c.closed_at = time.tick_now()
 			c.elapsed = time.tick_since(c.started)
 			c.step = .Quiesce
 		case .Quiesce:
@@ -262,7 +348,16 @@ flood_closer_cancel :: proc(data: rawptr) -> async.Resume_Result {
 }
 
 // Runs one closer against one sender over loopback and returns both.
-flood_run :: proc(t: ^testing.T, use_tls: bool, mode: Flood_Mode, close_after: time.Duration) -> (closer: ^Flood_Closer, sender: ^Flood_Sender) {
+flood_run :: proc(
+	t: ^testing.T,
+	use_tls: bool,
+	mode: Flood_Mode,
+	close_after: time.Duration,
+	peer_end := Peer_End.Endless,
+) -> (
+	closer: ^Flood_Closer,
+	sender: ^Flood_Sender,
+) {
 	allocator := runtime.heap_allocator()
 	r := new(async.Runtime, allocator)
 	defer free(r, allocator)
@@ -284,8 +379,6 @@ flood_run :: proc(t: ^testing.T, use_tls: bool, mode: Flood_Mode, close_after: t
 		secure = use_tls,
 		roots  = roots,
 	}
-	sender.worker = thread.create_and_start_with_poly_data(sender, flood_send)
-
 	closer = new(Flood_Closer, allocator)
 	closer^ = {
 		r           = r,
@@ -293,7 +386,20 @@ flood_run :: proc(t: ^testing.T, use_tls: bool, mode: Flood_Mode, close_after: t
 		accept      = {store = store},
 		mode        = mode,
 		close_after = close_after,
+		peer_end    = peer_end,
+		native      = accepted,
 	}
+	if peer_end != .Endless {
+		// The peer sends exactly what the closer reads, then ends.
+		sender.limit = FLOOD_READ
+		sender.closed = &sender.closed_sema
+		closer.peer_closed = &sender.closed_sema
+		if peer_end == .After {
+			sender.close_when = &sender.closing_sema
+			closer.closing = &sender.closing_sema
+		}
+	}
+	sender.worker = thread.create_and_start_with_poly_data(sender, flood_send)
 	closer.task = {
 		data      = closer,
 		resume    = flood_closer_resume,
@@ -350,6 +456,35 @@ stream_close_bounds_its_linger_against_an_endless_sender :: proc(t: ^testing.T) 
 stream_close_bounds_its_linger_against_an_endless_tls_sender :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	flood_expect_close(t, "TLS", true)
+}
+
+// A peer that ended the connection before stream_close began, or that ends it
+// once the close began (TCP: the write side shut and the linger's read
+// armed), ends the linger at once, not at its one-second bound, over TCP and
+// TLS. Both lingers (stream_linger, connection.linger) read until the socket
+// would block before they wait, and the reactor keeps a readiness edge that
+// arrives while nothing waits (kqueue EV_CLEAR, epoll EPOLLET) for the next
+// wait, so an end already there, or one that arrives between the read and the
+// wait, is never missed.
+@(test)
+stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for use_tls in ([]bool{false, true}) {
+		for peer_end in ([]Peer_End{.Before, .After}) {
+			name := fmt.tprintf("%s, peer ends %v", "TLS" if use_tls else "TCP", peer_end)
+			closer, sender := flood_run(t, use_tls, .Close, 0, peer_end)
+			// After: from the peer's end, which the close waited for.
+			took := closer.elapsed if peer_end == .Before else time.tick_diff(sender.ended, closer.closed_at)
+			log.infof("%s: stream_close ended %v after the peer's end (%v), the close took %v", name, took, closer.error.kind, closer.elapsed)
+			testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
+			testing.expectf(t, sender.failure == "", "%s: the peer: %s", name, sender.failure)
+			if !use_tls {
+				testing.expectf(t, closer.error.kind == .None, "%s: stream_close: %v", name, closer.error)
+			}
+			testing.expectf(t, took < 100 * time.Millisecond, "%s: the linger ended %v after the peer's end", name, took)
+			flood_free(closer, sender)
+		}
+	}
 }
 
 // A deadline earlier than the linger's second ends it there.

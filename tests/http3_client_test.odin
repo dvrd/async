@@ -22,11 +22,22 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, H3_DEFAULT_LANES, 4)
+	// The lanes' receive buffer takes the listener's values; zero is the
+	// capsule's default.
+	testing.expect_value(t, h3_pool_init(p, {receive_buffer_bytes = -2}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h3_pool_init(p, {receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, resolved.receive_buffer_bytes, 0)
 	testing.expect_value(t, h3_pool_init(p, {max_lanes = 2}).kind, Error_Kind.None)
 	testing.expect(t, p._pool.config.nonblocking, "the capsule pool is non-blocking")
+	testing.expect_value(t, p._pool.config.receive_buffer_bytes, 0)
 	testing.expect_value(t, h3_pool_init(p, {}).kind, Error_Kind.Already_Initialized)
 	h3_pool_destroy(p)
 	testing.expect(t, p._self == nil, "closed")
+	for setting in ([?]int{H3_RECEIVE_BUFFER_OFF, 1 << 20, H3_MAX_RECEIVE_BUFFER_BYTES}) {
+		testing.expect_value(t, h3_pool_init(p, {receive_buffer_bytes = setting}).kind, Error_Kind.None)
+		testing.expect_value(t, p._pool.config.receive_buffer_bytes, setting)
+		h3_pool_destroy(p)
+	}
 }
 
 // The request's fields: http.request_fields, accept-encoding for the codings

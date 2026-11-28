@@ -187,10 +187,19 @@ h2_send_physical_callback :: proc(t: ^testing.T) {
 	source, created := owned.take_custom(&storage, 3, test_send_release_connection, &probe)
 	assert(created.kind == .None)
 	assert(connection_send_data(c, stream, &source, true, {release_frees_storage = true}).kind == .None)
-	// The final copied frame can outlive this call only if its own lifetime is
-	// retained. Source disposal may destroy both the public header and State.
+	// The final frame sends its payload from the source, so the source lives
+	// until the frame is written. Its disposal, in the advance that writes the
+	// last byte, may destroy both the public header and State.
 	result := connection_flush(c, 128)
-	testing.expect(t, result.error.kind == .None && probe.c == nil && probe.calls == 1)
+	testing.expect(t, result.error.kind == .None && probe.c != nil && probe.calls == 0)
+	for probe.c != nil {
+		view, borrowed := connection_output_front(c)
+		if !testing.expect(t, borrowed, "the DATA frame is queued") {
+			break
+		}
+		assert(connection_output_advance(c, view.token, len(view.bytes)).kind == .None)
+	}
+	testing.expect(t, probe.c == nil && probe.calls == 1)
 	testing.expect(t, probe.inside_streams == 1 && probe.inside_bytes == 80)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})

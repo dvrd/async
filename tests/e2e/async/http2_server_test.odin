@@ -85,6 +85,9 @@ H2E_App :: struct {
 	quiescent:  [H2E_CONNS]bool,
 	// Each connection's h2_server_failure when it retired.
 	failures:   [H2E_CONNS]async.H2_Failure,
+	// Each connection's on_cancel calls when it retired: h2e_app_stop frees
+	// the connection, so a test reads them here.
+	cancels:    [H2E_CONNS]int,
 	// What h2_request_read said once /endless was reset by the peer.
 	reset_read: async.Error,
 	// /defer: answered on the connection task after the worker completed.
@@ -315,6 +318,7 @@ h2e_conn_done :: proc(data: rawptr) {
 	c.app.final[c.index] = async.h2_server_stats(&c.server)
 	c.app.failures[c.index] = async.h2_server_failure(&c.server)
 	c.app.quiescent[c.index] = async.stream_quiescent(&c.stream)
+	c.app.cancels[c.index] = intrinsics.atomic_load(&c.cancels)
 	async.h2_server_destroy(&c.server)
 	async.stream_destroy(&c.stream)
 	sync.post(&c.app.retired)
@@ -1689,16 +1693,22 @@ h2_server_serves_over_tls :: proc(t: ^testing.T) {
 
 // A peer that never acknowledges the server's SETTINGS gets GOAWAY with
 // SETTINGS_TIMEOUT once settings_timeout passed, and the connection closes.
+// The peer waits for the close many times longer than the timeout
+// (H2E_SETTINGS_WAIT), so a loaded machine (a sanitizer build under load once
+// took 5.18 s) still sees the close rather than the end of its own wait.
+H2E_SETTINGS_TIMEOUT :: 200 * time.Millisecond
+H2E_SETTINGS_WAIT :: 100 * H2E_SETTINGS_TIMEOUT
 @(test)
 h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 3 * H2E_SETTINGS_WAIT)
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	h2e_app_start(&app, &r, {settings_timeout = 300 * time.Millisecond})
+	h2e_app_start(&app, &r, {settings_timeout = H2E_SETTINGS_TIMEOUT})
 
 	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(error == nil)
-	assert(net.set_option(socket, .Receive_Timeout, 5 * time.Second) == nil)
+	assert(net.set_option(socket, .Receive_Timeout, H2E_SETTINGS_WAIT) == nil)
 	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
 	testing.expect(t, send_error == .None && sent == len(hello), "preface and SETTINGS sent")
@@ -1707,15 +1717,21 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	received: [dynamic]u8
 	defer delete(received)
 	buffer: [4096]u8
-	for time.tick_since(start) < 5 * time.Second {
+	// How the reading ended: the server's close (an end or a reset), not
+	// this side's receive timeout.
+	ended: net.TCP_Recv_Error
+	for time.tick_since(start) < H2E_SETTINGS_WAIT {
 		n, recv_error := net.recv_tcp(socket, buffer[:])
 		if recv_error != .None || n == 0 {
+			ended = recv_error
 			break
 		}
 		append(&received, ..buffer[:n])
 	}
 	elapsed := time.tick_since(start)
-	testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 4 * time.Second, "closed after %v", elapsed)
+	log.infof("the connection closed %v after the preface (%v), the settings timeout being %v", elapsed, ended, H2E_SETTINGS_TIMEOUT)
+	testing.expectf(t, ended != .Timeout && elapsed < H2E_SETTINGS_WAIT, "the server closed the connection: %v after %v", ended, elapsed)
+	testing.expectf(t, elapsed >= H2E_SETTINGS_TIMEOUT - 50 * time.Millisecond, "closed after %v, before the settings timeout", elapsed)
 
 	// Walk the frames for a GOAWAY and its error code.
 	code := -1
@@ -2056,7 +2072,8 @@ h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 	if c != nil {
-		cancels := intrinsics.atomic_load(&c.cancels)
+		// c is freed by now (h2e_app_stop): its count, kept when it retired.
+		cancels := app.cancels[0]
 		log.infof("on_cancel ran %d times for a TLS connection", cancels)
 		testing.expectf(t, cancels <= 8, "on_cancel ran %d times", cancels)
 	}

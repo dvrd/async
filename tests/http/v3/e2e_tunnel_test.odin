@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import "shared:async/quic/conn"
 
 E2E_Tunnel_Fixture :: struct {
 	f:      ^E2E,
@@ -247,6 +248,40 @@ e2e_tunnel_half_close_and_reset_each_way :: proc(t: ^testing.T) {
 	sync.lock(&x.f.lock)
 	testing.expectf(t, x.f.tunnel_reset_code == u64(Error_Code.H3_Request_Incomplete), "the server tunnel's reset code: %v", x.f.tunnel_reset_code)
 	sync.unlock(&x.f.lock)
+
+	// A client's reset sends STOP_SENDING and RESET_STREAM with one code, and
+	// the STOP_SENDING can arrive in a datagram of its own first: the server
+	// ends the tunnel on it, and its code is the one the tunnel keeps. Here
+	// the client sends the STOP_SENDING alone, then more tunnel data, whose
+	// echo the server can no longer write, and its RESET_STREAM only once the
+	// server kept the code.
+	if !testing.expect_value(t, e2e_tunnel_open(x.f, x.pool, "/tunnel/echo", tunnel), Client_Error.None) {
+		return
+	}
+
+	opened += 1
+	sync.lock(&x.f.lock)
+	x.f.tunnel_reset_code = nil
+	sync.unlock(&x.f.lock)
+	stopped := e2e_tunnel_run(tunnel, 5000, 2500, false, false, 10 * time.Second)
+	testing.expectf(t, stopped.error == .None && stopped.bad_at < 0, "before a client STOP_SENDING: %v", stopped.error)
+	testing.expect_value(t, conn.stop_sending_with_error(tunnel.stream.transport, tunnel.stream.id, u64(Error_Code.H3_Request_Incomplete)), conn.Error.None)
+	_ = e2e_tunnel_run(tunnel, 1000, 0, false, false, 2 * time.Second, 5000)
+	stop_code: Maybe(u64)
+	for waited := time.now(); time.since(waited) < 5 * time.Second; {
+		e2e_tunnel_request(t, &x, "after a client STOP_SENDING")
+		sync.lock(&x.f.lock)
+		stop_code = x.f.tunnel_reset_code
+		sync.unlock(&x.f.lock)
+		if stop_code != nil {
+			break
+		}
+	}
+	testing.expectf(t, stop_code == u64(Error_Code.H3_Request_Incomplete), "the server tunnel's code after a STOP_SENDING alone: %v", stop_code)
+	connect_reset_code(&tunnel.stream, u64(Error_Code.H3_Request_Incomplete))
+	client_connect_detach(tunnel)
+	e2e_tunnel_request(t, &x, "after the reset that follows a STOP_SENDING")
+	e2e_expect_idle(t, x.f, x.pool, "after a client STOP_SENDING and reset")
 
 	// A tunnel the server refuses.
 	refused := e2e_tunnel_open(x.f, x.pool, "/tunnel/refuse", tunnel)
