@@ -84,9 +84,16 @@ capacity_job :: proc(j: ^Capacity_Job) {
 		time.time_add(time.now(), 6 * time.Second),
 	)
 }
+// Sixteen clients, each on its own pool, hold a live connection to a listener
+// bounded at 16. Each client connects once the one before it was answered,
+// and its connection stays live in its pool until the end: sixteen handshakes
+// at once overflowed the listener's socket on a loaded Linux machine (the
+// default 208 KiB receive buffer, a starved listener thread), and the client
+// whose handshake packets were dropped ran out its deadline on the 1 s, 2 s,
+// 4 s retransmission backoff.
 @(test)
 h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
 	defer credential_store.destroy(&store)
 	probe: Retry_Probe
@@ -120,18 +127,12 @@ h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^
 	defer tls.root_pool_destroy(&roots)
 	jobs := make([]Capacity_Job, 16)
 	defer delete(jobs)
-	workers: [16]^thread.Thread
 
 	for &j, i in jobs {
 		j.endpoint = {net.IP4_Loopback, port}
 		j.roots = roots.roots[:roots.count]
 		assert(pool_init(&j.pool, {}, context.allocator) == .None)
-		workers[i] = thread.create_and_start_with_poly_data(&j, capacity_job)
-	}
-
-	for &j, i in jobs {
-		thread.join(workers[i])
-		thread.destroy(workers[i])
+		capacity_job(&j)
 		testing.expectf(t, j.result.error == .None, "client %d: %v %q", i, j.result.error, j.result.reason)
 	}
 
