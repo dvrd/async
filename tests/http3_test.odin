@@ -29,6 +29,10 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, live.max_connections, H3_DEFAULT_CONNECTIONS)
 	testing.expect_value(t, live.max_request_body, H3_DEFAULT_REQUEST_BODY_BYTES)
 	testing.expect_value(t, H3_DEFAULT_REQUEST_BODY_BYTES, 64 * 1024)
+	// Zero asks for the default receive buffer, which the capsule picks.
+	testing.expect_value(t, live.receive_buffer_bytes, 0)
+	testing.expect_value(t, http3.listener_receive_buffer(live), H3_DEFAULT_RECEIVE_BUFFER_BYTES)
+	testing.expect_value(t, H3_DEFAULT_RECEIVE_BUFFER_BYTES, 4 * 1024 * 1024)
 	testing.expect(t, live.endpoint == endpoint && live.credentials == store)
 	testing.expect(t, live.on_request == nil && live.early_request_policy == nil, "the facade installs its callbacks at begin")
 
@@ -48,13 +52,18 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			qpack = {table_capacity = 4096, blocked_streams = 8},
 			ecn = true,
 			enable_connect_protocol = true,
+			receive_buffer_bytes = 1 << 20,
 		},
 	)
 	testing.expect(t, valid)
+	testing.expect_value(t, live.receive_buffer_bytes, 1 << 20)
 	testing.expect(t, live.idle.timeout == 5 * time.Second && live.handshake_timeout == 2 * time.Second && live.request_timeout == 3 * time.Second)
 	testing.expect(t, live.max_connections == 8 && live.max_connections_per_address == 2 && live.retry_above == 4)
 	testing.expect(t, live.max_request_body == 1 << 20 && live.max_request_fields == 64 && live.max_request_field_bytes == 8192)
 	testing.expect(t, live.qpack.table_capacity == 4096 && live.ecn && live.enable_connect_protocol)
+	live, valid = h3_listen_config_resolve({endpoint = endpoint, credentials = store, receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF})
+	testing.expect(t, valid, "the receive buffer left to the system")
+	testing.expect_value(t, http3.listener_receive_buffer(live), 0)
 
 	for bad in ([]H3_Listener_Config {
 			{endpoint = endpoint},
@@ -68,6 +77,8 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = endpoint, credentials = store, max_request_fields = 1000},
 			{endpoint = endpoint, credentials = store, idle = {timeout = time.Second, disable = true}},
 			{endpoint = {net.IP4_Loopback, 70000}, credentials = store},
+			{endpoint = endpoint, credentials = store, receive_buffer_bytes = -2},
+			{endpoint = endpoint, credentials = store, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
 		}) {
 		_, refused := h3_listen_config_resolve(bad)
 		testing.expectf(t, !refused, "refused: %v", bad)

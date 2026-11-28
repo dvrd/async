@@ -88,9 +88,11 @@ capacity_job :: proc(j: ^Capacity_Job) {
 // bounded at 16. Each client connects once the one before it was answered,
 // and its connection stays live in its pool until the end: sixteen handshakes
 // at once overflowed the listener's socket on a loaded Linux machine (the
-// default 208 KiB receive buffer, a starved listener thread), and the client
+// system's 208 KiB receive buffer, a starved listener thread), and the client
 // whose handshake packets were dropped ran out its deadline on the 1 s, 2 s,
-// 4 s retransmission backoff.
+// 4 s retransmission backoff. The listener now asks for 4 MiB, but a stock
+// Linux kernel caps that at 208 KiB (net.core.rmem_max), so the test does not
+// count on the grant.
 @(test)
 h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)

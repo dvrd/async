@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.5.2`. The sections down to the `v0.5.2` heading landed after it, so a consumer moving its pin from `v0.5.2` to the next release needs those.
 
+### The HTTP/3 listener asks for a 4 MiB UDP receive buffer (plan 073)
+
+An addition and a default behaviour change: `H3_Listener_Config.receive_buffer_bytes` (also `Server_Config.http3`) and the constants `H3_DEFAULT_RECEIVE_BUFFER_BYTES`, `H3_MAX_RECEIVE_BUFFER_BYTES` and `H3_RECEIVE_BUFFER_OFF`; below the root, `http3.Live_Config.receive_buffer_bytes`, `LISTENER_RECEIVE_BUFFER`, `LISTENER_RECEIVE_BUFFER_MAX`, `LISTENER_RECEIVE_BUFFER_OFF` and `listener_receive_buffer`.
+
+| Before | Now |
+| --- | --- |
+| The listener's UDP socket kept the system's receive buffer: about 208 KiB on Linux, 768 KiB on macOS. A burst of handshakes that arrived while the listener was busy overflowed it on Linux, the kernel dropped the datagrams (`RcvbufErrors`), and the clients waited out QUIC's retransmission backoff (1 s, 2 s, 4 s) | `listener_listen` asks for 4 MiB (`SO_RCVBUF`) when `receive_buffer_bytes` is zero, or for the size set, up to 1 GiB. The request is best effort: the system grants at most its cap and a refusal is not an error. Set `receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF` (`http3.LISTENER_RECEIVE_BUFFER_OFF`, -1) to keep the system's default; any other negative value is `.Invalid_Config`. Hosts check: on Linux the grant is capped by `net.core.rmem_max`, 208 KiB on a stock kernel, so a listener there keeps about the old buffer until the host raises it (`sysctl -w net.core.rmem_max=4194304`; Linux reports twice the size it grants). Memory is reserved only as datagrams queue, up to the grant |
+
 ### Sockets the library creates are close-on-exec (plan 074)
 
 A behaviour change, and one new root name (`set_close_on_exec`).
