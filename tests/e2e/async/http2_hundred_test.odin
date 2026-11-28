@@ -147,7 +147,10 @@ h2_server_serves_a_hundred_curl_transfers :: proc(t: ^testing.T) {
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	h2e_app_start(&app, &r, {})
+	// 100 transfers of 1 MiB share the connection: on a loaded machine a
+	// stream can wait longer than the default response_timeout (5 s) for its
+	// writes, and is reset then.
+	h2e_app_start(&app, &r, {response_timeout = 60 * time.Second})
 	base := fmt.tprintf("http://127.0.0.1:%d", app.port)
 	command := make([dynamic]string, context.temp_allocator)
 	append(
