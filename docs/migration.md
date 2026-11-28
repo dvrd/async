@@ -2,6 +2,18 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
+## Unreleased
+
+The last release is `v0.7.0`. The sections down to the `Unreleased (v0.7.0)` heading landed after it.
+
+### The HTTP/3 client does not acknowledge a non-eliciting Handshake packet on its own (plan 078)
+
+A behaviour change on the wire: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| Once the ServerHello gave the client its Handshake keys, its first Handshake packet (a PING that probes for the rest of the server's flight) also carried an ACK of every Handshake packet received so far, even when those carried only PADDING or ACK frames: a server whose first Handshake packet was padding saw it acknowledged at once (RFC 9000 section 13.2.1 lets a receiver acknowledge such packets only with an ACK sent for another reason) | The probe carries an ACK only when an ack-eliciting Handshake packet is owed one. A packet of PADDING or ACK frames alone is still recorded and is covered by the next ACK the client sends, the one in its Finished flight. Hosts check: nothing to configure; a test that counted the client's ACK frames in its first Handshake packet sees none when the server sent nothing ack-eliciting at that level |
+
 ## Unreleased (v0.7.0)
 
 The last release is `v0.6.0`. The sections down to the `v0.6.0` heading landed after it, so a consumer moving its pin from `v0.6.0` to the next release needs those.

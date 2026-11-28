@@ -582,7 +582,16 @@ client_retransmit_due :: proc(c: ^Client) -> bool {
 
 		if c.ack_dirty[1] || c.handshake_probe_at == 0 || now - c.handshake_probe_at >= wait {
 			frames: [64]u8
-			fn := handshake_ecn_write_ack(&c.handshake_ecn, 1, frames[:], &c.ack_win[1])
+			fn := 0
+
+			// The ACK goes along only when an ack-eliciting packet is owed
+			// one. Packets of PADDING or ACK frames alone are recorded but
+			// acknowledged with the next ACK sent for another reason, the
+			// Finished flight's (RFC 9000 section 13.2.1).
+			if c.ack_dirty[1] {
+				fn = handshake_ecn_write_ack(&c.handshake_ecn, 1, frames[:], &c.ack_win[1])
+			}
+
 			frames[fn] = 0x01
 			fn += 1
 
