@@ -416,7 +416,9 @@ client_shutdown :: proc(c: ^Client, deadline: Deadline) -> Error {
 	for conn in c._conns {
 		#partial switch conn.state {
 		case .Idle:
-			client_connection_close(c, conn)
+			// Nothing in flight: the close costs at most the time until the
+			// server's end.
+			client_connection_close(c, conn, true)
 		case .Dialing:
 			stream_abort(&conn.stream)
 			conn.state = .Quiesce
@@ -725,7 +727,7 @@ client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 }
 
 // Abandons the exchange: its stream is reset (HTTP/2, HTTP/3) or its
-// connection closed when it is destroyed (HTTP/1.1), and later calls fail with
+// connection aborted when it is destroyed (HTTP/1.1), and later calls fail with
 // .Cancelled at once (a head or body not read yet is dropped). Destroy it
 // afterwards as usual.
 client_exchange_cancel :: proc(x: ^Client_Exchange) {
@@ -750,10 +752,12 @@ client_exchange_cancel :: proc(x: ^Client_Exchange) {
 }
 
 // Releases the exchange: an HTTP/1.1 connection goes back to the client when
-// its exchange left it reusable and is closed otherwise; an HTTP/2 stream
-// still open is reset; an HTTP/3 lane is given back. x is zero after it. Call
-// it on the client's task or on no task (on_done); a call from another task
-// panics (docs/errors.md, section 4).
+// its exchange left it reusable and is closed otherwise, gracefully when the
+// response was read to its end and aborted at once when it was not (a
+// cancel, a timeout, a failure); an HTTP/2 stream still open is reset; an
+// HTTP/3 lane is given back. x is zero after it. Call it on the client's task
+// or on no task (on_done); a call from another task panics (docs/errors.md,
+// section 4).
 client_exchange_destroy :: proc(x: ^Client_Exchange) {
 	if x == nil || x._self != x {
 		return
@@ -765,13 +769,18 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 	#partial switch x._state {
 	case .HTTP1:
 		reusable := h1_exchange_reusable(&x._h1) && x._error.kind == .None
+		// Decided before the destroy clears the exchange: a response read to
+		// its end closes gracefully; one given up on (a cancel, a timeout, a
+		// failure, no response) is aborted, so its server stops sending at
+		// once instead of being read and dropped for a second.
+		linger := h1_exchange_response_complete(&x._h1) && x._error.kind == .None && !x._cancelled
 		h1_exchange_destroy(&x._h1)
 		if conn := x._conn; conn != nil && c != nil {
 			conn.exchange = nil
 			if reusable && !c._closing && !c._cancelled {
 				conn.state = .Idle
 			} else {
-				client_connection_close(c, conn)
+				client_connection_close(c, conn, linger)
 			}
 		}
 	case .H2:
@@ -1428,12 +1437,19 @@ client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result:
 	return .Waiting, false
 }
 
-// Starts the graceful close of an HTTP/1.1 connection.
+// Closes an HTTP/1.1 connection: gracefully with linger (stream_close, which
+// reads out what the server still sends for up to a second), at once without
+// it (stream_abort), for a connection whose response was not read to its end.
 @(private)
-client_connection_close :: proc(c: ^Client, conn: ^Client_Connection) {
+client_connection_close :: proc(c: ^Client, conn: ^Client_Connection, linger: bool) {
 	conn.exchange = nil
-	conn.state = .Closing
-	conn.deadline = deadline_after(c._runtime, CLIENT_CLOSE_TIMEOUT)
+	if linger {
+		conn.state = .Closing
+		conn.deadline = deadline_after(c._runtime, CLIENT_CLOSE_TIMEOUT)
+	} else {
+		stream_abort(&conn.stream)
+		conn.state = .Quiesce
+	}
 	c._changed = true
 }
 
