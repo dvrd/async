@@ -702,10 +702,14 @@ h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
 	c.content_length = -1
 	c.chunk = 16 * 1024
 	c.signal = &answered
+	// The server answers once the first chunk's bytes arrived, so the first
+	// write is always taken: answering on the head alone races it, since the
+	// head goes out before the first write (h1_exchange_wait flushes it).
 	script := Server_Script {
-		response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-		signal   = &answered,
-		drain    = true,
+		response     = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		request_body = c.chunk,
+		signal       = &answered,
+		drain        = true,
 	}
 	run_client(t, c, &script)
 	testing.expect_value(t, c.error.kind, Error_Kind.None)
@@ -896,8 +900,8 @@ h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 
 // A final response that arrived while the socket still takes the body stops
 // the upload at the next write, not after the whole body: the server reads
-// the head, answers 413 and keeps reading, and the write after its answer
-// reports .Peer_Closed.
+// the head and the first write, answers 413 and keeps reading, and the write
+// after its answer reports .Peer_Closed.
 @(test)
 h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -915,10 +919,13 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 	c.content_length = i64(len(body))
 	c.chunk = 16 * 1024
 	c.signal = &answered
+	// The server answers once the first write's bytes arrived (see the
+	// chunked test): the head goes out before the first write.
 	script := Server_Script {
-		response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-		signal   = &answered,
-		drain    = true,
+		response     = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		request_body = c.chunk,
+		signal       = &answered,
+		drain        = true,
 	}
 	run_client(t, c, &script)
 	testing.expect_value(t, c.error.kind, Error_Kind.None)
