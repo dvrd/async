@@ -598,11 +598,11 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 		return 0, {}
 	}
 	d := &c._driver
-	pending, ok := http2.connection_stream_output_pending(&d.engine, x._handle)
+	output, ok := http2.connection_stream_output(&d.engine, x._handle)
 	if !ok {
 		return 0, {kind = .Closed}
 	}
-	if pending {
+	if !h2_output_room(output) {
 		return 0, {kind = .Pending}
 	}
 	amount := min(len(data), d.limits.frame_payload_bytes)
@@ -1293,8 +1293,8 @@ h2_exchange_readiness :: proc(c: ^H2_Client, x: ^H2_Exchange) -> H2_Exchange_Rea
 	}
 	d := &c._driver
 	if x._tunnel == nil && !x._finished && !x._closed && x._error.kind == .None && d.engine_ready {
-		pending, ok := http2.connection_stream_output_pending(&d.engine, x._handle)
-		r.writable = ok && !pending
+		output, ok := http2.connection_stream_output(&d.engine, x._handle)
+		r.writable = ok && h2_output_room(output)
 	}
 
 	return r
@@ -1519,11 +1519,11 @@ h2_fields_clone :: proc(fields: []hpack.Field, allocator: mem.Allocator) -> ([]h
 @(private)
 h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header) -> Error {
 	d := &c._driver
-	pending, ok := http2.connection_stream_output_pending(&d.engine, x._handle)
+	output, ok := http2.connection_stream_output(&d.engine, x._handle)
 	if !ok {
 		return {kind = .Closed}
 	}
-	if pending {
+	if !h2_output_room(output) {
 		return {kind = .Pending}
 	}
 	if len(trailers) > 0 {

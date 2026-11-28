@@ -1491,8 +1491,31 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 	return progress
 }
 
+// Whether a stream may queue its next chunk, its end or its trailers: nothing
+// of it waits to be framed and at most one of its frames is queued for the
+// wire. The next frame then waits behind the one being written, so
+// h2_driver_write fills a write (over TLS, a 16 KiB record) across the two
+// instead of sending the rest of a frame alone; a stream holds at most two
+// chunks, within the send pool's limits.
+@(private)
+h2_output_room :: proc(output: http2.Stream_Output) -> bool {
+	return output.chunks == 0 && !output.end && output.frames <= 1
+}
+
 // Writes the engine's output until the Stream takes no more (Saba h2_write
-// 616-684). The borrow always ends before returning.
+// 616-684). The queued frames go out together: the engine lends them as parts
+// (a DATA frame as its header and its payload) and the Stream writes them in
+// one call, one sendmsg over TCP, one 16 KiB record over TLS, so a frame's
+// header no longer costs a write, a record and a completion of its own.
+//
+// A write that takes less than was lent ends the call: the Stream is full
+// (over TLS its staging buffer, one record), and what is left, often the last
+// bytes of a payload, goes out on the next pass, after the facade queued the
+// next frames, in the same record as they do. Written at once it would end a
+// record of its own: a TLS write may complete before the next pass, so the
+// leftover 9 bytes of each 16393-byte frame made a second record per frame.
+// The pass reports progress, so the next one follows at once. The borrow
+// always ends before returning.
 @(private)
 h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	if !d.engine_ready || d.closing {
@@ -1501,30 +1524,39 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	progress := false
 
 	for !d.peer_gone && !d.write_failed {
-		view, borrowed := http2.connection_output_front(&d.engine)
-		if !borrowed {
+		// As many parts as one TCP write takes.
+		parts: [WRITE_PARTS_MAX][]u8
+		token, count := http2.connection_output_gather(&d.engine, parts[:])
+		if count == 0 {
 			break
 		}
-		n, error := stream_write(d.stream, view.bytes, {})
+		n, error := stream_write_parts(d.stream, parts[:count], {})
 		if error.kind == .Pending || (error.kind == .None && n == 0) {
-			_ = http2.connection_output_advance(&d.engine, view.token, 0)
+			_ = http2.connection_output_advance(&d.engine, token, 0)
 			if d.write_deadline == {} {
 				d.write_deadline = deadline_after(d.runtime, d.close_timeout)
 			}
 			break
 		}
 		if error.kind != .None {
-			_ = http2.connection_output_advance(&d.engine, view.token, 0)
+			_ = http2.connection_output_advance(&d.engine, token, 0)
 			h2_driver_write_lost(d, error)
 			break
 		}
-		if advanced := http2.connection_output_advance(&d.engine, view.token, n); advanced.kind != .None {
+		if advanced := http2.connection_output_advance(&d.engine, token, n); advanced.kind != .None {
 			d.failed = true
 			h2_driver_record(d, h2_terminal_error(advanced))
 			break
 		}
 		d.write_deadline = {}
 		progress = true
+		lent := 0
+		for part in parts[:count] {
+			lent += len(part)
+		}
+		if n < lent {
+			break
+		}
 	}
 	if !h2_driver_output_pending(d) {
 		d.write_deadline = {}
@@ -2031,8 +2063,8 @@ h2_tunnel_room :: proc(state: ^H2_Tunnel_State) -> int {
 	if state.closed || state.fin_sent || state.reset_sent || state.remote_reset || state.head_pending {
 		return 0
 	}
-	pending, ok := http2.connection_stream_output_pending(&state.driver.engine, state.handle)
-	if !ok || pending {
+	output, ok := http2.connection_stream_output(&state.driver.engine, state.handle)
+	if !ok || !h2_output_room(output) {
 		return 0
 	}
 
@@ -2750,15 +2782,19 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 @(private)
 h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	d := &s._driver
-	pending, ok := http2.connection_stream_output_pending(&d.engine, st.handle)
+	output, ok := http2.connection_stream_output(&d.engine, st.handle)
 	if !ok {
 		h2_server_close(s, st, true)
 		return true
 	}
-	if pending {
+	if !h2_output_room(output) {
 		return false
 	}
 	if st.final_sent {
+		if output.frames > 0 {
+			// The response's last frame is still being written.
+			return false
+		}
 		// The response left. RFC 9113 section 8.1: a server that answered
 		// before the request ended resets with NO_ERROR, so the client stops
 		// sending a body nobody reads.

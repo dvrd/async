@@ -20,9 +20,11 @@ import async "shared:async"
 import http "shared:async/http"
 
 // The DATA frames one direction carried: those with a payload, and the empty
-// ones (an END_STREAM sent after the last payload went out).
+// ones (an END_STREAM sent after the last payload went out); full counts those
+// of at least 16384 bytes (for TLS records: of at least 16384 bytes of
+// ciphertext, so a record that carries 16384 bytes of plaintext).
 H2F_Count :: struct {
-	frames, empty, bytes, largest: int,
+	frames, empty, bytes, largest, full: int,
 }
 
 h2f_count :: proc(c: ^H2F_Count, length: int) {
@@ -33,6 +35,9 @@ h2f_count :: proc(c: ^H2F_Count, length: int) {
 	c.frames += 1
 	c.bytes += length
 	c.largest = max(c.largest, length)
+	if length >= 16384 {
+		c.full += 1
+	}
 }
 
 // Parses a byte stream of frames as it passes, after skip bytes (the client
@@ -373,8 +378,24 @@ H2F_Transfer :: struct {
 	frames:         ^H2F_Proxy,
 }
 
-// GET /big, then POST /sink with as many bytes, over one unified client.
-h2f_transfer :: proc(t: ^testing.T, tls: bool, proxied: bool, body: []u8) -> (result: H2F_Transfer) {
+// Which exchanges h2f_transfer runs.
+H2F_Exchanges :: enum {
+	Both,
+	Get,
+	Post,
+}
+
+// GET /big, then POST /sink with as many bytes, over one unified client; or
+// only one of them.
+h2f_transfer :: proc(
+	t: ^testing.T,
+	tls: bool,
+	proxied: bool,
+	body: []u8,
+	exchanges := H2F_Exchanges.Both,
+) -> (
+	result: H2F_Transfer,
+) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
@@ -423,21 +444,34 @@ h2f_transfer :: proc(t: ^testing.T, tls: bool, proxied: bool, body: []u8) -> (re
 		{client = 0, method = .GET, path = "/big", timeout = H2F_EXCHANGE},
 		{client = 0, method = .POST, path = "/sink", body = body, timeout = H2F_EXCHANGE, after = 1},
 	}
+	selected := jobs[:]
+	switch exchanges {
+	case .Both:
+	case .Get:
+		selected = jobs[:1]
+	case .Post:
+		jobs[1].after = 0
+		selected = jobs[1:]
+	}
 	run := UC_Runner {
 		port      = port,
 		configs   = configs[:],
-		jobs      = jobs[:],
+		jobs      = selected,
 		cleartext = !tls,
 	}
 	uc_run(t, &run, &r)
 	get, post := &jobs[0], &jobs[1]
-	result.got = get.error.kind == .None && get.status == 200 && len(get.received) == len(body)
-	testing.expectf(t, result.got, "GET /big: %v %d, %d bytes (%v)", get.error, get.status, len(get.received), get.failure)
-	answer, _ := strconv.parse_int(string(post.received[:]))
-	result.posted = post.error.kind == .None && post.status == 200 && answer == len(body)
-	testing.expectf(t, result.posted, "POST /sink: %v %d, %q (%v)", post.error, post.status, string(post.received[:]), post.failure)
-	result.get = time.tick_diff(get.began, get.ended)
-	result.post = time.tick_diff(post.began, post.ended)
+	if exchanges != .Post {
+		result.got = get.error.kind == .None && get.status == 200 && len(get.received) == len(body)
+		testing.expectf(t, result.got, "GET /big: %v %d, %d bytes (%v)", get.error, get.status, len(get.received), get.failure)
+		result.get = time.tick_diff(get.began, get.ended)
+	}
+	if exchanges != .Get {
+		answer, _ := strconv.parse_int(string(post.received[:]))
+		result.posted = post.error.kind == .None && post.status == 200 && answer == len(body)
+		testing.expectf(t, result.posted, "POST /sink: %v %d, %q (%v)", post.error, post.status, string(post.received[:]), post.failure)
+		result.post = time.tick_diff(post.began, post.ended)
+	}
 	uc_free(&run)
 	if proxy != nil {
 		thread.join(proxy.worker)
@@ -480,18 +514,98 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 		free(counted.frames, runtime.heap_allocator())
 	}
 	// Over TLS the proxy counts records instead: each carries at most 16384
-	// bytes of plaintext, and each write the Stream submits ends one.
-	records := h2f_transfer(t, true, true, body)
-	if records.frames != nil {
-		down, up := records.frames.down.count, records.frames.up.count
+	// bytes of plaintext, and each write the Stream submits ends one. The
+	// driver writes the queued frames together and the Stream packs them into
+	// its 16 KiB staging buffer, so a frame's header rides in the record of the
+	// payload before it when frames are queued. Here the receiver grants its
+	// window back one frame at a time, so the sender mostly writes each frame
+	// alone and a 16393-byte frame still takes a full record and one of 9
+	// bytes: the counts are logged, and every payload byte goes in full
+	// records. Each direction is counted alone, so the receiver's
+	// WINDOW_UPDATEs, which go the other way, are not in the count.
+	for exchanges in ([]H2F_Exchanges{.Get, .Post}) {
+		records := h2f_transfer(t, true, true, body, exchanges)
+		if records.frames == nil {
+			continue
+		}
+		toward := records.frames.down.count if exchanges == .Get else records.frames.up.count
 		log.infof(
-			"TLS through the proxy: %d application data records toward the client (largest %d), %d toward the server (largest %d)",
-			down.frames, down.largest, up.frames, up.largest,
+			"TLS through the proxy, %v: %d application data records toward the receiver (%d full, largest %d)",
+			exchanges, toward.frames, toward.full, toward.largest,
 		)
+		testing.expectf(t, toward.full >= H2F_BIG / 16384, "%v: %d full records", exchanges, toward.full)
 		free(records.frames, runtime.heap_allocator())
 	}
 	for tls in ([]bool{false, true}) {
 		timed := h2f_transfer(t, tls, false, body)
 		log.infof("%s: 16 MiB response in %v, 16 MiB upload in %v", "TLS" if tls else "TCP", timed.get, timed.post)
+	}
+}
+
+// 1000 sequential GETs of a 1 KiB answer over one unified client, over TCP
+// (prior knowledge) and TLS: every answer arrives whole, and the time is
+// logged, to show that writing frames together costs a small exchange nothing.
+H2F_SMALL :: 1024
+H2F_SMALL_COUNT :: 1000
+
+h2f_small :: proc(t: ^testing.T, tls: bool) -> time.Duration {
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	body := ub_fill(H2F_SMALL)
+	defer delete(body, runtime.heap_allocator())
+	site.app.handler = h2f_handler
+	site.app.big = body
+	us_runtime(&r)
+	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+	config := async.Server_Config {
+		protocols = {.H2},
+	}
+	if tls {
+		config.tls = us_tls(&site.app)
+		config.protocols = {.HTTP1, .H2}
+	}
+	if !us_start(t, &site.app, &r, config) {
+		uc_site_stop(t, site)
+		return 0
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots) if tls else async.Dial_Config{host = "127.0.0.1", port = port}
+	configs := [?]async.Client_Config{{dial = dial, protocols = {.H2}}}
+	jobs := make([]UC_Job, H2F_SMALL_COUNT, runtime.heap_allocator())
+	defer delete(jobs, runtime.heap_allocator())
+	for &j, i in jobs {
+		j = {client = 0, method = .GET, path = "/big", after = i}
+	}
+	run := UC_Runner {
+		port      = port,
+		configs   = configs[:],
+		jobs      = jobs,
+		cleartext = !tls,
+	}
+	uc_run(t, &run, &r)
+	whole := 0
+	for &j in jobs {
+		if j.error.kind == .None && j.status == 200 && len(j.received) == H2F_SMALL {
+			whole += 1
+		}
+	}
+	testing.expect_value(t, whole, H2F_SMALL_COUNT)
+	elapsed := time.tick_diff(jobs[0].began, jobs[H2F_SMALL_COUNT - 1].ended)
+	uc_free(&run)
+	site.app.big = nil
+	uc_site_stop(t, site)
+
+	return elapsed
+}
+
+@(test)
+h2_unified_small_responses_in_sequence :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	for tls in ([]bool{false, true}) {
+		elapsed := h2f_small(t, tls)
+		log.infof("%s: %d sequential 1 KiB responses in %v", "TLS" if tls else "TCP", H2F_SMALL_COUNT, elapsed)
 	}
 }
