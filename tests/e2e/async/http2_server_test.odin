@@ -49,6 +49,9 @@ H2E_Route :: enum {
 	Refused,
 	// A tunnel whose step only asks for wake-ups (h2_tunnel_wake_at).
 	Timer,
+	// /echo with the minimum-rate rule turned off for the request
+	// (h2_request_body_min_rate), as a streaming body needs.
+	Nolimit,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -163,6 +166,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Hello
 	case "/echo":
 		return .Echo
+	case "/nolimit":
+		return .Nolimit
 	case "/big":
 		return .Big
 	case "/endless":
@@ -507,9 +512,12 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			async.h2_server_shutdown(server, async.deadline_after(app.r, 2 * time.Second))
 		}
 		_ = h2e_submit(q, 6, transmute([]u8)string("hello\n"))
-	case .Echo, .Drain:
+	case .Echo, .Drain, .Nolimit:
 		if q.route == .Drain {
 			intrinsics.atomic_store(&app.drain_open, true)
+		}
+		if q.route == .Nolimit {
+			_ = async.h2_request_body_min_rate(server, request.id, -1)
 		}
 		if !q.responded {
 			if !h2e_read_body(server, request, q) {

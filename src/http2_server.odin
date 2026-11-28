@@ -124,9 +124,12 @@ H2_Server_Config :: struct {
 	// acknowledged the server's SETTINGS after this long. Zero is
 	// H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
-	// Reset a request whose body has not moved for this long. Zero is
-	// H2_DEFAULT_BODY_TIMEOUT. Any octet moves it, so it does not bound a
-	// trickle; body_min_rate does.
+	// Reset a request whose body has not moved for this long while its
+	// handler has not answered. Zero is H2_DEFAULT_BODY_TIMEOUT. The
+	// handler's reads move it, and DATA does while the request holds nothing
+	// unread before it: a request the handler leaves unread is reset this
+	// long after its last read, whatever trickles into it. A client's
+	// trickle into a request that is read is body_min_rate's.
 	body_timeout:            time.Duration,
 	// A request body must average at least body_min_rate octets a second once
 	// it was measured for body_rate_grace, or its stream is reset with CANCEL
@@ -135,6 +138,15 @@ H2_Server_Config :: struct {
 	// connection, is measured: while the application leaves the window full,
 	// the client is not the slow side. A one-octet trickle that keeps
 	// body_timeout from firing cannot hold a stream past the grace this way.
+	// "Room" is a window of at least the smallest of a frame
+	// (frame_payload_bytes), the rate and a quarter of the window's size, on
+	// both: what a client can send at the rate. While the connection window
+	// is full of other requests' unread octets no request is measured;
+	// body_timeout then clears the requests their handlers do not read. A
+	// request whose body streams by design (a client that waits for the
+	// response between messages, as gRPC's bidirectional calls do) is not
+	// slow: its handler turns the rule off for it with
+	// h2_request_body_min_rate (request_body_min_rate in the unified server).
 	// Zero is H2_DEFAULT_BODY_MIN_RATE and H2_DEFAULT_BODY_RATE_GRACE; a
 	// negative body_min_rate turns the rule off.
 	body_min_rate:           int,
@@ -545,6 +557,8 @@ h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, 
 	}
 	n := h2_input_read(&s._driver, &st.input, buffer)
 	if n > 0 {
+		// Reading moves the body (body_timeout).
+		st.deadline = h2_server_stream_deadline(s, st)
 		return n, {}
 	}
 	if len(buffer) == 0 && h2_input_bytes(&s._driver, &st.input) > 0 {
@@ -555,6 +569,24 @@ h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, 
 	}
 
 	return 0, {kind = .Pending}
+}
+
+// Sets the minimum average rate this request's body must keep, in octets a
+// second (H2_Server_Config.body_min_rate, measured from the request's start
+// with the server's grace): a negative rate turns the rule off for this
+// request, zero restores the server's. For a body that streams by design,
+// such as a bidirectional call whose client waits for the response between
+// messages. On the connection task.
+h2_request_body_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error {
+	st, error := h2_server_stream(s, id)
+	if error.kind != .None {
+		return error
+	}
+	if st.request.closed {
+		return h2_server_closed(st)
+	}
+	st.rate_override = rate
+	return {}
 }
 
 // A producer for work on another thread that answers this request: the
@@ -2101,6 +2133,9 @@ H2_Server_Stream :: struct {
 	rate_measured:            time.Duration,
 	rate_last:                time.Tick,
 	rate_check:               Deadline,
+	// h2_request_body_min_rate: this request's rate; zero takes the
+	// server's, a negative one turns the rule off.
+	rate_override:            int,
 	// Call the handler at the next handler pass.
 	dirty:                    bool,
 	// h2_request_defer's Deferred: each handler pass polls it, and its
@@ -2294,8 +2329,14 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		h2_input_push(&st.input, value)
 		st.received += i64(value.octets)
 		st.dirty = true
-		if st.exchange == nil || !st.input.end {
-			st.deadline = h2_server_stream_deadline(s, st)
+		// DATA moves the body for body_timeout only while the handler keeps
+		// up (nothing of it was unread before): DATA into a request whose
+		// handler is not reading is the handler's wait, which its reads end,
+		// and a client's trickle into it does not keep it.
+		if value.end_stream || h2_input_bytes(d, &st.input) <= int(value.octets) {
+			if st.exchange == nil || !st.input.end {
+				st.deadline = h2_server_stream_deadline(s, st)
+			}
 		}
 		return .Taken
 	case http2.Stream_End_Event:
@@ -3151,7 +3192,8 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	config := &s._config
 	st.rate_check = {}
-	if config.body_min_rate < 0 || st.input.end || st.tunnel != nil || st.oversized {
+	rate := i64(config.body_min_rate if st.rate_override == 0 else st.rate_override)
+	if rate < 0 || st.input.end || st.tunnel != nil || st.oversized {
 		return true
 	}
 	d := &s._driver
@@ -3165,12 +3207,19 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	if !ok {
 		return true
 	}
+	// Room: what the client may send covers a frame, or the rate, or a
+	// quarter of the window's size, whichever is least, on the stream and
+	// the connection. Held credit goes back at half a window, so a window
+	// the handler keeps reading stays above a quarter of its size; a window
+	// smaller than a frame, or a frame larger than the window, still has
+	// room.
 	frame := i64(d.limits.frame_payload_bytes)
-	room := receive.window >= frame && receive.connection_window >= frame
+	stream_room := max(1, min(frame, rate, receive.size / 4))
+	connection_room := max(1, min(frame, rate, receive.connection_size / 4))
+	room := receive.window >= stream_room && receive.connection_window >= connection_room
 	if room {
 		st.rate_measured += elapsed
 	}
-	rate := i64(config.body_min_rate)
 	// The measured time the octets received so far cover at the rate.
 	covered := time.Duration(st.received * i64(time.Second) / rate)
 	due := max(config.body_rate_grace, covered)

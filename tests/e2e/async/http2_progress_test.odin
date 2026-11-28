@@ -132,3 +132,133 @@ h2u_ignored_case :: proc(t: ^testing.T) {
 		testing.expectf(t, state.ignored == 16, "tls %v: %d of 16 answered without reading", tls, state.ignored)
 	}
 }
+
+// A one-octet trickle on /echo against an app of config, reset within the
+// bound; returns whether it was.
+h2p_trickle_reset :: proc(t: ^testing.T, config: async.H2_Server_Config, label: string) -> bool {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, config)
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	trickle := h2e_client_open(&cl, "POST", "/echo", false)
+	assert(trickle != nil)
+	began := time.tick_now()
+	for !trickle.reset && time.tick_since(began) < 5 * time.Second {
+		if !h2e_client_send(&cl, trickle, "a", false) {
+			break
+		}
+		h2p_pump_for(&cl, 100 * time.Millisecond)
+	}
+	took := time.tick_since(began)
+	log.infof("%s: a one-octet trickle reset %v after %v", label, trickle.reset, took)
+	reset := trickle.reset && trickle.reset_code == .Cancel && took < H2P_GRACE + 1500 * time.Millisecond
+	testing.expectf(t, reset, "%s: the trickle was not reset in time (%v, %v)", label, trickle.reset, took)
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	return reset
+}
+
+// The rule measures whenever the client can send at the rate, also when a
+// frame is larger than the stream window (frame_payload_bytes 65536 with the
+// 64 KiB window) and when the stream window is smaller than a frame (1024):
+// before, "room" asked for a whole frame of window on both, which a trickle
+// never gave back, and the rule never measured.
+@(test)
+h2_server_body_min_rate_with_other_windows :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	big_frames := async.H2_SERVER_DEFAULT_LIMITS
+	big_frames.frame_payload_bytes = 65536
+	h2p_trickle_reset(t, {body_min_rate = H2P_RATE, body_rate_grace = H2P_GRACE, body_timeout = time.Minute, limits = big_frames}, "65536-octet frames")
+	small_window := async.H2_SERVER_DEFAULT_LIMITS
+	small_window.stream_receive_window_bytes = 1024
+	h2p_trickle_reset(t, {body_min_rate = H2P_RATE, body_rate_grace = H2P_GRACE, body_timeout = time.Minute, limits = small_window}, "a 1024-octet stream window")
+}
+
+// A body that streams by design: the client sends a message, waits three
+// graces for nothing, then sends the rest. With the rule turned off for the
+// request (h2_request_body_min_rate, /nolimit) it is not reset and echoes
+// whole; the same on /echo is reset.
+@(test)
+h2_server_body_min_rate_per_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {body_min_rate = H2P_RATE, body_rate_grace = H2P_GRACE, body_timeout = time.Minute})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	message := strings.repeat("m", 1024, context.temp_allocator)
+	streaming := h2e_client_open(&cl, "POST", "/nolimit", false)
+	plain := h2e_client_open(&cl, "POST", "/echo", false)
+	assert(streaming != nil && plain != nil)
+	testing.expect(t, h2e_client_send(&cl, streaming, message, false))
+	testing.expect(t, h2e_client_send(&cl, plain, message, false))
+	h2p_pump_for(&cl, 3 * H2P_GRACE)
+	testing.expect(t, !streaming.reset, "a request with the rule off was reset")
+	testing.expect(t, plain.reset && plain.reset_code == .Cancel, "the same body under the rule was not reset")
+	testing.expect(t, h2e_client_send(&cl, streaming, message, true))
+	testing.expect(t, h2e_client_until(&cl, streaming, h2e_ended, 10 * time.Second))
+	testing.expect(t, !streaming.reset, "a request with the rule off was reset")
+	testing.expect_value(t, len(streaming.data), 2 * len(message))
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// Two requests whose handler never reads (/hold) fill a 128 KiB connection
+// budget but for 300 octets: no request has room, so the minimum-rate rule
+// measures none. The client trickles one octet every 100 ms into them: DATA
+// a request holds unread does not move body_timeout (1 s here), so both are
+// reset about a second after their bodies stopped being read, whatever
+// trickles in. Before, each octet re-armed body_timeout and the two held
+// the budget for as long as the 300 octets lasted (30 s at this pace, hours
+// at one octet every 29 s). Then a request that is read completes.
+@(test)
+h2_server_unread_requests_do_not_hold_the_budget :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.receive_window_bytes = 128 << 10
+	limits.retained_body_bytes = 128 << 10
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {body_min_rate = H2P_RATE, body_rate_grace = H2P_GRACE, body_timeout = time.Second, limits = limits})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	fill := strings.repeat("f", (64 << 10) - 150, context.temp_allocator)
+	held: [2]^H2E_Client_Stream
+	for &st in held {
+		st = h2e_client_open(&cl, "POST", "/hold", false)
+		assert(st != nil)
+		testing.expect(t, h2e_client_send(&cl, st, fill, false))
+	}
+	h2p_pump_for(&cl, 200 * time.Millisecond)
+	began := time.tick_now()
+	for time.tick_since(began) < 10 * time.Second && !(held[0].reset && held[1].reset) {
+		for st in held {
+			if !st.reset {
+				_ = h2e_client_send(&cl, st, "a", false)
+			}
+		}
+		h2p_pump_for(&cl, 100 * time.Millisecond)
+	}
+	took := time.tick_since(began)
+	log.infof("two unread requests trickled into: reset %v and %v after %v", held[0].reset, held[1].reset, took)
+	testing.expect(t, held[0].reset && held[1].reset, "the unread requests were not reset")
+	testing.expectf(t, took < 3 * time.Second, "the unread requests were reset after %v", took)
+	reader := h2e_client_open(&cl, "POST", "/echo", false)
+	assert(reader != nil)
+	body := strings.repeat("r", 256 << 10, context.temp_allocator)
+	testing.expect(t, h2e_client_send(&cl, reader, body, true))
+	testing.expect(t, h2e_client_until(&cl, reader, h2e_ended, 10 * time.Second))
+	testing.expect_value(t, len(reader.data), len(body))
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}

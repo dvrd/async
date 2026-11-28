@@ -809,6 +809,28 @@ request_reset :: proc(r: ^Server_Request) -> bool {
 // the worker; its deferred_complete wakes that task, which calls the handler
 // again, and the handler answers there. Release each producer with
 // deferred_producer_release. The Deferred ends with the request.
+// Sets the minimum average rate this request's body must keep, in octets a
+// second, on HTTP/2 (H2_Server_Config.body_min_rate, h2_request_body_min_rate):
+// a negative rate turns the rule off for this request, zero restores the
+// server's. For a body that streams by design, such as a bidirectional call
+// whose client waits for the response between messages. HTTP/1.1 and HTTP/3
+// requests have no such rule: .None, nothing changes.
+request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
+	if r == nil {
+		return {kind = .Not_Initialized}
+	}
+	switch via in r._via {
+	case Server_H1:
+		return {}
+	case Server_H2:
+		return h2_request_body_min_rate(via.server, via.request.id, rate)
+	case Server_H3:
+		return {}
+	}
+
+	return {kind = .Not_Initialized}
+}
+
 request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 	if r == nil {
 		return {}, {kind = .Not_Initialized}
