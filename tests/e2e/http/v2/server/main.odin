@@ -32,15 +32,16 @@ Record :: struct {
 	body_at,
 	received,
 	target:       int,
-	pending:      h2.Incoming_Data,
+	// Body octets received and not read yet (they wait in the engine), and
+	// all that arrived.
+	unread,
+	arrived:      int,
 	chunk:        owned.Chunk,
-	token:        h2.Data_Token,
-	flow:         u32,
 	held:         bool,
 	hold_once:    bool,
+	ended:        bool,
 	hold_started: time.Tick,
 	held_amount:  u32,
-	held_token:   h2.Data_Token,
 	large:        int,
 	done_ms:      i64,
 }
@@ -54,8 +55,7 @@ State :: struct {
 	input:                                                               [65536]u8,
 	input_at, input_n:                                                   int,
 	ready, tuned, ping_sent, shutdown, remote_eof:                       bool,
-	deferred_event:                                                      h2.Event_View,
-	deferred_valid:                                                      bool,
+	scratch:                                                             [16384]u8,
 	ping:                                                                h2.Ping_Token,
 	settings_updates, ping_acks, resets, goaways, window_blocks, writes: int,
 	started:                                                             time.Tick,
@@ -123,23 +123,40 @@ stream_gone :: proc(error: h2.Error) -> bool {
 abandon_record :: proc(s: ^State, r: ^Record) {
 	r.reset_sent = true
 	owned.destroy(&r.chunk)
-	h2.incoming_data_destroy(&r.pending)
+	_ = h2.connection_read_drop(&s.c, r.handle)
 	finish_record(s, r)
+}
+// Reads what a client record's stream holds, unless it is held, checking
+// the body's pattern.
+read_record :: proc(s: ^State, r: ^Record) {
+	when ROLE == .Client {
+		for !r.held {
+			n, read := h2.connection_read(&s.c, r.handle, s.scratch[:])
+			assert(read.kind == .None)
+			if n == 0 {
+				break
+			}
+			for byte, i in s.scratch[:n] {assert(byte == u8('a' + (r.received + i) % 23))}
+			r.received += n
+		}
+	}
+}
+// Finishes a client record whose stream ended, once all of it was read.
+end_record :: proc(s: ^State, r: ^Record) {
+	when ROLE == .Client {
+		if !r.ended || r.held || r.cancel || r.done {
+			return
+		}
+		read_record(s, r)
+		assert(r.received == r.target && r.arrived == r.target && r.headers_sent && r.trailer_seen)
+		finish_record(s, r)
+	}
 }
 poll_events :: proc(s: ^State) -> bool {
 	progress := false
 
 	for {
-		event: h2.Event_View
-		ok := false
-
-		if s.deferred_valid {
-			event = s.deferred_event
-			s.deferred_valid = false
-			ok = true
-		} else {
-			event, ok = h2.connection_poll(&s.c)
-		}
+		event, ok := h2.connection_poll(&s.c)
 
 		if !ok {
 			break
@@ -230,27 +247,22 @@ poll_events :: proc(s: ^State) -> bool {
 			assert(r != nil)
 
 			when ROLE == .Client {
-				for byte, i in value.data {assert(byte == u8('a' + (r.received + i) % 23))}
-				r.received += len(value.data)
-				owner: h2.Incoming_Data
-				assert(h2.connection_data_take(&s.c, event.token, &owner).kind == .None)
-				taken = true
-				h2.incoming_data_destroy(&owner)
+				r.arrived += int(value.octets)
 
+				// Stream 1's first DATA starts a hold: nothing of the stream is
+				// read, so its credit stays with this side, for 200 ms.
 				if r.handle.stream_id == 1 && !r.hold_once {
 					r.hold_once = true
 					r.held = true
 					r.hold_started = time.tick_now()
-					r.held_amount = u32(len(value.data))
-					r.held_token = value.consumption
+					r.held_amount = value.octets
 					fmt.printf(
 						"{{\"event\":\"window_hold\",\"stream\":1,\"bytes\":%d,\"ms\":%d}}\n",
 						r.held_amount,
 						elapsed(s),
 					)
-				} else {
-					assert(h2.connection_consume(&s.c, value.consumption, u32(len(value.data))).kind == .None)
 				}
+				read_record(s, r)
 
 				if r.cancel && !r.reset_sent {
 					error := h2.connection_reset(&s.c, r.handle, .Cancel)
@@ -258,22 +270,16 @@ poll_events :: proc(s: ^State) -> bool {
 					r.reset_sent = true
 				}
 			} else {
-				if r.pending != (h2.Incoming_Data{}) {
-					s.deferred_event = event; s.deferred_valid = true; return progress
-				}; assert(h2.connection_data_take(&s.c, event.token, &r.pending).kind == .None); taken = true
-				r.token = value.consumption
-				r.flow = u32(len(value.data))
-				r.received += len(value.data)
+				r.unread += int(value.octets)
+				r.received += int(value.octets)
 			}
 		case h2.Stream_End_Event:
 			r := lookup(s, value.stream)
 			assert(r != nil)
 
 			when ROLE == .Client {
-				if !r.cancel {
-					assert(r.received == r.target && r.headers_sent && r.trailer_seen)
-					finish_record(s, r)
-				}
+				r.ended = true
+				end_record(s, r)
 			} else {
 				r.request_done = true
 			}
@@ -284,7 +290,7 @@ poll_events :: proc(s: ^State) -> bool {
 			if r != nil {
 				r.reset_sent = true
 				owned.destroy(&r.chunk)
-				h2.incoming_data_destroy(&r.pending)
+				r.unread = 0
 				finish_record(s, r)
 			}
 		case h2.Goaway_Event:
@@ -401,8 +407,9 @@ app_step :: proc(s: ^State) -> bool {
 			}
 
 			if r.held && time.tick_since(r.hold_started) >= 200 * time.Millisecond {
-				assert(h2.connection_consume(&s.c, r.held_token, r.held_amount).kind == .None)
 				r.held = false
+				read_record(s, &r)
+				end_record(s, &r)
 				s.held_release_ms = elapsed(s)
 				progress = true
 				fmt.printf("{{\"event\":\"window_release\",\"stream\":1,\"ms\":%d}}\n", s.held_release_ms)
@@ -437,16 +444,17 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			if r.pending != (h2.Incoming_Data{}) {
+			if r.unread > 0 || len(r.chunk.storage) > 0 {
 				if strings.contains(path(&r), "delay=200") && elapsed(s) < 250 {
 					continue
 				}
 
 				if r.target == 0 {
 					if len(r.chunk.storage) == 0 {
-						view, ok := h2.incoming_data_bytes(&r.pending); assert(ok)
-						chunk, error := owned.allocate(len(view), s.allocator); assert(error.kind == .None)
-						copy(chunk.data, view); r.chunk = chunk
+						size := min(r.unread, len(s.scratch))
+						chunk, error := owned.allocate(size, s.allocator); assert(error.kind == .None)
+						n, read := h2.connection_read(&s.c, r.handle, chunk.data); assert(read.kind == .None && n == size)
+						r.unread -= n; r.chunk = chunk
 					}
 
 					n := len(r.chunk.data)
@@ -466,8 +474,11 @@ app_step :: proc(s: ^State) -> bool {
 					r.body_at += n
 				}
 
-				assert(h2.connection_consume(&s.c, r.token, r.flow).kind == .None)
-				h2.incoming_data_destroy(&r.pending)
+				// A body the server does not echo is read and dropped.
+				for r.target != 0 && r.unread > 0 {
+					n, read := h2.connection_read(&s.c, r.handle, s.scratch[:]); assert(read.kind == .None && n > 0)
+					r.unread -= n
+				}
 				progress = true
 				continue
 			}
@@ -700,7 +711,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 				s.input_n,
 				control.settings_pending,
 				stats.event_borrowed,
-				s.records[0].pending != (h2.Incoming_Data{}),
+				s.records[0].unread > 0,
 				s.records[0].headers_sent,
 				s.records[0].received,
 				s.records[0].body_at,
@@ -754,12 +765,8 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 		assert(s.window_blocks > 0 && s.ping_acks > 0)
 	}
 
-	if s.deferred_valid {
-		assert(h2.connection_event_release(&s.c, s.deferred_event.token).kind == .None); s.deferred_valid = false
-	}
-
 	assert(h2.connection_destroy(&s.c).kind == .None)
-	for &r in s.records {owned.destroy(&r.chunk); h2.incoming_data_destroy(&r.pending)}
+	for &r in s.records {owned.destroy(&r.chunk)}
 	delete(s.large, allocator)
 	snapshot, se := budget.snapshot(scope)
 	assert(se == .None && snapshot.used == budget.Usage{})

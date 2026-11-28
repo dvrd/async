@@ -127,7 +127,7 @@ foundation_scalar :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator) {
 	assert(le.kind == .None)
 	owner_id := foundation_owner_id(a)
 	state: Event_State
-	assert(events_init(&state, owner_id, 1, 0, a).kind == .None)
+	assert(events_init(&state, owner_id, 1, a).kind == .None)
 	valid := Not_Processed_Event {
 		stream         = {owner_id, 0, 1, 5},
 		wire_stream_id = 5,
@@ -240,7 +240,7 @@ foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator
 	assert(se.kind == .None)
 	owner_id := foundation_owner_id(a)
 	state: Event_State
-	assert(events_init(&state, owner_id, 1, 0, a).kind == .None)
+	assert(events_init(&state, owner_id, 1, a).kind == .None)
 	event := Promise_Event {
 		parent             = {owner_id, 0, 1, 1},
 		wire_stream_id     = 1,
@@ -282,23 +282,9 @@ foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator
 	assert(s.used == budget.Usage{})
 	budget.release_scope(&root)
 }
-Foundation_Event_Dispose :: struct {
-	state:     ^Event_State,
-	allocator: mem.Allocator,
-	scope:     budget.Scope,
-	calls:     int,
-}
-foundation_event_dispose :: proc(storage: []u8, user: rawptr) {
-	d := cast(^Foundation_Event_Dispose)user
-	d.calls += 1
-	foundation_usage(d.scope, 2)
-	state := d.state
-	d.state = nil
-	assert(events_destroy(state).kind == .None)
-	free(state, d.allocator)
-	foundation_usage(d.scope, 1)
-	delete(storage, d.allocator)
-}
+// DATA notifications own no bytes (the stream's receive buffer does): a
+// released one gives back only its stream lifetime, and consecutive ones of
+// one stream fold into the queue's tail until one ends the stream.
 foundation_event_physical_free :: proc(a: mem.Allocator) {
 	root, e := budget.create_root({bytes = 1_000_000, streams = 2}, a)
 	assert(e == .None)
@@ -308,36 +294,28 @@ foundation_event_physical_free :: proc(a: mem.Allocator) {
 	assert(pe.kind == .None)
 	child, ce := stream_lifetime_create(&resources)
 	assert(ce.kind == .None)
-	limits := hpack.Limits {
-		table_bytes         = 0,
-		encoded_block_bytes = 16,
-		decoded_field_bytes = 64,
-		fields              = 1,
-		string_bytes        = 64,
-		integer_octets      = 11,
-	}
-
-	pool, po := detached_pool_create(1, 1, limits, root, a, 128)
-	assert(po.kind == .None)
 	owner_id := foundation_owner_id(a)
 	state := new(Event_State, a)
-	assert(events_init(state, owner_id, 2, 1, a).kind == .None)
-	d := Foundation_Event_Dispose{state, a, root, 0}
-	storage := make([]u8, 64, a)
-	chunk, oe := owned.take_custom(&storage, 3, foundation_event_dispose, &d)
-	assert(oe.kind == .None)
-	incoming, de := detached_pool_data_acquire(pool, &chunk, child, {release_frees_storage = true})
-	assert(de.kind == .None)
-	assert(events_enqueue_data(state, {wire_stream_id = 1, flow_bytes = 3}, &incoming).kind == .None)
-	assert(events_enqueue(state, Stream_End_Event{}, parent).kind == .None)
+	assert(events_init(state, owner_id, 2, a).kind == .None)
+	assert(events_enqueue_data(state, {wire_stream_id = 1, octets = 3}, child).kind == .None)
+	assert(events_enqueue_data(state, {wire_stream_id = 1, octets = 4, end_stream = true}, child).kind == .None)
+	folded, _ := events_stats(state)
+	assert(folded.count == 1)
+	assert(events_enqueue_data(state, {wire_stream_id = 1, octets = 5}, child).kind == .None)
+	assert(events_enqueue(state, Stream_End_Event{}, parent).kind == .Limit_Exceeded)
 	stream_lifetime_release(&parent)
 	stream_lifetime_release(&child)
 	resources_destroy(&resources)
-	detached_pool_release(&pool)
 	view, ok := events_poll(state)
 	assert(ok)
+	first := view.payload.(Data_Event)
+	assert(first.octets == 7 && first.end_stream)
 	assert(events_release(state, view.token).kind == .None)
-	assert(d.calls == 1 && d.state == nil)
+	view, ok = events_poll(state)
+	assert(ok && view.payload.(Data_Event).octets == 5)
+	assert(events_release(state, view.token).kind == .None)
+	assert(events_destroy(state).kind == .None)
+	free(state, a)
 	s, _ := budget.snapshot(root)
 	assert(s.used == budget.Usage{})
 	budget.release_scope(&root)

@@ -14,8 +14,16 @@ h2_client_default_limits_are_surfs :: proc(t: ^testing.T) {
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.streams, 8)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.reserved_streams, 0)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.work_per_feed, 8192)
-	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.retained_body_bytes, 262144)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.events, 32)
+	// The receive side (plan 079): a fixed 16 MiB budget per connection, a
+	// 64 KiB stream window that grows to 4 MiB while read.
+	testing.expect_value(t, http2.receive_window_effective(H2_CLIENT_DEFAULT_LIMITS), i64(16 << 20))
+	testing.expect_value(t, http2.stream_receive_window_effective(H2_CLIENT_DEFAULT_LIMITS), i64(65536))
+	testing.expect_value(t, http2.stream_receive_window_max_effective(H2_CLIENT_DEFAULT_LIMITS), i64(4 << 20))
+	server := H2_SERVER_DEFAULT_LIMITS
+	testing.expect_value(t, http2.receive_window_effective(server), i64(1 << 20))
+	testing.expect_value(t, http2.stream_receive_window_effective(server), i64(65536))
+	testing.expect_value(t, http2.stream_receive_window_max_effective(server), i64(256 << 10))
 }
 
 // A zero configuration takes every default.

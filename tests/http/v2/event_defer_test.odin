@@ -102,13 +102,18 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	testing.expect(t, polled && second.token == first.token)
 	first_data, _ := first.payload.(Data_Event)
 	second_data, is_data := second.payload.(Data_Event)
-	testing.expect(t, is_data && second_data.stream == first_data.stream && string(second_data.data) == "abc")
-	testing.expect(t, raw_data(second_data.data) == raw_data(first_data.data))
+	testing.expect(t, is_data && second_data.stream == first_data.stream && second_data.octets == 3)
 
-	// Releasing it, as before, is what returns the credit: below half the
-	// connection window it is held for the next WINDOW_UPDATE (the stream
-	// ended, so it needs none).
+	// Releasing it returns no credit: the octets wait in the stream's buffer
+	// until read. Reading them is what returns it: below half the connection
+	// window it is held for the next WINDOW_UPDATE (the stream ended, so it
+	// needs none).
 	assert(connection_event_release(&c, second.token).kind == .None)
+	defer_settle(&c, &capture, nil)
+	testing.expect_value(t, test_receive_credit_total(&c, &capture, .Server, 0), u64(0))
+	body: [8]u8
+	got, read := connection_read(&c, second_data.stream, body[:])
+	testing.expect(t, read.kind == .None && string(body[:got]) == "abc")
 	defer_settle(&c, &capture, nil)
 	testing.expect_value(t, test_receive_credit_total(&c, &capture, .Server, 0), u64(3))
 	testing.expect_value(t, connection_event_defer(&c, second.token).kind, Error_Kind.Invalid_State)

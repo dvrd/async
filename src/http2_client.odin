@@ -38,8 +38,10 @@ import owned "owned"
 // The limits h2_client_begin uses when H2_Client_Config.limits is nil: surf's
 // h2_engine_open (src/http2.odin:659-685) on http2.DEFAULT_LIMITS, with its
 // default of eight streams (109-111). A client receives no PUSH_PROMISE
-// (reserved_streams 0) and keeps at most 256 KiB of response body unread per
-// connection, which also bounds the receive window.
+// (reserved_streams 0). Its receive budget is 16 MiB per connection (the
+// connection window, fixed, and so the most response body it holds unread);
+// a stream starts with a 64 KiB window and grows to 4 MiB while it is
+// read (Go's transport grants 4 MiB per stream, and 1 GiB per connection).
 H2_CLIENT_DEFAULT_LIMITS :: H2_Limits {
 	frame_payload_bytes  = 16384,
 	streams              = 8,
@@ -48,7 +50,7 @@ H2_CLIENT_DEFAULT_LIMITS :: H2_Limits {
 	header_list_bytes    = 65536,
 	header_fields        = 128,
 	hpack_table_bytes    = 4096,
-	retained_body_bytes  = 262144,
+	retained_body_bytes  = 16777216,
 	body_chunks          = 64,
 	events               = 32,
 	control_frames       = 32,
@@ -58,7 +60,8 @@ H2_CLIENT_DEFAULT_LIMITS :: H2_Limits {
 	work_per_feed        = 8192,
 	unproductive_frames  = 256,
 	unproductive_refund  = 4,
-	receive_window_bytes = 1048576,
+	receive_window_bytes = 16777216,
+	stream_receive_window_max_bytes = 4194304,
 }
 
 // Bounds the GOAWAY flush when the client closes, and a write the Stream takes
@@ -701,10 +704,10 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	if n > 0 {
 		return n, {}
 	}
-	if len(buffer) == 0 && x._input.count > 0 {
+	if len(buffer) == 0 && h2_input_bytes(d, &x._input) > 0 {
 		return 0, {}
 	}
-	if x._input.end && x._input.count == 0 {
+	if x._input.end && h2_input_bytes(d, &x._input) == 0 {
 		return 0, {kind = .Peer_Closed}
 	}
 	if x._closed {
@@ -1288,7 +1291,7 @@ h2_exchange_fail :: proc(x: ^H2_Exchange, error: Error, failure: H2_Failure, res
 @(private)
 h2_exchange_readiness :: proc(c: ^H2_Client, x: ^H2_Exchange) -> H2_Exchange_Readiness {
 	r := H2_Exchange_Readiness {
-		bytes         = x._input.bytes,
+		bytes         = h2_input_bytes(&c._driver, &x._input),
 		informational = x._informational,
 		error         = x._error.kind,
 		end           = x._input.end,
@@ -1341,22 +1344,16 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		if x == nil || x._error.kind != .None {
 			return .Release
 		}
-		if len(value.data) > 0 && !http.response_body_allowed(x._response.status, x._method) {
+		if value.octets > 0 && !http.response_body_allowed(x._response.status, x._method) {
 			h2_exchange_fail(x, protocol_failed(), {http = {kind = .Conflicting_Framing}}, true)
 			return .Release
 		}
-		if x._received + u64(len(value.data)) > u64(c._config.max_response_body_bytes) {
+		if x._received + u64(value.octets) > u64(c._config.max_response_body_bytes) {
 			h2_exchange_fail(x, {kind = .Capacity}, {http = {kind = .Body_Oversized}}, true)
 			return .Release
 		}
-		if h2_input_full(&x._input) {
-			return .Deferred
-		}
-		if taken := h2_input_push(d, &x._input, view, value); taken.kind != .None {
-			h2_exchange_fail(x, h2_engine_error(taken), {http = {kind = .Allocation_Failed, allocation = taken.allocation}, budget = taken.budget}, true)
-			return .Release
-		}
-		x._received += u64(len(value.data))
+		h2_input_push(&x._input, value)
+		x._received += u64(value.octets)
 		return .Taken
 	case http2.Stream_End_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error.kind == .None {
@@ -1573,7 +1570,8 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 	}
 
 	for read < len(buffer) && !x._decode_done {
-		if input.count == 0 {
+		unread := h2_input_bytes(d, input)
+		if unread == 0 {
 			if !input.end {
 				break
 			}
@@ -1589,45 +1587,31 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 			}
 			continue
 		}
-		entry := &input.entries[input.head]
-		bytes, ok := http2.incoming_data_bytes(&entry.owner)
-		if !ok {
-			bytes = nil
-		}
-		last := input.end && input.count == 1
-		r := body_decoder_step(&x._decoder, bytes[entry.offset:], buffer[read:], last)
+		view, _ := http2.connection_read_view(&d.engine, input.handle)
+		last := input.end && len(view) == unread
+		r := body_decoder_step(&x._decoder, view, buffer[read:], last)
 		if r.err != .None {
 			return decode_failed(x, r.err)
 		}
 		if r.consumed > 0 {
-			_ = http2.connection_consume(&d.engine, entry.credit, u32(r.consumed))
-			entry.offset += r.consumed
-			input.bytes -= r.consumed
+			_ = http2.connection_read_advance(&d.engine, input.handle, r.consumed)
 		}
 		read += r.produced
-		if entry.offset == len(bytes) {
-			if len(bytes) == 0 {
-				_ = http2.connection_discard(&d.engine, entry.credit)
-			}
-			http2.incoming_data_destroy(&entry.owner)
-			entry^ = {}
-			input.head = (input.head + 1) % len(input.entries)
-			input.count -= 1
-		} else if r.consumed == 0 && r.produced == 0 {
+		if r.consumed == 0 && r.produced == 0 {
 			break
 		}
 		if r.status == .Done {
 			x._decode_done = true
 		}
 	}
-	if x._decode_done && input.bytes > 0 {
+	if x._decode_done && h2_input_bytes(d, input) > 0 {
 		// Bytes after the end of the coded body.
 		return decode_failed(x, .Trailing_Data)
 	}
 	if read > 0 {
 		return read, {}
 	}
-	if x._decode_done && input.end && input.count == 0 {
+	if x._decode_done && input.end && h2_input_bytes(d, input) == 0 {
 		return 0, {kind = .Peer_Closed}
 	}
 	if len(buffer) == 0 {

@@ -919,8 +919,18 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 			}
 		case http2.Data_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {
-				append(&st.data, ..value.data)
+				// The octets wait in the stream's buffer until read.
+				chunk: [16384]u8
+				for {
+					n, _ := http2.connection_read(&cl.c, value.stream, chunk[:])
+					if n == 0 {
+						break
+					}
+					append(&st.data, ..chunk[:n])
+				}
 				st.ended = st.ended || value.end_stream
+			} else {
+				_ = http2.connection_read_drop(&cl.c, value.stream)
 			}
 		case http2.Stream_End_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {

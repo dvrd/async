@@ -45,6 +45,7 @@ Sv :: struct {
 	credit:  [8]int, // WINDOW_UPDATE increments by stream id
 	order:   [dynamic]u16, // type << 8 | stream, in wire order
 	stream:  [8]Stream_Handle,
+	sink:    [16384]u8, // where received DATA is read into
 	got:     int, // DATA octets handed to the application
 	ack:     int, // PING acknowledgements written
 }
@@ -105,8 +106,12 @@ sv_events :: proc(s: ^Sv) {
 		case Headers_Event:
 			s.stream[event.wire_stream_id] = event.stream
 		case Data_Event:
-			s.got += len(event.data)
-			assert(connection_consume(&s.c, event.consumption, event.flow_bytes).kind == .None)
+			n, read := connection_read(&s.c, event.stream, s.sink[:])
+			for n > 0 {
+				assert(read.kind == .None)
+				s.got += n
+				n, read = connection_read(&s.c, event.stream, s.sink[:])
+			}
 		case Terminal_Event:
 			assert(false)
 		}

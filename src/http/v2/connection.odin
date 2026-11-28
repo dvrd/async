@@ -68,6 +68,11 @@ Stream_Runtime :: struct {
 	// Consumed DATA credit not yet returned in a WINDOW_UPDATE: it goes out
 	// once it reaches half the stream's window (control_credit_step).
 	_receive_held:                   i64,
+	// Window granted beyond SETTINGS_INITIAL_WINDOW_SIZE because the
+	// application read the stream (receive_stream_window).
+	_receive_grown:                  i64,
+	// Received DATA the application has not read.
+	_receive_buffer:                 Receive_Buffer,
 	_send_message, _receive_message: Message_State,
 }
 Connection_Stats :: struct {
@@ -248,9 +253,11 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	}
 
 	s._peer, _ = initial_peer_settings(Role.Server if config.role == .Client else Role.Client)
+	// Received DATA lives in each stream's receive buffer (Receive_Buffer),
+	// not in the pool: the pool holds header sections only.
 	pool, error := detached_pool_create(
 		options.header_sections,
-		config.limits.body_chunks,
+		0,
 		limits,
 		config.scope,
 		allocator,
@@ -266,7 +273,6 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 		&s._events,
 		s._streams._owner_id,
 		config.limits.events,
-		config.limits.body_chunks,
 		allocator,
 	); error.kind != .None {
 		return error
@@ -359,6 +365,7 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 
 		runtime._send_window, runtime._receive_window = INITIAL_WINDOW_SIZE, INITIAL_WINDOW_SIZE
 		runtime._receive_held = 0
+		runtime._receive_grown = 0
 		next[i] = runtime
 		created += 1
 	}
@@ -390,6 +397,7 @@ connection_runtime_destroy :: proc(runtime: ^Stream_Runtime, allocator: mem.Allo
 	lifetime := runtime._lifetime
 	runtime._lifetime = nil
 	owned_queue_destroy(&runtime._send_queue)
+	receive_buffer_destroy(&runtime._receive_buffer, allocator)
 	stream_lifetime_release(&lifetime)
 	lifecycle_runtime_destroy(runtime)
 	free(runtime, allocator)
@@ -419,7 +427,7 @@ connection_stats :: proc(c: ^Connection) -> (Connection_Stats, bool) {
 			metadata_capacity = len(s._runtime),
 			max_stream_capacity = s._options.max_stream_capacity,
 			header_sections = s._options.header_sections,
-			data_slots = s._config.limits.body_chunks,
+			data_slots = 0,
 			hpack_table_target = u32(s._config.limits.hpack_table_bytes),
 			protocol_table_capacity = s._options.protocol_table_capacity,
 			control_frame_bytes = s._options.control_frame_bytes,

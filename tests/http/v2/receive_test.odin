@@ -99,9 +99,10 @@ Test_Receive_Capture :: struct {
 	body_n:                                                                                     int,
 	last_reset:                                                                                 Error_Code,
 	terminal:                                                                                   Error,
+	// hold_data: the octets stay in the stream's buffer, unread.
 	hold_headers, hold_data:                                                                    bool,
 	header_owner:                                                                               Headers_Owner,
-	data_owner:                                                                                 Incoming_Data,
+	data_stream:                                                                                Stream_Handle,
 }
 test_receive_output :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> bool {
 	progress := false
@@ -159,12 +160,12 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			}
 		case Data_Event:
 			capture.data += 1
-			assert(capture.body_n + len(event.data) <= len(capture.body))
-			capture.body_n += copy(capture.body[capture.body_n:], event.data)
-
-			if capture.hold_data {
-				assert(connection_data_take(c, view.token, &capture.data_owner).kind == .None)
-				taken = true
+			capture.data_stream = event.stream
+			if !capture.hold_data {
+				assert(capture.body_n + int(event.octets) <= len(capture.body))
+				n, read := connection_read(c, event.stream, capture.body[capture.body_n:])
+				assert(read.kind == .None)
+				capture.body_n += n
 			}
 		case Reset_Event:
 			capture.resets += 1; capture.last_reset = event.code
@@ -213,8 +214,7 @@ test_receive_drive :: proc(
 		last = connection_feed(c, buffer[:n], work)
 
 		if last.status == .Ready && last.error.kind == .None {
-			_, pending_credit := events_credit_front(&c._state._events)
-			testing.expect(t, !control_credit_active(c._state) && !pending_credit)
+			testing.expect(t, !control_credit_active(c._state))
 		}
 
 		testing.expect(t, last.consumed >= 0 && last.consumed <= n)
@@ -377,19 +377,22 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(capture.method[:capture.method_n]), "CUSTOM")
 	testing.expect_value(t, capture.field_count, 7)
 	testing.expect_value(t, capture.never_indexed, 2)
-	testing.expect_value(t, string(capture.body[:capture.body_n]), "abc")
-	assert(connection_consume(&connection, capture.data_owner.consumption, 3).kind == .None)
+	// The octets wait in the stream's buffer; the padding is credited at once.
+	held, viewed := connection_read_view(&connection, capture.data_stream)
+	testing.expect(t, viewed.kind == .None && string(held) == "abc")
+	receive, _ := connection_stream_receive(&connection, capture.data_stream)
+	testing.expect_value(t, receive.unread, 3)
+	assert(connection_read_advance(&connection, capture.data_stream, 3).kind == .None)
 	result = test_receive_drive(t, &connection, &capture, nil)
 	testing.expect_value(t, result.error.kind, .None)
 	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 0), u64(7))
+	// This configuration's 65535-octet budget leaves the stream no room to
+	// grow (stream_receive_window_max_bytes).
 	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(7))
 	// Below half a window the credit is held, not yet written.
 	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(0))
-	// Credit is already handled, while the full seven-byte padded backing and
-	// stream lifetime are still retained by the independently taken owner.
-	bytes, live := incoming_data_bytes(&capture.data_owner)
-	testing.expect(t, live && string(bytes) == "abc")
-	incoming_data_destroy(&capture.data_owner)
+	receive, _ = connection_stream_receive(&connection, capture.data_stream)
+	testing.expect(t, receive.unread == 0 && receive.allocated == 0)
 	ending: Test_Receive_Wire
 	test_receive_frame(&ending, 0, 1, 1, nil)
 	result = test_receive_drive(t, &connection, &capture, ending.bytes[:ending.n])
@@ -759,6 +762,10 @@ h2_receive_refused_stream_data :: proc(t: ^testing.T) {
 	assert(connection_destroy(&connection).kind == .None)
 }
 
+// Received DATA goes into the stream's buffer whatever body_chunks (the send
+// pool) and a retained_body_bytes below a frame say: the connection budget is
+// never below 65535 (receive_window_effective), and the octets are bounded by
+// it, not refused. Before byte buffering such a body was reset with CANCEL.
 @(test)
 h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 	for cap in ([3][2]int{{0, 128}, {1, 2}, {1, 0}}) {
@@ -781,10 +788,11 @@ h2_receive_impossible_body_admission :: proc(t: ^testing.T) {
 		result := test_receive_drive(t, &connection, &capture, wire.bytes[:wire.n], 1, true)
 		testing.expect_value(t, result.error.kind, .None)
 		testing.expect(t, result.status != .Backpressure && result.consumed == wire.n)
-		testing.expect(t, capture.resets == 1 && capture.last_reset == .Cancel)
-		testing.expect(t, capture.headers == 2 && capture.data == 0 && capture.terminals == 0)
+		testing.expect_value(t, capture.resets, 0)
+		testing.expect(t, capture.headers == 2 && capture.data == 1 && capture.terminals == 0)
+		testing.expect_value(t, string(capture.body[:capture.body_n]), "abc")
 		testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 0), u64(3))
-		testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(0))
+		testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(3))
 		assert(connection_destroy(&connection).kind == .None)
 	}
 }
@@ -814,7 +822,7 @@ test_receive_initial_window_setting :: proc(capture: ^Test_Receive_Capture) -> i
 	return -1
 }
 
-// With the default limits the server advertises a 1 MiB stream window and
+// With the default limits the server advertises a 64 KiB stream window and
 // raises the connection window from 65535 to 1 MiB with one WINDOW_UPDATE.
 @(test)
 h2_receive_default_window_is_advertised :: proc(t: ^testing.T) {
@@ -825,7 +833,7 @@ h2_receive_default_window_is_advertised :: proc(t: ^testing.T) {
 	test_receive_preface(&wire, .Server)
 	result := test_receive_drive(t, &connection, &capture, wire.bytes[:wire.n])
 	testing.expect_value(t, result.error.kind, .None)
-	testing.expect_value(t, test_receive_initial_window_setting(&capture), i64(1048576))
+	testing.expect_value(t, test_receive_initial_window_setting(&capture), i64(65536))
 	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(983041))
 	testing.expect_value(t, connection._state._inbound._receive_window, i64(1048576))
 	testing.expect_value(t, connection._state._inbound._discard_credit, u64(0))
