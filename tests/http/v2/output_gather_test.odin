@@ -375,7 +375,7 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	c: Connection
 	stream := test_gather_start(t, &c, 40000, rt.heap_allocator())
 	output, ok := connection_stream_output(&c, stream)
-	testing.expect(t, ok && output == {})
+	testing.expect(t, ok && output.chunks == 0 && !output.end && output.frames == 0 && output.room && output.lookahead)
 	source, allocation := owned_send_fixture(40000)
 	assert(allocation)
 	assert(connection_send_data(&c, stream, &source, true).kind == .None)
@@ -392,7 +392,7 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	defer free(tape, rt.heap_allocator())
 	test_gather_output(t, &c, tape, {0})
 	output, ok = connection_stream_output(&c, stream)
-	testing.expect(t, ok && output == {})
+	testing.expect(t, ok && output.chunks == 0 && !output.end && output.frames == 0 && output.room && output.lookahead)
 	pending, known = connection_stream_output_pending(&c, stream)
 	testing.expect(t, known && !pending)
 	_, unknown := connection_stream_output(&c, {})

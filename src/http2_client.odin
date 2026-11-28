@@ -602,7 +602,7 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	if !ok {
 		return 0, {kind = .Closed}
 	}
-	if !h2_output_room(output) {
+	if !h2_output_writable(output) {
 		return 0, {kind = .Pending}
 	}
 	amount := min(len(data), d.limits.frame_payload_bytes)
@@ -1294,7 +1294,7 @@ h2_exchange_readiness :: proc(c: ^H2_Client, x: ^H2_Exchange) -> H2_Exchange_Rea
 	d := &c._driver
 	if x._tunnel == nil && !x._finished && !x._closed && x._error.kind == .None && d.engine_ready {
 		output, ok := http2.connection_stream_output(&d.engine, x._handle)
-		r.writable = ok && h2_output_room(output)
+		r.writable = ok && h2_output_writable(output)
 	}
 
 	return r

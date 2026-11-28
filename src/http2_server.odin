@@ -1492,14 +1492,23 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 }
 
 // Whether a stream may queue its next chunk, its end or its trailers: nothing
-// of it waits to be framed and at most one of its frames is queued for the
-// wire. The next frame then waits behind the one being written, so
-// h2_driver_write fills a write (over TLS, a 16 KiB record) across the two
-// instead of sending the rest of a frame alone; a stream holds at most two
-// chunks, within the send pool's limits.
+// of it waits to be framed, and none of its frames is queued for the wire,
+// or one is and the send pool has room to spare (Stream_Output.lookahead).
+// The next frame then waits behind the one being written, so h2_driver_write
+// fills a write (over TLS, a 16 KiB record) across the two instead of sending
+// the rest of a frame alone. A stream holds at most two chunks, and only while
+// the pool keeps room for every active stream's first.
 @(private)
 h2_output_room :: proc(output: http2.Stream_Output) -> bool {
-	return output.chunks == 0 && !output.end && output.frames <= 1
+	return output.chunks == 0 && !output.end && (output.frames == 0 || output.frames == 1 && output.lookahead)
+}
+
+// h2_output_room, and the send pool has room for the chunk now: what a
+// writer's readiness reports, so a caller that waits for it is not told to
+// write only to be refused with .Pending for the pool's limits.
+@(private)
+h2_output_writable :: proc(output: http2.Stream_Output) -> bool {
+	return h2_output_room(output) && output.room
 }
 
 // Writes the engine's output until the Stream takes no more (Saba h2_write
@@ -2049,7 +2058,7 @@ h2_tunnel_room :: proc(state: ^H2_Tunnel_State) -> int {
 		return 0
 	}
 	output, ok := http2.connection_stream_output(&state.driver.engine, state.handle)
-	if !ok || !h2_output_room(output) {
+	if !ok || !h2_output_writable(output) {
 		return 0
 	}
 
