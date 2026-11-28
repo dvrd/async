@@ -29,6 +29,9 @@ UC_Job :: struct {
 	// Above zero: the job begins only once job after - 1 is done, and
 	// UC_Runner.gap after that.
 	after:    int,
+	// Above zero: the job reads its response body only once job
+	// read_after - 1 is done (its head and the rest still proceed).
+	read_after: int,
 	ready_at: async.Deadline,
 	// Progress.
 	request:  async.Http_Request,
@@ -257,6 +260,9 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		j.head = true
 		j.status = head.status
 		uc_sample(j)
+	}
+	if j.read_after > 0 && !run.jobs[j.read_after - 1].done {
+		return
 	}
 	buffer: [4096]u8
 	for {
