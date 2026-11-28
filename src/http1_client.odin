@@ -739,7 +739,9 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 			// even when the caller writes no more. On TCP this is one
 			// recv(MSG_PEEK) per wake, not per resume; on TLS it takes what
 			// the Stream staged, which would otherwise wake every resume.
-			_ = h1_exchange_probe(x)
+			// With nothing to write (idle), an end or a reset with no answer
+			// fails the exchange here: no write would see it.
+			_ = h1_exchange_probe(x, idle = !write)
 		}
 		return error
 	case .Pending:
@@ -985,8 +987,13 @@ h1_exchange_early :: proc(x: ^H1_Exchange) -> bool {
 // upload. A read interest the head read may arm is replaced by the next
 // h1_exchange_wait, and the read wish it records is dropped, so that wait
 // asks for what it asked before.
+//
+// idle: the caller has nothing queued to write (h1_exchange_wait during an
+// upload waiting for its body), so no write will see a TCP end or failure:
+// the head read takes it instead, and the exchange fails with
+// {.Network_Error, Unexpected_EOF} or the read's error.
 @(private)
-h1_exchange_probe :: proc(x: ^H1_Exchange) -> bool {
+h1_exchange_probe :: proc(x: ^H1_Exchange, idle := false) -> bool {
 	if x._have_head || x._request_bytes == 0 {
 		return x._early
 	}
@@ -996,11 +1003,16 @@ h1_exchange_probe :: proc(x: ^H1_Exchange) -> bool {
 	s := x._stream
 	if x._in_at == x._in_used && s.kind == .TCP && s._bridge == nil {
 		probe, error := probe_stream(s._socket)
-		if error.kind != .None || probe != .Data {
-			// Nothing to read; a closed or failed socket surfaces through the
-			// write.
+		if error.kind == .None && probe == .Empty {
 			return false
 		}
+		if (error.kind != .None || probe != .Data) && !idle {
+			// A closed or failed socket surfaces through the write.
+			return false
+		}
+		// Data, or (idle) an end or a failure that no write will see: the
+		// head read below takes it, and an end before a final head or a
+		// failed read fails the exchange, as on TLS.
 	}
 	want_read := x._want_read
 	early := h1_exchange_early(x)

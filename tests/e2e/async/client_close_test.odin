@@ -49,6 +49,12 @@ CC_Mode :: enum {
 	// head, before any of the body (surf's early-final case), then a graceful
 	// close.
 	Refuse,
+	// No answer: once the head and refuse_after bytes were read, a graceful
+	// close (the client reads an end).
+	Hang_Up,
+	// No answer: once the head was read, an abort with the client's pushed
+	// body unread (the client sees a reset when it pushed some).
+	Reset,
 }
 
 // The body of a Refuse answer.
@@ -259,7 +265,8 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				if c.head_len == 0 {
 					c.head_len = cc_head_length(c.input[:c.input_used])
 				}
-				if c.head_len > 0 && c.read_total >= c.head_len + p.refuse_after {
+				after := 0 if p.mode == .Reset else p.refuse_after
+				if c.head_len > 0 && c.read_total >= c.head_len + after {
 					break
 				}
 				if c.head_len == 0 && c.input_used == len(c.input) {
@@ -289,6 +296,13 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.body_left = CC_COMPLETE_BODY
 			case .Refuse:
 				c.out = transmute([]u8)fmt.bprintf(c.head[:], "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(CC_REFUSE_BODY), CC_REFUSE_BODY)
+			case .Hang_Up:
+				c.out = nil
+			case .Reset:
+				async.stream_abort(&c.stream)
+				c.ended = time.tick_now()
+				c.step = .Quiesce
+				continue
 			}
 			c.out_at = 0
 			c.began = time.tick_now()
@@ -326,7 +340,10 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				c.next = {}
 				c.out, c.out_at = p.block[:1024], 0
-			case .Early, .Complete, .Refuse:
+			case .Reset:
+				// Aborted at the head: never sends.
+				return cc_conn_end(c, {kind = .Invalid_Config})
+			case .Early, .Complete, .Refuse, .Hang_Up:
 				if c.body_left == 0 {
 					c.step = .Drain if p.mode == .Complete else .Close
 					continue
@@ -416,6 +433,8 @@ CC_Job :: struct {
 	late_write:   async.Error,
 	began:        time.Tick,
 	headed:       time.Tick,
+	// client_exchange_failure when the job ended.
+	failure:      async.Client_Failure,
 	request:     async.Http_Request,
 	url:          [128]u8,
 	x:            async.Client_Exchange,
@@ -446,6 +465,8 @@ CC_Runner :: struct {
 	begun:       bool,
 	begin_error: async.Error,
 	closing:     bool,
+	// Resumes of the client's task.
+	resumes:     int,
 	// When client_resume said .Done after the shutdown.
 	finished_at: time.Tick,
 	done:        sync.Sema,
@@ -481,6 +502,7 @@ cc_run :: proc(t: ^testing.T, run: ^CC_Runner, r: ^async.Runtime) {
 
 cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	run := cast(^CC_Runner)data
+	run.resumes += 1
 	if !run.begun {
 		run.begun = true
 		if error := async.client_begin(&run.client, &run.task, run.config); error.kind != .None {
@@ -603,6 +625,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 cc_end :: proc(j: ^CC_Job, error: async.Error) {
 	j.error = error
 	j.ended = time.tick_now()
+	j.failure = async.client_exchange_failure(&j.x)
 	async.client_exchange_destroy(&j.x)
 	j.done = true
 }
@@ -804,6 +827,56 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 			testing.expectf(t, j.wrong_phase < 100, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, j.late_write.kind == .Peer_Closed, "%s: a write after the early answer: %v", name, j.late_write)
 			testing.expectf(t, peer.accepted == 1 && !peer.conns[0].failed, "%s: the server's answer failed: %v", name, peer.conns[0].failure)
+			free(run, runtime.heap_allocator())
+			free(peer, runtime.heap_allocator())
+		}
+	}
+}
+
+// The same uploads, but the server reads the head (and what the caller
+// pushed) and closes without answering: gracefully (an end), or with the
+// pushed body unread (a reset where some was pushed). The caller pushes
+// nothing more, so no write can see it: the wake for read fails the exchange
+// at once (not at its 5 s deadline), client_exchange_head returns the
+// failure, and the client neither spins nor waits.
+@(test)
+client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	cases := []struct {
+		name:    string,
+		mode:    CC_Mode,
+		pause:   int,
+		chunked: bool,
+	} {
+		{"end, nothing pushed", .Hang_Up, 0, false},
+		{"end, part pushed", .Hang_Up, 64 * 1024, false},
+		{"end, chunked, nothing pushed", .Hang_Up, 0, true},
+		{"abort, part pushed", .Reset, 64 * 1024, false},
+	}
+	for secure in ([]bool{false, true}) {
+		for test in cases {
+			name := fmt.tprintf("%s, %s", "TLS" if secure else "TCP", test.name)
+			peer := new(CC_Peer, runtime.heap_allocator())
+			run := new(CC_Runner, runtime.heap_allocator())
+			jobs := [?]CC_Job {
+				{
+					path = "/hang-up",
+					upload = CC_REFUSE_UPLOAD,
+					timeout = 5 * time.Second,
+					hold = true,
+					pause = test.pause,
+					chunked = test.chunked,
+				},
+			}
+			peer.refuse_after = test.pause
+			cc_scenario(t, peer, run, test.mode, secure, jobs[:])
+			j := &jobs[0]
+			took := time.tick_diff(j.began, j.ended)
+			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure.http.kind, took, j.sent, j.wrong_phase, run.resumes)
+			testing.expectf(t, !j.head && j.error.kind != .None && j.error.kind != .Timeout, "%s: %v", name, j.error)
+			testing.expectf(t, j.done && took < time.Second, "%s: the failure came after %v", name, took)
+			testing.expectf(t, j.wrong_phase < 10, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
+			testing.expectf(t, run.resumes < 100, "%s: %d resumes", name, run.resumes)
 			free(run, runtime.heap_allocator())
 			free(peer, runtime.heap_allocator())
 		}
