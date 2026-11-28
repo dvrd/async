@@ -712,15 +712,17 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 // request was sent whole, the response allowed persistence and was framed to
 // its end, nothing followed it, and neither side asked to close.
 h1_exchange_reusable :: proc(x: ^H1_Exchange) -> bool {
-	return(
-		h1_exchange_valid(x) &&
-		x._error.kind == .None &&
-		x._have_head &&
-		x._body_done &&
-		(!x._decoding || x._decoded_done) &&
-		x._request_finished &&
-		x._reuse \
-	)
+	return h1_exchange_response_complete(x) && x._request_finished && x._reuse
+}
+
+// True once the final response was read to its end (decoded to its end, when
+// decoding) and the exchange did not fail: the request may still be going out
+// (an early final response). What is left on the connection is then only what
+// the client sent and the server has not read, which a graceful close
+// protects; a response not read to its end is dropped by aborting instead.
+@(private)
+h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
+	return h1_exchange_valid(x) && x._error.kind == .None && x._have_head && x._body_done && (!x._decoding || x._decoded_done)
 }
 
 // Why the exchange failed: its Error, the encoder's, framing or limit error,
@@ -767,9 +769,10 @@ h1_exchange_detach :: proc(x: ^H1_Exchange) -> (H1_Upgrade, bool) {
 }
 
 // Abandons the exchange: later calls fail with .Cancelled and the exchange is
-// not reusable, so the caller aborts the Stream (stream_abort) or closes it.
-// An exchange that already failed keeps its error. Destroy it afterwards as
-// usual.
+// not reusable. The caller then aborts the Stream (stream_abort): a
+// stream_close would read and drop the rest of the response for up to a
+// second while the server keeps sending. An exchange that already failed
+// keeps its error. Destroy it afterwards as usual.
 h1_exchange_cancel :: proc(x: ^H1_Exchange) {
 	if !h1_exchange_valid(x) {
 		return
@@ -780,7 +783,10 @@ h1_exchange_cancel :: proc(x: ^H1_Exchange) {
 	_ = h1_exchange_fail(x, {kind = .Cancelled}, {})
 }
 
-// Releases what the exchange owns and zeroes it. It never touches the Stream.
+// Releases what the exchange owns and zeroes it. It never touches the Stream:
+// one that is not reusable is closed by the caller, with stream_close when
+// the response was read to its end and with stream_abort when it was not (a
+// cancel, a failure), as client_exchange_destroy does.
 h1_exchange_destroy :: proc(x: ^H1_Exchange) {
 	if x == nil {
 		return

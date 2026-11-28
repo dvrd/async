@@ -2,9 +2,21 @@
 
 Each section lists the changes a consumer such as Saba or surf must make when it moves its pin past the release that carries them.
 
-## Unreleased (v0.5.0)
+## Unreleased (v0.5.1)
 
-The last release is `v0.4.0`. The sections down to the `v0.4.0` heading landed after it, so a consumer moving its pin from `v0.4.0` to the next release needs those. Before v1.0.0 a breaking change bumps the minor version, so the next release is `v0.5.0`. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
+The last release is `v0.5.0`. The sections down to the `v0.5.0` heading landed after it, so a consumer moving its pin from `v0.5.0` to the next release needs those. They carry no breaking change, so the next release is `v0.5.1`.
+
+### The client aborts an HTTP/1.1 connection whose response it did not read (plan 071)
+
+A behaviour change that undoes a v0.5.0 regression: no name or shape changes.
+
+| Before | Now |
+| --- | --- |
+| In `v0.5.0`, when `client_exchange_destroy` released an HTTP/1.1 exchange that left its connection unusable, the connection closed through `stream_close`, which lingers. After a `client_exchange_cancel`, a deadline or any other failure, the client read and dropped what the server still sent for up to 1 s: the server's writes kept succeeding, and each such close (and the client's shutdown after it) took about a second. `v0.4.0` closed at once | The connection is aborted (`stream_abort`) unless the response was read to its end: a cancel, a timeout, a failure, a response not read to its end and no response at all close it at once, so the server sees the end immediately. A response read to its end, such as an early final response during an upload or a complete answer with `Connection: close`, still closes gracefully and lingers, as do the idle connections `client_shutdown` closes. A standalone `h1_exchange_*` user closes the Stream itself: `stream_abort` after `h1_exchange_cancel` or a failure, `stream_close` after a complete response |
+
+## v0.5.0
+
+`v0.5.0` carries every section below, down to the `v0.4.0` heading, so a consumer moving its pin from `v0.4.0` to `v0.5.0` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
 ### Every `stream_close` lingers up to 1 s, TLS included (plans 066, 067, 068)
 
