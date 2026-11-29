@@ -116,8 +116,8 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 	// One header section is in use by now (about 21 KiB at the server's
 	// limits), and kept.
 	testing.expectf(t, sequential - idle < 32 * 1024, "100 requests one by one left %d bytes", sequential - idle)
-	// The 120 stream records the burst added, about 0.5 KiB each without a
-	// send ring.
+	// The 120 stream records the burst added, about 0.9 KiB each with their
+	// first send ring.
 	testing.expectf(t, after - idle < 128 * 1024, "100 requests at once left %d bytes", after - idle)
 
 	h2i_close(p)

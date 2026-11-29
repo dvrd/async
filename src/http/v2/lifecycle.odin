@@ -2376,14 +2376,17 @@ Owned_Queue :: struct {
 	_closed:                            bool,
 }
 
-// Slots a queue that grows on demand takes for its first buffer; it doubles
-// from there, up to its capacity.
+// The ring a queue that grows on demand starts with; it doubles from there, up
+// to its capacity.
 OWNED_QUEUE_FIRST_SLOTS :: 2
 
-// on_demand: the ring is allocated by the first submit, OWNED_QUEUE_FIRST_SLOTS
-// long, and doubles as it fills, up to capacity; owned_queue_trim gives it back
-// once empty. A stream's send queue is one (connection_runtime_reserve): a
-// stream that never sends, and a stream record kept for reuse, hold no ring.
+// on_demand: the ring allocated here is OWNED_QUEUE_FIRST_SLOTS long (at most
+// capacity) and doubles as it fills, up to capacity; owned_queue_trim takes it
+// back to its first length once empty. A ring that cannot grow when it is full
+// is a full queue: the submit is refused with .Limit_Exceeded, as at capacity,
+// and succeeds once a buffer left. A stream's send queue is one
+// (connection_runtime_reserve): the HTTP/2 facades keep at most two chunks per
+// stream, so its first ring is all they use, allocated with the stream record.
 // Otherwise the whole ring is allocated here.
 owned_queue_init :: proc(
 	queue: ^Owned_Queue,
@@ -2403,14 +2406,11 @@ owned_queue_init :: proc(
 	if error := resources_init(&queue._resources, scope, allocator); error.kind != .None {
 		return error
 	}
-	slots: []Owned_Buffer
-	if !on_demand {
-		allocation: mem.Allocator_Error
-		slots, allocation = stream_metadata_allocate(Owned_Buffer, capacity, queue._resources._allocator)
-		if allocation != nil {
-			resources_destroy(&queue._resources)
-			return {kind = .Allocation_Failed, allocation = allocation}
-		}
+	length := min(capacity, OWNED_QUEUE_FIRST_SLOTS) if on_demand else capacity
+	slots, allocation := stream_metadata_allocate(Owned_Buffer, length, queue._resources._allocator)
+	if allocation != nil {
+		resources_destroy(&queue._resources)
+		return {kind = .Allocation_Failed, allocation = allocation}
 	}
 	queue._self = queue
 	queue._slots = slots
@@ -2419,16 +2419,14 @@ owned_queue_init :: proc(
 	return {}
 }
 
-// Makes room for one more buffer in a full ring that is shorter than the
-// queue's capacity: a ring twice as long (OWNED_QUEUE_FIRST_SLOTS at first),
-// the buffers moved to its front in order. Nothing changes on failure.
+// Moves the queue's buffers, in order, to the front of a ring of size; false,
+// and nothing changed, when the allocator refuses it.
 @(private)
-owned_queue_grow :: proc(queue: ^Owned_Queue) -> Error {
+owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 	old := queue._slots
-	size := min(queue._capacity, max(OWNED_QUEUE_FIRST_SLOTS, 2 * len(old)))
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, size, queue._resources._allocator)
-	if allocation != nil {
-		return {kind = .Allocation_Failed, allocation = allocation}
+	if allocation != nil || (size > 0 && slots == nil) {
+		return false
 	}
 	for i in 0 ..< queue._count {
 		slots[i] = old[(queue._head + i) % len(old)]
@@ -2437,20 +2435,21 @@ owned_queue_grow :: proc(queue: ^Owned_Queue) -> Error {
 	if len(old) > 0 {
 		delete(old, queue._resources._allocator)
 	}
-	return {}
+	return true
 }
 
-// Gives an empty queue's ring back; the next submit allocates one again.
-// False, and nothing done, while it holds a buffer.
+// Takes an empty queue's ring back to OWNED_QUEUE_FIRST_SLOTS (at most its
+// capacity). False, and nothing done, while it holds a buffer or when the
+// shorter ring cannot be allocated (the longer one stays).
 owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
 	if queue == nil || queue._self != queue || queue._count > 0 {
 		return false
 	}
-	if len(queue._slots) > 0 {
-		delete(queue._slots, queue._resources._allocator)
+	first := min(queue._capacity, OWNED_QUEUE_FIRST_SLOTS)
+	if len(queue._slots) <= first {
+		return true
 	}
-	queue._slots, queue._head = nil, 0
-	return true
+	return owned_queue_resize(queue, first)
 }
 
 // Admission never copies payload. All local checks precede scope rebind; source
@@ -2481,10 +2480,12 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 		return {kind = .Limit_Exceeded}
 	}
 
-	if queue._count == len(queue._slots) {
-		if error := owned_queue_grow(queue); error.kind != .None {
-			return error
-		}
+	// A full ring shorter than the capacity doubles. One the allocator will
+	// not grow now is full for now: the caller waits for a buffer to leave,
+	// as for a queue at capacity, rather than failing the stream.
+	if queue._count == len(queue._slots) &&
+	   !owned_queue_resize(queue, min(queue._capacity, max(OWNED_QUEUE_FIRST_SLOTS, 2 * len(queue._slots)))) {
+		return {kind = .Limit_Exceeded}
 	}
 
 	lease, previous, error := owned_chunk_admit(queue._resources._scope, source, backing)
