@@ -3,6 +3,7 @@ package http3
 
 import store "shared:async/tls/credentials/store"
 import "core:net"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -149,6 +150,24 @@ h3_listener_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^
 	testing.expect(t, listener.peers[len(listener.peers) - 1] == nil)
 }
 
+// Connects socket to sender's address, so the system drops datagrams from
+// anywhere else. Only for a socket that sends nothing: a connected socket
+// refuses a datagram addressed elsewhere.
+@(private)
+batch_test_only_from :: proc(socket, sender: net.UDP_Socket) {
+	from, error := net.bound_endpoint(sender)
+	assert(error == .None)
+	address := posix.sockaddr_in {
+		sin_family = .INET,
+		sin_port   = posix.in_port_t(u16be(from.port)),
+		sin_addr   = {s_addr = posix.in_addr_t(u32be(0x7f000001))},
+	}
+	when ODIN_OS == .Darwin {
+		address.sin_len = size_of(address)
+	}
+	assert(posix.connect(posix.FD(socket), cast(^posix.sockaddr)&address, size_of(address)) == .OK)
+}
+
 Round_Batch_Probe :: struct {
 	socket:                   net.UDP_Socket,
 	calls, first_remaining:   int,
@@ -210,6 +229,12 @@ h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T
 	datagram: [1 + LIVE_SCID_LEN + 40]u8
 	datagram[0] = 0x40
 	copy(datagram[1:], peer.scid[:])
+	// Only the sender reaches the listener's socket. The package's other tests
+	// run beside this one, and a datagram one of them sends to a port it used
+	// before lands here when this listener took that port: counted as queued,
+	// it would end the wait below before the last datagram arrived, and the
+	// handler would count it as left over.
+	batch_test_only_from(listener.socket, sender)
 	// A turn ends when it finds the socket empty: every datagram is queued
 	// before the step, as a loaded machine may deliver them late.
 	batch_test_queue_settled(sender, listener.socket, port, datagram[:], 10)
