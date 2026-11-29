@@ -108,6 +108,7 @@ H2_Server_Stats	struct	struct
 H2_Stream_Id	struct	struct
 H2_Tunnel	struct	struct
 H2_Tunnel_Step	type	#type proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result
+H3_CONNECTION_HANDLERS	const	16
 H3_Client_Error	alias	http3_api.Client_Error
 H3_Client_Tunnel	struct	struct
 H3_Client_Tunnel_Step	type	#type proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result
@@ -120,6 +121,8 @@ H3_DEFAULT_REQUEST_FIELD_BYTES	alias	http3.REQUEST_FIELD_BYTES
 H3_DEFAULT_RESPONSE_MIN_RATE	alias	http3.RESPONSE_MIN_RATE
 H3_DEFAULT_RESPONSE_RATE_GRACE	alias	http3.RESPONSE_RATE_GRACE
 H3_DEFAULT_TIMEOUT	const	30 * time.Second
+H3_DEFAULT_UNPRODUCTIVE_FRAMES	alias	http3.UNPRODUCTIVE_FRAMES
+H3_DEFAULT_UNPRODUCTIVE_REFILL	alias	http3.UNPRODUCTIVE_REFILL
 H3_Early_Policy	type	#type proc(request: ^H3_Request, user: rawptr) -> bool
 H3_Exchange	struct	struct
 H3_Failure	struct	struct

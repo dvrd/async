@@ -186,6 +186,18 @@ Live_Config :: struct {
 	// turns the rule off.
 	response_min_rate:       int,
 	response_rate_grace:     time.Duration,
+	// The per-connection budget of peer-provoked work that serves no
+	// request: a request stream the peer resets or asks to stop before its
+	// response is done, and a request turned away because every slot is
+	// taken, each cost a token. unproductive_frames is the burst, refilled
+	// at unproductive_refill tokens a second; a connection that exhausts it
+	// is closed with H3_EXCESSIVE_LOAD (Rapid Reset, CVE-2023-44487: a reset
+	// frees a stream at once, so without it one connection can start
+	// handlers without bound). Zero is UNPRODUCTIVE_FRAMES and
+	// UNPRODUCTIVE_REFILL; a negative unproductive_frames turns the budget
+	// off.
+	unproductive_frames:     int,
+	unproductive_refill:     int,
 }
 
 // The minimum-progress rule for responses (Live_Config.response_min_rate,
@@ -193,6 +205,10 @@ Live_Config :: struct {
 // a second after 20 seconds.
 RESPONSE_MIN_RATE :: 500
 RESPONSE_RATE_GRACE :: 20 * time.Second
+// The glitch budget (Live_Config.unproductive_frames, unproductive_refill):
+// the HTTP/2 server's, 200 tokens refilled at 50 a second.
+UNPRODUCTIVE_FRAMES :: 200
+UNPRODUCTIVE_REFILL :: 50
 
 // First wait before a validated peer's handshake flight is sent again, and
 // its ceiling, in milliseconds.
@@ -239,6 +255,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.max_connections_per_address >= 0 &&
 		(config.retry_above >= 0 || config.retry == nil) &&
 		config.response_rate_grace >= 0 &&
+		config.unproductive_refill >= 0 &&
 		receive_buffer_valid(config.receive_buffer_bytes) &&
 		idle_config_valid(config.idle) &&
 		config.handshake_timeout >= 0 &&
@@ -363,6 +380,14 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 }
 
 Live :: struct {
+	// The listener's number for this connection, counted from one
+	// (Server_Request.connection); zero for a Live without a listener.
+	serial:                                                    u64,
+	// The glitch budget (unproductive_frames): tokens left, when it was last
+	// refilled (transport_now), and whether it was filled.
+	unproductive_left:                                         int,
+	unproductive_at:                                           i64,
+	unproductive_ready:                                        bool,
 	// When the listener admitted the connection.
 	admitted_at:                                               time.Time,
 	// When the connection last held an open request (transport_now), and
@@ -2311,6 +2336,8 @@ Listener :: struct {
 	// Established connections with no open request given up for a newcomer
 	// that proved its address.
 	evicted_idle:          u64,
+	// The last Live.serial given out.
+	serials:               u64,
 	peers:                 []^Live,
 	touched:               []time.Time,
 	// The Retry token key of a listener without retry (retry_above).
@@ -3028,6 +3055,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							p.have_peer = true
 							p.retry = admission
 							p.admitted_at = now
+							s.serials += 1
+							p.serial = s.serials
 							s.peers[index] = p
 
 							if s.draining {

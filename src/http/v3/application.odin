@@ -28,6 +28,9 @@ Server_Request :: struct {
 	headers:                   []Field,
 	body:                      []u8,
 	user_data:                 rawptr,
+	// The listener's number for the connection the request came on
+	// (Live.serial): requests with the same number share a connection.
+	connection:                u64,
 	// This response's minimum rate in octets a second (Live_Config.
 	// response_min_rate): zero is the connection's, negative turns the rule
 	// off for it (a response that streams by design, such as server-sent
@@ -416,8 +419,13 @@ live_receive_application :: proc(s: ^Live) {
 
 		// No slot for one more request (slots of cancelled ones wait for their
 		// QPACK cancellation to be written): that request is turned away as
-		// not processed. The connection and its other streams go on.
+		// not processed. The connection and its other streams go on, within
+		// the glitch budget.
 		if slot == nil && id & 2 == 0 {
+			if !live_unproductive_spend(s) {
+				return
+			}
+
 			_ = conn.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
 			_ = conn.stop_sending_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
 			live_stream_drop(s, id)
@@ -449,7 +457,7 @@ live_receive_application :: proc(s: ^Live) {
 		}
 
 		if _, stopped := conn.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
-			if !live_cancel_request(s, slot) {
+			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
 				return
 			}
 
@@ -472,7 +480,7 @@ live_receive_application :: proc(s: ^Live) {
 				continue
 			}
 
-			if !live_cancel_request(s, slot) {
+			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
 				return
 			}
 
@@ -560,6 +568,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		slot.opened = true
 		slot.msg.class = .Request
 		slot.request.id = slot.id
+		slot.request.connection = s.serial
 		server_request_admitted(s, slot.id)
 		slot.request.peer = s.peer
 		slot.request.early = s.early_started && !s.complete
@@ -1509,6 +1518,45 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	}
 
 	return live_stream_error(s, slot, .H3_Request_Cancelled)
+}
+
+// Spends one token of the glitch budget (Live_Config.unproductive_frames)
+// for work the peer provoked that serves no request, refilling it first for
+// the time since the last refill. False when the budget is exhausted: the
+// connection is then closed with H3_EXCESSIVE_LOAD.
+live_unproductive_spend :: proc(s: ^Live) -> bool {
+	burst := s.config.unproductive_frames
+
+	if burst < 0 {
+		return true
+	}
+
+	if burst == 0 {
+		burst = UNPRODUCTIVE_FRAMES
+	}
+
+	refill := i64(s.config.unproductive_refill if s.config.unproductive_refill > 0 else UNPRODUCTIVE_REFILL)
+	now := transport_now()
+
+	if !s.unproductive_ready {
+		s.unproductive_ready = true
+		s.unproductive_left = burst
+		s.unproductive_at = now
+	}
+
+	if earned := (now - s.unproductive_at) * refill / 1000; earned > 0 {
+		s.unproductive_left = int(min(i64(burst), i64(s.unproductive_left) + earned))
+		s.unproductive_at += earned * 1000 / refill
+	}
+
+	if s.unproductive_left > 0 {
+		s.unproductive_left -= 1
+		return true
+	}
+
+	die_h3(s, "unproductive streams", connection_error(.H3_Excessive_Load))
+
+	return false
 }
 
 // Application ownership is retired promptly, independently of feedback credit.

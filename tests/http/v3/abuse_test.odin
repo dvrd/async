@@ -11,6 +11,7 @@ import "core:fmt"
 import "core:net"
 import "shared:async/quic"
 import "shared:async/quic/conn"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -843,4 +844,96 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	testing.expectf(t, cut.error != .None && cut.error != .Deadline, "a download below the minimum rate: %v", cut.error)
 	testing.expectf(t, took < 10 * time.Second, "reset after %v", took)
 	testing.expect(t, slower.accepted < 1024 * 1024)
+}
+
+// F4: Rapid Reset on one connection: open a request, wait until its handler
+// started, reset and stop it, open the next. A reset frees the stream at once
+// and the transport raises MAX_STREAMS, so handler starts had no bound (8427
+// in 3 s). The glitch budget now closes the connection once its burst and
+// refill are spent.
+@(test)
+h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint           = {net.IP4_Loopback, 0},
+		credentials        = store,
+		on_request         = abuse_handler,
+		on_request_user    = server,
+		on_request_release = abuse_release,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	sync.atomic_store(&server.calls, 0)
+	sync.atomic_store(&server.releases, 0)
+	next: u64 = 4
+	opened := 0
+	start := time.now()
+	scratch: [256]u8
+	SPAN :: 3 * time.Second
+	for time.since(start) < SPAN {
+		if abuse_get(c, next, "/hold") {
+			id := next
+			next += 4
+			opened += 1
+			before := sync.atomic_load(&server.calls)
+			for spin := 0; spin < 200 && sync.atomic_load(&server.calls) == before; spin += 1 {
+				abuse_drive(c, false)
+				listener_step(&server.listener)
+			}
+			_ = conn.reset_stream_with_error(&c.transport, id, u64(Error_Code.H3_Request_Cancelled))
+			_ = conn.stop_sending_with_error(&c.transport, id, u64(Error_Code.H3_Request_Cancelled))
+		}
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		for id: u64 = 4; id < next; id += 4 {
+			_, _, _ = conn.read(&c.transport, id, scratch[:])
+		}
+	}
+	calls := sync.atomic_load(&server.calls)
+	// The burst, the refill over the span, and the requests in flight.
+	bound := UNPRODUCTIVE_FRAMES + UNPRODUCTIVE_REFILL * 4 + int(SERVER_REQUEST_STREAM_LIMIT)
+	testing.expectf(t, calls <= bound, "%d handlers started in %v on one connection (opened %d)", calls, SPAN, opened)
+	testing.expect_value(t, abuse_held(&server.listener), 0)
+	testing.expect_value(t, sync.atomic_load(&server.releases), calls)
+}
+
+// The glitch budget spends a token per glitch, refills at its rate up to the
+// burst, and closes the connection with H3_EXCESSIVE_LOAD once spent; a
+// negative burst turns it off.
+@(test)
+h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.unproductive_frames = 3
+	s.config.unproductive_refill = 10
+	for _ in 0 ..< 3 {
+		testing.expect(t, live_unproductive_spend(s))
+	}
+	// 200 ms at 10 a second earns 2 tokens.
+	s.unproductive_at -= 200
+	testing.expect(t, live_unproductive_spend(s))
+	testing.expect(t, live_unproductive_spend(s))
+	testing.expect(t, !live_unproductive_spend(s))
+	testing.expect(t, s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Excessive_Load"), "closed for %q", s.reason)
+	off := new(Live)
+	defer free(off)
+	off.config.unproductive_frames = -1
+	for _ in 0 ..< 10000 {
+		if !live_unproductive_spend(off) {
+			testing.fail_now(t, "the budget is off")
+		}
+	}
+	testing.expect(t, !off.dead)
 }

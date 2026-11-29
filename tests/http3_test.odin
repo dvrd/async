@@ -198,6 +198,69 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 	testing.expect_value(t, response.status, 200)
 }
 
+// Rapid Reset at the facade: a connection never has more than
+// H3_CONNECTION_HANDLERS handlers started and not finished. A request past
+// that waits without a record, and starts once a handler of its connection
+// returned .Done; other connections are not held back.
+@(test)
+h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
+	starts := 0
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._user = &starts
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+		if request.user == nil {
+			(cast(^int)user)^ += 1
+			request.user = user
+		}
+		// A handler whose backend work outlives its request's reset.
+		return .Waiting
+	}
+	l._records = make([dynamic]^H3_Record)
+	defer {
+		for len(l._records) > 0 {
+			h3_record_free(&l, l._records[0])
+		}
+		delete(l._records)
+	}
+	requests := make([]http3.Server_Request, H3_CONNECTION_HANDLERS + 2)
+	defer delete(requests)
+	response: http3.Server_Response
+	for &r, i in requests {
+		r.connection = 7
+		if i == len(requests) - 1 {
+			r.connection = 8
+		}
+		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+	}
+	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 1)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS)
+	waiting := &requests[H3_CONNECTION_HANDLERS]
+	testing.expect(t, waiting.user_data == nil, "the request past the limit has no record")
+	// Its stream was reset: the capsule releases it with no record to close.
+	first := &requests[0]
+	h3_on_release(&l, first)
+	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
+	testing.expect(t, waiting.user_data == nil, "a reset request whose handler still runs keeps its place")
+	// Its handler returns .Done: the waiting request starts.
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, _: rawptr) -> Resume_Result {
+		return .Done if request.closed else .Waiting
+	}
+	testing.expect(t, h3_run_changed(&l))
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+		if request.user == nil {
+			(cast(^int)user)^ += 1
+			request.user = user
+		}
+		return .Waiting
+	}
+	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS - 1)
+	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
+	testing.expect(t, waiting.user_data != nil, "the waiting request started")
+	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 2)
+}
+
 @(private = "file")
 H3_Early_Probe :: struct {
 	calls, accepted: int,
