@@ -414,3 +414,241 @@ h3_listener_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, retries, 1)
 	testing.expect_value(t, listener.evicted, u64(0))
 }
+
+@(private = "file")
+Abuse_Newcomer :: struct {
+	port:   int,
+	roots:  ^tls.Root_Pool,
+	budget: time.Duration,
+	result: Client_Result,
+	took:   time.Duration,
+	done:   bool,
+}
+
+@(private = "file")
+abuse_newcomer :: proc(n: ^Abuse_Newcomer) {
+	pool := new(Pool)
+	started := time.now()
+	n.result = abuse_request(pool, n.port, n.roots, "/", n.budget)
+	n.took = time.since(started)
+	pool_close(pool)
+	free(pool)
+	sync.atomic_store(&n.done, true)
+}
+
+// Steps the listener on this thread and drives every held client by hand,
+// with a PING from each every 500 ms, for d or until done is set.
+@(private = "file")
+abuse_ping_for :: proc(server: ^Abuse_Server, clients: []^Client, d: time.Duration, done: ^bool = nil) {
+	start := time.now()
+	last := time.Time{}
+	for time.since(start) < d {
+		if done != nil && sync.atomic_load(done) {
+			return
+		}
+		listener_step(&server.listener)
+		ping := time.since(last) >= 500 * time.Millisecond
+		if ping {
+			last = time.now()
+		}
+		for c in clients {
+			abuse_drive(c, ping)
+		}
+		thread.yield()
+	}
+}
+
+// F1 (b): connections that make no request are closed once
+// request_idle_timeout (here the idle timeout, 2 s) passes, however many
+// PINGs keep QUIC's idle timer from firing.
+@(test)
+h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	HELD :: 4
+	server.listener.config = {
+		endpoint        = {net.IP4_Loopback, 0},
+		credentials     = store,
+		on_request      = abuse_handler,
+		on_request_user = server,
+		max_connections = HELD,
+		idle            = {timeout = 2 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pools: [HELD]^Pool
+	clients: [HELD]^Client
+	for i in 0 ..< HELD {
+		pools[i] = new(Pool)
+		clients[i] = abuse_connect(t, server, pools[i], port, roots)
+	}
+	defer for pool in pools {
+		pool_close(pool)
+		free(pool)
+	}
+	testing.expect_value(t, abuse_held(&server.listener), HELD)
+	// 6 s of PINGs: three idle timeouts.
+	abuse_ping_for(server, clients[:], 6 * time.Second)
+	testing.expect_value(t, abuse_held(&server.listener), 0)
+	testing.expect_value(t, listener_occupied(&server.listener), 0)
+}
+
+// F1 (a): a full table of connections that make no request, kept alive with
+// PINGs, gives up the quietest one to a newcomer, long before
+// request_idle_timeout (10 s here).
+@(test)
+h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	HELD :: 4
+	server.listener.config = {
+		endpoint        = {net.IP4_Loopback, 0},
+		credentials     = store,
+		on_request      = abuse_handler,
+		on_request_user = server,
+		max_connections = HELD,
+		idle            = {timeout = 10 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pools: [HELD]^Pool
+	clients: [HELD]^Client
+	for i in 0 ..< HELD {
+		pools[i] = new(Pool)
+		clients[i] = abuse_connect(t, server, pools[i], port, roots)
+	}
+	defer for pool in pools {
+		pool_close(pool)
+		free(pool)
+	}
+	newcomer := new(Abuse_Newcomer)
+	defer free(newcomer)
+	newcomer^ = {
+		port   = port,
+		roots  = roots,
+		budget = 4 * time.Second,
+	}
+	th := thread.create_and_start_with_poly_data(newcomer, abuse_newcomer)
+	abuse_ping_for(server, clients[:], 6 * time.Second, &newcomer.done)
+	thread.join(th)
+	thread.destroy(th)
+	testing.expectf(
+		t,
+		newcomer.result.error == .None && newcomer.result.status == 200,
+		"the newcomer was shut out: %v after %v",
+		newcomer.result.error,
+		newcomer.took,
+	)
+	testing.expect_value(t, server.listener.evicted_idle, u64(1))
+}
+
+// A connection with a request in flight is never given up for a newcomer:
+// with every slot held by one, the newcomer is refused.
+@(test)
+h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	HELD :: 2
+	server.listener.config = {
+		endpoint        = {net.IP4_Loopback, 0},
+		credentials     = store,
+		on_request      = abuse_handler,
+		on_request_user = server,
+		max_connections = HELD,
+		idle            = {timeout = 10 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pools: [HELD]^Pool
+	clients: [HELD]^Client
+	for i in 0 ..< HELD {
+		pools[i] = new(Pool)
+		clients[i] = abuse_connect(t, server, pools[i], port, roots)
+	}
+	defer for pool in pools {
+		pool_close(pool)
+		free(pool)
+	}
+	for c in clients {
+		testing.expect(t, abuse_get(c, 4, "/hold"))
+	}
+	start := time.now()
+	for sync.atomic_load(&server.calls) < 2 * HELD && time.since(start) < ABUSE_WAIT {
+		listener_step(&server.listener)
+		for c in clients {
+			abuse_drive(c, false)
+		}
+		thread.yield()
+	}
+	testing.expect_value(t, sync.atomic_load(&server.calls), 2 * HELD)
+	newcomer := new(Abuse_Newcomer)
+	defer free(newcomer)
+	newcomer^ = {
+		port   = port,
+		roots  = roots,
+		budget = 2 * time.Second,
+	}
+	th := thread.create_and_start_with_poly_data(newcomer, abuse_newcomer)
+	abuse_ping_for(server, clients[:], 4 * time.Second, &newcomer.done)
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect(t, newcomer.result.error != .None, "the newcomer took a busy connection's slot")
+	testing.expect_value(t, server.listener.evicted_idle, u64(0))
+	testing.expect_value(t, abuse_held(&server.listener), HELD)
+}
+
+// A connection that makes a request now and then, less than the no-request
+// limit apart, stays open: one connection serves them all.
+@(test)
+h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint        = {net.IP4_Loopback, 0},
+		credentials     = store,
+		on_request      = abuse_handler,
+		on_request_user = server,
+		idle            = {timeout = 2 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
+	pool := new(Pool)
+	defer free(pool)
+	for index in 0 ..< 6 {
+		r := abuse_request(pool, port, roots)
+		if !testing.expectf(t, r.error == .None && r.status == 200, "request %d: %v", index, r.error) {
+			break
+		}
+		time.sleep(time.Second)
+	}
+	pool_close(pool)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, server.listener.admitted, u64(1))
+}

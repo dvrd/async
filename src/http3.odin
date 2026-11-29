@@ -85,10 +85,20 @@ H3_Listener_Config :: struct {
 	request_timeout:             time.Duration,
 	// Per-phase request budgets; disabled by default.
 	request_phases:              H3_Request_Phases,
+	// How long a connection may hold no open request before it is closed
+	// (GOAWAY, then H3_NO_ERROR), whatever QUIC PINGs arrive. Zero is the
+	// idle timeout; negative turns it off. A full table also gives up its
+	// quietest connection with no open request to a newcomer that proved its
+	// address (a Retry); a connection with a request in flight is never given
+	// up.
+	request_idle_timeout:        time.Duration,
 	// Connections held at once, at most 256. Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
 	// Connections per peer address. Zero is no per-address limit
-	// (max_connections still bounds them all).
+	// (max_connections still bounds them all). Off by default: a listener
+	// behind a proxy or NAT sees many clients at one address. A host that
+	// sees its clients' real addresses sets it to keep one address from
+	// filling the table.
 	max_connections_per_address: int,
 	// With retry set: the count above which new connections must answer a
 	// Retry; zero is always. Without retry the listener keeps a random Retry
@@ -1009,6 +1019,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.handshake_timeout = config.handshake_timeout if config.handshake_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_timeout = config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_phases = config.request_phases
+	live.request_idle_timeout = config.request_idle_timeout
 	live.max_connections = config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
 	live.max_connections_per_address = config.max_connections_per_address
 	live.retry_above = config.retry_above

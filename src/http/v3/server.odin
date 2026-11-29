@@ -154,6 +154,17 @@ Live_Config :: struct {
 	// LISTENER_RECEIVE_BUFFER_MAX, is refused. The request is best effort: the
 	// system caps it (net.core.rmem_max on Linux), and a refusal is no error.
 	receive_buffer_bytes:    int,
+	// How long an established connection may hold no open request before it
+	// is closed: GOAWAY, then CONNECTION_CLOSE with H3_NO_ERROR once nothing
+	// is in flight (one the peer still holds at twice the limit is closed at
+	// once). QUIC PINGs and other frames that open no request do not count,
+	// so a peer cannot keep a quiet connection, and its slot, past it; QUIC's
+	// idle timeout (idle) still applies as negotiated, and is all that ends a
+	// connection with an open request. Zero is the idle timeout (none when
+	// idle is disabled); negative turns it off. Listener: a full table also
+	// gives up its quietest connection with no open request to a newcomer
+	// that proved its address, before this limit.
+	request_idle_timeout:    time.Duration,
 }
 
 // First wait before a validated peer's handshake flight is sent again, and
@@ -326,6 +337,10 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 Live :: struct {
 	// When the listener admitted the connection.
 	admitted_at:                                               time.Time,
+	// When the connection last held an open request (transport_now), and
+	// whether request_idle_timeout already sent GOAWAY for it.
+	request_quiet_at:                                          i64,
+	request_idle_closing:                                      bool,
 	idle:                                                      clock.State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
@@ -2265,6 +2280,9 @@ Listener :: struct {
 	admitted:              u64,
 	evicted:               u64,
 	refused_address:       u64,
+	// Established connections with no open request given up for a newcomer
+	// that proved its address.
+	evicted_idle:          u64,
 	peers:                 []^Live,
 	touched:               []time.Time,
 	// The Retry token key of a listener without retry (retry_above).
@@ -2339,16 +2357,29 @@ listener_pressed :: proc(s: ^Listener) -> bool {
 	return listener_occupied(s) >= len(s.peers) || 2 * listener_unvalidated(s) > len(s.peers)
 }
 
+// Whether the connection holds a request the peer opened and that is not
+// finished: a bidirectional stream with a slot that was not released.
+live_requests_open :: proc(s: ^Live) -> bool {
+	for &slot in s.in_streams {
+		if slot.used && slot.id & 3 == 0 && !slot.released {
+			return true
+		}
+	}
+
+	return false
+}
+
 // The slot of the least recently touched peer whose handshake has not
 // completed, preferring one whose address was never validated: spoofed
 // Initials are sent once and never touched again. A newcomer that has not
 // proved its address itself (newcomer_validated false) does not displace a handshake
 // that began less than LISTENER_EVICT_QUIET (about one probe timeout) ago: it
 // is dropped and retransmits, so a burst of spoofed Initials cannot cycle a
-// real client's handshake out before its next flight. A connection that
-// finished its handshake is never given up for a newcomer. Returns the slot,
-// or -1. Nothing is freed here: the newcomer is prepared first
-// (listener_evict).
+// real client's handshake out before its next flight. With no such handshake,
+// a newcomer that proved its address takes the slot of the established
+// connection that has gone longest without an open request; one with a
+// request in flight is never given up. Returns the slot, or -1. Nothing is
+// freed here: the newcomer is prepared first (listener_evict).
 listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
 	victim := -1
 	victim_validated := false
@@ -2377,6 +2408,20 @@ listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) 
 		   (victim_validated == validated && time.diff(s.touched[i], s.touched[victim]) > 0) {
 			victim = i
 			victim_validated = validated
+		}
+	}
+
+	if victim >= 0 || !newcomer_validated {
+		return victim
+	}
+
+	for p, i in s.peers {
+		if p == nil || !p.adopted || p.dead || live_requests_open(p) {
+			continue
+		}
+
+		if victim < 0 || p.request_quiet_at < s.peers[victim].request_quiet_at {
+			victim = i
 		}
 	}
 
@@ -2427,13 +2472,27 @@ listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata
 	_ = live_send_close(p, frames[:])
 }
 
-// Frees a slot listener_evict_candidate or listener_address_victim chose.
+// Frees a slot listener_evict_candidate or listener_address_victim chose. An
+// established connection is told it is over with H3_NO_ERROR (it had no
+// request open), so its client opens a new one instead of waiting out its
+// deadlines.
 listener_evict :: proc(s: ^Listener, victim: int) {
 	p := s.peers[victim]
+
+	if p.adopted {
+		if !p.dead {
+			live_close_notify(p, .H3_No_Error)
+			_ = udp_flush(p.socket, &p.pending_output)
+		}
+
+		s.evicted_idle += 1
+	} else {
+		s.evicted += 1
+	}
+
 	live_close(p)
 	free(p)
 	s.peers[victim] = nil
-	s.evicted += 1
 }
 
 // The Retry token key of a listener without retry: random, the listener's
@@ -2641,8 +2700,8 @@ listener_socket :: proc(s: ^Listener) -> (socket: net.UDP_Socket, ok: bool) {
 // holds a datagram the socket would not take; wait for the socket to become
 // writable too. Every connection timer is counted (QUIC loss and idle timers,
 // the handshake flight, handshake and closing deadlines, the pre-adoption idle
-// clock, request phase and handler deadlines, request deadlines and CONNECT
-// closing deadlines); while any connection is held the wait is capped at
+// clock, request phase and handler deadlines, request deadlines, CONNECT
+// closing deadlines and the no-request limit); while any connection is held the wait is capped at
 // LISTENER_MAX_WAIT. A dead connection is due now: the next step frees it.
 listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: bool) {
 	if s == nil || !s.have_socket {
@@ -2714,6 +2773,10 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 
 		if !p.adopted && p.validated && p.flight_at != 0 {
 			note(&earliest, p.flight_at + p.flight_pto)
+		}
+
+		if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
+			note(&earliest, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
 		}
 
 		for &slot in p.in_streams {
