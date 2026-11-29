@@ -1406,7 +1406,7 @@ live_request_idle_tick :: proc(s: ^Live, now: i64) -> bool {
 		return !s.dead
 	}
 
-	if s.request_quiet_at == 0 || live_requests_open(s) {
+	if s.request_quiet_at == 0 || live_requests_in_flight(s) {
 		s.request_quiet_at = now
 		return true
 	}

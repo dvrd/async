@@ -125,7 +125,8 @@ H3_Listener_Config :: struct {
 	// connection that exhausts it is closed with H3_EXCESSIVE_LOAD (Rapid
 	// Reset). Zero is H3_DEFAULT_UNPRODUCTIVE_FRAMES and
 	// H3_DEFAULT_UNPRODUCTIVE_REFILL; a negative unproductive_frames turns it
-	// off. Separately, a connection never has more than
+	// off; a negative unproductive_refill, or one over a million a second, is
+	// .Invalid_Config. Separately, a connection never has more than
 	// H3_CONNECTION_HANDLERS handlers started and not finished, reset
 	// requests included: a request past that waits.
 	unproductive_frames:         int,

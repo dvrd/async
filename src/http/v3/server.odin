@@ -95,6 +95,10 @@ In_Stream :: struct {
 	// the transport took since the response first waited.
 	rate_blocked, rate_was_blocked, rate_started:   bool,
 	rate_measured, rate_last, rate_octets:          i64,
+	// A released response's tail is measured (rate_tail), by the octets the
+	// transport still held at the last sample (rate_held).
+	rate_tail:                                      bool,
+	rate_held:                                      i64,
 	buf:                                            []u8,
 	contig:                                         int,
 	fin:                                            bool,
@@ -195,7 +199,7 @@ Live_Config :: struct {
 	// frees a stream at once, so without it one connection can start
 	// handlers without bound). Zero is UNPRODUCTIVE_FRAMES and
 	// UNPRODUCTIVE_REFILL; a negative unproductive_frames turns the budget
-	// off.
+	// off. unproductive_refill is at most MAX_UNPRODUCTIVE_REFILL.
 	unproductive_frames:     int,
 	unproductive_refill:     int,
 }
@@ -209,6 +213,10 @@ RESPONSE_RATE_GRACE :: 20 * time.Second
 // the HTTP/2 server's, 200 tokens refilled at 50 a second.
 UNPRODUCTIVE_FRAMES :: 200
 UNPRODUCTIVE_REFILL :: 50
+// The largest unproductive_refill live_config_valid accepts: a million
+// tokens a second, far past any useful budget, so the refill arithmetic
+// cannot overflow.
+MAX_UNPRODUCTIVE_REFILL :: 1_000_000
 
 // First wait before a validated peer's handshake flight is sent again, and
 // its ceiling, in milliseconds.
@@ -256,6 +264,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		(config.retry_above >= 0 || config.retry == nil) &&
 		config.response_rate_grace >= 0 &&
 		config.unproductive_refill >= 0 &&
+		config.unproductive_refill <= MAX_UNPRODUCTIVE_REFILL &&
 		receive_buffer_valid(config.receive_buffer_bytes) &&
 		idle_config_valid(config.idle) &&
 		config.handshake_timeout >= 0 &&
@@ -2412,11 +2421,33 @@ listener_pressed :: proc(s: ^Listener) -> bool {
 	return listener_occupied(s) >= len(s.peers) || 2 * listener_unvalidated(s) > len(s.peers)
 }
 
-// Whether the connection holds a request the peer opened and that is not
-// finished: a bidirectional stream with a slot that was not released.
-live_requests_open :: proc(s: ^Live) -> bool {
+// Whether the connection has a request in flight: a request stream with a
+// slot that was not released, request octets the transport holds unread, or
+// a response the transport still holds (octets not acknowledged, a FIN or a
+// reset not acknowledged: what server_shutdown_progress waits for). A
+// response is not done when its FIN is handed to the transport, which may
+// hold a whole stream window of it.
+live_requests_in_flight :: proc(s: ^Live) -> bool {
 	for &slot in s.in_streams {
 		if slot.used && slot.id & 3 == 0 && !slot.released {
+			return true
+		}
+	}
+
+	if !s.adopted && !s.early_started {
+		return false
+	}
+
+	for &b in s.transport.bufs {
+		if !b.used || b.id & 3 != 0 {
+			continue
+		}
+
+		if b.n > 0 || b.fin && !b.fin_acked || b.reset && !b.reset_acked {
+			return true
+		}
+
+		if !b.want_stop && !b.recv_reset && (b.recv_n > 0 || b.recv_held > 0) {
 			return true
 		}
 	}
@@ -2471,7 +2502,7 @@ listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) 
 	}
 
 	for p, i in s.peers {
-		if p == nil || !p.adopted || p.dead || live_requests_open(p) {
+		if p == nil || !p.adopted || p.dead || live_requests_in_flight(p) {
 			continue
 		}
 
@@ -2536,6 +2567,7 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 
 	if p.adopted {
 		if !p.dead {
+			live_goaway_now(p)
 			live_close_notify(p, .H3_No_Error)
 			_ = udp_flush(p.socket, &p.pending_output)
 		}
@@ -2548,6 +2580,30 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 	live_close(p)
 	free(p)
 	s.peers[victim] = nil
+}
+
+// Queues GOAWAY with the first stream ID this connection has not processed
+// and sends it at once, ahead of a CONNECTION_CLOSE that follows: a client
+// learns which of its requests it may retry elsewhere (RFC 9114 section 5.2).
+live_goaway_now :: proc(p: ^Live) {
+	if !live_begin_shutdown(p) || !goaway_write_pending(&p.shutdown, .Server, &p.control) {
+		return
+	}
+
+	live_write_out(p, &p.control)
+	packet: [1200]u8
+
+	for _ in 0 ..< 4 {
+		n, to, e := application_pump(&p.transport, p.migration_ready, p.peer, transport_now(), packet[:])
+
+		if e != .None || n == 0 {
+			break
+		}
+
+		if !udp_submit(p.socket, &p.pending_output, packet[:n], to, conn.output_ecn(&p.transport), &p.transport) {
+			break
+		}
+	}
 }
 
 // The Retry token key of a listener without retry: random, the listener's
@@ -2955,6 +3011,33 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					allowed = true
 				} else if authenticated {
 					admission, allowed = retry_admit(tokens, s.socket, candidate, from, n, s.config.reset)
+
+					// A token this listener cannot open (a NEW_TOKEN token of other
+					// software under the same name, a Retry token of an earlier
+					// process or key) leaves the address unvalidated (RFC 9000
+					// section 8.1.3): the Initial is taken as one without a token,
+					// admitted where that would be and challenged afresh where not.
+					if !allowed && tokens != nil && len(candidate.token) > 0 {
+						unpressed := false
+
+						if !at_limit && s.config.retry != nil {
+							unpressed =
+								s.config.retry_above > 0 &&
+								listener_occupied(s) < min(s.config.retry_above, len(s.peers))
+						} else if !at_limit {
+							unpressed = !listener_pressed(s)
+						}
+
+						if unpressed {
+							allowed = true
+							admission = {}
+							relaxed = true
+						} else {
+							bare := candidate
+							bare.token = nil
+							admission, allowed = retry_admit(tokens, s.socket, bare, from, n, s.config.reset)
+						}
+					}
 				} else if view.kind == .Initial {
 					// A stateless Retry may challenge an unverified Initial;
 					// failure to authenticate still never allocates a peer.

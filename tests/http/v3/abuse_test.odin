@@ -39,6 +39,8 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 	switch r.target {
 	case "/big":
 		response^ = {status = 200, body = abuse_big_body[:]}
+	case "/200k":
+		response^ = {status = 200, body = abuse_big_body[:200 * 1024]}
 	case "/mid":
 		response^ = {status = 200, body = abuse_big_body[:1024 * 1024]}
 	case "/events":
@@ -506,15 +508,16 @@ h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 		free(pool)
 	}
 	testing.expect_value(t, server.listener.admitted, u64(HELD))
-	// PINGs until every connection is gone: past twice the limit at most,
-	// with room for a slow machine.
+	// PINGs until every connection is gone. The last one made its request
+	// just before start: it is closed once the 2 s limit passed (GOAWAY, then
+	// the close once acknowledged), and at twice the limit at the latest.
 	start := time.now()
 	for abuse_held(&server.listener) > 0 && time.since(start) < 20 * time.Second {
-		abuse_ping_for(server, clients[:], 500 * time.Millisecond)
+		abuse_ping_for(server, clients[:], 50 * time.Millisecond)
 	}
 	took := time.since(start)
 	testing.expect_value(t, abuse_held(&server.listener), 0)
-	testing.expectf(t, took >= time.Second, "closed after %v, before the limit", took)
+	testing.expectf(t, took >= 1800 * time.Millisecond && took <= 4500 * time.Millisecond, "the last connection closed after %v, not between the limit and twice it", took)
 	testing.expect_value(t, listener_occupied(&server.listener), 0)
 }
 
@@ -945,4 +948,411 @@ h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, !off.dead)
+	bad := listener_config_default()
+	bad.credentials = (^credential_store.Store)(uintptr(8))
+	bad.unproductive_refill = MAX_UNPRODUCTIVE_REFILL + 1
+	testing.expect(t, !live_config_valid(bad), "a refill past MAX_UNPRODUCTIVE_REFILL")
+}
+
+// Review: a connection that makes a quick request every 900 ms keeps its
+// connection under a 1.5 s no-request limit.
+@(test)
+h3_quick_requests_refresh_the_quiet_clock :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		credentials          = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		idle                 = {timeout = 10 * time.Second},
+		request_idle_timeout = 1500 * time.Millisecond,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
+	pool := new(Pool)
+	defer free(pool)
+	for index in 0 ..< 8 {
+		r := abuse_request(pool, port, roots)
+		if !testing.expectf(t, r.error == .None && r.status == 200, "request %d: %v", index, r.error) {
+			break
+		}
+		time.sleep(900 * time.Millisecond)
+	}
+	pool_close(pool)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, server.listener.admitted, u64(1))
+}
+
+// Review (F2): an Initial whose token the listener cannot open (a NEW_TOKEN
+// token of other software, a Retry token of an earlier process) is taken as
+// one without a token (RFC 9000 section 8.1.3): an idle listener admits it,
+// in every Retry mode. Before, it was dropped in silence.
+@(test)
+h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	tokens: quic.Retry_Tokens
+	retry_test_tokens(&tokens)
+	defer quic.retry_tokens_destroy(&tokens)
+	Mode :: struct {
+		retry_above: int,
+		retry:       ^quic.Retry_Tokens,
+	}
+	for mode in ([]Mode{{0, nil}, {-1, nil}, {8, &tokens}}) {
+		store := retry_test_store(t)
+		listener := new(Listener)
+		listener.config = {
+			endpoint          = {net.IP4_Loopback, 0},
+			credentials       = store,
+			max_connections   = 8,
+			handshake_timeout = 30 * time.Second,
+			retry_above       = mode.retry_above,
+			retry             = mode.retry,
+		}
+		port, ok := listener_listen(listener)
+		assert(ok)
+		sender := batch_test_socket()
+		token: [40]u8
+		for i in 0 ..< len(token) {token[i] = u8(i * 7)}
+		for _ in 0 ..< 3 {
+			id := transmute([]u8)string("abuforgn")
+			packet := auth_test_initial(t, .Client, id, []u8{1, 2, 3, 4, 5, 6, 7, 8}, id, false, token[:])
+			_, _ = net.send_udp(sender, packet[:], {net.IP4_Loopback, port})
+			start := time.now()
+			for time.since(start) < 300 * time.Millisecond && listener.admitted == 0 {
+				listener_step(listener)
+				thread.yield()
+			}
+		}
+		testing.expectf(t, listener.admitted == 1, "%v: a foreign token shut the client out (admitted %d)", mode, listener.admitted)
+		net.close(sender)
+		listener_close(listener)
+		free(listener)
+		credential_store.destroy(&store)
+	}
+}
+
+// Under pressure a foreign token is answered with a fresh Retry, as an
+// Initial without one would be.
+@(test)
+h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	listener := new(Listener)
+	defer free(listener)
+	listener.config = {
+		endpoint          = {net.IP4_Loopback, 0},
+		credentials       = store,
+		max_connections   = 4,
+		handshake_timeout = 30 * time.Second,
+	}
+	port, ok := listener_listen(listener)
+	assert(ok)
+	defer listener_close(listener)
+	sender := batch_test_socket()
+	defer net.close(sender)
+	// Three unvalidated handshakes of four slots: the listener is pressed.
+	abuse_strangers(t, sender, port, 3, 'p')
+	start := time.now()
+	for listener.admitted < 3 && time.since(start) < ABUSE_WAIT {
+		listener_step(listener)
+		thread.yield()
+	}
+	_ = abuse_retries(sender)
+	token: [40]u8
+	for i in 0 ..< len(token) {token[i] = u8(i * 5)}
+	id := transmute([]u8)string("abuprssd")
+	packet := auth_test_initial(t, .Client, id, []u8{1, 2, 3, 4, 5, 6, 7, 8}, id, false, token[:])
+	_, _ = net.send_udp(sender, packet[:], {net.IP4_Loopback, port})
+	retries := 0
+	start = time.now()
+	for retries == 0 && time.since(start) < ABUSE_WAIT {
+		listener_step(listener)
+		retries += abuse_retries(sender)
+		thread.yield()
+	}
+	testing.expect_value(t, retries, 1)
+	testing.expect_value(t, listener.admitted, u64(3))
+}
+
+// Sends what the client's transport has.
+@(private = "file")
+abuse_flush :: proc(c: ^Client) {
+	out: [1500]u8
+	for _ in 0 ..< 8 {
+		n, to, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:1200])
+		if e != .None || n == 0 {
+			break
+		}
+		_, _ = net.send_udp(c.socket, out[:n], to)
+	}
+}
+
+// Review (F1): a full table does not give up a connection whose response is
+// still in the transport (its FIN taken, its slot released, its octets not
+// acknowledged): the client that stopped reading gets its whole response
+// once it reads again.
+@(test)
+h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint        = {net.IP4_Loopback, 0},
+		credentials     = store,
+		on_request      = abuse_handler,
+		on_request_user = server,
+		max_connections = 1,
+		idle            = {timeout = 10 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	// 200 KiB, within one stream window: the transport takes it whole.
+	testing.expect(t, abuse_get(c, 4, "/200k"))
+	abuse_flush(c)
+	start := time.now()
+	for time.since(start) < 300 * time.Millisecond {
+		listener_step(&server.listener)
+		thread.yield()
+	}
+	p := server.listener.peers[0]
+	testing.expect(t, p != nil && live_requests_in_flight(p), "the response in the transport is in flight")
+	newcomer := new(Abuse_Newcomer)
+	defer free(newcomer)
+	newcomer^ = {
+		port   = port,
+		roots  = roots,
+		budget = 2 * time.Second,
+	}
+	th := thread.create_and_start_with_poly_data(newcomer, abuse_newcomer)
+	for !sync.atomic_load(&newcomer.done) {
+		listener_step(&server.listener)
+		thread.yield()
+	}
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect_value(t, server.listener.evicted_idle, u64(0))
+	// The silent client reads what reached it, and the rest.
+	got := 0
+	fin := false
+	buf: [4096]u8
+	scratch: [65536]u8
+	start = time.now()
+	for !fin && time.since(start) < 5 * time.Second {
+		listener_step(&server.listener)
+		for {
+			m, from, md, e := net.recv_udp_metadata(c.socket, buf[:])
+			if e != nil || m <= 0 {
+				break
+			}
+			_ = conn.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
+		}
+		for {
+			k, f, e := conn.read(&c.transport, 4, scratch[:])
+			got += k
+			if f {
+				fin = true
+			}
+			if e != .None || k == 0 {
+				break
+			}
+		}
+		abuse_flush(c)
+		thread.yield()
+	}
+	testing.expectf(t, fin && got > 200 * 1024, "the response in transit was cut: %d octets, fin %v", got, fin)
+}
+
+// Accepts response octets until limit, then none.
+@(private = "file")
+Abuse_Stall_Sink :: struct {
+	limit, accepted: int,
+}
+
+@(private = "file")
+abuse_stall_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
+	s := cast(^Abuse_Stall_Sink)data
+	if final {
+		return 0, .Ready
+	}
+	n := clamp(s.limit - s.accepted, 0, len(chunk))
+	s.accepted += n
+	if n < len(chunk) {
+		return n, .Pending
+	}
+	return n, .Ready
+}
+
+// Review (F3): a client that read fast and then stopped had banked credit for
+// as long as its early octets covered at the rate (1 MiB at 50 KiB/s: 20 s).
+// Credit is banked for one grace period at most: it is reset soon after.
+@(test)
+h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint            = {net.IP4_Loopback, 0},
+		credentials         = store,
+		on_request          = abuse_handler,
+		on_request_user     = server,
+		idle                = {timeout = 30 * time.Second},
+		response_min_rate   = 50 * 1024,
+		response_rate_grace = time.Second,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
+	pool := new(Pool)
+	defer free(pool)
+	stall := Abuse_Stall_Sink {
+		limit = 1024 * 1024,
+	}
+	sink := Body_Sink {
+		data  = &stall,
+		write = abuse_stall_write,
+	}
+	started := time.now()
+	r := pool_exchange_request(
+		pool,
+		{net.IP4_Loopback, port},
+		"synthetic.invalid",
+		{method = "GET", target = "/big", authority = "synthetic.invalid", body_sink = &sink},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), 15 * time.Second),
+	)
+	took := time.since(started)
+	pool_close(pool)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, stall.accepted, 1024 * 1024)
+	testing.expectf(t, r.error != .None && r.error != .Deadline, "the stalled reader: %v after %v, want a reset well before 15 s", r.error, took)
+}
+
+// Review (F1): request octets the transport took in this receive turn, not
+// yet given a slot, keep the connection off the eviction list; a connection
+// that is given up hears GOAWAY first.
+@(test)
+h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint        = {net.IP4_Loopback, 0},
+		credentials     = store,
+		on_request      = abuse_handler,
+		on_request_user = server,
+		max_connections = 1,
+		idle            = {timeout = 10 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	p := server.listener.peers[0]
+	assert(p != nil && p.adopted)
+	// The setup request is done once its response is acknowledged.
+	start := time.now()
+	for live_requests_in_flight(p) && time.since(start) < ABUSE_WAIT {
+		listener_step(&server.listener)
+		abuse_drive(c, false)
+		thread.yield()
+	}
+	testing.expect(t, !live_requests_in_flight(p))
+	testing.expect_value(t, listener_evict_candidate(&server.listener, true), 0)
+	// The request reaches the server's transport, as within a receive turn,
+	// before the listener gives it a slot.
+	testing.expect(t, abuse_get(c, 4, "/"))
+	out: [1500]u8
+	n, _, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:1200])
+	assert(e == .None && n > 0)
+	testing.expect_value(t, conn.ingest_from_ecn(&p.transport, transport_now(), p.peer, out[:n], .Not_ECT, false), conn.Error.None)
+	testing.expect(t, live_requests_in_flight(p), "unread request octets are in flight")
+	testing.expect_value(t, listener_evict_candidate(&server.listener, true), -1)
+	// Once answered and acknowledged it is quiet again; a newcomer takes its
+	// slot, and the client hears GOAWAY before the close.
+	start = time.now()
+	for live_requests_in_flight(p) && time.since(start) < ABUSE_WAIT {
+		listener_step(&server.listener)
+		abuse_drive(c, false)
+		scratch: [256]u8
+		_, _, _ = conn.read(&c.transport, 4, scratch[:])
+		thread.yield()
+	}
+	testing.expect(t, !live_requests_in_flight(p))
+	newcomer := new(Abuse_Newcomer)
+	defer free(newcomer)
+	newcomer^ = {
+		port   = port,
+		roots  = roots,
+		budget = 4 * time.Second,
+	}
+	th := thread.create_and_start_with_poly_data(newcomer, abuse_newcomer)
+	for !sync.atomic_load(&newcomer.done) {
+		listener_step(&server.listener)
+		thread.yield()
+	}
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect(t, newcomer.result.error == .None, "the newcomer was refused")
+	testing.expect_value(t, server.listener.evicted_idle, u64(1))
+	// The server's control stream (3): what the client had not read yet is
+	// the GOAWAY, with the first stream ID not processed (8).
+	start = time.now()
+	control: [64]u8
+	got := 0
+	for got == 0 && time.since(start) < 2 * time.Second {
+		buf: [4096]u8
+		for {
+			m, from, md, re := net.recv_udp_metadata(c.socket, buf[:])
+			if re != nil || m <= 0 {
+				break
+			}
+			_ = conn.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
+			// Read after each datagram: the close that follows the GOAWAY
+			// ends the client's reads.
+			k, _, _ := conn.read(&c.transport, 3, control[got:])
+			got += k
+		}
+		thread.yield()
+	}
+	goaway := false
+	for i in 0 ..< max(got - 2, 0) {
+		if control[i] == u8(FRAME_GOAWAY) && control[i + 1] == 1 && control[i + 2] == 8 {
+			goaway = true
+		}
+	}
+	testing.expectf(t, goaway, "no GOAWAY(8) on the control stream: % x", control[:got])
 }
