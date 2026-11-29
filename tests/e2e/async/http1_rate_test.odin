@@ -248,7 +248,22 @@ h1r_upload :: proc(port: int, head: string, size, piece: int, interval: time.Dur
 		}
 		n, e := net.recv_tcp(socket, buffer[:])
 		if e == nil && n > 0 {
-			return strings.clone(string(buffer[:n]), context.temp_allocator), time.tick_since(began)
+			after = time.tick_since(began)
+			// The rest of the answer, until nothing more comes for 200 ms.
+			have := n
+			quiet := time.tick_now()
+			for have < len(buffer) && time.tick_since(quiet) < 200 * time.Millisecond {
+				m, more := net.recv_tcp(socket, buffer[have:])
+				if more != nil || m == 0 {
+					if more == nil || more != .Would_Block && more != .Timeout && more != .Interrupted {
+						break
+					}
+					continue
+				}
+				have += m
+				quiet = time.tick_now()
+			}
+			return strings.clone(string(buffer[:have]), context.temp_allocator), after
 		}
 		if e == nil && n == 0 || e != nil && e != .Would_Block && e != .Timeout && e != .Interrupted {
 			return "", time.tick_since(began)
