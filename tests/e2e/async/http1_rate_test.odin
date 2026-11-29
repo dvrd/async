@@ -105,8 +105,99 @@ h1r_route :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: 
 		return h1r_late_upload(conn, c, request), true
 	case "/stream":
 		return h1r_stream(conn, c, request, free), true
+	case "/sleepy-upload":
+		return h1r_sleepy_upload(conn, c, request), true
+	case "/sleepy-stream":
+		return h1r_sleepy_stream(conn, c, request), true
 	}
 	return .Waiting, false
+}
+
+// /sleepy-upload: a read finds nothing, then the handler works 2 s in the
+// same call (the body arrives meanwhile), then reads again (?again) or
+// returns and reads at its next call.
+h1r_sleepy_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+	for {
+		n, error := async.h1_request_read(conn, c.body[:])
+		#partial switch error.kind {
+		case .None:
+			c.received += n
+			continue
+		case .Pending:
+			if !c.late {
+				c.late = true
+				time.sleep(2 * time.Second)
+				if strings.contains(request.path, "again") {
+					continue
+				}
+			}
+			return .Waiting
+		case .Peer_Closed:
+		case:
+			c.in_request = false
+			return .Done
+		}
+		break
+	}
+	reply := fmt.bprintf(c.reply[:], "%d", c.received)
+	h1_site_respond(conn, c, request, {reply}, i64(len(reply)))
+	return .Done
+}
+
+// /sleepy-stream: /stream, whose handler works 1.5 s in the call, three
+// times, whenever its exchange is full past the first MiB (the Stream having
+// refused a write just before).
+h1r_sleeps: int
+h1r_sleepy_stream :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+	if c.streamed == 0 && !c.late {
+		c.late = true
+		h1r_sleeps = 0
+		assert(exchange.init(&c.x, .GET).kind == .None)
+		assert(exchange.respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
+		assert(async.h1_respond(conn, &c.x).kind == .None)
+	}
+	for c.streamed < H1R_STREAM_BYTES {
+		chunk, error := owned.allocate(H1R_CHUNK, runtime.heap_allocator())
+		assert(error.kind == .None)
+		for &b in chunk.data {
+			b = 's'
+		}
+		if exchange.submit(&c.x, &chunk) != .Accepted {
+			owned.destroy(&chunk)
+			if c.streamed >= 1024 * 1024 && h1r_sleeps < 3 {
+				h1r_sleeps += 1
+				time.sleep(1500 * time.Millisecond)
+			}
+			return .Waiting
+		}
+		c.streamed += H1R_CHUNK
+	}
+	_ = exchange.finish(&c.x)
+	c.in_request = false
+	return .Done
+}
+
+// Sends head, then the 10-octet body 300 ms later: the answer.
+h1r_send_late :: proc(port: int, head: string) -> string {
+	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	assert(error == nil)
+	defer net.close(socket)
+	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
+	_, _ = net.send_tcp(socket, transmute([]u8)head)
+	time.sleep(300 * time.Millisecond)
+	_, _ = net.send_tcp(socket, transmute([]u8)string("0123456789"))
+	began := time.tick_now()
+	buffer: [512]u8
+	for time.tick_since(began) < 10 * time.Second {
+		n, e := net.recv_tcp(socket, buffer[:])
+		if e == nil && n > 0 {
+			return strings.clone(string(buffer[:n]), context.temp_allocator)
+		}
+		if e == nil && n == 0 {
+			return "closed"
+		}
+	}
+	return "nothing"
 }
 
 h1r_late_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
@@ -438,6 +529,96 @@ h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
 		body, cut, after := h1r_slow_read(site.port, "/stream", 512 * 1024, 500 * time.Millisecond)
 		log.infof("a steady reader above the rate: %d octets, cut %v, after %v", body, cut, after)
 		testing.expectf(t, !cut && body == H1R_STREAM_BYTES, "the steady reader got the whole response (%d octets after %v)", body, after)
+	}
+	h1r_site_end(t, r, site)
+}
+
+// Review of plan 082: time the handler spends after a read found nothing is
+// not the client's. The handler reads, finds nothing, works 2 s past a 1 s
+// body_timeout while the body arrives (300 ms in), then returns or reads
+// again: the body is read whole, never answered 408.
+@(test)
+h1_server_rate_ignores_handler_work_after_a_pending_read :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r, site, ok := h1r_site(t, {body_timeout = time.Second})
+	if ok {
+		a := h1r_send_late(site.port, "POST /sleepy-upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n")
+		log.infof("the handler returned after its work: %q", a)
+		testing.expectf(t, strings.has_prefix(a, "HTTP/1.1 200"), "returned after the work: %q", a)
+		b := h1r_send_late(site.port, "POST /sleepy-upload?again HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n")
+		log.infof("the handler read again after its work: %q", b)
+		testing.expectf(t, strings.has_prefix(b, "HTTP/1.1 200"), "read again after the work: %q", b)
+	}
+	h1r_site_end(t, r, site)
+}
+
+// Review of plan 082: time the handler spends after the Stream refused a write
+// is not the client's. A client that reads as fast as it can gets the whole
+// response though the handler works 1.5 s three times, past a 1 s
+// write_timeout, each time just after a refused write.
+@(test)
+h1_server_rate_ignores_handler_work_while_a_write_is_refused :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r, site, ok := h1r_site(t, {write_timeout = time.Second})
+	if ok {
+		body, cut, after := h1r_slow_read(site.port, "/sleepy-stream", 1 << 20, time.Millisecond)
+		log.infof("a fast reader while the handler worked %d times: %d octets, cut %v, after %v", h1r_sleeps, body, cut, after)
+		testing.expectf(t, !cut && body == H1R_STREAM_BYTES, "the fast reader got the whole response: %d octets", body)
+	}
+	h1r_site_end(t, r, site)
+}
+
+// A body behind Expect: 100-continue, and a chunked body sent in chunks with
+// gaps shorter than the stall window but above the rate on average, both
+// complete under the rule (1 s window, 2000 octets a second).
+@(test)
+h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r, site, ok := h1r_site(t, {body_timeout = time.Second, min_transfer_rate = 2000})
+	if ok {
+		socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+		assert(error == nil)
+		_ = net.set_option(socket, .Receive_Timeout, 3 * time.Second)
+		head := "POST /upload HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4000\r\n\r\n"
+		_, _ = net.send_tcp(socket, transmute([]u8)head)
+		buffer: [512]u8
+		n, _ := net.recv_tcp(socket, buffer[:])
+		interim := strings.clone(string(buffer[:max(n, 0)]), context.temp_allocator)
+		body: [1000]u8
+		for &b in body {
+			b = 'u'
+		}
+		for _ in 0 ..< 4 {
+			_, _ = net.send_tcp(socket, body[:])
+			time.sleep(300 * time.Millisecond)
+		}
+		n, _ = net.recv_tcp(socket, buffer[:])
+		answer := strings.clone(string(buffer[:max(n, 0)]), context.temp_allocator)
+		net.close(socket)
+		log.infof("100-continue: %q, then %q", interim, answer)
+		testing.expectf(t, strings.has_prefix(interim, "HTTP/1.1 100"), "the client was told to continue: %q", interim)
+		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n4000 "), "the continued upload completed: %q", answer)
+
+		socket, error = net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+		assert(error == nil)
+		_ = net.set_option(socket, .Receive_Timeout, 3 * time.Second)
+		chunked := "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+		_, _ = net.send_tcp(socket, transmute([]u8)chunked)
+		for _ in 0 ..< 5 {
+			_, _ = net.send_tcp(socket, transmute([]u8)string("3e8\r\n"))
+			_, _ = net.send_tcp(socket, body[:])
+			_, _ = net.send_tcp(socket, transmute([]u8)string("\r\n"))
+			time.sleep(300 * time.Millisecond)
+		}
+		_, _ = net.send_tcp(socket, transmute([]u8)string("0\r\n\r\n"))
+		n, _ = net.recv_tcp(socket, buffer[:])
+		answer = strings.clone(string(buffer[:max(n, 0)]), context.temp_allocator)
+		net.close(socket)
+		log.infof("chunked with gaps: %q", answer)
+		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n5000 "), "the chunked upload completed: %q", answer)
 	}
 	h1r_site_end(t, r, site)
 }

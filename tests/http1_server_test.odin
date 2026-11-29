@@ -929,3 +929,39 @@ h1_server_zero_limits_share_the_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, view.used.bytes, u64(0))
 	testing.expect(t, view.peak.bytes > 0, "the connection charged the server scope")
 }
+
+// The rate rules' balance (rate_debt_*, shared by the HTTP/1.1 transfers and
+// the HTTP/2 body and output rules): octets counted in floating point never
+// overflow it, and a peer ahead of the rate banks at most one grace period.
+@(test)
+rate_debt_neither_overflows_nor_banks_more_than_a_grace :: proc(t: ^testing.T) {
+	grace := time.Second
+	rate := i64(1 << 20)
+	// 10 GB at 1 MiB a second: bytes * 1e9 overflows an i64; the balance only
+	// reaches its floor.
+	debt: time.Duration
+	rate_debt_pay(&debt, 10_000_000_000, rate, grace)
+	testing.expect_value(t, debt, -grace)
+	testing.expect(t, !rate_debt_failed(debt, grace), "a fast transfer is within its rate")
+	// Then it stops: cut once it waited two grace periods, not 10 GB / rate.
+	rate_debt_add(&debt, grace + grace / 2)
+	testing.expect(t, !rate_debt_failed(debt, grace), "one and a half graces of waiting are still allowed")
+	rate_debt_add(&debt, grace)
+	testing.expect(t, rate_debt_failed(debt, grace), "two and a half graces of waiting fail")
+
+	// A steady transfer just above the rate never fails, however long.
+	steady: time.Duration
+	for _ in 0 ..< 100_000 {
+		rate_debt_add(&steady, time.Second)
+		rate_debt_pay(&steady, rate + rate / 10, rate, grace)
+	}
+	testing.expect(t, !rate_debt_failed(steady, grace), "a steady transfer above the rate")
+
+	// The HTTP/1.1 transfer: what is left after the same 10 GB is the stall
+	// window, never negative.
+	transfer: H1_Transfer
+	h1_transfer_begin(&transfer, grace)
+	h1_transfer_progress(&transfer, 10_000_000_000, rate)
+	testing.expect_value(t, h1_transfer_left(&transfer, rate), grace)
+	testing.expect(t, !h1_transfer_expired(&transfer, rate), "a transfer past 9.2e9 octets is not expired")
+}

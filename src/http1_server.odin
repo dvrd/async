@@ -199,6 +199,9 @@ H1_Server_Connection :: struct {
 	_body_status:   http.HTTP_Status,
 	_continue:      bool,
 	_continue_sent: int,
+	// A 100 Continue the Stream refused, and its wait (write_timeout).
+	_continue_blocked: bool,
+	_continue_wait: H1_Transfer,
 	_read:          H1_Transfer,
 	// h1_request_body_min_rate and h1_response_min_rate for this request: zero
 	// takes min_transfer_rate, a negative rate turns the rule off.
@@ -263,21 +266,57 @@ H1_Body_Framing :: enum u8 {
 	Chunked,
 }
 
-// A request body or a response, measured only while the connection waits on
-// the peer for it: the wait fails once it lasted the stall window without an
-// octet, or once the time waited passed the stall window plus what the octets
-// moved cover at the minimum rate.
+// A request body or a response, measured only while the connection has
+// yielded to wait on the peer for it: the wait fails once it lasted the stall
+// window without an octet, or once the transfer fell a stall window behind the
+// minimum rate (rate_debt_add, rate_debt_pay).
 @(private)
 H1_Transfer :: struct {
 	stall:    time.Duration,
-	bytes:    i64,
-	// The time waited on the peer, in all and since the last octet.
-	measured: time.Duration,
+	// The rate rule's balance: time waited on the peer less what the octets
+	// moved cover at the rate, never below minus one stall window.
+	debt:     time.Duration,
+	// The time waited since the last octet.
 	stalled:  time.Duration,
-	// Set while the connection waits on the peer for this transfer.
+	// Set while the connection has yielded to wait on the peer.
 	since:    time.Tick,
 	// When the current wait fails if nothing moves.
 	deadline: Deadline,
+}
+
+// The minimum-rate rule of the HTTP/1.1 and HTTP/2 server facades, as a
+// balance: the time the peer was waited on, less the time its octets cover at
+// the rate. It fails once it exceeds one grace period (the first grace is
+// free), and a peer ahead of the rate banks at most one grace period of
+// credit: a peer that moved many octets fast and then stops is cut within two
+// grace periods, not after octets/rate seconds, while a steady transfer above
+// the rate never comes near the bound.
+@(private)
+rate_debt_add :: proc(debt: ^time.Duration, waited: time.Duration) {
+	debt^ = min(debt^ + waited, H1_MAX_TIMEOUT)
+}
+
+// octets moved at rate: the balance comes down by the time they cover, to no
+// less than minus grace. Computed in floating point, so no count of octets
+// overflows it.
+@(private)
+rate_debt_pay :: proc(debt: ^time.Duration, octets: i64, rate: i64, grace: time.Duration) {
+	if rate <= 0 || octets <= 0 {
+		return
+	}
+	cover := f64(octets) * f64(time.Second) / f64(rate)
+	floor := -grace
+	if cover >= f64(debt^ - floor) {
+		debt^ = floor
+		return
+	}
+	debt^ -= time.Duration(cover)
+}
+
+// The rule failed: the balance passed the grace.
+@(private)
+rate_debt_failed :: proc(debt: time.Duration, grace: time.Duration) -> bool {
+	return debt > grace
 }
 
 // Begins serving the connection on stream, which must be open and driven by
@@ -430,10 +469,10 @@ h1_request_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) 
 			return 0, error
 		}
 	}
+	// A wait the connection yielded for ends here; the read comes first, and
+	// only a read that finds nothing is held to the stall window and the
+	// rate, so octets that arrived are never answered with a timeout.
 	h1_transfer_resume(&c._read)
-	if h1_transfer_expired(&c._read, h1_transfer_rate(c, c._read_rate)) {
-		return 0, h1_body_fail(c, {kind = .Timeout}, .Request_Timeout, {kind = .Deadline_Failed})
-	}
 
 	switch c._framing {
 	case .None:
@@ -474,8 +513,7 @@ h1_request_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) 
 				source = c._staging[c._staged_at:c._staged_used]
 			}
 			if len(source) == 0 {
-				c._want_read = true
-				return 0, {kind = .Pending}
+				return 0, h1_read_pending(c)
 			}
 			consumed, written, done, failure := v1.chunk_decoder_feed(&c._chunk, source, buffer)
 			if from_input {
@@ -945,6 +983,8 @@ h1_request_begin :: proc(c: ^H1_Server_Connection, length: int) {
 	c._continue = head.expect_continue && !c._config.no_continue && !c._body_done && c._used == length
 	c._continue_sent = 0
 	h1_transfer_begin(&c._read, c._config.body_timeout)
+	h1_transfer_begin(&c._continue_wait, c._config.write_timeout)
+	c._continue_blocked = false
 	c._phase = .Request
 }
 
@@ -1007,6 +1047,10 @@ h1_request_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, mor
 	deadline: Deadline
 	if write {
 		deadline = h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
+	} else if c._continue_blocked {
+		// A 100 Continue the Stream refused: held to write_timeout.
+		write = true
+		deadline = h1_transfer_wait(c, &c._continue_wait, 0)
 	} else if c._want_read {
 		deadline = h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 	}
@@ -1019,9 +1063,6 @@ h1_request_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, mor
 h1_final_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more: bool) {
 	h1_transfer_resume(&c._write)
 	for c._out_at < c._out_used {
-		if h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
-			return h1_server_fail(c, {kind = .Timeout}), false
-		}
 		n, error := stream_write(c._stream, c._out[c._out_at:c._out_used], {})
 		if n > 0 {
 			c._out_at += n
@@ -1031,7 +1072,9 @@ h1_final_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more:
 		case .None:
 			continue
 		case .Pending:
-			h1_transfer_blocked(&c._write, error)
+			if h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
+				return h1_server_fail(c, {kind = .Timeout}), false
+			}
 			deadline := h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
 			return h1_server_wait(c, false, true, deadline), false
 		}
@@ -1060,12 +1103,10 @@ h1_response_pump :: proc(c: ^H1_Server_Connection) -> (progress: bool, error: Er
 		return
 	}
 	x := c._exchange
-	// A write the connection waited on ends here: the peer's reading moved it
-	// or the wait's bound passed.
+	// A wait the connection yielded for ends here. The writes come first;
+	// only a write the Stream refuses is held to the stall window and the
+	// rate (h1_write_refused).
 	h1_transfer_resume(&c._write)
-	if h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
-		return progress, {kind = .Timeout}
-	}
 
 	for {
 		if c._out_at < c._out_used {
@@ -1076,8 +1117,7 @@ h1_response_pump :: proc(c: ^H1_Server_Connection) -> (progress: bool, error: Er
 				h1_written(c, n)
 			}
 			if written.kind != .None {
-				h1_transfer_blocked(&c._write, written)
-				return progress, written
+				return progress, h1_write_refused(c, written)
 			}
 			continue
 		}
@@ -1089,8 +1129,7 @@ h1_response_pump :: proc(c: ^H1_Server_Connection) -> (progress: bool, error: Er
 				h1_written(c, n)
 			}
 			if written.kind != .None {
-				h1_transfer_blocked(&c._write, written)
-				return progress, written
+				return progress, h1_write_refused(c, written)
 			}
 			if c._view_at == len(c._view) {
 				c._view, c._view_at = nil, 0
@@ -1203,6 +1242,7 @@ h1_request_release :: proc(c: ^H1_Server_Connection) {
 	c._continue_sent = 0
 	c._read = {}
 	c._read_rate, c._write_rate = 0, 0
+	c._continue_wait, c._continue_blocked = {}, false
 	c._handler_done = false
 	c._want_read = false
 	c._keep_alive = false
@@ -1243,16 +1283,25 @@ h1_answer :: proc(c: ^H1_Server_Connection, status: http.HTTP_Status, error: Err
 h1_continue_write :: proc(c: ^H1_Server_Connection) -> Error {
 	interim := v1.RESPONSE_CONTINUE
 
+	h1_transfer_resume(&c._continue_wait)
+	c._continue_blocked = false
 	for c._continue_sent < len(interim) {
 		n, error := stream_write(c._stream, transmute([]u8)interim[c._continue_sent:], {})
 		if n > 0 {
 			c._continue_sent += n
 			c._stats.bytes_sent += u64(n)
+			h1_transfer_progress(&c._continue_wait, n, 0)
 		}
 		#partial switch error.kind {
 		case .None:
 			continue
 		case .Pending:
+			// The client does not read its 100 Continue: write_timeout bounds
+			// the wait (h1_request_step arms it).
+			if h1_transfer_expired(&c._continue_wait, 0) {
+				return h1_body_fail(c, {kind = .Timeout}, .Request_Timeout, {kind = .Deadline_Failed})
+			}
+			c._continue_blocked = true
 			return error
 		case .Timeout:
 			return h1_body_fail(c, error, .Request_Timeout, {kind = .Deadline_Failed})
@@ -1270,16 +1319,14 @@ h1_body_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(c._stream, buffer, {})
 	if n > 0 {
 		c._stats.bytes_received += u64(n)
-		h1_transfer_progress(&c._read, n)
+		h1_transfer_progress(&c._read, n, h1_transfer_rate(c, c._read_rate))
 	}
 
 	#partial switch error.kind {
 	case .None:
 		return n, {}
 	case .Pending:
-		c._want_read = true
-		h1_transfer_blocked(&c._read, error)
-		return 0, error
+		return 0, h1_read_pending(c)
 	case .Timeout:
 		return 0, h1_body_fail(c, error, .Request_Timeout, {kind = .Deadline_Failed})
 	case .Peer_Closed:
@@ -1382,7 +1429,7 @@ h1_server_record :: proc(c: ^H1_Server_Connection, error: Error, failure: http.E
 @(private)
 h1_written :: proc(c: ^H1_Server_Connection, n: int) {
 	c._stats.bytes_sent += u64(n)
-	h1_transfer_progress(&c._write, n)
+	h1_transfer_progress(&c._write, n, h1_transfer_rate(c, c._write_rate))
 }
 
 // Whether this request may be followed by another on the connection.
@@ -1417,39 +1464,35 @@ h1_transfer_rate :: proc(c: ^H1_Server_Connection, override: int) -> i64 {
 	return i64(max(rate, 0))
 }
 
-// count octets moved: the stall window starts over.
+// count octets moved at rate (zero: no rate): the stall window starts over and
+// the rule's balance comes down.
 @(private)
-h1_transfer_progress :: proc(t: ^H1_Transfer, count: int) {
+h1_transfer_progress :: proc(t: ^H1_Transfer, count: int, rate: i64) {
 	if count > 0 {
-		t.bytes += i64(count)
 		t.stalled = 0
+		rate_debt_pay(&t.debt, i64(count), rate, t.stall)
 	}
 }
 
-// Ends a wait on the peer: the time it lasted is measured.
+// Ends a wait the connection yielded for: the time it lasted is the peer's.
 @(private)
 h1_transfer_resume :: proc(t: ^H1_Transfer) {
 	if t.since == {} {
 		return
 	}
 	waited := time.tick_since(t.since)
-	t.measured += waited
+	rate_debt_add(&t.debt, waited)
 	t.stalled += waited
 	t.since = {}
 }
 
 // The time waited on the peer the transfer may still spend at rate (zero: no
-// rate): what is left of the stall window, and of the stall window plus what
-// its octets cover at the rate.
+// rate): what is left of the stall window, and of the rule's grace.
 @(private)
 h1_transfer_left :: proc(t: ^H1_Transfer, rate: i64) -> time.Duration {
 	left := t.stall - t.stalled
 	if rate > 0 {
-		allowance := H1_MAX_TIMEOUT
-		if t.bytes < i64(H1_MAX_TIMEOUT / time.Second) * rate {
-			allowance = min(t.stall + time.Duration(t.bytes * i64(time.Second) / rate), H1_MAX_TIMEOUT)
-		}
-		left = min(left, allowance - t.measured)
+		left = min(left, t.stall - t.debt)
 	}
 	return left
 }
@@ -1460,20 +1503,32 @@ h1_transfer_expired :: proc(t: ^H1_Transfer, rate: i64) -> bool {
 	return h1_transfer_left(t, rate) <= 0
 }
 
-// The Stream refused an octet (.Pending, which armed the socket's wait): the
-// wait on the peer starts now, if it has not.
+// A read found nothing: past the stall window or the rate the body fails with
+// .Timeout (408), else the connection waits for the peer.
 @(private)
-h1_transfer_blocked :: proc(t: ^H1_Transfer, error: Error) {
-	if error.kind == .Pending && t.since == {} {
-		t.since = time.tick_now()
+h1_read_pending :: proc(c: ^H1_Server_Connection) -> Error {
+	if h1_transfer_expired(&c._read, h1_transfer_rate(c, c._read_rate)) {
+		return h1_body_fail(c, {kind = .Timeout}, .Request_Timeout, {kind = .Deadline_Failed})
 	}
+	c._want_read = true
+	return {kind = .Pending}
 }
 
-// Starts (or goes on with) a wait on the peer and returns when it fails if
-// nothing moves.
+// A response write the Stream refused: past the stall window or the rate the
+// response fails with .Timeout, else error (.Pending) stands.
+@(private)
+h1_write_refused :: proc(c: ^H1_Server_Connection, error: Error) -> Error {
+	if error.kind == .Pending && h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
+		return {kind = .Timeout}
+	}
+	return error
+}
+
+// The connection yields now to wait on the peer: the wait is measured from
+// here, not from the refused read or write before it, so what the handler did
+// in between is never the peer's. Returns when the wait fails if nothing moves.
 @(private)
 h1_transfer_wait :: proc(c: ^H1_Server_Connection, t: ^H1_Transfer, rate: i64) -> Deadline {
-	h1_transfer_resume(t)
 	t.since = time.tick_now()
 	t.deadline = deadline_after(c._runtime, max(h1_transfer_left(t, rate), time.Millisecond))
 	return t.deadline

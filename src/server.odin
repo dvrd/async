@@ -70,8 +70,10 @@ Server_Config :: struct {
 	// TCP connections served at once from one peer address, the whole IPv4
 	// or IPv6 address as the HTTP/3 listener's max_connections_per_address
 	// counts it (no IPv6 prefix grouping); one more is closed as soon as it is
-	// accepted. Zero is no per-address limit: a server behind a proxy or a
-	// load balancer sees one address for every client. max_connections still
+	// accepted, as is one whose address cannot be read. The count is the TCP
+	// connections' own: the HTTP/3 listener counts its connections apart.
+	// Zero is no per-address limit: a server behind a proxy or a load
+	// balancer sees one address for every client. max_connections still
 	// bounds them all.
 	max_connections_per_address: int,
 	// The server's budget scope, the parent of every TCP connection's, and the
@@ -1340,9 +1342,14 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	per_address := s._config.max_connections_per_address
 	peer: net.Address
 	if per_address > 0 {
-		if endpoint, error := net.peer_endpoint(socket); error == nil {
-			peer = endpoint.address
+		endpoint, error := net.peer_endpoint(socket)
+		if error != nil || endpoint.address == nil {
+			// A peer whose address cannot be read cannot be counted: refused,
+			// so the limit has no way around it.
+			net.close(socket)
+			return
 		}
+		peer = endpoint.address
 	}
 	sync.lock(&s._mutex)
 	full := len(s._connections) >= s._max
