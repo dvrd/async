@@ -10,8 +10,16 @@ package tls
 // server wrote just before it reset the connection was lost. Here a failed
 // timeout update is no reason to fail: the read waits for the socket with
 // poll for what remains of the deadline instead, then tries recv and reports
-// what recv says (the octets, then the reset). Setting a deadline only records
-// it, since every read and write applies it again before its syscall.
+// what recv says (the octets, then the reset).
+//
+// Setting a deadline applies its timeout to the socket at once, as the fork's
+// setters do, and clearing one clears it (SO_RCVTIMEO/SO_SNDTIMEO 0), so a
+// read or write with no deadline waits without a bound, as it did with the
+// fork's adapter; a reset socket that refuses the option still takes the
+// deadline (its recv and send no longer block anyway). A read with no deadline
+// that still meets a timeout left on the socket clears it again and waits
+// with poll, without a bound, rather than report Would_Block. As with the
+// fork's adapter, callers serialize a Conn's calls (see engine_set_read_deadline).
 
 import "core:net"
 import "core:sys/posix"
@@ -69,6 +77,15 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 		if recv_error == .Interrupted && count == 0 {
 			continue
 		}
+		if (recv_error == .Timeout || recv_error == .Would_Block) && count == 0 && tcp.read_deadline == (time.Time{}) {
+			// A timeout of an earlier deadline the socket would not let go
+			// of: no deadline means no bound.
+			_ = net.set_option(tcp.socket, .Receive_Timeout, time.Duration(0))
+			if _, wait_error := tcp_transport_wait(tcp.socket, 0); wait_error != nil {
+				return 0, recv_error
+			}
+			continue
+		}
 		if recv_error == .Timeout || recv_error == .Would_Block && tcp.read_deadline != (time.Time{}) {
 			if recv_error == .Would_Block && time.diff(time.now(), tcp.read_deadline) > 0 {
 				continue
@@ -87,16 +104,21 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 }
 
 // Whether the socket became readable (or failed, or hung up: recv then says
-// which) within timeout; an error when it cannot be waited for at all.
+// which) within timeout, or with no bound when it is zero; an error when it
+// cannot be waited for at all.
 @(private)
 tcp_transport_wait :: proc(socket: net.TCP_Socket, timeout: time.Duration) -> (ready: bool, err: net.Network_Error) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		milliseconds := max(i64(1), i64((timeout + time.Millisecond - 1) / time.Millisecond))
+		bound := i32(-1)
+		if timeout > 0 {
+			milliseconds := max(i64(1), i64((timeout + time.Millisecond - 1) / time.Millisecond))
+			bound = i32(min(milliseconds, i64(max(i32))))
+		}
 		descriptor := posix.pollfd {
 			fd     = posix.FD(socket),
 			events = {.IN},
 		}
-		result := posix.poll(&descriptor, 1, i32(min(milliseconds, i64(max(i32)))))
+		result := posix.poll(&descriptor, 1, bound)
 		if result < 0 {
 			if posix.errno() == .EINTR {
 				return false, nil
@@ -114,6 +136,7 @@ tcp_transport_wait :: proc(socket: net.TCP_Socket, timeout: time.Duration) -> (r
 tcp_transport_set_read_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
 	tcp := cast(^net.TCP_Connection)data
 	tcp_transport_deadline_check(tcp, deadline) or_return
+	tcp_transport_apply(tcp, .Receive_Timeout, deadline)
 	tcp.read_deadline = deadline
 
 	return nil
@@ -123,9 +146,24 @@ tcp_transport_set_read_deadline :: proc(data: rawptr, deadline: time.Time) -> ne
 tcp_transport_set_write_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
 	tcp := cast(^net.TCP_Connection)data
 	tcp_transport_deadline_check(tcp, deadline) or_return
+	tcp_transport_apply(tcp, .Send_Timeout, deadline)
 	tcp.write_deadline = deadline
 
 	return nil
+}
+
+// The timeout deadline calls for, on the socket now: none for the zero
+// deadline, what remains (at least 1 ms) otherwise. A socket that refuses it
+// (EINVAL once reset, on Darwin) keeps the deadline all the same.
+@(private)
+tcp_transport_apply :: proc(tcp: ^net.TCP_Connection, option: net.Socket_Option, deadline: time.Time) {
+	when net.TCP_DEADLINES_SUPPORTED {
+		timeout: time.Duration
+		if deadline != (time.Time{}) {
+			timeout = max(time.diff(time.now(), deadline), time.Millisecond)
+		}
+		_ = net.set_option(tcp.socket, option, timeout)
+	}
 }
 
 @(private)
