@@ -345,6 +345,12 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	inherited, _ := h1_server_config({head_timeout = 2 * time.Second})
 	testing.expect_value(t, inherited.idle_timeout, 2 * time.Second)
 
+	// The minimum-rate rule: zero is the default, a negative rate is off.
+	testing.expect_value(t, resolved.min_transfer_rate, H1_DEFAULT_MIN_TRANSFER_RATE)
+	off, off_ok := h1_server_config({min_transfer_rate = -1})
+	testing.expect(t, off_ok, "a negative min_transfer_rate is accepted")
+	testing.expect_value(t, off.min_transfer_rate, -1)
+
 	for config in ([]H1_Server_Config {
 			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
@@ -353,7 +359,6 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_requests = -1},
 			{body_timeout = -time.Second},
 			{write_timeout = 25 * time.Hour},
-			{min_transfer_rate = -1},
 		}) {
 		_, ok := h1_server_config(config)
 		testing.expectf(t, !ok, "%v accepted", config)

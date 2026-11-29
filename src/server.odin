@@ -804,24 +804,23 @@ request_reset :: proc(r: ^Server_Request) -> bool {
 	return false
 }
 
-// A producer for work on another thread that answers this request: the
-// request's one Deferred, begun on the task that owns the request. Hand it to
-// the worker; its deferred_complete wakes that task, which calls the handler
-// again, and the handler answers there. Release each producer with
-// deferred_producer_release. The Deferred ends with the request.
 // Sets the minimum average rate this request's body must keep, in octets a
-// second, on HTTP/2 (H2_Server_Config.body_min_rate, h2_request_body_min_rate):
-// a negative rate turns the rule off for this request, zero restores the
+// second: on HTTP/2 H2_Server_Config.body_min_rate (h2_request_body_min_rate),
+// on HTTP/1.1 H1_Server_Config.min_transfer_rate (h1_request_body_min_rate).
+// A negative rate turns the rule off for this request, zero restores the
 // server's. For a body that streams by design, such as a bidirectional call
-// whose client waits for the response between messages. HTTP/1.1 and HTTP/3
-// requests have no such rule: .None, nothing changes.
+// whose client waits for the response between messages. HTTP/3 requests have
+// no such rule: .None, nothing changes.
 request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 	if r == nil {
 		return {kind = .Not_Initialized}
 	}
 	switch via in r._via {
 	case Server_H1:
-		return {}
+		if r._closed {
+			return server_h1_closed(r)
+		}
+		return h1_request_body_min_rate(via.connection, rate)
 	case Server_H2:
 		return h2_request_body_min_rate(via.server, via.request.id, rate)
 	case Server_H3:
@@ -831,6 +830,38 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 	return {kind = .Not_Initialized}
 }
 
+// Sets the minimum average rate this request's response must keep while the
+// client is what holds it back, in octets a second: on HTTP/1.1
+// H1_Server_Config.min_transfer_rate (h1_response_min_rate). A negative rate
+// turns the rule off for this response, zero restores the server's. For a
+// response that streams by design to a client that may read slowly:
+// server-sent events, long polling. Call it before or after response_send.
+// HTTP/2 and HTTP/3 responses have no such rule: .None, nothing changes.
+response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
+	if w == nil {
+		return {kind = .Not_Initialized}
+	}
+	r := &w._request
+	switch via in r._via {
+	case Server_H1:
+		if r._closed {
+			return server_h1_closed(r)
+		}
+		return h1_response_min_rate(via.connection, rate)
+	case Server_H2:
+		return {}
+	case Server_H3:
+		return {}
+	}
+
+	return {kind = .Not_Initialized}
+}
+
+// A producer for work on another thread that answers this request: the
+// request's one Deferred, begun on the task that owns the request. Hand it to
+// the worker; its deferred_complete wakes that task, which calls the handler
+// again, and the handler answers there. Release each producer with
+// deferred_producer_release. The Deferred ends with the request.
 request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 	if r == nil {
 		return {}, {kind = .Not_Initialized}

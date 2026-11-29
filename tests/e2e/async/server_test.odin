@@ -43,6 +43,8 @@ US_Route :: enum {
 	Bytes,
 	Big,
 	Huge,
+	// H1R_STREAM_BYTES as fast as the exchange takes them (http1_rate_test.odin).
+	Stream,
 }
 
 // A unified server on its accept task, and what its handler saw.
@@ -98,6 +100,9 @@ US_Req :: struct {
 	out:      [160]u8,
 	session:  async.WS_Session,
 	ws:       bool,
+	// /stream: the response was sent, and the octets submitted.
+	streaming: bool,
+	streamed:  int,
 }
 
 us_route :: proc(path: string) -> US_Route {
@@ -128,6 +133,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Big
 	case "/huge":
 		return .Huge
+	case "/stream":
+		return .Stream
 	}
 
 	return .Missing
@@ -334,6 +341,9 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		text := fmt.bprintf(q.out[:], "%s %s %s", us_protocol_name(protocol), async.request_method(r), async.request_path(r))
 		us_answer(w, q, 200, transmute([]u8)text)
 	case .Echo:
+		if strings.contains(async.request_path(r), "free") {
+			assert(async.request_body_min_rate(r, -1).kind == .None)
+		}
 		buffer: [4096]u8
 		for {
 			n, error := async.request_body_read(r, buffer[:])
@@ -416,6 +426,8 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		app.trailer_error[protocol] = async.response_trailers(w, {{"x-checksum", "abc"}}).kind
 		assert(async.exchange_finish(&q.x).kind == .None)
 		q.answered = true
+	case .Stream:
+		return us_stream(r, w, q)
 	case .Missing, .Bytes, .Big, .Huge:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
@@ -445,7 +457,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error.kind != .None {

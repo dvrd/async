@@ -166,6 +166,8 @@ Zero meanings at b20905e, checked in code:
 | `H1_Client_Config` | `deadline` | none | none |
 | `H1_Server_Config` | `head_timeout`, `body_timeout`, `write_timeout` | `H1_DEFAULT_TIMEOUT` (http1_server.odin:713-723) | none |
 | `H1_Server_Config` | `idle_timeout` | `head_timeout` | none |
+| `H1_Server_Config` | `min_transfer_rate` (plan 082) | `H1_DEFAULT_MIN_TRANSFER_RATE`, 500 octets a second once measured for the stall window; a negative rate is off (was: zero off, negative invalid) | the body and the response are measured only while the connection waits on the client; a handler turns the rule off or sets its own rate with `request_body_min_rate`, `response_min_rate` (`h1_request_body_min_rate`, `h1_response_min_rate`) |
+| `H1_Server_Config` | `body_timeout`, `write_timeout` (plan 082) | 5 s | the stall windows: time waited on the client without an octet; a handler that reads late or produces slowly does not run them down |
 | `H2_Client_Config` | `settings_timeout` | literal 10 s (http2_client.odin:967) | `H2_DEFAULT_SETTINGS_TIMEOUT` |
 | `H2_Server_Config` | `idle_timeout`, `settings_timeout`, `body_timeout`, `response_timeout` | literals 5, 10, 30, 5 s (http2_server.odin:1995-2005) | `H2_DEFAULT_IDLE_TIMEOUT`, `H2_DEFAULT_SETTINGS_TIMEOUT`, `H2_DEFAULT_BODY_TIMEOUT`, `H2_DEFAULT_RESPONSE_TIMEOUT` |
 | `H2_Server_Config` | `body_min_rate`, `body_rate_grace` (plan 079) | 500 octets a second after 20 s; a negative rate is off | `H2_DEFAULT_BODY_MIN_RATE`, `H2_DEFAULT_BODY_RATE_GRACE`: a request body must average the rate once measured for the grace, counting only time the client had room (a window of at least the smallest of a frame, the rate and a quarter of the window, on the stream and the connection); a handler turns it off or sets its own rate for a request with `request_body_min_rate` (`h2_request_body_min_rate`), as a streaming body needs |
@@ -242,6 +244,7 @@ test that fails first (step 2).
 | `H1_Client_Config` | `max_decoded_bytes` | `u64`, zero = `max_body_bytes` | `i64`, zero = `max_response_body_bytes` | type | tests/http1_client_test.odin:289, 607; surf none (its `max_decoded_bytes` is its own) |
 | `H1_Server_Config` | `max_body_bytes` | `i64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE`, 413 above | `max_request_body_bytes: i64`, same | rename | src/http1_server.odin:707, 730-731, 821; src/server.odin (via `http1`); tests/http1_server_test.odin:298, 312, 517; docs/migration.md:250 |
 | `H1_Server_Config` | `connection_limits`, `request_limits` | zero = a child that admits nothing | zero = no child, charge the parent (section 2) | **yes** | tests/server_test.odin:31-32; new tests |
+| `H1_Server_Config` | `min_transfer_rate` | `int`, **zero = off**, negative `.Invalid_Config`, measured from the transfer's start | zero `H1_DEFAULT_MIN_TRANSFER_RATE` (500 B/s), negative off (plan 082); measured only while the connection waits on the client | **yes**: at the defaults a body or response slower than 500 B/s once measured for 5 s is cut | tests/e2e/async/http1_rate_test.odin, tests/http1_server_test.odin |
 | `H1_Server_Config` | `allocator` | absent; `context.allocator` at `h1_server_begin` (http1_server.odin:284) | **new** `allocator: mem.Allocator`, "Zero is context.allocator at h1_server_begin." | none at zero | section 6.3 |
 
 ### 5.4 HTTP/2

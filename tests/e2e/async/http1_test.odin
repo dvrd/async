@@ -60,6 +60,10 @@ H1_Site :: struct {
 	slow_resumes: int,
 	// Handlers called once more because their connection ended the request.
 	closed_calls: int,
+	// Every connection's settings, and a send buffer size its socket asks
+	// for (zero: the system's).
+	config:      async.H1_Server_Config,
+	send_buffer: int,
 	ready:       sync.Sema,
 	stopped:     sync.Sema,
 	error:       async.Error,
@@ -98,6 +102,9 @@ H1_Site_Conn :: struct {
 	// Resumes of the connection task; their count when a wait began.
 	resumes:    int,
 	resumes_at: int,
+	// http1_rate_test.odin's routes: /late-upload waited, /stream's octets.
+	late:       bool,
+	streamed:   int,
 	finished:   sync.Sema,
 }
 
@@ -160,6 +167,9 @@ h1_site_resume :: proc(data: rawptr) -> async.Resume_Result {
 			net.close(socket)
 			continue
 		}
+		if site.send_buffer > 0 {
+			_ = net.set_option(socket, .Send_Buffer_Size, site.send_buffer)
+		}
 		c := new(H1_Site_Conn, runtime.heap_allocator())
 		c.site = site
 		c.task = {
@@ -214,7 +224,7 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.step = .Finished
 				return .Done
 			}
-			if error := async.h1_server_begin(&c.conn, &c.task, &c.stream, {}, h1_site_handler, c); error.kind != .None {
+			if error := async.h1_server_begin(&c.conn, &c.task, &c.stream, c.site.config, h1_site_handler, c); error.kind != .None {
 				c.step = .Close
 				continue
 			}
@@ -301,6 +311,7 @@ h1_site_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Re
 	if !c.in_request {
 		c.in_request = true
 		c.received, c.sum = 0, 0
+		c.late, c.streamed = false, 0
 		exchange.destroy(&c.x)
 		if request.expects_continue {
 			sync.atomic_add(&c.site.continues, 1)
@@ -315,6 +326,9 @@ h1_site_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Re
 		c.in_request = false
 		_ = async.h1_respond_upgrade(conn, {{"Upgrade", request.upgrade}})
 		return .Done
+	}
+	if result, handled := h1r_route(conn, c, request, path); handled {
+		return result
 	}
 	if path == "/upload" {
 		for {
