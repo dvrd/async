@@ -367,7 +367,7 @@ engine_dial :: proc(
 
 	// client overwrites Conn, so install the socket after wrapping its stable
 	// embedded adapter address. No transport I/O happens inside client.
-	underlying := trans.tcp_connection(&conn.tcp)
+	underlying := tcp_transport(&conn.tcp)
 	if err := engine_client(conn, underlying, settings, allocator); err != .None {
 		trans.close(socket)
 		return {kind = .Invalid_Config, config = err}

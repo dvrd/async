@@ -26,6 +26,9 @@ Socket_Test_Script :: enum {
 	Close,
 	// Read until the client closes; never write.
 	Sink,
+	// Echo one read, then reset the connection (SO_LINGER 0) without
+	// close_notify.
+	Echo_Then_Reset,
 }
 
 Socket_Test_Server :: struct {
@@ -127,6 +130,11 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 		server.suite = state.cipher_suite
 		server.name_size = copy(server.server_name[:], state.server_name)
 		socket_test_script(server, engine, peer)
+		if server.script == .Echo_Then_Reset {
+			// The deferred close sends the RST.
+			_ = net.set_option(fd, .Linger, time.Duration(0))
+			return
+		}
 	}
 
 	server.key_updates = server_async_stats(engine).received_key_updates
@@ -181,6 +189,9 @@ socket_test_script :: proc(server: ^Socket_Test_Server, engine: ^Server_Async_Co
 			return
 		}
 		server.echoed += received.count
+		if server.script == .Echo_Then_Reset {
+			return
+		}
 	}
 }
 
