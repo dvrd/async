@@ -11,6 +11,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:net"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:thread"
@@ -364,6 +365,37 @@ h1r_upload :: proc(port: int, head: string, size, piece: int, interval: time.Dur
 	return "", time.tick_since(began)
 }
 
+// Reads one answer from socket: its head and then the Content-Length octets
+// of its body, which may come in a later segment than the head. Whatever
+// arrived when the server closed, a read failed, or 5 s passed.
+h1r_read_answer :: proc(socket: net.TCP_Socket) -> string {
+	buffer: [1024]u8
+	have := 0
+	began := time.tick_now()
+	for have < len(buffer) && time.tick_since(began) < 5 * time.Second {
+		n, e := net.recv_tcp(socket, buffer[have:])
+		if e == nil && n == 0 || e != nil && e != .Would_Block && e != .Timeout && e != .Interrupted {
+			break
+		}
+		have += max(n, 0)
+		text := string(buffer[:have])
+		head_end := strings.index(text, "\r\n\r\n")
+		if head_end < 0 {
+			continue
+		}
+		length := 0
+		for line in strings.split_lines(text[:head_end], context.temp_allocator) {
+			if colon := strings.index_byte(line, ':'); colon > 0 && strings.equal_fold(line[:colon], "Content-Length") {
+				length, _ = strconv.parse_int(strings.trim_space(line[colon + 1:]), 10)
+			}
+		}
+		if have - (head_end + 4) >= length {
+			break
+		}
+	}
+	return strings.clone(string(buffer[:have]), context.temp_allocator)
+}
+
 h1r_site :: proc(t: ^testing.T, config: async.H1_Server_Config) -> (^async.Runtime, ^H1_Site, bool) {
 	r := h1_new_runtime()
 	site := new(H1_Site, runtime.heap_allocator())
@@ -595,8 +627,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 			_, _ = net.send_tcp(socket, body[:])
 			time.sleep(300 * time.Millisecond)
 		}
-		n, _ = net.recv_tcp(socket, buffer[:])
-		answer := strings.clone(string(buffer[:max(n, 0)]), context.temp_allocator)
+		answer := h1r_read_answer(socket)
 		net.close(socket)
 		log.infof("100-continue: %q, then %q", interim, answer)
 		testing.expectf(t, strings.has_prefix(interim, "HTTP/1.1 100"), "the client was told to continue: %q", interim)
@@ -614,8 +645,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 			time.sleep(300 * time.Millisecond)
 		}
 		_, _ = net.send_tcp(socket, transmute([]u8)string("0\r\n\r\n"))
-		n, _ = net.recv_tcp(socket, buffer[:])
-		answer = strings.clone(string(buffer[:max(n, 0)]), context.temp_allocator)
+		answer = h1r_read_answer(socket)
 		net.close(socket)
 		log.infof("chunked with gaps: %q", answer)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n5000 "), "the chunked upload completed: %q", answer)
