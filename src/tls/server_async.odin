@@ -1155,23 +1155,30 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 }
 
 @(private)
-server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false) {
+// release: the buffers are given back (an established connection holds them
+// only while it uses them); the free zeroes them, so they are not zeroed here
+// first. Otherwise they are zeroed and kept.
+server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false, release := false) {
 	if s._stats.read_records < max(int) {
 		s._stats.read_records += 1
 	}
-	if len(s._rx_wire) > 0 {
+	if release {
+		server_async_free(s, &s._rx_wire)
+	} else if len(s._rx_wire) > 0 {
 		crypto.zero_explicit(raw_data(s._rx_wire), len(s._rx_wire))
 	}
 	crypto.zero_explicit(&s._rx_header, size_of(s._rx_header))
 	s._rx_header_used, s._rx_used, s._rx_expected = 0, 0, 0
 	if !keep_plain {
-		server_async_plain_consumed(s)
+		server_async_plain_consumed(s, release)
 	}
 }
 
 @(private)
-server_async_plain_consumed :: proc(s: ^Server_Async_Conn) {
-	if len(s._rx_plain) > 0 {
+server_async_plain_consumed :: proc(s: ^Server_Async_Conn, release := false) {
+	if release {
+		server_async_free(s, &s._rx_plain)
+	} else if len(s._rx_plain) > 0 {
 		crypto.zero_explicit(raw_data(s._rx_plain), len(s._rx_plain))
 	}
 	s._plain_at, s._plain_size = 0, 0
@@ -1408,8 +1415,7 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 			s._plain_at += n
 			s._read_op.result.count = n
 			if s._plain_at == s._plain_size {
-				server_async_plain_consumed(s)
-				server_async_free(s, &s._rx_plain)
+				server_async_plain_consumed(s, release = true)
 			}
 			s._non_application_records = 0
 			server_async_emit(s, .Read, {})
@@ -1466,15 +1472,11 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 						{kind = .Record, record = .Unexpected_Content_Type},
 					); return
 				}
-				server_async_record_consumed(s, keep)
 				// An established connection holds a record buffer only while
 				// it uses it: an idle one holds none (the next record takes
 				// them again), so a connection that waits costs its keys and
 				// little more.
-				server_async_free(s, &s._rx_wire)
-				if !keep {
-					server_async_free(s, &s._rx_plain)
-				}
+				server_async_record_consumed(s, keep, release = true)
 				if !keep && !s._peer_closed {
 					s._non_application_records += 1
 					if s._non_application_records > MAX_NON_APPLICATION_RECORDS {
