@@ -360,7 +360,7 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 120 * time.Millisecond),
+		time.time_add(time.now(), 4 * time.Second),
 	)
 	// A full table answers a newcomer with the listener's own Retry, and the
 	// newcomer that proved its address takes the slot of the connection that

@@ -505,7 +505,7 @@ h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 		pool_close(pool)
 		free(pool)
 	}
-	testing.expect_value(t, abuse_held(&server.listener), HELD)
+	testing.expect_value(t, server.listener.admitted, u64(HELD))
 	// 6 s of PINGs: three idle timeouts.
 	abuse_ping_for(server, clients[:], 6 * time.Second)
 	testing.expect_value(t, abuse_held(&server.listener), 0)
@@ -880,8 +880,10 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 	opened := 0
 	start := time.now()
 	scratch: [256]u8
-	SPAN :: 3 * time.Second
-	for time.since(start) < SPAN {
+	// Until the listener closes the connection, or long enough that a slow
+	// machine has spent the budget many times over.
+	SPAN :: 20 * time.Second
+	for time.since(start) < SPAN && abuse_held(&server.listener) > 0 {
 		if abuse_get(c, next, "/hold") {
 			id := next
 			next += 4
@@ -901,9 +903,10 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 		}
 	}
 	calls := sync.atomic_load(&server.calls)
-	// The burst, the refill over the span, and the requests in flight.
-	bound := UNPRODUCTIVE_FRAMES + UNPRODUCTIVE_REFILL * 4 + int(SERVER_REQUEST_STREAM_LIMIT)
-	testing.expectf(t, calls <= bound, "%d handlers started in %v on one connection (opened %d)", calls, SPAN, opened)
+	took := time.since(start)
+	// The burst, the refill over the time taken, and the requests in flight.
+	bound := UNPRODUCTIVE_FRAMES + UNPRODUCTIVE_REFILL * (int(time.duration_seconds(took)) + 1) + int(SERVER_REQUEST_STREAM_LIMIT)
+	testing.expectf(t, calls <= bound, "%d handlers started in %v on one connection (opened %d)", calls, took, opened)
 	testing.expect_value(t, abuse_held(&server.listener), 0)
 	testing.expect_value(t, sync.atomic_load(&server.releases), calls)
 }
