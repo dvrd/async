@@ -57,6 +57,16 @@ The suites find curl and the nghttp libraries on any platform (`interop_tools_te
 | `ASYNC_REQUIRE_INTEROP`, `ASYNC_STRICT` | `1` makes a missing tool a failure, as `CI` does |
 | `ASYNC_STRICT_ODIN` | `1` makes an Odin fork mismatch fatal |
 
+## The address sanitizer
+
+CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-dev`, clang's sanitizer runtimes, which the pinned Odin links for `-sanitize:address`) runs the unit and e2e suites of `async`, `http/v3`, `http/v2`, `tls`, `connection` and `quic` with `-sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. A use-after-free that a normal build survives in silence fails there. To run one locally:
+
+```sh
+task test:odin -- --package async --e2e -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+```
+
+On macOS Apple's clang cannot link it: put Homebrew's LLVM first, `PATH="$(brew --prefix llvm)/bin:$PATH"`, and set `ASAN_OPTIONS=log_path=<dir>/asan` to keep the reports in files. A test whose timing bound cannot hold under the sanitizer scales the bound when `.Address in ODIN_SANITIZER_FLAGS` (as `UC_STALL_DEADLINE` does) or skips with a note saying why; its assertions stay as they are.
+
 ## Fuzz tests
 
 The network parsers have seeded mutation tests (`fuzz_test.odin` and `*_fuzz_test.odin` in their test directories): HTTP/1.1 heads and the chunk decoder, HPACK blocks, QPACK sections and instructions, Alt-Svc, Accept-Encoding, WebSocket frame headers, HTTP/2 frames and HTTP/3 frames and SETTINGS. Each starts from valid encodings, flips, inserts and truncates bytes, and asserts an error or a value within bounds. The seed is fixed and a file runs in well under two seconds; a crash is reproducible from the seed in the file.

@@ -1015,10 +1015,16 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 }
 
+// client_deadline_fires_while_the_server_stalls_the_head's deadline: 600 ms.
+// Under the address sanitizer, with the suite's other tests running beside
+// it, the HTTP/3 handshake alone took the half the attempt has, so the request
+// never reached the wire; the deadline is scaled there, not the assertions.
+UC_STALL_DEADLINE :: 2400 * time.Millisecond when .Address in ODIN_SANITIZER_FLAGS else 600 * time.Millisecond
+
 // The server stalls the response head (/hold): the exchange's deadline fires
 // on each protocol and the exchange fails with .Timeout, the same kind in the
 // Error and in client_exchange_failure (docs/errors.md row 15). The deadline
-// is 600 ms; HTTP/3 spends half of what remains on its attempt.
+// is UC_STALL_DEADLINE; HTTP/3 spends half of what remains on its attempt.
 // client_exchange_sent says nothing was on the wire right after the begin, and
 // that the request was on the wire (and no response) while the head was
 // awaited and at the failure: a failed request that reached the server is not
@@ -1043,9 +1049,9 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	}
 	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/hold", timeout = 600 * time.Millisecond},
-		{client = 1, method = .GET, path = "/hold", timeout = 600 * time.Millisecond},
-		{client = 2, method = .GET, path = "/hold", timeout = 600 * time.Millisecond},
+		{client = 0, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
+		{client = 1, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
+		{client = 2, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
 	}
 	run := UC_Runner {
 		port    = port,
