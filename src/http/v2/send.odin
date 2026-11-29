@@ -100,6 +100,7 @@ connection_open :: proc(
 		runtime._send_window = i64(s._peer.initial_window_size)
 		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
 		runtime._receive_held = 0
+		runtime._receive_grown = 0
 		runtime._send_message = message
 		runtime._receive_message = response
 		s._send.wake = true
@@ -716,6 +717,17 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 
 	if len(entries) > maximum {
 		return {kind = .Limit_Exceeded}
+	}
+
+	// A stream's window grew past the initial size while it was read
+	// (receive_credit_read): an initial size that growth would push past
+	// MAX_WINDOW_SIZE is refused.
+	grown := receive_grown_largest(s)
+
+	for entry in entries {
+		if entry.id == .Initial_Window_Size && i64(entry.value) + grown > MAX_WINDOW_SIZE {
+			return {kind = .Invalid_Input}
+		}
 	}
 
 	return {}

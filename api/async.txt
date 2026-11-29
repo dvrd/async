@@ -86,6 +86,8 @@ H1_Upgrade	struct	struct
 H2_CLIENT_DEFAULT_LIMITS	const	H2_Limits
 H2_Client	struct	struct
 H2_Client_Config	struct	struct
+H2_DEFAULT_BODY_MIN_RATE	const	500
+H2_DEFAULT_BODY_RATE_GRACE	const	20 * time.Second
 H2_DEFAULT_BODY_TIMEOUT	const	30 * time.Second
 H2_DEFAULT_IDLE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_INFORMATIONAL	const	7
@@ -380,6 +382,7 @@ h2_exchange_read	proc	proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error)
 h2_exchange_sent	proc	proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: bool)
 h2_exchange_trailers	proc	proc(x: ^H2_Exchange) -> []http.Header
 h2_exchange_write	proc	proc(x: ^H2_Exchange, data: []u8) -> (int, Error)
+h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
 h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
 h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Error
@@ -500,6 +503,7 @@ register	alias	rt.register
 register_group	alias	rt.register_group
 request_allocator	proc	proc(r: ^Server_Request) -> mem.Allocator
 request_authority	proc	proc(r: ^Server_Request) -> string
+request_body_min_rate	proc	proc(r: ^Server_Request, rate: int) -> Error
 request_body_read	proc	proc(r: ^Server_Request, buffer: []u8) -> (int, Error)
 request_closed	proc	proc(r: ^Server_Request) -> bool
 request_content_length	proc	proc(r: ^Server_Request) -> i64

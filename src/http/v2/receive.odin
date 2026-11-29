@@ -49,8 +49,6 @@ Receive_State :: struct {
 	_frame_connection_charged, _frame_stream_charged, _data_prepared, _data_committed: bool,
 	_selected_handle:                                                                  Stream_Handle,
 	_selected_runtime:                                                                 ^Stream_Runtime,
-	_pending_body:                                                                     owned.Chunk,
-	_body_copy_at:                                                                     int,
 	_body_data:                                                                        []u8,
 	_body_end:                                                                         bool,
 	_body_flow:                                                                        u32,
@@ -117,7 +115,6 @@ inbound_destroy :: proc(s: ^Connection_State) {
 	// Clear exclusive decoder borrow BEFORE returning its stable pool section.
 	continuation_abort(s)
 	receive_header_input_drop(s)
-	lifecycle_defer_chunk(s, &r._pending_body)
 	// Padding credit may own one existing lifetime independent of any receipt.
 	control_credit_cancel(s)
 	storage := r._scratch
@@ -172,19 +169,196 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 
 	return result
 }
-connection_consume :: proc(c: ^Connection, token: Data_Token, octets: u32) -> Error {
-	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
-	}
+// --- Reading a stream's body ---
+//
+// Received DATA waits in the stream's receive buffer (Receive_Buffer) until
+// the application reads it; a Data_Event says how many octets arrived.
+// Reading returns the octets' flow-control credit: the connection's, and the
+// stream's while the peer may still send on it, plus as many octets more of
+// stream window while the stream is below its maximum
+// (stream_receive_window_max_bytes). WINDOW_UPDATEs go out from the next
+// connection_feed, in batches (control_credit_due).
 
-	return events_consume(&c._state._events, token, octets)
+// The stream's receive side: what it holds unread and what the peer may send.
+Stream_Receive :: struct {
+	// Body octets received and not read yet.
+	unread:    int,
+	// Octets the buffer allocated for them (Receive_Buffer).
+	allocated: int,
+	// What the peer may still send on the stream (its stream window), and
+	// the stream's window now: SETTINGS_INITIAL_WINDOW_SIZE plus what reads
+	// grew it by.
+	window:    i64,
+	size:      i64,
+	// What the peer may still send on the connection, and the connection
+	// budget (receive_window_effective).
+	connection_window: i64,
+	connection_size:   i64,
 }
-connection_discard :: proc(c: ^Connection, token: Data_Token) -> Error {
+
+// Owner-serialized, read-only.
+connection_stream_receive :: proc(c: ^Connection, handle: Stream_Handle) -> (Stream_Receive, bool) {
+	if !connection_valid(c) || c._busy {
+		return {}, false
+	}
+	s := c._state
+	runtime := receive_runtime(s, handle)
+	if runtime == nil {
+		return {}, false
+	}
+	return {
+			unread = runtime._receive_buffer._bytes,
+			allocated = runtime._receive_buffer._allocated,
+			window = runtime._receive_window,
+			size = receive_stream_window(s, runtime),
+			connection_window = s._inbound._receive_window,
+			connection_size = receive_window_effective(s._config.limits),
+		},
+		true
+}
+
+// The unread octets at the front of the stream's buffer, contiguous; empty
+// when it holds none. The view is valid until the next call on c that may
+// receive or read (connection_feed, connection_read_advance and the like).
+connection_read_view :: proc(c: ^Connection, handle: Stream_Handle) -> ([]u8, Error) {
+	if !connection_valid(c) || c._busy {
+		return nil, {kind = .Invalid_State}
+	}
+	runtime := receive_runtime(c._state, handle)
+	if runtime == nil {
+		return nil, {kind = .Invalid_Input}
+	}
+	return receive_buffer_front(&runtime._receive_buffer), {}
+}
+
+// Marks octets at the front of the stream's buffer read: they are freed and
+// their credit returned.
+connection_read_advance :: proc(c: ^Connection, handle: Stream_Handle, octets: int) -> Error {
 	if !connection_valid(c) || c._busy {
 		return {kind = .Invalid_State}
 	}
+	s := c._state
+	runtime := receive_runtime(s, handle)
+	if runtime == nil {
+		return {kind = .Invalid_Input}
+	}
+	if octets < 0 || octets > runtime._receive_buffer._bytes {
+		return {kind = .Invalid_Input}
+	}
+	if octets == 0 {
+		return {}
+	}
+	receive_buffer_advance(s, &runtime._receive_buffer, octets)
+	receive_credit_read(s, runtime, i64(octets))
+	return {}
+}
 
-	return events_discard(&c._state._events, token)
+// Copies up to len(buffer) unread octets of the stream into buffer, returns
+// how many, and returns their credit (connection_read_advance). Zero when the
+// stream holds none.
+connection_read :: proc(c: ^Connection, handle: Stream_Handle, buffer: []u8) -> (int, Error) {
+	if !connection_valid(c) || c._busy {
+		return 0, {kind = .Invalid_State}
+	}
+	s := c._state
+	runtime := receive_runtime(s, handle)
+	if runtime == nil {
+		return 0, {kind = .Invalid_Input}
+	}
+	read := 0
+	for read < len(buffer) {
+		front := receive_buffer_front(&runtime._receive_buffer)
+		if len(front) == 0 {
+			break
+		}
+		n := copy(buffer[read:], front)
+		receive_buffer_advance(s, &runtime._receive_buffer, n)
+		read += n
+	}
+	if read > 0 {
+		receive_credit_read(s, runtime, i64(read))
+	}
+	return read, {}
+}
+
+// Drops everything the stream holds unread and returns its connection
+// credit; the stream gets no credit back, so its peer is not invited to send
+// more. For a stream the application abandons (it resets it, or stops
+// reading); the engine drops a reset stream's octets itself.
+connection_read_drop :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
+	if !connection_valid(c) || c._busy {
+		return {kind = .Invalid_State}
+	}
+	s := c._state
+	runtime := receive_runtime(s, handle)
+	if runtime == nil {
+		return {kind = .Invalid_Input}
+	}
+	return receive_buffer_drop(s, runtime)
+}
+
+// The stream's receive window now: SETTINGS_INITIAL_WINDOW_SIZE plus what
+// reads grew it by.
+receive_stream_window :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> i64 {
+	return i64(s._local_settings._acknowledged.initial_window_size) + runtime._receive_grown
+}
+
+// Credit for octets the application read: the connection's and the stream's
+// are held for control_credit_step, and while the stream's window is below
+// its maximum it grows by as many octets (Cowboy's demand, inside the fixed
+// connection budget): a stream read steadily reaches its maximum after it
+// read the difference, one never read keeps its initial window, and one
+// that stops being read gets nothing more.
+// The growth is what stream_receive_window_max_bytes adds to
+// stream_receive_window_bytes, whatever SETTINGS_INITIAL_WINDOW_SIZE the
+// application later submits: a stream grows by at most that on top of it.
+//
+// The window never passes MAX_WINDOW_SIZE: the growth stops where the
+// largest SETTINGS_INITIAL_WINDOW_SIZE acknowledged or submitted plus the
+// growth would (an application may raise the initial window near 2^31-1
+// with connection_submit_settings; control_settings_guard refuses a raise
+// that a stream's growth would push past it).
+@(private)
+receive_credit_read :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, octets: i64) {
+	limits := s._config.limits
+	growth := stream_receive_window_max_effective(limits) - stream_receive_window_effective(limits) - runtime._receive_grown
+	growth = min(growth, MAX_WINDOW_SIZE - receive_initial_window_largest(s) - runtime._receive_grown)
+	extra := clamp(growth, 0, octets)
+	runtime._receive_grown += extra
+	runtime._receive_held += octets + extra
+	s._inbound._receive_held += octets
+	s._inbound._held_sweep = true
+}
+
+// The largest SETTINGS_INITIAL_WINDOW_SIZE this side acknowledged or
+// submitted: what any stream's window may be raised to.
+@(private)
+receive_initial_window_largest :: proc(s: ^Connection_State) -> i64 {
+	pending := &s._local_settings
+	return i64(max(pending._acknowledged.initial_window_size, pending._advertised.initial_window_size))
+}
+
+// The most window any stream gained by growth (receive_credit_read).
+@(private)
+receive_grown_largest :: proc(s: ^Connection_State) -> i64 {
+	largest := i64(0)
+	for runtime in s._runtime {
+		if runtime != nil {
+			largest = max(largest, runtime._receive_grown)
+		}
+	}
+	return largest
+}
+
+// Drops a stream's unread octets: the connection's credit for them comes
+// back (Connection_Discard), the stream's does not.
+@(private)
+receive_buffer_drop :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Error {
+	unread := receive_buffer_clear(s, &runtime._receive_buffer)
+	if unread > 0 {
+		return control_discard_credit(s, u32(unread))
+	}
+	return {}
 }
 
 receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result {
@@ -822,6 +996,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		runtime._send_window = i64(s._peer.initial_window_size)
 		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
 		runtime._receive_held = 0
+		runtime._receive_grown = 0
 		runtime._receive_message, _ = message_init(.Request, "", .Receive)
 		lifetime, witness, admission := stream_lifetime_create_tracked(&s._resources, true)
 
@@ -973,22 +1148,6 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			r._held_sweep = true
 		}
 		payload, _ := data_payload_decode({r._header, r._scratch[:int(r._header.length)]})
-
-		// Content this endpoint can never hold fails its stream now, while the
-		// stream is still open. After an END_STREAM on the same frame has
-		// closed it there is nothing left to reset, and the end of the
-		// message would be lost without an event.
-		if len(payload.data) > 0 {
-			pool, _ := detached_pool_stats(s._pool)
-
-			if pool.data_capacity == 0 || int(r._header.length) > pool.byte_limit {
-				return {
-					work_used = 1,
-					error = {kind = .Limit_Exceeded, scope = .Stream, code = .Cancel, stream_id = r._header.stream_id},
-				}
-			}
-		}
-
 		message := runtime._receive_message
 
 		if error = message_data(&message, u64(len(payload.data)), payload.end_stream); error.kind != .None {
@@ -1020,7 +1179,6 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				return {work_used = 1, error = error}
 			}
 
-			lifecycle_defer_chunk(s, &r._pending_body)
 			handle := r._selected_handle
 			receive_finish_frame(s)
 			lifecycle_stream_close_pending(s, handle)
@@ -1054,89 +1212,46 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		return receive_data_end(s)
 	}
 
-	if !owned.valid(&r._pending_body) {
-		pool, _ := detached_pool_stats(s._pool)
-		events, _ := events_stats(&s._events)
-		// These configured capacities cannot grow through draining existing owners.
-		// Headers may already be app-visible, so CANCEL does not promise unprocessed
-		// work as REFUSED_STREAM would. Reset path returns connection-only flow credit.
-		if pool.data_capacity == 0 || int(r._header.length) > pool.byte_limit {
-			return {
-				work_used = 1,
-				error = {kind = .Limit_Exceeded, scope = .Stream, code = .Cancel, stream_id = r._header.stream_id},
-			}
-		}
-
-		if pool.data_used == pool.data_capacity || events.receipts == events.receipt_capacity {
-			return {status = .Backpressure, reason = .Bytes}
-		}
-
-		if int(r._header.length) > pool.byte_limit - pool.backing_bytes {
-			return {status = .Backpressure, reason = .Bytes}
-		}
-
-		storage, error := connection_bytes(s, int(r._header.length), align_of(u8))
-
-		if error.kind != .None {
-			return {error = error}
-		}
-
-		offset := int(uintptr(raw_data(r._body_data)) - uintptr(raw_data(r._scratch)))
-		r._pending_body = {
-			storage   = storage,
-			data      = storage[offset:offset + len(r._body_data)],
-			allocator = s._allocator,
-		}
-
-		return {work_used = 1, status = .Yield}
+	// The payload goes into the stream's receive buffer in one step, the
+	// frame's own size of work at most (as a DATA frame costs to send), and a
+	// Data_Event says it arrived. Nothing waits for a frame slot: the
+	// stream's window, and the connection's, bound what the buffer holds. An
+	// event slot is all that may be missing, and only while the application
+	// leaves events unpolled.
+	if !events_data_room(&s._events, r._selected_handle, u32(len(r._body_data))) {
+		return {status = .Backpressure, reason = .Events}
 	}
 
-	if r._body_copy_at < int(r._header.length) {
-		n := min(int(work), int(r._header.length) - r._body_copy_at)
-		copy(
-			r._pending_body.storage[r._body_copy_at:r._body_copy_at + n],
-			r._scratch[r._body_copy_at:r._body_copy_at + n],
-		)
-		r._body_copy_at += n
-		return {work_used = u32(n), status = .Yield}
+	runtime := r._selected_runtime
+	buffer := &runtime._receive_buffer
+
+	if error := receive_buffer_reserve(s, buffer, len(r._body_data)); error.kind != .None {
+		return {work_used = 1, error = error}
 	}
 
-	if !r._data_committed {
-		if _, error := events_enqueue_index(&s._events); error.kind != .None {
-			return {status = .Backpressure, reason = .Events}
-		}
-
-		owner, error := detached_pool_data_acquire(s._pool, &r._pending_body, r._selected_runtime._lifetime)
-
-		if error.kind != .None {
-			if error.kind == .Limit_Exceeded {
-				return {status = .Backpressure, reason = .Bytes}
-			}
-
-			return {error = error}
-		}
-
-		error = events_enqueue_data(
-			&s._events,
-			{
-				stream = r._selected_handle,
-				wire_stream_id = r._header.stream_id,
-				flow_bytes = r._body_flow,
-				end_stream = r._body_end,
-			},
-			&owner,
-		)
-
-		if error.kind != .None {
-			lifecycle_defer_data(s, &owner)
-			return {work_used = 1, error = receive_connection_error(.Internal_Error)}
-		}
-
-		r._data_committed = true
-		return {work_used = 1, status = .Yield}
+	receive_buffer_append(buffer, r._body_data)
+	// Padding is credited back at once, the stream's and the connection's.
+	if padding := i64(r._body_flow) - i64(len(r._body_data)); padding > 0 {
+		runtime._receive_held += padding
+		r._receive_held += padding
+		r._held_sweep = true
+	}
+	error := events_enqueue_data(
+		&s._events,
+		{
+			stream = r._selected_handle,
+			wire_stream_id = r._header.stream_id,
+			octets = u32(len(r._body_data)),
+			end_stream = r._body_end,
+		},
+		runtime._lifetime,
+	)
+	if error.kind != .None {
+		return {work_used = 1, error = receive_connection_error(.Internal_Error)}
 	}
 
-	return receive_data_end(s)
+	r._data_committed = true
+	return {work_used = u32(min(max(1, len(r._body_data)), int(work))), status = .Yield}
 }
 receive_data_end :: proc(s: ^Connection_State) -> Receive_Step {
 	r := &s._inbound
@@ -1371,7 +1486,6 @@ receive_finish_frame :: proc(s: ^Connection_State) {
 	r._body_data = nil
 	r._body_flow = 0
 	r._body_end = false
-	r._body_copy_at = 0
 	r._fragment = nil
 	r._fragment_at = 0
 	r._end_headers = false
@@ -1452,7 +1566,6 @@ receive_terminal :: proc(s: ^Connection_State, error: Error) {
 
 	continuation_abort(s)
 	receive_header_input_drop(s)
-	lifecycle_defer_chunk(s, &r._pending_body)
 	control_settings_cancel(s)
 	r._phase = .Terminal
 }
@@ -1567,7 +1680,7 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 		{.Header_Table_Size, u32(s._config.limits.hpack_table_bytes)},
 		{.Enable_Push, 1 if s._options.enable_push else 0},
 		{.Max_Concurrent_Streams, u32(s._config.limits.streams)},
-		{.Initial_Window_Size, u32(receive_window_effective(s._config.limits))},
+		{.Initial_Window_Size, u32(stream_receive_window_effective(s._config.limits))},
 		{.Max_Frame_Size, u32(s._config.limits.frame_payload_bytes)},
 		{.Max_Header_List_Size, u32(s._config.limits.header_list_bytes)},
 		{},
@@ -2087,8 +2200,10 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					return result
 				}
 
+				// A stream's window passes the initial size by what reads grew it
+				// by (receive_stream_window), never more.
 				if tx.mode == .Local_ACK &&
-				   (window > i64(tx.original.initial_window_size) ||
+				   (window > i64(tx.original.initial_window_size) + runtime._receive_grown ||
 						   window < i64(tx.original.initial_window_size) - MAX_WINDOW_SIZE) {
 					result.error = control_internal_error()
 					return result
@@ -2240,7 +2355,6 @@ control_ping_end_guard :: proc(s: ^Connection_State) {
 }
 
 Credit_Source :: enum {
-	Receipt,
 	Padding,
 	Connection_Discard,
 	// No new credit: the connection or a stream returns what it holds
@@ -2256,7 +2370,6 @@ Credit_Phase :: enum {
 Credit_Transaction :: struct {
 	phase:                  Credit_Phase,
 	source:                 Credit_Source,
-	token:                  Data_Token,
 	stream:                 Stream_Handle,
 	wire_stream_id, amount: u32,
 	lifetime:               ^Stream_Lifetime,
@@ -2267,7 +2380,6 @@ control_credit_active :: proc(s: ^Connection_State) -> bool {
 	return(
 		s._inbound._credit.phase != .Idle ||
 		s._inbound._discard_credit > 0 ||
-		s._events._credit_head >= 0 ||
 		s._inbound._held_sweep \
 	)
 }
@@ -2338,7 +2450,7 @@ control_connection_due :: proc(s: ^Connection_State) -> bool {
 
 // Whether a stream's held credit is due (control_credit_due).
 control_stream_due :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> bool {
-	window := i64(s._local_settings._acknowledged.initial_window_size)
+	window := receive_stream_window(s, runtime)
 
 	return control_credit_due(runtime._receive_held, runtime._receive_window, window, control_credit_frame(s))
 }
@@ -2418,18 +2530,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		}
 
 		if tx.phase == .Idle {
-			credit, available := events_credit_front(&s._events)
-
-			if available {
-				tx^ = {
-					phase          = .Connection_Update,
-					source         = .Receipt,
-					token          = credit.token,
-					stream         = credit.stream,
-					wire_stream_id = credit.wire_stream_id,
-					amount         = credit.octets,
-				}
-			} else if s._inbound._discard_credit > 0 {
+			if s._inbound._discard_credit > 0 {
 				tx^ = {
 					phase  = .Connection_Update,
 					source = .Connection_Discard,
@@ -2516,11 +2617,12 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					return result
 				}
 
-				// Credit only refunds charged DATA. This stronger bound also protects
-				// every ordered pending IW increase without scanning those records here.
-				acknowledged := s._local_settings._acknowledged.initial_window_size
+				// Credit only refunds charged DATA and the growth reads granted
+				// (receive_stream_window). This stronger bound also protects every
+				// ordered pending IW increase without scanning those records here.
+				window := receive_stream_window(s, runtime)
 
-				if runtime._receive_window + pending > i64(acknowledged) {
+				if runtime._receive_window + pending > window {
 					result.error = control_internal_error()
 					return result
 				}
@@ -2528,7 +2630,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				// Held until it reaches half the stream's window, or unread DATA
 				// crowds it (control_credit_due). A stream that ended needs none
 				// back: it no longer reaches this branch.
-				if control_credit_due(pending, runtime._receive_window, i64(acknowledged), control_credit_frame(s)) {
+				if control_credit_due(pending, runtime._receive_window, window, control_credit_frame(s)) {
 					payload: [4]u8
 					frame_put_u32(payload[:], 0, u32(pending))
 					error := control_enqueue_state(
@@ -2552,16 +2654,11 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 			tx.phase = .Commit
 		case .Commit:
-			source, token, amount, lifetime := tx.source, tx.token, tx.amount, tx.lifetime
+			source, amount, lifetime := tx.source, tx.amount, tx.lifetime
 			tx^ = {}
 			s._lifecycle.credit_served = true
-			// Clear transaction before receipt/lifetime callbacks can tear down owners.
-			if source == .Receipt {
-				if error := events_credit_advance(&s._events, token, amount); error.kind != .None {
-					result.error = control_internal_error()
-					return result
-				}
-			} else if source == .Connection_Discard {
+			// Clear transaction before lifetime callbacks can tear down owners.
+			if source == .Connection_Discard {
 				s._inbound._discard_credit -= u64(amount)
 				s._inbound._window_raise = false
 			}

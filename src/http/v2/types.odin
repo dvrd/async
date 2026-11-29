@@ -199,12 +199,33 @@ Limits :: struct {
 	// Tokens returned to unproductive_frames each time a stream completes
 	// normally (END_STREAM both ways), never above the limit. Zero returns none.
 	unproductive_refund:                                     int,
-	// Receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE)
-	// and for the connection. Zero means 65535. The effective value is at
-	// most retained_body_bytes and never below 65535 (see receive_window_effective).
+	// The connection's receive budget: its receive window, fixed, and so the
+	// most body octets its streams hold unread together, whatever the peer
+	// does. Zero means 65535. The effective value is at most
+	// retained_body_bytes and never below 65535 (see receive_window_effective):
+	// the peer may send 65535 octets before any SETTINGS, so a
+	// retained_body_bytes below 65535 does not lower what is received below
+	// it. What the streams' buffers allocate passes the budget by at most
+	// receive_buffer_slack.
 	// Consumed credit goes back in WINDOW_UPDATEs of half a window
 	// (control_credit_threshold), not one per DATA frame.
 	receive_window_bytes:                                    int,
+	// Receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE):
+	// what a stream the application has not read from may hold. Zero means
+	// 64 KiB (STREAM_RECEIVE_WINDOW): a multiple of 16384-octet frames, so a
+	// peer's DATA is not split at the window's edge, and 16 unread streams
+	// fill a 1 MiB budget. A stream opened before the peer acknowledged the
+	// SETTINGS starts at the protocol's 65535 and gets the octet at the
+	// acknowledgement. The effective value is at most the connection budget
+	// (see stream_receive_window_effective).
+	stream_receive_window_bytes:                             int,
+	// The window a stream grows to while the application reads it: each read
+	// returns its octets and grants as many more, until the stream's window
+	// reaches this. A stream never read keeps stream_receive_window_bytes;
+	// one that stops being read gets no more. Zero means a quarter of the
+	// connection budget. The effective value is at least the stream window and
+	// at most the connection budget (see stream_receive_window_max_effective).
+	stream_receive_window_max_bytes:                         int,
 }
 DEFAULT_LIMITS :: Limits {
 	frame_payload_bytes = 16384,
@@ -260,6 +281,14 @@ limits_validate :: proc(limits: Limits) -> Error {
 		return {kind = .Invalid_Config}
 	}
 
+	if limits.stream_receive_window_bytes < 0 || limits.stream_receive_window_bytes > int(MAX_WINDOW_SIZE) {
+		return {kind = .Invalid_Config}
+	}
+
+	if limits.stream_receive_window_max_bytes < 0 || limits.stream_receive_window_max_bytes > int(MAX_WINDOW_SIZE) {
+		return {kind = .Invalid_Config}
+	}
+
 	for count in ([3]int{limits.pending_settings, limits.continuation_frames, limits.work_per_feed}) {
 		if count < 1 || count > MAX_LOCAL_ITEMS {
 			return {kind = .Invalid_Config}
@@ -298,6 +327,30 @@ receive_window_effective :: proc(limits: Limits) -> i64 {
 		window = min(window, i64(limits.retained_body_bytes))
 	}
 	return max(window, INITIAL_WINDOW_SIZE)
+}
+// The stream receive window when Limits.stream_receive_window_bytes is zero.
+STREAM_RECEIVE_WINDOW :: 64 * 1024
+
+// The receive window advertised per stream (SETTINGS_INITIAL_WINDOW_SIZE):
+// stream_receive_window_bytes, or STREAM_RECEIVE_WINDOW when it is zero;
+// never more than the connection budget (receive_window_effective).
+stream_receive_window_effective :: proc(limits: Limits) -> i64 {
+	window := i64(limits.stream_receive_window_bytes)
+	if window == 0 {
+		window = STREAM_RECEIVE_WINDOW
+	}
+	return min(window, receive_window_effective(limits))
+}
+// The window a stream being read grows to: stream_receive_window_max_bytes,
+// or a quarter of the connection budget when it is zero; never below the
+// stream window, never above the connection budget.
+stream_receive_window_max_effective :: proc(limits: Limits) -> i64 {
+	connection := receive_window_effective(limits)
+	window := i64(limits.stream_receive_window_max_bytes)
+	if window == 0 {
+		window = connection / 4
+	}
+	return max(min(window, connection), stream_receive_window_effective(limits))
 }
 limits_resolve :: proc(input: Maybe(Limits)) -> (Limits, Error) {
 	limits := DEFAULT_LIMITS
@@ -357,10 +410,6 @@ Event_Token :: struct {
 	owner_id, generation: u64,
 	slot:                 u32,
 }
-Data_Token :: struct {
-	owner_id, generation: u64,
-	slot:                 u32,
-}
 Ready_Event :: struct {}
 Headers_Event :: struct {
 	stream:         Stream_Handle,
@@ -369,12 +418,14 @@ Headers_Event :: struct {
 	summary:        Header_Summary,
 	end_stream:     bool,
 }
+// DATA of a stream arrived: octets more of its body (padding excluded) wait
+// in the stream's receive buffer, read with connection_read. Consecutive DATA
+// of one stream may be folded into one event (octets adds up); end_stream says
+// the peer ended the stream with it.
 Data_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
-	data:           []u8,
-	flow_bytes:     u32,
-	consumption:    Data_Token,
+	octets:         u32,
 	end_stream:     bool,
 }
 Stream_End_Event :: struct {
@@ -442,20 +493,8 @@ Event_View :: struct {
 Queued_Event :: struct {
 	payload:    Event_Payload,
 	headers:    Headers_Owner,
-	data:       Incoming_Data,
 	generation: u64,
 	_lifetime:  ^Stream_Lifetime,
-}
-@(private)
-Data_Receipt :: struct {
-	lifetime:                           ^Stream_Lifetime,
-	stream:                             Stream_Handle,
-	wire_stream_id, remaining, pending: u32,
-	generation:                         u64,
-	next:                               int,
-	credit_prev, credit_next:           int,
-	credit_queued:                      bool,
-	active, finished:                   bool,
 }
 // Connection code serializes this stable owner. Tokens contain no raw owner
 // pointers. A borrowed front expires only on explicit release/take/destruction.
@@ -464,66 +503,35 @@ Event_State :: struct {
 	_owner_id:                                    u64,
 	_allocator:                                   mem.Allocator,
 	_slots:                                       []Queued_Event,
-	_receipts:                                    []Data_Receipt,
-	_head, _count, _receipt_free, _receipt_count: int,
-	_credit_head, _credit_tail:                   int,
+	_head, _count:                                int,
 	_borrowed:                                    bool,
 }
 Event_Stats :: struct {
-	capacity, count, receipt_capacity, receipts: int,
-	borrowed:                                    bool,
-}
-Data_Credit :: struct {
-	token:                  Data_Token,
-	stream:                 Stream_Handle,
-	wire_stream_id, octets: u32,
+	capacity, count: int,
+	borrowed:        bool,
 }
 
 events_init :: proc(
 	state: ^Event_State,
 	owner_id: u64,
-	capacity, receipt_capacity: int,
+	capacity: int,
 	allocator: mem.Allocator,
 ) -> Error {
 	if state == nil || state._self != nil {
 		return {kind = .Invalid_State}
 	}
-	if owner_id == 0 ||
-	   capacity < 1 ||
-	   capacity > MAX_LOCAL_ITEMS ||
-	   receipt_capacity < 0 ||
-	   receipt_capacity > MAX_LOCAL_ITEMS ||
-	   allocator.procedure == nil {
+	if owner_id == 0 || capacity < 1 || capacity > MAX_LOCAL_ITEMS || allocator.procedure == nil {
 		return {kind = .Invalid_Config}
 	}
 	slots, allocation := stream_metadata_allocate(Queued_Event, capacity, allocator)
 	if allocation != nil {
 		return {kind = .Allocation_Failed, allocation = allocation}
 	}
-	receipts, failed := stream_metadata_allocate(Data_Receipt, receipt_capacity, allocator)
-	if failed != nil {
-		delete(slots, allocator)
-		return {kind = .Allocation_Failed, allocation = failed}
-	}
-	for i in 0 ..< len(receipts) {
-		receipts[i].next = i + 1
-		receipts[i].credit_prev = -1
-		receipts[i].credit_next = -1
-	}
-	first := -1
-	if len(receipts) > 0 {
-		receipts[len(receipts) - 1].next = -1
-		first = 0
-	}
 	state^ = {
-		_self         = state,
-		_owner_id     = owner_id,
-		_allocator    = allocator,
-		_slots        = slots,
-		_receipts     = receipts,
-		_receipt_free = first,
-		_credit_head  = -1,
-		_credit_tail  = -1,
+		_self      = state,
+		_owner_id  = owner_id,
+		_allocator = allocator,
+		_slots     = slots,
 	}
 	return {}
 }
@@ -535,7 +543,7 @@ events_stats :: proc(state: ^Event_State) -> (Event_Stats, bool) {
 		return {}, false
 	}
 
-	return {len(state._slots), state._count, len(state._receipts), state._receipt_count, state._borrowed}, true
+	return {len(state._slots), state._count, state._borrowed}, true
 }
 @(private)
 events_valid :: proc(state: ^Event_State) -> bool {
@@ -575,6 +583,8 @@ events_enqueue :: proc(state: ^Event_State, payload: Event_Payload, lifetime: ^S
 			return {kind = .Invalid_Input}
 		}
 	case Headers_Event, Data_Event, Promise_Event:
+		// Header owners move with their events; DATA goes through
+		// events_enqueue_data.
 		return {kind = .Invalid_Input}
 	case:
 		return {kind = .Invalid_Input}
@@ -653,71 +663,63 @@ events_enqueue_headers :: proc(
 	state._count += 1
 	return {}
 }
-events_enqueue_data :: proc(state: ^Event_State, payload: Data_Event, owner: ^Incoming_Data) -> Error {
+// A DATA notification. It folds into the event at the tail of the queue when
+// that is an unborrowed Data_Event of the same stream that did not end it, so
+// a peer's many small frames take one slot.
+events_enqueue_data :: proc(state: ^Event_State, payload: Data_Event, lifetime: ^Stream_Lifetime = nil) -> Error {
+	if !events_valid(state) {
+		return {kind = .Invalid_State}
+	}
+	if payload.wire_stream_id == 0 || payload.wire_stream_id > MAX_STREAM_ID {
+		return {kind = .Invalid_Input}
+	}
+	if state._count > 0 {
+		tail := (state._head + state._count - 1) % len(state._slots)
+		borrowed := state._borrowed && tail == state._head
+		if queued, is_data := &state._slots[tail].payload.(Data_Event); is_data && !borrowed {
+			if queued.stream == payload.stream &&
+			   !queued.end_stream &&
+			   u64(queued.octets) + u64(payload.octets) <= u64(max(u32)) {
+				queued.octets += payload.octets
+				queued.end_stream = payload.end_stream
+				return {}
+			}
+		}
+	}
 	index, error := events_enqueue_index(state)
-
 	if error.kind != .None {
 		return error
 	}
-
-	if owner == nil || events_owner_alias(state, owner, size_of(Incoming_Data)) {
-		return {kind = .Invalid_Input}
-	}
-
-	data, valid := incoming_data_bytes(owner)
-
-	if !valid || owner.consumption != (Data_Token{}) {
-		return {kind = .Invalid_State}
-	}
-
-	if payload.wire_stream_id == 0 ||
-	   payload.wire_stream_id > MAX_STREAM_ID ||
-	   payload.flow_bytes > MAX_FRAME_SIZE ||
-	   u64(len(data)) > u64(payload.flow_bytes) {
-		return {kind = .Invalid_Input}
-	}
-
-	receipt_index := state._receipt_free
-
-	for receipt_index >= 0 && state._receipts[receipt_index].generation == max(u64) {
-		state._receipt_free = state._receipts[receipt_index].next
-		receipt_index = state._receipt_free
-	}
-
-	if receipt_index < 0 {
-		return {kind = .Limit_Exceeded}
-	}
-
-	lifetime, failure := incoming_data_lifetime_retain(owner)
-
+	retained, failure := stream_lifetime_retain(lifetime)
 	if failure.kind != .None {
 		return failure
 	}
-
-	receipt := &state._receipts[receipt_index]
-	state._receipt_free = receipt.next
-	receipt.generation += 1
-	receipt.active = true
-	receipt.finished = false
-	receipt.stream = payload.stream
-	receipt.wire_stream_id = payload.wire_stream_id
-	receipt.remaining = u32(len(data))
-	receipt.pending = 0
-	receipt.lifetime = lifetime
-	events_credit_add(state, receipt_index, payload.flow_bytes - u32(len(data)))
-	state._receipt_count += 1
-	selected := payload
-	selected.data = data
-	selected.consumption = {state._owner_id, receipt.generation, u32(receipt_index)}
-	owner.consumption = selected.consumption
 	slot := &state._slots[index]
 	slot.generation += 1
-	slot.payload = selected
-	slot.data = owner^
-	owner^ = {}
+	slot.payload = payload
+	slot._lifetime = retained
 	state._count += 1
 
 	return {}
+}
+// Whether events_enqueue_data has room for a DATA notification of octets
+// of stream: a free slot, or a tail event it folds into (on the same terms,
+// the octets' sum included).
+events_data_room :: proc(state: ^Event_State, stream: Stream_Handle, octets: u32) -> bool {
+	if !events_valid(state) {
+		return false
+	}
+	if state._count > 0 {
+		tail := (state._head + state._count - 1) % len(state._slots)
+		borrowed := state._borrowed && tail == state._head
+		if queued, is_data := state._slots[tail].payload.(Data_Event); is_data && !borrowed {
+			if queued.stream == stream && !queued.end_stream && u64(queued.octets) + u64(octets) <= u64(max(u32)) {
+				return true
+			}
+		}
+	}
+	_, error := events_enqueue_index(state)
+	return error.kind == .None
 }
 events_poll :: proc(state: ^Event_State) -> (Event_View, bool) {
 	if !events_valid(state) || state._borrowed || state._count == 0 {
@@ -780,34 +782,9 @@ events_headers_take :: proc(state: ^Event_State, token: Event_Token, destination
 
 	return {}
 }
-events_data_take :: proc(state: ^Event_State, token: Event_Token, destination: ^Incoming_Data) -> Error {
-	if !events_front_matches(state, token) {
-		return {kind = .Invalid_State}
-	}
-
-	if destination == nil || destination._pool != nil {
-		return {kind = .Invalid_Input}
-	}
-
-	if events_owner_alias(state, destination, size_of(Incoming_Data)) {
-		return {kind = .Overlapping_Buffers}
-	}
-
-	slot := &state._slots[state._head]
-
-	if slot.data._pool == nil {
-		return {kind = .Invalid_State}
-	}
-
-	event := events_pop(state)
-	destination^ = event.data
-	stream_lifetime_release(&event._lifetime)
-
-	return {}
-}
 // Ends the borrow events_poll took and leaves the event at the head of the
-// queue: nothing is popped, no owner is destroyed and no DATA credit is
-// returned. The next poll yields the same event under the same token.
+// queue: nothing is popped and no owner is destroyed. The next poll yields
+// the same event under the same token.
 events_defer :: proc(state: ^Event_State, token: Event_Token) -> Error {
 	if !events_front_matches(state, token) {
 		return {kind = .Invalid_State}
@@ -822,208 +799,15 @@ events_release :: proc(state: ^Event_State, token: Event_Token) -> Error {
 		return {kind = .Invalid_State}
 	}
 
-	slot := &state._slots[state._head]
-	lifetime: ^Stream_Lifetime
-
-	if slot.data._pool != nil {
-		receipt, index := events_receipt(state, slot.data.consumption)
-
-		if receipt != nil && !receipt.finished {
-			events_credit_add(state, index, receipt.remaining)
-			receipt.remaining = 0
-			receipt.finished = true
-			lifetime = events_receipt_recycle(state, index)
-		}
-	}
-
 	event := events_pop(state)
 	// Every state mutation precedes physical callbacks; they may destroy/free the
 	// Event_State or its Connection header. No state access follows this point.
 	_ = headers_owner_destroy(&event.headers)
-	incoming_data_destroy(&event.data)
-	stream_lifetime_release(&lifetime)
 	stream_lifetime_release(&event._lifetime)
 
 	return {}
 }
 
-// Numeric DATA credit is separate from physical owner disposal. These methods
-// do not update windows or emit frames. The host validates stream state and
-// commits actual WINDOW_UPDATE bytes before acknowledging pending credit.
-events_consume :: proc(state: ^Event_State, token: Data_Token, octets: u32) -> Error {
-	receipt, index := events_receipt(state, token)
-
-	if receipt == nil || receipt.finished {
-		return {kind = .Invalid_State}
-	}
-
-	if octets > receipt.remaining {
-		return {kind = .Invalid_Input}
-	}
-
-	receipt.remaining -= octets
-	events_credit_add(state, index, octets)
-
-	if receipt.remaining == 0 {
-		receipt.finished = true
-	}
-
-	lifetime := events_receipt_recycle(state, index)
-	stream_lifetime_release(&lifetime)
-
-	return {}
-}
-events_discard :: proc(state: ^Event_State, token: Data_Token) -> Error {
-	receipt, index := events_receipt(state, token)
-
-	if receipt == nil || receipt.finished {
-		return {kind = .Invalid_State}
-	}
-
-	events_credit_add(state, index, receipt.remaining)
-	receipt.remaining = 0
-	receipt.finished = true
-	lifetime := events_receipt_recycle(state, index)
-	stream_lifetime_release(&lifetime)
-
-	return {}
-}
-events_credit_front :: proc(state: ^Event_State) -> (Data_Credit, bool) {
-	if !events_valid(state) {
-		return {}, false
-	}
-
-	index := state._credit_head
-
-	if index < 0 {
-		return {}, false
-	}
-
-	receipt := &state._receipts[index]
-	assert(receipt.active && receipt.credit_queued && receipt.pending > 0)
-
-	return {
-			{state._owner_id, receipt.generation, u32(index)},
-			receipt.stream,
-			receipt.wire_stream_id,
-			receipt.pending,
-		},
-		true
-}
-events_credit_advance :: proc(state: ^Event_State, token: Data_Token, octets: u32) -> Error {
-	receipt, index := events_receipt(state, token)
-
-	if receipt == nil {
-		return {kind = .Invalid_State}
-	}
-
-	if octets == 0 || octets > receipt.pending {
-		return {kind = .Invalid_Input}
-	}
-
-	receipt.pending -= octets
-	events_credit_unlink(state, index)
-	// A partial snapshot rotates behind existing pending owners. New consumption
-	// coalesces in place; a hot receipt cannot monopolize the pending head.
-	if receipt.pending > 0 {
-		events_credit_link(state, index)
-	}
-
-	lifetime := events_receipt_recycle(state, index)
-	stream_lifetime_release(&lifetime)
-
-	return {}
-}
-@(private)
-events_receipt :: proc(state: ^Event_State, token: Data_Token) -> (^Data_Receipt, int) {
-	if !events_valid(state) || token.owner_id != state._owner_id || u64(token.slot) >= u64(len(state._receipts)) {
-		return nil, 0
-	}
-
-	receipt := &state._receipts[token.slot]
-
-	if !receipt.active || receipt.generation != token.generation {
-		return nil, 0
-	}
-
-	return receipt, int(token.slot)
-}
-@(private)
-events_receipt_recycle :: proc(state: ^Event_State, index: int) -> ^Stream_Lifetime {
-	receipt := &state._receipts[index]
-
-	if !receipt.finished || receipt.pending != 0 {
-		return nil
-	}
-
-	assert(!receipt.credit_queued)
-	lifetime, generation := receipt.lifetime, receipt.generation
-	receipt^ = {
-		generation  = generation,
-		next        = state._receipt_free,
-		credit_prev = -1,
-		credit_next = -1,
-	}
-
-	state._receipt_free = index
-	state._receipt_count -= 1
-
-	return lifetime
-}
-
-@(private)
-events_credit_add :: proc(state: ^Event_State, index: int, octets: u32) {
-	if octets == 0 {
-		return
-	}
-
-	receipt := &state._receipts[index]
-	assert(octets <= MAX_FRAME_SIZE - receipt.pending)
-
-	if receipt.pending == 0 {
-		events_credit_link(state, index)
-	}
-
-	receipt.pending += octets
-}
-@(private)
-events_credit_link :: proc(state: ^Event_State, index: int) {
-	receipt := &state._receipts[index]
-	assert(!receipt.credit_queued)
-	receipt.credit_prev = state._credit_tail
-	receipt.credit_next = -1
-	receipt.credit_queued = true
-
-	if state._credit_tail >= 0 {
-		state._receipts[state._credit_tail].credit_next = index
-	} else {
-		state._credit_head = index
-	}
-
-	state._credit_tail = index
-}
-@(private)
-events_credit_unlink :: proc(state: ^Event_State, index: int) {
-	receipt := &state._receipts[index]
-	assert(receipt.credit_queued)
-	previous, next := receipt.credit_prev, receipt.credit_next
-
-	if previous >= 0 {
-		state._receipts[previous].credit_next = next
-	} else {
-		state._credit_head = next
-	}
-
-	if next >= 0 {
-		state._receipts[next].credit_prev = previous
-	} else {
-		state._credit_tail = previous
-	}
-
-	receipt.credit_prev = -1
-	receipt.credit_next = -1
-	receipt.credit_queued = false
-}
 events_destroy :: proc(state: ^Event_State) -> Error {
 	if !events_valid(state) {
 		return {}
@@ -1033,23 +817,16 @@ events_destroy :: proc(state: ^Event_State) -> Error {
 		return {kind = .Invalid_State}
 	}
 
-	slots, receipts, head, count, allocator :=
-		state._slots, state._receipts, state._head, state._count, state._allocator
+	slots, head, count, allocator := state._slots, state._head, state._count, state._allocator
 	state^ = {}
 
 	for offset in 0 ..< count {
 		index := (head + offset) % len(slots)
 		event := &slots[index]
 		_ = headers_owner_destroy(&event.headers)
-		incoming_data_destroy(&event.data)
 		stream_lifetime_release(&event._lifetime)
 	}
 
-	for &receipt in receipts {
-		stream_lifetime_release(&receipt.lifetime)
-	}
-
-	delete(receipts, allocator)
 	delete(slots, allocator)
 
 	return {}
@@ -1072,10 +849,10 @@ connection_event_release :: proc(c: ^Connection, token: Event_Token) -> Error {
 
 	return events_release(&c._state._events, token)
 }
-// Puts a polled event back. A driver that cannot accept the event yet (a full
-// tunnel, say) defers it instead of holding the borrow across turns: the peer
-// stays back-pressured because the event's DATA credit is still withheld, and
-// the next connection_poll returns the same event. Events behind it wait too.
+// Puts a polled event back: the next connection_poll returns the same event,
+// and the events behind it wait. A DATA event never needs deferring: its
+// octets wait in the stream's receive buffer, which the stream's window
+// bounds, until connection_read takes them.
 connection_event_defer :: proc(c: ^Connection, token: Event_Token) -> Error {
 	if !connection_valid(c) || c._busy {
 		return {kind = .Invalid_State}
@@ -1089,13 +866,6 @@ connection_headers_take :: proc(c: ^Connection, token: Event_Token, destination:
 	}
 
 	return events_headers_take(&c._state._events, token, destination)
-}
-connection_data_take :: proc(c: ^Connection, token: Event_Token, destination: ^Incoming_Data) -> Error {
-	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
-	}
-
-	return events_data_take(&c._state._events, token, destination)
 }
 
 @(private)
@@ -1128,8 +898,7 @@ events_owner_alias :: proc(state: ^Event_State, pointer: rawptr, size: int) -> b
 
 	return(
 		bytes.alias(source, mem.byte_slice(state, size_of(Event_State))) ||
-		bytes.alias(source, mem.byte_slice(raw_data(state._slots), len(state._slots) * size_of(Queued_Event))) ||
-		bytes.alias(source, mem.byte_slice(raw_data(state._receipts), len(state._receipts) * size_of(Data_Receipt))) \
+		bytes.alias(source, mem.byte_slice(raw_data(state._slots), len(state._slots) * size_of(Queued_Event))) \
 	)
 }
 @(private)

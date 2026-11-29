@@ -63,6 +63,31 @@ The network parsers have seeded mutation tests (`fuzz_test.odin` and `*_fuzz_tes
 
 A directory under `tests/` that holds `*_test.odin` files but belongs to no suite fails `task test:odin` instead of silently never running; add its package to `MODULE_OWNERS`.
 
+## HTTP/3 client against faulty servers
+
+Saba once ran its binary as an HTTP/3 client against faulty aioquic servers. Those cases tested this library's client, so Saba dropped them (its commit 5328934) and they live in `tests/http/v3/` instead, in Odin and without new dependencies. The faulty server is one of three kinds:
+
+- **Relay**: the package's listener behind a UDP relay that runs on the listener's own thread, between two `listener_step` calls, so it can read the connection's keys without a race. It seals packets of its own with the server's keys, holds, reorders or rewrites datagrams, and reads the client's packets with the server's keys.
+- **Scripted listener**: the listener, with a request handler or a per-step hook that writes what the listener never would: raw frames on its control or request stream, rewritten SETTINGS, PINGs queued on the connection.
+- **Scripted server**: the library's TLS server handshake and packet protection run by hand (`client_parameters_test.odin`), for faults inside the TLS flight that no relay can change.
+
+| Former case | The server does | The client must | Test |
+| --- | --- | --- | --- |
+| handshake empty, nonminimal, appclose, ack-unsent, ack-malformed, crypto-truncated, crypto-overflow, crypto-resource, close-truncated | sends a Handshake packet with that payload ahead of its ServerHello (relay) | close with the case's QUIC code (0x0a, 0x07 or 0x0d, RFC 9000 sections 12.4, 19, 7.5), no request sent | `h3_client_handshake_faults` |
+| handshake close-valid | sends a CRYPTO byte, a valid CONNECTION_CLOSE and a stray byte (relay) | fail without answering (draining, RFC 9000 section 10.2.2) | `h3_client_handshake_faults` |
+| handshake bad-tag, invalid-initial, sparse-crypto | prepends a forged-tag Handshake packet, an Initial from a foreign source CID, or 33 one-byte CRYPTO gaps (relay) | complete; acknowledge the gapped packet | `h3_client_handshake_faults` |
+| handshake padding-only, ack-only | sends a PADDING-only Handshake or an ACK-only Initial packet and holds its flight 400 ms (relay) | not acknowledge it while nothing else is owed (RFC 9000 section 13.2.1), then complete | `h3_client_does_not_acknowledge_non_eliciting_handshake_packets` |
+| conformance vn-ignore, vn-abort | sends Version Negotiation packets (relay) | ignore a foreign CID or a list with v1; abort with "version negotiation" otherwise (RFC 9000 section 6.2) | `h3_client_conformance_relay` |
+| conformance coalesce | re-sends Initial and Handshake packets coalesced and in front of 1-RTT (relay) | complete | `h3_client_conformance_relay` |
+| conformance invalid-server, invalid-server-limit | sends ack_delay_exponent 21, or a 1200-byte unknown parameter (scripted server) | close with 0x08 or 0x0d, "transport parameters" (RFC 9000 section 18.2) | `h3_client_rejects_invalid_server_transport_parameters` |
+| conformance zero-server-cid | uses a zero-length connection ID | complete | not covered: neither kind of server can serve a request on one |
+| idle client-pool | negotiates 400 ms idle | report it, and reconnect after it (RFC 9000 section 10.1) | `h3_client_pool_reports_and_honours_the_negotiated_idle_timeout` |
+| idle client-authenticated | holds a response past the idle period, sending PINGs (scripted listener) | stay connected and reuse the connection | `h3_client_stays_alive_on_server_pings_past_the_idle_timeout` |
+| connect server | serves RFC 9220 websockets | open, echo, close and cancel tunnels | `e2e_four_tunnels_then_a_fifth`, `e2e_tunnel_half_close_and_reset_each_way`, `ws_h3_facade_client_against_facade_server` (the listener, well-behaved) |
+| connect no-connect, invalid-setting | leaves out SETTINGS_ENABLE_CONNECT_PROTOCOL, or sets it to 2 (scripted listener) | send no CONNECT; for 2, close with H3_SETTINGS_ERROR (RFC 9220 section 3) | `h3_client_connect_needs_the_server_setting` |
+| shutdown reject, wrong-id, increasing, trailing, decreasing, graceful | writes raw GOAWAY frames (scripted listener); the client drains | report a rejected POST without replaying it; close with H3_ID_ERROR or H3_FRAME_ERROR; keep the lowest id; end with H3_NO_ERROR (RFC 9114 section 5.2) | `h3_client_goaway_faults` |
+| trailers client-bad | sends a response trailer with content-length (scripted listener) | fail that request only (RFC 9114 section 4.1.2) | `h3_client_rejects_content_length_in_trailers` |
+
 ## Modules
 
 `src/tls`, `src/quic`, `src/http`, `src/websocket` and `src/compress` are imported as `shared:async/<module>`, and the budget packages `budget` and `owned` are tested beside them. Run one with `task test:odin -- --package tls`, a subpackage with `--package tls/credentials`, and pass compiler flags after a second `--`.

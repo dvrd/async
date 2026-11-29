@@ -33,6 +33,8 @@ h2_server_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.response_timeout, 5 * time.Second)
 	testing.expect_value(t, config.idle_timeout, H2_DEFAULT_IDLE_TIMEOUT)
 	testing.expect_value(t, config.body_timeout, H2_DEFAULT_BODY_TIMEOUT)
+	testing.expect_value(t, config.body_min_rate, H2_DEFAULT_BODY_MIN_RATE)
+	testing.expect_value(t, config.body_rate_grace, H2_DEFAULT_BODY_RATE_GRACE)
 	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
 	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, config.limits, limits)
@@ -48,6 +50,7 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{idle_timeout = -time.Second},
 			{settings_timeout = -time.Second},
 			{body_timeout = -time.Second},
+			{body_rate_grace = -time.Second},
 			{response_timeout = -time.Second},
 			{max_request_body_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
@@ -470,14 +473,33 @@ h2_pool_answer :: proc(p: ^H2_Pool_Peer) {
 }
 
 // Frames the queued output, writes up to budget octets of it, and feeds the
-// peer's answers.
+// peer's answers. The events they raise (PING acknowledgements) are released
+// as the facade's pump (h2_driver_pump) releases them: an event queue left
+// full stops the feed (Backpressure, Events), so the acknowledgements that end
+// the closed streams' grace are never read, and the lifecycle commands that
+// wait for them hold every stream's DATA (_mandatory_holds). A simulation of
+// 100 streams that did not release them stopped with the send pool full (64
+// chunks), four PINGs unacknowledged and the event queue full of
+// Ping_Ack_Events.
 h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
 	defer {
 		h2_pool_answer(p)
-		if p.at < len(p.inbox) {
+		for p.at < len(p.inbox) {
 			fed := http2.connection_feed(c, p.inbox[p.at:], 1 << 20)
 			assert(fed.error.kind == .None)
 			p.at += fed.consumed
+			released := 0
+			for {
+				view, ok := http2.connection_poll(c)
+				if !ok {
+					break
+				}
+				assert(http2.connection_event_release(c, view.token).kind == .None)
+				released += 1
+			}
+			if fed.consumed == 0 && released == 0 {
+				break
+			}
 		}
 	}
 	written := 0
@@ -676,4 +698,21 @@ h2_send_gate_keeps_room_for_every_stream :: proc(t: ^testing.T) {
 	for result in ([3]H2_Pool_Result{one, ahead, gate}) {
 		testing.expect_value(t, result.room_refused, 0)
 	}
+}
+
+// 100 streams, the server's default stream limit, against the 64-chunk pool:
+// more streams than chunks, so a stream waits for a chunk another stream's
+// written frame gives back. Every stream finishes under one chunk per stream
+// and under the gate, and the gate takes no more rounds.
+@(test)
+h2_send_pool_serves_more_streams_than_chunks :: proc(t: ^testing.T) {
+	one := h2_pool_simulate(.One, 100)
+	gate := h2_pool_simulate(.Gate, 100)
+	log.infof("one chunk per stream: %v", one)
+	log.infof("the gate: %v", gate)
+	testing.expect(t, one.finished, "one chunk per stream did not finish")
+	testing.expect(t, gate.finished, "the gate did not finish")
+	testing.expect(t, gate.rounds <= one.rounds, "the gate took more rounds")
+	testing.expect_value(t, one.room_refused, 0)
+	testing.expect_value(t, gate.room_refused, 0)
 }

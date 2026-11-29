@@ -43,13 +43,13 @@ Stream_Lifecycle :: struct {
 	command_lifetime:                                             ^Stream_Lifetime,
 	reset:                                                        Lifecycle_Reset,
 	outcome:                                                      Lifecycle_Outcome,
+	// receipts_done: the stream holds no received DATA any more
+	// (lifecycle_receipt_step).
 	close_pending, mandatory_hold, receipts_done, active_command: bool,
-	receipt_cursor:                                               int,
 	close_wire_watermark:                                         u64,
 }
 Lifecycle_Disposal :: struct {
 	headers:        Headers_Owner,
-	data:           Incoming_Data,
 	body:           owned.Chunk,
 	buffer:         Owned_Buffer,
 	lifetimes:      [4]^Stream_Lifetime,
@@ -84,7 +84,6 @@ lifecycle_disposal_pending :: proc(s: ^Connection_State) -> bool {
 	return(
 		d.lifetime_count > 0 ||
 		d.headers._pool != nil ||
-		d.data._pool != nil ||
 		owned.valid(&d.body) ||
 		owned.valid(&d.buffer.chunk) ||
 		d.retirement != nil \
@@ -101,7 +100,6 @@ lifecycle_disposal_destroy :: proc(owner: ^Lifecycle_Disposal) {
 	owner^ = {}
 	owned.destroy(&d.body)
 	owned_buffer_destroy(&d.buffer)
-	incoming_data_destroy(&d.data)
 	_ = headers_owner_destroy(&d.headers)
 
 	for i in 0 ..< d.lifetime_count {
@@ -128,15 +126,6 @@ lifecycle_defer_headers :: proc(s: ^Connection_State, owner: ^Headers_Owner) {
 
 	assert(s._lifecycle.disposal.headers._pool == nil)
 	s._lifecycle.disposal.headers = owner^
-	owner^ = {}
-}
-lifecycle_defer_data :: proc(s: ^Connection_State, owner: ^Incoming_Data) {
-	if owner == nil || owner._pool == nil {
-		return
-	}
-
-	assert(s._lifecycle.disposal.data._pool == nil)
-	s._lifecycle.disposal.data = owner^
 	owner^ = {}
 }
 lifecycle_defer_chunk :: proc(s: ^Connection_State, owner: ^owned.Chunk) {
@@ -300,7 +289,6 @@ lifecycle_reset_accept :: proc(
 		s._lifecycle.pending_commands += 1
 	}
 	life.close_pending = true
-	life.receipt_cursor = 0
 	life.receipts_done = false
 	s._send.wake = true
 	if remote &&
@@ -376,8 +364,10 @@ lifecycle_parser_uses :: proc(s: ^Connection_State, handle: Stream_Handle) -> bo
 	return r._selected_handle == handle && r._phase == .Data
 }
 
-// Examining one receipt is one unit, including inactive/unrelated entries.
-// The aggregate protects the existing receipt recycle path from final disposal.
+// What a closed stream still holds unread: a stream that ended cleanly
+// keeps its octets until the application reads them (it waits, .Events); a
+// reset, an outcome or an abort drops them and returns their connection
+// credit (receive_buffer_drop). receipts_done records that it holds none.
 lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Receive_Step {
 	life := &runtime._lifecycle
 
@@ -385,32 +375,17 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 		return {}
 	}
 
-	if s._events._receipt_count == 0 &&
-	   (s._inbound._credit.phase == .Idle || s._inbound._credit.stream != runtime._handle) {
-		life.receipts_done = true
-		return {work_used = 1}
-	}
+	buffer := &runtime._receive_buffer
 
-	if life.receipt_cursor < len(s._events._receipts) {
-		at := life.receipt_cursor
-		receipt := &s._events._receipts[at]
-
-		if receipt.active && receipt.stream == runtime._handle {
-			if !receipt.finished {
-				if !life.reset.accepted && !life.outcome.pending && !life.outcome.emitted && !s._lifecycle.aborted {
-					return {status = .Backpressure, reason = .Events}
-				}
-
-				error := events_discard(&s._events, {s._events._owner_id, receipt.generation, u32(at)})
-				assert(error.kind == .None)
-				return {work_used = 1, status = .Yield}
-			}
-
-			// Feed/control credit serialization can progress while this cursor waits.
-			return {status = .Backpressure, reason = .Control}
+	if buffer._bytes > 0 || buffer._allocated > 0 {
+		if buffer._bytes > 0 && !life.reset.accepted && !life.outcome.pending && !life.outcome.emitted && !s._lifecycle.aborted {
+			return {status = .Backpressure, reason = .Events}
 		}
 
-		life.receipt_cursor += 1
+		if error := receive_buffer_drop(s, runtime); error.kind != .None {
+			return {work_used = 1, error = error}
+		}
+
 		return {work_used = 1, status = .Yield}
 	}
 
@@ -421,6 +396,17 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 	life.receipts_done = true
 
 	return {work_used = 1}
+}
+
+// Whether any stream holds received DATA the application has not read.
+lifecycle_unread_any :: proc(s: ^Connection_State) -> bool {
+	for runtime in s._runtime {
+		if runtime != nil && runtime._receive_buffer._bytes > 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 lifecycle_barrier :: proc(s: ^Connection_State) -> Error {
@@ -890,8 +876,7 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 			cutoff  = state.goaway_cutoff,
 		}
 		life.close_pending = true
-		life.receipt_cursor = 0
-		life.receipts_done = false
+			life.receipts_done = false
 		if !life.active_command {
 			life.active_command = true
 			state.pending_commands += 1
@@ -1124,7 +1109,6 @@ connection_abort :: proc(c: ^Connection, cause: Error = {kind = .Closed}) -> Err
 	lifecycle_defer_lifetime(s, &s._inbound._header_input.primary_lifetime)
 	lifecycle_defer_lifetime(s, &s._inbound._header_input.related_lifetime)
 	s._inbound._header_input = {}
-	lifecycle_defer_chunk(s, &s._inbound._pending_body)
 	control_settings_cancel(s)
 
 	if s._inbound._credit.lifetime != nil {
@@ -1190,36 +1174,18 @@ lifecycle_abort_stream :: proc(s: ^Connection_State, handle: Stream_Handle, runt
 
 		_, error := stream_map_step(&s._streams, handle, .Receive_Reset)
 		assert(error.kind == .None)
-		life.receipt_cursor = 0
-		life.receipts_done = false
+			life.receipts_done = false
 		life.close_pending = true
 		lifecycle_unhold(s, runtime)
 		return {work_used = 1, status = .Yield}
 	}
 
-	if life.receipt_cursor < len(s._events._receipts) {
-		at := life.receipt_cursor
-		life.receipt_cursor += 1
-		receipt := &s._events._receipts[at]
-
-		if receipt.active && receipt.stream == handle {
-			// Only a receipt with credit waiting is on the credit list; one
-			// for DATA the application never consumed is not.
-			if receipt.credit_queued {
-				events_credit_unlink(&s._events, at)
-			}
-
-			receipt.remaining = 0
-			receipt.pending = 0
-			receipt.finished = true
-			reference := events_receipt_recycle(&s._events, at)
-			lifecycle_defer_lifetime(s, &reference)
-		}
-
+	if !life.receipts_done {
+		// The connection is aborted: no credit goes back.
+		_ = receive_buffer_clear(s, &runtime._receive_buffer)
+		life.receipts_done = true
 		return {work_used = 1, status = .Yield}
 	}
-
-	life.receipts_done = true
 
 	if runtime._lifetime != nil || life.command_lifetime != nil {
 		lifecycle_defer_lifetime(s, &runtime._lifetime)
@@ -1336,7 +1302,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			   s._streams._reserved == 0 &&
 			   s._output._count == 0 &&
 			   s._events._count == 0 &&
-			   s._events._receipt_count == 0 &&
+			   !lifecycle_unread_any(s) &&
 			   !s._inbound._block._active {
 				s._lifecycle.shutdown.phase = .Complete
 			}
@@ -1434,7 +1400,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			s._lifecycle.sweep_quiescent = false
 		}
 
-		if s._lifecycle.aborted && runtime._lifecycle.receipt_cursor < len(s._events._receipts) {
+		if s._lifecycle.aborted && !runtime._lifecycle.receipts_done {
 			s._lifecycle.sweep_quiescent = false
 		}
 
@@ -1539,10 +1505,9 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		return {kind = .Invalid_State}
 	}
 
-	for &receipt in s._events._receipts {
-		if receipt.active && receipt.stream == handle {
-			return {kind = .Invalid_State}
-		}
+	// The application reads, or drops (connection_read_drop), what it holds.
+	if runtime._receive_buffer._bytes > 0 {
+		return {kind = .Invalid_State}
 	}
 
 	if s._inbound._credit.phase != .Idle && s._inbound._credit.stream == handle {
@@ -1606,7 +1571,9 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	runtime._receive_message = {}
 	runtime._send_window = 0
 	runtime._receive_window = 0
+	_ = receive_buffer_clear(s, &runtime._receive_buffer)
 	runtime._receive_held = 0
+	runtime._receive_grown = 0
 	s._send.wake = true
 	c._busy = false
 	stream_retirement_release(&witness)
@@ -1931,7 +1898,6 @@ Incoming_Data :: struct {
 	_pool:       ^Detached_Pool,
 	_slot:       u32,
 	_generation: u64,
-	consumption: Data_Token,
 }
 
 detached_pool_create :: proc(

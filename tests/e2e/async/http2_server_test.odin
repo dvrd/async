@@ -49,6 +49,9 @@ H2E_Route :: enum {
 	Refused,
 	// A tunnel whose step only asks for wake-ups (h2_tunnel_wake_at).
 	Timer,
+	// /echo with the minimum-rate rule turned off for the request
+	// (h2_request_body_min_rate), as a streaming body needs.
+	Nolimit,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -163,6 +166,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Hello
 	case "/echo":
 		return .Echo
+	case "/nolimit":
+		return .Nolimit
 	case "/big":
 		return .Big
 	case "/endless":
@@ -507,9 +512,12 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			async.h2_server_shutdown(server, async.deadline_after(app.r, 2 * time.Second))
 		}
 		_ = h2e_submit(q, 6, transmute([]u8)string("hello\n"))
-	case .Echo, .Drain:
+	case .Echo, .Drain, .Nolimit:
 		if q.route == .Drain {
 			intrinsics.atomic_store(&app.drain_open, true)
+		}
+		if q.route == .Nolimit {
+			_ = async.h2_request_body_min_rate(server, request.id, -1)
 		}
 		if !q.responded {
 			if !h2e_read_body(server, request, q) {
@@ -919,8 +927,18 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 			}
 		case http2.Data_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {
-				append(&st.data, ..value.data)
+				// The octets wait in the stream's buffer until read.
+				chunk: [16384]u8
+				for {
+					n, _ := http2.connection_read(&cl.c, value.stream, chunk[:])
+					if n == 0 {
+						break
+					}
+					append(&st.data, ..chunk[:n])
+				}
 				st.ended = st.ended || value.end_stream
+			} else {
+				_ = http2.connection_read_drop(&cl.c, value.stream)
 			}
 		case http2.Stream_End_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {
@@ -958,7 +976,9 @@ h2e_client_pump :: proc(cl: ^H2E_Client) {
 		}
 		n, error := net.send_tcp(cl.socket, view.bytes)
 		if error != .None {
-			_ = http2.connection_output_advance(&cl.c, view.token, 0)
+			// A partial write reports its octets with the error: advance by
+			// them, or they would be sent twice.
+			_ = http2.connection_output_advance(&cl.c, view.token, max(n, 0))
 			// The server's last frames may still wait to be read: a failed
 			// send ends the writing only.
 			if error != .Would_Block {
@@ -1274,7 +1294,7 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 			break
 		}
 		n, error := net.send_tcp(cl.socket, view.bytes)
-		_ = http2.connection_output_advance(&cl.c, view.token, n if error == .None else 0)
+		_ = http2.connection_output_advance(&cl.c, view.token, max(n, 0))
 		if error != .None {
 			break
 		}

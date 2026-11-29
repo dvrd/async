@@ -48,6 +48,10 @@ import signal_api "signal"
 // - work_per_feed 32768 (128): one feed takes a whole 16 KiB read and its
 //   frames, so the task does not yield back for every few frames.
 // - unproductive_frames 200 (256): Saba's burst, refilled at 50 tokens a second.
+// - The receive budget is 1 MiB per connection (receive_window_bytes and
+//   retained_body_bytes): what all its requests hold unread together. A
+//   stream starts with a 64 KiB window and grows to 256 KiB, a quarter of
+//   the budget, while its handler reads (stream_receive_window_max_bytes).
 H2_SERVER_DEFAULT_LIMITS :: H2_Limits {
 	frame_payload_bytes  = 16384,
 	streams              = 100,
@@ -76,6 +80,11 @@ H2_DEFAULT_INFORMATIONAL :: 7
 H2_DEFAULT_SETTINGS_TIMEOUT :: 10 * time.Second
 H2_DEFAULT_IDLE_TIMEOUT :: 5 * time.Second
 H2_DEFAULT_BODY_TIMEOUT :: 30 * time.Second
+// The minimum-progress rule for request bodies (H2_Server_Config.body_min_rate,
+// body_rate_grace): Apache's mod_reqtimeout defaults, 500 octets a second
+// after 20 seconds.
+H2_DEFAULT_BODY_MIN_RATE :: 500
+H2_DEFAULT_BODY_RATE_GRACE :: 20 * time.Second
 H2_DEFAULT_RESPONSE_TIMEOUT :: 5 * time.Second
 
 // Settings for one HTTP/2 server connection. Zero values select the defaults
@@ -115,9 +124,33 @@ H2_Server_Config :: struct {
 	// acknowledged the server's SETTINGS after this long. Zero is
 	// H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
-	// Reset a request whose body has not moved for this long. Zero is
-	// H2_DEFAULT_BODY_TIMEOUT.
+	// Reset a request whose body has not moved for this long while its
+	// handler has not answered. Zero is H2_DEFAULT_BODY_TIMEOUT. The
+	// handler's reads move it, and DATA does while the request holds nothing
+	// unread before it: a request the handler leaves unread is reset this
+	// long after its last read, whatever trickles into it. A client's
+	// trickle into a request that is read is body_min_rate's.
 	body_timeout:            time.Duration,
+	// A request body must average at least body_min_rate octets a second once
+	// it was measured for body_rate_grace, or its stream is reset with CANCEL
+	// (h2_request_read then says .Timeout) and its octets are dropped. Only
+	// time the client had room to send a full frame, on the stream and the
+	// connection, is measured: while the application leaves the window full,
+	// the client is not the slow side. A one-octet trickle that keeps
+	// body_timeout from firing cannot hold a stream past the grace this way.
+	// "Room" is a window of at least the smallest of a frame
+	// (frame_payload_bytes), the rate and a quarter of the window's size, on
+	// both: what a client can send at the rate. While the connection window
+	// is full of other requests' unread octets no request is measured;
+	// body_timeout then clears the requests their handlers do not read. A
+	// request whose body streams by design (a client that waits for the
+	// response between messages, as gRPC's bidirectional calls do) is not
+	// slow: its handler turns the rule off for it with
+	// h2_request_body_min_rate (request_body_min_rate in the unified server).
+	// Zero is H2_DEFAULT_BODY_MIN_RATE and H2_DEFAULT_BODY_RATE_GRACE; a
+	// negative body_min_rate turns the rule off.
+	body_min_rate:           int,
+	body_rate_grace:         time.Duration,
 	// Reset a request whose response has not moved for this long once its
 	// body ended; also bounds the GOAWAY flush, a stalled write and the drain
 	// of h2_server_shutdown with a zero deadline. Zero is
@@ -524,16 +557,36 @@ h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, 
 	}
 	n := h2_input_read(&s._driver, &st.input, buffer)
 	if n > 0 {
+		// Reading moves the body (body_timeout).
+		st.deadline = h2_server_stream_deadline(s, st)
 		return n, {}
 	}
-	if len(buffer) == 0 && st.input.count > 0 {
+	if len(buffer) == 0 && h2_input_bytes(&s._driver, &st.input) > 0 {
 		return 0, {}
 	}
-	if st.input.end && st.input.count == 0 {
+	if st.input.end && h2_input_bytes(&s._driver, &st.input) == 0 {
 		return 0, {kind = .Peer_Closed}
 	}
 
 	return 0, {kind = .Pending}
+}
+
+// Sets the minimum average rate this request's body must keep, in octets a
+// second (H2_Server_Config.body_min_rate, measured from the request's start
+// with the server's grace): a negative rate turns the rule off for this
+// request, zero restores the server's. For a body that streams by design,
+// such as a bidirectional call whose client waits for the response between
+// messages. On the connection task.
+h2_request_body_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error {
+	st, error := h2_server_stream(s, id)
+	if error.kind != .None {
+		return error
+	}
+	if st.request.closed {
+		return h2_server_closed(st)
+	}
+	st.rate_override = rate
+	return {}
 }
 
 // A producer for work on another thread that answers this request: the
@@ -698,13 +751,13 @@ h2_tunnel_read :: proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error) {
 		state.readiness = h2_tunnel_readiness(state)
 		return n, {}
 	}
-	if state.reset_sent || (state.closed && state.input.count == 0 && !state.input.end) {
+	if state.reset_sent || (state.closed && h2_input_bytes(state.driver, &state.input) == 0 && !state.input.end) {
 		return 0, {kind = .Closed}
 	}
-	if len(buffer) == 0 && state.input.count > 0 {
+	if len(buffer) == 0 && h2_input_bytes(state.driver, &state.input) > 0 {
 		return 0, {}
 	}
-	if state.input.end && state.input.count == 0 {
+	if state.input.end && h2_input_bytes(state.driver, &state.input) == 0 {
 		return 0, {kind = .Peer_Closed}
 	}
 
@@ -824,7 +877,7 @@ h2_tunnel_readable :: proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool) {
 		return 0, false
 	}
 
-	return state.input.bytes, state.input.end
+	return h2_input_bytes(state.driver, &state.input), state.input.end
 }
 
 // The bytes a write would hand the engine now: the frame payload size when
@@ -892,8 +945,6 @@ H2_PASSES :: 8
 H2_HANDLER_YIELDS :: 4
 @(private)
 H2_REFILL_TOKENS :: 50
-@(private)
-H2_INPUT_SLOTS :: 16
 @(private)
 H2_LIFECYCLE_WORK :: 32
 @(private)
@@ -994,23 +1045,15 @@ H2_Driver :: struct {
 	write_failed:                               bool,
 }
 
-@(private)
-H2_Input_Entry :: struct {
-	owner:  http2.Incoming_Data,
-	credit: http2.Data_Token,
-	offset: int,
-}
-
-// Received DATA a stream has not read yet, in arrival order. Each entry keeps
-// its flow-control credit until read.
+// A stream's received body: the engine holds the octets in the stream's
+// receive buffer until they are read (http2.connection_read), and the
+// stream's receive window bounds them; the role keeps the stream's handle and
+// whether the peer ended it. The zero value is an empty input.
 @(private)
 H2_Input :: struct {
-	entries:     [H2_INPUT_SLOTS]H2_Input_Entry,
-	head, count: int,
-	// Unread bytes over all entries.
-	bytes:       int,
+	handle: http2.Stream_Handle,
 	// The peer ended its side (END_STREAM).
-	end:         bool,
+	end:    bool,
 }
 
 @(private)
@@ -1375,14 +1418,8 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	if fed.status == .Yield {
 		d.yield = true
 	}
-	if fed.status == .Backpressure && fed.reason == .Metadata {
-		stats, ok := http2.connection_stats(&d.engine)
-		if ok && stats.metadata_capacity < stats.max_stream_capacity {
-			capacity := min(stats.max_stream_capacity, max(2 * stats.metadata_capacity, 1))
-			if http2.connection_reserve_streams(&d.engine, capacity).kind == .None {
-				progress = true
-			}
-		}
+	if fed.status == .Backpressure && fed.reason == .Metadata && h2_driver_grow(d) {
+		progress = true
 	}
 
 	d.fed = progress || fed.work_used > 0
@@ -1390,10 +1427,29 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	return d.fed
 }
 
+// Doubles the engine's stream metadata, up to its max_stream_capacity: the
+// engine starts with 8 slots and refuses a stream once they are taken, the
+// peer's (feed backpressure, .Metadata) or this side's own (connection_open,
+// .Limit_Exceeded). False when it holds them all already or could not grow.
+@(private)
+h2_driver_grow :: proc(d: ^H2_Driver) -> bool {
+	stats, ok := http2.connection_stats(&d.engine)
+	if !ok || stats.metadata_capacity >= stats.max_stream_capacity {
+		return false
+	}
+	capacity := min(stats.max_stream_capacity, max(2 * stats.metadata_capacity, 1))
+
+	return http2.connection_reserve_streams(&d.engine, capacity).kind == .None
+}
+
 // Polls the engine's events (Saba h2_pump_events 310-410). A tunnel's DATA,
 // END_STREAM and reset are handled here; everything else goes to the role. A
-// DATA event a stream cannot take yet stays queued, which back-pressures the
-// peer through its withheld credit; events behind it wait.
+// stream takes every DATA event into its input (the driver's entry pool has
+// one entry per DATA owner the engine can hand out), whether the application
+// reads it or not: what a stream holds unread is bounded by its receive
+// window, whose credit is withheld until it is read, and no event of another
+// stream waits behind it. An event a hook still answers .Deferred stays at
+// the head of the queue, and events behind it wait.
 @(private)
 h2_driver_pump :: proc(d: ^H2_Driver) -> bool {
 	if !d.engine_ready {
@@ -1422,7 +1478,15 @@ h2_driver_pump :: proc(d: ^H2_Driver) -> bool {
 			break
 		}
 		progress = true
-		if outcome == .Release {
+		if data, is_data := event.payload.(http2.Data_Event); is_data {
+			// A stream that took the DATA reads it from the engine; one that
+			// released it (gone, closed, over its limit) drops it, and its
+			// connection credit goes back.
+			if outcome == .Release {
+				_ = http2.connection_read_drop(&d.engine, data.stream)
+			}
+			_ = http2.connection_event_release(&d.engine, event.token)
+		} else if outcome == .Release {
 			_ = http2.connection_event_release(&d.engine, event.token)
 		}
 	}
@@ -1682,7 +1746,7 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 		if !state.closed {
 			if state.remote_reset || state.reset_sent {
 				state.closed = true
-			} else if state.fin_sent && state.input.end && state.input.count == 0 {
+			} else if state.fin_sent && state.input.end && h2_input_bytes(d, &state.input) == 0 {
 				pending, ok := http2.connection_stream_output_pending(&d.engine, state.handle)
 				if !ok || !pending {
 					state.closed = true
@@ -1850,81 +1914,42 @@ h2_earlier :: proc(a, b: Deadline) -> Deadline {
 // ---------------------------------------------------------------------------
 // Stream input: DATA a stream has taken and not read yet.
 
+// A DATA event of input's stream: its octets wait in the engine until read.
 @(private)
-h2_input_full :: proc(input: ^H2_Input) -> bool {
-	return input.count == len(input.entries)
-}
-
-// Takes a DATA event's owner into input (Saba h2_upgrade_data 1091-1113).
-@(private)
-h2_input_push :: proc(d: ^H2_Driver, input: ^H2_Input, view: http2.Event_View, value: http2.Data_Event) -> http2.Error {
-	if h2_input_full(input) {
-		return {kind = .Limit_Exceeded}
-	}
-	at := (input.head + input.count) % len(input.entries)
-	entry := &input.entries[at]
-	if taken := http2.connection_data_take(&d.engine, view.token, &entry.owner); taken.kind != .None {
-		entry^ = {}
-		return taken
-	}
-	entry.credit = value.consumption
-	entry.offset = 0
-	input.count += 1
-	input.bytes += len(value.data)
+h2_input_push :: proc(input: ^H2_Input, value: http2.Data_Event) {
+	input.handle = value.stream
 	if value.end_stream {
 		input.end = true
 	}
+}
 
-	return {}
+// The octets the stream holds unread.
+@(private)
+h2_input_bytes :: proc(d: ^H2_Driver, input: ^H2_Input) -> int {
+	if !d.engine_ready || input.handle == {} {
+		return 0
+	}
+	receive, ok := http2.connection_stream_receive(&d.engine, input.handle)
+	return receive.unread if ok else 0
 }
 
 // Copies buffered input into buffer, returning credit for what it copied
-// (Saba h2_upgrade_read 1114-1167). Empty DATA is framing, not the end.
+// (Saba h2_upgrade_read 1114-1167).
 @(private)
 h2_input_read :: proc(d: ^H2_Driver, input: ^H2_Input, buffer: []u8) -> int {
-	read := 0
-
-	for input.count > 0 && read < len(buffer) {
-		entry := &input.entries[input.head]
-		bytes, ok := http2.incoming_data_bytes(&entry.owner)
-		if !ok {
-			bytes = nil
-		}
-		n := copy(buffer[read:], bytes[entry.offset:])
-		entry.offset += n
-		read += n
-		input.bytes -= n
-		if n > 0 {
-			_ = http2.connection_consume(&d.engine, entry.credit, u32(n))
-		}
-		if entry.offset == len(bytes) {
-			if len(bytes) == 0 {
-				_ = http2.connection_discard(&d.engine, entry.credit)
-			}
-			http2.incoming_data_destroy(&entry.owner)
-			entry^ = {}
-			input.head = (input.head + 1) % len(input.entries)
-			input.count -= 1
-		}
+	if !d.engine_ready || input.handle == {} {
+		return 0
 	}
-
-	return read
+	n, _ := http2.connection_read(&d.engine, input.handle, buffer)
+	return n
 }
 
-// Drops unread input and returns its credit.
+// Drops unread input and returns its connection credit.
 @(private)
 h2_input_discard :: proc(d: ^H2_Driver, input: ^H2_Input) {
-	for input.count > 0 {
-		entry := &input.entries[input.head]
-		if entry.credit != {} && d.engine_ready {
-			_ = http2.connection_discard(&d.engine, entry.credit)
-		}
-		http2.incoming_data_destroy(&entry.owner)
-		entry^ = {}
-		input.head = (input.head + 1) % len(input.entries)
-		input.count -= 1
+	if d.engine_ready && input.handle != {} {
+		_ = http2.connection_read_drop(&d.engine, input.handle)
 	}
-	input.head, input.bytes = 0, 0
 }
 
 // ---------------------------------------------------------------------------
@@ -2031,14 +2056,7 @@ h2_tunnel_event :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State, view: http2.Even
 		if state.closed {
 			return .Release
 		}
-		if h2_input_full(&state.input) {
-			return .Deferred
-		}
-		if taken := h2_input_push(d, &state.input, view, value); taken.kind != .None {
-			_ = http2.connection_reset(&d.engine, state.handle, .Cancel)
-			state.reset_sent, state.closed = true, true
-			return .Release
-		}
+		h2_input_push(&state.input, value)
 		return .Taken
 	case http2.Stream_End_Event:
 		state.input.end = true
@@ -2068,7 +2086,7 @@ h2_tunnel_room :: proc(state: ^H2_Tunnel_State) -> int {
 @(private)
 h2_tunnel_readiness :: proc(state: ^H2_Tunnel_State) -> H2_Tunnel_Readiness {
 	return {
-		bytes = state.input.bytes,
+		bytes = h2_input_bytes(state.driver, &state.input),
 		end = state.input.end,
 		writable = h2_tunnel_room(state) > 0,
 		closed = state.closed,
@@ -2110,6 +2128,14 @@ H2_Server_Stream :: struct {
 	tunnel:                   ^H2_Tunnel_State,
 	// When the stream is reset for not moving: its body, then its response.
 	deadline:                 Deadline,
+	// The minimum-progress rule (body_min_rate): the time the body was
+	// measured, the last sample, and when it fails if nothing more arrives.
+	rate_measured:            time.Duration,
+	rate_last:                time.Tick,
+	rate_check:               Deadline,
+	// h2_request_body_min_rate: this request's rate; zero takes the
+	// server's, a negative one turns the rule off.
+	rate_override:            int,
 	// Call the handler at the next handler pass.
 	dirty:                    bool,
 	// h2_request_defer's Deferred: each handler pass polls it, and its
@@ -2149,6 +2175,12 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	if result.body_timeout == 0 {
 		result.body_timeout = H2_DEFAULT_BODY_TIMEOUT
 	}
+	if result.body_min_rate == 0 {
+		result.body_min_rate = H2_DEFAULT_BODY_MIN_RATE
+	}
+	if result.body_rate_grace == 0 {
+		result.body_rate_grace = H2_DEFAULT_BODY_RATE_GRACE
+	}
 	if result.response_timeout == 0 {
 		result.response_timeout = H2_DEFAULT_RESPONSE_TIMEOUT
 	}
@@ -2161,6 +2193,7 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	   result.idle_timeout < 0 ||
 	   result.settings_timeout < 0 ||
 	   result.body_timeout < 0 ||
+	   result.body_rate_grace < 0 ||
 	   result.response_timeout < 0 {
 		return result, limits, false
 	}
@@ -2289,23 +2322,21 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		if st == nil || st.request.closed || st.oversized {
 			return .Release
 		}
-		if st.tunnel == nil && st.received + i64(len(value.data)) > s._config.max_request_body_bytes {
+		if st.tunnel == nil && st.received + i64(value.octets) > s._config.max_request_body_bytes {
 			h2_server_oversized(s, st)
 			return .Release
 		}
-		if h2_input_full(&st.input) {
-			return .Deferred
-		}
-		if taken := h2_input_push(d, &st.input, view, value); taken.kind != .None {
-			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
-			st.reason = h2_engine_error(taken)
-			h2_server_close(s, st, true)
-			return .Release
-		}
-		st.received += i64(len(value.data))
+		h2_input_push(&st.input, value)
+		st.received += i64(value.octets)
 		st.dirty = true
-		if st.exchange == nil || !st.input.end {
-			st.deadline = h2_server_stream_deadline(s, st)
+		// DATA moves the body for body_timeout only while the handler keeps
+		// up (nothing of it was unread before): DATA into a request whose
+		// handler is not reading is the handler's wait, which its reads end,
+		// and a client's trickle into it does not keep it.
+		if value.end_stream || h2_input_bytes(d, &st.input) <= int(value.octets) {
+			if st.exchange == nil || !st.input.end {
+				st.deadline = h2_server_stream_deadline(s, st)
+			}
 		}
 		return .Taken
 	case http2.Stream_End_Event:
@@ -2757,7 +2788,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			}
 			continue
 		}
-		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) {
+		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 			st.reason = {kind = .Timeout}
 			h2_server_close(s, st, true)
@@ -3142,10 +3173,64 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 	for st in s._requests {
 		if st != nil && !st.request.closed {
 			wake = h2_earlier(wake, st.deadline)
+			wake = h2_earlier(wake, st.rate_check)
 		}
 	}
 
 	return wake
+}
+
+// The minimum-progress rule (H2_Server_Config.body_min_rate): samples the
+// request body's progress and says whether it keeps the rate. The interval
+// since the last sample counts as measured when the client has room for a
+// full frame on the stream and the connection now; once the measured time
+// reached the grace, the octets received over it must average the rate.
+// rate_check is when the body fails if nothing more arrives while the
+// client keeps its room; with no room there is nothing to wait for (DATA,
+// or the application's reads, bring the next sample).
+@(private)
+h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+	config := &s._config
+	st.rate_check = {}
+	rate := i64(config.body_min_rate if st.rate_override == 0 else st.rate_override)
+	if rate < 0 || st.input.end || st.tunnel != nil || st.oversized {
+		return true
+	}
+	d := &s._driver
+	now := time.tick_now()
+	if st.rate_last == {} {
+		st.rate_last = now
+	}
+	elapsed := time.tick_diff(st.rate_last, now)
+	st.rate_last = now
+	receive, ok := http2.connection_stream_receive(&d.engine, st.handle)
+	if !ok {
+		return true
+	}
+	// Room: what the client may send covers a frame, or the rate, or a
+	// quarter of the window's size, whichever is least, on the stream and
+	// the connection. Held credit goes back at half a window, so a window
+	// the handler keeps reading stays above a quarter of its size; a window
+	// smaller than a frame, or a frame larger than the window, still has
+	// room.
+	frame := i64(d.limits.frame_payload_bytes)
+	stream_room := max(1, min(frame, rate, receive.size / 4))
+	connection_room := max(1, min(frame, rate, receive.connection_size / 4))
+	room := receive.window >= stream_room && receive.connection_window >= connection_room
+	if room {
+		st.rate_measured += elapsed
+	}
+	// The measured time the octets received so far cover at the rate.
+	covered := time.Duration(st.received * i64(time.Second) / rate)
+	due := max(config.body_rate_grace, covered)
+	if st.rate_measured >= config.body_rate_grace && st.rate_measured > covered {
+		return false
+	}
+	if room {
+		st.rate_check = deadline_after(d.runtime, due - st.rate_measured + time.Millisecond)
+	}
+
+	return true
 }
 
 @(private)

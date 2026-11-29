@@ -180,8 +180,6 @@ Host :: struct {
 	peer_window:                                 u32,
 	reply, slow, cheap:                          h2.Stream_Handle,
 	cheap_responses, slow_responses, body_bytes: int,
-	data:                                        h2.Incoming_Data,
-	receipt:                                     h2.Data_Token,
 }
 Tap :: struct {
 	bytes: [65536]u8,
@@ -223,10 +221,7 @@ poll :: proc(h: ^Host) {
 			}
 		case h2.Data_Event:
 			assert(h.role == .Server && value.wire_stream_id == 1 && h.body_bytes == 0)
-			h.body_bytes += len(value.data)
-			h.receipt = value.consumption
-			assert(h2.connection_data_take(&h.connection, event.token, &h.data).kind == .None)
-			taken = true
+			h.body_bytes += int(value.octets)
 		case h2.Stream_End_Event:
 			if h.role == .Server && value.wire_stream_id == 1 {
 				h.reply = value.stream
@@ -480,8 +475,15 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		}
 	}
 
-	assert(h2.connection_consume(&p.server.connection, p.server.receipt, 8).kind == .None)
-	assert(h2.connection_consume(&p.server.connection, p.server.receipt, 1).kind != .None)
+	// The body waits in the stream's buffer, charged to the server's scope,
+	// until read; reading it returns its credit.
+	held: [16]u8
+	waiting, _ := h2.connection_stream_receive(&p.server.connection, p.server.slow)
+	assert(waiting.unread == 8 && waiting.allocated > 0)
+	read, read_error := h2.connection_read(&p.server.connection, p.server.slow, held[:])
+	assert(read_error.kind == .None && read == 8)
+	for byte, i in held[:read] {assert(byte == expected[i])}
+	assert(h2.connection_read_advance(&p.server.connection, p.server.slow, 1).kind != .None)
 
 	for {
 		if h2.connection_reap(&p.client.connection, slow).kind == .None {
@@ -490,8 +492,9 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	}
 
 	for i in 0 ..< 128 {step(&p)}
-	// Numeric flow credit and physical body lifetime are independent.
-	assert(h2.connection_reap(&p.server.connection, p.server.slow).kind != .None)
+	// Its body read, the stream holds nothing: it is reaped at once (a receipt
+	// for an unconsumed frame used to keep it).
+	assert(h2.connection_reap(&p.server.connection, p.server.slow).kind == .None)
 	connection_credit, stream_credit := 0, 0
 	at := 0
 
@@ -515,18 +518,17 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		at += n + 9
 	}
 
-	assert(connection_credit == 8 && stream_credit == 0)
+	// Credit goes back in batches of half a window (control_credit_due): the
+	// eight octets are held, not yet written.
+	held_credit := int(p.server.connection._state._inbound._receive_held)
+	assert(connection_credit + held_credit == 8 && stream_credit == 0)
 	assert(
 		h2.connection_destroy(&p.client.connection).kind == .None &&
 		h2.connection_destroy(&p.server.connection).kind == .None,
 	)
-	held, valid := h2.incoming_data_bytes(&p.server.data)
-	assert(valid && len(held) == 8)
-	for byte, i in held {assert(byte == expected[i])}
 	before, ve := budget.snapshot(root)
-	assert(ve == .None && before.used.streams == 1 && before.used.bytes > 0)
+	assert(ve == .None)
 	peak := before.peak.bytes
-	h2.incoming_data_destroy(&p.server.data)
 	after, ae := budget.snapshot(root)
 	assert(ae == .None && after.used == (budget.Usage{}))
 	budget.release_scope(&client_scope)

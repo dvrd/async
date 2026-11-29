@@ -481,67 +481,50 @@ h2_connection_physical_header_disposal :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
+// DATA notifications own no bytes: they fold into an unborrowed tail event
+// of the same stream until one ends it, a borrowed head takes no more, and
+// releasing one returns only its stream lifetime.
 @(test)
-h2_event_receipt_and_borrow :: proc(t: ^testing.T) {
+h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
 	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
 	assert(re == .None)
 	resources: Resources
 	assert(resources_init(&resources, root, rt.heap_allocator()).kind == .None)
 	lifetime, le := stream_lifetime_create(&resources)
 	assert(le.kind == .None)
-	limits := hpack.DEFAULT_LIMITS
-	limits.encoded_block_bytes, limits.decoded_field_bytes, limits.fields, limits.string_bytes = 128, 128, 4, 128
-	pool, pe := detached_pool_create(1, 2, limits, root, resources_allocator(&resources), data_byte_limit = 128)
-	assert(pe.kind == .None)
 	state: Event_State
-	assert(events_init(&state, 77, 1, 1, resources_allocator(&resources)).kind == .None)
-	chunk, ce := owned.allocate(64, rt.heap_allocator())
-	assert(ce.kind == .None)
-	chunk.data = chunk.data[:3]
-	data, de := detached_pool_data_acquire(pool, &chunk, lifetime)
-	assert(de.kind == .None)
-	assert(events_enqueue_data(&state, {wire_stream_id = 1, flow_bytes = 7}, &data).kind == .None)
+	assert(events_init(&state, 77, 2, resources_allocator(&resources)).kind == .None)
+	one := Stream_Handle{77, 0, 1, 1}
+	three := Stream_Handle{77, 1, 1, 3}
+	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 3}, lifetime).kind == .None)
+	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 4}, lifetime).kind == .None)
+	stats, _ := events_stats(&state)
+	testing.expect_value(t, stats.count, 1)
+	testing.expect(t, events_enqueue_data(&state, {wire_stream_id = 0, octets = 1}).kind == .Invalid_Input)
 	view, ok := events_poll(&state)
 	testing.expect(t, ok)
+	payload, is_data := view.payload.(Data_Event)
+	testing.expect(t, is_data && payload.octets == 7 && payload.stream == one)
 	testing.expect(t, events_destroy(&state).kind != .None)
-	taken: Incoming_Data
-	assert(events_data_take(&state, view.token, &taken).kind == .None)
+	// The borrowed head takes no more octets; another stream's go behind it.
+	testing.expect(t, events_data_room(&state, one, 5))
+	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 5}, lifetime).kind == .None)
+	stats, _ = events_stats(&state)
+	testing.expect_value(t, stats.count, 2)
+	testing.expect(t, !events_data_room(&state, three, 1))
+	// The tail folds no octets whose sum passes u32: no room, and no fold.
+	testing.expect(t, !events_data_room(&state, one, max(u32)))
+	testing.expect(t, events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = max(u32)}).kind == .Limit_Exceeded)
+	testing.expect(t, events_enqueue_data(&state, {stream = three, wire_stream_id = 3, octets = 1}).kind == .Limit_Exceeded)
+	assert(events_release(&state, view.token).kind == .None)
 	testing.expect(t, events_release(&state, view.token).kind != .None)
-	token := taken.consumption
-	credit, pending := events_credit_front(&state)
-	testing.expect(t, pending && credit.octets == 4)
-	assert(events_credit_advance(&state, token, 2).kind == .None)
-	assert(events_consume(&state, token, 2).kind == .None)
-	testing.expect(t, events_consume(&state, token, 2).kind != .None)
-	assert(events_discard(&state, token).kind == .None)
-	testing.expect(t, events_discard(&state, token).kind != .None)
-	credit, pending = events_credit_front(&state)
-	testing.expect(t, pending && credit.octets == 5)
-	assert(events_credit_advance(&state, token, 5).kind == .None)
-	// Reuse the one receipt while the original physical owner remains taken.
-	second, se := owned.allocate(1, rt.heap_allocator())
-	assert(se.kind == .None)
-	next, ne := detached_pool_data_acquire(pool, &second, lifetime)
-	assert(ne.kind == .None)
-	assert(events_enqueue_data(&state, {wire_stream_id = 3, flow_bytes = 1}, &next).kind == .None)
-	second_view, more := events_poll(&state)
-	testing.expect(t, more)
-	payload, is_data := second_view.payload.(Data_Event)
-	assert(is_data)
-	testing.expect(t, payload.consumption != token)
-	testing.expect(t, events_consume(&state, token, 1).kind != .None)
-	assert(events_consume(&state, payload.consumption, 1).kind == .None)
-	assert(events_credit_advance(&state, payload.consumption, 1).kind == .None)
-	// Automatic event disposal must tolerate an already completed receipt.
-	assert(events_release(&state, second_view.token).kind == .None)
+	view, ok = events_poll(&state)
+	testing.expect(t, ok && view.payload.(Data_Event).octets == 5)
+	assert(events_release(&state, view.token).kind == .None)
 	assert(events_destroy(&state).kind == .None)
 	stream_lifetime_release(&lifetime)
 	resources_destroy(&resources)
-	detached_pool_release(&pool)
 	snapshot, _ := budget.snapshot(root)
-	testing.expect_value(t, snapshot.used.streams, u64(1))
-	incoming_data_destroy(&taken)
-	snapshot, _ = budget.snapshot(root)
 	testing.expect_value(t, snapshot.used, budget.Usage{})
 	budget.release_scope(&root)
 	// Generic ring borrowing is also enforced at the public connection boundary.
@@ -558,55 +541,3 @@ h2_event_receipt_and_borrow :: proc(t: ^testing.T) {
 	assert(connection_destroy(&connection).kind == .None)
 }
 
-Connection_Event_Disposal :: struct {
-	owner:     ^Connection,
-	allocator: mem.Allocator,
-	scope:     budget.Scope,
-	calls:     int,
-}
-connection_event_disposal :: proc(storage: []u8, data: rawptr) {
-	state := cast(^Connection_Event_Disposal)data
-	state.calls += 1
-	owner := state.owner
-	state.owner = nil
-	assert(connection_destroy(owner).kind == .None)
-	free(owner, state.allocator)
-	// The returning pool slot protects both stream credit and backing while
-	// this callback runs after Connection and its event ring are physically gone.
-	view, _ := budget.snapshot(state.scope)
-	assert(view.used.streams == 1 && view.used.bytes >= u64(len(storage)))
-	delete(storage, state.allocator)
-}
-@(test)
-h2_connection_event_physical_disposal :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
-	defer mem.tracking_allocator_destroy(&track)
-	allocator := mem.tracking_allocator(&track)
-	root, re := budget.create_root({bytes = 4_000_000, streams = 1}, allocator)
-	assert(re == .None)
-	baseline := track.current_memory_allocated
-	owner := new(Connection, allocator)
-	config := connection_fixture_config(.Server)
-	config.scope = root
-	assert(connection_init(owner, config, {header_sections = 1}, allocator).kind == .None)
-	lifetime, le := stream_lifetime_create(&owner._state._resources)
-	assert(le.kind == .None)
-	state := Connection_Event_Disposal{owner, allocator, root, 0}
-	storage := make([]u8, 64, allocator)
-	chunk, ce := owned.take_custom(&storage, 3, connection_event_disposal, &state)
-	assert(ce.kind == .None)
-	data, de := detached_pool_data_acquire(owner._state._pool, &chunk, lifetime, {release_frees_storage = true})
-	assert(de.kind == .None)
-	assert(events_enqueue_data(&owner._state._events, {wire_stream_id = 1, flow_bytes = 3}, &data).kind == .None)
-	stream_lifetime_release(&lifetime)
-	view, ok := connection_poll(owner)
-	assert(ok)
-	assert(connection_event_release(owner, view.token).kind == .None)
-	testing.expect(t, state.owner == nil && state.calls == 1)
-	testing.expect_value(t, track.current_memory_allocated, baseline)
-	snapshot, _ := budget.snapshot(root)
-	testing.expect_value(t, snapshot.used, budget.Usage{})
-	budget.release_scope(&root)
-	testing.expect_value(t, track.current_memory_allocated, i64(0))
-}

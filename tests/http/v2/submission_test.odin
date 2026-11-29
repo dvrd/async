@@ -433,7 +433,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	// so they complete it and its WINDOW_UPDATE is due at once.
 	batch := control_credit_threshold(control_connection_window(c._state))
 	c._state._inbound._receive_held = batch - 3
-	assert(connection_consume(&c, capture.data_owner.consumption, 3).kind == .None)
+	assert(connection_read_advance(&c, capture.data_stream, 3).kind == .None)
 	held: Output_View
 	has_held := false
 
@@ -497,9 +497,8 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	// The stream's window is 0 now, so its threshold is one octet.
 	testing.expect_value(t, test_receive_window_total(&credits, .Server, 1), u64(3))
 	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(0))
-	testing.expect(t, connection_consume(&c, capture.data_owner.consumption, 1).kind != .None)
+	testing.expect(t, connection_read_advance(&c, capture.data_stream, 1).kind != .None)
 	assert(connection_destroy(&c).kind == .None)
-	incoming_data_destroy(&capture.data_owner)
 }
 
 @(test)

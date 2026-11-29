@@ -32,6 +32,11 @@ UC_Job :: struct {
 	// Above zero: the job reads its response body only once job
 	// read_after - 1 is done (its head and the rest still proceed).
 	read_after: int,
+	// Above zero: the job begins only this long after the run began (and
+	// after its after job, gap included).
+	delay:    time.Duration,
+	// Request trailers client_exchange_finish sends.
+	trailers: []async.Http_Header,
 	ready_at: async.Deadline,
 	// Progress.
 	request:  async.Http_Request,
@@ -163,13 +168,13 @@ uc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	all := true
 	for &j in run.jobs {
-		if !j.done && j.after > 0 && !j.begun {
-			if !run.jobs[j.after - 1].done {
+		if !j.done && (j.after > 0 || j.delay > 0) && !j.begun {
+			if j.after > 0 && !run.jobs[j.after - 1].done {
 				all = false
 				continue
 			}
 			if j.ready_at == {} {
-				j.ready_at = async.deadline_after(run.r, run.gap)
+				j.ready_at = async.deadline_after(run.r, (run.gap if j.after > 0 else 0) + j.delay)
 			}
 			if async.sleep_until_earlier(run.r, j.ready_at).kind == .Pending {
 				all = false
@@ -237,7 +242,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		j.sent += n
 	}
 	if !j.finished {
-		error := async.client_exchange_finish(&j.x)
+		error := async.client_exchange_finish(&j.x, j.trailers)
 		if error.kind == .Pending {
 			return
 		}
