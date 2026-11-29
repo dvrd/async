@@ -55,7 +55,7 @@ An addition to the unified server: `Server_Config.max_connections_per_address`. 
 
 ### A client exchange without a deadline is bounded until its head (plan 082)
 
-A behaviour change of the unified client. Additions in the root: `CLIENT_DEFAULT_TIMEOUT` and `CLIENT_NO_DEADLINE`.
+A behaviour change of the unified client. Additions in the root: `CLIENT_DEFAULT_TIMEOUT`, `CLIENT_NO_DEADLINE` and `Client_Config.head_timeout` (zero is `CLIENT_DEFAULT_TIMEOUT`; a client sets its own head bound with it, negative is `.Invalid_Config`).
 
 | Before | Now |
 | --- | --- |

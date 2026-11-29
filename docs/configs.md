@@ -181,6 +181,7 @@ Zero meanings at b20905e, checked in code:
 | `WS_Config` | `ping_interval` | `idle_timeout / 2`; negative = off | negative other than `WS_PING_OFF` is `.Invalid_Config` (today any negative is off) |
 | `Client_Config` | `dial_timeout` | `CLIENT_DEFAULT_DIAL_TIMEOUT` | none |
 | `client_exchange_begin` | `deadline` (plan 082) | zero: `CLIENT_DEFAULT_TIMEOUT` (30 s) from the call until the final response head arrived, then none, over HTTP/1.1 and HTTP/2 (was: none); `CLIENT_NO_DEADLINE` is none at all | a deadline the caller passes bounds the whole exchange; HTTP/3 still bounds the whole exchange by 30 s without one (half the remaining deadline with one) |
+| `Client_Config` | `head_timeout` (plan 087) | `CLIENT_DEFAULT_TIMEOUT` | the head bound of an exchange begun with a zero deadline (the row above); a negative value is `.Invalid_Config` |
 
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 

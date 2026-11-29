@@ -38,9 +38,9 @@ CLIENT_DEFAULT_CONNECTIONS :: 6
 // Bounds a dial (DNS, connect, TLS) when Client_Config.dial_timeout is zero.
 CLIENT_DEFAULT_DIAL_TIMEOUT :: 10 * time.Second
 // Bounds an exchange begun without a deadline (client_exchange_begin) from
-// that call until its final response head arrived, over HTTP/1.1 and HTTP/2:
-// the dial, the request and the wait for the head. The body then has no
-// bound but the caller's own.
+// that call until its final response head arrived, over HTTP/1.1 and HTTP/2,
+// when Client_Config.head_timeout is zero: the dial, the request and the wait
+// for the head. The body then has no bound but the caller's own.
 CLIENT_DEFAULT_TIMEOUT :: 30 * time.Second
 // client_exchange_begin's deadline for an exchange with no bound at all, not
 // even CLIENT_DEFAULT_TIMEOUT before its head (HTTP/1.1 and HTTP/2; an HTTP/3
@@ -68,6 +68,11 @@ Client_Config :: struct {
 	dial:            Dial_Config,
 	// Bounds each dial. Zero is CLIENT_DEFAULT_DIAL_TIMEOUT.
 	dial_timeout:    time.Duration,
+	// Bounds an exchange begun without a deadline, over HTTP/1.1 and HTTP/2,
+	// from client_exchange_begin until its final response head arrived (see
+	// CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
+	// attempt keeps its own 30 s.
+	head_timeout:    time.Duration,
 	// What the client speaks. Empty is {.HTTP1, .H2}. Cleartext HTTP/2 is
 	// spoken with prior knowledge only when protocols holds exactly {.H2}
 	// besides .H3. .H3 needs h3_pool.
@@ -497,7 +502,8 @@ client_destroy :: proc(c: ^Client) {
 // (also for a request without one). request.body and request.trailers must be
 // empty; request is borrowed until client_exchange_destroy. deadline bounds
 // the whole exchange. Zero bounds it over HTTP/1.1 and HTTP/2 by
-// CLIENT_DEFAULT_TIMEOUT from this call until the final response head
+// Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from this
+// call until the final response head
 // arrived, then not at all, so a long download needs no deadline of its own;
 // CLIENT_NO_DEADLINE bounds nothing, the head's wait included. An exchange
 // past its bound fails with .Timeout.
@@ -553,7 +559,7 @@ client_exchange_begin :: proc(
 		_request        = request,
 		_content_length = content_length,
 		_deadline       = {} if unbounded else deadline,
-		_tcp_deadline   = {} if unbounded else client_tcp_deadline(c._runtime, deadline),
+		_tcp_deadline   = {} if unbounded else client_tcp_deadline(c, deadline),
 		_head_bound     = !unbounded && deadline == {},
 	}
 	if _, error := append(&c._exchanges, x); error != nil {
@@ -962,6 +968,9 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	if result.dial_timeout == 0 {
 		result.dial_timeout = CLIENT_DEFAULT_DIAL_TIMEOUT
 	}
+	if result.head_timeout == 0 {
+		result.head_timeout = CLIENT_DEFAULT_TIMEOUT
+	}
 	if result.max_connections == 0 {
 		result.max_connections = CLIENT_DEFAULT_CONNECTIONS
 	}
@@ -982,6 +991,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.dial.port > 0 &&
 		result.dial.port <= 65535 &&
 		result.dial_timeout > 0 &&
+		result.head_timeout > 0 &&
 		result.max_connections > 0 &&
 		(.H3 not_in result.protocols || result.h3_pool != nil)
 
@@ -1080,14 +1090,14 @@ client_begin_failed :: proc(x: ^Client_Exchange, error: Error, failure: Client_F
 }
 
 // The deadline a request keeps over HTTP/1.1 and HTTP/2 until its head: the
-// caller's, or CLIENT_DEFAULT_TIMEOUT from now.
+// caller's, or the client's head_timeout from now.
 @(private)
-client_tcp_deadline :: proc(r: ^Runtime, deadline: Deadline) -> Deadline {
+client_tcp_deadline :: proc(c: ^Client, deadline: Deadline) -> Deadline {
 	if deadline != {} {
 		return deadline
 	}
 
-	return deadline_after(r, CLIENT_DEFAULT_TIMEOUT)
+	return deadline_after(c._runtime, c._config.head_timeout)
 }
 
 // ---- HTTP/3 ----
