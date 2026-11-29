@@ -1478,8 +1478,8 @@ live_send_application :: proc(s: ^Live) {
 
 // The minimum-progress rule for responses (Live_Config.response_min_rate):
 // samples the response's progress after a write pass. The interval since the
-// last sample counts as measured when the transport refused part of the
-// response at that sample; once the measured time reached the grace, the
+// last sample, up to LISTENER_MAX_WAIT, counts as measured when the transport
+// refused part of the response at that sample; once the measured time reached the grace, the
 // octets the transport took since the response first waited must average
 // the rate, or the stream is reset with H3_REQUEST_CANCELLED and released.
 // False only when the connection failed.
@@ -1503,8 +1503,11 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 		return true
 	}
 
+	// A listener steps a connection that holds anything at least every
+	// LISTENER_MAX_WAIT; a longer gap between samples is this side's own
+	// stall (an overloaded host), which is not the peer's to answer for.
 	if slot.rate_last != 0 && slot.rate_was_blocked && now > slot.rate_last {
-		slot.rate_measured += now - slot.rate_last
+		slot.rate_measured += min(now - slot.rate_last, i64(LISTENER_MAX_WAIT / time.Millisecond))
 	}
 
 	slot.rate_last = now

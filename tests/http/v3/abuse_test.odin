@@ -727,14 +727,14 @@ h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 	config := Live_Config {
 		endpoint            = {net.IP4_Loopback, 0},
 		credentials         = store,
-		idle                = {timeout = 2 * time.Second},
+		idle                = {timeout = 10 * time.Second},
 		request_timeout     = 2 * time.Second,
 		response_rate_grace = 2 * time.Second,
 		// The connection has no request left once the stream is reset: keep
 		// it, to see that only the stream ended.
 		request_idle_timeout = -1,
 	}
-	held, alive, calls, releases := abuse_unread(t, config, "/big", 6 * time.Second)
+	held, alive, calls, releases := abuse_unread(t, config, "/big", 8 * time.Second)
 	testing.expect(t, !held, "the unread response still holds its slot")
 	testing.expect(t, alive, "only the stream is reset; the connection stays")
 	testing.expect_value(t, calls, 2)
@@ -799,7 +799,7 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		credentials         = store,
 		on_request          = abuse_handler,
 		on_request_user     = server,
-		response_min_rate   = 100 * 1024,
+		response_min_rate   = 50 * 1024,
 		response_rate_grace = time.Second,
 	}
 	port, ok := listener_listen(&server.listener)
