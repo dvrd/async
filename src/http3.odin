@@ -67,6 +67,11 @@ H3_RECEIVE_BUFFER_OFF :: http3.LISTENER_RECEIVE_BUFFER_OFF
 // because the HTTP/3 capsule buffers each request body whole before the
 // handler reads it (docs/configs.md R2).
 H3_DEFAULT_REQUEST_BODY_BYTES :: 64 * mem.Kilobyte
+// The minimum-progress rule for responses (H3_Listener_Config.
+// response_min_rate, response_rate_grace): 500 octets a second after 20 s, as
+// HTTP/2's for request bodies (H2_DEFAULT_BODY_MIN_RATE).
+H3_DEFAULT_RESPONSE_MIN_RATE :: http3.RESPONSE_MIN_RATE
+H3_DEFAULT_RESPONSE_RATE_GRACE :: http3.RESPONSE_RATE_GRACE
 
 // Settings for one listener. Zero values select the defaults named. Pointer
 // fields are borrowed and must outlive the listener. The listener takes no
@@ -92,6 +97,17 @@ H3_Listener_Config :: struct {
 	// address (a Retry); a connection with a request in flight is never given
 	// up.
 	request_idle_timeout:        time.Duration,
+	// A response must average at least response_min_rate octets a second
+	// once measured for response_rate_grace, or its stream is reset
+	// (H3_REQUEST_CANCELLED) and the request closes (request.reset). Only
+	// time the response has octets waiting that the peer's flow control or
+	// the path holds back is measured: a handler with nothing ready is never
+	// the slow side. Tunnels are exempt. A response that streams by design
+	// (server-sent events) turns the rule off with h3_response_min_rate.
+	// Zero is H3_DEFAULT_RESPONSE_MIN_RATE and H3_DEFAULT_RESPONSE_RATE_GRACE;
+	// a negative response_min_rate turns the rule off.
+	response_min_rate:           int,
+	response_rate_grace:         time.Duration,
 	// Connections held at once, at most 256. Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
 	// Connections per peer address. Zero is no per-address limit
@@ -495,6 +511,26 @@ h3_listener_shutdown :: proc(l: ^H3_Listener, deadline: Deadline) {
 		intrinsics.atomic_store_explicit(&l._shutdown, true, .Release)
 	}
 	h3_listener_wake(l)
+}
+
+// Sets the minimum average rate this request's response must keep, in octets
+// a second (H3_Listener_Config.response_min_rate, with the listener's grace):
+// a negative rate turns the rule off for this response, zero restores the
+// listener's. For a response that streams by design, such as server-sent
+// events whose client waits between messages. On the listener task.
+h3_response_min_rate :: proc(l: ^H3_Listener, id: H3_Stream_Id, rate: int) -> Error {
+	rec, error := h3_record_get(l, id)
+	if error.kind != .None {
+		return error
+	}
+	if rec.request.closed {
+		return h3_record_closed_error(rec)
+	}
+	rec.rate_override = rate
+	if rec.capsule != nil {
+		rec.capsule.response_min_rate = rate
+	}
+	return {}
 }
 
 // The requests the listener holds: those whose handler has not finished,
@@ -956,6 +992,8 @@ H3_Record :: struct {
 	deferred_begun:      bool,
 	// h3_tunnel_wake_at.
 	wake_at:             Deadline,
+	// h3_response_min_rate: zero is the listener's.
+	rate_override:       int,
 }
 
 @(private)
@@ -1020,6 +1058,8 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.request_timeout = config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_phases = config.request_phases
 	live.request_idle_timeout = config.request_idle_timeout
+	live.response_min_rate = config.response_min_rate
+	live.response_rate_grace = config.response_rate_grace
 	live.max_connections = config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
 	live.max_connections_per_address = config.max_connections_per_address
 	live.retry_above = config.retry_above
@@ -1447,6 +1487,7 @@ h3_on_request :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.S
 		return .Pending
 	}
 	rec.ready = true
+	r.response_min_rate = rec.rate_override
 	response.status = rec.status
 	response.headers = rec.fields
 	if rec.tunnel {

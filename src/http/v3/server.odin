@@ -89,6 +89,12 @@ In_Stream :: struct {
 	unhandled:                                      bool,
 	response_wire:                                  []u8,
 	response_n, response_at, body_at:               int,
+	// The minimum-progress rule (response_min_rate): the transport refused
+	// part of the response on this pass, and did on the last sample; the
+	// measured milliseconds, the last sample (transport_now) and the octets
+	// the transport took since the response first waited.
+	rate_blocked, rate_was_blocked, rate_started:   bool,
+	rate_measured, rate_last, rate_octets:          i64,
 	buf:                                            []u8,
 	contig:                                         int,
 	fin:                                            bool,
@@ -165,7 +171,28 @@ Live_Config :: struct {
 	// gives up its quietest connection with no open request to a newcomer
 	// that proved its address, before this limit.
 	request_idle_timeout:    time.Duration,
+	// The minimum-progress rule for responses: a response the peer takes at
+	// less than response_min_rate octets a second on average, once measured
+	// for response_rate_grace, is reset with H3_REQUEST_CANCELLED and its slot
+	// and buffers freed. Only time when the response has octets to send and
+	// the transport refuses them (the peer's flow control, or data the path
+	// has not delivered and acknowledged yet) is measured, and only octets
+	// taken after the response first waited so are counted: a handler with
+	// nothing ready is never the slow side, and what fits the transport's
+	// buffers at once proves nothing about the peer. Tunnels (extended
+	// CONNECT) are exempt: their traffic is the application's. A request may
+	// set its own rate (Server_Request.response_min_rate). Zero is
+	// RESPONSE_MIN_RATE and RESPONSE_RATE_GRACE; a negative response_min_rate
+	// turns the rule off.
+	response_min_rate:       int,
+	response_rate_grace:     time.Duration,
 }
+
+// The minimum-progress rule for responses (Live_Config.response_min_rate,
+// response_rate_grace): the HTTP/2 server's request-body defaults, 500 octets
+// a second after 20 seconds.
+RESPONSE_MIN_RATE :: 500
+RESPONSE_RATE_GRACE :: 20 * time.Second
 
 // First wait before a validated peer's handshake flight is sent again, and
 // its ceiling, in milliseconds.
@@ -211,6 +238,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
 		config.max_connections_per_address >= 0 &&
 		(config.retry_above >= 0 || config.retry == nil) &&
+		config.response_rate_grace >= 0 &&
 		receive_buffer_valid(config.receive_buffer_bytes) &&
 		idle_config_valid(config.idle) &&
 		config.handshake_timeout >= 0 &&

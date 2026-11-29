@@ -117,6 +117,8 @@ H3_DEFAULT_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER
 H3_DEFAULT_REQUEST_BODY_BYTES	const	64 * mem.Kilobyte
 H3_DEFAULT_REQUEST_FIELDS	alias	http3.REQUEST_FIELDS
 H3_DEFAULT_REQUEST_FIELD_BYTES	alias	http3.REQUEST_FIELD_BYTES
+H3_DEFAULT_RESPONSE_MIN_RATE	alias	http3.RESPONSE_MIN_RATE
+H3_DEFAULT_RESPONSE_RATE_GRACE	alias	http3.RESPONSE_RATE_GRACE
 H3_DEFAULT_TIMEOUT	const	30 * time.Second
 H3_Early_Policy	type	#type proc(request: ^H3_Request, user: rawptr) -> bool
 H3_Exchange	struct	struct
@@ -439,6 +441,7 @@ h3_request_defer	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Produ
 h3_request_read	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 h3_request_trailers	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> []http.Header
 h3_respond	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> Error
+h3_response_min_rate	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, rate: int) -> Error
 h3_server_tunnel_attach	proc	proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Step, user: rawptr)
 h3_server_tunnel_finish	proc	proc(t: ^H3_Server_Tunnel) -> Error
 h3_server_tunnel_read	proc	proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error)

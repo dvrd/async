@@ -38,6 +38,18 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 	switch r.target {
 	case "/big":
 		response^ = {status = 200, body = abuse_big_body[:]}
+	case "/mid":
+		response^ = {status = 200, body = abuse_big_body[:1024 * 1024]}
+	case "/events":
+		// Server-sent events: a response without end that opts out of the
+		// minimum-rate rule.
+		r.response_min_rate = -1
+		response^ = {
+			status = 200,
+			stream = {next = proc(data: rawptr, destination: []u8) -> (int, Stream_Status) {
+					return copy(destination, abuse_big_body[:256]), .Chunk
+				}},
+		}
 	case "/hold":
 		return .Pending
 	case:
@@ -651,4 +663,184 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	thread.join(worker)
 	thread.destroy(worker)
 	testing.expect_value(t, server.listener.admitted, u64(1))
+}
+
+// The request's slot on its connection: held (not released) or gone.
+@(private = "file")
+abuse_slot_held :: proc(s: ^Listener, id: u64) -> (held, alive: bool) {
+	for p in s.peers {
+		if p == nil || !p.adopted || p.dead {
+			continue
+		}
+		alive = true
+		for &slot in p.in_streams {
+			if slot.used && slot.id == id && !slot.released {
+				held = true
+			}
+		}
+	}
+	return
+}
+
+// Sends GET target on stream 4 of an established connection whose client
+// never reads it, PINGs every 500 ms for d, and reports whether the request
+// still holds its slot.
+@(private = "file")
+abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time.Duration) -> (held, alive: bool, calls, releases: int) {
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = config
+	server.listener.config.on_request = abuse_handler
+	server.listener.config.on_request_user = server
+	server.listener.config.on_request_release = abuse_release
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	testing.expect(t, abuse_get(c, 4, target))
+	clients := [1]^Client{c}
+	abuse_ping_for(server, clients[:], d)
+	held, alive = abuse_slot_held(&server.listener, 4)
+	return held, alive, sync.atomic_load(&server.calls), sync.atomic_load(&server.releases)
+}
+
+// F3: a client that never reads its response and keeps the connection alive
+// with PINGs held the stream, its buffers and the handler's body past every
+// timeout. Now the minimum-rate rule resets it once measured for the grace.
+@(test)
+h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	config := Live_Config {
+		endpoint            = {net.IP4_Loopback, 0},
+		credentials         = store,
+		idle                = {timeout = 2 * time.Second},
+		request_timeout     = 2 * time.Second,
+		response_rate_grace = 2 * time.Second,
+		// The connection has no request left once the stream is reset: keep
+		// it, to see that only the stream ended.
+		request_idle_timeout = -1,
+	}
+	held, alive, calls, releases := abuse_unread(t, config, "/big", 6 * time.Second)
+	testing.expect(t, !held, "the unread response still holds its slot")
+	testing.expect(t, alive, "only the stream is reset; the connection stays")
+	testing.expect_value(t, calls, 2)
+	testing.expect_value(t, releases, calls)
+}
+
+// A response that opts out of the rule (Server_Request.response_min_rate
+// negative), such as server-sent events, is not reset however slowly its
+// client reads.
+@(test)
+h3_streaming_response_with_the_opt_out_survives :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	config := Live_Config {
+		endpoint            = {net.IP4_Loopback, 0},
+		credentials         = store,
+		idle                = {timeout = 2 * time.Second},
+		response_rate_grace = time.Second,
+	}
+	held, alive, _, _ := abuse_unread(t, config, "/events", 4 * time.Second)
+	testing.expect(t, held && alive, "the opted-out stream was reset")
+}
+
+// Accepts response octets at rate octets a second.
+@(private = "file")
+Abuse_Slow_Sink :: struct {
+	start:    time.Time,
+	rate:     int,
+	accepted: int,
+}
+
+@(private = "file")
+abuse_slow_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
+	s := cast(^Abuse_Slow_Sink)data
+	if final {
+		return 0, .Ready
+	}
+	if s.start == {} {
+		s.start = time.now()
+	}
+	allowed := int(time.duration_seconds(time.since(s.start)) * f64(s.rate)) - s.accepted
+	n := clamp(allowed, 0, len(chunk))
+	s.accepted += n
+	if n < len(chunk) {
+		return n, .Pending
+	}
+	return n, .Ready
+}
+
+// A client that reads slowly but steadily, above the minimum rate, gets the
+// whole response.
+@(test)
+h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint            = {net.IP4_Loopback, 0},
+		credentials         = store,
+		on_request          = abuse_handler,
+		on_request_user     = server,
+		response_min_rate   = 100 * 1024,
+		response_rate_grace = time.Second,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
+	pool := new(Pool)
+	defer free(pool)
+	slow := Abuse_Slow_Sink {
+		rate = 300 * 1024,
+	}
+	sink := Body_Sink {
+		data  = &slow,
+		write = abuse_slow_write,
+	}
+	r := pool_exchange_request(
+		pool,
+		{net.IP4_Loopback, port},
+		"synthetic.invalid",
+		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), 20 * time.Second),
+	)
+	testing.expectf(t, r.error == .None && r.status == 200, "the slow download failed: %v", r.error)
+	testing.expect_value(t, slow.accepted, 1024 * 1024)
+	// The same download read below the minimum rate is reset.
+	slower := Abuse_Slow_Sink {
+		rate = 20 * 1024,
+	}
+	sink.data = &slower
+	started := time.now()
+	cut := pool_exchange_request(
+		pool,
+		{net.IP4_Loopback, port},
+		"synthetic.invalid",
+		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), 20 * time.Second),
+	)
+	pool_close(pool)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	took := time.since(started)
+	// Well before the client's own 20 s deadline: the server reset it.
+	testing.expectf(t, cut.error != .None && cut.error != .Deadline, "a download below the minimum rate: %v", cut.error)
+	testing.expectf(t, took < 10 * time.Second, "reset after %v", took)
+	testing.expect(t, slower.accepted < 1024 * 1024)
 }

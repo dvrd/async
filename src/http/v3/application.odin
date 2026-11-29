@@ -28,6 +28,11 @@ Server_Request :: struct {
 	headers:                   []Field,
 	body:                      []u8,
 	user_data:                 rawptr,
+	// This response's minimum rate in octets a second (Live_Config.
+	// response_min_rate): zero is the connection's, negative turns the rule
+	// off for it (a response that streams by design, such as server-sent
+	// events). The application may change it until the request is released.
+	response_min_rate:         int,
 }
 Response_Status :: enum {
 	Pending,
@@ -1150,10 +1155,16 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 		return
 	}
 
+	slot.rate_blocked = false
+
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if slot.response_at < slot.response_n {
 			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + conn.STREAM_BYTES)]
 			n, e := bounded_stream_write(&s.transport, slot.id, piece, false)
+
+			if slot.rate_started {
+				slot.rate_octets += i64(n)
+			}
 
 			if e != .None && !stream_write_wait(e) {
 				// A peer that asked for this one response to stop (it may do so
@@ -1172,6 +1183,8 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			// The stream took less than offered: it is full until the peer
 			// acknowledges or grants more.
 			if n < len(piece) {
+				slot.rate_blocked = true
+				slot.rate_started = true
 				return
 			}
 
@@ -1286,6 +1299,8 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			_, e := bounded_stream_write(&s.transport, slot.id, nil, true)
 
 			if stream_write_wait(e) {
+				slot.rate_blocked = true
+				slot.rate_started = true
 				return
 			}
 
@@ -1370,6 +1385,10 @@ live_send_application :: proc(s: ^Live) {
 		if s.dead {
 			return
 		}
+
+		if !live_response_rate(s, &slot, transport_now()) {
+			return
+		}
 	}
 
 	server_shutdown_progress(s)
@@ -1446,6 +1465,50 @@ live_send_application :: proc(s: ^Live) {
 			return
 		}
 	}
+}
+
+// The minimum-progress rule for responses (Live_Config.response_min_rate):
+// samples the response's progress after a write pass. The interval since the
+// last sample counts as measured when the transport refused part of the
+// response at that sample; once the measured time reached the grace, the
+// octets the transport took since the response first waited must average
+// the rate, or the stream is reset with H3_REQUEST_CANCELLED and released.
+// False only when the connection failed.
+live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
+	if !slot.used || !slot.ready || slot.released || slot.extended || slot.cancel_pending || slot.id & 3 != 0 {
+		return true
+	}
+
+	rate := i64(s.config.response_min_rate)
+
+	if slot.request.response_min_rate != 0 {
+		rate = i64(slot.request.response_min_rate)
+	}
+
+	if rate == 0 {
+		rate = RESPONSE_MIN_RATE
+	}
+
+	if rate < 0 {
+		slot.rate_last = 0
+		return true
+	}
+
+	if slot.rate_last != 0 && slot.rate_was_blocked && now > slot.rate_last {
+		slot.rate_measured += now - slot.rate_last
+	}
+
+	slot.rate_last = now
+	slot.rate_was_blocked = slot.rate_blocked
+	grace := handshake_budget_ms(s.config.response_rate_grace if s.config.response_rate_grace > 0 else RESPONSE_RATE_GRACE)
+	// The measured time the octets taken so far cover at the rate.
+	covered := slot.rate_octets * 1000 / rate
+
+	if slot.rate_measured < grace || slot.rate_measured <= covered {
+		return true
+	}
+
+	return live_stream_error(s, slot, .H3_Request_Cancelled)
 }
 
 // Application ownership is retired promptly, independently of feedback credit.
