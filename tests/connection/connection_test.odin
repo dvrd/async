@@ -1,6 +1,7 @@
 package connection
 
 import async "../runtime"
+import "core:log"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -599,4 +600,156 @@ linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
 	blank: Transport
 	testing.expect_value(t, linger(nil, {}).kind, async.Error_Kind.Invalid_Config)
 	testing.expect_value(t, linger(&blank, {}).kind, async.Error_Kind.Invalid_Config)
+}
+
+// A transport that writes a large buffer while a read waits for input that
+// comes only at the end (plan 084, Saba's note on the bridge): the drives the
+// write's readiness brings do not each try recv on the empty socket, and a
+// write the socket takes in part is offered the rest in the same drive. The
+// read still completes when the peer finally sends.
+DUPLEX_BYTES :: 8 << 20
+
+Duplex_Probe :: struct {
+	task:       async.Task,
+	loop:       Executor,
+	backend:    Transport,
+	socket:     async.Socket,
+	read_op:    net.Async_Operation,
+	write_op:   net.Async_Operation,
+	close_op:   net.Async_Operation,
+	input:      [4096]u8,
+	output:     []u8,
+	began:      bool,
+	read_done:  bool,
+	write_done: bool,
+	closing:    bool,
+	closed:     bool,
+	read:       net.Async_Result,
+	written:    net.Async_Result,
+	// The bridge's counters when the write completed and when the read did.
+	at_write:   Executor,
+	at_read:    Executor,
+	finished:   sync.Sema,
+}
+
+duplex_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
+	s := cast(^Duplex_Probe)p
+	r := s.task.runtime
+	if !s.began {
+		s.began = true
+		assert(init_executor(&s.loop, r, &s.task).kind == .None)
+		assert(init_transport(&s.backend, &s.loop, s.socket).kind == .None)
+		s.read_op = {
+			callback = proc(op: ^net.Async_Operation) {
+				s := cast(^Duplex_Probe)op.user_data
+				s.read, s.read_done = op.result, true
+				s.at_read = s.loop
+			},
+			user_data = s,
+		}
+		s.write_op = {
+			callback = proc(op: ^net.Async_Operation) {
+				s := cast(^Duplex_Probe)op.user_data
+				s.written, s.write_done = op.result, true
+				s.at_write = s.loop
+			},
+			user_data = s,
+		}
+		s.close_op = {
+			callback = proc(op: ^net.Async_Operation) {
+				(cast(^Duplex_Probe)op.user_data).closed = true
+			},
+			user_data = s,
+		}
+		assert(net.async_read(stream(&s.backend), &s.read_op, s.input[:]) == nil)
+		assert(net.async_write(stream(&s.backend), &s.write_op, s.output) == nil)
+	}
+	if s.read_done && s.write_done && !s.closing {
+		s.closing = true
+		assert(net.async_close(stream(&s.backend), &s.close_op) == nil)
+	}
+	result := drive(&s.loop)
+	if s.closed {
+		return .Done
+	}
+	if s.read_done && s.write_done && !s.closing {
+		// The callbacks just ran: close on the next resume.
+		return .Yield
+	}
+
+	return result
+}
+
+@(test)
+a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(Linger_Fixture)
+	defer free(f)
+	assert(async.init(&f.r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
+	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(error == nil)
+	endpoint, cause := net.bound_endpoint(listener)
+	assert(cause == .None)
+	client, dial_error := net.dial_tcp(endpoint)
+	assert(dial_error == nil)
+	accept_error: net.Accept_Error
+	f.peer, _, accept_error = net.accept_tcp(listener)
+	assert(accept_error == .None)
+	net.close(listener)
+	assert(net.set_option(f.peer, .Receive_Timeout, 10 * time.Second) == .None)
+
+	s := new(Duplex_Probe)
+	defer free(s)
+	s.output = make([]u8, DUPLEX_BYTES)
+	defer delete(s.output)
+	for &c, i in s.output {
+		c = u8(i % 251)
+	}
+	s.task = {
+		data      = s,
+		resume    = duplex_probe_resume,
+		on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done},
+		on_done   = proc(p: rawptr) {sync.post(&(cast(^Duplex_Probe)p).finished)},
+	}
+	assert(async.register(&f.r, &s.task).kind == .None)
+	adopted: async.Error
+	s.socket, adopted = async.adopt(&f.r, &s.task, client)
+	assert(adopted.kind == .None)
+	assert(async.start(&f.r).kind == .None)
+	assert(async.wake(&f.r, &s.task))
+
+	// The peer reads everything, in small pieces so the writer waits often.
+	buffer: [16 * 1024]u8
+	received, mismatch := 0, -1
+	for received < DUPLEX_BYTES {
+		n, recv_error := net.recv_tcp(f.peer, buffer[:])
+		if recv_error != nil || n <= 0 {
+			break
+		}
+		for c, i in buffer[:n] {
+			if mismatch < 0 && c != u8((received + i) % 251) {
+				mismatch = received + i
+			}
+		}
+		received += n
+	}
+	testing.expect_value(t, received, DUPLEX_BYTES)
+	testing.expect_value(t, mismatch, -1)
+	// Only now does the read get its input.
+	time.sleep(50 * time.Millisecond)
+	sent, send_error := net.send_tcp(f.peer, transmute([]u8)string("x"))
+	testing.expect(t, send_error == nil && sent == 1, "the peer sent")
+
+	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
+	testing.expect(t, s.read_done && s.read.err == nil && s.read.count == 1, "the read got the peer's octet")
+	testing.expect(t, s.write_done && s.written.err == nil && s.written.count == DUPLEX_BYTES, "the write went out whole")
+	w := &s.at_write
+	log.infof(
+		"%d MiB written: %d resumes, %d writes (%d waited, %d partial); the pending read: %d recv, %d found nothing",
+		DUPLEX_BYTES >> 20, w.resumes, w.writes, w.write_waits, w.partial_writes, w.reads, w.read_waits,
+	)
+	testing.expectf(t, w.resumes > 10, "%d resumes", w.resumes)
+	testing.expectf(t, w.read_waits <= 4 && w.reads <= 4, "%d recv (%d found nothing) during %d resumes", w.reads, w.read_waits, w.resumes)
+	testing.expectf(t, s.at_read.reads == w.reads + 1, "%d recv in all", s.at_read.reads)
+	linger_fixture_end(t, f)
 }

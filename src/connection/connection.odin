@@ -47,6 +47,11 @@ Executor :: struct {
 	write_waits:                                      u64,
 	// Successful native writes that accepted fewer than the remaining bytes.
 	partial_writes:                                   u64,
+	// Native reads (recv) the pending read operations made, and those of them
+	// that found the socket empty and armed its read readiness.
+	reads, read_waits:                                u64,
+	// Native writes (send) the pending write operations made.
+	writes:                                           u64,
 }
 
 Transport :: struct {
@@ -65,11 +70,20 @@ Transport :: struct {
 	// which never lingers.
 	_linger:               async.Deadline,
 	_lingering, _aborted:  bool,
+	// The last recv of a read operation found the socket empty and armed its
+	// read readiness, and no readiness has been consumed since without a recv
+	// (see progress).
+	_read_parked:          bool,
 }
 
 // Lingering reads per drive before it yields to other tasks.
 @(private)
 LINGER_ROUNDS :: 16
+
+// Sends per drive for one write operation the socket takes only in part,
+// before the drive moves on (and the task yields to others).
+@(private)
+WRITE_ROUNDS :: 8
 
 @(private)
 Job :: struct {
@@ -456,41 +470,66 @@ progress :: proc(s: ^Transport, channel: ^Operation, write: bool) {
 		return
 	}
 
-	n: int
-	error: async.Error
-
-	if write {
-		n, error = async.write(s._socket, channel.buffer[channel.count:])
-	} else {
-		n, error = async.read(s._socket, channel.buffer)
+	if !write && s._read_parked {
+		// The last recv found the socket empty and armed its read readiness.
+		// The reactor is edge-triggered and records every readable edge in
+		// the socket's slot (data, the peer's end, an error) until a wait
+		// consumes it, and nothing consumed one since without clearing
+		// _read_parked (suspend does). So without a recorded edge another
+		// recv would only find the socket empty again: this wait is the
+		// check, a lock and no system call. Pending re-arms the read
+		// interest; anything else (the edge, consumed now) is a recv.
+		if async.wait_socket(s._socket, .Read, {}).kind == .Pending {
+			return
+		}
+		s._read_parked = false
 	}
 
-	if n < 0 || n > len(channel.buffer) - channel.count {
-		finish_pending(channel, net.Connection_Error.Invalid_Count)
-		return
-	}
+	// A write the socket takes only in part is offered the rest again at once,
+	// up to WRITE_ROUNDS times, rather than once per drive.
+	for _ in 0 ..< (WRITE_ROUNDS if write else 1) {
+		n: int
+		error: async.Error
 
-	if write && error.kind == .None && n > 0 && n < len(channel.buffer) - channel.count {
-		s._executor.partial_writes += 1
-	}
-
-	channel.count += n
-
-	if error.kind == .Pending {
 		if write {
-			s._executor.write_waits += 1
+			s._executor.writes += 1
+			n, error = async.write(s._socket, channel.buffer[channel.count:])
+		} else {
+			s._executor.reads += 1
+			n, error = async.read(s._socket, channel.buffer)
 		}
 
-		return
-	}
+		if n < 0 || n > len(channel.buffer) - channel.count {
+			finish_pending(channel, net.Connection_Error.Invalid_Count)
+			return
+		}
 
-	if error.kind != .None {
-		finish_pending(channel, translate_kept(s, error, write))
-		return
-	}
+		if write && error.kind == .None && n > 0 && n < len(channel.buffer) - channel.count {
+			s._executor.partial_writes += 1
+		}
 
-	if !write || channel.count == len(channel.buffer) {
-		channel.done = true
+		channel.count += n
+
+		if error.kind == .Pending {
+			if write {
+				s._executor.write_waits += 1
+			} else {
+				s._executor.read_waits += 1
+				s._read_parked = true
+			}
+
+			return
+		}
+
+		if error.kind != .None {
+			finish_pending(channel, translate_kept(s, error, write))
+			return
+		}
+
+		if !write || channel.count == len(channel.buffer) {
+			channel.done = true
+			return
+		}
 	}
 }
 
@@ -746,6 +785,9 @@ suspend :: proc(s: ^Transport) -> async.Resume_Result {
 	error := async.wait_stream(s._socket, read, write)
 
 	if error.kind == .None {
+		// The readiness it consumed may be the read's: the next drive tries
+		// recv again rather than waiting for an edge already taken.
+		s._read_parked = false
 		s._executor.queue_hops += 1
 		return .Yield
 	}
@@ -847,6 +889,8 @@ linger_step :: proc(s: ^Transport) -> Linger_Step {
 			return .Done
 		}
 	}
+	// These reads consume the read readiness themselves.
+	s._read_parked = false
 	scratch: [4096]u8
 	for _ in 0 ..< LINGER_ROUNDS {
 		_, error := async.read(s._socket, scratch[:])
