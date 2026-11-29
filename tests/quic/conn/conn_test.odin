@@ -737,6 +737,16 @@ stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
 	p.stream_n = 1
 	p.streams[0] = {id = 5, data = []u8{1}}
 	testing.expect(t, !stream_limit_exceeded(&c, p), "the second stream is within the limit")
+	// STOP_SENDING and MAX_STREAM_DATA name this endpoint's sending side: on
+	// a unidirectional stream of the peer they are a state error, not a limit.
+	q: Parsed
+	q.stop_n = 1
+	q.stops[0] = {id = 11}
+	q.credit_n = 1
+	q.credits[0] = {id = 11, value = 10}
+	testing.expect(t, !stream_limit_exceeded(&c, q), "a peer unidirectional stream past the limit in STOP_SENDING")
+	q.stops[0] = {id = 9}
+	testing.expect(t, stream_limit_exceeded(&c, q), "a peer bidirectional stream past the limit in STOP_SENDING")
 }
 
 @(test)

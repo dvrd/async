@@ -1185,13 +1185,16 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
 			return true
 		}
 	}
+	// STOP_SENDING and MAX_STREAM_DATA address this endpoint's sending
+	// side: for a stream of the peer only a bidirectional one has one (on a
+	// unidirectional one they are a stream state error, not a limit).
 	for f in parsed.stops[:parsed.stop_n] {
-		if beyond(c, f.id) {
+		if f.id & 2 == 0 && beyond(c, f.id) {
 			return true
 		}
 	}
 	for f in parsed.credits[:parsed.credit_n] {
-		if beyond(c, f.id) {
+		if f.id & 2 == 0 && beyond(c, f.id) {
 			return true
 		}
 	}
