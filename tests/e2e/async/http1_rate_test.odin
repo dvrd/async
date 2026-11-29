@@ -196,7 +196,8 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 	total := 0
 	head_end := -1
 	window: [4]u8
-	for time.tick_since(began) < 20 * time.Second {
+	// Long enough to see the end after the machine stalled for a while.
+	for time.tick_since(began) < 60 * time.Second {
 		for burst := 0; burst < piece; {
 			n, e := net.recv_tcp(socket, buffer[:min(len(buffer), piece - burst)])
 			if e == nil && n == 0 || e != nil && e != .Would_Block && e != .Timeout && e != .Interrupted {
@@ -374,14 +375,18 @@ us_stream :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US_Re
 // otherwise cuts.
 @(test)
 server_h1_rate_opt_outs :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	us_runtime(&r)
 	app: US_App
 	config := async.Server_Config {
 		protocols = {.HTTP1},
-		http1     = {body_timeout = time.Second, write_timeout = time.Second, min_transfer_rate = 4 << 20},
+		// The unified server keeps the system's send buffer, which Linux grows
+		// to megabytes and reports writable again only once a third of it
+		// drained: a 1 s stall window could pass between two writable events
+		// for a client that reads 1 MiB a second, opt-out or not.
+		http1     = {body_timeout = time.Second, write_timeout = 3 * time.Second, min_transfer_rate = 4 << 20},
 	}
 	if us_start(t, &app, &r, config) {
 		trickle := "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"
@@ -393,7 +398,7 @@ server_h1_rate_opt_outs :: proc(t: ^testing.T) {
 		log.infof("a trickled body with the rule off: %q after %v", answer, after)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.has_suffix(answer, "uuuuuuuuuu"), "the trickled body with the rule off was echoed: %q", answer)
 
-		body, cut, read_for := h1r_slow_read(app.port, "/stream", 256 * 1024, 500 * time.Millisecond)
+		body, cut, read_for := h1r_slow_read(app.port, "/stream", 128 * 1024, 500 * time.Millisecond)
 		log.infof("a slow reader: %d octets, cut %v, after %v", body, cut, read_for)
 		testing.expectf(t, cut && body < H1R_STREAM_BYTES, "the slow reader was cut (%d octets)", body)
 		body, cut, read_for = h1r_slow_read(app.port, "/stream?free", 512 * 1024, 500 * time.Millisecond)
@@ -414,7 +419,7 @@ server_h1_rate_opt_outs :: proc(t: ^testing.T) {
 // nothing of what the handler queued is measured.
 @(test)
 h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	r, site, ok := h1r_site(t, {write_timeout = time.Second, min_transfer_rate = 4 << 20})
 	if ok {

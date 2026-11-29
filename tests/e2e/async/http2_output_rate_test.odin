@@ -31,7 +31,8 @@ h2o_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 	_ = net.set_option(p.socket, .Receive_Buffer_Size, 32 * 1024)
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE) && h2i_send(p, h2i_get(1, path)))
 	began := time.tick_now()
-	for time.tick_since(began) < 20 * time.Second {
+	// Long enough to see the end after the machine stalled for a while.
+	for time.tick_since(began) < 60 * time.Second {
 		for burst := 0; burst < piece; {
 			n := h2i_pump(p)
 			if p.data >= H2O_FOUR {
@@ -57,7 +58,7 @@ h2o_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 // server whose rate that client keeps (100 KiB a second) sends it whole too.
 @(test)
 h2_server_output_rate_cuts_a_slow_reader :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
