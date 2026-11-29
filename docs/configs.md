@@ -304,6 +304,7 @@ test that fails first (step 2).
 | --- | --- | --- | --- | --- | --- |
 | `Server_Config` | nested fields | section 4 | section 4 | **yes** (rejections) | tests/server_test.odin:31-32 (expects the overwrite: becomes a rejection test plus a pass-through test), 219-222 (unchanged) |
 | `Server_Config` | `http1.allocator` | - | derived default | none | - |
+| `Server_Config` | `max_connections_per_address` | absent | **new** `int` (plan 082): zero no per-address limit (the default: a server behind a proxy sees one address), negative `.Invalid_Config`; the key is the whole address, as `H3_Listener_Config.max_connections_per_address`'s; a connection over it is closed at accept | none at zero | tests/e2e/async/server_limit_test.odin, tests/server_test.odin |
 | `Server_Config` | `connection_limits` zero | a child that admits nothing | no child (section 2) | **yes** | new test |
 | `Client_Config` | nested fields | section 4 | section 4 | **yes** (rejections) | tests/client_test.odin:12-17 (passes a `dial.deadline` and expects it cleared: becomes `.Invalid_Config`); tests/e2e/async/client_test.odin:767-790 (`client_dials_with_fresh_dns_ids` passes `dns_ids` and checks that two dials send different IDs: kept, D1); surf src/origin.odin:146 |
 

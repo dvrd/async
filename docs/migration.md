@@ -44,6 +44,14 @@ A behaviour change of the HTTP/2 server facade and the unified server. Additions
 | The write stall timer (`response_timeout`, 5 s) was cleared by any octet written: a client that read the connection a few octets at a time kept a large response, its stream and its buffers for as long as it liked | `H2_Server_Config.response_min_rate` and `response_rate_grace` (zero: `H2_DEFAULT_BODY_MIN_RATE`, 500 octets a second, and `H2_DEFAULT_BODY_RATE_GRACE`, 20 s, as for request bodies; a negative rate turns the rule off). While a request that keeps the rule has response octets waiting, the time the Stream refuses writes must stay within the grace plus what the octets written cover at the rate, or the connection is closed with `.Timeout` (`h2_server_failure`) and its requests reset. Flow control's wait for the client's credit and a handler that produces slowly are not measured. The rule is the connection's, not a stream's: the Stream is what the client reads slowly, whichever streams share it, so a healthy stream is never reset for another's octets, and a per-stream rule would charge each stream for the others' share of the same socket |
 | A response that streams by design had no rule to meet | `response_min_rate(w, -1)` (`h2_response_min_rate(s, id, -1)`) turns the rule off for a response; a connection whose open requests all did, or are tunnels (websockets, CONNECT), is not measured. **Hosts check**: a server-sent-events or long-polling handler whose clients may read slowly turns it off; a connection that also carries a large download to a slow reader is still closed |
 
+### The unified server can limit TCP connections per address (plan 082)
+
+An addition to the unified server: `Server_Config.max_connections_per_address`. Nothing changes at its zero value.
+
+| Before | Now |
+| --- | --- |
+| One client could take every TCP connection the server serves (`max_connections`, by default the runtime's task capacity) | `Server_Config.max_connections_per_address` closes a connection as soon as it is accepted when its peer's address already has that many, as the HTTP/3 listener's field of the same name does, and with the same key: the whole IPv4 or IPv6 address, no IPv6 prefix grouping. **Zero, the default, is no per-address limit**: a server behind a proxy or a load balancer sees one address for every client. **Hosts check**: a host that faces clients directly sets it |
+
 ## v0.8.0
 
 `v0.8.0` carries every section below, down to the `v0.7.0` heading, so a consumer moving its pin from `v0.7.0` to `v0.8.0` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
