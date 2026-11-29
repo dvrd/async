@@ -12,6 +12,7 @@ import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import "shared:async/quic"
 import "shared:async/quic/conn"
 
 @(test)
@@ -43,7 +44,10 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	testing.expect(t, !live_config_valid(bad), "port out of range")
 	bad = config
 	bad.retry_above = -1
-	testing.expect(t, !live_config_valid(bad), "negative retry threshold")
+	testing.expect(t, live_config_valid(bad), "a negative threshold turns the listener's own Retry off")
+	tokens: quic.Retry_Tokens
+	bad.retry = &tokens
+	testing.expect(t, !live_config_valid(bad), "negative retry threshold with retry")
 	bad = config
 	bad.max_request_fields = MAX_REQUEST_FIELDS + 1
 	testing.expect(t, !live_config_valid(bad), "too many request fields")

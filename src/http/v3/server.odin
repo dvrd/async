@@ -135,10 +135,16 @@ Live_Config :: struct {
 	// address's stalest handshake that never validated it; it is refused when
 	// every held connection has.
 	max_connections_per_address: int,
-	// Listener only, with retry set. Zero challenges every new connection with
-	// a Retry. A positive value admits connections directly while fewer than
-	// that many are held and challenges once the table is that full, so the
-	// round trip is paid only under pressure.
+	// Listener only. With retry set: zero challenges every new connection
+	// with a Retry; a positive value admits connections directly while fewer
+	// than that many are held and challenges once the table is that full, so
+	// the round trip is paid only under pressure. A full table challenges
+	// either way. Without retry the listener keeps a Retry token key of its
+	// own (random, made by listener_listen, never shared) and challenges new
+	// connections under pressure only: while its table is full, or while
+	// handshakes that never proved their address hold more than half of it,
+	// so spoofed Initials cannot fill it. A negative value turns that off (no
+	// Retry at all); with retry set a negative value is refused.
 	retry_above:             int,
 	// Listener only. The UDP receive buffer the listener asks its socket for,
 	// in bytes: a burst of handshakes arriving while the listener is busy
@@ -164,6 +170,9 @@ MAX_REQUEST_FIELD_BYTES :: 48 * 1024
 TRAILER_FIELDS :: 32
 TRAILER_FIELD_BYTES :: 4096
 RESPONSE_WIRE :: 8192
+// The Retry tokens of a listener without retry (retry_above) live this many
+// seconds: a token comes back one round trip after it was issued.
+LISTENER_RETRY_MAX_AGE :: i64(10)
 
 // A Live_Config with every field at its documented default: a 30 s idle
 // timeout, handshake and request budgets, LISTENER_CONNECTIONS connections and
@@ -190,7 +199,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.max_connections >= 0 &&
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
 		config.max_connections_per_address >= 0 &&
-		config.retry_above >= 0 &&
+		(config.retry_above >= 0 || config.retry == nil) &&
 		receive_buffer_valid(config.receive_buffer_bytes) &&
 		idle_config_valid(config.idle) &&
 		config.handshake_timeout >= 0 &&
@@ -315,6 +324,8 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 }
 
 Live :: struct {
+	// When the listener admitted the connection.
+	admitted_at:                                               time.Time,
 	idle:                                                      clock.State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
@@ -2256,6 +2267,9 @@ Listener :: struct {
 	refused_address:       u64,
 	peers:                 []^Live,
 	touched:               []time.Time,
+	// The Retry token key of a listener without retry (retry_above).
+	auto_retry:            quic.Retry_Tokens,
+	auto_retry_ready:      bool,
 }
 listener_occupied :: proc(s: ^Listener) -> int {
 	count := 0
@@ -2304,12 +2318,38 @@ listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	return victim
 }
 
+// Handshakes whose address was never validated, by Retry or by the client's
+// Handshake packets: what spoofed Initials can fill.
+listener_unvalidated :: proc(s: ^Listener) -> int {
+	count := 0
+
+	for p in s.peers {
+		if p != nil && !p.complete && !p.adopted && !p.validated && !p.retry.validated {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// Whether a listener without retry challenges new connections now
+// (Live_Config.retry_above): its table is full, or unvalidated handshakes hold
+// more than half of it.
+listener_pressed :: proc(s: ^Listener) -> bool {
+	return listener_occupied(s) >= len(s.peers) || 2 * listener_unvalidated(s) > len(s.peers)
+}
+
 // The slot of the least recently touched peer whose handshake has not
 // completed, preferring one whose address was never validated: spoofed
-// Initials are sent once and never touched again. A connection that finished
-// its handshake is never given up for a newcomer. Returns the slot, or -1.
-// Nothing is freed here: the newcomer is prepared first (listener_evict).
-listener_evict_candidate :: proc(s: ^Listener) -> int {
+// Initials are sent once and never touched again. A newcomer that has not
+// proved its address itself (newcomer_validated false) does not displace a handshake
+// that began less than LISTENER_EVICT_QUIET (about one probe timeout) ago: it
+// is dropped and retransmits, so a burst of spoofed Initials cannot cycle a
+// real client's handshake out before its next flight. A connection that
+// finished its handshake is never given up for a newcomer. Returns the slot,
+// or -1. Nothing is freed here: the newcomer is prepared first
+// (listener_evict).
+listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
 	victim := -1
 	victim_validated := false
 
@@ -2325,6 +2365,10 @@ listener_evict_candidate :: proc(s: ^Listener) -> int {
 		// each would evict the one before it until none completes. Only one
 		// that has gone quiet is.
 		if validated && time.since(s.touched[i]) < LISTENER_EVICT_QUIET {
+			continue
+		}
+
+		if !newcomer_validated && time.since(p.admitted_at) < LISTENER_EVICT_QUIET {
 			continue
 		}
 
@@ -2358,6 +2402,10 @@ listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata
 	p.config = s.config
 	p.config.endpoint.port = 0
 
+	if admission.validated && s.config.retry == nil && s.auto_retry_ready {
+		p.config.retry = &s.auto_retry
+	}
+
 	if !live_prepare(p) {
 		return
 	}
@@ -2386,6 +2434,32 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 	free(p)
 	s.peers[victim] = nil
 	s.evicted += 1
+}
+
+// The Retry token key of a listener without retry: random, the listener's
+// own, never shared. With stateless resets its tokens must not outlive what
+// the reset secrets retain (reset_config_valid). False leaves the listener
+// without automatic Retry.
+listener_auto_retry :: proc(s: ^Listener) -> bool {
+	if s.config.retry != nil || s.config.retry_above < 0 {
+		return false
+	}
+
+	max_age := LISTENER_RETRY_MAX_AGE
+
+	if s.config.reset != nil {
+		max_age = min(max_age, quic.reset_secrets_retention_ms(s.config.reset) / 1000)
+	}
+
+	if max_age <= 0 {
+		return false
+	}
+
+	secret: [quic.RETRY_TOKEN_KEY_BYTES]u8
+	crypto.rand_bytes(secret[:])
+	defer crypto.zero_explicit(&secret, size_of(secret))
+
+	return quic.retry_tokens_init(&s.auto_retry, secret[:], 1, max_age, time.to_unix_seconds(time.now())) == .None
 }
 
 listener_listen :: proc(s: ^Listener) -> (int, bool) {
@@ -2435,6 +2509,7 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 	s.socket = fd
 	s.have_socket = true
 	s.ecn_capable = net.udp_enable_ecn(fd, net.family_from_endpoint(s.config.endpoint))
+	s.auto_retry_ready = listener_auto_retry(s)
 
 	udp_ask_receive_buffer(fd, listener_receive_buffer(s.config))
 
@@ -2507,6 +2582,11 @@ listener_close :: proc(s: ^Listener) {
 	if s.have_socket {
 		net.close(s.socket)
 		s.have_socket = false
+	}
+
+	if s.auto_retry_ready {
+		quic.retry_tokens_destroy(&s.auto_retry)
+		s.auto_retry_ready = false
 	}
 }
 LISTENER_RECEIVE_STEPS :: 32
@@ -2731,23 +2811,36 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 				// Below the pressure threshold a first Initial is admitted without
 				// the Retry round trip. One that already carries a token is always
-				// checked against it.
+				// checked against it. A full table challenges: only a newcomer
+				// that proved its address may take a slot that is held.
 				relaxed :=
 					s.config.retry != nil &&
 					s.config.retry_above > 0 &&
 					authenticated &&
 					!at_limit &&
 					len(candidate.token) == 0 &&
-					listener_occupied(s) < s.config.retry_above
+					listener_occupied(s) < min(s.config.retry_above, len(s.peers))
+
+				// Without retry the listener challenges with a key of its own
+				// while it is under pressure (retry_above), and checks a token it
+				// issued so. An address at its limit is refused as before.
+				tokens := s.config.retry
+
+				if tokens == nil &&
+				   s.auto_retry_ready &&
+				   !at_limit &&
+				   (listener_pressed(s) || len(view.token) > 0) {
+					tokens = &s.auto_retry
+				}
 
 				if authenticated && relaxed {
 					allowed = true
 				} else if authenticated {
-					admission, allowed = retry_admit(s.config.retry, s.socket, candidate, from, n, s.config.reset)
+					admission, allowed = retry_admit(tokens, s.socket, candidate, from, n, s.config.reset)
 				} else if view.kind == .Initial {
 					// A stateless Retry may challenge an unverified Initial;
 					// failure to authenticate still never allocates a peer.
-					_, _ = retry_admit(s.config.retry, s.socket, view, from, n, s.config.reset)
+					_, _ = retry_admit(tokens, s.socket, view, from, n, s.config.reset)
 				}
 
 				// At the limit, a newcomer that returned a Retry token owns the
@@ -2792,7 +2885,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					// A full table gives up its stalest unfinished handshake.
 					// A draining listener gives nothing up to answer a refusal.
 					if index < 0 && !s.draining {
-						index = listener_evict_candidate(s)
+						index = listener_evict_candidate(s, admission.validated)
 						evict = index >= 0
 					}
 
@@ -2810,6 +2903,12 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						} else {
 							p.config = s.config
 							p.config.endpoint.port = 0
+
+							// A newcomer that answered the listener's own Retry
+							// completes it against the same key.
+							if admission.validated && s.config.retry == nil {
+								p.config.retry = &s.auto_retry
+							}
 
 							if relaxed {
 								// Admitted unchallenged: the peer must not issue a
@@ -2837,6 +2936,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							p.peer = from
 							p.have_peer = true
 							p.retry = admission
+							p.admitted_at = now
 							s.peers[index] = p
 
 							if s.draining {

@@ -90,8 +90,14 @@ H3_Listener_Config :: struct {
 	// Connections per peer address. Zero is no per-address limit
 	// (max_connections still bounds them all).
 	max_connections_per_address: int,
-	// The count above which new connections must answer a Retry (with retry
-	// set). Zero is always.
+	// With retry set: the count above which new connections must answer a
+	// Retry; zero is always. Without retry the listener keeps a random Retry
+	// key of its own and challenges new connections only under pressure (a
+	// full table, or unproven handshakes holding more than half of it); a
+	// negative retry_above turns that off (a negative value with retry set is
+	// .Invalid_Config). A listener behind a UDP load balancer that routes by
+	// connection ID to several instances sets retry with a key they share, or
+	// turns this off.
 	retry_above:                 int,
 	// The UDP receive buffer the listener asks its socket for, in bytes: a
 	// burst of handshakes waits there while the listener is busy, and what

@@ -4,7 +4,19 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased
 
-The last release is `v0.7.0`. The sections down to the `v0.7.0` heading landed after it, so a consumer moving its pin from `v0.7.0` to the next release (v0.8.0: the HTTP/2 engine's receive API changes) needs those.
+The last release is `v0.8.0`. The sections down to the `v0.8.0` heading landed after it, so a consumer moving its pin from `v0.8.0` to the next release needs those.
+
+### One HTTP/3 client cannot hold the connection table, handshakes, responses or handler starts (plan 081)
+
+Behaviour changes of the HTTP/3 listener (`H3_Listener_Config`, `Server_Config.http3`, and the capsule's `http3.Listener`) with new limits; every new field's zero value is its default. New names are listed in each row.
+
+| Before | Now |
+| --- | --- |
+| Without `retry` the listener never sent a Retry: a full table gave up its least recently touched unvalidated handshake to any newcomer, so 32 spoofed PING-only Initials sent within one round trip of a real client's handshake evicted it (measured: a client 50 ms away failed every attempt) | Without `retry` the listener makes a random Retry token key of its own at `listener_listen` (`http3.Listener.auto_retry`, tokens valid `http3.LISTENER_RETRY_MAX_AGE`, 10 s) and answers new Initials with a Retry while its table is full or unproven handshakes hold more than half of it (`http3.listener_pressed`, `http3.listener_unvalidated`); below that, connections are admitted without the round trip as before. A newcomer that has not proved its address no longer displaces a handshake younger than about one probe timeout (`LISTENER_EVICT_QUIET`, 1 s): it is dropped and retransmits (`http3.listener_evict_candidate` takes the newcomer's validation). `retry_above` negative turns the automatic Retry off (with `retry` set it is refused). With `retry` set nothing changes, except that a full table now challenges even below `retry_above`. **Hosts check**: a listener behind a UDP load balancer that routes by connection ID to several instances sets `retry` with a key they share, or sets `retry_above = -1`: a Retry token of one instance is not valid at another |
+
+## v0.8.0
+
+`v0.8.0` carries every section below, down to the `v0.7.0` heading, so a consumer moving its pin from `v0.7.0` to `v0.8.0` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
 
 ### HTTP/2 holds received DATA per stream in bytes, inside a fixed connection budget (plan 079)
 

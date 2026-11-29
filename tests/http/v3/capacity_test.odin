@@ -362,7 +362,9 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 		roots.roots[:roots.count],
 		time.time_add(time.now(), 120 * time.Millisecond),
 	)
-	testing.expect_value(t, denied.error, .Deadline)
+	// A full table answers a newcomer with the listener's own Retry and,
+	// with no slot it may take, refuses it at once (CONNECTION_REFUSED).
+	testing.expect_value(t, denied.error, .Network)
 	pool_drain(&first)
 	deadline := time.time_add(time.now(), 2 * time.Second)
 

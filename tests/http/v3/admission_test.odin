@@ -63,7 +63,9 @@ admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool) -> Clie
 }
 
 // A table filled by handshakes that never finish does not shut out a client
-// that will finish its own.
+// that will finish its own. The listener's own Retry is off, so the strangers
+// fill the table; a newcomer waits until they are older than about one probe
+// timeout (LISTENER_EVICT_QUIET) and then takes the slot of one.
 @(test)
 h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
@@ -79,6 +81,7 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 		on_request_user   = &probe,
 		max_connections   = 4,
 		handshake_timeout = 30 * time.Second,
+		retry_above       = -1,
 	}
 
 	port, ok := listener_listen(&server.listener)
