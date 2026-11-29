@@ -196,6 +196,9 @@ H3_Listener :: struct {
 	_user:       rawptr,
 	_config:     H3_Listener_Config,
 	_records:    [dynamic]^H3_Record,
+	// Handlers started and not finished, by the capsule's connection number
+	// (H3_CONNECTION_HANDLERS); allocated at the first record.
+	_handlers:   map[u64]int,
 	_generation: u64,
 	_port:       int,
 	// h3_listener_wake, from any thread.
@@ -595,6 +598,7 @@ h3_listener_destroy :: proc(l: ^H3_Listener) {
 	h3_listener_stop(l)
 	context.allocator = l._config.allocator
 	delete(l._records)
+	delete(l._handlers)
 	if l._signal != {} {
 		signal_api.detach(l._signal)
 		signal_api.release(&l._signal)
@@ -1017,8 +1021,10 @@ H3_Record :: struct {
 	// h3_response_min_rate: zero is the listener's.
 	rate_override:       int,
 	// The capsule's number for the request's connection
-	// (http3.Server_Request.connection).
+	// (http3.Server_Request.connection), and whether the record counts in
+	// H3_Listener._handlers (its handler started and has not finished).
 	connection:          u64,
+	counted:             bool,
 }
 
 @(private)
@@ -1265,6 +1271,7 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 	rec.listener = l
 	rec.generation = l._generation
 	rec.connection = r.connection
+	h3_handler_started(l, rec)
 	rec.capsule = r
 	rec.connect = r.connect
 	rec.storage, rec.headers, rec.trailers = storage, headers, trailers
@@ -1323,6 +1330,7 @@ h3_record_free :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 	}
 	// A request of its connection may be waiting for this handler's place
 	// (h3_on_request): the capsule offers it again at the next step.
+	h3_handler_finished(l, rec)
 	l._again = true
 	if rec.deferred_begun {
 		deferred_destroy(&rec.deferred)
@@ -1443,6 +1451,7 @@ h3_record_run :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 		result := l._handler(l, &rec.request, l._user)
 		if result == .Done {
 			rec.handler_done = true
+			h3_handler_finished(l, rec)
 			if !rec.request.closed {
 				// Abandoned: the capsule resets the stream at its next look.
 				rec.abandoned = true
@@ -1495,9 +1504,17 @@ h3_run_changed :: proc(l: ^H3_Listener) -> bool {
 }
 
 // Handlers started on connection and not finished: the records of its
-// requests, closed or not, whose handler has not returned .Done.
+// requests, closed or not, whose handler has not returned .Done. A counter
+// per connection, so a waiting request costs no scan of the records.
 @(private)
 h3_connection_handlers :: proc(l: ^H3_Listener, connection: u64) -> int {
+	return l._handlers[connection] if l._handlers != nil else 0
+}
+
+// h3_connection_handlers by a scan of the records: what the counter must
+// equal (tests).
+@(private)
+h3_connection_handlers_scan :: proc(l: ^H3_Listener, connection: u64) -> int {
 	count := 0
 	for rec in l._records {
 		if rec.connection == connection && !rec.handler_done {
@@ -1506,6 +1523,35 @@ h3_connection_handlers :: proc(l: ^H3_Listener, connection: u64) -> int {
 	}
 
 	return count
+}
+
+// A record's handler started: it counts for its connection.
+@(private)
+h3_handler_started :: proc(l: ^H3_Listener, rec: ^H3_Record) {
+	if rec.connection == 0 || rec.counted {
+		return
+	}
+	if l._handlers == nil {
+		l._handlers = make(map[u64]int, l._config.allocator)
+	}
+	l._handlers[rec.connection] += 1
+	rec.counted = true
+}
+
+// A record's handler finished, or the record goes: it counts no more. Every
+// path that sets handler_done or frees a record passes here.
+@(private)
+h3_handler_finished :: proc(l: ^H3_Listener, rec: ^H3_Record) {
+	if !rec.counted {
+		return
+	}
+	rec.counted = false
+	left := l._handlers[rec.connection] - 1
+	if left > 0 {
+		l._handlers[rec.connection] = left
+	} else {
+		delete_key(&l._handlers, rec.connection)
+	}
 }
 
 // The capsule's request handler: opens the record, runs the handler and hands

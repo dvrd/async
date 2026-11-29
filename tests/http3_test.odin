@@ -222,7 +222,9 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		for len(l._records) > 0 {
 			h3_record_free(&l, l._records[0])
 		}
+		testing.expect_value(t, len(l._handlers), 0)
 		delete(l._records)
+		delete(l._handlers)
 	}
 	requests := make([]http3.Server_Request, H3_CONNECTION_HANDLERS + 2)
 	defer delete(requests)
@@ -236,6 +238,8 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 1)
 	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS)
+	testing.expect_value(t, h3_connection_handlers(&l, 8), h3_connection_handlers_scan(&l, 8))
 	waiting := &requests[H3_CONNECTION_HANDLERS]
 	testing.expect(t, waiting.user_data == nil, "the request past the limit has no record")
 	// Its stream was reset: the capsule releases it with no record to close.
@@ -256,9 +260,11 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		return .Waiting
 	}
 	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS - 1)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS - 1)
 	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
 	testing.expect(t, waiting.user_data != nil, "the waiting request started")
 	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 2)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), h3_connection_handlers_scan(&l, 7))
 }
 
 @(private = "file")
