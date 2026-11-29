@@ -675,6 +675,70 @@ cid_limit_and_stale_new_ids_are_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.migration.peer_sequence, 4)
 }
 
+// A NEW_CONNECTION_ID past active_connection_id_limit closes the connection
+// with CONNECTION_ID_LIMIT_ERROR (0x09), not PROTOCOL_VIOLATION (RFC 9000
+// section 5.1.1).
+@(test)
+cid_limit_violation_closes_with_connection_id_limit_error :: proc(t: ^testing.T) {
+	c: Connection
+	cid_fixture(&c)
+	p := Parsed {
+		new_id_n = 1,
+	}
+	for seq in 1 ..< 4 {
+		id := [8]u8 {
+			0 = u8(seq),
+		}
+		p.new_ids[0] = CID_Frame {
+			sequence = u64(seq),
+			id = id[:],
+			token = {0 = u8(seq)},
+		}
+		testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, u64(seq), p, c.local_cid[:8]), Error.None)
+	}
+	p.new_ids[0] = CID_Frame {
+		sequence = 4,
+		id = []u8{99},
+		token = {0 = 99},
+	}
+	testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, 4, p, c.local_cid[:8]), Error.Protocol)
+	testing.expect_value(t, c.phase, Phase.Failed)
+	testing.expect_value(t, c.fail_code, u64(0x9))
+}
+
+// A stream of the peer past the advertised MAX_STREAMS closes the connection
+// with STREAM_LIMIT_ERROR (0x04), not FLOW_CONTROL_ERROR (RFC 9000 section
+// 4.6), whether it comes as STREAM or RESET_STREAM.
+@(test)
+stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
+	for reset in ([2]bool{false, true}) {
+		c: Connection
+		cid_fixture(&c)
+		c.recv_streams = {2, 2}
+		// The fixture is a client: the server's bidirectional streams are 1, 5,
+		// 9, ...; 9 is the third, past the limit of two.
+		p: Parsed
+		if reset {
+			p.reset_n = 1
+			p.resets[0] = {id = 9}
+		} else {
+			p.stream_n = 1
+			p.streams[0] = {id = 9, data = []u8{1}}
+		}
+		testing.expect(t, stream_limit_exceeded(&c, p))
+		testing.expect_value(t, apply_parsed(&c, .One_RTT, p), Error.Flow_Control)
+		testing.expect_value(t, c.phase, Phase.Failed)
+		testing.expect_value(t, c.fail_code, u64(0x4))
+	}
+	c: Connection
+	cid_fixture(&c)
+	c.recv_streams = {2, 2}
+	p: Parsed
+	p.stream_n = 1
+	p.streams[0] = {id = 5, data = []u8{1}}
+	testing.expect(t, !stream_limit_exceeded(&c, p), "the second stream is within the limit")
+}
+
 @(test)
 path_response_validates_sent_challenge_origin_on_any_arrival_path :: proc(t: ^testing.T) {
 	c: Connection

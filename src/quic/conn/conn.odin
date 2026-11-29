@@ -820,7 +820,9 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 		code: u64 = 0xa
 		#partial switch err {
 		case .Flow_Control:
-			code = 0x3
+			// A stream the peer may not open yet is STREAM_LIMIT_ERROR, not
+			// FLOW_CONTROL_ERROR (RFC 9000 section 4.6).
+			code = 0x4 if stream_limit_exceeded(c, parsed) else 0x3
 		case .Capacity, .Allocation:
 			code = 0x1
 		}
@@ -1151,7 +1153,8 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: E
 		return nil, false, .Protocol
 	}
 	if index >= c.recv_streams[id >> 1 & 1] {
-		c.reason = "stream limit"
+		// STREAM_LIMIT_ERROR (RFC 9000 section 4.6).
+		fail(c, "stream limit", 0x4)
 		return nil, false, .Flow_Control
 	}
 	if index - next >= u64(free_records(c)) {
@@ -1162,6 +1165,37 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: E
 	}
 	c.opened[id & 3] = index + 1
 	return buf, false, .None
+}
+
+// A frame of parsed names a stream of the peer beyond the limit this endpoint
+// advertised for its kind.
+@(private)
+stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
+	beyond :: proc(c: ^Connection, id: u64) -> bool {
+		return id % 2 != u64(c.role) && id >> 2 >= c.recv_streams[id >> 1 & 1] && find_buf(c, id) == nil
+	}
+	parsed := parsed
+	for f in parsed.streams[:parsed.stream_n] {
+		if beyond(c, f.id) {
+			return true
+		}
+	}
+	for f in parsed.resets[:parsed.reset_n] {
+		if beyond(c, f.id) {
+			return true
+		}
+	}
+	for f in parsed.stops[:parsed.stop_n] {
+		if beyond(c, f.id) {
+			return true
+		}
+	}
+	for f in parsed.credits[:parsed.credit_n] {
+		if beyond(c, f.id) {
+			return true
+		}
+	}
+	return false
 }
 
 // Releases every record whose stream is closed in both directions: all sent
@@ -1619,7 +1653,10 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 		f := parsed.resets[ri]
 		buf, closed, err := peer_record(c, f.id)
 		if err != .None {
-			fail(c, "reset stream", 0x5)
+			// peer_record failed the connection with its own code already.
+			if c.phase != .Failed {
+				fail(c, "reset stream", 0x5)
+			}
 			return err
 		}
 		if !closed {
