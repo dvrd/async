@@ -701,7 +701,9 @@ h3_request_defer :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Produce
 // holds (nothing was sent).
 //
 // x stays the caller's: keep it alive until request.closed, then destroy it.
-// A cancelled or failed x resets the stream.
+// The head's fields are copied at the call. A cancelled or failed x resets the
+// stream; cancelled or failed before the listener sent the head, no head is
+// sent.
 h3_respond :: proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> Error {
 	rec, error := h3_record_get(l, id)
 	if error.kind != .None {
@@ -742,7 +744,9 @@ h3_respond :: proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> 
 // with headers (filtered and checked like a response head) and fills out. A
 // request that is not an extended CONNECT, or one already answered, is
 // .Wrong_Phase; a status outside 200-299 .Invalid_Config (answer those with
-// h3_respond).
+// h3_respond); more fields than a response holds, or names and values longer
+// than HTTP_MAX_HEADER_SIZE, .Capacity. headers is copied: the caller may
+// free it when the call returns.
 h3_tunnel_accept :: proc(l: ^H3_Listener, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error {
 	rec, error := h3_record_get(l, id)
 	if error.kind != .None {
@@ -1347,8 +1351,12 @@ h3_record_free :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 
 // Builds the record's response fields from headers: names lowercased, the
 // fields HTTP/3 forbids and content-length dropped, then content-length from
-// content_length when with_length and the response may carry one. An invalid
-// name or value, or too many fields, is .Invalid_Config.
+// content_length when with_length and the response may carry one. Names and
+// values are copied into the record, so the fields borrow nothing from the
+// caller or the exchange: a handler may cancel or free what it passed as soon
+// as the call returns. An invalid name or value is .Invalid_Config; more
+// fields than a response holds, or names and values longer than
+// http.MAX_HEADER_SIZE, .Capacity. On an error the record is unchanged.
 @(private)
 h3_record_fields :: proc(
 	rec: ^H3_Record,
@@ -1359,10 +1367,16 @@ h3_record_fields :: proc(
 	with_length: bool,
 ) -> Error {
 	allocator := rec.listener._config.allocator
-	bytes := 20
+	// An exchange's head is bounded by its max_header_bytes (at most
+	// http.MAX_HEADER_SIZE); a tunnel's headers by this check.
+	bytes := 0
 	for header in headers {
-		bytes += len(header.name)
+		bytes += len(header.name) + len(header.value)
+		if bytes > http.MAX_HEADER_SIZE {
+			return {kind = .Capacity}
+		}
 	}
+	bytes += 20
 	fields, fields_failed := make([]http3.Field, H3_RESPONSE_FIELDS, allocator)
 	names, names_failed := make([]u8, bytes, allocator)
 	if fields_failed != nil || names_failed != nil {
@@ -1390,9 +1404,10 @@ h3_record_fields :: proc(
 	return {}
 }
 
-// The field section of a response into fields, with lowercased names in
-// names (which holds every header name and 20 octets more). False for an
-// invalid name or value, or more fields than fields holds.
+// The field section of a response into fields, each lowercased name and its
+// value copied into names (which holds every header name and value and 20
+// octets more), so no field points into headers. False for an invalid name or
+// value, or more fields than fields holds.
 @(private)
 h3_response_fields :: proc(
 	fields: []http3.Field,
@@ -1408,7 +1423,7 @@ h3_response_fields :: proc(
 ) {
 	count, used := 0, 0
 	for header in headers {
-		if len(header.name) > len(names) - used {
+		if len(header.name) + len(header.value) > len(names) - used {
 			return 0, false
 		}
 		start := used
@@ -1424,7 +1439,9 @@ h3_response_fields :: proc(
 		if !http.header_name_valid(lower) || !http.header_value_valid(header.value) || count == len(fields) {
 			return 0, false
 		}
-		fields[count] = {lower, header.value, false}
+		value_at := used
+		used += copy(names[used:], header.value)
+		fields[count] = {lower, string(names[value_at:used]), false}
 		count += 1
 	}
 	if with_length &&
@@ -1584,6 +1601,16 @@ h3_on_request :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.S
 	}
 	if !rec.answered {
 		return .Pending
+	}
+	if !rec.tunnel {
+		// The handler may cancel or fail its exchange after answering, before
+		// the capsule takes the answer: the stream is reset without a HEADERS
+		// frame, as HTTP/2 does, rather than sending a head for a response
+		// that will not come.
+		x := rec.exchange
+		if x == nil || (x.state != .Producing && x.state != .Finishing) {
+			return .Failed
+		}
 	}
 	rec.ready = true
 	r.response_min_rate = rec.rate_override
