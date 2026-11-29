@@ -662,6 +662,42 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	end_runtime(t, &r2)
 }
 
+// A finished HTTP/2 response ends its stream on the DATA frame that carries
+// its last octet, not on a separate empty DATA frame the server writes later.
+// A client that has the whole body therefore has the stream's end, and when
+// it closes the connection right away, as curl does once it has a body of
+// the declared length, the request still closes without a reset. Before,
+// on Linux under load, the close sometimes came before the empty frame was
+// written, and the request ended reset with .Peer_Closed.
+@(test)
+server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if us_start(t, app, &r, {protocols = {.H2}}) {
+		p := h2i_dial(app.port)
+		HELLO :: "\x00\x00\x15\x01\x05\x00\x00\x00\x01" + "\x82\x86\x04\x06/hello\x01\x09localhost"
+		testing.expect(t, h2i_send(p, H2I_PREFACE + H2I_SETTINGS + HELLO), "the request was sent")
+		began := time.tick_now()
+		for !p.eof && !h2i_ended(p, 1) && time.tick_since(began) < 5 * time.Second {
+			h2i_pump(p)
+		}
+		ended := h2i_ended(p, 1)
+		data, frames := p.data, p.frames[0]
+		h2i_close(p)
+		testing.expect(t, ended, "the stream ended")
+		testing.expectf(t, data == len("H2 GET /hello"), "the whole body arrived (%d octets)", data)
+		testing.expectf(t, frames == 1, "one DATA frame carried the body and the end (%d DATA frames)", frames)
+	}
+	us_stop(t, app)
+	testing.expect_value(t, us_count(&app.requests, .H2), 1)
+	testing.expect_value(t, us_count(&app.closed, .H2), 1)
+	testing.expect_value(t, us_count(&app.resets, .H2), 0)
+	end_runtime(t, &r)
+}
+
 // A shutdown lets a request still open at its deadline be reset: its handler
 // sees request_closed with request_reset, and the server finishes.
 @(test)

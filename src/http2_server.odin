@@ -671,7 +671,9 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 // (names lowercased, the fields HTTP/2 forbids and content-length dropped,
 // content-length written from the head), then each body chunk, releasing it
 // and calling the handler for more, then the trailers (h2_respond_trailers)
-// or an empty DATA with END_STREAM once x is Finishing, and completes x.
+// or END_STREAM once x is Finishing, and completes x. END_STREAM rides on the
+// DATA frame of the body's last octet when x was Finishing before that frame
+// went, else on an empty DATA frame.
 //
 // x stays the caller's: keep it alive until request.closed, then destroy it.
 // A response that ends before the request body did resets the stream with
@@ -698,7 +700,7 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Er
 		return {kind = .Wrong_Phase}
 	}
 	st.exchange = x
-	st.offset = 0
+	st.offset, st.sent = 0, 0
 	st.deadline = h2_server_stream_deadline(s, st)
 
 	return {}
@@ -2304,8 +2306,9 @@ H2_Server_Stream :: struct {
 	binding:                  Budget_Binding,
 	// The response, while the server still uses it.
 	exchange:                 ^exchange.Exchange,
-	// Bytes of the exchange's front chunk already sent.
+	// Bytes of the exchange's front chunk already sent, and of its whole body.
 	offset:                   int,
+	sent:                     i64,
 	response_trailers:        []http.Header,
 	response_trailer_storage: []u8,
 	head_sent, final_sent:    bool,
@@ -3146,7 +3149,13 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			h2_server_close(s, st, true)
 			return true
 		}
-		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, false)
+		// The frame that carries the last octet of a finished body without
+		// trailers ends the stream: a client that has the body has the end
+		// with it, and does not close the connection while a separate empty
+		// DATA FIN still waits to be written, which would end the request
+		// reset though its response arrived.
+		last := x.state == .Finishing && len(st.response_trailers) == 0 && st.sent + i64(amount) == x.produced_bytes
+		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, last)
 		if sent.kind != .None {
 			owned.destroy(&chunk)
 			if sent.kind == .Limit_Exceeded {
@@ -3158,11 +3167,19 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			return true
 		}
 		st.offset += amount
+		st.sent += i64(amount)
 		if st.offset == len(body) {
 			st.offset = 0
 			_ = exchange.release_body(x)
 			// Room in the exchange: the handler may submit more.
 			st.dirty = true
+		}
+		if last {
+			// Empty chunks behind the last octet carry nothing.
+			for exchange.release_body(x) {}
+			_ = exchange.complete(x)
+			st.exchange = nil
+			st.final_sent = true
 		}
 		st.deadline = h2_server_stream_deadline(s, st)
 		return true
