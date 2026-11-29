@@ -607,7 +607,7 @@ linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
 // write's readiness brings do not each try recv on the empty socket, and a
 // write the socket takes in part is offered the rest in the same drive. The
 // read still completes when the peer finally sends.
-DUPLEX_BYTES :: 8 << 20
+DUPLEX_BYTES :: 4 << 20
 
 Duplex_Probe :: struct {
 	task:       async.Task,
@@ -697,6 +697,10 @@ a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
 	assert(accept_error == .None)
 	net.close(listener)
 	assert(net.set_option(f.peer, .Receive_Timeout, 10 * time.Second) == .None)
+	// A small send buffer, so the write waits for the peer many times on every
+	// system (Linux's loopback takes megabytes at once otherwise). A small
+	// receive buffer too would make Linux pace it by delayed ACKs, seconds.
+	_ = net.set_option(client, .Send_Buffer_Size, 16 * 1024)
 
 	s := new(Duplex_Probe)
 	defer free(s)
