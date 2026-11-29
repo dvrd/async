@@ -357,6 +357,7 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 			s._config.limits.retained_body_bytes,
 			s._config.scope,
 			s._allocator,
+			on_demand = true,
 		); error.kind != .None {
 			delete(cell, s._allocator)
 			failure = error

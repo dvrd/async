@@ -1572,6 +1572,8 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	runtime._send_window = 0
 	runtime._receive_window = 0
 	_ = receive_buffer_clear(s, &runtime._receive_buffer)
+	// The record waits for reuse without a send ring (on demand, empty now).
+	_ = owned_queue_trim(&runtime._send_queue)
 	runtime._receive_held = 0
 	runtime._receive_grown = 0
 	s._send.wake = true
@@ -1884,6 +1886,9 @@ Detached_Pool :: struct {
 	_data:                                                    []Data_Pool_Slot,
 	_header_free, _data_free:                                 int,
 	_headers_used, _data_used, _data_bytes, _data_byte_limit: int,
+	// A header section is initialized (its storage allocated) the first time
+	// its slot is acquired, with these limits, and kept until the pool goes.
+	_header_limits:                                           hpack.Limits,
 }
 Detached_Pool_Stats :: struct {
 	header_capacity, data_capacity, headers_used, data_used, backing_bytes, byte_limit: int,
@@ -1949,14 +1954,11 @@ detached_pool_create :: proc(
 		detached_pool_destroy_final(pool)
 		return nil, {kind = .Allocation_Failed, allocation = allocation}
 	}
+	// Sections are initialized on first use (detached_pool_headers_acquire):
+	// a connection holds the storage of as many as it ever had in use at once,
+	// not header_capacity from the start.
+	pool._header_limits = limits
 	for i in 0 ..< len(pool._headers) {
-		failure := hpack.section_init(&pool._headers[i].section, limits, selected)
-
-		if failure.kind != .None {
-			detached_pool_destroy_final(pool)
-			return nil, {kind = .Allocation_Failed, allocation = failure.allocation}
-		}
-
 		pool._headers[i].next = i + 1
 	}
 	pool._headers[len(pool._headers) - 1].next = -1
@@ -2080,6 +2082,24 @@ detached_pool_headers_acquire :: proc(
 		owner := Headers_Owner{pool, u32(index), slot.generation}
 		section := &slot.section
 		sync.mutex_unlock(&pool._mu)
+		if !hpack.section_owns(section) {
+			// First use of this slot: its storage, outside the pool's lock.
+			// The slot is Owned, so no one else touches it meanwhile.
+			if failure := hpack.section_init(section, pool._header_limits, pool._resources._allocator);
+			   failure.kind != .None {
+				sync.mutex_lock(&pool._mu)
+				slot.lifetime = nil
+				slot.state = .Free
+				slot.next = pool._header_free
+				pool._header_free = index
+				pool._headers_used -= 1
+				sync.mutex_unlock(&pool._mu)
+				stream_lifetime_release(&retained)
+				reference := pool
+				detached_pool_release(&reference)
+				return {}, nil, {kind = .Allocation_Failed, allocation = failure.allocation}
+			}
+		}
 		return owner, section, {}
 	}
 	sync.mutex_unlock(&pool._mu)
@@ -2349,16 +2369,28 @@ owned_buffer_destroy :: proc(buffer: ^Owned_Buffer) {
 Owned_Queue :: struct {
 	_self:                              ^Owned_Queue,
 	_resources:                         Resources,
+	// The ring; shorter than _capacity while it grows on demand.
 	_slots:                             []Owned_Buffer,
 	_head, _count, _bytes, _byte_limit: int,
+	_capacity:                          int,
 	_closed:                            bool,
 }
 
+// Slots a queue that grows on demand takes for its first buffer; it doubles
+// from there, up to its capacity.
+OWNED_QUEUE_FIRST_SLOTS :: 2
+
+// on_demand: the ring is allocated by the first submit, OWNED_QUEUE_FIRST_SLOTS
+// long, and doubles as it fills, up to capacity; owned_queue_trim gives it back
+// once empty. A stream's send queue is one (connection_runtime_reserve): a
+// stream that never sends, and a stream record kept for reuse, hold no ring.
+// Otherwise the whole ring is allocated here.
 owned_queue_init :: proc(
 	queue: ^Owned_Queue,
 	capacity, byte_limit: int,
 	scope: budget.Scope = {},
 	allocator := context.allocator,
+	on_demand := false,
 ) -> Error {
 	if queue == nil ||
 	   queue._self != nil ||
@@ -2371,15 +2403,54 @@ owned_queue_init :: proc(
 	if error := resources_init(&queue._resources, scope, allocator); error.kind != .None {
 		return error
 	}
-	slots, allocation := stream_metadata_allocate(Owned_Buffer, capacity, queue._resources._allocator)
-	if allocation != nil {
-		resources_destroy(&queue._resources)
-		return {kind = .Allocation_Failed, allocation = allocation}
+	slots: []Owned_Buffer
+	if !on_demand {
+		allocation: mem.Allocator_Error
+		slots, allocation = stream_metadata_allocate(Owned_Buffer, capacity, queue._resources._allocator)
+		if allocation != nil {
+			resources_destroy(&queue._resources)
+			return {kind = .Allocation_Failed, allocation = allocation}
+		}
 	}
 	queue._self = queue
 	queue._slots = slots
+	queue._capacity = capacity
 	queue._byte_limit = byte_limit
 	return {}
+}
+
+// Makes room for one more buffer in a full ring that is shorter than the
+// queue's capacity: a ring twice as long (OWNED_QUEUE_FIRST_SLOTS at first),
+// the buffers moved to its front in order. Nothing changes on failure.
+@(private)
+owned_queue_grow :: proc(queue: ^Owned_Queue) -> Error {
+	old := queue._slots
+	size := min(queue._capacity, max(OWNED_QUEUE_FIRST_SLOTS, 2 * len(old)))
+	slots, allocation := stream_metadata_allocate(Owned_Buffer, size, queue._resources._allocator)
+	if allocation != nil {
+		return {kind = .Allocation_Failed, allocation = allocation}
+	}
+	for i in 0 ..< queue._count {
+		slots[i] = old[(queue._head + i) % len(old)]
+	}
+	queue._slots, queue._head = slots, 0
+	if len(old) > 0 {
+		delete(old, queue._resources._allocator)
+	}
+	return {}
+}
+
+// Gives an empty queue's ring back; the next submit allocates one again.
+// False, and nothing done, while it holds a buffer.
+owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
+	if queue == nil || queue._self != queue || queue._count > 0 {
+		return false
+	}
+	if len(queue._slots) > 0 {
+		delete(queue._slots, queue._resources._allocator)
+	}
+	queue._slots, queue._head = nil, 0
+	return true
 }
 
 // Admission never copies payload. All local checks precede scope rebind; source
@@ -2406,8 +2477,14 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 		}
 	}
 
-	if queue._count == len(queue._slots) || len(source.storage) > queue._byte_limit - queue._bytes {
+	if queue._count == queue._capacity || len(source.storage) > queue._byte_limit - queue._bytes {
 		return {kind = .Limit_Exceeded}
+	}
+
+	if queue._count == len(queue._slots) {
+		if error := owned_queue_grow(queue); error.kind != .None {
+			return error
+		}
 	}
 
 	lease, previous, error := owned_chunk_admit(queue._resources._scope, source, backing)
@@ -2462,7 +2539,9 @@ owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 		owned_buffer_destroy(&slots[(head + offset) % len(slots)])
 	}
 
-	delete(slots, allocator)
+	if len(slots) > 0 {
+		delete(slots, allocator)
+	}
 	budget.binding_release(&binding)
 	budget.release_scope(&scope)
 }

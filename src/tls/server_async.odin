@@ -1270,7 +1270,11 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	if s._stats.written_records < max(int) {
 		s._stats.written_records += 1
 	}
-	if len(s._tx_wire) > 0 {
+	if kind == .Data {
+		// As the receive buffers: the next record takes it again (the free
+		// zeroes it).
+		server_async_free(s, &s._tx_wire)
+	} else if len(s._tx_wire) > 0 {
 		crypto.zero_explicit(raw_data(s._tx_wire), len(s._tx_wire))
 	}
 	switch kind {
@@ -1405,6 +1409,7 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 			s._read_op.result.count = n
 			if s._plain_at == s._plain_size {
 				server_async_plain_consumed(s)
+				server_async_free(s, &s._rx_plain)
 			}
 			s._non_application_records = 0
 			server_async_emit(s, .Read, {})
@@ -1462,6 +1467,14 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 					); return
 				}
 				server_async_record_consumed(s, keep)
+				// An established connection holds a record buffer only while
+				// it uses it: an idle one holds none (the next record takes
+				// them again), so a connection that waits costs its keys and
+				// little more.
+				server_async_free(s, &s._rx_wire)
+				if !keep {
+					server_async_free(s, &s._rx_plain)
+				}
 				if !keep && !s._peer_closed {
 					s._non_application_records += 1
 					if s._non_application_records > MAX_NON_APPLICATION_RECORDS {

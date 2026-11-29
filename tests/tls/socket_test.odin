@@ -47,6 +47,8 @@ Socket_Test_Server :: struct {
 	echoed:       int,
 	// The alert the client ended the connection with, if any.
 	peer_alert:   u8,
+	// What the TLS server owned once its first echo went out; -1 until then.
+	echo_live_bytes: int,
 }
 
 Socket_Test_Peer :: struct {
@@ -189,6 +191,9 @@ socket_test_script :: proc(server: ^Socket_Test_Server, engine: ^Server_Async_Co
 			return
 		}
 		server.echoed += received.count
+		if server.echo_live_bytes < 0 {
+			server.echo_live_bytes = server_async_stats(engine).live_bytes
+		}
 		if server.script == .Echo_Then_Reset {
 			return
 		}
@@ -198,6 +203,7 @@ socket_test_script :: proc(server: ^Socket_Test_Server, engine: ^Server_Async_Co
 socket_test_start :: proc(t: ^testing.T, server: ^Socket_Test_Server, script: Socket_Test_Script, alpn: []string = nil) -> bool {
 	server.script = script
 	server.alpn = alpn
+	server.echo_live_bytes = -1
 
 	listener, listen_error := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	if !testing.expect(t, listen_error == nil) {
