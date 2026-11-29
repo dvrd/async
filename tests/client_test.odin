@@ -76,7 +76,7 @@ client_fallback_follows_surfs_rule :: proc(t: ^testing.T) {
 	x._fell_back = true
 	testing.expect(t, !client_fallback_allowed(&c, &x, false), "only once")
 	x = fresh(&get)
-	x._deadline = {at = 1, epoch = 7}
+	x._tcp_deadline = {at = 1, epoch = 7}
 	testing.expect(t, !client_fallback_allowed(&c, &x, false), "not past the deadline")
 
 	only := Client {
@@ -110,6 +110,22 @@ client_h3_gets_half_the_deadline :: proc(t: ^testing.T) {
 	none := client_h3_deadline(&r, {})
 	left = time.Duration(none.at - now.at)
 	testing.expectf(t, left >= CLIENT_H3_TIMEOUT - time.Second, "no deadline: %v", left)
+}
+
+// A request without a deadline keeps CLIENT_DEFAULT_TIMEOUT over HTTP/1.1 and
+// HTTP/2, as HTTP/3 does; one with a deadline keeps it.
+@(test)
+client_tcp_gets_the_default_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer destroy(&r)
+	now := deadline_after(&r, 0)
+	none := client_tcp_deadline(&r, {})
+	left := time.Duration(none.at - now.at)
+	testing.expectf(t, left >= CLIENT_DEFAULT_TIMEOUT - time.Second && left <= CLIENT_DEFAULT_TIMEOUT + time.Second, "no deadline: %v", left)
+	given := deadline_after(&r, 3 * time.Second)
+	testing.expect_value(t, client_tcp_deadline(&r, given), given)
+	testing.expect_value(t, CLIENT_H3_TIMEOUT, CLIENT_DEFAULT_TIMEOUT)
 }
 
 // The client dials one connection until it knows the origin's protocol, none

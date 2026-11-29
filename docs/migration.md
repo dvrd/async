@@ -52,6 +52,14 @@ An addition to the unified server: `Server_Config.max_connections_per_address`. 
 | --- | --- |
 | One client could take every TCP connection the server serves (`max_connections`, by default the runtime's task capacity) | `Server_Config.max_connections_per_address` closes a connection as soon as it is accepted when its peer's address already has that many, as the HTTP/3 listener's field of the same name does, and with the same key: the whole IPv4 or IPv6 address, no IPv6 prefix grouping. **Zero, the default, is no per-address limit**: a server behind a proxy or a load balancer sees one address for every client. **Hosts check**: a host that faces clients directly sets it |
 
+### A client exchange without a deadline is bounded over TCP too (plan 082)
+
+A behaviour change of the unified client. Addition in the root: `CLIENT_DEFAULT_TIMEOUT`.
+
+| Before | Now |
+| --- | --- |
+| `client_exchange_begin` with a zero deadline bounded only an HTTP/3 attempt (30 s); over HTTP/1.1 and HTTP/2 the exchange waited as long as the server did, so a server that never answered held the request, its connection slot and the caller's task for ever | A zero deadline is `CLIENT_DEFAULT_TIMEOUT` (30 s) from `client_exchange_begin` over every protocol: a request still waiting for a connection, or one whose exchange is still open, fails with `.Timeout` then. A deadline the caller passes still wins. The HTTP/3 attempt keeps its rule (half the remaining deadline, 30 s without one). **Hosts check**: a download, upload or long poll that may take longer than 30 s passes a later deadline; there is no "no deadline" value, as before there was none for HTTP/3. The facades (`h1_exchange_begin`, `h2_exchange_begin`) are unchanged |
+
 ## v0.8.0
 
 `v0.8.0` carries every section below, down to the `v0.7.0` heading, so a consumer moving its pin from `v0.7.0` to `v0.8.0` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.

@@ -179,6 +179,7 @@ Zero meanings at b20905e, checked in code:
 | `WS_Config` | five timeouts | literals 60, 5, 30, 5, 1 s (websocket.odin:792-805) | `WS_DEFAULT_IDLE_TIMEOUT`, `..._FRAME_...`, `..._MESSAGE_...`, `..._WRITE_...`, `..._CLOSE_...`; field docs "Zero is ..." |
 | `WS_Config` | `ping_interval` | `idle_timeout / 2`; negative = off | negative other than `WS_PING_OFF` is `.Invalid_Config` (today any negative is off) |
 | `Client_Config` | `dial_timeout` | `CLIENT_DEFAULT_DIAL_TIMEOUT` | none |
+| `client_exchange_begin` | `deadline` (plan 082) | `CLIENT_DEFAULT_TIMEOUT` (30 s) from the call, over HTTP/1.1, HTTP/2 and HTTP/3 (was: none over TCP) | a deadline the caller passes wins; the HTTP/3 attempt still gets half of what remains |
 
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
