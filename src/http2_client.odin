@@ -88,8 +88,10 @@ H2_Client_Config :: struct {
 	// H2_DEFAULT_INGRESS.
 	ingress_bytes:           int,
 	// Fail the connection with SETTINGS_TIMEOUT when the server has not
-	// acknowledged the client's SETTINGS after this long. Zero is
-	// H2_DEFAULT_SETTINGS_TIMEOUT.
+	// acknowledged the client's SETTINGS after this long. Also the frame-read
+	// bound: a frame (other than a DATA payload) or a header block with its
+	// CONTINUATIONs that the server began must all arrive within it, or the
+	// connection fails with .Timeout. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
 	// The most response body bytes one exchange takes, as received (encoded),
 	// at most HTTP_MAX_BODY_SIZE. A larger content-length, or more bytes, fails

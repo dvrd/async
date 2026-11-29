@@ -84,6 +84,8 @@ Receive_State :: struct {
 	_unproductive_left:                                                                int,
 	_completed_seen:                                                                   u64,
 	_priority_left:                                                                    int,
+	// Frames received whole, a header block once (connection_receive_progress).
+	_frames_received:                                                                  u64,
 }
 inbound_init :: proc(s: ^Connection_State) -> Error {
 	storage, error := connection_bytes(s, s._config.limits.frame_payload_bytes, align_of(u8))
@@ -215,6 +217,39 @@ connection_stream_receive :: proc(c: ^Connection, handle: Stream_Handle) -> (Str
 			connection_size = receive_window_effective(s._config.limits),
 		},
 		true
+}
+
+// What the peer has begun sending and not finished, for a host's frame-read
+// deadline (the root's HTTP/2 facades bound it by settings_timeout).
+Receive_Progress :: struct {
+	// The peer began a frame, or a header block that awaits its CONTINUATION,
+	// and not all of it has arrived. The payload of a DATA frame does not
+	// count: its pace is the body's, which flow control and the application
+	// bound.
+	receiving: bool,
+	// Frames received whole since the connection began; a header block counts
+	// once, when its last frame arrived.
+	frames:    u64,
+}
+
+// Owner-serialized, read-only.
+connection_receive_progress :: proc(c: ^Connection) -> (Receive_Progress, bool) {
+	if !connection_valid(c) || c._busy {
+		return {}, false
+	}
+	r := &c._state._inbound
+	open_block := r._block._active && !r._block._ready
+	receiving := false
+	#partial switch r._phase {
+	case .Preface:
+		receiving = r._preface_at > 0
+	case .Header:
+		receiving = r._header_at > 0 || open_block
+	case .Payload:
+		receiving = r._header.kind != .Data || open_block
+	}
+
+	return {receiving = receiving, frames = r._frames_received}, true
 }
 
 // The unread octets at the front of the stream's buffer, contiguous; empty
@@ -1469,6 +1504,9 @@ receive_header_input_drop :: proc(s: ^Connection_State) {
 }
 receive_finish_frame :: proc(s: ^Connection_State) {
 	r := &s._inbound
+	if !(r._block._active && !r._block._ready) {
+		r._frames_received += 1
+	}
 	receive_header_input_drop(s)
 	r._credit_defer_input = false
 	r._phase = .Header

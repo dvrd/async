@@ -117,12 +117,20 @@ H2_Server_Config :: struct {
 	// Bytes read from the Stream before the engine takes them. Zero is
 	// H2_DEFAULT_INGRESS.
 	ingress_bytes:           int,
-	// Close a connection with no open request after this long without
-	// traffic. Zero is H2_DEFAULT_IDLE_TIMEOUT.
+	// Close a connection this long after it began or after its last request
+	// closed, while no request is open, with GOAWAY. Nothing the client sends
+	// without opening a request moves it: PING, WINDOW_UPDATE, SETTINGS,
+	// PRIORITY, unknown frames and partial frames do not, so a client that
+	// keeps an idle connection warm with PINGs still loses it after this long,
+	// as from Go's server. A request in progress keeps the connection, PINGs
+	// or not. Zero is H2_DEFAULT_IDLE_TIMEOUT.
 	idle_timeout:            time.Duration,
 	// Fail the connection with SETTINGS_TIMEOUT when the peer has not
-	// acknowledged the server's SETTINGS after this long. Zero is
-	// H2_DEFAULT_SETTINGS_TIMEOUT.
+	// acknowledged the server's SETTINGS after this long. Also the frame-read
+	// bound: a frame (other than a DATA payload, which body_min_rate paces)
+	// or a header block with its CONTINUATIONs that the client began must
+	// all arrive within it, or the connection is closed (.Timeout), requests
+	// open or not. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
 	// Reset a request whose body has not moved for this long while its
 	// handler has not answered. Zero is H2_DEFAULT_BODY_TIMEOUT. The
@@ -981,7 +989,8 @@ H2_Driver_Config :: struct {
 	scope_limits:                             budget.Limits,
 	ingress_bytes:                            int,
 	// A zero idle_timeout never closes the connection for being idle (the
-	// client's choice).
+	// client's choice). settings_timeout also bounds a frame or a header
+	// block the peer began (h2_driver_frame_progress).
 	idle_timeout, settings_timeout:           time.Duration,
 	close_timeout:                            time.Duration,
 	tunnels:                                  int,
@@ -1011,7 +1020,14 @@ H2_Driver :: struct {
 	close_timeout:                              time.Duration,
 	// Unproductive-frame tokens are refilled from here, per whole second.
 	refill_at:                                  Deadline,
+	// Armed at the start and when the last stream closes; only expires while
+	// no stream is open, and nothing the peer sends re-arms it.
 	idle_deadline, settings_deadline:           Deadline,
+	// Set while the peer has begun a frame or a header block that has not all
+	// arrived: settings_timeout from its start (frames_seen counts the frames
+	// that completed, so the next one gets a bound of its own).
+	frame_deadline:                             Deadline,
+	frames_seen:                                u64,
 	// Set once the connection closes: bounds the GOAWAY flush.
 	close_deadline:                             Deadline,
 	// Set while output waits on a Stream that takes nothing.
@@ -1366,8 +1382,8 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	}
 	n, error := stream_read(d.stream, d.ingress[d.ingress_len:], {})
 	if n > 0 {
+		// Bytes are not a request: the idle timer runs on (h2_driver_idle).
 		d.ingress_len += n
-		d.idle_deadline = h2_driver_idle(d)
 	}
 	#partial switch error.kind {
 	case .None, .Pending:
@@ -1423,8 +1439,27 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	d.fed = progress || fed.work_used > 0
+	h2_driver_frame_progress(d)
 
 	return d.fed
+}
+
+// Arms the frame-read deadline when the peer has begun a frame or a header
+// block, from the feed that saw its first octet, and clears it once that
+// completed. A frame completed and the next begun within one read get a bound
+// of their own; octets of the same frame never move it.
+@(private)
+h2_driver_frame_progress :: proc(d: ^H2_Driver) {
+	progress, ok := http2.connection_receive_progress(&d.engine)
+	if !ok {
+		return
+	}
+	if !progress.receiving || d.settings_timeout <= 0 {
+		d.frame_deadline = {}
+	} else if d.frame_deadline == {} || progress.frames != d.frames_seen {
+		d.frame_deadline = deadline_after(d.runtime, d.settings_timeout)
+	}
+	d.frames_seen = progress.frames
 }
 
 // Doubles the engine's stream metadata, up to its max_stream_capacity: the
@@ -1652,11 +1687,10 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	streams := d.hooks.streams(d.hooks.owner)
 	progress := false
 
-	// Still answering what the peer sent, or still sending what it owes: not
-	// idle. A peer that never reads is bounded by the write deadline.
-	if !streams && (d.ingress_len > 0 || h2_driver_output_pending(d)) {
-		d.idle_deadline = h2_driver_idle(d)
-	}
+	// The idle timer is not re-armed by anything the peer sends without
+	// opening a stream (PING, WINDOW_UPDATE, SETTINGS, PRIORITY, unknown
+	// frames, a partial frame), nor by the answers it costs: a client that
+	// wants a warm idle connection gets idle_timeout, as from Go's server.
 	if d.settings_deadline != {} {
 		stats, ok := http2.connection_stats(&d.engine)
 		if ok && stats.local_settings_pending == 0 {
@@ -1684,6 +1718,14 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	}
 	if d.write_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.write_deadline) {
 		// The peer stopped reading: the write stalled past close_timeout.
+		d.peer_gone = true
+		h2_driver_record(d, {kind = .Timeout})
+		progress = true
+	}
+	if d.frame_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.frame_deadline) {
+		// The peer began a frame or a header block and did not finish it in
+		// settings_timeout: a trickle, whatever streams are open.
+		d.frame_deadline = {}
 		d.peer_gone = true
 		h2_driver_record(d, {kind = .Timeout})
 		progress = true
@@ -1864,6 +1906,7 @@ h2_driver_next_deadline :: proc(d: ^H2_Driver) -> Deadline {
 	wake := d.settings_deadline
 	wake = h2_earlier(wake, d.close_deadline)
 	wake = h2_earlier(wake, d.write_deadline)
+	wake = h2_earlier(wake, d.frame_deadline)
 	if d.close_deadline == {} && !d.hooks.streams(d.hooks.owner) {
 		wake = h2_earlier(wake, d.idle_deadline)
 	}
