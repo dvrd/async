@@ -29,6 +29,8 @@ H2I_Raw :: struct {
 	// Streams that ended (END_STREAM) or were reset.
 	ended:  [8]u32,
 	ends:   int,
+	// DATA payload octets received, on any stream.
+	data:   int,
 }
 
 H2I_PREFACE :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -59,8 +61,8 @@ h2i_send :: proc(p: ^H2I_Raw, bytes: string) -> bool {
 }
 
 // Reads for up to 20 ms, then takes every whole frame: ACKs SETTINGS, counts
-// the rest.
-h2i_pump :: proc(p: ^H2I_Raw) {
+// the rest. The octets read.
+h2i_pump :: proc(p: ^H2I_Raw) -> (read: int) {
 	if !p.eof && p.have < len(p.input) {
 		n, error := net.recv_tcp(p.socket, p.input[p.have:])
 		switch {
@@ -68,6 +70,7 @@ h2i_pump :: proc(p: ^H2I_Raw) {
 			p.eof = true
 		case error == nil:
 			p.have += n
+			read = n
 		case error != .Would_Block && error != .Timeout && error != .Interrupted:
 			p.eof = true
 		}
@@ -81,6 +84,9 @@ h2i_pump :: proc(p: ^H2I_Raw) {
 		stream := (u32(p.input[5]) & 0x7f) << 24 | u32(p.input[6]) << 16 | u32(p.input[7]) << 8 | u32(p.input[8])
 		if int(kind) < len(p.frames) {
 			p.frames[kind] += 1
+		}
+		if kind == 0 {
+			p.data += length
 		}
 		switch {
 		case kind == 4 && flags & 1 == 0:
@@ -96,6 +102,7 @@ h2i_pump :: proc(p: ^H2I_Raw) {
 		copy(p.input[:], p.input[9 + length:p.have])
 		p.have -= 9 + length
 	}
+	return
 }
 
 // Pumps until the server closed or for d, whichever is first; true when it

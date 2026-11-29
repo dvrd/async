@@ -52,6 +52,11 @@ H2E_Route :: enum {
 	// /echo with the minimum-rate rule turned off for the request
 	// (h2_request_body_min_rate), as a streaming body needs.
 	Nolimit,
+	// H2O_FOUR octets; /four-free with the output rule turned off for the
+	// response (h2_response_min_rate), as server-sent events need
+	// (http2_output_rate_test.odin).
+	Four,
+	Four_Free,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -190,6 +195,10 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Timer
 	case "/refused":
 		return .Refused
+	case "/four":
+		return .Four
+	case "/four-free":
+		return .Four_Free
 	}
 
 	return .Unknown
@@ -538,6 +547,16 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			return .Done
 		}
 		_ = h2e_submit(q, http.DEFAULT_MAX_BODY_SIZE, nil)
+	case .Four, .Four_Free:
+		if !q.responded {
+			if q.route == .Four_Free {
+				assert(async.h2_response_min_rate(server, request.id, -1).kind == .None)
+			}
+			if !h2e_respond(server, request, q, 200, H2O_FOUR) {
+				return .Done
+			}
+		}
+		_ = h2e_submit(q, H2O_FOUR, nil)
 	case .Defer:
 		if !q.deferring {
 			producer, error := async.h2_request_defer(server, request.id)

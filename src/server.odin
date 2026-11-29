@@ -832,11 +832,14 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 
 // Sets the minimum average rate this request's response must keep while the
 // client is what holds it back, in octets a second: on HTTP/1.1
-// H1_Server_Config.min_transfer_rate (h1_response_min_rate). A negative rate
-// turns the rule off for this response, zero restores the server's. For a
-// response that streams by design to a client that may read slowly:
-// server-sent events, long polling. Call it before or after response_send.
-// HTTP/2 and HTTP/3 responses have no such rule: .None, nothing changes.
+// H1_Server_Config.min_transfer_rate (h1_response_min_rate), on HTTP/2 the
+// connection's H2_Server_Config.response_min_rate (h2_response_min_rate). A
+// negative rate turns the rule off for this response, zero restores the
+// server's; on HTTP/2 a positive rate keeps the connection's, which is not
+// measured while every open request turned it off. For a response that
+// streams by design to a client that may read slowly: server-sent events,
+// long polling. Call it before or after response_send. HTTP/3 responses have
+// no such rule: .None, nothing changes.
 response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 	if w == nil {
 		return {kind = .Not_Initialized}
@@ -849,7 +852,7 @@ response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 		}
 		return h1_response_min_rate(via.connection, rate)
 	case Server_H2:
-		return {}
+		return h2_response_min_rate(via.server, via.request.id, rate)
 	case Server_H3:
 		return {}
 	}
