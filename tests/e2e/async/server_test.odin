@@ -25,6 +25,8 @@ US_ECHO_BYTES :: 20000
 // /slow answers this long after it arrived, from a Deferred another thread
 // completes.
 US_SLOW :: 100 * time.Millisecond
+// /late-head answers this long after it arrived: past CLIENT_DEFAULT_TIMEOUT.
+US_LATE_HEAD :: 33 * time.Second
 
 US_Route :: enum {
 	Missing,
@@ -45,6 +47,8 @@ US_Route :: enum {
 	Huge,
 	// H1R_STREAM_BYTES as fast as the exchange takes them (http1_rate_test.odin).
 	Stream,
+	// Like /slow, answered US_LATE_HEAD after it arrived (client_test.odin).
+	Late_Head,
 }
 
 // A unified server on its accept task, and what its handler saw.
@@ -135,6 +139,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Huge
 	case "/stream":
 		return .Stream
+	case "/late-head":
+		return .Late_Head
 	}
 
 	return .Missing
@@ -360,6 +366,24 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			break
 		}
 		us_answer(w, q, 200, q.body[:])
+	case .Late_Head:
+		if !q.deferred {
+			q.deferred = true
+			producer, error := async.request_defer(r)
+			assert(error.kind == .None)
+			job := new(async.Deferred_Producer, runtime.heap_allocator())
+			job^ = producer
+			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
+				time.sleep(US_LATE_HEAD)
+				async.deferred_complete(job)
+				async.deferred_producer_release(job)
+				free(job, runtime.heap_allocator())
+			})
+		}
+		if time.tick_since(q.started) < US_LATE_HEAD {
+			return .Waiting
+		}
+		us_answer(w, q, 200, transmute([]u8)string("late"))
 	case .Slow:
 		if !q.deferred {
 			q.deferred = true
@@ -457,7 +481,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error.kind != .None {

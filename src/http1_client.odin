@@ -97,6 +97,9 @@ H1_Exchange :: struct {
 	_binding:           budget.Binding,
 	_method:            http.Method,
 	_upgrade_requested: bool,
+	// _config.deadline bounds the exchange only until the final head arrived
+	// (the unified client's default).
+	_deadline_head:     bool,
 	// The request head, then nothing: [_out_at, _out_used) is still to write.
 	_out:               []u8,
 	_out_at:            int,
@@ -1190,6 +1193,9 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	}
 	x._reuse = reuse && !x._config.close && x._request_finished && !x._early
 	x._have_head = true
+	if x._deadline_head {
+		x._config.deadline = {}
+	}
 	if h.framing == .None || (h.framing == .Length && h.content_length == 0) {
 		h1_exchange_body_end(x)
 	}

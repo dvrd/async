@@ -26,6 +26,7 @@ Budget_Snapshot	alias	budget.Snapshot
 CLIENT_DEFAULT_CONNECTIONS	const	6
 CLIENT_DEFAULT_DIAL_TIMEOUT	const	10 * time.Second
 CLIENT_DEFAULT_TIMEOUT	const	30 * time.Second
+CLIENT_NO_DEADLINE	const	Deadline{at = max(i64), epoch = 0}
 CODING_DEFAULT_GZIP_LEVEL	const	6
 CODING_ONE_SHOT_MAX_INPUT	const	1 << 20
 Capacity	alias	rt.Capacity

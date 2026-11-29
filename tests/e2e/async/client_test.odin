@@ -24,8 +24,13 @@ UC_Job :: struct {
 	method:   async.Http_Method,
 	path:     string,
 	body:     []u8,
-	// The exchange's deadline; zero is 15 seconds.
+	// The exchange's deadline; zero is 15 seconds, negative none (the
+	// client's default: CLIENT_DEFAULT_TIMEOUT until the head). unbounded:
+	// CLIENT_NO_DEADLINE.
 	timeout:  time.Duration,
+	unbounded: bool,
+	// Above zero: the body is read at most this many octets a second.
+	pace:     int,
 	// Above zero: the job begins only once job after - 1 is done, and
 	// UC_Runner.gap after that.
 	after:    int,
@@ -138,7 +143,7 @@ uc_run :: proc(t: ^testing.T, run: ^UC_Runner, r: ^async.Runtime) -> bool {
 		},
 	}
 	assert(async.spawn(r, &run.task).kind == .None)
-	finished := sync.sema_wait_with_timeout(&run.done, 40 * time.Second)
+	finished := sync.sema_wait_with_timeout(&run.done, 120 * time.Second)
 	testing.expect(t, finished, "the client task finished")
 	if !finished {
 		_ = async.cancel(r, &run.task)
@@ -221,7 +226,14 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
-		if error := async.client_exchange_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, timeout)); error.kind != .None {
+		deadline := async.deadline_after(run.r, timeout)
+		if j.timeout < 0 {
+			deadline = {}
+		}
+		if j.unbounded {
+			deadline = async.CLIENT_NO_DEADLINE
+		}
+		if error := async.client_exchange_begin(c, &j.x, &j.request, length, deadline); error.kind != .None {
 			j.error = error
 			j.done = true
 			return
@@ -271,6 +283,13 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 	}
 	buffer: [4096]u8
 	for {
+		if j.pace > 0 {
+			allowed := (int(time.tick_since(j.began) / (100 * time.Millisecond)) + 1) * j.pace / 10
+			if len(j.received) >= allowed {
+				_ = async.sleep_until_earlier(run.r, async.deadline_after(run.r, 100 * time.Millisecond))
+				return
+			}
+		}
 		n, error := async.client_exchange_read(&j.x, buffer[:])
 		#partial switch error.kind {
 		case .None:
@@ -1228,4 +1247,58 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	async.root_pool_destroy(roots)
 	uc_h3_stop(peer)
 	end_runtime(t, &r)
+}
+
+// The client's default deadline (plan 082 review, F6): CLIENT_DEFAULT_TIMEOUT
+// bounds an exchange begun without a deadline only until its head. A 4 MiB
+// download read at 110 KiB a second, about 37 s, completes over HTTP/1.1 and
+// HTTP/2 (whose stream window is held to 256 KiB, so the stream stays open
+// past the default instead of arriving whole into the client's buffers); a
+// server that sends no head fails at the default; and CLIENT_NO_DEADLINE
+// waits for a head that comes past it.
+@(test)
+client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	narrow := async.H2_CLIENT_DEFAULT_LIMITS
+	narrow.stream_receive_window_bytes = 65536
+	narrow.stream_receive_window_max_bytes = 262144
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}, http2 = {limits = narrow}},
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP1}},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/stream", timeout = -1, pace = 110 * 1024},
+		{client = 1, method = .GET, path = "/stream", timeout = -1, pace = 110 * 1024},
+		{client = 2, method = .GET, path = "/hold", timeout = -1},
+		{client = 3, method = .GET, path = "/late-head", unbounded = true},
+	}
+	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:]}
+	uc_run(t, &run, &r)
+	for &j, i in jobs {
+		log.infof("job %d (%s, client %d): %v, status %d, %d octets, after %v", i, j.path, j.client, j.error.kind, j.status, len(j.received), time.tick_diff(j.began, j.ended))
+	}
+	for i in 0 ..< 2 {
+		j := &jobs[i]
+		testing.expectf(t, j.error.kind == .None && len(j.received) == H1R_STREAM_BYTES, "the paced download %d completed: %v, %d octets", i, j.error, len(j.received))
+		testing.expectf(t, time.tick_diff(j.began, j.ended) > async.CLIENT_DEFAULT_TIMEOUT, "download %d outlasted the default (%v)", i, time.tick_diff(j.began, j.ended))
+	}
+	hold := &jobs[2]
+	waited := time.tick_diff(hold.began, hold.ended)
+	testing.expectf(t, hold.error.kind == .Timeout && waited >= async.CLIENT_DEFAULT_TIMEOUT - time.Second && waited < async.CLIENT_DEFAULT_TIMEOUT + 5 * time.Second, "a missing head failed at the default: %v after %v", hold.error, waited)
+	late := &jobs[3]
+	testing.expectf(t, late.error.kind == .None && late.status == 200 && string(late.received[:]) == "late", "CLIENT_NO_DEADLINE waited for the late head: %v %d %q", late.error, late.status, string(late.received[:]))
+	uc_free(&run)
+	uc_site_stop(t, site)
 }
