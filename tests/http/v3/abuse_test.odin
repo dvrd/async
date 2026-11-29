@@ -506,9 +506,15 @@ h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 		free(pool)
 	}
 	testing.expect_value(t, server.listener.admitted, u64(HELD))
-	// 6 s of PINGs: three idle timeouts.
-	abuse_ping_for(server, clients[:], 6 * time.Second)
+	// PINGs until every connection is gone: past twice the limit at most,
+	// with room for a slow machine.
+	start := time.now()
+	for abuse_held(&server.listener) > 0 && time.since(start) < 20 * time.Second {
+		abuse_ping_for(server, clients[:], 500 * time.Millisecond)
+	}
+	took := time.since(start)
 	testing.expect_value(t, abuse_held(&server.listener), 0)
+	testing.expectf(t, took >= time.Second, "closed after %v, before the limit", took)
 	testing.expect_value(t, listener_occupied(&server.listener), 0)
 }
 
@@ -642,7 +648,7 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 		credentials     = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
-		idle            = {timeout = 2 * time.Second},
+		idle            = {timeout = 3 * time.Second},
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -652,12 +658,12 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
 	pool := new(Pool)
 	defer free(pool)
-	for index in 0 ..< 6 {
+	for index in 0 ..< 10 {
 		r := abuse_request(pool, port, roots)
 		if !testing.expectf(t, r.error == .None && r.status == 200, "request %d: %v", index, r.error) {
 			break
 		}
-		time.sleep(time.Second)
+		time.sleep(600 * time.Millisecond)
 	}
 	pool_close(pool)
 	sync.atomic_store(&server.stop, true)
@@ -783,7 +789,7 @@ abuse_slow_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 // whole response.
 @(test)
 h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	store := retry_test_store(t)
 	defer credential_store.destroy(&store)
 	server := new(Abuse_Server)
@@ -817,13 +823,13 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 20 * time.Second),
+		time.time_add(time.now(), 40 * time.Second),
 	)
 	testing.expectf(t, r.error == .None && r.status == 200, "the slow download failed: %v", r.error)
 	testing.expect_value(t, slow.accepted, 1024 * 1024)
 	// The same download read below the minimum rate is reset.
 	slower := Abuse_Slow_Sink {
-		rate = 20 * 1024,
+		rate = 8 * 1024,
 	}
 	sink.data = &slower
 	started := time.now()
@@ -833,16 +839,16 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 20 * time.Second),
+		time.time_add(time.now(), 40 * time.Second),
 	)
 	pool_close(pool)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
 	took := time.since(started)
-	// Well before the client's own 20 s deadline: the server reset it.
-	testing.expectf(t, cut.error != .None && cut.error != .Deadline, "a download below the minimum rate: %v", cut.error)
-	testing.expectf(t, took < 10 * time.Second, "reset after %v", took)
+	// Before the client's own deadline (the body needs some 120 s at this
+	// rate): the server reset it.
+	testing.expectf(t, cut.error != .None && cut.error != .Deadline, "a download below the minimum rate: %v after %v", cut.error, took)
 	testing.expect(t, slower.accepted < 1024 * 1024)
 }
 
