@@ -162,16 +162,20 @@ conn_raised_stream_limits_carry_many_streams_of_both_kinds :: proc(t: ^testing.T
 			return
 		}
 	}
-	// The peer never had more than four of a kind open, and may not now.
+	// The peer never had more than four of a kind open, and may not now: the
+	// last stream within the limit is taken, and one past it closes the
+	// connection with STREAM_LIMIT_ERROR (RFC 9000 section 4.6).
 	frame: [16]u8
 	next := u64(3 * conn.STREAMS)
-	at, ok := conn.encode_stream(frame[:], 0, (next + 4) * 4, 0, []u8{'q'}, true)
-	assert(ok)
-	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.Flow_Control)
-	at, ok = conn.encode_stream(frame[:], 0, (next + 3) * 4, 0, []u8{'q'}, true)
+	at, ok := conn.encode_stream(frame[:], 0, (next + 3) * 4, 0, []u8{'q'}, true)
 	assert(ok)
 	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.None)
 	testing.expect_value(t, conn.remaining_stream_records(p.server), conn.STREAMS - 4)
+	at, ok = conn.encode_stream(frame[:], 0, (next + 4) * 4, 0, []u8{'q'}, true)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), conn.Error.Flow_Control)
+	testing.expect_value(t, p.server.phase, conn.Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x4))
 }
 
 @(private)

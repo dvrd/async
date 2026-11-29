@@ -117,12 +117,20 @@ H2_Server_Config :: struct {
 	// Bytes read from the Stream before the engine takes them. Zero is
 	// H2_DEFAULT_INGRESS.
 	ingress_bytes:           int,
-	// Close a connection with no open request after this long without
-	// traffic. Zero is H2_DEFAULT_IDLE_TIMEOUT.
+	// Close a connection this long after it began or after its last request
+	// closed, while no request is open, with GOAWAY. Nothing the client sends
+	// without opening a request moves it: PING, WINDOW_UPDATE, SETTINGS,
+	// PRIORITY, unknown frames and partial frames do not, so a client that
+	// keeps an idle connection warm with PINGs still loses it after this long,
+	// as from Go's server. A request in progress keeps the connection, PINGs
+	// or not. Zero is H2_DEFAULT_IDLE_TIMEOUT.
 	idle_timeout:            time.Duration,
 	// Fail the connection with SETTINGS_TIMEOUT when the peer has not
-	// acknowledged the server's SETTINGS after this long. Zero is
-	// H2_DEFAULT_SETTINGS_TIMEOUT.
+	// acknowledged the server's SETTINGS after this long. Also the frame-read
+	// bound: a frame (other than a DATA payload, which body_min_rate paces)
+	// or a header block with its CONTINUATIONs that the client began must
+	// all arrive within it, or the connection is closed (.Timeout), requests
+	// open or not. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
 	// Reset a request whose body has not moved for this long while its
 	// handler has not answered. Zero is H2_DEFAULT_BODY_TIMEOUT. The
@@ -131,12 +139,15 @@ H2_Server_Config :: struct {
 	// long after its last read, whatever trickles into it. A client's
 	// trickle into a request that is read is body_min_rate's.
 	body_timeout:            time.Duration,
-	// A request body must average at least body_min_rate octets a second once
-	// it was measured for body_rate_grace, or its stream is reset with CANCEL
-	// (h2_request_read then says .Timeout) and its octets are dropped. Only
-	// time the client had room to send a full frame, on the stream and the
+	// A request body must keep body_min_rate octets a second, or its stream
+	// is reset with CANCEL (h2_request_read then says .Timeout) and its octets
+	// are dropped: the time measured, less what the octets received cover at
+	// the rate, must stay within body_rate_grace, and a client ahead of the
+	// rate banks at most one grace of credit (a body that stops after a fast
+	// start is reset within two graces). Only time the connection waited while
+	// the client had room to send a full frame, on the stream and the
 	// connection, is measured: while the application leaves the window full,
-	// the client is not the slow side. A one-octet trickle that keeps
+	// or the connection runs handlers, the client is not the slow side. A one-octet trickle that keeps
 	// body_timeout from firing cannot hold a stream past the grace this way.
 	// "Room" is a window of at least the smallest of a frame
 	// (frame_payload_bytes), the rate and a quarter of the window's size, on
@@ -151,6 +162,25 @@ H2_Server_Config :: struct {
 	// negative body_min_rate turns the rule off.
 	body_min_rate:           int,
 	body_rate_grace:         time.Duration,
+	// The connection's output must keep response_min_rate octets a second, or
+	// the connection is closed (.Timeout) and its requests reset: the time the
+	// connection waited while the Stream refused writes that hold a frame of a
+	// request keeping the rule, less what the octets written cover at the
+	// rate, must stay within response_rate_grace, with at most one grace of
+	// credit. A handler that produces slowly is not measured, nor is flow
+	// control's wait for the client's credit (response_timeout bounds that).
+	// The rule is the connection's, not a stream's: the Stream is what the
+	// client reads slowly, whichever streams share it, so one stream is never
+	// charged for another's octets; the connection, and so a response that
+	// turned the rule off beside a slow normal one, is closed whole. A
+	// response that streams by design (server-sent events, long polling)
+	// turns the rule off for itself with h2_response_min_rate
+	// (response_min_rate in the unified server); refusals of output that
+	// holds only such responses' or tunnels' frames are not charged.
+	// Zero is H2_DEFAULT_BODY_MIN_RATE and H2_DEFAULT_BODY_RATE_GRACE; a
+	// negative response_min_rate turns the rule off.
+	response_min_rate:       int,
+	response_rate_grace:     time.Duration,
 	// Reset a request whose response has not moved for this long once its
 	// body ended; also bounds the GOAWAY flush, a stalled write and the drain
 	// of h2_server_shutdown with a zero deadline. Zero is
@@ -316,6 +346,8 @@ h2_server_begin :: proc(
 		idle_timeout     = settings.idle_timeout,
 		settings_timeout = settings.settings_timeout,
 		close_timeout    = settings.response_timeout,
+		output_rate      = settings.response_min_rate,
+		output_grace     = settings.response_rate_grace,
 		tunnels          = slots,
 		allocator        = settings.allocator,
 	}
@@ -324,6 +356,8 @@ h2_server_begin :: proc(
 		event   = h2_server_event,
 		tunnel  = h2_server_tunnel_changed,
 		streams = h2_server_has_streams,
+		rated   = h2_server_rated,
+		busy    = h2_server_busy,
 	}
 	if error := h2_driver_init(&s._driver, task, stream, driver, hooks); error.kind != .None {
 		delete(requests, settings.allocator)
@@ -356,6 +390,7 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	}
 	d := &s._driver
 	intrinsics.atomic_add_explicit(&s._stats.resumes, 1, .Relaxed)
+	h2_driver_resumed(&s._driver)
 	d.yield = false
 
 	if error := stream_drive(d.stream); error.kind != .None && !d.closing {
@@ -589,6 +624,24 @@ h2_request_body_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> 
 	return {}
 }
 
+// Turns the connection's output rule (H2_Server_Config.response_min_rate)
+// off for this request's response with a negative rate, for one that streams
+// by design to a client that may read slowly (server-sent events, long
+// polling); zero, or any positive rate, keeps it on, at the connection's
+// rate: the rule measures the connection, which is not measured while every
+// open request turned it off or is a tunnel.
+h2_response_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error {
+	st, error := h2_server_stream(s, id)
+	if error.kind != .None {
+		return error
+	}
+	if st.request.closed {
+		return h2_server_closed(st)
+	}
+	st.response_rate = rate
+	return {}
+}
+
 // A producer for work on another thread that answers this request: the
 // request's one Deferred, begun on the connection task at the first call.
 // Hand the producer to the worker; its deferred_complete wakes the connection,
@@ -618,7 +671,9 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 // (names lowercased, the fields HTTP/2 forbids and content-length dropped,
 // content-length written from the head), then each body chunk, releasing it
 // and calling the handler for more, then the trailers (h2_respond_trailers)
-// or an empty DATA with END_STREAM once x is Finishing, and completes x.
+// or END_STREAM once x is Finishing, and completes x. END_STREAM rides on the
+// DATA frame of the body's last octet when x was Finishing before that frame
+// went, else on an empty DATA frame.
 //
 // x stays the caller's: keep it alive until request.closed, then destroy it.
 // A response that ends before the request body did resets the stream with
@@ -645,7 +700,7 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Er
 		return {kind = .Wrong_Phase}
 	}
 	st.exchange = x
-	st.offset = 0
+	st.offset, st.sent = 0, 0
 	st.deadline = h2_server_stream_deadline(s, st)
 
 	return {}
@@ -969,6 +1024,12 @@ H2_Driver_Hooks :: struct {
 	tunnel:  proc(owner: rawptr, state: ^H2_Tunnel_State),
 	// The role has a stream still open: the connection is not idle.
 	streams: proc(owner: rawptr) -> bool,
+	// The connection's output rule (output_rate): rated, a stream that keeps
+	// it has frames queued for the Stream (a refused write is then charged);
+	// busy, one has response octets waiting anywhere (while none does, the
+	// measure starts over). nil never.
+	rated:   proc(owner: rawptr) -> bool,
+	busy:    proc(owner: rawptr) -> bool,
 }
 
 @(private)
@@ -981,9 +1042,14 @@ H2_Driver_Config :: struct {
 	scope_limits:                             budget.Limits,
 	ingress_bytes:                            int,
 	// A zero idle_timeout never closes the connection for being idle (the
-	// client's choice).
+	// client's choice). settings_timeout also bounds a frame or a header
+	// block the peer began (h2_driver_frame_progress).
 	idle_timeout, settings_timeout:           time.Duration,
 	close_timeout:                            time.Duration,
+	// The output's minimum rate, octets a second, once measured for
+	// output_grace (hooks.rated says when it applies); zero or less is none.
+	output_rate:                              int,
+	output_grace:                             time.Duration,
 	tunnels:                                  int,
 	allocator:                                mem.Allocator,
 }
@@ -1011,11 +1077,34 @@ H2_Driver :: struct {
 	close_timeout:                              time.Duration,
 	// Unproductive-frame tokens are refilled from here, per whole second.
 	refill_at:                                  Deadline,
+	// Armed at the start and when the last stream closes; only expires while
+	// no stream is open, and nothing the peer sends re-arms it.
 	idle_deadline, settings_deadline:           Deadline,
+	// Set while the peer has begun a frame or a header block that has not all
+	// arrived: settings_timeout from its start (frames_seen counts the frames
+	// that completed, so the next one gets a bound of its own).
+	frame_deadline:                             Deadline,
+	frames_seen:                                u64,
 	// Set once the connection closes: bounds the GOAWAY flush.
 	close_deadline:                             Deadline,
 	// Set while output waits on a Stream that takes nothing.
 	write_deadline:                             Deadline,
+	// The time the task spent yielded in its waits (h2_driver_wait), in all,
+	// and since when it waits now: the rate rules count only this time, so
+	// what the connection's own handlers do is never the peer's.
+	waited:                                     time.Duration,
+	wait_since:                                 time.Tick,
+	// The output's minimum-rate rule over one busy period (hooks.rated): its
+	// balance (rate_debt_add), whether the Stream refuses writes now and
+	// d.waited when it began to, and when the rule fails if nothing more is
+	// written.
+	output_rate:                                i64,
+	output_grace:                               time.Duration,
+	output_debt:                                time.Duration,
+	output_blocked:                             bool,
+	output_charged:                             bool,
+	output_mark:                                time.Duration,
+	output_check:                               Deadline,
 	engine_ready, failed, peer_gone, shutdown:  bool,
 	transport_failed, closing, aborted:         bool,
 	stream_closed:                              bool,
@@ -1102,6 +1191,8 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 		idle_timeout     = config.idle_timeout,
 		settings_timeout = config.settings_timeout,
 		close_timeout    = config.close_timeout,
+		output_rate      = i64(max(config.output_rate, 0)),
+		output_grace     = config.output_grace,
 	}
 	d.scope = config.scope
 	if budget.managed(config.scope) && config.scope_limits != {} {
@@ -1366,8 +1457,8 @@ h2_driver_read :: proc(d: ^H2_Driver) -> bool {
 	}
 	n, error := stream_read(d.stream, d.ingress[d.ingress_len:], {})
 	if n > 0 {
+		// Bytes are not a request: the idle timer runs on (h2_driver_idle).
 		d.ingress_len += n
-		d.idle_deadline = h2_driver_idle(d)
 	}
 	#partial switch error.kind {
 	case .None, .Pending:
@@ -1423,8 +1514,27 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	d.fed = progress || fed.work_used > 0
+	h2_driver_frame_progress(d)
 
 	return d.fed
+}
+
+// Arms the frame-read deadline when the peer has begun a frame or a header
+// block, from the feed that saw its first octet, and clears it once that
+// completed. A frame completed and the next begun within one read get a bound
+// of their own; octets of the same frame never move it.
+@(private)
+h2_driver_frame_progress :: proc(d: ^H2_Driver) {
+	progress, ok := http2.connection_receive_progress(&d.engine)
+	if !ok {
+		return
+	}
+	if !progress.receiving || d.settings_timeout <= 0 {
+		d.frame_deadline = {}
+	} else if d.frame_deadline == {} || progress.frames != d.frames_seen {
+		d.frame_deadline = deadline_after(d.runtime, d.settings_timeout)
+	}
+	d.frames_seen = progress.frames
 }
 
 // Doubles the engine's stream metadata, up to its max_stream_capacity: the
@@ -1601,6 +1711,13 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 			if d.write_deadline == {} {
 				d.write_deadline = deadline_after(d.runtime, d.close_timeout)
 			}
+			if !d.output_blocked {
+				// The client holds the output back from now: the waits from
+				// here until a write goes through are its, when a frame of a
+				// stream that keeps the rule is among what was refused.
+				d.output_blocked, d.output_mark = true, d.waited
+				d.output_charged = d.hooks.rated != nil && d.hooks.rated(d.hooks.owner)
+			}
 			break
 		}
 		if error.kind != .None {
@@ -1614,6 +1731,13 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 			break
 		}
 		d.write_deadline = {}
+		if d.output_blocked {
+			if d.output_charged {
+				rate_debt_add(&d.output_debt, d.waited - d.output_mark)
+			}
+			d.output_blocked = false
+		}
+		rate_debt_pay(&d.output_debt, i64(n), d.output_rate, d.output_grace)
 		progress = true
 	}
 	if !h2_driver_output_pending(d) {
@@ -1621,6 +1745,56 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	return progress
+}
+
+// The output's minimum-rate rule (H2_Server_Config.response_min_rate). A busy
+// period lasts while a stream that keeps the rule has response octets waiting
+// (hooks.busy); over it, the time the task waited while the Stream refused
+// writes with a frame of such a stream among them (hooks.rated), less what
+// the octets written cover at the rate, must stay within the grace, with at
+// most one grace of credit (rate_debt_add). Refusals of output that holds only
+// opted-out or tunnel frames are not charged, nor is flow control's wait for
+// credit (no frame is queued then). A period ends, and the measure with it,
+// when no such octets wait: between responses, while handlers produce
+// nothing, or while every open stream turned the rule off. True when it
+// closed the connection.
+@(private)
+h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
+	d.output_check = {}
+	if d.output_rate <= 0 || d.peer_gone {
+		return false
+	}
+	if d.hooks.busy == nil || !d.hooks.busy(d.hooks.owner) {
+		d.output_debt, d.output_mark = 0, d.waited
+		return false
+	}
+	if d.output_blocked && !d.output_charged && d.hooks.rated(d.hooks.owner) {
+		// A frame of a stream that keeps the rule joined the refused output.
+		d.output_charged, d.output_mark = true, d.waited
+	}
+	debt := d.output_debt
+	if d.output_blocked && d.output_charged {
+		rate_debt_add(&debt, d.waited - d.output_mark)
+	}
+	if rate_debt_failed(debt, d.output_grace) {
+		// The client reads the connection slower than the rate.
+		d.peer_gone = true
+		h2_driver_record(d, {kind = .Timeout})
+		return true
+	}
+	if d.output_blocked && d.output_charged {
+		d.output_check = deadline_after(d.runtime, d.output_grace - debt + time.Millisecond)
+	}
+	return false
+}
+
+// The task resumes: a wait it yielded for (h2_driver_wait) ended.
+@(private)
+h2_driver_resumed :: proc(d: ^H2_Driver) {
+	if d.wait_since != {} {
+		d.waited += time.tick_since(d.wait_since)
+		d.wait_since = {}
+	}
 }
 
 // A write failed: the transport failed, but the input still arriving or
@@ -1652,11 +1826,10 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	streams := d.hooks.streams(d.hooks.owner)
 	progress := false
 
-	// Still answering what the peer sent, or still sending what it owes: not
-	// idle. A peer that never reads is bounded by the write deadline.
-	if !streams && (d.ingress_len > 0 || h2_driver_output_pending(d)) {
-		d.idle_deadline = h2_driver_idle(d)
-	}
+	// The idle timer is not re-armed by anything the peer sends without
+	// opening a stream (PING, WINDOW_UPDATE, SETTINGS, PRIORITY, unknown
+	// frames, a partial frame), nor by the answers it costs: a client that
+	// wants a warm idle connection gets idle_timeout, as from Go's server.
 	if d.settings_deadline != {} {
 		stats, ok := http2.connection_stats(&d.engine)
 		if ok && stats.local_settings_pending == 0 {
@@ -1684,6 +1857,17 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	}
 	if d.write_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.write_deadline) {
 		// The peer stopped reading: the write stalled past close_timeout.
+		d.peer_gone = true
+		h2_driver_record(d, {kind = .Timeout})
+		progress = true
+	}
+	if h2_driver_output_rate(d) {
+		progress = true
+	}
+	if d.frame_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.frame_deadline) {
+		// The peer began a frame or a header block and did not finish it in
+		// settings_timeout: a trickle, whatever streams are open.
+		d.frame_deadline = {}
 		d.peer_gone = true
 		h2_driver_record(d, {kind = .Timeout})
 		progress = true
@@ -1818,6 +2002,7 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 			return .Yield
 		}
 	}
+	d.wait_since = time.tick_now()
 
 	return .Waiting
 }
@@ -1864,6 +2049,8 @@ h2_driver_next_deadline :: proc(d: ^H2_Driver) -> Deadline {
 	wake := d.settings_deadline
 	wake = h2_earlier(wake, d.close_deadline)
 	wake = h2_earlier(wake, d.write_deadline)
+	wake = h2_earlier(wake, d.frame_deadline)
+	wake = h2_earlier(wake, d.output_check)
 	if d.close_deadline == {} && !d.hooks.streams(d.hooks.owner) {
 		wake = h2_earlier(wake, d.idle_deadline)
 	}
@@ -2119,8 +2306,9 @@ H2_Server_Stream :: struct {
 	binding:                  Budget_Binding,
 	// The response, while the server still uses it.
 	exchange:                 ^exchange.Exchange,
-	// Bytes of the exchange's front chunk already sent.
+	// Bytes of the exchange's front chunk already sent, and of its whole body.
 	offset:                   int,
+	sent:                     i64,
 	response_trailers:        []http.Header,
 	response_trailer_storage: []u8,
 	head_sent, final_sent:    bool,
@@ -2130,12 +2318,17 @@ H2_Server_Stream :: struct {
 	deadline:                 Deadline,
 	// The minimum-progress rule (body_min_rate): the time the body was
 	// measured, the last sample, and when it fails if nothing more arrives.
-	rate_measured:            time.Duration,
-	rate_last:                time.Tick,
+	rate_debt:                time.Duration,
+	rate_waited:              time.Duration,
+	rate_received:            i64,
+	rate_begun:               bool,
 	rate_check:               Deadline,
 	// h2_request_body_min_rate: this request's rate; zero takes the
 	// server's, a negative one turns the rule off.
 	rate_override:            int,
+	// h2_response_min_rate: negative exempts the connection's output rule
+	// while this request is open.
+	response_rate:            int,
 	// Call the handler at the next handler pass.
 	dirty:                    bool,
 	// h2_request_defer's Deferred: each handler pass polls it, and its
@@ -2181,6 +2374,12 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	if result.body_rate_grace == 0 {
 		result.body_rate_grace = H2_DEFAULT_BODY_RATE_GRACE
 	}
+	if result.response_min_rate == 0 {
+		result.response_min_rate = H2_DEFAULT_BODY_MIN_RATE
+	}
+	if result.response_rate_grace == 0 {
+		result.response_rate_grace = H2_DEFAULT_BODY_RATE_GRACE
+	}
 	if result.response_timeout == 0 {
 		result.response_timeout = H2_DEFAULT_RESPONSE_TIMEOUT
 	}
@@ -2194,6 +2393,7 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	   result.settings_timeout < 0 ||
 	   result.body_timeout < 0 ||
 	   result.body_rate_grace < 0 ||
+	   result.response_rate_grace < 0 ||
 	   result.response_timeout < 0 {
 		return result, limits, false
 	}
@@ -2267,6 +2467,50 @@ h2_server_has_streams :: proc(owner: rawptr) -> bool {
 	for st in s._requests {
 		if st != nil && !st.request.closed {
 			return true
+		}
+	}
+
+	return false
+}
+
+// Whether the connection's output rule applies: an open request that is no
+// tunnel, did not turn the rule off (h2_response_min_rate) and has frames
+// queued for the Stream. Octets still in its exchange, or held by flow
+// control for the client's credit, do not count: the Stream is not what holds
+// them (response_timeout bounds a stream flow control holds).
+@(private)
+h2_server_rated :: proc(owner: rawptr) -> bool {
+	s := cast(^H2_Server)owner
+	d := &s._driver
+	for st in s._requests {
+		if st == nil || st.request.closed || st.tunnel != nil || st.response_rate < 0 {
+			continue
+		}
+		if output, ok := http2.connection_stream_output(&d.engine, st.handle); ok && output.frames > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Whether a stream that keeps the output rule has response octets waiting:
+// frames queued, octets the engine holds unframed, or octets in its exchange.
+@(private)
+h2_server_busy :: proc(owner: rawptr) -> bool {
+	s := cast(^H2_Server)owner
+	d := &s._driver
+	for st in s._requests {
+		if st == nil || st.request.closed || st.tunnel != nil || st.response_rate < 0 {
+			continue
+		}
+		if pending, ok := http2.connection_stream_output_pending(&d.engine, st.handle); ok && pending {
+			return true
+		}
+		if x := st.exchange; x != nil {
+			if body, have := exchange.body(x); have && len(body) > st.offset {
+				return true
+			}
 		}
 	}
 
@@ -2905,7 +3149,13 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			h2_server_close(s, st, true)
 			return true
 		}
-		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, false)
+		// The frame that carries the last octet of a finished body without
+		// trailers ends the stream: a client that has the body has the end
+		// with it, and does not close the connection while a separate empty
+		// DATA FIN still waits to be written, which would end the request
+		// reset though its response arrived.
+		last := x.state == .Finishing && len(st.response_trailers) == 0 && st.sent + i64(amount) == x.produced_bytes
+		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, last)
 		if sent.kind != .None {
 			owned.destroy(&chunk)
 			if sent.kind == .Limit_Exceeded {
@@ -2917,11 +3167,19 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			return true
 		}
 		st.offset += amount
+		st.sent += i64(amount)
 		if st.offset == len(body) {
 			st.offset = 0
 			_ = exchange.release_body(x)
 			// Room in the exchange: the handler may submit more.
 			st.dirty = true
+		}
+		if last {
+			// Empty chunks behind the last octet carry nothing.
+			for exchange.release_body(x) {}
+			_ = exchange.complete(x)
+			st.exchange = nil
+			st.final_sent = true
 		}
 		st.deadline = h2_server_stream_deadline(s, st)
 		return true
@@ -3181,13 +3439,14 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 }
 
 // The minimum-progress rule (H2_Server_Config.body_min_rate): samples the
-// request body's progress and says whether it keeps the rate. The interval
-// since the last sample counts as measured when the client has room for a
-// full frame on the stream and the connection now; once the measured time
-// reached the grace, the octets received over it must average the rate.
-// rate_check is when the body fails if nothing more arrives while the
-// client keeps its room; with no room there is nothing to wait for (DATA,
-// or the application's reads, bring the next sample).
+// request body's progress and says whether it keeps the rate. The time the
+// task waited since the last sample counts when the client has room for a
+// full frame on the stream and the connection now (time the connection
+// spends running handlers does not); the octets received since come off it
+// at the rate (rate_debt_pay), with at most one grace of credit. rate_check
+// is when the body fails if nothing more arrives while the client keeps its
+// room; with no room there is nothing to wait for (DATA, or the
+// application's reads, bring the next sample).
 @(private)
 h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	config := &s._config
@@ -3197,12 +3456,13 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		return true
 	}
 	d := &s._driver
-	now := time.tick_now()
-	if st.rate_last == {} {
-		st.rate_last = now
+	if !st.rate_begun {
+		st.rate_begun, st.rate_waited = true, d.waited
 	}
-	elapsed := time.tick_diff(st.rate_last, now)
-	st.rate_last = now
+	elapsed := d.waited - st.rate_waited
+	st.rate_waited = d.waited
+	rate_debt_pay(&st.rate_debt, st.received - st.rate_received, rate, config.body_rate_grace)
+	st.rate_received = st.received
 	receive, ok := http2.connection_stream_receive(&d.engine, st.handle)
 	if !ok {
 		return true
@@ -3218,16 +3478,13 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	connection_room := max(1, min(frame, rate, receive.connection_size / 4))
 	room := receive.window >= stream_room && receive.connection_window >= connection_room
 	if room {
-		st.rate_measured += elapsed
+		rate_debt_add(&st.rate_debt, elapsed)
 	}
-	// The measured time the octets received so far cover at the rate.
-	covered := time.Duration(st.received * i64(time.Second) / rate)
-	due := max(config.body_rate_grace, covered)
-	if st.rate_measured >= config.body_rate_grace && st.rate_measured > covered {
+	if rate_debt_failed(st.rate_debt, config.body_rate_grace) {
 		return false
 	}
 	if room {
-		st.rate_check = deadline_after(d.runtime, due - st.rate_measured + time.Millisecond)
+		st.rate_check = deadline_after(d.runtime, config.body_rate_grace - st.rate_debt + time.Millisecond)
 	}
 
 	return true

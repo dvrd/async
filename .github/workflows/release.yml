@@ -38,6 +38,13 @@ jobs:
           footer='^BREAKING[ -]CHANGE:'
 
           git merge-base --is-ancestor "$MERGE_SHA" HEAD
+          # A merge that a published release already contains has nothing left
+          # to publish. A rerun of a failed run after a later merge released it
+          # would otherwise publish an older version and mark it Latest.
+          containing=$(git tag --contains "$MERGE_SHA" | grep -E "$stable" || true)
+          if [[ -n "$containing" ]]; then
+            exit 0
+          fi
           previous=$(git tag --merged "$MERGE_SHA" --sort=-version:refname | grep -E "$stable" | sed -n '1p' || true)
           range=${previous:+$previous..}$MERGE_SHA
           # A rerun of an already published pull request has no work to do.

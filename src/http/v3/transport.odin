@@ -1376,7 +1376,62 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 		return !s.dead
 	}
 
-	return true
+	return live_request_idle_tick(s, now)
+}
+
+// Live_Config.request_idle_timeout in milliseconds; zero when off.
+request_idle_ms :: proc(config: Live_Config) -> i64 {
+	if config.request_idle_timeout < 0 {
+		return 0
+	}
+
+	if config.request_idle_timeout > 0 {
+		return handshake_budget_ms(config.request_idle_timeout)
+	}
+
+	if config.idle.disable {
+		return 0
+	}
+
+	return i64(idle_config_ms(config.idle))
+}
+
+// The no-request limit (Live_Config.request_idle_timeout). Only an open
+// request moves request_quiet_at: PINGs and other frames do not. At the limit
+// GOAWAY goes out and server_shutdown_progress closes with H3_NO_ERROR once
+// nothing is in flight; a connection still held at twice the limit is closed
+// at once. False once the connection is dead.
+live_request_idle_tick :: proc(s: ^Live, now: i64) -> bool {
+	if !s.adopted || s.dead {
+		return !s.dead
+	}
+
+	if s.request_quiet_at == 0 || live_requests_in_flight(s) {
+		s.request_quiet_at = now
+		return true
+	}
+
+	limit := request_idle_ms(s.config)
+
+	if limit <= 0 || now - s.request_quiet_at < limit {
+		return true
+	}
+
+	if !s.request_idle_closing {
+		s.request_idle_closing = true
+		_ = live_begin_shutdown(s)
+		return true
+	}
+
+	if now - s.request_quiet_at < 2 * limit {
+		return true
+	}
+
+	live_close_notify(s, .H3_No_Error)
+	s.reason = "request idle"
+	s.dead = true
+
+	return false
 }
 live_timing_adopt :: proc(s: ^Live) -> bool {
 	if s.transport.idle.initialized {

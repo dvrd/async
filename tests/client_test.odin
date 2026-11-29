@@ -76,7 +76,7 @@ client_fallback_follows_surfs_rule :: proc(t: ^testing.T) {
 	x._fell_back = true
 	testing.expect(t, !client_fallback_allowed(&c, &x, false), "only once")
 	x = fresh(&get)
-	x._deadline = {at = 1, epoch = 7}
+	x._tcp_deadline = {at = 1, epoch = 7}
 	testing.expect(t, !client_fallback_allowed(&c, &x, false), "not past the deadline")
 
 	only := Client {
@@ -110,6 +110,45 @@ client_h3_gets_half_the_deadline :: proc(t: ^testing.T) {
 	none := client_h3_deadline(&r, {})
 	left = time.Duration(none.at - now.at)
 	testing.expectf(t, left >= CLIENT_H3_TIMEOUT - time.Second, "no deadline: %v", left)
+}
+
+// A request without a deadline keeps the client's head_timeout over HTTP/1.1
+// and HTTP/2, CLIENT_DEFAULT_TIMEOUT unless set, as HTTP/3 keeps its own; one
+// with a deadline keeps it. A negative head_timeout is refused.
+@(test)
+client_tcp_gets_the_default_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer destroy(&r)
+	config := Client_Config {
+		dial = {host = "127.0.0.1", port = 80},
+	}
+	settings, valid := client_config_resolve(config)
+	testing.expect(t, valid)
+	testing.expect_value(t, settings.head_timeout, CLIENT_DEFAULT_TIMEOUT)
+	c := Client {
+		_runtime = &r,
+		_config  = settings,
+	}
+	now := deadline_after(&r, 0)
+	none := client_tcp_deadline(&c, {})
+	left := time.Duration(none.at - now.at)
+	testing.expectf(t, left >= CLIENT_DEFAULT_TIMEOUT - time.Second && left <= CLIENT_DEFAULT_TIMEOUT + time.Second, "no deadline: %v", left)
+	given := deadline_after(&r, 3 * time.Second)
+	testing.expect_value(t, client_tcp_deadline(&c, given), given)
+	testing.expect_value(t, CLIENT_H3_TIMEOUT, CLIENT_DEFAULT_TIMEOUT)
+	testing.expect_value(t, CLIENT_DEFAULT_TIMEOUT, 30 * time.Second)
+
+	config.head_timeout = 2 * time.Second
+	c._config, valid = client_config_resolve(config)
+	testing.expect(t, valid)
+	now = deadline_after(&r, 0)
+	left = time.Duration(client_tcp_deadline(&c, {}).at - now.at)
+	testing.expectf(t, left >= time.Second && left <= 2 * time.Second + 100 * time.Millisecond, "head_timeout 2 s: %v", left)
+
+	config.head_timeout = -time.Second
+	_, valid = client_config_resolve(config)
+	testing.expect(t, !valid, "a negative head_timeout is refused")
 }
 
 // The client dials one connection until it knows the origin's protocol, none

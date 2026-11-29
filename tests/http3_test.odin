@@ -53,10 +53,17 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			ecn = true,
 			enable_connect_protocol = true,
 			receive_buffer_bytes = 1 << 20,
+			request_idle_timeout = 7 * time.Second,
+			response_min_rate = 2048,
+			response_rate_grace = 3 * time.Second,
 		},
 	)
 	testing.expect(t, valid)
 	testing.expect_value(t, live.receive_buffer_bytes, 1 << 20)
+	testing.expect_value(t, live.request_idle_timeout, 7 * time.Second)
+	testing.expect(t, live.response_min_rate == 2048 && live.response_rate_grace == 3 * time.Second)
+	testing.expect_value(t, H3_DEFAULT_RESPONSE_MIN_RATE, 500)
+	testing.expect_value(t, H3_DEFAULT_RESPONSE_RATE_GRACE, 20 * time.Second)
 	testing.expect(t, live.idle.timeout == 5 * time.Second && live.handshake_timeout == 2 * time.Second && live.request_timeout == 3 * time.Second)
 	testing.expect(t, live.max_connections == 8 && live.max_connections_per_address == 2 && live.retry_above == 4)
 	testing.expect(t, live.max_request_body == 1 << 20 && live.max_request_fields == 64 && live.max_request_field_bytes == 8192)
@@ -79,6 +86,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = {net.IP4_Loopback, 70000}, credentials = store},
 			{endpoint = endpoint, credentials = store, receive_buffer_bytes = -2},
 			{endpoint = endpoint, credentials = store, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
+			{endpoint = endpoint, credentials = store, response_rate_grace = -time.Second},
 		}) {
 		_, refused := h3_listen_config_resolve(bad)
 		testing.expectf(t, !refused, "refused: %v", bad)
@@ -166,6 +174,97 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_listener_begin(&l, &task, {}, nil, nil).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, h3_listener_begin(&l, &task, {}, handler, nil).kind, Error_Kind.Wrong_Task)
 	testing.expect(t, l._self == nil, "nothing kept")
+}
+
+// The rate a handler sets with h3_response_min_rate reaches the capsule's
+// request when the answer is handed over.
+@(test)
+h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._handler = proc(_: ^H3_Listener, _: ^H3_Request, _: rawptr) -> Resume_Result {return .Waiting}
+	rec := new(H3_Record)
+	defer free(rec)
+	rec.listener = &l
+	rec.answered = true
+	rec.status = 200
+	rec.rate_override = -1
+	r: http3.Server_Request
+	r.user_data = rec
+	response: http3.Server_Response
+	testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Ready)
+	testing.expect_value(t, r.response_min_rate, -1)
+	testing.expect_value(t, response.status, 200)
+}
+
+// Rapid Reset at the facade: a connection never has more than
+// H3_CONNECTION_HANDLERS handlers started and not finished. A request past
+// that waits without a record, and starts once a handler of its connection
+// returned .Done; other connections are not held back.
+@(test)
+h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
+	starts := 0
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._user = &starts
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+		if request.user == nil {
+			(cast(^int)user)^ += 1
+			request.user = user
+		}
+		// A handler whose backend work outlives its request's reset.
+		return .Waiting
+	}
+	l._records = make([dynamic]^H3_Record)
+	defer {
+		for len(l._records) > 0 {
+			h3_record_free(&l, l._records[0])
+		}
+		testing.expect_value(t, len(l._handlers), 0)
+		delete(l._records)
+		delete(l._handlers)
+	}
+	requests := make([]http3.Server_Request, H3_CONNECTION_HANDLERS + 2)
+	defer delete(requests)
+	response: http3.Server_Response
+	for &r, i in requests {
+		r.connection = 7
+		if i == len(requests) - 1 {
+			r.connection = 8
+		}
+		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+	}
+	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 1)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS)
+	testing.expect_value(t, h3_connection_handlers(&l, 8), h3_connection_handlers_scan(&l, 8))
+	waiting := &requests[H3_CONNECTION_HANDLERS]
+	testing.expect(t, waiting.user_data == nil, "the request past the limit has no record")
+	// Its stream was reset: the capsule releases it with no record to close.
+	first := &requests[0]
+	h3_on_release(&l, first)
+	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
+	testing.expect(t, waiting.user_data == nil, "a reset request whose handler still runs keeps its place")
+	// Its handler returns .Done: the waiting request starts.
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, _: rawptr) -> Resume_Result {
+		return .Done if request.closed else .Waiting
+	}
+	testing.expect(t, h3_run_changed(&l))
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+		if request.user == nil {
+			(cast(^int)user)^ += 1
+			request.user = user
+		}
+		return .Waiting
+	}
+	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS - 1)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS - 1)
+	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
+	testing.expect(t, waiting.user_data != nil, "the waiting request started")
+	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 2)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), h3_connection_handlers_scan(&l, 7))
 }
 
 @(private = "file")

@@ -642,7 +642,13 @@ migration_receive :: proc(
 	}
 	path := &m.paths[index]
 	if e := apply_ids(c, p, destination_id); e != .None {
-		fail(c, "connection id lifecycle")
+		// More connection IDs than active_connection_id_limit allows is
+		// CONNECTION_ID_LIMIT_ERROR (RFC 9000 section 5.1.1).
+		if c.reason == "connection id limit" {
+			fail(c, "connection id limit", 0x9)
+		} else {
+			fail(c, "connection id lifecycle")
+		}
 		return e
 	}
 	nonprobing :=

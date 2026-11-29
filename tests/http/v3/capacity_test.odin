@@ -360,9 +360,13 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 120 * time.Millisecond),
+		time.time_add(time.now(), 4 * time.Second),
 	)
-	testing.expect_value(t, denied.error, .Deadline)
+	// A full table answers a newcomer with the listener's own Retry, and the
+	// newcomer that proved its address takes the slot of the connection that
+	// holds no request: first's, closed with H3_NO_ERROR.
+	testing.expect_value(t, denied.error, .None)
+	testing.expect_value(t, server.listener.evicted_idle, u64(1))
 	pool_drain(&first)
 	deadline := time.time_add(time.now(), 2 * time.Second)
 
@@ -384,7 +388,7 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	joined = true
-	testing.expect_value(t, probe.calls, 2)
+	testing.expect_value(t, probe.calls, 3)
 	testing.expect_value(t, len(server.listener.peers), 1)
 }
 

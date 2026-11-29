@@ -28,6 +28,14 @@ Server_Request :: struct {
 	headers:                   []Field,
 	body:                      []u8,
 	user_data:                 rawptr,
+	// The listener's number for the connection the request came on
+	// (Live.serial): requests with the same number share a connection.
+	connection:                u64,
+	// This response's minimum rate in octets a second (Live_Config.
+	// response_min_rate): zero is the connection's, negative turns the rule
+	// off for it (a response that streams by design, such as server-sent
+	// events). The application may change it until the request is released.
+	response_min_rate:         int,
 }
 Response_Status :: enum {
 	Pending,
@@ -411,8 +419,13 @@ live_receive_application :: proc(s: ^Live) {
 
 		// No slot for one more request (slots of cancelled ones wait for their
 		// QPACK cancellation to be written): that request is turned away as
-		// not processed. The connection and its other streams go on.
+		// not processed. The connection and its other streams go on, within
+		// the glitch budget.
 		if slot == nil && id & 2 == 0 {
+			if !live_unproductive_spend(s) {
+				return
+			}
+
 			_ = conn.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
 			_ = conn.stop_sending_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
 			live_stream_drop(s, id)
@@ -444,7 +457,7 @@ live_receive_application :: proc(s: ^Live) {
 		}
 
 		if _, stopped := conn.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
-			if !live_cancel_request(s, slot) {
+			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
 				return
 			}
 
@@ -467,7 +480,7 @@ live_receive_application :: proc(s: ^Live) {
 				continue
 			}
 
-			if !live_cancel_request(s, slot) {
+			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
 				return
 			}
 
@@ -555,6 +568,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		slot.opened = true
 		slot.msg.class = .Request
 		slot.request.id = slot.id
+		slot.request.connection = s.serial
 		server_request_admitted(s, slot.id)
 		slot.request.peer = s.peer
 		slot.request.early = s.early_started && !s.complete
@@ -1150,10 +1164,16 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 		return
 	}
 
+	slot.rate_blocked = false
+
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if slot.response_at < slot.response_n {
 			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + conn.STREAM_BYTES)]
 			n, e := bounded_stream_write(&s.transport, slot.id, piece, false)
+
+			if slot.rate_started {
+				slot.rate_octets += i64(n)
+			}
 
 			if e != .None && !stream_write_wait(e) {
 				// A peer that asked for this one response to stop (it may do so
@@ -1172,6 +1192,8 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			// The stream took less than offered: it is full until the peer
 			// acknowledges or grants more.
 			if n < len(piece) {
+				slot.rate_blocked = true
+				slot.rate_started = true
 				return
 			}
 
@@ -1286,6 +1308,8 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			_, e := bounded_stream_write(&s.transport, slot.id, nil, true)
 
 			if stream_write_wait(e) {
+				slot.rate_blocked = true
+				slot.rate_started = true
 				return
 			}
 
@@ -1360,14 +1384,38 @@ live_send_application :: proc(s: ^Live) {
 	live_write_out(s, &s.encoder)
 	live_write_out(s, &s.decoder)
 
-	for &slot in s.in_streams {
-		if !live_prepare_response(s, &slot) {
+	// Lowest stream ID first: requests waiting for a handler's place
+	// (H3_CONNECTION_HANDLERS in the facade) get it in arrival order.
+	order: [LIVE_STREAMS]int
+	key :: proc(s: ^Live, index: int) -> u64 {
+		return s.in_streams[index].id if s.in_streams[index].used else max(u64)
+	}
+
+	for i in 0 ..< LIVE_STREAMS {
+		at := i
+
+		for at > 0 && key(s, order[at - 1]) > key(s, i) {
+			order[at] = order[at - 1]
+			at -= 1
+		}
+
+		order[at] = i
+	}
+
+	for index in order {
+		slot := &s.in_streams[index]
+
+		if !live_prepare_response(s, slot) {
 			return
 		}
 
-		live_write_response(s, &slot)
+		live_write_response(s, slot)
 
 		if s.dead {
+			return
+		}
+
+		if !live_response_rate(s, slot, transport_now()) {
 			return
 		}
 	}
@@ -1446,6 +1494,150 @@ live_send_application :: proc(s: ^Live) {
 			return
 		}
 	}
+}
+
+// The minimum-progress rule for responses (Live_Config.response_min_rate):
+// samples the response's progress after a write pass. The interval since the
+// last sample, up to LISTENER_MAX_WAIT, counts as measured when the transport
+// refused part of the response at that sample; once the measured time reached the grace, the
+// octets the transport took since the response first waited must average
+// the rate, or the stream is reset with H3_REQUEST_CANCELLED and released.
+// False only when the connection failed.
+live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
+	if !slot.used || !slot.ready || slot.extended || slot.cancel_pending || slot.id & 3 != 0 {
+		return true
+	}
+
+	// A response whose FIN the transport took is released, but its tail may
+	// still wait in the transport, unsent or unacknowledged: it is measured
+	// until it is acknowledged, its octets as the peer acknowledges them.
+	tail: ^conn.Buf
+
+	if slot.released {
+		if !slot.sent {
+			return true
+		}
+
+		for &b in s.transport.bufs {
+			if b.used && b.id == slot.id {
+				tail = &b
+				break
+			}
+		}
+
+		if tail == nil || !(tail.n > 0 || tail.fin && !tail.fin_acked || tail.reset && !tail.reset_acked) {
+			return true
+		}
+
+		if !slot.rate_tail {
+			slot.rate_tail = true
+			slot.rate_held = i64(tail.n)
+		}
+
+		slot.rate_octets += max(slot.rate_held - i64(tail.n), 0)
+		slot.rate_held = i64(tail.n)
+		slot.rate_blocked = true
+		slot.rate_started = true
+	}
+
+	rate := i64(s.config.response_min_rate)
+
+	if slot.request.response_min_rate != 0 {
+		rate = i64(slot.request.response_min_rate)
+	}
+
+	if rate == 0 {
+		rate = RESPONSE_MIN_RATE
+	}
+
+	if rate < 0 {
+		slot.rate_last = 0
+		return true
+	}
+
+	// A listener steps a connection that holds anything at least every
+	// LISTENER_MAX_WAIT; a longer gap between samples is this side's own
+	// stall (an overloaded host), which is not the peer's to answer for.
+	if slot.rate_last != 0 && slot.rate_was_blocked && now > slot.rate_last {
+		slot.rate_measured += min(now - slot.rate_last, i64(LISTENER_MAX_WAIT / time.Millisecond))
+	}
+
+	slot.rate_last = now
+	slot.rate_was_blocked = slot.rate_blocked
+	grace := handshake_budget_ms(s.config.response_rate_grace if s.config.response_rate_grace > 0 else RESPONSE_RATE_GRACE)
+
+	// Credit is banked for at most one grace period ahead of the measured
+	// time: a peer that read fast and then stopped is held to the rate
+	// within about one grace period, not for as long as its early octets
+	// would cover.
+	if bank := (slot.rate_measured + grace) * rate / 1000; slot.rate_octets > bank {
+		slot.rate_octets = bank
+	}
+
+	// The measured time the octets taken so far cover at the rate.
+	covered := slot.rate_octets * 1000 / rate
+
+	if slot.rate_measured < grace || slot.rate_measured <= covered {
+		return true
+	}
+
+	if tail == nil {
+		return live_stream_error(s, slot, .H3_Request_Cancelled)
+	}
+
+	// The tail of a released response: reset it while its FIN has not left;
+	// once it has, the stream can no longer be reset (RFC 9000 section 3.1)
+	// and the connection is closed as for a request deadline.
+	if !tail.fin_sent && !tail.reset {
+		if conn.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Cancelled)) == .None {
+			// Measured no more: the reset ends what it owed.
+			slot.sent = false
+			return true
+		}
+	}
+
+	live_deadline_close(s)
+
+	return !s.dead
+}
+
+// Spends one token of the glitch budget (Live_Config.unproductive_frames)
+// for work the peer provoked that serves no request, refilling it first for
+// the time since the last refill. False when the budget is exhausted: the
+// connection is then closed with H3_EXCESSIVE_LOAD.
+live_unproductive_spend :: proc(s: ^Live) -> bool {
+	burst := s.config.unproductive_frames
+
+	if burst < 0 {
+		return true
+	}
+
+	if burst == 0 {
+		burst = UNPRODUCTIVE_FRAMES
+	}
+
+	refill := i64(s.config.unproductive_refill if s.config.unproductive_refill > 0 else UNPRODUCTIVE_REFILL)
+	now := transport_now()
+
+	if !s.unproductive_ready {
+		s.unproductive_ready = true
+		s.unproductive_left = burst
+		s.unproductive_at = now
+	}
+
+	if earned := (now - s.unproductive_at) * refill / 1000; earned > 0 {
+		s.unproductive_left = int(min(i64(burst), i64(s.unproductive_left) + earned))
+		s.unproductive_at += earned * 1000 / refill
+	}
+
+	if s.unproductive_left > 0 {
+		s.unproductive_left -= 1
+		return true
+	}
+
+	die_h3(s, "unproductive streams", connection_error(.H3_Excessive_Load))
+
+	return false
 }
 
 // Application ownership is retired promptly, independently of feedback credit.

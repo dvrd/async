@@ -67,6 +67,15 @@ Server_Config :: struct {
 	// TCP connections served at once; one more is closed as soon as it is
 	// accepted. Zero is the runtime's task capacity.
 	max_connections:   int,
+	// TCP connections served at once from one peer address, the whole IPv4
+	// or IPv6 address as the HTTP/3 listener's max_connections_per_address
+	// counts it (no IPv6 prefix grouping); one more is closed as soon as it is
+	// accepted, as is one whose address cannot be read. The count is the TCP
+	// connections' own: the HTTP/3 listener counts its connections apart.
+	// Zero is no per-address limit: a server behind a proxy or a load
+	// balancer sees one address for every client. max_connections still
+	// bounds them all.
+	max_connections_per_address: int,
 	// The server's budget scope, the parent of every TCP connection's, and the
 	// limits of the child each connection opens under it (zero limits: the
 	// connection charges scope; docs/configs.md section 2). The HTTP/3
@@ -236,6 +245,8 @@ Server_Connection :: struct {
 	h2:       H2_Server,
 	// The facade serving the connection, then serving: set once it began.
 	protocol: Protocol,
+	// The peer's address (max_connections_per_address), when it was read.
+	peer:     net.Address,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -804,24 +815,23 @@ request_reset :: proc(r: ^Server_Request) -> bool {
 	return false
 }
 
-// A producer for work on another thread that answers this request: the
-// request's one Deferred, begun on the task that owns the request. Hand it to
-// the worker; its deferred_complete wakes that task, which calls the handler
-// again, and the handler answers there. Release each producer with
-// deferred_producer_release. The Deferred ends with the request.
 // Sets the minimum average rate this request's body must keep, in octets a
-// second, on HTTP/2 (H2_Server_Config.body_min_rate, h2_request_body_min_rate):
-// a negative rate turns the rule off for this request, zero restores the
+// second: on HTTP/2 H2_Server_Config.body_min_rate (h2_request_body_min_rate),
+// on HTTP/1.1 H1_Server_Config.min_transfer_rate (h1_request_body_min_rate).
+// A negative rate turns the rule off for this request, zero restores the
 // server's. For a body that streams by design, such as a bidirectional call
-// whose client waits for the response between messages. HTTP/1.1 and HTTP/3
-// requests have no such rule: .None, nothing changes.
+// whose client waits for the response between messages. HTTP/3 requests have
+// no such rule: .None, nothing changes.
 request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 	if r == nil {
 		return {kind = .Not_Initialized}
 	}
 	switch via in r._via {
 	case Server_H1:
-		return {}
+		if r._closed {
+			return server_h1_closed(r)
+		}
+		return h1_request_body_min_rate(via.connection, rate)
 	case Server_H2:
 		return h2_request_body_min_rate(via.server, via.request.id, rate)
 	case Server_H3:
@@ -831,6 +841,42 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 	return {kind = .Not_Initialized}
 }
 
+// Sets the minimum average rate this request's response must keep while the
+// client is what holds it back, in octets a second: on HTTP/1.1
+// H1_Server_Config.min_transfer_rate (h1_response_min_rate), on HTTP/2 the
+// connection's H2_Server_Config.response_min_rate (h2_response_min_rate), on
+// HTTP/3 the response's H3_Listener_Config.response_min_rate
+// (h3_response_min_rate). A negative rate turns the rule off for this
+// response, zero restores the server's; on HTTP/2 a positive rate keeps the
+// connection's, which is not measured while every open request turned it
+// off. For a response that streams by design to a client that may read
+// slowly: server-sent events, long polling. Call it before or after
+// response_send.
+response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
+	if w == nil {
+		return {kind = .Not_Initialized}
+	}
+	r := &w._request
+	switch via in r._via {
+	case Server_H1:
+		if r._closed {
+			return server_h1_closed(r)
+		}
+		return h1_response_min_rate(via.connection, rate)
+	case Server_H2:
+		return h2_response_min_rate(via.server, via.request.id, rate)
+	case Server_H3:
+		return h3_response_min_rate(via.listener, via.request.id, rate)
+	}
+
+	return {kind = .Not_Initialized}
+}
+
+// A producer for work on another thread that answers this request: the
+// request's one Deferred, begun on the task that owns the request. Hand it to
+// the worker; its deferred_complete wakes that task, which calls the handler
+// again, and the handler answers there. Release each producer with
+// deferred_producer_release. The Deferred ends with the request.
 request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 	if r == nil {
 		return {}, {kind = .Not_Initialized}
@@ -1156,7 +1202,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if secure && result.tls.?.store == nil {
 		return result, false
 	}
-	if result.backlog < 0 || result.backlog >= int(max(i32)) || result.max_connections < 0 {
+	if result.backlog < 0 || result.backlog >= int(max(i32)) || result.max_connections < 0 || result.max_connections_per_address < 0 {
 		return result, false
 	}
 	if result.quic_port < 0 || result.quic_port > 65535 || result.endpoint.port < 0 || result.endpoint.port > 65535 {
@@ -1290,11 +1336,33 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 }
 
 // Gives an accepted socket a connection task, or closes it when the server is
-// full or the task cannot be made.
+// full, its peer's address has max_connections_per_address already, or the
+// task cannot be made.
 @(private)
 server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
+	per_address := s._config.max_connections_per_address
+	peer: net.Address
+	if per_address > 0 {
+		endpoint, error := net.peer_endpoint(socket)
+		if error != nil || endpoint.address == nil {
+			// A peer whose address cannot be read cannot be counted: refused,
+			// so the limit has no way around it.
+			net.close(socket)
+			return
+		}
+		peer = endpoint.address
+	}
 	sync.lock(&s._mutex)
 	full := len(s._connections) >= s._max
+	if !full && peer != nil {
+		same := 0
+		for conn in s._connections {
+			if conn.peer == peer {
+				same += 1
+			}
+		}
+		full = same >= per_address
+	}
 	sync.unlock(&s._mutex)
 	if full {
 		net.close(socket)
@@ -1306,6 +1374,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		return
 	}
 	conn.server = s
+	conn.peer = peer
 	conn.task = {
 		data      = conn,
 		resume    = server_connection_resume,

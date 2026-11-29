@@ -67,6 +67,21 @@ H3_RECEIVE_BUFFER_OFF :: http3.LISTENER_RECEIVE_BUFFER_OFF
 // because the HTTP/3 capsule buffers each request body whole before the
 // handler reads it (docs/configs.md R2).
 H3_DEFAULT_REQUEST_BODY_BYTES :: 64 * mem.Kilobyte
+// The minimum-progress rule for responses (H3_Listener_Config.
+// response_min_rate, response_rate_grace): 500 octets a second after 20 s, as
+// HTTP/2's for request bodies (H2_DEFAULT_BODY_MIN_RATE).
+H3_DEFAULT_RESPONSE_MIN_RATE :: http3.RESPONSE_MIN_RATE
+H3_DEFAULT_RESPONSE_RATE_GRACE :: http3.RESPONSE_RATE_GRACE
+// The glitch budget (H3_Listener_Config.unproductive_frames,
+// unproductive_refill): 200 tokens refilled at 50 a second, as HTTP/2's
+// (H2_SERVER_DEFAULT_LIMITS.unproductive_frames).
+H3_DEFAULT_UNPRODUCTIVE_FRAMES :: http3.UNPRODUCTIVE_FRAMES
+H3_DEFAULT_UNPRODUCTIVE_REFILL :: http3.UNPRODUCTIVE_REFILL
+// Handlers one connection may have started and not finished: its request
+// stream limit. A request past it waits, its handler not started, until one
+// returns .Done.
+H3_CONNECTION_HANDLERS :: 16
+#assert(H3_CONNECTION_HANDLERS == int(http3.SERVER_REQUEST_STREAM_LIMIT))
 
 // Settings for one listener. Zero values select the defaults named. Pointer
 // fields are borrowed and must outlive the listener. The listener takes no
@@ -85,13 +100,53 @@ H3_Listener_Config :: struct {
 	request_timeout:             time.Duration,
 	// Per-phase request budgets; disabled by default.
 	request_phases:              H3_Request_Phases,
+	// How long a connection may hold no open request before it is closed
+	// (GOAWAY, then H3_NO_ERROR), whatever QUIC PINGs arrive. Zero is the
+	// idle timeout; negative turns it off. A full table also gives up its
+	// quietest connection with no open request to a newcomer that proved its
+	// address (a Retry); a connection with a request in flight is never given
+	// up.
+	request_idle_timeout:        time.Duration,
+	// A response must average at least response_min_rate octets a second
+	// once measured for response_rate_grace, or its stream is reset
+	// (H3_REQUEST_CANCELLED) and the request closes (request.reset). Only
+	// time the response has octets waiting that the peer's flow control or
+	// the path holds back is measured: a handler with nothing ready is never
+	// the slow side. Tunnels are exempt. A response that streams by design
+	// (server-sent events) turns the rule off with h3_response_min_rate.
+	// Zero is H3_DEFAULT_RESPONSE_MIN_RATE and H3_DEFAULT_RESPONSE_RATE_GRACE;
+	// a negative response_min_rate turns the rule off.
+	response_min_rate:           int,
+	response_rate_grace:         time.Duration,
+	// The per-connection budget of peer-provoked work that serves no
+	// request: a request stream the peer resets or stops before its response
+	// is done, a request turned away for want of a slot. unproductive_frames
+	// is the burst, refilled at unproductive_refill tokens a second; a
+	// connection that exhausts it is closed with H3_EXCESSIVE_LOAD (Rapid
+	// Reset). Zero is H3_DEFAULT_UNPRODUCTIVE_FRAMES and
+	// H3_DEFAULT_UNPRODUCTIVE_REFILL; a negative unproductive_frames turns it
+	// off; a negative unproductive_refill, or one over a million a second, is
+	// .Invalid_Config. Separately, a connection never has more than
+	// H3_CONNECTION_HANDLERS handlers started and not finished, reset
+	// requests included: a request past that waits.
+	unproductive_frames:         int,
+	unproductive_refill:         int,
 	// Connections held at once, at most 256. Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
 	// Connections per peer address. Zero is no per-address limit
-	// (max_connections still bounds them all).
+	// (max_connections still bounds them all). Off by default: a listener
+	// behind a proxy or NAT sees many clients at one address. A host that
+	// sees its clients' real addresses sets it to keep one address from
+	// filling the table.
 	max_connections_per_address: int,
-	// The count above which new connections must answer a Retry (with retry
-	// set). Zero is always.
+	// With retry set: the count above which new connections must answer a
+	// Retry; zero is always. Without retry the listener keeps a random Retry
+	// key of its own and challenges new connections only under pressure (a
+	// full table, or unproven handshakes holding more than half of it); a
+	// negative retry_above turns that off (a negative value with retry set is
+	// .Invalid_Config). A listener behind a UDP load balancer that routes by
+	// connection ID to several instances sets retry with a key they share, or
+	// turns this off.
 	retry_above:                 int,
 	// The UDP receive buffer the listener asks its socket for, in bytes: a
 	// burst of handshakes waits there while the listener is busy, and what
@@ -142,6 +197,9 @@ H3_Listener :: struct {
 	_user:       rawptr,
 	_config:     H3_Listener_Config,
 	_records:    [dynamic]^H3_Record,
+	// Handlers started and not finished, by the capsule's connection number
+	// (H3_CONNECTION_HANDLERS); allocated at the first record.
+	_handlers:   map[u64]int,
 	_generation: u64,
 	_port:       int,
 	// h3_listener_wake, from any thread.
@@ -481,6 +539,26 @@ h3_listener_shutdown :: proc(l: ^H3_Listener, deadline: Deadline) {
 	h3_listener_wake(l)
 }
 
+// Sets the minimum average rate this request's response must keep, in octets
+// a second (H3_Listener_Config.response_min_rate, with the listener's grace):
+// a negative rate turns the rule off for this response, zero restores the
+// listener's. For a response that streams by design, such as server-sent
+// events whose client waits between messages. On the listener task.
+h3_response_min_rate :: proc(l: ^H3_Listener, id: H3_Stream_Id, rate: int) -> Error {
+	rec, error := h3_record_get(l, id)
+	if error.kind != .None {
+		return error
+	}
+	if rec.request.closed {
+		return h3_record_closed_error(rec)
+	}
+	rec.rate_override = rate
+	if rec.capsule != nil {
+		rec.capsule.response_min_rate = rate
+	}
+	return {}
+}
+
 // The requests the listener holds: those whose handler has not finished,
 // tunnels included. On the listener task.
 h3_listener_open_requests :: proc(l: ^H3_Listener) -> int {
@@ -521,6 +599,7 @@ h3_listener_destroy :: proc(l: ^H3_Listener) {
 	h3_listener_stop(l)
 	context.allocator = l._config.allocator
 	delete(l._records)
+	delete(l._handlers)
 	if l._signal != {} {
 		signal_api.detach(l._signal)
 		signal_api.release(&l._signal)
@@ -940,6 +1019,13 @@ H3_Record :: struct {
 	deferred_begun:      bool,
 	// h3_tunnel_wake_at.
 	wake_at:             Deadline,
+	// h3_response_min_rate: zero is the listener's.
+	rate_override:       int,
+	// The capsule's number for the request's connection
+	// (http3.Server_Request.connection), and whether the record counts in
+	// H3_Listener._handlers (its handler started and has not finished).
+	connection:          u64,
+	counted:             bool,
 }
 
 @(private)
@@ -1003,6 +1089,11 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.handshake_timeout = config.handshake_timeout if config.handshake_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_timeout = config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_phases = config.request_phases
+	live.request_idle_timeout = config.request_idle_timeout
+	live.response_min_rate = config.response_min_rate
+	live.response_rate_grace = config.response_rate_grace
+	live.unproductive_frames = config.unproductive_frames
+	live.unproductive_refill = config.unproductive_refill
 	live.max_connections = config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
 	live.max_connections_per_address = config.max_connections_per_address
 	live.retry_above = config.retry_above
@@ -1180,6 +1271,8 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 	l._generation += 1
 	rec.listener = l
 	rec.generation = l._generation
+	rec.connection = r.connection
+	h3_handler_started(l, rec)
 	rec.capsule = r
 	rec.connect = r.connect
 	rec.storage, rec.headers, rec.trailers = storage, headers, trailers
@@ -1236,6 +1329,10 @@ h3_record_free :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 			break
 		}
 	}
+	// A request of its connection may be waiting for this handler's place
+	// (h3_on_request): the capsule offers it again at the next step.
+	h3_handler_finished(l, rec)
+	l._again = true
 	if rec.deferred_begun {
 		deferred_destroy(&rec.deferred)
 	}
@@ -1355,6 +1452,7 @@ h3_record_run :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 		result := l._handler(l, &rec.request, l._user)
 		if result == .Done {
 			rec.handler_done = true
+			h3_handler_finished(l, rec)
 			if !rec.request.closed {
 				// Abandoned: the capsule resets the stream at its next look.
 				rec.abandoned = true
@@ -1406,13 +1504,71 @@ h3_run_changed :: proc(l: ^H3_Listener) -> bool {
 	return ran
 }
 
+// Handlers started on connection and not finished: the records of its
+// requests, closed or not, whose handler has not returned .Done. A counter
+// per connection, so a waiting request costs no scan of the records.
+@(private)
+h3_connection_handlers :: proc(l: ^H3_Listener, connection: u64) -> int {
+	return l._handlers[connection] if l._handlers != nil else 0
+}
+
+// h3_connection_handlers by a scan of the records: what the counter must
+// equal (tests).
+@(private)
+h3_connection_handlers_scan :: proc(l: ^H3_Listener, connection: u64) -> int {
+	count := 0
+	for rec in l._records {
+		if rec.connection == connection && !rec.handler_done {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// A record's handler started: it counts for its connection.
+@(private)
+h3_handler_started :: proc(l: ^H3_Listener, rec: ^H3_Record) {
+	if rec.connection == 0 || rec.counted {
+		return
+	}
+	if l._handlers == nil {
+		l._handlers = make(map[u64]int, l._config.allocator)
+	}
+	l._handlers[rec.connection] += 1
+	rec.counted = true
+}
+
+// A record's handler finished, or the record goes: it counts no more. Every
+// path that sets handler_done or frees a record passes here.
+@(private)
+h3_handler_finished :: proc(l: ^H3_Listener, rec: ^H3_Record) {
+	if !rec.counted {
+		return
+	}
+	rec.counted = false
+	left := l._handlers[rec.connection] - 1
+	if left > 0 {
+		l._handlers[rec.connection] = left
+	} else {
+		delete_key(&l._handlers, rec.connection)
+	}
+}
+
 // The capsule's request handler: opens the record, runs the handler and hands
-// the capsule its answer once there is one.
+// the capsule its answer once there is one. A request whose connection has
+// H3_CONNECTION_HANDLERS handlers started and not finished waits without a
+// record: a client that resets its requests cannot start handlers past its
+// stream limit while theirs still run (Rapid Reset). The capsule offers it
+// again at every step until a place frees, or its deadline passes.
 @(private)
 h3_on_request :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status {
 	l := cast(^H3_Listener)user
 	rec := cast(^H3_Record)r.user_data
 	if rec == nil {
+		if r.connection != 0 && h3_connection_handlers(l, r.connection) >= H3_CONNECTION_HANDLERS {
+			return .Pending
+		}
 		rec = h3_record_open(l, r)
 		if rec == nil {
 			return .Failed
@@ -1430,6 +1586,7 @@ h3_on_request :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.S
 		return .Pending
 	}
 	rec.ready = true
+	r.response_min_rate = rec.rate_override
 	response.status = rec.status
 	response.headers = rec.fields
 	if rec.tunnel {

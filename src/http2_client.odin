@@ -88,8 +88,10 @@ H2_Client_Config :: struct {
 	// H2_DEFAULT_INGRESS.
 	ingress_bytes:           int,
 	// Fail the connection with SETTINGS_TIMEOUT when the server has not
-	// acknowledged the client's SETTINGS after this long. Zero is
-	// H2_DEFAULT_SETTINGS_TIMEOUT.
+	// acknowledged the client's SETTINGS after this long. Also the frame-read
+	// bound: a frame (other than a DATA payload) or a header block with its
+	// CONTINUATIONs that the server began must all arrive within it, or the
+	// connection fails with .Timeout. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
 	// The most response body bytes one exchange takes, as received (encoded),
 	// at most HTTP_MAX_BODY_SIZE. A larger content-length, or more bytes, fails
@@ -189,6 +191,9 @@ H2_Exchange :: struct {
 	// :method, for the response body rules (HEAD has none).
 	_method:          string,
 	_deadline:        Deadline,
+	// _deadline bounds the exchange only until the final head arrived (the
+	// unified client's default).
+	_deadline_head:   bool,
 	_input:           H2_Input,
 	_response:        H2_Response,
 	_header_storage:  []u8,
@@ -1431,6 +1436,9 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 	}
 	x._header_storage = storage
 	x._head = true
+	if x._deadline_head {
+		x._deadline = {}
+	}
 	if length, present := value.summary.content_length.?; present {
 		if length > u64(c._config.max_response_body_bytes) {
 			h2_exchange_fail(x, {kind = .Capacity}, {http = {kind = .Body_Oversized}}, true)

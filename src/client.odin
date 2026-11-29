@@ -37,11 +37,21 @@ import tls_api "tls"
 CLIENT_DEFAULT_CONNECTIONS :: 6
 // Bounds a dial (DNS, connect, TLS) when Client_Config.dial_timeout is zero.
 CLIENT_DEFAULT_DIAL_TIMEOUT :: 10 * time.Second
+// Bounds an exchange begun without a deadline (client_exchange_begin) from
+// that call until its final response head arrived, over HTTP/1.1 and HTTP/2,
+// when Client_Config.head_timeout is zero: the dial, the request and the wait
+// for the head. The body then has no bound but the caller's own.
+CLIENT_DEFAULT_TIMEOUT :: 30 * time.Second
+// client_exchange_begin's deadline for an exchange with no bound at all, not
+// even CLIENT_DEFAULT_TIMEOUT before its head (HTTP/1.1 and HTTP/2; an HTTP/3
+// attempt keeps its own 30 s). Its epoch is zero, which no Deadline the
+// runtime makes has, so it never equals a real deadline.
+CLIENT_NO_DEADLINE :: Deadline{at = max(i64), epoch = 0}
 
 // The HTTP/3 attempt's bound for a request without a deadline: the pool
 // needs one, and it bounds the whole exchange.
 @(private)
-CLIENT_H3_TIMEOUT :: 30 * time.Second
+CLIENT_H3_TIMEOUT :: CLIENT_DEFAULT_TIMEOUT
 // Bounds a connection's graceful TLS close.
 @(private)
 CLIENT_CLOSE_TIMEOUT :: 5 * time.Second
@@ -58,6 +68,11 @@ Client_Config :: struct {
 	dial:            Dial_Config,
 	// Bounds each dial. Zero is CLIENT_DEFAULT_DIAL_TIMEOUT.
 	dial_timeout:    time.Duration,
+	// Bounds an exchange begun without a deadline, over HTTP/1.1 and HTTP/2,
+	// from client_exchange_begin until its final response head arrived (see
+	// CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
+	// attempt keeps its own 30 s.
+	head_timeout:    time.Duration,
 	// What the client speaks. Empty is {.HTTP1, .H2}. Cleartext HTTP/2 is
 	// spoken with prior knowledge only when protocols holds exactly {.H2}
 	// besides .H3. .H3 needs h3_pool.
@@ -143,7 +158,13 @@ Client_Exchange :: struct {
 	_state:          Client_Exchange_State,
 	_request:        ^Http_Request,
 	_content_length: i64,
+	// The caller's deadline (zero for none or CLIENT_NO_DEADLINE), and the
+	// one the request keeps over TCP: the caller's, else CLIENT_DEFAULT_TIMEOUT
+	// from client_exchange_begin until the head arrived (_head_bound), else
+	// none.
 	_deadline:       Deadline,
+	_tcp_deadline:   Deadline,
+	_head_bound:     bool,
 	_conn:           ^Client_Connection,
 	_h1:             H1_Exchange,
 	_h2:             H2_Exchange,
@@ -315,13 +336,13 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 	}
 
 	for x in c._exchanges {
-		if x._state != .Queued || x._deadline == {} {
+		if x._state != .Queued || x._tcp_deadline == {} {
 			continue
 		}
-		if deadline_expired(c._runtime, x._deadline) {
+		if deadline_expired(c._runtime, x._tcp_deadline) {
 			client_exchange_fail(x, {kind = .Timeout})
 			changed = true
-		} else if sleep_until_earlier(c._runtime, x._deadline).kind == .None {
+		} else if sleep_until_earlier(c._runtime, x._tcp_deadline).kind == .None {
 			result = .Yield
 		}
 	}
@@ -479,8 +500,13 @@ client_destroy :: proc(c: ^Client) {
 // or HEAD sends none); the body is
 // pushed with client_exchange_write and ended with client_exchange_finish
 // (also for a request without one). request.body and request.trailers must be
-// empty; request is borrowed until client_exchange_destroy. A nonzero
-// deadline bounds the whole exchange.
+// empty; request is borrowed until client_exchange_destroy. deadline bounds
+// the whole exchange. Zero bounds it over HTTP/1.1 and HTTP/2 by
+// Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from this
+// call until the final response head
+// arrived, then not at all, so a long download needs no deadline of its own;
+// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. An exchange
+// past its bound fails with .Timeout.
 //
 // The request then runs on HTTP/3 (see the file comment), on an HTTP/2
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
@@ -506,7 +532,8 @@ client_exchange_begin :: proc(
 	if x._self == x {
 		return {kind = .Already_Initialized}
 	}
-	if content_length < -1 || !deadline_valid(c._runtime, deadline) || len(request.body) > 0 || len(request.trailers) > 0 {
+	unbounded := deadline == CLIENT_NO_DEADLINE
+	if content_length < -1 || !unbounded && !deadline_valid(c._runtime, deadline) || len(request.body) > 0 || len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
 	}
 	client_enter(c)
@@ -531,7 +558,9 @@ client_exchange_begin :: proc(
 		_state          = .Queued,
 		_request        = request,
 		_content_length = content_length,
-		_deadline       = deadline,
+		_deadline       = {} if unbounded else deadline,
+		_tcp_deadline   = {} if unbounded else client_tcp_deadline(c, deadline),
+		_head_bound     = !unbounded && deadline == {},
 	}
 	if _, error := append(&c._exchanges, x); error != nil {
 		x^ = {}
@@ -939,6 +968,9 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	if result.dial_timeout == 0 {
 		result.dial_timeout = CLIENT_DEFAULT_DIAL_TIMEOUT
 	}
+	if result.head_timeout == 0 {
+		result.head_timeout = CLIENT_DEFAULT_TIMEOUT
+	}
 	if result.max_connections == 0 {
 		result.max_connections = CLIENT_DEFAULT_CONNECTIONS
 	}
@@ -959,6 +991,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.dial.port > 0 &&
 		result.dial.port <= 65535 &&
 		result.dial_timeout > 0 &&
+		result.head_timeout > 0 &&
 		result.max_connections > 0 &&
 		(.H3 not_in result.protocols || result.h3_pool != nil)
 
@@ -1056,6 +1089,17 @@ client_begin_failed :: proc(x: ^Client_Exchange, error: Error, failure: Client_F
 	return error
 }
 
+// The deadline a request keeps over HTTP/1.1 and HTTP/2 until its head: the
+// caller's, or the client's head_timeout from now.
+@(private)
+client_tcp_deadline :: proc(c: ^Client, deadline: Deadline) -> Deadline {
+	if deadline != {} {
+		return deadline
+	}
+
+	return deadline_after(c._runtime, c._config.head_timeout)
+}
+
 // ---- HTTP/3 ----
 
 // The HTTP/3 attempt's deadline: half of what remains of the request's.
@@ -1105,7 +1149,7 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 		!c._cancelled &&
 		!c._closing &&
 		client_tcp(c) &&
-		(x._deadline == {} || !deadline_expired(c._runtime, x._deadline)) \
+		!deadline_expired(c._runtime, x._tcp_deadline) \
 	)
 }
 
@@ -1148,9 +1192,10 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 		if conn.state != .H2 || !h2_client_can_open(&conn.h2) {
 			continue
 		}
-		begun := h2_exchange_begin(&conn.h2, &x._h2, request, x._content_length, x._deadline)
+		begun := h2_exchange_begin(&conn.h2, &x._h2, request, x._content_length, x._tcp_deadline)
 		#partial switch begun.kind {
 		case .None:
+			x._h2._deadline_head = x._head_bound
 			x._state, x._conn = .H2, conn
 			return true, {}
 		case .Pending, .Closed, .Capacity:
@@ -1168,7 +1213,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 			continue
 		}
 		config := c._config.http1
-		config.deadline = x._deadline
+		config.deadline = x._tcp_deadline
 		length := x._content_length
 		if length == -1 && !http_api.request_body_allowed(request.method) {
 			length = 0
@@ -1176,6 +1221,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 		if begun := h1_exchange_begin(&x._h1, c._task, &conn.stream, request, length, config); begun.kind != .None {
 			return false, begun
 		}
+		x._h1._deadline_head = x._head_bound
 		conn.state, conn.exchange = .Busy, x
 		x._state, x._conn = .HTTP1, conn
 		return true, {}

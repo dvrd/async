@@ -24,6 +24,9 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	testing.expect(t, !valid, "a negative backlog")
 	_, valid = server_config_resolve(nil, {quic_port = 70000})
 	testing.expect(t, !valid, "a port out of range")
+	testing.expect_value(t, resolved.max_connections_per_address, 0)
+	_, valid = server_config_resolve(nil, {max_connections_per_address = -1})
+	testing.expect(t, !valid, "a negative per-address limit")
 
 	limits := Budget_Limits {
 		streams = 3,

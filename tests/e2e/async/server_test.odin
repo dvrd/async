@@ -25,6 +25,10 @@ US_ECHO_BYTES :: 20000
 // /slow answers this long after it arrived, from a Deferred another thread
 // completes.
 US_SLOW :: 100 * time.Millisecond
+// /late-head answers this long after it arrived: past UC_HEAD_TIMEOUT, the
+// head_timeout of the client that asks, and after that test's other
+// exchanges ended (client_test.odin).
+US_LATE_HEAD :: 3 * time.Second
 
 US_Route :: enum {
 	Missing,
@@ -43,6 +47,10 @@ US_Route :: enum {
 	Bytes,
 	Big,
 	Huge,
+	// H1R_STREAM_BYTES as fast as the exchange takes them (http1_rate_test.odin).
+	Stream,
+	// Like /slow, answered US_LATE_HEAD after it arrived (client_test.odin).
+	Late_Head,
 }
 
 // A unified server on its accept task, and what its handler saw.
@@ -98,6 +106,9 @@ US_Req :: struct {
 	out:      [160]u8,
 	session:  async.WS_Session,
 	ws:       bool,
+	// /stream: the response was sent, and the octets submitted.
+	streaming: bool,
+	streamed:  int,
 }
 
 us_route :: proc(path: string) -> US_Route {
@@ -128,6 +139,10 @@ us_route :: proc(path: string) -> US_Route {
 		return .Big
 	case "/huge":
 		return .Huge
+	case "/stream":
+		return .Stream
+	case "/late-head":
+		return .Late_Head
 	}
 
 	return .Missing
@@ -334,6 +349,9 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		text := fmt.bprintf(q.out[:], "%s %s %s", us_protocol_name(protocol), async.request_method(r), async.request_path(r))
 		us_answer(w, q, 200, transmute([]u8)text)
 	case .Echo:
+		if strings.contains(async.request_path(r), "free") {
+			assert(async.request_body_min_rate(r, -1).kind == .None)
+		}
 		buffer: [4096]u8
 		for {
 			n, error := async.request_body_read(r, buffer[:])
@@ -350,6 +368,24 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			break
 		}
 		us_answer(w, q, 200, q.body[:])
+	case .Late_Head:
+		if !q.deferred {
+			q.deferred = true
+			producer, error := async.request_defer(r)
+			assert(error.kind == .None)
+			job := new(async.Deferred_Producer, runtime.heap_allocator())
+			job^ = producer
+			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
+				time.sleep(US_LATE_HEAD)
+				async.deferred_complete(job)
+				async.deferred_producer_release(job)
+				free(job, runtime.heap_allocator())
+			})
+		}
+		if time.tick_since(q.started) < US_LATE_HEAD {
+			return .Waiting
+		}
+		us_answer(w, q, 200, transmute([]u8)string("late"))
 	case .Slow:
 		if !q.deferred {
 			q.deferred = true
@@ -416,6 +452,8 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		app.trailer_error[protocol] = async.response_trailers(w, {{"x-checksum", "abc"}}).kind
 		assert(async.exchange_finish(&q.x).kind == .None)
 		q.answered = true
+	case .Stream:
+		return us_stream(r, w, q)
 	case .Missing, .Bytes, .Big, .Huge:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
@@ -445,7 +483,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error.kind != .None {
@@ -624,6 +662,42 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	us_stop(t, h2)
 	testing.expect_value(t, us_count(&h2.closed, .H2), 1)
 	end_runtime(t, &r2)
+}
+
+// A finished HTTP/2 response ends its stream on the DATA frame that carries
+// its last octet, not on a separate empty DATA frame the server writes later.
+// A client that has the whole body therefore has the stream's end, and when
+// it closes the connection right away, as curl does once it has a body of
+// the declared length, the request still closes without a reset. Before,
+// on Linux under load, the close sometimes came before the empty frame was
+// written, and the request ended reset with .Peer_Closed.
+@(test)
+server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if us_start(t, app, &r, {protocols = {.H2}}) {
+		p := h2i_dial(app.port)
+		HELLO :: "\x00\x00\x15\x01\x05\x00\x00\x00\x01" + "\x82\x86\x04\x06/hello\x01\x09localhost"
+		testing.expect(t, h2i_send(p, H2I_PREFACE + H2I_SETTINGS + HELLO), "the request was sent")
+		began := time.tick_now()
+		for !p.eof && !h2i_ended(p, 1) && time.tick_since(began) < 5 * time.Second {
+			h2i_pump(p)
+		}
+		ended := h2i_ended(p, 1)
+		data, frames := p.data, p.frames[0]
+		h2i_close(p)
+		testing.expect(t, ended, "the stream ended")
+		testing.expectf(t, data == len("H2 GET /hello"), "the whole body arrived (%d octets)", data)
+		testing.expectf(t, frames == 1, "one DATA frame carried the body and the end (%d DATA frames)", frames)
+	}
+	us_stop(t, app)
+	testing.expect_value(t, us_count(&app.requests, .H2), 1)
+	testing.expect_value(t, us_count(&app.closed, .H2), 1)
+	testing.expect_value(t, us_count(&app.resets, .H2), 0)
+	end_runtime(t, &r)
 }
 
 // A shutdown lets a request still open at its deadline be reset: its handler
