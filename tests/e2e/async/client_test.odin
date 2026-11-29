@@ -338,13 +338,14 @@ UC_Site :: struct {
 	roots: async.Root_Pool,
 }
 
-uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol]) -> bool {
+uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol], http1: async.H1_Server_Config = {}) -> bool {
 	us_runtime(r)
 	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 	config := async.Server_Config {
 		tls       = us_tls(&site.app),
 		protocols = protocols,
+		http1     = http1,
 	}
 
 	return us_start_shared(t, &site.app, r, config)
@@ -1263,7 +1264,10 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2}) {
+	// Linux reports a socket whose send buffer it grew to megabytes writable
+	// only once a third of it drained, which a reader at 110 KiB a second
+	// takes longer than the default 5 s write_timeout to do.
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2}, {write_timeout = 30 * time.Second}) {
 		uc_site_stop(t, site)
 		return
 	}
