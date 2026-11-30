@@ -187,6 +187,11 @@ Connection :: struct {
 	close_application:                           bool,
 	close_error:                                 u64,
 	close_sent:                                  bool,
+	// The peer's authenticated CONNECTION_CLOSE. Stream bytes already buffered
+	// stay readable after it (read).
+	peer_closed:                                 bool,
+	peer_close_application:                      bool,
+	peer_close_error:                            u64,
 	// The transport error code a failed connection reports in its one
 	// CONNECTION_CLOSE, and whether that close still has to go out.
 	fail_code:                                   u64,
@@ -470,8 +475,14 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Error) {
 	}
 	n := min(buf.recv_n, len(dst))
 	if n > 0 {
+		// A close drops the harness stream slot. The bytes were admitted
+		// before that, and no window update will be sent, so the read stands.
+		released := true
 		if e := harness.stream_receive_release(&c.model, id, n); e != .None {
-			return 0, false, map_harness(e)
+			if !c.model.closed && c.phase != .Draining && c.phase != .Closed {
+				return 0, false, map_harness(e)
+			}
+			released = false
 		}
 		win_read(c, buf, .Recv, buf.recv_base, dst[:n])
 		// The bytes after a contiguous prefix stay contiguous.
@@ -483,8 +494,10 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Error) {
 			win_advance(c, buf, .Recv, buf.recv_base + u64(n))
 		}
 		buf.recv_base += u64(n)
-		buf.recv_credit += u64(n)
-		buf.credit_dirty = true
+		if released {
+			buf.recv_credit += u64(n)
+			buf.credit_dirty = true
+		}
 	}
 	fin := buf.recv_fin && buf.recv_base == buf.recv_final && buf.recv_n == 0
 	if fin {
@@ -492,6 +505,27 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Error) {
 		reap(c)
 	}
 	return n, fin, .None
+}
+
+// The peer's CONNECTION_CLOSE, once one was authenticated. code is the
+// transport error, or the application error when application is set.
+peer_close :: proc(c: ^Connection) -> (code: u64, application, closed: bool) {
+	if c == nil || !c.initialized || !c.peer_closed {
+		return 0, false, false
+	}
+	return c.peer_close_error, c.peer_close_application, true
+}
+
+// id still has bytes, a fin or a reset that read has not returned.
+recv_pending :: proc(c: ^Connection, id: u64) -> bool {
+	if c == nil || !c.initialized {
+		return false
+	}
+	buf := find_buf(c, id)
+	if buf == nil {
+		return false
+	}
+	return buf.recv_n > 0 || buf.recv_fin && !buf.fin_read || buf.recv_reset && !buf.reset_read
 }
 
 reset_stream :: proc(c: ^Connection, id: u64) -> Error {return reset_stream_with_error(c, id, 0)}
@@ -856,6 +890,9 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Error {
 		for ri := parsed.ack_n - 1; ri >= 0; ri -= 1 {
 			r := parsed.ack_ranges[ri]
 			_, ae := harness.acknowledge(&c.model, now, space, r[0], r[1], peer_delay if ri == 0 else 0, false, 0, nil)
+			if ae == .Closed && c.model.closed {
+				continue
+			}
 			if ae != .None {
 				c.reason = "ACK range accounting"
 				return map_harness(ae)
@@ -1708,6 +1745,9 @@ apply_parsed :: proc(c: ^Connection, level: quic.Encryption_Level, parsed: Parse
 		c.seen_done = true
 	}
 	if parsed.close {
+		c.peer_closed = true
+		c.peer_close_application = parsed.close_application
+		c.peer_close_error = parsed.close_error
 		c.reason = "peer close"
 	}
 	reap(c)

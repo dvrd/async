@@ -1000,13 +1000,64 @@ client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 	return false
 }
 
+// The request still holds response bytes the application has not taken: in
+// the HTTP/3 stream buffer, or in the transport, which read returns after a
+// close.
+@(private)
+client_response_buffered :: proc(c: ^Client) -> bool {
+	if c == nil || !c.request_queued {
+		return false
+	}
+	if stream := client_stream(c, c.want_id); stream != nil {
+		if stream.parsed < stream.n || stream.body_backpressure {
+			return true
+		}
+	}
+	return conn.recv_pending(&c.transport, c.want_id)
+}
+
+// A clean finish: transport NO_ERROR, or HTTP/3's H3_NO_ERROR. An error close
+// still fails the exchange.
+@(private)
+client_clean_close :: proc(c: ^Client) -> bool {
+	code, application, closed := conn.peer_close(&c.transport)
+	if !closed {
+		return false
+	}
+	if application {
+		return code == u64(Error_Code.H3_No_Error)
+	}
+	return code == 0
+}
+
+// The peer has closed cleanly and this lane is only delivering what it
+// already received. Sends have nothing to do.
+@(private)
+client_peer_draining :: proc(c: ^Client) -> bool {
+	if c == nil {
+		return false
+	}
+	phase := c.transport.phase
+	if phase != .Draining && phase != .Closed {
+		return false
+	}
+	return client_clean_close(c)
+}
+
 // Core accepts authenticated CONNECTION_CLOSE while entering Draining; its
 // ingest result can still be None. Preserve completed response metadata until
 // the pool owner destroys this dead lane, and detach its borrowed tunnels now.
+// A clean close leaves a response the application has not finished reading:
+// the bytes already received are still delivered, and the lane stays up for
+// that. The server cannot see that pace, so it may close a quiet connection
+// while they sit in the buffer.
 client_peer_closed :: proc(c: ^Client) -> bool {
 	extended_client_detach(c)
 
 	if !c.response_ready {
+		if client_clean_close(c) && client_response_buffered(c) {
+			return true
+		}
 		return client_fail(c, .Network, "peer closed")
 	}
 

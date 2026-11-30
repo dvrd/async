@@ -1163,3 +1163,79 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	pool_reset(c)
 	testing.expect(t, p.held[.Send] == 0 && p.held[.Recv] == 0)
 }
+
+@(test)
+close_frame_keeps_the_error_code :: proc(t: ^testing.T) {
+	// Application close, H3_NO_ERROR (0x100), no reason.
+	parsed, ok := parse_frames([]u8{0x1d, 0x41, 0x00, 0x00})
+	testing.expect(t, ok)
+	testing.expect(t, parsed.close && parsed.close_application)
+	testing.expect_value(t, parsed.close_error, u64(0x100))
+	// Transport close: error 7, frame type 0, no reason. encode_close writes this.
+	parsed, ok = parse_frames([]u8{0x1c, 0x07, 0x00, 0x00})
+	testing.expect(t, ok)
+	testing.expect(t, parsed.close && !parsed.close_application)
+	testing.expect_value(t, parsed.close_error, u64(7))
+}
+
+// Bytes already in the receive window, as receive_stream left them. The
+// harness has no stream slot: a close drops those, and release then fails.
+@(private)
+stage_closed_recv :: proc(c: ^Connection, payload: []u8) -> ^Buf {
+	pool_inline(c)
+	c.initialized = true
+	buf := &c.bufs[0]
+	buf.used = true
+	buf.id = 4
+	buf.recv_base = 0
+	assert(win_reserve(c, buf, .Recv, 0, u64(len(payload))))
+	win_write(c, buf, .Recv, 0, payload)
+	assert(win_set(c, buf, .Recv, PRESENT, 0, len(payload), true) == len(payload))
+	buf.recv_n = len(payload)
+	buf.recv_held = len(payload)
+	buf.recv_fin = true
+	buf.recv_final = u64(len(payload))
+	return buf
+}
+
+@(test)
+read_delivers_buffered_bytes_after_close :: proc(t: ^testing.T) {
+	payload := [?]u8{1, 2, 3, 4, 5}
+
+	// A live connection still reports the accounting failure and keeps the bytes.
+	open := new(Connection)
+	defer free(open)
+	staged := stage_closed_recv(open, payload[:])
+	open.phase = .Established
+	testing.expect(t, recv_pending(open, 4))
+	code, application, closed := peer_close(open)
+	testing.expect(t, !closed && code == 0 && !application)
+	got: [8]u8
+	n, fin, e := read(open, 4, got[:])
+	testing.expect_value(t, e, Error.Protocol)
+	testing.expect_value(t, n, 0)
+	testing.expect(t, !fin)
+	testing.expect_value(t, staged.recv_n, len(payload))
+	testing.expect(t, !staged.credit_dirty && staged.recv_credit == 0)
+	testing.expect(t, recv_pending(open, 4))
+
+	// After the peer's close the same bytes are delivered, with no window update.
+	shut := new(Connection)
+	defer free(shut)
+	staged = stage_closed_recv(shut, payload[:])
+	shut.phase = .Draining
+	shut.model.closed = true
+	shut.peer_closed = true
+	shut.peer_close_application = true
+	shut.peer_close_error = 0x100
+	code, application, closed = peer_close(shut)
+	testing.expect(t, closed && application && code == 0x100)
+	n, fin, e = read(shut, 4, got[:])
+	testing.expect_value(t, e, Error.None)
+	testing.expect_value(t, n, len(payload))
+	testing.expect(t, fin)
+	testing.expect(t, [5]u8{got[0], got[1], got[2], got[3], got[4]} == payload)
+	testing.expect(t, !staged.credit_dirty && staged.recv_credit == 0)
+	testing.expect_value(t, staged.recv_n, 0)
+	testing.expect(t, !recv_pending(shut, 4))
+}

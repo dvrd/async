@@ -272,11 +272,15 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Error {
 		contiguous,
 		p.fin,
 	); e != .None {
-		if b.recv_held == 0 {
-			win_clear(c, b, .Recv)
+		// A CONNECTION_CLOSE in this packet already dropped the accounting.
+		// The bytes are still in an authenticated packet, and read keeps them.
+		if !c.model.closed {
+			if b.recv_held == 0 {
+				win_clear(c, b, .Recv)
+			}
+			c.reason = "stream receive accounting"
+			return map_harness(e)
 		}
-		c.reason = "stream receive accounting"
-		return map_harness(e)
 	}
 	win_write(c, b, .Recv, lo, data)
 	win_set(c, b, .Recv, PRESENT, lo, len(data), true)
@@ -1326,6 +1330,9 @@ Parsed :: struct {
 	max_data:                                      bool,
 	max_data_v:                                    u64,
 	close:                                         bool,
+	// 0x1d carries an application error; 0x1c a transport error.
+	close_application:                             bool,
+	close_error:                                   u64,
 	handshake_done:                                bool,
 	ping:                                          bool,
 }
@@ -1786,10 +1793,14 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			}
 		case 0x1c, 0x1d:
 			at += 1
-			_, at, ok = take_varint(src, at)
+			code: u64
+			code, at, ok = take_varint(src, at)
 			if !ok {
 				return {}, false
 			}
+			parsed.close = true
+			parsed.close_application = kind == 0x1d
+			parsed.close_error = code
 			if kind == 0x1c {
 				_, at, ok = take_varint(src, at)
 				if !ok {
@@ -1802,7 +1813,6 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			at += int(n)
-			parsed.close = true
 		case 0x1e:
 			parsed.handshake_done = true
 			at += 1

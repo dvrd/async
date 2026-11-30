@@ -4,7 +4,19 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased
 
-The last release is `v0.9.1`. The sections down to the `v0.9.1` heading landed after it, so a consumer moving its pin from `v0.9.1` to the next release needs those.
+The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
+
+### A clean HTTP/3 close keeps a response the client has already received
+
+A behaviour fix of the HTTP/3 client (`pool_exchange_request`, `client_exchange`, and the non-blocking client). No names change.
+
+| Before | Now |
+| --- | --- |
+| A server that closed a quiet connection with `H3_NO_ERROR` (its request-idle limit, or a graceful shutdown) dropped a response the client had received and not yet read. The exchange failed with `.Network`, reason "peer closed", including when the body already sat in the receive window and the application was slow to take it. The same happened for an error close | A clean close (HTTP/3 `H3_NO_ERROR`, or a transport close with error code 0) delivers the response bytes already received, and the exchange completes. An error close, and a clean close that arrives with none of the response buffered, still fails the exchange with `.Network`, reason "peer closed". **Hosts check**: nothing to change |
+
+## v0.10.0
+
+`v0.10.0` carries every section below, down to the `v0.9.1` heading, so a consumer moving its pin from `v0.9.1` to `v0.10.0` needs all of them. The sections run newest first.
 
 ### A memory limit sheds idle connections and stops new ones
 

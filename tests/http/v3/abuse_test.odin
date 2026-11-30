@@ -1356,3 +1356,111 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	}
 	testing.expectf(t, goaway, "no GOAWAY(8) on the control stream: % x", control[:got])
 }
+
+// The hold starts when the first body octet is offered. The server's request
+// idle (GOAWAY, then H3_NO_ERROR) is a few hundred milliseconds of wall time
+// after the response is acknowledged, and the drain that follows is a few
+// round trips. The hold outlasts both, including under the sanitizer, where
+// the same wall-time close takes longer to be stepped.
+tail_hold :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 2500 * time.Millisecond
+tail_budget :: 30 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 20 * time.Second
+tail_fail :: 45 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 30 * time.Second
+
+@(private = "file")
+Tail_Hold :: struct {
+	got:     int,
+	first:   time.Time,
+	started: bool,
+}
+
+@(private = "file")
+tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status) {
+	s := cast(^Tail_Hold)data
+	if !s.started {
+		s.started = true
+		s.first = time.now()
+	}
+	if time.since(s.first) < tail_hold {
+		return 0, .Pending
+	}
+	s.got += len(chunk)
+	return len(chunk), .Ready
+}
+
+// A response the transport has already received, and the application has not
+// read, used to die with "peer closed" when the server's request idle closed
+// the connection with H3_NO_ERROR. The server cannot see the application's
+// pace: the body fits the receive window, so it is acknowledged and the
+// connection goes quiet while the bytes sit in the buffer.
+@(test)
+h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, tail_fail)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		credentials          = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		on_request_release   = abuse_release,
+		idle                 = {timeout = 30 * time.Second},
+		request_idle_timeout = 400 * time.Millisecond,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
+	defer {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	pool := new(Pool)
+	defer free(pool)
+	hold := Tail_Hold{}
+	sink := Body_Sink {
+		data  = &hold,
+		write = tail_hold_write,
+	}
+	r := pool_exchange_request(
+		pool,
+		{net.IP4_Loopback, port},
+		"synthetic.invalid",
+		{
+			method = "GET",
+			target = "/200k",
+			authority = "synthetic.invalid",
+			body_sink = &sink,
+			max_response_bytes = 200 * 1024,
+		},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), tail_budget),
+	)
+	defer pool_close(pool)
+	testing.expectf(
+		t,
+		r.error == .None && r.status == 200 && hold.got == 200 * 1024,
+		"buffered tail: %v %q status %d got %d",
+		r.error,
+		string(r.reason[:r.reason_len]),
+		r.status,
+		hold.got,
+	)
+	client := abuse_client(pool)
+	testing.expect(t, client != nil, "the lane was dropped")
+	if client != nil {
+		code, application, closed := conn.peer_close(&client.transport)
+		testing.expectf(
+			t,
+			closed && application && code == u64(Error_Code.H3_No_Error),
+			"peer close: closed %v application %v code %#x",
+			closed,
+			application,
+			code,
+		)
+	}
+}

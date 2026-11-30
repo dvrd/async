@@ -2404,10 +2404,20 @@ client_application_drive :: proc(c: ^Client) -> bool {
 		return false
 	}
 
-	if !client_cancel_sections(c) ||
-	   !extended_client_pump(c) ||
-	   !client_application_receive(c) ||
-	   !client_application_out(c, &c.control) ||
+	if !client_cancel_sections(c) || !extended_client_pump(c) || !client_application_receive(c) {
+		return false
+	}
+
+	// The peer has closed. Nothing further will arrive, and a send on a
+	// closed transport fails the exchange. Keep delivering the buffered tail.
+	if client_peer_draining(c) {
+		if c.response_ready || client_response_buffered(c) {
+			return true
+		}
+		return client_fail(c, .Network, "peer closed")
+	}
+
+	if !client_application_out(c, &c.control) ||
 	   !client_application_out(c, &c.encoder_out) ||
 	   !client_application_out(c, &c.decoder_out) ||
 	   !client_application_request(c) {
