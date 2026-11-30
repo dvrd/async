@@ -105,8 +105,9 @@ Server_Config :: struct {
 	// http2.connection_limits come from scope and connection_limits, and
 	// http3.endpoint from endpoint.address and quic_port. Derived defaults: a
 	// zero http1.allocator, http2.allocator or http3.allocator is allocator,
-	// a nil http3.credentials is tls.store, and a nil http3.client_auth is
-	// tls.client_auth.
+	// a nil http3.credentials is tls.store, a nil http3.client_auth is
+	// tls.client_auth, and a nil http3.tickets is tls.tickets (resumption;
+	// HTTP/3 early data also needs http3.early).
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
 	http3:             H3_Listener_Config,
@@ -405,6 +406,10 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 			// A server that asks TCP clients for a certificate asks HTTP/3
 			// clients too, unless http3.client_auth says otherwise.
 			h3.client_auth = settings.tls.?.client_auth
+		}
+		if h3.tickets == nil {
+			// Resumption only: early data needs http3.early as well.
+			h3.tickets = settings.tls.?.tickets
 		}
 		if h3.allocator.procedure == nil {
 			h3.allocator = settings.allocator

@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/3 resumes sessions with the TCP side's tickets
+
+A behaviour change of the unified server (`Server_Config`). No names change.
+
+| Before | Now |
+| --- | --- |
+| `tls.tickets` reached HTTP/1.1 and HTTP/2 only. A server that set it issued no tickets over HTTP/3 unless it also set `http3.tickets`, so HTTP/3 clients always did a full handshake | A nil `http3.tickets` is `tls.tickets`. HTTP/3 issues and accepts tickets with the same keys, lifetime and policy epoch. Early data stays off unless `http3.early` is set: without it the listener drops the tickets' `early_data`. **Hosts check**: a server with `tls.tickets` and HTTP/3 now resumes HTTP/3 sessions. To keep HTTP/3 on its own keys, set `http3.tickets` |
+
 ### HTTP/3 asks for the client certificates that TCP asks for
 
 A behaviour change of the unified server (`Server_Config`). No names change.

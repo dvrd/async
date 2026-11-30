@@ -882,3 +882,80 @@ server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
 	server_shutdown(s, {})
 	testing.expect(t, !sync.atomic_load(&s._shutdown), "a shutdown after the release did nothing")
 }
+
+// The HTTP/3 listener takes the TCP side's client certificates and session
+// tickets when its own are nil, and keeps its own when they are set.
+@(test)
+server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	Probe :: struct {
+		r:                  Runtime,
+		task:               Task,
+		s:                  Server,
+		config:             Server_Config,
+		begin:              Error,
+		auth, own_auth:     ^Client_Auth_Config,
+		tickets, own:       ^Server_Ticket_Config,
+		done:               sync.Sema,
+	}
+	pem := #load("../tests/e2e/http/v3/testdata/rsa2048-valid.pem")
+	store, loaded := credential_store_from_pem(pem, #load("../tests/e2e/http/v3/testdata/rsa2048.pem"), context.allocator)
+	testing.expectf(t, loaded.kind == .None, "credentials: %v", loaded)
+	defer testing.expect(t, credential_store_destroy(store).kind == .None)
+	roots: Root_Pool
+	testing.expect(t, root_pool_parse(&roots, pem) == nil)
+	defer root_pool_destroy(&roots)
+	keys: Server_Ticket_Keys
+	testing.expect(t, server_ticket_keys_init(&keys) == nil)
+	defer server_ticket_keys_destroy(&keys)
+	auth := Client_Auth_Config{mode = .Request, roots = roots.roots[:roots.count]}
+	own_auth := Client_Auth_Config{mode = .Disabled}
+	tickets := Server_Ticket_Config{keys = &keys, lifetime = time.Hour, policy_epoch = 1}
+	own := tickets
+	own.policy_epoch = 2
+
+	for inherit in ([]bool{true, false}) {
+		p := new(Probe)
+		defer free(p)
+		p.config = Server_Config {
+			endpoint  = {net.IP4_Loopback, 0},
+			tls       = Accept_TLS_Config{store = store, client_auth = &auth, tickets = &tickets},
+			protocols = {.H3},
+		}
+		if !inherit {
+			p.config.http3.client_auth, p.config.http3.tickets = &own_auth, &own
+		}
+		testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}).kind == .None)
+		testing.expect(t, start(&p.r).kind == .None)
+		p.task = {
+			data = p,
+			resume = proc(data: rawptr) -> Resume_Result {
+				p := cast(^Probe)data
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					return .Done
+				}
+				p.begin = server_begin(&p.s, &p.task, p.config, handler, nil)
+				if p.begin.kind == .None {
+					p.auth, p.tickets = p.s._h3._config.client_auth, p.s._h3._config.tickets
+					server_destroy(&p.s)
+				}
+				return .Done
+			},
+			on_done = proc(data: rawptr) {sync.post(&(cast(^Probe)data).done)},
+		}
+		testing.expect(t, spawn(&p.r, &p.task).kind == .None)
+		testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the server began")
+		testing.expect(t, wait_idle(&p.r).kind == .None)
+		shutdown(&p.r)
+		testing.expect(t, join(&p.r).kind == .None)
+		testing.expect(t, destroy(&p.r).kind == .None)
+		testing.expectf(t, p.begin.kind == .None, "server_begin: %v", p.begin)
+		if inherit {
+			testing.expect(t, p.auth == &auth, "HTTP/3 took tls.client_auth")
+			testing.expect(t, p.tickets == &tickets, "HTTP/3 took tls.tickets")
+		} else {
+			testing.expect(t, p.auth == &own_auth, "HTTP/3 kept its own client_auth")
+			testing.expect(t, p.tickets == &own, "HTTP/3 kept its own tickets")
+		}
+	}
+}
