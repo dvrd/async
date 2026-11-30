@@ -11,26 +11,26 @@ noop_resume :: proc(_: rawptr) -> Resume_Result {
 @(test)
 deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 	task := Task {
 		resume = noop_resume,
 	}
 	d: Deferred
-	testing.expect_value(t, deferred_begin(nil, &r, &task).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, deferred_begin(&d, nil, &task).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, deferred_begin(&d, &r, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, deferred_begin(&d, &r, &task).kind, Error_Kind.None)
-	testing.expect_value(t, deferred_begin(&d, &r, &task).kind, Error_Kind.Already_Initialized)
+	testing.expect_value(t, deferred_begin(nil, &r, &task), General_Error.Invalid_Config)
+	testing.expect_value(t, deferred_begin(&d, nil, &task), General_Error.Invalid_Config)
+	testing.expect_value(t, deferred_begin(&d, &r, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, deferred_begin(&d, &r, &task), nil)
+	testing.expect_value(t, deferred_begin(&d, &r, &task), General_Error.Already_Initialized)
 	deferred_destroy(&d)
 	testing.expect(t, d == {})
 	deferred_destroy(&d)
-	testing.expect_value(t, deferred_begin(&d, &r, &task).kind, Error_Kind.None)
+	testing.expect_value(t, deferred_begin(&d, &r, &task), nil)
 	deferred_destroy(&d)
 
 	// An idle Deferred has no producer and never completes.
 	_, produced := deferred_producer(&d)
-	testing.expect_value(t, produced.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, produced, General_Error.Not_Initialized)
 	testing.expect(t, !deferred_poll(&d))
 	testing.expect(t, !deferred_producer_complete(nil))
 	deferred_producer_release(nil)
@@ -40,16 +40,16 @@ deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 @(test)
 deferred_completes_once_and_polls_once :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 	task := Task {
 		resume = noop_resume,
 	}
 	d: Deferred
-	testing.expect(t, deferred_begin(&d, &r, &task).kind == .None)
+	testing.expect(t, deferred_begin(&d, &r, &task) == nil)
 	first, first_error := deferred_producer(&d)
 	second, second_error := deferred_producer(&d)
-	testing.expect(t, first_error.kind == .None && second_error.kind == .None)
+	testing.expect(t, first_error == nil && second_error == nil)
 	testing.expect_value(t, intrinsics.atomic_load(&d._state.references), 3)
 
 	testing.expect(t, !deferred_poll(&d))
@@ -76,15 +76,15 @@ deferred_completes_once_and_polls_once :: proc(t: ^testing.T) {
 @(test)
 deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 	task := Task {
 		resume = noop_resume,
 	}
 	d: Deferred
-	testing.expect(t, deferred_begin(&d, &r, &task).kind == .None)
+	testing.expect(t, deferred_begin(&d, &r, &task) == nil)
 	producer, produced := deferred_producer(&d)
-	testing.expect_value(t, produced.kind, Error_Kind.None)
+	testing.expect_value(t, produced, nil)
 	deferred_destroy(&d)
 	testing.expect(t, !signal_wake(producer._signal))
 	testing.expect(t, deferred_producer_complete(&producer))
@@ -95,8 +95,8 @@ deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
 @(test)
 offload_submit_deferred_rejection_keeps_both_owners :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 	task := Task {
 		resume = noop_resume,
 	}
@@ -109,7 +109,7 @@ offload_submit_deferred_rejection_keeps_both_owners :: proc(t: ^testing.T) {
 	testing.expect_value(t, refused, Offload_Error.Invalid_Config)
 
 	d: Deferred
-	testing.expect(t, deferred_begin(&d, &r, &task).kind == .None)
+	testing.expect(t, deferred_begin(&d, &r, &task) == nil)
 	defer deferred_destroy(&d)
 	uninitialized: Offload_Pool
 	_, error := offload_submit_deferred(&uninitialized, &d, &work)

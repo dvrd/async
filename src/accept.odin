@@ -49,15 +49,15 @@ Accept_TLS_Config :: struct {
 // A plain TCP Stream over socket. task is the task running this call and owns
 // socket (adopt). Nothing is exchanged; the Stream is open on return.
 accept_tcp :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Config) -> Error {
-	if error := stream_begin_check(s, task); error.kind != .None {
+	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
 	settings, valid := stream_config(task.runtime, config)
 	if !valid {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
-	if error := check_stream_owner(socket); error.kind != .None {
-		return error
+	if error := check_stream_owner(socket); error != nil {
+		return error_from_runtime(error)
 	}
 	s^ = {
 		kind       = .TCP,
@@ -79,22 +79,22 @@ accept_tcp :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Confi
 // handshake_timeout). On success the Stream owns socket; on failure the socket
 // is still the caller's.
 accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, deadline: Deadline = {}) -> Error {
-	if error := stream_begin_check(s, task); error.kind != .None {
+	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
 	if !valid || len(config.certificates) == 0 && config.get_certificate == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if config.handshake_timeout < 0 ||
 	   config.close_timeout < 0 ||
 	   config.max_owned_bytes < 0 ||
 	   config.max_handshake_records < 0 {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
-	if error := check_stream_owner(socket); error.kind != .None {
-		return error
+	if error := check_stream_owner(socket); error != nil {
+		return error_from_runtime(error)
 	}
 	s^ = {
 		kind       = .TLS_Server,
@@ -108,10 +108,10 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		_resume    = .Yield,
 	}
 
-	if error := stream_tls_new(s); error.kind != .None {
+	if error := stream_tls_new(s); error != nil {
 		return stream_unwind(s, error)
 	}
-	if error := stream_bind(s); error.kind != .None {
+	if error := stream_bind(s); error != nil {
 		return stream_unwind(s, error)
 	}
 	t, b := s._tls, s._bridge
@@ -119,7 +119,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	t.server, allocation = new(tls_api.Server_Async_Conn, s._allocator)
 
 	if allocation != nil {
-		return stream_unwind(s, {kind = .Allocation_Failed, allocation_cause = allocation})
+		return stream_unwind(s, allocation)
 	}
 
 	server := tls_api.Server_Async_Config {
@@ -144,7 +144,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		free(t.server, s._allocator)
 		t.server = nil
 		// A refused configuration (certificates, limits) is .Invalid_Config;
-		// stream_failure(s).tls says which.
+		// stream_failure(s) says which.
 		return stream_unwind(s, error_from_tls(failure), failure)
 	}
 	t.server_handshake = {
@@ -158,8 +158,8 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	}
 
 	// The handshake's raw reads and writes end at its deadline too.
-	if error := connection_set_request_budget(&b.executor, s._deadline); error.kind != .None {
-		return stream_unwind(s, error)
+	if error := connection_set_request_budget(&b.executor, s._deadline); error != nil {
+		return stream_unwind(s, error_from_runtime(error))
 	}
 	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, connection_wall_budget(&b.executor));
 	   failure != nil {
@@ -174,44 +174,44 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 // accept_tls_wait and return what it asks for. .None means established:
 // s.protocol holds the negotiated ALPN protocol and stream_peer the client
 // identity; later calls return .None again. A TLS failure is .Network_Error
-// (or .Invalid_Config for a refused configuration); stream_failure(s).tls has
+// (or .Invalid_Config for a refused configuration); stream_failure(s) has
 // the alert.
 accept_tls_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(s._task); error.kind != .None {
+	if error := task_check(s._task); error != nil {
 		return error
 	}
 	if s.kind != .TLS_Server {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if s._phase != .Handshaking {
 		return stream_phase_error(s)
 	}
-	if error := stream_drive(s); error.kind != .None {
+	if error := stream_drive(s); error != nil {
 		return error
 	}
 	t, b := s._tls, s._bridge
 
 	if !t.handshake_done {
 		if deadline_expired(s._runtime, s._deadline) {
-			return stream_fail(s, {kind = .Timeout})
+			return stream_fail(s, .Timeout)
 		}
-		return {kind = .Pending}
+		return .Pending
 	}
-	if error := stream_handshake_error(s); error.kind != .None {
+	if error := stream_handshake_error(s); error != nil {
 		return error
 	}
 
 	// Lift the handshake budget from the raw operations (Saba ~1003). It can
 	// only change between operations; until then, run again.
-	if error := connection_set_request_budget(&b.executor, {}); error.kind != .None {
-		if error.kind == .Task_Busy {
+	if error := connection_set_request_budget(&b.executor, {}); error != nil {
+		if error == .Task_Busy {
 			s._yield = true
-			return {kind = .Pending}
+			return .Pending
 		}
-		return stream_fail(s, error)
+		return stream_fail(s, error_from_runtime(error))
 	}
 	state := tls_api.server_async_connection_state(t.server)
 	stream_set_protocol(s, state.negotiated_protocol)
@@ -224,13 +224,13 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 // .Pending means return .Waiting, .None return .Yield, as every *_wait call.
 accept_tls_wait :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(s._task); error.kind != .None {
+	if error := task_check(s._task); error != nil {
 		return error
 	}
 	if s.kind != .TLS_Server {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	return stream_wait(s, false, false, s._deadline)

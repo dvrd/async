@@ -308,8 +308,8 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 		if !inherit {
 			p.config.http3.client_auth, p.config.http3.tickets = &own_auth, &own
 		}
-		testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}).kind == .None)
-		testing.expect(t, start(&p.r).kind == .None)
+		testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}) == nil)
+		testing.expect(t, start(&p.r) == nil)
 		p.task = {
 			data = p,
 			resume = proc(data: rawptr) -> Resume_Result {
@@ -318,7 +318,7 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 					return .Done
 				}
 				p.begin = server_begin(&p.s, &p.task, p.config, handler, nil)
-				if p.begin.kind == .None {
+				if p.begin == nil {
 					p.auth, p.tickets = p.s._h3._config.client_auth, p.s._h3._config.tickets
 					server_destroy(&p.s)
 				}
@@ -326,13 +326,13 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 			},
 			on_done = proc(data: rawptr) {sync.post(&(cast(^Probe)data).done)},
 		}
-		testing.expect(t, spawn(&p.r, &p.task).kind == .None)
+		testing.expect(t, spawn(&p.r, &p.task) == nil)
 		testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the server began")
-		testing.expect(t, wait_idle(&p.r).kind == .None)
+		testing.expect(t, wait_idle(&p.r) == nil)
 		shutdown(&p.r)
-		testing.expect(t, join(&p.r).kind == .None)
-		testing.expect(t, destroy(&p.r).kind == .None)
-		testing.expectf(t, p.begin.kind == .None, "server_begin: %v", p.begin)
+		testing.expect(t, join(&p.r) == nil)
+		testing.expect(t, destroy(&p.r) == nil)
+		testing.expectf(t, p.begin == nil, "server_begin: %v", p.begin)
 		if inherit {
 			testing.expect(t, p.auth == &auth, "HTTP/3 took tls.client_auth")
 			testing.expect(t, p.tickets == &tickets, "HTTP/3 took tls.tickets")

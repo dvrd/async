@@ -100,9 +100,9 @@ server_dispatches_by_alpn_and_prior_knowledge :: proc(t: ^testing.T) {
 @(test)
 server_accept_errors_follow_sabas_policy :: proc(t: ^testing.T) {
 	failure :: proc(cause: net.Accept_Error) -> Error {
-		return {kind = .Network_Error, network_cause = cause}
+		return net.Network_Error(cause)
 	}
-	testing.expect_value(t, server_accept_action({kind = .Invalid_Socket}, true), Server_Accept_Action.Fatal)
+	testing.expect_value(t, server_accept_action(General_Error.Invalid_Socket, true), Server_Accept_Action.Fatal)
 	testing.expect_value(t, server_accept_action(failure(.Not_Listening), true), Server_Accept_Action.Fatal)
 	testing.expect_value(t, server_accept_action(failure(.Invalid_Argument), true), Server_Accept_Action.Fatal)
 	testing.expect_value(t, server_accept_action(failure(.Aborted), false), Server_Accept_Action.Retry)
@@ -147,7 +147,7 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen, 2)
 	testing.expect(t, request_trailers(r) == nil, "HTTP/1.1 has no trailers")
 	testing.expect(t, !request_closed(r) && !request_reset(r), "open")
-	testing.expect_value(t, response_trailers(cast(^Server_Response)r, nil).kind, Error_Kind.Unsupported)
+	testing.expect_value(t, response_trailers(cast(^Server_Response)r, nil), General_Error.Unsupported)
 
 	h2 := H2_Request {
 		method         = "GET",
@@ -259,42 +259,42 @@ server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 	// A nil response is a handle that was never begun (docs/errors.md row 2);
 	// a nil body passed with a valid one is a bad argument.
-	testing.expect_value(t, response_bytes(nil, 200, nil).kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, response_text(nil, 200, "").kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, response_trailers(nil, nil).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, response_bytes(nil, 200, nil), General_Error.Not_Initialized)
+	testing.expect_value(t, response_text(nil, 200, ""), General_Error.Not_Initialized)
+	testing.expect_value(t, response_trailers(nil, nil), General_Error.Not_Initialized)
 	body: Exchange_Body
-	testing.expect_value(t, response_send(nil, &body).kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, response_exchange_init(nil, &body).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, response_send(nil, &body), General_Error.Not_Initialized)
+	testing.expect_value(t, response_exchange_init(nil, &body), General_Error.Not_Initialized)
 	record: Server_Request
 	w := cast(^Server_Response)&record
-	testing.expect_value(t, response_send(w, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, response_exchange_init(w, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, response_bytes(w, 200, nil).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, response_send(w, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, response_exchange_init(w, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, response_bytes(w, 200, nil), General_Error.Not_Initialized)
 
 	h2 := H2_Request{}
 	record = {
 		_via      = Server_H2{nil, &h2},
 		_answered = true,
 	}
-	testing.expect_value(t, response_bytes(w, 200, nil).kind, Error_Kind.Wrong_Phase)
+	testing.expect_value(t, response_bytes(w, 200, nil), General_Error.Wrong_Phase)
 	record = {
 		_via   = Server_H2{nil, &h2},
 		_owned = true,
 	}
-	testing.expect_value(t, response_text(w, 200, "again").kind, Error_Kind.Wrong_Phase)
+	testing.expect_value(t, response_text(w, 200, "again"), General_Error.Wrong_Phase)
 	h1 := H1_Request{}
 	x: Exchange_Body
 	record = {
 		_via      = Server_H1{nil, &h1},
 		_exchange = &x,
 	}
-	testing.expect_value(t, response_bytes(w, 200, nil).kind, Error_Kind.Wrong_Phase)
+	testing.expect_value(t, response_bytes(w, 200, nil), General_Error.Wrong_Phase)
 
 	h2.closed = true
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, response_text(w, 200, "late").kind, Error_Kind.Closed)
+	testing.expect_value(t, response_text(w, 200, "late"), General_Error.Closed)
 	testing.expect(t, !record._owned && record._answer.state == .Uninitialized, "nothing was kept")
 }
 
@@ -384,11 +384,11 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 
 	session: WS_Session
 	record, other: Server_Request
-	testing.expect_value(t, ws_accept(nil, nil, {}, &session, {}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, ws_accept(nil, nil, {}, &session, {}), General_Error.Invalid_Config)
 	testing.expect_value(
 		t,
-		ws_accept(&record, cast(^Server_Response)&other, {}, &session, {}).kind,
-		Error_Kind.Invalid_Config,
+		ws_accept(&record, cast(^Server_Response)&other, {}, &session, {}),
+		General_Error.Invalid_Config,
 	)
 	h2 := H2_Request {
 		closed = true,
@@ -396,7 +396,7 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, ws_accept(&record, cast(^Server_Response)&record, {}, &session, {}).kind, Error_Kind.Closed)
+	testing.expect_value(t, ws_accept(&record, cast(^Server_Response)&record, {}, &session, {}), General_Error.Closed)
 }
 
 // request_failure says why request_reset is true (docs/errors.md, D3): zero
@@ -414,15 +414,15 @@ request_failure_says_why_it_was_reset :: proc(t: ^testing.T) {
 	record._closed = true
 	testing.expect_value(t, request_failure(&record), Error{})
 	_, read := request_body_read(&record, nil)
-	testing.expect_value(t, read.kind, Error_Kind.Closed)
+	testing.expect_value(t, read, General_Error.Closed)
 	record._reset = true
-	record._reason = {kind = .Peer_Closed}
-	testing.expect_value(t, request_failure(&record).kind, Error_Kind.Peer_Closed)
+	record._reason = General_Error.Peer_Closed
+	testing.expect_value(t, request_failure(&record), General_Error.Peer_Closed)
 	_, read = request_body_read(&record, nil)
-	testing.expect_value(t, read.kind, Error_Kind.Peer_Closed)
+	testing.expect_value(t, read, General_Error.Peer_Closed)
 
 	s: Server
-	testing.expect_value(t, server_failure(&s), Server_Failure{})
+	testing.expect_value(t, server_failure(&s), nil)
 }
 
 // Runs check once from the resume of a task on a fresh runtime, so it may arm
@@ -444,8 +444,8 @@ run_on_task :: proc(t: ^testing.T, check: proc(p: ^Wait_Probe)) -> (yields: int,
 	p := new(Wait_Probe)
 	defer free(p)
 	p.t, p.check = t, check
-	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 4}).kind == .None)
-	testing.expect(t, start(&p.r).kind == .None)
+	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 4}) == nil)
+	testing.expect(t, start(&p.r) == nil)
 	p.task = {
 		data = p,
 		resume = proc(data: rawptr) -> Resume_Result {
@@ -455,12 +455,12 @@ run_on_task :: proc(t: ^testing.T, check: proc(p: ^Wait_Probe)) -> (yields: int,
 		},
 		on_done = proc(data: rawptr) {sync.post(&(cast(^Wait_Probe)data).done)},
 	}
-	testing.expect(t, spawn(&p.r, &p.task).kind == .None)
+	testing.expect(t, spawn(&p.r, &p.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the check ran")
-	testing.expect(t, wait_idle(&p.r).kind == .None)
+	testing.expect(t, wait_idle(&p.r) == nil)
 	shutdown(&p.r)
-	testing.expect(t, join(&p.r).kind == .None)
-	testing.expect(t, destroy(&p.r).kind == .None)
+	testing.expect(t, join(&p.r) == nil)
+	testing.expect(t, destroy(&p.r) == nil)
 
 	return p.yields, p.error, p.flag
 }
@@ -515,7 +515,7 @@ server_stream_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 		p.error = error
 	})
 	testing.expect_value(t, yields, 0)
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
 }
 
 // A non-nil value the configuration refuses. The server fills this hook itself.

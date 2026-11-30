@@ -46,20 +46,20 @@ Deferred_Producer :: struct {
 // .Already_Initialized if d has begun and not ended.
 deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	if d == nil || r == nil || task == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if d._state != nil {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	state, allocation := new(Deferred_State, runtime.heap_allocator())
 	if allocation != nil || state == nil {
-		return {kind = .Allocation_Failed, allocation_cause = allocation}
+		return allocation
 	}
 	s, created := signal_create(r, task)
 	if !created {
 		// Its arguments were checked above: what is left is its allocation.
 		free(state, runtime.heap_allocator())
-		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		return runtime.Allocator_Error.Out_Of_Memory
 	}
 	state.references = 1
 	d^ = {
@@ -74,11 +74,11 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 // not begun or has ended.
 deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 	if d == nil || d._state == nil {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
 	retained, ok := signal_retain(d._signal)
 	if !ok {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
 	intrinsics.atomic_add(&d._state.references, 1)
 	return {_signal = retained, _state = d._state}, {}
@@ -158,7 +158,7 @@ offload_submit_deferred :: proc(
 		return {}, .Invalid_Config
 	}
 	producer, produced := deferred_producer(d)
-	if produced.kind != .None {
+	if produced != nil {
 		return {}, .Invalid_Config
 	}
 	box, allocation := new(Deferred_Producer, runtime.heap_allocator())

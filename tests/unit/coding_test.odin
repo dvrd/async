@@ -52,17 +52,17 @@ coding_encode_smaller_returns_only_a_smaller_body :: proc(t: ^testing.T) {
 @(test)
 body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	e: Body_Encoder
-	testing.expect_value(t, body_encoder_init(&e, {coding = .Identity}).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, max_output = -1}).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, gzip_level = 11}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, body_encoder_init(&e, {coding = .Identity}), General_Error.Invalid_Config)
+	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, max_output = -1}), General_Error.Invalid_Config)
+	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, gzip_level = 11}), General_Error.Invalid_Config)
 	testing.expect(t, e == {})
-	testing.expect_value(t, body_encoder_failure(&e).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, body_encoder_failure(&e), General_Error.Not_Initialized)
 	testing.expect_value(t, body_encoder_write(&e, {1, 2, 3}), 0)
-	testing.expect_value(t, body_encoder_finish(&e).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, body_encoder_finish(&e), General_Error.Not_Initialized)
 
 	for coding in ([]Coding{.Gzip, .Brotli}) {
-		testing.expect(t, body_encoder_init(&e, {coding = coding, gzip_level = 1}).kind == .None)
-		testing.expect_value(t, body_encoder_failure(&e).kind, Error_Kind.None)
+		testing.expect(t, body_encoder_init(&e, {coding = coding, gzip_level = 1}) == nil)
+		testing.expect_value(t, body_encoder_failure(&e), nil)
 		testing.expect(t, !body_encoder_finished(&e))
 		testing.expect_value(t, body_encoder_pending(&e), 0)
 		body_encoder_destroy(&e)
@@ -77,24 +77,24 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 body_codec_init_refuses_live_state :: proc(t: ^testing.T) {
 	for coding in ([]Coding{.Gzip, .Brotli}) {
 		e: Body_Encoder
-		testing.expect(t, body_encoder_init(&e, {coding = coding}).kind == .None)
+		testing.expect(t, body_encoder_init(&e, {coding = coding}) == nil)
 		live := e
-		testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip}).kind, Error_Kind.Already_Initialized)
-		testing.expect_value(t, body_encoder_init(&e, {coding = .Identity}).kind, Error_Kind.Already_Initialized)
+		testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip}), General_Error.Already_Initialized)
+		testing.expect_value(t, body_encoder_init(&e, {coding = .Identity}), General_Error.Already_Initialized)
 		testing.expectf(t, e == live, "%v: the live encoder is kept", coding)
 		body_encoder_destroy(&e)
-		testing.expect(t, body_encoder_init(&e, {coding = coding}).kind == .None)
+		testing.expect(t, body_encoder_init(&e, {coding = coding}) == nil)
 		body_encoder_destroy(&e)
 	}
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
 		d: Body_Decoder
-		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}).kind == .None)
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}) == nil)
 		live := d
-		testing.expect_value(t, body_decoder_init(&d, {coding = .Gzip}).kind, Error_Kind.Already_Initialized)
+		testing.expect_value(t, body_decoder_init(&d, {coding = .Gzip}), General_Error.Already_Initialized)
 		kept := d._initialized && d._coding == coding && d._gzip == live._gzip && d._brotli == live._brotli && raw_data(d._window) == raw_data(live._window)
 		testing.expectf(t, kept, "%v: the live decoder is kept", coding)
 		body_decoder_destroy(&d)
-		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}).kind == .None)
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}) == nil)
 		body_decoder_destroy(&d)
 	}
 }
@@ -113,22 +113,22 @@ body_encoder_fails_past_max_output :: proc(t: ^testing.T) {
 	sink: [512]u8
 	for coding in ([]Coding{.Gzip, .Brotli}) {
 		e: Body_Encoder
-		testing.expect(t, body_encoder_init(&e, {coding = coding, max_output = 1024}).kind == .None)
+		testing.expect(t, body_encoder_init(&e, {coding = coding, max_output = 1024}) == nil)
 		offset := 0
 		for _ in 0 ..< 10_000 {
-			if body_encoder_failure(&e).kind != .None do break
+			if body_encoder_failure(&e) != nil do break
 			if offset < len(noise) {
 				offset += body_encoder_write(&e, noise[offset:])
-			} else if body_encoder_finish(&e).kind == .None && body_encoder_pending(&e) == 0 {
+			} else if body_encoder_finish(&e) == nil && body_encoder_pending(&e) == 0 {
 				break
 			}
 			_ = body_encoder_pull(&e, sink[:])
 		}
 		// Passing max_output is a bound reached (docs/errors.md, row 7).
-		testing.expectf(t, body_encoder_failure(&e).kind == .Capacity, "%v: %v", coding, body_encoder_failure(&e))
+		testing.expectf(t, body_encoder_failure(&e) == .Capacity, "%v: %v", coding, body_encoder_failure(&e))
 		testing.expect(t, !body_encoder_finished(&e))
 		testing.expect_value(t, body_encoder_write(&e, noise[:16]), 0)
-		testing.expect_value(t, body_encoder_finish(&e).kind, Error_Kind.Capacity)
+		testing.expect_value(t, body_encoder_finish(&e), General_Error.Capacity)
 		body_encoder_destroy(&e)
 	}
 }
@@ -136,13 +136,13 @@ body_encoder_fails_past_max_output :: proc(t: ^testing.T) {
 @(test)
 body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	d: Body_Decoder
-	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN - 1}).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MAX + 1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN - 1}), General_Error.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MAX + 1}), General_Error.Invalid_Config)
 	testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 	testing.expect_value(t, body_decoder_step(&d, nil, nil, true).err, Coding_Decode_Error.Invalid_State)
 
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
-		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}).kind == .None)
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}) == nil)
 		testing.expect_value(t, d._max_decoded, u64(BODY_DECODER_DEFAULT_LIMIT))
 		body_decoder_destroy(&d)
 		testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
@@ -156,7 +156,7 @@ body_decoder_identity_copies_within_its_limits :: proc(t: ^testing.T) {
 	input := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	output: [8]u8
 	d: Body_Decoder
-	testing.expect(t, body_decoder_init(&d, {coding = .Identity, max_decoded_bytes = 6}).kind == .None)
+	testing.expect(t, body_decoder_init(&d, {coding = .Identity, max_decoded_bytes = 6}) == nil)
 	r := body_decoder_step(&d, input[:4], output[:], false)
 	testing.expect(t, r.err == .None && r.consumed == 4 && r.produced == 4 && r.status == .Need_Input)
 	r = body_decoder_step(&d, input[4:], output[4:5], false)
@@ -167,11 +167,11 @@ body_decoder_identity_copies_within_its_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, output, [8]u8{1, 2, 3, 4, 5, 6, 0, 0})
 	body_decoder_destroy(&d)
 
-	testing.expect(t, body_decoder_init(&d, {coding = .Identity, max_encoded_bytes = 2}).kind == .None)
+	testing.expect(t, body_decoder_init(&d, {coding = .Identity, max_encoded_bytes = 2}) == nil)
 	testing.expect_value(t, body_decoder_step(&d, input[:], output[:], true).err, Coding_Decode_Error.Encoded_Limit)
 	body_decoder_destroy(&d)
 
-	testing.expect(t, body_decoder_init(&d, {coding = .Identity}).kind == .None)
+	testing.expect(t, body_decoder_init(&d, {coding = .Identity}) == nil)
 	r = body_decoder_step(&d, input[:], output[:], true)
 	testing.expect(t, r.err == .None && r.status == .Done && r.produced == 8)
 	testing.expect_value(t, body_decoder_step(&d, input[:], input[2:], true).err, Coding_Decode_Error.Overlapping_Buffers)
@@ -184,8 +184,8 @@ body_decoder_identity_copies_within_its_limits :: proc(t: ^testing.T) {
 @(test)
 body_decoder_refuses_negative_limits :: proc(t: ^testing.T) {
 	d: Body_Decoder
-	testing.expect_value(t, body_decoder_init(&d, {coding = .Gzip, max_encoded_bytes = -1}).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, body_decoder_init(&d, {coding = .Identity, max_decoded_bytes = -1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Gzip, max_encoded_bytes = -1}), General_Error.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Identity, max_decoded_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect(t, !d._initialized)
 	testing.expect_value(t, CODING_DEFAULT_GZIP_LEVEL, 6)
 }

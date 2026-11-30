@@ -61,8 +61,9 @@ Connection_Transport :: struct {
 	_read, _write, _close: Connection_Operation,
 	_closing, _closed:     bool,
 	close_error:           net.Network_Error,
-	// The first runtime Error that core:net had no value for (a system_code,
-	// an allocation_cause, a kind such as .Wrong_Task): the operation saw
+	// The first runtime Error that core:net had no value for (a
+	// Platform_Error, an allocator's error, a cause such as .Wrong_Task): the
+	// operation saw
 	// TCP_*_Error.Unknown or Close_Failed, and the Stream reports this instead.
 	cause:                 rt.Error,
 	// linger: the raw close reads out the peer's input until this deadline;
@@ -109,26 +110,26 @@ connection_init_executor :: proc(
 	budget: rt.Deadline = {},
 ) -> rt.Error {
 	if e == nil || r == nil || task == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if e._self != nil {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	if !rt.is_current_task(task) || task.runtime != r {
-		return {kind = .Wrong_Task}
+		return .Wrong_Task
 	}
 	if task.on_cancel == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	now := rt.deadline_after(r, 0)
 
 	if (budget.epoch == 0 && budget.at != 0) ||
 	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if budget.epoch != 0 && budget.at <= now.at {
-		return {kind = .Timeout}
+		return .Timeout
 	}
 	e^ = {
 		_self    = e,
@@ -144,12 +145,12 @@ connection_init_executor :: proc(
 
 connection_init_transport :: proc(s: ^Connection_Transport, e: ^Connection_Executor, socket: rt.Socket) -> rt.Error {
 	if s == nil || !connection_owns_executor(e) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if s._self != nil || e._bound {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
-	if error := rt.check_stream_owner(socket); error.kind != .None {
+	if error := rt.check_stream_owner(socket); error != nil {
 		return error
 	}
 	s^ = {
@@ -190,7 +191,7 @@ connection_fault :: proc(e: ^Connection_Executor) -> Connection_Fault {
 connection_retired :: proc(e: ^Connection_Executor) -> bool {
 	state, error := rt.task_state(e._runtime, e._task)
 
-	return error.kind == .Not_Registered || state == .Done
+	return error == .Not_Registered || state == .Done
 }
 
 // Records the first fault and makes the owner run again to act on it. A caller
@@ -243,18 +244,18 @@ connection_schedule :: proc(p: rawptr, callback: proc(_: rawptr), data: rawptr) 
 connection_try_schedule :: proc(s: ^Connection_Executor, callback: proc(_: rawptr), data: rawptr) -> rt.Error {
 	if !connection_owns_executor(s) {
 		connection_raise(s, .Wrong_Owner)
-		return {kind = .Wrong_Task}
+		return .Wrong_Task
 	}
 	if connection_fault(s) != .None {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 	if callback == nil {
 		connection_raise(s, .Invalid_Callback)
-		return {kind = .Invalid_Task}
+		return .Invalid_Task
 	}
 	if s._count == len(s._jobs) {
 		connection_raise(s, .Queue_Overflow)
-		return {kind = .Capacity}
+		return .Capacity
 	}
 	s._jobs[(s._head + s._count) % len(s._jobs)] = {callback, data}
 	s._count += 1
@@ -479,7 +480,7 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 		// recv would only find the socket empty again: this wait is the
 		// check, a lock and no system call. Pending re-arms the read
 		// interest; anything else (the edge, consumed now) is a recv.
-		if rt.wait_socket(s._socket, .Read, {}).kind == .Pending {
+		if rt.wait_socket(s._socket, .Read, {}) == .Pending {
 			return
 		}
 		s._read_parked = false
@@ -504,13 +505,13 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 			return
 		}
 
-		if write && error.kind == .None && n > 0 && n < len(channel.buffer) - channel.count {
+		if write && error == nil && n > 0 && n < len(channel.buffer) - channel.count {
 			s._executor.partial_writes += 1
 		}
 
 		channel.count += n
 
-		if error.kind == .Pending {
+		if error == .Pending {
 			if write {
 				s._executor.write_waits += 1
 			} else {
@@ -521,7 +522,7 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 			return
 		}
 
-		if error.kind != .None {
+		if error != nil {
 			connection_finish_pending(channel, connection_translate_kept(s, error, write))
 			return
 		}
@@ -554,30 +555,30 @@ connection_translate_kept :: proc(s: ^Connection_Transport, error: rt.Error, wri
 
 @(private)
 connection_keep_cause :: proc(s: ^Connection_Transport, error: rt.Error) {
-	if s.cause.kind == .None {
+	if s.cause == nil {
 		s.cause = error
 	}
 }
 
 @(private)
 connection_translate :: proc(error: rt.Error, write: bool) -> net.Network_Error {
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		return nil
-	case .Peer_Closed:
+	case General_Error.Peer_Closed:
 		return net.Connection_Error.Peer_Closed
-	case .Closed:
+	case General_Error.Closed:
 		return net.Connection_Error.Closed
 	case .Timeout:
 		return connection_timed_out(write)
-	case .Cancelled:
+	case General_Error.Cancelled:
 		return net.Connection_Error.Cancelled
-	case .No_Progress:
+	case General_Error.No_Progress:
 		return net.Connection_Error.No_Progress
 	case:
 		// Keep what the socket reported when the runtime recorded it.
-		if error.network_cause != nil {
-			return error.network_cause
+		if cause, network := error.(net.Network_Error); network {
+			return cause
 		}
 		if write {
 			return net.TCP_Send_Error.Unknown
@@ -667,7 +668,7 @@ connection_drive :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 		if s._closing && !s._closed && lingered == .Done {
 			error := rt.close(s._socket)
 
-			if error.kind != .None && error.kind != .Closed {
+			if error != nil && error != General_Error.Closed {
 				s.close_error = net.Connection_Error.Close_Failed
 				connection_keep_cause(s, error)
 			}
@@ -714,7 +715,7 @@ connection_drive :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 		if budget := connection_effective_budget(e); budget.epoch != 0 && budget.at < until.at {
 			until = budget
 		}
-		if rt.sleep_until_earlier(e._runtime, until).kind != .Pending {
+		if rt.sleep_until_earlier(e._runtime, until) != .Pending {
 			return .Yield
 		}
 		return .Waiting
@@ -733,7 +734,7 @@ connection_fail :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 
 	if s := e._active; s != nil {
 		if !s._closed {
-			if error := rt.close(s._socket); error.kind != .None && error.kind != .Closed {
+			if error := rt.close(s._socket); error != nil && error != General_Error.Closed {
 				s.close_error = net.Connection_Error.Close_Failed
 				connection_keep_cause(s, error)
 			}
@@ -784,7 +785,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 	// progress, so the earlier direction never expires the other operation.
 	error := rt.wait_stream(s._socket, read, write)
 
-	if error.kind == .None {
+	if error == nil {
 		// The readiness it consumed may be the read's: the next drive tries
 		// recv again rather than waiting for an edge already taken.
 		s._read_parked = false
@@ -792,7 +793,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 		return .Yield
 	}
 
-	if error.kind != .Pending {
+	if error != .Pending {
 		connection_finish_pending(&s._read, connection_translate_kept(s, error, false))
 		connection_finish_pending(&s._write, connection_translate_kept(s, error, true))
 		return .Yield
@@ -803,7 +804,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 			s._executor._runtime,
 			{epoch = s._executor._anchor.epoch, at = deadline},
 		)
-		if error.kind != .Pending {
+		if error != .Pending {
 			return .Yield
 		}
 	}
@@ -840,16 +841,16 @@ connection_abort :: proc(e: ^Connection_Executor) {
 // before the close; a deadline of another runtime is .Invalid_Config.
 connection_linger :: proc(s: ^Connection_Transport, until: rt.Deadline) -> rt.Error {
 	if s == nil || s._self != s || s._executor == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if !connection_owns(s) {
-		return {kind = .Wrong_Task}
+		return .Wrong_Task
 	}
 	if until != {} && until.epoch != s._executor._anchor.epoch {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if s._closed || s._lingering {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 	s._linger = until
 
@@ -884,7 +885,7 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 	}
 	if !s._lingering {
 		s._lingering = true
-		if connection_shutdown_write(s._socket).kind != .None {
+		if connection_shutdown_write(s._socket) != nil {
 			s._linger = {}
 			return .Done
 		}
@@ -894,8 +895,8 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 	scratch: [4096]u8
 	for _ in 0 ..< CONNECTION_LINGER_ROUNDS {
 		_, error := rt.read(s._socket, scratch[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 		case .Pending:
 			return .Waiting
 		case:
@@ -914,16 +915,16 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 connection_shutdown_write :: proc(socket: rt.Socket) -> rt.Error {
 	r := socket._runtime
 	if r == nil {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, error := rt.owned_socket_locked(socket, .Stream)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	if cause := net.shutdown(slot.socket, .Send); cause != nil {
-		return {kind = .Network_Error, network_cause = cause}
+		return net.Network_Error(cause)
 	}
 
 	return {}
@@ -950,32 +951,32 @@ connection_quiescent :: proc(e: ^Connection_Executor) -> bool {
 // raw slots cannot prove that a TLS owner has no accepted operation of its own.
 connection_set_request_budget :: proc(e: ^Connection_Executor, budget: rt.Deadline) -> rt.Error {
 	if e == nil || e._self != e {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if !connection_owns_executor(e) {
-		return {kind = .Wrong_Task}
+		return .Wrong_Task
 	}
 	if rt.cancelled(e._task) {
-		return {kind = .Cancelled}
+		return General_Error.Cancelled
 	}
 	if connection_fault(e) != .None {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 	if e._driving || e._count != 0 {
-		return {kind = .Task_Busy}
+		return .Task_Busy
 	}
 	s := e._active
 	if e._bound && s == nil {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 
 	if s != nil {
 		if s._closing || s._closed {
-			return {kind = .Closed}
+			return General_Error.Closed
 		}
 		// A completed slot is still borrowed until its callback is emitted.
 		if s._read.op != nil || s._write.op != nil || s._close.op != nil {
-			return {kind = .Task_Busy}
+			return .Task_Busy
 		}
 	}
 
@@ -983,14 +984,14 @@ connection_set_request_budget :: proc(e: ^Connection_Executor, budget: rt.Deadli
 
 	if (budget.epoch == 0 && budget.at != 0) ||
 	   (budget.epoch != 0 && (budget.epoch != now.epoch || budget.at <= 0)) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	// An expired old request can be replaced after drain; an expired lifetime
 	// cannot. No accepted operation deadline or cancellation state is changed.
 	if (e._budget.epoch != 0 && e._budget.at <= now.at) ||
 	   (budget.epoch != 0 && budget.at <= now.at) {
-		return {kind = .Timeout}
+		return .Timeout
 	}
 
 	e._request_budget = budget
@@ -1017,15 +1018,15 @@ connection_effective_budget :: proc(e: ^Connection_Executor) -> rt.Deadline {
 // callback, allocation, deadline replacement or adapter mutation occurs here.
 connection_probe_stream :: proc(s: ^Connection_Transport) -> (rt.Stream_Probe, rt.Error) {
 	if s == nil || s._self != s || s._executor == nil {
-		return .Invalid, {kind = .Invalid_Config}
+		return .Invalid, General_Error.Invalid_Config
 	}
 
 	if !connection_owns(s) {
-		return .Invalid, {kind = .Wrong_Task}
+		return .Invalid, .Wrong_Task
 	}
 
 	if s._closing || s._closed {
-		return .Invalid, {kind = .Closed}
+		return .Invalid, General_Error.Closed
 	}
 
 	return rt.probe_stream(s._socket)

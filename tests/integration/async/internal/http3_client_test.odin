@@ -73,11 +73,11 @@ H3_Foreign_Destroy_Probe :: struct {
 @(test)
 h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 4}).kind == .None)
-	testing.expect(t, start(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 4}) == nil)
+	testing.expect(t, start(&r) == nil)
 	pool := new(H3_Pool)
 	defer free(pool)
-	testing.expect(t, h3_pool_init(pool, {}).kind == .None)
+	testing.expect(t, h3_pool_init(pool, {}) == nil)
 	p := new(H3_Close_Probe)
 	defer free(p)
 	p.r, p.pool = &r, pool
@@ -116,21 +116,21 @@ h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 		},
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Close_Probe)data).done)},
 	}
-	testing.expect(t, spawn(&r, &p.task).kind == .None)
+	testing.expect(t, spawn(&r, &p.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
-	testing.expect_value(t, p.begun.kind, Error_Kind.None)
-	testing.expect_value(t, p.opened.kind, Error_Kind.None)
+	testing.expect_value(t, p.begun, nil)
+	testing.expect_value(t, p.opened, nil)
 	testing.expect(t, p.kept, "the pool stays while an exchange and a tunnel are on it")
 	testing.expect(t, p.kept_one, "and while the tunnel is")
-	testing.expect_value(t, p.refused.kind, Error_Kind.Task_Busy)
-	testing.expect_value(t, p.after_one.kind, Error_Kind.Task_Busy)
+	testing.expect_value(t, p.refused, General_Error.Task_Busy)
+	testing.expect_value(t, p.after_one, General_Error.Task_Busy)
 	testing.expect(t, p.tunnel_freed, "h3_tunnel_destroy freed the open tunnel")
-	testing.expect_value(t, h3_pool_destroy(pool).kind, Error_Kind.None)
+	testing.expect_value(t, h3_pool_destroy(pool), nil)
 	testing.expect(t, pool._self == nil, "closed once both ended")
-	testing.expect(t, wait_idle(&r).kind == .None)
+	testing.expect(t, wait_idle(&r) == nil)
 	shutdown(&r)
-	testing.expect(t, join(&r).kind == .None)
-	testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, join(&r) == nil)
+	testing.expect(t, destroy(&r) == nil)
 }
 
 // h3_tunnel_destroy from a task that does not own the tunnel is a programming
@@ -141,11 +141,11 @@ h3_pool_destroy_refuses_live_users :: proc(t: ^testing.T) {
 @(test)
 h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 4}).kind == .None)
-	testing.expect(t, start(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 4}) == nil)
+	testing.expect(t, start(&r) == nil)
 	pool := new(H3_Pool)
 	defer free(pool)
-	testing.expect(t, h3_pool_init(pool, {}).kind == .None)
+	testing.expect(t, h3_pool_init(pool, {}) == nil)
 	p := new(H3_Foreign_Destroy_Probe)
 	defer free(p)
 	p.r, p.pool = &r, pool
@@ -176,12 +176,12 @@ h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 		},
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Foreign_Destroy_Probe)data).done)},
 	}
-	testing.expect(t, spawn(&r, &p.owner).kind == .None)
+	testing.expect(t, spawn(&r, &p.owner) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the owner ran")
-	testing.expect_value(t, p.opened.kind, Error_Kind.None)
+	testing.expect_value(t, p.opened, nil)
 
 	wrong_task_observe_begin()
-	testing.expect(t, spawn(&r, &p.other).kind == .None)
+	testing.expect(t, spawn(&r, &p.other) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the other task ran")
 	seen := wrong_task_observe_end()
 	testing.expect_value(t, seen.calls, 1)
@@ -190,9 +190,9 @@ h3_tunnel_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 
 	h3_tunnel_destroy(p.tunnel)
 	testing.expect(t, p.tunnel._self == nil, "destroyed from no task")
-	testing.expect_value(t, h3_pool_destroy(pool).kind, Error_Kind.None)
-	testing.expect(t, wait_idle(&r).kind == .None)
+	testing.expect_value(t, h3_pool_destroy(pool), nil)
+	testing.expect(t, wait_idle(&r) == nil)
 	shutdown(&r)
-	testing.expect(t, join(&r).kind == .None)
-	testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, join(&r) == nil)
+	testing.expect(t, destroy(&r) == nil)
 }

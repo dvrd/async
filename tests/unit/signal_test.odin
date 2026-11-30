@@ -58,7 +58,7 @@ prepared_signal_group_survives_all_three_real_target_retirement_paths :: proc(t:
 	for mode in 0 ..< 3 {
 		for _ in 0 ..< 24 {
 			runtime := new(async_runtime.Runtime, rt.heap_allocator())
-			assert(async_runtime.init(runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+			assert(async_runtime.init(runtime, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 			completed: sync.Sema
 			runs, callbacks, frees := 0, 0, 0
 			owner := new(Prepared_Group_Owner, rt.heap_allocator())
@@ -87,21 +87,21 @@ prepared_signal_group_survives_all_three_real_target_retirement_paths :: proc(t:
 
 			testing.expect_value(t, intrinsics.atomic_load(&runs), 0)
 			members := [1]^async_runtime.Task{&owner.task}
-			assert(async_runtime.register_group(runtime, members[:]).kind == .None)
+			assert(async_runtime.register_group(runtime, members[:]) == nil)
 
 			if mode == 0 {
-				assert(async_runtime.start(runtime).kind == .None)
+				assert(async_runtime.start(runtime) == nil)
 				assert(sync.sema_wait_with_timeout(&completed, 2 * time.Second))
-				assert(async_runtime.destroy(runtime).kind == .None)
+				assert(async_runtime.destroy(runtime) == nil)
 			} else if mode == 1 {
-				assert(async_runtime.retire_group_unstarted(runtime, members[:]).kind == .None)
+				assert(async_runtime.retire_group_unstarted(runtime, members[:]) == nil)
 				testing.expect_value(t, intrinsics.atomic_load(&callbacks), 0)
 				prepared_group_dispose(owner, false)
-				assert(async_runtime.destroy(runtime).kind == .None)
+				assert(async_runtime.destroy(runtime) == nil)
 			} else {
 				// Existing destroy invokes on_done synchronously, without ever running
 				// resume/on_cancel, in contrast to explicit no-callback ownership return.
-				assert(async_runtime.destroy(runtime).kind == .None)
+				assert(async_runtime.destroy(runtime) == nil)
 				assert(sync.sema_wait_with_timeout(&completed, time.Second))
 			}
 
@@ -128,7 +128,7 @@ prepared_signal_group_survives_all_three_real_target_retirement_paths :: proc(t:
 @(test)
 prepared_signals_remain_caller_owned_after_atomic_group_rejection :: proc(t: ^testing.T) {
 	runtime: async_runtime.Runtime
-	assert(async_runtime.init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(async_runtime.init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	callbacks := 0
 	tasks := [2]async_runtime.Task {
 		{
@@ -153,7 +153,7 @@ prepared_signals_remain_caller_owned_after_atomic_group_rejection :: proc(t: ^te
 		testing.expect(t, !signal_wake(value))
 	}
 
-	testing.expect_value(t, async_runtime.register_group(&runtime, members[:]).kind, .Capacity)
+	testing.expect_value(t, async_runtime.register_group(&runtime, members[:]), .Capacity)
 
 	for notice in notices {
 		testing.expect(t, !signal_wake(notice))
@@ -164,7 +164,7 @@ prepared_signals_remain_caller_owned_after_atomic_group_rejection :: proc(t: ^te
 		signal_release(&notice)
 	}
 
-	assert(async_runtime.destroy(&runtime).kind == .None)
+	assert(async_runtime.destroy(&runtime) == nil)
 	testing.expect_value(t, callbacks, 0)
 
 	for task in tasks {
@@ -181,7 +181,7 @@ prepared_signal_wake_before_suspension_and_repeated_detach_stay_compatible :: pr
 	}
 
 	runtime: async_runtime.Runtime
-	assert(async_runtime.init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(async_runtime.init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	state: Signal_State
 	state.task = {
 		data = &state,
@@ -206,15 +206,15 @@ prepared_signal_wake_before_suspension_and_repeated_detach_stay_compatible :: pr
 	state.notice = value
 	testing.expect(t, !signal_wake(value))
 	members := [1]^async_runtime.Task{&state.task}
-	assert(async_runtime.register_group(&runtime, members[:]).kind == .None)
+	assert(async_runtime.register_group(&runtime, members[:]) == nil)
 	assert(signal_wake(value))
-	assert(async_runtime.start(&runtime).kind == .None)
-	assert(async_runtime.wait_idle(&runtime).kind == .None)
+	assert(async_runtime.start(&runtime) == nil)
+	assert(async_runtime.wait_idle(&runtime) == nil)
 	testing.expect_value(t, state.calls, 2)
 	testing.expect_value(t, intrinsics.atomic_load(&state.done), 1)
 	signal_detach(value)
 	signal_detach(value)
 	testing.expect(t, !signal_wake(value))
 	signal_release(&state.notice)
-	assert(async_runtime.destroy(&runtime).kind == .None)
+	assert(async_runtime.destroy(&runtime) == nil)
 }

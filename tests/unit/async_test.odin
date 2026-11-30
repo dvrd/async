@@ -21,13 +21,13 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	// runtime.odin
 	r: Runtime
 	runtime_view: ^rt.Runtime = &r
-	testing.expect(t, init(runtime_view, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	testing.expect(t, init(runtime_view, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	deadline: rt.Deadline = deadline_after(&r, time.Second)
 	testing.expect(t, deadline.epoch == r.epoch)
 	testing.expect(t, DEFAULT_CONFIG == rt.DEFAULT_CONFIG)
 	result: rt.Resume_Result = Resume_Result.Done
 	testing.expect(t, result == .Done)
-	testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, destroy(&r) == nil)
 
 	state: rt.Task_State = Task_State.Done
 	testing.expect(t, state == .Done)
@@ -49,8 +49,8 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	datagram: rt.Datagram_Socket = Datagram_Socket{}
 	probe: rt.Stream_Probe = Stream_Probe.Empty
 	testing.expect(t, probe == .Empty)
-	testing.expect(t, close(socket).kind == .Closed)
-	testing.expect(t, close(datagram).kind == .Closed)
+	testing.expect(t, close(socket) == General_Error.Closed)
+	testing.expect(t, close(datagram) == General_Error.Closed)
 	_ = rt.read == read
 	_ = rt.write == write
 	_ = rt.wait_datagram == wait_datagram
@@ -136,7 +136,9 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 
 	chunk: owned_api.Chunk = Owned_Chunk{}
 	testing.expect(t, !owned_valid(&chunk))
-	owned_failure: owned_api.Error = Owned_Error{}
+	owned_failure: owned_api.Error = Owned_Chunk_Error{}
+	owned_cause: owned_api.Owned_Error = Owned_Error.Limit_Exceeded
+	_ = owned_cause
 	_ = owned_failure
 	_ = owned_api.allocate == owned_allocate
 	_ = owned_api.copy_bounded == owned_copy_bounded
@@ -177,7 +179,7 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	request: http_api.Request = HTTP_Request{method = HTTP_Method.GET, url = "https://example.invalid/"}
 	header: http_api.Header = HTTP_Header{"accept", "*/*"}
 	head: http_api.Response_Head = HTTP_Response_Head{status = 204}
-	failure: http_api.Error = HTTP_General_Error.Invalid_URL
+	failure: http_api.Error = HTTP_Parse_Error(HTTP_Error.Invalid_URL)
 	url, parse_error := http_url_parse(request.url)
 	testing.expect(t, parse_error == nil && url.secure && url.host == "example.invalid")
 	alias: http_api.URL = HTTP_URL(url)
@@ -189,12 +191,12 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	x: Exchange_Body = Exchange_Body{}
 	state: Exchange_State = Exchange_State.Uninitialized
 	config: Exchange_Config = Exchange_Config{}
-	error: Exchange_Error = Exchange_Error{kind = Exchange_Error_Kind.None}
+	error: Error = nil
 	submitted: Exchange_Submit_Result = Exchange_Submit_Result.Accepted
 	_, _, _, _ = state, config, error, submitted
-	testing.expect(t, exchange_init(&x, .GET).kind == .None)
-	testing.expect(t, exchange_respond(&x, {status = 200, content_length = 0}).kind == .None)
-	testing.expect(t, exchange_finish(&x).kind == .None)
+	testing.expect(t, exchange_init(&x, .GET) == nil)
+	testing.expect(t, exchange_respond(&x, {status = 200, content_length = 0}) == nil)
+	testing.expect(t, exchange_finish(&x) == nil)
 	_, committed := exchange_head(&x)
 	testing.expect(t, committed)
 	exchange_destroy(&x)
@@ -274,20 +276,20 @@ root_aliases_the_coding_http2_http3_and_quic_names :: proc(t: ^testing.T) {
 	_ = quic_api.reset_secrets_destroy == quic_reset_secrets_destroy
 }
 
-// The protocol errors that H2_Failure, H3_Failure, WS_Close, WS_Refusal and
-// ws_dial_failure carry have root names.
+// The protocol causes the *_failure procedures, WS_Close and WS_Refusal
+// report have root names, and each is a variant of the root's Error.
 @(test)
 root_names_the_protocol_errors_of_its_failures :: proc(t: ^testing.T) {
-	engine: http2_api.Error = H2_Engine_Error{}
-	h2: H2_Failure = {engine = engine}
+	engine: http2_api.HTTP2_Error = HTTP2_Error.Closed
+	code: http2_api.Error_Code = H2_Error_Code.Protocol_Error
+	h2: Error = engine
 	client: http3_api.Client_Error = H3_Client_Error(0)
-	h3: H3_Failure = {client = client}
 	frame: websocket_api.Frame_Error = WS_Frame_Error(0)
 	message: websocket_api.Error = WS_Error(WS_Message_Error.None)
 	upgrade: websocket_api.Upgrade_Error = WS_Upgrade_Error(0)
 	closed: WS_Close = {frame = frame, message = message, upgrade = upgrade}
 	refusal: WS_Refusal = {upgrade = upgrade}
-	_ = h2
-	testing.expect(t, h3.client == client)
+	testing.expect(t, h2 == HTTP2_Error.Closed && Error(code) == H2_Error_Code.Protocol_Error)
+	testing.expect(t, client == .None)
 	testing.expect(t, closed.frame == frame && closed.upgrade == upgrade && refusal.upgrade == upgrade)
 }

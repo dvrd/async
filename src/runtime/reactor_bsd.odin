@@ -99,7 +99,7 @@ reactor_kevent :: proc(
 			}
 
 			if err != nil {
-				return 0, {kind = .System_Error, system_code = i32(err)}
+				return 0, Platform_Error(i32(err))
 			}
 			return int(n), {}
 		}

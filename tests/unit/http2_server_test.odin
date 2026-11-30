@@ -163,8 +163,8 @@ h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 @(test)
 h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 	handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
 		return .Done
 	}
@@ -174,12 +174,12 @@ h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	}
 	stream: Stream
 
-	testing.expect_value(t, h2_server_begin(nil, &task, &stream, {}, handler, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_server_begin(&s, nil, &stream, {}, handler, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_server_begin(&s, &task, nil, {}, handler, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, nil, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(nil, &task, &stream, {}, handler, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, nil, &stream, {}, handler, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, nil, {}, handler, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, nil, nil), General_Error.Invalid_Config)
 	// The test thread runs no task.
-	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil).kind, Error_Kind.Wrong_Task)
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil), General_Error.Wrong_Task)
 }
 
 // Calls on a server or tunnel that was never begun fail without touching
@@ -189,11 +189,11 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	s: H2_Server
 	buffer: [4]u8
 	_, read := h2_request_read(&s, {}, buffer[:])
-	testing.expect_value(t, read.kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, h2_respond(&s, {}, nil).kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, h2_respond_trailers(&s, {}, nil).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, read, General_Error.Not_Initialized)
+	testing.expect_value(t, h2_respond(&s, {}, nil), General_Error.Not_Initialized)
+	testing.expect_value(t, h2_respond_trailers(&s, {}, nil), General_Error.Not_Initialized)
 	tunnel: H2_Tunnel
-	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel), General_Error.Not_Initialized)
 	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
@@ -201,10 +201,10 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	h2_server_destroy(&s)
 
 	_, tunnel_read := h2_tunnel_read(&tunnel, buffer[:])
-	testing.expect_value(t, tunnel_read.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, tunnel_read, General_Error.Not_Initialized)
 	_, tunnel_write := h2_tunnel_write(&tunnel, buffer[:])
-	testing.expect_value(t, tunnel_write.kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, h2_tunnel_finish(&tunnel).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, tunnel_write, General_Error.Not_Initialized)
+	testing.expect_value(t, h2_tunnel_finish(&tunnel), General_Error.Not_Initialized)
 	testing.expect_value(t, h2_tunnel_writable(&tunnel), 0)
 	bytes, fin := h2_tunnel_readable(&tunnel)
 	testing.expect(t, bytes == 0 && !fin)
@@ -228,7 +228,7 @@ h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
 @(test)
 h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	s := new(H2_Server)
 	defer free(s)
@@ -290,8 +290,8 @@ h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
 @(test)
 h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 
 	Seen :: struct {
 		steps: int,
@@ -413,7 +413,7 @@ h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 		p.flag = state.remote_reset
 		d.tunnels = nil
 	})
-	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect_value(t, error, General_Error.Closed)
 	testing.expect(t, !peer, "not marked as the peer's reset")
 }
 
@@ -742,8 +742,8 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	CHUNK :: 16384
 	heap := runtime.heap_allocator()
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 
 	s := new(H2_Server)
 	defer free(s)
@@ -848,12 +848,12 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	for i in 0 ..< STREAMS {
 		x := new(Exchange_Body, heap)
 		exchanges[i] = x
-		assert(exchange_init(x, .GET, {}, heap).kind == .None)
-		assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}).kind == .None)
+		assert(exchange_init(x, .GET, {}, heap) == nil)
+		assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}) == nil)
 		chunk, made := owned.copy_bounded(body, 2 * CHUNK, heap)
 		assert(made == nil)
 		assert(exchange_submit(x, &chunk) == .Accepted)
-		assert(exchange_finish(x).kind == .None)
+		assert(exchange_finish(x) == nil)
 		st := new(H2_Server_Stream, heap)
 		st.handle = handles[i]
 		st.exchange = x
@@ -954,8 +954,8 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 
 		trailers := []http.Header{{"x-checksum", "a value longer than the sixteen bytes the scope allows"}}
 		p.error = h2_respond_trailers(&s, {_handle = st.handle}, trailers)
-		p.flag = h2_server_failure(&s).budget == .Limit_Exceeded
+		p.flag = h2_server_failure(&s) == Budget_Scope_Error.Limit_Exceeded
 	})
-	testing.expect_value(t, error.kind, Error_Kind.Capacity)
+	testing.expect_value(t, error, General_Error.Capacity)
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
 }

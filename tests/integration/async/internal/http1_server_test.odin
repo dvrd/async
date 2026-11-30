@@ -110,9 +110,9 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.stream_total > 0 {
 		if !f.streaming {
 			f.streaming = true
-			assert(exchange_init(&f.x, .GET, {max_body_bytes = i64(f.stream_total)}).kind == .None)
-			assert(exchange_respond(&f.x, {status = 200, content_length = i64(f.stream_total)}).kind == .None)
-			assert(h1_respond(c, &f.x).kind == .None)
+			assert(exchange_init(&f.x, .GET, {max_body_bytes = i64(f.stream_total)}) == nil)
+			assert(exchange_respond(&f.x, {status = 200, content_length = i64(f.stream_total)}) == nil)
+			assert(h1_respond(c, &f.x) == nil)
 		}
 		for f.streamed < f.stream_total {
 			size := min(16 << 10, f.stream_total - f.streamed)
@@ -130,7 +130,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.in_request = false
 			return .Done
 		}
-		assert(exchange_finish(&f.x).kind == .None)
+		assert(exchange_finish(&f.x) == nil)
 		f.in_request = false
 		return .Done
 	}
@@ -140,7 +140,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		request.user = f
 		producer, error := h1_request_defer(c)
 		f.defer_error = error
-		if error.kind == .None {
+		if error == nil {
 			_ = deferred_producer_complete(&producer)
 			deferred_producer_release(&producer)
 			return .Waiting
@@ -152,13 +152,13 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if (f.read_body || f.echo) && !f.body_read {
 		for {
 			n, error := h1_request_read(c, f.received[f.received_n:])
-			#partial switch error.kind {
-			case .None:
+			switch error {
+			case nil:
 				f.received_n += n
 				continue
 			case .Pending:
 				return .Waiting
-			case .Peer_Closed:
+			case General_Error.Peer_Closed:
 				f.body_read = true
 			case:
 				f.read_error = error
@@ -177,15 +177,15 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	method := http.Method.HEAD if request.method == "HEAD" else .GET
 	body := string(f.received[:f.received_n]) if f.echo else f.body
 	length := i64(len(body)) if f.length == -2 else f.length
-	assert(exchange_init(&f.x, method).kind == .None)
-	assert(exchange_respond(&f.x, {status = f.status, headers = f.headers, content_length = length}).kind == .None)
+	assert(exchange_init(&f.x, method) == nil)
+	assert(exchange_respond(&f.x, {status = f.status, headers = f.headers, content_length = length}) == nil)
 	if len(body) > 0 && http.response_body_allowed(f.status, request.method) {
 		chunk, error := owned.copy_bounded(transmute([]u8)body, len(body))
 		assert(error == nil)
 		assert(exchange_submit(&f.x, &chunk) == .Accepted)
 	}
-	assert(exchange_finish(&f.x).kind == .None)
-	assert(h1_respond(c, &f.x).kind == .None)
+	assert(exchange_finish(&f.x) == nil)
+	assert(h1_respond(c, &f.x) == nil)
 
 	return .Done
 }
@@ -196,12 +196,12 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 
 	switch f.step {
 	case .Begin:
-		if error := accept_tcp(&f.stream, &f.task, f.socket, {}); error.kind != .None {
+		if error := accept_tcp(&f.stream, &f.task, f.socket, {}); error != nil {
 			f.begin_error = error
 			f.step = .Finished
 			return .Done
 		}
-		if error := h1_server_begin(&f.conn, &f.task, &f.stream, f.config, fixture_handler, f); error.kind != .None {
+		if error := h1_server_begin(&f.conn, &f.task, &f.stream, f.config, fixture_handler, f); error != nil {
 			f.begin_error = error
 			stream_abort(&f.stream)
 			stream_destroy(&f.stream)
@@ -215,8 +215,7 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 		if result != .Done {
 			return result
 		}
-		ended := h1_server_failure(&f.conn)
-		f.failure, f.ended, f.ended_budget = ended.http, ended.error, ended.budget
+		f.failure, f.ended, f.ended_budget = f.conn._failure, f.conn._error, f.conn._budget_failure
 		f.stats = h1_server_stats(&f.conn)
 		if up, ok := h1_server_detach(&f.conn); ok {
 			f.upgraded = up.stream == &f.stream
@@ -269,10 +268,10 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 		},
 		on_done   = proc(data: rawptr) {sync.post(&(cast(^Fixture)data).finished)},
 	}
-	assert(register(r, &f.task).kind == .None)
-	adopted: Error
+	assert(register(r, &f.task) == nil)
+	adopted: Runtime_Error
 	f.socket, adopted = adopt(r, &f.task, accepted)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(wake(r, &f.task))
 
 	return client
@@ -282,17 +281,17 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 with_server :: proc(t: ^testing.T, f: ^Fixture, exchange_bytes: proc(t: ^testing.T, client: net.TCP_Socket)) {
 	r := new(Runtime, runtime.heap_allocator())
 	defer free(r, runtime.heap_allocator())
-	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}).kind == .None)
-	assert(start(r).kind == .None)
+	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(r) == nil)
 	client := fixture_start(f, r)
 	exchange_bytes(t, client)
 	net.close(client)
 	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second))
-	testing.expect_value(t, f.begin_error.kind, Error_Kind.None)
-	testing.expect_value(t, wait_idle(r).kind, Error_Kind.None)
+	testing.expect_value(t, f.begin_error, nil)
+	testing.expect_value(t, wait_idle(r), nil)
 	shutdown(r)
-	testing.expect_value(t, join(r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(r).kind, Error_Kind.None)
+	testing.expect_value(t, join(r), nil)
+	testing.expect_value(t, destroy(r), nil)
 }
 
 @(private = "file")
@@ -483,7 +482,7 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 	cases := []struct {
 		request:  string,
 		response: string,
-		failure:  http.HTTP_Error,
+		failure:  http.Error,
 	} {
 		{
 			"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
@@ -538,11 +537,11 @@ h1_server_bad_chunk_answers_400 :: proc(t: ^testing.T) {
 			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 		)
 	})
-	testing.expect_value(t, f.read_error.kind, Error_Kind.Network_Error)
+	testing.expect_value(t, f.read_error, protocol_failed())
 	testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Chunk)
 	// h1_server_failure keeps the Error with its cause, not only the HTTP
 	// detail (docs/errors.md, section 2).
-	testing.expect_value(t, f.ended, Error{kind = .Network_Error, network_cause = net.Connection_Error.Protocol_Failed})
+	testing.expect_value(t, f.ended, net.Network_Error(net.Connection_Error.Protocol_Failed))
 }
 
 // A 101 hands the Stream back with the bytes that followed the request.
@@ -601,7 +600,7 @@ h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 		for !sync.atomic_load(&fixture.holding) {
 			time.sleep(time.Millisecond)
 		}
-		testing.expect_value(t, cancel(fixture.r, &fixture.task).kind, Error_Kind.None)
+		testing.expect_value(t, cancel(fixture.r, &fixture.task), nil)
 		buffer: [16]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 	})
@@ -661,7 +660,7 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
-	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.ended, General_Error.Timeout)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 	testing.expect_value(t, f.requests, 0)
 }
@@ -685,9 +684,9 @@ h1_server_body_timeout_fails_the_read :: proc(t: ^testing.T) {
 		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
-	testing.expect_value(t, f.read_error.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.read_error, General_Error.Timeout)
 	testing.expect_value(t, f.received_n, 3)
-	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.ended, General_Error.Timeout)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
@@ -710,7 +709,7 @@ h1_server_write_timeout_ends_the_connection :: proc(t: ^testing.T) {
 		elapsed = wait_for_server_end(fixture, start, 5 * time.Second)
 	})
 	testing.expectf(t, elapsed >= 150 * time.Millisecond && elapsed < 3 * time.Second, "ended after %v", elapsed)
-	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.ended, General_Error.Timeout)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
@@ -746,8 +745,8 @@ h1_server_min_transfer_rate_cuts_a_trickle :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, sent < 100, "the server never cut the trickle: %d bytes sent", sent)
 	testing.expectf(t, elapsed >= 200 * time.Millisecond && elapsed < 3 * time.Second, "cut after %v", elapsed)
-	testing.expect_value(t, f.read_error.kind, Error_Kind.Timeout)
-	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
+	testing.expect_value(t, f.read_error, General_Error.Timeout)
+	testing.expect_value(t, f.ended, General_Error.Timeout)
 }
 
 // h1_server_shutdown with a request in flight lets the request finish: the
@@ -781,7 +780,7 @@ h1_server_shutdown_lets_an_open_request_finish :: proc(t: ^testing.T) {
 		testing.expectf(t, got[len(got) - 2:] == "ok", "got %q", got)
 	})
 	testing.expect(t, elapsed < 5 * time.Second, "the request waited for the deadline")
-	testing.expect_value(t, f.ended.kind, Error_Kind.None)
+	testing.expect_value(t, f.ended, nil)
 	testing.expect_value(t, f.failure, nil)
 	testing.expect_value(t, f.stats.requests, u64(1))
 	testing.expect(t, !f.closed_seen, "a request that finished before the shutdown gets no closed call")
@@ -799,11 +798,11 @@ h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
 		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
 	})
-	testing.expect_value(t, f.defer_error.kind, Error_Kind.None)
+	testing.expect_value(t, f.defer_error, nil)
 	testing.expect(t, f.user_kept, "request.user kept between calls")
 	testing.expect(t, !f.closed_seen, "a request that ended normally gets no closed call")
 	_, refused := h1_request_defer(&f.conn)
-	testing.expect_value(t, refused.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, refused, General_Error.Not_Initialized)
 }
 
 // A request whose handler returned .Done is finished: the connection closing
@@ -884,7 +883,7 @@ h1_server_request_budget_refusal_names_its_cause :: proc(t: ^testing.T) {
 		expect_bytes(t, client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	})
 	testing.expect_value(t, f.requests, 0)
-	testing.expect_value(t, f.ended.kind, Error_Kind.Capacity)
+	testing.expect_value(t, f.ended, General_Error.Capacity)
 	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
@@ -911,8 +910,8 @@ h1_server_stats_while_serving :: proc(t: ^testing.T) {
 	poll.conn = &f.conn
 	r := new(Runtime, heap)
 	defer free(r, heap)
-	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}).kind == .None)
-	assert(start(r).kind == .None)
+	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(r) == nil)
 	client := fixture_start(f, r)
 	// The first answer shows the connection began: stats is for a begun
 	// connection, and its begin writes the whole record.
@@ -943,8 +942,8 @@ h1_server_stats_while_serving :: proc(t: ^testing.T) {
 	testing.expect_value(t, strings.count(got, "HTTP/1.1 200 OK"), 2)
 	testing.expect_value(t, f.stats.requests, u64(3))
 	testing.expect(t, poll.seen <= 3 && !poll.decreased, "the reader saw the count grow to at most 3")
-	testing.expect_value(t, wait_idle(r).kind, Error_Kind.None)
+	testing.expect_value(t, wait_idle(r), nil)
 	shutdown(r)
-	testing.expect_value(t, join(r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(r).kind, Error_Kind.None)
+	testing.expect_value(t, join(r), nil)
+	testing.expect_value(t, destroy(r), nil)
 }

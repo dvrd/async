@@ -96,9 +96,9 @@ Body_Encoder_Config :: struct {
 //     for consumed < len(input) {
 //         consumed += body_encoder_write(&e, input[consumed:])
 //         n := body_encoder_pull(&e, buffer[:]) // send buffer[:n]
-//         if body_encoder_failure(&e).kind != .None do break
+//         if body_encoder_failure(&e) != nil do break
 //     }
-//     for body_encoder_finish(&e).kind == .Pending { pull }
+//     for body_encoder_finish(&e) == .Pending { pull }
 //     for body_encoder_pending(&e) > 0 { pull }
 //
 // A write takes nothing while output waits to be pulled. Not thread-safe; one
@@ -116,13 +116,13 @@ Body_Encoder :: struct {
 // allocated. Any other failure leaves e zero.
 body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Error {
 	if e == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if e._gzip != nil || e._brotli != nil {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	if config.max_output < 0 || config.gzip_level < 0 || config.gzip_level > 10 {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	e^ = {}
 	allocator := config.allocator
@@ -133,7 +133,7 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	case .Gzip:
 		encoder, allocation := new(compress_api.Deflate_Encoder, allocator)
 		if allocation != nil || encoder == nil {
-			return {kind = .Allocation_Failed, allocation_cause = allocation}
+			return allocation
 		}
 		level := deflate.Deflate_Level(CODING_DEFAULT_GZIP_LEVEL)
 		if config.gzip_level > 0 {
@@ -148,12 +148,12 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	case .Brotli:
 		encoder, allocation := new(compress_api.Brotli_Stream_Encoder, allocator)
 		if allocation != nil || encoder == nil {
-			return {kind = .Allocation_Failed, allocation_cause = allocation}
+			return allocation
 		}
 		compress_api.brotli_stream_reset(encoder, config.max_output)
 		e._brotli = encoder
 	case .Identity:
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	e._coding, e._allocator = config.coding, allocator
 	return {}
@@ -208,7 +208,7 @@ body_encoder_pending :: proc(e: ^Body_Encoder) -> int {
 // encoder that was never initialized.
 body_encoder_finish :: proc(e: ^Body_Encoder) -> Error {
 	if e == nil || (e._gzip == nil && e._brotli == nil) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	finished := false
 	switch {
@@ -220,11 +220,11 @@ body_encoder_finish :: proc(e: ^Body_Encoder) -> Error {
 	if finished {
 		return {}
 	}
-	if failure := body_encoder_failure(e); failure.kind != .None {
+	if failure := body_encoder_failure(e); failure != nil {
 		return failure
 	}
 
-	return {kind = .Pending}
+	return .Pending
 }
 
 // body_encoder_finish has succeeded; output may still be pending.
@@ -247,12 +247,12 @@ body_encoder_finished :: proc(e: ^Body_Encoder) -> bool {
 // initialized.
 body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 	if e == nil || (e._gzip == nil && e._brotli == nil) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	switch {
 	case e._gzip != nil:
 		if compress_api.deflate_encoder_overflow(e._gzip) {
-			return {kind = .Capacity}
+			return .Capacity
 		}
 		if failure := compress_api.deflate_encoder_error(e._gzip); failure != nil {
 			return coding_deflate_error(failure)
@@ -260,7 +260,7 @@ body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 	case e._brotli != nil:
 		// The stream encoder's only failure is its max_output.
 		if compress_api.brotli_stream_overflow(e._brotli) {
-			return {kind = .Capacity}
+			return .Capacity
 		}
 	}
 
@@ -272,7 +272,7 @@ body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 @(private)
 coding_deflate_error :: proc(failure: deflate.Error) -> Error {
 	if allocation, ok := failure.(runtime.Allocator_Error); ok {
-		return {kind = .Allocation_Failed, allocation_cause = allocation}
+		return allocation
 	}
 
 	return internal_fault()
@@ -341,13 +341,13 @@ Body_Decoder :: struct {
 // leaves d zero.
 body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Error {
 	if d == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if d._initialized {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	if config.max_encoded_bytes < 0 || config.max_decoded_bytes < 0 {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	d^ = {}
 	window := config.brotli_window
@@ -355,7 +355,7 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 		window = BODY_DECODER_BROTLI_WINDOW
 	}
 	if config.coding == .Brotli && (window < compress_api.BROTLI_DECODER_WINDOW_MIN || window > compress_api.BROTLI_DECODER_WINDOW_MAX) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	allocator := config.allocator
 	if allocator.procedure == nil {
@@ -372,29 +372,29 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 	case .Gzip:
 		decoder, allocation := new(compress_api.Gzip_Decoder, allocator)
 		if allocation != nil || decoder == nil {
-			return {kind = .Allocation_Failed, allocation_cause = allocation}
+			return allocation if allocation != nil else mem.Allocator_Error.Out_Of_Memory
 		}
 		gzip := compress_api.GZIP_DECODER_DEFAULT_CONFIG
 		gzip.max_encoded_bytes, gzip.max_decoded_bytes = max_encoded, max_decoded
 		if failure := compress_api.inflate_gzip_decoder_init(decoder, gzip); failure != .None {
 			free(decoder, allocator)
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		}
 		d._gzip = decoder
 	case .Brotli:
 		decoder, allocation := new(compress_api.Brotli_Decoder, allocator)
 		if allocation != nil || decoder == nil {
-			return {kind = .Allocation_Failed, allocation_cause = allocation}
+			return allocation if allocation != nil else mem.Allocator_Error.Out_Of_Memory
 		}
 		history, history_error := make([]u8, window, allocator)
 		if history_error != nil || raw_data(history) == nil {
 			free(decoder, allocator)
-			return {kind = .Allocation_Failed, allocation_cause = history_error}
+			return history_error if history_error != nil else mem.Allocator_Error.Out_Of_Memory
 		}
 		if failure := compress_api.brotli_decoder_init(decoder, history, max_encoded, max_decoded, allocator); failure != .None {
 			delete(history, allocator)
 			free(decoder, allocator)
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		}
 		d._brotli, d._window = decoder, history
 	case .Identity:

@@ -99,7 +99,7 @@ client_fallback_follows_surfs_rule :: proc(t: ^testing.T) {
 @(test)
 client_h3_gets_half_the_deadline :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	now := deadline_after(&r, 0)
 	half := client_h3_deadline(&r, deadline_after(&r, 10 * time.Second))
@@ -116,7 +116,7 @@ client_h3_gets_half_the_deadline :: proc(t: ^testing.T) {
 @(test)
 client_tcp_gets_the_default_deadline :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	config := Client_Config {
 		dial = {host = "127.0.0.1", port = 80},
@@ -168,7 +168,7 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	defer delete(c._exchanges)
 	defer delete(c._conns)
 
-	testing.expect_value(t, client_dial_more(&c).kind, Error_Kind.None)
+	testing.expect_value(t, client_dial_more(&c), nil)
 	testing.expect_value(t, len(c._conns), 1)
 
 	// An HTTP/2 connection that takes new streams (a draining one does not
@@ -176,7 +176,7 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	dialing.state = .H2
 	dialing.h2._driver.engine_ready = true
 	testing.expect(t, h2_client_open_allowed(&dialing.h2))
-	testing.expect_value(t, client_dial_more(&c).kind, Error_Kind.None)
+	testing.expect_value(t, client_dial_more(&c), nil)
 	testing.expect_value(t, len(c._conns), 1)
 
 	busy := Client_Connection {
@@ -185,7 +185,7 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	dialing.state = .Busy
 	c._known = true
 	append(&c._conns, &busy)
-	testing.expect_value(t, client_dial_more(&c).kind, Error_Kind.None)
+	testing.expect_value(t, client_dial_more(&c), nil)
 	testing.expect_value(t, len(c._conns), 2)
 }
 
@@ -213,7 +213,7 @@ client_h1_wait_fails_the_exchange_when_its_wait_fails :: proc(t: ^testing.T) {
 		p.error = h1._error
 	})
 	testing.expectf(t, yields <= 1, "yielded %d times", yields)
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
 }
 
 // client_exchange_destroy from a task that does not run the client is a
@@ -251,7 +251,7 @@ Client_Refusal_Run :: struct {
 	request: HTTP_Request,
 	x:       Client_Exchange,
 	error:   Error,
-	http:    HTTP_Error,
+	http:    Error,
 	done:    sync.Sema,
 }
 
@@ -262,8 +262,8 @@ Client_Refusal_Run :: struct {
 client_refuses_websocket_urls :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	r: Runtime
-	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}).kind == .None)
-	assert(start(&r).kind == .None)
+	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(&r) == nil)
 
 	run := new(Client_Refusal_Run)
 	defer free(run)
@@ -275,15 +275,15 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 			c := &run.client
 			if !run.begun {
 				run.begun = true
-				assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = 80}, protocols = {.HTTP1}}).kind == .None)
+				assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = 80}, protocols = {.HTTP1}}) == nil)
 				for url in ([]string{"ws://127.0.0.1/", "wss://127.0.0.1/", "WS://127.0.0.1/"}) {
 					run.request = {
 						method = .GET,
 						url    = url,
 					}
 					run.error = client_exchange_begin(c, &run.x, &run.request)
-					run.http = client_exchange_failure(&run.x).http
-					if run.error.kind != .Invalid_Config || run.http != .Invalid_URL {
+					run.http = client_exchange_failure(&run.x)
+					if run.error != General_Error.Invalid_Config || run.http != .Invalid_URL {
 						break
 					}
 					client_exchange_destroy(&run.x)
@@ -302,18 +302,18 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 			sync.post(&run.done)
 		},
 	}
-	assert(spawn(&r, &run.task).kind == .None)
+	assert(spawn(&r, &run.task) == nil)
 	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
 	testing.expect(t, finished, "the client finished")
 	if !finished {
 		_ = cancel(&r, &run.task)
 		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
 	}
-	testing.expect_value(t, run.error.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, run.http, HTTP_General_Error.Invalid_URL)
+	testing.expect_value(t, run.error, General_Error.Invalid_Config)
+	testing.expect_value(t, run.http, HTTP_Error.Invalid_URL)
 
-	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
+	testing.expect_value(t, wait_idle(&r), nil)
 	shutdown(&r)
-	testing.expect_value(t, join(&r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(&r).kind, Error_Kind.None)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, destroy(&r), nil)
 }

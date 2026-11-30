@@ -51,8 +51,16 @@ finish_dns_connect :: rt.finish_dns_connect
 close_dns_connect :: rt.close_dns_connect
 
 // runtime/runtime.odin
-Error_Kind :: rt.Error_Kind
-Error :: rt.Error
+// The runtime's own causes, which are the facades' too: the root's Error
+// (errors.odin) holds them, so err == .Pending reads the same everywhere.
+General_Error :: rt.General_Error
+// A system call's error number (posix.Errno, linux.Errno).
+Platform_Error :: rt.Platform_Error
+// What the runtime's procedures below return (init, spawn, read, accept, ...):
+// a union of General_Error, net.Network_Error, mem.Allocator_Error and
+// Platform_Error. The root's Error holds every variant of it;
+// error_from_runtime converts one.
+Runtime_Error :: rt.Error
 Config :: rt.Config
 DEFAULT_CONFIG :: rt.DEFAULT_CONFIG
 Runtime :: rt.Runtime
@@ -236,11 +244,10 @@ scope_tree_close :: budget.scope_tree_close
 
 // owned/chunk.odin
 Owned_Chunk :: owned_api.Chunk
-// The package's Error union, and its one enum of causes (owned.Owned_Error).
-// A root <Prefix>_Error names a package's union; its own enum, already named
-// after the package, takes <Prefix>_General_Error here.
-Owned_Error :: owned_api.Error
-Owned_General_Error :: owned_api.Owned_Error
+// The package's causes (owned.Owned_Error), and the union its chunk
+// procedures return (owned.Error): an Owned_Error or an allocator's error.
+Owned_Error :: owned_api.Owned_Error
+Owned_Chunk_Error :: owned_api.Error
 owned_allocate :: owned_api.allocate
 owned_copy_bounded :: owned_api.copy_bounded
 owned_destroy :: owned_api.destroy
@@ -259,9 +266,11 @@ HTTP_Request :: http_api.Request
 HTTP_Header :: http_api.Header
 HTTP_Method :: http_api.Method
 HTTP_URL :: http_api.URL
-// The package's Error union (http.Error) and its own causes (http.HTTP_Error).
-HTTP_Error :: http_api.Error
-HTTP_General_Error :: http_api.HTTP_Error
+// The package's causes (http.HTTP_Error), a variant of the root's Error, and
+// the union http_url_parse and http_alt_svc_parse return (http.Error): an
+// HTTP_Error or an allocator's error.
+HTTP_Error :: http_api.HTTP_Error
+HTTP_Parse_Error :: http_api.Error
 HTTP_Response_Head :: http_api.Response_Head
 http_url_parse :: http_api.url_parse
 http_url_is_websocket :: http_api.url_is_websocket
@@ -294,16 +303,13 @@ coding_token :: http_api.content_coding_token
 // The engine's resource limits for one HTTP/2 connection (H2_Server_Config,
 // H2_Client_Config).
 H2_Limits :: http2_api.Limits
-// The engine's failure that H2_Failure.engine carries: a union whose variant
-// says where it came from. H2_General_Error is the engine's own refusal,
-// H2_Error_Code the RFC 9113 code of the peer's violation, Allocator_Error an
-// allocator's answer and Budget_Scope_Error a budget scope's refusal.
-H2_Engine_Error :: http2_api.Error
-// The engine's own errors (http2.HTTP2_Error): a bad argument, a call in the wrong state, a bound
-// of its own. Limit_Exceeded, Closed and Invalid_Config are also names of
-// Budget_Scope_Error: compare with them by their type (H2_General_Error.Closed).
-H2_General_Error :: http2_api.HTTP2_Error
-// The RFC 9113 error codes (section 7), as GOAWAY and RST_STREAM carry them.
+// The engine's own causes (http2.HTTP2_Error): a bad argument, a call in the
+// wrong state, a bound of its own. Both are variants of the root's Error.
+// Limit_Exceeded, Closed and Invalid_Config are also names of other variants:
+// compare with them by their type (HTTP2_Error.Closed).
+HTTP2_Error :: http2_api.HTTP2_Error
+// The RFC 9113 error codes (section 7): the code of the peer's violation the
+// engine found, and the code GOAWAY and RST_STREAM carry.
 H2_Error_Code :: http2_api.Error_Code
 
 // ---- http/v3 (shared:async/http/v3) ----
@@ -312,7 +318,9 @@ H2_Error_Code :: http2_api.Error_Code
 H3_Idle_Config :: http3_api.Idle_Config
 H3_Qpack_Config :: http3_api.Qpack_Config
 H3_Request_Phases :: http3_api.Request_Phase_Policy
-// The client failure that H3_Failure.client carries.
+// The HTTP/3 client's causes. The root reports each as the root's Error
+// (h3_exchange_failure), because Capacity and Peer_Reset are names of
+// General_Error too.
 H3_Client_Error :: http3_api.Client_Error
 
 // ---- quic (shared:async/quic) ----
@@ -332,14 +340,17 @@ quic_reset_secrets_rotate :: quic_api.reset_secrets_rotate
 quic_reset_secrets_destroy :: quic_api.reset_secrets_destroy
 
 // ---- compress (shared:async/compress) ----
-// A Body_Decoder step's result and failure (coding.odin).
+// A Body_Decoder step's result and failure (coding.odin). Coding_Decode_Error
+// is a variant of the root's Error.
 
 Coding_Decode_Result :: compress_api.Decode_Result
 Coding_Decode_Status :: compress_api.Decode_Status
 Coding_Decode_Error :: compress_api.Decode_Error
 
 // ---- websocket (shared:async/websocket) ----
-// The failures that WS_Close, WS_Refusal and ws_dial_failure carry.
+// The failures that WS_Close and WS_Refusal carry. WS_Upgrade_Error is a
+// variant of the root's Error (ws_dial_failure); WS_Error is the union
+// WS_Close.message holds.
 
 WS_Frame_Error :: websocket_api.Frame_Error
 WS_Error :: websocket_api.Error

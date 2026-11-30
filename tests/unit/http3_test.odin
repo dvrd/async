@@ -159,12 +159,12 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 		c = 'a'
 	}
 	fits := []http.Header{{"x", string(long)}}
-	testing.expect_value(t, h3_record_fields(&rec, fits, -1, 200, "", false).kind, Error_Kind.None)
+	testing.expect_value(t, h3_record_fields(&rec, fits, -1, 200, "", false), nil)
 	testing.expect(t, len(rec.fields) == 1 && rec.fields[0].value == string(long))
 	testing.expect(t, raw_data(rec.fields[0].value) != raw_data(long), "the value is copied")
 	kept := rec.fields
 	over := []http.Header{{"xy", string(long)}}
-	testing.expect_value(t, h3_record_fields(&rec, over, -1, 200, "", false).kind, Error_Kind.Capacity)
+	testing.expect_value(t, h3_record_fields(&rec, over, -1, 200, "", false), General_Error.Capacity)
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && len(rec.fields) == 1, "the record is unchanged")
 }
 
@@ -174,17 +174,17 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	l: H3_Listener
 	_, error := h3_request_read(&l, {}, nil)
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
 	x: Exchange_Body
-	testing.expect_value(t, h3_respond(&l, {}, &x).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, h3_respond(&l, {}, &x), General_Error.Not_Initialized)
 	_, error = h3_request_defer(&l, {})
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
 	tunnel: H3_Server_Tunnel
 	_, error = h3_tunnel_read(&tunnel, nil)
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
 	_, error = h3_tunnel_write(&tunnel, nil)
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, h3_tunnel_finish(&tunnel).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, h3_tunnel_finish(&tunnel), General_Error.Not_Initialized)
 	bytes, fin := h3_tunnel_readable(&tunnel)
 	testing.expect(t, bytes == 0 && !fin)
 	testing.expect_value(t, h3_tunnel_writable(&tunnel), 0)
@@ -198,14 +198,14 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	testing.expect(t, h3_request_trailers(&l, {}) == nil)
 
 	handler := proc(_: ^H3_Listener, _: ^H3_Request, _: rawptr) -> Resume_Result {return .Done}
-	testing.expect_value(t, h3_listener_begin(nil, nil, {}, handler, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, h3_listener_begin(nil, nil, {}, handler, nil), General_Error.Invalid_Config)
 	r: Runtime
-	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}).kind == .None)
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
 	defer destroy(&r)
 	task: Task
 	task.runtime = &r
-	testing.expect_value(t, h3_listener_begin(&l, &task, {}, nil, nil).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, h3_listener_begin(&l, &task, {}, handler, nil).kind, Error_Kind.Wrong_Task)
+	testing.expect_value(t, h3_listener_begin(&l, &task, {}, nil, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h3_listener_begin(&l, &task, {}, handler, nil), General_Error.Wrong_Task)
 	testing.expect(t, l._self == nil, "nothing kept")
 }
 
@@ -391,8 +391,8 @@ h3_end_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> R
 	c.runs += 1
 	if c.runs == c.answer_at {
 		headers := []http.Header{{"X-Note", H3_END_NOTE}}
-		if exchange_init(&c.x, .GET).kind == .None &&
-		   exchange_respond(&c.x, {status = 200, headers = headers, content_length = 4}).kind == .None {
+		if exchange_init(&c.x, .GET) == nil &&
+		   exchange_respond(&c.x, {status = 200, headers = headers, content_length = 4}) == nil {
 			c.lo = uintptr(raw_data(c.x._head_storage))
 			c.hi = c.lo + uintptr(len(c.x._head_storage))
 			c.respond = h3_respond(l, request.id, &c.x)
@@ -469,12 +469,12 @@ h3_answer_then_end :: proc(p: ^Wait_Probe, mode: H3_End_Mode, later: bool) {
 		// both before the capsule looks at the request again.
 		rec.dirty = true
 		h3_run_changed(l)
-		testing.expect(t, rec.answered && c.respond.kind == .None, "answered on the second run")
+		testing.expect(t, rec.answered && c.respond == nil, "answered on the second run")
 		rec.dirty = true
 		h3_run_changed(l)
 		status = h3_on_request(l, &r, &response)
 	}
-	testing.expect_value(t, c.respond.kind, Error_Kind.None)
+	testing.expect_value(t, c.respond, nil)
 	testing.expect(t, c.ended, "the exchange was ended")
 	testing.expect_value(t, c.runs, c.end_at)
 	testing.expect_value(t, status, http3.Response_Status.Failed)
@@ -561,7 +561,7 @@ h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
 		}
 		response: http3.Server_Response
 		testing.expect_value(t, h3_on_request(l, &r, &response), http3.Response_Status.Ready)
-		testing.expect_value(t, c.accept.kind, Error_Kind.None)
+		testing.expect_value(t, c.accept, nil)
 		testing.expect_value(t, len(response.headers), 1)
 		for field in response.headers {
 			at := uintptr(raw_data(field.value))
@@ -578,9 +578,9 @@ h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
 h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
 	_, error := h3_duplicate(net.UDP_Socket(-1))
 	when ODIN_OS == .Windows {
-		testing.expect_value(t, error.kind, Error_Kind.Unsupported)
+		testing.expect_value(t, error, General_Error.Unsupported)
 	} else {
-		testing.expect_value(t, error.kind, Error_Kind.System_Error)
-		testing.expect(t, error.system_code != 0, "the errno is kept")
+		code, system := error.(Platform_Error)
+		testing.expect(t, system && code != .NONE, "the errno is kept")
 	}
 }

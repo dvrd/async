@@ -14,22 +14,6 @@ Exchange_State :: enum {
 	Cancelled,
 	Failed,
 }
-Exchange_Error_Kind :: enum {
-	None,
-	Invalid_State,
-	Invalid_Config,
-	Invalid_Head,
-	Allocation_Failed,
-	Length_Mismatch,
-	Pending_Body,
-	Budget_Rejected,
-}
-Exchange_Error :: struct {
-	kind:       Exchange_Error_Kind,
-	protocol:   http.Error,
-	allocation: mem.Allocator_Error,
-	budget:     budget.Scope_Error,
-}
 Exchange_Submit_Result :: enum {
 	Accepted,
 	Backpressure,
@@ -63,7 +47,8 @@ Exchange_Body :: struct {
 	request_method:   http.Method,
 	response_status:  int,
 	produced_bytes:   i64,
-	failure:          http.Error,
+	// Why exchange_fail ended it: an HTTP_Error such as Invalid_Content_Length.
+	failure:          Error,
 	_config:          Exchange_Config,
 	_allocator:       mem.Allocator,
 	_head:            http.Response_Head,
@@ -78,13 +63,13 @@ Exchange_Body :: struct {
 	_admission_error: budget.Scope_Error,
 }
 
-exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exchange_Config = {}, allocator := context.allocator) -> Exchange_Error {
+exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exchange_Config = {}, allocator := context.allocator) -> Error {
 	if exchange == nil || exchange.state != .Uninitialized {
-		return {kind = .Invalid_State}
+		return .Wrong_Phase
 	}
 
 	if http.method_text(method) == "" || allocator.procedure == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	limits := config
@@ -116,12 +101,12 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 	   limits.max_header_bytes > http.MAX_HEADER_SIZE ||
 	   limits.max_headers < 0 ||
 	   limits.max_headers > http.MAX_HEADERS {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if limits.chunk_capacity > max(int) / size_of(owned.Chunk) ||
 	   limits.chunk_capacity > max(int) / size_of(budget.Lease) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	candidate := Exchange_Body {
@@ -131,14 +116,14 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 		_allocator     = allocator,
 	}
 
-	if error := exchange_prepare_resources(&candidate); error.kind != .None {
+	if error := exchange_prepare_resources(&candidate); error != nil {
 		exchange_release_storage(&candidate)
 		return error
 	}
 
 	slots, error := exchange_allocate_slice(&candidate, owned.Chunk, limits.chunk_capacity)
 
-	if error.kind != .None {
+	if error != nil {
 		exchange_release_storage(&candidate)
 		return error
 	}
@@ -152,7 +137,7 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 	if candidate._managed {
 		charges, allocation := exchange_allocate_slice(&candidate, budget.Lease, limits.chunk_capacity)
 
-		if allocation.kind != .None {
+		if allocation != nil {
 			exchange_release_storage(&candidate)
 			return allocation
 		}
@@ -168,13 +153,13 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 // Commit one final response head. Both header table and strings are copied into
 // bounded storage, so the application's request/header arena can end afterward.
 // Invalid input or allocation failure leaves exchange Awaiting_Head, unchanged.
-exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> Exchange_Error {
+exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> Error {
 	if exchange == nil || exchange.state != .Awaiting_Head {
-		return {kind = .Invalid_State}
+		return .Wrong_Phase
 	}
 
 	if head.status < 200 {
-		return {kind = .Invalid_Head, protocol = .Invalid_Status}
+		return HTTP_Error.Invalid_Status
 	}
 
 	// A 426 names the protocols it requires in Upgrade (RFC 9110 section
@@ -186,13 +171,13 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 		exchange._config.max_headers,
 		head.status == 426,
 	); error != nil {
-		return {kind = .Invalid_Head, protocol = error}
+		return http_cause(error)
 	}
 
 	body_allowed := http.response_body_allowed(head.status, http.method_text(exchange.request_method))
 
 	if body_allowed && head.content_length > exchange._config.max_body_bytes {
-		return {kind = .Invalid_Head, protocol = .Body_Oversized}
+		return HTTP_Error.Body_Oversized
 	}
 
 	// Validation has bounded the sum to max_header_bytes, before any allocation.
@@ -203,12 +188,12 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 	}
 
 	headers, header_error := exchange_allocate_slice(exchange, http.Header, len(head.headers))
-	if header_error.kind != .None {
+	if header_error != nil {
 		return header_error
 	}
 	storage, storage_error := exchange_allocate_slice(exchange, u8, bytes)
 
-	if storage_error.kind != .None {
+	if storage_error != nil {
 		delete(headers, exchange._allocator)
 		return storage_error
 	}
@@ -312,9 +297,9 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 
 // Production completion is distinct from transport completion. Retained chunks
 // are not released here; a consumer must explicitly release its final-use data.
-exchange_finish :: proc(exchange: ^Exchange_Body) -> Exchange_Error {
+exchange_finish :: proc(exchange: ^Exchange_Body) -> Error {
 	if exchange == nil {
-		return {kind = .Invalid_State}
+		return .Wrong_Phase
 	}
 
 	if exchange.state == .Finishing {
@@ -322,14 +307,14 @@ exchange_finish :: proc(exchange: ^Exchange_Body) -> Exchange_Error {
 	}
 
 	if exchange.state != .Producing {
-		return {kind = .Invalid_State}
+		return .Wrong_Phase
 	}
 
 	if exchange._body_allowed &&
 	   exchange._head.content_length >= 0 &&
 	   exchange.produced_bytes != exchange._head.content_length {
 		exchange_fail(exchange, .Invalid_Content_Length)
-		return {kind = .Length_Mismatch}
+		return HTTP_Error.Invalid_Content_Length
 	}
 
 	exchange.state = .Finishing
@@ -394,13 +379,13 @@ exchange_retained_bytes :: proc(exchange: ^Exchange_Body) -> int {
 
 // The driver calls exchange_complete only after consuming the head and finishing final
 // use of all chunks. This is not itself evidence of remote application delivery.
-exchange_complete :: proc(exchange: ^Exchange_Body) -> Exchange_Error {
+exchange_complete :: proc(exchange: ^Exchange_Body) -> Error {
 	if exchange == nil || exchange.state != .Finishing {
-		return {kind = .Invalid_State}
+		return .Wrong_Phase
 	}
 
 	if exchange._body.count != 0 {
-		return {kind = .Pending_Body}
+		return .Wrong_Phase
 	}
 
 	exchange.state = .Complete
@@ -418,7 +403,7 @@ exchange_cancel :: proc(exchange: ^Exchange_Body) -> bool {
 
 	return true
 }
-exchange_fail :: proc(exchange: ^Exchange_Body, reason: http.Error) -> bool {
+exchange_fail :: proc(exchange: ^Exchange_Body, reason: Error) -> bool {
 	if !exchange_active(exchange) || reason == nil {
 		return false
 	}
@@ -485,14 +470,14 @@ exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 Exchange_Backing :: budget.Chunk_Backing
 
 @(private)
-exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Exchange_Error {
+exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Error {
 	if item._config.scope == (budget.Scope{}) {
 		return {}
 	}
 	item._managed = true
 	lease, error := budget.reserve(item._config.scope, {streams = 1})
 	if error != .None {
-		return {kind = .Budget_Rejected, budget = error}
+		return error
 	}
 	item._stream = lease
 	// A managed allocator must already charge a scope covering the exchange's;
@@ -507,9 +492,9 @@ exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Exchange_Error {
 }
 
 @(private)
-exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) -> ([]T, Exchange_Error) {
+exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) -> ([]T, Error) {
 	if count < 0 || count > max(int) / size_of(T) {
-		return nil, {kind = .Invalid_Config}
+		return nil, General_Error.Invalid_Config
 	}
 
 	// A managed allocator reports the scope's refusal rather than Out_Of_Memory.
@@ -522,30 +507,30 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 }
 
 @(private)
-exchange_resource_error :: proc(error: budget.Error) -> Exchange_Error {
+exchange_resource_error :: proc(error: budget.Error) -> Error {
 	switch cause in error {
 	case budget.Scope_Error:
 		// A scope the caller configured wrongly is not a refusal, nor is the
 		// scope's own allocation.
 		#partial switch cause {
 		case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		case .Allocation_Failed:
-			return {kind = .Allocation_Failed}
+			return mem.Allocator_Error.Out_Of_Memory
 		}
-		return {kind = .Budget_Rejected, budget = cause}
+		return cause
 	case mem.Allocator_Error:
-		return {kind = .Allocation_Failed, allocation = cause}
+		return cause
 	case budget.Allocator_Error:
 		#partial switch cause {
 		case .Overflow:
-			return {kind = .Budget_Rejected, budget = .Overflow}
+			return Budget_Scope_Error.Overflow
 		case .Invalid_Config, .Invalid_Argument, .Invalid_Handle:
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		}
 	}
 
-	return {kind = .Allocation_Failed}
+	return mem.Allocator_Error.Out_Of_Memory
 }
 
 @(private)

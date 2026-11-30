@@ -34,7 +34,7 @@ client_test_site_spawn :: proc(t: ^testing.T, r: ^Runtime, site: ^Client_Test_Si
 					endpoint  = {net.IP4_Loopback, 0},
 					protocols = {.HTTP1},
 				}
-				assert(server_begin(&site.server, &site.task, config, site.handler, nil).kind == .None)
+				assert(server_begin(&site.server, &site.task, config, site.handler, nil) == nil)
 				site.port = server_port(&site.server)
 				sync.post(&site.ready)
 			}
@@ -49,7 +49,7 @@ client_test_site_spawn :: proc(t: ^testing.T, r: ^Runtime, site: ^Client_Test_Si
 			sync.post(&site.done)
 		},
 	}
-	assert(spawn(r, &site.task).kind == .None)
+	assert(spawn(r, &site.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 5 * time.Second), "the server began")
 }
 
@@ -69,13 +69,13 @@ client_test_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 	if a == nil {
 		a = new(Client_Test_Answer)
 		r.user = a
-		assert(response_exchange_init(w, &a.x).kind == .None)
-		assert(exchange_respond(&a.x, {status = 200, content_length = 2}).kind == .None)
+		assert(response_exchange_init(w, &a.x) == nil)
+		assert(exchange_respond(&a.x, {status = 200, content_length = 2}) == nil)
 		chunk, copied := owned.copy_bounded(transmute([]u8)string("ok"), 2)
 		assert(copied == nil)
 		assert(exchange_submit(&a.x, &chunk) == .Accepted)
-		assert(exchange_finish(&a.x).kind == .None)
-		assert(response_send(w, &a.x).kind == .None)
+		assert(exchange_finish(&a.x) == nil)
+		assert(response_send(w, &a.x) == nil)
 	}
 
 	return .Waiting
@@ -103,27 +103,27 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 	c := &run.client
 	if !run.begun {
 		run.begun = true
-		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}}).kind == .None)
+		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}}) == nil)
 	}
 	for run.round < 2 && !run.closing {
 		if !run.active {
 			run.request = {method = .GET, url = "http://127.0.0.1/"}
-			assert(client_exchange_begin(c, &run.x, &run.request).kind == .None)
+			assert(client_exchange_begin(c, &run.x, &run.request) == nil)
 			run.active = true
 		}
-		if error := client_exchange_finish(&run.x); error.kind == .Pending {
+		if error := client_exchange_finish(&run.x); error == .Pending {
 			break
 		}
 		head, error := client_exchange_head(&run.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			break
 		}
 		buffer: [8]u8
 		n, read := client_exchange_read(&run.x, buffer[:])
-		for read.kind == .None {
+		for read == nil {
 			n, read = client_exchange_read(&run.x, buffer[:])
 		}
-		if read.kind == .Pending {
+		if read == .Pending {
 			break
 		}
 		_ = n
@@ -161,13 +161,13 @@ client_echo_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 	}
 	for {
 		n, error := request_body_read(r, e.body[e.n:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			e.n += n
 			continue
 		case .Pending:
 			return .Waiting
-		case .Peer_Closed:
+		case General_Error.Peer_Closed:
 			_ = response_bytes(w, 200, e.body[:e.n])
 		}
 		free(e)
@@ -209,7 +209,7 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 	c := &run.client
 	if !run.begun {
 		run.begun = true
-		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}}).kind == .None)
+		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}}) == nil)
 	}
 	loop: for run.step != .Done {
 		error: Error
@@ -225,19 +225,19 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			n: int
 			n, error = client_exchange_write(&run.x, transmute([]u8)run.pieces[run.piece][run.sent:])
-			if error.kind == .None {
+			if error == nil {
 				run.sent += n
 				if run.sent == len(run.pieces[run.piece]) {
 					run.piece, run.sent = run.piece + 1, 0
 				}
 			}
 		case .Finish:
-			if error = client_exchange_finish(&run.x, run.trailers); error.kind == .None {
+			if error = client_exchange_finish(&run.x, run.trailers); error == nil {
 				run.step = .Head
 			}
 		case .Head:
 			head: Client_Response
-			if head, error = client_exchange_head(&run.x); error.kind == .None {
+			if head, error = client_exchange_head(&run.x); error == nil {
 				run.status, run.length = head.status, head.content_length
 				run.step = .Body
 			}
@@ -245,7 +245,7 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 			n: int
 			n, error = client_exchange_read(&run.x, run.body[run.body_n:])
 			run.body_n += n
-			if error.kind == .Peer_Closed {
+			if error == General_Error.Peer_Closed {
 				error = {}
 				client_exchange_destroy(&run.x)
 				run.idle = len(c._conns) == 1 && c._conns[0].state == .Idle
@@ -254,8 +254,8 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Done:
 		}
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 		case .Pending:
 			break loop
 		case:
@@ -273,8 +273,8 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	r: Runtime
-	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}).kind == .None)
-	assert(start(&r).kind == .None)
+	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
+	assert(start(&r) == nil)
 
 	site := new(Client_Test_Site)
 	defer free(site)
@@ -295,7 +295,7 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 			sync.post(&run.done)
 		},
 	}
-	assert(spawn(&r, &run.task).kind == .None)
+	assert(spawn(&r, &run.task) == nil)
 	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
 	testing.expect(t, finished, "the client finished")
 	if !finished {
@@ -308,10 +308,10 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 
 	server_shutdown(&site.server, deadline_after(&r, time.Second))
 	testing.expect(t, sync.sema_wait_with_timeout(&site.done, 10 * time.Second), "the server finished")
-	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
+	testing.expect_value(t, wait_idle(&r), nil)
 	shutdown(&r)
-	testing.expect_value(t, join(&r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(&r).kind, Error_Kind.None)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, destroy(&r), nil)
 }
 
 // The unified client sends a body of unknown length over HTTP/1.1 chunked,
@@ -321,8 +321,8 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	r: Runtime
-	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}).kind == .None)
-	assert(start(&r).kind == .None)
+	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
+	assert(start(&r) == nil)
 
 	site := new(Client_Test_Site)
 	defer free(site)
@@ -345,14 +345,14 @@ client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 			sync.post(&run.done)
 		},
 	}
-	assert(spawn(&r, &run.task).kind == .None)
+	assert(spawn(&r, &run.task) == nil)
 	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
 	testing.expect(t, finished, "the client finished")
 	if !finished {
 		_ = cancel(&r, &run.task)
 		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
 	}
-	testing.expect_value(t, run.error.kind, Error_Kind.None)
+	testing.expect_value(t, run.error, nil)
 	testing.expect_value(t, run.status, 200)
 	testing.expect_value(t, run.length, i64(len("hello chunked world")))
 	testing.expect_value(t, string(run.body[:run.body_n]), "hello chunked world")
@@ -360,8 +360,8 @@ client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 
 	server_shutdown(&site.server, deadline_after(&r, time.Second))
 	testing.expect(t, sync.sema_wait_with_timeout(&site.done, 10 * time.Second), "the server finished")
-	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
+	testing.expect_value(t, wait_idle(&r), nil)
 	shutdown(&r)
-	testing.expect_value(t, join(&r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(&r).kind, Error_Kind.None)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, destroy(&r), nil)
 }

@@ -13,8 +13,8 @@ import tls_api "tls"
 @(test)
 deadline_conversions_round_trip :: proc(t: ^testing.T) {
 	r: Runtime
-	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer testing.expect(t, destroy(&r).kind == .None)
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
 	slack :: 500 * time.Millisecond // Ten times the conversions; a busy runner stalls longer than 50 ms.
 
 	d := deadline_after(&r, 2 * time.Second)
@@ -50,10 +50,10 @@ deadline_conversions_round_trip :: proc(t: ^testing.T) {
 @(test)
 deadline_of_another_runtime_is_expired :: proc(t: ^testing.T) {
 	a, b: Runtime
-	testing.expect(t, init(&a, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer testing.expect(t, destroy(&a).kind == .None)
-	testing.expect(t, init(&b, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	defer testing.expect(t, destroy(&b).kind == .None)
+	testing.expect(t, init(&a, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&a) == nil)
+	testing.expect(t, init(&b, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&b) == nil)
 	testing.expect(t, a.epoch != b.epoch)
 
 	elsewhere := deadline_after(&b, time.Hour)
@@ -72,68 +72,71 @@ net_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_net(net.Connection_Error.None), Error{})
 	Case :: struct {
 		cause: net.Network_Error,
-		kind:  Error_Kind,
+		want:  Error,
 	}
+	// A cause General_Error names is that member; any other is the
+	// net.Network_Error itself.
 	cases := []Case {
 		{net.TCP_Recv_Error.Timeout, .Timeout},
 		{net.TCP_Send_Error.Timeout, .Timeout},
 		{net.Dial_Error.Timeout, .Timeout},
-		{net.Connection_Error.Cancelled, .Cancelled},
-		{net.Connection_Error.Peer_Closed, .Peer_Closed},
-		{net.TCP_Recv_Error.Connection_Closed, .Peer_Closed},
-		{net.TCP_Send_Error.Connection_Closed, .Peer_Closed},
-		{net.Connection_Error.Closed, .Closed},
-		{net.Connection_Error.No_Progress, .No_Progress},
-		{net.Dial_Error.Refused, .Network_Error},
-		{net.Connection_Error.Protocol_Failed, .Network_Error},
+		{net.Connection_Error.Cancelled, General_Error.Cancelled},
+		{net.Connection_Error.Peer_Closed, General_Error.Peer_Closed},
+		{net.TCP_Recv_Error.Connection_Closed, General_Error.Peer_Closed},
+		{net.TCP_Send_Error.Connection_Closed, General_Error.Peer_Closed},
+		{net.Connection_Error.Closed, General_Error.Closed},
+		{net.Connection_Error.No_Progress, General_Error.No_Progress},
+		{net.Dial_Error.Refused, net.Network_Error(net.Dial_Error.Refused)},
+		{net.Connection_Error.Protocol_Failed, net.Network_Error(net.Connection_Error.Protocol_Failed)},
 	}
 	for c in cases {
 		e := error_from_net(c.cause)
-		testing.expectf(t, e.kind == c.kind && e.network_cause == c.cause, "%v -> %v", c.cause, e)
+		testing.expectf(t, e == c.want, "%v -> %v", c.cause, e)
 	}
 }
 
 @(test)
 tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_tls(nil), Error{})
-	testing.expect_value(t, error_from_tls(net.TCP_Recv_Error.Timeout).kind, Error_Kind.Timeout)
+	testing.expect_value(t, error_from_tls(net.TCP_Recv_Error.Timeout), General_Error.Timeout)
 	refused := error_from_tls(net.Dial_Error.Refused)
-	testing.expect(t, refused.kind == .Network_Error && refused.network_cause == net.Network_Error(net.Dial_Error.Refused))
-	testing.expect_value(t, error_from_tls(tls_api.Protocol_Error.Close_Notify).kind, Error_Kind.Peer_Closed)
-	testing.expect_value(t, error_from_tls(tls_api.General_Error.Cancelled).kind, Error_Kind.Cancelled)
-	testing.expect_value(t, error_from_tls(io.Error.EOF).kind, Error_Kind.Peer_Closed)
+	testing.expect_value(t, refused, net.Network_Error(net.Dial_Error.Refused))
+	testing.expect_value(t, error_from_tls(tls_api.Protocol_Error.Close_Notify), General_Error.Peer_Closed)
+	testing.expect_value(t, error_from_tls(tls_api.General_Error.Cancelled), General_Error.Cancelled)
+	testing.expect_value(t, error_from_tls(io.Error.EOF), General_Error.Peer_Closed)
 	allocation := error_from_tls(mem.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, allocation.kind == .Allocation_Failed && allocation.allocation_cause == .Out_Of_Memory)
+	testing.expect_value(t, allocation, mem.Allocator_Error.Out_Of_Memory)
 	// A certificate or handshake failure, and invalid peer data, are
-	// .Network_Error with Protocol_Failed (docs/errors.md, row 17).
+	// Protocol_Failed (docs/errors.md, row 17).
 	protocol_failed := net.Network_Error(net.Connection_Error.Protocol_Failed)
 	failures := []TLS_Error{tls_api.Protocol_Error.Bad_Certificate, io.Error.Unknown, io.Error.Unexpected_EOF, tls_api.General_Error.Early_Data_Rejected}
 	for failure in failures {
 		e := error_from_tls(failure)
-		testing.expectf(t, e.kind == .Network_Error && e.network_cause == protocol_failed, "%v -> %v", failure, e)
+		testing.expectf(t, e == protocol_failed, "%v -> %v", failure, e)
 	}
 	// A configuration the engine refused is the caller's (row 16), and the
 	// other local General_Errors each take their row.
 	Row :: struct {
 		failure: TLS_Error,
-		kind:    Error_Kind,
+		want:    Error,
 	}
 	rows := []Row {
-		{tls_api.General_Error.Invalid_Config, .Invalid_Config},
-		{tls_api.General_Error.Invalid_Trust_Roots, .Invalid_Config},
-		{tls_api.Certificate_Error.Key_Mismatch, .Invalid_Config},
-		{tls_api.General_Error.Invalid_Input, .Invalid_Config},
-		{tls_api.General_Error.Invalid_SNI_Hostname, .Invalid_Config},
-		{tls_api.General_Error.Deadline_Unsupported, .Unsupported},
-		{tls_api.General_Error.Invalid_State, .Wrong_Phase},
-		{tls_api.General_Error.Limit_Exceeded, .Capacity},
-		{tls_api.General_Error.Address_Refused, .Refused},
-		{tls_api.General_Error.Name_Resolution_Failed, .Network_Error},
-		{tls_api.General_Error.Entropy_Unavailable, .System_Error},
+		{tls_api.General_Error.Invalid_Config, General_Error.Invalid_Config},
+		{tls_api.General_Error.Invalid_Trust_Roots, General_Error.Invalid_Config},
+		{tls_api.Certificate_Error.Key_Mismatch, General_Error.Invalid_Config},
+		{tls_api.General_Error.Invalid_Input, General_Error.Invalid_Config},
+		{tls_api.General_Error.Invalid_SNI_Hostname, General_Error.Invalid_Config},
+		{tls_api.General_Error.Deadline_Unsupported, General_Error.Unsupported},
+		{tls_api.General_Error.Invalid_State, General_Error.Wrong_Phase},
+		{tls_api.General_Error.Limit_Exceeded, General_Error.Capacity},
+		{tls_api.General_Error.Address_Refused, General_Error.Refused},
+		{tls_api.General_Error.Name_Resolution_Failed, net.Network_Error(net.Resolve_Error.Unable_To_Resolve)},
+		// The system failed the engine without an error number: the cause.
+		{tls_api.General_Error.Entropy_Unavailable, TLS_General_Error.Entropy_Unavailable},
 	}
 	for row in rows {
 		e := error_from_tls(row.failure)
-		testing.expectf(t, e.kind == row.kind, "%v -> %v", row.failure, e)
+		testing.expectf(t, e == row.want, "%v -> %v", row.failure, e)
 	}
 }
 
@@ -158,9 +161,10 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	destroy: proc(_: ^Stream) = stream_destroy
 	connection: proc(_: ^Stream) -> (net.Async_Connection, Error) = stream_connection
 	peer: proc(_: ^Stream) -> Peer_Identity = stream_peer
-	failure: proc(_: ^Stream) -> Stream_Failure = stream_failure
+	failure: proc(_: ^Stream) -> Error = stream_failure
+	dns_status: proc(_: ^Stream) -> DNS_Status = stream_dns_status
 	idle: proc(_: ^Stream) -> bool = stream_idle
-	testing.expect(t, idle != nil && write_parts != nil)
+	testing.expect(t, idle != nil && write_parts != nil && dns_status != nil)
 	testing.expect(t, drive != nil && read != nil && write != nil && wait != nil && close != nil)
 	testing.expect(t, abort != nil && quiescent != nil && destroy != nil && connection != nil)
 	testing.expect(t, peer != nil && failure != nil)
@@ -183,12 +187,12 @@ stream_write_parts_needs_an_open_stream :: proc(t: ^testing.T) {
 	data := [3]u8{1, 2, 3}
 	parts := [2][]u8{data[:1], data[1:]}
 	n, error := stream_write_parts(nil, parts[:], {})
-	testing.expect(t, n == 0 && error.kind == .Not_Initialized)
+	testing.expect(t, n == 0 && error == .Not_Initialized)
 	s: Stream
 	n, error = stream_write_parts(&s, parts[:], {})
-	testing.expect(t, n == 0 && error.kind == .Not_Initialized)
+	testing.expect(t, n == 0 && error == .Not_Initialized)
 	n, error = stream_write_parts(&s, nil, {})
-	testing.expect(t, n == 0 && error.kind == .Not_Initialized)
+	testing.expect(t, n == 0 && error == .Not_Initialized)
 }
 
 // A Stream that is missing, never begun or copied from another is not idle.
@@ -214,15 +218,17 @@ failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
 			_task    = &p.task,
 			_phase   = .Handshaking,
 		}
-		_ = stream_unwind(s, {kind = .Invalid_Config}, tls_api.Certificate_Error.Key_Mismatch)
-		failure := stream_failure(s)
-		p.error = failure.error
-		p.flag = failure.tls == TLS_Error(tls_api.Certificate_Error.Key_Mismatch) &&
-			stream_begin_check(s, &p.task).kind == .None
+		_ = stream_unwind(s, General_Error.Invalid_Config, tls_api.Certificate_Error.Key_Mismatch)
+		p.error = s._error
+		// A certificate has no variant of the root's Error: stream_failure gives
+		// error_from_tls's translation, and stream_tls_failure keeps it.
+		p.flag = stream_failure(s) == General_Error.Invalid_Config &&
+			stream_tls_failure(s) == TLS_Error(tls_api.Certificate_Error.Key_Mismatch) &&
+			stream_begin_check(s, &p.task) == nil
 		stream_destroy(s)
-		p.flag = p.flag && s._self == nil && stream_failure(s) == {}
+		p.flag = p.flag && s._self == nil && stream_failure(s) == nil
 	})
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, error, General_Error.Invalid_Config)
 	testing.expect(t, restarted, "the TLS failure is kept, a new begin may start, destroy zeroes it")
 }
 
@@ -233,11 +239,11 @@ stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
 	s: Stream
 	b: Stream_Bridge
 	s._bridge = &b
-	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown).kind, Error_Kind.Network_Error)
-	b.transport.cause = {kind = .System_Error, system_code = 54}
-	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), b.transport.cause)
-	testing.expect_value(t, stream_net_error(&s, net.Connection_Error.Close_Failed), b.transport.cause)
-	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout).kind, Error_Kind.Timeout)
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), net.Network_Error(net.TCP_Recv_Error.Unknown))
+	b.transport.cause = Platform_Error(54)
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), error_from_runtime(b.transport.cause))
+	testing.expect_value(t, stream_net_error(&s, net.Connection_Error.Close_Failed), error_from_runtime(b.transport.cause))
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout), General_Error.Timeout)
 }
 
 // Creating a Stream counts its record and its two staging buffers, and
@@ -255,7 +261,7 @@ server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 	stream._allocator = allocator
 	stream._config.staging_bytes = staging
 	error := stream_tls_new(&stream)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	want := i64(size_of(Stream_TLS) + 2 * staging)
 	testing.expect_value(t, sync.atomic_load(&gauge.bytes), want)
 	if stream._tls != nil {

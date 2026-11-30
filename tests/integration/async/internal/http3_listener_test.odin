@@ -53,8 +53,8 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	)
 	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
 	p.store = store
-	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}).kind == .None)
-	testing.expect(t, start(&p.r).kind == .None)
+	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}) == nil)
+	testing.expect(t, start(&p.r) == nil)
 	p.task = {
 		data = p,
 		resume = proc(data: rawptr) -> Resume_Result {
@@ -70,7 +70,7 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 					return .Done
 				}
 				p.begin_error = h3_listener_begin(&p.l, &p.task, config, handler, nil)
-				if p.begin_error.kind != .None {
+				if p.begin_error != nil {
 					return .Done
 				}
 				_ = close(p.l._watch)
@@ -86,10 +86,10 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 				p.yields += 1
 			case .Done:
 				p.ended = true
-				p.error = h3_listener_failure(&p.l).error
+				p.error = h3_listener_failure(&p.l)
 				p.kept = p.l._self == &p.l
 				h3_listener_destroy(&p.l)
-				p.cleared = h3_listener_failure(&p.l).error.kind == .None && p.l._self == nil
+				p.cleared = h3_listener_failure(&p.l) == nil && p.l._self == nil
 			case .Waiting:
 			}
 			return result
@@ -100,23 +100,23 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 		},
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Watch_Probe)data).done)},
 	}
-	testing.expect(t, spawn(&p.r, &p.task).kind == .None)
+	testing.expect(t, spawn(&p.r, &p.task) == nil)
 	finished := sync.sema_wait_with_timeout(&p.done, 10 * time.Second)
 	testing.expect(t, finished, "the listener task finished")
 	if !finished {
 		_ = cancel(&p.r, &p.task)
 		_ = sync.sema_wait_with_timeout(&p.done, 5 * time.Second)
 	}
-	testing.expect_value(t, p.begin_error.kind, Error_Kind.None)
+	testing.expect_value(t, p.begin_error, nil)
 	testing.expectf(t, p.ended, "the listener ended (%d resumes, %d yields)", p.resumes, p.yields)
 	testing.expectf(t, p.yields <= 4, "yielded %d times", p.yields)
-	testing.expectf(t, p.error.kind != .None, "h3_listener_failure says why: %v", p.error)
+	testing.expectf(t, p.error != nil, "h3_listener_failure says why: %v", p.error)
 	testing.expect(t, p.kept, "the failed listener stays until h3_listener_destroy")
 	testing.expect(t, p.cleared, "h3_listener_destroy clears it, its error included")
-	testing.expect(t, wait_idle(&p.r).kind == .None)
+	testing.expect(t, wait_idle(&p.r) == nil)
 	shutdown(&p.r)
-	testing.expect(t, join(&p.r).kind == .None)
-	testing.expect(t, destroy(&p.r).kind == .None)
+	testing.expect(t, join(&p.r) == nil)
+	testing.expect(t, destroy(&p.r) == nil)
 	testing.expect(t, certificate_destroy(store) == nil)
 }
 
@@ -135,8 +135,8 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 	)
 	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
 	p.store = store
-	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}).kind == .None)
-	testing.expect(t, start(&p.r).kind == .None)
+	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}) == nil)
+	testing.expect(t, start(&p.r) == nil)
 	p.task = {
 		data = p,
 		resume = proc(data: rawptr) -> Resume_Result {
@@ -151,7 +151,7 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 					return .Done
 				}
 				p.begin_error = h3_listener_begin(&p.l, &p.task, config, handler, nil)
-				if p.begin_error.kind != .None {
+				if p.begin_error != nil {
 					sync.post(&p.began)
 					return .Done
 				}
@@ -179,19 +179,19 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 			sync.post(&p.done)
 		},
 	}
-	testing.expect(t, spawn(&p.r, &p.task).kind == .None)
+	testing.expect(t, spawn(&p.r, &p.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.began, 10 * time.Second), "the listener began")
-	testing.expect_value(t, p.begin_error.kind, Error_Kind.None)
-	testing.expect_value(t, cancel(&p.r, &p.task).kind, Error_Kind.None)
+	testing.expect_value(t, p.begin_error, nil)
+	testing.expect_value(t, cancel(&p.r, &p.task), nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the listener task finished")
 	testing.expect_value(t, p.cancelled, Resume_Result.Done)
 	testing.expect(t, p.kept, "the listener stays until h3_listener_destroy")
 	testing.expect_value(t, p.resumed, Resume_Result.Done)
 	testing.expect(t, p.freed, "h3_listener_destroy zeroed the listener")
-	testing.expect(t, wait_idle(&p.r).kind == .None)
+	testing.expect(t, wait_idle(&p.r) == nil)
 	shutdown(&p.r)
-	testing.expect(t, join(&p.r).kind == .None)
-	testing.expect(t, destroy(&p.r).kind == .None)
+	testing.expect(t, join(&p.r) == nil)
+	testing.expect(t, destroy(&p.r) == nil)
 	testing.expect(t, certificate_destroy(store) == nil)
 }
 
