@@ -6,6 +6,80 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The runtime and the root report error unions; the failure structs are gone
+
+`runtime.Error` was a struct `{kind, system_code, network_cause, allocation_cause}`, and the root aliased it; seven report structs carried it beside the causes behind it. Both are unions now, as Odin's own packages report errors (docs/errors.md, sections 1-3):
+
+```odin
+// shared:async/runtime
+Error :: union #shared_nil {General_Error, net.Network_Error, runtime.Allocator_Error, Platform_Error}
+// shared:async
+Error :: union #shared_nil {
+	General_Error, net.Network_Error, mem.Allocator_Error, Platform_Error,
+	HTTP_Error, HTTP2_Error, H2_Error_Code, Coding_Decode_Error, Budget_Scope_Error, WS_Upgrade_Error,
+	TLS_General_Error, TLS_Protocol_Error, TLS_Client_Error, TLS_Hello_Error, TLS_Record_Error,
+	TLS_Handshake_Error, TLS_Authentication_Error, TLS_Cert_Pool_Error, TLS_Server_Handshake_Error, TLS_IO_Error,
+}
+```
+
+The calls of every facade return the condition they returned before, as a value of the union. Rewrites:
+
+| Old | New |
+| --- | --- |
+| `err.kind == .None`, `err.kind != .None` | `err == nil`, `err != nil` |
+| `err.kind == .Pending` (and `.Timeout`, `.Capacity`, `.Peer_Reset`, `.Wrong_Task`, `.Wrong_Phase`, `.Not_Initialized`, `.Unsupported`, ...) | `err == .Pending` |
+| `err.kind == .Closed` (and `.Peer_Closed`, `.Cancelled`, `.Invalid_Socket`, `.No_Progress`, `.Refused`; at the root also `.Invalid_Config`, `.Already_Initialized`) | `err == General_Error.Closed`: another variant has the name too |
+| `#partial switch err.kind { case .None: ... case .Pending: ... }` | `switch err { case nil: ... case .Pending: ... }` |
+| `{kind = .X}`, `Error{kind = .X}` | `.X` (`General_Error.X` for the names above) |
+| `Error_Kind` | `General_Error` (root and runtime); a variable that held `err.kind` holds `Error` |
+| `{kind = .Network_Error, network_cause = c}`; `err.network_cause` | `net.Network_Error(c)`; `err.(net.Network_Error)` |
+| `{kind = .Allocation_Failed, allocation_cause = c}`; `err.allocation_cause` | `c`; `err.(mem.Allocator_Error)` |
+| `{kind = .System_Error, system_code = n}`; `err.system_code` | `Platform_Error(n)`; `err.(Platform_Error)` (`posix.Errno` or `linux.Errno`: `err == Platform_Error.EBADF`) |
+| `{kind = .Peer_Closed, network_cause = Connection_Error.Peer_Closed}` from `error_from_net`/`error_from_tls` | `General_Error.Peer_Closed` (likewise `.Closed`, `.Cancelled`, `.No_Progress`, `.Timeout`: the `General_Error` member alone) |
+| `.Network_Error` + `Protocol_Failed` (invalid peer data, a TLS failure) | `net.Network_Error(net.Connection_Error.Protocol_Failed)` |
+| `error_from_tls` of `Entropy_Unavailable`, `Clock_Unavailable`, `Failed_Key_Share_Generation` (`.System_Error`) | the `TLS_General_Error` itself |
+| a runtime procedure's error (`read`, `accept`, `adopt`, `init`, ...) returned from a facade | `error_from_runtime(err)`; a variable that holds one is `Runtime_Error` |
+
+Each `*_failure` returns the root `Error` holding the most specific cause (a budget's refusal, the body decoder's error, the HTTP reason, the HTTP/2 engine's, the TLS cause, else the Error the calls return). What is not a cause has an accessor of its own. For each removed struct:
+
+| Old field | New |
+| --- | --- |
+| `Stream_Failure.error`, `.tls` | `stream_failure(s)`: the TLS cause (a `TLS_*_Error`) when there is one, else the Error. A `Certificate_Error` cause is `error_from_tls`'s value (`.Invalid_Config`, ...) |
+| `Stream_Failure.dns` | `stream_dns_status(s) -> DNS_Status`; the DNS error's cause is the Stream's Error |
+| `H1_Failure.error`, `.http`, `.decode`, `.budget` (`h1_exchange_failure`, `h1_server_failure`) | the `Error` returned: `Budget_Scope_Error`, `Coding_Decode_Error`, `HTTP_Error` (not its `IO_Failed`/`Deadline_Failed`, which repeat the Error), else the Error. `failure.http == .Body_Oversized` is `h1_exchange_failure(x) == HTTP_Error.Body_Oversized` |
+| `h1_exchange_check(...).error`, `.http` | `h1_exchange_check(...)`: the `HTTP_Error` of the broken rule, nil when it encodes (`h1_exchange_begin` returns `.Invalid_Config` for it) |
+| `H2_Failure.error`, `.http`, `.decode`, `.engine`, `.budget` (`h2_client_failure`, `h2_exchange_failure`, `h2_server_failure`, `h2_tunnel_failure`) | the `Error` returned; `.engine` is its `HTTP2_Error` or `H2_Error_Code` variant (a settings timeout is `H2_Error_Code.Settings_Timeout`). `h2_server_failure` returns a request's budget refusal while the connection runs |
+| `H2_Failure.peer_code` | `h2_client_peer_code(c)`, `h2_exchange_peer_code(x)`, `h2_server_peer_code(s)`, `h2_tunnel_peer_code(t)` (`u32`) |
+| `H2_Failure.not_processed` | `h2_exchange_not_processed(x)` |
+| `H3_Failure.error`, `.http`, `.decode`, `.client` (`h3_exchange_failure`, `h3_tunnel_failure`, `h3_listener_failure`) | the `Error` returned; `.client` maps onto it (`.Certificate` is `TLS_Protocol_Error.Bad_Certificate`, `.Body_Limit` `HTTP_Error.Body_Oversized`, the rest the Error) |
+| `H3_Failure.peer_code`, `.not_processed` | `h3_exchange_peer_code(x)`, `h3_tunnel_peer_code(t)` (`u64`); `h3_exchange_not_processed(x)`, `h3_tunnel_not_processed(t)` |
+| `Client_Failure.error`, `.http`, `.decode`, `.budget`, `.tls`, `.h2.engine` (`client_exchange_failure`) | the `Error` returned |
+| `Client_Failure.protocol` | `client_exchange_failure_protocol(x)` |
+| `Client_Failure.h3` after a fallback to TCP | `client_exchange_fallback_failure(x)` |
+| `Client_Failure.h2.peer_code`, `.h3.peer_code`, `.not_processed` | `client_exchange_peer_code(x)` (`u64`), `client_exchange_not_processed(x)` |
+| `Server_Failure.error`, `.h3` (`server_failure`) | `server_failure(s)`: the first of the listener's accept error and the HTTP/3 listener's failure |
+| `WS_Failure.error`, `.upgrade`, `.http`, `.decode`, `.tls` (`ws_dial_failure`) | the `Error` returned: `WS_Upgrade_Error`, `Coding_Decode_Error`, `HTTP_Error`, the TLS cause, else the Error |
+| `WS_Failure.status` | `ws_dial_status(d)` |
+| `x.failure.error.kind == .X` where `x` held a failure struct | the call's own return, or `x.failure == .X` when nothing more specific is known |
+
+Root names:
+
+| Old | New |
+| --- | --- |
+| `Error` (alias of `rt.Error`) | `Error`, the root's own union; the runtime's is `Runtime_Error` |
+| `Error_Kind` | `General_Error` (`rt.General_Error`) |
+| none | `Platform_Error`, `Runtime_Error`, `error_from_runtime` |
+| `Stream_Failure`, `H1_Failure`, `H2_Failure`, `H3_Failure`, `Client_Failure`, `Server_Failure`, `WS_Failure` | removed: `*_failure` returns `Error` |
+| `Exchange_Error`, `Exchange_Error_Kind` | removed: `exchange_init`, `exchange_respond`, `exchange_finish`, `exchange_complete` return `Error` (`.Invalid_State` and `.Pending_Body` are `.Wrong_Phase`, `.Length_Mismatch` is `HTTP_Error.Invalid_Content_Length`, `.Invalid_Head` + `protocol` is the `HTTP_Error`, `.Budget_Rejected` + `budget` the `Budget_Scope_Error`, `.Allocation_Failed` + `allocation` the allocator's error); `exchange_fail` takes `Error`; `Exchange_Body.failure` is `Error` |
+| `HTTP_Error` (`http.Error`, the union), `HTTP_General_Error` (`http.HTTP_Error`) | `HTTP_Error` is `http.HTTP_Error`; the union `http_url_parse` and `http_alt_svc_parse` return is `HTTP_Parse_Error` |
+| `Owned_Error` (`owned.Error`), `Owned_General_Error` (`owned.Owned_Error`) | `Owned_Error` is `owned.Owned_Error`; the union of the `owned_*` chunk procedures is `Owned_Chunk_Error` |
+| `H2_General_Error` (`http2.HTTP2_Error`) | `HTTP2_Error` |
+| `H2_Engine_Error` (`http2.Error`) | removed: its variants `HTTP2_Error`, `H2_Error_Code`, `mem.Allocator_Error` and `Budget_Scope_Error` are the root's |
+
+`H3_Client_Error`, `WS_Error`, `WS_Frame_Error`, `WS_Message_Error`, `Budget_Error`, `Budget_Allocator_Error` and `TLS_Error` keep their names. `runtime.Scheduler_Error` is `General_Error`.
+
+**Hosts check** (read only, at their current trees). Saba reads `error.kind` 259 times and `err.kind` 50 times, writes about 135 `{kind = .X}` literals (some are Saba's own types), names `async.Error_Kind` 4 times and `network_cause` 10 times, and calls `h3_exchange_failure` and `h3_tunnel_failure` (2 each, into `async.H3_Failure` fields) and `h2_client_failure(...).error` once: rewrite the reads as above, keep `async.Error` in the `H3_Failure` fields and read the peer code with `h3_exchange_peer_code`/`h3_tunnel_peer_code`. Surf reads `error.kind` 287 times, names `async.Error_Kind` once, reads `network_cause` 6, `allocation_cause` 4 and `system_code` 3 times, keeps an `async.WS_Failure` (`upgrade.status`, `.upgrade`, `.http.kind`, `.tls`: use `ws_dial_failure` and `ws_dial_status`), reads `client_exchange_failure(...)`'s `.http`, `.h2.http`, `.h3.http`, `.decode` and `.tls` (13 field reads: one `client_exchange_failure` value now, switch on its variant), and takes `async.Owned_Error` in `body_chunk_error` as the owned union: that is `async.Owned_Chunk_Error` now.
+
 ### One Certificate, chosen per handshake; TLS configs take Go's names
 
 A host now holds one handle, `Certificate` (Go's `tls.Certificate`): a chain and its private key, loaded by `certificate_from_pem` (Go's `X509KeyPair`) and replaced in place by `certificate_replace` while connections run. The credential, the credential store and the lease were three names for it; they are one now, and each operation exists once, on `^Certificate`. Inside, a Certificate keeps what the store did: generations (at most `CERTIFICATE_MAX_GENERATIONS`, 4), handshakes pinning one (`CERTIFICATE_MAX_HANDSHAKES`, 1024), `CERTIFICATE_MAX_RETAINED_BYTES` (16 MiB), and the wiping of a retired generation's key when its last handshake ends. A handshake pins its generation itself; the lease, the parsed generation and the signing procedures are private to `tls`.

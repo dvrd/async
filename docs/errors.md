@@ -1,103 +1,262 @@
 # Facade error model
 
-> Approved in plan 036 (step 1 review), with the decisions recorded in
-> section 7, and applied by plan 036: section 8 says where the result differs
-> from the draft and what was left as it was. Sections 1-5 are the rules;
-> section 6 is the site-by-site change list, written against commit a5561e6
-> (line numbers drift). docs/migration.md lists the changes for consumers.
+> Sections 1-3 describe the model as it is: errors are unions of causes, as
+> Odin's own packages report them (the root wave of the error change).
+> Sections 4 and 5 are the task-affinity and teardown rules, unchanged.
+> Sections 6-8 are history: plan 036's change list, decisions and result,
+> written for the struct model that came before (an `Error` struct with a
+> `kind` and cause fields, and `*_Failure` report structs); read them for why
+> a condition has the value it has. docs/migration.md lists the changes for
+> consumers.
 
 The root package (`shared:async`, `src/*.odin`) returns one `Error` from
 every facade: transport, HTTP/1.1, HTTP/2, HTTP/3, websocket, the unified
-server and client, coding and deferred work.
+server and client, coding, exchanges and deferred work.
 
 ```odin
-Error :: struct {
-	kind:             Error_Kind,
-	system_code:      i32,
-	network_cause:    net.Network_Error,
-	allocation_cause: mem.Allocator_Error,
+// shared:async/runtime
+Error :: union #shared_nil {
+	General_Error,           // the runtime's own causes
+	net.Network_Error,       // the transport's
+	runtime.Allocator_Error, // an allocator's
+	Platform_Error,          // a system call's errno (posix.Errno, linux.Errno)
+}
+
+// shared:async (src/errors.odin)
+Error :: union #shared_nil {
+	General_Error, net.Network_Error, mem.Allocator_Error, Platform_Error,
+	HTTP_Error, HTTP2_Error, H2_Error_Code, Coding_Decode_Error,
+	Budget_Scope_Error, WS_Upgrade_Error,
+	TLS_General_Error, TLS_Protocol_Error, TLS_Client_Error, TLS_Hello_Error,
+	TLS_Record_Error, TLS_Handshake_Error, TLS_Authentication_Error,
+	TLS_Cert_Pool_Error, TLS_Server_Handshake_Error, TLS_IO_Error,
 }
 ```
 
-The kind tells the caller **what to do** (fix the call, retry, wait, read on,
-give up); the cause fields and the handle's `*_failure` tell **why**. A
-condition has exactly one kind, whichever facade reports it.
+The variant says where the error came from and its value says what: there is
+no `kind` field and no member that only says to read another field. A
+failed allocation is the allocator's own `mem.Allocator_Error`, a transport
+failure the `net.Network_Error`, a system call's failure its `Platform_Error`.
+`nil` is no error, and every enum's `None` is `nil`.
 
-## 1. One kind per condition
+The root's `General_Error` is the runtime's (`General_Error ::
+rt.General_Error`), so the checks a caller makes most read the same at every
+layer:
 
-"Cause" names what must be filled whenever the kind is returned: one of the
-three `Error` fields, or a field of the handle's failure struct (section 2).
-An `Error` whose cause column is filled must never leave that field zero; when
-no field fits, the failure struct carries the detail.
+```odin
+if err == .Pending { return .Waiting }
+if err == .Timeout || err == .Capacity || err == .Peer_Reset { ... }
+if err != nil { fail(err) }
+if code, system := err.(async.Platform_Error); system { ... }
+```
 
-| # | Condition | Kind | Cause that must be filled | Replaces today |
-| --- | --- | --- | --- | --- |
-| 1 | Bad argument or config value from the caller (nil pointer argument, value out of range, deadline of another runtime, header the encoder refuses, payload over a per-call limit the caller controls, text that is not UTF-8) | `.Invalid_Config` | none; the failure struct's protocol detail when an encoder judged it (`http`, `upgrade`) | unchanged for real arguments; it stops meaning rows 2-4, 5, 7, 13 and 16 |
-| 2 | Invalid handle: never begun, destroyed, zeroed, stale id (`H2_Stream_Id`/`H3_Stream_Id` of a released request), Stream already handed to `stream_connection` | `.Not_Initialized` | none | `.Invalid_Config`, `.Closed` for stale ids |
-| 3 | Begin on a live handle | `.Already_Initialized` | none | unchanged |
-| 4 | Wrong phase: the call is never valid in the handle's current state (write after finish, HTTP/1.1 head before the request body is complete while no early final response arrived, read before the head, respond twice, read the body of a request accepted as a tunnel, finish short of `content_length`, I/O on a Stream still handshaking) | `.Wrong_Phase` **(new)** | none | `.Invalid_Config`, `.Closed` (H2 write after finish), `.Already_Initialized` (H2/H3 respond twice), `.Not_Started` (Stream) |
-| 5 | Wrong task (section 4) | `.Wrong_Task` | none | unchanged where checked; added where missing |
-| 6 | Local policy refused: the address policy refused every resolved address; a websocket upgrade refused by policy or handshake and **already answered** | `.Refused` **(new)** | address policy: none; websocket: the failure's `status` and `upgrade` | `.Invalid_Config` (dial.odin:467), `.Unsupported` (server.odin:847), `{.Network_Error, Protocol_Failed}` for a refused `ws_dial` (websocket.odin:2360) |
-| 7 | A bound was reached: input over a configured limit (body, head, field count, message, frame, informational heads), a fixed table full (lanes, tunnel slots, DNS ids: resolver busy), a budget refusal | `.Capacity` | the failure's detail: `http` (`Body_Oversized`, `Header_Oversized`, ...), `budget` (row 8), `message`/`frame` for websocket | `{.Network_Error, Protocol_Failed}` (H1 limits), `.Invalid_Config` (DNS `.Busy`, ws message over limit), `.Network_Error` (H2 informational limit) |
-| 8 | Budget refusal (`shared:async/budget` said no: `Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`, `Budget_Rejected`; a `Foreign_Root` scope is the caller's, row 1) | `.Capacity` | `budget: Budget_Scope_Error` in the failure struct, never zero, a plain `make`'s refusal included: `H1_Failure`, `H2_Failure` (a request's trailer copy too), `WS_Close` (a refused send or peer message) | `.Allocation_Failed` + hard-coded `.Out_Of_Memory` |
-| 9 | Real allocation failure | `.Allocation_Failed` | `allocation_cause` = the allocator's own error, never hard-coded | `.Out_Of_Memory` hard-coded, cause dropped, or reported as `.Invalid_Config`/`.Network_Error` (sites in section 6) |
-| 10 | No room now (backpressure) **and the facade wakes the caller when room opens** (owner's resume, the tunnel's step, `on_writable`) | `.Pending` | none (the doc comment names the wake) | `.Capacity` in `ws_session_message_send` and `h2_tunnel_open`'s slot check |
-| 11 | Peer reset the stream (H2 `RST_STREAM`, H3 stream reset) | `.Peer_Reset` **(new)** | the failure's `peer_code` (H2/H3 code) | `.Closed` (H2 exchanges, H2/H3 requests), `.Cancelled` (H2/H3 tunnels, Saba's adapters). A TCP reset stays `.Peer_Closed`: the fork's `TCP_Recv_Error`/`TCP_Send_Error` report it as `Connection_Closed`, indistinguishable from a close |
-| 12 | Peer ended its side cleanly (EOF, END_STREAM, GOAWAY, websocket Close frame, an early final response that stops the upload) | `.Peer_Closed` | `network_cause` when it came from the transport | `.Closed` for the early response (H1, H2) and for GOAWAY (H2 begin) |
-| 13 | Local cancel (`*_cancel`, the task's cancel) | `.Cancelled` | none | unchanged, but it no longer means a peer reset |
-| 14 | Local close: this side closed, shut down or destroyed the handle or its parent (`client_destroy`, `client_shutdown`, `h2_client_shutdown`, a local tunnel reset) | `.Closed` | none | unchanged; it stops meaning rows 4, 11, 12 and bridge faults |
-| 15 | Deadline passed (per call, per exchange, handshake, settings, HTTP/2 frame-read (plan 082), close or write deadline, a minimum rate) | `.Timeout` | none | `.Network_Error` (H2 settings timeout), `.Closed` (H2 close/write deadline), request `reset` bool (H2 server request deadline) |
-| 16 | TLS configuration rejected locally (trust roots, credentials, SNI name, ALPN set, `Invalid_Config`) | `.Invalid_Config` | `tls` in the failure struct (`Stream_Failure`, `Client_Failure`, `WS_Failure`) | `{.Network_Error, Protocol_Failed}` in `error_from_tls` and `accept_tls_begin`; detail lost on a failed accept |
-| 17 | TLS certificate or handshake failure (alerts, bad certificate, protocol version, no ALPN overlap) | `.Network_Error` | `network_cause = Connection_Error.Protocol_Failed` **and** `tls` in the failure struct | unchanged kind; the `tls` detail becomes reliable (accept, H3, websocket dial) |
-| 18 | Feature not supported (trailers after a Content-Length body on H1 (chunked uploads work since plan 060), trailers on H1/H3 responses, extended CONNECT not enabled by the peer, no I/O backend, no `dup` on the platform) | `.Unsupported` | none | `.Invalid_Config` (H3 `.Invalid_Request` from a peer without CONNECT), `.System_Error` (`dup` on Windows) |
-| 19 | Invalid peer data (malformed frame or head, framing conflict, coding error, truncated body, bad handshake answer) | `.Network_Error` | `network_cause = Connection_Error.Protocol_Failed` **and** the failure's protocol detail (`http`, `engine`, `client`, `decode`, `frame`) | `.Network_Error` with no cause (H2, H3), `.Invalid_Config` (H3 `.Source`), `.Closed` (H3 `.Failed`) |
-| 20 | Transport or system failure | `.Network_Error` / `.System_Error` | `network_cause` / `system_code`, always | the same kinds with the cause dropped (H2 driver, H3 dup, `connection.translate`) |
-| 21 | Internal contract fault (bridge fault, a capsule rejecting what the facade built, an "unreachable" branch) | `.Network_Error` | `network_cause` = the `Connection_Error` naming the fault (`Invalid_Connection`, `Invalid_Operation`, `Invalid_Count`) | `{.Closed, Protocol_Failed}` (bridge fault), `.Invalid_Config` (H3 `.Source`, exchange refusals) |
+Odin resolves `err == .X` only when exactly one variant names `X`, looking
+into a nested union too. `net.Network_Error` has one enum each with
+`Peer_Closed`, `Closed`, `Cancelled`, `Invalid_Socket`, `No_Progress` and
+`Refused`, so in both unions those six are written with their type:
+`err == General_Error.Closed`. In the root's union `Invalid_Config` and
+`Already_Initialized` are also names of a capsule's enum (`HTTP_Error`,
+`TLS_Client_Error`, ...) and take the type as well. Every other
+`General_Error` member (`.Pending`, `.Timeout`, `.Capacity`, `.Peer_Reset`,
+`.Wrong_Task`, `.Wrong_Phase`, `.Not_Initialized`, `.Unsupported`, ...)
+compares bare.
+
+The runtime's procedures that the root re-exports (`init`, `spawn`, `read`,
+`accept`, `listen`, ...) return the runtime's union, which the root names
+`Runtime_Error`. A runtime union does not convert into the root's by itself:
+`error_from_runtime(e)` gives the same value in the root's union, and the
+facades call it where they hand a runtime error on.
+
+## 1. One value per condition
+
+A condition has one value, whichever facade reports it. The handle's calls
+return the value of the second column; the handle's `*_failure` returns the
+most specific cause behind it (section 2), the third column.
+
+| # | Condition | The calls return | `*_failure` returns |
+| --- | --- | --- | --- |
+| 1 | Bad argument or config value from the caller (nil pointer argument, value out of range, deadline of another runtime, payload over a per-call limit the caller controls, text that is not UTF-8) | `General_Error.Invalid_Config` | the encoder's `HTTP_Error` or `WS_Upgrade_Error` when one judged it |
+| 2 | Invalid handle: never begun, destroyed, zeroed, stale id, Stream already handed to `stream_connection` | `.Not_Initialized` | the same |
+| 3 | Begin on a live handle | `General_Error.Already_Initialized` | the same |
+| 4 | Wrong phase: the call is never valid in the handle's state (write after finish, read before the head, respond twice, finish short of `content_length`, complete before the body was taken, I/O on a Stream still handshaking) | `.Wrong_Phase` | the same; `HTTP_Error.Invalid_Content_Length` for an exchange finished short |
+| 5 | Wrong task (section 4) | `.Wrong_Task` | the same |
+| 6 | Local policy refused (the address policy refused every address; a websocket upgrade refused and already answered) | `General_Error.Refused` | `WS_Upgrade_Error` for an upgrade; its HTTP status is `ws_dial_status` |
+| 7 | A bound was reached: input over a configured limit, a fixed table full, the resolver busy | `.Capacity` | `HTTP_Error` (`Body_Oversized`, `Header_Oversized`, `Too_Many_Informational`, ...), `Coding_Decode_Error` (`Decoded_Limit`, ...) |
+| 8 | A budget refused (`Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`; a `Foreign_Root` scope is row 1) | `.Capacity` | the `Budget_Scope_Error`, a plain `make`'s refusal included |
+| 9 | A real allocation failure | the allocator's `mem.Allocator_Error` (never hard-coded) | the same |
+| 10 | No room now, and the facade wakes the caller when room opens | `.Pending` | nil (not a failure) |
+| 11 | The peer reset the stream (HTTP/2 `RST_STREAM`, HTTP/3 stream reset) | `.Peer_Reset` | the same; the peer's code is `h2_exchange_peer_code`, `h2_tunnel_peer_code`, `h3_exchange_peer_code`, `h3_tunnel_peer_code`, `client_exchange_peer_code` |
+| 12 | The peer ended its side cleanly (EOF, END_STREAM, GOAWAY, a Close frame, an early final response) | `General_Error.Peer_Closed` | the same; a GOAWAY's code is `h2_client_peer_code` / `h2_server_peer_code`, and a request the server did not process says so through `*_not_processed` |
+| 13 | Local cancel | `General_Error.Cancelled` | the same |
+| 14 | Local close (this side closed, shut down or destroyed the handle or its parent) | `General_Error.Closed` | the same |
+| 15 | A deadline passed | `.Timeout` | the same, or the engine's `H2_Error_Code.Settings_Timeout` for HTTP/2's settings deadline |
+| 16 | TLS configuration rejected locally (trust roots, certificates, the server name, the ALPN set) | `General_Error.Invalid_Config` | the TLS cause (`TLS_General_Error`, `TLS_Client_Error`, `TLS_Cert_Pool_Error`, ...); a `Certificate_Error` keeps `error_from_tls`'s value (section 3) |
+| 17 | TLS certificate or handshake failure (an alert, a certificate the roots do not trust, no ALPN overlap) | `net.Connection_Error.Protocol_Failed` | the TLS cause: `TLS_Protocol_Error.Bad_Certificate`, `TLS_Authentication_Error`, ... |
+| 18 | Feature not supported | `.Unsupported` | the same |
+| 19 | Invalid peer data (a malformed frame or head, a framing conflict, a coding error, a truncated body, a bad handshake answer) | `net.Connection_Error.Protocol_Failed` | the HTTP-level reason (`HTTP_Error`), the decoder's (`Coding_Decode_Error`), the HTTP/2 engine's (`H2_Error_Code` of the violation, `HTTP2_Error`) or the upgrade's (`WS_Upgrade_Error`) |
+| 20 | Transport or system failure | the `net.Network_Error` / `Platform_Error` itself | the same |
+| 21 | Internal contract fault (a bridge fault, a capsule refusing what the facade built) | the `net.Connection_Error` naming the fault (`Invalid_Connection`, `Invalid_Operation`, `Invalid_Count`) | the same |
 
 `.Pending` keeps its runtime meaning everywhere: not ready yet, return
 `.Waiting` and the named wake runs you again. A facade that cannot arm a wake
 for "no room" returns `.Capacity` (row 7), never `.Pending`.
 
-### New `Error_Kind` values
+### `error_from_net`, `error_from_tls` and `error_from_runtime`
 
-Three, appended after `Partial_Datagram` in src/runtime/runtime.odin so no
-existing ordinal moves:
+`error_from_net` turns a core:net error into the root's: a timeout is
+`.Timeout`, `Connection_Error.Peer_Closed` and a TCP `Connection_Closed`
+are `General_Error.Peer_Closed`, `Connection_Error.Closed`, `.Cancelled` and
+`.No_Progress` are those `General_Error` members, and any other cause is the
+`net.Network_Error` itself. The fork has no TCP reset variant, so a TCP reset
+is `.Peer_Closed`, not `.Peer_Reset`.
 
-| Kind | Why no existing kind fits |
+`error_from_tls` gives the value a facade's call returns for a TLS error:
+
+| TLS error | Value |
 | --- | --- |
-| `Wrong_Phase` | `.Invalid_Config` says "change the argument"; a wrong-phase call has right arguments at the wrong time. `.Not_Started`/`.Already_Started` are the scheduler's own states. Pairs with `.Wrong_Task`. |
-| `Peer_Reset` | `.Peer_Closed` is a clean end the caller reads past; a reset loses data. `.Cancelled` must mean only a local cancel. |
-| `Refused` | A refusal is final and, for websocket, already answered: the caller must neither retry nor answer. `.Unsupported` (feature missing) and `.Invalid_Config` (fix your call) both invite the wrong action. |
+| `General_Error.Invalid_Config`, `.Invalid_Input`, `.Invalid_Trust_Roots`, `.Invalid_SNI_Hostname`; a `Certificate_Error` not in the next row | `General_Error.Invalid_Config` |
+| `Certificate_Error.Certificate_Closed` / `.Busy` / `.Capacity`, `.Identity_Exhausted` | `General_Error.Closed` / `.Wrong_Phase` / `.Capacity` |
+| `General_Error.Deadline_Unsupported`, `.Nonblocking_Socket`, `.Unsupported_Client_Certificate_Requested` | `.Unsupported` |
+| `General_Error.Invalid_State` | `.Wrong_Phase` |
+| `General_Error.Limit_Exceeded` | `.Capacity` |
+| `General_Error.Address_Refused` | `General_Error.Refused` |
+| `General_Error.Name_Resolution_Failed` | `net.Resolve_Error.Unable_To_Resolve` |
+| `General_Error.Cancelled` | `General_Error.Cancelled` |
+| `General_Error.Entropy_Unavailable`, `.Clock_Unavailable`, `.Failed_Key_Share_Generation` | the `TLS_General_Error` itself (no errno exists) |
+| `General_Error.Early_Data_Rejected`, every `Protocol_Error` alert except `Close_Notify` | `net.Connection_Error.Protocol_Failed` |
+| `Protocol_Error.Close_Notify`, `io.Error.EOF` | `General_Error.Peer_Closed` |
+| `io.Error.Unexpected_EOF`, other `io.Error` | `net.Connection_Error.Protocol_Failed` |
+| `runtime.Allocator_Error`, `net.*` | itself; `error_from_net` |
 
-**D1:** approve the three names, or fold `Refused` into `.Unsupported` and keep
-two.
+`error_from_runtime` is the identity on the runtime's four variants.
 
-### `error_from_net` and `error_from_tls`
+### `connection_translate` keeps the runtime cause
 
-`error_from_net` (transport.odin:789) is unchanged: the fork has no TCP reset
-variant to map to `.Peer_Reset`.
+The connection bridge reports core:net errors to the TLS engines, so it
+turns a runtime error into one: `General_Error.Peer_Closed`, `.Closed`,
+`.Cancelled` and `.No_Progress` into their `Connection_Error`, `.Timeout`
+into the socket call's timeout, a `net.Network_Error` into itself, and
+anything else (a `Platform_Error`, an allocator's error, `.Wrong_Task`, ...)
+into `TCP_*_Error.Unknown`. The bridge keeps that untranslated runtime error
+(one per connection, first wins), and the Stream returns it instead of
+`Unknown` (`stream_net_error`). A failed close reports `Close_Failed` and keeps
+its error in the same slot.
 
-`error_from_tls` (transport.odin:837) maps each TLS error to the row it belongs
-to, instead of one `{.Network_Error, Protocol_Failed}`:
+### Budget refusals are told apart from out-of-memory
 
-| TLS error | Kind | Cause |
+The budget allocator turns a scope's refusal into `mem.Out_Of_Memory`, so a
+`make` through a budget binding cannot tell the two apart. Facade allocations
+charged to a budget use `budget_allocate`/`budget_reserve`, which return
+`Budget_Error` (the package's union) / `Budget_Scope_Error`, and translate by
+the variant (`budget_allocator_failure`): a `Budget_Scope_Error` refusal
+(`Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`) is `.Capacity`
+with the `Budget_Scope_Error` as the failure's cause, `Foreign_Root` and
+`Invalid_*` are `General_Error.Invalid_Config`; a `mem.Allocator_Error` is
+itself; a `Budget_Allocator_Error` is mapped (`Invalid_*` to
+`.Invalid_Config`, `Overflow` to `.Capacity`, `Unsupported_Mode` to
+`.Unsupported`). A plain `make` through a budget allocator stays possible only
+where the facade reads `budget_stats(binding).rejected` before and after
+(`allocation_failure`), so the refusal is `.Capacity` and out of memory the
+allocator's own error.
+
+## 2. One failure accessor per handle
+
+Every handle that can fail has one accessor that returns the root's `Error`:
+the most specific cause it knows, which is the value the handle's calls
+return when nothing more specific is known.
+
+```odin
+h1_exchange_failure :: proc(x: ^H1_Exchange) -> Error
+```
+
+- **nil** while the handle has not failed, including before begin.
+- **Valid from the first failure until `*_destroy`**, first failure wins.
+  Reading it does not clear it.
+- **Valid after a failed begin.** A begin that fails leaves the handle in a
+  failed state that holds only its failure: `*_failure` reads it,
+  `*_destroy` zeroes it, and a new begin starts over.
+- **Callable from the owning task, or with no task running** (section 4).
+
+The cause is chosen in this order: a budget's refusal (`Budget_Scope_Error`),
+the body decoder's error (`Coding_Decode_Error`), the HTTP-level reason
+(`HTTP_Error`; its `IO_Failed` and `Deadline_Failed` only repeat the Error
+and are skipped), the HTTP/2 engine's (`HTTP2_Error`, `H2_Error_Code`), the
+TLS failure behind the connection (`tls_cause`: a TLS area enum or alert),
+what HTTP/3's capsule said beyond the Error (`.Certificate` is
+`TLS_Protocol_Error.Bad_Certificate`, `.Body_Limit` is
+`HTTP_Error.Body_Oversized`), else the Error itself.
+
+What is not a cause is not in the Error. A fact about the failure has an
+accessor of its own, named for the fact:
+
+| Handle | Failure | Facts |
 | --- | --- | --- |
-| `General_Error.Invalid_Config`, `.Invalid_Input`, `.Invalid_Trust_Roots`, `.Invalid_SNI_Hostname`; a `Certificate_Error` not in the next row (a chain or key, `.Invalid_Handle`, `.Invalid_Lease`, `.No_Certificate`) | `.Invalid_Config` | `tls` |
-| `Certificate_Error.Certificate_Closed` / `.Busy` / `.Capacity`, `.Identity_Exhausted` | `.Closed` / `.Wrong_Phase` / `.Capacity` | `tls` |
-| `General_Error.Deadline_Unsupported`, `.Nonblocking_Socket`, `.Unsupported_Client_Certificate_Requested` | `.Unsupported` | `tls` |
-| `General_Error.Invalid_State` | `.Wrong_Phase` | `tls` |
-| `General_Error.Limit_Exceeded` | `.Capacity` | `tls` |
-| `General_Error.Address_Refused` | `.Refused` | `tls` |
-| `General_Error.Name_Resolution_Failed` | `.Network_Error` | `network_cause = Resolve_Error.Unable_To_Resolve` |
-| `General_Error.Cancelled` | `.Cancelled` | `network_cause = Connection_Error.Cancelled` |
-| `General_Error.Entropy_Unavailable`, `.Clock_Unavailable`, `.Failed_Key_Share_Generation` | `.System_Error` | `tls` (no errno exists) |
-| `General_Error.Early_Data_Rejected`, every `Protocol_Error` alert except `Close_Notify` | `.Network_Error` | `Protocol_Failed` + `tls` |
-| `Protocol_Error.Close_Notify`, `io.Error.EOF` | `.Peer_Closed` | `Connection_Error.Peer_Closed` |
-| `io.Error.Unexpected_EOF` | `.Network_Error` | `Protocol_Failed` (a truncation is invalid peer data) |
-| other `io.Error` | `.Network_Error` | `Protocol_Failed` + `tls` |
-| `runtime.Allocator_Error`, `net.*` | unchanged (`.Allocation_Failed` + cause; `error_from_net`) | |
+| `Stream` | `stream_failure(s)`: the TLS cause, else its Error | `stream_dns_status(s) -> DNS_Status`: a dial's resolver status |
+| `H1_Exchange` | `h1_exchange_failure(x)` | |
+| (a request, unsent) | `h1_exchange_check(request, content_length)`: the `HTTP_Error` of the rule it breaks, nil when it would encode | |
+| `H1_Server` | `h1_server_failure(c)` | |
+| `H2_Client` | `h2_client_failure(c)` | `h2_client_peer_code(c) -> u32`: the server's GOAWAY code |
+| `H2_Exchange` | `h2_exchange_failure(x)` | `h2_exchange_peer_code(x) -> u32`, `h2_exchange_not_processed(x) -> bool` |
+| `H2_Server` | `h2_server_failure(s)`; while it runs, the budget's refusal of a request's allocation that the connection survived | `h2_server_peer_code(s) -> u32`: the peer's GOAWAY code |
+| `H2_Tunnel` | `h2_tunnel_failure(t)`: `.Peer_Reset` or `General_Error.Closed` | `h2_tunnel_peer_code(t) -> u32` |
+| `H3_Exchange` | `h3_exchange_failure(x)` | `h3_exchange_peer_code(x) -> u64`, `h3_exchange_not_processed(x) -> bool` |
+| `H3_Client_Tunnel` | `h3_tunnel_failure(t)` | `h3_tunnel_peer_code(t) -> u64`, `h3_tunnel_not_processed(t) -> bool` |
+| `H3_Listener` | `h3_listener_failure(l)` | |
+| `WS_Dial` | `ws_dial_failure(d)` | `ws_dial_status(d) -> int`: the answer's HTTP status |
+| `WS_Session` | `ws_session_closed(s) -> (WS_Close, bool)`; `WS_Close.error` follows section 1 | `WS_Close`'s reason, codes, status, frame, message, upgrade and budget |
+| `Client_Exchange` | `client_exchange_failure(x)` | `client_exchange_failure_protocol(x) -> Protocol`, `client_exchange_fallback_failure(x) -> Error` (HTTP/3's failure when the request fell back to TCP), `client_exchange_peer_code(x) -> u64`, `client_exchange_not_processed(x) -> bool` |
+| `Server` | `server_failure(s)`: the listener's fatal accept error or the HTTP/3 listener's failure, the first | |
+| `Server_Request` | `request_failure(r)`: why `request_reset` is true | |
+| `Body_Encoder` | `body_encoder_failure(e)` | |
 
-#### The TLS error is one union
+## 3. The capsules' errors at the root
+
+A capsule reports an error as Odin's own packages do: one union per package,
+`Error :: union #shared_nil { ... }`, its areas each an enum, no member that
+only says to read another field.
+
+| Package | Union | Variants | At the root |
+| --- | --- | --- | --- |
+| `runtime` | `Error` | `General_Error`, `net.Network_Error`, `runtime.Allocator_Error`, `Platform_Error` | `Runtime_Error`; `General_Error` and `Platform_Error` are the root's own |
+| `owned` | `Error` | `Owned_Error`, `mem.Allocator_Error` | `Owned_Chunk_Error` (the union `owned_allocate`, `owned_copy_bounded` and `owned_take_dynamic` return), `Owned_Error` |
+| `budget` | `Error` (the scope procedures return `Scope_Error` alone) | `Scope_Error`, `Allocator_Error`, `mem.Allocator_Error` | `Budget_Error`, `Budget_Scope_Error` (listed), `Budget_Allocator_Error` (mapped) |
+| `http` | `Error` | `HTTP_Error`, `mem.Allocator_Error` | `HTTP_Parse_Error` (the union `http_url_parse` and `http_alt_svc_parse` return), `HTTP_Error` (listed) |
+| `http/hpack` | `Error` | `HPACK_Error`, `mem.Allocator_Error` | none (no root procedure reports it) |
+| `http/v2` | `Error` | `HTTP2_Error`, `Error_Code`, `mem.Allocator_Error`, `budget.Scope_Error` | `HTTP2_Error`, `H2_Error_Code` (listed) |
+| `http/v3` | `Error` | `HTTP3_Error`, `Error_Code` | none: the root reports the client's `Client_Error` (`H3_Client_Error`, mapped) |
+| `websocket` | `Error` (frame and upgrade return their enum alone) | `Message_Error`, `mem.Allocator_Error` | `WS_Error` (`WS_Close.message`), `WS_Upgrade_Error` (listed), `WS_Frame_Error`, `WS_Message_Error` |
+| `compress` | `Error` (the step decoders return `Decode_Error` alone) | `General_Error`, `Brotli_Error`, `io.Error`, `runtime.Allocator_Error` | `Coding_Decode_Error` (listed) |
+| `tls` | `Error` | see below | `TLS_Error`; the area enums `TLS_*_Error` (listed), `Certificate_Error` (mapped) |
+
+The root lists a capsule's enum in its own `Error` when a `*_failure` reports
+it as a cause and none of its member names is one of the checks the introduction
+keeps bare (`Pending`, `Timeout`, `Capacity`, `Peer_Reset`, `Wrong_Task`,
+`Wrong_Phase`, `Not_Initialized`, `Unsupported`). An enum whose names clash
+is mapped onto the root's values where the facade translates (`h3_client_error`,
+`error_from_tls`, `budget_allocator_failure`, `server_exchange_error`):
+
+- `H3_Client_Error` has `Capacity` and `Peer_Reset`: mapped (row 7, 11, 12,
+  13, 15; `.Certificate` and `.Body_Limit` as section 2 says).
+- `Certificate_Error` has `Capacity`: mapped by `error_from_tls`, and a
+  failure whose TLS cause is one returns that translation.
+- `Budget_Allocator_Error` is the allocator's own refusal: mapped, as before.
+- `HTTP2_Error` shares `Closed`, `Invalid_Config`, `Limit_Exceeded` and
+  `Invalid_Input` with other variants; none is a bare check, so it is listed
+  and those members take its type (`HTTP2_Error.Closed`).
+- `HPACK_Error`, `HTTP3_Error` and HTTP/3's `Error_Code` reach no root
+  procedure's result, so they have no variant.
+
+The root's `Error` holds enums only, never a capsule's union: a lower union
+does not convert into it, so each is unpacked once where the facade
+translates it (`http_cause`, `http2_cause`, `tls_cause`,
+`budget_allocator_failure`, `error_from_runtime`).
+
+A procedure the root declares returns `Error`. An alias of a capsule's
+procedure (`budget_*`, `owned_*`, `http_url_parse`, `cert_pool_*`,
+`certificate_*`, `offload_*`, ...) keeps its capsule's types, as section 1 of
+docs/naming.md keeps their verbs; each such union has a root name.
+
+### The TLS error is one union
 
 Package `tls` has one error type, `tls.Error` (`TLS_Error`), a
 `union #shared_nil` as in the fork's `core:crypto/tls`, and every procedure
@@ -153,187 +312,6 @@ whose enum starts with `None`; no procedure returns a struct of the shape
   `application_record_write`, `application_record_wire_read` and their
   TLS 1.2 counterparts); an `Async_Conn` and a `Server_Async_Conn` keep it in
   the result of their transport operation.
-
-### `connection.translate` keeps the runtime cause
-
-`translate` (`connection_translate` in src/connection.odin since the bridge moved into the root) maps every kind without a
-`network_cause` (`System_Error`, `Allocation_Failed`, `Wrong_Task`,
-`Invalid_Socket`, `Task_Busy`, `Unsupported`, ...) to `TCP_*_Error.Unknown`,
-dropping `system_code`, `allocation_cause` and the kind. The bridge keeps the
-untranslated `Error` beside the net error it reports (`translate_kept`: one
-per connection, first wins), and the Stream returns that `Error` instead of
-`error_from_net(Unknown)` (`stream_net_error`). A failed close
-(connection.odin:671, 737) reports `Close_Failed` and keeps its `Error` in
-the same slot.
-
-### Budget refusals are told apart from out-of-memory
-
-The budget allocator turns a scope's refusal into `mem.Out_Of_Memory`
-(`allocator_error`, src/budget/allocator.odin), so a `make` through a
-budget binding cannot tell the two apart. Facade allocations that are charged to a budget
-use `budget_allocate`/`budget_reserve`, which return `Budget_Error` (the
-package's union) / `Budget_Scope_Error` (the scope's enum), then map by the
-union's variant: a `Budget_Scope_Error` is the scope's answer
-(`Limit_Exceeded`/`Closed`/`Depth_Exceeded`/`Overflow` give `.Capacity` with
-`budget` set, `Foreign_Root` and `Invalid_*` give `.Invalid_Config`); a
-`mem.Allocator_Error` is the backing allocator's failure and gives
-`.Allocation_Failed` with that cause; a `Budget_Allocator_Error` is the
-allocator's own refusal (`Invalid_*` give `.Invalid_Config`, `Overflow`
-`.Capacity`). This replaces
-`h1_budget_error` and `h1_allocator_error` (http1_server.odin:1345, 1357),
-which websocket.odin also uses. A plain `make` through a budget allocator
-(the H2 request allocator, websocket buffers) stays possible only where the
-failure is reported as `.Capacity` **or** `.Allocation_Failed` after reading
-`budget_stats(binding).rejected` before and after.
-
-## 2. One failure accessor shape
-
-Every handle that can fail has exactly one accessor:
-
-```odin
-X_Failure :: struct {
-	error: Error,      // the terminal Error, the one the handle's calls return
-	...                // protocol detail, zero when it does not apply
-}
-x_failure :: proc(h: ^X) -> X_Failure
-```
-
-- **Zero** while the handle has not failed, including before begin.
-- **Valid from the first failure until `*_destroy`**, first failure wins.
-  Reading it does not clear it.
-- **Valid after a failed begin.** A begin that fails leaves the handle in a
-  failed state that holds only its failure: `*_failure` reads it,
-  `*_destroy` zeroes it, and a new begin on it starts over (it does not return
-  `.Already_Initialized`). Today every begin either zeroes the handle
-  (`accept_tls_begin` unwinds the Stream with its TLS error; client and H3
-  begins zero `x`) or leaves stale state.
-- **Callable from the owning task, or with no task running** (section 4).
-- `error` is set whenever any detail field is: the detail never stands alone.
-
-| Handle | Accessor | Struct (fields after `error`) | Change |
-| --- | --- | --- | --- |
-| `Stream` | `stream_failure(s)` | `Stream_Failure { tls: TLS_Error, dns: DNS_Error }` | **renames** `stream_tls_error(s) -> TLS_Error`; the TLS failure is kept after close and after a failed `accept_tls_begin` |
-| `H1_Exchange` | `h1_exchange_failure(x)` | `H1_Failure { http, decode, budget }` | adds `error`, `budget` |
-| `H1_Server` | `h1_server_failure(c)` | `H1_Failure` | was `-> http.Error`; the connection's first ending failure, never a per-request answer |
-| `H2_Client` | `h2_client_failure(c)` | `H2_Failure { http, engine, peer_code, not_processed, budget }` | adds `error`, `budget`; the Stream error is kept (no longer a flag) |
-| `H2_Exchange` | `h2_exchange_failure(x)` | `H2_Failure` | adds `error` |
-| `H2_Server` | `h2_server_failure(s)` | `H2_Failure` | **new** (problem 5): the Terminal error, GOAWAY code and Stream error |
-| `H2_Tunnel` | `h2_tunnel_failure(t)` | `H2_Failure` | **new**, gives the peer's RST code (dropped at http2_server.odin:1748 today). **D2** |
-| `H3_Exchange` | `h3_exchange_failure(x)` | `H3_Failure { http, client, decode, not_processed }` | adds `error`; keeps the capsule error from a failed begin |
-| `H3_Client_Tunnel` | `h3_tunnel_failure(t)` | `H3_Failure` | adds `error`; gets the handle and task checks it lacks |
-| `H3_Listener` | `h3_listener_failure(l)` | `H3_Failure` | **renames** `h3_listener_error(l) -> Error` (plan 035 dropped this rename because the proc returned the `Error` itself; it now returns the struct). Also recorded when the capsule listener dies (http3.odin:310), and kept until destroy |
-| `WS_Dial` | `ws_dial_failure(d)` | `WS_Failure { status, upgrade, http, decode, tls, budget }` | was `(status, Upgrade_Error, http.Error)` |
-| `WS_Session` | `ws_session_closed(s) -> (WS_Close, bool)` | unchanged; `WS_Close.error` follows section 1 | none |
-| `Client_Exchange` | `client_exchange_failure(x)` | `Client_Failure { protocol, http, decode, h2, h3, tls, budget }` | adds `error`, `budget`; keeps the dial Error and TLS detail when another connection is alive (client.odin:1217-1224 drops them today) |
-| `Server` | `server_failure(s)` | `Server_Failure { tls }` | **new, D3**: the listener's fatal accept error (server.odin:1000-1004) and the H3 listener's |
-| `Server_Request` | `request_failure(r)` | `Error` | **new, D3**: why `request_reset` is true (peer reset, connection lost, response exchange failed, server cancel, websocket abnormal close) |
-| `Body_Encoder` | `body_encoder_failure(e)` | `Error` | **renames** `body_encoder_failed(e) -> bool`; `.Capacity` for an overflow of `max_output`, `.Allocation_Failed` + cause, `.Not_Initialized` for a nil or never-initialised encoder (the one exception to "zero before begin"), `.Network_Error`/`Protocol_Failed` never (the input is local) |
-
-`Budget_Scope_Error` already has a root name; `budget` is added only where a budget
-can refuse that facade's allocations. Every type a failure struct uses has a
-root name (`HTTP_Error`, `Coding_Decode_Error`, `H2_Engine_Error` with its
-variants `H2_General_Error` and `H2_Error_Code`, `H3_Client_Error`,
-`WS_Upgrade_Error`, `TLS_Error`, `Budget_Scope_Error`).
-
-### The protocol engines' own errors
-
-The HTTP/2 engine (`shared:async/http/v2`) and the HTTP/3 codec
-(`shared:async/http/v3`) report a union of causes, the way Odin's packages do:
-the variant says where the error came from, its value says what, and there is
-no kind that only points at another field.
-
-```odin
-// http/v2
-Error :: union #shared_nil {HTTP2_Error, Error_Code, mem.Allocator_Error, budget.Scope_Error}
-// http/v3
-Error :: union #shared_nil {HTTP3_Error, Error_Code}
-```
-
-`HTTP2_Error` and `HTTP3_Error` are each package's own refusal (a bad
-argument, a call in the wrong state, a bound of its own), named after the
-package as Odin's `PNG_Error` and `ZLIB_Error` are; `Error_Code` is the RFC's code for what the
-peer did; the allocator's and the budget's errors are themselves. Whom the
-error ends is not a cause: `Error_Scope` (the stream or the connection)
-travels beside the `Error`, as the last result of the procedure that judged
-the peer's input or as the `scope` field of its result. What goes on the wire
-for it is separate again: HTTP/2's `Terminal_Event.code` is the GOAWAY code,
-and HTTP/3's `error_code(error, scope)` is the application error code.
-
-`H2_Failure.engine` carries the HTTP/2 union. `h2_engine_error` maps it to the
-root `Error`: an `Error_Code` is row 19, `HTTP2_Error.Limit_Exceeded` and a
-`budget.Scope_Error` are `.Capacity`, an allocator's error is `.Allocation_Failed`
-with that cause, `Invalid_State` is `.Wrong_Phase`, `Invalid_Config` and
-`Invalid_Input` are `.Invalid_Config`, `Closed` is `.Closed`, and
-`Destination_Undersized` and `Overlapping_Buffers` are row 21.
-
-## 3. Capsule error types and bool results at the root
-
-A capsule reports an error as Odin's own packages do: one union per package,
-`Error :: union #shared_nil { ... }`, whose variant says where the error came
-from and whose value says what. There is no `kind` field and no kind that only
-says to read another field: a failed allocation is the allocator's
-`mem.Allocator_Error`, a scope's refusal the scope's `Scope_Error`.
-
-| Package | Union | Variants | Root names |
-| --- | --- | --- | --- |
-| `owned` | `Error` | `Owned_Error`, `mem.Allocator_Error` | `Owned_Error`, `Owned_General_Error` |
-| `budget` | `Error` (allocator and scope-tree procedures; the scope procedures return `Scope_Error` alone) | `Scope_Error`, `Allocator_Error`, `mem.Allocator_Error` | `Budget_Error`, `Budget_Scope_Error`, `Budget_Allocator_Error` |
-| `http` | `Error` | `HTTP_Error`, `mem.Allocator_Error` | `HTTP_Error`, `HTTP_General_Error` |
-| `http/hpack` | `Error` | `HPACK_Error`, `mem.Allocator_Error` | none |
-| `websocket` | `Error` (the message procedures; frame and upgrade return `Frame_Error` and `Upgrade_Error` alone) | `Message_Error`, `mem.Allocator_Error` | `WS_Error`, `WS_Message_Error` |
-| `compress` | `Error` (the one-shot Brotli procedures; the step codecs return `Decode_Error` alone) | `compress.General_Error`, `Brotli_Error`, `io.Error`, `runtime.Allocator_Error` | none |
-| `tls` | `Error` | among others `Certificate_Error` (a chain or key, or a `Certificate` refusing a call) | `TLS_Error`, `Certificate_Error` |
-
-A package whose causes are one area names its enum after the package, acronyms
-in capitals, as Odin's `PNG_Error` and `ZLIB_Error`: `HTTP_Error`,
-`HPACK_Error`, `HTTP2_Error`, `HTTP3_Error`, `Owned_Error`. `General_Error` is
-left to a package with several areas and a shared bucket (`tls`). At the root,
-`<Prefix>_Error` names a package's union, the type its procedures return and
-the root's failure structs hold (`HTTP_Error` is `http.Error`, `Owned_Error`
-is `owned.Error`, `TLS_Error` is `tls.Error`); the package's own enum, whose
-name already carries the package, takes `<Prefix>_General_Error`
-(`HTTP_General_Error` is `http.HTTP_Error`, `Owned_General_Error` is
-`owned.Owned_Error`, `H2_General_Error` is `http2.HTTP2_Error`).
-
-Two variants of one union may share a member name (`budget.Scope_Error` and
-`budget.Allocator_Error` both have `Overflow`; no two enums of `tls` do).
-Odin refuses the bare
-`.Overflow` for such a union: write the enum's name,
-`error == budget.Allocator_Error.Overflow`. A member that exists once
-compares bare, as in `error == .Limit_Exceeded`.
-
-Rule: a root proc declared in `src/*.odin` returns `Error`; the capsule's
-detail lives in the handle's failure struct. Aliases of capsule procs
-(`exchange_*`, `offload_*`, `budget_*`, `root_pool_*`, ...) keep their
-capsule's types, as section 1 of docs/naming.md keeps their verbs.
-
-| Proc | Today | Proposed | Note |
-| --- | --- | --- | --- |
-| `response_exchange_init` | `-> Exchange_Error` | `-> Error` | `Invalid_State` gives `.Wrong_Phase`, `Allocation_Failed` gives `.Allocation_Failed` + cause, `Budget_Rejected` gives `.Capacity`. surf tests/support/site/site.odin:223 reads only `.kind` |
-| `h1_exchange_check` | `-> http.Error` | `-> H1_Failure` | a validator: `error` is `.Invalid_Config`/`.Unsupported`, `http` says which rule |
-| `ws_dial_failure` | `-> (int, Upgrade_Error, http.Error)` | `-> WS_Failure` | section 2 |
-| `h1_server_failure` | `-> http.Error` | `-> H1_Failure` | section 2 |
-| `stream_tls_error` | `-> TLS_Error` | `stream_failure -> Stream_Failure` | section 2 |
-| `h3_listener_error` | `-> Error` | `h3_listener_failure -> H3_Failure` | section 2 |
-| `credential_store_from_pem`, `credential_store_destroy` | `TLS_Error` (its `Credential_Error` and `Credential_Store_Error` variants; a struct named `Credential_Error` when this was written) | **keep (D4)** | key material with no handle to hold a failure (`from_pem` returns nil on failure); same family as the `root_pool_*` and `server_ticket_keys_*` aliases, which return capsule errors. Alternative: `-> (^Credential_Store, Error)` and lose which PEM part failed |
-| `offload_submit_deferred` | `(Offload_Handle, Offload_Error)` | **keep (D4)** | the sibling of the alias `offload_submit_scoped`; changing one of the pair splits the offload surface |
-| `body_decoder_step` | `-> Coding_Decode_Result` | keep | a codec step's result (status, counts, error), not a failure report |
-| `ws_accept_h1/h2/h3` | `(WS_Refusal, Error)` | keep | `WS_Refusal` is what the caller sends; `Error` follows section 1 |
-
-Bool results:
-
-| Proc | Today | Proposed |
-| --- | --- | --- |
-| `body_encoder_failed(e) -> bool` | true for nil, uninitialised and failed alike; brotli codec errors never reported | `body_encoder_failure(e) -> Error` (above) |
-| `body_encoder_finish(e) -> bool` | false = pull first, or failed, or nil | `-> Error`: `.None` finished, `.Pending` pull output first, else the failure |
-| `deferred_producer(d) -> (Deferred_Producer, bool)` | false = not begun or retain refused | `-> (Deferred_Producer, Error)`: `.Not_Initialized`, `.Closed` (released) |
-| `ws_session_message_next(s, out) -> bool` | false = invalid, `out == nil`, or nothing yet; never says the session ended | `-> Error`: `.None` message in `out`; `.Pending` none yet; `.Not_Initialized`/`.Invalid_Config`; after the last message of an ended session, the session's end kind (`.Peer_Closed` clean close, `.Closed` local, `.Peer_Reset`, ...) |
-
-Kept as bools (they answer a question, they do not report success):
-`deferred_producer_complete` (was this the first completion), `deferred_poll`,
-`stream_idle`, `stream_quiescent`, `h1_exchange_reusable`, `h2_client_can_open`,
-`request_closed`, `request_reset`, `*_exchange_sent`, the `*_detach` ok flags,
-`address_public_only`, `deadline_expired`.
 
 ## 4. Task affinity
 
@@ -443,7 +421,7 @@ of a cancelled task is `.Cancelled`) changes to "with a deadline: `.Pending`";
 tests/unit/runtime/socket_test.odin:277 (`.Cancelled` probe) is checked again.
 The STOP condition of plan 036 applies if a runtime test cannot be reconciled.
 
-## 6. Site-by-site change list
+## 6. Site-by-site change list (history: the struct model)
 
 At a5561e6. "→" gives the new kind and the cause that must be filled. Sites
 that already match the table are not listed. "fail" = the exchange's sticky
