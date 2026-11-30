@@ -6,9 +6,17 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/3 asks for the client certificates that TCP asks for
+
+A behaviour change of the unified server (`Server_Config`). No names change.
+
+| Before | Now |
+| --- | --- |
+| `Server_Config.tls.store` was carried over to the HTTP/3 listener, `tls.client_auth` was not. A server that required client certificates over HTTP/1.1 and HTTP/2 served anonymous HTTP/3 clients unless it also set `http3.client_auth` | A nil `http3.client_auth` is `tls.client_auth`, as a nil `http3.credentials` is `tls.store`. **Hosts check**: a server with `tls.client_auth` and HTTP/3 now asks HTTP/3 clients for a certificate too, and refuses one without it under `.Require`. To keep anonymous HTTP/3, set `http3.client_auth` to a `Client_Auth_Config` with `mode = .Disabled` |
+
 ### The unified server names a request's client certificate
 
-An addition to the unified server: `request_peer(r)` returns the `Peer_Identity` (authenticated, and the SHA-256 of the leaf certificate) that the TLS handshake of the request's connection authenticated, over HTTP/1.1, HTTP/2 and HTTP/3, and `H3_Request.peer_identity` carries the same for an `H3_Listener` handler. Before, a handler of `Server` could not tell which client certificate `Accept_TLS_Config.client_auth` or `H3_Listener_Config.client_auth` had accepted; Saba's `tls_peer_identity` had no counterpart above `stream_peer`. The value is the zero `Peer_Identity` over cleartext, without `client_auth`, and when the client sent no certificate. **Hosts check**: nothing to change. A server that wants client certificates over HTTP/3 sets `http3.client_auth` as well as `tls.client_auth`: only `tls.store` is carried over to the HTTP/3 listener.
+An addition to the unified server: `request_peer(r)` returns the `Peer_Identity` (authenticated, and the SHA-256 of the leaf certificate) that the TLS handshake of the request's connection authenticated, over HTTP/1.1, HTTP/2 and HTTP/3, and `H3_Request.peer_identity` carries the same for an `H3_Listener` handler. Before, a handler of `Server` could not tell which client certificate `Accept_TLS_Config.client_auth` or `H3_Listener_Config.client_auth` had accepted; Saba's `tls_peer_identity` had no counterpart above `stream_peer`. The value is the zero `Peer_Identity` over cleartext, without `client_auth`, and when the client sent no certificate. **Hosts check**: nothing to change.
 
 ### A shutdown from another thread no longer races the server's destroy
 

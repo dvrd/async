@@ -113,9 +113,8 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 		protocols = {.HTTP1, .H2},
 	}
 	if mode == "server-h3" {
-		// The HTTP/3 listener takes tls.store but not tls.client_auth.
+		// The HTTP/3 listener takes tls.store and tls.client_auth.
 		app.config.protocols = {.HTTP1, .H2, .H3}
-		app.config.http3.client_auth = auth
 	}
 	app.task = {
 		data      = app,

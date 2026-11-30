@@ -1704,10 +1704,11 @@ up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	return .Done
 }
 
-// A server that asks for client certificates over TCP and HTTP/3: a client
-// that presents one is named by request_peer on each protocol (authenticated,
-// with the SHA-256 of its certificate), and a client that presents none is
-// served with the zero identity.
+// A server that asks for client certificates in tls.client_auth, which the
+// HTTP/3 listener takes too: a client that presents one is named by
+// request_peer on each protocol (authenticated, with the SHA-256 of its
+// certificate), and a client that presents none is served with the zero
+// identity.
 @(test)
 server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1741,7 +1742,6 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	config := async.Server_Config {
 		tls       = async.Accept_TLS_Config{store = app.store, client_auth = &auth},
 		protocols = {.HTTP1, .H2, .H3},
-		http3     = {client_auth = &auth},
 	}
 	if us_start_shared(t, app, &r, config) {
 		port := app.port
