@@ -310,9 +310,9 @@ full CPU). A callback that returns `.Waiting` with a timer but never ends
 would block `join` forever; rule 1 forbids a zero deadline, and rule 3
 re-yields a callback that armed nothing. The reactor must keep polling while
 `stopping` and tasks are waiting; that needs a scheduler test. Tests that pin
-today's refusal: tests/runtime/reactor_test.odin:154 (`sleep_until_earlier`
+today's refusal: tests/unit/runtime/reactor_test.odin:154 (`sleep_until_earlier`
 of a cancelled task is `.Cancelled`) changes to "with a deadline: `.Pending`";
-tests/runtime/socket_test.odin:277 (`.Cancelled` probe) is checked again.
+tests/unit/runtime/socket_test.odin:277 (`.Cancelled` probe) is checked again.
 The STOP condition of plan 036 applies if a runtime test cannot be reconciled.
 
 ## 6. Site-by-site change list

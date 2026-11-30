@@ -13,7 +13,7 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 - The API rules (nothing public is made private; the root covers the common case) are in `docs/architecture.md`; the README is the consumer's entry point.
 - The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
 - Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
-- `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--e2e`).
+- `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package connection`, `--unit`, `--integration`, `--e2e`).
 - `ODIN_COMMIT` records the fork commit that CI tests with. When the fork moves and the suites pass against it, run `task odin:pin` and commit `ODIN_COMMIT` with the change.
 - `docs/releases.md` is the short version of the release rules below.
 
@@ -31,7 +31,7 @@ Keep worktrees outside the repository directory: the test harness stages a copy 
 
 In the worktree:
 
-1. Make the change. Every behavior change needs a test. In the runtime packages (the root package `src/*.odin`, `runtime`, `connection`) each source file has exactly one unit test file (`tests/<source>_test.odin` for the root, `tests/<package>/<source>_test.odin` otherwise). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
+1. Make the change. Every behavior change needs a test. In the runtime packages (the root package `src/*.odin`, `runtime`, `connection`) each source file has exactly one unit test file (`tests/unit/<source>_test.odin` for the root, `tests/unit/<package>/<source>_test.odin` otherwise). Module packages group their unit tests by topic in `tests/unit/<module>/`. In-package tests that use sockets, threads or processes go in `tests/integration/<package>/internal/`, tests over a capsule's public names in `tests/integration/<package>/`, tests over the root package's public API in `tests/e2e/async/`, and fixtures in `tests/testdata/<area>/` (`docs/testing.md`).
 2. Run `task test` and read the result. A test that fails only sometimes is a finding: reproduce it on an untouched `develop` before deciding whether your change caused it.
 3. Commit with a conventional subject, because the subjects choose the next version (see the table in step 3). Explain why in the body.
 

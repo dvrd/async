@@ -1,18 +1,26 @@
 # Testing async
 
-Run `task check` for every suite. `task test:odin -- --unit` runs only the unit tests, `--e2e` only the integration suites and `--package connection` only one package.
+Run `task check` for every suite. `task test:odin -- --package connection` runs one package's suites. `--unit`, `--integration` and `--e2e` select suites by kind, and can be combined: `--unit` runs only the unit suites, `--integration` only the integration suites (in-package and external), `--e2e` only the root package's public API suites.
 
-| Location | Contents |
-| --- | --- |
-| `tests/<source>_test.odin` | Unit tests of the root package's `src/<source>.odin` (`tests/async_test.odin` for `src/async.odin`, which re-exports the runtime) |
-| `tests/<package>/<source>_test.odin` | Unit tests of `src/<package>/<source>.odin` |
-| `tests/e2e/<suite>/` | Integration suites over the public interface, with real sockets, threads and processes |
-| `tests/e2e/consumer/` | A program that imports only `shared:async`, as Saba and surf will: the unified server and client and a websocket echo over HTTP/1.1, HTTP/2 and HTTP/3; the run fails if it imports `shared:async/<package>` (`--package consumer`) |
-| `tests/e2e/testdata/`, `tests/e2e/load107/` | Fixture programs and the load comparison that the harness builds |
-| `tests/<module>/`, `tests/e2e/<module>/` | Tests of a module package: `tls`, `quic`, `http`, `websocket`, `compress`, `budget`, `owned` and their subpackages |
-| `tools/harness/` | The suite runner, the API snapshot check and the interop, gate, load and profile controllers |
+`tests/` is laid out by kind:
 
-Each source file of the runtime packages (the root package `src/*.odin`, `runtime`, `connection`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
+| Location | Kind | Contents |
+| --- | --- | --- |
+| `tests/unit/<source>_test.odin` | unit | Unit tests of the root package's `src/<source>.odin` (`tests/unit/async_test.odin` for `src/async.odin`, which re-exports the runtime) |
+| `tests/unit/<package>/` | unit | Unit tests of `src/<package>/`: `<source>_test.odin` for each `src/<package>/<source>.odin` in the runtime packages, tests grouped by topic in the module packages |
+| `tests/integration/<package>/` | integration | A package of its own over the public names of the capsule `src/<package>`, with real sockets, threads and processes, and the peer programs it builds (`tests/integration/http/v2/{client,server,pressure}`, `tests/integration/websocket/peer`, `tests/integration/http/v3/reset_peer`) |
+| `tests/integration/<package>/internal/` | integration | In-package integration tests: they declare `package <package>` to reach private declarations but use sockets, threads or processes. `tests/integration/async/internal/` holds the root package's |
+| `tests/e2e/async/` | e2e | The root package's public API over `shared:async`, with real sockets, threads and processes |
+| `tests/e2e/consumer/` | e2e | A program that imports only `shared:async`, as Saba and surf will: the unified server and client and a websocket echo over HTTP/1.1, HTTP/2 and HTTP/3; the run fails if it imports `shared:async/<package>` (`--package consumer`) |
+| `tests/e2e/programs/` | | Programs over the root package that `task test:vendor-project`, `task test:connect-lifecycle` and `task test:connect-compatibility` build |
+| `tests/interop/` | | The programs and peers that `task interop:*` and `task gate:*` build: `tls/` (flight, TCP, offer matrix, signing, ClientHello, mTLS, resumption, ALPN, public owner), `quic/` (ECN, cross-path, 0-RTT, and two standalone peers), `connection/` (the TLS and outbound gate programs) |
+| `tests/load/` | | `load107` (the load comparison, and its metrics tests that `task test:metrics` runs), `deadline_load` and `deadline_profile` |
+| `tests/testdata/` | | Every fixture, once, by area: `credentials/` (RSA, ECDSA, RSA-PSS and the Ed25519 `leaf`/`key`/`root` chain), `mtls/`, `tls/` (ClientHello captures), `hpack/`, `http2/`, `compress/` (gzip, DEFLATE and Brotli vectors), each with its generator and README |
+| `tools/harness/` | | The suite runner, the API snapshot check and the interop, gate, load and profile controllers |
+
+Unit and in-package integration suites declare the package they test, so they reach private declarations: the runner copies a suite's files into a staged copy of `src/<package>` (`src/` for the root) for that suite's run alone and compiles them there. A `#load` or `#directory` path in such a file is therefore relative to `src/<package>`, not to the file (`#load("../../tests/testdata/mtls/root.pem")` from `tests/unit/tls/`); in every other suite and program it is relative to the file. Each source file of the runtime packages (the root package `src/*.odin`, `runtime`, `connection`) has exactly one unit test file in `tests/unit/` and each unit test file names its source; `task check` fails otherwise. In-package integration suites are exempt from that rule. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
+
+A test that needs a fixture loads it from `tests/testdata/<area>/`; a byte-identical copy elsewhere is not allowed.
 
 ## The public root API
 
@@ -39,13 +47,13 @@ CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `
 | libnghttp2 | `libnghttp2` | HTTP/2 interop and the async HTTP/2 client suite |
 | libnghttp3 1.x | `libnghttp3` | the HTTP/3 QPACK peer |
 | libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
-| Brotli | `brotli` | regenerating the compress fixtures (`tests/e2e/compress/incremental/generate`); no suite runs it |
+| Brotli | `brotli` | regenerating the compress fixtures (`tests/testdata/compress/generate`); no suite runs it |
 | Go | `go` | the `interop:tls-*` commands and the fixture generators; no suite runs it |
 | `task` | `go-task` | the commands in this file |
 
 Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
 
-The suites find curl and the nghttp libraries on any platform (`interop_tools_test.odin`, the same file in `tests/http/v3`, `tests/e2e/async` and `tests/e2e/http/v2/interop`): a variable below first, then `pkg-config` (libraries) or Homebrew (`brew --prefix`), then `PATH` (curl). A curl must list the feature or protocol the test needs in `curl -V`. A variable that is set is the only candidate, so a wrong path fails or skips instead of falling back. Setting one to `none` declares the tool absent on purpose: its tests skip with the warning even under `CI`.
+The suites find curl and the nghttp libraries on any platform (`interop_tools_test.odin`, the same file in `tests/unit/http/v3`, `tests/e2e/async` and `tests/integration/http/v2/interop`): a variable below first, then `pkg-config` (libraries) or Homebrew (`brew --prefix`), then `PATH` (curl). A curl must list the feature or protocol the test needs in `curl -V`. A variable that is set is the only candidate, so a wrong path fails or skips instead of falling back. Setting one to `none` declares the tool absent on purpose: its tests skip with the warning even under `CI`.
 
 | Variable | Meaning |
 | --- | --- |
@@ -59,7 +67,7 @@ The suites find curl and the nghttp libraries on any platform (`interop_tools_te
 
 ## The address sanitizer
 
-CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-dev`, clang's sanitizer runtimes, which the pinned Odin links for `-sanitize:address`) runs the unit and e2e suites of `async`, `http/v3`, `http/v2`, `tls`, `connection` and `quic` with `-sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. A use-after-free that a normal build survives in silence fails there. To run one locally:
+CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-dev`, clang's sanitizer runtimes, which the pinned Odin links for `-sanitize:address`) runs every suite of `async`, `http/v3`, `http/v2`, `tls`, `connection` and `quic` with `-sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. A use-after-free that a normal build survives in silence fails there. To run one locally:
 
 ```sh
 task test:odin -- --package async --e2e -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
@@ -71,11 +79,11 @@ On macOS Apple's clang cannot link it: put Homebrew's LLVM first, `PATH="$(brew 
 
 The network parsers have seeded mutation tests (`fuzz_test.odin` and `*_fuzz_test.odin` in their test directories): HTTP/1.1 heads and the chunk decoder, HPACK blocks, QPACK sections and instructions, Alt-Svc, Accept-Encoding, WebSocket frame headers, HTTP/2 frames and HTTP/3 frames and SETTINGS. Each starts from valid encodings, flips, inserts and truncates bytes, and asserts an error or a value within bounds. The seed is fixed and a file runs in well under two seconds; a crash is reproducible from the seed in the file.
 
-A directory under `tests/` that holds `*_test.odin` files but belongs to no suite fails `task test:odin` instead of silently never running; add its package to `MODULE_OWNERS`.
+A directory under `tests/` that holds `*_test.odin` files but belongs to no suite fails `task test:odin` instead of silently never running; add its package to `MODULE_OWNERS`. Files directly in `tests/integration/async/` are such a directory: the root package's public API suite is `tests/e2e/async/`.
 
 ## HTTP/3 client against faulty servers
 
-Saba once ran its binary as an HTTP/3 client against faulty aioquic servers. Those cases tested this library's client, so Saba dropped them (its commit 5328934) and they live in `tests/http/v3/` instead, in Odin and without new dependencies. The faulty server is one of three kinds:
+Saba once ran its binary as an HTTP/3 client against faulty aioquic servers. Those cases tested this library's client, so Saba dropped them (its commit 5328934) and they live in `tests/unit/http/v3/` instead, in Odin and without new dependencies. The faulty server is one of three kinds:
 
 - **Relay**: the package's listener behind a UDP relay that runs on the listener's own thread, between two `listener_step` calls, so it can read the connection's keys without a race. It seals packets of its own with the server's keys, holds, reorders or rewrites datagrams, and reads the client's packets with the server's keys.
 - **Scripted listener**: the listener, with a request handler or a per-step hook that writes what the listener never would: raw frames on its control or request stream, rewritten SETTINGS, PINGs queued on the connection.
