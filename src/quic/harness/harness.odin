@@ -519,12 +519,11 @@ ecn_congestion :: proc(m: ^Model, now, sent_at: i64) {
 	}
 }
 
+// The smallest n with 2^n >= v; 0 for v <= 1.
 @(private)
-floor_log2 :: proc(v: u64) -> int {
+ceil_log2 :: proc(v: u64) -> int {
 	n := 0
-	x := v
-	for x > 1 {
-		x >>= 1
+	for n < 64 && u64(1) << uint(n) < v {
 		n += 1
 	}
 	return n
@@ -543,7 +542,10 @@ pn_wire_length :: proc(full_pn: u64, has_largest_acked: bool, largest_acked: u64
 	} else {
 		unacked = full_pn - largest_acked
 	}
-	min_bits := floor_log2(unacked) + 1
+	// RFC 9000 A.2 takes the exact logarithm, so the bits round up: the
+	// encoding must span more than twice the unacknowledged range (section
+	// 17.1), and one bit too few lets the peer decode another packet number.
+	min_bits := ceil_log2(unacked) + 1
 	nbytes = (min_bits + 7) / 8
 	if nbytes < 1 {
 		nbytes = 1

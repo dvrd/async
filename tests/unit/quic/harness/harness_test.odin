@@ -132,14 +132,15 @@ published_constants_and_self_check :: proc(t: ^testing.T) {
 }
 
 @(test)
-floor_log2_of_powers_and_neighbours :: proc(t: ^testing.T) {
-	testing.expect_value(t, floor_log2(0), 0)
-	testing.expect_value(t, floor_log2(1), 0)
-	testing.expect_value(t, floor_log2(2), 1)
-	testing.expect_value(t, floor_log2(3), 1)
-	testing.expect_value(t, floor_log2(255), 7)
-	testing.expect_value(t, floor_log2(256), 8)
-	testing.expect_value(t, floor_log2(max(u64)), 63)
+ceil_log2_of_powers_and_neighbours :: proc(t: ^testing.T) {
+	testing.expect_value(t, ceil_log2(0), 0)
+	testing.expect_value(t, ceil_log2(1), 0)
+	testing.expect_value(t, ceil_log2(2), 1)
+	testing.expect_value(t, ceil_log2(3), 2)
+	testing.expect_value(t, ceil_log2(255), 8)
+	testing.expect_value(t, ceil_log2(256), 8)
+	testing.expect_value(t, ceil_log2(257), 9)
+	testing.expect_value(t, ceil_log2(max(u64)), 64)
 }
 
 @(test)
@@ -252,4 +253,32 @@ early_key_discard_at_is_three_ptos_and_saturates :: proc(t: ^testing.T) {
 	// 333 + 4 * 166 + 25 = 1022 per PTO in the application space.
 	testing.expect_value(t, early_key_discard_at(&h.m, 1000), i64(1000 + 3 * 1022))
 	testing.expect_value(t, early_key_discard_at(&h.m, max(i64) - 10), max(i64))
+}
+
+// The length rounds the logarithm up (RFC 9000 A.2): one byte carries up to
+// 128 unacknowledged packets, two up to 2^15, three up to 2^23. With the
+// logarithm rounded down, 129 to 255 unacknowledged packets took one byte,
+// and a peer that had seen nothing past the acknowledged packet decoded a
+// different number.
+@(test)
+pn_wire_length_rounds_the_logarithm_up :: proc(t: ^testing.T) {
+	Case :: struct {
+		unacked: u64,
+		nbytes:  int,
+	}
+	cases := []Case {
+		{1, 1}, {2, 1}, {127, 1}, {128, 1}, {129, 2}, {201, 2}, {255, 2}, {256, 2},
+		{1 << 15, 2}, {1 << 15 + 1, 3}, {1 << 23, 3}, {1 << 23 + 1, 4}, {1 << 31, 4},
+	}
+	for c in cases {
+		largest_acked := u64(1000)
+		full := largest_acked + c.unacked
+		n, truncated, err := pn_wire_length(full, true, largest_acked)
+		testing.expectf(t, err == .None && n == c.nbytes, "%d unacknowledged: %d bytes (%v), want %d", c.unacked, n, err, c.nbytes)
+		// The peer's largest received packet may be the acknowledged one.
+		decoded, ok := pn_decode(true, largest_acked, truncated, n * 8)
+		testing.expectf(t, ok && decoded == full, "%d unacknowledged in %d bytes decoded %d, sent %d", c.unacked, n, decoded, full)
+	}
+	_, _, err := pn_wire_length(1000 + 1 << 31 + 1, true, 1000)
+	testing.expect_value(t, err, Error.Invalid_Input)
 }

@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### QUIC packet numbers are long enough to decode
+
+A behaviour fix of the QUIC sender (`quic/harness` `pn_wire_length`, used by `quic/conn` for every packet). No names change.
+
+| Before | Now |
+| --- | --- |
+| The packet number length took the logarithm of the unacknowledged range rounded down, where RFC 9000 Appendix A.2 takes it exactly. With 129 to 255 packets unacknowledged the number went out in one byte (and likewise one byte short just past each power of two), which does not span twice that range (section 17.1): a peer that had received nothing past the acknowledged packet decoded another packet number, and the packet failed to decrypt. It needed more than 128 packets in flight without an acknowledgement | The logarithm rounds up: one byte carries up to 128 unacknowledged packets, two up to 2^15, three up to 2^23. **Hosts check**: nothing to change |
+
 ### The signal and offload packages are part of the root
 
 `shared:async/signal` and `shared:async/offload` were packages that only the root used. They are now `src/signal.odin` and `src/offload.odin` in the root package, so the two import paths are gone. Every public name is kept, under the root's prefix; the root already re-exported most of them. Before, a few offload names were reachable only through the package: they are now root names too.
