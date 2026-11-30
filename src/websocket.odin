@@ -2153,6 +2153,10 @@ ws_accept_h2 :: proc(
 	if server == nil || request == nil || s == nil {
 		return {}, {kind = .Invalid_Config}
 	}
+	// The connection's task, before the request or s is touched.
+	if error := task_check(server._driver.task); error.kind != .None {
+		return {}, error
+	}
 	offered: [websocket.MAX_SUBPROTOCOLS]string
 	upgrade, failure := websocket.extended_connect_validate(
 		request.method,
@@ -2215,6 +2219,10 @@ ws_accept_h3 :: proc(
 ) {
 	if l == nil || request == nil || s == nil {
 		return {}, {kind = .Invalid_Config}
+	}
+	// The listener's task, before the request or s is touched.
+	if error := task_check(l._task); error.kind != .None {
+		return {}, error
 	}
 	offered: [websocket.MAX_SUBPROTOCOLS]string
 	upgrade, failure := websocket.extended_connect_validate(
@@ -2673,6 +2681,10 @@ ws_close_error :: proc(s: ^WS_Session, error: Error) {
 ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error {
 	if c == nil || x == nil || s == nil {
 		return {kind = .Invalid_Config}
+	}
+	// The client's task, before s is touched.
+	if error := task_check(c._driver.task); error.kind != .None {
+		return error
 	}
 	if s._self != s {
 		if error := ws_session_init(s, .Client, config); error.kind != .None {

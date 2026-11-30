@@ -708,3 +708,32 @@ ws_dial_refuses_a_dial_alpn :: proc(t: ^testing.T) {
 	testing.expectf(t, other.kind != .Invalid_Config, "without ALPN: %v", other)
 	ws_dial_destroy(&d)
 }
+
+// The HTTP/2 and HTTP/3 entry points check the caller's task before they read
+// the request or touch the session: a call from another task is .Wrong_Task
+// and leaves s as it was (never initialised here, so still not a session).
+@(test)
+ws_tunnel_entry_points_check_the_task_first :: proc(t: ^testing.T) {
+	other: Task
+	request := H2_Request{method = "CONNECT", protocol = "websocket", authority = "example.com", path = "/"}
+
+	server: H2_Server
+	server._driver.task = &other
+	s: WS_Session
+	_, accepted := ws_accept_h2(&server, &request, {}, &s, {})
+	testing.expect_value(t, accepted.kind, Error_Kind.Wrong_Task)
+	testing.expect(t, s._self == nil, "ws_accept_h2 left the session alone")
+
+	l: H3_Listener
+	l._task = &other
+	h3_request := H3_Request{method = "CONNECT", protocol = "websocket", authority = "example.com", path = "/"}
+	_, accepted = ws_accept_h3(&l, &h3_request, {}, &s, {})
+	testing.expect_value(t, accepted.kind, Error_Kind.Wrong_Task)
+	testing.expect(t, s._self == nil, "ws_accept_h3 left the session alone")
+
+	c: H2_Client
+	c._driver.task = &other
+	x: H2_Exchange
+	testing.expect_value(t, ws_connect_h2(&c, &x, {authority = "example.com", path = "/"}, &s, {}).kind, Error_Kind.Wrong_Task)
+	testing.expect(t, s._self == nil, "ws_connect_h2 left the session alone")
+}

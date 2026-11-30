@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The websocket tunnel entry points check the caller's task first
+
+A behaviour fix of `ws_accept_h2`, `ws_accept_h3` and `ws_connect_h2`. No names change.
+
+| Before | Now |
+| --- | --- |
+| A call from a task other than the connection's (the listener's, the client's) validated the request, ran the policy and initialised the session before the tunnel call refused it, then destroyed the session, one the caller had initialised included | The call returns `.Wrong_Task` before it reads the request or touches the session, as docs/errors.md section 4 says every call does. **Hosts check**: nothing to change; a call from the right task is unaffected |
+
 ### HTTP/3 resumes sessions with the TCP side's tickets
 
 A behaviour change of the unified server (`Server_Config`). No names change.
