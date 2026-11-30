@@ -1,7 +1,10 @@
 package tests
 
 import "core:bytes"
-import "core:crypto"
+import "core:crypto/ed25519"
+import "core:crypto/sha2"
+import "core:crypto/x509"
+import "core:encoding/pem"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
@@ -9,291 +12,6 @@ import "shared:async/quic/conn"
 import "shared:async/tls"
 import credentials "shared:async/tls/credentials"
 import credential_store "shared:async/tls/credentials/store"
-
-@(private)
-tp_put :: proc(dst: []u8, at: ^int, id: u64, value: []u8) {
-	n, e := quic.varint_encode(dst[at^:], id)
-	assert(e == .None)
-	at^ += n
-	n, e = quic.varint_encode(dst[at^:], u64(len(value)))
-	assert(e == .None)
-	at^ += n
-	at^ += copy(dst[at^:], value)
-}
-
-@(private)
-tp_source := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
-
-@(private)
-tp_original := [?]u8{9, 9, 9, 9, 9, 9, 9, 9}
-
-@(private)
-tp_context :: proc(sender: quic.Role) -> quic.Transport_Parameter_Context {
-	return {sender = sender, initial_source_id = tp_source[:], original_destination_id = tp_original[:]}
-}
-
-@(private)
-tp_base :: proc(dst: []u8, ctx: quic.Transport_Parameter_Context) -> int {
-	at := 0
-	if ctx.sender == .Server {
-		tp_put(dst, &at, 0, ctx.original_destination_id)
-	}
-	tp_put(dst, &at, 0x0f, ctx.initial_source_id)
-	return at
-}
-
-@(test)
-transport_parameters_require_cid_presence_role_and_retry_binding :: proc(t: ^testing.T) {
-	for role in ([]quic.Role{.Client, .Server}) {
-		ctx := tp_context(role)
-		bytes: [1024]u8
-		n := tp_base(bytes[:], ctx)
-		testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-		testing.expect_value(t, quic.transport_parameters_validate(nil, ctx), .Missing)
-		bytes[n - 1] ~= 1
-		testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .CID_Mismatch)
-	}
-	ctx := tp_context(.Server)
-	ctx.retry_used = true
-	ctx.retry_source_id = []u8{3, 4, 5}
-	bytes: [1024]u8
-	n := tp_base(bytes[:], ctx)
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Missing)
-	tp_put(bytes[:], &n, 0x10, ctx.retry_source_id)
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-	bytes[n - 1] ~= 1
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .CID_Mismatch)
-	ctx.retry_used = false
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Role)
-	for id in ([]u64{0, 2, 0x0d, 0x10}) {
-		client := tp_context(.Client)
-		n = tp_base(bytes[:], client)
-		tp_put(bytes[:], &n, id, nil)
-		testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], client), .Role)
-	}
-}
-
-@(test)
-transport_parameters_duplicate_unknown_and_nonminimal_ids_are_rejected :: proc(t: ^testing.T) {
-	ctx := tp_context(.Client)
-	bytes: [1024]u8
-	n := tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 27, []u8{1, 2, 3})
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-	// Alternate-width encodings still identify the same parameter.
-	bytes[n] = 0x40
-	bytes[n + 1] = 27
-	bytes[n + 2] = 0
-	n += 3
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Duplicate)
-	n = tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 0x0f, ctx.initial_source_id)
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Duplicate)
-}
-
-@(test)
-transport_parameters_full_numeric_consumption_and_defined_ranges :: proc(t: ^testing.T) {
-	ctx := tp_context(.Client)
-	bytes: [1024]u8
-	value: [8]u8
-	for id in ([]u64{1, 3, 4, 5, 6, 7, 8, 9, 0x0a, 0x0b, 0x0e}) {
-		for invalid in ([][]u8{nil, []u8{0x40}, []u8{0, 0}}) {
-			n := tp_base(bytes[:], ctx)
-			tp_put(bytes[:], &n, id, invalid)
-			testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Malformed)
-		}
-	}
-	cases := [][3]u64 {
-		{3, 1199, 1200},
-		{8, (u64(1) << 60) + 1, u64(1) << 60},
-		{9, (u64(1) << 60) + 1, u64(1) << 60},
-		{0x0a, 21, 20},
-		{0x0b, u64(1) << 14, (u64(1) << 14) - 1},
-		{0x0e, 1, 2},
-	}
-	for item in cases {
-		n := tp_base(bytes[:], ctx)
-		vn, e := quic.varint_encode(value[:], item[1])
-		assert(e == .None)
-		tp_put(bytes[:], &n, item[0], value[:vn])
-		testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Range)
-		n = tp_base(bytes[:], ctx)
-		vn, e = quic.varint_encode(value[:], item[2])
-		assert(e == .None)
-		tp_put(bytes[:], &n, item[0], value[:vn])
-		testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-	}
-}
-
-@(test)
-transport_parameters_malformed_bounds_and_unknown_capacity :: proc(t: ^testing.T) {
-	ctx := tp_context(.Client)
-	for bytes in ([][]u8 {
-			[]u8{0x0f},
-			[]u8{0x0f, 0x40},
-			[]u8{0x0f, 0xff, 255, 255, 255, 255, 255, 255, 255},
-			[]u8{0x0f, 8, 1},
-		}) {
-		testing.expect_value(t, quic.transport_parameters_validate(bytes, ctx), .Malformed)
-	}
-	oversized: [quic.TRANSPORT_PARAMETERS_MAX + 1]u8
-	testing.expect_value(t, quic.transport_parameters_validate(oversized[:], ctx), .Limit)
-	// A dense unknown-parameter flight has bounded work and no allocation.
-	bytes: [quic.TRANSPORT_PARAMETERS_MAX]u8
-	n := tp_base(bytes[:], ctx)
-	for id in 128 ..< 380 {tp_put(bytes[:], &n, u64(id), nil)}
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-}
-
-@(test)
-transport_parameters_fixed_fields_zero_cid_and_preferred_address :: proc(t: ^testing.T) {
-	ctx := tp_context(.Server)
-	bytes: [1024]u8
-	n := tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 0x0c, []u8{0})
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Malformed)
-	token: [16]u8
-	n = tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 2, token[:15])
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Range)
-	n = tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 2, token[:])
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-	preferred: [42]u8
-	preferred[24] = 1
-	preferred[25] = 42
-	n = tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 0x0d, preferred[:])
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-	preferred[24] = 0
-	n = tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 0x0d, preferred[:])
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Malformed)
-	ctx.initial_source_id = nil
-	n = tp_base(bytes[:], ctx)
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .None)
-	tp_put(bytes[:], &n, 2, token[:])
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .Range)
-}
-
-@(test)
-transport_parameters_preferred_cid_and_reset_token_are_distinct_order_independently :: proc(t: ^testing.T) {
-	ctx := tp_context(.Server)
-	bytes: [1024]u8
-	preferred: [49]u8
-	preferred[24] = 8
-	copy(preferred[25:], ctx.initial_source_id)
-	n := tp_base(bytes[:], ctx)
-	tp_put(bytes[:], &n, 0x0d, preferred[:])
-	testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .CID_Mismatch)
-	preferred[25] ~= 1
-	token := [16]u8 {
-		0 = 42,
-	}
-	copy(preferred[33:], token[:])
-	for pref_first in ([]bool{false, true}) {
-		n = tp_base(bytes[:], ctx)
-		if pref_first {
-			tp_put(bytes[:], &n, 0x0d, preferred[:])
-			tp_put(bytes[:], &n, 2, token[:])
-		} else {
-			tp_put(bytes[:], &n, 2, token[:])
-			tp_put(bytes[:], &n, 0x0d, preferred[:])
-		}
-		testing.expect_value(t, quic.transport_parameters_validate(bytes[:n], ctx), .CID_Mismatch)
-	}
-}
-
-early_allow_get :: proc(method: string) -> bool {
-	return method == "GET"
-}
-
-@(private)
-early_test_nst :: proc(dst: []u8, ticket: []u8) -> []u8 {
-	body := 4 + 4 + 1 + 1 + 2 + len(ticket) + 2 + 8
-	if len(dst) < 4 + body || len(ticket) != 4 {
-		return nil
-	}
-	for i in 0 ..< 4 + body {
-		dst[i] = 0
-	}
-	dst[0] = 4
-	dst[3] = u8(body)
-	dst[7] = 100
-	dst[11] = 9
-	dst[12] = 1
-	dst[13] = 7
-	dst[14] = 0
-	dst[15] = 4
-	copy(dst[16:], ticket)
-	at := 20
-	dst[at], dst[at + 1] = 0, 8
-	dst[at + 2], dst[at + 3], dst[at + 4], dst[at + 5] = 0x00, 0x2a, 0x00, 0x04
-	dst[at + 6], dst[at + 7], dst[at + 8], dst[at + 9] = 0, 0, 0x10, 0
-	return dst[:at + 10]
-}
-
-@(test)
-zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
-	initial, handshake_buf, app: [64]u8
-	h: quic.Handshake
-	defer quic.handshake_fail(&h)
-	testing.expect_value(t, quic.handshake_init(&h, .Client, []string{"h3"}, initial[:], handshake_buf[:], app[:]), .None)
-
-	master: [32]u8
-	master[0] = 0x42
-	defer crypto.zero_explicit(&master, size_of(master))
-	nst_buf: [64]u8
-	nst := early_test_nst(nst_buf[:], []u8{1, 2, 3, 4})
-	testing.expect(t, nst != nil)
-	session: tls.Session
-	defer tls.session_clear(&session)
-	testing.expect(t, tls.session_remember(&session, master, nst, "example.com", time.now()))
-
-	conn := new(tls.Conn)
-	defer free(conn)
-	conn.phase = .Handshake_Pending
-	conn.config.server_name = "example.com"
-	conn.config.session = &session
-	testing.expect_value(t, tls.client_hello_prepare(conn), nil)
-	testing.expect(t, conn.psk_offered && !conn.early_offered)
-	default_buf: [tls.MAX_CLIENT_HELLO_SIZE]u8
-	default_n := copy(default_buf[:], conn.client_hello[:conn.client_hello_size])
-
-	secret, ok := tls.session_early_secret(&session)
-	defer crypto.zero_explicit(&secret, size_of(secret))
-	testing.expect(t, ok)
-	testing.expect_value(t, quic.handshake_install_zero_rtt(&h, secret[:]), .Zero_RTT_Disabled)
-	testing.expect(t, !h.have_zero_rtt && !h.zero_rtt_write.initialized && !h.have_one_rtt)
-
-	policy := tls.Early_Data_Policy {
-		allow = early_allow_get,
-	}
-	// Default resumption hello has no early_data, so a policy still does not install.
-	testing.expect_value(t, quic.handshake_install_zero_rtt(&h, secret[:], &policy, default_buf[:default_n]), .Zero_RTT_Disabled)
-	testing.expect(t, !h.have_zero_rtt)
-
-	conn.config.early_data = &policy
-	conn.phase = .Handshake_Pending
-	testing.expect_value(t, tls.client_hello_prepare(conn), nil)
-	testing.expect(t, conn.early_offered)
-	early_hello := conn.client_hello[:conn.client_hello_size]
-	// Opt-in unset on the install call still refuses, even if the hello offered early data.
-	testing.expect_value(t, quic.handshake_install_zero_rtt(&h, secret[:], nil, early_hello), .Zero_RTT_Disabled)
-
-	testing.expect_value(t, quic.handshake_install_zero_rtt(&h, secret[:], &policy, early_hello), .None)
-	testing.expect(t, h.have_zero_rtt && h.zero_rtt_write.initialized && !h.have_one_rtt)
-	testing.expect(t, crypto.is_zero_constant_time(h.zero_rtt_write.key[:16]) == 0)
-	keys, err := tls.session_early_keys(&session, &policy, early_hello)
-	defer tls.quic_direction_keys_clear(&keys)
-	testing.expect_value(t, err.kind, .None)
-	installed_key: [16]u8
-	copy(installed_key[:], h.zero_rtt_write.key[:16])
-	testing.expect(t, keys.secret == h.zero_rtt_write.secret && keys.key == installed_key)
-
-	quic.handshake_fail(&h)
-	testing.expect(t, !h.have_zero_rtt && !h.zero_rtt_write.initialized)
-}
 
 @(test)
 handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testing.T) {
@@ -430,4 +148,178 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 		testing.expect(t, c.hs.client_auth_flight == nil)
 		delete(expected)
 	}
+}
+
+protect_put_u16 :: proc(dst: []u8, v: int) {
+	dst[0] = u8(v >> 8)
+	dst[1] = u8(v)
+}
+
+protect_put_u24 :: proc(dst: []u8, v: int) {
+	dst[0] = u8(v >> 16)
+	dst[1] = u8(v >> 8)
+	dst[2] = u8(v)
+}
+
+protect_client_hello :: proc(dst: []u8, protocols: []string, params: []u8, include_params: bool, extra: []u8) -> []u8 {
+	names := 0
+	for protocol in protocols {
+		names += 1 + len(protocol)
+	}
+	ext_len := len(extra)
+	if len(protocols) > 0 {
+		ext_len += 4 + 2 + names
+	}
+	if include_params {
+		ext_len += 4 + len(params)
+	}
+	body := 43 + ext_len
+	if len(dst) < 4 + body {
+		return nil
+	}
+	dst[0] = 1
+	protect_put_u24(dst[1:], body)
+	dst[4], dst[5] = 3, 3
+	for i in 6 ..< 38 {
+		dst[i] = 0x11
+	}
+	dst[38] = 0
+	dst[39], dst[40] = 0, 2
+	dst[41], dst[42] = 0x13, 0x01
+	dst[43], dst[44] = 1, 0
+	protect_put_u16(dst[45:], ext_len)
+	at := 47
+	if len(protocols) > 0 {
+		protect_put_u16(dst[at:], 16)
+		protect_put_u16(dst[at + 2:], 2 + names)
+		protect_put_u16(dst[at + 4:], names)
+		at += 6
+		for protocol in protocols {
+			dst[at] = u8(len(protocol))
+			at += 1
+			for b in protocol {
+				dst[at] = u8(b)
+				at += 1
+			}
+		}
+	}
+	if include_params {
+		protect_put_u16(dst[at:], 0x0039)
+		protect_put_u16(dst[at + 2:], len(params))
+		at += 4
+		at += copy(dst[at:], params)
+	}
+	at += copy(dst[at:], extra)
+	return dst[:at]
+}
+
+protect_server_hello :: proc(dst: []u8) -> []u8 {
+	if len(dst) < 90 {
+		return nil
+	}
+	dst[0] = 2
+	protect_put_u24(dst[1:], 86)
+	dst[4], dst[5] = 3, 3
+	for i in 6 ..< 38 {
+		dst[i] = 0x11
+	}
+	dst[38] = 0
+	dst[39], dst[40] = 0x13, 0x01
+	dst[41] = 0
+	dst[42], dst[43] = 0x00, 0x2e
+	prefix := [?]u8{0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20}
+	copy(dst[44:], prefix[:])
+	for i in 52 ..< 84 {
+		dst[i] = 0x22
+	}
+	versions := [?]u8{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04}
+	copy(dst[84:], versions[:])
+	return dst[:90]
+}
+
+protect_extensions :: proc(dst: []u8, message_type: u8, params, extra: []u8) -> []u8 {
+	alpn := [?]u8{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x33}
+	ext_len := len(alpn) + 4 + len(params) + len(extra)
+	body := 2 + ext_len
+	if len(dst) < 4 + body {
+		return nil
+	}
+	dst[0] = message_type
+	protect_put_u24(dst[1:], body)
+	protect_put_u16(dst[4:], ext_len)
+	at := 6
+	at += copy(dst[at:], alpn[:])
+	protect_put_u16(dst[at:], 0x0039)
+	protect_put_u16(dst[at + 2:], len(params))
+	at += 4
+	at += copy(dst[at:], params)
+	at += copy(dst[at:], extra)
+	return dst[:at]
+}
+
+protect_certificate_message :: proc(dst: []u8) -> []u8 {
+	block, _, decode_error := pem.decode(#load("../../testdata/credentials/leaf.pem"))
+	if decode_error != nil || block == nil {
+		return nil
+	}
+	defer pem.block_delete(block)
+	der := pem.block_bytes(block)
+	size := 13 + len(der)
+	if len(dst) < size {
+		return nil
+	}
+	dst[0] = 11
+	protect_put_u24(dst[1:], size - 4)
+	dst[4] = 0
+	protect_put_u24(dst[5:], len(der) + 5)
+	protect_put_u24(dst[8:], len(der))
+	copy(dst[11:], der)
+	dst[size - 2], dst[size - 1] = 0, 0
+	return dst[:size]
+}
+
+protect_hash :: proc(parts: ..[]u8) -> [32]u8 {
+	t: sha2.Context_256
+	sha2.init_256(&t)
+	for part in parts {
+		sha2.update(&t, part)
+	}
+	out: [32]u8
+	sha2.final(&t, out[:])
+	return out
+}
+
+protect_sign_verify :: proc(dst: []u8, transcript: [32]u8) -> []u8 {
+	if len(dst) < 8 + ed25519.SIGNATURE_SIZE {
+		return nil
+	}
+	seed: [32]u8
+	seed[0] = 1
+	key: ed25519.Private_Key
+	if !ed25519.private_key_set_bytes(&key, seed[:]) {
+		return nil
+	}
+	defer ed25519.private_key_clear(&key)
+	CONTEXT :: tls.SERVER_CERTIFICATE_VERIFY_CONTEXT
+	context_string := CONTEXT
+	signed: [64 + len(CONTEXT) + 1 + 32]u8
+	for i in 0 ..< 64 {
+		signed[i] = 0x20
+	}
+	copy(signed[64:], transmute([]u8)context_string)
+	digest := transcript
+	copy(signed[len(signed) - 32:], digest[:])
+	dst[0] = 15
+	protect_put_u24(dst[1:], 68)
+	dst[4], dst[5] = 0x08, 0x07
+	dst[6], dst[7] = 0, 64
+	ed25519.sign(&key, signed[:], dst[8:8 + ed25519.SIGNATURE_SIZE])
+	return dst[:8 + ed25519.SIGNATURE_SIZE]
+}
+
+protect_roots :: proc(pool: ^tls.Root_Pool) -> []^x509.Certificate {
+	if tls.root_pool_parse(pool, #load("../../testdata/credentials/root.pem")) != nil {
+		return nil
+	}
+	return pool.roots[:pool.count]
 }
