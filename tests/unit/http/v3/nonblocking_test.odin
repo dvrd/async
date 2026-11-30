@@ -236,25 +236,36 @@ pool_exchange_begin_refuses_before_admission :: proc(t: ^testing.T) {
 }
 
 // An exchange without a lane is invalid; one whose lane died is done with
-// the lane's error, or Network when it has none.
+// the lane's error, or Network when it has none, on its first step and on
+// every later one: a lane that died in silence is never read as a completed
+// response (error .None) on the next call. Both phases: the handshake (1)
+// and the request (0, a lane reused at once).
 @(test)
 pool_exchange_step_finishes_on_a_dead_lane :: proc(t: ^testing.T) {
 	done, idle, error := pool_exchange_step(nil)
 	testing.expect(t, done && idle && error == .Invalid_Request)
-	x: Pool_Exchange
-	done, idle, error = pool_exchange_step(&x)
+	empty: Pool_Exchange
+	done, idle, error = pool_exchange_step(&empty)
 	testing.expect(t, done && idle && error == .Invalid_Request)
 
-	c := new(Client)
-	defer free(c)
-	c.dead = true
-	x.client = c
-	done, idle, error = pool_exchange_step(&x)
-	testing.expect(t, done && idle && error == .Network)
-
-	c.err = .Peer_Closed
-	done, idle, error = pool_exchange_step(&x)
-	testing.expect(t, done && idle && error == .Peer_Closed)
+	for phase in ([]u8{0, 1}) {
+		for lane_error in ([]Client_Error{.None, .Peer_Closed}) {
+			c := new(Client)
+			defer free(c)
+			c.dead = true
+			c.err = lane_error
+			want := lane_error if lane_error != .None else Client_Error.Network
+			x := Pool_Exchange {
+				client = c,
+				phase  = phase,
+			}
+			for call in 0 ..< 3 {
+				done, idle, error = pool_exchange_step(&x)
+				testing.expectf(t, done && idle && error == want, "phase %d, lane error %v, call %d: done %v idle %v error %v", phase, lane_error, call, done, idle, error)
+			}
+			testing.expect_value(t, c.err, want)
+		}
+	}
 }
 
 // Ending an exchange abandons its request, gives back one hold of its
@@ -362,4 +373,47 @@ client_connect_poll_reports_a_tunnel_without_a_lane :: proc(t: ^testing.T) {
 	tunnel.error = .Protocol
 	ready, idle, error = client_connect_poll(&tunnel, later)
 	testing.expect(t, ready && idle && error == .Protocol)
+}
+
+// A tunnel whose lane died, or whose deadline passed, reports that failure
+// on the poll that finds it and on every later one, though it has left its
+// lane: the first failure is kept, never turned into Cancelled.
+@(test)
+client_connect_poll_keeps_the_first_failure :: proc(t: ^testing.T) {
+	later := time.time_add(time.now(), time.Minute)
+	earlier := time.time_add(time.now(), -time.Second)
+
+	Case :: struct {
+		opening:    bool,
+		lane_error: Client_Error,
+		deadline:   time.Time,
+		want:       Client_Error,
+	}
+	cases := []Case {
+		{opening = true, lane_error = .None, deadline = later, want = .Network},
+		{opening = true, lane_error = .Peer_Closed, deadline = later, want = .Peer_Closed},
+		{opening = false, lane_error = .None, deadline = later, want = .Network},
+		{opening = false, lane_error = .Peer_Closed, deadline = later, want = .Peer_Closed},
+		{opening = true, lane_error = .None, deadline = earlier, want = .Deadline},
+		{opening = false, lane_error = .None, deadline = earlier, want = .Deadline},
+	}
+
+	for test_case, index in cases {
+		c := new(Client)
+		defer free(c)
+		c.dead = true
+		c.err = test_case.lane_error
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		tunnel.opening = test_case.opening
+		tunnel.stream.id = max(u64)
+		c.tunnels[0] = tunnel
+
+		for call in 0 ..< 3 {
+			ready, idle, error := client_connect_poll(tunnel, test_case.deadline)
+			testing.expectf(t, !ready && idle && error == test_case.want, "case %d, call %d: ready %v idle %v error %v", index, call, ready, idle, error)
+		}
+		testing.expect(t, tunnel.owner == nil && c.tunnels[0] == nil)
+	}
 }

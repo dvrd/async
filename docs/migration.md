@@ -6,6 +6,17 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A failed non-blocking HTTP/3 exchange or tunnel keeps reporting its failure
+
+A behaviour fix of the non-blocking HTTP/3 client in `shared:async/http/v3` (`pool_exchange_step`, `client_connect_poll`). The root `H3_Exchange` and `Client` over HTTP/3 were not affected: they end the exchange or close the tunnel on the first failure and keep that error.
+
+| Before | Now |
+| --- | --- |
+| `pool_exchange_step` on an exchange whose lane died without an error of its own returned done with `.Network`, and done with `.None` on the next call, which reads as a completed response | Every later call returns done with the same error. The failure is recorded as the lane's error (`Client.err`) where it is first reported; an error the lane already had is kept |
+| `client_connect_poll` on a tunnel whose lane died, whose deadline passed, or that was refused or failed before it was ready returned that error once, then `.Cancelled` on every later poll | Every later poll returns the first error: it is recorded as the tunnel's `error` before the tunnel leaves its lane. A tunnel cancelled by its owner still polls as `.Cancelled` |
+
+**Hosts check**: a host that drives `pool_exchange_step` or `client_connect_poll` itself and calls it again after a failure now sees the failure again instead of `.None` or `.Cancelled`; one that stops on the first done or error needs no change. Neither Saba nor surf calls them (see the `shared:async/http/v3` rows further down).
+
 ### A QUIC client sends its anti-deadlock probe after one PTO
 
 Before the handshake is confirmed, a client with nothing ack-eliciting in flight (its Initial acknowledged, the server's next flight not arrived, for example because the server is at its anti-amplification limit) arms a PTO to probe the server (RFC 9002 section 6.2.2.1). The harness computed that deadline from the time it was asked for, so every look at the connection's timer pushed it one PTO further out, `on_timeout` answered `.Not_Ready`, and the probe never went out: such a connection stalled until its idle timeout. The deadline now runs from the event that armed it (a packet sent, an ACK that acknowledged packets, a timeout handled, keys discarded, Handshake keys installed), as in RFC 9002 Appendix A.8, and backs off as every PTO does. `harness.Model` gains the fields `clock`, `timer_anchor` and `has_timer_anchor`; the loss and probe timers do not change.
