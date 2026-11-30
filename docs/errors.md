@@ -261,9 +261,9 @@ Before plan 036 only the begins, the H2/H3 exchange and request procs,
 every `stream_*` on a TLS Stream, the `*_resume`, `*_cancel` and `*_destroy`
 of every protocol, `h3_client_tunnel_attach`/`wake_at` and
 `h3_tunnel_failure`; `deferred_*` stayed unchecked (above). `ws_accept_h2`,
-`ws_accept_h3` and `ws_connect_h2` still check no task themselves: the
-tunnel call they make after `ws_session_init` returns `.Wrong_Task`, and they
-destroy the session they began (section 6.7's "check first" is not done).
+`ws_accept_h3` and `ws_connect_h2` checked only through the tunnel call they
+made after `ws_session_init`; after v0.10.0 they check the connection's task
+first (section 6.7's "check first").
 
 ## 5. Teardown after cancel
 
@@ -743,3 +743,11 @@ Changed after v0.10.0:
 - **`request_peer`** (the client certificate of the request's connection)
   returns a value, never an `Error`: the zero `Peer_Identity` over cleartext,
   without `client_auth`, or when the client sent no certificate.
+- **Websocket tunnel entry points:** `ws_accept_h2`, `ws_accept_h3` and
+  `ws_connect_h2` return `.Wrong_Task` off the connection's (the listener's,
+  the client's) task before they read the request or touch the session.
+- **Nil response handle:** `response_send`, `response_exchange_init`,
+  `response_bytes`, `response_text` and `response_trailers` return
+  `.Not_Initialized` for a nil `w` (row 2), as `response_min_rate` and
+  `request_body_read` do; a nil `x` with a valid `w` is still
+  `.Invalid_Config`.
