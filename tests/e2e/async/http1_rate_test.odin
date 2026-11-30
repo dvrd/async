@@ -505,10 +505,9 @@ server_h1_rate_opt_outs :: proc(t: ^testing.T) {
 	app: US_App
 	config := async.Server_Config {
 		protocols = {.HTTP1},
-		// The unified server keeps the system's send buffer, which Linux grows
-		// to megabytes and reports writable again only once a third of it
-		// drained: a 1 s stall window could pass between two writable events
-		// for a client that reads 1 MiB a second, opt-out or not.
+		// write_timeout is the stall window. The accepted socket's send buffer
+		// is capped, so the gap between writable reports is the time to drain
+		// about a third of that cap.
 		http1     = {body_timeout = time.Second, write_timeout = 3 * time.Second, min_transfer_rate = 4 << 20},
 	}
 	if us_start(t, &app, &r, config) {

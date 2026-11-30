@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.9.1`. The sections down to the `v0.9.1` heading landed after it, so a consumer moving its pin from `v0.9.1` to the next release needs those.
 
+### Accepted TCP sockets cap their send buffer
+
+The unified server asks for a 512 KiB send buffer on each TCP socket it keeps. Linux doubles that value and reports the socket writable only after about a third of it has drained, and an uncapped buffer grows until that third takes longer than the HTTP/1.1 write stall (5 s by default) while the peer is still reading. At 110 KiB/s the capped buffer wakes inside that stall. A peer slower than about 70 KiB/s can still exceed one wait, and a peer that stops is still cut when the window passes with nothing read. A failed request leaves the system's buffer and the connection is still served. **Hosts check:** the send buffer is about 1 MiB on Linux (the kernel doubles the 512 KiB request) and 512 KiB on other systems, unless the host's limit clamps it lower. Readers slower than about 70 KiB/s can still trip the default 5 s write stall.
+
 ### HTTP/2 responses share one send pool across the connection's streams
 
 The server facade takes each stream's next body chunk by walking its request slots from the first on every pass. The send pool holds `body_chunks` chunks (64 by default) and the stream limit is 100, so a pass filled the pool with the first streams. The chunk a written frame gave back went to those same streams, and a stream past the pool could wait out `response_timeout` with its HEADERS sent and no DATA, and be reset. A pass that finds the pool full resumes at that stream, so the freed chunk is offered to a stream that has not queued one. **Hosts check:** nothing.

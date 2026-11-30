@@ -1335,6 +1335,23 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 	return .Yield
 }
 
+// What an accepted TCP socket asks for as its send buffer, before adopt.
+// Linux doubles the value (socket(7)) and reports the socket writable only
+// once about a third of that buffer has drained, and it locks the size so
+// autotune cannot grow it. 512 KiB becomes about 1 MiB, and that third is
+// about 350 KiB: a peer reading 110 KiB/s is writable again inside the
+// default 5 s HTTP/1.1 write stall. A peer slower than about 70 KiB/s can
+// still sit past it. A failed request leaves the system's buffer.
+@(private)
+SERVER_SEND_BUFFER :: 512 * 1024
+
+// Caps the send buffer of a socket the server is about to serve. Failure is
+// not fatal: the connection is still served on the system's buffer.
+@(private)
+server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
+	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
+}
+
 // Gives an accepted socket a connection task, or closes it when the server is
 // full, its peer's address has max_connections_per_address already, or the
 // task cannot be made.
@@ -1394,6 +1411,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		free(conn, s._allocator)
 		return
 	}
+	server_limit_send_buffer(socket)
 	adopted, error := adopt(s._runtime, &conn.task, socket)
 	if error.kind != .None {
 		// adopt closed the socket.

@@ -1291,9 +1291,9 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	// Linux reports a socket whose send buffer it grew to megabytes writable
-	// only once a third of it drained, which a paced reader may take longer
-	// than the default 5 s write_timeout to do.
+	// The server caps each accepted socket's send buffer, so a reader at this
+	// pace wakes inside the default write stall. The window stays wider: the
+	// paced download shares the runtime with the other exchanges.
 	if !uc_site_start(t, site, &r, {.HTTP1, .H2}, {write_timeout = 30 * time.Second}) {
 		uc_site_stop(t, site)
 		return

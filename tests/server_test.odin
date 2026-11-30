@@ -1,10 +1,75 @@
 package async
 
+import "core:log"
 import "core:net"
 import "core:sync"
+@(require) import "core:sys/linux"
+@(require) import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import exchange "http/exchange"
+
+// The send buffer getsockopt reports. Linux doubles SO_SNDBUF and may clamp
+// it (net.core.wmem_max), so the cap is compared with a socket that asked for
+// the same size, never with the number itself.
+server_send_buffer_of :: proc(socket: net.TCP_Socket) -> (int, bool) {
+	value: i32
+	when ODIN_OS == .Linux {
+		length := u32(size_of(value))
+		SOL_SOCKET :: 1
+		SO_SNDBUF :: 7
+		if linux.syscall(linux.SYS_getsockopt, linux.Fd(socket), SOL_SOCKET, SO_SNDBUF, &value, &length) < 0 {
+			return 0, false
+		}
+	} else {
+		length := posix.socklen_t(size_of(value))
+		if posix.getsockopt(posix.FD(socket), posix.SOL_SOCKET, .SNDBUF, &value, &length) != .OK {
+			return 0, false
+		}
+	}
+
+	return int(value), true
+}
+
+// An accepted socket asks for SERVER_SEND_BUFFER. The kernel may double or
+// clamp that, which a second socket that asks for the same size shows.
+@(test)
+server_caps_an_accepted_sockets_send_buffer :: proc(t: ^testing.T) {
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	if !testing.expectf(t, listen_error == nil, "listen: %v", listen_error) {
+		return
+	}
+	defer net.close(listener)
+	endpoint, bound_error := net.bound_endpoint(listener)
+	if !testing.expect_value(t, bound_error, net.Socket_Info_Error.None) {
+		return
+	}
+	client, dial_error := net.dial_tcp({net.IP4_Loopback, endpoint.port})
+	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+		return
+	}
+	defer net.close(client)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	if !testing.expect_value(t, accept_error, net.Accept_Error.None) {
+		return
+	}
+	defer net.close(accepted)
+
+	system, system_ok := server_send_buffer_of(accepted)
+	testing.expect(t, system_ok, "getsockopt SO_SNDBUF before the cap")
+	server_limit_send_buffer(accepted)
+	capped, capped_ok := server_send_buffer_of(accepted)
+	testing.expect(t, capped_ok, "getsockopt SO_SNDBUF after the cap")
+	option_error := net.set_option(client, .Send_Buffer_Size, SERVER_SEND_BUFFER)
+	testing.expect_value(t, option_error, net.Socket_Option_Error.None)
+	asked, asked_ok := server_send_buffer_of(client)
+	testing.expect(t, asked_ok, "getsockopt SO_SNDBUF on a socket that asked for the cap")
+	log.infof("send buffers: the system's %d, the accepted socket %d, a socket that asks for %d gets %d", system, capped, SERVER_SEND_BUFFER, asked)
+	testing.expectf(t, capped == asked, "the accepted socket has %d bytes; a socket that asks for %d gets %d (the system's was %d)", capped, SERVER_SEND_BUFFER, asked, system)
+	if asked != system {
+		testing.expectf(t, capped != system, "the cap left the system's %d bytes", system)
+	}
+}
 
 // Defaults, the TLS that HTTP/3 needs, and the budget the HTTP/1.1 facade
 // takes from the server's.
