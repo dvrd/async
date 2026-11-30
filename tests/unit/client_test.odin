@@ -41,13 +41,13 @@ client_fallback_follows_surfs_rule :: proc(t: ^testing.T) {
 	c := Client {
 		_config = {protocols = {.HTTP1, .H3}},
 	}
-	get := Http_Request {
+	get := HTTP_Request {
 		method = .GET,
 	}
-	post := Http_Request {
+	post := HTTP_Request {
 		method = .POST,
 	}
-	fresh :: proc(request: ^Http_Request) -> Client_Exchange {
+	fresh :: proc(request: ^HTTP_Request) -> Client_Exchange {
 		return {_request = request, _content_length = -1}
 	}
 	x := fresh(&get)
@@ -156,7 +156,7 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	c := Client {
 		_config = {protocols = {.HTTP1, .H2}, max_connections = 2},
 	}
-	get := Http_Request {
+	get := HTTP_Request {
 		method = .GET,
 	}
 	queued := [2]Client_Exchange{{_state = .Queued, _request = &get}, {_state = .Queued, _request = &get}}
@@ -248,10 +248,10 @@ Client_Refusal_Run :: struct {
 	task:    Task,
 	client:  Client,
 	begun:   bool,
-	request: Http_Request,
+	request: HTTP_Request,
 	x:       Client_Exchange,
 	error:   Error,
-	http:    Http_Error,
+	http:    HTTP_Error,
 	done:    sync.Sema,
 }
 
@@ -310,7 +310,7 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
 	}
 	testing.expect_value(t, run.error.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, run.http, Http_General_Error.Invalid_URL)
+	testing.expect_value(t, run.http, HTTP_General_Error.Invalid_URL)
 
 	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
 	shutdown(&r)

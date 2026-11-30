@@ -1253,7 +1253,7 @@ Field :: struct {
 // wire table updates cannot be repaired by merely growing the destination.
 // A block decoder that cannot preserve compression synchronization must poison
 // its owner; these types alone do not implement or claim that decoder behavior.
-General_Error :: enum {
+HPACK_Error :: enum {
 	None,
 	Need_Input,
 	Invalid_Config,
@@ -1269,7 +1269,7 @@ General_Error :: enum {
 }
 // An allocation that failed reports the allocator's own error.
 Error :: union #shared_nil {
-	General_Error,
+	HPACK_Error,
 	mem.Allocator_Error,
 }
 

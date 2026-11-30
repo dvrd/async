@@ -18,9 +18,9 @@ Chunk :: struct {
 	user_data: rawptr,
 }
 
-General_Error :: enum {None, Invalid_Input, Limit_Exceeded}
+Owned_Error :: enum {None, Invalid_Input, Limit_Exceeded}
 // An allocation that failed reports the allocator's own error.
-Error :: union #shared_nil {General_Error, mem.Allocator_Error}
+Error :: union #shared_nil {Owned_Error, mem.Allocator_Error}
 
 // Checks release ownership and that payload bytes lie within charged backing.
 // The caller still must supply an actual live allocation; raw slices cannot

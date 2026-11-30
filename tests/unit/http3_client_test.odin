@@ -93,7 +93,7 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	plain := request
 	plain.url = "http://example.invalid/"
 	_, error = h3_exchange_fields(x, plain, -1)
-	testing.expect_value(t, error, http.General_Error.Invalid_URL)
+	testing.expect_value(t, error, http.HTTP_Error.Invalid_URL)
 }
 
 // The pushed upload and the response buffer the capsule's callbacks use.
@@ -298,11 +298,11 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	testing.expect(t, spawn(&r, &p.task).kind == .None)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
 	testing.expect_value(t, p.begun.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, p.exchange.http, http.General_Error.Invalid_URL)
+	testing.expect_value(t, p.exchange.http, http.HTTP_Error.Invalid_URL)
 	// The failure of a failed begin carries its Error too (section 2).
 	testing.expect_value(t, p.exchange.error.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.ws_begun.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, p.ws.http, http.General_Error.Invalid_URL)
+	testing.expect_value(t, p.ws.http, http.HTTP_Error.Invalid_URL)
 	testing.expect_value(t, p.ws.error.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.opened.kind, Error_Kind.Invalid_Config)
 	testing.expectf(t, p.tunnel.http != nil, "the tunnel's failure: %v", p.tunnel.http)

@@ -39,8 +39,8 @@ h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
 	testing.expect(t, !events_data_room(&state, three, 1))
 	// The tail folds no octets whose sum passes u32: no room, and no fold.
 	testing.expect(t, !events_data_room(&state, one, max(u32)))
-	testing.expect(t, events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = max(u32)}) == General_Error.Limit_Exceeded)
-	testing.expect(t, events_enqueue_data(&state, {stream = three, wire_stream_id = 3, octets = 1}) == General_Error.Limit_Exceeded)
+	testing.expect(t, events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = max(u32)}) == HTTP2_Error.Limit_Exceeded)
+	testing.expect(t, events_enqueue_data(&state, {stream = three, wire_stream_id = 3, octets = 1}) == HTTP2_Error.Limit_Exceeded)
 	assert(events_release(&state, view.token) == nil)
 	testing.expect(t, events_release(&state, view.token) != nil)
 	view, ok = events_poll(&state)
@@ -92,9 +92,9 @@ h2_api_contract :: proc(t: ^testing.T) {
 	}
 
 	_, bad_role := initial_peer_settings(Role(255))
-	testing.expect_value(t, bad_role, General_Error.Invalid_Config)
+	testing.expect_value(t, bad_role, HTTP2_Error.Invalid_Config)
 	_, bad_config_role := config_resolve({role = Role(255)})
-	testing.expect_value(t, bad_config_role, General_Error.Invalid_Config)
+	testing.expect_value(t, bad_config_role, HTTP2_Error.Invalid_Config)
 	// Admission0 remains0 even if metadata capacity is much larger.
 	zero := DEFAULT_LIMITS
 	zero.streams, zero.reserved_streams, zero.header_fields = 0, 0, 0
@@ -111,7 +111,7 @@ h2_api_contract :: proc(t: ^testing.T) {
 
 	for capacity in ([3]int{-1, MAX_LOCAL_ITEMS + 1, max(int)}) {
 		_, e := config_resolve({initial_stream_capacity = capacity})
-		testing.expect_value(t, e, General_Error.Invalid_Config)
+		testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
 	}
 
 	// Every configured dimension rejects signed/overflow-sized local values.
@@ -157,7 +157,7 @@ h2_api_contract :: proc(t: ^testing.T) {
 			}
 
 			_, e := limits_resolve(limits)
-			testing.expect_value(t, e, General_Error.Invalid_Config)
+			testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
 		}
 	}
 
@@ -170,13 +170,13 @@ h2_api_contract :: proc(t: ^testing.T) {
 	for size in ([2]int{16383, int(MAX_FRAME_SIZE) + 1}) {
 		limits := DEFAULT_LIMITS
 		limits.frame_payload_bytes = size
-		testing.expect_value(t, limits_validate(limits), General_Error.Invalid_Config)
+		testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
 	}
 
 	// HPACK hard bounds must match outer config rather than fail much later.
 	limits := DEFAULT_LIMITS
 	limits.hpack_table_bytes = int(hpack.MAX_TABLE_BYTES) + 1
-	testing.expect_value(t, limits_validate(limits), General_Error.Invalid_Config)
+	testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
 	hp := hpack.DEFAULT_LIMITS
 	testing.expect_value(t, hpack.limits_validate(hp), nil)
 	hp.table_bytes, hp.fields, hp.string_bytes = 0, 0, 0
@@ -296,7 +296,7 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	stats, _ = connection_stats(&c)
 	testing.expect(t, !stats.event_borrowed)
 	// The borrow is over, so a second defer has nothing to end.
-	testing.expect_value(t, connection_event_defer(&c, first.token), General_Error.Invalid_State)
+	testing.expect_value(t, connection_event_defer(&c, first.token), HTTP2_Error.Invalid_State)
 
 	// Deferring returned no flow-control credit, nor held any.
 	capture.output_n = 0
@@ -322,9 +322,9 @@ h2_deferred_event_is_polled_again_and_keeps_its_credit :: proc(t: ^testing.T) {
 	testing.expect(t, read == nil && string(body[:got]) == "abc")
 	defer_settle(&c, &capture, nil)
 	testing.expect_value(t, test_receive_credit_total(&c, &capture, .Server, 0), u64(3))
-	testing.expect_value(t, connection_event_defer(&c, second.token), General_Error.Invalid_State)
+	testing.expect_value(t, connection_event_defer(&c, second.token), HTTP2_Error.Invalid_State)
 	invalid: Connection
-	testing.expect_value(t, connection_event_defer(&invalid, second.token), General_Error.Invalid_State)
+	testing.expect_value(t, connection_event_defer(&invalid, second.token), HTTP2_Error.Invalid_State)
 	assert(connection_destroy(&c) == nil)
 }
 
@@ -355,7 +355,7 @@ h2_stream_receive_window_effective_bounds :: proc(t: ^testing.T) {
 		for bad in ([2]int{-1, int(MAX_WINDOW_SIZE) + 1}) {
 			saved := field^
 			field^ = bad
-			testing.expect_value(t, limits_validate(limits), General_Error.Invalid_Config)
+			testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
 			field^ = saved
 		}
 	}
@@ -561,7 +561,7 @@ foundation_event_physical_free :: proc(a: mem.Allocator) {
 	folded, _ := events_stats(state)
 	assert(folded.count == 1)
 	assert(events_enqueue_data(state, {wire_stream_id = 1, octets = 5}, child) == nil)
-	assert(events_enqueue(state, Stream_End_Event{}, parent) == General_Error.Limit_Exceeded)
+	assert(events_enqueue(state, Stream_End_Event{}, parent) == HTTP2_Error.Limit_Exceeded)
 	stream_lifetime_release(&parent)
 	stream_lifetime_release(&child)
 	resources_destroy(&resources)

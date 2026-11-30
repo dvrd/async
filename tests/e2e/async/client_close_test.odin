@@ -515,7 +515,7 @@ CC_Job :: struct {
 	warm_begun:    bool,
 	warm_finished: bool,
 	warm_head:     bool,
-	warm_request:  async.Http_Request,
+	warm_request:  async.HTTP_Request,
 	warm_url:      [128]u8,
 	warm_x:        async.Client_Exchange,
 	// Above zero: the exchange is cancelled once this much body arrived.
@@ -533,7 +533,7 @@ CC_Job :: struct {
 	headed:       time.Tick,
 	// client_exchange_failure when the job ended.
 	failure:      async.Client_Failure,
-	request:     async.Http_Request,
+	request:     async.HTTP_Request,
 	url:          [128]u8,
 	x:            async.Client_Exchange,
 	begun:        bool,

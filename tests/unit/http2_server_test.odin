@@ -604,7 +604,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 			if sent == nil {
 				break
 			}
-			assert(sent == http2.General_Error.Limit_Exceeded)
+			assert(sent == http2.HTTP2_Error.Limit_Exceeded)
 			h2_pool_drain(&c, &peer, 1 << 30)
 		}
 	}
@@ -641,7 +641,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 			chunk, made := owned.copy_bounded(data[:], CHUNK, heap)
 			assert(made == nil)
 			sent := http2.connection_send_data(&c, handles[i], &chunk, left[i] == 1)
-			if sent == http2.General_Error.Limit_Exceeded {
+			if sent == http2.HTTP2_Error.Limit_Exceeded {
 				owned.destroy(&chunk)
 				result.refused += 1
 				if output.room {
@@ -820,7 +820,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 			if sent == nil {
 				break
 			}
-			assert(sent == http2.General_Error.Limit_Exceeded)
+			assert(sent == http2.HTTP2_Error.Limit_Exceeded)
 			h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
 		}
 	}

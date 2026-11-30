@@ -117,7 +117,7 @@ finish_record :: proc(s: ^State, r: ^Record) {
 // stream: curl resets a stream at --max-filesize, so a send racing that reset
 // finds the stream closed. The Reset_Event follows and finds the record done.
 stream_gone :: proc(error: h2.Error) -> bool {
-	return error == h2.General_Error.Closed || error == .Invalid_State || error == .Invalid_Input
+	return error == h2.HTTP2_Error.Closed || error == .Invalid_State || error == .Invalid_Input
 }
 // abandon_record drops what a record still holds once its stream is gone.
 abandon_record :: proc(s: ^State, r: ^Record) {
@@ -331,7 +331,7 @@ client_open :: proc(s: ^State, r: ^Record) -> bool {
 
 	handle, error := h2.connection_open(&s.c, fields[:n], r.body_total == 0)
 
-	if error == h2.General_Error.Limit_Exceeded {
+	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
 	}; assert(error == nil); r.handle = handle; r.opened = true; return true
 }
@@ -363,7 +363,7 @@ server_headers :: proc(s: ^State, r: ^Record) -> bool {
 
 	error := h2.connection_send_headers(&s.c, r.handle, fields[:n], false)
 
-	if error == h2.General_Error.Limit_Exceeded {
+	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
 	}
 
@@ -382,7 +382,7 @@ submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 
 	error := h2.connection_send_data(&s.c, r.handle, &r.chunk, false)
 
-	if error == h2.General_Error.Limit_Exceeded {
+	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
 	}
 
@@ -462,7 +462,7 @@ app_step :: proc(s: ^State) -> bool {
 					n := len(r.chunk.data)
 					error := h2.connection_send_data(&s.c, r.handle, &r.chunk, false)
 
-					if error == h2.General_Error.Limit_Exceeded {
+					if error == h2.HTTP2_Error.Limit_Exceeded {
 						continue
 					}
 
@@ -505,7 +505,7 @@ app_step :: proc(s: ^State) -> bool {
 
 				error := h2.connection_send_trailers(&s.c, r.handle, fields[:])
 
-				if error == h2.General_Error.Limit_Exceeded {
+				if error == h2.HTTP2_Error.Limit_Exceeded {
 					continue
 				}
 
@@ -642,7 +642,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 			if e == nil {
 				s.tuned = true; progress = true
 			} else {
-				assert(e == h2.General_Error.Limit_Exceeded)
+				assert(e == h2.HTTP2_Error.Limit_Exceeded)
 			}
 		}
 
@@ -652,7 +652,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 			if e == nil {
 				s.ping = token; s.ping_sent = true; progress = true
 			} else {
-				assert(e == h2.General_Error.Limit_Exceeded)
+				assert(e == h2.HTTP2_Error.Limit_Exceeded)
 			}
 		}
 
@@ -673,7 +673,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 				if e == nil {
 					s.shutdown = true; progress = true
 				} else {
-					assert(e == h2.General_Error.Limit_Exceeded)
+					assert(e == h2.HTTP2_Error.Limit_Exceeded)
 				}
 			}
 		} else {

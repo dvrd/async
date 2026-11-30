@@ -215,7 +215,7 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			{max_fields = 0, max_list_bytes = 0},
 		}) {
 		_, error := headers_validate(simple[:], .Response, option)
-		testing.expect_value(t, error, General_Error.Limit_Exceeded)
+		testing.expect_value(t, error, HTTP2_Error.Limit_Exceeded)
 	}
 
 	_, e = headers_validate(simple[:], .Response, {max_fields = 1, max_list_bytes = 42})
@@ -228,7 +228,7 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			{max_fields = 1, max_list_bytes = 1048577},
 		}) {
 		_, error := headers_validate(simple[:], .Response, option)
-		testing.expect_value(t, error, General_Error.Invalid_Config)
+		testing.expect_value(t, error, HTTP2_Error.Invalid_Config)
 	}
 
 	_, e = headers_validate(nil, .Trailers, {}); testing.expect_value(t, e, nil)
@@ -239,7 +239,7 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	summary, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048576})
 	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 1048576)
 	_, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048575})
-	testing.expect_value(t, e, General_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
 }
 
 // Assertions run outside both-panic context so diagnostics can use formatting.
@@ -304,7 +304,7 @@ h2_headers_octets_and_panic :: proc(t: ^testing.T) {
 	summary, e := headers_validate(descriptors, .Trailers, {max_fields = 4096, max_list_bytes = 1048576})
 	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 4096 * 33)
 	_, e = headers_validate(descriptors, .Trailers, {max_fields = 4095, max_list_bytes = 1048576})
-	testing.expect_value(t, e, General_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
 }
 
 @(test)
@@ -443,18 +443,18 @@ h2_message_bounds_atomic :: proc(t: ^testing.T) {
 
 	for kind in ([2]Header_Kind{.Trailers, Header_Kind(255)}) {
 		_, e := message_init(kind)
-		testing.expect_value(t, e, General_Error.Invalid_Config)
+		testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
 	}
 
 	_, e := message_init(.Response, "bad method")
-	testing.expect_value(t, e, General_Error.Invalid_Input)
+	testing.expect_value(t, e, HTTP2_Error.Invalid_Input)
 	_, e = message_init(.Response, "GET", Message_Direction(255))
-	testing.expect_value(t, e, General_Error.Invalid_Config)
-	testing.expect_value(t, message_data(nil, 1, true), General_Error.Invalid_State)
+	testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
+	testing.expect_value(t, message_data(nil, 1, true), HTTP2_Error.Invalid_State)
 	_, e = message_headers(nil, nil, true)
-	testing.expect_value(t, e, General_Error.Invalid_State)
+	testing.expect_value(t, e, HTTP2_Error.Invalid_State)
 	zero: Message_State
-	testing.expect_value(t, message_data(&zero, 1, true), General_Error.Invalid_State)
+	testing.expect_value(t, message_data(&zero, 1, true), HTTP2_Error.Invalid_State)
 	fields := [2]hpack.Field{{":status", "200", false}, {"content-length", "18446744073709551615", false}}
 	state, _ := message_init(.Response, "GET")
 	initial := state
@@ -462,7 +462,7 @@ h2_message_bounds_atomic :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, initial)
 	_, e = message_headers(&state, fields[:], false, {max_fields = 0, max_list_bytes = 0})
-	testing.expect_value(t, e, General_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
 	testing.expect_value(t, state, initial)
 	_, e = message_headers(&state, fields[:], false)
 	testing.expect_value(t, e, nil)
@@ -614,13 +614,13 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	response := [2]hpack.Field{{":status", "200", false}, {"x", "oversize", false}}
 	before := state
 	_, e := message_headers(&state, response[:], false, {max_fields = 1, max_list_bytes = 65536})
-	testing.expect_value(t, e, General_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
 	testing.expect_value(t, state, before)
 	_, e = message_headers(&state, response[:], false, {max_fields = 2, max_list_bytes = 42})
-	testing.expect_value(t, e, General_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
 	testing.expect_value(t, state, before)
 	_, e = message_headers(&state, response[:], false, {max_fields = -1, max_list_bytes = 65536})
-	testing.expect_value(t, e, General_Error.Invalid_Config)
+	testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
 	testing.expect_value(t, state, before)
 }
 

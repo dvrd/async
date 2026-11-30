@@ -227,7 +227,7 @@ h2u_server_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	for size, i in unread {
 		jobs[1 + i] = {method = .POST, path = "/later", body = body[:size], timeout = 35 * time.Second}
 	}
-	trailers := []async.Http_Header{{"x-t", "1"}}
+	trailers := []async.HTTP_Header{{"x-t", "1"}}
 	if full {
 		jobs[1 + n] = {method = .GET, path = "/size/16", delay = H2U_FULL_DELAY}
 		// No body: a request's DATA waits for the full window, its trailers

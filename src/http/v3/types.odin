@@ -10,7 +10,7 @@ import "core:net"
 
 // What this codec refuses or reports by itself: a bad argument, a buffer too
 // small, a bound of its own, input that is not complete yet.
-General_Error :: enum u8 {
+HTTP3_Error :: enum u8 {
 	None,
 	Need_Input,
 	Invalid_Config,
@@ -61,15 +61,15 @@ Error_Scope :: enum u8 {
 }
 
 // Every failure of the codec. The variant says where it came from:
-//   General_Error: the codec's own checks.
+//   HTTP3_Error: the codec's own checks.
 //   Error_Code: the peer broke RFC 9114 or RFC 9204, with the code the rules
 //     give it. The Error_Scope beside the Error says whether it ends the
 //     stream or the connection.
-// A General_Error.Limit_Exceeded whose scope is Stream or Connection is a
+// A HTTP3_Error.Limit_Exceeded whose scope is Stream or Connection is a
 // bound of this endpoint that the peer's input passed: error_code gives the
 // H3_EXCESSIVE_LOAD that tells the peer so.
 Error :: union #shared_nil {
-	General_Error,
+	HTTP3_Error,
 	Error_Code,
 }
 

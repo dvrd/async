@@ -459,7 +459,7 @@ h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 		h2_driver_record(d, {kind = .Cancelled})
 		stream_abort(d.stream)
 		if d.engine_ready {
-			_ = http2.connection_abort(&d.engine, http2.General_Error.Closed)
+			_ = http2.connection_abort(&d.engine, http2.HTTP2_Error.Closed)
 		}
 	}
 	h2_server_close_all(s)
@@ -789,7 +789,7 @@ h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: 
 		return {kind = .Capacity}
 	}
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
-	if sent == http2.General_Error.Limit_Exceeded {
+	if sent == http2.HTTP2_Error.Limit_Exceeded {
 		st.dirty = true
 		return {kind = .Pending}
 	}
@@ -885,7 +885,7 @@ h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 	sent := http2.connection_send_data(&d.engine, state.handle, &chunk, false)
 	if sent != nil {
 		owned.destroy(&chunk)
-		if sent == http2.General_Error.Limit_Exceeded {
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			state.dirty = true
 			return 0, {kind = .Pending}
 		}
@@ -923,7 +923,7 @@ h2_tunnel_finish :: proc(t: ^H2_Tunnel) -> Error {
 	sent := http2.connection_send_data(&d.engine, state.handle, &empty, true)
 	if sent != nil {
 		owned.destroy(&empty)
-		if sent == http2.General_Error.Limit_Exceeded {
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			state.dirty = true
 			return {kind = .Pending}
 		}
@@ -1349,7 +1349,7 @@ h2_scope_streams :: proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams
 @(private)
 h2_driver_fatal :: proc(error: http2.Error) -> bool {
 	switch cause in error {
-	case http2.General_Error:
+	case http2.HTTP2_Error:
 		switch cause {
 		case .None, .Limit_Exceeded, .Closed:
 			return false
@@ -1368,7 +1368,7 @@ h2_driver_fatal :: proc(error: http2.Error) -> bool {
 @(private)
 h2_engine_error :: proc(error: http2.Error) -> Error {
 	switch cause in error {
-	case http2.General_Error:
+	case http2.HTTP2_Error:
 		switch cause {
 		case .None:
 			return {}
@@ -1489,7 +1489,7 @@ h2_driver_shutdown :: proc(d: ^H2_Driver) {
 		return
 	}
 	error := http2.connection_shutdown_begin(&d.engine, barrier = false)
-	if error == nil || error == http2.General_Error.Closed {
+	if error == nil || error == http2.HTTP2_Error.Closed {
 		d.shutdown = true
 	}
 }
@@ -3159,7 +3159,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		if built {
 			sent = http2.connection_send_headers(&d.engine, st.handle, fields, true)
 		}
-		if sent == http2.General_Error.Limit_Exceeded {
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			d.yield = true
 			return false
 		}
@@ -3201,7 +3201,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return true
 		}
 		sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
-		if sent == http2.General_Error.Limit_Exceeded {
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			d.yield = true
 			return false
 		}
@@ -3235,7 +3235,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, last)
 		if sent != nil {
 			owned.destroy(&chunk)
-			if sent == http2.General_Error.Limit_Exceeded {
+			if sent == http2.HTTP2_Error.Limit_Exceeded {
 				d.yield = true
 				refused^ = true
 				return false
@@ -3279,7 +3279,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return true
 		}
 		sent := http2.connection_send_trailers(&d.engine, st.handle, fields)
-		if sent == http2.General_Error.Limit_Exceeded {
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			d.yield = true
 			return false
 		}
@@ -3295,7 +3295,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		sent := http2.connection_send_data(&d.engine, st.handle, &empty, true)
 		if sent != nil {
 			owned.destroy(&empty)
-			if sent == http2.General_Error.Limit_Exceeded {
+			if sent == http2.HTTP2_Error.Limit_Exceeded {
 				d.yield = true
 				refused^ = true
 				return false

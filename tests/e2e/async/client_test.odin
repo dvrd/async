@@ -21,7 +21,7 @@ UC_MAX_CLIENTS :: 4
 
 UC_Job :: struct {
 	client:   int,
-	method:   async.Http_Method,
+	method:   async.HTTP_Method,
 	path:     string,
 	body:     []u8,
 	// The exchange's deadline; zero is 15 seconds, negative none (the
@@ -41,10 +41,10 @@ UC_Job :: struct {
 	// after its after job, gap included).
 	delay:    time.Duration,
 	// Request trailers client_exchange_finish sends.
-	trailers: []async.Http_Header,
+	trailers: []async.HTTP_Header,
 	ready_at: async.Deadline,
 	// Progress.
-	request:  async.Http_Request,
+	request:  async.HTTP_Request,
 	url:      [128]u8,
 	x:        async.Client_Exchange,
 	begun:    bool,
@@ -517,7 +517,7 @@ UC_Probe :: struct {
 	path:        string,
 	configs:     []async.Client_Config,
 	clients:     [UC_MAX_CLIENTS]async.Client,
-	requests:    [UC_MAX_CLIENTS]async.Http_Request,
+	requests:    [UC_MAX_CLIENTS]async.HTTP_Request,
 	urls:        [UC_MAX_CLIENTS][128]u8,
 	xs:          [UC_MAX_CLIENTS]async.Client_Exchange,
 	begun:       bool,

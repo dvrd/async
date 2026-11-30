@@ -438,7 +438,7 @@ h2_extended_connect_waits_for_directional_peer_permission :: proc(t: ^testing.T)
 	fields := connect_test_fields()
 	test_send_start(t, &c, .Client)
 	_, blocked := connection_open(&c, fields[:], false)
-	testing.expect_value(t, blocked, General_Error.Invalid_Input)
+	testing.expect_value(t, blocked, HTTP2_Error.Invalid_Input)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 4, 0, 0, []u8{0, 8, 0, 0, 0, 1})
 	capture: Test_Receive_Capture
@@ -601,7 +601,7 @@ h2_mandatory_control :: proc(t: ^testing.T) {
 		token, pe := control_submit_ping_state(s, true)
 
 		if disabled {
-			testing.expect(t, pe == General_Error.Limit_Exceeded)
+			testing.expect(t, pe == HTTP2_Error.Limit_Exceeded)
 			b, se := control_submit_settings_state(s, nil, nil, true)
 			assert(se == nil)
 			barrier = b
@@ -681,7 +681,7 @@ test_gather_output :: proc(
 			assert(len(part) > 0 && raw_data(part) == raw_data(again[i]) && len(part) == len(again[i]))
 			lent += len(part)
 		}
-		testing.expect_value(t, connection_output_advance(c, token, lent + 1), General_Error.Invalid_Input)
+		testing.expect_value(t, connection_output_advance(c, token, lent + 1), HTTP2_Error.Invalid_Input)
 		want := schedule[tape.turn % len(schedule)]
 		n := lent if want == 0 else min(want, lent)
 		tape.turn += 1
@@ -696,7 +696,7 @@ test_gather_output :: proc(
 			probe.last_n = n
 		}
 		assert(connection_output_advance(c, token, n) == nil)
-		testing.expect_value(t, connection_output_advance(c, token, 0), General_Error.Invalid_State)
+		testing.expect_value(t, connection_output_advance(c, token, 0), HTTP2_Error.Invalid_State)
 		progress = true
 	}
 
@@ -1401,7 +1401,7 @@ h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 		denied := connection_send_data(&c, stream, &ending, true)
 
 		if cutoff == 0 {
-			testing.expect(t, denied == General_Error.Closed && owned.valid(&ending))
+			testing.expect(t, denied == HTTP2_Error.Closed && owned.valid(&ending))
 		} else {
 			testing.expect(t, denied == nil && !owned.valid(&ending))
 		}
@@ -1410,7 +1410,7 @@ h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 		trailers := [1]hpack.Field{{"x-finish", "yes", true}}
 
 		if cutoff == 0 {
-			testing.expect_value(t, connection_send_trailers(&c, stream, trailers[:]), General_Error.Closed)
+			testing.expect_value(t, connection_send_trailers(&c, stream, trailers[:]), HTTP2_Error.Closed)
 		}
 
 		test_send_drain(t, &c, &tape)

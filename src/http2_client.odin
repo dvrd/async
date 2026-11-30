@@ -419,7 +419,7 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 			}
 		}
 		if d.engine_ready {
-			_ = http2.connection_abort(&d.engine, http2.General_Error.Closed)
+			_ = http2.connection_abort(&d.engine, http2.HTTP2_Error.Closed)
 		}
 	}
 
@@ -622,7 +622,7 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, false)
 	if sent != nil {
 		owned.destroy(&chunk)
-		if sent == http2.General_Error.Limit_Exceeded {
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			return 0, {kind = .Pending}
 		}
 		return 0, h2_engine_error(sent)
@@ -1177,10 +1177,10 @@ h2_client_open :: proc(
 	handle, opened := http2.connection_open(&d.engine, fields, end_stream)
 	// The engine refuses a stream once its metadata slots are taken; it
 	// starts with 8 of them.
-	if opened == http2.General_Error.Limit_Exceeded && h2_driver_grow(d) {
+	if opened == http2.HTTP2_Error.Limit_Exceeded && h2_driver_grow(d) {
 		handle, opened = http2.connection_open(&d.engine, fields, end_stream)
 	}
-	if opened == http2.General_Error.Limit_Exceeded {
+	if opened == http2.HTTP2_Error.Limit_Exceeded {
 		if busy {
 			c._open_blocked = true
 			return {kind = .Pending}
@@ -1541,7 +1541,7 @@ h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header)
 			return {kind = .Capacity}
 		}
 		sent := http2.connection_send_trailers(&d.engine, x._handle, fields)
-		if sent == http2.General_Error.Limit_Exceeded {
+		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			return {kind = .Pending}
 		}
 		if sent != nil {
@@ -1553,7 +1553,7 @@ h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header)
 		sent := http2.connection_send_data(&d.engine, x._handle, &empty, true)
 		if sent != nil {
 			owned.destroy(&empty)
-			if sent == http2.General_Error.Limit_Exceeded {
+			if sent == http2.HTTP2_Error.Limit_Exceeded {
 				return {kind = .Pending}
 			}
 			return h2_engine_error(sent)

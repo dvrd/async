@@ -107,7 +107,7 @@ connection_options_resolve :: proc(
 	protocol := max(bootstrap, u32(config.limits.hpack_table_bytes))
 	// protocol>=bootstrap, so the upper bound covers both.
 	if protocol < INITIAL_HEADER_TABLE_SIZE || protocol > hpack.MAX_TABLE_BYTES {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 	metadata := max(config.initial_stream_capacity, config.limits.streams + config.limits.reserved_streams)
 	if explicit, present := options.max_stream_capacity.?; present {
@@ -130,7 +130,7 @@ connection_options_resolve :: proc(
 		policy = explicit
 	}
 	if policy < .Decline || policy > .Offer {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 	if metadata < config.initial_stream_capacity ||
 	   metadata > MAX_LOCAL_ITEMS ||
@@ -140,7 +140,7 @@ connection_options_resolve :: proc(
 	   sections < 1 ||
 	   sections > MAX_LOCAL_ITEMS ||
 	   config.role == .Server && push {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 	return {bootstrap, protocol, metadata, control, sections, push, policy, options.enable_connect_protocol}, {}
 }
@@ -319,7 +319,7 @@ connection_reserve_streams :: proc(c: ^Connection, capacity: int) -> Error {
 }
 connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error {
 	if capacity < 0 || capacity > s._options.max_stream_capacity {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	old := s._runtime
@@ -505,7 +505,7 @@ connection_hpack_error :: proc(error: hpack.Error) -> Error {
 	}
 
 	if error == .Invalid_Config {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	return .Invalid_State
@@ -571,7 +571,7 @@ settings_work_validate :: proc(count: int, malformed: bool, windows, work_limit:
 	}
 
 	if count > work_limit || windows > (work_limit - count) / 2 {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	return {}
@@ -829,7 +829,7 @@ settings_pending_init :: proc(
 		return .Invalid_State
 	}
 	if capacity < 1 || capacity > MAX_LOCAL_ITEMS || allocator.procedure == nil {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 	initial, error := initial_peer_settings(sender)
 	if error != nil {
@@ -881,7 +881,7 @@ settings_pending_propose :: proc(
 		return {}, .Invalid_State
 	}
 	if pending._count == len(pending._records) {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 	preview, error := settings_preview(pending._advertised, pending._role, entries, work_limit)
 	if error != nil {
@@ -934,11 +934,11 @@ Resources :: struct {
 
 resources_init :: proc(owner: ^Resources, scope: budget.Scope = {}, allocator := context.allocator) -> Error {
 	if owner == nil || owner._self != nil || allocator.procedure == nil {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	if budget.is_cached_allocator(allocator) || .Free not_in mem.query_features(allocator) {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	// The scope is retained, never closed here. A managed allocator must charge
@@ -1008,7 +1008,7 @@ resource_error :: proc(error: budget.Error) -> Error {
 		// scope's own allocation.
 		#partial switch cause {
 		case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
-			return General_Error.Invalid_Config
+			return HTTP2_Error.Invalid_Config
 		case .Allocation_Failed:
 			return mem.Allocator_Error.Out_Of_Memory
 		}
@@ -1020,7 +1020,7 @@ resource_error :: proc(error: budget.Error) -> Error {
 		case .Overflow:
 			return budget.Scope_Error.Overflow
 		case .Invalid_Config, .Invalid_Argument, .Invalid_Handle, .Invalid_Pointer:
-			return General_Error.Invalid_Config
+			return HTTP2_Error.Invalid_Config
 		}
 	}
 
@@ -1075,7 +1075,7 @@ Stream_Transition :: struct {
 // PUSH_PROMISE must also reserve its promised ID before the host refuses it.
 // A receive action the peer may not take fails with the RFC's Error_Code and
 // the scope it ends: the stream (STREAM_CLOSED on a half-closed stream) or the
-// connection. A send action fails with a General_Error, scope Local.
+// connection. A send action fails with an HTTP2_Error, scope Local.
 stream_transition :: proc(
 	state: Stream_State,
 	action: Stream_Action,
@@ -1146,7 +1146,7 @@ stream_transition :: proc(
 			return {}, Error_Code.Stream_Closed, .Connection
 		}
 
-		return {}, General_Error.Closed, .Local
+		return {}, HTTP2_Error.Closed, .Local
 	}
 	if action == .Send_Reset || action == .Receive_Reset {
 		if state == .Idle {
@@ -1306,7 +1306,7 @@ stream_map_init :: proc(registry: ^Stream_Map, config: Stream_Map_Config, alloca
 	   config.max_reserved < 0 ||
 	   config.max_reserved > MAX_LOCAL_ITEMS ||
 	   allocator.procedure == nil {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	slots, ae := stream_metadata_allocate(Stream_Slot, config.initial_capacity, allocator)
@@ -1341,7 +1341,7 @@ stream_map_init :: proc(registry: ^Stream_Map, config: Stream_Map_Config, alloca
 		delete(free, allocator)
 		delete(index, allocator)
 		delete(slots, allocator)
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	stream_owner_serial += 1
@@ -1377,7 +1377,7 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 	}
 
 	if capacity < 0 || capacity > MAX_LOCAL_ITEMS {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	if capacity <= len(registry._slots) {
@@ -1526,7 +1526,7 @@ stream_map_local :: proc(registry: ^Stream_Map, promised := false, end_stream :=
 
 	if registry._last_local != 0 {
 		if registry._last_local > MAX_STREAM_ID - 2 {
-			return {}, General_Error.Limit_Exceeded
+			return {}, HTTP2_Error.Limit_Exceeded
 		}
 
 		id = registry._last_local + 2
@@ -1612,7 +1612,7 @@ stream_map_step :: proc(
 	}
 	old := slot.info.state
 	if !stream_active(old) && stream_active(next.state) && registry._active == registry._config.max_active {
-		return {}, General_Error.Limit_Exceeded, .Local
+		return {}, HTTP2_Error.Limit_Exceeded, .Local
 	}
 	if stream_active(old) {
 		registry._active -= 1
@@ -1697,7 +1697,7 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 stream_map_admit :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) -> (Stream_Handle, Error) {
 	if (stream_active(state) && registry._active == registry._config.max_active) ||
 	   (stream_reserved(state) && registry._reserved == registry._config.max_reserved) {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
 	for registry._free_count > 0 {
@@ -1737,7 +1737,7 @@ stream_map_admit :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) ->
 		return {registry._owner_id, i, slot.generation, id}, {}
 	}
 
-	return {}, General_Error.Limit_Exceeded
+	return {}, HTTP2_Error.Limit_Exceeded
 }
 stream_map_valid :: proc(registry: ^Stream_Map) -> bool {
 	return registry != nil && registry._self == registry && registry._owner_id != 0
@@ -1895,7 +1895,7 @@ flow_send_consume :: proc(connection, stream: ^i64, payload_bytes: u32) -> Error
 	}
 
 	if available < payload_bytes {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	connection^ -= i64(payload_bytes)

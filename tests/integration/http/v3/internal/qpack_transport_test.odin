@@ -49,7 +49,7 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 	fields: [8]Field
 	storage: [1024]u8
 	_, _, _, _, waiting, _ := headers_decode(&dec, 0, block, fields[:], storage[:], .Request, true)
-	testing.expect_value(t, waiting, General_Error.Blocked)
+	testing.expect_value(t, waiting, HTTP3_Error.Blocked)
 	feedback: Out_Stream
 
 	for b in instructions {

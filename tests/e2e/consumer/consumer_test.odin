@@ -159,10 +159,10 @@ site_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 Job :: struct {
 	client:   int,
-	method:   async.Http_Method,
+	method:   async.HTTP_Method,
 	path:     string,
 	body:     []u8,
-	request:  async.Http_Request,
+	request:  async.HTTP_Request,
 	url:      [96]u8,
 	x:        async.Client_Exchange,
 	begun:    bool,

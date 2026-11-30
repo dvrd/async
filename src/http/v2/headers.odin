@@ -650,11 +650,11 @@ headers_preflight :: proc(fields: []hpack.Field, kind: Header_Kind, options: Hea
 	   options.max_fields > int(hpack.MAX_FIELDS) ||
 	   options.max_list_bytes < 0 ||
 	   options.max_list_bytes > int(hpack.MAX_DECODED_FIELD_BYTES) {
-		return 0, General_Error.Invalid_Config
+		return 0, HTTP2_Error.Invalid_Config
 	}
 
 	if len(fields) > options.max_fields {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	total := 0
@@ -663,7 +663,7 @@ headers_preflight :: proc(fields: []hpack.Field, kind: Header_Kind, options: Hea
 		remaining := options.max_list_bytes - total
 
 		if remaining < 32 || len(field.name) > remaining - 32 || len(field.value) > remaining - 32 - len(field.name) {
-			return 0, General_Error.Limit_Exceeded
+			return 0, HTTP2_Error.Limit_Exceeded
 		}
 
 		total += len(field.name) + len(field.value) + 32
@@ -859,7 +859,7 @@ promise_receive_publish :: proc(
 		input.related_lifetime,
 	)
 	if error != nil {
-		if error == General_Error.Limit_Exceeded {
+		if error == HTTP2_Error.Limit_Exceeded {
 			return {status = .Backpressure, reason = .Events}
 		}
 
@@ -889,7 +889,7 @@ promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) 
 	}
 
 	if s._streams._active >= s._streams._config.max_active {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
 	directional, valid := stream_map_directional_stats(&s._streams)
@@ -897,12 +897,12 @@ promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) 
 
 	if info.state == .Reserved_Local {
 		if s._config.role != .Server || send_peer_excluded(s, handle) {
-			return {}, General_Error.Closed
+			return {}, HTTP2_Error.Closed
 		}
 
 		if maximum, present := s._peer.max_concurrent_streams.?;
 		   present && u64(directional.local_active) >= u64(maximum) {
-			return {}, General_Error.Limit_Exceeded
+			return {}, HTTP2_Error.Limit_Exceeded
 		}
 	} else {
 		if s._config.role != .Client {
@@ -911,7 +911,7 @@ promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) 
 
 		if maximum, present := s._local_settings._acknowledged.max_concurrent_streams.?;
 		   present && u64(directional.remote_active) >= u64(maximum) {
-			return {}, General_Error.Limit_Exceeded
+			return {}, HTTP2_Error.Limit_Exceeded
 		}
 	}
 
@@ -1094,7 +1094,7 @@ promise_send :: proc(
 		return {}, error, cleanup
 	}
 	if s._inbound._peer_goaway_seen || !s._peer.enable_push {
-		return {}, General_Error.Closed, cleanup
+		return {}, HTTP2_Error.Closed, cleanup
 	}
 	runtime := receive_runtime(s, parent)
 	if runtime == nil || parent.stream_id & 1 == 0 {
@@ -1106,7 +1106,7 @@ promise_send :: proc(
 		return {}, send_local_error(error, scope), cleanup
 	}
 	if options.indexing != .Incremental && options.indexing != .Without {
-		return {}, General_Error.Invalid_Config, cleanup
+		return {}, HTTP2_Error.Invalid_Config, cleanup
 	}
 	request, _ := message_init(.Request, "", .Send)
 	summary, semantic := message_headers(&request, fields, true, send_header_limits(s))
@@ -1124,15 +1124,15 @@ promise_send :: proc(
 		return {}, send_local_error(association), cleanup
 	}
 	if s._streams._reserved >= s._streams._config.max_reserved {
-		return {}, General_Error.Limit_Exceeded, cleanup
+		return {}, HTTP2_Error.Limit_Exceeded, cleanup
 	}
 	if !stream_map_slot_usable(&s._streams) {
-		return {}, General_Error.Limit_Exceeded, cleanup
+		return {}, HTTP2_Error.Limit_Exceeded, cleanup
 	}
 	id := u32(2)
 	if s._streams._last_local != 0 {
 		if s._streams._last_local > MAX_STREAM_ID - 2 {
-			return {}, General_Error.Limit_Exceeded, cleanup
+			return {}, HTTP2_Error.Limit_Exceeded, cleanup
 		}
 
 		id = s._streams._last_local + 2
@@ -1142,7 +1142,7 @@ promise_send :: proc(
 	first := min(maximum, frame_max - 4)
 	frames := 1 + (maximum - first + frame_max - 1) / frame_max
 	if frames > max(int) / FRAME_HEADER_SIZE || maximum > max(int) - 4 - frames * FRAME_HEADER_SIZE {
-		return {}, General_Error.Invalid_Config, cleanup
+		return {}, HTTP2_Error.Invalid_Config, cleanup
 	}
 	capacity := maximum + 4 + frames * FRAME_HEADER_SIZE
 	reservation, available := output_group_preflight(s, parent, capacity)
@@ -1247,7 +1247,7 @@ message_init :: proc(
 	Error,
 ) {
 	if kind != .Request && kind != .Response || direction != .Receive && direction != .Send {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 	if kind == .Response && !headers_token(request_method) || kind == .Request && len(request_method) > 0 {
 		return {}, .Invalid_Input

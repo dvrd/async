@@ -6,6 +6,36 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### One-area error enums are named after their package; the root spells HTTP in capitals
+
+A package whose causes are one area names its enum after the package, acronyms in capitals, as Odin's `PNG_Error` and `ZLIB_Error` do. `General_Error` stays only where a package has several areas and a shared bucket (`tls`). The unions keep their name, `Error`, and their variants; only the enum's name changes, so `err == .Invalid_URL`, `return .Closed` and `err != nil` read as before.
+
+| Package | Old | New |
+| --- | --- | --- |
+| `shared:async/http` | `General_Error` | `HTTP_Error` |
+| `shared:async/http/hpack` | `General_Error` | `HPACK_Error` |
+| `shared:async/http/v2` | `General_Error` | `HTTP2_Error` (`Error_Code` unchanged) |
+| `shared:async/http/v3` | `General_Error` | `HTTP3_Error` (`Error_Code` unchanged) |
+| `shared:async/owned` | `General_Error` | `Owned_Error` |
+
+The root spells HTTP in capitals, as it does `TLS_`, `QUIC_`, `WS_`, `H2_` and `H3_`. Procedure names keep the snake case `http_` prefix (`http_url_parse`, `http_status_text`).
+
+| Root, old | Root, new |
+| --- | --- |
+| `Http_Request` | `HTTP_Request` |
+| `Http_Header` | `HTTP_Header` |
+| `Http_Method` | `HTTP_Method` |
+| `Http_URL` | `HTTP_URL` |
+| `Http_Response_Head` | `HTTP_Response_Head` |
+| `Http_Status` | `HTTP_Status` |
+| `Http_Alt_Svc` | `HTTP_Alt_Svc` |
+| `Http_Error` (the union `http.Error`) | `HTTP_Error` |
+| `Http_General_Error` (the enum, now `http.HTTP_Error`) | `HTTP_General_Error` |
+
+At the root, `<Prefix>_Error` names a package's union, the type its procedures return and the root's failure structs hold (`HTTP_Error`, `Owned_Error`, `TLS_Error`, `WS_Error`, `Budget_Error`); the package's own enum, whose name already carries the package, takes `<Prefix>_General_Error`. So `Owned_Error` (`owned.Error`), `Owned_General_Error` (now `owned.Owned_Error`), `H2_Engine_Error` (`http2.Error`) and `H2_General_Error` (now `http2.HTTP2_Error`) keep their root names. A consumer that imports a capsule writes `http.HTTP_Error.Invalid_URL` where it wrote `http.General_Error.Invalid_URL`; one that imports only `shared:async` writes `async.HTTP_General_Error.Invalid_URL`.
+
+**Hosts check**: Saba uses `async.Http_Request` in three e2e clients (`tests/e2e/http2_websocket/client/client.odin`, `tests/e2e/http3/websocket_client/client.odin`, `tests/e2e/http3/trailers_client/client.odin`): rename to `async.HTTP_Request`. surf uses `async.Http_Header`, `async.Http_Method`, `async.Http_Request`, `async.Http_URL` and `async.Http_Error` (`src/types.odin`, `src/request.odin`, `src/submit.odin`, `src/surf.odin`, `src/redirect.odin`, `src/origin.odin`, `src/response.odin`, `src/websocket.odin`): rename each to its `HTTP_` form; its `async.Http_Error_Kind` (`src/types.odin`, `src/submit.odin`) becomes `async.HTTP_General_Error` (the section "Capsule errors are unions, one per package" below). surf's `async.Owned_Error` keeps its name. Neither host names a capsule's `General_Error` of `http`, `hpack`, `http/v2`, `http/v3` or `owned`.
+
 ### Package tls reports one error union
 
 `tls.Error` (`TLS_Error`) is the only error type of `shared:async/tls`, as `Error` is in the fork's `core:crypto/tls`, and every procedure of the package that reports an error returns it. The thirteen structs of the shape `{kind, cause...}` that the engine procedures returned are gone, and so are the twenty-odd enums behind them: a cause has one name in the package, in the enum of its area, and no member name appears in two of the package's enums.

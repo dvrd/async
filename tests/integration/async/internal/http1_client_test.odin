@@ -420,7 +420,7 @@ Framing_Case :: struct {
 	body:      string,
 	reusable:  bool,
 	error:     Error_Kind,
-	failure:   http.General_Error,
+	failure:   http.HTTP_Error,
 	prefetch:  string,
 }
 
@@ -917,7 +917,7 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		content_length: i64,
 		body:           string,
 		error:          Error_Kind,
-		failure:        http.General_Error,
+		failure:        http.HTTP_Error,
 	} {
 		{"chunked GET", {method = .GET, url = "http://example.test/"}, -1, "", .Invalid_Config, .Invalid_Method},
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", .Invalid_Config, .None},
@@ -993,7 +993,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		coding:         Coding,
 		body:           string,
 		reusable:       bool,
-		failure:        http.General_Error,
+		failure:        http.HTTP_Error,
 		decode_failure: bool,
 	} {
 		{

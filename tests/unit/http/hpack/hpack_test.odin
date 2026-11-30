@@ -449,7 +449,7 @@ hpack_test_hex :: proc(dst: []u8, text: string) -> []u8 {
 	return dst[:len(text) / 2]
 }
 
-hpack_test_clean_error :: proc(t: ^testing.T, value: u64, n: int, e: Error, want: General_Error) {
+hpack_test_clean_error :: proc(t: ^testing.T, value: u64, n: int, e: Error, want: HPACK_Error) {
 	testing.expect(t, value == 0 && n == 0 && e == want)
 }
 
@@ -857,7 +857,7 @@ hpack_primitives_conformance :: proc(t: ^testing.T) {
 
 // Bit-at-a-time reference decoder: the original trie walk, kept as the oracle
 // for the byte-table decoder. It shares only the generated HUFFMAN_NODES trie.
-huffman_reference :: proc(src: []u8, limit: u32, out: []u8) -> (count: int, kind: General_Error) {
+huffman_reference :: proc(src: []u8, limit: u32, out: []u8) -> (count: int, kind: HPACK_Error) {
 	node := i16(0)
 	decoded := 0
 	tail_bits := 0
@@ -1079,7 +1079,7 @@ huffman_decode_round_trips_every_octet :: proc(t: ^testing.T) {
 	}
 
 	size, size_error := huffman_encoded_size(plain[:], MAX_STRING_BYTES)
-	testing.expect_value(t, size_error, General_Error.None)
+	testing.expect_value(t, size_error, HPACK_Error.None)
 	written, encode_error := huffman_encode(encoded[:size], plain[:], MAX_STRING_BYTES)
 	testing.expect(t, encode_error == nil && written == size)
 	count, decode_error := huffman_decode(decoded[:], encoded[:size], MAX_STRING_BYTES)
@@ -1177,7 +1177,7 @@ block_test_updates :: proc(t: ^testing.T) {
 block_test_malformed :: proc(t: ^testing.T) {
 	for vector in ([]struct {
 			wire: []u8,
-			kind: General_Error,
+			kind: HPACK_Error,
 		} {
 			{[]u8{0x80}, .Invalid_Index},
 			{[]u8{0xbe}, .Invalid_Index},
@@ -2666,7 +2666,7 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 @(test)
 hpack_encoder_find_with_dynamic_entries :: proc(t: ^testing.T) {
 	table: Table
-	testing.expect_value(t, table_init(&table, 4096, rt.heap_allocator()), General_Error.None)
+	testing.expect_value(t, table_init(&table, 4096, rt.heap_allocator()), HPACK_Error.None)
 	defer table_destroy(&table)
 	inserted := [?]Field {
 		{"x-a", "1", false},
@@ -2677,7 +2677,7 @@ hpack_encoder_find_with_dynamic_entries :: proc(t: ^testing.T) {
 	}
 
 	for field in inserted {
-		testing.expect_value(t, table_insert(&table, field), General_Error.None)
+		testing.expect_value(t, table_insert(&table, field), HPACK_Error.None)
 	}
 
 	probes := [?]Field {

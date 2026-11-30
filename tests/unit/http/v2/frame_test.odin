@@ -83,7 +83,7 @@ h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	}
 	out_before := out
 	n, err = data_frame_encode(out[:], 1, {data = body})
-	testing.expect(t, err == General_Error.Limit_Exceeded && n == 0, "oversize DATA encode accepted")
+	testing.expect(t, err == HTTP2_Error.Limit_Exceeded && n == 0, "oversize DATA encode accepted")
 	testing.expect_value(t, out, out_before)
 }
 
@@ -221,7 +221,7 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 		if max_size < INITIAL_MAX_FRAME_SIZE {
 			// Below the protocol minimum the decoder rejects the configuration.
 			_, config := frame_decode(input, max_size)
-			testing.expect_value(t, config.error, General_Error.Invalid_Config)
+			testing.expect_value(t, config.error, HTTP2_Error.Invalid_Config)
 			max_size = INITIAL_MAX_FRAME_SIZE
 		}
 
@@ -359,7 +359,7 @@ payload_test_encoders :: proc(t: ^testing.T) {
 			}
 			before := output
 			_, rejected := payload_test_encode(Frame_Type(index), output[:cut], []u8{0x88, 0x87})
-			testing.expect_value(t, rejected, General_Error.Destination_Undersized)
+			testing.expect_value(t, rejected, HTTP2_Error.Destination_Undersized)
 			testing.expect_value(t, output, before)
 		}
 	}
@@ -556,7 +556,7 @@ payload_test_errors :: proc(t: ^testing.T) {
 	_, j, j_scope := continuation_payload_decode(bad)
 
 	for error in ([10]Error{a, b, c, d, e, f, g, h, i, j}) {
-		testing.expect_value(t, error, General_Error.Invalid_Input)
+		testing.expect_value(t, error, HTTP2_Error.Invalid_Input)
 	}
 
 	for scope in ([10]Error_Scope {
@@ -631,7 +631,7 @@ payload_test_aliases :: proc(t: ^testing.T) {
 			}
 			before := buffer
 			_, error := payload_test_encode(kind, buffer[:], buffer[offset:offset + 2])
-			testing.expect_value(t, error, General_Error.Overlapping_Buffers)
+			testing.expect_value(t, error, HTTP2_Error.Overlapping_Buffers)
 			testing.expect_value(t, buffer, before)
 		}
 
@@ -653,7 +653,7 @@ payload_test_aliases :: proc(t: ^testing.T) {
 
 	for offset in ([2]int{0, 4}) {
 		_, error := settings_frame_encode(source[offset:], entries[:1])
-		testing.expect_value(t, error, General_Error.Overlapping_Buffers)
+		testing.expect_value(t, error, HTTP2_Error.Overlapping_Buffers)
 		testing.expect_value(t, entries, before)
 	}
 }
@@ -669,7 +669,7 @@ payload_test_maximum :: proc(t: ^testing.T) {
 	defer context = original
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
 	_, oversized := data_frame_encode(output[:], 1, {data = source})
-	testing.expect_value(t, oversized, General_Error.Limit_Exceeded)
+	testing.expect_value(t, oversized, HTTP2_Error.Limit_Exceeded)
 	testing.expect_value(t, output[0], u8(0))
 	size, error := data_frame_encode(output[:], 1, {data = source[:int(MAX_FRAME_SIZE)], flow_bytes = 7})
 	testing.expect(t, error == nil && size == len(output))
@@ -682,7 +682,7 @@ payload_test_maximum :: proc(t: ^testing.T) {
 	)
 	before := output[0]
 	_, padded_overflow := data_frame_encode(output[:], 1, {data = source[:int(MAX_FRAME_SIZE)], padding = u8(0)})
-	testing.expect(t, padded_overflow == General_Error.Limit_Exceeded && output[0] == before)
+	testing.expect(t, padded_overflow == HTTP2_Error.Limit_Exceeded && output[0] == before)
 }
 
 // Numeric fixtures follow RFC9113 section6 frame layouts. SETTINGS is the
@@ -765,7 +765,7 @@ frame_test_vectors :: proc(t: ^testing.T) {
 			}
 			previous := output
 			_, rejected := frame_header_encode(output[:cut], frame.header)
-			testing.expect_value(t, rejected, General_Error.Destination_Undersized)
+			testing.expect_value(t, rejected, HTTP2_Error.Destination_Undersized)
 			testing.expect_value(t, output, previous)
 		}
 
@@ -817,7 +817,7 @@ frame_test_errors :: proc(t: ^testing.T) {
 
 	for maximum in ([3]u32{0, INITIAL_MAX_FRAME_SIZE - 1, MAX_FRAME_SIZE + 1}) {
 		_, result := frame_header_decode(nil, maximum)
-		testing.expect(t, result.error == General_Error.Invalid_Config && result.scope == .Local && result.consumed == 0)
+		testing.expect(t, result.error == HTTP2_Error.Invalid_Config && result.scope == .Local && result.consumed == 0)
 	}
 
 	for header in ([]Frame_Header {

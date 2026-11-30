@@ -62,7 +62,7 @@ connection_open :: proc(
 		return {}, error
 	}
 	if s._inbound._peer_goaway_seen {
-		return {}, General_Error.Closed
+		return {}, HTTP2_Error.Closed
 	}
 	id, error := send_open_id(s)
 	if error != nil {
@@ -147,10 +147,10 @@ send_headers :: proc(
 		return .Invalid_Input
 	}
 	if send_peer_excluded(s, handle) {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 	if runtime._send_queue._count > 0 || runtime._send.offset != 0 {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 	if runtime._send.final_queued {
 		return .Invalid_State
@@ -219,7 +219,7 @@ connection_send_data :: proc(
 		return .Invalid_Input
 	}
 	if send_peer_excluded(s, handle) {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 	if source == nil || !owned.valid(source) {
 		return .Invalid_Input
@@ -273,11 +273,11 @@ connection_send_data :: proc(
 @(private)
 send_mutation_check :: proc(s: ^Connection_State) -> Error {
 	if s._inbound._terminal != nil {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	if control_settings_active(s) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	return {}
@@ -313,25 +313,25 @@ send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	registry := &s._streams
 
 	if registry._active >= registry._config.max_active {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	directional, valid := stream_map_directional_stats(registry)
 	assert(valid)
 
 	if maximum, present := s._peer.max_concurrent_streams.?; present && u64(directional.local_active) >= u64(maximum) {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	if !stream_map_slot_usable(registry) {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	id := u32(1)
 
 	if registry._last_local != 0 {
 		if registry._last_local > MAX_STREAM_ID - 2 {
-			return 0, General_Error.Limit_Exceeded
+			return 0, HTTP2_Error.Limit_Exceeded
 		}
 
 		id = registry._last_local + 2
@@ -357,12 +357,12 @@ send_header_group :: proc(
 	Error,
 ) {
 	if options.indexing != .Incremental && options.indexing != .Without {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 	maximum := s._config.limits.header_block_bytes
 	frames := max(1, (maximum + int(s._peer.max_frame_size) - 1) / int(s._peer.max_frame_size))
 	if frames > max(int) / FRAME_HEADER_SIZE || maximum > max(int) - frames * FRAME_HEADER_SIZE {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 	capacity := maximum + frames * FRAME_HEADER_SIZE
 	reservation, preflight := output_group_preflight(s, handle, capacity)
@@ -460,7 +460,7 @@ send_encoding_error :: proc(error: hpack.Error) -> Error {
 	}
 
 	if error == .Limit_Exceeded || error == .Destination_Undersized {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	return .Invalid_Input
@@ -517,7 +517,7 @@ control_mandatory_acquire :: proc(s: ^Connection_State) -> Error {
 	}
 
 	if state._mandatory_holds >= s._options.max_stream_capacity + 1 {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	state._mandatory_holds += 1
@@ -571,7 +571,7 @@ control_issue_preflight :: proc(s: ^Connection_State) -> (u64, Error) {
 	}
 
 	if state.last_issued == max(u64) {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	return state.last_issued + 1, {}
@@ -698,7 +698,7 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 	pending := &s._local_settings
 
 	if s._inbound._terminal != nil {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	if len(entries) > 0 && raw_data(entries) == nil || len(entries) > MAX_LOCAL_ITEMS {
@@ -708,17 +708,17 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 	if output_control_pending(s, !priority) ||
 	   output._count == len(output._entries) ||
 	   pending._count == len(pending._records) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	if output._group == max(u64) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	maximum := min(int(s._peer.max_frame_size), output._slot_bytes - FRAME_HEADER_SIZE) / 6
 
 	if len(entries) > maximum {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	// A stream's window grew past the initial size while it was read
@@ -843,10 +843,10 @@ output_group_preflight :: proc(
 	}
 	output := &s._output
 	if output_control_pending(s) || output._count == len(output._entries) {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 	if output._group == max(u64) {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 	index := (output._head + output._count) % len(output._entries)
 	return {index, output._group + 1, stream, max_wire}, {}
@@ -1227,7 +1227,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		if output._group == max(u64) {
-			result.error = General_Error.Limit_Exceeded
+			result.error = HTTP2_Error.Limit_Exceeded
 
 			return result, {}, false
 		}

@@ -1828,7 +1828,7 @@ h2_flow_growth_stays_below_the_maximum_window :: proc(t: ^testing.T) {
 	testing.expect(t, grown > 0, "the stream did not grow")
 	raise := [1]Setting{{.Initial_Window_Size, u32(MAX_WINDOW_SIZE - grown + 1)}}
 	_, refused := connection_submit_settings(&g.c, raise[:])
-	testing.expect_value(t, refused, General_Error.Invalid_Input)
+	testing.expect_value(t, refused, HTTP2_Error.Invalid_Input)
 	fine := [1]Setting{{.Initial_Window_Size, u32(MAX_WINDOW_SIZE - grown)}}
 	_, accepted := connection_submit_settings(&g.c, fine[:])
 	testing.expect_value(t, accepted, nil)
@@ -1989,20 +1989,20 @@ h2_output_gather_lends_headers_and_payloads :: proc(t: ^testing.T) {
 	testing.expect(t, parts[0][3] == 0 && parts[2][3] == 0 && parts[4][3] == 0, "DATA headers")
 	// The header of the first frame, then 3 bytes of its payload.
 	assert(connection_output_advance(&c, token, 12) == nil)
-	testing.expect_value(t, connection_output_advance(&c, token, 0), General_Error.Invalid_State)
+	testing.expect_value(t, connection_output_advance(&c, token, 0), HTTP2_Error.Invalid_State)
 
 	three: [3][]u8
 	token, count = connection_output_gather(&c, three[:])
 	testing.expect_value(t, count, 3)
 	testing.expect(t, len(three[0]) == 16381 && len(three[1]) == 9 && len(three[2]) == 16384)
-	testing.expect_value(t, connection_output_advance(&c, token, 16381 + 9 + 16384 + 1), General_Error.Invalid_Input)
+	testing.expect_value(t, connection_output_advance(&c, token, 16381 + 9 + 16384 + 1), HTTP2_Error.Invalid_Input)
 	assert(connection_output_advance(&c, token, 0) == nil)
 
 	view, borrowed := connection_output_front(&c)
 	assert(borrowed && len(view.bytes) == 16381)
 	token, count = connection_output_gather(&c, parts[:])
 	testing.expect(t, token == view.token && count == 1 && len(parts[0]) == 16381)
-	testing.expect_value(t, connection_output_advance(&c, view.token, 16382), General_Error.Invalid_Input)
+	testing.expect_value(t, connection_output_advance(&c, view.token, 16382), HTTP2_Error.Invalid_Input)
 	assert(connection_output_advance(&c, view.token, 16381) == nil)
 
 	// The rest in one advance: two frames.
@@ -2148,7 +2148,7 @@ h2_output_front_after_a_gather_bounds_the_advance :: proc(t: ^testing.T) {
 	testing.expect_value(t, count, 6)
 	view, borrowed := connection_output_front(&c)
 	testing.expect(t, borrowed && view.token == token && len(view.bytes) == 9)
-	testing.expect_value(t, connection_output_advance(&c, token, 10), General_Error.Invalid_Input)
+	testing.expect_value(t, connection_output_advance(&c, token, 10), HTTP2_Error.Invalid_Input)
 	again, same := connection_output_gather(&c, parts[:])
 	testing.expect(t, again == token && same == 1 && len(parts[0]) == 9)
 	assert(connection_output_advance(&c, token, 9) == nil)
@@ -4221,7 +4221,7 @@ h2_unproductive_frames_spend_a_refillable_budget :: proc(t: ^testing.T) {
 	testing.expect(t, stats.unproductive_left == 0 && capture.terminals == 0)
 
 	// The driver's clock restores tokens, never above the limit.
-	testing.expect_value(t, connection_unproductive_refill(&c, -1), General_Error.Invalid_Input)
+	testing.expect_value(t, connection_unproductive_refill(&c, -1), HTTP2_Error.Invalid_Input)
 	assert(connection_unproductive_refill(&c, 1) == nil)
 	one: Test_Receive_Wire
 	test_receive_frame(&one, 4, 0, 0, nil)

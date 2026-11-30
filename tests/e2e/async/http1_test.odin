@@ -1081,7 +1081,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	cases := []struct {
 		response: string,
-		failure:  http.General_Error,
+		failure:  http.HTTP_Error,
 	} {
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},

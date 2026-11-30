@@ -596,7 +596,7 @@ h3_settings_decode_single_pass_contract :: proc(t: ^testing.T) {
 	testing.expect(t, error == Error_Code.H3_Frame_Error && dst == before)
 
 	_, error, _ = settings_decode(good[:], dst[:1])
-	testing.expect_value(t, error, General_Error.Destination_Undersized)
+	testing.expect_value(t, error, HTTP3_Error.Destination_Undersized)
 	testing.expect(t, dst == before)
 }
 

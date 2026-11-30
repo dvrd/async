@@ -123,7 +123,7 @@ Client :: struct {
 Client_Response :: struct {
 	protocol:       Protocol,
 	status:         int,
-	headers:        []Http_Header,
+	headers:        []HTTP_Header,
 	// The body's length: -1 when unknown (or when it is decoded), 0 for none.
 	content_length: i64,
 	// The coding client_exchange_read decodes, .Identity when none.
@@ -141,7 +141,7 @@ Client_Failure :: struct {
 	// The terminal Error, the one the exchange's calls return.
 	error:    Error,
 	protocol: Protocol,
-	http:     Http_Error,
+	http:     HTTP_Error,
 	decode:   Coding_Decode_Error,
 	h2:       H2_Failure,
 	h3:       H3_Failure,
@@ -156,7 +156,7 @@ Client_Exchange :: struct {
 	_self:           ^Client_Exchange,
 	_client:         ^Client,
 	_state:          Client_Exchange_State,
-	_request:        ^Http_Request,
+	_request:        ^HTTP_Request,
 	_content_length: i64,
 	// The caller's deadline (zero for none or CLIENT_NO_DEADLINE), and the
 	// one the request keeps over TCP: the caller's, else CLIENT_DEFAULT_TIMEOUT
@@ -520,7 +520,7 @@ client_destroy :: proc(c: ^Client) {
 client_exchange_begin :: proc(
 	c: ^Client,
 	x: ^Client_Exchange,
-	request: ^Http_Request,
+	request: ^HTTP_Request,
 	content_length: i64 = -1,
 	deadline: Deadline = {},
 ) -> Error {
@@ -646,7 +646,7 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 // chunked body (content_length -1); after one of a known length it returns
 // .Unsupported for them. .Pending: client_resume moves the body on; retry on
 // a later resume.
-client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error {
+client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []HTTP_Header = nil) -> Error {
 	if error := client_exchange_check(x); error.kind != .None {
 		return error
 	}
@@ -753,7 +753,7 @@ client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 
 // The response trailers once they arrived; nil before, without any, and on
 // HTTP/1.1. They live until client_exchange_destroy.
-client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
+client_exchange_trailers :: proc(x: ^Client_Exchange) -> []HTTP_Header {
 	if x != nil &&
 	   x._self == x &&
 	   client_valid(x._client) &&

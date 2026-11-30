@@ -9,7 +9,7 @@ import "shared:async/http/hpack"
 // allocated or retained; incomplete input consumes0, a complete header consumes9.
 frame_header_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_Header, Decode_Result) {
 	if max_frame_size < INITIAL_MAX_FRAME_SIZE || max_frame_size > MAX_FRAME_SIZE {
-		return {}, {error = General_Error.Invalid_Config}
+		return {}, {error = HTTP2_Error.Invalid_Config}
 	}
 
 	if len(src) < FRAME_HEADER_SIZE {
@@ -473,7 +473,7 @@ settings_frame_encode :: proc(dst: []u8, entries: []Setting, ack: bool = false) 
 		return 0, .Invalid_Input
 	}
 	if len(entries) > int(MAX_FRAME_SIZE) / 6 {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 	needed := FRAME_HEADER_SIZE + len(entries) * 6
 	if len(dst) < needed {
@@ -642,7 +642,7 @@ frame_encode_parts :: proc(dst: []u8, base: Frame_Header, prefix, body: []u8, pa
 	if len(prefix) > int(MAX_FRAME_SIZE) ||
 	   len(body) > int(MAX_FRAME_SIZE) - len(prefix) ||
 	   int(padding) > int(MAX_FRAME_SIZE) - len(prefix) - len(body) {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	header := base
@@ -741,7 +741,7 @@ continuation_begin :: proc(s: ^Connection_State, input: ^Header_Block_Input) -> 
 	owner, section, error := detached_pool_headers_acquire(s._pool, input.primary_lifetime)
 
 	if error != nil {
-		if error == General_Error.Limit_Exceeded {
+		if error == HTTP2_Error.Limit_Exceeded {
 			return {status = .Backpressure, reason = .Metadata}
 		}
 
@@ -1060,7 +1060,7 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			)
 
 			if error != nil {
-				if error == General_Error.Limit_Exceeded {
+				if error == HTTP2_Error.Limit_Exceeded {
 					result.status = .Backpressure
 					result.reason = .Events
 				} else {

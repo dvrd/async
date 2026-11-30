@@ -318,7 +318,7 @@ client_open :: proc(s: ^State, r: ^Record) -> bool {
 
 	handle, error := h2.connection_open(&s.c, fields[:n], r.body_total == 0)
 
-	if error == h2.General_Error.Limit_Exceeded {
+	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
 	}; assert(error == nil); r.handle = handle; r.opened = true; return true
 }
@@ -350,7 +350,7 @@ server_headers :: proc(s: ^State, r: ^Record) -> bool {
 
 	error := h2.connection_send_headers(&s.c, r.handle, fields[:n], false)
 
-	if error == h2.General_Error.Limit_Exceeded {
+	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
 	}; assert(error == nil); r.headers_sent = true; return true
 }
@@ -364,7 +364,7 @@ submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 
 	error := h2.connection_send_data(&s.c, r.handle, &r.chunk, false)
 
-	if error == h2.General_Error.Limit_Exceeded {
+	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
 	}; assert(error == nil); r.body_at += amount; return true
 }
@@ -406,7 +406,7 @@ app_step :: proc(s: ^State) -> bool {
 				fields := [1]hp.Field{{"x-native-trailer", "done", false}}
 				error := h2.connection_send_trailers(&s.c, r.handle, fields[:])
 
-				if error == h2.General_Error.Limit_Exceeded {
+				if error == h2.HTTP2_Error.Limit_Exceeded {
 					continue
 				}
 
@@ -607,7 +607,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 			if e == nil {
 				s.tuned = true; progress = true
 			} else {
-				assert(e == h2.General_Error.Limit_Exceeded)
+				assert(e == h2.HTTP2_Error.Limit_Exceeded)
 			}
 		}
 
@@ -617,7 +617,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 			if e == nil {
 				s.ping = token; s.ping_sent = true; progress = true
 			} else {
-				assert(e == h2.General_Error.Limit_Exceeded)
+				assert(e == h2.HTTP2_Error.Limit_Exceeded)
 			}
 		}
 
@@ -648,7 +648,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 				if e == nil {
 					s.shutdown = true; progress = true
 				} else {
-					assert(e == h2.General_Error.Limit_Exceeded)
+					assert(e == h2.HTTP2_Error.Limit_Exceeded)
 				}
 			}
 		}

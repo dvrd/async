@@ -224,8 +224,11 @@ scope_tree_close :: budget.scope_tree_close
 
 // owned/chunk.odin
 Owned_Chunk :: owned_api.Chunk
+// The package's Error union, and its one enum of causes (owned.Owned_Error).
+// A root <Prefix>_Error names a package's union; its own enum, already named
+// after the package, takes <Prefix>_General_Error here.
 Owned_Error :: owned_api.Error
-Owned_General_Error :: owned_api.General_Error
+Owned_General_Error :: owned_api.Owned_Error
 owned_allocate :: owned_api.allocate
 owned_copy_bounded :: owned_api.copy_bounded
 owned_destroy :: owned_api.destroy
@@ -240,13 +243,14 @@ owned_valid :: owned_api.valid
 // status and method vocabulary, the validators, Alt-Svc and content codings.
 
 // http/http.odin
-Http_Request :: http_api.Request
-Http_Header :: http_api.Header
-Http_Method :: http_api.Method
-Http_URL :: http_api.URL
-Http_Error :: http_api.Error
-Http_General_Error :: http_api.General_Error
-Http_Response_Head :: http_api.Response_Head
+HTTP_Request :: http_api.Request
+HTTP_Header :: http_api.Header
+HTTP_Method :: http_api.Method
+HTTP_URL :: http_api.URL
+// The package's Error union (http.Error) and its own causes (http.HTTP_Error).
+HTTP_Error :: http_api.Error
+HTTP_General_Error :: http_api.HTTP_Error
+HTTP_Response_Head :: http_api.Response_Head
 http_url_parse :: http_api.url_parse
 http_url_is_websocket :: http_api.url_is_websocket
 HTTP_MAX_HEADER_SIZE :: http_api.MAX_HEADER_SIZE
@@ -254,7 +258,7 @@ HTTP_MAX_HEADERS :: http_api.MAX_HEADERS
 HTTP_MAX_BODY_SIZE :: http_api.MAX_BODY_SIZE
 HTTP_DEFAULT_MAX_BODY_SIZE :: http_api.DEFAULT_MAX_BODY_SIZE
 HTTP_MAX_REDIRECTS :: http_api.MAX_REDIRECTS
-Http_Status :: http_api.HTTP_Status
+HTTP_Status :: http_api.HTTP_Status
 http_status_text :: http_api.status_text
 http_method_text :: http_api.method_text
 http_header_name_valid :: http_api.header_name_valid
@@ -263,7 +267,7 @@ http_request_body_allowed :: http_api.request_body_allowed
 
 // http/alt_svc.odin: an Alt-Svc header value, every alternative with clear,
 // ma and persist.
-Http_Alt_Svc :: http_api.Alt_Svc
+HTTP_Alt_Svc :: http_api.Alt_Svc
 http_alt_svc_parse :: http_api.alt_svc_parse
 
 // http/coding.odin: the content codings coding.odin encodes and decodes. Named
@@ -283,10 +287,10 @@ H2_Limits :: http2_api.Limits
 // H2_Error_Code the RFC 9113 code of the peer's violation, Allocator_Error an
 // allocator's answer and Budget_Scope_Error a budget scope's refusal.
 H2_Engine_Error :: http2_api.Error
-// The engine's own errors: a bad argument, a call in the wrong state, a bound
+// The engine's own errors (http2.HTTP2_Error): a bad argument, a call in the wrong state, a bound
 // of its own. Limit_Exceeded, Closed and Invalid_Config are also names of
 // Budget_Scope_Error: compare with them by their type (H2_General_Error.Closed).
-H2_General_Error :: http2_api.General_Error
+H2_General_Error :: http2_api.HTTP2_Error
 // The RFC 9113 error codes (section 7), as GOAWAY and RST_STREAM carry them.
 H2_Error_Code :: http2_api.Error_Code
 

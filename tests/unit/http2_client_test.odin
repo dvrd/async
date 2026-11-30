@@ -156,7 +156,7 @@ h2_client_fields_respect_capacity :: proc(t: ^testing.T) {
 	testing.expect_value(t, count, 6)
 	request.headers = {{"a", "1"}, {"b", "2"}}
 	_, error = h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "gzip")
-	testing.expect_value(t, error, http.General_Error.Header_Limit)
+	testing.expect_value(t, error, http.HTTP_Error.Header_Limit)
 }
 
 // The calls refuse what is not a live exchange.

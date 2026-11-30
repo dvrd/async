@@ -30,7 +30,7 @@ URL :: struct {
 	port:                            int,
 	secure:                          bool,
 }
-General_Error :: enum {
+HTTP_Error :: enum {
 	None,
 	Invalid_URL,
 	Insecure_URL,
@@ -515,9 +515,9 @@ Request :: struct {
 
 // Protocol diagnostics contain no connection, TLS or socket state.
 // The package's error. An allocation that failed reports the allocator's own
-// error; everything else is a General_Error.
+// error; everything else is an HTTP_Error.
 Error :: union #shared_nil {
-	General_Error,
+	HTTP_Error,
 	mem.Allocator_Error,
 }
 

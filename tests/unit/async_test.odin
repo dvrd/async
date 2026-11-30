@@ -174,13 +174,13 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 // declarations (plan 027); the exchange names are the root's own (exchange.odin).
 @(test)
 root_aliases_the_http_names :: proc(t: ^testing.T) {
-	request: http_api.Request = Http_Request{method = Http_Method.GET, url = "https://example.invalid/"}
-	header: http_api.Header = Http_Header{"accept", "*/*"}
-	head: http_api.Response_Head = Http_Response_Head{status = 204}
-	failure: http_api.Error = Http_General_Error.Invalid_URL
+	request: http_api.Request = HTTP_Request{method = HTTP_Method.GET, url = "https://example.invalid/"}
+	header: http_api.Header = HTTP_Header{"accept", "*/*"}
+	head: http_api.Response_Head = HTTP_Response_Head{status = 204}
+	failure: http_api.Error = HTTP_General_Error.Invalid_URL
 	url, parse_error := http_url_parse(request.url)
 	testing.expect(t, parse_error == nil && url.secure && url.host == "example.invalid")
-	alias: http_api.URL = Http_URL(url)
+	alias: http_api.URL = HTTP_URL(url)
 	_, _, _, _ = header, head, failure, alias
 	_ = http_api.url_parse == http_url_parse
 	_ = http_api.url_is_websocket == http_url_is_websocket
@@ -219,7 +219,7 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 	testing.expect(t, HTTP_DEFAULT_MAX_BODY_SIZE == http_api.DEFAULT_MAX_BODY_SIZE)
 	testing.expect(t, HTTP_MAX_REDIRECTS == http_api.MAX_REDIRECTS)
 
-	status: http_api.HTTP_Status = Http_Status.Not_Found
+	status: http_api.HTTP_Status = HTTP_Status.Not_Found
 	testing.expect_value(t, int(status), 404)
 	testing.expect_value(t, http_status_text(.OK), http_api.status_text(.OK))
 	testing.expect_value(t, http_status_text(.Not_Found), http_api.status_text(.Not_Found))
@@ -246,7 +246,7 @@ root_aliases_the_coding_http2_http3_and_quic_names :: proc(t: ^testing.T) {
 	coding: http_api.Content_Coding = Coding.Gzip
 	testing.expect_value(t, coding_token(coding), "gzip")
 
-	out: [2]Http_Alt_Svc
+	out: [2]HTTP_Alt_Svc
 	view: []http_api.Alt_Svc = out[:]
 	count, clear, error := http_alt_svc_parse(`h3=":8443"; ma=60`, view)
 	testing.expect(t, count == 1 && !clear && error == nil && out[0].port == 8443 && out[0].max_age == 60)

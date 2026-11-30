@@ -237,7 +237,7 @@ server_profile_rejections_leave_destination_unchanged :: proc(t: ^testing.T) {
 			head:    http.Response_Head,
 			profile: Response_Profile,
 			method:  http.Method,
-			kind:    http.General_Error,
+			kind:    http.HTTP_Error,
 		} {
 			{{status = 200, content_length = -1}, .Keep_Alive, .GET, .Invalid_Config},
 			{{status = 200, content_length = 0}, .Upgrade, .GET, .Invalid_Config},
@@ -519,9 +519,9 @@ response_426_carries_upgrade :: proc(t: ^testing.T) {
 	n, error = response_head_encode_profile(buffer[:], {status = 426, headers = fields, content_length = 0}, .Keep_Alive, .GET)
 	testing.expect(t, error == nil && strings.contains(string(buffer[:n]), "Connection: keep-alive, Upgrade\r\n"))
 	_, error = response_head_encode_profile(buffer[:], {status = 426, content_length = 0}, .Close, .GET)
-	testing.expect_value(t, error, http.General_Error.Invalid_Header)
+	testing.expect_value(t, error, http.HTTP_Error.Invalid_Header)
 	_, error = response_head_encode_profile(buffer[:], {status = 400, headers = fields, content_length = 0}, .Close, .GET)
-	testing.expect_value(t, error, http.General_Error.Reserved_Header)
+	testing.expect_value(t, error, http.HTTP_Error.Reserved_Header)
 	testing.expect_value(t, response_field_fault({"Upgrade", "h2c"}, .Close, 0, false, 426), Response_Field_Fault.None)
 	testing.expect_value(t, response_field_fault({"Upgrade", " "}, .Close, 0, false, 426), Response_Field_Fault.Upgrade_Empty)
 
@@ -529,9 +529,9 @@ response_426_carries_upgrade :: proc(t: ^testing.T) {
 	testing.expect(t, error == nil && strings.contains(string(buffer[:n]), "Connection: close, Upgrade\r\n"))
 	testing.expect(t, strings.contains(string(buffer[:n]), "Upgrade: h2c\r\n"))
 	_, error = response_head_encode(buffer[:], {status = 426, content_length = 0})
-	testing.expect_value(t, error, http.General_Error.Invalid_Header)
+	testing.expect_value(t, error, http.HTTP_Error.Invalid_Header)
 	_, error = response_head_encode(buffer[:], {status = 200, headers = fields, content_length = 0})
-	testing.expect_value(t, error, http.General_Error.Reserved_Header)
+	testing.expect_value(t, error, http.HTTP_Error.Reserved_Header)
 }
 
 @(test)

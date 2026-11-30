@@ -354,7 +354,7 @@ h2_flow_control :: proc(t: ^testing.T) {
 			id:     u32,
 		}{{-1, 0}, {MAX_WINDOW_SIZE + 1, 1}, {-MAX_WINDOW_SIZE - 1, 1}, {0, MAX_STREAM_ID + 1}}) {
 		_, e, _ := flow_window_update(invalid.window, 1, invalid.id)
-		testing.expect_value(t, e, General_Error.Invalid_State)
+		testing.expect_value(t, e, HTTP2_Error.Invalid_State)
 	}
 
 	for c in ([7]struct {
@@ -374,25 +374,25 @@ h2_flow_control :: proc(t: ^testing.T) {
 	}
 
 	connection, blocked, other := i64(100), i64(-20), i64(50)
-	testing.expect_value(t, flow_send_consume(&connection, &blocked, 1), General_Error.Limit_Exceeded)
+	testing.expect_value(t, flow_send_consume(&connection, &blocked, 1), HTTP2_Error.Limit_Exceeded)
 	testing.expect(t, connection == 100 && blocked == -20)
 	testing.expect_value(t, flow_send_consume(&connection, &blocked, 0), nil)
 	testing.expect(t, connection == 100 && blocked == -20)
 	// A blocked stream has no shared scheduler state to monopolize another.
 	testing.expect_value(t, flow_send_consume(&connection, &other, 50), nil)
 	testing.expect(t, connection == 50 && other == 0 && blocked == -20)
-	testing.expect_value(t, flow_send_consume(&connection, &connection, 1), General_Error.Overlapping_Buffers)
+	testing.expect_value(t, flow_send_consume(&connection, &connection, 1), HTTP2_Error.Overlapping_Buffers)
 	partial: [16]u8
 	testing.expect_value(
 		t,
 		flow_send_consume(cast(^i64)&partial[0], cast(^i64)&partial[4], 1),
-		General_Error.Overlapping_Buffers,
+		HTTP2_Error.Overlapping_Buffers,
 	)
 	testing.expect(t, partial == [16]u8{})
-	testing.expect_value(t, flow_send_consume(nil, &other, 1), General_Error.Invalid_Input)
-	testing.expect_value(t, flow_send_consume(&connection, &other, MAX_FRAME_SIZE + 1), General_Error.Invalid_Input)
+	testing.expect_value(t, flow_send_consume(nil, &other, 1), HTTP2_Error.Invalid_Input)
+	testing.expect_value(t, flow_send_consume(&connection, &other, MAX_FRAME_SIZE + 1), HTTP2_Error.Invalid_Input)
 	_, large := flow_send_available(1, 1, MAX_FRAME_SIZE + 1)
-	testing.expect_value(t, large, General_Error.Invalid_Input)
+	testing.expect_value(t, large, HTTP2_Error.Invalid_Input)
 	// Actual decoded padded DATA has a three-byte data slice but seven flow
 	// bytes: Pad Length + three data + three padding, no frame-header charge.
 	wire := [16]u8{0, 0, 7, 0, 8, 0, 0, 0, 1, 3, 97, 98, 99, 0, 0, 0}
@@ -411,7 +411,7 @@ h2_flow_control :: proc(t: ^testing.T) {
 	empty, ee, _ := flow_receive_consume(-3, 0, 1)
 	testing.expect(t, ee == nil && empty == -3)
 	_, bad, _ := flow_receive_consume(1, MAX_FRAME_SIZE + 1, 1)
-	testing.expect_value(t, bad, General_Error.Invalid_Input)
+	testing.expect_value(t, bad, HTTP2_Error.Invalid_Input)
 }
 
 @(test)
@@ -423,7 +423,7 @@ h2_resource_lifetime :: proc(t: ^testing.T) {
 	copy_owner := owner
 	testing.expect(t, resources_allocator(&copy_owner).procedure == nil)
 	_, bad := resources_stream_acquire(&copy_owner)
-	testing.expect_value(t, bad, General_Error.Invalid_State)
+	testing.expect_value(t, bad, HTTP2_Error.Invalid_State)
 	lease, admitted := resources_stream_acquire(&owner)
 	testing.expect_value(t, admitted, nil)
 	_, rejected := resources_stream_acquire(&owner)
@@ -442,7 +442,7 @@ h2_resource_lifetime :: proc(t: ^testing.T) {
 	backing: [256]u8
 	arena: mem.Arena
 	mem.arena_init(&arena, backing[:])
-	testing.expect_value(t, resources_init(&owner, {}, mem.arena_allocator(&arena)), General_Error.Invalid_Config)
+	testing.expect_value(t, resources_init(&owner, {}, mem.arena_allocator(&arena)), HTTP2_Error.Invalid_Config)
 	testing.expect_value(t, resources_init(&owner, {}, rt.heap_allocator()), nil)
 	empty, unscoped := resources_stream_acquire(&owner)
 	testing.expect_value(t, unscoped, nil)
@@ -561,18 +561,18 @@ h2_settings_state :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, current == before && full[0] == MAX_WINDOW_SIZE - 1)
 	_, work := settings_peer_apply(&current, .Client, intermediate[:], full[:], 3)
-	testing.expect(t, work == General_Error.Limit_Exceeded && current == before && full[0] == MAX_WINDOW_SIZE - 1)
+	testing.expect(t, work == HTTP2_Error.Limit_Exceeded && current == before && full[0] == MAX_WINDOW_SIZE - 1)
 	_, badack := settings_preview(current, .Client, Settings_Payload{ack = true}, 0)
-	testing.expect_value(t, badack, General_Error.Invalid_Input)
+	testing.expect_value(t, badack, HTTP2_Error.Invalid_Input)
 	malformed := [1]u8{0}
 	_, badshape := settings_preview(current, .Client, Settings_Payload{wire = malformed[:]}, 1)
-	testing.expect_value(t, badshape, General_Error.Invalid_Input)
+	testing.expect_value(t, badshape, HTTP2_Error.Invalid_Input)
 	_, badrole := settings_preview(current, Role(2), []Setting{}, 0)
-	testing.expect_value(t, badrole, General_Error.Invalid_State)
+	testing.expect_value(t, badrole, HTTP2_Error.Invalid_State)
 	_, badwork := settings_preview(current, .Client, []Setting{}, -1)
-	testing.expect_value(t, badwork, General_Error.Invalid_Input)
+	testing.expect_value(t, badwork, HTTP2_Error.Invalid_Input)
 	_, nilstate := settings_peer_apply(nil, .Client, []Setting{}, nil, 0)
-	testing.expect_value(t, nilstate, General_Error.Invalid_Input)
+	testing.expect_value(t, nilstate, HTTP2_Error.Invalid_Input)
 	alias := (cast([^]i64)&current)[:1]
 	_, ae := settings_peer_apply(&current, .Client, []Setting{}, alias, 2)
 	testing.expect(t, ae == .Overlapping_Buffers && current == before)
@@ -635,7 +635,7 @@ h2_settings_pending :: proc(t: ^testing.T) {
 	_, empty := settings_pending_propose(&pending, nil, 0)
 	testing.expect_value(t, empty, nil)
 	_, full := settings_pending_propose(&pending, nil, 0)
-	testing.expect_value(t, full, General_Error.Limit_Exceeded)
+	testing.expect_value(t, full, HTTP2_Error.Limit_Exceeded)
 	acked, ackerror := settings_pending_ack(&pending)
 	testing.expect(
 		t,
@@ -658,13 +658,13 @@ h2_settings_pending :: proc(t: ^testing.T) {
 
 	copy_owner := pending
 	_, copy_error := settings_pending_propose(&copy_owner, nil, 0)
-	testing.expect_value(t, copy_error, General_Error.Invalid_State)
+	testing.expect_value(t, copy_error, HTTP2_Error.Invalid_State)
 	settings_pending_destroy(&copy_owner)
 	_, still_live := settings_pending_stats(&pending)
 	testing.expect(t, still_live)
 	record_entries := (cast([^]Setting)raw_data(pending._records))[:1]
 	_, record_alias := settings_pending_propose(&pending, record_entries, 1)
-	testing.expect_value(t, record_alias, General_Error.Overlapping_Buffers)
+	testing.expect_value(t, record_alias, HTTP2_Error.Overlapping_Buffers)
 	owner_entries := (cast([^]Setting)&pending)[:1]
 	_, owner_alias := settings_pending_propose(&pending, owner_entries, 1)
 	// The reinterpreted bytes may be an unknown setting; either way no mutation.
@@ -684,7 +684,7 @@ h2_settings_pending :: proc(t: ^testing.T) {
 	_, servererror := settings_pending_propose(&pending, serverbad[:], 1)
 	testing.expect(t, servererror == .Invalid_Input)
 	settings_pending_destroy(&pending)
-	testing.expect_value(t, settings_pending_init(&pending, .Client, 0, allocator), General_Error.Invalid_Config)
+	testing.expect_value(t, settings_pending_init(&pending, .Client, 0, allocator), HTTP2_Error.Invalid_Config)
 }
 
 @(private)
@@ -1315,7 +1315,7 @@ h2_stream_state :: proc(t: ^testing.T) {
 	_, strict, strict_scope := stream_transition(.Closed, .Receive_Headers, false, .Local_Reset, false)
 	testing.expect(t, strict_scope == .Connection && strict == Error_Code.Stream_Closed)
 	_, bad_end, _ := stream_transition(.Open, .Send_Promise, true)
-	testing.expect_value(t, bad_end, General_Error.Invalid_Input)
+	testing.expect_value(t, bad_end, HTTP2_Error.Invalid_Input)
 }
 
 @(test)
@@ -1329,19 +1329,19 @@ h2_stream_registry :: proc(t: ^testing.T) {
 	a, ae := stream_map_local(&registry, end_stream = true)
 	testing.expect(t, ae == nil && a.stream_id == 1)
 	_, full := stream_map_local(&registry)
-	testing.expect_value(t, full, General_Error.Limit_Exceeded)
+	testing.expect_value(t, full, HTTP2_Error.Limit_Exceeded)
 	stats, _ := stream_map_stats(&registry)
 	testing.expect(t, stats.active == 1 && stats.last_local_id == 1)
 	copy_owner := registry
 	_, alias := stream_map_local(&copy_owner)
-	testing.expect_value(t, alias, General_Error.Invalid_State)
+	testing.expect_value(t, alias, HTTP2_Error.Invalid_State)
 	stream_map_destroy(&copy_owner) // Must not destroy the real owner.
 	testing.expect_value(t, stream_map_reserve(&registry, 4096), nil)
 	_, still_full := stream_map_local(&registry)
-	testing.expect_value(t, still_full, General_Error.Limit_Exceeded)
+	testing.expect_value(t, still_full, HTTP2_Error.Limit_Exceeded)
 	_, reset, _ := stream_map_step(&registry, a, .Send_Reset)
 	testing.expect_value(t, reset, nil)
-	testing.expect_value(t, stream_map_reap(&registry, a), General_Error.Invalid_State)
+	testing.expect_value(t, stream_map_reap(&registry, a), HTTP2_Error.Invalid_State)
 	disposition, late, _ := stream_map_step(&registry, a, .Receive_Headers)
 	testing.expect(t, late == nil && disposition == .Decode_And_Discard)
 	testing.expect_value(t, stream_map_end_grace(&registry, a), nil)
@@ -1373,7 +1373,7 @@ h2_stream_peer_ids_and_reservations :: proc(t: ^testing.T) {
 	registry: Stream_Map
 	testing.expect_value(t, stream_map_init(&registry, {.Server, 2, 0, 0}), nil)
 	_, refused, refused_scope := stream_map_remote(&registry, 5)
-	testing.expect(t, refused == General_Error.Limit_Exceeded && refused_scope == .Stream)
+	testing.expect(t, refused == HTTP2_Error.Limit_Exceeded && refused_scope == .Stream)
 	stats, _ := stream_map_stats(&registry)
 	testing.expect(t, stats.last_remote_id == 5 && stats.occupied == 0)
 	state, _ := stream_map_state(&registry, 3)
@@ -1389,7 +1389,7 @@ h2_stream_peer_ids_and_reservations :: proc(t: ^testing.T) {
 	promise, pe, _ := stream_map_remote(&registry, 2, promised = true)
 	testing.expect_value(t, pe, nil)
 	_, opening, _ := stream_map_step(&registry, promise, .Receive_Headers)
-	testing.expect_value(t, opening, General_Error.Limit_Exceeded)
+	testing.expect_value(t, opening, HTTP2_Error.Limit_Exceeded)
 	info, _ := stream_map_get(&registry, promise)
 	testing.expect_value(t, info.state, .Reserved_Remote)
 	_, reset, _ := stream_map_step(&registry, promise, .Receive_Reset)
@@ -1464,7 +1464,7 @@ h2_stream_allocation_and_exhaustion :: proc(t: ^testing.T) {
 		last, le := stream_map_local(&registry)
 		testing.expect(t, le == nil && last.stream_id == MAX_STREAM_ID)
 		_, exhausted := stream_map_local(&registry)
-		testing.expect_value(t, exhausted, General_Error.Limit_Exceeded)
+		testing.expect_value(t, exhausted, HTTP2_Error.Limit_Exceeded)
 		stream_map_destroy(&registry)
 		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 		mem.tracking_allocator_destroy(&track)
@@ -1534,7 +1534,7 @@ h2_stream_index_and_generation :: proc(t: ^testing.T) {
 	h.generation = max(u64)
 	testing.expect_value(t, stream_map_reap(&registry, h), nil)
 	_, full := stream_map_local(&registry)
-	testing.expect_value(t, full, General_Error.Limit_Exceeded)
+	testing.expect_value(t, full, HTTP2_Error.Limit_Exceeded)
 	testing.expect_value(t, stream_map_reserve(&registry, 2), nil)
 	fresh, fe := stream_map_local(&registry)
 	testing.expect(t, fe == nil && fresh.stream_id == 3 && fresh.slot != h.slot && fresh.generation == 1)

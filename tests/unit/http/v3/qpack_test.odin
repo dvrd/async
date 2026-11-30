@@ -606,7 +606,7 @@ h3_block_encode_beyond_rep_cache :: proc(t: ^testing.T) {
 
 	// An undersized destination reports the same error for cached and uncached.
 	_, small := block_encode(&enc, 4, wire[:8], fields[:])
-	testing.expect_value(t, small, General_Error.Destination_Undersized)
+	testing.expect_value(t, small, HTTP3_Error.Destination_Undersized)
 }
 
 @(test)
@@ -648,15 +648,15 @@ qpack_integer_error_kinds :: proc(t: ^testing.T) {
 	dst: [16]u8
 
 	_, size_error := integer_encoded_size(MAX_VARINT + 1, 5)
-	testing.expect_value(t, size_error, General_Error.Integer_Overflow)
+	testing.expect_value(t, size_error, HTTP3_Error.Integer_Overflow)
 	_, encode_error := integer_encode(dst[:], MAX_VARINT + 1, 5, 0)
-	testing.expect_value(t, encode_error, General_Error.Integer_Overflow)
+	testing.expect_value(t, encode_error, HTTP3_Error.Integer_Overflow)
 	_, bad_prefix := integer_encoded_size(1, 9)
-	testing.expect_value(t, bad_prefix, General_Error.Invalid_Config)
+	testing.expect_value(t, bad_prefix, HTTP3_Error.Invalid_Config)
 	_, bad_leading := integer_encode(dst[:], 1, 5, 0x01)
-	testing.expect_value(t, bad_leading, General_Error.Invalid_Config)
+	testing.expect_value(t, bad_leading, HTTP3_Error.Invalid_Config)
 	_, undersized := integer_encode(dst[:1], 1000, 5, 0)
-	testing.expect_value(t, undersized, General_Error.Destination_Undersized)
+	testing.expect_value(t, undersized, HTTP3_Error.Destination_Undersized)
 
 	// 2^62 is one past the QPACK bound: it exceeds max_value, so it reports
 	// Limit_Exceeded, and only a true 64-bit overflow reports Integer_Overflow.
@@ -665,12 +665,12 @@ qpack_integer_error_kinds :: proc(t: ^testing.T) {
 	testing.expect(t, above == .Limit_Exceeded && consumed == 0)
 	overlong := [11]u8{0xff, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f}
 	_, _, overflow := integer_decode(overlong[:], 8, MAX_VARINT, MAX_INTEGER_OCTETS)
-	testing.expect_value(t, overflow, General_Error.Integer_Overflow)
+	testing.expect_value(t, overflow, HTTP3_Error.Integer_Overflow)
 
 	_, _, wide := integer_decode(dst[:1], 8, MAX_VARINT + 1, MAX_INTEGER_OCTETS)
-	testing.expect_value(t, wide, General_Error.Invalid_Config)
+	testing.expect_value(t, wide, HTTP3_Error.Invalid_Config)
 	_, _, octets := integer_decode(dst[:1], 8, MAX_VARINT, MAX_INTEGER_OCTETS + 1)
-	testing.expect_value(t, octets, General_Error.Invalid_Config)
+	testing.expect_value(t, octets, HTTP3_Error.Invalid_Config)
 	value, _, many := integer_decode({0x05}, 8, MAX_VARINT, MAX_INTEGER_OCTETS)
 	testing.expect(t, many == nil && value == 5)
 }
@@ -896,7 +896,7 @@ qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testi
 	decoded: [16]Field
 	storage: [1024]u8
 	_, _, _, _, blocked, _ := headers_decode(&dec, 0, block[:n], decoded[:], storage[:], .Request, true)
-	testing.expect_value(t, blocked, General_Error.Blocked)
+	testing.expect_value(t, blocked, HTTP3_Error.Blocked)
 	// Every byte boundary is legal. Capacity and insert instructions accumulate
 	// across fragments while feedback is produced on the independent stream.
 	for b in instructions.data[:instructions.n] {
@@ -1032,15 +1032,15 @@ h3_string_entry_points_validate_limits :: proc(t: ^testing.T) {
 	wire := [?]u8{0x01, 'a'}
 
 	_, size_error := string_size("a", 7, false, bad)
-	testing.expect_value(t, size_error, General_Error.Invalid_Config)
+	testing.expect_value(t, size_error, HTTP3_Error.Invalid_Config)
 	_, encode_error := string_encode(dst[:], "a", 7, 0, false, bad)
-	testing.expect_value(t, encode_error, General_Error.Invalid_Config)
+	testing.expect_value(t, encode_error, HTTP3_Error.Invalid_Config)
 	_, _, measure_error := string_measure(wire[:], 7, bad)
-	testing.expect_value(t, measure_error, General_Error.Invalid_Config)
+	testing.expect_value(t, measure_error, HTTP3_Error.Invalid_Config)
 	_, _, decode_error := string_decode(dst[:], wire[:], 7, bad)
-	testing.expect_value(t, decode_error, General_Error.Invalid_Config)
+	testing.expect_value(t, decode_error, HTTP3_Error.Invalid_Config)
 	_, _, _, _, parse_error := string_parse(wire[:], 7, bad)
-	testing.expect_value(t, parse_error, General_Error.Invalid_Config)
+	testing.expect_value(t, parse_error, HTTP3_Error.Invalid_Config)
 
 	value, consumed, ok := string_decode(dst[:], wire[:], 7, DEFAULT_LIMITS)
 	testing.expect(t, ok == nil && value == "a" && consumed == 2)

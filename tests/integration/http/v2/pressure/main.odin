@@ -247,7 +247,7 @@ reply :: proc(h: ^Host) {
 	if error == nil {
 		h.reply = {}
 	} else {
-		assert(error == h2.General_Error.Limit_Exceeded)
+		assert(error == h2.HTTP2_Error.Limit_Exceeded)
 	}
 }
 
@@ -381,7 +381,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	before_scope, bse := budget.snapshot(client_scope)
 	assert(bse == .None)
 	rejected := h2.connection_send_data(&p.client.connection, slow, &oversized, true, {release_frees_storage = true})
-	assert(rejected == h2.General_Error.Limit_Exceeded && owned.valid(&oversized) && release_record.calls == 0)
+	assert(rejected == h2.HTTP2_Error.Limit_Exceeded && owned.valid(&oversized) && release_record.calls == 0)
 	assert(
 		raw_data(oversized.storage) == raw_data(original.storage) && len(oversized.storage) == len(original.storage),
 	)
@@ -422,7 +422,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 				break
 			}
 
-			assert(attempt == h2.General_Error.Limit_Exceeded)
+			assert(attempt == h2.HTTP2_Error.Limit_Exceeded)
 			step(&p)
 		}
 
@@ -463,7 +463,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 			break
 		}
 
-		assert(accepted == h2.General_Error.Limit_Exceeded)
+		assert(accepted == h2.HTTP2_Error.Limit_Exceeded)
 		step(&p)
 	}
 

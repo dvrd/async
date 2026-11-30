@@ -1059,7 +1059,7 @@ h2e_client_open :: proc(
 	}
 	for _ in 0 ..< 1000 {
 		handle, error := http2.connection_open(&cl.c, fields[:count], end_stream)
-		if error == http2.General_Error.Limit_Exceeded {
+		if error == http2.HTTP2_Error.Limit_Exceeded {
 			h2e_client_pump(cl)
 			continue
 		}
@@ -1083,7 +1083,7 @@ h2e_client_send :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream, data: string, e
 			return true
 		}
 		owned.destroy(&chunk)
-		if error != http2.General_Error.Limit_Exceeded {
+		if error != http2.HTTP2_Error.Limit_Exceeded {
 			return false
 		}
 		h2e_client_pump(cl)

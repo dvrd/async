@@ -73,7 +73,7 @@ native_methods_encode_with_explicit_body_policy :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.contains(wire, "Content-Length: 0\r\n"), http.request_body_allowed(method))
 		request.body = []u8{1, 2, 3}
 		_, err = request_encode(storage[:], request)
-		testing.expect_value(t, err, http.request_body_allowed(method) ? http.General_Error.None : .Invalid_Method)
+		testing.expect_value(t, err, http.request_body_allowed(method) ? http.HTTP_Error.None : .Invalid_Method)
 	}
 
 	request := http.Request {
@@ -112,7 +112,7 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testing.T) {
 	for sample in ([]struct {
 			wire: string,
-			kind: http.General_Error,
+			kind: http.HTTP_Error,
 		} {
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
@@ -385,24 +385,24 @@ request_encode_chunked_writes_transfer_encoding :: proc(t: ^testing.T) {
 
 	// The size it reports to a short destination is the head's exact size.
 	_, short := request_encode_chunked(dst[:n - 1], request, .Keep_Alive, {})
-	testing.expect_value(t, short, http.General_Error.Destination_Undersized)
+	testing.expect_value(t, short, http.HTTP_Error.Destination_Undersized)
 
 	get := http.Request {
 		method = .GET,
 		url    = "http://example.test/",
 	}
 	_, refused := request_encode_chunked(dst[:], get, .Keep_Alive, {})
-	testing.expect_value(t, refused, http.General_Error.Invalid_Method)
+	testing.expect_value(t, refused, http.HTTP_Error.Invalid_Method)
 
 	buffered := request
 	buffered.body = {1}
 	_, refused = request_encode_chunked(dst[:], buffered, .Keep_Alive, {})
-	testing.expect_value(t, refused, http.General_Error.Invalid_Content_Length)
+	testing.expect_value(t, refused, http.HTTP_Error.Invalid_Content_Length)
 
 	reserved := request
 	reserved.headers = {{"Transfer-Encoding", "chunked"}}
 	_, refused = request_encode_chunked(dst[:], reserved, .Keep_Alive, {})
-	testing.expect_value(t, refused, http.General_Error.Reserved_Header)
+	testing.expect_value(t, refused, http.HTTP_Error.Reserved_Header)
 
 	// The head over MAX_HEADER_SIZE is refused once Transfer-Encoding is
 	// counted: 121 bytes around the value with Content-Length: 0, 9 more with
@@ -413,7 +413,7 @@ request_encode_chunked_writes_transfer_encoding :: proc(t: ^testing.T) {
 	_, fixed := request_encode_profile(big, long, .Keep_Alive, {}, 0)
 	_, oversized := request_encode_chunked(big, long, .Keep_Alive, {})
 	testing.expect_value(t, fixed, nil)
-	testing.expect_value(t, oversized, http.General_Error.Header_Oversized)
+	testing.expect_value(t, oversized, http.HTTP_Error.Header_Oversized)
 }
 
 @(test)
@@ -465,7 +465,7 @@ content_encoding_bounds_and_atomic_rejection :: proc(t: ^testing.T) {
 	for test in ([]struct {
 			coding: Request_Accept_Encoding,
 			size:   int,
-			kind:   http.General_Error,
+			kind:   http.HTTP_Error,
 		}{{.Gzip, n - 1, .Destination_Undersized}, {cast(Request_Accept_Encoding)99, len(buffer), .Invalid_Config}}) {
 		for &b in buffer {
 			b = 0xa5
@@ -710,7 +710,7 @@ persistence_request_rejections_are_atomic :: proc(t: ^testing.T) {
 		request: http.Request,
 		profile: Request_Profile,
 		length:  i64,
-		kind:    http.General_Error,
+		kind:    http.HTTP_Error,
 	} {
 		{{method = .GET, url = "http://example.test"}, cast(Request_Profile)99, -1, .Invalid_Config},
 		{{method = cast(http.Method)99, url = "http://example.test"}, .Keep_Alive, -1, .Invalid_Method},
@@ -1083,7 +1083,7 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 	cases := []struct {
 		profile: Request_Profile,
 		headers: []http.Header,
-		kind:    http.General_Error,
+		kind:    http.HTTP_Error,
 	} {
 		{.Keep_Alive, {{"Upgrade", "h2c"}}, .Reserved_Header},
 		{.Close, {{"upgrade", "h2c"}}, .Reserved_Header},
@@ -1113,7 +1113,7 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		request_validate({url = "http://example.test", headers = {{"Upgrade", "h2c"}}}),
-		http.General_Error.Reserved_Header,
+		http.HTTP_Error.Reserved_Header,
 	)
 }
 
@@ -1166,7 +1166,7 @@ response_head_encode_stays_within_the_decoders_field_limit :: proc(t: ^testing.T
 		accepted := count == http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS
 		head := http.Response_Head{status = 200, headers = fields[:count], content_length = 5}
 		n, error := response_head_encode(buffer[:], head)
-		testing.expect_value(t, error, http.General_Error.None if accepted else http.General_Error.Header_Limit)
+		testing.expect_value(t, error, http.HTTP_Error.None if accepted else http.HTTP_Error.Header_Limit)
 
 		if accepted {
 			_, _, decoded := response_header_decode(buffer[:n])
@@ -1203,7 +1203,7 @@ stream_length_validation_never_creates_ambiguous_framing :: proc(t: ^testing.T) 
 	for sample in ([]struct {
 			request: http.Request,
 			length:  i64,
-			kind:    http.General_Error,
+			kind:    http.HTTP_Error,
 		} {
 			{{method = .PUT, url = "https://example.com/"}, -2, .Invalid_Content_Length},
 			{{method = .PUT, url = "https://example.com/", body = []u8{'x'}}, 1, .Invalid_Content_Length},

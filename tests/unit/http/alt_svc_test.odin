@@ -37,7 +37,7 @@ alt_svc_parse_reports_clear_and_drops_alternatives_past_out :: proc(t: ^testing.
 
 	// Alternatives past out are still validated.
 	count, clear, error = alt_svc_parse(`h3=":443", h3=":0"`, one[:])
-	testing.expect_value(t, error, General_Error.Invalid_Header)
+	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	testing.expect_value(t, count, 0)
 }
 

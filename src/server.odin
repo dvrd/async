@@ -790,7 +790,7 @@ request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 
 // The request's fields one at a time: iter starts at zero. HTTP/2 and HTTP/3
 // names are lowercase; HTTP/1.1 names are as received.
-request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (Http_Header, bool) {
+request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (HTTP_Header, bool) {
 	headers := server_request_headers(r)
 	if iter == nil || iter^ < 0 || iter^ >= len(headers) {
 		return {}, false
@@ -803,7 +803,7 @@ request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (Http_Header, bo
 
 // The request's trailer fields once they arrived; nil before, without any,
 // and for HTTP/1.1 (chunked trailers are not offered).
-request_trailers :: proc(r: ^Server_Request) -> []Http_Header {
+request_trailers :: proc(r: ^Server_Request) -> []HTTP_Header {
 	if r == nil {
 		return nil
 	}
@@ -1043,7 +1043,7 @@ response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: E
 		return {kind = .Invalid_Config}
 	}
 	r := &w._request
-	method := Http_Method.HEAD if request_method(r) == "HEAD" else .GET
+	method := HTTP_Method.HEAD if request_method(r) == "HEAD" else .GET
 
 	return server_exchange_error(exchange_init(x, method, config, request_allocator(r)))
 }
@@ -1113,7 +1113,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // the reset's reason (request_failure) when it closed, .Capacity when the
 // budget refuses the copy, .Allocation_Failed with its cause, .Invalid_Config
 // for a head the exchange refuses (a body on a 204, an invalid field).
-response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []Http_Header = nil) -> Error {
+response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error {
 	if w == nil {
 		return {kind = .Not_Initialized}
 	}
@@ -1152,15 +1152,15 @@ response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []
 }
 
 // response_bytes with a string body.
-response_text :: proc(w: ^Server_Response, status: int, text: string, headers: []Http_Header = nil) -> Error {
+response_text :: proc(w: ^Server_Response, status: int, text: string, headers: []HTTP_Header = nil) -> Error {
 	return response_bytes(w, status, transmute([]u8)text, headers)
 }
 
 // Commits the head of response_bytes' answer, submits its body copy and
 // finishes it.
 @(private)
-server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []Http_Header) -> Error {
-	head := Http_Response_Head {
+server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []HTTP_Header) -> Error {
+	head := HTTP_Response_Head {
 		status         = status,
 		headers        = headers,
 		content_length = i64(len(body)),
@@ -1199,7 +1199,7 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 
 // Sets the response trailers (copied), before the exchange reaches
 // Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported otherwise.
-response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error {
+response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error {
 	if w == nil {
 		return {kind = .Not_Initialized}
 	}
@@ -1287,7 +1287,7 @@ server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 		return initialised
 	}
 	r._owned = true
-	head := Http_Response_Head {
+	head := HTTP_Response_Head {
 		status         = refusal.status,
 		headers        = refusal.headers[:refusal.header_count],
 		content_length = 0,
@@ -2248,7 +2248,7 @@ server_h3_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -
 }
 
 @(private)
-server_request_headers :: proc(r: ^Server_Request) -> []Http_Header {
+server_request_headers :: proc(r: ^Server_Request) -> []HTTP_Header {
 	if r == nil {
 		return nil
 	}

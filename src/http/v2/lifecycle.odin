@@ -160,7 +160,7 @@ lifecycle_state_destroy :: proc(s: ^Connection_State) {
 
 lifecycle_local_open_allowed :: proc(s: ^Connection_State) -> Error {
 	if s._lifecycle.aborted || s._lifecycle.shutdown.phase != .None {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	return {}
@@ -183,7 +183,7 @@ lifecycle_command_retain :: proc(runtime: ^Stream_Runtime) -> Error {
 	}
 
 	if runtime._lifetime == nil {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	reference, error := stream_lifetime_retain(runtime._lifetime)
@@ -230,7 +230,7 @@ lifecycle_reset_accept :: proc(
 	remote: bool = false,
 ) -> (Error, Error_Scope) {
 	if control_settings_active(s) {
-		return General_Error.Limit_Exceeded, .Local
+		return HTTP2_Error.Limit_Exceeded, .Local
 	}
 	runtime := receive_runtime(s, handle)
 	if runtime == nil {
@@ -257,7 +257,7 @@ lifecycle_reset_accept :: proc(
 	if !remote &&
 	   !life.mandatory_hold &&
 	   s._output._submission._mandatory_holds >= s._options.max_stream_capacity + 1 {
-		return General_Error.Limit_Exceeded, .Local
+		return HTTP2_Error.Limit_Exceeded, .Local
 	}
 	if error = lifecycle_command_retain(runtime); error != nil {
 		// A failed initial admission has metadata but deliberately has no lease.
@@ -310,7 +310,7 @@ connection_reset :: proc(c: ^Connection, handle: Stream_Handle, code: Error_Code
 	}
 
 	if c._state._lifecycle.aborted || c._state._inbound._terminal != nil {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	c._busy = true
@@ -332,7 +332,7 @@ lifecycle_rst_enqueue :: proc(
 	// about to write, so the transactions that acknowledgement waits behind
 	// do not hold it back. A full or reserved queue still does.
 	if !ahead && output_control_pending(s, false) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 	reference, error := stream_lifetime_retain(lifecycle_command_lifetime(runtime))
 	if error != nil {
@@ -417,7 +417,7 @@ lifecycle_barrier :: proc(s: ^Connection_State) -> Error {
 		return {}
 	}
 
-	if ping != General_Error.Limit_Exceeded {
+	if ping != HTTP2_Error.Limit_Exceeded {
 		return ping
 	}
 
@@ -576,7 +576,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 			return {work_used = 1, status = .Yield}
 		}
 
-		if error != General_Error.Limit_Exceeded {
+		if error != HTTP2_Error.Limit_Exceeded {
 			return {work_used = 1, error = error}
 		}
 	}
@@ -909,7 +909,7 @@ connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	s := c._state
 
 	if s._lifecycle.aborted || s._inbound._terminal != nil {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	if s._lifecycle.shutdown.phase != .None {
@@ -917,7 +917,7 @@ connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	}
 
 	if control_settings_active(s) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	if error := control_mandatory_acquire(s); error != nil {
@@ -943,7 +943,7 @@ connection_shutdown_status :: proc(c: ^Connection) -> (Shutdown_Stats, bool) {
 }
 lifecycle_goaway_enqueue :: proc(s: ^Connection_State, cutoff: u32) -> Error {
 	if output_control_pending(s, false) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	payload: [8]u8
@@ -1029,7 +1029,7 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 // keeps flushing output until it is empty and then closes the transport.
 // connection_abort, by contrast, writes nothing further. The Terminal_Event
 // carries code as its error and its GOAWAY code; for No_Error, which names no
-// fault, the error is General_Error.Closed.
+// fault, the error is HTTP2_Error.Closed.
 connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -1038,7 +1038,7 @@ connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 	s := c._state
 
 	if s._lifecycle.aborted || s._inbound._terminal != nil {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	c._busy = true
@@ -1079,7 +1079,7 @@ connection_unproductive_refill :: proc(c: ^Connection, tokens: int) -> Error {
 
 	return {}
 }
-connection_abort :: proc(c: ^Connection, cause: Error = General_Error.Closed) -> Error {
+connection_abort :: proc(c: ^Connection, cause: Error = HTTP2_Error.Closed) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
 	}
@@ -1713,7 +1713,7 @@ stream_lifetime_activation_prepare :: proc(cell: ^Stream_Lifetime) -> (Stream_Ac
 
 	if cell._references == max(u64) {
 		sync.mutex_unlock(&cell._mu)
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
 	cell._references += 1
@@ -1789,7 +1789,7 @@ stream_lifetime_retain :: proc(cell: ^Stream_Lifetime) -> (^Stream_Lifetime, Err
 
 	if cell._references == 0 || cell._references == max(u64) {
 		sync.mutex_unlock(&cell._mu)
-		return nil, General_Error.Limit_Exceeded
+		return nil, HTTP2_Error.Limit_Exceeded
 	}
 
 	cell._references += 1
@@ -1923,10 +1923,10 @@ detached_pool_create :: proc(
 	   data_capacity > MAX_LOCAL_ITEMS ||
 	   data_byte_limit < 0 ||
 	   data_byte_limit > MAX_LOCAL_BYTES {
-		return nil, General_Error.Invalid_Config
+		return nil, HTTP2_Error.Invalid_Config
 	}
 	if error := hpack.limits_validate(limits); error != nil {
-		return nil, General_Error.Invalid_Config
+		return nil, HTTP2_Error.Invalid_Config
 	}
 	temporary: Resources
 	if error := resources_init(&temporary, scope, allocator); error != nil {
@@ -2064,7 +2064,7 @@ detached_pool_headers_acquire :: proc(
 	if pool._closing || pool._references == max(u64) {
 		sync.mutex_unlock(&pool._mu)
 		stream_lifetime_release(&retained)
-		return {}, nil, General_Error.Limit_Exceeded
+		return {}, nil, HTTP2_Error.Limit_Exceeded
 	}
 	for pool._header_free >= 0 {
 		index := pool._header_free
@@ -2106,7 +2106,7 @@ detached_pool_headers_acquire :: proc(
 	}
 	sync.mutex_unlock(&pool._mu)
 	stream_lifetime_release(&retained)
-	return {}, nil, General_Error.Limit_Exceeded
+	return {}, nil, HTTP2_Error.Limit_Exceeded
 }
 headers_owner_fields :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, bool) {
 	if owner == nil || owner._pool == nil {
@@ -2228,7 +2228,7 @@ detached_pool_data_acquire :: proc(
 	if index < 0 {
 		sync.mutex_unlock(&pool._mu)
 		stream_lifetime_release(&retained)
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 	pool._references += 1
 	pool._data_used += 1
@@ -2403,7 +2403,7 @@ owned_queue_init :: proc(
 	   capacity > MAX_LOCAL_ITEMS ||
 	   byte_limit < 0 ||
 	   byte_limit > MAX_LOCAL_BYTES {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 	if error := resources_init(&queue._resources, scope, allocator); error != nil {
 		return error
@@ -2463,7 +2463,7 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 	}
 
 	if queue._closed {
-		return General_Error.Closed
+		return HTTP2_Error.Closed
 	}
 
 	if !owned.valid(source) {
@@ -2479,7 +2479,7 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 	}
 
 	if queue._count == queue._capacity || len(source.storage) > queue._byte_limit - queue._bytes {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	// A full ring shorter than the capacity doubles. One the allocator will
@@ -2487,7 +2487,7 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 	// as for a queue at capacity, rather than failing the stream.
 	if queue._count == len(queue._slots) &&
 	   !owned_queue_resize(queue, min(queue._capacity, max(OWNED_QUEUE_FIRST_SLOTS, 2 * len(queue._slots)))) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	lease, previous, error := owned_chunk_admit(queue._resources._scope, source, backing)
@@ -2604,7 +2604,7 @@ Send_Stats :: struct {
 }
 send_pool_create :: proc(capacity, byte_limit: int, resources: ^Resources) -> (^Send_Pool, Error) {
 	if capacity < 0 || capacity > MAX_LOCAL_ITEMS || byte_limit < 0 || byte_limit > MAX_LOCAL_BYTES {
-		return nil, General_Error.Invalid_Config
+		return nil, HTTP2_Error.Invalid_Config
 	}
 
 	allocator := resources_allocator(resources)
@@ -2700,7 +2700,7 @@ send_pool_submit :: proc(
 	if pool.free_head < 0 || len(source.storage) > pool.byte_limit - pool.bytes || pool.references == max(u64) {
 		sync.mutex_unlock(&pool.mu)
 		stream_lifetime_release(&retained)
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 	index := pool.free_head
 	record := &pool.records[index]

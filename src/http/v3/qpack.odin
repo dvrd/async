@@ -196,7 +196,7 @@ qpack_encode_required :: proc(required: u64, max_capacity: u32) -> (u64, Error) 
 // endpoint that the input passed ends the connection (H3_EXCESSIVE_LOAD).
 as_qpack :: proc(error: Error, scope: Error_Scope, complete: bool, code: Error_Code) -> (Error, Error_Scope) {
 	switch cause in error {
-	case General_Error:
+	case HTTP3_Error:
 		switch cause {
 		case .None:
 			return nil, .None
@@ -2173,7 +2173,7 @@ huffman_error :: proc(error: hpack.Error) -> Error {
 	if error == nil {
 		return {}
 	}
-	#partial switch error.(hpack.General_Error) or_else .None {
+	#partial switch error.(hpack.HPACK_Error) or_else .None {
 	case .Invalid_Config:
 		return .Invalid_Config
 	case .Limit_Exceeded:
@@ -2195,7 +2195,7 @@ integer_error :: proc(error: hpack.Error) -> Error {
 	if error == nil {
 		return {}
 	}
-	#partial switch error.(hpack.General_Error) or_else .None {
+	#partial switch error.(hpack.HPACK_Error) or_else .None {
 	case .Need_Input:
 		return .Need_Input
 	case .Invalid_Config:

@@ -648,7 +648,7 @@ ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
 	d._phase = .Exchanging
 	d._key = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	accept := websocket.upgrade_accept(d._key)
-	headers := []Http_Header{{"Upgrade", "websocket"}, {"Connection", "Upgrade"}, {"Sec-WebSocket-Accept", string(accept[:])}}
+	headers := []HTTP_Header{{"Upgrade", "websocket"}, {"Connection", "Upgrade"}, {"Sec-WebSocket-Accept", string(accept[:])}}
 	x := &d._exchange
 	x._self = x
 	x._stream = &stream

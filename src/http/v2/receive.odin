@@ -954,7 +954,7 @@ receive_dispatch :: proc(s: ^Connection_State) -> Receive_Step {
 		}
 
 		if error, scope := control_settings_begin(s, payload); error != nil {
-			if error == General_Error.Limit_Exceeded {
+			if error == HTTP2_Error.Limit_Exceeded {
 				return {status = .Backpressure, reason = .Control}
 			}
 
@@ -1233,7 +1233,7 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		if !r._data_committed {
 			if error, scope := control_padding_credit(s, r._selected_handle, r._header.stream_id, r._body_flow);
 			   error != nil {
-				if error == General_Error.Limit_Exceeded {
+				if error == HTTP2_Error.Limit_Exceeded {
 					return {status = .Backpressure, reason = .Control}
 				}
 				return {work_used = 1, error = error, scope = scope}
@@ -1338,7 +1338,7 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			header.flags = FLAG_ACK
 
 			if error := control_enqueue_state(s, header, frame.payload); error != nil {
-				if error == General_Error.Limit_Exceeded {
+				if error == HTTP2_Error.Limit_Exceeded {
 					return {status = .Backpressure, reason = .Control}
 				}
 
@@ -1459,7 +1459,7 @@ receive_stream_failure :: proc(
 		frame_put_u32(payload[:], 0, u32(code))
 		if error := control_enqueue_state(s, {length = 4, kind = .Rst_Stream, stream_id = wire_id}, payload[:]);
 		   error != nil {
-			if error == General_Error.Limit_Exceeded {
+			if error == HTTP2_Error.Limit_Exceeded {
 				return {status = .Backpressure, reason = .Control}
 			}
 			return {work_used = 1, error = error}
@@ -1614,7 +1614,7 @@ receive_terminal :: proc(s: ^Connection_State, error: Error, scope: Error_Scope)
 	if r._terminal == nil {
 		// connection_fail(.No_Error) ends the connection with no fault to
 		// name: the cause is this side's close.
-		r._terminal = error if error != nil else General_Error.Closed
+		r._terminal = error if error != nil else HTTP2_Error.Closed
 		r._terminal_scope = .Connection
 		r._terminal_code = .Internal_Error
 
@@ -1712,7 +1712,7 @@ control_init :: proc(output: ^Output_State, capacity, slot_bytes: int, allocator
 	   capacity > MAX_LOCAL_ITEMS ||
 	   slot_bytes < 69 ||
 	   capacity > max(int) / slot_bytes {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	entries, allocation := stream_metadata_allocate(Output_Entry, capacity, allocator)
@@ -2045,7 +2045,7 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 	}
 
 	if header.length > s._peer.max_frame_size {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	// A frame this side built and got wrong is its own bad input, whatever
@@ -2058,7 +2058,7 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 	   output._count == len(output._entries) ||
 	   len(payload) > output._slot_bytes - FRAME_HEADER_SIZE ||
 	   output._group == max(u64) {
-		return General_Error.Limit_Exceeded
+		return HTTP2_Error.Limit_Exceeded
 	}
 
 	index := (output._head + output._count) % len(output._entries)
@@ -2141,7 +2141,7 @@ control_settings_begin :: proc(s: ^Connection_State, payload: Settings_Payload) 
 	output := &s._output
 
 	if output._reserved != 0 || output._count == len(output._entries) {
-		return General_Error.Limit_Exceeded, .Local
+		return HTTP2_Error.Limit_Exceeded, .Local
 	}
 
 	if output._group == max(u64) {
@@ -2563,7 +2563,7 @@ control_padding_credit :: proc(
 		return {}, .Local
 	}
 	if s._inbound._credit.phase != .Idle || control_settings_active(s) {
-		return General_Error.Limit_Exceeded, .Local
+		return HTTP2_Error.Limit_Exceeded, .Local
 	}
 	if octets > u32(MAX_WINDOW_SIZE) || wire_stream_id == 0 || wire_stream_id != stream.stream_id {
 		return control_internal_error()
@@ -2792,7 +2792,7 @@ Ping_State :: struct {
 }
 ping_init :: proc(p: ^Ping_State, capacity: int, allocator: mem.Allocator) -> Error {
 	if p == nil || capacity < 0 || capacity > MAX_LOCAL_ITEMS {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	records, error := stream_metadata_allocate(Ping_Record, capacity, allocator)
@@ -2867,15 +2867,15 @@ control_submit_ping_state :: proc(s: ^Connection_State, priority: bool = false) 
 	}
 
 	if s._inbound._terminal != nil {
-		return {}, General_Error.Closed
+		return {}, HTTP2_Error.Closed
 	}
 
 	if output_control_pending(s, !priority) {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
 	if s._output._count == len(s._output._entries) || s._output._group == max(u64) {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
 	generation, error := control_issue_preflight(s)
@@ -2887,7 +2887,7 @@ control_submit_ping_state :: proc(s: ^Connection_State, priority: bool = false) 
 	p := &s._output._submission.ping
 
 	if p._ack_active || p._free_count == 0 {
-		return {}, General_Error.Limit_Exceeded
+		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
 	opaque: [8]u8
@@ -2942,7 +2942,7 @@ connection_ping_status :: proc(c: ^Connection, token: Ping_Token) -> (Ping_Statu
 // consumers may pop earlier events without changing the reserved logical tail.
 control_ping_ack :: proc(s: ^Connection_State, opaque: [8]u8) -> Receive_Step {
 	if _, error := events_enqueue_index(&s._events); error != nil {
-		if error == General_Error.Limit_Exceeded {
+		if error == HTTP2_Error.Limit_Exceeded {
 			return {status = .Backpressure, reason = .Events}
 		}
 

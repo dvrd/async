@@ -11,7 +11,7 @@ Fetch :: struct {
 	task:     async.Task,
 	client:   async.Client,
 	exchange: async.Client_Exchange,
-	request:  async.Http_Request,
+	request:  async.HTTP_Request,
 	begun:    bool,
 	status:   int,
 	body:     [dynamic]u8,

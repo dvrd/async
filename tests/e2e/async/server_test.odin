@@ -1612,7 +1612,7 @@ uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 		return .Done
 	}
-	headers := []async.Http_Header{{"X-Note", "a value the exchange copies into its head storage"}}
+	headers := []async.HTTP_Header{{"X-Note", "a value the exchange copies into its head storage"}}
 	if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}).kind != .None {
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 		return .Done

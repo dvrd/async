@@ -295,7 +295,7 @@ Client_Run :: struct {
 	task:     async.Task,
 	client:   async.Client,
 	config:   async.Client_Config,
-	request:  async.Http_Request,
+	request:  async.HTTP_Request,
 	x:        async.Client_Exchange,
 	started:  bool,
 	begun:    bool,

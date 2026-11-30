@@ -313,7 +313,7 @@ h2_goaway_state :: proc(t: ^testing.T) {
 	assert(connection_shutdown_begin(&c) == nil && connection_shutdown_begin(&c) == nil)
 	fields := test_send_fields()
 	_, denied := connection_open(&c, fields[:], true)
-	testing.expect_value(t, denied, General_Error.Closed)
+	testing.expect_value(t, denied, HTTP2_Error.Closed)
 	capture: Test_Receive_Capture
 
 	for _ in 0 ..< 8 {
@@ -413,7 +413,7 @@ h2_shutdown_without_barrier :: proc(t: ^testing.T) {
 	assert(connection_shutdown_begin(&c, barrier = false) == nil)
 	fields := test_send_fields()
 	_, denied := connection_open(&c, fields[:], true)
-	testing.expect_value(t, denied, General_Error.Closed)
+	testing.expect_value(t, denied, HTTP2_Error.Closed)
 	capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &capture, false)
 	stats, _ := connection_shutdown_status(&c)
@@ -528,7 +528,7 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 	testing.expect_value(t, len(q._slots), 5)
 	extra := owned_test_chunk(6)
-	testing.expect_value(t, owned_queue_submit(&q, &extra), General_Error.Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &extra), HTTP2_Error.Limit_Exceeded)
 	owned.destroy(&extra)
 
 	// The order survived each move to a longer ring; a queue that holds a
@@ -568,7 +568,7 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	held := b.track.current_memory_allocated
 	chunk := owned_test_chunk(2)
 	storage := raw_data(chunk.storage)
-	testing.expect_value(t, owned_queue_submit(&q, &chunk), General_Error.Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), HTTP2_Error.Limit_Exceeded)
 	testing.expect(t, raw_data(chunk.storage) == storage && q._count == 2 && len(q._slots) == 2, "nothing moved")
 	testing.expect_value(t, b.track.current_memory_allocated, held)
 
@@ -711,7 +711,7 @@ h2_admit_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
 	before, _ := budget.snapshot(root)
 	// A managed allocation carries its own scope and cannot claim another.
 	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = root})
-	testing.expect_value(t, admitted, General_Error.Invalid_Input)
+	testing.expect_value(t, admitted, HTTP2_Error.Invalid_Input)
 	testing.expect(t, lease == {} && previous == {})
 	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
@@ -873,7 +873,7 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	assert(ch == .None)
 	binding, be := budget.create(parent, {backing = a})
 	assert(be == nil)
-	testing.expect(t, resources_init(&resources, child, budget.allocator(binding)) == General_Error.Invalid_Config)
+	testing.expect(t, resources_init(&resources, child, budget.allocator(binding)) == HTTP2_Error.Invalid_Config)
 	assert(budget.close(child) == .None)
 	child_cell, child_witness, child_error := stream_lifetime_create_tracked(&resources, false)
 	testing.expect(t, child_error == .Invalid_State && child_cell == nil && child_witness == nil)
@@ -988,7 +988,7 @@ stream_retirement_retain :: proc(source: ^Stream_Retirement) -> (^Stream_Retirem
 
 	if source._references == 0 || source._references == max(u64) {
 		sync.mutex_unlock(&source._mu)
-		return nil, General_Error.Limit_Exceeded
+		return nil, HTTP2_Error.Limit_Exceeded
 	}
 
 	source._references += 1
@@ -1271,7 +1271,7 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	second, se := owned.allocate(33, rt.heap_allocator())
 	assert(se == nil)
 	pointer := raw_data(second.storage)
-	testing.expect_value(t, owned_queue_submit(&q, &second), General_Error.Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &second), HTTP2_Error.Limit_Exceeded)
 	testing.expect_value(t, raw_data(second.storage), pointer)
 	owned.destroy(&second)
 	buffer, ok := owned_queue_take(&q)
@@ -1288,7 +1288,7 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	testing.expect_value(t, owned_queue_init(&q, 0, 0, root, rt.heap_allocator()), nil)
 	empty, ee := owned.allocate(0, rt.heap_allocator())
 	assert(ee == nil)
-	testing.expect_value(t, owned_queue_submit(&q, &empty), General_Error.Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &empty), HTTP2_Error.Limit_Exceeded)
 	owned.destroy(&empty)
 	owned_queue_destroy(&q)
 	budget.release_scope(&root)
@@ -1322,7 +1322,7 @@ h2_owned_managed_rebind :: proc(t: ^testing.T) {
 	buffer, ok := owned_queue_take(&q)
 	assert(ok)
 	owned_queue_close(&q)
-	testing.expect_value(t, owned_queue_submit(&q, &buffer.chunk), General_Error.Closed)
+	testing.expect_value(t, owned_queue_submit(&q, &buffer.chunk), HTTP2_Error.Closed)
 	owned_queue_destroy(&q)
 	budget.binding_release(&binding)
 	budget.release_scope(&a)
@@ -1372,7 +1372,7 @@ h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
 		storage := make([]u8, 64, rt.heap_allocator())
 		chunk, ce := owned.take_custom(&storage, 1, queue_physical_release, &state)
 		assert(ce == nil)
-		testing.expect_value(t, owned_queue_submit(&q, &chunk), General_Error.Invalid_Input)
+		testing.expect_value(t, owned_queue_submit(&q, &chunk), HTTP2_Error.Invalid_Input)
 		testing.expect_value(t, owned_queue_submit(&q, &chunk, {release_frees_storage = true}), nil)
 	}
 
@@ -1452,7 +1452,7 @@ h2_owned_rejection_preserves_provenance :: proc(t: ^testing.T) {
 	whole := chunk.storage
 	chunk.storage = whole[1:]
 	chunk.data = chunk.storage
-	testing.expect_value(t, owned_queue_submit(&q, &chunk), General_Error.Invalid_Input)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), HTTP2_Error.Invalid_Input)
 	chunk.storage = whole
 	chunk.data = whole
 	owned.destroy(&chunk)
@@ -1879,7 +1879,7 @@ h2_connection_fail_sends_goaway_with_the_code :: proc(t: ^testing.T) {
 	capture.output_n = 0
 
 	testing.expect_value(t, connection_fail(&c, .Enhance_Your_Calm), nil)
-	testing.expect_value(t, connection_fail(&c, .Internal_Error), General_Error.Closed)
+	testing.expect_value(t, connection_fail(&c, .Internal_Error), HTTP2_Error.Closed)
 	result := test_receive_drive(t, &c, &capture, nil)
 	testing.expect(t, result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm)
 	testing.expect(t, capture.terminals == 1 && capture.terminal == Error_Code.Enhance_Your_Calm)
@@ -1890,6 +1890,6 @@ h2_connection_fail_sends_goaway_with_the_code :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 
 	invalid: Connection
-	testing.expect_value(t, connection_fail(&invalid, .No_Error), General_Error.Invalid_State)
-	testing.expect_value(t, connection_unproductive_refill(&invalid, 1), General_Error.Invalid_State)
+	testing.expect_value(t, connection_fail(&invalid, .No_Error), HTTP2_Error.Invalid_State)
+	testing.expect_value(t, connection_unproductive_refill(&invalid, 1), HTTP2_Error.Invalid_State)
 }

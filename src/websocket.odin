@@ -2389,7 +2389,7 @@ WS_Failure :: struct {
 	status:  int,
 	upgrade: WS_Upgrade_Error,
 	// The HTTP/1.1 exchange's failure, and its body decoder's.
-	http:    Http_Error,
+	http:    HTTP_Error,
 	decode:  Coding_Decode_Error,
 	// The dial's TLS failure: a certificate, an alert, a refused
 	// configuration.

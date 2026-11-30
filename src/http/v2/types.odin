@@ -90,7 +90,7 @@ Error_Scope :: enum u8 {
 }
 // What this engine refuses or reports by itself: a bad argument, a call in the
 // wrong state, a bound of its own.
-General_Error :: enum {
+HTTP2_Error :: enum {
 	None,
 	Invalid_Config,
 	Invalid_State,
@@ -101,7 +101,7 @@ General_Error :: enum {
 	Closed,
 }
 // Every failure of this package. The variant says where it came from:
-//   General_Error: this engine's own checks.
+//   HTTP2_Error: this engine's own checks.
 //   Error_Code: the peer broke RFC 9113, with the code the rules give it. The
 //     Error_Scope beside the Error says whether it ends the stream or the
 //     connection.
@@ -109,10 +109,10 @@ General_Error :: enum {
 //   budget.Scope_Error: a budget scope's refusal (Limit_Exceeded, Closed,
 //     ...). The allocator bound to a scope answers with budget.Error; what it
 //     says beyond a scope's refusal is mapped to the variants above.
-// General_Error and budget.Scope_Error share Invalid_Config, Limit_Exceeded and
-// Closed: write those with their type (General_Error.Closed).
+// HTTP2_Error and budget.Scope_Error share Invalid_Config, Limit_Exceeded and
+// Closed: write those with their type (HTTP2_Error.Closed).
 Error :: union #shared_nil {
-	General_Error,
+	HTTP2_Error,
 	Error_Code,
 	mem.Allocator_Error,
 	budget.Scope_Error,
@@ -172,7 +172,7 @@ Peer_Settings :: struct {
 }
 initial_peer_settings :: proc(sender: Role) -> (Peer_Settings, Error) {
 	if sender != .Client && sender != .Server {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 
 	return {
@@ -268,7 +268,7 @@ DEFAULT_LIMITS :: Limits {
 // event/control/settings capacity is required for bounded protocol progress.
 limits_validate :: proc(limits: Limits) -> Error {
 	if limits.frame_payload_bytes < int(INITIAL_MAX_FRAME_SIZE) || limits.frame_payload_bytes > int(MAX_FRAME_SIZE) {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	for count in ([7]int {
@@ -281,45 +281,45 @@ limits_validate :: proc(limits: Limits) -> Error {
 			limits.control_frames,
 		}) {
 		if count < 0 || count > MAX_LOCAL_ITEMS {
-			return General_Error.Invalid_Config
+			return HTTP2_Error.Invalid_Config
 		}
 	}
 
 	if limits.unproductive_frames < 0 || limits.unproductive_frames > MAX_LOCAL_ITEMS {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	if limits.unproductive_refund < 0 || limits.unproductive_refund > MAX_LOCAL_ITEMS {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	if limits.receive_window_bytes < 0 || limits.receive_window_bytes > int(MAX_WINDOW_SIZE) {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	if limits.stream_receive_window_bytes < 0 || limits.stream_receive_window_bytes > int(MAX_WINDOW_SIZE) {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	if limits.stream_receive_window_max_bytes < 0 || limits.stream_receive_window_max_bytes > int(MAX_WINDOW_SIZE) {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	for count in ([3]int{limits.pending_settings, limits.continuation_frames, limits.work_per_feed}) {
 		if count < 1 || count > MAX_LOCAL_ITEMS {
-			return General_Error.Invalid_Config
+			return HTTP2_Error.Invalid_Config
 		}
 	}
 
 	if limits.events < 1 || limits.control_frames < 1 {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	if limits.header_block_bytes > int(hpack.MAX_ENCODED_BLOCK_BYTES) ||
 	   limits.header_list_bytes > int(hpack.MAX_DECODED_FIELD_BYTES) ||
 	   limits.hpack_table_bytes > int(hpack.MAX_TABLE_BYTES) ||
 	   limits.header_fields > int(hpack.MAX_FIELDS) {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 
 	for bytes in ([4]int {
@@ -329,7 +329,7 @@ limits_validate :: proc(limits: Limits) -> Error {
 			limits.retained_body_bytes,
 		}) {
 		if bytes < 0 || bytes > MAX_LOCAL_BYTES {
-			return General_Error.Invalid_Config
+			return HTTP2_Error.Invalid_Config
 		}
 	}
 
@@ -400,7 +400,7 @@ Resolved_Config :: struct {
 // network/protocol action or initialized connection is implied by success.
 config_resolve :: proc(config: Config) -> (Resolved_Config, Error) {
 	if config.role != .Client && config.role != .Server {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 
 	limits, error := limits_resolve(config.limits)
@@ -416,7 +416,7 @@ config_resolve :: proc(config: Config) -> (Resolved_Config, Error) {
 	}
 
 	if capacity < 0 || capacity > MAX_LOCAL_ITEMS {
-		return {}, General_Error.Invalid_Config
+		return {}, HTTP2_Error.Invalid_Config
 	}
 
 	return {config.role, limits, capacity, config.scope}, {}
@@ -541,7 +541,7 @@ events_init :: proc(
 		return .Invalid_State
 	}
 	if owner_id == 0 || capacity < 1 || capacity > MAX_LOCAL_ITEMS || allocator.procedure == nil {
-		return General_Error.Invalid_Config
+		return HTTP2_Error.Invalid_Config
 	}
 	slots, allocation := stream_metadata_allocate(Queued_Event, capacity, allocator)
 	if allocation != nil {
@@ -576,13 +576,13 @@ events_enqueue_index :: proc(state: ^Event_State) -> (int, Error) {
 	}
 
 	if state._count == len(state._slots) {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	index := (state._head + state._count) % len(state._slots)
 
 	if state._slots[index].generation == max(u64) {
-		return 0, General_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
 	return index, {}

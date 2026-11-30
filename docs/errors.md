@@ -231,7 +231,7 @@ x_failure :: proc(h: ^X) -> X_Failure
 
 `Budget_Scope_Error` already has a root name; `budget` is added only where a budget
 can refuse that facade's allocations. Every type a failure struct uses has a
-root name (`Http_Error`, `Coding_Decode_Error`, `H2_Engine_Error` with its
+root name (`HTTP_Error`, `Coding_Decode_Error`, `H2_Engine_Error` with its
 variants `H2_General_Error` and `H2_Error_Code`, `H3_Client_Error`,
 `WS_Upgrade_Error`, `TLS_Error`, `Budget_Scope_Error`).
 
@@ -244,13 +244,14 @@ no kind that only points at another field.
 
 ```odin
 // http/v2
-Error :: union #shared_nil {General_Error, Error_Code, mem.Allocator_Error, budget.Scope_Error}
+Error :: union #shared_nil {HTTP2_Error, Error_Code, mem.Allocator_Error, budget.Scope_Error}
 // http/v3
-Error :: union #shared_nil {General_Error, Error_Code}
+Error :: union #shared_nil {HTTP3_Error, Error_Code}
 ```
 
-`General_Error` is the package's own refusal (a bad argument, a call in the
-wrong state, a bound of its own); `Error_Code` is the RFC's code for what the
+`HTTP2_Error` and `HTTP3_Error` are each package's own refusal (a bad
+argument, a call in the wrong state, a bound of its own), named after the
+package as Odin's `PNG_Error` and `ZLIB_Error` are; `Error_Code` is the RFC's code for what the
 peer did; the allocator's and the budget's errors are themselves. Whom the
 error ends is not a cause: `Error_Scope` (the stream or the connection)
 travels beside the `Error`, as the last result of the procedure that judged
@@ -259,7 +260,7 @@ for it is separate again: HTTP/2's `Terminal_Event.code` is the GOAWAY code,
 and HTTP/3's `error_code(error, scope)` is the application error code.
 
 `H2_Failure.engine` carries the HTTP/2 union. `h2_engine_error` maps it to the
-root `Error`: an `Error_Code` is row 19, `General_Error.Limit_Exceeded` and a
+root `Error`: an `Error_Code` is row 19, `HTTP2_Error.Limit_Exceeded` and a
 `budget.Scope_Error` are `.Capacity`, an allocator's error is `.Allocation_Failed`
 with that cause, `Invalid_State` is `.Wrong_Phase`, `Invalid_Config` and
 `Invalid_Input` are `.Invalid_Config`, `Closed` is `.Closed`, and
@@ -275,13 +276,24 @@ says to read another field: a failed allocation is the allocator's
 
 | Package | Union | Variants | Root names |
 | --- | --- | --- | --- |
-| `owned` | `Error` | `General_Error`, `mem.Allocator_Error` | `Owned_Error`, `Owned_General_Error` |
+| `owned` | `Error` | `Owned_Error`, `mem.Allocator_Error` | `Owned_Error`, `Owned_General_Error` |
 | `budget` | `Error` (allocator and scope-tree procedures; the scope procedures return `Scope_Error` alone) | `Scope_Error`, `Allocator_Error`, `mem.Allocator_Error` | `Budget_Error`, `Budget_Scope_Error`, `Budget_Allocator_Error` |
-| `http` | `Error` | `General_Error`, `mem.Allocator_Error` | `Http_Error`, `Http_General_Error` |
-| `http/hpack` | `Error` | `General_Error`, `mem.Allocator_Error` | none |
+| `http` | `Error` | `HTTP_Error`, `mem.Allocator_Error` | `HTTP_Error`, `HTTP_General_Error` |
+| `http/hpack` | `Error` | `HPACK_Error`, `mem.Allocator_Error` | none |
 | `websocket` | `Error` (the message procedures; frame and upgrade return `Frame_Error` and `Upgrade_Error` alone) | `Message_Error`, `mem.Allocator_Error` | `WS_Error`, `WS_Message_Error` |
 | `compress` | `Error` (the one-shot Brotli procedures; the step codecs return `Decode_Error` alone) | `compress.General_Error`, `Brotli_Error`, `io.Error`, `runtime.Allocator_Error` | none |
 | `tls` | `Error` | among others `Credential_Error` (a chain or key) and `Credential_Store_Error` (the store) | `TLS_Error`, `Credential_Error`, `Credential_Store_Error` |
+
+A package whose causes are one area names its enum after the package, acronyms
+in capitals, as Odin's `PNG_Error` and `ZLIB_Error`: `HTTP_Error`,
+`HPACK_Error`, `HTTP2_Error`, `HTTP3_Error`, `Owned_Error`. `General_Error` is
+left to a package with several areas and a shared bucket (`tls`). At the root,
+`<Prefix>_Error` names a package's union, the type its procedures return and
+the root's failure structs hold (`HTTP_Error` is `http.Error`, `Owned_Error`
+is `owned.Error`, `TLS_Error` is `tls.Error`); the package's own enum, whose
+name already carries the package, takes `<Prefix>_General_Error`
+(`HTTP_General_Error` is `http.HTTP_Error`, `Owned_General_Error` is
+`owned.Owned_Error`, `H2_General_Error` is `http2.HTTP2_Error`).
 
 Two variants of one union may share a member name (`budget.Scope_Error` and
 `budget.Allocator_Error` both have `Overflow`; no two enums of `tls` do).
@@ -537,7 +549,7 @@ The rows below name the engine's errors as plan 036 found them, a struct with
 a kind. The engine now reports a union (section 2, "The protocol engines' own
 errors"): read `Protocol_Violation` as an `Error_Code`, `Budget_Rejected` as a
 `budget.Scope_Error`, `Allocation_Failed` as an allocator's error and the other
-kinds as `General_Error` members of the same name.
+kinds as `HTTP2_Error` members of the same name.
 
 | Site | Proc | Old | New |
 | --- | --- | --- | --- |

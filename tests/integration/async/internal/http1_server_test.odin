@@ -483,7 +483,7 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 	cases := []struct {
 		request:  string,
 		response: string,
-		failure:  http.General_Error,
+		failure:  http.HTTP_Error,
 	} {
 		{
 			"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n",
@@ -539,7 +539,7 @@ h1_server_bad_chunk_answers_400 :: proc(t: ^testing.T) {
 		)
 	})
 	testing.expect_value(t, f.read_error.kind, Error_Kind.Network_Error)
-	testing.expect_value(t, f.failure, http.General_Error.Invalid_Chunk)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Chunk)
 	// h1_server_failure keeps the Error with its cause, not only the HTTP
 	// detail (docs/errors.md, section 2).
 	testing.expect_value(t, f.ended, Error{kind = .Network_Error, network_cause = net.Connection_Error.Protocol_Failed})
@@ -637,7 +637,7 @@ h1_server_shutdown_deadline_ends_an_open_request :: proc(t: ^testing.T) {
 		elapsed = time.tick_since(start)
 	})
 	testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
-	testing.expect_value(t, f.failure, http.General_Error.Deadline_Failed)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 5 * time.Second, "ended after %v", elapsed)
 }
 
@@ -662,7 +662,7 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
 	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
-	testing.expect_value(t, f.failure, http.General_Error.Deadline_Failed)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 	testing.expect_value(t, f.requests, 0)
 }
 
@@ -688,7 +688,7 @@ h1_server_body_timeout_fails_the_read :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.read_error.kind, Error_Kind.Timeout)
 	testing.expect_value(t, f.received_n, 3)
 	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
-	testing.expect_value(t, f.failure, http.General_Error.Deadline_Failed)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
 // A peer that never reads the response: once the socket buffers are full the
@@ -711,7 +711,7 @@ h1_server_write_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, elapsed >= 150 * time.Millisecond && elapsed < 3 * time.Second, "ended after %v", elapsed)
 	testing.expect_value(t, f.ended.kind, Error_Kind.Timeout)
-	testing.expect_value(t, f.failure, http.General_Error.Deadline_Failed)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
 // A trickling peer that never stalls for body_timeout: one byte every 40 ms
