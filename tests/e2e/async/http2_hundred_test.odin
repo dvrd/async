@@ -28,6 +28,13 @@ H2H_BODY :: 256 << 10
 
 h2h_body: []u8
 
+// The server's response_timeout: zero, its default (H2_DEFAULT_RESPONSE_TIMEOUT,
+// 5 s), which resets a stream whose response has not moved for that long.
+// Under the address sanitizer the TLS run took 7 to 16 s on a loaded host,
+// and a stream served last waited past 5 s for its first DATA and was reset
+// with CANCEL; the bound is scaled there, not the assertions.
+H2H_RESPONSE_TIMEOUT :: 4 * async.H2_DEFAULT_RESPONSE_TIMEOUT when .Address in ODIN_SANITIZER_FLAGS else 0
+
 // The /gather requests waiting for the rest (one connection task uses it).
 H2H_Gather :: struct {
 	waiting:  [H2H_STREAMS]async.Deferred_Producer,
@@ -77,12 +84,12 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	site.app.handler = h2h_handler
 	started := false
 	if tls {
-		started = uc_site_start(t, site, &r, {.H2})
+		started = uc_site_start(t, site, &r, {.H2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT})
 	} else {
 		us_runtime(&r)
 		assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
 		assert(async.h3_pool_init(&site.pool, {}).kind == .None)
-		started = us_start(t, &site.app, &r, {protocols = {.H2}})
+		started = us_start(t, &site.app, &r, {protocols = {.H2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT}})
 	}
 	if !started {
 		uc_site_stop(t, site)

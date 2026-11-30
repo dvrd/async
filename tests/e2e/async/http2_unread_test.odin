@@ -203,6 +203,12 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 H2U_FULL_DELAY :: 500 * time.Millisecond
 H2U_RELEASE_DELAY :: 1500 * time.Millisecond
 
+// How long past the release the read upload or response may take: 5 s, well
+// inside its 30 s deadline. Under the address sanitizer the TLS upload beside
+// sixteen full unread ones took 8.1 s, so there it is 20 s, still short of
+// the deadline a stall behind the unread streams would run into.
+H2U_READ_LIMIT :: 20 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+
 // The server leaves uploads of the given sizes unread while it reads one of
 // 4 MiB. The read upload completes promptly; with the connection window
 // full, the requests begun then complete at once, and it completes once the
@@ -234,7 +240,7 @@ h2u_server_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	reader := &jobs[0]
 	elapsed := time.tick_diff(reader.began, reader.ended)
 	log.infof("server, tls %v, unread %v: the read 4 MiB upload took %v", tls, unread, elapsed)
-	limit := 5 * time.Second if !full else H2U_RELEASE_DELAY + 5 * time.Second
+	limit := H2U_READ_LIMIT if !full else H2U_RELEASE_DELAY + H2U_READ_LIMIT
 	testing.expectf(t, state.sunk == H2U_READ && elapsed < limit, "tls %v, unread %v: the read upload: %d octets in %v", tls, unread, state.sunk, elapsed)
 	for size, i in unread {
 		testing.expectf(t, state.read[i] == size, "tls %v, unread %v: upload %d read %d", tls, unread, i, state.read[i])
@@ -280,7 +286,7 @@ h2u_client_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	reader := &jobs[0]
 	elapsed := time.tick_diff(reader.began, reader.ended)
 	log.infof("client, tls %v, unread %v: the read 4 MiB response took %v", tls, unread, elapsed)
-	limit := 5 * time.Second if !full else H2U_RELEASE_DELAY + 5 * time.Second
+	limit := H2U_READ_LIMIT if !full else H2U_RELEASE_DELAY + H2U_READ_LIMIT
 	whole := len(reader.received) == H2U_READ && string(reader.received[:]) == string(body)
 	testing.expectf(t, whole && elapsed < limit, "tls %v, unread %v: the read response: %d octets in %v", tls, unread, len(reader.received), elapsed)
 	for size, i in unread {

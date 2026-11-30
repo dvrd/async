@@ -114,6 +114,14 @@ h2o_read_for :: proc(p: ^H2I_Raw, piece: int, interval, d: time.Duration) -> boo
 // grants it no credit), no frame of a stream that keeps the rule waits on the
 // Stream: the slow reading is the opted-out response's alone and the rule
 // does not fire (response_timeout is what bounds a stream flow control holds).
+//
+// The first case reads for H2O_CUT_WINDOW: 8 s, where the rule fired after
+// 2.5 s. Under the address sanitizer on a loaded host it fired after 5 to
+// 11.7 s, and once not within 8 s, so there the window is 16 s: the client
+// reads at most 512 KiB a second, so the two responses (8 MiB) cannot both
+// end before it, and a rule that never fires still fails the test.
+H2O_CUT_WINDOW :: 16 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 8 * time.Second
+
 @(test)
 h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -129,7 +137,7 @@ h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
 	assert(h2i_send(p, h2i_get(1, "/four-free")) && h2i_send(p, h2i_get(3, "/four")))
 	began := time.tick_now()
-	closed := h2o_read_for(p, 256 * 1024, 500 * time.Millisecond, 8 * time.Second)
+	closed := h2o_read_for(p, 256 * 1024, 500 * time.Millisecond, H2O_CUT_WINDOW)
 	log.infof("opted out beside a normal response, both read slowly: closed %v after %v, %d octets", closed, time.tick_since(began), p.data)
 	testing.expectf(t, closed && p.data < 2 * H2O_FOUR, "the connection was closed with the opted-out response on it (%d octets)", p.data)
 	h2i_close(p)

@@ -113,6 +113,11 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 	testing.expect(t, fields[0].name == "content-type" && fields[0].value == "text/plain")
 	testing.expect(t, fields[1].name == "x-trace" && fields[1].value == "a b")
 	testing.expect(t, fields[2].name == "content-length" && fields[2].value == "12")
+	// Values are copied beside their names: no field borrows from headers.
+	for field in fields[:count] {
+		at := uintptr(raw_data(field.value))
+		testing.expect(t, at >= uintptr(&names[0]) && at < uintptr(&names[0]) + uintptr(len(names)),"the value lies in names")
+	}
 
 	count, ok = h3_response_fields(fields[:], names[:], headers[:1], 12, 204, "GET", true)
 	testing.expect(t, ok && count == 1, "no content-length on a 204")
@@ -133,6 +138,35 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 	}
 	_, ok = h3_response_fields(fields[:], names[:], many[:], -1, 200, "GET", true)
 	testing.expect(t, !ok, "more fields than fit")
+	_, ok = h3_response_fields(fields[:], names[:20], headers[:1], -1, 200, "GET", true)
+	testing.expect(t, !ok, "a value past the room in names")
+}
+
+// The record's fields hold at most http.MAX_HEADER_SIZE octets of names and
+// values: a longer head is .Capacity and leaves the record as it was.
+@(test)
+h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
+	l: H3_Listener
+	l._config.allocator = context.allocator
+	rec: H3_Record
+	rec.listener = &l
+	defer {
+		delete(rec.fields)
+		delete(rec.names)
+	}
+	long := make([]u8, http.MAX_HEADER_SIZE - 1)
+	defer delete(long)
+	for &c in long {
+		c = 'a'
+	}
+	fits := []http.Header{{"x", string(long)}}
+	testing.expect_value(t, h3_record_fields(&rec, fits, -1, 200, "", false).kind, Error_Kind.None)
+	testing.expect(t, len(rec.fields) == 1 && rec.fields[0].value == string(long))
+	testing.expect(t, raw_data(rec.fields[0].value) != raw_data(long), "the value is copied")
+	kept := rec.fields
+	over := []http.Header{{"xy", string(long)}}
+	testing.expect_value(t, h3_record_fields(&rec, over, -1, 200, "", false).kind, Error_Kind.Capacity)
+	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && len(rec.fields) == 1, "the record is unchanged")
 }
 
 // The calls refuse a listener that never began, and begin refuses bad
@@ -190,6 +224,9 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 	rec.answered = true
 	rec.status = 200
 	rec.rate_override = -1
+	x: exchange.Exchange
+	x.state = .Producing
+	rec.exchange = &x
 	r: http3.Server_Request
 	r.user_data = rec
 	response: http3.Server_Response
@@ -508,4 +545,218 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 	testing.expect(t, join(&p.r).kind == .None)
 	testing.expect(t, destroy(&p.r).kind == .None)
 	testing.expect(t, credential_store_destroy(store).kind == .None)
+}
+
+@(private = "file")
+H3_End_Mode :: enum {
+	Cancel,
+	Fail,
+}
+
+// A handler that answers with an exchange on its answer_at run and cancels or
+// fails that exchange on its end_at run, as h3_respond's contract allows.
+@(private = "file")
+H3_End_Probe :: struct {
+	x:         exchange.Exchange,
+	mode:      H3_End_Mode,
+	answer_at: int,
+	end_at:    int,
+	runs:      int,
+	respond:   Error,
+	ended:     bool,
+	// The exchange's head storage, captured before the end frees it.
+	lo, hi:    uintptr,
+}
+
+@(private = "file")
+H3_END_NOTE :: "a value the exchange copies into its head storage"
+
+@(private = "file")
+h3_end_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	c := cast(^H3_End_Probe)user
+	if request.closed {
+		return .Done
+	}
+	c.runs += 1
+	if c.runs == c.answer_at {
+		headers := []http.Header{{"X-Note", H3_END_NOTE}}
+		if exchange.init(&c.x, .GET).kind == .None &&
+		   exchange.respond(&c.x, {status = 200, headers = headers, content_length = 4}).kind == .None {
+			c.lo = uintptr(raw_data(c.x._head_storage))
+			c.hi = c.lo + uintptr(len(c.x._head_storage))
+			c.respond = h3_respond(l, request.id, &c.x)
+		}
+	}
+	if c.runs == c.end_at {
+		switch c.mode {
+		case .Cancel:
+			c.ended = exchange.cancel(&c.x)
+		case .Fail:
+			c.ended = exchange.fail(&c.x, {kind = .Invalid_Content_Length})
+		}
+	}
+
+	return .Waiting
+}
+
+// A listener on p's task with no capsule: h3_on_request and h3_run_changed
+// driven by hand.
+@(private = "file")
+h3_bare_listener :: proc(l: ^H3_Listener, p: ^Wait_Probe, user: rawptr, handler: H3_Handler) {
+	l._self = l
+	l._task = &p.task
+	l._config.allocator = context.allocator
+	l._handler = handler
+	l._user = user
+	l._records = make([dynamic]^H3_Record)
+}
+
+@(private = "file")
+h3_bare_listener_free :: proc(l: ^H3_Listener) {
+	for len(l._records) > 0 {
+		h3_record_free(l, l._records[0])
+	}
+	delete(l._records)
+	delete(l._handlers)
+}
+
+// The handler answers, then cancels or fails its exchange before the capsule
+// takes the answer (in the same run, or a later one): the capsule is told the
+// request failed (it resets the stream, no HEADERS frame), and the record's
+// fields never point into the exchange's freed head storage.
+@(private = "file")
+h3_answer_then_end :: proc(p: ^Wait_Probe, mode: H3_End_Mode, later: bool) {
+	t := p.t
+	c := new(H3_End_Probe)
+	defer free(c)
+	c.mode = mode
+	c.answer_at, c.end_at = 1, 1
+	if later {
+		c.answer_at, c.end_at = 2, 3
+	}
+	l := new(H3_Listener)
+	defer free(l)
+	h3_bare_listener(l, p, c, h3_end_handler)
+	defer h3_bare_listener_free(l)
+	defer exchange.destroy(&c.x)
+
+	r := http3.Server_Request {
+		method    = "GET",
+		target    = "/x",
+		authority = "synthetic.invalid",
+		scheme    = "https",
+	}
+	response: http3.Server_Response
+	status := h3_on_request(l, &r, &response)
+	rec := cast(^H3_Record)r.user_data
+	if !testing.expect(t, rec != nil, "the request has a record") {
+		return
+	}
+	if later {
+		testing.expect_value(t, status, http3.Response_Status.Pending)
+		// The handler answers on one pass and ends the exchange on the next,
+		// both before the capsule looks at the request again.
+		rec.dirty = true
+		h3_run_changed(l)
+		testing.expect(t, rec.answered && c.respond.kind == .None, "answered on the second run")
+		rec.dirty = true
+		h3_run_changed(l)
+		status = h3_on_request(l, &r, &response)
+	}
+	testing.expect_value(t, c.respond.kind, Error_Kind.None)
+	testing.expect(t, c.ended, "the exchange was ended")
+	testing.expect_value(t, c.runs, c.end_at)
+	testing.expect_value(t, status, http3.Response_Status.Failed)
+	testing.expect(t, response.headers == nil, "no head handed to the capsule")
+	testing.expect_value(t, len(rec.fields), 2)
+	for field in rec.fields {
+		for s in ([]string{field.name, field.value}) {
+			at := uintptr(raw_data(s))
+			testing.expectf(t, at < c.lo || at >= c.hi, "%v: field bytes lie in the exchange's former head storage", mode)
+		}
+	}
+	if len(rec.fields) == 2 {
+		value := rec.fields[0].value
+		if at := uintptr(raw_data(value)); at < c.lo || at >= c.hi {
+			testing.expect(t, rec.fields[0].name == "x-note" && value == H3_END_NOTE)
+		}
+	}
+}
+
+@(test)
+h3_answer_then_cancel_resets_without_a_head :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {h3_answer_then_end(p, .Cancel, false)})
+}
+
+@(test)
+h3_answer_then_fail_resets_without_a_head :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {h3_answer_then_end(p, .Fail, false)})
+}
+
+@(test)
+h3_cancel_on_a_later_run_resets_without_a_head :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {h3_answer_then_end(p, .Cancel, true)})
+}
+
+@(test)
+h3_fail_on_a_later_run_resets_without_a_head :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {h3_answer_then_end(p, .Fail, true)})
+}
+
+@(private = "file")
+H3_Tunnel_Probe :: struct {
+	tunnel: H3_Server_Tunnel,
+	accept: Error,
+	lo, hi: uintptr,
+}
+
+@(private = "file")
+H3_TUNNEL_NOTE :: "a value the caller frees after the call"
+
+// h3_tunnel_accept copies its headers: a value the caller frees right after
+// the call is not what the capsule reads when it takes the answer.
+@(test)
+h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		c := new(H3_Tunnel_Probe)
+		defer free(c)
+		l := new(H3_Listener)
+		defer free(l)
+		h3_bare_listener(l, p, c, proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+			c := cast(^H3_Tunnel_Probe)user
+			if request.closed {
+				return .Done
+			}
+			value := make([]u8, len(H3_TUNNEL_NOTE))
+			copy(value, H3_TUNNEL_NOTE)
+			c.lo = uintptr(raw_data(value))
+			c.hi = c.lo + uintptr(len(value))
+			c.accept = h3_tunnel_accept(l, request.id, 200, []http.Header{{"X-Note", string(value)}}, &c.tunnel)
+			delete(value)
+			return .Waiting
+		})
+		defer h3_bare_listener_free(l)
+		connect := new(http3.Connect_Stream)
+		defer free(connect)
+
+		r := http3.Server_Request {
+			method    = "CONNECT",
+			target    = "/chat",
+			authority = "synthetic.invalid",
+			scheme    = "https",
+			protocol  = "websocket",
+			connect   = connect,
+		}
+		response: http3.Server_Response
+		testing.expect_value(t, h3_on_request(l, &r, &response), http3.Response_Status.Ready)
+		testing.expect_value(t, c.accept.kind, Error_Kind.None)
+		testing.expect_value(t, len(response.headers), 1)
+		for field in response.headers {
+			at := uintptr(raw_data(field.value))
+			if testing.expect(t, at < c.lo || at >= c.hi, "the value lies in the caller's freed buffer") {
+				testing.expect(t, field.name == "x-note" && field.value == H3_TUNNEL_NOTE)
+			}
+		}
+	})
 }

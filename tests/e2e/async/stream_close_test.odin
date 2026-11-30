@@ -466,6 +466,15 @@ stream_close_bounds_its_linger_against_an_endless_tls_sender :: proc(t: ^testing
 // arrives while nothing waits (kqueue EV_CLEAR, epoll EPOLLET) for the next
 // wait, so an end already there, or one that arrives between the read and the
 // wait, is never missed.
+//
+// "At once" is FLOOD_LINGER_AT_ONCE: 100 ms. Under the address sanitizer, with
+// the suite's other tests running beside it, the TLS close after the peer's
+// end took 450 to 480 ms in two of three loaded runs (microseconds in the
+// rest), so the bound there is 700 ms, 70% of the linger's second: still
+// short of where a missed end would leave the linger, since the peer ends
+// within a millisecond of the close's start.
+FLOOD_LINGER_AT_ONCE :: 700 * time.Millisecond when .Address in ODIN_SANITIZER_FLAGS else 100 * time.Millisecond
+
 @(test)
 stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -481,7 +490,7 @@ stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
 			if !use_tls {
 				testing.expectf(t, closer.error.kind == .None, "%s: stream_close: %v", name, closer.error)
 			}
-			testing.expectf(t, took < 100 * time.Millisecond, "%s: the linger ended %v after the peer's end", name, took)
+			testing.expectf(t, took < FLOOD_LINGER_AT_ONCE, "%s: the linger ended %v after the peer's end", name, took)
 			flood_free(closer, sender)
 		}
 	}

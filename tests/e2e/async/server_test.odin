@@ -27,8 +27,8 @@ US_ECHO_BYTES :: 20000
 US_SLOW :: 100 * time.Millisecond
 // /late-head answers this long after it arrived: past UC_HEAD_TIMEOUT, the
 // head_timeout of the client that asks, and after that test's other
-// exchanges ended (client_test.odin).
-US_LATE_HEAD :: 3 * time.Second
+// exchanges ended (client_test.odin). Scaled with that bound (UC_HEAD_SCALE).
+US_LATE_HEAD :: UC_HEAD_SCALE * 3 * time.Second
 
 US_Route :: enum {
 	Missing,
@@ -92,6 +92,10 @@ US_App :: struct {
 	bytes_failed:  [async.Protocol]int,
 	wrong_phase:   [async.Protocol]int,
 	capacity:      [async.Protocol]int,
+	// uz_handler, per protocol: the answers response_send refused, and the
+	// exchanges exchange_cancel ended after it.
+	send_failed:   [async.Protocol]int,
+	cancelled:     [async.Protocol]int,
 }
 
 // One request's handler state, in request.user.
@@ -1574,4 +1578,105 @@ server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	testing.expect_value(t, us_count(&app.requests, .HTTP1), 2 * US_EARLY_ROUNDS)
 	testing.expect_value(t, us_count(&app.bytes_failed, .HTTP1), 0)
 	us_end(t, app)
+}
+
+// Answers with an exchange (one header whose value lives in the exchange's
+// head storage), sends it, and cancels the exchange in the same call, as
+// response_send's contract allows.
+uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	q := cast(^US_Req)r.user
+	protocol := async.request_protocol(r)
+	if async.request_closed(r) {
+		if q != nil {
+			if async.request_reset(r) {
+				intrinsics.atomic_add(&app.resets[protocol], 1)
+			}
+			async.exchange_destroy(&q.x)
+			free(q, runtime.heap_allocator())
+			r.user = nil
+		}
+		return .Done
+	}
+	if q != nil {
+		return .Waiting
+	}
+	q = new(US_Req, runtime.heap_allocator())
+	q.app = app
+	r.user = q
+	q.answered = true
+	intrinsics.atomic_add(&app.requests[protocol], 1)
+	if async.response_exchange_init(w, &q.x).kind != .None {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+		return .Done
+	}
+	headers := []async.Http_Header{{"X-Note", "a value the exchange copies into its head storage"}}
+	if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}).kind != .None {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+		return .Done
+	}
+	if async.response_send(w, &q.x).kind != .None {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+	}
+	if async.exchange_cancel(&q.x) {
+		intrinsics.atomic_add(&app.cancelled[protocol], 1)
+	}
+
+	return .Waiting
+}
+
+// A handler that answers, then cancels its exchange in the same call: the
+// client sees a failed exchange on every protocol (HTTP/2 and HTTP/3 a reset
+// stream with no head) and the server one reset per protocol. Over HTTP/3 the
+// listener used to keep the head's values borrowed from the exchange and the
+// capsule read them after the cancel freed them (heap-use-after-free under
+// the address sanitizer).
+@(test)
+server_handler_cancels_after_answering :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = uz_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 1, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 2, method = .GET, path = "/x", timeout = 5 * time.Second},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	protocols := [?]async.Protocol{.HTTP1, .H2, .H3}
+	for &j in jobs {
+		p := protocols[j.client]
+		testing.expectf(t, j.error.kind != .None, "%v: the cancelled response is not a success (status %d)", p, j.status)
+		if p != .HTTP1 {
+			testing.expectf(t, j.error.kind == .Peer_Reset, "%v: the stream is reset: %v", p, j.error)
+			testing.expectf(t, j.status == 0, "%v: no head reached the client: status %d", p, j.status)
+		}
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+	app := &site.app
+	for p in protocols {
+		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request", p)
+		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
+		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: exchange_cancel ended it", p)
+		testing.expectf(t, us_count(&app.resets, p) == 1, "%v: the server saw one reset", p)
+	}
 }

@@ -108,3 +108,79 @@ jobs:
 
       - name: Run the suites
         run: WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" task test
+
+  # The unit and e2e suites of the facades and the layers under them, built
+  # with the address sanitizer and with ODIN_TEST_FAIL_ON_BAD_MEMORY, on Linux
+  # (the same setup as test-linux, plus clang's sanitizer runtimes). A
+  # use-after-free that a normal build survives silently (plan 088: the HTTP/3
+  # listener read a cancelled exchange's freed head) fails here. A test whose
+  # timing bound cannot hold under the sanitizer scales its bound when
+  # `.Address in ODIN_SANITIZER_FLAGS` (docs/testing.md).
+  test-asan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ASYNC_STRICT_ODIN: "1"
+      ASYNC_HTTP3_CURL: none
+      ASYNC_WS_CURL: none
+      NGHTTP3_VERSION: 1.19.0
+      NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
+      TASK_VERSION: v3.40.1
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Read the pinned Odin fork commit
+        run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
+
+      - name: Check out the Odin fork
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ vars.ODIN_FORK_REPOSITORY }}
+          ref: ${{ env.ODIN_COMMIT }}
+          path: odin
+          token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm llvm-dev lld libclang-rt-18-dev pkg-config curl \
+            libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3
+
+      - name: Install task
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Build libnghttp3
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+            "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
+          echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
+          cd "$RUNNER_TEMP/nghttp3-$NGHTTP3_VERSION"
+          CC=clang ./configure --prefix="$RUNNER_TEMP/nghttp3" --enable-lib-only --disable-shared
+          make -j"$(nproc)"
+          make install
+          echo "ASYNC_NGHTTP3_PREFIX=$RUNNER_TEMP/nghttp3" >> "$GITHUB_ENV"
+
+      - name: Build the Odin compiler
+        run: cd odin && ./build_odin.sh release
+
+      - name: Create an empty shared collection
+        run: mkdir -p "$RUNNER_TEMP/shared"
+
+      - name: Run the suites under the address sanitizer
+        run: |
+          failed=""
+          for package in async http/v3 http/v2 tls connection quic; do
+            echo "::group::$package"
+            WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" \
+              task test:odin -- --package "$package" -- \
+              -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true || failed="$failed $package"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::failed under the address sanitizer:$failed"
+            exit 1
+          fi
