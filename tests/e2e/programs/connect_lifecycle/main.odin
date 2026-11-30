@@ -58,14 +58,14 @@ main :: proc() {
 
 		r: async.Runtime
 		assert(
-			async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1, allocator = mem.tracking_allocator(&tracker)}).kind ==
-			.None,
+			async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1, allocator = mem.tracking_allocator(&tracker)}) ==
+			nil,
 		)
 		State :: struct {
 			connecting:    async.Connecting_Socket,
 			stream:        async.Socket,
 			done, pending: int,
-			result:        async.Error_Kind,
+			result:        async.Runtime_Error,
 		}
 
 		state: State
@@ -75,14 +75,14 @@ main :: proc() {
 				v := cast(^State)p
 				stream, error := async.finish_connect(v.connecting)
 
-				if error.kind == .Pending {
+				if error == .Pending {
 					v.pending += 1
 					return .Waiting
 				}
 
-				v.result = error.kind
+				v.result = error
 
-				if error.kind == .None {
+				if error == nil {
 					v.stream = stream
 				}
 
@@ -91,7 +91,7 @@ main :: proc() {
 			on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
 		}
 
-		assert(async.register(&r, &task).kind == .None)
+		assert(async.register(&r, &task) == nil)
 		duration := time.Second
 
 		if mode == "elapsed" {
@@ -105,7 +105,7 @@ main :: proc() {
 		connecting, error := async.begin_connect(&r, &task, endpoint, async.deadline_after(&r, duration))
 		state.connecting = connecting
 
-		if error.kind == .None {
+		if error == nil {
 			if mode == "elapsed" {
 				time.sleep(2 * time.Millisecond)
 			}
@@ -123,30 +123,30 @@ main :: proc() {
 			async.wait_idle(&r)
 
 			if mode == "cancel" {
-				assert(async.close_connect(connecting).kind == .Closed)
+				assert(async.close_connect(connecting) == async.General_Error.Closed)
 			} else if mode == "elapsed" {
-				assert(state.result == .Timeout)
+				assert(state.result == async.General_Error.Timeout)
 			} else if mode == "success" {
-				assert(state.result == .None)
+				assert(state.result == nil)
 			} else if mode == "refusal" {
-				assert(state.result == .Network_Error)
+				assert((state.result.(net.Network_Error) or_else nil) != nil)
 			}
 
 			pending_count += state.pending
 
 			if mode == "cancel" {
 				cancellations += 1
-			} else if state.result == .None {
+			} else if state.result == nil {
 				successes += 1
 			} else {
 				failures += 1
 			}
 
-			if state.result == .Timeout {
+			if state.result == async.General_Error.Timeout {
 				timeouts += 1
 			}
 		} else {
-			assert(error.kind == .Network_Error && (mode == "refusal" || mode == "backlog"))
+			assert((error.(net.Network_Error) or_else nil) != nil && (mode == "refusal" || mode == "backlog"))
 			failures += 1
 		}
 

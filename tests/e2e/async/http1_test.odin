@@ -119,11 +119,11 @@ h1_site_start :: proc(t: ^testing.T, site: ^H1_Site, r: ^async.Runtime) -> bool 
 			return .Done
 		},
 	}
-	if !testing.expect(t, async.register(r, &site.task).kind == .None) {
+	if !testing.expect(t, async.register(r, &site.task) == nil) {
 		return false
 	}
 	listener, error := async.listen(r, &site.task, {net.IP4_Loopback, 0})
-	if !testing.expectf(t, error.kind == .None, "listen: %v", error) {
+	if !testing.expectf(t, error == nil, "listen: %v", error) {
 		return false
 	}
 	site.listener = listener
@@ -135,7 +135,7 @@ h1_site_start :: proc(t: ^testing.T, site: ^H1_Site, r: ^async.Runtime) -> bool 
 }
 
 h1_site_stop :: proc(t: ^testing.T, site: ^H1_Site) {
-	testing.expect_value(t, async.cancel(site.r, &site.task).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.cancel(site.r, &site.task), nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&site.stopped, 10 * time.Second))
 	for i in 0 ..< sync.atomic_load(&site.accepted) {
 		c := site.conns[i]
@@ -154,11 +154,11 @@ h1_site_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 	for {
 		socket, error := async.accept(site.listener)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return .Waiting
 		}
-		if error.kind != .None {
-			site.error = error
+		if error != nil {
+			site.error = async.error_from_runtime(error)
 			return .Waiting
 		}
 		index := sync.atomic_load(&site.accepted)
@@ -179,10 +179,10 @@ h1_site_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		site.conns[index] = c
 		sync.atomic_store(&site.accepted, index + 1)
-		assert(async.register(site.r, &c.task).kind == .None)
-		adopted: async.Error
+		assert(async.register(site.r, &c.task) == nil)
+		adopted: async.Runtime_Error
 		c.socket, adopted = async.adopt(site.r, &c.task, socket)
-		assert(adopted.kind == .None)
+		assert(adopted == nil)
 		async.wake(site.r, &c.task)
 	}
 }
@@ -197,7 +197,7 @@ h1_site_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	_ = async.stream_drive(&c.stream)
 	if !async.stream_quiescent(&c.stream) {
 		c.step = .Quiesce
-		return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+		return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 	}
 	h1_site_conn_release(c)
 	return .Done
@@ -218,12 +218,12 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	for {
 		switch c.step {
 		case .Begin:
-			if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error.kind != .None {
+			if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error != nil {
 				_ = async.close(c.socket)
 				c.step = .Finished
 				return .Done
 			}
-			if error := async.h1_server_begin(&c.conn, &c.task, &c.stream, c.site.config, h1_site_handler, c); error.kind != .None {
+			if error := async.h1_server_begin(&c.conn, &c.task, &c.stream, c.site.config, h1_site_handler, c); error != nil {
 				c.step = .Close
 				continue
 			}
@@ -242,7 +242,7 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			c.step = .Close
 		case .Tunnel:
-			if error := async.stream_drive(&c.stream); error.kind != .None {
+			if error := async.stream_drive(&c.stream); error != nil {
 				c.step = .Close
 				continue
 			}
@@ -253,14 +253,14 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.step = .Close
 		case .Close:
 			error := async.stream_close(&c.stream, {})
-			if error.kind == .Pending {
-				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			if error == .Pending {
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 			}
 			c.step = .Quiesce
 		case .Quiesce:
 			_ = async.stream_drive(&c.stream)
 			if !async.stream_quiescent(&c.stream) {
-				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 			}
 			h1_site_conn_release(c)
 			return .Done
@@ -274,10 +274,10 @@ h1_site_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 h1_site_tunnel :: proc(c: ^H1_Site_Conn) -> (async.Resume_Result, bool) {
 	for c.tunnel_in < len(c.tunnel) {
 		n, error := async.stream_read(&c.stream, c.tunnel[c.tunnel_in:], {})
-		if error.kind == .Pending {
-			return .Waiting if async.stream_wait(&c.stream, true, false, {}).kind == .Pending else .Yield, false
+		if error == .Pending {
+			return .Waiting if async.stream_wait(&c.stream, true, false, {}) == .Pending else .Yield, false
 		}
-		if error.kind != .None {
+		if error != nil {
 			return .Yield, true
 		}
 		c.tunnel_in += n
@@ -285,10 +285,10 @@ h1_site_tunnel :: proc(c: ^H1_Site_Conn) -> (async.Resume_Result, bool) {
 	pong := "pong"
 	for c.tunnel_out < len(pong) {
 		n, error := async.stream_write(&c.stream, transmute([]u8)pong[c.tunnel_out:], {})
-		if error.kind == .Pending {
-			return .Waiting if async.stream_wait(&c.stream, false, true, {}).kind == .Pending else .Yield, false
+		if error == .Pending {
+			return .Waiting if async.stream_wait(&c.stream, false, true, {}) == .Pending else .Yield, false
 		}
-		if error.kind != .None {
+		if error != nil {
 			return .Yield, true
 		}
 		c.tunnel_out += n
@@ -332,14 +332,14 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 	if path == "/upload" {
 		for {
 			n, error := async.h1_request_read(conn, c.body[:])
-			#partial switch error.kind {
-			case .None:
+			switch error {
+			case nil:
 				c.received += n
 				c.sum = h1_checksum(c.sum, c.body[:n])
 				continue
 			case .Pending:
 				return .Waiting
-			case .Peer_Closed:
+			case async.General_Error.Peer_Closed:
 			case:
 				c.in_request = false
 				return .Done
@@ -402,9 +402,9 @@ h1_site_deferred :: proc(
 		c.waiting = true
 		c.answer_n = 0
 		c.resumes_at = c.resumes
-		assert(async.deferred_begin(&c.deferred, c.site.r, async.h1_server_task(conn)).kind == .None)
+		assert(async.deferred_begin(&c.deferred, c.site.r, async.h1_server_task(conn)) == nil)
 		producer, produced := async.deferred_producer(&c.deferred)
-		assert(produced.kind == .None)
+		assert(produced == nil)
 		job := new(H1_Deferred_Job, runtime.heap_allocator())
 		job^ = {producer, c, async.h1_server_task(conn), pause}
 		thread.run_with_poly_data(job, proc(job: ^H1_Deferred_Job) {
@@ -446,8 +446,8 @@ h1_site_respond :: proc(
 ) {
 	c.in_request = false
 	method := http.Method.HEAD if request.method == "HEAD" else .GET
-	assert(async.exchange_init(&c.x, method).kind == .None)
-	assert(async.exchange_respond(&c.x, {status = 200, headers = headers, content_length = length}).kind == .None)
+	assert(async.exchange_init(&c.x, method) == nil)
+	assert(async.exchange_respond(&c.x, {status = 200, headers = headers, content_length = length}) == nil)
 	if method != .HEAD {
 		for part in parts {
 			chunk, error := owned.copy_bounded(transmute([]u8)part, len(part))
@@ -455,8 +455,8 @@ h1_site_respond :: proc(
 			assert(async.exchange_submit(&c.x, &chunk) == .Accepted)
 		}
 	}
-	assert(async.exchange_finish(&c.x).kind == .None)
-	assert(async.h1_respond(conn, &c.x).kind == .None)
+	assert(async.exchange_finish(&c.x) == nil)
+	assert(async.h1_respond(conn, &c.x) == nil)
 }
 
 // /early: a 413 with an H1_EARLY_PAGE body, answered before a byte of the
@@ -464,8 +464,8 @@ h1_site_respond :: proc(
 h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	c.in_request = false
 	allocator := runtime.heap_allocator()
-	assert(async.exchange_init(&c.x, .POST, {max_retained_bytes = 2 * H1_EARLY_PAGE}).kind == .None)
-	assert(async.exchange_respond(&c.x, {status = 413, content_length = H1_EARLY_PAGE}).kind == .None)
+	assert(async.exchange_init(&c.x, .POST, {max_retained_bytes = 2 * H1_EARLY_PAGE}) == nil)
+	assert(async.exchange_respond(&c.x, {status = 413, content_length = H1_EARLY_PAGE}) == nil)
 	page := make([]u8, H1_EARLY_PAGE, allocator)
 	defer delete(page, allocator)
 	for &b in page {
@@ -474,8 +474,8 @@ h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	chunk, error := owned.copy_bounded(page, len(page))
 	assert(error == nil)
 	assert(async.exchange_submit(&c.x, &chunk) == .Accepted)
-	assert(async.exchange_finish(&c.x).kind == .None)
-	assert(async.h1_respond(conn, &c.x).kind == .None)
+	assert(async.exchange_finish(&c.x) == nil)
+	assert(async.h1_respond(conn, &c.x) == nil)
 }
 
 // The body of an /early answer: more than loopback takes in at once from a
@@ -589,8 +589,8 @@ h1_execute :: proc(command: []string) -> (exit: int, stdout, stderr: string, ok:
 
 h1_new_runtime :: proc() -> ^async.Runtime {
 	r := new(async.Runtime, runtime.heap_allocator())
-	assert(async.init(r, {workers = 2, task_capacity = 24, io_capacity = 48}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 24, io_capacity = 48}) == nil)
+	assert(async.start(r) == nil)
 	return r
 }
 
@@ -753,7 +753,8 @@ H1_Result :: struct {
 	body_n:   int,
 	reusable: bool,
 	error:    async.Error,
-	failure:  http.Error,
+	// h1_exchange_failure.
+	failure:  async.Error,
 }
 
 // A client task: dials, runs specs one after another on one Stream while it
@@ -794,10 +795,10 @@ H1_Client :: struct {
 
 h1_client_wait_stream :: proc(c: ^H1_Client, read, write: bool) -> async.Resume_Result {
 	error := async.stream_wait(&c.stream, read, write, {})
-	#partial switch error.kind {
+	switch error {
 	case .Pending:
 		return .Waiting
-	case .None:
+	case nil:
 		return .Yield
 	}
 	c.error = error
@@ -808,7 +809,7 @@ h1_client_wait_stream :: proc(c: ^H1_Client, read, write: bool) -> async.Resume_
 h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H1_Client)data
 	if c.step != .Dial {
-		if error := async.stream_drive(&c.stream); error.kind != .None && c.step != .Quiesce {
+		if error := async.stream_drive(&c.stream); error != nil && c.step != .Quiesce {
 			c.error = error
 			async.stream_abort(&c.stream)
 			c.step = .Quiesce
@@ -828,17 +829,17 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 					port     = c.port,
 					deadline = async.deadline_after(c.r, 10 * time.Second),
 				}
-				if error = async.dial_begin(&c.stream, &c.task, config); error.kind != .None {
+				if error = async.dial_begin(&c.stream, &c.task, config); error != nil {
 					c.error = error
 					c.step = .Finished
 					continue
 				}
 			}
 			error = async.dial_finish(&c.stream)
-			if error.kind == .Pending {
+			if error == .Pending {
 				return h1_client_wait_stream(c, false, false)
 			}
-			if error.kind != .None {
+			if error != nil {
 				c.error = error
 				c.step = .Quiesce
 				async.stream_abort(&c.stream)
@@ -859,9 +860,9 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 				headers = spec.headers,
 			}
 			c.sent = 0
-			if error = async.h1_exchange_begin(&c.x, &c.task, &c.stream, &request, i64(spec.upload), {decode = spec.decode}); error.kind != .None {
+			if error = async.h1_exchange_begin(&c.x, &c.task, &c.stream, &request, i64(spec.upload), {decode = spec.decode}); error != nil {
 				result.error = error
-				result.failure = async.h1_exchange_failure(&c.x).http
+				result.failure = async.h1_exchange_failure(&c.x)
 				c.step = .Close
 				continue
 			}
@@ -875,18 +876,18 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			n: int
 			n, error = async.h1_exchange_write(&c.x, c.upload[c.sent:spec.upload])
-			if error.kind == .None {
+			if error == nil {
 				c.sent += n
 				continue
 			}
 		case .Finish:
-			if error = async.h1_exchange_finish(&c.x); error.kind == .None {
+			if error = async.h1_exchange_finish(&c.x); error == nil {
 				c.step = .Head
 				continue
 			}
 		case .Head:
 			response: async.H1_Response
-			if response, error = async.h1_exchange_head(&c.x); error.kind == .None {
+			if response, error = async.h1_exchange_head(&c.x); error == nil {
 				result.status, result.length = response.status, response.content_length
 				c.step = .Body
 				continue
@@ -894,17 +895,17 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Body:
 			n: int
 			n, error = async.h1_exchange_read(&c.x, result.body[result.body_n:])
-			if error.kind == .None {
+			if error == nil {
 				result.body_n += n
 				continue
 			}
-			if error.kind == .Peer_Closed {
+			if error == async.General_Error.Peer_Closed {
 				c.step = .Next
 				continue
 			}
 		case .Next:
 			result.reusable = async.h1_exchange_reusable(&c.x)
-			result.failure = async.h1_exchange_failure(&c.x).http
+			result.failure = async.h1_exchange_failure(&c.x)
 			if result.status == 101 {
 				up, _ := async.h1_exchange_detach(&c.x)
 				c.prefetched = copy(c.tunnel[:], up.prefetched)
@@ -922,10 +923,10 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			ping := "ping"
 			for c.ping_sent < len(ping) {
 				n, written := async.stream_write(&c.stream, transmute([]u8)ping[c.ping_sent:], {})
-				if written.kind == .Pending {
+				if written == .Pending {
 					return h1_client_wait_stream(c, false, true)
 				}
-				if written.kind != .None {
+				if written != nil {
 					c.error = written
 					c.step = .Close
 					break
@@ -937,10 +938,10 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			for c.tunnel_in < len(c.tunnel) {
 				n, read := async.stream_read(&c.stream, c.tunnel[c.tunnel_in:], {})
-				if read.kind == .Pending {
+				if read == .Pending {
 					return h1_client_wait_stream(c, true, false)
 				}
-				if read.kind != .None {
+				if read != nil {
 					c.error = read
 					break
 				}
@@ -950,7 +951,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		case .Close:
 			async.h1_exchange_destroy(&c.x)
-			if async.stream_close(&c.stream, {}).kind == .Pending {
+			if async.stream_close(&c.stream, {}) == .Pending {
 				return h1_client_wait_stream(c, false, false)
 			}
 			c.step = .Quiesce
@@ -967,18 +968,18 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 
 		// An exchange call returned error.
-		if error.kind == .Pending {
+		if error == .Pending {
 			wait := async.h1_exchange_wait(&c.x)
-			#partial switch wait.kind {
+			switch wait {
 			case .Pending:
 				return .Waiting
-			case .None:
+			case nil:
 				return .Yield
 			}
 			error = wait
 		}
 		result.error = error
-		result.failure = async.h1_exchange_failure(&c.x).http
+		result.failure = async.h1_exchange_failure(&c.x)
 		c.step = .Close
 	}
 }
@@ -997,11 +998,11 @@ h1_client_run :: proc(t: ^testing.T, c: ^H1_Client, r: ^async.Runtime) {
 				async.stream_destroy(&c.stream)
 				return .Done
 			}
-			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 		},
 		on_done   = proc(data: rawptr) {sync.post(&(cast(^H1_Client)data).finished)},
 	}
-	assert(async.spawn(r, &c.task).kind == .None)
+	assert(async.spawn(r, &c.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 30 * time.Second))
 }
 
@@ -1033,7 +1034,7 @@ h1_client_against_server :: proc(t: ^testing.T) {
 	c.port, c.specs, c.upload = site.port, specs, payload
 	h1_client_run(t, c, r)
 
-	testing.expect_value(t, c.error.kind, async.Error_Kind.None)
+	testing.expect_value(t, c.error, nil)
 	testing.expect_value(t, c.index, len(specs))
 	expected := []struct {
 		status:   int,
@@ -1050,7 +1051,7 @@ h1_client_against_server :: proc(t: ^testing.T) {
 	}
 	for want, i in expected {
 		got := &c.results[i]
-		testing.expectf(t, got.error.kind == .None, "exchange %d: %v %v", i, got.error, got.failure)
+		testing.expectf(t, got.error == nil, "exchange %d: %v %v", i, got.error, got.failure)
 		testing.expectf(t, got.status == want.status, "exchange %d: status %d", i, got.status)
 		testing.expectf(t, string(got.body[:got.body_n]) == want.body, "exchange %d: body %q", i, string(got.body[:got.body_n]))
 		testing.expectf(t, got.reusable == want.reusable, "exchange %d: reusable %v", i, got.reusable)
@@ -1081,7 +1082,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	cases := []struct {
 		response: string,
-		failure:  http.HTTP_Error,
+		failure:  async.HTTP_Error,
 	} {
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
@@ -1102,7 +1103,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 			resume    = h1_client_resume,
 			on_done   = proc(data: rawptr) {sync.post(&(cast(^H1_Client)data).finished)},
 		}
-		assert(async.spawn(r, &c.task).kind == .None)
+		assert(async.spawn(r, &c.task) == nil)
 		peer, _, accept_error := net.accept_tcp(listener)
 		testing.expect_value(t, accept_error, net.Accept_Error.None)
 		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == .None)
@@ -1121,8 +1122,8 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 		got := &c.results[0]
 		// A body over its limit is a bound reached (docs/errors.md, row 7); the
 		// rest is invalid peer data (row 19).
-		want := async.Error_Kind.Capacity if test.failure == .Body_Oversized else .Network_Error
-		testing.expectf(t, got.error.kind == want, "%q: error %v", test.response, got.error.kind)
+		want := async.Error(.Capacity) if test.failure == .Body_Oversized else async.Error(net.Network_Error(net.Connection_Error.Protocol_Failed))
+		testing.expectf(t, got.error == want, "%q: error %v", test.response, got.error)
 		testing.expectf(t, got.failure == test.failure, "%q: failure %v", test.response, got.failure)
 		testing.expect(t, !got.reusable)
 		net.close(listener)

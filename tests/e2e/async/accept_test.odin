@@ -83,7 +83,7 @@ accept_tcp_echo :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
 	testing.expect_value(t, server.protocol_size, 0)
-	testing.expect_value(t, server.error.kind, async.Error_Kind.None)
+	testing.expect_value(t, server.error, nil)
 	testing.expect(t, server.quiescent_at_done)
 	end_runtime(t, &r)
 }
@@ -116,8 +116,8 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	elapsed := time.tick_since(start)
-	testing.expect_value(t, server.finish_error.kind, async.Error_Kind.Timeout)
-	testing.expect_value(t, server.error.kind, async.Error_Kind.Timeout)
+	testing.expect_value(t, server.finish_error, .Timeout)
+	testing.expect_value(t, server.error, .Timeout)
 	testing.expect_value(t, server.handshakes, 0)
 	testing.expectf(t, elapsed >= 120 * time.Millisecond && elapsed < 5 * time.Second, "failed after %v", elapsed)
 	testing.expect(t, server.quiescent_at_done)
@@ -150,7 +150,7 @@ accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	peer_accept(server, &r, accepted)
 
 	testing.expect(t, sync.sema_wait_with_timeout(&server.waiting, 5 * time.Second))
-	testing.expect_value(t, async.cancel(&r, &server.task).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.cancel(&r, &server.task), nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	testing.expect(t, server.cancels >= 1)
 	testing.expect(t, server.quiescent_at_done)
@@ -291,12 +291,15 @@ accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 	chooser = {}
 	client, server = accept_tls_case(t, config, "localhost", ACCEPT_LOCALHOST_ROOT)
 	testing.expect_value(t, chooser.calls, 1)
-	testing.expect(t, client.error.kind != .None, "the client's handshake fails")
-	testing.expect(t, server.error.kind != .None, "the server's handshake fails")
+	testing.expect(t, client.error != nil, "the client's handshake fails")
+	testing.expect(t, server.error != nil, "the server's handshake fails")
+	// A Certificate_Error has no variant of the root's Error (its Capacity
+	// would shadow General_Error's): stream_failure is error_from_tls's
+	// translation of No_Certificate.
 	testing.expectf(
 		t,
-		server.tls_error == async.Certificate_Error.No_Certificate,
-		"stream_failure(server).tls: %v",
+		server.tls_error == async.General_Error.Invalid_Config,
+		"stream_failure(server): %v",
 		server.tls_error,
 	)
 	free(client, allocator)

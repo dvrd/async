@@ -12,7 +12,7 @@ advance :: proc(data: rawptr) -> async.Resume_Result {
 main :: proc() {
 	runtime: async.Runtime
 	error := async.init(&runtime, {workers = 2, task_capacity = 1, io_capacity = 0})
-	assert(error.kind == .None)
+	assert(error == nil)
 	defer async.destroy(&runtime)
 	job: Job
 	task := async.Task {
@@ -21,15 +21,15 @@ main :: proc() {
 	}
 
 	error = async.spawn(&runtime, &task)
-	assert(error.kind == .None)
+	assert(error == nil)
 	error = async.start(&runtime)
-	assert(error.kind == .None)
+	assert(error == nil)
 	error = async.wait_idle(&runtime)
-	assert(error.kind == .None)
+	assert(error == nil)
 	assert(job.count == 100)
 	error = async.unregister(&runtime, &task)
-	assert(error.kind == .None)
+	assert(error == nil)
 	async.shutdown(&runtime)
 	error = async.join(&runtime)
-	assert(error.kind == .None)
+	assert(error == nil)
 }

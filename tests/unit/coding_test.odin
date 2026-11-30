@@ -56,9 +56,9 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, max_output = -1}), General_Error.Invalid_Config)
 	testing.expect_value(t, body_encoder_init(&e, {coding = .Gzip, gzip_level = 11}), General_Error.Invalid_Config)
 	testing.expect(t, e == {})
-	testing.expect_value(t, body_encoder_failure(&e), General_Error.Not_Initialized)
+	testing.expect_value(t, body_encoder_failure(&e), .Not_Initialized)
 	testing.expect_value(t, body_encoder_write(&e, {1, 2, 3}), 0)
-	testing.expect_value(t, body_encoder_finish(&e), General_Error.Not_Initialized)
+	testing.expect_value(t, body_encoder_finish(&e), .Not_Initialized)
 
 	for coding in ([]Coding{.Gzip, .Brotli}) {
 		testing.expect(t, body_encoder_init(&e, {coding = coding, gzip_level = 1}) == nil)
@@ -128,7 +128,7 @@ body_encoder_fails_past_max_output :: proc(t: ^testing.T) {
 		testing.expectf(t, body_encoder_failure(&e) == .Capacity, "%v: %v", coding, body_encoder_failure(&e))
 		testing.expect(t, !body_encoder_finished(&e))
 		testing.expect_value(t, body_encoder_write(&e, noise[:16]), 0)
-		testing.expect_value(t, body_encoder_finish(&e), General_Error.Capacity)
+		testing.expect_value(t, body_encoder_finish(&e), .Capacity)
 		body_encoder_destroy(&e)
 	}
 }

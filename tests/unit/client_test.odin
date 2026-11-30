@@ -213,7 +213,7 @@ client_h1_wait_fails_the_exchange_when_its_wait_fails :: proc(t: ^testing.T) {
 		p.error = h1._error
 	})
 	testing.expectf(t, yields <= 1, "yielded %d times", yields)
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 }
 
 // client_exchange_destroy from a task that does not run the client is a

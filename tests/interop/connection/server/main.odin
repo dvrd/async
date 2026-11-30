@@ -82,8 +82,8 @@ close_done :: proc(op: ^net.Async_Operation) {
 initialize :: proc(s: ^Session) {
 	s.start = time.tick_now()
 	budget := async.deadline_after(s.r, 30 * time.Second)
-	assert(async.connection_init_executor(&s.loop, s.r, &s.task, budget).kind == .None)
-	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket).kind == .None)
+	assert(async.connection_init_executor(&s.loop, s.r, &s.task, budget) == nil)
+	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket) == nil)
 	s.owner = sync.current_thread_id()
 	s.server = new(tls.Server_Async_Conn, s.allocator)
 	s.certificates[0] = s.credentials
@@ -211,10 +211,10 @@ serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 		allocator     = allocator,
 	}
 
-	assert(async.init(&r, config).kind == .None)
+	assert(async.init(&r, config) == nil)
 	sessions := make([]Session, count, allocator)
 	defer delete(sessions, allocator)
-	assert(async.start(&r).kind == .None)
+	assert(async.start(&r) == nil)
 	fmt.printf("READY 127.0.0.1:%d\n", endpoint.port)
 
 	for &s, index in sessions {
@@ -232,7 +232,7 @@ serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 
 		socket, _, accept_error := net.accept_tcp(listener)
 		assert(accept_error == .None)
-		assert(async.register(&r, &s.task).kind == .None)
+		assert(async.register(&r, &s.task) == nil)
 		s.socket, _ = async.adopt(&r, &s.task, socket)
 		assert(async.wake(&r, &s.task))
 		fmt.printf("ADMITTED %d\n", index)
@@ -252,8 +252,8 @@ serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 		thread.yield()
 	}
 
-	assert(async.wait_idle(&r).kind == .None)
-	assert(async.destroy(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
+	assert(async.destroy(&r) == nil)
 	report(sessions)
 	assert(tls.certificate_close(credentials) == nil)
 	stats, _ := tls.certificate_stats(credentials)

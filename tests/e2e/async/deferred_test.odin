@@ -43,11 +43,11 @@ deferred_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 	o := cast(^Deferred_Owner)data
 	if !o.started {
 		o.started = true
-		if async.deferred_begin(&o.deferred, o.task.runtime, &o.task).kind != .None {
+		if async.deferred_begin(&o.deferred, o.task.runtime, &o.task) != nil {
 			return .Done
 		}
 		spare, produced := async.deferred_producer(&o.deferred)
-		assert(produced.kind == .None)
+		assert(produced == nil)
 		o.spare = spare
 		job := new(Deferred_Job, runtime.heap_allocator())
 		work := async.Offload_Work{job, deferred_job_run, deferred_job_drop}
@@ -89,7 +89,7 @@ deferred_owner_done :: proc(data: rawptr) {
 offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	pool: async.Offload_Pool
 	assert(async.offload_init(&pool, {workers = 1, capacity = 2}) == .None)
 	owner := Deferred_Owner {
@@ -100,10 +100,10 @@ offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 		resume  = deferred_owner_resume,
 		on_done = deferred_owner_done,
 	}
-	assert(async.spawn(&r, &owner.task).kind == .None)
-	assert(async.start(&r).kind == .None)
+	assert(async.spawn(&r, &owner.task) == nil)
+	assert(async.start(&r) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&owner.finished, 5 * time.Second))
-	testing.expect(t, async.destroy(&r).kind == .None)
+	testing.expect(t, async.destroy(&r) == nil)
 
 	testing.expect_value(t, owner.outcome, async.Offload_Error.None)
 	testing.expect_value(t, owner.observed, 1)
@@ -161,7 +161,7 @@ deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 	PRODUCERS :: 8
 	for _ in 0 ..< 32 {
 		r: async.Runtime
-		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 		owner: Racing_Owner
 		owner.task = {
 			data    = &owner,
@@ -169,9 +169,9 @@ deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 			on_done = racing_owner_done,
 		}
 		// The task need not be registered yet.
-		assert(async.deferred_begin(&owner.deferred, &r, &owner.task).kind == .None)
-		assert(async.spawn(&r, &owner.task).kind == .None)
-		assert(async.start(&r).kind == .None)
+		assert(async.deferred_begin(&owner.deferred, &r, &owner.task) == nil)
+		assert(async.spawn(&r, &owner.task) == nil)
+		assert(async.start(&r) == nil)
 
 		start: sync.Barrier
 		sync.barrier_init(&start, PRODUCERS)
@@ -180,7 +180,7 @@ deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 		threads: [PRODUCERS]^thread.Thread
 		for &p, i in producers {
 			producer, produced := async.deferred_producer(&owner.deferred)
-			assert(produced.kind == .None)
+			assert(produced == nil)
 			p = {producer, &start, &wins}
 			threads[i] = thread.create_and_start_with_poly_data(&p, racing_produce)
 		}
@@ -189,7 +189,7 @@ deferred_complete_reports_one_winner :: proc(t: ^testing.T) {
 			thread.destroy(worker)
 		}
 		testing.expect(t, sync.sema_wait_with_timeout(&owner.finished, 5 * time.Second))
-		testing.expect(t, async.destroy(&r).kind == .None)
+		testing.expect(t, async.destroy(&r) == nil)
 		testing.expect_value(t, wins, 1)
 		testing.expect_value(t, owner.observed, 1)
 	}
@@ -221,7 +221,7 @@ deferred_end_before_on_done_detaches_the_task :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	for _ in 0 ..< 16 {
 		r := new(async.Runtime, runtime.heap_allocator())
-		assert(async.init(r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+		assert(async.init(r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 		finished: sync.Sema
 		owner := new(Abandoning_Owner, runtime.heap_allocator())
 		owner.finished = &finished
@@ -230,13 +230,13 @@ deferred_end_before_on_done_detaches_the_task :: proc(t: ^testing.T) {
 			resume  = abandoning_resume,
 			on_done = abandoning_done,
 		}
-		assert(async.deferred_begin(&owner.deferred, r, &owner.task).kind == .None)
+		assert(async.deferred_begin(&owner.deferred, r, &owner.task) == nil)
 		producer, produced := async.deferred_producer(&owner.deferred)
-		assert(produced.kind == .None)
-		assert(async.spawn(r, &owner.task).kind == .None)
-		assert(async.start(r).kind == .None)
+		assert(produced == nil)
+		assert(async.spawn(r, &owner.task) == nil)
+		assert(async.start(r) == nil)
 		testing.expect(t, sync.sema_wait_with_timeout(&finished, 5 * time.Second))
-		testing.expect(t, async.destroy(r).kind == .None)
+		testing.expect(t, async.destroy(r) == nil)
 		free(r, runtime.heap_allocator())
 
 		// The first completion, after everything it once pointed at is gone.

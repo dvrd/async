@@ -78,7 +78,7 @@ h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	if later && !s.sink_done {
 		if !req.deferred {
 			producer, error := async.request_defer(r)
-			assert(error.kind == .None)
+			assert(error == nil)
 			req.index = s.later_n
 			s.later[s.later_n] = producer
 			s.later_n += 1
@@ -89,13 +89,13 @@ h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	buffer: [16384]u8
 	for {
 		n, error := async.request_body_read(r, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			req.received += n
 			continue
 		case .Pending:
 			return .Waiting
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 		case:
 			return .Done
 		}
@@ -133,7 +133,7 @@ h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 	site.app.handler = h2w_handler
 	us_runtime(&r)
 	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
-	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
 		uc_site_stop(t, site)
 		return 0
@@ -148,7 +148,7 @@ h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 	uc_run(t, &run, &r)
 	elapsed := time.tick_diff(jobs[0].began, jobs[0].ended)
 	for &j, i in jobs {
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
+		testing.expectf(t, j.error == nil && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
 	}
 	uc_free(&run)
 	uc_site_stop(t, site)
@@ -213,7 +213,7 @@ h2w_run_server :: proc(t: ^testing.T, jobs: []UC_Job, sunk: ^int, read: ^[4]int)
 	site.app.handler = h2w_handler
 	us_runtime(&r)
 	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
-	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
 		uc_site_stop(t, site)
 		return 0
@@ -228,7 +228,7 @@ h2w_run_server :: proc(t: ^testing.T, jobs: []UC_Job, sunk: ^int, read: ^[4]int)
 	uc_run(t, &run, &r)
 	elapsed := time.tick_diff(jobs[0].began, jobs[0].ended)
 	for &j, i in jobs {
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
+		testing.expectf(t, j.error == nil && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
 	}
 	uc_free(&run)
 	uc_site_stop(t, site)

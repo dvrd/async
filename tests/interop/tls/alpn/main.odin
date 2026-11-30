@@ -274,18 +274,18 @@ main :: proc() {
 	// h2 and http/1.1. A server that picks http/1.1, and one that negotiates
 	// nothing, are both spoken to as HTTP/1.1.
 	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 8, io_capacity = 32}).kind == .None)
-	assert(async.start(&r).kind == .None)
+	assert(async.init(&r, {workers = 1, task_capacity = 8, io_capacity = 32}) == nil)
+	assert(async.start(&r) == nil)
 	offers := [?]bit_set[async.Protocol]{{.HTTP1}, {.HTTP1, .H2}}
 	for endpoint in ([?]string{http1, none}) {
 		for protocols in offers {
 			client_case(&r, endpoint, pool, protocols)
 		}
 	}
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	async.shutdown(&r)
-	assert(async.join(&r).kind == .None)
-	assert(async.destroy(&r).kind == .None)
+	assert(async.join(&r) == nil)
+	assert(async.destroy(&r) == nil)
 	fmt.println("14 sync/async native TLS +4 Client ALPN cases passed; h2 token is negotiation only")
 }
 
@@ -321,17 +321,17 @@ client_run_step :: proc(run: ^Client_Run) {
 	if !run.begun {
 		run.begun = true
 		deadline := async.deadline_after(run.r, 4 * time.Second)
-		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error.kind != .None {
+		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error != nil {
 			client_run_end(run, error)
 			return
 		}
 	}
 	if !run.sent {
 		error := async.client_exchange_finish(&run.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			client_run_end(run, error)
 			return
 		}
@@ -339,10 +339,10 @@ client_run_step :: proc(run: ^Client_Run) {
 	}
 	if !run.head {
 		head, error := async.client_exchange_head(&run.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			client_run_end(run, error)
 			return
 		}
@@ -352,13 +352,13 @@ client_run_step :: proc(run: ^Client_Run) {
 	buffer: [64]u8
 	for {
 		n, error := async.client_exchange_read(&run.x, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			append(&run.body, ..buffer[:n])
 			continue
 		case .Pending:
 			return
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 			client_run_end(run, {})
 		case:
 			client_run_end(run, error)
@@ -371,7 +371,7 @@ client_run_resume :: proc(data: rawptr) -> async.Resume_Result {
 	run := cast(^Client_Run)data
 	if !run.started {
 		run.started = true
-		if error := async.client_begin(&run.client, &run.task, run.config); error.kind != .None {
+		if error := async.client_begin(&run.client, &run.task, run.config); error != nil {
 			run.error = error
 			return .Done
 		}
@@ -412,10 +412,10 @@ client_case :: proc(r: ^async.Runtime, endpoint: string, roots: ^async.Cert_Pool
 			sync.post(&run.done)
 		},
 	}
-	assert(async.spawn(r, &run.task).kind == .None)
+	assert(async.spawn(r, &run.task) == nil)
 	assert(sync.sema_wait_with_timeout(&run.done, 10 * time.Second))
 	fmt.assertf(
-		run.finished && run.error.kind == .None && run.status == 200 && string(run.body[:]) == "ok",
+		run.finished && run.error == nil && run.status == 200 && string(run.body[:]) == "ok",
 		"%s offering %v: %v %d %q",
 		endpoint,
 		protocols,

@@ -61,7 +61,7 @@ h2h_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		}
 		if g.arrived + 1 < H2H_STREAMS {
 			producer, error := async.request_defer(r)
-			assert(error.kind == .None)
+			assert(error == nil)
 			g.waiting[g.arrived] = producer
 			g.arrived += 1
 			r.user = rawptr(uintptr(g.arrived))
@@ -90,7 +90,7 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	} else {
 		us_runtime(&r)
 		assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
-		assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+		assert(async.h3_pool_init(&site.pool, {}) == nil)
 		started = us_start(t, &site.app, &r, {protocols = {.H2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT}})
 	}
 	if !started {
@@ -122,7 +122,7 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	log.infof("tls %v: %d responses of %d octets in %v", tls, H2H_STREAMS, H2H_BODY, time.tick_since(began))
 	complete := 0
 	for &j, i in jobs {
-		ok := j.error.kind == .None && j.status == 200 && len(j.received) == H2H_BODY
+		ok := j.error == nil && j.status == 200 && len(j.received) == H2H_BODY
 		ok = ok && string(j.received[:]) == string(h2h_body[:H2H_BODY])
 		testing.expectf(t, ok, "job %d: %v %d %d octets (%v)", i, j.error, j.status, len(j.received), j.failure)
 		complete += int(ok)

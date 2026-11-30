@@ -660,7 +660,7 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
-	testing.expect_value(t, f.ended, General_Error.Timeout)
+	testing.expect_value(t, f.ended, .Timeout)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 	testing.expect_value(t, f.requests, 0)
 }
@@ -684,9 +684,9 @@ h1_server_body_timeout_fails_the_read :: proc(t: ^testing.T) {
 		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
-	testing.expect_value(t, f.read_error, General_Error.Timeout)
+	testing.expect_value(t, f.read_error, .Timeout)
 	testing.expect_value(t, f.received_n, 3)
-	testing.expect_value(t, f.ended, General_Error.Timeout)
+	testing.expect_value(t, f.ended, .Timeout)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
@@ -709,7 +709,7 @@ h1_server_write_timeout_ends_the_connection :: proc(t: ^testing.T) {
 		elapsed = wait_for_server_end(fixture, start, 5 * time.Second)
 	})
 	testing.expectf(t, elapsed >= 150 * time.Millisecond && elapsed < 3 * time.Second, "ended after %v", elapsed)
-	testing.expect_value(t, f.ended, General_Error.Timeout)
+	testing.expect_value(t, f.ended, .Timeout)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
@@ -745,8 +745,8 @@ h1_server_min_transfer_rate_cuts_a_trickle :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, sent < 100, "the server never cut the trickle: %d bytes sent", sent)
 	testing.expectf(t, elapsed >= 200 * time.Millisecond && elapsed < 3 * time.Second, "cut after %v", elapsed)
-	testing.expect_value(t, f.read_error, General_Error.Timeout)
-	testing.expect_value(t, f.ended, General_Error.Timeout)
+	testing.expect_value(t, f.read_error, .Timeout)
+	testing.expect_value(t, f.ended, .Timeout)
 }
 
 // h1_server_shutdown with a request in flight lets the request finish: the
@@ -802,7 +802,7 @@ h1_request_defer_wakes_the_handler :: proc(t: ^testing.T) {
 	testing.expect(t, f.user_kept, "request.user kept between calls")
 	testing.expect(t, !f.closed_seen, "a request that ended normally gets no closed call")
 	_, refused := h1_request_defer(&f.conn)
-	testing.expect_value(t, refused, General_Error.Not_Initialized)
+	testing.expect_value(t, refused, .Not_Initialized)
 }
 
 // A request whose handler returned .Done is finished: the connection closing
@@ -883,7 +883,7 @@ h1_server_request_budget_refusal_names_its_cause :: proc(t: ^testing.T) {
 		expect_bytes(t, client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	})
 	testing.expect_value(t, f.requests, 0)
-	testing.expect_value(t, f.ended, General_Error.Capacity)
+	testing.expect_value(t, f.ended, .Capacity)
 	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 

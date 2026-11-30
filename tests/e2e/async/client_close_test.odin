@@ -143,8 +143,8 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool) {
 		b = u8('a' + i % 26)
 	}
 	p.r = new(async.Runtime, runtime.heap_allocator())
-	assert(async.init(p.r, {workers = 2, task_capacity = CC_MAX_CONNS + 8, io_capacity = 4 * CC_MAX_CONNS}).kind == .None)
-	assert(async.start(p.r).kind == .None)
+	assert(async.init(p.r, {workers = 2, task_capacity = CC_MAX_CONNS + 8, io_capacity = 4 * CC_MAX_CONNS}) == nil)
+	assert(async.start(p.r) == nil)
 	if secure {
 		store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 		assert(error == nil)
@@ -174,10 +174,10 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool) {
 				on_cancel = cc_conn_cancel,
 				on_done   = proc(data: rawptr) {sync.post(&(cast(^CC_Conn)data).finished)},
 			}
-			assert(async.register(p.r, &c.task).kind == .None)
-			adopted: async.Error
+			assert(async.register(p.r, &c.task) == nil)
+			adopted: async.Runtime_Error
 			c.socket, adopted = async.adopt(p.r, &c.task, socket)
-			assert(adopted.kind == .None)
+			assert(adopted == nil)
 			p.accepted += 1
 			assert(async.wake(p.r, &c.task))
 		}
@@ -213,8 +213,8 @@ cc_peer_stop :: proc(t: ^testing.T, p: ^CC_Peer) {
 
 cc_conn_wait :: proc(c: ^CC_Conn, read, write: bool) -> async.Resume_Result {
 	error := async.stream_wait(&c.stream, read, write, {})
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		return .Yield
 	case .Pending:
 		return .Waiting
@@ -270,7 +270,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^CC_Conn)data
 	p := c.peer
 	if c.step != .Begin && c.step != .Handshake && c.step != .Finished {
-		if error := async.stream_drive(&c.stream); error.kind != .None && c.step != .Quiesce && c.step != .Close {
+		if error := async.stream_drive(&c.stream); error != nil && c.step != .Quiesce && c.step != .Close {
 			return cc_conn_end(c, error)
 		}
 	}
@@ -284,7 +284,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			} else {
 				error = async.accept_tcp(&c.stream, &c.task, c.socket, {})
 			}
-			if error.kind != .None {
+			if error != nil {
 				c.failure, c.failed, c.ended = error, true, time.tick_now()
 				_ = async.close(c.socket)
 				c.step = .Finished
@@ -294,17 +294,17 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Handshake:
 			if p.secure {
 				error := async.accept_tls_finish(&c.stream)
-				if error.kind == .Pending {
+				if error == .Pending {
 					waited := async.accept_tls_wait(&c.stream)
-					#partial switch waited.kind {
-					case .None:
+					switch waited {
+					case nil:
 						return .Yield
 					case .Pending:
 						return .Waiting
 					}
 					return cc_conn_end(c, waited)
 				}
-				if error.kind != .None {
+				if error != nil {
 					return cc_conn_end(c, error)
 				}
 			}
@@ -324,14 +324,14 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					break
 				}
 				if c.head_len == 0 && c.input_used == len(c.input) {
-					return cc_conn_end(c, {kind = .Capacity})
+					return cc_conn_end(c, .Capacity)
 				}
 				buffer := c.input[c.input_used:] if c.head_len == 0 else c.input[:]
 				n, error := async.stream_read(&c.stream, buffer, {})
-				if error.kind == .Pending {
+				if error == .Pending {
 					return cc_conn_wait(c, true, false)
 				}
-				if error.kind != .None {
+				if error != nil {
 					return cc_conn_end(c, error)
 				}
 				c.read_total += n
@@ -373,8 +373,8 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					c.out_at += n
 					c.sent += n
 				}
-				#partial switch error.kind {
-				case .None:
+				switch error {
+				case nil:
 					continue
 				case .Pending:
 					return cc_conn_wait(c, false, true)
@@ -393,7 +393,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			switch p.mode {
 			case .Endless:
 				if time.tick_since(c.began) > CC_SEND_LIMIT {
-					return cc_conn_end(c, {kind = .Timeout})
+					return cc_conn_end(c, .Timeout)
 				}
 				c.out, c.out_at = p.block[:], 0
 			case .Trickle:
@@ -401,12 +401,12 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					c.writes_after_end += 1
 				}
 				if time.tick_since(c.began) > CC_SEND_LIMIT {
-					return cc_conn_end(c, {kind = .Timeout})
+					return cc_conn_end(c, .Timeout)
 				}
 				if c.next == {} {
 					c.next = async.deadline_after(p.r, 20 * time.Millisecond)
 				}
-				if async.sleep_until_earlier(p.r, c.next).kind == .Pending {
+				if async.sleep_until_earlier(p.r, c.next) == .Pending {
 					return .Waiting
 				}
 				c.next = {}
@@ -414,9 +414,9 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				// noted and the writing goes on; a reset ends the connection.
 				if !c.read_end {
 					_, error := async.stream_read(&c.stream, c.input[:], {})
-					#partial switch error.kind {
-					case .None, .Pending:
-					case .Peer_Closed:
+					switch error {
+					case nil, .Pending:
+					case async.General_Error.Peer_Closed:
 						c.read_end = true
 					case:
 						return cc_conn_end(c, error)
@@ -425,7 +425,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.out, c.out_at, c.trickling = p.block[:1024], 0, true
 			case .Reset:
 				// Aborted at the head: never sends.
-				return cc_conn_end(c, {kind = .Invalid_Config})
+				return cc_conn_end(c, async.General_Error.Invalid_Config)
 			case .Early, .Complete, .Refuse, .Hang_Up:
 				if c.body_left == 0 {
 					c.step = .Drain if p.mode == .Complete else .Close
@@ -438,12 +438,12 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Drain:
 			for {
 				_, error := async.stream_read(&c.stream, c.input[:], {})
-				#partial switch error.kind {
-				case .None:
+				switch error {
+				case nil:
 					continue
 				case .Pending:
 					return cc_conn_wait(c, true, false)
-				case .Peer_Closed:
+				case async.General_Error.Peer_Closed:
 					c.clean = true
 				case:
 					c.failure, c.failed = error, true
@@ -454,7 +454,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.step = .Close
 		case .Close:
 			error := async.stream_close(&c.stream, async.deadline_after(p.r, 5 * time.Second))
-			if error.kind == .Pending {
+			if error == .Pending {
 				return cc_conn_wait(c, false, false)
 			}
 			if c.ended == {} {
@@ -493,7 +493,7 @@ cc_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	c.step = .Quiesce
 
-	return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+	return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 }
 
 // One request of the client, run after the one before it ended.
@@ -532,7 +532,7 @@ CC_Job :: struct {
 	began:        time.Tick,
 	headed:       time.Tick,
 	// client_exchange_failure when the job ended.
-	failure:      async.Client_Failure,
+	failure:      async.Error,
 	request:     async.HTTP_Request,
 	url:          [128]u8,
 	x:            async.Client_Exchange,
@@ -589,14 +589,14 @@ cc_run :: proc(t: ^testing.T, run: ^CC_Runner, r: ^async.Runtime) {
 			sync.post(&run.done)
 		},
 	}
-	assert(async.spawn(r, &run.task).kind == .None)
+	assert(async.spawn(r, &run.task) == nil)
 	finished := sync.sema_wait_with_timeout(&run.done, 40 * time.Second)
 	testing.expect(t, finished, "the client task finished")
 	if !finished {
 		_ = async.cancel(r, &run.task)
 		_ = sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
 	}
-	testing.expectf(t, run.begin_error.kind == .None, "client_begin: %v", run.begin_error)
+	testing.expectf(t, run.begin_error == nil, "client_begin: %v", run.begin_error)
 }
 
 cc_resume :: proc(data: rawptr) -> async.Resume_Result {
@@ -604,7 +604,7 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	run.resumes += 1
 	if !run.begun {
 		run.begun = true
-		if error := async.client_begin(&run.client, &run.task, run.config); error.kind != .None {
+		if error := async.client_begin(&run.client, &run.task, run.config); error != nil {
 			run.begin_error = error
 			return .Done
 		}
@@ -641,7 +641,7 @@ cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
 			method = .GET,
 			url    = fmt.bprintf(j.warm_url[:], "%s:%d/warm", run.base, run.port),
 		}
-		if error := async.client_exchange_begin(&run.client, &j.warm_x, &j.warm_request, -1, async.deadline_after(run.r, 15 * time.Second)); error.kind != .None {
+		if error := async.client_exchange_begin(&run.client, &j.warm_x, &j.warm_request, -1, async.deadline_after(run.r, 15 * time.Second)); error != nil {
 			cc_warm_fail(j, error)
 			return false
 		}
@@ -649,10 +649,10 @@ cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
 	}
 	if !j.warm_finished {
 		error := async.client_exchange_finish(&j.warm_x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return false
 		}
-		if error.kind != .None {
+		if error != nil {
 			cc_warm_fail(j, error)
 			return false
 		}
@@ -660,11 +660,11 @@ cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
 	}
 	if !j.warm_head {
 		head, error := async.client_exchange_head(&j.warm_x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return false
 		}
-		if error.kind != .None || head.status != 204 {
-			cc_warm_fail(j, error if error.kind != .None else async.Error{kind = .Invalid_Config})
+		if error != nil || head.status != 204 {
+			cc_warm_fail(j, error if error != nil else async.General_Error.Invalid_Config)
 			return false
 		}
 		j.warm_head = true
@@ -672,12 +672,12 @@ cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
 	buffer: [64]u8
 	for {
 		_, error := async.client_exchange_read(&j.warm_x, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			continue
 		case .Pending:
 			return false
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 			// The answer's end: the connection goes back to the client.
 			async.client_exchange_destroy(&j.warm_x)
 			j.warmed = true
@@ -707,7 +707,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 		}
 		length := i64(j.upload) if j.upload > 0 && !j.chunked else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
-		if error := async.client_exchange_begin(&run.client, &j.x, &j.request, length, async.deadline_after(run.r, timeout)); error.kind != .None {
+		if error := async.client_exchange_begin(&run.client, &j.x, &j.request, length, async.deadline_after(run.r, timeout)); error != nil {
 			j.error, j.ended, j.done = error, time.tick_now(), true
 			return
 		}
@@ -717,13 +717,13 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 	limit := j.pause if j.hold else j.upload
 	for !j.early && j.sent < limit {
 		n, error := async.client_exchange_write(&j.x, run.upload[:min(len(run.upload), j.upload - j.sent)])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			j.sent += n
 			continue
 		case .Pending:
 			return
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 			j.early = true
 			continue
 		}
@@ -732,12 +732,12 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 	}
 	if !j.early && !j.finished && !j.hold {
 		error := async.client_exchange_finish(&j.x)
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			j.finished = true
 		case .Pending:
 			return
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 			j.early = true
 		case:
 			cc_end(j, error)
@@ -746,15 +746,15 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 	}
 	if !j.head {
 		head, error := async.client_exchange_head(&j.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind == .Wrong_Phase && j.hold {
+		if error == .Wrong_Phase && j.hold {
 			// No early answer yet: the client yields when one arrives.
 			j.wrong_phase += 1
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			cc_end(j, error)
 			return
 		}
@@ -768,17 +768,17 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 	for {
 		if j.cancel_after > 0 && j.received >= j.cancel_after {
 			async.client_exchange_cancel(&j.x)
-			cc_end(j, {kind = .Cancelled})
+			cc_end(j, async.General_Error.Cancelled)
 			return
 		}
 		n, error := async.client_exchange_read(&j.x, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			j.received += n
 			continue
 		case .Pending:
 			return
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 			cc_end(j, {})
 		case:
 			cc_end(j, error)
@@ -845,13 +845,13 @@ client_cancel_aborts_the_connection :: proc(t: ^testing.T) {
 		cc_scenario(t, peer, run, .Endless, secure, jobs[:])
 		j := &jobs[0]
 		c := &peer.conns[0]
-		testing.expectf(t, j.error.kind == .Cancelled && j.status == 200, "%s: %v %d", name, j.error, j.status)
+		testing.expectf(t, j.error == async.General_Error.Cancelled && j.status == 200, "%s: %v %d", name, j.error, j.status)
 		testing.expectf(t, j.received >= 64 * 1024, "%s: %d body bytes before the cancel", name, j.received)
 		testing.expectf(t, peer.accepted == 1, "%s: %d connections", name, peer.accepted)
 		if peer.accepted == 1 && j.done {
 			seen := time.tick_diff(j.ended, c.ended)
 			log.infof("%s: the server's writes failed %v after the cancel (%v; %d bytes sent); the shutdown ended %v after it", name, seen, c.failure, c.sent, time.tick_diff(j.ended, run.finished_at))
-			testing.expectf(t, c.failed && c.failure.kind != .Timeout, "%s: the server's writes failed: %v", name, c.failure)
+			testing.expectf(t, c.failed && c.failure != .Timeout, "%s: the server's writes failed: %v", name, c.failure)
 			testing.expectf(t, seen < CC_PROMPT, "%s: the server saw the connection end %v after the cancel", name, seen)
 			testing.expectf(t, time.tick_diff(j.ended, run.finished_at) < CC_PROMPT, "%s: the client shut down %v after the cancel", name, time.tick_diff(j.ended, run.finished_at))
 		}
@@ -888,7 +888,7 @@ client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 		// request opened.
 		testing.expectf(t, peer.accepted == count, "%s: %d connections for %d requests", name, peer.accepted, count)
 		for &j, i in jobs[:count] {
-			testing.expectf(t, j.error.kind == .Timeout, "%s request %d: %v", name, i, j.error)
+			testing.expectf(t, j.error == .Timeout, "%s request %d: %v", name, i, j.error)
 			testing.expectf(t, j.head, "%s request %d: its deadline fired before the head, %v after it began", name, i, time.tick_diff(j.began, j.ended))
 			// The connection that served the request, and only one.
 			c: ^CC_Conn
@@ -902,7 +902,7 @@ client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 			testing.expectf(t, found == 1, "%s request %d: %d connections of its attempt %d (%d in all)", name, i, found, j.attempt, peer.accepted)
 			if c != nil {
 				log.infof("%s request %d (attempt %d): the server saw the connection end %v after the timeout (%v); %d writes after the client's end", name, i, j.attempt, time.tick_diff(j.ended, c.ended), c.failure, c.writes_after_end)
-				testing.expectf(t, c.failed && c.failure.kind != .Timeout, "%s request %d: the server's writes failed: %v", name, i, c.failure)
+				testing.expectf(t, c.failed && c.failure != .Timeout, "%s request %d: the server's writes failed: %v", name, i, c.failure)
 				testing.expectf(t, c.writes_after_end <= 1, "%s request %d: %d of the server's writes succeeded after it read the client's end", name, i, c.writes_after_end)
 			}
 		}
@@ -929,7 +929,7 @@ client_reads_an_early_final_response_whole :: proc(t: ^testing.T) {
 		j := &jobs[0]
 		log.infof("%s: early answer after %d of %d bytes uploaded: %d, %d body bytes, %v", name, j.sent, CC_UPLOAD, j.status, j.received, j.error)
 		testing.expectf(t, j.early, "%s: the upload stopped early (%d bytes sent)", name, j.sent)
-		testing.expectf(t, j.error.kind == .None && j.status == 413, "%s: %v %d", name, j.error, j.status)
+		testing.expectf(t, j.error == nil && j.status == 413, "%s: %v %d", name, j.error, j.status)
 		testing.expectf(t, j.received == CC_EARLY_BODY, "%s: %d of %d body bytes", name, j.received, CC_EARLY_BODY)
 		testing.expectf(t, peer.accepted == 1 && !peer.conns[0].failed, "%s: the server's answer failed: %v", name, peer.conns[0].failure)
 		free(run, runtime.heap_allocator())
@@ -949,7 +949,7 @@ client_closes_cleanly_after_a_complete_response :: proc(t: ^testing.T) {
 		jobs := [?]CC_Job{{path = "/complete"}}
 		cc_scenario(t, peer, run, .Complete, secure, jobs[:])
 		j := &jobs[0]
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "%s: %v %d", name, j.error, j.status)
+		testing.expectf(t, j.error == nil && j.status == 200, "%s: %v %d", name, j.error, j.status)
 		testing.expectf(t, j.received == CC_COMPLETE_BODY, "%s: %d of %d body bytes", name, j.received, CC_COMPLETE_BODY)
 		testing.expectf(t, peer.accepted == 1, "%s: %d connections", name, peer.accepted)
 		if peer.accepted == 1 {
@@ -1010,13 +1010,13 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 			j := &jobs[0]
 			took := time.tick_diff(j.began, j.headed)
 			log.infof("%s: %d after %d bytes pushed, in %v (%d .Wrong_Phase), %d body bytes, %v", name, j.status, j.sent, took, j.wrong_phase, j.received, j.error)
-			testing.expectf(t, j.error.kind == .None && j.status == 413, "%s: %v %d", name, j.error, j.status)
+			testing.expectf(t, j.error == nil && j.status == 413, "%s: %v %d", name, j.error, j.status)
 			testing.expectf(t, j.received == len(CC_REFUSE_BODY), "%s: %d of %d body bytes", name, j.received, len(CC_REFUSE_BODY))
 			testing.expectf(t, j.sent == test.pause, "%s: %d bytes pushed", name, j.sent)
 			testing.expectf(t, j.head && took < CC_EARLY_SCALE * time.Second, "%s: the answer came after %v", name, took)
 			// The client waits for the answer instead of yielding in a loop.
 			testing.expectf(t, j.wrong_phase < 100, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
-			testing.expectf(t, j.late_write.kind == .Peer_Closed, "%s: a write after the early answer: %v", name, j.late_write)
+			testing.expectf(t, j.late_write == async.General_Error.Peer_Closed, "%s: a write after the early answer: %v", name, j.late_write)
 			testing.expectf(t, peer.accepted == 1 && !peer.conns[0].failed, "%s: the server's answer failed: %v", name, peer.conns[0].failure)
 			free(run, runtime.heap_allocator())
 			free(peer, runtime.heap_allocator())
@@ -1064,8 +1064,8 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 			cc_scenario(t, peer, run, test.mode, secure, jobs[:])
 			j := &jobs[0]
 			took := time.tick_diff(j.began, j.ended)
-			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure.http, took, j.sent, j.wrong_phase, run.resumes)
-			testing.expectf(t, !j.head && j.error.kind != .None && j.error.kind != .Timeout, "%s: %v", name, j.error)
+			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure, took, j.sent, j.wrong_phase, run.resumes)
+			testing.expectf(t, !j.head && j.error != nil && j.error != .Timeout, "%s: %v", name, j.error)
 			testing.expectf(t, j.done && took < CC_EARLY_SCALE * time.Second, "%s: the failure came after %v", name, took)
 			testing.expectf(t, j.wrong_phase < 10, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, run.resumes < 100, "%s: %d resumes", name, run.resumes)

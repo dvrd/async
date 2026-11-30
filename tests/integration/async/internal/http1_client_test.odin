@@ -439,7 +439,7 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "close asked", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "http/1.0", response = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
-		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = General_Error.Capacity, failure = .Too_Many_Informational},
+		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
 		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = protocol_failed(), failure = .Conflicting_Framing},
 		{name = "bad status", response = "HTTP/1.1 2000 OK\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = protocol_failed(), failure = .Invalid_Chunk},
@@ -581,7 +581,7 @@ h1_client_refuses_trailers :: proc(t: ^testing.T) {
 		{"content-length", -1, {{"Content-Length", "1"}}, General_Error.Invalid_Config},
 		{"transfer-encoding", -1, {{"Transfer-Encoding", "chunked"}}, General_Error.Invalid_Config},
 		{"host", -1, {{"host", "example.test"}}, General_Error.Invalid_Config},
-		{"fixed length", 1, {{"X-Checksum", "abc"}}, General_Error.Unsupported},
+		{"fixed length", 1, {{"X-Checksum", "abc"}}, .Unsupported},
 	}
 	for test in cases {
 		c := new(Client, runtime.heap_allocator())
@@ -899,8 +899,8 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	}
 	script: Server_Script
 	run_client(t, c, &script)
-	testing.expect_value(t, c.error, General_Error.Capacity)
-	testing.expect_value(t, c.begun_failure, General_Error.Capacity)
+	testing.expect_value(t, c.error, .Capacity)
+	testing.expect_value(t, c.begun_failure, .Capacity)
 	testing.expect_value(t, c.begun_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
@@ -921,7 +921,7 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		{"chunked GET", {method = .GET, url = "http://example.test/"}, -1, "", General_Error.Invalid_Config, .Invalid_Method},
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", General_Error.Invalid_Config, nil},
 		{"reserved field", {url = "http://example.test/", headers = {{"Connection", "x"}}}, 0, "", General_Error.Invalid_Config, .Reserved_Header},
-		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", General_Error.Wrong_Phase, nil},
+		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Wrong_Phase, nil},
 		// A WebSocket URL parses, but it is no plain request (http.url_is_websocket).
 		{"ws URL", {url = "ws://example.test/"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
 		{"wss URL", {url = "WSS://example.test/chat"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
@@ -942,9 +942,9 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 	// Calls on an exchange that never began refuse.
 	x: H1_Exchange
 	_, error := h1_exchange_write(&x, {1})
-	testing.expect_value(t, error, General_Error.Not_Initialized)
-	testing.expect_value(t, h1_exchange_finish(&x), General_Error.Not_Initialized)
-	testing.expect_value(t, h1_exchange_finish(&x, {{"A", "b"}}), General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
+	testing.expect_value(t, h1_exchange_finish(&x), .Not_Initialized)
+	testing.expect_value(t, h1_exchange_finish(&x, {{"A", "b"}}), .Not_Initialized)
 	testing.expect(t, !h1_exchange_reusable(&x))
 	detached, done := h1_exchange_detach(&x)
 	testing.expect(t, !done && detached.stream == nil && detached.prefetched == nil)
@@ -1092,7 +1092,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		} else {
 			// A body over max_decoded_bytes is a bound reached; a corrupt one
 			// is invalid peer data.
-			want := Error(General_Error.Capacity) if test.name == "decoded limit" else protocol_failed()
+			want := Error(.Capacity) if test.name == "decoded limit" else protocol_failed()
 			testing.expectf(t, c.error == want, "%s: error %v", test.name, c.error)
 		}
 	}

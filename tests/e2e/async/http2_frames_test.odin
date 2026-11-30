@@ -254,7 +254,7 @@ h2_client_facade_fills_data_frames :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 
 	log.infof("client facade: %d DATA frames (and %d empty) for %d bytes, the largest %d", sink.count.frames, sink.count.empty, sink.count.bytes, sink.count.largest)
-	testing.expectf(t, fetch.done && fetch.error.kind == .None, "the upload: %v %v", fetch.error, fetch.failure)
+	testing.expectf(t, fetch.done && fetch.error == nil, "the upload: %v %v", fetch.error, fetch.failure)
 	testing.expect_value(t, fetch.status, 200)
 	testing.expect(t, sink.ended, "the upload ended")
 	testing.expect_value(t, sink.count.bytes, H2F_UPLOAD)
@@ -310,13 +310,13 @@ h2f_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	buffer: [16384]u8
 	for {
 		n, error := async.request_body_read(r, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			received^ += n
 			continue
 		case .Pending:
 			return .Waiting
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 		case:
 			return .Done
 		}
@@ -417,7 +417,7 @@ h2f_transfer :: proc(
 	site.app.big = body
 	us_runtime(&r)
 	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
-	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
 		protocols = {.H2},
 		http2     = {
@@ -476,13 +476,13 @@ h2f_transfer :: proc(
 	uc_run(t, &run, &r)
 	get, post := &jobs[0], &jobs[1]
 	if exchanges != .Post {
-		result.got = get.error.kind == .None && get.status == 200 && len(get.received) == len(body)
+		result.got = get.error == nil && get.status == 200 && len(get.received) == len(body)
 		testing.expectf(t, result.got, "GET /big: %v %d, %d bytes (%v)", get.error, get.status, len(get.received), get.failure)
 		result.get = time.tick_diff(get.began, get.ended)
 	}
 	if exchanges != .Get {
 		answer, _ := strconv.parse_int(string(post.received[:]))
-		result.posted = post.error.kind == .None && post.status == 200 && answer == len(body)
+		result.posted = post.error == nil && post.status == 200 && answer == len(body)
 		testing.expectf(t, result.posted, "POST /sink: %v %d, %q (%v)", post.error, post.status, string(post.received[:]), post.failure)
 		result.post = time.tick_diff(post.began, post.ended)
 	}
@@ -587,7 +587,7 @@ h2f_small :: proc(t: ^testing.T, tls: bool) -> time.Duration {
 	site.app.big = body
 	us_runtime(&r)
 	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
-	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
 		protocols = {.H2},
 	}
@@ -616,7 +616,7 @@ h2f_small :: proc(t: ^testing.T, tls: bool) -> time.Duration {
 	uc_run(t, &run, &r)
 	whole := 0
 	for &j in jobs {
-		if j.error.kind == .None && j.status == 200 && len(j.received) == H2F_SMALL {
+		if j.error == nil && j.status == 200 && len(j.received) == H2F_SMALL {
 			whole += 1
 		}
 	}

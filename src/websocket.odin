@@ -1167,7 +1167,7 @@ ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 			if failure == .Message_Oversized || allocation_failed {
 				// Close 1009 either way; the Error tells a limit or a budget
 				// refusal (.Capacity) from out of memory.
-				error: Error = General_Error.Capacity
+				error: Error = .Capacity
 				if allocation_failed {
 					error = ws_allocation_failure(s, allocation, rejected)
 				}

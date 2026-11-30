@@ -217,11 +217,11 @@ serve_peer :: proc(data: rawptr) -> async.Resume_Result {
 			n, error := async.read(p.socket, p.request[p.used:size], p.deadline)
 			p.used += n
 
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Waiting
 			}
 
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 
@@ -266,11 +266,11 @@ serve_peer :: proc(data: rawptr) -> async.Resume_Result {
 			n, error := async.write(p.socket, p.server.header[p.header_at:p.server.header_size], p.deadline)
 			p.header_at += n
 
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Waiting
 			}
 
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 
@@ -282,11 +282,11 @@ serve_peer :: proc(data: rawptr) -> async.Resume_Result {
 		n, error := async.write(p.socket, p.server.payload[p.body_at:], p.deadline)
 		p.body_at += n
 
-		if error.kind == .Pending {
+		if error == .Pending {
 			return .Waiting
 		}
 
-		if error.kind != .None {
+		if error != nil {
 			return .Done
 		}
 
@@ -312,11 +312,11 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 	for _ in 0 ..< 32 {
 		fd, error := async.accept(s.listener)
 
-		if error.kind == .Pending {
+		if error == .Pending {
 			return .Waiting
 		}
 
-		if error.kind != .None {
+		if error != nil {
 			return .Done
 		}
 
@@ -341,7 +341,7 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 			on_done = peer_done,
 		}
 
-		if async.register(&s.runtime, &p.task).kind != .None {
+		if async.register(&s.runtime, &p.task) != nil {
 			net.close(fd)
 			free(p, s.allocator)
 			continue
@@ -349,7 +349,7 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 
 		p.socket, error = async.adopt(&s.runtime, &p.task, fd) // Consumes fd on every path.
 
-		if error.kind != .None {
+		if error != nil {
 			async.unregister(&s.runtime, &p.task)
 			free(p, s.allocator)
 			continue
@@ -364,7 +364,7 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 
 state :: proc(s: ^Server) {
 	snapshot, error := async.runtime_snapshot(&s.runtime)
-	assert(error.kind == .None)
+	assert(error == nil)
 	sync.lock(&s.counter.mu)
 	live, peak := s.counter.live, s.counter.peak
 	sync.unlock(&s.counter.mu)
@@ -389,7 +389,7 @@ growth :: proc(s: ^Server) {
 	error, m := async.reserve_measured(&s.runtime, {tasks = 67, io = 65})
 	fmt.printf(
 		"growth {{\"runtime\":\"odin\",\"applicable\":true,\"error\":\"%v\",\"before\":{{\"tasks\":%d,\"io\":%d}},\"after\":{{\"tasks\":%d,\"io\":%d}},\"metrics\":{{\"changed\":%v,\"reactor_wait_ns\":%d,\"scheduler_wait_ns\":%d,\"both_locked_ns\":%d,\"allocation_ns\":%d,\"copy_commit_ns\":%d,\"free_ns\":%d,\"total_ns\":%d,\"copied_ready_bytes\":%d,\"copied_io_bytes\":%d,\"copied_free_index_bytes\":%d,\"initialized_io_slots\":%d,\"initialized_free_indices\":%d}}}}\n",
-		error.kind,
+		error,
 		m.before.tasks,
 		m.before.io,
 		m.after.tasks,
@@ -464,22 +464,22 @@ main :: proc() {
 		),
 	)
 	assert(
-		async.init(&s.runtime, {workers = workers, task_capacity = capacity + workers + 1, io_capacity = capacity + 1, allocator = allocator}).kind ==
-		.None,
+		async.init(&s.runtime, {workers = workers, task_capacity = capacity + workers + 1, io_capacity = capacity + 1, allocator = allocator}) ==
+		nil,
 	)
 	s.task = {
 		data   = &s,
 		resume = accept_peers,
 	}
 
-	assert(async.register(&s.runtime, &s.task).kind == .None)
+	assert(async.register(&s.runtime, &s.task) == nil)
 	socket, error := async.listen(&s.runtime, &s.task, {net.IP4_Loopback, 0}, backlog = 128)
-	assert(error.kind == .None)
+	assert(error == nil)
 	s.listener = socket
 	endpoint, bound := async.bound_endpoint(socket)
-	assert(bound.kind == .None)
+	assert(bound == nil)
 	_ = async.wake(&s.runtime, &s.task)
-	assert(async.start(&s.runtime).kind == .None)
+	assert(async.start(&s.runtime) == nil)
 	fmt.printf(
 		"ready {{\"runtime\":\"odin\",\"port\":%d,\"protocol\":\"%s\",\"payload\":%d,\"workers\":%d,\"initial_capacity\":%d,\"max_connections\":64}}\n",
 		endpoint.port,
@@ -524,9 +524,9 @@ main :: proc() {
 	}
 
 	async.shutdown(&s.runtime)
-	assert(async.join(&s.runtime).kind == .None)
+	assert(async.join(&s.runtime) == nil)
 	assert(sync.atomic_load(&s.live) == 0)
-	assert(async.destroy(&s.runtime).kind == .None)
+	assert(async.destroy(&s.runtime) == nil)
 	delete(s.payload, allocator)
 	sync.lock(&counter.mu)
 	live := counter.live

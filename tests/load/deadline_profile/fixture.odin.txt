@@ -10,14 +10,14 @@ deadline_growth_profile :: proc(t: ^testing.T) {
 		for cap in ([?]int{64, 1024, 4096, 65536}) {
 			for active in ([?]int{1, 16, cap}) {
 				r: Runtime
-				assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}).kind == .None)
-				assert(reserve(&r, {tasks = 1, io = cap}).kind == .None)
+				assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
+				assert(reserve(&r, {tasks = 1, io = cap}) == nil)
 				task: Task
 				for i in 0 ..< active {
 					slot := &r.reactor.slots[(cap - 1) * i / max(active - 1, 1)]
 					slot.task = &task
 					assert(
-						reactor_wait_locked(&r.reactor, slot, .Read, reactor_now(&r.reactor) + i64(time.Hour)).kind ==
+						reactor_wait_locked(&r.reactor, slot, .Read, reactor_now(&r.reactor) + i64(time.Hour)) ==
 						.Pending,
 					)
 				}
@@ -49,14 +49,14 @@ deadline_growth_profile :: proc(t: ^testing.T) {
 					slot.task = nil
 				}
 				testing.expect_value(t, r.reactor.deadline_waiters, 0)
-				assert(destroy(&r).kind == .None)
+				assert(destroy(&r) == nil)
 			}
 		}
 	}
     // Isolate timer admission/removal cost; no kernel wait is inside this batch.
     for repetition in 0..<3 {
         r:Runtime
-        assert(init(&r,{workers=1,task_capacity=1,io_capacity=1}).kind==.None)
+        assert(init(&r,{workers=1,task_capacity=1,io_capacity=1})==nil)
         task:Task
         slot:=&r.reactor.slots[0];slot.task=&task
         future:=reactor_now(&r.reactor)+i64(time.Hour)
@@ -64,7 +64,7 @@ deadline_growth_profile :: proc(t: ^testing.T) {
         for &sample in samples {
             began:=time.tick_now()
             for _ in 0..<256 {
-                assert(reactor_wait_locked(&r.reactor,slot,.Read,future).kind==.Pending)
+                assert(reactor_wait_locked(&r.reactor,slot,.Read,future)==.Pending)
                 clear_wait_locked(&r.reactor,slot)
             }
             sample=i64(time.tick_since(began))/256
@@ -73,7 +73,7 @@ deadline_growth_profile :: proc(t: ^testing.T) {
         fmt.printfln("CHURN rep=%d p50_ns=%d p95_ns=%d p99_ns=%d",repetition,samples[500],samples[950],samples[990])
         slot.task=nil
         testing.expect_value(t,r.reactor.deadline_waiters,0)
-        assert(destroy(&r).kind==.None)
+        assert(destroy(&r)==nil)
     }
 
 }

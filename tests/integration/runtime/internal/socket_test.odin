@@ -654,7 +654,7 @@ adopt_and_listen_refuse_a_missing_runtime_and_an_unusable_backlog :: proc(t: ^te
 
 	for backlog in ([]int{0, -1, int(max(i32)), int(max(i32)) + 1}) {
 		_, error = listen(&r, &task, {net.IP4_Loopback, 0}, backlog)
-		testing.expect_value(t, error, General_Error.Invalid_Config)
+		testing.expect_value(t, error, .Invalid_Config)
 	}
 }
 
@@ -693,7 +693,7 @@ wait_datagram_arms_both_directions_on_an_owned_datagram_socket :: proc(t: ^testi
 	assert(wait_idle(&r) == nil)
 	testing.expect(t, n.pendings >= 1)
 	testing.expect_value(t, n.timeouts, 1)
-	testing.expect_value(t, n.invalid, General_Error.Invalid_Config)
+	testing.expect_value(t, n.invalid, .Invalid_Config)
 	testing.expect_value(t, n.wrong_kind, General_Error.Invalid_Socket)
 	testing.expect_value(t, n.stream_wrong_kind, General_Error.Invalid_Socket)
 	testing.expect(t, n.writable == nil || n.writable == General_Error.Pending)

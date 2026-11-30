@@ -874,10 +874,10 @@ Dial_Server :: struct {
 dial_server_accept :: proc(s: ^Dial_Server) {
 	socket, _, accept_error := net.accept_tcp(s.listener)
 	assert(accept_error == nil)
-	assert(async.register(&s.r, &s.task).kind == .None)
-	adopted: async.Error
+	assert(async.register(&s.r, &s.task) == nil)
+	adopted: async.Runtime_Error
 	s.socket, adopted = async.adopt(&s.r, &s.task, socket)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(async.wake(&s.r, &s.task))
 }
 
@@ -885,8 +885,8 @@ dial_server_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Dial_Server)p
 	if !s.initialized {
 		s.initialized = true
-		assert(async.connection_init_executor(&s.loop, &s.r, &s.task).kind == .None)
-		assert(async.connection_init_transport(&s.transport, &s.loop, s.socket).kind == .None)
+		assert(async.connection_init_executor(&s.loop, &s.r, &s.task) == nil)
+		assert(async.connection_init_transport(&s.transport, &s.loop, s.socket) == nil)
 		s.certificates[0] = s.store
 		config := tls.Server_Async_Config {
 			certificates      = s.certificates[:],
@@ -965,8 +965,8 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 		on_cancel = dial_server_cancel,
 		on_done = proc(p: rawptr) {sync.post(&(cast(^Dial_Server)p).finished)},
 	}
-	assert(async.init(&server.r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
-	assert(async.start(&server.r).kind == .None)
+	assert(async.init(&server.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	assert(async.start(&server.r) == nil)
 	worker := thread.create_and_start_with_poly_data(server, dial_server_accept)
 
 	pool := new(tls.Cert_Pool)
@@ -1008,10 +1008,10 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	testing.expect(t, server.handshook && server.closed)
 	testing.expect_value(t, server.result, nil)
-	assert(async.wait_idle(&server.r).kind == .None)
+	assert(async.wait_idle(&server.r) == nil)
 	async.shutdown(&server.r)
-	testing.expect_value(t, async.join(&server.r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(&server.r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.join(&server.r), nil)
+	testing.expect_value(t, async.destroy(&server.r), nil)
 	testing.expect_value(t, tls.certificate_close(credentials_store), tls.Certificate_Error.None)
 }
 

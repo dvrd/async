@@ -1369,7 +1369,7 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 	c.udp_hold_peer = target
 	c.udp_hold_eliciting = quic.output_ack_eliciting(c)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	node := Idle_UDP_Node {
 		connection = c,
 		peer       = target,
@@ -1382,11 +1382,11 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 			return .Done
 		},
 	}
-	assert(async.register(&r, &owner).kind == .None)
+	assert(async.register(&r, &owner) == nil)
 	socket, se := rt.bind_udp(&r, &owner, {net.IP4_Loopback, 0})
-	assert(se.kind == .None)
+	assert(se == nil)
 	node.socket = socket
-	assert(async.wake(&r, &owner) && async.start(&r).kind == .None && async.wait_idle(&r).kind == .None)
+	assert(async.wake(&r, &owner) && async.start(&r) == nil && async.wait_idle(&r) == nil)
 	fmt.printf(
 		"IDLE_PENDING sent=%d cause=%v expired=%v hold=%d activity=%d\n",
 		node.sent,
@@ -1403,7 +1403,7 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 		got == 0 && (cause == .Would_Block || cause == .Timeout),
 		"expired retained output reached the kernel",
 	)
-	assert(async.destroy(&r).kind == .None)
+	assert(async.destroy(&r) == nil)
 }
 
 @(test)

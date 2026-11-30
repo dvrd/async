@@ -50,10 +50,10 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 				continue
 			}
 			n, error := async.stream_write(&p.stream, p.payload[p.sent:], {})
-			if error.kind == .Pending {
+			if error == .Pending {
 				return peer_wait(p, false, true), false
 			}
-			if error.kind != .None {
+			if error != nil {
 				return peer_fail(p, error), false
 			}
 			p.sent += n
@@ -61,10 +61,10 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 		case 2:
 			// Armed until input is there, then not idle.
 			error := async.stream_wait(&p.stream, true, false, {})
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Waiting, false
 			}
-			if error.kind != .None {
+			if error != nil {
 				return peer_fail(p, error), false
 			}
 			probe.unread = !async.stream_idle(&p.stream)
@@ -76,10 +76,10 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 			into := p.back[:] if p.client else p.buffer[:]
 			if count^ < ECHO_BYTES {
 				n, error := async.stream_read(&p.stream, into[count^:ECHO_BYTES], {})
-				if error.kind == .Pending {
+				if error == .Pending {
 					return peer_wait(p, true, false), false
 				}
-				if error.kind != .None {
+				if error != nil {
 					return peer_fail(p, error), false
 				}
 				count^ += n

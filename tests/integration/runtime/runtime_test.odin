@@ -13,7 +13,7 @@ import rt "shared:async/runtime"
 @(test)
 tasks_coalesce_wakes_yield_fairly_and_release_capacity :: proc(t: ^testing.T) {
 	r: async.Runtime
-	testing.expect_value(t, async.init(&r, {workers = 1, task_capacity = 2, io_capacity = 0}).kind, .None)
+	testing.expect_value(t, async.init(&r, {workers = 1, task_capacity = 2, io_capacity = 0}), nil)
 	defer async.destroy(&r)
 	State :: struct {
 		calls: int,
@@ -32,7 +32,7 @@ tasks_coalesce_wakes_yield_fairly_and_release_capacity :: proc(t: ^testing.T) {
 			},
 		}
 
-		testing.expect_value(t, async.register(&r, &task).kind, .None)
+		testing.expect_value(t, async.register(&r, &task), nil)
 		for _ in 0 ..< 100 {
 			testing.expect(t, async.wake(&r, &task))
 		}
@@ -42,19 +42,19 @@ tasks_coalesce_wakes_yield_fairly_and_release_capacity :: proc(t: ^testing.T) {
 		resume = tasks[0].resume,
 	}
 
-	testing.expect_value(t, async.register(&r, &extra).kind, .Capacity)
-	testing.expect_value(t, async.start(&r).kind, .None)
-	testing.expect_value(t, async.wait_idle(&r).kind, .None)
+	testing.expect_value(t, async.register(&r, &extra), .Capacity)
+	testing.expect_value(t, async.start(&r), nil)
+	testing.expect_value(t, async.wait_idle(&r), nil)
 
 	for &task, i in tasks {
 		testing.expect_value(t, states[i].calls, 100)
 		state, err := async.task_state(&r, &task)
-		testing.expect_value(t, err.kind, .None)
+		testing.expect_value(t, err, nil)
 		testing.expect_value(t, state, .Done)
-		testing.expect_value(t, async.unregister(&r, &task).kind, .None)
+		testing.expect_value(t, async.unregister(&r, &task), nil)
 	}
 
-	testing.expect_value(t, async.register(&r, &extra).kind, .None)
+	testing.expect_value(t, async.register(&r, &extra), nil)
 	async.unregister(&r, &extra)
 }
 
@@ -100,11 +100,11 @@ concurrent_wakes_never_overlap_a_task :: proc(t: ^testing.T) {
 			}
 		})
 	}
-	testing.expect_value(t, async.reserve(&r, {32, 0}).kind, .None)
+	testing.expect_value(t, async.reserve(&r, {32, 0}), nil)
 	for h in handles {
 		thread.destroy(h)
 	}
-	testing.expect_value(t, async.unregister(&r, &task).kind, .Task_Busy)
+	testing.expect_value(t, async.unregister(&r, &task), .Task_Busy)
 	sync.post(&v.release)
 	async.wait_idle(&r)
 	testing.expect_value(t, v.calls, 2)
@@ -137,7 +137,7 @@ cancel_waiting_task_invokes_cleanup_once_without_resuming :: proc(t: ^testing.T)
 	async.wait_idle(&r)
 	testing.expect_value(t, v.calls, 1)
 	testing.expect_value(t, v.done, 1)
-	testing.expect_value(t, async.cancel(&r, &task).kind, .Not_Registered)
+	testing.expect_value(t, async.cancel(&r, &task), .Not_Registered)
 }
 
 @(test)
@@ -148,7 +148,7 @@ run_uses_the_calling_thread_and_shutdown_cannot_self_join :: proc(t: ^testing.T)
 	State :: struct {
 		r:          ^async.Runtime,
 		thread_id:  int,
-		join_error: async.Error_Kind,
+		join_error: async.Runtime_Error,
 	}
 
 	v := State {
@@ -161,13 +161,13 @@ run_uses_the_calling_thread_and_shutdown_cannot_self_join :: proc(t: ^testing.T)
 			v := cast(^State)p
 			v.thread_id = sync.current_thread_id()
 			async.shutdown(v.r)
-			v.join_error = async.join(v.r).kind
+			v.join_error = async.join(v.r)
 			return .Done
 		},
 	}
 
 	async.spawn(&r, &task)
-	testing.expect_value(t, async.run(&r).kind, .None)
+	testing.expect_value(t, async.run(&r), nil)
 	testing.expect_value(t, v.thread_id, sync.current_thread_id())
 	testing.expect_value(t, v.join_error, .Would_Deadlock)
 }
@@ -184,9 +184,9 @@ destroy_before_start_disposes_registered_tasks :: proc(t: ^testing.T) {
 	}
 
 	async.spawn(&r, &task)
-	testing.expect_value(t, async.destroy(&r).kind, .None)
+	testing.expect_value(t, async.destroy(&r), nil)
 	testing.expect_value(t, done, 1)
-	testing.expect_value(t, async.destroy(&r).kind, .Not_Initialized)
+	testing.expect_value(t, async.destroy(&r), .Not_Initialized)
 }
 
 @(test)
@@ -194,9 +194,9 @@ allocation_failure_returns_an_error_and_runtime_can_be_retried :: proc(t: ^testi
 	allocator := runtime.nil_allocator()
 	r: async.Runtime
 	err := async.init(&r, {workers = 1, task_capacity = 4, io_capacity = 0, allocator = allocator})
-	testing.expect_value(t, err.kind, .Allocation_Failed)
-	testing.expect_value(t, async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind, .None)
-	testing.expect_value(t, async.destroy(&r).kind, .None)
+	testing.expect_value(t, err, .Out_Of_Memory)
+	testing.expect_value(t, async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}), nil)
+	testing.expect_value(t, async.destroy(&r), nil)
 }
 
 @(test)
@@ -206,7 +206,7 @@ cleanup_cannot_join_or_destroy_its_own_worker :: proc(t: ^testing.T) {
 	defer async.destroy(&r)
 	State :: struct {
 		r:                                     ^async.Runtime,
-		join_error, idle_error, destroy_error: async.Error_Kind,
+		join_error, idle_error, destroy_error: async.Runtime_Error,
 	}
 
 	v := State {
@@ -218,9 +218,9 @@ cleanup_cannot_join_or_destroy_its_own_worker :: proc(t: ^testing.T) {
 		resume = proc(_: rawptr) -> async.Resume_Result {return .Done},
 		on_done = proc(p: rawptr) {
 			v := cast(^State)p
-			v.join_error = async.join(v.r).kind
-			v.idle_error = async.wait_idle(v.r).kind
-			v.destroy_error = async.destroy(v.r).kind
+			v.join_error = async.join(v.r)
+			v.idle_error = async.wait_idle(v.r)
+			v.destroy_error = async.destroy(v.r)
 		},
 	}
 
@@ -269,7 +269,7 @@ destroy_before_start_closes_admission_and_rejects_reentrant_cleanup_waits :: pro
 	State :: struct {
 		r:                                         ^async.Runtime,
 		extra:                                     async.Task,
-		register_error, join_error, destroy_error: async.Error_Kind,
+		register_error, join_error, destroy_error: async.Runtime_Error,
 	}
 
 	v := State {
@@ -282,17 +282,17 @@ destroy_before_start_closes_admission_and_rejects_reentrant_cleanup_waits :: pro
 		resume = proc(_: rawptr) -> async.Resume_Result {return .Done},
 		on_done = proc(p: rawptr) {
 			v := cast(^State)p
-			v.register_error = async.register(v.r, &v.extra).kind
-			v.join_error = async.join(v.r).kind
+			v.register_error = async.register(v.r, &v.extra)
+			v.join_error = async.join(v.r)
 			// Only attempt reentrant destruction once admission is correctly closed.
 			if v.register_error == .Stopping {
-				v.destroy_error = async.destroy(v.r).kind
+				v.destroy_error = async.destroy(v.r)
 			}
 		},
 	}
 
 	async.register(&r, &task)
-	testing.expect_value(t, async.destroy(&r).kind, .None)
+	testing.expect_value(t, async.destroy(&r), nil)
 	testing.expect_value(t, v.register_error, .Stopping)
 	testing.expect_value(t, v.join_error, .Would_Deadlock)
 	testing.expect_value(t, v.destroy_error, .Would_Deadlock)
@@ -307,7 +307,7 @@ Affinity_Probe :: struct {
 affinity_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Affinity_Probe)p
 	id, error := async.pin_current_task()
-	assert(error.kind == .None && async.is_current_task(&s.task))
+	assert(error == nil && async.is_current_task(&s.task))
 
 	if s.owner == 0 {
 		s.owner = id
@@ -342,9 +342,9 @@ affinity_probe_done :: proc(p: rawptr) {
 affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	_, error := async.pin_current_task()
-	testing.expect_value(t, error.kind, .Wrong_Task)
+	testing.expect_value(t, error, .Wrong_Task)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 4, task_capacity = 4, io_capacity = 0}).kind == .None)
+	assert(async.init(&r, {workers = 4, task_capacity = 4, io_capacity = 0}) == nil)
 	defer async.destroy(&r)
 	entered, release: sync.Sema
 	states: [4]Affinity_Probe
@@ -357,18 +357,18 @@ affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: p
 			on_done = affinity_probe_done,
 		}
 
-		assert(async.spawn(&r, &s.task).kind == .None)
+		assert(async.spawn(&r, &s.task) == nil)
 	}
 
-	assert(async.start(&r).kind == .None)
+	assert(async.start(&r) == nil)
 	for _ in states {
 		assert(sync.sema_wait_with_timeout(&entered, 2 * time.Second))
 	}
-	assert(async.reserve(&r, {tasks = 16, io = 0}).kind == .None)
+	assert(async.reserve(&r, {tasks = 16, io = 0}) == nil)
 	for _ in states {
 		sync.post(&release)
 	}
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 
 	for s, i in states {
 		testing.expect_value(t, s.calls, 100)
@@ -384,7 +384,7 @@ affinity_pins_whole_tasks_to_four_existing_workers_across_yields_and_growth :: p
 affinity_cancel_during_callback_drains_on_owner_before_done :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 0}) == nil)
 	defer async.destroy(&r)
 	entered, release: sync.Sema
 	s := Affinity_Probe {
@@ -399,13 +399,13 @@ affinity_cancel_during_callback_drains_on_owner_before_done :: proc(t: ^testing.
 		on_done   = affinity_probe_done,
 	}
 
-	assert(async.spawn(&r, &s.task).kind == .None)
-	assert(async.start(&r).kind == .None)
+	assert(async.spawn(&r, &s.task) == nil)
+	assert(async.start(&r) == nil)
 	assert(sync.sema_wait_with_timeout(&entered, 2 * time.Second))
-	assert(async.cancel(&r, &s.task).kind == .None)
-	assert(async.cancel(&r, &s.task).kind == .None)
+	assert(async.cancel(&r, &s.task) == nil)
+	assert(async.cancel(&r, &s.task) == nil)
 	sync.post(&release)
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	testing.expect_value(t, s.calls, 1)
 	testing.expect_value(t, s.cancels, 3)
 	testing.expect_value(t, s.done, 1)
@@ -415,7 +415,7 @@ affinity_cancel_during_callback_drains_on_owner_before_done :: proc(t: ^testing.
 @(test)
 affinity_shutdown_drains_parked_owner_without_an_extra_worker :: proc(t: ^testing.T) {
 	r: async.Runtime
-	assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 0}) == nil)
 	defer async.destroy(&r)
 	s: Affinity_Probe
 	s.task = {
@@ -430,11 +430,11 @@ affinity_shutdown_drains_parked_owner_without_an_extra_worker :: proc(t: ^testin
 		},
 	}
 
-	assert(async.spawn(&r, &s.task).kind == .None)
-	assert(async.start(&r).kind == .None)
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.spawn(&r, &s.task) == nil)
+	assert(async.start(&r) == nil)
+	assert(async.wait_idle(&r) == nil)
 	async.shutdown(&r)
-	assert(async.join(&r).kind == .None)
+	assert(async.join(&r) == nil)
 	testing.expect_value(t, s.calls, 1)
 	testing.expect_value(t, s.cancels, 3)
 	testing.expect_value(t, s.done, 1)
@@ -461,7 +461,7 @@ poller_timer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if p.timer_calls == 1 {
 		p.armed = time.tick_now()
 		p.deadline = async.deadline_after(&p.r, POLLER_TIMER)
-		assert(async.sleep_until(&p.r, p.deadline).kind == .Pending)
+		assert(async.sleep_until(&p.r, p.deadline) == .Pending)
 		return .Waiting
 	}
 
@@ -488,7 +488,7 @@ poller_slow_resume :: proc(data: rawptr) -> async.Resume_Result {
 poller_ready_after :: proc(p: ^Poller_Probe, limit: time.Duration) -> (time.Duration, bool) {
 	for time.tick_since(p.armed) < limit {
 		state, error := async.task_state(&p.r, &p.timer)
-		assert(error.kind == .None)
+		assert(error == nil)
 		if state == .Queued {
 			return time.tick_since(p.armed), true
 		}
@@ -508,7 +508,7 @@ poller_run :: proc(t: ^testing.T, dedicated: bool) {
 		dedicated_poller = dedicated,
 	}
 
-	assert(async.init(&p.r, config).kind == .None)
+	assert(async.init(&p.r, config) == nil)
 	p.timer = {
 		data   = p,
 		resume = poller_timer_resume,
@@ -520,9 +520,9 @@ poller_run :: proc(t: ^testing.T, dedicated: bool) {
 	}
 
 	// FIFO on one worker: B arms its timer, then A blocks the worker.
-	assert(async.spawn(&p.r, &p.timer).kind == .None)
-	assert(async.spawn(&p.r, &p.slow).kind == .None)
-	assert(async.start(&p.r).kind == .None)
+	assert(async.spawn(&p.r, &p.timer) == nil)
+	assert(async.spawn(&p.r, &p.slow) == nil)
+	assert(async.start(&p.r) == nil)
 	assert(sync.sema_wait_with_timeout(&p.entered, 2 * time.Second))
 
 	if dedicated {
@@ -539,15 +539,15 @@ poller_run :: proc(t: ^testing.T, dedicated: bool) {
 
 	// wait_idle does not cover a task that is still waiting for its timer.
 	assert(sync.sema_wait_with_timeout(&p.finished, 5 * time.Second))
-	assert(async.wait_idle(&p.r).kind == .None)
+	assert(async.wait_idle(&p.r) == nil)
 	testing.expect_value(t, intrinsics.atomic_load(&p.completed), 2)
 	testing.expect_value(t, p.timer_calls, 2)
 	// Ready is not running: B still needed the worker that A held.
 	testing.expect(t, time.tick_diff(p.left, p.resumed) >= 0)
 	testing.expect(t, time.tick_diff(p.armed, p.resumed) >= POLLER_CALLBACK - 50 * time.Millisecond)
 	async.shutdown(&p.r)
-	testing.expect_value(t, async.join(&p.r).kind, .None)
-	testing.expect_value(t, async.destroy(&p.r).kind, .None)
+	testing.expect_value(t, async.join(&p.r), nil)
+	testing.expect_value(t, async.destroy(&p.r), nil)
 }
 
 @(test)
@@ -579,7 +579,7 @@ dedicated_poller_starts_and_stops_with_background_and_foreground_workers :: proc
 		p := new(Poller_Echo)
 		defer free(p)
 		assert(
-			async.init(&p.r, {workers = 3, task_capacity = 1, io_capacity = 4, dedicated_poller = true}).kind == .None,
+			async.init(&p.r, {workers = 3, task_capacity = 1, io_capacity = 4, dedicated_poller = true}) == nil,
 		)
 		p.task = {
 			data = p,
@@ -589,7 +589,7 @@ dedicated_poller_starts_and_stops_with_background_and_foreground_workers :: proc
 
 				if p.runs <= 20 {
 					error := async.sleep_until(&p.r, async.deadline_after(&p.r, time.Millisecond))
-					return .Waiting if error.kind == .Pending else .Yield
+					return .Waiting if error == .Pending else .Yield
 				}
 
 				// Stop before reporting: the test joins as soon as it hears.
@@ -600,18 +600,18 @@ dedicated_poller_starts_and_stops_with_background_and_foreground_workers :: proc
 			},
 		}
 
-		assert(async.spawn(&p.r, &p.task).kind == .None)
+		assert(async.spawn(&p.r, &p.task) == nil)
 
 		if foreground {
-			testing.expect_value(t, async.run(&p.r).kind, .None)
+			testing.expect_value(t, async.run(&p.r), nil)
 		} else {
-			assert(async.start(&p.r).kind == .None)
+			assert(async.start(&p.r) == nil)
 			assert(sync.sema_wait_with_timeout(&p.finished, 5 * time.Second))
-			testing.expect_value(t, async.join(&p.r).kind, .None)
+			testing.expect_value(t, async.join(&p.r), nil)
 		}
 
 		testing.expect_value(t, p.runs, 21)
-		testing.expect_value(t, async.destroy(&p.r).kind, .None)
+		testing.expect_value(t, async.destroy(&p.r), nil)
 	}
 }
 
@@ -629,14 +629,14 @@ far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^test
 	testing.set_fail_timeout(t, 10 * time.Second)
 	p := new(Far_Deadline_Probe)
 	defer free(p)
-	assert(async.init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 1}).kind == .None)
+	assert(async.init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
 	p.sleeper = {
 		data = p,
 		resume = proc(data: rawptr) -> async.Resume_Result {
 			p := cast(^Far_Deadline_Probe)data
 			error := async.sleep_until(&p.r, async.deadline_after(&p.r, max(time.Duration)))
 
-			if error.kind == .Pending {
+			if error == .Pending {
 				sync.post(&p.parked)
 				return .Waiting
 			}
@@ -657,7 +657,7 @@ far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^test
 			p.tick_calls += 1
 
 			if p.tick_calls == 1 {
-				assert(async.sleep_until(&p.r, async.deadline_after(&p.r, 20 * time.Millisecond)).kind == .Pending)
+				assert(async.sleep_until(&p.r, async.deadline_after(&p.r, 20 * time.Millisecond)) == .Pending)
 				return .Waiting
 			}
 
@@ -667,22 +667,22 @@ far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^test
 		},
 	}
 
-	assert(async.spawn(&p.r, &p.sleeper).kind == .None)
-	assert(async.start(&p.r).kind == .None)
+	assert(async.spawn(&p.r, &p.sleeper) == nil)
+	assert(async.start(&p.r) == nil)
 	assert(sync.sema_wait_with_timeout(&p.parked, 2 * time.Second))
-	assert(async.wait_idle(&p.r).kind == .None)
+	assert(async.wait_idle(&p.r) == nil)
 
 	// The worker is now in a blocking poll whose timeout is the far deadline.
 	time.sleep(50 * time.Millisecond)
-	testing.expect_value(t, async.spawn(&p.r, &p.tick).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.spawn(&p.r, &p.tick), nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.woke, 2 * time.Second))
 	state, error := async.task_state(&p.r, &p.sleeper)
-	testing.expect_value(t, error.kind, async.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, state, async.Task_State.Waiting)
 	testing.expect(t, !intrinsics.atomic_load(&p.cancelled))
 	async.shutdown(&p.r)
-	testing.expect_value(t, async.join(&p.r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(&p.r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.join(&p.r), nil)
+	testing.expect_value(t, async.destroy(&p.r), nil)
 }
 
 Expiry_Probe :: struct {
@@ -692,7 +692,7 @@ Expiry_Probe :: struct {
 	deadline: async.Deadline,
 	buffer:   [16]u8,
 	phase:    int,
-	results:  [4]async.Error_Kind,
+	results:  [4]async.Runtime_Error,
 	finished: sync.Sema,
 }
 
@@ -702,7 +702,7 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 	testing.set_fail_timeout(t, 10 * time.Second)
 	p := new(Expiry_Probe)
 	defer free(p)
-	assert(async.init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	assert(async.init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	p.task = {
 		data = p,
 		resume = proc(data: rawptr) -> async.Resume_Result {
@@ -711,24 +711,24 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 			if p.phase == 0 {
 				// A deadline that is not from this runtime's clock is refused.
 				_, _, error := rt.receive_udp(p.socket, p.buffer[:], async.Deadline{at = 5})
-				p.results[0] = error.kind
+				p.results[0] = error
 				p.deadline = async.deadline_after(&p.r, 30 * time.Millisecond)
 				p.phase = 1
 			}
 
 			if p.phase == 1 {
 				_, _, error := rt.receive_udp(p.socket, p.buffer[:], p.deadline)
-				if error.kind == .Pending {
+				if error == .Pending {
 					return .Waiting
 				}
-				p.results[1] = error.kind
+				p.results[1] = error
 				p.phase = 2
 			}
 
 			// No datagram ever arrives: with no deadline these can only wait.
 			for index in 2 ..< 4 {
 				_, _, error := rt.receive_udp(p.socket, p.buffer[:])
-				p.results[index] = error.kind
+				p.results[index] = error
 			}
 
 			sync.post(&p.finished)
@@ -737,17 +737,17 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 		},
 	}
 
-	assert(async.register(&p.r, &p.task).kind == .None)
-	bound: async.Error
+	assert(async.register(&p.r, &p.task) == nil)
+	bound: async.Runtime_Error
 	p.socket, bound = rt.bind_udp(&p.r, &p.task, {net.IP4_Loopback, 0})
-	assert(bound.kind == .None)
+	assert(bound == nil)
 	assert(async.wake(&p.r, &p.task))
-	assert(async.start(&p.r).kind == .None)
+	assert(async.start(&p.r) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.finished, 5 * time.Second))
-	assert(async.wait_idle(&p.r).kind == .None)
-	testing.expect_value(t, p.results[0], async.Error_Kind.Invalid_Config)
-	testing.expect_value(t, p.results[1], async.Error_Kind.Timeout)
-	testing.expect_value(t, p.results[2], async.Error_Kind.Pending)
-	testing.expect_value(t, p.results[3], async.Error_Kind.Pending)
-	testing.expect_value(t, async.destroy(&p.r).kind, async.Error_Kind.None)
+	assert(async.wait_idle(&p.r) == nil)
+	testing.expect_value(t, p.results[0], async.General_Error.Invalid_Config)
+	testing.expect_value(t, p.results[1], .Timeout)
+	testing.expect_value(t, p.results[2], .Pending)
+	testing.expect_value(t, p.results[3], .Pending)
+	testing.expect_value(t, async.destroy(&p.r), nil)
 }

@@ -67,14 +67,14 @@ handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: rawptr)
 	}
 	if !q.responded {
 		q.responded = true
-		assert(async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()).kind == .None)
-		assert(async.exchange_respond(&q.x, http.Response_Head{status = 200, content_length = 2}).kind == .None)
-		assert(async.h3_respond(l, request.id, &q.x).kind == .None)
+		assert(async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()) == nil)
+		assert(async.exchange_respond(&q.x, http.Response_Head{status = 200, content_length = 2}) == nil)
+		assert(async.h3_respond(l, request.id, &q.x) == nil)
 		chunk, error := async.owned_allocate(2, runtime.heap_allocator())
 		assert(error == nil)
 		copy(chunk.data, "OK")
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
-		assert(async.exchange_finish(&q.x).kind == .None)
+		assert(async.exchange_finish(&q.x) == nil)
 	}
 
 	return .Waiting
@@ -85,11 +85,11 @@ server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !s.begun {
 		s.begun = true
 		s.begin_error = async.h3_listener_begin(&s.listener, &s.task, s.config, handler, s)
-		if s.begin_error.kind == .None {
+		if s.begin_error == nil {
 			s.port = async.h3_listener_port(&s.listener)
 		}
 		sync.post(&s.ready)
-		if s.begin_error.kind != .None {
+		if s.begin_error != nil {
 			return .Done
 		}
 	}
@@ -172,17 +172,17 @@ server :: proc(directory, scenario: string) {
 	}
 
 	r := &state.runtime
-	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}) == nil)
+	assert(async.start(r) == nil)
 	state.task = {
 		data    = state,
 		resume  = server_resume,
 		on_done = server_done,
 	}
-	assert(async.register(r, &state.task).kind == .None)
+	assert(async.register(r, &state.task) == nil)
 	assert(async.wake(r, &state.task))
 	assert(sync.sema_wait_with_timeout(&state.ready, 10 * time.Second))
-	assert(state.begin_error.kind == .None && state.port > 0)
+	assert(state.begin_error == nil && state.port > 0)
 	fmt.printf("READY 127.0.0.1:%d\n", state.port)
 	until := time.tick_add(time.tick_now(), 20 * time.Second)
 	for sync.atomic_load(&state.calls) < state.expected && time.tick_diff(time.tick_now(), until) > 0 {
@@ -191,10 +191,10 @@ server :: proc(directory, scenario: string) {
 	intrinsics.atomic_store(&state.stop, true)
 	async.h3_listener_wake(&state.listener)
 	assert(sync.sema_wait_with_timeout(&state.done, 10 * time.Second))
-	assert(async.wait_idle(r).kind == .None)
+	assert(async.wait_idle(r) == nil)
 	async.shutdown(r)
-	assert(async.join(r).kind == .None)
-	assert(async.destroy(r).kind == .None)
+	assert(async.join(r) == nil)
+	assert(async.destroy(r) == nil)
 	fmt.printf("RESULT calls=%d early=%d normal=%d\n", state.calls, state.early_calls, state.normal_calls)
 	assert(state.calls == state.expected)
 	if scenario == "accepted" ||

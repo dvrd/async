@@ -455,7 +455,7 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 		return 0, error
 	}
 	if c._phase != .Request {
-		return 0, General_Error.Closed if c._phase == .Closed else General_Error.Wrong_Phase
+		return 0, General_Error.Closed if c._phase == .Closed else .Wrong_Phase
 	}
 	if c._body_error != nil {
 		return 0, c._body_error
@@ -566,7 +566,7 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 		return General_Error.Invalid_Config
 	}
 	if c._phase != .Request || c._responded {
-		return General_Error.Closed if c._phase == .Closed else General_Error.Wrong_Phase
+		return General_Error.Closed if c._phase == .Closed else .Wrong_Phase
 	}
 	head, committed := exchange_head(x)
 	if !committed {
@@ -617,7 +617,7 @@ h1_request_body_min_rate :: proc(c: ^H1_Server, rate: int) -> Error {
 		return error
 	}
 	if c._phase != .Request {
-		return General_Error.Closed if c._phase == .Closed else General_Error.Wrong_Phase
+		return General_Error.Closed if c._phase == .Closed else .Wrong_Phase
 	}
 	c._read_rate = rate
 
@@ -639,7 +639,7 @@ h1_response_min_rate :: proc(c: ^H1_Server, rate: int) -> Error {
 		return error
 	}
 	if c._phase != .Request {
-		return General_Error.Closed if c._phase == .Closed else General_Error.Wrong_Phase
+		return General_Error.Closed if c._phase == .Closed else .Wrong_Phase
 	}
 	c._write_rate = rate
 
@@ -659,7 +659,7 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 		return error
 	}
 	if c._phase != .Request || c._responded {
-		return General_Error.Closed if c._phase == .Closed else General_Error.Wrong_Phase
+		return General_Error.Closed if c._phase == .Closed else .Wrong_Phase
 	}
 	if c._request.upgrade == "" || !c._body_done {
 		return .Wrong_Phase
@@ -756,7 +756,7 @@ h1_request_defer :: proc(c: ^H1_Server) -> (Deferred_Producer, Error) {
 		return {}, error
 	}
 	if c._phase != .Request {
-		return {}, General_Error.Closed if c._phase == .Closed else General_Error.Wrong_Phase
+		return {}, General_Error.Closed if c._phase == .Closed else .Wrong_Phase
 	}
 	if !c._deferred_on {
 		if begun := deferred_begin(&c._deferred, c._runtime, c._task); begun != nil {
@@ -962,7 +962,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	head, status := v1.request_head_decode_framed(raw, headers, true)
 	if status != .None {
 		// Too many headers is a bound reached; anything else the peer's head.
-		error := Error(General_Error.Capacity) if status == .Request_Header_Fields_Too_Large else protocol_failed()
+		error := Error(.Capacity) if status == .Request_Header_Fields_Too_Large else protocol_failed()
 		h1_answer(c, status, error, .Invalid_Header)
 		return
 	}
@@ -1054,7 +1054,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			// The handler finished without a response: the body's failure if one
 			// ended it, else a handler that never answered.
 			status := c._body_status if c._body_status != .None else .Internal_Server_Error
-			cause := c._body_error if c._body_error != nil else Error(General_Error.Wrong_Phase)
+			cause := c._body_error if c._body_error != nil else Error(.Wrong_Phase)
 			h1_answer(c, status, cause, c._failure if c._failure != nil else .Invalid_Config)
 			return .Yield, true
 		}

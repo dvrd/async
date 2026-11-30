@@ -43,7 +43,7 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 
 	for _ in 0 ..< 64 {
 		runtime := new(async.Runtime, rt.heap_allocator())
-		assert(async.init(runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+		assert(async.init(runtime, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 		finished: sync.Sema
 		owner := new(Owner, rt.heap_allocator())
 		owner.finished = &finished
@@ -53,7 +53,7 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 			on_done = finish,
 		}
 
-		assert(async.spawn(runtime, &owner.task).kind == .None)
+		assert(async.spawn(runtime, &owner.task) == nil)
 		s, ok := async.signal_create(runtime, &owner.task)
 		assert(ok)
 		owner.signal = s
@@ -69,9 +69,9 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 			thread.yield()
 		}
 
-		assert(async.start(runtime).kind == .None)
+		assert(async.start(runtime) == nil)
 		assert(sync.sema_wait_with_timeout(&finished, time.Second))
-		assert(async.destroy(runtime).kind == .None)
+		assert(async.destroy(runtime) == nil)
 		free(runtime, rt.heap_allocator())
 		// Producer is still running after both allocations are truly freed.
 		for _ in 0 ..< 32 {
@@ -105,24 +105,24 @@ suspend_after_wake :: proc(p: rawptr) -> async.Resume_Result {
 @(test)
 wake_before_waiting_is_coalesced_without_losing_delivery :: proc(t: ^testing.T) {
 	runtime: async.Runtime
-	assert(async.init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(async.init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	owner: Suspending
 	task := async.Task {
 		data   = &owner,
 		resume = suspend_after_wake,
 	}
 
-	assert(async.spawn(&runtime, &task).kind == .None)
+	assert(async.spawn(&runtime, &task) == nil)
 	s, ok := async.signal_create(&runtime, &task)
 	assert(ok)
 	owner.signal = s
-	assert(async.start(&runtime).kind == .None)
-	assert(async.wait_idle(&runtime).kind == .None)
+	assert(async.start(&runtime) == nil)
+	assert(async.wait_idle(&runtime) == nil)
 	testing.expect_value(t, owner.calls, 2)
 	async.signal_detach(s)
 	async.signal_detach(s)
 	testing.expect(t, !async.signal_wake(s))
-	assert(async.destroy(&runtime).kind == .None)
+	assert(async.destroy(&runtime) == nil)
 	async.signal_release(&s)
 	async.signal_release(&s)
 	testing.expect(t, !async.signal_wake(s))

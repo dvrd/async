@@ -83,15 +83,15 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	h1_exchange_refused(x, .Closed)
 	testing.expect_value(t, x._budget_failure, budget.Scope_Error.Limit_Exceeded)
 	first := h1_exchange_fail(x, .Capacity, .Body_Oversized)
-	testing.expect_value(t, first, General_Error.Capacity)
+	testing.expect_value(t, first, .Capacity)
 	again := h1_exchange_fail(x, General_Error.Peer_Closed, .IO_Failed)
-	testing.expect_value(t, again, General_Error.Capacity)
+	testing.expect_value(t, again, .Capacity)
 	testing.expect(t, !x._reuse, "a failed exchange is not reusable")
 	h1_exchange_cancel(x)
 	// The cause is the budget's refusal behind the .Capacity and the
 	// Body_Oversized the exchange recorded.
 	testing.expect_value(t, h1_exchange_failure(x), budget.Scope_Error.Limit_Exceeded)
-	testing.expect_value(t, x._error, General_Error.Capacity)
+	testing.expect_value(t, x._error, .Capacity)
 	testing.expect_value(t, x._failure, http.HTTP_Error.Body_Oversized)
 
 	// A refusal after the failure is not recorded.

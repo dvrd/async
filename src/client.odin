@@ -1485,7 +1485,7 @@ client_dial_step :: proc(
 			conn.state = .Idle
 			return .Yield, true
 		} else {
-			error = General_Error.Unsupported
+			error = .Unsupported
 		}
 	}
 	// The dial failed: the requests waiting for it fail too, unless another

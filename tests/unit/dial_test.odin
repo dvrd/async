@@ -81,12 +81,12 @@ address_public_only_refuses_internal_addresses :: proc(t: ^testing.T) {
 @(test)
 dns_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_dns({status = .Success}), nil)
-	testing.expect_value(t, error_from_dns({status = .Timeout}), General_Error.Timeout)
+	testing.expect_value(t, error_from_dns({status = .Timeout}), .Timeout)
 	testing.expect_value(t, error_from_dns({status = .Cancelled}), General_Error.Cancelled)
 	testing.expect_value(t, error_from_dns({status = .Invalid_Config}), General_Error.Invalid_Config)
 	// Every query slot taken: a bound reached (docs/errors.md, row 7), not the
 	// caller's configuration.
-	testing.expect_value(t, error_from_dns({status = .Busy}), General_Error.Capacity)
+	testing.expect_value(t, error_from_dns({status = .Busy}), .Capacity)
 	missing := error_from_dns({status = .Name_Error})
 	testing.expect_value(t, missing, net.Network_Error(net.Resolve_Error.Unable_To_Resolve))
 	cause := Platform_Error(1)

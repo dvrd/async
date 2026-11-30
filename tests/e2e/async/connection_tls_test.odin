@@ -26,7 +26,7 @@ worker_block_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	if s.calls == 1 {
 		id, error := async.pin_current_task()
-		assert(error.kind == .None)
+		assert(error == nil)
 		s.thread = id
 		sync.post(s.entered)
 		assert(sync.sema_wait_with_timeout(s.gate, 5 * time.Second))
@@ -117,8 +117,8 @@ echo_close_done :: proc(op: ^net.Async_Operation) {
 }
 
 echo_initialize :: proc(s: ^Echo_Session) {
-	assert(async.connection_init_executor(&s.loop, s.r, &s.task).kind == .None)
-	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket).kind == .None)
+	assert(async.connection_init_executor(&s.loop, s.r, &s.task) == nil)
+	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket) == nil)
 	s.server = new(tls.Server_Async_Conn, s.allocator)
 	config := tls.Server_Async_Config {
 		get_certificate      = e2e_certificate,
@@ -298,7 +298,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	credentials := echo_store(allocator)
 	defer tls.certificate_destroy(credentials)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 2, task_capacity = 3, io_capacity = 1}).kind == .None)
+	assert(async.init(&r, {workers = 2, task_capacity = 3, io_capacity = 1}) == nil)
 
 	// One blocker per worker: both stay in their first callback until each has
 	// entered, so they are pinned to different workers.
@@ -312,10 +312,10 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 			resume = worker_block_resume,
 		}
 
-		assert(async.spawn(&r, &b.task).kind == .None)
+		assert(async.spawn(&r, &b.task) == nil)
 	}
 
-	assert(async.start(&r).kind == .None)
+	assert(async.start(&r) == nil)
 
 	for _ in blockers {
 		assert(sync.sema_wait_with_timeout(&entered, 5 * time.Second))
@@ -325,7 +325,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 		sync.post(&gate)
 	}
 
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	testing.expect(t, blockers[0].thread != blockers[1].thread)
 
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -348,16 +348,16 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 		on_done = proc(p: rawptr) {sync.post(&(cast(^Echo_Session)p).finished)},
 	}
 
-	assert(async.register(&r, &s.task).kind == .None)
-	adopted: async.Error
+	assert(async.register(&r, &s.task) == nil)
+	adopted: async.Runtime_Error
 	s.socket, adopted = async.adopt(&r, &s.task, accepted)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(async.wake(&r, &s.task))
 
 	// The connection has been driven once and waits for the client, which has
 	// sent nothing yet. Block the worker that drove it.
 	assert(sync.sema_wait_with_timeout(&s.first_driven, 5 * time.Second))
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	first := s.first_thread
 	other := 0
 
@@ -388,10 +388,10 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	testing.expect_value(t, s.close_thread, other)
 
 	sync.post(&release)
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	async.shutdown(&r)
-	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.join(&r), nil)
+	testing.expect_value(t, async.destroy(&r), nil)
 	testing.expect_value(t, tls.certificate_close(credentials), tls.Certificate_Error.None)
 }
 
@@ -424,7 +424,7 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	credentials := echo_store(context.allocator)
 	defer tls.certificate_destroy(credentials)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
@@ -446,11 +446,11 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 		on_done   = echo_done_after_fault,
 	}
 
-	assert(async.register(&r, &s.task).kind == .None)
-	adopted: async.Error
+	assert(async.register(&r, &s.task) == nil)
+	adopted: async.Runtime_Error
 	s.socket, adopted = async.adopt(&r, &s.task, accepted)
-	assert(adopted.kind == .None)
-	assert(async.start(&r).kind == .None)
+	assert(adopted == nil)
+	assert(async.start(&r) == nil)
 	assert(async.wake(&r, &s.task))
 	assert(sync.sema_wait_with_timeout(&s.first_driven, 5 * time.Second))
 
@@ -479,13 +479,13 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	testing.expect(t, send_error == nil && sent == len(message))
 	received, recv_error := tls.recv(&socket, echoed[:])
 	testing.expect(t, recv_error == nil && string(echoed[:received]) == message)
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 
 	// Break the bridge contract from outside the owning task. The bridge fails
 	// this one connection: no close callback, the task is retired.
 	testing.expect(t, !async.connection_quiescent(&s.loop))
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	testing.expect_value(t, s.fault, async.Connection_Fault.Wrong_Owner)
 	testing.expect_value(t, s.closes, 0)
 	testing.expect(t, s.live_at_fault > 0)
@@ -500,7 +500,7 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	testing.expect(t, recv_error != nil)
 	tls.close(&socket)
 	async.shutdown(&r)
-	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.join(&r), nil)
+	testing.expect_value(t, async.destroy(&r), nil)
 	testing.expect_value(t, tls.certificate_close(credentials), tls.Certificate_Error.None)
 }

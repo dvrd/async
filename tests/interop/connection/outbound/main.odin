@@ -47,7 +47,7 @@ Flow :: struct {
 	dns_at, connect_at, tls_at, auth_at, end_at:           i64,
 	dns_heartbeat_at, tls_heartbeat_at:                    i64,
 	dns_error:                                             async.DNS_Status,
-	connect_error, handoff_error:                          async.Error_Kind,
+	connect_error, handoff_error:                          async.Runtime_Error,
 	// What the handshake reported: nil, or why the peer was not accepted.
 	tls_error:                                             tls.Error,
 	hs_error, request_error:                               Outcome,
@@ -92,9 +92,9 @@ pause_past_budget :: proc(s: ^Flow) -> bool {
 		return false
 	}
 	error := async.sleep_until(&s.r, cutoff)
-	assert(error.kind == .Pending || error.kind == .None)
+	assert(error == .Pending || error == nil)
 
-	return error.kind == .Pending
+	return error == .Pending
 }
 
 finish_dial :: proc(s: ^Flow) -> async.Resume_Result {
@@ -144,7 +144,7 @@ finish_dial :: proc(s: ^Flow) -> async.Resume_Result {
 		return result
 	}
 	s.dns_error = error.status
-	s.connect_error = error.cause.kind
+	s.connect_error = error.cause
 
 	if error.status != .Success {
 		if error.status == .Cancelled {
@@ -233,16 +233,16 @@ wrap :: proc(s: ^Flow) -> bool {
 	error := async.connection_init_executor(&s.loop, &s.r, &s.task, budget)
 	s.tls_at = now(s)
 
-	if error.kind != .None {
-		s.handoff_error = error.kind
-		if error.kind == .Timeout {
+	if error != nil {
+		s.handoff_error = error
+		if error == .Timeout {
 			s.request_error = .Timeout
 		}
-		assert(async.close(s.socket).kind == .None)
+		assert(async.close(s.socket) == nil)
 		return false
 	}
 
-	assert(async.connection_init_transport(&s.transport, &s.loop, s.socket).kind == .None)
+	assert(async.connection_init_transport(&s.transport, &s.loop, s.socket) == nil)
 	name := "wrong.example" if s.mode == "wrong-host" else "localhost"
 	assert(
 		tls.async_client(
@@ -362,7 +362,7 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 				s.dns_error = error.status
 			}
 			if s.connected {
-				assert(async.close(s.socket).kind == .None)
+				assert(async.close(s.socket) == nil)
 			}
 		}
 
@@ -388,7 +388,7 @@ finished :: proc(p: rawptr) {
 }
 
 run :: proc(s: ^Flow) {
-	assert(async.init(&s.r, {workers = 1, task_capacity = 2, io_capacity = 2, allocator = s.allocator}).kind == .None)
+	assert(async.init(&s.r, {workers = 1, task_capacity = 2, io_capacity = 2, allocator = s.allocator}) == nil)
 	s.fds_runtime_before = count_fds()
 	s.task = {
 		data      = s,
@@ -397,14 +397,14 @@ run :: proc(s: ^Flow) {
 		on_done   = finished,
 	}
 
-	assert(async.spawn(&s.r, &s.task).kind == .None)
+	assert(async.spawn(&s.r, &s.task) == nil)
 	s.heartbeat = {
 		data   = s,
 		resume = heartbeat_resume,
 	}
 
-	assert(async.spawn(&s.r, &s.heartbeat).kind == .None)
-	assert(async.start(&s.r).kind == .None)
+	assert(async.spawn(&s.r, &s.heartbeat) == nil)
+	assert(async.start(&s.r) == nil)
 	started := time.tick_now()
 	cancelled := false
 
@@ -412,7 +412,7 @@ run :: proc(s: ^Flow) {
 		signal := intrinsics.atomic_load(&s.signal)
 
 		if !cancelled && ((s.mode == "cancel-dns" && signal == 4) || (s.mode == "cancel-tls" && signal == 3)) {
-			assert(async.cancel(&s.r, &s.task).kind == .None)
+			assert(async.cancel(&s.r, &s.task) == nil)
 			cancelled = true
 		}
 
@@ -420,10 +420,10 @@ run :: proc(s: ^Flow) {
 		thread.yield()
 	}
 
-	assert(async.wait_idle(&s.r).kind == .None)
+	assert(async.wait_idle(&s.r) == nil)
 	s.fds_runtime_after = count_fds()
 	assert(s.fds_runtime_after == s.fds_runtime_before)
-	assert(async.destroy(&s.r).kind == .None)
+	assert(async.destroy(&s.r) == nil)
 	assert(s.heartbeats >= 1 && s.budget == s.original)
 }
 
@@ -507,7 +507,7 @@ main :: proc() {
 	s := new(Flow, allocator)
 	s.allocator, s.dns_server[0], s.mode = allocator, server, os.args[3]
 	s.port, s.duration = port, time.Duration(duration) * time.Millisecond
-	assert(async.prepare_dns_ids(s.ids[:]).kind == .None)
+	assert(async.prepare_dns_ids(s.ids[:]) == nil)
 	s.roots = new(tls.Cert_Pool, allocator)
 	assert(tls.cert_pool_parse(s.roots, #load("../../../testdata/credentials/root.pem"), allocator) == nil)
 	s.fds_before = count_fds()

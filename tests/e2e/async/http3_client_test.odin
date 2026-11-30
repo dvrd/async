@@ -30,7 +30,7 @@ H3C_Job :: struct {
 	// Above zero: h3_exchange_cancel once this many body bytes arrived.
 	cancel_after: int,
 	// What h3_exchange_read and h3_exchange_write returned right after it.
-	after_read, after_write: async.Error_Kind,
+	after_read, after_write: async.Error,
 	// Results.
 	status:    int,
 	coding:    async.Coding,
@@ -39,7 +39,10 @@ H3C_Job :: struct {
 	finished:  bool,
 	trailers:  int,
 	on_wire:   bool,
-	failure:   async.H3_Failure,
+	// h3_exchange_failure, h3_exchange_peer_code, h3_exchange_not_processed.
+	failure:       async.Error,
+	peer_code:     u64,
+	not_processed: bool,
 }
 
 H3C_Client :: struct {
@@ -90,6 +93,8 @@ h3c_end_job :: proc(c: ^H3C_Client, j: ^H3C_Job, error: async.Error) {
 	j.error = error
 	j.on_wire, _ = async.h3_exchange_sent(&c.x)
 	j.failure = async.h3_exchange_failure(&c.x)
+	j.peer_code = async.h3_exchange_peer_code(&c.x)
+	j.not_processed = async.h3_exchange_not_processed(&c.x)
 	j.trailers = len(async.h3_exchange_trailers(&c.x))
 	async.h3_exchange_destroy(&c.x)
 	c.begun = false
@@ -119,7 +124,7 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 				url    = h3c_url(j.path),
 			}
 			length := i64(len(j.body)) if j.method == .POST else -1
-			if error := async.h3_exchange_begin(c.pool, &c.x, &c.task, &request, length, h3c_dial(c)); error.kind != .None {
+			if error := async.h3_exchange_begin(c.pool, &c.x, &c.task, &request, length, h3c_dial(c)); error != nil {
 				j.error = error
 				c.job += 1
 				continue
@@ -130,10 +135,10 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		for c.sent < len(j.body) {
 			n, error := async.h3_exchange_write(&c.x, j.body[c.sent:])
-			if error.kind == .Pending {
+			if error == .Pending {
 				break
 			}
-			if error.kind != .None {
+			if error != nil {
 				h3c_end_job(c, j, error)
 				break
 			}
@@ -147,11 +152,11 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		if !c.have_head {
 			head, error := async.h3_exchange_head(&c.x)
-			if error.kind == .None {
+			if error == nil {
 				c.have_head = true
 				j.status = head.status
 				j.coding = head.coding
-			} else if error.kind != .Pending {
+			} else if error != .Pending {
 				h3c_end_job(c, j, error)
 				continue
 			}
@@ -169,18 +174,18 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 						async.h3_exchange_cancel(&c.x)
 						_, read := async.h3_exchange_read(&c.x, buffer[:])
 						_, write := async.h3_exchange_write(&c.x, buffer[:1])
-						j.after_read, j.after_write = read.kind, write.kind
+						j.after_read, j.after_write = read, write
 						h3c_end_job(c, j, read)
 						ended = true
 						break
 					}
 					continue
 				}
-				if error.kind == .Peer_Closed {
+				if error == async.General_Error.Peer_Closed {
 					j.finished = true
 					h3c_end_job(c, j, {})
 					ended = true
-				} else if error.kind != .Pending && error.kind != .None {
+				} else if error != .Pending && error != nil {
 					h3c_end_job(c, j, error)
 					ended = true
 				}
@@ -213,7 +218,7 @@ h3c_run :: proc(c: ^H3C_Client, app: ^H3E_App, pool: ^async.H3_Pool, roots: ^asy
 		resume  = h3c_resume,
 		on_done = h3c_done,
 	}
-	assert(async.register(app.r, &c.task).kind == .None)
+	assert(async.register(app.r, &c.task) == nil)
 	assert(async.wake(app.r, &c.task))
 }
 
@@ -246,7 +251,7 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}) == nil)
 	upload := h3c_pattern(H3C_MIB)
 	defer delete(upload, runtime.heap_allocator())
 
@@ -264,12 +269,12 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	testing.expect(t, finished, "the client finished")
 	if finished {
 		echo := &jobs[0]
-		testing.expectf(t, echo.error.kind == .None && echo.status == 200, "echo: %v %d", echo.error, echo.status)
+		testing.expectf(t, echo.error == nil && echo.status == 200, "echo: %v %d", echo.error, echo.status)
 		testing.expectf(t, len(echo.received) == H3C_MIB, "echoed %d bytes", len(echo.received))
 		testing.expect(t, string(echo.received[:]) == string(upload), "the 1 MiB body came back unchanged")
 		testing.expect(t, echo.on_wire, "the echo was on the wire")
 		for j, i in jobs[1:] {
-			testing.expectf(t, j.error.kind == .None && j.status == 200 && string(j.received[:]) == "hello\n", "hello %d: %v %d %q", i, j.error, j.status, string(j.received[:]))
+			testing.expectf(t, j.error == nil && j.status == 200 && string(j.received[:]) == "hello\n", "hello %d: %v %d %q", i, j.error, j.status, string(j.received[:]))
 		}
 		// The first exchange resolved; the two that found the lane did not;
 		// the one after the lane died resolved again.
@@ -301,7 +306,7 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}) == nil)
 
 	jobs := []H3C_Job {
 		{path = "/stall", method = .GET, cancel_after = 1},
@@ -317,15 +322,15 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	if finished {
 		cancelled := &jobs[0]
 		testing.expectf(t, len(cancelled.received) >= 1, "body bytes before the cancel: %d", len(cancelled.received))
-		testing.expect_value(t, cancelled.error.kind, async.Error_Kind.Cancelled)
-		testing.expect_value(t, cancelled.after_read, async.Error_Kind.Cancelled)
-		testing.expect_value(t, cancelled.after_write, async.Error_Kind.Cancelled)
-		testing.expectf(t, cancelled.failure.error.kind == .Cancelled, "h3_exchange_failure(...).error: %v", cancelled.failure.error)
+		testing.expect_value(t, cancelled.error, async.General_Error.Cancelled)
+		testing.expect_value(t, cancelled.after_read, async.General_Error.Cancelled)
+		testing.expect_value(t, cancelled.after_write, async.General_Error.Cancelled)
+		testing.expectf(t, cancelled.failure == async.General_Error.Cancelled, "h3_exchange_failure(...): %v", cancelled.failure)
 		testing.expect(t, cancelled.on_wire, "the cancelled request was on the wire")
 		hello := &jobs[1]
-		testing.expectf(t, hello.error.kind == .None && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
+		testing.expectf(t, hello.error == nil && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
 		big := &jobs[2]
-		testing.expectf(t, big.error.kind == .None && big.status == 200 && len(big.received) == H3E_BIG, "big: %v %d %d bytes", big.error, big.status, len(big.received))
+		testing.expectf(t, big.error == nil && big.status == 200 && len(big.received) == H3E_BIG, "big: %v %d %d bytes", big.error, big.status, len(big.received))
 		// Only the first exchange resolved the host: the lane served the rest.
 		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 1)
 	}
@@ -354,7 +359,7 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}) == nil)
 
 	jobs := []H3C_Job {
 		{path = "/abort", method = .GET},
@@ -368,16 +373,15 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	testing.expect(t, finished, "the client finished")
 	if finished {
 		reset := &jobs[0]
-		testing.expectf(t, reset.error.kind == .Peer_Reset, "the exchange's Error: %v", reset.error)
-		testing.expectf(t, reset.failure.error.kind == .Peer_Reset, "h3_exchange_failure(...).error: %v", reset.failure)
-		testing.expect_value(t, reset.failure.peer_code, u64(http3.Error_Code.H3_Internal_Error))
+		testing.expectf(t, reset.error == .Peer_Reset, "the exchange's Error: %v", reset.error)
 		// The capsule itself reports the reset, not a malformed response.
-		testing.expect_value(t, reset.failure.client, http3.Client_Error.Peer_Reset)
-		testing.expect(t, !reset.failure.not_processed, "the server processed the request")
+		testing.expectf(t, reset.failure == .Peer_Reset, "h3_exchange_failure(...): %v", reset.failure)
+		testing.expect_value(t, reset.peer_code, u64(http3.Error_Code.H3_Internal_Error))
+		testing.expect(t, !reset.not_processed, "the server processed the request")
 		testing.expect(t, !reset.finished, "the body did not end cleanly")
 		hello := &jobs[1]
-		testing.expectf(t, hello.error.kind == .None && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
-		testing.expect_value(t, hello.failure.peer_code, u64(0))
+		testing.expectf(t, hello.error == nil && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
+		testing.expect_value(t, hello.peer_code, u64(0))
 	}
 
 	async.h3_pool_destroy(pool)
@@ -399,7 +403,7 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}) == nil)
 
 	jobs: [2][4]H3C_Job
 	clients: [2]^H3C_Client
@@ -417,7 +421,7 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 			continue
 		}
 		for &j, k in jobs[i] {
-			same := j.error.kind == .None && j.status == 200 && len(j.received) == H3E_BIG
+			same := j.error == nil && j.status == 200 && len(j.received) == H3E_BIG
 			for c, n in j.received {
 				if !same {
 					break
@@ -455,7 +459,7 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 	upload := h3c_pattern(9 * H3C_MIB)
 	defer delete(upload, runtime.heap_allocator())
 
@@ -467,7 +471,7 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	h3c_run(client, &app, pool, &roots, jobs)
 	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 110 * time.Second), "the client finished") {
 		j := &jobs[0]
-		testing.expectf(t, j.error.kind == .Capacity, "a 9 MiB response under a zero config: %v %d, %d bytes, %v", j.error, j.status, len(j.received), j.failure)
+		testing.expectf(t, j.error == .Capacity, "a 9 MiB response under a zero config: %v %d, %d bytes, %v", j.error, j.status, len(j.received), j.failure)
 		testing.expect(t, len(j.received) <= async.HTTP_DEFAULT_MAX_BODY_SIZE, "no more than the default was read")
 	}
 
@@ -491,7 +495,7 @@ h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {decode = {.Gzip}, max_decoded_bytes = 20, allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, max_decoded_bytes = 20, allocator = runtime.heap_allocator()}) == nil)
 
 	jobs := []H3C_Job{{path = "/gzip", method = .GET}}
 	defer h3c_free_jobs(jobs)
@@ -500,8 +504,8 @@ h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 	h3c_run(client, &app, pool, &roots, jobs)
 	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
 		j := &jobs[0]
-		testing.expectf(t, j.error.kind == .Capacity, "gzip past max_decoded_bytes: %v %d %v", j.error, j.status, j.failure)
-		testing.expect_value(t, j.failure.decode, async.Coding_Decode_Error.Decoded_Limit)
+		testing.expectf(t, j.error == .Capacity, "gzip past max_decoded_bytes: %v %d %v", j.error, j.status, j.failure)
+		testing.expect_value(t, j.failure, async.Coding_Decode_Error.Decoded_Limit)
 		testing.expect(t, len(j.received) <= 20, "no more than max_decoded_bytes was read")
 	}
 
@@ -523,7 +527,7 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
 
 	jobs := []H3C_Job{{path = "/gzip", method = .GET}}
 	defer h3c_free_jobs(jobs)
@@ -532,7 +536,7 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	h3c_run(client, &app, pool, &roots, jobs)
 	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
 		j := &jobs[0]
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "gzip: %v %d %v", j.error, j.status, j.failure)
+		testing.expectf(t, j.error == nil && j.status == 200, "gzip: %v %d %v", j.error, j.status, j.failure)
 		testing.expect_value(t, j.coding, async.Coding.Gzip)
 		testing.expectf(t, string(j.received[:]) == H3E_GZIP_TEXT, "decoded %q", string(j.received[:]))
 	}
@@ -561,8 +565,10 @@ H3C_Tunnel :: struct {
 	received:  [64]u8,
 	length:    int,
 	end:       async.Error,
-	// h3_tunnel_failure when the tunnel's task finished.
-	failure:   async.H3_Failure,
+	// h3_tunnel_failure and h3_tunnel_peer_code when the tunnel's task
+	// finished.
+	failure:   async.Error,
+	peer_code: u64,
 	steps:     int,
 	off_task:  int,
 	// /bulk: the bytes to send, how many went, and the echo.
@@ -582,7 +588,7 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 	}
 	if (c.path == "/step" || c.path == "/reset" || c.path == "/local") && !c.wrote && async.h3_tunnel_writable(tunnel) >= 5 {
 		n, error := async.h3_tunnel_write(tunnel, transmute([]u8)string("hello"))
-		c.wrote = error.kind == .None && n == 5
+		c.wrote = error == nil && n == 5
 	}
 	for {
 		n, error := async.h3_tunnel_read(tunnel, c.received[c.length:])
@@ -591,7 +597,7 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 			continue
 		}
 		// The first end seen: the last step, after the close, reads .Closed.
-		if error.kind != .Pending && error.kind != .None && c.end.kind == .None {
+		if error != .Pending && error != nil && c.end == nil {
 			c.end = error
 		}
 		break
@@ -603,8 +609,8 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 		buffer: [16]u8
 		_, c.end = async.h3_tunnel_read(tunnel, buffer[:])
 	}
-	if !c.finished && (c.path == "/timer" && c.end.kind == .Peer_Closed || c.length >= len("echo:hello")) {
-		c.finished = async.h3_tunnel_finish(tunnel).kind == .None
+	if !c.finished && (c.path == "/timer" && c.end == async.General_Error.Peer_Closed || c.length >= len("echo:hello")) {
+		c.finished = async.h3_tunnel_finish(tunnel) == nil
 	}
 
 	return .Waiting
@@ -617,7 +623,7 @@ h3c_bulk_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.Re
 	c.steps += 1
 	for c.sent < len(c.bulk) {
 		n, error := async.h3_tunnel_write(tunnel, c.bulk[c.sent:])
-		if error.kind != .None {
+		if error != nil {
 			break
 		}
 		c.sent += n
@@ -629,13 +635,13 @@ h3c_bulk_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.Re
 			append(&c.echo, ..buffer[:n])
 			continue
 		}
-		if error.kind != .Pending && error.kind != .None && c.end.kind == .None {
+		if error != .Pending && error != nil && c.end == nil {
 			c.end = error
 		}
 		break
 	}
 	if !c.finished && c.sent == len(c.bulk) {
-		c.finished = async.h3_tunnel_finish(tunnel).kind == .None
+		c.finished = async.h3_tunnel_finish(tunnel) == nil
 	}
 
 	return .Waiting
@@ -652,7 +658,7 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 			tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 		}
 		headers := []http.Header{{"Sec-WebSocket-Version", "13"}}
-		if error := async.h3_tunnel_open(c.pool, &c.tunnel, &c.task, "synthetic.invalid", c.path, "websocket", headers, dial); error.kind != .None {
+		if error := async.h3_tunnel_open(c.pool, &c.tunnel, &c.task, "synthetic.invalid", c.path, "websocket", headers, dial); error != nil {
 			c.error = error
 			return .Done
 		}
@@ -664,7 +670,8 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 	result := async.h3_tunnel_resume(&c.tunnel)
 	if result == .Done {
 		c.failure = async.h3_tunnel_failure(&c.tunnel)
-		if c.tunnel._error.kind != .Closed {
+		c.peer_code = async.h3_tunnel_peer_code(&c.tunnel)
+		if c.tunnel._error != async.General_Error.Closed {
 			c.error = c.tunnel._error
 		}
 		if c.status == 0 {
@@ -695,7 +702,7 @@ h3c_tunnel_run :: proc(c: ^H3C_Tunnel, app: ^H3E_App, pool: ^async.H3_Pool, root
 		resume  = h3c_tunnel_resume,
 		on_done = h3c_tunnel_done,
 	}
-	assert(async.register(app.r, &c.task).kind == .None)
+	assert(async.register(app.r, &c.task) == nil)
 	assert(async.wake(app.r, &c.task))
 }
 
@@ -713,17 +720,17 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
 	c := new(H3C_Tunnel)
 	defer free(c)
 	h3c_tunnel_run(c, &app, pool, &roots, "/step")
 	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
-		testing.expectf(t, c.error.kind == .None, "tunnel: %v", c.error)
+		testing.expectf(t, c.error == nil, "tunnel: %v", c.error)
 		testing.expect_value(t, c.status, 200)
 		testing.expect(t, c.wrote, "the client wrote hello")
 		testing.expectf(t, string(c.received[:c.length]) == "echo:hello", "received %q", string(c.received[:c.length]))
-		testing.expectf(t, c.end.kind == .Peer_Closed, "the server finished: %v", c.end)
+		testing.expectf(t, c.end == async.General_Error.Peer_Closed, "the server finished: %v", c.end)
 		testing.expect(t, c.finished, "the client finished")
 		testing.expect_value(t, c.off_task, 0)
 	}
@@ -751,7 +758,7 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
 	c := new(H3C_Tunnel)
 	defer free(c)
@@ -759,10 +766,10 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
 		testing.expect_value(t, c.status, 200)
 		testing.expect(t, c.wrote, "the client wrote hello")
-		testing.expectf(t, c.end.kind == .Peer_Reset, "the first end the client read: %v", c.end)
-		testing.expectf(t, c.failure.error.kind == .Peer_Reset, "h3_tunnel_failure(...).error: %v", c.failure)
-		testing.expect_value(t, c.failure.peer_code, u64(H3E_RESET_CODE))
-		testing.expectf(t, c.error.kind == .Peer_Reset, "the tunnel's Error: %v", c.error)
+		testing.expectf(t, c.end == .Peer_Reset, "the first end the client read: %v", c.end)
+		testing.expectf(t, c.failure == .Peer_Reset, "h3_tunnel_failure(...): %v", c.failure)
+		testing.expect_value(t, c.peer_code, u64(H3E_RESET_CODE))
+		testing.expectf(t, c.error == .Peer_Reset, "the tunnel's Error: %v", c.error)
 	}
 
 	async.h3_pool_destroy(pool)
@@ -785,15 +792,15 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
 	c := new(H3C_Tunnel)
 	defer free(c)
 	h3c_tunnel_run(c, &app, pool, &roots, "/local")
 	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
 		testing.expectf(t, string(c.received[:c.length]) == "echo:hello", "received %q", string(c.received[:c.length]))
-		testing.expectf(t, c.end.kind == .Closed, "the read after the local reset: %v", c.end)
-		testing.expectf(t, c.failure.error.kind == .Closed, "h3_tunnel_failure(...).error: %v", c.failure)
+		testing.expectf(t, c.end == async.General_Error.Closed, "the read after the local reset: %v", c.end)
+		testing.expectf(t, c.failure == async.General_Error.Closed, "h3_tunnel_failure(...): %v", c.failure)
 	}
 
 	async.h3_pool_destroy(pool)
@@ -820,7 +827,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 	bulk := h3c_pattern(H3C_BULK)
 	defer delete(bulk, runtime.heap_allocator())
 
@@ -832,11 +839,11 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	took := time.tick_since(start)
 	log.infof("256 KiB each way through an HTTP/3 tunnel: finished %v in %v, %d sent, %d echoed back, %d client steps", finished, took, c.sent, len(c.echo), c.steps)
 	if testing.expectf(t, finished, "the tunnel task finished (%d of %d sent, %d echoed)", c.sent, H3C_BULK, len(c.echo)) {
-		testing.expectf(t, c.error.kind == .None, "tunnel: %v", c.error)
+		testing.expectf(t, c.error == nil, "tunnel: %v", c.error)
 		testing.expect_value(t, c.status, 200)
 		testing.expect_value(t, c.sent, H3C_BULK)
 		testing.expect(t, len(c.echo) == H3C_BULK && string(c.echo[:]) == string(bulk), "the echo is the bulk, whole")
-		testing.expectf(t, c.end.kind == .Peer_Closed, "the server finished: %v", c.end)
+		testing.expectf(t, c.end == async.General_Error.Peer_Closed, "the server finished: %v", c.end)
 		testing.expect(t, c.finished, "the client finished")
 	}
 
@@ -865,7 +872,7 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	roots: async.Cert_Pool
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
 	c := new(H3C_Tunnel)
 	defer free(c)
@@ -904,8 +911,8 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	first_pool := new(async.H3_Pool)
 	second_pool := new(async.H3_Pool)
-	assert(async.h3_pool_init(first_pool, {allocator = runtime.heap_allocator()}).kind == .None)
-	assert(async.h3_pool_init(second_pool, {allocator = runtime.heap_allocator()}).kind == .None)
+	assert(async.h3_pool_init(first_pool, {allocator = runtime.heap_allocator()}) == nil)
+	assert(async.h3_pool_init(second_pool, {allocator = runtime.heap_allocator()}) == nil)
 
 	open := []H3C_Job{{path = "/slow", method = .GET}}
 	defer h3c_free_jobs(open)
@@ -932,11 +939,11 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 
 	if testing.expect(t, sync.sema_wait_with_timeout(&first.done, 20 * time.Second), "the open request ended") {
 		j := &open[0]
-		testing.expectf(t, j.error.kind == .None && j.status == 200 && string(j.received[:]) == "slow\n", "open request: %v %d %q", j.error, j.status, string(j.received[:]))
+		testing.expectf(t, j.error == nil && j.status == 200 && string(j.received[:]) == "slow\n", "open request: %v %d %q", j.error, j.status, string(j.received[:]))
 	}
 	if testing.expect(t, sync.sema_wait_with_timeout(&second.done, 20 * time.Second), "the new request ended") {
 		j := &late[0]
-		testing.expectf(t, j.error.kind != .None && j.status == 0, "a new connection is refused: %v %d", j.error, j.status)
+		testing.expectf(t, j.error != nil && j.status == 0, "a new connection is refused: %v %d", j.error, j.status)
 	}
 	ended := sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
 	testing.expect(t, ended, "the listener ended on its own")

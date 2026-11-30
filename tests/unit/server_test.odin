@@ -147,7 +147,7 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen, 2)
 	testing.expect(t, request_trailers(r) == nil, "HTTP/1.1 has no trailers")
 	testing.expect(t, !request_closed(r) && !request_reset(r), "open")
-	testing.expect_value(t, response_trailers(cast(^Server_Response)r, nil), General_Error.Unsupported)
+	testing.expect_value(t, response_trailers(cast(^Server_Response)r, nil), .Unsupported)
 
 	h2 := H2_Request {
 		method         = "GET",
@@ -259,36 +259,36 @@ server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 	// A nil response is a handle that was never begun (docs/errors.md row 2);
 	// a nil body passed with a valid one is a bad argument.
-	testing.expect_value(t, response_bytes(nil, 200, nil), General_Error.Not_Initialized)
-	testing.expect_value(t, response_text(nil, 200, ""), General_Error.Not_Initialized)
-	testing.expect_value(t, response_trailers(nil, nil), General_Error.Not_Initialized)
+	testing.expect_value(t, response_bytes(nil, 200, nil), .Not_Initialized)
+	testing.expect_value(t, response_text(nil, 200, ""), .Not_Initialized)
+	testing.expect_value(t, response_trailers(nil, nil), .Not_Initialized)
 	body: Exchange_Body
-	testing.expect_value(t, response_send(nil, &body), General_Error.Not_Initialized)
-	testing.expect_value(t, response_exchange_init(nil, &body), General_Error.Not_Initialized)
+	testing.expect_value(t, response_send(nil, &body), .Not_Initialized)
+	testing.expect_value(t, response_exchange_init(nil, &body), .Not_Initialized)
 	record: Server_Request
 	w := cast(^Server_Response)&record
 	testing.expect_value(t, response_send(w, nil), General_Error.Invalid_Config)
 	testing.expect_value(t, response_exchange_init(w, nil), General_Error.Invalid_Config)
-	testing.expect_value(t, response_bytes(w, 200, nil), General_Error.Not_Initialized)
+	testing.expect_value(t, response_bytes(w, 200, nil), .Not_Initialized)
 
 	h2 := H2_Request{}
 	record = {
 		_via      = Server_H2{nil, &h2},
 		_answered = true,
 	}
-	testing.expect_value(t, response_bytes(w, 200, nil), General_Error.Wrong_Phase)
+	testing.expect_value(t, response_bytes(w, 200, nil), .Wrong_Phase)
 	record = {
 		_via   = Server_H2{nil, &h2},
 		_owned = true,
 	}
-	testing.expect_value(t, response_text(w, 200, "again"), General_Error.Wrong_Phase)
+	testing.expect_value(t, response_text(w, 200, "again"), .Wrong_Phase)
 	h1 := H1_Request{}
 	x: Exchange_Body
 	record = {
 		_via      = Server_H1{nil, &h1},
 		_exchange = &x,
 	}
-	testing.expect_value(t, response_bytes(w, 200, nil), General_Error.Wrong_Phase)
+	testing.expect_value(t, response_bytes(w, 200, nil), .Wrong_Phase)
 
 	h2.closed = true
 	record = {
@@ -515,7 +515,7 @@ server_stream_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 		p.error = error
 	})
 	testing.expect_value(t, yields, 0)
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 }
 
 // A non-nil value the configuration refuses. The server fills this hook itself.

@@ -134,14 +134,14 @@ h3_exchange_buffers_feed_the_capsule :: proc(t: ^testing.T) {
 @(test)
 h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.None), nil)
-	testing.expect_value(t, h3_client_error(.Deadline), General_Error.Timeout)
+	testing.expect_value(t, h3_client_error(.Deadline), .Timeout)
 	testing.expect_value(t, h3_client_error(.Invalid_Request), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_client_error(.Cancelled), General_Error.Cancelled)
-	testing.expect_value(t, h3_client_error(.Capacity), General_Error.Capacity)
-	testing.expect_value(t, h3_client_error(.Request_Rejected), General_Error.Peer_Reset)
+	testing.expect_value(t, h3_client_error(.Capacity), .Capacity)
+	testing.expect_value(t, h3_client_error(.Request_Rejected), .Peer_Reset)
 	// A clean close before the response is the peer's orderly end (row 12).
 	testing.expect_value(t, h3_client_error(.Peer_Closed), General_Error.Peer_Closed)
-	testing.expect_value(t, h3_client_error(.Body_Limit), General_Error.Capacity)
+	testing.expect_value(t, h3_client_error(.Body_Limit), .Capacity)
 	// Every .Network_Error carries a cause (docs/errors.md, rows 17-21): the
 	// capsule's .Source is the facade's own fault, not the caller's config.
 	protocol := net.Network_Error(net.Connection_Error.Protocol_Failed)
@@ -158,7 +158,7 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 h3_exchange_rejected_keeps_the_peer_code :: proc(t: ^testing.T) {
 	x: H3_Exchange
 	h3_exchange_fail(&x, h3_client_error(.Request_Rejected), .Request_Rejected)
-	testing.expect_value(t, x._error, General_Error.Peer_Reset)
+	testing.expect_value(t, x._error, .Peer_Reset)
 	testing.expect(t, x._failure.not_processed, "not processed")
 	testing.expect_value(t, x._failure.peer_code, u64(http3.Error_Code.H3_Request_Rejected))
 

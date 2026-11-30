@@ -28,11 +28,11 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 	for _ in 0 ..< 32 {
 		fd, error := async.accept(server.listener)
 
-		if error.kind == .Pending {
+		if error == .Pending {
 			return .Waiting
 		}
 
-		if error.kind != .None {
+		if error != nil {
 			return .Done
 		}
 
@@ -44,7 +44,7 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 			on_done = dispose,
 		}
 
-		if async.register(server.runtime, &peer.task).kind != .None {
+		if async.register(server.runtime, &peer.task) != nil {
 			net.close(fd)
 			free(peer)
 			continue
@@ -52,7 +52,7 @@ accept_peers :: proc(data: rawptr) -> async.Resume_Result {
 
 		peer.socket, error = async.adopt(server.runtime, &peer.task, fd)
 
-		if error.kind != .None {
+		if error != nil {
 			async.unregister(server.runtime, &peer.task)
 			free(peer)
 			continue
@@ -76,11 +76,11 @@ exchange :: proc(data: rawptr) -> async.Resume_Result {
 			count, error := async.read(peer.socket, peer.buffer[peer.read:], peer.deadline)
 			peer.read += count
 
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Waiting
 			}
 
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 
@@ -99,11 +99,11 @@ exchange :: proc(data: rawptr) -> async.Resume_Result {
 		count, error := async.write(peer.socket, response[peer.written:], peer.deadline)
 		peer.written += count
 
-		if error.kind == .Pending {
+		if error == .Pending {
 			return .Waiting
 		}
 
-		if error.kind != .None {
+		if error != nil {
 			return .Done
 		}
 
@@ -123,7 +123,7 @@ dispose :: proc(data: rawptr) {
 }
 main :: proc() {
 	runtime: async.Runtime
-	assert(async.init(&runtime, {workers = 2, task_capacity = 4, io_capacity = 4}).kind == .None)
+	assert(async.init(&runtime, {workers = 2, task_capacity = 4, io_capacity = 4}) == nil)
 	defer async.destroy(&runtime)
 	server := Server {
 		runtime = &runtime,
@@ -134,14 +134,14 @@ main :: proc() {
 		data   = &server,
 	}
 
-	assert(async.register(&runtime, &server.task).kind == .None)
+	assert(async.register(&runtime, &server.task) == nil)
 	listener, error := async.listen(&runtime, &server.task, {net.IP4_Loopback, 0}, backlog = 8192)
-	assert(error.kind == .None)
+	assert(error == nil)
 	server.listener = listener
 	endpoint, be := async.bound_endpoint(listener)
-	assert(be.kind == .None)
+	assert(be == nil)
 	async.wake(&runtime, &server.task)
-	assert(async.start(&runtime).kind == .None)
+	assert(async.start(&runtime) == nil)
 	fmt.printf("ready %d\n", endpoint.port)
 	os.flush(os.stdout)
 	command: [1]u8
@@ -154,7 +154,7 @@ main :: proc() {
 		}
 
 		if command[0] == 'g' {
-			assert(async.reserve(&runtime, {tasks = 65540, io = 65537}).kind == .None)
+			assert(async.reserve(&runtime, {tasks = 65540, io = 65537}) == nil)
 		}
 
 		if command[0] == 's' {
@@ -167,7 +167,7 @@ main :: proc() {
 	}
 
 	async.shutdown(&runtime)
-	assert(async.join(&runtime).kind == .None)
+	assert(async.join(&runtime) == nil)
 	assert(sync.atomic_load(&server.live) == 0)
 	fmt.println("stopped")
 	os.flush(os.stdout)

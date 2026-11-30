@@ -81,7 +81,7 @@ US_App :: struct {
 	ws_resets:   [async.Protocol]int,
 	ws_refused:  int,
 	// What response_trailers returned for /trailers, per protocol.
-	trailer_error: [async.Protocol]async.Error_Kind,
+	trailer_error: [async.Protocol]async.Error,
 	// The handler; nil is us_handler.
 	handler:       async.Handler,
 	// ub_handler: the bodies of /big and /huge, and per protocol the answers
@@ -183,8 +183,8 @@ us_shared_port :: proc() -> int {
 }
 
 us_runtime :: proc(r: ^async.Runtime) {
-	assert(async.init(r, {workers = 2, task_capacity = 64, io_capacity = 128}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 64, io_capacity = 128}) == nil)
+	assert(async.start(r) == nil)
 }
 
 // TLS with the HTTP/3 test certificate (synthetic.invalid), for TCP and QUIC.
@@ -217,12 +217,12 @@ us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.S
 			sync.post(&app.done)
 		},
 	}
-	assert(async.spawn(r, &app.task).kind == .None)
+	assert(async.spawn(r, &app.task) == nil)
 	if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the server began") {
 		return false
 	}
 
-	return testing.expectf(t, app.begin_error.kind == .None && (app.port > 0 || app.quic_port > 0), "server_begin: %v", app.begin_error)
+	return testing.expectf(t, app.begin_error == nil && (app.port > 0 || app.quic_port > 0), "server_begin: %v", app.begin_error)
 }
 
 // us_start at a port free for both TCP and UDP (us_shared_port), with QUIC at
@@ -251,11 +251,11 @@ us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: 
 				sync.post(&app.done)
 			},
 		}
-		assert(async.spawn(r, &app.task).kind == .None)
+		assert(async.spawn(r, &app.task) == nil)
 		if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the server began") {
 			return false
 		}
-		if app.begin_error.kind != .Network_Error {
+		if (app.begin_error.(net.Network_Error) or_else nil) == nil {
 			break
 		}
 		// The task retires; start over with a fresh record.
@@ -263,7 +263,7 @@ us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: 
 		app.begun, app.finished, app.begin_error = false, false, {}
 	}
 
-	return testing.expectf(t, app.begin_error.kind == .None && app.port > 0, "server_begin: %v", app.begin_error)
+	return testing.expectf(t, app.begin_error == nil && app.port > 0, "server_begin: %v", app.begin_error)
 }
 
 us_resume :: proc(data: rawptr) -> async.Resume_Result {
@@ -272,7 +272,7 @@ us_resume :: proc(data: rawptr) -> async.Resume_Result {
 		app.begun = true
 		handler := app.handler if app.handler != nil else async.Handler(us_handler)
 		app.begin_error = async.server_begin(&app.server, &app.task, app.config, handler, app)
-		if app.begin_error.kind != .None {
+		if app.begin_error != nil {
 			sync.post(&app.ready)
 			return .Done
 		}
@@ -356,18 +356,18 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		us_answer(w, q, 200, transmute([]u8)text)
 	case .Echo:
 		if strings.contains(async.request_path(r), "free") {
-			assert(async.request_body_min_rate(r, -1).kind == .None)
+			assert(async.request_body_min_rate(r, -1) == nil)
 		}
 		buffer: [4096]u8
 		for {
 			n, error := async.request_body_read(r, buffer[:])
-			#partial switch error.kind {
-			case .None:
+			switch error {
+			case nil:
 				append(&q.body, ..buffer[:n])
 				continue
 			case .Pending:
 				return .Waiting
-			case .Peer_Closed:
+			case async.General_Error.Peer_Closed:
 			case:
 				return .Done
 			}
@@ -378,7 +378,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		if !q.deferred {
 			q.deferred = true
 			producer, error := async.request_defer(r)
-			assert(error.kind == .None)
+			assert(error == nil)
 			job := new(async.Deferred_Producer, runtime.heap_allocator())
 			job^ = producer
 			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
@@ -396,7 +396,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		if !q.deferred {
 			q.deferred = true
 			producer, error := async.request_defer(r)
-			assert(error.kind == .None)
+			assert(error == nil)
 			job := new(async.Deferred_Producer, runtime.heap_allocator())
 			job^ = producer
 			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
@@ -425,12 +425,12 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				}},
 		}
 		error := async.ws_accept(r, w, policy, &q.session, config)
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			q.ws = true
 			q.answered = true
 		case .Pending:
-		case .Refused:
+		case async.General_Error.Refused:
 			intrinsics.atomic_add(&app.ws_refused, 1)
 			q.answered = true
 		case:
@@ -440,23 +440,23 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		intrinsics.atomic_store(&app.hold_open, true)
 		return .Waiting
 	case .Part:
-		assert(async.response_exchange_init(w, &q.x).kind == .None)
-		assert(async.exchange_respond(&q.x, {status = 200, content_length = 100}).kind == .None)
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		assert(async.exchange_respond(&q.x, {status = 200, content_length = 100}) == nil)
 		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
-		assert(async.response_send(w, &q.x).kind == .None)
+		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Trailers:
 		body := "trailed"
-		assert(async.response_exchange_init(w, &q.x).kind == .None)
-		assert(async.exchange_respond(&q.x, {status = 200, content_length = i64(len(body))}).kind == .None)
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		assert(async.exchange_respond(&q.x, {status = 200, content_length = i64(len(body))}) == nil)
 		chunk, copied := async.owned_copy_bounded(transmute([]u8)body, len(body))
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
-		assert(async.response_send(w, &q.x).kind == .None)
-		app.trailer_error[protocol] = async.response_trailers(w, {{"x-checksum", "abc"}}).kind
-		assert(async.exchange_finish(&q.x).kind == .None)
+		assert(async.response_send(w, &q.x) == nil)
+		app.trailer_error[protocol] = async.response_trailers(w, {{"x-checksum", "abc"}})
+		assert(async.exchange_finish(&q.x) == nil)
 		q.answered = true
 	case .Stream:
 		return us_stream(r, w, q)
@@ -482,7 +482,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		out: [64]u8
 		text := fmt.bprintf(out[:], "bytes %s %s", us_protocol_name(protocol), async.request_method(r))
 		error = async.response_bytes(w, 201, transmute([]u8)text, {{"x-answer", "one-call"}})
-		if again := async.response_text(w, 200, "again"); again.kind == .Wrong_Phase {
+		if again := async.response_text(w, 200, "again"); again == .Wrong_Phase {
 			intrinsics.atomic_add(&app.wrong_phase[protocol], 1)
 		}
 	case .Big:
@@ -492,10 +492,10 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head:
 		error = async.response_text(w, 404, "missing")
 	}
-	if error.kind != .None {
+	if error != nil {
 		intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
 	}
-	if error.kind == .Capacity {
+	if error == .Capacity {
 		intrinsics.atomic_add(&app.capacity[protocol], 1)
 	}
 
@@ -515,16 +515,16 @@ us_expect_no_leaks :: proc(t: ^testing.T, tracking: ^mem.Tracking_Allocator) {
 }
 
 us_answer :: proc(w: ^async.Server_Response, q: ^US_Req, status: int, body: []u8) {
-	assert(async.response_exchange_init(w, &q.x).kind == .None)
-	assert(async.exchange_respond(&q.x, {status = status, content_length = i64(len(body))}).kind == .None)
+	assert(async.response_exchange_init(w, &q.x) == nil)
+	assert(async.exchange_respond(&q.x, {status = status, content_length = i64(len(body))}) == nil)
 	if len(body) > 0 {
 		chunk, copied := async.owned_copy_bounded(body, len(body))
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
 	}
-	assert(async.exchange_finish(&q.x).kind == .None)
+	assert(async.exchange_finish(&q.x) == nil)
 	sent := async.response_send(w, &q.x)
-	assert(sent.kind == .None)
+	assert(sent == nil)
 	q.answered = true
 }
 
@@ -815,7 +815,7 @@ usw_options :: proc(c: ^USW_Client) -> async.WS_Client_Options {
 usw_send :: proc(c: ^USW_Client) {
 	text := fmt.bprintf(c.sent[:], "hello over %s", us_protocol_name(c.protocol))
 	c.sent_n = len(text)
-	if error := async.ws_session_message_send(&c.session, .Text, transmute([]u8)text); error.kind != .None {
+	if error := async.ws_session_message_send(&c.session, .Text, transmute([]u8)text); error != nil {
 		c.error = error
 	}
 }
@@ -831,26 +831,26 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 				options = usw_options(c),
 				session = {events = usw_events(c)},
 			}
-			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error.kind != .None {
+			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error != nil {
 				c.error, c.failed = error, true
 				return .Done
 			}
 		}
 		if !c.connected && !c.failed {
 			error := async.ws_dial_finish(&c.dial, &c.session)
-			if error.kind == .Pending {
+			if error == .Pending {
 				wait := async.ws_dial_wait(&c.dial)
-				if wait.kind == .Pending {
+				if wait == .Pending {
 					return .Waiting
 				}
-				if wait.kind == .None {
+				if wait == nil {
 					return .Yield
 				}
 				error = wait
 			}
-			c.status = async.ws_dial_failure(&c.dial).status
+			c.status = async.ws_dial_status(&c.dial)
 			async.ws_dial_destroy(&c.dial)
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.failed = error, true
 				async.stream_abort(&c.stream)
 			} else {
@@ -863,7 +863,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			if async.stream_quiescent(&c.stream) {
 				return .Done
 			}
-			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 		}
 		result := async.ws_session_resume(&c.session)
 		if result == .Done {
@@ -874,7 +874,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 	case .H2:
 		if !c.started {
 			c.started = true
-			if error := async.dial_begin(&c.stream, &c.task, usw_dial(c)); error.kind != .None {
+			if error := async.dial_begin(&c.stream, &c.task, usw_dial(c)); error != nil {
 				c.error, c.failed = error, true
 				return .Done
 			}
@@ -882,13 +882,13 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if !c.h2_on {
 			_ = async.stream_drive(&c.stream)
 			error := async.dial_finish(&c.stream)
-			if error.kind == .Pending {
-				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			if error == .Pending {
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 			}
-			if error.kind == .None {
+			if error == nil {
 				error = async.h2_client_begin(&c.h2, &c.task, &c.stream, {})
 			}
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.failed = error, true
 				async.stream_abort(&c.stream)
 				return .Done
@@ -897,10 +897,10 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		if !c.connected && !c.ended {
 			error := async.ws_connect_h2(&c.h2, &c.x, usw_options(c), &c.session, {events = usw_events(c)})
-			if error.kind == .Pending {
+			if error == .Pending {
 				return async.h2_client_resume(&c.h2)
 			}
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.ended = error, true
 				_ = async.h2_client_shutdown(&c.h2, {})
 				return async.h2_client_resume(&c.h2)
@@ -923,7 +923,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if !c.started {
 			c.started = true
 			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, {events = usw_events(c)})
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.failed = error, true
 				return .Done
 			}
@@ -967,7 +967,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 				async.stream_abort(&c.stream)
 				_ = async.stream_drive(&c.stream)
 				if !async.stream_quiescent(&c.stream) {
-					return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+					return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 				}
 			}
 			return .Done
@@ -983,7 +983,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 			sync.post(&c.finished)
 		},
 	}
-	assert(async.spawn(r, &c.task).kind == .None)
+	assert(async.spawn(r, &c.task) == nil)
 }
 
 usw_wait :: proc(t: ^testing.T, c: ^USW_Client) {
@@ -1023,7 +1023,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	port := app.port
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
-	assert(async.h3_pool_init(pool, {}).kind == .None)
+	assert(async.h3_pool_init(pool, {}) == nil)
 
 	clients := new([4]USW_Client, runtime.heap_allocator())
 	defer free(clients, runtime.heap_allocator())
@@ -1041,7 +1041,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		usw_wait(t, &c)
 	}
 	for &c in clients[:3] {
-		testing.expectf(t, c.error.kind == .None, "%v: %v", c.protocol, c.error)
+		testing.expectf(t, c.error == nil, "%v: %v", c.protocol, c.error)
 		testing.expectf(
 			t,
 			c.echo_n > 0 && string(c.echo[:c.echo_n]) == string(c.sent[:c.sent_n]),
@@ -1052,7 +1052,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, c.closed && c.close.clean, "%v closed cleanly: %v", c.protocol, c.close)
 	}
 	refused := &clients[3]
-	testing.expectf(t, refused.error.kind == .Refused && refused.status == 403, "refused with 403: %v %d", refused.error, refused.status)
+	testing.expectf(t, refused.error == async.General_Error.Refused && refused.status == 403, "refused with 403: %v %d", refused.error, refused.status)
 
 	us_stop(t, app)
 	for p in async.Protocol {
@@ -1094,7 +1094,7 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
-	assert(async.h3_pool_init(pool, {}).kind == .None)
+	assert(async.h3_pool_init(pool, {}) == nil)
 	clients := new([async.Protocol]USW_Client, runtime.heap_allocator())
 	defer free(clients, runtime.heap_allocator())
 	for &c, p in clients {
@@ -1358,7 +1358,7 @@ us_early_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, us
 	} else {
 		error = async.response_text(w, 413, "too large")
 	}
-	if error.kind != .None {
+	if error != nil {
 		intrinsics.atomic_add(&app.bytes_failed[protocol], 1)
 	}
 	return .Done
@@ -1608,16 +1608,16 @@ uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	r.user = q
 	q.answered = true
 	intrinsics.atomic_add(&app.requests[protocol], 1)
-	if async.response_exchange_init(w, &q.x).kind != .None {
+	if async.response_exchange_init(w, &q.x) != nil {
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 		return .Done
 	}
 	headers := []async.HTTP_Header{{"X-Note", "a value the exchange copies into its head storage"}}
-	if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}).kind != .None {
+	if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}) != nil {
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 		return .Done
 	}
-	if async.response_send(w, &q.x).kind != .None {
+	if async.response_send(w, &q.x) != nil {
 		intrinsics.atomic_add(&app.send_failed[protocol], 1)
 	}
 	if async.exchange_cancel(&q.x) {
@@ -1666,9 +1666,9 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	protocols := [?]async.Protocol{.HTTP1, .H2, .H3}
 	for &j in jobs {
 		p := protocols[j.client]
-		testing.expectf(t, j.error.kind != .None, "%v: the cancelled response is not a success (status %d)", p, j.status)
+		testing.expectf(t, j.error != nil, "%v: the cancelled response is not a success (status %d)", p, j.status)
 		if p != .HTTP1 {
-			testing.expectf(t, j.error.kind == .Peer_Reset, "%v: the stream is reset: %v", p, j.error)
+			testing.expectf(t, j.error == .Peer_Reset, "%v: the stream is reset: %v", p, j.error)
 			testing.expectf(t, j.status == 0, "%v: no head reached the client: status %d", p, j.status)
 		}
 	}
@@ -1734,7 +1734,7 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	}
 	pool := new(async.H3_Pool, heap)
 	defer free(pool, heap)
-	assert(async.h3_pool_init(pool, {}).kind == .None)
+	assert(async.h3_pool_init(pool, {}) == nil)
 	config := async.Server_Config {
 		tls       = async.Accept_TLS_Config{certificates = {app.store}, client_auth = &auth},
 		protocols = {.HTTP1, .H2, .H3},
@@ -1767,7 +1767,7 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 		}
 		uc_run(t, &run, &r)
 		for &j in jobs {
-			testing.expectf(t, j.error.kind == .None && j.status == 200, "%s over %v: %v status %d", j.path, configs[j.client].protocols, j.error, j.status)
+			testing.expectf(t, j.error == nil && j.status == 200, "%s over %v: %v status %d", j.path, configs[j.client].protocols, j.error, j.status)
 		}
 		uc_free(&run)
 	}

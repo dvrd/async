@@ -30,7 +30,7 @@ pair :: proc() -> (client, peer: net.TCP_Socket) {
 tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	r: async.Runtime
-	testing.expect_value(t, async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}).kind, .None)
+	testing.expect_value(t, async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}), nil)
 	defer async.destroy(&r)
 	client, peer := pair()
 	defer net.close(client)
@@ -46,10 +46,10 @@ tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 		resume = proc(p: rawptr) -> async.Resume_Result {
 			v := cast(^State)p
 			n, err := async.read(v.socket, v.received[:])
-			if err.kind == .Pending {
+			if err == .Pending {
 				return .Waiting
 			}
-			assert(err.kind == .None && n == 1)
+			assert(err == nil && n == 1)
 			return .Done
 		},
 		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
@@ -57,13 +57,13 @@ tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 
 	async.register(&r, &task)
 	socket, err := async.adopt(&r, &task, peer)
-	assert(err.kind == .None)
+	assert(err == nil)
 	v.socket = socket
 	// Registration is explicit so initialization precedes wake.
 	async.wake(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
-	testing.expect_value(t, async.reserve(&r, {8, 8}).kind, .None)
+	testing.expect_value(t, async.reserve(&r, {8, 8}), nil)
 	net.send_tcp(client, []byte{42})
 	deadline := time.tick_now()
 	for intrinsics.atomic_load(&v.done) == 0 {assert(time.tick_since(deadline) < 2 * time.Second); thread.yield()}
@@ -73,7 +73,7 @@ tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 	n, recv_err := net.recv_tcp(client, buf[:])
 	testing.expect_value(t, recv_err, nil)
 	testing.expect_value(t, n, 0)
-	testing.expect_value(t, async.close(socket).kind, .Closed)
+	testing.expect_value(t, async.close(socket), async.General_Error.Closed)
 }
 
 @(test)
@@ -98,12 +98,12 @@ shutdown_cancels_suspended_io_and_closes_it_before_cleanup :: proc(t: ^testing.T
 			intrinsics.atomic_add(&v.calls, 1)
 			buf: [1]byte
 			_, err := async.read(v.socket, buf[:])
-			assert(err.kind == .Pending)
+			assert(err == .Pending)
 			return .Waiting
 		},
 		on_done = proc(p: rawptr) {
 			v := cast(^State)p
-			v.closed_before_cleanup = async.close(v.socket).kind == .Closed
+			v.closed_before_cleanup = async.close(v.socket) == async.General_Error.Closed
 			intrinsics.atomic_store(&v.done, 1)
 		},
 	}
@@ -113,9 +113,9 @@ shutdown_cancels_suspended_io_and_closes_it_before_cleanup :: proc(t: ^testing.T
 	async.wake(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
-	testing.expect_value(t, async.reserve(&r, {8, 8}).kind, .None)
+	testing.expect_value(t, async.reserve(&r, {8, 8}), nil)
 	async.shutdown(&r)
-	testing.expect_value(t, async.join(&r).kind, .None)
+	testing.expect_value(t, async.join(&r), nil)
 	testing.expect_value(t, v.calls, 1)
 	testing.expect_value(t, v.done, 1)
 	testing.expect(t, v.closed_before_cleanup)
@@ -133,7 +133,7 @@ read_deadline_wakes_a_parked_worker :: proc(t: ^testing.T) {
 		r:        ^async.Runtime,
 		socket:   async.Socket,
 		deadline: async.Deadline,
-		result:   async.Error_Kind,
+		result:   async.Runtime_Error,
 	}
 
 	v := State {
@@ -146,10 +146,10 @@ read_deadline_wakes_a_parked_worker :: proc(t: ^testing.T) {
 			v := cast(^State)p
 			buf: [1]byte
 			_, err := async.read(v.socket, buf[:], v.deadline)
-			if err.kind == .Pending {
+			if err == .Pending {
 				return .Waiting
 			}
-			v.result = err.kind
+			v.result = err
 			async.shutdown(v.r)
 			return .Done
 		},
@@ -159,7 +159,7 @@ read_deadline_wakes_a_parked_worker :: proc(t: ^testing.T) {
 	v.socket, _ = async.adopt(&r, &task, peer)
 	v.deadline = async.deadline_after(&r, 20 * time.Millisecond)
 	async.wake(&r, &task)
-	testing.expect_value(t, async.run(&r).kind, .None)
+	testing.expect_value(t, async.run(&r), nil)
 	testing.expect_value(t, v.result, .Timeout)
 }
 
@@ -186,7 +186,7 @@ timer_and_external_wake_cannot_lose_suspension :: proc(t: ^testing.T) {
 		resume = proc(p: rawptr) -> async.Resume_Result {
 			v := cast(^State)p
 			intrinsics.atomic_add(&v.calls, 1)
-			if async.sleep_until(v.r, v.deadline).kind == .Pending {
+			if async.sleep_until(v.r, v.deadline) == .Pending {
 				return .Waiting
 			}
 			return .Done
@@ -197,7 +197,7 @@ timer_and_external_wake_cannot_lose_suspension :: proc(t: ^testing.T) {
 	async.spawn(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
-	testing.expect_value(t, async.reserve(&r, {8, 8}).kind, .None)
+	testing.expect_value(t, async.reserve(&r, {8, 8}), nil)
 
 	for _ in 0 ..< 20 {
 		async.wake(&r, &task)
@@ -222,17 +222,17 @@ stale_socket_handle_cannot_close_reused_slot_or_reinitialized_runtime :: proc(t:
 	client, peer := pair()
 	defer net.close(client)
 	old, err := async.adopt(&r, &task, peer)
-	assert(err.kind == .None)
-	testing.expect_value(t, async.close(old).kind, .None)
-	testing.expect_value(t, async.reserve(&r, {8, 8}).kind, .None)
+	assert(err == nil)
+	testing.expect_value(t, async.close(old), nil)
+	testing.expect_value(t, async.reserve(&r, {8, 8}), nil)
 	client2, peer2 := pair()
 	defer net.close(client2)
 	fresh: async.Socket
 	fresh, err = async.adopt(&r, &task, peer2)
-	assert(err.kind == .None)
-	testing.expect_value(t, async.close(old).kind, .Closed)
+	assert(err == nil)
+	testing.expect_value(t, async.close(old), async.General_Error.Closed)
 	_, err = async.bound_endpoint(fresh)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	async.destroy(&r)
 	async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1})
 	defer async.destroy(&r)
@@ -240,9 +240,9 @@ stale_socket_handle_cannot_close_reused_slot_or_reinitialized_runtime :: proc(t:
 	client3, peer3 := pair()
 	defer net.close(client3)
 	new_epoch, _ := async.adopt(&r, &task, peer3)
-	testing.expect_value(t, async.close(fresh).kind, .Closed)
+	testing.expect_value(t, async.close(fresh), async.General_Error.Closed)
 	_, err = async.bound_endpoint(new_epoch)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 }
 
 @(test)
@@ -258,17 +258,17 @@ capacity_failure_closes_consumed_descriptor_without_harming_existing_socket :: p
 	client, peer := pair()
 	defer net.close(client)
 	first, err := async.adopt(&r, &task, peer)
-	assert(err.kind == .None)
+	assert(err == nil)
 	client2, peer2 := pair()
 	defer net.close(client2)
 	_, err = async.adopt(&r, &task, peer2)
-	testing.expect_value(t, err.kind, .Capacity)
+	testing.expect_value(t, err, .Capacity)
 	buf: [1]byte
 	n, recv_err := net.recv_tcp(client2, buf[:])
 	testing.expect_value(t, recv_err, nil)
 	testing.expect_value(t, n, 0)
 	_, err = async.bound_endpoint(first)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 }
 
 @(test)
@@ -285,7 +285,7 @@ unregister_quiescent_task_removes_pending_io_before_storage_can_be_reused :: pro
 			socket := (cast(^async.Socket)p)^
 			buf: [1]byte
 			_, err := async.read(socket, buf[:])
-			assert(err.kind == .Pending)
+			assert(err == .Pending)
 			return .Waiting
 		},
 	}
@@ -294,11 +294,11 @@ unregister_quiescent_task_removes_pending_io_before_storage_can_be_reused :: pro
 	socket, _ = async.adopt(&r, &task, peer)
 	buf: [1]byte
 	_, err := async.read(socket, buf[:])
-	testing.expect_value(t, err.kind, .Wrong_Task)
+	testing.expect_value(t, err, .Wrong_Task)
 	async.wake(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
-	testing.expect_value(t, async.unregister(&r, &task).kind, .None)
+	testing.expect_value(t, async.unregister(&r, &task), nil)
 	testing.expect(t, !async.wake(&r, &task))
 	n, recv_err := net.recv_tcp(client, buf[:])
 	testing.expect_value(t, recv_err, nil)
@@ -314,7 +314,7 @@ external_close_wakes_a_suspended_read_with_closed :: proc(t: ^testing.T) {
 	defer net.close(client)
 	State :: struct {
 		socket: async.Socket,
-		result: async.Error_Kind,
+		result: async.Runtime_Error,
 	}
 
 	v: State
@@ -324,10 +324,10 @@ external_close_wakes_a_suspended_read_with_closed :: proc(t: ^testing.T) {
 			v := cast(^State)p
 			buf: [1]byte
 			_, err := async.read(v.socket, buf[:])
-			if err.kind == .Pending {
+			if err == .Pending {
 				return .Waiting
 			}
-			v.result = err.kind
+			v.result = err
 			return .Done
 		},
 	}
@@ -337,9 +337,9 @@ external_close_wakes_a_suspended_read_with_closed :: proc(t: ^testing.T) {
 	async.wake(&r, &task)
 	async.start(&r)
 	async.wait_idle(&r)
-	testing.expect_value(t, async.close(v.socket).kind, .None)
+	testing.expect_value(t, async.close(v.socket), nil)
 	async.wait_idle(&r)
-	testing.expect_value(t, v.result, .Closed)
+	testing.expect_value(t, v.result, async.General_Error.Closed)
 }
 
 @(test)
@@ -353,14 +353,14 @@ listen_failure_is_returned_without_disrupting_a_live_listener :: proc(t: ^testin
 
 	async.register(&r, &task)
 	first, err := async.listen(&r, &task, {net.IP4_Loopback, 0})
-	assert(err.kind == .None)
+	assert(err == nil)
 	ep: net.Endpoint
 	ep, err = async.bound_endpoint(first)
-	assert(err.kind == .None)
+	assert(err == nil)
 	_, err = async.listen(&r, &task, ep)
-	testing.expect_value(t, err.kind, .Network_Error)
+	testing.expectf(t, (err.(net.Network_Error) or_else nil) != nil, "a network error: %v", err)
 	_, err = async.bound_endpoint(first)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 }
 
 Growth_Allocator :: struct {
@@ -414,7 +414,7 @@ growth_allocation_failures_leave_both_capacities_and_queue_intact :: proc(t: ^te
 			allocator     = {growth_allocator_proc, &allocator},
 		}
 
-		assert(async.init(&r, config).kind == .None)
+		assert(async.init(&r, config) == nil)
 		calls := 0
 		task := async.Task {
 			data = &calls,
@@ -424,24 +424,24 @@ growth_allocation_failures_leave_both_capacities_and_queue_intact :: proc(t: ^te
 			},
 		}
 
-		assert(async.spawn(&r, &task).kind == .None)
+		assert(async.spawn(&r, &task) == nil)
 		allocator.calls = 0
 		allocator.fail_on = fail_on
 		before := allocator.live
-		testing.expect_value(t, async.reserve(&r, {8, 8}).kind, .Allocation_Failed)
+		testing.expect_value(t, async.reserve(&r, {8, 8}), .Out_Of_Memory)
 		testing.expect_value(t, async.capacity(&r), async.Capacity{2, 2})
 		testing.expect_value(t, allocator.live, before)
 		allocator.fail_on = 0
-		assert(async.reserve(&r, {8, 8}).kind == .None)
+		assert(async.reserve(&r, {8, 8}) == nil)
 		testing.expect_value(t, async.capacity(&r), async.Capacity{8, 8})
-		assert(async.reserve(&r, {1, 1}).kind == .None)
+		assert(async.reserve(&r, {1, 1}) == nil)
 		testing.expect_value(t, async.capacity(&r), async.Capacity{8, 8})
-		assert(async.start(&r).kind == .None)
-		assert(async.wait_idle(&r).kind == .None)
+		assert(async.start(&r) == nil)
+		assert(async.wait_idle(&r) == nil)
 		testing.expect_value(t, calls, 1)
 		async.shutdown(&r)
-		testing.expect_value(t, async.reserve(&r, {16, 16}).kind, .Stopping)
-		assert(async.destroy(&r).kind == .None)
+		testing.expect_value(t, async.reserve(&r, {16, 16}), .Stopping)
+		assert(async.destroy(&r) == nil)
 		testing.expect_value(t, allocator.live, 0)
 	}
 }
@@ -475,7 +475,7 @@ growth_order_resume :: proc(p: rawptr) -> async.Resume_Result {
 growth_preserves_wrapped_queue_order_while_callback_runs :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 4}).kind == .None)
+	assert(async.init(&r, {workers = 1, task_capacity = 4}) == nil)
 	defer async.destroy(&r)
 	state: Growth_Order
 	items: [6]Growth_Item
@@ -489,23 +489,23 @@ growth_preserves_wrapped_queue_order_while_callback_runs :: proc(t: ^testing.T) 
 		}
 	}
 
-	assert(async.start(&r).kind == .None)
+	assert(async.start(&r) == nil)
 	for i in 0 ..< 2 {
-		assert(async.spawn(&r, &tasks[i]).kind == .None)
+		assert(async.spawn(&r, &tasks[i]) == nil)
 	}
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	for i in 0 ..< 2 {
-		assert(async.unregister(&r, &tasks[i]).kind == .None)
+		assert(async.unregister(&r, &tasks[i]) == nil)
 	}
-	assert(async.spawn(&r, &tasks[2]).kind == .None)
+	assert(async.spawn(&r, &tasks[2]) == nil)
 	assert(sync.sema_wait_with_timeout(&state.entered, 2 * time.Second))
 	// Head now lies near the end of the ring; these three entries wrap it.
 	for i in 3 ..< 6 {
-		assert(async.spawn(&r, &tasks[i]).kind == .None)
+		assert(async.spawn(&r, &tasks[i]) == nil)
 	}
-	testing.expect_value(t, async.reserve(&r, {16, 0}).kind, .None)
+	testing.expect_value(t, async.reserve(&r, {16, 0}), nil)
 	sync.post(&state.release)
-	assert(async.wait_idle(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
 	testing.expect_value(t, state.order, [6]int{0, 1, 2, 3, 4, 5})
 }
 
@@ -519,7 +519,7 @@ growth_stop_producer :: proc(state: ^Growth_Stop) {
 
 	for i in 1 ..= 32 {
 		err := async.reserve(state.runtime, {8 + i * 8, 8 + i * 8})
-		assert(err.kind == .None || err.kind == .Stopping)
+		assert(err == nil || err == .Stopping)
 	}
 }
 
@@ -527,9 +527,9 @@ growth_stop_producer :: proc(state: ^Growth_Stop) {
 growth_and_shutdown_from_concurrent_producers_complete :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
+	assert(async.init(&r, {workers = 2, task_capacity = 8, io_capacity = 8}) == nil)
 	defer async.destroy(&r)
-	assert(async.start(&r).kind == .None)
+	assert(async.start(&r) == nil)
 	state := Growth_Stop {
 		runtime = &r,
 	}
@@ -553,6 +553,6 @@ growth_and_shutdown_from_concurrent_producers_complete :: proc(t: ^testing.T) {
 		thread.destroy(producer)
 	}
 	thread.destroy(stopper)
-	testing.expect_value(t, async.join(&r).kind, .None)
-	testing.expect_value(t, async.reserve(&r, {512, 512}).kind, .Stopping)
+	testing.expect_value(t, async.join(&r), nil)
+	testing.expect_value(t, async.reserve(&r, {512, 512}), .Stopping)
 }

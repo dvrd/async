@@ -98,7 +98,7 @@ handles_without_a_runtime_report_closed :: proc(t: ^testing.T) {
 	state, probe_error := probe_stream(zero)
 	testing.expect(t, state == .Invalid && probe_error == General_Error.Closed)
 	testing.expect_value(t, wait_stream(zero, true, false), General_Error.Closed)
-	testing.expect_value(t, wait_stream(zero, false, false), General_Error.Invalid_Config)
+	testing.expect_value(t, wait_stream(zero, false, false), .Invalid_Config)
 	testing.expect_value(t, wait_datagram(Datagram_Socket{}, false, true), General_Error.Closed)
 	testing.expect_value(t, close(zero), General_Error.Closed)
 	testing.expect_value(t, close(Datagram_Socket{}), General_Error.Closed)
@@ -239,8 +239,8 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	previous := _current_task
 	defer _current_task = previous
 	_current_task = &f.task
-	testing.expect_value(t, wait_stream(f.live, false, false), General_Error.Invalid_Config)
-	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch + 1, at = 5}), General_Error.Invalid_Config)
+	testing.expect_value(t, wait_stream(f.live, false, false), .Invalid_Config)
+	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch + 1, at = 5}), .Invalid_Config)
 	f.slot.expired = {.Read, .Write}
 	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch, at = 1}), General_Error.Timeout)
 	testing.expect_value(t, f.slot.expired, Directions{.Write})
@@ -276,7 +276,7 @@ listen_and_admission_refuse_before_opening_a_descriptor :: proc(t: ^testing.T) {
 
 	for backlog in ([]int{0, -1, int(max(i32)), int(max(i32)) + 1}) {
 		_, error = listen(&r, &task, {net.IP4_Loopback, 0}, backlog)
-		testing.expect_value(t, error, General_Error.Invalid_Config)
+		testing.expect_value(t, error, .Invalid_Config)
 	}
 
 	testing.expect_value(t, socket_admission_locked(&r, nil), General_Error.Not_Registered)

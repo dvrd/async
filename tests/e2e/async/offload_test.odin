@@ -313,7 +313,7 @@ blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: pr
 	p: async.Offload_Pool
 	assert(async.offload_init(&p, {workers = 1, capacity = 1}) == .None)
 	r: async.Runtime
-	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	s := Worker_Probe {
 		pool = &p,
 	}
@@ -324,10 +324,10 @@ blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: pr
 		on_done = probe_done,
 	}
 
-	assert(async.spawn(&r, &s.task).kind == .None)
-	assert(async.start(&r).kind == .None)
-	assert(async.wait_idle(&r).kind == .None)
-	assert(async.destroy(&r).kind == .None)
+	assert(async.spawn(&r, &s.task) == nil)
+	assert(async.start(&r) == nil)
+	assert(async.wait_idle(&r) == nil)
+	assert(async.destroy(&r) == nil)
 	testing.expect(t, s.resume_ok && s.done_ok)
 	work := async.Offload_Work {
 		run = proc(_: rawptr, _: async.Offload_Work_Context) -> bool {

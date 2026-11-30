@@ -167,8 +167,8 @@ close_done :: proc(op: ^net.Async_Operation) {
 }
 
 wrap :: proc(s: ^Client, socket: async.Socket) {
-	assert(async.connection_init_executor(&s.loop, s.r, &s.task, s.budget).kind == .None)
-	assert(async.connection_init_transport(&s.backend, &s.loop, socket).kind == .None)
+	assert(async.connection_init_executor(&s.loop, s.r, &s.task, s.budget) == nil)
+	assert(async.connection_init_transport(&s.backend, &s.loop, socket) == nil)
 	s.owner = sync.current_thread_id()
 	name := "wrong.example" if s.mode == .Wrong_Host else "localhost"
 	assert(
@@ -216,7 +216,7 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 
 		if !s.connected {
 			pending, error := async.begin_connect(s.r, &s.task, s.endpoint, s.budget)
-			assert(error.kind == .None)
+			assert(error == nil)
 			s.connecting = pending
 		}
 
@@ -229,13 +229,13 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	if !s.wrapped {
 		socket, error := async.finish_connect(s.connecting, s.budget)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return .Waiting
 		}
-		if error.kind != .None {
+		if error != nil {
 			fmt.eprintf("numeric connect failed: %v\n", error)
 		}
-		assert(error.kind == .None)
+		assert(error == nil)
 		wrap(s, socket)
 	}
 
@@ -320,7 +320,7 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 		allocator     = allocator,
 	}
 
-	assert(async.init(&r, config).kind == .None)
+	assert(async.init(&r, config) == nil)
 	pool := new(tls.Cert_Pool, allocator)
 	defer free(pool, allocator)
 	root := #load("../../../testdata/credentials/pss-root.pem") if mode == .Wrong_Root else #load("../../../testdata/credentials/root.pem")
@@ -344,7 +344,7 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 			on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^Client)p).done, 1)},
 		}
 
-		assert(async.register(&r, &s.task).kind == .None)
+		assert(async.register(&r, &s.task) == nil)
 
 		if admitted {
 			socket, error := net.dial_tcp_until(endpoint, time.time_add(time.now(), time.Second))
@@ -356,13 +356,13 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 		assert(async.wake(&r, &s.task))
 	}
 
-	assert(async.start(&r).kind == .None)
+	assert(async.start(&r) == nil)
 	start := time.tick_now()
 	cancel_sent := false
 
 	for {
 		if mode == .Cancel && !cancel_sent && intrinsics.atomic_load(&clients[0].wrapped_signal) == 1 {
-			assert(async.cancel(&r, &clients[0].task).kind == .None)
+			assert(async.cancel(&r, &clients[0].task) == nil)
 			cancel_sent = true
 		}
 
@@ -385,8 +385,8 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 		thread.yield()
 	}
 
-	assert(async.wait_idle(&r).kind == .None)
-	assert(async.destroy(&r).kind == .None)
+	assert(async.wait_idle(&r) == nil)
+	assert(async.destroy(&r) == nil)
 	report_clients(clients, mode)
 }
 

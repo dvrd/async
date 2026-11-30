@@ -38,15 +38,15 @@ fingerprint :: proc(owner: ^async.Certificate) -> [32]u8 {
 }
 
 start_runtime :: proc(r: ^async.Runtime) {
-	assert(async.init(r, {workers = 2, task_capacity = 64, io_capacity = 128}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 64, io_capacity = 128}) == nil)
+	assert(async.start(r) == nil)
 }
 
 stop_runtime :: proc(r: ^async.Runtime) {
-	assert(async.wait_idle(r).kind == .None)
+	assert(async.wait_idle(r) == nil)
 	async.shutdown(r)
-	assert(async.join(r).kind == .None)
-	assert(async.destroy(r).kind == .None)
+	assert(async.join(r) == nil)
+	assert(async.destroy(r) == nil)
 }
 
 // ---- server, server-h3: the unified Server ----
@@ -81,7 +81,7 @@ server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !app.begun {
 		app.begun = true
 		app.begin_error = async.server_begin(&app.server, &app.task, app.config, handler, app)
-		if app.begin_error.kind != .None {
+		if app.begin_error != nil {
 			sync.post(&app.ready)
 			return .Done
 		}
@@ -124,9 +124,9 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 			sync.post(&app.done)
 		},
 	}
-	assert(async.spawn(&r, &app.task).kind == .None)
+	assert(async.spawn(&r, &app.task) == nil)
 	assert(sync.sema_wait_with_timeout(&app.ready, 5 * time.Second))
-	fmt.assertf(app.begin_error.kind == .None, "server_begin: %v", app.begin_error)
+	fmt.assertf(app.begin_error == nil, "server_begin: %v", app.begin_error)
 	fmt.printf("READY 127.0.0.1:%d\n", app.quic_port if mode == "server-h3" else app.port)
 	// The peer closes stdin once its client finished.
 	buffer: [64]u8
@@ -179,17 +179,17 @@ run_step :: proc(run: ^Run) {
 	if !run.begun {
 		run.begun = true
 		deadline := async.deadline_after(run.r, 4 * time.Second)
-		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error.kind != .None {
+		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error != nil {
 			run_end(run, error)
 			return
 		}
 	}
 	if !run.sent {
 		error := async.client_exchange_finish(&run.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			run_end(run, error)
 			return
 		}
@@ -197,10 +197,10 @@ run_step :: proc(run: ^Run) {
 	}
 	if !run.head {
 		head, error := async.client_exchange_head(&run.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			run_end(run, error)
 			return
 		}
@@ -210,13 +210,13 @@ run_step :: proc(run: ^Run) {
 	buffer: [256]u8
 	for {
 		n, error := async.client_exchange_read(&run.x, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			append(&run.body, ..buffer[:n])
 			continue
 		case .Pending:
 			return
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 			run_end(run, {})
 		case:
 			run_end(run, error)
@@ -229,7 +229,7 @@ client_resume :: proc(data: rawptr) -> async.Resume_Result {
 	run := cast(^Run)data
 	if !run.started {
 		run.started = true
-		if error := async.client_begin(&run.client, &run.task, run.config); error.kind != .None {
+		if error := async.client_begin(&run.client, &run.task, run.config); error != nil {
 			run.error = error
 			return .Done
 		}
@@ -261,7 +261,7 @@ request :: proc(mode, endpoint: string, roots: ^async.Cert_Pool, owner: ^async.C
 	}
 	if mode == "client-h3" {
 		// HTTP/3 alone: no fallback to TCP hides an HTTP/3 refusal.
-		assert(async.h3_pool_init(&pool, {}).kind == .None)
+		assert(async.h3_pool_init(&pool, {}) == nil)
 		run.config.protocols = {.H3}
 		run.config.h3_pool = &pool
 	}
@@ -282,23 +282,23 @@ request :: proc(mode, endpoint: string, roots: ^async.Cert_Pool, owner: ^async.C
 			sync.post(&run.done)
 		},
 	}
-	assert(async.spawn(&r, &run.task).kind == .None)
+	assert(async.spawn(&r, &run.task) == nil)
 	assert(sync.sema_wait_with_timeout(&run.done, 15 * time.Second))
 	stop_runtime(&r)
 	if mode == "client-h3" {
-		assert(async.h3_pool_destroy(&pool).kind == .None)
+		assert(async.h3_pool_destroy(&pool) == nil)
 	}
 	fmt.assertf(run.finished, "the exchange did not end: %v", run.error)
 	if expect {
 		fmt.assertf(
-			run.error.kind == .None && run.status == 200 && string(run.body[:]) == "OK",
+			run.error == nil && run.status == 200 && string(run.body[:]) == "OK",
 			"%v %d %q",
 			run.error,
 			run.status,
 			string(run.body[:]),
 		)
 	} else {
-		fmt.assertf(run.error.kind != .None, "succeeded: %d %q", run.status, string(run.body[:]))
+		fmt.assertf(run.error != nil, "succeeded: %d %q", run.status, string(run.body[:]))
 	}
 	if mode == "client-h3" {
 		fmt.assertf(run.protocol == .H3, "ran over %v", run.protocol)

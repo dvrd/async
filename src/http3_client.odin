@@ -950,7 +950,7 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 			sync.unlock(&p._mutex)
 			// While the tunnel opens, the capsule's Invalid_Request is the
 			// server not enabling extended CONNECT: .Unsupported.
-			error := Error(General_Error.Unsupported) if e == .Invalid_Request else h3_client_error(e)
+			error := Error(.Unsupported) if e == .Invalid_Request else h3_client_error(e)
 			h3_tunnel_close(t, error, e)
 			return .Done
 		}

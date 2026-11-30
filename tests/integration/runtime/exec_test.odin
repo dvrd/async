@@ -44,7 +44,7 @@ exec_resume :: proc(data: rawptr) -> rt.Resume_Result {
 	task := s.task
 
 	listener, listen_error := rt.listen(s.runtime, task, {net.IP4_Loopback, 0})
-	if listen_error.kind != .None {
+	if listen_error != nil {
 		s.failure = "listen"
 		return .Done
 	}
@@ -64,19 +64,19 @@ exec_resume :: proc(data: rawptr) -> rt.Resume_Result {
 		return .Done
 	}
 	accepted, accept_error := rt.accept(listener, rt.deadline_after(s.runtime, time.Second))
-	if accept_error.kind != .None {
+	if accept_error != nil {
 		s.failure = "accept"
 		return .Done
 	}
 	defer net.close(accepted)
 	connecting, connect_error := rt.begin_connect(s.runtime, task, endpoint, rt.deadline_after(s.runtime, time.Second))
-	if connect_error.kind != .None {
+	if connect_error != nil {
 		s.failure = "begin_connect"
 		return .Done
 	}
 	defer rt.close_connect(connecting)
 	datagram, bind_error := rt.bind_udp(s.runtime, task, {net.IP4_Loopback, 0})
-	if bind_error.kind != .None {
+	if bind_error != nil {
 		s.failure = "bind_udp"
 		return .Done
 	}
@@ -105,7 +105,7 @@ exec_resume :: proc(data: rawptr) -> rt.Resume_Result {
 a_child_process_inherits_none_of_the_sockets_the_runtime_creates :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	r: rt.Runtime
-	assert(rt.init(&r, {workers = 1, task_capacity = 1, io_capacity = 4}).kind == .None)
+	assert(rt.init(&r, {workers = 1, task_capacity = 1, io_capacity = 4}) == nil)
 	defer rt.destroy(&r)
 	s := Exec_State {
 		runtime = &r,
@@ -115,15 +115,15 @@ a_child_process_inherits_none_of_the_sockets_the_runtime_creates :: proc(t: ^tes
 		resume = exec_resume,
 	}
 	s.task = &task
-	assert(rt.register(&r, &task).kind == .None)
+	assert(rt.register(&r, &task) == nil)
 	assert(rt.wake(&r, &task))
-	assert(rt.start(&r).kind == .None)
+	assert(rt.start(&r) == nil)
 	began := time.tick_now()
 	for intrinsics.atomic_load(&s.done) == 0 {
 		assert(time.tick_since(began) < 5 * time.Second)
 		thread.yield()
 	}
-	assert(rt.wait_idle(&r).kind == .None)
+	assert(rt.wait_idle(&r) == nil)
 
 	testing.expect_value(t, s.failure, "")
 	// Only the control descriptor reaches the child.

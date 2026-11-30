@@ -68,9 +68,10 @@ H2E_Tunnel_Seen :: struct {
 	echoed:               int,
 	finished:             bool,
 	// The first read error other than .Pending and .Peer_Closed, and
-	// h2_tunnel_failure when it came.
+	// h2_tunnel_failure and h2_tunnel_peer_code when it came.
 	read_error:           async.Error,
-	failure:              async.H2_Failure,
+	failure:              async.Error,
+	peer_code:            u32,
 }
 
 H2E_App :: struct {
@@ -91,7 +92,7 @@ H2E_App :: struct {
 	// Each connection's Stream was quiescent when its task retired.
 	quiescent:  [H2E_CONNS]bool,
 	// Each connection's h2_server_failure when it retired.
-	failures:   [H2E_CONNS]async.H2_Failure,
+	failures:   [H2E_CONNS]async.Error,
 	// Each connection's on_cancel calls when it retired: h2e_app_stop frees
 	// the connection, so a test reads them here.
 	cancels:    [H2E_CONNS]int,
@@ -248,10 +249,10 @@ h2e_accept_loop :: proc(app: ^H2E_App) {
 			on_cancel = h2e_conn_cancel,
 			on_done   = h2e_conn_done,
 		}
-		assert(async.register(app.r, &c.task).kind == .None)
-		adopted: async.Error
+		assert(async.register(app.r, &c.task) == nil)
+		adopted: async.Runtime_Error
 		c.socket, adopted = async.adopt(app.r, &c.task, socket)
-		assert(adopted.kind == .None)
+		assert(adopted == nil)
 		assert(async.wake(app.r, &c.task))
 	}
 }
@@ -261,36 +262,36 @@ h2e_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !c.begun {
 		c.begun = true
 		if c.app.tls != nil {
-			if error := async.accept_tls_begin(&c.stream, &c.task, c.socket, c.app.tls^); error.kind != .None {
+			if error := async.accept_tls_begin(&c.stream, &c.task, c.socket, c.app.tls^); error != nil {
 				c.begin_error = error
 				_ = async.close(c.socket)
 				return .Done
 			}
 			c.handshaking = true
-		} else if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error.kind != .None {
+		} else if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error != nil {
 			c.begin_error = error
 			_ = async.close(c.socket)
 			return .Done
 		}
 	}
 	if c.handshaking {
-		if error := async.stream_drive(&c.stream); error.kind != .None {
+		if error := async.stream_drive(&c.stream); error != nil {
 			c.begin_error = error
 			return h2e_conn_abort(c)
 		}
 		error := async.accept_tls_finish(&c.stream)
-		if error.kind == .Pending {
-			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+		if error == .Pending {
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 		}
-		if error.kind != .None || c.stream.protocol != async.ALPN_H2 {
-			c.begin_error = error if error.kind != .None else async.Error{kind = .Invalid_Config}
+		if error != nil || c.stream.protocol != async.ALPN_H2 {
+			c.begin_error = error if error != nil else async.General_Error.Invalid_Config
 			return h2e_conn_abort(c)
 		}
 		c.handshaking = false
 	}
 	if !intrinsics.atomic_load(&c.serving) {
 		if error := async.h2_server_begin(&c.server, &c.task, &c.stream, c.app.config, h2e_handler, c.app);
-		   error.kind != .None {
+		   error != nil {
 			c.begin_error = error
 			async.stream_abort(&c.stream)
 			return .Done
@@ -309,7 +310,7 @@ h2e_conn_abort :: proc(c: ^H2E_Conn) -> async.Resume_Result {
 		return .Done
 	}
 
-	return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+	return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 }
 
 h2e_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
@@ -387,27 +388,27 @@ h2e_app_stop :: proc(t: ^testing.T, app: ^H2E_App) {
 	}
 	for i in 0 ..< count {
 		c := app.conns[i]
-		testing.expectf(t, c.begin_error.kind == .None, "connection %d began: %v", i, c.begin_error)
+		testing.expectf(t, c.begin_error == nil, "connection %d began: %v", i, c.begin_error)
 		free(c, runtime.heap_allocator())
 	}
 }
 
 h2e_runtime :: proc(r: ^async.Runtime) {
-	assert(async.init(r, {workers = 2, task_capacity = 16, io_capacity = 32}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 16, io_capacity = 32}) == nil)
+	assert(async.start(r) == nil)
 }
 
 // Starts the response: an exchange with one content-type field.
 h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
-	if async.exchange_init(&q.x, method, {}, q.allocator).kind != .None {
+	if async.exchange_init(&q.x, method, {}, q.allocator) != nil {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}}
-	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}).kind != .None {
+	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}) != nil {
 		return false
 	}
-	if async.h2_respond(server, request.id, &q.x).kind != .None {
+	if async.h2_respond(server, request.id, &q.x) != nil {
 		return false
 	}
 	q.responded = true
@@ -454,11 +455,11 @@ h2e_read_body :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^
 			append(&q.body, ..buffer[:n])
 			continue
 		}
-		if error.kind != .Pending && error.kind != .Peer_Closed && q.app.body_error.kind == .None {
+		if error != .Pending && error != async.General_Error.Peer_Closed && q.app.body_error == nil {
 			q.app.body_error = error
 		}
 
-		return error.kind == .Peer_Closed
+		return error == async.General_Error.Peer_Closed
 	}
 }
 
@@ -480,13 +481,14 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			_, app.reset_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_add(&app.resets, 1)
 		}
-		if q.route == .Direct && q.accepted && app.direct.read_error.kind == .None {
+		if q.route == .Direct && q.accepted && app.direct.read_error == nil {
 			// The tunnel's last word: what a read says once the stream closed.
 			buffer: [16]u8
 			_, error := async.h2_tunnel_read(&q.tunnel, buffer[:])
-			if error.kind != .None && error.kind != .Pending && error.kind != .Peer_Closed {
+			if error != nil && error != .Pending && error != async.General_Error.Peer_Closed {
 				app.direct.read_error = error
 				app.direct.failure = async.h2_tunnel_failure(&q.tunnel)
+				app.direct.peer_code = async.h2_tunnel_peer_code(&q.tunnel)
 			}
 		}
 		if q.route == .Hold {
@@ -549,7 +551,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Four, .Four_Free:
 		if !q.responded {
 			if q.route == .Four_Free {
-				assert(async.h2_response_min_rate(server, request.id, -1).kind == .None)
+				assert(async.h2_response_min_rate(server, request.id, -1) == nil)
 			}
 			if !h2e_respond(server, request, q, 200, H2O_FOUR) {
 				return .Done
@@ -559,7 +561,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Defer:
 		if !q.deferring {
 			producer, error := async.h2_request_defer(server, request.id)
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			q.deferring = true
@@ -584,7 +586,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Slow:
 		if !q.deferring {
 			producer, error := async.h2_request_defer(server, request.id)
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			q.deferring = true
@@ -626,10 +628,10 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Direct:
 		if !q.accepted {
 			error := async.h2_tunnel_accept(server, request.id, 200, []http.Header{{"Sec-WebSocket-Protocol", "echo"}}, &q.tunnel)
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Yield
 			}
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -638,10 +640,10 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Step:
 		if !q.accepted {
 			error := async.h2_tunnel_accept(server, request.id, 200, nil, &q.tunnel)
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Yield
 			}
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -650,10 +652,10 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Timer:
 		if !q.accepted {
 			error := async.h2_tunnel_accept(server, request.id, 200, nil, &q.tunnel)
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Yield
 			}
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -719,7 +721,7 @@ h2e_tunnel_echo :: proc(q: ^H2E_Req, seen: ^H2E_Tunnel_Seen) {
 		if q.out_at < q.out_len {
 			n, error := async.h2_tunnel_write(&q.tunnel, q.out[q.out_at:q.out_len])
 			q.out_at += n
-			if error.kind != .None {
+			if error != nil {
 				return
 			}
 			if q.out_at < q.out_len {
@@ -744,12 +746,13 @@ h2e_tunnel_echo :: proc(q: ^H2E_Req, seen: ^H2E_Tunnel_Seen) {
 			q.out_len = 5 + copy(q.out[5:], buffer[:n])
 			continue
 		}
-		if error.kind != .None && error.kind != .Pending && error.kind != .Peer_Closed && seen.read_error.kind == .None {
+		if error != nil && error != .Pending && error != async.General_Error.Peer_Closed && seen.read_error == nil {
 			seen.read_error = error
 			seen.failure = async.h2_tunnel_failure(&q.tunnel)
+			seen.peer_code = async.h2_tunnel_peer_code(&q.tunnel)
 		}
-		if error.kind == .Peer_Closed && !q.finished {
-			if async.h2_tunnel_finish(&q.tunnel).kind == .None {
+		if error == async.General_Error.Peer_Closed && !q.finished {
+			if async.h2_tunnel_finish(&q.tunnel) == nil {
 				q.finished = true
 				seen.finished = true
 			}
@@ -1153,7 +1156,7 @@ h2_server_peer_reset_mid_response :: proc(t: ^testing.T) {
 		testing.expect_value(t, intrinsics.atomic_load(&app.resets), 1)
 		// The peer's RST_STREAM is .Peer_Reset, not .Closed or .Cancelled
 		// (docs/errors.md, row 11).
-		testing.expect_value(t, app.reset_read.kind, async.Error_Kind.Peer_Reset)
+		testing.expect_value(t, app.reset_read, .Peer_Reset)
 	}
 
 	hello := h2e_client_open(&cl, "GET", "/hello", true)
@@ -1274,7 +1277,7 @@ h2_server_close_reads_out_the_peer :: proc(t: ^testing.T) {
 // Our own shutdown, as Go's server does it: one GOAWAY (NO_ERROR) naming the
 // open request, and no PING barrier. A stream the client opened after that
 // GOAWAY left is ignored: the client's engine reports it not processed (the
-// client facade's H2_Failure.not_processed), and its handler never runs. The
+// client facade's h2_exchange_not_processed), and its handler never runs. The
 // open request completes, then the server closes the connection.
 @(test)
 h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
@@ -1659,9 +1662,9 @@ h2_server_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 
 	for seen, i in ([]H2E_Tunnel_Seen{app.direct, app.step}) {
 		name := "direct" if i == 0 else "step"
-		testing.expectf(t, seen.read_error.kind == .Peer_Reset, "%s: the tunnel's read after the reset: %v", name, seen.read_error)
-		testing.expectf(t, seen.failure.error.kind == .Peer_Reset, "%s: h2_tunnel_failure(...).error: %v", name, seen.failure)
-		testing.expectf(t, seen.failure.peer_code == u32(http2.Error_Code.Cancel), "%s: the peer's code: %v", name, seen.failure.peer_code)
+		testing.expectf(t, seen.read_error == .Peer_Reset, "%s: the tunnel's read after the reset: %v", name, seen.read_error)
+		testing.expectf(t, seen.failure == .Peer_Reset, "%s: h2_tunnel_failure(...): %v", name, seen.failure)
+		testing.expectf(t, seen.peer_code == u32(http2.Error_Code.Cancel), "%s: the peer's code: %v", name, seen.peer_code)
 	}
 }
 
@@ -1789,9 +1792,10 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	net.close(socket)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
-	// The settings timeout ended the connection: .Timeout, not the
-	// .Network_Error it was labelled before (docs/errors.md, row 15).
-	testing.expect_value(t, app.failures[0].error.kind, async.Error_Kind.Timeout)
+	// The settings timeout ended the connection (docs/errors.md, row 15):
+	// h2_server_failure names the engine's SETTINGS_TIMEOUT behind the
+	// .Timeout the calls return.
+	testing.expect_value(t, app.failures[0], async.H2_Error_Code.Settings_Timeout)
 }
 
 // A request whose body stalls past body_timeout is reset; another request on
@@ -1869,7 +1873,7 @@ h2_server_response_timeout_resets_an_unanswered_request :: proc(t: ^testing.T) {
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
-	testing.expect_value(t, app.hold_read.kind, async.Error_Kind.Timeout)
+	testing.expect_value(t, app.hold_read, .Timeout)
 }
 
 // A request that declares a body over max_request_body_bytes is answered 413
@@ -1925,7 +1929,7 @@ h2_server_ends_a_body_that_grows_past_its_limit :: proc(t: ^testing.T) {
 		testing.expect_value(t, post.status, 413)
 		testing.expect(t, !post.reset || post.reset_code == .No_Error, "reset, if at all, with NO_ERROR")
 	}
-	testing.expect_value(t, app.body_error.kind, async.Error_Kind.Capacity)
+	testing.expect_value(t, app.body_error, .Capacity)
 
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
@@ -1959,7 +1963,7 @@ h2_server_cancels_an_answered_request_whose_body_grows_past_its_limit :: proc(t:
 		for intrinsics.atomic_load(&app.resets) == 0 && time.tick_since(start) < 10 * time.Second {
 			h2e_client_pump(&cl)
 		}
-		testing.expect_value(t, app.reset_read.kind, async.Error_Kind.Capacity)
+		testing.expect_value(t, app.reset_read, .Capacity)
 	}
 
 	h2e_client_destroy(&cl)

@@ -164,8 +164,8 @@ h3e_byte :: proc(i: int) -> u8 {
 
 // Starts a runtime and the listener task; returns once the listener is bound.
 h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Listener_Config) -> bool {
-	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}) == nil)
+	assert(async.start(r) == nil)
 	store, store_error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 	assert(store_error == nil)
 	app.r = r
@@ -181,13 +181,13 @@ h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async
 		resume  = h3e_resume,
 		on_done = h3e_done,
 	}
-	assert(async.register(r, &app.task).kind == .None)
+	assert(async.register(r, &app.task) == nil)
 	assert(async.wake(r, &app.task))
 	if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the listener began") {
 		return false
 	}
 
-	return testing.expectf(t, app.begin_error.kind == .None && app.port > 0, "h3_listener_begin: %v port %d", app.begin_error, app.port)
+	return testing.expectf(t, app.begin_error == nil && app.port > 0, "h3_listener_begin: %v port %d", app.begin_error, app.port)
 }
 
 h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
@@ -196,11 +196,11 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !app.begun {
 		app.begun = true
 		app.begin_error = async.h3_listener_begin(&app.listener, &app.task, app.config, h3e_handler, app)
-		if app.begin_error.kind == .None {
+		if app.begin_error == nil {
 			app.port = async.h3_listener_port(&app.listener)
 		}
 		sync.post(&app.ready)
-		if app.begin_error.kind != .None {
+		if app.begin_error != nil {
 			return .Done
 		}
 	}
@@ -229,14 +229,14 @@ h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 h3e_respond :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
 	// Up to the largest body, so a client's own limit is what a test meets.
-	if async.exchange_init(&q.x, method, {max_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()).kind != .None {
+	if async.exchange_init(&q.x, method, {max_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()) != nil {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}, {"X-Served-By", "h3"}}
-	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}).kind != .None {
+	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}) != nil {
 		return false
 	}
-	if async.h3_respond(l, request.id, &q.x).kind != .None {
+	if async.h3_respond(l, request.id, &q.x) != nil {
 		return false
 	}
 	q.responded = true
@@ -314,7 +314,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 					append(&q.body, ..buffer[:n])
 					continue
 				}
-				if error.kind != .Peer_Closed {
+				if error != async.General_Error.Peer_Closed {
 					return .Done
 				}
 				break
@@ -361,14 +361,14 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			append(&q.body, ..encoded)
 			delete(encoded, runtime.heap_allocator())
-			if async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()).kind != .None {
+			if async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()) != nil {
 				return .Done
 			}
 			headers := []http.Header{{"Content-Encoding", "gzip"}}
-			if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(q.body))}).kind != .None {
+			if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(q.body))}) != nil {
 				return .Done
 			}
-			if async.h3_respond(l, request.id, &q.x).kind != .None {
+			if async.h3_respond(l, request.id, &q.x) != nil {
 				return .Done
 			}
 			q.responded = true
@@ -379,7 +379,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			app.open_seen = async.h3_listener_open_requests(l)
 			app.allocator = request.allocator.procedure != nil && request.allocator.data == app.listener._config.allocator.data
 			producer, error := async.h3_request_defer(l, request.id)
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			q.deferring = true
@@ -397,7 +397,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		h3e_submit(q, 5, transmute([]u8)string("slow\n"))
 	case .Bulk:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -405,7 +405,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		}
 	case .Timer:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -414,7 +414,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 	case .Defer:
 		if !q.deferring {
 			producer, error := async.h3_request_defer(l, request.id)
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			q.deferring = true
@@ -439,7 +439,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 	case .Direct:
 		if !q.accepted {
 			headers := []http.Header{{"Sec-WebSocket-Protocol", "echo"}}
-			if async.h3_tunnel_accept(l, request.id, 200, headers, &q.tunnel).kind != .None {
+			if async.h3_tunnel_accept(l, request.id, 200, headers, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -447,7 +447,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		h3e_tunnel_echo(q, &app.direct)
 	case .Step:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -463,7 +463,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		}
 	case .Reset:
 		if !q.accepted {
-			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel).kind != .None {
+			if async.h3_tunnel_accept(l, request.id, 200, nil, &q.tunnel) != nil {
 				return .Done
 			}
 			q.accepted = true
@@ -523,7 +523,7 @@ h3e_timer_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume
 		buffer: [64]u8
 		for {
 			_, error := async.h3_tunnel_read(t, buffer[:])
-			if error.kind != .None {
+			if error != nil {
 				break
 			}
 		}
@@ -554,7 +554,7 @@ h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
 	for {
 		for q.out_at < q.out_len {
 			n, error := async.h3_tunnel_write(&q.tunnel, q.out[q.out_at:q.out_len])
-			if error.kind != .None {
+			if error != nil {
 				return
 			}
 			q.out_at += n
@@ -572,8 +572,8 @@ h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
 			q.out_len = 5 + copy(q.out[5:], buffer[:n])
 			continue
 		}
-		if error.kind == .Peer_Closed && !q.finished {
-			if async.h3_tunnel_finish(&q.tunnel).kind == .None {
+		if error == async.General_Error.Peer_Closed && !q.finished {
+			if async.h3_tunnel_finish(&q.tunnel) == nil {
 				q.finished = true
 				seen.finished = true
 			}
@@ -590,7 +590,7 @@ h3e_bulk_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_
 	for {
 		for q.bulk_at < q.bulk_len {
 			n, error := async.h3_tunnel_write(t, q.bulk[q.bulk_at:q.bulk_len])
-			if error.kind != .None {
+			if error != nil {
 				return .Waiting
 			}
 			q.bulk_at += n
@@ -602,8 +602,8 @@ h3e_bulk_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_
 			q.bulk_len = n
 			continue
 		}
-		if error.kind == .Peer_Closed && !q.finished {
-			if async.h3_tunnel_finish(t).kind == .None {
+		if error == async.General_Error.Peer_Closed && !q.finished {
+			if async.h3_tunnel_finish(t) == nil {
 				q.finished = true
 				app.bulk_finished = true
 			}

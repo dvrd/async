@@ -28,20 +28,20 @@ coding_sample :: proc(size: int) -> []u8 {
 coding_encode :: proc(t: ^testing.T, coding: async.Coding, input: []u8) -> [dynamic]u8 {
 	output := make([dynamic]u8, runtime.heap_allocator())
 	e: async.Body_Encoder
-	if !testing.expect(t, async.body_encoder_init(&e, {coding = coding, gzip_level = 4}).kind == .None) {
+	if !testing.expect(t, async.body_encoder_init(&e, {coding = coding, gzip_level = 4}) == nil) {
 		return output
 	}
 	defer async.body_encoder_destroy(&e)
 	buffer: [333]u8
 	offset := 0
 	for _ in 0 ..< 1_000_000 {
-		if async.body_encoder_failure(&e).kind != .None {
+		if async.body_encoder_failure(&e) != nil {
 			testing.expectf(t, false, "%v encoder failed", coding)
 			return output
 		}
 		if offset < len(input) {
 			offset += async.body_encoder_write(&e, input[offset:min(len(input), offset + 5000)])
-		} else if async.body_encoder_finish(&e).kind == .None && async.body_encoder_pending(&e) == 0 {
+		} else if async.body_encoder_finish(&e) == nil && async.body_encoder_pending(&e) == 0 {
 			break
 		}
 		count := async.body_encoder_pull(&e, buffer[:])
@@ -64,7 +64,7 @@ coding_decode :: proc(
 ) {
 	output := make([dynamic]u8, runtime.heap_allocator())
 	d: async.Body_Decoder
-	if !testing.expect(t, async.body_decoder_init(&d, {coding = coding, max_decoded_bytes = max_decoded}).kind == .None) {
+	if !testing.expect(t, async.body_decoder_init(&d, {coding = coding, max_decoded_bytes = max_decoded}) == nil) {
 		return output, .Invalid_State
 	}
 	defer async.body_decoder_destroy(&d)

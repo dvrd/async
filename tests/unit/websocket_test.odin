@@ -441,7 +441,7 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 	message: WS_Message
 	testing.expect_value(t, ws_session_message_next(&s, &message), nil)
 	testing.expect(t, message.kind == .Text && string(message.payload) == "one")
-	testing.expect_value(t, ws_session_message_next(&s, &message), General_Error.Pending)
+	testing.expect_value(t, ws_session_message_next(&s, &message), .Pending)
 	_ = ws_session_resume(&s)
 	testing.expect_value(t, ws_session_message_next(&s, &message), nil)
 	testing.expect(t, message.kind == .Binary && string(message.payload) == "two")
@@ -472,7 +472,7 @@ ws_message_send_kinds :: proc(t: ^testing.T) {
 	ws_memory_session(t, &s, &r, &m, .Server, {max_message_bytes = 8})
 	defer ws_session_destroy(&s)
 	payload: [16]u8
-	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload[:]), General_Error.Capacity)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload[:]), .Capacity)
 	testing.expect_value(t, ws_session_message_send(&s, .Text, []u8{0xff}), General_Error.Invalid_Config)
 	testing.expect_value(t, ws_session_ping(&s, make([]u8, 126, context.temp_allocator)), General_Error.Invalid_Config)
 }
@@ -577,7 +577,7 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
-	testing.expect_value(t, m.close.error, General_Error.Timeout)
+	testing.expect_value(t, m.close.error, .Timeout)
 	testing.expect(t, !m.close.clean)
 }
 
@@ -596,7 +596,7 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 
 	m.blocked = true
 	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("12345")), nil)
-	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("67890")), General_Error.Pending)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("67890")), .Pending)
 	_ = ws_session_resume(&s)
 	testing.expect(t, s._write_deadline != {} && m.armed == s._write_deadline, "the write deadline is armed")
 	m.blocked, m.write_limit = false, 1
@@ -614,18 +614,18 @@ ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 	s: WS_Session
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, ws_session_cancel(&s), Resume_Result.Done)
-	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), General_Error.Not_Initialized)
-	testing.expect_value(t, ws_session_close(&s, 1000, ""), General_Error.Not_Initialized)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), .Not_Initialized)
+	testing.expect_value(t, ws_session_close(&s, 1000, ""), .Not_Initialized)
 	message: WS_Message
-	testing.expect_value(t, ws_session_message_next(&s, &message), General_Error.Not_Initialized)
+	testing.expect_value(t, ws_session_message_next(&s, &message), .Not_Initialized)
 	testing.expect_value(t, ws_session_protocol(&s), "")
 	ws_session_destroy(&s)
 
 	testing.expect_value(t, ws_session_init(&s, .Server, {}), nil)
 	testing.expect_value(t, ws_session_init(&s, .Server, {}), General_Error.Already_Initialized)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
-	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), General_Error.Wrong_Phase)
-	testing.expect_value(t, ws_session_bind(&s, H1_Upgrade{}), General_Error.Not_Initialized)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil), .Wrong_Phase)
+	testing.expect_value(t, ws_session_bind(&s, H1_Upgrade{}), .Not_Initialized)
 	ws_session_destroy(&s)
 	testing.expect(t, s._self == nil)
 }
@@ -721,20 +721,20 @@ ws_tunnel_entry_points_check_the_task_first :: proc(t: ^testing.T) {
 	server._driver.task = &other
 	s: WS_Session
 	_, accepted := ws_accept_h2(&server, &request, {}, &s, {})
-	testing.expect_value(t, accepted, General_Error.Wrong_Task)
+	testing.expect_value(t, accepted, .Wrong_Task)
 	testing.expect(t, s._self == nil, "ws_accept_h2 left the session alone")
 
 	l: H3_Listener
 	l._task = &other
 	h3_request := H3_Request{method = "CONNECT", protocol = "websocket", authority = "example.com", path = "/"}
 	_, accepted = ws_accept_h3(&l, &h3_request, {}, &s, {})
-	testing.expect_value(t, accepted, General_Error.Wrong_Task)
+	testing.expect_value(t, accepted, .Wrong_Task)
 	testing.expect(t, s._self == nil, "ws_accept_h3 left the session alone")
 
 	c: H2_Client
 	c._driver.task = &other
 	x: H2_Exchange
-	testing.expect_value(t, ws_connect_h2(&c, &x, {authority = "example.com", path = "/"}, &s, {}), General_Error.Wrong_Task)
+	testing.expect_value(t, ws_connect_h2(&c, &x, {authority = "example.com", path = "/"}, &s, {}), .Wrong_Task)
 	testing.expect(t, s._self == nil, "ws_connect_h2 left the session alone")
 }
 
@@ -757,7 +757,7 @@ ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect_value(t, closed.budget, Budget_Scope_Error.None)
 	payload := make([]u8, 200 * 1024)
 	defer delete(payload)
-	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload), General_Error.Capacity)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload), .Capacity)
 	closed, _ = ws_session_closed(&s)
 	testing.expect_value(t, closed.budget, Budget_Scope_Error.Limit_Exceeded)
 }

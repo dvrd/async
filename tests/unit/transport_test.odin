@@ -98,7 +98,7 @@ net_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 @(test)
 tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_tls(nil), Error{})
-	testing.expect_value(t, error_from_tls(net.TCP_Recv_Error.Timeout), General_Error.Timeout)
+	testing.expect_value(t, error_from_tls(net.TCP_Recv_Error.Timeout), .Timeout)
 	refused := error_from_tls(net.Dial_Error.Refused)
 	testing.expect_value(t, refused, net.Network_Error(net.Dial_Error.Refused))
 	testing.expect_value(t, error_from_tls(tls_api.Protocol_Error.Close_Notify), General_Error.Peer_Closed)
@@ -126,9 +126,9 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 		{tls_api.Certificate_Error.Key_Mismatch, General_Error.Invalid_Config},
 		{tls_api.General_Error.Invalid_Input, General_Error.Invalid_Config},
 		{tls_api.General_Error.Invalid_SNI_Hostname, General_Error.Invalid_Config},
-		{tls_api.General_Error.Deadline_Unsupported, General_Error.Unsupported},
-		{tls_api.General_Error.Invalid_State, General_Error.Wrong_Phase},
-		{tls_api.General_Error.Limit_Exceeded, General_Error.Capacity},
+		{tls_api.General_Error.Deadline_Unsupported, .Unsupported},
+		{tls_api.General_Error.Invalid_State, .Wrong_Phase},
+		{tls_api.General_Error.Limit_Exceeded, .Capacity},
 		{tls_api.General_Error.Address_Refused, General_Error.Refused},
 		{tls_api.General_Error.Name_Resolution_Failed, net.Network_Error(net.Resolve_Error.Unable_To_Resolve)},
 		// The system failed the engine without an error number: the cause.
@@ -243,7 +243,7 @@ stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
 	b.transport.cause = Platform_Error(54)
 	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), error_from_runtime(b.transport.cause))
 	testing.expect_value(t, stream_net_error(&s, net.Connection_Error.Close_Failed), error_from_runtime(b.transport.cause))
-	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout), General_Error.Timeout)
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout), .Timeout)
 }
 
 // Creating a Stream counts its record and its two staging buffers, and

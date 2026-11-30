@@ -105,7 +105,7 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	if later && !s.sink_done && !s.released {
 		if !s.waiting[req.index] {
 			producer, error := async.request_defer(r)
-			assert(error.kind == .None)
+			assert(error == nil)
 			s.later[req.index] = producer
 			s.waiting[req.index] = true
 		}
@@ -114,13 +114,13 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	buffer: [16384]u8
 	for {
 		n, error := async.request_body_read(r, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			req.received += n
 			continue
 		case .Pending:
 			return .Waiting
-		case .Peer_Closed:
+		case async.General_Error.Peer_Closed:
 		case:
 			return .Done
 		}
@@ -165,7 +165,7 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 	} else {
 		us_runtime(&r)
 		assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
-		assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+		assert(async.h3_pool_init(&site.pool, {}) == nil)
 		started = us_start(t, &site.app, &r, {protocols = {.H2}})
 	}
 	if !started {
@@ -189,7 +189,7 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 		if j.path == "/ignore" {
 			continue
 		}
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
+		testing.expectf(t, j.error == nil && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
 	}
 	uc_site_stop(t, site)
 }

@@ -193,8 +193,8 @@ flood_end :: proc(s: ^Flood_Sender, conn: ^tls.Conn) {
 
 flood_closer_wait :: proc(c: ^Flood_Closer, read: bool) -> async.Resume_Result {
 	error := async.stream_wait(&c.stream, read, false, {})
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		return .Yield
 	case .Pending:
 		return .Waiting
@@ -231,7 +231,7 @@ flood_closer_fail :: proc(c: ^Flood_Closer, error: async.Error) -> async.Resume_
 flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^Flood_Closer)data
 	if c.step != .Begin && c.step != .Handshake && c.step != .Finished {
-		if error := async.stream_drive(&c.stream); error.kind != .None && c.step != .Quiesce && c.step != .Close {
+		if error := async.stream_drive(&c.stream); error != nil && c.step != .Quiesce && c.step != .Close {
 			return flood_closer_fail(c, error)
 		}
 	}
@@ -245,7 +245,7 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 			} else {
 				error = async.accept_tcp(&c.stream, &c.task, c.socket, {})
 			}
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.failed = error, true
 				_ = async.close(c.socket)
 				c.step = .Finished
@@ -255,17 +255,17 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Handshake:
 			if c.secure {
 				error := async.accept_tls_finish(&c.stream)
-				if error.kind == .Pending {
+				if error == .Pending {
 					waited := async.accept_tls_wait(&c.stream)
-					#partial switch waited.kind {
-					case .None:
+					switch waited {
+					case nil:
 						return .Yield
 					case .Pending:
 						return .Waiting
 					}
 					return flood_closer_fail(c, waited)
 				}
-				if error.kind != .None {
+				if error != nil {
 					return flood_closer_fail(c, error)
 				}
 			}
@@ -273,16 +273,16 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Read:
 			for c.read < FLOOD_READ {
 				n, error := async.stream_read(&c.stream, c.buffer[:], {})
-				if error.kind == .Pending {
+				if error == .Pending {
 					return flood_closer_wait(c, true)
 				}
-				if error.kind != .None {
+				if error != nil {
 					return flood_closer_fail(c, error)
 				}
 				c.read += n
 			}
 			if c.peer_end == .Before && !flood_peer_end_arrived(c) {
-				return flood_closer_fail(c, {kind = .Timeout})
+				return flood_closer_fail(c, .Timeout)
 			}
 			c.started = time.tick_now()
 			if c.close_after > 0 {
@@ -296,7 +296,7 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				continue
 			}
 			error := async.stream_close(&c.stream, c.deadline)
-			if error.kind == .Pending {
+			if error == .Pending {
 				if c.peer_end == .After && !c.posted {
 					// The close began (TCP: the write side is shut and the
 					// linger's read armed): the peer ends now.
@@ -344,7 +344,7 @@ flood_closer_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	c.step = .Quiesce
 
-	return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+	return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 }
 
 // Runs one closer against one sender over loopback and returns both.
@@ -406,10 +406,10 @@ flood_run :: proc(
 		on_cancel = flood_closer_cancel,
 		on_done   = proc(data: rawptr) {sync.post(&(cast(^Flood_Closer)data).finished)},
 	}
-	assert(async.register(r, &closer.task).kind == .None)
-	adopted: async.Error
+	assert(async.register(r, &closer.task) == nil)
+	adopted: async.Runtime_Error
 	closer.socket, adopted = async.adopt(r, &closer.task, accepted)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(async.wake(r, &closer.task))
 
 	testing.expect(t, sync.sema_wait_with_timeout(&closer.finished, 20 * time.Second), "the closing task finished")
@@ -438,9 +438,9 @@ flood_free :: proc(closer: ^Flood_Closer, sender: ^Flood_Sender) {
 flood_expect_close :: proc(t: ^testing.T, name: string, use_tls: bool) {
 	closer, sender := flood_run(t, use_tls, .Close, 0)
 	defer flood_free(closer, sender)
-	log.infof("%s: stream_close took %v (%v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error.kind, sender.sent, sender.failure)
+	log.infof("%s: stream_close took %v (%v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error, sender.sent, sender.failure)
 	testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
-	testing.expectf(t, closer.error.kind == .None, "%s: stream_close: %v", name, closer.error)
+	testing.expectf(t, closer.error == nil, "%s: stream_close: %v", name, closer.error)
 	testing.expectf(t, closer.elapsed >= 800 * time.Millisecond, "%s: the close lingered: %v", name, closer.elapsed)
 	testing.expectf(t, closer.elapsed < 3 * time.Second, "%s: the close ended at its bound: %v", name, closer.elapsed)
 	testing.expectf(t, sender.failure != "", "%s: the peer's sends failed once the Stream closed", name)
@@ -484,11 +484,11 @@ stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
 			closer, sender := flood_run(t, use_tls, .Close, 0, peer_end)
 			// After: from the peer's end, which the close waited for.
 			took := closer.elapsed if peer_end == .Before else time.tick_diff(sender.ended, closer.closed_at)
-			log.infof("%s: stream_close ended %v after the peer's end (%v), the close took %v", name, took, closer.error.kind, closer.elapsed)
+			log.infof("%s: stream_close ended %v after the peer's end (%v), the close took %v", name, took, closer.error, closer.elapsed)
 			testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
 			testing.expectf(t, sender.failure == "", "%s: the peer: %s", name, sender.failure)
 			if !use_tls {
-				testing.expectf(t, closer.error.kind == .None, "%s: stream_close: %v", name, closer.error)
+				testing.expectf(t, closer.error == nil, "%s: stream_close: %v", name, closer.error)
 			}
 			testing.expectf(t, took < FLOOD_LINGER_AT_ONCE, "%s: the linger ended %v after the peer's end", name, took)
 			flood_free(closer, sender)
@@ -503,10 +503,10 @@ stream_close_lingers_no_longer_than_its_deadline :: proc(t: ^testing.T) {
 	for use_tls in ([]bool{false, true}) {
 		name := "TLS" if use_tls else "TCP"
 		closer, sender := flood_run(t, use_tls, .Close, 200 * time.Millisecond)
-		log.infof("%s: stream_close with a 200 ms deadline took %v (%v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error.kind, sender.sent, sender.failure)
+		log.infof("%s: stream_close with a 200 ms deadline took %v (%v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error, sender.sent, sender.failure)
 		testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
 		// Past its deadline a TLS close is aborted, and says so.
-		testing.expectf(t, closer.error.kind == .None || (use_tls && closer.error.kind == .Timeout), "%s: stream_close: %v", name, closer.error)
+		testing.expectf(t, closer.error == nil || (use_tls && closer.error == .Timeout), "%s: stream_close: %v", name, closer.error)
 		testing.expectf(t, closer.elapsed >= 150 * time.Millisecond, "%s: the close lingered: %v", name, closer.elapsed)
 		testing.expectf(t, closer.elapsed < 750 * time.Millisecond, "%s: the close ended at its deadline: %v", name, closer.elapsed)
 		flood_free(closer, sender)

@@ -1455,7 +1455,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			}
 			// REFUSED_STREAM resets the stream; a GOAWAY below its id closes
 			// the connection to it. Either way it may be retried elsewhere.
-			error := General_Error.Peer_Reset if value.reason == .Peer_Refused else General_Error.Peer_Closed
+			error := .Peer_Reset if value.reason == .Peer_Refused else General_Error.Peer_Closed
 			h2_exchange_fail(x, error, failure, false)
 		}
 		h2_driver_remember(d, value.stream)

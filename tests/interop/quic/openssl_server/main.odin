@@ -289,9 +289,7 @@ open_protected :: proc(state: ^State, packet: []u8, level: Level, dcid_len: int)
 	copy(local[:len(packet)], packet)
 	qlevel := quic_level(level)
 	kind := quic.Packet_Kind.Handshake
-	if level == .Application {
-		kind = .One_RTT
-	}
+	if level == .Application {kind = .One_RTT}
 	if quic.handshake_header_protection_remove(&state.hs, local[:len(packet)], qlevel, dcid_len) != .None {
 		state.reason = "header protection"
 		return false

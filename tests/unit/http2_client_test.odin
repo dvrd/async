@@ -164,12 +164,12 @@ h2_client_fields_respect_capacity :: proc(t: ^testing.T) {
 h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	x: H2_Exchange
 	_, error := h2_exchange_head(&x)
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 	n, read := h2_exchange_read(&x, nil)
 	testing.expect(t, n == 0 && read == .Not_Initialized)
 	_, write := h2_exchange_write(&x, {1})
-	testing.expect_value(t, write, General_Error.Not_Initialized)
-	testing.expect_value(t, h2_exchange_finish(&x), General_Error.Not_Initialized)
+	testing.expect_value(t, write, .Not_Initialized)
+	testing.expect_value(t, h2_exchange_finish(&x), .Not_Initialized)
 	testing.expect(t, h2_exchange_trailers(&x) == nil)
 	on_wire, started := h2_exchange_sent(&x)
 	testing.expect(t, !on_wire && !started)
@@ -178,9 +178,9 @@ h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
 	c: H2_Client
 	testing.expect(t, !h2_client_can_open(&c))
 	testing.expect_value(t, h2_client_resume(&c), Resume_Result.Done)
-	testing.expect_value(t, h2_client_shutdown(&c, {}), General_Error.Not_Initialized)
+	testing.expect_value(t, h2_client_shutdown(&c, {}), .Not_Initialized)
 	request := http.Request{method = .GET, url = "https://h/"}
-	testing.expect_value(t, h2_exchange_begin(&c, &x, &request), General_Error.Not_Initialized)
+	testing.expect_value(t, h2_exchange_begin(&c, &x, &request), .Not_Initialized)
 }
 
 // A ws or wss URL parses, but it is no plain request: h2_exchange_begin

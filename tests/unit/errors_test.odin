@@ -13,21 +13,21 @@ import "budget"
 budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget_failure(.None), nil)
 	for refusal in ([]budget.Scope_Error{.Limit_Exceeded, .Closed, .Depth_Exceeded, .Overflow}) {
-		testing.expect_value(t, budget_failure(refusal), General_Error.Capacity)
+		testing.expect_value(t, budget_failure(refusal), .Capacity)
 	}
 	for misuse in ([]budget.Scope_Error{.Invalid_Config, .Invalid_Handle, .Foreign_Root}) {
 		testing.expect_value(t, budget_failure(misuse), General_Error.Invalid_Config)
 	}
 	testing.expect_value(t, budget_failure(.Allocation_Failed), mem.Allocator_Error.Out_Of_Memory)
 
-	testing.expect_value(t, budget_allocator_failure(budget.Scope_Error.Limit_Exceeded), General_Error.Capacity)
+	testing.expect_value(t, budget_allocator_failure(budget.Scope_Error.Limit_Exceeded), .Capacity)
 	testing.expect_value(
 		t,
 		budget_allocator_failure(mem.Allocator_Error.Mode_Not_Implemented),
 		mem.Allocator_Error.Mode_Not_Implemented,
 	)
 	testing.expect_value(t, budget_allocator_failure(budget.Allocator_Error.Invalid_Handle), General_Error.Invalid_Config)
-	testing.expect_value(t, budget_allocator_failure(.Unsupported_Mode), General_Error.Unsupported)
+	testing.expect_value(t, budget_allocator_failure(.Unsupported_Mode), .Unsupported)
 
 	testing.expect_value(t, protocol_failed(), net.Network_Error(net.Connection_Error.Protocol_Failed))
 	testing.expect_value(t, internal_fault(), net.Network_Error(net.Connection_Error.Invalid_Operation))
@@ -49,7 +49,7 @@ allocation_failure_tells_a_refusal_from_out_of_memory :: proc(t: ^testing.T) {
 	before := budget_rejections(allocator)
 	data, cause := make([]u8, 4096, allocator)
 	testing.expect(t, data == nil && cause != nil, "the budget refused")
-	testing.expect_value(t, allocation_failure(allocator, cause, before), General_Error.Capacity)
+	testing.expect_value(t, allocation_failure(allocator, cause, before), .Capacity)
 
 	plain := allocation_failure(context.allocator, .Out_Of_Memory, 0)
 	testing.expect_value(t, plain, mem.Allocator_Error.Out_Of_Memory)
@@ -72,7 +72,7 @@ allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
 	data, cause := make([]u8, 4096, allocator)
 	testing.expect(t, data == nil && cause != nil, "the budget refused")
 	error, refusal := allocation_failure_budget(allocator, cause, before)
-	testing.expect_value(t, error, General_Error.Capacity)
+	testing.expect_value(t, error, .Capacity)
 	testing.expect_value(t, refusal, budget.Scope_Error.Limit_Exceeded)
 
 	testing.expect_value(t, budget.close(scope), budget.Scope_Error.None)
@@ -80,7 +80,7 @@ allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
 	data, cause = make([]u8, 8, allocator)
 	testing.expect(t, data == nil && cause != nil, "the closed scope refused")
 	error, refusal = allocation_failure_budget(allocator, cause, before)
-	testing.expect_value(t, error, General_Error.Capacity)
+	testing.expect_value(t, error, .Capacity)
 	testing.expect_value(t, refusal, budget.Scope_Error.Closed)
 
 	// No refusal since before: out of memory, and no budget reason.

@@ -30,7 +30,7 @@ deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 
 	// An idle Deferred has no producer and never completes.
 	_, produced := deferred_producer(&d)
-	testing.expect_value(t, produced, General_Error.Not_Initialized)
+	testing.expect_value(t, produced, .Not_Initialized)
 	testing.expect(t, !deferred_poll(&d))
 	testing.expect(t, !deferred_producer_complete(nil))
 	deferred_producer_release(nil)

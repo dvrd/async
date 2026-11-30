@@ -164,7 +164,7 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 	testing.expect(t, raw_data(rec.fields[0].value) != raw_data(long), "the value is copied")
 	kept := rec.fields
 	over := []http.Header{{"xy", string(long)}}
-	testing.expect_value(t, h3_record_fields(&rec, over, -1, 200, "", false), General_Error.Capacity)
+	testing.expect_value(t, h3_record_fields(&rec, over, -1, 200, "", false), .Capacity)
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && len(rec.fields) == 1, "the record is unchanged")
 }
 
@@ -174,17 +174,17 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	l: H3_Listener
 	_, error := h3_request_read(&l, {}, nil)
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 	x: Exchange_Body
-	testing.expect_value(t, h3_respond(&l, {}, &x), General_Error.Not_Initialized)
+	testing.expect_value(t, h3_respond(&l, {}, &x), .Not_Initialized)
 	_, error = h3_request_defer(&l, {})
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 	tunnel: H3_Server_Tunnel
 	_, error = h3_tunnel_read(&tunnel, nil)
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 	_, error = h3_tunnel_write(&tunnel, nil)
-	testing.expect_value(t, error, General_Error.Not_Initialized)
-	testing.expect_value(t, h3_tunnel_finish(&tunnel), General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
+	testing.expect_value(t, h3_tunnel_finish(&tunnel), .Not_Initialized)
 	bytes, fin := h3_tunnel_readable(&tunnel)
 	testing.expect(t, bytes == 0 && !fin)
 	testing.expect_value(t, h3_tunnel_writable(&tunnel), 0)
@@ -205,7 +205,7 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	task: Task
 	task.runtime = &r
 	testing.expect_value(t, h3_listener_begin(&l, &task, {}, nil, nil), General_Error.Invalid_Config)
-	testing.expect_value(t, h3_listener_begin(&l, &task, {}, handler, nil), General_Error.Wrong_Task)
+	testing.expect_value(t, h3_listener_begin(&l, &task, {}, handler, nil), .Wrong_Task)
 	testing.expect(t, l._self == nil, "nothing kept")
 }
 
@@ -573,12 +573,12 @@ h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
 }
 
 // A socket that cannot be duplicated reports the system's code, not a bare
-// .System_Error (docs/errors.md, row 20).
+// a Platform_Error (docs/errors.md, row 20).
 @(test)
 h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
 	_, error := h3_duplicate(net.UDP_Socket(-1))
 	when ODIN_OS == .Windows {
-		testing.expect_value(t, error, General_Error.Unsupported)
+		testing.expect_value(t, error, .Unsupported)
 	} else {
 		code, system := error.(Platform_Error)
 		testing.expect(t, system && code != .NONE, "the errno is kept")

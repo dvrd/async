@@ -179,7 +179,7 @@ h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_begin(&s, &task, nil, {}, handler, nil), General_Error.Invalid_Config)
 	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, nil, nil), General_Error.Invalid_Config)
 	// The test thread runs no task.
-	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil), General_Error.Wrong_Task)
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil), .Wrong_Task)
 }
 
 // Calls on a server or tunnel that was never begun fail without touching
@@ -189,11 +189,11 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	s: H2_Server
 	buffer: [4]u8
 	_, read := h2_request_read(&s, {}, buffer[:])
-	testing.expect_value(t, read, General_Error.Not_Initialized)
-	testing.expect_value(t, h2_respond(&s, {}, nil), General_Error.Not_Initialized)
-	testing.expect_value(t, h2_respond_trailers(&s, {}, nil), General_Error.Not_Initialized)
+	testing.expect_value(t, read, .Not_Initialized)
+	testing.expect_value(t, h2_respond(&s, {}, nil), .Not_Initialized)
+	testing.expect_value(t, h2_respond_trailers(&s, {}, nil), .Not_Initialized)
 	tunnel: H2_Tunnel
-	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel), General_Error.Not_Initialized)
+	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel), .Not_Initialized)
 	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
 	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
@@ -201,10 +201,10 @@ h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
 	h2_server_destroy(&s)
 
 	_, tunnel_read := h2_tunnel_read(&tunnel, buffer[:])
-	testing.expect_value(t, tunnel_read, General_Error.Not_Initialized)
+	testing.expect_value(t, tunnel_read, .Not_Initialized)
 	_, tunnel_write := h2_tunnel_write(&tunnel, buffer[:])
-	testing.expect_value(t, tunnel_write, General_Error.Not_Initialized)
-	testing.expect_value(t, h2_tunnel_finish(&tunnel), General_Error.Not_Initialized)
+	testing.expect_value(t, tunnel_write, .Not_Initialized)
+	testing.expect_value(t, h2_tunnel_finish(&tunnel), .Not_Initialized)
 	testing.expect_value(t, h2_tunnel_writable(&tunnel), 0)
 	bytes, fin := h2_tunnel_readable(&tunnel)
 	testing.expect(t, bytes == 0 && !fin)
@@ -956,6 +956,6 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 		p.error = h2_respond_trailers(&s, {_handle = st.handle}, trailers)
 		p.flag = h2_server_failure(&s) == Budget_Scope_Error.Limit_Exceeded
 	})
-	testing.expect_value(t, error, General_Error.Capacity)
+	testing.expect_value(t, error, .Capacity)
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
 }

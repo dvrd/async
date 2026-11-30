@@ -404,7 +404,7 @@ deferred_queue_overflow_fails_its_connection_and_no_other :: proc(t: ^testing.T)
 	assert(rt.wake(&f.r, &f.probes[0].task))
 	fault_fixture_finish(t, f, .Queue_Overflow)
 	testing.expect_value(t, f.probes[0].accepted, len(f.probes[0].loop._jobs))
-	testing.expect_value(t, f.probes[0].first, rt.General_Error.Capacity)
+	testing.expect_value(t, f.probes[0].first, .Capacity)
 	testing.expect_value(t, f.probes[0].second, rt.General_Error.Closed)
 	testing.expect_value(t, f.probes[0].loop.scheduled, u64(len(f.probes[0].loop._jobs)))
 }
@@ -428,7 +428,7 @@ schedule_without_a_callback_fails_its_connection :: proc(t: ^testing.T) {
 	fault_fixture_start(f, .Invalid_Callback)
 	assert(rt.wake(&f.r, &f.probes[0].task))
 	fault_fixture_finish(t, f, .Invalid_Callback)
-	testing.expect_value(t, f.probes[0].first, rt.General_Error.Invalid_Task)
+	testing.expect_value(t, f.probes[0].first, .Invalid_Task)
 }
 
 @(test)
@@ -442,7 +442,7 @@ use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t:
 	testing.expect(t, !connection_quiescent(nil) && !connection_quiescent(&blank))
 	connection_abort(nil)
 	connection_abort(&blank)
-	testing.expect_value(t, connection_try_schedule(&blank, fault_probe_job, nil), rt.General_Error.Wrong_Task)
+	testing.expect_value(t, connection_try_schedule(&blank, fault_probe_job, nil), .Wrong_Task)
 	testing.expect_value(t, connection_fault(nil), Connection_Fault.None)
 	testing.expect_value(t, connection_fault(&blank), Connection_Fault.None)
 
@@ -462,7 +462,7 @@ use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t:
 	expired := connection_tick_budget(&owner.loop)
 	testing.expect(t, time.tick_diff(time.tick_now(), expired) < 0)
 	testing.expect_value(t, connection_drive(&owner.loop), rt.Resume_Result.Done)
-	testing.expect_value(t, connection_try_schedule(&owner.loop, fault_probe_job, owner), rt.General_Error.Wrong_Task)
+	testing.expect_value(t, connection_try_schedule(&owner.loop, fault_probe_job, owner), .Wrong_Task)
 	testing.expect(t, connection_executor(&owner.loop) == {})
 	fault_fixture_finish(t, f, .Wrong_Owner)
 	testing.expect_value(t, owner.resumes, 2)

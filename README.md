@@ -47,7 +47,7 @@ A `Client` is one origin's connections. `client_exchange_begin` starts a request
 		dial = {host = "127.0.0.1", port = 8080},
 	}
 	f.error = async.client_begin(&f.client, &f.task, config)
-	if f.error.kind == .None {
+	if f.error == nil {
 		f.request = {
 			method = .GET,
 			url    = "http://127.0.0.1:8080/hello",
@@ -89,8 +89,8 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 		return .Waiting
 	}
 	error := async.ws_accept(r, w, {}, &state.session, {events = {on_message = echo}})
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		state.open = true
 	case .Pending:
 	case:
@@ -126,7 +126,7 @@ Start at the top and go down only when the common case does not fit:
 ## Documentation
 
 - [docs/naming.md](docs/naming.md): the prefixes, lifecycle verbs and parameter order every facade follows.
-- [docs/errors.md](docs/errors.md): one `Error` with one kind per condition, failure accessors and teardown after cancel.
+- [docs/errors.md](docs/errors.md): one `Error` union of causes, the failure accessors and teardown after cancel.
 - [docs/configs.md](docs/configs.md): the rules every config follows, budget scopes and timeouts.
 - [docs/migration.md](docs/migration.md): what each release changed and what to check.
 - [docs/architecture.md](docs/architecture.md): the capsule layers and the facades.
