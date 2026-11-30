@@ -1,9 +1,64 @@
 package hpack
 
 import rt "base:runtime"
+import "core:testing"
 import "core:crypto/sha2"
 import "core:mem"
-import "core:testing"
+
+// Original linear scan of indices 1..static+dynamic, the oracle for encoder_find.
+find_reference :: proc(table: ^Table, field: Field) -> (full, name: u64) {
+	scratch: [256]u8
+
+	for index := u64(1); index <= STATIC_TABLE_SIZE + u64(table._count); index += 1 {
+		candidate, _ := table_get(table, index, scratch[:])
+
+		if candidate.name == field.name {
+			if name == 0 {
+				name = index
+			}
+
+			if candidate.value == field.value {
+				return index, name
+			}
+		}
+	}
+
+	return 0, name
+}
+
+@(test)
+hpack_static_find_matches_linear_scan :: proc(t: ^testing.T) {
+	empty: Table
+	testing.expect_value(t, table_init(&empty, 0, {}).kind, Error_Kind.None)
+	defer table_destroy(&empty)
+	values := [?]string{"", "GET", "POST", "/", "/index.html", "http", "https", "200", "204", "206", "304", "400", "404", "500", "gzip, deflate", "gzip", "x"}
+
+	for row in HPACK_STATIC_TABLE {
+		probes := [?]string{row.name, "", "x", "ages", "Age", "acceptt"}
+
+		for name in probes {
+			for value in values {
+				field := Field {
+					name  = name,
+					value = value,
+				}
+				want_full, want_name := find_reference(&empty, field)
+				got_full, got_name := encoder_find(&empty, field)
+				testing.expectf(
+					t,
+					want_full == got_full && want_name == got_name,
+					"%q=%q want (%d,%d) got (%d,%d)",
+					name,
+					value,
+					want_full,
+					want_name,
+					got_full,
+					got_name,
+				)
+			}
+		}
+	}
+}
 
 table_test_field :: proc(t: ^testing.T, table: ^Table, index: u64, name, value: string) {
 	scratch: [64]u8
@@ -13,6 +68,7 @@ table_test_field :: proc(t: ^testing.T, table: ^Table, index: u64, name, value: 
 	testing.expect_value(t, field.value, value)
 	testing.expect(t, !field.never_indexed)
 }
+
 table_test_view :: proc(table: ^Table) -> Table_Stats {
 	view, ok := table_stats(table)
 	assert(ok)
@@ -228,6 +284,7 @@ Table_Test_Fail :: struct {
 	backing:                     mem.Allocator,
 	allocations, frees, fail_at: int,
 }
+
 table_test_fail_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -252,6 +309,7 @@ table_test_fail_allocator :: proc(
 	}
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
+
 table_test_failure_and_owner :: proc(t: ^testing.T) {
 	for fail_at in 1 ..= 2 {
 		track: mem.Tracking_Allocator
@@ -316,12 +374,14 @@ Table_Test_Grant_Mode :: enum {
 	Oversized_Success,
 	Misaligned_Success,
 }
+
 Table_Test_Grant :: struct {
 	backing:          mem.Allocator,
 	mode:             Table_Test_Grant_Mode,
 	calls, fail_at:   int,
 	grant, raw_grant: []u8,
 }
+
 table_test_grant_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -389,6 +449,7 @@ table_test_grant_allocator :: proc(
 	}
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
+
 table_test_unpublished_grants :: proc(t: ^testing.T) {
 	for mode in ([5]Table_Test_Grant_Mode {
 			.Grant_Error,
@@ -498,6 +559,7 @@ Table_Test_Reentry :: struct {
 	owner:    ^Table,
 	released: bool,
 }
+
 table_test_reentrant_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -520,6 +582,7 @@ table_test_reentrant_allocator :: proc(
 	}
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
+
 table_test_reentrant_physical_destroy :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
@@ -550,4 +613,342 @@ hpack_table_state :: proc(t: ^testing.T) {
 	table_test_arena_and_maximum(t)
 	table_test_reentrant_physical_destroy(t)
 	table_test_unpublished_grants(t)
+}
+
+// Reference dynamic table straight from RFC7541 section4: fields newest first,
+// each a borrowed view of an immutable source, shifted on every insertion.
+Ring_Model :: struct {
+	fields:  [dynamic]Field,
+	logical: u32,
+	maximum: u32,
+}
+
+ring_model_cost :: proc(field: Field) -> u32 {
+	return u32(len(field.name) + len(field.value) + 32)
+}
+
+ring_model_evict :: proc(model: ^Ring_Model, limit: u32) {
+	for len(model.fields) > 0 && model.logical > limit {
+		model.logical -= ring_model_cost(pop(&model.fields))
+	}
+}
+
+ring_model_insert :: proc(model: ^Ring_Model, field: Field) {
+	cost := u64(len(field.name)) + u64(len(field.value)) + 32
+
+	if cost > u64(model.maximum) {
+		ring_model_evict(model, 0)
+		return
+	}
+
+	ring_model_evict(model, model.maximum - u32(cost))
+	inject_at(&model.fields, 0, field)
+	model.logical += u32(cost)
+}
+
+ring_model_find :: proc(model: ^Ring_Model, field: Field) -> (full, name: u64) {
+	for candidate, position in model.fields {
+		if candidate.name == field.name {
+			index := STATIC_TABLE_SIZE + 1 + u64(position)
+
+			if name == 0 {
+				name = index
+			}
+
+			if candidate.value == field.value {
+				return index, name
+			}
+		}
+	}
+
+	return 0, name
+}
+
+Ring_Random :: struct {
+	state: u64,
+}
+
+ring_random :: proc(random: ^Ring_Random, bound: int) -> int {
+	random.state ~= random.state << 13
+	random.state ~= random.state >> 7
+	random.state ~= random.state << 17
+
+	return int(random.state % u64(bound))
+}
+
+// Whole-table comparison through every read path, plus the ring invariants.
+ring_test_same :: proc(t: ^testing.T, table: ^Table, model: ^Ring_Model, scratch: []u8, step: int) -> bool {
+	stats, _ := table_stats(table)
+	same := stats.entries == len(model.fields) && stats.logical_bytes == model.logical && stats.max_bytes == model.maximum
+	used := 0
+
+	for expected, position in model.fields {
+		index := STATIC_TABLE_SIZE + 1 + u64(position)
+		name_size, value_size, sized := table_sizes(table, index)
+		field, found := table_get(table, index, scratch)
+		name, named := table_name(table, index, scratch[len(scratch) / 2:])
+		same &&= sized && name_size == len(expected.name) && value_size == len(expected.value)
+		same &&= found && field == expected
+		same &&= named && name == expected.name
+		used += len(expected.name) + len(expected.value)
+	}
+
+	_, past := table_get(table, STATIC_TABLE_SIZE + 1 + u64(len(model.fields)), scratch)
+	same &&= !past
+	same &&= table._used == used && used <= len(table._storage)
+	same &&= table._count == 0 || table._tail == table_advance(table, int(table._entries[table._oldest].offset), used)
+	same &&= table._count > 0 || table._tail == 0 && table._oldest == 0
+	testing.expectf(t, same, "step %d: table differs from the reference", step)
+
+	return same
+}
+
+ring_test_wraps :: proc(table: ^Table) -> (name, value: bool) {
+	for position in 0 ..< table._count {
+		entry := table._entries[table_slot(table, position)]
+		middle := int(entry.offset + entry.name_size)
+		name ||= middle > len(table._storage)
+		value ||= middle < len(table._storage) && middle + int(entry.value_size) > len(table._storage)
+	}
+
+	return
+}
+
+@(test)
+hpack_table_ring_matches_reference_on_random_sequences :: proc(t: ^testing.T) {
+	pool := make([]u8, 8192)
+	defer delete(pool)
+	random := Ring_Random{0x2545f4914f6cdd1d}
+
+	for &octet in pool {
+		octet = 'a' + u8(ring_random(&random, 3))
+	}
+
+	scratch := make([]u8, 2 * len(pool))
+	defer delete(scratch)
+
+	for capacity in ([?]u32{0, 31, 32, 33, 64, 95, 96, 100, 257, 1024, 4096}) {
+		table: Table
+		model: Ring_Model
+		testing.expect_value(t, table_init(&table, capacity, rt.heap_allocator()).kind, .None)
+		model.maximum = capacity
+		reserved, _ := table_stats(&table)
+		testing.expect_value(t, reserved.storage_bytes, u64(capacity))
+		testing.expect_value(t, reserved.metadata_bytes, u64(capacity / 32) * 12)
+		name_wraps, value_wraps, slot_wraps, emptied := 0, 0, 0, 0
+
+		for step in 0 ..< 6000 {
+			switch choice := ring_random(&random, 100); {
+			case choice < 4:
+				maximum := u32(ring_random(&random, int(capacity) + 1))
+
+				if choice == 0 {
+					maximum = 0
+				}
+
+				testing.expect_value(t, table_set_max(&table, maximum).kind, .None)
+				model.maximum = maximum
+				ring_model_evict(&model, maximum)
+			case choice < 10:
+				testing.expect_value(t, table_set_max(&table, capacity).kind, .None)
+				model.maximum = capacity
+			case:
+				// Few distinct names so they collide, values up to and past the table.
+				name_size := ring_random(&random, 13)
+				value_size := ring_random(&random, 40)
+
+				if choice < 15 {
+					value_size = ring_random(&random, int(capacity) + 40)
+				}
+
+				name_at := 16 * ring_random(&random, 4)
+				value_at := ring_random(&random, len(pool) - value_size)
+				field := Field {
+					name  = string(pool[name_at:name_at + name_size]),
+					value = string(pool[value_at:value_at + value_size]),
+				}
+
+				testing.expect_value(t, table_insert(&table, field).kind, .None)
+				ring_model_insert(&model, field)
+				probe := Field {
+					name  = field.name,
+					value = string(pool[:ring_random(&random, 3)]),
+				}
+
+				for candidate in ([2]Field{field, probe}) {
+					full, name := table_find(&table, candidate)
+					want_full, want_name := ring_model_find(&model, candidate)
+					testing.expectf(t, full == want_full && name == want_name, "step %d: find differs", step)
+				}
+			}
+
+			if !ring_test_same(t, &table, &model, scratch, step) {
+				break
+			}
+
+			name_wrap, value_wrap := ring_test_wraps(&table)
+			name_wraps += int(name_wrap)
+			value_wraps += int(value_wrap)
+			slot_wraps += int(table._count > 0 && table._oldest + table._count > len(table._entries))
+			emptied += int(table._count == 0)
+		}
+
+		// The sequences really exercise the wrapped paths, not only the model.
+		if capacity >= 257 {
+			testing.expect(t, name_wraps > 0 && value_wraps > 0 && slot_wraps > 0 && emptied > 0)
+		}
+
+		final, _ := table_stats(&table)
+		testing.expect_value(t, final.reserved_bytes, reserved.reserved_bytes)
+		table_destroy(&table)
+		delete(model.fields)
+	}
+}
+
+ring_test_field :: proc(t: ^testing.T, table: ^Table, index: u64, name, value: string) {
+	scratch: [128]u8
+	field, found := table_get(table, index, scratch[:])
+	testing.expect(t, found)
+	testing.expect_value(t, field.name, name)
+	testing.expect_value(t, field.value, value)
+}
+
+@(test)
+hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
+	table: Table
+	testing.expect_value(t, table_init(&table, 128, rt.heap_allocator()).kind, .None)
+	defer table_destroy(&table)
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	// 3 entries of 10 octets (42 each) fit; the fourth evicts the first.
+	testing.expect_value(t, table_insert(&table, {name = "aaaa", value = "AAAAAA"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "bbbb", value = "BBBBBB"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "cccc", value = "CCCCCC"}).kind, .None)
+	testing.expect_value(t, table._tail, 30)
+	// 120 octets written before this one: the value crosses the end.
+	for _ in 0 ..< 9 {
+		testing.expect_value(t, table_insert(&table, {name = "dddd", value = "DDDDDD"}).kind, .None)
+	}
+
+	testing.expect_value(t, table._tail, 120)
+	testing.expect_value(t, table_insert(&table, {name = "eeee", value = "EEEEEE"}).kind, .None)
+	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{120, 4, 6})
+	testing.expect_value(t, table._tail, 2)
+	testing.expect_value(t, string(table._storage[120:]), "eeeeEEEE")
+	testing.expect_value(t, string(table._storage[:2]), "EE")
+	ring_test_field(t, &table, 62, "eeee", "EEEEEE")
+	ring_test_field(t, &table, 63, "dddd", "DDDDDD")
+	ring_test_field(t, &table, 64, "dddd", "DDDDDD")
+	full, name := table_find(&table, {name = "eeee", value = "EEEEEE"})
+	testing.expect(t, full == 62 && name == 62)
+	full, name = table_find(&table, {name = "eeee", value = "EEEEEF"})
+	testing.expect(t, full == 0 && name == 62)
+	full, name = table_find(&table, {name = "eeee", value = "EEEEFE"})
+	testing.expect(t, full == 0 && name == 62)
+	// A value that ends exactly at the end leaves the next entry at offset 0.
+	testing.expect_value(t, table_set_max(&table, 0).kind, .None)
+	testing.expect_value(t, table._tail, 0)
+	testing.expect_value(t, table_set_max(&table, 128).kind, .None)
+
+	for _ in 0 ..< 63 {
+		testing.expect_value(t, table_insert(&table, {name = "f", value = "F"}).kind, .None)
+	}
+
+	testing.expect_value(t, table._tail, 126)
+	testing.expect_value(t, table_insert(&table, {name = "h", value = "H"}).kind, .None)
+	testing.expect_value(t, table._tail, 0)
+	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{126, 1, 1})
+	ring_test_field(t, &table, 62, "h", "H")
+	testing.expect_value(t, table_insert(&table, {}).kind, .None)
+	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{0, 0, 0})
+	ring_test_field(t, &table, 62, "", "")
+	ring_test_field(t, &table, 63, "h", "H")
+	full, name = table_find(&table, {})
+	testing.expect(t, full == 62 && name == 62)
+	full, name = table_find(&table, {name = "h", value = "H"})
+	testing.expect(t, full == 63 && name == 63)
+	// Once more round to 126: now the name itself is split 2+2.
+	for _ in 0 ..< 63 {
+		testing.expect_value(t, table_insert(&table, {name = "f", value = "F"}).kind, .None)
+	}
+
+	testing.expect_value(t, table._tail, 126)
+	testing.expect_value(t, table_insert(&table, {name = "gggg", value = "GGGGGG"}).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 3)
+	testing.expect_value(t, string(table._storage[126:]), "gg")
+	testing.expect_value(t, string(table._storage[:8]), "ggGGGGGG")
+	ring_test_field(t, &table, 62, "gggg", "GGGGGG")
+	ring_test_field(t, &table, 63, "f", "F")
+	short: [4]u8
+	wrapped, named := table_name(&table, 62, short[:])
+	testing.expect(t, named)
+	testing.expect_value(t, wrapped, "gggg")
+	full, name = table_find(&table, {name = "gggg", value = "GGGGGG"})
+	testing.expect(t, full == 62 && name == 62)
+	full, name = table_find(&table, {name = "ggxg", value = "GGGGGG"})
+	testing.expect(t, full == 0 && name == 0)
+	full, name = table_find(&table, {name = "gggx", value = "GGGGGG"})
+	testing.expect(t, full == 0 && name == 0)
+}
+
+@(test)
+hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
+	table: Table
+	testing.expect_value(t, table_init(&table, 200, rt.heap_allocator()).kind, .None)
+	defer table_destroy(&table)
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	reserved := table_test_view(&table).reserved_bytes
+	testing.expect_value(t, reserved, u64(200 + 6 * size_of(Table_Entry)))
+
+	for name in ([4]string{"one", "two", "three", "four"}) {
+		testing.expect_value(t, table_insert(&table, {name = name, value = "value"}).kind, .None)
+	}
+
+	// 40+40+42+41: all four live.
+	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(163))
+	// Smaller: only the oldest entries leave, newest keep their indices.
+	testing.expect_value(t, table_set_max(&table, 83).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 2)
+	ring_test_field(t, &table, 62, "four", "value")
+	ring_test_field(t, &table, 63, "three", "value")
+	// An insertion under the smaller size evicts down to what still fits.
+	testing.expect_value(t, table_insert(&table, {name = "five", value = "value"}).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 2)
+	ring_test_field(t, &table, 62, "five", "value")
+	ring_test_field(t, &table, 63, "four", "value")
+	// To zero: empty, both rings rewind, nothing is found, nothing can enter.
+	testing.expect_value(t, table_set_max(&table, 0).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 0)
+	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(0))
+	testing.expect(t, table._tail == 0 && table._oldest == 0 && table._used == 0)
+	scratch: [16]u8
+	_, found := table_get(&table, 62, scratch[:])
+	testing.expect(t, !found)
+	full, name := table_find(&table, {name = "five", value = "value"})
+	testing.expect(t, full == 0 && name == 0)
+	testing.expect_value(t, table_insert(&table, {}).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 0)
+	// Eviction to empty by insertion: one entry that needs the whole table.
+	testing.expect_value(t, table_set_max(&table, 200).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "a", value = "1"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "b", value = "2"}).kind, .None)
+	whole: [168]u8
+	testing.expect_value(t, table_insert(&table, {value = string(whole[:])}).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 1)
+	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(200))
+	testing.expect_value(t, table._entries[table._oldest].offset, u32(0))
+	// One octet more than the table: empties it and succeeds (RFC7541 4.4).
+	larger: [169]u8
+	testing.expect_value(t, table_insert(&table, {value = string(larger[:])}).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 0)
+	testing.expect_value(t, table_insert(&table, {name = "after", value = "empty"}).kind, .None)
+	ring_test_field(t, &table, 62, "after", "empty")
+	// Larger than the current size but not than the reserve: same outcome.
+	testing.expect_value(t, table_set_max(&table, 64).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "name", value = string(whole[:29])}).kind, .None)
+	testing.expect_value(t, table_test_view(&table).entries, 0)
+	testing.expect_value(t, table_insert(&table, {name = "name", value = string(whole[:28])}).kind, .None)
+	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(64))
+	testing.expect_value(t, table_test_view(&table).reserved_bytes, reserved)
 }
