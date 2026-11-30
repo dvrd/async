@@ -9,7 +9,6 @@ import "core:testing"
 import "core:time"
 import "budget"
 import "http"
-import "http/exchange"
 import "owned"
 
 // A server connection on one task over a loopback pair; the test thread is the
@@ -48,7 +47,7 @@ Fixture :: struct {
 	// on_cancel returns h1_server_cancel.
 	use_cancel:  bool,
 	// Per request.
-	x:           exchange.Exchange,
+	x:           Exchange_Body,
 	in_request:  bool,
 	body_read:   bool,
 	received:    [4096]u8,
@@ -95,7 +94,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if !f.in_request {
 		f.in_request = true
 		f.body_read, f.received_n, f.read_error = false, 0, {}
-		exchange.destroy(&f.x)
+		exchange_destroy(&f.x)
 		if f.requests < len(f.methods) {
 			n := copy(f.method_text[f.requests][:], request.method)
 			f.methods[f.requests] = string(f.method_text[f.requests][:n])
@@ -111,15 +110,15 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.stream_total > 0 {
 		if !f.streaming {
 			f.streaming = true
-			assert(exchange.init(&f.x, .GET, {max_body_bytes = i64(f.stream_total)}).kind == .None)
-			assert(exchange.respond(&f.x, {status = 200, content_length = i64(f.stream_total)}).kind == .None)
+			assert(exchange_init(&f.x, .GET, {max_body_bytes = i64(f.stream_total)}).kind == .None)
+			assert(exchange_respond(&f.x, {status = 200, content_length = i64(f.stream_total)}).kind == .None)
 			assert(h1_respond(c, &f.x).kind == .None)
 		}
 		for f.streamed < f.stream_total {
 			size := min(16 << 10, f.stream_total - f.streamed)
 			chunk, error := owned.allocate(size)
 			assert(error.kind == .None)
-			#partial switch exchange.submit(&f.x, &chunk) {
+			#partial switch exchange_submit(&f.x, &chunk) {
 			case .Accepted:
 				f.streamed += size
 				continue
@@ -131,7 +130,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.in_request = false
 			return .Done
 		}
-		assert(exchange.finish(&f.x).kind == .None)
+		assert(exchange_finish(&f.x).kind == .None)
 		f.in_request = false
 		return .Done
 	}
@@ -178,14 +177,14 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	method := http.Method.HEAD if request.method == "HEAD" else .GET
 	body := string(f.received[:f.received_n]) if f.echo else f.body
 	length := i64(len(body)) if f.length == -2 else f.length
-	assert(exchange.init(&f.x, method).kind == .None)
-	assert(exchange.respond(&f.x, {status = f.status, headers = f.headers, content_length = length}).kind == .None)
+	assert(exchange_init(&f.x, method).kind == .None)
+	assert(exchange_respond(&f.x, {status = f.status, headers = f.headers, content_length = length}).kind == .None)
 	if len(body) > 0 && http.response_body_allowed(f.status, request.method) {
 		chunk, error := owned.copy_bounded(transmute([]u8)body, len(body))
 		assert(error.kind == .None)
-		assert(exchange.submit(&f.x, &chunk) == .Accepted)
+		assert(exchange_submit(&f.x, &chunk) == .Accepted)
 	}
-	assert(exchange.finish(&f.x).kind == .None)
+	assert(exchange_finish(&f.x).kind == .None)
 	assert(h1_respond(c, &f.x).kind == .None)
 
 	return .Done
@@ -226,7 +225,7 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 		_ = stream_close(&f.stream, {})
 		stream_destroy(&f.stream)
 		h1_server_destroy(&f.conn)
-		exchange.destroy(&f.x)
+		exchange_destroy(&f.x)
 		f.step = .Finished
 	case .Finished:
 	}
@@ -265,7 +264,7 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 			stream_abort(&f.stream)
 			stream_destroy(&f.stream)
 			h1_server_destroy(&f.conn)
-			exchange.destroy(&f.x)
+			exchange_destroy(&f.x)
 			return .Done
 		},
 		on_done   = proc(data: rawptr) {sync.post(&(cast(^Fixture)data).finished)},

@@ -22,7 +22,6 @@ import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:time"
-import bridge "connection"
 import rt "runtime"
 import tls_api "tls"
 
@@ -133,8 +132,8 @@ Stream_Phase :: enum u8 {
 // runtime's socket, for the TLS engines and for stream_connection.
 @(private)
 Stream_Bridge :: struct {
-	executor:        bridge.Executor,
-	transport:       bridge.Transport,
+	executor:        Connection_Executor,
+	transport:       Connection_Transport,
 	// The Stream's own close of whatever it hands the bridge to: the TLS
 	// engine, or the raw transport of a bound TCP Stream.
 	close:           net.Async_Operation,
@@ -476,7 +475,7 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 			// The bridge shuts the write side once the engine's close (TLS:
 			// after close_notify) reaches the socket, and reads out the
 			// peer's input until the bound.
-			_ = bridge.linger(&b.transport, h2_earlier(deadline, deadline_after(s._runtime, STREAM_CLOSE_LINGER)))
+			_ = connection_linger(&b.transport, h2_earlier(deadline, deadline_after(s._runtime, STREAM_CLOSE_LINGER)))
 			stream_submit_close(s)
 		}
 	} else if !b.aborted && deadline_expired(s._runtime, deadline) {
@@ -524,7 +523,7 @@ stream_abort :: proc(s: ^Stream) {
 	}
 	if !b.aborted && !b.abandoned {
 		b.aborted = true
-		bridge.abort(&b.executor)
+		connection_abort(&b.executor)
 	}
 }
 
@@ -539,7 +538,7 @@ stream_quiescent :: proc(s: ^Stream) -> bool {
 		return false
 	}
 	if b := s._bridge; b != nil {
-		return b.close_done && (b.abandoned || bridge.quiescent(&b.executor))
+		return b.close_done && (b.abandoned || connection_quiescent(&b.executor))
 	}
 
 	return s._phase == .Empty || s._phase == .Closed || s._phase == .Failed
@@ -1026,7 +1025,7 @@ stream_engine :: proc(s: ^Stream) -> net.Async_Connection {
 		return {}
 	}
 	if b := s._bridge; b != nil {
-		return bridge.stream(&b.transport)
+		return connection_stream(&b.transport)
 	}
 
 	return {}
@@ -1039,11 +1038,11 @@ stream_bind :: proc(s: ^Stream) -> Error {
 	if allocation != nil {
 		return {kind = .Allocation_Failed, allocation_cause = allocation}
 	}
-	if error := bridge.init_executor(&b.executor, s._runtime, s._task, s._config.lifetime); error.kind != .None {
+	if error := connection_init_executor(&b.executor, s._runtime, s._task, s._config.lifetime); error.kind != .None {
 		free(b, s._allocator)
 		return error
 	}
-	if error := bridge.init_transport(&b.transport, &b.executor, s._socket); error.kind != .None {
+	if error := connection_init_transport(&b.transport, &b.executor, s._socket); error.kind != .None {
 		free(b, s._allocator)
 		return error
 	}
@@ -1164,9 +1163,9 @@ stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 	if b.abandoned {
 		return .Done, s._error if s._error.kind != .None else Error{kind = .Closed}
 	}
-	result := bridge.drive(&b.executor)
+	result := connection_drive(&b.executor)
 
-	if fault := bridge.fault(&b.executor); fault != .None {
+	if fault := connection_fault(&b.executor); fault != .None {
 		stream_abandon(s)
 		cause := net.Connection_Error.Invalid_Connection
 		#partial switch fault {
@@ -1188,7 +1187,7 @@ stream_progress :: proc(s: ^Stream) -> [5]bool {
 	}
 	if b := s._bridge; b != nil {
 		result[3] = b.close_done
-		result[4] = b.close_done && (b.abandoned || bridge.quiescent(&b.executor))
+		result[4] = b.close_done && (b.abandoned || connection_quiescent(&b.executor))
 	}
 
 	return result
@@ -1282,7 +1281,7 @@ stream_submit_close :: proc(s: ^Stream) {
 		stream_abandon(s)
 		if !b.aborted {
 			b.aborted = true
-			bridge.abort(&b.executor)
+			connection_abort(&b.executor)
 		}
 	}
 }

@@ -1,6 +1,6 @@
 # Testing async
 
-Run `task check` for every suite. `task test:odin -- --package connection` runs one package's suites. `--unit`, `--integration` and `--e2e` select suites by kind, and can be combined: `--unit` runs only the unit suites, `--integration` only the integration suites (in-package and external), `--e2e` only the root package's public API suites.
+Run `task check` for every suite. `task test:odin -- --package tls` runs one package's suites. `--unit`, `--integration` and `--e2e` select suites by kind, and can be combined: `--unit` runs only the unit suites, `--integration` only the integration suites (in-package and external), `--e2e` only the root package's public API suites.
 
 `tests/` is laid out by kind:
 
@@ -67,7 +67,7 @@ The suites find curl and the nghttp libraries on any platform (`interop_tools_te
 
 ## The address sanitizer
 
-CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-dev`, clang's sanitizer runtimes, which the pinned Odin links for `-sanitize:address`) runs every suite of `async`, `http/v3`, `http/v2`, `tls`, `connection` and `quic` with `-sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. A use-after-free that a normal build survives in silence fails there. To run one locally:
+CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-dev`, clang's sanitizer runtimes, which the pinned Odin links for `-sanitize:address`) runs every suite of `async`, `http/v3`, `http/v2`, `tls` and `quic` with `-sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. A use-after-free that a normal build survives in silence fails there. To run one locally:
 
 ```sh
 task test:odin -- --package async --e2e -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true

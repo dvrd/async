@@ -33,7 +33,6 @@ import "core:strconv"
 import "core:sys/posix"
 import "core:time"
 import http "http"
-import exchange "http/exchange"
 import http3 "http/v3"
 
 // A request of one H3_Listener. QUIC stream ids repeat across connections, so
@@ -711,7 +710,7 @@ h3_request_defer :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Produce
 	return deferred_producer(&rec.deferred)
 }
 
-// Answers the request with x, whose head is committed (exchange.respond) and
+// Answers the request with x, whose head is committed (exchange_respond) and
 // whose body the handler goes on submitting. The listener sends the head
 // (names lowercased, the fields HTTP/3 forbids and content-length dropped,
 // content-length written from the head), then each body chunk, releasing it
@@ -725,7 +724,7 @@ h3_request_defer :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Produce
 // The head's fields are copied at the call. A cancelled or failed x resets the
 // stream; cancelled or failed before the listener sent the head, no head is
 // sent.
-h3_respond :: proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> Error {
+h3_respond :: proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^Exchange_Body) -> Error {
 	rec, error := h3_record_get(l, id)
 	if error.kind != .None {
 		return error
@@ -742,7 +741,7 @@ h3_respond :: proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> 
 	if x.state != .Producing && x.state != .Finishing {
 		return {kind = .Wrong_Phase}
 	}
-	head, have := exchange.head(x)
+	head, have := exchange_head(x)
 	if !have {
 		return {kind = .Wrong_Phase}
 	}
@@ -1023,7 +1022,7 @@ H3_Record :: struct {
 	answered:            bool,
 	// The capsule took the answer (on_request returned .Ready).
 	ready:               bool,
-	exchange:            ^exchange.Exchange,
+	exchange:            ^Exchange_Body,
 	// Bytes of the exchange's front chunk already handed to the capsule.
 	offset:              int,
 	tunnel:              bool,
@@ -1715,7 +1714,7 @@ h3_stream_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status) {
 		return 0, .Failed
 	}
 	for {
-		body, have := exchange.body(x)
+		body, have := exchange_body(x)
 		if !have {
 			break
 		}
@@ -1724,7 +1723,7 @@ h3_stream_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status) {
 			rec.offset += n
 			if rec.offset == len(body) {
 				rec.offset = 0
-				_ = exchange.release_body(x)
+				_ = exchange_release_body(x)
 				// Room in the exchange: the handler may submit more.
 				rec.dirty = true
 			}
@@ -1733,11 +1732,11 @@ h3_stream_next :: proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status) {
 		}
 		// An empty chunk carries nothing.
 		rec.offset = 0
-		_ = exchange.release_body(x)
+		_ = exchange_release_body(x)
 		rec.dirty = true
 	}
 	if x.state == .Finishing {
-		_ = exchange.complete(x)
+		_ = exchange_complete(x)
 		rec.exchange = nil
 		rec.dirty = true
 		return 0, .Done

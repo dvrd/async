@@ -17,7 +17,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
-import "shared:async/http/exchange"
 import "shared:async/owned"
 
 // Sends head, then one octet of a 100-octet body every interval for d or
@@ -153,8 +152,8 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 	if c.streamed == 0 && !c.late {
 		c.late = true
 		h1r_sleeps = 0
-		assert(exchange.init(&c.x, .GET).kind == .None)
-		assert(exchange.respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
+		assert(async.exchange_init(&c.x, .GET).kind == .None)
+		assert(async.exchange_respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
 		assert(async.h1_respond(conn, &c.x).kind == .None)
 	}
 	for c.streamed < H1R_STREAM_BYTES {
@@ -163,7 +162,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 		for &b in chunk.data {
 			b = 's'
 		}
-		if exchange.submit(&c.x, &chunk) != .Accepted {
+		if async.exchange_submit(&c.x, &chunk) != .Accepted {
 			owned.destroy(&chunk)
 			if c.streamed >= 1024 * 1024 && h1r_sleeps < 3 {
 				h1r_sleeps += 1
@@ -173,7 +172,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 		}
 		c.streamed += H1R_CHUNK
 	}
-	_ = exchange.finish(&c.x)
+	_ = async.exchange_finish(&c.x)
 	c.in_request = false
 	return .Done
 }
@@ -247,8 +246,8 @@ h1r_late_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^asyn
 
 h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, free: bool) -> async.Resume_Result {
 	if c.streamed == 0 {
-		assert(exchange.init(&c.x, .GET).kind == .None)
-		assert(exchange.respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
+		assert(async.exchange_init(&c.x, .GET).kind == .None)
+		assert(async.exchange_respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
 		assert(async.h1_respond(conn, &c.x).kind == .None)
 		if free {
 			assert(async.h1_response_min_rate(conn, -1).kind == .None)
@@ -260,14 +259,14 @@ h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_
 		for &b in chunk.data {
 			b = 's'
 		}
-		if exchange.submit(&c.x, &chunk) != .Accepted {
+		if async.exchange_submit(&c.x, &chunk) != .Accepted {
 			owned.destroy(&chunk)
 			assert(c.streamed > 0)
 			return .Waiting
 		}
 		c.streamed += H1R_CHUNK
 	}
-	_ = exchange.finish(&c.x)
+	_ = async.exchange_finish(&c.x)
 	c.in_request = false
 	return .Done
 }

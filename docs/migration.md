@@ -6,6 +6,25 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The exchange and connection packages are part of the root
+
+`shared:async/http/exchange` (the response body hand-off between a handler and its connection) and `shared:async/connection` (the bridge executor between the runtime and `core:net`'s `Async_Connection`) were packages that only the root imported. They are now `src/exchange.odin` and `src/connection.odin` in the root package, so the two import paths are gone. Every public name is kept, under the root's prefix, and no signature or behaviour changes. The root already re-exported fourteen of the exchange names, which keep those names; the others, and every bridge name, were reachable only through the package and are root names now.
+
+| Old (import path and name) | New (root name) |
+| --- | --- |
+| `shared:async/http/exchange` `Exchange` | `Exchange_Body` (as before in the root) |
+| `exchange.State`, `Config`, `Error`, `Error_Kind`, `Submit_Result` | `Exchange_State`, `Exchange_Config`, `Exchange_Error`, `Exchange_Error_Kind`, `Exchange_Submit_Result` (as before in the root) |
+| `exchange.init`, `respond`, `submit`, `finish`, `head`, `cancel`, `fail`, `destroy` | `exchange_init`, `exchange_respond`, `exchange_submit`, `exchange_finish`, `exchange_head`, `exchange_cancel`, `exchange_fail`, `exchange_destroy` (as before in the root) |
+| `exchange.Backing` | `Exchange_Backing` (new in the root; the `budget` capsule's `Chunk_Backing`) |
+| `exchange.submit_backing`, `body`, `release_body`, `retained_bytes`, `complete`, `admission_error` | `exchange_submit_backing`, `exchange_body`, `exchange_release_body`, `exchange_retained_bytes`, `exchange_complete`, `exchange_admission_error` (new in the root) |
+| `shared:async/connection` `Executor`, `Transport`, `Fault` | `Connection_Executor`, `Connection_Transport`, `Connection_Fault` |
+| `connection.init_executor`, `init_transport`, `executor`, `stream`, `drive`, `abort`, `quiescent`, `fault`, `linger` | `connection_init_executor`, `connection_init_transport`, `connection_executor`, `connection_stream`, `connection_drive`, `connection_abort`, `connection_quiescent`, `connection_fault`, `connection_linger` |
+| `connection.set_request_budget`, `wall_budget`, `tick_budget`, `budget_error`, `probe_stream` | `connection_set_request_budget`, `connection_wall_budget`, `connection_tick_budget`, `connection_budget_error`, `connection_probe_stream` |
+
+`connection_stream` returns a bridge transport's `net.Async_Connection`; `stream_connection` is the `Stream` facade's call that binds a bridge and returns the same thing. The runtime's `probe_stream` (a `Socket`) and `cancel` keep their names beside `connection_probe_stream` (a `Connection_Transport`).
+
+**Hosts check**: replace `import "shared:async/http/exchange"` and `import "shared:async/connection"` with `shared:async` and the names above. Saba imports `shared:async/http/exchange` in src/core/response.odin, content_coding.odin, http2.odin and http3.odin and in tests/unit/core/stream_test.odin, tests/unit/assets/file_stream_test.odin and tests/integration/core/resources_test.odin (the import alone), for `Exchange`, `Submit_Result`, `Backing`, `init`, `respond`, `submit_backing`, `finish`, `head`, `body`, `release_body`, `complete` and `destroy`; and `shared:async/connection` in src/core/connection.odin, for `Executor`, `Transport`, `init_executor`, `init_transport`, `executor`, `stream`, `drive`, `abort`, `quiescent`, `fault`, `set_request_budget`, `wall_budget` and `budget_error`. surf imports `shared:async/http/exchange` in tests/integration/budget/budget_test.odin, for `body`, `release_body` and `complete`; it does not import `shared:async/connection`. A vendored copy that listed `src/http/exchange` or `src/connection` by path loses those two directories.
+
 ### The credential packages are part of tls
 
 `shared:async/tls/credentials` and `shared:async/tls/credentials/store` were packages of their own only because they reused each other's and `tls`'s names (`create`, `destroy`, `Error`, `Config`, `close`, `Signature_Scheme`). Every user of either also imported `shared:async/tls`, so they are now `src/tls/credential.odin`, `credential_store.odin` and `credential_lease.odin` in package `tls`, and the two import paths are gone. Every public name is kept under a prefix; the signatures, fields and enum values do not change. The store's names are the ones the root already used (`Credential_Store`, `Credential_Error`, `credential_store_*`); the root's own names and signatures are unchanged (`Credential_Store` and `Credential_Error` now alias the `tls` names).
@@ -80,7 +99,7 @@ A behaviour fix of the QUIC sender (`quic/harness` `pn_wire_length`, used by `qu
 | `offload.init`, `init_scoped`, `submit`, `submit_scoped`, `poll`, `cancel`, `cancelled`, `release`, `resources`, `stats`, `shutdown`, `join`, `destroy` | `offload_init`, `offload_init_scoped`, `offload_submit`, `offload_submit_scoped`, `offload_poll`, `offload_cancel`, `offload_cancelled`, `offload_release`, `offload_resources`, `offload_stats`, `offload_shutdown`, `offload_join`, `offload_destroy` |
 | `offload.MAX_WORKERS`, `MAX_CAPACITY` | `OFFLOAD_MAX_WORKERS`, `OFFLOAD_MAX_CAPACITY` |
 
-**Hosts check**: replace `import "shared:async/signal"` and `import "shared:async/offload"` with `shared:async` and the names above. Saba's core/server, offload and upstream code and surf's async layer import them today (see the `shared:async/signal` and `shared:async/offload` rows further down). `owned` stays a package: the `http/v2` and `http/exchange` capsules build on it, and a capsule cannot import the root.
+**Hosts check**: replace `import "shared:async/signal"` and `import "shared:async/offload"` with `shared:async` and the names above. Saba's core/server, offload and upstream code and surf's async layer import them today (see the `shared:async/signal` and `shared:async/offload` rows further down). `owned` stays a package: the `http/v2` capsule builds on it, and a capsule cannot import the root.
 
 ### One prefix per handle
 

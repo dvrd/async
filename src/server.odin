@@ -1048,7 +1048,7 @@ response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: E
 	return server_exchange_error(exchange_init(x, method, config, request_allocator(r)))
 }
 
-// An exchange capsule's Error as the runtime's (docs/errors.md, section 3).
+// An Exchange_Error as the runtime's (docs/errors.md, section 3).
 @(private)
 server_exchange_error :: proc(error: Exchange_Error) -> Error {
 	#partial switch error.kind {

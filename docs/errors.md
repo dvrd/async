@@ -98,7 +98,7 @@ to, instead of one `{.Network_Error, Protocol_Failed}`:
 
 ### `connection.translate` keeps the runtime cause
 
-`translate` (src/connection/connection.odin:563) maps every kind without a
+`translate` (`connection_translate` in src/connection.odin since the bridge moved into the root) maps every kind without a
 `network_cause` (`System_Error`, `Allocation_Failed`, `Wrong_Task`,
 `Invalid_Socket`, `Task_Busy`, `Unsupported`, ...) to `TCP_*_Error.Unknown`,
 dropping `system_code`, `allocation_cause` and the kind. The bridge keeps the

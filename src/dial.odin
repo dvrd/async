@@ -8,7 +8,6 @@ import "core:crypto/x509"
 import "core:mem"
 import "core:net"
 import "core:time"
-import bridge "connection"
 import tls_api "tls"
 
 // What Dial_Config.tls offers when dialing TLS.
@@ -347,8 +346,8 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 
 	if failure := tls_api.async_client(
 		t.client,
-		bridge.stream(&b.transport),
-		bridge.executor(&b.executor),
+		connection_stream(&b.transport),
+		connection_executor(&b.executor),
 		config,
 		s._allocator,
 	); failure != nil {
@@ -380,7 +379,7 @@ stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 	t.handshake_failed = tls_api.async_handshake_error(op)
 
 	if t.handshake_error == nil && t.handshake_failed == nil {
-		t.handshake_error = bridge.budget_error(&s._bridge.executor)
+		t.handshake_error = connection_budget_error(&s._bridge.executor)
 	}
 }
 

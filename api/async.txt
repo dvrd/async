@@ -43,6 +43,9 @@ Coding_Decode_Result	alias	step_api.Decode_Result
 Coding_Decode_Status	alias	step_api.Decode_Status
 Config	alias	rt.Config
 Connecting_Socket	alias	rt.Connecting_Socket
+Connection_Executor	struct	struct
+Connection_Fault	enum	enum u8
+Connection_Transport	struct	struct
 Credential_Error	alias	tls_api.Credential_Error
 Credential_Store	alias	tls_api.Credential_Store
 DEFAULT_CONFIG	alias	rt.DEFAULT_CONFIG
@@ -65,12 +68,13 @@ Dial_Config	struct	struct
 Dial_TLS	struct	struct
 Error	alias	rt.Error
 Error_Kind	alias	rt.Error_Kind
-Exchange_Body	alias	exchange_api.Exchange
-Exchange_Config	alias	exchange_api.Config
-Exchange_Error	alias	exchange_api.Error
-Exchange_Error_Kind	alias	exchange_api.Error_Kind
-Exchange_State	alias	exchange_api.State
-Exchange_Submit_Result	alias	exchange_api.Submit_Result
+Exchange_Backing	alias	budget.Chunk_Backing
+Exchange_Body	struct	struct
+Exchange_Config	struct	struct
+Exchange_Error	struct	struct
+Exchange_Error_Kind	enum	enum
+Exchange_State	enum	enum
+Exchange_Submit_Result	enum	enum
 H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
 H1_DEFAULT_INFORMATIONAL	const	7
 H1_DEFAULT_MAX_REQUESTS	const	100
@@ -321,6 +325,20 @@ coding_encode_smaller	proc	proc(coding: Coding, input: []u8, allocator: mem.Allo
 coding_negotiate	proc	proc(accept_encoding: string, offered := bit_set[Coding]{.Gzip, .Brotli}) -> Coding
 coding_token	alias	http_api.content_coding_token
 connect_bound_endpoint	alias	rt.connect_bound_endpoint
+connection_abort	proc	proc(e: ^Connection_Executor)
+connection_budget_error	proc	proc(s: ^Connection_Executor) -> net.Network_Error
+connection_drive	proc	proc(e: ^Connection_Executor) -> rt.Resume_Result
+connection_executor	proc	proc(s: ^Connection_Executor) -> net.Async_Executor
+connection_fault	proc	proc(e: ^Connection_Executor) -> Connection_Fault
+connection_init_executor	proc	proc(
+connection_init_transport	proc	proc(s: ^Connection_Transport, e: ^Connection_Executor, socket: rt.Socket) -> rt.Error
+connection_linger	proc	proc(s: ^Connection_Transport, until: rt.Deadline) -> rt.Error
+connection_probe_stream	proc	proc(s: ^Connection_Transport) -> (rt.Stream_Probe, rt.Error)
+connection_quiescent	proc	proc(e: ^Connection_Executor) -> bool
+connection_set_request_budget	proc	proc(e: ^Connection_Executor, budget: rt.Deadline) -> rt.Error
+connection_stream	proc	proc(s: ^Connection_Transport) -> net.Async_Connection
+connection_tick_budget	proc	proc(s: ^Connection_Executor) -> time.Tick
+connection_wall_budget	proc	proc(s: ^Connection_Executor) -> time.Time
 credential_store_destroy	proc	proc(s: ^Credential_Store) -> Credential_Error
 credential_store_from_pem	proc	proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, Credential_Error)
 deadline_after	alias	rt.deadline_after
@@ -343,14 +361,20 @@ dial_wait	proc	proc(s: ^Stream) -> Error
 dns_results	alias	rt.dns_results
 error_from_net	proc	proc(e: net.Network_Error) -> Error
 error_from_tls	proc	proc(e: TLS_Error) -> Error
-exchange_cancel	alias	exchange_api.cancel
-exchange_destroy	alias	exchange_api.destroy
-exchange_fail	alias	exchange_api.fail
-exchange_finish	alias	exchange_api.finish
-exchange_head	alias	exchange_api.head
-exchange_init	alias	exchange_api.init
-exchange_respond	alias	exchange_api.respond
-exchange_submit	alias	exchange_api.submit
+exchange_admission_error	proc	proc(item: ^Exchange_Body) -> budget.Error
+exchange_body	proc	proc(exchange: ^Exchange_Body) -> ([]u8, bool)
+exchange_cancel	proc	proc(exchange: ^Exchange_Body) -> bool
+exchange_complete	proc	proc(exchange: ^Exchange_Body) -> Exchange_Error
+exchange_destroy	proc	proc(exchange: ^Exchange_Body)
+exchange_fail	proc	proc(exchange: ^Exchange_Body, reason: http.Error) -> bool
+exchange_finish	proc	proc(exchange: ^Exchange_Body) -> Exchange_Error
+exchange_head	proc	proc(exchange: ^Exchange_Body) -> (http.Response_Head, bool)
+exchange_init	proc	proc(exchange: ^Exchange_Body, method: http.Method, config: Exchange_Config = {}, allocator := context.allocator) -> Exchange_Error
+exchange_release_body	proc	proc(exchange: ^Exchange_Body) -> bool
+exchange_respond	proc	proc(exchange: ^Exchange_Body, head: http.Response_Head) -> Exchange_Error
+exchange_retained_bytes	proc	proc(exchange: ^Exchange_Body) -> int
+exchange_submit	proc	proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk) -> Exchange_Submit_Result
+exchange_submit_backing	proc	proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> Exchange_Submit_Result
 finish_connect	alias	rt.finish_connect
 finish_dns	alias	rt.finish_dns
 finish_dns_connect	alias	rt.finish_dns_connect
@@ -370,7 +394,7 @@ h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 h1_request_body_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 h1_request_defer	proc	proc(c: ^H1_Server) -> (Deferred_Producer, Error)
 h1_request_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
-h1_respond	proc	proc(c: ^H1_Server, x: ^exchange.Exchange) -> Error
+h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
 h1_respond_upgrade	proc	proc(c: ^H1_Server, headers: []http.Header) -> Error
 h1_response_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 h1_server_begin	proc	proc(
@@ -402,7 +426,7 @@ h2_exchange_write	proc	proc(x: ^H2_Exchange, data: []u8) -> (int, Error)
 h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
 h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
-h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Error
+h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
 h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
 h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 h2_server_begin	proc	proc(
@@ -456,7 +480,7 @@ h3_pool_init	proc	proc(p: ^H3_Pool, config: H3_Pool_Config) -> Error
 h3_request_defer	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Producer, Error)
 h3_request_read	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 h3_request_trailers	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> []http.Header
-h3_respond	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> Error
+h3_respond	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^Exchange_Body) -> Error
 h3_response_min_rate	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, rate: int) -> Error
 h3_server_tunnel_attach	proc	proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Step, user: rawptr)
 h3_server_tunnel_finish	proc	proc(t: ^H3_Server_Tunnel) -> Error

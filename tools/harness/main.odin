@@ -702,6 +702,17 @@ argument_values :: proc(name: string, fallback: []string) -> []string {
 		append(&values, ..fallback)
 	}; return values[:]
 }
+// The tests the request budget gate runs: src/connection.odin's in
+// tests/unit/connection_test.odin and tests/e2e/async/connection_test.odin.
+BUDGET_UNIT_TESTS ::
+	"async.fresh_operation_deadlines_follow_current_clock_pair," +
+	"async.request_and_lifetime_caps_compose_without_rebasing"
+BUDGET_E2E_TESTS ::
+	"async_e2e.transport_deferred_overlap_empty_cancel_deadline_close_and_runtime_cancel," +
+	"async_e2e.raw_close_callback_may_free_transport_while_task_data_survives," +
+	"async_e2e.transport_probe_preserves_live_owner_bytes_then_real_accepted_read_and_close," +
+	"async_e2e.transport_probe_rejects_nil_zero_and_moved_headers_without_mutation," +
+	"async_e2e.request_leases_preserve_session_and_pending_operation_deadlines"
 budget_main :: proc() {
 	path := option("--report")
 	require(path != "", "--report required")
@@ -741,29 +752,27 @@ budget_main :: proc() {
 	for sanitizer in sanitizers {
 		require(sanitizer == "address" || sanitizer == "thread", "unsupported sanitizer")
 
-		for pkg, index in ([]string{"connection", "tests/integration/connection"}) {
+		// The bridge's request budget and raw transport tests, by name: they
+		// are part of the root package's unit and public API suites.
+		for names, index in ([]string{BUDGET_UNIT_TESTS, BUDGET_E2E_TESTS}) {
 			expected := 2 if index == 0 else 5
 			label := fmt.tprintf("%s-%d", sanitizer, index)
 			binary := join(work, label)
 			command := make([dynamic]string)
-
-			if index == 0 {
-				append(
-					&command,
-					tool,
-					"test",
-					"--root",
-					copy,
-					"--odin",
-					compiler(),
-					"--package",
-					"connection",
-					"--unit",
-					"--",
-				)
-			} else {
-				append(&command, compiler(), "test", join(copy, pkg))
-			}
+			append(
+				&command,
+				tool,
+				"test",
+				"--root",
+				copy,
+				"--odin",
+				compiler(),
+				"--package",
+				"async",
+				"--unit" if index == 0 else "--e2e",
+				"--",
+				fmt.tprintf("-define:ODIN_TEST_NAMES=%s", names),
+			)
 
 			append(
 				&command,

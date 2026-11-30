@@ -1,4 +1,4 @@
-package connection_test
+package async_e2e
 
 import "base:intrinsics"
 import "base:runtime"
@@ -8,7 +8,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 import async "shared:async"
-import adapter "shared:async/connection"
 import "shared:async/tls"
 
 MIGRATION_PAYLOAD :: 20000
@@ -45,8 +44,8 @@ Echo_Session :: struct {
 	r:                                                ^async.Runtime,
 	task:                                             async.Task,
 	socket:                                           async.Socket,
-	loop:                                             adapter.Executor,
-	backend:                                          adapter.Transport,
+	loop:                                             async.Connection_Executor,
+	backend:                                          async.Connection_Transport,
 	server:                                           ^tls.Server_Async_Conn,
 	hs:                                               tls.Server_Async_Handshake_Operation,
 	read_op, write_op, close_op:                      net.Async_Operation,
@@ -63,7 +62,7 @@ Echo_Session :: struct {
 	initialized, reading, peer_done, closing:         bool,
 	failure:                                          net.Network_Error,
 	// What on_done saw of a failed bridge and of the TLS engine's memory.
-	fault:                                            adapter.Fault,
+	fault:                                            async.Connection_Fault,
 	live_at_fault, live_abandoned:                    int,
 }
 
@@ -118,8 +117,8 @@ echo_close_done :: proc(op: ^net.Async_Operation) {
 }
 
 echo_initialize :: proc(s: ^Echo_Session) {
-	assert(adapter.init_executor(&s.loop, s.r, &s.task).kind == .None)
-	assert(adapter.init_transport(&s.backend, &s.loop, s.socket).kind == .None)
+	assert(async.connection_init_executor(&s.loop, s.r, &s.task).kind == .None)
+	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket).kind == .None)
 	s.server = new(tls.Server_Async_Conn, s.allocator)
 	config := tls.Server_Async_Config {
 		store             = s.credentials,
@@ -127,7 +126,7 @@ echo_initialize :: proc(s: ^Echo_Session) {
 	}
 
 	assert(
-		tls.server_async_server(s.server, adapter.stream(&s.backend), adapter.executor(&s.loop), config, s.allocator) ==
+		tls.server_async_server(s.server, async.connection_stream(&s.backend), async.connection_executor(&s.loop), config, s.allocator) ==
 		nil,
 	)
 	s.hs = {
@@ -155,7 +154,7 @@ echo_initialize :: proc(s: ^Echo_Session) {
 }
 
 echo_step :: proc(s: ^Echo_Session) -> async.Resume_Result {
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.handshakes == 1 && !s.reading {
 		assert(net.async_read(tls.server_async_connection(s.server), &s.read_op, s.buffer[:]) == nil)
@@ -170,7 +169,7 @@ echo_step :: proc(s: ^Echo_Session) -> async.Resume_Result {
 	}
 
 	if s.closes == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 
@@ -215,8 +214,8 @@ echo_cancel :: proc(p: rawptr) -> async.Resume_Result {
 		s.closing = true
 	}
 
-	adapter.abort(&s.loop)
-	result := adapter.drive(&s.loop)
+	async.connection_abort(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	return .Done if s.closes == 1 else result
 }
@@ -403,7 +402,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 // engine itself: abandon erases its keys and returns its memory.
 echo_done_after_fault :: proc(p: rawptr) {
 	s := cast(^Echo_Session)p
-	s.fault = adapter.fault(&s.loop)
+	s.fault = async.connection_fault(&s.loop)
 
 	if s.server != nil {
 		s.live_at_fault = tls.server_async_stats(s.server).live_bytes
@@ -487,10 +486,10 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 
 	// Break the bridge contract from outside the owning task. The bridge fails
 	// this one connection: no close callback, the task is retired.
-	testing.expect(t, !adapter.quiescent(&s.loop))
+	testing.expect(t, !async.connection_quiescent(&s.loop))
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
 	assert(async.wait_idle(&r).kind == .None)
-	testing.expect_value(t, s.fault, adapter.Fault.Wrong_Owner)
+	testing.expect_value(t, s.fault, async.Connection_Fault.Wrong_Owner)
 	testing.expect_value(t, s.closes, 0)
 	testing.expect(t, s.live_at_fault > 0)
 	testing.expect_value(t, s.live_abandoned, 0)

@@ -5,7 +5,6 @@ package async
 
 import "core:mem"
 import "core:time"
-import bridge "connection"
 import tls_api "tls"
 
 // Accept_TLS_Config defaults, the TLS server's own (tls.server_async_server).
@@ -128,8 +127,8 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 
 	if failure := tls_api.server_async_server(
 		t.server,
-		bridge.stream(&b.transport),
-		bridge.executor(&b.executor),
+		connection_stream(&b.transport),
+		connection_executor(&b.executor),
 		server,
 		s._allocator,
 	); failure != nil {
@@ -150,10 +149,10 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	}
 
 	// The handshake's raw reads and writes end at its deadline too.
-	if error := bridge.set_request_budget(&b.executor, s._deadline); error.kind != .None {
+	if error := connection_set_request_budget(&b.executor, s._deadline); error.kind != .None {
 		return stream_unwind(s, error)
 	}
-	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, bridge.wall_budget(&b.executor));
+	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, connection_wall_budget(&b.executor));
 	   failure != nil {
 		return stream_unwind(s, error_from_tls(failure), failure)
 	}
@@ -198,7 +197,7 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 
 	// Lift the handshake budget from the raw operations (Saba ~1003). It can
 	// only change between operations; until then, run again.
-	if error := bridge.set_request_budget(&b.executor, {}); error.kind != .None {
+	if error := connection_set_request_budget(&b.executor, {}); error.kind != .None {
 		if error.kind == .Task_Busy {
 			s._yield = true
 			return {kind = .Pending}
@@ -237,7 +236,7 @@ stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operati
 	t.handshake_failed = tls_api.server_async_handshake_error(op)
 
 	if t.handshake_error == nil && t.handshake_failed == nil {
-		t.handshake_error = bridge.budget_error(&s._bridge.executor)
+		t.handshake_error = connection_budget_error(&s._bridge.executor)
 	}
 }
 

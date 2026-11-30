@@ -37,7 +37,7 @@ build_fixture :: proc(path, binary, work, label: string, extra: []string = nil) 
 		path,
 		"-warnings-as-errors",
 		"-vet",
-		"-vet-packages:async,connection,main",
+		"-vet-packages:async,main",
 		"-thread-count:1",
 		fmt.tprintf("-out:%s", binary),
 	)

@@ -1,4 +1,4 @@
-package connection_test
+package async_e2e
 
 import "base:intrinsics"
 import "base:runtime"
@@ -11,13 +11,12 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
-import adapter "shared:async/connection"
 
-Probe :: struct {
+Connection_Probe :: struct {
 	r:                                                                async.Runtime,
 	task:                                                             async.Task,
-	loop:                                                             adapter.Executor,
-	backend:                                                          adapter.Transport,
+	loop:                                                             async.Connection_Executor,
+	backend:                                                          async.Connection_Transport,
 	socket:                                                           async.Socket,
 	read_op, write_op, close_op:                                      net.Async_Operation,
 	rx:                                                               [3]u8,
@@ -32,7 +31,7 @@ Probe :: struct {
 }
 
 probe_complete :: proc(op: ^net.Async_Operation) {
-	s := cast(^Probe)op.user_data
+	s := cast(^Connection_Probe)op.user_data
 	assert(!s.submitting && async.is_current_task(&s.task))
 
 	switch op.kind {
@@ -55,10 +54,10 @@ probe_complete :: proc(op: ^net.Async_Operation) {
 	}
 }
 
-probe_start :: proc(s: ^Probe) {
+probe_start :: proc(s: ^Connection_Probe) {
 	budget := async.deadline_after(&s.r, 5 * time.Second if s.mode == 6 else time.Second)
-	assert(adapter.init_executor(&s.loop, &s.r, &s.task, budget).kind == .None)
-	assert(adapter.init_transport(&s.backend, &s.loop, s.socket).kind == .None)
+	assert(async.connection_init_executor(&s.loop, &s.r, &s.task, budget).kind == .None)
+	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket).kind == .None)
 	s.owner = sync.current_thread_id()
 	s.initialized = true
 	s.read_op = {
@@ -76,7 +75,7 @@ probe_start :: proc(s: ^Probe) {
 		user_data = s,
 	}
 
-	stream := adapter.stream(&s.backend)
+	stream := async.connection_stream(&s.backend)
 	s.submitting = true
 	defer {
 		s.submitting = false
@@ -116,8 +115,8 @@ probe_start :: proc(s: ^Probe) {
 	}
 }
 
-probe_resume :: proc(p: rawptr) -> async.Resume_Result {
-	s := cast(^Probe)p
+connection_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
+	s := cast(^Connection_Probe)p
 	previous := context
 	defer {
 		context = previous
@@ -128,16 +127,16 @@ probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 	if !s.initialized {
 		probe_start(s)
 	}
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.read_calls == 1 && s.write_calls == 1 && !s.close_submitted {
-		assert(net.async_close(adapter.stream(&s.backend), &s.close_op) == nil)
+		assert(net.async_close(async.connection_stream(&s.backend), &s.close_op) == nil)
 		s.close_submitted = true
 		return .Yield
 	}
 
 	if s.close_calls == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 
@@ -145,21 +144,21 @@ probe_resume :: proc(p: rawptr) -> async.Resume_Result {
 }
 
 probe_cancel :: proc(p: rawptr) -> async.Resume_Result {
-	s := cast(^Probe)p
+	s := cast(^Connection_Probe)p
 	if !s.initialized {
 		return .Done
 	}
-	adapter.abort(&s.loop)
+	async.connection_abort(&s.loop)
 
 	if !s.close_submitted {
-		assert(net.async_close(adapter.stream(&s.backend), &s.close_op) == nil)
+		assert(net.async_close(async.connection_stream(&s.backend), &s.close_op) == nil)
 		s.close_submitted = true
 	}
 
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.close_calls == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 
@@ -198,7 +197,7 @@ peer_exchange :: proc(peer: net.TCP_Socket) {
 }
 
 run_probe :: proc(t: ^testing.T, mode: int) {
-	s := new(Probe)
+	s := new(Connection_Probe)
 	defer free(s)
 	s.mode = mode
 	assert(async.init(&s.r, {workers = 4, task_capacity = 1, io_capacity = 1}).kind == .None)
@@ -230,9 +229,9 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 	}
 	s.task = {
 		data = s,
-		resume = probe_resume,
+		resume = connection_probe_resume,
 		on_cancel = probe_cancel,
-		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^Probe)p).done, 1)},
+		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^Connection_Probe)p).done, 1)},
 	}
 
 	assert(async.register(&s.r, &s.task).kind == .None)
@@ -277,7 +276,7 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 	check_probe(t, s)
 }
 
-check_probe :: proc(t: ^testing.T, s: ^Probe) {
+check_probe :: proc(t: ^testing.T, s: ^Connection_Probe) {
 	testing.expect_value(t, s.read_calls, 1)
 	testing.expect_value(t, s.write_calls, 1)
 	testing.expect_value(t, s.close_calls, 1)
@@ -327,7 +326,7 @@ transport_deferred_overlap_empty_cancel_deadline_close_and_runtime_cancel :: pro
 }
 
 // Force a real Pending write while the unrelated read's earlier budget expires.
-delayed_drain :: proc(s: ^Probe, peer: net.TCP_Socket) {
+delayed_drain :: proc(s: ^Connection_Probe, peer: net.TCP_Socket) {
 	assert(sync.sema_wait_with_timeout(&s.peer_begin, 2 * time.Second))
 	time.sleep(50 * time.Millisecond)
 	s.peer_at = time.tick_now()
@@ -348,8 +347,8 @@ Release_Probe :: struct {
 	r:                      async.Runtime,
 	task:                   async.Task,
 	socket:                 async.Socket,
-	backend:                ^adapter.Transport,
-	loop:                   adapter.Executor,
+	backend:                ^async.Connection_Transport,
+	loop:                   async.Connection_Executor,
 	final_jobs:             int,
 	old_jobs, io_callbacks: int,
 	read, write:            net.Async_Operation,
@@ -368,7 +367,7 @@ release_transport :: proc(op: ^net.Async_Operation) {
 	s.backend = nil
 	free(owner, s.allocator) // Core async connection contract permits this here.
 	s.closed += 1
-	e := adapter.executor(&s.loop)
+	e := async.connection_executor(&s.loop)
 	e.schedule(e.data, proc(p: rawptr) {(cast(^Release_Probe)p).final_jobs += 1}, s)
 }
 
@@ -376,9 +375,9 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Release_Probe)p
 
 	if !s.initialized {
-		assert(adapter.init_executor(&s.loop, &s.r, &s.task).kind == .None)
-		assert(adapter.init_transport(s.backend, &s.loop, s.socket).kind == .None)
-		stream := adapter.stream(s.backend)
+		assert(async.connection_init_executor(&s.loop, &s.r, &s.task).kind == .None)
+		assert(async.connection_init_transport(s.backend, &s.loop, s.socket).kind == .None)
+		stream := async.connection_stream(s.backend)
 		s.read = {
 			callback  = release_io,
 			user_data = s,
@@ -391,7 +390,7 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 		assert(net.async_read(stream, &s.read, nil) == nil)
 		assert(net.async_write(stream, &s.write, nil) == nil)
-		e := adapter.executor(&s.loop)
+		e := async.connection_executor(&s.loop)
 
 		for _ in 0 ..< 32 {
 			e.schedule(e.data, proc(p: rawptr) {(cast(^Release_Probe)p).old_jobs += 1}, s)
@@ -402,14 +401,14 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 			user_data = s,
 		}
 
-		assert(net.async_close(adapter.stream(s.backend), &s.close) == nil)
+		assert(net.async_close(async.connection_stream(s.backend), &s.close) == nil)
 		s.initialized = true
 	}
 
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.closed == 1 && s.final_jobs == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 
@@ -424,7 +423,7 @@ raw_close_callback_may_free_transport_while_task_data_survives :: proc(t: ^testi
 	mem.tracking_allocator_init(&s.track, runtime.heap_allocator(), runtime.heap_allocator())
 	defer mem.tracking_allocator_destroy(&s.track)
 	s.allocator = mem.tracking_allocator(&s.track)
-	s.backend = new(adapter.Transport, s.allocator)
+	s.backend = new(async.Connection_Transport, s.allocator)
 	assert(async.init(&s.r, {workers = 2, task_capacity = 1, io_capacity = 1}).kind == .None)
 	defer async.destroy(&s.r)
 	client, peer := pair()
@@ -463,8 +462,8 @@ release_io :: proc(op: ^net.Async_Operation) {
 Transport_Probe :: struct {
 	runtime:                                                                              async.Runtime,
 	task, foreign_task:                                                                   async.Task,
-	loop:                                                                                 adapter.Executor,
-	transport:                                                                            adapter.Transport,
+	loop:                                                                                 async.Connection_Executor,
+	transport:                                                                            async.Connection_Transport,
 	socket:                                                                               async.Socket,
 	read_op, close_op:                                                                    net.Async_Operation,
 	ready:                                                                                sync.Sema,
@@ -472,17 +471,17 @@ Transport_Probe :: struct {
 	rx:                                                                                   [8]u8,
 }
 transport_probe_observe :: proc(p: ^Transport_Probe, want: async.Stream_Probe, kind: async.Error_Kind = .None) {
-	before: [size_of(adapter.Transport)]u8
-	loop: [size_of(adapter.Executor)]u8
-	copy(before[:], (cast(^[size_of(adapter.Transport)]u8)&p.transport)[:])
-	copy(loop[:], (cast(^[size_of(adapter.Executor)]u8)&p.loop)[:])
+	before: [size_of(async.Connection_Transport)]u8
+	loop: [size_of(async.Connection_Executor)]u8
+	copy(before[:], (cast(^[size_of(async.Connection_Transport)]u8)&p.transport)[:])
+	copy(loop[:], (cast(^[size_of(async.Connection_Executor)]u8)&p.loop)[:])
 	previous := context
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
-	observed, error := adapter.probe_stream(&p.transport)
+	observed, error := async.connection_probe_stream(&p.transport)
 	context = previous
 	assert(observed == want && error.kind == kind)
-	assert(bytes.equal(before[:], (cast(^[size_of(adapter.Transport)]u8)&p.transport)[:]))
-	assert(bytes.equal(loop[:], (cast(^[size_of(adapter.Executor)]u8)&p.loop)[:]))
+	assert(bytes.equal(before[:], (cast(^[size_of(async.Connection_Transport)]u8)&p.transport)[:]))
+	assert(bytes.equal(loop[:], (cast(^[size_of(async.Connection_Executor)]u8)&p.loop)[:]))
 }
 transport_probe_callback :: proc(op: ^net.Async_Operation) {
 	p := cast(^Transport_Probe)op.user_data
@@ -506,8 +505,8 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 	defer context = previous
 
 	if p.phase == 0 {
-		assert(adapter.init_executor(&p.loop, &p.runtime, &p.task).kind == .None)
-		assert(adapter.init_transport(&p.transport, &p.loop, p.socket).kind == .None)
+		assert(async.connection_init_executor(&p.loop, &p.runtime, &p.task).kind == .None)
+		assert(async.connection_init_transport(&p.transport, &p.loop, p.socket).kind == .None)
 
 		for _ in 0 ..< 32 {
 			transport_probe_observe(p, .Empty)
@@ -521,7 +520,7 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 	if p.phase == 1 {
 		// Readiness may be spurious; the raw point-in-time observation decides.
-		value, error := adapter.probe_stream(&p.transport)
+		value, error := async.connection_probe_stream(&p.transport)
 		assert(error.kind == .None)
 
 		if value == .Empty {
@@ -545,23 +544,23 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 			user_data = p,
 		}
 
-		assert(net.async_read(adapter.stream(&p.transport), &p.read_op, p.rx[:p.length]) == nil)
+		assert(net.async_read(async.connection_stream(&p.transport), &p.read_op, p.rx[:p.length]) == nil)
 		assert(p.read_calls == 0)
 		p.read_submissions += 1
 		p.phase = 2
 	}
 
-	result := adapter.drive(&p.loop)
+	result := async.connection_drive(&p.loop)
 
 	if p.phase == 2 && p.offset < p.length && p.read_calls == p.read_submissions {
-		assert(net.async_read(adapter.stream(&p.transport), &p.read_op, p.rx[p.offset:p.length]) == nil)
+		assert(net.async_read(async.connection_stream(&p.transport), &p.read_op, p.rx[p.offset:p.length]) == nil)
 		p.read_submissions += 1
 		return .Yield
 	}
 
 	if p.phase == 2 && p.offset == p.length {
 		transport_probe_observe(p, .Empty)
-		assert(net.async_close(adapter.stream(&p.transport), &p.close_op) == nil)
+		assert(net.async_close(async.connection_stream(&p.transport), &p.close_op) == nil)
 		transport_probe_observe(p, .Invalid, .Closed)
 		p.phase = 3
 		return .Yield
@@ -569,7 +568,7 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 	if p.close_calls == 1 {
 		transport_probe_observe(p, .Invalid, .Closed)
-		assert(adapter.quiescent(&p.loop))
+		assert(async.connection_quiescent(&p.loop))
 		return .Done
 	}
 
@@ -577,9 +576,9 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 }
 transport_probe_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Transport_Probe)data
-	adapter.abort(&p.loop)
+	async.connection_abort(&p.loop)
 
-	return adapter.drive(&p.loop)
+	return async.connection_drive(&p.loop)
 }
 transport_probe_foreign :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Transport_Probe)data
@@ -652,20 +651,20 @@ transport_probe_preserves_live_owner_bytes_then_real_accepted_read_and_close :: 
 
 @(test)
 transport_probe_rejects_nil_zero_and_moved_headers_without_mutation :: proc(t: ^testing.T) {
-	observed, error := adapter.probe_stream(nil)
+	observed, error := async.connection_probe_stream(nil)
 	testing.expect_value(t, observed, .Invalid)
 	testing.expect_value(t, error.kind, .Invalid_Config)
-	transport: adapter.Transport
-	before: [size_of(adapter.Transport)]u8
-	copy(before[:], (cast(^[size_of(adapter.Transport)]u8)&transport)[:])
-	observed, error = adapter.probe_stream(&transport)
+	transport: async.Connection_Transport
+	before: [size_of(async.Connection_Transport)]u8
+	copy(before[:], (cast(^[size_of(async.Connection_Transport)]u8)&transport)[:])
+	observed, error = async.connection_probe_stream(&transport)
 	testing.expect_value(t, observed, .Invalid)
 	testing.expect_value(t, error.kind, .Invalid_Config)
-	testing.expect(t, bytes.equal(before[:], (cast(^[size_of(adapter.Transport)]u8)&transport)[:]))
+	testing.expect(t, bytes.equal(before[:], (cast(^[size_of(async.Connection_Transport)]u8)&transport)[:]))
 	// A self-address guard cannot be acquired by a value copy.
 	transport._self = &transport
 	moved := transport
-	observed, error = adapter.probe_stream(&moved)
+	observed, error = async.connection_probe_stream(&moved)
 	testing.expect_value(t, observed, .Invalid)
 	testing.expect_value(t, error.kind, .Invalid_Config)
 }
@@ -673,8 +672,8 @@ transport_probe_rejects_nil_zero_and_moved_headers_without_mutation :: proc(t: ^
 Lease_Probe :: struct {
 	r:                                    async.Runtime,
 	task, other_task:                     async.Task,
-	loop:                                 adapter.Executor,
-	transport:                            adapter.Transport,
+	loop:                                 async.Connection_Executor,
+	transport:                            async.Connection_Transport,
 	socket:                               async.Socket,
 	read, write, close:                   net.Async_Operation,
 	cap, wait:                            async.Deadline,
@@ -685,10 +684,10 @@ Lease_Probe :: struct {
 }
 
 lease_set :: proc(s: ^Lease_Probe, cap: async.Deadline, want: async.Error_Kind) {
-	before: [size_of(adapter.Executor)]u8
-	data := (cast(^[size_of(adapter.Executor)]u8)&s.loop)[:]
+	before: [size_of(async.Connection_Executor)]u8
+	data := (cast(^[size_of(async.Connection_Executor)]u8)&s.loop)[:]
 	copy(before[:], data)
-	result := adapter.set_request_budget(&s.loop, cap)
+	result := async.connection_set_request_budget(&s.loop, cap)
 	assert(result.kind == want)
 	if want != .None {
 		assert(bytes.equal(before[:], data))
@@ -755,17 +754,17 @@ lease_foreign :: proc(p: rawptr) -> async.Resume_Result {
 lease_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Lease_Probe)p
 	lease_set(s, {}, .Cancelled)
-	adapter.abort(&s.loop)
+	async.connection_abort(&s.loop)
 
 	if s.phase != 9 {
-		assert(net.async_close(adapter.stream(&s.transport), &s.close) == nil)
+		assert(net.async_close(async.connection_stream(&s.transport), &s.close) == nil)
 		s.phase = 9
 	}
 
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.closes == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 
@@ -784,27 +783,27 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		if s.mode == 1 {
 			lifetime = async.deadline_after(&s.r, 10 * time.Millisecond)
 		}
-		assert(adapter.init_executor(&s.loop, &s.r, &s.task, lifetime).kind == .None)
+		assert(async.connection_init_executor(&s.loop, &s.r, &s.task, lifetime).kind == .None)
 		// Request lease can start before socket binding, so DNS/TLS shares its cap.
-		lifetime_wall := adapter.wall_budget(&s.loop)
+		lifetime_wall := async.connection_wall_budget(&s.loop)
 		s.cap = async.deadline_after(&s.r, 60 * time.Millisecond if s.mode == 2 else 6 * time.Millisecond)
 		lease_set(s, s.cap, .None)
-		assert(adapter.wall_budget(&s.loop) != (time.Time{}))
+		assert(async.connection_wall_budget(&s.loop) != (time.Time{}))
 
 		// The tick form of the budget is the same distance ahead as the wall form.
-		ahead := time.tick_diff(time.tick_now(), adapter.tick_budget(&s.loop))
-		wall_ahead := time.diff(time.now(), adapter.wall_budget(&s.loop))
+		ahead := time.tick_diff(time.tick_now(), async.connection_tick_budget(&s.loop))
+		wall_ahead := time.diff(time.now(), async.connection_wall_budget(&s.loop))
 		assert(ahead > 0 && abs(ahead - wall_ahead) < 50 * time.Millisecond)
 
 		if s.mode == 1 {
 			lease_set(s, async.deadline_after(&s.r, time.Second), .None)
-			assert(adapter.wall_budget(&s.loop) == lifetime_wall)
+			assert(async.connection_wall_budget(&s.loop) == lifetime_wall)
 			lease_set(s, {}, .None)
-			assert(adapter.wall_budget(&s.loop) == lifetime_wall)
+			assert(async.connection_wall_budget(&s.loop) == lifetime_wall)
 			lease_set(s, s.cap, .None)
 		}
 
-		assert(adapter.init_transport(&s.transport, &s.loop, s.socket).kind == .None)
+		assert(async.connection_init_transport(&s.transport, &s.loop, s.socket).kind == .None)
 		s.read = {
 			callback  = lease_io,
 			user_data = s,
@@ -830,16 +829,16 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		bad = s.cap
 		bad.at = 1
 		lease_set(s, bad, .Timeout)
-		assert(adapter.budget_error(&s.loop) == nil)
+		assert(async.connection_budget_error(&s.loop) == nil)
 		assert(async.wake(&s.r, &s.other_task))
 		s.wait = async.deadline_after(&s.r, 20 * time.Millisecond)
 
 		if s.mode == 2 {
-			assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]) == nil)
-			assert(net.async_write(adapter.stream(&s.transport), &s.write, s.tx) == nil)
+			assert(net.async_read(async.connection_stream(&s.transport), &s.read, s.rx[:]) == nil)
+			assert(net.async_write(async.connection_stream(&s.transport), &s.write, s.tx) == nil)
 			lease_set(s, async.deadline_after(&s.r, time.Second), .Task_Busy)
 			s.phase = 2
-			return adapter.drive(&s.loop)
+			return async.connection_drive(&s.loop)
 		}
 
 		s.phase = 1
@@ -854,7 +853,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			return .Yield
 		}
 
-		assert(adapter.budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
+		assert(async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 
 		if s.mode == 1 {
 			lease_set(s, {}, .Timeout)
@@ -864,23 +863,23 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			// This same socket/task survives requestA's expired cap.
 			s.cap = async.deadline_after(&s.r, 60 * time.Millisecond)
 			lease_set(s, s.cap, .None)
-			assert(adapter.budget_error(&s.loop) == nil)
-			assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]) == nil)
-			assert(net.async_write(adapter.stream(&s.transport), &s.write, s.marker[:]) == nil)
+			assert(async.connection_budget_error(&s.loop) == nil)
+			assert(net.async_read(async.connection_stream(&s.transport), &s.read, s.rx[:]) == nil)
+			assert(net.async_write(async.connection_stream(&s.transport), &s.write, s.marker[:]) == nil)
 			lease_set(s, {}, .Task_Busy)
 			s.phase = 3
-			return adapter.drive(&s.loop)
+			return async.connection_drive(&s.loop)
 		}
 	}
 
 	if s.phase == 2 {
 		if s.callbacks != 2 {
 			lease_set(s, {}, .Task_Busy)
-			return adapter.drive(&s.loop)
+			return async.connection_drive(&s.loop)
 		}
 
 		// Completed timed-out A cannot extend its accepted cutoff via a new lease.
-		assert(adapter.budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
+		assert(async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 		lease_set(s, async.deadline_after(&s.r, time.Second), .None)
 		s.phase = 4
 	}
@@ -888,27 +887,27 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 	if s.phase == 3 {
 		if s.callbacks != 2 {
 			lease_set(s, {}, .Task_Busy)
-			return adapter.drive(&s.loop)
+			return async.connection_drive(&s.loop)
 		}
 
-		assert(net.async_read(adapter.stream(&s.transport), &s.read, s.rx[:]) == nil)
+		assert(net.async_read(async.connection_stream(&s.transport), &s.read, s.rx[:]) == nil)
 		s.phase = 6
-		return adapter.drive(&s.loop)
+		return async.connection_drive(&s.loop)
 	}
 
 	if s.phase == 6 {
 		if s.callbacks != 3 {
-			return adapter.drive(&s.loop)
+			return async.connection_drive(&s.loop)
 		}
-		assert(adapter.budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
+		assert(async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 		lease_set(s, {}, .None)
-		assert(adapter.wall_budget(&s.loop) == (time.Time{}))
-		assert(adapter.tick_budget(&s.loop) == (time.Tick{}))
+		assert(async.connection_wall_budget(&s.loop) == (time.Time{}))
+		assert(async.connection_tick_budget(&s.loop) == (time.Tick{}))
 		s.phase = 4
 	}
 
 	if s.phase == 4 {
-		e := adapter.executor(&s.loop)
+		e := async.connection_executor(&s.loop)
 		e.schedule(e.data, proc(p: rawptr) {
 				s := cast(^Lease_Probe)p
 				lease_set(s, {}, .Task_Busy)
@@ -917,12 +916,12 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			}, s)
 		lease_set(s, {}, .Task_Busy)
 		s.phase = 5
-		return adapter.drive(&s.loop)
+		return async.connection_drive(&s.loop)
 	}
 
 	if s.phase == 5 {
 		if s.jobs != 1 {
-			return adapter.drive(&s.loop)
+			return async.connection_drive(&s.loop)
 		}
 		lease_set(s, {}, .None)
 
@@ -939,15 +938,15 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		if intrinsics.atomic_load(&s.foreign_done) == 0 {
 			return .Waiting
 		}
-		assert(net.async_close(adapter.stream(&s.transport), &s.close) == nil)
+		assert(net.async_close(async.connection_stream(&s.transport), &s.close) == nil)
 		lease_set(s, {}, .Closed)
 		s.phase = 9
 	}
 
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.closes == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		lease_set(s, {}, .Closed)
 		return .Done
 	}

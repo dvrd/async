@@ -5,7 +5,6 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import exchange "http/exchange"
 
 // Defaults, the TLS that HTTP/3 needs, and the budget the HTTP/1.1 facade
 // takes from the server's.
@@ -188,7 +187,7 @@ Server_Test_Calls :: struct {
 	calls:          int,
 	closed, reset:  bool,
 	// The exchange the handler answers with on its first call.
-	x:              ^exchange.Exchange,
+	x:              ^Exchange_Body,
 }
 
 server_test_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawptr) -> Resume_Result {
@@ -209,7 +208,7 @@ server_test_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 @(test)
 server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 	seen: Server_Test_Calls
-	x: exchange.Exchange
+	x: Exchange_Body
 	seen.x = &x
 	s := Server {
 		_handler = server_test_handler,
@@ -284,7 +283,7 @@ response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, response_text(w, 200, "again").kind, Error_Kind.Wrong_Phase)
 	h1 := H1_Request{}
-	x: exchange.Exchange
+	x: Exchange_Body
 	record = {
 		_via      = Server_H1{nil, &h1},
 		_exchange = &x,
@@ -349,7 +348,7 @@ server_holds_a_request_it_answered :: proc(t: ^testing.T) {
 	// HTTP/1.1: held until the response exchange completed, or until the
 	// connection ended under it.
 	seen = {owned = true}
-	x: exchange.Exchange
+	x: Exchange_Body
 	conn := Server_Connection {
 		server = &s,
 	}

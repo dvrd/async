@@ -6,7 +6,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import budget "budget"
-import exchange "http/exchange"
 import http "http"
 import hpack "http/hpack"
 import http2 "http/v2"
@@ -830,11 +829,11 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	body := make([]u8, 2 * CHUNK, heap)
 	defer delete(body, heap)
 	streams := make([]^H2_Server_Stream, STREAMS, heap)
-	exchanges := make([]^exchange.Exchange, STREAMS, heap)
+	exchanges := make([]^Exchange_Body, STREAMS, heap)
 	defer {
 		for x in exchanges {
 			if x != nil {
-				exchange.destroy(x)
+				exchange_destroy(x)
 				free(x, heap)
 			}
 		}
@@ -847,14 +846,14 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		delete(streams, heap)
 	}
 	for i in 0 ..< STREAMS {
-		x := new(exchange.Exchange, heap)
+		x := new(Exchange_Body, heap)
 		exchanges[i] = x
-		assert(exchange.init(x, .GET, {}, heap).kind == .None)
-		assert(exchange.respond(x, {status = 200, content_length = 2 * CHUNK}).kind == .None)
+		assert(exchange_init(x, .GET, {}, heap).kind == .None)
+		assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}).kind == .None)
 		chunk, made := owned.copy_bounded(body, 2 * CHUNK, heap)
 		assert(made.kind == .None)
-		assert(exchange.submit(x, &chunk) == .Accepted)
-		assert(exchange.finish(x).kind == .None)
+		assert(exchange_submit(x, &chunk) == .Accepted)
+		assert(exchange_finish(x).kind == .None)
 		st := new(H2_Server_Stream, heap)
 		st.handle = handles[i]
 		st.exchange = x

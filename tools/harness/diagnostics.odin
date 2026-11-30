@@ -43,7 +43,7 @@ echo_check :: proc(c: ^Echo_Check) {
 	c.valid = valid && count == len(payload) && slice.equal(payload, received)
 }
 // copy_runtime copies the whole library tree (src/): the root composes the
-// capsules (connection, tls and the rest), and those import each other as
+// capsules (tls, quic and the rest), and those import each other as
 // shared:async/<capsule>, so a vendored copy is all of src/ under a shared
 // collection named async. Unit tests stay behind; data files a capsule loads
 // with #load come along.

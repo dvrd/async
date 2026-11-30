@@ -20,7 +20,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 import http "shared:async/http"
-import exchange "shared:async/http/exchange"
 import hpack "shared:async/http/hpack"
 import http2 "shared:async/http/v2"
 import owned "shared:async/owned"
@@ -148,7 +147,7 @@ H2E_Req :: struct {
 	allocator: mem.Allocator,
 	task:      ^async.Task,
 	app:       ^H2E_App,
-	x:         exchange.Exchange,
+	x:         async.Exchange_Body,
 	responded: bool,
 	body:      [dynamic]u8,
 	produced:  int,
@@ -401,11 +400,11 @@ h2e_runtime :: proc(r: ^async.Runtime) {
 // Starts the response: an exchange with one content-type field.
 h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
-	if exchange.init(&q.x, method, {}, q.allocator).kind != .None {
+	if async.exchange_init(&q.x, method, {}, q.allocator).kind != .None {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}}
-	if exchange.respond(&q.x, {status = status, headers = headers, content_length = length}).kind != .None {
+	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}).kind != .None {
 		return false
 	}
 	if async.h2_respond(server, request.id, &q.x).kind != .None {
@@ -432,7 +431,7 @@ h2e_submit :: proc(q: ^H2E_Req, total: int, source: []u8) -> bool {
 				c = h2e_byte(q.produced + i)
 			}
 		}
-		result := exchange.submit(&q.x, &chunk)
+		result := async.exchange_submit(&q.x, &chunk)
 		if result != .Accepted {
 			owned.destroy(&chunk)
 			return false
@@ -440,7 +439,7 @@ h2e_submit :: proc(q: ^H2E_Req, total: int, source: []u8) -> bool {
 		q.produced += amount
 	}
 	if q.x.state == .Producing {
-		_ = exchange.finish(&q.x)
+		_ = async.exchange_finish(&q.x)
 	}
 
 	return true
@@ -494,7 +493,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			_, app.hold_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_store(&app.hold_reset, request.reset)
 		}
-		exchange.destroy(&q.x)
+		async.exchange_destroy(&q.x)
 		delete(q.body)
 		free(q, q.allocator)
 		request.user = nil
@@ -617,12 +616,12 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			if error.kind != .None {
 				return .Done
 			}
-			if exchange.submit(&q.x, &chunk) != .Accepted {
+			if async.exchange_submit(&q.x, &chunk) != .Accepted {
 				owned.destroy(&chunk)
 				return .Done
 			}
 			q.produced = H2E_REFUSED_BYTES
-			_ = exchange.finish(&q.x)
+			_ = async.exchange_finish(&q.x)
 		}
 	case .Direct:
 		if !q.accepted {

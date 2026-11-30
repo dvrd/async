@@ -23,7 +23,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 import http "shared:async/http"
-import exchange "shared:async/http/exchange"
 import owned "shared:async/owned"
 
 // --- the client task ---
@@ -1068,7 +1067,7 @@ H2C_Server :: struct {
 }
 
 H2C_Server_Request :: struct {
-	x:         exchange.Exchange,
+	x:         async.Exchange_Body,
 	allocator: mem.Allocator,
 	responded: bool,
 	sent:      bool,
@@ -1136,7 +1135,7 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 		}
 	}
 	if request.closed {
-		exchange.destroy(&q.x)
+		async.exchange_destroy(&q.x)
 		free(q, q.allocator)
 		request.user = nil
 		return .Done
@@ -1145,21 +1144,21 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 		source := h2c_gzip_source()
 		defer delete(source, runtime.heap_allocator())
 		encoded := async.coding_encode_smaller(.Gzip, source, q.allocator)
-		if encoded == nil || exchange.init(&q.x, .GET, {}, q.allocator).kind != .None {
+		if encoded == nil || async.exchange_init(&q.x, .GET, {}, q.allocator).kind != .None {
 			return .Done
 		}
 		headers := []http.Header{{"Content-Encoding", "gzip"}, {"Content-Type", "text/plain"}}
-		if exchange.respond(&q.x, {status = 200, headers = headers, content_length = i64(len(encoded))}).kind != .None {
+		if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(encoded))}).kind != .None {
 			delete(encoded, q.allocator)
 			return .Done
 		}
 		chunk, error := owned.copy_bounded(encoded, len(encoded), q.allocator)
 		delete(encoded, q.allocator)
-		if error.kind != .None || exchange.submit(&q.x, &chunk) != .Accepted {
+		if error.kind != .None || async.exchange_submit(&q.x, &chunk) != .Accepted {
 			owned.destroy(&chunk)
 			return .Done
 		}
-		_ = exchange.finish(&q.x)
+		_ = async.exchange_finish(&q.x)
 		if async.h2_respond(server, request.id, &q.x).kind != .None {
 			return .Done
 		}

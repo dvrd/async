@@ -1,18 +1,18 @@
-package exchange
+package async
 
-import http "shared:async/http"
-import v1 "shared:async/http/v1"
+import "http"
+import v1 "http/v1"
 import "core:mem"
-import "shared:async/owned"
+import "owned"
 import "core:strings"
 import "core:testing"
 import rt "base:runtime"
-import "shared:async/budget"
+import "budget"
 
 Slot :: struct {
 	storage:  [8]u8,
 	releases: int,
-	reenter:  ^Exchange,
+	reenter:  ^Exchange_Body,
 }
 
 release_slot :: proc(storage: []u8, data: rawptr) {
@@ -22,7 +22,7 @@ release_slot :: proc(storage: []u8, data: rawptr) {
 
 	if slot.reenter != nil {
 		assert(slot.reenter._allocator.procedure == nil, "terminal owner retains backing allocator")
-		destroy(slot.reenter)
+		exchange_destroy(slot.reenter)
 	}
 }
 
@@ -35,8 +35,8 @@ chunk_from :: proc(slot: ^Slot, payload: string) -> owned.Chunk {
 	return chunk
 }
 
-write_head :: proc(t: ^testing.T, item: ^Exchange, wire: ^[dynamic]u8) {
-	head, ready := head(item)
+write_head :: proc(t: ^testing.T, item: ^Exchange_Body, wire: ^[dynamic]u8) {
+	head, ready := exchange_head(item)
 	testing.expect(t, ready)
 	buffer: [http.MAX_HEADER_SIZE]u8
 	n, error := v1.response_head_encode(buffer[:], head, item.request_method)
@@ -44,11 +44,11 @@ write_head :: proc(t: ^testing.T, item: ^Exchange, wire: ^[dynamic]u8) {
 	append(wire, ..buffer[:n])
 }
 
-write_body :: proc(t: ^testing.T, item: ^Exchange, wire: ^[dynamic]u8) {
-	data, ready := body(item)
+write_body :: proc(t: ^testing.T, item: ^Exchange_Body, wire: ^[dynamic]u8) {
+	data, ready := exchange_body(item)
 	testing.expect(t, ready)
 	append(wire, ..data)
-	testing.expect(t, release_body(item))
+	testing.expect(t, exchange_release_body(item))
 }
 
 @(test)
@@ -60,13 +60,13 @@ asset_uses_real_v1_codec_after_request_arena_is_destroyed :: proc(t: ^testing.T)
 	mem.tracking_allocator_init(&tracker, context.allocator)
 	defer mem.tracking_allocator_destroy(&tracker)
 	allocator := mem.tracking_allocator(&tracker)
-	item: Exchange
+	item: Exchange_Body
 	testing.expect_value(
 		t,
-		init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 16}, allocator).kind,
+		exchange_init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 16}, allocator).kind,
 		.None,
 	)
-	defer destroy(&item)
+	defer exchange_destroy(&item)
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
 	alive := true
@@ -78,24 +78,24 @@ asset_uses_real_v1_codec_after_request_arena_is_destroyed :: proc(t: ^testing.T)
 	request_allocator := mem.dynamic_arena_allocator(&arena)
 	headers := make([]http.Header, 1, request_allocator)
 	headers[0] = {strings.clone("Content-Type", request_allocator), strings.clone("text/plain", request_allocator)}
-	testing.expect_value(t, respond(&item, {status = 200, headers = headers, content_length = 5}).kind, .None)
+	testing.expect_value(t, exchange_respond(&item, {status = 200, headers = headers, content_length = 5}).kind, .None)
 	payload := []u8{'a', 's', 's', 'e', 't'}
 	chunk, copy_error := owned.copy_bounded(payload, 16, allocator)
 	testing.expect_value(t, copy_error.kind, .None)
-	testing.expect_value(t, submit(&item, &chunk), .Accepted)
+	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
 	// Neither original response header table/strings nor request arena survives.
 	mem.dynamic_arena_destroy(&arena)
 	alive = false
-	head, ready := head(&item)
+	head, ready := exchange_head(&item)
 	testing.expect(t, ready && head.headers[0].name == "Content-Type" && head.headers[0].value == "text/plain")
-	testing.expect_value(t, finish(&item).kind, .None)
-	testing.expect_value(t, complete(&item).kind, .Pending_Body)
-	testing.expect(t, retained_bytes(&item) == 5 && item.state == .Finishing)
+	testing.expect_value(t, exchange_finish(&item).kind, .None)
+	testing.expect_value(t, exchange_complete(&item).kind, .Pending_Body)
+	testing.expect(t, exchange_retained_bytes(&item) == 5 && item.state == .Finishing)
 	wire := make([dynamic]u8)
 	defer delete(wire)
 	write_head(t, &item, &wire)
 	write_body(t, &item, &wire)
-	testing.expect_value(t, complete(&item).kind, .None)
+	testing.expect_value(t, exchange_complete(&item).kind, .None)
 	testing.expect_value(t, item.state, .Complete)
 	testing.expect_value(t, tracker.current_memory_allocated, 0)
 	decoded, consumed, error := v1.response_header_decode(wire[:])
@@ -105,20 +105,20 @@ asset_uses_real_v1_codec_after_request_arena_is_destroyed :: proc(t: ^testing.T)
 
 @(test)
 streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing.T) {
-	item: Exchange
+	item: Exchange_Body
 	testing.expect_value(
 		t,
-		init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 3, max_body_bytes = 6}).kind,
+		exchange_init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 3, max_body_bytes = 6}).kind,
 		.None,
 	)
-	defer destroy(&item)
-	testing.expect_value(t, respond(&item, {status = 200, content_length = -1}).kind, .None)
+	defer exchange_destroy(&item)
+	testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = -1}).kind, .None)
 	a, b: Slot
 	first, second := chunk_from(&a, "abc"), chunk_from(&b, "def")
 	defer owned.destroy(&first)
 	defer owned.destroy(&second)
-	testing.expect_value(t, submit(&item, &first), .Accepted)
-	testing.expect_value(t, submit(&item, &second), .Backpressure)
+	testing.expect_value(t, exchange_submit(&item, &first), .Accepted)
+	testing.expect_value(t, exchange_submit(&item, &second), .Backpressure)
 	testing.expect(t, owned.valid(&second) && b.releases == 0)
 	wire := make([dynamic]u8)
 	defer delete(wire)
@@ -126,17 +126,17 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 	// Delayed completion/loss does not release the front just because it was
 	// inspected or copied to packet storage. Driver explicitly releases later.
 	for _ in 0 ..< 3 {
-		data, ok := body(&item)
+		data, ok := exchange_body(&item)
 		testing.expect(t, ok && string(data) == "abc" && a.releases == 0)
 	}
 
 	write_body(t, &item, &wire)
 	testing.expect_value(t, a.releases, 1)
-	testing.expect_value(t, submit(&item, &second), .Accepted)
-	testing.expect_value(t, finish(&item).kind, .None)
-	testing.expect_value(t, complete(&item).kind, .Pending_Body)
+	testing.expect_value(t, exchange_submit(&item, &second), .Accepted)
+	testing.expect_value(t, exchange_finish(&item).kind, .None)
+	testing.expect_value(t, exchange_complete(&item).kind, .Pending_Body)
 	write_body(t, &item, &wire)
-	testing.expect_value(t, complete(&item).kind, .None)
+	testing.expect_value(t, exchange_complete(&item).kind, .None)
 	testing.expect(t, b.releases == 1 && item.produced_bytes == 6)
 	head, n, error := v1.response_header_decode(wire[:])
 	testing.expect(t, error.kind == .None && head.framing == .EOF && string(wire[n:]) == "abcdef")
@@ -146,33 +146,33 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 fake_multiplexed_driver_isolates_reset_of_one_exchange :: proc(t: ^testing.T) {
 	// The fake host owns this table. Neither the exchange nor HTTP/1 packages
 	// allocate or know about connection-level stream tables/protocol flags.
-	streams: [2]Exchange
+	streams: [2]Exchange_Body
 	slots: [2]Slot
 
 	for &stream, index in streams {
-		testing.expect_value(t, init(&stream, .GET, {chunk_capacity = 1, max_retained_bytes = 4}).kind, .None)
-		testing.expect_value(t, respond(&stream, {status = 200, content_length = 4}).kind, .None)
+		testing.expect_value(t, exchange_init(&stream, .GET, {chunk_capacity = 1, max_retained_bytes = 4}).kind, .None)
+		testing.expect_value(t, exchange_respond(&stream, {status = 200, content_length = 4}).kind, .None)
 		chunk := chunk_from(&slots[index], "body")
-		testing.expect_value(t, submit(&stream, &chunk), .Accepted)
-		testing.expect_value(t, finish(&stream).kind, .None)
+		testing.expect_value(t, exchange_submit(&stream, &chunk), .Accepted)
+		testing.expect_value(t, exchange_finish(&stream).kind, .None)
 	}
 
 	defer for &stream in streams {
-		destroy(&stream)
+		exchange_destroy(&stream)
 	}
 
-	testing.expect(t, cancel(&streams[0]))
+	testing.expect(t, exchange_cancel(&streams[0]))
 	testing.expect(t, streams[0].state == .Cancelled && slots[0].releases == 1)
 	testing.expect(t, streams[1].state == .Finishing && slots[1].releases == 0)
-	first_ready_head, first_ready := head(&streams[0])
+	first_ready_head, first_ready := exchange_head(&streams[0])
 	testing.expect(t, !first_ready && first_ready_head.headers == nil)
-	head, head_ready := head(&streams[1])
-	bytes, body_ready := body(&streams[1])
+	head, head_ready := exchange_head(&streams[1])
+	bytes, body_ready := exchange_body(&streams[1])
 	testing.expect(t, head_ready && body_ready && head.status == 200 && string(bytes) == "body")
-	testing.expect(t, release_body(&streams[1]))
-	testing.expect_value(t, complete(&streams[1]).kind, .None)
+	testing.expect(t, exchange_release_body(&streams[1]))
+	testing.expect_value(t, exchange_complete(&streams[1]).kind, .None)
 	testing.expect(t, slots[0].releases == 1 && slots[1].releases == 1)
-	testing.expect(t, !cancel(&streams[0]) && !fail(&streams[1], {kind = .IO_Failed}))
+	testing.expect(t, !exchange_cancel(&streams[0]) && !exchange_fail(&streams[1], {kind = .IO_Failed}))
 }
 
 @(test)
@@ -182,24 +182,24 @@ head_and_status_body_rules_are_version_independent :: proc(t: ^testing.T) {
 			status: int,
 			length: i64,
 		}{{.HEAD, 200, 1000}, {.GET, 304, 1000}, {.GET, 204, 0}}) {
-		item: Exchange
-		testing.expect_value(t, init(&item, sample.method, {max_body_bytes = 4}).kind, .None)
-		defer destroy(&item)
+		item: Exchange_Body
+		testing.expect_value(t, exchange_init(&item, sample.method, {max_body_bytes = 4}).kind, .None)
+		defer exchange_destroy(&item)
 		testing.expect_value(
 			t,
-			respond(&item, {status = sample.status, content_length = sample.length}).kind,
+			exchange_respond(&item, {status = sample.status, content_length = sample.length}).kind,
 			.None,
 		)
 		slot: Slot
 		chunk := chunk_from(&slot, "body")
-		testing.expect_value(t, submit(&item, &chunk), .Body_Forbidden)
+		testing.expect_value(t, exchange_submit(&item, &chunk), .Body_Forbidden)
 		testing.expect(t, owned.valid(&chunk) && slot.releases == 0)
 		owned.destroy(&chunk)
 		wire := make([dynamic]u8)
 		defer delete(wire)
 		write_head(t, &item, &wire)
-		testing.expect_value(t, finish(&item).kind, .None)
-		testing.expect_value(t, complete(&item).kind, .None)
+		testing.expect_value(t, exchange_finish(&item).kind, .None)
+		testing.expect_value(t, exchange_complete(&item).kind, .None)
 		if sample.status == 204 {
 			testing.expect(t, !strings.contains(string(wire[:]), "Content-Length:"))
 		} else {
@@ -219,18 +219,18 @@ head_and_status_body_rules_are_version_independent :: proc(t: ^testing.T) {
 
 @(test)
 length_mismatch_and_failure_release_without_implying_delivery :: proc(t: ^testing.T) {
-	item: Exchange
-	testing.expect_value(t, init(&item, .POST, {chunk_capacity = 1, max_retained_bytes = 4}).kind, .None)
-	defer destroy(&item)
-	testing.expect_value(t, respond(&item, {status = 200, content_length = 4}).kind, .None)
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .POST, {chunk_capacity = 1, max_retained_bytes = 4}).kind, .None)
+	defer exchange_destroy(&item)
+	testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = 4}).kind, .None)
 	slot: Slot
 	chunk := chunk_from(&slot, "abc")
-	testing.expect_value(t, submit(&item, &chunk), .Accepted)
-	testing.expect_value(t, finish(&item).kind, .Length_Mismatch)
+	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
+	testing.expect_value(t, exchange_finish(&item).kind, .Length_Mismatch)
 	testing.expect(t, item.state == .Failed && item.failure.kind == .Invalid_Content_Length && slot.releases == 1)
-	testing.expect(t, !cancel(&item) && !fail(&item, {kind = .IO_Failed}))
+	testing.expect(t, !exchange_cancel(&item) && !exchange_fail(&item, {kind = .IO_Failed}))
 	late := chunk_from(&slot, "late")
-	testing.expect_value(t, submit(&item, &late), .Closed)
+	testing.expect_value(t, exchange_submit(&item, &late), .Closed)
 	testing.expect(t, owned.valid(&late))
 	owned.destroy(&late)
 }
@@ -238,19 +238,19 @@ length_mismatch_and_failure_release_without_implying_delivery :: proc(t: ^testin
 @(test)
 rejected_length_and_total_limits_preserve_producer_owner :: proc(t: ^testing.T) {
 	for declared in ([]i64{2, -1}) {
-		item: Exchange
-		testing.expect_value(t, init(&item, .GET, {max_body_bytes = 3}).kind, .None)
-		defer destroy(&item)
-		testing.expect_value(t, respond(&item, {status = 200, content_length = declared}).kind, .None)
+		item: Exchange_Body
+		testing.expect_value(t, exchange_init(&item, .GET, {max_body_bytes = 3}).kind, .None)
+		defer exchange_destroy(&item)
+		testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = declared}).kind, .None)
 		slot: Slot
 		chunk := chunk_from(&slot, "four")
 		defer owned.destroy(&chunk)
-		testing.expect_value(t, submit(&item, &chunk), .Limit_Exceeded)
+		testing.expect_value(t, exchange_submit(&item, &chunk), .Limit_Exceeded)
 		testing.expect(t, owned.valid(&chunk) && item.produced_bytes == 0 && slot.releases == 0)
 
 		if declared == 2 {
 			chunk.data = chunk.data[:3]
-			testing.expect_value(t, submit(&item, &chunk), .Length_Exceeded)
+			testing.expect_value(t, exchange_submit(&item, &chunk), .Length_Exceeded)
 			testing.expect(t, owned.valid(&chunk) && item.produced_bytes == 0)
 		}
 	}
@@ -304,8 +304,8 @@ invalid_head_and_allocation_failures_do_not_commit_partial_state :: proc(t: ^tes
 			data      = &failure,
 		}
 
-		item: Exchange
-		init_error := init(&item, .GET, {}, allocator)
+		item: Exchange_Body
+		init_error := exchange_init(&item, .GET, {}, allocator)
 
 		if fail_at == 1 {
 			testing.expect(t, init_error.kind == .Allocation_Failed && item.state == .Uninitialized)
@@ -316,17 +316,17 @@ invalid_head_and_allocation_failures_do_not_commit_partial_state :: proc(t: ^tes
 		testing.expect_value(t, init_error.kind, .None)
 		baseline := tracker.current_memory_allocated
 		headers := []http.Header{{"X-Fixture", "value"}}
-		error := respond(&item, {status = 200, headers = headers, content_length = 0})
+		error := exchange_respond(&item, {status = 200, headers = headers, content_length = 0})
 		testing.expect_value(t, error.kind, .Allocation_Failed)
 		testing.expect(t, item.state == .Awaiting_Head && item.response_status == 0)
 		testing.expect_value(t, tracker.current_memory_allocated, baseline)
-		destroy(&item)
+		exchange_destroy(&item)
 		testing.expect_value(t, tracker.current_memory_allocated, 0)
 	}
 
-	item: Exchange
-	testing.expect_value(t, init(&item, .GET, {max_header_bytes = 12}).kind, .None)
-	defer destroy(&item)
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .GET, {max_header_bytes = 12}).kind, .None)
+	defer exchange_destroy(&item)
 
 	for header in ([]http.Header {
 			{"Content-Length", "0"},
@@ -336,12 +336,12 @@ invalid_head_and_allocation_failures_do_not_commit_partial_state :: proc(t: ^tes
 			{"X-Fixture", "way-too-long"},
 		}) {
 		list := []http.Header{header}
-		error := respond(&item, {status = 200, headers = list, content_length = 0})
+		error := exchange_respond(&item, {status = 200, headers = list, content_length = 0})
 		testing.expect(t, error.kind == .Invalid_Head && item.state == .Awaiting_Head)
 	}
 
-	testing.expect_value(t, respond(&item, {status = 100, content_length = 0}).kind, .Invalid_Head)
-	testing.expect_value(t, respond(&item, {status = 204, content_length = 4}).kind, .Invalid_Head)
+	testing.expect_value(t, exchange_respond(&item, {status = 100, content_length = 0}).kind, .Invalid_Head)
+	testing.expect_value(t, exchange_respond(&item, {status = 204, content_length = 4}).kind, .Invalid_Head)
 }
 
 @(test)
@@ -349,20 +349,20 @@ terminal_teardown_detaches_owners_before_reentrant_callbacks :: proc(t: ^testing
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
 	defer mem.tracking_allocator_destroy(&tracker)
-	item: Exchange
-	testing.expect_value(t, init(&item, .GET, {}, mem.tracking_allocator(&tracker)).kind, .None)
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .GET, {}, mem.tracking_allocator(&tracker)).kind, .None)
 	headers := []http.Header{{"X-Fixture", "retained"}}
-	testing.expect_value(t, respond(&item, {status = 200, headers = headers, content_length = 4}).kind, .None)
+	testing.expect_value(t, exchange_respond(&item, {status = 200, headers = headers, content_length = 4}).kind, .None)
 	slot := Slot {
 		reenter = &item,
 	}
 
 	chunk := chunk_from(&slot, "body")
-	testing.expect_value(t, submit(&item, &chunk), .Accepted)
-	testing.expect(t, cancel(&item))
+	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
+	testing.expect(t, exchange_cancel(&item))
 	testing.expect(t, item.state == .Uninitialized && slot.releases == 1)
 	testing.expect_value(t, tracker.current_memory_allocated, 0)
-	destroy(&item)
+	exchange_destroy(&item)
 	testing.expect_value(t, slot.releases, 1)
 }
 
@@ -382,21 +382,21 @@ v1_encoder_rejects_short_or_aliasing_buffers_before_writing :: proc(t: ^testing.
 
 @(test)
 zero_payload_still_requires_explicit_final_use_release :: proc(t: ^testing.T) {
-	item: Exchange
-	testing.expect_value(t, init(&item, .GET, {}).kind, .None)
-	defer destroy(&item)
-	testing.expect_value(t, respond(&item, {status = 200, content_length = 0}).kind, .None)
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .GET, {}).kind, .None)
+	defer exchange_destroy(&item)
+	testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = 0}).kind, .None)
 	chunk, error := owned.allocate(0)
 	testing.expect_value(t, error.kind, .None)
-	testing.expect_value(t, submit(&item, &chunk), .Accepted)
-	testing.expect_value(t, retained_bytes(&item), 0)
-	testing.expect_value(t, complete(&item).kind, .Invalid_State)
-	testing.expect_value(t, finish(&item).kind, .None)
-	testing.expect_value(t, complete(&item).kind, .Pending_Body)
-	data, ready := body(&item)
+	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
+	testing.expect_value(t, exchange_retained_bytes(&item), 0)
+	testing.expect_value(t, exchange_complete(&item).kind, .Invalid_State)
+	testing.expect_value(t, exchange_finish(&item).kind, .None)
+	testing.expect_value(t, exchange_complete(&item).kind, .Pending_Body)
+	data, ready := exchange_body(&item)
 	testing.expect(t, ready && len(data) == 0)
-	testing.expect(t, release_body(&item))
-	testing.expect_value(t, complete(&item).kind, .None)
+	testing.expect(t, exchange_release_body(&item))
+	testing.expect_value(t, exchange_complete(&item).kind, .None)
 }
 
 @(test)
@@ -411,19 +411,19 @@ silent_nil_allocator_results_fail_without_dereferencing_metadata :: proc(t: ^tes
 			silent  = true,
 		}
 
-		item: Exchange
+		item: Exchange_Body
 		testing.expect_value(
 			t,
-			init(&item, .GET, {}, {procedure = fail_allocate, data = &failure}).kind,
+			exchange_init(&item, .GET, {}, {procedure = fail_allocate, data = &failure}).kind,
 			.None,
 		)
 		baseline := tracker.current_memory_allocated
 		headers := []http.Header{{"X-Fixture", "value"}}
-		error := respond(&item, {status = 200, headers = headers, content_length = 0})
+		error := exchange_respond(&item, {status = 200, headers = headers, content_length = 0})
 		testing.expect(t, error.kind == .Allocation_Failed && error.allocation == .Out_Of_Memory)
 		testing.expect(t, item.state == .Awaiting_Head && item.response_status == 0)
 		testing.expect_value(t, tracker.current_memory_allocated, baseline)
-		destroy(&item)
+		exchange_destroy(&item)
 		testing.expect_value(t, tracker.current_memory_allocated, 0)
 	}
 }
@@ -432,28 +432,28 @@ silent_nil_allocator_results_fail_without_dereferencing_metadata :: proc(t: ^tes
 // refused, not answered with a backpressure that no draining would lift.
 @(test)
 oversized_chunk_is_refused_not_backpressured :: proc(t: ^testing.T) {
-	item: Exchange
-	testing.expect_value(t, init(&item, .GET).kind, Error_Kind.None)
-	defer destroy(&item)
-	testing.expect_value(t, respond(&item, {status = 200, content_length = -1}).kind, Error_Kind.None)
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .GET).kind, Exchange_Error_Kind.None)
+	defer exchange_destroy(&item)
+	testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = -1}).kind, Exchange_Error_Kind.None)
 	big := make([]u8, 64 * 1024 + 1)
 	defer delete(big)
 	chunk, error := owned.copy_bounded(big, len(big))
 	testing.expect(t, error.kind == .None)
 	defer owned.destroy(&chunk)
-	testing.expect_value(t, submit(&item, &chunk), Submit_Result.Limit_Exceeded)
+	testing.expect_value(t, exchange_submit(&item, &chunk), Exchange_Submit_Result.Limit_Exceeded)
 }
 
 // A 426 carries the Upgrade field the HTTP/1 encoders then require.
 @(test)
 upgrade_required_response_names_its_protocols :: proc(t: ^testing.T) {
-	item: Exchange
-	testing.expect_value(t, init(&item, .GET).kind, Error_Kind.None)
-	defer destroy(&item)
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .GET).kind, Exchange_Error_Kind.None)
+	defer exchange_destroy(&item)
 	fields := []http.Header{{"Upgrade", "HTTP/3"}}
-	refused := respond(&item, {status = 400, headers = fields, content_length = 0})
-	testing.expect_value(t, refused.kind, Error_Kind.Invalid_Head)
-	testing.expect_value(t, respond(&item, {status = 426, headers = fields, content_length = 0}).kind, Error_Kind.None)
+	refused := exchange_respond(&item, {status = 400, headers = fields, content_length = 0})
+	testing.expect_value(t, refused.kind, Exchange_Error_Kind.Invalid_Head)
+	testing.expect_value(t, exchange_respond(&item, {status = 426, headers = fields, content_length = 0}).kind, Exchange_Error_Kind.None)
 }
 
 budget_view :: proc(scope: budget.Scope) -> budget.Snapshot {
@@ -471,15 +471,15 @@ metadata_cost :: proc() -> u64 {
 	return queue + leases
 }
 
-managed_exchange :: proc(item: ^Exchange, scope: budget.Scope, allocator: mem.Allocator) {
-	config := Config {
+managed_exchange :: proc(item: ^Exchange_Body, scope: budget.Scope, allocator: mem.Allocator) {
+	config := Exchange_Config {
 		chunk_capacity     = 1,
 		max_retained_bytes = 256,
 		scope              = scope,
 	}
 
-	assert(init(item, .GET, config, allocator).kind == .None)
-	assert(respond(item, {status = 200, content_length = -1}).kind == .None)
+	assert(exchange_init(item, .GET, config, allocator).kind == .None)
+	assert(exchange_respond(item, {status = 200, content_length = -1}).kind == .None)
 }
 
 plain_chunk :: proc(size: int) -> owned.Chunk {
@@ -507,23 +507,23 @@ shared_backing_admission_cell :: proc(t: ^testing.T, connection_limit: bool) {
 	assert(ea == .None)
 	b, eb := budget.create_child(conn, {bytes = overhead + 128, streams = 1})
 	assert(eb == .None)
-	first, second: Exchange
+	first, second: Exchange_Body
 	managed_exchange(&first, a, allocator)
 	managed_exchange(&second, b, allocator)
 	one, two := plain_chunk(64), plain_chunk(64)
-	assert(submit(&first, &one) == .Accepted)
+	assert(exchange_submit(&first, &one) == .Accepted)
 	before := budget_view(root).used
 	testing.expect_value(t, before.bytes, 2 * overhead + 64)
-	testing.expect_value(t, submit(&second, &two), .Budget_Rejected)
-	testing.expect_value(t, admission_error(&second), .Limit_Exceeded)
+	testing.expect_value(t, exchange_submit(&second, &two), .Budget_Rejected)
+	testing.expect_value(t, exchange_admission_error(&second), .Limit_Exceeded)
 	testing.expect(t, two.allocator.procedure != nil && len(two.storage) == 64)
 	testing.expect_value(t, budget_view(root).used, before)
-	assert(finish(&first).kind == .None)
+	assert(exchange_finish(&first).kind == .None)
 	testing.expect_value(t, budget_view(root).used, before)
-	assert(release_body(&first))
-	assert(submit(&second, &two) == .Accepted)
-	destroy(&first)
-	destroy(&second)
+	assert(exchange_release_body(&first))
+	assert(exchange_submit(&second, &two) == .Accepted)
+	exchange_destroy(&first)
+	exchange_destroy(&second)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&a)
 	budget.release_scope(&b)
@@ -542,17 +542,17 @@ global_and_connection_backing_limits_recover_after_actual_release :: proc(t: ^te
 stream_admission_is_independent_of_metadata_capacity_and_rolls_back :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100_000, streams = 1})
 	assert(e == .None)
-	first, rejected: Exchange
-	assert(init(&first, .GET, {chunk_capacity = 8, scope = root}, rt.heap_allocator()).kind == .None)
+	first, rejected: Exchange_Body
+	assert(exchange_init(&first, .GET, {chunk_capacity = 8, scope = root}, rt.heap_allocator()).kind == .None)
 	before := budget_view(root).used
-	error := init(&rejected, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator())
+	error := exchange_init(&rejected, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator())
 	testing.expect_value(t, error.kind, .Budget_Rejected)
 	testing.expect_value(t, error.budget, .Limit_Exceeded)
 	testing.expect_value(t, budget_view(root).used, before)
 	testing.expect_value(t, rejected.state, .Uninitialized)
-	destroy(&first)
-	assert(init(&rejected, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator()).kind == .None)
-	destroy(&rejected)
+	exchange_destroy(&first)
+	assert(exchange_init(&rejected, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator()).kind == .None)
+	exchange_destroy(&rejected)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&root)
 }
@@ -569,26 +569,26 @@ charged_rebind_is_exact_and_local_backpressure_preserves_the_source_scope :: pro
 	assert(f.kind == .None)
 	into, i := budget.create(receiver)
 	assert(i.kind == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, receiver, budget.allocator(into))
 	first, a := owned.allocate(64, budget.allocator(into))
 	assert(a.kind == .None)
 	second, b := owned.allocate(64, budget.allocator(from))
 	assert(b.kind == .None)
-	assert(submit(&item, &first) == .Accepted)
+	assert(exchange_submit(&item, &first) == .Accepted)
 	before := budget_view(root).used.bytes
-	testing.expect_value(t, submit(&item, &second), .Backpressure)
+	testing.expect_value(t, exchange_submit(&item, &second), .Backpressure)
 	old, valid := budget.allocation_scope(second.allocator, raw_data(second.storage))
 	assert(valid)
 	testing.expect(t, budget.same_scope(old, sender))
 	testing.expect_value(t, budget_view(root).used.bytes, before)
-	assert(release_body(&item))
+	assert(exchange_release_body(&item))
 	before = budget_view(root).used.bytes
-	assert(submit(&item, &second) == .Accepted)
+	assert(exchange_submit(&item, &second) == .Accepted)
 	testing.expect_value(t, budget_view(root).used.bytes, before)
 	testing.expect_value(t, budget_view(sender).used.bytes, u64(0))
-	assert(release_body(&item))
-	destroy(&item)
+	assert(exchange_release_body(&item))
+	exchange_destroy(&item)
 	budget.binding_release(&from)
 	budget.binding_release(&into)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
@@ -612,7 +612,7 @@ custom_reusable_backing_stays_charged_until_the_producer_physically_frees_it :: 
 	binding, created := budget.create(root)
 	assert(created.kind == .None)
 	allocator := budget.allocator(binding)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, allocator)
 	storage, allocated := budget.allocate(binding, 64)
 	assert(allocated.kind == .None)
@@ -621,18 +621,18 @@ custom_reusable_backing_stays_charged_until_the_producer_physically_frees_it :: 
 	chunk, adopted := owned.take_custom(&storage, 1, return_reusable, &state)
 	assert(adopted.kind == .None)
 	before := budget_view(root).used
-	testing.expect_value(t, submit(&item, &chunk), .Invalid)
+	testing.expect_value(t, exchange_submit(&item, &chunk), .Invalid)
 	testing.expect_value(
 		t,
-		submit_backing(&item, &chunk, {allocator = allocator, release_frees_storage = true}),
+		exchange_submit_backing(&item, &chunk, {allocator = allocator, release_frees_storage = true}),
 		.Invalid,
 	)
 	testing.expect_value(t, budget_view(root).used, before)
-	assert(submit_backing(&item, &chunk, {allocator = allocator}) == .Accepted)
-	assert(release_body(&item))
+	assert(exchange_submit_backing(&item, &chunk, {allocator = allocator}) == .Accepted)
+	assert(exchange_release_body(&item))
 	testing.expect_value(t, state.releases, 1)
 	testing.expect_value(t, budget_view(root).used, before)
-	destroy(&item)
+	exchange_destroy(&item)
 	testing.expect(t, budget_view(root).used.bytes > 0)
 	delete(producer, allocator)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
@@ -647,19 +647,19 @@ header_budget_rejection_frees_partial_allocations_and_preserves_head_state :: pr
 	assert(h.kind == .None && s.kind == .None)
 	root, e := budget.create_root({bytes = metadata_cost() + headers + strings - 1, streams = 1})
 	assert(e == .None)
-	item: Exchange
-	assert(init(&item, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator()).kind == .None)
+	item: Exchange_Body
+	assert(exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator()).kind == .None)
 	before := budget_view(root).used
 	fields := []http.Header{{"X", "abc"}}
-	error := respond(&item, {status = 200, headers = fields, content_length = 0})
+	error := exchange_respond(&item, {status = 200, headers = fields, content_length = 0})
 	testing.expect_value(t, error.kind, .Budget_Rejected)
 	testing.expect_value(t, budget_view(root).used, before)
 	testing.expect_value(t, item.state, .Awaiting_Head)
-	assert(respond(&item, {status = 200, content_length = 0}).kind == .None)
-	assert(finish(&item).kind == .None)
-	assert(complete(&item).kind == .None)
+	assert(exchange_respond(&item, {status = 200, content_length = 0}).kind == .None)
+	assert(exchange_finish(&item).kind == .None)
+	assert(exchange_complete(&item).kind == .None)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
-	destroy(&item)
+	exchange_destroy(&item)
 	budget.release_scope(&root)
 }
 
@@ -674,7 +674,7 @@ covered_arena_annotation_avoids_duplicate_backing_charge :: proc(t: ^testing.T) 
 	binding, b := budget.create(root, {backing = allocator, metadata_allocator = allocator})
 	assert(b.kind == .None)
 	storage_allocator := budget.allocator(binding)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, storage_allocator)
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
@@ -687,11 +687,11 @@ covered_arena_annotation_avoids_duplicate_backing_charge :: proc(t: ^testing.T) 
 	chunk, allocated := owned.allocate(64, mem.dynamic_arena_allocator(&arena))
 	assert(allocated.kind == .None)
 	before := budget_view(root).used
-	assert(submit_backing(&item, &chunk, {allocator_scope = root}) == .Accepted)
+	assert(exchange_submit_backing(&item, &chunk, {allocator_scope = root}) == .Accepted)
 	testing.expect_value(t, budget_view(root).used, before)
-	assert(release_body(&item))
+	assert(exchange_release_body(&item))
 	testing.expect_value(t, budget_view(root).used, before)
-	destroy(&item)
+	exchange_destroy(&item)
 	testing.expect(t, budget_view(root).used.bytes > 0)
 	mem.dynamic_arena_destroy(&arena)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
@@ -704,7 +704,7 @@ covered_arena_annotation_avoids_duplicate_backing_charge :: proc(t: ^testing.T) 
 uncovered_arena_chunk_rejects_without_consuming_owner_or_releasing_storage :: proc(t: ^testing.T) {
 	root, r := budget.create_root({bytes = 100_000, streams = 1})
 	assert(r == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
@@ -718,11 +718,11 @@ uncovered_arena_chunk_rejects_without_consuming_owner_or_releasing_storage :: pr
 	assert(allocated.kind == .None)
 	chunk.data[0] = 73
 	before := budget_view(root).used
-	testing.expect_value(t, submit(&item, &chunk), .Invalid)
+	testing.expect_value(t, exchange_submit(&item, &chunk), .Invalid)
 	testing.expect(t, chunk.allocator.procedure != nil && chunk.data[0] == 73)
 	testing.expect_value(t, budget_view(root).used, before)
 	owned.destroy(&chunk)
-	destroy(&item)
+	exchange_destroy(&item)
 	mem.dynamic_arena_destroy(&arena)
 	budget.release_scope(&root)
 }
@@ -748,14 +748,14 @@ sibling_arena_annotation_cannot_move_shared_backing_into_another_operation :: pr
 	)
 	chunk, allocated := owned.allocate(64, mem.dynamic_arena_allocator(&arena))
 	assert(allocated.kind == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, destination, rt.heap_allocator())
 	before := budget_view(root).used
-	testing.expect_value(t, submit_backing(&item, &chunk, {allocator_scope = source}), .Invalid)
+	testing.expect_value(t, exchange_submit_backing(&item, &chunk, {allocator_scope = source}), .Invalid)
 	testing.expect(t, chunk.allocator.procedure != nil && len(chunk.storage) == 64)
 	testing.expect_value(t, budget_view(root).used, before)
 	owned.destroy(&chunk)
-	destroy(&item)
+	exchange_destroy(&item)
 	mem.dynamic_arena_destroy(&arena)
 	budget.binding_release(&binding)
 	budget.release_scope(&source)
@@ -792,12 +792,12 @@ normal_backing_admission_does_not_call_allocator_query_callbacks :: proc(t: ^tes
 	state: Query_Poison
 	chunk, allocated := owned.allocate(64, {query_poison, &state})
 	assert(allocated.kind == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	// Compile and execute through the exact legacy two-argument procedure type.
-	legacy: proc(_: ^Exchange, _: ^owned.Chunk) -> Submit_Result = submit
+	legacy: proc(_: ^Exchange_Body, _: ^owned.Chunk) -> Exchange_Submit_Result = exchange_submit
 	assert(legacy(&item, &chunk) == .Accepted)
-	destroy(&item)
+	exchange_destroy(&item)
 	testing.expect_value(t, state.queries, 0)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&root)
@@ -805,7 +805,7 @@ normal_backing_admission_does_not_call_allocator_query_callbacks :: proc(t: ^tes
 
 Physical :: struct {
 	scope: budget.Scope,
-	item:  ^Exchange,
+	item:  ^Exchange_Body,
 	calls: int,
 }
 
@@ -814,7 +814,7 @@ physical_free :: proc(storage: []u8, data: rawptr) {
 	state.calls += 1
 	assert(budget_view(state.scope).used.bytes >= u64(len(storage)))
 	delete(storage, rt.heap_allocator())
-	destroy(state.item)
+	exchange_destroy(state.item)
 	// Queue metadata and stream are gone, but this detached charge must still
 	// protect the real callback lifetime until it returns to release_body.
 	assert(budget_view(state.scope).used.bytes == u64(len(storage)))
@@ -824,7 +824,7 @@ physical_free :: proc(storage: []u8, data: rawptr) {
 external_physical_free_reentry_keeps_charge_through_callback_return :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100_000, streams = 1})
 	assert(e == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	state := Physical {
 		scope = root,
@@ -834,12 +834,12 @@ external_physical_free_reentry_keeps_charge_through_callback_return :: proc(t: ^
 	storage := make([]u8, 64, rt.heap_allocator())
 	chunk, adopted := owned.take_custom(&storage, 1, physical_free, &state)
 	assert(adopted.kind == .None)
-	assert(submit_backing(&item, &chunk, {release_frees_storage = true}) == .Accepted)
+	assert(exchange_submit_backing(&item, &chunk, {release_frees_storage = true}) == .Accepted)
 	testing.expect(t, chunk.release == nil && chunk.data == nil)
-	assert(release_body(&item))
+	assert(exchange_release_body(&item))
 	testing.expect_value(t, state.calls, 1)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
-	destroy(&item)
+	exchange_destroy(&item)
 	budget.release_scope(&root)
 }
 
@@ -847,7 +847,7 @@ Metadata_Reentry :: struct {
 	item_allocator: mem.Allocator,
 	free_item:      bool,
 	backing:        mem.Allocator,
-	item:           ^Exchange,
+	item:           ^Exchange_Body,
 	input:          ^owned.Chunk,
 	armed:          bool,
 	calls:          int,
@@ -869,7 +869,7 @@ metadata_reentry :: proc(
 		state.armed = false
 		state.calls += 1
 		assert(state.input.data == nil && state.input.allocator.procedure == nil)
-		destroy(state.item)
+		exchange_destroy(state.item)
 
 		if state.free_item {
 			free(state.item, state.item_allocator)
@@ -903,11 +903,11 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 	budget.release_scope(&old) // Allocation lease is now the old node's sole owner.
 	chunk, adopted := owned.take_slice(&bytes, budget.allocator(binding))
 	assert(adopted.kind == .None)
-	item := new(Exchange, allocator)
+	item := new(Exchange_Body, allocator)
 	managed_exchange(item, destination, allocator)
 	callback.item, callback.input, callback.armed = item, &chunk, true
 	callback.free_item, callback.item_allocator = true, allocator
-	assert(submit(item, &chunk) == .Accepted)
+	assert(exchange_submit(item, &chunk) == .Accepted)
 	testing.expect_value(t, callback.calls, 1)
 	testing.expect_value(t, callback.item, nil)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
@@ -927,15 +927,15 @@ foreign_root_rejection_preserves_allocation_owner_and_original_accounting :: pro
 	assert(created.kind == .None)
 	chunk, allocated := owned.allocate(64, budget.allocator(binding))
 	assert(allocated.kind == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	before := budget_view(other).used
-	testing.expect_value(t, submit(&item, &chunk), .Budget_Rejected)
-	testing.expect_value(t, admission_error(&item), .Foreign_Root)
+	testing.expect_value(t, exchange_submit(&item, &chunk), .Budget_Rejected)
+	testing.expect_value(t, exchange_admission_error(&item), .Foreign_Root)
 	testing.expect(t, chunk.data != nil)
 	testing.expect_value(t, budget_view(other).used, before)
 	owned.destroy(&chunk)
-	destroy(&item)
+	exchange_destroy(&item)
 	budget.binding_release(&binding)
 	budget.release_scope(&other)
 	budget.release_scope(&root)
@@ -978,19 +978,19 @@ backing_oom_is_distinct_from_budget_rejection_and_head_can_retry :: proc(t: ^tes
 
 	binding, b := budget.create(root, {backing = {reject_backing, &state}, metadata_allocator = allocator})
 	assert(b.kind == .None)
-	item: Exchange
-	assert(init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding)).kind == .None)
+	item: Exchange_Body
+	assert(exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding)).kind == .None)
 	before := budget_view(root).used
 	state.reject = true
 	fields := []http.Header{{"X", "abc"}}
-	error := respond(&item, {status = 200, headers = fields, content_length = 0})
+	error := exchange_respond(&item, {status = 200, headers = fields, content_length = 0})
 	testing.expect_value(t, error.kind, .Allocation_Failed)
 	testing.expect_value(t, error.allocation, .Out_Of_Memory)
 	testing.expect_value(t, budget_view(root).used, before)
 	testing.expect_value(t, budget_view(root).rejected, u64(0))
 	state.reject = false
-	assert(respond(&item, {status = 200, headers = fields, content_length = 0}).kind == .None)
-	destroy(&item)
+	assert(exchange_respond(&item, {status = 200, headers = fields, content_length = 0}).kind == .None)
+	exchange_destroy(&item)
 	budget.binding_release(&binding)
 	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -1006,8 +1006,8 @@ failed_init_releases_stream_and_matching_binding_owners :: proc(t: ^testing.T) {
 	assert(r == .None)
 	binding, b := budget.create(root, {backing = allocator, metadata_allocator = allocator})
 	assert(b.kind == .None)
-	item: Exchange
-	error := init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding))
+	item: Exchange_Body
+	error := exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding))
 	testing.expect_value(t, error.kind, .Budget_Rejected)
 	testing.expect_value(t, item.state, .Uninitialized)
 	testing.expect_value(t, budget_view(root).used, budget.Usage{})
@@ -1023,7 +1023,7 @@ managed_empty_chunk_needs_no_backing_charge_and_keeps_normal_queue_semantics :: 
 	assert(r == .None)
 	binding, b := budget.create(root)
 	assert(b.kind == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	chunk, allocated := owned.allocate(0, budget.allocator(binding))
 	assert(allocated.kind == .None)
@@ -1035,14 +1035,14 @@ managed_empty_chunk_needs_no_backing_charge_and_keeps_normal_queue_semantics :: 
 	assert(allocated_live.kind == .None)
 	whole := truncated.storage
 	truncated.data, truncated.storage = truncated.data[:0], truncated.storage[:0]
-	testing.expect_value(t, submit(&item, &truncated), .Invalid)
+	testing.expect_value(t, exchange_submit(&item, &truncated), .Invalid)
 	truncated.storage = whole
 	owned.destroy(&truncated)
 	budget.binding_release(&live_binding)
-	assert(submit(&item, &chunk) == .Accepted)
+	assert(exchange_submit(&item, &chunk) == .Accepted)
 	testing.expect_value(t, budget_view(root).used, before)
-	assert(release_body(&item))
-	destroy(&item)
+	assert(exchange_release_body(&item))
+	exchange_destroy(&item)
 	budget.binding_release(&binding)
 	budget.release_scope(&root)
 }
@@ -1055,17 +1055,17 @@ exchange_lifetime_survives_original_scope_owner_release :: proc(t: ^testing.T) {
 	allocator := mem.tracking_allocator(&track)
 	root, r := budget.create_root({bytes = 100_000, streams = 1}, allocator)
 	assert(r == .None)
-	item: Exchange
+	item: Exchange_Body
 	managed_exchange(&item, root, allocator)
 	chunk := plain_chunk(64)
-	assert(submit(&item, &chunk) == .Accepted)
+	assert(exchange_submit(&item, &chunk) == .Accepted)
 	borrowed := root // The committed stream/charge owners keep this borrow valid.
 	budget.release_scope(&root)
-	assert(finish(&item).kind == .None)
+	assert(exchange_finish(&item).kind == .None)
 	testing.expect(t, budget_view(borrowed).used.bytes >= 64)
-	assert(release_body(&item))
-	assert(complete(&item).kind == .None)
-	destroy(&item)
+	assert(exchange_release_body(&item))
+	assert(exchange_complete(&item).kind == .None)
+	exchange_destroy(&item)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
@@ -1077,25 +1077,25 @@ managed_cancel_failure_and_length_mismatch_release_retained_bytes_and_stream :: 
 		allocator := mem.tracking_allocator(&track)
 		root, r := budget.create_root({bytes = 100_000, streams = 1}, allocator)
 		assert(r == .None)
-		item: Exchange
-		assert(init(&item, .GET, {chunk_capacity = 1, scope = root}, allocator).kind == .None)
-		assert(respond(&item, {status = 200, content_length = 2}).kind == .None)
+		item: Exchange_Body
+		assert(exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, allocator).kind == .None)
+		assert(exchange_respond(&item, {status = 200, content_length = 2}).kind == .None)
 		chunk, allocated := owned.allocate(64, allocator)
 		assert(allocated.kind == .None)
 		chunk.data = chunk.data[:1]
-		assert(submit(&item, &chunk) == .Accepted)
+		assert(exchange_submit(&item, &chunk) == .Accepted)
 
 		if mode == 0 {
-			assert(cancel(&item))
+			assert(exchange_cancel(&item))
 		} else if mode == 1 {
-			assert(fail(&item, {kind = .Invalid_Content_Length}))
+			assert(exchange_fail(&item, {kind = .Invalid_Content_Length}))
 		} else {
-			testing.expect_value(t, finish(&item).kind, .Length_Mismatch)
+			testing.expect_value(t, exchange_finish(&item).kind, .Length_Mismatch)
 		}
 
 		testing.expect_value(t, budget_view(root).used, budget.Usage{})
-		destroy(&item)
-		destroy(&item)
+		exchange_destroy(&item)
+		exchange_destroy(&item)
 		budget.release_scope(&root)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect_value(t, len(track.bad_free_array), 0)

@@ -4,7 +4,7 @@ package async
 // one at a time on the connection's task. It reads and frames each request
 // head, hands it to a handler, streams the request body to the handler on
 // demand (Content-Length or chunked, with Expect: 100-continue), writes the
-// handler's exchange.Exchange as the response (Content-Length, chunked, or
+// handler's Exchange_Body as the response (Content-Length, chunked, or
 // close-delimited for HTTP/1.0), keeps the connection alive between requests
 // and hands it back after a 101.
 //
@@ -34,7 +34,6 @@ import "core:sync"
 import "core:time"
 import "budget"
 import "http"
-import "http/exchange"
 import v1 "http/v1"
 
 // The longest request head accepted by default.
@@ -216,7 +215,7 @@ H1_Server :: struct {
 	_close_after:   bool,
 	_responded:     bool,
 	_response_done: bool,
-	_exchange:      ^exchange.Exchange,
+	_exchange:      ^Exchange_Body,
 	_body_allowed:  bool,
 	_chunked:       bool,
 	_terminal:      bool,
@@ -547,16 +546,16 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 	return 0, internal_fault()
 }
 
-// Commits x, whose head the handler set with exchange.respond, as the
+// Commits x, whose head the handler set with exchange_respond, as the
 // response, and writes it as the handler produces it: Content-Length when
 // known, chunked otherwise, close-delimited for HTTP/1.0; no body for HEAD,
-// 204 and 304. The connection drains x and calls exchange.complete on it; x
+// 204 and 304. The connection drains x and calls exchange_complete on it; x
 // stays where it is, and the caller's, until the handler is called next or
 // h1_server_resume returns .Done. A request body the handler did not read to
 // its end closes the connection after the response. A second response, or a
-// response whose head was not committed (exchange.respond), is .Wrong_Phase;
+// response whose head was not committed (exchange_respond), is .Wrong_Phase;
 // a head the encoder refuses .Invalid_Config.
-h1_respond :: proc(c: ^H1_Server, x: ^exchange.Exchange) -> Error {
+h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	if !h1_server_valid(c) {
 		return {kind = .Not_Initialized}
 	}
@@ -569,7 +568,7 @@ h1_respond :: proc(c: ^H1_Server, x: ^exchange.Exchange) -> Error {
 	if c._phase != .Request || c._responded {
 		return {kind = .Closed} if c._phase == .Closed else Error{kind = .Wrong_Phase}
 	}
-	head, committed := exchange.head(x)
+	head, committed := exchange_head(x)
 	if !committed {
 		return {kind = .Wrong_Phase}
 	}
@@ -1161,7 +1160,7 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 			}
 			if c._view_at == len(c._view) {
 				c._view, c._view_at = nil, 0
-				_ = exchange.release_body(x)
+				_ = exchange_release_body(x)
 				if c._chunked {
 					c._out_at, c._out_used = 0, copy(c._out, v1.CRLF)
 				}
@@ -1172,11 +1171,11 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 
 		#partial switch x.state {
 		case .Producing, .Finishing:
-			if data, queued := exchange.body(x); queued {
+			if data, queued := exchange_body(x); queued {
 				progress = true
 				if !c._body_allowed || len(data) == 0 {
 					// HEAD, 204 and 304 carry no body bytes.
-					_ = exchange.release_body(x)
+					_ = exchange_release_body(x)
 					continue
 				}
 				if c._chunked {
@@ -1194,7 +1193,7 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 				c._out_used = copy(c._out, "0\r\n\r\n")
 				continue
 			}
-			if failure := exchange.complete(x); failure.kind != .None {
+			if failure := exchange_complete(x); failure.kind != .None {
 				// The handler's exchange was not in a state to complete.
 				h1_server_record(c, {kind = .Wrong_Phase}, failure.protocol)
 				return progress, {kind = .Wrong_Phase}

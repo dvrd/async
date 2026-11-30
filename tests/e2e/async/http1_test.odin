@@ -17,7 +17,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 import "shared:async/http"
-import "shared:async/http/exchange"
 import "shared:async/owned"
 
 H1_MAX_CONNECTIONS :: 16
@@ -83,7 +82,7 @@ H1_Site_Conn :: struct {
 		Quiesce,
 		Finished,
 	},
-	x:          exchange.Exchange,
+	x:          async.Exchange_Body,
 	in_request: bool,
 	received:   int,
 	sum:        u32,
@@ -208,7 +207,7 @@ h1_site_conn_release :: proc(c: ^H1_Site_Conn) {
 	async.deferred_destroy(&c.deferred)
 	async.stream_destroy(&c.stream)
 	async.h1_server_destroy(&c.conn)
-	exchange.destroy(&c.x)
+	async.exchange_destroy(&c.x)
 	c.step = .Finished
 }
 
@@ -312,7 +311,7 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 		c.in_request = true
 		c.received, c.sum = 0, 0
 		c.late, c.streamed = false, 0
-		exchange.destroy(&c.x)
+		async.exchange_destroy(&c.x)
 		if request.expects_continue {
 			sync.atomic_add(&c.site.continues, 1)
 		}
@@ -447,16 +446,16 @@ h1_site_respond :: proc(
 ) {
 	c.in_request = false
 	method := http.Method.HEAD if request.method == "HEAD" else .GET
-	assert(exchange.init(&c.x, method).kind == .None)
-	assert(exchange.respond(&c.x, {status = 200, headers = headers, content_length = length}).kind == .None)
+	assert(async.exchange_init(&c.x, method).kind == .None)
+	assert(async.exchange_respond(&c.x, {status = 200, headers = headers, content_length = length}).kind == .None)
 	if method != .HEAD {
 		for part in parts {
 			chunk, error := owned.copy_bounded(transmute([]u8)part, len(part))
 			assert(error.kind == .None)
-			assert(exchange.submit(&c.x, &chunk) == .Accepted)
+			assert(async.exchange_submit(&c.x, &chunk) == .Accepted)
 		}
 	}
-	assert(exchange.finish(&c.x).kind == .None)
+	assert(async.exchange_finish(&c.x).kind == .None)
 	assert(async.h1_respond(conn, &c.x).kind == .None)
 }
 
@@ -465,8 +464,8 @@ h1_site_respond :: proc(
 h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	c.in_request = false
 	allocator := runtime.heap_allocator()
-	assert(exchange.init(&c.x, .POST, {max_retained_bytes = 2 * H1_EARLY_PAGE}).kind == .None)
-	assert(exchange.respond(&c.x, {status = 413, content_length = H1_EARLY_PAGE}).kind == .None)
+	assert(async.exchange_init(&c.x, .POST, {max_retained_bytes = 2 * H1_EARLY_PAGE}).kind == .None)
+	assert(async.exchange_respond(&c.x, {status = 413, content_length = H1_EARLY_PAGE}).kind == .None)
 	page := make([]u8, H1_EARLY_PAGE, allocator)
 	defer delete(page, allocator)
 	for &b in page {
@@ -474,8 +473,8 @@ h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	}
 	chunk, error := owned.copy_bounded(page, len(page))
 	assert(error.kind == .None)
-	assert(exchange.submit(&c.x, &chunk) == .Accepted)
-	assert(exchange.finish(&c.x).kind == .None)
+	assert(async.exchange_submit(&c.x, &chunk) == .Accepted)
+	assert(async.exchange_finish(&c.x).kind == .None)
 	assert(async.h1_respond(conn, &c.x).kind == .None)
 }
 

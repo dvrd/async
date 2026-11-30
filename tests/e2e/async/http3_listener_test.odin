@@ -18,7 +18,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 import http "shared:async/http"
-import exchange "shared:async/http/exchange"
 import http3 "shared:async/http/v3"
 import owned "shared:async/owned"
 
@@ -108,7 +107,7 @@ H3E_App :: struct {
 H3E_Req :: struct {
 	app:       ^H3E_App,
 	route:     H3E_Route,
-	x:         exchange.Exchange,
+	x:         async.Exchange_Body,
 	responded: bool,
 	body:      [dynamic]u8,
 	produced:  int,
@@ -229,11 +228,11 @@ h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 h3e_respond :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
 	// Up to the largest body, so a client's own limit is what a test meets.
-	if exchange.init(&q.x, method, {max_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()).kind != .None {
+	if async.exchange_init(&q.x, method, {max_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()).kind != .None {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}, {"X-Served-By", "h3"}}
-	if exchange.respond(&q.x, {status = status, headers = headers, content_length = length}).kind != .None {
+	if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = length}).kind != .None {
 		return false
 	}
 	if async.h3_respond(l, request.id, &q.x).kind != .None {
@@ -259,14 +258,14 @@ h3e_submit :: proc(q: ^H3E_Req, total: int, source: []u8) {
 				c = h3e_byte(q.produced + i)
 			}
 		}
-		if exchange.submit(&q.x, &chunk) != .Accepted {
+		if async.exchange_submit(&q.x, &chunk) != .Accepted {
 			owned.destroy(&chunk)
 			return
 		}
 		q.produced += amount
 	}
 	if q.x.state == .Producing {
-		_ = exchange.finish(&q.x)
+		_ = async.exchange_finish(&q.x)
 	}
 }
 
@@ -287,7 +286,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		if request.reset {
 			app.resets += 1
 		}
-		exchange.destroy(&q.x)
+		async.exchange_destroy(&q.x)
 		delete(q.body)
 		free(q, runtime.heap_allocator())
 		request.user = nil
@@ -342,7 +341,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			for &c, i in chunk.data {
 				c = h3e_byte(i)
 			}
-			if exchange.submit(&q.x, &chunk) != .Accepted {
+			if async.exchange_submit(&q.x, &chunk) != .Accepted {
 				owned.destroy(&chunk)
 				return .Done
 			}
@@ -361,11 +360,11 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			append(&q.body, ..encoded)
 			delete(encoded, runtime.heap_allocator())
-			if exchange.init(&q.x, .GET, {}, runtime.heap_allocator()).kind != .None {
+			if async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()).kind != .None {
 				return .Done
 			}
 			headers := []http.Header{{"Content-Encoding", "gzip"}}
-			if exchange.respond(&q.x, {status = 200, headers = headers, content_length = i64(len(q.body))}).kind != .None {
+			if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(q.body))}).kind != .None {
 				return .Done
 			}
 			if async.h3_respond(l, request.id, &q.x).kind != .None {
@@ -459,7 +458,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 				return .Done
 			}
 			h3e_submit(q, 5, transmute([]u8)string("abort"))
-			_ = exchange.cancel(&q.x)
+			_ = async.exchange_cancel(&q.x)
 		}
 	case .Reset:
 		if !q.accepted {

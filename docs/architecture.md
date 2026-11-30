@@ -7,7 +7,7 @@ Each other directory of Odin source files under `src/` is a capsule. A capsule m
 | Layer | Packages |
 | --- | --- |
 | 0 | `budget`, `compress/step`, `http`, `http/hpack`, `owned`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
-| 1 | `compress/brotli`, `connection`, `http/exchange`, `http/v1`, `http/v2`, `tls`, `websocket` |
+| 1 | `compress/brotli`, `http/v1`, `http/v2`, `tls`, `websocket` |
 | 2 | `quic` |
 | 3 | `quic/harness` |
 | 4 | `quic/conn` |
@@ -25,7 +25,7 @@ A facade is root code that composes capsules into what a host would otherwise wi
 
 ### Transport (`src/transport.odin`, `src/dial.odin`, `src/accept.odin`)
 
-A `Stream` is a duplex byte stream, plain TCP or TLS, that one task reads, writes and waits on. It composes the runtime (sockets, timers, DNS), the connection bridge (`connection`) and the non-blocking TLS client and server (`tls`).
+A `Stream` is a duplex byte stream, plain TCP or TLS, that one task reads, writes and waits on. It composes the runtime (sockets, timers, DNS), the root's connection bridge (`connection.odin`: `Connection_Executor`, `Connection_Transport`) and the non-blocking TLS client and server (`tls`).
 
 - Begin: `accept_tcp` over an adopted socket; `accept_tls_begin`/`accept_tls_finish` for a TLS server with ALPN; `dial_begin`/`dial_finish` for DNS (an IP literal skips the query), an `Address_Policy` over the resolved set, connect to exactly that set and an optional TLS client handshake. `Resolve` is the DNS and policy step alone, for transports that are not TCP; the dial uses it.
 - Each resume: `stream_drive` first; then `stream_read`, `stream_write` and the begin's `finish` call. `.Pending` from any of them means call `stream_wait` once and return `.Waiting` when it reports `.Pending` or `.Yield` when it reports `.None`.
@@ -41,22 +41,22 @@ The TLS capsule's blocking `dial_until` is the same dial for blocking callers: o
 
 - `Deferred` wakes a task once when work on another thread completes. The task owns the Deferred and ends it in `on_done`; each producer owns a `Deferred_Producer` with its own `Signal`, so a producer may outlive the task and the runtime. `offload_submit_deferred` completes one from an offload job.
 - `Body_Encoder` and `Body_Decoder` drive the `compress` capsule's gzip and brotli codecs a step at a time; `coding_negotiate` and `Coding` come from the `http` capsule's Accept-Encoding parser; `coding_encode_smaller` encodes a whole body once.
-- `Scope_Tree` and `allocate_pinned` live in the `budget` capsule, because `http/exchange` and `http/v2` use them too; the root re-exports them with the budget, owned, signal and offload names a host needs.
+- `Scope_Tree` and `allocate_pinned` live in the `budget` capsule, because `http/v2` uses them too; the root re-exports them with the budget and owned names a host needs, beside its own signal, offload and exchange names.
 
 ### HTTP (`src/http1_*.odin`, `src/http2_*.odin`, `src/http3*.odin`, `src/server.odin`, `src/client.odin`)
 
 | Facade | Composes | Driven by |
 | --- | --- | --- |
-| `H1_Server`, `H1_Exchange` (`http1_server.odin`, `http1_client.odin`) | `http/v1`, `http/exchange`, `budget` over a `Stream` | the connection's task |
-| `H2_Server`, `H2_Client` on the shared `H2_Driver` (`http2_server.odin`, `http2_client.odin`) | `http/v2`, `http/hpack`, `http/exchange`, `owned`, and the root's `Signal` (`signal.odin`), over a `Stream` | the connection's task |
-| `H3_Listener`, `H3_Pool` with `H3_Exchange` and the tunnels (`http3.odin`, `http3_client.odin`) | `http/v3`, `quic`, `http/exchange` and the root's `Signal`, over the capsule's UDP sockets, watched with `wait_datagram` | the listener's task; each exchange's task |
+| `H1_Server`, `H1_Exchange` (`http1_server.odin`, `http1_client.odin`) | `http/v1`, `budget` and the root's `Exchange_Body` (`exchange.odin`) over a `Stream` | the connection's task |
+| `H2_Server`, `H2_Client` on the shared `H2_Driver` (`http2_server.odin`, `http2_client.odin`) | `http/v2`, `http/hpack`, `owned`, and the root's `Exchange_Body` and `Signal` (`signal.odin`), over a `Stream` | the connection's task |
+| `H3_Listener`, `H3_Pool` with `H3_Exchange` and the tunnels (`http3.odin`, `http3_client.odin`) | `http/v3`, `quic` and the root's `Exchange_Body` and `Signal`, over the capsule's UDP sockets, watched with `wait_datagram` | the listener's task; each exchange's task |
 | `WS_Session` (`websocket.odin`) | the `websocket` capsule's codec over a Stream after a 101 (`H1_Upgrade`), an `H2_Tunnel` or an HTTP/3 tunnel; `ws_accept_h1/h2/h3`, `ws_dial_*`, `ws_connect_h2/h3` | the Stream's task, or the connection or listener that owns the tunnel |
 | `Server` (`server.odin`) | a TCP listener with a task per connection, ALPN to `H1_Server` or `H2_Server`, an optional `H3_Listener` on the accept task, one `Handler` over `Server_Request`/`Server_Response`, and `ws_accept` onto `WS_Session` for any of the three (an HTTP/1.1 connection steps the session after the 101) | the accept task and the connection tasks |
 | `Client` (`client.odin`) | one origin's `H1_Exchange` connections and `H2_Client`, dialed with ALPN, and `H3_Exchange`s on a shared `H3_Pool` with surf's fallback to TCP; `Client_Exchange` over all three | the client's task |
 
 HTTP/2 receives into a fixed budget per connection (plan 079): the engine copies each DATA payload into its stream's receive buffer, in bytes, and a stream's window (64 KiB, growing while the application reads it) bounds what it holds, the connection window what all hold together. No event of one stream waits for another to be read; only flow control stops a peer's DATA, and the minimum-progress rule (`H2_Server_Config.body_min_rate`) clears a client too slow to send while it has room.
 
-The per-protocol facades share one vocabulary: a handler or step returns `Resume_Result` and runs again on every change of its request, the end of a body is `.Peer_Closed`, a closed or reset stream `.Closed`, and a response is an `http/exchange` `Exchange` (`Exchange_Body` in the root) the handler keeps until the request is closed. `Server` and `Client` add no protocol of their own: they pick a facade per connection or request and adapt its calls, so `Server_Request` carries the facade's own request and copies no body. A consumer such as Saba or surf imports `shared:async` alone; `tests/e2e/consumer/` is such a program, and the harness fails a run in which it imports `shared:async/<package>`.
+The per-protocol facades share one vocabulary: a handler or step returns `Resume_Result` and runs again on every change of its request, the end of a body is `.Peer_Closed`, a closed or reset stream `.Closed`, and a response is an `Exchange_Body` (`exchange.odin`) the handler keeps until the request is closed. `Server` and `Client` add no protocol of their own: they pick a facade per connection or request and adapt its calls, so `Server_Request` carries the facade's own request and copies no body. A consumer such as Saba or surf imports `shared:async` alone; `tests/e2e/consumer/` is such a program, and the harness fails a run in which it imports `shared:async/<package>`.
 
 ## API rules
 

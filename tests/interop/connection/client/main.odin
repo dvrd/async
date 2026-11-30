@@ -1,6 +1,5 @@
 package main
 
-import adapter "../../../../src/connection"
 import async "../../../../src"
 import "base:intrinsics"
 import "core:bytes"
@@ -45,8 +44,8 @@ Client :: struct {
 	endpoint:                                                        net.Endpoint,
 	budget:                                                          async.Deadline,
 	connecting:                                                      async.Connecting_Socket,
-	loop:                                                            adapter.Executor,
-	backend:                                                         adapter.Transport,
+	loop:                                                            async.Connection_Executor,
+	backend:                                                         async.Connection_Transport,
 	protocol:                                                        tls.Async_Conn,
 	hs:                                                              tls.Async_Handshake_Operation,
 	read_op, write_op, close_op:                                     net.Async_Operation,
@@ -86,14 +85,14 @@ handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 	s := cast(^Client)op.user_data
 	assert(async.is_current_task(&s.task))
 	s.hs_error, s.tls_error = outcome(op.err), tls.async_handshake_error(op)
-	s.request_error = outcome(adapter.budget_error(&s.loop))
+	s.request_error = outcome(async.connection_budget_error(&s.loop))
 	s.handshakes += 1
 	s.handshake_finished = true
 	s.handshake_elapsed = i64(time.tick_since(s.start))
 
 	if s.mode == .Normal || s.mode == .Read_Cancel {
 		assert(op.err == nil && s.tls_error == nil)
-		assert(adapter.budget_error(&s.loop) == nil)
+		assert(async.connection_budget_error(&s.loop) == nil)
 		assert(tls.async_connection_state(&s.protocol).handshake_complete)
 		s.authenticated = true
 		intrinsics.atomic_add(&s.coordinator.authenticated, 1)
@@ -126,7 +125,7 @@ read_done :: proc(op: ^net.Async_Operation) {
 		s.read_cancels += 1
 		s.read_submitting = true
 		assert(
-			net.async_read(tls.async_connection(&s.protocol), op, s.rx[:1], adapter.tick_budget(&s.loop)) == nil,
+			net.async_read(tls.async_connection(&s.protocol), op, s.rx[:1], async.connection_tick_budget(&s.loop)) == nil,
 		)
 		s.read_submitting = false
 		return
@@ -148,7 +147,7 @@ read_done :: proc(op: ^net.Async_Operation) {
 		s.read_submitting = true
 		end := 2 if s.used == 1 else len(s.rx)
 		assert(
-			net.async_read(tls.async_connection(&s.protocol), op, s.rx[s.used:end], adapter.tick_budget(&s.loop)) == nil,
+			net.async_read(tls.async_connection(&s.protocol), op, s.rx[s.used:end], async.connection_tick_budget(&s.loop)) == nil,
 		)
 		s.read_submitting = false
 	}
@@ -168,15 +167,15 @@ close_done :: proc(op: ^net.Async_Operation) {
 }
 
 wrap :: proc(s: ^Client, socket: async.Socket) {
-	assert(adapter.init_executor(&s.loop, s.r, &s.task, s.budget).kind == .None)
-	assert(adapter.init_transport(&s.backend, &s.loop, socket).kind == .None)
+	assert(async.connection_init_executor(&s.loop, s.r, &s.task, s.budget).kind == .None)
+	assert(async.connection_init_transport(&s.backend, &s.loop, socket).kind == .None)
 	s.owner = sync.current_thread_id()
 	name := "wrong.example" if s.mode == .Wrong_Host else "localhost"
 	assert(
 		tls.async_client(
 			&s.protocol,
-			adapter.stream(&s.backend),
-			adapter.executor(&s.loop),
+			async.connection_stream(&s.backend),
+			async.connection_executor(&s.loop),
 			{server_name = name, root_cas = s.roots.roots[:s.roots.count]},
 			s.allocator,
 		) ==
@@ -202,7 +201,7 @@ wrap :: proc(s: ^Client, socket: async.Socket) {
 		user_data = s,
 	}
 
-	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)) == nil)
+	assert(tls.async_handshake(&s.protocol, &s.hs, async.connection_wall_budget(&s.loop)) == nil)
 	s.wrapped = true
 	intrinsics.atomic_store(&s.wrapped_signal, 1)
 }
@@ -240,7 +239,7 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 		wrap(s, socket)
 	}
 
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.mode != .Normal && s.mode != .Read_Cancel && s.handshake_finished && !s.closing {
 		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op) == nil)
@@ -253,7 +252,7 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 			return result
 		}
 		stream := tls.async_connection(&s.protocol)
-		deadline := adapter.tick_budget(&s.loop)
+		deadline := async.connection_tick_budget(&s.loop)
 		assert(net.async_read(stream, &s.read_op, s.rx[:1], deadline) == nil)
 		assert(net.async_write(stream, &s.write_op, s.tx[:], deadline) == nil)
 		s.io_started = true
@@ -274,14 +273,14 @@ resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	if s.used == len(s.rx) && s.writes == 1 && !s.closing {
 		assert(bytes.equal(s.tx[:], s.rx[:]))
-		assert(adapter.budget_error(&s.loop) == nil)
+		assert(async.connection_budget_error(&s.loop) == nil)
 		assert(net.async_close(tls.async_connection(&s.protocol), &s.close_op) == nil)
 		s.closing = true
 		return .Yield
 	}
 
 	if s.closes == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		s.elapsed = i64(time.tick_since(s.start))
 		return .Done
 	}
@@ -301,8 +300,8 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 		s.closing = true
 	}
 
-	adapter.abort(&s.loop)
-	result := adapter.drive(&s.loop)
+	async.connection_abort(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.closes == 1 {
 		s.elapsed = i64(time.tick_since(s.start))
@@ -469,7 +468,7 @@ main :: proc() {
 	fmt.printf(
 		"\"client_inline\":%d,\"transport_inline\":%d,\"executor_inline\":%d,\"workers\":4}\n",
 		size_of(Client),
-		size_of(adapter.Transport),
-		size_of(adapter.Executor),
+		size_of(async.Connection_Transport),
+		size_of(async.Connection_Executor),
 	)
 }

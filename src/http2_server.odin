@@ -28,7 +28,6 @@ import "core:strconv"
 import "core:time"
 import budget "budget"
 import http "http"
-import exchange "http/exchange"
 import hpack "http/hpack"
 import http2 "http/v2"
 import owned "owned"
@@ -691,7 +690,7 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 	return deferred_producer(&st.deferred)
 }
 
-// Answers the request with x, whose head is committed (exchange.respond) and
+// Answers the request with x, whose head is committed (exchange_respond) and
 // whose body the handler goes on submitting. The server sends the head
 // (names lowercased, the fields HTTP/2 forbids and content-length dropped,
 // content-length written from the head), then each body chunk, releasing it
@@ -704,7 +703,7 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 // A response that ends before the request body did resets the stream with
 // NO_ERROR after it drains (RFC 9113 section 8.1). A cancelled or failed x
 // resets the stream. A second answer, or an x not producing, is .Wrong_Phase.
-h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Error {
+h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error {
 	st, error := h2_server_stream(s, id)
 	if error.kind != .None {
 		return error
@@ -2337,7 +2336,7 @@ H2_Server_Stream :: struct {
 	trailer_storage:          []u8,
 	binding:                  Budget_Binding,
 	// The response, while the server still uses it.
-	exchange:                 ^exchange.Exchange,
+	exchange:                 ^Exchange_Body,
 	// Bytes of the exchange's front chunk already sent, and of its whole body.
 	offset:                   int,
 	sent:                     i64,
@@ -2540,7 +2539,7 @@ h2_server_busy :: proc(owner: rawptr) -> bool {
 			return true
 		}
 		if x := st.exchange; x != nil {
-			if body, have := exchange.body(x); have && len(body) > st.offset {
+			if body, have := exchange_body(x); have && len(body) > st.offset {
 				return true
 			}
 		}
@@ -3177,7 +3176,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	method := st.request.method
 
 	if !st.head_sent {
-		head, have := exchange.head(x)
+		head, have := exchange_head(x)
 		if !have {
 			return false
 		}
@@ -3202,7 +3201,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		return true
 	}
 
-	if body, have := exchange.body(x); have && len(body) > st.offset {
+	if body, have := exchange_body(x); have && len(body) > st.offset {
 		source := body[st.offset:]
 		amount := min(len(source), d.limits.frame_payload_bytes)
 		chunk, copied := owned.copy_bounded(source[:amount], amount, d.allocator)
@@ -3235,14 +3234,14 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		st.sent += i64(amount)
 		if st.offset == len(body) {
 			st.offset = 0
-			_ = exchange.release_body(x)
+			_ = exchange_release_body(x)
 			// Room in the exchange: the handler may submit more.
 			st.dirty = true
 		}
 		if last {
 			// Empty chunks behind the last octet carry nothing.
-			for exchange.release_body(x) {}
-			_ = exchange.complete(x)
+			for exchange_release_body(x) {}
+			_ = exchange_complete(x)
 			st.exchange = nil
 			st.final_sent = true
 		}
@@ -3250,7 +3249,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		return true
 	} else if have && len(body) == 0 {
 		// An empty chunk carries nothing.
-		_ = exchange.release_body(x)
+		_ = exchange_release_body(x)
 		st.dirty = true
 		return true
 	}
@@ -3292,7 +3291,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return true
 		}
 	}
-	_ = exchange.complete(x)
+	_ = exchange_complete(x)
 	st.exchange = nil
 	st.final_sent = true
 	st.deadline = h2_server_stream_deadline(s, st)

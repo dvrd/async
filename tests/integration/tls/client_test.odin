@@ -12,7 +12,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
-import adapter "shared:async/connection"
 import "shared:async/tls"
 
 Work :: struct {
@@ -858,8 +857,8 @@ Dial_Server :: struct {
 	r:                            async.Runtime,
 	task:                         async.Task,
 	socket:                       async.Socket,
-	loop:                         adapter.Executor,
-	transport:                    adapter.Transport,
+	loop:                         async.Connection_Executor,
+	transport:                    async.Connection_Transport,
 	server:                       tls.Server_Async_Conn,
 	handshake:                    tls.Server_Async_Handshake_Operation,
 	close:                        net.Async_Operation,
@@ -885,14 +884,14 @@ dial_server_resume :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Dial_Server)p
 	if !s.initialized {
 		s.initialized = true
-		assert(adapter.init_executor(&s.loop, &s.r, &s.task).kind == .None)
-		assert(adapter.init_transport(&s.transport, &s.loop, s.socket).kind == .None)
+		assert(async.connection_init_executor(&s.loop, &s.r, &s.task).kind == .None)
+		assert(async.connection_init_transport(&s.transport, &s.loop, s.socket).kind == .None)
 		config := tls.Server_Async_Config {
 			store             = s.store,
 			handshake_timeout = 5 * time.Second,
 		}
 		assert(
-			tls.server_async_server(&s.server, adapter.stream(&s.transport), adapter.executor(&s.loop), config, context.allocator) ==
+			tls.server_async_server(&s.server, async.connection_stream(&s.transport), async.connection_executor(&s.loop), config, context.allocator) ==
 			nil,
 		)
 		s.close = {
@@ -909,9 +908,9 @@ dial_server_resume :: proc(p: rawptr) -> async.Resume_Result {
 		}
 		assert(tls.server_async_handshake(&s.server, &s.handshake) == nil)
 	}
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 	if s.closed {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 	return result
@@ -926,8 +925,8 @@ dial_server_cancel :: proc(p: rawptr) -> async.Resume_Result {
 		s.closing = true
 		assert(net.async_close(tls.server_async_connection(&s.server), &s.close) == nil)
 	}
-	adapter.abort(&s.loop)
-	result := adapter.drive(&s.loop)
+	async.connection_abort(&s.loop)
+	result := async.connection_drive(&s.loop)
 	return .Done if s.closed else result
 }
 

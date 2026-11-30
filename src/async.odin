@@ -21,7 +21,6 @@ import tls_api "tls"
 import "budget"
 import owned_api "owned"
 import http_api "http"
-import exchange_api "http/exchange"
 import http2_api "http/v2"
 import http3_api "http/v3"
 import quic_api "quic"
@@ -259,25 +258,6 @@ http_alt_svc_parse :: http_api.alt_svc_parse
 Coding :: http_api.Content_Coding
 // The coding's Content-Encoding token: "identity", "gzip" or "br".
 coding_token :: http_api.content_coding_token
-
-// ---- http/exchange (shared:async/http/exchange) ----
-
-// http/exchange/exchange.odin: a response body a handler produces. Named
-// Exchange_Body because Exchange alone would read as the client's exchange.
-Exchange_Body :: exchange_api.Exchange
-Exchange_State :: exchange_api.State
-Exchange_Config :: exchange_api.Config
-Exchange_Error :: exchange_api.Error
-Exchange_Error_Kind :: exchange_api.Error_Kind
-Exchange_Submit_Result :: exchange_api.Submit_Result
-exchange_init :: exchange_api.init
-exchange_respond :: exchange_api.respond
-exchange_submit :: exchange_api.submit
-exchange_finish :: exchange_api.finish
-exchange_head :: exchange_api.head
-exchange_cancel :: exchange_api.cancel
-exchange_fail :: exchange_api.fail
-exchange_destroy :: exchange_api.destroy
 
 // ---- http/v2 (shared:async/http/v2) ----
 

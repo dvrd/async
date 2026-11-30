@@ -7,7 +7,6 @@ import rt "runtime"
 import tls_api "tls"
 import "budget"
 import http_api "http"
-import exchange_api "http/exchange"
 import http2_api "http/v2"
 import http3_api "http/v3"
 import owned_api "owned"
@@ -171,8 +170,8 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	_ = offload_submit_scoped == offload_submit_scoped
 }
 
-// The HTTP names a handler or a client caller needs alias the http and
-// exchange capsules' declarations (plan 027).
+// The HTTP names a handler or a client caller needs alias the http capsule's
+// declarations (plan 027); the exchange names are the root's own (exchange.odin).
 @(test)
 root_aliases_the_http_names :: proc(t: ^testing.T) {
 	request: http_api.Request = Http_Request{method = Http_Method.GET, url = "https://example.invalid/"}
@@ -187,11 +186,11 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	_ = http_api.url_is_websocket == http_url_is_websocket
 	testing.expect(t, !http_url_is_websocket(url))
 
-	x: exchange_api.Exchange = Exchange_Body{}
-	state: exchange_api.State = Exchange_State.Uninitialized
-	config: exchange_api.Config = Exchange_Config{}
-	error: exchange_api.Error = Exchange_Error{kind = Exchange_Error_Kind.None}
-	submitted: exchange_api.Submit_Result = Exchange_Submit_Result.Accepted
+	x: Exchange_Body = Exchange_Body{}
+	state: Exchange_State = Exchange_State.Uninitialized
+	config: Exchange_Config = Exchange_Config{}
+	error: Exchange_Error = Exchange_Error{kind = Exchange_Error_Kind.None}
+	submitted: Exchange_Submit_Result = Exchange_Submit_Result.Accepted
 	_, _, _, _ = state, config, error, submitted
 	testing.expect(t, exchange_init(&x, .GET).kind == .None)
 	testing.expect(t, exchange_respond(&x, {status = 200, content_length = 0}).kind == .None)
@@ -199,9 +198,9 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	_, committed := exchange_head(&x)
 	testing.expect(t, committed)
 	exchange_destroy(&x)
-	_ = exchange_api.submit == exchange_submit
-	_ = exchange_api.cancel == exchange_cancel
-	_ = exchange_api.fail == exchange_fail
+	_ = exchange_submit == exchange_submit
+	_ = exchange_cancel == exchange_cancel
+	_ = exchange_fail == exchange_fail
 }
 
 // The limits, the status and method vocabulary, the validators and the TLS

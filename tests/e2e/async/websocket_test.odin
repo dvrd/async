@@ -25,7 +25,6 @@ import "core:testing"
 import "core:time"
 import async "shared:async"
 import http "shared:async/http"
-import exchange "shared:async/http/exchange"
 import hpack "shared:async/http/hpack"
 import http2 "shared:async/http/v2"
 import websocket "shared:async/websocket"
@@ -200,7 +199,7 @@ WSE_Conn :: struct {
 	stream:   async.Stream,
 	conn:     async.H1_Server,
 	session:  async.WS_Session,
-	x:        exchange.Exchange,
+	x:        async.Exchange_Body,
 	step:     enum {
 		Begin,
 		Serve,
@@ -324,7 +323,7 @@ wse_conn_release :: proc(c: ^WSE_Conn) {
 	async.ws_session_destroy(&c.session)
 	async.h1_server_destroy(&c.conn)
 	async.stream_destroy(&c.stream)
-	exchange.destroy(&c.x)
+	async.exchange_destroy(&c.x)
 	c.step = .Finished
 }
 
@@ -407,14 +406,14 @@ wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: ra
 		return .Done
 	}
 	status := refusal.status if refusal.status != 0 else 500
-	assert(exchange.init(&c.x, .GET).kind == .None)
+	assert(async.exchange_init(&c.x, .GET).kind == .None)
 	head := http.Response_Head {
 		status         = status,
 		headers        = refusal.headers[:refusal.header_count],
 		content_length = 0,
 	}
-	assert(exchange.respond(&c.x, head).kind == .None)
-	assert(exchange.finish(&c.x).kind == .None)
+	assert(async.exchange_respond(&c.x, head).kind == .None)
+	assert(async.exchange_finish(&c.x).kind == .None)
 	assert(async.h1_respond(conn, &c.x).kind == .None)
 
 	return .Done
@@ -796,7 +795,7 @@ WSE_H2_Server :: struct {
 
 WSE_H2_Request :: struct {
 	session:  async.WS_Session,
-	x:        exchange.Exchange,
+	x:        async.Exchange_Body,
 	accepted: bool,
 	refused:  bool,
 }
@@ -834,7 +833,7 @@ wse_h2_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, use
 			s.resets += 1
 		}
 		async.ws_session_destroy(&q.session)
-		exchange.destroy(&q.x)
+		async.exchange_destroy(&q.x)
 		free(q, runtime.heap_allocator())
 		request.user = nil
 		return .Done
@@ -855,9 +854,9 @@ wse_h2_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, use
 	}
 	q.refused = true
 	status := refusal.status if refusal.status != 0 else 500
-	assert(exchange.init(&q.x, .GET).kind == .None)
-	assert(exchange.respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}).kind == .None)
-	assert(exchange.finish(&q.x).kind == .None)
+	assert(async.exchange_init(&q.x, .GET).kind == .None)
+	assert(async.exchange_respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}).kind == .None)
+	assert(async.exchange_finish(&q.x).kind == .None)
 	_ = async.h2_respond(server, request.id, &q.x)
 
 	return .Waiting
@@ -1279,7 +1278,7 @@ WSE_H3_Server :: struct {
 
 WSE_H3_Request :: struct {
 	session:  async.WS_Session,
-	x:        exchange.Exchange,
+	x:        async.Exchange_Body,
 	accepted: bool,
 	refused:  bool,
 }
@@ -1319,7 +1318,7 @@ wse_h3_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: 
 	}
 	if request.closed {
 		async.ws_session_destroy(&q.session)
-		exchange.destroy(&q.x)
+		async.exchange_destroy(&q.x)
 		free(q, runtime.heap_allocator())
 		request.user = nil
 		sync.atomic_add(&s.released, 1)
@@ -1338,9 +1337,9 @@ wse_h3_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: 
 	}
 	q.refused = true
 	status := refusal.status if refusal.status != 0 else 500
-	assert(exchange.init(&q.x, .GET).kind == .None)
-	assert(exchange.respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}).kind == .None)
-	assert(exchange.finish(&q.x).kind == .None)
+	assert(async.exchange_init(&q.x, .GET).kind == .None)
+	assert(async.exchange_respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}).kind == .None)
+	assert(async.exchange_finish(&q.x).kind == .None)
 	_ = async.h3_respond(l, request.id, &q.x)
 
 	return .Waiting

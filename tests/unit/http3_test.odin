@@ -5,7 +5,6 @@ import "core:net"
 import "core:testing"
 import "core:time"
 import http "http"
-import exchange "http/exchange"
 import http3 "http/v3"
 
 // Zero fields take the capsule's defaults; set fields pass through; what the
@@ -175,7 +174,7 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	l: H3_Listener
 	_, error := h3_request_read(&l, {}, nil)
 	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
-	x: exchange.Exchange
+	x: Exchange_Body
 	testing.expect_value(t, h3_respond(&l, {}, &x).kind, Error_Kind.Not_Initialized)
 	_, error = h3_request_defer(&l, {})
 	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
@@ -223,7 +222,7 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 	rec.answered = true
 	rec.status = 200
 	rec.rate_override = -1
-	x: exchange.Exchange
+	x: Exchange_Body
 	x.state = .Producing
 	rec.exchange = &x
 	r: http3.Server_Request
@@ -368,7 +367,7 @@ H3_End_Mode :: enum {
 // fails that exchange on its end_at run, as h3_respond's contract allows.
 @(private = "file")
 H3_End_Probe :: struct {
-	x:         exchange.Exchange,
+	x:         Exchange_Body,
 	mode:      H3_End_Mode,
 	answer_at: int,
 	end_at:    int,
@@ -391,8 +390,8 @@ h3_end_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> R
 	c.runs += 1
 	if c.runs == c.answer_at {
 		headers := []http.Header{{"X-Note", H3_END_NOTE}}
-		if exchange.init(&c.x, .GET).kind == .None &&
-		   exchange.respond(&c.x, {status = 200, headers = headers, content_length = 4}).kind == .None {
+		if exchange_init(&c.x, .GET).kind == .None &&
+		   exchange_respond(&c.x, {status = 200, headers = headers, content_length = 4}).kind == .None {
 			c.lo = uintptr(raw_data(c.x._head_storage))
 			c.hi = c.lo + uintptr(len(c.x._head_storage))
 			c.respond = h3_respond(l, request.id, &c.x)
@@ -401,9 +400,9 @@ h3_end_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> R
 	if c.runs == c.end_at {
 		switch c.mode {
 		case .Cancel:
-			c.ended = exchange.cancel(&c.x)
+			c.ended = exchange_cancel(&c.x)
 		case .Fail:
-			c.ended = exchange.fail(&c.x, {kind = .Invalid_Content_Length})
+			c.ended = exchange_fail(&c.x, {kind = .Invalid_Content_Length})
 		}
 	}
 
@@ -449,7 +448,7 @@ h3_answer_then_end :: proc(p: ^Wait_Probe, mode: H3_End_Mode, later: bool) {
 	defer free(l)
 	h3_bare_listener(l, p, c, h3_end_handler)
 	defer h3_bare_listener_free(l)
-	defer exchange.destroy(&c.x)
+	defer exchange_destroy(&c.x)
 
 	r := http3.Server_Request {
 		method    = "GET",

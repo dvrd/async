@@ -1,6 +1,5 @@
 package main
 
-import adapter "../../../../src/connection"
 import async "../../../../src"
 import "base:intrinsics"
 import "base:runtime"
@@ -24,8 +23,8 @@ Flow :: struct {
 	query:                                                 async.DNS_Query,
 	dial:                                                  async.DNS_Connect,
 	socket:                                                async.Socket,
-	loop:                                                  adapter.Executor,
-	transport:                                             adapter.Transport,
+	loop:                                                  async.Connection_Executor,
+	transport:                                             async.Connection_Transport,
 	protocol:                                              tls.Async_Conn,
 	hs:                                                    tls.Async_Handshake_Operation,
 	read_op, write_op, close_op:                           net.Async_Operation,
@@ -188,7 +187,7 @@ handshake_done :: proc(op: ^tls.Async_Handshake_Operation) {
 	s.hs_calls += 1
 	s.hs_done = true
 	s.hs_error = outcome(op.err)
-	s.request_error = outcome(adapter.budget_error(&s.loop))
+	s.request_error = outcome(async.connection_budget_error(&s.loop))
 	s.tls_error = tls.async_handshake_error(op)
 
 	if op.err == nil && s.request_error == .None {
@@ -213,7 +212,7 @@ io_done :: proc(op: ^net.Async_Operation) {
 				tls.async_connection(&s.protocol),
 				op,
 				s.body[s.used:],
-				adapter.tick_budget(&s.loop),
+				async.connection_tick_budget(&s.loop),
 			)
 			assert(error == nil)
 		}
@@ -231,7 +230,7 @@ wrap :: proc(s: ^Flow) -> bool {
 	when REBASE_TLS_FOR_TEST_ONLY {
 		budget = async.deadline_after(&s.r, s.duration)
 	}
-	error := adapter.init_executor(&s.loop, &s.r, &s.task, budget)
+	error := async.connection_init_executor(&s.loop, &s.r, &s.task, budget)
 	s.tls_at = now(s)
 
 	if error.kind != .None {
@@ -243,13 +242,13 @@ wrap :: proc(s: ^Flow) -> bool {
 		return false
 	}
 
-	assert(adapter.init_transport(&s.transport, &s.loop, s.socket).kind == .None)
+	assert(async.connection_init_transport(&s.transport, &s.loop, s.socket).kind == .None)
 	name := "wrong.example" if s.mode == "wrong-host" else "localhost"
 	assert(
 		tls.async_client(
 			&s.protocol,
-			adapter.stream(&s.transport),
-			adapter.executor(&s.loop),
+			async.connection_stream(&s.transport),
+			async.connection_executor(&s.loop),
 			{server_name = name, root_cas = s.roots.roots[:s.roots.count]},
 			s.allocator,
 		) ==
@@ -275,7 +274,7 @@ wrap :: proc(s: ^Flow) -> bool {
 		user_data = s,
 	}
 
-	assert(tls.async_handshake(&s.protocol, &s.hs, adapter.wall_budget(&s.loop)) == nil)
+	assert(tls.async_handshake(&s.protocol, &s.hs, async.connection_wall_budget(&s.loop)) == nil)
 	s.wrapped = true
 	intrinsics.atomic_store(&s.signal, 2)
 	assert(async.wake(&s.r, &s.heartbeat))
@@ -292,7 +291,7 @@ submit_close :: proc(s: ^Flow) {
 }
 
 finish_tls :: proc(s: ^Flow) -> async.Resume_Result {
-	result := adapter.drive(&s.loop)
+	result := async.connection_drive(&s.loop)
 	if s.loop.write_callbacks > 0 && !s.hs_done {
 		intrinsics.atomic_store(&s.signal, 3)
 	}
@@ -305,7 +304,7 @@ finish_tls :: proc(s: ^Flow) -> async.Resume_Result {
 	if s.authenticated && !s.io_started {
 		s.io_started = true
 		stream := tls.async_connection(&s.protocol)
-		deadline := adapter.tick_budget(&s.loop)
+		deadline := async.connection_tick_budget(&s.loop)
 		assert(net.async_read(stream, &s.read_op, s.body[:], deadline) == nil)
 		assert(net.async_write(stream, &s.write_op, transmute([]u8)string("abc"), deadline) == nil)
 		return .Yield
@@ -313,13 +312,13 @@ finish_tls :: proc(s: ^Flow) -> async.Resume_Result {
 
 	if s.used == 3 && s.writes == 1 && !s.closing {
 		assert(bytes.equal(s.body[:], transmute([]u8)string("abc")))
-		assert(adapter.budget_error(&s.loop) == nil)
+		assert(async.connection_budget_error(&s.loop) == nil)
 		submit_close(s)
 		return .Yield
 	}
 
 	if s.closes == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 
@@ -371,11 +370,11 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 	}
 
 	submit_close(s)
-	adapter.abort(&s.loop)
-	result := adapter.drive(&s.loop)
+	async.connection_abort(&s.loop)
+	result := async.connection_drive(&s.loop)
 
 	if s.closes == 1 {
-		assert(adapter.quiescent(&s.loop))
+		assert(async.connection_quiescent(&s.loop))
 		return .Done
 	}
 

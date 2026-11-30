@@ -11,15 +11,16 @@ use, so one protocol's lifecycle reads like the next one's.
 Scope: the procs and types declared in `src/*.odin`, and the root aliases of
 key material whose lifecycle matches theirs (`server_ticket_keys_*`,
 `quic_*`). The runtime aliases (`init`, `close`, `close_stream`, `shutdown`,
-`destroy`, `cancel`, ...) and the `budget_*`, `scope_tree_*`, `owned_*` and
-`exchange_*` aliases keep their capsule's verb, as do `signal_*` and
-`offload_*`, which were capsules until they moved into the root, with
-the prefix of `src/async.odin`. Capsule names never change for a facade's
-sake. A capsule's own names are listed where its sources are (`src/<capsule>`),
-and docs/migration.md lists every rename: the `tls` capsule's `credential_*`,
-`credential_store_*` and `credential_lease_*` names came from two packages
-that moved into `tls`, and took the prefixes the root already used for them
-(`Credential_Store`, `Credential_Error`, `credential_store_*`).
+`destroy`, `cancel`, ...) and the `budget_*`, `scope_tree_*` and `owned_*`
+aliases keep their capsule's verb, as do `signal_*`, `offload_*`,
+`exchange_*` and `connection_*`, which were capsules until they moved into
+the root, with the prefix of `src/async.odin`. Capsule names never change for
+a facade's sake. A capsule's own names are listed where its sources are
+(`src/<capsule>`), and docs/migration.md lists every rename: the `tls`
+capsule's `credential_*`, `credential_store_*` and `credential_lease_*` names
+came from two packages that moved into `tls`, and took the prefixes the root
+already used for them (`Credential_Store`, `Credential_Error`,
+`credential_store_*`).
 
 ## 1. Rules
 

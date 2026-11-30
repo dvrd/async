@@ -173,7 +173,7 @@ jobs:
       - name: Run the suites under the address sanitizer
         run: |
           failed=""
-          for package in async http/v3 http/v2 tls connection quic; do
+          for package in async http/v3 http/v2 tls quic; do
             echo "::group::$package"
             WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" \
               task test:odin -- --package "$package" -- \
