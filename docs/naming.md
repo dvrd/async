@@ -59,9 +59,9 @@ and for `body_decoder_step`, a codec step that does no I/O and returns no
   `hN_respond*` answers it. The unified server uses `request_*` and
   `response_*` on `Server_Request`/`Server_Response`.
 - `hN_tunnel_*`: extended CONNECT. `h3_tunnel_*` names the client-only procs
-  (`open`, `resume`, `response`, `failure`, `destroy`) directly and the
-  procs both tunnel types have as overload groups of `h3_client_tunnel_*`
-  and `h3_server_tunnel_*`.
+  (`open`, `resume`, `response`, `failure`, `destroy`) and the server-only
+  `accept` directly, and the procs both tunnel types have as overload groups
+  of `h3_client_tunnel_*` and `h3_server_tunnel_*`.
 
 ### `*_finish` and `*_wait`
 
@@ -84,8 +84,8 @@ The facade, always. Every facade proc that advances I/O on a Stream calls
 `stream_drive` itself before it touches the Stream. `stream_drive` runs only
 the bridge completions that arrived since the last call, so a second call in
 the same resume does nothing; a caller that still drives first stays correct.
-This changes `dial_finish`, `accept_tls_finish` and the `h1_exchange_*` I/O
-procs, which today ask the caller to drive first.
+Plan 035 changed `dial_finish`, `accept_tls_finish` and the `h1_exchange_*`
+I/O procs to do so; before it they asked the caller to drive first.
 
 ### Parameter order
 
@@ -107,7 +107,8 @@ DNS and the handshake); otherwise it is the last parameter. `content_length`
 comes right after the request in every exchange begin; it defaults to -1
 only where -1 (unknown length) is supported (HTTP/2, the unified client).
 
-Every current signature already fits these rules; step 2 changes no order.
+Every signature already fitted these rules when plan 035 ran; it changed no
+order.
 
 ### Request struct fields
 
@@ -115,15 +116,16 @@ Server request types list their fields in this order, as `H2_Request` does:
 `id`; the pseudo-header fields `method, scheme, authority, path, protocol`
 (RFC 9113/9114 order); `headers`, `trailers`, `content_length`; the
 protocol's own fields (`version`, `expects_continue`, `upgrade`; `peer`,
-`early`); `scope`, `allocator`; `user`; `closed`, `reset`.
+`peer_identity`, `early`); `scope`, `allocator`; `user`; `closed`, `reset`.
 
 ## 2. Renames
 
-Every public root name the rules change. "Uses" lists the files that name it
-today, the definition included; step 2 updates all of them in this
-repository. Saba and surf are read only: their uses are listed for their
-owners. Saba uses none of these names (its `tls.server_ticket_keys_close`
-and `client.client_close` are a capsule's and its own upstream client's).
+Every public root name the rules changed; none of the old names exists any
+more. "Uses" lists the files that named it before plan 035, the definition
+included; step 2 updated all of them in this repository. Saba and surf are
+read only: their uses are listed for their owners. Saba uses none of these
+names (its `tls.server_ticket_keys_close` and `client.client_close` are a
+capsule's and its own upstream client's).
 
 ### Transport
 
@@ -246,7 +248,7 @@ Kept: `body_encoder_init`, `body_decoder_init` and `h3_pool_init` (passive:
 | `h1_server_shutdown(c, deadline)` | **Add** (owner's decision, against the draft's drop). The first call's deadline stands (instant and epoch, as `h2_server_shutdown`); every wait the connection arms ends by it, and once it passed with a request still open the connection aborts the way `h1_server_cancel` does. Zero: no deadline, the request's own timeouts bound the drain. | One `*_shutdown(handle, deadline)` shape. |
 | Moving `H1_Client_Config.deadline` to a parameter | **Drop.** `H1_Client_Config` is per exchange, and it is embedded in `Client_Config.http1` and `WS_Dial_Config.exchange`; moving it would add a deadline to `WS_Dial_Config` for no caller's benefit. The parameter-order rule states where the deadline lives. | — |
 | `h3_listener_stats` | **Drop.** `h3_listener_open_requests` answers what callers ask; the stats of each protocol count different things. | — |
-| `h3_listener_error` → `h3_listener_failure` | **Drop.** It returns the `Error` itself, not the detail behind one, which is what every `*_failure` returns. | — |
+| `h3_listener_error` → `h3_listener_failure` | **Drop.** It returns the `Error` itself, not the detail behind one, which is what every `*_failure` returns. Plan 036 later made the rename: `h3_listener_failure` returns an `H3_Failure` ([errors.md](errors.md)). | — |
 
 ## 4. How plan 035 applied it
 
