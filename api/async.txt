@@ -181,6 +181,7 @@ Root_Pool	alias	tls_api.Root_Pool
 Runtime	alias	rt.Runtime
 Runtime_Snapshot	alias	rt.Runtime_Snapshot
 SERVER_DEFAULT_BACKLOG	const	128
+SERVER_DEFAULT_HANDSHAKES	const	128
 STREAM_DEFAULT_STAGING	const	16 * mem.Kilobyte
 Scope_Tree	alias	budget.Scope_Tree
 Server	struct	struct

@@ -46,6 +46,9 @@ Protocol :: enum {
 // The listen(2) backlog when Server_Config.backlog is zero.
 SERVER_DEFAULT_BACKLOG :: 128
 
+// Concurrent TLS handshakes when Server_Config.max_handshakes is zero.
+SERVER_DEFAULT_HANDSHAKES :: 128
+
 // Settings of a Server. Zero values select the defaults named.
 Server_Config :: struct {
 	// The TCP endpoint to listen on; port 0 picks one (server_port). Its
@@ -76,6 +79,11 @@ Server_Config :: struct {
 	// balancer sees one address for every client. max_connections still
 	// bounds them all.
 	max_connections_per_address: int,
+	// TLS handshakes in progress on TCP. One more is closed as soon as it is
+	// accepted. Zero is SERVER_DEFAULT_HANDSHAKES. Negative turns the cap off.
+	// Cleartext is not counted: it has no handshake. HTTP/3 keeps the
+	// listener's own table.
+	max_handshakes:      int,
 	// The server's budget scope, the parent of every TCP connection's, and the
 	// limits of the child each connection opens under it (zero limits: the
 	// connection charges scope; docs/configs.md section 2). The HTTP/3
@@ -180,6 +188,9 @@ Server :: struct {
 	_mutex:       sync.Mutex,
 	_connections: [dynamic]^Server_Connection,
 	_max:         int,
+	// TLS handshakes reserved at accept and released when the handshake
+	// finishes, fails, or the connection retires first. Under _mutex.
+	_handshakes:  int,
 	_accepted:    bool,
 	_retry:       Deadline,
 	// server_shutdown, from any thread: the deadline, then the flag.
@@ -247,6 +258,8 @@ Server_Connection :: struct {
 	protocol: Protocol,
 	// The peer's address (max_connections_per_address), when it was read.
 	peer:     net.Address,
+	// This connection holds one of the server's handshake slots.
+	handshake: bool,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -1189,6 +1202,9 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if result.backlog == 0 {
 		result.backlog = SERVER_DEFAULT_BACKLOG
 	}
+	if result.max_handshakes == 0 {
+		result.max_handshakes = SERVER_DEFAULT_HANDSHAKES
+	}
 	if result.max_connections == 0 && r != nil {
 		result.max_connections = capacity(r).tasks
 	}
@@ -1352,9 +1368,22 @@ server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
 	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
 }
 
+// Gives back one handshake slot reserved at accept. Safe to call again.
+@(private)
+server_handshake_release :: proc(conn: ^Server_Connection) {
+	if conn == nil || !conn.handshake {
+		return
+	}
+	conn.handshake = false
+	s := conn.server
+	sync.lock(&s._mutex)
+	s._handshakes -= 1
+	sync.unlock(&s._mutex)
+}
+
 // Gives an accepted socket a connection task, or closes it when the server is
-// full, its peer's address has max_connections_per_address already, or the
-// task cannot be made.
+// full, its peer's address has max_connections_per_address already, its TLS
+// handshake would pass max_handshakes, or the task cannot be made.
 @(private)
 server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	per_address := s._config.max_connections_per_address
@@ -1369,6 +1398,8 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		}
 		peer = endpoint.address
 	}
+	_, secure := s._config.tls.?
+	cap := s._config.max_handshakes
 	sync.lock(&s._mutex)
 	full := len(s._connections) >= s._max
 	if !full && peer != nil {
@@ -1380,6 +1411,17 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		}
 		full = same >= per_address
 	}
+	// Reserved before the connection exists, so two accepts cannot both pass
+	// the last slot. Released if the connection is never started.
+	handshake := false
+	if !full && secure && cap >= 0 {
+		if s._handshakes >= cap {
+			full = true
+		} else {
+			s._handshakes += 1
+			handshake = true
+		}
+	}
 	sync.unlock(&s._mutex)
 	if full {
 		net.close(socket)
@@ -1387,9 +1429,15 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	}
 	conn, allocation := new(Server_Connection, s._allocator)
 	if allocation != nil {
+		if handshake {
+			sync.lock(&s._mutex)
+			s._handshakes -= 1
+			sync.unlock(&s._mutex)
+		}
 		net.close(socket)
 		return
 	}
+	conn.handshake = handshake
 	conn.server = s
 	conn.peer = peer
 	conn.task = {
@@ -1401,6 +1449,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	retained, ok := signal_api.retain(s._signal)
 	if !ok {
 		net.close(socket)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
@@ -1408,6 +1457,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	if register(s._runtime, &conn.task).kind != .None {
 		net.close(socket)
 		signal_api.release(&conn.signal)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
@@ -1417,6 +1467,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		// adopt closed the socket.
 		_ = unregister(s._runtime, &conn.task)
 		signal_api.release(&conn.signal)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
@@ -1428,6 +1479,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		_ = close(adopted)
 		_ = unregister(s._runtime, &conn.task)
 		signal_api.release(&conn.signal)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
@@ -1536,6 +1588,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			conn.phase = .Choose
 		case .Handshake:
 			if error := stream_drive(&conn.stream); error.kind != .None {
+				server_handshake_release(conn)
 				conn.phase = .Abort
 				continue
 			}
@@ -1547,6 +1600,9 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 				}
 				error = failed
 			}
+			// The handshake is over, passed or not: the slot is for handshakes
+			// in progress, not for the connection that follows.
+			server_handshake_release(conn)
 			if error.kind != .None {
 				conn.phase = .Abort
 				continue
@@ -1717,6 +1773,7 @@ server_connection_done :: proc(data: rawptr) {
 	stream_destroy(&conn.stream)
 	signal := conn.signal
 	allocator := s._allocator
+	server_handshake_release(conn)
 
 	sync.lock(&s._mutex)
 	for item, i in s._connections {

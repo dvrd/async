@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.9.1`. The sections down to the `v0.9.1` heading landed after it, so a consumer moving its pin from `v0.9.1` to the next release needs those.
 
+### A TLS handshake past the cap is closed at accept
+
+`Server_Config.max_handshakes` (zero: `SERVER_DEFAULT_HANDSHAKES`, 128; negative: off) is how many TCP TLS handshakes may be in progress. One more is closed as soon as it is accepted. The slot is reserved at accept and released when the handshake finishes or fails, so established connections do not hold it. Cleartext is not counted. HTTP/3 keeps the listener's own connection table (`LISTENER_CONNECTIONS`, 32 by default) and is not part of this count. **Hosts check:** a server that completes handshakes slowly will refuse a 129th TLS connection while 128 are still handshaking; pass `max_handshakes = -1` for the old behaviour. A fast handshake is unaffected.
+
 ### Accepted TCP sockets cap their send buffer
 
 The unified server asks for a 512 KiB send buffer on each TCP socket it keeps. Linux doubles that value and reports the socket writable only after about a third of it has drained, and an uncapped buffer grows until that third takes longer than the HTTP/1.1 write stall (5 s by default) while the peer is still reading. At 110 KiB/s the capped buffer wakes inside that stall. A peer slower than about 70 KiB/s can still exceed one wait, and a peer that stops is still cut when the window passes with nothing read. A failed request leaves the system's buffer and the connection is still served. **Hosts check:** the send buffer is about 1 MiB on Linux (the kernel doubles the 512 KiB request) and 512 KiB on other systems, unless the host's limit clamps it lower. Readers slower than about 70 KiB/s can still trip the default 5 s write stall.

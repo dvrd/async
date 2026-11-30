@@ -71,6 +71,88 @@ server_caps_an_accepted_sockets_send_buffer :: proc(t: ^testing.T) {
 	}
 }
 
+// A socket server_admit closed, or still open when the call returned it.
+server_socket_open :: proc(socket: net.TCP_Socket) -> bool {
+	return posix.fcntl(posix.FD(socket), .GETFD) >= 0
+}
+
+// One accepted socket, closed by the caller unless server_admit already did.
+server_accepted :: proc(t: ^testing.T) -> (net.TCP_Socket, bool) {
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	if !testing.expectf(t, listen_error == nil, "listen: %v", listen_error) {
+		return {}, false
+	}
+	defer net.close(listener)
+	endpoint, bound_error := net.bound_endpoint(listener)
+	if !testing.expect_value(t, bound_error, net.Socket_Info_Error.None) {
+		return {}, false
+	}
+	client, dial_error := net.dial_tcp({net.IP4_Loopback, endpoint.port})
+	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+		return {}, false
+	}
+	defer net.close(client)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	if !testing.expect_value(t, accept_error, net.Accept_Error.None) {
+		return {}, false
+	}
+
+	return accepted, true
+}
+
+// The handshake cap closes a TLS connection at accept once max_handshakes are
+// in progress, and gives the slot back when the connection is not started.
+// Cleartext does not take a slot.
+@(test)
+server_closes_a_handshake_past_the_cap :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._allocator = context.allocator
+	s._max = 1
+	s._config.max_handshakes = 1
+	s._config.tls = Accept_TLS_Config{}
+	s._handshakes = 1
+	past, ok := server_accepted(t)
+	if !ok {
+		return
+	}
+	server_admit(s, past)
+	if server_socket_open(past) {
+		net.close(past)
+		testing.expect(t, false, "a handshake past the cap was closed")
+	}
+	testing.expect_value(t, s._handshakes, 1)
+
+	s._handshakes = 0
+	taken: net.TCP_Socket
+	taken, ok = server_accepted(t)
+	if !ok {
+		return
+	}
+	// No signal: the connection is refused after the slot is reserved, and the
+	// reserve is given back.
+	server_admit(s, taken)
+	if server_socket_open(taken) {
+		net.close(taken)
+		testing.expect(t, false, "a handshake that was not started was closed")
+	}
+	testing.expect_value(t, s._handshakes, 0)
+
+	s._config.tls = {}
+	s._handshakes = 1
+	clear: net.TCP_Socket
+	clear, ok = server_accepted(t)
+	if !ok {
+		return
+	}
+	server_admit(s, clear)
+	if server_socket_open(clear) {
+		net.close(clear)
+		testing.expect(t, false, "cleartext was still refused, for want of a signal")
+	}
+	testing.expect_value(t, s._handshakes, 1)
+}
+
 // Defaults, the TLS that HTTP/3 needs, and the budget the HTTP/1.1 facade
 // takes from the server's.
 @(test)
@@ -90,6 +172,11 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	_, valid = server_config_resolve(nil, {quic_port = 70000})
 	testing.expect(t, !valid, "a port out of range")
 	testing.expect_value(t, resolved.max_connections_per_address, 0)
+	testing.expect_value(t, resolved.max_handshakes, SERVER_DEFAULT_HANDSHAKES)
+	resolved, valid = server_config_resolve(nil, {max_handshakes = -1})
+	testing.expect(t, valid && resolved.max_handshakes == -1, "a negative handshake cap is off")
+	resolved, valid = server_config_resolve(nil, {max_handshakes = 4})
+	testing.expect(t, valid && resolved.max_handshakes == 4, "an explicit handshake cap")
 	_, valid = server_config_resolve(nil, {max_connections_per_address = -1})
 	testing.expect(t, !valid, "a negative per-address limit")
 
