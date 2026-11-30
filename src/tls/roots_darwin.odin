@@ -9,9 +9,9 @@ import Sec "core:sys/darwin/Security"
 // A certificate this parser cannot represent is skipped. An explicit ca_file
 // never reaches this path.
 @(private)
-root_pool_load_darwin :: proc(pool: ^Root_Pool) -> Root_Error {
+root_pool_load_darwin :: proc(pool: ^Root_Pool) -> Error {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	if root_pool_load_anchor_certificates(pool) && pool.count > 0 {
 		return {}
@@ -20,7 +20,7 @@ root_pool_load_darwin :: proc(pool: ^Root_Pool) -> Root_Error {
 		return {}
 	}
 	if pool.count == 0 {
-		return {kind = .No_Certificates}
+		return .No_Certificates
 	}
 	return {}
 }
@@ -50,7 +50,7 @@ root_pool_consume_certificates :: proc(pool: ^Root_Pool, certificates: CF.ArrayR
 		pointer := CF.DataGetBytePtr(der)
 		if pointer != nil && length > 0 {
 			bytes := ([^]u8)(rawptr(pointer))[:length]
-			if root_pool_add_der(pool, bytes).kind == .None {
+			if root_pool_add_der(pool, bytes) == nil {
 				admitted = true
 			}
 		}

@@ -6,6 +6,106 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Package tls reports one error union
+
+`tls.Error` (`TLS_Error`) is the only error type of `shared:async/tls`, as `Error` is in the fork's `core:crypto/tls`, and every procedure of the package that reports an error returns it. The thirteen structs of the shape `{kind, cause...}` that the engine procedures returned are gone, and so are the twenty-odd enums behind them: a cause has one name in the package, in the enum of its area, and no member name appears in two of the package's enums.
+
+```odin
+Error :: union #shared_nil {
+	runtime.Allocator_Error, io.Error, net.TCP_Send_Error, net.TCP_Recv_Error, net.Dial_Error,
+	General_Error, Protocol_Error,
+	Client_Error, Hello_Error, Record_Error, Handshake_Error, Authentication_Error,
+	Root_Error, Server_Handshake_Error, IO_Error,
+	Credential_Error, Credential_Store_Error,
+	net.Network_Error, os.Error, x509.Error, pem.Error,
+}
+```
+
+The procedures of the facade return what they returned before, with the same values: `runtime.Allocator_Error`, `io.Error`, `net.TCP_Send_Error`, `net.TCP_Recv_Error`, `net.Dial_Error`, `General_Error` and `Protocol_Error`. The other variants are what the engine procedures (`engine_*`, `finished_encode`, `record_seal`, the server handshake's events) and the `result` of an `Async_Handshake_Operation` or a `Server_Async_Handshake_Operation` hold.
+
+| Old type | New |
+| --- | --- |
+| struct `Handshake_Error` + `Handshake_Error_Kind`, struct `Handshake_Keys_Error` + kind, `Key_Schedule_Error`, `Finished_Error`, struct `Quic_Secret_Error` + `Quic_Secret_Kind` | enum `Handshake_Error` |
+| struct `Client_Hello_Send_Error` + kind, struct `Server_Hello_Read_Error` + kind, `Server_Hello_Error`, `Client_Hello_Error` | enum `Hello_Error`; what `Client_Hello_Error` named is a `Client_Error` or `General_Error` |
+| `Record_Error`, struct `Record_Read_Error` + kind, struct `Handshake_Record_Read_Error` + kind, `Record_Protection_Error` | enum `Record_Error` |
+| struct `Authentication_Error` + kind, struct `TLS12_Authentication_Error` + kind | enum `Authentication_Error` |
+| struct `Root_Error` + `Root_Error_Kind` | enum `Root_Error` |
+| struct `IO_Error` + `IO_Error_Kind`, struct `Server_Async_Failure` + kind | enum `IO_Error` |
+| struct `Dial_Error` + `Dial_Error_Kind` | no type: `General_Error.Invalid_State`, a `Client_Error`, a `net.Dial_Error` or `General_Error.Name_Resolution_Failed`, or the handshake's error |
+| `Server_Handshake_Error` (the type of `server_handshake_*` results and of `Server_Handshake_Event.error`) | the same enum without the causes `General_Error` has; the procedures and the field are `Error` |
+
+A member that only said which field to read is gone, and the cause is the variant: `.Client_Hello_Failed`, `.Server_Hello_Failed`, `.Server_Flight_Read_Failed`, `.Finished_Failed`, `.Finished_Write_Failed`, `.Deadline_Failed`, `.Allocation_Failed` (`Handshake_Error`); `.Encode_Failed`, `.Write_Failed`; `.Record_Read_Failed`, `.Peer_Alert`; `.Header_Read_Failed`, `.Body_Read_Failed`, `.Decryption_Failed`; `.Derivation_Failed`; `.Certificate_Chain_Invalid`; `.Handshake_Failed`, `.Transport_Read_Failed`, `.Transport_Write_Failed`, `.Transport_Close_Failed`, `.Unexpected_EOF`, `.Encryption_Failed`; `.TCP_Dial_Failed`; `.Invalid_PEM`, `Root_Error`'s `.Allocation_Failed`; `.Handshake`, `.Record`, `.Transport` (`Server_Async_Failure`). A transport failure is a `net.Network_Error` (`Connection_Error.Peer_Closed` for an end of stream without close_notify), a certificate or chain an `x509.Error`, a bundle a `pem.Error`, a file an `os.Error`, an allocation a `runtime.Allocator_Error`, and an alert the peer sent a `Protocol_Error`.
+
+A member that moved or changed its name (old enum.member → new enum.member; a member not listed keeps its name in the area enum of the table above):
+
+| Old | New |
+| --- | --- |
+| every `Invalid_State` | `General_Error.Invalid_State`, except `Handshake_Keys_Error.Invalid_State` → `Handshake_Error.Key_Derivation_Failed` and the server's protected record without read keys → `Record_Error.No_Read_Keys` |
+| every `Destination_Undersized` | `General_Error.Destination_Undersized` (new member) |
+| `Client_Hello_Send_Error.Entropy_Unavailable`, `Server_Handshake_Error.Entropy_Unavailable` | `General_Error.Entropy_Unavailable` |
+| `Server_Handshake_Error.Invalid_Config`, `.Cancelled` | `General_Error.Invalid_Config`, `.Cancelled` |
+| `General_Error.Credential_Failed`, `Server_Handshake_Error.Credential_Failed`, `Server_Handshake_Error.Signing_Failed` | gone: a credential that could not be used is the `Credential_Error` or `Credential_Store_Error` the credential reported (`.Signing_Failed`, `.Key_Mismatch`, `.Invalid_Lease`, ...), also from the server handshake's facade |
+| `Server_Handshake_Error.Identity_Exhausted` | `Server_Handshake_Error.Event_Identity_Exhausted` (`Credential_Store_Error.Identity_Exhausted` is the store's) |
+| `Quic_Secret_Kind.Invalid_Input`, `Credential_Error.Invalid_Input`, `Credential_Store_Error.Invalid_Input` | `General_Error.Invalid_Input` (new member) |
+| `Credential_Store_Error.Invalid_Config`, `Credential_Error.Entropy_Unavailable` | `General_Error.Invalid_Config`, `General_Error.Entropy_Unavailable` |
+| `Credential_Error.Allocation_Failed` | `runtime.Allocator_Error.Out_Of_Memory` |
+| `Credential_Error.Not_Yet_Valid`, `.Expired` | `Credential_Error.Leaf_Not_Yet_Valid`, `.Leaf_Expired` (x509.Error has the old names) |
+| `Credential_Error.Unsupported_Signature_Scheme` | `Credential_Error.Unsupported_Signing_Scheme` (`Authentication_Error.Unsupported_Signature_Scheme` is the peer's) |
+| `Credential_Store_Error.Closed`, `.Empty` | `Credential_Store_Error.Store_Closed`, `.Store_Empty` (io.Error has the old names) |
+| `Server_Handshake_Error.Limit`, `Server_Async_Failure_Kind.Limit` | `General_Error.Limit_Exceeded` |
+| `Authentication_Error.Invalid_Trust_Roots` | `General_Error.Invalid_Trust_Roots` |
+| `Authentication_Error.Invalid_Server_Name` | `General_Error.Invalid_SNI_Hostname` |
+| `Client_Hello_Error.Invalid_Server_Name`, `.Invalid_ALPN`, `Quic_Secret_Kind.Invalid_ALPN` | `Client_Error.Invalid_Server_Name`, `Client_Error.Invalid_ALPN` |
+| `Handshake_Error_Kind.Invalid_ALPN` | `Handshake_Error.Unoffered_ALPN` |
+| `Handshake_Error_Kind.Unsupported_Extension` | `Handshake_Error.Unexpected_Extension` |
+| `Server_Hello_Error.Unsupported_Extension` | `Hello_Error.Unsolicited_Extension` |
+| `Server_Hello_Error.Unexpected_Handshake_Type` | `Hello_Error.Not_A_Server_Hello` |
+| `Server_Hello_Error.Duplicate_Extension`, `.Unsupported_Version` | `Hello_Error.Repeated_Extension`, `.Unsupported_TLS_Version` (x509.Error has the old names) |
+| `Server_Hello_Read_Error_Kind.Invalid_Change_Cipher_Spec`, `.Record_Boundary_Violation`, `.Invalid_Server_Hello` | `Hello_Error.Invalid_Compatibility_Record`, `.Server_Hello_Unaligned`, `.Server_Hello_Unreadable` |
+| `Server_Hello_Read_Error_Kind.Too_Many_Change_Cipher_Specs`, `.Interleaved_Record` | `Record_Error.Too_Many_Change_Cipher_Specs`, `.Interleaved_Record` |
+| `Truncated`, `Length_Mismatch`, `Message_Oversized` of `Server_Hello_Error`, `Server_Hello_Read_Error_Kind`, `Authentication_Error_Kind`, `TLS12_Authentication_Error_Kind` | `Handshake_Error.Truncated`, `.Length_Mismatch`, `.Message_Oversized` |
+| `Authentication_Error_Kind.Invalid_Certificate` | `Authentication_Error.Empty_Certificate` |
+| `Authentication_Error_Kind.Length_Mismatch` of a CertificateVerify (with `message_type`) | `Authentication_Error.Certificate_Verify_Length_Mismatch` |
+| `TLS12_Authentication_Error_Kind.Unexpected_Message` | `Authentication_Error.Unexpected_Handshake_Type` |
+| `TLS12_Authentication_Error_Kind.Invalid_Signature` | `Authentication_Error.Invalid_Signature` |
+| `Finished_Error.Invalid_Length`, `.Unexpected_Handshake_Type` | `Handshake_Error.Invalid_Finished_Length`, `.Not_A_Finished` |
+| `Quic_Secret_Kind.Malformed`, `.Unsupported`, `.Derivation_Failed`, `.Authentication_Failed`, `.Finished_Failed` | `Handshake_Error.Malformed_Message`, `.Unsupported_By_QUIC`, `.Key_Derivation_Failed`, `.Authentication_Failed`, the Finished's own cause |
+| `Handshake_Error.plaintext_alert` | `Handshake_Error.Extensions_Overrun` |
+| `Handshake_Error.upstream_alert` | the `Protocol_Error` itself |
+| `Record_Protection_Error.Authentication_Failed` | `Record_Error.Tag_Mismatch` |
+| `Record_Protection_Error.Record_Oversized`, `.Empty_Handshake`, `.Invalid_Alert_Length`, `.Invalid_Legacy_Version` | `Record_Error.Ciphertext_Oversized`, `.Empty_Inner_Handshake`, `.Invalid_Inner_Alert_Length`, `.Invalid_Record_Version` |
+| `Handshake_Record_Read_Error_Kind.Invalid_Change_Cipher_Spec` + `record = .Invalid_Change_Cipher_Spec_Length` | `Record_Error.Flight_Change_Cipher_Spec_Length` |
+| `Handshake_Record_Read_Error_Kind.Unexpected_Content_Type` with `content_type = .Alert` | `Record_Error.Unprotected_Alert` |
+| `IO_Error_Kind.Encryption_Failed` and `Handshake_Error_Kind.Finished_Write_Failed` with `protection` | `Record_Error.Seal_Failed` (`record_seal` itself still names the cause) |
+| `IO_Error_Kind.EOF` | `Protocol_Error.Close_Notify` |
+| `IO_Error_Kind.Closed`, `.No_Progress` | `io.Error.Closed`, `io.Error.No_Progress` |
+| `IO_Error_Kind.Invalid_Record` | `Record_Error.Invalid_Alert_Length` |
+| `IO_Error_Kind.Unexpected_Content_Type`, `.Interleaved_Record`, `.Record_Boundary_Violation` | the same members of `Record_Error` |
+| `Server_Async_Failure_Kind.Handshake` without `engine`, `.Post_Handshake` | `IO_Error.Handshake_Timeout`, `IO_Error.Invalid_Post_Handshake` |
+| `Server_Handshake_Error.Malformed`, `.Unsupported`, `.Allocation_Failed`, `.No_Application_Protocol` | `Handshake_Error.Malformed_Message`, `Server_Handshake_Error.Unsupported_Offer`, `.Allocation_Refused`, `.No_Common_Protocol` |
+
+How code that read one of the structs or enums changes:
+
+| Old | New |
+| --- | --- |
+| `e.kind != .None`, `e != .None` (a `Server_Handshake_Error`, a `Finished_Error`, ...) | `e != nil` |
+| `e.kind == .Malformed_Message`, `e == Finished_Error.Verification_Failed` | `e == .Malformed_Message`, `e == .Verification_Failed`: no enum is needed |
+| `e.kind == .Authentication_Failed && e.authentication.kind == .Invalid_Signature` | `e == .Invalid_Signature` |
+| `e.kind == .Transport_Write_Failed`, then `e.transport` | `cause, lost := e.(net.Network_Error)` |
+| `e.kind == .Peer_Alert`, then `e.alert_level`, `e.alert_description` | `alert, alerted := e.(tls.Protocol_Error)`: the member is the alert. A level that is neither warning nor fatal is `.Decode_Error`, a description without a member `.Internal_Error`. A `Conn` whose handshake ended on the peer's alert has `peer_alerted` set |
+| `e.written`, `e.received`, `e.transferred`, `e.wire_transferred` | a result of the procedure that wrote or read the record (`written, err := client_hello_send(conn)`); the transport operation's `result.count` on an `Async_Conn` or `Server_Async_Conn` |
+| `IO_Error{kind = .Handshake_Failed, handshake = h}` | `h` itself: a transfer that ran the handshake fails with the handshake's error, which is also `Conn.handshake_error` |
+| `encode_error == .None` after `tls.finished_encode` | `encode_error == nil` |
+
+The root aliases the eight areas: `TLS_Client_Error`, `TLS_Hello_Error`, `TLS_Record_Error`, `TLS_Handshake_Error`, `TLS_Authentication_Error`, `TLS_Root_Error`, `TLS_Server_Handshake_Error` and `TLS_IO_Error`. Those enums are public. No root name is removed, and `TLS_Error` keeps its name in every signature and failure report. `General_Error` (`TLS_General_Error`) gains `Destination_Undersized` and `Invalid_Input` and loses `Credential_Failed`. The credential enums are the ones of the section "The capsules report a union of causes" below, with the member changes of the table above.
+
+**Hosts check**: the values a host sees do not change; three things in its source can.
+
+- A `switch cause in err` over a `TLS_Error` that lists every variant no longer does: surf's `tls_failure` (`src/types.odin:542`) is one. Make it `#partial` (the facade still returns only the seven variants it handles) or add a default.
+- A `switch` over every member of `TLS_General_Error` needs cases for `.Destination_Undersized` and `.Invalid_Input` and loses `.Credential_Failed`: surf's `tls_general_failure` (`src/types.odin`, after `tls_failure`) is one. The facade does not return `.Destination_Undersized`; where it returned `.Credential_Failed` it returns the `Credential_Error` or `Credential_Store_Error`, which `error_from_tls` still makes `.Invalid_Config` (a closed, busy or full store is `.Closed`, `.Wrong_Phase`, `.Capacity`).
+- `err == .Cancelled` against a `TLS_Error` names no enum, because `net.Connection_Error` has the member too: write `tls.General_Error.Cancelled`. Every other member of `General_Error` and every alert compares unqualified (`err == .Invalid_State`, `err == .Close_Notify`).
+
+Neither host names one of the removed types, calls `finished_encode` or reads a `server_handshake_*` result as an enum: Saba and surf import `shared:async/tls` for the facade (`Conn`, `Config`, the credential store, trust roots) and read `TLS_Error`, `TLS_General_Error` and `tls.Protocol_Error`.
 ### The HTTP/2 and HTTP/3 engines report a union of causes
 
 `shared:async/http/v2` and `shared:async/http/v3` reported every failure as a struct whose `kind` said which other field to read (`{kind, scope, code, stream_id, allocation, budget}` and `{kind, scope, code}`). Each is now a union, as in Odin's own packages: the variant says where the error came from and its value says what. The conditions are the ones reported before; only the way to read them changes. Whom an error ends (the stream or the connection) is not a cause, so `Error_Scope` travels beside the `Error` instead of inside it. The root's facades (`h2_*`, `h3_*`, `server_*`, `client_*`) return the root `Error` as before; `H2_Failure.engine` keeps its name and holds the union.
@@ -89,7 +189,7 @@ Odin's own packages report an error as a union of cause enums, one union per pac
 | `websocket.Message_Error {kind, allocation}` (root `WS_Message_Error`), the type of `WS_Close.message` | `websocket.Error :: union #shared_nil {Message_Error, mem.Allocator_Error}` (root `WS_Error`, new), returned by `message_prepare`, `message_finish`, `message_deliver` and `message_validate` |
 | `websocket.Message_Error_Kind` | `websocket.Message_Error`, an enum (root `WS_Message_Error`), without `Allocation_Failed` |
 | `compress.Brotli_Any_Error` | `compress.Error`; its variants, `Brotli_Error` among them, are unchanged |
-| `tls.Credential_Fault` | `tls.Credential_Error`, the enum of what is wrong with a chain or key (root `Credential_Error`); members unchanged |
+| `tls.Credential_Fault` | `tls.Credential_Error`, the enum of what is wrong with a chain or key (root `Credential_Error`); for its members see "Package tls reports one error union" |
 | `tls.Credential_Error {kind, credential, allocation}` (root `Credential_Error`) | `tls.Error` (root `TLS_Error`), which gains the variants `Credential_Error` and `Credential_Store_Error`. Every `credential_*`, `credential_store_*` and `credential_lease_*` procedure that returned `Credential_Fault` or the struct returns `tls.Error`, and so do the root's `credential_store_from_pem` and `credential_store_destroy` |
 | `tls.Credential_Error_Kind` | `tls.Credential_Store_Error` (root `Credential_Store_Error`, new), without `Credential_Failed` and `Allocation_Failed` |
 
@@ -101,13 +201,13 @@ How a consumer rewrites its code:
 | --- | --- |
 | `e.kind != .None`, `e.kind == .None` | `e != nil`, `e == nil` |
 | `e.kind == .X`, `expect_value(t, e.kind, .X)` | `e == .X`, `expect_value(t, e, .X)` |
-| the same when two variants of the union have a member `X` (the compiler says "Invalid type ... for implicit selector expression") | `e == budget.Allocator_Error.Overflow`, `e == tls.Credential_Store_Error.Invalid_Input`: name the enum |
+| the same when two variants of the union have a member `X` (the compiler says "Invalid type ... for implicit selector expression") | `e == budget.Allocator_Error.Overflow`: name the enum. No two enums of `tls` share a member |
 | `return {kind = .X}`, `Http_Error{kind = .X}` | `return .X`, `Http_General_Error.X` |
 | `switch e.kind { case .X: ... }` | `switch cause in e { case http.General_Error: switch cause { case .X: ... }; case mem.Allocator_Error: ... }` |
 | `e.kind == .Allocation_Failed`, `e.allocation` | `allocation, failed := e.(mem.Allocator_Error)` |
 | `budget`: `e.kind == .Budget_Rejected`, `e.budget` | `refusal, refused := e.(budget.Scope_Error)` |
 | `budget`: `e.kind == .Backing_Failed` (from `deallocate` or `resize`) | `e.(mem.Allocator_Error)`: the backing allocator's error, as for a failed allocation |
-| store: `e.kind == .Credential_Failed`, `e.credential == .Expired` | `_, bad := e.(tls.Credential_Error)`, `e == .Expired` |
+| store: `e.kind == .Credential_Failed`, `e.credential == .Expired` | `_, bad := e.(tls.Credential_Error)`, `e == .Leaf_Expired` |
 | `x: budget.Error`, `async.Budget_Error` holding a scope's reason | `budget.Scope_Error`, `async.Budget_Scope_Error` |
 
 What a union cannot say, and what replaces it:

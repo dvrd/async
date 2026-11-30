@@ -1,6 +1,7 @@
 package tls
 
 import "base:runtime"
+import "core:crypto/x509"
 import "core:io"
 import "core:net"
 import "core:testing"
@@ -10,127 +11,130 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 	refused := net.Network_Error(net.TCP_Send_Error.Connection_Closed)
 	reset := net.Network_Error(net.TCP_Recv_Error.Connection_Closed)
 
-	Handshake_Case :: struct {
-		failure:  Handshake_Error,
+	Case :: struct {
+		failure:  Error,
 		expected: Error,
 	}
-	handshakes := [?]Handshake_Case {
-		{{kind = .Client_Hello_Failed, client_hello = {kind = .Entropy_Unavailable}}, General_Error.Failed_Key_Share_Generation},
-		{{kind = .Client_Hello_Failed, client_hello = {kind = .Write_Failed, transport = refused}}, net.TCP_Send_Error.Connection_Closed},
+	handshakes := [?]Case {
+		{General_Error.Entropy_Unavailable, General_Error.Failed_Key_Share_Generation},
+		// A ClientHello or a Finished that could not be written.
+		{refused, net.TCP_Send_Error.Connection_Closed},
 		// The peer's alert keeps its meaning before the ServerHello.
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 40}}, Protocol_Error.Handshake_Failure},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 120}}, Protocol_Error.No_Application_Protocol},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Too_Many_Change_Cipher_Specs}}, Protocol_Error.Unexpected_Message},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {kind = .Invalid_Header, record = .Record_Oversized}}}, Protocol_Error.Record_Overflow},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {kind = .Invalid_Header, record = .Unknown_Content_Type}}}, Protocol_Error.Unexpected_Message},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {transport = reset}}}, net.TCP_Recv_Error.Connection_Closed},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {transport = net.Connection_Error.Peer_Closed}}}, net.TCP_Recv_Error.Connection_Closed},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Invalid_Legacy_Version}}, Protocol_Error.Protocol_Version},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Unsupported_Version}}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Missing_Supported_Versions}}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Session_ID_Mismatch}}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Hello_Retry_Unsupported}}, Protocol_Error.Unexpected_Message},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Unsupported_Extension}}, Protocol_Error.Unsupported_Extension},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Unoffered_Group}}, Protocol_Error.General_Error},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Key_Share_Size_Mismatch}}, Protocol_Error.General_Error},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Invalid_Key_Share_Length}}, Protocol_Error.Decode_Error},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Unoffered_Cipher}}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Truncated}}, Protocol_Error.Decode_Error},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Missing_Key_Share}}, Protocol_Error.Missing_Extension},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Key_Share}}, Protocol_Error.General_Error},
-		{{kind = .Key_Derivation_Failed}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Decryption_Failed}}, Protocol_Error.Bad_Record_Mac},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Decryption_Failed, protection = .Ciphertext_Too_Short}}, Protocol_Error.Decode_Error},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Decryption_Failed, protection = .Empty_Handshake}}, Protocol_Error.Unexpected_Message},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Invalid_Header, record = .Record_Oversized}}, Protocol_Error.Record_Overflow},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Too_Many_Change_Cipher_Specs}}, Protocol_Error.Unexpected_Message},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Invalid_Change_Cipher_Spec}}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Invalid_Change_Cipher_Spec, record = .Invalid_Change_Cipher_Spec_Length}}, Protocol_Error.Decode_Error},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Peer_Alert, alert_level = 2, alert_description = 80}}, Protocol_Error.Internal_Error},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Body_Read_Failed, transport = reset}}, net.TCP_Recv_Error.Connection_Closed},
-		{{kind = .Unexpected_Handshake_Message}, Protocol_Error.Unexpected_Message},
-		{{kind = .Malformed_Message}, Protocol_Error.Decode_Error},
-		{{kind = .Unsupported_Extension}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Invalid_ALPN}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Client_Authentication_Unsupported}, Protocol_Error.Unexpected_Message},
-		{{kind = .Authentication_Failed, authentication = {kind = .Certificate_Chain_Invalid, x509 = .Expired}}, Protocol_Error.Certificate_Expired},
-		{{kind = .Authentication_Failed, authentication = {kind = .Certificate_Chain_Invalid, x509 = .Signature_Invalid}}, Protocol_Error.Certificate_Expired},
-		{{kind = .Authentication_Failed, authentication = {kind = .Certificate_Chain_Invalid, x509 = .Unknown_Authority}}, Protocol_Error.Unknown_Ca},
-		{{kind = .Authentication_Failed, authentication = {kind = .Certificate_Chain_Invalid, x509 = .Incompatible_Usage}}, Protocol_Error.Certificate_Unknown},
-		{{kind = .Authentication_Failed, authentication = {kind = .Certificate_Chain_Invalid, x509 = .Hostname_Mismatch}}, Protocol_Error.Bad_Certificate},
-		{{kind = .Authentication_Failed, authentication = {kind = .Invalid_Certificate}}, Protocol_Error.Bad_Certificate},
-		{{kind = .Authentication_Failed, authentication = {kind = .Empty_Certificate_List}}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Authentication_Failed, authentication = {kind = .Unsupported_Certificate_Extension}}, Protocol_Error.Illegal_Parameter},
-		{{kind = .Authentication_Failed, authentication = {kind = .Invalid_Signature}}, Protocol_Error.Decrypt_Error},
-		{{kind = .Authentication_Failed, authentication = {kind = .Unsupported_Signature_Scheme}}, Protocol_Error.Decrypt_Error},
-		{{kind = .Finished_Failed, finished = .Verification_Failed}, Protocol_Error.Decrypt_Error},
-		{{kind = .Finished_Write_Failed, transport = refused}, net.TCP_Send_Error.Connection_Closed},
-		{{kind = .Allocation_Failed, allocation = .Out_Of_Memory}, runtime.Allocator_Error.Out_Of_Memory},
+		{peer_alert_error(2, 40), Protocol_Error.Handshake_Failure},
+		{peer_alert_error(2, 120), Protocol_Error.No_Application_Protocol},
+		{peer_alert_error(2, 80), Protocol_Error.Internal_Error},
+		{Record_Error.Too_Many_Change_Cipher_Specs, Protocol_Error.Unexpected_Message},
+		// The header of a record, before the ServerHello or inside the flight.
+		{Record_Error.Record_Oversized, Protocol_Error.Record_Overflow},
+		{Record_Error.Unknown_Content_Type, Protocol_Error.Unexpected_Message},
+		// A read that failed, of the ServerHello or of the flight.
+		{reset, net.TCP_Recv_Error.Connection_Closed},
+		{net.Network_Error(net.Connection_Error.Peer_Closed), net.TCP_Recv_Error.Connection_Closed},
+		{Hello_Error.Invalid_Legacy_Version, Protocol_Error.Protocol_Version},
+		{Hello_Error.Unsupported_TLS_Version, Protocol_Error.Illegal_Parameter},
+		{Hello_Error.Missing_Supported_Versions, Protocol_Error.Illegal_Parameter},
+		{Hello_Error.Session_ID_Mismatch, Protocol_Error.Illegal_Parameter},
+		{Hello_Error.Hello_Retry_Unsupported, Protocol_Error.Unexpected_Message},
+		{Hello_Error.Unsolicited_Extension, Protocol_Error.Unsupported_Extension},
+		{Hello_Error.Unoffered_Group, Protocol_Error.General_Error},
+		{Hello_Error.Key_Share_Size_Mismatch, Protocol_Error.General_Error},
+		{Hello_Error.Invalid_Key_Share_Length, Protocol_Error.Decode_Error},
+		{Hello_Error.Unoffered_Cipher, Protocol_Error.Illegal_Parameter},
+		{Handshake_Error.Truncated, Protocol_Error.Decode_Error},
+		{Hello_Error.Missing_Key_Share, Protocol_Error.Missing_Extension},
+		{Hello_Error.Invalid_Key_Share, Protocol_Error.General_Error},
+		{Handshake_Error.Key_Derivation_Failed, Protocol_Error.Illegal_Parameter},
+		// A record of the flight that could not be opened.
+		{Record_Error.Tag_Mismatch, Protocol_Error.Bad_Record_Mac},
+		{Record_Error.Ciphertext_Too_Short, Protocol_Error.Decode_Error},
+		{Record_Error.Empty_Inner_Handshake, Protocol_Error.Unexpected_Message},
+		{Record_Error.Too_Many_Change_Cipher_Specs, Protocol_Error.Unexpected_Message},
+		{Record_Error.Invalid_Change_Cipher_Spec, Protocol_Error.Illegal_Parameter},
+		{Record_Error.Flight_Change_Cipher_Spec_Length, Protocol_Error.Decode_Error},
+		{Handshake_Error.Unexpected_Handshake_Message, Protocol_Error.Unexpected_Message},
+		{Handshake_Error.Malformed_Message, Protocol_Error.Decode_Error},
+		{Handshake_Error.Unexpected_Extension, Protocol_Error.Illegal_Parameter},
+		{Handshake_Error.Unoffered_ALPN, Protocol_Error.Illegal_Parameter},
+		{Handshake_Error.Client_Authentication_Unsupported, Protocol_Error.Unexpected_Message},
+		// A chain that did not verify.
+		{x509.Error.Expired, Protocol_Error.Certificate_Expired},
+		{x509.Error.Signature_Invalid, Protocol_Error.Certificate_Expired},
+		{x509.Error.Unknown_Authority, Protocol_Error.Unknown_Ca},
+		{x509.Error.Incompatible_Usage, Protocol_Error.Certificate_Unknown},
+		{x509.Error.Hostname_Mismatch, Protocol_Error.Bad_Certificate},
+		{Authentication_Error.Empty_Certificate, Protocol_Error.Bad_Certificate},
+		{Authentication_Error.Empty_Certificate_List, Protocol_Error.Illegal_Parameter},
+		{Authentication_Error.Unsupported_Certificate_Extension, Protocol_Error.Illegal_Parameter},
+		{Authentication_Error.Invalid_Signature, Protocol_Error.Decrypt_Error},
+		{Authentication_Error.Unsupported_Signature_Scheme, Protocol_Error.Decrypt_Error},
+		{Handshake_Error.Verification_Failed, Protocol_Error.Decrypt_Error},
+		{runtime.Allocator_Error.Out_Of_Memory, runtime.Allocator_Error.Out_Of_Memory},
 	}
 	for entry in handshakes {
-		testing.expectf(t, socket_handshake_error(entry.failure) == entry.expected, "%v/%v: %v", entry.failure.kind, entry.expected, socket_handshake_error(entry.failure))
+		testing.expectf(t, socket_handshake_error(entry.failure) == entry.expected, "%v/%v: %v", entry.failure, entry.expected, socket_handshake_error(entry.failure))
 	}
 
-	IO_Case :: struct {
-		failure:  IO_Error,
-		expected: Error,
-	}
-	transfers := [?]IO_Case {
-		{{kind = .EOF}, Protocol_Error.Close_Notify},
-		{{kind = .Closed}, io.Error.Closed},
-		{{kind = .Unexpected_EOF, transport = net.Connection_Error.Peer_Closed}, net.TCP_Recv_Error.Connection_Closed},
-		{{kind = .Transport_Read_Failed, transport = reset}, net.TCP_Recv_Error.Connection_Closed},
-		{{kind = .Transport_Write_Failed, transport = refused}, net.TCP_Send_Error.Connection_Closed},
-		{{kind = .Peer_Alert, alert_level = 2, alert_description = 20}, Protocol_Error.Bad_Record_Mac},
-		{{kind = .Peer_Alert, alert_level = 2, alert_description = 80}, Protocol_Error.Internal_Error},
-		{{kind = .Peer_Alert, alert_level = 9, alert_description = 80}, Protocol_Error.Decode_Error},
-		{{kind = .Decryption_Failed}, Protocol_Error.Bad_Record_Mac},
-		{{kind = .Invalid_Record, record = .Record_Oversized}, Protocol_Error.Record_Overflow},
-		{{kind = .Invalid_Record, record = .Unknown_Content_Type}, Protocol_Error.Unexpected_Message},
-		{{kind = .Record_Boundary_Violation}, Protocol_Error.Decode_Error},
-		{{kind = .No_Progress}, io.Error.No_Progress},
-		{{kind = .Unexpected_Content_Type}, Protocol_Error.Unexpected_Message},
-		{{kind = .Invalid_Post_Handshake}, Protocol_Error.Decode_Error},
+	transfers := [?]Case {
+		{Protocol_Error.Close_Notify, Protocol_Error.Close_Notify},
+		{io.Error.Closed, io.Error.Closed},
+		// An end of stream without close_notify.
+		{net.Network_Error(net.Connection_Error.Peer_Closed), net.TCP_Recv_Error.Connection_Closed},
+		{reset, net.TCP_Recv_Error.Connection_Closed},
+		{refused, net.TCP_Send_Error.Connection_Closed},
+		{peer_alert_error(2, 20), Protocol_Error.Bad_Record_Mac},
+		{peer_alert_error(2, 80), Protocol_Error.Internal_Error},
+		{peer_alert_error(9, 80), Protocol_Error.Decode_Error},
+		{Record_Error.Tag_Mismatch, Protocol_Error.Bad_Record_Mac},
+		{Record_Error.Record_Oversized, Protocol_Error.Record_Overflow},
+		{Record_Error.Unknown_Content_Type, Protocol_Error.Unexpected_Message},
+		{Record_Error.Record_Boundary_Violation, Protocol_Error.Decode_Error},
+		{io.Error.No_Progress, io.Error.No_Progress},
+		{Record_Error.Unexpected_Content_Type, Protocol_Error.Unexpected_Message},
+		{IO_Error.Invalid_Post_Handshake, Protocol_Error.Decode_Error},
 	}
 	for entry in transfers {
-		testing.expectf(t, socket_io_error(entry.failure) == entry.expected, "%v/%v: %v", entry.failure.kind, entry.expected, socket_io_error(entry.failure))
+		testing.expectf(t, socket_io_error(entry.failure) == entry.expected, "%v/%v: %v", entry.failure, entry.expected, socket_io_error(entry.failure))
 	}
 
 
 	// The alert that goes with each failure: the error's own, except where
 	// upstream sends none or another.
 	Alert_Case :: struct {
-		failure:   Handshake_Error,
+		failure:   Error,
 		alert:     Alert_Description,
 		plaintext: bool,
 		send:      bool,
+		// The failure is an alert the peer sent (Conn.peer_alerted).
+		received:  bool,
 	}
 	alerts := [?]Alert_Case {
-		{{kind = .Client_Hello_Failed, client_hello = {kind = .Write_Failed, transport = refused}}, {}, false, false},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Record_Read_Failed, record = {transport = reset}}}, {}, false, false},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Peer_Alert, alert_level = 2, alert_description = 40}}, {}, false, false},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Server_Hello, decode = .Hello_Retry_Unsupported}}, .Unexpected_Message, false, true},
-		{{kind = .Server_Hello_Failed, server_hello = {kind = .Invalid_Key_Share}}, .General_Error, false, true},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Body_Read_Failed, transport = reset}}, {}, false, false},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Peer_Alert, alert_level = 2, alert_description = 80}}, {}, false, false},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Unexpected_Content_Type, content_type = .Alert}}, {}, false, false},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Unexpected_Content_Type, content_type = .Handshake}}, .Unexpected_Message, false, true},
-		{{kind = .Server_Flight_Read_Failed, record = {kind = .Decryption_Failed}}, .Bad_Record_Mac, false, true},
-		{{kind = .Malformed_Message}, .Decode_Error, false, true},
-		{{kind = .Malformed_Message, plaintext_alert = true}, .Decode_Error, true, true},
-		{{kind = .Unsupported_Extension}, .Illegal_Parameter, false, true},
-		{{kind = .Authentication_Failed, authentication = {kind = .Certificate_Chain_Invalid, x509 = .Unknown_Authority}}, .Unknown_Ca, false, true},
-		{{kind = .Authentication_Failed, authentication = {kind = .Certificate_Chain_Invalid, x509 = .Expired}}, .Certificate_Expired, false, true},
-		{{kind = .Authentication_Failed, authentication = {kind = .Length_Mismatch}}, .Decode_Error, false, true},
-		{{kind = .Authentication_Failed, authentication = {kind = .Length_Mismatch}, message_type = u8(Handshake_Type.Certificate_Verify)}, .Decrypt_Error, false, true},
-		{{kind = .Finished_Failed, finished = .Verification_Failed}, .Decrypt_Error, false, true},
-		{{kind = .Finished_Write_Failed, transport = refused}, {}, false, false},
-		{{kind = .Allocation_Failed, allocation = .Out_Of_Memory}, .Internal_Error, false, true},
+		// A lost connection, in any step.
+		{refused, {}, false, false, false},
+		{reset, {}, false, false, false},
+		// The peer's alert, before the ServerHello or inside the flight.
+		{peer_alert_error(2, 40), {}, false, false, true},
+		{peer_alert_error(2, 80), {}, false, false, true},
+		{Hello_Error.Hello_Retry_Unsupported, .Unexpected_Message, false, true, false},
+		{Hello_Error.Invalid_Key_Share, .General_Error, false, true, false},
+		{Record_Error.Unprotected_Alert, {}, false, false, false},
+		{Record_Error.Unexpected_Content_Type, .Unexpected_Message, false, true, false},
+		{Record_Error.Tag_Mismatch, .Bad_Record_Mac, false, true, false},
+		{Handshake_Error.Malformed_Message, .Decode_Error, false, true, false},
+		{Handshake_Error.Extensions_Overrun, .Decode_Error, true, true, false},
+		{Handshake_Error.Unexpected_Extension, .Illegal_Parameter, false, true, false},
+		{x509.Error.Unknown_Authority, .Unknown_Ca, false, true, false},
+		{x509.Error.Expired, .Certificate_Expired, false, true, false},
+		{Handshake_Error.Length_Mismatch, .Decode_Error, false, true, false},
+		{Authentication_Error.Certificate_Verify_Length_Mismatch, .Decrypt_Error, false, true, false},
+		{Handshake_Error.Verification_Failed, .Decrypt_Error, false, true, false},
+		{runtime.Allocator_Error.Out_Of_Memory, .Internal_Error, false, true, false},
 	}
 	for entry in alerts {
-		alert, plaintext, send := socket_handshake_alert(entry.failure)
+		alert, plaintext, send := socket_handshake_alert(entry.failure, entry.received)
 		testing.expectf(t, send == entry.send && plaintext == entry.plaintext && (!send || alert == entry.alert), "%v: %v %v %v", entry.failure, alert, plaintext, send)
 	}
+	// The error of a CertificateVerify whose lengths disagree stays a decode error.
+	testing.expect_value(t, socket_handshake_error(.Certificate_Verify_Length_Mismatch), Error(Protocol_Error.Decode_Error))
 }
 
 @(test)
@@ -143,7 +147,7 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 
 	Case :: struct {
 		extensions: []u8,
-		kind:       Handshake_Error_Kind,
+		failure:    Error,
 		expected:   Error,
 		plaintext:  bool,
 	}
@@ -151,53 +155,56 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 	// EncryptedExtensions, for the name "localhost" and an offer of h2.
 	offers := [?]string{"h2"}
 	encrypted := [?]Case {
-		{{}, .None, nil, false},
-		{{0, 0, 0, 0}, .None, nil, false},
-		{{0, 16, 0, 5, 0, 3, 2, 'h', '2'}, .None, nil, false},
-		{{0, 0, 0, 0, 0, 0, 0, 0}, .Unsupported_Extension, Protocol_Error.Illegal_Parameter, false},
-		{{0, 0, 0, 1, 0}, .Unsupported_Extension, Protocol_Error.Illegal_Parameter, false},
+		{{}, nil, nil, false},
+		{{0, 0, 0, 0}, nil, nil, false},
+		{{0, 16, 0, 5, 0, 3, 2, 'h', '2'}, nil, nil, false},
+		{{0, 0, 0, 0, 0, 0, 0, 0}, .Unexpected_Extension, Protocol_Error.Illegal_Parameter, false},
+		{{0, 0, 0, 1, 0}, .Unexpected_Extension, Protocol_Error.Illegal_Parameter, false},
 		// supported_groups is legal there, and upstream refuses it.
-		{{0, 10, 0, 4, 0, 2, 0, 29}, .Unsupported_Extension, Protocol_Error.Illegal_Parameter, false},
-		{{0, 16, 0, 5, 0, 3, 2, 'h', '3'}, .Invalid_ALPN, Protocol_Error.Illegal_Parameter, false},
+		{{0, 10, 0, 4, 0, 2, 0, 29}, .Unexpected_Extension, Protocol_Error.Illegal_Parameter, false},
+		{{0, 16, 0, 5, 0, 3, 2, 'h', '3'}, .Unoffered_ALPN, Protocol_Error.Illegal_Parameter, false},
 		{{0, 16, 0, 2, 0, 0}, .Malformed_Message, Protocol_Error.Decode_Error, false},
-		{{0, 16, 0, 9, 0, 3, 2, 'h', '2'}, .Malformed_Message, Protocol_Error.Decode_Error, true},
+		{{0, 16, 0, 9, 0, 3, 2, 'h', '2'}, .Extensions_Overrun, Protocol_Error.Decode_Error, true},
 		{{0, 0, 0}, .Malformed_Message, Protocol_Error.Decode_Error, false},
 	}
 	message: [64]u8
 	for entry in encrypted {
 		size := socket_test_message(message[:], .Encrypted_Extensions, nil, entry.extensions)
 		got := socket_encrypted_extensions_check(message[:size], "localhost", offers[:])
-		testing.expectf(t, got.kind == entry.kind && got.plaintext_alert == entry.plaintext, "%v: %v", entry.extensions, got)
+		_, plaintext, _ := socket_handshake_alert(got)
+		testing.expectf(t, got == entry.failure && plaintext == entry.plaintext, "%v: %v", entry.extensions, got)
 		testing.expectf(t, socket_handshake_error(got) == entry.expected, "%v: %v", entry.extensions, socket_handshake_error(got))
 	}
 
 	// CertificateRequest.
+	// Where upstream names an alert for a failure of its own checks, that alert
+	// is the failure.
 	requests := [?]Case {
-		{{0, 13, 0, 4, 0, 2, 8, 7}, .None, nil, false},
-		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 47, 0, 0, 119, 119, 0, 0, 119, 119, 0, 0}, .None, nil, false},
-		{{}, .Malformed_Message, Protocol_Error.Missing_Extension, false},
-		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 13, 0, 4, 0, 2, 8, 7}, .Malformed_Message, Protocol_Error.Missing_Extension, false},
-		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 5, 0, 0, 0, 5, 0, 0}, .Malformed_Message, Protocol_Error.Illegal_Parameter, false},
-		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 10, 0, 0}, .Unsupported_Extension, Protocol_Error.Unsupported_Extension, false},
+		{{0, 13, 0, 4, 0, 2, 8, 7}, nil, nil, false},
+		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 47, 0, 0, 119, 119, 0, 0, 119, 119, 0, 0}, nil, nil, false},
+		{{}, Protocol_Error.Missing_Extension, Protocol_Error.Missing_Extension, false},
+		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 13, 0, 4, 0, 2, 8, 7}, Protocol_Error.Missing_Extension, Protocol_Error.Missing_Extension, false},
+		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 5, 0, 0, 0, 5, 0, 0}, Protocol_Error.Illegal_Parameter, Protocol_Error.Illegal_Parameter, false},
+		{{0, 13, 0, 4, 0, 2, 8, 7, 0, 10, 0, 0}, Protocol_Error.Unsupported_Extension, Protocol_Error.Unsupported_Extension, false},
 		{{0, 13, 0, 3, 0, 1, 8}, .Malformed_Message, Protocol_Error.Decode_Error, false},
 		{{0, 13, 0, 4, 0, 2, 8, 7, 0}, .Malformed_Message, Protocol_Error.Decode_Error, false},
 	}
 	for entry in requests {
 		size := socket_test_message(message[:], .Certificate_Request, {0}, entry.extensions)
 		got := socket_certificate_request_check(message[:size])
-		testing.expectf(t, got.kind == entry.kind, "%v: %v", entry.extensions, got)
+		testing.expectf(t, got == entry.failure, "%v: %v", entry.extensions, got)
 		testing.expectf(t, socket_handshake_error(got) == entry.expected, "%v: %v", entry.extensions, socket_handshake_error(got))
 	}
 
 	// A request context is accepted and comes back in the client's Certificate,
 	// as upstream's client sends it.
 	size := socket_test_message(message[:], .Certificate_Request, {3, 7, 8, 9}, {0, 13, 0, 4, 0, 2, 8, 7})
-	testing.expect_value(t, socket_certificate_request_check(message[:size]).kind, Handshake_Error_Kind.None)
+	testing.expect_value(t, socket_certificate_request_check(message[:size]), nil)
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
 	flight, flight_error := client_authentication_flight(nil, nil, &transcript, context.allocator, nil, {7, 8, 9})
 	defer delete(flight)
-	testing.expect_value(t, flight_error.kind, Handshake_Error_Kind.None)
+	testing.expect_value(t, flight_error, nil)
 	expected := [?]u8{11, 0, 0, 7, 3, 7, 8, 9, 0, 0, 0}
 	testing.expectf(t, len(flight) == len(expected) && flight[4] == 3 && flight[7] == 9 && flight[3] == 7, "%v", flight)
 	for b, i in expected {

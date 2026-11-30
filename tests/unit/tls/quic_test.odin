@@ -85,67 +85,71 @@ quic_early_packet_keys_need_a_policy_and_an_offer :: proc(t: ^testing.T) {
 @(test)
 quic_secret_errors_map_to_the_package_error :: proc(t: ^testing.T) {
 	Case :: struct {
-		kind: Quic_Secret_Kind,
-		want: Error,
+		cause: Error,
+		want:  Error,
 	}
 	cases := [?]Case {
-		{.None, nil},
-		{.Invalid_Input, General_Error.Invalid_Config},
-		{.Invalid_ALPN, General_Error.Invalid_Config},
-		{.Early_Data_Disabled, General_Error.Early_Data_Rejected},
-		{.Transcript_Mismatch, Protocol_Error.Illegal_Parameter},
-		{.Parameters_Missing, Protocol_Error.Missing_Extension},
-		{.Parameters_Oversized, General_Error.Limit_Exceeded},
-		{.Malformed, Protocol_Error.Decode_Error},
-		{.Unsupported, Protocol_Error.Handshake_Failure},
-		{.Finished_Failed, Protocol_Error.Decrypt_Error},
-		{.Derivation_Failed, Protocol_Error.Internal_Error},
+		{nil, nil},
+		{General_Error.Invalid_Input, General_Error.Invalid_Config},
+		{Client_Error.Invalid_ALPN, General_Error.Invalid_Config},
+		{Handshake_Error.Early_Data_Disabled, General_Error.Early_Data_Rejected},
+		{Handshake_Error.Transcript_Mismatch, Protocol_Error.Illegal_Parameter},
+		{Handshake_Error.Parameters_Missing, Protocol_Error.Missing_Extension},
+		{Handshake_Error.Parameters_Oversized, General_Error.Limit_Exceeded},
+		{Handshake_Error.Malformed_Message, Protocol_Error.Decode_Error},
+		{Handshake_Error.Unsupported_By_QUIC, Protocol_Error.Handshake_Failure},
+		// A ServerHello that was refused: QUIC takes no retry and no
+		// extension it did not offer, and anything else is malformed.
+		{Handshake_Error.Truncated, Protocol_Error.Decode_Error},
+		{Hello_Error.Hello_Retry_Unsupported, Protocol_Error.Handshake_Failure},
+		{Hello_Error.Unsolicited_Extension, Protocol_Error.Handshake_Failure},
+		{Handshake_Error.Verification_Failed, Protocol_Error.Decrypt_Error},
+		{Handshake_Error.Key_Derivation_Failed, Protocol_Error.Internal_Error},
+		{Handshake_Error.Invalid_Secret_Length, Protocol_Error.Internal_Error},
 	}
 	for c in cases {
-		got := quic_secret_error({kind = c.kind})
-		testing.expectf(t, got == c.want, "%v: %v", c.kind, got)
+		got := quic_secret_error(c.cause)
+		testing.expectf(t, got == c.want, "%v: %v", c.cause, got)
 	}
 	// An authentication failure is never nil, whatever it carries.
-	testing.expect(t, quic_secret_error({kind = .Authentication_Failed}) != nil)
-	testing.expect(t, quic_secret_error({kind = .Authentication_Failed, authentication = {kind = .Invalid_Signature}}) != nil)
+	testing.expect(t, quic_secret_error(.Authentication_Failed) != nil)
+	testing.expect(t, quic_secret_error(.Invalid_Signature) != nil)
 
-	testing.expect_value(t, key_schedule_error(.None), nil)
-	for failure in Key_Schedule_Error {
-		if failure != .None {
-			testing.expect_value(t, key_schedule_error(failure), Error(Protocol_Error.Internal_Error))
-		}
+	testing.expect_value(t, key_schedule_error(nil), nil)
+	for failure in ([]Error{.Invalid_Shared_Secret, .Invalid_Client_Hello, .Invalid_Server_Hello, .Invalid_Secret_Length, .Invalid_Label_Length, .Context_Oversized, .Output_Oversized}) {
+		testing.expect_value(t, key_schedule_error(failure), Error(Protocol_Error.Internal_Error))
 	}
 
-	testing.expect_value(t, finished_error(.None), nil)
-	testing.expect_value(t, finished_error(.Unexpected_Handshake_Type), Error(Protocol_Error.Unexpected_Message))
+	testing.expect_value(t, finished_error(nil), nil)
+	testing.expect_value(t, finished_error(.Not_A_Finished), Error(Protocol_Error.Unexpected_Message))
 	testing.expect_value(t, finished_error(.Verification_Failed), Error(Protocol_Error.Decrypt_Error))
 	testing.expect_value(t, finished_error(.Destination_Undersized), Error(io.Error.Short_Buffer))
-	testing.expect_value(t, finished_error(.Invalid_Length), Error(Protocol_Error.Decode_Error))
+	testing.expect_value(t, finished_error(.Invalid_Finished_Length), Error(Protocol_Error.Decode_Error))
 
-	testing.expect_value(t, client_hello_encode_error(.None), nil)
+	testing.expect_value(t, client_hello_encode_error(nil), nil)
 	testing.expect_value(t, client_hello_encode_error(.Invalid_Server_Name), Error(General_Error.Invalid_SNI_Hostname))
 	testing.expect_value(t, client_hello_encode_error(.Destination_Undersized), Error(io.Error.Short_Buffer))
 	testing.expect_value(t, client_hello_encode_error(.Invalid_ALPN), Error(General_Error.Invalid_Config))
 
 	// The Socket's mappers take failures; these wrappers also take none.
-	testing.expect_value(t, client_hello_send_error({}), nil)
-	testing.expect_value(t, authentication_error({}), nil)
-	testing.expect_value(t, record_protection_error(.None), nil)
-	testing.expect(t, authentication_error({kind = .Invalid_Signature}) != nil)
+	testing.expect_value(t, client_hello_send_error(nil), nil)
+	testing.expect_value(t, authentication_error(nil), nil)
+	testing.expect_value(t, record_protection_error(nil), nil)
+	testing.expect(t, authentication_error(.Invalid_Signature) != nil)
 }
 
 // A QUIC ALPN extension names h3 alone; a server's answer must be exactly h3.
 @(test)
 quic_alpn_extension_is_exactly_h3 :: proc(t: ^testing.T) {
-	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 2, 'h', '3'}, false), Quic_Secret_Kind.None)
-	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 2, 'h', '3'}, true), Quic_Secret_Kind.None)
-	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 2, 'h', '2'}, true), Quic_Secret_Kind.Invalid_ALPN)
-	testing.expect_value(t, quic_alpn_exact_h3({0, 6, 2, 'h', '3', 2, 'h', '3'}, true), Quic_Secret_Kind.Invalid_ALPN)
-	testing.expect_value(t, quic_alpn_exact_h3({0}, true), Quic_Secret_Kind.Malformed)
-	testing.expect_value(t, quic_alpn_exact_h3({0, 4, 2, 'h', '3'}, true), Quic_Secret_Kind.Malformed)
-	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 0, 'h', '3'}, true), Quic_Secret_Kind.Malformed)
-	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 5, 'h', '3'}, true), Quic_Secret_Kind.Malformed)
-	testing.expect_value(t, quic_alpn_exact_h3({0, 0}, false), Quic_Secret_Kind.Invalid_ALPN)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 2, 'h', '3'}, false), nil)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 2, 'h', '3'}, true), nil)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 2, 'h', '2'}, true), .Invalid_ALPN)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 6, 2, 'h', '3', 2, 'h', '3'}, true), .Invalid_ALPN)
+	testing.expect_value(t, quic_alpn_exact_h3({0}, true), .Malformed_Message)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 4, 2, 'h', '3'}, true), .Malformed_Message)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 0, 'h', '3'}, true), .Malformed_Message)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 3, 5, 'h', '3'}, true), .Malformed_Message)
+	testing.expect_value(t, quic_alpn_exact_h3({0, 0}, false), .Invalid_ALPN)
 }
 
 // A flight splits into exactly as many handshake messages as asked for.

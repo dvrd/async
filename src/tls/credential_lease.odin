@@ -34,7 +34,7 @@ credential_lease_retain :: proc(store: ^Credential_Store, source: Credential_Lea
 		return {}, e
 	}
 	if owner.closed {
-		return {}, Credential_Store_Error.Closed
+		return {}, .Store_Closed
 	}
 	slot := owner.free_lease
 	if slot < 0 {

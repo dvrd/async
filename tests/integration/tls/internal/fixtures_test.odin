@@ -26,7 +26,7 @@ matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
 	}
 
 	parsed := engine_root_pool_parse(roots, trust)
-	assert(parsed.kind == .None)
+	assert(parsed == nil)
 }
 
 mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Credential_Store {
@@ -59,7 +59,7 @@ TCP_Test_Stream :: struct {
 TCP_Test_Result :: struct {
 	calls, count: int,
 	error:        net.Network_Error,
-	detail:       Server_Async_Failure,
+	detail:       Error,
 }
 
 tcp_test_schedule :: proc(data: rawptr, callback: proc(rawptr), argument: rawptr) {

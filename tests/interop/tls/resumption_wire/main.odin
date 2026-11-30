@@ -118,7 +118,7 @@ session_read :: proc(op: ^net.Async_Operation) {
 
 session_handshake :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	s := cast(^Session)op.user_data
-	assert(op.err == nil && op.result.kind == .None)
+	assert(op.err == nil && op.result == nil)
 	state := tls.server_async_connection_state(&s.server)
 	assert(state.handshake_complete && state.negotiated_protocol == "http/1.1")
 	assert(state.peer_identity.authenticated == s.state.identity && state.peer_identity.certificate_sha256 == s.state.expected)

@@ -95,7 +95,7 @@ resumption_psk_dhe_binder_omits_early_data :: proc(t: ^testing.T) {
 	conn.phase = .Handshake_Pending
 	conn.config.server_name = "example.com"
 	prepare := engine_client_hello_prepare(conn)
-	testing.expect_value(t, prepare.kind, .None)
+	testing.expect_value(t, prepare, nil)
 	testing.expect(t, !conn.psk_offered)
 	plain := conn.client_hello_size
 	testing.expect(t, resumption_extension_offset(conn.client_hello[:plain], EXTENSION_PRE_SHARED_KEY) < 0)
@@ -107,7 +107,7 @@ resumption_psk_dhe_binder_omits_early_data :: proc(t: ^testing.T) {
 	conn.config.remember_tickets = true
 	conn.phase = .Handshake_Pending
 	prepare = engine_client_hello_prepare(conn)
-	testing.expect_value(t, prepare.kind, .None)
+	testing.expect_value(t, prepare, nil)
 	testing.expect(t, conn.psk_offered)
 	hello := conn.client_hello[:conn.client_hello_size]
 	psk_at := resumption_extension_offset(hello, EXTENSION_PRE_SHARED_KEY)
@@ -123,11 +123,11 @@ resumption_psk_dhe_binder_omits_early_data :: proc(t: ^testing.T) {
 
 	early, early_err := session_early_keys(&session)
 	defer quic_direction_keys_clear(&early)
-	testing.expect_value(t, early_err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, early_err, Error(Handshake_Error.Early_Data_Disabled))
 	testing.expect(t, early.secret == [32]u8{} && early.key == [16]u8{} && early.iv == [12]u8{} && early.hp == [16]u8{})
 	refused, refused_err := engine_quic_early_packet_keys(session.psk)
 	defer quic_direction_keys_clear(&refused)
-	testing.expect_value(t, refused_err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, refused_err, Error(Handshake_Error.Early_Data_Disabled))
 
 	mismatched := session
 	defer session_clear(&mismatched)
@@ -151,11 +151,11 @@ resumption_retry_rebinds_without_early_data :: proc(t: ^testing.T) {
 	defer session_clear(&session)
 	conn.config.session = &session
 	prepare := engine_client_hello_prepare(conn)
-	testing.expect_value(t, prepare.kind, .None)
+	testing.expect_value(t, prepare, nil)
 	ch1 := conn.client_hello[:conn.client_hello_size]
 	cookie := []u8{0xaa, 0xbb, 0xcc}
 	hrr := []u8{2, 0, 0, 4, 1, 2, 3, 4}
-	testing.expect_value(t, client_hello_retry_prepare(conn, hrr, cookie), .None)
+	testing.expect_value(t, client_hello_retry_prepare(conn, hrr, cookie), nil)
 	ch2 := conn.retry_client_hello[:conn.retry_client_hello_size]
 	testing.expect(t, resumption_extension_offset(ch2, EXTENSION_EARLY_DATA) < 0)
 	psk_at := resumption_last_extension_offset(ch2)
@@ -167,7 +167,7 @@ resumption_retry_rebinds_without_early_data :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(ch2[len(ch2) - 32:], expected[:]))
 	keys, err := session_early_keys(&session)
 	defer quic_direction_keys_clear(&keys)
-	testing.expect_value(t, err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, err, Error(Handshake_Error.Early_Data_Disabled))
 }
 
 @(test)
@@ -184,8 +184,8 @@ resumption_schedule_uses_psk_and_not_early_keys :: proc(t: ^testing.T) {
 	defer crypto.zero_explicit(&with_psk, size_of(with_psk))
 	without, without_err := handshake_secrets_derive(shared, ch, sh, nil, nil)
 	defer crypto.zero_explicit(&without, size_of(without))
-	testing.expect_value(t, with_err, .None)
-	testing.expect_value(t, without_err, .None)
+	testing.expect_value(t, with_err, nil)
+	testing.expect_value(t, without_err, nil)
 	testing.expect(t, with_psk.handshake_secret != without.handshake_secret)
 	testing.expect(t, with_psk.client_traffic_secret != without.client_traffic_secret)
 	_, bad := handshake_secrets_derive(shared, ch, sh, nil, []u8{1, 2, 3})
@@ -194,13 +194,13 @@ resumption_schedule_uses_psk_and_not_early_keys :: proc(t: ^testing.T) {
 	storage: [128]u8
 	selected := resumption_test_server_hello(storage[:], true)
 	hello, err := engine_server_hello_decode(selected)
-	testing.expect_value(t, err, .Unsupported_Extension)
+	testing.expect_value(t, err, .Unsolicited_Extension)
 	hello, err = engine_server_hello_decode(selected, true)
-	testing.expect_value(t, err, .None)
+	testing.expect_value(t, err, nil)
 	testing.expect(t, hello.psk_selected)
 	plain := resumption_test_server_hello(storage[:], false)
 	hello, err = engine_server_hello_decode(plain, true)
-	testing.expect_value(t, err, .None)
+	testing.expect_value(t, err, nil)
 	testing.expect(t, !hello.psk_selected)
 }
 
@@ -214,7 +214,7 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	defer session_clear(&session)
 	conn.config.session = &session
 	prepare := engine_client_hello_prepare(conn)
-	testing.expect_value(t, prepare.kind, .None)
+	testing.expect_value(t, prepare, nil)
 	sh_storage: [128]u8
 	sh := resumption_test_server_hello(sh_storage[:], true)
 	copy(conn.server_hello[:], sh)
@@ -225,7 +225,7 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	}
 	secrets, derr := handshake_secrets_derive(shared, conn.client_hello[:conn.client_hello_size], sh, nil, session.psk[:])
 	defer crypto.zero_explicit(&secrets, size_of(secrets))
-	testing.expect_value(t, derr, .None)
+	testing.expect_value(t, derr, nil)
 	resumption_test_install(conn, shared, session.psk[:])
 	ee := []u8{8, 0, 0, 2, 0, 0}
 	transcript: Handshake_Transcript
@@ -237,7 +237,7 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	finished: [FINISHED_MESSAGE_SIZE]u8
 	defer crypto.zero_explicit(&finished, size_of(finished))
 	n, ferr := finished_encode(finished[:], secrets.server_traffic_secret, hash)
-	testing.expect_value(t, ferr, .None)
+	testing.expect_value(t, ferr, nil)
 	testing.expect_value(t, n, FINISHED_MESSAGE_SIZE)
 	flight: [6 + FINISHED_MESSAGE_SIZE]u8
 	copy(flight[:], ee)
@@ -245,14 +245,14 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 
 	conn.psk_selected = false
 	full := engine_handshake_server_flight_verify(conn, flight[:])
-	testing.expect_value(t, full.kind, .Unexpected_Handshake_Message)
+	testing.expect_value(t, full, Error(Handshake_Error.Unexpected_Handshake_Message))
 
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
 	early_ee := []u8{8, 0, 0, 6, 0, 4, 0x00, 0x2a, 0x00, 0x00}
 	early := engine_handshake_server_flight_verify(conn, early_ee)
-	testing.expect_value(t, early.kind, .Early_Data_Disabled)
+	testing.expect_value(t, early, Error(Handshake_Error.Early_Data_Disabled))
 
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
@@ -261,17 +261,17 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	copy(cert_flight[:], ee)
 	cert_flight[6] = 11
 	certs := engine_handshake_server_flight_verify(conn, cert_flight[:])
-	testing.expect(t, certs.kind != .None)
-	testing.expect(t, certs.kind != .Early_Data_Disabled)
+	testing.expect(t, certs != nil)
+	testing.expect(t, certs != .Early_Data_Disabled)
 
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
 	resumed := engine_handshake_server_flight_verify(conn, flight[:])
-	testing.expect_value(t, resumed.kind, .None)
+	testing.expect_value(t, resumed, nil)
 	keys, kerr := session_early_keys(&session)
 	defer quic_direction_keys_clear(&keys)
-	testing.expect_value(t, kerr.kind, .Early_Data_Disabled)
+	testing.expect_value(t, kerr, Error(Handshake_Error.Early_Data_Disabled))
 }
 
 @(test)
@@ -305,7 +305,7 @@ resumption_ticket_remember_refuses_early_data :: proc(t: ^testing.T) {
 	message[0] = NEW_SESSION_TICKET_TYPE
 	message[3] = u8(len(body))
 	copy(message[4:], body[:])
-	testing.expect_value(t, application_post_message(conn, message[:], true).kind, .None)
+	testing.expect_value(t, application_post_message(conn, message[:], true), nil)
 	testing.expect(t, session.usable)
 	testing.expect(t, session.saw_early_data)
 	testing.expect_value(t, session.early_data_max, u32(0x1000))
@@ -316,7 +316,7 @@ resumption_ticket_remember_refuses_early_data :: proc(t: ^testing.T) {
 	testing.expect(t, session.psk == expect_psk)
 	keys, err := session_early_keys(&session)
 	defer quic_direction_keys_clear(&keys)
-	testing.expect_value(t, err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, err, Error(Handshake_Error.Early_Data_Disabled))
 	testing.expect(t, keys.secret == [32]u8{})
 
 	kept := session.psk
@@ -422,7 +422,7 @@ resumption_test_arm_flight :: proc(conn: ^Conn, dst: []u8, psk: []u8, accept_ear
 		psk,
 	)
 	defer crypto.zero_explicit(&secrets, size_of(secrets))
-	if derr != .None {
+	if derr != nil {
 		return nil
 	}
 	resumption_test_install(conn, shared, psk)
@@ -440,7 +440,7 @@ resumption_test_arm_flight :: proc(conn: ^Conn, dst: []u8, psk: []u8, accept_ear
 	finished: [FINISHED_MESSAGE_SIZE]u8
 	defer crypto.zero_explicit(&finished, size_of(finished))
 	n, ferr := finished_encode(finished[:], secrets.server_traffic_secret, hash)
-	if ferr != .None || n != FINISHED_MESSAGE_SIZE || len(dst) < len(ee) + n {
+	if ferr != nil || n != FINISHED_MESSAGE_SIZE || len(dst) < len(ee) + n {
 		return nil
 	}
 	copy(dst, ee)
@@ -479,7 +479,7 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	stored.application.have_resumption = true
 	copy(stored.application.resumption_secret[:], master[:])
 	stored.application.resumption_secret_size = len(master)
-	testing.expect_value(t, application_post_message(stored, nst, true).kind, .None)
+	testing.expect_value(t, application_post_message(stored, nst, true), nil)
 	found := session_cache_lookup(&cache, "example.com", time.now())
 	testing.expect(t, found != nil && found.usable && found.saw_early_data)
 	testing.expect(t, session_cache_lookup(&cache, "other.example", time.now()) == nil)
@@ -487,50 +487,50 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	resume := resumption_test_pending("example.com", &cache, nil)
 	defer free(resume)
 	defer handshake_keys_clear(resume)
-	testing.expect_value(t, engine_client_hello_prepare(resume).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(resume), nil)
 	testing.expect(t, resume.psk_offered && resume.offered_session == found)
 	hello := resume.client_hello[:resume.client_hello_size]
 	testing.expect(t, resumption_extension_offset(hello, EXTENSION_EARLY_DATA) < 0)
 	testing.expect(t, resumption_last_extension_offset(hello) == resumption_extension_offset(hello, EXTENSION_PRE_SHARED_KEY))
 	refused, refused_err := session_early_keys(found)
 	defer quic_direction_keys_clear(&refused)
-	testing.expect_value(t, refused_err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, refused_err, Error(Handshake_Error.Early_Data_Disabled))
 	bare, bare_err := engine_quic_early_packet_keys(found.psk)
 	defer quic_direction_keys_clear(&bare)
-	testing.expect_value(t, bare_err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, bare_err, Error(Handshake_Error.Early_Data_Disabled))
 
 	flight_buf: [80]u8
 	flight := resumption_test_arm_flight(resume, flight_buf[:], found.psk[:], false)
 	testing.expect(t, flight != nil)
 	resumed := engine_handshake_server_flight_verify(resume, flight)
-	testing.expect_value(t, resumed.kind, .None)
+	testing.expect_value(t, resumed, nil)
 	testing.expect(t, !resume.early_offered && !resume.early_accepted)
 
 	other := resumption_test_pending("other.example", &cache, nil)
 	defer free(other)
-	testing.expect_value(t, engine_client_hello_prepare(other).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(other), nil)
 	testing.expect(t, !other.psk_offered && other.offered_session == nil)
 
 	mismatch := resumption_test_pending("example.com", &cache, nil)
 	defer free(mismatch)
 	defer handshake_keys_clear(mismatch)
-	testing.expect_value(t, engine_client_hello_prepare(mismatch).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(mismatch), nil)
 	bad_flight := resumption_test_arm_flight(mismatch, flight_buf[:], found.psk[:], false)
 	testing.expect(t, bad_flight != nil)
 	bad_flight[len(bad_flight) - 1] ~= 0x01
 	mismatch_err := engine_handshake_server_flight_verify(mismatch, bad_flight)
-	testing.expect_value(t, mismatch_err.kind, .Finished_Failed)
+	testing.expect_value(t, mismatch_err, Error(Handshake_Error.Verification_Failed))
 
 	declined := resumption_test_pending("example.com", &cache, nil)
 	defer free(declined)
 	defer handshake_keys_clear(declined)
-	testing.expect_value(t, engine_client_hello_prepare(declined).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(declined), nil)
 	testing.expect(t, declined.psk_offered)
 	declined_flight := resumption_test_arm_flight(declined, flight_buf[:], found.psk[:], false)
 	testing.expect(t, declined_flight != nil)
 	declined.psk_selected = false
 	declined_err := engine_handshake_server_flight_verify(declined, declined_flight)
-	testing.expect_value(t, declined_err.kind, .Unexpected_Handshake_Message)
+	testing.expect_value(t, declined_err, Error(Handshake_Error.Unexpected_Handshake_Message))
 
 	expired: Session
 	defer session_clear(&expired)
@@ -541,12 +541,12 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	exp := resumption_test_pending("example.com", nil, &expired)
 	defer free(exp)
 	defer handshake_keys_clear(exp)
-	testing.expect_value(t, engine_client_hello_prepare(exp).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(exp), nil)
 	testing.expect(t, !exp.psk_offered)
 	exp_flight := resumption_test_arm_flight(exp, flight_buf[:], expired.psk[:], false)
 	testing.expect(t, exp_flight != nil)
 	exp_err := engine_handshake_server_flight_verify(exp, exp_flight)
-	testing.expect_value(t, exp_err.kind, .Unexpected_Handshake_Message)
+	testing.expect_value(t, exp_err, Error(Handshake_Error.Unexpected_Handshake_Message))
 
 	later := time.time_add(time.now(), 2 * 3600 * time.Second)
 	testing.expect(t, session_cache_lookup(&cache, "example.com", later) == nil)
@@ -574,11 +574,11 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	testing.expect(t, kept.ticket[0] != prior.ticket[0])
 	evicted := resumption_test_pending(names[0], &bound, nil)
 	defer free(evicted)
-	testing.expect_value(t, engine_client_hello_prepare(evicted).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(evicted), nil)
 	testing.expect(t, !evicted.psk_offered)
 	survivor := resumption_test_pending(names[SESSION_CACHE_CAP], &bound, nil)
 	defer free(survivor)
-	testing.expect_value(t, engine_client_hello_prepare(survivor).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(survivor), nil)
 	testing.expect(t, survivor.psk_offered && survivor.offered_session == kept)
 }
 
@@ -601,43 +601,43 @@ resumption_rejected_early_data_does_not_apply_twice :: proc(t: ^testing.T) {
 
 	plain := resumption_test_pending("example.com", nil, &session)
 	defer free(plain)
-	testing.expect_value(t, engine_client_hello_prepare(plain).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(plain), nil)
 	testing.expect(t, plain.psk_offered && !plain.early_offered)
 	plain_hello := plain.client_hello[:plain.client_hello_size]
 	testing.expect(t, resumption_extension_offset(plain_hello, EXTENSION_EARLY_DATA) < 0)
 	disabled, disabled_err := session_early_keys(&session, nil, plain_hello)
 	defer quic_direction_keys_clear(&disabled)
-	testing.expect_value(t, disabled_err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, disabled_err, Error(Handshake_Error.Early_Data_Disabled))
 	packet_disabled, packet_err := engine_quic_early_packet_keys(session.psk, nil, plain_hello)
 	defer quic_direction_keys_clear(&packet_disabled)
-	testing.expect_value(t, packet_err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, packet_err, Error(Handshake_Error.Early_Data_Disabled))
 
 	rejected := resumption_test_pending("example.com", nil, &session)
 	defer free(rejected)
 	defer handshake_keys_clear(rejected)
 	rejected.config.early_data = &policy
-	testing.expect_value(t, engine_client_hello_prepare(rejected).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(rejected), nil)
 	testing.expect(t, rejected.early_offered)
 	rejected_hello := rejected.client_hello[:rejected.client_hello_size]
 	testing.expect(t, resumption_extension_offset(rejected_hello, EXTENSION_EARLY_DATA) > 0)
 	testing.expect(t, resumption_last_extension_offset(rejected_hello) == resumption_extension_offset(rejected_hello, EXTENSION_PRE_SHARED_KEY))
 	early_keys, early_err := session_early_keys(&session, &policy, rejected_hello)
 	defer quic_direction_keys_clear(&early_keys)
-	testing.expect_value(t, early_err.kind, .None)
+	testing.expect_value(t, early_err, nil)
 	testing.expect(t, crypto.is_zero_constant_time(early_keys.key[:]) == 0)
 	again, again_err := session_early_keys(&session, &policy, rejected_hello)
 	defer quic_direction_keys_clear(&again)
-	testing.expect_value(t, again_err.kind, .None)
+	testing.expect_value(t, again_err, nil)
 	testing.expect(t, again.key == early_keys.key && again.iv == early_keys.iv)
 	other_keys, other_err := session_early_keys(&session, &policy, plain_hello)
 	defer quic_direction_keys_clear(&other_keys)
-	testing.expect_value(t, other_err.kind, .Early_Data_Disabled)
+	testing.expect_value(t, other_err, Error(Handshake_Error.Early_Data_Disabled))
 
 	flight_buf: [80]u8
 	flight := resumption_test_arm_flight(rejected, flight_buf[:], session.psk[:], false)
 	testing.expect(t, flight != nil)
 	rejected_err := engine_handshake_server_flight_verify(rejected, flight)
-	testing.expect_value(t, rejected_err.kind, .None)
+	testing.expect_value(t, rejected_err, nil)
 	testing.expect(t, rejected.early_rejected && !rejected.early_accepted)
 	effects := 0
 	testing.expect_value(t, connection_early_data_apply(rejected, "GET", resumption_test_count, &effects), .Deferred)
@@ -652,11 +652,11 @@ resumption_rejected_early_data_does_not_apply_twice :: proc(t: ^testing.T) {
 	defer free(mutated)
 	defer handshake_keys_clear(mutated)
 	mutated.config.early_data = &policy
-	testing.expect_value(t, engine_client_hello_prepare(mutated).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(mutated), nil)
 	mutated_flight := resumption_test_arm_flight(mutated, flight_buf[:], session.psk[:], false)
 	testing.expect(t, mutated_flight != nil)
 	mutated_err := engine_handshake_server_flight_verify(mutated, mutated_flight)
-	testing.expect_value(t, mutated_err.kind, .None)
+	testing.expect_value(t, mutated_err, nil)
 	posts := 0
 	testing.expect_value(t, connection_early_data_apply(mutated, "POST", resumption_test_count, &posts), .Deferred)
 	testing.expect_value(t, posts, 0)
@@ -669,15 +669,15 @@ resumption_rejected_early_data_does_not_apply_twice :: proc(t: ^testing.T) {
 	defer free(accepted)
 	defer handshake_keys_clear(accepted)
 	accepted.config.early_data = &policy
-	testing.expect_value(t, engine_client_hello_prepare(accepted).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(accepted), nil)
 	second, second_err := session_early_keys(&session, &policy, accepted.client_hello[:accepted.client_hello_size])
 	defer quic_direction_keys_clear(&second)
-	testing.expect_value(t, second_err.kind, .None)
+	testing.expect_value(t, second_err, nil)
 	testing.expect(t, second.key != early_keys.key)
 	accepted_flight := resumption_test_arm_flight(accepted, flight_buf[:], session.psk[:], true)
 	testing.expect(t, accepted_flight != nil)
 	accepted_err := engine_handshake_server_flight_verify(accepted, accepted_flight)
-	testing.expect_value(t, accepted_err.kind, .None)
+	testing.expect_value(t, accepted_err, nil)
 	testing.expect(t, accepted.early_accepted && !accepted.early_rejected)
 	once := 0
 	testing.expect_value(t, connection_early_data_apply(accepted, "GET", resumption_test_count, &once), .Applied)
@@ -689,11 +689,11 @@ resumption_rejected_early_data_does_not_apply_twice :: proc(t: ^testing.T) {
 	retried := resumption_test_pending("example.com", nil, &session)
 	defer free(retried)
 	retried.config.early_data = &policy
-	testing.expect_value(t, engine_client_hello_prepare(retried).kind, .None)
+	testing.expect_value(t, engine_client_hello_prepare(retried), nil)
 	testing.expect(t, retried.early_offered)
 	cookie := []u8{0x11, 0x22}
 	hrr := []u8{2, 0, 0, 4, 9, 8, 7, 6}
-	testing.expect_value(t, client_hello_retry_prepare(retried, hrr, cookie), .None)
+	testing.expect_value(t, client_hello_retry_prepare(retried, hrr, cookie), nil)
 	ch2 := retried.retry_client_hello[:retried.retry_client_hello_size]
 	testing.expect(t, resumption_extension_offset(ch2, EXTENSION_EARLY_DATA) < 0)
 	testing.expect(t, retried.early_rejected && !retried.early_offered)
@@ -764,7 +764,7 @@ early_test_hello :: proc(dst: []u8, session: ^Session, scope: Quic_Session_Scope
 	x25519.scalarmult_basepoint(hello.x25519_public_key[:], private[:])
 	crypto.zero_explicit(&private, size_of(private))
 	n, e := engine_client_hello_encode(dst, hello)
-	assert(e == .None)
+	assert(e == nil)
 	layout, valid := client_hello_layout_decode(dst[:n])
 	assert(valid)
 	dst[n], dst[n + 1], dst[n + 2], dst[n + 3], dst[n + 4] = 0, 57, 0, 1, 0
@@ -772,7 +772,7 @@ early_test_hello :: proc(dst: []u8, session: ^Session, scope: Quic_Session_Scope
 	retry_put_u24(dst, 1, n - 4)
 	retry_put_u16(dst, layout.extensions_length_offset, u16(layout.extensions_size + 5))
 	size, error := engine_quic_client_hello_offer(dst, n, session, scope, time.now(), early)
-	assert(error.kind == .None)
+	assert(error == nil)
 	return dst[:size]
 }
 
@@ -783,10 +783,10 @@ early_test_admit :: proc(
 	identity: ^Credential_Store,
 	hello: []u8,
 	now: time.Time,
-) -> Server_Handshake_Error {
-	assert(engine_server_handshake_init(owner, config, context.allocator) == .None)
+) -> Error {
+	assert(engine_server_handshake_init(owner, config, context.allocator) == nil)
 	_, _, e := engine_server_handshake_feed(owner, .Initial, hello)
-	if e != .None {
+	if e != nil {
 		return e
 	}
 	event, _ := engine_server_handshake_peek(owner)
@@ -797,7 +797,7 @@ early_test_admit :: proc(
 			event.id,
 			{mode = .QUIC, alpn_protocols = []string{"h3"}, quic_transport_parameters = []u8{0}},
 		) ==
-		.None,
+		nil,
 	)
 	return engine_server_handshake_start_flight(owner, identity, now)
 }
@@ -812,20 +812,20 @@ early_test_ticket :: proc(
 	defer engine_server_handshake_destroy(&owner)
 	bytes: [4096]u8
 	hello := early_test_hello(bytes[:], nil, scope, false)
-	assert(early_test_admit(&owner, config, identity, hello, time.now()) == .None)
+	assert(early_test_admit(&owner, config, identity, hello, time.now()) == nil)
 	for _ in 0 ..< 100 {
 		event, _ := engine_server_handshake_peek(&owner)
 		if event.kind == .None {
 			break
 		}
 		assert(event.kind != .Fatal)
-		assert(engine_server_handshake_accept(&owner, event.id) == .None)
+		assert(engine_server_handshake_accept(&owner, event.id) == nil)
 	}
 	master := owner._resumption.master
 	defer crypto.zero_explicit(&master, size_of(master))
 	finished: [36]u8
 	_, e := finished_encode(finished[:], server_test_client_secret(&owner), transcript_snapshot(&owner._transcript))
-	assert(e == .None)
+	assert(e == nil)
 	transcript := owner._transcript
 	transcript_update(&transcript, finished[:])
 	hash := transcript_snapshot(&transcript)
@@ -833,15 +833,15 @@ early_test_ticket :: proc(
 	schedule_expand(.SHA256, master[:], "res master", hash[:], secret[:])
 	defer crypto.zero_explicit(&secret, size_of(secret))
 	_, _, fe := engine_server_handshake_feed(&owner, .Handshake, finished[:])
-	assert(fe == .None)
+	assert(fe == nil)
 	event, _ := engine_server_handshake_peek(&owner)
 	assert(event.kind == .Handshake_Bytes && event.level == .Application)
 	session: Session
-	assert(engine_quic_session_remember(&session, secret, event.bytes, scope, time.now()).kind == .None)
-	assert(engine_server_handshake_accept(&owner, event.id) == .None)
+	assert(engine_quic_session_remember(&session, secret, event.bytes, scope, time.now()) == nil)
+	assert(engine_server_handshake_accept(&owner, event.id) == nil)
 	event, _ = engine_server_handshake_peek(&owner)
 	assert(event.kind == .Complete)
-	assert(engine_server_handshake_accept(&owner, event.id) == .None)
+	assert(engine_server_handshake_accept(&owner, event.id) == nil)
 	return session
 }
 
@@ -915,7 +915,7 @@ quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testin
 		if mode == 6 {
 			testing.expect_value(t, error, .Binder_Failed)
 		} else {
-			testing.expect_value(t, error, .None)
+			testing.expect_value(t, error, nil)
 			testing.expect_value(t, owner._resumed, mode != 5)
 			testing.expect_value(t, server_handshake_early_accepted(&owner), mode == 0)
 			if mode == 0 {
@@ -927,11 +927,11 @@ quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testin
 					allow = early_test_allow,
 				}
 				expected, ke := engine_quic_early_packet_keys(secret, &policy, hello)
-				assert(ke.kind == .None)
+				assert(ke == nil)
 				testing.expect_value(t, string(event.secret), string(expected.secret[:]))
 				crypto.zero_explicit(&secret, size_of(secret))
 				quic_direction_keys_clear(&expected)
-				assert(engine_server_handshake_accept(&owner, event.id) == .None)
+				assert(engine_server_handshake_accept(&owner, event.id) == nil)
 				testing.expect(t, crypto.is_zero_constant_time(owner._resumption.early_secret[:]) == 1)
 			}
 		}
@@ -943,7 +943,7 @@ quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testin
 				hello[len(hello) - 1] ~= 1
 			}
 			next: Server_Handshake
-			testing.expect_value(t, early_test_admit(&next, config, identity, hello, time.now()), .None)
+			testing.expect_value(t, early_test_admit(&next, config, identity, hello, time.now()), nil)
 			// A failed binder cannot consume a reservation; an admitted connection can.
 			testing.expect_value(t, server_handshake_early_accepted(&next), mode == 6)
 			engine_server_handshake_destroy(&next)

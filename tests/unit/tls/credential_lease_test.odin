@@ -56,7 +56,7 @@ lease_retain_rejects_capacity_stale_foreign_and_closed_without_consuming_source 
 	testing.expect_value(t, foreign_error, Credential_Store_Error.Invalid_Lease)
 	testing.expect_value(t, credential_store_close(owner), Credential_Store_Error.None)
 	_, closed := credential_lease_retain(owner, original)
-	testing.expect_value(t, closed, Credential_Store_Error.Closed)
+	testing.expect_value(t, closed, Credential_Store_Error.Store_Closed)
 	_, valid := credential_lease_generation(owner, original)
 	testing.expect_value(t, valid, Credential_Store_Error.None)
 	stale := original

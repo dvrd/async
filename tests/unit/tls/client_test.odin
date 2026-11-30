@@ -362,7 +362,7 @@ matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
 	}
 
 	parsed := engine_root_pool_parse(roots, trust)
-	assert(parsed.kind == .None)
+	assert(parsed == nil)
 }
 
 // One full connection: handshake, a record each way, a client KeyUpdate
@@ -411,8 +411,8 @@ matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_loca
 	testing.expect_value(t, engine_client(conn, wire, config), Client_Error.None, loc)
 
 	established := engine_handshake(conn)
-	testing.expect_value(t, established.kind, Handshake_Error_Kind.None, loc)
-	if established.kind != .None {
+	testing.expect_value(t, established, nil, loc)
+	if established != nil {
 		testing.expectf(t, false, "handshake failed: %v / accept %v", established, accepted, loc = loc)
 		engine_abort(conn)
 		tcp_test_run(&loop.stream)
@@ -442,7 +442,7 @@ matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_loca
 	testing.expect_value(t, server_async_stats(server).received_key_updates, 1, loc)
 	testing.expect_value(t, conn.application.send.seq < 4, true, loc)
 
-	testing.expect_value(t, engine_close(conn).kind, IO_Error_Kind.None, loc)
+	testing.expect_value(t, engine_close(conn), nil, loc)
 	tcp_test_run(&loop.stream)
 
 	closed: TCP_Test_Result
@@ -462,7 +462,7 @@ matrix_echo :: proc(
 	loc := #caller_location,
 ) {
 	written, write_error := engine_write(conn, transmute([]u8)request)
-	testing.expect_value(t, write_error.kind, IO_Error_Kind.None, loc)
+	testing.expect_value(t, write_error, nil, loc)
 	testing.expect_value(t, written, len(request), loc)
 
 	storage: [64]u8
@@ -481,7 +481,7 @@ matrix_echo :: proc(
 
 	answer: [64]u8
 	count, read_error := engine_read(conn, answer[:])
-	testing.expect_value(t, read_error.kind, IO_Error_Kind.None, loc)
+	testing.expect_value(t, read_error, nil, loc)
 	testing.expect_value(t, string(answer[:count]), response, loc)
 }
 
@@ -542,7 +542,7 @@ matrix_pump :: proc(pipe: ^Matrix_Pipe) {
 Matrix_Async_Result :: struct {
 	calls: int,
 	error: net.Network_Error,
-	cause: Handshake_Error,
+	cause: Error,
 }
 
 matrix_async_handshake_done :: proc(op: ^Async_Handshake_Operation) {
@@ -748,7 +748,7 @@ write_split_torn :: proc(
 	first_size := RECORD_HEADER_SIZE + MAX_PLAINTEXT_SIZE + 1 + GCM_TAG_SIZE
 	testing.expect(t, len(stream.output) > first_size, loc = loc)
 	_, first, open_error := engine_record_open(&peer_receive, plain[:], stream.output[:first_size])
-	testing.expect_value(t, open_error, Record_Protection_Error.None, loc)
+	testing.expect_value(t, open_error, nil, loc)
 	testing.expect_value(t, len(first), MAX_PLAINTEXT_SIZE, loc)
 	sent := len(stream.output)
 
@@ -757,7 +757,8 @@ write_split_torn :: proc(
 	retry := tcp_test_op(&again)
 	testing.expect_value(t, net.async_write(api, &retry, upload[:1]), want, loc)
 	testing.expect_value(t, again.calls, 0, loc)
-	testing.expect_value(t, engine_async_failure(c).kind, IO_Error_Kind.Transport_Write_Failed, loc)
+	_, lost := engine_async_failure(c).(net.Network_Error)
+	testing.expectf(t, lost, "the failure is the transport's: %v", engine_async_failure(c), loc = loc)
 	write_split_close(t, c, stream, loc)
 	testing.expect_value(t, len(stream.output), sent, loc)
 }
@@ -847,7 +848,8 @@ async_read_failure_still_fails_both_directions :: proc(t: ^testing.T) {
 	testing.expect_value(t, read.error, failed)
 	testing.expect_value(t, written.calls, 1)
 	testing.expect_value(t, written.error, failed)
-	testing.expect_value(t, engine_async_failure(c).kind, IO_Error_Kind.Decryption_Failed)
+	_, unopened := engine_async_failure(c).(Record_Error)
+	testing.expectf(t, unopened, "the failure is a record that did not open: %v", engine_async_failure(c))
 
 	again: TCP_Test_Result
 	retry := tcp_test_op(&again)
@@ -871,7 +873,7 @@ async_fatal_error_delivers_buffered_plaintext_first :: proc(t: ^testing.T) {
 
 	// A KeyUpdate in flight: its failure ends the whole connection.
 	size, seal_error := engine_record_seal(&state.send, c.tx_wire[:], .Handshake, []u8{24, 0, 0, 1, 0})
-	testing.expect_value(t, seal_error, Record_Protection_Error.None)
+	testing.expect_value(t, seal_error, nil)
 	async_send_start(c, .Key_Update, size, {})
 	state.inbound_size = copy(state.inbound[:], "buffered")
 	state.inbound_at = 0
@@ -936,8 +938,7 @@ async_handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.
 		testing.expect_value(t, engine_async_handshake(conn, &op), nil)
 		tcp_test_run(&stream)
 		testing.expect_value(t, result.calls, 1)
-		testing.expect_value(t, result.cause.kind, Handshake_Error_Kind.Server_Hello_Failed)
-		testing.expect_value(t, result.cause.server_hello.kind, Server_Hello_Read_Error_Kind.Peer_Alert)
+		testing.expect_value(t, result.cause, Error(peer_alert_error(2, entry.description)))
 		testing.expect_value(t, socket_handshake_error(result.cause), entry.expected)
 		testing.expect_value(t, async_failure(conn), entry.expected)
 		// The ClientHello is the only record the client wrote.

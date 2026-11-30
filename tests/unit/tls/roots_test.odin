@@ -44,7 +44,7 @@ system_bundle_skips_a_malformed_block :: proc(t: ^testing.T) {
 		pool := new(Root_Pool)
 		defer free(pool)
 		added, skipped, failure := root_pool_append_tolerant(pool, bundle)
-		testing.expect_value(t, failure.kind, Root_Error_Kind.None)
+		testing.expect_value(t, failure, nil)
 		testing.expect_value(t, added, 2)
 		testing.expect_value(t, skipped, 1)
 		testing.expect_value(t, pool.count, 2)
@@ -52,7 +52,7 @@ system_bundle_skips_a_malformed_block :: proc(t: ^testing.T) {
 
 		strict := new(Root_Pool)
 		defer free(strict)
-		testing.expect(t, engine_root_pool_parse(strict, bundle).kind != .None)
+		testing.expect(t, engine_root_pool_parse(strict, bundle) != nil)
 		testing.expect_value(t, strict.count, 0)
 	}
 }
@@ -66,7 +66,7 @@ system_bundle_drops_duplicates :: proc(t: ^testing.T) {
 	defer free(pool)
 	defer root_pool_destroy(pool)
 	added, skipped, failure := root_pool_append_tolerant(pool, bundle)
-	testing.expect_value(t, failure.kind, Root_Error_Kind.None)
+	testing.expect_value(t, failure, nil)
 	testing.expect_value(t, added, 2)
 	testing.expect_value(t, skipped, 0)
 }
@@ -79,11 +79,11 @@ system_bundle_without_certificates_leaves_the_pool_fresh :: proc(t: ^testing.T) 
 	pool := new(Root_Pool)
 	defer free(pool)
 	added, skipped, failure := root_pool_append_tolerant(pool, bundle)
-	testing.expect_value(t, failure.kind, Root_Error_Kind.None)
+	testing.expect_value(t, failure, nil)
 	testing.expect_value(t, added, 0)
 	testing.expect_value(t, skipped, 2)
 	testing.expect(t, pool.allocator.procedure == nil)
-	testing.expect_value(t, engine_root_pool_parse(pool, ROOTS_TEST_ROOT).kind, Root_Error_Kind.None)
+	testing.expect_value(t, engine_root_pool_parse(pool, ROOTS_TEST_ROOT), nil)
 	root_pool_destroy(pool)
 }
 
@@ -95,11 +95,12 @@ system_bundle_paths_load :: proc(t: ^testing.T) {
 	defer free(pool)
 	defer root_pool_destroy(pool)
 	failure, _ := root_pool_load_system_files(pool)
-	if failure.kind == .Read_Failed {
+	// No bundle at any path, or one that could not be read.
+	if _, unread := failure.(os.Error); unread || failure == .Read_Failed {
 		testing.expect_value(t, pool.count, 0)
 		return
 	}
-	testing.expect_value(t, failure.kind, Root_Error_Kind.None)
+	testing.expect_value(t, failure, nil)
 	testing.expect(t, pool.count > 0)
 }
 
@@ -131,7 +132,7 @@ ssl_cert_file_replaces_the_bundle_paths :: proc(t: ^testing.T) {
 	pool := new(Root_Pool)
 	defer free(pool)
 	failure, skipped := root_pool_load_system_files(pool, file, "")
-	testing.expect_value(t, failure.kind, Root_Error_Kind.None)
+	testing.expect_value(t, failure, nil)
 	testing.expect_value(t, pool.count, 2)
 	testing.expect_value(t, skipped, 1)
 	root_pool_destroy(pool)
@@ -139,7 +140,8 @@ ssl_cert_file_replaces_the_bundle_paths :: proc(t: ^testing.T) {
 	missing, _ := os.join_path({dir, "missing.pem"}, context.allocator)
 	defer delete(missing)
 	failure, skipped = root_pool_load_system_files(pool, missing, "")
-	testing.expect_value(t, failure.kind, Root_Error_Kind.Read_Failed)
+	_, unread := failure.(os.Error)
+	testing.expectf(t, unread, "a missing file is the file system's error: %v", failure)
 	testing.expect_value(t, pool.count, 0)
 	testing.expect(t, pool.allocator.procedure == nil)
 }
@@ -179,7 +181,7 @@ ssl_cert_dir_adds_its_certificate_files :: proc(t: ^testing.T) {
 	defer free(pool)
 	defer root_pool_destroy(pool)
 	failure, skipped := root_pool_load_system_files(pool, file, dirs)
-	testing.expect_value(t, failure.kind, Root_Error_Kind.None)
+	testing.expect_value(t, failure, nil)
 	testing.expect_value(t, skipped, 0)
 	// client (the file), then a in name order: wrong-eku (0a1b2c3d.1), root
 	// (5ad8a5d6.0; root.pem repeats it), then b: server.
@@ -188,7 +190,7 @@ ssl_cert_dir_adds_its_certificate_files :: proc(t: ^testing.T) {
 	for expected, i in want {
 		parsed := new(Root_Pool)
 		defer free(parsed)
-		testing.expect_value(t, engine_root_pool_parse(parsed, expected).kind, Root_Error_Kind.None)
+		testing.expect_value(t, engine_root_pool_parse(parsed, expected), nil)
 		testing.expect(t, bytes.equal(root_pool_der(pool, i), root_pool_der(parsed, 0)))
 		root_pool_destroy(parsed)
 	}
@@ -210,7 +212,7 @@ roots_cache_test_concurrent_calls: int
 roots_cache_test_retry_calls: int
 
 // A slow load, so that concurrent first uses overlap it.
-roots_cache_test_load_concurrent :: proc(pool: ^Root_Pool) -> (Root_Error, int) {
+roots_cache_test_load_concurrent :: proc(pool: ^Root_Pool) -> (Error, int) {
 	sync.atomic_add(&roots_cache_test_concurrent_calls, 1)
 	time.sleep(20 * time.Millisecond)
 	_, skipped, failure := root_pool_append_tolerant(pool, ROOTS_TEST_ROOT)
@@ -218,9 +220,9 @@ roots_cache_test_load_concurrent :: proc(pool: ^Root_Pool) -> (Root_Error, int) 
 }
 
 // Fails the first time, as a store that is not there yet.
-roots_cache_test_load_retry :: proc(pool: ^Root_Pool) -> (Root_Error, int) {
+roots_cache_test_load_retry :: proc(pool: ^Root_Pool) -> (Error, int) {
 	if sync.atomic_add(&roots_cache_test_retry_calls, 1) == 0 {
-		return {kind = .Read_Failed}, 0
+		return .Read_Failed, 0
 	}
 	_, skipped, failure := root_pool_append_tolerant(pool, ROOTS_TEST_ROOT)
 	return failure, skipped

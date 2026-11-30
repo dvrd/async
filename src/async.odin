@@ -129,6 +129,17 @@ set_close_on_exec :: rt.set_close_on_exec
 TLS_Error :: tls_api.Error
 TLS_General_Error :: tls_api.General_Error
 TLS_Protocol_Error :: tls_api.Protocol_Error
+// The areas of the TLS engine's causes, each a variant of TLS_Error. The
+// facade's procedures return the variants above; no member name repeats
+// across these enums.
+TLS_Client_Error :: tls_api.Client_Error
+TLS_Hello_Error :: tls_api.Hello_Error
+TLS_Record_Error :: tls_api.Record_Error
+TLS_Handshake_Error :: tls_api.Handshake_Error
+TLS_Authentication_Error :: tls_api.Authentication_Error
+TLS_Root_Error :: tls_api.Root_Error
+TLS_Server_Handshake_Error :: tls_api.Server_Handshake_Error
+TLS_IO_Error :: tls_api.IO_Error
 // Decides whether a dial may connect to host's resolved addresses (dial.odin
 // and the TLS capsule's dial_until). Returning false refuses every address;
 // user is Dial_Config.policy_user. It runs on the dialing task and must not

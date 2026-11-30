@@ -288,7 +288,7 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	testing.expect(t, crypto.is_zero_constant_time(h.zero_rtt_write.key[:16]) == 0)
 	keys, err := tls.session_early_keys(&session, &policy, early_hello)
 	defer tls.quic_direction_keys_clear(&keys)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	installed_key: [16]u8
 	copy(installed_key[:], h.zero_rtt_write.key[:16])
 	testing.expect(t, keys.secret == h.zero_rtt_write.secret && keys.key == installed_key)
@@ -577,7 +577,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	through_cv := protect_hash(ch, sh, ee, cert, cv)
 	server_finished: [tls.FINISHED_MESSAGE_SIZE]u8
 	fn, ferr := tls.finished_encode(server_finished[:], hs.server.secret, through_cv)
-	testing.expect(t, ferr == .None && fn == len(server_finished))
+	testing.expect(t, ferr == nil && fn == len(server_finished))
 	flight_storage: [2048]u8
 	at := 0
 	at += copy(flight_storage[at:], ee)
@@ -598,7 +598,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	expect_finished := protect_hash(ch, sh, ee, cert, cv, server_finished[:])
 	encoded: [tls.FINISHED_MESSAGE_SIZE]u8
 	en, ee2 := tls.finished_encode(encoded[:], hs.client.secret, expect_finished)
-	testing.expect(t, ee2 == .None && en == len(encoded) && bytes.equal(encoded[:], client_finished[:]))
+	testing.expect(t, ee2 == nil && en == len(encoded) && bytes.equal(encoded[:], client_finished[:]))
 	testing.expect(t, crypto.is_zero_constant_time(app.client.key[:]) == 0)
 
 	_, _, wrong_params := tls.quic_application_secrets(hs.handshake_secret, ch, sh, flight, "localhost", roots, now, params[:], []u8{9, 9, 9})

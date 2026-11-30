@@ -90,10 +90,10 @@ schedule_suite_roundtrip :: proc(t: ^testing.T, sender, peer: ^Record_Protection
 	plain: [64]u8
 
 	written, seal_error := engine_record_seal(sender, wire[:], .Application_Data, body[:])
-	testing.expect_value(t, seal_error, Record_Protection_Error.None, loc)
+	testing.expect_value(t, seal_error, nil, loc)
 
 	kind, opened, open_error := engine_record_open(peer, plain[:], wire[:written])
-	testing.expect_value(t, open_error, Record_Protection_Error.None, loc)
+	testing.expect_value(t, open_error, nil, loc)
 	testing.expect_value(t, kind, TLS_Content_Type.Application_Data, loc)
 	testing.expect_value(t, len(opened), len(body), loc)
 }
@@ -290,7 +290,7 @@ transcript_rfc8448_secrets_and_finished :: proc(t: ^testing.T) {
 	hello_hash := transcript_test_hash("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
 	server_finished_hash := transcript_test_hash("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
 	hs, err := handshake_secrets_derive_from_hash(shared, hello_hash)
-	testing.expect_value(t, err, .None)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(
 		t,
 		hs.handshake_secret,
@@ -311,7 +311,7 @@ transcript_rfc8448_secrets_and_finished :: proc(t: ^testing.T) {
 	sh := transcript_test_decode(TRANSCRIPT_TEST_SH)
 	defer delete(sh)
 	wrapped, wrapped_error := handshake_secrets_derive(shared, ch, sh)
-	testing.expect_value(t, wrapped_error, .None)
+	testing.expect_value(t, wrapped_error, nil)
 	testing.expect_value(t, wrapped, hs)
 	app := application_secrets_derive(hs.handshake_secret, server_finished_hash)
 	testing.expect_value(
@@ -339,7 +339,7 @@ transcript_rfc8448_secrets_and_finished :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		engine_finished_verify(flight[len(flight) - 36:], hs.server_traffic_secret, transcript_snapshot(&tr)),
-		.None,
+		nil,
 	)
 	testing.expect_value(
 		t,
@@ -393,8 +393,8 @@ transcript_retry_context_and_allocator_independence :: proc(t: ^testing.T) {
 	copy(prefix[36:], hrr)
 	wrapped, wrap_error := handshake_secrets_derive(first_hash, ch, sh, prefix[:])
 	from_hash, hash_error := handshake_secrets_derive_from_hash(first_hash, expected)
-	testing.expect_value(t, wrap_error, .None)
-	testing.expect_value(t, hash_error, .None)
+	testing.expect_value(t, wrap_error, nil)
+	testing.expect_value(t, hash_error, nil)
 	testing.expect_value(t, wrapped, from_hash)
 	server := certificate_verify_input(first_hash, true)
 	client := certificate_verify_input(first_hash, false)
@@ -421,7 +421,7 @@ transcript_retry_context_and_allocator_independence :: proc(t: ^testing.T) {
 			assert(transcript_snapshot(&branch) == before)
 			assert(certificate_verify_digest(first_hash, true) == server_digest)
 			_, err := handshake_secrets_derive_from_hash(first_hash, before)
-			assert(err == .None)
+			assert(err == nil)
 		}
 		transcript_init(&tr)
 		transcript_update(&tr, ch)
@@ -431,7 +431,7 @@ transcript_retry_context_and_allocator_independence :: proc(t: ^testing.T) {
 		transcript_update(&tr, sh)
 		assert(transcript_snapshot(&tr) == before)
 		hs, err := handshake_secrets_derive(first_hash, ch, sh)
-		assert(err == .None)
+		assert(err == nil)
 		app := application_secrets_derive(hs.handshake_secret, before)
 		_ = finished_verify_data(hs.client_traffic_secret, before)
 		_ = app

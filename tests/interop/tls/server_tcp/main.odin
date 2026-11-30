@@ -137,13 +137,10 @@ handshake_done :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	s.hs_calls += 1
 	if op.err != nil {
 		fmt.eprintf(
-			"handshake failure: mode=%s transport=%v kind=%v engine=%v protection=%v cause=%v\n",
+			"handshake failure: mode=%s transport=%v cause=%v\n",
 			s.mode,
 			op.err,
-			op.result.kind,
-			op.result.engine,
-			op.result.protection,
-			op.result.transport,
+			op.result,
 		)
 		assert(
 			s.mode == "reject" ||

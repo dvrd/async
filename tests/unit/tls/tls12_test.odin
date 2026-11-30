@@ -90,7 +90,7 @@ tls12_auth_test_fixture :: proc(index: int) -> (f: TLS12_Auth_Test_Fixture) {
 	f.server = tls12_test_array(32, v.server)
 	f.cipher, f.now = v.cipher, time.unix(v.now, 0)
 	certs, ce := tls12_server_certificates_parse(f.certificate)
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	f.certs = certs
 	root, re := x509.parse(f.root_der)
 	assert(re == .None)
@@ -132,7 +132,7 @@ tls12_auth_openssl_certificate_and_ske :: proc(t: ^testing.T) {
 			schemes[:],
 			f.now,
 		)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		testing.expect(t, view.group == (.X25519 if i % 2 == 0 else .Secp256r1))
 		testing.expect(
 			t,
@@ -155,7 +155,7 @@ tls12_auth_openssl_certificate_and_ske :: proc(t: ^testing.T) {
 			schemes[:],
 		)
 		context = old
-		testing.expect_value(t, verified.kind, .None)
+		testing.expect_value(t, verified, nil)
 	}
 }
 
@@ -179,7 +179,7 @@ tls12_auth_rejects_modified_exchange_identity_and_offers :: proc(t: ^testing.T) 
 				groups[:],
 				schemes[:],
 			)
-			testing.expect_value(t, e.kind, .Invalid_Signature)
+			testing.expect_value(t, e, Error(Authentication_Error.Invalid_Signature))
 		}
 		wrong_cipher :=
 			TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 if f.cipher == TLS12_ECDHE_RSA_AES128_GCM_SHA256 else TLS12_ECDHE_RSA_AES128_GCM_SHA256
@@ -192,7 +192,7 @@ tls12_auth_rejects_modified_exchange_identity_and_offers :: proc(t: ^testing.T) 
 			groups[:],
 			schemes[:],
 		)
-		testing.expect_value(t, cipher_error.kind, .Cipher_Key_Mismatch)
+		testing.expect_value(t, cipher_error, Error(Authentication_Error.Cipher_Key_Mismatch))
 		for at in 0 ..< len(f.ske) {
 			changed := make([]u8, len(f.ske))
 			copy(changed, f.ske)
@@ -207,12 +207,12 @@ tls12_auth_rejects_modified_exchange_identity_and_offers :: proc(t: ^testing.T) 
 				schemes[:],
 			)
 			delete(changed)
-			testing.expect(t, e.kind != .None && len(view.parameters) == 0 && len(view.public_key) == 0)
+			testing.expect(t, e != nil && len(view.parameters) == 0 && len(view.public_key) == 0)
 		}
 		_, no_group := tls12_server_key_exchange_parse(f.ske, nil, schemes[:])
-		testing.expect_value(t, no_group.kind, .Unoffered_Curve)
+		testing.expect_value(t, no_group, Error(Authentication_Error.Unoffered_Curve))
 		_, no_scheme := tls12_server_key_exchange_parse(f.ske, groups[:], nil)
-		testing.expect_value(t, no_scheme.kind, .Unoffered_Signature)
+		testing.expect_value(t, no_scheme, Error(Authentication_Error.Unoffered_Signature))
 		other := tls12_auth_test_fixture((i + 2) % len(TLS12_AUTH_TEST_VECTORS))
 		defer tls12_auth_test_destroy(&other)
 		_, other_key := tls12_verify_server_key_exchange(
@@ -224,7 +224,7 @@ tls12_auth_rejects_modified_exchange_identity_and_offers :: proc(t: ^testing.T) 
 			groups[:],
 			schemes[:],
 		)
-		testing.expect(t, other_key.kind != .None)
+		testing.expect(t, other_key != nil)
 	}
 }
 
@@ -264,21 +264,20 @@ tls12_auth_rejects_trust_name_time_usage_and_small_rsa :: proc(t: ^testing.T) {
 			schemes[:],
 			v.now,
 		)
-		testing.expect_value(t, e.kind, .Invalid_Certificates)
-		testing.expect_value(t, e.authentication.x509, v.want)
+		testing.expect_value(t, e, Error(v.want))
 		testing.expect_value(t, len(view.parameters), 0)
 	}
 	f.certs.chain[0].key_usage = {.Key_Encipherment}
 	f.certs.chain[0].has_key_usage = true
 	_, usage := tls12_verify_server_key_exchange(&f.certs, f.ske, f.client, f.server, f.cipher, groups[:], schemes[:])
-	testing.expect(t, usage.kind == .Invalid_Certificates && usage.authentication.kind == .Invalid_Certificate_Usage)
+	testing.expect_value(t, usage, Error(Authentication_Error.Invalid_Certificate_Usage))
 	f.certs.chain[0].key_usage = {.Digital_Signature}
 	// A publicly valid1024-bit RSA primitive must not lower the TLS policy.
 	old_n := f.certs.chain[0].rsa_n
 	f.certs.chain[0].rsa_n = old_n[len(old_n) - 128:]
 	_, small := tls12_verify_server_key_exchange(&f.certs, f.ske, f.client, f.server, f.cipher, groups[:], schemes[:])
 	f.certs.chain[0].rsa_n = old_n
-	testing.expect(t, small.kind == .Invalid_Certificates && small.authentication.kind == .Invalid_Public_Key)
+	testing.expect_value(t, small, Error(Authentication_Error.Invalid_Public_Key))
 }
 
 @(test)
@@ -289,18 +288,18 @@ tls12_auth_certificate_and_ske_framing_bounds :: proc(t: ^testing.T) {
 	for cut in 0 ..< len(f.certificate) {
 		certs, e := tls12_server_certificates_parse(f.certificate[:cut])
 		server_certificates_destroy(&certs)
-		testing.expect(t, e.kind != .None && certs.count == 0)
+		testing.expect(t, e != nil && certs.count == 0)
 	}
 	for cut in 0 ..< len(f.ske) {
 		view, e := tls12_server_key_exchange_parse(f.ske[:cut], groups[:], schemes[:])
-		testing.expect(t, e.kind != .None && len(view.parameters) == 0)
+		testing.expect(t, e != nil && len(view.parameters) == 0)
 	}
 	empty := [7]u8{11, 0, 0, 3, 0, 0, 0}
 	_, ee := tls12_server_certificates_parse(empty[:])
-	testing.expect_value(t, ee.kind, .Empty_Certificate_List)
+	testing.expect_value(t, ee, Error(Authentication_Error.Empty_Certificate_List))
 	zero := [10]u8{11, 0, 0, 6, 0, 0, 3, 0, 0, 0}
 	_, ze := tls12_server_certificates_parse(zero[:])
-	testing.expect_value(t, ze.kind, .Invalid_Certificate)
+	testing.expect_value(t, ze, Error(Authentication_Error.Empty_Certificate))
 	// Exact certificate-count cap, with real parsed DER tables on every entry.
 	der := f.certs.chain[0].raw
 	for count in ([2]int{16, 17}) {
@@ -318,7 +317,7 @@ tls12_auth_certificate_and_ske_framing_bounds :: proc(t: ^testing.T) {
 		certs, e := tls12_server_certificates_parse(message)
 		testing.expect(
 			t,
-			(e.kind == .None && certs.count == 16) if count == 16 else (e.kind == .Too_Many_Certificates && certs.count == 0),
+			(e == nil && certs.count == 16) if count == 16 else (e == .Too_Many_Certificates && certs.count == 0),
 		)
 		server_certificates_destroy(&certs)
 		delete(message)
@@ -326,10 +325,10 @@ tls12_auth_certificate_and_ske_framing_bounds :: proc(t: ^testing.T) {
 	oversized := make([]u8, MAX_CERTIFICATE_MESSAGE_SIZE + 1)
 	defer delete(oversized)
 	_, over := tls12_server_certificates_parse(oversized)
-	testing.expect_value(t, over.kind, .Message_Oversized)
+	testing.expect_value(t, over, Error(Handshake_Error.Message_Oversized))
 	ske_over: [TLS12_MAX_SERVER_KEY_EXCHANGE_SIZE + 1]u8
 	_, ske_error := tls12_server_key_exchange_parse(ske_over[:], groups[:], schemes[:])
-	testing.expect_value(t, ske_error.kind, .Message_Oversized)
+	testing.expect_value(t, ske_error, Error(Handshake_Error.Message_Oversized))
 }
 
 TLS12_Auth_Test_Heap :: struct {
@@ -425,7 +424,7 @@ tls12_auth_real_heap_failure_rollback_and_chain_admission :: proc(t: ^testing.T)
 	certs, ok := tls12_server_certificates_parse(f.certificate)
 	server_certificates_destroy(&certs)
 	context = original
-	testing.expect(t, ok.kind == .None && baseline.live == 0 && !baseline.bad_free && baseline.calls > 0)
+	testing.expect(t, ok == nil && baseline.live == 0 && !baseline.bad_free && baseline.calls > 0)
 	for fail_at in 1 ..= baseline.calls {
 		a := TLS12_Auth_Test_Heap {
 			backing = original.allocator,
@@ -436,8 +435,7 @@ tls12_auth_real_heap_failure_rollback_and_chain_admission :: proc(t: ^testing.T)
 		// Assert before any cleanup: failed parser itself must return no owned tables.
 		testing.expect(
 			t,
-			e.kind == .Invalid_Certificate &&
-			e.x509 == .Allocation_Failed &&
+			e == x509.Error.Allocation_Failed &&
 			partial.count == 0 &&
 			a.live == 0 &&
 			!a.bad_free,
@@ -464,8 +462,7 @@ tls12_auth_real_heap_failure_rollback_and_chain_admission :: proc(t: ^testing.T)
 	context = original
 	testing.expect(
 		t,
-		denied.kind == .Invalid_Certificates &&
-		denied.authentication.x509 == .Allocation_Failed &&
+		denied == x509.Error.Allocation_Failed &&
 		len(view.parameters) == 0 &&
 		a.live == 0 &&
 		!a.bad_free,
@@ -481,7 +478,7 @@ tls12_auth_point_and_signature_syntax :: proc(t: ^testing.T) {
 	defer delete(message)
 	for fault in 0 ..< 6 {
 		copy(message, f.ske)
-		want := TLS12_Authentication_Error_Kind.Invalid_Point
+		want: Error = .Invalid_Point
 		switch fault {
 		case 0:
 			for &b in message[8:8 + 65] {b = 0}; message[8] = 4
@@ -501,7 +498,7 @@ tls12_auth_point_and_signature_syntax :: proc(t: ^testing.T) {
 			want = .Length_Mismatch
 		}
 		view, e := tls12_server_key_exchange_parse(message, groups[:], schemes[:])
-		testing.expect_value(t, e.kind, want)
+		testing.expect_value(t, e, Error(want))
 		testing.expect_value(t, len(view.parameters), 0)
 	}
 }
@@ -823,11 +820,11 @@ tls12_record_independent_vectors :: proc(t: ^testing.T) {
 		out: [256]u8
 		decoded: [256]u8
 		kind, body, e := tls12_record_open(&rx, decoded[:], wire)
-		testing.expect(t, e == .None && kind == v.kind && bytes.equal(body, plain))
+		testing.expect(t, e == nil && kind == v.kind && bytes.equal(body, plain))
 		testing.expect_value(t, rx.sequence, v.sequence + 1)
 		if v.sequence != 9 {
 			n, se := tls12_record_seal(&tx, out[:], v.kind, plain)
-			testing.expect(t, se == .None && bytes.equal(out[:n], wire))
+			testing.expect(t, se == nil && bytes.equal(out[:n], wire))
 			testing.expect_value(t, tx.sequence, v.sequence + 1)
 		}
 	}
@@ -841,7 +838,7 @@ tls12_record_tamper_replay_and_clear :: proc(t: ^testing.T) {
 	source := [5]u8{1, 2, 3, 4, 5}
 	wire: [64]u8
 	n, e := tls12_record_seal(&tx, wire[:], .Application_Data, source[:])
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	for i in 0 ..< n {
 		changed := wire
 		changed[i] ~= 1
@@ -850,7 +847,7 @@ tls12_record_tamper_replay_and_clear :: proc(t: ^testing.T) {
 		output: [20]u8
 		for &v in output {v = 0xee}
 		_, body, oe := tls12_record_open(&rx, output[:], changed[:n])
-		testing.expect(t, oe != .None && len(body) == 0 && !rx.initialized && rx.failure != .None)
+		testing.expect(t, oe != nil && len(body) == 0 && !rx.initialized && rx.failure != nil)
 		testing.expect(t, crypto.is_zero_constant_time(([^]u8)(rawptr(&rx.ctx))[:size_of(rx.ctx)]) == 1)
 		testing.expect_value(t, rx.iv, [4]u8{})
 		if oe == .Authentication_Failed {
@@ -866,9 +863,9 @@ tls12_record_tamper_replay_and_clear :: proc(t: ^testing.T) {
 	defer tls12_record_protection_clear(&rx)
 	output: [20]u8
 	_, _, ok := tls12_record_open(&rx, output[:], wire[:n])
-	testing.expect_value(t, ok, .None)
+	testing.expect_value(t, ok, nil)
 	_, _, replay := tls12_record_open(&rx, output[:], wire[:n])
-	testing.expect_value(t, replay, .Authentication_Failed)
+	testing.expect_value(t, replay, .Tag_Mismatch)
 }
 
 @(test)
@@ -885,12 +882,12 @@ tls12_record_validation_preserves_ownership :: proc(t: ^testing.T) {
 	cases := []struct {
 		kind:      TLS_Content_Type,
 		body, dst: []u8,
-		error:     Record_Protection_Error,
+		error:     Error,
 	} {
-		{.Application_Data, source[:], output[:], .Record_Oversized},
+		{.Application_Data, source[:], output[:], .Ciphertext_Oversized},
 		{.Application_Data, source[:4], output[:5], .Destination_Undersized},
-		{.Handshake, nil, output[:], .Empty_Handshake},
-		{.Alert, nil, output[:], .Invalid_Alert_Length},
+		{.Handshake, nil, output[:], .Empty_Inner_Handshake},
+		{.Alert, nil, output[:], .Invalid_Inner_Alert_Length},
 		{.Change_Cipher_Spec, source[:1], output[:], .Unexpected_Outer_Content_Type},
 		{TLS_Content_Type(99), source[:1], output[:], .Unexpected_Outer_Content_Type},
 		{.Application_Data, output[:4], output[:], .Overlapping_Buffers},
@@ -915,7 +912,7 @@ tls12_record_open_retryable_and_truncation :: proc(t: ^testing.T) {
 	source := [5]u8{1, 2, 3, 4, 5}
 	wire: [64]u8
 	n, e := tls12_record_seal(&tx, wire[:], .Application_Data, source[:])
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	original := wire
 	rx: TLS12_Record_Protection
 	tls12_record_protection_init(&rx, [16]u8{}, [4]u8{})
@@ -931,12 +928,12 @@ tls12_record_open_retryable_and_truncation :: proc(t: ^testing.T) {
 	testing.expect(t, rx.sequence == 0 && rx.initialized)
 	testing.expect_value(t, wire, original)
 	_, body, ok := tls12_record_open(&rx, output[:], wire[:n])
-	testing.expect_value(t, ok, .None)
+	testing.expect_value(t, ok, nil)
 	testing.expect(t, bytes.equal(body, source[:]))
 	for cut in 0 ..< n {
 		tls12_record_protection_init(&rx, [16]u8{}, [4]u8{})
 		_, truncated_body, error := tls12_record_open(&rx, output[:], wire[:cut])
-		testing.expect(t, error != .None && len(truncated_body) == 0 && !rx.initialized)
+		testing.expect(t, error != nil && len(truncated_body) == 0 && !rx.initialized)
 	}
 }
 
@@ -954,16 +951,16 @@ tls12_record_empty_maximum_and_sequence_limits :: proc(t: ^testing.T) {
 	context.temp_allocator = mem.nil_allocator()
 	for size in ([4]int{0, 1, MAX_PLAINTEXT_SIZE - 1, MAX_PLAINTEXT_SIZE}) {
 		n, e := tls12_record_seal(&tx, wire[:], .Application_Data, source[:size])
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		kind, body, oe := tls12_record_open(&rx, output[:], wire[:n])
-		testing.expect(t, kind == .Application_Data && oe == .None && bytes.equal(body, source[:size]))
+		testing.expect(t, kind == .Application_Data && oe == nil && bytes.equal(body, source[:size]))
 	}
 	tx.sequence = TLS12_MAX_RECORDS_PER_KEY - 1
 	rx.sequence = tx.sequence
 	n, e := tls12_record_seal(&tx, wire[:], .Application_Data, nil)
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	_, _, oe := tls12_record_open(&rx, output[:], wire[:n])
-	testing.expect_value(t, oe, .None)
+	testing.expect_value(t, oe, nil)
 	testing.expect(t, tx.sequence == TLS12_MAX_RECORDS_PER_KEY && rx.sequence == tx.sequence)
 	for sequence in ([2]u64{TLS12_MAX_RECORDS_PER_KEY, max(u64)}) {
 		tx.sequence, rx.sequence = sequence, sequence
@@ -991,7 +988,7 @@ tls12_record_malformed_length_and_oversize :: proc(t: ^testing.T) {
 		rx: TLS12_Record_Protection
 		tls12_record_protection_init(&rx, [16]u8{}, [4]u8{})
 		_, body, e := tls12_record_open(&rx, output[:], wire[:5 + size])
-		testing.expect(t, e != .None && len(body) == 0 && !rx.initialized)
+		testing.expect(t, e != nil && len(body) == 0 && !rx.initialized)
 	}
 }
 
@@ -1103,15 +1100,15 @@ tls12_finished_framing_and_authentication :: proc(t: ^testing.T) {
 	for &v, i in master {v = u8(i)}
 	message: [16]u8
 	n, e := tls12_finished_encode(message[:], master, hash, false)
-	testing.expect(t, n == 16 && e == .None)
-	testing.expect_value(t, tls12_finished_verify(message[:], master, hash, false), .None)
+	testing.expect(t, n == 16 && e == nil)
+	testing.expect_value(t, tls12_finished_verify(message[:], master, hash, false), nil)
 	testing.expect_value(t, tls12_finished_verify(message[:], master, hash, true), .Verification_Failed)
 	for i in 0 ..< len(message) {
 		changed := message
 		changed[i] ~= 1
-		testing.expect(t, tls12_finished_verify(changed[:], master, hash, false) != .None)
+		testing.expect(t, tls12_finished_verify(changed[:], master, hash, false) != nil)
 	}
-	for cut in 0 ..< 16 {testing.expect_value(t, tls12_finished_verify(message[:cut], master, hash, false), .Invalid_Length)}
+	for cut in 0 ..< 16 {testing.expect_value(t, tls12_finished_verify(message[:cut], master, hash, false), .Invalid_Finished_Length)}
 	unchanged := message
 	_, small := tls12_finished_encode(message[:15], master, hash, true)
 	testing.expect_value(t, small, .Destination_Undersized)

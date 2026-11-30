@@ -216,10 +216,14 @@ alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []string) ->
 }
 
 @(private, require_results)
-quic_secret_error :: proc(failure: Quic_Secret_Error) -> Error {
-	switch failure.kind {
-	case .None:
+quic_secret_error :: proc(failure: Error) -> Error {
+	#partial switch _ in failure {
+	case nil:
 		return nil
+	case Authentication_Error, x509.Error:
+		return failed(socket_authentication_error(failure))
+	}
+	switch failure {
 	case .Invalid_Input, .Invalid_ALPN:
 		return General_Error.Invalid_Config
 	case .Early_Data_Disabled:
@@ -230,48 +234,54 @@ quic_secret_error :: proc(failure: Quic_Secret_Error) -> Error {
 		return Protocol_Error.Missing_Extension
 	case .Parameters_Oversized:
 		return General_Error.Limit_Exceeded
-	case .Malformed:
-		return Protocol_Error.Decode_Error
-	case .Unsupported:
+	case .Unsupported_By_QUIC, .Hello_Retry_Unsupported, .Unsolicited_Extension:
+		// QUIC takes neither a HelloRetryRequest nor an extension it did not
+		// offer.
 		return Protocol_Error.Handshake_Failure
-	case .Authentication_Failed:
-		return failed(socket_authentication_error(failure.authentication))
-	case .Finished_Failed:
+	case .Malformed_Message, .Truncated, .Length_Mismatch, .Message_Oversized:
+		return Protocol_Error.Decode_Error
+	case .Invalid_Finished_Length, .Not_A_Finished, .Verification_Failed:
 		return Protocol_Error.Decrypt_Error
-	case .Derivation_Failed:
+	case .Invalid_Trust_Roots, .Invalid_SNI_Hostname:
+		return failed(socket_authentication_error(failure))
 	}
+	// Any other ServerHello that was refused is malformed.
+	if _, hello := failure.(Hello_Error); hello {
+		return Protocol_Error.Decode_Error
+	}
+	// The key schedule, and a step without a cause of its own.
 	return Protocol_Error.Internal_Error
 }
 
 @(private, require_results)
-key_schedule_error :: proc(failure: Key_Schedule_Error) -> Error {
-	if failure == .None {
+key_schedule_error :: proc(failure: Error) -> Error {
+	if failure == nil {
 		return nil
 	}
 	return Protocol_Error.Internal_Error
 }
 
 @(private, require_results)
-finished_error :: proc(failure: Finished_Error) -> Error {
+finished_error :: proc(failure: Error) -> Error {
 	switch failure {
-	case .None:
+	case nil:
 		return nil
-	case .Unexpected_Handshake_Type:
+	case .Not_A_Finished:
 		return Protocol_Error.Unexpected_Message
 	case .Verification_Failed:
 		return Protocol_Error.Decrypt_Error
 	case .Destination_Undersized:
 		return io.Error.Short_Buffer
-	case .Invalid_Length:
+	case .Invalid_Finished_Length:
 		return Protocol_Error.Decode_Error
 	}
 	return Protocol_Error.Internal_Error
 }
 
 @(private, require_results)
-client_hello_encode_error :: proc(failure: Client_Hello_Error) -> Error {
-	#partial switch failure {
-	case .None:
+client_hello_encode_error :: proc(failure: Error) -> Error {
+	switch failure {
+	case nil:
 		return nil
 	case .Invalid_Server_Name:
 		return General_Error.Invalid_SNI_Hostname
@@ -283,24 +293,24 @@ client_hello_encode_error :: proc(failure: Client_Hello_Error) -> Error {
 
 // The Socket's mappers are written for failures; these also take none.
 @(private, require_results)
-client_hello_send_error :: proc(failure: Client_Hello_Send_Error) -> Error {
-	if failure.kind == .None {
+client_hello_send_error :: proc(failure: Error) -> Error {
+	if failure == nil {
 		return nil
 	}
 	return socket_client_hello_error(failure)
 }
 
 @(private, require_results)
-authentication_error :: proc(failure: Authentication_Error) -> Error {
-	if failure.kind == .None {
+authentication_error :: proc(failure: Error) -> Error {
+	if failure == nil {
 		return nil
 	}
 	return socket_authentication_error(failure)
 }
 
 @(private, require_results)
-record_protection_error :: proc(failure: Record_Protection_Error) -> Error {
-	if failure == .None {
+record_protection_error :: proc(failure: Error) -> Error {
+	if failure == nil {
 		return nil
 	}
 	return socket_protection_error(failure, .Decode_Error)
@@ -311,31 +321,6 @@ record_protection_error :: proc(failure: Record_Protection_Error) -> Error {
 Quic_Secret_Level :: enum {
 	Handshake,
 	Application,
-}
-
-@(private)
-Quic_Secret_Kind :: enum {
-	None,
-	Invalid_Input,
-	Early_Data_Disabled,
-	Invalid_ALPN,
-	Transcript_Mismatch,
-	Parameters_Missing,
-	Parameters_Oversized,
-	Malformed,
-	Unsupported,
-	Derivation_Failed,
-	Authentication_Failed,
-	Finished_Failed,
-}
-
-@(private)
-Quic_Secret_Error :: struct {
-	kind:           Quic_Secret_Kind,
-	authentication: Authentication_Error,
-	schedule:       Key_Schedule_Error,
-	hello:          Server_Hello_Error,
-	finished:       Finished_Error,
 }
 
 // AES-128-GCM lengths only, matching the native TLS profile. Caller erases.
@@ -390,7 +375,7 @@ engine_quic_packet_keys_derive :: proc(
 	level: Quic_Secret_Level,
 ) -> (
 	keys: Quic_Direction_Keys,
-	err: Quic_Secret_Error,
+	err: Error,
 ) {
 	secret := traffic_secret
 	defer crypto.zero_explicit(&secret, size_of(secret))
@@ -402,8 +387,8 @@ engine_quic_packet_keys_derive :: proc(
 	}
 	local.secret = secret
 	schedule := quic_expand_aead(&local)
-	if schedule != .None {
-		return {}, {kind = .Derivation_Failed, schedule = schedule}
+	if schedule != nil {
+		return {}, schedule
 	}
 	return local, {}
 }
@@ -418,7 +403,7 @@ engine_quic_early_packet_keys :: proc(
 	client_hello: []u8 = nil,
 ) -> (
 	keys: Quic_Direction_Keys,
-	err: Quic_Secret_Error,
+	err: Error,
 ) {
 	secret := early_secret
 	defer crypto.zero_explicit(&secret, size_of(secret))
@@ -426,18 +411,18 @@ engine_quic_early_packet_keys :: proc(
 	   policy.allow == nil ||
 	   len(client_hello) == 0 ||
 	   resumption_extension_offset(client_hello, EXTENSION_EARLY_DATA) < 0 {
-		return {}, {kind = .Early_Data_Disabled}
+		return {}, .Early_Data_Disabled
 	}
 	if !schedule_message_valid(client_hello, .Client_Hello) {
-		return {}, {kind = .Malformed}
+		return {}, .Malformed_Message
 	}
 	local: Quic_Direction_Keys
 	defer quic_direction_keys_clear(&local)
 	hash := quic_hash(client_hello)
 	defer crypto.zero_explicit(&hash, size_of(hash))
 	schedule_expand(.SHA256, secret[:], "c e traffic", hash[:], local.secret[:])
-	if schedule := quic_expand_aead(&local); schedule != .None {
-		return {}, {kind = .Derivation_Failed, schedule = schedule}
+	if schedule := quic_expand_aead(&local); schedule != nil {
+		return {}, schedule
 	}
 	return local, {}
 }
@@ -453,48 +438,44 @@ engine_quic_handshake_secrets :: proc(
 	early_allowed: bool = false,
 ) -> (
 	keys: Quic_Handshake_Keys,
-	err: Quic_Secret_Error,
+	err: Error,
 ) {
 	shared := shared_secret
 	defer crypto.zero_explicit(&shared, size_of(shared))
 	local: Quic_Handshake_Keys
 	defer quic_handshake_keys_clear(&local)
 	if len(local_parameters) > SERVER_QUIC_PARAMETERS_CAP {
-		return {}, {kind = .Parameters_Oversized}
+		return {}, .Parameters_Oversized
 	}
-	if e := quic_client_hello_policy(client_hello, local_parameters, early_allowed); e.kind != .None {
+	if e := quic_client_hello_policy(client_hello, local_parameters, early_allowed); e != nil {
 		return {}, e
 	}
 	hello, hello_error := engine_server_hello_decode(server_hello, session != nil)
 	defer crypto.zero_explicit(&hello, size_of(hello))
-	if hello_error != .None {
-		kind: Quic_Secret_Kind = .Malformed
-		if hello_error == .Hello_Retry_Unsupported || hello_error == .Unsupported_Extension {
-			kind = .Unsupported
-		}
-		return {}, {kind = kind, hello = hello_error}
+	if hello_error != nil {
+		return {}, hello_error
 	}
 	psk: []u8
 	if hello.psk_selected {
 		if session == nil || !session.usable {
-			return {}, {kind = .Invalid_Input}
+			return {}, .Invalid_Input
 		}
 		psk = session.psk[:]
 	}
 	secrets, schedule := handshake_secrets_derive(shared, client_hello, server_hello, nil, psk)
 	defer crypto.zero_explicit(&secrets, size_of(secrets))
-	if schedule != .None {
-		return {}, {kind = .Derivation_Failed, schedule = schedule}
+	if schedule != nil {
+		return {}, schedule
 	}
 	local.handshake_secret = secrets.handshake_secret
 	client, client_error := engine_quic_packet_keys_derive(secrets.client_traffic_secret, .Handshake)
 	defer quic_direction_keys_clear(&client)
-	if client_error.kind != .None {
+	if client_error != nil {
 		return {}, client_error
 	}
 	server, server_error := engine_quic_packet_keys_derive(secrets.server_traffic_secret, .Handshake)
 	defer quic_direction_keys_clear(&server)
-	if server_error.kind != .None {
+	if server_error != nil {
 		return {}, server_error
 	}
 	local.client = client
@@ -517,7 +498,7 @@ engine_quic_application_secrets :: proc(
 ) -> (
 	keys: Quic_Application_Keys,
 	client_finished: [FINISHED_MESSAGE_SIZE]u8,
-	err: Quic_Secret_Error,
+	err: Error,
 ) {
 	secret := handshake_secret
 	defer crypto.zero_explicit(&secret, size_of(secret))
@@ -526,49 +507,49 @@ engine_quic_application_secrets :: proc(
 	defer quic_application_keys_clear(&local)
 	defer crypto.zero_explicit(&finished_message, size_of(finished_message))
 	if crypto.is_zero_constant_time(secret[:]) == 1 {
-		return {}, {}, {kind = .Derivation_Failed}
+		return {}, {}, .Key_Derivation_Failed
 	}
 	if len(local_parameters) > SERVER_QUIC_PARAMETERS_CAP || len(peer_parameters) > SERVER_QUIC_PARAMETERS_CAP {
-		return {}, {}, {kind = .Parameters_Oversized}
+		return {}, {}, .Parameters_Oversized
 	}
-	if e := quic_client_hello_policy(client_hello, local_parameters); e.kind != .None {
+	if e := quic_client_hello_policy(client_hello, local_parameters); e != nil {
 		return {}, {}, e
 	}
 	messages: [4][]u8
 	if !quic_split_messages(handshake_messages, messages[:]) {
-		return {}, {}, {kind = .Malformed}
+		return {}, {}, .Malformed_Message
 	}
 	if messages[0][0] != u8(Handshake_Type.Encrypted_Extensions) ||
 	   messages[1][0] != u8(Handshake_Type.Certificate) ||
 	   messages[2][0] != u8(Handshake_Type.Certificate_Verify) ||
 	   messages[3][0] != u8(Handshake_Type.Finished) {
-		return {}, {}, {kind = .Unsupported}
+		return {}, {}, .Unsupported_By_QUIC
 	}
-	if e := quic_encrypted_extensions_policy(messages[0], peer_parameters); e.kind != .None {
+	if e := quic_encrypted_extensions_policy(messages[0], peer_parameters); e != nil {
 		return {}, {}, e
 	}
 	certs, auth := engine_server_certificates_parse(messages[1], allocator)
 	defer server_certificates_destroy(&certs, allocator)
-	if auth.kind != .None {
-		return {}, {}, {kind = .Authentication_Failed, authentication = auth}
+	if auth != nil {
+		return {}, {}, auth
 	}
 	auth = engine_verify_server_certificates(&certs, server_name, roots, now, allocator)
-	if auth.kind != .None {
-		return {}, {}, {kind = .Authentication_Failed, authentication = auth}
+	if auth != nil {
+		return {}, {}, auth
 	}
 	through_certificate := quic_hash(client_hello, server_hello, messages[0], messages[1])
 	auth = engine_verify_server_certificate_signature(&certs, messages[2], through_certificate)
 	crypto.zero_explicit(&through_certificate, size_of(through_certificate))
-	if auth.kind != .None {
-		return {}, {}, {kind = .Authentication_Failed, authentication = auth}
+	if auth != nil {
+		return {}, {}, auth
 	}
 	through_verify := quic_hash(client_hello, server_hello, messages[0], messages[1], messages[2])
 	server_traffic := quic_server_traffic(secret, client_hello, server_hello)
 	defer crypto.zero_explicit(&server_traffic, size_of(server_traffic))
 	finished := engine_finished_verify(messages[3], server_traffic, through_verify)
 	crypto.zero_explicit(&through_verify, size_of(through_verify))
-	if finished != .None {
-		return {}, {}, {kind = .Finished_Failed, finished = finished}
+	if finished != nil {
+		return {}, {}, finished
 	}
 	through_server_finished := quic_hash(
 		client_hello,
@@ -582,19 +563,21 @@ engine_quic_application_secrets :: proc(
 	client_traffic := quic_client_traffic(secret, client_hello, server_hello)
 	defer crypto.zero_explicit(&client_traffic, size_of(client_traffic))
 	n, finished_error := finished_encode(finished_message[:], client_traffic, through_server_finished)
-	if finished_error != .None || n != FINISHED_MESSAGE_SIZE {
-		return {}, {}, {kind = .Finished_Failed, finished = finished_error}
+	if finished_error != nil || n != FINISHED_MESSAGE_SIZE {
+		// A Finished of the wrong size without a cause of its own.
+		if finished_error == nil do finished_error = .Invalid_Finished_Length
+		return {}, {}, finished_error
 	}
 	application := application_secrets_derive(secret, through_server_finished)
 	defer crypto.zero_explicit(&application, size_of(application))
 	client, client_error := engine_quic_packet_keys_derive(application.client_traffic_secret, .Application)
 	defer quic_direction_keys_clear(&client)
-	if client_error.kind != .None {
+	if client_error != nil {
 		return {}, {}, client_error
 	}
 	server, server_error := engine_quic_packet_keys_derive(application.server_traffic_secret, .Application)
 	defer quic_direction_keys_clear(&server)
-	if server_error.kind != .None {
+	if server_error != nil {
 		return {}, {}, server_error
 	}
 	local.client = client
@@ -603,11 +586,11 @@ engine_quic_application_secrets :: proc(
 }
 
 @(private)
-quic_expand_aead :: proc(keys: ^Quic_Direction_Keys) -> Key_Schedule_Error {
-	if e := engine_hkdf_expand_label(keys.secret[:], "quic key", nil, keys.key[:]); e != .None {
+quic_expand_aead :: proc(keys: ^Quic_Direction_Keys) -> Error {
+	if e := engine_hkdf_expand_label(keys.secret[:], "quic key", nil, keys.key[:]); e != nil {
 		return e
 	}
-	if e := engine_hkdf_expand_label(keys.secret[:], "quic iv", nil, keys.iv[:]); e != .None {
+	if e := engine_hkdf_expand_label(keys.secret[:], "quic iv", nil, keys.iv[:]); e != nil {
 		return e
 	}
 	return engine_hkdf_expand_label(keys.secret[:], "quic hp", nil, keys.hp[:])
@@ -647,99 +630,99 @@ quic_hash :: proc(parts: ..[]u8) -> [32]u8 {
 }
 
 @(private)
-quic_client_hello_policy :: proc(message, parameters: []u8, allow_early: bool = false) -> Quic_Secret_Error {
+quic_client_hello_policy :: proc(message, parameters: []u8, allow_early: bool = false) -> Error {
 	at, end, e := quic_client_hello_extensions(message)
-	if e.kind != .None {
+	if e != nil {
 		return e
 	}
 	return quic_scan_extensions(message[at:end], parameters, true, allow_early)
 }
 
 @(private)
-quic_encrypted_extensions_policy :: proc(message, parameters: []u8, allow_early: bool = false) -> Quic_Secret_Error {
+quic_encrypted_extensions_policy :: proc(message, parameters: []u8, allow_early: bool = false) -> Error {
 	if len(message) < 6 || message[0] != u8(Handshake_Type.Encrypted_Extensions) {
-		return {kind = .Malformed}
+		return .Malformed_Message
 	}
 	if handshake_body_size(message) + 4 != len(message) {
-		return {kind = .Malformed}
+		return .Malformed_Message
 	}
 	ext_len := int(hello_u16(message, 4))
 	if ext_len != len(message) - 6 {
-		return {kind = .Malformed}
+		return .Malformed_Message
 	}
 	return quic_scan_extensions(message[6:], parameters, false, allow_early)
 }
 
 @(private)
-quic_client_hello_extensions :: proc(message: []u8) -> (at, end: int, err: Quic_Secret_Error) {
+quic_client_hello_extensions :: proc(message: []u8) -> (at, end: int, err: Error) {
 	if len(message) < 4 || message[0] != u8(Handshake_Type.Client_Hello) {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	if handshake_body_size(message) + 4 != len(message) {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	at = 4
 	if len(message) - at < 35 {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	at += 34 // legacy_version + random
 	sid := int(message[at])
 	at += 1
 	if sid > len(message) - at {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	at += sid
 	if len(message) - at < 2 {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	cs := int(hello_u16(message, at))
 	at += 2
 	if cs > len(message) - at {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	at += cs
 	if len(message) - at < 1 {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	comp := int(message[at])
 	at += 1
 	if comp > len(message) - at {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	at += comp
 	if len(message) - at < 2 {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	ext := int(hello_u16(message, at))
 	at += 2
 	if ext != len(message) - at {
-		return 0, 0, {kind = .Malformed}
+		return 0, 0, .Malformed_Message
 	}
 	return at, len(message), {}
 }
 
 @(private)
-quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: bool = false) -> Quic_Secret_Error {
+quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: bool = false) -> Error {
 	seen: [32]u16
 	seen_n := 0
 	have_alpn, have_parameters := false, false
 	at := 0
 	for at < len(data) {
 		if len(data) - at < 4 {
-			return {kind = .Malformed}
+			return .Malformed_Message
 		}
 		kind := hello_u16(data, at)
 		size := int(hello_u16(data, at + 2))
 		at += 4
 		if size > len(data) - at {
-			return {kind = .Malformed}
+			return .Malformed_Message
 		}
 		if seen_n == len(seen) {
-			return {kind = .Malformed}
+			return .Malformed_Message
 		}
 		for previous in seen[:seen_n] {
 			if previous == kind {
-				return {kind = .Malformed}
+				return .Malformed_Message
 			}
 		}
 		seen[seen_n] = kind
@@ -749,41 +732,41 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 		switch kind {
 		case QUIC_EXTENSION_EARLY_DATA:
 			if !allow_early || size != 0 {
-				return {kind = .Early_Data_Disabled}
+				return .Early_Data_Disabled
 			}
 		case QUIC_EXTENSION_PARAMETERS:
 			if size > SERVER_QUIC_PARAMETERS_CAP {
-				return {kind = .Parameters_Oversized}
+				return .Parameters_Oversized
 			}
 			if len(payload) != len(parameters) ||
 			   (len(payload) > 0 && crypto.compare_constant_time(payload, parameters) != 1) {
-				return {kind = .Transcript_Mismatch}
+				return .Transcript_Mismatch
 			}
 			have_parameters = true
 		case u16(Extension_Type.Application_Layer_Protocol_Negotiation):
-			if kind := quic_alpn_exact_h3(payload, offer); kind != .None {
-				return {kind = kind}
+			if refused := quic_alpn_exact_h3(payload, offer); refused != nil {
+				return refused
 			}
 			have_alpn = true
 		}
 	}
 	if !have_parameters {
-		return {kind = .Parameters_Missing}
+		return .Parameters_Missing
 	}
 	if !have_alpn {
-		return {kind = .Invalid_ALPN}
+		return .Invalid_ALPN
 	}
 	return {}
 }
 
 @(private)
-quic_alpn_exact_h3 :: proc(payload: []u8, offer: bool) -> Quic_Secret_Kind {
+quic_alpn_exact_h3 :: proc(payload: []u8, offer: bool) -> Error {
 	if len(payload) < 2 {
-		return .Malformed
+		return .Malformed_Message
 	}
 	list := int(hello_u16(payload, 0))
 	if list != len(payload) - 2 {
-		return .Malformed
+		return .Malformed_Message
 	}
 	names: [1]string
 	count := 0
@@ -792,7 +775,7 @@ quic_alpn_exact_h3 :: proc(payload: []u8, offer: bool) -> Quic_Secret_Kind {
 		n := int(payload[at])
 		at += 1
 		if n == 0 || n > len(payload) - at {
-			return .Malformed
+			return .Malformed_Message
 		}
 		if count == len(names) {
 			return .Invalid_ALPN
@@ -802,7 +785,7 @@ quic_alpn_exact_h3 :: proc(payload: []u8, offer: bool) -> Quic_Secret_Kind {
 		at += n
 	}
 	if at != len(payload) {
-		return .Malformed
+		return .Malformed_Message
 	}
 	if engine_alpn_transport_offers(.QUIC, names[:count]) != .None {
 		return .Invalid_ALPN
@@ -810,7 +793,7 @@ quic_alpn_exact_h3 :: proc(payload: []u8, offer: bool) -> Quic_Secret_Kind {
 	if !offer && (count != 1 || names[0] != ALPN_H3) {
 		return .Invalid_ALPN
 	}
-	return .None
+	return nil
 }
 
 @(private)
@@ -852,28 +835,28 @@ engine_quic_application_secrets_mutual :: proc(
 ) -> (
 	keys: Quic_Application_Keys,
 	client_flight: []u8,
-	err: Quic_Secret_Error,
+	err: Error,
 ) {
 	secret := handshake_secret
 	defer crypto.zero_explicit(&secret, size_of(secret))
 	if crypto.is_zero_constant_time(secret[:]) == 1 {
-		return {}, nil, {kind = .Derivation_Failed}
+		return {}, nil, .Key_Derivation_Failed
 	}
 	if len(local_parameters) > SERVER_QUIC_PARAMETERS_CAP || len(peer_parameters) > SERVER_QUIC_PARAMETERS_CAP {
-		return {}, nil, {kind = .Parameters_Oversized}
+		return {}, nil, .Parameters_Oversized
 	}
-	if e := quic_client_hello_policy(client_hello, local_parameters, early_allowed); e.kind != .None {
+	if e := quic_client_hello_policy(client_hello, local_parameters, early_allowed); e != nil {
 		return {}, nil, e
 	}
 	messages: [5][]u8
 	count, at := 0, 0
 	for at < len(handshake_messages) {
 		if count == len(messages) || len(handshake_messages) - at < 4 {
-			return {}, nil, {kind = .Malformed}
+			return {}, nil, .Malformed_Message
 		}
 		n := 4 + handshake_body_size(handshake_messages[at:])
 		if n > len(handshake_messages) - at {
-			return {}, nil, {kind = .Malformed}
+			return {}, nil, .Malformed_Message
 		}
 		messages[count] = handshake_messages[at:at + n]
 		count += 1
@@ -881,14 +864,14 @@ engine_quic_application_secrets_mutual :: proc(
 	}
 	hello, hello_error := engine_server_hello_decode(server_hello, session != nil)
 	defer crypto.zero_explicit(&hello, size_of(hello))
-	if hello_error != .None {
-		return {}, nil, {kind = .Malformed}
+	if hello_error != nil {
+		return {}, nil, .Malformed_Message
 	}
 	resumed := hello.psk_selected && session != nil && session.usable
 	if count < 2 || messages[0][0] != 8 || resumed && count != 2 || !resumed && count < 4 {
-		return {}, nil, {kind = .Malformed}
+		return {}, nil, .Malformed_Message
 	}
-	if e := quic_encrypted_extensions_policy(messages[0], peer_parameters, early_allowed); e.kind != .None {
+	if e := quic_encrypted_extensions_policy(messages[0], peer_parameters, early_allowed); e != nil {
 		return {}, nil, e
 	}
 	transcript: Handshake_Transcript
@@ -905,8 +888,8 @@ engine_quic_application_secrets_mutual :: proc(
 		if requested {
 			request := messages[1]
 			parsed, e := client_certificate_request_schemes(request)
-			if e.kind != .None {
-				return {}, nil, {kind = .Malformed}
+			if e != nil {
+				return {}, nil, .Malformed_Message
 			}
 			schemes = parsed.schemes
 			scheme_count = parsed.count
@@ -914,20 +897,20 @@ engine_quic_application_secrets_mutual :: proc(
 			cert_at = 2
 		}
 		if messages[cert_at][0] != 11 || messages[cert_at + 1][0] != 15 || messages[cert_at + 2][0] != 20 {
-			return {}, nil, {kind = .Unsupported}
+			return {}, nil, .Unsupported_By_QUIC
 		}
 		certs, ae := engine_server_certificates_parse(messages[cert_at], allocator)
 		defer server_certificates_destroy(&certs, allocator)
-		if ae.kind != .None {
-			return {}, nil, {kind = .Authentication_Failed, authentication = ae}
+		if ae != nil {
+			return {}, nil, ae
 		}
-		if ae = engine_verify_server_certificates(&certs, server_name, roots, now, allocator); ae.kind != .None {
-			return {}, nil, {kind = .Authentication_Failed, authentication = ae}
+		if ae = engine_verify_server_certificates(&certs, server_name, roots, now, allocator); ae != nil {
+			return {}, nil, ae
 		}
 		transcript_update(&transcript, messages[cert_at])
 		if ae = engine_verify_server_certificate_signature(&certs, messages[cert_at + 1], transcript_snapshot(&transcript));
-		   ae.kind != .None {
-			return {}, nil, {kind = .Authentication_Failed, authentication = ae}
+		   ae != nil {
+			return {}, nil, ae
 		}
 		transcript_update(&transcript, messages[cert_at + 1])
 	}
@@ -936,12 +919,12 @@ engine_quic_application_secrets_mutual :: proc(
 		finished_at = 1
 	}
 	if messages[finished_at][0] != 20 {
-		return {}, nil, {kind = .Malformed}
+		return {}, nil, .Malformed_Message
 	}
 	server_traffic := quic_server_traffic(secret, client_hello, server_hello)
 	defer crypto.zero_explicit(&server_traffic, size_of(server_traffic))
-	if e := engine_finished_verify(messages[finished_at], server_traffic, transcript_snapshot(&transcript)); e != .None {
-		return {}, nil, {kind = .Finished_Failed, finished = e}
+	if e := engine_finished_verify(messages[finished_at], server_traffic, transcript_snapshot(&transcript)); e != nil {
+		return {}, nil, e
 	}
 	transcript_update(&transcript, messages[finished_at])
 	application := application_secrets_derive(secret, transcript_snapshot(&transcript))
@@ -950,12 +933,12 @@ engine_quic_application_secrets_mutual :: proc(
 	defer quic_application_keys_clear(&local)
 	client, ce := engine_quic_packet_keys_derive(application.client_traffic_secret, .Application)
 	defer quic_direction_keys_clear(&client)
-	if ce.kind != .None {
+	if ce != nil {
 		return {}, nil, ce
 	}
 	server, se := engine_quic_packet_keys_derive(application.server_traffic_secret, .Application)
 	defer quic_direction_keys_clear(&server)
-	if se.kind != .None {
+	if se != nil {
 		return {}, nil, se
 	}
 	local = {
@@ -971,8 +954,12 @@ engine_quic_application_secrets_mutual :: proc(
 			allocator,
 			identity_lease,
 		)
-		if e.kind != .None {
-			return {}, nil, {kind = .Authentication_Failed, authentication = e.authentication}
+		if e != nil {
+			// The flight names a cause only for a leaf that may not sign.
+			if _, is_authentication := e.(Authentication_Error); is_authentication {
+				return {}, nil, e
+			}
+			return {}, nil, .Authentication_Failed
 		}
 		auth = wire
 	}
@@ -982,16 +969,18 @@ engine_quic_application_secrets_mutual :: proc(
 	}
 	flight, e := make([]u8, len(auth) + FINISHED_MESSAGE_SIZE, allocator)
 	if e != nil {
-		return {}, nil, {kind = .Derivation_Failed}
+		return {}, nil, .Key_Derivation_Failed
 	}
 	copy(flight, auth)
 	client_traffic := quic_client_traffic(secret, client_hello, server_hello)
 	defer crypto.zero_explicit(&client_traffic, size_of(client_traffic))
 	n, fe := finished_encode(flight[len(auth):], client_traffic, transcript_snapshot(&transcript))
-	if fe != .None || n != FINISHED_MESSAGE_SIZE {
+	if fe != nil || n != FINISHED_MESSAGE_SIZE {
 		crypto.zero_explicit(raw_data(flight), len(flight))
 		delete(flight, allocator)
-		return {}, nil, {kind = .Finished_Failed, finished = fe}
+		// A Finished of the wrong size without a cause of its own.
+		if fe == nil do fe = .Invalid_Finished_Length
+		return {}, nil, fe
 	}
 	transcript_update(&transcript, flight[len(auth):])
 	hash := transcript_snapshot(&transcript)
@@ -1000,7 +989,7 @@ engine_quic_application_secrets_mutual :: proc(
 	if local.early_accepted && !resumed {
 		crypto.zero_explicit(raw_data(flight), len(flight))
 		delete(flight, allocator)
-		return {}, nil, {kind = .Malformed}
+		return {}, nil, .Malformed_Message
 	}
 	return local, flight, {}
 }
@@ -1114,25 +1103,25 @@ engine_quic_client_hello_offer :: proc(
 	early: bool = false,
 ) -> (
 	int,
-	Quic_Secret_Error,
+	Error,
 ) {
 	if hello_len < 0 || hello_len > len(dst) {
-		return hello_len, {kind = .Invalid_Input}
+		return hello_len, .Invalid_Input
 	}
 	if session != nil {
 		if !quic_session_scope_matches(session, scope, now) ||
 		   early && (!session.saw_early_data || session.early_data_max != max(u32) || session.quic_profile_len == 0) {
-			return hello_len, {kind = .Invalid_Input}
+			return hello_len, .Invalid_Input
 		}
 		n, ok := resumption_client_hello_offer(dst, hello_len, session, now, early)
 		if !ok {
-			return hello_len, {kind = .Malformed}
+			return hello_len, .Malformed_Message
 		}
 		return n, {}
 	}
 	layout, valid := client_hello_layout_decode(dst[:hello_len])
 	if !valid || hello_len + 6 > len(dst) {
-		return hello_len, {kind = .Malformed}
+		return hello_len, .Malformed_Message
 	}
 	at := hello_len
 	resumption_put_u16(dst, &at, 45)
@@ -1153,22 +1142,22 @@ engine_quic_session_remember :: proc(
 	message: []u8,
 	scope: Quic_Session_Scope,
 	now: time.Time,
-) -> Quic_Secret_Error {
+) -> Error {
 	if len(scope.profile) > SERVER_EARLY_CONTEXT_MAX {
-		return {kind = .Parameters_Oversized}
+		return .Parameters_Oversized
 	}
 	next: Session
 	if !session_remember(&next, master, message, scope.server_name, now) {
-		return {kind = .Malformed}
+		return .Malformed_Message
 	}
 	if next.saw_early_data && next.early_data_max != max(u32) {
 		session_clear(&next)
-		return {kind = .Malformed}
+		return .Malformed_Message
 	}
 	identity, present, valid := quic_scope_identity(scope)
 	if !valid {
 		session_clear(&next)
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 	next.is_quic = true
 	next.quic_port = scope.port

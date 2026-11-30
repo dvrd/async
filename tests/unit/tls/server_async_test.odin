@@ -38,7 +38,7 @@ TCP_Test_Audit :: struct {
 TCP_Test_Result :: struct {
 	calls, count: int,
 	error:        net.Network_Error,
-	detail:       Server_Async_Failure,
+	detail:       Error,
 }
 
 tcp_test_allocate :: proc(
@@ -273,7 +273,7 @@ tcp_test_plain :: proc(stream: ^TCP_Test_Stream, kind: TLS_Content_Type, body: [
 tcp_test_record :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection, kind: TLS_Content_Type, body: []u8) {
 	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
 	n, e := engine_record_seal(protection, wire[:], kind, body)
-	assert(e == .None)
+	assert(e == nil)
 	append(&stream.input, ..wire[:n])
 	tcp_test_wake(stream)
 }
@@ -281,8 +281,8 @@ tcp_test_record :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection
 // engine_record_seal without protection_state_validate: a peer that ignores
 // the rekey bound, as most TLS stacks do.
 tcp_test_record_past_limit :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection, kind: TLS_Content_Type, body: []u8) {
-	assert(protection.initialized && protection.failure == .None)
-	assert(protection_content_validate(kind, len(body)) == .None)
+	assert(protection.initialized && protection.failure == nil)
+	assert(protection_content_validate(kind, len(body)) == nil)
 	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
 	inner_size := len(body) + 1
 	encrypted_size := inner_size + GCM_TAG_SIZE
@@ -353,7 +353,7 @@ tcp_test_establish :: proc(
 	shared: [32]u8
 	x25519.scalarmult(shared[:], key[:], sh[len(sh) - 32:])
 	hs, e := handshake_secrets_derive(shared, hello, sh)
-	assert(e == .None)
+	assert(e == nil)
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
 	transcript_update(&transcript, hello)
@@ -364,7 +364,7 @@ tcp_test_establish :: proc(
 		n := 5 + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
 		plain: [MAX_CIPHERTEXT_SIZE]u8
 		kind, body, error := engine_record_open(&server, plain[:], stream.output[at:at + n])
-		assert(error == .None && kind == .Handshake)
+		assert(error == nil && kind == .Handshake)
 		if at == size && offer_early {
 			testing.expect(t, !tcp_test_extensions_carry(body, 42))
 		}
@@ -374,7 +374,7 @@ tcp_test_establish :: proc(
 	secrets = application_secrets_derive(hs.handshake_secret, transcript_snapshot(&transcript))
 	finished: [36]u8
 	_, fe := finished_encode(finished[:], hs.client_traffic_secret, transcript_snapshot(&transcript))
-	assert(fe == .None)
+	assert(fe == nil)
 	client: Record_Protection
 	record_protection_init(&client, hs.client_key, hs.client_iv)
 	if bad_finished {
@@ -446,7 +446,7 @@ tcp_test_early_records :: proc(dst: ^[dynamic]u8, sizes: []int) {
 	for size in sizes {
 		wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
 		n, e := engine_record_seal(&protection, wire[:], .Application_Data, body[:size])
-		assert(e == .None)
+		assert(e == nil)
 		append(dst, ..wire[:n])
 	}
 }
@@ -533,7 +533,7 @@ server_async_authenticated_records_buffering_and_overlap :: proc(t: ^testing.T) 
 		n := 5 + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
 		plain: [MAX_CIPHERTEXT_SIZE]u8
 		kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:at + n])
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, kind, .Application_Data)
 		testing.expect_value(t, string(body), string(input[copied:copied + len(body)]))
 		copied += len(body)
@@ -563,7 +563,7 @@ server_async_partial_record_cancel_timeout_and_resume :: proc(t: ^testing.T) {
 		peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
 		wire: [128]u8
 		n, e := engine_record_seal(&peer, wire[:], .Application_Data, []u8{7, 8, 9})
-		assert(e == .None)
+		assert(e == nil)
 		prefix := 3 if mode == 0 else 9
 		append(&stream.input, ..wire[:prefix])
 		r: TCP_Test_Result
@@ -623,7 +623,8 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 			testing.expect_value(t, r.count, 0)
 			testing.expect(t, !stream.closed)
 			testing.expect_value(t, net.async_write(server_async_connection(&s), &op, []u8{4}), r.error)
-			testing.expect_value(t, engine_server_async_failure(&s).kind, Server_Async_Failure_Kind.Transport)
+			_, lost := engine_server_async_failure(&s).(net.Network_Error)
+			testing.expectf(t, lost, "the failure is the transport's: %v", engine_server_async_failure(&s))
 		} else {
 			testing.expect_value(t, r.error, nil)
 			testing.expect_value(t, r.count, 3)
@@ -710,7 +711,7 @@ server_async_key_update_role_order_and_boundaries :: proc(t: ^testing.T) {
 	testing.expect_value(t, buffer, [4]u8{9, 8, 7, 6})
 	plain: [128]u8
 	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect_value(t, kind, .Handshake)
 	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x00")
 	updated := traffic_secret_update(secrets.server_traffic_secret)
@@ -720,7 +721,7 @@ server_async_key_update_role_order_and_boundaries :: proc(t: ^testing.T) {
 	testing.expect_value(t, engine_server_async_key_update(&s, true), nil)
 	tcp_test_run(&stream)
 	kind, body, e = engine_record_open(&receiver, plain[:], stream.output[at:])
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x01")
 	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 2)
 	testing.expect_value(t, server_async_stats(&s).received_key_updates, 1)
@@ -789,7 +790,7 @@ server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
 	testing.expect(t, len(stream.output) > at, "no KeyUpdate sent")
 	plain: [128]u8
 	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect_value(t, kind, .Handshake)
 	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x01")
 	testing.expect_value(t, server_async_stats(&s).sent_key_updates, 1)
@@ -828,7 +829,7 @@ server_async_sends_nothing_after_the_peer_closes :: proc(t: ^testing.T) {
 	testing.expect(t, len(stream.output) > at, "no close_notify sent")
 	plain: [128]u8
 	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect_value(t, kind, .Alert)
 	testing.expect_value(t, string(body), "\x01\x00")
 	size := 5 + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
@@ -1002,10 +1003,10 @@ server_async_handshake_policy_budget_deadline_and_bad_finished :: proc(t: ^testi
 	_, reader, _ := tcp_test_establish(t, &s, &stream, &a, store, true)
 	plain: [64]u8
 	kind, body, error := engine_record_open(&reader, plain[:], stream.output[len(stream.output) - 24:])
-	testing.expect_value(t, error, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, kind, .Alert)
 	testing.expect_value(t, string(body), "\x02\x33")
-	testing.expect_value(t, engine_server_async_failure(&s).engine, .Finished_Failed)
+	testing.expect_value(t, engine_server_async_failure(&s), Error(Server_Handshake_Error.Finished_Failed))
 	tcp_test_clean(t, &s, &a)
 	tcp_test_close(t, &s, &stream, &a)
 }
@@ -1103,14 +1104,14 @@ server_async_key_usage_reservation_and_control_caps :: proc(t: ^testing.T) {
 			first := 5 + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
 			plain: [128]u8
 			kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:at + first])
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			testing.expect_value(t, kind, .Handshake)
 			testing.expect_value(t, string(body), "\x18\x00\x00\x01\x00")
 			secret := traffic_secret_update(secrets.server_traffic_secret)
 			key, iv := traffic_key_iv(secret)
 			record_protection_init(&receiver, key, iv)
 			kind, body, e = engine_record_open(&receiver, plain[:], stream.output[at + first:])
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			testing.expect_value(t, kind, .Application_Data)
 			testing.expect_value(t, string(body), "\x09\x08")
 		} else {
@@ -1380,8 +1381,7 @@ server_async_early_data_past_the_skip_bound_is_bad_record_mac :: proc(t: ^testin
 	testing.expect_value(t, r.calls, 1)
 	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
 	failure := engine_server_async_failure(&s)
-	testing.expect_value(t, failure.kind, Server_Async_Failure_Kind.Record)
-	testing.expect_value(t, failure.protection, Record_Protection_Error.Authentication_Failed)
+	testing.expect_value(t, failure, Error(Record_Error.Tag_Mismatch))
 	testing.expect_value(t, server_async_alert(failure), 20)
 	testing.expect(t, s._fatal_alert_sent)
 	// The server's flight went out, then the alert under its handshake key.
@@ -1439,7 +1439,7 @@ server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testin
 		if over {
 			testing.expect_value(t, r.calls, 1)
 			failure := engine_server_async_failure(&s)
-			testing.expect_value(t, failure.protection, Record_Protection_Error.Authentication_Failed)
+			testing.expect_value(t, failure, Error(Record_Error.Tag_Mismatch))
 			// No keys yet: the bad_record_mac alert is in plaintext.
 			testing.expect_value(t, string(stream.output[hrr:]), "\x15\x03\x03\x00\x02\x02\x14")
 		} else {
@@ -1503,7 +1503,7 @@ server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testi
 		tcp_test_run(&stream)
 		testing.expect_value(t, r.calls, 1)
 		failure := engine_server_async_failure(&s)
-		testing.expect_value(t, failure.protection, Record_Protection_Error.Ciphertext_Too_Short)
+		testing.expect_value(t, failure, Error(Record_Error.Ciphertext_Too_Short))
 		testing.expect_value(t, server_async_alert(failure), 20)
 		testing.expect(t, s._early_skipped >= 0 && s._early_skipped <= SERVER_SKIPPED_EARLY_DATA_MAX)
 		if retry && len(stream.output) > 5 {

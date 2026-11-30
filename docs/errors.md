@@ -82,7 +82,8 @@ to, instead of one `{.Network_Error, Protocol_Failed}`:
 
 | TLS error | Kind | Cause |
 | --- | --- | --- |
-| `General_Error.Invalid_Config`, `.Invalid_Trust_Roots`, `.Credential_Failed`, `.Invalid_SNI_Hostname` | `.Invalid_Config` | `tls` |
+| `General_Error.Invalid_Config`, `.Invalid_Input`, `.Invalid_Trust_Roots`, `.Invalid_SNI_Hostname`; a `Credential_Error`; `Credential_Store_Error.Invalid_Store`, `.Invalid_Lease`, `.Store_Empty` | `.Invalid_Config` | `tls` |
+| `Credential_Store_Error.Store_Closed` / `.Busy` / `.Capacity`, `.Identity_Exhausted` | `.Closed` / `.Wrong_Phase` / `.Capacity` | `tls` |
 | `General_Error.Deadline_Unsupported`, `.Nonblocking_Socket`, `.Unsupported_Client_Certificate_Requested` | `.Unsupported` | `tls` |
 | `General_Error.Invalid_State` | `.Wrong_Phase` | `tls` |
 | `General_Error.Limit_Exceeded` | `.Capacity` | `tls` |
@@ -95,6 +96,63 @@ to, instead of one `{.Network_Error, Protocol_Failed}`:
 | `io.Error.Unexpected_EOF` | `.Network_Error` | `Protocol_Failed` (a truncation is invalid peer data) |
 | other `io.Error` | `.Network_Error` | `Protocol_Failed` + `tls` |
 | `runtime.Allocator_Error`, `net.*` | unchanged (`.Allocation_Failed` + cause; `error_from_net`) | |
+
+#### The TLS error is one union
+
+Package `tls` has one error type, `tls.Error` (`TLS_Error`), a
+`union #shared_nil` as in the fork's `core:crypto/tls`, and every procedure
+of the package that reports an error returns it. A cause is an enum member
+whose enum starts with `None`; no procedure returns a struct of the shape
+`{kind, cause...}`.
+
+- Each enum is one area, and a cause has one name in the package:
+  `General_Error` (what has no area: `Invalid_State`,
+  `Destination_Undersized`, `Entropy_Unavailable`, ...), `Protocol_Error`
+  (alerts), `Client_Error` (the Config), `Hello_Error` (ClientHello,
+  ServerHello, HelloRetryRequest), `Record_Error` (reading, opening and
+  sealing records), `Handshake_Error` (messages, key schedule, Finished,
+  QUIC), `Authentication_Error` (Certificate, CertificateVerify,
+  ServerKeyExchange), `Root_Error` (trust roots), `Server_Handshake_Error`,
+  `IO_Error`, `Credential_Error` (a chain or key) and
+  `Credential_Store_Error` (the store). No member name repeats across them, so
+  `return .Invalid_State` and `err == .Verification_Failed` need no enum.
+  The exceptions are names a library's enum in the union also has:
+  `General_Error.Cancelled` (`net.Connection_Error`), `io.Error.Closed` and
+  `io.Error.No_Progress`, and every member of `runtime.Allocator_Error`.
+- The library causes are variants too: `net.Network_Error` (the transport;
+  `Connection_Error.Peer_Closed` is an end of stream without close_notify),
+  `os.Error`, `x509.Error`, `pem.Error`, `runtime.Allocator_Error`,
+  `io.Error`.
+- The procedures of the facade (`dial`, `handshake`, `read`, `write`,
+  `conn_error`, `async_failure`, the Socket, the server and QUIC entry
+  points, the trust roots) return the first seven variants, the error as
+  upstream's client names it; the credential procedures, and a server
+  handshake whose credential could not be used, return `Credential_Error`
+  or `Credential_Store_Error`. The table above covers exactly those;
+  `error_from_tls` treats any other variant as a protocol failure. The
+  engine procedures under them return the cause as they found it, and the
+  facade translates (`handshake_error`, `io_error`, `root_error`,
+  `quic_secret_error`, `server_handshake_error`,
+  `server_async_failure_error` in `src/tls`). One cause can have two
+  translations, which the translating procedure decides and the cause does
+  not: `Interleaved_Record` is unexpected_message in a handshake and
+  decode_error after it.
+- An alert the peer sent is a `Protocol_Error`, like one raised here; that
+  it was received, and so is not answered, is `Conn.peer_alerted`.
+  `Alert_Description`, the RFC 8446 descriptions, cannot be a variant: its
+  zero is close_notify, which a `#shared_nil` union would read as no error.
+- A failure to seal a record is `Record_Error.Seal_Failed` once it leaves
+  the procedure that sealed: `record_seal` names the cause, a failed
+  handshake or transfer only that it could not seal.
+- A transfer that ran the handshake fails with the handshake's error, the
+  same value as `Conn.handshake_error`; the facade tells by that equality
+  which translation applies.
+- A byte count is not part of an error. The procedures that write or read a
+  record return it beside the error (`client_hello_send`,
+  `record_read_plaintext`, `handshake_record_wire_read`,
+  `application_record_write`, `application_record_wire_read` and their
+  TLS 1.2 counterparts); an `Async_Conn` and a `Server_Async_Conn` keep it in
+  the result of their transport operation.
 
 ### `connection.translate` keeps the runtime cause
 
@@ -226,8 +284,8 @@ says to read another field: a failed allocation is the allocator's
 | `tls` | `Error` | among others `Credential_Error` (a chain or key) and `Credential_Store_Error` (the store) | `TLS_Error`, `Credential_Error`, `Credential_Store_Error` |
 
 Two variants of one union may share a member name (`budget.Scope_Error` and
-`budget.Allocator_Error` both have `Overflow`; `tls.Credential_Error` and
-`tls.Credential_Store_Error` both have `Invalid_Input`). Odin refuses the bare
+`budget.Allocator_Error` both have `Overflow`; no two enums of `tls` do).
+Odin refuses the bare
 `.Overflow` for such a union: write the enum's name,
 `error == budget.Allocator_Error.Overflow`. A member that exists once
 compares bare, as in `error == .Limit_Exceeded`.

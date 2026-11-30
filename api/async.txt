@@ -215,9 +215,17 @@ Stream_Config	struct	struct
 Stream_Failure	struct	struct
 Stream_Kind	enum	enum
 Stream_Probe	alias	rt.Stream_Probe
+TLS_Authentication_Error	alias	tls_api.Authentication_Error
+TLS_Client_Error	alias	tls_api.Client_Error
 TLS_Error	alias	tls_api.Error
 TLS_General_Error	alias	tls_api.General_Error
+TLS_Handshake_Error	alias	tls_api.Handshake_Error
+TLS_Hello_Error	alias	tls_api.Hello_Error
+TLS_IO_Error	alias	tls_api.IO_Error
 TLS_Protocol_Error	alias	tls_api.Protocol_Error
+TLS_Record_Error	alias	tls_api.Record_Error
+TLS_Root_Error	alias	tls_api.Root_Error
+TLS_Server_Handshake_Error	alias	tls_api.Server_Handshake_Error
 Task	alias	rt.Task
 Task_State	alias	rt.Task_State
 WRITE_PARTS_MAX	alias	rt.WRITE_PARTS_MAX

@@ -388,7 +388,7 @@ build_flight :: proc(t: ^testing.T) -> ^Flight {
 	through_cv := flight_hash(f.ch[:f.ch_n], f.sh[:f.sh_n], ee, cert, cv)
 	server_finished: [tls.FINISHED_MESSAGE_SIZE]u8
 	fn, ferr := tls.finished_encode(server_finished[:], hs.server.secret, through_cv)
-	testing.expect(t, ferr == .None && fn == len(server_finished))
+	testing.expect(t, ferr == nil && fn == len(server_finished))
 	at := 0
 	at += copy(f.flight[at:], ee)
 	at += copy(f.flight[at:], cert)

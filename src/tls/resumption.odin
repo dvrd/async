@@ -92,7 +92,7 @@ session_early_keys :: proc(
 	client_hello: []u8 = nil,
 ) -> (
 	keys: Quic_Direction_Keys,
-	err: Quic_Secret_Error,
+	err: Error,
 ) {
 	if session == nil ||
 	   !session.usable ||
@@ -463,7 +463,7 @@ resumption_retry_prepare :: proc(
 	conn: ^Conn,
 	first, retry, cookie: []u8,
 	layout: Client_Hello_Layout,
-) -> Server_Hello_Error {
+) -> Error {
 	session := conn.offered_session
 	if session == nil || !session.usable {
 		session = conn.config.session
@@ -529,7 +529,7 @@ resumption_retry_prepare :: proc(
 	}
 	conn.retry_client_hello_size = new_size
 	client_hello_retry_transcript_prepare(conn, first, retry)
-	return .None
+	return nil
 }
 
 // Writes the PSK binder over the truncated ClientHello (RFC 8446 section

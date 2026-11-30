@@ -67,7 +67,7 @@ store_rotation_keeps_lease_borrows_and_signatures_until_release :: proc(t: ^test
 	_, too_small := credential_store_sign_digest_pss_sha256(store, old, digest, output[:1])
 	testing.expect(t, too_small == Credential_Error.Output_Too_Small)
 	early := credential_store_check_server_leaf(store, old, time.from_nanoseconds(min(i64)))
-	testing.expect(t, early == Credential_Error.Not_Yet_Valid)
+	testing.expect(t, early == Credential_Error.Leaf_Not_Yet_Valid)
 	testing.expect_value(t, credential_store_destroy(&store), .Busy)
 	still_open, _ := credential_store_stats(store)
 	testing.expect(t, !still_open.closed)
@@ -76,7 +76,7 @@ store_rotation_keeps_lease_borrows_and_signatures_until_release :: proc(t: ^test
 	testing.expect_value(t, snapshot.generations, 1)
 	testing.expect_value(t, credential_store_close(store), nil)
 	_, closed := credential_store_acquire(store)
-	testing.expect_value(t, closed, Credential_Store_Error.Closed)
+	testing.expect_value(t, closed, Credential_Store_Error.Store_Closed)
 	count, count_error := credential_store_certificate_count(store, newer)
 	testing.expect(t, count_error == nil && count == 1)
 	testing.expect_value(t, credential_store_release(store, &newer), nil)
@@ -134,7 +134,7 @@ store_capacity_and_foreign_stale_handles_preserve_owners :: proc(t: ^testing.T) 
 	testing.expect_value(t, credential_store_replace(tiny, &blocked), .Capacity)
 	testing.expect_value(t, blocked, original)
 	assert(credential_store_close(store) == nil)
-	testing.expect_value(t, credential_store_replace(store, &blocked), Credential_Store_Error.Closed)
+	testing.expect_value(t, credential_store_replace(store, &blocked), Credential_Store_Error.Store_Closed)
 	testing.expect_value(t, blocked, original)
 }
 
@@ -350,7 +350,7 @@ store_metadata_allocation_failures_clean_every_grant :: proc(t: ^testing.T) {
 	snapshot, _ := credential_store_stats(store)
 	testing.expect_value(t, snapshot.metadata_bytes, audit.live)
 	_, empty := credential_store_acquire(store)
-	testing.expect_value(t, empty, Credential_Store_Error.Empty)
+	testing.expect_value(t, empty, Credential_Store_Error.Store_Empty)
 	credential := credential_store_test_make_credential()
 	assert(credential_store_replace(store, &credential) == nil)
 	allocations := audit.calls
@@ -378,7 +378,7 @@ store_metadata_allocation_failures_clean_every_grant :: proc(t: ^testing.T) {
 			{max_leases = max(int)},
 		}) {
 		invalid, error := credential_store_create(config, context.allocator)
-		testing.expect(t, invalid == nil && error == Credential_Store_Error.Invalid_Config)
+		testing.expect(t, invalid == nil && error == General_Error.Invalid_Config)
 	}
 }
 
@@ -505,7 +505,7 @@ credential_store_test_race_reader :: proc(work: ^Credential_Store_Test_Race_Work
 	hash.hash_string_to_buffer(.SHA256, "racing lease", digest[:])
 	for attempt in 0 ..< 128 {
 		lease, error := credential_store_acquire(work.store)
-		if error == Credential_Store_Error.Closed {
+		if error == Credential_Store_Error.Store_Closed {
 			return
 		}
 		if error == .Capacity {
@@ -651,7 +651,7 @@ store_typed_algorithms_survive_cross_algorithm_rotation_and_close :: proc(t: ^te
 	after, _ := credential_store_fingerprint(store, old)
 	testing.expect_value(t, before, after)
 	_, wrong := credential_store_sign_sha256(store, old, .RSA_PSS_RSAE_SHA256, []u8{1}, out[:])
-	testing.expect_value(t, wrong, Credential_Error.Unsupported_Signature_Scheme)
+	testing.expect_value(t, wrong, Credential_Error.Unsupported_Signing_Scheme)
 	stale := old
 	assert(credential_store_release(store, &old) == nil)
 	assert(credential_store_release(store, &newer) == nil)
@@ -687,7 +687,7 @@ store_pss_parameters_follow_pinned_generation_without_borrows :: proc(t: ^testin
 	newer, ne := credential_store_acquire(store)
 	assert(ne == nil)
 	_, not_pss := credential_store_certificate_pss_parameters(store, newer, 0)
-	testing.expect_value(t, not_pss, Credential_Error.Unsupported_Signature_Scheme)
+	testing.expect_value(t, not_pss, Credential_Error.Unsupported_Signing_Scheme)
 	assert(credential_store_close(store) == nil)
 	again, ae := credential_store_certificate_pss_parameters(store, lease, 0)
 	testing.expect_value(t, ae, nil)

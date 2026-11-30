@@ -60,7 +60,7 @@ session_read :: proc(op: ^net.Async_Operation) {
 session_established :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	s := cast(^Session)op.user_data
 	if op.err != nil {
-		fmt.eprintf("handshake failure: transport=%v kind=%v engine=%v\n", op.err, op.result.kind, op.result.engine)
+		fmt.eprintf("handshake failure: transport=%v cause=%v\n", op.err, op.result)
 		session_close(s)
 		return
 	}

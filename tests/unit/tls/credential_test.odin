@@ -176,7 +176,7 @@ credential_every_allocation_failure_erases_full_grants :: proc(t: ^testing.T) {
 			owner, error := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {}, credential_test_audit_allocator(&a))
 			testing.expect(
 				t,
-				owner == nil && error == .Allocation_Failed,
+				owner == nil && error == mem.Allocator_Error.Out_Of_Memory,
 				fmt.tprintf("mode=%v allocation=%d error=%v", mode, fail_at, error),
 			)
 			credential_destroy(&owner)
@@ -330,8 +330,8 @@ credential_leaf_policy_uses_explicit_inclusive_clock :: proc(t: ^testing.T) {
 		leaf := &owner.certs[0]
 		testing.expect_value(t, credential_check_server_leaf(h, leaf.not_before), item.want)
 		testing.expect_value(t, credential_check_server_leaf(h, leaf.not_after), item.want)
-		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(min(i64))), .Not_Yet_Valid)
-		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(max(i64))), .Expired)
+		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(min(i64))), .Leaf_Not_Yet_Valid)
+		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(max(i64))), .Leaf_Expired)
 		credential_destroy(&h)
 	}
 }
@@ -431,7 +431,7 @@ p256_credentials_formats_signatures_and_budgets :: proc(t: ^testing.T) {
 		_, small := credential_sign_sha256(h, .ECDSA_SECP256R1_SHA256, message, out[:71])
 		testing.expect_value(t, small, .Output_Too_Small)
 		_, wrong := credential_sign_sha256(h, .RSA_PSS_RSAE_SHA256, message, out[:])
-		testing.expect_value(t, wrong, .Unsupported_Signature_Scheme)
+		testing.expect_value(t, wrong, .Unsupported_Signing_Scheme)
 		_, legacy := credential_sign_digest_pss_sha256(h, {}, out[:])
 		testing.expect_value(t, legacy, .Unsupported_Key)
 		for b in out {testing.expect_value(t, b, u8(0xa5))}
@@ -455,7 +455,7 @@ p256_credentials_formats_signatures_and_budgets :: proc(t: ^testing.T) {
 					fail_at = fail_at,
 				}
 				bad, be := credential_create(credential_test_ec_cert, transmute([]u8)input, {}, credential_test_audit_allocator(&b))
-				testing.expect(t, bad == nil && be == .Allocation_Failed)
+				testing.expect(t, bad == nil && be == mem.Allocator_Error.Out_Of_Memory)
 				credential_destroy(&bad)
 				credential_test_audit_clean(t, &b)
 			}
@@ -801,7 +801,7 @@ pss_certificate_parameters_are_immutable_bounded_metadata :: proc(t: ^testing.T)
 					fail_at = fail_at,
 				}
 				bad, be := credential_create(c.chain, credential_test_fixture_key, {}, credential_test_audit_allocator(&b))
-				testing.expect(t, bad == nil && be == .Allocation_Failed)
+				testing.expect(t, bad == nil && be == mem.Allocator_Error.Out_Of_Memory)
 				credential_destroy(&bad)
 				credential_test_audit_clean(t, &b)
 			}
@@ -813,7 +813,7 @@ pss_certificate_parameters_are_immutable_bounded_metadata :: proc(t: ^testing.T)
 	assert(e == nil)
 	defer credential_destroy(&h)
 	_, wrong := credential_certificate_pss_parameters(h, 0)
-	testing.expect_value(t, wrong, .Unsupported_Signature_Scheme)
+	testing.expect_value(t, wrong, .Unsupported_Signing_Scheme)
 	for malformed in ([][]u8 {
 			#load("../../tests/testdata/credentials/pss-malformed-chain.pem"),
 			#load("../../tests/testdata/credentials/pss-hash-params-chain.pem"),

@@ -82,14 +82,14 @@ owner_test_allocator_proc :: proc(
 owner_test_allocator :: proc(a: ^Owner_Test_Audit) -> mem.Allocator {return {owner_test_allocator_proc, a}}
 
 owner_test_ready :: proc(t: ^testing.T, o: ^Server_Handshake, a: ^Owner_Test_Audit, wire: []u8) {
-	testing.expect_value(t, engine_server_handshake_init(o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(a)), .None)
+	testing.expect_value(t, engine_server_handshake_init(o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(a)), nil)
 	n, status, e := engine_server_handshake_feed(o, .Initial, wire)
 	testing.expect_value(t, n, len(wire))
 	testing.expect_value(t, status, .Need_Event_Drain)
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	event, _ := engine_server_handshake_peek(o)
 	testing.expect_value(t, event.kind, .Peer_Parameters)
-	testing.expect_value(t, engine_server_handshake_accept(o, event.id), .None)
+	testing.expect_value(t, engine_server_handshake_accept(o, event.id), nil)
 }
 
 owner_test_clean :: proc(t: ^testing.T, a: ^Owner_Test_Audit) {
@@ -123,7 +123,7 @@ server_owner_admission_and_address_identity :: proc(t: ^testing.T) {
 		testing.expect(t, o._self == nil)
 	}
 	testing.expect_value(t, engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, {}), .Invalid_Config)
-	testing.expect_value(t, engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, mem.nil_allocator()), .None)
+	testing.expect_value(t, engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, mem.nil_allocator()), nil)
 	testing.expect_value(
 		t,
 		engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator),
@@ -133,8 +133,8 @@ server_owner_admission_and_address_identity :: proc(t: ^testing.T) {
 	_, _, e := engine_server_handshake_feed(&alias, .Initial, nil)
 	testing.expect_value(t, e, .Invalid_Owner)
 	testing.expect_value(t, engine_server_handshake_destroy(&alias), .Invalid_Owner)
-	testing.expect_value(t, engine_server_handshake_destroy(&o), .None)
-	testing.expect_value(t, engine_server_handshake_destroy(&o), .None)
+	testing.expect_value(t, engine_server_handshake_destroy(&o), nil)
+	testing.expect_value(t, engine_server_handshake_destroy(&o), nil)
 	testing.expect_value(
 		t,
 		engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator),
@@ -154,14 +154,14 @@ server_owner_fragmentation_borrows_and_suffix :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(&a)),
-			.None,
+			nil,
 		)
 		prefix := make([]u8, split)
 		copy(prefix, wire[:split])
 		n, _, e := engine_server_handshake_feed(&o, .Initial, prefix)
 		for &b in prefix {b = 0xdd}; delete(prefix)
 		testing.expect_value(t, n, split)
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		if split < len(wire) {
 			// Overwrite and free the remaining caller input after feed returns.
 			input := make([]u8, len(wire) - split + 3)
@@ -170,7 +170,7 @@ server_owner_fragmentation_borrows_and_suffix :: proc(t: ^testing.T) {
 			consumed, status, feed_error := engine_server_handshake_feed(&o, .Initial, input)
 			testing.expect_value(t, consumed, len(wire) - split)
 			testing.expect_value(t, status, .Need_Event_Drain)
-			testing.expect_value(t, feed_error, .None)
+			testing.expect_value(t, feed_error, nil)
 			for &b in input {b = 0xcc}; delete(input)
 		}
 		event, _ := engine_server_handshake_peek(&o)
@@ -187,7 +187,7 @@ server_owner_fragmentation_borrows_and_suffix :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, engine_server_handshake_accept(&o, event.id + 1), .Invalid_Event)
 		testing.expect_value(t, transcript_snapshot(&o._transcript), digest)
-		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .Invalid_Event)
 		_, status, _ := engine_server_handshake_feed(&o, .Initial, ([]u8){1})
 		testing.expect_value(t, status, .Await_Flight)
@@ -210,7 +210,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 	for i in 0 ..< len(wire) {
 		n, status, e := engine_server_handshake_feed(&o, .Initial, wire[i:i + 1])
 		testing.expect_value(t, n, 1)
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, status, .Need_Event_Drain if i == len(wire) - 1 else .Need_Input)
 	}
 	engine_server_handshake_destroy(&o)
@@ -222,7 +222,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 		p: Server_Handshake
 		engine_server_handshake_init(&p, config, owner_test_allocator(&b))
 		n, status, e := engine_server_handshake_feed(&p, .Initial, header)
-		testing.expect(t, e == .Limit || e == .Malformed)
+		testing.expect(t, e == .Limit_Exceeded || e == .Malformed_Message)
 		testing.expect_value(t, status, .Terminal)
 		testing.expect(t, n == 4 || n == 1)
 		testing.expect_value(t, b.calls, 0)
@@ -236,7 +236,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 	engine_server_handshake_init(&p, {len(wire) - 1, 128, nil, nil, .Compatible}, owner_test_allocator(&b))
 	n, _, e := engine_server_handshake_feed(&p, .Initial, wire)
 	testing.expect_value(t, n, 4)
-	testing.expect_value(t, e, .Limit)
+	testing.expect_value(t, e, .Limit_Exceeded)
 	testing.expect_value(t, b.calls, 0)
 	engine_server_handshake_destroy(&p)
 }
@@ -256,7 +256,7 @@ server_owner_events_order_and_exact_hash :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		server_handshake_publish(&o, {kind = .Handshake_Bytes, level = .Initial, bytes = bytes}),
-		.None,
+		nil,
 	)
 	event, _ := engine_server_handshake_peek(&o)
 	bytes[4] = 0xee
@@ -264,7 +264,7 @@ server_owner_events_order_and_exact_hash :: proc(t: ^testing.T) {
 	testing.expect_value(t, transcript_snapshot(&o._transcript), before)
 	testing.expect_value(t, server_handshake_publish(&o, {kind = .Complete}), .Invalid_State)
 	testing.expect_value(t, engine_server_handshake_accept(&o, event.id + 1), .Invalid_Event)
-	testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+	testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 	want := o._transcript
 	transcript_init(&want)
 	transcript_update(&want, wire)
@@ -286,7 +286,7 @@ server_owner_events_order_and_exact_hash :: proc(t: ^testing.T) {
 					secret = secret[:],
 				},
 			),
-			.None,
+			nil,
 		)
 		key, _ := engine_server_handshake_peek(&o)
 		testing.expect(t, key.id > event.id)
@@ -295,7 +295,7 @@ server_owner_events_order_and_exact_hash :: proc(t: ^testing.T) {
 		testing.expect_value(t, key.secret[0], u8(0x77))
 		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .Invalid_Event)
 		testing.expect_value(t, key.secret[0], u8(0x77))
-		testing.expect_value(t, engine_server_handshake_accept(&o, key.id), .None)
+		testing.expect_value(t, engine_server_handshake_accept(&o, key.id), nil)
 		testing.expect(t, mem.check_zero(o._secret[:]))
 	}
 	stats, _ := engine_server_handshake_stats(&o)
@@ -323,7 +323,7 @@ server_owner_pending_event_cancellation :: proc(t: ^testing.T) {
 				secret: [32]u8
 				secret[0] = 0x77
 				if kind == .Fatal {
-					server_handshake_fail(&o, .Unsupported)
+					server_handshake_fail(&o, .Unsupported_Offer)
 				} else {
 					testing.expect_value(
 						t,
@@ -337,7 +337,7 @@ server_owner_pending_event_cancellation :: proc(t: ^testing.T) {
 								secret = secret[:],
 							},
 						),
-						.None,
+						nil,
 					)
 				}
 			}
@@ -373,20 +373,20 @@ server_owner_allocator_failures_and_abnormal_grants :: proc(t: ^testing.T) {
 		if fail_at == 1 {
 			testing.expect_value(t, n, 4)
 			testing.expect_value(t, status, .Terminal)
-			testing.expect_value(t, e, .Allocation_Failed)
+			testing.expect_value(t, e, .Allocation_Refused)
 		} else {
 			event, _ := engine_server_handshake_peek(&o)
 			engine_server_handshake_accept(&o, event.id)
 			testing.expect_value(
 				t,
 				server_handshake_publish(&o, {kind = .Handshake_Bytes, bytes = ([]u8){2, 0, 0, 0}}),
-				.Allocation_Failed,
+				.Allocation_Refused,
 			)
 		}
 		fatal, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, fatal.kind, .Fatal)
-		testing.expect_value(t, fatal.error, .Allocation_Failed)
-		testing.expect_value(t, engine_server_handshake_accept(&o, fatal.id), .None)
+		testing.expect_value(t, fatal.error, .Allocation_Refused)
+		testing.expect_value(t, engine_server_handshake_accept(&o, fatal.id), nil)
 		_, terminal, _ := engine_server_handshake_feed(&o, .Initial, wire)
 		testing.expect_value(t, terminal, .Terminal)
 		engine_server_handshake_destroy(&o)
@@ -405,7 +405,7 @@ server_owner_allocator_failures_and_abnormal_grants :: proc(t: ^testing.T) {
 			o: Server_Handshake
 			engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(&a))
 			_, _, e := engine_server_handshake_feed(&o, .Initial, wire)
-			testing.expect_value(t, e, .Allocation_Failed)
+			testing.expect_value(t, e, .Allocation_Refused)
 			engine_server_handshake_destroy(&o)
 			owner_test_clean(t, &a)
 			testing.expect_value(t, a.freed, 1)
@@ -438,7 +438,7 @@ server_owner_wrong_level_partial_cancel_and_borrowed_der :: proc(t: ^testing.T) 
 	testing.expect_value(
 		t,
 		server_handshake_publish(&o, {kind = .Handshake_Bytes, level = .Handshake, bytes = der}, true),
-		.None,
+		nil,
 	)
 	event, _ := engine_server_handshake_peek(&o)
 	testing.expect(t, raw_data(event.bytes) == raw_data(der))
@@ -477,11 +477,11 @@ server_owner_hard_caps_and_identity_exhaustion :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		server_handshake_publish(&o, {kind = .Handshake_Bytes, level = .Handshake, bytes = output[:2048]}),
-		.None,
+		nil,
 	)
 	event, _ := engine_server_handshake_peek(&o)
 	testing.expect_value(t, len(event.bytes), 2048)
-	testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+	testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 	stats, _ := engine_server_handshake_stats(&o)
 	testing.expect_value(t, stats.peak_bytes, 67584)
 	testing.expect_value(t, stats.requested_bytes, 67584)
@@ -496,11 +496,11 @@ server_owner_hard_caps_and_identity_exhaustion :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		server_handshake_publish(&o, {kind = .Handshake_Bytes, bytes = ([]u8){2, 0, 0, 0}}),
-		.Identity_Exhausted,
+		.Event_Identity_Exhausted,
 	)
 	_, status, e := engine_server_handshake_feed(&o, .Initial, wire)
 	testing.expect_value(t, status, .Terminal)
-	testing.expect_value(t, e, .Identity_Exhausted)
+	testing.expect_value(t, e, .Event_Identity_Exhausted)
 	engine_server_handshake_destroy(&o)
 	owner_test_clean(t, &a)
 }
@@ -522,7 +522,7 @@ server_owner_output_grant_failures_and_rejected_events :: proc(t: ^testing.T) {
 			testing.expect_value(
 				t,
 				server_handshake_publish(&o, {kind = .Handshake_Bytes, bytes = ([]u8){2, 0, 0, 0}}),
-				.Allocation_Failed,
+				.Allocation_Refused,
 			)
 			engine_server_handshake_destroy(&o)
 			owner_test_clean(t, &a)
@@ -996,10 +996,10 @@ parameters_test_hello :: proc(
 }
 
 parameters_test_ready :: proc(t: ^testing.T, o: ^Server_Handshake, a: ^Owner_Test_Audit, wire: []u8) -> u64 {
-	testing.expect_value(t, engine_server_handshake_init(o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(a)), .None)
+	testing.expect_value(t, engine_server_handshake_init(o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(a)), nil)
 	n, _, e := engine_server_handshake_feed(o, .Initial, wire)
 	testing.expect_value(t, n, len(wire))
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	event, _ := engine_server_handshake_peek(o)
 	testing.expect_value(t, event.kind, .Peer_Parameters)
 	return event.id
@@ -1022,17 +1022,17 @@ server_parameters_policy_and_opaque_preference :: proc(t: ^testing.T) {
 		config := Server_Handshake_Parameters_Config {
 			alpn_protocols = []string{"\x00\xff", "h2"},
 		}
-		want := Server_Handshake_Error.None
+		want: Error
 		if mode == 1 {
 			config.alpn_protocols = []string{"H2", "h2"}
 		}
 		if mode == 3 {
 			config.require_alpn = true
-			want = .No_Application_Protocol
+			want = .No_Common_Protocol
 		}
 		if mode == 4 {
 			config.alpn_protocols = []string{"http/1.1"}
-			want = .No_Application_Protocol
+			want = .No_Common_Protocol
 		}
 		if mode == 5 {
 			config.alpn_protocols = nil
@@ -1056,9 +1056,9 @@ server_parameters_policy_and_opaque_preference :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, engine_server_handshake_select_parameters(&o, id + 1, config), .Invalid_Event)
 		testing.expect_value(t, engine_server_handshake_select_parameters(&o, id, config), want)
-		if want == .None {
+		if want == nil {
 			p, e := engine_server_handshake_parameters(&o)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			expected := "\x00\xff"
 			if mode == 1 {
 				expected = "H2"
@@ -1134,7 +1134,7 @@ server_parameters_offer_validation_and_config_bounds :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			e,
-			.Invalid_Config if mode == 1 || mode == 2 || mode == 5 else .No_Application_Protocol,
+			.Invalid_Config if mode == 1 || mode == 2 || mode == 5 else .No_Common_Protocol,
 		)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
@@ -1188,29 +1188,29 @@ server_parameters_quic_mode_limits_and_owned_storage :: proc(t: ^testing.T) {
 		if mode == 9 {
 			a.fail_at = 2
 		}
-		want := Server_Handshake_Error.None
+		want: Error
 		if mode == 1 {
 			want = .Invalid_Config
 		}
 		if mode == 2 {
-			want = .Limit
+			want = .Limit_Exceeded
 		}
 		if mode == 3 || mode == 5 {
-			want = .Malformed
+			want = .Malformed_Message
 		}
 		if mode == 4 || mode == 7 {
-			want = .No_Application_Protocol
+			want = .No_Common_Protocol
 		}
 		if mode == 6 {
-			want = .Unsupported
+			want = .Unsupported_Offer
 		}
 		if mode == 9 {
-			want = .Allocation_Failed
+			want = .Allocation_Refused
 		}
 		testing.expect_value(t, engine_server_handshake_select_parameters(&o, id, config), want)
-		if want == .None {
+		if want == nil {
 			p, e := engine_server_handshake_parameters(&o)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			testing.expect_value(t, len(p.alpn), 255)
 			testing.expect_value(t, len(p.peer_quic), n)
 			testing.expect_value(t, len(p.local_quic), n)
@@ -1224,7 +1224,7 @@ server_parameters_quic_mode_limits_and_owned_storage :: proc(t: ^testing.T) {
 			}
 			// Encoder output is exact and hashed only when accepted.
 			before := transcript_snapshot(&o._transcript)
-			testing.expect_value(t, server_parameters_extensions(&o), .None)
+			testing.expect_value(t, server_parameters_extensions(&o), nil)
 			event, _ := engine_server_handshake_peek(&o)
 			testing.expect_value(t, event.kind, .Handshake_Bytes)
 			testing.expect_value(t, len(event.bytes), 1296 if n == 1024 else 272)
@@ -1235,7 +1235,7 @@ server_parameters_quic_mode_limits_and_owned_storage :: proc(t: ^testing.T) {
 			testing.expect_value(t, transcript_snapshot(&o._transcript), before)
 			expected := o._transcript
 			transcript_update(&expected, event.bytes)
-			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 			testing.expect_value(t, transcript_snapshot(&o._transcript), transcript_snapshot(&expected))
 			fmt.printf(
 				"parameters: owner=%d parameter bytes=%d peak=%d allocations=%d\n",
@@ -1270,7 +1270,7 @@ server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 				id,
 				{mode = .QUIC, alpn_protocols = []string{"opaque"}, quic_transport_parameters = []u8{9, 8}},
 			),
-			.None,
+			nil,
 		)
 		if mode == 4 {
 			a.fail_at = 3
@@ -1281,7 +1281,7 @@ server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000)),
-			.None,
+			nil,
 		)
 		transcript: Handshake_Transcript
 		transcript_init(&transcript)
@@ -1307,7 +1307,7 @@ server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 		}
 		if mode != 4 && mode != 5 {
 			p, e := engine_server_handshake_parameters(&o)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			testing.expect(t, !p.authenticated)
 			if mode == 2 {
 				engine_server_handshake_abort(&o)
@@ -1316,15 +1316,15 @@ server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 			} else {
 				finished: [36]u8
 				_, fe := finished_encode(finished[:], secret, transcript_snapshot(&transcript))
-				assert(fe == .None)
+				assert(fe == nil)
 				if mode == 1 {
 					finished[35] ~= 1
 				}
 				_, _, he := engine_server_handshake_feed(&o, .Handshake, finished[:])
-				testing.expect_value(t, he, .Finished_Failed if mode == 1 else .None)
+				testing.expect_value(t, he, Error(.Finished_Failed) if mode == 1 else nil)
 				if mode != 1 {
 					p, e = engine_server_handshake_parameters(&o)
-					testing.expect_value(t, e, .None)
+					testing.expect_value(t, e, nil)
 					testing.expect(t, p.authenticated)
 					testing.expect_value(t, string(p.alpn), "opaque")
 					testing.expect_value(t, a.live, 11)
@@ -1368,7 +1368,7 @@ server_parameters_allocation_faults_and_pending_event_cancel :: proc(t: ^testing
 				id,
 				{mode = .QUIC, alpn_protocols = []string{"h3"}, quic_transport_parameters = []u8{2}},
 			),
-			.None,
+			nil,
 		)
 		engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
 		for _ in 0 ..< stop {
@@ -1418,12 +1418,12 @@ server_parameters_allocation_faults_and_pending_event_cancel :: proc(t: ^testing
 		e := engine_server_handshake_select_parameters(&o, id, {alpn_protocols = []string{"h3"}})
 		// Selecting parameters accepts an existing event, without allocating a
 		// new identity. Exhaustion is detected at the next producer event.
-		testing.expect_value(t, e, .None if mode == 4 else .Allocation_Failed)
+		testing.expect_value(t, e, nil if mode == 4 else Error(.Allocation_Refused))
 		if mode == 4 {
 			engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
 			event, _ := engine_server_handshake_peek(&o)
 			testing.expect_value(t, event.kind, .None)
-			testing.expect_value(t, o._error, .Identity_Exhausted)
+			testing.expect_value(t, o._error, .Event_Identity_Exhausted)
 		}
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
@@ -1456,9 +1456,9 @@ server_parameters_maximum_simultaneous_grants :: proc(t: ^testing.T) {
 			id,
 			{mode = .QUIC, alpn_protocols = []string{string(name[:])}, quic_transport_parameters = local[:]},
 		),
-		.None,
+		nil,
 	)
-	testing.expect_value(t, server_parameters_extensions(&o), .None)
+	testing.expect_value(t, server_parameters_extensions(&o), nil)
 	testing.expect_value(t, a.peak, 69887)
 	testing.expect_value(t, a.calls, 3)
 	fmt.printf("parameters maximum CH+owned selections+scratch: %d bytes, %d allocations\n", a.peak, a.calls)
@@ -1508,11 +1508,11 @@ retry_test_begin :: proc(
 	a: ^Owner_Test_Audit,
 	wire: []u8,
 ) -> Server_Handshake_Event {
-	testing.expect_value(t, engine_server_handshake_init(o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(a)), .None)
+	testing.expect_value(t, engine_server_handshake_init(o, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(a)), nil)
 	n, status, e := engine_server_handshake_feed(o, .Initial, wire)
 	testing.expect_value(t, n, len(wire))
 	testing.expect_value(t, status, .Need_Event_Drain)
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	event, _ := engine_server_handshake_peek(o)
 	testing.expect_value(t, event.kind, .Handshake_Bytes)
 	testing.expect_value(t, event.level, .Initial)
@@ -1565,17 +1565,17 @@ server_retry_owner_size_every_split_and_transcript :: proc(t: ^testing.T) {
 				n, st, e := engine_server_handshake_feed(&o, .Initial, ch2)
 				testing.expect_value(t, n, 0)
 				testing.expect_value(t, st, .Need_Event_Drain)
-				testing.expect_value(t, e, .None)
+				testing.expect_value(t, e, nil)
 				testing.expect_value(t, engine_server_handshake_start_flight(&o, nil, time.Time{}), .Invalid_State)
 			}
 			transcript_update(&reference, event.bytes)
-			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 			testing.expect_value(t, transcript_snapshot(&o._transcript), transcript_snapshot(&reference))
 			prefix := make([]u8, split)
 			copy(prefix, ch2[:split])
 			n, _, e := engine_server_handshake_feed(&o, .Initial, prefix)
 			testing.expect_value(t, n, split)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			for &b in prefix {b = 0xee}; delete(prefix)
 			if split < len(ch2) {
 				suffix := make([]u8, len(ch2) - split + 2)
@@ -1583,7 +1583,7 @@ server_retry_owner_size_every_split_and_transcript :: proc(t: ^testing.T) {
 				consumed, st, feed_error := engine_server_handshake_feed(&o, .Initial, suffix)
 				testing.expect_value(t, consumed, len(ch2) - split)
 				testing.expect_value(t, st, .Need_Event_Drain)
-				testing.expect_value(t, feed_error, .None)
+				testing.expect_value(t, feed_error, nil)
 				for &b in suffix {b = 0xdd}; delete(suffix)
 			}
 			transcript_update(&reference, ch2)
@@ -1661,7 +1661,7 @@ server_retry_rejects_changed_or_second_retry_hellos :: proc(t: ^testing.T) {
 		n, st, e := engine_server_handshake_feed(&o, .Initial, ch2)
 		testing.expect_value(t, n, len(ch2))
 		testing.expect_value(t, st, .Terminal)
-		testing.expect_value(t, e, .Malformed)
+		testing.expect_value(t, e, .Malformed_Message)
 		fatal, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, fatal.kind, .Fatal)
 		testing.expect(t, !server_retry_active(&o))
@@ -1685,7 +1685,7 @@ server_retry_partial_cancel_allocation_failure_and_limits :: proc(t: ^testing.T)
 			engine_server_handshake_accept(&o, event.id)
 			n, _, e := engine_server_handshake_feed(&o, .Initial, ch2[:stop])
 			testing.expect_value(t, n, stop)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 		}
 		engine_server_handshake_abort(&o)
 		engine_server_handshake_destroy(&o)
@@ -1711,7 +1711,7 @@ server_retry_partial_cancel_allocation_failure_and_limits :: proc(t: ^testing.T)
 			}
 			if point == 2 { 	// Inject only after ordinary ClientHello allocation.
 				n, _, e := engine_server_handshake_feed(&o, .Initial, ch1[:len(ch1) - 1])
-				assert(n == len(ch1) - 1 && e == .None)
+				assert(n == len(ch1) - 1 && e == nil)
 				if fault == 0 {
 					a.fail_at = 2
 				} else if fault == 1 {
@@ -1741,7 +1741,7 @@ server_retry_partial_cancel_allocation_failure_and_limits :: proc(t: ^testing.T)
 			}
 			fatal, _ := engine_server_handshake_peek(&o)
 			testing.expect_value(t, fatal.kind, .Fatal)
-			testing.expect_value(t, fatal.error, .Allocation_Failed)
+			testing.expect_value(t, fatal.error, .Allocation_Refused)
 			engine_server_handshake_destroy(&o)
 			owner_test_clean(t, &a)
 		}
@@ -1759,12 +1759,12 @@ server_retry_partial_cancel_allocation_failure_and_limits :: proc(t: ^testing.T)
 		}
 		if mode == 1 {
 			_, _, e := engine_server_handshake_feed(&o, .Initial, []u8{1, 1, 0, 0})
-			testing.expect_value(t, e, .Limit)
+			testing.expect_value(t, e, .Limit_Exceeded)
 		}
 		if mode == 2 {
 			o._next_id = max(u64)
 			_, _, e := engine_server_handshake_feed(&o, .Initial, ch2)
-			testing.expect_value(t, e, .Identity_Exhausted)
+			testing.expect_value(t, e, .Event_Identity_Exhausted)
 		}
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
@@ -1795,7 +1795,7 @@ server_retry_maximum_grants_and_invalid_p256_point :: proc(t: ^testing.T) {
 	engine_server_handshake_accept(&o, event.id)
 	n, _, e := engine_server_handshake_feed(&o, .Initial, second[:])
 	testing.expect_value(t, n, 65536)
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect_value(t, a.peak, 133120)
 	testing.expect_value(t, a.calls, 3)
 	fmt.printf("retry max first+second hello+scratch=%d bytes/%d grants; live after CH2=%d\n", a.peak, a.calls, a.live)
@@ -1824,19 +1824,19 @@ server_retry_maximum_grants_and_invalid_p256_point :: proc(t: ^testing.T) {
 		engine_server_handshake_init(&p, SERVER_HANDSHAKE_DEFAULT_CONFIG, owner_test_allocator(&b))
 		_, _, feed_error := engine_server_handshake_feed(&p, .Initial, wire)
 		if mode < 2 {
-			testing.expect_value(t, feed_error, .None)
+			testing.expect_value(t, feed_error, nil)
 			peer, _ := engine_server_handshake_peek(&p)
 			engine_server_handshake_accept(&p, peer.id)
 			testing.expect_value(
 				t,
 				engine_server_handshake_start_flight(&p, store, time.from_nanoseconds(1790000000 * 1000000000)),
-				.None,
+				nil,
 			)
 			fatal, _ := engine_server_handshake_peek(&p)
 			testing.expect_value(t, fatal.kind, .Fatal)
-			testing.expect_value(t, fatal.error, .Malformed)
+			testing.expect_value(t, fatal.error, .Malformed_Message)
 		} else {
-			testing.expect_value(t, feed_error, .Malformed)
+			testing.expect_value(t, feed_error, .Malformed_Message)
 		}
 		engine_server_handshake_destroy(&p)
 		owner_test_clean(t, &b)
@@ -1943,7 +1943,7 @@ server_retry_failure_preserves_last_available_event_identity :: proc(t: ^testing
 			o._next_id = max(u64) - 1
 			a.fail_at = 2
 			_, _, e := engine_server_handshake_feed(&o, .Initial, wire[len(wire) - 1:])
-			testing.expect_value(t, e, .Allocation_Failed)
+			testing.expect_value(t, e, .Allocation_Refused)
 		} else {
 			store := flight_test_store(t)
 			engine_server_handshake_feed(&o, .Initial, wire)
@@ -2009,7 +2009,7 @@ flight_test_start :: proc(
 	testing.expect_value(
 		t,
 		engine_server_handshake_start_flight(o, store, time.from_nanoseconds(1790000000 * 1000000000)),
-		.None,
+		nil,
 	)
 }
 
@@ -2034,7 +2034,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 		private, random: [32]u8
 		for &b, i in private[:] {b = u8(100 + i)}
 		for &b, i in random[:] {b = u8(200 + i)}
-		testing.expect_value(t, server_flight_prepare_hello(&o, private, random), .None)
+		testing.expect_value(t, server_flight_prepare_hello(&o, private, random), nil)
 		var_private := client_private
 		shared: [32]u8
 		expected_hs: Handshake_Secrets
@@ -2045,7 +2045,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 		started := time.tick_now()
 		for events := 0; events < 100; events += 1 {
 			event, e := engine_server_handshake_peek(&o)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			if event.kind == .None {
 				break
 			}
@@ -2066,7 +2066,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 					testing.expect_value(t, string(sh[6:38]), string(random[:]))
 					x25519.scalarmult(shared[:], var_private[:], sh[len(sh) - 32:])
 					hs, he := handshake_secrets_derive(shared, hello, sh)
-					assert(he == .None)
+					assert(he == nil)
 					expected_hs = hs
 					transcript_update(&reference, sh)
 					testing.expect_value(
@@ -2107,7 +2107,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 				testing.expect_value(t, string(event.secret), string(expected[:]))
 				secret_index += 1
 			}
-			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 			testing.expect_value(t, transcript_snapshot(&o._transcript), transcript_snapshot(&reference))
 			// Closing the store retires the generation, but every pending DER
 			// chunk/signature still succeeds under the same live lease. The
@@ -2164,7 +2164,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 				testing.expect_value(
 					t,
 					engine_finished_verify(msg, expected_hs.server_traffic_secret, transcript_snapshot(&verify_transcript)),
-					.None,
+					nil,
 				)
 			}
 			transcript_update(&verify_transcript, msg)
@@ -2215,7 +2215,10 @@ server_flight_admission_rejections :: proc(t: ^testing.T) {
 			s = nil
 		}
 		e := engine_server_handshake_start_flight(&o, s, now)
-		testing.expect(t, e == .Unsupported || e == .Credential_Failed)
+		// The credential or its store refused, with its own cause.
+		_, credential := e.(Credential_Error)
+		_, refused := e.(Credential_Store_Error)
+		testing.expectf(t, e == .Unsupported_Offer || credential || refused, "mode %d: %v", mode, e)
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal)
 		stats, _ := credential_store_stats(store)
@@ -2253,7 +2256,7 @@ server_flight_abort_each_event_and_allocation_failure :: proc(t: ^testing.T) {
 			if event.kind == .None {
 				break
 			}
-			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 		}
 		event, _ := engine_server_handshake_peek(&o)
 		engine_server_handshake_abort(&o)
@@ -2309,7 +2312,7 @@ server_flight_rejects_zero_share_and_signing_failure :: proc(t: ^testing.T) {
 			for o._flight.stage != .Verify {
 				event, _ := engine_server_handshake_peek(&o)
 				assert(event.kind != .None && event.kind != .Fatal)
-				assert(engine_server_handshake_accept(&o, event.id) == .None)
+				assert(engine_server_handshake_accept(&o, event.id) == nil)
 			}
 			// Simulate a lost lease at the signing boundary (internal fault
 			// injection only). It must terminate without bytes or success.
@@ -2317,7 +2320,7 @@ server_flight_rejects_zero_share_and_signing_failure :: proc(t: ^testing.T) {
 		}
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal)
-		testing.expect_value(t, event.error, .Malformed if bad_share else .Signing_Failed)
+		testing.expect_value(t, event.error, .Malformed_Message if bad_share else .Invalid_Lease)
 		stats, _ := credential_store_stats(store)
 		testing.expect_value(t, stats.active_leases, 0)
 		engine_server_handshake_destroy(&o)
@@ -2351,20 +2354,20 @@ finished_test_start :: proc(
 		n, status, e := engine_server_handshake_feed(o, .Handshake, ([]u8){20, 0, 0, 32})
 		testing.expect_value(t, n, 0)
 		testing.expect_value(t, status, .Need_Event_Drain)
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		if event.kind == .Handshake_Bytes {
 			transcript_update(&transcript, event.bytes)
 		}
 		if event.kind == .Traffic_Secret && event.level == .Handshake && event.direction == .Read {
 			copy(secret[:], event.secret)
 		}
-		testing.expect_value(t, engine_server_handshake_accept(o, event.id), .None)
+		testing.expect_value(t, engine_server_handshake_accept(o, event.id), nil)
 	}
 	testing.expect_value(t, o._phase, .Await_Client_Finished)
 	testing.expect_value(t, transcript_snapshot(&o._transcript), transcript_snapshot(&transcript))
 	n, e := finished_encode(wire[:], secret, transcript_snapshot(&transcript))
 	testing.expect_value(t, n, 36)
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	return
 }
 
@@ -2402,23 +2405,23 @@ server_finished_every_split_and_single_completion :: proc(t: ^testing.T) {
 				n, status, e := engine_server_handshake_feed(&o, .Handshake, wire[i:i + 1])
 				testing.expect_value(t, n, 1)
 				testing.expect_value(t, status, .Need_Input)
-				testing.expect_value(t, e, .None)
+				testing.expect_value(t, e, nil)
 			}
 			n, status, e := engine_server_handshake_feed(&o, .Handshake, wire[35:])
 			testing.expect_value(t, n, 1)
 			testing.expect_value(t, status, .Need_Event_Drain)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 		} else {
 			prefix := wire
 			n, status, e := engine_server_handshake_feed(&o, .Handshake, prefix[:split])
 			testing.expect_value(t, n, split)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			for &b in prefix[:] {b = 0xaa} 	// Feed retained no caller borrow.
 			if split < 36 {
 				testing.expect_value(t, status, .Need_Input)
 				n, status, e = engine_server_handshake_feed(&o, .Handshake, wire[split:])
 				testing.expect_value(t, n, 36 - split)
-				testing.expect_value(t, e, .None)
+				testing.expect_value(t, e, nil)
 			}
 			testing.expect_value(t, status, .Need_Event_Drain)
 		}
@@ -2439,12 +2442,12 @@ server_finished_every_split_and_single_completion :: proc(t: ^testing.T) {
 			testing.expect_value(t, status, .Terminal)
 			testing.expect_value(t, e, .Invalid_State)
 		}
-		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .Invalid_Event)
 		n, status, e := engine_server_handshake_feed(&o, .Handshake, nil)
 		testing.expect_value(t, n, 0)
 		testing.expect_value(t, status, .Terminal)
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		none, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, none.kind, .None)
 		engine_server_handshake_destroy(&o)
@@ -2465,12 +2468,12 @@ server_finished_malformed_mac_transcript_suffix_and_exhaustion :: proc(t: ^testi
 		input: [72]u8
 		copy(input[:], wire[:])
 		length := 36
-		want := Server_Handshake_Error.Finished_Failed
+		want: Error = .Finished_Failed
 		count := 36
 		if mode < 36 {
 			input[mode] ~= 1
 			if mode < 4 {
-				want = .Malformed
+				want = .Malformed_Message
 				count = 1 if mode == 0 else 4
 			}
 		} else if mode == 36 {
@@ -2478,14 +2481,14 @@ server_finished_malformed_mac_transcript_suffix_and_exhaustion :: proc(t: ^testi
 		} else if mode == 37 {
 			copy(input[36:], wire[:])
 			length = 72
-			want = .Malformed
+			want = .Malformed_Message
 		} else if mode == 38 {
 			input[36] = 0xff
 			length = 37
-			want = .Malformed
+			want = .Malformed_Message
 		} else {
 			o._next_id = max(u64)
-			want = .Identity_Exhausted
+			want = .Event_Identity_Exhausted
 		}
 		n, status, e := engine_server_handshake_feed(&o, .Handshake, input[:length])
 		testing.expect_value(t, n, count)
@@ -2499,7 +2502,7 @@ server_finished_malformed_mac_transcript_suffix_and_exhaustion :: proc(t: ^testi
 		testing.expect_value(t, status, .Terminal)
 		testing.expect_value(t, e, want)
 		if event.kind == .Fatal {
-			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 		}
 		engine_server_handshake_abort(&o)
 		engine_server_handshake_destroy(&o)
@@ -2520,7 +2523,7 @@ server_finished_wrong_level_partial_cancel_and_pending_complete_teardown :: proc
 			wire := finished_test_start(t, &o, &a, store)
 			n, _, e := engine_server_handshake_feed(&o, .Handshake, wire[:stop])
 			testing.expect_value(t, n, stop)
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			if stop < 36 && mode < 2 {
 				level := Server_Handshake_Level.Initial if mode == 0 else .Application
 				consumed, status, feed_error := engine_server_handshake_feed(&o, level, wire[stop:])
@@ -2561,7 +2564,7 @@ server_finished_binds_the_credential_generation_without_holding_it :: proc(t: ^t
 				wire[35] ~= 1
 			}
 			_, _, e := engine_server_handshake_feed(&o, .Handshake, wire[:])
-			testing.expect_value(t, e, .None if mode == 0 else .Finished_Failed)
+			testing.expect_value(t, e, nil if mode == 0 else Error(.Finished_Failed))
 		} else if mode == 2 {
 			engine_server_handshake_abort(&o)
 		} else if mode == 3 {
@@ -2611,7 +2614,7 @@ server_handshake_returns_the_lease_before_client_finished :: proc(t: ^testing.T)
 	testing.expect_value(
 		t,
 		engine_server_handshake_start_flight(&o2, store, time.from_nanoseconds(1790000000 * 1000000000)),
-		.None,
+		nil,
 	)
 	ss, _ = credential_store_stats(store)
 	testing.expect_value(t, ss.active_leases, 1)
@@ -2682,28 +2685,28 @@ server_tickets_authenticated_rotation_expiry_and_revocation :: proc(t: ^testing.
 @(private)
 ticket_test_issue :: proc(t: ^testing.T, identity: ^Credential_Store, config: Server_Handshake_Config) -> Session {
 	owner: Server_Handshake
-	assert(engine_server_handshake_init(&owner, config, context.allocator) == .None)
+	assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
 	defer engine_server_handshake_destroy(&owner)
 	wire: [1024]u8
 	hello, _ := flight_test_hello(wire[:])
 	_, _, e := engine_server_handshake_feed(&owner, .Initial, hello)
-	assert(e == .None)
+	assert(e == nil)
 	event, _ := engine_server_handshake_peek(&owner)
-	assert(engine_server_handshake_accept(&owner, event.id) == .None)
-	assert(engine_server_handshake_start_flight(&owner, identity, time.now()) == .None)
+	assert(engine_server_handshake_accept(&owner, event.id) == nil)
+	assert(engine_server_handshake_start_flight(&owner, identity, time.now()) == nil)
 	for _ in 0 ..< 100 {
 		event, _ = engine_server_handshake_peek(&owner)
 		if event.kind == .None {
 			break
 		}
 		assert(event.kind != .Fatal)
-		assert(engine_server_handshake_accept(&owner, event.id) == .None)
+		assert(engine_server_handshake_accept(&owner, event.id) == nil)
 	}
 	master := owner._resumption.master
 	defer crypto.zero_explicit(&master, size_of(master))
 	finished: [36]u8
 	_, fe := finished_encode(finished[:], server_test_client_secret(&owner), transcript_snapshot(&owner._transcript))
-	assert(fe == .None)
+	assert(fe == nil)
 	transcript := owner._transcript
 	transcript_update(&transcript, finished[:])
 	hash := transcript_snapshot(&transcript)
@@ -2711,17 +2714,17 @@ ticket_test_issue :: proc(t: ^testing.T, identity: ^Credential_Store, config: Se
 	schedule_expand(.SHA256, master[:], "res master", hash[:], secret[:])
 	defer crypto.zero_explicit(&secret, size_of(secret))
 	_, _, e = engine_server_handshake_feed(&owner, .Handshake, finished[:])
-	assert(e == .None)
+	assert(e == nil)
 	event, _ = engine_server_handshake_peek(&owner)
 	testing.expect_value(t, event.kind, .Handshake_Bytes)
 	testing.expect_value(t, event.level, .Application)
 	session: Session
 	assert(session_remember(&session, secret, event.bytes, "localhost", time.now()))
 	testing.expect(t, !server_handshake_resumed(&owner))
-	assert(engine_server_handshake_accept(&owner, event.id) == .None)
+	assert(engine_server_handshake_accept(&owner, event.id) == nil)
 	event, _ = engine_server_handshake_peek(&owner)
 	testing.expect_value(t, event.kind, .Complete)
-	assert(engine_server_handshake_accept(&owner, event.id) == .None)
+	assert(engine_server_handshake_accept(&owner, event.id) == nil)
 	testing.expect_value(t, owner._stats.live_bytes, 0)
 	return session
 }
@@ -2761,13 +2764,13 @@ server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 			wire[n - 1] ~= 1
 		}
 		owner: Server_Handshake
-		assert(engine_server_handshake_init(&owner, config, context.allocator) == .None)
+		assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
 		_, _, e := engine_server_handshake_feed(&owner, .Initial, wire[:n])
-		assert(e == .None)
+		assert(e == nil)
 		event, _ := engine_server_handshake_peek(&owner)
-		assert(engine_server_handshake_accept(&owner, event.id) == .None)
+		assert(engine_server_handshake_accept(&owner, event.id) == nil)
 		if mode == 5 {
-			assert(server_parameters_select(&owner, {}) == .None)
+			assert(server_parameters_select(&owner, {}) == nil)
 			owner._parameters.value.alpn = transmute([]u8)string("h2")
 		}
 		if mode == 7 {
@@ -2785,7 +2788,7 @@ server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 		defer root_pool_destroy(&roots)
 		policy: Client_Auth_Config
 		if mode == 9 {
-			assert(engine_root_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")).kind == .None)
+			assert(engine_root_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")) == nil)
 			policy = {
 				mode  = .Require,
 				roots = roots.roots[:roots.count],
@@ -2800,7 +2803,7 @@ server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 		if mode == 1 {
 			testing.expect_value(t, e, .Binder_Failed)
 		} else {
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			testing.expect_value(t, owner._resumed, mode == 0)
 		}
 		// Changed authenticated context must choose a complete new handshake.
@@ -2856,13 +2859,13 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 		owner_test_ready(t, &o, &a, hello)
 		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
 		if mode != 0 {
-			testing.expect_value(t, e, .Unsupported)
+			testing.expect_value(t, e, .Unsupported_Offer)
 		} else {
-			testing.expect_value(t, e, .None)
+			testing.expect_value(t, e, nil)
 			saw_verify := false
 			for _ in 0 ..< 100 {
 				event, ee := engine_server_handshake_peek(&o)
-				testing.expect_value(t, ee, .None)
+				testing.expect_value(t, ee, nil)
 				if event.kind == .None {
 					break
 				}
@@ -2872,7 +2875,7 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 					testing.expect_value(t, hello_u16(event.bytes, 4), u16(0x0403))
 					testing.expect(t, len(event.bytes) >= 16 && len(event.bytes) <= 80)
 				}
-				testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .None)
+				testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
 			}
 			testing.expect(t, saw_verify)
 			testing.expect_value(t, o._phase, .Await_Client_Finished)
@@ -2942,7 +2945,7 @@ server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
 		owner_test_ready(t, &o, &a, hello)
 		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
 		good := mode == 0 || mode == 1 || mode == 7
-		testing.expect_value(t, e, .None if good else .Unsupported)
+		testing.expect_value(t, e, nil if good else Error(.Unsupported_Offer))
 		before, _ := credential_store_stats(store)
 		testing.expect_value(t, before.active_leases, 1 if good else 0)
 		engine_server_handshake_destroy(&o)

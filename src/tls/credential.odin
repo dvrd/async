@@ -24,11 +24,9 @@ Credential_Limits :: struct {
 }
 Credential_Error :: enum {
 	None,
-	Invalid_Input,
 	Invalid_Limits,
 	Input_Limit,
 	Storage_Limit,
-	Allocation_Failed,
 	Malformed_PEM,
 	Malformed_Certificate,
 	Malformed_Key,
@@ -36,16 +34,15 @@ Credential_Error :: enum {
 	Key_Mismatch,
 	Invalid_Handle,
 	Invalid_Index,
-	Not_Yet_Valid,
-	Expired,
+	Leaf_Not_Yet_Valid,
+	Leaf_Expired,
 	Key_Usage,
 	Extended_Key_Usage,
 	Unhandled_Critical,
 	Output_Too_Small,
 	Output_Aliases_Owner,
-	Entropy_Unavailable,
 	Signing_Failed,
-	Unsupported_Signature_Scheme,
+	Unsupported_Signing_Scheme,
 }
 Credential_Storage_Usage :: struct {
 	retained_bytes, peak_bytes: int,
@@ -122,7 +119,7 @@ credential_create :: proc(
 		return nil, .Invalid_Limits
 	}
 	if len(chain_pem) == 0 || len(key_pem) == 0 || allocator.procedure == nil {
-		return nil, Credential_Error.Invalid_Input
+		return nil, .Invalid_Input
 	}
 	if len(chain_pem) > l.max_chain_pem_bytes || len(key_pem) > l.max_key_pem_bytes {
 		return nil, .Input_Limit
@@ -140,7 +137,7 @@ credential_create :: proc(
 	)
 	if allocation != nil || len(storage) != size_of(Credential_Owner) || raw_data(storage) == nil {
 		credential_wipe_grant(allocator, storage, align_of(Credential_Owner))
-		return nil, .Allocation_Failed
+		return nil, mem.Allocator_Error.Out_Of_Memory
 	}
 	for &b in storage {b = 0}
 	owner := cast(^Credential_Owner)raw_data(storage)
@@ -195,7 +192,7 @@ credential_create :: proc(
 		} else {
 			der, de := slice.clone(cert_block.data[:], budget)
 			if de != nil || len(der) != len(cert_block.data) {
-				cert_error = credential_allocation_error(owner, .Allocation_Failed)
+				cert_error = credential_allocation_error(owner, mem.Allocator_Error.Out_Of_Memory)
 			} else {
 				cert, xe := x509.parse(der, budget)
 				if xe != .None {
@@ -294,10 +291,10 @@ credential_check_leaf_usage :: proc(credential: ^Credential, now: time.Time, usa
 	}
 	leaf := &(cast(^Credential_Owner)credential).certs[0]
 	if time.to_unix_nanoseconds(now) < time.to_unix_nanoseconds(leaf.not_before) {
-		return .Not_Yet_Valid
+		return .Leaf_Not_Yet_Valid
 	}
 	if time.to_unix_nanoseconds(now) > time.to_unix_nanoseconds(leaf.not_after) {
-		return .Expired
+		return .Leaf_Expired
 	}
 	if leaf.unhandled_critical {
 		return .Unhandled_Critical
@@ -328,7 +325,7 @@ credential_sign_digest_pss_sha256 :: proc(
 		return 0, .Invalid_Handle
 	}
 	if !crypto.HAS_RAND_BYTES {
-		return 0, Credential_Error.Entropy_Unavailable
+		return 0, .Entropy_Unavailable
 	}
 	owner := cast(^Credential_Owner)credential
 	if owner.scheme != .RSA_PSS_RSAE_SHA256 {return 0, .Unsupported_Key}
@@ -400,12 +397,12 @@ credential_overlaps :: proc(a: rawptr, an: int, b: rawptr, bn: int) -> bool {
 	return x - y < uintptr(bn)
 }
 @(private)
-credential_allocation_error :: proc(owner: ^Credential_Owner, fallback: Credential_Error) -> Credential_Error {
+credential_allocation_error :: proc(owner: ^Credential_Owner, fallback: Error) -> Error {
 	if owner.limit_hit {
 		return .Storage_Limit
 	}
 	if owner.allocation_failed {
-		return .Allocation_Failed
+		return mem.Allocator_Error.Out_Of_Memory
 	}
 	return fallback
 }
@@ -580,7 +577,7 @@ credential_certificate_pss_parameters :: proc(credential: ^Credential, index: in
 	}
 	cert := &owner.certs[index]
 	if cert.signature_algorithm != .RSA_PSS {
-		return {}, .Unsupported_Signature_Scheme
+		return {}, .Unsupported_Signing_Scheme
 	}
 	return {cert.pss_hash, cert.pss_mgf_hash, cert.pss_salt_len}, nil
 }
@@ -611,10 +608,10 @@ credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signa
 	}
 	owner := cast(^Credential_Owner)credential
 	if scheme == .None || scheme != owner.scheme {
-		return 0, .Unsupported_Signature_Scheme
+		return 0, .Unsupported_Signing_Scheme
 	}
 	if !crypto.HAS_RAND_BYTES {
-		return 0, Credential_Error.Entropy_Unavailable
+		return 0, .Entropy_Unavailable
 	}
 	if scheme == .RSA_PSS_RSAE_SHA256 {
 		digest: [32]u8

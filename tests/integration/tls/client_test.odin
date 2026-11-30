@@ -586,7 +586,7 @@ finished_rejects_modified_mac_transcript_and_traffic_secret :: proc(t: ^testing.
 	for &value, i in transcript do value = u8(255 - i)
 	message: [tls.FINISHED_MESSAGE_SIZE]u8
 	size, encode_error := tls.finished_encode(message[:], secret, transcript)
-	testing.expect_value(t, encode_error, .None)
+	testing.expect_value(t, encode_error, nil)
 	testing.expect_value(t, size, len(message))
 	testing.expect_value(t, tls.finished_verify(message[:], secret, transcript), nil)
 

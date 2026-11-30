@@ -47,6 +47,31 @@ alert_level_is_warning_only_for_closure_alerts :: proc(t: ^testing.T) {
 	}
 }
 
+// A received alert is always an error: its own for a description RFC 8446
+// names, a decode error for a level that is neither warning nor fatal, and an
+// internal error for a description without a member, whatever its value.
+@(test)
+peer_alert_is_an_error_whatever_the_peer_sent :: proc(t: ^testing.T) {
+	testing.expect_value(t, peer_alert_error(2, 40), Protocol_Error.Handshake_Failure)
+	testing.expect_value(t, peer_alert_error(1, 0), Protocol_Error.Close_Notify)
+	testing.expect_value(t, peer_alert_error(2, 120), Protocol_Error.No_Application_Protocol)
+	testing.expect_value(t, peer_alert_error(9, 80), Protocol_Error.Decode_Error)
+	testing.expect_value(t, peer_alert_error(0, 40), Protocol_Error.Decode_Error)
+	for description in 0 ..= 255 {
+		got := peer_alert_error(2, u8(description))
+		testing.expectf(t, got != .None, "description %d is no error", description)
+	}
+	testing.expect_value(t, peer_alert_error(2, 1), Protocol_Error.Internal_Error)
+	testing.expect_value(t, peer_alert_error(2, 200), Protocol_Error.Internal_Error)
+	// The alert keeps its meaning as an error, and nothing answers it.
+	received: Error = peer_alert_error(2, 40)
+	testing.expect_value(t, handshake_error(received), Error(Protocol_Error.Handshake_Failure))
+	_, _, answered := socket_handshake_alert(received, true)
+	testing.expect(t, !answered)
+	_, _, raised := socket_handshake_alert(received)
+	testing.expect(t, raised, "the same alert raised here is sent")
+}
+
 @(test)
 buffer_writes_fit_or_leave_the_buffer_unchanged :: proc(t: ^testing.T) {
 	backing: [6]u8

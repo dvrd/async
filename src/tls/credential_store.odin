@@ -16,16 +16,14 @@ Credential_Store_Config :: struct {
 CREDENTIAL_STORE_DEFAULT_CONFIG :: Credential_Store_Config{4, 1024, 16 << 20}
 
 // What the store itself refuses. A credential's own error (Credential_Error)
-// and a failed allocation (runtime.Allocator_Error) are other variants of
+// and a failed allocation (mem.Allocator_Error) are other variants of
 // Error, which the store's procedures return.
 Credential_Store_Error :: enum {
 	None,
-	Invalid_Config,
-	Invalid_Input,
 	Invalid_Store,
 	Invalid_Lease,
-	Closed,
-	Empty,
+	Store_Closed,
+	Store_Empty,
 	Busy,
 	Capacity,
 	Identity_Exhausted,
@@ -157,7 +155,7 @@ credential_store_allocate :: proc(allocator: mem.Allocator, size, alignment: int
 credential_store_create :: proc(config: Credential_Store_Config, allocator: mem.Allocator) -> (^Credential_Store, Error) {
 	normalized, valid := credential_store_normalize(config)
 	if !valid || allocator.procedure == nil {
-		return nil, Credential_Store_Error.Invalid_Config
+		return nil, .Invalid_Config
 	}
 	storage, allocation := credential_store_allocate(allocator, size_of(Credential_Store_Owner), align_of(Credential_Store_Owner))
 	if allocation != nil {
@@ -255,7 +253,7 @@ credential_store_replace :: proc(store: ^Credential_Store, candidate: ^^Credenti
 		return .Invalid_Store
 	}
 	if candidate == nil || candidate^ == nil {
-		return Credential_Store_Error.Invalid_Input
+		return .Invalid_Input
 	}
 	owner := cast(^Credential_Store_Owner)store
 	incoming := candidate^
@@ -263,13 +261,13 @@ credential_store_replace :: proc(store: ^Credential_Store, candidate: ^^Credenti
 	sync.mutex_lock(&owner.mutex)
 	if owner.closed {
 		sync.mutex_unlock(&owner.mutex)
-		return Credential_Store_Error.Closed
+		return .Store_Closed
 	}
 	slot := -1
 	for generation, index in owner.generations {
 		if generation.state != .Free && generation.owner == incoming {
 			sync.mutex_unlock(&owner.mutex)
-			return Credential_Store_Error.Invalid_Input
+			return .Invalid_Input
 		}
 		if generation.state == .Free && slot < 0 {
 			slot = index
@@ -319,10 +317,10 @@ credential_store_acquire :: proc(store: ^Credential_Store) -> (Credential_Lease,
 	sync.mutex_lock(&owner.mutex)
 	defer sync.mutex_unlock(&owner.mutex)
 	if owner.closed {
-		return {}, Credential_Store_Error.Closed
+		return {}, .Store_Closed
 	}
 	if owner.current < 0 {
-		return {}, Credential_Store_Error.Empty
+		return {}, .Store_Empty
 	}
 	slot := owner.free_lease
 	if slot < 0 {
@@ -365,7 +363,7 @@ credential_store_lookup_lease :: proc(owner: ^Credential_Store_Owner, lease: Cre
 // clears it before any destruction callback; an already cleared lease is a no-op.
 credential_store_release :: proc(store: ^Credential_Store, lease: ^Credential_Lease) -> Error {
 	if lease == nil {
-		return Credential_Store_Error.Invalid_Input
+		return .Invalid_Input
 	}
 	if lease^ == (Credential_Lease{}) {
 		return {}
@@ -437,7 +435,7 @@ credential_store_close :: proc(store: ^Credential_Store) -> Error {
 // its open/closed state. credential_store_close is a separate explicit admission decision.
 credential_store_destroy :: proc(store: ^^Credential_Store) -> Error {
 	if store == nil {
-		return Credential_Store_Error.Invalid_Input
+		return .Invalid_Input
 	}
 	if store^ == nil {
 		return {}

@@ -834,7 +834,9 @@ error_from_net :: proc(e: net.Network_Error) -> Error {
 // transport cause through error_from_net. The TLS error itself is
 // Stream_Failure.tls. nil is no error.
 error_from_tls :: proc(e: TLS_Error) -> Error {
-	switch cause in e {
+	// The variants the TLS facade returns; the engine's own causes behind
+	// them never leave it, and would be a protocol failure.
+	#partial switch cause in e {
 	case nil:
 		return {}
 	case runtime.Allocator_Error:
@@ -856,12 +858,15 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 		return error_from_net(cause)
 	case tls_api.General_Error:
 		switch cause {
-		case .Invalid_Config, .Invalid_Trust_Roots, .Credential_Failed, .Invalid_SNI_Hostname:
+		case .Invalid_Config, .Invalid_Input, .Invalid_Trust_Roots, .Invalid_SNI_Hostname:
 			return {kind = .Invalid_Config}
 		case .Deadline_Unsupported, .Nonblocking_Socket, .Unsupported_Client_Certificate_Requested:
 			return {kind = .Unsupported}
 		case .Invalid_State:
 			return {kind = .Wrong_Phase}
+		case .Destination_Undersized:
+			// The engine's own; the facade reports io.Error.Short_Buffer.
+			return protocol_failed()
 		case .Limit_Exceeded:
 			return {kind = .Capacity}
 		case .Address_Refused:
@@ -882,22 +887,19 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 		}
 		return protocol_failed()
 	case tls_api.Credential_Error:
-		// The caller's certificate chain or key (as General_Error's
-		// .Credential_Failed), unless memory ran out while loading it.
+		// The caller's certificate chain or key. Memory that ran out while
+		// loading it is the runtime.Allocator_Error above.
 		if cause == .None {
 			return {}
-		}
-		if cause == .Allocation_Failed {
-			return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
 		}
 		return {kind = .Invalid_Config}
 	case tls_api.Credential_Store_Error:
 		switch cause {
 		case .None:
 			return {}
-		case .Invalid_Config, .Invalid_Input, .Invalid_Store, .Invalid_Lease, .Empty:
+		case .Invalid_Store, .Invalid_Lease, .Store_Empty:
 			return {kind = .Invalid_Config}
-		case .Closed:
+		case .Store_Closed:
 			return {kind = .Closed}
 		case .Busy:
 			return {kind = .Wrong_Phase}

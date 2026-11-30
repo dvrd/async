@@ -28,30 +28,6 @@ Server_Async_Init_Error :: enum {
 	Invalid_Transport,
 }
 
-@(private)
-Server_Async_Failure_Kind :: enum {
-	None,
-	Invalid_State,
-	Handshake,
-	Record,
-	Transport,
-	Limit,
-	Unexpected_EOF,
-	Peer_Alert,
-	Post_Handshake,
-}
-
-@(private)
-Server_Async_Failure :: struct {
-	kind:                           Server_Async_Failure_Kind,
-	engine:                         Server_Handshake_Error,
-	protection:                     Record_Protection_Error,
-	record:                         Record_Error,
-	transport:                      net.Network_Error,
-	wire_transferred:               int,
-	alert_level, alert_description: u8,
-}
-
 Server_Async_Config :: struct {
 	store:                                  ^Credential_Store,
 	// Zero uses the actual clock at admission. Nonzero is an explicit host clock.
@@ -67,7 +43,7 @@ Server_Async_Handshake_Operation :: struct {
 	user_data: rawptr,
 	pending:   bool,
 	err:       net.Network_Error,
-	result:    Server_Async_Failure,
+	result:    Error,
 }
 
 Server_Async_Stats :: struct {
@@ -118,7 +94,7 @@ Server_Async_Conn :: struct {
 	// direction: an application record failed or was torn after the handshake,
 	// and reads go on (see server_async_write_fail). _detail is the first.
 	_failure, _close_error, _write_failure:                             net.Network_Error,
-	_detail:                                                            Server_Async_Failure,
+	_detail:                                                            Error,
 	_queued, _closing, _transport_closing, _transport_closed, _cleaned: bool,
 	// Set by abandon: nothing is scheduled, submitted or called back any more.
 	_abandoned:                                                         bool,
@@ -233,7 +209,7 @@ engine_server_async_server :: proc(
 	}
 	s._self, s._transport, s._executor, s._allocator, s._config, s._phase =
 		s, transport, executor, allocator, config, .Ready
-	if engine_server_handshake_init(&s._engine, config.handshake, {server_async_allocator, s}) != .None {
+	if engine_server_handshake_init(&s._engine, config.handshake, {server_async_allocator, s}) != nil {
 		s^ = {}
 		return .Invalid_Config
 	}
@@ -295,7 +271,7 @@ engine_server_async_cancel_handshake :: proc(s: ^Server_Async_Conn) -> net.Netwo
 		return net.Connection_Error.Invalid_Connection
 	}
 	if s._handshake_op != nil && s._phase != .Established {
-		server_async_fail(s, net.Connection_Error.Cancelled, {kind = .Handshake, engine = .Cancelled})
+		server_async_fail(s, net.Connection_Error.Cancelled, General_Error.Cancelled)
 	}
 	return {}
 }
@@ -323,9 +299,9 @@ server_async_connection_state :: proc(s: ^Server_Async_Conn) -> Connection_State
 }
 
 @(private)
-engine_server_async_failure :: proc(s: ^Server_Async_Conn) -> Server_Async_Failure {
+engine_server_async_failure :: proc(s: ^Server_Async_Conn) -> Error {
 	if !server_async_valid(s) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	return s._detail
 }
@@ -413,7 +389,7 @@ server_async_grant :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int, alignm
 	}
 	grant, e := server_async_allocator(s, .Alloc, size, alignment, nil, 0)
 	if e != nil {
-		server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Limit, engine = .Allocation_Failed})
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 		return false
 	}
 	slot^ = grant
@@ -443,18 +419,20 @@ server_async_queue :: proc(s: ^Server_Async_Conn) {
 }
 
 @(private)
-server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Server_Async_Failure) {
+server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Error) {
 	if s._failure == nil {
 		s._failure = e
 		if s._write_failure == nil {
 			s._detail = detail
 		}
 		// No alert follows a torn record: the send direction is corrupt.
+		// None answers a lost connection or the peer's own alert either.
+		_, lost := detail.(net.Network_Error)
+		_, alerted := detail.(Protocol_Error)
 		if s._write_failure == nil &&
 		   e == net.Connection_Error.Protocol_Failed &&
-		   detail.kind != .Transport &&
-		   detail.kind != .Unexpected_EOF &&
-		   detail.kind != .Peer_Alert &&
+		   !lost &&
+		   !alerted &&
 		   !s._tx.pending &&
 		   !s._tx_done {
 			s._fatal_alert_allowed = true
@@ -471,7 +449,7 @@ server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: S
 // number and keeps delivering plaintext until the peer closes, a read fails or
 // the caller closes. The application drive completes the pending write.
 @(private)
-server_async_write_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Server_Async_Failure) {
+server_async_write_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Error) {
 	if s._failure == nil && s._write_failure == nil {
 		s._write_failure, s._detail = e, detail
 	}
@@ -766,42 +744,34 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 	}
 }
 
+// The alert a server sends for the failure that ended the connection.
 @(private)
-server_async_alert :: proc(detail: Server_Async_Failure) -> u8 {
-	if detail.kind == .Limit {
-		return 80
-	}
-	if detail.kind == .Post_Handshake {
+server_async_alert :: proc(detail: Error) -> u8 {
+	switch detail {
+	case .No_Common_Protocol:
+		return 120
+	case .Client_Authentication_Failed:
+		return 42
+	case .Finished_Failed:
+		return 51
+	case .Malformed_Message:
+		return 50
+	case .Unsupported_Offer:
+		return 40
+	case .Tag_Mismatch, .Ciphertext_Too_Short:
+		return 20
+	case .Invalid_Record_Version:
+		return 70
+	case .Ciphertext_Oversized, .Record_Oversized:
+		return 22
+	case .Wrong_Level, .Invalid_Post_Handshake:
 		return 10
 	}
-	if detail.kind == .Handshake {
-		#partial switch detail.engine {
-		case .No_Application_Protocol:
-			return 120
-		case .Client_Authentication_Failed:
-			return 42
-		case .Finished_Failed:
-			return 51
-		case .Malformed:
-			return 50
-		case .Wrong_Level:
-			return 10
-		case .Unsupported:
-			return 40
-		case:
-			return 80
-		}
+	// Any other record is unexpected; any other failure is the server's own.
+	if _, record := detail.(Record_Error); record {
+		return 10
 	}
-	if detail.protection == .Authentication_Failed || detail.protection == .Ciphertext_Too_Short {
-		return 20
-	}
-	if detail.protection == .Invalid_Legacy_Version {
-		return 70
-	}
-	if detail.protection == .Record_Oversized || detail.record == .Record_Oversized {
-		return 22
-	}
-	return 10
+	return 80
 }
 
 @(private)
@@ -811,17 +781,21 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 	}
 	for _ in 0 ..< 32 {
 		if time.diff(time.now(), s._handshake_deadline) <= 0 {
-			server_async_fail(s, net.TCP_Recv_Error.Timeout, {kind = .Handshake})
+			server_async_fail(s, net.TCP_Recv_Error.Timeout, .Handshake_Timeout)
 			return
 		}
 		event, event_error := engine_server_handshake_peek(&s._engine)
-		if event_error != .None {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = event_error})
+		if event_error != nil {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, event_error)
 			return
 		}
 		switch event.kind {
 		case .Fatal:
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = event.error})
+			if event.error == nil {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Handshake_Timeout)
+			} else {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, event.error)
+			}
 			return
 		case .Peer_Parameters:
 			s._ccs_allowed = true
@@ -831,8 +805,8 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			s._early_skip = s._engine._hello.early_data
 			s._name_size = copy(s._name[:], event.peer.server_name)
 			e := engine_server_handshake_select_parameters(&s._engine, event.id, s._config.parameters)
-			if e != .None {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = e})
+			if e != nil {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
 			now := s._config.credential_time
@@ -840,14 +814,14 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				now = time.now()
 			}
 			e = engine_server_handshake_start_flight(&s._engine, s._config.store, now)
-			if e != .None {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = e})
+			if e != nil {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
 			// The engine accepts early data only in QUIC mode; this binding
 			// has no early traffic key and never delivers 0-RTT data.
 			if server_handshake_early_accepted(&s._engine) {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Unsupported})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unsupported_Offer)
 				return
 			}
 		case .Handshake_Bytes:
@@ -859,14 +833,14 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			}
 			s._ccs_allowed = true
 			if event.level != .Application && (event.level == .Handshake) != s._write_keys {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Wrong_Level})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Wrong_Level)
 				return
 			}
 			s._engine_event = event.id
 			_ = server_async_send_record(s, .Handshake, event.bytes, .Handshake, s._handshake_deadline)
 			return
 		case .Early_Traffic_Secret:
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Unsupported})
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unsupported_Offer)
 			return
 		case .Traffic_Secret:
 			if !server_async_grant(s, &s._key_grant, size_of(Server_Async_Keys), align_of(Server_Async_Keys)) {
@@ -884,32 +858,32 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 					server_async_application_install(s, .Write)
 				}
 			} else {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Wrong_Level})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Wrong_Level)
 				return
 			}
 			// The secret event is wiped by acceptance; only active protections
 			// and the two pending/current application secrets survive here. The
 			// server write direction changes after its Finished, including alerts;
 			// application API readiness still requires authenticated Complete.
-			if e := engine_server_handshake_accept(&s._engine, event.id); e != .None {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = e})
+			if e := engine_server_handshake_accept(&s._engine, event.id); e != nil {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
 		case .Complete:
 			if s._application_secrets != 3 {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Invalid_State})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_State)
 				return
 			}
 			p, e := engine_server_handshake_parameters(&s._engine)
-			if e != .None || !p.authenticated {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Invalid_State})
+			if e != nil || !p.authenticated {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_State)
 				return
 			}
 			s._alpn_size = copy(s._alpn[:], p.alpn)
 			s._peer_identity = server_handshake_peer_identity(&s._engine)
 			s._resumed = server_handshake_resumed(&s._engine)
-			if engine_server_handshake_accept(&s._engine, event.id) != .None {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = .Invalid_Event})
+			if engine_server_handshake_accept(&s._engine, event.id) != nil {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Event)
 				return
 			}
 			server_async_application_install(s, .Read)
@@ -927,7 +901,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			}
 			s._handshake_records += 1
 			if s._handshake_records > s._config.max_handshake_records {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Limit})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 				return
 			}
 			kind := header.content_type
@@ -937,7 +911,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 					server_async_fail(
 						s,
 						net.Connection_Error.Protocol_Failed,
-						{kind = .Record, record = .Unexpected_Content_Type},
+						.Unexpected_Content_Type,
 					); return
 				}
 				server_async_record_consumed(s)
@@ -959,15 +933,15 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 					return
 				}
 				k, b, e := record_trial_open(&server_async_keys(s).read, s._rx_plain, s._rx_wire[:s._rx_expected])
-				if e == .Authentication_Failed {
+				if e == .Tag_Mismatch {
 					if !server_async_skip_early(s, header) {
 						return
 					}
 					continue
 				}
 				s._early_skip = false
-				if e != .None {
-					server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = e})
+				if e != nil {
+					server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 					return
 				}
 				kind, body, level = k, b, .Handshake
@@ -981,26 +955,26 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				server_async_fail(
 					s,
 					net.Connection_Error.Protocol_Failed,
-					{kind = .Record, protection = .Unexpected_Outer_Content_Type},
+					.Unexpected_Outer_Content_Type,
 				); return
 			}
 			if kind == .Alert {
 				server_async_fail(
 					s,
 					net.Connection_Error.Protocol_Failed,
-					{kind = .Peer_Alert, alert_level = body[0], alert_description = body[1]},
+					peer_alert_error(body[0], body[1]),
 				); return
 			}
 			if kind != .Handshake {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, record = .Unexpected_Content_Type})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unexpected_Content_Type)
 				return
 			}
 			n, _, e := engine_server_handshake_feed(&s._engine, level, body)
-			if e != .None || n != len(body) {
-				if e == .None {
-					e = .Malformed
+			if e != nil || n != len(body) {
+				if e == nil {
+					e = .Malformed_Message
 				}
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = e})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
 			server_async_record_consumed(s)
@@ -1016,7 +990,7 @@ server_async_skip_early :: proc(s: ^Server_Async_Conn, header: Record_Header) ->
 	// The header check refuses shorter records; no record lowers the count.
 	s._early_skipped += max(0, int(header.length) - GCM_TAG_SIZE - 1)
 	if s._early_skipped > SERVER_SKIPPED_EARLY_DATA_MAX {
-		server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Authentication_Failed})
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Tag_Mismatch)
 		return false
 	}
 	server_async_record_consumed(s)
@@ -1057,12 +1031,11 @@ server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 		}
 		server_async_emit(s, .Read, e)
 	} else {
-		kind := Server_Async_Failure_Kind.Transport
+		// An end of stream without close_notify: the detail keeps Peer_Closed.
 		if e == net.Connection_Error.Peer_Closed {
-			kind = .Unexpected_EOF
 			e = net.Connection_Error.Protocol_Failed
 		}
-		server_async_fail(s, e, {kind = kind, transport = s._rx_error})
+		server_async_fail(s, e, s._rx_error)
 	}
 	return true
 }
@@ -1074,8 +1047,8 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 	}
 	if s._rx_header_used == 5 && s._rx_expected == 0 {
 		h, e := record_header_decode(s._rx_header)
-		if e != .None {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, record = e})
+		if e != nil {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 			return {}, false
 		}
 		if h.legacy_version != LEGACY_TLS_1_2 &&
@@ -1083,29 +1056,29 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 				   !s._ccs_allowed &&
 				   h.content_type == .Handshake &&
 				   h.legacy_version == LEGACY_TLS_1_0) {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Invalid_Legacy_Version})
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Record_Version)
 			return {}, false
 		}
 		if h.content_type == .Application_Data {
 			// 0-RTT records that follow a HelloRetryRequest are skipped unread.
 			if !s._read_keys && !(s._phase == .Handshaking && s._early_skip && server_retry_active(&s._engine)) {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Invalid_State})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .No_Read_Keys)
 				return {}, false
 			}
 			if int(h.length) > MAX_CIPHERTEXT_SIZE {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Record_Oversized})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Ciphertext_Oversized)
 				return {}, false
 			}
 			// Too short for the tag and the content type: it cannot decrypt,
 			// which is bad_record_mac (RFC 8446 section 5.2). It is never
 			// skipped as early data either.
 			if int(h.length) < GCM_TAG_SIZE + 1 {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = .Ciphertext_Too_Short})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Ciphertext_Too_Short)
 				return {}, false
 			}
 		} else {
-			if error := record_header_validate_plaintext(h); error != .None {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, record = error})
+			if error := record_header_validate_plaintext(h); error != nil {
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, error)
 				return {}, false
 			}
 		}
@@ -1136,7 +1109,7 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 		if s._phase == .Established {
 			server_async_emit(s, .Read, net.TCP_Recv_Error.Timeout)
 		} else {
-			server_async_fail(s, net.TCP_Recv_Error.Timeout, {kind = .Handshake})
+			server_async_fail(s, net.TCP_Recv_Error.Timeout, .Handshake_Timeout)
 		}
 		return {}, false
 	}
@@ -1189,8 +1162,8 @@ server_async_open :: proc(s: ^Server_Async_Conn) -> (TLS_Content_Type, []u8, boo
 		return {}, nil, false
 	}
 	kind, body, e := engine_record_open(&server_async_keys(s).read, s._rx_plain, s._rx_wire[:s._rx_expected])
-	if e != .None {
-		server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = e})
+	if e != nil {
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 		return {}, nil, false
 	}
 	return kind, body, true
@@ -1210,14 +1183,14 @@ server_async_send_record :: proc(
 	n := 0
 	if s._write_keys {
 		size, e := engine_record_seal(&server_async_keys(s).write, s._tx_wire, content, body)
-		if e != .None {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Record, protection = e})
+		if e != nil {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Seal_Failed)
 			return false
 		}
 		n = size
 	} else {
 		if len(body) > MAX_PLAINTEXT_SIZE {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Limit})
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 			return false
 		}
 		header := record_header_encode(
@@ -1266,10 +1239,11 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		}
 		// A torn application record corrupts only the send direction. Every
 		// other record (handshake, KeyUpdate, alert, close_notify) ends both.
+		// How much of the record went out stays in s._tx.result.count.
 		if kind == .Data && s._phase == .Established {
-			server_async_write_fail(s, e, {kind = .Transport, transport = e, wire_transferred = n})
+			server_async_write_fail(s, e, e)
 		} else {
-			server_async_fail(s, e, {kind = .Transport, transport = e, wire_transferred = n})
+			server_async_fail(s, e, e)
 		}
 		return
 	}
@@ -1287,8 +1261,8 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	case .Handshake:
 		e := engine_server_handshake_accept(&s._engine, s._engine_event)
 		s._engine_event = 0
-		if e != .None {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Handshake, engine = e})
+		if e != nil {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 		}
 	case .Data:
 		if s._write_op != nil {
@@ -1377,18 +1351,18 @@ server_async_rotate :: proc(s: ^Server_Async_Conn, direction: Server_Handshake_D
 server_async_post_handshake :: proc(s: ^Server_Async_Conn, body: []u8) -> bool {
 	for b, i in body {
 		if s._post_used >= 5 {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Post_Handshake})
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 			return false
 		}
 		s._post[s._post_used] = b
 		s._post_used += 1
 		if s._post[0] != 24 || s._post_used >= 4 && (s._post[1] != 0 || s._post[2] != 0 || s._post[3] != 1) {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Post_Handshake})
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 			return false
 		}
 		if s._post_used == 5 {
 			if b > 1 || i != len(body) - 1 {
-				server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Post_Handshake})
+				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 				return false
 			}
 			server_async_rotate(s, .Read)
@@ -1427,7 +1401,7 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 					server_async_fail(
 						s,
 						net.Connection_Error.Protocol_Failed,
-						{kind = .Record, protection = .Unexpected_Outer_Content_Type},
+						.Unexpected_Outer_Content_Type,
 					); return
 				}
 				kind, body, ok := server_async_open(s)
@@ -1435,7 +1409,7 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 					return
 				}
 				if s._post_used > 0 && kind != .Handshake {
-					server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Post_Handshake})
+					server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 					return
 				}
 				keep := false
@@ -1461,14 +1435,14 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 						server_async_fail(
 							s,
 							net.Connection_Error.Protocol_Failed,
-							{kind = .Peer_Alert, alert_level = body[0], alert_description = body[1]},
+							peer_alert_error(body[0], body[1]),
 						); return
 					}
 				case:
 					server_async_fail(
 						s,
 						net.Connection_Error.Protocol_Failed,
-						{kind = .Record, record = .Unexpected_Content_Type},
+						.Unexpected_Content_Type,
 					); return
 				}
 				// An established connection holds a record buffer only while
@@ -1479,7 +1453,7 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 				if !keep && !s._peer_closed {
 					s._non_application_records += 1
 					if s._non_application_records > MAX_NON_APPLICATION_RECORDS {
-						server_async_fail(s, net.Connection_Error.Protocol_Failed, {kind = .Limit})
+						server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 						return
 					}
 				}

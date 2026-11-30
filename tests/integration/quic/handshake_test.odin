@@ -30,7 +30,7 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 	cv := protect_sign_verify(cv_storage[:], protect_hash(ch, sh, ee, request[:], cert))
 	finished: [tls.FINISHED_MESSAGE_SIZE]u8
 	_, fe := tls.finished_encode(finished[:], hs.server.secret, protect_hash(ch, sh, ee, request[:], cert, cv))
-	assert(fe == .None)
+	assert(fe == nil)
 	server_flight: [2048]u8
 	at := 0
 	for part in ([][]u8{ee, request[:], cert, cv, finished[:]}) {at += copy(server_flight[at:], part)}

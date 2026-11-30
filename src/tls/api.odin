@@ -8,9 +8,12 @@ See:
 package tls
 
 import "base:runtime"
+import "core:crypto/x509"
+import "core:encoding/pem"
 import "core:io"
 import "core:mem"
 import "core:net"
+import "core:os"
 import "core:sync"
 import "core:time"
 import async_runtime "shared:async/runtime"
@@ -18,6 +21,16 @@ import async_runtime "shared:async/runtime"
 
 
 // Error is the common error returned from all TLS calls.
+//
+// A cause has one name in the package: each enum below is one area, and no
+// member name appears in two of them, so `err == .Invalid_State` needs no
+// enum. (A name a library's enum also has, such as `.Closed` or `.Malformed`,
+// still does.)
+//
+// The procedures of this file, of the Socket and of the other public
+// interfaces return the error as upstream's client names it, which is one of
+// the first seven variants. The engine procedures under them (`engine_*` and
+// the steps they run) return the cause as they found it: any variant.
 Error :: union #shared_nil {
 	runtime.Allocator_Error,
 	io.Error,
@@ -27,10 +40,248 @@ Error :: union #shared_nil {
 
 	General_Error,
 	Protocol_Error,
+
+	// The engine's areas.
+	Client_Error,
+	Hello_Error,
+	Record_Error,
+	Handshake_Error,
+	Authentication_Error,
+	Root_Error,
+	Server_Handshake_Error,
+	IO_Error,
 	// A certificate chain or private key that could not be loaded or used.
 	Credential_Error,
 	// A credential store refusing a call.
 	Credential_Store_Error,
+
+	// The causes of the libraries under the engine.
+	net.Network_Error,
+	os.Error,
+	x509.Error,
+	pem.Error,
+}
+
+// Hello_Error is a ClientHello that was not sent, or a ServerHello or
+// HelloRetryRequest that was not accepted.
+Hello_Error :: enum {
+	None,
+
+	// The ClientHello prepared for a HelloRetryRequest cannot be sent.
+	Invalid_Retry,
+
+	// A ChangeCipherSpec before the ServerHello that is not the one byte 1.
+	Invalid_Compatibility_Record,
+	// The ServerHello does not end where its record ends.
+	Server_Hello_Unaligned,
+	// The message could not be told from a ServerHello at all.
+	Server_Hello_Unreadable,
+	Invalid_Key_Share,
+
+	// The message is not a ServerHello.
+	Not_A_Server_Hello,
+	Invalid_Legacy_Version,
+	Session_ID_Mismatch,
+	Unoffered_Cipher,
+	Invalid_Compression,
+	Extension_Length_Mismatch,
+	Repeated_Extension,
+	// An extension the ClientHello did not offer.
+	Unsolicited_Extension,
+	Missing_Supported_Versions,
+	Unsupported_TLS_Version,
+	Missing_Key_Share,
+	Unoffered_Group,
+	Invalid_Key_Share_Length,
+	Hello_Retry_Unsupported,
+	Invalid_Hello_Retry_Request,
+	Missing_Retry_Cookie,
+	Invalid_Retry_Cookie,
+	Retry_Cookie_Oversized,
+	Invalid_Retry_Group,
+	Repeated_Hello_Retry,
+	Invalid_Retry_Client_Hello,
+	// The share is well framed but not the size its group requires.
+	Key_Share_Size_Mismatch,
+}
+
+// Record_Error is a record that was not read, opened or sealed.
+Record_Error :: enum {
+	None,
+
+	// The header of a record.
+	Unknown_Content_Type,
+	Unexpected_Content_Type,
+	Record_Oversized,
+	Empty_Handshake,
+	Invalid_Alert_Length,
+	Invalid_Change_Cipher_Spec_Length,
+	// The length of a TLS 1.2 protected record is out of range, or an
+	// unprotected handshake record of a TLS 1.2 flight has no content.
+	Invalid_Header,
+
+	// The records of the server's protected flight.
+	// An unprotected alert record where a protected record was due.
+	Unprotected_Alert,
+	// A ChangeCipherSpec inside the flight that is not the byte 1.
+	Invalid_Change_Cipher_Spec,
+	// A ChangeCipherSpec inside the flight that is not one byte long.
+	Flight_Change_Cipher_Spec_Length,
+	Too_Many_Change_Cipher_Specs,
+	Interleaved_Record,
+	Record_Boundary_Violation,
+
+	// Opening a protected record (and, for the first two, sealing one).
+	Key_Usage_Limit,
+	Overlapping_Buffers,
+	Header_Incomplete,
+	Unexpected_Outer_Content_Type,
+	Invalid_Record_Version,
+	Record_Length_Mismatch,
+	Ciphertext_Too_Short,
+	Ciphertext_Oversized,
+	Inner_Plaintext_Oversized,
+	// The record does not authenticate under the key.
+	Tag_Mismatch,
+	Missing_Content_Type,
+	Unexpected_Inner_Content_Type,
+	Empty_Inner_Handshake,
+	Invalid_Inner_Alert_Length,
+	// A protected record arrived before the server has keys to read it.
+	No_Read_Keys,
+
+	// A record of this side could not be sealed. engine_record_seal names
+	// the cause to its caller; a failed handshake or transfer says only this.
+	Seal_Failed,
+}
+
+// Handshake_Error is a handshake that failed for a cause of the handshake
+// itself: its messages, its key schedule, its Finished, and the QUIC form of
+// them.
+Handshake_Error :: enum {
+	None,
+
+	// A step failed without a cause of its own: keys that could not be
+	// installed, an ECDHE share that could not be made or used (TLS 1.2).
+	Key_Derivation_Failed,
+	Server_Flight_Oversized,
+	Unexpected_Handshake_Message,
+	Malformed_Message,
+	// Socket facade only: an extension of EncryptedExtensions overran the
+	// message, which upstream's client answers with an unprotected alert.
+	Extensions_Overrun,
+	// An extension of EncryptedExtensions the client did not ask for.
+	Unexpected_Extension,
+	Client_Authentication_Unsupported,
+	// The peer or the local credential failed authentication and the step
+	// named no cause.
+	Authentication_Failed,
+	// The server selected a protocol the client did not offer.
+	Unoffered_ALPN,
+	Early_Data_Disabled,
+
+	// The framing of a handshake message.
+	Truncated,
+	Length_Mismatch,
+	Message_Oversized,
+
+	// The key schedule.
+	Invalid_Shared_Secret,
+	Invalid_Client_Hello,
+	Invalid_Server_Hello,
+	Invalid_Secret_Length,
+	Invalid_Label_Length,
+	Context_Oversized,
+	Output_Oversized,
+
+	// Finished.
+	Invalid_Finished_Length,
+	// The message is not a Finished.
+	Not_A_Finished,
+	Verification_Failed,
+
+	// QUIC.
+	Transcript_Mismatch,
+	Parameters_Missing,
+	Parameters_Oversized,
+	// A ServerHello that QUIC does not take.
+	Unsupported_By_QUIC,
+}
+
+// Authentication_Error is a peer that was not authenticated: its Certificate,
+// its CertificateVerify, or the ServerKeyExchange of TLS 1.2. A certificate
+// that did not parse and a chain that did not verify are x509.Error.
+Authentication_Error :: enum {
+	None,
+
+	// The lengths inside a CertificateVerify disagree.
+	Certificate_Verify_Length_Mismatch,
+	// The message is not the Certificate, CertificateVerify or
+	// ServerKeyExchange that was due.
+	Unexpected_Handshake_Type,
+	Invalid_Certificate_Context,
+	Empty_Certificate_List,
+	Too_Many_Certificates,
+	// An empty certificate entry.
+	Empty_Certificate,
+	Unsupported_Certificate_Extension,
+	// The leaf may not be used to sign.
+	Invalid_Certificate_Usage,
+	Unsupported_Signature_Scheme,
+	Signature_Key_Mismatch,
+	Invalid_Public_Key,
+	Invalid_Signature,
+
+	// ServerKeyExchange (TLS 1.2).
+	Unsupported_Curve,
+	Unoffered_Curve,
+	Invalid_Point,
+	Unsupported_Signature,
+	Unoffered_Signature,
+	// No usable certificate chain was given.
+	Invalid_Certificates,
+	Cipher_Key_Mismatch,
+}
+
+// Root_Error is trust roots that were not loaded. os.Error is the file or
+// directory, pem.Error the bundle and x509.Error a certificate.
+Root_Error :: enum {
+	None,
+	// No bundle could be read at all.
+	Read_Failed,
+	Bundle_Oversized,
+	// An empty or oversized certificate.
+	Invalid_Certificate,
+	No_Certificates,
+	Certificate_Limit,
+}
+
+// Server_Handshake_Error is a server handshake that failed.
+Server_Handshake_Error :: enum {
+	None,
+	Invalid_Owner,
+	Invalid_Event,
+	Wrong_Level,
+	// The client offered nothing the server can accept.
+	Unsupported_Offer,
+	// The allocator of the handshake refused a grant.
+	Allocation_Refused,
+	// The handshake ran out of event identities.
+	Event_Identity_Exhausted,
+	Client_Authentication_Failed,
+	Binder_Failed,
+	Finished_Failed,
+	// The client offered no protocol the server speaks.
+	No_Common_Protocol,
+}
+
+// IO_Error is a connection that failed after or around its handshake.
+IO_Error :: enum {
+	None,
+	// The handshake deadline of a Server_Async_Conn passed.
+	Handshake_Timeout,
+	Invalid_Post_Handshake,
+	Post_Handshake_Oversized,
 }
 
 // Protocol_Error is errors translated from TLS protocol layer alerts.
@@ -77,6 +328,10 @@ General_Error :: enum {
 
 	// The connection is not in a state that allows the call.
 	Invalid_State,
+	// A buffer the caller gave is too small for what goes into it.
+	Destination_Undersized,
+	// An argument of the call is missing or malformed.
+	Invalid_Input,
 	// A setting in the Config is missing, malformed or contradicts another.
 	Invalid_Config,
 	// No trust roots were given, or one of them could not be used.
@@ -95,8 +350,6 @@ General_Error :: enum {
 	Clock_Unavailable,
 	// Early data was refused: replayed, expired or not allowed here.
 	Early_Data_Rejected,
-	// The local certificate or its private key could not be used.
-	Credential_Failed,
 	// dial_until's address policy refused the resolved addresses.
 	Address_Refused,
 }
@@ -415,22 +668,15 @@ client :: proc(conn: ^Conn, underlying: net.Connection, config: Config, allocato
 @(require_results)
 dial :: proc(conn: ^Conn, host: string, port: int, config: Config, allocator := context.allocator) -> Error {
 	failure := engine_dial(conn, host, port, config, allocator)
-	switch failure.kind {
-	case .None:
-		return nil
-	case .Invalid_State:
-		return General_Error.Invalid_State
-	case .Invalid_Config:
-		return client_error(failure.config)
-	case .TCP_Dial_Failed:
-		if dial_error, is_dial := failure.network.(net.Dial_Error); is_dial {
-			return dial_error
-		}
-		return General_Error.Name_Resolution_Failed
-	case .Handshake_Failed:
-		return handshake_error(failure.handshake)
+	// A handshake that failed left its error in conn; before it, the errors
+	// are the state of conn, its Config and the TCP connection.
+	if failure != nil && conn != nil && failure == conn.handshake_error {
+		return handshake_error(failure)
 	}
-	return Protocol_Error.Internal_Error
+	if cause, refused := failure.(Client_Error); refused {
+		return client_error(cause)
+	}
+	return failure
 }
 
 // Address_Policy decides whether a dial may connect to the addresses `host`
@@ -441,7 +687,7 @@ Address_Policy :: proc(host: string, addresses: []net.Endpoint, user: rawptr) ->
 // connect and the handshake, and an address policy that sees the resolved
 // addresses before any connect. A nil policy allows all; a refusal is
 // General_Error.Address_Refused. The zero time is no deadline. Reaching the
-// deadline before the handshake starts is Dial_Error.Timeout.
+// deadline before the handshake starts is net.Dial_Error.Timeout.
 @(require_results)
 dial_until :: proc(
 	conn: ^Conn,
@@ -496,7 +742,7 @@ dial_until :: proc(
 	conn.tcp = {
 		socket = socket,
 	}
-	if failure := engine_handshake_until(conn, deadline); failure.kind != .None {
+	if failure := engine_handshake_until(conn, deadline); failure != nil {
 		engine_close(conn)
 		return handshake_error(failure)
 	}
@@ -551,9 +797,15 @@ handshake_until :: proc(conn: ^Conn, deadline: time.Time) -> Error {
 // not send anymore data.
 @(require_results)
 read :: proc(conn: ^Conn, dst: []u8) -> (received: int, err: Error) {
-	failure: IO_Error
+	failure: Error
 	received, failure = engine_read(conn, dst)
-	if failure.kind != .None {
+	if failure == nil {
+		return
+	}
+	if failure == conn.handshake_error {
+		// The transfer ran the handshake, and it failed.
+		err = handshake_error(failure)
+	} else {
 		err = failed(socket_recv_error(conn, failure))
 	}
 	return
@@ -563,8 +815,12 @@ read :: proc(conn: ^Conn, dst: []u8) -> (received: int, err: Error) {
 // and an error if any.
 @(require_results)
 write :: proc(conn: ^Conn, src: []u8) -> (written: int, err: Error) {
-	failure: IO_Error
+	failure: Error
 	written, failure = engine_write(conn, src)
+	if failure != nil && conn != nil && failure == conn.handshake_error {
+		// The transfer ran the handshake, and it failed.
+		return written, failed(socket_handshake_error(failure))
+	}
 	return written, io_error(failure)
 }
 
@@ -604,7 +860,7 @@ conn_error :: proc(conn: ^Conn) -> Error {
 	if conn == nil {
 		return General_Error.Invalid_State
 	}
-	if conn.handshake_error.kind != .None {
+	if conn.handshake_error != nil {
 		return handshake_error(conn.handshake_error)
 	}
 	return io_error(conn.application.failure)
@@ -614,11 +870,11 @@ conn_error :: proc(conn: ^Conn) -> Error {
 // client did not ask for the way upstream's client does, as an illegal
 // parameter; everywhere else it is the alert RFC 8446 gives it.
 @(private, require_results)
-handshake_error :: proc(failure: Handshake_Error) -> Error {
-	if failure.kind == .None {
+handshake_error :: proc(failure: Error) -> Error {
+	if failure == nil {
 		return nil
 	}
-	if failure.kind == .Unsupported_Extension && failure.upstream_alert == .Close_Notify {
+	if failure == .Unexpected_Extension {
 		return Protocol_Error.Unsupported_Extension
 	}
 	return failed(socket_handshake_error(failure))
@@ -626,8 +882,8 @@ handshake_error :: proc(failure: Handshake_Error) -> Error {
 
 // A failure as a Conn reports it from `read`, `write` and `conn_close`.
 @(private, require_results)
-io_error :: proc(failure: IO_Error) -> Error {
-	if failure.kind == .None {
+io_error :: proc(failure: Error) -> Error {
+	if failure == nil {
 		return nil
 	}
 	return failed(socket_io_error(failure))
@@ -719,7 +975,12 @@ async_cancel_handshake :: proc(conn: ^Async_Conn) -> Error {
 // async_failure returns the error status of an Async_Conn.
 @(require_results)
 async_failure :: proc(conn: ^Async_Conn) -> Error {
-	return io_error(engine_async_failure(conn))
+	failure := engine_async_failure(conn)
+	if failure != nil && conn != nil && failure == conn.protocol.handshake_error {
+		// The connection failed as its handshake did.
+		return failed(socket_handshake_error(failure))
+	}
+	return io_error(failure)
 }
 
 // server_async_server prepares `s` to accept TLS over a non-blocking transport.
@@ -793,7 +1054,7 @@ async_abandon :: proc(conn: ^Async_Conn) {
 // nil, or the error. Read it in the operation's callback.
 @(require_results)
 async_handshake_error :: proc(op: ^Async_Handshake_Operation) -> Error {
-	if op.result.kind != .None {
+	if op.result != nil {
 		return handshake_error(op.result)
 	}
 	return transport_error(op.err)
@@ -802,7 +1063,7 @@ async_handshake_error :: proc(op: ^Async_Handshake_Operation) -> Error {
 // server_async_handshake_error is `async_handshake_error` for a server.
 @(require_results)
 server_async_handshake_error :: proc(op: ^Server_Async_Handshake_Operation) -> Error {
-	if op.result.kind != .None {
+	if op.result != nil {
 		return server_async_failure_error(op.result)
 	}
 	return transport_error(op.err)
@@ -822,32 +1083,32 @@ server_async_init_error :: proc(failure: Server_Async_Init_Error) -> Error {
 }
 
 @(private, require_results)
-server_async_failure_error :: proc(failure: Server_Async_Failure) -> Error {
-	switch failure.kind {
-	case .None:
+server_async_failure_error :: proc(failure: Error) -> Error {
+	#partial switch cause in failure {
+	case nil:
 		return nil
-	case .Invalid_State:
-		return General_Error.Invalid_State
-	case .Handshake:
-		return failed(server_handshake_error(failure.engine))
-	case .Record:
-		if failure.record == .Record_Oversized {
-			return Protocol_Error.Record_Overflow
-		}
-		if failure.protection != .None {
-			return Protocol_Error.Bad_Record_Mac
-		}
-		return Protocol_Error.Unexpected_Message
-	case .Transport:
-		return failed(transport_error(failure.transport))
-	case .Limit:
-		return General_Error.Limit_Exceeded
-	case .Unexpected_EOF:
-		return net.TCP_Recv_Error.Connection_Closed
-	case .Peer_Alert:
-		return failed(socket_peer_alert_error(failure.alert_level, failure.alert_description))
-	case .Post_Handshake:
-		return Protocol_Error.Decode_Error
+	case net.Network_Error:
+		// Peer_Closed, an end of stream without close_notify, is
+		// net.TCP_Recv_Error.Connection_Closed.
+		return failed(transport_error(cause))
+	case Protocol_Error:
+		// The alert the peer sent.
+		return failure
 	}
-	return Protocol_Error.Internal_Error
+	switch failure {
+	case .Handshake_Timeout:
+		return Protocol_Error.Internal_Error
+	case .Invalid_Post_Handshake:
+		return Protocol_Error.Decode_Error
+	case .Record_Oversized:
+		return Protocol_Error.Record_Overflow
+	case .Unknown_Content_Type, .Unexpected_Content_Type, .Empty_Handshake, .Invalid_Alert_Length,
+	     .Invalid_Change_Cipher_Spec_Length:
+		return Protocol_Error.Unexpected_Message
+	}
+	// Any other record could not be opened or sealed.
+	if _, record := failure.(Record_Error); record {
+		return Protocol_Error.Bad_Record_Mac
+	}
+	return failed(server_handshake_error(failure))
 }

@@ -14,7 +14,7 @@ layout_test_hello :: proc(conn: ^Conn, extended: bool) -> int {
 	}
 	for &value, i in hello.random {value = byte(i)}
 	size, error := engine_client_hello_encode(conn.client_hello[:], hello)
-	assert(error == .None)
+	assert(error == nil)
 	if extended {
 		// Insert two legacy suites into the offered cipher vector, preserving
 		// every extension. This is a layout fixture, not a shipped dual offer.
@@ -37,7 +37,7 @@ layout_test_outputs_seed :: proc(conn: ^Conn) {
 }
 
 @(private)
-layout_test_reject_preserves :: proc(t: ^testing.T, conn: ^Conn, retry, cookie: []byte, expected: Server_Hello_Error) {
+layout_test_reject_preserves :: proc(t: ^testing.T, conn: ^Conn, retry, cookie: []byte, expected: Error) {
 	first := conn.client_hello
 	hello_output, transcript_output := conn.retry_client_hello, conn.retry_transcript
 	hello_size, transcript_size := conn.retry_client_hello_size, conn.retry_transcript_size
@@ -162,7 +162,7 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	// The codec stays opaque. Refusal is the TCP entry, not a replaced handshake.
 	wire: [MAX_CLIENT_HELLO_SIZE]u8
 	n, encode_error := engine_client_hello_encode(wire[:], {server_name = "localhost", alpn_protocols = h3[:]})
-	testing.expect_value(t, encode_error, .None)
+	testing.expect_value(t, encode_error, nil)
 	testing.expect(t, n > 0)
 
 	root: x509.Certificate
@@ -211,8 +211,7 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	defer free(dial_conn)
 	// Port 1 would be a TCP failure if this check regressed past dial_tcp.
 	dialed := engine_dial(dial_conn, "127.0.0.1", 1, h3_config)
-	testing.expect_value(t, dialed.kind, .Invalid_Config)
-	testing.expect_value(t, dialed.config, .Invalid_ALPN)
+	testing.expect_value(t, dialed, Error(Client_Error.Invalid_ALPN))
 	testing.expect_value(t, dial_conn.phase, .Uninitialized)
 	testing.expect_value(t, probe.writes, 0)
 

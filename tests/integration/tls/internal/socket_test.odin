@@ -144,8 +144,8 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 
 	server.key_updates = server_async_stats(engine).received_key_updates
 	server.clean_close = engine._peer_closed
-	if detail := engine_server_async_failure(engine); detail.kind == .Peer_Alert {
-		server.peer_alert = detail.alert_description
+	if alert, alerted := engine_server_async_failure(engine).(Protocol_Error); alerted {
+		server.peer_alert = u8(PROTOCOL_ERROR_TO_ALERT[alert])
 	}
 
 	closed: TCP_Test_Result
@@ -679,7 +679,7 @@ close_resolves_for_socket_and_conn :: proc(t: ^testing.T) {
 	defer free(conn)
 	config := Config{root_cas = roots.roots[:roots.count], offer = .Upstream}
 	dialed := engine_dial(conn, "localhost", server.endpoint.port, config)
-	testing.expect_value(t, dialed.kind, Dial_Error_Kind.None)
+	testing.expect_value(t, dialed, nil)
 	testing.expect_value(t, close(conn), nil)
 	testing.expect_value(t, conn.phase, Conn_Phase.Closed)
 	testing.expect_value(t, close(conn), conn_close(conn))
@@ -795,7 +795,7 @@ dials_open_close_on_exec_sockets :: proc(t: ^testing.T) {
 			testing.expect_value(t, dialed, nil)
 		} else {
 			dialed := engine_dial(conn, "localhost", server.endpoint.port, config)
-			testing.expect_value(t, dialed.kind, Dial_Error_Kind.None)
+			testing.expect_value(t, dialed, nil)
 		}
 		flags := posix.fcntl(posix.FD(conn.tcp.socket), .GETFD)
 		testing.expectf(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0, "dial_until %v: FD_CLOEXEC clear (%d)", until, flags)

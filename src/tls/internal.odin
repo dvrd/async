@@ -418,6 +418,24 @@ alert_to_error :: proc(level: Alert_Level, alert: Alert_Description) -> Error {
 	return ALERT_TO_ERROR[alert]
 }
 
+// The alert a peer sent. `level` and `description` are the two bytes of the
+// alert as they arrived: a level that is neither warning nor fatal is a
+// decode error (RFC 8446 section 6), and a description this package has no
+// error for is an internal error.
+@(private, require_results)
+peer_alert_error :: proc(level, description: u8) -> Protocol_Error {
+	if level != u8(Alert_Level.Warning) && level != u8(Alert_Level.Fatal) {
+		return .Decode_Error
+	}
+	if description > u8(max(Alert_Description)) {
+		return .Internal_Error
+	}
+	if known, is_protocol := ALERT_TO_ERROR[Alert_Description(description)].(Protocol_Error); is_protocol {
+		return known
+	}
+	return .Internal_Error
+}
+
 @(require_results)
 error_to_alert :: proc(err: Error) -> Alert_Description {
 	if proto_err, ok := err.(Protocol_Error); ok {
