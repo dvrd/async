@@ -146,6 +146,7 @@ capsule's and its own upstream client's).
 | `h1_response_read` | `h1_exchange_read` | src/http1_client.odin, src/client.odin, tests/http1_client_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md | — |
 | `h1_request_check` | `h1_exchange_check` | src/http1_client.odin, tests/http1_client_test.odin, docs/migration.md | — |
 | `h1_server_take_upgrade` | `h1_server_detach` | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/http1_server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/websocket_test.odin, docs/migration.md | — |
+| `H1_Server_Connection` *(later)* | `H1_Server` (one connection, as `H2_Server`; `h1_server_*` names it, and `H1_Server_Config`, `H1_Server_Stats` already did) | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/http1_server_test.odin, tests/server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/http1_rate_test.odin, tests/e2e/async/websocket_test.odin, docs/architecture.md, docs/errors.md | — |
 
 The private `h1_exchange_head` and `h1_exchange_read` in
 src/http1_client.odin take other names (`h1_exchange_decode_head`,

@@ -251,7 +251,7 @@ server_failure :: proc(s: ^Server) -> Server_Failure {
 // A request over each protocol: the facade and its request.
 @(private)
 Server_H1 :: struct {
-	connection: ^H1_Server_Connection,
+	connection: ^H1_Server,
 	request:    ^H1_Request,
 }
 @(private)
@@ -274,7 +274,7 @@ Server_Connection :: struct {
 	socket:   Socket,
 	stream:   Stream,
 	phase:    Server_Connection_Phase,
-	h1:       H1_Server_Connection,
+	h1:       H1_Server,
 	h2:       H2_Server,
 	// The facade serving the connection, then serving: set once it began.
 	protocol: Protocol,
@@ -2085,7 +2085,7 @@ server_stream_wait :: proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Erro
 // completed) and calls the handler once more. When the connection ends first,
 // the facade's last call (request.closed) closes and resets the record.
 @(private)
-server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result {
+server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)user
 	s := conn.server
 	rec := &conn.request

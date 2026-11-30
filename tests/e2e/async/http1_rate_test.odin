@@ -95,7 +95,7 @@ H1R_CHUNK :: 16384
 // /late-upload reads its body only 1.5 s after it arrived; /stream answers
 // H1R_STREAM_BYTES as fast as the exchange takes them, with ?free turning the
 // rule off for the response.
-h1r_route :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request, path: string) -> (async.Resume_Result, bool) {
+h1r_route :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, path: string) -> (async.Resume_Result, bool) {
 	free := strings.contains(request.path, "free")
 	switch path {
 	case "/upload":
@@ -117,7 +117,7 @@ h1r_route :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: 
 // /sleepy-upload: a read finds nothing, then the handler works 2 s in the
 // same call (the body arrives meanwhile), then reads again (?again) or
 // returns and reads at its next call.
-h1r_sleepy_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+h1r_sleepy_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
 	for {
 		n, error := async.h1_request_read(conn, c.body[:])
 		#partial switch error.kind {
@@ -149,7 +149,7 @@ h1r_sleepy_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, r
 // times, whenever its exchange is full past the first MiB (the Stream having
 // refused a write just before).
 h1r_sleeps: int
-h1r_sleepy_stream :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
 	if c.streamed == 0 && !c.late {
 		c.late = true
 		h1r_sleeps = 0
@@ -201,7 +201,7 @@ h1r_send_late :: proc(port: int, head: string) -> string {
 	return "nothing"
 }
 
-h1r_late_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+h1r_late_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
 	if !c.late {
 		if !c.waiting {
 			c.waiting = true
@@ -245,7 +245,7 @@ h1r_late_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, req
 	return .Done
 }
 
-h1r_stream :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request, free: bool) -> async.Resume_Result {
+h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, free: bool) -> async.Resume_Result {
 	if c.streamed == 0 {
 		assert(exchange.init(&c.x, .GET).kind == .None)
 		assert(exchange.respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)

@@ -198,7 +198,7 @@ WSE_Conn :: struct {
 	task:     async.Task,
 	socket:   async.Socket,
 	stream:   async.Stream,
-	conn:     async.H1_Server_Connection,
+	conn:     async.H1_Server,
 	session:  async.WS_Session,
 	x:        exchange.Exchange,
 	step:     enum {
@@ -395,7 +395,7 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 // /greet sends a greeting and closes; any other path echoes. A refused
 // upgrade is answered with its status and fields.
-wse_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
+wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^WSE_Conn)user
 	c.greet = request.path == "/greet"
 	config := c.site.config

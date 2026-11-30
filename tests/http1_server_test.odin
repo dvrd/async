@@ -21,7 +21,7 @@ Fixture :: struct {
 	r:           ^Runtime,
 	socket:      Socket,
 	stream:      Stream,
-	conn:        H1_Server_Connection,
+	conn:        H1_Server,
 	config:      H1_Server_Config,
 	step:        enum {
 		Begin,
@@ -83,7 +83,7 @@ Fixture :: struct {
 }
 
 @(private = "file")
-fixture_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result {
+fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result {
 	f := cast(^Fixture)user
 	if request.closed {
 		// The connection ended the request: the last call.
@@ -998,7 +998,7 @@ rate_debt_neither_overflows_nor_banks_more_than_a_grace :: proc(t: ^testing.T) {
 @(test)
 h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	Probe :: struct {
-		c:         H1_Server_Connection,
+		c:         H1_Server,
 		destroyed: bool,
 	}
 	p := new(Probe)
@@ -1034,7 +1034,7 @@ h1_server_stats_while_serving :: proc(t: ^testing.T) {
 	defer free(f, heap)
 	f.status, f.length, f.body = 200, -2, "ok"
 	Poll :: struct {
-		conn:      ^H1_Server_Connection,
+		conn:      ^H1_Server,
 		running:   bool,
 		stop:      bool,
 		seen:      u64,

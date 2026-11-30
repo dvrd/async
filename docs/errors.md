@@ -152,7 +152,7 @@ x_failure :: proc(h: ^X) -> X_Failure
 | --- | --- | --- | --- |
 | `Stream` | `stream_failure(s)` | `Stream_Failure { tls: TLS_Error, dns: DNS_Error }` | **renames** `stream_tls_error(s) -> TLS_Error`; the TLS failure is kept after close and after a failed `accept_tls_begin` |
 | `H1_Exchange` | `h1_exchange_failure(x)` | `H1_Failure { http, decode, budget }` | adds `error`, `budget` |
-| `H1_Server_Connection` | `h1_server_failure(c)` | `H1_Failure` | was `-> http.Error`; the connection's first ending failure, never a per-request answer |
+| `H1_Server` | `h1_server_failure(c)` | `H1_Failure` | was `-> http.Error`; the connection's first ending failure, never a per-request answer |
 | `H2_Client` | `h2_client_failure(c)` | `H2_Failure { http, engine, peer_code, not_processed, budget }` | adds `error`, `budget`; the Stream error is kept (no longer a flag) |
 | `H2_Exchange` | `h2_exchange_failure(x)` | `H2_Failure` | adds `error` |
 | `H2_Server` | `h2_server_failure(s)` | `H2_Failure` | **new** (problem 5): the Terminal error, GOAWAY code and Stream error |

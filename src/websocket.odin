@@ -2094,7 +2094,7 @@ WS_Refusal :: struct {
 // on the connection's task. Saba prepare_upgrade/upgrade, websocket.odin:
 // 944-1082.
 ws_accept_h1 :: proc(
-	c: ^H1_Server_Connection,
+	c: ^H1_Server,
 	request: ^H1_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,

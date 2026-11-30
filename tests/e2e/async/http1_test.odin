@@ -74,7 +74,7 @@ H1_Site_Conn :: struct {
 	task:       async.Task,
 	socket:     async.Socket,
 	stream:     async.Stream,
-	conn:       async.H1_Server_Connection,
+	conn:       async.H1_Server,
 	step:       enum {
 		Begin,
 		Serve,
@@ -300,7 +300,7 @@ h1_site_tunnel :: proc(c: ^H1_Site_Conn) -> (async.Resume_Result, bool) {
 // Routes: /upload reads the body and answers "<bytes> <checksum>"; /chunked
 // answers in three chunks of unknown length; /tunnel upgrades; any other path
 // answers with itself.
-h1_site_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
+h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^H1_Site_Conn)user
 	if request.closed {
 		// The connection ended while the request was held: the last call.
@@ -394,7 +394,7 @@ H1_Deferred_Job :: struct {
 // until the thread completes it; the completion wakes the task, the
 // connection resumes the handler, and the handler answers.
 h1_site_deferred :: proc(
-	conn: ^async.H1_Server_Connection,
+	conn: ^async.H1_Server,
 	c: ^H1_Site_Conn,
 	request: ^async.H1_Request,
 	pause := 20 * time.Millisecond,
@@ -438,7 +438,7 @@ h1_site_deferred :: proc(
 }
 
 h1_site_respond :: proc(
-	conn: ^async.H1_Server_Connection,
+	conn: ^async.H1_Server,
 	c: ^H1_Site_Conn,
 	request: ^async.H1_Request,
 	parts: []string,
@@ -462,7 +462,7 @@ h1_site_respond :: proc(
 
 // /early: a 413 with an H1_EARLY_PAGE body, answered before a byte of the
 // request body was read, so the connection closes after it.
-h1_site_early :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn) {
+h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 	c.in_request = false
 	allocator := runtime.heap_allocator()
 	assert(exchange.init(&c.x, .POST, {max_retained_bytes = 2 * H1_EARLY_PAGE}).kind == .None)
@@ -546,7 +546,7 @@ early_outcome :: proc(text: string, status: string, expected: string, failed: bo
 	return .Reset if failed else .Clean
 }
 
-// A standalone H1_Server_Connection answers 413 while its client still
+// A standalone H1_Server answers 413 while its client still
 // uploads (RFC 9112 section 9.6) and closes the Stream itself with
 // stream_close: the close reads out what the client still sends, so every
 // client reads the whole 413 and then the end. Closed with that input unread,

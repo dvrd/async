@@ -555,7 +555,7 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 @(test)
 request_failure_says_why_it_was_reset :: proc(t: ^testing.T) {
 	testing.expect_value(t, request_failure(nil), Error{})
-	conn := H1_Server_Connection{}
+	conn := H1_Server{}
 	request := H1_Request{}
 	record := Server_Request {
 		_via = Server_H1{&conn, &request},
