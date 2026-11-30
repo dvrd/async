@@ -1427,6 +1427,18 @@ h2c_raw_serve :: proc(p: ^H2C_Raw) {
 	}
 	sync.atomic_store(&p.saw, true)
 	if p.mode == .Close {
+		// End the server's side with a FIN and read what the client still
+		// sends until it closes. A close with the client's SETTINGS ack or
+		// WINDOW_UPDATE unread makes the kernel send RST instead (macOS
+		// does on loopback), and the client then saw a reset, not the end.
+		_ = net.shutdown(conn, .Send)
+		for {
+			scratch: [4096]u8
+			n, error := net.recv_tcp(conn, scratch[:])
+			if error != nil || n <= 0 {
+				break
+			}
+		}
 		return
 	}
 	if linger {
