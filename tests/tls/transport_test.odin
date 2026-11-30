@@ -271,9 +271,22 @@ tcp_transport_cleared_write_deadline_is_unbounded :: proc(t: ^testing.T) {
 // End to end: dial_until bounds the handshake, then a read with no deadline
 // waits as long as the peer takes (1.5 s here, past what was left of the
 // handshake's bound).
+//
+// Under the address sanitizer, beside the rest of the package's tests on a
+// loaded runner, the handshake can take seconds (more than 3.2 s on a Linux
+// VM with 8 cores and 16 busy loops), so both times scale together. The
+// peer's delay starts after the dial returned, and what the handshake left on
+// the socket is less than the whole bound, so a delay longer than the bound
+// outlives that leftover timeout in either build.
+TRD_SCALE :: 10 when .Address in ODIN_SANITIZER_FLAGS else 1
+TRD_HANDSHAKE_BOUND :: TRD_SCALE * 800 * time.Millisecond
+TRD_PEER_DELAY :: TRD_SCALE * 1500 * time.Millisecond
+#assert(TRD_PEER_DELAY > TRD_HANDSHAKE_BOUND)
+TRD_FAIL_TIMEOUT :: max(30 * time.Second, 2 * (TRD_HANDSHAKE_BOUND + TRD_PEER_DELAY))
+
 @(test)
 tls_read_without_deadline_after_dial_until :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
+	testing.set_fail_timeout(t, TRD_FAIL_TIMEOUT)
 	roots: Root_Pool
 	matrix_roots(&roots, false)
 	defer root_pool_destroy(&roots)
@@ -284,13 +297,15 @@ tls_read_without_deadline_after_dial_until :: proc(t: ^testing.T) {
 	}
 	conn := new(Conn)
 	defer free(conn)
-	dialed := dial_until(conn, "localhost", server.endpoint.port, config, time.time_add(time.now(), 800 * time.Millisecond), nil, nil)
+	dial_began := time.tick_now()
+	dialed := dial_until(conn, "localhost", server.endpoint.port, config, time.time_add(time.now(), TRD_HANDSHAKE_BOUND), nil, nil)
+	log.infof("the handshake took %v of its %v", time.tick_since(dial_began), TRD_HANDSHAKE_BOUND)
 	if !testing.expect_value(t, dialed, nil) {
 		socket_test_join(&server)
 		return
 	}
 	th := thread.create_and_start_with_poly_data(conn, proc(c: ^Conn) {
-		time.sleep(1500 * time.Millisecond)
+		time.sleep(TRD_PEER_DELAY)
 		_, _ = write(c, transmute([]u8)string("ping"))
 	})
 	began := time.tick_now()
