@@ -1,7 +1,6 @@
 package http3
 
-import credentials "shared:async/tls/credentials"
-import credential_store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -37,7 +36,7 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	server := new(Live)
 	defer free(server)
 	defer live_close(server)
-	cred, ce := credentials.create(
+	cred, ce := tls.credential_create(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
 		{},
@@ -47,24 +46,24 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	if ce != .None {
 		return
 	}
-	store, se := credential_store.create({}, context.allocator)
+	store, se := tls.credential_store_create({}, context.allocator)
 	testing.expect_value(t, se.kind, .None)
 
 	if se.kind != .None {
-		credentials.destroy(&cred)
+		tls.credential_destroy(&cred)
 		return
 	}
 
 	defer {
 		live_close(server)
-		credential_store.destroy(&store)
+		tls.credential_store_destroy(&store)
 	}
 
-	re := credential_store.replace(store, &cred)
+	re := tls.credential_store_replace(store, &cred)
 	testing.expect_value(t, re.kind, .None)
 
 	if re.kind != .None {
-		credentials.destroy(&cred)
+		tls.credential_destroy(&cred)
 		return
 	}
 

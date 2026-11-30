@@ -14,8 +14,6 @@ import "core:time"
 import async "shared:async"
 import adapter "shared:async/connection"
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 
 Work :: struct {
 	callback: proc(_: rawptr),
@@ -856,7 +854,7 @@ rfc8448_record_vector :: proc(t: ^testing.T) {
 // our TLS server, on the loop production runs it on.
 Dial_Server :: struct {
 	listener:                     net.TCP_Socket,
-	store:                        ^store.Store,
+	store:                        ^tls.Credential_Store,
 	r:                            async.Runtime,
 	task:                         async.Task,
 	socket:                       async.Socket,
@@ -933,17 +931,17 @@ dial_server_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	return .Done if s.closed else result
 }
 
-dial_store :: proc() -> ^store.Store {
-	credential, failure := credentials.create(
+dial_store :: proc() -> ^tls.Credential_Store {
+	credential, failure := tls.credential_create(
 		#load("../../testdata/credentials/pss-ec-chain.pem"),
 		#load("../../testdata/credentials/p256.pem"),
 		{},
 		context.allocator,
 	)
 	assert(failure == .None)
-	result, error := store.create({}, context.allocator)
+	result, error := tls.credential_store_create({}, context.allocator)
 	assert(error.kind == .None)
-	assert(store.replace(result, &credential).kind == .None)
+	assert(tls.credential_store_replace(result, &credential).kind == .None)
 	return result
 }
 
@@ -959,7 +957,7 @@ dial_listener :: proc() -> (net.TCP_Socket, int) {
 dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	credentials_store := dial_store()
-	defer store.destroy(&credentials_store)
+	defer tls.credential_store_destroy(&credentials_store)
 	listener, port := dial_listener()
 	defer net.close(listener)
 	server := new(Dial_Server)
@@ -1018,7 +1016,7 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	async.shutdown(&server.r)
 	testing.expect_value(t, async.join(&server.r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&server.r).kind, async.Error_Kind.None)
-	testing.expect_value(t, store.close(credentials_store).kind, store.Error_Kind.None)
+	testing.expect_value(t, tls.credential_store_close(credentials_store).kind, tls.Credential_Error_Kind.None)
 }
 
 // The policy sees the resolved set before any connect: the listener never

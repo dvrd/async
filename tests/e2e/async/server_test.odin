@@ -20,7 +20,6 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 US_ECHO_BYTES :: 20000
 // /slow answers this long after it arrived, from a Deferred another thread
@@ -1724,11 +1723,11 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	app.store = server_store
 	client_store, client_error := async.credential_store_from_pem(UP_CLIENT_CERT, UP_CLIENT_KEY, heap)
 	assert(client_error.kind == .None)
-	lease, lease_error := credential_store.acquire(client_store)
+	lease, lease_error := tls.credential_store_acquire(client_store)
 	assert(lease_error.kind == .None)
-	expected, fingerprint_error := credential_store.fingerprint(client_store, lease)
+	expected, fingerprint_error := tls.credential_store_fingerprint(client_store, lease)
 	assert(fingerprint_error.kind == .None)
-	assert(credential_store.release(client_store, &lease).kind == .None)
+	assert(tls.credential_store_release(client_store, &lease).kind == .None)
 	roots := new(async.Root_Pool, heap)
 	defer free(roots, heap)
 	assert(async.root_pool_parse(roots, UP_ROOT) == nil)

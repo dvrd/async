@@ -1,6 +1,5 @@
 package http3
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -26,7 +25,7 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
@@ -193,7 +192,7 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 		return
 	}
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	probe: Retry_Probe
 	server := new(Migration_Server)
 	defer free(server)

@@ -5,7 +5,6 @@ import "core:testing"
 import "core:time"
 import rt "runtime"
 import tls_api "tls"
-import credential_store "tls/credentials/store"
 import "budget"
 import http_api "http"
 import exchange_api "http/exchange"
@@ -72,11 +71,11 @@ root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
 	session: ^tls_api.Session = (^Session)(nil)
 	cache: ^tls_api.Session_Cache = (^Session_Cache)(nil)
 	pool: ^tls_api.Root_Pool = (^Root_Pool)(nil)
-	store: ^credential_store.Store = (^Credential_Store)(nil)
+	store: ^tls_api.Credential_Store = (^Credential_Store)(nil)
 	testing.expect(t, tickets == nil && keys == nil && session == nil && cache == nil && pool == nil && store == nil)
 	policy: tls_api.Address_Policy = Address_Policy(proc(_: string, _: []net.Endpoint, _: rawptr) -> bool {return true})
 	testing.expect(t, policy != nil)
-	store_error: credential_store.Error = Credential_Error{kind = .Busy}
+	store_error: tls_api.Credential_Error = Credential_Error{kind = .Busy}
 	testing.expect(t, store_error.kind == .Busy)
 	_ = tls_api.server_ticket_keys_init == server_ticket_keys_init
 	_ = tls_api.server_ticket_keys_rotate == server_ticket_keys_rotate

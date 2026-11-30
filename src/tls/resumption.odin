@@ -6,7 +6,6 @@ import "core:crypto/sha2"
 import "core:mem"
 import "core:sync"
 import "core:time"
-import credential_store "credentials/store"
 
 // One TLS 1.3 resumption ticket (RFC 8446 §4.6.1 and §7.1). psk_dhe_ke only.
 // 0-RTT stays off unless the caller passes Early_Data_Policy. early_data_max is
@@ -805,20 +804,20 @@ resumption_client_identity :: proc(conn: ^Conn) -> (fingerprint: [32]u8, present
 		return {}, false, true
 	}
 	owner := conn.config.client_credentials
-	lease: credential_store.Lease
+	lease: Credential_Lease
 	if conn.config.client_credential_lease != nil {
 		lease = conn.config.client_credential_lease^
 	} else {
-		l, e := credential_store.acquire(owner)
+		l, e := credential_store_acquire(owner)
 		if e.kind != .None {
 			return {}, true, false
 		}
 		lease = l
-		defer _ = credential_store.release(owner, &lease)
-		f, fe := credential_store.fingerprint(owner, lease)
+		defer _ = credential_store_release(owner, &lease)
+		f, fe := credential_store_fingerprint(owner, lease)
 		return f, true, fe.kind == .None
 	}
-	f, fe := credential_store.fingerprint(owner, lease)
+	f, fe := credential_store_fingerprint(owner, lease)
 	return f, true, fe.kind == .None
 }
 

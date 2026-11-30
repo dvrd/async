@@ -1,7 +1,7 @@
 #+build linux, darwin
 package http3
 
-import store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 import "core:net"
 import "core:sys/posix"
 import "core:testing"
@@ -15,7 +15,7 @@ Round_Probe :: struct {
 @(private)
 round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -108,7 +108,7 @@ h3_listener_nonselected_output_is_serviced_on_admission_yield :: proc(t: ^testin
 @(test)
 h3_listener_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -179,7 +179,7 @@ Round_Batch_Probe :: struct {
 @(test)
 h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {

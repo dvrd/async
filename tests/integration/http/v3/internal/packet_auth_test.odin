@@ -4,7 +4,6 @@ import "shared:async/quic"
 import "core:crypto/aes"
 import "core:testing"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "core:sync"
 import "core:thread"
@@ -84,7 +83,7 @@ Auth_Relay :: struct {
 h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Retry_Server)
 	defer free(server)
 	probe: Retry_Probe

@@ -6,6 +6,44 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The credential packages are part of tls
+
+`shared:async/tls/credentials` and `shared:async/tls/credentials/store` were packages of their own only because they reused each other's and `tls`'s names (`create`, `destroy`, `Error`, `Config`, `close`, `Signature_Scheme`). Every user of either also imported `shared:async/tls`, so they are now `src/tls/credential.odin`, `credential_store.odin` and `credential_lease.odin` in package `tls`, and the two import paths are gone. Every public name is kept under a prefix; the signatures, fields and enum values do not change. The store's names are the ones the root already used (`Credential_Store`, `Credential_Error`, `credential_store_*`); the root's own names and signatures are unchanged (`Credential_Store` and `Credential_Error` now alias the `tls` names).
+
+`shared:async/tls/credentials/store`:
+
+| Old (`store.` name) | New (`tls.` name) |
+| --- | --- |
+| `Store` | `Credential_Store` |
+| `Config`, `DEFAULT_CONFIG` | `Credential_Store_Config`, `CREDENTIAL_STORE_DEFAULT_CONFIG` |
+| `Stats` | `Credential_Store_Stats` |
+| `Error`, `Error_Kind` | `Credential_Error`, `Credential_Error_Kind` |
+| `Lease` | `Credential_Lease` |
+| `create`, `replace`, `acquire`, `release`, `close`, `destroy`, `stats` | `credential_store_create`, `credential_store_replace`, `credential_store_acquire`, `credential_store_release`, `credential_store_close`, `credential_store_destroy`, `credential_store_stats` |
+| `certificate_count`, `certificate_der`, `certificate_algorithms`, `certificate_pss_parameters`, `fingerprint` | `credential_store_certificate_count`, `credential_store_certificate_der`, `credential_store_certificate_algorithms`, `credential_store_certificate_pss_parameters`, `credential_store_fingerprint` |
+| `check_server_leaf`, `check_client_leaf` | `credential_store_check_server_leaf`, `credential_store_check_client_leaf` |
+| `signature_scheme`, `sign_sha256`, `sign_digest_pss_sha256` | `credential_store_signature_scheme`, `credential_store_sign_sha256`, `credential_store_sign_digest_pss_sha256` |
+| `lease_generation`, `retain` | `credential_lease_generation`, `credential_lease_retain` |
+
+`shared:async/tls/credentials`:
+
+| Old (`credentials.` name) | New (`tls.` name) |
+| --- | --- |
+| `Credential` | `Credential` |
+| `Limits` | `Credential_Limits` |
+| `Storage_Usage` | `Credential_Storage_Usage` |
+| `Error` | `Credential_Fault` |
+| `Signature_Scheme` | `Credential_Signature_Scheme` |
+| `Certificate_Algorithms`, `Certificate_PSS_Parameters` | `Credential_Certificate_Algorithms`, `Credential_Certificate_PSS_Parameters` |
+| `create`, `destroy`, `storage_usage` | `credential_create`, `credential_destroy`, `credential_storage_usage` |
+| `certificate_count`, `certificate_der`, `certificate_algorithms`, `certificate_pss_parameters`, `fingerprint` | `credential_certificate_count`, `credential_certificate_der`, `credential_certificate_algorithms`, `credential_certificate_pss_parameters`, `credential_fingerprint` |
+| `check_server_leaf`, `check_client_leaf` | `credential_check_server_leaf`, `credential_check_client_leaf` |
+| `signature_scheme`, `sign_sha256`, `sign_digest_pss_sha256` | `credential_signature_scheme`, `credential_sign_sha256`, `credential_sign_digest_pss_sha256` |
+
+`credentials.Error` could not become `Credential_Error`, which the root had already given to the store's error. It is `Credential_Fault`: what is wrong with one credential, whichever call found it (loading the PEM, the leaf check, signing, a borrow by index), and the value a `Credential_Error` of kind `.Credential_Failed` carries in its `credential` field. `Credential_Signature_Scheme` stays a type of its own beside `tls.Signature_Scheme`: it has `None` and only the two schemes a credential signs with.
+
+**Hosts check**: replace `import "shared:async/tls/credentials"` and `import "shared:async/tls/credentials/store"` with `shared:async/tls` and the names above; where the code only loads one PEM chain and key into a store and destroys it, the root's `credential_store_from_pem` and `credential_store_destroy` need no `tls` import at all. Saba imports the store 33 times (src/core and its tests) and uses `Store`, `Error_Kind`, `create`, `replace`, `acquire`, `release`, `fingerprint`, `stats`, `close` and `destroy`; it imports `credentials` 22 times (tests only) for `create` and `Error`. surf imports neither any more. A `switch` over `credentials.Error` values compiles unchanged once the type is `tls.Credential_Fault`.
+
 ### A failed non-blocking HTTP/3 exchange or tunnel keeps reporting its failure
 
 A behaviour fix of the non-blocking HTTP/3 client in `shared:async/http/v3` (`pool_exchange_step`, `client_connect_poll`). The root `H3_Exchange` and `Client` over HTTP/3 were not affected: they end the exchange or close the tunnel on the first failure and keep that error.
@@ -1004,7 +1042,7 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 | | `General_Error`, `Error` | `TLS_General_Error` (plan 032), `TLS_Error` |
 | `shared:async/tls` (surf buffered, http, http2, websocket: the blocking path) | `Config`, `Conn`, `client`, `dial`, `handshake_until`, `read`, `write`, `abort`, `conn_close`, `connection_state`, `config_validate`, `set_deadline`, `set_read_deadline`, `set_write_deadline`, `alpn_transport_offers`, `Protocol_Error`, `quic_roots_identity` | removed by surf's `execute` migration (below): the blocking path goes, and `execute` runs on the async client |
 | | `Root_Pool`, `root_pool_destroy`, `root_pool_load_file` | `Root_Pool`, `root_pool_destroy`, `root_pool_load_file` |
-| `shared:async/tls/credentials/store` (Saba core/connection, http3; surf http2, http3) | `Store`, `Error` | `Credential_Store`, `Credential_Error` |
+| `shared:async/tls/credentials/store`, now part of `shared:async/tls` (Saba core/connection, http3; surf http2, http3) | `Store`, `Error` | `Credential_Store`, `Credential_Error` |
 | | `stats` (Saba) | **missing** |
 | | `Lease`, `acquire`, `lease_generation`, `release`, `retain` (surf's client certificate lease) | removed by surf's `execute` migration (below): the blocking path held the lease itself; `Dial_TLS.client_credentials` takes the store and leases inside |
 | `shared:async/http` (Saba assets, core, upstream; surf async, buffered, http, http2, http3, upload) | `Request`, `Header`, `Method`, `URL`, `Error`, `Error_Kind`, `Response_Head`, `url_parse` | `Http_Request`, `Http_Header`, `Http_Method`, `Http_URL`, `Http_Error`, `Http_Error_Kind`, `Http_Response_Head`, `http_url_parse` |

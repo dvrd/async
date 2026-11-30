@@ -10,7 +10,6 @@ import "core:crypto/x509"
 import "core:mem"
 import transport "core:net"
 import "core:time"
-import credential_store "credentials/store"
 
 // Authenticated handshake orchestration
 
@@ -2736,11 +2735,11 @@ client_auth_request_decode :: proc(conn: ^Conn, message: []u8) -> Handshake_Erro
 // copying/signing; the resulting flight has no borrowed key or DER references.
 @(private)
 client_authentication_flight :: proc(
-	store: ^credential_store.Store,
+	store: ^Credential_Store,
 	schemes: []u16,
 	transcript: ^Handshake_Transcript,
 	allocator: mem.Allocator,
-	identity_lease: ^credential_store.Lease = nil,
+	identity_lease: ^Credential_Lease = nil,
 	request_context: []u8 = nil,
 ) -> (
 	[]u8,
@@ -2749,10 +2748,10 @@ client_authentication_flight :: proc(
 	if len(request_context) > 255 {
 		return nil, {kind = .Malformed_Message}
 	}
-	lease: credential_store.Lease
+	lease: Credential_Lease
 	leased := false
 	defer if leased {
-		_ = credential_store.release(store, &lease)
+		_ = credential_store_release(store, &lease)
 	}
 	count, total := 0, 0
 	scheme: u16
@@ -2760,17 +2759,17 @@ client_authentication_flight :: proc(
 		if identity_lease != nil {
 			lease = identity_lease^
 		} else {
-			l, e := credential_store.acquire(store)
+			l, e := credential_store_acquire(store)
 			if e.kind != .None {
 				return nil, {kind = .Authentication_Failed}
 			}
 			lease = l
 			leased = true
 		}
-		if credential_store.check_client_leaf(store, lease, time.now()).kind != .None {
+		if credential_store_check_client_leaf(store, lease, time.now()).kind != .None {
 			return nil, {kind = .Authentication_Failed, authentication = {kind = .Invalid_Certificate_Usage}}
 		}
-		selected, se := credential_store.signature_scheme(store, lease)
+		selected, se := credential_store_signature_scheme(store, lease)
 		if se.kind != .None {
 			return nil, {kind = .Authentication_Failed}
 		}
@@ -2781,13 +2780,13 @@ client_authentication_flight :: proc(
 			}
 		}
 		if scheme != 0 {
-			n, e := credential_store.certificate_count(store, lease)
+			n, e := credential_store_certificate_count(store, lease)
 			if e.kind != .None {
 				return nil, {kind = .Authentication_Failed}
 			}
 			count = n
 			for i in 0 ..< count {
-				der, der_error := credential_store.certificate_der(store, lease, i)
+				der, der_error := credential_store_certificate_der(store, lease, i)
 				if der_error.kind != .None || len(der) > MAX_CERTIFICATE_MESSAGE_SIZE - total - 5 {
 					return nil, {kind = .Server_Flight_Oversized}
 				}
@@ -2816,7 +2815,7 @@ client_authentication_flight :: proc(
 	server_flight_put24(flight[head - 3:head], total)
 	at := head
 	for i in 0 ..< count {
-		der, e := credential_store.certificate_der(store, lease, i)
+		der, e := credential_store_certificate_der(store, lease, i)
 		if e.kind != .None {
 			return nil, {kind = .Authentication_Failed}
 		}
@@ -2830,8 +2829,8 @@ client_authentication_flight :: proc(
 		digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
 		signed_storage: [MAX_CERTIFICATE_VERIFY_INPUT_SIZE]u8
 		signed := certificate_verify_content(signed_storage[:], transcript_hash(transcript, digest_storage[:]), false)
-		selected, _ := credential_store.signature_scheme(store, lease)
-		n, e := credential_store.sign_sha256(store, lease, selected, signed, flight[at + 8:])
+		selected, _ := credential_store_signature_scheme(store, lease)
+		n, e := credential_store_sign_sha256(store, lease, selected, signed, flight[at + 8:])
 		if e.kind != .None {
 			return nil, {kind = .Authentication_Failed}
 		}

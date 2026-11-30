@@ -7,7 +7,6 @@ import "core:crypto/x509"
 import "core:io"
 import "core:mem"
 import "core:time"
-import credential_store "credentials/store"
 
 /*
 What a QUIC transport needs of TLS, behind the package's `Error`: the packet
@@ -58,9 +57,9 @@ quic_application_secrets_mutual :: proc(
 	now: time.Time,
 	local_parameters,
 	peer_parameters: []u8,
-	identity: ^credential_store.Store,
+	identity: ^Credential_Store,
 	allocator: mem.Allocator,
-	identity_lease: ^credential_store.Lease = nil,
+	identity_lease: ^Credential_Lease = nil,
 	session: ^Session = nil,
 	early_allowed: bool = false,
 ) -> (Quic_Application_Keys, []u8, Error) {
@@ -845,9 +844,9 @@ engine_quic_application_secrets_mutual :: proc(
 	roots: []^x509.Certificate,
 	now: time.Time,
 	local_parameters, peer_parameters: []u8,
-	identity: ^credential_store.Store,
+	identity: ^Credential_Store,
 	allocator: mem.Allocator,
-	identity_lease: ^credential_store.Lease = nil,
+	identity_lease: ^Credential_Lease = nil,
 	session: ^Session = nil,
 	early_allowed: bool = false,
 ) -> (
@@ -1030,8 +1029,8 @@ quic_ee_has_early :: proc(message: []u8) -> bool {
 Quic_Session_Scope :: struct {
 	server_name:        string,
 	roots:              []^x509.Certificate,
-	identity:           ^credential_store.Store,
-	identity_lease:     ^credential_store.Lease,
+	identity:           ^Credential_Store,
+	identity_lease:     ^Credential_Lease,
 	profile:            []u8,
 	local_profile:      []u8,
 	port:               u16,
@@ -1044,20 +1043,20 @@ quic_scope_identity :: proc(scope: Quic_Session_Scope) -> (identity: [32]u8, pre
 	if scope.identity == nil {
 		return {}, false, scope.identity_lease == nil
 	}
-	lease: credential_store.Lease
+	lease: Credential_Lease
 	if scope.identity_lease != nil {
 		lease = scope.identity_lease^
 	} else {
-		l, e := credential_store.acquire(scope.identity)
+		l, e := credential_store_acquire(scope.identity)
 		if e.kind != .None {
 			return {}, true, false
 		}
 		lease = l
-		defer _ = credential_store.release(scope.identity, &lease)
-		f, fe := credential_store.fingerprint(scope.identity, lease)
+		defer _ = credential_store_release(scope.identity, &lease)
+		f, fe := credential_store_fingerprint(scope.identity, lease)
 		return f, true, fe.kind == .None
 	}
-	f, fe := credential_store.fingerprint(scope.identity, lease)
+	f, fe := credential_store_fingerprint(scope.identity, lease)
 	return f, true, fe.kind == .None
 }
 

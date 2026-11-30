@@ -18,7 +18,6 @@ import "core:sync"
 import "core:time"
 import async "shared:async"
 import "shared:async/tls"
-import store "shared:async/tls/credentials/store"
 
 load_store :: proc(dir, name: string) -> ^async.Credential_Store {
 	cert, e := os.read_entire_file(fmt.tprintf("%s/%s.pem", dir, name), context.allocator)
@@ -33,11 +32,11 @@ load_store :: proc(dir, name: string) -> ^async.Credential_Store {
 }
 
 fingerprint :: proc(owner: ^async.Credential_Store) -> [32]u8 {
-	lease, e := store.acquire(owner)
+	lease, e := tls.credential_store_acquire(owner)
 	assert(e.kind == .None)
-	sum, fe := store.fingerprint(owner, lease)
+	sum, fe := tls.credential_store_fingerprint(owner, lease)
 	assert(fe.kind == .None)
-	assert(store.release(owner, &lease).kind == .None)
+	assert(tls.credential_store_release(owner, &lease).kind == .None)
 	return sum
 }
 

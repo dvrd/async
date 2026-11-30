@@ -1,8 +1,6 @@
 package http3
 
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 import "core:net"
 import "core:fmt"
 import "shared:async/quic"
@@ -39,24 +37,24 @@ h3_mutual_handler :: proc(data: rawptr, request: ^Server_Request, response: ^Ser
 
 	return .Ready
 }
-h3_mutual_store :: proc(cert, key: []u8) -> ^store.Store {
-	c, e := credentials.create(cert, key, {}, context.allocator)
+h3_mutual_store :: proc(cert, key: []u8) -> ^tls.Credential_Store {
+	c, e := tls.credential_create(cert, key, {}, context.allocator)
 	assert(e == .None)
-	s, se := store.create({}, context.allocator)
+	s, se := tls.credential_store_create({}, context.allocator)
 	assert(se.kind == .None)
-	assert(store.replace(s, &c).kind == .None)
+	assert(tls.credential_store_replace(s, &c).kind == .None)
 
 	return s
 }
-h3_mutual_digest :: proc(s: ^store.Store) -> [32]u8 {
+h3_mutual_digest :: proc(s: ^tls.Credential_Store) -> [32]u8 {
 	if s == nil {
 		return {}
 	}
 
-	lease, e := store.acquire(s)
+	lease, e := tls.credential_store_acquire(s)
 	assert(e.kind == .None)
-	defer _ = store.release(s, &lease)
-	digest, fe := store.fingerprint(s, lease)
+	defer _ = tls.credential_store_release(s, &lease)
+	digest, fe := tls.credential_store_fingerprint(s, lease)
 	assert(fe.kind == .None)
 
 	return digest
@@ -65,7 +63,7 @@ h3_mutual_digest :: proc(s: ^store.Store) -> [32]u8 {
 h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 45 * time.Second)
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
-	defer store.destroy(&server)
+	defer tls.credential_store_destroy(&server)
 	roots: tls.Root_Pool
 	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
 	defer tls.root_pool_destroy(&roots)
@@ -90,7 +88,7 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 	}
 
 	for cert, i in certs {
-		identity: ^store.Store
+		identity: ^tls.Credential_Store
 
 		if cert != nil {
 			identity = h3_mutual_store(cert, keys[i])
@@ -203,7 +201,7 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 		}
 
 		if identity != nil {
-			store.destroy(&identity)
+			tls.credential_store_destroy(&identity)
 		}
 	}
 }
@@ -211,9 +209,9 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
-	defer store.destroy(&server)
+	defer tls.credential_store_destroy(&server)
 	client := h3_mutual_store(#load("../../../tests/testdata/mtls/client.pem"), #load("../../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&client)
+	defer tls.credential_store_destroy(&client)
 	roots: tls.Root_Pool
 	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
 	defer tls.root_pool_destroy(&roots)
@@ -246,7 +244,7 @@ h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :
 	)
 	pool: Pool
 
-	for identity in ([]^store.Store{client, nil, client}) {
+	for identity in ([]^tls.Credential_Store{client, nil, client}) {
 		result := pool_exchange_request(
 			&pool,
 			{net.IP4_Loopback, port},
@@ -333,9 +331,9 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 		return
 	}
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
-	defer store.destroy(&server)
+	defer tls.credential_store_destroy(&server)
 	client := h3_mutual_store(#load("../../../tests/testdata/mtls/client.pem"), #load("../../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&client)
+	defer tls.credential_store_destroy(&client)
 	roots: tls.Root_Pool
 	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
 	defer tls.root_pool_destroy(&roots)

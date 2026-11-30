@@ -1,7 +1,7 @@
 #+build linux, darwin
 package http3
 
-import store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 import "core:net"
 import "core:mem"
 import "shared:async/quic"
@@ -89,7 +89,7 @@ batch_test_remaining :: proc(socket: net.UDP_Socket) -> int {
 @(test)
 h3_listener_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -119,7 +119,7 @@ h3_listener_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 @(test)
 h3_listener_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -176,7 +176,7 @@ Batch_Release_Probe :: struct {
 @(private)
 batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -234,7 +234,7 @@ h3_listener_receive_batch_runs_due_peer_timer_without_input :: proc(t: ^testing.
 @(test)
 h3_listener_receive_batch_yields_after_one_new_peer_admission :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -313,7 +313,7 @@ batch_test_fail_setup :: proc(
 @(test)
 h3_listener_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -399,7 +399,7 @@ batch_test_fail_live :: proc(
 @(test)
 h3_listener_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {

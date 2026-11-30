@@ -1,7 +1,6 @@
 package http3
 import "shared:async/tls"
 import "core:crypto/x509"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -12,7 +11,7 @@ import "core:time"
 h3_pool_rotates_before_lifetime_stream_exhaustion :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
@@ -97,7 +96,7 @@ capacity_job :: proc(j: ^Capacity_Job) {
 h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
@@ -200,7 +199,7 @@ capacity_ws_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_
 h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Retry_Server)
 	defer free(server)
 	server.listener.config = {
@@ -306,7 +305,7 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)

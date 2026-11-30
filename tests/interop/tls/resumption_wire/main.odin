@@ -1,7 +1,5 @@
 package main
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "core:nbio"
@@ -9,18 +7,18 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
-load_store :: proc(dir, name: string) -> ^store.Store {
+load_store :: proc(dir, name: string) -> ^tls.Credential_Store {
 	cert, e := os.read_entire_file(fmt.tprintf("%s/%s.pem", dir, name), context.allocator)
 	assert(e == nil)
 	defer delete(cert)
 	key, ke := os.read_entire_file(fmt.tprintf("%s/%s-key.pem", dir, name), context.allocator)
 	assert(ke == nil)
 	defer delete(key)
-	credential, ce := credentials.create(cert, key, {}, context.allocator)
+	credential, ce := tls.credential_create(cert, key, {}, context.allocator)
 	assert(ce == .None)
-	owner, se := store.create({}, context.allocator)
+	owner, se := tls.credential_store_create({}, context.allocator)
 	assert(se.kind == .None)
-	assert(store.replace(owner, &credential).kind == .None)
+	assert(tls.credential_store_replace(owner, &credential).kind == .None)
 	return owner
 }
 
@@ -43,7 +41,7 @@ State :: struct {
 	mode:                 string,
 	identity:             bool,
 	expected:             [32]u8,
-	store:                ^store.Store,
+	store:                ^tls.Credential_Store,
 	dir:                  string,
 	ticket:               ^tls.Server_Ticket_Config,
 }
@@ -76,10 +74,10 @@ apply :: proc(s: ^State) {
 	}
 	if s.mode == "credential" {
 		replacement := load_store(s.dir, "server")
-		lease, e := store.acquire(replacement)
+		lease, e := tls.credential_store_acquire(replacement)
 		assert(e.kind == .None)
-		_ = store.release(replacement, &lease)
-		store.destroy(&replacement)
+		_ = tls.credential_store_release(replacement, &lease)
+		tls.credential_store_destroy(&replacement)
 		cert, ce := os.read_entire_file(fmt.tprintf("%s/server.pem", s.dir), context.allocator)
 		assert(ce == nil)
 		defer delete(cert)
@@ -88,9 +86,9 @@ apply :: proc(s: ^State) {
 		defer delete(key)
 		// The store owns the credential from here on: it must come from an
 		// allocator that outlives the request.
-		next, error := credentials.create(cert, key, {}, context.allocator)
+		next, error := tls.credential_create(cert, key, {}, context.allocator)
 		assert(error == .None)
-		assert(store.replace(s.store, &next).kind == .None)
+		assert(tls.credential_store_replace(s.store, &next).kind == .None)
 	}
 	if s.mode == "policy" {
 		s.ticket.policy_epoch += 1
@@ -189,12 +187,12 @@ main :: proc() {
 	assert(tls.root_pool_load_file(&root, fmt.tprintf("%s/root.pem", dir)) == nil)
 	defer tls.root_pool_destroy(&root)
 	if mode == "client" || mode == "client-mtls" || mode == "client-async" || mode == "client-async-mtls" {
-		client_store: ^store.Store
+		client_store: ^tls.Credential_Store
 		if mode == "client-mtls" || mode == "client-async-mtls" {
 			client_store = load_store(dir, "client")
 		}
 		defer if client_store != nil {
-			store.destroy(&client_store)
+			tls.credential_store_destroy(&client_store)
 		}
 		endpoint, valid := net.parse_endpoint(policy)
 		assert(valid)
@@ -258,7 +256,7 @@ main :: proc() {
 		return
 	}
 	owner := load_store(dir, "server")
-	defer store.destroy(&owner)
+	defer tls.credential_store_destroy(&owner)
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)
@@ -277,13 +275,13 @@ main :: proc() {
 	}
 	if s.identity {
 		client := load_store(dir, "client")
-		lease, e := store.acquire(client)
+		lease, e := tls.credential_store_acquire(client)
 		assert(e.kind == .None)
-		fingerprint, fe := store.fingerprint(client, lease)
+		fingerprint, fe := tls.credential_store_fingerprint(client, lease)
 		assert(fe.kind == .None)
 		s.expected = fingerprint
-		_ = store.release(client, &lease)
-		store.destroy(&client)
+		_ = tls.credential_store_release(client, &lease)
+		tls.credential_store_destroy(&client)
 	}
 	auth := tls.Client_Auth_Config {
 		mode  = .Require,

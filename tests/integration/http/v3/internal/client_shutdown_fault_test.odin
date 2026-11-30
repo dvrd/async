@@ -21,7 +21,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 Goaway_Fault :: enum {
 	Reject,
@@ -297,6 +296,6 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 		thread.join(worker)
 		thread.destroy(worker)
 		listener_close(&s.listener)
-		credential_store.destroy(&store)
+		tls.credential_store_destroy(&store)
 	}
 }

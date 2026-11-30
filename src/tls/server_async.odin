@@ -4,7 +4,6 @@ import "core:crypto"
 import "core:mem"
 import "core:net"
 import "core:time"
-import credential_store "credentials/store"
 
 SERVER_ASYNC_MAX_OWNED_BYTES :: 256 * 1024
 
@@ -54,7 +53,7 @@ Server_Async_Failure :: struct {
 }
 
 Server_Async_Config :: struct {
-	store:                                  ^credential_store.Store,
+	store:                                  ^Credential_Store,
 	// Zero uses the actual clock at admission. Nonzero is an explicit host clock.
 	credential_time:                        time.Time,
 	handshake_timeout, close_timeout:       time.Duration,

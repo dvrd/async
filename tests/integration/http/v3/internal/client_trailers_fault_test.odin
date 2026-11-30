@@ -18,7 +18,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 Trailer_Server :: struct {
 	listener: Listener,
@@ -85,7 +84,7 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 	s := new(Trailer_Server)
 	defer free(s)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	s.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
 		credentials     = store,

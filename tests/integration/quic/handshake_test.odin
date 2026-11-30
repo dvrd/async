@@ -10,8 +10,6 @@ import "core:time"
 import "shared:async/quic"
 import "shared:async/quic/conn"
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import credential_store "shared:async/tls/credentials/store"
 
 @(test)
 handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testing.T) {
@@ -40,16 +38,16 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 	pool: tls.Root_Pool
 	roots := protect_roots(&pool)
 	defer tls.root_pool_destroy(&pool)
-	identity, ie := credentials.create(
+	identity, ie := tls.credential_create(
 		#load("../../testdata/mtls/client.pem"),
 		#load("../../testdata/mtls/client-key.pem"),
 		{},
 		context.allocator,
 	); assert(ie == .None)
-	store, se := credential_store.create({}, context.allocator)
+	store, se := tls.credential_store_create({}, context.allocator)
 	assert(se.kind == .None)
-	defer credential_store.destroy(&store)
-	assert(credential_store.replace(store, &identity).kind == .None)
+	defer tls.credential_store_destroy(&store)
+	assert(tls.credential_store_replace(store, &identity).kind == .None)
 	for empty in ([]bool{false, true}) {
 		buffers: [3][2048]u8
 		h: quic.Handshake

@@ -891,14 +891,9 @@ interop_verify :: proc(work: string, report: ^j.Object) {
 	put(report, "sanitizer", S(sanitize))
 	put(report, "compiler_version", S(interop_verify_check(report, work, "compiler", {compiler(), "version"})))
 	put(report, "openssl_version", S(interop_verify_check(report, work, "OpenSSL", {openssl, "version"})))
-	server := ""
-	packages := [3]string{"server", "credentials", "credential-store"}
-	for pkg, i in ([]string{"tls", "tls/credentials", "tls/credentials/store"}) {
-		name := packages[i]
-		output := interop_verify_check(report, work, name, {os.args[0], "test", "--odin", compiler(), "--package", pkg, "--",
-			"-warnings-as-errors", flag, "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"})
-		if i == 0 { server = output }
-	}
+	// The tls suites hold the credential and credential store tests.
+	server := interop_verify_check(report, work, "server", {os.args[0], "test", "--odin", compiler(), "--package", "tls", "--",
+		"-warnings-as-errors", flag, "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"})
 	interop_verify_check(report, work, "public-owner", {compiler(), "run", ROOT + "/tests/interop/tls/server_owner",
 		"-warnings-as-errors", flag, fmt.tprintf("-collection:shared=%s", interop_collection(work, "")), fmt.tprintf("-out:%s", join(work, "owner"))})
 	go := interop_go(work)

@@ -18,7 +18,6 @@ package async
 // the fixture: collection).
 import rt "runtime"
 import tls_api "tls"
-import credential_store "tls/credentials/store"
 import "budget"
 import owned_api "owned"
 import http_api "http"
@@ -121,7 +120,7 @@ probe_stream :: rt.probe_stream
 // runtime/socket_posix.odin (a no-op where the runtime has no reactor)
 set_close_on_exec :: rt.set_close_on_exec
 
-// ---- tls (shared:async/tls, tls/credentials/store) ----
+// ---- tls (shared:async/tls) ----
 // The transport facade's TLS and credential names (transport.odin, dial.odin,
 // accept.odin). A consumer builds trust roots, credentials and ticket keys with
 // these and never imports the tls capsule itself. The build-tagged
@@ -152,9 +151,9 @@ root_pool_load_file :: tls_api.root_pool_load_file
 root_pool_load_system :: tls_api.root_pool_load_system
 root_pool_destroy :: tls_api.root_pool_destroy
 
-// tls/credentials/store
-Credential_Store :: credential_store.Store
-Credential_Error :: credential_store.Error
+// credential store (tls/credential_store.odin)
+Credential_Store :: tls_api.Credential_Store
+Credential_Error :: tls_api.Credential_Error
 
 // ---- budget (shared:async/budget) ----
 // The helpers built on budgets, owned chunks, signals and the offload pool are

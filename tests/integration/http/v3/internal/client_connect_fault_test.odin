@@ -18,7 +18,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 Connect_Fault :: enum {
 	No_Connect,
@@ -179,6 +178,6 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 		thread.join(worker)
 		thread.destroy(worker)
 		listener_close(&s.listener)
-		credential_store.destroy(&store)
+		tls.credential_store_destroy(&store)
 	}
 }

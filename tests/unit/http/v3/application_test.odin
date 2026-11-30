@@ -13,7 +13,6 @@ import "shared:async/quic/conn"
 import "shared:async/quic/harness"
 import "shared:async/quic/sim"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 // The glitch budget spends a token per glitch, refills at its rate up to the
 // burst, and closes the connection with H3_EXCESSIVE_LOAD once spent; a
@@ -44,7 +43,7 @@ h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !off.dead)
 	bad := listener_config_default()
-	bad.credentials = (^credential_store.Store)(uintptr(8))
+	bad.credentials = (^tls.Credential_Store)(uintptr(8))
 	bad.unproductive_refill = MAX_UNPRODUCTIVE_REFILL + 1
 	testing.expect(t, !live_config_valid(bad), "a refill past MAX_UNPRODUCTIVE_REFILL")
 }

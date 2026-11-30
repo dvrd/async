@@ -1,7 +1,6 @@
 package http3
 
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -14,7 +13,7 @@ import "core:time"
 h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)

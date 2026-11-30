@@ -1,8 +1,6 @@
 package main
 
 import tls "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:nbio"
 import "core:net"
@@ -26,8 +24,8 @@ Session :: struct {
 }
 
 Rotation :: struct {
-	store:      ^store.Store,
-	credential: ^credentials.Credential,
+	store:      ^tls.Credential_Store,
+	credential: ^tls.Credential,
 	done:       bool,
 }
 
@@ -50,9 +48,9 @@ hook_submit :: proc(
 	   len(buffer) > 5 &&
 	   buffer[0] == 22 &&
 	   buffer[5] == 2 {
-		stats, _ := store.stats(h.rotation.store)
+		stats, _ := tls.credential_store_stats(h.rotation.store)
 		assert(stats.active_leases > 0)
-		assert(store.replace(h.rotation.store, &h.rotation.credential).kind == .None)
+		assert(tls.credential_store_replace(h.rotation.store, &h.rotation.credential).kind == .None)
 		h.rotation.done = true
 	}
 	return h.underlying.submit(h.underlying.data, op, kind, buffer, deadline)
@@ -195,14 +193,14 @@ cancel_timer :: proc(op: ^nbio.Operation, s: ^Session) {
 
 close_timer :: proc(op: ^nbio.Operation, s: ^Session) {close_session(s)}
 
-load_credential :: proc(cert, key: string) -> ^credentials.Credential {
+load_credential :: proc(cert, key: string) -> ^tls.Credential {
 	cp, ce := os.read_entire_file(cert, context.allocator)
 	assert(ce == nil)
 	defer delete(cp)
 	kp, ke := os.read_entire_file(key, context.allocator)
 	assert(ke == nil)
 	defer delete(kp)
-	result, e := credentials.create(cp, kp, {}, context.allocator)
+	result, e := tls.credential_create(cp, kp, {}, context.allocator)
 	assert(e == .None)
 	return result
 }
@@ -213,10 +211,10 @@ main :: proc() {
 	assert(valid && count > 0 && count <= 16)
 	mode := os.args[4]
 	credential := load_credential(os.args[1], os.args[2])
-	credentials_store, ce := store.create({}, context.allocator)
+	credentials_store, ce := tls.credential_store_create({}, context.allocator)
 	assert(ce.kind == .None)
-	defer store.destroy(&credentials_store)
-	assert(store.replace(credentials_store, &credential).kind == .None)
+	defer tls.credential_store_destroy(&credentials_store)
+	assert(tls.credential_store_replace(credentials_store, &credential).kind == .None)
 	rotation := Rotation {
 		store = credentials_store,
 	}
@@ -298,8 +296,8 @@ main :: proc() {
 	if mode == "rotate" {
 		assert(rotation.done)
 	}
-	assert(store.close(credentials_store).kind == .None)
-	stats, _ := store.stats(credentials_store)
+	assert(tls.credential_store_close(credentials_store).kind == .None)
+	stats, _ := tls.credential_store_stats(credentials_store)
 	assert(stats.active_leases == 0 && stats.generations == 0)
 	fmt.println("DONE", count)
 }

@@ -1,18 +1,18 @@
-package store
+package tls
 
 import "core:sync"
 
 // Identifies the exact pinned credential snapshot, including a retired
-// generation. Reading current Store stats is not a substitute: publication may
-// rotate between selecting a connection's identity and signing its handshake.
-lease_generation :: proc(store: ^Store, lease: Lease) -> (u64, Error) {
+// generation. Reading the store's current stats is not a substitute: publication
+// may rotate between selecting a connection's identity and signing its handshake.
+credential_lease_generation :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (u64, Credential_Error) {
 	if store == nil {
 		return 0, {kind = .Invalid_Store}
 	}
-	owner := cast(^Owner)store
+	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
 	defer sync.mutex_unlock(&owner.mutex)
-	index, e := lookup_lease(owner, lease)
+	index, e := credential_store_lookup_lease(owner, lease)
 	if e.kind != .None {
 		return 0, e
 	}
@@ -20,16 +20,16 @@ lease_generation :: proc(store: ^Store, lease: Lease) -> (u64, Error) {
 }
 
 // Creates an independent owner of the same generation, never silently the
-// current replacement. Copies of Lease are aliases; retain consumes one of the
-// Store's bounded lease slots. Failure leaves the borrowed source unchanged.
-retain :: proc(store: ^Store, source: Lease) -> (Lease, Error) {
+// current replacement. Copies of a Credential_Lease are aliases; this consumes one
+// of the store's bounded lease slots. Failure leaves the borrowed source unchanged.
+credential_lease_retain :: proc(store: ^Credential_Store, source: Credential_Lease) -> (Credential_Lease, Credential_Error) {
 	if store == nil {
 		return {}, {kind = .Invalid_Store}
 	}
-	owner := cast(^Owner)store
+	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
 	defer sync.mutex_unlock(&owner.mutex)
-	index, e := lookup_lease(owner, source)
+	index, e := credential_store_lookup_lease(owner, source)
 	if e.kind != .None {
 		return {}, e
 	}
@@ -40,7 +40,7 @@ retain :: proc(store: ^Store, source: Lease) -> (Lease, Error) {
 	if slot < 0 {
 		return {}, {kind = .Capacity}
 	}
-	identity, available := next_local_identity(&owner.next_lease)
+	identity, available := credential_store_next_local_identity(&owner.next_lease)
 	if !available {
 		return {}, {kind = .Identity_Exhausted}
 	}

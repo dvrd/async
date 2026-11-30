@@ -1,7 +1,7 @@
 package http3
 
 import "base:runtime"
-import credential_store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -96,7 +96,7 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 		port, accepted := listener_listen(probe)
 		listener_close(probe)
 		free(probe)
-		credential_store.destroy(&store)
+		tls.credential_store_destroy(&store)
 
 		if !accepted {
 			fmt.printfln("W4K %-32s refused", c.name)
@@ -146,7 +146,7 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 @(test)
 w4_live_listen_config :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	cases := []W4_Config_Case {
 		{"no credentials", {}},
 		{"defaults", {credentials = store}},
@@ -537,7 +537,7 @@ w4_server_worker :: proc(s: ^W4_Server) {
 w4_server_allocator_discipline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 400 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	// The fixture is used for its roots and exchange helpers only.
 	f := new(E2E)
 	defer free(f)
@@ -559,7 +559,7 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 	run :: proc(
 		t: ^testing.T,
 		f: ^E2E,
-		store: ^credential_store.Store,
+		store: ^tls.Credential_Store,
 		owned_allocator, ambient_allocator: mem.Allocator,
 		result: ^Client_Result,
 		budget: time.Duration,
@@ -708,7 +708,7 @@ w4_live_worker :: proc(r: ^W4_Live_Run) {
 w4_live_standalone_allocators :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	f := new(E2E)
 	defer free(f)
 

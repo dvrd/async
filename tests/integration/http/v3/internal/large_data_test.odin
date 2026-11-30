@@ -2,7 +2,6 @@ package http3
 import "shared:async/tls"
 import "core:fmt"
 import "core:os"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "shared:async/quic/conn"
 import "core:sync"
@@ -111,7 +110,7 @@ large_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	s := new(Raw_Body_Server)
 	defer free(s)
 	s.header_n, _ = varint_encode(s.header[:], FRAME_DATA)
@@ -182,7 +181,7 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 		return
 	}
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	s := new(Raw_Body_Server)
 	defer free(s)
 	s.header_n, _ = varint_encode(s.header[:], FRAME_DATA)
@@ -271,7 +270,7 @@ large_request_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Serve
 h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	s := new(Large_Request_Server)
 	defer free(s)
 	s.listener.config = {

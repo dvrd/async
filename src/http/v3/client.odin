@@ -2,7 +2,6 @@ package http3
 
 import "core:crypto"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:crypto/x25519"
 import "core:crypto/x509"
 import "core:fmt"
@@ -92,7 +91,7 @@ Client_Result :: struct {
 Pool_Slot :: struct {
 	roots_identity:        [32]u8,
 	ecn:                   bool,
-	client_credentials:    ^credential_store.Store,
+	client_credentials:    ^tls.Credential_Store,
 	credential_generation: u64,
 	qpack:                 Qpack_Config,
 	used:                  bool,
@@ -204,8 +203,8 @@ Client :: struct {
 	peer_preferred_token:                                                         [16]u8,
 	peer_preferred_cid_len:                                                       int,
 	peer_preferred_retired:                                                       bool,
-	client_credentials:                                                           ^credential_store.Store,
-	credential_lease:                                                             credential_store.Lease,
+	client_credentials:                                                           ^tls.Credential_Store,
+	credential_lease:                                                             tls.Credential_Lease,
 	finished_at:                                                                  int,
 	finished_started:                                                             bool,
 	// When the last Handshake-level probe was sent, and how many went
@@ -322,7 +321,7 @@ pool_pick :: proc(
 	origin: string,
 	port: int,
 	qpack: Qpack_Config = {},
-	identity: ^credential_store.Store = nil,
+	identity: ^tls.Credential_Store = nil,
 	generation: u64 = 0,
 	ecn: bool = false,
 	roots_identity: [32]u8 = {},
@@ -501,21 +500,21 @@ pool_lookup :: proc(
 	generation: u64
 
 	if request.client_credentials != nil {
-		pin: credential_store.Lease
-		pin_error: credential_store.Error
+		pin: tls.Credential_Lease
+		pin_error: tls.Credential_Error
 
 		if request.client_credential_lease != nil {
-			pin, pin_error = credential_store.retain(request.client_credentials, request.client_credential_lease^)
+			pin, pin_error = tls.credential_lease_retain(request.client_credentials, request.client_credential_lease^)
 		} else {
-			pin, pin_error = credential_store.acquire(request.client_credentials)
+			pin, pin_error = tls.credential_store_acquire(request.client_credentials)
 		}
 
 		if pin_error.kind != .None {
 			return false
 		}
 
-		lease_generation, lease_error := credential_store.lease_generation(request.client_credentials, pin)
-		_ = credential_store.release(request.client_credentials, &pin)
+		lease_generation, lease_error := tls.credential_lease_generation(request.client_credentials, pin)
+		_ = tls.credential_store_release(request.client_credentials, &pin)
 
 		if lease_error.kind != .None {
 			return false
@@ -649,7 +648,7 @@ pool_admit :: proc(
 	request: Client_Request,
 	roots: []^x509.Certificate,
 	deadline: time.Time,
-	pin: ^credential_store.Lease,
+	pin: ^tls.Credential_Lease,
 	tunnel: bool = false,
 	reuse_only := false,
 	holder: rawptr = nil,
@@ -661,19 +660,19 @@ pool_admit :: proc(
 	generation: u64
 
 	if request.client_credentials != nil {
-		pin_error: credential_store.Error
+		pin_error: tls.Credential_Error
 
 		if request.client_credential_lease != nil {
-			pin^, pin_error = credential_store.retain(request.client_credentials, request.client_credential_lease^)
+			pin^, pin_error = tls.credential_lease_retain(request.client_credentials, request.client_credential_lease^)
 		} else {
-			pin^, pin_error = credential_store.acquire(request.client_credentials)
+			pin^, pin_error = tls.credential_store_acquire(request.client_credentials)
 		}
 
 		if pin_error.kind != .None {
 			return nil, false, .Certificate
 		}
 
-		lease_generation, lease_error := credential_store.lease_generation(request.client_credentials, pin^)
+		lease_generation, lease_error := tls.credential_lease_generation(request.client_credentials, pin^)
 
 		if lease_error.kind != .None {
 			return nil, false, .Certificate
@@ -809,9 +808,9 @@ pool_exchange_request :: proc(
 		result.reason_len = copy(result.reason[:], "bad target")
 		return result
 	}
-	identity_pin: credential_store.Lease
+	identity_pin: tls.Credential_Lease
 	defer if request.client_credentials != nil {
-		_ = credential_store.release(request.client_credentials, &identity_pin)
+		_ = tls.credential_store_release(request.client_credentials, &identity_pin)
 	}
 	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &identity_pin)
 	if admit_error != .None {
@@ -859,7 +858,7 @@ client_exchange :: proc(
 	session_cache: ^tls.Session_Cache,
 	roots: []^x509.Certificate,
 	deadline: time.Time,
-	identity_pin: ^credential_store.Lease,
+	identity_pin: ^tls.Credential_Lease,
 	idle_config: Idle_Config,
 ) -> Client_Result {
 	defer c.request = {}
@@ -968,7 +967,7 @@ client_close :: proc(c: ^Client) {
 	}
 
 	if c.client_credentials != nil {
-		_ = credential_store.release(c.client_credentials, &c.credential_lease)
+		_ = tls.credential_store_release(c.client_credentials, &c.credential_lease)
 		c.client_credentials = nil
 	}
 
@@ -1090,7 +1089,7 @@ client_start :: proc(
 	roots: []^x509.Certificate,
 	deadline: time.Time,
 	request: ^Client_Request,
-	identity_pin: ^credential_store.Lease = nil,
+	identity_pin: ^tls.Credential_Lease = nil,
 	idle_config: Idle_Config = {},
 ) -> bool {
 	if !client_start_open(c, address, name, roots, deadline, request, identity_pin, idle_config, false) {
@@ -1114,7 +1113,7 @@ client_start_open :: proc(
 	roots: []^x509.Certificate,
 	deadline: time.Time,
 	request: ^Client_Request,
-	identity_pin: ^credential_store.Lease,
+	identity_pin: ^tls.Credential_Lease,
 	idle_config: Idle_Config,
 	nonblocking: bool,
 ) -> bool {
@@ -1134,13 +1133,13 @@ client_start_open :: proc(
 	identity := request.client_credentials
 	c.client_credentials = identity
 	if identity != nil {
-		lease: credential_store.Lease
-		pin_error: credential_store.Error
+		lease: tls.Credential_Lease
+		pin_error: tls.Credential_Error
 
 		if identity_pin != nil {
-			lease, pin_error = credential_store.retain(identity, identity_pin^)
+			lease, pin_error = tls.credential_lease_retain(identity, identity_pin^)
 		} else {
-			lease, pin_error = credential_store.acquire(identity)
+			lease, pin_error = tls.credential_store_acquire(identity)
 		}
 
 		if pin_error.kind != .None {
@@ -2459,7 +2458,7 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.early_parameters_n = copy(c.early_parameters[:], peer)
-	identity_lease: ^credential_store.Lease
+	identity_lease: ^tls.Credential_Lease
 
 	if c.client_credentials != nil {
 		identity_lease = &c.credential_lease
@@ -3131,9 +3130,9 @@ pool_connect_open :: proc(
 	if checked != .None {
 		return checked
 	}
-	pin: credential_store.Lease
+	pin: tls.Credential_Lease
 	defer if request.client_credentials != nil {
-		_ = credential_store.release(request.client_credentials, &pin)
+		_ = tls.credential_store_release(request.client_credentials, &pin)
 	}
 	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &pin, true)
 	if admit_error != .None {

@@ -5,8 +5,6 @@
 package main
 
 import tls "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:nbio"
 import "core:net"
@@ -73,7 +71,7 @@ session_established :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	assert(submitted == nil)
 }
 
-load_credential :: proc(certificate, key: string) -> ^credentials.Credential {
+load_credential :: proc(certificate, key: string) -> ^tls.Credential {
 	chain, chain_error := os.read_entire_file(certificate, context.allocator)
 	assert(chain_error == nil)
 	defer delete(chain)
@@ -82,7 +80,7 @@ load_credential :: proc(certificate, key: string) -> ^credentials.Credential {
 	assert(secret_error == nil)
 	defer delete(secret)
 
-	result, created := credentials.create(chain, secret, {}, context.allocator)
+	result, created := tls.credential_create(chain, secret, {}, context.allocator)
 	assert(created == .None)
 	return result
 }
@@ -91,10 +89,10 @@ main :: proc() {
 	assert(len(os.args) == 3)
 
 	credential := load_credential(os.args[1], os.args[2])
-	held, store_error := store.create({}, context.allocator)
+	held, store_error := tls.credential_store_create({}, context.allocator)
 	assert(store_error.kind == .None)
-	defer store.destroy(&held)
-	replaced := store.replace(held, &credential)
+	defer tls.credential_store_destroy(&held)
+	replaced := tls.credential_store_replace(held, &credential)
 	assert(replaced.kind == .None)
 
 	listener, listen_error := net.listen_tcp({address = net.IP4_Loopback, port = 0})

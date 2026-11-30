@@ -6,11 +6,8 @@ package tls
 import "core:net"
 import "core:testing"
 import "core:time"
-import credentials "credentials"
-import credential_store "credentials/store"
-import store "credentials/store"
 
-matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^credential_store.Store {
+matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Credential_Store {
 	if ecdsa {
 		return mtls_store(
 			t,
@@ -32,12 +29,12 @@ matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
 	assert(parsed.kind == .None)
 }
 
-mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^store.Store {
-	credential, e := credentials.create(cert, key, {}, context.allocator)
+mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Credential_Store {
+	credential, e := credential_create(cert, key, {}, context.allocator)
 	assert(e == .None)
-	owner, se := store.create({}, context.allocator)
+	owner, se := credential_store_create({}, context.allocator)
 	assert(se.kind == .None)
-	assert(store.replace(owner, &credential).kind == .None)
+	assert(credential_store_replace(owner, &credential).kind == .None)
 	return owner
 }
 

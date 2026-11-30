@@ -20,7 +20,6 @@ import "core:thread"
 import "core:time"
 import "shared:async/quic/conn"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 CLIENT_IDLE :: 400 * time.Millisecond
 
@@ -93,7 +92,7 @@ idle_server_run :: proc(s: ^Idle_Server) {
 	}
 }
 
-idle_server_start :: proc(t: ^testing.T, s: ^Idle_Server, store: ^^credential_store.Store) -> (int, ^thread.Thread) {
+idle_server_start :: proc(t: ^testing.T, s: ^Idle_Server, store: ^^tls.Credential_Store) -> (int, ^thread.Thread) {
 	store^ = retry_test_store(t)
 	s.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
@@ -108,12 +107,12 @@ idle_server_start :: proc(t: ^testing.T, s: ^Idle_Server, store: ^^credential_st
 	return port, thread.create_and_start_with_poly_data(s, idle_server_run)
 }
 
-idle_server_stop :: proc(s: ^Idle_Server, worker: ^thread.Thread, store: ^^credential_store.Store) {
+idle_server_stop :: proc(s: ^Idle_Server, worker: ^thread.Thread, store: ^^tls.Credential_Store) {
 	sync.atomic_store(&s.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
 	listener_close(&s.listener)
-	credential_store.destroy(store)
+	tls.credential_store_destroy(store)
 }
 
 idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool, target: string) -> Client_Result {
@@ -132,7 +131,7 @@ h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testi
 	testing.set_fail_timeout(t, 30 * time.Second)
 	s := new(Idle_Server)
 	defer free(s)
-	store: ^credential_store.Store
+	store: ^tls.Credential_Store
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
 	roots: tls.Root_Pool
@@ -176,7 +175,7 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	// the negotiated period.
 	s.hold = 3500 * time.Millisecond
 	s.ping_every = CLIENT_IDLE / 5
-	store: ^credential_store.Store
+	store: ^tls.Credential_Store
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
 	roots: tls.Root_Pool

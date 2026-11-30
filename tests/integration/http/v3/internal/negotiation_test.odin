@@ -2,14 +2,14 @@ package http3
 
 import "core:net"
 import "shared:async/quic"
-import credential_store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 import "core:testing"
 import "core:time"
 
 @(test)
 h3_listener_version_negotiation_is_stateless_and_version_independent :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Listener)
 	defer free(server)
 	server.config = {

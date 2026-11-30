@@ -1,7 +1,6 @@
 package http3
 import "core:crypto"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "shared:async/quic"
@@ -63,7 +62,7 @@ reset_test_worker :: proc(s: ^Reset_Server) {
 		thread.yield()
 	}
 }
-reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^credential_store.Store) -> int {
+reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^tls.Credential_Store) -> int {
 	key: [32]u8
 	crypto.rand_bytes(key[:])
 	defer crypto.zero_explicit(&key, size_of(key))
@@ -86,7 +85,7 @@ reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^
 h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	secrets: quic.Reset_Secrets
 	server := new(Reset_Server)
 	defer free(server)
@@ -135,7 +134,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	deadline := time.time_add(time.now(), time.Second)
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
 	assert(sync.atomic_load(&server.forgotten))
-	pins, pe := credential_store.stats(store)
+	pins, pe := tls.credential_store_stats(store)
 	testing.expect_value(t, pe.kind, .None)
 	testing.expect_value(t, pins.active_leases, 1)
 	second := pool_exchange_request(
@@ -150,7 +149,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	testing.expect_value(t, string(second.reason[:second.reason_len]), "stateless reset")
 	c := pool.slots[0].client
 	testing.expect(t, c != nil && c.dead && !c.adopted && !c.have_socket && !c.qpack.ready)
-	pins, pe = credential_store.stats(store)
+	pins, pe = tls.credential_store_stats(store)
 	testing.expect_value(t, pe.kind, .None)
 	testing.expect_value(t, pins.active_leases, 0)
 	sync.atomic_store(&server.forget, false)
@@ -173,7 +172,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 h3_listener_detects_unknown_prefix_reset_and_releases_request_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	secrets: quic.Reset_Secrets
 	server := new(Reset_Server)
 	defer free(server)
@@ -247,7 +246,7 @@ h3_listener_detects_unknown_prefix_reset_and_releases_request_once :: proc(t: ^t
 h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	secrets: quic.Reset_Secrets
 	key: [32]u8
 
@@ -349,7 +348,7 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 		return
 	}
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	secrets: quic.Reset_Secrets
 	server := new(Reset_Server)
 	defer free(server)

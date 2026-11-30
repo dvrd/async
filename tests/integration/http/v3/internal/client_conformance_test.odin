@@ -22,7 +22,6 @@ import "core:thread"
 import "core:time"
 import "shared:async/quic"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 Conformance_Case :: enum {
 	VN_Ignore,
@@ -187,7 +186,7 @@ conformance_step :: proc(r: ^Conformance_Relay) {
 
 conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client_Result, elapsed: time.Duration) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	r.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
 		credentials     = store,

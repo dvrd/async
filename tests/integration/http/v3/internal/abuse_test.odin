@@ -6,7 +6,6 @@ package http3
 // and the client's transport by hand where it must misbehave.
 
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "shared:async/quic"
@@ -234,7 +233,7 @@ Abuse_Delayed :: struct {
 h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -347,7 +346,7 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -400,7 +399,7 @@ h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.
 h3_listener_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -479,7 +478,7 @@ abuse_ping_for :: proc(server: ^Abuse_Server, clients: []^Client, d: time.Durati
 h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	HELD :: 4
@@ -527,7 +526,7 @@ h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	HELD :: 4
@@ -581,7 +580,7 @@ h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T
 h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	HELD :: 2
@@ -642,7 +641,7 @@ h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
 h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -725,7 +724,7 @@ abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time
 h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	config := Live_Config {
 		endpoint            = {net.IP4_Loopback, 0},
 		credentials         = store,
@@ -750,7 +749,7 @@ h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 h3_streaming_response_with_the_opt_out_survives :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	config := Live_Config {
 		endpoint            = {net.IP4_Loopback, 0},
 		credentials         = store,
@@ -793,7 +792,7 @@ abuse_slow_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -863,7 +862,7 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -925,7 +924,7 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 h3_quick_requests_refresh_the_quiet_clock :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -1002,7 +1001,7 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 		net.close(sender)
 		listener_close(listener)
 		free(listener)
-		credential_store.destroy(&store)
+		tls.credential_store_destroy(&store)
 	}
 }
 
@@ -1012,7 +1011,7 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -1071,7 +1070,7 @@ abuse_flush :: proc(c: ^Client) {
 h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -1174,7 +1173,7 @@ abuse_stall_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_
 h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -1226,7 +1225,7 @@ h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -1361,7 +1360,7 @@ tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status
 h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, tail_fail)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
@@ -1464,7 +1463,7 @@ close_worker :: proc(s: ^Close_Server) {
 h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	roots := abuse_roots()
 	defer abuse_roots_free(roots)
 	for code in ([]Error_Code{.H3_No_Error, .H3_Internal_Error}) {

@@ -1,7 +1,5 @@
 package main
 import tls "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:os"
 import "core:time"
@@ -21,12 +19,12 @@ main :: proc() {
 	kp, ke := os.read_entire_file(os.args[3], context.allocator)
 	assert(ke == nil)
 	defer delete(kp)
-	credential, ec := credentials.create(cp, kp, {}, context.allocator)
+	credential, ec := tls.credential_create(cp, kp, {}, context.allocator)
 	assert(ec == .None)
-	s, es := store.create({}, context.allocator)
+	s, es := tls.credential_store_create({}, context.allocator)
 	assert(es.kind == .None)
-	defer store.destroy(&s)
-	assert(store.replace(s, &credential).kind == .None)
+	defer tls.credential_store_destroy(&s)
+	assert(tls.credential_store_replace(s, &credential).kind == .None)
 	o: tls.Server_Handshake
 	assert(tls.server_handshake_init(&o, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 	defer tls.server_handshake_destroy(&o)
@@ -120,7 +118,7 @@ main :: proc() {
 		assert(tls.server_handshake_abort(&o) == nil)
 		stats, _ := tls.server_handshake_stats(&o)
 		assert(stats.live_bytes == 0)
-		ss, _ := store.stats(s)
+		ss, _ := tls.credential_store_stats(s)
 		assert(ss.active_leases == 0)
 		fmt.eprintf(
 			"public rejection: owner=%d peak=%d allocations=%d live=%d\n",
@@ -182,6 +180,6 @@ main :: proc() {
 	tls.server_handshake_destroy(&o)
 	final, _ := tls.server_handshake_stats(&o)
 	assert(final.live_bytes == 0)
-	ss, _ := store.stats(s)
+	ss, _ := tls.credential_store_stats(s)
 	assert(ss.active_leases == 0)
 }

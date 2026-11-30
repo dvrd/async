@@ -13,7 +13,7 @@ import "core:net"
 @(require) import "core:sys/posix"
 import "core:testing"
 import "core:time"
-import credential_store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 
 // The receive buffer the system gives socket, as getsockopt reports it.
 receive_buffer_of :: proc(socket: net.UDP_Socket) -> (int, bool) {
@@ -53,7 +53,7 @@ receive_buffer_granted :: proc(t: ^testing.T, wanted: int) -> int {
 }
 
 // The receive buffer of a listener with receive_buffer_bytes set to wanted.
-receive_buffer_of_listener :: proc(t: ^testing.T, store: ^credential_store.Store, wanted: int) -> int {
+receive_buffer_of_listener :: proc(t: ^testing.T, store: ^tls.Credential_Store, wanted: int) -> int {
 	l: Listener
 	l.config = listener_config_default()
 	l.config.credentials = store
@@ -75,7 +75,7 @@ receive_buffer_of_listener :: proc(t: ^testing.T, store: ^credential_store.Store
 @(test)
 listener_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	system := receive_buffer_granted(t, 0)
 	granted := receive_buffer_granted(t, LISTENER_RECEIVE_BUFFER)
 
@@ -99,7 +99,7 @@ listener_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 @(test)
 listener_refuses_an_invalid_receive_buffer :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	config := listener_config_default()
 	config.credentials = store
 	config.endpoint = {net.IP4_Loopback, 0}

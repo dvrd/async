@@ -1,7 +1,6 @@
 package http3
 
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "core:sync"
@@ -38,7 +37,7 @@ limits_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 Limits_Fixture :: struct {
 	server: ^Retry_Server,
 	worker: ^thread.Thread,
-	store:  ^credential_store.Store,
+	store:  ^tls.Credential_Store,
 	roots:  tls.Root_Pool,
 	pool:   ^Pool,
 	port:   int,
@@ -78,7 +77,7 @@ limits_stop :: proc(f: ^Limits_Fixture) {
 	listener_close(&f.server.listener)
 	tls.root_pool_destroy(&f.roots)
 	free(f.server)
-	credential_store.destroy(&f.store)
+	tls.credential_store_destroy(&f.store)
 }
 
 @(private = "file")

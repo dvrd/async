@@ -3,7 +3,6 @@ package http3
 import "core:net"
 import "shared:async/quic/conn"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:time"
 import "core:fmt"
 import "core:crypto/x509"
@@ -96,8 +95,8 @@ Client_Request :: struct {
 	trailers:                  []Field,
 	protocol:                  string,
 	ecn:                       bool,
-	client_credentials:        ^credential_store.Store,
-	client_credential_lease:   ^credential_store.Lease,
+	client_credentials:        ^tls.Credential_Store,
+	client_credential_lease:   ^tls.Credential_Lease,
 	qpack:                     Qpack_Config,
 	method, target, authority: string,
 	headers:                   []Field,

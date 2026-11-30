@@ -1,6 +1,5 @@
 package http3
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -11,7 +10,7 @@ import "core:time"
 early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	identity := retry_test_store(t)
-	defer credential_store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	server := new(Retry_Server)
 	defer free(server)
 	probe: Retry_Probe

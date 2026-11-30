@@ -3,12 +3,12 @@ package http3
 import "core:net"
 @(require) import "core:sys/posix"
 import "core:testing"
-import credential_store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 
 @(test)
 h3_listener_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	endpoints := [?]net.Endpoint{{net.IP4_Loopback, 0}, {net.IP6_Loopback, 0}}
 
 	for endpoint in endpoints {

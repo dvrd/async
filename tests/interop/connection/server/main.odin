@@ -4,8 +4,6 @@ import adapter "../../../../src/connection"
 import async "../../../../src"
 import "base:intrinsics"
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -25,7 +23,7 @@ Session :: struct {
 	stats:                                                         tls.Server_Async_Stats,
 	hs:                                                            tls.Server_Async_Handshake_Operation,
 	read_op, write_op, close_op:                                   net.Async_Operation,
-	credentials:                                                   ^store.Store,
+	credentials:                                                   ^tls.Credential_Store,
 	allocator:                                                     mem.Allocator,
 	prepared_time:                                                 time.Time,
 	alpn:                                                          [1]string,
@@ -183,25 +181,25 @@ cancel_resume :: proc(p: rawptr) -> async.Resume_Result {
 	return result
 }
 
-prepare_store :: proc(cert, key: string, allocator: mem.Allocator) -> ^store.Store {
+prepare_store :: proc(cert, key: string, allocator: mem.Allocator) -> ^tls.Credential_Store {
 	cp, ce := os.read_entire_file(cert, allocator)
 	assert(ce == nil)
 	defer delete(cp, allocator)
 	kp, ke := os.read_entire_file(key, allocator)
 	assert(ke == nil)
 	defer delete(kp, allocator)
-	credential, error := credentials.create(cp, kp, {}, allocator)
+	credential, error := tls.credential_create(cp, kp, {}, allocator)
 	assert(error == .None)
-	result, store_error := store.create({}, allocator)
+	result, store_error := tls.credential_store_create({}, allocator)
 	assert(store_error.kind == .None)
-	assert(store.replace(result, &credential).kind == .None)
+	assert(tls.credential_store_replace(result, &credential).kind == .None)
 
 	return result
 }
 
 serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 	credentials := prepare_store(cert, key, allocator)
-	defer store.destroy(&credentials)
+	defer tls.credential_store_destroy(&credentials)
 	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
 	assert(error == nil)
 	defer net.close(listener)
@@ -259,8 +257,8 @@ serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 	assert(async.wait_idle(&r).kind == .None)
 	assert(async.destroy(&r).kind == .None)
 	report(sessions)
-	assert(store.close(credentials).kind == .None)
-	stats, _ := store.stats(credentials)
+	assert(tls.credential_store_close(credentials).kind == .None)
+	stats, _ := tls.credential_store_stats(credentials)
 	assert(stats.active_leases == 0 && stats.generations == 0)
 }
 

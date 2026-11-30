@@ -7,7 +7,6 @@ import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
-import credential_store "credentials/store"
 
 TCP_Test_Work :: struct {
 	callback: proc(rawptr),
@@ -229,7 +228,7 @@ tcp_test_init :: proc(
 	s: ^Server_Async_Conn,
 	stream: ^TCP_Test_Stream,
 	a: ^TCP_Test_Audit,
-	store: ^credential_store.Store,
+	store: ^Credential_Store,
 	source := Server_Async_Config{},
 ) {
 	config := source
@@ -316,7 +315,7 @@ tcp_test_establish :: proc(
 	s: ^Server_Async_Conn,
 	stream: ^TCP_Test_Stream,
 	a: ^TCP_Test_Audit,
-	store: ^credential_store.Store,
+	store: ^Credential_Store,
 	bad_finished := false,
 	// Offer early_data with a PSK the server does not know, and send early
 	// (the client's 0-RTT records) right after the ClientHello.
@@ -463,7 +462,7 @@ server_async_initialization_size_and_deferred_close :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, size_of(Server_Async_Conn) <= 4096)
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -503,7 +502,7 @@ server_async_initialization_size_and_deferred_close :: proc(t: ^testing.T) {
 @(test)
 server_async_authenticated_records_buffering_and_overlap :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream := TCP_Test_Stream {
 		fragment = 1,
 	}
@@ -513,7 +512,7 @@ server_async_authenticated_records_buffering_and_overlap :: proc(t: ^testing.T) 
 	}
 	s: Server_Async_Conn
 	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
-	ss, _ := credential_store.stats(store)
+	ss, _ := credential_store_stats(store)
 	testing.expect_value(t, ss.active_leases, 0)
 	input: [40000]u8
 	for &b, i in input[:] {b = u8(i)}
@@ -553,7 +552,7 @@ server_async_authenticated_records_buffering_and_overlap :: proc(t: ^testing.T) 
 @(test)
 server_async_partial_record_cancel_timeout_and_resume :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	for mode in 0 ..< 3 {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)
@@ -596,7 +595,7 @@ server_async_partial_record_cancel_timeout_and_resume :: proc(t: ^testing.T) {
 @(test)
 server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	for mode in 0 ..< 3 {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)
@@ -641,7 +640,7 @@ server_async_partial_write_is_terminal_and_full_record_wins :: proc(t: ^testing.
 @(test)
 server_async_torn_write_keeps_reading :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -687,7 +686,7 @@ server_async_torn_write_keeps_reading :: proc(t: ^testing.T) {
 @(test)
 server_async_key_update_role_order_and_boundaries :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -733,7 +732,7 @@ server_async_key_update_role_order_and_boundaries :: proc(t: ^testing.T) {
 @(test)
 server_async_peer_records_past_the_rekey_bound_are_accepted :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -767,7 +766,7 @@ server_async_peer_records_past_the_rekey_bound_are_accepted :: proc(t: ^testing.
 @(test)
 server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -804,7 +803,7 @@ server_async_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
 @(test)
 server_async_sends_nothing_after_the_peer_closes :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -839,7 +838,7 @@ server_async_sends_nothing_after_the_peer_closes :: proc(t: ^testing.T) {
 @(test)
 server_async_protocol_truncation_close_and_post_handshake_failure :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	for mode in 0 ..< 5 {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)
@@ -882,7 +881,7 @@ server_async_protocol_truncation_close_and_post_handshake_failure :: proc(t: ^te
 @(test)
 server_async_allocation_failure_and_handshake_cancel :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	for point in 1 ..= 6 {
 		for fault in 0 ..< 4 {
 			stream: TCP_Test_Stream
@@ -923,7 +922,7 @@ server_async_allocation_failure_and_handshake_cancel :: proc(t: ^testing.T) {
 			testing.expect_value(t, r.calls, 1)
 			testing.expect(t, r.error != nil)
 			tcp_test_clean(t, &s, &a)
-			ss, _ := credential_store.stats(store)
+			ss, _ := credential_store_stats(store)
 			testing.expect_value(t, ss.active_leases, 0)
 			tcp_test_close(t, &s, &stream, &a)
 		}
@@ -933,7 +932,7 @@ server_async_allocation_failure_and_handshake_cancel :: proc(t: ^testing.T) {
 @(test)
 server_async_handshake_policy_budget_deadline_and_bad_finished :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	for mode in 0 ..< 7 {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)
@@ -1028,7 +1027,7 @@ tcp_test_free_close :: proc(op: ^net.Async_Operation) {
 @(test)
 server_async_pending_close_callback_can_free_owner :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	for established in ([]bool{true, false}) {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)
@@ -1082,7 +1081,7 @@ server_async_pending_close_callback_can_free_owner :: proc(t: ^testing.T) {
 @(test)
 server_async_key_usage_reservation_and_control_caps :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	for mode in 0 ..< 3 {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)
@@ -1132,7 +1131,7 @@ server_async_key_usage_reservation_and_control_caps :: proc(t: ^testing.T) {
 @(test)
 server_async_maximum_retry_budget_is_charged_and_erased :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	first, second: [65536]u8
 	ch1 := retry_test_hello(first[:], .Secp256r1, false)
 	retry_test_pad(first[:], ch1)
@@ -1191,12 +1190,12 @@ tcp_test_expect_abandoned :: proc(
 	s: ^Server_Async_Conn,
 	stream: ^TCP_Test_Stream,
 	a: ^TCP_Test_Audit,
-	store: ^credential_store.Store,
+	store: ^Credential_Store,
 ) {
 	submitted, scheduled := stream.close_calls, len(stream.work)
 	engine_server_async_abandon(s)
 	tcp_test_clean(t, s, a)
-	leases, _ := credential_store.stats(store)
+	leases, _ := credential_store_stats(store)
 	testing.expect_value(t, leases.active_leases, 0)
 	testing.expect_value(t, s._phase, Server_Async_Phase.Closed)
 	testing.expect(t, !server_async_connection_state(s).handshake_complete)
@@ -1230,7 +1229,7 @@ tcp_test_expect_abandoned :: proc(
 @(test)
 server_async_abandon_releases_a_handshake_without_transport_or_callbacks :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -1269,7 +1268,7 @@ server_async_abandon_releases_a_handshake_without_transport_or_callbacks :: proc
 @(test)
 server_async_abandon_releases_an_established_connection_and_drops_its_operations :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -1303,7 +1302,7 @@ server_async_abandon_releases_an_established_connection_and_drops_its_operations
 @(test)
 server_async_abandon_after_a_completed_close_changes_nothing :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -1325,7 +1324,7 @@ server_async_abandon_after_a_completed_close_changes_nothing :: proc(t: ^testing
 @(test)
 server_async_skips_early_data_it_does_not_accept :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -1359,7 +1358,7 @@ server_async_skips_early_data_it_does_not_accept :: proc(t: ^testing.T) {
 @(test)
 server_async_early_data_past_the_skip_bound_is_bad_record_mac :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	stream: TCP_Test_Stream
 	defer tcp_test_destroy(&stream)
 	a := TCP_Test_Audit {
@@ -1400,7 +1399,7 @@ server_async_early_data_past_the_skip_bound_is_bad_record_mac :: proc(t: ^testin
 @(test)
 server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	modes := [2]u8{1, 1}
 	psk := tcp_test_unknown_psk()
 	offered := []Hello_Test_Extension{{45, modes[:]}, {42, nil}, {41, psk[:]}}
@@ -1468,7 +1467,7 @@ server_async_skips_early_data_before_the_retried_client_hello :: proc(t: ^testin
 @(test)
 server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 	modes := [2]u8{1, 1}
 	psk := tcp_test_unknown_psk()
 	offered := []Hello_Test_Extension{{45, modes[:]}, {42, nil}, {41, psk[:]}}

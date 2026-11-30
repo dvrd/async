@@ -13,7 +13,6 @@ import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:time"
-import credential_store "credentials/store"
 
 /*
 The server handshake behind the package's `Error`.
@@ -95,7 +94,7 @@ server_handshake_parameters :: proc(owner: ^Server_Handshake) -> (Server_Handsha
 @(require_results)
 server_handshake_start_flight :: proc(
 	owner: ^Server_Handshake,
-	store: ^credential_store.Store,
+	store: ^Credential_Store,
 	now: time.Time,
 ) -> Error {
 	return server_handshake_error(engine_server_handshake_start_flight(owner, store, now))
@@ -1512,8 +1511,8 @@ Server_Flight_Stage :: enum {
 
 Server_Flight :: struct {
 	stage:                                   Server_Flight_Stage,
-	store:                                   ^credential_store.Store,
-	lease:                                   credential_store.Lease,
+	store:                                   ^Credential_Store,
+	lease:                                   Credential_Lease,
 	count, index, offset, certificate_bytes: int,
 	// The negotiated suite; the hello views are released after ServerHello.
 	cipher:                                  Cipher_Suite,
@@ -1545,7 +1544,7 @@ server_flight_secret_size :: proc(f: ^Server_Flight) -> int {
 @(private)
 engine_server_handshake_start_flight :: proc(
 	owner: ^Server_Handshake,
-	store: ^credential_store.Store,
+	store: ^Credential_Store,
 	now: time.Time,
 ) -> Server_Handshake_Error {
 	if !server_handshake_valid(owner) {
@@ -1561,13 +1560,13 @@ engine_server_handshake_start_flight :: proc(
 			return e
 		}
 	}
-	lease, error := credential_store.acquire(store)
+	lease, error := credential_store_acquire(store)
 	if error.kind != .None {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
 	}
 	owner._flight.store, owner._flight.lease = store, lease
-	if credential_store.check_server_leaf(store, lease, now).kind != .None {
+	if credential_store_check_server_leaf(store, lease, now).kind != .None {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
 	}
@@ -1579,7 +1578,7 @@ engine_server_handshake_start_flight :: proc(
 		owner._flight.stage = .Hello
 		return .None
 	}
-	scheme, se := credential_store.signature_scheme(store, lease)
+	scheme, se := credential_store_signature_scheme(store, lease)
 	if se.kind != .None || scheme == .None {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
@@ -1593,15 +1592,15 @@ engine_server_handshake_start_flight :: proc(
 	if len(offers) == 0 {
 		offers = owner._hello.signature_algorithms
 	}
-	count, ce := credential_store.certificate_count(store, lease)
+	count, ce := credential_store_certificate_count(store, lease)
 	if ce.kind != .None || count < 1 || count > 16 {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
 	}
 	total := 0
 	for index in 0 ..< count {
-		der, de := credential_store.certificate_der(store, lease, index)
-		metadata, me := credential_store.certificate_algorithms(store, lease, index)
+		der, de := credential_store_certificate_der(store, lease, index)
+		metadata, me := credential_store_certificate_algorithms(store, lease, index)
 		if de.kind != .None || me.kind != .None {
 			server_handshake_fail(owner, .Credential_Failed)
 			return .Credential_Failed
@@ -1612,7 +1611,7 @@ engine_server_handshake_start_flight :: proc(
 		scheme := server_flight_certificate_scheme(metadata.signature)
 		if metadata.signature == .ECDSA_SHA256 || metadata.signature == .RSA_PSS {
 			issuer_index := min(index + 1, count - 1)
-			issuer, ie := credential_store.certificate_algorithms(store, lease, issuer_index)
+			issuer, ie := credential_store_certificate_algorithms(store, lease, issuer_index)
 			if ie.kind != .None {
 				server_handshake_fail(owner, .Credential_Failed)
 				return .Credential_Failed
@@ -1623,7 +1622,7 @@ engine_server_handshake_start_flight :: proc(
 					return .Unsupported
 				}
 			} else {
-				parameters, pe := credential_store.certificate_pss_parameters(store, lease, index)
+				parameters, pe := credential_store_certificate_pss_parameters(store, lease, index)
 				if pe.kind != .None {
 					server_handshake_fail(owner, .Credential_Failed)
 					return .Credential_Failed
@@ -1675,7 +1674,7 @@ server_flight_cleanup :: proc(owner: ^Server_Handshake) {
 		server_retry_clear(owner)
 	}
 	if owner._flight.store != nil {
-		_ = credential_store.release(owner._flight.store, &owner._flight.lease)
+		_ = credential_store_release(owner._flight.store, &owner._flight.lease)
 	}
 	crypto.zero_explicit(&owner._flight, size_of(owner._flight))
 }
@@ -1777,7 +1776,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 		f.stage = .Certificate_Entry
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&header), len(header)))
 	case .Certificate_Entry:
-		der, e := credential_store.certificate_der(f.store, f.lease, f.index)
+		der, e := credential_store_certificate_der(f.store, f.lease, f.index)
 		if e.kind != .None {
 			return .Credential_Failed
 		}
@@ -1787,7 +1786,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 		f.stage = .Certificate_DER
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&header), len(header)))
 	case .Certificate_DER:
-		der, e := credential_store.certificate_der(f.store, f.lease, f.index)
+		der, e := credential_store_certificate_der(f.store, f.lease, f.index)
 		if e.kind != .None {
 			return .Credential_Failed
 		}
@@ -1813,11 +1812,11 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 		signed := certificate_verify_content(signed_storage[:], digest, true)
 		// Hello views/selection were erased after ServerHello. The live lease
 		// identifies the same admitted generation even after store rotation.
-		scheme, se := credential_store.signature_scheme(f.store, f.lease)
+		scheme, se := credential_store_signature_scheme(f.store, f.lease)
 		if se.kind != .None {
 			return .Signing_Failed
 		}
-		n, e := credential_store.sign_sha256(f.store, f.lease, scheme, signed, wire[8:])
+		n, e := credential_store_sign_sha256(f.store, f.lease, scheme, signed, wire[8:])
 		if e.kind != .None {
 			return .Signing_Failed
 		}
@@ -1870,7 +1869,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 		// lease is no longer needed; holding it until Finished would let clients
 		// that never finish exhaust the store.
 		if owner._flight.store != nil {
-			_ = credential_store.release(owner._flight.store, &owner._flight.lease)
+			_ = credential_store_release(owner._flight.store, &owner._flight.lease)
 			owner._flight.store = nil
 		}
 		crypto.zero_explicit(&f.application, size_of(f.application))
@@ -2447,12 +2446,12 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> S
 	state.claims.alpn = ticket_hash(owner._parameters.value.alpn)
 	state.claims.policy = server_resumption_policy(owner)
 	state.claims.policy_epoch = config.policy_epoch
-	fingerprint, fe := credential_store.fingerprint(owner._flight.store, owner._flight.lease)
+	fingerprint, fe := credential_store_fingerprint(owner._flight.store, owner._flight.lease)
 	if fe.kind != .None {
 		return .Credential_Failed
 	}
 	state.claims.credential = fingerprint
-	generation, ge := credential_store.lease_generation(owner._flight.store, owner._flight.lease)
+	generation, ge := credential_lease_generation(owner._flight.store, owner._flight.lease)
 	if ge.kind != .None {
 		return .Credential_Failed
 	}

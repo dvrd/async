@@ -16,7 +16,6 @@ import "core:thread"
 import "core:time"
 import "shared:async/quic"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 Parameter_Fault :: enum {
 	// ack_delay_exponent 21: values above 20 are invalid (RFC 9000 section
@@ -34,7 +33,7 @@ Script_Server :: struct {
 	stop:        bool,
 	hs:          quic.Handshake,
 	owner:       tls.Server_Handshake,
-	store:       ^credential_store.Store,
+	store:       ^tls.Credential_Store,
 	buffers:     [3][64]u8,
 	client_scid: [20]u8,
 	client_len:  int,
@@ -468,7 +467,7 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		defer free(s)
 		s.fault = fault
 		s.store = retry_test_store(t)
-		defer credential_store.destroy(&s.store)
+		defer tls.credential_store_destroy(&s.store)
 		assert(tls.server_handshake_init(&s.owner, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 		defer tls.server_handshake_destroy(&s.owner)
 		assert(

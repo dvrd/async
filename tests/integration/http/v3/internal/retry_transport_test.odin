@@ -2,8 +2,6 @@ package http3
 
 import "core:crypto"
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "shared:async/quic"
@@ -20,17 +18,17 @@ Retry_Server :: struct {
 	listener: Listener,
 	stop:     bool,
 }
-retry_test_store :: proc(t: ^testing.T) -> ^credential_store.Store {
-	credential, ce := credentials.create(
+retry_test_store :: proc(t: ^testing.T) -> ^tls.Credential_Store {
+	credential, ce := tls.credential_create(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
 		{},
 		context.allocator,
 	)
 	assert(ce == .None)
-	store, se := credential_store.create({}, context.allocator)
+	store, se := tls.credential_store_create({}, context.allocator)
 	assert(se.kind == .None)
-	assert(credential_store.replace(store, &credential).kind == .None)
+	assert(tls.credential_store_replace(store, &credential).kind == .None)
 
 	return store
 }
@@ -61,7 +59,7 @@ h3_retry_loss_repeated_retry_and_token_initial_recover :: proc(t: ^testing.T) {
 retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -176,7 +174,7 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 		return
 	}
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -288,7 +286,7 @@ retry_test_initial :: proc(dst: []u8, destination, source, token: []u8, total: i
 @(test)
 h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -523,7 +521,7 @@ retry_cancel_after_retry :: proc(data: rawptr) -> bool {
 h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)

@@ -6,13 +6,14 @@ Each other directory of Odin source files under `src/` is a capsule. A capsule m
 
 | Layer | Packages |
 | --- | --- |
-| 0 | `budget`, `compress/step`, `http`, `http/hpack`, `owned`, `tls/credentials`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
-| 1 | `compress/brotli`, `connection`, `http/exchange`, `http/v1`, `http/v2`, `tls/credentials/store`, `websocket` |
-| 2 | `tls` |
-| 3 | `quic` |
-| 4 | `quic/harness` |
-| 5 | `quic/conn` |
-| 6 | `http/v3` |
+| 0 | `budget`, `compress/step`, `http`, `http/hpack`, `owned`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
+| 1 | `compress/brotli`, `connection`, `http/exchange`, `http/v1`, `http/v2`, `tls`, `websocket` |
+| 2 | `quic` |
+| 3 | `quic/harness` |
+| 4 | `quic/conn` |
+| 5 | `http/v3` |
+
+`tls` holds the credential (`credential_*`, `src/tls/credential.odin`), the credential store (`credential_store_*`, `credential_store.odin`) and its leases (`credential_lease_*`, `credential_lease.odin`); they were two packages of their own until every one of their users also imported `tls` (docs/migration.md, "The credential packages are part of tls").
 
 Adding a package: give it a layer in `LAYERS` (`tools/harness/suites.odin`) equal to one more than the highest layer it imports. An import that would need a higher layer means the code belongs in a higher package or in the root. A package with no capsule dependencies belongs in layer 0. Exclude the temporary exceptions below when computing depth.
 

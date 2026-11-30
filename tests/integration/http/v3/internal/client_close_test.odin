@@ -2,7 +2,6 @@ package http3
 
 import "shared:async/tls"
 import "core:fmt"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "shared:async/quic"
 import "core:sync"
@@ -164,7 +163,7 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 h3_client_authenticated_peer_close_ends_pending_request_before_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
 	identity := retry_test_store(t)
-	defer credential_store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	roots: tls.Root_Pool
 	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 	defer tls.root_pool_destroy(&roots)
@@ -265,7 +264,7 @@ peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
 h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	identity := retry_test_store(t)
-	defer credential_store.destroy(&identity)
+	defer tls.credential_store_destroy(&identity)
 	roots: tls.Root_Pool
 	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 	defer tls.root_pool_destroy(&roots)

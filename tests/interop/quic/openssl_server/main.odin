@@ -4,8 +4,6 @@ package main
 
 import "core:crypto"
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "shared:async/quic"
@@ -25,7 +23,7 @@ Level :: enum {
 State :: struct {
 	hs:                 quic.Handshake,
 	owner:              tls.Server_Handshake,
-	store:              ^credential_store.Store,
+	store:              ^tls.Credential_Store,
 	initial_mem:        [3][64]u8,
 	odcid:              [20]u8,
 	odcid_len:          int,
@@ -64,7 +62,7 @@ main :: proc() {
 		tls.server_handshake_destroy(&state.owner)
 		quic.handshake_fail(&state.hs)
 		if state.store != nil {
-			credential_store.destroy(&state.store)
+			tls.credential_store_destroy(&state.store)
 		}
 	}
 	if quic.handshake_init(
@@ -142,21 +140,21 @@ main :: proc() {
 load_credential :: proc(state: ^State) -> bool {
 	chain := #load("../../../testdata/credentials/rsa2048-valid.pem")
 	key := #load("../../../testdata/credentials/rsa2048.pem")
-	cred, ce := credentials.create(chain, key, {}, context.allocator)
+	cred, ce := tls.credential_create(chain, key, {}, context.allocator)
 	if ce != .None {
 		state.reason = "credential"
 		return false
 	}
-	store, se := credential_store.create({}, context.allocator)
+	store, se := tls.credential_store_create({}, context.allocator)
 	if se.kind != .None {
-		credentials.destroy(&cred)
+		tls.credential_destroy(&cred)
 		state.reason = "credential store"
 		return false
 	}
 	state.store = store
-	re := credential_store.replace(store, &cred)
+	re := tls.credential_store_replace(store, &cred)
 	if re.kind != .None {
-		credentials.destroy(&cred)
+		tls.credential_destroy(&cred)
 		state.reason = "credential publish"
 		return false
 	}

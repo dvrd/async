@@ -6,8 +6,7 @@ package http3
 // Server_Request.scheme, connect_stream_status and connect_reset_code, the
 // Client_Connect accessors and pool_lookup.
 
-import credentials "shared:async/tls/credentials"
-import credential_store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -27,7 +26,7 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	testing.expect(t, !live_config_valid(config), "no credentials: refused")
 
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	config.credentials = store
 	config.endpoint = {net.IP4_Loopback, 0}
 	testing.expect(t, live_config_valid(config), "with credentials and an endpoint")
@@ -116,7 +115,7 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 	// Destroyed once the pool closed: until then its lane holds a lease on
 	// the identity, and destroy refuses a store with leases (.Busy).
 	identity := retry_test_store(t)
-	defer testing.expect_value(t, credential_store.destroy(&identity).kind, credential_store.Error_Kind.None)
+	defer testing.expect_value(t, tls.credential_store_destroy(&identity).kind, tls.Credential_Error_Kind.None)
 	pool := new(Pool)
 	defer free(pool)
 	assert(pool_init(pool, {max_lanes = 2}, context.allocator) == .None)
@@ -155,14 +154,14 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 	}
 
 	// A new credential generation is a different lane.
-	credential, created := credentials.create(
+	credential, created := tls.credential_create(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
 		{},
 		context.allocator,
 	)
 	assert(created == .None)
-	assert(credential_store.replace(identity, &credential).kind == .None)
+	assert(tls.credential_store_replace(identity, &credential).kind == .None)
 	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, request, roots), "miss after a credential generation change")
 
 	sync.lock(&f.lock)

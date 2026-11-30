@@ -1,6 +1,5 @@
 package http3
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "core:fmt"
 import "core:os"
@@ -163,7 +162,7 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 		net.close(relay.socket)
 		listener_close(&server.listener)
 		free(server)
-		credential_store.destroy(&store)
+		tls.credential_store_destroy(&store)
 	}
 }
 
@@ -175,7 +174,7 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 		return
 	}
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	server := new(Retry_Server)
 	defer free(server)
 	probe: Retry_Probe

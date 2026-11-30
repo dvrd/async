@@ -12,22 +12,20 @@ import "core:net"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import credentials "credentials"
-import store "credentials/store"
 
-mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^store.Store {
-	credential, e := credentials.create(cert, key, {}, context.allocator)
+mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Credential_Store {
+	credential, e := credential_create(cert, key, {}, context.allocator)
 	assert(e == .None)
-	owner, se := store.create({}, context.allocator)
+	owner, se := credential_store_create({}, context.allocator)
 	assert(se.kind == .None)
-	assert(store.replace(owner, &credential).kind == .None)
+	assert(credential_store_replace(owner, &credential).kind == .None)
 	return owner
 }
 
 mtls_start :: proc(
 	t: ^testing.T,
 	owner: ^Server_Handshake,
-	identity: ^store.Store,
+	identity: ^Credential_Store,
 	policy: ^Client_Auth_Config,
 ) -> (
 	Handshake_Transcript,
@@ -88,9 +86,9 @@ mtls_certificate_wire :: proc(cert_pem: []u8) -> []u8 {
 @(test)
 mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 	server := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
-	defer store.destroy(&server)
+	defer credential_store_destroy(&server)
 	client := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&client)
+	defer credential_store_destroy(&client)
 	roots: Root_Pool
 	assert(engine_root_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")).kind == .None)
 	defer root_pool_destroy(&roots)
@@ -190,7 +188,7 @@ mutual_tls_request_validation_and_identity_usage :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !client_auth_config_valid(&policy))
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/wrong-eku.pem"), #load("../../tests/testdata/mtls/wrong-eku-key.pem"))
-	defer store.destroy(&owner)
+	defer credential_store_destroy(&owner)
 	tr: Handshake_Transcript
 	transcript_init(&tr)
 	flight, e := client_authentication_flight(owner, []u16{0x0804}, &tr, context.allocator)
@@ -200,19 +198,19 @@ mutual_tls_request_validation_and_identity_usage :: proc(t: ^testing.T) {
 @(test)
 mutual_tls_pinned_credential_generation_survives_rotation :: proc(t: ^testing.T) {
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&owner)
-	lease, e := store.acquire(owner)
+	defer credential_store_destroy(&owner)
+	lease, e := credential_store_acquire(owner)
 	assert(e.kind == .None)
-	defer _ = store.release(owner, &lease)
-	expected, fe := store.fingerprint(owner, lease)
+	defer _ = credential_store_release(owner, &lease)
+	expected, fe := credential_store_fingerprint(owner, lease)
 	assert(fe.kind == .None)
-	next, ce := credentials.create(
+	next, ce := credential_create(
 		#load("../../tests/testdata/mtls/wrong-eku.pem"),
 		#load("../../tests/testdata/mtls/wrong-eku-key.pem"),
 		{},
 		context.allocator,
 	); assert(ce == .None)
-	assert(store.replace(owner, &next).kind == .None)
+	assert(credential_store_replace(owner, &next).kind == .None)
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
 	flight, error := client_authentication_flight(owner, []u16{0x0804}, &transcript, context.allocator, &lease)

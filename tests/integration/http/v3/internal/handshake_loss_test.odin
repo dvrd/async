@@ -5,7 +5,6 @@ package http3
 // without Retry, instead of stalling until it expires.
 
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "shared:async/quic"
 import "core:sync"
@@ -53,7 +52,7 @@ loss_relay_packet :: proc(r: ^Loss_Relay, packet: []u8, from: net.Endpoint) {
 
 handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Kind) -> (Client_Result, Loss_Relay) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)

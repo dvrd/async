@@ -6,7 +6,6 @@ import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
-import credential_store "credentials/store"
 
 idle_test_submit :: proc(
 	_: rawptr,
@@ -344,7 +343,7 @@ Matrix_Case :: struct {
 	unrestricted: bool,
 }
 
-matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^credential_store.Store {
+matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Credential_Store {
 	if ecdsa {
 		return mtls_store(
 			t,
@@ -370,7 +369,7 @@ matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
 // forced at the suite's limit, then another record each way.
 matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_location) {
 	store := matrix_server_store(t, entry.ecdsa)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 
 	roots: Root_Pool
 	matrix_roots(&roots, entry.ecdsa)
@@ -570,7 +569,7 @@ matrix_async_transfer :: proc(t: ^testing.T, pipe: ^Matrix_Pipe, from, to: net.A
 
 matrix_async_connection :: proc(t: ^testing.T, suite: Cipher_Suite, group: Named_Group, loc := #caller_location) {
 	store := matrix_server_store(t, false)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 
 	roots: Root_Pool
 	matrix_roots(&roots, false)

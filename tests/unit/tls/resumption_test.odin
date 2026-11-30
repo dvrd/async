@@ -7,7 +7,6 @@ import "core:crypto/x25519"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import store "credentials/store"
 
 @(private)
 resumption_test_session :: proc(name: string) -> Session {
@@ -781,7 +780,7 @@ early_test_hello :: proc(dst: []u8, session: ^Session, scope: Quic_Session_Scope
 early_test_admit :: proc(
 	owner: ^Server_Handshake,
 	config: Server_Handshake_Config,
-	identity: ^store.Store,
+	identity: ^Credential_Store,
 	hello: []u8,
 	now: time.Time,
 ) -> Server_Handshake_Error {
@@ -805,7 +804,7 @@ early_test_admit :: proc(
 
 @(private)
 early_test_ticket :: proc(
-	identity: ^store.Store,
+	identity: ^Credential_Store,
 	config: Server_Handshake_Config,
 	scope: Quic_Session_Scope,
 ) -> Session {
@@ -849,7 +848,7 @@ early_test_ticket :: proc(
 @(test)
 quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testing.T) {
 	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
-	defer store.destroy(&identity)
+	defer credential_store_destroy(&identity)
 	for mode in 0 ..< 7 {
 		keys: Server_Ticket_Keys
 		assert(engine_server_ticket_keys_init(&keys) == .None)
@@ -955,12 +954,12 @@ quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testin
 @(test)
 mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^testing.T) {
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&owner)
+	defer credential_store_destroy(&owner)
 	other := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&other)
-	lease, e := store.acquire(owner)
+	defer credential_store_destroy(&other)
+	lease, e := credential_store_acquire(owner)
 	assert(e.kind == .None)
-	defer _ = store.release(owner, &lease)
+	defer _ = credential_store_release(owner, &lease)
 	testing.expect_value(t, engine_config_validate({client_credential_lease = &lease}), .Invalid_Client_Credentials)
 	testing.expect_value(
 		t,
@@ -1007,7 +1006,7 @@ mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^t
 	conn.config.session = &session
 	testing.expect(t, session_resume_candidate(&conn, time.now()) == &session)
 	different := mtls_store(t, #load("../../tests/testdata/mtls/client-large.pem"), #load("../../tests/testdata/mtls/client-large-key.pem"))
-	defer store.destroy(&different)
+	defer credential_store_destroy(&different)
 	conn.config.client_credentials = different
 	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
 	conn.config.client_credentials = owner

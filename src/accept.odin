@@ -7,8 +7,6 @@ import "core:mem"
 import "core:time"
 import bridge "connection"
 import tls_api "tls"
-import tls_credentials "tls/credentials"
-import credential_store "tls/credentials/store"
 
 // Accept_TLS_Config defaults, the TLS server's own (tls.server_async_server).
 ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT :: 10 * time.Second
@@ -247,20 +245,20 @@ stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operati
 // PEM, for Accept_TLS_Config.store or Dial_TLS.client_credentials. The PEM is
 // copied. Destroy it with credential_store_destroy once no Stream uses it.
 credential_store_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, Credential_Error) {
-	credential, failure := tls_credentials.create(chain_pem, key_pem, {}, allocator)
+	credential, failure := tls_api.credential_create(chain_pem, key_pem, {}, allocator)
 	if failure != .None {
 		return nil, {kind = .Credential_Failed, credential = failure}
 	}
-	result, error := credential_store.create({}, allocator)
+	result, error := tls_api.credential_store_create({}, allocator)
 	if error.kind != .None {
-		tls_credentials.destroy(&credential)
+		tls_api.credential_destroy(&credential)
 		return nil, error
 	}
-	if error = credential_store.replace(result, &credential); error.kind != .None {
+	if error = tls_api.credential_store_replace(result, &credential); error.kind != .None {
 		if credential != nil {
-			tls_credentials.destroy(&credential)
+			tls_api.credential_destroy(&credential)
 		}
-		_ = credential_store.destroy(&result)
+		_ = tls_api.credential_store_destroy(&result)
 		return nil, error
 	}
 
@@ -275,7 +273,7 @@ credential_store_destroy :: proc(s: ^Credential_Store) -> Credential_Error {
 	}
 	store := s
 
-	return credential_store.destroy(&store)
+	return tls_api.credential_store_destroy(&store)
 }
 
 // value, or fallback when value is zero.

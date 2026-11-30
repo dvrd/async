@@ -1,7 +1,6 @@
 package http3
 
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "shared:async/quic/conn"
 import "core:sync"
@@ -13,7 +12,7 @@ import "core:time"
 h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)

@@ -43,8 +43,8 @@ Coding_Decode_Result	alias	step_api.Decode_Result
 Coding_Decode_Status	alias	step_api.Decode_Status
 Config	alias	rt.Config
 Connecting_Socket	alias	rt.Connecting_Socket
-Credential_Error	alias	credential_store.Error
-Credential_Store	alias	credential_store.Store
+Credential_Error	alias	tls_api.Credential_Error
+Credential_Store	alias	tls_api.Credential_Store
 DEFAULT_CONFIG	alias	rt.DEFAULT_CONFIG
 DIAL_DNS_ATTEMPT_TIMEOUT	alias	time.Second
 DIAL_DNS_IDS	const	64

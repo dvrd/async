@@ -1,7 +1,6 @@
 package http3
 
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "core:strconv"
@@ -75,7 +74,7 @@ E2E :: struct {
 	lock:                                   sync.Mutex,
 	stop:                                   bool,
 	worker:                                 ^thread.Thread,
-	store:                                  ^credential_store.Store,
+	store:                                  ^tls.Credential_Store,
 	roots:                                  tls.Root_Pool,
 	port:                                   int,
 	calls, releases, drops, live, failures: int,
@@ -499,7 +498,7 @@ e2e_start :: proc(t: ^testing.T, f: ^E2E, config: Live_Config = {}) -> bool {
 	port, ok := listener_listen(&f.listener)
 
 	if !testing.expect(t, ok, "listen") {
-		credential_store.destroy(&f.store)
+		tls.credential_store_destroy(&f.store)
 		return false
 	}
 
@@ -524,7 +523,7 @@ e2e_stop :: proc(f: ^E2E) {
 	}
 
 	tls.root_pool_destroy(&f.roots)
-	credential_store.destroy(&f.store)
+	tls.credential_store_destroy(&f.store)
 }
 e2e_endpoint :: proc(f: ^E2E) -> net.Endpoint {
 	if f.via != 0 {

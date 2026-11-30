@@ -10,8 +10,6 @@ import "core:time"
 import async "shared:async"
 import adapter "shared:async/connection"
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import store "shared:async/tls/credentials/store"
 
 MIGRATION_PAYLOAD :: 20000
 
@@ -52,7 +50,7 @@ Echo_Session :: struct {
 	server:                                           ^tls.Server_Async_Conn,
 	hs:                                               tls.Server_Async_Handshake_Operation,
 	read_op, write_op, close_op:                      net.Async_Operation,
-	credentials:                                      ^store.Store,
+	credentials:                                      ^tls.Credential_Store,
 	allocator:                                        mem.Allocator,
 	buffer:                                           [4096]u8,
 	first_driven, finished:                           sync.Sema,
@@ -223,17 +221,17 @@ echo_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	return .Done if s.closes == 1 else result
 }
 
-echo_store :: proc(allocator: mem.Allocator) -> ^store.Store {
-	credential, error := credentials.create(
+echo_store :: proc(allocator: mem.Allocator) -> ^tls.Credential_Store {
+	credential, error := tls.credential_create(
 		#load("../../testdata/credentials/pss-ec-chain.pem"),
 		#load("../../testdata/credentials/p256.pem"),
 		{},
 		allocator,
 	)
 	assert(error == .None)
-	result, store_error := store.create({}, allocator)
+	result, store_error := tls.credential_store_create({}, allocator)
 	assert(store_error.kind == .None)
-	assert(store.replace(result, &credential).kind == .None)
+	assert(tls.credential_store_replace(result, &credential).kind == .None)
 
 	return result
 }
@@ -302,7 +300,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	credentials := echo_store(allocator)
-	defer store.destroy(&credentials)
+	defer tls.credential_store_destroy(&credentials)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 3, io_capacity = 1}).kind == .None)
 
@@ -398,7 +396,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, store.close(credentials).kind, store.Error_Kind.None)
+	testing.expect_value(t, tls.credential_store_close(credentials).kind, tls.Credential_Error_Kind.None)
 }
 
 // After a bridge fault no close callback arrives, so on_done releases the TLS
@@ -428,7 +426,7 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
 	credentials := echo_store(context.allocator)
-	defer store.destroy(&credentials)
+	defer tls.credential_store_destroy(&credentials)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
 
@@ -508,5 +506,5 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, store.close(credentials).kind, store.Error_Kind.None)
+	testing.expect_value(t, tls.credential_store_close(credentials).kind, tls.Credential_Error_Kind.None)
 }

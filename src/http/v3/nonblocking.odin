@@ -12,7 +12,7 @@ package http3
 import "core:crypto/x509"
 import "core:net"
 import "core:time"
-import credential_store "shared:async/tls/credentials/store"
+import "shared:async/tls"
 import "shared:async/quic/conn"
 
 // Pump turns client_pump_once takes before it reports more to do.
@@ -40,7 +40,7 @@ EXCHANGE_DONE :: 3
 Pool_Exchange :: struct {
 	slot:    ^Pool_Slot,
 	client:  ^Client,
-	pin:     credential_store.Lease,
+	pin:     tls.Credential_Lease,
 	request: Client_Request,
 	holder:  rawptr,
 	phase:   u8,
@@ -239,7 +239,7 @@ pool_exchange_begin :: proc(
 	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &x.pin, false, reuse_only, holder)
 	if admit_error != .None {
 		if request.client_credentials != nil {
-			_ = credential_store.release(request.client_credentials, &x.pin)
+			_ = tls.credential_store_release(request.client_credentials, &x.pin)
 		}
 		x^ = {}
 		return admit_error
@@ -347,7 +347,7 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 		}
 	}
 	if x.request.client_credentials != nil {
-		_ = credential_store.release(x.request.client_credentials, &x.pin)
+		_ = tls.credential_store_release(x.request.client_credentials, &x.pin)
 	}
 	x^ = {}
 }
@@ -376,9 +376,9 @@ pool_connect_begin :: proc(
 	if _, checked := pool_connect_check(address, name, request, deadline, fields[:]); checked != .None {
 		return checked
 	}
-	pin: credential_store.Lease
+	pin: tls.Credential_Lease
 	defer if request.client_credentials != nil {
-		_ = credential_store.release(request.client_credentials, &pin)
+		_ = tls.credential_store_release(request.client_credentials, &pin)
 	}
 	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &pin, true, reuse_only, holder)
 	if admit_error != .None {

@@ -1,7 +1,6 @@
 package http3
 
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import "shared:async/quic"
@@ -70,7 +69,7 @@ admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool) -> Clie
 h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
@@ -133,7 +132,7 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 @(test)
 h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
@@ -181,7 +180,7 @@ h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -265,7 +264,7 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)

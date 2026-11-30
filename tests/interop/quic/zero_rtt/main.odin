@@ -20,7 +20,6 @@ import http "shared:async/http"
 import http3 "shared:async/http/v3"
 import "shared:async/quic"
 import "shared:async/tls"
-import store "shared:async/tls/credentials/store"
 
 State :: struct {
 	runtime:                          async.Runtime,
@@ -206,7 +205,7 @@ server :: proc(directory, scenario: string) {
 	} else {
 		assert(state.early_calls == 0)
 	}
-	stats, stats_error := store.stats(identity)
+	stats, stats_error := tls.credential_store_stats(identity)
 	assert(stats_error.kind == .None && stats.active_leases == 0)
 	assert(async.credential_store_destroy(identity).kind == .None)
 }

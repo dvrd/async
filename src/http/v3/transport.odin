@@ -8,7 +8,6 @@ import "core:net"
 import "shared:async/tls"
 import "shared:async/quic/conn"
 import "core:time"
-import credential_store "shared:async/tls/credentials/store"
 import async_runtime "shared:async/runtime"
 
 Handshake_ACK :: struct {
@@ -1971,7 +1970,7 @@ client_session_scope :: proc(c: ^Client, profile: []u8 = nil) -> tls.Quic_Sessio
 	early_put64(c.early_local_profile[:], u64(c.qpack.config.table_capacity))
 	early_put64(c.early_local_profile[8:], u64(c.qpack.config.blocked_streams))
 	early_put64(c.early_local_profile[16:], 8192)
-	lease: ^credential_store.Lease
+	lease: ^tls.Credential_Lease
 
 	if c.client_credentials != nil {
 		lease = &c.credential_lease

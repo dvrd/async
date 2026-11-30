@@ -1,8 +1,6 @@
 package http3
 
 import "shared:async/tls"
-import credentials "shared:async/tls/credentials"
-import credential_store "shared:async/tls/credentials/store"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -98,7 +96,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 	}
 
 	testing.set_fail_timeout(t, 25 * time.Second)
-	cred, ce := credentials.create(
+	cred, ce := tls.credential_create(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
 		{},
@@ -109,16 +107,16 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		return
 	}
 
-	store, se := credential_store.create({}, context.allocator)
+	store, se := tls.credential_store_create({}, context.allocator)
 
 	if !testing.expect_value(t, se.kind, .None) {
-		credentials.destroy(&cred)
+		tls.credential_destroy(&cred)
 		return
-	}; defer credential_store.destroy(&store)
-	re := credential_store.replace(store, &cred)
+	}; defer tls.credential_store_destroy(&store)
+	re := tls.credential_store_replace(store, &cred)
 
 	if !testing.expect_value(t, re.kind, .None) {
-		credentials.destroy(&cred)
+		tls.credential_destroy(&cred)
 		return
 	}
 

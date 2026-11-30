@@ -25,7 +25,6 @@ import "core:thread"
 import "core:time"
 import "shared:async/quic"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 Handshake_Fault :: enum {
 	Empty,
@@ -451,7 +450,7 @@ Fault_Outcome :: struct {
 
 handshake_fault_run :: proc(t: ^testing.T, p: ^Fault_Peer) -> Fault_Outcome {
 	store := retry_test_store(t)
-	defer credential_store.destroy(&store)
+	defer tls.credential_store_destroy(&store)
 	p.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
 		credentials     = store,

@@ -7,7 +7,6 @@ import "core:mem"
 import trans "core:net"
 import "core:os"
 import "core:time"
-import credential_store "credentials/store"
 
 // Connection configuration and state
 
@@ -37,9 +36,9 @@ Config :: struct {
 	// handshake and must not apply application effects itself.
 	early_data: ^Early_Data_Policy,
 	// Optional immutable identity store, borrowed through handshake completion.
-	client_credentials: ^credential_store.Store,
+	client_credentials: ^Credential_Store,
 	// Optional generation pinned by an origin pool, borrowed through handshake.
-	client_credential_lease: ^credential_store.Lease,
+	client_credential_lease: ^Credential_Lease,
 	// The first flight and the answers accepted for it. The zero value keeps
 	// the TLS_AES_128_GCM_SHA256/X25519 offer with the TLS 1.2 fallback.
 	offer: Client_Offer,
@@ -197,7 +196,7 @@ Conn :: struct {
 engine_config_validate :: proc(config: Config) -> Client_Error {
  if config.client_credential_lease!=nil {
   if config.client_credentials==nil {return .Invalid_Client_Credentials}
-  if _,e:=credential_store.lease_generation(config.client_credentials,config.client_credential_lease^);e.kind!=.None {return .Invalid_Client_Credentials}
+  if _,e:=credential_lease_generation(config.client_credentials,config.client_credential_lease^);e.kind!=.None {return .Invalid_Client_Credentials}
  }
 	if config.handshake_timeout < 0 {
 		return .Invalid_Timeout

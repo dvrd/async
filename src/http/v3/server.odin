@@ -2,7 +2,6 @@ package http3
 
 import "core:crypto"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:fmt"
 import "core:net"
 import clock "shared:async/quic/idle"
@@ -126,7 +125,7 @@ Live_Config :: struct {
 	qpack:                   Qpack_Config,
 	retry:                   ^quic.Retry_Tokens,
 	endpoint:                net.Endpoint,
-	credentials:             ^credential_store.Store,
+	credentials:             ^tls.Credential_Store,
 	on_request:              Request_Handler,
 	on_request_user:         rawptr,
 	on_request_release:      Request_Release,
@@ -443,7 +442,7 @@ Live :: struct {
 	adopted:                                                   bool,
 	hs:                                                        quic.Handshake,
 	owner:                                                     tls.Server_Handshake,
-	store:                                                     ^credential_store.Store,
+	store:                                                     ^tls.Credential_Store,
 	initial_mem:                                               [3][64]u8,
 	odcid:                                                     [20]u8,
 	odcid_len:                                                 int,

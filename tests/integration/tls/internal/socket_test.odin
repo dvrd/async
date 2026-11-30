@@ -15,7 +15,6 @@ import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import credential_store "credentials/store"
 
 // Upstream's Socket API against the server engine over loopback TCP. The
 // server runs on its own thread: a blocking pump between the accepted socket
@@ -105,7 +104,7 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 	defer net.close(fd)
 
 	store := matrix_server_store(nil, false)
-	defer credential_store.destroy(&store)
+	defer credential_store_destroy(&store)
 
 	peer := new(Socket_Test_Peer)
 	defer free(peer)
