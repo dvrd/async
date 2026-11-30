@@ -118,25 +118,26 @@ H1_Server_Config :: struct {
 H1_Request :: struct {
 	// scheme is "https" on TLS, "http" otherwise. authority is the
 	// absolute-form authority, or Host. path is the request-target as received:
-	// origin-form path and query, or an absolute-form target unchanged. version
-	// is "HTTP/1.1" or "HTTP/1.0".
-	method, scheme, authority, path, version: string,
-	headers:                                  []http.Header,
+	// origin-form path and query, or an absolute-form target unchanged.
+	method, scheme, authority, path: string,
+	headers:                         []http.Header,
 	// -1 for a chunked body, 0 for none.
-	content_length:                           i64,
+	content_length:                  i64,
+	// "HTTP/1.1" or "HTTP/1.0".
+	version:                         string,
 	// Expect: 100-continue; never for HTTP/1.0.
-	expects_continue:                         bool,
+	expects_continue:                bool,
 	// The Upgrade field's value when Connection lists "upgrade", "" otherwise.
-	upgrade:                                  string,
+	upgrade:                         string,
 	// The request's operation scope; valid until the request ends.
-	allocator:                                mem.Allocator,
+	allocator:                       mem.Allocator,
 	// Free for the handler: its per-request state, zero for each request.
-	user:                                     rawptr,
+	user:                            rawptr,
 	// The connection ended while the handler held the request: cancelled
 	// (h1_server_cancel), failed, closed by the peer, or past the shutdown
 	// deadline. The handler runs once more with both set; nothing it does
 	// reaches the peer any more, and what it returns is ignored.
-	closed, reset:                            bool,
+	closed, reset:                   bool,
 }
 
 // Called on the connection task when a head is decoded, and again on every

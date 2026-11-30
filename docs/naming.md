@@ -117,6 +117,11 @@ Server request types list their fields in this order, as `H2_Request` does:
 (RFC 9113/9114 order); `headers`, `trailers`, `content_length`; the
 protocol's own fields (`version`, `expects_continue`, `upgrade`; `peer`,
 `peer_identity`, `early`); `scope`, `allocator`; `user`; `closed`, `reset`.
+A protocol leaves out the fields it does not have (`H1_Request` has no `id`,
+`protocol`, `trailers` or `scope`; `H3_Request` no `scope`) and keeps the
+order of the rest: `H1_Request` is `method, scheme, authority, path`;
+`headers`, `content_length`; `version`, `expects_continue`, `upgrade`;
+`allocator`; `user`; `closed`, `reset`.
 
 ## 2. Renames
 
@@ -147,6 +152,10 @@ capsule's and its own upstream client's).
 | `h1_request_check` | `h1_exchange_check` | src/http1_client.odin, tests/http1_client_test.odin, docs/migration.md | — |
 | `h1_server_take_upgrade` | `h1_server_detach` | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/http1_server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/websocket_test.odin, docs/migration.md | — |
 | `H1_Server_Connection` *(later)* | `H1_Server` (one connection, as `H2_Server`; `h1_server_*` names it, and `H1_Server_Config`, `H1_Server_Stats` already did) | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/http1_server_test.odin, tests/server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/http1_rate_test.odin, tests/e2e/async/websocket_test.odin, docs/architecture.md, docs/errors.md | — |
+
+Plan 035 left `H1_Request.version` among the pseudo-header fields; a later
+change moved it after `content_length`, with the protocol's own fields. Every
+literal of `H1_Request` in this repository names its fields, so none changed.
 
 The private `h1_exchange_head` and `h1_exchange_read` in
 src/http1_client.odin take other names (`h1_exchange_decode_head`,
