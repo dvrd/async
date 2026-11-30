@@ -218,6 +218,9 @@ Server :: struct {
 	_cancelled:   bool,
 	// Why the server stopped serving on its own (server_failure).
 	_failure:     Server_Failure,
+	// Last, so the release zeroes the record before it and leaves the gate
+	// closed for a call still on its way in (any_thread_zero).
+	_gate:        Any_Thread_Gate,
 }
 
 // Why a server stopped serving on its own (docs/errors.md, section 2): the
@@ -491,7 +494,11 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // the Close or at the session's close_timeout. server_resume then returns
 // .Done once everything finished.
 server_shutdown :: proc(s: ^Server, deadline: Deadline) {
-	if s == nil || s._self != s {
+	if s == nil || !any_thread_enter(&s._gate) {
+		return
+	}
+	defer any_thread_leave(&s._gate)
+	if s._self != s {
 		return
 	}
 	if !sync.atomic_load(&s._shutdown) {
@@ -500,6 +507,55 @@ server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 		sync.atomic_store(&s._shutdown, true)
 	}
 	_ = signal_api.wake(s._signal)
+}
+
+// The guard of a record that a procedure may reach from another thread
+// (server_shutdown, h2_server_shutdown, h3_listener_wake and
+// h3_listener_shutdown, h1_server_shutdown). Such a call enters before it
+// reads the record and leaves when it is done. The record's release closes the
+// gate and waits for the calls inside, then zeroes the record before the gate
+// (any_thread_zero): the wake signal is not freed under a call that already
+// read it, and a call that comes later finds the gate closed. Without it a
+// shutdown could set the flag, the task could see it, finish and be destroyed,
+// and the shutdown's wake then locked a freed signal.
+@(private)
+Any_Thread_Gate :: struct {
+	callers: int,
+	closed:  bool,
+}
+
+// True when the caller may read the record; it then calls any_thread_leave.
+@(private)
+any_thread_enter :: proc(g: ^Any_Thread_Gate) -> bool {
+	sync.atomic_add(&g.callers, 1)
+	if sync.atomic_load(&g.closed) {
+		sync.atomic_sub(&g.callers, 1)
+		return false
+	}
+
+	return true
+}
+
+@(private)
+any_thread_leave :: proc(g: ^Any_Thread_Gate) {
+	sync.atomic_sub(&g.callers, 1)
+}
+
+// Closes the gate and waits for the calls inside it. A call holds it for one
+// flag store and one wake, which detach would wait for anyway.
+@(private)
+any_thread_close :: proc(g: ^Any_Thread_Gate) {
+	sync.atomic_store(&g.closed, true)
+	for sync.atomic_load(&g.callers) > 0 {
+		sync.cpu_relax()
+	}
+}
+
+// Zeroes the record up to its gate, its last field, which stays closed: a
+// plain write over the gate would race a call counting itself in and out.
+@(private)
+any_thread_zero :: proc(record: rawptr, gate_offset: uintptr) {
+	mem.zero(record, int(gate_offset))
 }
 
 // The accept task's on_cancel: closes the listener and the HTTP/3 listener
@@ -1687,6 +1743,7 @@ server_stopping :: proc(s: ^Server) -> bool {
 // Frees what server_begin made; the connections are gone by now.
 @(private)
 server_release :: proc(s: ^Server) {
+	any_thread_close(&s._gate)
 	if s._listening {
 		_ = close(s._listener)
 		s._listening = false
@@ -1700,7 +1757,7 @@ server_release :: proc(s: ^Server) {
 		signal_api.release(&s._signal)
 	}
 	delete(s._connections)
-	s^ = {}
+	any_thread_zero(s, offset_of(Server, _gate))
 }
 
 // ---------------------------------------------------------------------------

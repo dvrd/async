@@ -225,6 +225,9 @@ H3_Listener :: struct {
 	_error:      Error,
 	// h3_listener_cancel closed it; h3_listener_destroy frees the rest.
 	_stopped:    bool,
+	// Last, so the release zeroes the record before it and leaves the gate
+	// closed for a call still on its way in (any_thread_zero).
+	_gate:       Any_Thread_Gate,
 }
 
 // One request as the handler sees it. Strings and headers belong to the
@@ -520,7 +523,11 @@ h3_listener_failure :: proc(l: ^H3_Listener) -> H3_Failure {
 // Wakes the listener task from any thread: its next resume steps the
 // listener and runs every handler whose request changed.
 h3_listener_wake :: proc(l: ^H3_Listener) {
-	if l == nil || l._self != l {
+	if l == nil || !any_thread_enter(&l._gate) {
+		return
+	}
+	defer any_thread_leave(&l._gate)
+	if l._self != l {
 		return
 	}
 	intrinsics.atomic_store_explicit(&l._wake, true, .Relaxed)
@@ -535,7 +542,11 @@ h3_listener_wake :: proc(l: ^H3_Listener) {
 // long they take. A websocket session over one of its tunnels is closed with
 // 1001 (going away) at once.
 h3_listener_shutdown :: proc(l: ^H3_Listener, deadline: Deadline) {
-	if l == nil || l._self != l {
+	if l == nil || !any_thread_enter(&l._gate) {
+		return
+	}
+	defer any_thread_leave(&l._gate)
+	if l._self != l {
 		return
 	}
 	if !intrinsics.atomic_load_explicit(&l._shutdown, .Acquire) {
@@ -603,6 +614,7 @@ h3_listener_destroy :: proc(l: ^H3_Listener) {
 	if !owner_or_idle(l._task, "h3_listener_destroy") {
 		return
 	}
+	any_thread_close(&l._gate)
 	h3_listener_stop(l)
 	context.allocator = l._config.allocator
 	delete(l._records)
@@ -611,7 +623,7 @@ h3_listener_destroy :: proc(l: ^H3_Listener) {
 		signal_api.detach(l._signal)
 		signal_api.release(&l._signal)
 	}
-	l^ = {}
+	any_thread_zero(l, offset_of(H3_Listener, _gate))
 }
 
 // The closing half of h3_listener_cancel and h3_listener_destroy, once.

@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A shutdown from another thread no longer races the server's destroy
+
+A behaviour fix of `server_shutdown`, `h2_server_shutdown`, `h1_server_shutdown`, `h3_listener_shutdown` and `h3_listener_wake`, the calls documented as safe from any thread. No names change.
+
+| Before | Now |
+| --- | --- |
+| The call set the shutdown flag, then woke the task through the record's signal. In between, the task could see the flag, finish, and be destroyed, which freed the signal: the call then locked freed memory. CI's address sanitizer caught it in `h2_reads_one_stream_while_others_stay_unread` | The record's destroy waits for a call already inside before it frees the signal, and a call that comes after the destroy does nothing. **Hosts check**: nothing to change; a host that calls `server_shutdown` from another thread while the server may finish on its own is now safe |
+
 ### A clean HTTP/3 close keeps a response the client has already received
 
 A behaviour fix of the HTTP/3 client (`pool_exchange_request`, `client_exchange`, and the non-blocking client). No names change.

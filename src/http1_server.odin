@@ -243,6 +243,9 @@ H1_Server_Connection :: struct {
 	_failure:       http.Error,
 	_budget_failure: budget.Error,
 	_stats:         H1_Server_Stats,
+	// Last, so the release zeroes the record before it and leaves the gate
+	// closed for a call still on its way in (any_thread_zero).
+	_gate:          Any_Thread_Gate,
 }
 
 @(private)
@@ -697,7 +700,11 @@ h1_server_detach :: proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool) {
 // Zero: no deadline; the request's own timeouts bound it. The first call's
 // deadline stands.
 h1_server_shutdown :: proc(c: ^H1_Server_Connection, deadline: Deadline) {
-	if c == nil || c._self != c {
+	if c == nil || !any_thread_enter(&c._gate) {
+		return
+	}
+	defer any_thread_leave(&c._gate)
+	if c._self != c {
 		return
 	}
 	if !sync.atomic_load(&c._shutdown) {
@@ -802,9 +809,10 @@ h1_server_destroy :: proc(c: ^H1_Server_Connection) {
 	if !owner_or_idle(c._task, "h1_server_destroy") {
 		return
 	}
+	any_thread_close(&c._gate)
 	h1_request_release(c)
 	h1_server_free(c)
-	c^ = {}
+	any_thread_zero(c, offset_of(H1_Server_Connection, _gate))
 }
 
 @(private)

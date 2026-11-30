@@ -215,6 +215,9 @@ H2_Server :: struct {
 	_draining:    bool,
 	_drain:       Deadline,
 	_stats:       H2_Server_Stats,
+	// Last, so the release zeroes the record before it and leaves the gate
+	// closed for a call still on its way in (any_thread_zero).
+	_gate:        Any_Thread_Gate,
 }
 
 // A request stream of one H2_Server. It wraps the engine's generation-checked
@@ -488,6 +491,7 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	if !owner_or_idle(s._driver.task, "h2_server_destroy") {
 		return
 	}
+	any_thread_close(&s._gate)
 	d := &s._driver
 	for &st in s._requests {
 		if st != nil {
@@ -498,7 +502,7 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
 	delete(s._requests, allocator)
-	s^ = {}
+	any_thread_zero(s, offset_of(H2_Server, _gate))
 }
 
 // Starts a graceful shutdown from any thread: the server sends one GOAWAY
@@ -511,7 +515,11 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 // session over one of its tunnels is closed with 1001 at once. The first
 // call's deadline stands.
 h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
-	if s == nil || s._self != s {
+	if s == nil || !any_thread_enter(&s._gate) {
+		return
+	}
+	defer any_thread_leave(&s._gate)
+	if s._self != s {
 		return
 	}
 	if !intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {

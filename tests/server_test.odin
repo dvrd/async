@@ -7,8 +7,10 @@ import "core:sync"
 @(require) import "core:sys/linux"
 @(require) import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import exchange "http/exchange"
+import signal_api "signal"
 
 // The send buffer getsockopt reports. Linux doubles SO_SNDBUF and may clamp
 // it (net.core.wmem_max), so the cap is compared with a socket that asked for
@@ -839,4 +841,44 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	testing.expect(t, !server_h3_handshake_admit(s), "an Initial past 98%")
 	testing.expect_value(t, s._handshakes, 0)
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")
+}
+
+// A server_shutdown from another thread that is still inside its call when
+// the server's task finishes and destroys the server: the release waits for
+// it before it frees the wake signal, and a shutdown after the release does
+// nothing. CI's address sanitizer caught the release freeing the signal under
+// a shutdown's wake (h2_reads_one_stream_while_others_stay_unread).
+@(test)
+server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
+	Probe :: struct {
+		s:        Server,
+		r:        Runtime,
+		task:     Task,
+		released: bool,
+	}
+	p := new(Probe)
+	defer free(p)
+	s := &p.s
+	s._self, s._allocator = s, context.allocator
+	s._connections = make([dynamic]^Server_Connection, context.allocator)
+	created: bool
+	s._signal, created = signal_api.create(&p.r, &p.task)
+	testing.expect(t, created)
+
+	// The shutdown's caller, between its flag and its wake.
+	testing.expect(t, any_thread_enter(&s._gate), "a live server lets a shutdown in")
+	releaser := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
+		server_release(&p.s)
+		sync.atomic_store(&p.released, true)
+	})
+	time.sleep(50 * time.Millisecond)
+	testing.expect(t, !sync.atomic_load(&p.released), "the release waited for the shutdown in progress")
+	any_thread_leave(&s._gate)
+	thread.join(releaser)
+	thread.destroy(releaser)
+	testing.expect(t, sync.atomic_load(&p.released), "the release finished once the shutdown left")
+	testing.expect(t, s._self == nil && s._signal == {}, "the release zeroed the server")
+	testing.expect(t, !any_thread_enter(&s._gate), "the gate stays closed after the release")
+	server_shutdown(s, {})
+	testing.expect(t, !sync.atomic_load(&s._shutdown), "a shutdown after the release did nothing")
 }
