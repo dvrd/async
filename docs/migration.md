@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A clean HTTP/3 close before the response is .Peer_Closed
+
+A behaviour fix of the HTTP/3 client (`pool_exchange_request`, `client_exchange`, the non-blocking client, and the root `H3_Exchange` and `Client` over HTTP/3), and an addition to `http3.Client_Error` (`Peer_Closed`).
+
+| Before | Now |
+| --- | --- |
+| A server that closed the connection cleanly (H3_NO_ERROR, or a transport close with code 0) before any of the response arrived failed the exchange with `.Network`, reason "peer closed", which the root reported as `.Network_Error` + `Invalid_Connection`, the cause of an internal fault | The capsule reports `Client_Error.Peer_Closed`, and the root `.Peer_Closed` (docs/errors.md row 12), as HTTP/2 does for a server's GOAWAY and close. An error close is still `.Network`. **Hosts check**: a host that retried or logged on `.Network_Error` for this case sees `.Peer_Closed`; a `switch` over `http3.Client_Error` needs the new case |
+
 ### h1_server_stats is safe from any thread
 
 A behaviour fix of `h1_server_stats` and `h2_server_stats`. No names change.

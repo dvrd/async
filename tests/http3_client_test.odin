@@ -139,6 +139,8 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.Cancelled).kind, Error_Kind.Cancelled)
 	testing.expect_value(t, h3_client_error(.Capacity).kind, Error_Kind.Capacity)
 	testing.expect_value(t, h3_client_error(.Request_Rejected).kind, Error_Kind.Peer_Reset)
+	// A clean close before the response is the peer's orderly end (row 12).
+	testing.expect_value(t, h3_client_error(.Peer_Closed), Error{kind = .Peer_Closed})
 	testing.expect_value(t, h3_client_error(.Body_Limit).kind, Error_Kind.Capacity)
 	// Every .Network_Error carries a cause (docs/errors.md, rows 17-21): the
 	// capsule's .Source is the facade's own fault, not the caller's config.

@@ -1464,3 +1464,75 @@ h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+@(private = "file")
+Close_Server :: struct {
+	using abuse: Abuse_Server,
+	code:        Error_Code,
+	closed:      bool,
+}
+
+// Steps the listener, and once the held request reached the handler closes
+// every connection with code, as the listener does at its request-idle limit.
+@(private = "file")
+close_worker :: proc(s: ^Close_Server) {
+	for !sync.atomic_load(&s.stop) {
+		listener_step(&s.listener)
+		if !s.closed && sync.atomic_load(&s.calls) > 0 {
+			for peer in s.listener.peers {
+				if peer != nil && peer.adopted && !peer.dead {
+					live_close_notify(peer, s.code)
+					peer.reason = "test close"
+					peer.dead = true
+				}
+			}
+			s.closed = true
+		}
+		thread.yield()
+	}
+}
+
+// A server that closes the connection while it holds the request, before any
+// of the response: a clean close (H3_NO_ERROR) ends the exchange as
+// Peer_Closed, the peer's orderly end; an error close is still Network.
+@(test)
+h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	store := retry_test_store(t)
+	defer credential_store.destroy(&store)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	for code in ([]Error_Code{.H3_No_Error, .H3_Internal_Error}) {
+		server := new(Close_Server)
+		defer free(server)
+		server.code = code
+		server.listener.config = {
+			endpoint           = {net.IP4_Loopback, 0},
+			credentials        = store,
+			on_request         = abuse_handler,
+			on_request_user    = &server.abuse,
+			on_request_release = abuse_release,
+			idle               = {timeout = 30 * time.Second},
+		}
+		port, ok := listener_listen(&server.listener)
+		assert(ok)
+		worker := thread.create_and_start_with_poly_data(server, close_worker)
+		pool := new(Pool)
+		r := pool_exchange_request(
+			pool,
+			{net.IP4_Loopback, port},
+			"synthetic.invalid",
+			{method = "GET", target = "/hold", authority = "synthetic.invalid"},
+			roots.roots[:roots.count],
+			time.time_add(time.now(), 10 * time.Second),
+		)
+		pool_close(pool)
+		free(pool)
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+		thread.destroy(worker)
+		listener_close(&server.listener)
+		want := Client_Error.Peer_Closed if code == .H3_No_Error else .Network
+		testing.expectf(t, r.error == want, "%v close: %v %q, want %v", code, r.error, string(r.reason[:r.reason_len]), want)
+	}
+}

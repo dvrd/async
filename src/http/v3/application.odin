@@ -2414,7 +2414,8 @@ client_application_drive :: proc(c: ^Client) -> bool {
 		if c.response_ready || client_response_buffered(c) {
 			return true
 		}
-		return client_fail(c, .Network, "peer closed")
+		// client_peer_draining holds only for a clean close.
+		return client_fail(c, .Peer_Closed, "peer closed")
 	}
 
 	if !client_application_out(c, &c.control) ||

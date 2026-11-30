@@ -1440,6 +1440,9 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 	case .Network:
 		// The lane's connection failed; the capsule gives no cause.
 		return {kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Connection}
+	case .Peer_Closed:
+		// A clean close before the response (docs/errors.md row 12).
+		return {kind = .Peer_Closed}
 	}
 
 	return internal_fault()

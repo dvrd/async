@@ -52,6 +52,10 @@ Client_Error :: enum {
 	// may have been processed. Not a malformed response (RFC 9114 sections
 	// 4.1.1 and 8.1).
 	Peer_Reset,
+	// The server closed the connection cleanly (H3_NO_ERROR, or a transport
+	// close with code 0) before any of the response arrived. An error close
+	// is Network.
+	Peer_Closed,
 }
 
 Header_Offset :: struct {
@@ -1055,10 +1059,13 @@ client_peer_closed :: proc(c: ^Client) -> bool {
 	extended_client_detach(c)
 
 	if !c.response_ready {
-		if client_clean_close(c) && client_response_buffered(c) {
+		if !client_clean_close(c) {
+			return client_fail(c, .Network, "peer closed")
+		}
+		if client_response_buffered(c) {
 			return true
 		}
-		return client_fail(c, .Network, "peer closed")
+		return client_fail(c, .Peer_Closed, "peer closed")
 	}
 
 	c.dead = true
