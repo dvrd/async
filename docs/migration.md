@@ -6,6 +6,26 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### One prefix per handle
+
+The rest of plan 035's prefix rule (`docs/naming.md`): a proc's prefix names the handle it takes first, and a type is named for what its procs call it. A sweep of the public procs found the names below; `docs/naming.md` section 1 states the rule behind every other first parameter. Nothing is kept under its old name, and the signatures do not change.
+
+| Old | New | Why | surf, Saba call sites |
+| --- | --- | --- | --- |
+| `ws_close` | `ws_session_close` | takes `^WS_Session` | surf src/websocket.odin:769, 1002; Saba tests/e2e/http2_websocket/client/client.odin:467, tests/e2e/http3/websocket_client/client.odin:406 |
+| `ws_ping` | `ws_session_ping` | takes `^WS_Session` | |
+| `ws_message_send` | `ws_session_message_send` | takes `^WS_Session` | surf src/websocket.odin:972; Saba tests/e2e/http2_websocket/client/client.odin:445, tests/e2e/http3/websocket_client/client.odin:386 |
+| `ws_message_next` | `ws_session_message_next` | takes `^WS_Session` | surf src/websocket.odin:948 |
+| `ws_end_error` | `ws_session_end_error` | takes `^WS_Session` | |
+| `server_websocket_accept` | `ws_accept` | takes `^Server_Request`, not `^Server`; the unified form of `ws_accept_h1`, `ws_accept_h2`, `ws_accept_h3` | |
+| `deferred_complete` | `deferred_producer_complete` | takes `^Deferred_Producer`, as `deferred_producer_release` | |
+| `H1_Server_Connection` | `H1_Server` | every `h1_server_*` proc takes it, as `h2_server_*` takes `H2_Server` | |
+| `H1_Request` field order | `version` moves after `content_length`, before `expects_continue` | the field order of docs/naming.md, as `H2_Request` and `H3_Request` | |
+
+Kept, with the rule written down: `h1_response_min_rate`, `h2_response_min_rate` and `h3_response_min_rate` set the response being answered (`hN_response_*`, as the unified server's `response_min_rate`).
+
+**Hosts check**: rename the calls above (a word-boundary replace is enough). A positional `H1_Request{…}` literal must follow the new order; one that names its fields is unaffected. surf calls `ws_close`, `ws_message_send` and `ws_message_next`; Saba's websocket e2e clients call `ws_close` and `ws_message_send`; neither names the other old names.
+
 ### A budget refusal names its reason after a plain make
 
 A behaviour fix of `h1_exchange_failure` and `h1_server_failure`, and a field added to `budget.Stats` (what `budget_stats` returns): `last_rejection`. No names change.
