@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The unified server names a request's client certificate
+
+An addition to the unified server: `request_peer(r)` returns the `Peer_Identity` (authenticated, and the SHA-256 of the leaf certificate) that the TLS handshake of the request's connection authenticated, over HTTP/1.1, HTTP/2 and HTTP/3, and `H3_Request.peer_identity` carries the same for an `H3_Listener` handler. Before, a handler of `Server` could not tell which client certificate `Accept_TLS_Config.client_auth` or `H3_Listener_Config.client_auth` had accepted; Saba's `tls_peer_identity` had no counterpart above `stream_peer`. The value is the zero `Peer_Identity` over cleartext, without `client_auth`, and when the client sent no certificate. **Hosts check**: nothing to change. A server that wants client certificates over HTTP/3 sets `http3.client_auth` as well as `tls.client_auth`: only `tls.store` is carried over to the HTTP/3 listener.
+
 ### A shutdown from another thread no longer races the server's destroy
 
 A behaviour fix of `server_shutdown`, `h2_server_shutdown`, `h1_server_shutdown`, `h3_listener_shutdown` and `h3_listener_wake`, the calls documented as safe from any thread. No names change.

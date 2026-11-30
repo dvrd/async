@@ -526,6 +526,7 @@ request_header	proc	proc(r: ^Server_Request, name: string) -> (string, bool)
 request_headers_next	proc	proc(r: ^Server_Request, iter: ^int) -> (Http_Header, bool)
 request_method	proc	proc(r: ^Server_Request) -> string
 request_path	proc	proc(r: ^Server_Request) -> string
+request_peer	proc	proc(r: ^Server_Request) -> Peer_Identity
 request_protocol	proc	proc(r: ^Server_Request) -> Protocol
 request_reset	proc	proc(r: ^Server_Request) -> bool
 request_scheme	proc	proc(r: ^Server_Request) -> string

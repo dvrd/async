@@ -20,6 +20,7 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 import "shared:async/tls"
+import credential_store "shared:async/tls/credentials/store"
 
 US_ECHO_BYTES :: 20000
 // /slow answers this long after it arrived, from a Deferred another thread
@@ -96,6 +97,8 @@ US_App :: struct {
 	// exchanges exchange_cancel ended after it.
 	send_failed:   [async.Protocol]int,
 	cancelled:     [async.Protocol]int,
+	// up_handler, per protocol: request_peer of /certified and of /anonymous.
+	peers:         [async.Protocol][2]async.Peer_Identity,
 }
 
 // One request's handler state, in request.user.
@@ -1679,4 +1682,107 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: exchange_cancel ended it", p)
 		testing.expectf(t, us_count(&app.resets, p) == 1, "%v: the server saw one reset", p)
 	}
+}
+
+// The mutual-TLS fixtures: a server certificate for localhost, a client
+// certificate, and the root that issued both.
+UP_ROOT :: #load("../../tls/testdata/mtls/root.pem")
+UP_SERVER_CERT :: #load("../../tls/testdata/mtls/server.pem")
+UP_SERVER_KEY :: #load("../../tls/testdata/mtls/server-key.pem")
+UP_CLIENT_CERT :: #load("../../tls/testdata/mtls/client.pem")
+UP_CLIENT_KEY :: #load("../../tls/testdata/mtls/client-key.pem")
+
+// Records request_peer: /certified in slot 0, anything else in slot 1.
+up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	protocol := async.request_protocol(r)
+	slot := 0 if async.request_path(r) == "/certified" else 1
+	app.peers[protocol][slot] = async.request_peer(r)
+	intrinsics.atomic_add(&app.requests[protocol], 1)
+	_ = async.response_text(w, 200, "ok")
+
+	return .Done
+}
+
+// A server that asks for client certificates over TCP and HTTP/3: a client
+// that presents one is named by request_peer on each protocol (authenticated,
+// with the SHA-256 of its certificate), and a client that presents none is
+// served with the zero identity.
+@(test)
+server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	heap := runtime.heap_allocator()
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, heap)
+	defer free(app, heap)
+	app.handler = up_handler
+	server_store, server_error := async.credential_store_from_pem(UP_SERVER_CERT, UP_SERVER_KEY, heap)
+	assert(server_error.kind == .None)
+	app.store = server_store
+	client_store, client_error := async.credential_store_from_pem(UP_CLIENT_CERT, UP_CLIENT_KEY, heap)
+	assert(client_error.kind == .None)
+	lease, lease_error := credential_store.acquire(client_store)
+	assert(lease_error.kind == .None)
+	expected, fingerprint_error := credential_store.fingerprint(client_store, lease)
+	assert(fingerprint_error.kind == .None)
+	assert(credential_store.release(client_store, &lease).kind == .None)
+	roots := new(async.Root_Pool, heap)
+	defer free(roots, heap)
+	assert(async.root_pool_parse(roots, UP_ROOT) == nil)
+	auth := async.Client_Auth_Config {
+		mode  = .Request,
+		roots = roots.roots[:roots.count],
+	}
+	pool := new(async.H3_Pool, heap)
+	defer free(pool, heap)
+	assert(async.h3_pool_init(pool, {}).kind == .None)
+	config := async.Server_Config {
+		tls       = async.Accept_TLS_Config{store = app.store, client_auth = &auth},
+		protocols = {.HTTP1, .H2, .H3},
+		http3     = {client_auth = &auth},
+	}
+	if us_start_shared(t, app, &r, config) {
+		port := app.port
+		certified := async.Dial_Config {
+			host = "127.0.0.1",
+			port = port,
+			tls  = async.Dial_TLS{server_name = "localhost", roots = roots, client_credentials = client_store},
+		}
+		anonymous := certified
+		anonymous.tls = async.Dial_TLS{server_name = "localhost", roots = roots}
+		configs := [?]async.Client_Config {
+			{dial = certified, protocols = {.HTTP1}},
+			{dial = certified, protocols = {.H2}},
+			{dial = certified, protocols = {.H3}, h3_pool = pool},
+			{dial = anonymous, protocols = {.HTTP1}},
+		}
+		jobs := [?]UC_Job {
+			{client = 0, method = .GET, path = "/certified", timeout = 10 * time.Second},
+			{client = 1, method = .GET, path = "/certified", timeout = 10 * time.Second},
+			{client = 2, method = .GET, path = "/certified", timeout = 10 * time.Second},
+			{client = 3, method = .GET, path = "/anonymous", timeout = 10 * time.Second},
+		}
+		run := UC_Runner {
+			port    = port,
+			configs = configs[:],
+			jobs    = jobs[:],
+		}
+		uc_run(t, &run, &r)
+		for &j in jobs {
+			testing.expectf(t, j.error.kind == .None && j.status == 200, "%s over %v: %v status %d", j.path, configs[j.client].protocols, j.error, j.status)
+		}
+		uc_free(&run)
+	}
+	us_stop(t, app)
+	for p in async.Protocol {
+		testing.expectf(t, app.peers[p][0].authenticated, "%v: the client certificate authenticated", p)
+		testing.expectf(t, app.peers[p][0].certificate_sha256 == expected, "%v: request_peer names the client certificate", p)
+	}
+	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer is the zero identity")
+	async.h3_pool_destroy(pool)
+	async.root_pool_destroy(roots)
+	testing.expect(t, async.credential_store_destroy(client_store).kind == .None, "client store destroyed")
+	us_end(t, app)
 }

@@ -152,6 +152,9 @@ Server_Request :: struct {
 	// The handler returned .Done after an answer the server owns: it is not
 	// called again, and the server holds the request until it closes.
 	_finished: bool,
+	// HTTP/1.1 and HTTP/2: the connection's client certificate, read when
+	// the record was made (request_peer).
+	_peer:     Peer_Identity,
 }
 
 // The answer side of a request: the same record as its Server_Request.
@@ -744,6 +747,23 @@ request_content_length :: proc(r: ^Server_Request) -> i64 {
 	}
 
 	return -1
+}
+
+// The client certificate the TLS handshake of the request's connection
+// authenticated (Accept_TLS_Config.client_auth over TCP,
+// H3_Listener_Config.client_auth over HTTP/3): authenticated, and the SHA-256
+// of the leaf certificate. The zero value over cleartext, without client_auth,
+// and when the client sent no certificate. A request that arrived as HTTP/3
+// early data sees the identity the resumed session carried.
+request_peer :: proc(r: ^Server_Request) -> Peer_Identity {
+	if r == nil {
+		return {}
+	}
+	if via, h3 := r._via.(Server_H3); h3 {
+		return via.request.peer_identity
+	}
+
+	return r._peer
 }
 
 // The value of the first field named name, compared without case.
@@ -2061,6 +2081,7 @@ server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: 
 			_via    = Server_H1{c, request},
 			_server = s,
 			_owner  = conn,
+			_peer   = stream_peer(&conn.stream),
 		}
 	}
 	if !rec._closed && rec._exchange != nil {
@@ -2167,6 +2188,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 		made^ = {
 			_via    = Server_H2{h2, request},
 			_server = s,
+			_peer   = stream_peer(&conn.stream),
 		}
 		rec = made
 		request.user = rec

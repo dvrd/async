@@ -249,6 +249,9 @@ H3_Request :: struct {
 	// From content-length, or -1 when the request carried none.
 	content_length: i64,
 	peer:           net.Endpoint,
+	// The client certificate the connection's handshake authenticated
+	// (H3_Listener_Config.client_auth), or the zero value.
+	peer_identity:  Peer_Identity,
 	// The request arrived as 0-RTT early data and the handshake has not
 	// completed.
 	early:          bool,
@@ -1311,6 +1314,7 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 		protocol       = clone(storage, &at, r.protocol),
 		content_length = -1,
 		peer           = r.peer,
+		peer_identity  = r.peer_identity,
 		early          = r.early,
 		allocator      = allocator,
 	}
