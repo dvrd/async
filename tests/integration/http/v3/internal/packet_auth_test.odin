@@ -83,13 +83,14 @@ Auth_Relay :: struct {
 h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Retry_Server)
 	defer free(server)
 	probe: Retry_Probe
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
 	}
@@ -160,9 +161,9 @@ h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
 		}
 	})
 	defer thread.destroy(relay_worker)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	endpoint, _ := net.bound_endpoint(socket)
 	result := client_exchange_request(
 		endpoint,

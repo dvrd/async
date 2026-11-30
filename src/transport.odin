@@ -886,20 +886,14 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 			return {kind = .Peer_Closed, network_cause = net.Connection_Error.Peer_Closed}
 		}
 		return protocol_failed()
-	case tls_api.Credential_Error:
-		// The caller's certificate chain or key. Memory that ran out while
-		// loading it is the runtime.Allocator_Error above.
-		if cause == .None {
-			return {}
-		}
-		return {kind = .Invalid_Config}
-	case tls_api.Credential_Store_Error:
-		switch cause {
+	case tls_api.Certificate_Error:
+		// The caller's certificates: a chain or key that cannot be used, or a
+		// Certificate refusing the call. Memory that ran out while loading one
+		// is the runtime.Allocator_Error above.
+		#partial switch cause {
 		case .None:
 			return {}
-		case .Invalid_Store, .Invalid_Lease, .Store_Empty:
-			return {kind = .Invalid_Config}
-		case .Store_Closed:
+		case .Certificate_Closed:
 			return {kind = .Closed}
 		case .Busy:
 			return {kind = .Wrong_Phase}

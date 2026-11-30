@@ -31,12 +31,18 @@ CLIENT_NO_DEADLINE	const	Deadline{at = max(i64), epoch = 0}
 CODING_DEFAULT_GZIP_LEVEL	const	6
 CODING_ONE_SHOT_MAX_INPUT	const	1 << 20
 Capacity	alias	rt.Capacity
+Cert_Pool	alias	tls_api.Cert_Pool
+Certificate	alias	tls_api.Certificate
+Certificate_Error	alias	tls_api.Certificate_Error
+Certificate_Request_Info	alias	tls_api.Certificate_Request_Info
+Certificate_Stats	alias	tls_api.Certificate_Stats
 Client	struct	struct
 Client_Auth_Config	alias	tls_api.Client_Auth_Config
-Client_Auth_Mode	alias	tls_api.Client_Auth_Mode
+Client_Auth_Type	alias	tls_api.Client_Auth_Type
 Client_Config	struct	struct
 Client_Exchange	struct	struct
 Client_Failure	struct	struct
+Client_Hello_Info	alias	tls_api.Client_Hello_Info
 Client_Response	struct	struct
 Coding	alias	http_api.Content_Coding
 Coding_Decode_Error	alias	compress_api.Decode_Error
@@ -47,9 +53,6 @@ Connecting_Socket	alias	rt.Connecting_Socket
 Connection_Executor	struct	struct
 Connection_Fault	enum	enum u8
 Connection_Transport	struct	struct
-Credential_Error	alias	tls_api.Credential_Error
-Credential_Store	alias	tls_api.Credential_Store
-Credential_Store_Error	alias	tls_api.Credential_Store_Error
 DEFAULT_CONFIG	alias	rt.DEFAULT_CONFIG
 DIAL_DNS_ATTEMPT_TIMEOUT	alias	time.Second
 DIAL_DNS_IDS	const	64
@@ -77,6 +80,8 @@ Exchange_Error	struct	struct
 Exchange_Error_Kind	enum	enum
 Exchange_State	enum	enum
 Exchange_Submit_Result	enum	enum
+Get_Certificate	alias	tls_api.Get_Certificate
+Get_Client_Certificate	alias	tls_api.Get_Client_Certificate
 H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
 H1_DEFAULT_INFORMATIONAL	const	7
 H1_DEFAULT_MAX_REQUESTS	const	100
@@ -192,7 +197,6 @@ QUIC_Retry_Tokens	alias	quic_api.Retry_Tokens
 Reserve_Metrics	alias	rt.Reserve_Metrics
 Resolve	struct	struct
 Resume_Result	alias	rt.Resume_Result
-Root_Pool	alias	tls_api.Root_Pool
 Runtime	alias	rt.Runtime
 Runtime_Snapshot	alias	rt.Runtime_Snapshot
 SERVER_DEFAULT_BACKLOG	const	128
@@ -216,6 +220,7 @@ Stream_Failure	struct	struct
 Stream_Kind	enum	enum
 Stream_Probe	alias	rt.Stream_Probe
 TLS_Authentication_Error	alias	tls_api.Authentication_Error
+TLS_Cert_Pool_Error	alias	tls_api.Cert_Pool_Error
 TLS_Client_Error	alias	tls_api.Client_Error
 TLS_Error	alias	tls_api.Error
 TLS_General_Error	alias	tls_api.General_Error
@@ -224,7 +229,6 @@ TLS_Hello_Error	alias	tls_api.Hello_Error
 TLS_IO_Error	alias	tls_api.IO_Error
 TLS_Protocol_Error	alias	tls_api.Protocol_Error
 TLS_Record_Error	alias	tls_api.Record_Error
-TLS_Root_Error	alias	tls_api.Root_Error
 TLS_Server_Handshake_Error	alias	tls_api.Server_Handshake_Error
 Task	alias	rt.Task
 Task_State	alias	rt.Task_State
@@ -313,6 +317,15 @@ budget_stats	alias	budget.stats
 cancel	alias	rt.cancel
 cancelled	alias	rt.cancelled
 capacity	alias	rt.capacity
+cert_pool_destroy	alias	tls_api.cert_pool_destroy
+cert_pool_load_file	alias	tls_api.cert_pool_load_file
+cert_pool_load_system	alias	tls_api.cert_pool_load_system
+cert_pool_parse	alias	tls_api.cert_pool_parse
+certificate_destroy	alias	tls_api.certificate_destroy
+certificate_fingerprint	alias	tls_api.certificate_fingerprint
+certificate_from_pem	alias	tls_api.certificate_from_pem
+certificate_replace	alias	tls_api.certificate_replace
+certificate_stats	alias	tls_api.certificate_stats
 check_stream_owner	alias	rt.check_stream_owner
 client_begin	proc	proc(c: ^Client, task: ^Task, config: Client_Config) -> Error
 client_cancel	proc	proc(c: ^Client) -> Resume_Result
@@ -353,8 +366,6 @@ connection_set_request_budget	proc	proc(e: ^Connection_Executor, budget: rt.Dead
 connection_stream	proc	proc(s: ^Connection_Transport) -> net.Async_Connection
 connection_tick_budget	proc	proc(s: ^Connection_Executor) -> time.Tick
 connection_wall_budget	proc	proc(s: ^Connection_Executor) -> time.Time
-credential_store_destroy	proc	proc(s: ^Credential_Store) -> TLS_Error
-credential_store_from_pem	proc	proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, TLS_Error)
 deadline_after	alias	rt.deadline_after
 deadline_expired	proc	proc(r: ^Runtime, d: Deadline) -> bool
 deadline_from_tick	proc	proc(r: ^Runtime, t: time.Tick) -> Deadline
@@ -593,10 +604,6 @@ response_send	proc	proc(w: ^Server_Response, x: ^Exchange_Body) -> Error
 response_text	proc	proc(w: ^Server_Response, status: int, text: string, headers: []HTTP_Header = nil) -> Error
 response_trailers	proc	proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 retire_group_unstarted	alias	rt.retire_group_unstarted
-root_pool_destroy	alias	tls_api.root_pool_destroy
-root_pool_load_file	alias	tls_api.root_pool_load_file
-root_pool_load_system	alias	tls_api.root_pool_load_system
-root_pool_parse	alias	tls_api.root_pool_parse
 run	alias	rt.run
 runtime_snapshot	alias	rt.runtime_snapshot
 scope_tree_adopt_operation	alias	budget.scope_tree_adopt_operation

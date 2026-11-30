@@ -34,25 +34,22 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 	server_flight: [2048]u8
 	at := 0
 	for part in ([][]u8{ee, request[:], cert, cv, finished[:]}) {at += copy(server_flight[at:], part)}
-	pool: tls.Root_Pool
+	pool: tls.Cert_Pool
 	roots := protect_roots(&pool)
-	defer tls.root_pool_destroy(&pool)
-	identity, ie := tls.credential_create(
+	defer tls.cert_pool_destroy(&pool)
+	store, se := tls.certificate_from_pem(
 		#load("../../testdata/mtls/client.pem"),
 		#load("../../testdata/mtls/client-key.pem"),
-		{},
-		context.allocator,
-	); assert(ie == nil)
-	store, se := tls.credential_store_create({}, context.allocator)
+	)
 	assert(se == nil)
-	defer tls.credential_store_destroy(&store)
-	assert(tls.credential_store_replace(store, &identity) == nil)
+	defer tls.certificate_destroy(store)
+	certificates := []^tls.Certificate{store}
 	for empty in ([]bool{false, true}) {
 		buffers: [3][2048]u8
 		h: quic.Handshake
 		assert(quic.handshake_init(&h, .Client, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) == .None)
 		assert(quic.handshake_accept_client_hello(&h, shared, ch, sh, params[:]) == nil)
-		selected := store
+		selected := certificates
 		if empty {
 			selected = nil
 		}
@@ -314,8 +311,8 @@ protect_sign_verify :: proc(dst: []u8, transcript: [32]u8) -> []u8 {
 	return dst[:8 + ed25519.SIGNATURE_SIZE]
 }
 
-protect_roots :: proc(pool: ^tls.Root_Pool) -> []^x509.Certificate {
-	if tls.root_pool_parse(pool, #load("../../testdata/credentials/root.pem")) != nil {
+protect_roots :: proc(pool: ^tls.Cert_Pool) -> []^x509.Certificate {
+	if tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) != nil {
 		return nil
 	}
 	return pool.roots[:pool.count]

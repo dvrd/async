@@ -108,10 +108,10 @@ socket_engine_handshake :: proc(
 	conn.config = {
 		server_name          = host_name,
 		root_cas             = trust_roots,
-		alpn_protocols       = names,
+		next_protos          = names,
 		offer                = .Upstream,
-		unsafe_skip_verify   = unsafe_skip_verify,
-		unsafe_secret_logger = unsafe_secret_logger,
+		insecure_skip_verify = unsafe_skip_verify,
+		key_log_writer       = unsafe_secret_logger,
 		no_system_roots      = true,
 	}
 	conn.phase = .Handshake_Pending

@@ -24,8 +24,8 @@ Session :: struct {
 }
 
 Rotation :: struct {
-	store:      ^tls.Credential_Store,
-	credential: ^tls.Credential,
+	store:      ^tls.Certificate,
+	chain, key: []u8,
 	done:       bool,
 }
 
@@ -48,9 +48,9 @@ hook_submit :: proc(
 	   len(buffer) > 5 &&
 	   buffer[0] == 22 &&
 	   buffer[5] == 2 {
-		stats, _ := tls.credential_store_stats(h.rotation.store)
+		stats, _ := tls.certificate_stats(h.rotation.store)
 		assert(stats.active_leases > 0)
-		assert(tls.credential_store_replace(h.rotation.store, &h.rotation.credential) == nil)
+		assert(tls.certificate_replace(h.rotation.store, h.rotation.chain, h.rotation.key) == nil)
 		h.rotation.done = true
 	}
 	return h.underlying.submit(h.underlying.data, op, kind, buffer, deadline)
@@ -190,16 +190,12 @@ cancel_timer :: proc(op: ^nbio.Operation, s: ^Session) {
 
 close_timer :: proc(op: ^nbio.Operation, s: ^Session) {close_session(s)}
 
-load_credential :: proc(cert, key: string) -> ^tls.Credential {
+load_pem :: proc(cert, key: string) -> (chain, secret: []u8) {
 	cp, ce := os.read_entire_file(cert, context.allocator)
 	assert(ce == nil)
-	defer delete(cp)
 	kp, ke := os.read_entire_file(key, context.allocator)
 	assert(ke == nil)
-	defer delete(kp)
-	result, e := tls.credential_create(cp, kp, {}, context.allocator)
-	assert(e == nil)
-	return result
+	return cp, kp
 }
 
 main :: proc() {
@@ -207,18 +203,22 @@ main :: proc() {
 	count, valid := strconv.parse_int(os.args[3])
 	assert(valid && count > 0 && count <= 16)
 	mode := os.args[4]
-	credential := load_credential(os.args[1], os.args[2])
-	credentials_store, ce := tls.credential_store_create({}, context.allocator)
+	chain, secret := load_pem(os.args[1], os.args[2])
+	credentials_store, ce := tls.certificate_from_pem(chain, secret)
+	delete(chain)
+	delete(secret)
 	assert(ce == nil)
-	defer tls.credential_store_destroy(&credentials_store)
-	assert(tls.credential_store_replace(credentials_store, &credential) == nil)
+	defer tls.certificate_destroy(credentials_store)
+	certificates := [1]^tls.Certificate{credentials_store}
 	rotation := Rotation {
 		store = credentials_store,
 	}
 	if mode == "rotate" {
 		assert(len(os.args) == 7)
-		rotation.credential = load_credential(os.args[5], os.args[6])
+		rotation.chain, rotation.key = load_pem(os.args[5], os.args[6])
 	}
+	defer delete(rotation.chain)
+	defer delete(rotation.key)
 	listener, le := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	assert(le == nil)
 	defer net.close(listener)
@@ -245,9 +245,9 @@ main :: proc() {
 			cancel = hook_cancel,
 		}
 		config := tls.Server_Async_Config {
-			store = credentials_store,
-			credential_time = time.from_nanoseconds(1790000000 * 1000000000),
-			parameters = {alpn_protocols = []string{"http/1.1", "h2"}, require_alpn = true},
+			certificates = certificates[:],
+			current_time = time.from_nanoseconds(1790000000 * 1000000000),
+			parameters = {next_protos = []string{"http/1.1", "h2"}, require_alpn = true},
 		}
 		if mode == "timeout" {
 			config.handshake_timeout = 50 * time.Millisecond
@@ -293,8 +293,8 @@ main :: proc() {
 	if mode == "rotate" {
 		assert(rotation.done)
 	}
-	assert(tls.credential_store_close(credentials_store) == nil)
-	stats, _ := tls.credential_store_stats(credentials_store)
+	assert(tls.certificate_close(credentials_store) == nil)
+	stats, _ := tls.certificate_stats(credentials_store)
 	assert(stats.active_leases == 0 && stats.generations == 0)
 	fmt.println("DONE", count)
 }

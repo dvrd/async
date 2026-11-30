@@ -8,9 +8,9 @@ import tls_api "tls"
 @(test)
 accept_declares_tcp_and_tls :: proc(t: ^testing.T) {
 	config := Accept_TLS_Config {
-		alpn = {ALPN_H2, ALPN_HTTP1},
+		next_protos = {ALPN_H2, ALPN_HTTP1},
 	}
-	testing.expect(t, config.store == nil && len(config.alpn) == 2)
+	testing.expect(t, config.certificates == nil && config.get_certificate == nil && len(config.next_protos) == 2)
 
 	tcp: proc(_: ^Stream, _: ^Task, _: Socket, _: Stream_Config) -> Error = accept_tcp
 	begin: proc(_: ^Stream, _: ^Task, _: Socket, _: Accept_TLS_Config, _: Deadline) -> Error = accept_tls_begin
@@ -18,8 +18,8 @@ accept_declares_tcp_and_tls :: proc(t: ^testing.T) {
 	accept_waits: proc(_: ^Stream) -> Error = accept_tls_wait
 	testing.expect(t, tcp != nil && begin != nil && finish != nil && accept_waits != nil)
 
-	from_pem: proc(_, _: []u8, _: mem.Allocator) -> (^Credential_Store, TLS_Error) = credential_store_from_pem
-	destroy: proc(_: ^Credential_Store) -> TLS_Error = credential_store_destroy
+	from_pem: proc(_, _: []u8, _: mem.Allocator) -> (^Certificate, TLS_Error) = certificate_from_pem
+	destroy: proc(_: ^Certificate) -> TLS_Error = certificate_destroy
 	testing.expect(t, from_pem != nil && destroy != nil)
 }
 

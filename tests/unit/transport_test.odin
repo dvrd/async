@@ -121,7 +121,7 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	rows := []Row {
 		{tls_api.General_Error.Invalid_Config, .Invalid_Config},
 		{tls_api.General_Error.Invalid_Trust_Roots, .Invalid_Config},
-		{tls_api.Credential_Error.Key_Mismatch, .Invalid_Config},
+		{tls_api.Certificate_Error.Key_Mismatch, .Invalid_Config},
 		{tls_api.General_Error.Invalid_Input, .Invalid_Config},
 		{tls_api.General_Error.Invalid_SNI_Hostname, .Invalid_Config},
 		{tls_api.General_Error.Deadline_Unsupported, .Unsupported},
@@ -214,10 +214,10 @@ failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
 			_task    = &p.task,
 			_phase   = .Handshaking,
 		}
-		_ = stream_unwind(s, {kind = .Invalid_Config}, tls_api.Credential_Error.Key_Mismatch)
+		_ = stream_unwind(s, {kind = .Invalid_Config}, tls_api.Certificate_Error.Key_Mismatch)
 		failure := stream_failure(s)
 		p.error = failure.error
-		p.flag = failure.tls == TLS_Error(tls_api.Credential_Error.Key_Mismatch) &&
+		p.flag = failure.tls == TLS_Error(tls_api.Certificate_Error.Key_Mismatch) &&
 			stream_begin_check(s, &p.task).kind == .None
 		stream_destroy(s)
 		p.flag = p.flag && s._self == nil && stream_failure(s) == {}

@@ -67,7 +67,7 @@ H3E_App :: struct {
 	task:        async.Task,
 	listener:    async.H3_Listener,
 	config:      async.H3_Listener_Config,
-	store:       ^async.Credential_Store,
+	store:       ^async.Certificate,
 	begun:       bool,
 	begin_error: async.Error,
 	port:        int,
@@ -166,13 +166,14 @@ h3e_byte :: proc(i: int) -> u8 {
 h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Listener_Config) -> bool {
 	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
 	assert(async.start(r).kind == .None)
-	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+	store, store_error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 	assert(store_error == nil)
 	app.r = r
 	app.store = store
 	app.config = config
 	app.config.endpoint = {net.IP4_Loopback, 0}
-	app.config.credentials = store
+	app.config.get_certificate = e2e_certificate
+	app.config.get_certificate_user = store
 	app.direct = {readable_first = -1, writable_first = -1}
 	app.step = {readable_first = -1, writable_first = -1}
 	app.task = {
@@ -222,7 +223,7 @@ h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 	async.h3_listener_wake(&app.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&app.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, app.r)
-	testing.expect(t, async.credential_store_destroy(app.store) == nil, "store destroyed")
+	testing.expect(t, async.certificate_destroy(app.store) == nil, "store destroyed")
 }
 
 h3e_respond :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
@@ -742,8 +743,8 @@ h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(http3.Pool)
 	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
 
@@ -802,7 +803,7 @@ h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
 
 	http3.pool_close(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 
 	for seen, i in ([]H3E_Tunnel_Seen{app.direct, app.step}) {

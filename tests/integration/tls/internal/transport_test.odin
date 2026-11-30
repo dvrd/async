@@ -96,9 +96,9 @@ tcp_transport_reads_what_arrived_before_a_reset :: proc(t: ^testing.T) {
 @(test)
 tls_read_with_a_deadline_after_a_reset_returns_the_data :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 	config := Config{root_cas = roots.roots[:roots.count], offer = .Upstream}
 
 	server: Socket_Test_Server
@@ -287,9 +287,9 @@ TRD_FAIL_TIMEOUT :: max(30 * time.Second, 2 * (TRD_HANDSHAKE_BOUND + TRD_PEER_DE
 @(test)
 tls_read_without_deadline_after_dial_until :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, TRD_FAIL_TIMEOUT)
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 	config := Config{root_cas = roots.roots[:roots.count], offer = .Upstream}
 	server: Socket_Test_Server
 	if !socket_test_start(t, &server, .Echo) {

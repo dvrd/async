@@ -37,24 +37,18 @@ h3_mutual_handler :: proc(data: rawptr, request: ^Server_Request, response: ^Ser
 
 	return .Ready
 }
-h3_mutual_store :: proc(cert, key: []u8) -> ^tls.Credential_Store {
-	c, e := tls.credential_create(cert, key, {}, context.allocator)
-	assert(e == nil)
-	s, se := tls.credential_store_create({}, context.allocator)
+h3_mutual_store :: proc(cert, key: []u8) -> ^tls.Certificate {
+	s, se := tls.certificate_from_pem(cert, key)
 	assert(se == nil)
-	assert(tls.credential_store_replace(s, &c) == nil)
 
 	return s
 }
-h3_mutual_digest :: proc(s: ^tls.Credential_Store) -> [32]u8 {
+h3_mutual_digest :: proc(s: ^tls.Certificate) -> [32]u8 {
 	if s == nil {
 		return {}
 	}
 
-	lease, e := tls.credential_store_acquire(s)
-	assert(e == nil)
-	defer _ = tls.credential_store_release(s, &lease)
-	digest, fe := tls.credential_store_fingerprint(s, lease)
+	digest, fe := tls.certificate_fingerprint(s)
 	assert(fe == nil)
 
 	return digest
@@ -63,10 +57,10 @@ h3_mutual_digest :: proc(s: ^tls.Credential_Store) -> [32]u8 {
 h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 45 * time.Second)
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
-	defer tls.credential_store_destroy(&server)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	defer tls.certificate_destroy(server)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	certs := [][]u8 {
 		#load("../../../tests/testdata/mtls/client.pem"),
 		#load("../../../tests/testdata/mtls/client-large.pem"),
@@ -88,7 +82,7 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 	}
 
 	for cert, i in certs {
-		identity: ^tls.Credential_Store
+		identity: ^tls.Certificate
 
 		if cert != nil {
 			identity = h3_mutual_store(cert, keys[i])
@@ -100,12 +94,12 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 
 		probe.allowed[0] = h3_mutual_digest(identity)
 		policy := tls.Client_Auth_Config {
-			mode  = .Require,
-			roots = roots.roots[:roots.count],
+			client_auth  = .Require_And_Verify_Client_Cert,
+			client_cas = roots.roots[:roots.count],
 		}
 
 		if i == 2 {
-			policy.mode = .Request
+			policy.client_auth = .Verify_Client_Cert_If_Given
 		}
 
 		state := new(Application_Server)
@@ -120,7 +114,8 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 
 		state.listener.config = {
 			endpoint        = {net.IP4_Loopback, 0},
-			credentials     = server,
+			get_certificate     = h3_test_get_certificate,
+			get_certificate_user = server,
 			client_auth     = &policy,
 			on_request      = h3_mutual_handler,
 			on_request_user = &probe,
@@ -158,7 +153,7 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 				method = "GET",
 				target = "/private",
 				authority = "localhost",
-				client_credentials = identity,
+				certificates = []^tls.Certificate{identity} if identity != nil else nil,
 				qpack = qpack,
 			},
 			roots.roots[:roots.count],
@@ -201,7 +196,7 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 		}
 
 		if identity != nil {
-			tls.credential_store_destroy(&identity)
+			tls.certificate_destroy(identity)
 		}
 	}
 }
@@ -209,27 +204,28 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
-	defer tls.credential_store_destroy(&server)
+	defer tls.certificate_destroy(server)
 	client := h3_mutual_store(#load("../../../tests/testdata/mtls/client.pem"), #load("../../../tests/testdata/mtls/client-key.pem"))
-	defer tls.credential_store_destroy(&client)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	defer tls.certificate_destroy(client)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	probe := H3_Mutual_Probe {
 		valid = true,
 	}
 
 	probe.allowed[0] = h3_mutual_digest(client)
 	policy := tls.Client_Auth_Config {
-		mode  = .Request,
-		roots = roots.roots[:roots.count],
+		client_auth  = .Verify_Client_Cert_If_Given,
+		client_cas = roots.roots[:roots.count],
 	}
 
 	state := new(Application_Server)
 	defer free(state)
 	state.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = server,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = server,
 		client_auth     = &policy,
 		on_request      = h3_mutual_handler,
 		on_request_user = &probe,
@@ -244,12 +240,17 @@ h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :
 	)
 	pool: Pool
 
-	for identity in ([]^tls.Credential_Store{client, nil, client}) {
+	for identity in ([]^tls.Certificate{client, nil, client}) {
 		result := pool_exchange_request(
 			&pool,
 			{net.IP4_Loopback, port},
 			"localhost",
-			{method = "GET", target = "/private", authority = "localhost", client_credentials = identity},
+			{
+				method = "GET",
+				target = "/private",
+				authority = "localhost",
+				certificates = []^tls.Certificate{identity} if identity != nil else nil,
+			},
 			roots.roots[:roots.count],
 			time.time_add(time.now(), 3 * time.Second),
 		)
@@ -331,12 +332,12 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 		return
 	}
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
-	defer tls.credential_store_destroy(&server)
+	defer tls.certificate_destroy(server)
 	client := h3_mutual_store(#load("../../../tests/testdata/mtls/client.pem"), #load("../../../tests/testdata/mtls/client-key.pem"))
-	defer tls.credential_store_destroy(&client)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	defer tls.certificate_destroy(client)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 
 	for present in ([]bool{true, false}) {
 		probe := H3_Mutual_Probe {
@@ -345,14 +346,15 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 
 		probe.allowed[0] = h3_mutual_digest(client)
 		policy := tls.Client_Auth_Config {
-			mode  = .Require,
-			roots = roots.roots[:roots.count],
+			client_auth  = .Require_And_Verify_Client_Cert,
+			client_cas = roots.roots[:roots.count],
 		}
 
 		state := new(Application_Server)
 		state.listener.config = {
 			endpoint        = {net.IP4_Loopback, 0},
-			credentials     = server,
+			get_certificate     = h3_test_get_certificate,
+			get_certificate_user = server,
 			client_auth     = &policy,
 			on_request      = h3_mutual_handler,
 			on_request_user = &probe,

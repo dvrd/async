@@ -465,8 +465,8 @@ protect_sign_verify :: proc(dst: []u8, transcript: [32]u8) -> []u8 {
 	return dst[:8 + ed25519.SIGNATURE_SIZE]
 }
 
-protect_roots :: proc(pool: ^tls.Root_Pool) -> []^x509.Certificate {
-	if tls.root_pool_parse(pool, #load("../../tests/testdata/credentials/root.pem")) != nil {
+protect_roots :: proc(pool: ^tls.Cert_Pool) -> []^x509.Certificate {
+	if tls.cert_pool_parse(pool, #load("../../tests/testdata/credentials/root.pem")) != nil {
 		return nil
 	}
 	return pool.roots[:pool.count]
@@ -587,9 +587,9 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	good_flight: [2048]u8
 	flight := good_flight[:copy(good_flight[:], flight_storage[:at])]
 
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	roots := protect_roots(pool)
 	now := time.unix(1893456000, 0)
 	app, client_finished, ae := tls.quic_application_secrets(hs.handshake_secret, ch, sh, flight, "localhost", roots, now, params[:], params[:])

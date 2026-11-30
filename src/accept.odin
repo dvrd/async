@@ -15,13 +15,20 @@ ACCEPT_DEFAULT_HANDSHAKE_RECORDS :: 4096
 
 // What a TLS server Stream offers. Everything borrowed must outlive the Stream.
 Accept_TLS_Config :: struct {
-	// The certificate chain and key, from credential_store_from_pem or a store
-	// the host rotates. Required.
-	store:                                  ^Credential_Store,
-	// ALPN protocols in server preference order, such as {ALPN_H2, ALPN_HTTP1}.
-	// Nil negotiates none. With require_alpn a client that offers none of them
-	// fails the handshake.
-	alpn:                                   []string,
+	// The certificates to serve, from certificate_from_pem (Go's
+	// Certificates): the only one, or the first whose leaf names the server
+	// the client asks for (SNI), else the first. certificate_replace rotates
+	// one while Streams run.
+	certificates:                           []^Certificate,
+	// Chooses the certificate instead (Go's GetCertificate), called with the
+	// ClientHello and get_certificate_user; nil from it falls back to
+	// certificates. One of the two is required.
+	get_certificate:                        Get_Certificate,
+	get_certificate_user:                   rawptr,
+	// ALPN protocols in server preference order (Go's NextProtos), such as
+	// {ALPN_H2, ALPN_HTTP1}. Nil negotiates none. With require_alpn a client
+	// that offers none of them fails the handshake.
+	next_protos:                            []string,
 	require_alpn:                           bool,
 	// The handshake, which also ends at the accept_tls_begin deadline when
 	// that is earlier. Zero is ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT.
@@ -77,7 +84,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	}
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
-	if !valid || config.store == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
+	if !valid || len(config.certificates) == 0 && config.get_certificate == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
 		return {kind = .Invalid_Config}
 	}
 	if config.handshake_timeout < 0 ||
@@ -116,12 +123,14 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	}
 
 	server := tls_api.Server_Async_Config {
-		store = config.store,
+		certificates = config.certificates,
+		get_certificate = config.get_certificate,
+		get_certificate_user = config.get_certificate_user,
 		handshake_timeout = accept_default(config.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT),
 		close_timeout = accept_default(config.close_timeout, ACCEPT_DEFAULT_CLOSE_TIMEOUT),
 		max_owned_bytes = accept_default(config.max_owned_bytes, ACCEPT_DEFAULT_MAX_OWNED_BYTES),
 		max_handshake_records = accept_default(config.max_handshake_records, ACCEPT_DEFAULT_HANDSHAKE_RECORDS),
-		parameters = {alpn_protocols = config.alpn, require_alpn = config.require_alpn},
+		parameters = {next_protos = config.next_protos, require_alpn = config.require_alpn},
 		handshake = {client_auth = config.client_auth, tickets = config.tickets},
 	}
 
@@ -134,7 +143,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	); failure != nil {
 		free(t.server, s._allocator)
 		t.server = nil
-		// A refused configuration (credentials, limits) is .Invalid_Config;
+		// A refused configuration (certificates, limits) is .Invalid_Config;
 		// stream_failure(s).tls says which.
 		return stream_unwind(s, error_from_tls(failure), failure)
 	}
@@ -238,42 +247,6 @@ stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operati
 	if t.handshake_error == nil && t.handshake_failed == nil {
 		t.handshake_error = connection_budget_error(&s._bridge.executor)
 	}
-}
-
-// A credential store holding one certificate chain and its private key, both
-// PEM, for Accept_TLS_Config.store or Dial_TLS.client_credentials. The PEM is
-// copied. A chain or key that cannot be used is a Credential_Error, a refusal
-// of the store a Credential_Store_Error. Destroy it with credential_store_destroy once no Stream uses it.
-credential_store_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, TLS_Error) {
-	credential, failure := tls_api.credential_create(chain_pem, key_pem, {}, allocator)
-	if failure != nil {
-		return nil, failure
-	}
-	result, error := tls_api.credential_store_create({}, allocator)
-	if error != nil {
-		tls_api.credential_destroy(&credential)
-		return nil, error
-	}
-	if error = tls_api.credential_store_replace(result, &credential); error != nil {
-		if credential != nil {
-			tls_api.credential_destroy(&credential)
-		}
-		_ = tls_api.credential_store_destroy(&result)
-		return nil, error
-	}
-
-	return result, {}
-}
-
-// Closes and frees a store from credential_store_from_pem. .Busy while a TLS
-// connection still holds a lease on it.
-credential_store_destroy :: proc(s: ^Credential_Store) -> TLS_Error {
-	if s == nil {
-		return .Invalid_Store
-	}
-	store := s
-
-	return tls_api.credential_store_destroy(&store)
 }
 
 // value, or fallback when value is zero.

@@ -11,35 +11,45 @@ import "core:time"
 
 // Connection configuration and state
 
-// Borrowed, immutable configuration. The name, roots, and certificates must
-// outlive Conn. Use Root_Pool to load a platform PEM bundle; keep the pool alive.
+// Borrowed, immutable configuration, as Go's tls.Config for a client. The
+// name, roots, certificates and callbacks must outlive Conn. Use a Cert_Pool to
+// load a platform PEM bundle; keep the pool alive.
 Config :: struct {
 	server_name:       string,
+	// The roots the server's chain must reach (Go's RootCAs). A non-nil empty
+	// slice loads the platform's roots; nil is refused.
 	root_cas:          []^x509.Certificate,
 	// Zero uses ten seconds. Negative durations are invalid.
 	// On wrapped transports this temporarily replaces, then clears deadlines.
 	// A custom transport without deadline callbacks must bound its own I/O;
 	// explicitly requesting a nonzero timeout requires callback support.
 	handshake_timeout: time.Duration,
-	// Ordered opaque names, borrowed and immutable through the full handshake
-	// (including async completion). Zero offers preserve legacy behavior.
-	alpn_protocols: []string,
+	// ALPN protocols in preference order (Go's NextProtos): opaque names,
+	// borrowed and immutable through the full handshake (including async
+	// completion). None offers no ALPN.
+	next_protos: []string,
 	// Nil keeps a full handshake. Tickets are validated and discarded unless
 	// remember_tickets stores one into this borrowed session and, when set,
-	// into session_cache. The cache is caller-owned, bounded, and isolated by
-	// server name. 0-RTT stays off unless early_data is set. Certificate checks
-	// are unchanged when the server sends a certificate or does not select the PSK.
-	session:          ^Session,
-	session_cache:    ^Session_Cache,
-	remember_tickets: bool,
+	// into client_session_cache. The cache is caller-owned, bounded, and
+	// isolated by server name (Go's ClientSessionCache). 0-RTT stays off unless
+	// early_data is set. Certificate checks are unchanged when the server sends
+	// a certificate or does not select the PSK.
+	session:              ^Session,
+	client_session_cache: ^Session_Cache,
+	remember_tickets:     bool,
 	// Nil refuses early data. A policy is the only opt-in, and its allow
 	// procedure must accept only replay-safe methods. It is borrowed for the
 	// handshake and must not apply application effects itself.
 	early_data: ^Early_Data_Policy,
-	// Optional immutable identity store, borrowed through handshake completion.
-	client_credentials: ^Credential_Store,
-	// Optional generation pinned by an origin pool, borrowed through handshake.
-	client_credential_lease: ^Credential_Lease,
+	// The client's certificates (Go's Certificates): when the server asks for
+	// one, the first whose key signs with a scheme the server accepts is sent,
+	// else none. Borrowed through handshake completion.
+	certificates: []^Certificate,
+	// Chooses the certificate instead (Go's GetClientCertificate): called with
+	// what the server asked for; nil sends none. get_client_certificate_user is
+	// passed to it.
+	get_client_certificate:      Get_Client_Certificate,
+	get_client_certificate_user: rawptr,
 	// The first flight and the answers accepted for it. The zero value keeps
 	// the TLS_AES_128_GCM_SHA256/X25519 offer with the TLS 1.2 fallback.
 	offer: Client_Offer,
@@ -49,12 +59,12 @@ Config :: struct {
 	// these groups, each sent with its key share. Nil keeps upstream's lists.
 	_cipher_suites: []Cipher_Suite,
 	_groups: []Named_Group,
-	// Debugging options that destroy security, as upstream's client_handshake
-	// takes them: the certificate chain is parsed but not verified (the
+	// Debugging options that destroy security, as Go's InsecureSkipVerify and
+	// KeyLogWriter: the certificate chain is parsed but not verified (the
 	// CertificateVerify signature still is), and the traffic secrets are
 	// written in NSS key log format to a file the connection then closes.
-	unsafe_skip_verify: bool,
-	unsafe_secret_logger: ^os.File,
+	insecure_skip_verify: bool,
+	key_log_writer: ^os.File,
 	// An empty root_cas stays empty instead of loading the platform anchors:
 	// verification then fails for want of an authority.
 	no_system_roots: bool,
@@ -71,7 +81,7 @@ Client_Error :: enum {
 	Invalid_Trust_Root,
 	Invalid_Timeout,
 	Invalid_ALPN,
-	Invalid_Client_Credentials,
+	Invalid_Client_Certificate,
 	Invalid_Offer,
 }
 
@@ -157,13 +167,13 @@ Conn :: struct {
 	// The shared system roots (system_roots_cache), borrowed only when the
 	// caller supplied no roots. Explicit roots are the sole trust set for
 	// that connection.
-	system_roots:                 ^Root_Pool,
+	system_roots:                 ^Cert_Pool,
 	// Everything the connection allocates comes from here: given to `client`.
 	allocator:                    mem.Allocator,
 	tls12:                        TLS12_Client,
 	psk_offered:                  bool,
 	psk_selected:                 bool,
-	// Borrowed from session or session_cache for this handshake. Not owned.
+	// Borrowed from session or client_session_cache for this handshake. Not owned.
 	offered_session:              ^Session,
  session_identity:[32]u8,
  session_roots_identity:[32]u8,
@@ -196,10 +206,9 @@ Conn :: struct {
 
 @(private)
 engine_config_validate :: proc(config: Config) -> Client_Error {
- if config.client_credential_lease!=nil {
-  if config.client_credentials==nil {return .Invalid_Client_Credentials}
-  if _,e:=credential_lease_generation(config.client_credentials,config.client_credential_lease^);e != nil {return .Invalid_Client_Credentials}
- }
+	for cert in config.certificates {
+		if cert == nil do return .Invalid_Client_Certificate
+	}
 	if config.handshake_timeout < 0 {
 		return .Invalid_Timeout
 	}
@@ -220,7 +229,7 @@ engine_config_validate :: proc(config: Config) -> Client_Error {
 	for root in config.root_cas {
 		if root == nil do return .Invalid_Trust_Root
 	}
-	if _, valid := alpn_protocols_size(config.alpn_protocols); !valid {return .Invalid_ALPN}
+	if _, valid := alpn_protocols_size(config.next_protos); !valid {return .Invalid_ALPN}
 	if !config_offer_valid(config) {
 		return .Invalid_Offer
 	}
@@ -250,7 +259,7 @@ engine_client :: proc(
 		return trust_error
 	}
 	// h3 is not a TCP record offer. Reject before any handshake write.
-	if err := alpn_tcp_rejects_h3(settings.alpn_protocols); err != .None {
+	if err := alpn_tcp_rejects_h3(settings.next_protos); err != .None {
 		return err
 	}
 
@@ -267,7 +276,7 @@ engine_client :: proc(
 // Whether the configuration may leave root_cas empty.
 @(private)
 config_roots_optional :: proc(config: Config) -> bool {
-	return config.unsafe_skip_verify || config.no_system_roots
+	return config.insecure_skip_verify || config.no_system_roots
 }
 
 // Uses the Darwin/Unix system anchors for a non-nil empty root list: the
@@ -280,7 +289,7 @@ client_trust :: proc(
 	allocator: mem.Allocator,
 ) -> (
 	settings: Config,
-	roots: ^Root_Pool,
+	roots: ^Cert_Pool,
 	err: Client_Error,
 ) {
 	settings = config
@@ -342,7 +351,7 @@ engine_dial :: proc(
 		return err
 	}
 	// Before any TCP socket. QUIC's h3 token never enters this record stack.
-	if err := alpn_tcp_rejects_h3(settings.alpn_protocols); err != .None {
+	if err := alpn_tcp_rejects_h3(settings.next_protos); err != .None {
 		return err
 	}
 
@@ -557,7 +566,7 @@ engine_async_client :: proc(
 	if underlying.submit == nil || underlying.cancel == nil || executor.schedule == nil do return .Invalid_Transport
 	settings, roots, trust_error := client_trust(config, allocator)
 	if trust_error != .None do return trust_error
-	if err := alpn_tcp_rejects_h3(settings.alpn_protocols); err != .None {
+	if err := alpn_tcp_rejects_h3(settings.next_protos); err != .None {
 		return err
 	}
 	conn^ = {

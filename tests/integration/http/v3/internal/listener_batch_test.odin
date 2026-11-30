@@ -89,12 +89,13 @@ batch_test_remaining :: proc(socket: net.UDP_Socket) -> int {
 @(test)
 h3_listener_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)
@@ -119,12 +120,13 @@ h3_listener_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 @(test)
 h3_listener_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)
@@ -176,12 +178,13 @@ Batch_Release_Probe :: struct {
 @(private)
 batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)
@@ -234,12 +237,13 @@ h3_listener_receive_batch_runs_due_peer_timer_without_input :: proc(t: ^testing.
 @(test)
 h3_listener_receive_batch_yields_after_one_new_peer_admission :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)
@@ -313,12 +317,13 @@ batch_test_fail_setup :: proc(
 @(test)
 h3_listener_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)
@@ -399,12 +404,13 @@ batch_test_fail_live :: proc(
 @(test)
 h3_listener_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)

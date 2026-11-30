@@ -161,12 +161,12 @@ stream_idle_on_a_tcp_stream :: proc(t: ^testing.T) {
 stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
-	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
-	roots := new(async.Root_Pool, allocator)
+	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
-	defer async.root_pool_destroy(roots)
+	assert(async.cert_pool_parse(roots, ROOT, allocator) == nil)
+	defer async.cert_pool_destroy(roots)
 	r: async.Runtime
 	new_runtime(&r)
 	listener, port := loopback_listener()
@@ -181,7 +181,7 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	client.dial = {
 		host = "127.0.0.1",
 		port = port,
-		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots, alpn = ALPN_OFFER},
+		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots, next_protos = ALPN_OFFER},
 	}
 	peer_dial(client, &r)
 
@@ -191,8 +191,8 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	defer free(server, allocator)
 	server.role = .Accept_TLS
 	server.accept = {
-		store = store,
-		alpn  = ALPN_OFFER,
+		certificates = {store},
+		next_protos  = ALPN_OFFER,
 	}
 	server.probe.on, server.probe.skip_fresh = true, true
 	peer_accept(server, &r, accepted)
@@ -212,5 +212,5 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store) == nil)
+	testing.expect(t, async.certificate_destroy(store) == nil)
 }

@@ -1,5 +1,9 @@
-// Immutable, bounded native RSA/P-256 server credential snapshots. No transport or file I/O.
-
+#+private
+/*
+One generation of a Certificate: an immutable, bounded parse of a chain and its
+RSA or P-256 key. No transport or file I/O. Private: a handshake reaches it
+through the lease that pins it (certificate.odin).
+*/
 package tls
 
 import "core:bytes"
@@ -21,28 +25,6 @@ Credential_Limits :: struct {
 	// Zero selects defaults. Nonzero limits may only lower the fixed profile.
 	max_certificates, max_der_bytes, max_chain_pem_bytes: int,
 	max_key_pem_bytes, max_storage_bytes:                 int,
-}
-Credential_Error :: enum {
-	None,
-	Invalid_Limits,
-	Input_Limit,
-	Storage_Limit,
-	Malformed_PEM,
-	Malformed_Certificate,
-	Malformed_Key,
-	Unsupported_Key,
-	Key_Mismatch,
-	Invalid_Handle,
-	Invalid_Index,
-	Leaf_Not_Yet_Valid,
-	Leaf_Expired,
-	Key_Usage,
-	Extended_Key_Usage,
-	Unhandled_Critical,
-	Output_Too_Small,
-	Output_Aliases_Owner,
-	Signing_Failed,
-	Unsupported_Signing_Scheme,
 }
 Credential_Storage_Usage :: struct {
 	retained_bytes, peak_bytes: int,

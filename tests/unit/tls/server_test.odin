@@ -1,5 +1,6 @@
 package tls
 
+import "core:bytes"
 import "core:crypto"
 import "core:crypto/ecdh"
 import "core:crypto/rsa"
@@ -1020,34 +1021,34 @@ server_parameters_policy_and_opaque_preference :: proc(t: ^testing.T) {
 		wire := parameters_test_hello(storage[:], client)
 		id := parameters_test_ready(t, &o, &a, wire)
 		config := Server_Handshake_Parameters_Config {
-			alpn_protocols = []string{"\x00\xff", "h2"},
+			next_protos = []string{"\x00\xff", "h2"},
 		}
 		want: Error
 		if mode == 1 {
-			config.alpn_protocols = []string{"H2", "h2"}
+			config.next_protos = []string{"H2", "h2"}
 		}
 		if mode == 3 {
 			config.require_alpn = true
 			want = .No_Common_Protocol
 		}
 		if mode == 4 {
-			config.alpn_protocols = []string{"http/1.1"}
+			config.next_protos = []string{"http/1.1"}
 			want = .No_Common_Protocol
 		}
 		if mode == 5 {
-			config.alpn_protocols = nil
+			config.next_protos = nil
 		} 	// Explicitly disabled extension support.
 		if mode == 6 {
-			config.alpn_protocols = []string{"h2", "h2"}
+			config.next_protos = []string{"h2", "h2"}
 			want = .Invalid_Config
 		}
 		if mode == 7 {
-			config.alpn_protocols = []string{""}
+			config.next_protos = []string{""}
 			want = .Invalid_Config
 		}
 		if mode == 8 {
 			config.require_alpn = true
-			config.alpn_protocols = nil
+			config.next_protos = nil
 			want = .Invalid_Config
 		}
 		if mode == 9 {
@@ -1128,7 +1129,7 @@ server_parameters_offer_validation_and_config_bounds :: proc(t: ^testing.T) {
 		}
 		for &name, i in list {for &b in buffers[i][:] {b = u8(i + 1)}; name = string(buffers[i][:length])}
 		config := Server_Handshake_Parameters_Config {
-			alpn_protocols = list[:count],
+			next_protos = list[:count],
 		}
 		e := engine_server_handshake_select_parameters(&o, id, config)
 		testing.expect_value(
@@ -1172,7 +1173,7 @@ server_parameters_quic_mode_limits_and_owned_storage :: proc(t: ^testing.T) {
 		id := parameters_test_ready(t, &o, &a, wire)
 		config := Server_Handshake_Parameters_Config {
 			mode                      = .QUIC,
-			alpn_protocols            = []string{string(name[:])},
+			next_protos            = []string{string(name[:])},
 			quic_transport_parameters = local[:n],
 		}
 		if mode == 2 {
@@ -1183,7 +1184,7 @@ server_parameters_quic_mode_limits_and_owned_storage :: proc(t: ^testing.T) {
 			config.quic_transport_parameters = nil
 		}
 		if mode == 7 {
-			config.alpn_protocols = []string{"other"}
+			config.next_protos = []string{"other"}
 		}
 		if mode == 9 {
 			a.fail_at = 2
@@ -1254,7 +1255,7 @@ server_parameters_quic_mode_limits_and_owned_storage :: proc(t: ^testing.T) {
 @(test)
 server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for mode in 0 ..< 8 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -1268,7 +1269,7 @@ server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 			engine_server_handshake_select_parameters(
 				&o,
 				id,
-				{mode = .QUIC, alpn_protocols = []string{"opaque"}, quic_transport_parameters = []u8{9, 8}},
+				{mode = .QUIC, next_protos = []string{"opaque"}, quic_transport_parameters = []u8{9, 8}},
 			),
 			nil,
 		)
@@ -1345,7 +1346,7 @@ server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 		testing.expect_value(t, e, .Invalid_State)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-		ss, _ := credential_store_stats(store)
+		ss, _ := certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
 	}
 }
@@ -1353,7 +1354,7 @@ server_parameters_finished_authentication_and_cleanup :: proc(t: ^testing.T) {
 @(test)
 server_parameters_allocation_faults_and_pending_event_cancel :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for stop in 0 ..< 19 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -1366,7 +1367,7 @@ server_parameters_allocation_faults_and_pending_event_cancel :: proc(t: ^testing
 			engine_server_handshake_select_parameters(
 				&o,
 				id,
-				{mode = .QUIC, alpn_protocols = []string{"h3"}, quic_transport_parameters = []u8{2}},
+				{mode = .QUIC, next_protos = []string{"h3"}, quic_transport_parameters = []u8{2}},
 			),
 			nil,
 		)
@@ -1390,7 +1391,7 @@ server_parameters_allocation_faults_and_pending_event_cancel :: proc(t: ^testing
 		testing.expect_value(t, e, .Invalid_State)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-		ss, _ := credential_store_stats(store)
+		ss, _ := certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
 	}
 	for mode in 0 ..< 5 {
@@ -1415,7 +1416,7 @@ server_parameters_allocation_faults_and_pending_event_cancel :: proc(t: ^testing
 		if mode == 4 {
 			o._next_id = max(u64)
 		}
-		e := engine_server_handshake_select_parameters(&o, id, {alpn_protocols = []string{"h3"}})
+		e := engine_server_handshake_select_parameters(&o, id, {next_protos = []string{"h3"}})
 		// Selecting parameters accepts an existing event, without allocating a
 		// new identity. Exhaustion is detected at the next producer event.
 		testing.expect_value(t, e, nil if mode == 4 else Error(.Allocation_Refused))
@@ -1454,7 +1455,7 @@ server_parameters_maximum_simultaneous_grants :: proc(t: ^testing.T) {
 		engine_server_handshake_select_parameters(
 			&o,
 			id,
-			{mode = .QUIC, alpn_protocols = []string{string(name[:])}, quic_transport_parameters = local[:]},
+			{mode = .QUIC, next_protos = []string{string(name[:])}, quic_transport_parameters = local[:]},
 		),
 		nil,
 	)
@@ -1802,7 +1803,7 @@ server_retry_maximum_grants_and_invalid_p256_point :: proc(t: ^testing.T) {
 	engine_server_handshake_destroy(&o)
 	owner_test_clean(t, &a)
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for mode in 0 ..< 3 {
 		b := Owner_Test_Audit {
 			backing = context.allocator,
@@ -1840,7 +1841,7 @@ server_retry_maximum_grants_and_invalid_p256_point :: proc(t: ^testing.T) {
 		}
 		engine_server_handshake_destroy(&p)
 		owner_test_clean(t, &b)
-		ss, _ := credential_store_stats(store)
+		ss, _ := certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
 	}
 }
@@ -1953,7 +1954,7 @@ server_retry_failure_preserves_last_available_event_identity :: proc(t: ^testing
 			o._next_id = max(u64) - 1
 			a.fail_at = 2
 			engine_server_handshake_peek(&o)
-			credential_store_destroy(&store)
+			certificate_destroy(store)
 		}
 		fatal, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, fatal.kind, .Fatal)
@@ -1965,7 +1966,7 @@ server_retry_failure_preserves_last_available_event_identity :: proc(t: ^testing
 	}
 }
 
-flight_test_store :: proc(t: ^testing.T, large := false, repeat := 1) -> ^Credential_Store {
+flight_test_store :: proc(t: ^testing.T, large := false, repeat := 1) -> ^Certificate {
 	cert := #load("../../tests/testdata/credentials/rsa2048-valid.pem")
 	key := #load("../../tests/testdata/credentials/rsa2048.pem")
 	if large {
@@ -1977,9 +1978,9 @@ flight_test_store :: proc(t: ^testing.T, large := false, repeat := 1) -> ^Creden
 	for i in 0 ..< repeat {copy(chain[i * len(cert):], cert)}
 	c, e := credential_create(chain, key, {}, context.allocator)
 	assert(e == nil)
-	store, se := credential_store_create({}, context.allocator)
+	store, se := certificate_create({}, context.allocator)
 	assert(se == nil)
-	assert(credential_store_replace(store, &c) == nil)
+	assert(certificate_publish(store, &c) == nil)
 	return store
 }
 
@@ -2002,7 +2003,7 @@ flight_test_start :: proc(
 	t: ^testing.T,
 	o: ^Server_Handshake,
 	a: ^Owner_Test_Audit,
-	store: ^Credential_Store,
+	store: ^Certificate,
 	wire: []u8,
 ) {
 	owner_test_ready(t, o, a, wire)
@@ -2019,7 +2020,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 		// Repeated DER intentionally exercises a chain cursor; ancestry/trust
 		// verification belongs to credential publication policy, not this owner.
 		store := flight_test_store(t, large, 3)
-		defer credential_store_destroy(&store)
+		defer certificate_destroy(store)
 		a := Owner_Test_Audit {
 			backing = context.allocator,
 		}
@@ -2113,9 +2114,9 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 			// chunk/signature still succeeds under the same live lease. The
 			// lease is returned once the flight is done and Finished is awaited.
 			if events == 0 {
-				testing.expect_value(t, credential_store_close(store), nil)
+				testing.expect_value(t, certificate_close(store), nil)
 			}
-			stats, _ := credential_store_stats(store)
+			stats, _ := certificate_stats(store)
 			testing.expect_value(t, stats.active_leases, 0 if o._phase == .Await_Client_Finished else 1)
 		}
 		testing.expect_value(t, secret_index, 4)
@@ -2128,7 +2129,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 		testing.expect(t, mem.check_zero_ptr(&o._flight.application, size_of(o._flight.application)))
 		// The store was closed, so releasing the last lease destroys the
 		// retired generation.
-		ss, _ := credential_store_stats(store)
+		ss, _ := certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
 		testing.expect_value(t, ss.generations, 0)
 		// Decode concatenated test output independently of producer stages.
@@ -2182,7 +2183,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 		)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-		ss, _ = credential_store_stats(store)
+		ss, _ = certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
 		testing.expect_value(t, ss.generations, 0)
 	}
@@ -2191,7 +2192,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 @(test)
 server_flight_admission_rejections :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for mode in 0 ..< 5 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -2216,12 +2217,12 @@ server_flight_admission_rejections :: proc(t: ^testing.T) {
 		}
 		e := engine_server_handshake_start_flight(&o, s, now)
 		// The credential or its store refused, with its own cause.
-		_, credential := e.(Credential_Error)
-		_, refused := e.(Credential_Store_Error)
+		_, credential := e.(Certificate_Error)
+		_, refused := e.(Certificate_Error)
 		testing.expectf(t, e == .Unsupported_Offer || credential || refused, "mode %d: %v", mode, e)
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal)
-		stats, _ := credential_store_stats(store)
+		stats, _ := certificate_stats(store)
 		testing.expect_value(t, stats.active_leases, 0)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
@@ -2242,7 +2243,7 @@ server_flight_admission_rejections :: proc(t: ^testing.T) {
 @(test)
 server_flight_abort_each_event_and_allocation_failure :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for stop in 0 ..< 16 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -2261,7 +2262,7 @@ server_flight_abort_each_event_and_allocation_failure :: proc(t: ^testing.T) {
 		event, _ := engine_server_handshake_peek(&o)
 		engine_server_handshake_abort(&o)
 		testing.expect_value(t, engine_server_handshake_accept(&o, event.id), .Invalid_Event)
-		stats, _ := credential_store_stats(store)
+		stats, _ := certificate_stats(store)
 		testing.expect_value(t, stats.active_leases, 0)
 		testing.expect(t, mem.check_zero_ptr(&o._flight, size_of(o._flight)))
 		engine_server_handshake_destroy(&o)
@@ -2287,7 +2288,7 @@ server_flight_abort_each_event_and_allocation_failure :: proc(t: ^testing.T) {
 		}
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal if mode != 3 else .None)
-		stats, _ := credential_store_stats(store)
+		stats, _ := certificate_stats(store)
 		testing.expect_value(t, stats.active_leases, 0)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
@@ -2297,7 +2298,7 @@ server_flight_abort_each_event_and_allocation_failure :: proc(t: ^testing.T) {
 @(test)
 server_flight_rejects_zero_share_and_signing_failure :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for bad_share in ([]bool{true, false}) {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -2316,12 +2317,12 @@ server_flight_rejects_zero_share_and_signing_failure :: proc(t: ^testing.T) {
 			}
 			// Simulate a lost lease at the signing boundary (internal fault
 			// injection only). It must terminate without bytes or success.
-			assert(credential_store_release(store, &o._flight.lease) == nil)
+			assert(certificate_release(store, &o._flight.lease) == nil)
 		}
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal)
 		testing.expect_value(t, event.error, .Malformed_Message if bad_share else .Invalid_Lease)
-		stats, _ := credential_store_stats(store)
+		stats, _ := certificate_stats(store)
 		testing.expect_value(t, stats.active_leases, 0)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
@@ -2334,7 +2335,7 @@ finished_test_start :: proc(
 	t: ^testing.T,
 	o: ^Server_Handshake,
 	a: ^Owner_Test_Audit,
-	store: ^Credential_Store,
+	store: ^Certificate,
 ) -> (
 	wire: [36]u8,
 ) {
@@ -2375,7 +2376,7 @@ finished_test_erased :: proc(
 	t: ^testing.T,
 	o: ^Server_Handshake,
 	a: ^Owner_Test_Audit,
-	store: ^Credential_Store,
+	store: ^Certificate,
 ) {
 	owner_test_clean(t, a)
 	testing.expect(t, mem.check_zero_ptr(&o._flight, size_of(o._flight)))
@@ -2384,14 +2385,14 @@ finished_test_erased :: proc(
 	testing.expect(t, o._input == nil && o._output == nil && o._received == 0 && o._message_size == 0)
 	stats, _ := engine_server_handshake_stats(o)
 	testing.expect_value(t, stats.live_bytes, 0)
-	ss, _ := credential_store_stats(store)
+	ss, _ := certificate_stats(store)
 	testing.expect_value(t, ss.active_leases, 0)
 }
 
 @(test)
 server_finished_every_split_and_single_completion :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for split in 0 ..= 37 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -2458,7 +2459,7 @@ server_finished_every_split_and_single_completion :: proc(t: ^testing.T) {
 @(test)
 server_finished_malformed_mac_transcript_suffix_and_exhaustion :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for mode in 0 ..< 40 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -2513,7 +2514,7 @@ server_finished_malformed_mac_transcript_suffix_and_exhaustion :: proc(t: ^testi
 @(test)
 server_finished_wrong_level_partial_cancel_and_pending_complete_teardown :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 	for stop in 0 ..= 36 {
 		for mode in 0 ..< 4 {
 			a := Owner_Test_Audit {
@@ -2552,12 +2553,12 @@ server_finished_binds_the_credential_generation_without_holding_it :: proc(t: ^t
 		}
 		o: Server_Handshake
 		wire := finished_test_start(t, &o, &a, store)
-		ss, _ := credential_store_stats(store)
+		ss, _ := certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
 		// The signed flight no longer pins the generation: host retirement
 		// frees it while the handshake awaits the client's Finished.
-		testing.expect_value(t, credential_store_close(store), nil)
-		ss, _ = credential_store_stats(store)
+		testing.expect_value(t, certificate_close(store), nil)
+		ss, _ = certificate_stats(store)
 		testing.expect_value(t, ss.generations, 0)
 		if mode < 2 {
 			if mode == 1 {
@@ -2573,14 +2574,14 @@ server_finished_binds_the_credential_generation_without_holding_it :: proc(t: ^t
 			_, _, e := engine_server_handshake_feed(&o, .Initial, wire[:])
 			testing.expect_value(t, e, .Wrong_Level)
 		}
-		ss, _ = credential_store_stats(store)
+		ss, _ = certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
 		testing.expect_value(t, ss.generations, 0)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-		ss, _ = credential_store_stats(store)
+		ss, _ = certificate_stats(store)
 		testing.expect_value(t, ss.active_leases, 0)
-		credential_store_destroy(&store)
+		certificate_destroy(store)
 	}
 }
 
@@ -2592,16 +2593,16 @@ server_handshake_returns_the_lease_before_client_finished :: proc(t: ^testing.T)
 	key := #load("../../tests/testdata/credentials/rsa2048.pem")
 	c, ce := credential_create(cert, key, {}, context.allocator)
 	assert(ce == nil)
-	store, se := credential_store_create({max_leases = 1}, context.allocator)
+	store, se := certificate_create({max_leases = 1}, context.allocator)
 	assert(se == nil)
-	assert(credential_store_replace(store, &c) == nil)
+	assert(certificate_publish(store, &c) == nil)
 	a1 := Owner_Test_Audit {
 		backing = context.allocator,
 	}
 	o1: Server_Handshake
 	_ = finished_test_start(t, &o1, &a1, store)
 	testing.expect_value(t, o1._phase, .Await_Client_Finished)
-	ss, _ := credential_store_stats(store)
+	ss, _ := certificate_stats(store)
 	testing.expect_value(t, ss.active_leases, 0)
 
 	storage: [1024]u8
@@ -2616,16 +2617,16 @@ server_handshake_returns_the_lease_before_client_finished :: proc(t: ^testing.T)
 		engine_server_handshake_start_flight(&o2, store, time.from_nanoseconds(1790000000 * 1000000000)),
 		nil,
 	)
-	ss, _ = credential_store_stats(store)
+	ss, _ = certificate_stats(store)
 	testing.expect_value(t, ss.active_leases, 1)
 
 	engine_server_handshake_destroy(&o2)
 	owner_test_clean(t, &a2)
 	engine_server_handshake_destroy(&o1)
 	owner_test_clean(t, &a1)
-	ss, _ = credential_store_stats(store)
+	ss, _ = certificate_stats(store)
 	testing.expect_value(t, ss.active_leases, 0)
-	credential_store_destroy(&store)
+	certificate_destroy(store)
 }
 
 @(test)
@@ -2683,7 +2684,7 @@ server_tickets_authenticated_rotation_expiry_and_revocation :: proc(t: ^testing.
 // Drives a real full handshake through ticket issuance; no synthetic success or
 // caller-installed PSK can manufacture the ticket used in the next handshake.
 @(private)
-ticket_test_issue :: proc(t: ^testing.T, identity: ^Credential_Store, config: Server_Handshake_Config) -> Session {
+ticket_test_issue :: proc(t: ^testing.T, identity: ^Certificate, config: Server_Handshake_Config) -> Session {
 	owner: Server_Handshake
 	assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
 	defer engine_server_handshake_destroy(&owner)
@@ -2732,7 +2733,7 @@ ticket_test_issue :: proc(t: ^testing.T, identity: ^Credential_Store, config: Se
 @(test)
 server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
-	defer credential_store_destroy(&identity)
+	defer certificate_destroy(identity)
 	for mode in 0 ..< 10 {
 		keys: Server_Ticket_Keys
 		assert(engine_server_ticket_keys_init(&keys, time.Hour) == .None)
@@ -2782,16 +2783,16 @@ server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 				#load("../../tests/testdata/mtls/server-key.pem"),
 				{},
 				context.allocator,
-			); assert(ce == nil); assert(credential_store_replace(identity, &replacement) == nil)
+			); assert(ce == nil); assert(certificate_publish(identity, &replacement) == nil)
 		}
-		roots: Root_Pool
-		defer root_pool_destroy(&roots)
+		roots: Cert_Pool
+		defer cert_pool_destroy(&roots)
 		policy: Client_Auth_Config
 		if mode == 9 {
-			assert(engine_root_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")) == nil)
+			assert(engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")) == nil)
 			policy = {
-				mode  = .Require,
-				roots = roots.roots[:roots.count],
+				client_auth  = .Require_And_Verify_Client_Cert,
+				client_cas = roots.roots[:roots.count],
 			}
 			owner._config.client_auth = &policy
 		}
@@ -2822,7 +2823,7 @@ server_test_client_secret :: proc(owner: ^Server_Handshake) -> (secret: [32]u8) 
 @(test)
 server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) {
 	for mode in 0 ..< 4 {
-		store: ^Credential_Store
+		store: ^Certificate
 		if mode == 1 {
 			store = flight_test_store(t)
 		} else {
@@ -2833,11 +2834,11 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 				context.allocator,
 			); assert(e == nil)
 			var_error: Error
-			store, var_error = credential_store_create({}, context.allocator)
+			store, var_error = certificate_create({}, context.allocator)
 			assert(var_error == nil)
-			assert(credential_store_replace(store, &c) == nil)
+			assert(certificate_publish(store, &c) == nil)
 		}
-		defer credential_store_destroy(&store)
+		defer certificate_destroy(store)
 		share := hello_test_share()
 		base := hello_test_extensions(share[:])
 		base[2].data = []u8{0, 2, 4, 3}
@@ -2879,12 +2880,12 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 			}
 			testing.expect(t, saw_verify)
 			testing.expect_value(t, o._phase, .Await_Client_Finished)
-			snap, _ := credential_store_stats(store)
+			snap, _ := certificate_stats(store)
 			testing.expect_value(t, snap.active_leases, 0)
 		}
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-		snap, _ := credential_store_stats(store)
+		snap, _ := certificate_stats(store)
 		testing.expect_value(t, snap.active_leases, 0)
 	}
 }
@@ -2917,10 +2918,10 @@ server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
 		metadata, me := credential_certificate_algorithms(credential, 0)
 		testing.expect_value(t, me, nil)
 		testing.expect_value(t, metadata.signature, .RSA_PSS)
-		store, se := credential_store_create({}, context.allocator)
+		store, se := certificate_create({}, context.allocator)
 		assert(se == nil)
-		defer credential_store_destroy(&store)
-		assert(credential_store_replace(store, &credential) == nil)
+		defer certificate_destroy(store)
+		assert(certificate_publish(store, &credential) == nil)
 		share := hello_test_share()
 		base := hello_test_extensions(share[:])
 		base[2].data = []u8{0, 4, 8, 4, 4, 3}
@@ -2946,11 +2947,11 @@ server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
 		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
 		good := mode == 0 || mode == 1 || mode == 7
 		testing.expect_value(t, e, nil if good else Error(.Unsupported_Offer))
-		before, _ := credential_store_stats(store)
+		before, _ := certificate_stats(store)
 		testing.expect_value(t, before.active_leases, 1 if good else 0)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-		after, _ := credential_store_stats(store)
+		after, _ := certificate_stats(store)
 		testing.expect_value(t, after.active_leases, 0)
 	}
 }
@@ -2959,7 +2960,7 @@ server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
 server_flight_signing_cost :: proc(t: ^testing.T) {
 	for large in ([]bool{false, true}) {
 		store := flight_test_store(t, large)
-		lease, e := credential_store_acquire(store)
+		lease, e := certificate_acquire(store)
 		assert(e == nil)
 		before, after: posix.rusage
 		assert(posix.getrusage(.SELF, &before) == {})
@@ -2970,7 +2971,7 @@ server_flight_signing_cost :: proc(t: ^testing.T) {
 			digest[0] = 153
 			prior := context.allocator
 			context.allocator = mem.panic_allocator()
-			n, se := credential_store_sign_digest_pss_sha256(store, lease, digest, output[:])
+			n, se := certificate_test_sign_digest_pss_sha256(store, lease, digest, output[:])
 			context.allocator = prior
 			testing.expect(t, se == nil && n == (512 if large else 256))
 		}
@@ -2989,7 +2990,222 @@ server_flight_signing_cost :: proc(t: ^testing.T) {
 			system,
 			elapsed,
 		)
-		assert(credential_store_release(store, &lease) == nil)
-		assert(credential_store_destroy(&store) == nil)
+		assert(certificate_release(store, &lease) == nil)
+		assert(certificate_destroy(store) == nil)
+	}
+}
+
+// A ClientHello naming server (SNI, none when empty) and offering protos (ALPN).
+select_test_hello :: proc(dst: []u8, server: string, protos: []string) -> []u8 {
+	share := hello_test_share()
+	base := hello_test_extensions(share[:])
+	extensions: [8]Hello_Test_Extension
+	copy(extensions[:], base[:])
+	// The chain's signatures: RSA PKCS#1 SHA-256, as flight_test_hello.
+	signatures := [4]u8{0, 2, 4, 1}
+	extensions[len(base)] = {50, signatures[:]}
+	count := len(base) + 1
+	name: [300]u8
+	if server != "" {
+		n := len(server)
+		name[0], name[1] = u8((n + 3) >> 8), u8(n + 3)
+		name[2] = 0
+		name[3], name[4] = u8(n >> 8), u8(n)
+		copy(name[5:], server)
+		extensions[count] = {0, name[:5 + n]}
+		count += 1
+	}
+	alpn: [300]u8
+	if len(protos) > 0 {
+		at := 2
+		for p in protos {
+			alpn[at] = u8(len(p))
+			copy(alpn[at + 1:], p)
+			at += 1 + len(p)
+		}
+		alpn[0], alpn[1] = u8((at - 2) >> 8), u8(at - 2)
+		extensions[count] = {16, alpn[:at]}
+		count += 1
+	}
+	return hello_test_wire(dst, extensions[:count])
+}
+
+select_test_certificate :: proc(chain, key: []u8) -> ^Certificate {
+	cert, error := certificate_from_pem(chain, key)
+	assert(error == nil)
+	return cert
+}
+
+// Runs the flight that start_flight queued and returns whether its
+// Certificate message carries the leaf of cert.
+select_test_served :: proc(t: ^testing.T, o: ^Server_Handshake, cert: ^Certificate) -> bool {
+	leaf, de := certificate_der(cert, 0)
+	assert(de == nil)
+	defer delete(leaf)
+	sent: [dynamic]u8
+	defer delete(sent)
+	for _ in 0 ..< 100 {
+		event, _ := engine_server_handshake_peek(o)
+		if event.kind == .None || event.kind == .Fatal {
+			break
+		}
+		if event.kind == .Handshake_Bytes {
+			append(&sent, ..event.bytes)
+		}
+		testing.expect_value(t, engine_server_handshake_accept(o, event.id), nil)
+	}
+	return o._phase == .Await_Client_Finished && bytes.contains(sent[:], leaf)
+}
+
+// Two certificates: the one whose leaf names the server the client asks for
+// is served; with no match, or no name, the first (Go's getCertificate).
+@(test)
+server_selects_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
+	// synthetic.invalid and second.invalid.
+	synthetic := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(synthetic)
+	// localhost.
+	localhost := select_test_certificate(
+		#load("../../tests/testdata/mtls/server.pem"),
+		#load("../../tests/testdata/mtls/server-key.pem"),
+	)
+	defer certificate_destroy(localhost)
+	certificates := []^Certificate{synthetic, localhost}
+	cases := [?]struct {
+		name:     string,
+		expected: ^Certificate,
+	}{{"localhost", localhost}, {"second.invalid", synthetic}, {"other.example", synthetic}, {"", synthetic}}
+	for c in cases {
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		storage: [1024]u8
+		owner_test_ready(t, &o, &a, select_test_hello(storage[:], c.name, nil))
+		selected := server_handshake_select_certificate(&o, certificates, nil, nil)
+		testing.expectf(t, selected == c.expected, "%q", c.name)
+		testing.expect_value(t, engine_server_handshake_start_flight(&o, selected, time.from_nanoseconds(1790000000 * 1000000000)), nil)
+		testing.expectf(t, select_test_served(t, &o, c.expected), "%q", c.name)
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+	}
+
+	// One certificate is served whatever the client asks for.
+	a := Owner_Test_Audit {
+		backing = context.allocator,
+	}
+	o: Server_Handshake
+	storage: [1024]u8
+	owner_test_ready(t, &o, &a, select_test_hello(storage[:], "localhost", nil))
+	testing.expect(t, server_handshake_select_certificate(&o, certificates[:1], nil, nil) == synthetic)
+	engine_server_handshake_destroy(&o)
+	owner_test_clean(t, &a)
+}
+
+Select_Test_Chooser :: struct {
+	calls:       int,
+	server_name: [64]u8,
+	name_size:   int,
+	protos:      [4][16]u8,
+	proto_sizes: [4]int,
+	proto_count: int,
+	schemes:     int,
+	answer:      ^Certificate,
+}
+
+select_test_get_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
+	chooser := cast(^Select_Test_Chooser)user
+	chooser.calls += 1
+	chooser.name_size = copy(chooser.server_name[:], hello.server_name)
+	chooser.proto_count = min(len(hello.supported_protos), len(chooser.protos))
+	for i in 0 ..< chooser.proto_count {
+		chooser.proto_sizes[i] = copy(chooser.protos[i][:], hello.supported_protos[i])
+	}
+	chooser.schemes = len(hello.signature_schemes)
+	return chooser.answer
+}
+
+// get_certificate is called with the ClientHello and what it returns is
+// served; nil falls back to the certificates, and with none the handshake
+// fails with No_Certificate.
+@(test)
+server_get_certificate_chooses_from_the_client_hello :: proc(t: ^testing.T) {
+	synthetic := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(synthetic)
+	localhost := select_test_certificate(
+		#load("../../tests/testdata/mtls/server.pem"),
+		#load("../../tests/testdata/mtls/server-key.pem"),
+	)
+	defer certificate_destroy(localhost)
+	now := time.from_nanoseconds(1790000000 * 1000000000)
+
+	// The callback's choice is served, over the configured certificate.
+	{
+		chooser := Select_Test_Chooser {
+			answer = localhost,
+		}
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		storage: [1024]u8
+		owner_test_ready(t, &o, &a, select_test_hello(storage[:], "other.example", {"h2", "http/1.1"}))
+		selected := server_handshake_select_certificate(&o, {synthetic}, select_test_get_certificate, &chooser)
+		testing.expect(t, selected == localhost)
+		testing.expect_value(t, chooser.calls, 1)
+		testing.expect_value(t, string(chooser.server_name[:chooser.name_size]), "other.example")
+		testing.expect_value(t, chooser.proto_count, 2)
+		testing.expect_value(t, string(chooser.protos[0][:chooser.proto_sizes[0]]), "h2")
+		testing.expect_value(t, string(chooser.protos[1][:chooser.proto_sizes[1]]), "http/1.1")
+		testing.expect_value(t, chooser.schemes, len(hello_test_signatures) / 2 - 1)
+		testing.expect_value(t, engine_server_handshake_start_flight(&o, selected, now), nil)
+		testing.expect(t, select_test_served(t, &o, localhost))
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+	}
+
+	// Nil falls back to the certificates; a ClientHello without a name does
+	// not call it while there are certificates.
+	for name in ([]string{"other.example", ""}) {
+		chooser: Select_Test_Chooser
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		storage: [1024]u8
+		owner_test_ready(t, &o, &a, select_test_hello(storage[:], name, nil))
+		selected := server_handshake_select_certificate(&o, {synthetic}, select_test_get_certificate, &chooser)
+		testing.expect(t, selected == synthetic)
+		testing.expect_value(t, chooser.calls, 1 if name != "" else 0)
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+	}
+
+	// Nil with no certificates: the handshake fails, saying so.
+	{
+		chooser: Select_Test_Chooser
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		storage: [1024]u8
+		owner_test_ready(t, &o, &a, select_test_hello(storage[:], "", nil))
+		selected := server_handshake_select_certificate(&o, nil, select_test_get_certificate, &chooser)
+		testing.expect(t, selected == nil)
+		testing.expect_value(t, chooser.calls, 1)
+		e := engine_server_handshake_start_flight(&o, selected, now)
+		testing.expect_value(t, e, Certificate_Error.No_Certificate)
+		testing.expect_value(t, server_handshake_error(e), Certificate_Error.No_Certificate)
+		event, _ := engine_server_handshake_peek(&o)
+		testing.expect_value(t, event.kind, .Fatal)
+		testing.expect_value(t, event.error, Certificate_Error.No_Certificate)
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
 	}
 }

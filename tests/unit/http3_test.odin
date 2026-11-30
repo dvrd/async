@@ -11,10 +11,11 @@ import http3 "http/v3"
 // capsule would refuse is refused before binding.
 @(test)
 h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
-	store := (^Credential_Store)(uintptr(8))
+	store := (^Certificate)(uintptr(8))
+	certs := []^Certificate{store}
 	endpoint := net.Endpoint{net.IP4_Loopback, 0}
-	live, valid := h3_listen_config_resolve({endpoint = endpoint, credentials = store})
-	testing.expect(t, valid, "endpoint and credentials suffice")
+	live, valid := h3_listen_config_resolve({endpoint = endpoint, certificates = certs})
+	testing.expect(t, valid, "endpoint and certificates suffice")
 	want := http3.listener_config_default()
 	testing.expect_value(t, live.max_connections, want.max_connections)
 	testing.expect_value(t, live.max_request_fields, want.max_request_fields)
@@ -31,13 +32,13 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, live.receive_buffer_bytes, 0)
 	testing.expect_value(t, http3.listener_receive_buffer(live), H3_DEFAULT_RECEIVE_BUFFER_BYTES)
 	testing.expect_value(t, H3_DEFAULT_RECEIVE_BUFFER_BYTES, 4 * 1024 * 1024)
-	testing.expect(t, live.endpoint == endpoint && live.credentials == store)
+	testing.expect(t, live.endpoint == endpoint && len(live.certificates) == 1 && live.certificates[0] == store)
 	testing.expect(t, live.on_request == nil && live.early_request_policy == nil, "the facade installs its callbacks at begin")
 
 	live, valid = h3_listen_config_resolve(
 		{
 			endpoint = endpoint,
-			credentials = store,
+			certificates = certs,
 			idle = {timeout = 5 * time.Second},
 			handshake_timeout = 2 * time.Second,
 			request_timeout = 3 * time.Second,
@@ -66,25 +67,25 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, live.max_connections == 8 && live.max_connections_per_address == 2 && live.retry_above == 4)
 	testing.expect(t, live.max_request_body == 1 << 20 && live.max_request_fields == 64 && live.max_request_field_bytes == 8192)
 	testing.expect(t, live.qpack.table_capacity == 4096 && live.ecn && live.enable_connect_protocol)
-	live, valid = h3_listen_config_resolve({endpoint = endpoint, credentials = store, receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF})
+	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF})
 	testing.expect(t, valid, "the receive buffer left to the system")
 	testing.expect_value(t, http3.listener_receive_buffer(live), 0)
 
 	for bad in ([]H3_Listener_Config {
 			{endpoint = endpoint},
-			{credentials = store},
-			{endpoint = endpoint, credentials = store, max_connections = 257},
-			{endpoint = endpoint, credentials = store, max_connections = -1},
-			{endpoint = endpoint, credentials = store, request_timeout = -time.Second},
-			{endpoint = endpoint, credentials = store, handshake_timeout = -time.Second},
-			{endpoint = endpoint, credentials = store, max_request_body_bytes = -1},
-			{endpoint = endpoint, credentials = store, max_request_body_bytes = http.MAX_BODY_SIZE + 1},
-			{endpoint = endpoint, credentials = store, max_request_fields = 1000},
-			{endpoint = endpoint, credentials = store, idle = {timeout = time.Second, disable = true}},
-			{endpoint = {net.IP4_Loopback, 70000}, credentials = store},
-			{endpoint = endpoint, credentials = store, receive_buffer_bytes = -2},
-			{endpoint = endpoint, credentials = store, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
-			{endpoint = endpoint, credentials = store, response_rate_grace = -time.Second},
+			{certificates = certs},
+			{endpoint = endpoint, certificates = certs, max_connections = 257},
+			{endpoint = endpoint, certificates = certs, max_connections = -1},
+			{endpoint = endpoint, certificates = certs, request_timeout = -time.Second},
+			{endpoint = endpoint, certificates = certs, handshake_timeout = -time.Second},
+			{endpoint = endpoint, certificates = certs, max_request_body_bytes = -1},
+			{endpoint = endpoint, certificates = certs, max_request_body_bytes = http.MAX_BODY_SIZE + 1},
+			{endpoint = endpoint, certificates = certs, max_request_fields = 1000},
+			{endpoint = endpoint, certificates = certs, idle = {timeout = time.Second, disable = true}},
+			{endpoint = {net.IP4_Loopback, 70000}, certificates = certs},
+			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = -2},
+			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
+			{endpoint = endpoint, certificates = certs, response_rate_grace = -time.Second},
 		}) {
 		_, refused := h3_listen_config_resolve(bad)
 		testing.expectf(t, !refused, "refused: %v", bad)

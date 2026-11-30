@@ -7,11 +7,18 @@ import "core:testing"
 import "core:time"
 import async "shared:async"
 
+// Serves the certificate get_certificate_user points at, as a host's
+// GetCertificate would choose one: a config a helper builds borrows no slice
+// that ends with the helper.
+e2e_certificate :: proc(hello: ^async.Client_Hello_Info, user: rawptr) -> ^async.Certificate {
+	return cast(^async.Certificate)user
+}
+
 @(test)
 accept_tls_negotiates_h2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
-	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
 	r: async.Runtime
 	new_runtime(&r)
@@ -21,8 +28,8 @@ accept_tls_negotiates_h2 :: proc(t: ^testing.T) {
 	defer free(server, allocator)
 	server.role = .Accept_TLS
 	server.accept = {
-		store = store,
-		alpn  = ALPN_OFFER,
+		certificates = {store},
+		next_protos  = ALPN_OFFER,
 	}
 	peer_accept(server, &r, accepted)
 
@@ -39,7 +46,7 @@ accept_tls_negotiates_h2 :: proc(t: ^testing.T) {
 	peer_expect_no_error(t, "server", server)
 	testing.expect(t, server.quiescent_at_done)
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store) == nil)
+	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
 @(test)
@@ -89,7 +96,7 @@ accept_tcp_echo :: proc(t: ^testing.T) {
 accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
-	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
 	r: async.Runtime
 	new_runtime(&r)
@@ -100,8 +107,8 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	defer free(server, allocator)
 	server.role = .Accept_TLS
 	server.accept = {
-		store             = store,
-		alpn              = ALPN_OFFER,
+		certificates             = {store},
+		next_protos              = ALPN_OFFER,
 		handshake_timeout = 150 * time.Millisecond,
 	}
 	start := time.tick_now()
@@ -116,7 +123,7 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.expect(t, server.quiescent_at_done)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store) == nil)
+	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
 // The client connects and says nothing, so the handshake waits. Cancelling the
@@ -126,7 +133,7 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
-	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
 	r: async.Runtime
 	new_runtime(&r)
@@ -137,8 +144,8 @@ accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	defer free(server, allocator)
 	server.role = .Accept_TLS
 	server.accept = {
-		store = store,
-		alpn  = ALPN_OFFER,
+		certificates = {store},
+		next_protos  = ALPN_OFFER,
 	}
 	peer_accept(server, &r, accepted)
 
@@ -157,5 +164,142 @@ accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 0)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store) == nil)
+	testing.expect(t, async.certificate_destroy(store) == nil)
+}
+
+ACCEPT_LOCALHOST_CERT :: #load("../../testdata/mtls/server.pem")
+ACCEPT_LOCALHOST_KEY :: #load("../../testdata/mtls/server-key.pem")
+ACCEPT_LOCALHOST_ROOT :: #load("../../testdata/mtls/root.pem")
+
+// One dial of server_name, trusting root, against a server Stream with
+// config: the two peers when both have finished.
+accept_tls_case :: proc(
+	t: ^testing.T,
+	config: async.Accept_TLS_Config,
+	server_name: string,
+	root: []u8,
+) -> (
+	client, server: ^Peer,
+) {
+	allocator := runtime.heap_allocator()
+	roots := new(async.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	assert(async.cert_pool_parse(roots, root, allocator) == nil)
+	defer async.cert_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	payload: [ECHO_BYTES]u8
+	test_payload(payload[:])
+	client = new(Peer, allocator)
+	client.client, client.payload = true, payload[:]
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = server_name, root_cas = roots},
+	}
+	peer_dial(client, &r)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	server = new(Peer, allocator)
+	server.role = .Accept_TLS
+	server.accept = config
+	peer_accept(server, &r, accepted)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	end_runtime(t, &r)
+	return
+}
+
+// Two certificates: each client gets the one whose leaf names the server it
+// asked for (SNI), and a client that names none gets the first. Each dial
+// trusts only the root of the certificate it must get.
+@(test)
+accept_tls_serves_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	// localhost and 127.0.0.1, under the mTLS root.
+	localhost, localhost_error := async.certificate_from_pem(ACCEPT_LOCALHOST_CERT, ACCEPT_LOCALHOST_KEY, allocator)
+	assert(localhost_error == nil)
+	// synthetic.invalid, under ROOT.
+	synthetic, synthetic_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(synthetic_error == nil)
+	certificates := [2]^async.Certificate{localhost, synthetic}
+	cases := [?]struct {
+		server_name: string,
+		root:        []u8,
+	} {
+		{SERVER_NAME, ROOT},
+		{"localhost", ACCEPT_LOCALHOST_ROOT},
+		// An address is sent without SNI: the first certificate.
+		{"127.0.0.1", ACCEPT_LOCALHOST_ROOT},
+	}
+	for c in cases {
+		client, server := accept_tls_case(t, {certificates = certificates[:]}, c.server_name, c.root)
+		peer_expect_no_error(t, c.server_name, client)
+		peer_expect_no_error(t, c.server_name, server)
+		testing.expectf(t, client.received == ECHO_BYTES, "%s: the echo came back", c.server_name)
+		free(client, allocator)
+		free(server, allocator)
+	}
+	testing.expect(t, async.certificate_destroy(localhost) == nil)
+	testing.expect(t, async.certificate_destroy(synthetic) == nil)
+}
+
+Accept_Chooser :: struct {
+	cert:        ^async.Certificate,
+	calls:       int,
+	server_name: [64]u8,
+	name_size:   int,
+}
+
+accept_choose :: proc(hello: ^async.Client_Hello_Info, user: rawptr) -> ^async.Certificate {
+	chooser := cast(^Accept_Chooser)user
+	chooser.calls += 1
+	chooser.name_size = copy(chooser.server_name[:], hello.server_name)
+	return chooser.cert
+}
+
+// get_certificate sees the ClientHello and what it returns is served; nil,
+// with no certificates to fall back to, fails the handshake with
+// Certificate_Error.No_Certificate.
+@(test)
+accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	localhost, localhost_error := async.certificate_from_pem(ACCEPT_LOCALHOST_CERT, ACCEPT_LOCALHOST_KEY, allocator)
+	assert(localhost_error == nil)
+
+	chooser := Accept_Chooser {
+		cert = localhost,
+	}
+	config := async.Accept_TLS_Config {
+		get_certificate      = accept_choose,
+		get_certificate_user = &chooser,
+	}
+	client, server := accept_tls_case(t, config, "localhost", ACCEPT_LOCALHOST_ROOT)
+	peer_expect_no_error(t, "client", client)
+	peer_expect_no_error(t, "server", server)
+	testing.expect_value(t, chooser.calls, 1)
+	testing.expect_value(t, string(chooser.server_name[:chooser.name_size]), "localhost")
+	free(client, allocator)
+	free(server, allocator)
+
+	chooser = {}
+	client, server = accept_tls_case(t, config, "localhost", ACCEPT_LOCALHOST_ROOT)
+	testing.expect_value(t, chooser.calls, 1)
+	testing.expect(t, client.error.kind != .None, "the client's handshake fails")
+	testing.expect(t, server.error.kind != .None, "the server's handshake fails")
+	testing.expectf(
+		t,
+		server.tls_error == async.Certificate_Error.No_Certificate,
+		"stream_failure(server).tls: %v",
+		server.tls_error,
+	)
+	free(client, allocator)
+	free(server, allocator)
+	testing.expect(t, async.certificate_destroy(localhost) == nil)
 }

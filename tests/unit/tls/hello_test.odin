@@ -172,7 +172,7 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, engine_config_validate(base), .None)
 	h3_config := base
-	h3_config.alpn_protocols = h3[:]
+	h3_config.next_protos = h3[:]
 	testing.expect_value(t, engine_config_validate(h3_config), .None)
 
 	probe: ALPN_Bind_Probe
@@ -190,21 +190,21 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 
 	mixed := [2]string{"http/1.1", "h3"}
 	mixed_config := base
-	mixed_config.alpn_protocols = mixed[:]
+	mixed_config.next_protos = mixed[:]
 	testing.expect_value(t, engine_client(conn, transport, mixed_config), .Invalid_ALPN)
 	testing.expect_value(t, probe.writes, 0)
 
 	h2 := [2]string{"http/1.1", "h2"}
 	h2_config := base
-	h2_config.alpn_protocols = h2[:]
+	h2_config.next_protos = h2[:]
 	testing.expect_value(t, engine_client(conn, transport, h2_config), .None)
 	testing.expect_value(t, probe.writes, 0)
-	testing.expect_value(t, len(conn.config.alpn_protocols), 2)
-	testing.expect_value(t, conn.config.alpn_protocols[0], ALPN_HTTP11)
-	testing.expect_value(t, conn.config.alpn_protocols[1], ALPN_H2)
+	testing.expect_value(t, len(conn.config.next_protos), 2)
+	testing.expect_value(t, conn.config.next_protos[0], ALPN_HTTP11)
+	testing.expect_value(t, conn.config.next_protos[1], ALPN_H2)
 	conn^ = {}
 	testing.expect_value(t, engine_client(conn, transport, base), .None)
-	testing.expect_value(t, len(conn.config.alpn_protocols), 0)
+	testing.expect_value(t, len(conn.config.next_protos), 0)
 	testing.expect_value(t, probe.writes, 0)
 
 	dial_conn := new(Conn)

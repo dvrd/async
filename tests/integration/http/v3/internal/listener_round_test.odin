@@ -15,12 +15,13 @@ Round_Probe :: struct {
 @(private)
 round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)
@@ -108,12 +109,13 @@ h3_listener_nonselected_output_is_serviced_on_admission_yield :: proc(t: ^testin
 @(test)
 h3_listener_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)
@@ -179,12 +181,13 @@ Round_Batch_Probe :: struct {
 @(test)
 h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
+	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 	}
 
 	port, ready := listener_listen(listener)

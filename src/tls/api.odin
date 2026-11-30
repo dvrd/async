@@ -47,13 +47,12 @@ Error :: union #shared_nil {
 	Record_Error,
 	Handshake_Error,
 	Authentication_Error,
-	Root_Error,
+	Cert_Pool_Error,
 	Server_Handshake_Error,
 	IO_Error,
-	// A certificate chain or private key that could not be loaded or used.
-	Credential_Error,
-	// A credential store refusing a call.
-	Credential_Store_Error,
+	// A Certificate: a chain or key that could not be loaded or used, or a
+	// refused call.
+	Certificate_Error,
 
 	// The causes of the libraries under the engine.
 	net.Network_Error,
@@ -243,9 +242,9 @@ Authentication_Error :: enum {
 	Cipher_Key_Mismatch,
 }
 
-// Root_Error is trust roots that were not loaded. os.Error is the file or
+// Cert_Pool_Error is a Cert_Pool that was not loaded. os.Error is the file or
 // directory, pem.Error the bundle and x509.Error a certificate.
-Root_Error :: enum {
+Cert_Pool_Error :: enum {
 	None,
 	// No bundle could be read at all.
 	Read_Failed,
@@ -710,7 +709,7 @@ dial_until :: proc(
 		return client_error(failure)
 	}
 	// Before any socket, as engine_dial: h3 never enters this record stack.
-	if failure := alpn_tcp_rejects_h3(settings.alpn_protocols); failure != .None {
+	if failure := alpn_tcp_rejects_h3(settings.next_protos); failure != .None {
 		return client_error(failure)
 	}
 	if settings.handshake_timeout < 0 {
@@ -910,7 +909,7 @@ client_error :: proc(failure: Client_Error) -> Error {
 		return General_Error.Invalid_SNI_Hostname
 	case .Missing_Trust_Roots, .Invalid_Trust_Root:
 		return General_Error.Invalid_Trust_Roots
-	case .Invalid_Timeout, .Invalid_ALPN, .Invalid_Client_Credentials, .Invalid_Offer:
+	case .Invalid_Timeout, .Invalid_ALPN, .Invalid_Client_Certificate, .Invalid_Offer:
 		return General_Error.Invalid_Config
 	}
 	return General_Error.Invalid_Config

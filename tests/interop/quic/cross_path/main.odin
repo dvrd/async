@@ -10,9 +10,9 @@ import http3 "shared:async/http/v3"
 
 main :: proc() {
 	assert(len(os.args) == 4)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_load_file(&roots, fmt.tprintf("%s/root.pem", os.args[1])) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", os.args[1])) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	original, oe := net.parse_endpoint(os.args[2])
 	assert(oe)
 	candidate, ce := net.parse_endpoint(os.args[3])

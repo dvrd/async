@@ -141,12 +141,12 @@ h2_server_tls_connection_memory :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&m.track, runtime.heap_allocator())
 	defer mem.tracking_allocator_destroy(&m.track)
 	allocator := runtime.heap_allocator()
-	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
 	alpn := []string{async.ALPN_H2}
 	tls := async.Accept_TLS_Config {
-		store  = store,
-		alpn   = alpn,
+		certificates  = {store},
+		next_protos   = alpn,
 		stream = {allocator = h2m_allocator(m)},
 	}
 	r: async.Runtime
@@ -179,6 +179,6 @@ h2_server_tls_connection_memory :: proc(t: ^testing.T) {
 
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
+	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 	testing.expect_value(t, h2m_current(m), 0)
 }

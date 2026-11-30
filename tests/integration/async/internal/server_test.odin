@@ -282,17 +282,17 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 		done:               sync.Sema,
 	}
 	pem := #load("../tests/testdata/credentials/rsa2048-valid.pem")
-	store, loaded := credential_store_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
+	store, loaded := certificate_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
 	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
-	defer testing.expect(t, credential_store_destroy(store) == nil)
-	roots: Root_Pool
-	testing.expect(t, root_pool_parse(&roots, pem) == nil)
-	defer root_pool_destroy(&roots)
+	defer testing.expect(t, certificate_destroy(store) == nil)
+	roots: Cert_Pool
+	testing.expect(t, cert_pool_parse(&roots, pem) == nil)
+	defer cert_pool_destroy(&roots)
 	keys: Server_Ticket_Keys
 	testing.expect(t, server_ticket_keys_init(&keys) == nil)
 	defer server_ticket_keys_destroy(&keys)
-	auth := Client_Auth_Config{mode = .Request, roots = roots.roots[:roots.count]}
-	own_auth := Client_Auth_Config{mode = .Disabled}
+	auth := Client_Auth_Config{client_auth = .Verify_Client_Cert_If_Given, client_cas = roots.roots[:roots.count]}
+	own_auth := Client_Auth_Config{client_auth = .No_Client_Cert}
 	tickets := Server_Ticket_Config{keys = &keys, lifetime = time.Hour, policy_epoch = 1}
 	own := tickets
 	own.policy_epoch = 2
@@ -302,7 +302,7 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 		defer free(p)
 		p.config = Server_Config {
 			endpoint  = {net.IP4_Loopback, 0},
-			tls       = Accept_TLS_Config{store = store, client_auth = &auth, tickets = &tickets},
+			tls       = Accept_TLS_Config{certificates = {store}, client_auth = &auth, tickets = &tickets},
 			protocols = {.H3},
 		}
 		if !inherit {

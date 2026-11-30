@@ -111,8 +111,8 @@ test_destroy :: proc(s: ^Test_Stream) {
 	delete(s.output)
 }
 
-test_client :: proc(t: ^testing.T, s: ^Test_Stream, pool: ^tls.Root_Pool, conn: ^tls.Async_Conn) {
-	testing.expect_value(t, tls.root_pool_parse(pool, #load("../../testdata/credentials/root.pem")), nil)
+test_client :: proc(t: ^testing.T, s: ^Test_Stream, pool: ^tls.Cert_Pool, conn: ^tls.Async_Conn) {
+	testing.expect_value(t, tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")), nil)
 	err := tls.async_client(
 		conn,
 		{data = s, submit = test_submit, cancel = test_cancel},
@@ -139,9 +139,9 @@ completed :: proc(op: ^net.Async_Operation) {
 async_handshake_cancel_and_close :: proc(t: ^testing.T) {
 	s: Test_Stream
 	defer test_destroy(&s)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	test_client(t, &s, pool, conn)
@@ -190,9 +190,9 @@ async_buffered_plaintext_is_deferred :: proc(t: ^testing.T) {
 		fragment = 1,
 	}
 	defer test_destroy(&s)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	test_client(t, &s, pool, conn)
@@ -229,9 +229,9 @@ async_partial_record_cancel_can_resume :: proc(t: ^testing.T) {
 			cancel_error = cancellation_result,
 		}
 		defer test_destroy(&s)
-		pool := new(tls.Root_Pool)
+		pool := new(tls.Cert_Pool)
 		defer free(pool)
-		defer tls.root_pool_destroy(pool)
+		defer tls.cert_pool_destroy(pool)
 		conn := new(tls.Async_Conn)
 		defer free(conn)
 		test_client(t, &s, pool, conn)
@@ -267,9 +267,9 @@ async_partial_record_cancel_can_resume :: proc(t: ^testing.T) {
 async_tampered_record_never_releases_plaintext :: proc(t: ^testing.T) {
 	s: Test_Stream
 	defer test_destroy(&s)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	test_client(t, &s, pool, conn)
@@ -302,7 +302,7 @@ async_authenticated_close_and_truncation :: proc(t: ^testing.T) {
 		s := Test_Stream {
 			read_error = net.Connection_Error.Peer_Closed,
 		}
-		pool := new(tls.Root_Pool)
+		pool := new(tls.Cert_Pool)
 		conn := new(tls.Async_Conn)
 		test_client(t, &s, pool, conn)
 		peer := test_established(conn)
@@ -326,7 +326,7 @@ async_authenticated_close_and_truncation :: proc(t: ^testing.T) {
 		test_run(&s)
 		test_destroy(&s)
 		free(conn)
-		tls.root_pool_destroy(pool)
+		tls.cert_pool_destroy(pool)
 		free(pool)
 	}
 }
@@ -337,9 +337,9 @@ async_failed_record_write_is_terminal :: proc(t: ^testing.T) {
 		write_error = net.TCP_Send_Error.Unknown,
 	}
 	defer test_destroy(&s)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	test_client(t, &s, pool, conn)
@@ -369,9 +369,9 @@ async_failed_record_write_is_terminal :: proc(t: ^testing.T) {
 async_key_update_response_uses_old_key :: proc(t: ^testing.T) {
 	s: Test_Stream
 	defer test_destroy(&s)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	test_client(t, &s, pool, conn)
@@ -414,9 +414,9 @@ async_partial_record_timeout_can_resume :: proc(t: ^testing.T) {
 		read_error = net.TCP_Recv_Error.Timeout,
 	}
 	defer test_destroy(&s)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	test_client(t, &s, pool, conn)
@@ -449,9 +449,9 @@ async_partial_record_timeout_can_resume :: proc(t: ^testing.T) {
 async_close_drains_handshake_before_releasing_storage :: proc(t: ^testing.T) {
 	s: Test_Stream
 	defer test_destroy(&s)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	test_client(t, &s, pool, conn)
 	State :: struct {
@@ -521,10 +521,10 @@ server_certificate_authentication_rejects_wrong_identity_trust_and_time :: proc(
 	storage: [1024]u8
 	certificates := authentication_fixture_certificates(storage[:])
 	defer tls.server_certificates_destroy(&certificates)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
-	assert(tls.root_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
+	defer tls.cert_pool_destroy(pool)
+	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
 	roots := pool.roots[:pool.count]
 	now := time.unix(1893456000, 0) // 2030-01-01, inside the fixture validity period.
 	valid := tls.verify_server_certificates(&certificates, "localhost", roots, now)
@@ -620,12 +620,12 @@ async_go_interoperability :: proc(t: ^testing.T) {
 	testing.expect(t, nbio.run() == nil)
 	tcp: nbio.TCP_Async_Connection
 	testing.expect(t, nbio.tcp_async_connection_init(&tcp, socket) == nil)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
+	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
-	testing.expect_value(t, tls.root_pool_parse(pool, #load("../../testdata/credentials/root.pem")), nil)
+	testing.expect_value(t, tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")), nil)
 	testing.expect_value(
 		t,
 		tls.async_client(
@@ -735,10 +735,10 @@ async_go_rejects_wrong_hostname :: proc(t: ^testing.T) {
 	assert(nbio.run() == nil)
 	tcp: nbio.TCP_Async_Connection
 	assert(nbio.tcp_async_connection_init(&tcp, socket) == nil)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
-	assert(tls.root_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
+	defer tls.cert_pool_destroy(pool)
+	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	assert(
@@ -783,10 +783,10 @@ blocking_go_interoperability :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	ep, ok := net.parse_endpoint(TLS_TEST_ENDPOINT)
 	assert(ok)
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
-	assert(tls.root_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
+	defer tls.cert_pool_destroy(pool)
+	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
 	conn := new(tls.Conn)
 	defer free(conn)
 	result := tls.dial(
@@ -853,7 +853,8 @@ rfc8448_record_vector :: proc(t: ^testing.T) {
 // our TLS server, on the loop production runs it on.
 Dial_Server :: struct {
 	listener:                     net.TCP_Socket,
-	store:                        ^tls.Credential_Store,
+	store:                        ^tls.Certificate,
+	certificates:                 [1]^tls.Certificate,
 	r:                            async.Runtime,
 	task:                         async.Task,
 	socket:                       async.Socket,
@@ -886,8 +887,9 @@ dial_server_resume :: proc(p: rawptr) -> async.Resume_Result {
 		s.initialized = true
 		assert(async.connection_init_executor(&s.loop, &s.r, &s.task).kind == .None)
 		assert(async.connection_init_transport(&s.transport, &s.loop, s.socket).kind == .None)
+		s.certificates[0] = s.store
 		config := tls.Server_Async_Config {
-			store             = s.store,
+			certificates      = s.certificates[:],
 			handshake_timeout = 5 * time.Second,
 		}
 		assert(
@@ -930,17 +932,12 @@ dial_server_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	return .Done if s.closed else result
 }
 
-dial_store :: proc() -> ^tls.Credential_Store {
-	credential, failure := tls.credential_create(
+dial_store :: proc() -> ^tls.Certificate {
+	result, error := tls.certificate_from_pem(
 		#load("../../testdata/credentials/pss-ec-chain.pem"),
 		#load("../../testdata/credentials/p256.pem"),
-		{},
-		context.allocator,
 	)
-	assert(failure == nil)
-	result, error := tls.credential_store_create({}, context.allocator)
 	assert(error == nil)
-	assert(tls.credential_store_replace(result, &credential) == nil)
 	return result
 }
 
@@ -956,7 +953,7 @@ dial_listener :: proc() -> (net.TCP_Socket, int) {
 dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	credentials_store := dial_store()
-	defer tls.credential_store_destroy(&credentials_store)
+	defer tls.certificate_destroy(credentials_store)
 	listener, port := dial_listener()
 	defer net.close(listener)
 	server := new(Dial_Server)
@@ -972,10 +969,10 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	assert(async.start(&server.r).kind == .None)
 	worker := thread.create_and_start_with_poly_data(server, dial_server_accept)
 
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
-	assert(tls.root_pool_parse(pool, #load("../../testdata/credentials/pss-root.pem")) == nil)
+	defer tls.cert_pool_destroy(pool)
+	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/pss-root.pem")) == nil)
 	conn := new(tls.Conn)
 	defer free(conn)
 	Policy_Calls :: struct {
@@ -1015,7 +1012,7 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	async.shutdown(&server.r)
 	testing.expect_value(t, async.join(&server.r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&server.r).kind, async.Error_Kind.None)
-	testing.expect_value(t, tls.credential_store_close(credentials_store), tls.Credential_Store_Error.None)
+	testing.expect_value(t, tls.certificate_close(credentials_store), tls.Certificate_Error.None)
 }
 
 // The policy sees the resolved set before any connect: the listener never
@@ -1031,7 +1028,7 @@ dial_until_policy_refuses_before_connecting :: proc(t: ^testing.T) {
 		conn,
 		"127.0.0.1",
 		port,
-		{server_name = "localhost", unsafe_skip_verify = true},
+		{server_name = "localhost", insecure_skip_verify = true},
 		time.time_add(time.now(), 5 * time.Second),
 		refuse,
 		nil,
@@ -1060,7 +1057,7 @@ dial_until_stops_at_its_deadline :: proc(t: ^testing.T) {
 		conn,
 		"127.0.0.1",
 		port,
-		{server_name = "localhost", unsafe_skip_verify = true},
+		{server_name = "localhost", insecure_skip_verify = true},
 		time.time_add(time.now(), 300 * time.Millisecond),
 		nil,
 		nil,
@@ -1076,7 +1073,7 @@ dial_until_stops_at_its_deadline :: proc(t: ^testing.T) {
 		expired,
 		"127.0.0.1",
 		port,
-		{server_name = "localhost", unsafe_skip_verify = true},
+		{server_name = "localhost", insecure_skip_verify = true},
 		time.time_add(time.now(), -time.Second),
 		nil,
 		nil,

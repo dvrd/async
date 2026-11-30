@@ -12,7 +12,6 @@ package http3
 import "core:crypto/x509"
 import "core:net"
 import "core:time"
-import "shared:async/tls"
 import "shared:async/quic"
 
 // Pump turns client_pump_once takes before it reports more to do.
@@ -40,7 +39,6 @@ EXCHANGE_DONE :: 3
 Pool_Exchange :: struct {
 	slot:    ^Pool_Slot,
 	client:  ^Client,
-	pin:     tls.Credential_Lease,
 	request: Client_Request,
 	holder:  rawptr,
 	phase:   u8,
@@ -236,11 +234,8 @@ pool_exchange_begin :: proc(
 
 	x.request = request
 	x.holder = holder
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &x.pin, false, reuse_only, holder)
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, false, reuse_only, holder)
 	if admit_error != .None {
-		if request.client_credentials != nil {
-			_ = tls.credential_store_release(request.client_credentials, &x.pin)
-		}
 		x^ = {}
 		return admit_error
 	}
@@ -256,7 +251,7 @@ pool_exchange_begin :: proc(
 		if initial.session_cache == nil {
 			initial.session_cache = &pool.sessions
 		}
-		if !client_start_open(c, address, name, roots, deadline, &initial, &x.pin, pool.config.idle, true) {
+		if !client_start_open(c, address, name, roots, deadline, &initial, pool.config.idle, true) {
 			error := client_record_failure(c, .Network)
 			pool_exchange_end(x)
 			return error
@@ -346,9 +341,6 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 			slot.holder = nil
 		}
 	}
-	if x.request.client_credentials != nil {
-		_ = tls.credential_store_release(x.request.client_credentials, &x.pin)
-	}
 	x^ = {}
 }
 
@@ -376,11 +368,7 @@ pool_connect_begin :: proc(
 	if _, checked := pool_connect_check(address, name, request, deadline, fields[:]); checked != .None {
 		return checked
 	}
-	pin: tls.Credential_Lease
-	defer if request.client_credentials != nil {
-		_ = tls.credential_store_release(request.client_credentials, &pin)
-	}
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &pin, true, reuse_only, holder)
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, true, reuse_only, holder)
 	if admit_error != .None {
 		return admit_error
 	}
@@ -402,14 +390,16 @@ pool_connect_begin :: proc(
 			ecn                  = request.ecn,
 			cancel               = request.cancel,
 			cancel_data          = request.cancel_data,
-			client_credentials   = request.client_credentials,
-			session_cache        = request.session_cache,
-			receive_buffer_bytes = pool.config.receive_buffer_bytes,
+			certificates                = request.certificates,
+			get_client_certificate      = request.get_client_certificate,
+			get_client_certificate_user = request.get_client_certificate_user,
+			session_cache               = request.session_cache,
+			receive_buffer_bytes        = pool.config.receive_buffer_bytes,
 		}
 		if open_request.session_cache == nil {
 			open_request.session_cache = &pool.sessions
 		}
-		if !client_start_open(c, address, name, roots, deadline, &open_request, &pin, pool.config.idle, true) {
+		if !client_start_open(c, address, name, roots, deadline, &open_request, pool.config.idle, true) {
 			error := client_record_failure(c, .Network)
 			client_connect_release(tunnel)
 			tunnel^ = {}

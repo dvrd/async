@@ -49,7 +49,7 @@ error_mappings_report_every_failure_and_only_failures :: proc(t: ^testing.T) {
 	for kind in Authentication_Error {
 		every(t, kind)
 	}
-	for kind in Root_Error {
+	for kind in Cert_Pool_Error {
 		every(t, kind)
 	}
 	for kind in Server_Handshake_Error {

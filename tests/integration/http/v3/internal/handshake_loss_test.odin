@@ -52,7 +52,7 @@ loss_relay_packet :: proc(r: ^Loss_Relay, packet: []u8, from: net.Endpoint) {
 
 handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Kind) -> (Client_Result, Loss_Relay) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -61,7 +61,8 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
 	}
@@ -80,9 +81,9 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 		}
 	})
 	defer thread.destroy(worker)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	relay: Loss_Relay
 	relay.drop_kind = kind
 	socket, se := net.make_unbound_udp_socket(.IP4)

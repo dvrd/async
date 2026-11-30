@@ -120,10 +120,10 @@ probe_stream :: rt.probe_stream
 set_close_on_exec :: rt.set_close_on_exec
 
 // ---- tls (shared:async/tls) ----
-// The transport facade's TLS and credential names (transport.odin, dial.odin,
-// accept.odin). A consumer builds trust roots, credentials and ticket keys with
-// these and never imports the tls capsule itself. The build-tagged
-// root_pool_*_darwin procedures stay inside the capsule.
+// The transport facade's TLS names (transport.odin, dial.odin, accept.odin),
+// after Go's crypto/tls. A consumer builds trust roots, certificates and ticket
+// keys with these and never imports the tls capsule itself. The build-tagged
+// cert_pool_*_darwin procedures stay inside the capsule.
 
 // tls/api.odin
 TLS_Error :: tls_api.Error
@@ -137,7 +137,7 @@ TLS_Hello_Error :: tls_api.Hello_Error
 TLS_Record_Error :: tls_api.Record_Error
 TLS_Handshake_Error :: tls_api.Handshake_Error
 TLS_Authentication_Error :: tls_api.Authentication_Error
-TLS_Root_Error :: tls_api.Root_Error
+TLS_Cert_Pool_Error :: tls_api.Cert_Pool_Error
 TLS_Server_Handshake_Error :: tls_api.Server_Handshake_Error
 TLS_IO_Error :: tls_api.IO_Error
 // Decides whether a dial may connect to host's resolved addresses (dial.odin
@@ -146,7 +146,7 @@ TLS_IO_Error :: tls_api.IO_Error
 // block.
 Address_Policy :: tls_api.Address_Policy
 Peer_Identity :: tls_api.Peer_Identity
-Client_Auth_Mode :: tls_api.Client_Auth_Mode
+Client_Auth_Type :: tls_api.Client_Auth_Type
 Client_Auth_Config :: tls_api.Client_Auth_Config
 Server_Ticket_Config :: tls_api.Server_Ticket_Config
 Server_Ticket_Keys :: tls_api.Server_Ticket_Keys
@@ -155,16 +155,28 @@ server_ticket_keys_rotate :: tls_api.server_ticket_keys_rotate
 server_ticket_keys_destroy :: tls_api.server_ticket_keys_close
 Session :: tls_api.Session
 Session_Cache :: tls_api.Session_Cache
-Root_Pool :: tls_api.Root_Pool
-root_pool_parse :: tls_api.root_pool_parse
-root_pool_load_file :: tls_api.root_pool_load_file
-root_pool_load_system :: tls_api.root_pool_load_system
-root_pool_destroy :: tls_api.root_pool_destroy
+Cert_Pool :: tls_api.Cert_Pool
+cert_pool_parse :: tls_api.cert_pool_parse
+cert_pool_load_file :: tls_api.cert_pool_load_file
+cert_pool_load_system :: tls_api.cert_pool_load_system
+cert_pool_destroy :: tls_api.cert_pool_destroy
 
-// credential store (tls/credential_store.odin)
-Credential_Store :: tls_api.Credential_Store
-Credential_Error :: tls_api.Credential_Error
-Credential_Store_Error :: tls_api.Credential_Store_Error
+// tls/certificate.odin: a chain and its key, replaceable while connections
+// run. The server picks one per ClientHello (Accept_TLS_Config.certificates,
+// get_certificate), the client per CertificateRequest (Dial_TLS).
+Certificate :: tls_api.Certificate
+Certificate_Error :: tls_api.Certificate_Error
+Certificate_Stats :: tls_api.Certificate_Stats
+certificate_from_pem :: tls_api.certificate_from_pem
+certificate_replace :: tls_api.certificate_replace
+certificate_destroy :: tls_api.certificate_destroy
+certificate_fingerprint :: tls_api.certificate_fingerprint
+certificate_stats :: tls_api.certificate_stats
+// tls/server.odin, tls/handshake.odin
+Client_Hello_Info :: tls_api.Client_Hello_Info
+Get_Certificate :: tls_api.Get_Certificate
+Certificate_Request_Info :: tls_api.Certificate_Request_Info
+Get_Client_Certificate :: tls_api.Get_Client_Certificate
 
 // ---- budget (shared:async/budget) ----
 // The helpers built on budgets, owned chunks, signals and the offload pool are

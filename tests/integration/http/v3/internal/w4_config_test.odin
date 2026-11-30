@@ -92,11 +92,12 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 		probe := new(Listener)
 		probe.config = c.config
 		probe.config.endpoint = {net.IP4_Loopback, c.config.endpoint.port}
-		probe.config.credentials = store
+		probe.config.get_certificate = h3_test_get_certificate
+		probe.config.get_certificate_user = store
 		port, accepted := listener_listen(probe)
 		listener_close(probe)
 		free(probe)
-		tls.credential_store_destroy(&store)
+		tls.certificate_destroy(store)
 
 		if !accepted {
 			fmt.printfln("W4K %-32s refused", c.name)
@@ -146,15 +147,15 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 @(test)
 w4_live_listen_config :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	cases := []W4_Config_Case {
 		{"no credentials", {}},
-		{"defaults", {credentials = store}},
-		{"qpack over", {credentials = store, qpack = {table_capacity = MAX_TABLE_CAPACITY + 1}}},
-		{"qpack blocked -1", {credentials = store, qpack = {blocked_streams = -1}}},
-		{"port 70000", {credentials = store, endpoint = {port = 70000}}},
-		{"idle -1", {credentials = store, idle = {timeout = -1}}},
-		{"max_request_fields over", {credentials = store, max_request_fields = 1000}},
+		{"defaults", {get_certificate = h3_test_get_certificate, get_certificate_user = store}},
+		{"qpack over", {get_certificate = h3_test_get_certificate, get_certificate_user = store, qpack = {table_capacity = MAX_TABLE_CAPACITY + 1}}},
+		{"qpack blocked -1", {get_certificate = h3_test_get_certificate, get_certificate_user = store, qpack = {blocked_streams = -1}}},
+		{"port 70000", {get_certificate = h3_test_get_certificate, get_certificate_user = store, endpoint = {port = 70000}}},
+		{"idle -1", {get_certificate = h3_test_get_certificate, get_certificate_user = store, idle = {timeout = -1}}},
+		{"max_request_fields over", {get_certificate = h3_test_get_certificate, get_certificate_user = store, max_request_fields = 1000}},
 	}
 
 	for c in cases {
@@ -198,7 +199,8 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	defer free(twice)
 	twice.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = store,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = store,
 	}
 	_, ok = listener_listen(twice)
 	testing.expect(t, ok)
@@ -537,7 +539,7 @@ w4_server_worker :: proc(s: ^W4_Server) {
 w4_server_allocator_discipline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 400 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	// The fixture is used for its roots and exchange helpers only.
 	f := new(E2E)
 	defer free(f)
@@ -559,7 +561,7 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 	run :: proc(
 		t: ^testing.T,
 		f: ^E2E,
-		store: ^tls.Credential_Store,
+		store: ^tls.Certificate,
 		owned_allocator, ambient_allocator: mem.Allocator,
 		result: ^Client_Result,
 		budget: time.Duration,
@@ -572,7 +574,8 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 		defer free(s, runtime.heap_allocator())
 		s.listener.config = {
 			endpoint                = {net.IP4_Loopback, 0},
-			credentials             = store,
+			get_certificate             = h3_test_get_certificate,
+			get_certificate_user = store,
 			on_request              = w4_static_handler,
 			on_request_user         = s,
 			on_request_release      = w4_static_release,
@@ -708,7 +711,7 @@ w4_live_worker :: proc(r: ^W4_Live_Run) {
 w4_live_standalone_allocators :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	f := new(E2E)
 	defer free(f)
 
@@ -730,7 +733,8 @@ w4_live_standalone_allocators :: proc(t: ^testing.T) {
 	defer free(s)
 	s.config = {
 		endpoint           = {net.IP4_Loopback, 0},
-		credentials        = store,
+		get_certificate        = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request         = w4_static_handler,
 		on_request_user    = server,
 		on_request_release = w4_static_release,

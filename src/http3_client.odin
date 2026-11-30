@@ -77,7 +77,7 @@ H3_Pool_Config :: struct {
 H3_Pool :: struct {
 	_pool:              http3.Pool,
 	_mutex:             sync.Mutex,
-	_system_roots:      Root_Pool,
+	_system_roots:      Cert_Pool,
 	_have_system_roots: bool,
 	_config:            H3_Pool_Config,
 	_allocator:         mem.Allocator,
@@ -250,7 +250,7 @@ h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 	sync.lock(&p._mutex)
 	http3.pool_close(&p._pool)
 	if p._have_system_roots {
-		root_pool_destroy(&p._system_roots)
+		cert_pool_destroy(&p._system_roots)
 	}
 	sync.unlock(&p._mutex)
 	p^ = {}
@@ -266,7 +266,7 @@ h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 // request.trailers are ignored. dial says where to connect: host and port,
 // the deadline (required: it bounds DNS, the handshake and the exchange), DNS
 // and the address policy; from dial.tls the server name (else dial.host),
-// roots (nil: the system's, loaded once per pool), client credentials and a
+// roots (nil: the system's, loaded once per pool), client certificates and a
 // session cache. ALPN is always h3.
 //
 // When a lane already serves the origin no name is resolved: the request goes
@@ -1261,7 +1261,7 @@ H3_Target :: struct {
 }
 
 // The dial settings an exchange or tunnel needs: server name, port, deadline
-// and roots (the pool's system roots when dial.tls.roots is nil).
+// and roots (the pool's system roots when dial.tls.root_cas is nil).
 @(private)
 h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> Error {
 	if dial.deadline == {} || !deadline_valid(r, dial.deadline) || dial.port <= 0 || dial.port > 65535 || dial.host == "" {
@@ -1275,12 +1275,12 @@ h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_
 	target.tls = settings
 	target.port = dial.port
 	target.deadline = deadline_to_time(r, dial.deadline)
-	if settings.roots != nil {
-		target.roots = settings.roots.roots[:settings.roots.count]
+	if settings.root_cas != nil {
+		target.roots = settings.root_cas.roots[:settings.root_cas.count]
 	} else {
 		sync.lock(&p._mutex)
 		if !p._have_system_roots {
-			if root_pool_load_system(&p._system_roots) == nil {
+			if cert_pool_load_system(&p._system_roots) == nil {
 				p._have_system_roots = true
 			}
 		}
@@ -1385,8 +1385,10 @@ h3_target_request :: proc(target: ^H3_Target, request: ^http3.Client_Request) {
 	request.authority = target.authority
 	request.protocol = target.protocol
 	request.headers = target.fields
-	request.client_credentials = target.tls.client_credentials
-	request.session_cache = target.tls.session_cache
+	request.certificates = target.tls.certificates
+	request.get_client_certificate = target.tls.get_client_certificate
+	request.get_client_certificate_user = target.tls.get_client_certificate_user
+	request.session_cache = target.tls.client_session_cache
 }
 
 @(private)

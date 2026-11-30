@@ -50,7 +50,7 @@ admission_retries :: proc(sender: net.UDP_Socket) -> int {
 }
 
 @(private = "file")
-admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool) -> Client_Result {
+admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Client_Result {
 	return pool_exchange_request(
 		pool,
 		{net.IP4_Loopback, port},
@@ -69,13 +69,14 @@ admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool) -> Clie
 h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
-		credentials       = store,
+		get_certificate       = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request        = retry_test_handler,
 		on_request_user   = &probe,
 		max_connections   = 4,
@@ -104,9 +105,9 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
 	)
 	defer thread.destroy(worker)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
 	result := admission_request(pool, port, &roots)
@@ -132,12 +133,13 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 @(test)
 h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint                    = {net.IP4_Loopback, 0},
-		credentials                 = store,
+		get_certificate                 = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_connections             = 8,
 		max_connections_per_address = 2,
 	}
@@ -165,7 +167,8 @@ h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 	defer free(bad)
 	bad.config = {
 		endpoint                    = {net.IP4_Loopback, 0},
-		credentials                 = store,
+		get_certificate                 = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_connections_per_address = -1,
 	}
 
@@ -180,7 +183,7 @@ h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -189,7 +192,8 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 	defer free(server)
 	server.listener.config = {
 		endpoint                    = {net.IP4_Loopback, 0},
-		credentials                 = store,
+		get_certificate                 = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request                  = retry_test_handler,
 		on_request_user             = &probe,
 		retry                       = &tokens,
@@ -226,9 +230,9 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
 	)
 	defer thread.destroy(worker)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 
 	// Two real clients each answer the challenge and replace a stranger.
 	pools: [3]^Pool
@@ -264,7 +268,7 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -273,7 +277,8 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	defer free(server)
 	server.listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
-		credentials       = store,
+		get_certificate       = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request        = retry_test_handler,
 		on_request_user   = &probe,
 		retry             = &tokens,
@@ -302,9 +307,9 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
 	)
 	defer thread.destroy(worker)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 
 	// The third connection is still below the threshold: no Retry.
 	direct := new(Pool)

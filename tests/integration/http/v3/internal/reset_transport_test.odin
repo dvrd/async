@@ -61,14 +61,15 @@ reset_test_worker :: proc(s: ^Reset_Server) {
 		thread.yield()
 	}
 }
-reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^tls.Credential_Store) -> int {
+reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^tls.Certificate) -> int {
 	key: [32]u8
 	crypto.rand_bytes(key[:])
 	defer crypto.zero_explicit(&key, size_of(key))
 	assert(quic.reset_secrets_init(secrets, key[:], 57, {}, reset_wall_now()) == .None)
 	s.listener.config = {
 		endpoint           = {net.IP4_Loopback, 0},
-		credentials        = store,
+		get_certificate        = h3_test_get_certificate,
+		get_certificate_user = store,
 		reset              = secrets,
 		on_request         = reset_test_handler,
 		on_request_release = reset_test_release,
@@ -84,7 +85,7 @@ reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^
 h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
 	server := new(Reset_Server)
 	defer free(server)
@@ -103,17 +104,18 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
 	endpoint := net.Endpoint{net.IP4_Loopback, port}
+	certificates := [1]^tls.Certificate{store}
 	request := Client_Request {
 		method             = "GET",
 		target             = "/",
 		authority          = "synthetic.invalid",
-		client_credentials = store,
+		certificates       = certificates[:],
 	}
 
 	first := pool_exchange_request(
@@ -133,9 +135,11 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	deadline := time.time_add(time.now(), time.Second)
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
 	assert(sync.atomic_load(&server.forgotten))
-	pins, pe := tls.credential_store_stats(store)
+	// A lane pins no generation of its client certificate: the handshake
+	// held its pin only while it signed.
+	pins, pe := tls.certificate_stats(store)
 	testing.expect_value(t, pe, nil)
-	testing.expect_value(t, pins.active_leases, 1)
+	testing.expect_value(t, pins.active_leases, 0)
 	second := pool_exchange_request(
 		&pool,
 		endpoint,
@@ -148,7 +152,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	testing.expect_value(t, string(second.reason[:second.reason_len]), "stateless reset")
 	c := pool.slots[0].client
 	testing.expect(t, c != nil && c.dead && !c.adopted && !c.have_socket && !c.qpack.ready)
-	pins, pe = tls.credential_store_stats(store)
+	pins, pe = tls.certificate_stats(store)
 	testing.expect_value(t, pe, nil)
 	testing.expect_value(t, pins.active_leases, 0)
 	sync.atomic_store(&server.forget, false)
@@ -171,7 +175,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 h3_listener_detects_unknown_prefix_reset_and_releases_request_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
 	server := new(Reset_Server)
 	defer free(server)
@@ -190,9 +194,9 @@ h3_listener_detects_unknown_prefix_reset_and_releases_request_once :: proc(t: ^t
 		thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
 	first := pool_exchange_request(
@@ -245,7 +249,7 @@ h3_listener_detects_unknown_prefix_reset_and_releases_request_once :: proc(t: ^t
 h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
 	key: [32]u8
 
@@ -258,7 +262,8 @@ h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testi
 	defer free(server)
 	server.listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = store,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = store,
 		reset       = &secrets,
 	}
 
@@ -347,7 +352,7 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 		return
 	}
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
 	server := new(Reset_Server)
 	defer free(server)

@@ -9,14 +9,14 @@ import Sec "core:sys/darwin/Security"
 // A certificate this parser cannot represent is skipped. An explicit ca_file
 // never reaches this path.
 @(private)
-root_pool_load_darwin :: proc(pool: ^Root_Pool) -> Error {
+cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
 		return .Invalid_State
 	}
-	if root_pool_load_anchor_certificates(pool) && pool.count > 0 {
+	if cert_pool_load_anchor_certificates(pool) && pool.count > 0 {
 		return {}
 	}
-	if pool.count == 0 && root_pool_load_system_keychain(pool) && pool.count > 0 {
+	if pool.count == 0 && cert_pool_load_system_keychain(pool) && pool.count > 0 {
 		return {}
 	}
 	if pool.count == 0 {
@@ -26,7 +26,7 @@ root_pool_load_darwin :: proc(pool: ^Root_Pool) -> Error {
 }
 
 @(private)
-root_pool_consume_certificates :: proc(pool: ^Root_Pool, certificates: CF.ArrayRef) -> bool {
+cert_pool_consume_certificates :: proc(pool: ^Cert_Pool, certificates: CF.ArrayRef) -> bool {
 	if certificates == nil {
 		return false
 	}
@@ -50,7 +50,7 @@ root_pool_consume_certificates :: proc(pool: ^Root_Pool, certificates: CF.ArrayR
 		pointer := CF.DataGetBytePtr(der)
 		if pointer != nil && length > 0 {
 			bytes := ([^]u8)(rawptr(pointer))[:length]
-			if root_pool_add_der(pool, bytes) == nil {
+			if cert_pool_add_der(pool, bytes) == nil {
 				admitted = true
 			}
 		}
@@ -60,17 +60,17 @@ root_pool_consume_certificates :: proc(pool: ^Root_Pool, certificates: CF.ArrayR
 }
 
 @(private)
-root_pool_load_anchor_certificates :: proc(pool: ^Root_Pool) -> bool {
+cert_pool_load_anchor_certificates :: proc(pool: ^Cert_Pool) -> bool {
 	anchors: CF.ArrayRef
 	status := Sec.SecTrustCopyAnchorCertificates(&anchors)
 	if status != 0 {
 		return false
 	}
-	return root_pool_consume_certificates(pool, anchors)
+	return cert_pool_consume_certificates(pool, anchors)
 }
 
 @(private)
-root_pool_load_system_keychain :: proc(pool: ^Root_Pool) -> bool {
+cert_pool_load_system_keychain :: proc(pool: ^Cert_Pool) -> bool {
 	keychain: Sec.SecKeychainRef
 	opened := Sec.SecKeychainOpen(
 		"/System/Library/Keychains/SystemRootCertificates.keychain",
@@ -109,5 +109,5 @@ root_pool_load_system_keychain :: proc(pool: ^Root_Pool) -> bool {
 		CF.Release(matched)
 		return false
 	}
-	return root_pool_consume_certificates(pool, cast(CF.ArrayRef)matched)
+	return cert_pool_consume_certificates(pool, cast(CF.ArrayRef)matched)
 }

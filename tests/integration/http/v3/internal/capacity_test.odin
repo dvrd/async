@@ -11,13 +11,14 @@ import "core:time"
 h3_pool_rotates_before_lifetime_stream_exhaustion :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
 	}
@@ -37,9 +38,9 @@ h3_pool_rotates_before_lifetime_stream_exhaustion :: proc(t: ^testing.T) {
 		thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
@@ -96,13 +97,14 @@ capacity_job :: proc(j: ^Capacity_Job) {
 h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_connections = 16,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
@@ -123,9 +125,9 @@ h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^
 		thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	jobs := make([]Capacity_Job, 16)
 	defer delete(jobs)
 
@@ -199,12 +201,13 @@ capacity_ws_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_
 h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Retry_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint                = {net.IP4_Loopback, 0},
-		credentials             = store,
+		get_certificate             = h3_test_get_certificate,
+		get_certificate_user = store,
 		enable_connect_protocol = true,
 		on_request              = capacity_ws_handler,
 	}
@@ -223,9 +226,9 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 		sync.atomic_store(&server.stop, true); thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
@@ -305,13 +308,14 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_connections = 1,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
@@ -331,9 +335,9 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 		sync.atomic_store(&server.stop, true); thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	first, other: Pool
 	defer pool_close(&first)
 	defer pool_close(&other)

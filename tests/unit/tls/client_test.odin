@@ -343,7 +343,7 @@ Matrix_Case :: struct {
 	unrestricted: bool,
 }
 
-matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Credential_Store {
+matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Certificate {
 	if ecdsa {
 		return mtls_store(
 			t,
@@ -354,14 +354,14 @@ matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Credential_Store {
 	return mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
 }
 
-matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
+matrix_roots :: proc(roots: ^Cert_Pool, ecdsa: bool) {
 	trust := #load("../../tests/testdata/mtls/root.pem")
 	if ecdsa {
 		// A self-signed leaf, trusted as its own anchor.
 		trust = #load("../../tests/testdata/credentials/p256-valid.pem")
 	}
 
-	parsed := engine_root_pool_parse(roots, trust)
+	parsed := engine_cert_pool_parse(roots, trust)
 	assert(parsed == nil)
 }
 
@@ -369,11 +369,11 @@ matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
 // forced at the suite's limit, then another record each way.
 matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_location) {
 	store := matrix_server_store(t, entry.ecdsa)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, entry.ecdsa)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	loop := new(Matrix_Loop)
 	defer free(loop)
@@ -383,7 +383,7 @@ matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_loca
 	server := new(Server_Async_Conn)
 	defer free(server)
 
-	server_config := Server_Async_Config{store = store, credential_time = time.now()}
+	server_config := Server_Async_Config{certificates = {store}, current_time = time.now()}
 	server_config.handshake = SERVER_HANDSHAKE_DEFAULT_CONFIG
 	server_config.handshake.offer = .Upstream
 	transport := net.Async_Connection{data = &loop.stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
@@ -569,11 +569,11 @@ matrix_async_transfer :: proc(t: ^testing.T, pipe: ^Matrix_Pipe, from, to: net.A
 
 matrix_async_connection :: proc(t: ^testing.T, suite: Cipher_Suite, group: Named_Group, loc := #caller_location) {
 	store := matrix_server_store(t, false)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	pipe := new(Matrix_Pipe)
 	defer free(pipe)
@@ -584,7 +584,7 @@ matrix_async_connection :: proc(t: ^testing.T, suite: Cipher_Suite, group: Named
 	server := new(Server_Async_Conn)
 	defer free(server)
 
-	server_config := Server_Async_Config{store = store, credential_time = time.now()}
+	server_config := Server_Async_Config{certificates = {store}, current_time = time.now()}
 	server_config.handshake = SERVER_HANDSHAKE_DEFAULT_CONFIG
 	server_config.handshake.offer = .Upstream
 	server_transport := net.Async_Connection{data = &pipe.server, submit = tcp_test_submit, cancel = tcp_test_cancel}
@@ -913,9 +913,9 @@ EARLY_ALERT_CASES := [?]Early_Alert_Case {
 
 @(test)
 async_handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 	for entry in EARLY_ALERT_CASES {
 		stream: TCP_Test_Stream
 		defer tcp_test_destroy(&stream)

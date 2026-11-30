@@ -19,7 +19,7 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	alpn := []string{ALPN_H2}
 	for config in ([]Client_Config {
 			{dial = {host = "127.0.0.1", port = 80, deadline = {at = 5, epoch = 1}}},
-			{dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{server_name = "a", alpn = alpn}}},
+			{dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{server_name = "a", next_protos = alpn}}},
 			{dial = {host = "127.0.0.1", port = 80}, http1 = {deadline = {at = 5, epoch = 1}}},
 		}) {
 		_, refused := client_config_resolve(config)

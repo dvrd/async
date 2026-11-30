@@ -71,7 +71,7 @@ session_established :: proc(op: ^tls.Server_Async_Handshake_Operation) {
 	assert(submitted == nil)
 }
 
-load_credential :: proc(certificate, key: string) -> ^tls.Credential {
+load_certificate :: proc(certificate, key: string) -> ^tls.Certificate {
 	chain, chain_error := os.read_entire_file(certificate, context.allocator)
 	assert(chain_error == nil)
 	defer delete(chain)
@@ -80,7 +80,7 @@ load_credential :: proc(certificate, key: string) -> ^tls.Credential {
 	assert(secret_error == nil)
 	defer delete(secret)
 
-	result, created := tls.credential_create(chain, secret, {}, context.allocator)
+	result, created := tls.certificate_from_pem(chain, secret)
 	assert(created == nil)
 	return result
 }
@@ -88,12 +88,9 @@ load_credential :: proc(certificate, key: string) -> ^tls.Credential {
 main :: proc() {
 	assert(len(os.args) == 3)
 
-	credential := load_credential(os.args[1], os.args[2])
-	held, store_error := tls.credential_store_create({}, context.allocator)
-	assert(store_error == nil)
-	defer tls.credential_store_destroy(&held)
-	replaced := tls.credential_store_replace(held, &credential)
-	assert(replaced == nil)
+	held := load_certificate(os.args[1], os.args[2])
+	defer tls.certificate_destroy(held)
+	certificates := [1]^tls.Certificate{held}
 
 	listener, listen_error := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	assert(listen_error == nil)
@@ -113,7 +110,7 @@ main :: proc() {
 	init_error := nbio.tcp_async_connection_init(&s.tcp, socket)
 	assert(init_error == nil)
 
-	config := tls.Server_Async_Config{store = held, credential_time = time.now()}
+	config := tls.Server_Async_Config{certificates = certificates[:], current_time = time.now()}
 	config.handshake = tls.SERVER_HANDSHAKE_DEFAULT_CONFIG
 	config.handshake.offer = .Upstream
 	started := tls.server_async_server(&s.server, nbio.tcp_async_connection(&s.tcp), nbio.async_executor(), config, context.allocator)

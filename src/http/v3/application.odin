@@ -93,8 +93,12 @@ Client_Request :: struct {
 	trailers:                  []Field,
 	protocol:                  string,
 	ecn:                       bool,
-	client_credentials:        ^tls.Credential_Store,
-	client_credential_lease:   ^tls.Credential_Lease,
+	// The client's certificates and the callback choosing among them, as
+	// tls.Config's (at most MAX_CLIENT_CERTIFICATES). The certificates must
+	// outlive every lane they open; a lane copies the list.
+	certificates:                []^tls.Certificate,
+	get_client_certificate:      tls.Get_Client_Certificate,
+	get_client_certificate_user: rawptr,
 	qpack:                     Qpack_Config,
 	method, target, authority: string,
 	headers:                   []Field,

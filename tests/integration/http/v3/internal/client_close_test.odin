@@ -163,15 +163,16 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 h3_client_authenticated_peer_close_ends_pending_request_before_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	defer tls.certificate_destroy(identity)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	server := new(Peer_Close_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 		idle = {timeout = 10 * time.Second},
 		request_timeout = 200 * time.Millisecond,
 		on_request = peer_close_pending,
@@ -218,7 +219,7 @@ h3_client_authenticated_peer_close_ends_pending_request_before_deadline :: proc(
 Peer_Close_Client :: struct {
 	pool:     Pool,
 	endpoint: net.Endpoint,
-	roots:    ^tls.Root_Pool,
+	roots:    ^tls.Cert_Pool,
 	result:   Client_Result,
 	done:     bool,
 	elapsed:  time.Duration,
@@ -264,10 +265,10 @@ peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
 h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 	identity := retry_test_store(t)
-	defer tls.credential_store_destroy(&identity)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	defer tls.certificate_destroy(identity)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	allocator := context.allocator
 
 	for mode in ([]Peer_Close_Mode{.Complete, .Missing_FIN, .Bad_Length, .Forged}) {
@@ -275,7 +276,8 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 		server.mode = mode
 		server.listener.config = {
 			endpoint = {net.IP4_Loopback, 0},
-			credentials = identity,
+			get_certificate = h3_test_get_certificate,
+			get_certificate_user = identity,
 			idle = {timeout = 10 * time.Second},
 			request_timeout = 10 * time.Second,
 			on_request = peer_close_pending,

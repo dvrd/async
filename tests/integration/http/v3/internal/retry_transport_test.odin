@@ -18,17 +18,12 @@ Retry_Server :: struct {
 	listener: Listener,
 	stop:     bool,
 }
-retry_test_store :: proc(t: ^testing.T) -> ^tls.Credential_Store {
-	credential, ce := tls.credential_create(
+retry_test_store :: proc(t: ^testing.T) -> ^tls.Certificate {
+	store, se := tls.certificate_from_pem(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
-		{},
-		context.allocator,
 	)
-	assert(ce == nil)
-	store, se := tls.credential_store_create({}, context.allocator)
 	assert(se == nil)
-	assert(tls.credential_store_replace(store, &credential) == nil)
 
 	return store
 }
@@ -59,7 +54,7 @@ h3_retry_loss_repeated_retry_and_token_initial_recover :: proc(t: ^testing.T) {
 retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -68,7 +63,8 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		retry           = &tokens,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
@@ -88,9 +84,9 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 		}
 	})
 	defer thread.destroy(worker)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	endpoint := net.Endpoint{net.IP4_Loopback, port}
 	relay: Retry_Relay
 	relay_worker: ^thread.Thread
@@ -174,7 +170,7 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 		return
 	}
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -183,7 +179,8 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		retry           = &tokens,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
@@ -286,7 +283,7 @@ retry_test_initial :: proc(dst: []u8, destination, source, token: []u8, total: i
 @(test)
 h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -294,7 +291,8 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	defer free(server)
 	server.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = store,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = store,
 		retry       = &tokens,
 	}
 
@@ -521,7 +519,7 @@ retry_cancel_after_retry :: proc(data: rawptr) -> bool {
 h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
@@ -530,7 +528,8 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		retry           = &tokens,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
@@ -548,9 +547,9 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 		}
 	})
 	defer thread.destroy(worker)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
 	cancel := Retry_Cancel {

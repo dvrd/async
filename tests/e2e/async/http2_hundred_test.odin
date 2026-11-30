@@ -89,7 +89,7 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 		started = uc_site_start(t, site, &r, {.H2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT})
 	} else {
 		us_runtime(&r)
-		assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+		assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
 		assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 		started = us_start(t, &site.app, &r, {protocols = {.H2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT}})
 	}

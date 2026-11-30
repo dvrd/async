@@ -59,7 +59,7 @@ server_config_refuses_fields_it_owns :: proc(t: ^testing.T) {
 	scope, created := budget_create_root({bytes = 1 << 20, streams = 4, jobs = 4})
 	testing.expect_value(t, created, Budget_Scope_Error.None)
 	defer budget_release_scope(&scope)
-	store := (^Credential_Store)(uintptr(8))
+	store := (^Certificate)(uintptr(8))
 	alpn := []string{ALPN_HTTP1}
 	for config in ([]Server_Config {
 			{http1 = {scope = scope}},
@@ -67,8 +67,8 @@ server_config_refuses_fields_it_owns :: proc(t: ^testing.T) {
 			{http2 = {scope = scope}},
 			{http2 = {connection_limits = {bytes = 1}}},
 			{http3 = {endpoint = {net.IP4_Loopback, 4433}}},
-			{tls = Accept_TLS_Config{store = store, alpn = alpn}},
-			{tls = Accept_TLS_Config{store = store, require_alpn = true}},
+			{tls = Accept_TLS_Config{certificates = {store}, next_protos = alpn}},
+			{tls = Accept_TLS_Config{certificates = {store}, require_alpn = true}},
 		}) {
 		_, valid := server_config_resolve(nil, config)
 		testing.expectf(t, !valid, "%v is refused", config)

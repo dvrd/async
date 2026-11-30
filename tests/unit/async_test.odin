@@ -63,26 +63,26 @@ root_aliases_the_transport_tls_names :: proc(t: ^testing.T) {
 	testing.expect(t, failure == nil)
 	peer: tls_api.Peer_Identity = Peer_Identity{authenticated = true}
 	testing.expect(t, peer.authenticated)
-	auth: tls_api.Client_Auth_Config = Client_Auth_Config{mode = Client_Auth_Mode.Disabled}
-	testing.expect(t, auth.mode == tls_api.Client_Auth_Mode.Disabled)
+	auth: tls_api.Client_Auth_Config = Client_Auth_Config{client_auth = Client_Auth_Type.No_Client_Cert}
+	testing.expect(t, auth.client_auth == tls_api.Client_Auth_Type.No_Client_Cert)
 	tickets: ^tls_api.Server_Ticket_Config = (^Server_Ticket_Config)(nil)
 	keys: ^tls_api.Server_Ticket_Keys = (^Server_Ticket_Keys)(nil)
 	session: ^tls_api.Session = (^Session)(nil)
 	cache: ^tls_api.Session_Cache = (^Session_Cache)(nil)
-	pool: ^tls_api.Root_Pool = (^Root_Pool)(nil)
-	store: ^tls_api.Credential_Store = (^Credential_Store)(nil)
+	pool: ^tls_api.Cert_Pool = (^Cert_Pool)(nil)
+	store: ^tls_api.Certificate = (^Certificate)(nil)
 	testing.expect(t, tickets == nil && keys == nil && session == nil && cache == nil && pool == nil && store == nil)
 	policy: tls_api.Address_Policy = Address_Policy(proc(_: string, _: []net.Endpoint, _: rawptr) -> bool {return true})
 	testing.expect(t, policy != nil)
-	store_error: tls_api.Error = Credential_Store_Error.Busy
+	store_error: tls_api.Error = Certificate_Error.Busy
 	testing.expect(t, store_error == .Busy)
 	_ = tls_api.server_ticket_keys_init == server_ticket_keys_init
 	_ = tls_api.server_ticket_keys_rotate == server_ticket_keys_rotate
 	_ = tls_api.server_ticket_keys_close == server_ticket_keys_destroy
-	_ = tls_api.root_pool_parse == root_pool_parse
-	_ = tls_api.root_pool_load_file == root_pool_load_file
-	_ = tls_api.root_pool_load_system == root_pool_load_system
-	_ = tls_api.root_pool_destroy == root_pool_destroy
+	_ = tls_api.cert_pool_parse == cert_pool_parse
+	_ = tls_api.cert_pool_load_file == cert_pool_load_file
+	_ = tls_api.cert_pool_load_system == cert_pool_load_system
+	_ = tls_api.cert_pool_destroy == cert_pool_destroy
 }
 
 // The budget, owned, signal and offload names alias the capsules'

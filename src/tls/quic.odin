@@ -57,13 +57,14 @@ quic_application_secrets_mutual :: proc(
 	now: time.Time,
 	local_parameters,
 	peer_parameters: []u8,
-	identity: ^Credential_Store,
+	certificates: []^Certificate,
 	allocator: mem.Allocator,
-	identity_lease: ^Credential_Lease = nil,
+	get_client_certificate: Get_Client_Certificate = nil,
+	get_client_certificate_user: rawptr = nil,
 	session: ^Session = nil,
 	early_allowed: bool = false,
 ) -> (Quic_Application_Keys, []u8, Error) {
-	r0, r1, failure := engine_quic_application_secrets_mutual(handshake_secret, client_hello, server_hello, handshake_messages, server_name, roots, now, local_parameters, peer_parameters, identity, allocator, identity_lease, session, early_allowed)
+	r0, r1, failure := engine_quic_application_secrets_mutual(handshake_secret, client_hello, server_hello, handshake_messages, server_name, roots, now, local_parameters, peer_parameters, certificates, allocator, get_client_certificate, get_client_certificate_user, session, early_allowed)
 	return r0, r1, quic_secret_error(failure)
 }
 
@@ -827,9 +828,10 @@ engine_quic_application_secrets_mutual :: proc(
 	roots: []^x509.Certificate,
 	now: time.Time,
 	local_parameters, peer_parameters: []u8,
-	identity: ^Credential_Store,
+	certificates: []^Certificate,
 	allocator: mem.Allocator,
-	identity_lease: ^Credential_Lease = nil,
+	get_client_certificate: Get_Client_Certificate = nil,
+	get_client_certificate_user: rawptr = nil,
 	session: ^Session = nil,
 	early_allowed: bool = false,
 ) -> (
@@ -947,12 +949,13 @@ engine_quic_application_secrets_mutual :: proc(
 	}
 	auth: []u8
 	if requested {
-		wire, e := client_authentication_flight(
-			identity,
+		wire, e := client_certificates_flight(
+			certificates,
+			get_client_certificate,
+			get_client_certificate_user,
 			schemes[:scheme_count],
 			&transcript,
 			allocator,
-			identity_lease,
 		)
 		if e != nil {
 			// The flight names a cause only for a leaf that may not sign.
@@ -1016,37 +1019,23 @@ quic_ee_has_early :: proc(message: []u8) -> bool {
 }
 
 Quic_Session_Scope :: struct {
-	server_name:        string,
-	roots:              []^x509.Certificate,
-	identity:           ^Credential_Store,
-	identity_lease:     ^Credential_Lease,
-	profile:            []u8,
-	local_profile:      []u8,
-	port:               u16,
-	roots_identity:     [32]u8,
-	has_roots_identity: bool,
+	server_name:                 string,
+	roots:                       []^x509.Certificate,
+	// The client's certificates and the callback choosing among them, as the
+	// handshake was given them: sessions are scoped by them.
+	certificates:                []^Certificate,
+	get_client_certificate:      Get_Client_Certificate,
+	get_client_certificate_user: rawptr,
+	profile:                     []u8,
+	local_profile:               []u8,
+	port:                        u16,
+	roots_identity:              [32]u8,
+	has_roots_identity:          bool,
 }
 
 @(private)
 quic_scope_identity :: proc(scope: Quic_Session_Scope) -> (identity: [32]u8, present, valid: bool) {
-	if scope.identity == nil {
-		return {}, false, scope.identity_lease == nil
-	}
-	lease: Credential_Lease
-	if scope.identity_lease != nil {
-		lease = scope.identity_lease^
-	} else {
-		l, e := credential_store_acquire(scope.identity)
-		if e != nil {
-			return {}, true, false
-		}
-		lease = l
-		defer _ = credential_store_release(scope.identity, &lease)
-		f, fe := credential_store_fingerprint(scope.identity, lease)
-		return f, true, fe == nil
-	}
-	f, fe := credential_store_fingerprint(scope.identity, lease)
-	return f, true, fe == nil
+	return client_certificates_identity(scope.certificates, scope.get_client_certificate, scope.get_client_certificate_user)
 }
 
 @(private)

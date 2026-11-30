@@ -36,40 +36,25 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	server := new(Live)
 	defer free(server)
 	defer live_close(server)
-	cred, ce := tls.credential_create(
+	store, se := tls.certificate_from_pem(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
-		{},
-		context.allocator,
 	)
-	testing.expect_value(t, ce, nil)
-	if ce != nil {
-		return
-	}
-	store, se := tls.credential_store_create({}, context.allocator)
 	testing.expect_value(t, se, nil)
 
 	if se != nil {
-		tls.credential_destroy(&cred)
 		return
 	}
 
 	defer {
 		live_close(server)
-		tls.credential_store_destroy(&store)
-	}
-
-	re := tls.credential_store_replace(store, &cred)
-	testing.expect_value(t, re, nil)
-
-	if re != nil {
-		tls.credential_destroy(&cred)
-		return
+		tls.certificate_destroy(store)
 	}
 
 	server.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = store,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = store,
 	}
 
 	response_fields := [2]Field{{"x-dynamic", "independent-peer", false}, {"set-cookie", "session=synthetic", false}}

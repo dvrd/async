@@ -7,7 +7,7 @@ import "core:net"
 import "core:testing"
 import "core:time"
 
-matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Credential_Store {
+matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Certificate {
 	if ecdsa {
 		return mtls_store(
 			t,
@@ -18,23 +18,23 @@ matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Credential_Store {
 	return mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
 }
 
-matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
+matrix_roots :: proc(roots: ^Cert_Pool, ecdsa: bool) {
 	trust := #load("../../tests/testdata/mtls/root.pem")
 	if ecdsa {
 		// A self-signed leaf, trusted as its own anchor.
 		trust = #load("../../tests/testdata/credentials/p256-valid.pem")
 	}
 
-	parsed := engine_root_pool_parse(roots, trust)
+	parsed := engine_cert_pool_parse(roots, trust)
 	assert(parsed == nil)
 }
 
-mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Credential_Store {
+mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Certificate {
 	credential, e := credential_create(cert, key, {}, context.allocator)
 	assert(e == nil)
-	owner, se := credential_store_create({}, context.allocator)
+	owner, se := certificate_create({}, context.allocator)
 	assert(se == nil)
-	assert(credential_store_replace(owner, &credential) == nil)
+	assert(certificate_publish(owner, &credential) == nil)
 	return owner
 }
 

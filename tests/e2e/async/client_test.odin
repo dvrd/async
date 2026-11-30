@@ -110,8 +110,8 @@ UC_Runner :: struct {
 	done:        sync.Sema,
 }
 
-uc_dial :: proc(port: int, roots: ^async.Root_Pool) -> async.Dial_Config {
-	return {host = "127.0.0.1", port = port, tls = async.Dial_TLS{server_name = "synthetic.invalid", roots = roots}}
+uc_dial :: proc(port: int, roots: ^async.Cert_Pool) -> async.Dial_Config {
+	return {host = "127.0.0.1", port = port, tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = roots}}
 }
 
 uc_run :: proc(t: ^testing.T, run: ^UC_Runner, r: ^async.Runtime) -> bool {
@@ -337,12 +337,12 @@ uc_payload :: proc(size: int) -> []u8 {
 UC_Site :: struct {
 	app:   US_App,
 	pool:  async.H3_Pool,
-	roots: async.Root_Pool,
+	roots: async.Cert_Pool,
 }
 
 uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol], http1: async.H1_Server_Config = {}, http2: async.H2_Server_Config = {}) -> bool {
 	us_runtime(r)
-	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 	config := async.Server_Config {
 		tls       = us_tls(&site.app),
@@ -358,7 +358,7 @@ uc_site_stop :: proc(t: ^testing.T, site: ^UC_Site) {
 	us_stop(t, &site.app)
 	async.h3_pool_destroy(&site.pool)
 	us_end(t, &site.app)
-	async.root_pool_destroy(&site.roots)
+	async.cert_pool_destroy(&site.roots)
 }
 
 // Default protocols over TLS take HTTP/2 by ALPN; {.HTTP1} takes HTTP/1.1;
@@ -985,10 +985,10 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 		return
 	}
 	// Roots of another CA than the one behind the site's certificate.
-	other := new(async.Root_Pool, runtime.heap_allocator())
+	other := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(other, runtime.heap_allocator())
-	assert(async.root_pool_parse(other, ROOT) == nil)
-	defer async.root_pool_destroy(other)
+	assert(async.cert_pool_parse(other, ROOT) == nil)
+	defer async.cert_pool_destroy(other)
 	port := site.app.port
 	dial := uc_dial(port, other)
 	configs := [?]async.Client_Config {
@@ -1173,7 +1173,7 @@ UC_H3_Peer :: struct {
 	listener: http3.Listener,
 	worker:   ^thread.Thread,
 	stop:     bool,
-	store:    ^async.Credential_Store,
+	store:    ^async.Certificate,
 	port:     int,
 }
 
@@ -1188,12 +1188,13 @@ uc_h3_handler :: proc(user: rawptr, request: ^http3.Server_Request, response: ^h
 }
 
 uc_h3_start :: proc(t: ^testing.T, p: ^UC_H3_Peer) -> bool {
-	store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+	store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 	assert(error == nil)
 	p.store = store
 	p.listener.config = http3.listener_config_default()
 	p.listener.config.endpoint = {net.IP4_Loopback, 0}
-	p.listener.config.credentials = store
+	p.listener.config.get_certificate = e2e_certificate
+	p.listener.config.get_certificate_user = store
 	p.listener.config.on_request = uc_h3_handler
 	port, listening := http3.listener_listen(&p.listener)
 	if !testing.expect(t, listening, "the capsule listener listens") {
@@ -1217,7 +1218,7 @@ uc_h3_stop :: proc(p: ^UC_H3_Peer) {
 		thread.destroy(p.worker)
 	}
 	http3.listener_close(&p.listener)
-	_ = async.credential_store_destroy(p.store)
+	_ = async.certificate_destroy(p.store)
 }
 
 // The same over HTTP/3, against a server that sends response trailers:
@@ -1235,9 +1236,9 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		return
 	}
-	roots := new(async.Root_Pool, runtime.heap_allocator())
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
 	assert(async.h3_pool_init(pool, {}).kind == .None)
@@ -1257,7 +1258,7 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	testing.expectf(t, string(j.trailer_text[:j.trailer_len]) == "x-checksum: abc", "trailer %q", string(j.trailer_text[:j.trailer_len]))
 	uc_free(&run)
 	testing.expect_value(t, async.h3_pool_destroy(pool).kind, async.Error_Kind.None)
-	async.root_pool_destroy(roots)
+	async.cert_pool_destroy(roots)
 	uc_h3_stop(peer)
 	end_runtime(t, &r)
 }

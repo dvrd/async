@@ -72,7 +72,7 @@ tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 	offer := TLS12_Client_Hello {
 		server_name    = conn.config.server_name,
 		random         = conn.tls12.client_random,
-		alpn_protocols = conn.config.alpn_protocols,
+		alpn_protocols = conn.config.next_protos,
 	}
 	hello, decode_error := tls12_server_hello_decode(conn.tls12.server_hello[:len(message)], offer, true)
 	if decode_error != .None {

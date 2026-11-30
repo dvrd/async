@@ -107,7 +107,7 @@ In_Stream :: struct {
 	msg:                                            Stream,
 }
 
-// Caller owns credentials for the listener lifetime. No implicit identity or bind.
+// Caller owns the certificates for the listener lifetime. No implicit identity or bind.
 Live_Config :: struct {
 	request_phases:          Request_Phase_Policy,
 	idle:                    Idle_Config,
@@ -123,7 +123,11 @@ Live_Config :: struct {
 	qpack:                   Qpack_Config,
 	retry:                   ^quic.Retry_Tokens,
 	endpoint:                net.Endpoint,
-	credentials:             ^tls.Credential_Store,
+	// The certificates to serve and the callback choosing among them, as
+	// tls.Server_Async_Config's: one of the two is required.
+	certificates:            []^tls.Certificate,
+	get_certificate:         tls.Get_Certificate,
+	get_certificate_user:    rawptr,
 	on_request:              Request_Handler,
 	on_request_user:         rawptr,
 	on_request_release:      Request_Release,
@@ -244,7 +248,7 @@ LISTENER_RETRY_MAX_AGE :: i64(10)
 // A Live_Config with every field at its documented default: a 30 s idle
 // timeout, handshake and request budgets, LISTENER_CONNECTIONS connections and
 // REQUEST_FIELDS fields of REQUEST_FIELD_BYTES octets per request. endpoint and
-// credentials are unset: a listener needs both.
+// certificates are unset: a listener needs both.
 listener_config_default :: proc() -> Live_Config {
 	return {
 		idle = {timeout = 30 * time.Second},
@@ -256,7 +260,17 @@ listener_config_default :: proc() -> Live_Config {
 	}
 }
 
-// Whether listener_listen and live_prepare accept config: credentials set,
+// Whether config names a certificate to serve: a callback, or a list without nil.
+live_certificates_valid :: proc(config: Live_Config) -> bool {
+	for cert in config.certificates {
+		if cert == nil {
+			return false
+		}
+	}
+	return len(config.certificates) > 0 || config.get_certificate != nil
+}
+
+// Whether listener_listen and live_prepare accept config: certificates set,
 // every bound and policy in range. Whether a socket is already bound is not
 // part of the configuration and is not checked here.
 live_config_valid :: proc(config: Live_Config) -> bool {
@@ -275,7 +289,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.handshake_timeout >= 0 &&
 		config.endpoint.port >= 0 &&
 		config.endpoint.port <= 65535 &&
-		config.credentials != nil &&
+		live_certificates_valid(config) &&
 		reset_config_valid(config.reset, config.retry) &&
 		live_early_policy_valid(config.tickets, config.early_request_policy) &&
 		tls.client_auth_config_valid(config.client_auth) &&
@@ -440,7 +454,6 @@ Live :: struct {
 	adopted:                                                   bool,
 	hs:                                                        quic.Handshake,
 	owner:                                                     tls.Server_Handshake,
-	store:                                                     ^tls.Credential_Store,
 	initial_mem:                                               [3][64]u8,
 	odcid:                                                     [20]u8,
 	odcid_len:                                                 int,
@@ -630,7 +643,6 @@ live_close :: proc(state: ^Live) {
 
 	live_reset_release(state)
 	qpack_transport_destroy(&state.qpack)
-	state.store = nil // Borrowed from config; the application retains ownership.
 }
 
 // Binds the explicit caller endpoint. Zero port requests an ephemeral port.
@@ -686,7 +698,6 @@ live_prepare :: proc(state: ^Live) -> bool {
 		return false
 	}
 
-	state.store = state.config.credentials
 	state.peer_ack_delay_ms = 25
 	// RFC 9000's default, for a peer that does not advertise one.
 	state.peer_ack_delay_exponent = 3
@@ -1448,13 +1459,19 @@ live_drain :: proc(state: ^Live) -> bool {
 			se := tls.server_handshake_select_parameters(
 				&state.owner,
 				event.id,
-				{mode = .QUIC, alpn_protocols = []string{"h3"}, quic_transport_parameters = params[:n]},
+				{mode = .QUIC, next_protos = []string{"h3"}, quic_transport_parameters = params[:n]},
 			)
 			if se != nil {
 				die(state, "parameters")
 				return false
 			}
-			fe := tls.server_handshake_start_flight(&state.owner, state.store, time.now())
+			cert := tls.server_handshake_select_certificate(
+				&state.owner,
+				state.config.certificates,
+				state.config.get_certificate,
+				state.config.get_certificate_user,
+			)
+			fe := tls.server_handshake_start_flight(&state.owner, cert, time.now())
 			if fe != nil {
 				die(state, "flight")
 				return false

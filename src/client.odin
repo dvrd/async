@@ -61,7 +61,7 @@ Client_Config :: struct {
 	// Where the origin is: host, port, DNS, the address policy and TLS. Nil
 	// tls dials cleartext. What the client sets itself must be left zero
 	// (.Invalid_Config otherwise): deadline (dial_timeout bounds each dial)
-	// and tls.alpn (set from protocols). dns_ids is ignored: every dial draws
+	// and tls.next_protos (set from protocols). dns_ids is ignored: every dial draws
 	// fresh query IDs, so a long-lived client never repeats them, and a value
 	// given here has nothing to override. A zero stream.allocator is
 	// allocator.
@@ -1000,7 +1000,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	result.dial.dns_ids = nil
 	_, alpn := config.dial.tls.?
 	if alpn {
-		alpn = config.dial.tls.?.alpn != nil
+		alpn = config.dial.tls.?.next_protos != nil
 	}
 	valid :=
 		config.dial.deadline == {} &&
@@ -1143,7 +1143,7 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	dial := c._config.dial
 	dial.deadline = client_h3_deadline(c._runtime, x._deadline)
 	if options, secure := dial.tls.?; secure {
-		options.alpn = nil
+		options.next_protos = nil
 		dial.tls = options
 	}
 	if error := h3_exchange_begin(
@@ -1352,7 +1352,7 @@ client_dial :: proc(c: ^Client) -> Error {
 	dial := c._config.dial
 	dial.deadline = deadline_after(c._runtime, c._config.dial_timeout)
 	if options, secure := dial.tls.?; secure {
-		options.alpn = c._alpn[:c._alpn_count]
+		options.next_protos = c._alpn[:c._alpn_count]
 		dial.tls = options
 	}
 	if dial.stream.allocator.procedure == nil {

@@ -2346,7 +2346,7 @@ WS_Client_Options :: struct {
 WS_Dial_Config :: struct {
 	// Nil: the Stream given to ws_dial_begin is already open. Otherwise it is
 	// dialed with this configuration; a TLS dial offers ALPN http/1.1 only,
-	// so dial.tls.alpn must be left nil (.Invalid_Config otherwise).
+	// so dial.tls.next_protos must be left nil (.Invalid_Config otherwise).
 	dial:     Maybe(Dial_Config),
 	options:  WS_Client_Options,
 	// The upgrade request's exchange.
@@ -2430,7 +2430,7 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 	}
 	if dial, dialing := config.dial.?; dialing {
 		// The upgrade sets the ALPN offer itself (docs/configs.md section 4).
-		if tls, secure := dial.tls.?; secure && tls.alpn != nil {
+		if tls, secure := dial.tls.?; secure && tls.next_protos != nil {
 			return {kind = .Invalid_Config}
 		}
 	}
@@ -2493,7 +2493,7 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 		error = {kind = .Invalid_Config}
 	} else if dial, ok := config.dial.?; ok {
 		if tls, secure := dial.tls.?; secure {
-			tls.alpn = ws_alpn[:]
+			tls.next_protos = ws_alpn[:]
 			dial.tls = tls
 		}
 		error = dial_begin(stream, task, dial)

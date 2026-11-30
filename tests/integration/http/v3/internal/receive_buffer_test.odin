@@ -53,10 +53,11 @@ receive_buffer_granted :: proc(t: ^testing.T, wanted: int) -> int {
 }
 
 // The receive buffer of a listener with receive_buffer_bytes set to wanted.
-receive_buffer_of_listener :: proc(t: ^testing.T, store: ^tls.Credential_Store, wanted: int) -> int {
+receive_buffer_of_listener :: proc(t: ^testing.T, store: ^tls.Certificate, wanted: int) -> int {
 	l: Listener
 	l.config = listener_config_default()
-	l.config.credentials = store
+	l.config.get_certificate = h3_test_get_certificate
+	l.config.get_certificate_user = store
 	l.config.endpoint = {net.IP4_Loopback, 0}
 	l.config.receive_buffer_bytes = wanted
 	_, listened := listener_listen(&l)
@@ -75,7 +76,7 @@ receive_buffer_of_listener :: proc(t: ^testing.T, store: ^tls.Credential_Store, 
 @(test)
 listener_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	system := receive_buffer_granted(t, 0)
 	granted := receive_buffer_granted(t, LISTENER_RECEIVE_BUFFER)
 
@@ -99,9 +100,10 @@ listener_asks_for_its_receive_buffer :: proc(t: ^testing.T) {
 @(test)
 listener_refuses_an_invalid_receive_buffer :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	config := listener_config_default()
-	config.credentials = store
+	config.get_certificate = h3_test_get_certificate
+	config.get_certificate_user = store
 	config.endpoint = {net.IP4_Loopback, 0}
 	testing.expect_value(t, config.receive_buffer_bytes, 0)
 	testing.expect_value(t, listener_receive_buffer(config), LISTENER_RECEIVE_BUFFER)
@@ -133,7 +135,7 @@ receive_buffer_of_client :: proc(t: ^testing.T, wanted: int) -> int {
 		receive_buffer_bytes = wanted,
 	}
 	deadline := time.time_add(time.now(), 5 * time.Second)
-	opened := client_start_open(c, {net.IP4_Loopback, 9}, "synthetic.invalid", nil, deadline, &request, nil, {}, true)
+	opened := client_start_open(c, {net.IP4_Loopback, 9}, "synthetic.invalid", nil, deadline, &request, {}, true)
 	defer client_close(c)
 	if !testing.expectf(t, opened && c.have_socket, "a client with receive_buffer_bytes %d", wanted) {
 		return 0

@@ -146,9 +146,9 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool) {
 	assert(async.init(p.r, {workers = 2, task_capacity = CC_MAX_CONNS + 8, io_capacity = 4 * CC_MAX_CONNS}).kind == .None)
 	assert(async.start(p.r).kind == .None)
 	if secure {
-		store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+		store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 		assert(error == nil)
-		p.accept = {store = store, alpn = cc_alpn[:]}
+		p.accept = {get_certificate = e2e_certificate, get_certificate_user = store, next_protos = cc_alpn[:]}
 	}
 	p.listener, p.port = loopback_listener()
 	p.acceptor = thread.create_and_start_with_poly_data(p, proc(p: ^CC_Peer) {
@@ -206,8 +206,8 @@ cc_peer_stop :: proc(t: ^testing.T, p: ^CC_Peer) {
 	}
 	end_runtime(t, p.r)
 	free(p.r, runtime.heap_allocator())
-	if p.accept.store != nil {
-		testing.expect(t, async.credential_store_destroy(p.accept.store) == nil)
+	if p.accept.get_certificate_user != nil {
+		testing.expect(t, async.certificate_destroy(cast(^async.Certificate)p.accept.get_certificate_user) == nil)
 	}
 }
 
@@ -802,7 +802,7 @@ cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mod
 	r := new(async.Runtime, runtime.heap_allocator())
 	defer free(r, runtime.heap_allocator())
 	us_runtime(r)
-	roots: ^async.Root_Pool
+	roots: ^async.Cert_Pool
 	run.port, run.jobs = peer.port, jobs
 	run.config = {
 		dial      = {host = "127.0.0.1", port = peer.port},
@@ -811,11 +811,11 @@ cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mod
 	}
 	run.base = "http://127.0.0.1"
 	if secure {
-		roots = new(async.Root_Pool, runtime.heap_allocator())
-		assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+		roots = new(async.Cert_Pool, runtime.heap_allocator())
+		assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
 		run.config.dial.tls = async.Dial_TLS {
 			server_name = "synthetic.invalid",
-			roots       = roots,
+			root_cas       = roots,
 		}
 		run.base = "https://synthetic.invalid"
 	}
@@ -826,7 +826,7 @@ cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mod
 	end_runtime(t, r)
 	cc_peer_stop(t, peer)
 	if roots != nil {
-		async.root_pool_destroy(roots)
+		async.cert_pool_destroy(roots)
 		free(roots, runtime.heap_allocator())
 	}
 }

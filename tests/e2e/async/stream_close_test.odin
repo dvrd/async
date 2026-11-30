@@ -83,7 +83,7 @@ Flood_Closer :: struct {
 Flood_Sender :: struct {
 	socket:  net.TCP_Socket,
 	secure:  bool,
-	roots:   ^tls.Root_Pool,
+	roots:   ^tls.Cert_Pool,
 	sent:    int,
 	// Above zero: the peer sends limit bytes, waits for close_when (when
 	// set), ends the connection (TLS: without close_notify, so only the TCP
@@ -362,14 +362,14 @@ flood_run :: proc(
 	r := new(async.Runtime, allocator)
 	defer free(r, allocator)
 	new_runtime(r)
-	store: ^async.Credential_Store
-	roots: ^tls.Root_Pool
+	store: ^async.Certificate
+	roots: ^tls.Cert_Pool
 	if use_tls {
-		made, error := async.credential_store_from_pem(CHAIN, KEY, allocator)
+		made, error := async.certificate_from_pem(CHAIN, KEY, allocator)
 		assert(error == nil)
 		store = made
-		roots = new(tls.Root_Pool, allocator)
-		assert(tls.root_pool_parse(roots, ROOT, allocator) == nil)
+		roots = new(tls.Cert_Pool, allocator)
+		assert(tls.cert_pool_parse(roots, ROOT, allocator) == nil)
 	}
 	client, accepted := loopback_pair()
 
@@ -383,7 +383,7 @@ flood_run :: proc(
 	closer^ = {
 		r           = r,
 		secure      = use_tls,
-		accept      = {store = store},
+		accept      = {certificates = {store}},
 		mode        = mode,
 		close_after = close_after,
 		peer_end    = peer_end,
@@ -416,8 +416,8 @@ flood_run :: proc(
 	testing.expect(t, sync.sema_wait_with_timeout(&sender.done, 40 * time.Second), "the sender stopped")
 	end_runtime(t, r)
 	if use_tls {
-		testing.expect(t, async.credential_store_destroy(store) == nil)
-		tls.root_pool_destroy(roots)
+		testing.expect(t, async.certificate_destroy(store) == nil)
+		tls.cert_pool_destroy(roots)
 		free(roots, allocator)
 	}
 

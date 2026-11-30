@@ -1263,7 +1263,7 @@ WSE_H3_Server :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
 	listener:    async.H3_Listener,
-	store:       ^async.Credential_Store,
+	store:       ^async.Certificate,
 	config:      async.WS_Session_Config,
 	port:        int,
 	begun:       bool,
@@ -1289,7 +1289,8 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		s.begun = true
 		config := async.H3_Listener_Config {
 			endpoint                = {net.IP4_Loopback, 0},
-			credentials             = s.store,
+			get_certificate         = e2e_certificate,
+			get_certificate_user    = s.store,
 			enable_connect_protocol = true,
 		}
 		s.begin_error = async.h3_listener_begin(&s.listener, &s.task, config, wse_h3_handler, s)
@@ -1349,7 +1350,7 @@ WSE_H3_Client :: struct {
 	r:        ^async.Runtime,
 	task:     async.Task,
 	pool:     ^async.H3_Pool,
-	roots:    ^async.Root_Pool,
+	roots:    ^async.Cert_Pool,
 	port:     int,
 	config:   async.WS_Session_Config,
 	script:   bool,
@@ -1370,7 +1371,7 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			host     = "127.0.0.1",
 			port     = c.port,
 			deadline = async.deadline_after(c.r, 20 * time.Second),
-			tls      = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots},
+			tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 		}
 		options := async.WS_Client_Options {
 			authority    = "synthetic.invalid",
@@ -1397,7 +1398,7 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 // Runs the listener and the client against it until the client finished and
 // the listener released the request, then stops the listener.
 wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, client: ^WSE_H3_Client) {
-	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+	store, store_error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 	assert(store_error == nil)
 	server.r, server.store = r, store
 	server.task = {
@@ -1409,8 +1410,8 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 	assert(async.wake(r, &server.task))
 	ready := sync.sema_wait_with_timeout(&server.ready, 5 * time.Second)
 	if testing.expectf(t, ready && server.begin_error.kind == .None, "the listener began: %v", server.begin_error) {
-		roots: async.Root_Pool
-		assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+		roots: async.Cert_Pool
+		assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 		pool := new(async.H3_Pool, runtime.heap_allocator())
 		assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 		client.r, client.pool, client.roots, client.port = r, pool, &roots, server.port
@@ -1430,13 +1431,13 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		testing.expectf(t, released >= accepts, "the listener released the request: %d of %d", released, accepts)
 		async.h3_pool_destroy(pool)
 		free(pool, runtime.heap_allocator())
-		async.root_pool_destroy(&roots)
+		async.cert_pool_destroy(&roots)
 	}
 	sync.atomic_store(&server.stop, true)
 	async.h3_listener_wake(&server.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, r)
-	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
+	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 }
 
 wse_h3_runtime :: proc(r: ^async.Runtime) {

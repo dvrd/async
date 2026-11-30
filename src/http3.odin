@@ -88,8 +88,11 @@ H3_CONNECTION_HANDLERS :: 16
 H3_Listener_Config :: struct {
 	// The UDP endpoint to bind; port 0 picks one (h3_listener_port).
 	endpoint:                    net.Endpoint,
-	// The server's certificate and key. Required.
-	credentials:                 ^Credential_Store,
+	// The certificates to serve and the callback choosing among them, as
+	// Accept_TLS_Config's. One of the two is required.
+	certificates:                []^Certificate,
+	get_certificate:             Get_Certificate,
+	get_certificate_user:        rawptr,
 	// Zero is the capsule's 30 s.
 	idle:                        H3_Idle_Config,
 	// How long a handshake and a request may take. Zero is
@@ -1106,7 +1109,9 @@ h3_deadline_left :: proc(r: ^Runtime, d: Deadline) -> time.Duration {
 h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Config, bool) {
 	live := http3.listener_config_default()
 	live.endpoint = config.endpoint
-	live.credentials = config.credentials
+	live.certificates = config.certificates
+	live.get_certificate = config.get_certificate
+	live.get_certificate_user = config.get_certificate_user
 	if config.idle != {} {
 		live.idle = config.idle
 	}

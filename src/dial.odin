@@ -15,20 +15,30 @@ Dial_TLS :: struct {
 	// The name sent as SNI and checked against the certificate. Empty uses
 	// Dial_Config.host, which must then be a name, not an address.
 	server_name:        string,
-	// Trust anchors. Nil uses the platform's roots (on Unix other than
-	// Darwin, SSL_CERT_FILE and SSL_CERT_DIR override them, as in Go).
-	// Borrowed until the handshake completes.
-	roots:              ^Root_Pool,
-	// ALPN protocols in preference order, such as {ALPN_H2, ALPN_HTTP1}. Nil
-	// offers none. Borrowed until the handshake completes.
-	alpn:               []string,
+	// Trust anchors (Go's RootCAs). Nil uses the platform's roots (on Unix
+	// other than Darwin, SSL_CERT_FILE and SSL_CERT_DIR override them, as in
+	// Go). Borrowed until the handshake completes.
+	root_cas:                    ^Cert_Pool,
+	// ALPN protocols in preference order (Go's NextProtos), such as
+	// {ALPN_H2, ALPN_HTTP1}. Nil offers none. Borrowed until the handshake
+	// completes.
+	next_protos:                 []string,
 	// Resumption: a ticket to offer and, with remember_tickets, where new
-	// tickets are stored. Both borrowed and optional.
-	session:            ^Session,
-	session_cache:      ^Session_Cache,
-	remember_tickets:   bool,
-	// The identity sent when the server asks for a client certificate.
-	client_credentials: ^Credential_Store,
+	// tickets are stored (Go's ClientSessionCache). Both borrowed and optional.
+	session:                     ^Session,
+	client_session_cache:        ^Session_Cache,
+	remember_tickets:            bool,
+	// The client's certificates (Go's Certificates): when the server asks for
+	// one, the first whose key signs with a scheme the server accepts is
+	// sent, else none. The list is borrowed as next_protos is: until the
+	// handshake completes, and for a Client's life when it is in its
+	// Client_Config (an HTTP/3 lane copies it). The certificates themselves
+	// must outlive every connection that may present them.
+	certificates:                []^Certificate,
+	// Chooses the certificate instead (Go's GetClientCertificate), called with
+	// what the server asked for and get_client_certificate_user; nil sends none.
+	get_client_certificate:      Get_Client_Certificate,
+	get_client_certificate_user: rawptr,
 }
 
 Dial_Config :: struct {
@@ -329,14 +339,16 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	config := tls_api.Config {
 		server_name        = string(d.server_name[:d.name_size]),
 		handshake_timeout  = left,
-		alpn_protocols     = options.alpn,
-		session            = options.session,
-		session_cache      = options.session_cache,
-		remember_tickets   = options.remember_tickets,
-		client_credentials = options.client_credentials,
+		next_protos                 = options.next_protos,
+		session                     = options.session,
+		client_session_cache        = options.client_session_cache,
+		remember_tickets            = options.remember_tickets,
+		certificates                = options.certificates,
+		get_client_certificate      = options.get_client_certificate,
+		get_client_certificate_user = options.get_client_certificate_user,
 	}
-	if options.roots != nil {
-		config.root_cas = options.roots.roots[:options.roots.count]
+	if options.root_cas != nil {
+		config.root_cas = options.root_cas.roots[:options.root_cas.count]
 		config.no_system_roots = true
 	} else {
 		// The TLS capsule loads the platform's anchors for a non-nil empty
@@ -353,7 +365,7 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	); failure != nil {
 		free(t.client, s._allocator)
 		t.client = nil
-		// Trust roots, credentials, the server name: .Invalid_Config, and an
+		// Trust roots, certificates, the server name: .Invalid_Config, and an
 		// allocation failure its own kind; stream_failure(s).tls says which.
 		return failed(s, error_from_tls(failure), failure)
 	}

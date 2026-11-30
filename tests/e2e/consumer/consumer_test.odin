@@ -337,11 +337,13 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 32, io_capacity = 64}).kind == .None)
 	assert(async.start(&r).kind == .None)
-	store, store_error := async.credential_store_from_pem(CERT, KEY, allocator)
+	store, store_error := async.certificate_from_pem(CERT, KEY, allocator)
 	assert(store_error == nil)
-	roots := new(async.Root_Pool, allocator)
+	// Borrowed by the server until it ends.
+	certificates := [1]^async.Certificate{store}
+	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.root_pool_parse(roots, CERT, allocator) == nil)
+	assert(async.cert_pool_parse(roots, CERT, allocator) == nil)
 	pool := new(async.H3_Pool, allocator)
 	defer free(pool, allocator)
 	assert(async.h3_pool_init(pool, {allocator = allocator}).kind == .None)
@@ -352,7 +354,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	site.r = &r
 	site.config = {
 		endpoint  = {net.IP4_Loopback, port},
-		tls       = async.Accept_TLS_Config{store = store},
+		tls       = async.Accept_TLS_Config{certificates = certificates[:]},
 		protocols = {.HTTP1, .H2, .H3},
 		quic_port = port,
 		websocket = true,
@@ -377,7 +379,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		dial := async.Dial_Config {
 			host = "127.0.0.1",
 			port = port,
-			tls  = async.Dial_TLS{server_name = SERVER_NAME, roots = roots},
+			tls  = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots},
 		}
 		configs := [3]async.Client_Config {
 			{dial = dial, protocols = {.HTTP1}},
@@ -483,12 +485,12 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, intrinsics.atomic_load(&site.ws_closed[p]) == 1, "%v: the server's websocket session closed cleanly", p)
 	}
 	async.h3_pool_destroy(pool)
-	async.root_pool_destroy(roots)
+	async.cert_pool_destroy(roots)
 	testing.expect_value(t, async.wait_idle(&r).kind, async.Error_Kind.None)
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
+	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 }
 
 // ---- A websocket client ----
@@ -503,7 +505,7 @@ WS_Client :: struct {
 	port:      int,
 	path:      string,
 	origin:    string,
-	roots:     ^async.Root_Pool,
+	roots:     ^async.Cert_Pool,
 	pool:      ^async.H3_Pool,
 	alpn:      [1]string,
 	stream:    async.Stream,
@@ -549,7 +551,7 @@ wsc_dial :: proc(c: ^WS_Client) -> async.Dial_Config {
 		host     = "127.0.0.1",
 		port     = c.port,
 		deadline = async.deadline_after(c.r, 15 * time.Second),
-		tls      = async.Dial_TLS{server_name = SERVER_NAME, roots = c.roots, alpn = c.alpn[:] if c.protocol == .H2 else nil},
+		tls      = async.Dial_TLS{server_name = SERVER_NAME, root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .H2 else nil},
 	}
 }
 

@@ -223,7 +223,7 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 	}
 
 	if conn.upstream_client {
-		if check_error := socket_encrypted_extensions_check(encrypted_extensions, conn.config.server_name, conn.config.alpn_protocols); check_error != nil {
+		if check_error := socket_encrypted_extensions_check(encrypted_extensions, conn.config.server_name, conn.config.next_protos); check_error != nil {
 			return handshake_fail(conn, check_error)
 		}
 	}
@@ -232,7 +232,7 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 	selected, early_accepted, extension_error := encrypted_extensions_decode(
 		encrypted_extensions,
 		conn.config.server_name,
-		conn.config.alpn_protocols,
+		conn.config.next_protos,
 		allow_early,
 	)
 	if extension_error != nil {
@@ -323,7 +323,7 @@ handshake_flight_certificates_verify :: proc(
 	}
 
 	defer server_certificates_destroy(&certs, conn.allocator)
-	if !conn.config.unsafe_skip_verify {
+	if !conn.config.insecure_skip_verify {
 		// Upstream's client verifies the chain for the name exactly as given.
 		err: Error
 		if conn.upstream_client {
@@ -764,7 +764,7 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 	}
 	hello := Client_Hello {
 		server_name = conn.config.server_name,
-		alpn_protocols = conn.config.alpn_protocols,
+		alpn_protocols = conn.config.next_protos,
 	}
 	crypto.rand_bytes(hello.random[:])
 	conn.tls12.client_random = hello.random
@@ -1308,7 +1308,7 @@ client_handshake_secrets_install :: proc(conn: ^Conn) {
 	transcript: Handshake_Transcript
 	handshake_hello_transcript(conn, &transcript)
 	// The key log names the connection by the ClientHello random.
-	logger := conn.config.unsafe_secret_logger
+	logger := conn.config.key_log_writer
 	client_random: []u8
 	if logger != nil {
 		client_random = conn.client_hello[CLIENT_HELLO_RANDOM_OFFSET:][:RANDOM_SIZE]
@@ -2447,17 +2447,29 @@ authentication_u24 :: proc(data: []u8, at: int) -> int {
 	return cast(int)data[at] << 16 | cast(int)data[at + 1] << 8 | cast(int)data[at + 2]
 }
 
-Client_Auth_Mode :: enum {
-	Disabled,
-	Request,
-	Require,
+// Client_Auth_Type is what a server asks of the client's certificate, as Go's
+// tls.ClientAuthType. Go's RequestClientCert and RequireAnyClientCert, which
+// accept a certificate without verifying it, are not offered.
+Client_Auth_Type :: enum {
+	// No certificate is asked for (Go's NoClientCert).
+	No_Client_Cert,
+	// A certificate is asked for; the client may send none, but one it sends
+	// must verify against client_cas (Go's VerifyClientCertIfGiven).
+	Verify_Client_Cert_If_Given,
+	// The client must send a certificate that verifies against client_cas
+	// (Go's RequireAndVerifyClientCert).
+	Require_And_Verify_Client_Cert,
 }
 
-// Borrow roots and policy until the handshake finishes. Request accepts an
-// empty certificate, but any supplied identity must authenticate fully.
+// A server's client certificate policy: Go's Config.ClientAuth, ClientCAs and
+// Time. Borrow the roots and the policy until the handshake finishes.
 Client_Auth_Config :: struct {
-	mode:         Client_Auth_Mode,
-	roots:        []^x509.Certificate,
+	client_auth:  Client_Auth_Type,
+	// The roots a client certificate must chain to. Required unless
+	// client_auth is No_Client_Cert.
+	client_cas:   []^x509.Certificate,
+	// The time certificates are checked at (Go's Time, a clock where this is
+	// an instant). Zero is the clock at the check.
 	current_time: time.Time,
 }
 
@@ -2467,13 +2479,14 @@ Peer_Identity :: struct {
 }
 
 client_auth_config_valid :: proc(config: ^Client_Auth_Config) -> bool {
-	if config == nil || config.mode == .Disabled {
+	if config == nil || config.client_auth == .No_Client_Cert {
 		return true
 	}
-	if config.mode != .Request && config.mode != .Require || len(config.roots) == 0 {
+	if config.client_auth != .Verify_Client_Cert_If_Given && config.client_auth != .Require_And_Verify_Client_Cert ||
+	   len(config.client_cas) == 0 {
 		return false
 	}
-	for root in config.roots {
+	for root in config.client_cas {
 		if root == nil {
 			return false
 		}
@@ -2548,17 +2561,100 @@ client_auth_request_decode :: proc(conn: ^Conn, message: []u8) -> Error {
 	return {}
 }
 
-// Produce the client's Certificate and CertificateVerify flight, excluding
-// Finished. The transcript already includes the authenticated server Finished.
-// The result is owned by allocator. Store generations are pinned only while
-// copying/signing; the resulting flight has no borrowed key or DER references.
+// Certificate_Request_Info is what a server asked for when it requested a
+// client certificate, as Go's tls.CertificateRequestInfo.
+Certificate_Request_Info :: struct {
+	// The signature schemes the server accepts, as their TLS code points
+	// (RFC 8446 section 4.2.3). Borrowed for the call.
+	signature_schemes: []u16,
+}
+
+// Get_Client_Certificate chooses the certificate a client sends, as Go's
+// Config.GetClientCertificate. Nil sends none. user is the config's
+// get_client_certificate_user. It runs on the handshake's thread and must not
+// block.
+Get_Client_Certificate :: proc(info: ^Certificate_Request_Info, user: rawptr) -> ^Certificate
+
+// The certificate a client sends for a CertificateRequest offering schemes, as
+// Go's getClientCertificate: the callback's choice, else the first certificate
+// whose key signs with a scheme the server accepts, else none. The chosen
+// generation is pinned until the caller releases the lease.
 @(private)
-client_authentication_flight :: proc(
-	store: ^Credential_Store,
+client_certificate_pin :: proc(
+	certificates: []^Certificate,
+	get_client_certificate: Get_Client_Certificate,
+	user: rawptr,
+	schemes: []u16,
+) -> (
+	cert: ^Certificate,
+	lease: Certificate_Lease,
+	credential: ^Credential,
+	err: Error,
+) {
+	if get_client_certificate != nil {
+		info := Certificate_Request_Info {
+			signature_schemes = schemes,
+		}
+		cert = get_client_certificate(&info, user)
+		if cert == nil {
+			return
+		}
+		lease, credential, err = certificate_pin(cert)
+		if err != nil {
+			return nil, {}, nil, err
+		}
+		return
+	}
+	for candidate in certificates {
+		l, c, e := certificate_pin(candidate)
+		if e != nil {
+			continue
+		}
+		scheme := u16(credential_signature_scheme(c))
+		for offered in schemes {
+			if offered == scheme {
+				return candidate, l, c, nil
+			}
+		}
+		_ = certificate_release(candidate, &l)
+	}
+	return
+}
+
+// Produce the client's Certificate and CertificateVerify flight, excluding
+// Finished, for the certificate client_certificate_pin chose. The transcript
+// already includes the authenticated server Finished. The result is owned by
+// allocator and borrows no key or DER.
+@(private)
+client_certificates_flight :: proc(
+	certificates: []^Certificate,
+	get_client_certificate: Get_Client_Certificate,
+	user: rawptr,
 	schemes: []u16,
 	transcript: ^Handshake_Transcript,
 	allocator: mem.Allocator,
-	identity_lease: ^Credential_Lease = nil,
+	request_context: []u8 = nil,
+) -> (
+	[]u8,
+	Error,
+) {
+	cert, lease, credential, e := client_certificate_pin(certificates, get_client_certificate, user, schemes)
+	if e != nil {
+		return nil, .Authentication_Failed
+	}
+	defer if cert != nil {
+		_ = certificate_release(cert, &lease)
+	}
+	return client_authentication_flight(credential, schemes, transcript, allocator, request_context)
+}
+
+// The flight for one pinned generation, or an empty Certificate for nil.
+@(private)
+client_authentication_flight :: proc(
+	credential: ^Credential,
+	schemes: []u16,
+	transcript: ^Handshake_Transcript,
+	allocator: mem.Allocator,
 	request_context: []u8 = nil,
 ) -> (
 	[]u8,
@@ -2567,31 +2663,13 @@ client_authentication_flight :: proc(
 	if len(request_context) > 255 {
 		return nil, .Malformed_Message
 	}
-	lease: Credential_Lease
-	leased := false
-	defer if leased {
-		_ = credential_store_release(store, &lease)
-	}
 	count, total := 0, 0
 	scheme: u16
-	if store != nil {
-		if identity_lease != nil {
-			lease = identity_lease^
-		} else {
-			l, e := credential_store_acquire(store)
-			if e != nil {
-				return nil, .Authentication_Failed
-			}
-			lease = l
-			leased = true
-		}
-		if credential_store_check_client_leaf(store, lease, time.now()) != nil {
+	if credential != nil {
+		if credential_check_client_leaf(credential, time.now()) != nil {
 			return nil, .Invalid_Certificate_Usage
 		}
-		selected, se := credential_store_signature_scheme(store, lease)
-		if se != nil {
-			return nil, .Authentication_Failed
-		}
+		selected := credential_signature_scheme(credential)
 		for offered in schemes {
 			if offered == u16(selected) {
 				scheme = offered
@@ -2599,13 +2677,9 @@ client_authentication_flight :: proc(
 			}
 		}
 		if scheme != 0 {
-			n, e := credential_store_certificate_count(store, lease)
-			if e != nil {
-				return nil, .Authentication_Failed
-			}
-			count = n
+			count = credential_certificate_count(credential)
 			for i in 0 ..< count {
-				der, der_error := credential_store_certificate_der(store, lease, i)
+				der, der_error := credential_certificate_der(credential, i)
 				if der_error != nil || len(der) > MAX_CERTIFICATE_MESSAGE_SIZE - total - 5 {
 					return nil, .Server_Flight_Oversized
 				}
@@ -2634,7 +2708,7 @@ client_authentication_flight :: proc(
 	server_flight_put24(flight[head - 3:head], total)
 	at := head
 	for i in 0 ..< count {
-		der, e := credential_store_certificate_der(store, lease, i)
+		der, e := credential_certificate_der(credential, i)
 		if e != nil {
 			return nil, .Authentication_Failed
 		}
@@ -2648,8 +2722,8 @@ client_authentication_flight :: proc(
 		digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
 		signed_storage: [MAX_CERTIFICATE_VERIFY_INPUT_SIZE]u8
 		signed := certificate_verify_content(signed_storage[:], transcript_hash(transcript, digest_storage[:]), false)
-		selected, _ := credential_store_signature_scheme(store, lease)
-		n, e := credential_store_sign_sha256(store, lease, selected, signed, flight[at + 8:])
+		selected := credential_signature_scheme(credential)
+		n, e := credential_sign_sha256(credential, selected, signed, flight[at + 8:])
 		if e != nil {
 			return nil, .Authentication_Failed
 		}
@@ -2680,25 +2754,38 @@ client_auth_prepare :: proc(conn: ^Conn) -> Error {
 	if raw_data(conn.client_auth_flight) != nil {
 		return {}
 	}
-	flight, e := client_authentication_flight(
-		conn.config.client_credentials,
+	flight, e := client_certificates_flight(
+		conn.config.certificates,
+		conn.config.get_client_certificate,
+		conn.config.get_client_certificate_user,
 		conn.client_auth_schemes[:conn.client_auth_scheme_count],
 		&conn.server_finished_transcript,
 		conn.allocator,
-		conn.config.client_credential_lease,
 		conn.client_auth_context[:conn.client_auth_context_size],
 	)
 	if e != nil {
 		return e
 	}
-	first := 8 + conn.client_auth_context_size
-	if len(flight) > first + 5 && flight[0] == 11 {
-		n := authentication_u24(flight, first)
-		if n > 0 && n <= len(flight) - first - 3 {
-			conn.session_identity = ticket_hash(flight[first + 3:first + 3 + n])
-			conn.session_identity_present = true
-			conn.session_identity_valid = true
+	if client_certificates_single(conn.config.certificates, conn.config.get_client_certificate) {
+		// The session is scoped by the leaf actually sent.
+		first := 8 + conn.client_auth_context_size
+		if len(flight) > first + 5 && flight[0] == 11 {
+			n := authentication_u24(flight, first)
+			if n > 0 && n <= len(flight) - first - 3 {
+				conn.session_identity = ticket_hash(flight[first + 3:first + 3 + n])
+				conn.session_identity_present = true
+				conn.session_identity_valid = true
+			}
 		}
+	} else {
+		identity, present, valid := client_certificates_identity(
+			conn.config.certificates,
+			conn.config.get_client_certificate,
+			conn.config.get_client_certificate_user,
+		)
+		conn.session_identity = identity
+		conn.session_identity_present = present
+		conn.session_identity_valid = valid
 	}
 	conn.client_auth_flight = flight
 	return {}

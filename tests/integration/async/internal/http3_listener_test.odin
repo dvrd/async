@@ -10,7 +10,7 @@ H3_Watch_Probe :: struct {
 	r:           Runtime,
 	task:        Task,
 	l:           H3_Listener,
-	store:       ^Credential_Store,
+	store:       ^Certificate,
 	begun:       bool,
 	begin_error: Error,
 	resumes:     int,
@@ -27,7 +27,7 @@ H3_Cancel_Probe :: struct {
 	r:           Runtime,
 	task:        Task,
 	l:           H3_Listener,
-	store:       ^Credential_Store,
+	store:       ^Certificate,
 	begin_error: Error,
 	cancelled:   Resume_Result,
 	kept:        bool,
@@ -46,7 +46,7 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	p := new(H3_Watch_Probe)
 	defer free(p)
-	store, loaded := credential_store_from_pem(
+	store, loaded := certificate_from_pem(
 		#load("../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../tests/testdata/credentials/rsa2048.pem"),
 		context.allocator,
@@ -63,7 +63,8 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 				p.begun = true
 				config := H3_Listener_Config {
 					endpoint    = {net.IP4_Loopback, 0},
-					credentials = p.store,
+					get_certificate      = probe_certificate,
+					get_certificate_user = p.store,
 				}
 				handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
 					return .Done
@@ -116,7 +117,7 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	shutdown(&p.r)
 	testing.expect(t, join(&p.r).kind == .None)
 	testing.expect(t, destroy(&p.r).kind == .None)
-	testing.expect(t, credential_store_destroy(store) == nil)
+	testing.expect(t, certificate_destroy(store) == nil)
 }
 
 // h3_listener_cancel, the task's on_cancel, closes the listener at once and
@@ -127,7 +128,7 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	p := new(H3_Cancel_Probe)
 	defer free(p)
-	store, loaded := credential_store_from_pem(
+	store, loaded := certificate_from_pem(
 		#load("../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../tests/testdata/credentials/rsa2048.pem"),
 		context.allocator,
@@ -143,7 +144,8 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 			if p.l._self == nil {
 				config := H3_Listener_Config {
 					endpoint    = {net.IP4_Loopback, 0},
-					credentials = p.store,
+					get_certificate      = probe_certificate,
+					get_certificate_user = p.store,
 				}
 				handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
 					return .Done
@@ -190,5 +192,11 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 	shutdown(&p.r)
 	testing.expect(t, join(&p.r).kind == .None)
 	testing.expect(t, destroy(&p.r).kind == .None)
-	testing.expect(t, credential_store_destroy(store) == nil)
+	testing.expect(t, certificate_destroy(store) == nil)
+}
+
+// Serves the certificate get_certificate_user points at: the probes build
+// their listener config in a resume, which no slice of theirs outlives.
+probe_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
+	return cast(^Certificate)user
 }

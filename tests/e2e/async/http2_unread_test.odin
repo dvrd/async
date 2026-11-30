@@ -164,7 +164,7 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 		started = uc_site_start(t, site, &r, {.H2})
 	} else {
 		us_runtime(&r)
-		assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+		assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
 		assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 		started = us_start(t, &site.app, &r, {protocols = {.H2}})
 	}

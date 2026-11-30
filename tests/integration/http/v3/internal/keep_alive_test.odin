@@ -13,13 +13,14 @@ import "core:time"
 h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
 	server := new(Retry_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
 	}
@@ -39,9 +40,9 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 		thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)

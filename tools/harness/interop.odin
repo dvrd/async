@@ -41,6 +41,30 @@ build_program :: proc(path, binary, work, label: string, flags: []string, others
 	delete(run(command[:], work, label))
 }
 
+// build_in_package builds a program that declares `name`, a package of src/,
+// to reach its private declarations: the program's files are compiled inside a
+// copy of src/<name>, and that copy's tree is the shared collection.
+build_in_package :: proc(path, name, binary, work, label: string, flags: []string) {
+	staged := join(work, "in-package")
+	library := join(staged, "async")
+	copy_tree(SOURCE, library)
+	target := join(library, name)
+	files, read_error := os.read_directory_by_path(path, -1, context.allocator)
+	require(read_error == nil, "read in-package program")
+	defer os.file_info_slice_delete(files, context.allocator)
+	for file in files {
+		if file.type == .Regular && strings.has_suffix(file.name, ".odin") {
+			to := join(target, file.name)
+			require(!os.exists(to) && os.copy_file(to, file.fullpath) == nil, "stage in-package program")
+		}
+	}
+	command := make([dynamic]string)
+	defer delete(command)
+	append(&command, compiler(), "build", target, fmt.tprintf("-collection:shared=%s", staged), fmt.tprintf("-out:%s", binary))
+	append(&command, ..flags)
+	delete(run(command[:], work, label))
+}
+
 child_drain :: proc(c: ^Child, timeout: time.Duration) -> (stdout: string, exit_code: int) {
 	if c.input != nil {
 		os.close(c.input)
@@ -557,7 +581,7 @@ interop_signing :: proc(work: string, report: ^j.Object) {
 	put(report,"openssl",S(interop_output({openssl,"version"},work,"openssl-version")))
 	program :: ROOT + "/tests/interop/tls/signing"
 	binary, peer := join(work,"native"), join(work,"peer")
-	build_program(program,binary,work,interop_label("build"),{fmt.tprintf("-sanitize:%s",sanitizer),"-thread-count:1","-warnings-as-errors"})
+	build_in_package(program,"tls",binary,work,interop_label("build"),{fmt.tprintf("-sanitize:%s",sanitizer),"-thread-count:1","-warnings-as-errors"})
 	interop_output({go,"build","-o",peer,program+"/verify.go"},work,"build-go",180*time.Second)
 	results := array()
 	for profile in ([]string{"rsa2048","rsa4096","p256"}) {

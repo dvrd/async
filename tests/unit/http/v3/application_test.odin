@@ -41,7 +41,7 @@ h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !off.dead)
 	bad := listener_config_default()
-	bad.credentials = (^tls.Credential_Store)(uintptr(8))
+	bad.certificates = {(^tls.Certificate)(uintptr(8))}
 	bad.unproductive_refill = MAX_UNPRODUCTIVE_REFILL + 1
 	testing.expect(t, !live_config_valid(bad), "a refill past MAX_UNPRODUCTIVE_REFILL")
 }
@@ -202,7 +202,7 @@ Flight :: struct {
 	ch_n, sh_n, flight_n: int,
 	params:               [3]u8,
 	shared:               [32]u8,
-	pool:                 tls.Root_Pool,
+	pool:                 tls.Cert_Pool,
 	roots:                []^x509.Certificate,
 	now:                  time.Time,
 }
@@ -396,7 +396,7 @@ build_flight :: proc(t: ^testing.T) -> ^Flight {
 	at += copy(f.flight[at:], server_finished[:])
 	f.flight_n = at
 
-	if tls.root_pool_parse(&f.pool, #load("../../../tests/testdata/credentials/root.pem")) != nil {
+	if tls.cert_pool_parse(&f.pool, #load("../../../tests/testdata/credentials/root.pem")) != nil {
 		testing.expect(t, false)
 		return f
 	}
@@ -410,7 +410,7 @@ free_flight :: proc(f: ^Flight) {
 	if f == nil {
 		return
 	}
-	tls.root_pool_destroy(&f.pool)
+	tls.cert_pool_destroy(&f.pool)
 	free(f)
 }
 

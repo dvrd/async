@@ -7,18 +7,15 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
-load_store :: proc(dir, name: string) -> ^tls.Credential_Store {
+load_store :: proc(dir, name: string) -> ^tls.Certificate {
 	cert, e := os.read_entire_file(fmt.tprintf("%s/%s.pem", dir, name), context.allocator)
 	assert(e == nil)
 	defer delete(cert)
 	key, ke := os.read_entire_file(fmt.tprintf("%s/%s-key.pem", dir, name), context.allocator)
 	assert(ke == nil)
 	defer delete(key)
-	credential, ce := tls.credential_create(cert, key, {}, context.allocator)
-	assert(ce == nil)
-	owner, se := tls.credential_store_create({}, context.allocator)
+	owner, se := tls.certificate_from_pem(cert, key)
 	assert(se == nil)
-	assert(tls.credential_store_replace(owner, &credential) == nil)
 	return owner
 }
 
@@ -41,7 +38,7 @@ State :: struct {
 	mode:                 string,
 	identity:             bool,
 	expected:             [32]u8,
-	store:                ^tls.Credential_Store,
+	store:                ^tls.Certificate,
 	dir:                  string,
 	ticket:               ^tls.Server_Ticket_Config,
 }
@@ -73,22 +70,15 @@ apply :: proc(s: ^State) {
 		assert(tls.server_ticket_keys_rotate(s.keys, time.now()) == nil)
 	}
 	if s.mode == "credential" {
-		replacement := load_store(s.dir, "server")
-		lease, e := tls.credential_store_acquire(replacement)
-		assert(e == nil)
-		_ = tls.credential_store_release(replacement, &lease)
-		tls.credential_store_destroy(&replacement)
 		cert, ce := os.read_entire_file(fmt.tprintf("%s/server.pem", s.dir), context.allocator)
 		assert(ce == nil)
 		defer delete(cert)
 		key, ke := os.read_entire_file(fmt.tprintf("%s/server-key.pem", s.dir), context.allocator)
 		assert(ke == nil)
 		defer delete(key)
-		// The store owns the credential from here on: it must come from an
-		// allocator that outlives the request.
-		next, error := tls.credential_create(cert, key, {}, context.allocator)
-		assert(error == nil)
-		assert(tls.credential_store_replace(s.store, &next) == nil)
+		// The same chain and key, as a new generation: the ticket was bound
+		// to the previous one.
+		assert(tls.certificate_replace(s.store, cert, key) == nil)
 	}
 	if s.mode == "policy" {
 		s.ticket.policy_epoch += 1
@@ -183,17 +173,19 @@ async_handshake :: proc(op: ^tls.Async_Handshake_Operation) {
 main :: proc() {
 	assert(len(os.args) == 4)
 	dir, mode, policy := os.args[1], os.args[2], os.args[3]
-	root: tls.Root_Pool
-	assert(tls.root_pool_load_file(&root, fmt.tprintf("%s/root.pem", dir)) == nil)
-	defer tls.root_pool_destroy(&root)
+	root: tls.Cert_Pool
+	assert(tls.cert_pool_load_file(&root, fmt.tprintf("%s/root.pem", dir)) == nil)
+	defer tls.cert_pool_destroy(&root)
 	if mode == "client" || mode == "client-mtls" || mode == "client-async" || mode == "client-async-mtls" {
-		client_store: ^tls.Credential_Store
+		client_store: ^tls.Certificate
 		if mode == "client-mtls" || mode == "client-async-mtls" {
 			client_store = load_store(dir, "client")
 		}
 		defer if client_store != nil {
-			tls.credential_store_destroy(&client_store)
+			tls.certificate_destroy(client_store)
 		}
+		client_list := [1]^tls.Certificate{client_store}
+		client_certificates := client_list[:] if client_store != nil else nil
 		endpoint, valid := net.parse_endpoint(policy)
 		assert(valid)
 		session: tls.Session
@@ -208,12 +200,12 @@ main :: proc() {
 				}
 				assert(nbio.tcp_async_connection_init(&s.tcp, socket) == nil)
 				config := tls.Config {
-					client_credentials = client_store,
-					server_name        = "localhost",
-					root_cas           = root.roots[:root.count],
-					session            = &session,
-					remember_tickets   = true,
-					alpn_protocols     = []string{"http/1.1"},
+					certificates     = client_certificates,
+					server_name      = "localhost",
+					root_cas         = root.roots[:root.count],
+					session          = &session,
+					remember_tickets = true,
+					next_protos      = []string{"http/1.1"},
 				}
 				assert(
 					tls.async_client(&s.owner, nbio.tcp_async_connection(&s.tcp), nbio.async_executor(), config) ==
@@ -236,12 +228,12 @@ main :: proc() {
 				"127.0.0.1",
 				int(endpoint.port),
 				{
-					client_credentials = client_store,
+					certificates = client_certificates,
 					server_name = "localhost",
 					root_cas = root.roots[:root.count],
 					session = &session,
 					remember_tickets = true,
-					alpn_protocols = []string{"http/1.1"},
+					next_protos = []string{"http/1.1"},
 				},
 			)
 			assert(error == nil)
@@ -256,7 +248,8 @@ main :: proc() {
 		return
 	}
 	owner := load_store(dir, "server")
-	defer tls.credential_store_destroy(&owner)
+	defer tls.certificate_destroy(owner)
+	owners := [1]^tls.Certificate{owner}
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)
@@ -275,22 +268,19 @@ main :: proc() {
 	}
 	if s.identity {
 		client := load_store(dir, "client")
-		lease, e := tls.credential_store_acquire(client)
-		assert(e == nil)
-		fingerprint, fe := tls.credential_store_fingerprint(client, lease)
+		fingerprint, fe := tls.certificate_fingerprint(client)
 		assert(fe == nil)
 		s.expected = fingerprint
-		_ = tls.credential_store_release(client, &lease)
-		tls.credential_store_destroy(&client)
+		tls.certificate_destroy(client)
 	}
 	auth := tls.Client_Auth_Config {
-		mode  = .Require,
-		roots = root.roots[:root.count],
+		client_auth  = .Require_And_Verify_Client_Cert,
+		client_cas = root.roots[:root.count],
 	}
 	config := tls.Server_Async_Config {
-		store      = owner,
-		handshake  = {tickets = &ticket},
-		parameters = {alpn_protocols = []string{"http/1.1"}},
+		certificates = owners[:],
+		handshake    = {tickets = &ticket},
+		parameters   = {next_protos = []string{"http/1.1"}},
 	}
 	if policy == "mtls" {
 		config.handshake.client_auth = &auth

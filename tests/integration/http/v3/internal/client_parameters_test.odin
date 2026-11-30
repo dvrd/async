@@ -33,7 +33,7 @@ Script_Server :: struct {
 	stop:        bool,
 	hs:          quic.Handshake,
 	owner:       tls.Server_Handshake,
-	store:       ^tls.Credential_Store,
+	store:       ^tls.Certificate,
 	buffers:     [3][64]u8,
 	client_scid: [20]u8,
 	client_len:  int,
@@ -183,7 +183,7 @@ script_drain :: proc(s: ^Script_Server, odcid: []u8) -> bool {
 			if tls.server_handshake_select_parameters(
 				   &s.owner,
 				   event.id,
-				   {mode = .QUIC, alpn_protocols = []string{"h3"}, quic_transport_parameters = params[:n]},
+				   {mode = .QUIC, next_protos = []string{"h3"}, quic_transport_parameters = params[:n]},
 			   ) !=
 			   nil {
 				s.failure = "select parameters"
@@ -467,7 +467,7 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		defer free(s)
 		s.fault = fault
 		s.store = retry_test_store(t)
-		defer tls.credential_store_destroy(&s.store)
+		defer tls.certificate_destroy(s.store)
 		assert(tls.server_handshake_init(&s.owner, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 		defer tls.server_handshake_destroy(&s.owner)
 		assert(
@@ -482,8 +482,8 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		s.socket = socket
 		endpoint, _ := net.bound_endpoint(socket)
 		worker := thread.create_and_start_with_poly_data(s, script_server_run)
-		roots: tls.Root_Pool
-		assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+		roots: tls.Cert_Pool
+		assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 		pool := new(Pool)
 		start := time.tick_now()
 		result := pool_exchange_request(
@@ -497,7 +497,7 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		elapsed := time.tick_since(start)
 		pool_close(pool)
 		free(pool)
-		tls.root_pool_destroy(&roots)
+		tls.cert_pool_destroy(&roots)
 		// Let the server read the client's close.
 		time.sleep(50 * time.Millisecond)
 		sync.atomic_store(&s.stop, true)

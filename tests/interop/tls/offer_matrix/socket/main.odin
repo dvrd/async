@@ -33,8 +33,8 @@ main :: proc() {
 		fail("roots: %v", read_error)
 	}
 
-	roots := new(tls.Root_Pool)
-	if parsed := tls.root_pool_parse(roots, pem); parsed != nil {
+	roots := new(tls.Cert_Pool)
+	if parsed := tls.cert_pool_parse(roots, pem); parsed != nil {
 		fail("roots: %v", parsed)
 	}
 

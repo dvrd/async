@@ -317,9 +317,9 @@ h3_peer_env :: proc(cert_buf, body_buf: []u8) -> (port: int, cert, body: string,
 	return
 }
 
-h3_roots :: proc(t: ^testing.T, path: string) -> ^tls.Root_Pool {
-	pool := new(tls.Root_Pool)
-	load_error := tls.root_pool_load_file(pool, path)
+h3_roots :: proc(t: ^testing.T, path: string) -> ^tls.Cert_Pool {
+	pool := new(tls.Cert_Pool)
+	load_error := tls.cert_pool_load_file(pool, path)
 	testing.expect(t, load_error == nil)
 
 	if load_error != nil {
@@ -330,10 +330,10 @@ h3_roots :: proc(t: ^testing.T, path: string) -> ^tls.Root_Pool {
 	return pool
 }
 
-h3_roots_free :: proc(pool: ^tls.Root_Pool) {
+h3_roots_free :: proc(pool: ^tls.Cert_Pool) {
 	if pool == nil {
 		return
 	}
-	tls.root_pool_destroy(pool)
+	tls.cert_pool_destroy(pool)
 	free(pool)
 }

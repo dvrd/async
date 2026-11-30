@@ -114,7 +114,7 @@ server :: proc(directory, scenario: string) {
 	key, ke := os.read_entire_file(fmt.tprintf("%s/server-key.pem", directory), context.allocator)
 	assert(ke == nil)
 	defer delete(key)
-	identity, ce := async.credential_store_from_pem(cert, key, runtime.heap_allocator())
+	identity, ce := async.certificate_from_pem(cert, key, runtime.heap_allocator())
 	assert(ce == nil)
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
@@ -135,9 +135,10 @@ server :: proc(directory, scenario: string) {
 	state := new(State, runtime.heap_allocator())
 	defer free(state, runtime.heap_allocator())
 	state.expected = 3 if scenario == "replay" else 2
+	identities := [1]^async.Certificate{identity}
 	state.config = {
-		endpoint    = {net.IP4_Loopback, 0},
-		credentials = identity,
+		endpoint     = {net.IP4_Loopback, 0},
+		certificates = identities[:],
 		tickets     = &tickets,
 		early       = early_policy,
 		early_user  = state,
@@ -155,17 +156,17 @@ server :: proc(directory, scenario: string) {
 		crypto.zero_explicit(&secret, size_of(secret))
 		state.config.retry = &retry
 	}
-	roots: tls.Root_Pool
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	defer tls.cert_pool_destroy(&roots)
 	auth: tls.Client_Auth_Config
 	if scenario == "mtls" {
 		// The listener refuses a handshake without a client certificate that
 		// chains to root.pem. H3_Request carries no peer identity, so the
 		// leaf's digest is not checked here.
-		assert(tls.root_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)) == nil)
+		assert(tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)) == nil)
 		auth = {
-			mode  = .Require,
-			roots = roots.roots[:roots.count],
+			client_auth  = .Require_And_Verify_Client_Cert,
+			client_cas = roots.roots[:roots.count],
 		}
 		state.config.client_auth = &auth
 	}
@@ -205,9 +206,9 @@ server :: proc(directory, scenario: string) {
 	} else {
 		assert(state.early_calls == 0)
 	}
-	stats, stats_error := tls.credential_store_stats(identity)
+	stats, stats_error := tls.certificate_stats(identity)
 	assert(stats_error == nil && stats.active_leases == 0)
-	assert(async.credential_store_destroy(identity) == nil)
+	assert(async.certificate_destroy(identity) == nil)
 }
 
 main :: proc() {
@@ -217,9 +218,9 @@ main :: proc() {
 		server(directory, scenario)
 		return
 	}
-	roots: tls.Root_Pool
-	assert(tls.root_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	address, valid := net.parse_endpoint(endpoint)
 	assert(valid)
 	cache: tls.Session_Cache

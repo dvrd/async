@@ -104,7 +104,8 @@ Server_Config :: struct {
 	// http2.connection_limits come from scope and connection_limits, and
 	// http3.endpoint from endpoint.address and quic_port. Derived defaults: a
 	// zero http1.allocator, http2.allocator or http3.allocator is allocator,
-	// a nil http3.credentials is tls.store, a nil http3.client_auth is
+	// http3.certificates and http3.get_certificate, both nil, are tls's
+	// (with tls.get_certificate_user), a nil http3.client_auth is
 	// tls.client_auth, and a nil http3.tickets is tls.tickets (resumption;
 	// HTTP/3 early data also needs http3.early).
 	http1:             H1_Server_Config,
@@ -398,8 +399,10 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 	if .H3 in settings.protocols {
 		h3 := settings.http3
 		h3.endpoint = {settings.endpoint.address, settings.quic_port}
-		if h3.credentials == nil {
-			h3.credentials = settings.tls.?.store
+		if h3.certificates == nil && h3.get_certificate == nil {
+			h3.certificates = settings.tls.?.certificates
+			h3.get_certificate = settings.tls.?.get_certificate
+			h3.get_certificate_user = settings.tls.?.get_certificate_user
 		}
 		if h3.client_auth == nil {
 			// A server that asks TCP clients for a certificate asks HTTP/3
@@ -1331,7 +1334,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if .H3 in result.protocols && !secure {
 		return result, false
 	}
-	if secure && result.tls.?.store == nil {
+	if secure && len(result.tls.?.certificates) == 0 && result.tls.?.get_certificate == nil {
 		return result, false
 	}
 	if result.memory_limit < 0 {
@@ -1352,7 +1355,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	   config.http3.endpoint.port != 0 {
 		return result, false
 	}
-	if tls, configured := config.tls.?; configured && (tls.alpn != nil || tls.require_alpn) {
+	if tls, configured := config.tls.?; configured && (tls.next_protos != nil || tls.require_alpn) {
 		return result, false
 	}
 	// The server fills these so HTTP/3 shares the handshake cap and the memory limit.
@@ -1826,7 +1829,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 		case .Begin:
 			conn._load = {gauge = &s._gauge, backing = s._allocator}
 			if options, secure := s._config.tls.?; secure {
-				options.alpn = s._alpn[:s._alpn_count]
+				options.next_protos = s._alpn[:s._alpn_count]
 				options.require_alpn = .HTTP1 not_in s._config.protocols
 				if options.stream.allocator.procedure != nil {
 					conn._load.backing = options.stream.allocator

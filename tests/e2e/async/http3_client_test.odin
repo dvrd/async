@@ -46,7 +46,7 @@ H3C_Client :: struct {
 	r:        ^async.Runtime,
 	task:     async.Task,
 	pool:     ^async.H3_Pool,
-	roots:    ^async.Root_Pool,
+	roots:    ^async.Cert_Pool,
 	port:     int,
 	jobs:     []H3C_Job,
 	job:      int,
@@ -78,7 +78,7 @@ h3c_dial :: proc(c: ^H3C_Client) -> async.Dial_Config {
 		deadline = async.deadline_after(c.r, deadline),
 		address_policy = h3c_policy,
 		policy_user = c,
-		tls = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots},
+		tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 	}
 }
 
@@ -202,7 +202,7 @@ h3c_done :: proc(data: rawptr) {
 	sync.post(&c.done)
 }
 
-h3c_run :: proc(c: ^H3C_Client, app: ^H3E_App, pool: ^async.H3_Pool, roots: ^async.Root_Pool, jobs: []H3C_Job) {
+h3c_run :: proc(c: ^H3C_Client, app: ^H3E_App, pool: ^async.H3_Pool, roots: ^async.Cert_Pool, jobs: []H3C_Job) {
 	c.r = app.r
 	c.pool = pool
 	c.roots = roots
@@ -243,8 +243,8 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {max_request_body_bytes = 2 * H3C_MIB}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}).kind == .None)
 	upload := h3c_pattern(H3C_MIB)
@@ -278,7 +278,7 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 }
 
@@ -298,8 +298,8 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -332,7 +332,7 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	testing.expect_value(t, app.requests, 3)
 	testing.expect_value(t, app.resets, 1)
@@ -351,8 +351,8 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -382,7 +382,7 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 }
 
@@ -396,8 +396,8 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -432,7 +432,7 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 }
 
@@ -452,8 +452,8 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 120 * time.Second}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 	upload := h3c_pattern(9 * H3C_MIB)
@@ -473,7 +473,7 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 }
 
@@ -488,8 +488,8 @@ h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {decode = {.Gzip}, max_decoded_bytes = 20, allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -507,7 +507,7 @@ h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 }
 
@@ -520,8 +520,8 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -539,7 +539,7 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	testing.expect(t, app.offered, "the request offered gzip")
 }
@@ -548,7 +548,7 @@ H3C_Tunnel :: struct {
 	r:         ^async.Runtime,
 	task:      async.Task,
 	pool:      ^async.H3_Pool,
-	roots:     ^async.Root_Pool,
+	roots:     ^async.Cert_Pool,
 	port:      int,
 	path:      string,
 	tunnel:    async.H3_Client_Tunnel,
@@ -649,7 +649,7 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 			host = "127.0.0.1",
 			port = c.port,
 			deadline = async.deadline_after(c.r, 20 * time.Second),
-			tls = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots},
+			tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 		}
 		headers := []http.Header{{"Sec-WebSocket-Version", "13"}}
 		if error := async.h3_tunnel_open(c.pool, &c.tunnel, &c.task, "synthetic.invalid", c.path, "websocket", headers, dial); error.kind != .None {
@@ -680,7 +680,7 @@ h3c_tunnel_done :: proc(data: rawptr) {
 	sync.post(&c.done)
 }
 
-h3c_tunnel_run :: proc(c: ^H3C_Tunnel, app: ^H3E_App, pool: ^async.H3_Pool, roots: ^async.Root_Pool, path: string, bulk: []u8 = nil) {
+h3c_tunnel_run :: proc(c: ^H3C_Tunnel, app: ^H3E_App, pool: ^async.H3_Pool, roots: ^async.Cert_Pool, path: string, bulk: []u8 = nil) {
 	c^ = {
 		r     = app.r,
 		pool  = pool,
@@ -710,8 +710,8 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -730,7 +730,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	testing.expect_value(t, app.step.echoed, 10)
 	testing.expect(t, app.step.finished, "the server's step finished")
@@ -748,8 +748,8 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -767,7 +767,7 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 }
 
@@ -782,8 +782,8 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -798,7 +798,7 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	testing.expect_value(t, app.resets, 1)
 }
@@ -817,8 +817,8 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 	bulk := h3c_pattern(H3C_BULK)
@@ -842,7 +842,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	delete(c.echo)
 	if finished {
@@ -862,8 +862,8 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
 
@@ -875,7 +875,7 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 
 	async.h3_pool_destroy(pool)
 	free(pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	if finished {
 		testing.expect(t, app.timer_fired != {}, "the 200 ms wake-up stepped the tunnel")
@@ -900,8 +900,8 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {}) {
 		return
 	}
-	roots: async.Root_Pool
-	assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 	first_pool := new(async.H3_Pool)
 	second_pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(first_pool, {allocator = runtime.heap_allocator()}).kind == .None)
@@ -949,10 +949,10 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	async.h3_pool_destroy(second_pool)
 	free(first_pool)
 	free(second_pool)
-	async.root_pool_destroy(&roots)
+	async.cert_pool_destroy(&roots)
 	if ended {
 		end_runtime(t, app.r)
-		testing.expect(t, async.credential_store_destroy(app.store) == nil, "store destroyed")
+		testing.expect(t, async.certificate_destroy(app.store) == nil, "store destroyed")
 	} else {
 		h3e_stop(t, &app)
 	}

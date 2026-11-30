@@ -37,7 +37,7 @@ sync_case :: proc(c: Case) -> int {
 		tls.client(
 			conn,
 			net.tcp_connection(&tcp),
-			{server_name = c.hostname, root_cas = c.roots, alpn_protocols = c.offers},
+			{server_name = c.hostname, root_cas = c.roots, next_protos = c.offers},
 		) ==
 		nil,
 	)
@@ -119,7 +119,7 @@ async_case :: proc(c: Case) -> int {
 			conn,
 			nbio.tcp_async_connection(tcp),
 			nbio.async_executor(),
-			{server_name = c.hostname, root_cas = c.roots, alpn_protocols = c.offers},
+			{server_name = c.hostname, root_cas = c.roots, next_protos = c.offers},
 		) ==
 		nil,
 	)
@@ -193,10 +193,10 @@ async_case :: proc(c: Case) -> int {
 main :: proc() {
 	assert(len(os.args) == 5)
 	ordered, none, incompatible, http1 := os.args[1], os.args[2], os.args[3], os.args[4]
-	pool := new(tls.Root_Pool)
+	pool := new(tls.Cert_Pool)
 	defer free(pool)
-	defer tls.root_pool_destroy(pool)
-	assert(tls.root_pool_parse(pool, #load("../../../testdata/credentials/root.pem")) == nil)
+	defer tls.cert_pool_destroy(pool)
+	assert(tls.cert_pool_parse(pool, #load("../../../testdata/credentials/root.pem")) == nil)
 	wrong_root, parse_error := x509.parse(#load("../../../testdata/tls/chain_ed_root.der"))
 	assert(parse_error == .None)
 	defer x509.destroy(&wrong_root)
@@ -382,7 +382,7 @@ client_run_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return async.client_resume(&run.client)
 }
 
-client_case :: proc(r: ^async.Runtime, endpoint: string, roots: ^async.Root_Pool, protocols: bit_set[async.Protocol]) {
+client_case :: proc(r: ^async.Runtime, endpoint: string, roots: ^async.Cert_Pool, protocols: bit_set[async.Protocol]) {
 	address, valid := net.parse_endpoint(endpoint)
 	assert(valid)
 	run := new(Client_Run)
@@ -391,7 +391,7 @@ client_case :: proc(r: ^async.Runtime, endpoint: string, roots: ^async.Root_Pool
 		dial      = {
 			host = "127.0.0.1",
 			port = address.port,
-			tls  = async.Dial_TLS{server_name = "localhost", roots = roots},
+			tls  = async.Dial_TLS{server_name = "localhost", root_cas = roots},
 		},
 		protocols = protocols,
 	}

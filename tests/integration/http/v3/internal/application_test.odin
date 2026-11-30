@@ -96,42 +96,28 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 	}
 
 	testing.set_fail_timeout(t, 25 * time.Second)
-	cred, ce := tls.credential_create(
+	store, se := tls.certificate_from_pem(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
-		{},
-		context.allocator,
 	)
 
-	if !testing.expect_value(t, ce, nil) {
-		return
-	}
-
-	store, se := tls.credential_store_create({}, context.allocator)
-
 	if !testing.expect_value(t, se, nil) {
-		tls.credential_destroy(&cred)
 		return
-	}; defer tls.credential_store_destroy(&store)
-	re := tls.credential_store_replace(store, &cred)
+	}; defer tls.certificate_destroy(store)
 
-	if !testing.expect_value(t, re, nil) {
-		tls.credential_destroy(&cred)
+	roots: tls.Cert_Pool
+
+	if !testing.expect(t, tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil) {
 		return
-	}
-
-	roots: tls.Root_Pool
-
-	if !testing.expect(t, tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil) {
-		return
-	}; defer tls.root_pool_destroy(&roots)
+	}; defer tls.cert_pool_destroy(&roots)
 	p := Application_Probe {
 		headers = {{"set-cookie", "a=1", false}, {"set-cookie", "b=2", false}, {"x-received", "yes", false}},
 	}; server := new(Application_Server); defer free(server)
 	server.listener.config = {
 		qpack = qpack,
 		endpoint = {net.IP4_Loopback, 0},
-		credentials = store,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request = application_handler,
 		on_request_user = &p,
 		on_request_release = proc(u: rawptr, r: ^Server_Request) {p := cast(^Application_Probe)u; p.releases += 1},

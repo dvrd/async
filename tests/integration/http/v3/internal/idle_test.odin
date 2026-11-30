@@ -8,13 +8,14 @@ import "core:time"
 @(test)
 h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer assert(tls.credential_store_destroy(&identity) == nil)
+	defer assert(tls.certificate_destroy(identity) == nil)
 	s := new(Live)
 	defer free(s)
 	releases := 0
 	s.config = {
 		endpoint = {net.IP4_Loopback, 0},
-		credentials = identity,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = identity,
 		on_request = proc(_: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {return .Pending},
 		on_request_release = proc(data: rawptr, _: ^Server_Request) {(cast(^int)data)^ += 1},
 		on_request_user = &releases,
@@ -52,12 +53,13 @@ h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: 
 @(test)
 h3_listener_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer assert(tls.credential_store_destroy(&identity) == nil)
+	defer assert(tls.certificate_destroy(identity) == nil)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = identity,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = identity,
 		max_connections = 1,
 		request_timeout = time.Millisecond,
 	}

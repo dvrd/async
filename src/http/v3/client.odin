@@ -2,6 +2,7 @@ package http3
 
 import "core:crypto"
 import "shared:async/tls"
+import "core:crypto/sha2"
 import "core:crypto/x25519"
 import "core:crypto/x509"
 import "core:fmt"
@@ -88,8 +89,8 @@ Client_Result :: struct {
 Pool_Slot :: struct {
 	roots_identity:        [32]u8,
 	ecn:                   bool,
-	client_credentials:    ^tls.Credential_Store,
-	credential_generation: u64,
+	// The client certificates of the lane (client_certificates_key).
+	client_certificates:   [32]u8,
 	qpack:                 Qpack_Config,
 	used:                  bool,
 	port:                  int,
@@ -200,8 +201,12 @@ Client :: struct {
 	peer_preferred_token:                                                         [16]u8,
 	peer_preferred_cid_len:                                                       int,
 	peer_preferred_retired:                                                       bool,
-	client_credentials:                                                           ^tls.Credential_Store,
-	credential_lease:                                                             tls.Credential_Lease,
+	// The request's client certificates, kept for the lane's life: its
+	// handshake chooses among them and its sessions are scoped by them.
+	client_certificates:                                                          [MAX_CLIENT_CERTIFICATES]^tls.Certificate,
+	client_certificate_count:                                                     int,
+	get_client_certificate:                                                       tls.Get_Client_Certificate,
+	get_client_certificate_user:                                                  rawptr,
 	finished_at:                                                                  int,
 	finished_started:                                                             bool,
 	// When the last Handshake-level probe was sent, and how many went
@@ -318,8 +323,7 @@ pool_pick :: proc(
 	origin: string,
 	port: int,
 	qpack: Qpack_Config = {},
-	identity: ^tls.Credential_Store = nil,
-	generation: u64 = 0,
+	client_certificates: [32]u8 = {},
 	ecn: bool = false,
 	roots_identity: [32]u8 = {},
 	tunnel: bool = false,
@@ -345,8 +349,7 @@ pool_pick :: proc(
 		   slot.qpack != qpack ||
 		   slot.ecn != ecn ||
 		   slot.roots_identity != roots_identity ||
-		   slot.client_credentials != identity ||
-		   slot.credential_generation != generation ||
+		   slot.client_certificates != client_certificates ||
 		   string(slot.origin[:slot.origin_len]) != origin {
 			continue
 		}
@@ -468,7 +471,7 @@ pool_pick :: proc(
 
 // Whether a request with these keys would reuse a lane now, without changing
 // the pool: pool_pick's match (origin, port, QPACK, ECN, roots identity, client
-// credentials and their generation, tunnel room) and its health check, read
+// certificates and their generations, tunnel room) and its health check, read
 // only. Unlike pool_pick it drains no lane, hands out no slot and runs no
 // lane's timers: idle expiry is read from the clock. A lane with an exchange in
 // flight does not count. The credential generation is taken as pool_admit
@@ -494,31 +497,9 @@ pool_lookup :: proc(
 		return false
 	}
 
-	generation: u64
+	client_certificates, key_error := client_certificates_key(request)
 
-	if request.client_credentials != nil {
-		pin: tls.Credential_Lease
-		pin_error: tls.Error
-
-		if request.client_credential_lease != nil {
-			pin, pin_error = tls.credential_lease_retain(request.client_credentials, request.client_credential_lease^)
-		} else {
-			pin, pin_error = tls.credential_store_acquire(request.client_credentials)
-		}
-
-		if pin_error != nil {
-			return false
-		}
-
-		lease_generation, lease_error := tls.credential_lease_generation(request.client_credentials, pin)
-		_ = tls.credential_store_release(request.client_credentials, &pin)
-
-		if lease_error != nil {
-			return false
-		}
-
-		generation = lease_generation
-	} else if request.client_credential_lease != nil {
+	if key_error != .None {
 		return false
 	}
 
@@ -532,8 +513,7 @@ pool_lookup :: proc(
 		   slot.qpack != request.qpack ||
 		   slot.ecn != request.ecn ||
 		   slot.roots_identity != roots_identity ||
-		   slot.client_credentials != request.client_credentials ||
-		   slot.credential_generation != generation ||
+		   slot.client_certificates != client_certificates ||
 		   string(slot.origin[:slot.origin_len]) != name {
 			continue
 		}
@@ -636,8 +616,7 @@ pool_close :: proc(pool: ^Pool) {
 }
 
 // Shared admission prologue of pool_exchange_request and pool_connect_open:
-// pin the credential lease, pick or recycle a lane and record its identity.
-// The caller owns pin (release it when request.client_credentials != nil).
+// key the client certificates, pick or recycle a lane and record its identity.
 pool_admit :: proc(
 	pool: ^Pool,
 	address: net.Endpoint,
@@ -645,7 +624,6 @@ pool_admit :: proc(
 	request: Client_Request,
 	roots: []^x509.Certificate,
 	deadline: time.Time,
-	pin: ^tls.Credential_Lease,
 	tunnel: bool = false,
 	reuse_only := false,
 	holder: rawptr = nil,
@@ -654,30 +632,10 @@ pool_admit :: proc(
 	reuse: bool,
 	error: Client_Error,
 ) {
-	generation: u64
+	client_certificates, key_error := client_certificates_key(request)
 
-	if request.client_credentials != nil {
-		pin_error: tls.Error
-
-		if request.client_credential_lease != nil {
-			pin^, pin_error = tls.credential_lease_retain(request.client_credentials, request.client_credential_lease^)
-		} else {
-			pin^, pin_error = tls.credential_store_acquire(request.client_credentials)
-		}
-
-		if pin_error != nil {
-			return nil, false, .Certificate
-		}
-
-		lease_generation, lease_error := tls.credential_lease_generation(request.client_credentials, pin^)
-
-		if lease_error != nil {
-			return nil, false, .Certificate
-		}
-
-		generation = lease_generation
-	} else if request.client_credential_lease != nil {
-		return nil, false, .Invalid_Request
+	if key_error != .None {
+		return nil, false, key_error
 	}
 
 	roots_identity := tls.quic_roots_identity(roots)
@@ -700,8 +658,7 @@ pool_admit :: proc(
 		name,
 		address.port,
 		request.qpack,
-		request.client_credentials,
-		generation,
+		client_certificates,
 		request.ecn,
 		roots_identity,
 		tunnel,
@@ -726,8 +683,7 @@ pool_admit :: proc(
 			name,
 			address.port,
 			request.qpack,
-			request.client_credentials,
-			generation,
+			client_certificates,
 			request.ecn,
 			roots_identity,
 			tunnel,
@@ -766,8 +722,7 @@ pool_admit :: proc(
 	slot.roots_identity = roots_identity
 	slot.qpack = request.qpack
 	slot.ecn = request.ecn
-	slot.client_credentials = request.client_credentials
-	slot.credential_generation = generation
+	slot.client_certificates = client_certificates
 	slot.used = true
 
 	if holder != nil {
@@ -805,11 +760,7 @@ pool_exchange_request :: proc(
 		result.reason_len = copy(result.reason[:], "bad target")
 		return result
 	}
-	identity_pin: tls.Credential_Lease
-	defer if request.client_credentials != nil {
-		_ = tls.credential_store_release(request.client_credentials, &identity_pin)
-	}
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &identity_pin)
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline)
 	if admit_error != .None {
 		result.error = admit_error
 		#partial switch admit_error {
@@ -837,15 +788,14 @@ pool_exchange_request :: proc(
 		cache,
 		roots,
 		deadline,
-		&identity_pin,
 		pool.config.idle,
 	)
 }
 
 // The request is borrowed for this one exchange: the client reads it while the
 // exchange runs and holds none of it afterwards, so a pooled client never points
-// into its caller's frame. The session cache and the credential store outlive the
-// client by contract and are held in their own fields.
+// into its caller's frame. The session cache and the client certificates outlive
+// the client by contract and are held in their own fields.
 client_exchange :: proc(
 	c: ^Client,
 	reuse: bool,
@@ -855,7 +805,6 @@ client_exchange :: proc(
 	session_cache: ^tls.Session_Cache,
 	roots: []^x509.Certificate,
 	deadline: time.Time,
-	identity_pin: ^tls.Credential_Lease,
 	idle_config: Idle_Config,
 ) -> Client_Result {
 	defer c.request = {}
@@ -864,7 +813,7 @@ client_exchange :: proc(
 	if !reuse {
 		initial_request := request
 		initial_request.session_cache = session_cache
-		if !client_start(c, address, name, roots, deadline, &initial_request, identity_pin, idle_config) {
+		if !client_start(c, address, name, roots, deadline, &initial_request, idle_config) {
 			return client_result(c)
 		}
 	} else {
@@ -961,11 +910,6 @@ client_close :: proc(c: ^Client) {
 		quic.connection_destroy(&c.transport)
 		c.adopted = false
 		c.early_started = false
-	}
-
-	if c.client_credentials != nil {
-		_ = tls.credential_store_release(c.client_credentials, &c.credential_lease)
-		c.client_credentials = nil
 	}
 
 	qpack_transport_destroy(&c.qpack)
@@ -1086,10 +1030,9 @@ client_start :: proc(
 	roots: []^x509.Certificate,
 	deadline: time.Time,
 	request: ^Client_Request,
-	identity_pin: ^tls.Credential_Lease = nil,
 	idle_config: Idle_Config = {},
 ) -> bool {
-	if !client_start_open(c, address, name, roots, deadline, request, identity_pin, idle_config, false) {
+	if !client_start_open(c, address, name, roots, deadline, request, idle_config, false) {
 		return false
 	}
 	for !c.authed {
@@ -1110,7 +1053,6 @@ client_start_open :: proc(
 	roots: []^x509.Certificate,
 	deadline: time.Time,
 	request: ^Client_Request,
-	identity_pin: ^tls.Credential_Lease,
 	idle_config: Idle_Config,
 	nonblocking: bool,
 ) -> bool {
@@ -1127,24 +1069,12 @@ client_start_open :: proc(
 	c.session_cache = request.session_cache
 	c.request = request^
 	c.peer_active_cid = 2
-	identity := request.client_credentials
-	c.client_credentials = identity
-	if identity != nil {
-		lease: tls.Credential_Lease
-		pin_error: tls.Error
-
-		if identity_pin != nil {
-			lease, pin_error = tls.credential_lease_retain(identity, identity_pin^)
-		} else {
-			lease, pin_error = tls.credential_store_acquire(identity)
-		}
-
-		if pin_error != nil {
-			return client_fail(c, .Certificate, "client identity")
-		}
-
-		c.credential_lease = lease
+	if len(request.certificates) > MAX_CLIENT_CERTIFICATES {
+		return client_fail(c, .Invalid_Request, "client certificates")
 	}
+	c.client_certificate_count = copy(c.client_certificates[:], request.certificates)
+	c.get_client_certificate = request.get_client_certificate
+	c.get_client_certificate_user = request.get_client_certificate_user
 	c.peer = address
 	// The name outlives this call (a session ticket that arrives later is
 	// stored under it), so the client keeps its own copy.
@@ -2455,12 +2385,6 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.early_parameters_n = copy(c.early_parameters[:], peer)
-	identity_lease: ^tls.Credential_Lease
-
-	if c.client_credentials != nil {
-		identity_lease = &c.credential_lease
-	}
-
 	qerr := quic.handshake_authenticate_server(
 		&c.hs,
 		c.hello[:c.hello_len],
@@ -2470,9 +2394,10 @@ client_progress :: proc(c: ^Client) {
 		c.roots,
 		time.now(),
 		peer,
-		c.client_credentials,
+		c.client_certificates[:c.client_certificate_count],
 		context.allocator,
-		identity_lease,
+		c.get_client_certificate,
+		c.get_client_certificate_user,
 		client_offered_session(c),
 		c.early_offered,
 	)
@@ -3127,11 +3052,7 @@ pool_connect_open :: proc(
 	if checked != .None {
 		return checked
 	}
-	pin: tls.Credential_Lease
-	defer if request.client_credentials != nil {
-		_ = tls.credential_store_release(request.client_credentials, &pin)
-	}
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &pin, true)
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, true)
 	if admit_error != .None {
 		return admit_error
 	}
@@ -3143,10 +3064,12 @@ pool_connect_open :: proc(
 			ecn                  = request.ecn,
 			cancel               = request.cancel,
 			cancel_data          = request.cancel_data,
-			client_credentials   = request.client_credentials,
-			receive_buffer_bytes = pool.config.receive_buffer_bytes,
+			certificates                = request.certificates,
+			get_client_certificate      = request.get_client_certificate,
+			get_client_certificate_user = request.get_client_certificate_user,
+			receive_buffer_bytes        = pool.config.receive_buffer_bytes,
 		}
-		if !client_start(c, address, name, roots, deadline, &open_request, &pin, pool.config.idle) {
+		if !client_start(c, address, name, roots, deadline, &open_request, pool.config.idle) {
 			return c.err
 		}
 	}
@@ -3792,4 +3715,39 @@ extended_server_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	return true
+}
+
+// The most client certificates a request may present.
+MAX_CLIENT_CERTIFICATES :: 8
+
+// The key a lane is matched by for a request's client certificates: zero
+// without any; otherwise the SHA-256 of the list, of each certificate's
+// current generation and of the callback, so that a request presenting other
+// certificates, or a certificate replaced since, opens a new lane.
+// .Certificate when one of them can serve no handshake (closed or destroyed).
+client_certificates_key :: proc(request: Client_Request) -> (key: [32]u8, error: Client_Error) {
+	if len(request.certificates) == 0 && request.get_client_certificate == nil {
+		return
+	}
+	if len(request.certificates) > MAX_CLIENT_CERTIFICATES {
+		return {}, .Invalid_Request
+	}
+	h: sha2.Context_256
+	sha2.init_256(&h)
+	for cert in request.certificates {
+		stats, stats_error := tls.certificate_stats(cert)
+		if stats_error != nil || stats.closed || stats.current_generation == 0 {
+			return {}, .Certificate
+		}
+		identity := cert
+		generation := stats.current_generation
+		sha2.update(&h, mem.ptr_to_bytes(&identity))
+		sha2.update(&h, mem.ptr_to_bytes(&generation))
+	}
+	callback := request.get_client_certificate
+	user := request.get_client_certificate_user
+	sha2.update(&h, mem.ptr_to_bytes(&callback))
+	sha2.update(&h, mem.ptr_to_bytes(&user))
+	sha2.final(&h, key[:])
+	return
 }

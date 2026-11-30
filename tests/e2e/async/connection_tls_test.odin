@@ -49,7 +49,7 @@ Echo_Session :: struct {
 	server:                                           ^tls.Server_Async_Conn,
 	hs:                                               tls.Server_Async_Handshake_Operation,
 	read_op, write_op, close_op:                      net.Async_Operation,
-	credentials:                                      ^tls.Credential_Store,
+	credentials:                                      ^tls.Certificate,
 	allocator:                                        mem.Allocator,
 	buffer:                                           [4096]u8,
 	first_driven, finished:                           sync.Sema,
@@ -121,7 +121,8 @@ echo_initialize :: proc(s: ^Echo_Session) {
 	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket).kind == .None)
 	s.server = new(tls.Server_Async_Conn, s.allocator)
 	config := tls.Server_Async_Config {
-		store             = s.credentials,
+		get_certificate      = e2e_certificate,
+		get_certificate_user = s.credentials,
 		handshake_timeout = 20 * time.Second,
 	}
 
@@ -220,17 +221,13 @@ echo_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	return .Done if s.closes == 1 else result
 }
 
-echo_store :: proc(allocator: mem.Allocator) -> ^tls.Credential_Store {
-	credential, error := tls.credential_create(
+echo_store :: proc(allocator: mem.Allocator) -> ^tls.Certificate {
+	result, store_error := tls.certificate_from_pem(
 		#load("../../testdata/credentials/pss-ec-chain.pem"),
 		#load("../../testdata/credentials/p256.pem"),
-		{},
 		allocator,
 	)
-	assert(error == nil)
-	result, store_error := tls.credential_store_create({}, allocator)
 	assert(store_error == nil)
-	assert(tls.credential_store_replace(result, &credential) == nil)
 
 	return result
 }
@@ -239,10 +236,10 @@ echo_store :: proc(allocator: mem.Allocator) -> ^tls.Credential_Store {
 // send the payload, read it back, close. Takes the TCP socket: tls.close also
 // closes it, and after a failed handshake it is closed here.
 echo_client :: proc(t: ^testing.T, client: net.TCP_Socket, allocator: mem.Allocator) -> (echoed: int) {
-	roots := new(tls.Root_Pool, allocator)
+	roots := new(tls.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(tls.root_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), allocator) == nil)
-	defer tls.root_pool_destroy(roots)
+	assert(tls.cert_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), allocator) == nil)
+	defer tls.cert_pool_destroy(roots)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)
 	socket: tls.Socket
@@ -299,7 +296,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	credentials := echo_store(allocator)
-	defer tls.credential_store_destroy(&credentials)
+	defer tls.certificate_destroy(credentials)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 3, io_capacity = 1}).kind == .None)
 
@@ -395,7 +392,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, tls.credential_store_close(credentials), tls.Credential_Store_Error.None)
+	testing.expect_value(t, tls.certificate_close(credentials), tls.Certificate_Error.None)
 }
 
 // After a bridge fault no close callback arrives, so on_done releases the TLS
@@ -425,7 +422,7 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
 	credentials := echo_store(context.allocator)
-	defer tls.credential_store_destroy(&credentials)
+	defer tls.certificate_destroy(credentials)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
 
@@ -459,10 +456,10 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 
 	// Handshake and one echo, so the engine holds its keys and record buffers
 	// and waits in a read. The client stays connected.
-	roots := new(tls.Root_Pool)
+	roots := new(tls.Cert_Pool)
 	defer free(roots)
-	assert(tls.root_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), context.allocator) == nil)
-	defer tls.root_pool_destroy(roots)
+	assert(tls.cert_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), context.allocator) == nil)
+	defer tls.cert_pool_destroy(roots)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	socket: tls.Socket
 	handshake := tls.client_handshake(&socket, client, "synthetic.invalid", roots.roots[:roots.count])
@@ -505,5 +502,5 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, tls.credential_store_close(credentials), tls.Credential_Store_Error.None)
+	testing.expect_value(t, tls.certificate_close(credentials), tls.Certificate_Error.None)
 }

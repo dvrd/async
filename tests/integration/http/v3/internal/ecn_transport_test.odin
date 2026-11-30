@@ -71,7 +71,8 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 		probe: Retry_Probe
 		server.listener.config = {
 			endpoint        = {net.IP4_Loopback, 0},
-			credentials     = store,
+			get_certificate     = h3_test_get_certificate,
+			get_certificate_user = store,
 			on_request      = retry_test_handler,
 			on_request_user = &probe,
 			ecn             = mode != 3,
@@ -96,8 +97,8 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 			&relay,
 			proc(r: ^ECN_Relay) {for !sync.atomic_load(&r.stop) {ecn_relay_step(r); thread.yield()}},
 		)
-		roots: tls.Root_Pool
-		assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+		roots: tls.Cert_Pool
+		assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 		pool: Pool
 		request := Client_Request {
 			method    = "GET",
@@ -158,11 +159,11 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 		}
 
 		pool_close(&pool)
-		tls.root_pool_destroy(&roots)
+		tls.cert_pool_destroy(&roots)
 		net.close(relay.socket)
 		listener_close(&server.listener)
 		free(server)
-		tls.credential_store_destroy(&store)
+		tls.certificate_destroy(store)
 	}
 }
 
@@ -174,13 +175,14 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 		return
 	}
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Retry_Server)
 	defer free(server)
 	probe: Retry_Probe
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = retry_test_handler,
 		on_request_user = &probe,
 		ecn             = true,

@@ -110,7 +110,7 @@ large_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	s := new(Raw_Body_Server)
 	defer free(s)
 	s.header_n, _ = varint_encode(s.header[:], FRAME_DATA)
@@ -119,7 +119,8 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 	s.header_n += ln
 	s.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = raw_body_handler,
 		on_request_user = s,
 	}
@@ -135,9 +136,9 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 		sync.atomic_store(&s.stop, true); thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	p := Large_Sink {
 		valid  = true,
 		pauses = 2,
@@ -181,7 +182,7 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 		return
 	}
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	s := new(Raw_Body_Server)
 	defer free(s)
 	s.header_n, _ = varint_encode(s.header[:], FRAME_DATA)
@@ -190,7 +191,8 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 	s.header_n += ln
 	s.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = raw_body_handler,
 		on_request_user = s,
 	}
@@ -270,12 +272,13 @@ large_request_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Serve
 h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	s := new(Large_Request_Server)
 	defer free(s)
 	s.listener.config = {
 		endpoint         = {net.IP4_Loopback, 0},
-		credentials      = store,
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_request_body = 256 * 1024,
 		on_request       = large_request_handler,
 		on_request_user  = s,
@@ -295,9 +298,9 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		sync.atomic_store(&s.stop, true); thread.join(worker)
 	}
 
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)
 	first := pool_exchange_request(

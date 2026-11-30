@@ -19,24 +19,21 @@ import "core:time"
 import async "shared:async"
 import "shared:async/tls"
 
-load_store :: proc(dir, name: string) -> ^async.Credential_Store {
+load_store :: proc(dir, name: string) -> ^async.Certificate {
 	cert, e := os.read_entire_file(fmt.tprintf("%s/%s.pem", dir, name), context.allocator)
 	assert(e == nil)
 	defer delete(cert)
 	key, ke := os.read_entire_file(fmt.tprintf("%s/%s-key.pem", dir, name), context.allocator)
 	assert(ke == nil)
 	defer delete(key)
-	owner, se := async.credential_store_from_pem(cert, key)
+	owner, se := async.certificate_from_pem(cert, key)
 	assert(se == nil)
 	return owner
 }
 
-fingerprint :: proc(owner: ^async.Credential_Store) -> [32]u8 {
-	lease, e := tls.credential_store_acquire(owner)
-	assert(e == nil)
-	sum, fe := tls.credential_store_fingerprint(owner, lease)
+fingerprint :: proc(owner: ^async.Certificate) -> [32]u8 {
+	sum, fe := async.certificate_fingerprint(owner)
 	assert(fe == nil)
-	assert(tls.credential_store_release(owner, &lease) == nil)
 	return sum
 }
 
@@ -104,15 +101,15 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	if app.identity {
 		client := load_store(dir, identity)
 		app.expected = fingerprint(client)
-		assert(async.credential_store_destroy(client) == nil)
+		assert(async.certificate_destroy(client) == nil)
 	}
 	app.config = {
 		endpoint  = {net.IP4_Loopback, 0},
-		tls       = async.Accept_TLS_Config{store = server_store, client_auth = auth},
+		tls       = async.Accept_TLS_Config{certificates = {server_store}, client_auth = auth},
 		protocols = {.HTTP1, .H2},
 	}
 	if mode == "server-h3" {
-		// The HTTP/3 listener takes tls.store and tls.client_auth.
+		// The HTTP/3 listener takes tls.certificates and tls.client_auth.
 		app.config.protocols = {.HTTP1, .H2, .H3}
 	}
 	app.task = {
@@ -145,7 +142,7 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	requests, matched := sync.atomic_load(&app.requests), sync.atomic_load(&app.matched)
 	fmt.assertf(requests == (1 if expect else 0), "the handler ran %d times", requests)
 	fmt.assertf(matched == requests, "request_peer matched in %d of %d requests", matched, requests)
-	assert(async.credential_store_destroy(server_store) == nil)
+	assert(async.certificate_destroy(server_store) == nil)
 	free(app)
 }
 
@@ -243,7 +240,7 @@ client_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return async.client_resume(&run.client)
 }
 
-request :: proc(mode, endpoint: string, roots: ^async.Root_Pool, owner: ^async.Credential_Store, expect: bool) {
+request :: proc(mode, endpoint: string, roots: ^async.Cert_Pool, owner: ^async.Certificate, expect: bool) {
 	address, valid := net.parse_endpoint(endpoint)
 	assert(valid)
 	r: async.Runtime
@@ -255,7 +252,11 @@ request :: proc(mode, endpoint: string, roots: ^async.Root_Pool, owner: ^async.C
 		dial = {
 			host = "127.0.0.1",
 			port = address.port,
-			tls  = async.Dial_TLS{server_name = "localhost", roots = roots, client_credentials = owner},
+			tls  = async.Dial_TLS {
+				server_name = "localhost",
+				root_cas = roots,
+				certificates = []^async.Certificate{owner} if owner != nil else nil,
+			},
 		},
 	}
 	if mode == "client-h3" {
@@ -362,12 +363,12 @@ hs_done :: proc(op: ^tls.Async_Handshake_Operation) {
 	)
 }
 
-bare :: proc(endpoint: string, roots: ^async.Root_Pool, owner: ^async.Credential_Store, expect: bool) {
+bare :: proc(endpoint: string, roots: ^async.Cert_Pool, owner: ^async.Certificate, expect: bool) {
 	config := tls.Config {
-		root_cas           = roots.roots[:roots.count],
-		client_credentials = owner,
-		server_name        = "localhost",
-		handshake_timeout  = 3 * time.Second,
+		root_cas          = roots.roots[:roots.count],
+		certificates      = []^tls.Certificate{owner} if owner != nil else nil,
+		server_name       = "localhost",
+		handshake_timeout = 3 * time.Second,
 	}
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()
@@ -392,21 +393,21 @@ main :: proc() {
 	mode, dir, endpoint, identity, policy, want :=
 		os.args[1], os.args[2], os.args[3], os.args[4], os.args[5], os.args[6]
 	expect := want == "pass"
-	roots: async.Root_Pool
-	assert(async.root_pool_load_file(&roots, fmt.tprintf("%s/root.pem", dir)) == nil)
-	defer async.root_pool_destroy(&roots)
+	roots: async.Cert_Pool
+	assert(async.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", dir)) == nil)
+	defer async.cert_pool_destroy(&roots)
 	auth := async.Client_Auth_Config {
-		mode  = .Require,
-		roots = roots.roots[:roots.count],
+		client_auth  = .Require_And_Verify_Client_Cert,
+		client_cas = roots.roots[:roots.count],
 	}
 	if policy == "request" {
-		auth.mode = .Request
+		auth.client_auth = .Verify_Client_Cert_If_Given
 	}
 	switch mode {
 	case "server", "server-h3":
 		serve(mode, dir, identity, &auth, expect)
 	case "client", "client-h3", "async":
-		owner: ^async.Credential_Store
+		owner: ^async.Certificate
 		if identity != "none" {
 			owner = load_store(dir, identity)
 		}
@@ -416,7 +417,7 @@ main :: proc() {
 			request(mode, endpoint, &roots, owner, expect)
 		}
 		if owner != nil {
-			assert(async.credential_store_destroy(owner) == nil)
+			assert(async.certificate_destroy(owner) == nil)
 		}
 	case:
 		fmt.panicf("unknown mode %s", mode)

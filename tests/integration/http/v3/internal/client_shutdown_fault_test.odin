@@ -168,15 +168,16 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 		store := retry_test_store(t)
 		s.listener.config = {
 			endpoint        = {net.IP4_Loopback, 0},
-			credentials     = store,
+			get_certificate     = h3_test_get_certificate,
+			get_certificate_user = store,
 			on_request      = goaway_handler,
 			on_request_user = s,
 		}
 		port, ok := listener_listen(&s.listener)
 		assert(ok)
 		worker := thread.create_and_start_with_poly_data(s, goaway_server_run)
-		roots: tls.Root_Pool
-		assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+		roots: tls.Cert_Pool
+		assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 		pool := new(Pool)
 		endpoint := net.Endpoint{net.IP4_Loopback, port}
 		request := Client_Request {
@@ -291,11 +292,11 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 		testing.expectf(t, elapsed < 4 * time.Second, "%v: took %v", fault, elapsed)
 		pool_close(pool)
 		free(pool)
-		tls.root_pool_destroy(&roots)
+		tls.cert_pool_destroy(&roots)
 		sync.atomic_store(&s.stop, true)
 		thread.join(worker)
 		thread.destroy(worker)
 		listener_close(&s.listener)
-		tls.credential_store_destroy(&store)
+		tls.certificate_destroy(store)
 	}
 }

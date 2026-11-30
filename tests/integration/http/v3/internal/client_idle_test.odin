@@ -92,11 +92,12 @@ idle_server_run :: proc(s: ^Idle_Server) {
 	}
 }
 
-idle_server_start :: proc(t: ^testing.T, s: ^Idle_Server, store: ^^tls.Credential_Store) -> (int, ^thread.Thread) {
+idle_server_start :: proc(t: ^testing.T, s: ^Idle_Server, store: ^^tls.Certificate) -> (int, ^thread.Thread) {
 	store^ = retry_test_store(t)
 	s.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store^,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store^,
 		on_request      = idle_server_handler,
 		on_request_user = s,
 		idle            = {timeout = CLIENT_IDLE},
@@ -107,15 +108,15 @@ idle_server_start :: proc(t: ^testing.T, s: ^Idle_Server, store: ^^tls.Credentia
 	return port, thread.create_and_start_with_poly_data(s, idle_server_run)
 }
 
-idle_server_stop :: proc(s: ^Idle_Server, worker: ^thread.Thread, store: ^^tls.Credential_Store) {
+idle_server_stop :: proc(s: ^Idle_Server, worker: ^thread.Thread, store: ^^tls.Certificate) {
 	sync.atomic_store(&s.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
 	listener_close(&s.listener)
-	tls.credential_store_destroy(store)
+	tls.certificate_destroy(store^)
 }
 
-idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool, target: string) -> Client_Result {
+idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string) -> Client_Result {
 	return pool_exchange_request(
 		pool,
 		{net.IP4_Loopback, port},
@@ -131,12 +132,12 @@ h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testi
 	testing.set_fail_timeout(t, 30 * time.Second)
 	s := new(Idle_Server)
 	defer free(s)
-	store: ^tls.Credential_Store
+	store: ^tls.Certificate
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)
@@ -175,12 +176,12 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	// the negotiated period.
 	s.hold = 3500 * time.Millisecond
 	s.ping_every = CLIENT_IDLE / 5
-	store: ^tls.Credential_Store
+	store: ^tls.Certificate
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
-	roots: tls.Root_Pool
-	assert(tls.root_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
-	defer tls.root_pool_destroy(&roots)
+	roots: tls.Cert_Pool
+	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
 	defer pool_close(pool)

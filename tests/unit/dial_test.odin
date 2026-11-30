@@ -10,7 +10,7 @@ dial_declares_dial_and_resolve :: proc(t: ^testing.T) {
 	testing.expect(t, !chosen) // nil resolves .Both_A_First
 	_, secure := config.tls.?
 	testing.expect(t, !secure) // nil dials plain TCP
-	config.tls = Dial_TLS{server_name = "synthetic.invalid", alpn = {ALPN_H2, ALPN_HTTP1}}
+	config.tls = Dial_TLS{server_name = "synthetic.invalid", next_protos = {ALPN_H2, ALPN_HTTP1}}
 	testing.expect(t, config.tls.?.server_name == "synthetic.invalid")
 
 	begin: proc(_: ^Stream, _: ^Task, _: Dial_Config) -> Error = dial_begin

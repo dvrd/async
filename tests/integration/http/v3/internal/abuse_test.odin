@@ -73,20 +73,20 @@ abuse_worker :: proc(s: ^Abuse_Server) {
 }
 
 @(private = "file")
-abuse_roots :: proc() -> ^tls.Root_Pool {
-	roots := new(tls.Root_Pool)
-	assert(tls.root_pool_parse(roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+abuse_roots :: proc() -> ^tls.Cert_Pool {
+	roots := new(tls.Cert_Pool)
+	assert(tls.cert_pool_parse(roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 	return roots
 }
 
 @(private = "file")
-abuse_roots_free :: proc(roots: ^tls.Root_Pool) {
-	tls.root_pool_destroy(roots)
+abuse_roots_free :: proc(roots: ^tls.Cert_Pool) {
+	tls.cert_pool_destroy(roots)
 	free(roots)
 }
 
 @(private = "file")
-abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Root_Pool, target: string = "/", budget := 8 * time.Second) -> Client_Result {
+abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string = "/", budget := 8 * time.Second) -> Client_Result {
 	return pool_exchange_request(
 		pool,
 		{net.IP4_Loopback, port},
@@ -110,7 +110,7 @@ abuse_client :: proc(pool: ^Pool) -> ^Client {
 // Opens a connection on pool with one request while a worker steps the
 // listener, then takes the client's socket back for abuse_drive.
 @(private = "file")
-abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: int, roots: ^tls.Root_Pool) -> ^Client {
+abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> ^Client {
 	sync.atomic_store(&server.stop, false)
 	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
 	r := abuse_request(pool, port, roots)
@@ -232,12 +232,13 @@ Abuse_Delayed :: struct {
 h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
 	}
@@ -255,7 +256,7 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 
 	Legit :: struct {
 		port:   int,
-		roots:  ^tls.Root_Pool,
+		roots:  ^tls.Cert_Pool,
 		result: Client_Result,
 		done:   bool,
 	}
@@ -345,12 +346,13 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
-		credentials       = store,
+		get_certificate       = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_connections   = 4,
 		handshake_timeout = 30 * time.Second,
 		retry_above       = -1,
@@ -398,12 +400,13 @@ h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.
 h3_listener_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
-		credentials       = store,
+		get_certificate       = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_connections   = 4,
 		handshake_timeout = 30 * time.Second,
 	}
@@ -430,7 +433,7 @@ h3_listener_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 @(private = "file")
 Abuse_Newcomer :: struct {
 	port:   int,
-	roots:  ^tls.Root_Pool,
+	roots:  ^tls.Cert_Pool,
 	budget: time.Duration,
 	result: Client_Result,
 	took:   time.Duration,
@@ -477,13 +480,14 @@ abuse_ping_for :: proc(server: ^Abuse_Server, clients: []^Client, d: time.Durati
 h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	HELD :: 4
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
 		max_connections = HELD,
@@ -525,13 +529,14 @@ h3_quiet_connections_close_though_pings_arrive :: proc(t: ^testing.T) {
 h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	HELD :: 4
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
 		max_connections = HELD,
@@ -579,13 +584,14 @@ h3_full_table_gives_up_a_quiet_connection_for_a_new_client :: proc(t: ^testing.T
 h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	HELD :: 2
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
 		max_connections = HELD,
@@ -640,12 +646,13 @@ h3_connection_with_a_request_in_flight_is_not_given_up :: proc(t: ^testing.T) {
 h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
 		idle            = {timeout = 3 * time.Second},
@@ -723,10 +730,11 @@ abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time
 h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	config := Live_Config {
 		endpoint            = {net.IP4_Loopback, 0},
-		credentials         = store,
+		get_certificate         = h3_test_get_certificate,
+		get_certificate_user = store,
 		idle                = {timeout = 10 * time.Second},
 		request_timeout     = 2 * time.Second,
 		response_rate_grace = 2 * time.Second,
@@ -748,10 +756,11 @@ h3_unread_response_is_reset_by_the_rate_rule :: proc(t: ^testing.T) {
 h3_streaming_response_with_the_opt_out_survives :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	config := Live_Config {
 		endpoint            = {net.IP4_Loopback, 0},
-		credentials         = store,
+		get_certificate         = h3_test_get_certificate,
+		get_certificate_user = store,
 		idle                = {timeout = 2 * time.Second},
 		response_rate_grace = time.Second,
 	}
@@ -791,12 +800,13 @@ abuse_slow_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint            = {net.IP4_Loopback, 0},
-		credentials         = store,
+		get_certificate         = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request          = abuse_handler,
 		on_request_user     = server,
 		response_min_rate   = 50 * 1024,
@@ -861,12 +871,13 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint           = {net.IP4_Loopback, 0},
-		credentials        = store,
+		get_certificate        = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request         = abuse_handler,
 		on_request_user    = server,
 		on_request_release = abuse_release,
@@ -923,12 +934,13 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 h3_quick_requests_refresh_the_quiet_clock :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint             = {net.IP4_Loopback, 0},
-		credentials          = store,
+		get_certificate          = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request           = abuse_handler,
 		on_request_user      = server,
 		idle                 = {timeout = 10 * time.Second},
@@ -975,7 +987,8 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 		listener := new(Listener)
 		listener.config = {
 			endpoint          = {net.IP4_Loopback, 0},
-			credentials       = store,
+			get_certificate       = h3_test_get_certificate,
+			get_certificate_user = store,
 			max_connections   = 8,
 			handshake_timeout = 30 * time.Second,
 			retry_above       = mode.retry_above,
@@ -1000,7 +1013,7 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 		net.close(sender)
 		listener_close(listener)
 		free(listener)
-		tls.credential_store_destroy(&store)
+		tls.certificate_destroy(store)
 	}
 }
 
@@ -1010,12 +1023,13 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
-		credentials       = store,
+		get_certificate       = h3_test_get_certificate,
+		get_certificate_user = store,
 		max_connections   = 4,
 		handshake_timeout = 30 * time.Second,
 	}
@@ -1069,12 +1083,13 @@ abuse_flush :: proc(c: ^Client) {
 h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
 		max_connections = 1,
@@ -1172,12 +1187,13 @@ abuse_stall_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_
 h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint            = {net.IP4_Loopback, 0},
-		credentials         = store,
+		get_certificate         = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request          = abuse_handler,
 		on_request_user     = server,
 		idle                = {timeout = 30 * time.Second},
@@ -1224,12 +1240,13 @@ h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
-		credentials     = store,
+		get_certificate     = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request      = abuse_handler,
 		on_request_user = server,
 		max_connections = 1,
@@ -1359,12 +1376,13 @@ tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status
 h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, tail_fail)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
 	defer free(server)
 	server.listener.config = {
 		endpoint             = {net.IP4_Loopback, 0},
-		credentials          = store,
+		get_certificate          = h3_test_get_certificate,
+		get_certificate_user = store,
 		on_request           = abuse_handler,
 		on_request_user      = server,
 		on_request_release   = abuse_release,
@@ -1462,7 +1480,7 @@ close_worker :: proc(s: ^Close_Server) {
 h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	roots := abuse_roots()
 	defer abuse_roots_free(roots)
 	for code in ([]Error_Code{.H3_No_Error, .H3_Internal_Error}) {
@@ -1471,7 +1489,8 @@ h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 		server.code = code
 		server.listener.config = {
 			endpoint           = {net.IP4_Loopback, 0},
-			credentials        = store,
+			get_certificate        = h3_test_get_certificate,
+			get_certificate_user = store,
 			on_request         = abuse_handler,
 			on_request_user    = &server.abuse,
 			on_request_release = abuse_release,

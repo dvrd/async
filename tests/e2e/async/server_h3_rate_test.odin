@@ -38,8 +38,8 @@ server_h3_response_min_rate_opt_out :: proc(t: ^testing.T) {
 		http3     = {response_rate_grace = time.Second},
 	}
 	if us_start(t, &app, &r, config) {
-		roots: async.Root_Pool
-		assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+		roots: async.Cert_Pool
+		assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
 		pool := new(http3.Pool)
 		assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
 		sink := http3.Body_Sink {
@@ -66,7 +66,7 @@ server_h3_response_min_rate_opt_out :: proc(t: ^testing.T) {
 		}
 		http3.pool_close(pool)
 		free(pool)
-		async.root_pool_destroy(&roots)
+		async.cert_pool_destroy(&roots)
 		us_stop(t, &app)
 	}
 	us_end(t, &app)

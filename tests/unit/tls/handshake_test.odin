@@ -13,19 +13,19 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Credential_Store {
+mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Certificate {
 	credential, e := credential_create(cert, key, {}, context.allocator)
 	assert(e == nil)
-	owner, se := credential_store_create({}, context.allocator)
+	owner, se := certificate_create({}, context.allocator)
 	assert(se == nil)
-	assert(credential_store_replace(owner, &credential) == nil)
+	assert(certificate_publish(owner, &credential) == nil)
 	return owner
 }
 
 mtls_start :: proc(
 	t: ^testing.T,
 	owner: ^Server_Handshake,
-	identity: ^Credential_Store,
+	identity: ^Certificate,
 	policy: ^Client_Auth_Config,
 ) -> (
 	Handshake_Transcript,
@@ -86,19 +86,19 @@ mtls_certificate_wire :: proc(cert_pem: []u8) -> []u8 {
 @(test)
 mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 	server := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
-	defer credential_store_destroy(&server)
+	defer certificate_destroy(server)
 	client := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer credential_store_destroy(&client)
-	roots: Root_Pool
-	assert(engine_root_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")) == nil)
-	defer root_pool_destroy(&roots)
+	defer certificate_destroy(client)
+	roots: Cert_Pool
+	assert(engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")) == nil)
+	defer cert_pool_destroy(&roots)
 	for mode in 0 ..< 9 {
 		policy := Client_Auth_Config {
-			mode  = .Require,
-			roots = roots.roots[:roots.count],
+			client_auth  = .Require_And_Verify_Client_Cert,
+			client_cas = roots.roots[:roots.count],
 		}
 		if mode == 1 {
-			policy.mode = .Request
+			policy.client_auth = .Verify_Client_Cert_If_Given
 		}
 		owner: Server_Handshake
 		transcript, secret := mtls_start(t, &owner, server, &policy)
@@ -106,7 +106,7 @@ mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 		if mode == 1 || mode == 2 {
 			selected = nil
 		}
-		auth, e := client_authentication_flight(selected, []u16{0x0804, 0x0403}, &transcript, context.allocator)
+		auth, e := mtls_flight(selected, []u16{0x0804, 0x0403}, &transcript)
 		assert(e == nil)
 		if mode >= 3 && mode <= 5 {
 			delete(auth)
@@ -184,36 +184,38 @@ mutual_tls_request_validation_and_identity_usage :: proc(t: ^testing.T) {
 		testing.expect(t, client_auth_request_decode(&c, bad[:]) != nil)
 	}
 	policy := Client_Auth_Config {
-		mode = .Require,
+		client_auth = .Require_And_Verify_Client_Cert,
 	}
 	testing.expect(t, !client_auth_config_valid(&policy))
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/wrong-eku.pem"), #load("../../tests/testdata/mtls/wrong-eku-key.pem"))
-	defer credential_store_destroy(&owner)
+	defer certificate_destroy(owner)
 	tr: Handshake_Transcript
 	transcript_init(&tr)
-	flight, e := client_authentication_flight(owner, []u16{0x0804}, &tr, context.allocator)
+	flight, e := mtls_flight(owner, []u16{0x0804}, &tr)
 	testing.expect(t, e != nil && len(flight) == 0)
 }
 
 @(test)
 mutual_tls_pinned_credential_generation_survives_rotation :: proc(t: ^testing.T) {
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer credential_store_destroy(&owner)
-	lease, e := credential_store_acquire(owner)
+	defer certificate_destroy(owner)
+	// A handshake pins the generation current when the server asked.
+	lease, pinned, e := certificate_pin(owner)
 	assert(e == nil)
-	defer _ = credential_store_release(owner, &lease)
-	expected, fe := credential_store_fingerprint(owner, lease)
+	defer _ = certificate_release(owner, &lease)
+	expected, fe := credential_fingerprint(pinned)
 	assert(fe == nil)
-	next, ce := credential_create(
-		#load("../../tests/testdata/mtls/wrong-eku.pem"),
-		#load("../../tests/testdata/mtls/wrong-eku-key.pem"),
-		{},
-		context.allocator,
-	); assert(ce == nil)
-	assert(credential_store_replace(owner, &next) == nil)
+	assert(
+		certificate_replace(
+			owner,
+			#load("../../tests/testdata/mtls/wrong-eku.pem"),
+			#load("../../tests/testdata/mtls/wrong-eku-key.pem"),
+		) ==
+		nil,
+	)
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
-	flight, error := client_authentication_flight(owner, []u16{0x0804}, &transcript, context.allocator, &lease)
+	flight, error := client_authentication_flight(pinned, []u16{0x0804}, &transcript, context.allocator)
 	assert(error == nil)
 	defer delete(flight)
 	count := 4 + handshake_body_size(flight)
@@ -226,9 +228,28 @@ mutual_tls_pinned_credential_generation_survives_rotation :: proc(t: ^testing.T)
 	actual: [32]u8
 	sha2.final(&digest, actual[:])
 	testing.expect_value(t, actual, expected)
+	// A handshake that starts after the rotation gets the new chain, whose
+	// leaf may not authenticate a client.
 	transcript_init(&transcript)
-	rejected, rejection := client_authentication_flight(owner, []u16{0x0804}, &transcript, context.allocator)
+	rejected, rejection := mtls_flight(owner, []u16{0x0804}, &transcript)
 	testing.expect(t, rejection != nil && len(rejected) == 0)
+}
+
+// The client flight for one certificate, or for none.
+mtls_flight :: proc(
+	cert: ^Certificate,
+	schemes: []u16,
+	transcript: ^Handshake_Transcript,
+	allocator := context.allocator,
+) -> (
+	[]u8,
+	Error,
+) {
+	certificates := []^Certificate{cert}
+	if cert == nil {
+		certificates = nil
+	}
+	return client_certificates_flight(certificates, nil, nil, schemes, transcript, allocator)
 }
 
 // CertificateVerify under every scheme of upstream's SIGNATURE_SCHEMES, over
@@ -811,7 +832,7 @@ socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
 	defer handshake_keys_clear(conn)
 	conn.phase = .Handshake_Pending
 	conn.upstream_client = true
-	conn.config = {server_name = "under_score.example", offer = .Upstream, alpn_protocols = protocols[:]}
+	conn.config = {server_name = "under_score.example", offer = .Upstream, next_protos = protocols[:]}
 	testing.expect_value(t, engine_client_hello_prepare(conn), nil)
 
 	types: [dynamic]u16

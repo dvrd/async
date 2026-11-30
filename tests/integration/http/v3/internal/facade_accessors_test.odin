@@ -22,12 +22,13 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	testing.expect_value(t, idle_config_ms(config.idle), u64(30000))
 	testing.expect_value(t, config.handshake_timeout, 30 * time.Second)
 	testing.expect_value(t, config.request_timeout, 30 * time.Second)
-	testing.expect(t, config.credentials == nil, "credentials are unset")
-	testing.expect(t, !live_config_valid(config), "no credentials: refused")
+	testing.expect(t, config.certificates == nil && config.get_certificate == nil, "certificates are unset")
+	testing.expect(t, !live_config_valid(config), "no certificates: refused")
 
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
-	config.credentials = store
+	defer tls.certificate_destroy(store)
+	certificates := [1]^tls.Certificate{store}
+	config.certificates = certificates[:]
 	config.endpoint = {net.IP4_Loopback, 0}
 	testing.expect(t, live_config_valid(config), "with credentials and an endpoint")
 
@@ -112,10 +113,10 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		return
 	}
 	defer e2e_stop(f)
-	// Destroyed once the pool closed: until then its lane holds a lease on
-	// the identity, and destroy refuses a store with leases (.Busy).
+	// Destroyed once the pool closed: the lanes keep the certificate.
 	identity := retry_test_store(t)
-	defer testing.expect_value(t, tls.credential_store_destroy(&identity), tls.Credential_Store_Error.None)
+	defer testing.expect_value(t, tls.certificate_destroy(identity), tls.Certificate_Error.None)
+	identities := [1]^tls.Certificate{identity}
 	pool := new(Pool)
 	defer free(pool)
 	assert(pool_init(pool, {max_lanes = 2}, context.allocator) == .None)
@@ -128,7 +129,7 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		method             = "GET",
 		target             = "/fix/10",
 		authority          = "synthetic.invalid",
-		client_credentials = identity,
+		certificates       = identities[:],
 	}
 	port := e2e_endpoint(f).port
 
@@ -143,8 +144,8 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 	testing.expect(t, !pool_lookup(pool, "other.invalid", port, request, roots), "miss for another origin")
 	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port + 1, request, roots), "miss for another port")
 	plain := request
-	plain.client_credentials = nil
-	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, plain, roots), "miss without the credentials")
+	plain.certificates = nil
+	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, plain, roots), "miss without the certificates")
 	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, request, nil), "miss for other roots")
 	for slot, i in pool.slots {
 		testing.expectf(t, slot.used == before[i].used && slot.client == before[i].client, "slot %d unchanged", i)
@@ -153,16 +154,14 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		testing.expect(t, !lane.shutdown.local_draining, "the lane was not drained")
 	}
 
-	// A new credential generation is a different lane.
-	credential, created := tls.credential_create(
+	// A replaced certificate is a different lane.
+	replaced := tls.certificate_replace(
+		identity,
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
-		{},
-		context.allocator,
 	)
-	assert(created == nil)
-	assert(tls.credential_store_replace(identity, &credential) == nil)
-	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, request, roots), "miss after a credential generation change")
+	assert(replaced == nil)
+	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, request, roots), "miss after certificate_replace")
 
 	sync.lock(&f.lock)
 	wait, armed, _ := listener_next_wait(&f.listener)

@@ -9,12 +9,13 @@ import "core:time"
 @(test)
 h3_listener_version_negotiation_is_stateless_and_version_independent :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	server := new(Listener)
 	defer free(server)
 	server.config = {
 		endpoint    = {net.IP4_Loopback, 0},
-		credentials = store,
+		get_certificate = h3_test_get_certificate,
+		get_certificate_user = store,
 	}
 
 	port, ok := listener_listen(server)

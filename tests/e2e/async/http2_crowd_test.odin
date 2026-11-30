@@ -132,7 +132,7 @@ h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 	h2w_state = state
 	site.app.handler = h2w_handler
 	us_runtime(&r)
-	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
 		uc_site_stop(t, site)
@@ -212,7 +212,7 @@ h2w_run_server :: proc(t: ^testing.T, jobs: []UC_Job, sunk: ^int, read: ^[4]int)
 	h2w_state = state
 	site.app.handler = h2w_handler
 	us_runtime(&r)
-	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
 		uc_site_stop(t, site)

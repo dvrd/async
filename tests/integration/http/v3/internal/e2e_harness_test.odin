@@ -74,8 +74,8 @@ E2E :: struct {
 	lock:                                   sync.Mutex,
 	stop:                                   bool,
 	worker:                                 ^thread.Thread,
-	store:                                  ^tls.Credential_Store,
-	roots:                                  tls.Root_Pool,
+	store:                                  ^tls.Certificate,
+	roots:                                  tls.Cert_Pool,
 	port:                                   int,
 	calls, releases, drops, live, failures: int,
 	tunnel_drops, tunnel_resumes:           int,
@@ -487,7 +487,8 @@ e2e_start :: proc(t: ^testing.T, f: ^E2E, config: Live_Config = {}) -> bool {
 	f.listener.config = config
 	// A caller's port is kept (a restart on the same port); zero picks one.
 	f.listener.config.endpoint = {net.IP4_Loopback, config.endpoint.port}
-	f.listener.config.credentials = f.store
+	f.listener.config.get_certificate = h3_test_get_certificate
+	f.listener.config.get_certificate_user = f.store
 
 	if f.listener.config.on_request == nil {
 		f.listener.config.on_request = e2e_handler
@@ -498,12 +499,12 @@ e2e_start :: proc(t: ^testing.T, f: ^E2E, config: Live_Config = {}) -> bool {
 	port, ok := listener_listen(&f.listener)
 
 	if !testing.expect(t, ok, "listen") {
-		tls.credential_store_destroy(&f.store)
+		tls.certificate_destroy(f.store)
 		return false
 	}
 
 	f.port = port
-	assert(tls.root_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	assert(tls.cert_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 	f.worker = thread.create_and_start_with_poly_data(f, e2e_worker)
 
 	return true
@@ -522,8 +523,8 @@ e2e_stop :: proc(f: ^E2E) {
 		delete(f.deaths[index])
 	}
 
-	tls.root_pool_destroy(&f.roots)
-	tls.credential_store_destroy(&f.store)
+	tls.cert_pool_destroy(&f.roots)
+	tls.certificate_destroy(f.store)
 }
 e2e_endpoint :: proc(f: ^E2E) -> net.Endpoint {
 	if f.via != 0 {
@@ -904,4 +905,10 @@ e2e_tunnel_run :: proc(
 			return r
 		}
 	}
+}
+
+// Serves the certificate the config's get_certificate_user points at: a
+// listener config built in a helper borrows no slice that dies with it.
+h3_test_get_certificate :: proc(hello: ^tls.Client_Hello_Info, user: rawptr) -> ^tls.Certificate {
+	return cast(^tls.Certificate)user
 }

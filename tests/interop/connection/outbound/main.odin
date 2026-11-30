@@ -32,7 +32,7 @@ Flow :: struct {
 	aliases:                                               [9]async.DNS_Name,
 	results:                                               [4]net.Endpoint,
 	ids:                                                   [4]u16,
-	roots:                                                 ^tls.Root_Pool,
+	roots:                                                 ^tls.Cert_Pool,
 	allocator:                                             mem.Allocator,
 	dns_server:                                            [1]net.Endpoint,
 	budget, original:                                      async.Deadline,
@@ -508,13 +508,13 @@ main :: proc() {
 	s.allocator, s.dns_server[0], s.mode = allocator, server, os.args[3]
 	s.port, s.duration = port, time.Duration(duration) * time.Millisecond
 	assert(async.prepare_dns_ids(s.ids[:]).kind == .None)
-	s.roots = new(tls.Root_Pool, allocator)
-	assert(tls.root_pool_parse(s.roots, #load("../../../testdata/credentials/root.pem"), allocator) == nil)
+	s.roots = new(tls.Cert_Pool, allocator)
+	assert(tls.cert_pool_parse(s.roots, #load("../../../testdata/credentials/root.pem"), allocator) == nil)
 	s.fds_before = count_fds()
 	run(s)
 	s.fds_after = count_fds()
 	assert(s.fds_after == s.fds_before)
-	tls.root_pool_destroy(s.roots)
+	tls.cert_pool_destroy(s.roots)
 	free(s.roots, allocator)
 	// Snapshot outside the tracked heap before releasing the final owner.
 	snapshot := s^

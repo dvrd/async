@@ -10,9 +10,9 @@ import "core:time"
 @(test)
 server_async_idle_holds_no_record_buffer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 	config := Config{root_cas = roots.roots[:roots.count], offer = .Upstream}
 
 	server: Socket_Test_Server

@@ -692,7 +692,7 @@ ws_dial_refuses_a_dial_alpn :: proc(t: ^testing.T) {
 			host = "127.0.0.1",
 			port = 443,
 			deadline = deadline_after(&r, time.Second),
-			tls = Dial_TLS{server_name = "example.test", alpn = alpn},
+			tls = Dial_TLS{server_name = "example.test", next_protos = alpn},
 		},
 		options = {authority = "example.test"},
 	}
@@ -702,7 +702,7 @@ ws_dial_refuses_a_dial_alpn :: proc(t: ^testing.T) {
 	plain := config
 	plain_dial := config.dial.?
 	plain_tls := plain_dial.tls.?
-	plain_tls.alpn = nil
+	plain_tls.next_protos = nil
 	plain_dial.tls = plain_tls
 	plain.dial = plain_dial
 	other := ws_dial_begin(&d, &task, &s, plain)

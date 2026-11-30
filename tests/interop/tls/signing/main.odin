@@ -1,21 +1,26 @@
-package main
+/*
+Concurrent signing with one generation of a Certificate, verified by Go and
+OpenSSL. Signing is private to the tls package (a handshake signs with the
+generation it pinned), so `task interop:tls-signing` compiles this program
+inside a copy of src/tls.
+*/
+package tls
 import "core:crypto"
-import "shared:async/tls"
 import "core:fmt"
 import "core:os"
 import "core:thread"
 
-Work :: struct {
-	credential: ^tls.Credential,
-	scheme:     tls.Credential_Signature_Scheme,
+Signing_Work :: struct {
+	credential: ^Credential,
+	scheme:     Credential_Signature_Scheme,
 	signatures: [8][512]u8,
 	length:     [8]int,
-	error:      tls.Error,
+	error:      Error,
 }
 
-run :: proc(work: ^Work) {
+signing_run :: proc(work: ^Signing_Work) {
 	for &signature, i in work.signatures {
-		n, error := tls.credential_sign_sha256(
+		n, error := credential_sign_sha256(
 			work.credential,
 			work.scheme,
 			transmute([]u8)string("credential-concurrency-fixture"),
@@ -38,18 +43,18 @@ main :: proc() {
 	assert(ke == nil)
 	defer delete(key)
 	defer crypto.zero_explicit(raw_data(key), len(key))
-	owner, error := tls.credential_create(cert, key, {}, context.allocator)
+	owner, error := credential_create(cert, key, {}, context.allocator)
 	assert(error == nil)
-	defer tls.credential_destroy(&owner)
-	before := tls.credential_storage_usage(owner)
-	fingerprint, fe := tls.credential_fingerprint(owner)
+	defer credential_destroy(&owner)
+	before := credential_storage_usage(owner)
+	fingerprint, fe := credential_fingerprint(owner)
 	assert(fe == nil)
-	jobs: [8]Work
+	jobs: [8]Signing_Work
 	threads: [8]^thread.Thread
 	for &job, i in jobs {
 		job.credential = owner
-		job.scheme = tls.credential_signature_scheme(owner)
-		threads[i] = thread.create_and_start_with_poly_data(&job, run)
+		job.scheme = credential_signature_scheme(owner)
+		threads[i] = thread.create_and_start_with_poly_data(&job, signing_run)
 		assert(threads[i] != nil)
 	}
 	for worker in threads {thread.join(worker); thread.destroy(worker)}
@@ -61,8 +66,8 @@ main :: proc() {
 			delete(path)
 		}
 	}
-	after := tls.credential_storage_usage(owner)
-	fingerprint_after, fae := tls.credential_fingerprint(owner)
+	after := credential_storage_usage(owner)
+	fingerprint_after, fae := credential_fingerprint(owner)
 	assert(fae == nil && fingerprint == fingerprint_after)
 	assert(before == after)
 	fmt.printfln(

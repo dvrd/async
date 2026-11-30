@@ -68,7 +68,7 @@ alpn_config_validation_rejects_invalid_offers_before_io :: proc(t: ^testing.T) {
 	settings := tls.Config {
 		server_name    = "localhost",
 		root_cas       = {&root},
-		alpn_protocols = {""},
+		next_protos = {""},
 	}
 	testing.expect_value(t, tls.config_validate(settings), tls.Error(tls.General_Error.Invalid_Config))
 }
@@ -81,7 +81,7 @@ alpn_selection_is_checked_before_authentication_and_not_exposed :: proc(t: ^test
 	conn.phase = .Server_Finished_Received
 	conn.config = {
 		server_name    = "localhost",
-		alpn_protocols = {"h2"},
+		next_protos = {"h2"},
 	}
 	error := tls.handshake_server_flight_verify(conn, valid)
 	// A legal ALPN selection reaches the missing Certificate, never success.
@@ -90,7 +90,7 @@ alpn_selection_is_checked_before_authentication_and_not_exposed :: proc(t: ^test
 	conn.phase = .Server_Finished_Received
 	conn.config = {
 		server_name    = "localhost",
-		alpn_protocols = {"http/1.1"},
+		next_protos = {"http/1.1"},
 	}
 	error = tls.handshake_server_flight_verify(conn, valid)
 	testing.expect_value(t, error, tls.Error(tls.Protocol_Error.Illegal_Parameter))
@@ -124,7 +124,7 @@ alpn_rejects_malformed_and_duplicate_server_selections :: proc(t: ^testing.T) {
 		conn.phase = .Server_Finished_Received
 		conn.config = {
 			server_name    = "localhost",
-			alpn_protocols = {"h2"},
+			next_protos = {"h2"},
 		}
 		error := tls.handshake_server_flight_verify(conn, message.wire)
 		testing.expect_value(t, error, message.expected)
@@ -222,7 +222,7 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, tls.config_validate(base), nil)
 	h3_config := base
-	h3_config.alpn_protocols = h3[:]
+	h3_config.next_protos = h3[:]
 	testing.expect_value(t, tls.config_validate(h3_config), nil)
 
 	probe: ALPN_Bind_Probe
@@ -240,19 +240,19 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 
 	mixed := [2]string{"http/1.1", "h3"}
 	mixed_config := base
-	mixed_config.alpn_protocols = mixed[:]
+	mixed_config.next_protos = mixed[:]
 	testing.expect_value(t, tls.client(conn, transport, mixed_config), tls.Error(tls.General_Error.Invalid_Config))
 	testing.expect_value(t, probe.writes, 0)
 
 	h2 := [2]string{"http/1.1", "h2"}
 	h2_config := base
-	h2_config.alpn_protocols = h2[:]
+	h2_config.next_protos = h2[:]
 	testing.expect_value(t, tls.client(conn, transport, h2_config), nil)
 	testing.expect_value(t, probe.writes, 0)
-	testing.expect_value(t, len(conn.config.alpn_protocols), 2)
+	testing.expect_value(t, len(conn.config.next_protos), 2)
 	conn^ = {}
 	testing.expect_value(t, tls.client(conn, transport, base), nil)
-	testing.expect_value(t, len(conn.config.alpn_protocols), 0)
+	testing.expect_value(t, len(conn.config.next_protos), 0)
 	testing.expect_value(t, probe.writes, 0)
 
 	dial_conn := new(tls.Conn)

@@ -453,7 +453,7 @@ resumption_test_pending :: proc(name: string, cache: ^Session_Cache, session: ^S
 	conn := new(Conn)
 	conn.phase = .Handshake_Pending
 	conn.config.server_name = name
-	conn.config.session_cache = cache
+	conn.config.client_session_cache = cache
 	conn.config.session = session
 	return conn
 }
@@ -474,7 +474,7 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	stored := new(Conn)
 	defer free(stored)
 	stored.config.server_name = "example.com"
-	stored.config.session_cache = &cache
+	stored.config.client_session_cache = &cache
 	stored.config.remember_tickets = true
 	stored.application.have_resumption = true
 	copy(stored.application.resumption_secret[:], master[:])
@@ -780,7 +780,7 @@ early_test_hello :: proc(dst: []u8, session: ^Session, scope: Quic_Session_Scope
 early_test_admit :: proc(
 	owner: ^Server_Handshake,
 	config: Server_Handshake_Config,
-	identity: ^Credential_Store,
+	identity: ^Certificate,
 	hello: []u8,
 	now: time.Time,
 ) -> Error {
@@ -795,7 +795,7 @@ early_test_admit :: proc(
 		engine_server_handshake_select_parameters(
 			owner,
 			event.id,
-			{mode = .QUIC, alpn_protocols = []string{"h3"}, quic_transport_parameters = []u8{0}},
+			{mode = .QUIC, next_protos = []string{"h3"}, quic_transport_parameters = []u8{0}},
 		) ==
 		nil,
 	)
@@ -804,7 +804,7 @@ early_test_admit :: proc(
 
 @(private)
 early_test_ticket :: proc(
-	identity: ^Credential_Store,
+	identity: ^Certificate,
 	config: Server_Handshake_Config,
 	scope: Quic_Session_Scope,
 ) -> Session {
@@ -848,7 +848,7 @@ early_test_ticket :: proc(
 @(test)
 quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testing.T) {
 	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
-	defer credential_store_destroy(&identity)
+	defer certificate_destroy(identity)
 	for mode in 0 ..< 7 {
 		keys: Server_Ticket_Keys
 		assert(engine_server_ticket_keys_init(&keys) == .None)
@@ -952,20 +952,11 @@ quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testin
 }
 
 @(test)
-mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^testing.T) {
+mutual_tls_rejects_nil_certificates_and_anonymous_resumption_cache :: proc(t: ^testing.T) {
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer credential_store_destroy(&owner)
-	other := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer credential_store_destroy(&other)
-	lease, e := credential_store_acquire(owner)
-	assert(e == nil)
-	defer _ = credential_store_release(owner, &lease)
-	testing.expect_value(t, engine_config_validate({client_credential_lease = &lease}), .Invalid_Client_Credentials)
-	testing.expect_value(
-		t,
-		engine_config_validate({client_credentials = other, client_credential_lease = &lease}),
-		.Invalid_Client_Credentials,
-	)
+	defer certificate_destroy(owner)
+	testing.expect_value(t, engine_config_validate({certificates = {nil}}), .Invalid_Client_Certificate)
+	testing.expect_value(t, engine_config_validate({certificates = {owner, nil}}), .Invalid_Client_Certificate)
 	session := Session {
 		usable       = true,
 		name_len     = 9,
@@ -982,12 +973,13 @@ mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^t
 	assert(session_offerable(&session, "localhost", time.now()))
 	assert(session_cache_put(&cache, &session))
 	before := cache
+	owners := [1]^Certificate{owner}
 	conn := Conn {
 		config = {
 			server_name = "localhost",
-			client_credentials = owner,
+			certificates = owners[:],
 			session = &session,
-			session_cache = &cache,
+			client_session_cache = &cache,
 			remember_tickets = true,
 		},
 		have_server_finished_transcript = true,
@@ -1006,16 +998,16 @@ mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^t
 	conn.config.session = &session
 	testing.expect(t, session_resume_candidate(&conn, time.now()) == &session)
 	different := mtls_store(t, #load("../../tests/testdata/mtls/client-large.pem"), #load("../../tests/testdata/mtls/client-large-key.pem"))
-	defer credential_store_destroy(&different)
-	conn.config.client_credentials = different
+	defer certificate_destroy(different)
+	owners[0] = different
 	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
-	conn.config.client_credentials = owner
+	owners[0] = owner
 	malformed := session
 	malformed.alpn_len = 256
 	testing.expect(t, !session_offerable(&malformed, "localhost", time.now()))
-	conn.config.client_credentials = nil
+	conn.config.certificates = nil
 	conn.client_auth_used = true
-	conn.config.session_cache = nil
+	conn.config.client_session_cache = nil
 	conn.config.session = &session
 	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
 	resumption_capture(&conn)

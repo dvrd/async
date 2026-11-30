@@ -29,9 +29,17 @@ Server_Async_Init_Error :: enum {
 }
 
 Server_Async_Config :: struct {
-	store:                                  ^Credential_Store,
-	// Zero uses the actual clock at admission. Nonzero is an explicit host clock.
-	credential_time:                        time.Time,
+	// The certificates to serve (Go's Certificates): the only one, or the
+	// first whose leaf names the server the client asks for, else the first.
+	// Borrowed until the connection closes.
+	certificates:                           []^Certificate,
+	// Chooses the certificate instead (Go's GetCertificate); nil from it falls
+	// back to certificates. One of the two is required.
+	get_certificate:                        Get_Certificate,
+	get_certificate_user:                   rawptr,
+	// The time the leaf is checked at (Go's Time, a clock where this is an
+	// instant). Zero is the clock at admission.
+	current_time:                           time.Time,
 	handshake_timeout, close_timeout:       time.Duration,
 	max_owned_bytes, max_handshake_records: int,
 	handshake:                              Server_Handshake_Config,
@@ -80,7 +88,7 @@ Server_Async_Keys :: struct {
 // Stable-address, serial owner. Calls/callbacks use the supplied executor's
 // thread. Success transfers the transport; keep all state alive until close
 // callback, the only callback permitted to free this owner. No copies/reentry
-// from other threads. The backend/executor/allocator/store must outlive close.
+// from other threads. The backend/executor/allocator/certificates must outlive close.
 Server_Async_Conn :: struct {
 	_self:                                                              ^Server_Async_Conn,
 	_transport:                                                         net.Async_Connection,
@@ -176,11 +184,16 @@ engine_server_async_server :: proc(
 		config.handshake.max_client_hello_bytes = SERVER_CLIENT_HELLO_MAX_WIRE
 		config.handshake.max_extensions = SERVER_CLIENT_HELLO_MAX_ENTRIES
 	}
-	_, valid := alpn_protocols_size(config.parameters.alpn_protocols)
+	_, valid := alpn_protocols_size(config.parameters.next_protos)
+	for cert in config.certificates {
+		if cert == nil {
+			return .Invalid_Config
+		}
+	}
 	if !server_ticket_config_valid(config.handshake.tickets) ||
 	   !client_auth_config_valid(config.handshake.client_auth) ||
 	   allocator.procedure == nil ||
-	   config.store == nil ||
+	   len(config.certificates) == 0 && config.get_certificate == nil ||
 	   !valid ||
 	   config.parameters.mode != .TCP ||
 	   len(config.parameters.quic_transport_parameters) != 0 ||
@@ -190,11 +203,11 @@ engine_server_async_server :: proc(
 	   config.max_owned_bytes > SERVER_ASYNC_MAX_OWNED_BYTES ||
 	   config.max_handshake_records < 1 ||
 	   config.max_handshake_records > 65536 ||
-	   config.parameters.require_alpn && len(config.parameters.alpn_protocols) == 0 {
+	   config.parameters.require_alpn && len(config.parameters.next_protos) == 0 {
 		return .Invalid_Config
 	}
-	for name, i in config.parameters.alpn_protocols {
-		for old in config.parameters.alpn_protocols[:i] {
+	for name, i in config.parameters.next_protos {
+		for old in config.parameters.next_protos[:i] {
 			if name == old {
 				return .Invalid_Config
 			}
@@ -809,11 +822,17 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
-			now := s._config.credential_time
+			now := s._config.current_time
 			if now == (time.Time{}) {
 				now = time.now()
 			}
-			e = engine_server_handshake_start_flight(&s._engine, s._config.store, now)
+			cert := server_handshake_select_certificate(
+				&s._engine,
+				s._config.certificates,
+				s._config.get_certificate,
+				s._config.get_certificate_user,
+			)
+			e = engine_server_handshake_start_flight(&s._engine, cert, now)
 			if e != nil {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return

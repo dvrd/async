@@ -228,7 +228,7 @@ credential_storage_and_input_limits_are_independent :: proc(t: ^testing.T) {
 credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.T) {
 	for c in ([]struct {
 			chain, key: []u8,
-			want:       Credential_Error,
+			want:       Certificate_Error,
 		} {
 			{credential_test_fixture_cert, #load("../../tests/testdata/credentials/rsa4096.pem"), .Key_Mismatch},
 			{
@@ -312,7 +312,7 @@ credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.
 credential_leaf_policy_uses_explicit_inclusive_clock :: proc(t: ^testing.T) {
 	for item in ([]struct {
 			chain: []u8,
-			want:  Credential_Error,
+			want:  Certificate_Error,
 		} {
 			{credential_test_fixture_cert, .None},
 			{#load("../../tests/testdata/credentials/rsa2048-badku.pem"), .Key_Usage},

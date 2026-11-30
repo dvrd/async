@@ -37,8 +37,8 @@ limits_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 Limits_Fixture :: struct {
 	server: ^Retry_Server,
 	worker: ^thread.Thread,
-	store:  ^tls.Credential_Store,
-	roots:  tls.Root_Pool,
+	store:  ^tls.Certificate,
+	roots:  tls.Cert_Pool,
 	pool:   ^Pool,
 	port:   int,
 }
@@ -49,7 +49,8 @@ limits_start :: proc(t: ^testing.T, f: ^Limits_Fixture, probe: ^Limits_Probe, fi
 	f.server = new(Retry_Server)
 	f.server.listener.config = {
 		endpoint                = {net.IP4_Loopback, 0},
-		credentials             = f.store,
+		get_certificate             = h3_test_get_certificate,
+		get_certificate_user = f.store,
 		on_request              = limits_handler,
 		on_request_user         = probe,
 		max_request_fields      = fields,
@@ -63,7 +64,7 @@ limits_start :: proc(t: ^testing.T, f: ^Limits_Fixture, probe: ^Limits_Probe, fi
 		f.server,
 		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
 	)
-	assert(tls.root_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	assert(tls.cert_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
 	f.pool = new(Pool)
 }
 
@@ -75,9 +76,9 @@ limits_stop :: proc(f: ^Limits_Fixture) {
 	thread.join(f.worker)
 	thread.destroy(f.worker)
 	listener_close(&f.server.listener)
-	tls.root_pool_destroy(&f.roots)
+	tls.cert_pool_destroy(&f.roots)
 	free(f.server)
-	tls.credential_store_destroy(&f.store)
+	tls.certificate_destroy(f.store)
 }
 
 @(private = "file")

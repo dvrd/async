@@ -17,7 +17,7 @@ MAX_ROOT_BUNDLE_SIZE :: 4 << 20
 
 // Keep the pool at a stable address while TLS Config.root_cas refers to it.
 // Certificates borrow DER owned by the PEM blocks. Destroy after all clients.
-Root_Pool :: struct {
+Cert_Pool :: struct {
 	certificates: [MAX_ROOT_CERTIFICATES]x509.Certificate,
 	roots:        [MAX_ROOT_CERTIFICATES]^x509.Certificate,
 	blocks:       [MAX_ROOT_CERTIFICATES]^pem.Block,
@@ -27,7 +27,7 @@ Root_Pool :: struct {
 	allocator:    mem.Allocator,
 }
 
-root_pool_destroy :: proc(pool: ^Root_Pool) {
+cert_pool_destroy :: proc(pool: ^Cert_Pool) {
 	if pool == nil do return
 
 	for i in 0 ..< pool.count {
@@ -45,8 +45,8 @@ root_pool_destroy :: proc(pool: ^Root_Pool) {
 // Copies one DER certificate into the pool. Unparseable inputs are refused
 // without disturbing certificates already admitted.
 @(private)
-root_pool_add_der :: proc(
-	pool: ^Root_Pool,
+cert_pool_add_der :: proc(
+	pool: ^Cert_Pool,
 	der: []u8,
 	allocator := context.allocator,
 ) -> Error {
@@ -82,8 +82,8 @@ root_pool_add_der :: proc(
 }
 
 @(private)
-engine_root_pool_parse :: proc(
-	pool: ^Root_Pool,
+engine_cert_pool_parse :: proc(
+	pool: ^Cert_Pool,
 	data: []u8,
 	allocator := context.allocator,
 ) -> Error {
@@ -97,7 +97,7 @@ engine_root_pool_parse :: proc(
 
 	pool.allocator = allocator
 	success := false
-	defer if !success do root_pool_destroy(pool)
+	defer if !success do cert_pool_destroy(pool)
 
 	rest := data
 	for len(rest) > 0 {
@@ -138,14 +138,14 @@ engine_root_pool_parse :: proc(
 }
 
 @(private)
-engine_root_pool_load_file :: proc(pool: ^Root_Pool, path: string) -> Error {
+engine_cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> Error {
 	if pool == nil || pool.allocator.procedure != nil {
 		return .Invalid_State
 	}
 	data, read_err := root_bundle_read(path)
 	if read_err != nil do return read_err
 	defer delete(data)
-	return engine_root_pool_parse(pool, data)
+	return engine_cert_pool_parse(pool, data)
 }
 
 // Reads one bundle of at most MAX_ROOT_BUNDLE_SIZE bytes with context.allocator.
@@ -182,13 +182,13 @@ root_bundle_read :: proc(path: string) -> (data: []u8, failure: Error) {
 
 // The DER bytes of the pool's certificate i.
 @(private)
-root_pool_der :: proc(pool: ^Root_Pool, i: int) -> []u8 {
+cert_pool_der :: proc(pool: ^Cert_Pool, i: int) -> []u8 {
 	if pool.blocks[i] != nil do return pem.block_bytes(pool.blocks[i])
 	return pool.owned[i]
 }
 
 // Appends the certificates of a PEM bundle of the system store. Unlike
-// engine_root_pool_parse, which refuses an application's bundle whole, a
+// engine_cert_pool_parse, which refuses an application's bundle whole, a
 // block that is not valid PEM, a certificate this parser cannot read, or a
 // certificate past MAX_ROOT_CERTIFICATES is skipped and counted, and the
 // others are kept: a distribution bundle with one odd entry must not leave
@@ -197,8 +197,8 @@ root_pool_der :: proc(pool: ^Root_Pool, i: int) -> []u8 {
 // certificates do not fill the pool twice. Only an allocation failure is an
 // error; the certificates admitted before it stay in the pool.
 @(private)
-root_pool_append_tolerant :: proc(
-	pool: ^Root_Pool,
+cert_pool_append_tolerant :: proc(
+	pool: ^Cert_Pool,
 	data: []u8,
 	allocator := context.allocator,
 ) -> (
@@ -237,7 +237,7 @@ root_pool_append_tolerant :: proc(
 		der := pem.block_bytes(block)
 		duplicate := false
 		for i in 0 ..< pool.count {
-			if bytes.equal(root_pool_der(pool, i), der) {
+			if bytes.equal(cert_pool_der(pool, i), der) {
 				duplicate = true
 				break
 			}
@@ -272,23 +272,23 @@ root_pool_append_tolerant :: proc(
 // CA list. An explicit application path can use load_file and is not merged
 // with this store. Darwin reads Security.framework anchors; other systems
 // read the conventional PEM bundle, or the SSL_CERT_FILE and SSL_CERT_DIR
-// the environment names (root_pool_load_system_files).
+// the environment names (cert_pool_load_system_files).
 // Verification is never disabled.
 @(private)
-engine_root_pool_load_system :: proc(pool: ^Root_Pool) -> Error {
-	failure, _ := root_pool_load_system_counted(pool)
+engine_cert_pool_load_system :: proc(pool: ^Cert_Pool) -> Error {
+	failure, _ := cert_pool_load_system_counted(pool)
 	return failure
 }
 
-// engine_root_pool_load_system, also returning how many certificates of the
+// engine_cert_pool_load_system, also returning how many certificates of the
 // store were skipped as unreadable.
 @(private)
-root_pool_load_system_counted :: proc(pool: ^Root_Pool) -> (failure: Error, skipped: int) {
+cert_pool_load_system_counted :: proc(pool: ^Cert_Pool) -> (failure: Error, skipped: int) {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
 		return .Invalid_State, 0
 	}
 	when ODIN_OS == .Darwin {
-		loaded := root_pool_load_darwin(pool)
+		loaded := cert_pool_load_darwin(pool)
 		if loaded == nil && pool.count > 0 {
 			return {}, 0
 		}
@@ -302,13 +302,13 @@ root_pool_load_system_counted :: proc(pool: ^Root_Pool) -> (failure: Error, skip
 		// As in Go's crypto/x509, SSL_CERT_FILE and SSL_CERT_DIR apply on
 		// Unix only: on Darwin the keychain is the store and the bundle
 		// paths only its fallback.
-		return root_pool_load_system_files(pool)
+		return cert_pool_load_system_files(pool)
 	} else {
 		cert_file, _ := os.lookup_env_alloc("SSL_CERT_FILE", context.allocator)
 		defer delete(cert_file)
 		cert_dir, _ := os.lookup_env_alloc("SSL_CERT_DIR", context.allocator)
 		defer delete(cert_dir)
-		return root_pool_load_system_files(pool, cert_file, cert_dir)
+		return cert_pool_load_system_files(pool, cert_file, cert_dir)
 	}
 }
 
@@ -322,11 +322,11 @@ root_pool_load_system_counted :: proc(pool: ^Root_Pool) -> (failure: Error, skip
 //   bundle.
 // The caller passes the environment's values; tests pass their own. An
 // entry that cannot be read is passed over, and a certificate that cannot be
-// parsed is skipped and counted (root_pool_append_tolerant). The result is
+// parsed is skipped and counted (cert_pool_append_tolerant). The result is
 // an error only when no certificate was admitted.
 @(private)
-root_pool_load_system_files :: proc(
-	pool: ^Root_Pool,
+cert_pool_load_system_files :: proc(
+	pool: ^Cert_Pool,
 	cert_file := "",
 	cert_dir := "",
 ) -> (
@@ -345,18 +345,18 @@ root_pool_load_system_files :: proc(
 	last: Error = .Read_Failed
 	read_any := false
 	if len(cert_file) > 0 {
-		_, file_skipped, err := root_pool_append_file(pool, cert_file, &last, &read_any)
+		_, file_skipped, err := cert_pool_append_file(pool, cert_file, &last, &read_any)
 		skipped += file_skipped
 		if err != nil {
-			root_pool_destroy(pool)
+			cert_pool_destroy(pool)
 			return err, skipped
 		}
 	} else {
 		for path in paths {
-			added, file_skipped, err := root_pool_append_file(pool, path, &last, &read_any)
+			added, file_skipped, err := cert_pool_append_file(pool, path, &last, &read_any)
 			skipped += file_skipped
 			if err != nil {
-				root_pool_destroy(pool)
+				cert_pool_destroy(pool)
 				return err, skipped
 			}
 			if added > 0 do break
@@ -375,10 +375,10 @@ root_pool_load_system_files :: proc(
 		slice.sort_by(entries, proc(a, b: os.File_Info) -> bool {return a.name < b.name})
 		for entry in entries {
 			if entry.type == .Directory || !root_file_name_admitted(entry.name) do continue
-			_, file_skipped, err := root_pool_append_file(pool, entry.fullpath, &last, &read_any)
+			_, file_skipped, err := cert_pool_append_file(pool, entry.fullpath, &last, &read_any)
 			skipped += file_skipped
 			if err != nil {
-				root_pool_destroy(pool)
+				cert_pool_destroy(pool)
 				return err, skipped
 			}
 		}
@@ -399,7 +399,7 @@ root_pool_load_system_files :: proc(
 System_Roots_Cache :: struct {
 	ready:    bool,
 	lock:     sync.Mutex,
-	pool:     Root_Pool,
+	pool:     Cert_Pool,
 	// Certificates of the store left out as unreadable.
 	skipped:  int,
 	// Loads attempted and loads that succeeded, for tests.
@@ -416,8 +416,8 @@ system_roots_cache: System_Roots_Cache
 @(private)
 system_roots_cache_get :: proc(
 	cache: ^System_Roots_Cache,
-	load: proc(pool: ^Root_Pool) -> (Error, int) = root_pool_load_system_counted,
-) -> ^Root_Pool {
+	load: proc(pool: ^Cert_Pool) -> (Error, int) = cert_pool_load_system_counted,
+) -> ^Cert_Pool {
 	if sync.atomic_load_explicit(&cache.ready, .Acquire) do return &cache.pool
 	sync.mutex_lock(&cache.lock)
 	defer sync.mutex_unlock(&cache.lock)
@@ -427,7 +427,7 @@ system_roots_cache_get :: proc(
 	cache.attempts += 1
 	failure, skipped := load(&cache.pool)
 	if failure != nil || cache.pool.count == 0 {
-		root_pool_destroy(&cache.pool)
+		cert_pool_destroy(&cache.pool)
 		return nil
 	}
 	cache.skipped = skipped
@@ -458,8 +458,8 @@ root_file_name_admitted :: proc(name: string) -> bool {
 // Reads path and appends its certificates. A file that cannot be read sets
 // last; an oversized one also counts as skipped.
 @(private)
-root_pool_append_file :: proc(
-	pool: ^Root_Pool,
+cert_pool_append_file :: proc(
+	pool: ^Cert_Pool,
 	path: string,
 	last: ^Error,
 	read_any: ^bool,
@@ -476,33 +476,33 @@ root_pool_append_file :: proc(
 	}
 	defer delete(data)
 	read_any^ = true
-	return root_pool_append_tolerant(pool, data)
+	return cert_pool_append_tolerant(pool, data)
 }
 
 /*
 Trust roots behind the package's `Error`.
 */
 
-// root_pool_parse adds the certificates of a PEM bundle to the pool.
+// cert_pool_parse adds the certificates of a PEM bundle to the pool.
 @(require_results)
-root_pool_parse :: proc(pool: ^Root_Pool, data: []u8, allocator := context.allocator) -> Error {
-	return root_error(engine_root_pool_parse(pool, data, allocator))
+cert_pool_parse :: proc(pool: ^Cert_Pool, data: []u8, allocator := context.allocator) -> Error {
+	return root_error(engine_cert_pool_parse(pool, data, allocator))
 }
 
-// root_pool_load_file adds the certificates of a PEM file to the pool.
+// cert_pool_load_file adds the certificates of a PEM file to the pool.
 @(require_results)
-root_pool_load_file :: proc(pool: ^Root_Pool, path: string) -> Error {
-	return root_error(engine_root_pool_load_file(pool, path))
+cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> Error {
+	return root_error(engine_cert_pool_load_file(pool, path))
 }
 
-// root_pool_load_system adds the trust roots of the operating system to the
+// cert_pool_load_system adds the trust roots of the operating system to the
 // pool: Security.framework on Darwin; elsewhere the distribution's bundle,
 // which SSL_CERT_FILE replaces and the directories of SSL_CERT_DIR
 // (colon-separated) add to, as in Go. A certificate of the store that cannot
 // be parsed is left out instead of failing the load.
 @(require_results)
-root_pool_load_system :: proc(pool: ^Root_Pool) -> Error {
-	return root_error(engine_root_pool_load_system(pool))
+cert_pool_load_system :: proc(pool: ^Cert_Pool) -> Error {
+	return root_error(engine_cert_pool_load_system(pool))
 }
 
 @(private, require_results)
@@ -518,7 +518,7 @@ root_error :: proc(failure: Error) -> Error {
 	case .Bundle_Oversized, .Certificate_Limit:
 		return General_Error.Limit_Exceeded
 	}
-	// Root_Error's other causes; os.Error is the file or directory,
+	// Cert_Pool_Error's other causes; os.Error is the file or directory,
 	// pem.Error the bundle and x509.Error a certificate.
 	return General_Error.Invalid_Trust_Roots
 }

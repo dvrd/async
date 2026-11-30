@@ -49,7 +49,7 @@ Client :: struct {
 	protocol:                                                        tls.Async_Conn,
 	hs:                                                              tls.Async_Handshake_Operation,
 	read_op, write_op, close_op:                                     net.Async_Operation,
-	roots:                                                           ^tls.Root_Pool,
+	roots:                                                           ^tls.Cert_Pool,
 	allocator:                                                       mem.Allocator,
 	tx, rx:                                                          [40000]u8,
 	used, owner, done, handshakes, reads, writes, closes:            int,
@@ -321,11 +321,11 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 	}
 
 	assert(async.init(&r, config).kind == .None)
-	pool := new(tls.Root_Pool, allocator)
+	pool := new(tls.Cert_Pool, allocator)
 	defer free(pool, allocator)
 	root := #load("../../../testdata/credentials/pss-root.pem") if mode == .Wrong_Root else #load("../../../testdata/credentials/root.pem")
-	assert(tls.root_pool_parse(pool, root, allocator) == nil)
-	defer tls.root_pool_destroy(pool)
+	assert(tls.cert_pool_parse(pool, root, allocator) == nil)
+	defer tls.cert_pool_destroy(pool)
 	coordinator: Coordinator
 	clients := make([]Client, count, allocator)
 	defer delete(clients, allocator)

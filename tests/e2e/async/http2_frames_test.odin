@@ -416,7 +416,7 @@ h2f_transfer :: proc(
 	site.app.handler = h2f_handler
 	site.app.big = body
 	us_runtime(&r)
-	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 	config := async.Server_Config {
 		protocols = {.H2},
@@ -586,7 +586,7 @@ h2f_small :: proc(t: ^testing.T, tls: bool) -> time.Duration {
 	site.app.handler = h2f_handler
 	site.app.big = body
 	us_runtime(&r)
-	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
 	config := async.Server_Config {
 		protocols = {.H2},

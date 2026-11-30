@@ -202,7 +202,7 @@ socket_refuses_what_upstream_refuses :: proc(t: ^testing.T) {
 	testing.expect_value(t, socket_certificate_request_check(message[:size]), nil)
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
-	flight, flight_error := client_authentication_flight(nil, nil, &transcript, context.allocator, nil, {7, 8, 9})
+	flight, flight_error := client_authentication_flight(nil, nil, &transcript, context.allocator, {7, 8, 9})
 	defer delete(flight)
 	testing.expect_value(t, flight_error, nil)
 	expected := [?]u8{11, 0, 0, 7, 3, 7, 8, 9, 0, 0, 0}

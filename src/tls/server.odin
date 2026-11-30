@@ -90,14 +90,37 @@ server_handshake_parameters :: proc(owner: ^Server_Handshake) -> (Server_Handsha
 	return r0, server_handshake_error(failure)
 }
 
-// server_handshake_start_flight signs and queues the server's flight with a credential from `store`.
+// server_handshake_start_flight signs and queues the server's flight with the
+// current generation of `cert` (server_handshake_select_certificate chooses it
+// among several).
 @(require_results)
 server_handshake_start_flight :: proc(
 	owner: ^Server_Handshake,
-	store: ^Credential_Store,
+	cert: ^Certificate,
 	now: time.Time,
 ) -> Error {
-	return server_handshake_error(engine_server_handshake_start_flight(owner, store, now))
+	return server_handshake_error(engine_server_handshake_start_flight(owner, cert, now))
+}
+
+// server_handshake_select_certificate chooses the certificate to answer the
+// ClientHello of the pending flight with, as Go's Config.getCertificate:
+// get_certificate's choice when it is set (with certificates empty or the
+// client naming a server); otherwise the only certificate, or the first whose
+// leaf names the server the client asked for, else the first. Nil when there
+// is none to serve: start_flight then fails with Certificate_Error.No_Certificate.
+@(require_results)
+server_handshake_select_certificate :: proc(
+	owner: ^Server_Handshake,
+	certificates: []^Certificate,
+	get_certificate: Get_Certificate,
+	get_certificate_user: rawptr,
+) -> ^Certificate {
+	if !server_handshake_valid(owner) {
+		return nil
+	}
+	hello: Client_Hello_Info
+	server_client_hello_info(owner, &hello)
+	return certificate_select(certificates, get_certificate, get_certificate_user, &hello)
 }
 
 // server_ticket_keys_init creates the first ticket key.
@@ -126,9 +149,9 @@ anti_replay_init :: proc(
 server_handshake_error :: proc(failure: Error) -> Error {
 	// Invalid_State, Invalid_Config, Limit_Exceeded, Cancelled and
 	// Entropy_Unavailable are the facade's already, and so is what the
-	// credential or its store refused.
+	// Certificate refused.
 	#partial switch _ in failure {
-	case General_Error, Credential_Error, Credential_Store_Error, runtime.Allocator_Error:
+	case General_Error, Certificate_Error, runtime.Allocator_Error:
 		return failure
 	}
 	switch failure {
@@ -248,6 +271,104 @@ SERVER_HANDSHAKE_DEFAULT_CONFIG :: Server_Handshake_Config {
 Server_Handshake_Peer_Parameters :: struct {
 	server_name, alpn_offers, quic_transport_parameters: []u8,
 	has_quic_transport_parameters:                       bool,
+}
+
+// The most ALPN protocols and signature schemes a Client_Hello_Info lists; a
+// ClientHello that offers more is described by the first ones.
+CLIENT_HELLO_INFO_MAX_PROTOS :: 32
+CLIENT_HELLO_INFO_MAX_SCHEMES :: 64
+
+// Client_Hello_Info is the ClientHello a server answers, as Go's
+// tls.ClientHelloInfo. Its slices borrow the handshake and the value itself:
+// read them during the call it is passed to.
+Client_Hello_Info :: struct {
+	// The server the client asked for (SNI); "" when it named none.
+	server_name:               string,
+	// The ALPN protocols the client offered, in its order.
+	supported_protos:          []string,
+	// The signature schemes the client accepts, as TLS code points.
+	signature_schemes:         []u16,
+	// The client's QUIC transport parameters, undecoded; nil over TCP.
+	quic_transport_parameters: []u8,
+	_protos:                   [CLIENT_HELLO_INFO_MAX_PROTOS]string,
+	_schemes:                  [CLIENT_HELLO_INFO_MAX_SCHEMES]u16,
+}
+
+// Get_Certificate chooses the certificate a server answers a ClientHello with,
+// as Go's Config.GetCertificate. Returning nil falls back to the configured
+// certificates, and fails the handshake with Certificate_Error.No_Certificate
+// when there are none. user is the config's get_certificate_user. It runs on
+// the handshake's thread and must not block.
+Get_Certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate
+
+// Fills hello from the ClientHello the handshake is answering.
+@(private)
+server_client_hello_info :: proc(owner: ^Server_Handshake, hello: ^Client_Hello_Info) {
+	view := &owner._hello
+	hello^ = {
+		server_name = string(view.server_name),
+	}
+	if view.has_quic_transport_parameters {
+		hello.quic_transport_parameters = view.quic_transport_parameters
+	}
+	protos := 0
+	for at := 0; at < len(view.alpn_protocols) && protos < CLIENT_HELLO_INFO_MAX_PROTOS; {
+		n := int(view.alpn_protocols[at])
+		at += 1
+		if n > len(view.alpn_protocols) - at {
+			break
+		}
+		hello._protos[protos] = string(view.alpn_protocols[at:at + n])
+		protos += 1
+		at += n
+	}
+	hello.supported_protos = hello._protos[:protos]
+	schemes := 0
+	for at := 0; at + 1 < len(view.signature_algorithms) && schemes < CLIENT_HELLO_INFO_MAX_SCHEMES; at += 2 {
+		hello._schemes[schemes] = hello_u16(view.signature_algorithms, at)
+		schemes += 1
+	}
+	hello.signature_schemes = hello._schemes[:schemes]
+}
+
+// Go's Config.getCertificate, with a certificate's leaf naming the server as
+// what makes it the client's choice among several.
+@(private)
+certificate_select :: proc(
+	certificates: []^Certificate,
+	get_certificate: Get_Certificate,
+	user: rawptr,
+	hello: ^Client_Hello_Info,
+) -> ^Certificate {
+	if get_certificate != nil && (len(certificates) == 0 || len(hello.server_name) > 0) {
+		if cert := get_certificate(hello, user); cert != nil {
+			return cert
+		}
+	}
+	if len(certificates) == 0 {
+		return nil
+	}
+	if len(certificates) == 1 || len(hello.server_name) == 0 {
+		return certificates[0]
+	}
+	for cert in certificates {
+		if certificate_names(cert, hello.server_name) {
+			return cert
+		}
+	}
+	return certificates[0]
+}
+
+// Whether the current leaf of cert names host (its SAN, RFC 6125).
+@(private)
+certificate_names :: proc(cert: ^Certificate, host: string) -> bool {
+	lease, credential, error := certificate_pin(cert)
+	if error != nil {
+		return false
+	}
+	defer _ = certificate_release(cert, &lease)
+	leaf := &(cast(^Credential_Owner)credential).certs[0]
+	return x509.verify_hostname(leaf, host) == .None
 }
 
 // Payloads borrow immutable owner/pinned credential storage until accept,
@@ -457,7 +578,7 @@ engine_server_handshake_feed :: proc(
 		return 0, .Need_Event_Drain, nil
 	}
 	if owner._phase == .Await_Client_Finished {
-		if !owner._resumed && owner._config.client_auth != nil && owner._config.client_auth.mode != .Disabled {
+		if !owner._resumed && owner._config.client_auth != nil && owner._config.client_auth.client_auth != .No_Client_Cert {
 			return server_client_auth_feed(owner, level, input)
 		}
 		return server_handshake_finished_feed(owner, level, input)
@@ -1015,7 +1136,7 @@ server_client_hello_negotiate :: proc(
 		return {}, .Unsupported
 	}
 
-	// The credential store signs with RSA-PSS-SHA256 or ECDSA-P256-SHA256.
+	// A Certificate signs with RSA-PSS-SHA256 or ECDSA-P256-SHA256.
 	pss := server_hello_offer_contains(hello.signature_algorithms, u16(Signature_Scheme.Rsa_Pss_Rsae_Sha256))
 	ecdsa := server_hello_offer_contains(hello.signature_algorithms, u16(Signature_Scheme.Ecdsa_Secp256r1_Sha256))
 	if !hello.has_psk && !pss && !ecdsa {
@@ -1133,7 +1254,7 @@ Server_Handshake_Mode :: enum {
 
 Server_Handshake_Parameters_Config :: struct {
 	mode:                      Server_Handshake_Mode,
-	alpn_protocols:            []string, // Server preference; copied selection only.
+	next_protos:               []string, // Server preference; copied selection only.
 	require_alpn:              bool,
 	quic_transport_parameters: []u8,
 }
@@ -1210,16 +1331,16 @@ server_parameters_select :: proc(
 	owner: ^Server_Handshake,
 	config: Server_Handshake_Parameters_Config,
 ) -> Error {
-	_, valid := alpn_protocols_size(config.alpn_protocols)
+	_, valid := alpn_protocols_size(config.next_protos)
 	if !valid ||
 	   (config.mode != .TCP && config.mode != .QUIC) ||
-	   (config.require_alpn || config.mode == .QUIC) && len(config.alpn_protocols) == 0 ||
+	   (config.require_alpn || config.mode == .QUIC) && len(config.next_protos) == 0 ||
 	   len(config.quic_transport_parameters) > SERVER_QUIC_PARAMETERS_CAP ||
 	   config.mode == .TCP && len(config.quic_transport_parameters) != 0 {
 		return .Invalid_Config
 	}
-	for name, i in config.alpn_protocols {
-		for previous in config.alpn_protocols[:i] {
+	for name, i in config.next_protos {
+		for previous in config.next_protos[:i] {
 			if name == previous {
 				return .Invalid_Config
 			}
@@ -1238,7 +1359,7 @@ server_parameters_select :: proc(
 		}
 	}
 	selected: []u8
-	for name in config.alpn_protocols {
+	for name in config.next_protos {
 		for at := 0; at < len(hello.alpn_protocols); {
 			n := int(hello.alpn_protocols[at])
 			at += 1
@@ -1257,7 +1378,7 @@ server_parameters_select :: proc(
 	if len(selected) == 0 &&
 	   (config.require_alpn ||
 			   config.mode == .QUIC ||
-			   len(config.alpn_protocols) > 0 && len(hello.alpn_protocols) > 0) {
+			   len(config.next_protos) > 0 && len(hello.alpn_protocols) > 0) {
 		return .No_Common_Protocol
 	}
 	size := len(selected)
@@ -1487,8 +1608,10 @@ Server_Flight_Stage :: enum {
 
 Server_Flight :: struct {
 	stage:                                   Server_Flight_Stage,
-	store:                                   ^Credential_Store,
-	lease:                                   Credential_Lease,
+	// The Certificate served and the lease pinning its generation for the
+	// flight. Every use looks the generation up through the lease.
+	certificate:                             ^Certificate,
+	lease:                                   Certificate_Lease,
 	count, index, offset, certificate_bytes: int,
 	// The negotiated suite; the hello views are released after ServerHello.
 	cipher:                                  Cipher_Suite,
@@ -1515,12 +1638,13 @@ server_flight_secret_size :: proc(f: ^Server_Flight) -> int {
 }
 
 // Explicit admission, after accepting tentative Peer_Parameters. The host keeps
-// Store alive until destroy/abort. Pins one generation even across rotation/close.
-// Parameters are explicitly selected, or default to optional TCP/no ALPN.
+// cert alive until destroy/abort. Pins its current generation, which a later
+// certificate_replace or certificate_close does not change. Parameters are
+// explicitly selected, or default to optional TCP/no ALPN.
 @(private)
 engine_server_handshake_start_flight :: proc(
 	owner: ^Server_Handshake,
-	store: ^Credential_Store,
+	cert: ^Certificate,
 	now: time.Time,
 ) -> Error {
 	if !server_handshake_valid(owner) {
@@ -1536,13 +1660,17 @@ engine_server_handshake_start_flight :: proc(
 			return e
 		}
 	}
-	lease, error := credential_store_acquire(store)
+	if cert == nil {
+		server_handshake_fail(owner, Certificate_Error.No_Certificate)
+		return Certificate_Error.No_Certificate
+	}
+	lease, credential, error := certificate_pin(cert)
 	if error != nil {
 		server_handshake_fail(owner, error)
 		return error
 	}
-	owner._flight.store, owner._flight.lease = store, lease
-	if le := credential_store_check_server_leaf(store, lease, now); le != nil {
+	owner._flight.certificate, owner._flight.lease = cert, lease
+	if le := credential_check_server_leaf(credential, now); le != nil {
 		server_handshake_fail(owner, le)
 		return le
 	}
@@ -1554,12 +1682,11 @@ engine_server_handshake_start_flight :: proc(
 		owner._flight.stage = .Hello
 		return nil
 	}
-	scheme, se := credential_store_signature_scheme(store, lease)
-	if se != nil || scheme == .None {
+	scheme := credential_signature_scheme(credential)
+	if scheme == .None {
 		// A key no scheme of TLS 1.3 signs with.
-		if se == nil do se = Credential_Error.Unsupported_Key
-		server_handshake_fail(owner, se)
-		return se
+		server_handshake_fail(owner, Certificate_Error.Unsupported_Key)
+		return Certificate_Error.Unsupported_Key
 	}
 	if !server_hello_offer_contains(owner._hello.signature_algorithms, u16(scheme)) {
 		server_handshake_fail(owner, .Unsupported_Offer)
@@ -1570,17 +1697,16 @@ engine_server_handshake_start_flight :: proc(
 	if len(offers) == 0 {
 		offers = owner._hello.signature_algorithms
 	}
-	count, ce := credential_store_certificate_count(store, lease)
-	if ce != nil || count < 1 || count > 16 {
+	count := credential_certificate_count(credential)
+	if count < 1 || count > 16 {
 		// A chain that is empty or longer than a Certificate message takes.
-		if ce == nil do ce = Credential_Error.Input_Limit
-		server_handshake_fail(owner, ce)
-		return ce
+		server_handshake_fail(owner, Certificate_Error.Input_Limit)
+		return Certificate_Error.Input_Limit
 	}
 	total := 0
 	for index in 0 ..< count {
-		der, de := credential_store_certificate_der(store, lease, index)
-		metadata, me := credential_store_certificate_algorithms(store, lease, index)
+		der, de := credential_certificate_der(credential, index)
+		metadata, me := credential_certificate_algorithms(credential, index)
 		if de != nil || me != nil {
 			if de == nil do de = me
 			server_handshake_fail(owner, de)
@@ -1592,7 +1718,7 @@ engine_server_handshake_start_flight :: proc(
 		scheme := server_flight_certificate_scheme(metadata.signature)
 		if metadata.signature == .ECDSA_SHA256 || metadata.signature == .RSA_PSS {
 			issuer_index := min(index + 1, count - 1)
-			issuer, ie := credential_store_certificate_algorithms(store, lease, issuer_index)
+			issuer, ie := credential_certificate_algorithms(credential, issuer_index)
 			if ie != nil {
 				server_handshake_fail(owner, ie)
 				return ie
@@ -1603,7 +1729,7 @@ engine_server_handshake_start_flight :: proc(
 					return .Unsupported_Offer
 				}
 			} else {
-				parameters, pe := credential_store_certificate_pss_parameters(store, lease, index)
+				parameters, pe := credential_certificate_pss_parameters(credential, index)
 				if pe != nil {
 					server_handshake_fail(owner, pe)
 					return pe
@@ -1654,8 +1780,8 @@ server_flight_cleanup :: proc(owner: ^Server_Handshake) {
 	if server_retry_active(owner) {
 		server_retry_clear(owner)
 	}
-	if owner._flight.store != nil {
-		_ = credential_store_release(owner._flight.store, &owner._flight.lease)
+	if owner._flight.certificate != nil {
+		_ = certificate_release(owner._flight.certificate, &owner._flight.lease)
 	}
 	crypto.zero_explicit(&owner._flight, size_of(owner._flight))
 }
@@ -1744,7 +1870,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 		return server_parameters_extensions(owner)
 	case .Certificate_Request:
 		f.stage = .Certificate_Header
-		if owner._config.client_auth == nil || owner._config.client_auth.mode == .Disabled {
+		if owner._config.client_auth == nil || owner._config.client_auth.client_auth == .No_Client_Cert {
 			return server_flight_next(owner)
 		}
 		wire := [?]u8{13, 0, 0, 15, 0, 0, 12, 0, 13, 0, 8, 0, 6, 8, 4, 4, 3, 8, 7}
@@ -1757,7 +1883,11 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 		f.stage = .Certificate_Entry
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&header), len(header)))
 	case .Certificate_Entry:
-		der, e := credential_store_certificate_der(f.store, f.lease, f.index)
+		credential, be := certificate_borrow(f.certificate, f.lease)
+		if be != nil {
+			return be
+		}
+		der, e := credential_certificate_der(credential, f.index)
 		if e != nil {
 			return e
 		}
@@ -1767,7 +1897,11 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 		f.stage = .Certificate_DER
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&header), len(header)))
 	case .Certificate_DER:
-		der, e := credential_store_certificate_der(f.store, f.lease, f.index)
+		credential, be := certificate_borrow(f.certificate, f.lease)
+		if be != nil {
+			return be
+		}
+		der, e := credential_certificate_der(credential, f.index)
 		if e != nil {
 			return e
 		}
@@ -1792,12 +1926,13 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 		digest := transcript_hash(&owner._transcript, digest_storage[:])
 		signed := certificate_verify_content(signed_storage[:], digest, true)
 		// Hello views/selection were erased after ServerHello. The live lease
-		// identifies the same admitted generation even after store rotation.
-		scheme, se := credential_store_signature_scheme(f.store, f.lease)
-		if se != nil {
-			return se
+		// pins the same admitted generation even after certificate_replace.
+		credential, be := certificate_borrow(f.certificate, f.lease)
+		if be != nil {
+			return be
 		}
-		n, e := credential_store_sign_sha256(f.store, f.lease, scheme, signed, wire[8:])
+		scheme := credential_signature_scheme(credential)
+		n, e := credential_sign_sha256(credential, scheme, signed, wire[8:])
 		if e != nil {
 			return e
 		}
@@ -1849,9 +1984,9 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 		// The flight is signed and tickets are bound to the credential, so the
 		// lease is no longer needed; holding it until Finished would let clients
 		// that never finish exhaust the store.
-		if owner._flight.store != nil {
-			_ = credential_store_release(owner._flight.store, &owner._flight.lease)
-			owner._flight.store = nil
+		if owner._flight.certificate != nil {
+			_ = certificate_release(owner._flight.certificate, &owner._flight.lease)
+			owner._flight.certificate = nil
 		}
 		crypto.zero_explicit(&f.application, size_of(f.application))
 		f.stage = .None
@@ -2216,7 +2351,7 @@ server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8)
 	chain, ce := x509.verify_chain(
 		leaf,
 		{
-			roots = owner._config.client_auth.roots,
+			roots = owner._config.client_auth.client_cas,
 			intermediates = inter[:certs.count - 1],
 			current_time = now,
 			required_eku = x509.EKU_Bit.Client_Auth,
@@ -2326,7 +2461,7 @@ server_client_auth_feed :: proc(
 		if auth.stage == .Certificate {
 			empty := len(message) == 8 && message[4] == 0 && authentication_u24(message, 5) == 0
 			if empty {
-				if owner._config.client_auth.mode == .Require {
+				if owner._config.client_auth.client_auth == .Require_And_Verify_Client_Cert {
 					server_handshake_fail(owner, .Client_Authentication_Failed)
 					return consumed, .Terminal, .Client_Authentication_Failed
 				}
@@ -2397,11 +2532,11 @@ server_resumption_policy :: proc(owner: ^Server_Handshake) -> (out: [32]u8) {
 	policy := owner._config.client_auth
 	mode: u8
 	if policy != nil {
-		mode = u8(policy.mode)
+		mode = u8(policy.client_auth)
 	}
 	sha2.update(&h, mem.byte_slice(&mode, 1))
-	if policy != nil && policy.mode != .Disabled {
-		for root in policy.roots {sha2.update(&h, root.raw)}
+	if policy != nil && policy.client_auth != .No_Client_Cert {
+		for root in policy.client_cas {sha2.update(&h, root.raw)}
 	}
 	sha2.final(&h, out[:])
 	return
@@ -2427,12 +2562,16 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 	state.claims.alpn = ticket_hash(owner._parameters.value.alpn)
 	state.claims.policy = server_resumption_policy(owner)
 	state.claims.policy_epoch = config.policy_epoch
-	fingerprint, fe := credential_store_fingerprint(owner._flight.store, owner._flight.lease)
+	credential, be := certificate_borrow(owner._flight.certificate, owner._flight.lease)
+	if be != nil {
+		return be
+	}
+	fingerprint, fe := credential_fingerprint(credential)
 	if fe != nil {
 		return fe
 	}
 	state.claims.credential = fingerprint
-	generation, ge := credential_lease_generation(owner._flight.store, owner._flight.lease)
+	generation, ge := certificate_lease_generation(owner._flight.certificate, owner._flight.lease)
 	if ge != nil {
 		return ge
 	}
@@ -2494,7 +2633,7 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 		   opened.policy_epoch != state.claims.policy_epoch {
 			continue
 		}
-		if owner._config.client_auth != nil && owner._config.client_auth.mode == .Require && !opened.authenticated {
+		if owner._config.client_auth != nil && owner._config.client_auth.client_auth == .Require_And_Verify_Client_Cert && !opened.authenticated {
 			continue
 		}
 		key := resumption_binder_key(opened.psk)

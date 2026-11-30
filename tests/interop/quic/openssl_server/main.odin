@@ -23,7 +23,7 @@ Level :: enum {
 State :: struct {
 	hs:                 quic.Handshake,
 	owner:              tls.Server_Handshake,
-	store:              ^tls.Credential_Store,
+	store:              ^tls.Certificate,
 	initial_mem:        [3][64]u8,
 	odcid:              [20]u8,
 	odcid_len:          int,
@@ -62,7 +62,7 @@ main :: proc() {
 		tls.server_handshake_destroy(&state.owner)
 		quic.handshake_fail(&state.hs)
 		if state.store != nil {
-			tls.credential_store_destroy(&state.store)
+			tls.certificate_destroy(state.store)
 		}
 	}
 	if quic.handshake_init(
@@ -140,24 +140,12 @@ main :: proc() {
 load_credential :: proc(state: ^State) -> bool {
 	chain := #load("../../../testdata/credentials/rsa2048-valid.pem")
 	key := #load("../../../testdata/credentials/rsa2048.pem")
-	cred, ce := tls.credential_create(chain, key, {}, context.allocator)
-	if ce != nil {
-		state.reason = "credential"
-		return false
-	}
-	store, se := tls.credential_store_create({}, context.allocator)
+	store, se := tls.certificate_from_pem(chain, key)
 	if se != nil {
-		tls.credential_destroy(&cred)
-		state.reason = "credential store"
+		state.reason = "certificate"
 		return false
 	}
 	state.store = store
-	re := tls.credential_store_replace(store, &cred)
-	if re != nil {
-		tls.credential_destroy(&cred)
-		state.reason = "credential publish"
-		return false
-	}
 	e := tls.server_handshake_init(&state.owner, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator)
 	if e != nil {
 		state.reason = "server handshake"
@@ -518,7 +506,7 @@ drain :: proc(state: ^State) -> bool {
 			n := transport_parameters(params[:], state.odcid[:state.odcid_len], state.scid[:])
 			se := tls.server_handshake_select_parameters(&state.owner, event.id, {
 				mode = .QUIC,
-				alpn_protocols = []string{"h3"},
+				next_protos = []string{"h3"},
 				quic_transport_parameters = params[:n],
 			})
 			if se != nil {

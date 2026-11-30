@@ -19,12 +19,9 @@ main :: proc() {
 	kp, ke := os.read_entire_file(os.args[3], context.allocator)
 	assert(ke == nil)
 	defer delete(kp)
-	credential, ec := tls.credential_create(cp, kp, {}, context.allocator)
-	assert(ec == nil)
-	s, es := tls.credential_store_create({}, context.allocator)
+	s, es := tls.certificate_from_pem(cp, kp)
 	assert(es == nil)
-	defer tls.credential_store_destroy(&s)
-	assert(tls.credential_store_replace(s, &credential) == nil)
+	defer tls.certificate_destroy(s)
 	o: tls.Server_Handshake
 	assert(tls.server_handshake_init(&o, tls.SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator) == nil)
 	defer tls.server_handshake_destroy(&o)
@@ -60,7 +57,7 @@ main :: proc() {
 	assert(peer.kind == .Peer_Parameters)
 	if select_parameters {
 		config := tls.Server_Handshake_Parameters_Config {
-			alpn_protocols = []string{"opaque\x00\xff", "http/1.1", "h2", "h3"},
+			next_protos    = []string{"opaque\x00\xff", "http/1.1", "h2", "h3"},
 			require_alpn   = true,
 		}
 		if quic {
@@ -118,7 +115,7 @@ main :: proc() {
 		assert(tls.server_handshake_abort(&o) == nil)
 		stats, _ := tls.server_handshake_stats(&o)
 		assert(stats.live_bytes == 0)
-		ss, _ := tls.credential_store_stats(s)
+		ss, _ := tls.certificate_stats(s)
 		assert(ss.active_leases == 0)
 		fmt.eprintf(
 			"public rejection: owner=%d peak=%d allocations=%d live=%d\n",
@@ -180,6 +177,6 @@ main :: proc() {
 	tls.server_handshake_destroy(&o)
 	final, _ := tls.server_handshake_stats(&o)
 	assert(final.live_bytes == 0)
-	ss, _ := tls.credential_store_stats(s)
+	ss, _ := tls.certificate_stats(s)
 	assert(ss.active_leases == 0)
 }

@@ -59,7 +59,7 @@ US_App :: struct {
 	task:        async.Task,
 	server:      async.Server,
 	config:      async.Server_Config,
-	store:       ^async.Credential_Store,
+	store:       ^async.Certificate,
 	begun:       bool,
 	begin_error: async.Error,
 	port:        int,
@@ -190,12 +190,12 @@ us_runtime :: proc(r: ^async.Runtime) {
 // TLS with the HTTP/3 test certificate (synthetic.invalid), for TCP and QUIC.
 us_tls :: proc(app: ^US_App) -> async.Accept_TLS_Config {
 	if app.store == nil {
-		store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+		store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
 		assert(error == nil)
 		app.store = store
 	}
 
-	return {store = app.store}
+	return {get_certificate = e2e_certificate, get_certificate_user = app.store}
 }
 
 us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.Server_Config) -> bool {
@@ -300,7 +300,7 @@ us_stop :: proc(t: ^testing.T, app: ^US_App, grace: time.Duration = time.Second)
 us_end :: proc(t: ^testing.T, app: ^US_App) {
 	end_runtime(t, app.r)
 	if app.store != nil {
-		testing.expect(t, async.credential_store_destroy(app.store) == nil, "store destroyed")
+		testing.expect(t, async.certificate_destroy(app.store) == nil, "store destroyed")
 	}
 }
 
@@ -750,7 +750,7 @@ USW_Client :: struct {
 	port:      int,
 	path:      string,
 	origin:    string,
-	roots:     ^async.Root_Pool,
+	roots:     ^async.Cert_Pool,
 	pool:      ^async.H3_Pool,
 	alpn:      [1]string,
 	stream:    async.Stream,
@@ -804,7 +804,7 @@ usw_dial :: proc(c: ^USW_Client) -> async.Dial_Config {
 		host     = "127.0.0.1",
 		port     = c.port,
 		deadline = async.deadline_after(c.r, 15 * time.Second),
-		tls      = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots, alpn = c.alpn[:] if c.protocol == .H2 else nil},
+		tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .H2 else nil},
 	}
 }
 
@@ -1017,9 +1017,9 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		us_end(t, app)
 		return
 	}
-	roots := new(async.Root_Pool, runtime.heap_allocator())
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
 	port := app.port
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
@@ -1063,7 +1063,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
 	async.h3_pool_destroy(pool)
-	async.root_pool_destroy(roots)
+	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }
 
@@ -1089,9 +1089,9 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		us_end(t, app)
 		return
 	}
-	roots := new(async.Root_Pool, runtime.heap_allocator())
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+	assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
 	assert(async.h3_pool_init(pool, {}).kind == .None)
@@ -1120,7 +1120,7 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		}
 		us_stop(t, app)
 		async.h3_pool_destroy(pool)
-		async.root_pool_destroy(roots)
+		async.cert_pool_destroy(roots)
 		us_end(t, app)
 		return
 	}
@@ -1142,7 +1142,7 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.ws_resets, p) == 0, "%v: the session's request was not reset (%d)", p, us_count(&app.ws_resets, p))
 	}
 	async.h3_pool_destroy(pool)
-	async.root_pool_destroy(roots)
+	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }
 
@@ -1468,7 +1468,7 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 // close_notify (the clean end), another failure or the end of the stream.
 early_tls_round :: proc(
 	endpoint: net.Endpoint,
-	roots: ^tls.Root_Pool,
+	roots: ^tls.Cert_Pool,
 	head: string,
 	status: string,
 	expected: string,
@@ -1553,10 +1553,10 @@ server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 		us_end(t, app)
 		return
 	}
-	roots := new(tls.Root_Pool, runtime.heap_allocator())
+	roots := new(tls.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(tls.root_pool_parse(roots, H3E_CERT, runtime.heap_allocator()) == nil)
-	defer tls.root_pool_destroy(roots)
+	assert(tls.cert_pool_parse(roots, H3E_CERT, runtime.heap_allocator()) == nil)
+	defer tls.cert_pool_destroy(roots)
 	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
 	long_page := strings.repeat("e", US_EARLY_PAGE, runtime.heap_allocator())
 	defer delete(long_page, runtime.heap_allocator())
@@ -1718,28 +1718,25 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	app := new(US_App, heap)
 	defer free(app, heap)
 	app.handler = up_handler
-	server_store, server_error := async.credential_store_from_pem(UP_SERVER_CERT, UP_SERVER_KEY, heap)
+	server_store, server_error := async.certificate_from_pem(UP_SERVER_CERT, UP_SERVER_KEY, heap)
 	assert(server_error == nil)
 	app.store = server_store
-	client_store, client_error := async.credential_store_from_pem(UP_CLIENT_CERT, UP_CLIENT_KEY, heap)
+	client_store, client_error := async.certificate_from_pem(UP_CLIENT_CERT, UP_CLIENT_KEY, heap)
 	assert(client_error == nil)
-	lease, lease_error := tls.credential_store_acquire(client_store)
-	assert(lease_error == nil)
-	expected, fingerprint_error := tls.credential_store_fingerprint(client_store, lease)
+	expected, fingerprint_error := async.certificate_fingerprint(client_store)
 	assert(fingerprint_error == nil)
-	assert(tls.credential_store_release(client_store, &lease) == nil)
-	roots := new(async.Root_Pool, heap)
+	roots := new(async.Cert_Pool, heap)
 	defer free(roots, heap)
-	assert(async.root_pool_parse(roots, UP_ROOT) == nil)
+	assert(async.cert_pool_parse(roots, UP_ROOT) == nil)
 	auth := async.Client_Auth_Config {
-		mode  = .Request,
-		roots = roots.roots[:roots.count],
+		client_auth  = .Verify_Client_Cert_If_Given,
+		client_cas = roots.roots[:roots.count],
 	}
 	pool := new(async.H3_Pool, heap)
 	defer free(pool, heap)
 	assert(async.h3_pool_init(pool, {}).kind == .None)
 	config := async.Server_Config {
-		tls       = async.Accept_TLS_Config{store = app.store, client_auth = &auth},
+		tls       = async.Accept_TLS_Config{certificates = {app.store}, client_auth = &auth},
 		protocols = {.HTTP1, .H2, .H3},
 	}
 	if us_start_shared(t, app, &r, config) {
@@ -1747,10 +1744,10 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 		certified := async.Dial_Config {
 			host = "127.0.0.1",
 			port = port,
-			tls  = async.Dial_TLS{server_name = "localhost", roots = roots, client_credentials = client_store},
+			tls  = async.Dial_TLS{server_name = "localhost", root_cas = roots, certificates = {client_store}},
 		}
 		anonymous := certified
-		anonymous.tls = async.Dial_TLS{server_name = "localhost", roots = roots}
+		anonymous.tls = async.Dial_TLS{server_name = "localhost", root_cas = roots}
 		configs := [?]async.Client_Config {
 			{dial = certified, protocols = {.HTTP1}},
 			{dial = certified, protocols = {.H2}},
@@ -1781,7 +1778,7 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer is the zero identity")
 	async.h3_pool_destroy(pool)
-	async.root_pool_destroy(roots)
-	testing.expect(t, async.credential_store_destroy(client_store) == nil, "client store destroyed")
+	async.cert_pool_destroy(roots)
+	testing.expect(t, async.certificate_destroy(client_store) == nil, "client store destroyed")
 	us_end(t, app)
 }

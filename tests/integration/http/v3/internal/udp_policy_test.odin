@@ -8,7 +8,7 @@ import "shared:async/tls"
 @(test)
 h3_listener_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
-	defer tls.credential_store_destroy(&store)
+	defer tls.certificate_destroy(store)
 	endpoints := [?]net.Endpoint{{net.IP4_Loopback, 0}, {net.IP6_Loopback, 0}}
 
 	for endpoint in endpoints {
@@ -16,7 +16,8 @@ h3_listener_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T)
 		defer free(listener)
 		listener.config = {
 			endpoint    = endpoint,
-			credentials = store,
+			get_certificate = h3_test_get_certificate,
+			get_certificate_user = store,
 		}
 
 		_, ok := listener_listen(listener)
@@ -29,7 +30,8 @@ h3_listener_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T)
 		defer free(live)
 		live.config = {
 			endpoint    = endpoint,
-			credentials = store,
+			get_certificate = h3_test_get_certificate,
+			get_certificate_user = store,
 		}
 
 		_, opened := live_listen(live)

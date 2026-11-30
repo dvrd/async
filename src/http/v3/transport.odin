@@ -1967,17 +1967,12 @@ client_session_scope :: proc(c: ^Client, profile: []u8 = nil) -> tls.Quic_Sessio
 	early_put64(c.early_local_profile[:], u64(c.qpack.config.table_capacity))
 	early_put64(c.early_local_profile[8:], u64(c.qpack.config.blocked_streams))
 	early_put64(c.early_local_profile[16:], 8192)
-	lease: ^tls.Credential_Lease
-
-	if c.client_credentials != nil {
-		lease = &c.credential_lease
-	}
-
 	return {
 		server_name = c.name,
 		roots = c.roots,
-		identity = c.client_credentials,
-		identity_lease = lease,
+		certificates = c.client_certificates[:c.client_certificate_count],
+		get_client_certificate = c.get_client_certificate,
+		get_client_certificate_user = c.get_client_certificate_user,
 		profile = profile,
 		local_profile = c.early_local_profile[:],
 		port = u16(c.peer.port),

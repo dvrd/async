@@ -104,7 +104,7 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 	defer net.close(fd)
 
 	store := matrix_server_store(nil, false)
-	defer credential_store_destroy(&store)
+	defer certificate_destroy(store)
 
 	peer := new(Socket_Test_Peer)
 	defer free(peer)
@@ -114,10 +114,10 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 	engine := new(Server_Async_Conn)
 	defer free(engine)
 
-	config := Server_Async_Config{store = store, credential_time = time.now()}
+	config := Server_Async_Config{certificates = {store}, current_time = time.now()}
 	config.handshake = SERVER_HANDSHAKE_DEFAULT_CONFIG
 	config.handshake.offer = .Upstream
-	config.parameters.alpn_protocols = server.alpn
+	config.parameters.next_protos = server.alpn
 	transport := net.Async_Connection{data = &peer.stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
 	executor := net.Async_Executor{data = &peer.stream, schedule = tcp_test_schedule}
 	if engine_server_async_server(engine, transport, executor, config, context.allocator) != .None {
@@ -257,9 +257,9 @@ socket_test_echo :: proc(t: ^testing.T, socket: ^Socket, request: string, loc :=
 socket_handshake_transfers_and_closes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	server: Socket_Test_Server
 	if !socket_test_start(t, &server, .Echo, {"http/1.1"}) {
@@ -322,9 +322,9 @@ socket_handshake_transfers_and_closes :: proc(t: ^testing.T) {
 socket_recv_reports_the_peers_close_notify :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	server: Socket_Test_Server
 	if !socket_test_start(t, &server, .Close) {
@@ -356,15 +356,15 @@ socket_recv_reports_the_peers_close_notify :: proc(t: ^testing.T) {
 socket_verifies_the_chain_against_the_trust_roots :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	// The ECDSA fixture is a self-signed leaf: an authority the server's
 	// chain does not lead to.
-	strangers: Root_Pool
+	strangers: Cert_Pool
 	matrix_roots(&strangers, true)
-	defer root_pool_destroy(&strangers)
+	defer cert_pool_destroy(&strangers)
 
 	// alert is what the server is told: upstream names its error to the peer.
 	Case :: struct {
@@ -448,9 +448,9 @@ socket_skips_verification_and_omits_sni_for_an_address :: proc(t: ^testing.T) {
 socket_stream_reads_writes_and_closes :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	server: Socket_Test_Server
 	if !socket_test_start(t, &server, .Echo) {
@@ -497,9 +497,9 @@ socket_test_send_all :: proc(sender: ^Socket_Test_Sender) {
 socket_sends_and_receives_on_two_threads :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	server: Socket_Test_Server
 	if !socket_test_start(t, &server, .Echo_After_Key_Update_Request) {
@@ -563,9 +563,9 @@ socket_test_recv_blocked :: proc(receiver: ^Socket_Test_Receiver) {
 socket_close_wakes_a_blocked_recv :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	server: Socket_Test_Server
 	if !socket_test_start(t, &server, .Sink) {
@@ -644,9 +644,9 @@ socket_logs_secrets_to_the_callers_file :: proc(t: ^testing.T) {
 close_resolves_for_socket_and_conn :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	// ^Socket, with and without upstream's max_close_wait.
 	for wait in ([?]time.Duration{0, 10 * time.Millisecond}) {
@@ -694,9 +694,9 @@ close_resolves_for_socket_and_conn :: proc(t: ^testing.T) {
 client_allocates_only_from_the_allocator_it_was_given :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 
 	tracker: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracker, context.allocator)
@@ -778,9 +778,9 @@ client_allocates_only_from_the_allocator_it_was_given :: proc(t: ^testing.T) {
 dials_open_close_on_exec_sockets :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
 
-	roots: Root_Pool
+	roots: Cert_Pool
 	matrix_roots(&roots, false)
-	defer root_pool_destroy(&roots)
+	defer cert_pool_destroy(&roots)
 	config := Config{root_cas = roots.roots[:roots.count], offer = .Upstream}
 
 	for until in ([?]bool{false, true}) {
