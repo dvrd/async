@@ -173,8 +173,39 @@ x_failure :: proc(h: ^X) -> X_Failure
 
 `Budget_Scope_Error` already has a root name; `budget` is added only where a budget
 can refuse that facade's allocations. Every type a failure struct uses has a
-root name (`Http_Error`, `Coding_Decode_Error`, `H2_Engine_Error`,
-`H3_Client_Error`, `WS_Upgrade_Error`, `TLS_Error`, `Budget_Scope_Error`).
+root name (`Http_Error`, `Coding_Decode_Error`, `H2_Engine_Error` with its
+variants `H2_General_Error` and `H2_Error_Code`, `H3_Client_Error`,
+`WS_Upgrade_Error`, `TLS_Error`, `Budget_Scope_Error`).
+
+### The protocol engines' own errors
+
+The HTTP/2 engine (`shared:async/http/v2`) and the HTTP/3 codec
+(`shared:async/http/v3`) report a union of causes, the way Odin's packages do:
+the variant says where the error came from, its value says what, and there is
+no kind that only points at another field.
+
+```odin
+// http/v2
+Error :: union #shared_nil {General_Error, Error_Code, mem.Allocator_Error, budget.Scope_Error}
+// http/v3
+Error :: union #shared_nil {General_Error, Error_Code}
+```
+
+`General_Error` is the package's own refusal (a bad argument, a call in the
+wrong state, a bound of its own); `Error_Code` is the RFC's code for what the
+peer did; the allocator's and the budget's errors are themselves. Whom the
+error ends is not a cause: `Error_Scope` (the stream or the connection)
+travels beside the `Error`, as the last result of the procedure that judged
+the peer's input or as the `scope` field of its result. What goes on the wire
+for it is separate again: HTTP/2's `Terminal_Event.code` is the GOAWAY code,
+and HTTP/3's `error_code(error, scope)` is the application error code.
+
+`H2_Failure.engine` carries the HTTP/2 union. `h2_engine_error` maps it to the
+root `Error`: an `Error_Code` is row 19, `General_Error.Limit_Exceeded` and a
+`budget.Scope_Error` are `.Capacity`, an allocator's error is `.Allocation_Failed`
+with that cause, `Invalid_State` is `.Wrong_Phase`, `Invalid_Config` and
+`Invalid_Input` are `.Invalid_Config`, `Closed` is `.Closed`, and
+`Destination_Undersized` and `Overlapping_Buffers` are row 21.
 
 ## 3. Capsule error types and bool results at the root
 
@@ -443,6 +474,12 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | all public procs | — | no task check | section 4 |
 
 ### 6.5 HTTP/2 (src/http2_client.odin, http2_server.odin)
+
+The rows below name the engine's errors as plan 036 found them, a struct with
+a kind. The engine now reports a union (section 2, "The protocol engines' own
+errors"): read `Protocol_Violation` as an `Error_Code`, `Budget_Rejected` as a
+`budget.Scope_Error`, `Allocation_Failed` as an allocator's error and the other
+kinds as `General_Error` members of the same name.
 
 | Site | Proc | Old | New |
 | --- | --- | --- | --- |

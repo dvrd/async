@@ -6,6 +6,72 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The HTTP/2 and HTTP/3 engines report a union of causes
+
+`shared:async/http/v2` and `shared:async/http/v3` reported every failure as a struct whose `kind` said which other field to read (`{kind, scope, code, stream_id, allocation, budget}` and `{kind, scope, code}`). Each is now a union, as in Odin's own packages: the variant says where the error came from and its value says what. The conditions are the ones reported before; only the way to read them changes. Whom an error ends (the stream or the connection) is not a cause, so `Error_Scope` travels beside the `Error` instead of inside it. The root's facades (`h2_*`, `h3_*`, `server_*`, `client_*`) return the root `Error` as before; `H2_Failure.engine` keeps its name and holds the union.
+
+`shared:async/http/v2`:
+
+```odin
+Error :: union #shared_nil {
+	General_Error,       // the engine's own checks
+	Error_Code,          // the peer broke RFC 9113
+	mem.Allocator_Error, // an allocator's answer (runtime.Allocator_Error)
+	budget.Scope_Error,  // a budget scope's refusal
+}
+```
+
+| Old | New |
+| --- | --- |
+| `Error {kind, scope, code, stream_id, allocation, budget}` | `Error :: union #shared_nil {General_Error, Error_Code, mem.Allocator_Error, budget.Scope_Error}` |
+| `Error_Kind` | removed. `None`, `Invalid_Config`, `Invalid_State`, `Invalid_Input`, `Destination_Undersized`, `Overlapping_Buffers`, `Limit_Exceeded`, `Closed` are `General_Error`; the three below only pointed at another field |
+| `kind = .Protocol_Violation` with `code` | the `Error_Code` itself: `e == Error_Code.Flow_Control_Error`; `_, violation := e.(Error_Code)` for "any violation" |
+| `kind = .Allocation_Failed` with `allocation` | the `mem.Allocator_Error` itself: `e == mem.Allocator_Error.Out_Of_Memory`. A failure whose package kept no allocator answer is `.Out_Of_Memory` |
+| `kind = .Budget_Rejected` with `budget` | the `budget.Scope_Error` itself (the enum that was `budget.Error`): `e == budget.Scope_Error.Closed` |
+| `e.kind == .None`, `e.kind != .None` | `e == nil`, `e != nil` |
+| `e.kind == .Invalid_State` (also `Invalid_Input`, `Destination_Undersized`, `Overlapping_Buffers`) | `e == .Invalid_State` |
+| `e.kind == .Limit_Exceeded`, `.Closed`, `.Invalid_Config` | `e == h2.General_Error.Limit_Exceeded`, ...: `budget.Scope_Error` has members of the same three names, so the compiler asks for the type |
+| `return {kind = .Invalid_State}`, `Error{kind = .Closed}` | `return .Invalid_State`, `h2.General_Error.Closed` |
+| `switch e.kind { ... }` | `switch cause in e { case h2.General_Error: ...; case h2.Error_Code: ...; case mem.Allocator_Error: ...; case budget.Scope_Error: ... }` |
+| `e.scope` | the `Error_Scope` returned after the `Error` by `stream_transition`, `stream_map_remote`, `stream_map_step`, `flow_window_update`, `flow_receive_consume` and the ten `*_payload_decode` procedures (`payload, e, scope := h2.data_payload_decode(frame)`), and the `scope` field of `Decode_Result` and `Feed_Result` |
+| `e.scope` after `headers_validate`, `message_headers`, `message_data` | not returned: an `Error_Code` from them is always a stream error (a malformed message), any other error is local |
+| `e.scope` after `settings_preview`, `settings_peer_apply`, `settings_pending_ack` | not returned: an `Error_Code` from them is always a connection error |
+| `e.code == .Refused_Stream` after `stream_map_remote` | scope `.Stream`: the error is the local cause (`General_Error.Limit_Exceeded`, an allocator's error) and the stream is the one to refuse with `REFUSED_STREAM` |
+| `e.stream_id` | removed: it was written and never read. The frame header or the handle the caller passed names the stream |
+| `Terminal_Event {error}` | `Terminal_Event {error, code}`: `code` is the error code of the GOAWAY queued for it. A peer's violation has `error == code`; a budget scope that closed has `budget.Scope_Error.Closed` and `No_Error`; an engine fault has its cause and `Internal_Error` |
+| `Feed_Result.error.scope == .Connection` | `Feed_Result.scope == .Connection`: the error is the one that ended the connection |
+| `connection_abort(c, {kind = .Closed})` | `connection_abort(c)` or `connection_abort(c, h2.General_Error.Closed)` |
+| `connection_fail(c, .No_Error)` reported `{.Protocol_Violation, .Connection, .No_Error}` | reports `General_Error.Closed` with `code = .No_Error`: `No_Error` names no fault, and a nil error would say the connection is alive |
+| `limits_validate(l).kind == .None`, `connection_init(...).kind == .None` | `limits_validate(l) == nil`, `connection_init(...) == nil` |
+
+Root names: `H2_Engine_Error` is the union; `H2_General_Error` and `H2_Error_Code` are new aliases of its variants (`Allocator_Error` and `Budget_Scope_Error` have root names). `failure.engine.kind == .Protocol_Violation` becomes `_, violation := failure.engine.(async.H2_Error_Code)`.
+
+`shared:async/http/v3`:
+
+```odin
+Error :: union #shared_nil {
+	General_Error, // the codec's own checks
+	Error_Code,    // the peer broke RFC 9114 or RFC 9204
+}
+```
+
+| Old | New |
+| --- | --- |
+| `Error {kind, scope, code}` | `Error :: union #shared_nil {General_Error, Error_Code}` |
+| `Error_Kind` | removed. `None`, `Need_Input`, `Invalid_Config`, `Invalid_Input`, `Destination_Undersized`, `Overlapping_Buffers`, `Limit_Exceeded`, `Integer_Overflow`, `Invalid_Huffman`, `Blocked` are `General_Error` |
+| `kind = .Protocol` with `code` | the `Error_Code` itself: `e == Error_Code.H3_Frame_Unexpected` |
+| `e.kind == .None`, `e.kind == .Need_Input`, `e.kind == .Blocked` | `e == nil`, `e == .Need_Input`, `e == .Blocked` |
+| `e.scope` | the `Error_Scope` returned after the `Error`: `frame, n, e, scope := http3.frame_decode(src, max)`. Every procedure that judges the peer's input returns it: `frame_decode`, `frame_payload`, `payload_varint`, `stream_frame`, `control_frame`, `message_frame`, `data_frame`, `headers_frame`, `uni_accept`, `section_check`, `trailers_check`, `headers_decode`, `headers_encode`, `trailer_frame`, `settings_scan`, `settings_decode`, `settings_encode`, `settings_apply`, `setting_bounds`, `setting_check`, `goaway_decode`, `goaway_encode`, `goaway_queue`, `goaway_receive`, `block_decode`, `block_wait`, `prefix_decode`, `walk_fields`, `represent`, `dynamic_entry`, `insert_staged`, `encoder_one`, `decoder_one`, `encoder_stream_decode`, `decoder_instruction`, `qpack_decode_required`, `qpack_peer_settings`, `qpack_feed_encoder`, `qpack_feed_decoder`, `qpack_drain_encoder`, `encode_control`, `encode_message`, `as_qpack` (which also takes the scope) |
+| `e.code` | `http3.error_code(e, scope)`: the `Error_Code`'s own value; `H3_Excessive_Load` for a `Limit_Exceeded` with a scope (a frame over the payload cap, a field section over a QPACK limit, more interim responses than the client follows: the three places that set that code before); `None` otherwise |
+| `connection_error(code)`, `stream_error(code)` returned an `Error` | return `(Error, Error_Scope)` |
+| `Inbound.error.scope` | `Inbound.scope` |
+| `die_h3(state, site, failure)`, `client_control_failure(c, e)`, `server_control_failure(s, e)` | take the scope after the error: `die_h3(state, site, failure, scope)` |
+| a dead connection's `Live.reason`: `"<site> kind <kind> code <code>"` | `"<site> error <error> code <code>"` |
+
+`Client_Error`, `Connect_IO_Status`, `Duplex_Status` and the other status enums of `http/v3` were enums already and are unchanged; the root's `H3_Failure.client` (`H3_Client_Error`) is unchanged.
+
+**Hosts check**: Saba must change `src/core/http2.odin`, which drives the HTTP/2 engine itself: about 30 reads of `.kind` on an `h2.Error` (`limits_validate(...).kind`, `connection_init(...).kind`, `fed.error.kind`, `flushed.error.kind`, `life.error.kind`, `error.kind == .Limit_Exceeded`, `error.kind == .Invalid_State`, ...), `h2_connection_fatal(kind: h2.Error_Kind)` (its `switch` becomes a `switch cause in error` over the four variants: a `General_Error` other than `None`, `Limit_Exceeded` and `Closed`, or any `Error_Code`, is fatal) and the `h2.Error` that `h2_request_headers` returns. Its tests read the same fields in `tests/integration/core/http2_test.odin`, `tests/integration/core/http2_wire_test.odin` (`h2.Error_Kind.None`) and `tests/integration/offload/protocol_progress_test.odin` (`decoded.error.kind` of a `Decode_Result`). Saba imports `shared:async/http/v3` in `src/core/http3.odin` and 14 test files, but only for the listener, client and tunnel procedures and their status enums: none of them reads an `http3.Error`, so nothing changes there. surf imports neither package and does not read `H2_Failure.engine`: nothing to change.
+
 ### Capsule errors are unions, one per package
 
 Odin's own packages report an error as a union of cause enums, one union per package (`os.Error`, `compress.Error`): the variant says where the error came from and its value says what. Seven capsule error types were a struct of a `kind` and cause fields instead, with kinds (`.Allocation_Failed`, `.Budget_Rejected`, `.Backing_Failed`, `.Credential_Failed`) that only said which other field to read. They are unions now, and those kinds are gone: a failed allocation is the allocator's own `mem.Allocator_Error`, a scope's refusal the scope's `Scope_Error`, a bad certificate chain or key the `Credential_Error`. The conditions reported are the same.
