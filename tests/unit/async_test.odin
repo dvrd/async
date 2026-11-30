@@ -283,7 +283,7 @@ root_names_the_protocol_errors_of_its_failures :: proc(t: ^testing.T) {
 	client: http3_api.Client_Error = H3_Client_Error(0)
 	h3: H3_Failure = {client = client}
 	frame: websocket_api.Frame_Error = WS_Frame_Error(0)
-	message: websocket_api.Message_Error = WS_Message_Error{}
+	message: websocket_api.Error = WS_Error(WS_Message_Error.None)
 	upgrade: websocket_api.Upgrade_Error = WS_Upgrade_Error(0)
 	closed: WS_Close = {frame = frame, message = message, upgrade = upgrade}
 	refusal: WS_Refusal = {upgrade = upgrade}

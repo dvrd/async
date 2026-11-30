@@ -358,7 +358,7 @@ ws_session_invalid_utf8_closes_1007 :: proc(t: ^testing.T) {
 	m.inbound_end = true
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Invalid_Data)
-	testing.expect_value(t, m.close.message.kind, websocket.Message_Error_Kind.Invalid_UTF8)
+	testing.expect_value(t, m.close.message, websocket.Message_Error.Invalid_UTF8)
 	testing.expect_value(t, m.close.code, 1007)
 }
 

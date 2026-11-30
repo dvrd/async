@@ -120,9 +120,9 @@ websocket_gate_messages :: proc(t: ^testing.T) {
 	}
 
 	prepared, err := message_prepare(&state, fragment, 8)
-	testing.expect(t, err.kind == .None && len(prepared) == 3)
+	testing.expect(t, err == nil && len(prepared) == 3)
 	copy(prepared, []u8{1, 2, 3})
-	testing.expect_value(t, message_finish(&state, false).kind, .None)
+	testing.expect_value(t, message_finish(&state, false), nil)
 	testing.expect(t, !state.message_ready, "truncated message delivered")
 
 	over := Frame_Header {
@@ -132,7 +132,7 @@ websocket_gate_messages :: proc(t: ^testing.T) {
 	}
 
 	prepared, err = message_prepare(&state, over, 8)
-	testing.expect(t, err.kind == .Message_Oversized && prepared == nil, "oversize message accepted")
+	testing.expect(t, err == .Message_Oversized && prepared == nil, "oversize message accepted")
 	testing.expect_value(t, len(state.message), 3)
 
 	message_release(&state)
@@ -143,9 +143,9 @@ websocket_gate_messages :: proc(t: ^testing.T) {
 	}
 
 	prepared, err = message_prepare(&state, text, 4)
-	testing.expect(t, err.kind == .None && len(prepared) == 1)
+	testing.expect(t, err == nil && len(prepared) == 1)
 	prepared[0] = 0xff
-	testing.expect_value(t, message_finish(&state, true).kind, .Invalid_UTF8)
+	testing.expect_value(t, message_finish(&state, true), .Invalid_UTF8)
 	testing.expect(t, !state.message_ready, "malformed text accepted")
 
 	message_release(&state)
@@ -156,20 +156,20 @@ websocket_gate_messages :: proc(t: ^testing.T) {
 	}
 
 	prepared, err = message_prepare(&state, binary, 2)
-	testing.expect(t, err.kind == .None)
+	testing.expect(t, err == nil)
 	copy(prepared, []u8{'o', 'k'})
-	testing.expect_value(t, message_finish(&state, true).kind, .None)
+	testing.expect_value(t, message_finish(&state, true), nil)
 	opcode, count, deliver_err := message_deliver(&state, []u8{})
-	testing.expect(t, deliver_err.kind == .Destination_Undersized && count == 2 && state.message_ready)
+	testing.expect(t, deliver_err == .Destination_Undersized && count == 2 && state.message_ready)
 	out: [2]u8
 	opcode, count, deliver_err = message_deliver(&state, out[:])
-	testing.expect(t, deliver_err.kind == .None && opcode == .Binary && count == 2 && string(out[:]) == "ok")
+	testing.expect(t, deliver_err == nil && opcode == .Binary && count == 2 && string(out[:]) == "ok")
 	testing.expect(t, !state.message_ready)
 
-	testing.expect_value(t, message_validate(.Binary, []u8{1, 2, 3}, 2).kind, .Message_Oversized)
-	testing.expect_value(t, message_validate(.Text, []u8{0xff}, 4).kind, .Invalid_UTF8)
-	testing.expect_value(t, message_validate(.Binary, []u8{1, 2}, 2).kind, .None)
-	testing.expect_value(t, message_validate(.Ping, []u8{1}, 2).kind, .Invalid_Message_Type)
+	testing.expect_value(t, message_validate(.Binary, []u8{1, 2, 3}, 2), .Message_Oversized)
+	testing.expect_value(t, message_validate(.Text, []u8{0xff}, 4), .Invalid_UTF8)
+	testing.expect_value(t, message_validate(.Binary, []u8{1, 2}, 2), nil)
+	testing.expect_value(t, message_validate(.Ping, []u8{1}, 2), .Invalid_Message_Type)
 }
 
 @(private)

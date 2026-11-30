@@ -128,7 +128,7 @@ WS_Close :: struct {
 	status:    int,
 	error:     Error,
 	frame:     websocket.Frame_Error,
-	message:   websocket.Message_Error,
+	message:   websocket.Error,
 	upgrade:   websocket.Upgrade_Error,
 	// The reason of the session's latest budget refusal (docs/errors.md row
 	// 8): of a peer's message that ended the session with 1009 and .Capacity,
@@ -1161,14 +1161,15 @@ ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 		}
 		rejected := budget_rejections(s._allocator)
 		dst, failure := websocket.message_prepare(&s._message, header, s._config.max_message_bytes, s._allocator)
-		if failure.kind != .None {
+		if failure != nil {
 			s._close.message = failure
-			if failure.kind == .Message_Oversized || failure.kind == .Allocation_Failed {
+			allocation, allocation_failed := failure.(mem.Allocator_Error)
+			if failure == .Message_Oversized || allocation_failed {
 				// Close 1009 either way; the Error tells a limit or a budget
 				// refusal (.Capacity) from out of memory.
 				error := Error{kind = .Capacity}
-				if failure.kind == .Allocation_Failed {
-					error = ws_allocation_failure(s, failure.allocation, rejected)
+				if allocation_failed {
+					error = ws_allocation_failure(s, allocation, rejected)
 				}
 				ws_close_error(s, error)
 				ws_protocol_close(s, 1009, .Too_Big)
@@ -1210,7 +1211,7 @@ ws_frame_end :: proc(s: ^WS_Session) {
 		ws_peer_close(s, s._control[:header.payload_length])
 	case:
 		failure := websocket.message_finish(&s._message, header.fin)
-		if failure.kind != .None {
+		if failure != nil {
 			s._close.message = failure
 			ws_protocol_close(s, 1007, .Invalid_Data)
 			return

@@ -97,20 +97,20 @@ websocket_release_gate :: proc(t: ^testing.T) {
 	context.allocator = allocator
 	prepared, prepare_error := message_prepare(&message, header, 16, allocator)
 	context.allocator = previous
-	testing.expect(t, prepare_error.kind == .Allocation_Failed && prepared == nil)
-	testing.expect_value(t, prepare_error.allocation, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, prepared == nil)
+	testing.expect_value(t, prepare_error, mem.Allocator_Error.Out_Of_Memory)
 	testing.expect(t, fault.calls >= 1)
 	message_release(&message)
 	testing.expect_value(t, track.current_memory_allocated, baseline)
 
 	healthy: Message_State
 	prepared, prepare_error = message_prepare(&healthy, header, 16, backing)
-	testing.expect(t, prepare_error.kind == .None && len(prepared) == 4)
+	testing.expect(t, prepare_error == nil && len(prepared) == 4)
 	copy(prepared, []u8{'p', 'i', 'n', 'g'})
-	testing.expect_value(t, message_finish(&healthy, true).kind, .None)
+	testing.expect_value(t, message_finish(&healthy, true), nil)
 	delivered: [4]u8
 	opcode, count, deliver_error := message_deliver(&healthy, delivered[:])
-	testing.expect(t, deliver_error.kind == .None && opcode == .Text && count == 4 && string(delivered[:]) == "ping")
+	testing.expect(t, deliver_error == nil && opcode == .Text && count == 4 && string(delivered[:]) == "ping")
 	message_release(&healthy)
 	testing.expect_value(t, track.current_memory_allocated, baseline)
 	testing.expect_value(t, len(track.bad_free_array), 0)
@@ -137,15 +137,15 @@ message_prepare_reserves_geometrically :: proc(t: ^testing.T) {
 			payload_length = 1,
 		}
 		prepared, err := message_prepare(&state, header, 64, backing)
-		testing.expect_value(t, err.kind, .None)
+		testing.expect_value(t, err, nil)
 		testing.expect_value(t, len(prepared), 1)
 		copy(prepared, []u8{u8(i)})
-		testing.expect_value(t, message_finish(&state, fin).kind, .None)
+		testing.expect_value(t, message_finish(&state, fin), nil)
 	}
 
 	out: [20]u8
 	_, count, err := message_deliver(&state, out[:])
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, count, len(out))
 	for value, i in out {
 		testing.expect_value(t, value, u8(i))
@@ -164,20 +164,20 @@ message_fragment_reassembly :: proc(t: ^testing.T) {
 		state: Message_State
 		defer message_release(&state)
 		prepared, err := message_prepare(&state, {opcode = .Continuation, payload_length = 1}, 16)
-		testing.expect_value(t, err.kind, .Unexpected_Continuation)
+		testing.expect_value(t, err, .Unexpected_Continuation)
 		testing.expect(t, prepared == nil)
 
 		prepared, err = message_prepare(&state, {opcode = .Text, payload_length = 3}, 16)
-		testing.expect_value(t, err.kind, .None)
+		testing.expect_value(t, err, nil)
 		copy(prepared, "hel")
-		testing.expect_value(t, message_finish(&state, false).kind, .None)
+		testing.expect_value(t, message_finish(&state, false), nil)
 
 		_, err = message_prepare(&state, {fin = true, opcode = .Text, payload_length = 2}, 16)
-		testing.expect_value(t, err.kind, .Interrupted_Message)
+		testing.expect_value(t, err, .Interrupted_Message)
 		testing.expect_value(t, len(state.message), 3)
 
 		_, err = message_prepare(&state, {fin = true, opcode = .Ping, payload_length = 1}, 16)
-		testing.expect_value(t, err.kind, .Invalid_Message_Type)
+		testing.expect_value(t, err, .Invalid_Message_Type)
 		testing.expect_value(t, len(state.message), 3)
 	}
 
@@ -193,16 +193,16 @@ message_fragment_reassembly :: proc(t: ^testing.T) {
 		defer message_release(&state)
 		first := Frame_Header{opcode = .Text, payload_length = u64(len(row.first))}
 		prepared, err := message_prepare(&state, first, 16)
-		testing.expect_value(t, err.kind, .None)
+		testing.expect_value(t, err, nil)
 		copy(prepared, row.first)
-		testing.expect_value(t, message_finish(&state, false).kind, .None)
+		testing.expect_value(t, message_finish(&state, false), nil)
 
 		last := Frame_Header{fin = true, opcode = .Continuation, payload_length = u64(len(row.last))}
 		prepared, err = message_prepare(&state, last, 16)
-		testing.expect_value(t, err.kind, .None)
+		testing.expect_value(t, err, nil)
 		copy(prepared, row.last)
 		err = message_finish(&state, true)
-		testing.expect_value(t, err.kind, .None)
+		testing.expect_value(t, err, nil)
 		testing.expect(t, state.message_ready)
 		if !state.message_ready {
 			continue
@@ -210,15 +210,15 @@ message_fragment_reassembly :: proc(t: ^testing.T) {
 
 		delivered: [8]u8
 		opcode, count, deliver_err := message_deliver(&state, delivered[:])
-		testing.expect_value(t, deliver_err.kind, .None)
+		testing.expect_value(t, deliver_err, nil)
 		testing.expect_value(t, opcode, .Text)
 		testing.expect_value(t, count, len(row.expected))
 		testing.expect_value(t, string(delivered[:len(row.expected)]), row.expected)
 		testing.expect(t, !state.message_ready)
 	}
 
-	testing.expect_value(t, message_validate(.Binary, []u8{0xff}, 4).kind, .None)
-	testing.expect_value(t, message_validate(.Text, []u8{0xff}, 4).kind, .Invalid_UTF8)
+	testing.expect_value(t, message_validate(.Binary, []u8{0xff}, 4), nil)
+	testing.expect_value(t, message_validate(.Text, []u8{0xff}, 4), .Invalid_UTF8)
 }
 
 @(test)
@@ -227,45 +227,45 @@ message_finish_drops_bad_utf8 :: proc(t: ^testing.T) {
 	defer message_release(&state)
 
 	prepared, err := message_prepare(&state, {fin = false, opcode = .Text, payload_length = 1}, 8)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	copy(prepared, []u8{0x61})
-	testing.expect_value(t, message_finish(&state, false).kind, .None)
+	testing.expect_value(t, message_finish(&state, false), nil)
 	testing.expect(t, state.fragmented)
 
 	prepared, err = message_prepare(&state, {fin = true, opcode = .Continuation, payload_length = 1}, 8)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	copy(prepared, []u8{0xff})
-	testing.expect_value(t, message_finish(&state, true).kind, .Invalid_UTF8)
+	testing.expect_value(t, message_finish(&state, true), .Invalid_UTF8)
 	testing.expect(t, !state.message_ready)
 	testing.expect(t, !state.fragmented)
 	testing.expect_value(t, len(state.message), 0)
 
 	prepared, err = message_prepare(&state, {fin = true, opcode = .Binary, payload_length = 2}, 8)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	copy(prepared, "ok")
-	testing.expect_value(t, message_finish(&state, true).kind, .None)
+	testing.expect_value(t, message_finish(&state, true), nil)
 	out: [8]u8
 	opcode, count, deliver_err := message_deliver(&state, out[:])
-	testing.expect_value(t, deliver_err.kind, .None)
+	testing.expect_value(t, deliver_err, nil)
 	testing.expect_value(t, opcode, .Binary)
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, string(out[:2]), "ok")
 
 	message_release(&state)
 	prepared, err = message_prepare(&state, {fin = true, opcode = .Text, payload_length = 1}, 8)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	copy(prepared, []u8{0xff})
-	testing.expect_value(t, message_finish(&state, true).kind, .Invalid_UTF8)
+	testing.expect_value(t, message_finish(&state, true), .Invalid_UTF8)
 	testing.expect_value(t, len(state.message), 0)
 	testing.expect(t, !state.fragmented)
 
 	prepared, err = message_prepare(&state, {fin = true, opcode = .Text, payload_length = 2}, 8)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	copy(prepared, "ok")
-	testing.expect_value(t, message_finish(&state, true).kind, .None)
+	testing.expect_value(t, message_finish(&state, true), nil)
 	text_out: [8]u8
 	opcode, count, deliver_err = message_deliver(&state, text_out[:])
-	testing.expect_value(t, deliver_err.kind, .None)
+	testing.expect_value(t, deliver_err, nil)
 	testing.expect_value(t, opcode, .Text)
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, string(text_out[:2]), "ok")

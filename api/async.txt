@@ -233,6 +233,7 @@ WS_DEFAULT_OUTPUT_BYTES	alias	WS_DEFAULT_MESSAGE_BYTES
 WS_DEFAULT_WRITE_TIMEOUT	const	5 * time.Second
 WS_Dial	struct	struct
 WS_Dial_Config	struct	struct
+WS_Error	alias	websocket_api.Error
 WS_Events	struct	struct
 WS_Failure	struct	struct
 WS_Frame_Error	alias	websocket_api.Frame_Error

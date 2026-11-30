@@ -305,5 +305,6 @@ Coding_Decode_Error :: compress_api.Decode_Error
 // The failures that WS_Close, WS_Refusal and ws_dial_failure carry.
 
 WS_Frame_Error :: websocket_api.Frame_Error
+WS_Error :: websocket_api.Error
 WS_Message_Error :: websocket_api.Message_Error
 WS_Upgrade_Error :: websocket_api.Upgrade_Error
