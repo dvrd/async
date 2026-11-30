@@ -14,14 +14,13 @@ import "core:time"
 LIBRARY :: "async"
 SUITE_TIMEOUT :: 300 * time.Second
 
-// Only the runtime packages own suites; the harness and load107 metrics
-// tests have their own tasks.
-SUITE_OWNERS :: [?]string{"", "runtime", "connection"}
-
-// Module packages keep the test layout they were written with: unit tests
-// grouped by topic in tests/unit/<package>/, not one file for each source file.
-MODULE_OWNERS :: [?]string {
-	"budget",
+// Packages whose unit suite holds exactly one <source>_test.odin for each
+// source file (layout_valid). The harness and load107 metrics tests have
+// their own tasks.
+SUITE_OWNERS :: [?]string {
+	"",
+	"runtime",
+	"connection",
 	"tls",
 	"tls/credentials",
 	"tls/credentials/store",
@@ -31,6 +30,12 @@ MODULE_OWNERS :: [?]string {
 	"quic/harness",
 	"quic/idle",
 	"quic/sim",
+}
+
+// Module packages keep the test layout they were written with: unit tests
+// grouped by topic in tests/unit/<package>/, not one file for each source file.
+MODULE_OWNERS :: [?]string {
+	"budget",
 	"http",
 	"http/exchange",
 	"http/hpack",
@@ -662,7 +667,7 @@ odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 }
 
 // layout_valid requires exactly one unit test file for each source file of a
-// runtime package. Module packages are exempt.
+// package in SUITE_OWNERS. Module packages are exempt.
 layout_valid :: proc(root: string) -> bool {
 	valid := true
 
