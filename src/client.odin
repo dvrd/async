@@ -358,7 +358,9 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 		if len(c._exchanges) == 0 && len(c._conns) == 0 {
 			return .Done
 		}
-		if !c._drained && c._drain != {} && sleep_until_earlier(c._runtime, c._drain).kind == .None {
+		if !c._drained &&
+		   c._drain != {} &&
+		   sleep_until_earlier(c._runtime, c._drain).kind == .None {
 			result = .Yield
 		}
 	}
@@ -483,7 +485,9 @@ client_destroy :: proc(c: ^Client) {
 			x._state = .Failed
 		}
 		if x._error.kind == .None {
-			x._error = {kind = .Closed}
+			x._error = {
+				kind = .Closed,
+			}
 		}
 		x._client, x._conn = nil, nil
 	}
@@ -533,7 +537,10 @@ client_exchange_begin :: proc(
 		return {kind = .Already_Initialized}
 	}
 	unbounded := deadline == CLIENT_NO_DEADLINE
-	if content_length < -1 || !unbounded && !deadline_valid(c._runtime, deadline) || len(request.body) > 0 || len(request.trailers) > 0 {
+	if content_length < -1 ||
+	   !unbounded && !deadline_valid(c._runtime, deadline) ||
+	   len(request.body) > 0 ||
+	   len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
 	}
 	client_enter(c)
@@ -546,7 +553,9 @@ client_exchange_begin :: proc(
 	url, parsed := http_api.url_parse(request.url)
 	if parsed.kind == .None && http_api.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
-		parsed = {kind = .Invalid_URL}
+		parsed = {
+			kind = .Invalid_URL,
+		}
 	}
 	if parsed.kind != .None {
 		// client_exchange_failure(x).http says what is wrong with the URL.
@@ -574,7 +583,10 @@ client_exchange_begin :: proc(
 			return {}
 		}
 		if !client_fallback_allowed(c, x, false) {
-			failure := Client_Failure{protocol = .H3, h3 = h3_exchange_failure(&x._h3)}
+			failure := Client_Failure {
+				protocol = .H3,
+				h3       = h3_exchange_failure(&x._h3),
+			}
 			client_unregister(c, x)
 			return client_begin_failed(x, error, failure)
 		}
@@ -744,7 +756,10 @@ client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 // The response trailers once they arrived; nil before, without any, and on
 // HTTP/1.1. They live until client_exchange_destroy.
 client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
-	if x != nil && x._self == x && client_valid(x._client) && !owner_or_idle(x._client._task, "client_exchange_trailers") {
+	if x != nil &&
+	   x._self == x &&
+	   client_valid(x._client) &&
+	   !owner_or_idle(x._client._task, "client_exchange_trailers") {
 		return nil
 	}
 	if client_exchange_check(x).kind != .None || x._cancelled {
@@ -765,7 +780,10 @@ client_exchange_trailers :: proc(x: ^Client_Exchange) -> []Http_Header {
 // .Cancelled at once (a head or body not read yet is dropped). Destroy it
 // afterwards as usual.
 client_exchange_cancel :: proc(x: ^Client_Exchange) {
-	if x == nil || x._self != x || x._client == nil || !owner_or_idle(x._client._task, "client_exchange_cancel") {
+	if x == nil ||
+	   x._self != x ||
+	   x._client == nil ||
+	   !owner_or_idle(x._client._task, "client_exchange_cancel") {
 		return
 	}
 	x._cancelled = true
@@ -775,7 +793,9 @@ client_exchange_cancel :: proc(x: ^Client_Exchange) {
 		client_exchange_fail(x, {kind = .Cancelled})
 	case .HTTP1:
 		if x._error.kind == .None {
-			x._error = {kind = .Cancelled}
+			x._error = {
+				kind = .Cancelled,
+			}
 		}
 	case .H2:
 		h2_exchange_cancel(&x._h2)
@@ -911,7 +931,8 @@ client_exchange_failure :: proc(x: ^Client_Exchange) -> Client_Failure {
 	case .H2:
 		failure.protocol = .H2
 		failure.h2 = h2_exchange_failure(&x._h2)
-		failure.http, failure.decode, failure.budget = failure.h2.http, failure.h2.decode, failure.h2.budget
+		failure.http, failure.decode, failure.budget =
+			failure.h2.http, failure.h2.decode, failure.h2.budget
 		if failure.error.kind == .None {
 			failure.error = failure.h2.error
 		}
@@ -1084,7 +1105,10 @@ client_exchange_fail :: proc(x: ^Client_Exchange, error: Error) {
 // which client_exchange_failure returns.
 @(private)
 client_begin_failed :: proc(x: ^Client_Exchange, error: Error, failure: Client_Failure) -> Error {
-	x^ = {_error = error, _failure = failure}
+	x^ = {
+		_error   = error,
+		_failure = failure,
+	}
 
 	return error
 }
@@ -1124,7 +1148,14 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 		options.alpn = nil
 		dial.tls = options
 	}
-	if error := h3_exchange_begin(c._config.h3_pool, &x._h3, c._task, x._request, x._content_length, dial); error.kind != .None {
+	if error := h3_exchange_begin(
+		c._config.h3_pool,
+		&x._h3,
+		c._task,
+		x._request,
+		x._content_length,
+		dial,
+	); error.kind != .None {
 		return error
 	}
 	x._state = .H3
@@ -1178,7 +1209,12 @@ client_h3_fallback :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 client_h3_seen :: proc(x: ^Client_Exchange) -> Client_H3_Seen {
 	h3 := &x._h3
 
-	return {head = h3._head, done = h3._state == .Done || h3._in_end, bytes = h3._in_n - h3._in_at, error = h3._error.kind}
+	return {
+		head = h3._head,
+		done = h3._state == .Done || h3._in_end,
+		bytes = h3._in_n - h3._in_at,
+		error = h3._error.kind,
+	}
 }
 
 // ---- TCP ----
@@ -1218,7 +1254,8 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 		if length == -1 && !http_api.request_body_allowed(request.method) {
 			length = 0
 		}
-		if begun := h1_exchange_begin(&x._h1, c._task, &conn.stream, request, length, config); begun.kind != .None {
+		if begun := h1_exchange_begin(&x._h1, c._task, &conn.stream, request, length, config);
+		   begun.kind != .None {
 			return false, begun
 		}
 		x._h1._deadline_head = x._head_bound
@@ -1287,7 +1324,11 @@ client_dial_more :: proc(c: ^Client) -> Error {
 		}
 	}
 	for waiting > dialing {
-		if c._closing || c._cancelled || !client_tcp(c) || h2 || alive >= c._config.max_connections {
+		if c._closing ||
+		   c._cancelled ||
+		   !client_tcp(c) ||
+		   h2 ||
+		   alive >= c._config.max_connections {
 			break
 		}
 		if dialing > 0 && !c._known {
@@ -1337,7 +1378,13 @@ client_dial :: proc(c: ^Client) -> Error {
 
 // Advances a dial. finished: it connected or failed.
 @(private)
-client_dial_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result: Resume_Result, finished: bool) {
+client_dial_step :: proc(
+	c: ^Client,
+	conn: ^Client_Connection,
+) -> (
+	result: Resume_Result,
+	finished: bool,
+) {
 	error := dial_finish(&conn.stream)
 	if error.kind == .Pending {
 		waited := stream_wait(&conn.stream, false, false, {})
@@ -1365,7 +1412,9 @@ client_dial_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result: Resum
 			conn.state = .Idle
 			return .Yield, true
 		} else {
-			error = {kind = .Unsupported}
+			error = {
+				kind = .Unsupported,
+			}
 		}
 	}
 	// The dial failed: the requests waiting for it fail too, unless another
@@ -1375,7 +1424,11 @@ client_dial_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result: Resum
 	conn.state = .Quiesce
 	others := false
 	for other in c._conns {
-		if other != conn && (other.state == .Dialing || other.state == .Idle || other.state == .Busy || other.state == .H2) {
+		if other != conn &&
+		   (other.state == .Dialing ||
+				   other.state == .Idle ||
+				   other.state == .Busy ||
+				   other.state == .H2) {
 			others = true
 		}
 	}
@@ -1454,7 +1507,13 @@ client_h1_wait :: proc(c: ^Client, x: ^Client_Exchange) -> Resume_Result {
 // Steps a connection that is not dialing. gone: it is closed and quiescent
 // (or its HTTP/2 connection finished) and may be freed.
 @(private)
-client_connection_step :: proc(c: ^Client, conn: ^Client_Connection) -> (result: Resume_Result, gone: bool) {
+client_connection_step :: proc(
+	c: ^Client,
+	conn: ^Client_Connection,
+) -> (
+	result: Resume_Result,
+	gone: bool,
+) {
 	switch conn.state {
 	case .Dialing, .Idle, .Busy:
 		return .Waiting, false

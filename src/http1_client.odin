@@ -19,9 +19,9 @@ package async
 // .Yield when it reports .None. The calls that move bytes drive the Stream
 // themselves (stream_drive); a caller that drives it first does no harm.
 
+import "budget"
 import "core:mem"
 import "core:strings"
-import "budget"
 import "http"
 import v1 "http/v1"
 
@@ -32,10 +32,10 @@ H1_DEFAULT_INFORMATIONAL :: 7
 // Settings of one exchange. Zero values select the defaults named.
 H1_Client_Config :: struct {
 	// Charges the exchange's buffers and its body decoder. Zero is unmanaged.
-	scope:             Budget_Scope,
+	scope:                   Budget_Scope,
 	// The response head, 1xx heads each, at most HTTP_MAX_HEADER_SIZE. Zero is
 	// HTTP_MAX_HEADER_SIZE.
-	max_head_bytes:    int,
+	max_head_bytes:          int,
 	// The response body as it travels, at most HTTP_MAX_BODY_SIZE. Zero is
 	// HTTP_DEFAULT_MAX_BODY_SIZE.
 	max_response_body_bytes: i64,
@@ -44,18 +44,18 @@ H1_Client_Config :: struct {
 	max_decoded_bytes:       i64,
 	// 1xx responses skipped before the final one. Zero is
 	// H1_DEFAULT_INFORMATIONAL.
-	max_informational: int,
+	max_informational:       int,
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
 	// from the response through a Body_Decoder. A body in any other coding,
 	// or with more than one Content-Encoding field, passes through as sent
 	// (H1_Response.coding .Identity). Zero decodes none.
-	decode:            bit_set[Coding],
+	decode:                  bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
-	close:             bool,
+	close:                   bool,
 	// Bounds the whole exchange. Zero is none.
-	deadline:          Deadline,
+	deadline:                Deadline,
 	// The exchange's buffers. Zero is context.allocator at h1_exchange_begin.
-	allocator:         mem.Allocator,
+	allocator:               mem.Allocator,
 }
 
 // The final response head. Strings and headers borrow the exchange until
@@ -163,7 +163,14 @@ h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> H1_Fai
 	if request == nil {
 		return {error = {kind = .Invalid_Config}, http = {kind = .Invalid_Config}}
 	}
-	_, error := h1_request_encode(nil, request, h1_request_profile(request, false), {}, content_length, content_length == -1 && len(request.body) == 0)
+	_, error := h1_request_encode(
+		nil,
+		request,
+		h1_request_profile(request, false),
+		{},
+		content_length,
+		content_length == -1 && len(request.body) == 0,
+	)
 	if error.kind == .None || error.kind == .Destination_Undersized {
 		return {}
 	}
@@ -211,9 +218,13 @@ h1_exchange_begin :: proc(
 	if content_length < -1 || len(request.body) > 0 || len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
 	}
-	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+	if url, parsed := http.url_parse(request.url);
+	   parsed.kind == .None && http.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
-		x^ = {_error = {kind = .Invalid_Config}, _failure = {kind = .Invalid_URL}}
+		x^ = {
+			_error = {kind = .Invalid_Config},
+			_failure = {kind = .Invalid_URL},
+		}
 		return x._error
 	}
 	resolved, valid := h1_client_config(task.runtime, config)
@@ -233,7 +244,10 @@ h1_exchange_begin :: proc(
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
 		if error.kind != .None {
-			x^ = {_error = budget_allocator_failure(error), _budget_failure = error.budget}
+			x^ = {
+				_error          = budget_allocator_failure(error),
+				_budget_failure = error.budget,
+			}
 			return x._error
 		}
 		candidate._binding = binding
@@ -248,15 +262,27 @@ h1_exchange_begin :: proc(
 	if allocation != nil {
 		failure := allocation_failure(candidate._allocator, allocation, rejected)
 		h1_exchange_free(&candidate)
-		x^ = {_error = failure}
+		x^ = {
+			_error = failure,
+		}
 		return failure
 	}
 	candidate._upgrade_requested = h1_request_profile(request, false) == .Upgrade
 	profile := h1_request_profile(request, resolved.close)
-	n, encoded := h1_request_encode(candidate._out, request, profile, resolved.decode, content_length, candidate._chunked)
+	n, encoded := h1_request_encode(
+		candidate._out,
+		request,
+		profile,
+		resolved.decode,
+		content_length,
+		candidate._chunked,
+	)
 	if encoded.kind != .None {
 		h1_exchange_free(&candidate)
-		x^ = {_error = {kind = .Invalid_Config}, _failure = encoded}
+		x^ = {
+			_error = {kind = .Invalid_Config},
+			_failure = encoded,
+		}
 		return x._error
 	}
 	candidate._out_used = n
@@ -647,7 +673,11 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 					return 0, {kind = .Pending}
 				}
 			}
-			consumed, written, done, failure := v1.chunk_decoder_feed(&x._chunk, x._in[x._in_at:x._in_used], buffer)
+			consumed, written, done, failure := v1.chunk_decoder_feed(
+				&x._chunk,
+				x._in[x._in_at:x._in_used],
+				buffer,
+			)
 			x._in_at += consumed
 			x._received += u64(consumed)
 			if failure.kind != .None {
@@ -775,7 +805,13 @@ h1_exchange_reusable :: proc(x: ^H1_Exchange) -> bool {
 // protects; a response not read to its end is dropped by aborting instead.
 @(private)
 h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
-	return h1_exchange_valid(x) && x._error.kind == .None && x._have_head && x._body_done && (!x._decoding || x._decoded_done)
+	return(
+		h1_exchange_valid(x) &&
+		x._error.kind == .None &&
+		x._have_head &&
+		x._body_done &&
+		(!x._decoding || x._decoded_done) \
+	)
 }
 
 // Why the exchange failed: its Error, the encoder's, framing or limit error,
@@ -790,7 +826,12 @@ h1_exchange_failure :: proc(x: ^H1_Exchange) -> H1_Failure {
 		return {}
 	}
 
-	return {error = x._error, http = x._failure, decode = x._decode_failure, budget = x._budget_failure}
+	return {
+		error = x._error,
+		http = x._failure,
+		decode = x._decode_failure,
+		budget = x._budget_failure,
+	}
 }
 
 // on_wire: some of the request, head included, was written, so the server
@@ -811,7 +852,10 @@ h1_exchange_sent :: proc(x: ^H1_Exchange) -> (on_wire: bool, response_started: b
 // (its body ended, or a 101 ended it). prefetched is owned by the exchange
 // until h1_exchange_destroy; the Stream stays the caller's. False before that.
 h1_exchange_detach :: proc(x: ^H1_Exchange) -> (H1_Upgrade, bool) {
-	if !h1_exchange_valid(x) || !x._have_head || !x._body_done || (x._decoding && !x._decoded_done) {
+	if !h1_exchange_valid(x) ||
+	   !x._have_head ||
+	   !x._body_done ||
+	   (x._decoding && !x._decoded_done) {
 		return {}, false
 	}
 	if !owner_or_idle(x._task, "h1_exchange_detach") {
@@ -878,14 +922,15 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Client_Config) -> (H1_Client_Co
 	}
 	result.decode -= {.Identity}
 
-	return result, (result.max_head_bytes > 0 &&
-		result.max_head_bytes <= http.MAX_HEADER_SIZE &&
-		result.max_response_body_bytes > 0 &&
-		result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
-		result.max_decoded_bytes > 0 &&
-		result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
-		result.max_informational > 0 &&
-		deadline_valid(r, result.deadline))
+	return result,
+		(result.max_head_bytes > 0 &&
+			result.max_head_bytes <= http.MAX_HEADER_SIZE &&
+			result.max_response_body_bytes > 0 &&
+			result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
+			result.max_decoded_bytes > 0 &&
+			result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
+			result.max_informational > 0 &&
+			deadline_valid(r, result.deadline))
 }
 
 // The profile a request is encoded with: Upgrade when it carries an Upgrade
@@ -1084,7 +1129,11 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 			}
 			x._informational += 1
 			if x._informational > x._config.max_informational {
-				return false, h1_exchange_fail(x, {kind = .Capacity}, {kind = .Too_Many_Informational})
+				return false, h1_exchange_fail(
+					x,
+					{kind = .Capacity},
+					{kind = .Too_Many_Informational},
+				)
 			}
 			x._in_at += consumed
 			continue
@@ -1101,7 +1150,11 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	rejected := budget_rejections(x._allocator)
 	copied, allocation := make([]u8, len(raw), x._allocator)
 	if allocation != nil {
-		return h1_exchange_fail(x, allocation_failure(x._allocator, allocation, rejected), {kind = .Allocation_Failed, allocation = allocation})
+		return h1_exchange_fail(
+			x,
+			allocation_failure(x._allocator, allocation, rejected),
+			{kind = .Allocation_Failed, allocation = allocation},
+		)
 	}
 	copy(copied, raw)
 	x._head_bytes = copied
@@ -1146,7 +1199,8 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			coding = .Identity
 		}
 		if h.framing == .Chunked {
-			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)).kind != .None {
+			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)).kind !=
+			   .None {
 				return h1_exchange_fail(x, internal_fault(), {kind = .Invalid_Config})
 			}
 		}
@@ -1158,9 +1212,14 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 				allocator         = x._allocator,
 			}
 			if error := body_decoder_init(&x._decoder, config); error.kind != .None {
-				detail := http.Error{kind = .Content_Decoding_Failed}
+				detail := http.Error {
+					kind = .Content_Decoding_Failed,
+				}
 				if error.kind == .Allocation_Failed {
-					detail = {kind = .Allocation_Failed, allocation = error.allocation_cause}
+					detail = {
+						kind       = .Allocation_Failed,
+						allocation = error.allocation_cause,
+					}
 				}
 				return h1_exchange_fail(x, error, detail)
 			}
@@ -1168,7 +1227,11 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			encoded, refused := make([]u8, H1_ENCODED_BYTES, x._allocator)
 			if refused != nil {
 				body_decoder_destroy(&x._decoder)
-				return h1_exchange_fail(x, allocation_failure(x._allocator, refused, rejections), {kind = .Allocation_Failed, allocation = refused})
+				return h1_exchange_fail(
+					x,
+					allocation_failure(x._allocator, refused, rejections),
+					{kind = .Allocation_Failed, allocation = refused},
+				)
 			}
 			x._encoded = encoded
 			x._decoding = true
