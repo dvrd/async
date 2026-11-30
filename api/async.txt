@@ -569,7 +569,6 @@ server_shutdown	proc	proc(s: ^Server, deadline: Deadline)
 server_ticket_keys_destroy	alias	tls_api.server_ticket_keys_close
 server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
-server_websocket_accept	proc	proc(
 set_close_on_exec	alias	rt.set_close_on_exec
 shutdown	alias	rt.shutdown
 signal_create	alias	signal_api.create
@@ -603,6 +602,7 @@ wake	alias	rt.wake
 worker_thread_active	alias	rt.worker_thread_active
 write	alias	rt.write
 write_parts	alias	rt.write_parts
+ws_accept	proc	proc(
 ws_accept_h1	proc	proc(
 ws_accept_h2	proc	proc(
 ws_accept_h3	proc	proc(

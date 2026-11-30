@@ -98,7 +98,7 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
 		}
-		error := async.server_websocket_accept(r, w, {}, &a.session, config)
+		error := async.ws_accept(r, w, {}, &a.session, config)
 		#partial switch error.kind {
 		case .None:
 			a.ws = true

@@ -228,6 +228,7 @@ keep their names (`WS_Close`, `WS_Message`, ...): the prefix rule names procs.
 | `client_response_head` | `client_exchange_head` | src/client.odin, tests/client_test.odin, tests/e2e/async/client_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/request.odin:267, 376 |
 | `client_response_read` | `client_exchange_read` | same files | surf src/request.odin:450, src/stream.odin:217 |
 | `client_response_trailers` | `client_exchange_trailers` | src/client.odin, docs/migration.md | surf src/request.odin:466 |
+| `server_websocket_accept` *(later)* | `ws_accept` (it takes `^Server_Request` first, not `^Server`; the unified form of `ws_accept_h1`, `ws_accept_h2`, `ws_accept_h3`, which it calls) | src/server.odin, tests/server_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, examples/websocket/main.odin, README.md, docs/architecture.md, docs/errors.md | — (docs/migration.md's Saba migration steps name it) |
 
 `src/http/v3` has its own `client_close`; it is a capsule name and stays.
 surf's `surf.client_close` is surf's own.

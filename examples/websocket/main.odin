@@ -49,7 +49,7 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 	if state.open {
 		return .Waiting
 	}
-	error := async.server_websocket_accept(r, w, {}, &state.session, {events = {on_message = echo}})
+	error := async.ws_accept(r, w, {}, &state.session, {events = {on_message = echo}})
 	#partial switch error.kind {
 	case .None:
 		state.open = true

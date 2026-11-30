@@ -522,7 +522,7 @@ server_holds_a_request_it_answered :: proc(t: ^testing.T) {
 }
 
 // Server_Config.websocket advertises extended CONNECT on HTTP/2 and HTTP/3,
-// and server_websocket_accept refuses what is not a request record.
+// and ws_accept refuses what is not a request record.
 @(test)
 server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 	resolved, valid := server_config_resolve(nil, {websocket = true})
@@ -534,10 +534,10 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 
 	session: WS_Session
 	record, other: Server_Request
-	testing.expect_value(t, server_websocket_accept(nil, nil, {}, &session, {}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, ws_accept(nil, nil, {}, &session, {}).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(
 		t,
-		server_websocket_accept(&record, cast(^Server_Response)&other, {}, &session, {}).kind,
+		ws_accept(&record, cast(^Server_Response)&other, {}, &session, {}).kind,
 		Error_Kind.Invalid_Config,
 	)
 	h2 := H2_Request {
@@ -546,7 +546,7 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, server_websocket_accept(&record, cast(^Server_Response)&record, {}, &session, {}).kind, Error_Kind.Closed)
+	testing.expect_value(t, ws_accept(&record, cast(^Server_Response)&record, {}, &session, {}).kind, Error_Kind.Closed)
 }
 
 // request_failure says why request_reset is true (docs/errors.md, D3): zero

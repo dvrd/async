@@ -539,7 +539,7 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | server 743-750 | `response_exchange_init` | `Exchange_Error` | section 3 |
 | server 767-775 | `response_send` | answering twice: `.Invalid_Config` (H1), `.Already_Initialized` (H2/H3) | `.Wrong_Phase` everywhere (follows 6.4-6.6) |
 | server 792 | `response_trailers` | `.Unsupported` for H1/H3 and for a zero `_via` | H1/H3 → `.Unsupported`; zero `_via` → `.Not_Initialized` |
-| server 847 | `server_websocket_accept` | `.Unsupported` (refused and answered) | `.Refused` |
+| server 847 | `ws_accept` | `.Unsupported` (refused and answered) | `.Refused` |
 | server 857-858 | `server_ws_refuse` | any `Exchange_Error` → `.Allocation_Failed` without cause | section 3 mapping |
 | server 866-867 | `server_ws_refuse` | encoder refusal of the refusal head → `.Invalid_Config` | row 21 |
 | server 1000-1004, 1163, 1182-1192 | accept loop, TLS | listener error and per-connection TLS failures dropped | `server_failure` (D3) for the listener; per-connection failures stay unreported (one bad client must not fail the server) |

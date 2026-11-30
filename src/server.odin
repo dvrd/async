@@ -111,7 +111,7 @@ Server_Config :: struct {
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
 	http3:             H3_Listener_Config,
-	// Accept websockets (server_websocket_accept) over HTTP/2 and HTTP/3 too:
+	// Accept websockets (ws_accept) over HTTP/2 and HTTP/3 too:
 	// sets http2.enable_connect_protocol and http3.enable_connect_protocol
 	// (each stays set when the caller set it), so the server advertises
 	// extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1 upgrades need nothing.
@@ -142,7 +142,7 @@ Server_Request :: struct {
 	// HTTP/1.1: why a reset request ended (request_failure).
 	_reason:   Error,
 	_exchange: ^Exchange_Body,
-	// HTTP/1.1: the session server_websocket_accept answered with a 101; the
+	// HTTP/1.1: the session ws_accept answered with a 101; the
 	// connection binds it once the 101 is out.
 	_ws:       ^WS_Session,
 	// The answer the server owns: a refused websocket request's, or
@@ -1233,7 +1233,7 @@ response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 // .Done at once.
 // .Pending (HTTP/2): the tunnel's head could not be queued yet; call again
 // from the handler's next run.
-server_websocket_accept :: proc(
+ws_accept :: proc(
 	r: ^Server_Request,
 	w: ^Server_Response,
 	policy: WS_Accept_Policy,

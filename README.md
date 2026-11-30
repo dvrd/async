@@ -59,7 +59,7 @@ A `Client` is one origin's connections. `client_exchange_begin` starts a request
 
 ## A websocket
 
-`server_websocket_accept` turns a request into a `WS_Session` over HTTP/1.1, HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220). The complete echo server is [examples/websocket/main.odin](examples/websocket/main.odin):
+`ws_accept` turns a request into a `WS_Session` over HTTP/1.1, HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220). The complete echo server is [examples/websocket/main.odin](examples/websocket/main.odin):
 
 ```odin
 echo :: proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
@@ -88,7 +88,7 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 	if state.open {
 		return .Waiting
 	}
-	error := async.server_websocket_accept(r, w, {}, &state.session, {events = {on_message = echo}})
+	error := async.ws_accept(r, w, {}, &state.session, {events = {on_message = echo}})
 	#partial switch error.kind {
 	case .None:
 		state.open = true

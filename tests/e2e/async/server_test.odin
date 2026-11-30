@@ -425,7 +425,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
 		}
-		error := async.server_websocket_accept(r, w, policy, &q.session, config)
+		error := async.ws_accept(r, w, policy, &q.session, config)
 		#partial switch error.kind {
 		case .None:
 			q.ws = true
@@ -996,7 +996,7 @@ usw_wait :: proc(t: ^testing.T, c: ^USW_Client) {
 	}
 }
 
-// server_websocket_accept over each protocol at one port: the HTTP/1.1
+// ws_accept over each protocol at one port: the HTTP/1.1
 // upgrade hands its Stream to the session, HTTP/2 and HTTP/3 accept extended
 // CONNECT (Server_Config.websocket); every session echoes and closes cleanly,
 // and its handler sees request_closed with the session ended cleanly. A
