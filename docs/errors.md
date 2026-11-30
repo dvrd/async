@@ -39,7 +39,7 @@ no field fits, the failure struct carries the detail.
 | 5 | Wrong task (section 4) | `.Wrong_Task` | none | unchanged where checked; added where missing |
 | 6 | Local policy refused: the address policy refused every resolved address; a websocket upgrade refused by policy or handshake and **already answered** | `.Refused` **(new)** | address policy: none; websocket: the failure's `status` and `upgrade` | `.Invalid_Config` (dial.odin:467), `.Unsupported` (server.odin:847), `{.Network_Error, Protocol_Failed}` for a refused `ws_dial` (websocket.odin:2360) |
 | 7 | A bound was reached: input over a configured limit (body, head, field count, message, frame, informational heads), a fixed table full (lanes, tunnel slots, DNS ids: resolver busy), a budget refusal | `.Capacity` | the failure's detail: `http` (`Body_Oversized`, `Header_Oversized`, ...), `budget` (row 8), `message`/`frame` for websocket | `{.Network_Error, Protocol_Failed}` (H1 limits), `.Invalid_Config` (DNS `.Busy`, ws message over limit), `.Network_Error` (H2 informational limit) |
-| 8 | Budget refusal (`shared:async/budget` said no: `Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Foreign_Root`, `Budget_Rejected`) | `.Capacity` | `budget: Budget_Error` in the failure struct | `.Allocation_Failed` + hard-coded `.Out_Of_Memory` |
+| 8 | Budget refusal (`shared:async/budget` said no: `Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`, `Budget_Rejected`; a `Foreign_Root` scope is the caller's, row 1) | `.Capacity` | `budget: Budget_Error` in the failure struct (zero when a plain `make` was refused: section 8) | `.Allocation_Failed` + hard-coded `.Out_Of_Memory` |
 | 9 | Real allocation failure | `.Allocation_Failed` | `allocation_cause` = the allocator's own error, never hard-coded | `.Out_Of_Memory` hard-coded, cause dropped, or reported as `.Invalid_Config`/`.Network_Error` (sites in section 6) |
 | 10 | No room now (backpressure) **and the facade wakes the caller when room opens** (owner's resume, the tunnel's step, `on_writable`) | `.Pending` | none (the doc comment names the wake) | `.Capacity` in `ws_message_send` and `h2_tunnel_open`'s slot check |
 | 11 | Peer reset the stream (H2 `RST_STREAM`, H3 stream reset) | `.Peer_Reset` **(new)** | the failure's `peer_code` (H2/H3 code) | `.Closed` (H2 exchanges, H2/H3 requests), `.Cancelled` (H2/H3 tunnels, Saba's adapters). A TCP reset stays `.Peer_Closed`: the fork's `TCP_Recv_Error`/`TCP_Send_Error` report it as `Connection_Closed`, indistinguishable from a close |
@@ -74,10 +74,10 @@ two.
 
 ### `error_from_net` and `error_from_tls`
 
-`error_from_net` (transport.odin:643) is unchanged: the fork has no TCP reset
+`error_from_net` (transport.odin:789) is unchanged: the fork has no TCP reset
 variant to map to `.Peer_Reset`.
 
-`error_from_tls` (transport.odin:689) maps each TLS error to the row it belongs
+`error_from_tls` (transport.odin:837) maps each TLS error to the row it belongs
 to, instead of one `{.Network_Error, Protocol_Failed}`:
 
 | TLS error | Kind | Cause |
@@ -98,20 +98,21 @@ to, instead of one `{.Network_Error, Protocol_Failed}`:
 
 ### `connection.translate` keeps the runtime cause
 
-`translate` (src/connection/connection.odin:496-499) maps every kind without a
+`translate` (src/connection/connection.odin:563) maps every kind without a
 `network_cause` (`System_Error`, `Allocation_Failed`, `Wrong_Task`,
 `Invalid_Socket`, `Task_Busy`, `Unsupported`, ...) to `TCP_*_Error.Unknown`,
 dropping `system_code`, `allocation_cause` and the kind. The bridge keeps the
-untranslated `Error` beside the net error it reports (one per direction, first
-wins), and the Stream returns that `Error` instead of
-`error_from_net(Unknown)`. Close failures (connection.odin:579, 627) keep the
-`close` Error the same way.
+untranslated `Error` beside the net error it reports (`translate_kept`: one
+per connection, first wins), and the Stream returns that `Error` instead of
+`error_from_net(Unknown)` (`stream_net_error`). A failed close
+(connection.odin:671, 737) reports `Close_Failed` and keeps its `Error` in
+the same slot.
 
 ### Budget refusals are told apart from out-of-memory
 
 The budget allocator turns `Budget_Rejected` into `mem.Out_Of_Memory`
-(src/budget/allocator.odin:434-441), so a `make` through a budget binding
-cannot tell the two apart. Facade allocations that are charged to a budget
+(`allocator_error`, src/budget/allocator.odin:434), so a `make` through a
+budget binding cannot tell the two apart. Facade allocations that are charged to a budget
 use `budget_allocate`/`budget_reserve`, which return `Budget_Allocator_Error`
 / `Budget_Error` with the real kind, then map: `Budget_Rejected` and budget
 `Limit_Exceeded`/`Closed`/`Depth_Exceeded`/`Foreign_Root` give `.Capacity` with
@@ -164,7 +165,7 @@ x_failure :: proc(h: ^X) -> X_Failure
 | `Client_Exchange` | `client_exchange_failure(x)` | `Client_Failure { protocol, http, decode, h2, h3, tls, budget }` | adds `error`, `budget`; keeps the dial Error and TLS detail when another connection is alive (client.odin:1217-1224 drops them today) |
 | `Server` | `server_failure(s)` | `Server_Failure { tls }` | **new, D3**: the listener's fatal accept error (server.odin:1000-1004) and the H3 listener's |
 | `Server_Request` | `request_failure(r)` | `Error` | **new, D3**: why `request_reset` is true (peer reset, connection lost, response exchange failed, server cancel, websocket abnormal close) |
-| `Body_Encoder` | `body_encoder_failure(e)` | `Error` | **renames** `body_encoder_failed(e) -> bool`; `.Capacity` for an overflow of `max_output`, `.Allocation_Failed` + cause, `.Network_Error`/`Protocol_Failed` never (the input is local) |
+| `Body_Encoder` | `body_encoder_failure(e)` | `Error` | **renames** `body_encoder_failed(e) -> bool`; `.Capacity` for an overflow of `max_output`, `.Allocation_Failed` + cause, `.Not_Initialized` for a nil or never-initialised encoder (the one exception to "zero before begin"), `.Network_Error`/`Protocol_Failed` never (the input is local) |
 
 `Budget_Error` already has a root name; `budget` is added only where a budget
 can refuse that facade's allocations. Every type a failure struct uses has a
@@ -234,19 +235,35 @@ session) takes any caller.
   `h3_tunnel_destroy`, which leaves `h3_pool_destroy` at `.Task_Busy` forever)
   or a data race (`h2_client_destroy`, `h3_listener_destroy`,
   `h3_exchange_destroy`, every H1 and websocket proc).
-- **Any-thread by design**, unchanged and documented as such: `*_shutdown`
-  of servers, listeners and connections, `*_stats`, `h3_listener_wake`,
-  `h3_listener_port`, `server_port`, `deferred_complete`,
-  `deferred_producer_release`, the `request_*` field getters, and the pure
-  procs (`error_from_*`, `deadline_*`, `coding_*`, `address_public_only`).
+- **Any-thread by design**, unchanged and documented as such: the server
+  side's `*_shutdown` (`server_shutdown`, `h1_server_shutdown`,
+  `h2_server_shutdown`, `h3_listener_shutdown`), `h3_listener_wake`,
+  `h2_server_stats`, `h3_listener_port`, `server_port`, `deferred_complete`,
+  `deferred_producer_release`, the `request_*` field getters (method, path,
+  headers, `request_peer`, ...), and the pure procs (`error_from_*`,
+  `deadline_*`, `coding_*`, `address_public_only`). The shutdowns and
+  `h3_listener_wake` pass a gate (`Any_Thread_Gate`, server.odin) that the
+  handle's destroy closes: a call racing the destroy, or made after it, does
+  nothing. `client_shutdown` and `h2_client_shutdown` are not any-thread: they
+  return `.Wrong_Task` off the owner's task. `ws_session_stats` is an
+  accessor (owner or no task); `request_trailers` (HTTP/3) and
+  `request_failure` read the connection's records and take the request's
+  task.
+- `deferred_*` and `body_encoder_*`/`body_decoder_*` check no task: a
+  `Deferred` keeps no task to compare (`deferred_poll` and `deferred_destroy`
+  belong to the waiting task by contract), and a codec is plain memory.
 - A failed check is never recorded into the handle's failure (it would race
   with the owner).
 
-Procs that check today: the begins, the H2/H3 exchange and request procs,
-`client_shutdown`, `client_exchange_*`. Procs that do not (section 6.9 lists
-each): every `h1_*`, every `ws_*` except the H2/H3 binds, every `stream_*` on
-a TLS Stream, `deferred_*`, the `*_resume`, `*_cancel` and `*_destroy` of
-every protocol, `h3_client_tunnel_attach`/`wake_at`, `h3_tunnel_failure`.
+Before plan 036 only the begins, the H2/H3 exchange and request procs,
+`client_shutdown` and `client_exchange_*` checked. Plan 036 added the check
+(the "no task check" rows of sections 6.3-6.8) to every `h1_*`, every `ws_*`,
+every `stream_*` on a TLS Stream, the `*_resume`, `*_cancel` and `*_destroy`
+of every protocol, `h3_client_tunnel_attach`/`wake_at` and
+`h3_tunnel_failure`; `deferred_*` stayed unchecked (above). `ws_accept_h2`,
+`ws_accept_h3` and `ws_connect_h2` still check no task themselves: the
+tunnel call they make after `ws_session_init` returns `.Wrong_Task`, and they
+destroy the session they began (section 6.7's "check first" is not done).
 
 ## 5. Teardown after cancel
 
@@ -634,6 +651,8 @@ Where the result differs from the draft:
 | Section 5, rule 4 | One helper, `stream_teardown`, with `STREAM_TEARDOWN_TIMEOUT` (1 s) | The facades share it; a Stream that cannot be waited on, or does not settle in time, ends the teardown and `stream_destroy` releases the rest. |
 | `body_decoder_init` refusals of a validated config are row 21 | `.Invalid_Config`, unchanged | `max_encoded_bytes` and `max_decoded_bytes` reach the capsule unchecked: a refusal can be the caller's. |
 | `stream_dial_tls` allocation failure | `.Allocation_Failed` with its cause, through `error_from_tls` | As drafted; noted because the dial used to report it as `.Invalid_Config`. |
+| Section 1, budget refusals: facades allocate with `budget_allocate`/`budget_reserve`; `Foreign_Root` is `.Capacity` | No facade calls `budget_allocate`. A binding or scope the facade opens maps its error through `budget_allocator_failure`/`budget_failure` (src/errors.odin) and keeps it in `budget`: `Budget_Rejected`, `Overflow`, `Limit_Exceeded`, `Closed`, `Depth_Exceeded` → `.Capacity`; `Foreign_Root` and `Invalid_*` → `.Invalid_Config`; `Allocation_Failed`/`Backing_Failed` → `.Allocation_Failed` with the backing cause (`.Out_Of_Memory` when there is none); `Unsupported_Mode` → `.Unsupported`. A plain `make` through a budget allocator goes through `allocation_failure`, which reads the binding's `rejected` count before and after: `.Capacity` for a refusal, else `.Allocation_Failed` with the allocator's cause; `budget` then stays zero | A foreign root is a scope from another tree that the caller passed: a wrong argument, not a full budget. The count tells a refusal from out-of-memory but not which `Budget_Error` it was. |
+| `WS_Failure { status, upgrade, http, decode, tls, budget }` | no `budget` | A dial's allocations are not charged to a budget scope; a failed `ws_session_init` returns its budget refusal in the `Error` alone (D2). |
 
 Left as they were (each reports the closest row, not the exact cause):
 
@@ -697,3 +716,30 @@ Fixed later (plan 047):
   `.Peer_Closed`. (Plan 062 later gave the HTTP/2 server the same single
   GOAWAY with no PING barrier, as Go's server does: both roles now shut down
   that way.)
+
+Changed after v0.10.0:
+
+- **HTTP/3 client:** a server that closes the connection cleanly
+  (CONNECTION_CLOSE with H3_NO_ERROR, or transport error 0) no longer fails an
+  exchange whose response bytes already arrived: the exchange stays up and
+  `h3_exchange_read` delivers the buffered tail, then ends as usual
+  (`client_peer_closed`, `client_peer_draining` in src/http/v3/client.odin;
+  `conn.read` returns bytes admitted before the close). An error close, and a
+  clean close with no response bytes buffered, still fail the exchange with
+  `client = .Network` (`.Network_Error` + `Invalid_Connection`).
+- **Any-thread shutdowns:** `server_shutdown`, `h1_server_shutdown`,
+  `h2_server_shutdown`, `h3_listener_shutdown` and `h3_listener_wake` enter a
+  gate the handle's destroy closes before it frees anything (section 4). A
+  call that races the destroy, or comes after it, does nothing; they return
+  no `Error`.
+- **Server admission:** a TCP socket past `max_connections`,
+  `max_connections_per_address`, `max_handshakes` or `memory_limit`'s stop
+  line (98%) is closed at accept, and an HTTP/3 Initial past `max_handshakes`
+  or the stop line is refused. These are load decisions, not failures: no
+  handler runs, no `Error` is returned, and `server_failure` stays zero. At
+  95% of `memory_limit` idle connections are shut down as
+  `h1_server_shutdown`/`h2_server_shutdown` do. A negative `memory_limit` is
+  `.Invalid_Config` from `server_begin` (row 1).
+- **`request_peer`** (the client certificate of the request's connection)
+  returns a value, never an `Error`: the zero `Peer_Identity` over cleartext,
+  without `client_auth`, or when the client sent no certificate.
