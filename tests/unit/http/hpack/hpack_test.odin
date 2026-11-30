@@ -449,8 +449,8 @@ hpack_test_hex :: proc(dst: []u8, text: string) -> []u8 {
 	return dst[:len(text) / 2]
 }
 
-hpack_test_clean_error :: proc(t: ^testing.T, value: u64, n: int, e: Error, want: Error_Kind) {
-	testing.expect(t, value == 0 && n == 0 && e.kind == want)
+hpack_test_clean_error :: proc(t: ^testing.T, value: u64, n: int, e: Error, want: General_Error) {
+	testing.expect(t, value == 0 && n == 0 && e == want)
 }
 
 hpack_test_integer_vectors :: proc(t: ^testing.T) {
@@ -458,11 +458,11 @@ hpack_test_integer_vectors :: proc(t: ^testing.T) {
 		expected_storage, output: [16]u8
 		expected := hpack_test_hex(expected_storage[:], sample.wire)
 		size, se := integer_encoded_size(sample.value, sample.prefix)
-		testing.expect(t, se.kind == .None && size == len(expected))
+		testing.expect(t, se == nil && size == len(expected))
 		encoded, encode_error := integer_encode(output[:], sample.value, sample.prefix, 0)
-		testing.expect(t, encode_error.kind == .None && encoded == size && bytes.equal(output[:encoded], expected))
+		testing.expect(t, encode_error == nil && encoded == size && bytes.equal(output[:encoded], expected))
 		value, consumed, de := integer_decode(expected, sample.prefix, max(u64))
-		testing.expect(t, de.kind == .None && consumed == size && value == sample.value)
+		testing.expect(t, de == nil && consumed == size && value == sample.value)
 
 		for cut in 0 ..< len(expected) {
 			v, c, error := integer_decode(expected[:cut], sample.prefix, max(u64))
@@ -475,27 +475,27 @@ hpack_test_integer_vectors :: proc(t: ^testing.T) {
 			n, e := integer_encode(output[:], sample.value, sample.prefix, u8(leading))
 
 			if u64(leading) & mask != 0 {
-				testing.expect(t, n == 0 && e.kind == .Invalid_Config && output == old)
+				testing.expect(t, n == 0 && e == .Invalid_Config && output == old)
 			} else {
-				testing.expect(t, e.kind == .None && n == size && output[0] == (expected[0] | u8(leading)))
+				testing.expect(t, e == nil && n == size && output[0] == (expected[0] | u8(leading)))
 				v, c, error := integer_decode(output[:n], sample.prefix, max(u64))
-				testing.expect(t, error.kind == .None && c == n && v == sample.value)
+				testing.expect(t, error == nil && c == n && v == sample.value)
 			}
 		}
 
 		for cap in 0 ..< size {
 			old := output
 			n, e := integer_encode(output[:cap], sample.value, sample.prefix, 0)
-			testing.expect(t, n == 0 && e.kind == .Destination_Undersized && output == old)
+			testing.expect(t, n == 0 && e == .Destination_Undersized && output == old)
 		}
 	}
 
 	// RFC7541 AppendixC.1; also independently checked against Go fixtures.
 	n, e := integer_encoded_size(1337, 5)
-	testing.expect(t, n == 3 && e.kind == .None)
+	testing.expect(t, n == 3 && e == nil)
 	wire := [3]u8{0x1f, 0x9a, 0x0a}
 	v, c, de := integer_decode(wire[:], 5, 1337)
-	testing.expect(t, de.kind == .None && v == 1337 && c == 3)
+	testing.expect(t, de == nil && v == 1337 && c == 3)
 	v, c, de = integer_decode(wire[:], 5, 1336)
 	hpack_test_clean_error(t, v, c, de, .Limit_Exceeded)
 }
@@ -511,9 +511,9 @@ hpack_test_integer_errors :: proc(t: ^testing.T) {
 
 	for width in ([2]u8{0, 9}) {
 		_, e := integer_encoded_size(0, width)
-		testing.expect_value(t, e.kind, .Invalid_Config)
+		testing.expect_value(t, e, .Invalid_Config)
 		_, ee := integer_encode(out[:], 0, width, 0)
-		testing.expect(t, ee.kind == .Invalid_Config && out == old)
+		testing.expect(t, ee == .Invalid_Config && out == old)
 		v, c, de := integer_decode(nil, width, 0)
 		hpack_test_clean_error(t, v, c, de, .Invalid_Config)
 	}
@@ -525,7 +525,7 @@ hpack_test_integer_errors :: proc(t: ^testing.T) {
 
 	zero := [1]u8{0}
 	v, c, e := integer_decode(zero[:], 7, 0)
-	testing.expect(t, v == 0 && c == 1 && e.kind == .None)
+	testing.expect(t, v == 0 && c == 1 && e == nil)
 	one := [1]u8{1}
 	v, c, e = integer_decode(one[:], 7, 0)
 	hpack_test_clean_error(t, v, c, e, .Limit_Exceeded)
@@ -545,7 +545,7 @@ hpack_test_integer_errors :: proc(t: ^testing.T) {
 	}
 
 	v, c, e = integer_decode(overlong[:11], 8, max(u64))
-	testing.expect(t, v == 255 && c == 11 && e.kind == .None)
+	testing.expect(t, v == 255 && c == 11 && e == nil)
 	overlong[10] = 0x80
 	v, c, e = integer_decode(overlong[:], 8, max(u64))
 	hpack_test_clean_error(t, v, c, e, .Limit_Exceeded)
@@ -557,11 +557,11 @@ hpack_test_huffman_vectors :: proc(t: ^testing.T) {
 		source := hpack_test_hex(source_buf[:], sample.plain)
 		wire := hpack_test_hex(wire_buf[:], sample.wire)
 		size, se := huffman_encoded_size(source, 1024)
-		testing.expect(t, se.kind == .None && size == len(wire))
+		testing.expect(t, se == nil && size == len(wire))
 		n, e := huffman_encode(encoded[:], source, 1024)
-		testing.expect(t, e.kind == .None && n == size && bytes.equal(encoded[:n], wire))
+		testing.expect(t, e == nil && n == size && bytes.equal(encoded[:n], wire))
 		written, de := huffman_decode(decoded[:], wire, 1024)
-		testing.expect(t, de.kind == .None && written == len(source) && bytes.equal(decoded[:written], source))
+		testing.expect(t, de == nil && written == len(source) && bytes.equal(decoded[:written], source))
 	}
 
 	// Every table symbol is a leaf of its exact normative bit path. Encoder
@@ -580,7 +580,7 @@ hpack_test_huffman_vectors :: proc(t: ^testing.T) {
 	eos := [4]u8{0xff, 0xff, 0xff, 0xff}
 	dst: [16]u8
 	_, e := huffman_decode(dst[:], eos[:], 16)
-	testing.expect_value(t, e.kind, .Invalid_Huffman)
+	testing.expect_value(t, e, .Invalid_Huffman)
 }
 
 // Exhaust every one-/two-octet input against independently computed Go
@@ -610,12 +610,12 @@ hpack_test_huffman_short_oracle :: proc(t: ^testing.T) {
 			n, e := huffman_decode(decoded[:], wire[:width], 8)
 			status := u8(0)
 
-			if e.kind == .None {
+			if e == nil {
 				status = 1
 				valid[width - 1] += 1
 			} else {
 				invalid[width - 1] += 1
-				testing.expect(t, e.kind == .Invalid_Huffman && n == 0 && decoded == old)
+				testing.expect(t, e == .Invalid_Huffman && n == 0 && decoded == old)
 			}
 
 			header := [1]u8{u8(width)}
@@ -654,25 +654,25 @@ hpack_test_huffman_errors :: proc(t: ^testing.T) {
 		}
 
 		n, e := huffman_decode(dst[:], wire[:size], 64)
-		testing.expect(t, n == 0 && e.kind == .Invalid_Huffman && dst == old)
+		testing.expect(t, n == 0 && e == .Invalid_Huffman && dst == old)
 	}
 
 	n, e := huffman_encode(dst[:], source[:], 0)
-	testing.expect(t, n == 0 && e.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, n == 0 && e == .Limit_Exceeded && dst == old)
 	n, e = huffman_decode(dst[:], encoded[:], 0)
-	testing.expect(t, n == 0 && e.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, n == 0 && e == .Limit_Exceeded && dst == old)
 	n, e = huffman_decode(dst[:0], encoded[:], 1)
-	testing.expect(t, n == 0 && e.kind == .Destination_Undersized && dst == old)
+	testing.expect(t, n == 0 && e == .Destination_Undersized && dst == old)
 	n, e = huffman_encode(dst[:0], source[:], 1)
-	testing.expect(t, n == 0 && e.kind == .Destination_Undersized && dst == old)
+	testing.expect(t, n == 0 && e == .Destination_Undersized && dst == old)
 	n, e = huffman_decode(dst[:], nil, MAX_STRING_BYTES + 1)
-	testing.expect(t, n == 0 && e.kind == .Invalid_Config && dst == old)
+	testing.expect(t, n == 0 && e == .Invalid_Config && dst == old)
 	n, e = huffman_encode(dst[:], nil, MAX_STRING_BYTES + 1)
-	testing.expect(t, n == 0 && e.kind == .Invalid_Config && dst == old)
+	testing.expect(t, n == 0 && e == .Invalid_Config && dst == old)
 	n, e = huffman_encode(nil, nil, 0)
-	testing.expect(t, n == 0 && e.kind == .None)
+	testing.expect(t, n == 0 && e == nil)
 	n, e = huffman_decode(nil, nil, 0)
-	testing.expect(t, n == 0 && e.kind == .None)
+	testing.expect(t, n == 0 && e == nil)
 	// Both directions reject exact and partial aliases without touching inputs.
 	for offset in 0 ..< 2 {
 		storage: [8]u8
@@ -680,9 +680,9 @@ hpack_test_huffman_errors :: proc(t: ^testing.T) {
 		before := storage
 		n, e = huffman_encode(storage[offset:], storage[1:2], 1)
 		if offset == 0 { 	// one-byte output at0 is disjoint, valid
-			testing.expect_value(t, e.kind, .None)
+			testing.expect_value(t, e, nil)
 		} else {
-			testing.expect(t, e.kind == .Overlapping_Buffers && n == 0 && storage == before)
+			testing.expect(t, e == .Overlapping_Buffers && n == 0 && storage == before)
 		}
 	}
 
@@ -690,16 +690,16 @@ hpack_test_huffman_errors :: proc(t: ^testing.T) {
 	partial[1] = 0
 	before_partial := partial
 	n, e = huffman_encode(partial[:2], partial[1:2], 1)
-	testing.expect(t, n == 0 && e.kind == .Overlapping_Buffers && partial == before_partial)
+	testing.expect(t, n == 0 && e == .Overlapping_Buffers && partial == before_partial)
 	storage := [8]u8{0x1f, 0, 0, 0, 0, 0, 0, 0}
 	before := storage
 	n, e = huffman_decode(storage[:], storage[:1], 1)
-	testing.expect(t, n == 0 && e.kind == .Overlapping_Buffers && storage == before)
+	testing.expect(t, n == 0 && e == .Overlapping_Buffers && storage == before)
 	// Expanded output overlaps the source only at its second byte.
 	double := [8]u8{0, 0, 0x18, 0xff, 0, 0, 0, 0}
 	before_double := double
 	n, e = huffman_decode(double[1:], double[2:4], 2)
-	testing.expect(t, n == 0 && e.kind == .Overlapping_Buffers && double == before_double)
+	testing.expect(t, n == 0 && e == .Overlapping_Buffers && double == before_double)
 }
 
 hpack_test_strings :: proc(t: ^testing.T) {
@@ -709,9 +709,9 @@ hpack_test_strings :: proc(t: ^testing.T) {
 		for use_huffman in ([2]bool{false, true}) {
 			wire, out: [256]u8
 			size, e := string_encode(wire[:], value, use_huffman)
-			testing.expect_value(t, e.kind, .None)
+			testing.expect_value(t, e, nil)
 			decoded, consumed, de := string_decode(out[:], wire[:size])
-			testing.expect(t, de.kind == .None && consumed == size && decoded == value)
+			testing.expect(t, de == nil && consumed == size && decoded == value)
 
 			if len(decoded) > 0 {
 				testing.expect_value(t, raw_data(decoded), raw_data(out[:]))
@@ -720,14 +720,14 @@ hpack_test_strings :: proc(t: ^testing.T) {
 			for cut in 0 ..< size {
 				old := out
 				v, n, ce := string_decode(out[:], wire[:cut])
-				testing.expect(t, v == "" && n == 0 && ce.kind == .Need_Input && out == old)
+				testing.expect(t, v == "" && n == 0 && ce == .Need_Input && out == old)
 			}
 
 			// Subsequent input is not consumed or changed.
 			wire[size], wire[size + 1] = 0xfa, 0xce
 			old_wire := wire
 			v, n, tail := string_decode(out[:], wire[:size + 2])
-			testing.expect(t, tail.kind == .None && n == size && v == value && wire == old_wire)
+			testing.expect(t, tail == nil && n == size && v == value && wire == old_wire)
 		}
 	}
 
@@ -736,7 +736,7 @@ hpack_test_strings :: proc(t: ^testing.T) {
 	encoded := hpack_test_hex(wire[:], "8cf1e3c2e5f23a6ba0ab90f4ff")
 	out: [64]u8
 	value, n, e := string_decode(out[:], encoded)
-	testing.expect(t, e.kind == .None && n == 13 && value == "www.example.com")
+	testing.expect(t, e == nil && n == 13 && value == "www.example.com")
 }
 
 hpack_test_string_errors :: proc(t: ^testing.T) {
@@ -746,7 +746,7 @@ hpack_test_string_errors :: proc(t: ^testing.T) {
 
 	for use_huffman in ([2]bool{false, true}) {
 		n, e := string_encode(storage[:], string(storage[1:4]), use_huffman)
-		testing.expect(t, n == 0 && e.kind == .Overlapping_Buffers && storage == before)
+		testing.expect(t, n == 0 && e == .Overlapping_Buffers && storage == before)
 	}
 
 	wire := [8]u8{1, 'a', 0xfa, 0xce, 0, 0, 0, 0}
@@ -754,7 +754,7 @@ hpack_test_string_errors :: proc(t: ^testing.T) {
 	// Output aliases prefix, value, or trailing unconsumed input: reject all.
 	for offset in 0 ..< 4 {
 		v, n, e := string_decode(wire[offset:], wire[:4])
-		testing.expect(t, v == "" && n == 0 && e.kind == .Overlapping_Buffers && wire == old_wire)
+		testing.expect(t, v == "" && n == 0 && e == .Overlapping_Buffers && wire == old_wire)
 	}
 
 	dst: [32]u8
@@ -767,37 +767,37 @@ hpack_test_string_errors :: proc(t: ^testing.T) {
 	limits := DEFAULT_LIMITS
 	limits.string_bytes = 0
 	n, e := string_encode(dst[:], "a", false, limits)
-	testing.expect(t, n == 0 && e.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, n == 0 && e == .Limit_Exceeded && dst == old)
 	v, c, de := string_decode(dst[:], wire[:2], limits)
-	testing.expect(t, v == "" && c == 0 && de.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, v == "" && c == 0 && de == .Limit_Exceeded && dst == old)
 	limits = DEFAULT_LIMITS
 	limits.encoded_block_bytes = 0
 	n, e = string_encode(dst[:], "", false, limits)
-	testing.expect(t, n == 0 && e.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, n == 0 && e == .Limit_Exceeded && dst == old)
 	empty := [1]u8{0}
 	v, c, de = string_decode(dst[:], empty[:], limits)
-	testing.expect(t, v == "" && c == 0 && de.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, v == "" && c == 0 && de == .Limit_Exceeded && dst == old)
 	limits = DEFAULT_LIMITS
 	limits.integer_octets = 1
 	long: [128]u8
 	n, e = string_encode(dst[:], string(long[:]), false, limits)
-	testing.expect(t, n == 0 && e.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, n == 0 && e == .Limit_Exceeded && dst == old)
 	short := [2]u8{0x7f, 0}
 	v, c, de = string_decode(dst[:], short[:], limits)
-	testing.expect(t, v == "" && c == 0 && de.kind == .Limit_Exceeded && dst == old)
+	testing.expect(t, v == "" && c == 0 && de == .Limit_Exceeded && dst == old)
 	n, e = string_encode(dst[:0], "a", false)
-	testing.expect(t, n == 0 && e.kind == .Destination_Undersized && dst == old)
+	testing.expect(t, n == 0 && e == .Destination_Undersized && dst == old)
 	v, c, de = string_decode(dst[:0], wire[:2])
-	testing.expect(t, v == "" && c == 0 && de.kind == .Destination_Undersized && dst == old)
+	testing.expect(t, v == "" && c == 0 && de == .Destination_Undersized && dst == old)
 	malformed := [5]u8{0x84, 0xff, 0xff, 0xff, 0xff}
 	v, c, de = string_decode(dst[:], malformed[:])
-	testing.expect(t, v == "" && c == 0 && de.kind == .Invalid_Huffman && dst == old)
+	testing.expect(t, v == "" && c == 0 && de == .Invalid_Huffman && dst == old)
 	limits = DEFAULT_LIMITS
 	limits.integer_octets = 0
 	n, e = string_encode(dst[:], "a", false, limits)
-	testing.expect(t, n == 0 && e.kind == .Invalid_Config && dst == old)
+	testing.expect(t, n == 0 && e == .Invalid_Config && dst == old)
 	v, c, de = string_decode(dst[:], nil, limits)
-	testing.expect(t, v == "" && c == 0 && de.kind == .Invalid_Config && dst == old)
+	testing.expect(t, v == "" && c == 0 && de == .Invalid_Config && dst == old)
 }
 
 hpack_test_hard_caps :: proc(t: ^testing.T, allocator: mem.Allocator) {
@@ -813,13 +813,13 @@ hpack_test_hard_caps :: proc(t: ^testing.T, allocator: mem.Allocator) {
 	}
 
 	n, e := huffman_encode(wire, source, MAX_STRING_BYTES)
-	testing.expect(t, n == 0 && e.kind == .Limit_Exceeded)
+	testing.expect(t, n == 0 && e == .Limit_Exceeded)
 	n, e = huffman_decode(decoded, wire, MAX_STRING_BYTES)
-	testing.expect(t, n == 0 && e.kind == .Limit_Exceeded)
+	testing.expect(t, n == 0 && e == .Limit_Exceeded)
 	n, e = huffman_encode(wire, source[:len(source) - 1], MAX_STRING_BYTES)
-	testing.expect(t, e.kind == .None && n == int(MAX_STRING_BYTES) * 5 / 8)
+	testing.expect(t, e == nil && n == int(MAX_STRING_BYTES) * 5 / 8)
 	count, de := huffman_decode(decoded, wire[:n], MAX_STRING_BYTES)
-	testing.expect(t, de.kind == .None && count == len(decoded) && bytes.equal(decoded, source[:len(decoded)]))
+	testing.expect(t, de == nil && count == len(decoded) && bytes.equal(decoded, source[:len(decoded)]))
 
 	for &b in source {
 		b = 0
@@ -835,7 +835,7 @@ hpack_test_hard_caps :: proc(t: ^testing.T, allocator: mem.Allocator) {
 	sha2.update(&hash, wire)
 	after_hash: [32]u8
 	sha2.final(&hash, after_hash[:])
-	testing.expect(t, over.kind == .Limit_Exceeded && before_hash == after_hash)
+	testing.expect(t, over == .Limit_Exceeded && before_hash == after_hash)
 }
 
 @(test)
@@ -857,7 +857,7 @@ hpack_primitives_conformance :: proc(t: ^testing.T) {
 
 // Bit-at-a-time reference decoder: the original trie walk, kept as the oracle
 // for the byte-table decoder. It shares only the generated HUFFMAN_NODES trie.
-huffman_reference :: proc(src: []u8, limit: u32, out: []u8) -> (count: int, kind: Error_Kind) {
+huffman_reference :: proc(src: []u8, limit: u32, out: []u8) -> (count: int, kind: General_Error) {
 	node := i16(0)
 	decoded := 0
 	tail_bits := 0
@@ -920,7 +920,7 @@ huffman_compare :: proc(t: ^testing.T, src: []u8, limits: []u32) -> bool {
 		want_count, want_kind := huffman_reference(src, limit, reference[:])
 		got_count, got_error := huffman_decoded_size(src, limit)
 
-		if want_count != got_count || want_kind != got_error.kind {
+		if want_count != got_count || want_kind != got_error {
 			testing.expectf(
 				t,
 				false,
@@ -930,7 +930,7 @@ huffman_compare :: proc(t: ^testing.T, src: []u8, limits: []u32) -> bool {
 				want_count,
 				want_kind,
 				got_count,
-				got_error.kind,
+				got_error,
 			)
 			return false
 		}
@@ -1079,11 +1079,11 @@ huffman_decode_round_trips_every_octet :: proc(t: ^testing.T) {
 	}
 
 	size, size_error := huffman_encoded_size(plain[:], MAX_STRING_BYTES)
-	testing.expect_value(t, size_error.kind, Error_Kind.None)
+	testing.expect_value(t, size_error, General_Error.None)
 	written, encode_error := huffman_encode(encoded[:size], plain[:], MAX_STRING_BYTES)
-	testing.expect(t, encode_error.kind == .None && written == size)
+	testing.expect(t, encode_error == nil && written == size)
 	count, decode_error := huffman_decode(decoded[:], encoded[:size], MAX_STRING_BYTES)
-	testing.expect(t, decode_error.kind == .None && count == 256)
+	testing.expect(t, decode_error == nil && count == 256)
 	testing.expect(t, string(decoded[:]) == string(plain[:]))
 }
 
@@ -1100,7 +1100,7 @@ block_test_fields :: proc(t: ^testing.T, actual, expected: []Field) {
 
 @(private)
 block_test_decode :: proc(d: ^Decoder, s: ^Field_Section, wire: []u8, budget: u32 = 64) -> Block_Result {
-	if error := decoder_begin(d, s); error.kind != .None {
+	if error := decoder_begin(d, s); error != nil {
 		return {status = .Failed, error = error}
 	}
 
@@ -1136,40 +1136,40 @@ block_test_updates :: proc(t: ^testing.T) {
 	d: Decoder
 	e: Encoder
 	s: Field_Section
-	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
 	defer decoder_destroy(&d)
-	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
 	defer encoder_destroy(&e)
-	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
 
 	for size in ([]u32{128, 0, 256}) {
-		testing.expect_value(t, encoder_set_allowed(&e, size).kind, .None)
-		testing.expect_value(t, decoder_set_allowed(&d, size).kind, .None)
+		testing.expect_value(t, encoder_set_allowed(&e, size), nil)
+		testing.expect_value(t, decoder_set_allowed(&d, size), nil)
 	}
 
 	output: [128]u8
 	// RFC7541 4.2 smallest then final, not only final. Zero clears all.
 	n, error := encoder_encode(&e, output[:], nil, false)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x20, 0x3f, 0xe1, 0x01}))
 	testing.expect_value(t, block_test_decode(&d, &s, output[:n], 1).status, .Ready)
-	testing.expect_value(t, section_reset(&s).kind, .None)
+	testing.expect_value(t, section_reset(&s), nil)
 	// Growth alone does not require a peer to increase its chosen current max.
-	testing.expect_value(t, decoder_set_allowed(&d, 4096).kind, .None)
+	testing.expect_value(t, decoder_set_allowed(&d, 4096), nil)
 	testing.expect_value(t, block_test_decode(&d, &s, []u8{0x82}).status, .Ready)
-	testing.expect_value(t, section_reset(&s).kind, .None)
-	testing.expect_value(t, decoder_set_allowed(&d, 0).kind, .None)
-	testing.expect_value(t, block_test_decode(&d, &s, nil).error.kind, .Invalid_Table_Update)
-	testing.expect_value(t, decoder_begin(&d, &s).kind, .Poisoned)
+	testing.expect_value(t, section_reset(&s), nil)
+	testing.expect_value(t, decoder_set_allowed(&d, 0), nil)
+	testing.expect_value(t, block_test_decode(&d, &s, nil).error, .Invalid_Table_Update)
+	testing.expect_value(t, decoder_begin(&d, &s), .Poisoned)
 	// Explicit zero cannot masquerade as RFC initial4096.
 	limits := DEFAULT_LIMITS
 	limits.table_bytes = 0
 	other: Decoder
-	testing.expect_value(t, decoder_init(&other, limits, 4096, rt.heap_allocator()).kind, .Invalid_Config)
-	testing.expect_value(t, decoder_init(&other, limits, 0, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, decoder_init(&other, limits, 4096, rt.heap_allocator()), .Invalid_Config)
+	testing.expect_value(t, decoder_init(&other, limits, 0, rt.heap_allocator()), nil)
 	decoder_destroy(&other)
 }
 
@@ -1177,7 +1177,7 @@ block_test_updates :: proc(t: ^testing.T) {
 block_test_malformed :: proc(t: ^testing.T) {
 	for vector in ([]struct {
 			wire: []u8,
-			kind: Error_Kind,
+			kind: General_Error,
 		} {
 			{[]u8{0x80}, .Invalid_Index},
 			{[]u8{0xbe}, .Invalid_Index},
@@ -1191,14 +1191,14 @@ block_test_malformed :: proc(t: ^testing.T) {
 		}) {
 		d: Decoder
 		s: Field_Section
-		testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()).kind, .None)
-		testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()).kind, .None)
+		testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
+		testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 		result := block_test_decode(&d, &s, vector.wire, 1)
 		testing.expect_value(t, result.status, .Failed)
-		testing.expect_value(t, result.error.kind, vector.kind)
+		testing.expect_value(t, result.error, vector.kind)
 		_, published := section_fields(&s)
 		testing.expect(t, !published)
-		testing.expect_value(t, decoder_feed(&d, nil, true, 1).error.kind, .Poisoned)
+		testing.expect_value(t, decoder_feed(&d, nil, true, 1).error, .Poisoned)
 		decoder_destroy(&d)
 		section_destroy(&s)
 	}
@@ -1211,7 +1211,7 @@ block_test_malformed :: proc(t: ^testing.T) {
 		_ = section_init(&s, DEFAULT_LIMITS, rt.heap_allocator())
 		_ = decoder_set_allowed(&d, 0)
 		_ = decoder_set_allowed(&d, 256)
-		testing.expect_value(t, block_test_decode(&d, &s, wire).error.kind, .Invalid_Table_Update)
+		testing.expect_value(t, block_test_decode(&d, &s, wire).error, .Invalid_Table_Update)
 		decoder_destroy(&d)
 		section_destroy(&s)
 	}
@@ -1251,13 +1251,13 @@ block_test_malformed :: proc(t: ^testing.T) {
 			testing.expect(t, result.oversized)
 			fields, ready := section_fields(&s)
 			testing.expect(t, ready && len(fields) == 0)
-			testing.expect_value(t, section_reset(&s).kind, .None)
-			testing.expect_value(t, decoder_begin(&d, &s).kind, .None)
+			testing.expect_value(t, section_reset(&s), nil)
+			testing.expect_value(t, decoder_begin(&d, &s), nil)
 			decoder_abort(&d)
 		} else {
 			// Limits under which a string cannot be held even alone, the
 			// wire buffer and the integer width stay fatal.
-			testing.expect_value(t, result.error.kind, .Limit_Exceeded)
+			testing.expect_value(t, result.error, .Limit_Exceeded)
 		}
 
 		decoder_destroy(&d)
@@ -1268,7 +1268,7 @@ block_test_malformed :: proc(t: ^testing.T) {
 @(private)
 block_test_transaction :: proc(t: ^testing.T) {
 	e: Encoder
-	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
 	defer encoder_destroy(&e)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
@@ -1281,18 +1281,18 @@ block_test_transaction :: proc(t: ^testing.T) {
 
 	before := output
 	_, error := encoder_encode(&e, output[:1], fields, false)
-	testing.expect_value(t, error.kind, .Destination_Undersized)
+	testing.expect_value(t, error, .Destination_Undersized)
 	testing.expect_value(t, output, before)
 	n, success := encoder_encode(&e, output[:], fields, false)
-	testing.expect_value(t, success.kind, .None)
+	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x40, 1, 'x', 3, 'o', 'n', 'e'}))
 	// Failed call must not insert, but a successful call must insert.
 	n, success = encoder_encode(&e, output[:], fields, false)
-	testing.expect_value(t, success.kind, .None)
+	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0xbe}))
 	fields[0].never_indexed = true
 	n, success = encoder_encode(&e, output[:], fields, false)
-	testing.expect_value(t, success.kind, .None)
+	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x1f, 0x2f, 3, 'o', 'n', 'e'}))
 	// Source octets cannot be overwritten by successful output.
 	alias: [8]u8
@@ -1300,20 +1300,20 @@ block_test_transaction :: proc(t: ^testing.T) {
 	alias[1] = 'v'
 	snapshot := alias
 	_, error = encoder_encode(&e, alias[:], []Field{{name = string(alias[:1]), value = "v"}}, false)
-	testing.expect_value(t, error.kind, .Overlapping_Buffers)
+	testing.expect_value(t, error, .Overlapping_Buffers)
 	testing.expect_value(t, alias, snapshot)
 	// Pending table updates survive local output admission failure.
-	testing.expect_value(t, encoder_set_allowed(&e, 0).kind, .None)
+	testing.expect_value(t, encoder_set_allowed(&e, 0), nil)
 	before = output
 	_, error = encoder_encode(&e, output[:0], nil, false)
-	testing.expect_value(t, error.kind, .Destination_Undersized)
+	testing.expect_value(t, error, .Destination_Undersized)
 	testing.expect_value(t, output, before)
 	n, success = encoder_encode(&e, output[:], nil, false)
-	testing.expect_value(t, success.kind, .None)
+	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x20}))
 	// Descriptor storage is immutable input too, including with empty strings.
 	_, error = encoder_encode(&e, mem.byte_slice(raw_data(fields), len(fields) * size_of(Field)), fields, false)
-	testing.expect_value(t, error.kind, .Overlapping_Buffers)
+	testing.expect_value(t, error, .Overlapping_Buffers)
 	// Raw binary duplicates and methods are untouched by compression.
 	n, success = encoder_encode(
 		&e,
@@ -1322,7 +1322,7 @@ block_test_transaction :: proc(t: ^testing.T) {
 		false,
 		.Without,
 	)
-	testing.expect_value(t, success.kind, .None)
+	testing.expect_value(t, success, nil)
 	testing.expect(t, bytes.equal(output[:n], []u8{0x10, 2, 0, 0xff, 2, 1, 0x80}))
 }
 
@@ -1349,14 +1349,14 @@ block_test_ownership :: proc(t: ^testing.T) {
 	_ = section_reset(&a)
 	_ = decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator())
 	_ = decoder_begin(&d, &a)
-	testing.expect_value(t, section_reset(&a).kind, .Invalid_Input)
+	testing.expect_value(t, section_reset(&a), .Invalid_Input)
 	section_destroy(&a)
 	testing.expect_value(t, decoder_feed(&d, []u8{0x82}, false, 0).status, .Yield)
-	testing.expect_value(t, decoder_set_allowed(&d, 0).kind, .Invalid_Input)
+	testing.expect_value(t, decoder_set_allowed(&d, 0), .Invalid_Input)
 	decoder_abort(&d)
-	testing.expect_value(t, decoder_begin(&d, &a).kind, .Poisoned)
+	testing.expect_value(t, decoder_begin(&d, &a), .Poisoned)
 	decoder_destroy(&d)
-	testing.expect_value(t, section_reset(&a).kind, .None)
+	testing.expect_value(t, section_reset(&a), nil)
 }
 
 @(private)
@@ -1390,7 +1390,8 @@ block_test_allocations :: proc(t: ^testing.T) {
 				error = section_init(&s, DEFAULT_LIMITS, allocator)
 			}
 
-			testing.expect_value(t, error.kind, .Allocation_Failed)
+			_, from_allocator := error.(mem.Allocator_Error)
+			testing.expect(t, from_allocator)
 			testing.expect_value(t, track.current_memory_allocated, i64(0))
 			encoder_destroy(&e)
 			decoder_destroy(&d)
@@ -1549,8 +1550,7 @@ block_test_grants :: proc(t: ^testing.T) {
 					error = section_init(&s, DEFAULT_LIMITS, allocator)
 				}
 
-				testing.expect_value(t, error.kind, .Allocation_Failed)
-				testing.expect_value(t, error.allocation, mem.Allocator_Error.Out_Of_Memory)
+				testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 				testing.expect_value(t, track.current_memory_allocated, i64(0))
 				encoder_destroy(&e)
 				decoder_destroy(&d)
@@ -1584,9 +1584,9 @@ block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 	limits.encoded_block_bytes = 512
 	limits.decoded_field_bytes = 512
 	limits.fields = 8
-	testing.expect_value(t, encoder_init(&e, limits, 256, allocator).kind, .None)
-	testing.expect_value(t, decoder_init(&d, limits, 256, allocator).kind, .None)
-	testing.expect_value(t, section_init(&s, limits, allocator).kind, .None)
+	testing.expect_value(t, encoder_init(&e, limits, 256, allocator), nil)
+	testing.expect_value(t, decoder_init(&d, limits, 256, allocator), nil)
+	testing.expect_value(t, section_init(&s, limits, allocator), nil)
 	physical, allocations := track.current_memory_allocated, track.total_allocation_count
 	previous := context
 	context.allocator = mem.panic_allocator()
@@ -1601,12 +1601,12 @@ block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 		}
 
 		n, error := encoder_encode(&e, output[:], []Field{field}, i % 3 == 0)
-		testing.expect_value(t, error.kind, .None)
+		testing.expect_value(t, error, nil)
 		testing.expect_value(t, block_test_decode(&d, &s, output[:n], 7).status, .Ready)
 		actual, ok := section_fields(&s)
 		testing.expect(t, ok)
 		block_test_fields(t, actual, []Field{field})
-		testing.expect_value(t, section_reset(&s).kind, .None)
+		testing.expect_value(t, section_reset(&s), nil)
 	}
 
 	context = previous
@@ -1636,11 +1636,11 @@ block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 		octet = u8(i % 251)
 	}
 
-	testing.expect_value(t, encoder_init(&e, limits, 0, backing).kind, .None)
-	testing.expect_value(t, decoder_init(&d, limits, 0, backing).kind, .None)
-	testing.expect_value(t, section_init(&s, limits, backing).kind, .None)
+	testing.expect_value(t, encoder_init(&e, limits, 0, backing), nil)
+	testing.expect_value(t, decoder_init(&d, limits, 0, backing), nil)
+	testing.expect_value(t, section_init(&s, limits, backing), nil)
 	n, error := encoder_encode(&e, wire, []Field{{value = string(value)}}, false, .Without)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, block_test_decode(&d, &s, wire[:n], 8192).status, .Ready)
 	actual, ok := section_fields(&s)
 	testing.expect(t, ok)
@@ -1655,12 +1655,12 @@ block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 		integer_octets = 11,
 	}
 
-	testing.expect_value(t, encoder_init(&e, limits, 0, {}).kind, .None)
-	testing.expect_value(t, decoder_init(&d, limits, 0, {}).kind, .None)
-	testing.expect_value(t, section_init(&s, limits, {}).kind, .None)
+	testing.expect_value(t, encoder_init(&e, limits, 0, {}), nil)
+	testing.expect_value(t, decoder_init(&d, limits, 0, {}), nil)
+	testing.expect_value(t, section_init(&s, limits, {}), nil)
 	n, error = encoder_encode(&e, nil, nil, false)
 	testing.expect_value(t, n, 0)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, block_test_decode(&d, &s, nil, 0).status, .Ready)
 	encoder_destroy(&e)
 	decoder_destroy(&d)
@@ -1726,17 +1726,17 @@ block_test_reentrant_disposal :: proc(t: ^testing.T) {
 		case 0:
 			owner := new(Encoder, state.backing)
 			state.owner = owner
-			testing.expect_value(t, encoder_init(owner, DEFAULT_LIMITS, 4096, allocator).kind, .None)
+			testing.expect_value(t, encoder_init(owner, DEFAULT_LIMITS, 4096, allocator), nil)
 			encoder_destroy(owner)
 		case 1:
 			owner := new(Decoder, state.backing)
 			state.owner = owner
-			testing.expect_value(t, decoder_init(owner, DEFAULT_LIMITS, 4096, allocator).kind, .None)
+			testing.expect_value(t, decoder_init(owner, DEFAULT_LIMITS, 4096, allocator), nil)
 			decoder_destroy(owner)
 		case 2:
 			owner := new(Field_Section, state.backing)
 			state.owner = owner
-			testing.expect_value(t, section_init(owner, DEFAULT_LIMITS, allocator).kind, .None)
+			testing.expect_value(t, section_init(owner, DEFAULT_LIMITS, allocator), nil)
 			section_destroy(owner)
 		}
 
@@ -1754,9 +1754,9 @@ block_test_reentrant_disposal :: proc(t: ^testing.T) {
 hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	d: Decoder
 	s: Field_Section
-	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, decoder_init(&d, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
 	defer decoder_destroy(&d)
-	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, section_init(&s, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 	defer section_destroy(&s)
 
 	// One entry of 4000 + 0 + 32 octets whose name is 4000 octets.
@@ -1768,7 +1768,7 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	}
 	append(&first, 0x00)
 	testing.expect_value(t, block_test_decode(&d, &s, first[:]).status, .Ready)
-	testing.expect_value(t, section_reset(&s).kind, .None)
+	testing.expect_value(t, section_reset(&s), nil)
 
 	// 129 indexed fields overflow the section (discard mode), then each
 	// literal with incremental indexing names entry 62, the 4000-octet name.
@@ -1783,7 +1783,7 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	testing.expect(t, len(second) <= int(DEFAULT_LIMITS.encoded_block_bytes))
 	result := block_test_decode(&d, &s, second[:])
 	testing.expect_value(t, result.status, .Failed)
-	testing.expect_value(t, result.error.kind, .Limit_Exceeded)
+	testing.expect_value(t, result.error, .Limit_Exceeded)
 }
 
 // Fixed seed, bounded rounds: valid blocks from the encoder, then flipped,
@@ -1857,9 +1857,9 @@ hpack_block_decoder_survives_mutated_and_random_blocks :: proc(t: ^testing.T) {
 		decoder: Decoder
 		encoder: Encoder
 		section: Field_Section
-		testing.expect_value(t, decoder_init(&decoder, limits, 1024, rt.heap_allocator()).kind, Error_Kind.None)
-		testing.expect_value(t, encoder_init(&encoder, limits, 1024, rt.heap_allocator()).kind, Error_Kind.None)
-		testing.expect_value(t, section_init(&section, limits, rt.heap_allocator()).kind, Error_Kind.None)
+		testing.expect_value(t, decoder_init(&decoder, limits, 1024, rt.heap_allocator()), nil)
+		testing.expect_value(t, encoder_init(&encoder, limits, 1024, rt.heap_allocator()), nil)
+		testing.expect_value(t, section_init(&section, limits, rt.heap_allocator()), nil)
 
 		fields: [6]Field
 		count := int(fuzz_next(&state) % u64(len(fields) + 1))
@@ -1881,11 +1881,11 @@ hpack_block_decoder_survives_mutated_and_random_blocks :: proc(t: ^testing.T) {
 			wire = encoded[:noise]
 		} else {
 			size, error := encoder_encode(&encoder, encoded[:], fields[:count], fuzz_next(&state) % 2 == 0)
-			testing.expect_value(t, error.kind, Error_Kind.None)
+			testing.expect_value(t, error, nil)
 			wire = fuzz_mutate(&state, encoded[:size], mutated[:])
 		}
 
-		testing.expect_value(t, decoder_begin(&decoder, &section).kind, Error_Kind.None)
+		testing.expect_value(t, decoder_begin(&decoder, &section), nil)
 
 		at := 0
 		result: Block_Result
@@ -2606,7 +2606,7 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 	decoder: Decoder
 	encoder: Encoder
 	section: Field_Section
-	testing.expect_value(t, section_init(&section, DEFAULT_LIMITS, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, section_init(&section, DEFAULT_LIMITS, rt.heap_allocator()), nil)
 	defer section_destroy(&section)
 	defer decoder_destroy(&decoder); defer encoder_destroy(&encoder)
 
@@ -2618,20 +2618,20 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 			encoder_destroy(&encoder)
 			testing.expect_value(
 				t,
-				decoder_init(&decoder, DEFAULT_LIMITS, vector.initial, rt.heap_allocator()).kind,
-				.None,
+				decoder_init(&decoder, DEFAULT_LIMITS, vector.initial, rt.heap_allocator()),
+				nil,
 			)
 			testing.expect_value(
 				t,
-				encoder_init(&encoder, DEFAULT_LIMITS, vector.initial, rt.heap_allocator()).kind,
-				.None,
+				encoder_init(&encoder, DEFAULT_LIMITS, vector.initial, rt.heap_allocator()),
+				nil,
 			)
 		}
 
 		context.allocator = mem.panic_allocator()
 		context.temp_allocator = mem.panic_allocator()
-		testing.expect_value(t, section_reset(&section).kind, .None)
-		testing.expect_value(t, decoder_begin(&decoder, &section).kind, .None)
+		testing.expect_value(t, section_reset(&section), nil)
+		testing.expect_value(t, decoder_begin(&decoder, &section), nil)
 		// Every input byte arrives separately. Copy budget1 prevents processing
 		// that same call; subsequent token-budget1 calls must yield and progress.
 		for byte, j in vector.wire {
@@ -2639,7 +2639,7 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 			result := decoder_feed(&decoder, input[:], j == len(vector.wire) - 1, 1)
 			testing.expect_value(t, result.consumed, 1)
 			testing.expect_value(t, result.work_used, u32(1))
-			testing.expect_value(t, result.error.kind, .None)
+			testing.expect_value(t, result.error, nil)
 			testing.expect_value(t, result.status, .Yield if j == len(vector.wire) - 1 else .Need_Input)
 		}
 
@@ -2651,14 +2651,14 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 		}
 
 		testing.expect_value(t, result.status, .Ready)
-		testing.expect_value(t, result.error.kind, .None)
+		testing.expect_value(t, result.error, nil)
 		actual, ok := section_fields(&section)
 		testing.expect(t, ok)
 		block_test_fields(t, actual, vector.fields)
 		output: [512]u8
 		indexing := Indexing.Without if vector.section == "C.2.2" else Indexing.Incremental
 		size, error := encoder_encode(&encoder, output[:], vector.fields, vector.huffman, indexing)
-		testing.expect_value(t, error.kind, .None)
+		testing.expect_value(t, error, nil)
 		testing.expect(t, bytes.equal(output[:size], vector.wire), vector.section)
 	}
 }
@@ -2666,7 +2666,7 @@ hpack_rfc7541_vectors :: proc(t: ^testing.T) {
 @(test)
 hpack_encoder_find_with_dynamic_entries :: proc(t: ^testing.T) {
 	table: Table
-	testing.expect_value(t, table_init(&table, 4096, rt.heap_allocator()).kind, Error_Kind.None)
+	testing.expect_value(t, table_init(&table, 4096, rt.heap_allocator()), General_Error.None)
 	defer table_destroy(&table)
 	inserted := [?]Field {
 		{"x-a", "1", false},
@@ -2677,7 +2677,7 @@ hpack_encoder_find_with_dynamic_entries :: proc(t: ^testing.T) {
 	}
 
 	for field in inserted {
-		testing.expect_value(t, table_insert(&table, field).kind, Error_Kind.None)
+		testing.expect_value(t, table_insert(&table, field), General_Error.None)
 	}
 
 	probes := [?]Field {
@@ -2731,9 +2731,9 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 		e: Encoder
 		d: Decoder
 		s: Field_Section
-		testing.expect_value(t, encoder_init(&e, limits, capacity, rt.heap_allocator()).kind, .None)
-		testing.expect_value(t, decoder_init(&d, limits, capacity, rt.heap_allocator()).kind, .None)
-		testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()).kind, .None)
+		testing.expect_value(t, encoder_init(&e, limits, capacity, rt.heap_allocator()), nil)
+		testing.expect_value(t, decoder_init(&d, limits, capacity, rt.heap_allocator()), nil)
+		testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
 		wire: [4096]u8
 		scratch: [2][512]u8
 		fields, previous: [8]Field
@@ -2771,8 +2771,8 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 					size = 0
 				}
 
-				testing.expect_value(t, encoder_set_allowed(&e, size).kind, .None)
-				testing.expect_value(t, decoder_set_allowed(&d, size).kind, .None)
+				testing.expect_value(t, encoder_set_allowed(&e, size), nil)
+				testing.expect_value(t, decoder_set_allowed(&d, size), nil)
 			}
 
 			huffman := ring_random(&random, 2) == 0
@@ -2785,7 +2785,7 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 			// A rejected call leaves the live table untouched and the shadow stale.
 			if ring_random(&random, 6) == 0 {
 				_, error := encoder_encode(&e, nil, fields[:count], huffman, indexing)
-				testing.expect(t, error.kind == .Destination_Undersized || count == 0 && !e._pending)
+				testing.expect(t, error == .Destination_Undersized || count == 0 && !e._pending)
 			}
 
 			if indexing == .Incremental && count > 0 && !fields[0].never_indexed {
@@ -2794,12 +2794,12 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 			}
 
 			written, error := encoder_encode(&e, wire[:], fields[:count], huffman, indexing)
-			testing.expect_value(t, error.kind, .None)
+			testing.expect_value(t, error, nil)
 			result := block_test_decode(&d, &s, wire[:written], 7)
 			testing.expect_value(t, result.status, .Ready)
 			decoded, _ := section_fields(&s)
 			block_test_fields(t, decoded, fields[:count])
-			testing.expect_value(t, section_reset(&s).kind, .None)
+			testing.expect_value(t, section_reset(&s), nil)
 			previous = fields
 			same := e._table._count == d._table._count && e._table._logical == d._table._logical
 			same &&= e._table._maximum == d._table._maximum && e._shadow._count == e._table._count

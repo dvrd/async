@@ -1173,7 +1173,7 @@ promise_send :: proc(
 		options.use_huffman,
 		options.indexing,
 	)
-	if error.kind != .None {
+	if error != nil {
 		return {}, send_encoding_error(error), cleanup
 	}
 	wire_len := promise_frame(storage, encoded, parent.stream_id, id, s._peer.max_frame_size)

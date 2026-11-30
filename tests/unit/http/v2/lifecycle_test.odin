@@ -27,8 +27,8 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	_, _, full := detached_pool_headers_acquire(pool, lifetime)
 	testing.expect(t, full.kind != .None)
 	decoder: hpack.Decoder
-	assert(hpack.decoder_init(&decoder, limits, 4096, resources_allocator(&resources)).kind == .None)
-	assert(hpack.decoder_begin(&decoder, section).kind == .None)
+	assert(hpack.decoder_init(&decoder, limits, 4096, resources_allocator(&resources)) == nil)
+	assert(hpack.decoder_begin(&decoder, section) == nil)
 	// Busy sections cannot be destroyed underneath the active decoder.
 	testing.expect(t, headers_owner_destroy(&header).kind != .None)
 	wire := [3]u8{0x82, 0x86, 0x84}

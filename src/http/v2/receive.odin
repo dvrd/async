@@ -2268,8 +2268,8 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				}
 
 				if tx.preview.header_table_size_changed {
-					if hpack.decoder_set_allowed(&s._decoder, tx.preview.min_header_table_size).kind != .None ||
-					   hpack.decoder_set_allowed(&s._decoder, tx.preview.next.header_table_size).kind != .None {
+					if hpack.decoder_set_allowed(&s._decoder, tx.preview.min_header_table_size) != nil ||
+					   hpack.decoder_set_allowed(&s._decoder, tx.preview.next.header_table_size) != nil {
 						result.error = control_internal_error(); return result
 					}
 				}
@@ -2301,13 +2301,13 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			if tx.preview.header_table_size_changed {
 				target := u32(s._config.limits.hpack_table_bytes)
 				if error := hpack.encoder_set_allowed(&s._encoder, min(target, tx.preview.min_header_table_size));
-				   error.kind != .None {
+				   error != nil {
 					result.error = control_internal_error()
 					return result
 				}
 
 				if error := hpack.encoder_set_allowed(&s._encoder, min(target, tx.preview.next.header_table_size));
-				   error.kind != .None {
+				   error != nil {
 					result.error = control_internal_error()
 					return result
 				}

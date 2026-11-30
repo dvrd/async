@@ -1923,7 +1923,7 @@ detached_pool_create :: proc(
 	   data_byte_limit > MAX_LOCAL_BYTES {
 		return nil, {kind = .Invalid_Config}
 	}
-	if error := hpack.limits_validate(limits); error.kind != .None {
+	if error := hpack.limits_validate(limits); error != nil {
 		return nil, {kind = .Invalid_Config}
 	}
 	temporary: Resources
@@ -2086,7 +2086,7 @@ detached_pool_headers_acquire :: proc(
 			// First use of this slot: its storage, outside the pool's lock.
 			// The slot is Owned, so no one else touches it meanwhile.
 			if failure := hpack.section_init(section, pool._header_limits, pool._resources._allocator);
-			   failure.kind != .None {
+			   failure != nil {
 				sync.mutex_lock(&pool._mu)
 				slot.lifetime = nil
 				slot.state = .Free
@@ -2097,7 +2097,7 @@ detached_pool_headers_acquire :: proc(
 				stream_lifetime_release(&retained)
 				reference := pool
 				detached_pool_release(&reference)
-				return {}, nil, {kind = .Allocation_Failed, allocation = failure.allocation}
+				return {}, nil, {kind = .Allocation_Failed, allocation = failure.(mem.Allocator_Error) or_else .None}
 			}
 		}
 		return owner, section, {}
@@ -2143,7 +2143,7 @@ headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
 	section, lifetime := &slot.section, slot.lifetime
 	sync.mutex_unlock(&pool._mu)
 
-	if error := hpack.section_reset(section); error.kind != .None {
+	if error := hpack.section_reset(section); error != nil {
 		sync.mutex_lock(&pool._mu)
 		slot.state = .Owned
 		sync.mutex_unlock(&pool._mu)

@@ -179,10 +179,10 @@ h2_api_contract :: proc(t: ^testing.T) {
 	limits.hpack_table_bytes = int(hpack.MAX_TABLE_BYTES) + 1
 	testing.expect_value(t, limits_validate(limits).kind, .Invalid_Config)
 	hp := hpack.DEFAULT_LIMITS
-	testing.expect_value(t, hpack.limits_validate(hp).kind, .None)
+	testing.expect_value(t, hpack.limits_validate(hp), nil)
 	hp.table_bytes, hp.fields, hp.string_bytes = 0, 0, 0
 	hp.encoded_block_bytes, hp.decoded_field_bytes = 0, 0
-	testing.expect_value(t, hpack.limits_validate(hp).kind, .None)
+	testing.expect_value(t, hpack.limits_validate(hp), nil)
 
 	for dimension in 0 ..< 6 {
 		hp = hpack.DEFAULT_LIMITS
@@ -202,12 +202,12 @@ h2_api_contract :: proc(t: ^testing.T) {
 			hp.integer_octets = hpack.MAX_INTEGER_OCTETS + 1
 		}
 
-		testing.expect_value(t, hpack.limits_validate(hp).kind, .Invalid_Config)
+		testing.expect_value(t, hpack.limits_validate(hp), .Invalid_Config)
 	}
 
 	hp = hpack.DEFAULT_LIMITS
 	hp.integer_octets = 0
-	testing.expect_value(t, hpack.limits_validate(hp).kind, .Invalid_Config)
+	testing.expect_value(t, hpack.limits_validate(hp), .Invalid_Config)
 }
 
 @(private = "file")
@@ -478,14 +478,14 @@ foundation_promise_take :: proc(a: mem.Allocator, track: ^mem.Tracking_Allocator
 	owner, section, he := detached_pool_headers_acquire(pool, child)
 	assert(he.kind == .None)
 	decoder: hpack.Decoder
-	assert(hpack.decoder_init(&decoder, limits, 0, a).kind == .None)
-	assert(hpack.decoder_begin(&decoder, section).kind == .None)
+	assert(hpack.decoder_init(&decoder, limits, 0, a) == nil)
+	assert(hpack.decoder_begin(&decoder, section) == nil)
 	block := [6]u8{0x82, 0x87, 0x84, 0x01, 0x01, 'a'}
 	at := 0
 
 	for _ in 0 ..< 32 {
 		r := hpack.decoder_feed(&decoder, block[at:], true, 8)
-		assert(r.error.kind == .None)
+		assert(r.error == nil)
 		at += r.consumed
 
 		if r.status == .Ready {

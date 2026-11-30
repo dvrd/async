@@ -1,6 +1,7 @@
 package http2
 
 import "core:bytes"
+import "core:mem"
 import "shared:async/http/hpack"
 
 // Pure RFC9113 envelope decoding. Caller checks error before status. Nothing is
@@ -747,7 +748,7 @@ continuation_begin :: proc(s: ^Connection_State, input: ^Header_Block_Input) -> 
 		return {status = .Ready, error = error}
 	}
 
-	if failure := hpack.decoder_begin(&s._decoder, section); failure.kind != .None {
+	if failure := hpack.decoder_begin(&s._decoder, section); failure != nil {
 		lifecycle_defer_headers(s, &owner)
 		return {status = .Ready, error = continuation_hpack_error(failure)}
 	}
@@ -1122,14 +1123,14 @@ continuation_abort :: proc(s: ^Connection_State) {
 }
 @(private)
 continuation_hpack_error :: proc(error: hpack.Error) -> Error {
-	if error.kind == .Limit_Exceeded || error.kind == .Destination_Undersized {
+	if error == .Limit_Exceeded || error == .Destination_Undersized {
 		return flow_peer_error(.Enhance_Your_Calm, 0)
 	}
 
 	// A truncated peer integer/string at END_HEADERS is normalized by the
 	// committed HPACK decoder from Need_Input to Invalid_Input. It is a wire
 	// compression failure here, not a local configuration error.
-	if error.kind == .Invalid_Config || error.kind == .Allocation_Failed {
+	if _, allocation := error.(mem.Allocator_Error); allocation || error == .Invalid_Config {
 		return control_internal_error()
 	}
 

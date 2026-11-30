@@ -229,11 +229,11 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	limits.fields = u32(config.limits.header_fields)
 	limits.string_bytes = min(u32(config.limits.header_list_bytes), hpack.MAX_STRING_BYTES)
 
-	if error := hpack.encoder_init(&s._encoder, limits, INITIAL_HEADER_TABLE_SIZE, allocator); error.kind != .None {
+	if error := hpack.encoder_init(&s._encoder, limits, INITIAL_HEADER_TABLE_SIZE, allocator); error != nil {
 		return connection_hpack_error(error)
 	}
 
-	if error := hpack.decoder_init(&s._decoder, limits, INITIAL_HEADER_TABLE_SIZE, allocator); error.kind != .None {
+	if error := hpack.decoder_init(&s._decoder, limits, INITIAL_HEADER_TABLE_SIZE, allocator); error != nil {
 		return connection_hpack_error(error)
 	}
 
@@ -243,7 +243,7 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	// the encoder is still limited by RFC9113's initial4096 allowance.
 	initial_choice := min(u32(config.limits.hpack_table_bytes), INITIAL_HEADER_TABLE_SIZE)
 
-	if error := hpack.encoder_set_allowed(&s._encoder, initial_choice); error.kind != .None {
+	if error := hpack.encoder_set_allowed(&s._encoder, initial_choice); error != nil {
 		return connection_hpack_error(error)
 	}
 
@@ -503,11 +503,11 @@ connection_valid :: proc(c: ^Connection) -> bool {
 	return c != nil && c._self == c && c._state != nil
 }
 connection_hpack_error :: proc(error: hpack.Error) -> Error {
-	if error.kind == .Allocation_Failed {
-		return {kind = .Allocation_Failed, allocation = error.allocation}
+	if allocation, failed := error.(mem.Allocator_Error); failed {
+		return {kind = .Allocation_Failed, allocation = allocation}
 	}
 
-	if error.kind == .Invalid_Config {
+	if error == .Invalid_Config {
 		return {kind = .Invalid_Config}
 	}
 

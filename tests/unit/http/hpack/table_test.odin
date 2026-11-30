@@ -29,7 +29,7 @@ find_reference :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 @(test)
 hpack_static_find_matches_linear_scan :: proc(t: ^testing.T) {
 	empty: Table
-	testing.expect_value(t, table_init(&empty, 0, {}).kind, Error_Kind.None)
+	testing.expect_value(t, table_init(&empty, 0, {}), nil)
 	defer table_destroy(&empty)
 	values := [?]string{"", "GET", "POST", "/", "/index.html", "http", "https", "200", "204", "206", "304", "400", "404", "500", "gzip, deflate", "gzip", "x"}
 
@@ -78,7 +78,7 @@ table_test_view :: proc(table: ^Table) -> Table_Stats {
 
 table_test_static_and_rfc :: proc(t: ^testing.T) {
 	static: Table
-	testing.expect_value(t, table_init(&static, 0, {}).kind, .None)
+	testing.expect_value(t, table_init(&static, 0, {}), nil)
 	defer table_destroy(&static)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
@@ -143,7 +143,7 @@ table_test_static_and_rfc :: proc(t: ^testing.T) {
 	}
 
 	table: Table
-	testing.expect_value(t, table_init(&table, 4096, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, table_init(&table, 4096, rt.heap_allocator()), nil)
 	defer table_destroy(&table)
 	// RFC7541 C.3.1–C.3.3 decoded dynamic table states, not self-roundtrips.
 	for sample in ([]struct {
@@ -154,7 +154,7 @@ table_test_static_and_rfc :: proc(t: ^testing.T) {
 			{{name = "cache-control", value = "no-cache"}, 110},
 			{{name = "custom-key", value = "custom-value"}, 164},
 		}) {
-		testing.expect_value(t, table_insert(&table, sample.field).kind, .None)
+		testing.expect_value(t, table_insert(&table, sample.field), nil)
 		testing.expect_value(t, table_test_view(&table).logical_bytes, sample.size)
 	}
 
@@ -168,18 +168,18 @@ table_test_static_and_rfc :: proc(t: ^testing.T) {
 
 table_test_alias_and_limits :: proc(t: ^testing.T) {
 	table: Table
-	testing.expect_value(t, table_init(&table, 100, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, table_init(&table, 100, rt.heap_allocator()), nil)
 	defer table_destroy(&table)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
 	scratch: [64]u8
-	testing.expect_value(t, table_insert(&table, {name = "x", value = "old"}).kind, .None)
-	testing.expect_value(t, table_insert(&table, {name = "longername", value = "keep"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "x", value = "old"}), nil)
+	testing.expect_value(t, table_insert(&table, {name = "longername", value = "keep"}), nil)
 	old, found := table_get(&table, 63, scratch[:])
 	testing.expect(t, found)
 	// A read field is a copy: it stays valid while its own entry is evicted by
 	// the insertion that uses it as source.
-	testing.expect_value(t, table_insert(&table, {name = old.name, value = "new-value"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = old.name, value = "new-value"}), nil)
 	testing.expect_value(t, old.name, "x")
 	testing.expect_value(t, old.value, "old")
 	table_test_field(t, &table, 62, "x", "new-value")
@@ -195,7 +195,7 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 			{name = "n", value = string(table._storage[len(table._storage) - 1:])},
 			{name = "large", value = string(table._storage)},
 		}) {
-		testing.expect_value(t, table_insert(&table, field).kind, .Overlapping_Buffers)
+		testing.expect_value(t, table_insert(&table, field), .Overlapping_Buffers)
 		testing.expect_value(t, table_test_view(&table), before)
 	}
 
@@ -223,26 +223,26 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 	testing.expect(t, !sized)
 	_, _, sized = table_sizes(&table, 0)
 	testing.expect(t, !sized)
-	testing.expect_value(t, table_set_allowed(&table, 0).kind, .None)
+	testing.expect_value(t, table_set_allowed(&table, 0), nil)
 	pending := table_test_view(&table)
 	testing.expect_value(t, pending.max_bytes, before.max_bytes)
 	testing.expect_value(t, pending.logical_bytes, before.logical_bytes)
 	testing.expect_value(t, pending.allowed_bytes, u32(0))
 	table_test_field(t, &table, 62, "x", "new-value")
-	testing.expect_value(t, table_set_max(&table, 1).kind, .Invalid_Table_Update)
+	testing.expect_value(t, table_set_max(&table, 1), .Invalid_Table_Update)
 	testing.expect_value(t, table_test_view(&table), pending)
-	testing.expect_value(t, table_set_max(&table, 0).kind, .None)
+	testing.expect_value(t, table_set_max(&table, 0), nil)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(0))
 	testing.expect_value(t, table_test_view(&table).reserved_bytes, before.reserved_bytes)
-	testing.expect_value(t, table_set_allowed(&table, 101).kind, .Invalid_Table_Update)
-	testing.expect_value(t, table_set_allowed(&table, 100).kind, .None)
-	testing.expect_value(t, table_set_max(&table, 100).kind, .None)
+	testing.expect_value(t, table_set_allowed(&table, 101), .Invalid_Table_Update)
+	testing.expect_value(t, table_set_allowed(&table, 100), nil)
+	testing.expect_value(t, table_set_max(&table, 100), nil)
 	// A copied field can replace the very entry it was read from.
-	testing.expect_value(t, table_insert(&table, {name = "self", value = "bytes"}).kind, .None)
-	testing.expect_value(t, table_set_max(&table, 41).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "self", value = "bytes"}), nil)
+	testing.expect_value(t, table_set_max(&table, 41), nil)
 	self, exists := table_get(&table, 62, scratch[:])
 	testing.expect(t, exists)
-	testing.expect_value(t, table_insert(&table, self).kind, .None)
+	testing.expect_value(t, table_insert(&table, self), nil)
 	table_test_field(t, &table, 62, "self", "bytes")
 	testing.expect_value(t, table_test_view(&table).entries, 1)
 }
@@ -250,33 +250,33 @@ table_test_alias_and_limits :: proc(t: ^testing.T) {
 table_test_zero_oversize_and_policy :: proc(t: ^testing.T) {
 	for capacity in ([4]u32{0, 1, 31, 32}) {
 		table: Table
-		testing.expect_value(t, table_init(&table, capacity, rt.heap_allocator()).kind, .None)
-		testing.expect_value(t, table_insert(&table, {}).kind, .None)
+		testing.expect_value(t, table_init(&table, capacity, rt.heap_allocator()), nil)
+		testing.expect_value(t, table_insert(&table, {}), nil)
 		testing.expect_value(t, table_test_view(&table).entries, 1 if capacity == 32 else 0)
 		table_destroy(&table)
 		table_destroy(&table)
 	}
 
 	table: Table
-	testing.expect_value(t, table_init(&table, 128, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, table_init(&table, 128, rt.heap_allocator()), nil)
 	defer table_destroy(&table)
 	name := [3]u8{'a', 0, 0xff}
 	value := [3]u8{'x', 0, 'y'}
-	testing.expect_value(t, table_insert(&table, {name = string(name[:]), value = string(value[:])}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = string(name[:]), value = string(value[:])}), nil)
 	name, value = {}, {}
 	table_test_field(t, &table, 62, "a\x00\xff", "x\x00y")
 	before := table_test_view(&table)
 	testing.expect_value(
 		t,
-		table_insert(&table, {name = "authorization", value = "never-cache", never_indexed = true}).kind,
+		table_insert(&table, {name = "authorization", value = "never-cache", never_indexed = true}),
 		.Invalid_Input,
 	)
 	testing.expect_value(t, table_test_view(&table), before)
 	large: [200]u8
-	testing.expect_value(t, table_insert(&table, {name = "large", value = string(large[:])}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "large", value = string(large[:])}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
 	testing.expect_value(t, table_test_view(&table).reserved_bytes, before.reserved_bytes)
-	testing.expect_value(t, table_insert(&table, {name = "recovered", value = "yes"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "recovered", value = "yes"}), nil)
 	table_test_field(t, &table, 62, "recovered", "yes")
 }
 
@@ -327,20 +327,19 @@ table_test_failure_and_owner :: proc(t: ^testing.T) {
 
 		table: Table
 		error := table_init(&table, 128, allocator)
-		testing.expect_value(t, error.kind, .Allocation_Failed)
-		testing.expect_value(t, error.allocation, mem.Allocator_Error.Out_Of_Memory)
+		testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect(t, table._self == nil && table._storage == nil && table._entries == nil)
 		testing.expect_value(t, fail.frees, fail_at - 1)
 		fail.fail_at = 0
-		testing.expect_value(t, table_init(&table, 128, allocator).kind, .None)
+		testing.expect_value(t, table_init(&table, 128, allocator), nil)
 		testing.expect_value(t, table_test_view(&table).reserved_bytes, u64(track.current_memory_allocated))
-		testing.expect_value(t, table_insert(&table, {name = "owned", value = "heap"}).kind, .None)
+		testing.expect_value(t, table_insert(&table, {name = "owned", value = "heap"}), nil)
 		before := table_test_view(&table)
-		testing.expect_value(t, table_init(&table, 64, allocator).kind, .Invalid_Input)
+		testing.expect_value(t, table_init(&table, 64, allocator), .Invalid_Input)
 		testing.expect_value(t, table_test_view(&table), before)
 		copied := table
-		testing.expect_value(t, table_insert(&copied, {name = "alias"}).kind, .Invalid_Input)
+		testing.expect_value(t, table_insert(&copied, {name = "alias"}), .Invalid_Input)
 		table_destroy(&copied)
 		testing.expect_value(t, table_test_view(&table), before)
 		table_test_field(t, &table, 62, "owned", "heap")
@@ -355,12 +354,12 @@ table_test_failure_and_owner :: proc(t: ^testing.T) {
 	}
 
 	table: Table
-	testing.expect_value(t, table_init(&table, MAX_TABLE_BYTES + 1, {}).kind, .Invalid_Config)
-	testing.expect_value(t, table_init(&table, 1, {}).kind, .Invalid_Config)
-	testing.expect_value(t, table_init(nil, 0, {}).kind, .Invalid_Input)
-	testing.expect_value(t, table_set_allowed(nil, 0).kind, .Invalid_Input)
-	testing.expect_value(t, table_set_max(nil, 0).kind, .Invalid_Input)
-	testing.expect_value(t, table_insert(nil, {}).kind, .Invalid_Input)
+	testing.expect_value(t, table_init(&table, MAX_TABLE_BYTES + 1, {}), .Invalid_Config)
+	testing.expect_value(t, table_init(&table, 1, {}), .Invalid_Config)
+	testing.expect_value(t, table_init(nil, 0, {}), .Invalid_Input)
+	testing.expect_value(t, table_set_allowed(nil, 0), .Invalid_Input)
+	testing.expect_value(t, table_set_max(nil, 0), .Invalid_Input)
+	testing.expect_value(t, table_insert(nil, {}), .Invalid_Input)
 	scratch: [16]u8
 	_, nil_get := table_get(nil, 1, scratch[:])
 	testing.expect(t, !nil_get)
@@ -473,8 +472,7 @@ table_test_unpublished_grants :: proc(t: ^testing.T) {
 
 			table: Table
 			error := table_init(&table, 128, {procedure = table_test_grant_allocator, data = &grant})
-			testing.expect_value(t, error.kind, .Allocation_Failed)
-			testing.expect_value(t, error.allocation, mem.Allocator_Error.Out_Of_Memory)
+			testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 			_, published := table_stats(&table)
 			testing.expect(t, !published)
 			// Inspect BEFORE fixture cleanup; freeing afterward cannot hide leak.
@@ -508,15 +506,15 @@ table_test_arena_and_maximum :: proc(t: ^testing.T) {
 		out_band_size = 2048,
 	)
 	table: Table
-	testing.expect_value(t, table_init(&table, 512, mem.dynamic_arena_allocator(&arena)).kind, .None)
+	testing.expect_value(t, table_init(&table, 512, mem.dynamic_arena_allocator(&arena)), nil)
 	physical, allocations := track.current_memory_allocated, track.total_allocation_count
 	previous := context
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
 
 	for index in 0 ..< 20000 {
-		testing.expect_value(t, table_set_max(&table, u32(32 + index % 481)).kind, .None)
-		testing.expect_value(t, table_insert(&table, {name = "entry", value = "bounded-physical-storage"}).kind, .None)
+		testing.expect_value(t, table_set_max(&table, u32(32 + index % 481)), nil)
+		testing.expect_value(t, table_insert(&table, {name = "entry", value = "bounded-physical-storage"}), nil)
 	}
 
 	context = previous
@@ -533,19 +531,19 @@ table_test_arena_and_maximum :: proc(t: ^testing.T) {
 		b = u8(i % 251)
 	}
 
-	testing.expect_value(t, table_init(&table, MAX_TABLE_BYTES, backing).kind, .None)
+	testing.expect_value(t, table_init(&table, MAX_TABLE_BYTES, backing), nil)
 	before := table_test_view(&table)
-	testing.expect_value(t, table_insert(&table, {value = string(value)}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {value = string(value)}), nil)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, MAX_TABLE_BYTES)
 	copied := make([]u8, len(value), backing)
 	full, found := table_get(&table, 62, copied)
 	testing.expect(t, found)
 	testing.expect_value(t, full.value, string(value))
-	testing.expect_value(t, table_insert(&table, full).kind, .None)
+	testing.expect_value(t, table_insert(&table, full), nil)
 	delete(copied, backing)
 	testing.expect_value(t, table_test_view(&table).entries, 1)
 	testing.expect_value(t, table_test_view(&table).reserved_bytes, before.reserved_bytes)
-	testing.expect_value(t, table_insert(&table, {}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {}), nil)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(32))
 	table_destroy(&table)
 	delete(value, backing)
@@ -593,10 +591,10 @@ table_test_reentrant_physical_destroy :: proc(t: ^testing.T) {
 	state.owner = new(Table, rt.heap_allocator())
 	testing.expect_value(
 		t,
-		table_init(state.owner, 128, {procedure = table_test_reentrant_allocator, data = &state}).kind,
-		.None,
+		table_init(state.owner, 128, {procedure = table_test_reentrant_allocator, data = &state}),
+		nil,
 	)
-	testing.expect_value(t, table_insert(state.owner, {name = "owned", value = "storage"}).kind, .None)
+	testing.expect_value(t, table_insert(state.owner, {name = "owned", value = "storage"}), nil)
 	table_destroy(state.owner)
 	testing.expect(t, state.released && state.owner == nil)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -730,7 +728,7 @@ hpack_table_ring_matches_reference_on_random_sequences :: proc(t: ^testing.T) {
 	for capacity in ([?]u32{0, 31, 32, 33, 64, 95, 96, 100, 257, 1024, 4096}) {
 		table: Table
 		model: Ring_Model
-		testing.expect_value(t, table_init(&table, capacity, rt.heap_allocator()).kind, .None)
+		testing.expect_value(t, table_init(&table, capacity, rt.heap_allocator()), nil)
 		model.maximum = capacity
 		reserved, _ := table_stats(&table)
 		testing.expect_value(t, reserved.storage_bytes, u64(capacity))
@@ -746,11 +744,11 @@ hpack_table_ring_matches_reference_on_random_sequences :: proc(t: ^testing.T) {
 					maximum = 0
 				}
 
-				testing.expect_value(t, table_set_max(&table, maximum).kind, .None)
+				testing.expect_value(t, table_set_max(&table, maximum), nil)
 				model.maximum = maximum
 				ring_model_evict(&model, maximum)
 			case choice < 10:
-				testing.expect_value(t, table_set_max(&table, capacity).kind, .None)
+				testing.expect_value(t, table_set_max(&table, capacity), nil)
 				model.maximum = capacity
 			case:
 				// Few distinct names so they collide, values up to and past the table.
@@ -768,7 +766,7 @@ hpack_table_ring_matches_reference_on_random_sequences :: proc(t: ^testing.T) {
 					value = string(pool[value_at:value_at + value_size]),
 				}
 
-				testing.expect_value(t, table_insert(&table, field).kind, .None)
+				testing.expect_value(t, table_insert(&table, field), nil)
 				ring_model_insert(&model, field)
 				probe := Field {
 					name  = field.name,
@@ -816,22 +814,22 @@ ring_test_field :: proc(t: ^testing.T, table: ^Table, index: u64, name, value: s
 @(test)
 hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	table: Table
-	testing.expect_value(t, table_init(&table, 128, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, table_init(&table, 128, rt.heap_allocator()), nil)
 	defer table_destroy(&table)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
 	// 3 entries of 10 octets (42 each) fit; the fourth evicts the first.
-	testing.expect_value(t, table_insert(&table, {name = "aaaa", value = "AAAAAA"}).kind, .None)
-	testing.expect_value(t, table_insert(&table, {name = "bbbb", value = "BBBBBB"}).kind, .None)
-	testing.expect_value(t, table_insert(&table, {name = "cccc", value = "CCCCCC"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "aaaa", value = "AAAAAA"}), nil)
+	testing.expect_value(t, table_insert(&table, {name = "bbbb", value = "BBBBBB"}), nil)
+	testing.expect_value(t, table_insert(&table, {name = "cccc", value = "CCCCCC"}), nil)
 	testing.expect_value(t, table._tail, 30)
 	// 120 octets written before this one: the value crosses the end.
 	for _ in 0 ..< 9 {
-		testing.expect_value(t, table_insert(&table, {name = "dddd", value = "DDDDDD"}).kind, .None)
+		testing.expect_value(t, table_insert(&table, {name = "dddd", value = "DDDDDD"}), nil)
 	}
 
 	testing.expect_value(t, table._tail, 120)
-	testing.expect_value(t, table_insert(&table, {name = "eeee", value = "EEEEEE"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "eeee", value = "EEEEEE"}), nil)
 	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{120, 4, 6})
 	testing.expect_value(t, table._tail, 2)
 	testing.expect_value(t, string(table._storage[120:]), "eeeeEEEE")
@@ -846,20 +844,20 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	full, name = table_find(&table, {name = "eeee", value = "EEEEFE"})
 	testing.expect(t, full == 0 && name == 62)
 	// A value that ends exactly at the end leaves the next entry at offset 0.
-	testing.expect_value(t, table_set_max(&table, 0).kind, .None)
+	testing.expect_value(t, table_set_max(&table, 0), nil)
 	testing.expect_value(t, table._tail, 0)
-	testing.expect_value(t, table_set_max(&table, 128).kind, .None)
+	testing.expect_value(t, table_set_max(&table, 128), nil)
 
 	for _ in 0 ..< 63 {
-		testing.expect_value(t, table_insert(&table, {name = "f", value = "F"}).kind, .None)
+		testing.expect_value(t, table_insert(&table, {name = "f", value = "F"}), nil)
 	}
 
 	testing.expect_value(t, table._tail, 126)
-	testing.expect_value(t, table_insert(&table, {name = "h", value = "H"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "h", value = "H"}), nil)
 	testing.expect_value(t, table._tail, 0)
 	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{126, 1, 1})
 	ring_test_field(t, &table, 62, "h", "H")
-	testing.expect_value(t, table_insert(&table, {}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {}), nil)
 	testing.expect_value(t, table._entries[table_slot(&table, 0)], Table_Entry{0, 0, 0})
 	ring_test_field(t, &table, 62, "", "")
 	ring_test_field(t, &table, 63, "h", "H")
@@ -869,11 +867,11 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 	testing.expect(t, full == 63 && name == 63)
 	// Once more round to 126: now the name itself is split 2+2.
 	for _ in 0 ..< 63 {
-		testing.expect_value(t, table_insert(&table, {name = "f", value = "F"}).kind, .None)
+		testing.expect_value(t, table_insert(&table, {name = "f", value = "F"}), nil)
 	}
 
 	testing.expect_value(t, table._tail, 126)
-	testing.expect_value(t, table_insert(&table, {name = "gggg", value = "GGGGGG"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "gggg", value = "GGGGGG"}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 3)
 	testing.expect_value(t, string(table._storage[126:]), "gg")
 	testing.expect_value(t, string(table._storage[:8]), "ggGGGGGG")
@@ -894,7 +892,7 @@ hpack_table_ring_wraps_names_and_values :: proc(t: ^testing.T) {
 @(test)
 hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
 	table: Table
-	testing.expect_value(t, table_init(&table, 200, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, table_init(&table, 200, rt.heap_allocator()), nil)
 	defer table_destroy(&table)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
@@ -902,23 +900,23 @@ hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
 	testing.expect_value(t, reserved, u64(200 + 6 * size_of(Table_Entry)))
 
 	for name in ([4]string{"one", "two", "three", "four"}) {
-		testing.expect_value(t, table_insert(&table, {name = name, value = "value"}).kind, .None)
+		testing.expect_value(t, table_insert(&table, {name = name, value = "value"}), nil)
 	}
 
 	// 40+40+42+41: all four live.
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(163))
 	// Smaller: only the oldest entries leave, newest keep their indices.
-	testing.expect_value(t, table_set_max(&table, 83).kind, .None)
+	testing.expect_value(t, table_set_max(&table, 83), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 2)
 	ring_test_field(t, &table, 62, "four", "value")
 	ring_test_field(t, &table, 63, "three", "value")
 	// An insertion under the smaller size evicts down to what still fits.
-	testing.expect_value(t, table_insert(&table, {name = "five", value = "value"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "five", value = "value"}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 2)
 	ring_test_field(t, &table, 62, "five", "value")
 	ring_test_field(t, &table, 63, "four", "value")
 	// To zero: empty, both rings rewind, nothing is found, nothing can enter.
-	testing.expect_value(t, table_set_max(&table, 0).kind, .None)
+	testing.expect_value(t, table_set_max(&table, 0), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(0))
 	testing.expect(t, table._tail == 0 && table._oldest == 0 && table._used == 0)
@@ -927,28 +925,28 @@ hpack_table_ring_eviction_and_size_updates :: proc(t: ^testing.T) {
 	testing.expect(t, !found)
 	full, name := table_find(&table, {name = "five", value = "value"})
 	testing.expect(t, full == 0 && name == 0)
-	testing.expect_value(t, table_insert(&table, {}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
 	// Eviction to empty by insertion: one entry that needs the whole table.
-	testing.expect_value(t, table_set_max(&table, 200).kind, .None)
-	testing.expect_value(t, table_insert(&table, {name = "a", value = "1"}).kind, .None)
-	testing.expect_value(t, table_insert(&table, {name = "b", value = "2"}).kind, .None)
+	testing.expect_value(t, table_set_max(&table, 200), nil)
+	testing.expect_value(t, table_insert(&table, {name = "a", value = "1"}), nil)
+	testing.expect_value(t, table_insert(&table, {name = "b", value = "2"}), nil)
 	whole: [168]u8
-	testing.expect_value(t, table_insert(&table, {value = string(whole[:])}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {value = string(whole[:])}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 1)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(200))
 	testing.expect_value(t, table._entries[table._oldest].offset, u32(0))
 	// One octet more than the table: empties it and succeeds (RFC7541 4.4).
 	larger: [169]u8
-	testing.expect_value(t, table_insert(&table, {value = string(larger[:])}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {value = string(larger[:])}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
-	testing.expect_value(t, table_insert(&table, {name = "after", value = "empty"}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "after", value = "empty"}), nil)
 	ring_test_field(t, &table, 62, "after", "empty")
 	// Larger than the current size but not than the reserve: same outcome.
-	testing.expect_value(t, table_set_max(&table, 64).kind, .None)
-	testing.expect_value(t, table_insert(&table, {name = "name", value = string(whole[:29])}).kind, .None)
+	testing.expect_value(t, table_set_max(&table, 64), nil)
+	testing.expect_value(t, table_insert(&table, {name = "name", value = string(whole[:29])}), nil)
 	testing.expect_value(t, table_test_view(&table).entries, 0)
-	testing.expect_value(t, table_insert(&table, {name = "name", value = string(whole[:28])}).kind, .None)
+	testing.expect_value(t, table_insert(&table, {name = "name", value = string(whole[:28])}), nil)
 	testing.expect_value(t, table_test_view(&table).logical_bytes, u32(64))
 	testing.expect_value(t, table_test_view(&table).reserved_bytes, reserved)
 }

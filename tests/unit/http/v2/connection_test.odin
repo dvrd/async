@@ -71,10 +71,10 @@ h2_initial_encoder_peer_limit :: proc(t: ^testing.T) {
 	// encoder allowance before any peer SETTINGS has arrived.
 	wire: [32]u8
 	count, error := hpack.encoder_encode(&connection._state._encoder, wire[:], nil)
-	assert(error.kind == .None)
+	assert(error == nil)
 	section: hpack.Field_Section
-	assert(hpack.section_init(&section, hpack.DEFAULT_LIMITS, rt.heap_allocator()).kind == .None)
-	assert(hpack.decoder_begin(&connection._state._decoder, &section).kind == .None)
+	assert(hpack.section_init(&section, hpack.DEFAULT_LIMITS, rt.heap_allocator()) == nil)
+	assert(hpack.decoder_begin(&connection._state._decoder, &section) == nil)
 	result := hpack.decoder_feed(&connection._state._decoder, wire[:count], true, 128)
 	testing.expect_value(t, result.status, .Ready)
 	hpack.section_destroy(&section)

@@ -2159,9 +2159,10 @@ qpack_critical_stream :: proc(class: Stream_Class) -> bool {
 #assert(hpack.MAX_STRING_BYTES == MAX_STRING_BYTES && hpack.MAX_ENCODED_BLOCK_BYTES == MAX_ENCODED_BLOCK_BYTES)
 
 huffman_error :: proc(error: hpack.Error) -> Error {
-	#partial switch error.kind {
-	case .None:
+	if error == nil {
 		return {}
+	}
+	#partial switch error.(hpack.General_Error) or_else .None {
 	case .Invalid_Config:
 		return {kind = .Invalid_Config}
 	case .Limit_Exceeded:
@@ -2180,9 +2181,10 @@ huffman_error :: proc(error: hpack.Error) -> Error {
 // hpack codec runs. max_octets bounds the encoding length, including the first
 // byte. Wire bytes are those of hpack.integer_*; only the error mapping is local.
 integer_error :: proc(error: hpack.Error) -> Error {
-	#partial switch error.kind {
-	case .None:
+	if error == nil {
 		return {}
+	}
+	#partial switch error.(hpack.General_Error) or_else .None {
 	case .Need_Input:
 		return {kind = .Need_Input}
 	case .Invalid_Config:
@@ -2293,7 +2295,7 @@ string_parse_valid :: proc(
 	if huffman {
 		size, validation := hpack.huffman_decoded_size(payload, limits.max_string_bytes)
 
-		if validation.kind != .None {
+		if validation != nil {
 			return nil, false, 0, 0, huffman_error(validation)
 		}
 
@@ -2333,7 +2335,7 @@ string_decode_valid :: proc(
 	if huffman {
 		_, wrote := hpack.huffman_decode(dst[:plain], payload, limits.max_string_bytes)
 
-		if wrote.kind != .None {
+		if wrote != nil {
 			return "", 0, huffman_error(wrote)
 		}
 	} else {
@@ -2360,7 +2362,7 @@ string_plan :: proc(
 	if huffman {
 		size, encoded := hpack.huffman_encoded_size(src, limits.max_string_bytes)
 
-		if encoded.kind != .None {
+		if encoded != nil {
 			return 0, 0, huffman_error(encoded)
 		}
 
@@ -2434,7 +2436,7 @@ string_encode_valid :: proc(
 	if huffman {
 		_, body := hpack.huffman_encode(dst[prefix:total], src, limits.max_string_bytes)
 
-		if body.kind != .None {
+		if body != nil {
 			return 0, huffman_error(body)
 		}
 	} else if payload > 0 {

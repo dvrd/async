@@ -410,7 +410,7 @@ send_header_group :: proc(
 		options.use_huffman,
 		options.indexing,
 	)
-	if error.kind != .None {
+	if error != nil {
 		return {}, send_encoding_error(error)
 	}
 	wire_size := output_headers_frame(storage, encoded, id, s._peer.max_frame_size, end_stream)
@@ -453,11 +453,11 @@ send_header_cleanup :: proc(owner: ^Send_Header_Cleanup) {
 }
 @(private)
 send_encoding_error :: proc(error: hpack.Error) -> Error {
-	if error.kind == .Allocation_Failed {
-		return {kind = .Allocation_Failed, allocation = error.allocation}
+	if allocation, failed := error.(mem.Allocator_Error); failed {
+		return {kind = .Allocation_Failed, allocation = allocation}
 	}
 
-	if error.kind == .Limit_Exceeded || error.kind == .Destination_Undersized {
+	if error == .Limit_Exceeded || error == .Destination_Undersized {
 		return {kind = .Limit_Exceeded}
 	}
 

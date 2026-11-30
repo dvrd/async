@@ -36,11 +36,11 @@ Table_Stats :: struct {
 // Zero capacity needs no allocator/backing and still permits static lookups.
 table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator) -> Error {
 	if table == nil || table._self != nil || table._storage != nil || table._entries != nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if capacity_bytes > MAX_TABLE_BYTES || capacity_bytes > 0 && allocator.procedure == nil {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 
 	storage: []u8
@@ -50,7 +50,7 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 		allocated, error := table_allocate_exact(allocator, int(capacity_bytes), align_of(u8))
 
 		if error != nil {
-			return {kind = .Allocation_Failed, allocation = error}
+			return error
 		}
 
 		storage = allocated
@@ -61,7 +61,7 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 
 		if error != nil {
 			delete(storage, allocator)
-			return {kind = .Allocation_Failed, allocation = error}
+			return error
 		}
 
 		entries = (cast([^]Table_Entry)raw_data(allocated))[:slots]
@@ -86,11 +86,11 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 // mandatory start-of-block update rather than accept missing-update fields.
 table_set_allowed :: proc(table: ^Table, bytes: u32) -> Error {
 	if !table_owns(table) {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if bytes > table._capacity {
-		return {kind = .Invalid_Table_Update}
+		return .Invalid_Table_Update
 	}
 
 	table._allowed = bytes
@@ -99,11 +99,11 @@ table_set_allowed :: proc(table: ^Table, bytes: u32) -> Error {
 }
 table_set_max :: proc(table: ^Table, bytes: u32) -> Error {
 	if !table_owns(table) {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if bytes > table._allowed {
-		return {kind = .Invalid_Table_Update}
+		return .Invalid_Table_Update
 	}
 
 	table._maximum = bytes
@@ -217,17 +217,17 @@ table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 // (RFC7541 section4.4). Raw octets are not HTTP field-semantic validation here.
 table_insert :: proc(table: ^Table, field: Field) -> Error {
 	if !table_owns(table) || field.never_indexed {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	name_size, value_size := len(field.name), len(field.value)
 
 	if name_size > 0 && raw_data(field.name) == nil || value_size > 0 && raw_data(field.value) == nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if table_overlaps(table, field.name) || table_overlaps(table, field.value) {
-		return {kind = .Overlapping_Buffers}
+		return .Overlapping_Buffers
 	}
 
 	if u64(name_size) + u64(value_size) + 32 > u64(table._maximum) {
