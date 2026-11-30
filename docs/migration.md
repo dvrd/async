@@ -14,10 +14,6 @@ A behaviour fix of the HTTP/3 client (`pool_exchange_request`, `client_exchange`
 | --- | --- |
 | A server that closed a quiet connection with `H3_NO_ERROR` (its request-idle limit, or a graceful shutdown) dropped a response the client had received and not yet read. The exchange failed with `.Network`, reason "peer closed", including when the body already sat in the receive window and the application was slow to take it. The same happened for an error close | A clean close (HTTP/3 `H3_NO_ERROR`, or a transport close with error code 0) delivers the response bytes already received, and the exchange completes. An error close, and a clean close that arrives with none of the response buffered, still fails the exchange with `.Network`, reason "peer closed". **Hosts check**: nothing to change |
 
-## v0.10.0
-
-`v0.10.0` carries every section below, down to the `v0.9.1` heading, so a consumer moving its pin from `v0.9.1` to `v0.10.0` needs all of them. The sections run newest first.
-
 ### A memory limit sheds idle connections and stops new ones
 
 `Server_Config.memory_limit` (bytes; zero: off; negative: `.Invalid_Config`) is a ceiling on the memory one server holds. The count is the bytes of TLS, of Stream staging, of an HTTP/2 connection whose scope is not managed, and of HTTP/3, plus the root scope's used bytes when `scope` is managed. A managed connection's buffers are in that scope and are not counted again. At 95% the server sheds idle TCP connections: HTTP/1.1 waiting for a request head with nothing buffered, and HTTP/2 with no stream. At 98% it also closes a newly accepted TCP socket and refuses a new HTTP/3 Initial. A connection that is serving a request is left to finish, and a handshake already in progress is left to finish. The two fractions are fixed. **Hosts check:** nothing unless the host sets `memory_limit`. Set it only to get this behaviour.
@@ -33,6 +29,10 @@ The unified server asks for a 512 KiB send buffer on each TCP socket it keeps. L
 ### HTTP/2 responses share one send pool across the connection's streams
 
 The server facade takes each stream's next body chunk by walking its request slots from the first on every pass. The send pool holds `body_chunks` chunks (64 by default) and the stream limit is 100, so a pass filled the pool with the first streams. The chunk a written frame gave back went to those same streams, and a stream past the pool could wait out `response_timeout` with its HEADERS sent and no DATA, and be reset. A pass that finds the pool full resumes at that stream, so the freed chunk is offered to a stream that has not queued one. **Hosts check:** nothing.
+
+## v0.10.0
+
+`v0.10.0` carries every section below, down to the `v0.9.1` heading, so a consumer moving its pin from `v0.9.1` to `v0.10.0` needs all of them. The sections run newest first.
 
 ### An idle HTTP/2 connection holds half the memory, and a TLS server no record buffer (plan 084)
 
