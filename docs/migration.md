@@ -4,15 +4,8 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased
 
-The last release is `v0.9.0`. The sections down to the `v0.9.0` heading landed after it, so a consumer moving its pin from `v0.9.0` to the next release needs those.
+The last release is `v0.9.1`. The sections down to the `v0.9.1` heading landed after it, so a consumer moving its pin from `v0.9.1` to the next release needs those.
 
-### HTTP/3: a handler that cancels or fails its exchange after answering gets a reset without a head (plan 088)
-
-A behaviour fix of the HTTP/3 listener (`h3_respond`, `h3_tunnel_accept`, and the unified server's `response_send` over HTTP/3); no names change.
-
-| Before | Now |
-| --- | --- |
-| The listener kept the response head's values borrowed from the exchange's head storage (and `h3_tunnel_accept`'s from its `headers` argument) until the capsule took the answer at its next step. A handler that called `exchange_cancel` or `exchange_fail` after `response_send` or `h3_respond`, which the contract allows, freed that storage first: the capsule read freed bytes (checked and QPACK-encoded them, possibly sending stale heap bytes in a HEADERS frame) before it reset the stream. Every release with the facade | The listener copies each name and value into the request's record when the call is made, so nothing it hands the capsule points into the exchange or the caller's memory. A handler that cancels or fails its exchange before the capsule took the answer now gets the stream reset with no HEADERS frame, as HTTP/2 does; the client sees `.Peer_Reset` and the handler `request_reset`, as before. `h3_tunnel_accept` refuses names and values longer than `HTTP_MAX_HEADER_SIZE` in all with `.Capacity` (the capsule reset such a head before). **Hosts check**: nothing to change; a handler that cancels after answering is now safe on HTTP/3 |
 ### An idle HTTP/2 connection holds half the memory, and a TLS server no record buffer (plan 084)
 
 A behaviour change of the HTTP/2 engine (`shared:async/http/v2`) and the TLS server (`shared:async/tls`), which the facades and the unified server inherit. Additions in the engine: the `on_demand` parameter of `http2.owned_queue_init`, `http2.owned_queue_trim` and `http2.OWNED_QUEUE_FIRST_SLOTS`. Measured through the configured allocators at the server facade's defaults (`tests/e2e/async/http2_memory_test.odin`):
@@ -58,6 +51,17 @@ A fix of the blocking TLS client (`shared:async/tls`: `dial`, `dial_until`); one
 
 An addition of the HTTP/2 server facade, no behaviour change: `H2_Server_Stats.passes` counts the passes of the resume loop over the connection's steps, beside `resumes`. Saba's note that the facade counts any `work_used` of `http2.connection_feed` as progress, so a connection waiting for a write keeps taking passes, was measured and does not hold at this release: a client that stops reading a 4 MiB response (plain TCP, 32 KiB receive buffer) costs the server 0 resumes and 0 passes a second while its output waits, also while it owes WINDOW_UPDATEs for an upload on a second stream, and a TLS client reading 256 KiB a second costs about 30 resumes a second (`tests/e2e/async/http2_blocked_test.odin`). The rule stays as it is; the tests guard it.
 
+## v0.9.1
+
+`v0.9.1` carries the section below, a patch on `v0.9.0`: no name or shape changes.
+
+### HTTP/3: a handler that cancels or fails its exchange after answering gets a reset without a head (plan 088)
+
+A behaviour fix of the HTTP/3 listener (`h3_respond`, `h3_tunnel_accept`, and the unified server's `response_send` over HTTP/3); no names change.
+
+| Before | Now |
+| --- | --- |
+| The listener kept the response head's values borrowed from the exchange's head storage (and `h3_tunnel_accept`'s from its `headers` argument) until the capsule took the answer at its next step. A handler that called `exchange_cancel` or `exchange_fail` after `response_send` or `h3_respond`, which the contract allows, freed that storage first: the capsule read freed bytes (checked and QPACK-encoded them, possibly sending stale heap bytes in a HEADERS frame) before it reset the stream. Every release with the facade | The listener copies each name and value into the request's record when the call is made, so nothing it hands the capsule points into the exchange or the caller's memory. A handler that cancels or fails its exchange before the capsule took the answer now gets the stream reset with no HEADERS frame, as HTTP/2 does; the client sees `.Peer_Reset` and the handler `request_reset`, as before. `h3_tunnel_accept` refuses names and values longer than `HTTP_MAX_HEADER_SIZE` in all with `.Capacity` (the capsule reset such a head before). **Hosts check**: nothing to change; a handler that cancels after answering is now safe on HTTP/3 |
 ## v0.9.0
 
 `v0.9.0` carries every section below, down to the `v0.8.0` heading, so a consumer moving its pin from `v0.8.0` to `v0.9.0` needs all of them. The sections run newest first; each "Before" column describes the names and shapes as they were before that plan.
