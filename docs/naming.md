@@ -17,10 +17,10 @@ aliases keep their capsule's verb, as do `signal_*`, `offload_*`,
 the root, with the prefix of `src/async.odin`. Capsule names never change for
 a facade's sake. A capsule's own names are listed where its sources are
 (`src/<capsule>`), and docs/migration.md lists every rename: the `tls`
-capsule's `credential_*`, `credential_store_*` and `credential_lease_*` names
-came from two packages that moved into `tls`, and took the prefixes the root
-already used for them (`Credential_Store`, `Credential_Error`,
-`credential_store_*`).
+capsule's configuration names follow Go's `crypto/tls` (`next_protos`,
+`root_cas`, `client_cas`, `Cert_Pool`, `Certificate`, `get_certificate`), with
+this file's prefix rule for procedures (`certificate_*` takes `^Certificate`,
+`cert_pool_*` takes `^Cert_Pool`).
 
 ## 1. Rules
 
@@ -54,7 +54,7 @@ The other first parameters, each by a rule of this file:
 - A proc that takes no handle is named after what it works on:
   `h1_exchange_check(request, content_length)` checks what
   `h1_exchange_begin` would send, `ws_config_resolve`, `coding_negotiate`,
-  `error_from_net`, `credential_store_from_pem`.
+  `error_from_net`, `certificate_from_pem`.
 
 ### Lifecycle verbs
 
@@ -68,7 +68,7 @@ The other first parameters, each by a rule of this file:
 | Graceful drain | `*_shutdown(handle, deadline)` | Takes no new work, lets open work finish until `deadline`, then ends what is left. For anything that multiplexes work: servers, clients, connections, listeners. |
 | Close one conversation | `*_close(handle, …)` | Sends that conversation's closing message: `stream_close` (TLS close_notify), `ws_session_close` (a Close frame). Never frees. |
 | on_cancel | `*_cancel(handle) -> Resume_Result` | The task's `on_cancel`: aborts now and drives teardown; return its result. On a child handle (`h2_exchange_cancel`) it abandons the child and returns nothing. |
-| Free | `*_destroy(handle)` | Releases what the handle owns and zeroes it; idempotent on a zero handle. A destroy that can refuse (`h3_pool_destroy`, `credential_store_destroy`) returns its error. |
+| Free | `*_destroy(handle)` | Releases what the handle owns and zeroes it; idempotent on a zero handle. A destroy that can refuse (`h3_pool_destroy`, `certificate_destroy`) returns its error. |
 | Drop a reference | `*_release(ref)` | Drops one reference to something shared (`deferred_producer_release`, `signal_release`, `offload_release`). Not a free of the owner. |
 | Hand the transport back | `*_detach(handle) -> (H1_Upgrade, bool)` | The Stream and the bytes read past the last message, once the handle is done with them. |
 

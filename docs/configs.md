@@ -85,10 +85,14 @@ created on one task and stepped from an offload worker.
   switches the mode (`Server_Config.tls`, `Dial_Config.tls`: cleartext;
   `WS_Dial_Config.dial`: the Stream is already open).
 - A borrowed pointer for an object the caller owns, may share and must keep
-  alive (`^Credential_Store`, `^H3_Pool`, `^Client_Auth_Config`,
+  alive (`^H3_Pool`, `^Client_Auth_Config`,
   `^Server_Ticket_Config`, `^QUIC_Reset_Secrets`, `^QUIC_Retry_Tokens`,
-  `^Root_Pool`, `^Session`, `^Session_Cache`). Nil is "not used", except where
-  the field says *Required*.
+  `^Cert_Pool`, `^Session`, `^Session_Cache`). Nil is "not used", except where
+  the field says *Required*. The certificates are a borrowed slice,
+  `certificates: []^Certificate`, as Go's `Config.Certificates`, with the
+  callback `get_certificate` (server) or `get_client_certificate` (client)
+  and its `*_user`: keep the slice alive as long as the configuration is in
+  use, as `next_protos`; a server needs the list or the callback.
 - A plain value otherwise. `H2_*.limits` becomes plain: `H2_Limits{}` is not a
   usable limit set (every bound zero), so `{}` can mean the defaults, and a
   non-zero value is taken whole as today (per-field defaults are not used
@@ -115,8 +119,8 @@ field set that a parent owns (section 4).
 through unchanged, or owns it. A field the parent owns must be left zero by
 the caller; a non-zero value is `.Invalid_Config` from the parent's begin
 (never silently overwritten). A child field whose zero the parent fills
-(`allocator`, a nil `http3.credentials`, `http3.client_auth` or
-`http3.tickets`) is a *derived default*: zero takes the
+(`allocator`, nil `http3.certificates` and `http3.get_certificate`,
+`http3.client_auth` or `http3.tickets`) is a *derived default*: zero takes the
 parent's value, non-zero is used as given. Section 4 assigns each field.
 
 ## 2. Budget scopes
@@ -198,19 +202,19 @@ Checked in code at b20905e. "Reject" means R9: the parent's begin returns
 | `Server_Config` | `http1.request_limits`, `http2.request_limits` | passed through (H1); `stream_limits` passed through (H2) | **pass through** | per-protocol choice, no conflict |
 | `Server_Config` | `http3.endpoint` | overwritten from `endpoint.address` and `quic_port` (server.odin:335) | **reject** | `quic_port` is the field; a second endpoint would disagree with `server_quic_port` |
 | `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, and a new Initial is refused at 98% of `memory_limit`; a host leaves them zero. A listener begun on its own may set them |
-| `Server_Config` | `http3.credentials` | nil takes `tls.store` (server.odin:336-338) | **derived default** | a separate QUIC certificate is legitimate; "Zero is `tls.store`." |
+| `Server_Config` | `http3.certificates`, `http3.get_certificate`, `http3.get_certificate_user` | both nil take `tls.certificates`, `tls.get_certificate` and `tls.get_certificate_user` (server.odin) | **derived default** | a separate QUIC certificate is legitimate; "both nil are `tls`'s." (`credentials`/`tls.store` before "One Certificate, chosen per handshake") |
 | `Server_Config` | `http3.client_auth` | nil takes `tls.client_auth` (server.odin:405-409 at 6a8b2ff) | **derived default** | a server that asks TCP clients for a certificate asks HTTP/3 clients too, unless `http3.client_auth` says otherwise |
 | `Server_Config` | `http3.tickets` | nil takes `tls.tickets` (server.odin:410-413 at 6a8b2ff) | **derived default** | HTTP/3 resumes with the tickets TCP uses; early data also needs `http3.early` |
 | `Server_Config` | `http2.allocator`, `http3.allocator`, `http1.allocator` (new, section 6) | nil takes `allocator` (server.odin:1409, 339) | **derived default** | "Zero is `Server_Config.allocator`." |
-| `Server_Config` | `tls.alpn` | overwritten from `protocols` (server.odin:1273) | **reject** | the server chooses the facade from the negotiated ALPN (`server_choose`); a caller's list could negotiate a protocol nothing serves |
+| `Server_Config` | `tls.next_protos` (`tls.alpn` before) | overwritten from `protocols` (server.odin:1273) | **reject** | the server chooses the facade from the negotiated ALPN (`server_choose`); a caller's list could negotiate a protocol nothing serves |
 | `Server_Config` | `tls.require_alpn` | overwritten (server.odin:1274) | **reject** | derived from `protocols` (required when HTTP/1.1 is not offered); documented as such |
 | `Server_Config` | `http2.enable_connect_protocol`, `http3.enable_connect_protocol` | set true when `websocket` (server.odin:1020-1021); never cleared | **derived (or)** | not an overwrite: `websocket` only adds. Documented as "true when `websocket` is set or this is" |
 | `Client_Config` | `dial.deadline` | zeroed (client.odin:914); each dial gets `dial_timeout` (client.odin:1222) | **reject** | `dial_timeout` is the field: one Deadline cannot serve dials made later |
 | `Client_Config` | `dial.dns_ids` | zeroed (client.odin:916) | **ignored, documented as derived** (D1) | every dial draws fresh query IDs, so a value given there has nothing to override; rejecting it would break surf (src/origin.odin:146) for no safety gain |
-| `Client_Config` | `dial.tls.alpn` | overwritten from `protocols` (client.odin:1224; nil for the H3 attempt, 1033) | **reject** | as `Server_Config.tls.alpn` |
+| `Client_Config` | `dial.tls.next_protos` (`dial.tls.alpn` before) | overwritten from `protocols` (client.odin:1224; nil for the H3 attempt, 1033) | **reject** | as `Server_Config.tls.next_protos` |
 | `Client_Config` | `dial.stream.allocator`, `http2.allocator` | nil takes `allocator` (client.odin:1227, 1264) | **derived default** | as the server |
 | `Client_Config` | `http1.deadline` | overwritten with the request's deadline (client.odin:1125) | **reject** | not in the plan's list but the same defect: `client_exchange_begin` takes the deadline |
-| `WS_Dial_Config` | `dial.tls.alpn` | overwritten with `{http/1.1}` (websocket.odin:2431-2433) | **reject** | the upgrade is HTTP/1.1 only |
+| `WS_Dial_Config` | `dial.tls.next_protos` (`dial.tls.alpn` before) | overwritten with `{http/1.1}` (websocket.odin:2431-2433) | **reject** | the upgrade is HTTP/1.1 only |
 | `WS_Dial_Config` | `exchange`, `session`, the rest of `dial` | passed through | **pass through** | - |
 
 Moving a field out of the nested struct instead (the plan's second option) was

@@ -82,8 +82,8 @@ to, instead of one `{.Network_Error, Protocol_Failed}`:
 
 | TLS error | Kind | Cause |
 | --- | --- | --- |
-| `General_Error.Invalid_Config`, `.Invalid_Input`, `.Invalid_Trust_Roots`, `.Invalid_SNI_Hostname`; a `Credential_Error`; `Credential_Store_Error.Invalid_Store`, `.Invalid_Lease`, `.Store_Empty` | `.Invalid_Config` | `tls` |
-| `Credential_Store_Error.Store_Closed` / `.Busy` / `.Capacity`, `.Identity_Exhausted` | `.Closed` / `.Wrong_Phase` / `.Capacity` | `tls` |
+| `General_Error.Invalid_Config`, `.Invalid_Input`, `.Invalid_Trust_Roots`, `.Invalid_SNI_Hostname`; a `Certificate_Error` not in the next row (a chain or key, `.Invalid_Handle`, `.Invalid_Lease`, `.No_Certificate`) | `.Invalid_Config` | `tls` |
+| `Certificate_Error.Certificate_Closed` / `.Busy` / `.Capacity`, `.Identity_Exhausted` | `.Closed` / `.Wrong_Phase` / `.Capacity` | `tls` |
 | `General_Error.Deadline_Unsupported`, `.Nonblocking_Socket`, `.Unsupported_Client_Certificate_Requested` | `.Unsupported` | `tls` |
 | `General_Error.Invalid_State` | `.Wrong_Phase` | `tls` |
 | `General_Error.Limit_Exceeded` | `.Capacity` | `tls` |
@@ -112,9 +112,9 @@ whose enum starts with `None`; no procedure returns a struct of the shape
   ServerHello, HelloRetryRequest), `Record_Error` (reading, opening and
   sealing records), `Handshake_Error` (messages, key schedule, Finished,
   QUIC), `Authentication_Error` (Certificate, CertificateVerify,
-  ServerKeyExchange), `Root_Error` (trust roots), `Server_Handshake_Error`,
-  `IO_Error`, `Credential_Error` (a chain or key) and
-  `Credential_Store_Error` (the store). No member name repeats across them, so
+  ServerKeyExchange), `Cert_Pool_Error` (trust roots), `Server_Handshake_Error`,
+  `IO_Error` and `Certificate_Error` (a chain or key, or a `Certificate`
+  refusing a call). No member name repeats across them, so
   `return .Invalid_State` and `err == .Verification_Failed` need no enum.
   The exceptions are names a library's enum in the union also has:
   `General_Error.Cancelled` (`net.Connection_Error`), `io.Error.Closed` and
@@ -126,9 +126,9 @@ whose enum starts with `None`; no procedure returns a struct of the shape
 - The procedures of the facade (`dial`, `handshake`, `read`, `write`,
   `conn_error`, `async_failure`, the Socket, the server and QUIC entry
   points, the trust roots) return the first seven variants, the error as
-  upstream's client names it; the credential procedures, and a server
-  handshake whose credential could not be used, return `Credential_Error`
-  or `Credential_Store_Error`. The table above covers exactly those;
+  upstream's client names it; the `certificate_*` procedures, and a server
+  handshake whose certificate could not be used (or that had none to serve),
+  return `Certificate_Error`. The table above covers exactly those;
   `error_from_tls` treats any other variant as a protocol failure. The
   engine procedures under them return the cause as they found it, and the
   facade translates (`handshake_error`, `io_error`, `root_error`,
@@ -282,7 +282,7 @@ says to read another field: a failed allocation is the allocator's
 | `http/hpack` | `Error` | `HPACK_Error`, `mem.Allocator_Error` | none |
 | `websocket` | `Error` (the message procedures; frame and upgrade return `Frame_Error` and `Upgrade_Error` alone) | `Message_Error`, `mem.Allocator_Error` | `WS_Error`, `WS_Message_Error` |
 | `compress` | `Error` (the one-shot Brotli procedures; the step codecs return `Decode_Error` alone) | `compress.General_Error`, `Brotli_Error`, `io.Error`, `runtime.Allocator_Error` | none |
-| `tls` | `Error` | among others `Credential_Error` (a chain or key) and `Credential_Store_Error` (the store) | `TLS_Error`, `Credential_Error`, `Credential_Store_Error` |
+| `tls` | `Error` | among others `Certificate_Error` (a chain or key, or a `Certificate` refusing a call) | `TLS_Error`, `Certificate_Error` |
 
 A package whose causes are one area names its enum after the package, acronyms
 in capitals, as Odin's `PNG_Error` and `ZLIB_Error`: `HTTP_Error`,

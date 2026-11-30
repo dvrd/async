@@ -124,12 +124,12 @@ Run these commands separately from `task test`. The harness stages this checkout
 | `task interop:tls-flight` | 16 Go cases. Add `--openssl PATH` for 11 OpenSSL cases, which also need OpenSSL headers, pkg-config and clang. |
 | `task interop:tls-tcp` | 83 TCP cases using Go and OpenSSL, including headers, pkg-config and clang. Use `--case PREFIX` to select cases. |
 | `task interop:tls-offer` | 63 client and server offer cases with the OpenSSL CLI. |
-| `task interop:tls-signing` | Three profiles with 64 concurrent signatures each, verified by Go and OpenSSL. Defaults to the address sanitizer. |
+| `task interop:tls-signing` | Three profiles with 64 concurrent signatures each, verified by Go and OpenSSL. Signing is private to `tls`, so the program declares `package tls` and the harness compiles it inside a copy of `src/tls`. Defaults to the address sanitizer. |
 | `task interop:tls-hello` | Go and OpenSSL ClientHello captures. Needs OpenSSL headers, pkg-config, a C compiler and the address sanitizer. |
 | `task interop:tls-mtls` | Mutual TLS across 25 cases: a Go client against the unified `Server`, a Go server against the unified `Client` and the bare async TLS client, and the `Client` against the `Server` over HTTP/3, each with client certificates required, optional or rejected. Needs Go. |
 | `task interop:tls-resumption` | 14 wire resumption cases against the library's own TLS server and client. Needs Go and OpenSSL. |
 | `task interop:tls-alpn` | Loopback ALPN against a Go peer under the address sanitizer: 14 blocking and async TLS client cases, and 4 unified `Client` cases that offer `http/1.1` alone or `h2` and `http/1.1` to a server that picks `http/1.1` or none. Needs Go. |
-| `task interop:tls-verify` | The `tls` suites (which hold the credential and credential store tests), public owner, flight, signing and TCP checks. Requires the flight, signing and TCP toolchains. Use `--sanitize address` (default) or `thread`. |
+| `task interop:tls-verify` | The `tls` suites (which hold the certificate and credential tests), public owner, flight, signing and TCP checks. Requires the flight, signing and TCP toolchains. Use `--sanitize address` (default) or `thread`. |
 | `task interop:quic-ecn` | IPv4 and IPv6 ECN echo checks with a C peer built by clang. |
 | `task interop:quic-cross-path` | Independent HTTP/3 server and UDP relay. Requires clang and pkg-config with ngtcp2, libngtcp2_crypto_ossl, nghttp3 and OpenSSL. |
 | `task interop:quic-zero-rtt` | 14 resumption and early-data cases between the ngtcp2 peer, the http/v3 client pool and the async `H3_Listener`. Requires the same C libraries and build tools as cross-path. |

@@ -6,6 +6,101 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### One Certificate, chosen per handshake; TLS configs take Go's names
+
+A host now holds one handle, `Certificate` (Go's `tls.Certificate`): a chain and its private key, loaded by `certificate_from_pem` (Go's `X509KeyPair`) and replaced in place by `certificate_replace` while connections run. The credential, the credential store and the lease were three names for it; they are one now, and each operation exists once, on `^Certificate`. Inside, a Certificate keeps what the store did: generations (at most `CERTIFICATE_MAX_GENERATIONS`, 4), handshakes pinning one (`CERTIFICATE_MAX_HANDSHAKES`, 1024), `CERTIFICATE_MAX_RETAINED_BYTES` (16 MiB), and the wiping of a retired generation's key when its last handshake ends. A handshake pins its generation itself; the lease, the parsed generation and the signing procedures are private to `tls`.
+
+A server takes a list and a callback, as Go's `Config.Certificates` and `Config.GetCertificate`: `get_certificate(hello, user)` is called with a `Client_Hello_Info` (server name, ALPN protocols, signature schemes, QUIC transport parameters) when it is set and the list is empty or the client named a server; what it returns is served, and nil falls back to the list. With one certificate it is served; with several, the first whose leaf names the server the client asked for (SNI), else the first. With none, the handshake fails with `Certificate_Error.No_Certificate`. A client takes `certificates` and `get_client_certificate(info, user)` (Go's `GetClientCertificate`, with a `Certificate_Request_Info` holding the signature schemes of the server's CertificateRequest): the callback's choice, else the first certificate whose key signs with a scheme the server accepts, else none.
+
+Every TLS configuration field takes Go's name where Go has the concept.
+
+Types (`shared:async/tls`, and the root's alias where it has one):
+
+| Old | New |
+| --- | --- |
+| `Credential_Store` (root and `tls`) | `Certificate` |
+| `Credential` | private: the generation a `Certificate` holds |
+| `Credential_Lease` | private: a handshake pins its generation |
+| `Credential_Store_Config`, `CREDENTIAL_STORE_DEFAULT_CONFIG` | private; the bounds are `CERTIFICATE_MAX_GENERATIONS`, `CERTIFICATE_MAX_HANDSHAKES`, `CERTIFICATE_MAX_RETAINED_BYTES` |
+| `Credential_Store_Stats` | `Certificate_Stats` (root alias too), without `config` |
+| `Credential_Error` and `Credential_Store_Error` (root and `tls`) | `Certificate_Error` (one enum: they named one concept) |
+| `Credential_Limits`, `Credential_Storage_Usage`, `Credential_Signature_Scheme`, `Credential_Certificate_Algorithms`, `Credential_Certificate_PSS_Parameters` | private |
+| `Root_Pool` (root and `tls`) | `Cert_Pool` (Go's `x509.CertPool`) |
+| `Root_Error`, root `TLS_Root_Error` | `Cert_Pool_Error`, `TLS_Cert_Pool_Error` |
+| `Client_Auth_Mode` (root and `tls`) | `Client_Auth_Type` (Go's `ClientAuthType`) |
+| none | `Client_Hello_Info`, `Get_Certificate`, `Certificate_Request_Info`, `Get_Client_Certificate` (root aliases too), `CLIENT_HELLO_INFO_MAX_PROTOS`, `CLIENT_HELLO_INFO_MAX_SCHEMES` |
+
+Procedures:
+
+| Old | New |
+| --- | --- |
+| root `credential_store_from_pem(chain, key, allocator)`; `credential_create` + `credential_store_create` + `credential_store_replace` | `certificate_from_pem(chain_pem, key_pem, allocator)` (root alias too) |
+| `credential_store_replace(store, &credential)` (rotation) | `certificate_replace(cert, chain_pem, key_pem)` (root alias too): parses with the Certificate's allocator; on failure the Certificate is unchanged |
+| root `credential_store_destroy(store)`; `tls.credential_store_destroy(&store)`; `credential_destroy` | `certificate_destroy(cert)` (root alias too): takes the handle, not the variable; nil is no error; `.Busy` while a handshake still uses a generation |
+| `credential_store_close`, `credential_store_stats` | `certificate_close`, `certificate_stats` (root alias of `certificate_stats`) |
+| `credential_store_fingerprint(store, lease)`, `credential_fingerprint(credential)` | `certificate_fingerprint(cert)` (root alias too): the current leaf |
+| `credential_store_certificate_count(store, lease)`, `credential_certificate_count(credential)` | `certificate_count(cert) -> (int, Error)` |
+| `credential_store_certificate_der(store, lease, i)`, `credential_certificate_der(credential, i)` | `certificate_der(cert, i, allocator) -> ([]u8, Error)`: a copy, which a later `certificate_replace` does not change |
+| `credential_store_acquire`, `credential_store_release`, `credential_lease_retain`, `credential_lease_generation` | private; `certificate_stats(cert).current_generation` is the generation new handshakes use |
+| `credential_store_signature_scheme`, `credential_store_sign_sha256`, `credential_store_sign_digest_pss_sha256`, `credential_store_check_server_leaf`, `credential_store_check_client_leaf`, `credential_store_certificate_algorithms`, `credential_store_certificate_pss_parameters`, and their `credential_*` forms, `credential_storage_usage` | private: what a handshake does with its pinned generation |
+| `root_pool_parse`, `root_pool_load_file`, `root_pool_load_system`, `root_pool_destroy` (root and `tls`) | `cert_pool_parse`, `cert_pool_load_file`, `cert_pool_load_system`, `cert_pool_destroy` |
+| `server_handshake_start_flight(owner, store, now)` | `server_handshake_start_flight(owner, cert, now)`; `server_handshake_select_certificate(owner, certificates, get_certificate, get_certificate_user)` chooses `cert` as Go's `getCertificate` does |
+| `quic_application_secrets_mutual(…, identity, allocator, identity_lease, session, early_allowed)`, `quic.handshake_authenticate_server(…, identity, allocator, identity_lease, session, early_allowed)` | `(…, certificates, allocator, get_client_certificate, get_client_certificate_user, session, early_allowed)` |
+
+Configuration fields:
+
+| Struct | Old | New |
+| --- | --- | --- |
+| `Accept_TLS_Config` | `store` | `certificates: []^Certificate`, `get_certificate`, `get_certificate_user` (one of the two is required) |
+| `Accept_TLS_Config` | `alpn` | `next_protos` |
+| `Dial_TLS` | `roots` | `root_cas` |
+| `Dial_TLS` | `alpn` | `next_protos` |
+| `Dial_TLS` | `session_cache` | `client_session_cache` |
+| `Dial_TLS` | `client_credentials` | `certificates`, `get_client_certificate`, `get_client_certificate_user` |
+| `H3_Listener_Config`, `http3.Live_Config` | `credentials` | `certificates`, `get_certificate`, `get_certificate_user`; `Server_Config` fills both from `tls` when both are nil |
+| `tls.Config` | `alpn_protocols` | `next_protos` |
+| `tls.Config` | `session_cache` | `client_session_cache` |
+| `tls.Config` | `client_credentials` | `certificates`, `get_client_certificate`, `get_client_certificate_user` |
+| `tls.Config` | `client_credential_lease` | removed: no user outside the package's tests; a handshake pins its own generation |
+| `tls.Config` | `unsafe_skip_verify`, `unsafe_secret_logger` | `insecure_skip_verify`, `key_log_writer` (the Socket's `client_handshake` keeps upstream's parameter names) |
+| `tls.Server_Async_Config` | `store` | `certificates`, `get_certificate`, `get_certificate_user` |
+| `tls.Server_Async_Config` | `credential_time` | `current_time` |
+| `tls.Server_Handshake_Parameters_Config` | `alpn_protocols` | `next_protos` |
+| `Client_Auth_Config` | `mode` | `client_auth` |
+| `Client_Auth_Config` | `roots` | `client_cas` |
+| `tls.Quic_Session_Scope` | `identity`, `identity_lease` | `certificates`, `get_client_certificate`, `get_client_certificate_user` |
+| `http3.Client_Request` | `client_credentials`, `client_credential_lease` | `certificates` (at most `http3.MAX_CLIENT_CERTIFICATES`, 8), `get_client_certificate`, `get_client_certificate_user` |
+
+Enum members:
+
+| Enum | Old | New |
+| --- | --- | --- |
+| `Client_Auth_Type` | `Disabled` | `No_Client_Cert` |
+| `Client_Auth_Type` | `Request` (a client may send none; one it sends must verify) | `Verify_Client_Cert_If_Given` |
+| `Client_Auth_Type` | `Require` | `Require_And_Verify_Client_Cert` |
+| `Certificate_Error` | `Credential_Error`'s members | the same names |
+| `Certificate_Error` | `Credential_Store_Error.Invalid_Store` | `.Invalid_Handle` (the credential's name for a nil handle) |
+| `Certificate_Error` | `Credential_Store_Error.Store_Closed` | `.Certificate_Closed` |
+| `Certificate_Error` | `Credential_Store_Error.Store_Empty` | `.No_Certificate`, which also reports a handshake with no certificate to serve |
+| `Certificate_Error` | `Credential_Store_Error.Invalid_Lease`, `.Busy`, `.Capacity`, `.Identity_Exhausted` | the same names |
+| `Client_Error` | `Invalid_Client_Credentials` | `Invalid_Client_Certificate` (a nil entry in `certificates`) |
+
+Go's `RequestClientCert` and `RequireAnyClientCert`, which accept a client certificate without verifying it, have no member: the engine verifies every certificate it accepts.
+
+Kept, with the reason: `server_name` (Go's `ServerName`); `require_alpn`, `remember_tickets`, `session`, `early_data`, `offer`, `no_system_roots`, `handshake_timeout`, `close_timeout`, `max_owned_bytes` and `max_handshake_records` (Go's `Config` has no such field: Go stores tickets whenever `ClientSessionCache` is set, bounds the handshake with a context and fails an ALPN mismatch without a "require"); `tickets` and `Server_Ticket_Config` (Go's `SessionTicketsDisabled` and `SetSessionTicketKeys` are a different shape: our keys rotate as a value the host owns); `Client_Auth_Config` as a struct (Go has its three fields flat in `Config`); `current_time` (Go's `Time` is a clock, ours an instant, and Odin cannot name a field `time` beside the `time` package); `_cipher_suites` and `_groups` (internal, for tests).
+
+Behaviour:
+
+- `certificate_destroy` takes the handle and leaves the caller's variable as it was: a `defer certificate_destroy(cert)` after an explicit destroy now frees twice; set the variable to nil after an explicit destroy.
+- A configuration borrows its `certificates` slice as it borrows `next_protos`: keep the slice (not only the certificates) alive while the Stream, server or Client uses the configuration. A compound literal in a procedure that returns before the connection ends leaves a dangling slice; `get_certificate` with the certificate as `get_certificate_user` needs no slice.
+- An HTTP/3 client lane no longer holds a lease on its client certificate for its whole life: the handshake pins the generation while it signs, as the TCP client does. A replaced certificate still opens a new lane (the lane key includes each certificate's current generation).
+- A closed client certificate in the list is skipped, as Go skips one that does not fit the request; before, a closed client store failed the handshake with `Authentication_Failed`. An HTTP/3 request naming a closed certificate is still refused before dialing (`.Certificate`).
+
+**Hosts check** (read-only grep of ~/dev/projects/saba and ~/dev/projects/surf):
+
+- Saba is pinned before "The credential packages are part of tls": it imports `shared:async/tls/credentials/store` (`Store`, `create`, `replace`, `stats`, `close`, `destroy`, `acquire`, `release`, `fingerprint`, `Error_Kind`; 15 `store.Store`, 22 `credential_store.destroy` and more, mostly in tests) and `shared:async/tls/credentials` (`create`, 18 in tests). Each becomes `tls.Certificate` with `certificate_from_pem`, `certificate_replace` (PEM in place of a parsed credential), `certificate_stats`, `certificate_close`, `certificate_destroy`, `certificate_fingerprint`; its one `acquire`/`release` pair (a test reading a fingerprint) becomes `certificate_fingerprint`. src/core/connection.odin sets `Server_Async_Config.store` (now `certificates`, a slice the connection borrows), `parameters.alpn_protocols` (now `next_protos`) and reads `stats.closed` and `stats.current_generation` (unchanged). src/core/http3.odin sets `Live_Config.credentials` (now `certificates` or `get_certificate`). It uses `tls.Root_Pool` 25 times, `root_pool_destroy` 21, `root_pool_parse` 10, `root_pool_load_file` 6 and `async.Root_Pool` 6 (`Cert_Pool`, `cert_pool_*`), and `tls.Client_Auth_Config` 7 times with `mode` and `roots` (`client_auth`, `client_cas`, and the member names above).
+- surf: `async.credential_store_from_pem` 2, `async.credential_store_destroy` 3, `async.Credential_Store` 3 and `async.Credential_Error` 1 (src/types.odin's `Client_Credentials` wraps the store) become `certificate_from_pem`, `certificate_destroy`, `Certificate`, `Certificate_Error`. src/origin.odin and src/websocket.odin set `Dial_TLS{roots, client_credentials, session_cache}`: `root_cas`, `certificates` (a slice that must live as long as the Client, for instance a `[1]^async.Certificate` beside the certificate in `Client_Credentials`) and `client_session_cache`. `async.Root_Pool` 4, `root_pool_destroy` 3, `root_pool_load_system` 2, `root_pool_parse` 1, `root_pool_load_file` 1 and `tls.Root_Pool` 5 become `Cert_Pool` and `cert_pool_*`. Its tests set `Dial_TLS.roots` and `tls.Config.alpn_protocols`.
+
 ### One-area error enums are named after their package; the root spells HTTP in capitals
 
 A package whose causes are one area names its enum after the package, acronyms in capitals, as Odin's `PNG_Error` and `ZLIB_Error` do. `General_Error` stays only where a package has several areas and a shared bucket (`tls`). The unions keep their name, `Error`, and their variants; only the enum's name changes, so `err == .Invalid_URL`, `return .Closed` and `err != nil` read as before.
