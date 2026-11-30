@@ -1,4 +1,4 @@
-package compress_brotli
+package async_compress
 
 import "base:intrinsics"
 import "base:runtime"
@@ -16,7 +16,7 @@ import "core:slice"
 
 // Levels 0..11 follow the qualities of the reference encoder; any value in
 // that range is valid, the names mark the usual choices.
-Level :: enum u8 {
+Brotli_Level :: enum u8 {
 	Fastest = 0,
 	Fast    = 2,
 	Default = 6,
@@ -27,17 +27,17 @@ Level :: enum u8 {
 
 OPTIMAL_BLOCK :: 1 << 20
 // Levels up to here parse with a single probe per position.
-FAST_LEVEL_MAX :: Level(1)
+FAST_LEVEL_MAX :: Brotli_Level(1)
 // Levels up to here write meta-blocks without context modelling, from
 // records their parser makes.
-PLAIN_LEVEL_MAX :: Level(4)
+PLAIN_LEVEL_MAX :: Brotli_Level(4)
 // Levels from here on parse optimally.
-OPTIMAL_LEVEL_MIN :: Level(10)
+OPTIMAL_LEVEL_MIN :: Brotli_Level(10)
 OPTIMAL_ITERATIONS :: 3
 // Matches this long are taken whole instead of being explored byte by byte.
 OPTIMAL_LONG :: 325
-WINDOW_BITS_MIN :: 10
-WINDOW_BITS_MAX :: 24
+BROTLI_WINDOW_BITS_MIN :: 10
+BROTLI_WINDOW_BITS_MAX :: 24
 META_BLOCK_MAX :: 1 << 24
 // 16 + NDIRECT + (48 << NPOSTFIX) at its largest.
 DISTANCE_ALPHABET :: 520
@@ -68,7 +68,7 @@ Command :: struct {
 
 Ring :: [4]i32
 
-Parameters :: struct {
+Brotli_Parameters :: struct {
 	// log2 of the positions kept per hash bucket.
 	block_bits: uint,
 	// Recent distances probed before the bucket: 4, 10 or 16 from level 5 on.
@@ -85,7 +85,7 @@ Parameters :: struct {
 // being compiled into their parsers, the last two parse optimally and only
 // use the modelling flags.
 @(rodata)
-PARAMETERS := [12]Parameters {
+BROTLI_PARAMETERS := [12]Brotli_Parameters {
 	{0, 4, false, false},
 	{2, 4, false, false},
 	{1, 1, false, false},
@@ -107,12 +107,12 @@ Bit_Writer :: struct {
 	err:         runtime.Allocator_Error,
 }
 
-Encoder :: struct {
+Brotli_Encoder :: struct {
 	src:           []u8,
 	writer:        Bit_Writer,
 	window_max:    int,
-	parameters:    Parameters,
-	level:         Level,
+	parameters:    Brotli_Parameters,
+	level:         Brotli_Level,
 	ring:          Ring,
 	commands:      [dynamic]Command,
 	huffman:       ^Huffman_Scratch,
@@ -120,7 +120,7 @@ Encoder :: struct {
 	finder:        Finder,
 }
 
-// Working memory of `compress_to_slice`, owned by the caller: the match table,
+// Working memory of `brotli_compress_to_slice`, owned by the caller: the match table,
 // the records of a block and the prefix code scratch of the levels 0..4. It
 // needs no initialisation and may be reused, by one call at a time. About
 // 4.6 MiB: allocate it, do not declare it on the stack.
@@ -138,51 +138,51 @@ PLAIN_TABLE_SLOTS_MAX :: 1 << (LAZY_BUCKET_BITS_MAX + 3)
 
 // Bytes a meta-block may add to the data it holds: one that does not shrink
 // is stored behind a header of at most 28 bits, byte aligned.
-COMPRESS_BLOCK_OVERHEAD :: 5
+BROTLI_COMPRESS_BLOCK_OVERHEAD :: 5
 
-// Room `compress_to_slice` needs past the stream itself: the prefix codes of
+// Room `brotli_compress_to_slice` needs past the stream itself: the prefix codes of
 // a meta-block are written before it is known whether it shrinks, and whole
 // words are stored at the end of the output.
-COMPRESS_SLACK :: 1024
+BROTLI_COMPRESS_SLACK :: 1024
 
 // Positions in the input are 32-bit.
 when size_of(int) == 8 {
-	COMPRESS_INPUT_MAX :: 1 << 32 - 2
+	BROTLI_COMPRESS_INPUT_MAX :: 1 << 32 - 2
 } else {
-	COMPRESS_INPUT_MAX :: max(int) / 2
+	BROTLI_COMPRESS_INPUT_MAX :: max(int) / 2
 }
 
-compress :: proc{compress_to_slice, compress_to_dynamic}
+brotli_compress :: proc{brotli_compress_to_slice, brotli_compress_to_dynamic}
 
-// Size of the output `compress_to_slice` asks for to compress `length` bytes,
-// which no stream of `compress` at any level exceeds; -1 when `length` is
-// negative or more than `COMPRESS_INPUT_MAX`.
-compress_bound :: proc(length: int) -> int {
-	if length < 0 || length > COMPRESS_INPUT_MAX {
+// Size of the output `brotli_compress_to_slice` asks for to compress `length` bytes,
+// which no stream of `brotli_compress` at any level exceeds; -1 when `length` is
+// negative or more than `BROTLI_COMPRESS_INPUT_MAX`.
+brotli_compress_bound :: proc(length: int) -> int {
+	if length < 0 || length > BROTLI_COMPRESS_INPUT_MAX {
 		return -1
 	}
 
-	return length + COMPRESS_BLOCK_OVERHEAD * (length / BLOCK_CHUNK + 1) + COMPRESS_SLACK
+	return length + BROTLI_COMPRESS_BLOCK_OVERHEAD * (length / BLOCK_CHUNK + 1) + BROTLI_COMPRESS_SLACK
 }
 
 // Compresses `input` into `output`, which is overwritten and grown as needed,
 // as a complete Brotli stream. The working memory of the encoder comes from
 // `allocator` and is freed before returning; `output` is left empty on error.
-compress_to_dynamic :: proc(output: ^[dynamic]u8, input: []u8, level := Level.Default, allocator := context.allocator) -> (err: Error) {
+brotli_compress_to_dynamic :: proc(output: ^[dynamic]u8, input: []u8, level := Brotli_Level.Default, allocator := context.allocator) -> (err: Brotli_Any_Error) {
 	return compress_meta_blocks(output, input, level, META_BLOCK_MAX, allocator)
 }
 
 // Compresses `input` into `output` as a complete Brotli stream, the same
-// bytes `compress_to_dynamic` gives for `level`, and returns its size.
-// `output` must hold at least `compress_bound(len(input))` bytes.
+// bytes `brotli_compress_to_dynamic` gives for `level`, and returns its size.
+// `output` must hold at least `brotli_compress_bound(len(input))` bytes.
 //
 // Levels 0..4 allocate nothing: their tables are those of `s` and the stream
 // is written straight into `output`. Levels 5..11 size their tables and their
 // model by the input and cannot work from a fixed state: they take their
 // working memory and a temporary copy of the stream from `context.allocator`,
 // free both before returning, and leave `s` untouched.
-compress_to_slice :: proc(s: ^Brotli, output, input: []u8, level := Level.Default) -> (written: int, err: Error) {
-	bound := compress_bound(len(input))
+brotli_compress_to_slice :: proc(s: ^Brotli, output, input: []u8, level := Brotli_Level.Default) -> (written: int, err: Brotli_Any_Error) {
+	bound := brotli_compress_bound(len(input))
 
 	if s == nil || bound < 0 {
 		return 0, E_General.Incompatible_Options
@@ -196,13 +196,13 @@ compress_to_slice :: proc(s: ^Brotli, output, input: []u8, level := Level.Defaul
 		packed: [dynamic]u8
 		defer delete(packed)
 
-		compress_to_dynamic(&packed, input, level) or_return
+		brotli_compress_to_dynamic(&packed, input, level) or_return
 
 		return copy(output, packed[:]), nil
 	}
 
-	e: Encoder
-	window_bits := encoder_begin(&e, input, level)
+	e: Brotli_Encoder
+	window_bits := brotli_encoder_begin(&e, input, level)
 	e.huffman = &s.huffman
 	e.writer.out = fixed_buffer(output)
 
@@ -233,14 +233,14 @@ compress_to_slice :: proc(s: ^Brotli, output, input: []u8, level := Level.Defaul
 	return len(e.writer.out), nil
 }
 
-// `compress_to_dynamic` with at most `meta_block_max` input bytes per
+// `brotli_compress_to_dynamic` with at most `meta_block_max` input bytes per
 // meta-block; smaller meta-blocks adapt their prefix codes sooner and cost
-// more headers, beyond what `compress_bound` allows for.
-compress_meta_blocks :: proc(output: ^[dynamic]u8, input: []u8, level: Level, meta_block_max: int, allocator := context.allocator) -> (err: Error) {
+// more headers, beyond what `brotli_compress_bound` allows for.
+compress_meta_blocks :: proc(output: ^[dynamic]u8, input: []u8, level: Brotli_Level, meta_block_max: int, allocator := context.allocator) -> (err: Brotli_Any_Error) {
 	assert(meta_block_max > 0 && meta_block_max <= META_BLOCK_MAX)
 
 	context.allocator = allocator
-	bound := compress_bound(len(input))
+	bound := brotli_compress_bound(len(input))
 
 	if output == nil || bound < 0 {
 		return E_General.Incompatible_Options
@@ -250,10 +250,10 @@ compress_meta_blocks :: proc(output: ^[dynamic]u8, input: []u8, level: Level, me
 		return E_General.Output_Too_Short
 	}
 
-	e := new(Encoder, allocator) or_return
+	e := new(Brotli_Encoder, allocator) or_return
 	defer free(e, allocator)
 
-	window_bits := encoder_begin(e, input, level)
+	window_bits := brotli_encoder_begin(e, input, level)
 	e.allocator = allocator
 
 	clear(output)
@@ -307,12 +307,12 @@ compress_meta_blocks :: proc(output: ^[dynamic]u8, input: []u8, level: Level, me
 
 // Readies `e` to encode `src` at `level`; returns the window bits of the
 // stream.
-encoder_begin :: proc(e: ^Encoder, src: []u8, level: Level) -> (window_bits: int) {
+brotli_encoder_begin :: proc(e: ^Brotli_Encoder, src: []u8, level: Brotli_Level) -> (window_bits: int) {
 	e.src = src
 	e.ring = {4, 11, 15, 16}
-	e.level = Level(min(int(level), len(PARAMETERS) - 1))
-	e.parameters = PARAMETERS[e.level]
-	window_bits = clamp(bits.len_u32(u32(min(len(src) + 15, 1 << 30))), WINDOW_BITS_MIN, WINDOW_BITS_MAX)
+	e.level = Brotli_Level(min(int(level), len(BROTLI_PARAMETERS) - 1))
+	e.parameters = BROTLI_PARAMETERS[e.level]
+	window_bits = clamp(bits.len_u32(u32(min(len(src) + 15, 1 << 30))), BROTLI_WINDOW_BITS_MIN, BROTLI_WINDOW_BITS_MAX)
 	e.window_max = 1 << uint(window_bits) - 16
 
 	return
@@ -341,7 +341,7 @@ fixed_buffer :: proc(backing: []u8) -> [dynamic]u8 {
 // PLAIN_LEVEL_MAX, `optimal` and `parsed` the state of the optimal ones,
 // `records` the room of the others.
 encode_stream :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	block: ^Meta_Block,
 	optimal: ^Optimal,
 	parsed: ^[dynamic]Command,
@@ -751,7 +751,7 @@ join_commands :: proc(list: ^[dynamic]Command, commands: []Command) -> runtime.A
 	return nil
 }
 
-push_command :: proc(e: ^Encoder, position, insert_length, copy_length, distance, omit: int) -> runtime.Allocator_Error {
+push_command :: proc(e: ^Brotli_Encoder, position, insert_length, copy_length, distance, omit: int) -> runtime.Allocator_Error {
 	_, append_error := append(&e.commands, command_make(&e.ring, insert_length, copy_length, distance, omit, distance <= min(position, e.window_max)))
 
 	return append_error
@@ -800,7 +800,7 @@ write_variable_byte :: proc(w: ^Bit_Writer, value: int) {
 }
 
 // Context map as move-to-front indices with runs of zeros coded by length.
-write_context_map :: proc(e: ^Encoder, mapping: []u8, trees: int) {
+write_context_map :: proc(e: ^Brotli_Encoder, mapping: []u8, trees: int) {
 	w := &e.writer
 	write_variable_byte(w, trees - 1)
 
@@ -964,8 +964,8 @@ quick_code :: proc(frequencies: []u32, symbols: []u16, limit: u16, lengths: []u8
 		}
 	}
 
-	counts: [CODE_LENGTH_MAX + 1]u32
-	first: [CODE_LENGTH_MAX + 1]u32
+	counts: [BROTLI_CODE_LENGTH_MAX + 1]u32
+	first: [BROTLI_CODE_LENGTH_MAX + 1]u32
 	slice.zero(lengths)
 	slice.zero(codes)
 
@@ -976,7 +976,7 @@ quick_code :: proc(frequencies: []u32, symbols: []u16, limit: u16, lengths: []u8
 
 	code: u32
 
-	for length in 1 ..= CODE_LENGTH_MAX {
+	for length in 1 ..= BROTLI_CODE_LENGTH_MAX {
 		code = (code + counts[length - 1]) << 1
 		first[length] = code
 	}
@@ -1043,8 +1043,8 @@ sort_by_count :: proc(keys, spare: []u64, highest: u32) -> []u64 #no_bounds_chec
 // zero where there is no code. The symbols without one are passed over
 // without being counted: each count waits on the one before it.
 canonical_codes :: proc(lengths: []u8, codes: []u16) #no_bounds_check {
-	counts: [CODE_LENGTH_MAX + 1]u32
-	first: [CODE_LENGTH_MAX + 1]u32
+	counts: [BROTLI_CODE_LENGTH_MAX + 1]u32
+	first: [BROTLI_CODE_LENGTH_MAX + 1]u32
 
 	for length in lengths {
 		if length != 0 {
@@ -1054,7 +1054,7 @@ canonical_codes :: proc(lengths: []u8, codes: []u16) #no_bounds_check {
 
 	code: u32
 
-	for length in 1 ..= CODE_LENGTH_MAX {
+	for length in 1 ..= BROTLI_CODE_LENGTH_MAX {
 		code = (code + counts[length - 1]) << 1
 		first[length] = code
 	}
@@ -1074,7 +1074,7 @@ canonical_codes :: proc(lengths: []u8, codes: []u16) #no_bounds_check {
 // Builds the length-limited code for `histogram`, writes its description and
 // leaves `lengths`/`codes` ready for writing symbols. `quick` trades a little
 // of the code's quality for the time to build it.
-build_and_write_code :: proc(e: ^Encoder, histogram: []u32, lengths: []u8, codes: []u16, quick := false) {
+build_and_write_code :: proc(e: ^Brotli_Encoder, histogram: []u32, lengths: []u8, codes: []u16, quick := false) {
 	w := &e.writer
 	alphabet := len(histogram)
 	// The symbols that occur, in order: a slot is kept only when its symbol
@@ -1121,9 +1121,9 @@ build_and_write_code :: proc(e: ^Encoder, histogram: []u32, lengths: []u8, codes
 	}
 
 	if quick {
-		quick_code(histogram, symbols[:used_count], CODE_LENGTH_MAX, lengths, codes)
+		quick_code(histogram, symbols[:used_count], BROTLI_CODE_LENGTH_MAX, lengths, codes)
 	} else {
-		huffman_lengths(e.huffman, histogram, CODE_LENGTH_MAX, lengths)
+		huffman_lengths(e.huffman, histogram, BROTLI_CODE_LENGTH_MAX, lengths)
 		canonical_codes(lengths, codes)
 	}
 
@@ -1185,7 +1185,7 @@ run_length :: proc(data: []u8) -> int #no_bounds_check {
 	return run
 }
 
-write_complex_code :: proc(e: ^Encoder, lengths: []u8) {
+write_complex_code :: proc(e: ^Brotli_Encoder, lengths: []u8) {
 	w := &e.writer
 	size := len(lengths)
 
@@ -1369,7 +1369,7 @@ PLAIN_DISTANCE_ALPHABET :: 64
 // Writes e.commands for src[start:end] as a meta-block with one prefix code
 // per alphabet and no context modelling, or as stored bytes when smaller.
 // `ring` is the recent-distance state before these commands.
-write_plain_meta_block :: proc(e: ^Encoder, start, end: int, last: bool, ring: Ring) -> runtime.Allocator_Error #no_bounds_check {
+write_plain_meta_block :: proc(e: ^Brotli_Encoder, start, end: int, last: bool, ring: Ring) -> runtime.Allocator_Error #no_bounds_check {
 	w := &e.writer
 	src := e.src
 	length := end - start
@@ -1904,7 +1904,7 @@ DISTANCE_SAMPLE :: 1 << 10
 
 // Fills the histograms of e.commands over src[start:end], splitting each
 // category into block types when `split` is set, and clusters them into trees.
-gather :: proc(e: ^Encoder, block: ^Meta_Block, start, end: int, split: bool) -> runtime.Allocator_Error {
+gather :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start, end: int, split: bool) -> runtime.Allocator_Error {
 	src := e.src
 	block.mode = CONTEXT_MODE_UTF8
 	block.postfix = 0
@@ -2017,7 +2017,7 @@ gather :: proc(e: ^Encoder, block: ^Meta_Block, start, end: int, split: bool) ->
 // category by itself. Below the optimal levels the literals stay whole: their
 // contexts and the ends of the meta-blocks do for them what a split would,
 // and they are most of the symbols to go through.
-gather_splits :: proc(e: ^Encoder, block: ^Meta_Block, start, end: int) -> runtime.Allocator_Error {
+gather_splits :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start, end: int) -> runtime.Allocator_Error {
 	src := e.src
 	split_literals := e.level >= OPTIMAL_LEVEL_MIN
 	literals := 0
@@ -2081,7 +2081,7 @@ SWITCH_BITS :: 14
 
 // Literal histograms per (block type, context) for the current literal split,
 // clustered into trees. Returns the estimated bits of all literals and trees.
-gather_literals :: proc(e: ^Encoder, block: ^Meta_Block, start: int) -> (cost: f64, err: runtime.Allocator_Error) {
+gather_literals :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start: int) -> (cost: f64, err: runtime.Allocator_Error) {
 	src := e.src
 	rows := block.splits[.Literal].count * LITERAL_CONTEXTS
 	reset(&block.literal_histogram, rows * LITERAL_ALPHABET) or_return
@@ -2131,7 +2131,7 @@ literal_previous :: #force_inline proc(src: []u8, position: int) -> (p1, p2: int
 
 // Counts the literals of e.commands per context into the histograms of a
 // single block type.
-count_literals :: proc(e: ^Encoder, block: ^Meta_Block, start: int) #no_bounds_check {
+count_literals :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start: int) #no_bounds_check {
 	src := e.src
 	lookup := CONTEXT_LOOKUP[block.mode * 512:]
 	histogram := raw_data(block.literal_histogram)
@@ -2159,7 +2159,7 @@ reset :: proc(array: ^[dynamic]$T, size: int) -> runtime.Allocator_Error {
 
 // Picks the NPOSTFIX and NDIRECT that code the explicit distances of
 // e.commands in the fewest bits.
-choose_distance_parameters :: proc(e: ^Encoder, block: ^Meta_Block) {
+choose_distance_parameters :: proc(e: ^Brotli_Encoder, block: ^Meta_Block) {
 	histogram: [DISTANCE_ALPHABET]u32
 	best := max(f64)
 	direct_high: uint
@@ -2229,7 +2229,7 @@ block_type_symbol :: #force_inline proc(cursor: ^Cursor) -> int {
 	return symbol
 }
 
-write_block_count :: proc(e: ^Encoder, block: ^Meta_Block, category: Category, length: u32) {
+write_block_count :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, category: Category, length: u32) {
 	symbol := block_count_symbol(length)
 	write_bits(&e.writer, u64(block.count_codes[category][symbol]), uint(block.count_lengths[category][symbol]))
 	write_bits(&e.writer, u64(length - BLOCK_COUNT_BASE[symbol]), uint(BLOCK_COUNT_EXTRA[symbol]))
@@ -2237,7 +2237,7 @@ write_block_count :: proc(e: ^Encoder, block: ^Meta_Block, category: Category, l
 
 // Block type count of a category, then the codes for its switch commands and
 // the length of its first block.
-write_split :: proc(e: ^Encoder, block: ^Meta_Block, category: Category) {
+write_split :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, category: Category) {
 	split := &block.splits[category]
 	write_variable_byte(&e.writer, split.count - 1)
 
@@ -2264,7 +2264,7 @@ write_split :: proc(e: ^Encoder, block: ^Meta_Block, category: Category) {
 	write_block_count(e, block, category, split.lengths[0])
 }
 
-write_switch :: #force_inline proc(e: ^Encoder, block: ^Meta_Block, category: Category, cursor: ^Cursor) {
+write_switch :: #force_inline proc(e: ^Brotli_Encoder, block: ^Meta_Block, category: Category, cursor: ^Cursor) {
 	if cursor_step(&block.splits[category], cursor) {
 		symbol := block_type_symbol(cursor)
 		write_bits(&e.writer, u64(block.type_codes[category][symbol]), uint(block.type_lengths[category][symbol]))
@@ -2272,7 +2272,7 @@ write_switch :: #force_inline proc(e: ^Encoder, block: ^Meta_Block, category: Ca
 	}
 }
 
-SMOOTH_LEVEL_MIN :: Level(4)
+SMOOTH_LEVEL_MIN :: Brotli_Level(4)
 
 // Evens out neighbouring counts so that the code lengths built from them
 // form runs, which the code-length code stores cheaply. Follows the
@@ -2390,7 +2390,7 @@ smooth_for_rle :: proc(counts: []u32) {
 
 // Builds and writes one prefix code per histogram row.
 write_codes :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	histograms: []u32,
 	stride, alphabet, rows: int,
 	lengths: ^[dynamic]u8,
@@ -2419,7 +2419,7 @@ write_codes :: proc(
 // Writes src[start:end] as one meta-block, stored when coding does not pay.
 // `ring` is the recent-distance state from before the block was parsed.
 write_meta_block :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	block: ^Meta_Block,
 	start, end: int,
 	last: bool,
@@ -2524,7 +2524,7 @@ write_meta_block :: proc(
 // Writes e.commands for the bytes from `start` on under the codes of
 // `block`, none of whose categories is split: no block switches, and the
 // bits go out through a word of their own with room made once per command.
-write_unsplit_commands :: proc(e: ^Encoder, block: ^Meta_Block, start: int) -> runtime.Allocator_Error #no_bounds_check {
+write_unsplit_commands :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start: int) -> runtime.Allocator_Error #no_bounds_check {
 	w := &e.writer
 	src := e.src
 	raw := (^runtime.Raw_Dynamic_Array)(&w.out)
@@ -2599,7 +2599,7 @@ write_unsplit_commands :: proc(e: ^Encoder, block: ^Meta_Block, start: int) -> r
 
 // Writes e.commands for the bytes from `start` on under the codes of
 // `block`, with the block switches of its categories.
-write_split_commands :: proc(e: ^Encoder, block: ^Meta_Block, start: int) -> runtime.Allocator_Error {
+write_split_commands :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start: int) -> runtime.Allocator_Error {
 	w := &e.writer
 	src := e.src
 	literals := cursor_start(&block.splits[.Literal])
@@ -2757,7 +2757,7 @@ histogram_cost :: proc(histogram: []u32) -> f64 {
 		depths[0] += u32(zeros)
 		zeros = 0
 
-		depth := clamp(int(scale - math.log2(f64(frequency)) + 0.5), 1, CODE_LENGTH_MAX)
+		depth := clamp(int(scale - math.log2(f64(frequency)) + 0.5), 1, BROTLI_CODE_LENGTH_MAX)
 		depths[depth] += 1
 		deepest = max(deepest, depth)
 	}
@@ -2778,7 +2778,7 @@ CLUSTER_MAX :: 256
 // then uses cluster `mapping[r]`, and the first `clusters` rows hold the merged
 // histograms. Without `modelled` all rows share one cluster.
 cluster :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	histograms: []u32,
 	stride, rows: int,
 	mapping: []u8,
@@ -2895,7 +2895,7 @@ cluster :: proc(
 // Merges the rows of each batch of CLUSTER_BATCH by trying every pair of
 // them, and appends the rows that are left to `survivors`.
 cluster_batches :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	histograms: []u32,
 	stride, rows: int,
 	cost: []f64,
@@ -3016,7 +3016,7 @@ merge_rows :: proc(histograms: []u32, stride: int, into, from: i32, cost: []f64,
 
 // Repeatedly merges the pair of `members` that saves the most bits.
 merge_group :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	histograms: []u32,
 	stride: int,
 	members: []i32,
@@ -3132,7 +3132,7 @@ SPLIT_HISTOGRAMS_FAST :: 8
 // are refined by assigning every symbol to the histogram that codes it most
 // cheaply, with a price on switching, then similar histograms are merged.
 split_stream :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	data: []u16,
 	alphabet: int,
 	category: Category,

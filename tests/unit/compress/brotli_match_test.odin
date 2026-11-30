@@ -1,4 +1,4 @@
-package compress_brotli
+package async_compress
 
 import "base:runtime"
 import "core:mem"

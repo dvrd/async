@@ -1,4 +1,4 @@
-package compress_brotli
+package async_compress
 
 // Generated from dictionary.bin: the static dictionary words chained by the
 // hash of their first four bytes (hash4, top DICTIONARY_HASH_BITS bits), in

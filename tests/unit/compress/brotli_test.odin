@@ -1,62 +1,13 @@
-package compress_brotli
+package async_compress
 
 import "core:bytes"
 import core_compress "core:compress"
 import "core:mem"
 import "core:testing"
 
-// Deterministic inputs that exercise literals, short and long matches, runs,
-// incompressible data and the stored-block size boundaries. A copy of the
-// one in tests/unit/compress/step/step_test.odin, which builds apart.
-deflate_sample :: proc(kind, size: int, allocator := context.allocator) -> []u8 {
-	data := make([]u8, size, allocator)
-	state := u32(0x9e3779b9) + u32(kind) * 7919
-
-	next :: proc(state: ^u32) -> u32 {
-		state^ ~= state^ << 13
-		state^ ~= state^ >> 17
-		state^ ~= state^ << 5
-
-		return state^
-	}
-
-	pattern := "abcabcabd"
-	words := [?]string{"stream", "window", "header", "value", "return", "import", "package", " ", "\n", "{", "}", "0123"}
-
-	for index := 0; index < size; {
-		switch kind {
-		case 0:
-			data[index] = u8(next(&state))
-			index += 1
-		case 1:
-			word := words[next(&state) % len(words)]
-			index += copy(data[index:], word)
-		case 2:
-			data[index] = pattern[index % 9]
-			index += 1
-		case 3:
-			data[index] = 0
-			index += 1
-		case:
-			// Mostly text with occasional noise and far back-references.
-			if next(&state) % 16 == 0 || index < 64 {
-				data[index] = u8(next(&state))
-				index += 1
-			} else {
-				from := int(next(&state)) % index
-				count := min(int(next(&state) % 300) + 3, size - index, index - from)
-				copy(data[index:][:count], data[from:][:count])
-				index += count
-			}
-		}
-	}
-
-	return data
-}
-
-brotli_decode :: proc(data: []u8) -> (plain: []u8, err: Error) {
+brotli_decode :: proc(data: []u8) -> (plain: []u8, err: Brotli_Any_Error) {
 	output: [dynamic]u8
-	err = decompress(&output, data)
+	err = brotli_decompress(&output, data)
 
 	return output[:], err
 }
@@ -127,15 +78,15 @@ brotli_decode_rejects_damaged_streams :: proc(t: ^testing.T) {
 	extra, trailing_error := brotli_decode(trailing)
 	delete(extra)
 
-	testing.expect_value(t, trailing_error, Error(E_Brotli.Trailing_Data))
+	testing.expect_value(t, trailing_error, Brotli_Any_Error(E_Brotli.Trailing_Data))
 }
 
 @(test)
 brotli_stream_encoder_round_trips :: proc(t: ^testing.T) {
-	e := new(Stream_Encoder)
+	e := new(Brotli_Stream_Encoder)
 	defer free(e)
 
-	sizes := [?]int{0, 1, 5, 4096, STREAM_BLOCK, STREAM_BLOCK + 1, 200_000}
+	sizes := [?]int{0, 1, 5, 4096, BROTLI_STREAM_BLOCK, BROTLI_STREAM_BLOCK + 1, 200_000}
 	chunks := [?]int{1, 7, 4096, 1 << 20}
 
 	for kind in 0 ..< 3 {
@@ -143,11 +94,11 @@ brotli_stream_encoder_round_trips :: proc(t: ^testing.T) {
 			sample := deflate_sample(kind, size)
 			defer delete(sample)
 
-			packed := make([]u8, stream_bound(size))
+			packed := make([]u8, brotli_stream_bound(size))
 			defer delete(packed)
 
-			stream_reset(e)
-			written, ok := stream_encode_into(e, sample, packed)
+			brotli_stream_reset(e)
+			written, ok := brotli_stream_encode_into(e, sample, packed)
 			testing.expectf(t, ok, "stream encode failed: kind %d size %d", kind, size)
 
 			unpacked, err := brotli_decode(packed[:written])
@@ -166,18 +117,18 @@ brotli_stream_encoder_round_trips :: proc(t: ^testing.T) {
 				defer delete(pieces)
 
 				scratch: [97]u8
-				stream_reset(e)
+				brotli_stream_reset(e)
 
 				for offset := 0; offset < size; {
-					offset += stream_write(e, sample[offset:min(offset + chunk, size)])
+					offset += brotli_stream_write(e, sample[offset:min(offset + chunk, size)])
 
-					for count := stream_pull(e, scratch[:]); count > 0; count = stream_pull(e, scratch[:]) {
+					for count := brotli_stream_pull(e, scratch[:]); count > 0; count = brotli_stream_pull(e, scratch[:]) {
 						append(&pieces, ..scratch[:count])
 					}
 				}
 
-				for !stream_finish(e) {
-					count := stream_pull(e, scratch[:])
+				for !brotli_stream_finish(e) {
+					count := brotli_stream_pull(e, scratch[:])
 					testing.expect(t, count > 0, "stream finish stalled")
 					append(&pieces, ..scratch[:count])
 
@@ -186,7 +137,7 @@ brotli_stream_encoder_round_trips :: proc(t: ^testing.T) {
 					}
 				}
 
-				for count := stream_pull(e, scratch[:]); count > 0; count = stream_pull(e, scratch[:]) {
+				for count := brotli_stream_pull(e, scratch[:]); count > 0; count = brotli_stream_pull(e, scratch[:]) {
 					append(&pieces, ..scratch[:count])
 				}
 
@@ -198,28 +149,28 @@ brotli_stream_encoder_round_trips :: proc(t: ^testing.T) {
 
 @(test)
 brotli_stream_encoder_respects_output_limit :: proc(t: ^testing.T) {
-	e := new(Stream_Encoder)
+	e := new(Brotli_Stream_Encoder)
 	defer free(e)
 
 	sample := deflate_sample(2, 100_000)
 	defer delete(sample)
 
-	packed := make([]u8, stream_bound(len(sample)))
+	packed := make([]u8, brotli_stream_bound(len(sample)))
 	defer delete(packed)
 
-	stream_reset(e)
-	written, ok := stream_encode_into(e, sample, packed)
+	brotli_stream_reset(e)
+	written, ok := brotli_stream_encode_into(e, sample, packed)
 	testing.expect(t, ok)
 
-	stream_reset(e, written)
-	_, ok = stream_encode_into(e, sample, packed)
+	brotli_stream_reset(e, written)
+	_, ok = brotli_stream_encode_into(e, sample, packed)
 	testing.expect(t, ok, "exact limit must fit")
 
-	stream_reset(e, written - 1)
-	_, ok = stream_encode_into(e, sample, packed)
+	brotli_stream_reset(e, written - 1)
+	_, ok = brotli_stream_encode_into(e, sample, packed)
 	testing.expect(t, !ok, "limit below the stream size must fail")
 
-	_, ok = stream_encode_into(e, sample, packed[:written - 1])
+	_, ok = brotli_stream_encode_into(e, sample, packed[:written - 1])
 	testing.expect(t, !ok, "short destination must fail")
 }
 
@@ -236,7 +187,7 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 	Limit :: struct {
 		expected: int,
 		limit:    int,
-		err:      Error,
+		err:      Brotli_Any_Error,
 	}
 
 	limits := [?]Limit {
@@ -257,7 +208,7 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 
 	for limit in limits {
 		append(&output, "stale")
-		err := decompress(&output, packed, limit.expected, limit.limit)
+		err := brotli_decompress(&output, packed, limit.expected, limit.limit)
 
 		testing.expectf(t, err == limit.err, "expected %d limit %d: %v", limit.expected, limit.limit, err)
 
@@ -274,7 +225,7 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 		}
 	}
 
-	testing.expect_value(t, decompress_from_bytes(nil, packed), Error(core_compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, brotli_decompress_from_bytes(nil, packed), Brotli_Any_Error(core_compress.General_Error.Incompatible_Options))
 }
 
 @(test)
@@ -282,7 +233,7 @@ brotli_decompress_reads_a_stream_context :: proc(t: ^testing.T) {
 	data := deflate_sample(1, 400000)
 	defer delete(data)
 
-	for level in ([?]Level{.Fastest, .Default}) {
+	for level in ([?]Brotli_Level{.Fastest, .Default}) {
 		packed, encode_error := brotli_encode(data, level)
 		defer delete(packed)
 
@@ -297,14 +248,14 @@ brotli_decompress_reads_a_stream_context :: proc(t: ^testing.T) {
 		z := core_compress.init_context(bytes.reader_init(&reader, packed), &output, buffer = backing[:])
 		defer core_compress.destroy_context(&z)
 
-		testing.expect_value(t, decompress(&z), nil)
+		testing.expect_value(t, brotli_decompress(&z), nil)
 		testing.expect_value(t, z.bytes_written, i64(len(data)))
 		testing.expect(t, bytes.equal(output[:], data))
 
 		// One byte short, and one byte more.
 		bytes.reader_init(&reader, packed[:len(packed) - 1])
 		z = core_compress.init_context(bytes.reader_to_stream(&reader), &output, buffer = backing[:])
-		testing.expect(t, decompress(&z) != nil)
+		testing.expect(t, brotli_decompress(&z) != nil)
 
 		longer := make([]u8, len(packed) + 1)
 		defer delete(longer)
@@ -312,7 +263,7 @@ brotli_decompress_reads_a_stream_context :: proc(t: ^testing.T) {
 		copy(longer, packed)
 		bytes.reader_init(&reader, longer)
 		z = core_compress.init_context(bytes.reader_to_stream(&reader), &output, buffer = backing[:])
-		testing.expect_value(t, decompress(&z), Error(E_Brotli.Trailing_Data))
+		testing.expect_value(t, brotli_decompress(&z), Brotli_Any_Error(E_Brotli.Trailing_Data))
 	}
 
 }
@@ -394,7 +345,7 @@ brotli_declared_length_does_not_preallocate :: proc(t: ^testing.T) {
 	put_padding(&w)
 
 	output := make([dynamic]u8, tracked)
-	err := decompress(&output, w.bytes[:], allocator = tracked)
+	err := brotli_decompress(&output, w.bytes[:], allocator = tracked)
 	delete(output)
 
 	testing.expect(t, err != nil)
@@ -415,63 +366,63 @@ brotli_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	put_tree_count_bomb(&w)
 
 	output := make([dynamic]u8, tracked)
-	err := decompress(&output, w.bytes[:], allocator = tracked)
+	err := brotli_decompress(&output, w.bytes[:], allocator = tracked)
 	delete(output)
 
-	testing.expect_value(t, err, Error(E_Brotli.Table_Limit))
+	testing.expect_value(t, err, Brotli_Any_Error(E_Brotli.Table_Limit))
 	testing.expectf(t, track.peak_memory_allocated < 1 << 20, "peak %d bytes for %d input bytes", track.peak_memory_allocated, len(w.bytes))
 }
 
 @(test)
 brotli_stream_encoder_reports_pending_finished_and_overflow :: proc(t: ^testing.T) {
-	e := new(Stream_Encoder)
+	e := new(Brotli_Stream_Encoder)
 	defer free(e)
 
-	sample := deflate_sample(1, 3 * STREAM_BLOCK)
+	sample := deflate_sample(1, 3 * BROTLI_STREAM_BLOCK)
 	defer delete(sample)
 
-	stream_reset(e)
-	testing.expect_value(t, stream_pending(e), 0)
-	testing.expect(t, !stream_finished(e) && !stream_overflow(e))
+	brotli_stream_reset(e)
+	testing.expect_value(t, brotli_stream_pending(e), 0)
+	testing.expect(t, !brotli_stream_finished(e) && !brotli_stream_overflow(e))
 
 	packed := make([dynamic]u8)
 	defer delete(packed)
 	scratch: [97]u8
 	saw_pending := false
 	for offset := 0; offset < len(sample); {
-		offset += stream_write(e, sample[offset:])
-		pending := stream_pending(e)
+		offset += brotli_stream_write(e, sample[offset:])
+		pending := brotli_stream_pending(e)
 		saw_pending ||= pending > 0
-		count := stream_pull(e, scratch[:])
+		count := brotli_stream_pull(e, scratch[:])
 		testing.expect_value(t, count, min(pending, len(scratch)))
-		testing.expect_value(t, stream_pending(e), pending - count)
+		testing.expect_value(t, brotli_stream_pending(e), pending - count)
 		append(&packed, ..scratch[:count])
 	}
 	testing.expect(t, saw_pending, "full blocks produce output before finish")
-	testing.expect(t, !stream_finished(e))
-	for !stream_finish(e) {
-		testing.expect(t, stream_pending(e) > 0, "finish waits only for pending output")
-		append(&packed, ..scratch[:stream_pull(e, scratch[:])])
+	testing.expect(t, !brotli_stream_finished(e))
+	for !brotli_stream_finish(e) {
+		testing.expect(t, brotli_stream_pending(e) > 0, "finish waits only for pending output")
+		append(&packed, ..scratch[:brotli_stream_pull(e, scratch[:])])
 	}
 	// The last meta-block is pending after a successful finish.
-	testing.expect(t, stream_finished(e) && !stream_overflow(e))
-	testing.expect(t, stream_pending(e) > 0)
-	for stream_pending(e) > 0 {
-		append(&packed, ..scratch[:stream_pull(e, scratch[:])])
+	testing.expect(t, brotli_stream_finished(e) && !brotli_stream_overflow(e))
+	testing.expect(t, brotli_stream_pending(e) > 0)
+	for brotli_stream_pending(e) > 0 {
+		append(&packed, ..scratch[:brotli_stream_pull(e, scratch[:])])
 	}
 	unpacked, err := brotli_decode(packed[:])
 	defer delete(unpacked)
 	testing.expect(t, err == nil && bytes.equal(unpacked, sample))
 
 	// A ceiling below the stream's size fails it until the next reset.
-	stream_reset(e, 8)
-	output := make([]u8, stream_bound(len(sample)))
+	brotli_stream_reset(e, 8)
+	output := make([]u8, brotli_stream_bound(len(sample)))
 	defer delete(output)
-	_, ok := stream_encode_into(e, sample, output)
+	_, ok := brotli_stream_encode_into(e, sample, output)
 	testing.expect(t, !ok)
-	testing.expect(t, stream_overflow(e) && !stream_finished(e))
-	testing.expect(t, !stream_finish(e) && stream_write(e, sample) == 0)
-	stream_reset(e)
-	testing.expect(t, !stream_overflow(e) && !stream_finished(e))
-	testing.expect_value(t, stream_pending(e), 0)
+	testing.expect(t, brotli_stream_overflow(e) && !brotli_stream_finished(e))
+	testing.expect(t, !brotli_stream_finish(e) && brotli_stream_write(e, sample) == 0)
+	brotli_stream_reset(e)
+	testing.expect(t, !brotli_stream_overflow(e) && !brotli_stream_finished(e))
+	testing.expect_value(t, brotli_stream_pending(e), 0)
 }

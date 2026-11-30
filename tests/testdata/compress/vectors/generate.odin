@@ -6,7 +6,7 @@
 package deflate_vectors
 
 import "core:compress/deflate"
-import "shared:async/compress/step"
+import compress_api "shared:async/compress"
 import "core:fmt"
 import "core:os"
 
@@ -26,12 +26,12 @@ write_vector :: proc(name: string, packed: []u8) {
 }
 
 // One gzip member from the pull-style encoder, flushed every `flush_every` input bytes when not zero.
-stream_vector :: proc(e: ^step.Deflate_Encoder, level: deflate.Deflate_Level, flush_every: int) -> []u8 {
+stream_vector :: proc(e: ^compress_api.Deflate_Encoder, level: deflate.Deflate_Level, flush_every: int) -> []u8 {
 	packed: [dynamic]u8
 	buffer: [4096]u8
 	rest := PAYLOAD
 
-	if err := step.deflate_encoder_reset(e, .Gzip, level); err != nil {
+	if err := compress_api.deflate_encoder_reset(e, .Gzip, level); err != nil {
 		fmt.eprintfln("reset: %v", err)
 		os.exit(1)
 	}
@@ -41,35 +41,35 @@ stream_vector :: proc(e: ^step.Deflate_Encoder, level: deflate.Deflate_Level, fl
 		rest = rest[len(piece):]
 
 		for len(piece) > 0 {
-			piece = piece[step.deflate_encoder_write(e, piece):]
-			append(&packed, ..buffer[:step.deflate_encoder_pull(e, buffer[:])])
+			piece = piece[compress_api.deflate_encoder_write(e, piece):]
+			append(&packed, ..buffer[:compress_api.deflate_encoder_pull(e, buffer[:])])
 		}
 
-		for flush_every > 0 && !step.deflate_encoder_flush(e) {
-			append(&packed, ..buffer[:step.deflate_encoder_pull(e, buffer[:])])
+		for flush_every > 0 && !compress_api.deflate_encoder_flush(e) {
+			append(&packed, ..buffer[:compress_api.deflate_encoder_pull(e, buffer[:])])
 		}
 	}
 
-	for !step.deflate_encoder_finish(e) {
-		append(&packed, ..buffer[:step.deflate_encoder_pull(e, buffer[:])])
+	for !compress_api.deflate_encoder_finish(e) {
+		append(&packed, ..buffer[:compress_api.deflate_encoder_pull(e, buffer[:])])
 	}
 
-	for step.deflate_encoder_pending(e) > 0 {
-		append(&packed, ..buffer[:step.deflate_encoder_pull(e, buffer[:])])
+	for compress_api.deflate_encoder_pending(e) > 0 {
+		append(&packed, ..buffer[:compress_api.deflate_encoder_pull(e, buffer[:])])
 	}
 
 	return packed[:]
 }
 
 main :: proc() {
-	e: step.Deflate_Encoder
+	e: compress_api.Deflate_Encoder
 
-	if err := step.deflate_encoder_init(&e, .Gzip); err != nil {
+	if err := compress_api.deflate_encoder_init(&e, .Gzip); err != nil {
 		fmt.eprintfln("init: %v", err)
 		os.exit(1)
 	}
 
-	defer step.deflate_encoder_destroy(&e)
+	defer compress_api.deflate_encoder_destroy(&e)
 
 	write_vector("stream-level-1.gz", stream_vector(&e, .Level_1, 0))
 	write_vector("stream-level-6.gz", stream_vector(&e, .Level_6, 0))

@@ -1,4 +1,4 @@
-package compress_brotli
+package async_compress
 
 import "base:intrinsics"
 import "base:runtime"
@@ -277,7 +277,7 @@ fast_look :: #force_inline proc(src: []u8, table: [^]u32, position: int, shift, 
 // next position have been read, so those reads are started first and the
 // bookkeeping of the copy is done while they are under way.
 parse_fast :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	start, end: int,
 	records: []Fast_Record,
 	histograms: ^Fast_Histograms,
@@ -574,7 +574,7 @@ lazy_find :: #force_inline proc(
 // the last CACHE distances and SLOTS positions per bucket, a copy given up
 // for a clearly better one starting later, every position of a copy entered.
 parse_lazy :: proc(
-	e: ^Encoder,
+	e: ^Brotli_Encoder,
 	start, end: int,
 	records: []Fast_Record,
 	histograms: ^Fast_Histograms,
@@ -899,7 +899,7 @@ deep_find :: #force_inline proc(
 // Parses src[start:end] into e.commands. Levels 5 to 9: the CACHE recent
 // distances, a bucket of positions and the static dictionary, a copy given up
 // for a clearly better one starting later, every position of a copy entered.
-parse_deep :: proc(e: ^Encoder, start, end: int, $CACHE: int) -> runtime.Allocator_Error #no_bounds_check {
+parse_deep :: proc(e: ^Brotli_Encoder, start, end: int, $CACHE: int) -> runtime.Allocator_Error #no_bounds_check {
 	f := &e.finder
 	t := deep_table(f)
 	src := e.src
@@ -1086,7 +1086,7 @@ fast_command :: #force_inline proc(
 
 // Parses src[start:end] and writes it as a meta-block with one prefix code
 // per alphabet and no context modelling, or as stored bytes when smaller.
-write_fast_meta_block :: proc(e: ^Encoder, records: []Fast_Record, start, end: int, last: bool) -> runtime.Allocator_Error #no_bounds_check {
+write_fast_meta_block :: proc(e: ^Brotli_Encoder, records: []Fast_Record, start, end: int, last: bool) -> runtime.Allocator_Error #no_bounds_check {
 	w := &e.writer
 	src := e.src
 	mark_size := len(w.out)
@@ -1098,13 +1098,13 @@ write_fast_meta_block :: proc(e: ^Encoder, records: []Fast_Record, start, end: i
 	total, trailing: int
 
 	#partial switch e.level {
-	case Level(0):
+	case Brotli_Level(0):
 		total, trailing = parse_fast(e, start, end, records, &histograms, 1)
-	case Level(1):
+	case Brotli_Level(1):
 		total, trailing = parse_fast(e, start, end, records, &histograms, 2)
-	case Level(2):
+	case Brotli_Level(2):
 		total, trailing = parse_lazy(e, start, end, records, &histograms, 2, 1)
-	case Level(3):
+	case Brotli_Level(3):
 		total, trailing = parse_lazy(e, start, end, records, &histograms, 4, 2)
 	case:
 		total, trailing = parse_lazy(e, start, end, records, &histograms, 8, 2)
@@ -1319,10 +1319,10 @@ Optimal :: struct {
 	group_leads:  [256]u16,
 }
 
-optimal_make :: proc(e: ^Encoder, block_max: int, allocator: runtime.Allocator) -> (o: ^Optimal, err: runtime.Allocator_Error) {
+optimal_make :: proc(e: ^Brotli_Encoder, block_max: int, allocator: runtime.Allocator) -> (o: ^Optimal, err: runtime.Allocator_Error) {
 	o = new(Optimal, allocator) or_return
 
-	window := 1 << WINDOW_BITS_MIN
+	window := 1 << BROTLI_WINDOW_BITS_MIN
 
 	for window < min(len(e.src), e.window_max + 1) {
 		window <<= 1
@@ -1425,7 +1425,7 @@ word_class :: proc(kind: u8) -> (class: Word_Class, whole: bool) {
 }
 
 // Parses src[start:end] into e.commands.
-parse_optimal :: proc(e: ^Encoder, o: ^Optimal, block: ^Meta_Block, start, end: int) -> runtime.Allocator_Error {
+parse_optimal :: proc(e: ^Brotli_Encoder, o: ^Optimal, block: ^Meta_Block, start, end: int) -> runtime.Allocator_Error {
 	ring := e.ring
 	collect_matches(e, o, start, end) or_return
 
@@ -1616,7 +1616,7 @@ dictionary_matches :: proc(o: ^Optimal, src: []u8, position, limit, reach: int, 
 
 // Stores `position` in its tree and, when `collect`, appends the matches
 // longer than `best` met on the way down, nearest first per length.
-tree_search :: proc(e: ^Encoder, o: ^Optimal, position, limit, best: int, collect: bool) -> (longest: int, err: runtime.Allocator_Error) #no_bounds_check {
+tree_search :: proc(e: ^Brotli_Encoder, o: ^Optimal, position, limit, best: int, collect: bool) -> (longest: int, err: runtime.Allocator_Error) #no_bounds_check {
 	src := e.src
 	longest = best
 	reach := min(position, e.window_max)
@@ -1745,7 +1745,7 @@ near_matches :: proc(o: ^Optimal, src: []u8, position, limit: int) -> (best: int
 
 // Caches, per position, its matches by increasing length: the nearest two and
 // three byte ones, the tree's, then static dictionary words longer than those.
-collect_matches :: proc(e: ^Encoder, o: ^Optimal, start, end: int) -> runtime.Allocator_Error #no_bounds_check {
+collect_matches :: proc(e: ^Brotli_Encoder, o: ^Optimal, start, end: int) -> runtime.Allocator_Error #no_bounds_check {
 	src := e.src
 	clear(&o.matches)
 
@@ -1825,7 +1825,7 @@ symbol_costs :: proc(histogram: []u32, costs: []f32, fallback: f32) {
 	}
 }
 
-set_model :: proc(e: ^Encoder, o: ^Optimal, block: ^Meta_Block, start, end: int, flat: bool) {
+set_model :: proc(e: ^Brotli_Encoder, o: ^Optimal, block: ^Meta_Block, start, end: int, flat: bool) {
 	src := e.src
 
 	for tree in 0 ..< block.literal_trees {
@@ -2197,7 +2197,7 @@ scan_resume :: #force_inline proc(o: ^Optimal, scan: ^Scan, at: int, floor: ^f64
 }
 
 // Offers, from every start, the copies that begin at node `at`.
-relax :: proc(e: ^Encoder, o: ^Optimal, starts: []Start, at, position, limit: int, cached: []Cached_Match) #no_bounds_check {
+relax :: proc(e: ^Brotli_Encoder, o: ^Optimal, starts: []Start, at, position, limit: int, cached: []Cached_Match) #no_bounds_check {
 	costs := o.costs
 
 	// Below the top level only the cheapest start is extended.
@@ -2244,7 +2244,7 @@ relax :: proc(e: ^Encoder, o: ^Optimal, starts: []Start, at, position, limit: in
 	}
 }
 
-shortest_path :: proc(e: ^Encoder, o: ^Optimal, start, end: int) -> runtime.Allocator_Error #no_bounds_check {
+shortest_path :: proc(e: ^Brotli_Encoder, o: ^Optimal, start, end: int) -> runtime.Allocator_Error #no_bounds_check {
 	count := end - start
 	nodes := o.nodes[:count + 1]
 	costs := o.costs[:count + 1]

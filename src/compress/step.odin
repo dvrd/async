@@ -9,7 +9,7 @@ keeps neither slice. `core:compress/deflate` and the other codecs of
 choice when the whole input is already in memory.
 */
 
-package compress_step
+package async_compress
 
 import "base:intrinsics"
 import "base:runtime"
@@ -723,7 +723,7 @@ PRECODE_SYMBOLS :: 19
 @(private)
 MATCH_MAX :: 258
 @(private)
-CODE_LENGTH_MAX :: 15
+INFLATE_CODE_LENGTH_MAX :: 15
 
 // Bits that index the first level of each table. A longer code continues in a
 // second level of its own, sized for the longest code that shares its prefix.
@@ -739,7 +739,7 @@ PRECODE_ROOT :: 7
 // code sits in a subtree of the greatest depth: 288/6 subtrees of 32 entries for
 // literals, 30/8 of 128 for distances.
 @(private)
-LITERAL_TABLE_SIZE :: 1 << LITERAL_ROOT + 1536
+INFLATE_LITERAL_TABLE_SIZE :: 1 << LITERAL_ROOT + 1536
 @(private)
 DISTANCE_TABLE_SIZE :: 1 << DISTANCE_ROOT + 512
 @(private)
@@ -749,10 +749,10 @@ PRECODE_TABLE_SIZE :: 1 << PRECODE_ROOT
 // what it is, and its value (a literal, a base length or distance, a code length
 // or the offset of a second level).
 @(private)
-Entry :: u32
+Inflate_Entry :: u32
 
 @(private)
-Entry_Kind :: enum u32 {
+Inflate_Entry_Kind :: enum u32 {
 	Invalid,
 	Literal,
 	Length,
@@ -763,17 +763,17 @@ Entry_Kind :: enum u32 {
 }
 
 @(private)
-entry :: #force_inline proc "contextless" (kind: Entry_Kind, value: u32, extra: u32 = 0) -> Entry {
+inflate_entry :: #force_inline proc "contextless" (kind: Inflate_Entry_Kind, value: u32, extra: u32 = 0) -> Inflate_Entry {
 	return value << 16 | u32(kind) << 12 | extra << 8
 }
 @(private)
-entry_bits :: #force_inline proc "contextless" (e: Entry) -> u8 {return u8(e)}
+inflate_entry_bits :: #force_inline proc "contextless" (e: Inflate_Entry) -> u8 {return u8(e)}
 @(private)
-entry_extra :: #force_inline proc "contextless" (e: Entry) -> u8 {return u8(e >> 8) & 0xf}
+inflate_entry_extra :: #force_inline proc "contextless" (e: Inflate_Entry) -> u8 {return u8(e >> 8) & 0xf}
 @(private)
-entry_kind :: #force_inline proc "contextless" (e: Entry) -> Entry_Kind {return Entry_Kind(e >> 12 & 0xf)}
+inflate_entry_kind :: #force_inline proc "contextless" (e: Inflate_Entry) -> Inflate_Entry_Kind {return Inflate_Entry_Kind(e >> 12 & 0xf)}
 @(private)
-entry_value :: #force_inline proc "contextless" (e: Entry) -> int {return int(e >> 16)}
+inflate_entry_value :: #force_inline proc "contextless" (e: Inflate_Entry) -> int {return int(e >> 16)}
 
 @(private, rodata)
 LENGTH_BASE := [29]u16{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258}
@@ -846,9 +846,9 @@ Inflate_Decoder :: struct {
 	history_at:        int,
 	history_size:      int,
 	history:           [INFLATE_WINDOW_SIZE]u8,
-	literals:          [LITERAL_TABLE_SIZE]Entry,
-	distances:         [DISTANCE_TABLE_SIZE]Entry,
-	precodes:          [PRECODE_TABLE_SIZE]Entry,
+	literals:          [INFLATE_LITERAL_TABLE_SIZE]Inflate_Entry,
+	distances:         [DISTANCE_TABLE_SIZE]Inflate_Entry,
+	precodes:          [PRECODE_TABLE_SIZE]Inflate_Entry,
 	lengths:           [LITERAL_SYMBOLS + DISTANCE_SYMBOLS]u8,
 	precode_lengths:   [PRECODE_SYMBOLS]u8,
 }
@@ -1056,11 +1056,11 @@ inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool,
 				need_input = r.err == .None
 				break
 			}
-			if entry_kind(e) != .Code_Length {
+			if inflate_entry_kind(e) != .Code_Length {
 				r.err = .Malformed
 				break
 			}
-			symbol := entry_value(e)
+			symbol := inflate_entry_value(e)
 			if symbol < 16 {
 				d.lengths[d.index] = u8(symbol)
 				d.index += 1
@@ -1121,15 +1121,15 @@ inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool,
 				need_input = r.err == .None
 				break
 			}
-			#partial switch entry_kind(e) {
+			#partial switch inflate_entry_kind(e) {
 			case .Literal:
-				d.literal = u8(entry_value(e))
+				d.literal = u8(inflate_entry_value(e))
 				d.phase = .Literal
 			case .End:
 				d.phase = .End if d.last_block else .Block
 			case .Length:
-				d.remaining = entry_value(e)
-				d.extra_bits = entry_extra(e)
+				d.remaining = inflate_entry_value(e)
+				d.extra_bits = inflate_entry_extra(e)
 				d.phase = .Length_Extra
 			case:
 				r.err = .Malformed
@@ -1161,12 +1161,12 @@ inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool,
 				need_input = r.err == .None
 				break
 			}
-			if entry_kind(e) != .Distance {
+			if inflate_entry_kind(e) != .Distance {
 				r.err = .Malformed
 				break
 			}
-			d.distance = entry_value(e)
-			d.extra_bits = entry_extra(e)
+			d.distance = inflate_entry_value(e)
+			d.extra_bits = inflate_entry_extra(e)
 			d.phase = .Distance_Extra
 		case .Distance_Extra:
 			value, ok := inflate_bits(d, input, r, d.extra_bits)
@@ -1304,13 +1304,13 @@ inflate_bits :: proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_Result, count:
 // bits than are in hand. Only then is another byte left unread, so a code is
 // never read past its last bit. Not ok with no error set means more input.
 @(private)
-inflate_code :: proc(d: ^Inflate_Decoder, table: []Entry, $ROOT: uint, input: []u8, r: ^Decode_Result) -> (e: Entry, ok: bool) #no_bounds_check {
+inflate_code :: proc(d: ^Inflate_Decoder, table: []Inflate_Entry, $ROOT: uint, input: []u8, r: ^Decode_Result) -> (e: Inflate_Entry, ok: bool) #no_bounds_check {
 	for {
 		e = table[d.bit_buffer & (1 << ROOT - 1)]
-		need := entry_bits(e)
-		if entry_kind(e) == .Sub {
-			e = table[entry_value(e) + int(d.bit_buffer >> ROOT & (u64(1) << entry_extra(e) - 1))]
-			need = u8(ROOT) + entry_bits(e)
+		need := inflate_entry_bits(e)
+		if inflate_entry_kind(e) == .Sub {
+			e = table[inflate_entry_value(e) + int(d.bit_buffer >> ROOT & (u64(1) << inflate_entry_extra(e) - 1))]
+			need = u8(ROOT) + inflate_entry_bits(e)
 		}
 		if need <= d.bit_count {
 			d.bit_buffer >>= need
@@ -1353,50 +1353,50 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 		count |= 56
 
 		e := literals[bits & (1 << LITERAL_ROOT - 1)]
-		if entry_kind(e) == .Sub {
+		if inflate_entry_kind(e) == .Sub {
 			bits >>= LITERAL_ROOT; count -= LITERAL_ROOT
-			e = literals[entry_value(e) + int(bits & (u64(1) << entry_extra(e) - 1))]
+			e = literals[inflate_entry_value(e) + int(bits & (u64(1) << inflate_entry_extra(e) - 1))]
 		}
-		bits >>= entry_bits(e); count -= u64(entry_bits(e))
+		bits >>= inflate_entry_bits(e); count -= u64(inflate_entry_bits(e))
 
-		if entry_kind(e) == .Literal {
+		if inflate_entry_kind(e) == .Literal {
 			target[op] = u8(e >> 16)
 			op += 1; work += 1
 			// A literal took at most 15 of at least 56 bits: two more fit.
 			for _ in 0 ..< 2 {
 				e = literals[bits & (1 << LITERAL_ROOT - 1)]
-				if entry_kind(e) != .Literal {
+				if inflate_entry_kind(e) != .Literal {
 					break
 				}
-				bits >>= entry_bits(e); count -= u64(entry_bits(e))
+				bits >>= inflate_entry_bits(e); count -= u64(inflate_entry_bits(e))
 				target[op] = u8(e >> 16)
 				op += 1; work += 1
 			}
 			continue
 		}
-		if entry_kind(e) == .End {
+		if inflate_entry_kind(e) == .End {
 			d.phase = .End if d.last_block else .Block
 			break
 		}
-		if entry_kind(e) != .Length {
+		if inflate_entry_kind(e) != .Length {
 			r.err = .Malformed
 			break
 		}
-		length := entry_value(e) + int(bits & (u64(1) << entry_extra(e) - 1))
-		bits >>= entry_extra(e); count -= u64(entry_extra(e))
+		length := inflate_entry_value(e) + int(bits & (u64(1) << inflate_entry_extra(e) - 1))
+		bits >>= inflate_entry_extra(e); count -= u64(inflate_entry_extra(e))
 
 		e = distances[bits & (1 << DISTANCE_ROOT - 1)]
-		if entry_kind(e) == .Sub {
+		if inflate_entry_kind(e) == .Sub {
 			bits >>= DISTANCE_ROOT; count -= DISTANCE_ROOT
-			e = distances[entry_value(e) + int(bits & (u64(1) << entry_extra(e) - 1))]
+			e = distances[inflate_entry_value(e) + int(bits & (u64(1) << inflate_entry_extra(e) - 1))]
 		}
-		bits >>= entry_bits(e); count -= u64(entry_bits(e))
-		if entry_kind(e) != .Distance {
+		bits >>= inflate_entry_bits(e); count -= u64(inflate_entry_bits(e))
+		if inflate_entry_kind(e) != .Distance {
 			r.err = .Malformed
 			break
 		}
-		distance := entry_value(e) + int(bits & (u64(1) << entry_extra(e) - 1))
-		bits >>= entry_extra(e); count -= u64(entry_extra(e))
+		distance := inflate_entry_value(e) + int(bits & (u64(1) << inflate_entry_extra(e) - 1))
+		bits >>= inflate_entry_extra(e); count -= u64(inflate_entry_extra(e))
 
 		if distance > available + op {
 			r.err = .Malformed
@@ -1430,21 +1430,21 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 // be complete; a literal or distance code may instead be a single code of one
 // bit, and a distance code may be empty for a block of literals only.
 @(private)
-inflate_build :: proc(table: []Entry, lengths: []u8, $ROOT: uint, alphabet: Alphabet) -> bool #no_bounds_check {
-	counts: [CODE_LENGTH_MAX + 1]int
+inflate_build :: proc(table: []Inflate_Entry, lengths: []u8, $ROOT: uint, alphabet: Alphabet) -> bool #no_bounds_check {
+	counts: [INFLATE_CODE_LENGTH_MAX + 1]int
 	for length in lengths {
 		counts[length] += 1
 	}
 	// A hole is known to be one only with all the bits of its level in hand.
 	for &e in table[:1 << ROOT] {
-		e = entry(.Invalid, 0) | Entry(ROOT)
+		e = inflate_entry(.Invalid, 0) | Inflate_Entry(ROOT)
 	}
 	if counts[0] == len(lengths) {
 		return alphabet == .Distance
 	}
 
 	left, longest := 1, 0
-	for length in 1 ..= CODE_LENGTH_MAX {
+	for length in 1 ..= INFLATE_CODE_LENGTH_MAX {
 		left = left << 1 - counts[length]
 		if left < 0 {
 			return false
@@ -1457,9 +1457,9 @@ inflate_build :: proc(table: []Entry, lengths: []u8, $ROOT: uint, alphabet: Alph
 		return false
 	}
 
-	next: [CODE_LENGTH_MAX + 1]u32
+	next: [INFLATE_CODE_LENGTH_MAX + 1]u32
 	code := u32(0)
-	for length in 1 ..= CODE_LENGTH_MAX {
+	for length in 1 ..= INFLATE_CODE_LENGTH_MAX {
 		code = (code + u32(counts[length - 1] if length > 1 else 0)) << 1
 		next[length] = code
 	}
@@ -1491,9 +1491,9 @@ inflate_build :: proc(table: []Entry, lengths: []u8, $ROOT: uint, alphabet: Alph
 				return false
 			}
 			for &e in table[free:][:size] {
-				e = entry(.Invalid, 0) | Entry(depth[prefix])
+				e = inflate_entry(.Invalid, 0) | Inflate_Entry(depth[prefix])
 			}
-			table[prefix] = entry(.Sub, u32(free), u32(depth[prefix])) | Entry(ROOT)
+			table[prefix] = inflate_entry(.Sub, u32(free), u32(depth[prefix])) | Inflate_Entry(ROOT)
 			start[prefix] = u16(free)
 			free += size
 		}
@@ -1503,36 +1503,36 @@ inflate_build :: proc(table: []Entry, lengths: []u8, $ROOT: uint, alphabet: Alph
 		if length == 0 {
 			continue
 		}
-		e: Entry
+		e: Inflate_Entry
 		switch alphabet {
 		case .Precode:
-			e = entry(.Code_Length, u32(symbol))
+			e = inflate_entry(.Code_Length, u32(symbol))
 		case .Literal:
 			switch {
 			case symbol < 256:
-				e = entry(.Literal, u32(symbol))
+				e = inflate_entry(.Literal, u32(symbol))
 			case symbol == 256:
-				e = entry(.End, 0)
+				e = inflate_entry(.End, 0)
 			case symbol < 257 + len(LENGTH_BASE):
-				e = entry(.Length, u32(LENGTH_BASE[symbol - 257]), u32(LENGTH_EXTRA[symbol - 257]))
+				e = inflate_entry(.Length, u32(LENGTH_BASE[symbol - 257]), u32(LENGTH_EXTRA[symbol - 257]))
 			case:
-				e = entry(.Invalid, 0)
+				e = inflate_entry(.Invalid, 0)
 			}
 		case .Distance:
 			if symbol < len(DISTANCE_BASE) {
-				e = entry(.Distance, u32(DISTANCE_BASE[symbol]), u32(DISTANCE_EXTRA[symbol]))
+				e = inflate_entry(.Distance, u32(DISTANCE_BASE[symbol]), u32(DISTANCE_EXTRA[symbol]))
 			} else {
-				e = entry(.Invalid, 0)
+				e = inflate_entry(.Invalid, 0)
 			}
 		}
 		if uint(length) <= ROOT {
-			e |= Entry(length)
+			e |= Inflate_Entry(length)
 			for i := int(reversed[symbol]); i < 1 << ROOT; i += 1 << uint(length) {
 				table[i] = e
 			}
 		} else {
 			prefix := reversed[symbol] & u16(1 << ROOT - 1)
-			e |= Entry(length) - Entry(ROOT)
+			e |= Inflate_Entry(length) - Inflate_Entry(ROOT)
 			for i := int(reversed[symbol] >> ROOT); i < 1 << depth[prefix]; i += 1 << (uint(length) - ROOT) {
 				table[int(start[prefix]) + i] = e
 			}

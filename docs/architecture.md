@@ -6,8 +6,8 @@ Each other directory of Odin source files under `src/` is a capsule. A capsule m
 
 | Layer | Packages |
 | --- | --- |
-| 0 | `budget`, `compress/step`, `http`, `http/hpack`, `owned`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
-| 1 | `compress/brotli`, `http/v1`, `http/v2`, `tls`, `websocket` |
+| 0 | `budget`, `compress`, `http`, `http/hpack`, `owned`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
+| 1 | `http/v1`, `http/v2`, `tls`, `websocket` |
 | 2 | `quic` |
 | 3 | `quic/harness` |
 | 4 | `quic/conn` |

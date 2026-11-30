@@ -11,7 +11,7 @@ import http2_api "http/v2"
 import http3_api "http/v3"
 import owned_api "owned"
 import quic_api "quic"
-import step_api "compress/step"
+import compress_api "compress"
 import websocket_api "websocket"
 
 // A name missing from src/async.odin fails to compile here; a name that
@@ -241,8 +241,8 @@ root_aliases_the_http_vocabulary_and_tls_errors :: proc(t: ^testing.T) {
 // renamed groups take their capsule's prefix.
 @(test)
 root_aliases_the_coding_http2_http3_and_quic_names :: proc(t: ^testing.T) {
-	result: step_api.Decode_Result = Coding_Decode_Result{status = Coding_Decode_Status.Done, err = Coding_Decode_Error.None}
-	testing.expect(t, result.status == step_api.Decode_Status.Done && result.err == .None)
+	result: compress_api.Decode_Result = Coding_Decode_Result{status = Coding_Decode_Status.Done, err = Coding_Decode_Error.None}
+	testing.expect(t, result.status == compress_api.Decode_Status.Done && result.err == .None)
 	coding: http_api.Content_Coding = Coding.Gzip
 	testing.expect_value(t, coding_token(coding), "gzip")
 

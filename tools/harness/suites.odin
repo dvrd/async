@@ -34,8 +34,7 @@ SUITE_OWNERS :: [?]string {
 	"http/hpack",
 	"http/v1",
 	"websocket",
-	"compress/brotli",
-	"compress/step",
+	"compress",
 	"http/v2",
 	"http/v2/interop",
 }
@@ -50,7 +49,7 @@ Layer :: struct {
 }
 LAYERS :: [?]Layer {
 	{"budget", 0},
-	{"compress/step", 0},
+	{"compress", 0},
 	{"http", 0},
 	{"http/hpack", 0},
 	{"owned", 0},
@@ -58,7 +57,6 @@ LAYERS :: [?]Layer {
 	{"quic/idle", 0},
 	{"quic/sim", 0},
 	{"runtime", 0},
-	{"compress/brotli", 1},
 	{"http/v1", 1},
 	{"websocket", 1},
 	{"http/v2", 1},

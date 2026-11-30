@@ -24,7 +24,7 @@ import http_api "http"
 import http2_api "http/v2"
 import http3_api "http/v3"
 import quic_api "quic"
-import step_api "compress/step"
+import compress_api "compress"
 import websocket_api "websocket"
 
 // ---- runtime (shared:async/runtime) ----
@@ -292,12 +292,12 @@ quic_reset_secrets_init :: quic_api.reset_secrets_init
 quic_reset_secrets_rotate :: quic_api.reset_secrets_rotate
 quic_reset_secrets_destroy :: quic_api.reset_secrets_destroy
 
-// ---- compress/step (shared:async/compress/step) ----
+// ---- compress (shared:async/compress) ----
 // A Body_Decoder step's result and failure (coding.odin).
 
-Coding_Decode_Result :: step_api.Decode_Result
-Coding_Decode_Status :: step_api.Decode_Status
-Coding_Decode_Error :: step_api.Decode_Error
+Coding_Decode_Result :: compress_api.Decode_Result
+Coding_Decode_Status :: compress_api.Decode_Status
+Coding_Decode_Error :: compress_api.Decode_Error
 
 // ---- websocket (shared:async/websocket) ----
 // The failures that WS_Close, WS_Refusal and ws_dial_failure carry.

@@ -6,6 +6,39 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### gzip, DEFLATE and Brotli are one package, shared:async/compress
+
+`shared:async/compress/step` (the incremental gzip and DEFLATE codec) and `shared:async/compress/brotli` were two packages under a folder that held nothing else. They are now one package, `shared:async/compress` (`src/compress/*.odin`), so the two import paths are gone. Its package name is `async_compress`, because `core:compress` owns the name `compress`: import it as `import compress "shared:async/compress"`. No behaviour changes and every public name stays public.
+
+The names of `compress/step` keep their names: they already say their codec (`Gzip_Decoder`, `Inflate_Decoder`, `Deflate_Encoder`, `inflate_gzip_decoder_*`, `inflate_decoder_*`, `deflate_encoder_*`) or are shared by every incremental decoder, Brotli's included (`Decode_Result`, `Decode_Status`, `Decode_Error`, `DECODE_MAX_WORK`, `decode_buffers_overlap`). The Brotli names that did not say Brotli take its prefix; the rest of the package (the format's tables and the encoder's internals, such as `Brotli`, `Brotli_Error`, `DICTIONARY`, `Command`, `Finder`, `Transform`) keeps its name.
+
+| Old (`shared:async/compress/brotli`) | New (`shared:async/compress`) |
+| --- | --- |
+| `compress`, `compress_to_dynamic`, `compress_to_slice`, `compress_bound` | `brotli_compress`, `brotli_compress_to_dynamic`, `brotli_compress_to_slice`, `brotli_compress_bound` |
+| `decompress`, `decompress_from_bytes`, `decompress_from_context` | `brotli_decompress`, `brotli_decompress_from_bytes`, `brotli_decompress_from_context` |
+| `Error` (the union those return) | `Brotli_Any_Error` (`Brotli_Error` stays the enum of stream errors) |
+| `Level`, `Parameters`, `PARAMETERS` | `Brotli_Level`, `Brotli_Parameters`, `BROTLI_PARAMETERS` |
+| `Decoder`, `Decoder_Phase`, `decoder_init`, `decoder_step`, `decoder_destroy` | `Brotli_Decoder`, `Brotli_Decoder_Phase`, `brotli_decoder_init`, `brotli_decoder_step`, `brotli_decoder_destroy` |
+| `DECODER_WINDOW_MIN`, `DECODER_WINDOW_MAX` | `BROTLI_DECODER_WINDOW_MIN`, `BROTLI_DECODER_WINDOW_MAX` |
+| `Load_Decoder`, `Entry` | `Brotli_Load_Decoder`, `Brotli_Entry` |
+| `Encoder`, `encoder_begin` | `Brotli_Encoder`, `brotli_encoder_begin` |
+| `Stream_Encoder` | `Brotli_Stream_Encoder` |
+| `stream_reset`, `stream_write`, `stream_pull`, `stream_finish`, `stream_pending`, `stream_finished`, `stream_overflow`, `stream_encode_into`, `stream_bound` | `brotli_stream_reset`, `brotli_stream_write`, `brotli_stream_pull`, `brotli_stream_finish`, `brotli_stream_pending`, `brotli_stream_finished`, `brotli_stream_overflow`, `brotli_stream_encode_into`, `brotli_stream_bound` |
+| `stream_buffer`, `stream_slide`, `stream_parse`, `stream_emit`, `stream_account` | `brotli_stream_buffer`, `brotli_stream_slide`, `brotli_stream_parse`, `brotli_stream_emit`, `brotli_stream_account` |
+| `STREAM_BLOCK`, `STREAM_WINDOW`, `STREAM_WINDOW_BITS`, `STREAM_HASH_BITS`, `STREAM_COMMANDS_MAX`, `STREAM_OUTPUT_MAX` | `BROTLI_STREAM_BLOCK`, `BROTLI_STREAM_WINDOW`, `BROTLI_STREAM_WINDOW_BITS`, `BROTLI_STREAM_HASH_BITS`, `BROTLI_STREAM_COMMANDS_MAX`, `BROTLI_STREAM_OUTPUT_MAX` |
+| `DEFAULT_MAX_OUTPUT_SIZE`, `DEFAULT_MAX_TABLE_BYTES`, `WINDOW_BITS_MIN`, `WINDOW_BITS_MAX` | `BROTLI_DEFAULT_MAX_OUTPUT_SIZE`, `BROTLI_DEFAULT_MAX_TABLE_BYTES`, `BROTLI_WINDOW_BITS_MIN`, `BROTLI_WINDOW_BITS_MAX` |
+| `COMPRESS_INPUT_MAX`, `COMPRESS_BLOCK_OVERHEAD`, `COMPRESS_SLACK` | `BROTLI_COMPRESS_INPUT_MAX`, `BROTLI_COMPRESS_BLOCK_OVERHEAD`, `BROTLI_COMPRESS_SLACK` |
+| `LITERAL_TABLE_SIZE`, `CODE_LENGTH_MAX` | `BROTLI_LITERAL_TABLE_SIZE`, `BROTLI_CODE_LENGTH_MAX` |
+| every other name of `compress/brotli` | the same name in `shared:async/compress` |
+
+| Old (`shared:async/compress/step`) | New (`shared:async/compress`) |
+| --- | --- |
+| every public name | the same name |
+
+The root names do not change: `Body_Encoder`, `Body_Decoder`, `coding_*` and `Coding_Decode_Result`, `Coding_Decode_Status`, `Coding_Decode_Error`, which now alias the merged package's types.
+
+**Hosts check**: Saba imports both paths (`src/core/content_coding.odin`, `tests/integration/core/content_coding_test.odin`, `tests/unit/assets/encoding_test.odin`) and must change them when it bumps its pin: one `import compress "shared:async/compress"`, then `brotli.Stream_Encoder`, `stream_reset`, `stream_write`, `stream_pull`, `stream_finish`, `compress`, `decompress` and `Level` become `compress.Brotli_Stream_Encoder`, `brotli_stream_reset`, `brotli_stream_write`, `brotli_stream_pull`, `brotli_stream_finish`, `brotli_compress`, `brotli_decompress` and `Brotli_Level`; `Deflate_Encoder` and the `deflate_encoder_*` procs it takes from `compress/step` only change package. `Body_Encoder` and `coding_encode_smaller` of the root replace all of them (see the `shared:async/compress` rows further down). surf imports neither path.
+
 ### The exchange and connection packages are part of the root
 
 `shared:async/http/exchange` (the response body hand-off between a handler and its connection) and `shared:async/connection` (the bridge executor between the runtime and `core:net`'s `Async_Connection`) were packages that only the root imported. They are now `src/exchange.odin` and `src/connection.odin` in the root package, so the two import paths are gone. Every public name is kept, under the root's prefix, and no signature or behaviour changes. The root already re-exported fourteen of the exchange names, which keep those names; the others, and every bridge name, were reachable only through the package and are root names now.
@@ -1084,9 +1117,9 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 | | `Client_Connect`, `client_connect_abort`, `client_connect_detach`, `client_connect_finish`, `client_connect_step`, `pool_connect_open`, `connect_read`, `connect_write` | `H3_Client_Tunnel` (`h3_tunnel_open`); for websockets `ws_connect_h3` |
 | | `Qpack_Config` | `H3_Qpack_Config` |
 | | `qpack_config_valid` | **missing**: checked by `h3_pool_init` only |
-| `shared:async/compress/brotli`, `shared:async/compress/step` (Saba core/content_coding) | `Stream_Encoder`, `stream_write`, `stream_pull`, `stream_finish`, `stream_reset`, `compress`, `Deflate_Encoder`, `deflate_encoder_*` | `Body_Encoder`, `body_encoder_*`; `coding_encode_smaller` for one-shot bodies |
+| `shared:async/compress/brotli`, `shared:async/compress/step`, now `shared:async/compress` (Saba core/content_coding) | `Stream_Encoder`, `stream_write`, `stream_pull`, `stream_finish`, `stream_reset`, `compress`, `Deflate_Encoder`, `deflate_encoder_*` | `Body_Encoder`, `body_encoder_*`; `coding_encode_smaller` for one-shot bodies |
 | | `brotli.Level` (Saba's levels 4 and 11) | one-shot: `coding_encode_smaller(..., best)` (4 or 11); streaming: **missing** (one brotli level) |
-| `shared:async/compress/step` (surf async/exchange, http) | `Gzip_Decoder`, `inflate_gzip_decoder_init`, `inflate_gzip_decoder_step`, `Decode_Error` | `Body_Decoder`, `body_decoder_init/step`, `Coding_Decode_Error` |
+| `shared:async/compress/step`, now `shared:async/compress` (surf async/exchange, http) | `Gzip_Decoder`, `inflate_gzip_decoder_init`, `inflate_gzip_decoder_step`, `Decode_Error` | `Body_Decoder`, `body_decoder_init/step`, `Coding_Decode_Error` |
 
 ### surf: `execute` over the async client (plan 032)
 

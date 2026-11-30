@@ -1,10 +1,9 @@
-package compress_brotli
+package async_compress
 
 import "core:bytes"
 import "core:mem"
 import "core:testing"
 import "core:strings"
-import "shared:async/compress/step"
 
 // Hand-assembled streams the reference encoder never emits.
 Test_Bit_Writer :: struct {
@@ -30,14 +29,12 @@ put_padding :: proc(w: ^Test_Bit_Writer) {
 	}
 }
 
-small := #load("../../../tests/testdata/compress/small.bin")
-
 // Streams were produced by the reference `brotli` CLI (generate/main.go)
 // at qualities 0, 1, 5, 9, 11 and lgwin 10, 16, 22 from six inputs.
-BROTLI_VECTORS := #load_directory("../../../tests/testdata/compress/brotli")
+BROTLI_VECTORS := #load_directory("../../tests/testdata/compress/brotli")
 
 Brotli_Run :: struct {
-	err:        step.Decode_Error,
+	err:        Decode_Error,
 	output:     [dynamic]u8,
 	violations: int,
 	steps:      int,
@@ -111,9 +108,9 @@ run_brotli :: proc(
 ) {
 	run.output.allocator = allocator
 
-	d: Decoder
-	run.err = decoder_init(&d, window, max_encoded, max_decoded, allocator)
-	defer decoder_destroy(&d)
+	d: Brotli_Decoder
+	run.err = brotli_decoder_init(&d, window, max_encoded, max_decoded, allocator)
+	defer brotli_decoder_destroy(&d)
 
 	if run.err != .None {
 		return
@@ -126,7 +123,7 @@ run_brotli :: proc(
 
 	for _ in 0 ..< 8_000_000 {
 		end := min(at + input_size, len(wire))
-		r := decoder_step(&d, wire[at:end], output, end == len(wire), work)
+		r := brotli_decoder_step(&d, wire[at:end], output, end == len(wire), work)
 		run.steps += 1
 		run.work += r.work
 
@@ -186,7 +183,7 @@ brotli_reference_vectors_across_input_and_output_partitions :: proc(t: ^testing.
 
 		for input_size in ([5]int{1, 2, 7, 4096, 1 << 30}) {
 			for output_size in ([4]int{1, 3, 4096, 1 << 20}) {
-				run := run_brotli(vector.wire, input_size, output_size, step.DECODE_MAX_WORK, window, enc, dec)
+				run := run_brotli(vector.wire, input_size, output_size, DECODE_MAX_WORK, window, enc, dec)
 				defer delete(run.output)
 
 				testing.expectf(t, run.err == .None && run.violations == 0, "%s in=%d out=%d: %v violations %d", vector.name, input_size, output_size, run.err, run.violations)
@@ -201,21 +198,21 @@ brotli_incremental_equals_one_shot_load :: proc(t: ^testing.T) {
 	vectors := brotli_vectors()
 	defer delete(vectors)
 
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
 	for vector in vectors {
 		buffer: [dynamic]u8
 		defer delete(buffer)
 
-		testing.expect_value(t, decompress(&buffer, vector.wire), nil)
+		testing.expect_value(t, brotli_decompress(&buffer, vector.wire), nil)
 
 		enc, dec := brotli_limits(vector.wire, vector.plain)
-		run := run_brotli(vector.wire, 4096, 4096, step.DECODE_MAX_WORK, window, enc, dec)
+		run := run_brotli(vector.wire, 4096, 4096, DECODE_MAX_WORK, window, enc, dec)
 		defer delete(run.output)
 
-		testing.expect_value(t, run.err, step.Decode_Error.None)
-		testing.expectf(t, bytes.equal(run.output[:], buffer[:]), "%s: incremental differs from decompress", vector.name)
+		testing.expect_value(t, run.err, Decode_Error.None)
+		testing.expectf(t, bytes.equal(run.output[:], buffer[:]), "%s: incremental differs from brotli_decompress", vector.name)
 	}
 }
 
@@ -251,21 +248,21 @@ brotli_every_truncation_is_truncated :: proc(t: ^testing.T) {
 	vectors := brotli_vectors()
 	defer delete(vectors)
 
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
 	for vector in vectors {
 		stride := max(1, len(vector.wire) / 100)
 
 		for cut := 0; cut < len(vector.wire); cut += stride {
-			run := run_brotli(vector.wire[:cut], 4096, 4096, step.DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
+			run := run_brotli(vector.wire[:cut], 4096, 4096, DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
 			defer delete(run.output)
 
 			testing.expectf(t, run.err == .Truncated && run.violations == 0, "%s cut %d: %v", vector.name, cut, run.err)
 			testing.expectf(t, bytes.equal(run.output[:], vector.plain[:len(run.output)]), "%s cut %d: provisional output differs", vector.name, cut)
 		}
 
-		run := run_brotli(vector.wire[:len(vector.wire) - 1], 1, 4096, step.DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
+		run := run_brotli(vector.wire[:len(vector.wire) - 1], 1, 4096, DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
 		defer delete(run.output)
 
 		testing.expectf(t, run.err == .Truncated, "%s without last byte: %v", vector.name, run.err)
@@ -274,7 +271,7 @@ brotli_every_truncation_is_truncated :: proc(t: ^testing.T) {
 
 @(test)
 brotli_trailing_bytes_and_bad_padding_are_rejected :: proc(t: ^testing.T) {
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
 	vectors := brotli_vectors()
@@ -293,7 +290,7 @@ brotli_trailing_bytes_and_bad_padding_are_rejected :: proc(t: ^testing.T) {
 			copy(wire[len(vector.wire):], extra)
 
 			for input_size in ([3]int{1, 5, 1 << 30}) {
-				run := run_brotli(wire, input_size, 4096, step.DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
+				run := run_brotli(wire, input_size, 4096, DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
 				defer delete(run.output)
 
 				testing.expectf(t, run.err == .Trailing_Data, "%s extra %v in=%d: %v", vector.name, extra, input_size, run.err)
@@ -303,16 +300,16 @@ brotli_trailing_bytes_and_bad_padding_are_rejected :: proc(t: ^testing.T) {
 
 	// 0x06 is the empty stream: WBITS 16, ISLAST, ISLASTEMPTY, five zero padding bits.
 	for pad in ([5]u8{0x86, 0x46, 0x26, 0x16, 0x0e}) {
-		run := run_brotli([]u8{pad}, 1, 8, step.DECODE_MAX_WORK, window, 8, 8)
+		run := run_brotli([]u8{pad}, 1, 8, DECODE_MAX_WORK, window, 8, 8)
 		defer delete(run.output)
 
-		testing.expect_value(t, run.err, step.Decode_Error.Malformed)
+		testing.expect_value(t, run.err, Decode_Error.Malformed)
 	}
 
-	run := run_brotli([]u8{0x06}, 1, 8, step.DECODE_MAX_WORK, window, 8, 8)
+	run := run_brotli([]u8{0x06}, 1, 8, DECODE_MAX_WORK, window, 8, 8)
 	defer delete(run.output)
 
-	testing.expect_value(t, run.err, step.Decode_Error.None)
+	testing.expect_value(t, run.err, Decode_Error.None)
 	testing.expect_value(t, len(run.output), 0)
 }
 
@@ -332,18 +329,18 @@ brotli_encoded_and_decoded_limits_are_exact :: proc(t: ^testing.T) {
 		enc, dec := brotli_limits(vector.wire, vector.plain)
 
 		for input_size in ([2]int{1, 1 << 30}) {
-			exact := run_brotli(vector.wire, input_size, 64, step.DECODE_MAX_WORK, window, enc, dec)
+			exact := run_brotli(vector.wire, input_size, 64, DECODE_MAX_WORK, window, enc, dec)
 			defer delete(exact.output)
 
-			testing.expect_value(t, exact.err, step.Decode_Error.None)
+			testing.expect_value(t, exact.err, Decode_Error.None)
 
-			short_wire := run_brotli(vector.wire, input_size, 64, step.DECODE_MAX_WORK, window, enc - 1, dec)
+			short_wire := run_brotli(vector.wire, input_size, 64, DECODE_MAX_WORK, window, enc - 1, dec)
 			defer delete(short_wire.output)
 
 			testing.expectf(t, short_wire.err == .Encoded_Limit, "%s encoded limit: %v", vector.name, short_wire.err)
 
 			if len(vector.plain) > 0 {
-				short_plain := run_brotli(vector.wire, input_size, 64, step.DECODE_MAX_WORK, window, enc, dec - 1)
+				short_plain := run_brotli(vector.wire, input_size, 64, DECODE_MAX_WORK, window, enc, dec - 1)
 				defer delete(short_plain.output)
 
 				testing.expectf(t, short_plain.err == .Decoded_Limit, "%s decoded limit: %v", vector.name, short_plain.err)
@@ -354,11 +351,11 @@ brotli_encoded_and_decoded_limits_are_exact :: proc(t: ^testing.T) {
 
 	// A zero decoded limit lets the empty stream finish and fails any output
 	// even when the destination has no room.
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
-	d: Decoder
-	defer decoder_destroy(&d)
+	d: Brotli_Decoder
+	defer brotli_decoder_destroy(&d)
 
 	text := brotli_plain("text")
 	wire: []u8
@@ -370,17 +367,17 @@ brotli_encoded_and_decoded_limits_are_exact :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, len(text) > 0 && len(wire) > 0)
-	testing.expect_value(t, decoder_init(&d, window, u64(len(wire)), 0), step.Decode_Error.None)
+	testing.expect_value(t, brotli_decoder_init(&d, window, u64(len(wire)), 0), Decode_Error.None)
 
-	r := decoder_step(&d, wire, nil, true)
-	testing.expect_value(t, r.err, step.Decode_Error.Decoded_Limit)
+	r := brotli_decoder_step(&d, wire, nil, true)
+	testing.expect_value(t, r.err, Decode_Error.Decoded_Limit)
 	testing.expect_value(t, r.produced, 0)
 
-	testing.expect_value(t, decoder_init(&d, window, 1, 0), step.Decode_Error.None)
+	testing.expect_value(t, brotli_decoder_init(&d, window, 1, 0), Decode_Error.None)
 
-	r = decoder_step(&d, []u8{0x06}, nil, true)
-	testing.expect_value(t, r.err, step.Decode_Error.None)
-	testing.expect_value(t, r.status, step.Decode_Status.Done)
+	r = brotli_decoder_step(&d, []u8{0x06}, nil, true)
+	testing.expect_value(t, r.err, Decode_Error.None)
+	testing.expect_value(t, r.status, Decode_Status.Done)
 }
 
 @(test)
@@ -393,35 +390,35 @@ brotli_window_that_does_not_fit_is_invalid_config :: proc(t: ^testing.T) {
 			continue
 		}
 
-		small := make([]u8, DECODER_WINDOW_MIN)
+		small := make([]u8, BROTLI_DECODER_WINDOW_MIN)
 		defer delete(small)
 
-		run := run_brotli(vector.wire, 1, 64, step.DECODE_MAX_WORK, small, 1 << 20, 1 << 20)
+		run := run_brotli(vector.wire, 1, 64, DECODE_MAX_WORK, small, 1 << 20, 1 << 20)
 		defer delete(run.output)
 
-		testing.expect_value(t, run.err, step.Decode_Error.Invalid_Config)
+		testing.expect_value(t, run.err, Decode_Error.Invalid_Config)
 		testing.expect_value(t, len(run.output), 0)
 
 		exact := make([]u8, brotli_window_size(vector.lgwin))
 		defer delete(exact)
 
-		run2 := run_brotli(vector.wire, 1, 64, step.DECODE_MAX_WORK, exact, 1 << 20, 1 << 20)
+		run2 := run_brotli(vector.wire, 1, 64, DECODE_MAX_WORK, exact, 1 << 20, 1 << 20)
 		defer delete(run2.output)
 
-		testing.expect_value(t, run2.err, step.Decode_Error.None)
+		testing.expect_value(t, run2.err, Decode_Error.None)
 
 		// One byte short of the history the declared WBITS needs.
 		short := exact[:len(exact) - 1]
-		run3 := run_brotli(vector.wire, 1, 64, step.DECODE_MAX_WORK, short, 1 << 20, 1 << 20)
+		run3 := run_brotli(vector.wire, 1, 64, DECODE_MAX_WORK, short, 1 << 20, 1 << 20)
 		defer delete(run3.output)
 
-		testing.expect_value(t, run3.err, step.Decode_Error.Invalid_Config)
+		testing.expect_value(t, run3.err, Decode_Error.Invalid_Config)
 	}
 
-	d: Decoder
-	tiny: [DECODER_WINDOW_MIN - 1]u8
-	testing.expect_value(t, decoder_init(&d, tiny[:], 1, 1), step.Decode_Error.Invalid_Config)
-	testing.expect_value(t, decoder_init(nil, tiny[:], 1, 1), step.Decode_Error.Invalid_State)
+	d: Brotli_Decoder
+	tiny: [BROTLI_DECODER_WINDOW_MIN - 1]u8
+	testing.expect_value(t, brotli_decoder_init(&d, tiny[:], 1, 1), Decode_Error.Invalid_Config)
+	testing.expect_value(t, brotli_decoder_init(nil, tiny[:], 1, 1), Decode_Error.Invalid_State)
 }
 
 put_stored :: proc(w: ^Test_Bit_Writer, data: []u8) {
@@ -474,10 +471,10 @@ incremental_tree_counts_are_bounded :: proc(t: ^testing.T) {
 		mem.tracking_allocator_init(&track, context.allocator)
 		defer mem.tracking_allocator_destroy(&track)
 
-		run := run_brotli(w.bytes[:], input_size, 64, step.DECODE_MAX_WORK, window, u64(len(w.bytes)), 1 << 20, mem.tracking_allocator(&track))
+		run := run_brotli(w.bytes[:], input_size, 64, DECODE_MAX_WORK, window, u64(len(w.bytes)), 1 << 20, mem.tracking_allocator(&track))
 		delete(run.output)
 
-		testing.expect_value(t, run.err, step.Decode_Error.Memory_Limit)
+		testing.expect_value(t, run.err, Decode_Error.Memory_Limit)
 		testing.expect_value(t, run.violations, 0)
 		testing.expectf(t, track.peak_memory_allocated < 1 << 20, "input %d: peak %d bytes for %d input bytes", input_size, track.peak_memory_allocated, len(w.bytes))
 	}
@@ -485,7 +482,7 @@ incremental_tree_counts_are_bounded :: proc(t: ^testing.T) {
 
 @(test)
 brotli_metadata_and_uncompressed_meta_blocks :: proc(t: ^testing.T) {
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
 	a := []u8{'a', 'b', 'c'}
@@ -519,16 +516,16 @@ brotli_metadata_and_uncompressed_meta_blocks :: proc(t: ^testing.T) {
 	buffer: [dynamic]u8
 	defer delete(buffer)
 
-	testing.expect_value(t, decompress(&buffer, w.bytes[:]), nil)
+	testing.expect_value(t, brotli_decompress(&buffer, w.bytes[:]), nil)
 	testing.expect(t, bytes.equal(buffer[:], expected[:]))
 
 	for input_size in ([4]int{1, 3, 100, 1 << 30}) {
 		for output_size in ([3]int{1, 5, 4096}) {
-			for work in ([2]int{1, step.DECODE_MAX_WORK}) {
+			for work in ([2]int{1, DECODE_MAX_WORK}) {
 				run := run_brotli(w.bytes[:], input_size, output_size, work, window, u64(len(w.bytes)), u64(len(expected)))
 				defer delete(run.output)
 
-				testing.expect_value(t, run.err, step.Decode_Error.None)
+				testing.expect_value(t, run.err, Decode_Error.None)
 				testing.expect_value(t, run.violations, 0)
 				testing.expect(t, bytes.equal(run.output[:], expected[:]))
 			}
@@ -577,7 +574,7 @@ brotli_metadata_and_uncompressed_meta_blocks :: proc(t: ^testing.T) {
 		put_last_empty(&bad)
 
 		for input_size in ([2]int{1, 1 << 30}) {
-			run := run_brotli(bad.bytes[:], input_size, 16, step.DECODE_MAX_WORK, window, 1 << 20, 1 << 20)
+			run := run_brotli(bad.bytes[:], input_size, 16, DECODE_MAX_WORK, window, 1 << 20, 1 << 20)
 			defer delete(run.output)
 
 			testing.expectf(t, run.err == .Malformed, "variant %d: %v", variant, run.err)
@@ -587,7 +584,7 @@ brotli_metadata_and_uncompressed_meta_blocks :: proc(t: ^testing.T) {
 
 @(test)
 brotli_claimed_lengths_do_not_amplify_work :: proc(t: ^testing.T) {
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
 	for kind in 0 ..< 2 {
@@ -617,10 +614,10 @@ brotli_claimed_lengths_do_not_amplify_work :: proc(t: ^testing.T) {
 			put_bits(&w, 0, 8)
 		}
 
-		run := run_brotli(w.bytes[:], 1 << 20, 1 << 20, step.DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
+		run := run_brotli(w.bytes[:], 1 << 20, 1 << 20, DECODE_MAX_WORK, window, 1 << 30, 1 << 30)
 		defer delete(run.output)
 
-		testing.expect_value(t, run.err, step.Decode_Error.Truncated)
+		testing.expect_value(t, run.err, Decode_Error.Truncated)
 		testing.expect(t, run.work < 64)
 		testing.expect(t, run.steps < 8)
 	}
@@ -636,7 +633,7 @@ brotli_check_bit_flips :: proc(t: ^testing.T, wire: []u8, window: []u8, name: st
 		copy(flipped, wire)
 		flipped[bit / 8] ~= 1 << uint(bit % 8)
 
-		whole := run_brotli(flipped, 1 << 30, 8192, step.DECODE_MAX_WORK, window, 1 << 30, 1 << 26)
+		whole := run_brotli(flipped, 1 << 30, 8192, DECODE_MAX_WORK, window, 1 << 30, 1 << 26)
 		defer delete(whole.output)
 
 		bytewise := run_brotli(flipped, 1, 7, 5, window, 1 << 30, 1 << 26)
@@ -649,7 +646,7 @@ brotli_check_bit_flips :: proc(t: ^testing.T, wire: []u8, window: []u8, name: st
 		buffer: [dynamic]u8
 		defer delete(buffer)
 
-		one_shot := decompress(&buffer, flipped)
+		one_shot := brotli_decompress(&buffer, flipped)
 
 		testing.expectf(t, (whole.err == .None) == (one_shot == nil), "%s bit %d: incremental %v, one-shot %v", name, bit, whole.err, one_shot)
 
@@ -661,7 +658,7 @@ brotli_check_bit_flips :: proc(t: ^testing.T, wire: []u8, window: []u8, name: st
 
 @(test)
 brotli_single_bit_flips_never_crash_or_hang :: proc(t: ^testing.T) {
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
 	vectors := brotli_vectors()
@@ -682,7 +679,7 @@ brotli_single_bit_flips_never_crash_or_hang :: proc(t: ^testing.T) {
 
 @(test)
 brotli_arguments_are_atomic_and_errors_are_sticky :: proc(t: ^testing.T) {
-	window := make([]u8, DECODER_WINDOW_MAX)
+	window := make([]u8, BROTLI_DECODER_WINDOW_MAX)
 	defer delete(window)
 
 	vectors := brotli_vectors()
@@ -696,55 +693,55 @@ brotli_arguments_are_atomic_and_errors_are_sticky :: proc(t: ^testing.T) {
 		}
 	}
 
-	d: Decoder
-	defer decoder_destroy(&d)
+	d: Brotli_Decoder
+	defer brotli_decoder_destroy(&d)
 
-	testing.expect_value(t, decoder_init(&d, window, 1 << 20, 1 << 20), step.Decode_Error.None)
+	testing.expect_value(t, brotli_decoder_init(&d, window, 1 << 20, 1 << 20), Decode_Error.None)
 
 	buffer: [64]u8
 	copy(buffer[:], wire)
 	before_buffer := buffer
 	before := d
 
-	r := decoder_step(&d, buffer[:20], buffer[4:24], false)
-	testing.expect_value(t, r.err, step.Decode_Error.Overlapping_Buffers)
-	r = decoder_step(&d, window[:20], window[4:24], false)
-	testing.expect_value(t, r.err, step.Decode_Error.Overlapping_Buffers)
-	r = decoder_step(&d, wire, window[100:200], false)
-	testing.expect_value(t, r.err, step.Decode_Error.Overlapping_Buffers)
+	r := brotli_decoder_step(&d, buffer[:20], buffer[4:24], false)
+	testing.expect_value(t, r.err, Decode_Error.Overlapping_Buffers)
+	r = brotli_decoder_step(&d, window[:20], window[4:24], false)
+	testing.expect_value(t, r.err, Decode_Error.Overlapping_Buffers)
+	r = brotli_decoder_step(&d, wire, window[100:200], false)
+	testing.expect_value(t, r.err, Decode_Error.Overlapping_Buffers)
 
-	for budget in ([3]int{-1, 0, step.DECODE_MAX_WORK + 1}) {
-		r = decoder_step(&d, wire, buffer[:], true, budget)
-		testing.expect_value(t, r.err, step.Decode_Error.Invalid_Config)
+	for budget in ([3]int{-1, 0, DECODE_MAX_WORK + 1}) {
+		r = brotli_decoder_step(&d, wire, buffer[:], true, budget)
+		testing.expect_value(t, r.err, Decode_Error.Invalid_Config)
 	}
 
 	testing.expect(t, bytes.equal(buffer[:], before_buffer[:]))
 	testing.expect(t, bytes.equal((cast([^]u8)&d)[:size_of(d)], (cast([^]u8)&before)[:size_of(before)]))
 
 	// final_input cannot be withdrawn; a failed stream stays failed.
-	r = decoder_step(&d, wire[:1], buffer[:], true)
-	testing.expect_value(t, r.err, step.Decode_Error.Truncated)
-	r = decoder_step(&d, wire, buffer[:], true)
-	testing.expect_value(t, r.err, step.Decode_Error.Truncated)
+	r = brotli_decoder_step(&d, wire[:1], buffer[:], true)
+	testing.expect_value(t, r.err, Decode_Error.Truncated)
+	r = brotli_decoder_step(&d, wire, buffer[:], true)
+	testing.expect_value(t, r.err, Decode_Error.Truncated)
 
-	testing.expect_value(t, decoder_init(&d, window, 1 << 20, 1 << 20), step.Decode_Error.None)
+	testing.expect_value(t, brotli_decoder_init(&d, window, 1 << 20, 1 << 20), Decode_Error.None)
 
 	out: [8192]u8
-	r = decoder_step(&d, wire, out[:1], true)
+	r = brotli_decoder_step(&d, wire, out[:1], true)
 	testing.expect(t, r.err == .None)
-	r = decoder_step(&d, wire[r.consumed:], out[:], false)
-	testing.expect_value(t, r.err, step.Decode_Error.Invalid_State)
+	r = brotli_decoder_step(&d, wire[r.consumed:], out[:], false)
+	testing.expect_value(t, r.err, Decode_Error.Invalid_State)
 
 	// Reinitialization keeps working after a failure and after completion.
 	for _ in 0 ..< 2 {
-		testing.expect_value(t, decoder_init(&d, window, 1 << 20, 1 << 20), step.Decode_Error.None)
+		testing.expect_value(t, brotli_decoder_init(&d, window, 1 << 20, 1 << 20), Decode_Error.None)
 
 		total := 0
-		status := step.Decode_Status.Progress
+		status := Decode_Status.Progress
 
 		for status != .Done {
-			r = decoder_step(&d, wire[total:], out[:], true)
-			testing.expect_value(t, r.err, step.Decode_Error.None)
+			r = brotli_decoder_step(&d, wire[total:], out[:], true)
+			testing.expect_value(t, r.err, Decode_Error.None)
 			total += r.consumed
 			status = r.status
 
@@ -756,18 +753,18 @@ brotli_arguments_are_atomic_and_errors_are_sticky :: proc(t: ^testing.T) {
 		testing.expect_value(t, total, len(wire))
 
 		garbage := [1]u8{0}
-		r = decoder_step(&d, nil, out[:], true)
-		testing.expect_value(t, r.status, step.Decode_Status.Done)
-		r = decoder_step(&d, garbage[:], out[:], true)
-		testing.expect_value(t, r.err, step.Decode_Error.Trailing_Data)
+		r = brotli_decoder_step(&d, nil, out[:], true)
+		testing.expect_value(t, r.status, Decode_Status.Done)
+		r = brotli_decoder_step(&d, garbage[:], out[:], true)
+		testing.expect_value(t, r.err, Decode_Error.Trailing_Data)
 	}
 
 	// Without final_input a finished stream waits for the end of the entity.
-	testing.expect_value(t, decoder_init(&d, window, 1 << 20, 1 << 20), step.Decode_Error.None)
+	testing.expect_value(t, brotli_decoder_init(&d, window, 1 << 20, 1 << 20), Decode_Error.None)
 
-	r = decoder_step(&d, []u8{0x06}, out[:], false)
-	testing.expect_value(t, r.err, step.Decode_Error.None)
-	testing.expect_value(t, r.status, step.Decode_Status.Need_Input)
-	r = decoder_step(&d, nil, out[:], true)
-	testing.expect_value(t, r.status, step.Decode_Status.Done)
+	r = brotli_decoder_step(&d, []u8{0x06}, out[:], false)
+	testing.expect_value(t, r.err, Decode_Error.None)
+	testing.expect_value(t, r.status, Decode_Status.Need_Input)
+	r = brotli_decoder_step(&d, nil, out[:], true)
+	testing.expect_value(t, r.status, Decode_Status.Done)
 }

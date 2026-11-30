@@ -2,7 +2,7 @@ package async
 
 import "base:runtime"
 import "core:testing"
-import brotli "compress/brotli"
+import compress_api "compress"
 import http_api "http"
 
 @(test)
@@ -88,13 +88,13 @@ body_codec_init_refuses_live_state :: proc(t: ^testing.T) {
 	}
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
 		d: Body_Decoder
-		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = brotli.DECODER_WINDOW_MIN}).kind == .None)
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}).kind == .None)
 		live := d
 		testing.expect_value(t, body_decoder_init(&d, {coding = .Gzip}).kind, Error_Kind.Already_Initialized)
 		kept := d._initialized && d._coding == coding && d._gzip == live._gzip && d._brotli == live._brotli && raw_data(d._window) == raw_data(live._window)
 		testing.expectf(t, kept, "%v: the live decoder is kept", coding)
 		body_decoder_destroy(&d)
-		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = brotli.DECODER_WINDOW_MIN}).kind == .None)
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}).kind == .None)
 		body_decoder_destroy(&d)
 	}
 }
@@ -136,13 +136,13 @@ body_encoder_fails_past_max_output :: proc(t: ^testing.T) {
 @(test)
 body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	d: Body_Decoder
-	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = brotli.DECODER_WINDOW_MIN - 1}).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = brotli.DECODER_WINDOW_MAX + 1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN - 1}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MAX + 1}).kind, Error_Kind.Invalid_Config)
 	testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 	testing.expect_value(t, body_decoder_step(&d, nil, nil, true).err, Coding_Decode_Error.Invalid_State)
 
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
-		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = brotli.DECODER_WINDOW_MIN}).kind == .None)
+		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}).kind == .None)
 		testing.expect_value(t, d._max_decoded, u64(BODY_DECODER_DEFAULT_LIMIT))
 		body_decoder_destroy(&d)
 		testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)

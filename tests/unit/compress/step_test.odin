@@ -1,4 +1,4 @@
-package compress_step
+package async_compress
 
 import "core:bytes"
 import "core:compress/deflate"
@@ -402,13 +402,13 @@ deflate_encoder_allocates_once_and_rejects_what_it_cannot_do :: proc(t: ^testing
 // `check.sh` beside it decodes the same files with the system gzip.
 @(test)
 deflate_vectors_decode_to_their_payload :: proc(t: ^testing.T) {
-	payload := #load("../../../tests/testdata/compress/payload.bin")
+	payload := #load("../../tests/testdata/compress/payload.bin")
 	vectors := [?][]u8{
-		#load("../../../tests/testdata/compress/vectors/stream-level-1.gz"),
-		#load("../../../tests/testdata/compress/vectors/stream-level-6.gz"),
-		#load("../../../tests/testdata/compress/vectors/stream-level-10.gz"),
-		#load("../../../tests/testdata/compress/vectors/stream-flushed.gz"),
-		#load("../../../tests/testdata/compress/vectors/optimal.gz"),
+		#load("../../tests/testdata/compress/vectors/stream-level-1.gz"),
+		#load("../../tests/testdata/compress/vectors/stream-level-6.gz"),
+		#load("../../tests/testdata/compress/vectors/stream-level-10.gz"),
+		#load("../../tests/testdata/compress/vectors/stream-flushed.gz"),
+		#load("../../tests/testdata/compress/vectors/optimal.gz"),
 	}
 
 	decoder := new(Gzip_Decoder)
@@ -495,17 +495,17 @@ deflate_encoder_reports_finished_and_overflow_through_accessors :: proc(t: ^test
 	testing.expect(t, !deflate_encoder_finished(&e) && !deflate_encoder_overflow(&e))
 }
 
-payload := #load("../../../tests/testdata/compress/payload.bin")
+payload := #load("../../tests/testdata/compress/payload.bin")
 
-small := #load("../../../tests/testdata/compress/small.bin")
+small := #load("../../tests/testdata/compress/small.bin")
 
-dynamic_gzip := #load("../../../tests/testdata/compress/dynamic.gz")
+dynamic_gzip := #load("../../tests/testdata/compress/dynamic.gz")
 
-small_gzip := #load("../../../tests/testdata/compress/small.gz")
+small_gzip := #load("../../tests/testdata/compress/small.gz")
 
-optional_gzip := #load("../../../tests/testdata/compress/optional.gz")
+optional_gzip := #load("../../tests/testdata/compress/optional.gz")
 
-empty_gzip := #load("../../../tests/testdata/compress/empty.gz")
+empty_gzip := #load("../../tests/testdata/compress/empty.gz")
 
 // Input partitions, output capacity and work budgets vary independently.
 // Compare every successful output span against independent reference bytes.
@@ -564,8 +564,8 @@ gzip_independent_vectors_partition_output_and_work :: proc(t: ^testing.T) {
 
 @(test)
 raw_stored_fixed_dynamic_and_precise_trailer_boundary :: proc(t: ^testing.T) {
-	for wire in ([]([]u8){#load("../../../tests/testdata/compress/stored.deflate"),
-		#load("../../../tests/testdata/compress/fixed.deflate"), #load("../../../tests/testdata/compress/dynamic.deflate")}) {
+	for wire in ([]([]u8){#load("../../tests/testdata/compress/stored.deflate"),
+		#load("../../tests/testdata/compress/fixed.deflate"), #load("../../tests/testdata/compress/dynamic.deflate")}) {
 		for input_size in ([2]int{1, len(wire)}) {
 			d: Inflate_Decoder
 			testing.expect_value(t, inflate_decoder_init(&d, u64(len(wire)), u64(len(payload))), .None)
@@ -597,14 +597,14 @@ raw_stored_fixed_dynamic_and_precise_trailer_boundary :: proc(t: ^testing.T) {
 
 @(test)
 gzip_limits_metadata_members_and_zero_remaining_credit :: proc(t: ^testing.T) {
-	concat := #load("../../../tests/testdata/compress/concat.gz")
+	concat := #load("../../tests/testdata/compress/concat.gz")
 	for test in ([]struct{wire, plain: []u8, config: Gzip_Decoder_Config, error: Decode_Error}{
 		{small_gzip, small, limits(len(small_gzip)-1, len(small)), .Encoded_Limit},
 		{small_gzip, small, limits(len(small_gzip), len(small)-1), .Decoded_Limit},
 		{optional_gzip, small, limits(len(optional_gzip), len(small), 1, 12), .Metadata_Limit},
 		{concat, small, limits(len(concat), len(small), 1), .Member_Limit},
 		{concat, small, limits(len(concat), len(small), 2), .None},
-		{#load("../../../tests/testdata/compress/trailing.gz"), small, limits(1000, 1000), .Trailing_Data},
+		{#load("../../tests/testdata/compress/trailing.gz"), small, limits(1000, 1000), .Trailing_Data},
 		{empty_gzip, nil, limits(len(empty_gzip), 0), .None},
 	}) {
 		testing.expect_value(t, drive_gzip(test.wire, test.plain, 1, 17, 1, test.config), test.error)
@@ -614,10 +614,10 @@ gzip_limits_metadata_members_and_zero_remaining_credit :: proc(t: ^testing.T) {
 @(test)
 gzip_corrupt_trailers_headers_and_every_truncation :: proc(t: ^testing.T) {
 	for test in ([]struct{wire: []u8, error: Decode_Error}{
-		{#load("../../../tests/testdata/compress/bad_crc.gz"), .Checksum_Mismatch},
-		{#load("../../../tests/testdata/compress/bad_size.gz"), .Size_Mismatch},
-		{#load("../../../tests/testdata/compress/bad_header_crc.gz"), .Checksum_Mismatch},
-		{#load("../../../tests/testdata/compress/bad_flags.gz"), .Malformed},
+		{#load("../../tests/testdata/compress/bad_crc.gz"), .Checksum_Mismatch},
+		{#load("../../tests/testdata/compress/bad_size.gz"), .Size_Mismatch},
+		{#load("../../tests/testdata/compress/bad_header_crc.gz"), .Checksum_Mismatch},
+		{#load("../../tests/testdata/compress/bad_flags.gz"), .Malformed},
 	}) {
 		testing.expect_value(t, drive_gzip(test.wire, small, 1, 3, 1, limits(1000, 1000)), test.error)
 	}
@@ -995,18 +995,18 @@ step_gzip_matches_deflate_for_large_bodies :: proc(t: ^testing.T) {
 @(test)
 malformed_raw_trees_symbols_and_distances_are_bounded :: proc(t: ^testing.T) {
 	for wire in ([]([]u8){
-		#load("../../../tests/testdata/compress/raw-invalid-stored-complement.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-literal-286.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-literal-287.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-distance-before-history.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-distance-30.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-distance-31.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-empty-code-tree.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-oversubscribed-code-tree.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-incomplete-code-tree.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-repeat-16-first.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-repeat-overflow.deflate"),
-		#load("../../../tests/testdata/compress/raw-invalid-missing-end-code.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-stored-complement.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-literal-286.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-literal-287.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-distance-before-history.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-distance-30.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-distance-31.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-empty-code-tree.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-oversubscribed-code-tree.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-incomplete-code-tree.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-repeat-16-first.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-repeat-overflow.deflate"),
+		#load("../../tests/testdata/compress/raw-invalid-missing-end-code.deflate"),
 	}) {
 		for partition in ([2]int{1, len(wire)}) {
 			d: Inflate_Decoder

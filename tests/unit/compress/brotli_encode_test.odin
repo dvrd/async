@@ -1,18 +1,18 @@
-package compress_brotli
+package async_compress
 
 import "base:runtime"
 import "core:bytes"
 import core_compress "core:compress"
 import "core:testing"
 
-brotli_encode :: proc(data: []u8, level: Level) -> (packed: []u8, err: Error) {
+brotli_encode :: proc(data: []u8, level: Brotli_Level) -> (packed: []u8, err: Brotli_Any_Error) {
 	output: [dynamic]u8
-	err = compress(&output, data, level)
+	err = brotli_compress(&output, data, level)
 
 	return output[:], err
 }
 
-BROTLI_LEVELS := [?]Level{.Fastest, .Fast, .Default, .Best, .Optimal}
+BROTLI_LEVELS := [?]Brotli_Level{.Fastest, .Fast, .Default, .Best, .Optimal}
 
 @(test)
 brotli_encode_round_trips_every_level :: proc(t: ^testing.T) {
@@ -92,7 +92,7 @@ brotli_round_trips_across_meta_blocks :: proc(t: ^testing.T) {
 			packed: [dynamic]u8
 			defer delete(packed)
 
-			encode_error := compress_meta_blocks(&packed, sample, Level(level), meta_block_max)
+			encode_error := compress_meta_blocks(&packed, sample, Brotli_Level(level), meta_block_max)
 
 			testing.expectf(t, encode_error == nil, "encode failed: level %d block %d: %v", level, meta_block_max, encode_error)
 
@@ -118,7 +118,7 @@ brotli_compress_to_slice_matches_every_level :: proc(t: ^testing.T) {
 
 			// Bytes past the bound that no level may write.
 			GUARD :: 64
-			bound := compress_bound(size)
+			bound := brotli_compress_bound(size)
 			guarded := make([]u8, bound + GUARD)
 			defer delete(guarded)
 
@@ -133,21 +133,21 @@ brotli_compress_to_slice_matches_every_level :: proc(t: ^testing.T) {
 					continue
 				}
 
-				packed, encode_error := brotli_encode(data, Level(level))
+				packed, encode_error := brotli_encode(data, Brotli_Level(level))
 				defer delete(packed)
 
 				testing.expect_value(t, encode_error, nil)
-				testing.expectf(t, len(packed) <= bound - COMPRESS_SLACK, "kind %d size %d level %d: %d bytes past the bound", kind, size, level, len(packed))
+				testing.expectf(t, len(packed) <= bound - BROTLI_COMPRESS_SLACK, "kind %d size %d level %d: %d bytes past the bound", kind, size, level, len(packed))
 
 				written: int
-				slice_error: Error
+				slice_error: Brotli_Any_Error
 
-				if Level(level) <= PLAIN_LEVEL_MAX {
+				if Brotli_Level(level) <= PLAIN_LEVEL_MAX {
 					// These levels work from the state alone.
 					context.allocator = runtime.panic_allocator()
-					written, slice_error = compress(state, output, data, Level(level))
+					written, slice_error = brotli_compress(state, output, data, Brotli_Level(level))
 				} else {
-					written, slice_error = compress(state, output, data, Level(level))
+					written, slice_error = brotli_compress(state, output, data, Brotli_Level(level))
 				}
 
 				testing.expect_value(t, slice_error, nil)
@@ -169,29 +169,29 @@ brotli_compress_checks_its_arguments :: proc(t: ^testing.T) {
 	state := new(Brotli)
 	defer free(state)
 
-	bound := compress_bound(len(data))
+	bound := brotli_compress_bound(len(data))
 	output := make([]u8, bound)
 	defer delete(output)
 
-	testing.expect_value(t, compress_bound(-1), -1)
-	testing.expect_value(t, compress_bound(COMPRESS_INPUT_MAX + 1), -1)
+	testing.expect_value(t, brotli_compress_bound(-1), -1)
+	testing.expect_value(t, brotli_compress_bound(BROTLI_COMPRESS_INPUT_MAX + 1), -1)
 
-	_, short_error := compress(state, output[:bound - 1], data, .Fast)
-	testing.expect_value(t, short_error, Error(core_compress.General_Error.Output_Too_Short))
+	_, short_error := brotli_compress(state, output[:bound - 1], data, .Fast)
+	testing.expect_value(t, short_error, Brotli_Any_Error(core_compress.General_Error.Output_Too_Short))
 
-	_, state_error := compress(nil, output, data, .Fast)
-	testing.expect_value(t, state_error, Error(core_compress.General_Error.Incompatible_Options))
+	_, state_error := brotli_compress(nil, output, data, .Fast)
+	testing.expect_value(t, state_error, Brotli_Any_Error(core_compress.General_Error.Incompatible_Options))
 
-	testing.expect_value(t, compress_to_dynamic(nil, data), Error(core_compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, brotli_compress_to_dynamic(nil, data), Brotli_Any_Error(core_compress.General_Error.Incompatible_Options))
 
 	// The output is overwritten, not appended to.
 	packed: [dynamic]u8
 	defer delete(packed)
 
 	append(&packed, "stale")
-	testing.expect_value(t, compress(&packed, data, .Fast), nil)
+	testing.expect_value(t, brotli_compress(&packed, data, .Fast), nil)
 
-	written, slice_error := compress(state, output, data, .Fast)
+	written, slice_error := brotli_compress(state, output, data, .Fast)
 	testing.expect_value(t, slice_error, nil)
 	testing.expect(t, bytes.equal(packed[:], output[:written]))
 }
@@ -205,40 +205,40 @@ Corpus_File :: struct {
 
 BROTLI_CORPUS := [?]Corpus_File {
 	{name = "LICENSE", data = #load(ODIN_ROOT + "LICENSE"), text = true},
-	{name = "ODIN_COMMIT", data = #load("../../../ODIN_COMMIT"), text = true},
-	{name = "docs/naming.md", data = #load("../../../docs/naming.md"), text = true},
-	{name = "api/async.txt", data = #load("../../../api/async.txt"), text = true},
-	{name = "tests/testdata/compress/payload.bin", data = #load("../../../tests/testdata/compress/payload.bin"), text = false},
+	{name = "ODIN_COMMIT", data = #load("../../ODIN_COMMIT"), text = true},
+	{name = "docs/naming.md", data = #load("../../docs/naming.md"), text = true},
+	{name = "api/async.txt", data = #load("../../api/async.txt"), text = true},
+	{name = "tests/testdata/compress/payload.bin", data = #load("../../tests/testdata/compress/payload.bin"), text = false},
 	{name = "core/unicode/tables.odin", data = #load(ODIN_ROOT + "core/unicode/tables.odin"), text = true},
-	{name = "src/compress/brotli/dictionary.bin", data = #load("../../../src/compress/brotli/dictionary.bin"), text = false},
+	{name = "src/compress/dictionary.bin", data = #load("../../src/compress/dictionary.bin"), text = false},
 	// No tracked file is near 2 MiB: the last entry is built by brotli_corpus_init from the sources below.
 	{name = "concatenated tracked sources", data = nil, text = true},
 }
 
 BROTLI_CORPUS_LARGE := [?][]u8 {
-	#load("../../../src/compress/brotli/dictionary_index.odin"),
-	#load("../../../tests/unit/tls/server_test.odin"),
-	#load("../../../src/http/v3/client.odin"),
-	#load("../../../src/tls/server.odin"),
-	#load("../../../src/http2_server.odin"),
-	#load("../../../src/compress/brotli/encode.odin"),
-	#load("../../../src/tls/handshake.odin"),
-	#load("../../../src/http/v3/server.odin"),
-	#load("../../../src/websocket.odin"),
-	#load("../../../src/quic/conn/conn.odin"),
-	#load("../../../src/http/v3/application.odin"),
-	#load("../../../tests/unit/quic/packet_test.odin"),
-	#load("../../../tests/unit/quic/handshake_test.odin"),
-	#load("../../../src/http/v2/lifecycle.odin"),
-	#load("../../../src/http/v2/receive.odin"),
-	#load("../../../src/http/v3/qpack.odin"),
-	#load("../../../tests/integration/quic/sim/conn_test.odin"),
-	#load("../../../src/compress/brotli/match.odin"),
-	#load("../../../tests/unit/tls/tls12_test.odin"),
-	#load("../../../src/tls/client.odin"),
-	#load("../../../docs/migration.md"),
-	#load("../../../docs/errors.md"),
-	#load("../../../docs/configs.md"),
+	#load("../../src/compress/dictionary_index.odin"),
+	#load("../../tests/unit/tls/server_test.odin"),
+	#load("../../src/http/v3/client.odin"),
+	#load("../../src/tls/server.odin"),
+	#load("../../src/http2_server.odin"),
+	#load("../../src/compress/brotli_encode.odin"),
+	#load("../../src/tls/handshake.odin"),
+	#load("../../src/http/v3/server.odin"),
+	#load("../../src/websocket.odin"),
+	#load("../../src/quic/conn/conn.odin"),
+	#load("../../src/http/v3/application.odin"),
+	#load("../../tests/unit/quic/packet_test.odin"),
+	#load("../../tests/unit/quic/handshake_test.odin"),
+	#load("../../src/http/v2/lifecycle.odin"),
+	#load("../../src/http/v2/receive.odin"),
+	#load("../../src/http/v3/qpack.odin"),
+	#load("../../tests/integration/quic/sim/conn_test.odin"),
+	#load("../../src/compress/brotli_match.odin"),
+	#load("../../tests/unit/tls/tls12_test.odin"),
+	#load("../../src/tls/client.odin"),
+	#load("../../docs/migration.md"),
+	#load("../../docs/errors.md"),
+	#load("../../docs/configs.md"),
 }
 
 @(init)

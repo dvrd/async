@@ -38,9 +38,9 @@ Client_Exchange	struct	struct
 Client_Failure	struct	struct
 Client_Response	struct	struct
 Coding	alias	http_api.Content_Coding
-Coding_Decode_Error	alias	step_api.Decode_Error
-Coding_Decode_Result	alias	step_api.Decode_Result
-Coding_Decode_Status	alias	step_api.Decode_Status
+Coding_Decode_Error	alias	compress_api.Decode_Error
+Coding_Decode_Result	alias	compress_api.Decode_Result
+Coding_Decode_Status	alias	compress_api.Decode_Status
 Config	alias	rt.Config
 Connecting_Socket	alias	rt.Connecting_Socket
 Connection_Executor	struct	struct
