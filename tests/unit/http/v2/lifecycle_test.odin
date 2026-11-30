@@ -13,24 +13,24 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
 	assert(re == .None)
 	resources: Resources
-	assert(resources_init(&resources, root, rt.heap_allocator()).kind == .None)
+	assert(resources_init(&resources, root, rt.heap_allocator()) == nil)
 	lifetime, le := stream_lifetime_create(&resources)
-	assert(le.kind == .None)
+	assert(le == nil)
 	_, denied := stream_lifetime_create(&resources)
-	testing.expect_value(t, denied.kind, .Budget_Rejected)
+	testing.expect_value(t, denied, budget.Scope_Error.Limit_Exceeded)
 	limits := hpack.DEFAULT_LIMITS
 	limits.encoded_block_bytes, limits.decoded_field_bytes, limits.fields, limits.string_bytes = 128, 128, 4, 128
 	pool, pe := detached_pool_create(1, 1, limits, root, resources_allocator(&resources), data_byte_limit = 64)
-	assert(pe.kind == .None)
+	assert(pe == nil)
 	header, section, he := detached_pool_headers_acquire(pool, lifetime)
-	assert(he.kind == .None)
+	assert(he == nil)
 	_, _, full := detached_pool_headers_acquire(pool, lifetime)
-	testing.expect(t, full.kind != .None)
+	testing.expect(t, full != nil)
 	decoder: hpack.Decoder
 	assert(hpack.decoder_init(&decoder, limits, 4096, resources_allocator(&resources)) == nil)
 	assert(hpack.decoder_begin(&decoder, section) == nil)
 	// Busy sections cannot be destroyed underneath the active decoder.
-	testing.expect(t, headers_owner_destroy(&header).kind != .None)
+	testing.expect(t, headers_owner_destroy(&header) != nil)
 	wire := [3]u8{0x82, 0x86, 0x84}
 	result := hpack.decoder_feed(&decoder, wire[:], true, 128)
 	testing.expect_value(t, result.status, .Ready)
@@ -47,13 +47,13 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	chunk.data = chunk.data[:1]
 	chunk.data[0] = 42
 	data, de := detached_pool_data_acquire(pool, &chunk, lifetime)
-	assert(de.kind == .None)
+	assert(de == nil)
 	testing.expect(t, chunk.allocator.procedure == nil)
 	spare, se := owned.allocate(1, rt.heap_allocator())
 	assert(se == nil)
 	pointer := raw_data(spare.storage)
 	_, refused := detached_pool_data_acquire(pool, &spare, lifetime)
-	testing.expect(t, refused.kind != .None && raw_data(spare.storage) == pointer)
+	testing.expect(t, refused != nil && raw_data(spare.storage) == pointer)
 	owned.destroy(&spare)
 	// Connection/base scope ownership may retire first; taken header/body
 	// owners keep the one stream lease and independent backing alive.
@@ -66,7 +66,7 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	testing.expect(t, live && len(bytes) == 1 && bytes[0] == 42)
 	fields, ready = headers_owner_fields(&header)
 	testing.expect(t, ready && fields[1].value == "http")
-	assert(headers_owner_destroy(&header).kind == .None)
+	assert(headers_owner_destroy(&header) == nil)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	incoming_data_destroy(&data)
@@ -97,7 +97,7 @@ crossing_feed :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8
 		at += last.consumed
 		_ = test_receive_output(c, capture)
 		_ = test_receive_events(c, capture)
-		if last.error.kind != .None {
+		if last.error != nil {
 			break
 		}
 	}
@@ -111,7 +111,7 @@ crossing_feed :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8
 @(test)
 h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	fields := test_send_fields()
@@ -119,17 +119,17 @@ h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 	handles: [4]Stream_Handle
 	for i in 0 ..< 4 {
 		h, e := connection_open(&c, fields[:], true)
-		assert(e.kind == .None)
+		assert(e == nil)
 		handles[i] = h
 		test_send_output(t, &c, &tape)
 	}
 	for h in handles {
-		assert(connection_reset(&c, h, .Cancel).kind == .None)
+		assert(connection_reset(&c, h, .Cancel) == nil)
 	}
 	capture: Test_Receive_Capture
 	for _ in 0 ..< 400 {
 		r := connection_lifecycle(&c, 8)
-		assert(r.error.kind == .None)
+		assert(r.error == nil)
 		_ = test_receive_output(&c, &capture)
 		_ = test_receive_events(&c, &capture)
 	}
@@ -183,19 +183,19 @@ h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 @(test)
 h2_reset_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	fields := test_send_fields()
 	h, e := connection_open(&c, fields[:], true)
-	assert(e.kind == .None)
+	assert(e == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 1, 0, 1, []u8{0x88}) // HEADERS without END_HEADERS
 	_, _ = crossing_feed(&c, &capture, wire.bytes[:wire.n], 20)
-	assert(connection_reset(&c, h, .Cancel).kind == .None)
+	assert(connection_reset(&c, h, .Cancel) == nil)
 	total: u32
 	statuses: [8]Status
 	for i in 0 ..< 200 {
@@ -216,7 +216,7 @@ h2_reset_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T)
 	wire = {}
 	test_receive_frame(&wire, 9, 4, 1, nil)
 	consumed, last := crossing_feed(&c, &capture, wire.bytes[:wire.n], 50)
-	testing.expect(t, consumed == wire.n && last.error.kind == .None && capture.terminals == 0)
+	testing.expect(t, consumed == wire.n && last.error == nil && capture.terminals == 0)
 	_ = connection_destroy(&c)
 }
 
@@ -226,19 +226,19 @@ h2_reset_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T)
 @(test)
 h2_reset_of_promise_parent_awaiting_continuation_leaves_the_idle_feed_quiet :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	fields := test_send_fields()
 	h, e := connection_open(&c, fields[:], true)
-	assert(e.kind == .None)
+	assert(e == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 5, 0, 1, []u8{0, 0, 0, 2, 0x82}) // PUSH_PROMISE without END_HEADERS
 	_, _ = crossing_feed(&c, &capture, wire.bytes[:wire.n], 20)
-	assert(connection_reset(&c, h, .Cancel).kind == .None)
+	assert(connection_reset(&c, h, .Cancel) == nil)
 	total: u32
 	for i in 0 ..< 200 {
 		r := connection_feed(&c, nil, 64)
@@ -256,7 +256,7 @@ h2_reset_of_promise_parent_awaiting_continuation_leaves_the_idle_feed_quiet :: p
 	wire = {}
 	test_receive_frame(&wire, 9, 4, 1, []u8{0x87, 0x84, 0x01, 1, 'h'})
 	consumed, last := crossing_feed(&c, &capture, wire.bytes[:wire.n], 50)
-	testing.expect(t, consumed == wire.n && last.error.kind == .None && capture.terminals == 0)
+	testing.expect(t, consumed == wire.n && last.error == nil && capture.terminals == 0)
 	for _ in 0 ..< 50 {
 		_ = connection_lifecycle(&c, 64)
 		_ = test_receive_output(&c, &capture)
@@ -271,14 +271,14 @@ h2_reset_of_promise_parent_awaiting_continuation_leaves_the_idle_feed_quiet :: p
 @(test)
 h2_pending_reset_completes_after_the_connection_ends :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	fields := test_send_fields()
 	handle, opened := connection_open(&c, fields[:], false)
-	assert(opened.kind == .None)
-	assert(connection_reset(&c, handle, .Cancel).kind == .None)
-	assert(connection_fail(&c, .Enhance_Your_Calm).kind == .None)
+	assert(opened == nil)
+	assert(connection_reset(&c, handle, .Cancel) == nil)
+	assert(connection_fail(&c, .Enhance_Your_Calm) == nil)
 	capture: Test_Receive_Capture
 	last: Lifecycle_Result
 
@@ -288,7 +288,7 @@ h2_pending_reset_completes_after_the_connection_ends :: proc(t: ^testing.T) {
 		_ = test_receive_events(&c, &capture)
 	}
 
-	testing.expect_value(t, last.error.kind, Error_Kind.None)
+	testing.expect_value(t, last.error, nil)
 	testing.expect_value(t, capture.resets, 1)
 	_ = connection_abort(&c)
 
@@ -303,22 +303,22 @@ h2_pending_reset_completes_after_the_connection_ends :: proc(t: ^testing.T) {
 @(test)
 h2_goaway_state :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	old, oe := connection_submit_ping(&c)
-	assert(oe.kind == .None)
+	assert(oe == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
-	assert(connection_shutdown_begin(&c).kind == .None && connection_shutdown_begin(&c).kind == .None)
+	assert(connection_shutdown_begin(&c) == nil && connection_shutdown_begin(&c) == nil)
 	fields := test_send_fields()
 	_, denied := connection_open(&c, fields[:], true)
-	testing.expect_value(t, denied.kind, Error_Kind.Closed)
+	testing.expect_value(t, denied, General_Error.Closed)
 	capture: Test_Receive_Capture
 
 	for _ in 0 ..< 8 {
 		step := connection_lifecycle(&c, 1)
-		assert(step.error.kind == .None && step.work_used <= 1)
+		assert(step.error == nil && step.work_used <= 1)
 		_ = test_receive_output(&c, &capture)
 		_ = test_receive_events(&c, &capture)
 	}
@@ -368,37 +368,37 @@ h2_goaway_state :: proc(t: ^testing.T) {
 		stats.last_stream_id == 0 &&
 		stats.final_wire_watermark > stats.initial_wire_watermark,
 	)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 
 	// GOAWAY yields one factual outcome per newly excluded live local stream.
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	first, fe := connection_open(&c, fields[:], true)
-	assert(fe.kind == .None)
+	assert(fe == nil)
 	test_send_output(t, &c, &tape)
 	second, se := connection_open(&c, fields[:], true)
-	assert(se.kind == .None)
+	assert(se == nil)
 	test_send_output(t, &c, &tape)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 7, 0, 0, []u8{0, 0, 0, 1, 0xde, 0xad, 0xbe, 0xef})
 	outcomes: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &outcomes, wire.bytes[:wire.n])
-	assert(received.error.kind == .None)
+	assert(received.error == nil)
 	test_lifecycle_pump(t, &c, &outcomes)
 	testing.expect(t, outcomes.not_processed == 1 && outcomes.resets == 0)
-	assert(connection_reap(&c, second).kind == .None)
+	assert(connection_reap(&c, second) == nil)
 	duplicate := test_receive_drive(t, &c, &outcomes, wire.bytes[:wire.n])
-	assert(duplicate.error.kind == .None)
+	assert(duplicate.error == nil)
 	test_lifecycle_pump(t, &c, &outcomes)
 	testing.expect_value(t, outcomes.not_processed, 1)
 	wire = {}
 	test_receive_frame(&wire, 7, 0, 0, []u8{0, 0, 0, 0, 0, 0, 0, 0})
 	lower := test_receive_drive(t, &c, &outcomes, wire.bytes[:wire.n])
-	assert(lower.error.kind == .None)
+	assert(lower.error == nil)
 	test_lifecycle_pump(t, &c, &outcomes)
 	testing.expect_value(t, outcomes.not_processed, 2)
-	assert(connection_reap(&c, first).kind == .None && connection_destroy(&c).kind == .None)
+	assert(connection_reap(&c, first) == nil && connection_destroy(&c) == nil)
 }
 
 // Without the barrier the shutdown sends one GOAWAY with the last stream
@@ -406,14 +406,14 @@ h2_goaway_state :: proc(t: ^testing.T) {
 @(test)
 h2_shutdown_without_barrier :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	defer connection_destroy(&c)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
-	assert(connection_shutdown_begin(&c, barrier = false).kind == .None)
+	assert(connection_shutdown_begin(&c, barrier = false) == nil)
 	fields := test_send_fields()
 	_, denied := connection_open(&c, fields[:], true)
-	testing.expect_value(t, denied.kind, Error_Kind.Closed)
+	testing.expect_value(t, denied, General_Error.Closed)
 	capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &capture, false)
 	stats, _ := connection_shutdown_status(&c)
@@ -440,16 +440,16 @@ h2_shutdown_without_barrier :: proc(t: ^testing.T) {
 @(test)
 idle_feed_stops_after_quiescent_shutdown_scan :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	defer connection_destroy(&c)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	fields := test_send_fields()
 	_, opened := connection_open(&c, fields[:], true)
-	assert(opened.kind == .None)
+	assert(opened == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
-	assert(connection_shutdown_begin(&c).kind == .None)
+	assert(connection_shutdown_begin(&c) == nil)
 	capture: Test_Receive_Capture
 
 	for _ in 0 ..< 8 {
@@ -460,7 +460,7 @@ idle_feed_stops_after_quiescent_shutdown_scan :: proc(t: ^testing.T) {
 	before, _ := connection_shutdown_status(&c)
 	assert(before.phase == .Final)
 	idle := connection_feed(&c, nil, 32768)
-	testing.expect(t, idle.error.kind == .None && idle.status == .Need_Input)
+	testing.expect(t, idle.error == nil && idle.status == .Need_Input)
 	testing.expect(t, idle.work_used < 32, "idle peer-checkpoint wait repeatedly rescanned the lifecycle quota")
 	after, _ := connection_shutdown_status(&c)
 	testing.expect_value(t, after, before)
@@ -507,7 +507,7 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	allocator := ring_budget_allocator(&b)
 
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 5, 1000, {}, allocator, on_demand = true).kind, .None)
+	testing.expect_value(t, owned_queue_init(&q, 5, 1000, {}, allocator, on_demand = true), nil)
 	testing.expect_value(t, len(q._slots), OWNED_QUEUE_FIRST_SLOTS)
 	first := b.track.current_memory_allocated
 
@@ -515,7 +515,7 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 	lengths := [5]int{2, 2, 2, 4, 4}
 	for i in 0 ..< 5 {
 		chunk := owned_test_chunk(u8(i))
-		testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
+		testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 		testing.expect_value(t, len(q._slots), lengths[i])
 		if i == 1 {
 			// Take one, so the ring wraps before it grows.
@@ -525,10 +525,10 @@ h2_owned_queue_grows_on_demand :: proc(t: ^testing.T) {
 		}
 	}
 	chunk := owned_test_chunk(5)
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 	testing.expect_value(t, len(q._slots), 5)
 	extra := owned_test_chunk(6)
-	testing.expect_value(t, owned_queue_submit(&q, &extra).kind, .Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &extra), General_Error.Limit_Exceeded)
 	owned.destroy(&extra)
 
 	// The order survived each move to a longer ring; a queue that holds a
@@ -558,17 +558,17 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&b.track, rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&b.track)
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 8, 1000, {}, ring_budget_allocator(&b), on_demand = true).kind, .None)
+	testing.expect_value(t, owned_queue_init(&q, 8, 1000, {}, ring_budget_allocator(&b), on_demand = true), nil)
 	for i in 0 ..< 2 {
 		chunk := owned_test_chunk(u8(i))
-		testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
+		testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 	}
 
 	b.refuse = true
 	held := b.track.current_memory_allocated
 	chunk := owned_test_chunk(2)
 	storage := raw_data(chunk.storage)
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), General_Error.Limit_Exceeded)
 	testing.expect(t, raw_data(chunk.storage) == storage && q._count == 2 && len(q._slots) == 2, "nothing moved")
 	testing.expect_value(t, b.track.current_memory_allocated, held)
 
@@ -576,12 +576,12 @@ h2_owned_queue_refused_growth_is_a_full_queue :: proc(t: ^testing.T) {
 	buffer, ok := owned_queue_take(&q)
 	testing.expect(t, ok && buffer.chunk.data[0] == 0)
 	owned_buffer_destroy(&buffer)
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 
 	// Memory again: the ring grows.
 	b.refuse = false
 	more := owned_test_chunk(3)
-	testing.expect_value(t, owned_queue_submit(&q, &more).kind, .None)
+	testing.expect_value(t, owned_queue_submit(&q, &more), nil)
 	testing.expect_value(t, len(q._slots), 4)
 	for want in 1 ..< 4 {
 		taken, taken_ok := owned_queue_take(&q)
@@ -609,7 +609,7 @@ h2_owned_queue_refused_first_ring_fails_the_init :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&b.track)
 	b.refuse = true
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 4, 1000, {}, ring_budget_allocator(&b), on_demand = true).kind, .Allocation_Failed)
+	testing.expect_value(t, owned_queue_init(&q, 4, 1000, {}, ring_budget_allocator(&b), on_demand = true), mem.Allocator_Error.Out_Of_Memory)
 	testing.expect(t, q._self == nil, "no queue")
 	testing.expect_value(t, b.track.current_memory_allocated, i64(0))
 }
@@ -629,22 +629,22 @@ h2_header_sections_take_storage_on_first_use :: proc(t: ^testing.T) {
 	}
 
 	pool, error := detached_pool_create(4, 0, limits, {}, allocator)
-	assert(error.kind == .None)
+	assert(error == nil)
 	created := track.current_memory_allocated
 	testing.expectf(t, created < 4096, "the pool took %d bytes before any section was used", created)
 
 	first, section, acquired := detached_pool_headers_acquire(pool)
-	testing.expect_value(t, acquired.kind, .None)
+	testing.expect_value(t, acquired, nil)
 	testing.expect(t, hpack.section_owns(section))
 	one := track.current_memory_allocated
 	testing.expectf(t, one - created >= 4096, "the first section took its storage: %d", one - created)
-	testing.expect_value(t, headers_owner_destroy(&first).kind, .None)
+	testing.expect_value(t, headers_owner_destroy(&first), nil)
 
 	// Released and acquired again: the same storage, nothing new.
 	again, _, reacquired := detached_pool_headers_acquire(pool)
-	testing.expect_value(t, reacquired.kind, .None)
+	testing.expect_value(t, reacquired, nil)
 	testing.expect_value(t, track.current_memory_allocated, one)
-	testing.expect_value(t, headers_owner_destroy(&again).kind, .None)
+	testing.expect_value(t, headers_owner_destroy(&again), nil)
 
 	detached_pool_release(&pool)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -666,7 +666,7 @@ h2_admit_accepts_storage_charged_within_covering_scope :: proc(t: ^testing.T) {
 	before, _ := budget.snapshot(root)
 	// No release callback, yet already charged within child, which covers root.
 	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = child})
-	testing.expect_value(t, admitted.kind, Error_Kind.None)
+	testing.expect_value(t, admitted, nil)
 	testing.expect(t, lease == {} && previous == {})
 	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
@@ -682,14 +682,14 @@ h2_admit_accepts_backing_mode_when_nothing_is_charged :: proc(t: ^testing.T) {
 	defer owned.destroy(&chunk)
 	// An unscoped owner charges nothing, so the backing mode is not examined.
 	lease, previous, admitted := owned_chunk_admit({}, &chunk, {release_frees_storage = true})
-	testing.expect_value(t, admitted.kind, Error_Kind.None)
+	testing.expect_value(t, admitted, nil)
 	testing.expect(t, lease == {} && previous == {})
 	// Neither does an empty chunk under a scope.
 	empty := owned.Chunk {
 		allocator = rt.heap_allocator(),
 	}
 	lease, previous, admitted = owned_chunk_admit(root, &empty, {release_frees_storage = true})
-	testing.expect_value(t, admitted.kind, Error_Kind.None)
+	testing.expect_value(t, admitted, nil)
 	testing.expect(t, lease == {} && previous == {})
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
@@ -711,7 +711,7 @@ h2_admit_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
 	before, _ := budget.snapshot(root)
 	// A managed allocation carries its own scope and cannot claim another.
 	lease, previous, admitted := owned_chunk_admit(root, &chunk, {allocator_scope = root})
-	testing.expect_value(t, admitted.kind, Error_Kind.Invalid_Input)
+	testing.expect_value(t, admitted, General_Error.Invalid_Input)
 	testing.expect(t, lease == {} && previous == {})
 	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
@@ -764,17 +764,17 @@ h2_retirement_witness :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(e == .None)
 	resources: Resources
-	assert(resources_init(&resources, root, a).kind == .None)
+	assert(resources_init(&resources, root, a) == nil)
 	cell, witness, error := stream_lifetime_create_tracked(&resources, true)
-	assert(error.kind == .None)
+	assert(error == nil)
 	testing.expect(
 		t,
 		stream_lifetime_admitted(cell) && !stream_retirement_retired(witness) && !stream_retirement_retired(nil),
 	)
 	extra, retained := stream_lifetime_retain(cell)
-	assert(retained.kind == .None)
+	assert(retained == nil)
 	monitor, watched := stream_retirement_retain(witness)
-	assert(watched.kind == .None)
+	assert(watched == nil)
 	resources_destroy(&resources)
 	stream_lifetime_release(&cell)
 	stream_retirement_release(&witness)
@@ -798,13 +798,13 @@ h2_retirement_witness :: proc(t: ^testing.T) {
 	}
 
 	callback_allocator := mem.Allocator{support_disposal_allocator, &d}
-	assert(resources_init(&resources, callback_root, callback_allocator).kind == .None)
+	assert(resources_init(&resources, callback_root, callback_allocator) == nil)
 	callback_cell, callback_witness, cc := stream_lifetime_create_tracked(&resources, true)
-	assert(cc.kind == .None)
+	assert(cc == nil)
 	d.owner = new(Support_Witness_Owner, a)
 	d.owner.witness = callback_witness
 	callback_monitor, cm := stream_retirement_retain(callback_witness)
-	assert(cm.kind == .None)
+	assert(cm == nil)
 	d.monitor = callback_monitor
 	resources_destroy(&resources)
 	d.armed = true
@@ -827,19 +827,19 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(e == .None)
 	resources: Resources
-	assert(resources_init(&resources, root, a).kind == .None)
+	assert(resources_init(&resources, root, a) == nil)
 	active, ae := stream_lifetime_create(&resources)
-	assert(ae.kind == .None)
+	assert(ae == nil)
 	reserved, witness, re := stream_lifetime_create_tracked(&resources, false)
-	assert(re.kind == .None)
+	assert(re == nil)
 	testing.expect(t, !stream_lifetime_admitted(reserved))
 	blocked := stream_lifetime_activate(reserved)
-	testing.expect(t, blocked.kind == .Budget_Rejected && !stream_lifetime_admitted(reserved))
+	testing.expect(t, blocked == budget.Scope_Error.Limit_Exceeded && !stream_lifetime_admitted(reserved))
 	stream_lifetime_release(&active)
 	resources_destroy(&resources)
-	testing.expect(t, stream_lifetime_activate(reserved).kind == .None && stream_lifetime_admitted(reserved))
+	testing.expect(t, stream_lifetime_activate(reserved) == nil && stream_lifetime_admitted(reserved))
 	count := track.total_allocation_count
-	testing.expect(t, stream_lifetime_activate(reserved).kind != .None && track.total_allocation_count == count)
+	testing.expect(t, stream_lifetime_activate(reserved) != nil && track.total_allocation_count == count)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	stream_lifetime_release(&reserved)
@@ -848,17 +848,17 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	// Closed-scope rejection cannot activate or leak the still-reserved cell.
-	assert(resources_init(&resources, root, a).kind == .None)
+	assert(resources_init(&resources, root, a) == nil)
 	closed, closed_witness, ce := stream_lifetime_create_tracked(&resources, false)
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	assert(budget.close(root) == .None)
 	rejected := stream_lifetime_activate(closed)
 	testing.expect(
 		t,
-		rejected.kind == .Budget_Rejected && rejected.budget == .Closed && !stream_lifetime_admitted(closed),
+		rejected == budget.Scope_Error.Closed && !stream_lifetime_admitted(closed),
 	)
 	_, _, factory_rejected := stream_lifetime_create_tracked(&resources, false)
-	testing.expect(t, factory_rejected.kind == .Budget_Rejected && factory_rejected.budget == .Closed)
+	testing.expect(t, factory_rejected == budget.Scope_Error.Closed)
 	resources_destroy(&resources)
 	stream_lifetime_release(&closed)
 	stream_retirement_release(&closed_witness)
@@ -873,10 +873,10 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	assert(ch == .None)
 	binding, be := budget.create(parent, {backing = a})
 	assert(be == nil)
-	testing.expect(t, resources_init(&resources, child, budget.allocator(binding)).kind == .Invalid_Config)
+	testing.expect(t, resources_init(&resources, child, budget.allocator(binding)) == General_Error.Invalid_Config)
 	assert(budget.close(child) == .None)
 	child_cell, child_witness, child_error := stream_lifetime_create_tracked(&resources, false)
-	testing.expect(t, child_error.kind == .Invalid_State && child_cell == nil && child_witness == nil)
+	testing.expect(t, child_error == .Invalid_State && child_cell == nil && child_witness == nil)
 	stream_lifetime_release(&child_cell)
 	stream_retirement_release(&child_witness)
 	resources_destroy(&resources)
@@ -886,12 +886,12 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	budget.release_scope(&child)
 	budget.release_scope(&parent)
 	// Scope{} still has a real activation state despite its zero lease.
-	assert(resources_init(&resources, {}, a).kind == .None)
+	assert(resources_init(&resources, {}, a) == nil)
 	unscoped, unscoped_witness, ue := stream_lifetime_create_tracked(&resources, false)
-	assert(ue.kind == .None)
+	assert(ue == nil)
 	resources_destroy(&resources)
-	assert(stream_lifetime_activate(unscoped).kind == .None)
-	testing.expect(t, stream_lifetime_admitted(unscoped) && stream_lifetime_activate(unscoped).kind != .None)
+	assert(stream_lifetime_activate(unscoped) == nil)
+	testing.expect(t, stream_lifetime_admitted(unscoped) && stream_lifetime_activate(unscoped) != nil)
 	stream_lifetime_release(&unscoped)
 	testing.expect(t, stream_retirement_retired(unscoped_witness))
 	stream_retirement_release(&unscoped_witness)
@@ -908,22 +908,22 @@ h2_prepared_activation :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 1_000_000, streams = 1}, a)
 	assert(e == .None)
 	resources: Resources
-	assert(resources_init(&resources, root, a).kind == .None)
+	assert(resources_init(&resources, root, a) == nil)
 	cell, witness, ce := stream_lifetime_create_tracked(&resources, false)
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	before := track.total_allocation_count
 	first, prepared := stream_lifetime_activation_prepare(cell)
-	assert(prepared.kind == .None)
+	assert(prepared == nil)
 	view, _ := budget.snapshot(root)
 	testing.expect(t, view.used.streams == 1 && !stream_lifetime_admitted(cell))
 	_, duplicate := stream_lifetime_activation_prepare(cell)
-	testing.expect(t, duplicate.kind != .None)
+	testing.expect(t, duplicate != nil)
 	stream_lifetime_activation_cancel(&first)
 	stream_lifetime_activation_cancel(&first)
 	view, _ = budget.snapshot(root)
 	testing.expect(t, view.used.streams == 0 && !stream_lifetime_admitted(cell))
 	second, retry := stream_lifetime_activation_prepare(cell)
-	assert(retry.kind == .None)
+	assert(retry == nil)
 	stream_lifetime_activation_commit(&second)
 	testing.expect(
 		t,
@@ -938,9 +938,9 @@ h2_prepared_activation :: proc(t: ^testing.T) {
 	// Cancellation owns its temporary cell through physical disposal even if the
 	// runtime base and Resources are already gone.
 	cancelled, cancelled_witness, cc := stream_lifetime_create_tracked(&resources, false)
-	assert(cc.kind == .None)
+	assert(cc == nil)
 	guard, ge := stream_lifetime_activation_prepare(cancelled)
-	assert(ge.kind == .None)
+	assert(ge == nil)
 	stream_lifetime_release(&cancelled)
 	resources_destroy(&resources)
 	testing.expect(t, !stream_retirement_retired(cancelled_witness))
@@ -958,7 +958,7 @@ h2_prepared_activation :: proc(t: ^testing.T) {
 stream_lifetime_activate :: proc(cell: ^Stream_Lifetime) -> Error {
 	guard, error := stream_lifetime_activation_prepare(cell)
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
@@ -988,7 +988,7 @@ stream_retirement_retain :: proc(source: ^Stream_Retirement) -> (^Stream_Retirem
 
 	if source._references == 0 || source._references == max(u64) {
 		sync.mutex_unlock(&source._mu)
-		return nil, {kind = .Limit_Exceeded}
+		return nil, General_Error.Limit_Exceeded
 	}
 
 	source._references += 1
@@ -1002,7 +1002,7 @@ test_lifecycle_pump :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receiv
 
 	for _ in 0 ..< 4096 {
 		result := connection_lifecycle(c, 1)
-		assert(result.error.kind == .None && result.work_used <= 1)
+		assert(result.error == nil && result.work_used <= 1)
 		_ = test_receive_events(c, capture)
 		_ = test_receive_output(c, capture)
 
@@ -1018,7 +1018,7 @@ test_lifecycle_pump :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receiv
 				wire: Test_Receive_Wire
 				test_receive_frame(&wire, kind, 1, 0, bytes[9:17] if kind == 6 else nil)
 				fed := test_receive_drive(t, c, capture, wire.bytes[:wire.n])
-				assert(fed.error.kind == .None)
+				assert(fed.error == nil)
 			}
 		}
 
@@ -1040,47 +1040,47 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	config := test_receive_config(.Client)
 	config.scope = root
 	c: Connection
-	assert(connection_init(&c, config, {max_stream_capacity = 2, header_sections = 1}, a).kind == .None)
+	assert(connection_init(&c, config, {max_stream_capacity = 2, header_sections = 1}, a) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	fields := test_send_fields()
 	handle, opened := connection_open(&c, fields[:], true)
-	assert(opened.kind == .None)
+	assert(opened == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
-	assert(connection_reset(&c, handle, .Cancel).kind == .None && connection_reset(&c, handle, .Cancel).kind == .None)
-	testing.expect(t, connection_reset(&c, handle, .Refused_Stream).kind != .None)
+	assert(connection_reset(&c, handle, .Cancel) == nil && connection_reset(&c, handle, .Cancel) == nil)
+	testing.expect(t, connection_reset(&c, handle, .Refused_Stream) != nil)
 	capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &capture)
 	testing.expect(t, capture.resets == 1 && capture.not_processed == 0)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(0))
-	assert(connection_reap(&c, handle).kind == .None)
-	testing.expect(t, connection_reap(&c, handle).kind != .None)
+	assert(connection_reap(&c, handle) == nil)
+	testing.expect(t, connection_reap(&c, handle) != nil)
 	next, reopened := connection_open(&c, fields[:], true)
-	assert(reopened.kind == .None && next.stream_id == 3 && next != handle)
+	assert(reopened == nil && next.stream_id == 3 && next != handle)
 	test_send_output(t, &c, &tape)
 	// A cap-one event queue publishes Reset and the factual REFUSED outcome once.
 	refusal: Test_Receive_Wire
 	test_receive_frame(&refusal, 3, 0, next.stream_id, []u8{0, 0, 0, 7})
 	second: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &second, refusal.bytes[:refusal.n])
-	assert(received.error.kind == .None)
+	assert(received.error == nil)
 	test_lifecycle_pump(t, &c, &second)
 	testing.expect(t, second.resets == 1 && second.not_processed == 1)
-	assert(connection_reap(&c, next).kind == .None)
+	assert(connection_reap(&c, next) == nil)
 	// Full event capacity must not pin the wire hold after RST and its later
 	// barrier can be queued. This exercises command and fact stages separately.
 	last, lo := connection_open(&c, fields[:], true)
-	assert(lo.kind == .None)
+	assert(lo == nil)
 	test_send_output(t, &c, &tape)
-	assert(events_enqueue(&c._state._events, Ready_Event{}).kind == .None)
-	assert(connection_reset(&c, last, .Cancel).kind == .None)
+	assert(events_enqueue(&c._state._events, Ready_Event{}) == nil)
+	assert(connection_reset(&c, last, .Cancel) == nil)
 	released := false
 
 	for _ in 0 ..< 32 {
 		step := connection_lifecycle(&c, 1)
-		assert(step.error.kind == .None && step.work_used <= 1)
+		assert(step.error == nil && step.work_used <= 1)
 		test_send_output(t, &c, &tape)
 
 		if c._state._output._submission._mandatory_holds == 0 {
@@ -1092,22 +1092,22 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	testing.expect(t, released && c._state._events._count == 1)
 	event, borrowed := connection_poll(&c)
 	assert(borrowed)
-	assert(connection_event_release(&c, event.token).kind == .None)
+	assert(connection_event_release(&c, event.token) == nil)
 	// Abort preserves an outstanding output borrow, then can retire transport
 	// backing after release without needing any peer acknowledgment.
 	_, settings := connection_submit_settings(&c, nil)
-	assert(settings.kind == .None)
+	assert(settings == nil)
 	output, has_output := connection_output_front(&c)
 	assert(has_output)
-	assert(connection_abort(&c).kind == .None)
+	assert(connection_abort(&c) == nil)
 	blocked := connection_lifecycle(&c, 1)
 	testing.expect(t, blocked.status == .Backpressure && blocked.reason == .Output && len(output.bytes) == 9)
-	assert(connection_output_advance(&c, output.token, 0).kind == .None)
+	assert(connection_output_advance(&c, output.token, 0) == nil)
 	done := false
 
 	for _ in 0 ..< 512 {
 		step := connection_lifecycle(&c, 1)
-		assert(step.error.kind == .None && step.work_used <= 1)
+		assert(step.error == nil && step.work_used <= 1)
 
 		if step.status == .Ready && c._state._lifecycle.abort_done {
 			done = true
@@ -1118,8 +1118,8 @@ h2_lifecycle :: proc(t: ^testing.T) {
 	testing.expect(t, done)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(0))
-	assert(connection_reap(&c, last).kind == .None)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_reap(&c, last) == nil)
+	assert(connection_destroy(&c) == nil)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	budget.release_scope(&root)
@@ -1142,19 +1142,19 @@ h2_abort_with_unconsumed_data :: proc(t: ^testing.T) {
 	capture: Test_Receive_Capture
 	capture.hold_data = true
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None && capture.headers == 1 && capture.data == 1)
-	assert(connection_abort(&c).kind == .None)
+	assert(received.error == nil && capture.headers == 1 && capture.data == 1)
+	assert(connection_abort(&c) == nil)
 
 	for _ in 0 ..< 4096 {
 		step := connection_lifecycle(&c)
-		testing.expect_value(t, step.error.kind, Error_Kind.None)
+		testing.expect_value(t, step.error, nil)
 
 		if step.status != .Yield {
 			break
 		}
 	}
 
-	testing.expect_value(t, connection_destroy(&c).kind, Error_Kind.None)
+	testing.expect_value(t, connection_destroy(&c), nil)
 }
 
 // Trailers whose publish waited for room in the event queue are dropped when
@@ -1171,10 +1171,10 @@ h2_no_message_event_follows_a_reset :: proc(t: ^testing.T) {
 	test_receive_frame(&wire, 0, 0, 1, []u8{'a', 'b', 'c'})
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None && capture.headers == 1 && capture.data == 1)
+	assert(received.error == nil && capture.headers == 1 && capture.data == 1)
 	handle, found := stream_map_find(&c._state._streams, 1)
 	assert(found)
-	assert(events_enqueue(&c._state._events, Ready_Event{}).kind == .None)
+	assert(events_enqueue(&c._state._events, Ready_Event{}) == nil)
 	trailers: Test_Receive_Wire
 	test_receive_frame(&trailers, 1, 5, 1, []u8{0x00, 1, 'x', 1, 'y'})
 	at := 0
@@ -1182,7 +1182,7 @@ h2_no_message_event_follows_a_reset :: proc(t: ^testing.T) {
 
 	for _ in 0 ..< 256 {
 		result := connection_feed(&c, trailers.bytes[at:trailers.n])
-		assert(result.error.kind == .None)
+		assert(result.error == nil)
 		at += result.consumed
 		test_receive_output(&c, &capture)
 
@@ -1194,7 +1194,7 @@ h2_no_message_event_follows_a_reset :: proc(t: ^testing.T) {
 
 	assert(blocked && at == trailers.n)
 	testing.expect(t, c._state._inbound._block._message_committed)
-	assert(connection_reset(&c, handle, .Cancel).kind == .None)
+	assert(connection_reset(&c, handle, .Cancel) == nil)
 	order: [8]string
 	count := 0
 
@@ -1215,12 +1215,12 @@ h2_no_message_event_follows_a_reset :: proc(t: ^testing.T) {
 				order[count] = name
 				count += 1
 			}
-			assert(connection_event_release(&c, view.token).kind == .None)
+			assert(connection_event_release(&c, view.token) == nil)
 		}
 
 		for _ in 0 ..< 8 {
 			step := connection_lifecycle(&c)
-			assert(step.error.kind == .None)
+			assert(step.error == nil)
 			test_receive_output(&c, &capture)
 
 			if step.status != .Yield {
@@ -1234,7 +1234,7 @@ h2_no_message_event_follows_a_reset :: proc(t: ^testing.T) {
 		}
 
 		result := connection_feed(&c, nil)
-		assert(result.error.kind == .None)
+		assert(result.error == nil)
 		test_receive_output(&c, &capture)
 	}
 
@@ -1258,20 +1258,20 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000, streams = 1})
 	assert(e == .None)
 	q: Owned_Queue
-	testing.expect_value(t, owned_queue_init(&q, 2, 128, root, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, owned_queue_init(&q, 2, 128, root, rt.heap_allocator()), nil)
 	baseline, _ := budget.snapshot(root)
 	testing.expect_value(t, baseline.used.streams, u64(0))
 	chunk, ce := owned.allocate(96, rt.heap_allocator())
 	assert(ce == nil)
 	chunk.data = chunk.data[:1]
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 	testing.expect(t, chunk.allocator.procedure == nil)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.bytes, baseline.used.bytes + 96)
 	second, se := owned.allocate(33, rt.heap_allocator())
 	assert(se == nil)
 	pointer := raw_data(second.storage)
-	testing.expect_value(t, owned_queue_submit(&q, &second).kind, .Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &second), General_Error.Limit_Exceeded)
 	testing.expect_value(t, raw_data(second.storage), pointer)
 	owned.destroy(&second)
 	buffer, ok := owned_queue_take(&q)
@@ -1285,10 +1285,10 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	// Explicit zero capacity is a real bound, not a default substitution.
-	testing.expect_value(t, owned_queue_init(&q, 0, 0, root, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, owned_queue_init(&q, 0, 0, root, rt.heap_allocator()), nil)
 	empty, ee := owned.allocate(0, rt.heap_allocator())
 	assert(ee == nil)
-	testing.expect_value(t, owned_queue_submit(&q, &empty).kind, .Limit_Exceeded)
+	testing.expect_value(t, owned_queue_submit(&q, &empty), General_Error.Limit_Exceeded)
 	owned.destroy(&empty)
 	owned_queue_destroy(&q)
 	budget.release_scope(&root)
@@ -1310,9 +1310,9 @@ h2_owned_managed_rebind :: proc(t: ^testing.T) {
 	chunk, ce := owned.take_slice(&data, allocator)
 	assert(ce == nil)
 	q: Owned_Queue
-	assert(owned_queue_init(&q, 1, 64, b, rt.heap_allocator()).kind == .None)
+	assert(owned_queue_init(&q, 1, 64, b, rt.heap_allocator()) == nil)
 	before, _ := budget.snapshot(root)
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), nil)
 	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used.bytes, before.used.bytes)
 	info, valid := budget.allocation_info(allocator, raw_data(q._slots[0].chunk.storage))
@@ -1322,7 +1322,7 @@ h2_owned_managed_rebind :: proc(t: ^testing.T) {
 	buffer, ok := owned_queue_take(&q)
 	assert(ok)
 	owned_queue_close(&q)
-	testing.expect_value(t, owned_queue_submit(&q, &buffer.chunk).kind, .Closed)
+	testing.expect_value(t, owned_queue_submit(&q, &buffer.chunk), General_Error.Closed)
 	owned_queue_destroy(&q)
 	budget.binding_release(&binding)
 	budget.release_scope(&a)
@@ -1362,7 +1362,7 @@ h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
 	q: Owned_Queue
-	assert(owned_queue_init(&q, 2, 128, root, rt.heap_allocator()).kind == .None)
+	assert(owned_queue_init(&q, 2, 128, root, rt.heap_allocator()) == nil)
 	state := Queue_Disposal {
 		queue = &q,
 		scope = root,
@@ -1372,8 +1372,8 @@ h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
 		storage := make([]u8, 64, rt.heap_allocator())
 		chunk, ce := owned.take_custom(&storage, 1, queue_physical_release, &state)
 		assert(ce == nil)
-		testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .Invalid_Input)
-		testing.expect_value(t, owned_queue_submit(&q, &chunk, {release_frees_storage = true}).kind, .None)
+		testing.expect_value(t, owned_queue_submit(&q, &chunk), General_Error.Invalid_Input)
+		testing.expect_value(t, owned_queue_submit(&q, &chunk, {release_frees_storage = true}), nil)
 	}
 
 	testing.expect(t, owned_queue_release(&q))
@@ -1388,7 +1388,7 @@ h2_owned_physical_owner_disposal :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
 	queue := new(Owned_Queue, rt.heap_allocator())
-	assert(owned_queue_init(queue, 2, 128, root, rt.heap_allocator()).kind == .None)
+	assert(owned_queue_init(queue, 2, 128, root, rt.heap_allocator()) == nil)
 	state := Queue_Disposal {
 		queue      = queue,
 		scope      = root,
@@ -1399,7 +1399,7 @@ h2_owned_physical_owner_disposal :: proc(t: ^testing.T) {
 		storage := make([]u8, 64, rt.heap_allocator())
 		chunk, ce := owned.take_custom(&storage, 1, queue_physical_release, &state)
 		assert(ce == nil)
-		assert(owned_queue_submit(queue, &chunk, {release_frees_storage = true}).kind == .None)
+		assert(owned_queue_submit(queue, &chunk, {release_frees_storage = true}) == nil)
 	}
 
 	testing.expect(t, owned_queue_release(queue))
@@ -1432,27 +1432,27 @@ h2_owned_rejection_preserves_provenance :: proc(t: ^testing.T) {
 	assert(adopted == nil)
 	pointer := raw_data(chunk.storage)
 	q: Owned_Queue
-	assert(owned_queue_init(&q, 2, 1000, other_root, rt.heap_allocator()).kind == .None)
+	assert(owned_queue_init(&q, 2, 1000, other_root, rt.heap_allocator()) == nil)
 	before, _ := budget.snapshot(root)
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).budget, .Foreign_Root)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), budget.Scope_Error.Foreign_Root)
 	testing.expect_value(t, raw_data(chunk.storage), pointer)
 	after, _ := budget.snapshot(root)
 	testing.expect_value(t, after.used, before.used)
 	owned_queue_destroy(&q)
-	assert(owned_queue_init(&q, 2, 1000, b, rt.heap_allocator()).kind == .None)
+	assert(owned_queue_init(&q, 2, 1000, b, rt.heap_allocator()) == nil)
 	assert(budget.close(b) == .None)
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).budget, .Closed)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), budget.Scope_Error.Closed)
 	testing.expect_value(t, raw_data(chunk.storage), pointer)
 	info, valid := budget.allocation_info(allocator, pointer)
 	testing.expect(t, valid && budget.same_scope(info.scope, a))
 	owned_queue_destroy(&q)
 	// An interior storage view cannot masquerade as an independently charged
 	// whole allocation, even if the visible data lies inside the original grant.
-	assert(owned_queue_init(&q, 2, 1000, root, rt.heap_allocator()).kind == .None)
+	assert(owned_queue_init(&q, 2, 1000, root, rt.heap_allocator()) == nil)
 	whole := chunk.storage
 	chunk.storage = whole[1:]
 	chunk.data = chunk.storage
-	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .Invalid_Input)
+	testing.expect_value(t, owned_queue_submit(&q, &chunk), General_Error.Invalid_Input)
 	chunk.storage = whole
 	chunk.data = whole
 	owned.destroy(&chunk)
@@ -1535,7 +1535,7 @@ h2_owned_constructor_grants :: proc(t: ^testing.T) {
 
 			queue: Owned_Queue
 			error := owned_queue_init(&queue, 2, 128, root, {queue_grant_fault, &fault})
-			testing.expect_value(t, error.kind, .Allocation_Failed)
+			testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 			testing.expect(t, queue._self == nil && queue._resources._self == nil)
 			testing.expect(t, raw_data(fault.actual) == nil)
 
@@ -1588,7 +1588,7 @@ test_receive_output :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 		assert(amount > 0 && capture.output_n + amount <= len(capture.output))
 		copy(capture.output[capture.output_n:], view.bytes[:amount])
 		capture.output_n += amount
-		assert(connection_output_advance(c, view.token, amount).kind == .None)
+		assert(connection_output_advance(c, view.token, amount) == nil)
 		progress = true
 	}
 
@@ -1626,7 +1626,7 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			}
 
 			if capture.hold_headers {
-				assert(connection_headers_take(c, view.token, &capture.header_owner).kind == .None)
+				assert(connection_headers_take(c, view.token, &capture.header_owner) == nil)
 				taken = true
 			}
 		case Data_Event:
@@ -1635,13 +1635,13 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			if !capture.hold_data {
 				assert(capture.body_n + int(event.octets) <= len(capture.body))
 				n, read := connection_read(c, event.stream, capture.body[capture.body_n:])
-				assert(read.kind == .None)
+				assert(read == nil)
 				capture.body_n += n
 			}
 		case Reset_Event:
 			capture.resets += 1; capture.last_reset = event.code
 		case Terminal_Event:
-			capture.terminals += 1; capture.terminal = event.error
+			capture.terminals += 1; capture.terminal = event.error; capture.terminal_code = event.code
 		case Stream_End_Event:
 			capture.ends += 1
 		case Ping_Ack_Event:
@@ -1654,7 +1654,7 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 		}
 
 		if !taken {
-			assert(connection_event_release(c, view.token).kind == .None)
+			assert(connection_event_release(c, view.token) == nil)
 		}
 	}
 
@@ -1681,7 +1681,7 @@ reset_order_take :: proc(p: ^Reset_Order_Pair, k: int, frames: int = 1 << 30) ->
 			break
 		}
 		append(&p.wire[k], ..view.bytes)
-		assert(connection_output_advance(&p.c[k], view.token, len(view.bytes)).kind == .None)
+		assert(connection_output_advance(&p.c[k], view.token, len(view.bytes)) == nil)
 		moved += 1
 	}
 	return moved
@@ -1699,7 +1699,7 @@ reset_order_events :: proc(p: ^Reset_Order_Pair, k: int) {
 		}
 		_, terminal := view.payload.(Terminal_Event)
 		assert(!terminal)
-		assert(connection_event_release(&p.c[k], view.token).kind == .None)
+		assert(connection_event_release(&p.c[k], view.token) == nil)
 	}
 }
 
@@ -1707,7 +1707,7 @@ reset_order_events :: proc(p: ^Reset_Order_Pair, k: int) {
 reset_order_feed :: proc(p: ^Reset_Order_Pair, k: int) -> Feed_Result {
 	source := p.wire[1 - k][p.fed[k]:]
 	result := connection_feed(&p.c[k], source, 10000)
-	assert(result.error.kind == .None)
+	assert(result.error == nil)
 	p.fed[k] += result.consumed
 	return result
 }
@@ -1716,8 +1716,8 @@ reset_order_feed :: proc(p: ^Reset_Order_Pair, k: int) -> Feed_Result {
 reset_order_settle :: proc(p: ^Reset_Order_Pair) {
 	for _ in 0 ..< 200 {
 		for k in 0 ..< 2 {
-			assert(connection_flush(&p.c[k], 10000).error.kind == .None)
-			assert(connection_lifecycle(&p.c[k], 10000).error.kind == .None)
+			assert(connection_flush(&p.c[k], 10000).error == nil)
+			assert(connection_lifecycle(&p.c[k], 10000).error == nil)
 			reset_order_take(p, k)
 			reset_order_feed(p, k)
 			reset_order_events(p, k)
@@ -1750,13 +1750,13 @@ reset_order_start :: proc(p: ^Reset_Order_Pair, control_frames: int) {
 	for k in 0 ..< 2 {
 		limits := DEFAULT_LIMITS
 		limits.control_frames = control_frames
-		assert(connection_init(&p.c[k], {role = Role(k), limits = limits}, {}, rt.heap_allocator()).kind == .None)
+		assert(connection_init(&p.c[k], {role = Role(k), limits = limits}, {}, rt.heap_allocator()) == nil)
 		p.wire[k].allocator = rt.heap_allocator()
 	}
 	reset_order_settle(p)
 	fields := [4]hpack.Field{{":method", "POST", false}, {":scheme", "https", false}, {":authority", "example.test", false}, {":path", "/", false}}
 	handle, error := connection_open(&p.c[0], fields[:], false)
-	assert(error.kind == .None)
+	assert(error == nil)
 	p.stream[0] = handle
 	reset_order_settle(p)
 	assert(p.stream[1] != (Stream_Handle{}))
@@ -1788,9 +1788,9 @@ h2_pending_reset_is_written_before_a_ping_acknowledgement :: proc(t: ^testing.T)
 	defer free(p, rt.heap_allocator())
 	reset_order_start(p, 32)
 	from := len(p.wire[1])
-	assert(connection_reset(&p.c[1], p.stream[1], .Cancel).kind == .None)
+	assert(connection_reset(&p.c[1], p.stream[1], .Cancel) == nil)
 	_, pinged := connection_submit_ping(&p.c[0])
-	assert(pinged.kind == .None)
+	assert(pinged == nil)
 	reset_order_take(p, 0)
 	reset_order_feed(p, 1)
 	reset_order_settle(p)
@@ -1808,10 +1808,10 @@ h2_pending_reset_is_written_before_a_settings_acknowledgement :: proc(t: ^testin
 	defer free(p, rt.heap_allocator())
 	reset_order_start(p, 32)
 	from := len(p.wire[1])
-	assert(connection_reset(&p.c[1], p.stream[1], .Cancel).kind == .None)
+	assert(connection_reset(&p.c[1], p.stream[1], .Cancel) == nil)
 	entries := [1]Setting{{.Max_Concurrent_Streams, 50}}
 	_, submitted := connection_submit_settings(&p.c[0], entries[:])
-	assert(submitted.kind == .None)
+	assert(submitted == nil)
 	reset_order_take(p, 0)
 	reset_order_feed(p, 1)
 	reset_order_settle(p)
@@ -1832,10 +1832,10 @@ h2_reset_before_acknowledgement_progresses_with_a_full_queue :: proc(t: ^testing
 	from := len(p.wire[1])
 	// Occupy the server's only slot with its own PING, then reset.
 	_, own := connection_submit_ping(&p.c[1])
-	assert(own.kind == .None)
-	assert(connection_reset(&p.c[1], p.stream[1], .Cancel).kind == .None)
+	assert(own == nil)
+	assert(connection_reset(&p.c[1], p.stream[1], .Cancel) == nil)
 	_, pinged := connection_submit_ping(&p.c[0])
-	assert(pinged.kind == .None)
+	assert(pinged == nil)
 	reset_order_take(p, 0)
 	target := len(p.wire[0])
 	blocked := reset_order_feed(p, 1)
@@ -1862,7 +1862,7 @@ test_local_ack :: proc(t: ^testing.T, c: ^Connection) {
 	test_receive_frame(&wire, 4, 1, 0, nil)
 	capture: Test_Receive_Capture
 	result := test_receive_drive(t, c, &capture, wire.bytes[:wire.n])
-	assert(result.error.kind == .None)
+	assert(result.error == nil)
 	testing.expect(t, capture.settings == 0 && capture.ready == 0)
 }
 
@@ -1875,21 +1875,21 @@ h2_connection_fail_sends_goaway_with_the_code :: proc(t: ^testing.T) {
 	n := test_receive_request(block[:])
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
-	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error.kind == .None)
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
 	capture.output_n = 0
 
-	testing.expect_value(t, connection_fail(&c, .Enhance_Your_Calm).kind, Error_Kind.None)
-	testing.expect_value(t, connection_fail(&c, .Internal_Error).kind, Error_Kind.Closed)
+	testing.expect_value(t, connection_fail(&c, .Enhance_Your_Calm), nil)
+	testing.expect_value(t, connection_fail(&c, .Internal_Error), General_Error.Closed)
 	result := test_receive_drive(t, &c, &capture, nil)
-	testing.expect(t, result.error.scope == .Connection && result.error.code == .Enhance_Your_Calm)
-	testing.expect(t, capture.terminals == 1 && capture.terminal.code == .Enhance_Your_Calm)
+	testing.expect(t, result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm)
+	testing.expect(t, capture.terminals == 1 && capture.terminal == Error_Code.Enhance_Your_Calm)
 	code, last := test_goaway_code(&capture)
 	testing.expect(t, code == int(Error_Code.Enhance_Your_Calm) && last == 1)
 	_, opened := connection_open(&c, nil, true)
-	testing.expect(t, opened.kind != .None)
-	assert(connection_destroy(&c).kind == .None)
+	testing.expect(t, opened != nil)
+	assert(connection_destroy(&c) == nil)
 
 	invalid: Connection
-	testing.expect_value(t, connection_fail(&invalid, .No_Error).kind, Error_Kind.Invalid_State)
-	testing.expect_value(t, connection_unproductive_refill(&invalid, 1).kind, Error_Kind.Invalid_State)
+	testing.expect_value(t, connection_fail(&invalid, .No_Error), General_Error.Invalid_State)
+	testing.expect_value(t, connection_unproductive_refill(&invalid, 1), General_Error.Invalid_State)
 }

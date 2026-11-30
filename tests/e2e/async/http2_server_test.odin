@@ -906,11 +906,11 @@ h2e_client_init :: proc(cl: ^H2E_Client, port: int) {
 	// The client runs no clock to refill the unproductive-frame budget, and the
 	// DATA a server had in flight when the client reset a stream spends it.
 	limits.unproductive_frames = 0
-	assert(http2.connection_init(&cl.c, {role = .Client, limits = limits}, {enable_push = false}, context.allocator).kind == .None)
+	assert(http2.connection_init(&cl.c, {role = .Client, limits = limits}, {enable_push = false}, context.allocator) == nil)
 }
 
 h2e_client_destroy :: proc(cl: ^H2E_Client) {
-	assert(http2.connection_destroy(&cl.c).kind == .None)
+	assert(http2.connection_destroy(&cl.c) == nil)
 	net.close(cl.socket)
 	for &st in cl.streams[:cl.count] {
 		delete(st.data)
@@ -1059,11 +1059,11 @@ h2e_client_open :: proc(
 	}
 	for _ in 0 ..< 1000 {
 		handle, error := http2.connection_open(&cl.c, fields[:count], end_stream)
-		if error.kind == .Limit_Exceeded {
+		if error == http2.General_Error.Limit_Exceeded {
 			h2e_client_pump(cl)
 			continue
 		}
-		if error.kind != .None {
+		if error != nil {
 			return nil
 		}
 		st := &cl.streams[cl.count]
@@ -1079,11 +1079,11 @@ h2e_client_send :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream, data: string, e
 	for _ in 0 ..< 1000 {
 		chunk, _ := owned.copy_bounded(transmute([]u8)data, len(data), context.allocator)
 		error := http2.connection_send_data(&cl.c, st.handle, &chunk, end_stream)
-		if error.kind == .None {
+		if error == nil {
 			return true
 		}
 		owned.destroy(&chunk)
-		if error.kind != .Limit_Exceeded {
+		if error != http2.General_Error.Limit_Exceeded {
 			return false
 		}
 		h2e_client_pump(cl)
@@ -1144,7 +1144,7 @@ h2_server_peer_reset_mid_response :: proc(t: ^testing.T) {
 		testing.expect(t, h2e_client_until(&cl, endless, some), "64 KiB of the endless response arrived")
 		testing.expect_value(t, endless.status, 200)
 		testing.expect(t, !endless.ended, "the response is still going")
-		testing.expect(t, http2.connection_reset(&cl.c, endless.handle, .Cancel).kind == .None, "client reset")
+		testing.expect(t, http2.connection_reset(&cl.c, endless.handle, .Cancel) == nil, "client reset")
 
 		start := time.tick_now()
 		for intrinsics.atomic_load(&app.resets) == 0 && time.tick_since(start) < 10 * time.Second {
@@ -1641,7 +1641,7 @@ h2_server_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 			return len(st.data) >= len("echo:hello") || h2e_ended(cl, st)
 		}
 		testing.expectf(t, h2e_client_until(&cl, st, echoed), "%s echoed", path)
-		testing.expect_value(t, http2.connection_reset(&cl.c, st.handle, .Cancel).kind, http2.Error_Kind.None)
+		testing.expect_value(t, http2.connection_reset(&cl.c, st.handle, .Cancel), nil)
 		for _ in 0 ..< 20 {
 			h2e_client_pump(&cl)
 			time.sleep(5 * time.Millisecond)

@@ -51,7 +51,7 @@ load_allocator_is_accepted_by_http2_resources :: proc(t: ^testing.T) {
 		backing = context.allocator,
 	}
 	owner: http2.Resources
-	testing.expect_value(t, http2.resources_init(&owner, {}, load_allocator(&source)).kind, http2.Error_Kind.None)
+	testing.expect_value(t, http2.resources_init(&owner, {}, load_allocator(&source)), nil)
 	http2.resources_destroy(&owner)
 	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
 }

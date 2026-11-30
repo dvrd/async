@@ -107,7 +107,7 @@ connection_options_resolve :: proc(
 	protocol := max(bootstrap, u32(config.limits.hpack_table_bytes))
 	// protocol>=bootstrap, so the upper bound covers both.
 	if protocol < INITIAL_HEADER_TABLE_SIZE || protocol > hpack.MAX_TABLE_BYTES {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 	metadata := max(config.initial_stream_capacity, config.limits.streams + config.limits.reserved_streams)
 	if explicit, present := options.max_stream_capacity.?; present {
@@ -130,7 +130,7 @@ connection_options_resolve :: proc(
 		policy = explicit
 	}
 	if policy < .Decline || policy > .Offer {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 	if metadata < config.initial_stream_capacity ||
 	   metadata > MAX_LOCAL_ITEMS ||
@@ -140,7 +140,7 @@ connection_options_resolve :: proc(
 	   sections < 1 ||
 	   sections > MAX_LOCAL_ITEMS ||
 	   config.role == .Server && push {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 	return {bootstrap, protocol, metadata, control, sections, push, policy, options.enable_connect_protocol}, {}
 }
@@ -149,25 +149,25 @@ connection_options_resolve :: proc(
 // and records their one pending ACK.
 connection_init :: proc(c: ^Connection, config: Config, options: Engine_Options, allocator: mem.Allocator) -> Error {
 	if c == nil || c._self != nil || c._state != nil || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	resolved, error := config_resolve(config)
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
 	selected, option_error := connection_options_resolve(resolved, options)
 
-	if option_error.kind != .None {
+	if option_error != nil {
 		return option_error
 	}
 
 	c._busy = true
 	bootstrap: Resources
 
-	if error = resources_init(&bootstrap, resolved.scope, allocator); error.kind != .None {
+	if error = resources_init(&bootstrap, resolved.scope, allocator); error != nil {
 		c._busy = false
 		return error
 	}
@@ -177,7 +177,7 @@ connection_init :: proc(c: ^Connection, config: Config, options: Engine_Options,
 	if allocation != nil {
 		resources_destroy(&bootstrap)
 		c._busy = false
-		return {kind = .Allocation_Failed, allocation = allocation}
+		return allocation
 	}
 
 	state := &state_slice[0]
@@ -185,7 +185,7 @@ connection_init :: proc(c: ^Connection, config: Config, options: Engine_Options,
 	state._config = resolved
 	state._options = selected
 
-	if error = resources_init(&state._resources, resolved.scope, state._allocator); error.kind != .None {
+	if error = resources_init(&state._resources, resolved.scope, state._allocator); error != nil {
 		delete(state_slice, state._allocator)
 		resources_destroy(&bootstrap)
 		c._busy = false
@@ -195,7 +195,7 @@ connection_init :: proc(c: ^Connection, config: Config, options: Engine_Options,
 	resources_destroy(&bootstrap)
 	failure := connection_state_init(state)
 
-	if failure.kind != .None {
+	if failure != nil {
 		connection_state_destroy(state)
 		c._busy = false
 		return failure
@@ -214,11 +214,11 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 		&s._streams,
 		{config.role, 0, config.limits.streams, config.limits.reserved_streams},
 		allocator,
-	); error.kind != .None {
+	); error != nil {
 		return error
 	}
 
-	if error := connection_runtime_reserve(s, config.initial_stream_capacity); error.kind != .None {
+	if error := connection_runtime_reserve(s, config.initial_stream_capacity); error != nil {
 		return error
 	}
 
@@ -248,7 +248,7 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 	}
 
 	if error := settings_pending_init(&s._local_settings, config.role, config.limits.pending_settings, allocator);
-	   error.kind != .None {
+	   error != nil {
 		return error
 	}
 
@@ -264,7 +264,7 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 		config.limits.retained_body_bytes,
 	)
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
@@ -274,20 +274,20 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 		s._streams._owner_id,
 		config.limits.events,
 		allocator,
-	); error.kind != .None {
+	); error != nil {
 		return error
 	}
 
 	if error = control_init(&s._output, config.limits.control_frames, options.control_frame_bytes, allocator);
-	   error.kind != .None {
+	   error != nil {
 		return error
 	}
 
-	if error = control_initial(s); error.kind != .None {
+	if error = control_initial(s); error != nil {
 		return error
 	}
 
-	if error = inbound_init(s); error.kind != .None {
+	if error = inbound_init(s); error != nil {
 		return error
 	}
 
@@ -297,7 +297,7 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 		&s._resources,
 	)
 
-	if send_error.kind != .None {
+	if send_error != nil {
 		return send_error
 	}
 
@@ -308,7 +308,7 @@ connection_state_init :: proc(s: ^Connection_State) -> Error {
 
 connection_reserve_streams :: proc(c: ^Connection, capacity: int) -> Error {
 	if !connection_valid(c) || c._busy || control_settings_active(c._state) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	c._busy = true
@@ -319,7 +319,7 @@ connection_reserve_streams :: proc(c: ^Connection, capacity: int) -> Error {
 }
 connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error {
 	if capacity < 0 || capacity > s._options.max_stream_capacity {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	old := s._runtime
@@ -331,7 +331,7 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 	next, allocation := stream_metadata_allocate(^Stream_Runtime, capacity, s._allocator)
 
 	if allocation != nil {
-		return {kind = .Allocation_Failed, allocation = allocation}
+		return allocation
 	}
 
 	copy(next, old)
@@ -342,10 +342,7 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 		cell, cell_allocation := stream_metadata_allocate(Stream_Runtime, 1, s._allocator)
 
 		if cell_allocation != nil {
-			failure = {
-				kind       = .Allocation_Failed,
-				allocation = cell_allocation,
-			}
+			failure = cell_allocation
 
 			break
 		}
@@ -358,7 +355,7 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 			s._config.scope,
 			s._allocator,
 			on_demand = true,
-		); error.kind != .None {
+		); error != nil {
 			delete(cell, s._allocator)
 			failure = error
 			break
@@ -371,11 +368,11 @@ connection_runtime_reserve :: proc(s: ^Connection_State, capacity: int) -> Error
 		created += 1
 	}
 
-	if failure.kind == .None {
+	if failure == nil {
 		failure = stream_map_reserve(&s._streams, capacity)
 	}
 
-	if failure.kind != .None {
+	if failure != nil {
 		for runtime in next[len(old):created] {
 			connection_runtime_destroy(runtime, s._allocator)
 		}
@@ -454,7 +451,7 @@ connection_destroy :: proc(c: ^Connection) -> Error {
 	}
 
 	if c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if c._self == nil && c._state == nil {
@@ -462,13 +459,13 @@ connection_destroy :: proc(c: ^Connection) -> Error {
 	}
 
 	if !connection_valid(c) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	s := c._state
 
 	if s._output._borrowed || events_borrowed(&s._events) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	c^ = {}
@@ -504,21 +501,21 @@ connection_valid :: proc(c: ^Connection) -> bool {
 }
 connection_hpack_error :: proc(error: hpack.Error) -> Error {
 	if allocation, failed := error.(mem.Allocator_Error); failed {
-		return {kind = .Allocation_Failed, allocation = allocation}
+		return allocation
 	}
 
 	if error == .Invalid_Config {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
-	return {kind = .Invalid_State}
+	return .Invalid_State
 }
 
 // New receive allocations preserve typed scope admission errors when a managed
 // Binding exists. The generic allocator boundary otherwise reports actual OOM.
 connection_bytes :: proc(s: ^Connection_State, size, alignment: int) -> ([]u8, Error) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
-		return nil, {kind = .Invalid_Input}
+		return nil, .Invalid_Input
 	}
 
 	if size == 0 {
@@ -570,16 +567,19 @@ settings_state_valid :: proc(current: Peer_Settings, sender: Role) -> bool {
 }
 settings_work_validate :: proc(count: int, malformed: bool, windows, work_limit: int) -> Error {
 	if work_limit < 0 || work_limit > MAX_LOCAL_ITEMS || windows < 0 || windows > MAX_LOCAL_ITEMS || malformed {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if count > work_limit || windows > (work_limit - count) / 2 {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
 	return {}
 }
 
+// What a peer may not send in SETTINGS fails with the RFC's Error_Code; it is
+// always a connection error (RFC 9113 section 6.5.2), so settings_preview,
+// settings_peer_apply and settings_pending_ack return the Error alone.
 settings_preview :: proc {
 	settings_preview_entries,
 	settings_preview_payload,
@@ -594,17 +594,17 @@ settings_preview_entries :: proc(
 	Error,
 ) {
 	if !settings_state_valid(current, sender) {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
-	if error := settings_work_validate(len(entries), false, 0, work_limit); error.kind != .None {
+	if error := settings_work_validate(len(entries), false, 0, work_limit); error != nil {
 		return {}, error
 	}
 
 	preview := settings_preview_begin(current)
 
 	for entry in entries {
-		if error := settings_preview_entry(&preview, current, sender, entry); error.kind != .None {
+		if error := settings_preview_entry(&preview, current, sender, entry); error != nil {
 			return {}, error
 		}
 	}
@@ -621,16 +621,16 @@ settings_preview_payload :: proc(
 	Error,
 ) {
 	if payload.ack {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 
 	if !settings_state_valid(current, sender) {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	wire := payload.wire
 
-	if error := settings_work_validate(len(wire) / 6, len(wire) % 6 != 0, 0, work_limit); error.kind != .None {
+	if error := settings_work_validate(len(wire) / 6, len(wire) % 6 != 0, 0, work_limit); error != nil {
 		return {}, error
 	}
 
@@ -639,7 +639,7 @@ settings_preview_payload :: proc(
 	for i := 0; i < len(wire); i += 6 {
 		entry := Setting{Setting_ID(u16(wire[i]) << 8 | u16(wire[i + 1])), frame_u32(wire, i + 2)}
 
-		if error := settings_preview_entry(&preview, current, sender, entry); error.kind != .None {
+		if error := settings_preview_entry(&preview, current, sender, entry); error != nil {
 			return {}, error
 		}
 	}
@@ -657,13 +657,13 @@ settings_preview_entry :: proc(preview: ^Settings_Preview, current: Peer_Setting
 		preview.header_table_size_changed = true
 	case .Enable_Push:
 		if entry.value > 1 || (sender == .Server && entry.value != 0) {
-			return flow_peer_error(.Protocol_Error, 0)
+			return Error_Code.Protocol_Error
 		}
 
 		preview.next.enable_push = entry.value != 0
 	case .Enable_Connect_Protocol:
 		if entry.value > 1 || preview.next.enable_connect_protocol && entry.value == 0 {
-			return flow_peer_error(.Protocol_Error, 0)
+			return Error_Code.Protocol_Error
 		}
 
 		preview.next.enable_connect_protocol = entry.value != 0
@@ -671,7 +671,7 @@ settings_preview_entry :: proc(preview: ^Settings_Preview, current: Peer_Setting
 		preview.next.max_concurrent_streams = entry.value
 	case .Initial_Window_Size:
 		if entry.value > u32(MAX_WINDOW_SIZE) {
-			return flow_peer_error(.Flow_Control_Error, 0)
+			return Error_Code.Flow_Control_Error
 		}
 
 		preview.next.initial_window_size = entry.value
@@ -680,7 +680,7 @@ settings_preview_entry :: proc(preview: ^Settings_Preview, current: Peer_Setting
 		preview.max_initial_window_delta = max(preview.max_initial_window_delta, preview.initial_window_delta)
 	case .Max_Frame_Size:
 		if entry.value < INITIAL_MAX_FRAME_SIZE || entry.value > MAX_FRAME_SIZE {
-			return flow_peer_error(.Protocol_Error, 0)
+			return Error_Code.Protocol_Error
 		}
 
 		preview.next.max_frame_size = entry.value
@@ -711,22 +711,22 @@ settings_peer_apply_entries :: proc(
 	Error,
 ) {
 	if current == nil {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 
-	if error := settings_work_validate(len(entries), false, len(stream_windows), work_limit); error.kind != .None {
+	if error := settings_work_validate(len(entries), false, len(stream_windows), work_limit); error != nil {
 		return {}, error
 	}
 
 	source := (cast([^]u8)raw_data(entries))[:len(entries) * size_of(Setting)]
 
 	if settings_peer_aliased(current, stream_windows, source) {
-		return {}, {kind = .Overlapping_Buffers}
+		return {}, .Overlapping_Buffers
 	}
 
 	preview, error := settings_preview_entries(current^, sender, entries, work_limit)
 
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 
@@ -743,27 +743,27 @@ settings_peer_apply_payload :: proc(
 	Error,
 ) {
 	if payload.ack {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 
 	if current == nil {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 
 	wire := payload.wire
 
 	if error := settings_work_validate(len(wire) / 6, len(wire) % 6 != 0, len(stream_windows), work_limit);
-	   error.kind != .None {
+	   error != nil {
 		return {}, error
 	}
 
 	if settings_peer_aliased(current, stream_windows, wire) {
-		return {}, {kind = .Overlapping_Buffers}
+		return {}, .Overlapping_Buffers
 	}
 
 	preview, error := settings_preview_payload(current^, sender, payload, work_limit)
 
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 
@@ -788,11 +788,11 @@ settings_peer_commit :: proc(
 ) {
 	for window in stream_windows {
 		if !flow_window_valid(window, 1) || window + preview.min_initial_window_delta < -MAX_WINDOW_SIZE {
-			return {}, {kind = .Invalid_State}
+			return {}, .Invalid_State
 		}
 
 		if window + preview.max_initial_window_delta > MAX_WINDOW_SIZE {
-			return {}, flow_peer_error(.Flow_Control_Error, 0)
+			return {}, Error_Code.Flow_Control_Error
 		}
 	}
 
@@ -826,18 +826,18 @@ settings_pending_init :: proc(
 	allocator := context.allocator,
 ) -> Error {
 	if pending == nil || pending._self != nil {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	if capacity < 1 || capacity > MAX_LOCAL_ITEMS || allocator.procedure == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	initial, error := initial_peer_settings(sender)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	records, allocation := stream_metadata_allocate(Settings_Preview, capacity, allocator)
 	if allocation != nil {
-		return {kind = .Allocation_Failed, allocation = allocation}
+		return allocation
 	}
 	pending^ = {
 		_self         = pending,
@@ -878,17 +878,16 @@ settings_pending_propose :: proc(
 	Error,
 ) {
 	if pending == nil || pending._self != pending {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 	if pending._count == len(pending._records) {
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 	preview, error := settings_preview(pending._advertised, pending._role, entries, work_limit)
-	if error.kind != .None {
-		if error.kind == .Protocol_Violation {
-			error = {
-				kind = .Invalid_Input,
-			}
+	if error != nil {
+		// What a peer may not send, this side may not propose either.
+		if _, violation := error.(Error_Code); violation {
+			error = .Invalid_Input
 		}
 
 		return {}, error
@@ -897,7 +896,7 @@ settings_pending_propose :: proc(
 	owner := (cast([^]u8)pending)[:size_of(Settings_Pending)]
 	records := (cast([^]u8)raw_data(pending._records))[:len(pending._records) * size_of(Settings_Preview)]
 	if bytes.alias(source, owner) || bytes.alias(source, records) {
-		return {}, {kind = .Overlapping_Buffers}
+		return {}, .Overlapping_Buffers
 	}
 	pending._records[(pending._head + pending._count) % len(pending._records)] = preview
 	pending._count += 1
@@ -908,11 +907,11 @@ settings_pending_propose :: proc(
 // ACK matching does not imply DATA delivery. The host owns timers/ACK frames.
 settings_pending_ack :: proc(pending: ^Settings_Pending) -> (Settings_Preview, Error) {
 	if pending == nil || pending._self != pending {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	if pending._count == 0 {
-		return {}, flow_peer_error(.Protocol_Error, 0)
+		return {}, Error_Code.Protocol_Error
 	}
 
 	record := pending._records[pending._head]
@@ -935,11 +934,11 @@ Resources :: struct {
 
 resources_init :: proc(owner: ^Resources, scope: budget.Scope = {}, allocator := context.allocator) -> Error {
 	if owner == nil || owner._self != nil || allocator.procedure == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if budget.is_cached_allocator(allocator) || .Free not_in mem.query_features(allocator) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	// The scope is retained, never closed here. A managed allocator must charge
@@ -972,7 +971,7 @@ resources_allocator :: proc(owner: ^Resources) -> mem.Allocator {
 // stream owners have finished, including detached application buffers if needed.
 resources_stream_acquire :: proc(owner: ^Resources) -> (budget.Lease, Error) {
 	if owner == nil || owner._self != owner {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	if owner._scope == (budget.Scope{}) {
@@ -982,7 +981,7 @@ resources_stream_acquire :: proc(owner: ^Resources) -> (budget.Lease, Error) {
 	lease, error := budget.reserve(owner._scope, {streams = 1})
 
 	if error != .None {
-		return {}, {kind = .Budget_Rejected, budget = error}
+		return {}, error
 	}
 
 	return lease, {}
@@ -999,6 +998,9 @@ resources_destroy :: proc(owner: ^Resources) {
 	budget.release_scope(&scope)
 }
 
+// What the allocator bound to a budget scope answered, as this engine's Error:
+// the scope's refusal is itself (budget.Scope_Error), an allocator's failure is
+// itself, and a scope or binding used wrongly is the caller's configuration.
 resource_error :: proc(error: budget.Error) -> Error {
 	switch cause in error {
 	case budget.Scope_Error:
@@ -1006,23 +1008,33 @@ resource_error :: proc(error: budget.Error) -> Error {
 		// scope's own allocation.
 		#partial switch cause {
 		case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		case .Allocation_Failed:
-			return {kind = .Allocation_Failed}
+			return mem.Allocator_Error.Out_Of_Memory
 		}
-		return {kind = .Budget_Rejected, budget = cause}
+		return cause
 	case mem.Allocator_Error:
-		return {kind = .Allocation_Failed, allocation = cause}
+		return cause
 	case budget.Allocator_Error:
 		#partial switch cause {
 		case .Overflow:
-			return {kind = .Budget_Rejected, budget = .Overflow}
+			return budget.Scope_Error.Overflow
 		case .Invalid_Config, .Invalid_Argument, .Invalid_Handle, .Invalid_Pointer:
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		}
 	}
 
-	return {kind = .Allocation_Failed}
+	return mem.Allocator_Error.Out_Of_Memory
+}
+// An allocation failure reported by a package that does not always keep the
+// allocator's own answer: Out_Of_Memory stands in for a missing one, so the
+// failure is never nil.
+allocation_error :: proc(cause: mem.Allocator_Error) -> Error {
+	if cause == nil {
+		return mem.Allocator_Error.Out_Of_Memory
+	}
+
+	return cause
 }
 
 Stream_Action :: enum {
@@ -1061,6 +1073,9 @@ Stream_Transition :: struct {
 // inferred from elapsed wall time. Discard DATA still consumes connection credit;
 // Decode_And_Discard requires HPACK processing before dropping headers. A late
 // PUSH_PROMISE must also reserve its promised ID before the host refuses it.
+// A receive action the peer may not take fails with the RFC's Error_Code and
+// the scope it ends: the stream (STREAM_CLOSED on a half-closed stream) or the
+// connection. A send action fails with a General_Error, scope Local.
 stream_transition :: proc(
 	state: Stream_State,
 	action: Stream_Action,
@@ -1070,20 +1085,21 @@ stream_transition :: proc(
 ) -> (
 	Stream_Transition,
 	Error,
+	Error_Scope,
 ) {
 	if state < .Idle || state > .Closed || action < .Send_Headers || action > .Receive_Promise {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input, .Local
 	}
 	is_headers := action == .Send_Headers || action == .Receive_Headers
 	is_data := action == .Send_Data || action == .Receive_Data
 	if end_stream && !is_headers && !is_data {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input, .Local
 	}
 	if action == .Send_Priority {
-		return {state, .Process}, {}
+		return {state, .Process}, {}, .Local
 	}
 	if action == .Receive_Priority {
-		return {state, .Ignore}, {}
+		return {state, .Ignore}, {}, .Local
 	}
 	receiving :=
 		action == .Receive_Headers ||
@@ -1095,14 +1111,14 @@ stream_transition :: proc(
 		if receiving && grace {
 			if close_reason == .Local_Reset {
 				if is_headers || action == .Receive_Promise {
-					return {state, .Decode_And_Discard}, {}
+					return {state, .Decode_And_Discard}, {}, .Local
 				}
 
-				return {state, .Ignore}, {}
+				return {state, .Ignore}, {}, .Local
 			}
 
 			if close_reason == .End_Stream && (action == .Receive_Reset || action == .Receive_Window_Update) {
-				return {state, .Ignore}, {}
+				return {state, .Ignore}, {}, .Local
 			}
 		}
 
@@ -1111,7 +1127,7 @@ stream_transition :: proc(
 		// time (RFC 9113 section 5.1). A checkpoint does not bound them: a
 		// peer may acknowledge it and only then write a reset it had pending.
 		if receiving && close_reason == .End_Stream && (action == .Receive_Reset || action == .Receive_Window_Update) {
-			return {state, .Ignore}, {}
+			return {state, .Ignore}, {}, .Local
 		}
 
 		// Frames after the peer's own RST_STREAM are that stream's fault and
@@ -1120,28 +1136,28 @@ stream_transition :: proc(
 		// field blocks are still decoded to keep the HPACK state in step.
 		if receiving && close_reason == .Remote_Reset {
 			if is_headers || action == .Receive_Promise {
-				return {state, .Decode_And_Discard}, {}
+				return {state, .Decode_And_Discard}, {}, .Local
 			}
 
-			return {state, .Ignore}, {}
+			return {state, .Ignore}, {}, .Local
 		}
 
 		if receiving {
-			return {}, {kind = .Protocol_Violation, scope = .Connection, code = .Stream_Closed}
+			return {}, Error_Code.Stream_Closed, .Connection
 		}
 
-		return {}, {kind = .Closed}
+		return {}, General_Error.Closed, .Local
 	}
 	if action == .Send_Reset || action == .Receive_Reset {
 		if state == .Idle {
 			if receiving {
-				return {}, {kind = .Protocol_Violation, scope = .Connection, code = .Protocol_Error}
+				return {}, Error_Code.Protocol_Error, .Connection
 			}
 
-			return {}, {kind = .Invalid_State}
+			return {}, .Invalid_State, .Local
 		}
 
-		return {.Closed, .Process}, {}
+		return {.Closed, .Process}, {}, .Local
 	}
 	allowed := false
 	next := state
@@ -1178,7 +1194,7 @@ stream_transition :: proc(
 	}
 	if !allowed {
 		if !receiving {
-			return {}, {kind = .Invalid_State}
+			return {}, .Invalid_State, .Local
 		}
 
 		code := Error_Code.Protocol_Error
@@ -1189,7 +1205,7 @@ stream_transition :: proc(
 			scope = .Stream
 		}
 
-		return {}, {kind = .Protocol_Violation, scope = scope, code = code}
+		return {}, code, scope
 	}
 	// PUSH_PROMISE does not change the associated stream. Only open or the
 	// locally sending/receiving half-open side can promise; parent roles and
@@ -1199,9 +1215,9 @@ stream_transition :: proc(
 		   !(action == .Send_Promise && state == .Half_Closed_Remote) &&
 		   !(action == .Receive_Promise && state == .Half_Closed_Local) {
 			if receiving {
-				return {}, {kind = .Protocol_Violation, scope = .Connection, code = .Protocol_Error}
+				return {}, Error_Code.Protocol_Error, .Connection
 			}
-			return {}, {kind = .Invalid_State}
+			return {}, .Invalid_State, .Local
 		}
 	}
 	if end_stream {
@@ -1219,7 +1235,7 @@ stream_transition :: proc(
 			}
 		}
 	}
-	return {next, .Process}, {}
+	return {next, .Process}, {}, .Local
 }
 
 stream_active :: proc(state: Stream_State) -> bool {
@@ -1279,7 +1295,7 @@ stream_owner_serial: u64
 
 stream_map_init :: proc(registry: ^Stream_Map, config: Stream_Map_Config, allocator := context.allocator) -> Error {
 	if registry == nil || registry._self != nil {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if (config.role != .Client && config.role != .Server) ||
@@ -1290,20 +1306,20 @@ stream_map_init :: proc(registry: ^Stream_Map, config: Stream_Map_Config, alloca
 	   config.max_reserved < 0 ||
 	   config.max_reserved > MAX_LOCAL_ITEMS ||
 	   allocator.procedure == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	slots, ae := stream_metadata_allocate(Stream_Slot, config.initial_capacity, allocator)
 
 	if ae != nil {
-		return {kind = .Allocation_Failed, allocation = ae}
+		return ae
 	}
 
 	index, ie := stream_metadata_allocate(u32, config.initial_capacity, allocator)
 
 	if ie != nil {
 		delete(slots, allocator)
-		return {kind = .Allocation_Failed, allocation = ie}
+		return ie
 	}
 
 	free, fe := stream_metadata_allocate(u32, config.initial_capacity, allocator)
@@ -1311,7 +1327,7 @@ stream_map_init :: proc(registry: ^Stream_Map, config: Stream_Map_Config, alloca
 	if fe != nil {
 		delete(index, allocator)
 		delete(slots, allocator)
-		return {kind = .Allocation_Failed, allocation = fe}
+		return fe
 	}
 
 	for i in 0 ..< len(free) {
@@ -1325,7 +1341,7 @@ stream_map_init :: proc(registry: ^Stream_Map, config: Stream_Map_Config, alloca
 		delete(free, allocator)
 		delete(index, allocator)
 		delete(slots, allocator)
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
 	stream_owner_serial += 1
@@ -1357,11 +1373,11 @@ stream_map_destroy :: proc(registry: ^Stream_Map) {
 }
 stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 	if !stream_map_valid(registry) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if capacity < 0 || capacity > MAX_LOCAL_ITEMS {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if capacity <= len(registry._slots) {
@@ -1372,14 +1388,14 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 	next, ae := stream_metadata_allocate(Stream_Slot, capacity, allocator)
 
 	if ae != nil {
-		return {kind = .Allocation_Failed, allocation = ae}
+		return ae
 	}
 
 	index, ie := stream_metadata_allocate(u32, capacity, allocator)
 
 	if ie != nil {
 		delete(next, allocator)
-		return {kind = .Allocation_Failed, allocation = ie}
+		return ie
 	}
 
 	free, fe := stream_metadata_allocate(u32, capacity, allocator)
@@ -1387,7 +1403,7 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 	if fe != nil {
 		delete(index, allocator)
 		delete(next, allocator)
-		return {kind = .Allocation_Failed, allocation = fe}
+		return fe
 	}
 
 	copy(next, registry._slots)
@@ -1495,11 +1511,11 @@ stream_map_state :: proc(registry: ^Stream_Map, id: u32) -> (Stream_State, bool)
 // must already have been checked by the engine before calling this registry.
 stream_map_local :: proc(registry: ^Stream_Map, promised := false, end_stream := false) -> (Stream_Handle, Error) {
 	if !stream_map_valid(registry) {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	if promised != (registry._config.role == .Server) || (promised && end_stream) {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 
 	id := u32(1)
@@ -1510,7 +1526,7 @@ stream_map_local :: proc(registry: ^Stream_Map, promised := false, end_stream :=
 
 	if registry._last_local != 0 {
 		if registry._last_local > MAX_STREAM_ID - 2 {
-			return {}, {kind = .Limit_Exceeded}
+			return {}, General_Error.Limit_Exceeded
 		}
 
 		id = registry._last_local + 2
@@ -1526,7 +1542,7 @@ stream_map_local :: proc(registry: ^Stream_Map, promised := false, end_stream :=
 
 	handle, error := stream_map_admit(registry, id, state)
 
-	if error.kind == .None {
+	if error == nil {
 		registry._last_local = id
 	}
 
@@ -1535,6 +1551,9 @@ stream_map_local :: proc(registry: ^Stream_Map, promised := false, end_stream :=
 // Observing a valid new peer ID is irreversible even if local admission refuses
 // it. Refused/skipped IDs cannot later reopen. No metadata owner is created on
 // refusal; the caller must finish required HPACK processing and send refusal.
+// Scope Connection: the peer used an ID it may not (Error_Code). Scope Stream:
+// local admission refused a valid stream; the error is this side's cause and
+// the stream is refused with REFUSED_STREAM. Scope Local: a bad call.
 stream_map_remote :: proc(
 	registry: ^Stream_Map,
 	id: u32,
@@ -1543,19 +1562,20 @@ stream_map_remote :: proc(
 ) -> (
 	Stream_Handle,
 	Error,
+	Error_Scope,
 ) {
 	if !stream_map_valid(registry) {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State, .Local
 	}
 	if promised && end_stream {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input, .Local
 	}
 	if promised != (registry._config.role == .Client) {
-		return {}, {kind = .Protocol_Violation, scope = .Connection, code = .Protocol_Error, stream_id = id}
+		return {}, Error_Code.Protocol_Error, .Connection
 	}
 	remote_odd := registry._config.role == .Server
 	if id == 0 || id > MAX_STREAM_ID || (id & 1 == 1) != remote_odd || id <= registry._last_remote {
-		return {}, {kind = .Protocol_Violation, scope = .Connection, code = .Protocol_Error, stream_id = id}
+		return {}, Error_Code.Protocol_Error, .Connection
 	}
 	registry._last_remote = id
 	state := Stream_State.Open
@@ -1565,12 +1585,12 @@ stream_map_remote :: proc(
 		state = .Half_Closed_Remote
 	}
 	handle, error := stream_map_admit(registry, id, state)
-	if error.kind != .None {
-		error.scope = .Stream
-		error.code = .Refused_Stream
-		error.stream_id = id
+	if error != nil {
+		// Local admission refused a valid new stream: the error is this
+		// side's cause, and the stream is the one to refuse (REFUSED_STREAM).
+		return handle, error, .Stream
 	}
-	return handle, error
+	return handle, nil, .Local
 }
 stream_map_step :: proc(
 	registry: ^Stream_Map,
@@ -1580,19 +1600,19 @@ stream_map_step :: proc(
 ) -> (
 	Stream_Disposition,
 	Error,
+	Error_Scope,
 ) {
 	slot := stream_map_slot(registry, handle)
 	if slot == nil {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State, .Local
 	}
-	next, error := stream_transition(slot.info.state, action, end_stream, slot.info.close_reason, slot.info.grace)
-	if error.kind != .None {
-		error.stream_id = slot.info.id
-		return {}, error
+	next, error, scope := stream_transition(slot.info.state, action, end_stream, slot.info.close_reason, slot.info.grace)
+	if error != nil {
+		return {}, error, scope
 	}
 	old := slot.info.state
 	if !stream_active(old) && stream_active(next.state) && registry._active == registry._config.max_active {
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded, .Local
 	}
 	if stream_active(old) {
 		registry._active -= 1
@@ -1633,13 +1653,13 @@ stream_map_step :: proc(
 			registry._completed += 1
 		}
 	}
-	return next.disposition, {}
+	return next.disposition, {}, .Local
 }
 stream_map_end_grace :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 	slot := stream_map_slot(registry, handle)
 
 	if slot == nil || slot.info.state != .Closed {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	slot.info.grace = false
@@ -1650,13 +1670,13 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 	slot := stream_map_slot(registry, handle)
 
 	if slot == nil || slot.info.state != .Closed || slot.info.grace {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	position, found := stream_map_index(registry, slot.info.id)
 
 	if !found {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	copy(registry._index[position:registry._occupied - 1], registry._index[position + 1:registry._occupied])
@@ -1677,7 +1697,7 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 stream_map_admit :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) -> (Stream_Handle, Error) {
 	if (stream_active(state) && registry._active == registry._config.max_active) ||
 	   (stream_reserved(state) && registry._reserved == registry._config.max_reserved) {
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 
 	for registry._free_count > 0 {
@@ -1717,7 +1737,7 @@ stream_map_admit :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) ->
 		return {registry._owner_id, i, slot.generation, id}, {}
 	}
 
-	return {}, {kind = .Limit_Exceeded}
+	return {}, General_Error.Limit_Exceeded
 }
 stream_map_valid :: proc(registry: ^Stream_Map) -> bool {
 	return registry != nil && registry._self == registry && registry._owner_id != 0
@@ -1811,24 +1831,23 @@ flow_window_valid :: proc(window: i64, stream_id: u32) -> bool {
 		window >= (i64(0) if stream_id == 0 else -MAX_WINDOW_SIZE) \
 	)
 }
-flow_peer_error :: proc(code: Error_Code, stream_id: u32) -> Error {
-	return {
-		kind = .Protocol_Violation,
-		scope = (Error_Scope.Connection if stream_id == 0 else .Stream),
-		code = code,
-		stream_id = stream_id,
-	}
+// The peer's violation as an Error with its scope: the connection's when
+// stream_id is 0, else that stream's.
+flow_peer_error :: proc(code: Error_Code, stream_id: u32) -> (Error, Error_Scope) {
+	return code, (Error_Scope.Connection if stream_id == 0 else .Stream)
 }
 
 // Incoming WINDOW_UPDATE: input is the decoded 31-bit increment. Frame/stream
 // state, including closed-stream grace, must already have been checked by host.
-flow_window_update :: proc(window: i64, increment: u32, stream_id: u32) -> (i64, Error) {
+// The peer's violation ends the connection when stream_id is 0, else that
+// stream.
+flow_window_update :: proc(window: i64, increment: u32, stream_id: u32) -> (i64, Error, Error_Scope) {
 	if !flow_window_valid(window, stream_id) {
-		return window, {kind = .Invalid_State}
+		return window, .Invalid_State, .Local
 	}
 
 	if increment > u32(MAX_WINDOW_SIZE) {
-		return window, {kind = .Invalid_Input}
+		return window, .Invalid_Input, .Local
 	}
 
 	if increment == 0 {
@@ -1839,16 +1858,16 @@ flow_window_update :: proc(window: i64, increment: u32, stream_id: u32) -> (i64,
 		return window, flow_peer_error(.Flow_Control_Error, stream_id)
 	}
 
-	return window + i64(increment), {}
+	return window + i64(increment), {}, .Local
 }
 
 flow_send_available :: proc(connection, stream: i64, max_payload: u32) -> (u32, Error) {
 	if !flow_window_valid(connection, 0) || !flow_window_valid(stream, 1) {
-		return 0, {kind = .Invalid_State}
+		return 0, .Invalid_State
 	}
 
 	if max_payload > MAX_FRAME_SIZE {
-		return 0, {kind = .Invalid_Input}
+		return 0, .Invalid_Input
 	}
 
 	if stream <= 0 || connection == 0 {
@@ -1862,21 +1881,21 @@ flow_send_available :: proc(connection, stream: i64, max_payload: u32) -> (u32, 
 // proceed even when a stream has debt. The host separately validates END_STREAM.
 flow_send_consume :: proc(connection, stream: ^i64, payload_bytes: u32) -> Error {
 	if connection == nil || stream == nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if bytes.alias((cast([^]u8)connection)[:size_of(i64)], (cast([^]u8)stream)[:size_of(i64)]) {
-		return {kind = .Overlapping_Buffers}
+		return .Overlapping_Buffers
 	}
 
 	available, error := flow_send_available(connection^, stream^, payload_bytes)
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
 	if available < payload_bytes {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
 	connection^ -= i64(payload_bytes)
@@ -1890,18 +1909,18 @@ flow_send_consume :: proc(connection, stream: ^i64, payload_bytes: u32) -> Error
 // checking stream result unless terminating the connection. This single-window
 // pure function deliberately cannot roll back that connection charge.
 // In-flight local SETTINGS reductions/ACK enforcement are host receive policy.
-flow_receive_consume :: proc(window: i64, payload_bytes: u32, stream_id: u32) -> (i64, Error) {
+flow_receive_consume :: proc(window: i64, payload_bytes: u32, stream_id: u32) -> (i64, Error, Error_Scope) {
 	if !flow_window_valid(window, stream_id) {
-		return window, {kind = .Invalid_State}
+		return window, .Invalid_State, .Local
 	}
 
 	if payload_bytes > MAX_FRAME_SIZE {
-		return window, {kind = .Invalid_Input}
+		return window, .Invalid_Input, .Local
 	}
 
 	if payload_bytes > 0 && i64(payload_bytes) > window {
 		return window, flow_peer_error(.Flow_Control_Error, stream_id)
 	}
 
-	return window - i64(payload_bytes), {}
+	return window - i64(payload_bytes), {}, .Local
 }

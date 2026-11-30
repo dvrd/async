@@ -1,6 +1,7 @@
 package http2
 
 import "core:net"
+import "shared:async/budget"
 import "shared:async/http/hpack"
 
 Header_Kind :: enum {
@@ -31,6 +32,9 @@ Header_Summary :: struct {
 	content_length:                            Maybe(u64),
 	list_bytes:                                int,
 }
+// A malformed field section fails with Error_Code.Protocol_Error. It is always
+// a stream error (RFC 9113 section 8.1.1), so headers_validate, message_headers
+// and message_data return the Error alone; any other error is the caller's.
 headers_validate :: proc(
 	fields: []hpack.Field,
 	kind: Header_Kind,
@@ -44,7 +48,17 @@ headers_validate :: proc(
 
 @(private)
 headers_protocol_error :: proc() -> Error {
-	return {kind = .Protocol_Violation, scope = .Stream, code = .Protocol_Error}
+	return Error_Code.Protocol_Error
+}
+// Whom an error of a procedure with one scope for all its violations ends:
+// scope when the error is the peer's violation (an Error_Code), nobody when
+// it is this side's own.
+violation_scope :: proc(error: Error, scope: Error_Scope) -> Error_Scope {
+	if _, violation := error.(Error_Code); violation {
+		return scope
+	}
+
+	return .Local
 }
 @(private)
 headers_token :: proc(s: string) -> bool {
@@ -405,7 +419,7 @@ headers_validate_internal :: proc(
 	Error,
 ) {
 	list_bytes, error := headers_preflight(fields, kind, options)
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 	summary := Header_Summary {
@@ -636,11 +650,11 @@ headers_preflight :: proc(fields: []hpack.Field, kind: Header_Kind, options: Hea
 	   options.max_fields > int(hpack.MAX_FIELDS) ||
 	   options.max_list_bytes < 0 ||
 	   options.max_list_bytes > int(hpack.MAX_DECODED_FIELD_BYTES) {
-		return 0, {kind = .Invalid_Config}
+		return 0, General_Error.Invalid_Config
 	}
 
 	if len(fields) > options.max_fields {
-		return 0, {kind = .Limit_Exceeded}
+		return 0, General_Error.Limit_Exceeded
 	}
 
 	total := 0
@@ -649,7 +663,7 @@ headers_preflight :: proc(fields: []hpack.Field, kind: Header_Kind, options: Hea
 		remaining := options.max_list_bytes - total
 
 		if remaining < 32 || len(field.name) > remaining - 32 || len(field.value) > remaining - 32 - len(field.name) {
-			return 0, {kind = .Limit_Exceeded}
+			return 0, General_Error.Limit_Exceeded
 		}
 
 		total += len(field.name) + len(field.value) + 32
@@ -703,36 +717,36 @@ promise_receive_input :: proc(
 	}
 	policy := s._local_settings._acknowledged
 	if s._config.role != .Client || !policy.enable_push || parent_id & 1 == 0 {
-		return {}, {work_used = 1, error = flow_peer_error(.Protocol_Error, 0)}
+		return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
 	}
 	parent, found := stream_map_find(&s._streams, parent_id)
 	if !found {
-		return {}, {work_used = 1, error = flow_peer_error(.Protocol_Error, 0)}
+		return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
 	}
 	info, _ := stream_map_get(&s._streams, parent)
-	transition, error := stream_transition(info.state, .Receive_Promise, false, info.close_reason, info.grace)
-	if error.kind != .None {
+	transition, error, scope := stream_transition(info.state, .Receive_Promise, false, info.close_reason, info.grace)
+	if error != nil {
 		// A promise on a parent that cannot carry one is a connection error
 		// (RFC 9113 section 6.6). Failing only the stream would skip the field
 		// block and leave the HPACK decoder out of step with the peer.
-		if error.scope != .Connection {
-			error = flow_peer_error(.Protocol_Error, 0)
+		if scope != .Connection {
+			error, scope = flow_peer_error(.Protocol_Error, 0)
 		}
 
-		return {}, {work_used = 1, error = error}
+		return {}, {work_used = 1, error = error, scope = scope}
 	}
 	if promised_id == 0 ||
 	   promised_id > MAX_STREAM_ID ||
 	   promised_id & 1 != 0 ||
 	   promised_id <= s._streams._last_remote {
-		return {}, {work_used = 1, error = flow_peer_error(.Protocol_Error, 0)}
+		return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
 	}
 	input.related_stream = parent
 	parent_runtime := receive_runtime(s, parent)
 	if parent_runtime != nil {
 		retained, retention := stream_lifetime_retain(parent_runtime._lifetime)
 
-		if retention.kind != .None {
+		if retention != nil {
 			return {}, {work_used = 1, error = retention}
 		}
 
@@ -744,8 +758,8 @@ promise_receive_input :: proc(
 		input.refusal = Error_Code.Cancel
 		return input, {work_used = 1}
 	}
-	child, admission := stream_map_remote(&s._streams, promised_id, true, false)
-	if admission.kind != .None {
+	child, admission, _ := stream_map_remote(&s._streams, promised_id, true, false)
+	if admission != nil {
 		input.disposition = .Decode_And_Discard
 		input.refusal = Error_Code.Refused_Stream
 		return input, {work_used = 1}
@@ -765,16 +779,15 @@ promise_receive_input :: proc(
 	input.stream = child
 	input.runtime = runtime
 	cell, witness, created := stream_lifetime_create_tracked(&s._resources, false)
-	if created.kind != .None {
+	if created != nil {
 		input.disposition = .Decode_And_Discard
 		input.refusal = Error_Code.Refused_Stream
 
-		if created.kind == .Budget_Rejected && created.budget == .Closed {
-			cause := created
-			cause.scope = .Connection
-			cause.code = .No_Error
+		if created == budget.Scope_Error.Closed {
+			// The scope closed: a local cause that ends the connection
+			// without blaming the peer (GOAWAY NO_ERROR).
 			lifecycle_defer_lifetime(s, &input.related_lifetime)
-			return {}, {work_used = 1, error = cause}
+			return {}, {work_used = 1, error = created, scope = .Connection}
 		}
 
 		return input, {work_used = 1}
@@ -782,7 +795,7 @@ promise_receive_input :: proc(
 	runtime._lifetime = cell
 	runtime._lifecycle.retirement = witness
 	retained, retention := stream_lifetime_retain(cell)
-	assert(retention.kind == .None)
+	assert(retention == nil)
 	input.primary_lifetime = retained
 	input.disposition = .Process
 	return input, {work_used = 1}
@@ -799,18 +812,18 @@ promise_receive_validate :: proc(
 ) {
 	request, _ := message_init(.Request, "", .Receive)
 	summary, error := message_headers(&request, fields, true, send_header_limits(s, false))
-	if error.kind != .None {
+	if error != nil {
 		return {}, {}, error
 	}
 	if !summary.authority_present {
-		return {}, {}, flow_peer_error(.Protocol_Error, 1)
+		return {}, {}, Error_Code.Protocol_Error
 	}
 	if length, present := summary.content_length.?; present && length != 0 {
-		return {}, {}, flow_peer_error(.Protocol_Error, 1)
+		return {}, {}, Error_Code.Protocol_Error
 	}
 	response, association := message_init(.Response, summary.method, .Receive)
-	if association.kind != .None {
-		return {}, {}, flow_peer_error(.Protocol_Error, 1)
+	if association != nil {
+		return {}, {}, Error_Code.Protocol_Error
 	}
 	return summary, response, {}
 }
@@ -825,13 +838,13 @@ promise_receive_publish :: proc(
 ) -> Receive_Step {
 	runtime := input.runtime
 	if runtime == nil || runtime._handle != input.stream {
-		return {error = control_internal_error()}
+		return {error = .Internal_Error, scope = .Connection}
 	}
 	if s._options.promise_policy == .Decline || runtime._promise.decision == .Declined {
 		runtime._promise.decision = .Declined
 		return lifecycle_stream_failure(s, input.stream, input.promised_stream_id, .Cancel)
 	}
-	if _, error := events_enqueue_index(&s._events); error.kind != .None {
+	if _, error := events_enqueue_index(&s._events); error != nil {
 		return {status = .Backpressure, reason = .Events}
 	}
 	error := events_enqueue_headers(
@@ -845,8 +858,8 @@ promise_receive_publish :: proc(
 		owner,
 		input.related_lifetime,
 	)
-	if error.kind != .None {
-		if error.kind == .Limit_Exceeded {
+	if error != nil {
+		if error == General_Error.Limit_Exceeded {
 			return {status = .Backpressure, reason = .Events}
 		}
 
@@ -865,18 +878,18 @@ promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) 
 	runtime := receive_runtime(s, handle)
 
 	if runtime == nil || runtime._lifetime == nil {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	info, _ := stream_map_get(&s._streams, handle)
 	if info.state != .Reserved_Local && info.state != .Reserved_Remote ||
 	   runtime._promise.decision != .Accepted ||
 	   runtime._promise.response_started {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	if s._streams._active >= s._streams._config.max_active {
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 
 	directional, valid := stream_map_directional_stats(&s._streams)
@@ -884,21 +897,21 @@ promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) 
 
 	if info.state == .Reserved_Local {
 		if s._config.role != .Server || send_peer_excluded(s, handle) {
-			return {}, {kind = .Closed}
+			return {}, General_Error.Closed
 		}
 
 		if maximum, present := s._peer.max_concurrent_streams.?;
 		   present && u64(directional.local_active) >= u64(maximum) {
-			return {}, {kind = .Limit_Exceeded}
+			return {}, General_Error.Limit_Exceeded
 		}
 	} else {
 		if s._config.role != .Client {
-			return {}, {kind = .Invalid_State}
+			return {}, .Invalid_State
 		}
 
 		if maximum, present := s._local_settings._acknowledged.max_concurrent_streams.?;
 		   present && u64(directional.remote_active) >= u64(maximum) {
-			return {}, {kind = .Limit_Exceeded}
+			return {}, General_Error.Limit_Exceeded
 		}
 	}
 
@@ -923,18 +936,18 @@ connection_promise_decide :: proc(
 	Error,
 ) {
 	if !connection_valid(c) || c._busy {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 	s := c._state
 	if s._config.role != .Client || decision != .Decline && decision != .Accept {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
-	if error := send_mutation_check(s); error.kind != .None {
+	if error := send_mutation_check(s); error != nil {
 		return {}, error
 	}
 	child, found := stream_map_find(&s._streams, promised_id)
 	if !found {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 	runtime := receive_runtime(s, child)
 	info, _ := stream_map_get(&s._streams, child)
@@ -945,25 +958,25 @@ connection_promise_decide :: proc(
 	   runtime._promise.decision != .Pending ||
 	   !runtime._promise.offered ||
 	   runtime._promise.response_started {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 	if decision == .Accept {
 		if !promise_attested(attestation) {
-			return {}, {kind = .Invalid_Input}
+			return {}, .Invalid_Input
 		}
 
 		runtime._promise.decision = .Accepted
 		return child, {}
 	}
 	c._busy = true
-	error := lifecycle_reset_accept(s, child, .Cancel)
-	if error.kind == .None {
+	error, _ := lifecycle_reset_accept(s, child, .Cancel)
+	if error == nil {
 		runtime._promise.decision = .Declined
 	}
 	disposal := lifecycle_disposal_take(s)
 	c._busy = false
 	lifecycle_disposal_destroy(&disposal)
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 	return child, {}
@@ -1049,7 +1062,7 @@ connection_promise :: proc(
 	Error,
 ) {
 	if !connection_valid(c) || c._busy {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 	c._busy = true
 	handle, error, cleanup := promise_send(c._state, parent, fields, attestation, options)
@@ -1072,54 +1085,54 @@ promise_send :: proc(
 ) {
 	cleanup: Promise_Cleanup
 	if s._config.role != .Server || !promise_attested(attestation) {
-		return {}, {kind = .Invalid_Input}, cleanup
+		return {}, .Invalid_Input, cleanup
 	}
-	if error := send_mutation_check(s); error.kind != .None {
+	if error := send_mutation_check(s); error != nil {
 		return {}, error, cleanup
 	}
-	if error := lifecycle_local_open_allowed(s); error.kind != .None {
+	if error := lifecycle_local_open_allowed(s); error != nil {
 		return {}, error, cleanup
 	}
 	if s._inbound._peer_goaway_seen || !s._peer.enable_push {
-		return {}, {kind = .Closed}, cleanup
+		return {}, General_Error.Closed, cleanup
 	}
 	runtime := receive_runtime(s, parent)
 	if runtime == nil || parent.stream_id & 1 == 0 {
-		return {}, {kind = .Invalid_Input}, cleanup
+		return {}, .Invalid_Input, cleanup
 	}
 	info, _ := stream_map_get(&s._streams, parent)
-	if _, error := stream_transition(info.state, .Send_Promise, false, info.close_reason, info.grace);
-	   error.kind != .None {
-		return {}, send_local_error(error), cleanup
+	if _, error, scope := stream_transition(info.state, .Send_Promise, false, info.close_reason, info.grace);
+	   error != nil {
+		return {}, send_local_error(error, scope), cleanup
 	}
 	if options.indexing != .Incremental && options.indexing != .Without {
-		return {}, {kind = .Invalid_Config}, cleanup
+		return {}, General_Error.Invalid_Config, cleanup
 	}
 	request, _ := message_init(.Request, "", .Send)
 	summary, semantic := message_headers(&request, fields, true, send_header_limits(s))
-	if semantic.kind != .None {
-		return {}, send_local_error(semantic), cleanup
+	if semantic != nil {
+		return {}, send_local_error(semantic, violation_scope(semantic, .Stream)), cleanup
 	}
 	if !summary.authority_present {
-		return {}, {kind = .Invalid_Input}, cleanup
+		return {}, .Invalid_Input, cleanup
 	}
 	if length, present := summary.content_length.?; present && length != 0 {
-		return {}, {kind = .Invalid_Input}, cleanup
+		return {}, .Invalid_Input, cleanup
 	}
 	response, association := message_init(.Response, summary.method, .Send)
-	if association.kind != .None {
+	if association != nil {
 		return {}, send_local_error(association), cleanup
 	}
 	if s._streams._reserved >= s._streams._config.max_reserved {
-		return {}, {kind = .Limit_Exceeded}, cleanup
+		return {}, General_Error.Limit_Exceeded, cleanup
 	}
 	if !stream_map_slot_usable(&s._streams) {
-		return {}, {kind = .Limit_Exceeded}, cleanup
+		return {}, General_Error.Limit_Exceeded, cleanup
 	}
 	id := u32(2)
 	if s._streams._last_local != 0 {
 		if s._streams._last_local > MAX_STREAM_ID - 2 {
-			return {}, {kind = .Limit_Exceeded}, cleanup
+			return {}, General_Error.Limit_Exceeded, cleanup
 		}
 
 		id = s._streams._last_local + 2
@@ -1129,42 +1142,42 @@ promise_send :: proc(
 	first := min(maximum, frame_max - 4)
 	frames := 1 + (maximum - first + frame_max - 1) / frame_max
 	if frames > max(int) / FRAME_HEADER_SIZE || maximum > max(int) - 4 - frames * FRAME_HEADER_SIZE {
-		return {}, {kind = .Invalid_Config}, cleanup
+		return {}, General_Error.Invalid_Config, cleanup
 	}
 	capacity := maximum + 4 + frames * FRAME_HEADER_SIZE
 	reservation, available := output_group_preflight(s, parent, capacity)
-	if available.kind != .None {
+	if available != nil {
 		return {}, available, cleanup
 	}
 	parent_life, retained := stream_lifetime_retain(runtime._lifetime)
-	if retained.kind != .None {
+	if retained != nil {
 		return {}, retained, cleanup
 	}
 	cleanup.parent = parent_life
 	cell, witness, created := stream_lifetime_create_tracked(&s._resources, false)
-	if created.kind != .None {
+	if created != nil {
 		return {}, created, cleanup
 	}
 	cleanup.base = cell
 	cleanup.witness = witness
 	child_life, child_retained := stream_lifetime_retain(cell)
-	if child_retained.kind != .None {
+	if child_retained != nil {
 		return {}, child_retained, cleanup
 	}
 	cleanup.child = child_life
 	storage, allocation := connection_bytes(s, capacity, align_of(u8))
-	if allocation.kind != .None {
+	if allocation != nil {
 		return {}, allocation, cleanup
 	}
 	cleanup.wire = {
 		chunk = {data = storage, storage = storage, allocator = s._allocator},
 	}
 	check, checked := output_group_preflight(s, parent, capacity)
-	if checked.kind != .None {
+	if checked != nil {
 		return {}, checked, cleanup
 	}
 	if check != reservation {
-		return {}, {kind = .Invalid_State}, cleanup
+		return {}, .Invalid_State, cleanup
 	}
 	encoded, error := hpack.encoder_encode(
 		&s._encoder,
@@ -1179,7 +1192,7 @@ promise_send :: proc(
 	wire_len := promise_frame(storage, encoded, parent.stream_id, id, s._peer.max_frame_size)
 	cleanup.wire.chunk.data = storage[:wire_len]
 	child, admission := stream_map_local(&s._streams, true, false)
-	assert(admission.kind == .None && child.stream_id == id)
+	assert(admission == nil && child.stream_id == id)
 	target := s._runtime[child.slot]
 	target._handle = child
 	target._lifetime = cleanup.base
@@ -1234,10 +1247,10 @@ message_init :: proc(
 	Error,
 ) {
 	if kind != .Request && kind != .Response || direction != .Receive && direction != .Send {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 	if kind == .Response && !headers_token(request_method) || kind == .Request && len(request_method) > 0 {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 	return {
 		kind = kind,
@@ -1266,7 +1279,7 @@ message_headers :: proc(
 	   state.direction != .Receive && state.direction != .Send ||
 	   state.phase < .Initial ||
 	   state.phase > .Ended {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 	if state.phase == .Ended || state.tunnel {
 		return {}, headers_protocol_error()
@@ -1292,7 +1305,7 @@ message_headers :: proc(
 		}
 	}
 	summary, error := headers_validate_internal(fields, kind, options, ignore_connect_framing)
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 	if kind == .Trailers {
@@ -1351,7 +1364,7 @@ message_data :: proc(state: ^Message_State, content_bytes: u64, end_stream: bool
 	   state.direction != .Receive && state.direction != .Send ||
 	   state.phase < .Initial ||
 	   state.phase > .Ended {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if state.phase != .Content ||

@@ -117,7 +117,7 @@ finish_record :: proc(s: ^State, r: ^Record) {
 // stream: curl resets a stream at --max-filesize, so a send racing that reset
 // finds the stream closed. The Reset_Event follows and finds the record done.
 stream_gone :: proc(error: h2.Error) -> bool {
-	return error.kind == .Closed || error.kind == .Invalid_State || error.kind == .Invalid_Input
+	return error == h2.General_Error.Closed || error == .Invalid_State || error == .Invalid_Input
 }
 // abandon_record drops what a record still holds once its stream is gone.
 abandon_record :: proc(s: ^State, r: ^Record) {
@@ -304,7 +304,7 @@ poll_events :: proc(s: ^State) -> bool {
 		}
 
 		if !taken {
-			assert(h2.connection_event_release(&s.c, event.token).kind == .None)
+			assert(h2.connection_event_release(&s.c, event.token) == nil)
 		}
 	}
 
@@ -331,9 +331,9 @@ client_open :: proc(s: ^State, r: ^Record) -> bool {
 
 	handle, error := h2.connection_open(&s.c, fields[:n], r.body_total == 0)
 
-	if error.kind == .Limit_Exceeded {
+	if error == h2.General_Error.Limit_Exceeded {
 		return false
-	}; assert(error.kind == .None); r.handle = handle; r.opened = true; return true
+	}; assert(error == nil); r.handle = handle; r.opened = true; return true
 }
 server_headers :: proc(s: ^State, r: ^Record) -> bool {
 	fields := [9]hp.Field {
@@ -363,14 +363,14 @@ server_headers :: proc(s: ^State, r: ^Record) -> bool {
 
 	error := h2.connection_send_headers(&s.c, r.handle, fields[:n], false)
 
-	if error.kind == .Limit_Exceeded {
+	if error == h2.General_Error.Limit_Exceeded {
 		return false
 	}
 
 	if stream_gone(error) {
 		abandon_record(s, r)
 		return true
-	}; assert(error.kind == .None); r.headers_sent = true; return true
+	}; assert(error == nil); r.headers_sent = true; return true
 }
 submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 	if len(r.chunk.storage) == 0 {
@@ -382,14 +382,14 @@ submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 
 	error := h2.connection_send_data(&s.c, r.handle, &r.chunk, false)
 
-	if error.kind == .Limit_Exceeded {
+	if error == h2.General_Error.Limit_Exceeded {
 		return false
 	}
 
 	if stream_gone(error) {
 		abandon_record(s, r)
 		return true
-	}; assert(error.kind == .None); r.body_at += amount; return true
+	}; assert(error == nil); r.body_at += amount; return true
 }
 app_step :: proc(s: ^State) -> bool {
 	progress := false
@@ -455,14 +455,14 @@ app_step :: proc(s: ^State) -> bool {
 					if len(r.chunk.storage) == 0 {
 						size := min(r.unread, len(s.scratch))
 						chunk, error := owned.allocate(size, s.allocator); assert(error == nil)
-						n, read := h2.connection_read(&s.c, r.handle, chunk.data); assert(read.kind == .None && n == size)
+						n, read := h2.connection_read(&s.c, r.handle, chunk.data); assert(read == nil && n == size)
 						r.unread -= n; r.chunk = chunk
 					}
 
 					n := len(r.chunk.data)
 					error := h2.connection_send_data(&s.c, r.handle, &r.chunk, false)
 
-					if error.kind == .Limit_Exceeded {
+					if error == h2.General_Error.Limit_Exceeded {
 						continue
 					}
 
@@ -472,13 +472,13 @@ app_step :: proc(s: ^State) -> bool {
 						continue
 					}
 
-					assert(error.kind == .None)
+					assert(error == nil)
 					r.body_at += n
 				}
 
 				// A body the server does not echo is read and dropped.
 				for r.target != 0 && r.unread > 0 {
-					n, read := h2.connection_read(&s.c, r.handle, s.scratch[:]); assert(read.kind == .None && n > 0)
+					n, read := h2.connection_read(&s.c, r.handle, s.scratch[:]); assert(read == nil && n > 0)
 					r.unread -= n
 				}
 				progress = true
@@ -505,7 +505,7 @@ app_step :: proc(s: ^State) -> bool {
 
 				error := h2.connection_send_trailers(&s.c, r.handle, fields[:])
 
-				if error.kind == .Limit_Exceeded {
+				if error == h2.General_Error.Limit_Exceeded {
 					continue
 				}
 
@@ -515,7 +515,7 @@ app_step :: proc(s: ^State) -> bool {
 					continue
 				}
 
-				assert(error.kind == .None)
+				assert(error == nil)
 				r.trailers_sent = true
 				finish_record(s, &r)
 				progress = true
@@ -541,13 +541,13 @@ write_output :: proc(s: ^State) -> bool {
 		// A partial write reports its octets with .Would_Block: advance by
 		// them, or the engine hands them out again and the wire repeats them.
 		if error == .Would_Block {
-			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)).kind == .None)
+			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)) == nil)
 			break
 		}
 
 		if error != .None {
-			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)).kind == .None); s.remote_eof = true; break
-		}; assert(n > 0); assert(h2.connection_output_advance(&s.c, view.token, n).kind == .None); s.writes += 1
+			assert(h2.connection_output_advance(&s.c, view.token, max(n, 0)) == nil); s.remote_eof = true; break
+		}; assert(n > 0); assert(h2.connection_output_advance(&s.c, view.token, n) == nil); s.writes += 1
 		progress = true
 	}
 
@@ -579,8 +579,8 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	limits.retained_body_bytes = 2_000_000
 	limits.work_per_feed = 4096
 	assert(
-		h2.connection_init(&s.c, {role = ROLE, scope = scope, limits = limits, initial_stream_capacity = 32}, {header_sections = 8, control_frame_bytes = 16384, enable_push = false}, allocator).kind ==
-		.None,
+		h2.connection_init(&s.c, {role = ROLE, scope = scope, limits = limits, initial_stream_capacity = 32}, {header_sections = 8, control_frame_bytes = 16384, enable_push = false}, allocator) ==
+		nil,
 	)
 	assert(net.set_blocking(socket, false) == .None)
 
@@ -621,7 +621,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 		if !s.remote_eof || s.input_at < s.input_n {
 			previous := s.input_at
 			received := h2.connection_feed(&s.c, s.input[s.input_at:s.input_n], 4096)
-			assert(received.error.kind == .None)
+			assert(received.error == nil)
 			s.input_at += received.consumed
 			for &b in s.input[previous:s.input_at] {b = 0xdd}
 			progress = progress || received.work_used > 0 || received.consumed > 0
@@ -639,20 +639,20 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 
 			_, e := h2.connection_submit_settings(&s.c, entries[:])
 
-			if e.kind == .None {
+			if e == nil {
 				s.tuned = true; progress = true
 			} else {
-				assert(e.kind == .Limit_Exceeded)
+				assert(e == h2.General_Error.Limit_Exceeded)
 			}
 		}
 
 		if s.tuned && control.settings_pending == 0 && !s.ping_sent {
 			token, e := h2.connection_submit_ping(&s.c)
 
-			if e.kind == .None {
+			if e == nil {
 				s.ping = token; s.ping_sent = true; progress = true
 			} else {
-				assert(e.kind == .Limit_Exceeded)
+				assert(e == h2.General_Error.Limit_Exceeded)
 			}
 		}
 
@@ -670,10 +670,10 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 			if !s.shutdown && s.headers_started >= s.expected {
 				e := h2.connection_shutdown_begin(&s.c)
 
-				if e.kind == .None {
+				if e == nil {
 					s.shutdown = true; progress = true
 				} else {
-					assert(e.kind == .Limit_Exceeded)
+					assert(e == h2.General_Error.Limit_Exceeded)
 				}
 			}
 		} else {
@@ -689,7 +689,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 		}
 
 		flushed := h2.connection_flush(&s.c, 16384)
-		assert(flushed.error.kind == .None)
+		assert(flushed.error == nil)
 
 		if flushed.reason == .Window {
 			s.window_blocks += 1
@@ -697,7 +697,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 
 		progress = progress || flushed.work_used > 0
 		life := h2.connection_lifecycle(&s.c, 32)
-		assert(life.error.kind == .None)
+		assert(life.error == nil)
 		progress = progress || life.work_used > 0
 		progress = poll_events(s) || progress
 		progress = write_output(s) || progress
@@ -769,7 +769,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 		assert(s.window_blocks > 0 && s.ping_acks > 0)
 	}
 
-	assert(h2.connection_destroy(&s.c).kind == .None)
+	assert(h2.connection_destroy(&s.c) == nil)
 	for &r in s.records {owned.destroy(&r.chunk)}
 	delete(s.large, allocator)
 	snapshot, se := budget.snapshot(scope)

@@ -15,7 +15,7 @@ import owned "owned"
 
 @(test)
 h2_server_default_limits_are_valid :: proc(t: ^testing.T) {
-	testing.expect_value(t, http2.limits_validate(H2_SERVER_DEFAULT_LIMITS).kind, http2.Error_Kind.None)
+	testing.expect_value(t, http2.limits_validate(H2_SERVER_DEFAULT_LIMITS), nil)
 	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.streams, 100)
 	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.reserved_streams, 0)
 	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.work_per_feed, 32768)
@@ -488,7 +488,7 @@ h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
 		h2_pool_answer(p)
 		for p.at < len(p.inbox) {
 			fed := http2.connection_feed(c, p.inbox[p.at:], 1 << 20)
-			assert(fed.error.kind == .None)
+			assert(fed.error == nil)
 			p.at += fed.consumed
 			released := 0
 			for {
@@ -496,7 +496,7 @@ h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
 				if !ok {
 					break
 				}
-				assert(http2.connection_event_release(c, view.token).kind == .None)
+				assert(http2.connection_event_release(c, view.token) == nil)
 				released += 1
 			}
 			if fed.consumed == 0 && released == 0 {
@@ -507,7 +507,7 @@ h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
 	written := 0
 	for _ in 0 ..< 100000 {
 		flushed := http2.connection_flush(c, 1 << 20)
-		assert(flushed.error.kind == .None)
+		assert(flushed.error == nil)
 		_ = http2.connection_lifecycle(c, 1 << 20)
 		parts: [16][]u8
 		token, count := http2.connection_output_gather(c, parts[:])
@@ -528,7 +528,7 @@ h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
 			append(&p.out, ..part[:k])
 			left -= k
 		}
-		assert(http2.connection_output_advance(c, token, n).kind == .None)
+		assert(http2.connection_output_advance(c, token, n) == nil)
 		written += n
 		if written >= budget {
 			return
@@ -556,8 +556,8 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 		limits                  = H2_SERVER_DEFAULT_LIMITS,
 		initial_stream_capacity = 2 * STREAMS,
 	}
-	assert(http2.connection_init(&c, config, options, heap).kind == .None)
-	defer assert(http2.connection_destroy(&c).kind == .None)
+	assert(http2.connection_init(&c, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&c) == nil)
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
 	peer: H2_Pool_Peer
@@ -578,7 +578,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 	at := 0
 	for _ in 0 ..< 10000 {
 		fed := http2.connection_feed(&c, wire[at:], 1 << 20)
-		assert(fed.error.kind == .None)
+		assert(fed.error == nil)
 		at += fed.consumed
 		for {
 			view, ok := http2.connection_poll(&c)
@@ -589,7 +589,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 				handles[(event.wire_stream_id - 1) / 2] = event.stream
 				opened += 1
 			}
-			assert(http2.connection_event_release(&c, view.token).kind == .None)
+			assert(http2.connection_event_release(&c, view.token) == nil)
 		}
 		h2_pool_drain(&c, &peer, 1 << 30)
 		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
@@ -601,10 +601,10 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 	for handle in handles {
 		for {
 			sent := http2.connection_send_headers(&c, handle, fields[:], false)
-			if sent.kind == .None {
+			if sent == nil {
 				break
 			}
-			assert(sent.kind == .Limit_Exceeded)
+			assert(sent == http2.General_Error.Limit_Exceeded)
 			h2_pool_drain(&c, &peer, 1 << 30)
 		}
 	}
@@ -641,7 +641,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 			chunk, made := owned.copy_bounded(data[:], CHUNK, heap)
 			assert(made == nil)
 			sent := http2.connection_send_data(&c, handles[i], &chunk, left[i] == 1)
-			if sent.kind == .Limit_Exceeded {
+			if sent == http2.General_Error.Limit_Exceeded {
 				owned.destroy(&chunk)
 				result.refused += 1
 				if output.room {
@@ -649,7 +649,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 				}
 				continue
 			}
-			assert(sent.kind == .None)
+			assert(sent == nil)
 			left[i] -= 1
 			if first[i] < 0 {
 				first[i] = round
@@ -659,7 +659,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 		// As the facade does (h2_driver_reap): a stream that ended both ways
 		// gives its metadata back.
 		for i in 0 ..< STREAMS {
-			if left[i] == 0 && !reaped[i] && http2.connection_reap(&c, handles[i]).kind != .Invalid_State {
+			if left[i] == 0 && !reaped[i] && http2.connection_reap(&c, handles[i]) != .Invalid_State {
 				reaped[i] = true
 			}
 		}
@@ -771,8 +771,8 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		limits                  = limits,
 		initial_stream_capacity = 2 * STREAMS,
 	}
-	assert(http2.connection_init(&s._driver.engine, config, options, heap).kind == .None)
-	defer assert(http2.connection_destroy(&s._driver.engine).kind == .None)
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
 
 	wire := make([dynamic]u8, heap)
 	defer delete(wire)
@@ -794,7 +794,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	at := 0
 	for _ in 0 ..< 10000 {
 		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
-		assert(fed.error.kind == .None)
+		assert(fed.error == nil)
 		at += fed.consumed
 		for {
 			view, ok := http2.connection_poll(&s._driver.engine)
@@ -805,7 +805,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 				handles[(event.wire_stream_id - 1) / 2] = event.stream
 				opened += 1
 			}
-			assert(http2.connection_event_release(&s._driver.engine, view.token).kind == .None)
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
 		}
 		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
 		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
@@ -817,10 +817,10 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	for handle in handles {
 		for {
 			sent := http2.connection_send_headers(&s._driver.engine, handle, fields[:], false)
-			if sent.kind == .None {
+			if sent == nil {
 				break
 			}
-			assert(sent.kind == .Limit_Exceeded)
+			assert(sent == http2.General_Error.Limit_Exceeded)
 			h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
 		}
 	}

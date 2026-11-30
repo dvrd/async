@@ -68,7 +68,7 @@ receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 		size := min(RECEIVE_CHUNK_MAX, (need + RECEIVE_CHUNK_MIN - 1) / RECEIVE_CHUNK_MIN * RECEIVE_CHUNK_MIN)
 		total := size_of(Receive_Chunk) + size
 		storage, error := connection_bytes(s, total, align_of(Receive_Chunk))
-		if error.kind != .None {
+		if error != nil {
 			return error
 		}
 		chunk := cast(^Receive_Chunk)raw_data(storage)

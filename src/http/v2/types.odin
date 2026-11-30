@@ -77,31 +77,45 @@ Error_Code :: enum u32 {
 	Inadequate_Security = 12,
 	Http_1_1_Required   = 13,
 }
+// Whom an error on the receive path ends. It travels beside the Error, never
+// inside it: as the last result of the procedure that judged the peer's frame
+// or as the scope field of its result.
+//   Local: nothing is sent; the Error is the caller's own.
+//   Stream: the stream is reset (RST_STREAM); the connection goes on.
+//   Connection: the connection ends (GOAWAY, then Terminal_Event).
 Error_Scope :: enum u8 {
 	Local,
 	Stream,
 	Connection,
 }
-Error_Kind :: enum {
+// What this engine refuses or reports by itself: a bad argument, a call in the
+// wrong state, a bound of its own.
+General_Error :: enum {
 	None,
 	Invalid_Config,
 	Invalid_State,
 	Invalid_Input,
 	Destination_Undersized,
 	Overlapping_Buffers,
-	Protocol_Violation,
 	Limit_Exceeded,
-	Allocation_Failed,
-	Budget_Rejected,
 	Closed,
 }
-Error :: struct {
-	kind:       Error_Kind,
-	scope:      Error_Scope,
-	code:       Error_Code,
-	stream_id:  u32,
-	allocation: mem.Allocator_Error,
-	budget:     budget.Scope_Error,
+// Every failure of this package. The variant says where it came from:
+//   General_Error: this engine's own checks.
+//   Error_Code: the peer broke RFC 9113, with the code the rules give it. The
+//     Error_Scope beside the Error says whether it ends the stream or the
+//     connection.
+//   mem.Allocator_Error (runtime.Allocator_Error): an allocator's answer.
+//   budget.Scope_Error: a budget scope's refusal (Limit_Exceeded, Closed,
+//     ...). The allocator bound to a scope answers with budget.Error; what it
+//     says beyond a scope's refusal is mapped to the variants above.
+// General_Error and budget.Scope_Error share Invalid_Config, Limit_Exceeded and
+// Closed: write those with their type (General_Error.Closed).
+Error :: union #shared_nil {
+	General_Error,
+	Error_Code,
+	mem.Allocator_Error,
+	budget.Scope_Error,
 }
 Status :: enum u8 {
 	Ready,
@@ -113,6 +127,8 @@ Decode_Result :: struct {
 	consumed: int,
 	status:   Status,
 	error:    Error,
+	// Whom error ends when it is an Error_Code; Local otherwise.
+	scope:    Error_Scope,
 }
 Backpressure_Reason :: enum {
 	None,
@@ -156,7 +172,7 @@ Peer_Settings :: struct {
 }
 initial_peer_settings :: proc(sender: Role) -> (Peer_Settings, Error) {
 	if sender != .Client && sender != .Server {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 
 	return {
@@ -252,7 +268,7 @@ DEFAULT_LIMITS :: Limits {
 // event/control/settings capacity is required for bounded protocol progress.
 limits_validate :: proc(limits: Limits) -> Error {
 	if limits.frame_payload_bytes < int(INITIAL_MAX_FRAME_SIZE) || limits.frame_payload_bytes > int(MAX_FRAME_SIZE) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	for count in ([7]int {
@@ -265,45 +281,45 @@ limits_validate :: proc(limits: Limits) -> Error {
 			limits.control_frames,
 		}) {
 		if count < 0 || count > MAX_LOCAL_ITEMS {
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		}
 	}
 
 	if limits.unproductive_frames < 0 || limits.unproductive_frames > MAX_LOCAL_ITEMS {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if limits.unproductive_refund < 0 || limits.unproductive_refund > MAX_LOCAL_ITEMS {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if limits.receive_window_bytes < 0 || limits.receive_window_bytes > int(MAX_WINDOW_SIZE) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if limits.stream_receive_window_bytes < 0 || limits.stream_receive_window_bytes > int(MAX_WINDOW_SIZE) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if limits.stream_receive_window_max_bytes < 0 || limits.stream_receive_window_max_bytes > int(MAX_WINDOW_SIZE) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	for count in ([3]int{limits.pending_settings, limits.continuation_frames, limits.work_per_feed}) {
 		if count < 1 || count > MAX_LOCAL_ITEMS {
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		}
 	}
 
 	if limits.events < 1 || limits.control_frames < 1 {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	if limits.header_block_bytes > int(hpack.MAX_ENCODED_BLOCK_BYTES) ||
 	   limits.header_list_bytes > int(hpack.MAX_DECODED_FIELD_BYTES) ||
 	   limits.hpack_table_bytes > int(hpack.MAX_TABLE_BYTES) ||
 	   limits.header_fields > int(hpack.MAX_FIELDS) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	for bytes in ([4]int {
@@ -313,7 +329,7 @@ limits_validate :: proc(limits: Limits) -> Error {
 			limits.retained_body_bytes,
 		}) {
 		if bytes < 0 || bytes > MAX_LOCAL_BYTES {
-			return {kind = .Invalid_Config}
+			return General_Error.Invalid_Config
 		}
 	}
 
@@ -359,7 +375,7 @@ limits_resolve :: proc(input: Maybe(Limits)) -> (Limits, Error) {
 		limits = explicit
 	}
 
-	if error := limits_validate(limits); error.kind != .None {
+	if error := limits_validate(limits); error != nil {
 		return {}, error
 	}
 
@@ -384,12 +400,12 @@ Resolved_Config :: struct {
 // network/protocol action or initialized connection is implied by success.
 config_resolve :: proc(config: Config) -> (Resolved_Config, Error) {
 	if config.role != .Client && config.role != .Server {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 
 	limits, error := limits_resolve(config.limits)
 
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 
@@ -400,7 +416,7 @@ config_resolve :: proc(config: Config) -> (Resolved_Config, Error) {
 	}
 
 	if capacity < 0 || capacity > MAX_LOCAL_ITEMS {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 
 	return {config.role, limits, capacity, config.scope}, {}
@@ -452,8 +468,12 @@ Goaway_Event :: struct {
 	last_stream_id: u32,
 	code:           Error_Code,
 }
+// The connection ended. error is why; code is the error code of the GOAWAY
+// this side queued for it (No_Error when the cause is local and not the
+// peer's fault, or when connection_abort ended it and nothing was sent).
 Terminal_Event :: struct {
 	error: Error,
+	code:  Error_Code,
 }
 Not_Processed_Reason :: enum {
 	Peer_Goaway,
@@ -518,14 +538,14 @@ events_init :: proc(
 	allocator: mem.Allocator,
 ) -> Error {
 	if state == nil || state._self != nil {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	if owner_id == 0 || capacity < 1 || capacity > MAX_LOCAL_ITEMS || allocator.procedure == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	slots, allocation := stream_metadata_allocate(Queued_Event, capacity, allocator)
 	if allocation != nil {
-		return {kind = .Allocation_Failed, allocation = allocation}
+		return allocation
 	}
 	state^ = {
 		_self      = state,
@@ -552,17 +572,17 @@ events_valid :: proc(state: ^Event_State) -> bool {
 @(private)
 events_enqueue_index :: proc(state: ^Event_State) -> (int, Error) {
 	if !events_valid(state) {
-		return 0, {kind = .Invalid_State}
+		return 0, .Invalid_State
 	}
 
 	if state._count == len(state._slots) {
-		return 0, {kind = .Limit_Exceeded}
+		return 0, General_Error.Limit_Exceeded
 	}
 
 	index := (state._head + state._count) % len(state._slots)
 
 	if state._slots[index].generation == max(u64) {
-		return 0, {kind = .Limit_Exceeded}
+		return 0, General_Error.Limit_Exceeded
 	}
 
 	return index, {}
@@ -572,7 +592,7 @@ events_enqueue_index :: proc(state: ^Event_State) -> (int, Error) {
 events_enqueue :: proc(state: ^Event_State, payload: Event_Payload, lifetime: ^Stream_Lifetime = nil) -> Error {
 	index, error := events_enqueue_index(state)
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
@@ -580,20 +600,20 @@ events_enqueue :: proc(state: ^Event_State, payload: Event_Payload, lifetime: ^S
 	case Ready_Event, Stream_End_Event, Reset_Event, Peer_Settings_Event, Ping_Ack_Event, Goaway_Event, Terminal_Event:
 	case Not_Processed_Event:
 		if !events_not_processed_valid(state, value) {
-			return {kind = .Invalid_Input}
+			return .Invalid_Input
 		}
 	case Headers_Event, Data_Event, Promise_Event:
 		// Header owners move with their events; DATA goes through
 		// events_enqueue_data.
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	case:
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	// No fallible operation or callback follows successful retention.
 	retained, failure := stream_lifetime_retain(lifetime)
 
-	if failure.kind != .None {
+	if failure != nil {
 		return failure
 	}
 
@@ -612,25 +632,25 @@ events_enqueue_headers :: proc(
 	related_lifetime: ^Stream_Lifetime = nil,
 ) -> Error {
 	index, error := events_enqueue_index(state)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	if owner == nil || events_owner_alias(state, owner, size_of(Headers_Owner)) {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 	fields, ready := headers_owner_fields(owner)
 	if !ready {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	view: Event_Payload
 	switch value in payload {
 	case Headers_Event:
 		if value.wire_stream_id == 0 || value.wire_stream_id > MAX_STREAM_ID {
-			return {kind = .Invalid_Input}
+			return .Invalid_Input
 		}
 
 		if !events_summary_borrows(value.summary, fields) {
-			return {kind = .Invalid_Input}
+			return .Invalid_Input
 		}
 
 		view = value
@@ -639,19 +659,19 @@ events_enqueue_headers :: proc(
 		   value.wire_stream_id > MAX_STREAM_ID ||
 		   value.promised_stream_id == 0 ||
 		   value.promised_stream_id > MAX_STREAM_ID {
-			return {kind = .Invalid_Input}
+			return .Invalid_Input
 		}
 
 		if !events_summary_borrows(value.summary, fields) {
-			return {kind = .Invalid_Input}
+			return .Invalid_Input
 		}
 
 		view = value
 	case:
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 	retained, failure := stream_lifetime_retain(related_lifetime)
-	if failure.kind != .None {
+	if failure != nil {
 		return failure
 	}
 	slot := &state._slots[index]
@@ -668,10 +688,10 @@ events_enqueue_headers :: proc(
 // a peer's many small frames take one slot.
 events_enqueue_data :: proc(state: ^Event_State, payload: Data_Event, lifetime: ^Stream_Lifetime = nil) -> Error {
 	if !events_valid(state) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	if payload.wire_stream_id == 0 || payload.wire_stream_id > MAX_STREAM_ID {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 	if state._count > 0 {
 		tail := (state._head + state._count - 1) % len(state._slots)
@@ -687,11 +707,11 @@ events_enqueue_data :: proc(state: ^Event_State, payload: Data_Event, lifetime: 
 		}
 	}
 	index, error := events_enqueue_index(state)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	retained, failure := stream_lifetime_retain(lifetime)
-	if failure.kind != .None {
+	if failure != nil {
 		return failure
 	}
 	slot := &state._slots[index]
@@ -719,7 +739,7 @@ events_data_room :: proc(state: ^Event_State, stream: Stream_Handle, octets: u32
 		}
 	}
 	_, error := events_enqueue_index(state)
-	return error.kind == .None
+	return error == nil
 }
 events_poll :: proc(state: ^Event_State) -> (Event_View, bool) {
 	if !events_valid(state) || state._borrowed || state._count == 0 {
@@ -759,21 +779,21 @@ events_pop :: proc(state: ^Event_State) -> Queued_Event {
 }
 events_headers_take :: proc(state: ^Event_State, token: Event_Token, destination: ^Headers_Owner) -> Error {
 	if !events_front_matches(state, token) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if destination == nil || destination._pool != nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if events_owner_alias(state, destination, size_of(Headers_Owner)) {
-		return {kind = .Overlapping_Buffers}
+		return .Overlapping_Buffers
 	}
 
 	slot := &state._slots[state._head]
 
 	if slot.headers._pool == nil {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	event := events_pop(state)
@@ -787,7 +807,7 @@ events_headers_take :: proc(state: ^Event_State, token: Event_Token, destination
 // the same event under the same token.
 events_defer :: proc(state: ^Event_State, token: Event_Token) -> Error {
 	if !events_front_matches(state, token) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	state._borrowed = false
@@ -796,7 +816,7 @@ events_defer :: proc(state: ^Event_State, token: Event_Token) -> Error {
 }
 events_release :: proc(state: ^Event_State, token: Event_Token) -> Error {
 	if !events_front_matches(state, token) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	event := events_pop(state)
@@ -814,7 +834,7 @@ events_destroy :: proc(state: ^Event_State) -> Error {
 	}
 
 	if state._borrowed {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	slots, head, count, allocator := state._slots, state._head, state._count, state._allocator
@@ -844,7 +864,7 @@ connection_poll :: proc(c: ^Connection) -> (Event_View, bool) {
 }
 connection_event_release :: proc(c: ^Connection, token: Event_Token) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	return events_release(&c._state._events, token)
@@ -855,14 +875,14 @@ connection_event_release :: proc(c: ^Connection, token: Event_Token) -> Error {
 // bounds, until connection_read takes them.
 connection_event_defer :: proc(c: ^Connection, token: Event_Token) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	return events_defer(&c._state._events, token)
 }
 connection_headers_take :: proc(c: ^Connection, token: Event_Token, destination: ^Headers_Owner) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	return events_headers_take(&c._state._events, token, destination)

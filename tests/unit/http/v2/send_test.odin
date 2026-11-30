@@ -71,7 +71,7 @@ sv_take :: proc(s: ^Sv) {
 			break
 		}
 		append(&s.out, ..view.bytes)
-		assert(connection_output_advance(&s.c, view.token, len(view.bytes)).kind == .None)
+		assert(connection_output_advance(&s.c, view.token, len(view.bytes)) == nil)
 	}
 	for s.parsed + 9 <= len(s.out) {
 		b := s.out[s.parsed:]
@@ -115,14 +115,14 @@ sv_events :: proc(s: ^Sv) {
 		case Data_Event:
 			n, read := connection_read(&s.c, event.stream, s.sink[:])
 			for n > 0 {
-				assert(read.kind == .None)
+				assert(read == nil)
 				s.got += n
 				n, read = connection_read(&s.c, event.stream, s.sink[:])
 			}
 		case Terminal_Event:
 			assert(false)
 		}
-		assert(connection_event_release(&s.c, view.token).kind == .None)
+		assert(connection_event_release(&s.c, view.token) == nil)
 	}
 }
 
@@ -132,7 +132,7 @@ sv_round :: proc(s: ^Sv) {
 	sv_take(s)
 	for s.at < len(s.inbox) {
 		result := connection_feed(&s.c, s.inbox[s.at:], 10000)
-		assert(result.error.kind == .None)
+		assert(result.error == nil)
 		s.at += result.consumed
 		sv_events(s)
 		sv_take(s)
@@ -141,10 +141,10 @@ sv_round :: proc(s: ^Sv) {
 		}
 	}
 	idle := connection_feed(&s.c, nil, 10000)
-	assert(idle.error.kind == .None)
+	assert(idle.error == nil)
 	sv_events(s)
-	assert(connection_flush(&s.c, 10000).error.kind == .None)
-	assert(connection_lifecycle(&s.c, 10000).error.kind == .None)
+	assert(connection_flush(&s.c, 10000).error == nil)
+	assert(connection_lifecycle(&s.c, 10000).error == nil)
 	sv_take(s)
 }
 
@@ -157,7 +157,7 @@ sv_start :: proc(s: ^Sv, control_frames: int) {
 	limits := DEFAULT_LIMITS
 	limits.control_frames = control_frames
 	limits.receive_window_bytes = 65535
-	assert(connection_init(&s.c, {role = .Server, limits = limits}, {}, heap).kind == .None)
+	assert(connection_init(&s.c, {role = .Server, limits = limits}, {}, heap) == nil)
 	append(&s.inbox, CLIENT_PREFACE)
 	sv_frame(s, 4, 0, 0, nil)
 	for _ in 0 ..< 20 {
@@ -244,7 +244,7 @@ sv_starve :: proc(t: ^testing.T, k: Sv_Case) {
 
 	if k.own_data {
 		fields := [1]hpack.Field{{":status", "200", false}}
-		assert(connection_send_headers(&s.c, s.stream[1], fields[:], false).kind == .None)
+		assert(connection_send_headers(&s.c, s.stream[1], fields[:], false) == nil)
 		for _ in 0 ..< 20 {
 			sv_round(s)
 		}
@@ -258,15 +258,15 @@ sv_starve :: proc(t: ^testing.T, k: Sv_Case) {
 	}
 
 	for i in 0 ..< k.resets {
-		assert(connection_reset(&s.c, s.stream[3 + 2 * i], .Cancel).kind == .None)
+		assert(connection_reset(&s.c, s.stream[3 + 2 * i], .Cancel) == nil)
 	}
 	if k.shutdown {
-		assert(connection_shutdown_begin(&s.c).kind == .None)
+		assert(connection_shutdown_begin(&s.c) == nil)
 	}
 	if k.own_data {
 		chunk, failure := owned.allocate(5, rt.heap_allocator())
 		assert(failure == nil)
-		assert(connection_send_data(&s.c, s.stream[1], &chunk, false).kind == .None)
+		assert(connection_send_data(&s.c, s.stream[1], &chunk, false) == nil)
 	}
 
 	from := len(s.order)
@@ -433,21 +433,21 @@ connect_test_fields :: proc() -> [6]hpack.Field {
 @(test)
 h2_extended_connect_waits_for_directional_peer_permission :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
-	defer assert(connection_destroy(&c).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
 	fields := connect_test_fields()
 	test_send_start(t, &c, .Client)
 	_, blocked := connection_open(&c, fields[:], false)
-	testing.expect_value(t, blocked.kind, Error_Kind.Invalid_Input)
+	testing.expect_value(t, blocked, General_Error.Invalid_Input)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 4, 0, 0, []u8{0, 8, 0, 0, 0, 1})
 	capture: Test_Receive_Capture
 	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	testing.expect_value(t, result.error.kind, .None)
+	testing.expect_value(t, result.error, nil)
 	send, receive, valid := connection_connect_protocol(&c)
 	testing.expect(t, valid && send && !receive)
 	stream, opened := connection_open(&c, fields[:], false)
-	testing.expect(t, opened.kind == .None && stream.stream_id == 1)
+	testing.expect(t, opened == nil && stream.stream_id == 1)
 }
 
 Foundation_Wire_Disposal :: struct {
@@ -465,7 +465,7 @@ foundation_wire_dispose :: proc(storage: []u8, user: rawptr) {
 	assert(before.used.streams == d.expected)
 	c := d.c
 	d.c = nil
-	assert(connection_destroy(c).kind == .None)
+	assert(connection_destroy(c) == nil)
 	free(c, d.a)
 	after, _ := budget.snapshot(d.scope)
 	assert(after.used.streams == d.expected)
@@ -483,27 +483,27 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		config := test_receive_config(.Client)
 		config.scope = root
 		c := new(Connection, a)
-		assert(connection_init(c, config, {}, a).kind == .None)
+		assert(connection_init(c, config, {}, a) == nil)
 		test_send_start(t, c, .Client)
 		test_local_ack(t, c)
 		fields := test_send_fields()
 		primary_handle, opened := connection_open(c, fields[:], true)
-		assert(opened.kind == .None)
+		assert(opened == nil)
 		tape: Test_Send_Tape
 		test_send_output(t, c, &tape)
 		related_handle := primary_handle
 
 		if !shared {
 			next, error := connection_open(c, fields[:], true)
-			assert(error.kind == .None)
+			assert(error == nil)
 			related_handle = next
 			test_send_output(t, c, &tape)
 		}
 
 		primary, retained := stream_lifetime_retain(c._state._runtime[primary_handle.slot]._lifetime)
-		assert(retained.kind == .None)
+		assert(retained == nil)
 		related, retained2 := stream_lifetime_retain(c._state._runtime[related_handle.slot]._lifetime)
-		assert(retained2.kind == .None)
+		assert(retained2 == nil)
 		d := Foundation_Wire_Disposal{c, a, root, 1 if shared else 2, 0}
 		// A real serialized PING exercises generic wire ownership; no promise API
 		// or peer-observation claim is supplied by this internal primitive test.
@@ -518,10 +518,10 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		chunk, created := owned.take_custom(&storage, 17, foundation_wire_dispose, &d)
 		assert(created == nil)
 		lease, previous, admitted := owned_chunk_admit(root, &chunk, {release_frees_storage = true})
-		assert(admitted.kind == .None && previous == {})
+		assert(admitted == nil && previous == {})
 		backing := Owned_Buffer{chunk, lease}
 		reservation, error := output_group_preflight(c._state, primary_handle, 17)
-		assert(error.kind == .None)
+		assert(error == nil)
 		before := track.total_allocation_count
 		output_group_publish(c._state, reservation, &backing, 17, &primary, false, related_handle, &related)
 		testing.expect(
@@ -530,15 +530,15 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		)
 		first, ready := connection_output_front(c)
 		assert(ready)
-		testing.expect(t, connection_destroy(c).kind != .None)
-		assert(connection_output_advance(c, first.token, 1).kind == .None)
-		testing.expect(t, connection_output_advance(c, first.token, 0).kind != .None && d.calls == 0)
+		testing.expect(t, connection_destroy(c) != nil)
+		assert(connection_output_advance(c, first.token, 1) == nil)
+		testing.expect(t, connection_output_advance(c, first.token, 0) != nil && d.calls == 0)
 		rest, more := connection_output_front(c)
 		assert(more && len(rest.bytes) == 16)
-		assert(connection_output_advance(c, rest.token, 0).kind == .None)
+		assert(connection_output_advance(c, rest.token, 0) == nil)
 		last, pending := connection_output_front(c)
 		assert(pending)
-		assert(connection_output_advance(c, last.token, len(last.bytes)).kind == .None)
+		assert(connection_output_advance(c, last.token, len(last.bytes)) == nil)
 		testing.expect(t, d.c == nil && d.calls == 1)
 		view, _ := budget.snapshot(root)
 		testing.expect_value(t, view.used, budget.Usage{})
@@ -564,7 +564,7 @@ h2_mandatory_control :: proc(t: ^testing.T) {
 		}
 
 		c: Connection
-		assert(connection_init(&c, config, {}, a).kind == .None)
+		assert(connection_init(&c, config, {}, a) == nil)
 		test_send_start(t, &c, .Client)
 		test_local_ack(t, &c)
 		s := c._state
@@ -574,14 +574,14 @@ h2_mandatory_control :: proc(t: ^testing.T) {
 
 		if !disabled {
 			token, error := connection_submit_ping(&c)
-			assert(error.kind == .None)
+			assert(error == nil)
 			old = token
 		}
 
 		tape: Test_Send_Tape
 		test_send_output(t, &c, &tape)
 		opaque := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
-		assert(control_enqueue_state(s, {kind = .Ping, length = 8}, opaque[:]).kind == .None)
+		assert(control_enqueue_state(s, {kind = .Ping, length = 8}, opaque[:]) == nil)
 		command := s._output._group
 		test_send_output(t, &c, &tape)
 
@@ -591,22 +591,22 @@ h2_mandatory_control :: proc(t: ^testing.T) {
 		}
 
 		count := track.total_allocation_count
-		assert(control_mandatory_acquire(s).kind == .None)
+		assert(control_mandatory_acquire(s) == nil)
 		testing.expect(t, output_control_pending(s) && !output_control_pending(s, false))
 		_, app_ping := connection_submit_ping(&c)
 		_, app_settings := connection_submit_settings(&c, nil)
-		testing.expect(t, app_ping.kind != .None && app_settings.kind != .None)
+		testing.expect(t, app_ping != nil && app_settings != nil)
 		barrier: Control_Barrier
 		fresh: Ping_Token
 		token, pe := control_submit_ping_state(s, true)
 
 		if disabled {
-			testing.expect(t, pe.kind == .Limit_Exceeded)
+			testing.expect(t, pe == General_Error.Limit_Exceeded)
 			b, se := control_submit_settings_state(s, nil, nil, true)
-			assert(se.kind == .None)
+			assert(se == nil)
 			barrier = b
 		} else {
-			assert(pe.kind == .None)
+			assert(pe == nil)
 			fresh = token
 			barrier = token.barrier
 		}
@@ -623,16 +623,16 @@ h2_mandatory_control :: proc(t: ^testing.T) {
 		}
 
 		observed, oe := connection_barrier_observed(&c, barrier)
-		testing.expect(t, oe.kind == .None && observed && control_checkpoint_after(s, command))
+		testing.expect(t, oe == nil && observed && control_checkpoint_after(s, command))
 		// Priority must still reject an incoming atomic-control reservation.
-		assert(control_mandatory_acquire(s).kind == .None)
+		assert(control_mandatory_acquire(s) == nil)
 		s._output._reserved = 1
 		_, hard_ping := control_submit_ping_state(s, true)
 		_, hard_settings := control_submit_settings_state(s, nil, nil, true)
-		testing.expect(t, hard_ping.kind != .None && hard_settings.kind != .None)
+		testing.expect(t, hard_ping != nil && hard_settings != nil)
 		s._output._reserved = 0
 		control_mandatory_release(s)
-		assert(connection_destroy(&c).kind == .None)
+		assert(connection_destroy(&c) == nil)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect_value(t, len(track.bad_free_array), 0)
 		mem.tracking_allocator_destroy(&track)
@@ -681,7 +681,7 @@ test_gather_output :: proc(
 			assert(len(part) > 0 && raw_data(part) == raw_data(again[i]) && len(part) == len(again[i]))
 			lent += len(part)
 		}
-		testing.expect_value(t, connection_output_advance(c, token, lent + 1).kind, Error_Kind.Invalid_Input)
+		testing.expect_value(t, connection_output_advance(c, token, lent + 1), General_Error.Invalid_Input)
 		want := schedule[tape.turn % len(schedule)]
 		n := lent if want == 0 else min(want, lent)
 		tape.turn += 1
@@ -695,8 +695,8 @@ test_gather_output :: proc(
 		if probe != nil {
 			probe.last_n = n
 		}
-		assert(connection_output_advance(c, token, n).kind == .None)
-		testing.expect_value(t, connection_output_advance(c, token, 0).kind, Error_Kind.Invalid_State)
+		assert(connection_output_advance(c, token, n) == nil)
+		testing.expect_value(t, connection_output_advance(c, token, 0), General_Error.Invalid_State)
 		progress = true
 	}
 
@@ -716,12 +716,12 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	testing.expect(t, ok && output.chunks == 0 && !output.end && output.frames == 0 && output.room && output.lookahead)
 	source, allocation := owned_send_fixture(40000)
 	assert(allocation)
-	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
 	output, ok = connection_stream_output(&c, stream)
 	testing.expect(t, ok && output.chunks == 1 && output.frames == 0)
 	pending, known := connection_stream_output_pending(&c, stream)
 	testing.expect(t, known && pending)
-	assert(connection_flush(&c, 1 << 20).error.kind == .None)
+	assert(connection_flush(&c, 1 << 20).error == nil)
 	output, ok = connection_stream_output(&c, stream)
 	testing.expectf(t, ok && output.chunks == 0 && !output.end && output.frames == 3, "%v", output)
 	pending, known = connection_stream_output_pending(&c, stream)
@@ -735,7 +735,7 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	testing.expect(t, known && !pending)
 	_, unknown := connection_stream_output(&c, {})
 	testing.expect(t, !unknown)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 owned_send_fixture :: proc(n: int) -> (owned.Chunk, bool) {
@@ -792,8 +792,8 @@ test_send_output :: proc(t: ^testing.T, c: ^Connection, tape: ^Test_Send_Tape) -
 		tape.turn += 1
 		assert(n > 0 && tape.n + n <= len(tape.bytes))
 		tape.n += copy(tape.bytes[tape.n:], view.bytes[:n])
-		assert(connection_output_advance(c, view.token, n).kind == .None)
-		testing.expect(t, connection_output_advance(c, view.token, 0).kind != .None)
+		assert(connection_output_advance(c, view.token, n) == nil)
+		testing.expect(t, connection_output_advance(c, view.token, 0) != nil)
 		progress = true
 	}
 
@@ -805,7 +805,7 @@ test_send_output :: proc(t: ^testing.T, c: ^Connection, tape: ^Test_Send_Tape) -
 test_send_drain :: proc(t: ^testing.T, c: ^Connection, tape: ^Test_Send_Tape, work: u32 = 1) -> Flush_Result {
 	for _ in 0 ..< 32768 {
 		result := connection_flush(c, work)
-		testing.expect(t, result.work_used <= work && result.error.kind == .None)
+		testing.expect(t, result.work_used <= work && result.error == nil)
 		output := test_send_output(t, c, tape)
 
 		if !output && result.status == .Ready {
@@ -844,7 +844,7 @@ test_send_data_bytes :: proc(tape: ^Test_Send_Tape, id: u32) -> int {
 @(test)
 h2_send_window_wakeup :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	// Initial stream windows0. Two blocked streams must reach Window with work1.
 	test_send_start(t, &c, .Client, []u8{0, 4, 0, 0, 0, 0})
 	fields := test_send_fields("CUSTOM", "1")
@@ -853,12 +853,12 @@ h2_send_window_wakeup :: proc(t: ^testing.T) {
 
 	for &stream in streams {
 		handle, error := connection_open(&c, fields[:], false)
-		assert(error.kind == .None)
+		assert(error == nil)
 		stream = handle
 		test_send_output(t, &c, &tape)
 		source, allocation := owned_send_fixture(1)
 		assert(allocation)
-		assert(connection_send_data(&c, stream, &source, true).kind == .None)
+		assert(connection_send_data(&c, stream, &source, true) == nil)
 	}
 
 	// Typical hosts alternate both pumps even when there is no input. An idle
@@ -867,9 +867,9 @@ h2_send_window_wakeup :: proc(t: ^testing.T) {
 
 	for _ in 0 ..< 16 {
 		idle := connection_feed(&c, nil, 1)
-		assert(idle.error.kind == .None)
+		assert(idle.error == nil)
 		flushed := connection_flush(&c, 1)
-		assert(flushed.error.kind == .None)
+		assert(flushed.error == nil)
 		test_send_output(t, &c, &tape)
 
 		if flushed.status == .Backpressure && flushed.reason == .Window {
@@ -886,36 +886,36 @@ h2_send_window_wakeup :: proc(t: ^testing.T) {
 	test_receive_frame(&wire, 8, 0, streams[0].stream_id, []u8{0, 0, 0, 1})
 	capture: Test_Receive_Capture
 	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(result.error.kind == .None)
+	assert(result.error == nil)
 	test_send_drain(t, &c, &tape)
 	testing.expect_value(t, test_send_data_bytes(&tape, streams[0].stream_id), 1)
 	testing.expect_value(t, test_send_data_bytes(&tape, streams[1].stream_id), 0)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
 h2_send_empty_end_debt :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client, []u8{0, 4, 0, 0, 0, 1})
 	fields := test_send_fields("CUSTOM", "1")
 	stream, error := connection_open(&c, fields[:], false)
-	assert(error.kind == .None)
+	assert(error == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	first, first_ok := owned_send_fixture(1)
 	assert(first_ok)
-	assert(connection_send_data(&c, stream, &first, false).kind == .None)
+	assert(connection_send_data(&c, stream, &first, false) == nil)
 	test_send_drain(t, &c, &tape)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 4, 0, 0, []u8{0, 4, 0, 0, 0, 0})
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None)
+	assert(received.error == nil)
 	testing.expect_value(t, c._state._runtime[stream.slot]._send_window, i64(-1))
 	source, allocation := owned_send_fixture(0)
 	assert(allocation)
-	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
 	test_send_drain(t, &c, &tape)
 	at := 0
 	ends := 0
@@ -933,7 +933,7 @@ h2_send_empty_end_debt :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, ends, 1)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 // Sends one chunk of body bytes, after peer SETTINGS (settings) and, when
@@ -954,25 +954,25 @@ test_send_body_frames :: proc(
 	limits.retained_body_bytes = 1 << 20
 	config.limits = limits
 	c: Connection
-	assert(connection_init(&c, config, {}, rt.heap_allocator()).kind == .None)
-	defer assert(connection_destroy(&c).kind == .None)
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
 	test_send_start(t, &c, .Client, settings)
 	if window > 0 {
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 8, 0, 0, []u8{u8(window >> 24), u8(window >> 16), u8(window >> 8), u8(window)})
 		capture: Test_Receive_Capture
-		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error.kind == .None)
+		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
 	}
 	length: [16]u8
 	fields := test_send_fields("CUSTOM", fmt.bprint(length[:], body))
 	stream, error := connection_open(&c, fields[:], false)
-	assert(error.kind == .None)
+	assert(error == nil)
 	tape := new(Test_Send_Tape, rt.heap_allocator())
 	defer free(tape, rt.heap_allocator())
 	test_send_output(t, &c, tape)
 	source, allocation := owned_send_fixture(body)
 	assert(allocation)
-	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
 	result := test_send_drain(t, &c, tape, 1 << 20)
 	blocked = result.status == .Backpressure && result.reason == .Window
 	count = test_send_data_sizes(tape, stream.stream_id, sizes)
@@ -1032,14 +1032,14 @@ h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
 	limits.control_frames, limits.body_chunks, limits.retained_body_bytes = 8, 4, 1024
 	config.limits = limits
 	c: Connection
-	assert(connection_init(&c, config, {}, allocator).kind == .None)
+	assert(connection_init(&c, config, {}, allocator) == nil)
 	// SETTINGS_INITIAL_WINDOW_SIZE 4: each stream frames 4 bytes at a time.
 	test_send_start(t, &c, .Client, []u8{0, 4, 0, 0, 0, 4})
 	short, long := test_send_fields("CUSTOM", "4"), test_send_fields("CUSTOM", "8")
 	first, first_error := connection_open(&c, short[:], false)
-	assert(first_error.kind == .None)
+	assert(first_error == nil)
 	second, second_error := connection_open(&c, long[:], false)
-	assert(second_error.kind == .None)
+	assert(second_error == nil)
 	tape := new(Test_Send_Tape, rt.heap_allocator())
 	defer free(tape, rt.heap_allocator())
 	test_send_output(t, &c, tape)
@@ -1051,20 +1051,20 @@ h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
 	whole, prefix := buffer[:], buffer[:4]
 	long_chunk, long_made := owned.take_custom(&whole, 8, test_send_count_release, &releases)
 	assert(long_made == nil)
-	assert(connection_send_data(&c, second, &long_chunk, true).kind == .None)
-	assert(connection_flush(&c, 1 << 20).error.kind == .None)
+	assert(connection_send_data(&c, second, &long_chunk, true) == nil)
+	assert(connection_flush(&c, 1 << 20).error == nil)
 	short_chunk, short_made := owned.take_custom(&prefix, 4, test_send_count_release, &releases)
 	assert(short_made == nil)
-	assert(connection_send_data(&c, first, &short_chunk, true).kind == .None)
-	assert(connection_flush(&c, 1 << 20).error.kind == .None)
+	assert(connection_send_data(&c, first, &short_chunk, true) == nil)
+	assert(connection_flush(&c, 1 << 20).error == nil)
 	testing.expect_value(t, releases, 0)
 
-	assert(connection_reset(&c, second, .Cancel).kind == .None)
+	assert(connection_reset(&c, second, .Cancel) == nil)
 	for _ in 0 ..< 16 {
 		flushed := connection_flush(&c, 1 << 20)
-		assert(flushed.error.kind == .None)
+		assert(flushed.error == nil)
 		life := connection_lifecycle(&c, 64)
-		assert(life.error.kind == .None)
+		assert(life.error == nil)
 		if !test_send_output(t, &c, tape) && flushed.status != .Yield && life.status != .Yield {
 			break
 		}
@@ -1083,7 +1083,7 @@ h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, sent[0], "0123")
 	testing.expect_value(t, sent[1], "0123")
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 	testing.expect_value(t, releases, 2)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
@@ -1116,18 +1116,18 @@ test_send_start :: proc(t: ^testing.T, c: ^Connection, role: Role, settings: []u
 	wire: Test_Receive_Wire
 	test_receive_preface(&wire, role, settings)
 	result := test_receive_drive(t, c, &capture, wire.bytes[:wire.n])
-	assert(result.error.kind == .None && capture.ready == 1)
+	assert(result.error == nil && capture.ready == 1)
 }
 
 @(test)
 h2_send_engine :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	method := [8]u8{'O', 'R', 'I', 'G', 'I', 'N', 'A', 'L'}
 	fields := test_send_fields(string(method[:]))
 	stream, error := connection_open(&c, fields[:], true, {use_huffman = false, indexing = .Without})
-	testing.expect(t, error.kind == .None && stream.stream_id == 1)
+	testing.expect(t, error == nil && stream.stream_id == 1)
 
 	for &b in method {
 		b = 'X'
@@ -1147,35 +1147,35 @@ h2_send_engine :: proc(t: ^testing.T) {
 	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	testing.expect(
 		t,
-		result.error.kind == .None && capture.headers == 1 && capture.ends == 1 && capture.terminals == 0,
+		result.error == nil && capture.headers == 1 && capture.ends == 1 && capture.terminals == 0,
 	)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
 h2_send_rejection :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	fields := test_send_fields()
 	// Initial output occupies the sole slot. No rejected open may spend a wire ID.
 	_, error := connection_open(&c, fields[:], true)
-	testing.expect(t, error.kind != .None)
+	testing.expect(t, error != nil)
 	stats, _ := stream_map_stats(&c._state._streams)
 	testing.expect_value(t, stats.last_local_id, u32(0))
 	test_send_start(t, &c, .Client)
 	invalid := fields
 	invalid[4].name = "Content-Length"
 	_, error = connection_open(&c, invalid[:], true)
-	testing.expect(t, error.kind != .None)
+	testing.expect(t, error != nil)
 	first, accepted := connection_open(&c, fields[:], true)
-	testing.expect(t, accepted.kind == .None && first.stream_id == 1)
+	testing.expect(t, accepted == nil && first.stream_id == 1)
 	_, error = connection_open(&c, fields[:], true)
-	testing.expect(t, error.kind != .None)
+	testing.expect(t, error != nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	second, accepted2 := connection_open(&c, fields[:], true)
-	testing.expect(t, accepted2.kind == .None && second.stream_id == 3)
-	assert(connection_destroy(&c).kind == .None)
+	testing.expect(t, accepted2 == nil && second.stream_id == 3)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1185,15 +1185,15 @@ h2_send_aggregate_body :: proc(t: ^testing.T) {
 	allocator := mem.tracking_allocator(&track)
 	config := test_receive_config(.Client)
 	c: Connection
-	assert(connection_init(&c, config, {}, allocator).kind == .None)
+	assert(connection_init(&c, config, {}, allocator) == nil)
 	test_send_start(t, &c, .Client)
 	fields := test_send_fields("CUSTOM", "3")
 	first, error := connection_open(&c, fields[:], false)
-	assert(error.kind == .None)
+	assert(error == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	second, error2 := connection_open(&c, fields[:], false)
-	assert(error2.kind == .None)
+	assert(error2 == nil)
 	test_send_output(t, &c, &tape)
 	one, allocation := owned.allocate(80, allocator)
 	assert(allocation == nil)
@@ -1203,11 +1203,11 @@ h2_send_aggregate_body :: proc(t: ^testing.T) {
 	assert(allocation2 == nil)
 	two.data = two.data[:3]
 	copy(two.data, []u8{'d', 'e', 'f'})
-	assert(connection_send_data(&c, first, &one, true).kind == .None)
+	assert(connection_send_data(&c, first, &one, true) == nil)
 	testing.expect(t, one.storage == nil && one.allocator.procedure == nil)
 	before := raw_data(two.storage)
 	denied := connection_send_data(&c, second, &two, true)
-	testing.expect(t, denied.kind != .None && raw_data(two.storage) == before && len(two.storage) == 80)
+	testing.expect(t, denied != nil && raw_data(two.storage) == before && len(two.storage) == 80)
 	retained, valid := connection_send_stats(&c)
 	testing.expect(
 		t,
@@ -1220,11 +1220,11 @@ h2_send_aggregate_body :: proc(t: ^testing.T) {
 	// Rejection did not end the second message or consume its length accounting.
 	retry, allocation3 := owned.copy_bounded([]u8{'d', 'e', 'f'}, 3, allocator)
 	assert(allocation3 == nil)
-	assert(connection_send_data(&c, second, &retry, true).kind == .None)
+	assert(connection_send_data(&c, second, &retry, true) == nil)
 	test_send_drain(t, &c, &tape)
 	testing.expect_value(t, test_send_data_bytes(&tape, first.stream_id), 3)
 	testing.expect_value(t, test_send_data_bytes(&tape, second.stream_id), 3)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	mem.tracking_allocator_destroy(&track)
 }
@@ -1239,11 +1239,11 @@ h2_send_physical_callback :: proc(t: ^testing.T) {
 	config := test_receive_config(.Client)
 	config.scope = root
 	c := new(Connection, allocator)
-	assert(connection_init(c, config, {}, allocator).kind == .None)
+	assert(connection_init(c, config, {}, allocator) == nil)
 	test_send_start(t, c, .Client)
 	fields := test_send_fields("CUSTOM", "3")
 	stream, opened := connection_open(c, fields[:], false)
-	assert(opened.kind == .None)
+	assert(opened == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, c, &tape)
 	storage := make([]u8, 80, allocator)
@@ -1256,18 +1256,18 @@ h2_send_physical_callback :: proc(t: ^testing.T) {
 
 	source, created := owned.take_custom(&storage, 3, test_send_release_connection, &probe)
 	assert(created == nil)
-	assert(connection_send_data(c, stream, &source, true, {release_frees_storage = true}).kind == .None)
+	assert(connection_send_data(c, stream, &source, true, {release_frees_storage = true}) == nil)
 	// The final frame sends its payload from the source, so the source lives
 	// until the frame is written. Its disposal, in the advance that writes the
 	// last byte, may destroy both the public header and State.
 	result := connection_flush(c, 128)
-	testing.expect(t, result.error.kind == .None && probe.c != nil && probe.calls == 0)
+	testing.expect(t, result.error == nil && probe.c != nil && probe.calls == 0)
 	for probe.c != nil {
 		view, borrowed := connection_output_front(c)
 		if !testing.expect(t, borrowed, "the DATA frame is queued") {
 			break
 		}
-		assert(connection_output_advance(c, view.token, len(view.bytes)).kind == .None)
+		assert(connection_output_advance(c, view.token, len(view.bytes)) == nil)
 	}
 	testing.expect(t, probe.c == nil && probe.calls == 1)
 	testing.expect(t, probe.inside_streams == 1 && probe.inside_bytes == 80)
@@ -1281,7 +1281,7 @@ h2_send_physical_callback :: proc(t: ^testing.T) {
 @(test)
 h2_send_server_sequences :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Server), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Server), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Server)
 	wire: Test_Receive_Wire
 	block: [128]u8
@@ -1289,23 +1289,23 @@ h2_send_server_sequences :: proc(t: ^testing.T) {
 	test_receive_frame(&wire, 1, 5, 1, block[:n])
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None && capture.headers == 1)
+	assert(received.error == nil && capture.headers == 1)
 	stream, found := stream_map_find(&c._state._streams, 1)
 	assert(found)
 	info := [1]hpack.Field{{":status", "103", false}}
 	final := [2]hpack.Field{{":status", "200", false}, {"content-length", "3", false}}
 	trailer := [1]hpack.Field{{"x-finish", "yes", true}}
 	tape: Test_Send_Tape
-	assert(connection_send_headers(&c, stream, info[:], false).kind == .None)
+	assert(connection_send_headers(&c, stream, info[:], false) == nil)
 	test_send_output(t, &c, &tape)
-	assert(connection_send_headers(&c, stream, final[:], false).kind == .None)
+	assert(connection_send_headers(&c, stream, final[:], false) == nil)
 	test_send_output(t, &c, &tape)
 	source, allocation := owned.copy_bounded([]u8{'a', 'b', 'c'}, 3, rt.heap_allocator())
 	assert(allocation == nil)
-	assert(connection_send_data(&c, stream, &source, false).kind == .None)
-	testing.expect(t, connection_send_trailers(&c, stream, trailer[:]).kind != .None)
+	assert(connection_send_data(&c, stream, &source, false) == nil)
+	testing.expect(t, connection_send_trailers(&c, stream, trailer[:]) != nil)
 	test_send_drain(t, &c, &tape)
-	assert(connection_send_trailers(&c, stream, trailer[:]).kind == .None)
+	assert(connection_send_trailers(&c, stream, trailer[:]) == nil)
 	test_send_output(t, &c, &tape)
 	at := 0
 	headers, ends := 0, 0
@@ -1327,7 +1327,7 @@ h2_send_server_sequences :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, headers == 3 && ends == 1 && test_send_data_bytes(&tape, 1) == 3)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1340,35 +1340,35 @@ h2_send_reset_retention :: proc(t: ^testing.T) {
 	config := test_receive_config(.Client)
 	config.scope = root
 	c: Connection
-	assert(connection_init(&c, config, {}, allocator).kind == .None)
+	assert(connection_init(&c, config, {}, allocator) == nil)
 	test_send_start(t, &c, .Client)
 	fields := test_send_fields("CUSTOM", "3")
 	stream, opened := connection_open(&c, fields[:], false)
-	assert(opened.kind == .None)
+	assert(opened == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	source, allocated := owned.allocate(80, allocator)
 	assert(allocated == nil)
 	source.data = source.data[:3]
-	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None && capture.resets == 1)
+	assert(received.error == nil && capture.resets == 1)
 	held, _ := budget.snapshot(root)
 	testing.expect_value(t, held.used.streams, u64(1))
 	send, ok := connection_send_stats(&c)
 	testing.expect(t, ok && send.retained_bytes == 80)
 	flushed := connection_flush(&c, 1)
-	testing.expect(t, flushed.error.kind == .None)
+	testing.expect(t, flushed.error == nil)
 	held, _ = budget.snapshot(root)
 	testing.expect_value(t, held.used.streams, u64(0))
 	send, ok = connection_send_stats(&c)
 	testing.expect(t, ok && send.retained_bytes == 0 && send.retained_chunks == 0)
 	test_send_output(t, &c, &tape)
 	testing.expect_value(t, test_send_data_bytes(&tape, 1), 0)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 	held, _ = budget.snapshot(root)
 	testing.expect_value(t, held.used, budget.Usage{})
 	budget.release_scope(&root)
@@ -1380,50 +1380,50 @@ h2_send_reset_retention :: proc(t: ^testing.T) {
 h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 	for cutoff in ([]u8{0, 1}) {
 		c: Connection
-		assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+		assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 		test_send_start(t, &c, .Client)
 		fields := test_send_fields("CUSTOM", "3")
 		stream, opened := connection_open(&c, fields[:], false)
-		assert(opened.kind == .None)
+		assert(opened == nil)
 		tape: Test_Send_Tape
 		test_send_output(t, &c, &tape)
 		queued, allocation := owned.copy_bounded([]u8{'a', 'b', 'c'}, 3, rt.heap_allocator())
 		assert(allocation == nil)
-		assert(connection_send_data(&c, stream, &queued, false).kind == .None)
+		assert(connection_send_data(&c, stream, &queued, false) == nil)
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 7, 0, 0, []u8{0, 0, 0, cutoff, 0, 0, 0, 0})
 		capture: Test_Receive_Capture
 		received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-		assert(received.error.kind == .None && capture.goaways == 1 && capture.last_cutoff == u32(cutoff))
+		assert(received.error == nil && capture.goaways == 1 && capture.last_cutoff == u32(cutoff))
 		// Both operations are otherwise valid in accepted-order message state.
 		ending, empty := owned.allocate(0, rt.heap_allocator())
 		assert(empty == nil)
 		denied := connection_send_data(&c, stream, &ending, true)
 
 		if cutoff == 0 {
-			testing.expect(t, denied.kind == .Closed && owned.valid(&ending))
+			testing.expect(t, denied == General_Error.Closed && owned.valid(&ending))
 		} else {
-			testing.expect(t, denied.kind == .None && !owned.valid(&ending))
+			testing.expect(t, denied == nil && !owned.valid(&ending))
 		}
 
 		owned.destroy(&ending)
 		trailers := [1]hpack.Field{{"x-finish", "yes", true}}
 
 		if cutoff == 0 {
-			testing.expect_value(t, connection_send_trailers(&c, stream, trailers[:]).kind, Error_Kind.Closed)
+			testing.expect_value(t, connection_send_trailers(&c, stream, trailers[:]), General_Error.Closed)
 		}
 
 		test_send_drain(t, &c, &tape)
 		testing.expect_value(t, test_send_data_bytes(&tape, stream.stream_id), 0 if cutoff == 0 else 3)
 		retained, ok := connection_send_stats(&c)
 		testing.expect(t, ok && retained.retained_bytes == 0 && retained.retained_chunks == 0)
-		assert(connection_destroy(&c).kind == .None)
+		assert(connection_destroy(&c) == nil)
 	}
 
 	// Client GOAWAY0 refers to server-origin streams; its remote request1
 	// remains eligible for an ordinary Server response.
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Server), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Server), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Server)
 	wire: Test_Receive_Wire
 	block: [128]u8
@@ -1432,12 +1432,12 @@ h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 	test_receive_frame(&wire, 7, 0, 0, []u8{0, 0, 0, 0, 0, 0, 0, 0})
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None && capture.headers == 1 && capture.goaways == 1)
+	assert(received.error == nil && capture.headers == 1 && capture.goaways == 1)
 	stream, found := stream_map_find(&c._state._streams, 1)
 	assert(found)
 	response := [2]hpack.Field{{":status", "200", false}, {"content-length", "0", false}}
-	testing.expect_value(t, connection_send_headers(&c, stream, response[:], true).kind, Error_Kind.None)
-	assert(connection_destroy(&c).kind == .None)
+	testing.expect_value(t, connection_send_headers(&c, stream, response[:], true), nil)
+	assert(connection_destroy(&c) == nil)
 }
 
 // A zero-byte final DATA holds no queue entry: the stream's output is still
@@ -1445,29 +1445,29 @@ h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 @(test)
 send_empty_final_counts_as_pending_output :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client, []u8{0, 4, 0, 0, 0, 1})
 	fields := test_send_fields("CUSTOM", "0")
 	stream, error := connection_open(&c, fields[:], false)
-	assert(error.kind == .None)
+	assert(error == nil)
 	tape: Test_Send_Tape
 	test_send_drain(t, &c, &tape)
 	pending, ok := connection_stream_output_pending(&c, stream)
 	testing.expect(t, ok && !pending, "nothing queued after the head left")
 	source, allocation := owned_send_fixture(0)
 	assert(allocation)
-	assert(connection_send_data(&c, stream, &source, true).kind == .None)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
 	pending, ok = connection_stream_output_pending(&c, stream)
 	testing.expect(t, ok && pending, "the END_STREAM marker is pending before a flush")
 	test_send_drain(t, &c, &tape)
 	pending, ok = connection_stream_output_pending(&c, stream)
 	testing.expect(t, ok && !pending, "nothing pending once the END_STREAM left")
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(private)
 test_control_start :: proc(t: ^testing.T, c: ^Connection, role: Role, config: Config) {
-	assert(connection_init(c, config, {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(c, config, {}, rt.heap_allocator()) == nil)
 	test_send_start(t, c, role)
 	test_local_ack(t, c)
 }
@@ -1478,14 +1478,14 @@ h2_local_settings :: proc(t: ^testing.T) {
 	test_control_start(t, &c, .Client, test_receive_config(.Client))
 	entries := [3]Setting{{.Header_Table_Size, 0}, {Setting_ID(65000), 0xdeadbeef}, {.Header_Table_Size, 128}}
 	first, error := connection_submit_settings(&c, entries[:])
-	assert(error.kind == .None)
+	assert(error == nil)
 
 	for &entry in entries {
 		entry.value = 0
 	}
 
 	observed, observation := connection_barrier_observed(&c, first)
-	testing.expect(t, observation.kind == .None && !observed)
+	testing.expect(t, observation == nil && !observed)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	at := 0
@@ -1500,11 +1500,11 @@ h2_local_settings :: proc(t: ^testing.T) {
 
 	second_entries := [1]Setting{{.Header_Table_Size, 64}}
 	second, error2 := connection_submit_settings(&c, second_entries[:])
-	assert(error2.kind == .None)
+	assert(error2 == nil)
 	test_send_output(t, &c, &tape)
 	before, _ := connection_control_stats(&c)
 	_, full := connection_submit_settings(&c, nil)
-	testing.expect(t, full.kind != .None)
+	testing.expect(t, full != nil)
 	after, _ := connection_control_stats(&c)
 	testing.expect(t, before.last_issued == after.last_issued && after.settings_pending == 2)
 	test_local_ack(t, &c)
@@ -1516,17 +1516,17 @@ h2_local_settings :: proc(t: ^testing.T) {
 		after.advertised.header_table_size == 64,
 	)
 	observed, observation = connection_barrier_observed(&c, first)
-	testing.expect(t, observation.kind == .None && observed)
+	testing.expect(t, observation == nil && observed)
 	observed, observation = connection_barrier_observed(&c, second)
-	testing.expect(t, observation.kind == .None && !observed)
+	testing.expect(t, observation == nil && !observed)
 	test_local_ack(t, &c)
 	after, _ = connection_control_stats(&c)
 	testing.expect(t, after.settings_pending == 0 && after.acknowledged.header_table_size == 64)
 	observed, observation = connection_barrier_observed(&c, second)
-	testing.expect(t, observation.kind == .None && observed)
+	testing.expect(t, observation == nil && observed)
 	checkpoint, seen := connection_peer_checkpoint(&c)
 	testing.expect(t, seen && checkpoint.generation == second.generation)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1543,7 +1543,7 @@ h2_local_settings_rejection :: proc(t: ^testing.T) {
 		}) {
 		values := [1]Setting{entry}
 		_, error := connection_submit_settings(&c, values[:])
-		testing.expect(t, error.kind != .None)
+		testing.expect(t, error != nil)
 		after, _ := connection_control_stats(&c)
 		testing.expect(t, after.last_issued == before.last_issued && after.settings_pending == 0)
 		_, wire := connection_output_front(&c)
@@ -1560,13 +1560,13 @@ h2_local_settings_rejection :: proc(t: ^testing.T) {
 	}
 
 	_, accepted := connection_submit_settings(&c, valid[:])
-	assert(accepted.kind == .None)
+	assert(accepted == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	test_local_ack(t, &c)
 	after, _ := connection_control_stats(&c)
 	testing.expect(t, after.acknowledged.initial_window_size == 0 && after.settings_pending == 0)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1581,7 +1581,7 @@ h2_local_settings_hpack :: proc(t: ^testing.T) {
 		test_control_start(t, &c, .Server, config)
 		values := [2]Setting{{.Header_Table_Size, 0}, {.Header_Table_Size, 128}}
 		_, submitted := connection_submit_settings(&c, values[:])
-		assert(submitted.kind == .None)
+		assert(submitted == nil)
 		tape: Test_Send_Tape
 		test_send_output(t, &c, &tape)
 		block: [128]u8
@@ -1590,7 +1590,7 @@ h2_local_settings_hpack :: proc(t: ^testing.T) {
 		test_receive_frame(&wire, 1, 5, 1, block[:n])
 		capture: Test_Receive_Capture
 		old := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-		assert(old.error.kind == .None && capture.headers == 1)
+		assert(old.error == nil && capture.headers == 1)
 		test_local_ack(t, &c)
 		wire = {}
 		at := 0
@@ -1611,15 +1611,15 @@ h2_local_settings_hpack :: proc(t: ^testing.T) {
 		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 
 		if mode == 2 {
-			testing.expect(t, result.error.kind == .None && capture.headers == 1)
+			testing.expect(t, result.error == nil && capture.headers == 1)
 		} else {
 			testing.expect(
 				t,
-				result.error.scope == .Connection && result.error.code == .Compression_Error && capture.terminals == 1,
+				result.scope == .Connection && result.error == Error_Code.Compression_Error && capture.terminals == 1,
 			)
 		}
 
-		assert(connection_destroy(&c).kind == .None)
+		assert(connection_destroy(&c) == nil)
 	}
 }
 
@@ -1633,7 +1633,7 @@ h2_local_settings_frame_policy :: proc(t: ^testing.T) {
 	test_control_start(t, &c, .Server, config)
 	reduced := [1]Setting{{.Max_Frame_Size, 16384}}
 	_, submitted := connection_submit_settings(&c, reduced[:])
-	assert(submitted.kind == .None)
+	assert(submitted == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	// Independent unknown frame, legal20k under the old acknowledged32768 limit.
@@ -1644,12 +1644,12 @@ h2_local_settings_frame_policy :: proc(t: ^testing.T) {
 	large[3] = 0xfe
 	capture: Test_Receive_Capture
 	old := test_receive_drive(t, &c, &capture, large, 64)
-	testing.expect(t, old.error.kind == .None && capture.terminals == 0)
+	testing.expect(t, old.error == nil && capture.terminals == 0)
 	test_local_ack(t, &c)
 	capture = {}
 	now := test_receive_drive(t, &c, &capture, large, 64)
-	testing.expect(t, now.error.scope == .Connection && now.error.code == .Frame_Size_Error && capture.terminals == 1)
-	assert(connection_destroy(&c).kind == .None)
+	testing.expect(t, now.scope == .Connection && now.error == Error_Code.Frame_Size_Error && capture.terminals == 1)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1666,10 +1666,10 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	}
 
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None && capture.data == 1)
+	assert(received.error == nil && capture.data == 1)
 	values := [1]Setting{{.Initial_Window_Size, 0}}
 	barrier, submitted := connection_submit_settings(&c, values[:])
-	assert(submitted.kind == .None)
+	assert(submitted == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	// Credit returns in batches of half a window: as if earlier DATA had been
@@ -1677,13 +1677,13 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	// so they complete it and its WINDOW_UPDATE is due at once.
 	batch := control_credit_threshold(control_connection_window(c._state))
 	c._state._inbound._receive_held = batch - 3
-	assert(connection_read_advance(&c, capture.data_stream, 3).kind == .None)
+	assert(connection_read_advance(&c, capture.data_stream, 3) == nil)
 	held: Output_View
 	has_held := false
 
 	for _ in 0 ..< 128 {
 		result := connection_feed(&c, nil, 1)
-		assert(result.error.kind == .None)
+		assert(result.error == nil)
 		view, ready := connection_output_front(&c)
 
 		if ready {
@@ -1705,7 +1705,7 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 
 	for _ in 0 ..< 512 {
 		result := connection_feed(&c, ack.bytes[at:ack.n], 1)
-		assert(result.error.kind == .None)
+		assert(result.error == nil)
 		at += result.consumed
 		state, _ := connection_control_stats(&c)
 
@@ -1727,13 +1727,13 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	assert(found)
 	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(-3))
 	observed, checked := connection_barrier_observed(&c, barrier)
-	testing.expect(t, checked.kind == .None && observed)
+	testing.expect(t, checked == nil && observed)
 	// Record and accept the held connection WU only after receiving the ACK.
 	tape.n += copy(tape.bytes[tape.n:], held.bytes)
-	assert(connection_output_advance(&c, held.token, len(held.bytes)).kind == .None)
+	assert(connection_output_advance(&c, held.token, len(held.bytes)) == nil)
 	more: Test_Receive_Capture
 	finished := test_receive_drive(t, &c, &more, nil)
-	assert(finished.error.kind == .None)
+	assert(finished.error == nil)
 	tape.n += copy(tape.bytes[tape.n:], more.output[:more.output_n])
 	credits: Test_Receive_Capture
 	credits.output_n = copy(credits.output[:], tape.bytes[:tape.n])
@@ -1741,8 +1741,8 @@ h2_local_settings_split_credit :: proc(t: ^testing.T) {
 	// The stream's window is 0 now, so its threshold is one octet.
 	testing.expect_value(t, test_receive_window_total(&credits, .Server, 1), u64(3))
 	testing.expect_value(t, c._state._runtime[handle.slot]._receive_window, i64(0))
-	testing.expect(t, connection_read_advance(&c, capture.data_stream, 1).kind != .None)
-	assert(connection_destroy(&c).kind == .None)
+	testing.expect(t, connection_read_advance(&c, capture.data_stream, 1) != nil)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1756,7 +1756,7 @@ h2_local_settings_concurrency :: proc(t: ^testing.T) {
 	test_control_start(t, &c, .Server, config)
 	values := [1]Setting{{.Max_Concurrent_Streams, 1}}
 	_, submitted := connection_submit_settings(&c, values[:])
-	assert(submitted.kind == .None)
+	assert(submitted == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	block: [128]u8
@@ -1766,7 +1766,7 @@ h2_local_settings_concurrency :: proc(t: ^testing.T) {
 	test_receive_frame(&wire, 1, 5, 3, block[:n])
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	assert(received.error.kind == .None && capture.headers == 2 && capture.resets == 0)
+	assert(received.error == nil && capture.headers == 2 && capture.resets == 0)
 	test_local_ack(t, &c)
 	wire = {}
 	test_receive_frame(&wire, 1, 5, 5, block[:n])
@@ -1774,7 +1774,7 @@ h2_local_settings_concurrency :: proc(t: ^testing.T) {
 	received = test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	testing.expect(
 		t,
-		received.error.kind == .None &&
+		received.error == nil &&
 		capture.headers == 0 &&
 		capture.resets == 1 &&
 		capture.last_reset == .Refused_Stream,
@@ -1787,7 +1787,7 @@ h2_local_settings_concurrency :: proc(t: ^testing.T) {
 	for id in ([]u32{1, 3}) {
 		handle, found := stream_map_find(&c._state._streams, id)
 		assert(found)
-		assert(connection_send_headers(&c, handle, response[:], true).kind == .None)
+		assert(connection_send_headers(&c, handle, response[:], true) == nil)
 		test_send_output(t, &c, &tape)
 	}
 
@@ -1795,8 +1795,8 @@ h2_local_settings_concurrency :: proc(t: ^testing.T) {
 	test_receive_frame(&wire, 1, 5, 7, block[:n])
 	capture = {}
 	received = test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	testing.expect(t, received.error.kind == .None && capture.headers == 1 && capture.resets == 0)
-	assert(connection_destroy(&c).kind == .None)
+	testing.expect(t, received.error == nil && capture.headers == 1 && capture.resets == 0)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1807,7 +1807,7 @@ h2_local_control_generation :: proc(t: ^testing.T) {
 	c._state._output._submission.last_issued = max(u64)
 	_, ping := connection_submit_ping(&c)
 	_, settings := connection_submit_settings(&c, nil)
-	testing.expect(t, ping.kind != .None && settings.kind != .None)
+	testing.expect(t, ping != nil && settings != nil)
 	stats, _ := connection_control_stats(&c)
 	testing.expect(t, stats.last_issued == max(u64) && stats.settings_pending == 0 && stats.pings_pending == 0)
 	_, output := connection_output_front(&c)
@@ -1816,7 +1816,7 @@ h2_local_control_generation :: proc(t: ^testing.T) {
 	c._state._output._group = max(u64)
 	_, ping = connection_submit_ping(&c)
 	_, settings = connection_submit_settings(&c, nil)
-	testing.expect(t, ping.kind != .None && settings.kind != .None)
+	testing.expect(t, ping != nil && settings != nil)
 	stats, _ = connection_control_stats(&c)
 	testing.expect(
 		t,
@@ -1824,7 +1824,7 @@ h2_local_control_generation :: proc(t: ^testing.T) {
 	)
 	_, output = connection_output_front(&c)
 	testing.expect(t, !output)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
 
 @(test)
@@ -1836,7 +1836,7 @@ h2_local_settings_preface_frame_limit :: proc(t: ^testing.T) {
 			limits.frame_payload_bytes = 32768
 			config.limits = limits
 			c: Connection
-			assert(connection_init(&c, config, {}, rt.heap_allocator()).kind == .None)
+			assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
 			// RFC9113 3.4 requires the peer's own preface SETTINGS before its ACK.
 			// It may already have read our initial32768 advertisement. Unknown entries
 			// make a valid18000-byte first SETTINGS without changing any parameter.
@@ -1861,7 +1861,7 @@ h2_local_settings_preface_frame_limit :: proc(t: ^testing.T) {
 			delete(wire, rt.heap_allocator())
 			testing.expect(
 				t,
-				received.error.kind == .None && capture.settings == 1 && capture.ready == 1 && capture.terminals == 0,
+				received.error == nil && capture.settings == 1 && capture.ready == 1 && capture.terminals == 0,
 			)
 
 			if acknowledge {
@@ -1879,17 +1879,17 @@ h2_local_settings_preface_frame_limit :: proc(t: ^testing.T) {
 			delete(large, rt.heap_allocator())
 
 			if acknowledge {
-				testing.expect(t, result.error.kind == .None && capture.terminals == 0)
+				testing.expect(t, result.error == nil && capture.terminals == 0)
 			} else {
 				testing.expect(
 					t,
-					result.error.scope == .Connection &&
-					result.error.code == .Frame_Size_Error &&
+					result.scope == .Connection &&
+					result.error == Error_Code.Frame_Size_Error &&
 					capture.terminals == 1,
 				)
 			}
 
-			assert(connection_destroy(&c).kind == .None)
+			assert(connection_destroy(&c) == nil)
 		}
 	}
 }

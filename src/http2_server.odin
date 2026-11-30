@@ -459,7 +459,7 @@ h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 		h2_driver_record(d, {kind = .Cancelled})
 		stream_abort(d.stream)
 		if d.engine_ready {
-			_ = http2.connection_abort(&d.engine, {kind = .Closed})
+			_ = http2.connection_abort(&d.engine, http2.General_Error.Closed)
 		}
 	}
 	h2_server_close_all(s)
@@ -789,11 +789,11 @@ h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: 
 		return {kind = .Capacity}
 	}
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
-	if sent.kind == .Limit_Exceeded {
+	if sent == http2.General_Error.Limit_Exceeded {
 		st.dirty = true
 		return {kind = .Pending}
 	}
-	if sent.kind != .None {
+	if sent != nil {
 		return h2_engine_error(sent)
 	}
 	state, created := h2_tunnel_create(d, st.handle, st)
@@ -883,9 +883,9 @@ h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 		return 0, {kind = .Allocation_Failed, allocation_cause = cause}
 	}
 	sent := http2.connection_send_data(&d.engine, state.handle, &chunk, false)
-	if sent.kind != .None {
+	if sent != nil {
 		owned.destroy(&chunk)
-		if sent.kind == .Limit_Exceeded {
+		if sent == http2.General_Error.Limit_Exceeded {
 			state.dirty = true
 			return 0, {kind = .Pending}
 		}
@@ -921,9 +921,9 @@ h2_tunnel_finish :: proc(t: ^H2_Tunnel) -> Error {
 	empty: owned.Chunk
 	empty, _ = owned.copy_bounded(nil, 0, d.allocator)
 	sent := http2.connection_send_data(&d.engine, state.handle, &empty, true)
-	if sent.kind != .None {
+	if sent != nil {
 		owned.destroy(&empty)
-		if sent.kind == .Limit_Exceeded {
+		if sent == http2.General_Error.Limit_Exceeded {
 			state.dirty = true
 			return {kind = .Pending}
 		}
@@ -1258,7 +1258,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 		initial_stream_capacity = min(8, capacity),
 		scope                   = d.scope,
 	}
-	if error := http2.connection_init(&d.engine, engine, config.options, allocator); error.kind != .None {
+	if error := http2.connection_init(&d.engine, engine, config.options, allocator); error != nil {
 		h2_driver_free(d)
 		return h2_engine_error(error)
 	}
@@ -1343,44 +1343,57 @@ h2_scope_streams :: proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams
 	return view.limits.streams, true, true
 }
 
-// The engine error kinds that mean the connection is broken (Saba 706-720).
+// The engine errors that mean the connection is broken (Saba 706-720): the
+// peer's violation, or a call the driver got wrong. A bound reached, a close
+// and a refusal of memory or budget are not.
 @(private)
-h2_driver_fatal :: proc(kind: http2.Error_Kind) -> bool {
-	switch kind {
-	case .None, .Limit_Exceeded, .Allocation_Failed, .Budget_Rejected, .Closed:
-		return false
-	case .Invalid_Config, .Invalid_State, .Invalid_Input, .Destination_Undersized, .Overlapping_Buffers, .Protocol_Violation:
+h2_driver_fatal :: proc(error: http2.Error) -> bool {
+	switch cause in error {
+	case http2.General_Error:
+		switch cause {
+		case .None, .Limit_Exceeded, .Closed:
+			return false
+		case .Invalid_Config, .Invalid_State, .Invalid_Input, .Destination_Undersized, .Overlapping_Buffers:
+			return true
+		}
+	case http2.Error_Code:
 		return true
+	case mem.Allocator_Error, budget.Scope_Error:
+		return false
 	}
 
-	return true
+	return false
 }
 
 @(private)
 h2_engine_error :: proc(error: http2.Error) -> Error {
-	switch error.kind {
-	case .None:
-		return {}
-	case .Allocation_Failed:
-		cause := error.allocation if error.allocation != nil else .Out_Of_Memory
+	switch cause in error {
+	case http2.General_Error:
+		switch cause {
+		case .None:
+			return {}
+		case .Closed:
+			return {kind = .Closed}
+		case .Limit_Exceeded:
+			return {kind = .Capacity}
+		case .Invalid_Config, .Invalid_Input:
+			return {kind = .Invalid_Config}
+		case .Invalid_State:
+			return {kind = .Wrong_Phase}
+		case .Destination_Undersized, .Overlapping_Buffers:
+			return internal_fault()
+		}
+	case http2.Error_Code:
+		return protocol_failed()
+	case mem.Allocator_Error:
 		return {kind = .Allocation_Failed, allocation_cause = cause}
-	case .Closed:
-		return {kind = .Closed}
-	case .Limit_Exceeded, .Budget_Rejected:
+	case budget.Scope_Error:
 		// A bound reached; a budget's refusal keeps its reason in
 		// H2_Failure.budget.
 		return {kind = .Capacity}
-	case .Invalid_Config, .Invalid_Input:
-		return {kind = .Invalid_Config}
-	case .Invalid_State:
-		return {kind = .Wrong_Phase}
-	case .Protocol_Violation:
-		return protocol_failed()
-	case .Destination_Undersized, .Overlapping_Buffers:
-		return internal_fault()
 	}
 
-	return internal_fault()
+	return {}
 }
 
 // The engine's terminal error as the connection's Error: the peer broke the
@@ -1438,7 +1451,7 @@ h2_driver_reap :: proc(d: ^H2_Driver) -> bool {
 		released := false
 		for index in 0 ..< d.reap_count {
 			handle := d.reap[index]
-			if http2.connection_reap(&d.engine, handle).kind == .Invalid_State {
+			if http2.connection_reap(&d.engine, handle) == .Invalid_State {
 				d.reap[kept] = handle
 				kept += 1
 				continue
@@ -1476,7 +1489,7 @@ h2_driver_shutdown :: proc(d: ^H2_Driver) {
 		return
 	}
 	error := http2.connection_shutdown_begin(&d.engine, barrier = false)
-	if error.kind == .None || error.kind == .Closed {
+	if error == nil || error == http2.General_Error.Closed {
 		d.shutdown = true
 	}
 }
@@ -1533,7 +1546,7 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		d.ingress_len -= fed.consumed
 		progress = true
 	}
-	if fed.error.kind != .None && h2_driver_fatal(fed.error.kind) {
+	if fed.error != nil && h2_driver_fatal(fed.error) {
 		d.failed = true
 		d.ingress_len = 0
 		h2_driver_record(d, h2_terminal_error(fed.error))
@@ -1581,7 +1594,7 @@ h2_driver_grow :: proc(d: ^H2_Driver) -> bool {
 	}
 	capacity := min(stats.max_stream_capacity, max(2 * stats.metadata_capacity, 1))
 
-	return http2.connection_reserve_streams(&d.engine, capacity).kind == .None
+	return http2.connection_reserve_streams(&d.engine, capacity) == nil
 }
 
 // Polls the engine's events (Saba h2_pump_events 310-410). A tunnel's DATA,
@@ -1612,7 +1625,7 @@ h2_driver_pump :: proc(d: ^H2_Driver) -> bool {
 			outcome = d.hooks.event(d.hooks.owner, event)
 		}
 		if outcome == .Deferred {
-			if deferred := http2.connection_event_defer(&d.engine, event.token); deferred.kind != .None {
+			if deferred := http2.connection_event_defer(&d.engine, event.token); deferred != nil {
 				d.failed = true
 				h2_driver_record(d, h2_terminal_error(deferred))
 			}
@@ -1676,9 +1689,9 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 	work := u32(d.limits.work_per_feed)
 	flushed := http2.connection_flush(&d.engine, work)
 	life := http2.connection_lifecycle(&d.engine, H2_LIFECYCLE_WORK)
-	if h2_driver_fatal(flushed.error.kind) || h2_driver_fatal(life.error.kind) {
+	if h2_driver_fatal(flushed.error) || h2_driver_fatal(life.error) {
 		d.failed = true
-		h2_driver_record(d, h2_terminal_error(flushed.error if flushed.error.kind != .None else life.error))
+		h2_driver_record(d, h2_terminal_error(flushed.error if flushed.error != nil else life.error))
 	}
 	if flushed.status == .Yield || life.status == .Yield {
 		d.yield = true
@@ -1757,7 +1770,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 			h2_driver_write_lost(d, error)
 			break
 		}
-		if advanced := http2.connection_output_advance(&d.engine, token, n); advanced.kind != .None {
+		if advanced := http2.connection_output_advance(&d.engine, token, n); advanced != nil {
 			d.failed = true
 			h2_driver_record(d, h2_terminal_error(advanced))
 			break
@@ -1869,7 +1882,7 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		} else if deadline_expired(d.runtime, d.settings_deadline) {
 			d.settings_deadline = {}
 			h2_driver_record(d, {kind = .Timeout})
-			if http2.connection_fail(&d.engine, .Settings_Timeout).kind == .None {
+			if http2.connection_fail(&d.engine, .Settings_Timeout) == nil {
 				progress = true
 			}
 		}
@@ -2438,7 +2451,7 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 		limits.body_chunks = max(8, 2 * limits.streams)
 		limits.retained_body_bytes = max(64 * mem.Kilobyte, 2 * limits.streams * limits.frame_payload_bytes)
 	}
-	if http2.limits_validate(limits).kind != .None {
+	if http2.limits_validate(limits) != nil {
 		return result, limits, false
 	}
 	result.limits = limits
@@ -3142,15 +3155,15 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		// 413 with END_STREAM in place of the handler's answer; the branch
 		// above then resets with NO_ERROR while the client still sends.
 		fields, built := h2_response_fields(d.fields, d.names, 413, nil, 0, true, st.request.method)
-		sent := http2.Error{kind = .Invalid_State}
+		sent: http2.Error = .Invalid_State
 		if built {
 			sent = http2.connection_send_headers(&d.engine, st.handle, fields, true)
 		}
-		if sent.kind == .Limit_Exceeded {
+		if sent == http2.General_Error.Limit_Exceeded {
 			d.yield = true
 			return false
 		}
-		if sent.kind != .None {
+		if sent != nil {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
 			h2_server_close(s, st, true)
 			return true
@@ -3188,11 +3201,11 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return true
 		}
 		sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
-		if sent.kind == .Limit_Exceeded {
+		if sent == http2.General_Error.Limit_Exceeded {
 			d.yield = true
 			return false
 		}
-		if sent.kind != .None {
+		if sent != nil {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
 			h2_server_close(s, st, true)
 			return true
@@ -3220,9 +3233,9 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		// reset though its response arrived.
 		last := x.state == .Finishing && len(st.response_trailers) == 0 && st.sent + i64(amount) == x.produced_bytes
 		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, last)
-		if sent.kind != .None {
+		if sent != nil {
 			owned.destroy(&chunk)
-			if sent.kind == .Limit_Exceeded {
+			if sent == http2.General_Error.Limit_Exceeded {
 				d.yield = true
 				refused^ = true
 				return false
@@ -3266,11 +3279,11 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return true
 		}
 		sent := http2.connection_send_trailers(&d.engine, st.handle, fields)
-		if sent.kind == .Limit_Exceeded {
+		if sent == http2.General_Error.Limit_Exceeded {
 			d.yield = true
 			return false
 		}
-		if sent.kind != .None {
+		if sent != nil {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
 			h2_server_close(s, st, true)
 			return true
@@ -3280,9 +3293,9 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		empty: owned.Chunk
 		empty, _ = owned.copy_bounded(nil, 0, d.allocator)
 		sent := http2.connection_send_data(&d.engine, st.handle, &empty, true)
-		if sent.kind != .None {
+		if sent != nil {
 			owned.destroy(&empty)
-			if sent.kind == .Limit_Exceeded {
+			if sent == http2.General_Error.Limit_Exceeded {
 				d.yield = true
 				refused^ = true
 				return false

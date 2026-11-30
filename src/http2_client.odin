@@ -419,7 +419,7 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 			}
 		}
 		if d.engine_ready {
-			_ = http2.connection_abort(&d.engine, {kind = .Closed})
+			_ = http2.connection_abort(&d.engine, http2.General_Error.Closed)
 		}
 	}
 
@@ -620,9 +620,9 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 		return 0, {kind = .Allocation_Failed, allocation_cause = cause}
 	}
 	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, false)
-	if sent.kind != .None {
+	if sent != nil {
 		owned.destroy(&chunk)
-		if sent.kind == .Limit_Exceeded {
+		if sent == http2.General_Error.Limit_Exceeded {
 			return 0, {kind = .Pending}
 		}
 		return 0, h2_engine_error(sent)
@@ -1033,7 +1033,7 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 	} else if managed && streams < u64(limits.streams) {
 		limits.streams = int(streams)
 	}
-	if limits.streams < 1 || http2.limits_validate(limits).kind != .None {
+	if limits.streams < 1 || http2.limits_validate(limits) != nil {
 		return result, limits, false
 	}
 	result.limits = limits
@@ -1177,20 +1177,17 @@ h2_client_open :: proc(
 	handle, opened := http2.connection_open(&d.engine, fields, end_stream)
 	// The engine refuses a stream once its metadata slots are taken; it
 	// starts with 8 of them.
-	if opened.kind == .Limit_Exceeded && h2_driver_grow(d) {
+	if opened == http2.General_Error.Limit_Exceeded && h2_driver_grow(d) {
 		handle, opened = http2.connection_open(&d.engine, fields, end_stream)
 	}
-	#partial switch opened.kind {
-	case .None:
-	case .Limit_Exceeded:
+	if opened == http2.General_Error.Limit_Exceeded {
 		if busy {
 			c._open_blocked = true
 			return {kind = .Pending}
 		}
 		return {kind = .Capacity}
-	case .Closed:
-		return {kind = .Closed}
-	case:
+	}
+	if opened != nil {
 		return h2_engine_error(opened)
 	}
 	x^ = {
@@ -1544,19 +1541,19 @@ h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header)
 			return {kind = .Capacity}
 		}
 		sent := http2.connection_send_trailers(&d.engine, x._handle, fields)
-		if sent.kind == .Limit_Exceeded {
+		if sent == http2.General_Error.Limit_Exceeded {
 			return {kind = .Pending}
 		}
-		if sent.kind != .None {
+		if sent != nil {
 			return h2_engine_error(sent)
 		}
 	} else {
 		empty: owned.Chunk
 		empty, _ = owned.copy_bounded(nil, 0, d.allocator)
 		sent := http2.connection_send_data(&d.engine, x._handle, &empty, true)
-		if sent.kind != .None {
+		if sent != nil {
 			owned.destroy(&empty)
-			if sent.kind == .Limit_Exceeded {
+			if sent == http2.General_Error.Limit_Exceeded {
 				return {kind = .Pending}
 			}
 			return h2_engine_error(sent)

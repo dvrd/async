@@ -2,6 +2,7 @@ package http2
 
 import "core:bytes"
 import "core:mem"
+import "shared:async/budget"
 import "shared:async/owned"
 import "shared:async/http/hpack"
 
@@ -11,12 +12,18 @@ Feed_Result :: struct {
 	status:    Status,
 	reason:    Backpressure_Reason,
 	error:     Error,
+	// Connection when error is why the connection ended (the Terminal_Event
+	// carries the same error); Local when it is this call's own failure and
+	// the connection goes on.
+	scope:     Error_Scope,
 }
 Receive_Step :: struct {
 	work_used:  u32,
 	status:     Status,
 	reason:     Backpressure_Reason,
 	error:      Error,
+	// Whom error ends (Error_Scope).
+	scope:      Error_Scope,
 	stop_input: bool,
 }
 Receive_Phase :: enum {
@@ -80,6 +87,11 @@ Receive_State :: struct {
 	_peer_goaway_seen:                                                                 bool,
 	_peer_goaway_cutoff, _last_processed_remote:                                       u32,
 	_terminal:                                                                         Error,
+	// The GOAWAY code that goes out for _terminal, and whether _terminal ended
+	// the connection by the receive path (Connection) or by connection_abort
+	// (Local, nothing sent).
+	_terminal_code:                                                                    Error_Code,
+	_terminal_scope:                                                                   Error_Scope,
 	_goaway_pending, _terminal_event_pending:                                          bool,
 	_unproductive_left:                                                                int,
 	_completed_seen:                                                                   u64,
@@ -90,7 +102,7 @@ Receive_State :: struct {
 inbound_init :: proc(s: ^Connection_State) -> Error {
 	storage, error := connection_bytes(s, s._config.limits.frame_payload_bytes, align_of(u8))
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
@@ -131,11 +143,11 @@ inbound_destroy :: proc(s: ^Connection_State) {
 // count octets and finite metadata/HPACK operations, not byte-linear CPU time.
 connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result {
 	if !connection_valid(c) || c._busy {
-		return {error = {kind = .Invalid_State}}
+		return {error = .Invalid_State}
 	}
 
 	if work > MAX_LOCAL_ITEMS || len(src) > 0 && raw_data(src) == nil {
-		return {error = {kind = .Invalid_Input}}
+		return {error = .Invalid_Input}
 	}
 
 	s := c._state
@@ -148,7 +160,7 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 		   src,
 		   mem.byte_slice(raw_data(s._output._entries), len(s._output._entries) * size_of(Output_Entry)),
 	   ) {
-		return {error = {kind = .Overlapping_Buffers}}
+		return {error = .Overlapping_Buffers}
 	}
 
 	budget := work
@@ -161,7 +173,7 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 	result := receive_feed(s, src, budget)
 	// Idle inbound polls cannot restart an unfinished bounded sender sweep.
 	// Real bytes/control/window work and terminal transitions are sender wakes.
-	if result.consumed > 0 || result.work_used > 0 || result.error.kind != .None {
+	if result.consumed > 0 || result.work_used > 0 || result.error != nil {
 		s._send.wake = true
 	}
 
@@ -257,11 +269,11 @@ connection_receive_progress :: proc(c: ^Connection) -> (Receive_Progress, bool) 
 // receive or read (connection_feed, connection_read_advance and the like).
 connection_read_view :: proc(c: ^Connection, handle: Stream_Handle) -> ([]u8, Error) {
 	if !connection_valid(c) || c._busy {
-		return nil, {kind = .Invalid_State}
+		return nil, .Invalid_State
 	}
 	runtime := receive_runtime(c._state, handle)
 	if runtime == nil {
-		return nil, {kind = .Invalid_Input}
+		return nil, .Invalid_Input
 	}
 	return receive_buffer_front(&runtime._receive_buffer), {}
 }
@@ -270,15 +282,15 @@ connection_read_view :: proc(c: ^Connection, handle: Stream_Handle) -> ([]u8, Er
 // their credit returned.
 connection_read_advance :: proc(c: ^Connection, handle: Stream_Handle, octets: int) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	s := c._state
 	runtime := receive_runtime(s, handle)
 	if runtime == nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 	if octets < 0 || octets > runtime._receive_buffer._bytes {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 	if octets == 0 {
 		return {}
@@ -293,12 +305,12 @@ connection_read_advance :: proc(c: ^Connection, handle: Stream_Handle, octets: i
 // stream holds none.
 connection_read :: proc(c: ^Connection, handle: Stream_Handle, buffer: []u8) -> (int, Error) {
 	if !connection_valid(c) || c._busy {
-		return 0, {kind = .Invalid_State}
+		return 0, .Invalid_State
 	}
 	s := c._state
 	runtime := receive_runtime(s, handle)
 	if runtime == nil {
-		return 0, {kind = .Invalid_Input}
+		return 0, .Invalid_Input
 	}
 	read := 0
 	for read < len(buffer) {
@@ -322,14 +334,18 @@ connection_read :: proc(c: ^Connection, handle: Stream_Handle, buffer: []u8) -> 
 // reading); the engine drops a reset stream's octets itself.
 connection_read_drop :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 	s := c._state
 	runtime := receive_runtime(s, handle)
 	if runtime == nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
-	return receive_buffer_drop(s, runtime)
+	// The caller is the application, not the receive path: an engine fault
+	// (Internal_Error) comes back as the error alone.
+	error, _ := receive_buffer_drop(s, runtime)
+
+	return error
 }
 
 // The stream's receive window now: SETTINGS_INITIAL_WINDOW_SIZE plus what
@@ -388,12 +404,12 @@ receive_grown_largest :: proc(s: ^Connection_State) -> i64 {
 // Drops a stream's unread octets: the connection's credit for them comes
 // back (Connection_Discard), the stream's does not.
 @(private)
-receive_buffer_drop :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Error {
+receive_buffer_drop :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> (Error, Error_Scope) {
 	unread := receive_buffer_clear(s, &runtime._receive_buffer)
 	if unread > 0 {
 		return control_discard_credit(s, u32(unread))
 	}
-	return {}
+	return {}, .Local
 }
 
 receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result {
@@ -414,7 +430,7 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 		if r._phase == .Terminal {
 			step := receive_terminal_step(s)
 			result.work_used += step.work_used
-			result.status, result.reason, result.error = step.status, step.reason, r._terminal
+			result.status, result.reason, result.error, result.scope = step.status, step.reason, r._terminal, r._terminal_scope
 			return result
 		}
 
@@ -422,8 +438,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			step := control_settings_step(s, remaining)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				receive_terminal(s, step.error)
+			if step.error != nil {
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -446,8 +462,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			step := lifecycle_step(s, remaining)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				result.error = step.error
+			if step.error != nil {
+				result.error, result.scope = step.error, step.scope
 				return result
 			}
 
@@ -483,8 +499,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 		   !credit_blocked {
 			step := control_credit_step(s, remaining)
 			result.work_used += step.work_used
-			if step.error.kind != .None {
-				receive_terminal(s, step.error)
+			if step.error != nil {
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 			if step.status == .Backpressure {
@@ -551,9 +567,9 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 
 				header, decoded := frame_header_decode(r._header_bytes[:], frame_limit)
 
-				if decoded.error.kind != .None {
-					if decoded.error.scope != .Stream {
-						receive_terminal(s, decoded.error)
+				if decoded.error != nil {
+					if decoded.scope != .Stream {
+						receive_terminal(s, decoded.error, decoded.scope)
 						continue
 					}
 
@@ -570,8 +586,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 
 				r._header = header
 
-				if error := continuation_frame_gate(&r._block, header); error.kind != .None {
-					receive_terminal(s, error)
+				if error, scope := continuation_frame_gate(&r._block, header); error != nil {
+					receive_terminal(s, error, scope)
 					continue
 				}
 
@@ -601,7 +617,7 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 
 			amount := min(len(src) - result.consumed, int(r._header.length) - r._payload_at, int(remaining))
 			// Unknown extension payload and an already rejected PRIORITY need no copy.
-			if u8(r._header.kind) <= u8(Frame_Type.Continuation) && r._frame_error.kind == .None {
+			if u8(r._header.kind) <= u8(Frame_Type.Continuation) && r._frame_error == nil {
 				copy(r._scratch[r._payload_at:], src[result.consumed:result.consumed + amount])
 			}
 
@@ -616,8 +632,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			step := receive_dispatch(s)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				if step.error.scope == .Stream {
+			if step.error != nil {
+				if step.scope == .Stream {
 					if receive_unproductive_spend(s) {
 						receive_terminal(s, flow_peer_error(.Enhance_Your_Calm, 0))
 						continue
@@ -628,13 +644,12 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					continue
 				}
 
-				if step.error.scope == .Local &&
-				   (step.error.kind == .Allocation_Failed || step.error.kind == .Budget_Rejected) {
-					result.error = step.error
+				if step.scope == .Local && receive_resource_error(step.error) {
+					result.error, result.scope = step.error, step.scope
 					return result
 				}
 
-				receive_terminal(s, step.error)
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -646,8 +661,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			step := continuation_begin(s, &r._header_input)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				receive_terminal(s, step.error)
+			if step.error != nil {
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -665,8 +680,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			r._fragment_at += step.consumed
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				receive_terminal(s, step.error)
+			if step.error != nil {
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -684,8 +699,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			step := continuation_publish(s, remaining)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				receive_terminal(s, step.error)
+			if step.error != nil {
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -706,8 +721,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			step := receive_data_step(s, remaining)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				if step.error.scope == .Stream {
+			if step.error != nil {
+				if step.scope == .Stream {
 					if receive_unproductive_spend(s) {
 						receive_terminal(s, flow_peer_error(.Enhance_Your_Calm, 0))
 						continue
@@ -718,20 +733,19 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					continue
 				}
 
-				if step.error.kind == .Budget_Rejected && step.error.budget == .Closed {
-					closed := step.error
-					closed.scope = .Connection
-					closed.code = .No_Error
-					receive_terminal(s, closed)
+				if step.error == budget.Scope_Error.Closed {
+					// The scope closed: a local cause that ends the
+					// connection without blaming the peer (GOAWAY NO_ERROR).
+					receive_terminal(s, step.error, .Connection)
 					continue
 				}
 
-				if step.error.kind == .Allocation_Failed || step.error.kind == .Budget_Rejected {
-					result.error = step.error
+				if receive_resource_error(step.error) {
+					result.error, result.scope = step.error, step.scope
 					return result
 				}
 
-				receive_terminal(s, step.error)
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -752,8 +766,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 				if valid && state == .Idle {
 					code := Error_Code.Protocol_Error
 
-					if r._header.kind == .Priority && r._frame_error.code != .No_Error {
-						code = r._frame_error.code
+					if own, violation := r._frame_error.(Error_Code); r._header.kind == .Priority && violation {
+						code = own
 					}
 
 					receive_terminal(s, receive_connection_error(code))
@@ -766,8 +780,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 				// ignore.
 				if valid && state == .Closed {
 					if r._header.kind == .Data && r._frame_connection_charged {
-						if error := control_discard_credit(s, r._header.length); error.kind != .None {
-							receive_terminal(s, error)
+						if error, scope := control_discard_credit(s, r._header.length); error != nil {
+							receive_terminal(s, error, scope)
 							continue
 						}
 					}
@@ -777,11 +791,11 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 				}
 			}
 
-			step := receive_stream_failure(s, handle, r._header.stream_id, r._frame_error.code)
+			step := receive_stream_failure(s, handle, r._header.stream_id, r._frame_error.(Error_Code) or_else .No_Error)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				receive_terminal(s, step.error)
+			if step.error != nil {
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -792,8 +806,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 
 			if step.status == .Ready {
 				if r._header.kind == .Data && r._frame_connection_charged {
-					if error := control_discard_credit(s, r._header.length); error.kind != .None {
-						receive_terminal(s, error)
+					if error, scope := control_discard_credit(s, r._header.length); error != nil {
+						receive_terminal(s, error, scope)
 						continue
 					}
 				}
@@ -808,8 +822,8 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 			step := receive_control(s)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				if step.error.scope == .Stream {
+			if step.error != nil {
+				if step.scope == .Stream {
 					if receive_unproductive_spend(s) {
 						receive_terminal(s, flow_peer_error(.Enhance_Your_Calm, 0))
 						continue
@@ -820,7 +834,7 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					continue
 				}
 
-				receive_terminal(s, step.error)
+				receive_terminal(s, step.error, step.scope)
 				continue
 			}
 
@@ -866,10 +880,10 @@ receive_dispatch :: proc(s: ^Connection_State) -> Receive_Step {
 	r := &s._inbound
 	frame := Frame_View{r._header, r._scratch[:int(r._header.length)]}
 
-	if r._frame_error.kind != .None {
+	if r._frame_error != nil {
 		// A frame charged when its header was read is not charged again.
 		if !receive_frame_unproductive(r._header) && receive_unproductive_spend(s) {
-			return {work_used = 1, error = flow_peer_error(.Enhance_Your_Calm, 0)}
+			return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 		}
 
 		r._phase = .Reset
@@ -881,16 +895,16 @@ receive_dispatch :: proc(s: ^Connection_State) -> Receive_Step {
 		return {work_used = 1}
 	}
 
-	if error := frame_payload_validate(frame); error.kind != .None {
-		return {work_used = 1, error = error}
+	if error, scope := frame_payload_validate(frame); error != nil {
+		return {work_used = 1, error = error, scope = scope}
 	}
 
 	switch r._header.kind {
 	case .Headers:
-		payload, _ := headers_payload_decode(frame)
+		payload, _, _ := headers_payload_decode(frame)
 		input, step := receive_headers_input(s, payload.end_stream)
 
-		if step.error.kind != .None || step.status == .Backpressure {
+		if step.error != nil || step.status == .Backpressure {
 			return step
 		}
 
@@ -901,20 +915,20 @@ receive_dispatch :: proc(s: ^Connection_State) -> Receive_Step {
 			// retained for a known stream is given back here.
 			lifecycle_defer_lifetime(s, &input.primary_lifetime)
 			lifecycle_defer_lifetime(s, &input.related_lifetime)
-			return {work_used = 1, error = flow_peer_error(.Enhance_Your_Calm, 0)}
+			return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 		}
 
 		r._header_input = input
 		r._header_input_owned = true
 		receive_fragment_set(r, payload.fragment, payload.end_headers, .Header_Begin)
 	case .Continuation:
-		payload, _ := continuation_payload_decode(frame)
+		payload, _, _ := continuation_payload_decode(frame)
 		receive_fragment_set(r, payload.fragment, payload.end_headers, .Header_Fragment)
 	case .Push_Promise:
-		payload, _ := push_promise_payload_decode(frame)
+		payload, _, _ := push_promise_payload_decode(frame)
 		input, step := promise_receive_input(s, r._header.stream_id, payload.promised_stream_id)
 
-		if step.error.kind != .None || step.status == .Backpressure {
+		if step.error != nil || step.status == .Backpressure {
 			return step
 		}
 
@@ -924,11 +938,11 @@ receive_dispatch :: proc(s: ^Connection_State) -> Receive_Step {
 	case .Data:
 		r._phase = .Data
 	case .Settings:
-		payload, _ := settings_payload_decode(frame)
+		payload, _, _ := settings_payload_decode(frame)
 
 		if payload.ack {
-			if error := control_local_ack_begin(s); error.kind != .None {
-				return {work_used = 1, error = error}
+			if error, scope := control_local_ack_begin(s); error != nil {
+				return {work_used = 1, error = error, scope = scope}
 			}
 
 			return {work_used = 1, status = .Yield}
@@ -939,12 +953,12 @@ receive_dispatch :: proc(s: ^Connection_State) -> Receive_Step {
 			return {status = .Backpressure, reason = .Control}
 		}
 
-		if error := control_settings_begin(s, payload); error.kind != .None {
-			if error.kind == .Limit_Exceeded {
+		if error, scope := control_settings_begin(s, payload); error != nil {
+			if error == General_Error.Limit_Exceeded {
 				return {status = .Backpressure, reason = .Control}
 			}
 
-			return {work_used = 1, error = error}
+			return {work_used = 1, error = error, scope = scope}
 		}
 
 		r._first_settings_seen = true
@@ -979,14 +993,14 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		}
 
 		if s._config.role != .Server {
-			return {}, {work_used = 1, error = receive_connection_error(.Protocol_Error)}
+			return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
 		}
 
 		stats, _ := stream_map_stats(&s._streams)
 		// Peer ID rules precede local metadata availability. No legal growth can
 		// make an even client-origin ID or reused peer ID acceptable.
 		if id & 1 == 0 || id <= stats.last_remote_id {
-			return {}, {work_used = 1, error = receive_connection_error(.Protocol_Error)}
+			return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
 		}
 
 		if !lifecycle_remote_open_allowed(s, id) {
@@ -1011,11 +1025,11 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 			return {}, {status = .Backpressure, reason = .Metadata}
 		}
 
-		created, error := stream_map_remote(&s._streams, id, false, false)
+		created, error, scope := stream_map_remote(&s._streams, id, false, false)
 
-		if error.kind != .None {
-			if error.scope == .Connection {
-				return {}, {work_used = 1, error = error}
+		if error != nil {
+			if scope == .Connection {
+				return {}, {work_used = 1, error = error, scope = scope}
 			}
 
 			input.disposition = .Decode_And_Discard
@@ -1035,14 +1049,11 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		runtime._receive_message, _ = message_init(.Request, "", .Receive)
 		lifetime, witness, admission := stream_lifetime_create_tracked(&s._resources, true)
 
-		if admission.kind != .None {
-			if admission.kind == .Budget_Rejected && admission.budget == .Closed {
+		if admission != nil {
+			if admission == budget.Scope_Error.Closed {
 				// Scope closure is a permanent local cause ending this connection, not a
-				// peer protocol violation or a retryable capacity wait.
-				closed := admission
-				closed.scope = .Connection
-				closed.code = .No_Error
-				return {}, {work_used = 1, error = closed}
+				// peer protocol violation or a retryable capacity wait: GOAWAY NO_ERROR.
+				return {}, {work_used = 1, error = admission, scope = .Connection}
 			}
 
 			input.stream = handle
@@ -1060,7 +1071,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 	input.runtime = receive_runtime(s, handle)
 	retained, failure := stream_lifetime_retain(input.runtime._lifetime)
 
-	if failure.kind != .None {
+	if failure != nil {
 		return {}, {work_used = 1, error = failure}
 	}
 
@@ -1074,18 +1085,17 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		return input, {}
 	}
 
-	transition, error := stream_transition(info.state, .Receive_Headers, end_stream, info.close_reason, info.grace)
+	transition, error, scope := stream_transition(info.state, .Receive_Headers, end_stream, info.close_reason, info.grace)
 
-	if error.kind != .None {
-		if error.scope == .Stream {
+	if error != nil {
+		if scope == .Stream {
 			input.disposition = .Decode_And_Discard
-			input.refusal = error.code
+			input.refusal = error.(Error_Code) or_else .Stream_Closed
 			return input, {}
 		}
 
 		lifecycle_defer_lifetime(s, &input.primary_lifetime)
-		error.stream_id = id
-		return {}, {work_used = 1, error = error}
+		return {}, {work_used = 1, error = error, scope = scope}
 	}
 
 	input.disposition = transition.disposition
@@ -1096,10 +1106,10 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	r := &s._inbound
 
 	if !r._frame_connection_charged {
-		next, error := flow_receive_consume(r._receive_window, r._header.length, 0)
+		next, error, scope := flow_receive_consume(r._receive_window, r._header.length, 0)
 
-		if error.kind != .None {
-			return {work_used = 1, error = error}
+		if error != nil {
+			return {work_used = 1, error = error, scope = scope}
 		}
 
 		r._receive_window = next
@@ -1120,24 +1130,24 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			if state == .Closed {
 				// DATA for a stream that is gone advances nothing.
 				if receive_unproductive_spend(s) {
-					return {work_used = 1, error = flow_peer_error(.Enhance_Your_Calm, 0)}
+					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 				}
 
 				// The full envelope was charged connection-first above. A refused old
 				// ID has no stream owner/window to charge or resurrect.
-				if error := control_discard_credit(s, r._header.length); error.kind != .None {
-					return {work_used = 1, error = error}
+				if error, scope := control_discard_credit(s, r._header.length); error != nil {
+					return {work_used = 1, error = error, scope = scope}
 				}
 
 				receive_finish_frame(s)
 				return {work_used = 1}
 			}
 
-			return {work_used = 1, error = receive_connection_error(.Protocol_Error)}
+			return {work_used = 1, error = .Protocol_Error, scope = .Connection}
 		}
 
 		info, _ := stream_map_get(&s._streams, handle)
-		transition, error := stream_transition(
+		transition, error, scope := stream_transition(
 			info.state,
 			.Receive_Data,
 			r._header.flags & FLAG_END_STREAM != 0,
@@ -1145,20 +1155,19 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			info.grace,
 		)
 
-		if error.kind != .None {
-			error.stream_id = r._header.stream_id
-			return {work_used = 1, error = error}
+		if error != nil {
+			return {work_used = 1, error = error, scope = scope}
 		}
 
 		if transition.disposition == .Ignore {
 			// Late DATA for a stream this endpoint closed is expected for a moment
 			// and advances nothing however long it keeps coming.
 			if receive_unproductive_spend(s) {
-				return {work_used = 1, error = flow_peer_error(.Enhance_Your_Calm, 0)}
+				return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 			}
 
-			if error = control_discard_credit(s, r._header.length); error.kind != .None {
-				return {work_used = 1, error = error}
+			if error, scope = control_discard_credit(s, r._header.length); error != nil {
+				return {work_used = 1, error = error, scope = scope}
 			}
 
 			receive_finish_frame(s)
@@ -1168,13 +1177,13 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		runtime := receive_runtime(s, handle)
 
 		if runtime == nil {
-			return {work_used = 1, error = receive_connection_error(.Internal_Error)}
+			return {work_used = 1, error = .Internal_Error, scope = .Connection}
 		}
 
-		next, flow_error := flow_receive_consume(runtime._receive_window, r._header.length, r._header.stream_id)
+		next, flow_error, flow_error_scope := flow_receive_consume(runtime._receive_window, r._header.length, r._header.stream_id)
 
-		if flow_error.kind != .None {
-			return {work_used = 1, error = flow_error}
+		if flow_error != nil {
+			return {work_used = 1, error = flow_error, scope = flow_error_scope}
 		}
 
 		runtime._receive_window = next
@@ -1182,19 +1191,18 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		if runtime._receive_held > 0 && control_stream_due(s, runtime) {
 			r._held_sweep = true
 		}
-		payload, _ := data_payload_decode({r._header, r._scratch[:int(r._header.length)]})
+		payload, _, _ := data_payload_decode({r._header, r._scratch[:int(r._header.length)]})
 		message := runtime._receive_message
 
-		if error = message_data(&message, u64(len(payload.data)), payload.end_stream); error.kind != .None {
-			error.stream_id = r._header.stream_id
-			return {work_used = 1, error = error}
+		if error = message_data(&message, u64(len(payload.data)), payload.end_stream); error != nil {
+			return {work_used = 1, error = error, scope = violation_scope(error, .Stream)}
 		}
 
 		runtime._receive_message = message
-		_, state_error := stream_map_step(&s._streams, handle, .Receive_Data, payload.end_stream)
+		_, state_error, state_error_scope := stream_map_step(&s._streams, handle, .Receive_Data, payload.end_stream)
 
-		if state_error.kind != .None {
-			return {work_used = 1, error = state_error}
+		if state_error != nil {
+			return {work_used = 1, error = state_error, scope = state_error_scope}
 		}
 
 		r._selected_handle = handle
@@ -1210,8 +1218,8 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		info, found := stream_map_get(&s._streams, r._selected_handle)
 
 		if found && info.state == .Closed && info.close_reason != .End_Stream {
-			if error := control_discard_credit(s, r._header.length); error.kind != .None {
-				return {work_used = 1, error = error}
+			if error, scope := control_discard_credit(s, r._header.length); error != nil {
+				return {work_used = 1, error = error, scope = scope}
 			}
 
 			handle := r._selected_handle
@@ -1223,12 +1231,12 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 	if len(r._body_data) == 0 {
 		if !r._data_committed {
-			if error := control_padding_credit(s, r._selected_handle, r._header.stream_id, r._body_flow);
-			   error.kind != .None {
-				if error.kind == .Limit_Exceeded {
+			if error, scope := control_padding_credit(s, r._selected_handle, r._header.stream_id, r._body_flow);
+			   error != nil {
+				if error == General_Error.Limit_Exceeded {
 					return {status = .Backpressure, reason = .Control}
 				}
-				return {work_used = 1, error = error}
+				return {work_used = 1, error = error, scope = scope}
 			}
 
 			r._data_committed = true
@@ -1236,7 +1244,7 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			// DATA that is all padding carries nothing and ends nothing, like
 			// an empty frame (which is charged when its header is read).
 			if r._header.length > 0 && r._header.flags & FLAG_END_STREAM == 0 && receive_unproductive_spend(s) {
-				return {work_used = 1, error = flow_peer_error(.Enhance_Your_Calm, 0)}
+				return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 			}
 		}
 
@@ -1260,7 +1268,7 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	runtime := r._selected_runtime
 	buffer := &runtime._receive_buffer
 
-	if error := receive_buffer_reserve(s, buffer, len(r._body_data)); error.kind != .None {
+	if error := receive_buffer_reserve(s, buffer, len(r._body_data)); error != nil {
 		return {work_used = 1, error = error}
 	}
 
@@ -1281,8 +1289,8 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		},
 		runtime._lifetime,
 	)
-	if error.kind != .None {
-		return {work_used = 1, error = receive_connection_error(.Internal_Error)}
+	if error != nil {
+		return {work_used = 1, error = .Internal_Error, scope = .Connection}
 	}
 
 	r._data_committed = true
@@ -1298,7 +1306,7 @@ receive_data_end :: proc(s: ^Connection_State) -> Receive_Step {
 			&s._events,
 			Stream_End_Event{stream = r._selected_handle, wire_stream_id = r._header.stream_id},
 			r._selected_runtime._lifetime,
-		); error.kind != .None {
+		); error != nil {
 			return {status = .Backpressure, reason = .Events}
 		}
 	}
@@ -1318,7 +1326,7 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 	frame := Frame_View{r._header, r._scratch[:int(r._header.length)]}
 	#partial switch r._header.kind {
 	case .Ping:
-		payload, _ := ping_payload_decode(frame)
+		payload, _, _ := ping_payload_decode(frame)
 		if payload.ack {
 			return control_ping_ack(s, payload.opaque)
 		} else {
@@ -1329,8 +1337,8 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			header := r._header
 			header.flags = FLAG_ACK
 
-			if error := control_enqueue_state(s, header, frame.payload); error.kind != .None {
-				if error.kind == .Limit_Exceeded {
+			if error := control_enqueue_state(s, header, frame.payload); error != nil {
+				if error == General_Error.Limit_Exceeded {
 					return {status = .Backpressure, reason = .Control}
 				}
 
@@ -1338,12 +1346,12 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			}
 		}
 	case .Goaway:
-		payload, _ := goaway_payload_decode(frame)
+		payload, _, _ := goaway_payload_decode(frame)
 		cutoff := min(r._peer_goaway_cutoff, payload.last_stream_id)
-		if error := events_enqueue(&s._events, Goaway_Event{cutoff, payload.code}); error.kind != .None {
+		if error := events_enqueue(&s._events, Goaway_Event{cutoff, payload.code}); error != nil {
 			return {status = .Backpressure, reason = .Events}
 		}
-		if error := lifecycle_peer_goaway(s, cutoff, payload.code); error.kind != .None {
+		if error := lifecycle_peer_goaway(s, cutoff, payload.code); error != nil {
 			return {work_used = 1, error = error}
 		}
 		r._peer_goaway_seen = true
@@ -1353,18 +1361,18 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 		if !found {
 			return receive_unknown_stream(s, r._header.stream_id)
 		}
-		payload, _ := rst_stream_payload_decode(frame)
+		payload, _, _ := rst_stream_payload_decode(frame)
 		return lifecycle_receive_reset(s, handle, payload.code)
 	case .Window_Update:
-		payload, error := window_update_payload_decode(frame)
-		if error.kind != .None {
-			return {work_used = 1, error = error}
+		payload, error, scope := window_update_payload_decode(frame)
+		if error != nil {
+			return {work_used = 1, error = error, scope = scope}
 		}
 		if r._header.stream_id == 0 {
-			next, update_error := flow_window_update(r._send_window, payload.increment, 0)
+			next, update_error, update_error_scope := flow_window_update(r._send_window, payload.increment, 0)
 
-			if update_error.kind != .None {
-				return {work_used = 1, error = update_error}
+			if update_error != nil {
+				return {work_used = 1, error = update_error, scope = update_error_scope}
 			}
 
 			r._send_window = next
@@ -1375,10 +1383,10 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 				return receive_unknown_stream(s, r._header.stream_id)
 			}
 
-			disposition, step_error := stream_map_step(&s._streams, handle, .Receive_Window_Update)
+			disposition, step_error, step_error_scope := stream_map_step(&s._streams, handle, .Receive_Window_Update)
 
-			if step_error.kind != .None {
-				return {work_used = 1, error = step_error}
+			if step_error != nil {
+				return {work_used = 1, error = step_error, scope = step_error_scope}
 			}
 
 			if disposition == .Ignore {
@@ -1386,16 +1394,16 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			}
 
 			runtime := receive_runtime(s, handle)
-			next, window_error := flow_window_update(runtime._send_window, payload.increment, r._header.stream_id)
+			next, window_error, window_error_scope := flow_window_update(runtime._send_window, payload.increment, r._header.stream_id)
 
-			if window_error.kind != .None {
-				return {work_used = 1, error = window_error}
+			if window_error != nil {
+				return {work_used = 1, error = window_error, scope = window_error_scope}
 			}
 
 			runtime._send_window = next
 		}
 	case:
-		return {work_used = 1, error = receive_connection_error(.Internal_Error)}
+		return {work_used = 1, error = .Internal_Error, scope = .Connection}
 	}
 
 	return {work_used = 1}
@@ -1408,7 +1416,7 @@ receive_unknown_stream :: proc(s: ^Connection_State, id: u32) -> Receive_Step {
 		return {work_used = 1}
 	}
 
-	return {work_used = 1, error = receive_connection_error(.Protocol_Error)}
+	return {work_used = 1, error = .Protocol_Error, scope = .Connection}
 }
 receive_stream_failure :: proc(
 	s: ^Connection_State,
@@ -1437,8 +1445,8 @@ receive_stream_failure :: proc(
 			info, found := stream_map_get(&s._streams, handle)
 
 			if found && info.state != .Closed {
-				if _, error := stream_map_step(&s._streams, handle, .Send_Reset); error.kind != .None {
-					return {work_used = 1, error = receive_connection_error(.Internal_Error)}
+				if _, error, _ := stream_map_step(&s._streams, handle, .Send_Reset); error != nil {
+					return {work_used = 1, error = .Internal_Error, scope = .Connection}
 				}
 			}
 		}
@@ -1450,8 +1458,8 @@ receive_stream_failure :: proc(
 		payload: [4]u8
 		frame_put_u32(payload[:], 0, u32(code))
 		if error := control_enqueue_state(s, {length = 4, kind = .Rst_Stream, stream_id = wire_id}, payload[:]);
-		   error.kind != .None {
-			if error.kind == .Limit_Exceeded {
+		   error != nil {
+			if error == General_Error.Limit_Exceeded {
 				return {status = .Backpressure, reason = .Control}
 			}
 			return {work_used = 1, error = error}
@@ -1460,7 +1468,7 @@ receive_stream_failure :: proc(
 		reset.queued = true
 		return {work_used = 1, status = .Yield}
 	}
-	if error := events_enqueue(&s._events, Reset_Event{handle, wire_id, code}); error.kind != .None {
+	if error := events_enqueue(&s._events, Reset_Event{handle, wire_id, code}); error != nil {
 		return {status = .Backpressure, reason = .Events}
 	}
 	reset^ = {}
@@ -1584,18 +1592,38 @@ receive_unproductive_settle :: proc(s: ^Connection_State) {
 	room := u64(s._config.limits.unproductive_frames - s._inbound._unproductive_left)
 	s._inbound._unproductive_left += int(min(earned, room))
 }
-receive_connection_error :: proc(code: Error_Code) -> Error {
-	return {kind = .Protocol_Violation, scope = .Connection, code = code}
+receive_connection_error :: proc(code: Error_Code) -> (Error, Error_Scope) {
+	return code, .Connection
 }
-receive_terminal :: proc(s: ^Connection_State, error: Error) {
+// Whether a receive step failed for want of memory or budget: the feed returns
+// such an error to its caller and the connection goes on.
+receive_resource_error :: proc(error: Error) -> bool {
+	#partial switch _ in error {
+	case mem.Allocator_Error, budget.Scope_Error:
+		return true
+	}
+
+	return false
+}
+// Ends the connection, first cause wins. A connection-scoped error goes out
+// with its own code (NO_ERROR when it is a local cause and not an Error_Code);
+// any other error ending the connection is this side's fault: INTERNAL_ERROR.
+receive_terminal :: proc(s: ^Connection_State, error: Error, scope: Error_Scope) {
 	r := &s._inbound
 
-	if r._terminal.kind == .None {
-		r._terminal = error
+	if r._terminal == nil {
+		// connection_fail(.No_Error) ends the connection with no fault to
+		// name: the cause is this side's close.
+		r._terminal = error if error != nil else General_Error.Closed
+		r._terminal_scope = .Connection
+		r._terminal_code = .Internal_Error
 
-		if r._terminal.scope != .Connection {
-			r._terminal.scope = .Connection
-			r._terminal.code = .Internal_Error
+		if scope == .Connection {
+			r._terminal_code = error.(Error_Code) or_else .No_Error
+		} else if _, violation := error.(Error_Code); violation {
+			// A stream's violation that reached here could not be answered
+			// on its stream: what ends the connection is the engine's fault.
+			r._terminal = Error_Code.Internal_Error
 		}
 
 		r._goaway_pending = true
@@ -1613,9 +1641,9 @@ receive_terminal_step :: proc(s: ^Connection_State) -> Receive_Step {
 	if r._goaway_pending {
 		payload: [8]u8
 		frame_put_u32(payload[:], 0, r._last_processed_remote)
-		frame_put_u32(payload[:], 4, u32(r._terminal.code))
+		frame_put_u32(payload[:], 4, u32(r._terminal_code))
 
-		if error := control_enqueue_state(s, {length = 8, kind = .Goaway}, payload[:]); error.kind != .None {
+		if error := control_enqueue_state(s, {length = 8, kind = .Goaway}, payload[:]); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -1624,7 +1652,7 @@ receive_terminal_step :: proc(s: ^Connection_State) -> Receive_Step {
 	}
 
 	if r._terminal_event_pending {
-		if error := events_enqueue(&s._events, Terminal_Event{r._terminal}); error.kind != .None {
+		if error := events_enqueue(&s._events, Terminal_Event{r._terminal, r._terminal_code}); error != nil {
 			return {status = .Backpressure, reason = .Events}
 		}
 
@@ -1684,20 +1712,20 @@ control_init :: proc(output: ^Output_State, capacity, slot_bytes: int, allocator
 	   capacity > MAX_LOCAL_ITEMS ||
 	   slot_bytes < 69 ||
 	   capacity > max(int) / slot_bytes {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	entries, allocation := stream_metadata_allocate(Output_Entry, capacity, allocator)
 
 	if allocation != nil {
-		return {kind = .Allocation_Failed, allocation = allocation}
+		return allocation
 	}
 
 	storage, storage_error := stream_metadata_allocate(u8, capacity * slot_bytes, allocator)
 
 	if storage_error != nil {
 		delete(entries, allocator)
-		return {kind = .Allocation_Failed, allocation = storage_error}
+		return storage_error
 	}
 
 	output^ = {
@@ -1710,7 +1738,7 @@ control_init :: proc(output: ^Output_State, capacity, slot_bytes: int, allocator
 	return {}
 }
 control_initial :: proc(s: ^Connection_State) -> Error {
-	if error := submission_init(s); error.kind != .None {
+	if error := submission_init(s); error != nil {
 		return error
 	}
 
@@ -1742,11 +1770,11 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 
 	n, error := settings_frame_encode(wire[at:], entries[:count])
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
-	if _, error = settings_pending_propose(&s._local_settings, entries[:count], count); error.kind != .None {
+	if _, error = settings_pending_propose(&s._local_settings, entries[:count], count); error != nil {
 		return error
 	}
 
@@ -1956,17 +1984,17 @@ Output_Disposal :: struct {
 // disposed last, in wire order.
 connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	output := &c._state._output
 
 	if !output._borrowed || token != output._token {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if n < 0 || n > output._lent {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	c._state._send.wake = true
@@ -2013,14 +2041,16 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 	   header.kind == .Headers ||
 	   header.kind == .Continuation ||
 	   header.kind == .Push_Promise {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if header.length > s._peer.max_frame_size {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
-	if error := frame_payload_validate({header, payload}); error.kind != .None {
+	// A frame this side built and got wrong is its own bad input, whatever
+	// the receive rules would call it.
+	if error, _ := frame_payload_validate({header, payload}); error != nil {
 		return error
 	}
 
@@ -2028,17 +2058,17 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 	   output._count == len(output._entries) ||
 	   len(payload) > output._slot_bytes - FRAME_HEADER_SIZE ||
 	   output._group == max(u64) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
 	index := (output._head + output._count) % len(output._entries)
 	wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
 	if bytes.alias(mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry)), payload) ||
 	   bytes.alias(wire[:FRAME_HEADER_SIZE + len(payload)], payload) {
-		return {kind = .Overlapping_Buffers}
+		return .Overlapping_Buffers
 	}
 
-	if _, error := frame_header_encode(wire, header); error.kind != .None {
+	if _, error := frame_header_encode(wire, header); error != nil {
 		return error
 	}
 
@@ -2103,15 +2133,15 @@ Settings_Transaction :: struct {
 control_settings_active :: proc(s: ^Connection_State) -> bool {
 	return s._inbound._settings.phase != .Idle
 }
-control_settings_begin :: proc(s: ^Connection_State, payload: Settings_Payload) -> Error {
+control_settings_begin :: proc(s: ^Connection_State, payload: Settings_Payload) -> (Error, Error_Scope) {
 	if control_settings_active(s) || payload.ack || len(payload.wire) % 6 != 0 {
-		return {kind = .Invalid_State}
+		return .Invalid_State, .Local
 	}
 
 	output := &s._output
 
 	if output._reserved != 0 || output._count == len(output._entries) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded, .Local
 	}
 
 	if output._group == max(u64) {
@@ -2130,7 +2160,7 @@ control_settings_begin :: proc(s: ^Connection_State, payload: Settings_Payload) 
 		startup = !s._inbound._ready,
 	}
 
-	return {}
+	return {}, .Local
 }
 control_settings_cancel :: proc(s: ^Connection_State) {
 	if control_settings_active(s) {
@@ -2168,15 +2198,17 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			entry, valid := settings_at(tx.payload, tx.entry_at)
 
 			if !valid {
-				result.error = control_internal_error()
+				result.error, result.scope = control_internal_error()
 				return result
 			}
 
 			one := [1]Setting{entry}
 			next, error := settings_preview(tx.preview.next, tx.sender, one[:], 1)
 
-			if error.kind != .None {
-				result.error = error
+			if error != nil {
+				// A peer's bad SETTINGS value is a connection error (RFC
+				// 9113 section 6.5.2).
+				result.error, result.scope = error, violation_scope(error, .Connection)
 				return result
 			}
 
@@ -2228,13 +2260,17 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 			if tx.phase == .Window_Preflight {
 				if !flow_window_valid(window, 1) || window + tx.preview.min_initial_window_delta < -MAX_WINDOW_SIZE {
-					result.error = control_internal_error()
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 
 				if window + tx.preview.max_initial_window_delta > MAX_WINDOW_SIZE {
-					result.error =
-						control_internal_error() if tx.mode == .Local_ACK else flow_peer_error(.Flow_Control_Error, 0)
+					if tx.mode == .Local_ACK {
+						result.error, result.scope = control_internal_error()
+					} else {
+						result.error, result.scope = flow_peer_error(.Flow_Control_Error, 0)
+					}
+
 					return result
 				}
 
@@ -2243,7 +2279,7 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				if tx.mode == .Local_ACK &&
 				   (window > i64(tx.original.initial_window_size) + runtime._receive_grown ||
 						   window < i64(tx.original.initial_window_size) - MAX_WINDOW_SIZE) {
-					result.error = control_internal_error()
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 			} else {
@@ -2263,22 +2299,22 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				pending := &s._local_settings
 
 				if pending._count == 0 || pending._head != tx.reserved_index {
-					result.error = control_internal_error()
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 
 				if tx.preview.header_table_size_changed {
 					if hpack.decoder_set_allowed(&s._decoder, tx.preview.min_header_table_size) != nil ||
 					   hpack.decoder_set_allowed(&s._decoder, tx.preview.next.header_table_size) != nil {
-						result.error = control_internal_error(); return result
+						result.error, result.scope = control_internal_error(); return result
 					}
 				}
 
 				mark := s._output._submission.settings_marks[pending._head]
 				record, error := settings_pending_ack(pending)
 
-				if error.kind != .None || record != tx.preview {
-					result.error = control_internal_error()
+				if error != nil || record != tx.preview {
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 
@@ -2292,7 +2328,7 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			output := &s._output
 
 			if output._reserved != 1 || (output._head + output._count) % len(output._entries) != tx.reserved_index {
-				result.error = control_internal_error()
+				result.error, result.scope = control_internal_error()
 				return result
 			}
 
@@ -2302,21 +2338,21 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				target := u32(s._config.limits.hpack_table_bytes)
 				if error := hpack.encoder_set_allowed(&s._encoder, min(target, tx.preview.min_header_table_size));
 				   error != nil {
-					result.error = control_internal_error()
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 
 				if error := hpack.encoder_set_allowed(&s._encoder, min(target, tx.preview.next.header_table_size));
 				   error != nil {
-					result.error = control_internal_error()
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 			}
 
 			output._reserved = 0
 
-			if error := control_enqueue_state(s, {kind = .Settings, flags = FLAG_ACK}, nil); error.kind != .None {
-				result.error = control_internal_error()
+			if error := control_enqueue_state(s, {kind = .Settings, flags = FLAG_ACK}, nil); error != nil {
+				result.error, result.scope = control_internal_error()
 				return result
 			}
 
@@ -2328,13 +2364,13 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			if tx.notify_at == 0 {
 				failure = events_enqueue(&s._events, Peer_Settings_Event{settings = tx.preview.next})
 
-				if failure.kind == .None {
+				if failure == nil {
 					tx.notify_at = 1
 				}
 			} else if tx.startup && tx.notify_at == 1 {
 				failure = events_enqueue(&s._events, Ready_Event{})
 
-				if failure.kind == .None {
+				if failure == nil {
 					s._inbound._ready = true
 					tx.notify_at = 2
 				}
@@ -2343,7 +2379,7 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				continue
 			}
 
-			if failure.kind != .None {
+			if failure != nil {
 				result.status = .Backpressure
 				result.reason = .Events
 				return result
@@ -2353,7 +2389,7 @@ control_settings_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 	return result
 }
-control_local_ack_begin :: proc(s: ^Connection_State) -> Error {
+control_local_ack_begin :: proc(s: ^Connection_State) -> (Error, Error_Scope) {
 	if control_settings_active(s) {
 		return control_internal_error()
 	}
@@ -2372,10 +2408,10 @@ control_local_ack_begin :: proc(s: ^Connection_State) -> Error {
 		reserved_index = pending._head,
 	}
 
-	return {}
+	return {}, .Local
 }
 
-control_ping_begin_guard :: proc(s: ^Connection_State) -> Error {
+control_ping_begin_guard :: proc(s: ^Connection_State) -> (Error, Error_Scope) {
 	if control_settings_active(s) {
 		return control_internal_error()
 	}
@@ -2385,7 +2421,7 @@ control_ping_begin_guard :: proc(s: ^Connection_State) -> Error {
 		phase = .Commit,
 	}
 
-	return {}
+	return {}, .Local
 }
 control_ping_end_guard :: proc(s: ^Connection_State) {
 	assert(s._inbound._settings.mode == .Ping_ACK)
@@ -2508,26 +2544,26 @@ control_held_stream :: proc(s: ^Connection_State) -> ^Stream_Runtime {
 
 	return nil
 }
-control_discard_credit :: proc(s: ^Connection_State, octets: u32) -> Error {
+control_discard_credit :: proc(s: ^Connection_State, octets: u32) -> (Error, Error_Scope) {
 	if u64(octets) > max(u64) - s._inbound._discard_credit {
 		return control_internal_error()
 	}
 
 	s._inbound._discard_credit += u64(octets)
 
-	return {}
+	return {}, .Local
 }
 control_padding_credit :: proc(
 	s: ^Connection_State,
 	stream: Stream_Handle,
 	wire_stream_id: u32,
 	octets: u32,
-) -> Error {
+) -> (Error, Error_Scope) {
 	if octets == 0 {
-		return {}
+		return {}, .Local
 	}
 	if s._inbound._credit.phase != .Idle || control_settings_active(s) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded, .Local
 	}
 	if octets > u32(MAX_WINDOW_SIZE) || wire_stream_id == 0 || wire_stream_id != stream.stream_id {
 		return control_internal_error()
@@ -2537,8 +2573,8 @@ control_padding_credit :: proc(
 		return control_internal_error()
 	}
 	lifetime, error := stream_lifetime_retain(runtime._lifetime)
-	if error.kind != .None {
-		return error
+	if error != nil {
+		return error, .Local
 	}
 	s._inbound._credit = {
 		phase          = .Connection_Update,
@@ -2548,7 +2584,7 @@ control_padding_credit :: proc(
 		amount         = octets,
 		lifetime       = lifetime,
 	}
-	return {}
+	return {}, .Local
 }
 control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	result := Receive_Step {
@@ -2620,7 +2656,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			pending := s._inbound._receive_held + i64(tx.amount)
 
 			if s._inbound._receive_window > MAX_WINDOW_SIZE - pending {
-				result.error = control_internal_error()
+				result.error, result.scope = control_internal_error()
 				return result
 			}
 
@@ -2631,7 +2667,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				frame_put_u32(payload[:], 0, u32(pending))
 				error := control_enqueue_state(s, {kind = .Window_Update, length = 4}, payload[:])
 
-				if error.kind != .None {
+				if error != nil {
 					result.status = .Backpressure
 					result.reason = .Control
 					return result
@@ -2651,7 +2687,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				pending := runtime._receive_held + i64(tx.amount)
 
 				if runtime._receive_window > MAX_WINDOW_SIZE - pending {
-					result.error = control_internal_error()
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 
@@ -2661,7 +2697,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				window := receive_stream_window(s, runtime)
 
 				if runtime._receive_window + pending > window {
-					result.error = control_internal_error()
+					result.error, result.scope = control_internal_error()
 					return result
 				}
 
@@ -2677,7 +2713,7 @@ control_credit_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 						payload[:],
 					)
 
-					if error.kind != .None {
+					if error != nil {
 						result.status = .Backpressure
 						result.reason = .Control
 						return result
@@ -2726,8 +2762,8 @@ control_credit_cancel :: proc(s: ^Connection_State) {
 	s._inbound._credit = {}
 	stream_lifetime_release(&lifetime)
 }
-control_internal_error :: proc() -> Error {
-	return {kind = .Protocol_Violation, scope = .Connection, code = .Internal_Error}
+control_internal_error :: proc() -> (Error, Error_Scope) {
+	return Error_Code.Internal_Error, .Connection
 }
 
 Ping_Token :: struct {
@@ -2756,20 +2792,20 @@ Ping_State :: struct {
 }
 ping_init :: proc(p: ^Ping_State, capacity: int, allocator: mem.Allocator) -> Error {
 	if p == nil || capacity < 0 || capacity > MAX_LOCAL_ITEMS {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	records, error := stream_metadata_allocate(Ping_Record, capacity, allocator)
 
 	if error != nil {
-		return {kind = .Allocation_Failed, allocation = error}
+		return error
 	}
 
 	free, free_error := stream_metadata_allocate(u32, capacity, allocator)
 
 	if free_error != nil {
 		delete(records, allocator)
-		return {kind = .Allocation_Failed, allocation = free_error}
+		return free_error
 	}
 
 	index, index_error := stream_metadata_allocate(u32, capacity, allocator)
@@ -2777,7 +2813,7 @@ ping_init :: proc(p: ^Ping_State, capacity: int, allocator: mem.Allocator) -> Er
 	if index_error != nil {
 		delete(free, allocator)
 		delete(records, allocator)
-		return {kind = .Allocation_Failed, allocation = index_error}
+		return index_error
 	}
 
 	for i in 0 ..< capacity {
@@ -2813,7 +2849,7 @@ ping_destroy :: proc(p: ^Ping_State) {
 
 connection_submit_ping :: proc(c: ^Connection) -> (Ping_Token, Error) {
 	if !connection_valid(c) || c._busy {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	c._busy = true
@@ -2827,31 +2863,31 @@ connection_submit_ping :: proc(c: ^Connection) -> (Ping_Token, Error) {
 // recursive pumping or allocator call occurs in this commit path.
 control_submit_ping_state :: proc(s: ^Connection_State, priority: bool = false) -> (Ping_Token, Error) {
 	if s == nil || s._output._submission.owner_id == 0 || s._output._submission.owner_id != s._streams._owner_id {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
-	if s._inbound._terminal.kind != .None {
-		return {}, {kind = .Closed}
+	if s._inbound._terminal != nil {
+		return {}, General_Error.Closed
 	}
 
 	if output_control_pending(s, !priority) {
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 
 	if s._output._count == len(s._output._entries) || s._output._group == max(u64) {
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 
 	generation, error := control_issue_preflight(s)
 
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 
 	p := &s._output._submission.ping
 
 	if p._ack_active || p._free_count == 0 {
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 
 	opaque: [8]u8
@@ -2862,7 +2898,7 @@ control_submit_ping_state :: proc(s: ^Connection_State, priority: bool = false) 
 
 	error = control_enqueue_state(s, {kind = .Ping, length = 8}, opaque[:])
 
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 
@@ -2881,7 +2917,7 @@ control_submit_ping_state :: proc(s: ^Connection_State, priority: bool = false) 
 }
 connection_ping_status :: proc(c: ^Connection, token: Ping_Token) -> (Ping_Status, Error) {
 	if !connection_valid(c) || c._busy {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	state := &c._state._output._submission
@@ -2889,13 +2925,13 @@ connection_ping_status :: proc(c: ^Connection, token: Ping_Token) -> (Ping_Statu
 	if token.barrier.owner_id != state.owner_id ||
 	   token.barrier.generation == 0 ||
 	   u64(token.slot) >= u64(len(p._records)) {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 
 	record := p._records[token.slot]
 
 	if record.generation != token.barrier.generation || record.opaque != token.opaque {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 
 	return .Pending if record.pending else .Acknowledged, {}
@@ -2905,16 +2941,16 @@ connection_ping_status :: proc(c: ^Connection, token: Ping_Token) -> (Ping_Statu
 // transaction guard prevents another event producer from using this tail;
 // consumers may pop earlier events without changing the reserved logical tail.
 control_ping_ack :: proc(s: ^Connection_State, opaque: [8]u8) -> Receive_Step {
-	if _, error := events_enqueue_index(&s._events); error.kind != .None {
-		if error.kind == .Limit_Exceeded {
+	if _, error := events_enqueue_index(&s._events); error != nil {
+		if error == General_Error.Limit_Exceeded {
 			return {status = .Backpressure, reason = .Events}
 		}
 
-		return {work_used = 1, error = control_internal_error()}
+		return {work_used = 1, error = .Internal_Error, scope = .Connection}
 	}
 
-	if error := control_ping_begin_guard(s); error.kind != .None {
-		return {work_used = 1, error = error}
+	if error, scope := control_ping_begin_guard(s); error != nil {
+		return {work_used = 1, error = error, scope = scope}
 	}
 
 	p := &s._output._submission.ping
@@ -2977,7 +3013,7 @@ control_ping_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		// Event tail and generation were preflighted before the guarded pass.
 		error := events_enqueue(&s._events, Ping_Ack_Event{p._ack_opaque})
-		assert(error.kind == .None)
+		assert(error == nil)
 
 		if p._ack_matched {
 			record := &p._records[p._ack_slot]

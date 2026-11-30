@@ -33,24 +33,24 @@ h2_connection_ownership :: proc(t: ^testing.T) {
 	config.scope = root
 	connection: Connection
 	assert(
-		connection_init(&connection, config, {max_stream_capacity = 64, header_sections = 1}, allocator).kind == .None,
+		connection_init(&connection, config, {max_stream_capacity = 64, header_sections = 1}, allocator) == nil,
 	)
 	view, _ := budget.snapshot(root)
 	testing.expect(t, view.used.bytes > 0 && view.used.streams == 0)
 	// Metadata growth preserves stream admission, caller output and owner identity.
 	cell := connection._state._runtime[0]
 	queue := &cell._send_queue
-	assert(connection_reserve_streams(&connection, 64).kind == .None)
+	assert(connection_reserve_streams(&connection, 64) == nil)
 	testing.expect(t, connection._state._runtime[0] == cell && &cell._send_queue == queue && queue._self == queue)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(0))
-	testing.expect(t, connection_reserve_streams(&connection, 65).kind != .None)
+	testing.expect(t, connection_reserve_streams(&connection, 65) != nil)
 	copy_owner := connection
-	testing.expect(t, connection_destroy(&copy_owner).kind != .None)
+	testing.expect(t, connection_destroy(&copy_owner) != nil)
 	stats, valid := connection_stats(&connection)
 	testing.expect(t, valid)
 	_ = stats
-	assert(connection_destroy(&connection).kind == .None)
+	assert(connection_destroy(&connection) == nil)
 	view, _ = budget.snapshot(root)
 	testing.expect_value(t, view.used, budget.Usage{})
 	testing.expect_value(t, track.current_memory_allocated, baseline)
@@ -66,7 +66,7 @@ h2_initial_encoder_peer_limit :: proc(t: ^testing.T) {
 	limits.hpack_table_bytes = 8192
 	config.limits = limits
 	connection: Connection
-	assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&connection, config, {header_sections = 1}, rt.heap_allocator()) == nil)
 	// Local advertised receive capacity cannot enlarge the peer's default4096
 	// encoder allowance before any peer SETTINGS has arrived.
 	wire: [32]u8
@@ -78,7 +78,7 @@ h2_initial_encoder_peer_limit :: proc(t: ^testing.T) {
 	result := hpack.decoder_feed(&connection._state._decoder, wire[:count], true, 128)
 	testing.expect_value(t, result.status, .Ready)
 	hpack.section_destroy(&section)
-	assert(connection_destroy(&connection).kind == .None)
+	assert(connection_destroy(&connection) == nil)
 }
 
 @(test)
@@ -92,11 +92,11 @@ h2_connection_bootstrap :: proc(t: ^testing.T) {
 	// refusing bootstrap cannot construct a fabricated zero compression state.
 	testing.expect(
 		t,
-		connection_init(&connection, config, {bootstrap_hpack_bytes = 0}, rt.heap_allocator()).kind != .None,
+		connection_init(&connection, config, {bootstrap_hpack_bytes = 0}, rt.heap_allocator()) != nil,
 	)
 	assert(
-		connection_init(&connection, config, {enable_push = false, header_sections = 1}, rt.heap_allocator()).kind ==
-		.None,
+		connection_init(&connection, config, {enable_push = false, header_sections = 1}, rt.heap_allocator()) ==
+		nil,
 	)
 	stats, valid := connection_stats(&connection)
 	testing.expect(t, valid && stats.hpack_table_target == 0 && stats.protocol_table_capacity == 4096)
@@ -110,15 +110,15 @@ h2_connection_bootstrap :: proc(t: ^testing.T) {
 		testing.expect_value(t, byte, expected[i])
 	}
 
-	assert(connection_output_advance(&connection, view.token, 0).kind == .None)
-	assert(connection_destroy(&connection).kind == .None)
+	assert(connection_output_advance(&connection, view.token, 0) == nil)
+	assert(connection_destroy(&connection) == nil)
 	server := connection_fixture_config(.Server)
-	testing.expect(t, connection_init(&connection, server, {enable_push = true}, rt.heap_allocator()).kind != .None)
-	testing.expect(t, connection_init(&connection, server, {header_sections = 0}, rt.heap_allocator()).kind != .None)
+	testing.expect(t, connection_init(&connection, server, {enable_push = true}, rt.heap_allocator()) != nil)
+	testing.expect(t, connection_init(&connection, server, {header_sections = 0}, rt.heap_allocator()) != nil)
 	server.initial_stream_capacity = 0
-	assert(connection_init(&connection, server, {max_stream_capacity = 0}, rt.heap_allocator()).kind == .None)
-	testing.expect(t, connection_reserve_streams(&connection, 1).kind != .None)
-	assert(connection_destroy(&connection).kind == .None)
+	assert(connection_init(&connection, server, {max_stream_capacity = 0}, rt.heap_allocator()) == nil)
+	testing.expect(t, connection_reserve_streams(&connection, 1) != nil)
+	assert(connection_destroy(&connection) == nil)
 }
 
 Connection_Fault :: struct {
@@ -226,12 +226,12 @@ h2_connection_failure_rollback :: proc(t: ^testing.T) {
 
 	connection: Connection
 	assert(
-		connection_init(&connection, config, {header_sections = 1}, {connection_fault_allocator, &fault}).kind ==
-		.None,
+		connection_init(&connection, config, {header_sections = 1}, {connection_fault_allocator, &fault}) ==
+		nil,
 	)
 	points := fault.allocations
 	testing.expect(t, points > 0)
-	assert(connection_destroy(&connection).kind == .None)
+	assert(connection_destroy(&connection) == nil)
 	testing.expect_value(t, track.current_memory_allocated, baseline)
 
 	for variant in 0 ..= 4 {
@@ -243,7 +243,7 @@ h2_connection_failure_rollback :: proc(t: ^testing.T) {
 			}
 
 			error := connection_init(&connection, config, {header_sections = 1}, {connection_fault_allocator, &fault})
-			testing.expect(t, error.kind != .None)
+			testing.expect(t, error != nil)
 			_, published := connection_stats(&connection)
 			testing.expect(t, !published)
 			testing.expect_value(t, track.current_memory_allocated, baseline)
@@ -258,10 +258,10 @@ h2_connection_failure_rollback :: proc(t: ^testing.T) {
 			// The same header must support retry after complete rollback.
 			fault.fail_at = 0
 			assert(
-				connection_init(&connection, config, {header_sections = 1}, {connection_fault_allocator, &fault}).kind ==
-				.None,
+				connection_init(&connection, config, {header_sections = 1}, {connection_fault_allocator, &fault}) ==
+				nil,
 			)
-			assert(connection_destroy(&connection).kind == .None)
+			assert(connection_destroy(&connection) == nil)
 			testing.expect_value(t, track.current_memory_allocated, baseline)
 		}
 	}
@@ -289,9 +289,9 @@ h2_connection_physical_header_disposal :: proc(t: ^testing.T) {
 	fault.dispose = owner
 	config := connection_fixture_config(.Server)
 	config.scope = root
-	assert(connection_init(owner, config, {header_sections = 1}, {connection_fault_allocator, &fault}).kind == .None)
+	assert(connection_init(owner, config, {header_sections = 1}, {connection_fault_allocator, &fault}) == nil)
 	fault.dispose_armed = true
-	assert(connection_destroy(owner).kind == .None)
+	assert(connection_destroy(owner) == nil)
 	testing.expect(t, fault.dispose == nil && !fault.dispose_armed)
 	testing.expect_value(t, track.current_memory_allocated, baseline)
 	view, _ := budget.snapshot(root)
@@ -312,15 +312,15 @@ adversarial_random :: proc(state: ^u64) -> u64 {
 h2_extended_connect_setting_range_and_monotonicity :: proc(t: ^testing.T) {
 	peer, _ := initial_peer_settings(.Server)
 	next, e := settings_preview(peer, .Server, []Setting{{.Enable_Connect_Protocol, 1}}, 4)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect(t, next.next.enable_connect_protocol)
 	_, bad := settings_preview(next.next, .Server, []Setting{{.Enable_Connect_Protocol, 0}}, 4)
-	testing.expect_value(t, bad.code, Error_Code.Protocol_Error)
+	testing.expect_value(t, bad, Error_Code.Protocol_Error)
 	_, range_error := settings_preview(peer, .Server, []Setting{{.Enable_Connect_Protocol, 2}}, 4)
-	testing.expect_value(t, range_error.code, Error_Code.Protocol_Error)
+	testing.expect_value(t, range_error, Error_Code.Protocol_Error)
 	// Clients may send the setting but it grants no permission to a server.
 	_, client_setting := settings_preview(peer, .Client, []Setting{{.Enable_Connect_Protocol, 1}}, 4)
-	testing.expect_value(t, client_setting.kind, .None)
+	testing.expect_value(t, client_setting, nil)
 }
 
 @(test)
@@ -330,31 +330,31 @@ h2_flow_control :: proc(t: ^testing.T) {
 
 	for id in ([3]u32{0, 1, MAX_STREAM_ID}) {
 		for increment in ([3]u32{1, 65535, u32(MAX_WINDOW_SIZE)}) {
-			next, error := flow_window_update(0, increment, id)
-			testing.expect(t, error.kind == .None && next == i64(increment))
+			next, error, _ := flow_window_update(0, increment, id)
+			testing.expect(t, error == nil && next == i64(increment))
 		}
 
-		unchanged, zero := flow_window_update(123, 0, id)
-		testing.expect(t, unchanged == 123 && zero.kind == .Protocol_Violation && zero.code == .Protocol_Error)
-		testing.expect_value(t, zero.scope, Error_Scope.Connection if id == 0 else .Stream)
-		_, overflow := flow_window_update(MAX_WINDOW_SIZE, 1, id)
-		testing.expect(t, overflow.code == .Flow_Control_Error && overflow.stream_id == id)
-		testing.expect_value(t, overflow.scope, Error_Scope.Connection if id == 0 else .Stream)
-		_, invalid := flow_window_update(0, 0x80000000, id)
-		testing.expect(t, invalid.kind == .Invalid_Input && invalid.scope == .Local)
+		unchanged, zero, zero_scope := flow_window_update(123, 0, id)
+		testing.expect(t, unchanged == 123 && zero == Error_Code.Protocol_Error)
+		testing.expect_value(t, zero_scope, Error_Scope.Connection if id == 0 else .Stream)
+		_, overflow, overflow_scope := flow_window_update(MAX_WINDOW_SIZE, 1, id)
+		testing.expect(t, overflow == Error_Code.Flow_Control_Error)
+		testing.expect_value(t, overflow_scope, Error_Scope.Connection if id == 0 else .Stream)
+		_, invalid, invalid_scope := flow_window_update(0, 0x80000000, id)
+		testing.expect(t, invalid == .Invalid_Input && invalid_scope == .Local)
 	}
 
-	debt, error := flow_window_update(-100, 60, 7)
-	testing.expect(t, error.kind == .None && debt == -40)
-	debt, error = flow_window_update(debt, 41, 7)
-	testing.expect(t, error.kind == .None && debt == 1)
+	debt, error, _ := flow_window_update(-100, 60, 7)
+	testing.expect(t, error == nil && debt == -40)
+	debt, error, _ = flow_window_update(debt, 41, 7)
+	testing.expect(t, error == nil && debt == 1)
 
 	for invalid in ([4]struct {
 			window: i64,
 			id:     u32,
 		}{{-1, 0}, {MAX_WINDOW_SIZE + 1, 1}, {-MAX_WINDOW_SIZE - 1, 1}, {0, MAX_STREAM_ID + 1}}) {
-		_, e := flow_window_update(invalid.window, 1, invalid.id)
-		testing.expect_value(t, e.kind, .Invalid_State)
+		_, e, _ := flow_window_update(invalid.window, 1, invalid.id)
+		testing.expect_value(t, e, General_Error.Invalid_State)
 	}
 
 	for c in ([7]struct {
@@ -370,48 +370,48 @@ h2_flow_control :: proc(t: ^testing.T) {
 			{MAX_WINDOW_SIZE, MAX_WINDOW_SIZE, MAX_FRAME_SIZE, MAX_FRAME_SIZE},
 		}) {
 		n, e := flow_send_available(c.connection, c.stream, c.limit)
-		testing.expect(t, e.kind == .None && n == c.expected)
+		testing.expect(t, e == nil && n == c.expected)
 	}
 
 	connection, blocked, other := i64(100), i64(-20), i64(50)
-	testing.expect_value(t, flow_send_consume(&connection, &blocked, 1).kind, .Limit_Exceeded)
+	testing.expect_value(t, flow_send_consume(&connection, &blocked, 1), General_Error.Limit_Exceeded)
 	testing.expect(t, connection == 100 && blocked == -20)
-	testing.expect_value(t, flow_send_consume(&connection, &blocked, 0).kind, .None)
+	testing.expect_value(t, flow_send_consume(&connection, &blocked, 0), nil)
 	testing.expect(t, connection == 100 && blocked == -20)
 	// A blocked stream has no shared scheduler state to monopolize another.
-	testing.expect_value(t, flow_send_consume(&connection, &other, 50).kind, .None)
+	testing.expect_value(t, flow_send_consume(&connection, &other, 50), nil)
 	testing.expect(t, connection == 50 && other == 0 && blocked == -20)
-	testing.expect_value(t, flow_send_consume(&connection, &connection, 1).kind, .Overlapping_Buffers)
+	testing.expect_value(t, flow_send_consume(&connection, &connection, 1), General_Error.Overlapping_Buffers)
 	partial: [16]u8
 	testing.expect_value(
 		t,
-		flow_send_consume(cast(^i64)&partial[0], cast(^i64)&partial[4], 1).kind,
-		.Overlapping_Buffers,
+		flow_send_consume(cast(^i64)&partial[0], cast(^i64)&partial[4], 1),
+		General_Error.Overlapping_Buffers,
 	)
 	testing.expect(t, partial == [16]u8{})
-	testing.expect_value(t, flow_send_consume(nil, &other, 1).kind, .Invalid_Input)
-	testing.expect_value(t, flow_send_consume(&connection, &other, MAX_FRAME_SIZE + 1).kind, .Invalid_Input)
+	testing.expect_value(t, flow_send_consume(nil, &other, 1), General_Error.Invalid_Input)
+	testing.expect_value(t, flow_send_consume(&connection, &other, MAX_FRAME_SIZE + 1), General_Error.Invalid_Input)
 	_, large := flow_send_available(1, 1, MAX_FRAME_SIZE + 1)
-	testing.expect_value(t, large.kind, .Invalid_Input)
+	testing.expect_value(t, large, General_Error.Invalid_Input)
 	// Actual decoded padded DATA has a three-byte data slice but seven flow
 	// bytes: Pad Length + three data + three padding, no frame-header charge.
 	wire := [16]u8{0, 0, 7, 0, 8, 0, 0, 0, 1, 3, 97, 98, 99, 0, 0, 0}
 	view, result := frame_decode(wire[:], INITIAL_MAX_FRAME_SIZE)
-	testing.expect_value(t, result.error.kind, .None)
-	data, de := data_payload_decode(view)
-	testing.expect(t, de.kind == .None && len(data.data) == 3 && data.flow_bytes == 7)
-	charged, ce := flow_receive_consume(10, data.flow_bytes, 0)
-	testing.expect(t, ce.kind == .None && charged == 3)
-	_, se := flow_receive_consume(2, data.flow_bytes, 1)
-	testing.expect(t, se.scope == .Stream && se.code == .Flow_Control_Error && charged == 3)
+	testing.expect_value(t, result.error, nil)
+	data, de, _ := data_payload_decode(view)
+	testing.expect(t, de == nil && len(data.data) == 3 && data.flow_bytes == 7)
+	charged, ce, _ := flow_receive_consume(10, data.flow_bytes, 0)
+	testing.expect(t, ce == nil && charged == 3)
+	_, se, se_scope := flow_receive_consume(2, data.flow_bytes, 1)
+	testing.expect(t, se_scope == .Stream && se == Error_Code.Flow_Control_Error && charged == 3)
 	// Connection charge stays committed despite the stream failure. Discarded
 	// DATA uses the same connection-only operation.
-	_, conerr := flow_receive_consume(6, data.flow_bytes, 0)
-	testing.expect(t, conerr.scope == .Connection && conerr.code == .Flow_Control_Error)
-	empty, ee := flow_receive_consume(-3, 0, 1)
-	testing.expect(t, ee.kind == .None && empty == -3)
-	_, bad := flow_receive_consume(1, MAX_FRAME_SIZE + 1, 1)
-	testing.expect_value(t, bad.kind, .Invalid_Input)
+	_, conerr, conerr_scope := flow_receive_consume(6, data.flow_bytes, 0)
+	testing.expect(t, conerr_scope == .Connection && conerr == Error_Code.Flow_Control_Error)
+	empty, ee, _ := flow_receive_consume(-3, 0, 1)
+	testing.expect(t, ee == nil && empty == -3)
+	_, bad, _ := flow_receive_consume(1, MAX_FRAME_SIZE + 1, 1)
+	testing.expect_value(t, bad, General_Error.Invalid_Input)
 }
 
 @(test)
@@ -419,15 +419,15 @@ h2_resource_lifetime :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000, streams = 1})
 	assert(e == .None)
 	owner: Resources
-	testing.expect_value(t, resources_init(&owner, root, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, resources_init(&owner, root, rt.heap_allocator()), nil)
 	copy_owner := owner
 	testing.expect(t, resources_allocator(&copy_owner).procedure == nil)
 	_, bad := resources_stream_acquire(&copy_owner)
-	testing.expect_value(t, bad.kind, .Invalid_State)
+	testing.expect_value(t, bad, General_Error.Invalid_State)
 	lease, admitted := resources_stream_acquire(&owner)
-	testing.expect_value(t, admitted.kind, .None)
+	testing.expect_value(t, admitted, nil)
 	_, rejected := resources_stream_acquire(&owner)
-	testing.expect_value(t, rejected.kind, .Budget_Rejected)
+	testing.expect_value(t, rejected, budget.Scope_Error.Limit_Exceeded)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.streams, u64(1))
 	resources_destroy(&owner)
@@ -442,10 +442,10 @@ h2_resource_lifetime :: proc(t: ^testing.T) {
 	backing: [256]u8
 	arena: mem.Arena
 	mem.arena_init(&arena, backing[:])
-	testing.expect_value(t, resources_init(&owner, {}, mem.arena_allocator(&arena)).kind, .Invalid_Config)
-	testing.expect_value(t, resources_init(&owner, {}, rt.heap_allocator()).kind, .None)
+	testing.expect_value(t, resources_init(&owner, {}, mem.arena_allocator(&arena)), General_Error.Invalid_Config)
+	testing.expect_value(t, resources_init(&owner, {}, rt.heap_allocator()), nil)
 	empty, unscoped := resources_stream_acquire(&owner)
-	testing.expect_value(t, unscoped.kind, .None)
+	testing.expect_value(t, unscoped, nil)
 	budget.release(&empty)
 	resources_destroy(&owner)
 }
@@ -457,7 +457,7 @@ h2_resource_managed_allocator_without_scope :: proc(t: ^testing.T) {
 	binding, created := budget.create(root)
 	assert(created == nil)
 	owner: Resources
-	testing.expect_value(t, resources_init(&owner, {}, budget.allocator(binding)).kind, .None)
+	testing.expect_value(t, resources_init(&owner, {}, budget.allocator(binding)), nil)
 	budget.binding_release(&binding)
 	allocator := resources_allocator(&owner)
 	data, allocation := mem.alloc_bytes(64, mem.DEFAULT_ALIGNMENT, allocator)
@@ -493,7 +493,7 @@ h2_settings_state :: proc(t: ^testing.T) {
 
 	windows := [3]i64{65535, 5535, 0}
 	preview, error := settings_peer_apply(&client, .Client, entries, windows[:], len(entries) + 2 * len(windows))
-	testing.expect(t, error.kind == .None && preview.initial_window_delta == -49151)
+	testing.expect(t, error == nil && preview.initial_window_delta == -49151)
 	testing.expect(t, preview.min_initial_window_delta == -65535 && preview.max_initial_window_delta == 0)
 	testing.expect(t, preview.min_header_table_size == 1024 && preview.header_table_size_changed)
 	testing.expect(
@@ -508,12 +508,12 @@ h2_settings_state :: proc(t: ^testing.T) {
 	// from protocol-parity evidence rather than generated by these encoders.
 	captured := [27]u8{0, 0, 18, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 4, 0, 160, 0, 0, 0, 2, 0, 0, 0, 0}
 	frame, decoded := frame_decode(captured[:], INITIAL_MAX_FRAME_SIZE)
-	testing.expect_value(t, decoded.error.kind, .None)
-	payload, pe := settings_payload_decode(frame)
-	testing.expect_value(t, pe.kind, .None)
+	testing.expect_value(t, decoded.error, nil)
+	payload, pe, _ := settings_payload_decode(frame)
+	testing.expect_value(t, pe, nil)
 	actual, _ := initial_peer_settings(.Client)
 	p, e := settings_peer_apply(&actual, .Client, payload, nil, 3)
-	testing.expect(t, e.kind == .None && p.next.initial_window_size == 10485760 && !p.next.enable_push)
+	testing.expect(t, e == nil && p.next.initial_window_size == 10485760 && !p.next.enable_push)
 	count, has := actual.max_concurrent_streams.?
 	testing.expect(t, has && count == 100)
 
@@ -535,20 +535,20 @@ h2_settings_state :: proc(t: ^testing.T) {
 			_, rejected := settings_preview(current, sender, bad[:], 2)
 			testing.expect(
 				t,
-				rejected.kind == .Protocol_Violation && rejected.scope == .Connection && rejected.code == c.code,
+				rejected == c.code,
 			)
 		}
 
 		zero := [1]Setting{{.Enable_Push, 0}}
 		_, valid := settings_preview(current, sender, zero[:], 1)
-		testing.expect_value(t, valid.kind, .None)
+		testing.expect_value(t, valid, nil)
 	}
 
 	one := [1]Setting{{.Enable_Push, 1}}
 	_, badserver := settings_preview(server, .Server, one[:], 1)
-	testing.expect(t, badserver.code == .Protocol_Error && badserver.scope == .Connection)
+	testing.expect(t, badserver == Error_Code.Protocol_Error)
 	_, validclient := settings_preview(client, .Client, one[:], 1)
-	testing.expect_value(t, validclient.kind, .None)
+	testing.expect_value(t, validclient, nil)
 	// Invalid intermediate increase cannot be hidden by final net-zero delta.
 	current, _ := initial_peer_settings(.Client)
 	before := current
@@ -557,31 +557,31 @@ h2_settings_state :: proc(t: ^testing.T) {
 	_, overflow := settings_peer_apply(&current, .Client, intermediate[:], full[:], 4)
 	testing.expect(
 		t,
-		overflow.kind == .Protocol_Violation && overflow.scope == .Connection && overflow.code == .Flow_Control_Error,
+		overflow == Error_Code.Flow_Control_Error,
 	)
 	testing.expect(t, current == before && full[0] == MAX_WINDOW_SIZE - 1)
 	_, work := settings_peer_apply(&current, .Client, intermediate[:], full[:], 3)
-	testing.expect(t, work.kind == .Limit_Exceeded && current == before && full[0] == MAX_WINDOW_SIZE - 1)
+	testing.expect(t, work == General_Error.Limit_Exceeded && current == before && full[0] == MAX_WINDOW_SIZE - 1)
 	_, badack := settings_preview(current, .Client, Settings_Payload{ack = true}, 0)
-	testing.expect_value(t, badack.kind, .Invalid_Input)
+	testing.expect_value(t, badack, General_Error.Invalid_Input)
 	malformed := [1]u8{0}
 	_, badshape := settings_preview(current, .Client, Settings_Payload{wire = malformed[:]}, 1)
-	testing.expect_value(t, badshape.kind, .Invalid_Input)
+	testing.expect_value(t, badshape, General_Error.Invalid_Input)
 	_, badrole := settings_preview(current, Role(2), []Setting{}, 0)
-	testing.expect_value(t, badrole.kind, .Invalid_State)
+	testing.expect_value(t, badrole, General_Error.Invalid_State)
 	_, badwork := settings_preview(current, .Client, []Setting{}, -1)
-	testing.expect_value(t, badwork.kind, .Invalid_Input)
+	testing.expect_value(t, badwork, General_Error.Invalid_Input)
 	_, nilstate := settings_peer_apply(nil, .Client, []Setting{}, nil, 0)
-	testing.expect_value(t, nilstate.kind, .Invalid_Input)
+	testing.expect_value(t, nilstate, General_Error.Invalid_Input)
 	alias := (cast([^]i64)&current)[:1]
 	_, ae := settings_peer_apply(&current, .Client, []Setting{}, alias, 2)
-	testing.expect(t, ae.kind == .Overlapping_Buffers && current == before)
+	testing.expect(t, ae == .Overlapping_Buffers && current == before)
 	input_alias := (cast([^]Setting)&current)[:1]
 	_, source_alias := settings_peer_apply(&current, .Client, input_alias, nil, 1)
-	testing.expect(t, source_alias.kind == .Overlapping_Buffers && current == before)
+	testing.expect(t, source_alias == .Overlapping_Buffers && current == before)
 	window_source := (cast([^]u8)raw_data(full[:]))[:6]
 	_, window_alias := settings_peer_apply(&current, .Client, Settings_Payload{wire = window_source}, full[:], 3)
-	testing.expect(t, window_alias.kind == .Overlapping_Buffers && full[0] == MAX_WINDOW_SIZE - 1)
+	testing.expect(t, window_alias == .Overlapping_Buffers && full[0] == MAX_WINDOW_SIZE - 1)
 	unlimited := [4]Setting {
 		{.Header_Table_Size, max(u32)},
 		{.Max_Concurrent_Streams, max(u32)},
@@ -594,7 +594,7 @@ h2_settings_state :: proc(t: ^testing.T) {
 	max_list, has_max_list := large_values.next.max_header_list_size.?
 	testing.expect(
 		t,
-		large_error.kind == .None &&
+		large_error == nil &&
 		large_values.next.header_table_size == max(u32) &&
 		has_max &&
 		max_concurrent == max(u32) &&
@@ -612,7 +612,7 @@ h2_settings_pending :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
 	pending: Settings_Pending
-	testing.expect_value(t, settings_pending_init(&pending, .Client, 2, allocator).kind, .None)
+	testing.expect_value(t, settings_pending_init(&pending, .Client, 2, allocator), nil)
 	before := track.current_memory_allocated
 	old := context
 	context.allocator = mem.panic_allocator()
@@ -627,64 +627,64 @@ h2_settings_pending :: proc(t: ^testing.T) {
 	preview, error := settings_pending_propose(&pending, first[:], 4)
 	testing.expect(
 		t,
-		error.kind == .None && preview.min_header_table_size == 100 && preview.next.header_table_size == 4096,
+		error == nil && preview.min_header_table_size == 100 && preview.next.header_table_size == 4096,
 	)
 	stats, valid := settings_pending_stats(&pending)
 	testing.expect(t, valid && stats.count == 1 && !stats.advertised.enable_push && stats.acknowledged.enable_push)
 	// Empty initial/subsequent SETTINGS still has its own FIFO ACK checkpoint.
 	_, empty := settings_pending_propose(&pending, nil, 0)
-	testing.expect_value(t, empty.kind, .None)
+	testing.expect_value(t, empty, nil)
 	_, full := settings_pending_propose(&pending, nil, 0)
-	testing.expect_value(t, full.kind, .Limit_Exceeded)
+	testing.expect_value(t, full, General_Error.Limit_Exceeded)
 	acked, ackerror := settings_pending_ack(&pending)
 	testing.expect(
 		t,
-		ackerror.kind == .None && acked.min_header_table_size == 100 && acked.next.initial_window_size == 0,
+		ackerror == nil && acked.min_header_table_size == 100 && acked.next.initial_window_size == 0,
 	)
 	_, second := settings_pending_ack(&pending)
-	testing.expect_value(t, second.kind, .None)
+	testing.expect_value(t, second, nil)
 	_, unsolicited := settings_pending_ack(&pending)
-	testing.expect(t, unsolicited.scope == .Connection && unsolicited.code == .Protocol_Error)
+	testing.expect(t, unsolicited == Error_Code.Protocol_Error)
 
 	for i in 0 ..< 1000 {
 		entry := [1]Setting{{.Max_Concurrent_Streams, u32(i)}}
 		_, proposal := settings_pending_propose(&pending, entry[:], 1)
-		testing.expect_value(t, proposal.kind, .None)
+		testing.expect_value(t, proposal, nil)
 		record, e := settings_pending_ack(&pending)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		count, has := record.next.max_concurrent_streams.?
 		testing.expect(t, has && count == u32(i))
 	}
 
 	copy_owner := pending
 	_, copy_error := settings_pending_propose(&copy_owner, nil, 0)
-	testing.expect_value(t, copy_error.kind, .Invalid_State)
+	testing.expect_value(t, copy_error, General_Error.Invalid_State)
 	settings_pending_destroy(&copy_owner)
 	_, still_live := settings_pending_stats(&pending)
 	testing.expect(t, still_live)
 	record_entries := (cast([^]Setting)raw_data(pending._records))[:1]
 	_, record_alias := settings_pending_propose(&pending, record_entries, 1)
-	testing.expect_value(t, record_alias.kind, .Overlapping_Buffers)
+	testing.expect_value(t, record_alias, General_Error.Overlapping_Buffers)
 	owner_entries := (cast([^]Setting)&pending)[:1]
 	_, owner_alias := settings_pending_propose(&pending, owner_entries, 1)
 	// The reinterpreted bytes may be an unknown setting; either way no mutation.
-	testing.expect(t, owner_alias.kind == .Overlapping_Buffers || owner_alias.kind == .Invalid_Input)
+	testing.expect(t, owner_alias == .Overlapping_Buffers || owner_alias == .Invalid_Input)
 	bad := [1]Setting{{.Max_Frame_Size, 1}}
 	before_stats, _ := settings_pending_stats(&pending)
 	_, badproposal := settings_pending_propose(&pending, bad[:], 1)
 	after_stats, _ := settings_pending_stats(&pending)
-	testing.expect(t, badproposal.kind == .Invalid_Input && badproposal.scope == .Local && before_stats == after_stats)
+	testing.expect(t, badproposal == .Invalid_Input && before_stats == after_stats)
 	testing.expect_value(t, track.current_memory_allocated, before)
 	context = old
 	settings_pending_destroy(&pending)
 	settings_pending_destroy(&pending)
 	testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
-	testing.expect_value(t, settings_pending_init(&pending, .Server, 1, allocator).kind, .None)
+	testing.expect_value(t, settings_pending_init(&pending, .Server, 1, allocator), nil)
 	serverbad := [1]Setting{{.Enable_Push, 1}}
 	_, servererror := settings_pending_propose(&pending, serverbad[:], 1)
-	testing.expect(t, servererror.kind == .Invalid_Input && servererror.scope == .Local)
+	testing.expect(t, servererror == .Invalid_Input)
 	settings_pending_destroy(&pending)
-	testing.expect_value(t, settings_pending_init(&pending, .Client, 0, allocator).kind, .Invalid_Config)
+	testing.expect_value(t, settings_pending_init(&pending, .Client, 0, allocator), General_Error.Invalid_Config)
 }
 
 @(private)
@@ -792,7 +792,7 @@ h2_settings_allocation_lifetime :: proc(t: ^testing.T) {
 
 		pending: Settings_Pending
 		error := settings_pending_init(&pending, .Client, 2, {settings_grant_allocate, &state})
-		testing.expect(t, error.kind == .Allocation_Failed && error.scope == .Local)
+		testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 		testing.expect(
 			t,
 			track.current_memory_allocated == 0 && len(track.bad_free_array) == 0 && pending._self == nil,
@@ -816,7 +816,7 @@ h2_settings_allocation_lifetime :: proc(t: ^testing.T) {
 		pending = pending,
 	}
 
-	testing.expect_value(t, settings_pending_init(pending, .Client, 1, {settings_grant_allocate, &state}).kind, .None)
+	testing.expect_value(t, settings_pending_init(pending, .Client, 1, {settings_grant_allocate, &state}), nil)
 	state.reenter = true
 	settings_pending_destroy(pending)
 	testing.expect(t, state.pending == nil && track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
@@ -943,13 +943,13 @@ h2_settings_independent_arithmetic :: proc(t: ^testing.T) {
 		preview, error := settings_peer_apply(&current, .Client, entries[:c.count], window[:], c.count + 2)
 
 		if c.valid {
-			testing.expect(t, error.kind == .None && window[0] == c.final)
+			testing.expect(t, error == nil && window[0] == c.final)
 			testing.expect(
 				t,
 				preview.min_initial_window_delta == c.minimum && preview.max_initial_window_delta == c.maximum,
 			)
 		} else {
-			testing.expect(t, error.kind != .None && current == before && window[0] == c.window)
+			testing.expect(t, error != nil && current == before && window[0] == c.window)
 		}
 	}
 }
@@ -988,8 +988,8 @@ h2_state_model :: proc(t: ^testing.T) {
 			assert(se == .None)
 			c: Connection
 			assert(
-				connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 2, max_stream_capacity = 16}, a).kind ==
-				.None,
+				connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 2, max_stream_capacity = 16}, a) ==
+				nil,
 			)
 			capture: Adversarial_Capture
 			adversarial_start(&c, role, &seed, &capture)
@@ -1016,13 +1016,13 @@ h2_state_model :: proc(t: ^testing.T) {
 								true,
 								{use_huffman = false, indexing = .Without},
 							)
-							assert(error.kind == .None)
+							assert(error == nil)
 							handle = opened
 							// A grow preserves an already borrowed wire descriptor and its token.
 							if opens % 3 == 0 {
 								view, present := connection_output_front(&c)
 								assert(present)
-								assert(connection_reserve_streams(&c, 16).kind == .None)
+								assert(connection_reserve_streams(&c, 16) == nil)
 								again, same := connection_output_front(&c)
 								assert(
 									same &&
@@ -1030,7 +1030,7 @@ h2_state_model :: proc(t: ^testing.T) {
 									raw_data(again.bytes) == raw_data(view.bytes) &&
 									len(again.bytes) == len(view.bytes),
 								)
-								assert(connection_output_advance(&c, view.token, 0).kind == .None)
+								assert(connection_output_advance(&c, view.token, 0) == nil)
 							}
 
 							before := capture.wire_ends
@@ -1042,7 +1042,7 @@ h2_state_model :: proc(t: ^testing.T) {
 							wire: Adversarial_Wire
 							adversarial_frame(&wire, 1, 5, next_id, block[:n])
 							before := capture.headers
-							assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture).kind == .None)
+							assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture) == nil)
 							testing.expect_value(t, capture.headers, before + 1)
 							handle = capture.last_handle
 						}
@@ -1058,7 +1058,7 @@ h2_state_model :: proc(t: ^testing.T) {
 
 						if choice == 3 {
 							before := capture.resets
-							assert(connection_reset(&c, handle, .Cancel).kind == .None)
+							assert(connection_reset(&c, handle, .Cancel) == nil)
 							adversarial_settle(&c, &seed, &capture)
 							testing.expect_value(t, capture.resets, before + 1)
 							cancels += 1
@@ -1066,14 +1066,14 @@ h2_state_model :: proc(t: ^testing.T) {
 							wire: Adversarial_Wire
 							adversarial_frame(&wire, 1, 5, handle.stream_id, []u8{0x88, 0x0f, 0x0d, 1, '0'})
 							before := capture.ends
-							assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture).kind == .None)
+							assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture) == nil)
 							testing.expect_value(t, capture.ends, before + 1)
 							finishes += 1
 						} else {
 							fields := [2]hpack.Field{{":status", "200", false}, {"content-length", "0", false}}
 							assert(
-								connection_send_headers(&c, handle, fields[:], true, {use_huffman = false, indexing = .Without}).kind ==
-								.None,
+								connection_send_headers(&c, handle, fields[:], true, {use_huffman = false, indexing = .Without}) ==
+								nil,
 							)
 							before := capture.wire_ends
 							adversarial_output(&c, &seed, &capture)
@@ -1086,11 +1086,11 @@ h2_state_model :: proc(t: ^testing.T) {
 
 						record.live = false
 						adversarial_settle(&c, &seed, &capture)
-						assert(connection_reap(&c, handle).kind == .None)
+						assert(connection_reap(&c, handle) == nil)
 						assert(stale_n < len(stale))
 						stale[stale_n] = handle
 						stale_n += 1
-						testing.expect(t, connection_reap(&c, handle).kind != .None)
+						testing.expect(t, connection_reap(&c, handle) != nil)
 					}
 				case 4:
 					if record.live {
@@ -1099,7 +1099,7 @@ h2_state_model :: proc(t: ^testing.T) {
 						before, valid := connection_control_stats(&c)
 						assert(valid)
 						error := connection_send_headers(&c, record.handle, fields[:], true)
-						testing.expect(t, error.kind != .None && fields == snapshot)
+						testing.expect(t, error != nil && fields == snapshot)
 						after, ok := connection_control_stats(&c)
 						assert(ok)
 						testing.expect(
@@ -1114,15 +1114,15 @@ h2_state_model :: proc(t: ^testing.T) {
 				case 5:
 					if stale_n > 0 {
 						handle := stale[int(adversarial_random(&seed) % u64(stale_n))]
-						testing.expect(t, connection_reset(&c, handle, .Cancel).kind != .None)
+						testing.expect(t, connection_reset(&c, handle, .Cancel) != nil)
 						fields := [1]hpack.Field{{":status", "200", false}}
-						testing.expect(t, connection_send_headers(&c, handle, fields[:], true).kind != .None)
+						testing.expect(t, connection_send_headers(&c, handle, fields[:], true) != nil)
 						rejections += 1
 					}
 				case 6:
 					before, valid := connection_stats(&c)
 					assert(valid)
-					assert(connection_reserve_streams(&c, 16).kind == .None)
+					assert(connection_reserve_streams(&c, 16) == nil)
 					after, ok := connection_stats(&c)
 					assert(ok)
 					testing.expect(t, after.owner_id == before.owner_id && after.metadata_capacity == 16)
@@ -1130,12 +1130,12 @@ h2_state_model :: proc(t: ^testing.T) {
 				case 7:
 					testing.expect(
 						t,
-						connection_event_release(&c, {owner_id = 0xdead, generation = 1, slot = 0}).kind ==
+						connection_event_release(&c, {owner_id = 0xdead, generation = 1, slot = 0}) ==
 						.Invalid_State,
 					)
 					testing.expect(
 						t,
-						connection_output_advance(&c, {owner_id = 0xdead, generation = 1, slot = 0}, 0).kind ==
+						connection_output_advance(&c, {owner_id = 0xdead, generation = 1, slot = 0}, 0) ==
 						.Invalid_State,
 					)
 					rejections += 1
@@ -1163,7 +1163,7 @@ h2_state_model :: proc(t: ^testing.T) {
 
 			for &record in records {
 				if record.live {
-					assert(connection_reset(&c, record.handle, .Cancel).kind == .None)
+					assert(connection_reset(&c, record.handle, .Cancel) == nil)
 					record.live = false
 				}
 			}
@@ -1171,7 +1171,7 @@ h2_state_model :: proc(t: ^testing.T) {
 			adversarial_settle(&c, &seed, &capture)
 			usage, _ := budget.snapshot(scope)
 			testing.expect_value(t, usage.used.streams, u64(0))
-			assert(connection_destroy(&c).kind == .None)
+			assert(connection_destroy(&c) == nil)
 			usage, _ = budget.snapshot(scope)
 			testing.expect_value(t, usage.used, budget.Usage{})
 			budget.release_scope(&scope)
@@ -1192,7 +1192,7 @@ h2_state_model :: proc(t: ^testing.T) {
 		scope, se := budget.create_root({bytes = 4_000_000, streams = 4}, a)
 		assert(se == .None)
 		c: Connection
-		assert(connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 1}, a).kind == .None)
+		assert(connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 1}, a) == nil)
 		capture: Adversarial_Capture
 		adversarial_start(&c, role, &seed, &capture)
 		capture.hold_headers = true
@@ -1201,7 +1201,7 @@ h2_state_model :: proc(t: ^testing.T) {
 		if role == .Client {
 			fields := adversarial_fields()
 			h, e := connection_open(&c, fields[:], true)
-			assert(e.kind == .None)
+			assert(e == nil)
 			adversarial_output(&c, &seed, &capture)
 			adversarial_frame(&wire, 1, 5, h.stream_id, []u8{0x88, 0x0f, 0x0d, 1, '0'})
 		} else {
@@ -1210,13 +1210,13 @@ h2_state_model :: proc(t: ^testing.T) {
 			adversarial_frame(&wire, 1, 5, 1, block[:n])
 		}
 
-		assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture).kind == .None)
+		assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture) == nil)
 		fields, valid := headers_owner_fields(&capture.held)
 		assert(valid && len(fields) > 0)
 		expected_name, expected_value: [64]u8
 		name_n := copy(expected_name[:], transmute([]u8)fields[0].name)
 		value_n := copy(expected_value[:], transmute([]u8)fields[0].value)
-		assert(connection_destroy(&c).kind == .None)
+		assert(connection_destroy(&c) == nil)
 		fields, valid = headers_owner_fields(&capture.held)
 		testing.expect(
 			t,
@@ -1226,7 +1226,7 @@ h2_state_model :: proc(t: ^testing.T) {
 		)
 		usage, _ := budget.snapshot(scope)
 		testing.expect_value(t, usage.used.streams, u64(1))
-		assert(headers_owner_destroy(&capture.held).kind == .None)
+		assert(headers_owner_destroy(&capture.held) == nil)
 		usage, _ = budget.snapshot(scope)
 		testing.expect_value(t, usage.used, budget.Usage{})
 		budget.release_scope(&scope)
@@ -1276,46 +1276,46 @@ h2_stream_state :: proc(t: ^testing.T) {
 	context.temp_allocator = mem.panic_allocator()
 
 	for c in cases {
-		next, e := stream_transition(c.state, c.action, c.end)
-		testing.expect_value(t, e.kind, .None)
+		next, e, _ := stream_transition(c.state, c.action, c.end)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, next.state, c.next)
 	}
 
 	for state in Stream_State {
-		next, e := stream_transition(state, .Receive_Priority)
-		testing.expect_value(t, e.kind, .None)
+		next, e, e_scope := stream_transition(state, .Receive_Priority)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, next.state, state)
 		testing.expect_value(t, next.disposition, .Ignore)
-		_, send := stream_transition(state, .Send_Priority)
-		testing.expect_value(t, send.kind, .None)
+		_, send, _ := stream_transition(state, .Send_Priority)
+		testing.expect_value(t, send, nil)
 	}
 
 	for action in ([3]Stream_Action{.Receive_Data, .Receive_Window_Update, .Receive_Reset}) {
-		_, e := stream_transition(.Idle, action)
-		testing.expect(t, e.kind == .Protocol_Violation && e.scope == .Connection && e.code == .Protocol_Error)
+		_, e, _ := stream_transition(.Idle, action)
+		testing.expect(t, e == Error_Code.Protocol_Error)
 	}
 
-	_, closed_remote := stream_transition(.Half_Closed_Remote, .Receive_Headers)
-	testing.expect(t, closed_remote.scope == .Stream && closed_remote.code == .Stream_Closed)
-	_, reserved_remote := stream_transition(.Reserved_Remote, .Receive_Window_Update)
-	testing.expect(t, reserved_remote.scope == .Connection && reserved_remote.code == .Protocol_Error)
+	_, closed_remote, closed_remote_scope := stream_transition(.Half_Closed_Remote, .Receive_Headers)
+	testing.expect(t, closed_remote_scope == .Stream && closed_remote == Error_Code.Stream_Closed)
+	_, reserved_remote, reserved_remote_scope := stream_transition(.Reserved_Remote, .Receive_Window_Update)
+	testing.expect(t, reserved_remote_scope == .Connection && reserved_remote == Error_Code.Protocol_Error)
 
 	for action in ([2]Stream_Action{.Receive_Headers, .Receive_Promise}) {
-		next, e := stream_transition(.Closed, action, false, .Local_Reset, true)
-		testing.expect_value(t, e.kind, .None)
+		next, e, _ := stream_transition(.Closed, action, false, .Local_Reset, true)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, next.disposition, .Decode_And_Discard)
 	}
 
 	for action in ([2]Stream_Action{.Receive_Window_Update, .Receive_Reset}) {
-		next, e := stream_transition(.Closed, action, false, .End_Stream, true)
-		testing.expect_value(t, e.kind, .None)
+		next, e, _ := stream_transition(.Closed, action, false, .End_Stream, true)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, next.disposition, .Ignore)
 	}
 
-	_, strict := stream_transition(.Closed, .Receive_Headers, false, .Local_Reset, false)
-	testing.expect(t, strict.scope == .Connection && strict.code == .Stream_Closed)
-	_, bad_end := stream_transition(.Open, .Send_Promise, true)
-	testing.expect_value(t, bad_end.kind, .Invalid_Input)
+	_, strict, strict_scope := stream_transition(.Closed, .Receive_Headers, false, .Local_Reset, false)
+	testing.expect(t, strict_scope == .Connection && strict == Error_Code.Stream_Closed)
+	_, bad_end, _ := stream_transition(.Open, .Send_Promise, true)
+	testing.expect_value(t, bad_end, General_Error.Invalid_Input)
 }
 
 @(test)
@@ -1325,29 +1325,29 @@ h2_stream_registry :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
 	registry: Stream_Map
-	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 1}, allocator).kind, .None)
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 1}, allocator), nil)
 	a, ae := stream_map_local(&registry, end_stream = true)
-	testing.expect(t, ae.kind == .None && a.stream_id == 1)
+	testing.expect(t, ae == nil && a.stream_id == 1)
 	_, full := stream_map_local(&registry)
-	testing.expect_value(t, full.kind, .Limit_Exceeded)
+	testing.expect_value(t, full, General_Error.Limit_Exceeded)
 	stats, _ := stream_map_stats(&registry)
 	testing.expect(t, stats.active == 1 && stats.last_local_id == 1)
 	copy_owner := registry
 	_, alias := stream_map_local(&copy_owner)
-	testing.expect_value(t, alias.kind, .Invalid_State)
+	testing.expect_value(t, alias, General_Error.Invalid_State)
 	stream_map_destroy(&copy_owner) // Must not destroy the real owner.
-	testing.expect_value(t, stream_map_reserve(&registry, 4096).kind, .None)
+	testing.expect_value(t, stream_map_reserve(&registry, 4096), nil)
 	_, still_full := stream_map_local(&registry)
-	testing.expect_value(t, still_full.kind, .Limit_Exceeded)
-	_, reset := stream_map_step(&registry, a, .Send_Reset)
-	testing.expect_value(t, reset.kind, .None)
-	testing.expect_value(t, stream_map_reap(&registry, a).kind, .Invalid_State)
-	disposition, late := stream_map_step(&registry, a, .Receive_Headers)
-	testing.expect(t, late.kind == .None && disposition == .Decode_And_Discard)
-	testing.expect_value(t, stream_map_end_grace(&registry, a).kind, .None)
-	testing.expect_value(t, stream_map_reap(&registry, a).kind, .None)
+	testing.expect_value(t, still_full, General_Error.Limit_Exceeded)
+	_, reset, _ := stream_map_step(&registry, a, .Send_Reset)
+	testing.expect_value(t, reset, nil)
+	testing.expect_value(t, stream_map_reap(&registry, a), General_Error.Invalid_State)
+	disposition, late, _ := stream_map_step(&registry, a, .Receive_Headers)
+	testing.expect(t, late == nil && disposition == .Decode_And_Discard)
+	testing.expect_value(t, stream_map_end_grace(&registry, a), nil)
+	testing.expect_value(t, stream_map_reap(&registry, a), nil)
 	b, be := stream_map_local(&registry)
-	testing.expect(t, be.kind == .None && b.stream_id == 3)
+	testing.expect(t, be == nil && b.stream_id == 3)
 	_, stale := stream_map_get(&registry, a)
 	testing.expect(t, !stale)
 	old_state, _ := stream_map_state(&registry, 1)
@@ -1357,9 +1357,9 @@ h2_stream_registry :: proc(t: ^testing.T) {
 	stream_map_destroy(&registry)
 	testing.expect_value(t, track.current_memory_allocated, 0)
 	// The same stable owner address can be reused; old handles still cannot.
-	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 0}, allocator).kind, .None)
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 0}, allocator), nil)
 	c, ce := stream_map_local(&registry)
-	testing.expect_value(t, ce.kind, .None)
+	testing.expect_value(t, ce, nil)
 	testing.expect(t, c.owner_id != b.owner_id)
 	_, old_owner := stream_map_get(&registry, b)
 	testing.expect(t, !old_owner)
@@ -1371,30 +1371,30 @@ h2_stream_registry :: proc(t: ^testing.T) {
 @(test)
 h2_stream_peer_ids_and_reservations :: proc(t: ^testing.T) {
 	registry: Stream_Map
-	testing.expect_value(t, stream_map_init(&registry, {.Server, 2, 0, 0}).kind, .None)
-	_, refused := stream_map_remote(&registry, 5)
-	testing.expect(t, refused.kind == .Limit_Exceeded && refused.scope == .Stream && refused.code == .Refused_Stream)
+	testing.expect_value(t, stream_map_init(&registry, {.Server, 2, 0, 0}), nil)
+	_, refused, refused_scope := stream_map_remote(&registry, 5)
+	testing.expect(t, refused == General_Error.Limit_Exceeded && refused_scope == .Stream)
 	stats, _ := stream_map_stats(&registry)
 	testing.expect(t, stats.last_remote_id == 5 && stats.occupied == 0)
 	state, _ := stream_map_state(&registry, 3)
 	testing.expect_value(t, state, .Closed)
-	_, lower := stream_map_remote(&registry, 3)
-	testing.expect(t, lower.scope == .Connection && lower.code == .Protocol_Error)
-	_, wrong_parity := stream_map_remote(&registry, 6)
-	testing.expect_value(t, wrong_parity.kind, .Protocol_Violation)
+	_, lower, lower_scope := stream_map_remote(&registry, 3)
+	testing.expect(t, lower_scope == .Connection && lower == Error_Code.Protocol_Error)
+	_, wrong_parity, _ := stream_map_remote(&registry, 6)
+	testing.expect_value(t, wrong_parity, Error_Code.Protocol_Error)
 	stream_map_destroy(&registry)
 	// Reserved streams do not consume concurrent active admission. Opening a
 	// reserved response must separately acquire active capacity.
-	testing.expect_value(t, stream_map_init(&registry, {.Client, 2, 0, 1}).kind, .None)
-	promise, pe := stream_map_remote(&registry, 2, promised = true)
-	testing.expect_value(t, pe.kind, .None)
-	_, opening := stream_map_step(&registry, promise, .Receive_Headers)
-	testing.expect_value(t, opening.kind, .Limit_Exceeded)
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 2, 0, 1}), nil)
+	promise, pe, _ := stream_map_remote(&registry, 2, promised = true)
+	testing.expect_value(t, pe, nil)
+	_, opening, _ := stream_map_step(&registry, promise, .Receive_Headers)
+	testing.expect_value(t, opening, General_Error.Limit_Exceeded)
 	info, _ := stream_map_get(&registry, promise)
 	testing.expect_value(t, info.state, .Reserved_Remote)
-	_, reset := stream_map_step(&registry, promise, .Receive_Reset)
-	testing.expect_value(t, reset.kind, .None)
-	testing.expect_value(t, stream_map_reap(&registry, promise).kind, .None)
+	_, reset, _ := stream_map_step(&registry, promise, .Receive_Reset)
+	testing.expect_value(t, reset, nil)
+	testing.expect_value(t, stream_map_reap(&registry, promise), nil)
 	stats, _ = stream_map_stats(&registry)
 	testing.expect(t, stats.active == 0 && stats.reserved == 0)
 	stream_map_destroy(&registry)
@@ -1441,30 +1441,30 @@ h2_stream_allocation_and_exhaustion :: proc(t: ^testing.T) {
 
 		registry: Stream_Map
 		e := stream_map_init(&registry, {.Client, 2, 2, 0}, {stream_fail_allocate, &failure})
-		testing.expect_value(t, e.kind, .Allocation_Failed)
+		testing.expect_value(t, e, mem.Allocator_Error.Out_Of_Memory)
 		testing.expect(t, registry._self == nil && track.current_memory_allocated == 0)
 		failure.fail_at = 0
 		testing.expect_value(
 			t,
-			stream_map_init(&registry, {.Client, 1, 2, 0}, {stream_fail_allocate, &failure}).kind,
-			.None,
+			stream_map_init(&registry, {.Client, 1, 2, 0}, {stream_fail_allocate, &failure}),
+			nil,
 		)
 		handle, he := stream_map_local(&registry)
-		testing.expect_value(t, he.kind, .None)
+		testing.expect_value(t, he, nil)
 		before := track.current_memory_allocated
 		failure.fail_at = failure.call + fail_at
 		re := stream_map_reserve(&registry, 4)
-		testing.expect_value(t, re.kind, .Allocation_Failed)
+		testing.expect_value(t, re, mem.Allocator_Error.Out_Of_Memory)
 		testing.expect_value(t, track.current_memory_allocated, before)
 		_, retained := stream_map_get(&registry, handle)
 		testing.expect(t, retained)
 		failure.fail_at = 0
-		testing.expect_value(t, stream_map_reserve(&registry, 4).kind, .None)
+		testing.expect_value(t, stream_map_reserve(&registry, 4), nil)
 		registry._last_local = MAX_STREAM_ID - 2
 		last, le := stream_map_local(&registry)
-		testing.expect(t, le.kind == .None && last.stream_id == MAX_STREAM_ID)
+		testing.expect(t, le == nil && last.stream_id == MAX_STREAM_ID)
 		_, exhausted := stream_map_local(&registry)
-		testing.expect_value(t, exhausted.kind, .Limit_Exceeded)
+		testing.expect_value(t, exhausted, General_Error.Limit_Exceeded)
 		stream_map_destroy(&registry)
 		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 		mem.tracking_allocator_destroy(&track)
@@ -1474,24 +1474,24 @@ h2_stream_allocation_and_exhaustion :: proc(t: ^testing.T) {
 @(test)
 h2_stream_index_and_generation :: proc(t: ^testing.T) {
 	registry: Stream_Map
-	testing.expect_value(t, stream_map_init(&registry, {.Client, 128, 64, 64}).kind, .None)
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 128, 64, 64}), nil)
 	defer stream_map_destroy(&registry)
 	handles: [128]Stream_Handle
 
 	for i in 0 ..< 64 {
 		h, e := stream_map_local(&registry)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		handles[i] = h
 	}
 
 	// Interleave lower even peer IDs among already registered odd IDs.
 	for i in 0 ..< 64 {
-		h, e := stream_map_remote(&registry, u32(2 * (i + 1)), promised = true)
-		testing.expect_value(t, e.kind, .None)
+		h, e, _ := stream_map_remote(&registry, u32(2 * (i + 1)), promised = true)
+		testing.expect_value(t, e, nil)
 		handles[64 + i] = h
 	}
 
-	testing.expect_value(t, stream_map_reserve(&registry, 65536).kind, .None)
+	testing.expect_value(t, stream_map_reserve(&registry, 65536), nil)
 	old := context
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
@@ -1506,9 +1506,9 @@ h2_stream_index_and_generation :: proc(t: ^testing.T) {
 	for i in 0 ..< 128 {
 		index := (i * 37) % 128
 		h := handles[index]
-		_, e := stream_map_step(&registry, h, .Receive_Reset)
-		testing.expect_value(t, e.kind, .None)
-		testing.expect_value(t, stream_map_reap(&registry, h).kind, .None)
+		_, e, _ := stream_map_step(&registry, h, .Receive_Reset)
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, stream_map_reap(&registry, h), nil)
 		_, stale := stream_map_get(&registry, h)
 		testing.expect(t, !stale)
 
@@ -1523,21 +1523,21 @@ h2_stream_index_and_generation :: proc(t: ^testing.T) {
 	stats, _ := stream_map_stats(&registry)
 	testing.expect(t, stats.occupied == 0 && stats.active == 0 && stats.reserved == 0)
 	stream_map_destroy(&registry)
-	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 0}).kind, .None)
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 0}), nil)
 	h, e := stream_map_local(&registry)
-	testing.expect_value(t, e.kind, .None)
-	_, reset := stream_map_step(&registry, h, .Receive_Reset)
-	testing.expect_value(t, reset.kind, .None)
+	testing.expect_value(t, e, nil)
+	_, reset, _ := stream_map_step(&registry, h, .Receive_Reset)
+	testing.expect_value(t, reset, nil)
 	// Boundary injection verifies that a depleted slot is permanently retired,
 	// not wrapped into an alias of a previously delivered handle.
 	registry._slots[h.slot].generation = max(u64)
 	h.generation = max(u64)
-	testing.expect_value(t, stream_map_reap(&registry, h).kind, .None)
+	testing.expect_value(t, stream_map_reap(&registry, h), nil)
 	_, full := stream_map_local(&registry)
-	testing.expect_value(t, full.kind, .Limit_Exceeded)
-	testing.expect_value(t, stream_map_reserve(&registry, 2).kind, .None)
+	testing.expect_value(t, full, General_Error.Limit_Exceeded)
+	testing.expect_value(t, stream_map_reserve(&registry, 2), nil)
 	fresh, fe := stream_map_local(&registry)
-	testing.expect(t, fe.kind == .None && fresh.stream_id == 3 && fresh.slot != h.slot && fresh.generation == 1)
+	testing.expect(t, fe == nil && fresh.stream_id == 3 && fresh.slot != h.slot && fresh.generation == 1)
 	_, stale := stream_map_get(&registry, h)
 	testing.expect(t, !stale)
 }
@@ -1593,15 +1593,15 @@ h2_stream_reentrant_physical_disposal :: proc(t: ^testing.T) {
 
 		testing.expect_value(
 			t,
-			stream_map_init(registry, {.Client, 1, 1, 0}, {stream_reentry_allocate, &callback}).kind,
-			.None,
+			stream_map_init(registry, {.Client, 1, 1, 0}, {stream_reentry_allocate, &callback}),
+			nil,
 		)
 		callback.armed = true
 
 		if rollback {
 			callback.fail_at = callback.call + 3
 			e := stream_map_reserve(registry, 4)
-			testing.expect_value(t, e.kind, .Allocation_Failed)
+			testing.expect_value(t, e, mem.Allocator_Error.Out_Of_Memory)
 		} else {
 			stream_map_destroy(registry)
 		}
@@ -1695,7 +1695,7 @@ h2_stream_error_with_grant :: proc(t: ^testing.T) {
 
 		registry: Stream_Map
 		error := stream_map_init(&registry, {.Client, 2, 2, 0}, {stream_grant_failure_allocate, &failure})
-		testing.expect_value(t, error.kind, .Allocation_Failed)
+		testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 		testing.expect_value(t, track.current_memory_allocated, 0)
 		// Negative-evidence cleanup only, after measuring the leak. A passing
 		// constructor has already disposed of the unpublished grant.
@@ -1706,13 +1706,13 @@ h2_stream_error_with_grant :: proc(t: ^testing.T) {
 		failure.fail_at = 0
 		testing.expect_value(
 			t,
-			stream_map_init(&registry, {.Client, 1, 2, 0}, {stream_grant_failure_allocate, &failure}).kind,
-			.None,
+			stream_map_init(&registry, {.Client, 1, 2, 0}, {stream_grant_failure_allocate, &failure}),
+			nil,
 		)
 		before := track.current_memory_allocated
 		failure.fail_at = failure.call + fail_at
 		error = stream_map_reserve(&registry, 4)
-		testing.expect_value(t, error.kind, .Allocation_Failed)
+		testing.expect_value(t, error, mem.Allocator_Error.Out_Of_Memory)
 		testing.expect_value(t, track.current_memory_allocated, before)
 
 		if track.current_memory_allocated > before {
@@ -1739,20 +1739,20 @@ h2_stream_unusual_success_grants :: proc(t: ^testing.T) {
 
 			registry: Stream_Map
 			e := stream_map_init(&registry, {.Client, 2, 2, 0}, {stream_grant_failure_allocate, &state})
-			testing.expect_value(t, e.kind, .Allocation_Failed)
+			testing.expect_value(t, e, mem.Allocator_Error.Out_Of_Memory)
 			testing.expect(t, registry._self == nil && track.current_memory_allocated == 0)
 			state.fail_at = 0
 			testing.expect_value(
 				t,
-				stream_map_init(&registry, {.Client, 1, 1, 0}, {stream_grant_failure_allocate, &state}).kind,
-				.None,
+				stream_map_init(&registry, {.Client, 1, 1, 0}, {stream_grant_failure_allocate, &state}),
+				nil,
 			)
 			h, he := stream_map_local(&registry)
-			testing.expect_value(t, he.kind, .None)
+			testing.expect_value(t, he, nil)
 			before := track.current_memory_allocated
 			state.fail_at = state.call + point
 			e = stream_map_reserve(&registry, 4)
-			testing.expect_value(t, e.kind, .Allocation_Failed)
+			testing.expect_value(t, e, mem.Allocator_Error.Out_Of_Memory)
 			testing.expect_value(t, track.current_memory_allocated, before)
 			_, live := stream_map_get(&registry, h)
 			testing.expect(t, live)
@@ -1768,13 +1768,13 @@ h2_stream_directional :: proc(t: ^testing.T) {
 	for role in ([]Role{.Client, .Server}) {
 		registry: Stream_Map
 		assert(
-			stream_map_init(&registry, {role = role, initial_capacity = 4, max_active = 4, max_reserved = 2}, rt.heap_allocator()).kind ==
-			.None,
+			stream_map_init(&registry, {role = role, initial_capacity = 4, max_active = 4, max_reserved = 2}, rt.heap_allocator()) ==
+			nil,
 		)
 		local, le := stream_map_local(&registry, role == .Server, false)
-		assert(le.kind == .None)
-		remote, re := stream_map_remote(&registry, 1 if role == .Server else 2, role == .Client, false)
-		assert(re.kind == .None)
+		assert(le == nil)
+		remote, re, _ := stream_map_remote(&registry, 1 if role == .Server else 2, role == .Client, false)
+		assert(re == nil)
 		before, ok := stream_map_directional_stats(&registry)
 		assert(ok)
 		testing.expect(
@@ -1784,27 +1784,27 @@ h2_stream_directional :: proc(t: ^testing.T) {
 		)
 		promised := local if role == .Server else remote
 		action := Stream_Action.Send_Headers if role == .Server else .Receive_Headers
-		_, activated := stream_map_step(&registry, promised, action, false)
-		assert(activated.kind == .None)
+		_, activated, _ := stream_map_step(&registry, promised, action, false)
+		assert(activated == nil)
 		active, _ := stream_map_directional_stats(&registry)
 		testing.expect(t, active.local_active == 1 && active.remote_active == 1)
 		// Output DATA END uses this same mutation seam, including server local push.
 		ending := Stream_Action.Send_Data if role == .Server else .Receive_Data
-		_, closed := stream_map_step(&registry, promised, ending, true)
-		assert(closed.kind == .None)
+		_, closed, _ := stream_map_step(&registry, promised, ending, true)
+		assert(closed == nil)
 		after, _ := stream_map_directional_stats(&registry)
 		testing.expect(
 			t,
 			after.local_active == (0 if role == .Server else 1) &&
 			after.remote_active == (0 if role == .Client else 1),
 		)
-		_, invalid := stream_map_step(&registry, promised, .Send_Headers)
-		testing.expect(t, invalid.kind != .None)
+		_, invalid, _ := stream_map_step(&registry, promised, .Send_Headers)
+		testing.expect(t, invalid != nil)
 		unchanged, _ := stream_map_directional_stats(&registry)
 		testing.expect_value(t, unchanged, after)
 		assert(
-			stream_map_end_grace(&registry, promised).kind == .None &&
-			stream_map_reap(&registry, promised).kind == .None,
+			stream_map_end_grace(&registry, promised) == nil &&
+			stream_map_reap(&registry, promised) == nil,
 		)
 		reaped, _ := stream_map_directional_stats(&registry)
 		testing.expect_value(t, reaped, after)
@@ -1815,11 +1815,11 @@ h2_stream_directional :: proc(t: ^testing.T) {
 @(test)
 h2_peer_settings_closed_send_window :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Client)
 	fields := test_send_fields()
 	stream, error := connection_open(&c, fields[:], true)
-	assert(error.kind == .None)
+	assert(error == nil)
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	wire: Test_Receive_Wire
@@ -1829,8 +1829,8 @@ h2_peer_settings_closed_send_window :: proc(t: ^testing.T) {
 	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
 	testing.expect(
 		t,
-		received.error.kind == .None && capture.terminals == 0,
+		received.error == nil && capture.terminals == 0,
 		"SETTINGS overflowed an inactive closed sending direction",
 	)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }

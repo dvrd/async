@@ -10,7 +10,7 @@ import "core:os"
 // error even when the payload is absent; a short buffer is Need_Input, not a frame.
 @(private)
 h2_gate_accepted :: proc(result: Decode_Result) -> bool {
-	return result.error.kind == .None && result.status == .Ready && result.consumed > 0
+	return result.error == nil && result.status == .Ready && result.consumed > 0
 }
 
 @(private)
@@ -33,17 +33,17 @@ h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	view, result := frame_decode(header[:], INITIAL_MAX_FRAME_SIZE)
 	testing.expect(t, !h2_gate_accepted(result), "oversize DATA frame accepted")
 	testing.expect(t, result.consumed == 0 && result.status != .Need_Input)
-	testing.expect(t, result.error.kind == .Protocol_Violation && result.error.code == .Frame_Size_Error)
+	testing.expect(t, result.error == Error_Code.Frame_Size_Error)
 	testing.expect_value(t, len(view.payload), 0)
 	_, limited := frame_header_decode(header[:], INITIAL_MAX_FRAME_SIZE)
-	testing.expect(t, limited.error.code == .Frame_Size_Error && limited.consumed == 0)
+	testing.expect(t, limited.error == Error_Code.Frame_Size_Error && limited.consumed == 0)
 
 	h2_gate_put(header[:], MAX_FRAME_SIZE, u8(Frame_Type.Data), 0, 1)
 	_, result = frame_decode(header[:], MAX_FRAME_SIZE)
 	testing.expect(t, !h2_gate_accepted(result), "truncated maximum DATA frame accepted")
-	testing.expect(t, result.status == .Need_Input && result.consumed == 0 && result.error.kind == .None)
+	testing.expect(t, result.status == .Need_Input && result.consumed == 0 && result.error == nil)
 	_, result = frame_decode(header[:], INITIAL_MAX_FRAME_SIZE)
-	testing.expect(t, result.error.code == .Frame_Size_Error && result.consumed == 0 && result.status != .Need_Input)
+	testing.expect(t, result.error == Error_Code.Frame_Size_Error && result.consumed == 0 && result.status != .Need_Input)
 
 	ping: [17]u8
 	h2_gate_put(ping[:], 8, u8(Frame_Type.Ping), 0, 0)
@@ -51,17 +51,17 @@ h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	for n in 0 ..< len(ping) {
 		_, result = frame_decode(ping[:n], INITIAL_MAX_FRAME_SIZE)
 		testing.expect(t, !h2_gate_accepted(result), "truncated PING accepted")
-		testing.expect(t, result.status == .Need_Input && result.consumed == 0 && result.error.kind == .None)
+		testing.expect(t, result.status == .Need_Input && result.consumed == 0 && result.error == nil)
 	}
 
 	h2_gate_put(ping[:], 9, u8(Frame_Type.Ping), 0, 0)
 	_, result = frame_decode(ping[:9], INITIAL_MAX_FRAME_SIZE)
 	testing.expect(t, !h2_gate_accepted(result) && result.status != .Need_Input, "oversize PING accepted")
-	testing.expect(t, result.error.code == .Frame_Size_Error && result.consumed == 0)
+	testing.expect(t, result.error == Error_Code.Frame_Size_Error && result.consumed == 0)
 
 	h2_gate_put(header[:], 0, u8(Frame_Type.Data), 0, 0)
 	_, result = frame_decode(header[:], INITIAL_MAX_FRAME_SIZE)
-	testing.expect(t, !h2_gate_accepted(result) && result.error.code == .Protocol_Error && result.consumed == 0)
+	testing.expect(t, !h2_gate_accepted(result) && result.error == Error_Code.Protocol_Error && result.consumed == 0)
 
 	encoded: [9]u8
 	for &b in encoded {
@@ -69,10 +69,10 @@ h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	}
 	before := encoded
 	n, err := frame_header_encode(encoded[:], {length = MAX_FRAME_SIZE + 1, kind = .Data, stream_id = 1})
-	testing.expect(t, err.kind == .Invalid_Input && n == 0, "oversize header encode accepted")
+	testing.expect(t, err == .Invalid_Input && n == 0, "oversize header encode accepted")
 	testing.expect_value(t, encoded, before)
 	n, err = frame_header_encode(encoded[:8], {length = 0, kind = .Data, stream_id = 1})
-	testing.expect(t, err.kind == .Destination_Undersized && n == 0)
+	testing.expect(t, err == .Destination_Undersized && n == 0)
 	testing.expect_value(t, encoded, before)
 
 	scratch: [1]u8
@@ -83,7 +83,7 @@ h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	}
 	out_before := out
 	n, err = data_frame_encode(out[:], 1, {data = body})
-	testing.expect(t, err.kind == .Limit_Exceeded && n == 0, "oversize DATA encode accepted")
+	testing.expect(t, err == General_Error.Limit_Exceeded && n == 0, "oversize DATA encode accepted")
 	testing.expect_value(t, out, out_before)
 }
 
@@ -95,27 +95,27 @@ h2_gate_bounded_round_trip :: proc(t: ^testing.T) {
 		b = 0xa5
 	}
 	n, err := data_frame_encode(dst[:], 1, {data = payload[:], end_stream = true})
-	testing.expect(t, err.kind == .None && n == FRAME_HEADER_SIZE + len(payload) && n <= len(dst))
+	testing.expect(t, err == nil && n == FRAME_HEADER_SIZE + len(payload) && n <= len(dst))
 	view, result := frame_decode(dst[:n], INITIAL_MAX_FRAME_SIZE)
 	testing.expect(t, h2_gate_accepted(result) && result.consumed == n)
-	decoded, decoded_err := data_payload_decode(view)
-	testing.expect(t, decoded_err.kind == .None && decoded.end_stream && string(decoded.data) == "abc")
+	decoded, decoded_err, _ := data_payload_decode(view)
+	testing.expect(t, decoded_err == nil && decoded.end_stream && string(decoded.data) == "abc")
 
 	for &b in dst {
 		b = 0xa5
 	}
 	before := dst
 	n, err = data_frame_encode(dst[:8], 1, {data = payload[:]})
-	testing.expect(t, err.kind == .Destination_Undersized && n == 0)
+	testing.expect(t, err == .Destination_Undersized && n == 0)
 	testing.expect_value(t, dst, before)
 
 	n, err = settings_frame_encode(dst[:], nil, true)
-	testing.expect(t, err.kind == .None && n == FRAME_HEADER_SIZE)
+	testing.expect(t, err == nil && n == FRAME_HEADER_SIZE)
 	_, result = frame_decode(dst[:n], INITIAL_MAX_FRAME_SIZE)
 	testing.expect(t, h2_gate_accepted(result) && result.consumed == n)
 
 	n, err = ping_frame_encode(dst[:], {opaque = {1, 2, 3, 4, 5, 6, 7, 8}})
-	testing.expect(t, err.kind == .None && n == FRAME_HEADER_SIZE + 8)
+	testing.expect(t, err == nil && n == FRAME_HEADER_SIZE + 8)
 	_, result = frame_decode(dst[:n - 1], INITIAL_MAX_FRAME_SIZE)
 	testing.expect(t, !h2_gate_accepted(result) && result.status == .Need_Input && result.consumed == 0)
 	_, result = frame_decode(dst[:n], INITIAL_MAX_FRAME_SIZE)
@@ -221,12 +221,12 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 		if max_size < INITIAL_MAX_FRAME_SIZE {
 			// Below the protocol minimum the decoder rejects the configuration.
 			_, config := frame_decode(input, max_size)
-			testing.expect_value(t, config.error.kind, Error_Kind.Invalid_Config)
+			testing.expect_value(t, config.error, General_Error.Invalid_Config)
 			max_size = INITIAL_MAX_FRAME_SIZE
 		}
 
 		view, result := frame_decode(input, max_size)
-		if result.error.kind != .None {
+		if result.error != nil {
 			testing.expect_value(t, result.consumed, 0)
 			continue
 		}
@@ -242,31 +242,31 @@ frame_decoders_survive_mutated_and_random_frames :: proc(t: ^testing.T) {
 
 		// Every typed decoder on the same view: all but the one that matches
 		// must refuse, and none may read outside the payload.
-		if data, error := data_payload_decode(view); error.kind == .None {
+		if data, error, _ := data_payload_decode(view); error == nil {
 			testing.expect(t, fuzz_inside(data.data, input), "data outside the input")
 		}
-		if headers, error := headers_payload_decode(view); error.kind == .None {
+		if headers, error, _ := headers_payload_decode(view); error == nil {
 			testing.expect(t, fuzz_inside(headers.fragment, input), "a fragment outside the input")
 		}
-		if promise, error := push_promise_payload_decode(view); error.kind == .None {
+		if promise, error, _ := push_promise_payload_decode(view); error == nil {
 			testing.expect(t, fuzz_inside(promise.fragment, input), "a fragment outside the input")
 		}
-		if goaway, error := goaway_payload_decode(view); error.kind == .None {
+		if goaway, error, _ := goaway_payload_decode(view); error == nil {
 			testing.expect(t, fuzz_inside(goaway.debug, input), "debug data outside the input")
 		}
-		if continuation, error := continuation_payload_decode(view); error.kind == .None {
+		if continuation, error, _ := continuation_payload_decode(view); error == nil {
 			testing.expect(t, fuzz_inside(continuation.fragment, input), "a fragment outside the input")
 		}
-		if entries, error := settings_payload_decode(view); error.kind == .None {
+		if entries, error, _ := settings_payload_decode(view); error == nil {
 			for index in 0 ..< settings_count(entries) {
 				_, found := settings_at(entries, index)
 				testing.expect(t, found, "a counted setting is missing")
 			}
 		}
-		_, _ = priority_payload_decode(view)
-		_, _ = rst_stream_payload_decode(view)
-		_, _ = ping_payload_decode(view)
-		_, _ = window_update_payload_decode(view)
+		_, _, _ = priority_payload_decode(view)
+		_, _, _ = rst_stream_payload_decode(view)
+		_, _, _ = ping_payload_decode(view)
+		_, _, _ = window_update_payload_decode(view)
 	}
 
 	testing.expectf(t, accepted > FUZZ_ROUNDS / 10, "too few mutated frames stayed valid: %d", accepted)
@@ -323,7 +323,7 @@ payload_test_encode :: proc(kind: Frame_Type, dst, source: []u8) -> (int, Error)
 		return continuation_frame_encode(dst, 1, {fragment = source, end_headers = true})
 	}
 
-	return 0, {kind = .Invalid_Input}
+	return 0, .Invalid_Input
 }
 
 @(private)
@@ -349,17 +349,17 @@ payload_test_encoders :: proc(t: ^testing.T) {
 		expected := frame_test_bytes(text, gold[:])
 		output: [128]u8
 		size, error := payload_test_encode(Frame_Type(index), output[:], []u8{0x88, 0x87})
-		testing.expect(t, error.kind == .None && size == len(expected))
+		testing.expect(t, error == nil && size == len(expected))
 		testing.expect(t, bytes.equal(output[:size], expected))
 		_, parsed := frame_decode(output[:size], INITIAL_MAX_FRAME_SIZE)
-		testing.expect(t, parsed.error.kind == .None && parsed.consumed == size)
+		testing.expect(t, parsed.error == nil && parsed.consumed == size)
 		for cut in 0 ..< size {
 			for &value in output {
 				value = 0xa5
 			}
 			before := output
 			_, rejected := payload_test_encode(Frame_Type(index), output[:cut], []u8{0x88, 0x87})
-			testing.expect_value(t, rejected.kind, .Destination_Undersized)
+			testing.expect_value(t, rejected, General_Error.Destination_Undersized)
 			testing.expect_value(t, output, before)
 		}
 	}
@@ -373,11 +373,11 @@ payload_test_encoders :: proc(t: ^testing.T) {
 			padding = u8(0)
 		}
 		size, error := data_frame_encode(output[:], 1, {padding = padding})
-		testing.expect(t, error.kind == .None && size == (10 if padded else 9))
+		testing.expect(t, error == nil && size == (10 if padded else 9))
 		frame, _ := frame_decode(output[:size], INITIAL_MAX_FRAME_SIZE)
-		value, decoded := data_payload_decode(frame)
+		value, decoded, _ := data_payload_decode(frame)
 		_, has_padding := value.padding.?
-		testing.expect(t, decoded.kind == .None && has_padding == padded)
+		testing.expect(t, decoded == nil && has_padding == padded)
 		testing.expect_value(t, value.flow_bytes, u32(size - 9))
 	}
 }
@@ -389,11 +389,11 @@ payload_test_views :: proc(t: ^testing.T) {
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
 	buffer: [128]u8
 	frame, _ := frame_decode(frame_test_bytes("00000600090000000102616263ffff", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	data, de := data_payload_decode(frame)
+	data, de, _ := data_payload_decode(frame)
 	pad, present := data.padding.?
 	testing.expect(
 		t,
-		de.kind == .None &&
+		de == nil &&
 		string(data.data) == "abc" &&
 		data.flow_bytes == 6 &&
 		data.end_stream &&
@@ -402,12 +402,12 @@ payload_test_views :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, bytes.alias(data.data, frame.payload))
 	frame, _ = frame_decode(frame_test_bytes("000007012d000000030080000001ff88", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	head, he := headers_payload_decode(frame)
+	head, he, _ := headers_payload_decode(frame)
 	priority, has_priority := head.priority.?
 	pad, present = head.padding.?
 	testing.expect(
 		t,
-		he.kind == .None &&
+		he == nil &&
 		head.end_headers &&
 		head.end_stream &&
 		has_priority &&
@@ -424,44 +424,44 @@ payload_test_views :: proc(t: ^testing.T) {
 		bytes.alias(head.fragment, frame.payload),
 	)
 	frame, _ = frame_decode(frame_test_bytes("00000502000000000380000003ff", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	prio, pe := priority_payload_decode(frame)
-	testing.expect(t, pe.kind == .None && prio.dependency == 3 && prio.exclusive && prio.weight == 255)
+	prio, pe, _ := priority_payload_decode(frame)
+	testing.expect(t, pe == nil && prio.dependency == 3 && prio.exclusive && prio.weight == 255)
 	frame, _ = frame_decode(frame_test_bytes("00000403ff00000005deadbeef", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	reset, re := rst_stream_payload_decode(frame)
-	testing.expect(t, re.kind == .None && u32(reset.code) == 0xdeadbeef)
+	reset, re, _ := rst_stream_payload_decode(frame)
+	testing.expect(t, re == nil && u32(reset.code) == 0xdeadbeef)
 	frame, _ = frame_decode(frame_test_bytes("0000050504000000018000000282", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	push, pse := push_promise_payload_decode(frame)
+	push, pse, _ := push_promise_payload_decode(frame)
 	testing.expect(
 		t,
-		pse.kind == .None &&
+		pse == nil &&
 		push.promised_stream_id == 2 &&
 		push.end_headers &&
 		bytes.alias(push.fragment, frame.payload),
 	)
 	frame, _ = frame_decode(frame_test_bytes("0000080601000000000001020304050607", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	ping, pie := ping_payload_decode(frame)
+	ping, pie, _ := ping_payload_decode(frame)
 	frame.payload[0] = 0xff
-	testing.expect(t, pie.kind == .None && ping.ack && ping.opaque[0] == 0 && ping.opaque[7] == 7)
+	testing.expect(t, pie == nil && ping.ack && ping.opaque[0] == 0 && ping.opaque[7] == 7)
 	frame, _ = frame_decode(
 		frame_test_bytes("00000a07ff0000000080000007ffffffffdead", buffer[:]),
 		INITIAL_MAX_FRAME_SIZE,
 	)
-	goaway, ge := goaway_payload_decode(frame)
+	goaway, ge, _ := goaway_payload_decode(frame)
 	testing.expect(
 		t,
-		ge.kind == .None &&
+		ge == nil &&
 		goaway.last_stream_id == 7 &&
 		u32(goaway.code) == 0xffffffff &&
 		bytes.alias(goaway.debug, frame.payload),
 	)
 	frame, _ = frame_decode(frame_test_bytes("00000408ff00000000ffffffff", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	window, we := window_update_payload_decode(frame)
-	testing.expect(t, we.kind == .None && window.increment == MAX_STREAM_ID)
+	window, we, _ := window_update_payload_decode(frame)
+	testing.expect(t, we == nil && window.increment == MAX_STREAM_ID)
 	frame, _ = frame_decode(frame_test_bytes("0000020904000000018287", buffer[:]), INITIAL_MAX_FRAME_SIZE)
-	continuation, ce := continuation_payload_decode(frame)
+	continuation, ce, _ := continuation_payload_decode(frame)
 	testing.expect(
 		t,
-		ce.kind == .None &&
+		ce == nil &&
 		continuation.end_headers &&
 		len(continuation.fragment) == 2 &&
 		bytes.alias(continuation.fragment, frame.payload),
@@ -480,12 +480,12 @@ payload_test_settings :: proc(t: ^testing.T) {
 
 	buffer: [64]u8
 	size, error := settings_frame_encode(buffer[:], entries[:])
-	assert(error.kind == .None)
+	assert(error == nil)
 	frame, _ := frame_decode(buffer[:size], INITIAL_MAX_FRAME_SIZE)
-	settings, se := settings_payload_decode(frame)
+	settings, se, _ := settings_payload_decode(frame)
 	testing.expect(
 		t,
-		se.kind == .None &&
+		se == nil &&
 		!settings.ack &&
 		settings_count(settings) == 4 &&
 		bytes.alias(settings.wire, frame.payload),
@@ -501,10 +501,10 @@ payload_test_settings :: proc(t: ^testing.T) {
 	testing.expect(t, !negative && !beyond)
 	testing.expect_value(t, settings_count({wire = []u8{0}}), 0)
 	size, error = settings_frame_encode(buffer[:], nil, true)
-	testing.expect(t, error.kind == .None && size == 9)
+	testing.expect(t, error == nil && size == 9)
 	frame, _ = frame_decode(buffer[:size], INITIAL_MAX_FRAME_SIZE)
-	settings, se = settings_payload_decode(frame)
-	testing.expect(t, se.kind == .None && settings.ack && settings_count(settings) == 0)
+	settings, se, _ = settings_payload_decode(frame)
+	testing.expect(t, se == nil && settings.ack && settings_count(settings) == 0)
 }
 
 @(private)
@@ -534,41 +534,52 @@ payload_test_errors :: proc(t: ^testing.T) {
 		_, result := frame_decode(frame_test_bytes(sample.wire, buffer[:]), INITIAL_MAX_FRAME_SIZE)
 		testing.expect(
 			t,
-			result.error.kind == .Protocol_Violation &&
-			result.error.scope == sample.scope &&
-			result.error.code == sample.code &&
+			result.scope == sample.scope &&
+			result.error == sample.code &&
 			result.consumed == 0,
 		)
-		if sample.scope == .Stream {
-			testing.expect_value(t, result.error.stream_id, u32(7))
-		}
 	}
 
 	bad := Frame_View {
 		header = {kind = Frame_Type(255)},
 	}
 
-	_, a := data_payload_decode(bad)
-	_, b := headers_payload_decode(bad)
-	_, c := priority_payload_decode(bad)
-	_, d := rst_stream_payload_decode(bad)
-	_, e := settings_payload_decode(bad)
-	_, f := push_promise_payload_decode(bad)
-	_, g := ping_payload_decode(bad)
-	_, h := goaway_payload_decode(bad)
-	_, i := window_update_payload_decode(bad)
-	_, j := continuation_payload_decode(bad)
+	_, a, a_scope := data_payload_decode(bad)
+	_, b, b_scope := headers_payload_decode(bad)
+	_, c, c_scope := priority_payload_decode(bad)
+	_, d, d_scope := rst_stream_payload_decode(bad)
+	_, e, e_scope := settings_payload_decode(bad)
+	_, f, f_scope := push_promise_payload_decode(bad)
+	_, g, g_scope := ping_payload_decode(bad)
+	_, h, h_scope := goaway_payload_decode(bad)
+	_, i, i_scope := window_update_payload_decode(bad)
+	_, j, j_scope := continuation_payload_decode(bad)
 
 	for error in ([10]Error{a, b, c, d, e, f, g, h, i, j}) {
-		testing.expect(t, error.kind == .Invalid_Input && error.scope == .Local)
+		testing.expect_value(t, error, General_Error.Invalid_Input)
+	}
+
+	for scope in ([10]Error_Scope {
+			a_scope,
+			b_scope,
+			c_scope,
+			d_scope,
+			e_scope,
+			f_scope,
+			g_scope,
+			h_scope,
+			i_scope,
+			j_scope,
+		}) {
+		testing.expect_value(t, scope, Error_Scope.Local)
 	}
 
 	bad = {
 		header = {kind = .Data, length = 1, stream_id = 1},
 	}
 
-	_, mismatch := data_payload_decode(bad)
-	testing.expect(t, mismatch.kind == .Invalid_Input && mismatch.scope == .Local)
+	_, mismatch, mismatch_scope := data_payload_decode(bad)
+	testing.expect(t, mismatch == .Invalid_Input && mismatch_scope == .Local)
 
 	for fault in 0 ..< 8 {
 		output: [64]u8
@@ -601,7 +612,7 @@ payload_test_errors :: proc(t: ^testing.T) {
 			_, error = settings_frame_encode(output[:], []Setting{{.Enable_Push, 0}}, true)
 		}
 
-		testing.expect(t, error.kind == .Invalid_Input && error.scope == .Local)
+		testing.expect(t, error == .Invalid_Input)
 		testing.expect_value(t, output, before)
 	}
 }
@@ -620,7 +631,7 @@ payload_test_aliases :: proc(t: ^testing.T) {
 			}
 			before := buffer
 			_, error := payload_test_encode(kind, buffer[:], buffer[offset:offset + 2])
-			testing.expect_value(t, error.kind, .Overlapping_Buffers)
+			testing.expect_value(t, error, General_Error.Overlapping_Buffers)
 			testing.expect_value(t, buffer, before)
 		}
 
@@ -629,7 +640,7 @@ payload_test_aliases :: proc(t: ^testing.T) {
 		buffer: [128]u8
 		buffer[64], buffer[65] = 0x88, 0x87
 		_, disjoint := payload_test_encode(kind, buffer[:], buffer[64:66])
-		testing.expect_value(t, disjoint.kind, .None)
+		testing.expect_value(t, disjoint, nil)
 		testing.expect(t, buffer[64] == 0x88 && buffer[65] == 0x87)
 	}
 
@@ -642,7 +653,7 @@ payload_test_aliases :: proc(t: ^testing.T) {
 
 	for offset in ([2]int{0, 4}) {
 		_, error := settings_frame_encode(source[offset:], entries[:1])
-		testing.expect_value(t, error.kind, .Overlapping_Buffers)
+		testing.expect_value(t, error, General_Error.Overlapping_Buffers)
 		testing.expect_value(t, entries, before)
 	}
 }
@@ -658,20 +669,20 @@ payload_test_maximum :: proc(t: ^testing.T) {
 	defer context = original
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
 	_, oversized := data_frame_encode(output[:], 1, {data = source})
-	testing.expect_value(t, oversized.kind, .Limit_Exceeded)
+	testing.expect_value(t, oversized, General_Error.Limit_Exceeded)
 	testing.expect_value(t, output[0], u8(0))
 	size, error := data_frame_encode(output[:], 1, {data = source[:int(MAX_FRAME_SIZE)], flow_bytes = 7})
-	testing.expect(t, error.kind == .None && size == len(output))
+	testing.expect(t, error == nil && size == len(output))
 	frame, decoded := frame_decode(output[:size], MAX_FRAME_SIZE)
-	value, parsed := data_payload_decode(frame)
-	testing.expect(t, decoded.error.kind == .None && parsed.kind == .None && value.flow_bytes == MAX_FRAME_SIZE)
+	value, parsed, _ := data_payload_decode(frame)
+	testing.expect(t, decoded.error == nil && parsed == nil && value.flow_bytes == MAX_FRAME_SIZE)
 	testing.expect(
 		t,
 		len(value.data) == int(MAX_FRAME_SIZE) && value.data[0] == 0x61 && value.data[len(value.data) - 1] == 0x7a,
 	)
 	before := output[0]
 	_, padded_overflow := data_frame_encode(output[:], 1, {data = source[:int(MAX_FRAME_SIZE)], padding = u8(0)})
-	testing.expect(t, padded_overflow.kind == .Limit_Exceeded && output[0] == before)
+	testing.expect(t, padded_overflow == General_Error.Limit_Exceeded && output[0] == before)
 }
 
 // Numeric fixtures follow RFC9113 section6 frame layouts. SETTINGS is the
@@ -723,11 +734,11 @@ frame_test_vectors :: proc(t: ^testing.T) {
 
 		for cut in 0 ..< len(wire) {
 			_, short := frame_decode(wire[:cut], INITIAL_MAX_FRAME_SIZE)
-			testing.expect(t, short.status == .Need_Input && short.consumed == 0 && short.error.kind == .None)
+			testing.expect(t, short.status == .Need_Input && short.consumed == 0 && short.error == nil)
 		}
 
 		frame, decoded := frame_decode(wire, INITIAL_MAX_FRAME_SIZE)
-		testing.expect(t, decoded.status == .Ready && decoded.consumed == len(wire) && decoded.error.kind == .None)
+		testing.expect(t, decoded.status == .Ready && decoded.consumed == len(wire) && decoded.error == nil)
 		testing.expect_value(t, int(frame.header.length), len(wire) - 9)
 		if index < 10 {
 			testing.expect_value(t, u8(frame.header.kind), u8(index))
@@ -742,7 +753,7 @@ frame_test_vectors :: proc(t: ^testing.T) {
 		copy(buffer[:], before[:])
 		output: [9]u8
 		size, error := frame_header_encode(output[:], frame.header)
-		testing.expect(t, size == 9 && error.kind == .None)
+		testing.expect(t, size == 9 && error == nil)
 		expected: [9]u8
 		copy(expected[:], wire[:9])
 		expected[5] &= 0x7f
@@ -754,7 +765,7 @@ frame_test_vectors :: proc(t: ^testing.T) {
 			}
 			previous := output
 			_, rejected := frame_header_encode(output[:cut], frame.header)
-			testing.expect_value(t, rejected.kind, .Destination_Undersized)
+			testing.expect_value(t, rejected, General_Error.Destination_Undersized)
 			testing.expect_value(t, output, previous)
 		}
 
@@ -796,21 +807,17 @@ frame_test_errors :: proc(t: ^testing.T) {
 		_, result := frame_header_decode(wire, INITIAL_MAX_FRAME_SIZE)
 		testing.expect(
 			t,
-			result.error.kind == .Protocol_Violation &&
-			result.error.scope == sample.scope &&
-			result.error.code == sample.code,
+			result.scope == sample.scope &&
+			result.error == sample.code,
 		)
 		testing.expect_value(t, result.consumed, 0)
 		_, result = frame_decode(wire, INITIAL_MAX_FRAME_SIZE)
-		testing.expect(t, result.error.scope == sample.scope && result.error.code == sample.code)
-		if sample.scope == .Stream {
-			testing.expect_value(t, result.error.stream_id, u32(1))
-		}
+		testing.expect(t, result.scope == sample.scope && result.error == sample.code)
 	}
 
 	for maximum in ([3]u32{0, INITIAL_MAX_FRAME_SIZE - 1, MAX_FRAME_SIZE + 1}) {
 		_, result := frame_header_decode(nil, maximum)
-		testing.expect(t, result.error.kind == .Invalid_Config && result.error.scope == .Local && result.consumed == 0)
+		testing.expect(t, result.error == General_Error.Invalid_Config && result.scope == .Local && result.consumed == 0)
 	}
 
 	for header in ([]Frame_Header {
@@ -825,7 +832,7 @@ frame_test_errors :: proc(t: ^testing.T) {
 		}
 		before := output
 		_, error := frame_header_encode(output[:], header)
-		testing.expect(t, error.kind == .Invalid_Input && error.scope == .Local)
+		testing.expect(t, error == .Invalid_Input)
 		testing.expect_value(t, output, before)
 	}
 }
@@ -842,16 +849,16 @@ frame_test_maximum :: proc(t: ^testing.T) {
 
 	for cut in ([4]int{0, 8, 9, len(wire) - 2}) {
 		_, result := frame_decode(wire[:cut], MAX_FRAME_SIZE)
-		testing.expect(t, result.status == .Need_Input && result.consumed == 0 && result.error.kind == .None)
+		testing.expect(t, result.status == .Need_Input && result.consumed == 0 && result.error == nil)
 	}
 
 	view, result := frame_decode(wire, MAX_FRAME_SIZE)
-	testing.expect(t, result.error.kind == .None && result.consumed == len(wire) - 1)
+	testing.expect(t, result.error == nil && result.consumed == len(wire) - 1)
 	testing.expect_value(t, len(view.payload), int(MAX_FRAME_SIZE))
 	testing.expect_value(t, view.header.stream_id, u32(1))
 	testing.expect(t, bytes.alias(view.payload, wire))
 	_, limited := frame_decode(wire, INITIAL_MAX_FRAME_SIZE)
-	testing.expect(t, limited.error.kind == .Protocol_Violation && limited.error.code == .Frame_Size_Error)
+	testing.expect(t, limited.error == Error_Code.Frame_Size_Error)
 }
 
 Gate_Outcome :: enum {
@@ -894,7 +901,7 @@ h2_release_oom :: proc(
 h2_release_frame_closed :: proc(src: []u8) -> bool {
 	_, result := frame_decode(src, INITIAL_MAX_FRAME_SIZE)
 
-	if result.error.kind != .None || result.status != .Ready {
+	if result.error != nil || result.status != .Ready {
 		return result.consumed == 0
 	}
 
@@ -921,7 +928,7 @@ h2_release_tally :: proc(rows: []Gate_Outcome) -> (pass, skipped, unsupported: i
 h2_release_gate :: proc(t: ^testing.T) {
 	seed: [32]u8
 	n, err := data_frame_encode(seed[:], 1, {data = []u8{'a', 'b', 'c'}, end_stream = true})
-	testing.expect(t, err.kind == .None && n > 9 && h2_release_frame_closed(seed[:n]))
+	testing.expect(t, err == nil && n > 9 && h2_release_frame_closed(seed[:n]))
 
 	corpus_passes := 0
 	mutated: [32]u8
@@ -941,7 +948,7 @@ h2_release_gate :: proc(t: ^testing.T) {
 
 	http1 := transmute([]u8)string("GET / HTTP/1.1\r\n\r\n")
 	_, http1_result := frame_decode(http1, INITIAL_MAX_FRAME_SIZE)
-	refused := http1_result.consumed == 0 && (http1_result.error.kind != .None || http1_result.status != .Ready)
+	refused := http1_result.consumed == 0 && (http1_result.error != nil || http1_result.status != .Ready)
 	testing.expect(t, refused, "HTTP/1 bytes accepted as an HTTP/2 frame")
 	unsupported := Gate_Outcome.Unsupported if refused else .Pass
 
@@ -964,8 +971,8 @@ h2_release_gate :: proc(t: ^testing.T) {
 
 		connection: Connection
 		init_error := connection_init(&connection, connection_fixture_config(.Server), {}, allocator)
-		testing.expect_value(t, init_error.kind, .Allocation_Failed)
-		testing.expect_value(t, init_error.allocation, mem.Allocator_Error.Out_Of_Memory)
+		testing.expect_value(t, init_error, mem.Allocator_Error.Out_Of_Memory)
+		testing.expect_value(t, init_error, mem.Allocator_Error.Out_Of_Memory)
 		testing.expect(t, connection._self == nil && connection._state == nil && !connection._busy)
 		testing.expect(t, fault.calls >= fail_at)
 		testing.expect_value(t, track.current_memory_allocated, baseline)

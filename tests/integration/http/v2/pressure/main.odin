@@ -104,10 +104,10 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 
 		allocator := mem.Allocator{fault_allocator, &healthy}
 		c: h2.Connection
-		assert(h2.connection_init(&c, config_for(role, root), {header_sections = 1}, allocator).kind == .None)
+		assert(h2.connection_init(&c, config_for(role, root), {header_sections = 1}, allocator) == nil)
 		allocations := healthy.calls
 		assert(allocations > 0)
-		assert(h2.connection_destroy(&c).kind == .None && tracking.current_memory_allocated == baseline)
+		assert(h2.connection_destroy(&c) == nil && tracking.current_memory_allocated == baseline)
 
 		for at in 1 ..= allocations {
 			for mode in 0 ..< 6 {
@@ -119,7 +119,7 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 
 				selected := mem.Allocator{fault_allocator, &fault}
 				failure := h2.connection_init(&c, config_for(role, root), {header_sections = 1}, selected)
-				assert(failure.kind != .None && fault.triggered && fault.whole == nil)
+				assert(failure != nil && fault.triggered && fault.whole == nil)
 				assert(fault.returned == (0 if mode < 2 else 1))
 				_, valid := h2.connection_stats(&c)
 				assert(!valid)
@@ -136,8 +136,8 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 		zero_baseline := tracking.current_memory_allocated
 		limited := h2.connection_init(&c, config_for(role, zero), {header_sections = 1}, a)
 		assert(
-			limited.kind == .Budget_Rejected && limited.budget == .Limit_Exceeded ||
-			limited.kind == .Allocation_Failed && limited.allocation == .Out_Of_Memory,
+			limited == budget.Scope_Error.Limit_Exceeded ||
+			limited == mem.Allocator_Error.Out_Of_Memory,
 		)
 		zero_view, zv := budget.snapshot(zero)
 		assert(
@@ -153,13 +153,13 @@ constructor_faults :: proc(a: mem.Allocator, tracking: ^mem.Tracking_Allocator) 
 		closed_scope, cse := budget.create_child(root, {bytes = 8_000_000, streams = 2})
 		assert(cse == .None)
 		closed_baseline := tracking.current_memory_allocated
-		assert(h2.connection_init(&c, config_for(role, closed_scope), {header_sections = 1}, a).kind == .None)
-		assert(h2.connection_destroy(&c).kind == .None && tracking.current_memory_allocated == closed_baseline)
+		assert(h2.connection_init(&c, config_for(role, closed_scope), {header_sections = 1}, a) == nil)
+		assert(h2.connection_destroy(&c) == nil && tracking.current_memory_allocated == closed_baseline)
 		assert(budget.close(closed_scope) == .None)
 		closed := h2.connection_init(&c, config_for(role, closed_scope), {header_sections = 1}, a)
 		assert(
-			(closed.kind == .Budget_Rejected && closed.budget == .Closed ||
-				closed.kind == .Allocation_Failed && closed.allocation == .Out_Of_Memory) &&
+			(closed == budget.Scope_Error.Closed ||
+				closed == mem.Allocator_Error.Out_Of_Memory) &&
 			tracking.current_memory_allocated == closed_baseline,
 		)
 		closed_view, cve := budget.snapshot(closed_scope)
@@ -231,7 +231,7 @@ poll :: proc(h: ^Host) {
 		}
 
 		if !taken {
-			assert(h2.connection_event_release(&h.connection, event.token).kind == .None)
+			assert(h2.connection_event_release(&h.connection, event.token) == nil)
 		}
 	}
 }
@@ -244,10 +244,10 @@ reply :: proc(h: ^Host) {
 	fields := [2]hpack.Field{{":status", "200", false}, {"content-length", "0", false}}
 	error := h2.connection_send_headers(&h.connection, h.reply, fields[:], true)
 
-	if error.kind == .None {
+	if error == nil {
 		h.reply = {}
 	} else {
-		assert(error.kind == .Limit_Exceeded)
+		assert(error == h2.General_Error.Limit_Exceeded)
 	}
 }
 
@@ -256,7 +256,7 @@ transfer :: proc(from, to: ^Host, tap: ^Tap) {
 
 	if !available {
 		result := h2.connection_feed(&to.connection, nil, 1)
-		assert(result.error.kind == .None && result.work_used <= 1)
+		assert(result.error == nil && result.work_used <= 1)
 		return
 	}
 
@@ -264,11 +264,11 @@ transfer :: proc(from, to: ^Host, tap: ^Tap) {
 	n := min(len(view.bytes), len(scratch))
 	copy(scratch[:n], view.bytes[:n])
 	result := h2.connection_feed(&to.connection, scratch[:n], 1)
-	assert(result.error.kind == .None && result.work_used <= 1 && result.consumed <= n)
+	assert(result.error == nil && result.work_used <= 1 && result.consumed <= n)
 	assert(tap.n + result.consumed <= len(tap.bytes))
 	tap.n += copy(tap.bytes[tap.n:], scratch[:result.consumed])
 	for &byte in scratch {byte = 0xcc}
-	assert(h2.connection_output_advance(&from.connection, view.token, result.consumed).kind == .None)
+	assert(h2.connection_output_advance(&from.connection, view.token, result.consumed) == nil)
 }
 
 step :: proc(p: ^Pair) {
@@ -279,10 +279,10 @@ step :: proc(p: ^Pair) {
 	reply(&p.server)
 	cf := h2.connection_flush(&p.client.connection, 8)
 	sf := h2.connection_flush(&p.server.connection, 1)
-	assert(cf.error.kind == .None && sf.error.kind == .None && cf.work_used <= 8 && sf.work_used <= 1)
+	assert(cf.error == nil && sf.error == nil && cf.work_used <= 8 && sf.work_used <= 1)
 	cl := h2.connection_lifecycle(&p.client.connection, 1)
 	sl := h2.connection_lifecycle(&p.server.connection, 1)
-	assert(cl.error.kind == .None && sl.error.kind == .None && cl.work_used <= 1 && sl.work_used <= 1)
+	assert(cl.error == nil && sl.error == nil && cl.work_used <= 1 && sl.work_used <= 1)
 	transfer(&p.client, &p.server, &p.up)
 	transfer(&p.server, &p.client, &p.down)
 	poll(&p.client)
@@ -329,12 +329,12 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	p.client.role = .Client
 	p.server.role = .Server
 	assert(
-		h2.connection_init(&p.client.connection, config_for(.Client, client_scope), {header_sections = 1}, a).kind ==
-		.None,
+		h2.connection_init(&p.client.connection, config_for(.Client, client_scope), {header_sections = 1}, a) ==
+		nil,
 	)
 	assert(
-		h2.connection_init(&p.server.connection, config_for(.Server, server_scope), {header_sections = 1}, a).kind ==
-		.None,
+		h2.connection_init(&p.server.connection, config_for(.Server, server_scope), {header_sections = 1}, a) ==
+		nil,
 	)
 
 	for {
@@ -347,7 +347,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 
 	zero := [1]h2.Setting{{.Initial_Window_Size, 0}}
 	_, proposed := h2.connection_submit_settings(&p.server.connection, zero[:])
-	assert(proposed.kind == .None)
+	assert(proposed == nil)
 
 	for {
 		step(&p)
@@ -359,7 +359,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 
 	post := fields_for("POST", "8")
 	slow, opened := h2.connection_open(&p.client.connection, post[:], false)
-	assert(opened.kind == .None)
+	assert(opened == nil)
 	rejected_storage := make([]u8, 128, a)
 
 	for &byte, i in rejected_storage {
@@ -381,7 +381,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	before_scope, bse := budget.snapshot(client_scope)
 	assert(bse == .None)
 	rejected := h2.connection_send_data(&p.client.connection, slow, &oversized, true, {release_frees_storage = true})
-	assert(rejected.kind == .Limit_Exceeded && owned.valid(&oversized) && release_record.calls == 0)
+	assert(rejected == h2.General_Error.Limit_Exceeded && owned.valid(&oversized) && release_record.calls == 0)
 	assert(
 		raw_data(oversized.storage) == raw_data(original.storage) && len(oversized.storage) == len(original.storage),
 	)
@@ -407,7 +407,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	body.data = body.data[:8]
 	expected := [8]u8{'p', 'r', 'e', 's', 's', 'u', 'r', 'e'}
 	copy(body.data, expected[:])
-	assert(h2.connection_send_data(&p.client.connection, slow, &body, true).kind == .None && !owned.valid(&body))
+	assert(h2.connection_send_data(&p.client.connection, slow, &body, true) == nil && !owned.valid(&body))
 	get := fields_for("GET", "0")
 
 	for round in 0 ..< 16 {
@@ -416,13 +416,13 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 		for {
 			next, attempt := h2.connection_open(&p.client.connection, get[:], true)
 
-			if attempt.kind == .None {
+			if attempt == nil {
 				cheap = next
 				assert(cheap.stream_id == u32(3 + round * 2))
 				break
 			}
 
-			assert(attempt.kind == .Limit_Exceeded)
+			assert(attempt == h2.General_Error.Limit_Exceeded)
 			step(&p)
 		}
 
@@ -441,11 +441,11 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 
 		for {
 			if !client_reaped {
-				client_reaped = h2.connection_reap(&p.client.connection, cheap).kind == .None
+				client_reaped = h2.connection_reap(&p.client.connection, cheap) == nil
 			}
 
 			if !server_reaped {
-				server_reaped = h2.connection_reap(&p.server.connection, p.server.cheap).kind == .None
+				server_reaped = h2.connection_reap(&p.server.connection, p.server.cheap) == nil
 			}
 
 			if client_reaped && server_reaped {
@@ -459,11 +459,11 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	for {
 		_, accepted := h2.connection_submit_settings(&p.server.connection, positive[:])
 
-		if accepted.kind == .None {
+		if accepted == nil {
 			break
 		}
 
-		assert(accepted.kind == .Limit_Exceeded)
+		assert(accepted == h2.General_Error.Limit_Exceeded)
 		step(&p)
 	}
 
@@ -481,12 +481,12 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	waiting, _ := h2.connection_stream_receive(&p.server.connection, p.server.slow)
 	assert(waiting.unread == 8 && waiting.allocated > 0)
 	read, read_error := h2.connection_read(&p.server.connection, p.server.slow, held[:])
-	assert(read_error.kind == .None && read == 8)
+	assert(read_error == nil && read == 8)
 	for byte, i in held[:read] {assert(byte == expected[i])}
-	assert(h2.connection_read_advance(&p.server.connection, p.server.slow, 1).kind != .None)
+	assert(h2.connection_read_advance(&p.server.connection, p.server.slow, 1) != nil)
 
 	for {
-		if h2.connection_reap(&p.client.connection, slow).kind == .None {
+		if h2.connection_reap(&p.client.connection, slow) == nil {
 			break
 		}; step(&p)
 	}
@@ -494,7 +494,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	for i in 0 ..< 128 {step(&p)}
 	// Its body read, the stream holds nothing: it is reaped at once (a receipt
 	// for an unconsumed frame used to keep it).
-	assert(h2.connection_reap(&p.server.connection, p.server.slow).kind == .None)
+	assert(h2.connection_reap(&p.server.connection, p.server.slow) == nil)
 	connection_credit, stream_credit := 0, 0
 	at := 0
 
@@ -523,8 +523,8 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	held_credit := int(p.server.connection._state._inbound._receive_held)
 	assert(connection_credit + held_credit == 8 && stream_credit == 0)
 	assert(
-		h2.connection_destroy(&p.client.connection).kind == .None &&
-		h2.connection_destroy(&p.server.connection).kind == .None,
+		h2.connection_destroy(&p.client.connection) == nil &&
+		h2.connection_destroy(&p.server.connection) == nil,
 	)
 	before, ve := budget.snapshot(root)
 	assert(ve == .None)

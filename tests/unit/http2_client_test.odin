@@ -10,7 +10,7 @@ import http2 "http/v2"
 
 @(test)
 h2_client_default_limits_are_surfs :: proc(t: ^testing.T) {
-	testing.expect_value(t, http2.limits_validate(H2_CLIENT_DEFAULT_LIMITS).kind, http2.Error_Kind.None)
+	testing.expect_value(t, http2.limits_validate(H2_CLIENT_DEFAULT_LIMITS), nil)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.streams, 8)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.reserved_streams, 0)
 	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.work_per_feed, 8192)

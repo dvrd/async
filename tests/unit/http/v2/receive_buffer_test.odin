@@ -26,7 +26,7 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
 	c: Connection
-	assert(connection_init(&c, {role = .Server}, {}, allocator).kind == .None)
+	assert(connection_init(&c, {role = .Server}, {}, allocator) == nil)
 	s := c._state
 	state := rand.create(RB_SEED)
 	generator := rand.default_random_generator(&state)
@@ -57,7 +57,7 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 			for k in 0 ..< size {
 				payload[k] = u8(written[i] + k)
 			}
-			if error := receive_buffer_reserve(s, buffer, size); error.kind != .None {
+			if error := receive_buffer_reserve(s, buffer, size); error != nil {
 				testing.expectf(t, false, "seed %x step %d: reserve %v", RB_SEED, step, error)
 				failed = true
 				break
@@ -103,6 +103,6 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 	for &b in buffers {
 		receive_buffer_clear(s, &b)
 	}
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }

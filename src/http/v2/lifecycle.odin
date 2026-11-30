@@ -160,7 +160,7 @@ lifecycle_state_destroy :: proc(s: ^Connection_State) {
 
 lifecycle_local_open_allowed :: proc(s: ^Connection_State) -> Error {
 	if s._lifecycle.aborted || s._lifecycle.shutdown.phase != .None {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 
 	return {}
@@ -183,12 +183,12 @@ lifecycle_command_retain :: proc(runtime: ^Stream_Runtime) -> Error {
 	}
 
 	if runtime._lifetime == nil {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 
 	reference, error := stream_lifetime_retain(runtime._lifetime)
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
@@ -208,7 +208,7 @@ lifecycle_hold :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Error 
 		return {}
 	}
 
-	if error := control_mandatory_acquire(s); error.kind != .None {
+	if error := control_mandatory_acquire(s); error != nil {
 		return error
 	}
 
@@ -228,49 +228,49 @@ lifecycle_reset_accept :: proc(
 	handle: Stream_Handle,
 	code: Error_Code,
 	remote: bool = false,
-) -> Error {
+) -> (Error, Error_Scope) {
 	if control_settings_active(s) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded, .Local
 	}
 	runtime := receive_runtime(s, handle)
 	if runtime == nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input, .Local
 	}
 	life := &runtime._lifecycle
 	if life.reset.accepted {
 		if life.reset.code == code && life.reset.remote == remote {
-			return {}
+			return {}, .Local
 		}
 
-		return {kind = .Invalid_State}
+		return .Invalid_State, .Local
 	}
 	info, _ := stream_map_get(&s._streams, handle)
 	action := Stream_Action.Receive_Reset if remote else .Send_Reset
-	transition, error := stream_transition(info.state, action, false, info.close_reason, info.grace)
-	if error.kind != .None {
-		return error
+	transition, error, scope := stream_transition(info.state, action, false, info.close_reason, info.grace)
+	if error != nil {
+		return error, scope
 	}
 	if transition.disposition == .Ignore {
-		return {}
+		return {}, .Local
 	}
 	// Counter capacity is checked before retaining or changing protocol state.
 	if !remote &&
 	   !life.mandatory_hold &&
 	   s._output._submission._mandatory_holds >= s._options.max_stream_capacity + 1 {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded, .Local
 	}
-	if error = lifecycle_command_retain(runtime); error.kind != .None {
+	if error = lifecycle_command_retain(runtime); error != nil {
 		// A failed initial admission has metadata but deliberately has no lease.
 		if runtime._lifetime != nil {
-			return error
+			return error, .Local
 		}
 	}
 	if !remote {
 		hold_error := lifecycle_hold(s, runtime)
-		assert(hold_error.kind == .None)
+		assert(hold_error == nil)
 	}
-	_, stepped := stream_map_step(&s._streams, handle, action)
-	assert(stepped.kind == .None)
+	_, stepped, _ := stream_map_step(&s._streams, handle, action)
+	assert(stepped == nil)
 	if runtime._promise.decision == .Pending {
 		runtime._promise.decision = .Declined
 	}
@@ -301,20 +301,21 @@ lifecycle_reset_accept :: proc(
 			code    = code,
 		}
 	}
-	return {}
+	return {}, .Local
 }
 
 connection_reset :: proc(c: ^Connection, handle: Stream_Handle, code: Error_Code = .Cancel) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
-	if c._state._lifecycle.aborted || c._state._inbound._terminal.kind != .None {
-		return {kind = .Closed}
+	if c._state._lifecycle.aborted || c._state._inbound._terminal != nil {
+		return General_Error.Closed
 	}
 
 	c._busy = true
-	error := lifecycle_reset_accept(c._state, handle, code, false)
+	// A local reset fails with this side's own error.
+	error, _ := lifecycle_reset_accept(c._state, handle, code, false)
 	c._busy = false
 
 	return error
@@ -331,16 +332,16 @@ lifecycle_rst_enqueue :: proc(
 	// about to write, so the transactions that acknowledgement waits behind
 	// do not hold it back. A full or reserved queue still does.
 	if !ahead && output_control_pending(s, false) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 	reference, error := stream_lifetime_retain(lifecycle_command_lifetime(runtime))
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	payload: [4]u8
 	frame_put_u32(payload[:], 0, u32(code))
 	error = control_enqueue_state(s, {length = 4, kind = .Rst_Stream, stream_id = handle.stream_id}, payload[:])
-	if error.kind != .None {
+	if error != nil {
 		stream_lifetime_release(&reference)
 		return error
 	}
@@ -382,8 +383,8 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 			return {status = .Backpressure, reason = .Events}
 		}
 
-		if error := receive_buffer_drop(s, runtime); error.kind != .None {
-			return {work_used = 1, error = error}
+		if error, scope := receive_buffer_drop(s, runtime); error != nil {
+			return {work_used = 1, error = error, scope = scope}
 		}
 
 		return {work_used = 1, status = .Yield}
@@ -412,11 +413,11 @@ lifecycle_unread_any :: proc(s: ^Connection_State) -> bool {
 lifecycle_barrier :: proc(s: ^Connection_State) -> Error {
 	_, ping := control_submit_ping_state(s, true)
 
-	if ping.kind == .None {
+	if ping == nil {
 		return {}
 	}
 
-	if ping.kind != .Limit_Exceeded {
+	if ping != General_Error.Limit_Exceeded {
 		return ping
 	}
 
@@ -433,7 +434,7 @@ lifecycle_reset_wire :: proc(
 ) -> Error {
 	life := &runtime._lifecycle
 
-	if error := lifecycle_rst_enqueue(s, handle, life.reset.code, runtime, ahead); error.kind != .None {
+	if error := lifecycle_rst_enqueue(s, handle, life.reset.code, runtime, ahead); error != nil {
 		return error
 	}
 
@@ -452,7 +453,7 @@ lifecycle_reset_wire :: proc(
 // acknowledgement just as well; the caller reports the same back-pressure and
 // the transport alone resolves it.
 lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
-	if !s._lifecycle.reset_wire_pending || s._lifecycle.aborted || s._inbound._terminal.kind != .None {
+	if !s._lifecycle.reset_wire_pending || s._lifecycle.aborted || s._inbound._terminal != nil {
 		return true
 	}
 
@@ -464,7 +465,7 @@ lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
 			continue
 		}
 
-		if error := lifecycle_reset_wire(s, runtime._handle, runtime, true); error.kind != .None {
+		if error := lifecycle_reset_wire(s, runtime._handle, runtime, true); error != nil {
 			if s._output._count == len(s._output._entries) || s._output._reserved != 0 {
 				return false
 			}
@@ -519,14 +520,14 @@ lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 		reset := &life.reset
 
 		if reset.accepted && !reset.wire_queued {
-			if lifecycle_reset_wire(s, runtime._handle, runtime).kind == .None {
+			if lifecycle_reset_wire(s, runtime._handle, runtime) == nil {
 				return true
 			}
 
 			continue
 		}
 
-		if !reset.barrier_queued && lifecycle_barrier(s).kind == .None {
+		if !reset.barrier_queued && lifecycle_barrier(s) == nil {
 			reset.barrier_queued = true
 			lifecycle_unhold(s, runtime)
 			return true
@@ -540,14 +541,14 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	runtime := receive_runtime(s, handle)
 
 	if runtime == nil {
-		return {work_used = 1, error = {kind = .Invalid_State}}
+		return {work_used = 1, error = .Invalid_State}
 	}
 
 	life := &runtime._lifecycle
 	reset := &life.reset
 
 	if reset.accepted && !reset.wire_queued {
-		if error := lifecycle_reset_wire(s, handle, runtime); error.kind != .None {
+		if error := lifecycle_reset_wire(s, handle, runtime); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -561,7 +562,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		// A connection that has ended exchanges no more checkpoints: the
 		// reset completes without one, so its event is still published and
 		// the stream can be reaped.
-		if s._inbound._terminal.kind != .None {
+		if s._inbound._terminal != nil {
 			reset.barrier_queued = true
 			lifecycle_unhold(s, runtime)
 			return {work_used = 1, status = .Yield}
@@ -569,13 +570,13 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 
 		error := lifecycle_barrier(s)
 
-		if error.kind == .None {
+		if error == nil {
 			reset.barrier_queued = true
 			lifecycle_unhold(s, runtime)
 			return {work_used = 1, status = .Yield}
 		}
 
-		if error.kind != .Limit_Exceeded {
+		if error != General_Error.Limit_Exceeded {
 			return {work_used = 1, error = error}
 		}
 	}
@@ -587,7 +588,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 			lifecycle_command_lifetime(runtime),
 		)
 
-		if error.kind != .None {
+		if error != nil {
 			return {status = .Backpressure, reason = .Events}
 		}
 
@@ -603,7 +604,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 			lifecycle_command_lifetime(runtime),
 		)
 
-		if error.kind != .None {
+		if error != nil {
 			return {status = .Backpressure, reason = .Events}
 		}
 
@@ -642,11 +643,11 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	info, _ := stream_map_get(&s._streams, handle)
 
 	if info.grace && !reset.barrier_queued {
-		if error := lifecycle_hold(s, runtime); error.kind != .None {
+		if error := lifecycle_hold(s, runtime); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
-		if error := lifecycle_barrier(s); error.kind != .None {
+		if error := lifecycle_barrier(s); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -660,7 +661,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	if life.close_wire_watermark > 0 && control_checkpoint_after(s, life.close_wire_watermark) {
 		if info.grace {
 			grace_error := stream_map_end_grace(&s._streams, handle)
-			assert(grace_error.kind == .None)
+			assert(grace_error == nil)
 			return {work_used = 1}
 		}
 	}
@@ -671,23 +672,23 @@ lifecycle_receive_reset :: proc(s: ^Connection_State, handle: Stream_Handle, cod
 	runtime := receive_runtime(s, handle)
 
 	if runtime == nil {
-		return {work_used = 1, error = {kind = .Invalid_State}}
+		return {work_used = 1, error = .Invalid_State}
 	}
 
 	if !runtime._lifecycle.reset.accepted {
 		info, _ := stream_map_get(&s._streams, handle)
-		disposition, error := stream_transition(info.state, .Receive_Reset, false, info.close_reason, info.grace)
+		disposition, error, scope := stream_transition(info.state, .Receive_Reset, false, info.close_reason, info.grace)
 
-		if error.kind != .None {
-			return {work_used = 1, error = error}
+		if error != nil {
+			return {work_used = 1, error = error, scope = scope}
 		}
 
 		if disposition.disposition == .Ignore {
 			return {work_used = 1}
 		}
 
-		if error = lifecycle_reset_accept(s, handle, code, true); error.kind != .None {
-			return {work_used = 1, error = error}
+		if error, scope = lifecycle_reset_accept(s, handle, code, true); error != nil {
+			return {work_used = 1, error = error, scope = scope}
 		}
 
 		s._inbound._frame_reset_accepted = true
@@ -713,7 +714,7 @@ lifecycle_stream_failure :: proc(
 	assert(handle != (Stream_Handle{}) && handle.stream_id == wire_id)
 	runtime := receive_runtime(s, handle)
 	if runtime == nil {
-		return {work_used = 1, error = {kind = .Invalid_State}}
+		return {work_used = 1, error = .Invalid_State}
 	}
 	if !runtime._lifecycle.reset.accepted {
 		// A stream that finished and waits to be reaped has nothing left to
@@ -723,8 +724,8 @@ lifecycle_stream_failure :: proc(
 			return {work_used = 1, status = .Ready}
 		}
 
-		if error := lifecycle_reset_accept(s, handle, code, false); error.kind != .None {
-			return {work_used = 1, error = error}
+		if error, scope := lifecycle_reset_accept(s, handle, code, false); error != nil {
+			return {work_used = 1, error = error, scope = scope}
 		}
 
 		s._inbound._frame_reset_accepted = true
@@ -804,7 +805,7 @@ lifecycle_pending :: proc(s: ^Connection_State) -> bool {
 
 lifecycle_peer_goaway :: proc(s: ^Connection_State, cutoff: u32, code: Error_Code) -> Error {
 	if cutoff > MAX_STREAM_ID {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	state := &s._lifecycle
@@ -861,13 +862,13 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 	   (handle.stream_id & 1 == 1) == (s._config.role == .Client) &&
 	   info.state != .Closed &&
 	   !runtime._lifecycle.outcome.emitted {
-		if error := lifecycle_command_retain(runtime); error.kind != .None {
+		if error := lifecycle_command_retain(runtime); error != nil {
 			if runtime._lifetime != nil {
 				return {work_used = 1, error = error}
 			}
 		}
-		_, error := stream_map_step(&s._streams, handle, .Receive_Reset)
-		assert(error.kind == .None)
+		_, error, _ := stream_map_step(&s._streams, handle, .Receive_Reset)
+		assert(error == nil)
 		life := &runtime._lifecycle
 		life.outcome = {
 			pending = true,
@@ -902,13 +903,13 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 // does.
 connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	s := c._state
 
-	if s._lifecycle.aborted || s._inbound._terminal.kind != .None {
-		return {kind = .Closed}
+	if s._lifecycle.aborted || s._inbound._terminal != nil {
+		return General_Error.Closed
 	}
 
 	if s._lifecycle.shutdown.phase != .None {
@@ -916,10 +917,10 @@ connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	}
 
 	if control_settings_active(s) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
-	if error := control_mandatory_acquire(s); error.kind != .None {
+	if error := control_mandatory_acquire(s); error != nil {
 		return error
 	}
 
@@ -942,7 +943,7 @@ connection_shutdown_status :: proc(c: ^Connection) -> (Shutdown_Stats, bool) {
 }
 lifecycle_goaway_enqueue :: proc(s: ^Connection_State, cutoff: u32) -> Error {
 	if output_control_pending(s, false) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
 	payload: [8]u8
@@ -960,7 +961,7 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 			// One GOAWAY with the last stream processed, then drain.
 			cutoff := max(s._inbound._last_processed_remote, s._streams._last_remote)
 
-			if error := lifecycle_goaway_enqueue(s, cutoff); error.kind != .None {
+			if error := lifecycle_goaway_enqueue(s, cutoff); error != nil {
 				return {status = .Backpressure, reason = .Control}
 			}
 
@@ -978,7 +979,7 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 			return {work_used = 1, status = .Yield}
 		}
 
-		if error := lifecycle_goaway_enqueue(s, MAX_STREAM_ID); error.kind != .None {
+		if error := lifecycle_goaway_enqueue(s, MAX_STREAM_ID); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -986,7 +987,7 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 		shutdown.phase = .Barrier
 		return {work_used = 1, status = .Yield}
 	case .Barrier:
-		if error := lifecycle_barrier(s); error.kind != .None {
+		if error := lifecycle_barrier(s); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -1005,7 +1006,7 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 
 		cutoff := max(s._inbound._last_processed_remote, s._streams._last_remote)
 
-		if error := lifecycle_goaway_enqueue(s, cutoff); error.kind != .None {
+		if error := lifecycle_goaway_enqueue(s, cutoff); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -1026,16 +1027,18 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 // stream and code behind any frame already in its output, then publishes a
 // Terminal_Event, exactly as for an error it detected itself. The driver
 // keeps flushing output until it is empty and then closes the transport.
-// connection_abort, by contrast, writes nothing further.
+// connection_abort, by contrast, writes nothing further. The Terminal_Event
+// carries code as its error and its GOAWAY code; for No_Error, which names no
+// fault, the error is General_Error.Closed.
 connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	s := c._state
 
-	if s._lifecycle.aborted || s._inbound._terminal.kind != .None {
-		return {kind = .Closed}
+	if s._lifecycle.aborted || s._inbound._terminal != nil {
+		return General_Error.Closed
 	}
 
 	c._busy = true
@@ -1063,11 +1066,11 @@ connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 // the limit. The driver calls this from its own clock.
 connection_unproductive_refill :: proc(c: ^Connection, tokens: int) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if tokens < 0 {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	r := &c._state._inbound
@@ -1076,13 +1079,13 @@ connection_unproductive_refill :: proc(c: ^Connection, tokens: int) -> Error {
 
 	return {}
 }
-connection_abort :: proc(c: ^Connection, cause: Error = {kind = .Closed}) -> Error {
+connection_abort :: proc(c: ^Connection, cause: Error = General_Error.Closed) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
-	if cause.kind == .None {
-		return {kind = .Invalid_Input}
+	if cause == nil {
+		return .Invalid_Input
 	}
 
 	s := c._state
@@ -1119,6 +1122,8 @@ connection_abort :: proc(c: ^Connection, cause: Error = {kind = .Closed}) -> Err
 	s._inbound._discard_credit = 0
 	s._inbound._held_sweep = false
 	s._inbound._terminal = cause
+	s._inbound._terminal_code = .No_Error
+	s._inbound._terminal_scope = .Local
 	s._inbound._goaway_pending = false
 	s._inbound._terminal_event_pending = true
 	s._inbound._phase = .Terminal
@@ -1167,13 +1172,13 @@ lifecycle_abort_stream :: proc(s: ^Connection_State, handle: Stream_Handle, runt
 
 	if info.state != .Closed {
 		if runtime._lifetime != nil {
-			if error := lifecycle_command_retain(runtime); error.kind != .None {
+			if error := lifecycle_command_retain(runtime); error != nil {
 				return {work_used = 1, error = error}
 			}
 		}
 
-		_, error := stream_map_step(&s._streams, handle, .Receive_Reset)
-		assert(error.kind == .None)
+		_, error, _ := stream_map_step(&s._streams, handle, .Receive_Reset)
+		assert(error == nil)
 			life.receipts_done = false
 		life.close_pending = true
 		lifecycle_unhold(s, runtime)
@@ -1225,8 +1230,8 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			step := control_credit_step(s, remaining)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None || step.status == .Backpressure {
-				result.error = step.error
+			if step.error != nil || step.status == .Backpressure {
+				result.error, result.scope = step.error, step.scope
 				result.status = step.status
 				result.reason = step.reason
 				return result
@@ -1250,8 +1255,8 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			step := lifecycle_goaway_step(s)
 			result.work_used += step.work_used
 
-			if step.error.kind != .None {
-				result.error = step.error
+			if step.error != nil {
+				result.error, result.scope = step.error, step.scope
 				return result
 			}
 
@@ -1260,11 +1265,11 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		step := lifecycle_shutdown_step(s)
 
-		if step.work_used > 0 || step.status == .Backpressure || step.error.kind != .None {
+		if step.work_used > 0 || step.status == .Backpressure || step.error != nil {
 			result.work_used += step.work_used
 			result.status = step.status
 			result.reason = step.reason
-			result.error = step.error
+			result.error, result.scope = step.error, step.scope
 			return result
 		}
 
@@ -1291,7 +1296,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				s._lifecycle.abort_done =
 					s._lifecycle.sweep_quiescent &&
 					s._lifecycle.pending_commands == 0 &&
-					(flushed.status == .Ready || flushed.error.kind != .None)
+					(flushed.status == .Ready || flushed.error != nil)
 
 				if !s._lifecycle.abort_done {
 					result.status = .Yield
@@ -1406,8 +1411,8 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 		result.work_used += max(u32(1), step.work_used)
 
-		if step.error.kind != .None {
-			result.error = step.error
+		if step.error != nil {
+			result.error, result.scope = step.error, step.scope
 			return result
 		}
 
@@ -1430,11 +1435,11 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result {
 	if !connection_valid(c) || c._busy {
-		return {error = {kind = .Invalid_State}}
+		return {error = .Invalid_State}
 	}
 
 	if work > MAX_LOCAL_ITEMS {
-		return {error = {kind = .Invalid_Input}}
+		return {error = .Invalid_Input}
 	}
 
 	s := c._state
@@ -1463,14 +1468,14 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 // This operation deliberately makes no Feed/Lifecycle work1 deadline claim.
 connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	if !connection_valid(c) || c._busy {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	s := c._state
 	runtime := receive_runtime(s, handle)
 
 	if runtime == nil {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	info, _ := stream_map_get(&s._streams, handle)
@@ -1479,12 +1484,12 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	   control_settings_active(s) ||
 	   lifecycle_disposal_pending(s) ||
 	   lifecycle_parser_uses(s, handle) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if info.grace {
 		if !s._lifecycle.aborted && !control_checkpoint_after(s, life.close_wire_watermark) {
-			return {kind = .Invalid_State}
+			return .Invalid_State
 		}
 	}
 
@@ -1494,31 +1499,31 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	   life.outcome.pending ||
 	   life.active_command ||
 	   runtime._send_queue._count > 0 {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if life.retirement != nil && !stream_retirement_retired(life.retirement) {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if runtime._promise.decision == .Pending {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	// The application reads, or drops (connection_read_drop), what it holds.
 	if runtime._receive_buffer._bytes > 0 {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if s._inbound._credit.phase != .Idle && s._inbound._credit.stream == handle {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	for i in 0 ..< s._output._count {
 		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
 
 		if entry.stream == handle || entry.related_stream == handle || entry.header.stream_id == handle.stream_id {
-			return {kind = .Invalid_State}
+			return .Invalid_State
 		}
 	}
 
@@ -1528,27 +1533,27 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		#partial switch value in event.payload {
 		case Reset_Event:
 			if value.stream == handle {
-				return {kind = .Invalid_State}
+				return .Invalid_State
 			}
 		case Stream_End_Event:
 			if value.stream == handle {
-				return {kind = .Invalid_State}
+				return .Invalid_State
 			}
 		case Not_Processed_Event:
 			if value.stream == handle {
-				return {kind = .Invalid_State}
+				return .Invalid_State
 			}
 		case Headers_Event:
 			if value.stream == handle {
-				return {kind = .Invalid_State}
+				return .Invalid_State
 			}
 		case Data_Event:
 			if value.stream == handle {
-				return {kind = .Invalid_State}
+				return .Invalid_State
 			}
 		case Promise_Event:
 			if value.parent == handle || value.promised_stream_id == handle.stream_id {
-				return {kind = .Invalid_State}
+				return .Invalid_State
 			}
 		}
 	}
@@ -1557,11 +1562,11 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 
 	if info.grace {
 		grace_error := stream_map_end_grace(&s._streams, handle)
-		assert(grace_error.kind == .None)
+		assert(grace_error == nil)
 	}
 
 	error := stream_map_reap(&s._streams, handle)
-	assert(error.kind == .None)
+	assert(error == nil)
 	witness := life.retirement
 	runtime._lifecycle = {}
 	runtime._promise = {}
@@ -1620,7 +1625,7 @@ stream_lifetime_storage :: proc($T: typeid, allocator: mem.Allocator, binding: b
 	storage, allocation := stream_metadata_allocate(T, 1, allocator)
 
 	if allocation != nil {
-		return nil, {kind = .Allocation_Failed, allocation = allocation}
+		return nil, allocation
 	}
 
 	return &storage[0], {}
@@ -1636,7 +1641,7 @@ stream_lifetime_create_tracked :: proc(
 ) {
 	allocator := resources_allocator(resources)
 	if allocator.procedure == nil {
-		return nil, nil, {kind = .Invalid_State}
+		return nil, nil, .Invalid_State
 	}
 	binding, original_scope := resources._binding, resources._scope
 	scope: budget.Scope
@@ -1644,7 +1649,7 @@ stream_lifetime_create_tracked :: proc(
 		retained, error := budget.retain_scope(original_scope)
 
 		if error != .None {
-			return nil, nil, {kind = .Budget_Rejected, budget = error}
+			return nil, nil, error
 		}
 
 		scope = retained
@@ -1655,13 +1660,13 @@ stream_lifetime_create_tracked :: proc(
 
 		if error != .None {
 			budget.release_scope(&scope)
-			return nil, nil, {kind = .Budget_Rejected, budget = error}
+			return nil, nil, error
 		}
 
 		lease = acquired
 	}
 	witness, error := stream_lifetime_storage(Stream_Retirement, allocator, binding)
-	if error.kind != .None {
+	if error != nil {
 		budget.release(&lease)
 		budget.release_scope(&scope)
 		return nil, nil, error
@@ -1669,7 +1674,7 @@ stream_lifetime_create_tracked :: proc(
 	witness._references = 1
 	witness._allocator = allocator
 	cell, cell_error := stream_lifetime_storage(Stream_Lifetime, allocator, binding)
-	if cell_error.kind != .None {
+	if cell_error != nil {
 		stream_retirement_release(&witness)
 		budget.release(&lease)
 		budget.release_scope(&scope)
@@ -1696,19 +1701,19 @@ Stream_Activation :: struct {
 
 stream_lifetime_activation_prepare :: proc(cell: ^Stream_Lifetime) -> (Stream_Activation, Error) {
 	if cell == nil {
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	sync.mutex_lock(&cell._mu)
 
 	if cell._references == 0 || cell._retirement == nil || cell._admitted || cell._activating {
 		sync.mutex_unlock(&cell._mu)
-		return {}, {kind = .Invalid_State}
+		return {}, .Invalid_State
 	}
 
 	if cell._references == max(u64) {
 		sync.mutex_unlock(&cell._mu)
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 
 	cell._references += 1
@@ -1721,10 +1726,7 @@ stream_lifetime_activation_prepare :: proc(cell: ^Stream_Lifetime) -> (Stream_Ac
 		acquired, error := budget.reserve(scope, {streams = 1})
 
 		if error != .None {
-			failure := Error {
-				kind   = .Budget_Rejected,
-				budget = error,
-			}
+			failure: Error = error
 
 			sync.mutex_lock(&cell._mu)
 			cell._activating = false
@@ -1787,7 +1789,7 @@ stream_lifetime_retain :: proc(cell: ^Stream_Lifetime) -> (^Stream_Lifetime, Err
 
 	if cell._references == 0 || cell._references == max(u64) {
 		sync.mutex_unlock(&cell._mu)
-		return nil, {kind = .Limit_Exceeded}
+		return nil, General_Error.Limit_Exceeded
 	}
 
 	cell._references += 1
@@ -1921,26 +1923,26 @@ detached_pool_create :: proc(
 	   data_capacity > MAX_LOCAL_ITEMS ||
 	   data_byte_limit < 0 ||
 	   data_byte_limit > MAX_LOCAL_BYTES {
-		return nil, {kind = .Invalid_Config}
+		return nil, General_Error.Invalid_Config
 	}
 	if error := hpack.limits_validate(limits); error != nil {
-		return nil, {kind = .Invalid_Config}
+		return nil, General_Error.Invalid_Config
 	}
 	temporary: Resources
-	if error := resources_init(&temporary, scope, allocator); error.kind != .None {
+	if error := resources_init(&temporary, scope, allocator); error != nil {
 		return nil, error
 	}
 	selected := resources_allocator(&temporary)
 	storage, allocation := stream_metadata_allocate(Detached_Pool, 1, selected)
 	if allocation != nil {
 		resources_destroy(&temporary)
-		return nil, {kind = .Allocation_Failed, allocation = allocation}
+		return nil, allocation
 	}
 	pool := &storage[0]
 	pool._header_free = -1
 	pool._data_free = -1
 	error := resources_init(&pool._resources, scope, selected)
-	if error.kind != .None {
+	if error != nil {
 		free(pool, selected)
 		resources_destroy(&temporary)
 		return nil, error
@@ -1952,7 +1954,7 @@ detached_pool_create :: proc(
 	}
 	if allocation != nil {
 		detached_pool_destroy_final(pool)
-		return nil, {kind = .Allocation_Failed, allocation = allocation}
+		return nil, allocation
 	}
 	// Sections are initialized on first use (detached_pool_headers_acquire):
 	// a connection holds the storage of as many as it ever had in use at once,
@@ -2052,17 +2054,17 @@ detached_pool_headers_acquire :: proc(
 	Error,
 ) {
 	if pool == nil {
-		return {}, nil, {kind = .Invalid_State}
+		return {}, nil, .Invalid_State
 	}
 	retained, error := stream_lifetime_retain(lifetime)
-	if error.kind != .None {
+	if error != nil {
 		return {}, nil, error
 	}
 	sync.mutex_lock(&pool._mu)
 	if pool._closing || pool._references == max(u64) {
 		sync.mutex_unlock(&pool._mu)
 		stream_lifetime_release(&retained)
-		return {}, nil, {kind = .Limit_Exceeded}
+		return {}, nil, General_Error.Limit_Exceeded
 	}
 	for pool._header_free >= 0 {
 		index := pool._header_free
@@ -2097,14 +2099,14 @@ detached_pool_headers_acquire :: proc(
 				stream_lifetime_release(&retained)
 				reference := pool
 				detached_pool_release(&reference)
-				return {}, nil, {kind = .Allocation_Failed, allocation = failure.(mem.Allocator_Error) or_else .None}
+				return {}, nil, allocation_error(failure.(mem.Allocator_Error) or_else .None)
 			}
 		}
 		return owner, section, {}
 	}
 	sync.mutex_unlock(&pool._mu)
 	stream_lifetime_release(&retained)
-	return {}, nil, {kind = .Limit_Exceeded}
+	return {}, nil, General_Error.Limit_Exceeded
 }
 headers_owner_fields :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, bool) {
 	if owner == nil || owner._pool == nil {
@@ -2136,7 +2138,7 @@ headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
 
 	if slot == nil {
 		sync.mutex_unlock(&pool._mu)
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	slot.state = .Returning
@@ -2147,7 +2149,7 @@ headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
 		sync.mutex_lock(&pool._mu)
 		slot.state = .Owned
 		sync.mutex_unlock(&pool._mu)
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	owner^ = {}
@@ -2189,17 +2191,17 @@ detached_pool_data_acquire :: proc(
 	Error,
 ) {
 	if pool == nil || !owned.valid(source) {
-		return {}, {kind = .Invalid_Input}
+		return {}, .Invalid_Input
 	}
 	if len(pool._data) > 0 {
 		pointer, base := uintptr(source), uintptr(raw_data(pool._data))
 
 		if pointer >= base && pointer - base < uintptr(len(pool._data) * size_of(Data_Pool_Slot)) {
-			return {}, {kind = .Invalid_Input}
+			return {}, .Invalid_Input
 		}
 	}
 	retained, error := stream_lifetime_retain(lifetime)
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 	sync.mutex_lock(&pool._mu)
@@ -2226,7 +2228,7 @@ detached_pool_data_acquire :: proc(
 	if index < 0 {
 		sync.mutex_unlock(&pool._mu)
 		stream_lifetime_release(&retained)
-		return {}, {kind = .Limit_Exceeded}
+		return {}, General_Error.Limit_Exceeded
 	}
 	pool._references += 1
 	pool._data_used += 1
@@ -2234,7 +2236,7 @@ detached_pool_data_acquire :: proc(
 	scope := pool._resources._scope
 	sync.mutex_unlock(&pool._mu)
 	lease, previous, failure := owned_chunk_admit(scope, source, backing)
-	if failure.kind != .None {
+	if failure != nil {
 		sync.mutex_lock(&pool._mu)
 		slot := &pool._data[index]
 		slot.state = .Free
@@ -2326,7 +2328,7 @@ pool_data_slot :: proc(pool: ^Detached_Pool, owner: Incoming_Data) -> ^Data_Pool
 }
 incoming_data_lifetime_retain :: proc(owner: ^Incoming_Data) -> (^Stream_Lifetime, Error) {
 	if owner == nil || owner._pool == nil {
-		return nil, {kind = .Invalid_State}
+		return nil, .Invalid_State
 	}
 
 	pool := owner._pool
@@ -2335,7 +2337,7 @@ incoming_data_lifetime_retain :: proc(owner: ^Incoming_Data) -> (^Stream_Lifetim
 	slot := pool_data_slot(pool, owner^)
 
 	if slot == nil {
-		return nil, {kind = .Invalid_State}
+		return nil, .Invalid_State
 	}
 
 	return stream_lifetime_retain(slot.lifetime)
@@ -2401,16 +2403,16 @@ owned_queue_init :: proc(
 	   capacity > MAX_LOCAL_ITEMS ||
 	   byte_limit < 0 ||
 	   byte_limit > MAX_LOCAL_BYTES {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
-	if error := resources_init(&queue._resources, scope, allocator); error.kind != .None {
+	if error := resources_init(&queue._resources, scope, allocator); error != nil {
 		return error
 	}
 	length := min(capacity, OWNED_QUEUE_FIRST_SLOTS) if on_demand else capacity
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, length, queue._resources._allocator)
 	if allocation != nil {
 		resources_destroy(&queue._resources)
-		return {kind = .Allocation_Failed, allocation = allocation}
+		return allocation
 	}
 	queue._self = queue
 	queue._slots = slots
@@ -2457,27 +2459,27 @@ owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
 // backing length, not DATA length, is retained. No flow/delivery credit implied.
 owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: Chunk_Backing = {}) -> Error {
 	if queue == nil || queue._self != queue || source == nil {
-		return {kind = .Invalid_State}
+		return .Invalid_State
 	}
 
 	if queue._closed {
-		return {kind = .Closed}
+		return General_Error.Closed
 	}
 
 	if !owned.valid(source) {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 
 	if len(queue._slots) > 0 {
 		pointer, base := uintptr(source), uintptr(raw_data(queue._slots))
 
 		if pointer >= base && pointer - base < uintptr(len(queue._slots) * size_of(Owned_Buffer)) {
-			return {kind = .Invalid_Input}
+			return .Invalid_Input
 		}
 	}
 
 	if queue._count == queue._capacity || len(source.storage) > queue._byte_limit - queue._bytes {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
 	// A full ring shorter than the capacity doubles. One the allocator will
@@ -2485,12 +2487,12 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 	// as for a queue at capacity, rather than failing the stream.
 	if queue._count == len(queue._slots) &&
 	   !owned_queue_resize(queue, min(queue._capacity, max(OWNED_QUEUE_FIRST_SLOTS, 2 * len(queue._slots)))) {
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 
 	lease, previous, error := owned_chunk_admit(queue._resources._scope, source, backing)
 
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 
@@ -2566,9 +2568,9 @@ owned_chunk_admit :: proc(
 	switch error {
 	case .None:
 	case .Invalid:
-		return {}, {}, {kind = .Invalid_Input}
+		return {}, {}, .Invalid_Input
 	case .Budget_Rejected:
-		return {}, {}, {kind = .Budget_Rejected, budget = rejection}
+		return {}, {}, rejection
 	}
 
 	return lease, previous, {}
@@ -2602,25 +2604,25 @@ Send_Stats :: struct {
 }
 send_pool_create :: proc(capacity, byte_limit: int, resources: ^Resources) -> (^Send_Pool, Error) {
 	if capacity < 0 || capacity > MAX_LOCAL_ITEMS || byte_limit < 0 || byte_limit > MAX_LOCAL_BYTES {
-		return nil, {kind = .Invalid_Config}
+		return nil, General_Error.Invalid_Config
 	}
 
 	allocator := resources_allocator(resources)
 
 	if allocator.procedure == nil {
-		return nil, {kind = .Invalid_State}
+		return nil, .Invalid_State
 	}
 
 	storage, allocation := stream_metadata_allocate(Send_Pool, 1, allocator)
 
 	if allocation != nil {
-		return nil, {kind = .Allocation_Failed, allocation = allocation}
+		return nil, allocation
 	}
 
 	pool := &storage[0]
 	pool.free_head = -1
 
-	if error := resources_init(&pool.resources, resources._scope, allocator); error.kind != .None {
+	if error := resources_init(&pool.resources, resources._scope, allocator); error != nil {
 		free(pool, allocator)
 		return nil, error
 	}
@@ -2630,7 +2632,7 @@ send_pool_create :: proc(capacity, byte_limit: int, resources: ^Resources) -> (^
 	if allocation != nil {
 		resources_destroy(&pool.resources)
 		free(pool, allocator)
-		return nil, {kind = .Allocation_Failed, allocation = allocation}
+		return nil, allocation
 	}
 
 	for i in 0 ..< capacity {
@@ -2688,17 +2690,17 @@ send_pool_submit :: proc(
 	backing: Chunk_Backing,
 ) -> Error {
 	if pool == nil || queue == nil || source == nil || !owned.valid(source) {
-		return {kind = .Invalid_Input}
+		return .Invalid_Input
 	}
 	retained, error := stream_lifetime_retain(lifetime)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	sync.mutex_lock(&pool.mu)
 	if pool.free_head < 0 || len(source.storage) > pool.byte_limit - pool.bytes || pool.references == max(u64) {
 		sync.mutex_unlock(&pool.mu)
 		stream_lifetime_release(&retained)
-		return {kind = .Limit_Exceeded}
+		return General_Error.Limit_Exceeded
 	}
 	index := pool.free_head
 	record := &pool.records[index]
@@ -2713,7 +2715,7 @@ send_pool_submit :: proc(
 	// Caller holds the Connection mutation guard. Provenance/rebind validation
 	// can release previous-scope metadata, so it must never run under pool mutex.
 	error = owned_queue_submit(queue, source, backing)
-	if error.kind != .None {
+	if error != nil {
 		sync.mutex_lock(&pool.mu)
 		pool.used -= 1
 		pool.bytes -= record.bytes

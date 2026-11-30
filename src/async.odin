@@ -267,8 +267,17 @@ coding_token :: http_api.content_coding_token
 // The engine's resource limits for one HTTP/2 connection (H2_Server_Config,
 // H2_Client_Config).
 H2_Limits :: http2_api.Limits
-// The engine's failure that H2_Failure.engine carries.
+// The engine's failure that H2_Failure.engine carries: a union whose variant
+// says where it came from. H2_General_Error is the engine's own refusal,
+// H2_Error_Code the RFC 9113 code of the peer's violation, Allocator_Error an
+// allocator's answer and Budget_Scope_Error a budget scope's refusal.
 H2_Engine_Error :: http2_api.Error
+// The engine's own errors: a bad argument, a call in the wrong state, a bound
+// of its own. Limit_Exceeded, Closed and Invalid_Config are also names of
+// Budget_Scope_Error: compare with them by their type (H2_General_Error.Closed).
+H2_General_Error :: http2_api.General_Error
+// The RFC 9113 error codes (section 7), as GOAWAY and RST_STREAM carry them.
+H2_Error_Code :: http2_api.Error_Code
 
 // ---- http/v3 (shared:async/http/v3) ----
 // The names a host needs to configure a listener or a pool.

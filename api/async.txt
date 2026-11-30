@@ -104,8 +104,10 @@ H2_DEFAULT_INGRESS	const	16 * mem.Kilobyte
 H2_DEFAULT_RESPONSE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_SETTINGS_TIMEOUT	const	10 * time.Second
 H2_Engine_Error	alias	http2_api.Error
+H2_Error_Code	alias	http2_api.Error_Code
 H2_Exchange	struct	struct
 H2_Failure	struct	struct
+H2_General_Error	alias	http2_api.General_Error
 H2_Handler	type	#type proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
 H2_Limits	alias	http2_api.Limits
 H2_Request	struct	struct

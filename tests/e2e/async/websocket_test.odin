@@ -1193,7 +1193,7 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 		{"origin", "http://127.0.0.1", false},
 	}
 	handle, opened := http2.connection_open(&cl.c, fields[:], false)
-	testing.expect_value(t, opened.kind, http2.Error_Kind.None)
+	testing.expect_value(t, opened, nil)
 	st := &cl.streams[0]
 	st^ = {handle = handle}
 	cl.count = 1

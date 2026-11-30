@@ -22,23 +22,23 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	}
 
 	summary, e := headers_validate(fields[:], .Request)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect(t, raw_data(summary.fields) == raw_data(fields[:]))
 	testing.expect_value(t, summary.fields[6].never_indexed, true)
 
 	for method in ([5]string{"MKACTIVITY", "Foo!#$%&'*+-.^_`|~09", "OPTIONS", "get", "CONNECTX"}) {
 		fields[0].value = method; _, error := headers_validate(fields[:], .Request)
-		testing.expect_value(t, error.kind, .None)
+		testing.expect_value(t, error, nil)
 	}
 
 	fields[0].value = "OPTIONS"; fields[3].value = "*"
-	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e.kind, .None)
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
 	fields[0].value = "GET"; fields[3].value = "/a%2Fb?q=%FF&x=1"
-	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e.kind, .None)
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
 	fields[1].value = "custom+v1"; fields[3].value = "/path?q=ok"; fields[4].value = "example.org"
-	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e.kind, .None)
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
 	fields[3].value = ""
-	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e.kind, .None)
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
 	fields[1].value = "https"; fields[3].value = "/"
 
 	for pair in ([5][2]string {
@@ -49,11 +49,11 @@ h2_headers_requests :: proc(t: ^testing.T) {
 			{"[v1.example]", "[V1.EXAMPLE]:443"},
 		}) {
 		fields[2].value = pair[0]; fields[4].value = pair[1]
-		_, error := headers_validate(fields[:], .Request); testing.expect_value(t, error.kind, .None)
+		_, error := headers_validate(fields[:], .Request); testing.expect_value(t, error, nil)
 	}
 
 	connect := [2]hpack.Field{{":method", "CONNECT", false}, {":authority", "proxy.example:8443", false}}
-	_, e = headers_validate(connect[:], .Request); testing.expect_value(t, e.kind, .None)
+	_, e = headers_validate(connect[:], .Request); testing.expect_value(t, e, nil)
 	extended := [5]hpack.Field {
 		{":method", "CONNECT", false},
 		{":authority", "example.org", false},
@@ -62,9 +62,9 @@ h2_headers_requests :: proc(t: ^testing.T) {
 		{":protocol", "Custom.Token-1", false},
 	}
 
-	_, e = headers_validate(extended[:], .Request); testing.expect_value(t, e.kind, .Protocol_Violation)
+	_, e = headers_validate(extended[:], .Request); testing.expect_value(t, e, Error_Code.Protocol_Error)
 	options := DEFAULT_HEADER_OPTIONS; options.extended_connect_enabled = true
-	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e.kind, .None)
+	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
 }
 
 @(test)
@@ -128,33 +128,33 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 	for sample in mutations {
 		fields := base; fields[sample.index] = {sample.name, sample.value, false}
 		_, e := headers_validate(fields[:], .Request)
-		testing.expect_value(t, e.kind, .Protocol_Violation); testing.expect_value(t, e.scope, .Stream)
-		testing.expect_value(t, e.code, .Protocol_Error)
+		testing.expect_value(t, e, Error_Code.Protocol_Error)
+		testing.expect_value(t, e, Error_Code.Protocol_Error)
 		testing.expect_value(t, fields[sample.index].value, sample.value)
 	}
 
 	swapped := base; swapped[3], swapped[4] = swapped[4], swapped[3]
-	_, e := headers_validate(swapped[:], .Request); testing.expect_value(t, e.kind, .Protocol_Violation)
+	_, e := headers_validate(swapped[:], .Request); testing.expect_value(t, e, Error_Code.Protocol_Error)
 
 	for count in 0 ..< 4 {
-		_, error := headers_validate(base[:count], .Request); testing.expect_value(t, error.kind, .Protocol_Violation)
+		_, error := headers_validate(base[:count], .Request); testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
 	response := [2]hpack.Field{{":status", "200", false}, {"x", "", false}}
 
 	for value in ([9]string{"", "99", "600", "000", "099", "2000", "2x0", "101", "200 "}) {
 		response[0].value = value; _, error := headers_validate(response[:], .Response)
-		testing.expect_value(t, error.kind, .Protocol_Violation)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
 	for status in ([5]string{"100", "103", "204", "304", "599"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
-		testing.expect_value(t, error.kind, .None)
+		testing.expect_value(t, error, nil)
 	}
 
 	for name in ([5]string{":status", ":method", "content-length", "host", "te"}) {
 		f := [1]hpack.Field{{name, "0", false}}; _, error := headers_validate(f[:], .Trailers)
-		testing.expect_value(t, error.kind, .Protocol_Violation)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
 	connect := [4]hpack.Field {
@@ -165,7 +165,7 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 	}
 
 	for fields in ([3][]hpack.Field{connect[:2], connect[:3], connect[:]}) {
-		_, error := headers_validate(fields, .Request); testing.expect_value(t, error.kind, .Protocol_Violation)
+		_, error := headers_validate(fields, .Request); testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 }
 
@@ -178,7 +178,7 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 		{"content-length", "42", true},
 	}
 
-	summary, e := headers_validate(response[:], .Response); testing.expect_value(t, e.kind, .None)
+	summary, e := headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present := summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, u64(42))
 
 	for bad in ([10]string {
@@ -194,19 +194,19 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			"42 garbage",
 		}) {
 		fields := response; fields[1].value = bad; _, error := headers_validate(fields[:], .Response)
-		testing.expect_value(t, error.kind, .Protocol_Violation)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
 	response[1].value = "18446744073709551615"; response[2].value = "018446744073709551615"
-	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e.kind, .None)
+	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present = summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, max(u64))
 
 	for status in ([3]string{"100", "103", "204"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
-		testing.expect_value(t, error.kind, .Protocol_Violation)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
-	response[0].value = "304"; _, e = headers_validate(response[:], .Response); testing.expect_value(t, e.kind, .None)
+	response[0].value = "304"; _, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	simple := [1]hpack.Field{{":status", "200", false}}
 
 	for option in ([3]Header_Options {
@@ -215,11 +215,11 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			{max_fields = 0, max_list_bytes = 0},
 		}) {
 		_, error := headers_validate(simple[:], .Response, option)
-		testing.expect_value(t, error.kind, .Limit_Exceeded)
+		testing.expect_value(t, error, General_Error.Limit_Exceeded)
 	}
 
 	_, e = headers_validate(simple[:], .Response, {max_fields = 1, max_list_bytes = 42})
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 
 	for option in ([4]Header_Options {
 			{max_fields = -1},
@@ -228,18 +228,18 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			{max_fields = 1, max_list_bytes = 1048577},
 		}) {
 		_, error := headers_validate(simple[:], .Response, option)
-		testing.expect_value(t, error.kind, .Invalid_Config)
+		testing.expect_value(t, error, General_Error.Invalid_Config)
 	}
 
-	_, e = headers_validate(nil, .Trailers, {}); testing.expect_value(t, e.kind, .None)
+	_, e = headers_validate(nil, .Trailers, {}); testing.expect_value(t, e, nil)
 	storage := make([]u8, 1048576 - 33, rt.heap_allocator())
 	defer delete(storage, rt.heap_allocator())
 	for &b in storage {b = 'a'}
 	field := [1]hpack.Field{{"x", string(storage[:]), false}}
 	summary, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048576})
-	testing.expect_value(t, e.kind, .None); testing.expect_value(t, summary.list_bytes, 1048576)
+	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 1048576)
 	_, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048575})
-	testing.expect_value(t, e.kind, .Limit_Exceeded)
+	testing.expect_value(t, e, General_Error.Limit_Exceeded)
 }
 
 // Assertions run outside both-panic context so diagnostics can use formatting.
@@ -255,17 +255,17 @@ h2_headers_panic_probe :: proc() -> bool {
 
 	state, e := message_init(.Request)
 
-	if e.kind != .None {
+	if e != nil {
 		return false
 	}
 
 	summary, he := message_headers(&state, fields[:], false)
 
-	if he.kind != .None || !summary.fields[3].never_indexed {
+	if he != nil || !summary.fields[3].never_indexed {
 		return false
 	}
 
-	return message_data(&state, 2, true).kind == .None
+	return message_data(&state, 2, true) == nil
 }
 
 @(test)
@@ -279,7 +279,7 @@ h2_headers_octets_and_panic :: proc(t: ^testing.T) {
 		bytes[1] = u8(c)
 		_, e := headers_validate(fields[:], .Trailers)
 		invalid := c < 32 && c != 9 || c == 127
-		testing.expect_value(t, e.kind == .Protocol_Violation, invalid)
+		testing.expect_value(t, e == Error_Code.Protocol_Error, invalid)
 	}
 
 	// Every byte in a name is classified without Unicode/rune normalization.
@@ -296,67 +296,67 @@ h2_headers_octets_and_panic :: proc(t: ^testing.T) {
 			}
 		}
 
-		testing.expect_value(t, e.kind == .None, expected)
+		testing.expect_value(t, e == nil, expected)
 	}
 
 	descriptors := make([]hpack.Field, 4096, rt.heap_allocator()); defer delete(descriptors, rt.heap_allocator())
 	for &field in descriptors {field = {"x", "", false}}
 	summary, e := headers_validate(descriptors, .Trailers, {max_fields = 4096, max_list_bytes = 1048576})
-	testing.expect_value(t, e.kind, .None); testing.expect_value(t, summary.list_bytes, 4096 * 33)
+	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 4096 * 33)
 	_, e = headers_validate(descriptors, .Trailers, {max_fields = 4095, max_list_bytes = 1048576})
-	testing.expect_value(t, e.kind, .Limit_Exceeded)
+	testing.expect_value(t, e, General_Error.Limit_Exceeded)
 }
 
 @(test)
 h2_message_sequence :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
 	state, e := message_init(.Response, "POST")
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	initial := state
-	testing.expect_value(t, message_data(&state, 0, false).kind, .Protocol_Violation)
+	testing.expect_value(t, message_data(&state, 0, false), Error_Code.Protocol_Error)
 	testing.expect_value(t, state, initial)
 	info := [1]hpack.Field{{":status", "100", false}}
 	_, e = message_headers(&state, info[:], true)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, initial)
 
 	for status in ([3]string{"100", "103", "199"}) {
 		info[0].value = status
 		_, error := message_headers(&state, info[:], false)
-		testing.expect_value(t, error.kind, .None)
+		testing.expect_value(t, error, nil)
 		testing.expect_value(t, state, initial)
 	}
 
 	final := [2]hpack.Field{{":status", "200", false}, {"content-length", "5", false}}
 	_, e = message_headers(&state, final[:], false)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	after_headers := state
 	_, e = message_headers(&state, final[:], false)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, after_headers)
-	testing.expect_value(t, message_data(&state, 3, false).kind, .None)
+	testing.expect_value(t, message_data(&state, 3, false), nil)
 	before_bad := state
-	testing.expect_value(t, message_data(&state, 3, false).kind, .Protocol_Violation)
+	testing.expect_value(t, message_data(&state, 3, false), Error_Code.Protocol_Error)
 	testing.expect_value(t, state, before_bad)
-	testing.expect_value(t, message_data(&state, 1, true).kind, .Protocol_Violation)
+	testing.expect_value(t, message_data(&state, 1, true), Error_Code.Protocol_Error)
 	testing.expect_value(t, state, before_bad)
 	trailers := [1]hpack.Field{{"digest", "abc", true}}
 	_, e = message_headers(&state, trailers[:], true)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, before_bad)
-	testing.expect_value(t, message_data(&state, 2, false).kind, .None)
+	testing.expect_value(t, message_data(&state, 2, false), nil)
 	before_trailers := state
 	_, e = message_headers(&state, trailers[:], false)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, before_trailers)
 	summary, te := message_headers(&state, trailers[:], true)
-	testing.expect_value(t, te.kind, .None)
+	testing.expect_value(t, te, nil)
 	testing.expect_value(t, summary.fields[0].never_indexed, true)
 	testing.expect_value(t, state.phase, .Ended)
 	done := state
-	testing.expect_value(t, message_data(&state, 0, true).kind, .Protocol_Violation)
+	testing.expect_value(t, message_data(&state, 0, true), Error_Code.Protocol_Error)
 	_, e = message_headers(&state, trailers[:], true)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, done)
 	request := [4]hpack.Field {
 		{":method", "CUSTOM", false},
@@ -366,10 +366,10 @@ h2_message_sequence :: proc(t: ^testing.T) {
 	}
 
 	req, re := message_init(.Request)
-	testing.expect_value(t, re.kind, .None)
+	testing.expect_value(t, re, nil)
 	_, e = message_headers(&req, request[:], false)
-	testing.expect_value(t, e.kind, .None)
-	testing.expect_value(t, message_data(&req, 0, true).kind, .None)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, message_data(&req, 0, true), nil)
 }
 
 @(test)
@@ -386,14 +386,14 @@ h2_message_no_content_tunnels :: proc(t: ^testing.T) {
 		}
 
 		_, e := message_headers(&state, fields[:count], false)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		snapshot := state
-		testing.expect_value(t, message_data(&state, 1, false).kind, .Protocol_Violation)
+		testing.expect_value(t, message_data(&state, 1, false), Error_Code.Protocol_Error)
 		testing.expect_value(t, state, snapshot)
-		testing.expect_value(t, message_data(&state, 0, true).kind, .None)
+		testing.expect_value(t, message_data(&state, 0, true), nil)
 		state, _ = message_init(.Response, sample[0])
 		_, e = message_headers(&state, fields[:count], true)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 	}
 
 	response := [3]hpack.Field {
@@ -404,26 +404,26 @@ h2_message_no_content_tunnels :: proc(t: ^testing.T) {
 
 	state, _ := message_init(.Response, "CONNECT")
 	_, e := headers_validate(response[:], .Response)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	summary, he := message_headers(&state, response[:], false)
-	testing.expect_value(t, he.kind, .None)
+	testing.expect_value(t, he, nil)
 	testing.expect_value(t, summary.fields[1].value, "garbage, -1")
 	_, present := state.content_length.?
 	testing.expect(t, !present && state.tunnel)
-	testing.expect_value(t, message_data(&state, 65537, false).kind, .None)
+	testing.expect_value(t, message_data(&state, 65537, false), nil)
 	snapshot := state
 	_, e = message_headers(&state, nil, true)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, snapshot)
-	testing.expect_value(t, message_data(&state, 1, true).kind, .None)
+	testing.expect_value(t, message_data(&state, 1, true), nil)
 	sender, _ := message_init(.Response, "CONNECT", .Send)
 	_, e = message_headers(&sender, response[:], false)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	response[0].value = "403"
 	response[1].value = "0"
 	state, _ = message_init(.Response, "CONNECT")
 	_, e = message_headers(&state, response[:2], true)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect(t, !state.tunnel)
 	connect := [3]hpack.Field {
 		{":method", "CONNECT", false},
@@ -433,8 +433,8 @@ h2_message_no_content_tunnels :: proc(t: ^testing.T) {
 
 	state, _ = message_init(.Request)
 	_, e = message_headers(&state, connect[:], false)
-	testing.expect_value(t, e.kind, .None)
-	testing.expect_value(t, message_data(&state, 123, true).kind, .None)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, message_data(&state, 123, true), nil)
 }
 
 @(test)
@@ -443,39 +443,39 @@ h2_message_bounds_atomic :: proc(t: ^testing.T) {
 
 	for kind in ([2]Header_Kind{.Trailers, Header_Kind(255)}) {
 		_, e := message_init(kind)
-		testing.expect_value(t, e.kind, .Invalid_Config)
+		testing.expect_value(t, e, General_Error.Invalid_Config)
 	}
 
 	_, e := message_init(.Response, "bad method")
-	testing.expect_value(t, e.kind, .Invalid_Input)
+	testing.expect_value(t, e, General_Error.Invalid_Input)
 	_, e = message_init(.Response, "GET", Message_Direction(255))
-	testing.expect_value(t, e.kind, .Invalid_Config)
-	testing.expect_value(t, message_data(nil, 1, true).kind, .Invalid_State)
+	testing.expect_value(t, e, General_Error.Invalid_Config)
+	testing.expect_value(t, message_data(nil, 1, true), General_Error.Invalid_State)
 	_, e = message_headers(nil, nil, true)
-	testing.expect_value(t, e.kind, .Invalid_State)
+	testing.expect_value(t, e, General_Error.Invalid_State)
 	zero: Message_State
-	testing.expect_value(t, message_data(&zero, 1, true).kind, .Invalid_State)
+	testing.expect_value(t, message_data(&zero, 1, true), General_Error.Invalid_State)
 	fields := [2]hpack.Field{{":status", "200", false}, {"content-length", "18446744073709551615", false}}
 	state, _ := message_init(.Response, "GET")
 	initial := state
 	_, e = message_headers(&state, fields[:], true)
-	testing.expect_value(t, e.kind, .Protocol_Violation)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, initial)
 	_, e = message_headers(&state, fields[:], false, {max_fields = 0, max_list_bytes = 0})
-	testing.expect_value(t, e.kind, .Limit_Exceeded)
+	testing.expect_value(t, e, General_Error.Limit_Exceeded)
 	testing.expect_value(t, state, initial)
 	_, e = message_headers(&state, fields[:], false)
-	testing.expect_value(t, e.kind, .None)
-	testing.expect_value(t, message_data(&state, max(u64) - 1, false).kind, .None)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, message_data(&state, max(u64) - 1, false), nil)
 	snapshot := state
-	testing.expect_value(t, message_data(&state, 2, true).kind, .Protocol_Violation)
+	testing.expect_value(t, message_data(&state, 2, true), Error_Code.Protocol_Error)
 	testing.expect_value(t, state, snapshot)
-	testing.expect_value(t, message_data(&state, 1, true).kind, .None)
+	testing.expect_value(t, message_data(&state, 1, true), nil)
 	method := [4]u8{'H', 'E', 'A', 'D'}
 	head, _ := message_init(.Response, string(method[:]))
 	method[0] = 'D'
 	_, e = message_headers(&head, fields[:], true)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect(t, head.no_content)
 }
 
@@ -487,10 +487,10 @@ h2_message_empty_trailers :: proc(t: ^testing.T) {
 		state, _ := message_init(.Response, "HEAD")
 		fields := [1]hpack.Field{{":status", status, false}}
 		_, e := message_headers(&state, fields[:], false)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		snapshot := state
 		_, e = message_headers(&state, nil, true)
-		testing.expect_value(t, e.kind == .None, status == "200")
+		testing.expect_value(t, e == nil, status == "200")
 
 		if status != "200" {
 			testing.expect_value(t, state, snapshot)
@@ -514,19 +514,19 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 
 			count := 3 if direction == .Receive else 1
 			summary, e := message_headers(&state, fields[:count], false)
-			testing.expect_value(t, e.kind, .None)
+			testing.expect_value(t, e, nil)
 			testing.expect(t, state.tunnel && !state.no_content)
 
 			if direction == .Receive {
 				testing.expect_value(t, summary.fields[1].value, "bad")
 			}
 
-			testing.expect_value(t, message_data(&state, 7, true).kind, .None)
+			testing.expect_value(t, message_data(&state, 7, true), nil)
 
 			if direction == .Send {
 				state, _ = message_init(.Response, "CONNECT", direction)
 				_, e = message_headers(&state, fields[:], false)
-				testing.expect_value(t, e.kind, .Protocol_Violation)
+				testing.expect_value(t, e, Error_Code.Protocol_Error)
 			}
 		}
 	}
@@ -535,20 +535,20 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 		state, _ := message_init(.Response, "GET", direction)
 		fields := [2]hpack.Field{{":status", "205", false}, {"content-length", "1", false}}
 		_, e := message_headers(&state, fields[:], false)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		before := state
 		de := message_data(&state, 1, true)
-		testing.expect_value(t, de.kind == .None, direction == .Receive)
+		testing.expect_value(t, de == nil, direction == .Receive)
 
 		if direction == .Send {
 			testing.expect_value(t, state, before)
-			testing.expect_value(t, message_data(&state, 0, true).kind, .Protocol_Violation)
+			testing.expect_value(t, message_data(&state, 0, true), Error_Code.Protocol_Error)
 		}
 
 		state, _ = message_init(.Response, "GET", direction)
 		fields[1].value = "0"
 		_, e = message_headers(&state, fields[:], true)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 	}
 
 	fields := [4]hpack.Field {
@@ -562,7 +562,7 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 		fields[2].value = path
 		_, e := headers_validate(fields[:], .Request)
 		valid := path != "opaque?q=x" && path != "rootless"
-		testing.expect_value(t, e.kind == .None, valid)
+		testing.expect_value(t, e == nil, valid)
 	}
 
 	// Generic URI grammar permits an explicitly empty reg-name authority.
@@ -575,52 +575,52 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	}
 
 	summary, fe := headers_validate(file[:4], .Request)
-	testing.expect_value(t, fe.kind, .None)
+	testing.expect_value(t, fe, nil)
 	testing.expect(t, summary.authority_present)
 	testing.expect_value(t, summary.authority, "")
 	testing.expect_value(t, summary.fields[3].value, "")
 	summary, fe = headers_validate(file[:3], .Request)
-	testing.expect_value(t, fe.kind, .None)
+	testing.expect_value(t, fe, nil)
 	testing.expect(t, !summary.authority_present)
 	_, fe = headers_validate(file[:], .Request)
-	testing.expect_value(t, fe.kind, .None)
+	testing.expect_value(t, fe, nil)
 	file[4].value = "localhost"
 	_, fe = headers_validate(file[:], .Request)
-	testing.expect_value(t, fe.kind, .Protocol_Violation)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
 	// No localhost/default-port inference for arbitrary schemes.
 	file[3].value = ":42"
 	file[4].value = ":42"
 	_, fe = headers_validate(file[:], .Request)
-	testing.expect_value(t, fe.kind, .None)
+	testing.expect_value(t, fe, nil)
 	file[4].value = ""
 	_, fe = headers_validate(file[:], .Request)
-	testing.expect_value(t, fe.kind, .Protocol_Violation)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
 
 	for scheme in ([2]string{"http", "https"}) {
 		file[1].value = scheme
 		file[3].value = ""
 		_, fe = headers_validate(file[:4], .Request)
-		testing.expect_value(t, fe.kind, .Protocol_Violation)
+		testing.expect_value(t, fe, Error_Code.Protocol_Error)
 	}
 
 	ordinary := [2]hpack.Field{{":method", "CONNECT", false}, {":authority", ":443", false}}
 	_, fe = headers_validate(ordinary[:], .Request)
-	testing.expect_value(t, fe.kind, .Protocol_Violation)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
 	ordinary[1].value = ""
 	_, fe = headers_validate(ordinary[:], .Request)
-	testing.expect_value(t, fe.kind, .Protocol_Violation)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
 	// Local admission errors win before semantic CONNECT status lookahead.
 	state, _ := message_init(.Response, "CONNECT")
 	response := [2]hpack.Field{{":status", "200", false}, {"x", "oversize", false}}
 	before := state
 	_, e := message_headers(&state, response[:], false, {max_fields = 1, max_list_bytes = 65536})
-	testing.expect_value(t, e.kind, .Limit_Exceeded)
+	testing.expect_value(t, e, General_Error.Limit_Exceeded)
 	testing.expect_value(t, state, before)
 	_, e = message_headers(&state, response[:], false, {max_fields = 2, max_list_bytes = 42})
-	testing.expect_value(t, e.kind, .Limit_Exceeded)
+	testing.expect_value(t, e, General_Error.Limit_Exceeded)
 	testing.expect_value(t, state, before)
 	_, e = message_headers(&state, response[:], false, {max_fields = -1, max_list_bytes = 65536})
-	testing.expect_value(t, e.kind, .Invalid_Config)
+	testing.expect_value(t, e, General_Error.Invalid_Config)
 	testing.expect_value(t, state, before)
 }
 
@@ -634,7 +634,7 @@ h2_push_state :: proc(t: ^testing.T) {
 	config := test_receive_config(.Server)
 	config.scope = root
 	c: Connection
-	assert(connection_init(&c, config, {header_sections = 2}, a).kind == .None)
+	assert(connection_init(&c, config, {header_sections = 2}, a) == nil)
 	test_send_start(t, &c, .Server)
 	test_local_ack(t, &c)
 	// Independent static GET/https/path plus an authority literal.
@@ -643,12 +643,12 @@ h2_push_state :: proc(t: ^testing.T) {
 	test_receive_frame(&incoming, 1, 5, 1, request)
 	capture: Test_Receive_Capture
 	received := test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n])
-	assert(received.error.kind == .None && capture.headers == 1)
+	assert(received.error == nil && capture.headers == 1)
 	parent, present := stream_map_find(&c._state._streams, 1)
 	assert(present)
 	fields := test_send_fields("HEAD", "0")
 	_, unattested := connection_promise(&c, parent, fields[:], {})
-	testing.expect(t, unattested.kind != .None)
+	testing.expect(t, unattested != nil)
 	child, promised := connection_promise(
 		&c,
 		parent,
@@ -656,7 +656,7 @@ h2_push_state :: proc(t: ^testing.T) {
 		{true, true, true},
 		{use_huffman = false, indexing = .Without},
 	)
-	assert(promised.kind == .None && child.stream_id == 2)
+	assert(promised == nil && child.stream_id == 2)
 	usage, _ := budget.snapshot(root)
 	testing.expect_value(t, usage.used.streams, u64(1))
 	tape: Test_Send_Tape
@@ -673,18 +673,18 @@ h2_push_state :: proc(t: ^testing.T) {
 		frame.payload[3] == 2,
 	)
 	response := [2]hpack.Field{{":status", "200", false}, {"content-length", "0", false}}
-	assert(connection_send_headers(&c, child, response[:], true).kind == .None)
+	assert(connection_send_headers(&c, child, response[:], true) == nil)
 	usage, _ = budget.snapshot(root)
 	testing.expect_value(t, usage.used.streams, u64(2))
 	child_capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &child_capture)
 	usage, _ = budget.snapshot(root)
 	testing.expect_value(t, usage.used.streams, u64(1))
-	assert(connection_reap(&c, child).kind == .None)
-	assert(connection_send_headers(&c, parent, response[:], true).kind == .None)
+	assert(connection_reap(&c, child) == nil)
+	assert(connection_send_headers(&c, parent, response[:], true) == nil)
 	parent_capture: Test_Receive_Capture
 	test_lifecycle_pump(t, &c, &parent_capture)
-	assert(connection_reap(&c, parent).kind == .None && connection_destroy(&c).kind == .None)
+	assert(connection_reap(&c, parent) == nil && connection_destroy(&c) == nil)
 	usage, _ = budget.snapshot(root)
 	testing.expect_value(t, usage.used, budget.Usage{})
 	budget.release_scope(&root)
@@ -692,12 +692,12 @@ h2_push_state :: proc(t: ^testing.T) {
 	// Incoming offer must yield before a coalesced child response. The host's
 	// decision returns the child and needs its own explicit policy attestation.
 	client_config := test_receive_config(.Client)
-	assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a).kind == .None)
+	assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
 	test_send_start(t, &c, .Client)
 	test_local_ack(t, &c)
 	local_fields := test_send_fields()
 	local, opened := connection_open(&c, local_fields[:], true)
-	assert(opened.kind == .None)
+	assert(opened == nil)
 	test_send_output(t, &c, &tape)
 	payload: [64]u8
 	payload[3] = 2
@@ -707,7 +707,7 @@ h2_push_state :: proc(t: ^testing.T) {
 	boundary := coalesced.n
 	test_receive_frame(&coalesced, 1, 5, 2, []u8{0x88})
 	result := connection_feed(&c, coalesced.bytes[:coalesced.n], 1024)
-	testing.expect(t, result.error.kind == .None && result.status == .Yield && result.consumed == boundary)
+	testing.expect(t, result.error == nil && result.status == .Yield && result.consumed == boundary)
 	event, offered := connection_poll(&c)
 	assert(offered)
 	#partial switch offer in event.payload {case Promise_Event:
@@ -716,40 +716,40 @@ h2_push_state :: proc(t: ^testing.T) {
 	}
 
 	owner: Headers_Owner
-	assert(connection_headers_take(&c, event.token, &owner).kind == .None)
+	assert(connection_headers_take(&c, event.token, &owner) == nil)
 	_, denied := connection_promise_decide(&c, local, 2, .Accept, {})
-	testing.expect(t, denied.kind != .None)
+	testing.expect(t, denied != nil)
 	accepted, decision := connection_promise_decide(&c, local, 2, .Accept, {true, true, true})
-	assert(decision.kind == .None && accepted.stream_id == 2)
+	assert(decision == nil && accepted.stream_id == 2)
 	_, repeated := connection_promise_decide(&c, local, 2, .Accept, {true, true, true})
-	testing.expect(t, repeated.kind != .None)
-	assert(headers_owner_destroy(&owner).kind == .None)
+	testing.expect(t, repeated != nil)
+	assert(headers_owner_destroy(&owner) == nil)
 	response_capture: Test_Receive_Capture
 	rest := test_receive_drive(t, &c, &response_capture, coalesced.bytes[result.consumed:coalesced.n])
-	assert(rest.error.kind == .None)
+	assert(rest.error == nil)
 	testing.expect(t, response_capture.headers == 1 && response_capture.ends == 1)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 	// Cancel, peer reset and abort terminate a Pending offer as well as its
 	// wire state. Otherwise a stale Pending decision permanently prevents reap.
 	for mode in 0 ..< 3 {
-		assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a).kind == .None)
+		assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
 		test_send_start(t, &c, .Client)
 		test_local_ack(t, &c)
 		pending_parent, po := connection_open(&c, local_fields[:], true)
-		assert(po.kind == .None)
+		assert(po == nil)
 		test_send_output(t, &c, &tape)
 		offer_wire: Test_Receive_Wire
 		test_receive_frame(&offer_wire, 5, 4, pending_parent.stream_id, payload[:4 + n])
 		offered_input := connection_feed(&c, offer_wire.bytes[:offer_wire.n], 1024)
-		assert(offered_input.error.kind == .None && offered_input.consumed == offer_wire.n)
+		assert(offered_input.error == nil && offered_input.consumed == offer_wire.n)
 		pending_event, pe := connection_poll(&c)
 		assert(pe)
-		assert(connection_event_release(&c, pending_event.token).kind == .None)
+		assert(connection_event_release(&c, pending_event.token) == nil)
 		pending_child, pc := stream_map_find(&c._state._streams, 2)
 		assert(pc)
 
 		if mode == 0 {
-			assert(connection_reset(&c, pending_child, .Cancel).kind == .None)
+			assert(connection_reset(&c, pending_child, .Cancel) == nil)
 		}
 
 		if mode == 1 {
@@ -757,11 +757,11 @@ h2_push_state :: proc(t: ^testing.T) {
 			test_receive_frame(&reset, 3, 0, 2, []u8{0, 0, 0, 8})
 			reset_capture: Test_Receive_Capture
 			reset_result := test_receive_drive(t, &c, &reset_capture, reset.bytes[:reset.n])
-			assert(reset_result.error.kind == .None)
+			assert(reset_result.error == nil)
 		}
 
 		if mode == 2 {
-			assert(connection_abort(&c).kind == .None)
+			assert(connection_abort(&c) == nil)
 		}
 
 		if mode < 2 {
@@ -770,7 +770,7 @@ h2_push_state :: proc(t: ^testing.T) {
 		} else {
 			for _ in 0 ..< 1024 {
 				step := connection_lifecycle(&c, 1)
-				assert(step.error.kind == .None)
+				assert(step.error == nil)
 
 				if step.status == .Ready && c._state._lifecycle.abort_done {
 					break
@@ -779,9 +779,9 @@ h2_push_state :: proc(t: ^testing.T) {
 		}
 
 		_, late := connection_promise_decide(&c, pending_parent, 2, .Accept, {true, true, true})
-		testing.expect(t, late.kind != .None)
-		testing.expect(t, connection_reap(&c, pending_child).kind == .None)
-		assert(connection_destroy(&c).kind == .None)
+		testing.expect(t, late != nil)
+		testing.expect(t, connection_reap(&c, pending_child) == nil)
+		assert(connection_destroy(&c) == nil)
 	}
 
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -795,29 +795,29 @@ h2_push_state :: proc(t: ^testing.T) {
 @(test)
 h2_reserved_stream_takes_initial_window_changes :: proc(t: ^testing.T) {
 	c: Connection
-	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()).kind == .None)
+	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()) == nil)
 	test_send_start(t, &c, .Server)
 	test_local_ack(t, &c)
 	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
 	incoming: Test_Receive_Wire
 	test_receive_frame(&incoming, 1, 5, 1, request)
 	capture: Test_Receive_Capture
-	assert(test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n]).error.kind == .None)
+	assert(test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n]).error == nil)
 	parent, present := stream_map_find(&c._state._streams, 1)
 	assert(present)
 	fields := test_send_fields("HEAD", "0")
 	child, promised := connection_promise(&c, parent, fields[:], {true, true, true}, {use_huffman = false, indexing = .Without})
-	assert(promised.kind == .None)
+	assert(promised == nil)
 	runtime := receive_runtime(c._state, child)
 	assert(runtime != nil)
 	before := runtime._send_window
 	settings: Test_Receive_Wire
 	test_receive_frame(&settings, 4, 0, 0, []u8{0, 4, 0, 0, 0, 100})
 	changed: Test_Receive_Capture
-	assert(test_receive_drive(t, &c, &changed, settings.bytes[:settings.n]).error.kind == .None)
+	assert(test_receive_drive(t, &c, &changed, settings.bytes[:settings.n]).error == nil)
 	test_lifecycle_pump(t, &c, &changed, false)
 	runtime = receive_runtime(c._state, child)
 	assert(runtime != nil)
 	testing.expect_value(t, runtime._send_window, before - 65535 + 100)
-	assert(connection_destroy(&c).kind == .None)
+	assert(connection_destroy(&c) == nil)
 }
