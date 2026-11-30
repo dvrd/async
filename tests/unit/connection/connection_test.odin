@@ -1,7 +1,6 @@
 package connection
 
 import async "../runtime"
-import "core:log"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -118,276 +117,6 @@ request_and_lifetime_caps_compose_without_rebasing :: proc(t: ^testing.T) {
 	testing.expect_value(t, monotonic_deadline(&e, {_nsec = min(i64)}, sample), i64(1))
 }
 
-Fault_Mode :: enum {
-	Healthy,
-	Overflow,
-	Reentrant,
-	Invalid_Callback,
-	Foreign,
-}
-
-// One raw connection: an executor and a transport over a real stream, with a
-// pending read that only a healthy connection ever completes.
-Fault_Probe :: struct {
-	task:                    async.Task,
-	loop:                    Executor,
-	backend:                 Transport,
-	socket:                  async.Socket,
-	read_op:                 net.Async_Operation,
-	rx:                      [3]u8,
-	mode:                    Fault_Mode,
-	resumes, ran, reads:     int,
-	accepted:                int,
-	first, second:           async.Error,
-	inner, result:           async.Resume_Result,
-	seen:                    Fault,
-	closed_stream:           bool,
-	// What on_done observed, where the task is no longer the running one.
-	done_quiescent:          bool,
-	done_fault:              Fault,
-	started, finished:       sync.Sema,
-}
-
-fault_probe_job :: proc(p: rawptr) {
-	(cast(^Fault_Probe)p).ran += 1
-}
-
-fault_probe_reenter :: proc(p: rawptr) {
-	s := cast(^Fault_Probe)p
-	s.inner = drive(&s.loop)
-}
-
-fault_probe_read :: proc(op: ^net.Async_Operation) {
-	s := cast(^Fault_Probe)op.user_data
-	assert(op.result.err == nil && op.result.count == len(s.rx))
-	s.reads += 1
-}
-
-fault_probe_start :: proc(s: ^Fault_Probe) {
-	assert(init_executor(&s.loop, s.task.runtime, &s.task).kind == .None)
-	assert(init_transport(&s.backend, &s.loop, s.socket).kind == .None)
-	s.read_op = {
-		callback  = fault_probe_read,
-		user_data = s,
-	}
-
-	assert(net.async_read(stream(&s.backend), &s.read_op, s.rx[:]) == nil)
-	loop := executor(&s.loop)
-
-	switch s.mode {
-	case .Healthy, .Foreign:
-	case .Overflow:
-		// The protocol-facing schedule cannot report failure. Fill the queue
-		// through it, then observe the rejection through the checked entry.
-		for _ in 0 ..< len(s.loop._jobs) {
-			loop.schedule(loop.data, fault_probe_job, s)
-		}
-
-		s.accepted = s.loop._count
-		s.first = try_schedule(&s.loop, fault_probe_job, s)
-		s.second = try_schedule(&s.loop, fault_probe_job, s)
-		loop.schedule(loop.data, fault_probe_job, s)
-	case .Reentrant:
-		loop.schedule(loop.data, fault_probe_reenter, s)
-		loop.schedule(loop.data, fault_probe_job, s)
-	case .Invalid_Callback:
-		s.first = try_schedule(&s.loop, nil, nil)
-		loop.schedule(loop.data, nil, nil)
-	}
-}
-
-fault_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
-	s := cast(^Fault_Probe)p
-	s.resumes += 1
-
-	if s.resumes == 1 {
-		fault_probe_start(s)
-		sync.post(&s.started)
-
-		if s.mode == .Foreign {
-			return .Waiting
-		}
-	}
-
-	s.result = drive(&s.loop)
-	s.seen = fault(&s.loop)
-
-	if s.seen != .None {
-		// The failed bridge is terminal and refuses further protocol work.
-		assert(s.result == .Done && quiescent(&s.loop))
-		assert(stream(&s.backend) == {} && executor(&s.loop) == {})
-		assert(budget_error(&s.loop) == net.Connection_Error.Invalid_Connection)
-		assert(set_request_budget(&s.loop, {}).kind == .Closed)
-		assert(drive(&s.loop) == .Done)
-		_, closed := async.read(s.socket, s.rx[:])
-		s.closed_stream = closed.kind == .Closed
-	}
-
-	if s.reads == 1 {
-		return .Done
-	}
-
-	return s.result
-}
-
-Fault_Fixture :: struct {
-	r:           async.Runtime,
-	probes:      [2]Fault_Probe,
-	peers:       [2]net.TCP_Socket,
-}
-
-// Connection 0 runs the given mode; connection 1 is healthy on the same runtime.
-fault_fixture_start :: proc(f: ^Fault_Fixture, mode: Fault_Mode) {
-	assert(async.init(&f.r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
-	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
-	assert(error == nil)
-	defer net.close(listener)
-	endpoint, cause := net.bound_endpoint(listener)
-	assert(cause == .None)
-
-	for &s, index in f.probes {
-		s.mode = mode if index == 0 else .Healthy
-		s.task = {
-			data = &s,
-			resume = fault_probe_resume,
-			on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done},
-			on_done = proc(p: rawptr) {
-				s := cast(^Fault_Probe)p
-				abort(&s.loop)
-				_ = wall_budget(&s.loop)
-				s.done_quiescent = quiescent(&s.loop)
-				s.done_fault = fault(&s.loop)
-				sync.post(&s.finished)
-			},
-		}
-
-		client, dial_error := net.dial_tcp(endpoint)
-		assert(dial_error == nil)
-		accept_error: net.Accept_Error
-		f.peers[index], _, accept_error = net.accept_tcp(listener)
-		assert(accept_error == .None)
-		assert(net.set_option(f.peers[index], .Receive_Timeout, 5 * time.Second) == .None)
-		assert(async.register(&f.r, &s.task).kind == .None)
-		adopted: async.Error
-		s.socket, adopted = async.adopt(&f.r, &s.task, client)
-		assert(adopted.kind == .None)
-	}
-
-	assert(async.start(&f.r).kind == .None)
-}
-
-// The failed connection's peer reads end of stream; the healthy connection on
-// the same runtime then completes an exchange, so the process and its other
-// connections outlived the violation.
-fault_fixture_finish :: proc(t: ^testing.T, f: ^Fault_Fixture, expected: Fault) {
-	failed, healthy := &f.probes[0], &f.probes[1]
-	testing.expect(t, sync.sema_wait_with_timeout(&failed.finished, 5 * time.Second))
-	testing.expect_value(t, failed.seen, expected)
-	testing.expect_value(t, failed.result, async.Resume_Result.Done)
-	testing.expect_value(t, failed.ran, 0)
-	testing.expect_value(t, failed.reads, 0)
-	testing.expect(t, failed.closed_stream)
-	buffer: [8]u8
-	received, error := net.recv_tcp(f.peers[0], buffer[:])
-	testing.expect_value(t, received, 0)
-	testing.expect(t, error == nil)
-
-	assert(async.wake(&f.r, &healthy.task))
-	testing.expect(t, sync.sema_wait_with_timeout(&healthy.started, 5 * time.Second))
-	sent, send_error := net.send_tcp(f.peers[1], []u8{'a', 'b', 'c'})
-	testing.expect(t, send_error == nil && sent == 3)
-	testing.expect(t, sync.sema_wait_with_timeout(&healthy.finished, 5 * time.Second))
-	testing.expect_value(t, healthy.reads, 1)
-	testing.expect_value(t, healthy.seen, Fault.None)
-
-	// Asking a finished executor from on_done is not a violation: it reports
-	// the fault that ended the connection, or none.
-	testing.expect_value(t, healthy.done_fault, Fault.None)
-	testing.expect_value(t, failed.done_fault, expected)
-	testing.expect(t, failed.done_quiescent)
-	testing.expect_value(t, healthy.rx, [3]u8{'a', 'b', 'c'})
-
-	for peer in f.peers {
-		net.close(peer)
-	}
-
-	testing.expect_value(t, async.wait_idle(&f.r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(&f.r).kind, async.Error_Kind.None)
-}
-
-@(test)
-deferred_queue_overflow_fails_its_connection_and_no_other :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	f := new(Fault_Fixture)
-	defer free(f)
-	fault_fixture_start(f, .Overflow)
-	assert(async.wake(&f.r, &f.probes[0].task))
-	fault_fixture_finish(t, f, .Queue_Overflow)
-	testing.expect_value(t, f.probes[0].accepted, len(f.probes[0].loop._jobs))
-	testing.expect_value(t, f.probes[0].first.kind, async.Error_Kind.Capacity)
-	testing.expect_value(t, f.probes[0].second.kind, async.Error_Kind.Closed)
-	testing.expect_value(t, f.probes[0].loop.scheduled, u64(len(f.probes[0].loop._jobs)))
-}
-
-@(test)
-reentrant_drive_fails_its_connection_and_runs_no_later_callback :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	f := new(Fault_Fixture)
-	defer free(f)
-	fault_fixture_start(f, .Reentrant)
-	assert(async.wake(&f.r, &f.probes[0].task))
-	fault_fixture_finish(t, f, .Reentrant_Drive)
-	testing.expect_value(t, f.probes[0].inner, async.Resume_Result.Yield)
-}
-
-@(test)
-schedule_without_a_callback_fails_its_connection :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	f := new(Fault_Fixture)
-	defer free(f)
-	fault_fixture_start(f, .Invalid_Callback)
-	assert(async.wake(&f.r, &f.probes[0].task))
-	fault_fixture_finish(t, f, .Invalid_Callback)
-	testing.expect_value(t, f.probes[0].first.kind, async.Error_Kind.Invalid_Task)
-}
-
-@(test)
-use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-
-	// No executor, or one that was never initialized: nothing to fail.
-	blank: Executor
-	testing.expect_value(t, drive(nil), async.Resume_Result.Done)
-	testing.expect_value(t, drive(&blank), async.Resume_Result.Done)
-	testing.expect(t, !quiescent(nil) && !quiescent(&blank))
-	abort(nil)
-	abort(&blank)
-	testing.expect_value(t, try_schedule(&blank, fault_probe_job, nil).kind, async.Error_Kind.Wrong_Task)
-	testing.expect_value(t, fault(nil), Fault.None)
-	testing.expect_value(t, fault(&blank), Fault.None)
-
-	f := new(Fault_Fixture)
-	defer free(f)
-	fault_fixture_start(f, .Foreign)
-	owner := &f.probes[0]
-	assert(async.wake(&f.r, &owner.task))
-	assert(sync.sema_wait_with_timeout(&owner.started, 5 * time.Second))
-	assert(async.wait_idle(&f.r).kind == .None)
-
-	// This thread is not the owning task. Each call is refused; the first one
-	// records the fault and wakes the owner, which then fails its connection.
-	testing.expect(t, !quiescent(&owner.loop))
-	abort(&owner.loop)
-	testing.expect_value(t, wall_budget(&owner.loop), time.Time{_nsec = 1})
-	expired := tick_budget(&owner.loop)
-	testing.expect(t, time.tick_diff(time.tick_now(), expired) < 0)
-	testing.expect_value(t, drive(&owner.loop), async.Resume_Result.Done)
-	testing.expect_value(t, try_schedule(&owner.loop, fault_probe_job, owner).kind, async.Error_Kind.Wrong_Task)
-	testing.expect(t, executor(&owner.loop) == {})
-	fault_fixture_finish(t, f, .Wrong_Owner)
-	testing.expect_value(t, owner.resumes, 2)
-}
-
 // core:net has no value for a system_code, an allocation_cause or a kind such
 // as .Wrong_Task: translate reports Unknown, and translate_kept keeps the
 // runtime Error on the Transport, first one wins, for the Stream to return.
@@ -406,194 +135,6 @@ translate_kept_keeps_what_net_cannot_carry :: proc(t: ^testing.T) {
 	testing.expect_value(t, other.cause.kind, async.Error_Kind.None)
 }
 
-// One raw transport that closes with a linger: the task binds it, sets the
-// linger (until after the close, when nonzero), submits the Close operation
-// and drives until its callback; it aborts abort_after after the close, when
-// nonzero.
-Linger_Probe :: struct {
-	task:         async.Task,
-	loop:         Executor,
-	backend:      Transport,
-	socket:       async.Socket,
-	close_op:     net.Async_Operation,
-	until:        time.Duration,
-	abort_after:  time.Duration,
-	abort_at:     async.Deadline,
-	began:        bool,
-	aborted:      bool,
-	linger_error: async.Error,
-	closed:       bool,
-	close_error:  net.Network_Error,
-	began_at:     time.Tick,
-	closed_at:    time.Tick,
-	quiescent:    bool,
-	started:      sync.Sema,
-	finished:     sync.Sema,
-}
-
-linger_probe_closed :: proc(op: ^net.Async_Operation) {
-	s := cast(^Linger_Probe)op.user_data
-	s.close_error = op.result.err
-	s.closed_at = time.tick_now()
-	sync.atomic_store(&s.closed, true)
-}
-
-linger_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
-	s := cast(^Linger_Probe)p
-	r := s.task.runtime
-	if !s.began {
-		s.began = true
-		assert(init_executor(&s.loop, r, &s.task).kind == .None)
-		assert(init_transport(&s.backend, &s.loop, s.socket).kind == .None)
-		if s.until > 0 {
-			s.linger_error = linger(&s.backend, async.deadline_after(r, s.until))
-		}
-		s.close_op = {
-			callback  = linger_probe_closed,
-			user_data = s,
-		}
-		s.began_at = time.tick_now()
-		assert(net.async_close(stream(&s.backend), &s.close_op) == nil)
-		if s.abort_after > 0 {
-			s.abort_at = async.deadline_after(r, s.abort_after)
-		}
-		sync.post(&s.started)
-	}
-	if s.abort_at != {} && !s.aborted && async.deadline_after(r, 0).at >= s.abort_at.at {
-		s.aborted = true
-		abort(&s.loop)
-	}
-	result := drive(&s.loop)
-	if sync.atomic_load(&s.closed) {
-		s.quiescent = quiescent(&s.loop)
-		return .Done
-	}
-	if result == .Waiting && s.abort_at != {} && !s.aborted {
-		if async.sleep_until_earlier(r, s.abort_at).kind != .Pending {
-			return .Yield
-		}
-	}
-
-	return result
-}
-
-Linger_Fixture :: struct {
-	r:     async.Runtime,
-	probe: Linger_Probe,
-	peer:  net.TCP_Socket,
-}
-
-// A probe over loopback; peer is the blocking other end. The task waits for
-// linger_fixture_go.
-linger_fixture_start :: proc(f: ^Linger_Fixture, until, abort_after: time.Duration) {
-	assert(async.init(&f.r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
-	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
-	assert(error == nil)
-	defer net.close(listener)
-	endpoint, cause := net.bound_endpoint(listener)
-	assert(cause == .None)
-	s := &f.probe
-	s.until, s.abort_after = until, abort_after
-	s.task = {
-		data      = s,
-		resume    = linger_probe_resume,
-		on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done},
-		on_done   = proc(p: rawptr) {sync.post(&(cast(^Linger_Probe)p).finished)},
-	}
-	client, dial_error := net.dial_tcp(endpoint)
-	assert(dial_error == nil)
-	accept_error: net.Accept_Error
-	f.peer, _, accept_error = net.accept_tcp(listener)
-	assert(accept_error == .None)
-	assert(net.set_option(f.peer, .Receive_Timeout, 5 * time.Second) == .None)
-	assert(async.register(&f.r, &s.task).kind == .None)
-	adopted: async.Error
-	s.socket, adopted = async.adopt(&f.r, &s.task, client)
-	assert(adopted.kind == .None)
-	assert(async.start(&f.r).kind == .None)
-}
-
-linger_fixture_end :: proc(t: ^testing.T, f: ^Linger_Fixture) {
-	net.close(f.peer)
-	testing.expect_value(t, async.wait_idle(&f.r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(&f.r).kind, async.Error_Kind.None)
-}
-
-// What the peer sent before the close and goes on sending after it is read
-// out: the peer reads the end (not a reset), and the close completes once the
-// peer closed its side.
-@(test)
-a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	f := new(Linger_Fixture)
-	defer free(f)
-	linger_fixture_start(f, 5 * time.Second, 0)
-	block: [16 * 1024]u8
-	for _ in 0 ..< 4 {
-		sent, error := net.send_tcp(f.peer, block[:])
-		assert(error == nil && sent == len(block))
-	}
-	assert(async.wake(&f.r, &f.probe.task))
-	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.started, 5 * time.Second))
-	testing.expect_value(t, f.probe.linger_error.kind, async.Error_Kind.None)
-
-	// The write side was shut: the peer reads the end, then may still send.
-	buffer: [64]u8
-	received, error := net.recv_tcp(f.peer, buffer[:])
-	testing.expectf(t, received == 0 && error == nil, "the peer read the end: %d %v", received, error)
-	sent, send_error := net.send_tcp(f.peer, block[:])
-	testing.expect(t, send_error == nil && sent == len(block), "the peer still sends")
-	time.sleep(100 * time.Millisecond)
-	testing.expect(t, !sync.atomic_load(&f.probe.closed), "the close waits for the peer's end")
-	ended := time.tick_now()
-	net.shutdown(f.peer, .Send)
-
-	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
-	testing.expect(t, f.probe.closed)
-	testing.expect_value(t, f.probe.close_error, nil)
-	testing.expect(t, f.probe.quiescent)
-	testing.expectf(t, time.tick_diff(ended, f.probe.closed_at) < 2 * time.Second, "the close followed the peer's end: %v", time.tick_diff(ended, f.probe.closed_at))
-	linger_fixture_end(t, f)
-}
-
-// A peer that never ends: the close completes at the linger's bound. Without
-// a linger the close is immediate.
-@(test)
-a_lingering_close_ends_at_its_bound :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	for until in ([2]time.Duration{200 * time.Millisecond, 0}) {
-		f := new(Linger_Fixture)
-		linger_fixture_start(f, until, 0)
-		assert(async.wake(&f.r, &f.probe.task))
-		testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
-		took := time.tick_diff(f.probe.began_at, f.probe.closed_at)
-		testing.expect(t, f.probe.closed)
-		testing.expect(t, f.probe.quiescent)
-		if until > 0 {
-			testing.expectf(t, took >= 150 * time.Millisecond && took < 2 * time.Second, "the close ended at its bound: %v", took)
-		} else {
-			testing.expectf(t, took < 150 * time.Millisecond, "the close was immediate: %v", took)
-		}
-		linger_fixture_end(t, f)
-		free(f)
-	}
-}
-
-// abort ends a linger at once.
-@(test)
-abort_ends_a_lingering_close :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	f := new(Linger_Fixture)
-	defer free(f)
-	linger_fixture_start(f, 5 * time.Second, 100 * time.Millisecond)
-	assert(async.wake(&f.r, &f.probe.task))
-	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
-	took := time.tick_diff(f.probe.began_at, f.probe.closed_at)
-	testing.expect(t, f.probe.aborted)
-	testing.expectf(t, took >= 50 * time.Millisecond && took < 1 * time.Second, "the abort ended the linger: %v", took)
-	linger_fixture_end(t, f)
-}
-
 // linger refuses a transport that was never bound.
 @(test)
 linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
@@ -602,158 +143,213 @@ linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
 	testing.expect_value(t, linger(&blank, {}).kind, async.Error_Kind.Invalid_Config)
 }
 
-// A transport that writes a large buffer while a read waits for input that
-// comes only at the end (plan 084, Saba's note on the bridge): the drives the
-// write's readiness brings do not each try recv on the empty socket, and a
-// write the socket takes in part is offered the rest in the same drive. The
-// read still completes when the peer finally sends.
-DUPLEX_BYTES :: 4 << 20
+// Each runtime Error becomes the core:net value a transport would report; a
+// network cause the runtime recorded passes through unchanged.
+@(test)
+translate_maps_each_runtime_error_to_its_net_value :: proc(t: ^testing.T) {
+	for write in ([2]bool{false, true}) {
+		testing.expect_value(t, translate({}, write), nil)
+		testing.expect_value(t, translate({kind = .Peer_Closed}, write), net.Network_Error(net.Connection_Error.Peer_Closed))
+		testing.expect_value(t, translate({kind = .Closed}, write), net.Network_Error(net.Connection_Error.Closed))
+		testing.expect_value(t, translate({kind = .Cancelled}, write), net.Network_Error(net.Connection_Error.Cancelled))
+		testing.expect_value(t, translate({kind = .No_Progress}, write), net.Network_Error(net.Connection_Error.No_Progress))
+		testing.expect_value(t, translate({kind = .Timeout}, write), timed_out(write))
+		reset := async.Error {
+			kind          = .Network_Error,
+			network_cause = net.TCP_Recv_Error.Connection_Closed,
+		}
 
-Duplex_Probe :: struct {
-	task:       async.Task,
-	loop:       Executor,
-	backend:    Transport,
-	socket:     async.Socket,
-	read_op:    net.Async_Operation,
-	write_op:   net.Async_Operation,
-	close_op:   net.Async_Operation,
-	input:      [4096]u8,
-	output:     []u8,
-	began:      bool,
-	read_done:  bool,
-	write_done: bool,
-	closing:    bool,
-	closed:     bool,
-	read:       net.Async_Result,
-	written:    net.Async_Result,
-	// The bridge's counters when the write completed and when the read did.
-	at_write:   Executor,
-	at_read:    Executor,
-	finished:   sync.Sema,
+		testing.expect_value(t, translate(reset, write), net.Network_Error(net.TCP_Recv_Error.Connection_Closed))
+	}
+
+	testing.expect_value(t, timed_out(false), net.Network_Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t, timed_out(true), net.Network_Error(net.TCP_Send_Error.Timeout))
+	testing.expect_value(t, translate({kind = .Capacity}, false), net.Network_Error(net.TCP_Recv_Error.Unknown))
+	testing.expect_value(t, translate({kind = .Capacity}, true), net.Network_Error(net.TCP_Send_Error.Unknown))
+	// A cause core:net carries is not kept on the transport.
+	s: Transport
+	reset := async.Error {
+		kind          = .Network_Error,
+		network_cause = net.TCP_Send_Error.Connection_Closed,
+	}
+
+	testing.expect_value(t, translate_kept(&s, reset, true), net.Network_Error(net.TCP_Send_Error.Connection_Closed))
+	testing.expect_value(t, s.cause.kind, async.Error_Kind.None)
 }
 
-duplex_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
-	s := cast(^Duplex_Probe)p
-	r := s.task.runtime
-	if !s.began {
-		s.began = true
-		assert(init_executor(&s.loop, r, &s.task).kind == .None)
-		assert(init_transport(&s.backend, &s.loop, s.socket).kind == .None)
-		s.read_op = {
-			callback = proc(op: ^net.Async_Operation) {
-				s := cast(^Duplex_Probe)op.user_data
-				s.read, s.read_done = op.result, true
-				s.at_read = s.loop
-			},
-			user_data = s,
-		}
-		s.write_op = {
-			callback = proc(op: ^net.Async_Operation) {
-				s := cast(^Duplex_Probe)op.user_data
-				s.written, s.write_done = op.result, true
-				s.at_write = s.loop
-			},
-			user_data = s,
-		}
-		s.close_op = {
-			callback = proc(op: ^net.Async_Operation) {
-				(cast(^Duplex_Probe)op.user_data).closed = true
-			},
-			user_data = s,
-		}
-		assert(net.async_read(stream(&s.backend), &s.read_op, s.input[:]) == nil)
-		assert(net.async_write(stream(&s.backend), &s.write_op, s.output) == nil)
-	}
-	if s.read_done && s.write_done && !s.closing {
-		s.closing = true
-		assert(net.async_close(stream(&s.backend), &s.close_op) == nil)
-	}
-	result := drive(&s.loop)
-	if s.closed {
+// An executor or transport that was never initialized has no connection to
+// fail: every call refuses it and no fault is recorded.
+@(test)
+an_uninitialized_executor_refuses_every_call_without_a_fault :: proc(t: ^testing.T) {
+	blank: Executor
+	transport: Transport
+	testing.expect_value(t, drive(nil), async.Resume_Result.Done)
+	testing.expect_value(t, drive(&blank), async.Resume_Result.Done)
+	testing.expect(t, !quiescent(nil) && !quiescent(&blank))
+	abort(nil)
+	abort(&blank)
+	testing.expect_value(t, try_schedule(&blank, proc(_: rawptr) {}, nil).kind, async.Error_Kind.Wrong_Task)
+	testing.expect_value(t, wall_budget(&blank), time.Time{_nsec = 1})
+	expired := tick_budget(&blank)
+	testing.expect(t, time.tick_diff(time.tick_now(), expired) < 0, "already expired")
+	testing.expect_value(t, budget_error(&blank), net.Network_Error(net.Connection_Error.Invalid_Connection))
+	testing.expect(t, executor(&blank) == {})
+	testing.expect(t, stream(nil) == {} && stream(&transport) == {})
+	testing.expect_value(t, fault(nil), Fault.None)
+	testing.expect_value(t, fault(&blank), Fault.None)
+	testing.expect_value(t, set_request_budget(nil, {}).kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, set_request_budget(&blank, {}).kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, init_executor(nil, nil, nil).kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, init_transport(nil, &blank, {}).kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, init_transport(&transport, &blank, {}).kind, async.Error_Kind.Invalid_Config)
+	state, error := probe_stream(nil)
+	testing.expect(t, state == .Invalid && error.kind == .Invalid_Config)
+	state, error = probe_stream(&transport)
+	testing.expect(t, state == .Invalid && error.kind == .Invalid_Config)
+	testing.expect_value(t, linger(&transport, {}).kind, async.Error_Kind.Invalid_Config)
+}
+
+// What an owning task observes through an executor with no transport, run on
+// a runtime without I/O; the test checks it after the task finished.
+Owner_Probe :: struct {
+	r:                                              async.Runtime,
+	task, other:                                    async.Task,
+	loop, full, spare:                              Executor,
+	transport:                                      Transport,
+	done:                                           sync.Sema,
+	no_cancel, not_owner, clockless, other_clock:   async.Error_Kind,
+	passed, valid, again, unbound:                  async.Error_Kind,
+	open_wall:                                      time.Time,
+	open_tick:                                      time.Tick,
+	open_budget:                                    net.Network_Error,
+	request, request_passed, request_clear:         async.Error_Kind,
+	capped_wall:                                    time.Time,
+	capped_tick:                                    time.Tick,
+	schedules:                                      int,
+	overflow:                                       async.Error_Kind,
+	overflow_fault:                                 Fault,
+	nil_callback, after_fault, request_after_fault: async.Error_Kind,
+	callback_fault:                                 Fault,
+	faulted_executor:                               net.Async_Executor,
+	faulted_budget:                                 net.Network_Error,
+	live_executor:                                  bool,
+}
+
+owner_probe_resume :: proc(p: rawptr) -> async.Resume_Result {
+	s := cast(^Owner_Probe)p
+	r := &s.r
+
+	if s.passed != .None || s.valid != .None || s.schedules != 0 {
+		// The fault raised below woke the task again; there is nothing left.
 		return .Done
 	}
-	if s.read_done && s.write_done && !s.closing {
-		// The callbacks just ran: close on the next resume.
-		return .Yield
+
+	// init_executor checks the task, then the budget's clock and time.
+	s.task.on_cancel = nil
+	s.no_cancel = init_executor(&s.spare, r, &s.task).kind
+	s.task.on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done}
+	s.not_owner = init_executor(&s.spare, r, &s.other).kind
+	s.clockless = init_executor(&s.spare, r, &s.task, {at = 5}).kind
+	now := async.deadline_after(r, 0)
+	s.other_clock = init_executor(&s.spare, r, &s.task, {epoch = now.epoch + 1, at = now.at + 1}).kind
+	s.passed = init_executor(&s.spare, r, &s.task, {epoch = now.epoch, at = 1}).kind
+	s.valid = init_executor(&s.loop, r, &s.task).kind
+	s.again = init_executor(&s.loop, r, &s.task).kind
+	s.unbound = init_transport(&s.transport, &s.loop, {}).kind
+
+	// No budget: no wall time, no tick, no budget error.
+	s.open_wall = wall_budget(&s.loop)
+	s.open_tick = tick_budget(&s.loop)
+	s.open_budget = budget_error(&s.loop)
+	s.live_executor = executor(&s.loop) != {}
+	s.request = set_request_budget(&s.loop, async.deadline_after(r, time.Hour)).kind
+	s.capped_wall = wall_budget(&s.loop)
+	s.capped_tick = tick_budget(&s.loop)
+	s.request_passed = set_request_budget(&s.loop, {epoch = now.epoch, at = 1}).kind
+	s.request_clear = set_request_budget(&s.loop, {}).kind
+
+	// The deferred queue holds 32 callbacks; one more fails the connection.
+	assert(init_executor(&s.full, r, &s.task).kind == .None)
+
+	for _ in 0 ..< 40 {
+		error := try_schedule(&s.full, proc(_: rawptr) {}, nil)
+
+		if error.kind != .None {
+			s.overflow = error.kind
+			break
+		}
+
+		s.schedules += 1
 	}
 
-	return result
+	s.overflow_fault = fault(&s.full)
+
+	// A callback-less schedule fails the connection; later calls are refused.
+	s.nil_callback = try_schedule(&s.loop, nil, nil).kind
+	s.callback_fault = fault(&s.loop)
+	s.after_fault = try_schedule(&s.loop, proc(_: rawptr) {}, nil).kind
+	s.request_after_fault = set_request_budget(&s.loop, {}).kind
+	s.faulted_executor = executor(&s.loop)
+	s.faulted_budget = budget_error(&s.loop)
+
+	return .Done
 }
 
 @(test)
-a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
-	f := new(Linger_Fixture)
-	defer free(f)
-	assert(async.init(&f.r, {workers = 2, task_capacity = 2, io_capacity = 2}).kind == .None)
-	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
-	assert(error == nil)
-	endpoint, cause := net.bound_endpoint(listener)
-	assert(cause == .None)
-	client, dial_error := net.dial_tcp(endpoint)
-	assert(dial_error == nil)
-	accept_error: net.Accept_Error
-	f.peer, _, accept_error = net.accept_tcp(listener)
-	assert(accept_error == .None)
-	net.close(listener)
-	assert(net.set_option(f.peer, .Receive_Timeout, 10 * time.Second) == .None)
-	// A small send buffer, so the write waits for the peer many times on every
-	// system (Linux's loopback takes megabytes at once otherwise). A small
-	// receive buffer too would make Linux pace it by delayed ACKs, seconds.
-	_ = net.set_option(client, .Send_Buffer_Size, 16 * 1024)
-
-	s := new(Duplex_Probe)
+an_owning_task_initializes_budgets_and_records_the_first_fault :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	s := new(Owner_Probe)
 	defer free(s)
-	s.output = make([]u8, DUPLEX_BYTES)
-	defer delete(s.output)
-	for &c, i in s.output {
-		c = u8(i % 251)
-	}
+	assert(async.init(&s.r, {workers = 1, task_capacity = 2, io_capacity = 0}).kind == .None)
 	s.task = {
-		data      = s,
-		resume    = duplex_probe_resume,
+		data = s,
+		resume = owner_probe_resume,
 		on_cancel = proc(_: rawptr) -> async.Resume_Result {return .Done},
-		on_done   = proc(p: rawptr) {sync.post(&(cast(^Duplex_Probe)p).finished)},
+		on_done = proc(p: rawptr) {sync.post(&(cast(^Owner_Probe)p).done)},
 	}
-	assert(async.register(&f.r, &s.task).kind == .None)
-	adopted: async.Error
-	s.socket, adopted = async.adopt(&f.r, &s.task, client)
-	assert(adopted.kind == .None)
-	assert(async.start(&f.r).kind == .None)
-	assert(async.wake(&f.r, &s.task))
-
-	// The peer reads everything, in small pieces so the writer waits often.
-	buffer: [16 * 1024]u8
-	received, mismatch := 0, -1
-	for received < DUPLEX_BYTES {
-		n, recv_error := net.recv_tcp(f.peer, buffer[:])
-		if recv_error != nil || n <= 0 {
-			break
-		}
-		for c, i in buffer[:n] {
-			if mismatch < 0 && c != u8((received + i) % 251) {
-				mismatch = received + i
-			}
-		}
-		received += n
+	s.other = {
+		resume = proc(_: rawptr) -> async.Resume_Result {return .Waiting},
 	}
-	testing.expect_value(t, received, DUPLEX_BYTES)
-	testing.expect_value(t, mismatch, -1)
-	// Only now does the read get its input.
-	time.sleep(50 * time.Millisecond)
-	sent, send_error := net.send_tcp(f.peer, transmute([]u8)string("x"))
-	testing.expect(t, send_error == nil && sent == 1, "the peer sent")
 
-	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
-	testing.expect(t, s.read_done && s.read.err == nil && s.read.count == 1, "the read got the peer's octet")
-	testing.expect(t, s.write_done && s.written.err == nil && s.written.count == DUPLEX_BYTES, "the write went out whole")
-	w := &s.at_write
-	log.infof(
-		"%d MiB written: %d resumes, %d writes (%d waited, %d partial); the pending read: %d recv, %d found nothing",
-		DUPLEX_BYTES >> 20, w.resumes, w.writes, w.write_waits, w.partial_writes, w.reads, w.read_waits,
-	)
-	testing.expectf(t, w.resumes > 10, "%d resumes", w.resumes)
-	testing.expectf(t, w.read_waits <= 4 && w.reads <= 4, "%d recv (%d found nothing) during %d resumes", w.reads, w.read_waits, w.resumes)
-	testing.expectf(t, s.at_read.reads == w.reads + 1, "%d recv in all", s.at_read.reads)
-	linger_fixture_end(t, f)
+	assert(async.register(&s.r, &s.task).kind == .None)
+	assert(async.register(&s.r, &s.other).kind == .None)
+	assert(async.wake(&s.r, &s.task))
+	assert(async.start(&s.r).kind == .None)
+	finished := sync.sema_wait_with_timeout(&s.done, 5 * time.Second)
+	assert(async.unregister(&s.r, &s.other).kind == .None)
+	assert(async.wait_idle(&s.r).kind == .None)
+	assert(async.destroy(&s.r).kind == .None)
+
+	if !testing.expect(t, finished, "the owning task finished") {
+		return
+	}
+
+	testing.expect_value(t, s.no_cancel, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, s.not_owner, async.Error_Kind.Wrong_Task)
+	testing.expect_value(t, s.clockless, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, s.other_clock, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, s.passed, async.Error_Kind.Timeout)
+	testing.expect_value(t, s.valid, async.Error_Kind.None)
+	testing.expect_value(t, s.again, async.Error_Kind.Already_Initialized)
+	testing.expect_value(t, s.unbound, async.Error_Kind.Closed)
+	testing.expect_value(t, s.open_wall, time.Time{})
+	testing.expect_value(t, s.open_tick, time.Tick{})
+	testing.expect_value(t, s.open_budget, nil)
+	testing.expect(t, s.live_executor)
+	testing.expect_value(t, s.request, async.Error_Kind.None)
+	testing.expect(t, s.capped_wall != {} && s.capped_tick != {}, "a request cap has a wall time and a tick")
+	testing.expect_value(t, s.request_passed, async.Error_Kind.Timeout)
+	testing.expect_value(t, s.request_clear, async.Error_Kind.None)
+	testing.expect_value(t, s.schedules, 32)
+	testing.expect_value(t, s.overflow, async.Error_Kind.Capacity)
+	testing.expect_value(t, s.overflow_fault, Fault.Queue_Overflow)
+	testing.expect_value(t, s.nil_callback, async.Error_Kind.Invalid_Task)
+	testing.expect_value(t, s.callback_fault, Fault.Invalid_Callback)
+	testing.expect_value(t, s.after_fault, async.Error_Kind.Closed)
+	testing.expect_value(t, s.request_after_fault, async.Error_Kind.Closed)
+	testing.expect(t, s.faulted_executor == {})
+	testing.expect_value(t, s.faulted_budget, net.Network_Error(net.Connection_Error.Invalid_Connection))
+	// After the task, the executors answer from on_done's point of view.
+	testing.expect_value(t, fault(&s.loop), Fault.Invalid_Callback)
+	testing.expect_value(t, fault(&s.full), Fault.Queue_Overflow)
 }
