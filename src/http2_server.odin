@@ -266,6 +266,10 @@ H2_Handler :: #type proc(server: ^H2_Server, request: ^H2_Request, user: rawptr)
 H2_Server_Stats :: struct {
 	// h2_server_resume calls.
 	resumes:       u64,
+	// Passes of the resume loop over the connection's steps (read, feed,
+	// events, handlers, flush, write), up to a few per resume while they make
+	// progress. A connection that waits takes none.
+	passes:        u64,
 	// Requests whose handler has not returned .Done.
 	streams_open:  u64,
 	// Requests the server accepted.
@@ -402,6 +406,7 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	progressed := false
 	for _ in 0 ..< H2_PASSES {
 		progressed = h2_server_pass(s)
+		intrinsics.atomic_add_explicit(&s._stats.passes, 1, .Relaxed)
 		if d.closing {
 			if result, finished := h2_server_close_step(s); finished {
 				return result
@@ -519,6 +524,7 @@ h2_server_stats :: proc(s: ^H2_Server) -> H2_Server_Stats {
 
 	return {
 		resumes = intrinsics.atomic_load_explicit(&s._stats.resumes, .Relaxed),
+		passes = intrinsics.atomic_load_explicit(&s._stats.passes, .Relaxed),
 		streams_open = intrinsics.atomic_load_explicit(&s._stats.streams_open, .Relaxed),
 		streams_total = intrinsics.atomic_load_explicit(&s._stats.streams_total, .Relaxed),
 	}

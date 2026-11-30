@@ -484,7 +484,7 @@ dial_until :: proc(
 
 	// client overwrites Conn, so the socket goes in after wrapping the stable
 	// embedded adapter, as engine_dial does.
-	underlying := net.tcp_connection(&conn.tcp)
+	underlying := tcp_transport(&conn.tcp)
 	if failure := engine_client(conn, underlying, settings, allocator); failure != .None {
 		net.close(socket)
 		return client_error(failure)

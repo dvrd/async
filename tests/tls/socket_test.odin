@@ -26,6 +26,9 @@ Socket_Test_Script :: enum {
 	Close,
 	// Read until the client closes; never write.
 	Sink,
+	// Echo one read, then reset the connection (SO_LINGER 0) without
+	// close_notify.
+	Echo_Then_Reset,
 }
 
 Socket_Test_Server :: struct {
@@ -44,6 +47,8 @@ Socket_Test_Server :: struct {
 	echoed:       int,
 	// The alert the client ended the connection with, if any.
 	peer_alert:   u8,
+	// What the TLS server owned once its first echo went out; -1 until then.
+	echo_live_bytes: int,
 }
 
 Socket_Test_Peer :: struct {
@@ -127,6 +132,11 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 		server.suite = state.cipher_suite
 		server.name_size = copy(server.server_name[:], state.server_name)
 		socket_test_script(server, engine, peer)
+		if server.script == .Echo_Then_Reset {
+			// The deferred close sends the RST.
+			_ = net.set_option(fd, .Linger, time.Duration(0))
+			return
+		}
 	}
 
 	server.key_updates = server_async_stats(engine).received_key_updates
@@ -181,12 +191,19 @@ socket_test_script :: proc(server: ^Socket_Test_Server, engine: ^Server_Async_Co
 			return
 		}
 		server.echoed += received.count
+		if server.echo_live_bytes < 0 {
+			server.echo_live_bytes = server_async_stats(engine).live_bytes
+		}
+		if server.script == .Echo_Then_Reset {
+			return
+		}
 	}
 }
 
 socket_test_start :: proc(t: ^testing.T, server: ^Socket_Test_Server, script: Socket_Test_Script, alpn: []string = nil) -> bool {
 	server.script = script
 	server.alpn = alpn
+	server.echo_live_bytes = -1
 
 	listener, listen_error := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	if !testing.expect(t, listen_error == nil) {
