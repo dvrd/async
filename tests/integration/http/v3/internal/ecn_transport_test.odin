@@ -98,7 +98,9 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 			proc(r: ^ECN_Relay) {for !sync.atomic_load(&r.stop) {ecn_relay_step(r); thread.yield()}},
 		)
 		roots: tls.Cert_Pool
-		assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+		if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		pool: Pool
 		request := Client_Request {
 			method    = "GET",

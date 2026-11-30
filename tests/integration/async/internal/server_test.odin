@@ -286,7 +286,9 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
 	defer testing.expect(t, certificate_destroy(store) == nil)
 	roots: Cert_Pool
-	testing.expect(t, cert_pool_parse(&roots, pem) == nil)
+	if added, roots_error := cert_pool_parse(&roots, pem); !added || roots_error != nil {
+		testing.expectf(t, false, "the trust roots did not load: %v", roots_error)
+	}
 	defer cert_pool_destroy(&roots)
 	keys: Server_Ticket_Keys
 	testing.expect(t, server_ticket_keys_init(&keys) == nil)

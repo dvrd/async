@@ -75,7 +75,9 @@ abuse_worker :: proc(s: ^Abuse_Server) {
 @(private = "file")
 abuse_roots :: proc() -> ^tls.Cert_Pool {
 	roots := new(tls.Cert_Pool)
-	assert(tls.cert_pool_parse(roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	return roots
 }
 

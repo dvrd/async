@@ -25,8 +25,8 @@ matrix_roots :: proc(roots: ^Cert_Pool, ecdsa: bool) {
 		trust = #load("../../tests/testdata/credentials/p256-valid.pem")
 	}
 
-	parsed := engine_cert_pool_parse(roots, trust)
-	assert(parsed == nil)
+	added, parsed := engine_cert_pool_parse(roots, trust)
+	assert(added && parsed == nil)
 }
 
 mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Certificate {

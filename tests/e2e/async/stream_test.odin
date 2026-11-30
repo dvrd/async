@@ -454,7 +454,9 @@ blocking_tls_client :: proc(
 	allocator := runtime.heap_allocator()
 	roots := new(tls.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(tls.cert_pool_parse(roots, ROOT, allocator) == nil)
+	if added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(roots)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)
@@ -514,7 +516,9 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	assert(store_error == nil)
 	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.cert_pool_parse(roots, ROOT, allocator) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer async.cert_pool_destroy(roots)
 	r: async.Runtime
 	new_runtime(&r)

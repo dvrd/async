@@ -319,10 +319,10 @@ h3_peer_env :: proc(cert_buf, body_buf: []u8) -> (port: int, cert, body: string,
 
 h3_roots :: proc(t: ^testing.T, path: string) -> ^tls.Cert_Pool {
 	pool := new(tls.Cert_Pool)
-	load_error := tls.cert_pool_load_file(pool, path)
-	testing.expect(t, load_error == nil)
+	added, load_error := tls.cert_pool_load_file(pool, path)
+	testing.expect(t, added && load_error == nil)
 
-	if load_error != nil {
+	if !added || load_error != nil {
 		free(pool)
 		return nil
 	}

@@ -163,7 +163,9 @@ server :: proc(directory, scenario: string) {
 		// The listener refuses a handshake without a client certificate that
 		// chains to root.pem. H3_Request carries no peer identity, so the
 		// leaf's digest is not checked here.
-		assert(tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)) == nil)
+		if added, roots_error := tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		auth = {
 			client_auth  = .Require_And_Verify_Client_Cert,
 			client_cas = roots.roots[:roots.count],
@@ -219,7 +221,9 @@ main :: proc() {
 		return
 	}
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)) == nil)
+	if added, roots_error := tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", directory)); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	address, valid := net.parse_endpoint(endpoint)
 	assert(valid)

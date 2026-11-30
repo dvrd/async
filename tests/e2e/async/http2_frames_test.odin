@@ -416,7 +416,9 @@ h2f_transfer :: proc(
 	site.app.handler = h2f_handler
 	site.app.big = body
 	us_runtime(&r)
-	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
 		protocols = {.H2},
@@ -586,7 +588,9 @@ h2f_small :: proc(t: ^testing.T, tls: bool) -> time.Duration {
 	site.app.handler = h2f_handler
 	site.app.big = body
 	us_runtime(&r)
-	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
 		protocols = {.H2},

@@ -85,7 +85,9 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 	})
 	defer thread.destroy(worker)
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	endpoint := net.Endpoint{net.IP4_Loopback, port}
 	relay: Retry_Relay
@@ -548,7 +550,9 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 	})
 	defer thread.destroy(worker)
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)

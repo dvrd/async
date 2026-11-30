@@ -473,7 +473,9 @@ handshake_fault_run :: proc(t: ^testing.T, p: ^Fault_Peer) -> Fault_Outcome {
 		}
 	})
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)

@@ -52,7 +52,8 @@ system_bundle_skips_a_malformed_block :: proc(t: ^testing.T) {
 
 		strict := new(Cert_Pool)
 		defer free(strict)
-		testing.expect(t, engine_cert_pool_parse(strict, bundle) != nil)
+		_, strict_failure := engine_cert_pool_parse(strict, bundle)
+		testing.expect(t, strict_failure != nil)
 		testing.expect_value(t, strict.count, 0)
 	}
 }
@@ -83,7 +84,9 @@ system_bundle_without_certificates_leaves_the_pool_fresh :: proc(t: ^testing.T) 
 	testing.expect_value(t, added, 0)
 	testing.expect_value(t, skipped, 2)
 	testing.expect(t, pool.allocator.procedure == nil)
-	testing.expect_value(t, engine_cert_pool_parse(pool, ROOTS_TEST_ROOT), nil)
+	root_added, root_failure := engine_cert_pool_parse(pool, ROOTS_TEST_ROOT)
+	testing.expect(t, root_added)
+	testing.expect_value(t, root_failure, nil)
 	cert_pool_destroy(pool)
 }
 
@@ -96,7 +99,7 @@ system_bundle_paths_load :: proc(t: ^testing.T) {
 	defer cert_pool_destroy(pool)
 	failure, _ := cert_pool_load_system_files(pool)
 	// No bundle at any path, or one that could not be read.
-	if _, unread := failure.(os.Error); unread || failure == .Read_Failed {
+	if _, unread := failure.(os.Error); unread || (failure == nil && pool.count == 0) {
 		testing.expect_value(t, pool.count, 0)
 		return
 	}
@@ -190,7 +193,9 @@ ssl_cert_dir_adds_its_certificate_files :: proc(t: ^testing.T) {
 	for expected, i in want {
 		parsed := new(Cert_Pool)
 		defer free(parsed)
-		testing.expect_value(t, engine_cert_pool_parse(parsed, expected), nil)
+		parsed_added, parsed_failure := engine_cert_pool_parse(parsed, expected)
+		testing.expect(t, parsed_added)
+		testing.expect_value(t, parsed_failure, nil)
 		testing.expect(t, bytes.equal(cert_pool_der(pool, i), cert_pool_der(parsed, 0)))
 		cert_pool_destroy(parsed)
 	}
@@ -222,7 +227,7 @@ roots_cache_test_load_concurrent :: proc(pool: ^Cert_Pool) -> (Error, int) {
 // Fails the first time, as a store that is not there yet.
 roots_cache_test_load_retry :: proc(pool: ^Cert_Pool) -> (Error, int) {
 	if sync.atomic_add(&roots_cache_test_retry_calls, 1) == 0 {
-		return .Read_Failed, 0
+		return os.Error(os.General_Error.Not_Exist), 0
 	}
 	_, skipped, failure := cert_pool_append_tolerant(pool, ROOTS_TEST_ROOT)
 	return failure, skipped

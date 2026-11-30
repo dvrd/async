@@ -504,7 +504,9 @@ e2e_start :: proc(t: ^testing.T, f: ^E2E, config: Live_Config = {}) -> bool {
 	}
 
 	f.port = port
-	assert(tls.cert_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	f.worker = thread.create_and_start_with_poly_data(f, e2e_worker)
 
 	return true

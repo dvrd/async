@@ -164,7 +164,9 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 		started = uc_site_start(t, site, &r, {.H2})
 	} else {
 		us_runtime(&r)
-		assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
+		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		assert(async.h3_pool_init(&site.pool, {}) == nil)
 		started = us_start(t, &site.app, &r, {protocols = {.H2}})
 	}

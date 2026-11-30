@@ -90,7 +90,9 @@ mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 	client := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
 	defer certificate_destroy(client)
 	roots: Cert_Pool
-	assert(engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")) == nil)
+	if added, roots_error := engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer cert_pool_destroy(&roots)
 	for mode in 0 ..< 9 {
 		policy := Client_Auth_Config {

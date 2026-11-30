@@ -184,7 +184,9 @@ accept_tls_case :: proc(
 	allocator := runtime.heap_allocator()
 	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.cert_pool_parse(roots, root, allocator) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, root, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer async.cert_pool_destroy(roots)
 	r: async.Runtime
 	new_runtime(&r)
@@ -265,7 +267,7 @@ accept_choose :: proc(hello: ^async.Client_Hello_Info, user: rawptr) -> ^async.C
 
 // get_certificate sees the ClientHello and what it returns is served; nil,
 // with no certificates to fall back to, fails the handshake with
-// Certificate_Error.No_Certificate.
+// Certificate_Error.No_Certificates.
 @(test)
 accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -295,7 +297,7 @@ accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 	testing.expect(t, server.error != nil, "the server's handshake fails")
 	testing.expectf(
 		t,
-		server.tls_error == async.Certificate_Error.No_Certificate,
+		server.tls_error == async.Certificate_Error.No_Certificates,
 		"stream_failure(server): %v",
 		server.tls_error,
 	)

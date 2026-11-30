@@ -361,8 +361,8 @@ matrix_roots :: proc(roots: ^Cert_Pool, ecdsa: bool) {
 		trust = #load("../../tests/testdata/credentials/p256-valid.pem")
 	}
 
-	parsed := engine_cert_pool_parse(roots, trust)
-	assert(parsed == nil)
+	added, parsed := engine_cert_pool_parse(roots, trust)
+	assert(added && parsed == nil)
 }
 
 // One full connection: handshake, a record each way, a client KeyUpdate

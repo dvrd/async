@@ -174,7 +174,9 @@ main :: proc() {
 	assert(len(os.args) == 4)
 	dir, mode, policy := os.args[1], os.args[2], os.args[3]
 	root: tls.Cert_Pool
-	assert(tls.cert_pool_load_file(&root, fmt.tprintf("%s/root.pem", dir)) == nil)
+	if added, roots_error := tls.cert_pool_load_file(&root, fmt.tprintf("%s/root.pem", dir)); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&root)
 	if mode == "client" || mode == "client-mtls" || mode == "client-async" || mode == "client-async-mtls" {
 		client_store: ^tls.Certificate

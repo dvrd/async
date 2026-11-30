@@ -312,7 +312,7 @@ protect_sign_verify :: proc(dst: []u8, transcript: [32]u8) -> []u8 {
 }
 
 protect_roots :: proc(pool: ^tls.Cert_Pool) -> []^x509.Certificate {
-	if tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) != nil {
+	if added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")); !added || roots_error != nil {
 		return nil
 	}
 	return pool.roots[:pool.count]

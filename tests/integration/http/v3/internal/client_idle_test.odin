@@ -136,7 +136,9 @@ h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testi
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)
@@ -180,7 +182,9 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	pool := new(Pool)
 	defer free(pool)

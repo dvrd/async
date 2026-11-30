@@ -324,7 +324,9 @@ run :: proc(endpoint: net.Endpoint, count: int, allocator: mem.Allocator, admitt
 	pool := new(tls.Cert_Pool, allocator)
 	defer free(pool, allocator)
 	root := #load("../../../testdata/credentials/pss-root.pem") if mode == .Wrong_Root else #load("../../../testdata/credentials/root.pem")
-	assert(tls.cert_pool_parse(pool, root, allocator) == nil)
+	if added, roots_error := tls.cert_pool_parse(pool, root, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(pool)
 	coordinator: Coordinator
 	clients := make([]Client, count, allocator)

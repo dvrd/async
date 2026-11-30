@@ -249,7 +249,9 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}) == nil)
 	upload := h3c_pattern(H3C_MIB)
@@ -304,7 +306,9 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}) == nil)
 
@@ -357,7 +361,9 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}) == nil)
 
@@ -401,7 +407,9 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {max_lanes = 2, allocator = runtime.heap_allocator()}) == nil)
 
@@ -457,7 +465,9 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 	upload := h3c_pattern(9 * H3C_MIB)
@@ -493,7 +503,9 @@ h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {decode = {.Gzip}, max_decoded_bytes = 20, allocator = runtime.heap_allocator()}) == nil)
 
@@ -525,7 +537,9 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
 
@@ -718,7 +732,9 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
@@ -756,7 +772,9 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
@@ -790,7 +808,9 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
@@ -825,7 +845,9 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 	bulk := h3c_pattern(H3C_BULK)
@@ -870,7 +892,9 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 
@@ -908,7 +932,9 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	first_pool := new(async.H3_Pool)
 	second_pool := new(async.H3_Pool)
 	assert(async.h3_pool_init(first_pool, {allocator = runtime.heap_allocator()}) == nil)

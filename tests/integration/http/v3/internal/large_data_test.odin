@@ -137,7 +137,9 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 	}
 
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	p := Large_Sink {
 		valid  = true,
@@ -299,7 +301,9 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 	}
 
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	pool: Pool
 	defer pool_close(&pool)

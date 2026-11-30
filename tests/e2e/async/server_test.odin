@@ -1019,7 +1019,9 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	}
 	roots := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	port := app.port
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
@@ -1091,7 +1093,9 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	}
 	roots := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
 	assert(async.h3_pool_init(pool, {}) == nil)
@@ -1555,7 +1559,9 @@ server_https1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 	}
 	roots := new(tls.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(tls.cert_pool_parse(roots, H3E_CERT, runtime.heap_allocator()) == nil)
+	if added, roots_error := tls.cert_pool_parse(roots, H3E_CERT, runtime.heap_allocator()); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(roots)
 	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
 	long_page := strings.repeat("e", US_EARLY_PAGE, runtime.heap_allocator())
@@ -1727,7 +1733,9 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	assert(fingerprint_error == nil)
 	roots := new(async.Cert_Pool, heap)
 	defer free(roots, heap)
-	assert(async.cert_pool_parse(roots, UP_ROOT) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, UP_ROOT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	auth := async.Client_Auth_Config {
 		client_auth  = .Verify_Client_Cert_If_Given,
 		client_cas = roots.roots[:roots.count],

@@ -369,7 +369,9 @@ flood_run :: proc(
 		assert(error == nil)
 		store = made
 		roots = new(tls.Cert_Pool, allocator)
-		assert(tls.cert_pool_parse(roots, ROOT, allocator) == nil)
+		if added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 	}
 	client, accepted := loopback_pair()
 

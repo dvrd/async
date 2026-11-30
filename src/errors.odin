@@ -1,6 +1,7 @@
 package async
 
 import "base:runtime"
+import "core:crypto/x509"
 import "core:fmt"
 import "core:io"
 import "core:mem"
@@ -74,6 +75,10 @@ Error :: union #shared_nil {
 	// A Certificate's: a chain or key that cannot be used, none to serve, a
 	// refused call.
 	Certificate_Error,
+	// A certificate's own validity, as core:crypto/x509 names it: a leaf
+	// that expired, is not valid yet or does not allow its use, a
+	// certificate that does not parse.
+	x509.Error,
 }
 
 // A runtime error as the root's Error: the same value, in the union that
@@ -198,7 +203,7 @@ http2_cause :: proc(e: http2.Error) -> Error {
 
 // A TLS error as the root's Error, keeping the engine's cause: its area enum,
 // its alert, the transport's or the allocator's error. What has no variant of
-// its own here (an io.Error, a certificate or key file's x509, pem or os error) is
+// its own here (an io.Error, a certificate or key file's pem or os error) is
 // error_from_tls's translation.
 @(private)
 tls_cause :: proc(e: TLS_Error) -> Error {
@@ -236,6 +241,8 @@ tls_cause :: proc(e: TLS_Error) -> Error {
 	case tls_api.IO_Error:
 		return cause
 	case tls_api.Certificate_Error:
+		return cause
+	case x509.Error:
 		return cause
 	case io.Error:
 		if cause == .None {

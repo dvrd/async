@@ -2216,10 +2216,11 @@ server_flight_admission_rejections :: proc(t: ^testing.T) {
 			s = nil
 		}
 		e := engine_server_handshake_start_flight(&o, s, now)
-		// The credential or its store refused, with its own cause.
-		_, credential := e.(Certificate_Error)
+		// The certificate refused with its own cause, or its leaf is not valid
+		// at now (x509's: Not_Yet_Valid, Expired).
 		_, refused := e.(Certificate_Error)
-		testing.expectf(t, e == .Unsupported_Offer || credential || refused, "mode %d: %v", mode, e)
+		_, invalid := e.(x509.Error)
+		testing.expectf(t, e == .Unsupported_Offer || refused || invalid, "mode %d: %v", mode, e)
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal)
 		stats, _ := certificate_stats(store)
@@ -2789,7 +2790,9 @@ server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 		defer cert_pool_destroy(&roots)
 		policy: Client_Auth_Config
 		if mode == 9 {
-			assert(engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")) == nil)
+			if added, roots_error := engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")); !added || roots_error != nil {
+				panic("the trust roots did not load")
+			}
 			policy = {
 				client_auth  = .Require_And_Verify_Client_Cert,
 				client_cas = roots.roots[:roots.count],
@@ -3130,7 +3133,7 @@ select_test_get_certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> 
 
 // get_certificate is called with the ClientHello and what it returns is
 // served; nil falls back to the certificates, and with none the handshake
-// fails with No_Certificate.
+// fails with No_Certificates.
 @(test)
 server_get_certificate_chooses_from_the_client_hello :: proc(t: ^testing.T) {
 	synthetic := select_test_certificate(
@@ -3200,11 +3203,11 @@ server_get_certificate_chooses_from_the_client_hello :: proc(t: ^testing.T) {
 		testing.expect(t, selected == nil)
 		testing.expect_value(t, chooser.calls, 1)
 		e := engine_server_handshake_start_flight(&o, selected, now)
-		testing.expect_value(t, e, Certificate_Error.No_Certificate)
-		testing.expect_value(t, server_handshake_error(e), Certificate_Error.No_Certificate)
+		testing.expect_value(t, e, Certificate_Error.No_Certificates)
+		testing.expect_value(t, server_handshake_error(e), Certificate_Error.No_Certificates)
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal)
-		testing.expect_value(t, event.error, Certificate_Error.No_Certificate)
+		testing.expect_value(t, event.error, Certificate_Error.No_Certificates)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
 	}

@@ -112,7 +112,9 @@ test_destroy :: proc(s: ^Test_Stream) {
 }
 
 test_client :: proc(t: ^testing.T, s: ^Test_Stream, pool: ^tls.Cert_Pool, conn: ^tls.Async_Conn) {
-	testing.expect_value(t, tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")), nil)
+	added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem"))
+	testing.expect(t, added)
+	testing.expect_value(t, roots_error, nil)
 	err := tls.async_client(
 		conn,
 		{data = s, submit = test_submit, cancel = test_cancel},
@@ -524,7 +526,9 @@ server_certificate_authentication_rejects_wrong_identity_trust_and_time :: proc(
 	pool := new(tls.Cert_Pool)
 	defer free(pool)
 	defer tls.cert_pool_destroy(pool)
-	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	roots := pool.roots[:pool.count]
 	now := time.unix(1893456000, 0) // 2030-01-01, inside the fixture validity period.
 	valid := tls.verify_server_certificates(&certificates, "localhost", roots, now)
@@ -625,7 +629,9 @@ async_go_interoperability :: proc(t: ^testing.T) {
 	defer tls.cert_pool_destroy(pool)
 	conn := new(tls.Async_Conn)
 	defer free(conn)
-	testing.expect_value(t, tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")), nil)
+	added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem"))
+	testing.expect(t, added)
+	testing.expect_value(t, roots_error, nil)
 	testing.expect_value(
 		t,
 		tls.async_client(
@@ -738,7 +744,9 @@ async_go_rejects_wrong_hostname :: proc(t: ^testing.T) {
 	pool := new(tls.Cert_Pool)
 	defer free(pool)
 	defer tls.cert_pool_destroy(pool)
-	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	conn := new(tls.Async_Conn)
 	defer free(conn)
 	assert(
@@ -786,7 +794,9 @@ blocking_go_interoperability :: proc(t: ^testing.T) {
 	pool := new(tls.Cert_Pool)
 	defer free(pool)
 	defer tls.cert_pool_destroy(pool)
-	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	conn := new(tls.Conn)
 	defer free(conn)
 	result := tls.dial(
@@ -972,7 +982,9 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	pool := new(tls.Cert_Pool)
 	defer free(pool)
 	defer tls.cert_pool_destroy(pool)
-	assert(tls.cert_pool_parse(pool, #load("../../testdata/credentials/pss-root.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/pss-root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	conn := new(tls.Conn)
 	defer free(conn)
 	Policy_Calls :: struct {

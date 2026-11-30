@@ -82,7 +82,9 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 	})
 	defer thread.destroy(worker)
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	relay: Loss_Relay
 	relay.drop_kind = kind

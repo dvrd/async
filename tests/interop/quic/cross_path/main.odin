@@ -11,7 +11,9 @@ import http3 "shared:async/http/v3"
 main :: proc() {
 	assert(len(os.args) == 4)
 	roots: tls.Cert_Pool
-	assert(tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", os.args[1])) == nil)
+	if added, roots_error := tls.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", os.args[1])); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&roots)
 	original, oe := net.parse_endpoint(os.args[2])
 	assert(oe)

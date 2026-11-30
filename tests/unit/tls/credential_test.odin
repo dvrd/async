@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import "core:crypto/x509"
 import "core:testing"
 import "core:time"
 
@@ -228,27 +229,42 @@ credential_storage_and_input_limits_are_independent :: proc(t: ^testing.T) {
 credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.T) {
 	for c in ([]struct {
 			chain, key: []u8,
-			want:       Certificate_Error,
+			want:       Error,
 		} {
-			{credential_test_fixture_cert, #load("../../tests/testdata/credentials/rsa4096.pem"), .Key_Mismatch},
+			{credential_test_fixture_cert, #load("../../tests/testdata/credentials/rsa4096.pem"), Certificate_Error.Key_Mismatch},
 			{
 				#load("../../tests/testdata/credentials/rsa1024-valid.pem"),
 				#load("../../tests/testdata/credentials/rsa1024.pem"),
-				.Unsupported_Key,
+				Certificate_Error.Unsupported_Key,
 			},
-			{transmute([]u8)string("garbage"), credential_test_fixture_key, .Malformed_PEM},
-			{credential_test_fixture_cert, transmute([]u8)string("garbage"), .Malformed_PEM},
+			{transmute([]u8)string("garbage"), credential_test_fixture_key, Certificate_Error.No_Certificate_PEM},
+			{credential_test_fixture_cert, transmute([]u8)string("garbage"), Certificate_Error.No_Key_PEM},
+			// The certificate where the key belongs.
+			{credential_test_fixture_cert, credential_test_fixture_cert, Certificate_Error.Key_PEM_Is_Certificate},
+			// An ECDSA key for an RSA leaf.
+			{
+				credential_test_fixture_cert,
+				#load("../../tests/testdata/credentials/p256.pem"),
+				Certificate_Error.Key_Type_Mismatch,
+			},
+			// A second block that is not a certificate.
+			{
+				transmute([]u8)string(string(credential_test_fixture_cert) + string(credential_test_fixture_key)),
+				credential_test_fixture_key,
+				Certificate_Error.Malformed_PEM,
+			},
 			{
 				credential_test_fixture_cert,
 				transmute([]u8)string(
 					"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAA==\n-----END ENCRYPTED PRIVATE KEY-----\n",
 				),
-				.Unsupported_Key,
+				Certificate_Error.Unsupported_Key,
 			},
+			// A certificate x509 cannot parse is x509's.
 			{
 				transmute([]u8)string("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"),
 				credential_test_fixture_key,
-				.Malformed_Certificate,
+				x509.Error.Malformed,
 			},
 		}) {
 		a := Credential_Test_Audit {
@@ -312,14 +328,14 @@ credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.
 credential_leaf_policy_uses_explicit_inclusive_clock :: proc(t: ^testing.T) {
 	for item in ([]struct {
 			chain: []u8,
-			want:  Certificate_Error,
+			want:  x509.Error,
 		} {
 			{credential_test_fixture_cert, .None},
-			{#load("../../tests/testdata/credentials/rsa2048-badku.pem"), .Key_Usage},
-			{#load("../../tests/testdata/credentials/rsa2048-badeku.pem"), .Extended_Key_Usage},
+			{#load("../../tests/testdata/credentials/rsa2048-badku.pem"), .Incompatible_Usage},
+			{#load("../../tests/testdata/credentials/rsa2048-badeku.pem"), .Incompatible_Usage},
 			{
 				#load("../../tests/testdata/credentials/rsa2048-critical.pem"),
-				.Unhandled_Critical,
+				.Unhandled_Critical_Extension,
 			},
 			{#load("../../tests/testdata/credentials/rsa2048-absent.pem"), .None},
 			{#load("../../tests/testdata/credentials/rsa2048-any.pem"), .None},
@@ -328,10 +344,10 @@ credential_leaf_policy_uses_explicit_inclusive_clock :: proc(t: ^testing.T) {
 		assert(e == nil)
 		owner := cast(^Credential_Owner)h
 		leaf := &owner.certs[0]
-		testing.expect_value(t, credential_check_server_leaf(h, leaf.not_before), item.want)
-		testing.expect_value(t, credential_check_server_leaf(h, leaf.not_after), item.want)
-		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(min(i64))), .Leaf_Not_Yet_Valid)
-		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(max(i64))), .Leaf_Expired)
+		testing.expect_value(t, credential_check_server_leaf(h, leaf.not_before), Error(item.want))
+		testing.expect_value(t, credential_check_server_leaf(h, leaf.not_after), Error(item.want))
+		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(min(i64))), x509.Error.Not_Yet_Valid)
+		testing.expect_value(t, credential_check_server_leaf(h, time.from_nanoseconds(max(i64))), x509.Error.Expired)
 		credential_destroy(&h)
 	}
 }
@@ -824,7 +840,9 @@ pss_certificate_parameters_are_immutable_bounded_metadata :: proc(t: ^testing.T)
 		}
 		bad, be := credential_create(malformed, credential_test_fixture_key, {}, credential_test_audit_allocator(&a))
 		testing.expect(t, bad == nil)
-		testing.expect_value(t, be, .Malformed_Certificate)
+		// A certificate x509 cannot parse is x509's error.
+		_, unparsed := be.(x509.Error)
+		testing.expectf(t, unparsed, "%v", be)
 		credential_destroy(&bad)
 		credential_test_audit_clean(t, &a)
 	}

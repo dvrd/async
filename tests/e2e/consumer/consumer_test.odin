@@ -343,7 +343,9 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	certificates := [1]^async.Certificate{store}
 	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.cert_pool_parse(roots, CERT, allocator) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, CERT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool, allocator)
 	defer free(pool, allocator)
 	assert(async.h3_pool_init(pool, {allocator = allocator}) == nil)

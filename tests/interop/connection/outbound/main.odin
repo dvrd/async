@@ -509,7 +509,9 @@ main :: proc() {
 	s.port, s.duration = port, time.Duration(duration) * time.Millisecond
 	assert(async.prepare_dns_ids(s.ids[:]) == nil)
 	s.roots = new(tls.Cert_Pool, allocator)
-	assert(tls.cert_pool_parse(s.roots, #load("../../../testdata/credentials/root.pem"), allocator) == nil)
+	if added, roots_error := tls.cert_pool_parse(s.roots, #load("../../../testdata/credentials/root.pem"), allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	s.fds_before = count_fds()
 	run(s)
 	s.fds_after = count_fds()

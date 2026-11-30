@@ -133,14 +133,16 @@ credential_create :: proc(
 	budget := mem.Allocator{credential_budget_proc, owner}
 	key_input := credential_trim_whitespace(key_pem)
 	if !bytes.has_prefix(key_input, transmute([]u8)string("-----BEGIN ")) {
-		return nil, .Malformed_PEM
+		return nil, .No_Key_PEM
 	}
 	block, rest, pe := pem.decode(key_input, budget)
 	if pe != nil || block == nil {
-		return nil, credential_allocation_error(owner, .Malformed_PEM)
+		return nil, credential_allocation_error(owner, .No_Key_PEM)
 	}
 	key_error: Error
-	if !credential_block_opens_input(key_input, block.label) {
+	if block.label == "CERTIFICATE" {
+		key_error = .Key_PEM_Is_Certificate
+	} else if !credential_block_opens_input(key_input, block.label) {
 		key_error = .Malformed_PEM
 	} else if len(credential_trim_whitespace(rest)) != 0 {
 		key_error = .Malformed_PEM
@@ -159,12 +161,15 @@ credential_create :: proc(
 		if owner.count == l.max_certificates {
 			return nil, .Input_Limit
 		}
+		// The first block is the chain's PEM; a later one that is not is
+		// framing this loader refuses.
+		no_pem: Error = .No_Certificate_PEM if owner.count == 0 else .Malformed_PEM
 		if !bytes.has_prefix(remaining, transmute([]u8)string("-----BEGIN CERTIFICATE-----")) {
-			return nil, .Malformed_PEM
+			return nil, no_pem
 		}
 		cert_block, tail, ce := pem.decode(remaining, budget)
 		if ce != nil || cert_block == nil {
-			return nil, credential_allocation_error(owner, .Malformed_PEM)
+			return nil, credential_allocation_error(owner, no_pem)
 		}
 		cert_error: Error
 		if cert_block.label != "CERTIFICATE" || !credential_block_opens_input(remaining, cert_block.label) {
@@ -178,7 +183,7 @@ credential_create :: proc(
 			} else {
 				cert, xe := x509.parse(der, budget)
 				if xe != .None {
-					cert_error = credential_allocation_error(owner, .Malformed_Certificate)
+					cert_error = credential_allocation_error(owner, xe)
 				} else {
 					owner.certs[owner.count] = cert; owner.count += 1; der_sum += len(der)
 				}
@@ -191,20 +196,22 @@ credential_create :: proc(
 		remaining = credential_trim_whitespace(tail)
 	}
 	if owner.count == 0 {
-		return nil, .Malformed_PEM
+		return nil, .No_Certificate_PEM
 	}
 	leaf := &owner.certs[0]
 	if owner.scheme == .RSA_PSS_RSAE_SHA256 {
 		modulus: [512]u8
 		n := rsa.private_key_n(&owner.key, modulus[:])
 		exponent: u32
+		if leaf.public_key_algorithm != .RSA {return nil, .Key_Type_Mismatch}
 		if len(leaf.rsa_e) > 4 {return nil, .Key_Mismatch}
 		for b in leaf.rsa_e {exponent = (exponent << 8) | u32(b)}
-		if leaf.public_key_algorithm != .RSA || !bytes.equal(leaf.rsa_n, modulus[:n]) || exponent != rsa.private_key_e(&owner.key) {return nil, .Key_Mismatch}
+		if !bytes.equal(leaf.rsa_n, modulus[:n]) || exponent != rsa.private_key_e(&owner.key) {return nil, .Key_Mismatch}
 	} else {
 		public: [65]u8
 		ecdsa.private_key_public_bytes(&owner.ec, public[:])
-		if leaf.public_key_algorithm != .ECDSA_P256 || !bytes.equal(leaf.ec_point, public[:]) {return nil, .Key_Mismatch}
+		if leaf.public_key_algorithm != .ECDSA_P256 {return nil, .Key_Type_Mismatch}
+		if !bytes.equal(leaf.ec_point, public[:]) {return nil, .Key_Mismatch}
 	}
 
 	success = true
@@ -272,22 +279,24 @@ credential_check_leaf_usage :: proc(credential: ^Credential, now: time.Time, usa
 		return .Invalid_Handle
 	}
 	leaf := &(cast(^Credential_Owner)credential).certs[0]
+	// The leaf's validity is x509's to name, as Go's crypto/tls leaves it to
+	// crypto/x509.
 	if time.to_unix_nanoseconds(now) < time.to_unix_nanoseconds(leaf.not_before) {
-		return .Leaf_Not_Yet_Valid
+		return x509.Error.Not_Yet_Valid
 	}
 	if time.to_unix_nanoseconds(now) > time.to_unix_nanoseconds(leaf.not_after) {
-		return .Leaf_Expired
+		return x509.Error.Expired
 	}
 	if leaf.unhandled_critical {
-		return .Unhandled_Critical
+		return x509.Error.Unhandled_Critical_Extension
 	}
 	if leaf.has_key_usage && .Digital_Signature not_in leaf.key_usage {
-		return .Key_Usage
+		return x509.Error.Incompatible_Usage
 	}
 	if leaf.has_ext_key_usage &&
 	   usage not_in leaf.ext_key_usage &&
 	   .Any not_in leaf.ext_key_usage {
-		return .Extended_Key_Usage
+		return x509.Error.Incompatible_Usage
 	}
 	return nil
 }

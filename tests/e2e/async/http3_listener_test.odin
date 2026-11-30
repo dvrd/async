@@ -744,7 +744,9 @@ h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
 		return
 	}
 	roots: async.Cert_Pool
-	assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(http3.Pool)
 	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
 

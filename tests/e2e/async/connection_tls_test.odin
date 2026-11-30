@@ -238,7 +238,9 @@ echo_store :: proc(allocator: mem.Allocator) -> ^tls.Certificate {
 echo_client :: proc(t: ^testing.T, client: net.TCP_Socket, allocator: mem.Allocator) -> (echoed: int) {
 	roots := new(tls.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(tls.cert_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), allocator) == nil)
+	if added, roots_error := tls.cert_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(roots)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)
@@ -458,7 +460,9 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	// and waits in a read. The client stays connected.
 	roots := new(tls.Cert_Pool)
 	defer free(roots)
-	assert(tls.cert_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), context.allocator) == nil)
+	if added, roots_error := tls.cert_pool_parse(roots, #load("../../testdata/credentials/pss-root.pem"), context.allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(roots)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	socket: tls.Socket

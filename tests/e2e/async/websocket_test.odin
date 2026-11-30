@@ -1411,7 +1411,9 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 	ready := sync.sema_wait_with_timeout(&server.ready, 5 * time.Second)
 	if testing.expectf(t, ready && server.begin_error == nil, "the listener began: %v", server.begin_error) {
 		roots: async.Cert_Pool
-		assert(async.cert_pool_parse(&roots, H3E_CERT) == nil)
+		if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		pool := new(async.H3_Pool, runtime.heap_allocator())
 		assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 		client.r, client.pool, client.roots, client.port = r, pool, &roots, server.port

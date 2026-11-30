@@ -483,7 +483,9 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 		endpoint, _ := net.bound_endpoint(socket)
 		worker := thread.create_and_start_with_poly_data(s, script_server_run)
 		roots: tls.Cert_Pool
-		assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+		if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		pool := new(Pool)
 		start := time.tick_now()
 		result := pool_exchange_request(

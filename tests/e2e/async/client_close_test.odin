@@ -812,7 +812,9 @@ cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mod
 	run.base = "http://127.0.0.1"
 	if secure {
 		roots = new(async.Cert_Pool, runtime.heap_allocator())
-		assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
+		if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		run.config.dial.tls = async.Dial_TLS {
 			server_name = "synthetic.invalid",
 			root_cas       = roots,

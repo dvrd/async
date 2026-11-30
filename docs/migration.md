@@ -104,17 +104,34 @@ Root names:
 | `H2_General_Error` (`http2.HTTP2_Error`) | `HTTP2_Error` |
 | `H2_Engine_Error` (`http2.Error`) | removed: its variants `HTTP2_Error`, `H2_Error_Code`, `mem.Allocator_Error` and `Budget_Scope_Error` are the root's |
 
-`Certificate_Error` (package `tls`) renames `Capacity` to `Too_Many_Generations` (Go's limit names) and is a variant of the root's `Error`: `*_failure` reports it (`Certificate_Error.No_Certificate` for a handshake with nothing to serve). `No_Certificate`, `Leaf_Expired`, `Leaf_Not_Yet_Valid`, `Key_Usage` and `Extended_Key_Usage` keep their names: `Cert_Pool_Error.No_Certificates` and x509.Error's `Expired` and `Incompatible_Usage` are variants of `tls.Error` as well.
+A certificate condition has one owner, as in Go (crypto/tls wraps crypto/x509's error and never declares its own "expired"). `Certificate_Error` (package `tls`) and `x509.Error` are variants of the root's `Error`, so `*_failure` reports either, and `Cert_Pool` reports a bundle without certificates as Go's `AppendCertsFromPEM` does, with a bool:
+
+| Old | New |
+| --- | --- |
+| `Certificate_Error.Leaf_Expired`, `.Leaf_Not_Yet_Valid` | `x509.Error.Expired`, `.Not_Yet_Valid` |
+| `Certificate_Error.Key_Usage`, `.Extended_Key_Usage` | `x509.Error.Incompatible_Usage` |
+| `Certificate_Error.Unhandled_Critical` | `x509.Error.Unhandled_Critical_Extension` |
+| `Certificate_Error.Malformed_Certificate` | the `x509.Error` the parse returned (`.Malformed`, `.Unsupported_Algorithm`, ...) |
+| `Certificate_Error.Malformed_PEM` | `.No_Certificate_PEM` (no PEM data in the chain input), `.No_Key_PEM` (none in the key input), `.Key_PEM_Is_Certificate` (a CERTIFICATE block where the key belongs); `.Malformed_PEM` stays for framing Go would skip: a block that does not open its input, data after the key, a non-CERTIFICATE block later in the chain |
+| `Certificate_Error.Key_Mismatch` when the key's type is not the leaf's | `.Key_Type_Mismatch`; `.Key_Mismatch` stays for a key of the leaf's type that is not its key |
+| `Certificate_Error.No_Certificate` | `.No_Certificates` (Go's errNoCertificates) |
+| `Certificate_Error.Capacity` | `.Too_Many_Generations` |
+| `Cert_Pool_Error.No_Certificates` | removed: `cert_pool_parse`, `cert_pool_load_file` and `cert_pool_load_system` return `(added: bool, failure: Error)`; a bundle or store without a certificate is `added == false` with no error |
+| `Cert_Pool_Error.Read_Failed` | removed: a store that could not be read is its `os.Error` |
+| `cert_pool_*` errors of a bundle or a certificate (`General_Error.Invalid_Trust_Roots`) | the `pem.Error`, `x509.Error` or `os.Error` itself; a bound stays `General_Error.Limit_Exceeded` |
+| `assert(async.cert_pool_parse(&roots, pem) == nil)` | `added, failure := async.cert_pool_parse(&roots, pem)`, then `added && failure == nil` |
+
+`Malformed_Key` and `Unsupported_Key` keep their names: the loader tells a key whose DER is not a PKCS#1, SEC 1 or PKCS#8 key from a key of a type or size it does not sign with, and Go's messages have no name for either.
 
 `H3_Client_Error`, `WS_Error`, `WS_Frame_Error`, `WS_Message_Error`, `Budget_Error`, `Budget_Allocator_Error` and `TLS_Error` keep their names. `runtime.Scheduler_Error` is `General_Error`.
 
-**Hosts check** (read only, at their current trees). Saba reads `error.kind` 259 times and `err.kind` 50 times, writes about 135 `{kind = .X}` literals (some are Saba's own types), names `async.Error_Kind` 4 times and `network_cause` 10 times, and calls `h3_exchange_failure` and `h3_tunnel_failure` (2 each, into `async.H3_Failure` fields) and `h2_client_failure(...).error` once: rewrite the reads as above, keep `async.Error` in the `H3_Failure` fields and read the peer code with `h3_exchange_peer_code`/`h3_tunnel_peer_code`. Checks of the renamed members (`kind == .X`, `case .X`, `{kind = .X}`, some on Saba's own enums): `Peer_Closed` 12, `Closed` 22, `Cancelled` 19, `Timeout` 26 (each one either `.Deadline_Exceeded` or `is_timeout`), `Refused` 3, `Unsupported` 2, `Network_Error` 10 (`is_network_error`, or the core:net enum it means; Saba names `Network_Unreachable` 4 times), `System_Error` 1. Surf reads `error.kind` 287 times, names `async.Error_Kind` once, reads `network_cause` 6, `allocation_cause` 4 and `system_code` 3 times, keeps an `async.WS_Failure` (`upgrade.status`, `.upgrade`, `.http.kind`, `.tls`: use `ws_dial_failure` and `ws_dial_status`), reads `client_exchange_failure(...)`'s `.http`, `.h2.http`, `.h3.http`, `.decode` and `.tls` (13 field reads: one `client_exchange_failure` value now, switch on its variant), and takes `async.Owned_Error` in `body_chunk_error` as the owned union: that is `async.Owned_Chunk_Error` now. Its checks of the renamed members: `Peer_Closed` 6, `Closed` 20, `Cancelled` 15, `Timeout` 8, `Invalid_Socket` 1, `No_Progress` 1, `Refused` 6, `Unsupported` 1, `Network_Error` 1. Neither host names `Certificate_Error.Capacity`.
+**Hosts check** (read only, at their current trees). Saba reads `error.kind` 259 times and `err.kind` 50 times, writes about 135 `{kind = .X}` literals (some are Saba's own types), names `async.Error_Kind` 4 times and `network_cause` 10 times, and calls `h3_exchange_failure` and `h3_tunnel_failure` (2 each, into `async.H3_Failure` fields) and `h2_client_failure(...).error` once: rewrite the reads as above, keep `async.Error` in the `H3_Failure` fields and read the peer code with `h3_exchange_peer_code`/`h3_tunnel_peer_code`. Checks of the renamed members (`kind == .X`, `case .X`, `{kind = .X}`, some on Saba's own enums): `Peer_Closed` 12, `Closed` 22, `Cancelled` 19, `Timeout` 26 (each one either `.Deadline_Exceeded` or `is_timeout`), `Refused` 3, `Unsupported` 2, `Network_Error` 10 (`is_network_error`, or the core:net enum it means; Saba names `Network_Unreachable` 4 times), `System_Error` 1. Surf reads `error.kind` 287 times, names `async.Error_Kind` once, reads `network_cause` 6, `allocation_cause` 4 and `system_code` 3 times, keeps an `async.WS_Failure` (`upgrade.status`, `.upgrade`, `.http.kind`, `.tls`: use `ws_dial_failure` and `ws_dial_status`), reads `client_exchange_failure(...)`'s `.http`, `.h2.http`, `.h3.http`, `.decode` and `.tls` (13 field reads: one `client_exchange_failure` value now, switch on its variant), and takes `async.Owned_Error` in `body_chunk_error` as the owned union: that is `async.Owned_Chunk_Error` now. Its checks of the renamed members: `Peer_Closed` 6, `Closed` 20, `Cancelled` 15, `Timeout` 8, `Invalid_Socket` 1, `No_Progress` 1, `Refused` 6, `Unsupported` 1, `Network_Error` 1. Neither host names `Certificate_Error.Capacity` or the removed certificate members. Both call the cert pool's loaders under their old `root_pool_*` names today: Saba `root_pool_parse` 10 times and `root_pool_load_file` 6 times (37 with `root_pool_destroy`, whose shape does not change), surf `root_pool_parse` once, `root_pool_load_file` twice and `root_pool_load_system` twice. Each loader call becomes `added, failure := async.cert_pool_parse(&roots, pem)` (or `cert_pool_load_file`, `cert_pool_load_system`) and checks `added && failure == nil`, and a check of "no certificates" reads `!added`.
 
 ### One Certificate, chosen per handshake; TLS configs take Go's names
 
 A host now holds one handle, `Certificate` (Go's `tls.Certificate`): a chain and its private key, loaded by `certificate_from_pem` (Go's `X509KeyPair`) and replaced in place by `certificate_replace` while connections run. The credential, the credential store and the lease were three names for it; they are one now, and each operation exists once, on `^Certificate`. Inside, a Certificate keeps what the store did: generations (at most `CERTIFICATE_MAX_GENERATIONS`, 4), handshakes pinning one (`CERTIFICATE_MAX_HANDSHAKES`, 1024), `CERTIFICATE_MAX_RETAINED_BYTES` (16 MiB), and the wiping of a retired generation's key when its last handshake ends. A handshake pins its generation itself; the lease, the parsed generation and the signing procedures are private to `tls`.
 
-A server takes a list and a callback, as Go's `Config.Certificates` and `Config.GetCertificate`: `get_certificate(hello, user)` is called with a `Client_Hello_Info` (server name, ALPN protocols, signature schemes, QUIC transport parameters) when it is set and the list is empty or the client named a server; what it returns is served, and nil falls back to the list. With one certificate it is served; with several, the first whose leaf names the server the client asked for (SNI), else the first. With none, the handshake fails with `Certificate_Error.No_Certificate`. A client takes `certificates` and `get_client_certificate(info, user)` (Go's `GetClientCertificate`, with a `Certificate_Request_Info` holding the signature schemes of the server's CertificateRequest): the callback's choice, else the first certificate whose key signs with a scheme the server accepts, else none.
+A server takes a list and a callback, as Go's `Config.Certificates` and `Config.GetCertificate`: `get_certificate(hello, user)` is called with a `Client_Hello_Info` (server name, ALPN protocols, signature schemes, QUIC transport parameters) when it is set and the list is empty or the client named a server; what it returns is served, and nil falls back to the list. With one certificate it is served; with several, the first whose leaf names the server the client asked for (SNI), else the first. With none, the handshake fails with `Certificate_Error.No_Certificates`. A client takes `certificates` and `get_client_certificate(info, user)` (Go's `GetClientCertificate`, with a `Certificate_Request_Info` holding the signature schemes of the server's CertificateRequest): the callback's choice, else the first certificate whose key signs with a scheme the server accepts, else none.
 
 Every TLS configuration field takes Go's name where Go has the concept.
 
@@ -185,7 +202,7 @@ Enum members:
 | `Certificate_Error` | `Credential_Error`'s members | the same names |
 | `Certificate_Error` | `Credential_Store_Error.Invalid_Store` | `.Invalid_Handle` (the credential's name for a nil handle) |
 | `Certificate_Error` | `Credential_Store_Error.Store_Closed` | `.Certificate_Closed` |
-| `Certificate_Error` | `Credential_Store_Error.Store_Empty` | `.No_Certificate`, which also reports a handshake with no certificate to serve |
+| `Certificate_Error` | `Credential_Store_Error.Store_Empty` | `.No_Certificates`, which also reports a handshake with no certificate to serve |
 | `Certificate_Error` | `Credential_Store_Error.Invalid_Lease`, `.Busy`, `.Capacity`, `.Identity_Exhausted` | the same names |
 | `Client_Error` | `Invalid_Client_Credentials` | `Invalid_Client_Certificate` (a nil entry in `certificates`) |
 
@@ -278,7 +295,7 @@ A member that moved or changed its name (old enum.member → new enum.member; a 
 | `Quic_Secret_Kind.Invalid_Input`, `Credential_Error.Invalid_Input`, `Credential_Store_Error.Invalid_Input` | `General_Error.Invalid_Input` (new member) |
 | `Credential_Store_Error.Invalid_Config`, `Credential_Error.Entropy_Unavailable` | `General_Error.Invalid_Config`, `General_Error.Entropy_Unavailable` |
 | `Credential_Error.Allocation_Failed` | `runtime.Allocator_Error.Out_Of_Memory` |
-| `Credential_Error.Not_Yet_Valid`, `.Expired` | `Credential_Error.Leaf_Not_Yet_Valid`, `.Leaf_Expired` (x509.Error has the old names) |
+| `Credential_Error.Not_Yet_Valid`, `.Expired` | `x509.Error.Not_Yet_Valid`, `.Expired` (see the root wave's section) |
 | `Credential_Error.Unsupported_Signature_Scheme` | `Credential_Error.Unsupported_Signing_Scheme` (`Authentication_Error.Unsupported_Signature_Scheme` is the peer's) |
 | `Credential_Store_Error.Closed`, `.Empty` | `Credential_Store_Error.Store_Closed`, `.Store_Empty` (io.Error has the old names) |
 | `Server_Handshake_Error.Limit`, `Server_Async_Failure_Kind.Limit` | `General_Error.Limit_Exceeded` |
@@ -436,7 +453,7 @@ How a consumer rewrites its code:
 | `e.kind == .Allocation_Failed`, `e.allocation` | `allocation, failed := e.(mem.Allocator_Error)` |
 | `budget`: `e.kind == .Budget_Rejected`, `e.budget` | `refusal, refused := e.(budget.Scope_Error)` |
 | `budget`: `e.kind == .Backing_Failed` (from `deallocate` or `resize`) | `e.(mem.Allocator_Error)`: the backing allocator's error, as for a failed allocation |
-| store: `e.kind == .Credential_Failed`, `e.credential == .Expired` | `_, bad := e.(tls.Credential_Error)`, `e == .Leaf_Expired` |
+| store: `e.kind == .Credential_Failed`, `e.credential == .Expired` | `_, bad := e.(tls.Certificate_Error)`, `e == x509.Error.Expired` |
 | `x: budget.Error`, `async.Budget_Error` holding a scope's reason | `budget.Scope_Error`, `async.Budget_Scope_Error` |
 
 What a union cannot say, and what replaces it:

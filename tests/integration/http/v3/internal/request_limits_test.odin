@@ -64,7 +64,9 @@ limits_start :: proc(t: ^testing.T, f: ^Limits_Fixture, probe: ^Limits_Probe, fi
 		f.server,
 		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
 	)
-	assert(tls.cert_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&f.roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	f.pool = new(Pool)
 }
 

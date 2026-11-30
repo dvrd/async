@@ -394,7 +394,9 @@ main :: proc() {
 		os.args[1], os.args[2], os.args[3], os.args[4], os.args[5], os.args[6]
 	expect := want == "pass"
 	roots: async.Cert_Pool
-	assert(async.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", dir)) == nil)
+	if added, roots_error := async.cert_pool_load_file(&roots, fmt.tprintf("%s/root.pem", dir)); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer async.cert_pool_destroy(&roots)
 	auth := async.Client_Auth_Config {
 		client_auth  = .Require_And_Verify_Client_Cert,

@@ -107,7 +107,7 @@ server_handshake_start_flight :: proc(
 // get_certificate's choice when it is set (with certificates empty or the
 // client naming a server); otherwise the only certificate, or the first whose
 // leaf names the server the client asked for, else the first. Nil when there
-// is none to serve: start_flight then fails with Certificate_Error.No_Certificate.
+// is none to serve: start_flight then fails with Certificate_Error.No_Certificates.
 @(require_results)
 server_handshake_select_certificate :: proc(
 	owner: ^Server_Handshake,
@@ -296,7 +296,7 @@ Client_Hello_Info :: struct {
 
 // Get_Certificate chooses the certificate a server answers a ClientHello with,
 // as Go's Config.GetCertificate. Returning nil falls back to the configured
-// certificates, and fails the handshake with Certificate_Error.No_Certificate
+// certificates, and fails the handshake with Certificate_Error.No_Certificates
 // when there are none. user is the config's get_certificate_user. It runs on
 // the handshake's thread and must not block.
 Get_Certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate
@@ -1661,8 +1661,8 @@ engine_server_handshake_start_flight :: proc(
 		}
 	}
 	if cert == nil {
-		server_handshake_fail(owner, Certificate_Error.No_Certificate)
-		return Certificate_Error.No_Certificate
+		server_handshake_fail(owner, Certificate_Error.No_Certificates)
+		return Certificate_Error.No_Certificates
 	}
 	lease, credential, error := certificate_pin(cert)
 	if error != nil {

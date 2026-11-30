@@ -36,7 +36,7 @@ darwin_roots_load_the_system_anchors :: proc(t: ^testing.T) {
 	defer cert_pool_destroy(pool)
 
 	loaded := cert_pool_load_darwin(pool)
-	if loaded == .No_Certificates {
+	if loaded == nil && pool.count == 0 {
 		testing.expect_value(t, pool.count, 0)
 		log.info("Skipping: this system has no trust store")
 		return

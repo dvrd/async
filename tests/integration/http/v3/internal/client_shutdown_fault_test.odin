@@ -177,7 +177,9 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 		assert(ok)
 		worker := thread.create_and_start_with_poly_data(s, goaway_server_run)
 		roots: tls.Cert_Pool
-		assert(tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+		if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		pool := new(Pool)
 		endpoint := net.Endpoint{net.IP4_Loopback, port}
 		request := Client_Request {

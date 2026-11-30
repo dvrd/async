@@ -132,7 +132,9 @@ h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 	h2w_state = state
 	site.app.handler = h2w_handler
 	us_runtime(&r)
-	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
 		uc_site_stop(t, site)
@@ -212,7 +214,9 @@ h2w_run_server :: proc(t: ^testing.T, jobs: []UC_Job, sunk: ^int, read: ^[4]int)
 	h2w_state = state
 	site.app.handler = h2w_handler
 	us_runtime(&r)
-	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
 		uc_site_stop(t, site)

@@ -165,7 +165,9 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	assert(store_error == nil)
 	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.cert_pool_parse(roots, ROOT, allocator) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer async.cert_pool_destroy(roots)
 	r: async.Runtime
 	new_runtime(&r)

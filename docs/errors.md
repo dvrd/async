@@ -35,7 +35,7 @@ Error :: union #shared_nil {
 	TLS_General_Error, TLS_Protocol_Error, TLS_Client_Error, TLS_Hello_Error,
 	TLS_Record_Error, TLS_Handshake_Error, TLS_Authentication_Error,
 	TLS_Cert_Pool_Error, TLS_Server_Handshake_Error, TLS_IO_Error,
-	Certificate_Error,
+	Certificate_Error, x509.Error,
 }
 ```
 
@@ -126,7 +126,7 @@ most specific cause behind it (section 2), the third column.
 | 13 | Local cancel | `.Host_Cancelled` | the same |
 | 14 | Local close (this side closed, shut down or destroyed the handle or its parent) | `.Handle_Closed` | the same |
 | 15 | A deadline passed | `.Deadline_Exceeded`, or core:net's own `Timeout` where core:net reported it (a TLS dial); `is_timeout` takes both | the same, or the engine's `H2_Error_Code.Settings_Timeout` for HTTP/2's settings deadline |
-| 16 | TLS configuration rejected locally (trust roots, certificates, the server name, the ALPN set) | `General_Error.Invalid_Config` | the TLS cause (`TLS_General_Error`, `TLS_Client_Error`, `TLS_Cert_Pool_Error`, `Certificate_Error.No_Certificate`, ...) |
+| 16 | TLS configuration rejected locally (trust roots, certificates, the server name, the ALPN set) | `General_Error.Invalid_Config` | the TLS cause (`TLS_General_Error`, `TLS_Client_Error`, `TLS_Cert_Pool_Error`, `Certificate_Error.No_Certificates`, ...); a leaf that expired, is not valid yet or does not allow its use is x509's (`x509.Error.Expired`) |
 | 17 | TLS certificate or handshake failure (an alert, a certificate the roots do not trust, no ALPN overlap) | `net.Connection_Error.Protocol_Failed` | the TLS cause: `TLS_Protocol_Error.Bad_Certificate`, `TLS_Authentication_Error`, ... |
 | 18 | Feature not supported | `.Unsupported_Operation` | the same |
 | 19 | Invalid peer data (a malformed frame or head, a framing conflict, a coding error, a truncated body, a bad handshake answer) | `net.Connection_Error.Protocol_Failed` | the HTTP-level reason (`HTTP_Error`), the decoder's (`Coding_Decode_Error`), the HTTP/2 engine's (`H2_Error_Code` of the violation, `HTTP2_Error`) or the upgrade's (`WS_Upgrade_Error`) |
@@ -298,11 +298,17 @@ is mapped onto the root's values where the facade translates (`h3_client_error`,
 - `H3_Client_Error` has `Capacity` and `Peer_Reset`: mapped (row 7, 11, 12,
   13, 15; `.Certificate` and `.Body_Limit` as section 2 says).
 - `Certificate_Error` is listed. Its `Capacity` is `Too_Many_Generations`
-  now (Go's limit names: TooManyIntermediates, TooManyConstraints), so it
-  shadows no `General_Error` name. `No_Certificate`, `Leaf_Expired`,
-  `Leaf_Not_Yet_Valid`, `Key_Usage` and `Extended_Key_Usage` keep their
-  names: `Cert_Pool_Error.No_Certificates` and x509.Error's `Expired` and
-  `Incompatible_Usage` are variants of `tls.Error` too.
+  (Go's limit names: TooManyIntermediates, TooManyConstraints), so it
+  shadows no `General_Error` name.
+- `x509.Error` is listed as core:crypto/x509 names it, as `net`'s and
+  `mem`'s causes are: a condition has one owner and the others reuse it, as
+  Go's crypto/tls wraps crypto/x509's error rather than declaring its own
+  "expired". A certificate that does not parse, and a leaf that expired, is
+  not valid yet, carries an unhandled critical extension or does not allow
+  its use, are its `Malformed`, `Expired`, `Not_Yet_Valid`,
+  `Unhandled_Critical_Extension` and `Incompatible_Usage`. None of its names
+  is a `General_Error` name; `Malformed` and `Allocation_Failed` are names of
+  `Coding_Decode_Error` too and take their type there.
 - `Budget_Allocator_Error` is the allocator's own refusal: mapped, as before.
 - `HTTP2_Error` shares `Closed`, `Invalid_Config`, `Limit_Exceeded` and
   `Invalid_Input` with other variants (core:net's `Connection_Error.Closed`

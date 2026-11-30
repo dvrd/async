@@ -1344,7 +1344,7 @@ h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_
 	} else {
 		sync.lock(&p._mutex)
 		if !p._have_system_roots {
-			if cert_pool_load_system(&p._system_roots) == nil {
+			if added, _ := cert_pool_load_system(&p._system_roots); added {
 				p._have_system_roots = true
 			}
 		}

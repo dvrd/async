@@ -196,7 +196,9 @@ main :: proc() {
 	pool := new(tls.Cert_Pool)
 	defer free(pool)
 	defer tls.cert_pool_destroy(pool)
-	assert(tls.cert_pool_parse(pool, #load("../../../testdata/credentials/root.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(pool, #load("../../../testdata/credentials/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	wrong_root, parse_error := x509.parse(#load("../../../testdata/tls/chain_ed_root.der"))
 	assert(parse_error == .None)
 	defer x509.destroy(&wrong_root)

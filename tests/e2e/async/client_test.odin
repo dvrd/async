@@ -345,7 +345,9 @@ UC_Site :: struct {
 
 uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol], http1: async.H1_Server_Config = {}, http2: async.H2_Server_Config = {}) -> bool {
 	us_runtime(r)
-	assert(async.cert_pool_parse(&site.roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
 		tls       = us_tls(&site.app),
@@ -991,7 +993,9 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	// Roots of another CA than the one behind the site's certificate.
 	other := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(other, runtime.heap_allocator())
-	assert(async.cert_pool_parse(other, ROOT) == nil)
+	if added, roots_error := async.cert_pool_parse(other, ROOT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer async.cert_pool_destroy(other)
 	port := site.app.port
 	dial := uc_dial(port, other)
@@ -1242,7 +1246,9 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	}
 	roots := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(async.cert_pool_parse(roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
 	assert(async.h3_pool_init(pool, {}) == nil)

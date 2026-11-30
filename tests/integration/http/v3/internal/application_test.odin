@@ -107,7 +107,8 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 
 	roots: tls.Cert_Pool
 
-	if !testing.expect(t, tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil) {
+	added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem"))
+	if !testing.expect(t, added && roots_error == nil) {
 		return
 	}; defer tls.cert_pool_destroy(&roots)
 	p := Application_Probe {

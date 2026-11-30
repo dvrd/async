@@ -7,6 +7,7 @@ import "core:encoding/pem"
 import "core:fmt"
 import "core:mem"
 import "core:sync"
+import "core:crypto/x509"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -150,7 +151,7 @@ store_rotation_keeps_lease_borrows_and_signatures_until_release :: proc(t: ^test
 	_, too_small := certificate_test_sign_digest_pss_sha256(store, old, digest, output[:1])
 	testing.expect(t, too_small == Certificate_Error.Output_Too_Small)
 	early := certificate_test_check_server_leaf(store, old, time.from_nanoseconds(min(i64)))
-	testing.expect(t, early == Certificate_Error.Leaf_Not_Yet_Valid)
+	testing.expect(t, early == x509.Error.Not_Yet_Valid)
 	testing.expect_value(t, certificate_destroy(store), .Busy)
 	still_open, _ := certificate_stats(store)
 	testing.expect(t, !still_open.closed)
@@ -434,7 +435,7 @@ store_metadata_allocation_failures_clean_every_grant :: proc(t: ^testing.T) {
 	snapshot, _ := certificate_stats(store)
 	testing.expect_value(t, snapshot.metadata_bytes, audit.live)
 	_, empty := certificate_acquire(store)
-	testing.expect_value(t, empty, Certificate_Error.No_Certificate)
+	testing.expect_value(t, empty, Certificate_Error.No_Certificates)
 	credential := certificate_test_make_credential()
 	assert(certificate_publish(store, &credential) == nil)
 	allocations := audit.calls
@@ -886,7 +887,7 @@ certificate_public_operations_read_the_current_generation :: proc(t: ^testing.T)
 	testing.expect_value(t, index_error, Certificate_Error.Invalid_Index)
 
 	// A chain or key that cannot be used leaves the certificate as it was.
-	testing.expect_value(t, certificate_replace(cert, certificate_test_fixture_cert, []u8{'x'}), Certificate_Error.Malformed_PEM)
+	testing.expect_value(t, certificate_replace(cert, certificate_test_fixture_cert, []u8{'x'}), Certificate_Error.No_Key_PEM)
 	testing.expect_value(
 		t,
 		certificate_replace(
@@ -935,7 +936,7 @@ certificate_public_operations_read_the_current_generation :: proc(t: ^testing.T)
 	testing.expect_value(t, certificate_replace(nothing, certificate_test_fixture_cert, certificate_test_fixture_key), Certificate_Error.Invalid_Handle)
 	testing.expect_value(t, certificate_destroy(nothing), nil)
 	_, malformed := certificate_from_pem([]u8{'x'}, certificate_test_fixture_key)
-	testing.expect_value(t, malformed, Certificate_Error.Malformed_PEM)
+	testing.expect_value(t, malformed, Certificate_Error.No_Certificate_PEM)
 }
 
 Certificate_Test_Signer :: struct {

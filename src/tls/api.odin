@@ -242,16 +242,18 @@ Authentication_Error :: enum {
 	Cipher_Key_Mismatch,
 }
 
-// Cert_Pool_Error is a Cert_Pool that was not loaded. os.Error is the file or
-// directory, pem.Error the bundle and x509.Error a certificate.
+// Cert_Pool_Error is a bound of a Cert_Pool. The other failures of a load
+// are their own package's: os.Error the file or directory, pem.Error the
+// bundle and x509.Error a certificate. A bundle that holds no certificate is
+// no error: the cert_pool_* procedures say whether they added any, as Go's
+// AppendCertsFromPEM does.
 Cert_Pool_Error :: enum {
 	None,
-	// No bundle could be read at all.
-	Read_Failed,
+	// A bundle over MAX_ROOT_BUNDLE_SIZE.
 	Bundle_Oversized,
-	// An empty or oversized certificate.
+	// A system certificate whose DER is empty or over 64 KiB.
 	Invalid_Certificate,
-	No_Certificates,
+	// More than MAX_ROOT_CERTIFICATES certificates.
 	Certificate_Limit,
 }
 

@@ -36,28 +36,36 @@ Certificate :: struct {}
 Certificate_Error :: enum {
 	None,
 
-	// Loading a chain and its key.
+	// Loading a chain and its key (certificate_from_pem,
+	// certificate_replace): one member per problem, named after Go's
+	// X509KeyPair messages. A certificate x509 cannot parse is its
+	// x509.Error.
 	Invalid_Limits,
 	Input_Limit,
 	Storage_Limit,
+	// "failed to find any PEM data in certificate input"
+	No_Certificate_PEM,
+	// "failed to find any PEM data in key input"
+	No_Key_PEM,
+	// "found a certificate rather than a key in the PEM for the private key"
+	Key_PEM_Is_Certificate,
+	// PEM framing this loader refuses where Go would skip: a block that does
+	// not open what is left of its input, data after the key's block, a block
+	// other than CERTIFICATE in the chain.
 	Malformed_PEM,
-	Malformed_Certificate,
+	// A key block whose DER is not a PKCS#1, SEC 1 or PKCS#8 key.
 	Malformed_Key,
+	// A key of a type or size this engine does not sign with (RSA 2048 to
+	// 4096 bits, ECDSA P-256).
 	Unsupported_Key,
-	// The key is not the leaf's.
+	// "private key does not match public key"
 	Key_Mismatch,
+	// "private key type does not match public key type"
+	Key_Type_Mismatch,
 
 	// A nil Certificate, or an index past the chain.
 	Invalid_Handle,
 	Invalid_Index,
-
-	// The leaf when a handshake starts. These keep their own names: x509.Error,
-	// a variant of Error too, has Expired and Incompatible_Usage.
-	Leaf_Not_Yet_Valid,
-	Leaf_Expired,
-	Key_Usage,
-	Extended_Key_Usage,
-	Unhandled_Critical,
 
 	// Signing a handshake.
 	Output_Too_Small,
@@ -70,9 +78,9 @@ Certificate_Error :: enum {
 	// certificate_close ran: no new handshake may use it.
 	Certificate_Closed,
 	// No certificate to serve: none configured, get_certificate returned nil,
-	// or the Certificate has no current generation (Go's "tls: no
-	// certificates configured"; Cert_Pool_Error has No_Certificates).
-	No_Certificate,
+	// or the Certificate has no current generation (Go's errNoCertificates,
+	// "tls: no certificates configured").
+	No_Certificates,
 	// certificate_destroy while a handshake still uses a generation.
 	Busy,
 	// Every generation or handshake slot is taken, or a new chain does not
@@ -390,7 +398,7 @@ certificate_acquire :: proc(cert: ^Certificate) -> (Certificate_Lease, Error) {
 		return {}, .Certificate_Closed
 	}
 	if owner.current < 0 {
-		return {}, .No_Certificate
+		return {}, .No_Certificates
 	}
 	slot := owner.free_lease
 	if slot < 0 {

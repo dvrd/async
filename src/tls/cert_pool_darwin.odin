@@ -19,9 +19,7 @@ cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 	if pool.count == 0 && cert_pool_load_system_keychain(pool) && pool.count > 0 {
 		return {}
 	}
-	if pool.count == 0 {
-		return .No_Certificates
-	}
+	// No anchor at all: the pool stays empty, and the files are tried.
 	return {}
 }
 

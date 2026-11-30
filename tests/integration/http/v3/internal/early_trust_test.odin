@@ -36,11 +36,17 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 	}
 
 	first, same, wrong: tls.Cert_Pool
-	assert(tls.cert_pool_parse(&first, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&first, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&first)
-	assert(tls.cert_pool_parse(&same, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&same, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&same)
-	assert(tls.cert_pool_parse(&wrong, #load("../../../tests/testdata/mtls/root.pem")) == nil)
+	if added, roots_error := tls.cert_pool_parse(&wrong, #load("../../../tests/testdata/mtls/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	defer tls.cert_pool_destroy(&wrong)
 	pool: Pool
 	defer pool_close(&pool)

@@ -214,7 +214,7 @@ build_flight :: proc(t: ^testing.T) -> ^Flight {
 	at += copy(f.flight[at:], cv)
 	at += copy(f.flight[at:], server_finished[:])
 	f.flight_n = at
-	if tls.cert_pool_parse(&f.pool, #load("../../testdata/credentials/root.pem")) != nil {
+	if added, roots_error := tls.cert_pool_parse(&f.pool, #load("../../testdata/credentials/root.pem")); !added || roots_error != nil {
 		testing.expect(t, false)
 		return f
 	}
