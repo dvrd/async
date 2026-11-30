@@ -2,10 +2,11 @@ package http2
 
 import rt "base:runtime"
 import "core:mem"
-import "shared:async/owned"
 import "shared:async/budget"
 import "core:testing"
 import "shared:async/http/hpack"
+import "core:fmt"
+import "core:bytes"
 
 connection_fixture_config :: proc(role: Role) -> Config {
 	limits := DEFAULT_LIMITS
@@ -17,121 +18,6 @@ connection_fixture_config :: proc(role: Role) -> Config {
 	limits.work_per_feed = 4
 
 	return {role = role, limits = limits, initial_stream_capacity = 2}
-}
-
-// Independent literal wire expectation: RFC9113 3.4, 6.5 and 6.5.2. This does
-// not use the package's frame/settings encoder as its correctness oracle.
-connection_initial_wire :: proc(dst: []u8, role: Role, push: bool, table: u32 = 4096) -> int {
-	at := 0
-
-	if role == .Client {
-		preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-		at += copy(dst, transmute([]u8)preface)
-	}
-
-	header := [9]u8{0, 0, 36, 4, 0, 0, 0, 0, 0}
-	at += copy(dst[at:], header[:])
-	settings := [36]u8 {
-		0,
-		1,
-		u8(table >> 24),
-		u8(table >> 16),
-		u8(table >> 8),
-		u8(table),
-		0,
-		2,
-		0,
-		0,
-		0,
-		u8(1 if push else 0),
-		0,
-		3,
-		0,
-		0,
-		0,
-		2,
-		0,
-		4,
-		0,
-		0,
-		255,
-		255,
-		0,
-		5,
-		0,
-		0,
-		64,
-		0,
-		0,
-		6,
-		0,
-		0,
-		0,
-		128,
-	}
-
-	return at + copy(dst[at:], settings[:])
-}
-
-@(test)
-h2_control_output :: proc(t: ^testing.T) {
-	for role in Role {
-		connection: Connection
-		assert(connection_init(&connection, connection_fixture_config(role), {}, rt.heap_allocator()).kind == .None)
-		view, ok := connection_output_front(&connection)
-		testing.expect(t, ok)
-		expected: [128]u8
-		count := connection_initial_wire(expected[:], role, role == .Client)
-		testing.expect_value(t, len(view.bytes), count)
-
-		for byte, i in view.bytes {
-			testing.expect_value(t, byte, expected[i])
-		}
-
-		repeated, same := connection_output_front(&connection)
-		testing.expect(t, same && repeated.token == view.token && raw_data(repeated.bytes) == raw_data(view.bytes))
-		// Borrow rejection preserves the owner and its immutable wire view.
-		testing.expect(t, connection_destroy(&connection).kind != .None)
-		bad := view.token
-		bad.owner_id += 1
-		testing.expect(t, connection_output_advance(&connection, bad, 1).kind != .None)
-		testing.expect(t, connection_output_advance(&connection, view.token, -1).kind != .None)
-		testing.expect(t, connection_output_advance(&connection, view.token, len(view.bytes) + 1).kind != .None)
-		unchanged, live := connection_output_front(&connection)
-		testing.expect(t, live && unchanged.token == view.token && len(unchanged.bytes) == count)
-		assert(connection_output_advance(&connection, view.token, 0).kind == .None)
-		next, again := connection_output_front(&connection)
-		testing.expect(t, again && next.token != view.token && len(next.bytes) == count)
-		testing.expect(t, connection_output_advance(&connection, view.token, 1).kind != .None)
-		observed: [128]u8
-		written := 0
-		turn := 0
-		schedule := [4]int{1, 2, 3, 5}
-
-		for {
-			current, pending := connection_output_front(&connection)
-
-			if !pending {
-				break
-			}
-
-			step := schedule[turn % len(schedule)]
-			turn += 1
-			amount := min(step, len(current.bytes))
-			copy(observed[written:], current.bytes[:amount])
-			written += amount
-			assert(connection_output_advance(&connection, current.token, amount).kind == .None)
-			testing.expect(t, connection_output_advance(&connection, current.token, 0).kind != .None)
-		}
-
-		testing.expect_value(t, written, count)
-
-		for byte, i in observed[:written] {
-			testing.expect_value(t, byte, expected[i])
-		}
-
-		assert(connection_destroy(&connection).kind == .None)
-	}
 }
 
 @(test)
@@ -235,74 +121,6 @@ h2_connection_bootstrap :: proc(t: ^testing.T) {
 	assert(connection_destroy(&connection).kind == .None)
 }
 
-@(test)
-h2_detached_stream_owners :: proc(t: ^testing.T) {
-	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
-	assert(re == .None)
-	resources: Resources
-	assert(resources_init(&resources, root, rt.heap_allocator()).kind == .None)
-	lifetime, le := stream_lifetime_create(&resources)
-	assert(le.kind == .None)
-	_, denied := stream_lifetime_create(&resources)
-	testing.expect_value(t, denied.kind, .Budget_Rejected)
-	limits := hpack.DEFAULT_LIMITS
-	limits.encoded_block_bytes, limits.decoded_field_bytes, limits.fields, limits.string_bytes = 128, 128, 4, 128
-	pool, pe := detached_pool_create(1, 1, limits, root, resources_allocator(&resources), data_byte_limit = 64)
-	assert(pe.kind == .None)
-	header, section, he := detached_pool_headers_acquire(pool, lifetime)
-	assert(he.kind == .None)
-	_, _, full := detached_pool_headers_acquire(pool, lifetime)
-	testing.expect(t, full.kind != .None)
-	decoder: hpack.Decoder
-	assert(hpack.decoder_init(&decoder, limits, 4096, resources_allocator(&resources)).kind == .None)
-	assert(hpack.decoder_begin(&decoder, section).kind == .None)
-	// Busy sections cannot be destroyed underneath the active decoder.
-	testing.expect(t, headers_owner_destroy(&header).kind != .None)
-	wire := [3]u8{0x82, 0x86, 0x84}
-	result := hpack.decoder_feed(&decoder, wire[:], true, 128)
-	testing.expect_value(t, result.status, .Ready)
-
-	for &byte in wire {
-		byte = 0
-	}
-
-	hpack.decoder_destroy(&decoder)
-	fields, ready := headers_owner_fields(&header)
-	testing.expect(t, ready && len(fields) == 3 && fields[0].value == "GET")
-	chunk, ce := owned.allocate(64, rt.heap_allocator())
-	assert(ce.kind == .None)
-	chunk.data = chunk.data[:1]
-	chunk.data[0] = 42
-	data, de := detached_pool_data_acquire(pool, &chunk, lifetime)
-	assert(de.kind == .None)
-	testing.expect(t, chunk.allocator.procedure == nil)
-	spare, se := owned.allocate(1, rt.heap_allocator())
-	assert(se.kind == .None)
-	pointer := raw_data(spare.storage)
-	_, refused := detached_pool_data_acquire(pool, &spare, lifetime)
-	testing.expect(t, refused.kind != .None && raw_data(spare.storage) == pointer)
-	owned.destroy(&spare)
-	// Connection/base scope ownership may retire first; taken header/body
-	// owners keep the one stream lease and independent backing alive.
-	stream_lifetime_release(&lifetime)
-	resources_destroy(&resources)
-	detached_pool_release(&pool)
-	view, _ := budget.snapshot(root)
-	testing.expect_value(t, view.used.streams, u64(1))
-	bytes, live := incoming_data_bytes(&data)
-	testing.expect(t, live && len(bytes) == 1 && bytes[0] == 42)
-	fields, ready = headers_owner_fields(&header)
-	testing.expect(t, ready && fields[1].value == "http")
-	assert(headers_owner_destroy(&header).kind == .None)
-	view, _ = budget.snapshot(root)
-	testing.expect_value(t, view.used.streams, u64(1))
-	incoming_data_destroy(&data)
-	incoming_data_destroy(&data)
-	view, _ = budget.snapshot(root)
-	testing.expect_value(t, view.used, budget.Usage{})
-	budget.release_scope(&root)
-}
-
 Connection_Fault :: struct {
 	backing:                       mem.Allocator,
 	allocations, fail_at, variant: int,
@@ -312,6 +130,7 @@ Connection_Fault :: struct {
 	dispose_allocator:             mem.Allocator,
 	dispose_armed:                 bool,
 }
+
 connection_fault_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -481,63 +300,1537 @@ h2_connection_physical_header_disposal :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
 
-// DATA notifications own no bytes: they fold into an unborrowed tail event
-// of the same stream until one ends it, a borrowed head takes no more, and
-// releasing one returns only its stream lifetime.
-@(test)
-h2_event_data_folds_and_borrow :: proc(t: ^testing.T) {
-	root, re := budget.create_root({bytes = 1_000_000, streams = 1})
-	assert(re == .None)
-	resources: Resources
-	assert(resources_init(&resources, root, rt.heap_allocator()).kind == .None)
-	lifetime, le := stream_lifetime_create(&resources)
-	assert(le.kind == .None)
-	state: Event_State
-	assert(events_init(&state, 77, 2, resources_allocator(&resources)).kind == .None)
-	one := Stream_Handle{77, 0, 1, 1}
-	three := Stream_Handle{77, 1, 1, 3}
-	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 3}, lifetime).kind == .None)
-	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 4}, lifetime).kind == .None)
-	stats, _ := events_stats(&state)
-	testing.expect_value(t, stats.count, 1)
-	testing.expect(t, events_enqueue_data(&state, {wire_stream_id = 0, octets = 1}).kind == .Invalid_Input)
-	view, ok := events_poll(&state)
-	testing.expect(t, ok)
-	payload, is_data := view.payload.(Data_Event)
-	testing.expect(t, is_data && payload.octets == 7 && payload.stream == one)
-	testing.expect(t, events_destroy(&state).kind != .None)
-	// The borrowed head takes no more octets; another stream's go behind it.
-	testing.expect(t, events_data_room(&state, one, 5))
-	assert(events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = 5}, lifetime).kind == .None)
-	stats, _ = events_stats(&state)
-	testing.expect_value(t, stats.count, 2)
-	testing.expect(t, !events_data_room(&state, three, 1))
-	// The tail folds no octets whose sum passes u32: no room, and no fold.
-	testing.expect(t, !events_data_room(&state, one, max(u32)))
-	testing.expect(t, events_enqueue_data(&state, {stream = one, wire_stream_id = 1, octets = max(u32)}).kind == .Limit_Exceeded)
-	testing.expect(t, events_enqueue_data(&state, {stream = three, wire_stream_id = 3, octets = 1}).kind == .Limit_Exceeded)
-	assert(events_release(&state, view.token).kind == .None)
-	testing.expect(t, events_release(&state, view.token).kind != .None)
-	view, ok = events_poll(&state)
-	testing.expect(t, ok && view.payload.(Data_Event).octets == 5)
-	assert(events_release(&state, view.token).kind == .None)
-	assert(events_destroy(&state).kind == .None)
-	stream_lifetime_release(&lifetime)
-	resources_destroy(&resources)
-	snapshot, _ := budget.snapshot(root)
-	testing.expect_value(t, snapshot.used, budget.Usage{})
-	budget.release_scope(&root)
-	// Generic ring borrowing is also enforced at the public connection boundary.
-	connection: Connection
-	assert(
-		connection_init(&connection, connection_fixture_config(.Client), {header_sections = 1}, rt.heap_allocator()).kind ==
-		.None,
-	)
-	assert(events_enqueue(&connection._state._events, Ping_Ack_Event{}).kind == .None)
-	borrow, borrowed := connection_poll(&connection)
-	testing.expect(t, borrowed)
-	testing.expect(t, connection_destroy(&connection).kind != .None)
-	assert(connection_event_release(&connection, borrow.token).kind == .None)
-	assert(connection_destroy(&connection).kind == .None)
+adversarial_random :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+
+	return state^
 }
 
+@(test)
+h2_extended_connect_setting_range_and_monotonicity :: proc(t: ^testing.T) {
+	peer, _ := initial_peer_settings(.Server)
+	next, e := settings_preview(peer, .Server, []Setting{{.Enable_Connect_Protocol, 1}}, 4)
+	testing.expect_value(t, e.kind, .None)
+	testing.expect(t, next.next.enable_connect_protocol)
+	_, bad := settings_preview(next.next, .Server, []Setting{{.Enable_Connect_Protocol, 0}}, 4)
+	testing.expect_value(t, bad.code, Error_Code.Protocol_Error)
+	_, range_error := settings_preview(peer, .Server, []Setting{{.Enable_Connect_Protocol, 2}}, 4)
+	testing.expect_value(t, range_error.code, Error_Code.Protocol_Error)
+	// Clients may send the setting but it grants no permission to a server.
+	_, client_setting := settings_preview(peer, .Client, []Setting{{.Enable_Connect_Protocol, 1}}, 4)
+	testing.expect_value(t, client_setting.kind, .None)
+}
+
+@(test)
+h2_flow_control :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+
+	for id in ([3]u32{0, 1, MAX_STREAM_ID}) {
+		for increment in ([3]u32{1, 65535, u32(MAX_WINDOW_SIZE)}) {
+			next, error := flow_window_update(0, increment, id)
+			testing.expect(t, error.kind == .None && next == i64(increment))
+		}
+
+		unchanged, zero := flow_window_update(123, 0, id)
+		testing.expect(t, unchanged == 123 && zero.kind == .Protocol_Violation && zero.code == .Protocol_Error)
+		testing.expect_value(t, zero.scope, Error_Scope.Connection if id == 0 else .Stream)
+		_, overflow := flow_window_update(MAX_WINDOW_SIZE, 1, id)
+		testing.expect(t, overflow.code == .Flow_Control_Error && overflow.stream_id == id)
+		testing.expect_value(t, overflow.scope, Error_Scope.Connection if id == 0 else .Stream)
+		_, invalid := flow_window_update(0, 0x80000000, id)
+		testing.expect(t, invalid.kind == .Invalid_Input && invalid.scope == .Local)
+	}
+
+	debt, error := flow_window_update(-100, 60, 7)
+	testing.expect(t, error.kind == .None && debt == -40)
+	debt, error = flow_window_update(debt, 41, 7)
+	testing.expect(t, error.kind == .None && debt == 1)
+
+	for invalid in ([4]struct {
+			window: i64,
+			id:     u32,
+		}{{-1, 0}, {MAX_WINDOW_SIZE + 1, 1}, {-MAX_WINDOW_SIZE - 1, 1}, {0, MAX_STREAM_ID + 1}}) {
+		_, e := flow_window_update(invalid.window, 1, invalid.id)
+		testing.expect_value(t, e.kind, .Invalid_State)
+	}
+
+	for c in ([7]struct {
+			connection, stream: i64,
+			limit, expected:    u32,
+		} {
+			{65535, 65535, 16384, 16384},
+			{65535, 3, 16384, 3},
+			{2, 65535, 16384, 2},
+			{0, 65535, 16384, 0},
+			{65535, 0, 16384, 0},
+			{65535, -44, 16384, 0},
+			{MAX_WINDOW_SIZE, MAX_WINDOW_SIZE, MAX_FRAME_SIZE, MAX_FRAME_SIZE},
+		}) {
+		n, e := flow_send_available(c.connection, c.stream, c.limit)
+		testing.expect(t, e.kind == .None && n == c.expected)
+	}
+
+	connection, blocked, other := i64(100), i64(-20), i64(50)
+	testing.expect_value(t, flow_send_consume(&connection, &blocked, 1).kind, .Limit_Exceeded)
+	testing.expect(t, connection == 100 && blocked == -20)
+	testing.expect_value(t, flow_send_consume(&connection, &blocked, 0).kind, .None)
+	testing.expect(t, connection == 100 && blocked == -20)
+	// A blocked stream has no shared scheduler state to monopolize another.
+	testing.expect_value(t, flow_send_consume(&connection, &other, 50).kind, .None)
+	testing.expect(t, connection == 50 && other == 0 && blocked == -20)
+	testing.expect_value(t, flow_send_consume(&connection, &connection, 1).kind, .Overlapping_Buffers)
+	partial: [16]u8
+	testing.expect_value(
+		t,
+		flow_send_consume(cast(^i64)&partial[0], cast(^i64)&partial[4], 1).kind,
+		.Overlapping_Buffers,
+	)
+	testing.expect(t, partial == [16]u8{})
+	testing.expect_value(t, flow_send_consume(nil, &other, 1).kind, .Invalid_Input)
+	testing.expect_value(t, flow_send_consume(&connection, &other, MAX_FRAME_SIZE + 1).kind, .Invalid_Input)
+	_, large := flow_send_available(1, 1, MAX_FRAME_SIZE + 1)
+	testing.expect_value(t, large.kind, .Invalid_Input)
+	// Actual decoded padded DATA has a three-byte data slice but seven flow
+	// bytes: Pad Length + three data + three padding, no frame-header charge.
+	wire := [16]u8{0, 0, 7, 0, 8, 0, 0, 0, 1, 3, 97, 98, 99, 0, 0, 0}
+	view, result := frame_decode(wire[:], INITIAL_MAX_FRAME_SIZE)
+	testing.expect_value(t, result.error.kind, .None)
+	data, de := data_payload_decode(view)
+	testing.expect(t, de.kind == .None && len(data.data) == 3 && data.flow_bytes == 7)
+	charged, ce := flow_receive_consume(10, data.flow_bytes, 0)
+	testing.expect(t, ce.kind == .None && charged == 3)
+	_, se := flow_receive_consume(2, data.flow_bytes, 1)
+	testing.expect(t, se.scope == .Stream && se.code == .Flow_Control_Error && charged == 3)
+	// Connection charge stays committed despite the stream failure. Discarded
+	// DATA uses the same connection-only operation.
+	_, conerr := flow_receive_consume(6, data.flow_bytes, 0)
+	testing.expect(t, conerr.scope == .Connection && conerr.code == .Flow_Control_Error)
+	empty, ee := flow_receive_consume(-3, 0, 1)
+	testing.expect(t, ee.kind == .None && empty == -3)
+	_, bad := flow_receive_consume(1, MAX_FRAME_SIZE + 1, 1)
+	testing.expect_value(t, bad.kind, .Invalid_Input)
+}
+
+@(test)
+h2_resource_lifetime :: proc(t: ^testing.T) {
+	root, e := budget.create_root({bytes = 100000, streams = 1})
+	assert(e == .None)
+	owner: Resources
+	testing.expect_value(t, resources_init(&owner, root, rt.heap_allocator()).kind, .None)
+	copy_owner := owner
+	testing.expect(t, resources_allocator(&copy_owner).procedure == nil)
+	_, bad := resources_stream_acquire(&copy_owner)
+	testing.expect_value(t, bad.kind, .Invalid_State)
+	lease, admitted := resources_stream_acquire(&owner)
+	testing.expect_value(t, admitted.kind, .None)
+	_, rejected := resources_stream_acquire(&owner)
+	testing.expect_value(t, rejected.kind, .Budget_Rejected)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used.streams, u64(1))
+	resources_destroy(&owner)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used.streams, u64(1))
+	budget.release(&lease)
+	view, _ = budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	resources_destroy(&owner)
+	budget.release_scope(&root)
+	// An arena's Free cannot prove physical release of per-connection storage.
+	backing: [256]u8
+	arena: mem.Arena
+	mem.arena_init(&arena, backing[:])
+	testing.expect_value(t, resources_init(&owner, {}, mem.arena_allocator(&arena)).kind, .Invalid_Config)
+	testing.expect_value(t, resources_init(&owner, {}, rt.heap_allocator()).kind, .None)
+	empty, unscoped := resources_stream_acquire(&owner)
+	testing.expect_value(t, unscoped.kind, .None)
+	budget.release(&empty)
+	resources_destroy(&owner)
+}
+
+@(test)
+h2_resource_managed_allocator_without_scope :: proc(t: ^testing.T) {
+	root, e := budget.create_root({bytes = 100000})
+	assert(e == .None)
+	binding, created := budget.create(root)
+	assert(created.kind == .None)
+	owner: Resources
+	testing.expect_value(t, resources_init(&owner, {}, budget.allocator(binding)).kind, .None)
+	budget.binding_release(&binding)
+	allocator := resources_allocator(&owner)
+	data, allocation := mem.alloc_bytes(64, mem.DEFAULT_ALIGNMENT, allocator)
+	testing.expect(t, allocation == nil && len(data) == 64)
+	resources_destroy(&owner)
+	// The physical allocation retains the last Binding owner independently.
+	delete(data, allocator)
+	view, _ := budget.snapshot(root)
+	testing.expect_value(t, view.used, budget.Usage{})
+	budget.release_scope(&root)
+}
+
+@(test)
+h2_settings_state :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	client, _ := initial_peer_settings(.Client)
+	server, _ := initial_peer_settings(.Server)
+	testing.expect(t, client.enable_push && !server.enable_push && client.initial_window_size == 65535)
+	_, finite := client.max_concurrent_streams.?
+	testing.expect(t, !finite)
+	entries := []Setting {
+		{.Header_Table_Size, 1024},
+		{.Header_Table_Size, 8192},
+		{.Enable_Push, 0},
+		{.Max_Concurrent_Streams, 0},
+		{.Initial_Window_Size, 0},
+		{.Initial_Window_Size, 16384},
+		{.Max_Frame_Size, MAX_FRAME_SIZE},
+		{.Max_Header_List_Size, 0},
+		{Setting_ID(65535), max(u32)},
+	}
+
+	windows := [3]i64{65535, 5535, 0}
+	preview, error := settings_peer_apply(&client, .Client, entries, windows[:], len(entries) + 2 * len(windows))
+	testing.expect(t, error.kind == .None && preview.initial_window_delta == -49151)
+	testing.expect(t, preview.min_initial_window_delta == -65535 && preview.max_initial_window_delta == 0)
+	testing.expect(t, preview.min_header_table_size == 1024 && preview.header_table_size_changed)
+	testing.expect(
+		t,
+		client.header_table_size == 8192 && !client.enable_push && client.max_frame_size == MAX_FRAME_SIZE,
+	)
+	concurrent, has_concurrent := client.max_concurrent_streams.?
+	list, has_list := client.max_header_list_size.?
+	testing.expect(t, has_concurrent && concurrent == 0 && has_list && list == 0)
+	testing.expect(t, windows == [3]i64{16384, -43616, -49151})
+	// Independent public captured libcurl/nghttp2 SETTINGS frame, reproduced
+	// from protocol-parity evidence rather than generated by these encoders.
+	captured := [27]u8{0, 0, 18, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 4, 0, 160, 0, 0, 0, 2, 0, 0, 0, 0}
+	frame, decoded := frame_decode(captured[:], INITIAL_MAX_FRAME_SIZE)
+	testing.expect_value(t, decoded.error.kind, .None)
+	payload, pe := settings_payload_decode(frame)
+	testing.expect_value(t, pe.kind, .None)
+	actual, _ := initial_peer_settings(.Client)
+	p, e := settings_peer_apply(&actual, .Client, payload, nil, 3)
+	testing.expect(t, e.kind == .None && p.next.initial_window_size == 10485760 && !p.next.enable_push)
+	count, has := actual.max_concurrent_streams.?
+	testing.expect(t, has && count == 100)
+
+	for sender in Role {
+		current, _ := initial_peer_settings(sender)
+
+		for c in ([6]struct {
+				entry: Setting,
+				code:  Error_Code,
+			} {
+				{{.Enable_Push, 2}, .Protocol_Error},
+				{{.Initial_Window_Size, 0x80000000}, .Flow_Control_Error},
+				{{.Initial_Window_Size, max(u32)}, .Flow_Control_Error},
+				{{.Max_Frame_Size, 16383}, .Protocol_Error},
+				{{.Max_Frame_Size, 0x1000000}, .Protocol_Error},
+				{{.Max_Frame_Size, 0}, .Protocol_Error},
+			}) {
+			bad := [2]Setting{c.entry, {c.entry.id, 0}}
+			_, rejected := settings_preview(current, sender, bad[:], 2)
+			testing.expect(
+				t,
+				rejected.kind == .Protocol_Violation && rejected.scope == .Connection && rejected.code == c.code,
+			)
+		}
+
+		zero := [1]Setting{{.Enable_Push, 0}}
+		_, valid := settings_preview(current, sender, zero[:], 1)
+		testing.expect_value(t, valid.kind, .None)
+	}
+
+	one := [1]Setting{{.Enable_Push, 1}}
+	_, badserver := settings_preview(server, .Server, one[:], 1)
+	testing.expect(t, badserver.code == .Protocol_Error && badserver.scope == .Connection)
+	_, validclient := settings_preview(client, .Client, one[:], 1)
+	testing.expect_value(t, validclient.kind, .None)
+	// Invalid intermediate increase cannot be hidden by final net-zero delta.
+	current, _ := initial_peer_settings(.Client)
+	before := current
+	intermediate := [2]Setting{{.Initial_Window_Size, 65537}, {.Initial_Window_Size, 65535}}
+	full := [1]i64{MAX_WINDOW_SIZE - 1}
+	_, overflow := settings_peer_apply(&current, .Client, intermediate[:], full[:], 4)
+	testing.expect(
+		t,
+		overflow.kind == .Protocol_Violation && overflow.scope == .Connection && overflow.code == .Flow_Control_Error,
+	)
+	testing.expect(t, current == before && full[0] == MAX_WINDOW_SIZE - 1)
+	_, work := settings_peer_apply(&current, .Client, intermediate[:], full[:], 3)
+	testing.expect(t, work.kind == .Limit_Exceeded && current == before && full[0] == MAX_WINDOW_SIZE - 1)
+	_, badack := settings_preview(current, .Client, Settings_Payload{ack = true}, 0)
+	testing.expect_value(t, badack.kind, .Invalid_Input)
+	malformed := [1]u8{0}
+	_, badshape := settings_preview(current, .Client, Settings_Payload{wire = malformed[:]}, 1)
+	testing.expect_value(t, badshape.kind, .Invalid_Input)
+	_, badrole := settings_preview(current, Role(2), []Setting{}, 0)
+	testing.expect_value(t, badrole.kind, .Invalid_State)
+	_, badwork := settings_preview(current, .Client, []Setting{}, -1)
+	testing.expect_value(t, badwork.kind, .Invalid_Input)
+	_, nilstate := settings_peer_apply(nil, .Client, []Setting{}, nil, 0)
+	testing.expect_value(t, nilstate.kind, .Invalid_Input)
+	alias := (cast([^]i64)&current)[:1]
+	_, ae := settings_peer_apply(&current, .Client, []Setting{}, alias, 2)
+	testing.expect(t, ae.kind == .Overlapping_Buffers && current == before)
+	input_alias := (cast([^]Setting)&current)[:1]
+	_, source_alias := settings_peer_apply(&current, .Client, input_alias, nil, 1)
+	testing.expect(t, source_alias.kind == .Overlapping_Buffers && current == before)
+	window_source := (cast([^]u8)raw_data(full[:]))[:6]
+	_, window_alias := settings_peer_apply(&current, .Client, Settings_Payload{wire = window_source}, full[:], 3)
+	testing.expect(t, window_alias.kind == .Overlapping_Buffers && full[0] == MAX_WINDOW_SIZE - 1)
+	unlimited := [4]Setting {
+		{.Header_Table_Size, max(u32)},
+		{.Max_Concurrent_Streams, max(u32)},
+		{.Max_Header_List_Size, max(u32)},
+		{Setting_ID(0), max(u32)},
+	}
+
+	large_values, large_error := settings_preview(current, .Client, unlimited[:], 4)
+	max_concurrent, has_max := large_values.next.max_concurrent_streams.?
+	max_list, has_max_list := large_values.next.max_header_list_size.?
+	testing.expect(
+		t,
+		large_error.kind == .None &&
+		large_values.next.header_table_size == max(u32) &&
+		has_max &&
+		max_concurrent == max(u32) &&
+		has_max_list &&
+		max_list == max(u32),
+	)
+	// Wire-representable peer values do not allocate or silently clamp to the
+	// local HPACK/metadata ceilings; the host owns bounded policy adaptation.
+}
+
+@(test)
+h2_settings_pending :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+	pending: Settings_Pending
+	testing.expect_value(t, settings_pending_init(&pending, .Client, 2, allocator).kind, .None)
+	before := track.current_memory_allocated
+	old := context
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	first := [4]Setting {
+		{.Header_Table_Size, 100},
+		{.Header_Table_Size, 4096},
+		{.Enable_Push, 0},
+		{.Initial_Window_Size, 0},
+	}
+
+	preview, error := settings_pending_propose(&pending, first[:], 4)
+	testing.expect(
+		t,
+		error.kind == .None && preview.min_header_table_size == 100 && preview.next.header_table_size == 4096,
+	)
+	stats, valid := settings_pending_stats(&pending)
+	testing.expect(t, valid && stats.count == 1 && !stats.advertised.enable_push && stats.acknowledged.enable_push)
+	// Empty initial/subsequent SETTINGS still has its own FIFO ACK checkpoint.
+	_, empty := settings_pending_propose(&pending, nil, 0)
+	testing.expect_value(t, empty.kind, .None)
+	_, full := settings_pending_propose(&pending, nil, 0)
+	testing.expect_value(t, full.kind, .Limit_Exceeded)
+	acked, ackerror := settings_pending_ack(&pending)
+	testing.expect(
+		t,
+		ackerror.kind == .None && acked.min_header_table_size == 100 && acked.next.initial_window_size == 0,
+	)
+	_, second := settings_pending_ack(&pending)
+	testing.expect_value(t, second.kind, .None)
+	_, unsolicited := settings_pending_ack(&pending)
+	testing.expect(t, unsolicited.scope == .Connection && unsolicited.code == .Protocol_Error)
+
+	for i in 0 ..< 1000 {
+		entry := [1]Setting{{.Max_Concurrent_Streams, u32(i)}}
+		_, proposal := settings_pending_propose(&pending, entry[:], 1)
+		testing.expect_value(t, proposal.kind, .None)
+		record, e := settings_pending_ack(&pending)
+		testing.expect_value(t, e.kind, .None)
+		count, has := record.next.max_concurrent_streams.?
+		testing.expect(t, has && count == u32(i))
+	}
+
+	copy_owner := pending
+	_, copy_error := settings_pending_propose(&copy_owner, nil, 0)
+	testing.expect_value(t, copy_error.kind, .Invalid_State)
+	settings_pending_destroy(&copy_owner)
+	_, still_live := settings_pending_stats(&pending)
+	testing.expect(t, still_live)
+	record_entries := (cast([^]Setting)raw_data(pending._records))[:1]
+	_, record_alias := settings_pending_propose(&pending, record_entries, 1)
+	testing.expect_value(t, record_alias.kind, .Overlapping_Buffers)
+	owner_entries := (cast([^]Setting)&pending)[:1]
+	_, owner_alias := settings_pending_propose(&pending, owner_entries, 1)
+	// The reinterpreted bytes may be an unknown setting; either way no mutation.
+	testing.expect(t, owner_alias.kind == .Overlapping_Buffers || owner_alias.kind == .Invalid_Input)
+	bad := [1]Setting{{.Max_Frame_Size, 1}}
+	before_stats, _ := settings_pending_stats(&pending)
+	_, badproposal := settings_pending_propose(&pending, bad[:], 1)
+	after_stats, _ := settings_pending_stats(&pending)
+	testing.expect(t, badproposal.kind == .Invalid_Input && badproposal.scope == .Local && before_stats == after_stats)
+	testing.expect_value(t, track.current_memory_allocated, before)
+	context = old
+	settings_pending_destroy(&pending)
+	settings_pending_destroy(&pending)
+	testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+	testing.expect_value(t, settings_pending_init(&pending, .Server, 1, allocator).kind, .None)
+	serverbad := [1]Setting{{.Enable_Push, 1}}
+	_, servererror := settings_pending_propose(&pending, serverbad[:], 1)
+	testing.expect(t, servererror.kind == .Invalid_Input && servererror.scope == .Local)
+	settings_pending_destroy(&pending)
+	testing.expect_value(t, settings_pending_init(&pending, .Client, 0, allocator).kind, .Invalid_Config)
+}
+
+@(private)
+Settings_Grant_State :: struct {
+	backing:          mem.Allocator,
+	mode:             int,
+	reported, actual: []u8,
+	freed:            bool,
+	pending:          ^Settings_Pending,
+	reenter:          bool,
+}
+
+@(private)
+settings_grant_allocate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	state := cast(^Settings_Grant_State)data
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		if state.mode == 1 {
+			return nil, .Out_Of_Memory
+		}
+
+		if state.mode == 2 {
+			return nil, nil
+		}
+
+		requested := size
+
+		if state.mode == 3 {
+			requested -= 1
+		}
+
+		if state.mode == 4 || state.mode == 5 {
+			requested += 1
+		}
+
+		grant, error := state.backing.procedure(
+			state.backing.data,
+			mode,
+			requested,
+			alignment,
+			old,
+			old_size,
+			location,
+		)
+
+		if error != nil {
+			return grant, error
+		}
+
+		state.actual = grant
+		state.reported = grant
+
+		if state.mode == 5 {
+			state.reported = grant[1:]
+		}
+
+		if state.mode == 0 {
+			return state.reported, .Out_Of_Memory
+		}
+
+		return state.reported, nil
+	}
+	if mode == .Free && old != nil {
+		assert(old == raw_data(state.reported) && old_size == len(state.reported) && !state.freed)
+		state.freed = true
+
+		if state.reenter {
+			state.reenter = false
+			settings_pending_destroy(state.pending)
+			free(state.pending, state.backing)
+			state.pending = nil
+		}
+
+		return state.backing.procedure(
+			state.backing.data,
+			mode,
+			0,
+			alignment,
+			raw_data(state.actual),
+			len(state.actual),
+			location,
+		)
+	}
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old, old_size, location)
+}
+
+@(test)
+h2_settings_allocation_lifetime :: proc(t: ^testing.T) {
+	for mode in 0 ..= 5 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		state := Settings_Grant_State {
+			backing = mem.tracking_allocator(&track),
+			mode    = mode,
+		}
+
+		pending: Settings_Pending
+		error := settings_pending_init(&pending, .Client, 2, {settings_grant_allocate, &state})
+		testing.expect(t, error.kind == .Allocation_Failed && error.scope == .Local)
+		testing.expect(
+			t,
+			track.current_memory_allocated == 0 && len(track.bad_free_array) == 0 && pending._self == nil,
+		)
+
+		if mode != 1 && mode != 2 {
+			testing.expect(t, state.freed)
+		}
+
+		settings_pending_destroy(&pending)
+		mem.tracking_allocator_destroy(&track)
+	}
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	allocator := mem.tracking_allocator(&track)
+	pending := new(Settings_Pending, allocator)
+	state := Settings_Grant_State {
+		backing = allocator,
+		mode    = 6,
+		pending = pending,
+	}
+
+	testing.expect_value(t, settings_pending_init(pending, .Client, 1, {settings_grant_allocate, &state}).kind, .None)
+	state.reenter = true
+	settings_pending_destroy(pending)
+	testing.expect(t, state.pending == nil && track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+	mem.tracking_allocator_destroy(&track)
+}
+
+// Expected results generated with independent Python arbitrary-precision arithmetic;
+// every intermediate setting is applied in listed order (evidence/settings-flow).
+@(test)
+h2_settings_independent_arithmetic :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	cases := []struct {
+		initial:                 u32,
+		window:                  i64,
+		sequence:                [3]u32,
+		count:                   int,
+		valid:                   bool,
+		final, minimum, maximum: i64,
+	} {
+		{0, -65535, {0, 0, 0}, 1, true, -65535, 0, 0},
+		{0, -65535, {16384, 0, 0}, 1, true, -49151, 0, 16384},
+		{0, -65535, {2147483647, 0, 0}, 1, true, 2147418112, 0, 2147483647},
+		{0, -65535, {2147483647, 0, 0}, 2, true, -65535, 0, 2147483647},
+		{0, -65535, {0, 0, 0}, 2, true, -65535, 0, 0},
+		{0, -65535, {1, 0, 65535}, 3, true, 0, 0, 65535},
+		{0, 0, {0, 0, 0}, 1, true, 0, 0, 0},
+		{0, 0, {16384, 0, 0}, 1, true, 16384, 0, 16384},
+		{0, 0, {2147483647, 0, 0}, 1, true, 2147483647, 0, 2147483647},
+		{0, 0, {2147483647, 0, 0}, 2, true, 0, 0, 2147483647},
+		{0, 0, {0, 0, 0}, 2, true, 0, 0, 0},
+		{0, 0, {1, 0, 65535}, 3, true, 65535, 0, 65535},
+		{0, 1, {0, 0, 0}, 1, true, 1, 0, 0},
+		{0, 1, {16384, 0, 0}, 1, true, 16385, 0, 16384},
+		{0, 1, {2147483647, 0, 0}, 1, false, 2147483648, 0, 2147483647},
+		{0, 1, {2147483647, 0, 0}, 2, false, 1, 0, 2147483647},
+		{0, 1, {0, 0, 0}, 2, true, 1, 0, 0},
+		{0, 1, {1, 0, 65535}, 3, true, 65536, 0, 65535},
+		{0, 65535, {0, 0, 0}, 1, true, 65535, 0, 0},
+		{0, 65535, {16384, 0, 0}, 1, true, 81919, 0, 16384},
+		{0, 65535, {2147483647, 0, 0}, 1, false, 2147549182, 0, 2147483647},
+		{0, 65535, {2147483647, 0, 0}, 2, false, 65535, 0, 2147483647},
+		{0, 65535, {0, 0, 0}, 2, true, 65535, 0, 0},
+		{0, 65535, {1, 0, 65535}, 3, true, 131070, 0, 65535},
+		{0, 2147483647, {0, 0, 0}, 1, true, 2147483647, 0, 0},
+		{0, 2147483647, {16384, 0, 0}, 1, false, 2147500031, 0, 16384},
+		{0, 2147483647, {2147483647, 0, 0}, 1, false, 4294967294, 0, 2147483647},
+		{0, 2147483647, {2147483647, 0, 0}, 2, false, 2147483647, 0, 2147483647},
+		{0, 2147483647, {0, 0, 0}, 2, true, 2147483647, 0, 0},
+		{0, 2147483647, {1, 0, 65535}, 3, false, 2147549182, 0, 65535},
+		{65535, -65535, {0, 0, 0}, 1, true, -131070, -65535, 0},
+		{65535, -65535, {16384, 0, 0}, 1, true, -114686, -49151, 0},
+		{65535, -65535, {2147483647, 0, 0}, 1, true, 2147352577, 0, 2147418112},
+		{65535, -65535, {2147483647, 65535, 0}, 2, true, -65535, 0, 2147418112},
+		{65535, -65535, {0, 65535, 0}, 2, true, -65535, -65535, 0},
+		{65535, -65535, {1, 0, 65535}, 3, true, -65535, -65535, 0},
+		{65535, 0, {0, 0, 0}, 1, true, -65535, -65535, 0},
+		{65535, 0, {16384, 0, 0}, 1, true, -49151, -49151, 0},
+		{65535, 0, {2147483647, 0, 0}, 1, true, 2147418112, 0, 2147418112},
+		{65535, 0, {2147483647, 65535, 0}, 2, true, 0, 0, 2147418112},
+		{65535, 0, {0, 65535, 0}, 2, true, 0, -65535, 0},
+		{65535, 0, {1, 0, 65535}, 3, true, 0, -65535, 0},
+		{65535, 1, {0, 0, 0}, 1, true, -65534, -65535, 0},
+		{65535, 1, {16384, 0, 0}, 1, true, -49150, -49151, 0},
+		{65535, 1, {2147483647, 0, 0}, 1, true, 2147418113, 0, 2147418112},
+		{65535, 1, {2147483647, 65535, 0}, 2, true, 1, 0, 2147418112},
+		{65535, 1, {0, 65535, 0}, 2, true, 1, -65535, 0},
+		{65535, 1, {1, 0, 65535}, 3, true, 1, -65535, 0},
+		{65535, 65535, {0, 0, 0}, 1, true, 0, -65535, 0},
+		{65535, 65535, {16384, 0, 0}, 1, true, 16384, -49151, 0},
+		{65535, 65535, {2147483647, 0, 0}, 1, true, 2147483647, 0, 2147418112},
+		{65535, 65535, {2147483647, 65535, 0}, 2, true, 65535, 0, 2147418112},
+		{65535, 65535, {0, 65535, 0}, 2, true, 65535, -65535, 0},
+		{65535, 65535, {1, 0, 65535}, 3, true, 65535, -65535, 0},
+		{65535, 2147483647, {0, 0, 0}, 1, true, 2147418112, -65535, 0},
+		{65535, 2147483647, {16384, 0, 0}, 1, true, 2147434496, -49151, 0},
+		{65535, 2147483647, {2147483647, 0, 0}, 1, false, 4294901759, 0, 2147418112},
+		{65535, 2147483647, {2147483647, 65535, 0}, 2, false, 2147483647, 0, 2147418112},
+		{65535, 2147483647, {0, 65535, 0}, 2, true, 2147483647, -65535, 0},
+		{65535, 2147483647, {1, 0, 65535}, 3, true, 2147483647, -65535, 0},
+		{2147483647, -65535, {0, 0, 0}, 1, false, -2147549182, -2147483647, 0},
+		{2147483647, -65535, {16384, 0, 0}, 1, false, -2147532798, -2147467263, 0},
+		{2147483647, -65535, {2147483647, 0, 0}, 1, true, -65535, 0, 0},
+		{2147483647, -65535, {2147483647, 2147483647, 0}, 2, true, -65535, 0, 0},
+		{2147483647, -65535, {0, 2147483647, 0}, 2, false, -65535, -2147483647, 0},
+		{2147483647, -65535, {1, 0, 65535}, 3, false, -2147483647, -2147483647, 0},
+		{2147483647, 0, {0, 0, 0}, 1, true, -2147483647, -2147483647, 0},
+		{2147483647, 0, {16384, 0, 0}, 1, true, -2147467263, -2147467263, 0},
+		{2147483647, 0, {2147483647, 0, 0}, 1, true, 0, 0, 0},
+		{2147483647, 0, {2147483647, 2147483647, 0}, 2, true, 0, 0, 0},
+		{2147483647, 0, {0, 2147483647, 0}, 2, true, 0, -2147483647, 0},
+		{2147483647, 0, {1, 0, 65535}, 3, true, -2147418112, -2147483647, 0},
+		{2147483647, 1, {0, 0, 0}, 1, true, -2147483646, -2147483647, 0},
+		{2147483647, 1, {16384, 0, 0}, 1, true, -2147467262, -2147467263, 0},
+		{2147483647, 1, {2147483647, 0, 0}, 1, true, 1, 0, 0},
+		{2147483647, 1, {2147483647, 2147483647, 0}, 2, true, 1, 0, 0},
+		{2147483647, 1, {0, 2147483647, 0}, 2, true, 1, -2147483647, 0},
+		{2147483647, 1, {1, 0, 65535}, 3, true, -2147418111, -2147483647, 0},
+		{2147483647, 65535, {0, 0, 0}, 1, true, -2147418112, -2147483647, 0},
+		{2147483647, 65535, {16384, 0, 0}, 1, true, -2147401728, -2147467263, 0},
+		{2147483647, 65535, {2147483647, 0, 0}, 1, true, 65535, 0, 0},
+		{2147483647, 65535, {2147483647, 2147483647, 0}, 2, true, 65535, 0, 0},
+		{2147483647, 65535, {0, 2147483647, 0}, 2, true, 65535, -2147483647, 0},
+		{2147483647, 65535, {1, 0, 65535}, 3, true, -2147352577, -2147483647, 0},
+		{2147483647, 2147483647, {0, 0, 0}, 1, true, 0, -2147483647, 0},
+		{2147483647, 2147483647, {16384, 0, 0}, 1, true, 16384, -2147467263, 0},
+		{2147483647, 2147483647, {2147483647, 0, 0}, 1, true, 2147483647, 0, 0},
+		{2147483647, 2147483647, {2147483647, 2147483647, 0}, 2, true, 2147483647, 0, 0},
+		{2147483647, 2147483647, {0, 2147483647, 0}, 2, true, 2147483647, -2147483647, 0},
+		{2147483647, 2147483647, {1, 0, 65535}, 3, true, 65535, -2147483647, 0},
+	}
+
+	for c in cases {
+		current, _ := initial_peer_settings(.Client)
+		current.initial_window_size = c.initial
+		before := current
+		entries: [3]Setting
+
+		for i in 0 ..< c.count {
+			entries[i] = {.Initial_Window_Size, c.sequence[i]}
+		}
+
+		window := [1]i64{c.window}
+		preview, error := settings_peer_apply(&current, .Client, entries[:c.count], window[:], c.count + 2)
+
+		if c.valid {
+			testing.expect(t, error.kind == .None && window[0] == c.final)
+			testing.expect(
+				t,
+				preview.min_initial_window_delta == c.minimum && preview.max_initial_window_delta == c.maximum,
+			)
+		} else {
+			testing.expect(t, error.kind != .None && current == before && window[0] == c.window)
+		}
+	}
+}
+
+// Independent abstract states: a zero-body exchange either awaits its reply or
+// is absent. Closing/reaping is checked through public outcomes and scope usage,
+// never by calling the production transition machine as its own oracle.
+State_Model_Record :: struct {
+	handle: Stream_Handle,
+	live:   bool,
+}
+
+state_model_live :: proc(records: []State_Model_Record) -> int {
+	count := 0
+
+	for record in records {
+		if record.live {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+@(test)
+h2_state_model :: proc(t: ^testing.T) {
+	transitions, opens, finishes, cancels, rejections, reserves := 0, 0, 0, 0, 0, 0
+
+	for role in ([2]Role{.Client, .Server}) {
+		for initial in ADVERSARIAL_SEEDS {
+			seed := initial
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+			a := mem.tracking_allocator(&track)
+			scope, se := budget.create_root({bytes = 8_000_000, streams = 4}, a)
+			assert(se == .None)
+			c: Connection
+			assert(
+				connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 2, max_stream_capacity = 16}, a).kind ==
+				.None,
+			)
+			capture: Adversarial_Capture
+			adversarial_start(&c, role, &seed, &capture)
+			records: [4]State_Model_Record
+			stale: [512]Stream_Handle
+			stale_n := 0
+			next_id := u32(1)
+
+			for turn in 0 ..< 256 {
+				choice := adversarial_random(&seed) % 8
+				slot := int(adversarial_random(&seed) % u64(len(records)))
+				record := &records[slot]
+
+				switch choice {
+				case 0, 1:
+					if !record.live {
+						handle: Stream_Handle
+
+						if role == .Client {
+							fields := adversarial_fields()
+							opened, error := connection_open(
+								&c,
+								fields[:],
+								true,
+								{use_huffman = false, indexing = .Without},
+							)
+							assert(error.kind == .None)
+							handle = opened
+							// A grow preserves an already borrowed wire descriptor and its token.
+							if opens % 3 == 0 {
+								view, present := connection_output_front(&c)
+								assert(present)
+								assert(connection_reserve_streams(&c, 16).kind == .None)
+								again, same := connection_output_front(&c)
+								assert(
+									same &&
+									again.token == view.token &&
+									raw_data(again.bytes) == raw_data(view.bytes) &&
+									len(again.bytes) == len(view.bytes),
+								)
+								assert(connection_output_advance(&c, view.token, 0).kind == .None)
+							}
+
+							before := capture.wire_ends
+							adversarial_output(&c, &seed, &capture)
+							testing.expect(t, capture.wire_ends == before + 1 && capture.last_wire_end == next_id)
+						} else {
+							block: [128]u8
+							n := adversarial_request(block[:])
+							wire: Adversarial_Wire
+							adversarial_frame(&wire, 1, 5, next_id, block[:n])
+							before := capture.headers
+							assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture).kind == .None)
+							testing.expect_value(t, capture.headers, before + 1)
+							handle = capture.last_handle
+						}
+
+						testing.expect_value(t, handle.stream_id, next_id)
+						next_id += 2
+						record^ = {handle, true}
+						opens += 1
+					}
+				case 2, 3:
+					if record.live {
+						handle := record.handle
+
+						if choice == 3 {
+							before := capture.resets
+							assert(connection_reset(&c, handle, .Cancel).kind == .None)
+							adversarial_settle(&c, &seed, &capture)
+							testing.expect_value(t, capture.resets, before + 1)
+							cancels += 1
+						} else if role == .Client {
+							wire: Adversarial_Wire
+							adversarial_frame(&wire, 1, 5, handle.stream_id, []u8{0x88, 0x0f, 0x0d, 1, '0'})
+							before := capture.ends
+							assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture).kind == .None)
+							testing.expect_value(t, capture.ends, before + 1)
+							finishes += 1
+						} else {
+							fields := [2]hpack.Field{{":status", "200", false}, {"content-length", "0", false}}
+							assert(
+								connection_send_headers(&c, handle, fields[:], true, {use_huffman = false, indexing = .Without}).kind ==
+								.None,
+							)
+							before := capture.wire_ends
+							adversarial_output(&c, &seed, &capture)
+							testing.expect(
+								t,
+								capture.wire_ends == before + 1 && capture.last_wire_end == handle.stream_id,
+							)
+							finishes += 1
+						}
+
+						record.live = false
+						adversarial_settle(&c, &seed, &capture)
+						assert(connection_reap(&c, handle).kind == .None)
+						assert(stale_n < len(stale))
+						stale[stale_n] = handle
+						stale_n += 1
+						testing.expect(t, connection_reap(&c, handle).kind != .None)
+					}
+				case 4:
+					if record.live {
+						fields := [2]hpack.Field{{":status", "200", false}, {"Content-Length", "0", false}}
+						snapshot := fields
+						before, valid := connection_control_stats(&c)
+						assert(valid)
+						error := connection_send_headers(&c, record.handle, fields[:], true)
+						testing.expect(t, error.kind != .None && fields == snapshot)
+						after, ok := connection_control_stats(&c)
+						assert(ok)
+						testing.expect(
+							t,
+							before.last_issued == after.last_issued &&
+							before.settings_pending == after.settings_pending,
+						)
+						_, published := connection_output_front(&c)
+						testing.expect(t, !published)
+						rejections += 1
+					}
+				case 5:
+					if stale_n > 0 {
+						handle := stale[int(adversarial_random(&seed) % u64(stale_n))]
+						testing.expect(t, connection_reset(&c, handle, .Cancel).kind != .None)
+						fields := [1]hpack.Field{{":status", "200", false}}
+						testing.expect(t, connection_send_headers(&c, handle, fields[:], true).kind != .None)
+						rejections += 1
+					}
+				case 6:
+					before, valid := connection_stats(&c)
+					assert(valid)
+					assert(connection_reserve_streams(&c, 16).kind == .None)
+					after, ok := connection_stats(&c)
+					assert(ok)
+					testing.expect(t, after.owner_id == before.owner_id && after.metadata_capacity == 16)
+					reserves += 1
+				case 7:
+					testing.expect(
+						t,
+						connection_event_release(&c, {owner_id = 0xdead, generation = 1, slot = 0}).kind ==
+						.Invalid_State,
+					)
+					testing.expect(
+						t,
+						connection_output_advance(&c, {owner_id = 0xdead, generation = 1, slot = 0}, 0).kind ==
+						.Invalid_State,
+					)
+					rejections += 1
+				}
+
+				adversarial_settle(&c, &seed, &capture)
+				usage, _ := budget.snapshot(scope)
+
+				if usage.used.streams != u64(state_model_live(records[:])) {
+					fmt.printf(
+						"model seed=%d role=%v turn=%d choice=%d expected_streams=%d actual=%d\n",
+						initial,
+						role,
+						turn,
+						choice,
+						state_model_live(records[:]),
+						usage.used.streams,
+					)
+				}
+
+				testing.expect_value(t, usage.used.streams, u64(state_model_live(records[:])))
+				testing.expect_value(t, capture.terminals, 0)
+				transitions += 1
+			}
+
+			for &record in records {
+				if record.live {
+					assert(connection_reset(&c, record.handle, .Cancel).kind == .None)
+					record.live = false
+				}
+			}
+
+			adversarial_settle(&c, &seed, &capture)
+			usage, _ := budget.snapshot(scope)
+			testing.expect_value(t, usage.used.streams, u64(0))
+			assert(connection_destroy(&c).kind == .None)
+			usage, _ = budget.snapshot(scope)
+			testing.expect_value(t, usage.used, budget.Usage{})
+			budget.release_scope(&scope)
+			testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+			mem.tracking_allocator_destroy(&track)
+		}
+	}
+
+	// A header section is an independent physical owner, including across C
+	// teardown. This complements the separate pressure harness's held DATA path.
+	late_headers := 0
+
+	for role in ([2]Role{.Client, .Server}) {
+		seed := ADVERSARIAL_SEEDS[0]
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		a := mem.tracking_allocator(&track)
+		scope, se := budget.create_root({bytes = 4_000_000, streams = 4}, a)
+		assert(se == .None)
+		c: Connection
+		assert(connection_init(&c, adversarial_config(role, scope, 1), {header_sections = 1}, a).kind == .None)
+		capture: Adversarial_Capture
+		adversarial_start(&c, role, &seed, &capture)
+		capture.hold_headers = true
+		wire: Adversarial_Wire
+
+		if role == .Client {
+			fields := adversarial_fields()
+			h, e := connection_open(&c, fields[:], true)
+			assert(e.kind == .None)
+			adversarial_output(&c, &seed, &capture)
+			adversarial_frame(&wire, 1, 5, h.stream_id, []u8{0x88, 0x0f, 0x0d, 1, '0'})
+		} else {
+			block: [128]u8
+			n := adversarial_request(block[:])
+			adversarial_frame(&wire, 1, 5, 1, block[:n])
+		}
+
+		assert(adversarial_drive(&c, wire.data[:wire.n], &seed, &capture).kind == .None)
+		fields, valid := headers_owner_fields(&capture.held)
+		assert(valid && len(fields) > 0)
+		expected_name, expected_value: [64]u8
+		name_n := copy(expected_name[:], transmute([]u8)fields[0].name)
+		value_n := copy(expected_value[:], transmute([]u8)fields[0].value)
+		assert(connection_destroy(&c).kind == .None)
+		fields, valid = headers_owner_fields(&capture.held)
+		testing.expect(
+			t,
+			valid &&
+			bytes.equal(transmute([]u8)fields[0].name, expected_name[:name_n]) &&
+			bytes.equal(transmute([]u8)fields[0].value, expected_value[:value_n]),
+		)
+		usage, _ := budget.snapshot(scope)
+		testing.expect_value(t, usage.used.streams, u64(1))
+		assert(headers_owner_destroy(&capture.held).kind == .None)
+		usage, _ = budget.snapshot(scope)
+		testing.expect_value(t, usage.used, budget.Usage{})
+		budget.release_scope(&scope)
+		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+		mem.tracking_allocator_destroy(&track)
+		late_headers += 1
+	}
+
+	fmt.printf(
+		"h2_state_model seeds=%d,%d,%d sessions=6 transitions=%d opens=%d finishes=%d cancels=%d rejects=%d reserves=%d late_headers=%d heap0=true\n",
+		ADVERSARIAL_SEEDS[0],
+		ADVERSARIAL_SEEDS[1],
+		ADVERSARIAL_SEEDS[2],
+		transitions,
+		opens,
+		finishes,
+		cancels,
+		rejections,
+		reserves,
+		late_headers,
+	)
+}
+
+@(test)
+h2_stream_state :: proc(t: ^testing.T) {
+	cases := []struct {
+		state:  Stream_State,
+		action: Stream_Action,
+		end:    bool,
+		next:   Stream_State,
+	} {
+		{.Idle, .Send_Headers, false, .Open},
+		{.Idle, .Receive_Headers, true, .Half_Closed_Remote},
+		{.Reserved_Local, .Send_Headers, false, .Half_Closed_Remote},
+		{.Reserved_Local, .Send_Headers, true, .Closed},
+		{.Reserved_Remote, .Receive_Headers, false, .Half_Closed_Local},
+		{.Reserved_Remote, .Receive_Headers, true, .Closed},
+		{.Open, .Send_Data, true, .Half_Closed_Local},
+		{.Open, .Receive_Headers, true, .Half_Closed_Remote},
+		{.Half_Closed_Local, .Receive_Data, true, .Closed},
+		{.Half_Closed_Remote, .Send_Headers, true, .Closed},
+		{.Reserved_Local, .Receive_Window_Update, false, .Reserved_Local},
+		{.Reserved_Remote, .Send_Window_Update, false, .Reserved_Remote},
+	}
+
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+
+	for c in cases {
+		next, e := stream_transition(c.state, c.action, c.end)
+		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, next.state, c.next)
+	}
+
+	for state in Stream_State {
+		next, e := stream_transition(state, .Receive_Priority)
+		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, next.state, state)
+		testing.expect_value(t, next.disposition, .Ignore)
+		_, send := stream_transition(state, .Send_Priority)
+		testing.expect_value(t, send.kind, .None)
+	}
+
+	for action in ([3]Stream_Action{.Receive_Data, .Receive_Window_Update, .Receive_Reset}) {
+		_, e := stream_transition(.Idle, action)
+		testing.expect(t, e.kind == .Protocol_Violation && e.scope == .Connection && e.code == .Protocol_Error)
+	}
+
+	_, closed_remote := stream_transition(.Half_Closed_Remote, .Receive_Headers)
+	testing.expect(t, closed_remote.scope == .Stream && closed_remote.code == .Stream_Closed)
+	_, reserved_remote := stream_transition(.Reserved_Remote, .Receive_Window_Update)
+	testing.expect(t, reserved_remote.scope == .Connection && reserved_remote.code == .Protocol_Error)
+
+	for action in ([2]Stream_Action{.Receive_Headers, .Receive_Promise}) {
+		next, e := stream_transition(.Closed, action, false, .Local_Reset, true)
+		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, next.disposition, .Decode_And_Discard)
+	}
+
+	for action in ([2]Stream_Action{.Receive_Window_Update, .Receive_Reset}) {
+		next, e := stream_transition(.Closed, action, false, .End_Stream, true)
+		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, next.disposition, .Ignore)
+	}
+
+	_, strict := stream_transition(.Closed, .Receive_Headers, false, .Local_Reset, false)
+	testing.expect(t, strict.scope == .Connection && strict.code == .Stream_Closed)
+	_, bad_end := stream_transition(.Open, .Send_Promise, true)
+	testing.expect_value(t, bad_end.kind, .Invalid_Input)
+}
+
+@(test)
+h2_stream_registry :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 1}, allocator).kind, .None)
+	a, ae := stream_map_local(&registry, end_stream = true)
+	testing.expect(t, ae.kind == .None && a.stream_id == 1)
+	_, full := stream_map_local(&registry)
+	testing.expect_value(t, full.kind, .Limit_Exceeded)
+	stats, _ := stream_map_stats(&registry)
+	testing.expect(t, stats.active == 1 && stats.last_local_id == 1)
+	copy_owner := registry
+	_, alias := stream_map_local(&copy_owner)
+	testing.expect_value(t, alias.kind, .Invalid_State)
+	stream_map_destroy(&copy_owner) // Must not destroy the real owner.
+	testing.expect_value(t, stream_map_reserve(&registry, 4096).kind, .None)
+	_, still_full := stream_map_local(&registry)
+	testing.expect_value(t, still_full.kind, .Limit_Exceeded)
+	_, reset := stream_map_step(&registry, a, .Send_Reset)
+	testing.expect_value(t, reset.kind, .None)
+	testing.expect_value(t, stream_map_reap(&registry, a).kind, .Invalid_State)
+	disposition, late := stream_map_step(&registry, a, .Receive_Headers)
+	testing.expect(t, late.kind == .None && disposition == .Decode_And_Discard)
+	testing.expect_value(t, stream_map_end_grace(&registry, a).kind, .None)
+	testing.expect_value(t, stream_map_reap(&registry, a).kind, .None)
+	b, be := stream_map_local(&registry)
+	testing.expect(t, be.kind == .None && b.stream_id == 3)
+	_, stale := stream_map_get(&registry, a)
+	testing.expect(t, !stale)
+	old_state, _ := stream_map_state(&registry, 1)
+	testing.expect_value(t, old_state, .Closed)
+	fresh_state, _ := stream_map_state(&registry, 5)
+	testing.expect_value(t, fresh_state, .Idle)
+	stream_map_destroy(&registry)
+	testing.expect_value(t, track.current_memory_allocated, 0)
+	// The same stable owner address can be reused; old handles still cannot.
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 0}, allocator).kind, .None)
+	c, ce := stream_map_local(&registry)
+	testing.expect_value(t, ce.kind, .None)
+	testing.expect(t, c.owner_id != b.owner_id)
+	_, old_owner := stream_map_get(&registry, b)
+	testing.expect(t, !old_owner)
+	stream_map_destroy(&registry)
+	stream_map_destroy(&registry)
+	testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+}
+
+@(test)
+h2_stream_peer_ids_and_reservations :: proc(t: ^testing.T) {
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Server, 2, 0, 0}).kind, .None)
+	_, refused := stream_map_remote(&registry, 5)
+	testing.expect(t, refused.kind == .Limit_Exceeded && refused.scope == .Stream && refused.code == .Refused_Stream)
+	stats, _ := stream_map_stats(&registry)
+	testing.expect(t, stats.last_remote_id == 5 && stats.occupied == 0)
+	state, _ := stream_map_state(&registry, 3)
+	testing.expect_value(t, state, .Closed)
+	_, lower := stream_map_remote(&registry, 3)
+	testing.expect(t, lower.scope == .Connection && lower.code == .Protocol_Error)
+	_, wrong_parity := stream_map_remote(&registry, 6)
+	testing.expect_value(t, wrong_parity.kind, .Protocol_Violation)
+	stream_map_destroy(&registry)
+	// Reserved streams do not consume concurrent active admission. Opening a
+	// reserved response must separately acquire active capacity.
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 2, 0, 1}).kind, .None)
+	promise, pe := stream_map_remote(&registry, 2, promised = true)
+	testing.expect_value(t, pe.kind, .None)
+	_, opening := stream_map_step(&registry, promise, .Receive_Headers)
+	testing.expect_value(t, opening.kind, .Limit_Exceeded)
+	info, _ := stream_map_get(&registry, promise)
+	testing.expect_value(t, info.state, .Reserved_Remote)
+	_, reset := stream_map_step(&registry, promise, .Receive_Reset)
+	testing.expect_value(t, reset.kind, .None)
+	testing.expect_value(t, stream_map_reap(&registry, promise).kind, .None)
+	stats, _ = stream_map_stats(&registry)
+	testing.expect(t, stats.active == 0 && stats.reserved == 0)
+	stream_map_destroy(&registry)
+}
+
+@(private)
+Stream_Fail :: struct {
+	backing:       mem.Allocator,
+	call, fail_at: int,
+}
+
+@(private)
+stream_fail_allocate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	state := cast(^Stream_Fail)data
+	if size > 0 && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed) {
+		state.call += 1
+
+		if state.call == state.fail_at {
+			return nil, .Out_Of_Memory
+		}
+	}
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+h2_stream_allocation_and_exhaustion :: proc(t: ^testing.T) {
+	for fail_at in 1 ..= 3 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		failure := Stream_Fail {
+			backing = mem.tracking_allocator(&track),
+			fail_at = fail_at,
+		}
+
+		registry: Stream_Map
+		e := stream_map_init(&registry, {.Client, 2, 2, 0}, {stream_fail_allocate, &failure})
+		testing.expect_value(t, e.kind, .Allocation_Failed)
+		testing.expect(t, registry._self == nil && track.current_memory_allocated == 0)
+		failure.fail_at = 0
+		testing.expect_value(
+			t,
+			stream_map_init(&registry, {.Client, 1, 2, 0}, {stream_fail_allocate, &failure}).kind,
+			.None,
+		)
+		handle, he := stream_map_local(&registry)
+		testing.expect_value(t, he.kind, .None)
+		before := track.current_memory_allocated
+		failure.fail_at = failure.call + fail_at
+		re := stream_map_reserve(&registry, 4)
+		testing.expect_value(t, re.kind, .Allocation_Failed)
+		testing.expect_value(t, track.current_memory_allocated, before)
+		_, retained := stream_map_get(&registry, handle)
+		testing.expect(t, retained)
+		failure.fail_at = 0
+		testing.expect_value(t, stream_map_reserve(&registry, 4).kind, .None)
+		registry._last_local = MAX_STREAM_ID - 2
+		last, le := stream_map_local(&registry)
+		testing.expect(t, le.kind == .None && last.stream_id == MAX_STREAM_ID)
+		_, exhausted := stream_map_local(&registry)
+		testing.expect_value(t, exhausted.kind, .Limit_Exceeded)
+		stream_map_destroy(&registry)
+		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+}
+
+@(test)
+h2_stream_index_and_generation :: proc(t: ^testing.T) {
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 128, 64, 64}).kind, .None)
+	defer stream_map_destroy(&registry)
+	handles: [128]Stream_Handle
+
+	for i in 0 ..< 64 {
+		h, e := stream_map_local(&registry)
+		testing.expect_value(t, e.kind, .None)
+		handles[i] = h
+	}
+
+	// Interleave lower even peer IDs among already registered odd IDs.
+	for i in 0 ..< 64 {
+		h, e := stream_map_remote(&registry, u32(2 * (i + 1)), promised = true)
+		testing.expect_value(t, e.kind, .None)
+		handles[64 + i] = h
+	}
+
+	testing.expect_value(t, stream_map_reserve(&registry, 65536).kind, .None)
+	old := context
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+
+	for id in 1 ..= 128 {
+		h, found := stream_map_find(&registry, u32(id))
+		testing.expect(t, found && h.stream_id == u32(id))
+	}
+
+	// Permuted deletion shifts both ends/middle of the occupied index; every
+	// remaining generation-owned handle must keep resolving correctly.
+	for i in 0 ..< 128 {
+		index := (i * 37) % 128
+		h := handles[index]
+		_, e := stream_map_step(&registry, h, .Receive_Reset)
+		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, stream_map_reap(&registry, h).kind, .None)
+		_, stale := stream_map_get(&registry, h)
+		testing.expect(t, !stale)
+
+		for j in i + 1 ..< 128 {
+			remaining := handles[(j * 37) % 128]
+			_, valid := stream_map_get(&registry, remaining)
+			testing.expect(t, valid)
+		}
+	}
+
+	context = old
+	stats, _ := stream_map_stats(&registry)
+	testing.expect(t, stats.occupied == 0 && stats.active == 0 && stats.reserved == 0)
+	stream_map_destroy(&registry)
+	testing.expect_value(t, stream_map_init(&registry, {.Client, 1, 1, 0}).kind, .None)
+	h, e := stream_map_local(&registry)
+	testing.expect_value(t, e.kind, .None)
+	_, reset := stream_map_step(&registry, h, .Receive_Reset)
+	testing.expect_value(t, reset.kind, .None)
+	// Boundary injection verifies that a depleted slot is permanently retired,
+	// not wrapped into an alias of a previously delivered handle.
+	registry._slots[h.slot].generation = max(u64)
+	h.generation = max(u64)
+	testing.expect_value(t, stream_map_reap(&registry, h).kind, .None)
+	_, full := stream_map_local(&registry)
+	testing.expect_value(t, full.kind, .Limit_Exceeded)
+	testing.expect_value(t, stream_map_reserve(&registry, 2).kind, .None)
+	fresh, fe := stream_map_local(&registry)
+	testing.expect(t, fe.kind == .None && fresh.stream_id == 3 && fresh.slot != h.slot && fresh.generation == 1)
+	_, stale := stream_map_get(&registry, h)
+	testing.expect(t, !stale)
+}
+
+@(private)
+Stream_Reentry :: struct {
+	backing:       mem.Allocator,
+	registry:      ^Stream_Map,
+	call, fail_at: int,
+	armed:         bool,
+}
+
+@(private)
+stream_reentry_allocate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	state := cast(^Stream_Reentry)data
+	if size > 0 && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed) {
+		state.call += 1
+
+		if state.call == state.fail_at {
+			return nil, .Out_Of_Memory
+		}
+	}
+	if mode == .Free && state.armed {
+		state.armed = false
+		stream_map_destroy(state.registry)
+		free(state.registry, state.backing)
+		state.registry = nil
+	}
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+h2_stream_reentrant_physical_disposal :: proc(t: ^testing.T) {
+	for rollback in ([2]bool{false, true}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		allocator := mem.tracking_allocator(&track)
+		registry := new(Stream_Map, allocator)
+		callback := Stream_Reentry {
+			backing  = allocator,
+			registry = registry,
+		}
+
+		testing.expect_value(
+			t,
+			stream_map_init(registry, {.Client, 1, 1, 0}, {stream_reentry_allocate, &callback}).kind,
+			.None,
+		)
+		callback.armed = true
+
+		if rollback {
+			callback.fail_at = callback.call + 3
+			e := stream_map_reserve(registry, 4)
+			testing.expect_value(t, e.kind, .Allocation_Failed)
+		} else {
+			stream_map_destroy(registry)
+		}
+
+		// The first Free callback destroyed and physically freed the owner.
+		// All subsequent cleanup must use detached locals, never its fields.
+		testing.expect(t, callback.registry == nil && !callback.armed)
+		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+}
+
+@(private)
+Stream_Grant_Mode :: enum {
+	Error_With_Grant,
+	Nil_Success,
+	Short_Success,
+	Long_Success,
+}
+
+@(private)
+Stream_Grant_Failure :: struct {
+	backing:       mem.Allocator,
+	call, fail_at: int,
+	unpublished:   []u8,
+	mode:          Stream_Grant_Mode,
+}
+
+@(private)
+stream_grant_failure_allocate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	state := cast(^Stream_Grant_Failure)data
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		state.call += 1
+
+		if state.call == state.fail_at {
+			if state.mode == .Nil_Success {
+				return nil, nil
+			}
+
+			requested := size
+
+			if state.mode == .Short_Success {
+				requested -= 1
+			}
+
+			if state.mode == .Long_Success {
+				requested += 1
+			}
+
+			grant, error := state.backing.procedure(
+				state.backing.data,
+				mode,
+				requested,
+				alignment,
+				old_memory,
+				old_size,
+				location,
+			)
+			state.unpublished = grant
+
+			if state.mode == .Error_With_Grant && error == nil {
+				error = .Out_Of_Memory
+			}
+
+			return grant, error
+		}
+	}
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+h2_stream_error_with_grant :: proc(t: ^testing.T) {
+	for fail_at in 1 ..= 3 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		backing := mem.tracking_allocator(&track)
+		failure := Stream_Grant_Failure {
+			backing = backing,
+			fail_at = fail_at,
+		}
+
+		registry: Stream_Map
+		error := stream_map_init(&registry, {.Client, 2, 2, 0}, {stream_grant_failure_allocate, &failure})
+		testing.expect_value(t, error.kind, .Allocation_Failed)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+		// Negative-evidence cleanup only, after measuring the leak. A passing
+		// constructor has already disposed of the unpublished grant.
+		if track.current_memory_allocated > 0 {
+			delete(failure.unpublished, backing)
+		}
+
+		failure.fail_at = 0
+		testing.expect_value(
+			t,
+			stream_map_init(&registry, {.Client, 1, 2, 0}, {stream_grant_failure_allocate, &failure}).kind,
+			.None,
+		)
+		before := track.current_memory_allocated
+		failure.fail_at = failure.call + fail_at
+		error = stream_map_reserve(&registry, 4)
+		testing.expect_value(t, error.kind, .Allocation_Failed)
+		testing.expect_value(t, track.current_memory_allocated, before)
+
+		if track.current_memory_allocated > before {
+			delete(failure.unpublished, backing)
+		}
+
+		stream_map_destroy(&registry)
+		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+}
+
+@(test)
+h2_stream_unusual_success_grants :: proc(t: ^testing.T) {
+	for mode in ([3]Stream_Grant_Mode{.Nil_Success, .Short_Success, .Long_Success}) {
+		for point in 1 ..= 3 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+			state := Stream_Grant_Failure {
+				backing = mem.tracking_allocator(&track),
+				fail_at = point,
+				mode    = mode,
+			}
+
+			registry: Stream_Map
+			e := stream_map_init(&registry, {.Client, 2, 2, 0}, {stream_grant_failure_allocate, &state})
+			testing.expect_value(t, e.kind, .Allocation_Failed)
+			testing.expect(t, registry._self == nil && track.current_memory_allocated == 0)
+			state.fail_at = 0
+			testing.expect_value(
+				t,
+				stream_map_init(&registry, {.Client, 1, 1, 0}, {stream_grant_failure_allocate, &state}).kind,
+				.None,
+			)
+			h, he := stream_map_local(&registry)
+			testing.expect_value(t, he.kind, .None)
+			before := track.current_memory_allocated
+			state.fail_at = state.call + point
+			e = stream_map_reserve(&registry, 4)
+			testing.expect_value(t, e.kind, .Allocation_Failed)
+			testing.expect_value(t, track.current_memory_allocated, before)
+			_, live := stream_map_get(&registry, h)
+			testing.expect(t, live)
+			stream_map_destroy(&registry)
+			testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
+			mem.tracking_allocator_destroy(&track)
+		}
+	}
+}
+
+@(test)
+h2_stream_directional :: proc(t: ^testing.T) {
+	for role in ([]Role{.Client, .Server}) {
+		registry: Stream_Map
+		assert(
+			stream_map_init(&registry, {role = role, initial_capacity = 4, max_active = 4, max_reserved = 2}, rt.heap_allocator()).kind ==
+			.None,
+		)
+		local, le := stream_map_local(&registry, role == .Server, false)
+		assert(le.kind == .None)
+		remote, re := stream_map_remote(&registry, 1 if role == .Server else 2, role == .Client, false)
+		assert(re.kind == .None)
+		before, ok := stream_map_directional_stats(&registry)
+		assert(ok)
+		testing.expect(
+			t,
+			before.local_active == (0 if role == .Server else 1) &&
+			before.remote_active == (0 if role == .Client else 1),
+		)
+		promised := local if role == .Server else remote
+		action := Stream_Action.Send_Headers if role == .Server else .Receive_Headers
+		_, activated := stream_map_step(&registry, promised, action, false)
+		assert(activated.kind == .None)
+		active, _ := stream_map_directional_stats(&registry)
+		testing.expect(t, active.local_active == 1 && active.remote_active == 1)
+		// Output DATA END uses this same mutation seam, including server local push.
+		ending := Stream_Action.Send_Data if role == .Server else .Receive_Data
+		_, closed := stream_map_step(&registry, promised, ending, true)
+		assert(closed.kind == .None)
+		after, _ := stream_map_directional_stats(&registry)
+		testing.expect(
+			t,
+			after.local_active == (0 if role == .Server else 1) &&
+			after.remote_active == (0 if role == .Client else 1),
+		)
+		_, invalid := stream_map_step(&registry, promised, .Send_Headers)
+		testing.expect(t, invalid.kind != .None)
+		unchanged, _ := stream_map_directional_stats(&registry)
+		testing.expect_value(t, unchanged, after)
+		assert(
+			stream_map_end_grace(&registry, promised).kind == .None &&
+			stream_map_reap(&registry, promised).kind == .None,
+		)
+		reaped, _ := stream_map_directional_stats(&registry)
+		testing.expect_value(t, reaped, after)
+		stream_map_destroy(&registry)
+	}
+}
+
+@(test)
+h2_peer_settings_closed_send_window :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()).kind == .None)
+	test_send_start(t, &c, .Client)
+	fields := test_send_fields()
+	stream, error := connection_open(&c, fields[:], true)
+	assert(error.kind == .None)
+	tape: Test_Send_Tape
+	test_send_output(t, &c, &tape)
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 8, 0, stream.stream_id, []u8{0x7f, 0xff, 0, 0})
+	test_receive_frame(&wire, 4, 0, 0, []u8{0, 4, 0, 1, 0, 0})
+	capture: Test_Receive_Capture
+	received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+	testing.expect(
+		t,
+		received.error.kind == .None && capture.terminals == 0,
+		"SETTINGS overflowed an inactive closed sending direction",
+	)
+	assert(connection_destroy(&c).kind == .None)
+}

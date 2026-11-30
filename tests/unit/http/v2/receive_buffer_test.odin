@@ -1,19 +1,22 @@
 package http2
 
-// Stream receive buffers (Receive_Buffer) under random frames and random
-// partial reads: what they allocate never passes the unread octets by more
-// than receive_buffer_slack, the octets come out in order, and everything is
-// freed at the end.
-
 import rt "base:runtime"
 import "core:log"
 import "core:math/rand"
 import "core:mem"
 import "core:testing"
 
+// Stream receive buffers (Receive_Buffer) under random frames and random
+// partial reads: what they allocate never passes the unread octets by more
+// than receive_buffer_slack, the octets come out in order, and everything is
+// freed at the end.
+
 RB_SEED :: 0x079_0006
+
 RB_STREAMS :: 8
+
 RB_STEPS :: 20000
+
 RB_BUDGET :: 1 << 20
 
 @(test)

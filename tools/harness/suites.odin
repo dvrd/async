@@ -40,13 +40,11 @@ SUITE_OWNERS :: [?]string {
 	"websocket",
 	"compress/brotli",
 	"compress/step",
-}
-
-// Packages still being moved to one unit file per source file.
-MODULE_OWNERS :: [?]string {
 	"http/v2",
 	"http/v2/interop",
 }
+
+MODULE_OWNERS :: [?]string{}
 
 // Test directories that no suite owner selects but another task runs.
 UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/load/load107/metrics/tests"} // task test:metrics
