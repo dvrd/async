@@ -4,6 +4,7 @@ import "core:mem"
 import "core:testing"
 import "core:time"
 import budget "budget"
+import exchange "http/exchange"
 import http "http"
 import hpack "http/hpack"
 import http2 "http/v2"
@@ -715,4 +716,186 @@ h2_send_pool_serves_more_streams_than_chunks :: proc(t: ^testing.T) {
 	testing.expect(t, gate.rounds <= one.rounds, "the gate took more rounds")
 	testing.expect_value(t, one.room_refused, 0)
 	testing.expect_value(t, gate.room_refused, 0)
+}
+
+// How many of this connection's response frames are still queued.
+h2_output_frames :: proc(c: ^http2.Connection, streams: []^H2_Server_Stream) -> int {
+	n := 0
+	for st in streams {
+		output, ok := http2.connection_stream_output(c, st.handle)
+		if ok {
+			n += output.frames
+		}
+	}
+	return n
+}
+
+// Six streams answer at once through a send pool of two chunks. Each body is
+// two frames. A pass that always starts at slot 0 gives stream 0 its second
+// frame with the chunk stream 0's first frame returned, and stream 2 is still
+// waiting. Resuming at the stream the pool refused gives every stream its
+// first frame before any stream gets a second.
+@(test)
+h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
+	STREAMS :: 6
+	CHUNK :: 16384
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	defer testing.expect(t, destroy(&r).kind == .None)
+
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.body_chunks = 2
+	limits.streams = STREAMS
+	s._driver.limits = limits
+	s._config.response_timeout = time.Hour
+	s._config.body_min_rate = -1
+
+	options := http2.Engine_Options {
+		max_stream_capacity = 2 * STREAMS,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2 * STREAMS,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap).kind == .None)
+	defer assert(http2.connection_destroy(&s._driver.engine).kind == .None)
+
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	h2_pool_frame(&wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	block := [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+	for i in 0 ..< STREAMS {
+		h2_pool_frame(&wire, 1, 5, u32(1 + 2 * i), block[:])
+	}
+	handles: [STREAMS]http2.Stream_Handle
+	opened := 0
+	at := 0
+	for _ in 0 ..< 10000 {
+		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
+		assert(fed.error.kind == .None)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handles[(event.wire_stream_id - 1) / 2] = event.stream
+				opened += 1
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token).kind == .None)
+		}
+		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened == STREAMS)
+	fields := [1]hpack.Field{{":status", "200", false}}
+	for handle in handles {
+		for {
+			sent := http2.connection_send_headers(&s._driver.engine, handle, fields[:], false)
+			if sent.kind == .None {
+				break
+			}
+			assert(sent.kind == .Limit_Exceeded)
+			h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		}
+	}
+	h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+
+	body := make([]u8, 2 * CHUNK, heap)
+	defer delete(body, heap)
+	streams := make([]^H2_Server_Stream, STREAMS, heap)
+	exchanges := make([]^exchange.Exchange, STREAMS, heap)
+	defer {
+		for x in exchanges {
+			if x != nil {
+				exchange.destroy(x)
+				free(x, heap)
+			}
+		}
+		delete(exchanges, heap)
+		for st in streams {
+			if st != nil {
+				free(st, heap)
+			}
+		}
+		delete(streams, heap)
+	}
+	for i in 0 ..< STREAMS {
+		x := new(exchange.Exchange, heap)
+		exchanges[i] = x
+		assert(exchange.init(x, .GET, {}, heap).kind == .None)
+		assert(exchange.respond(x, {status = 200, content_length = 2 * CHUNK}).kind == .None)
+		chunk, made := owned.copy_bounded(body, 2 * CHUNK, heap)
+		assert(made.kind == .None)
+		assert(exchange.submit(x, &chunk) == .Accepted)
+		assert(exchange.finish(x).kind == .None)
+		st := new(H2_Server_Stream, heap)
+		st.handle = handles[i]
+		st.exchange = x
+		st.head_sent = true
+		st.input.end = true
+		st.request.method = "GET"
+		streams[i] = st
+	}
+	s._requests = streams
+
+	first: [STREAMS]int
+	for &f in first {
+		f = -1
+	}
+	saw_all := false
+	for pass in 0 ..< 40 {
+		h2_server_outputs(s)
+		for st, i in streams {
+			if first[i] < 0 && st.sent > 0 {
+				first[i] = pass
+			}
+		}
+		ready := true
+		for f in first {
+			if f < 0 {
+				ready = false
+			}
+		}
+		if ready {
+			saw_all = true
+			for st, i in streams {
+				testing.expectf(t, st.sent <= i64(CHUNK), "stream %d sent %d before every stream had a frame", i, st.sent)
+			}
+			break
+		}
+		before := h2_output_frames(&s._driver.engine, streams)
+		for _ in 0 ..< 4 {
+			h2_pool_drain(&s._driver.engine, &peer, 9 + CHUNK)
+			if h2_output_frames(&s._driver.engine, streams) < before {
+				break
+			}
+		}
+	}
+	testing.expect(t, saw_all, "a stream never received its first frame")
+	log.infof("first frame on pass %v", first)
 }

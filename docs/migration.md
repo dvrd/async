@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.9.1`. The sections down to the `v0.9.1` heading landed after it, so a consumer moving its pin from `v0.9.1` to the next release needs those.
 
+### HTTP/2 responses share one send pool across the connection's streams
+
+The server facade takes each stream's next body chunk by walking its request slots from the first on every pass. The send pool holds `body_chunks` chunks (64 by default) and the stream limit is 100, so a pass filled the pool with the first streams. The chunk a written frame gave back went to those same streams, and a stream past the pool could wait out `response_timeout` with its HEADERS sent and no DATA, and be reset. A pass that finds the pool full resumes at that stream, so the freed chunk is offered to a stream that has not queued one. **Hosts check:** nothing.
+
 ### An idle HTTP/2 connection holds half the memory, and a TLS server no record buffer (plan 084)
 
 A behaviour change of the HTTP/2 engine (`shared:async/http/v2`) and the TLS server (`shared:async/tls`), which the facades and the unified server inherit. Additions in the engine: the `on_demand` parameter of `http2.owned_queue_init`, `http2.owned_queue_trim` and `http2.OWNED_QUEUE_FIRST_SLOTS`. Measured through the configured allocators at the server facade's defaults (`tests/e2e/async/http2_memory_test.odin`):

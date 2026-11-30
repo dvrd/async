@@ -200,6 +200,12 @@ H2_Server :: struct {
 	_user:        rawptr,
 	_requests:    []^H2_Server_Stream,
 	_cursor:      int,
+	// Where the next output pass starts. A stream whose DATA the send pool
+	// refused keeps it: the chunk a written frame gives back is offered there,
+	// not to the slots at the front, which would take it again. With more
+	// streams sending than body_chunks, those later streams would otherwise
+	// wait out response_timeout without a first DATA frame.
+	_output_cursor: int,
 	// h2_server_shutdown, from any thread: the first call's deadline, then
 	// the flag.
 	_shutdown_at:    i64,
@@ -3022,12 +3028,27 @@ h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // Moves each answered request's response into the engine, one frame per
 // stream at a time (Saba h2_request_output 1866-2023), and retires streams
 // whose deadline passed or whose response completed.
+//
+// The pass starts at _output_cursor. A DATA frame the send pool refuses
+// (Limit_Exceeded) ends scheduling for this pass and leaves the cursor on
+// that stream; deadlines are still checked for the rest. The next pass
+// offers that stream the chunk a written frame gives back. Starting over at
+// slot 0 lets the streams already queued refill it, and a stream past
+// body_chunks never gets its first DATA frame.
 @(private)
 h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	d := &s._driver
 	progress := false
+	count := len(s._requests)
+	if count == 0 {
+		return false
+	}
+	start := s._output_cursor % count
+	blocked := -1
 
-	for st in s._requests {
+	for i in 0 ..< count {
+		index := (start + i) % count
+		st := s._requests[index]
 		if st == nil || st.request.closed {
 			continue
 		}
@@ -3045,17 +3066,30 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			progress = true
 			continue
 		}
-		if h2_server_output(s, st) {
+		if blocked >= 0 {
+			continue
+		}
+		refused := false
+		if h2_server_output(s, st, &refused) {
 			progress = true
 		}
+		if refused {
+			blocked = index
+		}
 	}
+	s._output_cursor = blocked if blocked >= 0 else (start + 1) % count
 
 	return progress
 }
 
-// One step of one stream's response. True on progress.
+// One step of one stream's response. True on progress. refused is set when
+// DATA was not queued because the send pool is full: the caller stops
+// scheduling and resumes at this stream. A HEADERS refusal is not that. The
+// pool has no chunk free for anyone, so trying later slots in this pass
+// would only refuse them too, and the next pass would start at slot 0 and
+// hand the freed chunk back to a stream that already has one.
 @(private)
-h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
+h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -> bool {
 	d := &s._driver
 	output, ok := http2.connection_stream_output(&d.engine, st.handle)
 	if !ok {
@@ -3166,6 +3200,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			owned.destroy(&chunk)
 			if sent.kind == .Limit_Exceeded {
 				d.yield = true
+				refused^ = true
 				return false
 			}
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
@@ -3225,6 +3260,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 			owned.destroy(&empty)
 			if sent.kind == .Limit_Exceeded {
 				d.yield = true
+				refused^ = true
 				return false
 			}
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)

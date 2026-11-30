@@ -31,8 +31,10 @@ h2h_body: []u8
 // The server's response_timeout: zero, its default (H2_DEFAULT_RESPONSE_TIMEOUT,
 // 5 s), which resets a stream whose response has not moved for that long.
 // Under the address sanitizer the TLS run took 7 to 16 s on a loaded host,
-// and a stream served last waited past 5 s for its first DATA and was reset
-// with CANCEL; the bound is scaled there, not the assertions.
+// long enough for a stream to sit past 5 s between writes; the bound is
+// scaled there, not the assertions. The output pass resumes at the stream
+// the send pool refused, so that wait is no longer the first 64 streams
+// sending their whole bodies before a later stream's first DATA frame.
 H2H_RESPONSE_TIMEOUT :: 4 * async.H2_DEFAULT_RESPONSE_TIMEOUT when .Address in ODIN_SANITIZER_FLAGS else 0
 
 // The /gather requests waiting for the rest (one connection task uses it).
