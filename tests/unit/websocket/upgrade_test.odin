@@ -1,7 +1,167 @@
 package websocket
 
+import "core:encoding/base64"
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "shared:async/http"
+
+@(test)
+upgrade_accept_matches_rfc_example :: proc(t: ^testing.T) {
+	accept := upgrade_accept_encoded("dGhlIHNhbXBsZSBub25jZQ==")
+	testing.expect_value(t, string(accept[:]), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+@(test)
+upgrade_response_rejects :: proc(t: ^testing.T) {
+	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	accept := upgrade_accept(key)
+	accept_line := fmt.tprintf("Sec-WebSocket-Accept: %s\r\n", string(accept[:]))
+	STATUS :: "HTTP/1.1 101 Switching Protocols\r\n"
+	UPGRADE :: "Upgrade: websocket\r\n"
+	CONNECTION :: "Connection: Upgrade\r\n"
+	HEADERS :: STATUS + UPGRADE + CONNECTION
+
+	cases := [?]struct {response: string, expected: Upgrade_Error} {
+		{fmt.tprintf("%s%s\r\n", STATUS + CONNECTION, accept_line), .Missing_Upgrade},
+		{fmt.tprintf("%s%s\r\n", STATUS + UPGRADE, accept_line), .Missing_Connection},
+		{HEADERS + "\r\n", .Missing_Accept},
+		{HEADERS + "Sec-WebSocket-Accept: xxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n\r\n", .Invalid_Accept},
+		{fmt.tprintf("%s%s%s\r\n", HEADERS, accept_line, accept_line), .Duplicate_Accept},
+		{fmt.tprintf("%s%sSec-WebSocket-Extensions: permessage-deflate\r\n\r\n", HEADERS, accept_line), .Unsupported_Extensions},
+		{fmt.tprintf("%s%s\r\n", STATUS + UPGRADE + "Connection: keep-alive, Upgrade\r\n", accept_line), .None},
+	}
+	for row in cases {
+		_, consumed, err := upgrade_response_validate(transmute([]u8)row.response, key)
+		testing.expect_value(t, err, row.expected)
+		testing.expect_value(t, consumed, len(row.response) if row.expected == .None else 0)
+	}
+
+	protocols := [?]struct {protocol: string, expected: Upgrade_Error} {
+		{"chat", .None},
+		{"other", .Unoffered_Subprotocol},
+	}
+	for row in protocols {
+		response := fmt.tprintf("%s%sSec-WebSocket-Protocol: %s\r\n\r\n", HEADERS, accept_line, row.protocol)
+		parsed, consumed, err := upgrade_response_validate(transmute([]u8)response, key, []string{"chat"})
+		testing.expect_value(t, err, row.expected)
+		if row.expected == .None {
+			testing.expect_value(t, parsed.subprotocol, "chat")
+			testing.expect_value(t, consumed, len(response))
+		} else {
+			testing.expect_value(t, consumed, 0)
+		}
+	}
+}
+
+@(test)
+upgrade_request_rejects :: proc(t: ^testing.T) {
+	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	base := Upgrade_Options{host = "example.com", target = "/chat", origin = "https://example.com"}
+	valid := [?]struct {host, origin: string} {
+		{base.host, base.origin},
+		{base.host, ""},
+		{base.host, "null"},
+		{"[::1]", base.origin},
+	}
+	for row in valid {
+		options := base
+		options.host = row.host
+		options.origin = row.origin
+		dst: [256]u8
+		written, err := upgrade_request_encode(dst[:], options, key)
+		testing.expect_value(t, err, .None)
+		testing.expect(t, written > 0)
+		request := string(dst[:written])
+		testing.expect(t, strings.contains(request, fmt.tprintf("Host: %s\r\n", row.host)))
+		testing.expect(t, strings.contains(request, "GET /chat HTTP/1.1\r\n"))
+		testing.expect(t, strings.contains(request, "Sec-WebSocket-Version: 13\r\n"))
+		if row.origin == "" {
+			testing.expect(t, !strings.contains(request, "Origin:"))
+		} else {
+			testing.expect(t, strings.contains(request, fmt.tprintf("Origin: %s\r\n", row.origin)))
+		}
+	}
+
+	rejects := [?]struct {
+		options:  Upgrade_Options,
+		capacity: int,
+		expected: Upgrade_Error,
+	} {
+		{{"example.com:0", base.target, base.origin, nil}, 256, .Invalid_Host},
+		{{"bad host", base.target, base.origin, nil}, 256, .Invalid_Host},
+		{{base.host, "chat", base.origin, nil}, 256, .Invalid_Target},
+		{{base.host, "/%", base.origin, nil}, 256, .Invalid_Target},
+		{{base.host, base.target, "https://example.com/path", nil}, 256, .Invalid_Origin},
+		{{base.host, base.target, base.origin, []string{"chat", "chat"}}, 256, .Duplicate_Subprotocol},
+		{base, 8, .Destination_Undersized},
+	}
+	for row in rejects {
+		dst: [256]u8
+		for &b in dst {
+			b = 0xa5
+		}
+		before := dst
+		written, err := upgrade_request_encode(dst[:row.capacity], row.options, key)
+		testing.expect_value(t, err, row.expected)
+		testing.expect_value(t, written, 0)
+		testing.expect_value(t, dst, before)
+	}
+}
+
+@(test)
+upgrade_request_fields :: proc(t: ^testing.T) {
+	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	buf: [24]u8
+	encoded, enc_err := base64.encode_into_buf(buf[:], key[:])
+	testing.expect(t, enc_err == nil)
+	testing.expect_value(t, len(encoded), 24)
+	if len(encoded) != 24 {
+		return
+	}
+
+	key_string := string(encoded)
+	cases := [?]struct {
+		key, version, upgrade, connection: string,
+		expected: bool,
+	} {
+		{key_string, "13", "websocket", "Upgrade", true},
+		{key_string, "13", "WebSocket", "keep-alive, Upgrade", true},
+		{key_string, "13", "websocket, HTTP/1.1", "Upgrade", true},
+		{key_string, "13", "notwebsocket", "Upgrade", false},
+		{key_string, "13", "websocket", "upgrade\r", false},
+		{key_string, "13", "websocket", "upgrade, bad token", false},
+		{key_string, "13", "web\u017focket", "Upgrade", false},
+		{key_string, "8", "websocket", "Upgrade", false},
+		{key_string, "13", "websocket", "keep-alive", false},
+		{key_string, "13", "WS", "Upgrade", false},
+		{string(encoded[:4]), "13", "websocket", "Upgrade", false},
+	}
+	for row in cases {
+		valid := upgrade_request_fields_valid(row.key, row.version, row.upgrade, row.connection)
+		testing.expect_value(t, valid, row.expected)
+	}
+}
+
+@(test)
+ascii_classification :: proc(t: ^testing.T) {
+	testing.expect(t, is_alpha(u8('a')) && is_alpha(u8('Z')) && is_alpha(rune('m')))
+	testing.expect(t, !is_alpha(u8('0')) && !is_alpha(u8(' ')) && !is_alpha(u8(0xE9)))
+	testing.expect(t, !is_alpha(rune('é')) && !is_alpha(rune(0xE9)))
+
+	testing.expect(t, is_digit(u8('0')) && is_digit(u8('9')) && is_digit(rune('5')))
+	testing.expect(t, !is_digit(u8('a')) && !is_digit(rune('é')))
+
+	testing.expect(t, is_alphanumeric(u8('a')) && is_alphanumeric(u8('9')) && is_alphanumeric(rune('Z')))
+	testing.expect(t, !is_alphanumeric(u8('-')) && !is_alphanumeric(rune('é')))
+
+	testing.expect(t, is_hex_digit(u8('0')) && is_hex_digit(u8('a')) && is_hex_digit(u8('f')))
+	testing.expect(t, is_hex_digit(u8('A')) && is_hex_digit(u8('F')) && is_hex_digit(rune('b')))
+	testing.expect(t, !is_hex_digit(u8('g')) && !is_hex_digit(u8('G')) && !is_hex_digit(rune('é')))
+
+	testing.expect(t, is_ows(u8(' ')) && is_ows(u8('\t')))
+	testing.expect(t, !is_ows(u8('a')) && !is_ows(u8('\n')))
+}
 
 // The request of RFC 6455 section 1.3, with a subprotocol offer.
 @(private)
