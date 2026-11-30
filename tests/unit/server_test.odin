@@ -57,7 +57,7 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 @(test)
 server_config_refuses_fields_it_owns :: proc(t: ^testing.T) {
 	scope, created := budget_create_root({bytes = 1 << 20, streams = 4, jobs = 4})
-	testing.expect_value(t, created, Budget_Error.None)
+	testing.expect_value(t, created, Budget_Scope_Error.None)
 	defer budget_release_scope(&scope)
 	store := (^Credential_Store)(uintptr(8))
 	alpn := []string{ALPN_HTTP1}

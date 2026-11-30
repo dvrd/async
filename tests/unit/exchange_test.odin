@@ -30,7 +30,7 @@ chunk_from :: proc(slot: ^Slot, payload: string) -> owned.Chunk {
 	copy(slot.storage[:], payload)
 	storage := slot.storage[:len(payload)]
 	chunk, error := owned.take_custom(&storage, len(payload), release_slot, slot)
-	assert(error.kind == .None)
+	assert(error == nil)
 
 	return chunk
 }
@@ -81,7 +81,7 @@ asset_uses_real_v1_codec_after_request_arena_is_destroyed :: proc(t: ^testing.T)
 	testing.expect_value(t, exchange_respond(&item, {status = 200, headers = headers, content_length = 5}).kind, .None)
 	payload := []u8{'a', 's', 's', 'e', 't'}
 	chunk, copy_error := owned.copy_bounded(payload, 16, allocator)
-	testing.expect_value(t, copy_error.kind, .None)
+	testing.expect_value(t, copy_error, nil)
 	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
 	// Neither original response header table/strings nor request arena survives.
 	mem.dynamic_arena_destroy(&arena)
@@ -387,7 +387,7 @@ zero_payload_still_requires_explicit_final_use_release :: proc(t: ^testing.T) {
 	defer exchange_destroy(&item)
 	testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = 0}).kind, .None)
 	chunk, error := owned.allocate(0)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
 	testing.expect_value(t, exchange_retained_bytes(&item), 0)
 	testing.expect_value(t, exchange_complete(&item).kind, .Invalid_State)
@@ -439,7 +439,7 @@ oversized_chunk_is_refused_not_backpressured :: proc(t: ^testing.T) {
 	big := make([]u8, 64 * 1024 + 1)
 	defer delete(big)
 	chunk, error := owned.copy_bounded(big, len(big))
-	testing.expect(t, error.kind == .None)
+	testing.expect(t, error == nil)
 	defer owned.destroy(&chunk)
 	testing.expect_value(t, exchange_submit(&item, &chunk), Exchange_Submit_Result.Limit_Exceeded)
 }
@@ -466,7 +466,7 @@ budget_view :: proc(scope: budget.Scope) -> budget.Snapshot {
 metadata_cost :: proc() -> u64 {
 	queue, q := budget.allocation_cost(size_of(owned.Chunk), align_of(owned.Chunk))
 	leases, l := budget.allocation_cost(size_of(budget.Lease), align_of(budget.Lease))
-	assert(q.kind == .None && l.kind == .None)
+	assert(q == nil && l == nil)
 
 	return queue + leases
 }
@@ -484,7 +484,7 @@ managed_exchange :: proc(item: ^Exchange_Body, scope: budget.Scope, allocator: m
 
 plain_chunk :: proc(size: int) -> owned.Chunk {
 	chunk, error := owned.allocate(size, rt.heap_allocator())
-	assert(error.kind == .None)
+	assert(error == nil)
 	chunk.data = chunk.data[:1]
 	chunk.data[0] = 42
 
@@ -566,15 +566,15 @@ charged_rebind_is_exact_and_local_backpressure_preserves_the_source_scope :: pro
 	receiver, r := budget.create_child(root, {bytes = 100_000, streams = 1})
 	assert(r == .None)
 	from, f := budget.create(sender)
-	assert(f.kind == .None)
+	assert(f == nil)
 	into, i := budget.create(receiver)
-	assert(i.kind == .None)
+	assert(i == nil)
 	item: Exchange_Body
 	managed_exchange(&item, receiver, budget.allocator(into))
 	first, a := owned.allocate(64, budget.allocator(into))
-	assert(a.kind == .None)
+	assert(a == nil)
 	second, b := owned.allocate(64, budget.allocator(from))
-	assert(b.kind == .None)
+	assert(b == nil)
 	assert(exchange_submit(&item, &first) == .Accepted)
 	before := budget_view(root).used.bytes
 	testing.expect_value(t, exchange_submit(&item, &second), .Backpressure)
@@ -610,16 +610,16 @@ custom_reusable_backing_stays_charged_until_the_producer_physically_frees_it :: 
 	root, e := budget.create_root({bytes = 100_000, streams = 1})
 	assert(e == .None)
 	binding, created := budget.create(root)
-	assert(created.kind == .None)
+	assert(created == nil)
 	allocator := budget.allocator(binding)
 	item: Exchange_Body
 	managed_exchange(&item, root, allocator)
 	storage, allocated := budget.allocate(binding, 64)
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	producer := storage
 	state: Reusable
 	chunk, adopted := owned.take_custom(&storage, 1, return_reusable, &state)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	before := budget_view(root).used
 	testing.expect_value(t, exchange_submit(&item, &chunk), .Invalid)
 	testing.expect_value(
@@ -644,7 +644,7 @@ custom_reusable_backing_stays_charged_until_the_producer_physically_frees_it :: 
 header_budget_rejection_frees_partial_allocations_and_preserves_head_state :: proc(t: ^testing.T) {
 	headers, h := budget.allocation_cost(size_of(http.Header), align_of(http.Header))
 	strings, s := budget.allocation_cost(4, align_of(u8))
-	assert(h.kind == .None && s.kind == .None)
+	assert(h == nil && s == nil)
 	root, e := budget.create_root({bytes = metadata_cost() + headers + strings - 1, streams = 1})
 	assert(e == .None)
 	item: Exchange_Body
@@ -672,7 +672,7 @@ covered_arena_annotation_avoids_duplicate_backing_charge :: proc(t: ^testing.T) 
 	root, r := budget.create_root({bytes = 100_000, streams = 1}, allocator)
 	assert(r == .None)
 	binding, b := budget.create(root, {backing = allocator, metadata_allocator = allocator})
-	assert(b.kind == .None)
+	assert(b == nil)
 	storage_allocator := budget.allocator(binding)
 	item: Exchange_Body
 	managed_exchange(&item, root, storage_allocator)
@@ -685,7 +685,7 @@ covered_arena_annotation_avoids_duplicate_backing_charge :: proc(t: ^testing.T) 
 		out_band_size = 512,
 	)
 	chunk, allocated := owned.allocate(64, mem.dynamic_arena_allocator(&arena))
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	before := budget_view(root).used
 	assert(exchange_submit_backing(&item, &chunk, {allocator_scope = root}) == .Accepted)
 	testing.expect_value(t, budget_view(root).used, before)
@@ -715,7 +715,7 @@ uncovered_arena_chunk_rejects_without_consuming_owner_or_releasing_storage :: pr
 		out_band_size = 512,
 	)
 	chunk, allocated := owned.allocate(64, mem.dynamic_arena_allocator(&arena))
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	chunk.data[0] = 73
 	before := budget_view(root).used
 	testing.expect_value(t, exchange_submit(&item, &chunk), .Invalid)
@@ -736,7 +736,7 @@ sibling_arena_annotation_cannot_move_shared_backing_into_another_operation :: pr
 	destination, d := budget.create_child(root, {bytes = 100_000, streams = 1})
 	assert(d == .None)
 	binding, b := budget.create(source)
-	assert(b.kind == .None)
+	assert(b == nil)
 	allocator := budget.allocator(binding)
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(
@@ -747,7 +747,7 @@ sibling_arena_annotation_cannot_move_shared_backing_into_another_operation :: pr
 		out_band_size = 512,
 	)
 	chunk, allocated := owned.allocate(64, mem.dynamic_arena_allocator(&arena))
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	item: Exchange_Body
 	managed_exchange(&item, destination, rt.heap_allocator())
 	before := budget_view(root).used
@@ -791,7 +791,7 @@ normal_backing_admission_does_not_call_allocator_query_callbacks :: proc(t: ^tes
 	assert(r == .None)
 	state: Query_Poison
 	chunk, allocated := owned.allocate(64, {query_poison, &state})
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	// Compile and execute through the exact legacy two-argument procedure type.
@@ -833,7 +833,7 @@ external_physical_free_reentry_keeps_charge_through_callback_return :: proc(t: ^
 
 	storage := make([]u8, 64, rt.heap_allocator())
 	chunk, adopted := owned.take_custom(&storage, 1, physical_free, &state)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(exchange_submit_backing(&item, &chunk, {release_frees_storage = true}) == .Accepted)
 	testing.expect(t, chunk.release == nil && chunk.data == nil)
 	assert(exchange_release_body(&item))
@@ -896,13 +896,13 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 	destination, d := budget.create_child(root, {bytes = 100_000, streams = 1})
 	assert(d == .None)
 	binding, created := budget.create(root, {backing = allocator, metadata_allocator = allocator})
-	assert(created.kind == .None)
+	assert(created == nil)
 	bytes, allocated := budget.allocate(binding, 64)
-	assert(allocated.kind == .None)
-	assert(budget.rebind_allocation(budget.allocator(binding), raw_data(bytes), old).kind == .None)
+	assert(allocated == nil)
+	assert(budget.rebind_allocation(budget.allocator(binding), raw_data(bytes), old) == nil)
 	budget.release_scope(&old) // Allocation lease is now the old node's sole owner.
 	chunk, adopted := owned.take_slice(&bytes, budget.allocator(binding))
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	item := new(Exchange_Body, allocator)
 	managed_exchange(item, destination, allocator)
 	callback.item, callback.input, callback.armed = item, &chunk, true
@@ -924,9 +924,9 @@ foreign_root_rejection_preserves_allocation_owner_and_original_accounting :: pro
 	other, o := budget.create_root({bytes = 100_000})
 	assert(o == .None)
 	binding, created := budget.create(other)
-	assert(created.kind == .None)
+	assert(created == nil)
 	chunk, allocated := owned.allocate(64, budget.allocator(binding))
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	before := budget_view(other).used
@@ -977,7 +977,7 @@ backing_oom_is_distinct_from_budget_rejection_and_head_can_retry :: proc(t: ^tes
 	}
 
 	binding, b := budget.create(root, {backing = {reject_backing, &state}, metadata_allocator = allocator})
-	assert(b.kind == .None)
+	assert(b == nil)
 	item: Exchange_Body
 	assert(exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding)).kind == .None)
 	before := budget_view(root).used
@@ -1005,7 +1005,7 @@ failed_init_releases_stream_and_matching_binding_owners :: proc(t: ^testing.T) {
 	root, r := budget.create_root({streams = 1}, allocator)
 	assert(r == .None)
 	binding, b := budget.create(root, {backing = allocator, metadata_allocator = allocator})
-	assert(b.kind == .None)
+	assert(b == nil)
 	item: Exchange_Body
 	error := exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, budget.allocator(binding))
 	testing.expect_value(t, error.kind, .Budget_Rejected)
@@ -1022,17 +1022,17 @@ managed_empty_chunk_needs_no_backing_charge_and_keeps_normal_queue_semantics :: 
 	root, r := budget.create_root({bytes = 100_000, streams = 1})
 	assert(r == .None)
 	binding, b := budget.create(root)
-	assert(b.kind == .None)
+	assert(b == nil)
 	item: Exchange_Body
 	managed_exchange(&item, root, rt.heap_allocator())
 	chunk, allocated := owned.allocate(0, budget.allocator(binding))
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	budget.binding_release(&binding) // Empty owner retains no allocation/header references.
 	before := budget_view(root).used
 	live_binding, live := budget.create(root)
-	assert(live.kind == .None)
+	assert(live == nil)
 	truncated, allocated_live := owned.allocate(64, budget.allocator(live_binding))
-	assert(allocated_live.kind == .None)
+	assert(allocated_live == nil)
 	whole := truncated.storage
 	truncated.data, truncated.storage = truncated.data[:0], truncated.storage[:0]
 	testing.expect_value(t, exchange_submit(&item, &truncated), .Invalid)
@@ -1081,7 +1081,7 @@ managed_cancel_failure_and_length_mismatch_release_retained_bytes_and_stream :: 
 		assert(exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, allocator).kind == .None)
 		assert(exchange_respond(&item, {status = 200, content_length = 2}).kind == .None)
 		chunk, allocated := owned.allocate(64, allocator)
-		assert(allocated.kind == .None)
+		assert(allocated == nil)
 		chunk.data = chunk.data[:1]
 		assert(exchange_submit(&item, &chunk) == .Accepted)
 

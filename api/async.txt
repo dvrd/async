@@ -22,6 +22,7 @@ Budget_Error	alias	budget.Error
 Budget_Lease	alias	budget.Lease
 Budget_Limits	alias	budget.Limits
 Budget_Scope	alias	budget.Scope
+Budget_Scope_Error	alias	budget.Scope_Error
 Budget_Snapshot	alias	budget.Snapshot
 CLIENT_DEFAULT_CONNECTIONS	const	6
 CLIENT_DEFAULT_DIAL_TIMEOUT	const	10 * time.Second
@@ -177,6 +178,7 @@ Offload_Work	struct	struct
 Offload_Work_Context	struct	struct
 Owned_Chunk	alias	owned_api.Chunk
 Owned_Error	alias	owned_api.Error
+Owned_General_Error	alias	owned_api.General_Error
 Peer_Identity	alias	tls_api.Peer_Identity
 Protocol	enum	enum
 QUIC_Reset_Config	alias	quic_api.Reset_Config
@@ -361,7 +363,7 @@ dial_wait	proc	proc(s: ^Stream) -> Error
 dns_results	alias	rt.dns_results
 error_from_net	proc	proc(e: net.Network_Error) -> Error
 error_from_tls	proc	proc(e: TLS_Error) -> Error
-exchange_admission_error	proc	proc(item: ^Exchange_Body) -> budget.Error
+exchange_admission_error	proc	proc(item: ^Exchange_Body) -> budget.Scope_Error
 exchange_body	proc	proc(exchange: ^Exchange_Body) -> ([]u8, bool)
 exchange_cancel	proc	proc(exchange: ^Exchange_Body) -> bool
 exchange_complete	proc	proc(exchange: ^Exchange_Body) -> Exchange_Error

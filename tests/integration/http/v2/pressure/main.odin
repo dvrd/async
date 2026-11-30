@@ -371,7 +371,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	}
 
 	oversized, oe := owned.take_custom(&rejected_storage, 8, rejected_release, &release_record)
-	assert(oe.kind == .None)
+	assert(oe == nil)
 	oversized.data = oversized.storage[5:13]
 	original := oversized // Borrowed descriptor snapshot; it is never destroyed as an owner.
 	original_bytes: [128]u8
@@ -403,7 +403,7 @@ mixed_pressure :: proc(a: mem.Allocator) -> (int, int, u64) {
 	owned.destroy(&oversized)
 	assert(release_record.calls == 1)
 	body, be := owned.allocate(16, a)
-	assert(be.kind == .None)
+	assert(be == nil)
 	body.data = body.data[:8]
 	expected := [8]u8{'p', 'r', 'e', 's', 's', 'u', 'r', 'e'}
 	copy(body.data, expected[:])

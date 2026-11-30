@@ -95,9 +95,9 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	cost: budget.Cost = Budget_Cost{}
 	lease: budget.Lease = Budget_Lease{}
 	snapshot: budget.Snapshot = Budget_Snapshot{}
-	failure: budget.Error = Budget_Error.None
+	failure: budget.Scope_Error = Budget_Scope_Error.None
 	binding: budget.Binding = Budget_Binding{}
-	allocation: budget.Allocator_Error = Budget_Allocator_Error{}
+	allocation: budget.Error = Budget_Error{}
 	tree: budget.Scope_Tree = Scope_Tree{}
 	_, _, _, _, _, _, _, _ = limits, cost, lease, snapshot, failure, binding, allocation, tree
 	testing.expect(t, BUDGET_MAX_DEPTH == budget.MAX_DEPTH)

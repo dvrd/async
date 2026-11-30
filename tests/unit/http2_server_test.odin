@@ -68,7 +68,7 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 @(test)
 h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
 	scope, error := budget.create_root({bytes = 1 << 30, streams = 10, jobs = 1})
-	testing.expect_value(t, error, budget.Error.None)
+	testing.expect_value(t, error, budget.Scope_Error.None)
 	defer budget.release_scope(&scope)
 
 	_, limits, valid := h2_server_config_resolve({scope = scope})
@@ -79,7 +79,7 @@ h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
 
 	// A scope that allows more streams than the limits keeps the limits'.
 	wide, wide_error := budget.create_root({bytes = 1 << 30, streams = 1000, jobs = 1})
-	testing.expect_value(t, wide_error, budget.Error.None)
+	testing.expect_value(t, wide_error, budget.Scope_Error.None)
 	defer budget.release_scope(&wide)
 	_, kept, kept_valid := h2_server_config_resolve({scope = wide})
 	testing.expect(t, kept_valid)
@@ -639,7 +639,7 @@ h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_
 				continue
 			}
 			chunk, made := owned.copy_bounded(data[:], CHUNK, heap)
-			assert(made.kind == .None)
+			assert(made == nil)
 			sent := http2.connection_send_data(&c, handles[i], &chunk, left[i] == 1)
 			if sent.kind == .Limit_Exceeded {
 				owned.destroy(&chunk)
@@ -851,7 +851,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		assert(exchange_init(x, .GET, {}, heap).kind == .None)
 		assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}).kind == .None)
 		chunk, made := owned.copy_bounded(body, 2 * CHUNK, heap)
-		assert(made.kind == .None)
+		assert(made == nil)
 		assert(exchange_submit(x, &chunk) == .Accepted)
 		assert(exchange_finish(x).kind == .None)
 		st := new(H2_Server_Stream, heap)
@@ -939,7 +939,7 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 		assert(created == .None)
 		defer budget.release_scope(&scope)
 		binding, bound := budget.create(scope)
-		assert(bound.kind == .None)
+		assert(bound == nil)
 		defer budget.binding_release(&binding)
 
 		s: H2_Server

@@ -443,7 +443,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_exchange_init(w, &q.x).kind == .None)
 		assert(async.exchange_respond(&q.x, {status = 200, content_length = 100}).kind == .None)
 		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
-		assert(copied.kind == .None)
+		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
 		assert(async.response_send(w, &q.x).kind == .None)
 		q.answered = true
@@ -452,7 +452,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_exchange_init(w, &q.x).kind == .None)
 		assert(async.exchange_respond(&q.x, {status = 200, content_length = i64(len(body))}).kind == .None)
 		chunk, copied := async.owned_copy_bounded(transmute([]u8)body, len(body))
-		assert(copied.kind == .None)
+		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
 		assert(async.response_send(w, &q.x).kind == .None)
 		app.trailer_error[protocol] = async.response_trailers(w, {{"x-checksum", "abc"}}).kind
@@ -519,7 +519,7 @@ us_answer :: proc(w: ^async.Server_Response, q: ^US_Req, status: int, body: []u8
 	assert(async.exchange_respond(&q.x, {status = status, content_length = i64(len(body))}).kind == .None)
 	if len(body) > 0 {
 		chunk, copied := async.owned_copy_bounded(body, len(body))
-		assert(copied.kind == .None)
+		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
 	}
 	assert(async.exchange_finish(&q.x).kind == .None)
@@ -1258,7 +1258,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
 	defer mem.tracking_allocator_destroy(&tracking)
 	scope, created := async.budget_create_root({bytes = 256 << 20, streams = 64, jobs = 64})
-	testing.expect_value(t, created, async.Budget_Error.None)
+	testing.expect_value(t, created, async.Budget_Scope_Error.None)
 	defer async.budget_release_scope(&scope)
 
 	r: async.Runtime

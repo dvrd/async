@@ -265,7 +265,7 @@ sv_starve :: proc(t: ^testing.T, k: Sv_Case) {
 	}
 	if k.own_data {
 		chunk, failure := owned.allocate(5, rt.heap_allocator())
-		assert(failure.kind == .None)
+		assert(failure == nil)
 		assert(connection_send_data(&s.c, s.stream[1], &chunk, false).kind == .None)
 	}
 
@@ -516,7 +516,7 @@ h2_related_output_ownership :: proc(t: ^testing.T) {
 		}
 
 		chunk, created := owned.take_custom(&storage, 17, foundation_wire_dispose, &d)
-		assert(created.kind == .None)
+		assert(created == nil)
 		lease, previous, admitted := owned_chunk_admit(root, &chunk, {release_frees_storage = true})
 		assert(admitted.kind == .None && previous == {})
 		backing := Owned_Buffer{chunk, lease}
@@ -745,7 +745,7 @@ owned_send_fixture :: proc(n: int) -> (owned.Chunk, bool) {
 		b = 'a'
 	}
 
-	return chunk, error.kind == .None
+	return chunk, error == nil
 }
 
 Test_Send_Tape :: struct {
@@ -1050,11 +1050,11 @@ h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
 	releases := 0
 	whole, prefix := buffer[:], buffer[:4]
 	long_chunk, long_made := owned.take_custom(&whole, 8, test_send_count_release, &releases)
-	assert(long_made.kind == .None)
+	assert(long_made == nil)
 	assert(connection_send_data(&c, second, &long_chunk, true).kind == .None)
 	assert(connection_flush(&c, 1 << 20).error.kind == .None)
 	short_chunk, short_made := owned.take_custom(&prefix, 4, test_send_count_release, &releases)
-	assert(short_made.kind == .None)
+	assert(short_made == nil)
 	assert(connection_send_data(&c, first, &short_chunk, true).kind == .None)
 	assert(connection_flush(&c, 1 << 20).error.kind == .None)
 	testing.expect_value(t, releases, 0)
@@ -1196,11 +1196,11 @@ h2_send_aggregate_body :: proc(t: ^testing.T) {
 	assert(error2.kind == .None)
 	test_send_output(t, &c, &tape)
 	one, allocation := owned.allocate(80, allocator)
-	assert(allocation.kind == .None)
+	assert(allocation == nil)
 	one.data = one.data[:3]
 	copy(one.data, []u8{'a', 'b', 'c'})
 	two, allocation2 := owned.allocate(80, allocator)
-	assert(allocation2.kind == .None)
+	assert(allocation2 == nil)
 	two.data = two.data[:3]
 	copy(two.data, []u8{'d', 'e', 'f'})
 	assert(connection_send_data(&c, first, &one, true).kind == .None)
@@ -1219,7 +1219,7 @@ h2_send_aggregate_body :: proc(t: ^testing.T) {
 	testing.expect(t, valid && retained.retained_chunks == 0 && retained.retained_bytes == 0)
 	// Rejection did not end the second message or consume its length accounting.
 	retry, allocation3 := owned.copy_bounded([]u8{'d', 'e', 'f'}, 3, allocator)
-	assert(allocation3.kind == .None)
+	assert(allocation3 == nil)
 	assert(connection_send_data(&c, second, &retry, true).kind == .None)
 	test_send_drain(t, &c, &tape)
 	testing.expect_value(t, test_send_data_bytes(&tape, first.stream_id), 3)
@@ -1255,7 +1255,7 @@ h2_send_physical_callback :: proc(t: ^testing.T) {
 	}
 
 	source, created := owned.take_custom(&storage, 3, test_send_release_connection, &probe)
-	assert(created.kind == .None)
+	assert(created == nil)
 	assert(connection_send_data(c, stream, &source, true, {release_frees_storage = true}).kind == .None)
 	// The final frame sends its payload from the source, so the source lives
 	// until the frame is written. Its disposal, in the advance that writes the
@@ -1301,7 +1301,7 @@ h2_send_server_sequences :: proc(t: ^testing.T) {
 	assert(connection_send_headers(&c, stream, final[:], false).kind == .None)
 	test_send_output(t, &c, &tape)
 	source, allocation := owned.copy_bounded([]u8{'a', 'b', 'c'}, 3, rt.heap_allocator())
-	assert(allocation.kind == .None)
+	assert(allocation == nil)
 	assert(connection_send_data(&c, stream, &source, false).kind == .None)
 	testing.expect(t, connection_send_trailers(&c, stream, trailer[:]).kind != .None)
 	test_send_drain(t, &c, &tape)
@@ -1348,7 +1348,7 @@ h2_send_reset_retention :: proc(t: ^testing.T) {
 	tape: Test_Send_Tape
 	test_send_output(t, &c, &tape)
 	source, allocated := owned.allocate(80, allocator)
-	assert(allocated.kind == .None)
+	assert(allocated == nil)
 	source.data = source.data[:3]
 	assert(connection_send_data(&c, stream, &source, true).kind == .None)
 	wire: Test_Receive_Wire
@@ -1388,7 +1388,7 @@ h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 		tape: Test_Send_Tape
 		test_send_output(t, &c, &tape)
 		queued, allocation := owned.copy_bounded([]u8{'a', 'b', 'c'}, 3, rt.heap_allocator())
-		assert(allocation.kind == .None)
+		assert(allocation == nil)
 		assert(connection_send_data(&c, stream, &queued, false).kind == .None)
 		wire: Test_Receive_Wire
 		test_receive_frame(&wire, 7, 0, 0, []u8{0, 0, 0, cutoff, 0, 0, 0, 0})
@@ -1397,7 +1397,7 @@ h2_send_goaway_cutoff :: proc(t: ^testing.T) {
 		assert(received.error.kind == .None && capture.goaways == 1 && capture.last_cutoff == u32(cutoff))
 		// Both operations are otherwise valid in accepted-order message state.
 		ending, empty := owned.allocate(0, rt.heap_allocator())
-		assert(empty.kind == .None)
+		assert(empty == nil)
 		denied := connection_send_data(&c, stream, &ending, true)
 
 		if cutoff == 0 {

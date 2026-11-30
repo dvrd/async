@@ -12,22 +12,22 @@ import "budget"
 @(test)
 budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget_failure(.None).kind, Error_Kind.None)
-	for refusal in ([]budget.Error{.Limit_Exceeded, .Closed, .Depth_Exceeded, .Overflow}) {
+	for refusal in ([]budget.Scope_Error{.Limit_Exceeded, .Closed, .Depth_Exceeded, .Overflow}) {
 		testing.expect_value(t, budget_failure(refusal).kind, Error_Kind.Capacity)
 	}
-	for misuse in ([]budget.Error{.Invalid_Config, .Invalid_Handle, .Foreign_Root}) {
+	for misuse in ([]budget.Scope_Error{.Invalid_Config, .Invalid_Handle, .Foreign_Root}) {
 		testing.expect_value(t, budget_failure(misuse).kind, Error_Kind.Invalid_Config)
 	}
 	testing.expect_value(t, budget_failure(.Allocation_Failed), Error{kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory})
 
-	testing.expect_value(t, budget_allocator_failure({kind = .Budget_Rejected, budget = .Limit_Exceeded}).kind, Error_Kind.Capacity)
+	testing.expect_value(t, budget_allocator_failure(budget.Scope_Error.Limit_Exceeded).kind, Error_Kind.Capacity)
 	testing.expect_value(
 		t,
-		budget_allocator_failure({kind = .Backing_Failed, allocation = .Mode_Not_Implemented}),
+		budget_allocator_failure(mem.Allocator_Error.Mode_Not_Implemented),
 		Error{kind = .Allocation_Failed, allocation_cause = .Mode_Not_Implemented},
 	)
-	testing.expect_value(t, budget_allocator_failure({kind = .Invalid_Handle}).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, budget_allocator_failure({kind = .Unsupported_Mode}).kind, Error_Kind.Unsupported)
+	testing.expect_value(t, budget_allocator_failure(budget.Allocator_Error.Invalid_Handle).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, budget_allocator_failure(.Unsupported_Mode).kind, Error_Kind.Unsupported)
 
 	testing.expect_value(t, protocol_failed(), Error{kind = .Network_Error, network_cause = net.Connection_Error.Protocol_Failed})
 	testing.expect_value(t, internal_fault(), Error{kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Operation})
@@ -39,10 +39,10 @@ budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 @(test)
 allocation_failure_tells_a_refusal_from_out_of_memory :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 64})
-	testing.expect_value(t, created, budget.Error.None)
+	testing.expect_value(t, created, budget.Scope_Error.None)
 	defer budget.release_scope(&scope)
 	binding, bound := budget.create(scope)
-	testing.expect_value(t, bound.kind, budget.Allocator_Error_Kind.None)
+	testing.expect_value(t, bound, nil)
 	defer budget.binding_release(&binding)
 	allocator := budget.allocator(binding)
 
@@ -61,10 +61,10 @@ allocation_failure_tells_a_refusal_from_out_of_memory :: proc(t: ^testing.T) {
 @(test)
 allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 64})
-	testing.expect_value(t, created, budget.Error.None)
+	testing.expect_value(t, created, budget.Scope_Error.None)
 	defer budget.release_scope(&scope)
 	binding, bound := budget.create(scope)
-	testing.expect_value(t, bound.kind, budget.Allocator_Error_Kind.None)
+	testing.expect_value(t, bound, nil)
 	defer budget.binding_release(&binding)
 	allocator := budget.allocator(binding)
 
@@ -73,20 +73,20 @@ allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect(t, data == nil && cause != nil, "the budget refused")
 	error, refusal := allocation_failure_budget(allocator, cause, before)
 	testing.expect_value(t, error.kind, Error_Kind.Capacity)
-	testing.expect_value(t, refusal, budget.Error.Limit_Exceeded)
+	testing.expect_value(t, refusal, budget.Scope_Error.Limit_Exceeded)
 
-	testing.expect_value(t, budget.close(scope), budget.Error.None)
+	testing.expect_value(t, budget.close(scope), budget.Scope_Error.None)
 	before = budget_rejections(allocator)
 	data, cause = make([]u8, 8, allocator)
 	testing.expect(t, data == nil && cause != nil, "the closed scope refused")
 	error, refusal = allocation_failure_budget(allocator, cause, before)
 	testing.expect_value(t, error.kind, Error_Kind.Capacity)
-	testing.expect_value(t, refusal, budget.Error.Closed)
+	testing.expect_value(t, refusal, budget.Scope_Error.Closed)
 
 	// No refusal since before: out of memory, and no budget reason.
 	error, refusal = allocation_failure_budget(allocator, .Out_Of_Memory, budget_rejections(allocator))
 	testing.expect_value(t, error, Error{kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory})
-	testing.expect_value(t, refusal, budget.Error.None)
+	testing.expect_value(t, refusal, budget.Scope_Error.None)
 }
 
 // What wrong_task_probe saw while a test observed it.

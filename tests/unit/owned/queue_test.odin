@@ -14,14 +14,14 @@ pooled :: proc(slot: ^Pool_Slot, payload: string, retained := 16) -> Chunk {
 	copy(slot.bytes[:], payload)
 	storage := slot.bytes[:retained]
 	chunk, error := take_custom(&storage, len(payload), return_slot, slot)
-	assert(error.kind == .None && storage == nil)
+	assert(error == nil && storage == nil)
 	return chunk
 }
 
 @(test)
 whole_chunk_backpressure_and_delayed_release :: proc(t: ^testing.T) {
 	queue: Queue
-	testing.expect_value(t, queue_init(&queue, 2, 16).kind, .None)
+	testing.expect_value(t, queue_init(&queue, 2, 16), nil)
 	defer queue_destroy(&queue)
 	first, second: Pool_Slot
 	chunk := pooled(&first, "body")
@@ -58,7 +58,7 @@ whole_chunk_backpressure_and_delayed_release :: proc(t: ^testing.T) {
 @(test)
 zero_byte_chunks_still_consume_slots_and_cancel_once :: proc(t: ^testing.T) {
 	queue: Queue
-	testing.expect_value(t, queue_init(&queue, 2, 0).kind, .None)
+	testing.expect_value(t, queue_init(&queue, 2, 0), nil)
 	defer queue_destroy(&queue)
 	a, b, c: Pool_Slot
 	first := pooled(&a, "", 0)
@@ -88,7 +88,7 @@ zero_byte_chunks_still_consume_slots_and_cancel_once :: proc(t: ^testing.T) {
 @(test)
 fifo_wrap_and_byte_admission_are_independent :: proc(t: ^testing.T) {
 	queue: Queue
-	testing.expect_value(t, queue_init(&queue, 2, 2).kind, .None)
+	testing.expect_value(t, queue_init(&queue, 2, 2), nil)
 	defer queue_destroy(&queue)
 	a, b, c: Pool_Slot
 	first := pooled(&a, "a", 1)
@@ -120,7 +120,7 @@ negative_slice_lengths_cannot_be_valid_or_consume_queue_credit :: proc(t: ^testi
 		before := source
 		testing.expect(t, !valid(&source))
 		queue: Queue
-		assert(queue_init(&queue, 1, 16).kind == .None)
+		assert(queue_init(&queue, 1, 16) == nil)
 		status := queue_submit(&queue, &source)
 		testing.expect_value(t, status, .Invalid)
 		testing.expect(t, raw_data(source.data) == raw_data(before.data) && len(source.data) == len(before.data))

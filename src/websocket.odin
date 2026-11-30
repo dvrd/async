@@ -134,7 +134,7 @@ WS_Close :: struct {
 	// 8): of a peer's message that ended the session with 1009 and .Capacity,
 	// or of a ws_session_message_send that returned .Capacity (the session
 	// goes on). .None when the budget refused nothing.
-	budget:    Budget_Error,
+	budget:    Budget_Scope_Error,
 }
 
 // The application's callbacks, called from ws_session_resume (or
@@ -372,7 +372,7 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config
 	}
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
-		if error.kind != .None {
+		if error != nil {
 			return budget_allocator_failure(error)
 		}
 		candidate._binding = binding

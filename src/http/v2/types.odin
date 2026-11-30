@@ -101,7 +101,7 @@ Error :: struct {
 	code:       Error_Code,
 	stream_id:  u32,
 	allocation: mem.Allocator_Error,
-	budget:     budget.Error,
+	budget:     budget.Scope_Error,
 }
 Status :: enum u8 {
 	Ready,

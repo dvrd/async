@@ -81,7 +81,7 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	x._reuse = true
 	h1_exchange_refused(x, .Limit_Exceeded)
 	h1_exchange_refused(x, .Closed)
-	testing.expect_value(t, x._budget_failure, budget.Error.Limit_Exceeded)
+	testing.expect_value(t, x._budget_failure, budget.Scope_Error.Limit_Exceeded)
 	first := h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
 	testing.expect_value(t, first.kind, Error_Kind.Capacity)
 	again := h1_exchange_fail(x, {kind = .Peer_Closed}, {kind = .IO_Failed})
@@ -91,7 +91,7 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	failure := h1_exchange_failure(x)
 	testing.expect_value(t, failure.error.kind, Error_Kind.Capacity)
 	testing.expect_value(t, failure.http.kind, http.Error_Kind.Body_Oversized)
-	testing.expect_value(t, failure.budget, budget.Error.Limit_Exceeded)
+	testing.expect_value(t, failure.budget, budget.Scope_Error.Limit_Exceeded)
 
 	// A refusal after the failure is not recorded.
 	y := new(H1_Exchange)
@@ -100,7 +100,7 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	h1_exchange_cancel(y)
 	h1_exchange_refused(y, .Closed)
 	testing.expect_value(t, h1_exchange_failure(y).error.kind, Error_Kind.Cancelled)
-	testing.expect_value(t, h1_exchange_failure(y).budget, budget.Error.None)
+	testing.expect_value(t, h1_exchange_failure(y).budget, budget.Scope_Error.None)
 
 	// A nil or unbegun exchange reports no failure, and a cancel leaves it as it was.
 	testing.expect_value(t, h1_exchange_failure(nil), H1_Failure{})

@@ -83,7 +83,7 @@ H1_Failure :: struct {
 	// Content_Decoding_Failed).
 	decode: Coding_Decode_Error,
 	// The budget's refusal when error is a .Capacity it caused.
-	budget: Budget_Error,
+	budget: Budget_Scope_Error,
 }
 
 // One exchange. Never copy or move it after h1_exchange_begin.
@@ -146,7 +146,7 @@ H1_Exchange :: struct {
 	_error:             Error,
 	_failure:           http.Error,
 	_decode_failure:    Coding_Decode_Error,
-	_budget_failure:    budget.Error,
+	_budget_failure:    budget.Scope_Error,
 }
 
 // Bytes of coded body read from the wire per decoder step.
@@ -243,10 +243,10 @@ h1_exchange_begin :: proc(
 	}
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
-		if error.kind != .None {
+		if error != nil {
 			x^ = {
 				_error          = budget_allocator_failure(error),
-				_budget_failure = error.budget,
+				_budget_failure = error.(budget.Scope_Error) or_else .None,
 			}
 			return x._error
 		}
@@ -1277,7 +1277,7 @@ h1_exchange_body_end :: proc(x: ^H1_Exchange) {
 // Keeps the budget's reason for the exchange's first failure, if it is the
 // one a refusal ends it with (H1_Failure.budget).
 @(private)
-h1_exchange_refused :: proc(x: ^H1_Exchange, refusal: budget.Error) {
+h1_exchange_refused :: proc(x: ^H1_Exchange, refusal: budget.Scope_Error) {
 	if x._error.kind == .None && x._budget_failure == .None {
 		x._budget_failure = refusal
 	}

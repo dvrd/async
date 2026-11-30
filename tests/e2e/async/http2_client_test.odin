@@ -1154,7 +1154,7 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 		}
 		chunk, error := owned.copy_bounded(encoded, len(encoded), q.allocator)
 		delete(encoded, q.allocator)
-		if error.kind != .None || async.exchange_submit(&q.x, &chunk) != .Accepted {
+		if error != nil || async.exchange_submit(&q.x, &chunk) != .Accepted {
 			owned.destroy(&chunk)
 			return .Done
 		}

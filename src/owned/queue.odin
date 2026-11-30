@@ -17,11 +17,11 @@ Submit_Result :: enum {Accepted, Backpressure, Closed, Invalid}
 queue_init :: proc(queue: ^Queue, capacity, byte_limit: int, allocator := context.allocator) -> Error {
 	if queue == nil || len(queue.slots) != 0 || capacity < 1 ||
 	   capacity > max(int) / size_of(Chunk) || byte_limit < 0 || allocator.procedure == nil {
-		return {kind=.Invalid_Input}
+		return .Invalid_Input
 	}
 	slots, allocation_error := make([]Chunk, capacity, allocator)
-	if allocation_error != nil {return {kind=.Allocation_Failed, allocation=allocation_error}}
-	if raw_data(slots) == nil {return {kind=.Allocation_Failed, allocation=.Out_Of_Memory}}
+	if allocation_error != nil {return allocation_error}
+	if raw_data(slots) == nil {return .Out_Of_Memory}
 	queue^ = {slots=slots, byte_limit=byte_limit, allocator=allocator}
 	return {}
 }

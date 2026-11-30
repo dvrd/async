@@ -160,7 +160,7 @@ Credential_Error :: tls_api.Credential_Error
 
 // budget/scope.odin
 Budget_Scope :: budget.Scope
-Budget_Error :: budget.Error
+Budget_Scope_Error :: budget.Scope_Error
 Budget_Lease :: budget.Lease
 Budget_Limits :: budget.Limits
 Budget_Cost :: budget.Cost
@@ -184,6 +184,7 @@ budget_managed :: budget.managed
 
 // budget/allocator.odin
 Budget_Binding :: budget.Binding
+Budget_Error :: budget.Error
 Budget_Allocator_Error :: budget.Allocator_Error
 budget_allocate :: budget.allocate
 budget_allocation_info :: budget.allocation_info
@@ -212,6 +213,7 @@ scope_tree_close :: budget.scope_tree_close
 // owned/chunk.odin
 Owned_Chunk :: owned_api.Chunk
 Owned_Error :: owned_api.Error
+Owned_General_Error :: owned_api.General_Error
 owned_allocate :: owned_api.allocate
 owned_copy_bounded :: owned_api.copy_bounded
 owned_destroy :: owned_api.destroy

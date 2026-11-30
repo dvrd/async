@@ -455,7 +455,7 @@ h2_resource_managed_allocator_without_scope :: proc(t: ^testing.T) {
 	root, e := budget.create_root({bytes = 100000})
 	assert(e == .None)
 	binding, created := budget.create(root)
-	assert(created.kind == .None)
+	assert(created == nil)
 	owner: Resources
 	testing.expect_value(t, resources_init(&owner, {}, budget.allocator(binding)).kind, .None)
 	budget.binding_release(&binding)

@@ -147,7 +147,7 @@ Client_Failure :: struct {
 	h3:       H3_Failure,
 	tls:      TLS_Error,
 	// The budget's refusal when error is a .Capacity it caused.
-	budget:   Budget_Error,
+	budget:   Budget_Scope_Error,
 }
 
 // One request and its response on a Client. Zero it before

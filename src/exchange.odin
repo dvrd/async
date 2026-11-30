@@ -28,7 +28,7 @@ Exchange_Error :: struct {
 	kind:       Exchange_Error_Kind,
 	protocol:   http.Error,
 	allocation: mem.Allocator_Error,
-	budget:     budget.Error,
+	budget:     budget.Scope_Error,
 }
 Exchange_Submit_Result :: enum {
 	Accepted,
@@ -75,7 +75,7 @@ Exchange_Body :: struct {
 	_tree:            budget.Scope_Tree,
 	_stream:          budget.Lease,
 	_charges:         []budget.Lease,
-	_admission_error: budget.Error,
+	_admission_error: budget.Scope_Error,
 }
 
 exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exchange_Config = {}, allocator := context.allocator) -> Exchange_Error {
@@ -498,7 +498,7 @@ exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Exchange_Error {
 	// A managed allocator must already charge a scope covering the exchange's;
 	// any other allocator gets a Binding on the exchange's scope.
 	allocator, allocation := budget.scope_tree_adopt_operation(&item._tree, item._config.scope, item._allocator)
-	if allocation.kind != .None {
+	if allocation != nil {
 		return exchange_resource_error(allocation)
 	}
 	item._allocator = allocator
@@ -514,7 +514,7 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 
 	// A managed allocator reports the scope's refusal rather than Out_Of_Memory.
 	bytes, error := budget.allocate_pinned(item._allocator, count * size_of(T), align_of(T))
-	if error.kind != .None {
+	if error != nil {
 		return nil, exchange_resource_error(error)
 	}
 
@@ -522,19 +522,30 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 }
 
 @(private)
-exchange_resource_error :: proc(error: budget.Allocator_Error) -> Exchange_Error {
-	if error.kind == .Budget_Rejected {
-		return {kind = .Budget_Rejected, budget = error.budget}
-	}
-	if error.kind == .Overflow {
-		return {kind = .Budget_Rejected, budget = .Overflow}
+exchange_resource_error :: proc(error: budget.Error) -> Exchange_Error {
+	switch cause in error {
+	case budget.Scope_Error:
+		// A scope the caller configured wrongly is not a refusal, nor is the
+		// scope's own allocation.
+		#partial switch cause {
+		case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
+			return {kind = .Invalid_Config}
+		case .Allocation_Failed:
+			return {kind = .Allocation_Failed}
+		}
+		return {kind = .Budget_Rejected, budget = cause}
+	case mem.Allocator_Error:
+		return {kind = .Allocation_Failed, allocation = cause}
+	case budget.Allocator_Error:
+		#partial switch cause {
+		case .Overflow:
+			return {kind = .Budget_Rejected, budget = .Overflow}
+		case .Invalid_Config, .Invalid_Argument, .Invalid_Handle:
+			return {kind = .Invalid_Config}
+		}
 	}
 
-	if error.kind == .Invalid_Config || error.kind == .Invalid_Argument || error.kind == .Invalid_Handle {
-		return {kind = .Invalid_Config}
-	}
-
-	return {kind = .Allocation_Failed, allocation = error.allocation}
+	return {kind = .Allocation_Failed}
 }
 
 @(private)
@@ -569,7 +580,7 @@ exchange_admit_backing :: proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backin
 }
 
 // Last scope rejection; local payload/queue limits remain separate results.
-exchange_admission_error :: proc(item: ^Exchange_Body) -> budget.Error {
+exchange_admission_error :: proc(item: ^Exchange_Body) -> budget.Scope_Error {
 	if item == nil {
 		return .Invalid_Handle
 	}

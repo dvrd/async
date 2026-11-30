@@ -165,7 +165,7 @@ H2_Failure :: struct {
 	// REFUSED_STREAM): it may be retried on another connection.
 	not_processed: bool,
 	// The budget's refusal when error is a .Capacity it caused.
-	budget:        Budget_Error,
+	budget:        Budget_Scope_Error,
 }
 
 // A response head. headers (lowercase, without pseudo-headers) live until
@@ -615,8 +615,9 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	}
 	amount := min(len(data), d.limits.frame_payload_bytes)
 	chunk, copied := owned.copy_bounded(data[:amount], amount, d.allocator)
-	if copied.kind != .None {
-		return 0, {kind = .Allocation_Failed, allocation_cause = copied.allocation}
+	if copied != nil {
+		cause, _ := copied.(mem.Allocator_Error)
+		return 0, {kind = .Allocation_Failed, allocation_cause = cause}
 	}
 	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, false)
 	if sent.kind != .None {

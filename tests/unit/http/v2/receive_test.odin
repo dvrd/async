@@ -1887,7 +1887,7 @@ test_gather_transfer :: proc(t: ^testing.T, body: int, schedule: []int, tape: ^T
 	}
 	whole := storage
 	source, made := owned.take_custom(&whole, body, test_gather_release, &probe)
-	assert(made.kind == .None)
+	assert(made == nil)
 	assert(connection_send_data(&c, stream, &source, true).kind == .None)
 	for _ in 0 ..< 64 {
 		flushed := connection_flush(&c, 1 << 20)
@@ -2046,10 +2046,10 @@ h2_output_gather_release_may_destroy_the_connection :: proc(t: ^testing.T) {
 		allocator = allocator,
 	}
 	source, created := owned.take_custom(&storage, 3, test_send_release_connection, &probe)
-	assert(created.kind == .None)
+	assert(created == nil)
 	assert(connection_send_data(c, first, &source, true, {release_frees_storage = true}).kind == .None)
 	other, made := owned.copy_bounded([]u8{'d', 'e', 'f'}, 3, allocator)
-	assert(made.kind == .None)
+	assert(made == nil)
 	assert(connection_send_data(c, second, &other, true).kind == .None)
 	// A flush yields once it framed a whole chunk: flush until both are.
 	for _ in 0 ..< 8 {
@@ -2091,7 +2091,7 @@ h2_output_gather_reset_and_abort_while_lent :: proc(t: ^testing.T) {
 	storage := make([]u8, 40000, allocator)
 	whole := storage
 	source, made := owned.take_custom(&whole, 40000, test_send_count_release, &releases)
-	assert(made.kind == .None)
+	assert(made == nil)
 	assert(connection_send_data(&c, stream, &source, true).kind == .None)
 	assert(connection_flush(&c, 1 << 20).error.kind == .None)
 
@@ -3771,23 +3771,23 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 			one, _ := budget.allocation_cost(1, mem.DEFAULT_ALIGNMENT)
 			overhead := one - 1
 			assert(available > overhead + 16)
-			allocation: budget.Allocator_Error
+			allocation: budget.Error
 			filler, allocation = budget.allocate(binding, int(available - overhead - 16))
-			assert(allocation.kind == .None)
+			assert(allocation == nil)
 		}
 
 		body: Test_Receive_Wire
 		test_receive_frame(&body, 0, 0, 1, []u8{'a', 'b', 'c'})
 		result = test_receive_drive(t, &connection, &capture, body.bytes[:body.n])
 		testing.expect_value(t, result.error.kind, .Budget_Rejected)
-		testing.expect_value(t, result.error.budget, budget.Error.Closed if close_scope else .Limit_Exceeded)
+		testing.expect_value(t, result.error.budget, budget.Scope_Error.Closed if close_scope else .Limit_Exceeded)
 		testing.expect_value(t, capture.data, 0)
 
 		if close_scope {
 			testing.expect(t, result.error.scope == .Connection && result.error.code == .No_Error)
 		} else {
 			testing.expect_value(t, result.error.scope, .Local)
-			assert(budget.deallocate(binding, raw_data(filler)).kind == .None)
+			assert(budget.deallocate(binding, raw_data(filler)) == nil)
 			result = test_receive_drive(t, &connection, &capture, body.bytes[result.consumed:body.n])
 			testing.expect_value(t, result.error.kind, .None)
 			testing.expect(t, capture.data == 1 && capture.body_n == 3 && capture.resets == 0)

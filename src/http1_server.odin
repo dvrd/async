@@ -242,7 +242,7 @@ H1_Server :: struct {
 	// budget's refusal behind a .Capacity (h1_server_failure).
 	_error:         Error,
 	_failure:       http.Error,
-	_budget_failure: budget.Error,
+	_budget_failure: budget.Scope_Error,
 	_stats:         H1_Server_Stats,
 	// Last, so the release zeroes the record before it and leaves the gate
 	// closed for a call still on its way in (any_thread_zero).
@@ -365,9 +365,9 @@ h1_server_begin :: proc(
 		return c._error
 	}
 	allocator, allocation := budget.scope_tree_connection_allocator(&candidate._tree, candidate._backing)
-	if allocation.kind != .None {
+	if allocation != nil {
 		budget.scope_tree_close(&candidate._tree)
-		c^ = {_error = budget_allocator_failure(allocation), _budget_failure = allocation.budget}
+		c^ = {_error = budget_allocator_failure(allocation), _budget_failure = allocation.(budget.Scope_Error) or_else .None}
 		return c._error
 	}
 	candidate._allocator = allocator
@@ -936,11 +936,11 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	raw := string(c._input[:length])
 	intrinsics.atomic_add_explicit(&c._stats.requests, 1, .Relaxed)
 	allocator, allocation := h1_server_open_request(&c._tree, c._config.request_limits, c._backing)
-	if allocation.kind != .None {
+	if allocation != nil {
 		if c._budget_failure == .None {
-			c._budget_failure = allocation.budget
+			c._budget_failure = allocation.(budget.Scope_Error) or_else .None
 		}
-		h1_answer(c, .Service_Unavailable, budget_allocator_failure(allocation), {kind = .Allocation_Failed, allocation = allocation.allocation})
+		h1_answer(c, .Service_Unavailable, budget_allocator_failure(allocation), {kind = .Allocation_Failed, allocation = allocation.(mem.Allocator_Error) or_else .None})
 		return
 	}
 	// Header entries follow the lines that arrived, not the maximum table.
@@ -1632,7 +1632,7 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 // The connection's scope: a child of server with limits, or, for zero limits,
 // server itself (docs/configs.md section 2).
 @(private)
-h1_server_open_connection :: proc(tree: ^budget.Scope_Tree, server: Budget_Scope, limits: Budget_Limits) -> Budget_Error {
+h1_server_open_connection :: proc(tree: ^budget.Scope_Tree, server: Budget_Scope, limits: Budget_Limits) -> Budget_Scope_Error {
 	if limits == {} {
 		return budget.scope_tree_share_connection(tree, server)
 	}
@@ -1648,7 +1648,7 @@ h1_server_open_request :: proc(
 	backing: mem.Allocator,
 ) -> (
 	mem.Allocator,
-	Budget_Allocator_Error,
+	Budget_Error,
 ) {
 	if limits == {} {
 		return budget.scope_tree_adopt_operation(tree, tree.connection, backing)

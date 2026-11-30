@@ -84,7 +84,7 @@ Client :: struct {
 	failure:        http.Error,
 	// h1_exchange_failure(x).error after a failed begin.
 	begun_failure:  Error,
-	begun_budget:   Budget_Error,
+	begun_budget:   Budget_Scope_Error,
 	on_wire:        bool,
 	started:        bool,
 	prefetched:     [64]u8,
@@ -887,7 +887,7 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	scope, created := budget.create_root({bytes = 64})
-	testing.expect_value(t, created, budget.Error.None)
+	testing.expect_value(t, created, budget.Scope_Error.None)
 	defer budget.release_scope(&scope)
 	c := new(Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
@@ -902,7 +902,7 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	run_client(t, c, &script)
 	testing.expect_value(t, c.error.kind, Error_Kind.Capacity)
 	testing.expect_value(t, c.begun_failure.kind, Error_Kind.Capacity)
-	testing.expect_value(t, c.begun_budget, Budget_Error.Limit_Exceeded)
+	testing.expect_value(t, c.begun_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
 // Requests the facade does not send: a chunked GET, a body in the request,

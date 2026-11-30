@@ -747,7 +747,7 @@ ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
 	ws_test_runtime(t, &r)
 	defer destroy(&r)
 	scope, created := budget.create_root({bytes = 64 * 1024, streams = 4, jobs = 4})
-	testing.expect_value(t, created, Budget_Error.None)
+	testing.expect_value(t, created, Budget_Scope_Error.None)
 	defer budget.release_scope(&scope)
 	m: WS_Memory
 	defer ws_memory_free(&m)
@@ -755,10 +755,10 @@ ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
 	ws_memory_session(t, &s, &r, &m, .Server, {scope = scope, max_frame_bytes = 4096, max_message_bytes = 1 << 20, max_output_bytes = 1 << 20})
 	defer ws_session_destroy(&s)
 	closed, _ := ws_session_closed(&s)
-	testing.expect_value(t, closed.budget, Budget_Error.None)
+	testing.expect_value(t, closed.budget, Budget_Scope_Error.None)
 	payload := make([]u8, 200 * 1024)
 	defer delete(payload)
 	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload).kind, Error_Kind.Capacity)
 	closed, _ = ws_session_closed(&s)
-	testing.expect_value(t, closed.budget, Budget_Error.Limit_Exceeded)
+	testing.expect_value(t, closed.budget, Budget_Scope_Error.Limit_Exceeded)
 }

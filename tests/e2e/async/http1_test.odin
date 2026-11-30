@@ -451,7 +451,7 @@ h1_site_respond :: proc(
 	if method != .HEAD {
 		for part in parts {
 			chunk, error := owned.copy_bounded(transmute([]u8)part, len(part))
-			assert(error.kind == .None)
+			assert(error == nil)
 			assert(async.exchange_submit(&c.x, &chunk) == .Accepted)
 		}
 	}
@@ -472,7 +472,7 @@ h1_site_early :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn) {
 		b = 'e'
 	}
 	chunk, error := owned.copy_bounded(page, len(page))
-	assert(error.kind == .None)
+	assert(error == nil)
 	assert(async.exchange_submit(&c.x, &chunk) == .Accepted)
 	assert(async.exchange_finish(&c.x).kind == .None)
 	assert(async.h1_respond(conn, &c.x).kind == .None)

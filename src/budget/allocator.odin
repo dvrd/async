@@ -5,22 +5,27 @@ import rt "base:runtime"
 import "core:mem"
 import "core:sync"
 
-Allocator_Error_Kind :: enum {
+// What the allocator itself refuses.
+Allocator_Error :: enum {
 	None,
 	Invalid_Config,
 	Invalid_Handle,
 	Invalid_Pointer,
 	Invalid_Argument,
 	Overflow,
-	Budget_Rejected,
-	Allocation_Failed,
-	Backing_Failed,
 	Unsupported_Mode,
 }
-Allocator_Error :: struct {
-	kind:       Allocator_Error_Kind,
-	budget:     Error,
-	allocation: mem.Allocator_Error,
+// The package's error. The variant says who refused: the scope
+// (Scope_Error: Limit_Exceeded, Closed, ...), the allocator bound to it
+// (Allocator_Error) or the backing or metadata allocator behind that
+// (mem.Allocator_Error). The scope procedures return Scope_Error alone. Some
+// member names exist in more than one variant (Invalid_Handle, Overflow,
+// Invalid_Pointer, ...): compare those with the enum's name, as in
+// error == Allocator_Error.Overflow.
+Error :: union #shared_nil {
+	Scope_Error,
+	Allocator_Error,
+	mem.Allocator_Error,
 }
 Config :: struct {
 	// Zero selects the process heap. backing must provide thread-safe alloc/free
@@ -38,7 +43,7 @@ Stats :: struct {
 	// Why the scope refused the latest rejected allocation (Limit_Exceeded,
 	// Closed, ...); .None until one is refused. mem.Allocator reports every
 	// refusal as Out_Of_Memory, so this is the reason a plain make lost.
-	last_rejection:                                 Error,
+	last_rejection:                                 Scope_Error,
 }
 // scope is borrowed until this allocation is freed/rebound/resized. Independent
 // operations on one allocation must be externally serialized, like ordinary free.
@@ -67,20 +72,20 @@ Header :: struct {
 	lease:           Lease,
 }
 
-create :: proc(scope: Scope, config: Config = {}) -> (Binding, Allocator_Error) {
+create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
 	retained, error := retain_scope(scope)
-	if error != .None do return {}, {kind = .Invalid_Config, budget = error}
+	if error != .None do return {}, error
 	backing, metadata := config.backing, config.metadata_allocator
 	if backing.procedure == nil do backing = rt.heap_allocator()
 	if metadata.procedure == nil do metadata = rt.heap_allocator()
 	if backing.procedure == allocator_proc {
-		release_scope(&retained); return {}, {kind = .Invalid_Config}
+		release_scope(&retained); return {}, Allocator_Error.Invalid_Config
 	}
 	state, ae := new(State, metadata)
 	if ae != nil || state == nil {
 		release_scope(&retained)
 		if ae == nil do ae = .Out_Of_Memory
-		return {}, {kind = .Allocation_Failed, allocation = ae}
+		return {}, ae
 	}
 	state.references, state.backing, state.metadata_allocator = 1, backing, metadata
 	state.default_scope = retained
@@ -88,9 +93,9 @@ create :: proc(scope: Scope, config: Config = {}) -> (Binding, Allocator_Error) 
 	return {state}, {}
 }
 
-retain :: proc(source: Binding) -> (Binding, Allocator_Error) {
-	if source._state == nil do return {}, {kind = .Invalid_Handle}
-	if !retain_state(source._state) do return {}, {kind = .Overflow}
+retain :: proc(source: Binding) -> (Binding, Error) {
+	if source._state == nil do return {}, Allocator_Error.Invalid_Handle
+	if !retain_state(source._state) do return {}, Allocator_Error.Overflow
 	return source, {}
 }
 binding_release :: proc(owner: ^Binding) {
@@ -194,12 +199,12 @@ rebind_allocation :: proc(
 	source: mem.Allocator,
 	whole_base: rawptr,
 	destination: Scope,
-) -> Allocator_Error {
-	if !is_managed_allocator(source) do return {kind = .Invalid_Handle}
+) -> Error {
+	if !is_managed_allocator(source) do return Allocator_Error.Invalid_Handle
 	header := find_header(cast(^State)source.data, whole_base)
-	if header == nil do return {kind = .Invalid_Pointer}
+	if header == nil do return Allocator_Error.Invalid_Pointer
 	error := rebind(&header.lease, destination)
-	if error != .None do return {kind = .Budget_Rejected, budget = error}
+	if error != .None do return error
 	return {}
 }
 
@@ -234,7 +239,7 @@ admit_chunk :: proc(
 	lease: Lease,
 	previous: Scope,
 	error: Admission_Error,
-	budget: Error,
+	budget: Scope_Error,
 ) {
 	modes := 0
 	if backing.allocator.procedure != nil do modes += 1
@@ -268,9 +273,9 @@ admit_chunk :: proc(
 		old, retained := retain_scope(info.scope)
 		if retained != .None do return {}, {}, .Budget_Rejected, retained
 		failure := rebind_allocation(owner, raw_data(storage), scope)
-		if failure.kind != .None {
+		if failure != nil {
 			release_scope(&old)
-			if failure.kind == .Budget_Rejected do return {}, {}, .Budget_Rejected, failure.budget
+			if refusal, refused := failure.(Scope_Error); refused do return {}, {}, .Budget_Rejected, refusal
 			return {}, {}, .Invalid, .None
 		}
 		// Hold the old scope through the caller's infallible commit, preventing
@@ -303,40 +308,40 @@ allocator_scope :: proc(source: mem.Allocator) -> (Scope, bool) {
 	if !is_managed_allocator(source) do return {}, false
 	return (cast(^State)source.data).default_scope, true
 }
-retain_allocator :: proc(source: mem.Allocator) -> (Binding, Allocator_Error) {
-	if !is_managed_allocator(source) do return {}, {kind = .Invalid_Handle}
+retain_allocator :: proc(source: mem.Allocator) -> (Binding, Error) {
+	if !is_managed_allocator(source) do return {}, Allocator_Error.Invalid_Handle
 	state := cast(^State)source.data
-	if !retain_state(state) do return {}, {kind = .Overflow}
+	if !retain_state(state) do return {}, Allocator_Error.Overflow
 	return {state}, {}
 }
 
 // Retains allocator's Binding if it is a Binding's allocator; the zero Binding
 // and no error otherwise. Release it with binding_release.
-pin_allocator :: proc(allocator: mem.Allocator) -> (Binding, Allocator_Error) {
+pin_allocator :: proc(allocator: mem.Allocator) -> (Binding, Error) {
 	if !is_managed_allocator(allocator) do return {}, {}
 	return retain_allocator(allocator)
 }
 
 // Allocates size zeroed bytes from allocator and says why it failed.
 // - For a Binding's allocator it retains the Binding for the call and charges
-//   through allocate. A refusal then names the scope error
-//   (Allocator_Error.budget) instead of the Out_Of_Memory that mem.Allocator
+//   through allocate. A refusal then is the scope's error
+//   (the Scope_Error variant) instead of the Out_Of_Memory that mem.Allocator
 //   reports. The allocation holds its own reference to the Binding, so the
 //   caller may release its handle first; free it through the Binding's
 //   allocator or deallocate.
 // - Any other allocator is called directly. A grant that comes with an error,
-//   or has the wrong length or alignment, is freed and reported as
-//   .Allocation_Failed.
+//   or has the wrong length or alignment, is freed and reported as the
+//   allocator's mem.Allocator_Error (.Out_Of_Memory when it gave none).
 // Zero size returns nil and no error. Negative size, a non-power-of-two
 // alignment or an allocator without a procedure returns .Invalid_Argument.
-allocate_pinned :: proc(allocator: mem.Allocator, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Allocator_Error) {
+allocate_pinned :: proc(allocator: mem.Allocator, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Error) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) || allocator.procedure == nil {
-		return nil, {kind = .Invalid_Argument}
+		return nil, Allocator_Error.Invalid_Argument
 	}
 	if size == 0 do return nil, {}
 	if is_managed_allocator(allocator) {
 		binding, error := retain_allocator(allocator)
-		if error.kind != .None do return nil, error
+		if error != nil do return nil, error
 		defer binding_release(&binding)
 		return allocate(binding, size, alignment)
 	}
@@ -348,7 +353,7 @@ allocate_pinned :: proc(allocator: mem.Allocator, size: int, alignment: int = me
 		// A failed allocator may still report storage: return that exact extent.
 		if raw_data(storage) != nil do _ = mem.free_bytes(storage, allocator)
 		if error == nil do error = .Out_Of_Memory
-		return nil, {kind = .Allocation_Failed, allocation = error}
+		return nil, error
 	}
 	return storage, {}
 }
@@ -435,55 +440,58 @@ query_info :: proc(state: ^State, data: rawptr) -> mem.Allocator_Error {
 }
 
 @(private)
-allocator_error :: proc(error: Allocator_Error) -> mem.Allocator_Error {
-	switch error.kind {
-	case .None:
-		return nil
-	case .Budget_Rejected:
+allocator_error :: proc(error: Error) -> mem.Allocator_Error {
+	switch cause in error {
+	case Scope_Error:
 		return .Out_Of_Memory
-	case .Allocation_Failed, .Backing_Failed:
-		if error.allocation != nil do return error.allocation
-		return .Out_Of_Memory
-	case .Invalid_Pointer:
-		return .Invalid_Pointer
-	case .Unsupported_Mode:
-		return .Mode_Not_Implemented
-	case .Invalid_Argument, .Invalid_Config, .Invalid_Handle, .Overflow:
-		return .Invalid_Argument
+	case mem.Allocator_Error:
+		return cause
+	case Allocator_Error:
+		switch cause {
+		case .None:
+			return nil
+		case .Invalid_Pointer:
+			return .Invalid_Pointer
+		case .Unsupported_Mode:
+			return .Mode_Not_Implemented
+		case .Invalid_Argument, .Invalid_Config, .Invalid_Handle, .Overflow:
+			return .Invalid_Argument
+		}
 	}
+	if error == nil do return nil
 	return .Invalid_Argument
 }
 
 // A zero-byte request returns nil without charge. Backing cost includes the full
 // requested payload, inline header and maximum alignment padding, not RSS.
-allocation_cost :: proc(size, alignment: int) -> (u64, Allocator_Error) {
+allocation_cost :: proc(size, alignment: int) -> (u64, Error) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
-		return 0, {kind = .Invalid_Argument}
+		return 0, Allocator_Error.Invalid_Argument
 	}
 	if size == 0 do return 0, {}
-	if alignment - 1 > max(int) - size_of(Header) do return 0, {kind = .Overflow}
+	if alignment - 1 > max(int) - size_of(Header) do return 0, Allocator_Error.Overflow
 	overhead := size_of(Header) + alignment - 1
 	if size > max(int) - overhead {
-		return 0, {kind = .Overflow}
+		return 0, Allocator_Error.Overflow
 	}
 	return u64(size + overhead), {}
 }
 
-allocate :: proc(source: Binding, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Allocator_Error) {
-	if source._state == nil do return nil, {kind = .Invalid_Handle}
+allocate :: proc(source: Binding, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Error) {
+	if source._state == nil do return nil, Allocator_Error.Invalid_Handle
 	return allocate_in_scope(source._state, source._state.default_scope, size, alignment, true)
 }
 
 @(private)
-allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zeroed: bool) -> ([]u8, Allocator_Error) {
+allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zeroed: bool) -> ([]u8, Error) {
 	cost, validation := allocation_cost(size, alignment)
-	if validation.kind != .None || cost == 0 do return nil, validation
-	if !retain_state(state) do return nil, {kind = .Overflow}
+	if validation != nil || cost == 0 do return nil, validation
+	if !retain_state(state) do return nil, Allocator_Error.Overflow
 	lease, admission := reserve(scope, {bytes = cost})
 	if admission != .None {
 		record_failure(state, false, admission)
 		release_state(state)
-		return nil, {kind = .Budget_Rejected, budget = admission}
+		return nil, admission
 	}
 	storage, ae := mem.alloc_bytes_non_zeroed(int(cost), max(alignment, align_of(Header)), state.backing)
 	if ae != nil ||
@@ -497,7 +505,7 @@ allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zer
 		release(&lease)
 		record_failure(state, true, .None)
 		release_state(state)
-		return nil, {kind = .Allocation_Failed, allocation = ae}
+		return nil, ae
 	}
 	header := cast(^Header)raw_data(storage)
 	data := mem.align_forward(rawptr(uintptr(raw_data(storage)) + size_of(Header)), uintptr(alignment))
@@ -530,7 +538,7 @@ register_header :: proc(state: ^State, header: ^Header, cost: u64) {
 }
 
 @(private)
-record_failure :: proc(state: ^State, allocation: bool, rejection: Error) {
+record_failure :: proc(state: ^State, allocation: bool, rejection: Scope_Error) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
 	if allocation {
@@ -544,17 +552,17 @@ record_failure :: proc(state: ^State, allocation: bool, rejection: Error) {
 // Successful free removes provenance before calling the backing allocator, then
 // releases its lease after the backing has actually been returned. A valid
 // backing Free must succeed; non-consuming operational errors preserve ownership.
-deallocate :: proc(source: Binding, whole_base: rawptr) -> Allocator_Error {
+deallocate :: proc(source: Binding, whole_base: rawptr) -> Error {
 	if whole_base == nil do return {}
-	if source._state == nil do return {kind = .Invalid_Handle}
+	if source._state == nil do return Allocator_Error.Invalid_Handle
 	state := source._state
 	header := find_header(state, whole_base)
-	if header == nil do return {kind = .Invalid_Pointer}
+	if header == nil do return Allocator_Error.Invalid_Pointer
 	return free_header(state, header)
 }
 
 @(private)
-free_header :: proc(state: ^State, header: ^Header) -> Allocator_Error {
+free_header :: proc(state: ^State, header: ^Header) -> Error {
 	storage, lease := header.storage, header.lease
 	cost := cost_of(lease).bytes
 	unregister_header(state, header)
@@ -562,7 +570,7 @@ free_header :: proc(state: ^State, header: ^Header) -> Allocator_Error {
 	if error != nil {
 		// Standard backing failure is non-consuming. Keep header/lease/ref alive.
 		reregister_header(state, header)
-		return {kind = .Backing_Failed, allocation = error}
+		return error
 	}
 	sync.lock(&state.mu)
 	state.stats.allocations -= 1
@@ -596,32 +604,32 @@ reregister_header :: proc(state: ^State, header: ^Header) {
 
 // Resizing uses allocate/copy/free, charging the complete temporary overlap.
 // Failed admission/allocation preserves the original bytes, owner and scope.
-resize :: proc(source: Binding, previous: []u8, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Allocator_Error) {
-	if source._state == nil do return nil, {kind = .Invalid_Handle}
+resize :: proc(source: Binding, previous: []u8, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Error) {
+	if source._state == nil do return nil, Allocator_Error.Invalid_Handle
 	if raw_data(previous) == nil {
-		if len(previous) != 0 do return nil, {kind = .Invalid_Argument}
+		if len(previous) != 0 do return nil, Allocator_Error.Invalid_Argument
 		return allocate(source, size, alignment)
 	}
 	header := find_header(source._state, raw_data(previous))
-	if header == nil do return nil, {kind = .Invalid_Pointer}
-	if len(previous) != header.size do return nil, {kind = .Invalid_Argument}
+	if header == nil do return nil, Allocator_Error.Invalid_Pointer
+	if len(previous) != header.size do return nil, Allocator_Error.Invalid_Argument
 	return resize_header(source._state, header, size, alignment, true)
 }
 
 @(private)
-resize_header :: proc(state: ^State, header: ^Header, size, alignment: int, zeroed: bool) -> ([]u8, Allocator_Error) {
+resize_header :: proc(state: ^State, header: ^Header, size, alignment: int, zeroed: bool) -> ([]u8, Error) {
 	_, validation := allocation_cost(size, alignment)
-	if validation.kind != .None do return nil, validation
+	if validation != nil do return nil, validation
 	if size == 0 do return nil, free_header(state, header)
 	result, error := allocate_in_scope(state, scope_of(header.lease), size, alignment, zeroed)
-	if error.kind != .None do return nil, error
+	if error != nil do return nil, error
 	copy(result, (cast([^]u8)header.data)[:header.size])
 	freed := free_header(state, header)
-	if freed.kind != .None {
+	if freed != nil {
 		// A backing allocator that cannot release valid storage is unsuitable
 		// for transactional resize. Failure to discard this temporary is fatal.
 		temporary := find_header(state, raw_data(result))
-		assert(free_header(state, temporary).kind == .None)
+		assert(free_header(state, temporary) == nil)
 		return nil, freed
 	}
 	return result, {}

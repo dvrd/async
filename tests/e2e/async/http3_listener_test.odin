@@ -248,7 +248,7 @@ h3e_submit :: proc(q: ^H3E_Req, total: int, source: []u8) {
 	for q.produced < total {
 		amount := min(H3E_CHUNK, total - q.produced)
 		chunk, error := owned.allocate(amount, runtime.heap_allocator())
-		if error.kind != .None {
+		if error != nil {
 			return
 		}
 		if source != nil {
@@ -335,7 +335,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		if q.produced == 0 {
 			// One chunk, never finished: the response stays open.
 			chunk, error := owned.allocate(H3E_CHUNK, runtime.heap_allocator())
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			for &c, i in chunk.data {

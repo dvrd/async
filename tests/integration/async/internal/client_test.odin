@@ -72,7 +72,7 @@ client_test_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 		assert(response_exchange_init(w, &a.x).kind == .None)
 		assert(exchange_respond(&a.x, {status = 200, content_length = 2}).kind == .None)
 		chunk, copied := owned.copy_bounded(transmute([]u8)string("ok"), 2)
-		assert(copied.kind == .None)
+		assert(copied == nil)
 		assert(exchange_submit(&a.x, &chunk) == .Accepted)
 		assert(exchange_finish(&a.x).kind == .None)
 		assert(response_send(w, &a.x).kind == .None)

@@ -64,7 +64,7 @@ Fixture :: struct {
 	// h1_server_failure's Error: why the connection ended, and the budget's
 	// reason when a refusal ended it.
 	ended:       Error,
-	ended_budget: Budget_Error,
+	ended_budget: Budget_Scope_Error,
 	stats:       H1_Server_Stats,
 	upgraded:    bool,
 	prefetched:  [64]u8,
@@ -117,7 +117,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		for f.streamed < f.stream_total {
 			size := min(16 << 10, f.stream_total - f.streamed)
 			chunk, error := owned.allocate(size)
-			assert(error.kind == .None)
+			assert(error == nil)
 			#partial switch exchange_submit(&f.x, &chunk) {
 			case .Accepted:
 				f.streamed += size
@@ -181,7 +181,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	assert(exchange_respond(&f.x, {status = f.status, headers = f.headers, content_length = length}).kind == .None)
 	if len(body) > 0 && http.response_body_allowed(f.status, request.method) {
 		chunk, error := owned.copy_bounded(transmute([]u8)body, len(body))
-		assert(error.kind == .None)
+		assert(error == nil)
 		assert(exchange_submit(&f.x, &chunk) == .Accepted)
 	}
 	assert(exchange_finish(&f.x).kind == .None)
@@ -861,7 +861,7 @@ h1_server_zero_limits_share_the_scope :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, f.requests, 1)
 	view, viewed := budget.snapshot(scope)
-	testing.expect_value(t, viewed, budget.Error.None)
+	testing.expect_value(t, viewed, budget.Scope_Error.None)
 	testing.expect_value(t, view.used.bytes, u64(0))
 	testing.expect(t, view.peak.bytes > 0, "the connection charged the server scope")
 }
@@ -885,7 +885,7 @@ h1_server_request_budget_refusal_names_its_cause :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, f.requests, 0)
 	testing.expect_value(t, f.ended.kind, Error_Kind.Capacity)
-	testing.expect_value(t, f.ended_budget, Budget_Error.Limit_Exceeded)
+	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
 // Another thread reads h1_server_stats while the begun connection serves

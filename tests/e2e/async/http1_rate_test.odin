@@ -158,7 +158,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 	}
 	for c.streamed < H1R_STREAM_BYTES {
 		chunk, error := owned.allocate(H1R_CHUNK, runtime.heap_allocator())
-		assert(error.kind == .None)
+		assert(error == nil)
 		for &b in chunk.data {
 			b = 's'
 		}
@@ -255,7 +255,7 @@ h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_
 	}
 	for c.streamed < H1R_STREAM_BYTES {
 		chunk, error := owned.allocate(H1R_CHUNK, runtime.heap_allocator())
-		assert(error.kind == .None)
+		assert(error == nil)
 		for &b in chunk.data {
 			b = 's'
 		}
@@ -479,7 +479,7 @@ us_stream :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US_Re
 	}
 	for q.streamed < H1R_STREAM_BYTES {
 		chunk, error := async.owned_copy_bounded(piece[:], H1R_CHUNK)
-		assert(error.kind == .None)
+		assert(error == nil)
 		if async.exchange_submit(&q.x, &chunk) != .Accepted {
 			async.owned_destroy(&chunk)
 			return .Waiting

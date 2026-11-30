@@ -878,8 +878,9 @@ h2_tunnel_write :: proc(t: ^H2_Tunnel, data: []u8) -> (int, Error) {
 	}
 	amount := min(len(data), d.limits.frame_payload_bytes)
 	chunk, copied := owned.copy_bounded(data[:amount], amount, d.allocator)
-	if copied.kind != .None {
-		return 0, {kind = .Allocation_Failed, allocation_cause = copied.allocation}
+	if copied != nil {
+		cause, _ := copied.(mem.Allocator_Error)
+		return 0, {kind = .Allocation_Failed, allocation_cause = cause}
 	}
 	sent := http2.connection_send_data(&d.engine, state.handle, &chunk, false)
 	if sent.kind != .None {
@@ -1144,7 +1145,7 @@ H2_Driver :: struct {
 	engine_error:                               http2.Error,
 	// The reason of the latest budget refusal of a request's own copy (its
 	// trailers), for H2_Failure.budget; the connection goes on.
-	budget_failure:                             budget.Error,
+	budget_failure:                             budget.Scope_Error,
 	goaway_code:                                u32,
 	// The closed Stream settled, or stream_teardown gave up waiting for it.
 	stream_settled:                             bool,
@@ -2584,7 +2585,7 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 				rejected := budget_rejections(st.request.allocator)
 				if !h2_server_trailers(st, value.summary.fields) {
 					_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
-					refusal: budget.Error
+					refusal: budget.Scope_Error
 					st.reason, refusal = allocation_failure_budget(st.request.allocator, .Out_Of_Memory, rejected)
 					if refusal != .None {
 						d.budget_failure = refusal
@@ -2719,7 +2720,7 @@ h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		st.request.scope = retained
 	}
 	binding, error := budget.create(st.request.scope, {backing = s._config.allocator})
-	if error.kind != .None {
+	if error != nil {
 		return false
 	}
 	st.binding = binding
@@ -3205,7 +3206,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		source := body[st.offset:]
 		amount := min(len(source), d.limits.frame_payload_bytes)
 		chunk, copied := owned.copy_bounded(source[:amount], amount, d.allocator)
-		if copied.kind != .None {
+		if copied != nil {
 			// The allocator refused the frame's copy. Retrying would yield on
 			// every pass for as long as it refuses: the stream ends here.
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)

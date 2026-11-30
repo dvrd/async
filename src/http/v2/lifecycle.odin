@@ -1610,7 +1610,7 @@ stream_lifetime_storage :: proc($T: typeid, allocator: mem.Allocator, binding: b
 	if binding != (budget.Binding{}) {
 		storage, error := budget.allocate(binding, size_of(T), align_of(T))
 
-		if error.kind != .None {
+		if error != nil {
 			return nil, resource_error(error)
 		}
 

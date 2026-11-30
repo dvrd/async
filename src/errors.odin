@@ -46,9 +46,9 @@ decode_failure :: proc(failure: Coding_Decode_Error) -> Error {
 
 // A budget's answer as the runtime's Error (docs/errors.md, rows 1, 8, 9): a
 // refusal is .Capacity, a backing failure .Allocation_Failed, a misused scope
-// .Invalid_Config. The budget.Error itself belongs in the failure's budget.
+// .Invalid_Config. The budget.Scope_Error itself belongs in the failure's budget.
 @(private)
-budget_failure :: proc(error: budget.Error) -> Error {
+budget_failure :: proc(error: budget.Scope_Error) -> Error {
 	switch error {
 	case .None:
 		return {}
@@ -65,25 +65,26 @@ budget_failure :: proc(error: budget.Error) -> Error {
 
 // A budget allocator's answer as the runtime's Error, as budget_failure.
 @(private)
-budget_allocator_failure :: proc(error: budget.Allocator_Error) -> Error {
-	switch error.kind {
-	case .None:
-		return {}
-	case .Budget_Rejected, .Overflow:
-		return {kind = .Capacity}
-	case .Allocation_Failed, .Backing_Failed:
-		cause := error.allocation
-		if cause == nil {
-			cause = .Out_Of_Memory
-		}
+budget_allocator_failure :: proc(error: budget.Error) -> Error {
+	switch cause in error {
+	case budget.Scope_Error:
+		return budget_failure(cause)
+	case mem.Allocator_Error:
 		return {kind = .Allocation_Failed, allocation_cause = cause}
-	case .Invalid_Config, .Invalid_Handle, .Invalid_Argument, .Invalid_Pointer:
-		return {kind = .Invalid_Config}
-	case .Unsupported_Mode:
-		return {kind = .Unsupported}
+	case budget.Allocator_Error:
+		switch cause {
+		case .None:
+			return {}
+		case .Overflow:
+			return {kind = .Capacity}
+		case .Invalid_Config, .Invalid_Handle, .Invalid_Argument, .Invalid_Pointer:
+			return {kind = .Invalid_Config}
+		case .Unsupported_Mode:
+			return {kind = .Unsupported}
+		}
 	}
 
-	return {kind = .Invalid_Config}
+	return {}
 }
 
 // The refusals a budget allocator counted so far; zero for any other
@@ -91,7 +92,7 @@ budget_allocator_failure :: proc(error: budget.Allocator_Error) -> Error {
 @(private)
 budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
 	binding, error := budget.retain_allocator(allocator)
-	if error.kind != .None {
+	if error != nil {
 		return 0
 	}
 	defer budget.binding_release(&binding)
@@ -122,11 +123,11 @@ allocation_failure_budget :: proc(
 	before: u64,
 ) -> (
 	Error,
-	budget.Error,
+	budget.Scope_Error,
 ) {
 	if budget.is_managed_allocator(allocator) {
 		binding, retained := budget.retain_allocator(allocator)
-		if retained.kind == .None {
+		if retained == nil {
 			stats := budget.stats(binding)
 			budget.binding_release(&binding)
 			if stats.rejected > before {

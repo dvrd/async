@@ -73,7 +73,7 @@ h2_client_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 @(test)
 h2_client_config_follows_a_managed_scope :: proc(t: ^testing.T) {
 	scope, error := budget.create_root({bytes = 1 << 30, streams = 3, jobs = 1})
-	testing.expect_value(t, error, budget.Error.None)
+	testing.expect_value(t, error, budget.Scope_Error.None)
 	defer budget.release_scope(&scope)
 
 	_, limits, valid := h2_client_config_resolve({scope = scope})

@@ -421,7 +421,7 @@ h2e_submit :: proc(q: ^H2E_Req, total: int, source: []u8) -> bool {
 	for q.produced < total {
 		amount := min(H2E_CHUNK, total - q.produced)
 		chunk, error := owned.allocate(amount, q.allocator)
-		if error.kind != .None {
+		if error != nil {
 			return false
 		}
 		if source != nil {
@@ -613,7 +613,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		if q.produced == 0 {
 			// Built outside the server's allocator, which refuses this size.
 			chunk, error := owned.allocate(H2E_REFUSED_BYTES, runtime.heap_allocator())
-			if error.kind != .None {
+			if error != nil {
 				return .Done
 			}
 			if async.exchange_submit(&q.x, &chunk) != .Accepted {

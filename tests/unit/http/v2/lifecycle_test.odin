@@ -43,14 +43,14 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	fields, ready := headers_owner_fields(&header)
 	testing.expect(t, ready && len(fields) == 3 && fields[0].value == "GET")
 	chunk, ce := owned.allocate(64, rt.heap_allocator())
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	chunk.data = chunk.data[:1]
 	chunk.data[0] = 42
 	data, de := detached_pool_data_acquire(pool, &chunk, lifetime)
 	assert(de.kind == .None)
 	testing.expect(t, chunk.allocator.procedure == nil)
 	spare, se := owned.allocate(1, rt.heap_allocator())
-	assert(se.kind == .None)
+	assert(se == nil)
 	pointer := raw_data(spare.storage)
 	_, refused := detached_pool_data_acquire(pool, &spare, lifetime)
 	testing.expect(t, refused.kind != .None && raw_data(spare.storage) == pointer)
@@ -494,7 +494,7 @@ ring_budget_allocator :: proc(b: ^Ring_Budget) -> mem.Allocator {
 
 owned_test_chunk :: proc(mark: u8) -> owned.Chunk {
 	chunk, error := owned.allocate(10, rt.heap_allocator())
-	assert(error.kind == .None)
+	assert(error == nil)
 	chunk.data[0] = mark
 	return chunk
 }
@@ -661,7 +661,7 @@ h2_admit_accepts_storage_charged_within_covering_scope :: proc(t: ^testing.T) {
 	assert(ce == .None)
 	defer budget.release_scope(&child)
 	chunk, error := owned.allocate(64, rt.heap_allocator())
-	assert(error.kind == .None)
+	assert(error == nil)
 	defer owned.destroy(&chunk)
 	before, _ := budget.snapshot(root)
 	// No release callback, yet already charged within child, which covers root.
@@ -678,7 +678,7 @@ h2_admit_accepts_backing_mode_when_nothing_is_charged :: proc(t: ^testing.T) {
 	assert(re == .None)
 	defer budget.release_scope(&root)
 	chunk, error := owned.allocate(64, rt.heap_allocator())
-	assert(error.kind == .None)
+	assert(error == nil)
 	defer owned.destroy(&chunk)
 	// An unscoped owner charges nothing, so the backing mode is not examined.
 	lease, previous, admitted := owned_chunk_admit({}, &chunk, {release_frees_storage = true})
@@ -701,12 +701,12 @@ h2_admit_rejects_allocator_scope_for_managed_storage :: proc(t: ^testing.T) {
 	assert(re == .None)
 	defer budget.release_scope(&root)
 	binding, be := budget.create(root)
-	assert(be.kind == .None)
+	assert(be == nil)
 	defer budget.binding_release(&binding)
 	data, de := budget.allocate(binding, 64)
-	assert(de.kind == .None)
+	assert(de == nil)
 	chunk, ce := owned.take_slice(&data, budget.allocator(binding))
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	defer owned.destroy(&chunk)
 	before, _ := budget.snapshot(root)
 	// A managed allocation carries its own scope and cannot claim another.
@@ -872,7 +872,7 @@ h2_reserved_activation :: proc(t: ^testing.T) {
 	child, ch := budget.create_child(parent, {bytes = 1_000_000, streams = 1})
 	assert(ch == .None)
 	binding, be := budget.create(parent, {backing = a})
-	assert(be.kind == .None)
+	assert(be == nil)
 	testing.expect(t, resources_init(&resources, child, budget.allocator(binding)).kind == .Invalid_Config)
 	assert(budget.close(child) == .None)
 	child_cell, child_witness, child_error := stream_lifetime_create_tracked(&resources, false)
@@ -1262,14 +1262,14 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	baseline, _ := budget.snapshot(root)
 	testing.expect_value(t, baseline.used.streams, u64(0))
 	chunk, ce := owned.allocate(96, rt.heap_allocator())
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	chunk.data = chunk.data[:1]
 	testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .None)
 	testing.expect(t, chunk.allocator.procedure == nil)
 	view, _ := budget.snapshot(root)
 	testing.expect_value(t, view.used.bytes, baseline.used.bytes + 96)
 	second, se := owned.allocate(33, rt.heap_allocator())
-	assert(se.kind == .None)
+	assert(se == nil)
 	pointer := raw_data(second.storage)
 	testing.expect_value(t, owned_queue_submit(&q, &second).kind, .Limit_Exceeded)
 	testing.expect_value(t, raw_data(second.storage), pointer)
@@ -1287,7 +1287,7 @@ h2_owned_chunk_contract :: proc(t: ^testing.T) {
 	// Explicit zero capacity is a real bound, not a default substitution.
 	testing.expect_value(t, owned_queue_init(&q, 0, 0, root, rt.heap_allocator()).kind, .None)
 	empty, ee := owned.allocate(0, rt.heap_allocator())
-	assert(ee.kind == .None)
+	assert(ee == nil)
 	testing.expect_value(t, owned_queue_submit(&q, &empty).kind, .Limit_Exceeded)
 	owned.destroy(&empty)
 	owned_queue_destroy(&q)
@@ -1303,12 +1303,12 @@ h2_owned_managed_rebind :: proc(t: ^testing.T) {
 	b, eb := budget.create_child(root, {bytes = 10000})
 	assert(eb == .None)
 	binding, be := budget.create(a)
-	assert(be.kind == .None)
+	assert(be == nil)
 	allocator := budget.allocator(binding)
 	data, de := budget.allocate(binding, 64)
-	assert(de.kind == .None)
+	assert(de == nil)
 	chunk, ce := owned.take_slice(&data, allocator)
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	q: Owned_Queue
 	assert(owned_queue_init(&q, 1, 64, b, rt.heap_allocator()).kind == .None)
 	before, _ := budget.snapshot(root)
@@ -1371,7 +1371,7 @@ h2_owned_reentrant_disposal :: proc(t: ^testing.T) {
 	for _ in 0 ..< 2 {
 		storage := make([]u8, 64, rt.heap_allocator())
 		chunk, ce := owned.take_custom(&storage, 1, queue_physical_release, &state)
-		assert(ce.kind == .None)
+		assert(ce == nil)
 		testing.expect_value(t, owned_queue_submit(&q, &chunk).kind, .Invalid_Input)
 		testing.expect_value(t, owned_queue_submit(&q, &chunk, {release_frees_storage = true}).kind, .None)
 	}
@@ -1398,7 +1398,7 @@ h2_owned_physical_owner_disposal :: proc(t: ^testing.T) {
 	for _ in 0 ..< 2 {
 		storage := make([]u8, 64, rt.heap_allocator())
 		chunk, ce := owned.take_custom(&storage, 1, queue_physical_release, &state)
-		assert(ce.kind == .None)
+		assert(ce == nil)
 		assert(owned_queue_submit(queue, &chunk, {release_frees_storage = true}).kind == .None)
 	}
 
@@ -1423,13 +1423,13 @@ h2_owned_rejection_preserves_provenance :: proc(t: ^testing.T) {
 	defer budget.release_scope(&root); defer budget.release_scope(&a)
 	defer budget.release_scope(&b); defer budget.release_scope(&other_root)
 	binding, ce := budget.create(a)
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	defer budget.binding_release(&binding)
 	allocator := budget.allocator(binding)
 	bytes, allocation := budget.allocate(binding, 96)
-	assert(allocation.kind == .None)
+	assert(allocation == nil)
 	chunk, adopted := owned.take_slice(&bytes, allocator)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	pointer := raw_data(chunk.storage)
 	q: Owned_Queue
 	assert(owned_queue_init(&q, 2, 1000, other_root, rt.heap_allocator()).kind == .None)
@@ -1524,7 +1524,7 @@ h2_owned_constructor_grants :: proc(t: ^testing.T) {
 			root: budget.Scope
 
 			if managed {
-				error: budget.Error
+				error: budget.Scope_Error
 				root, error = budget.create_root({bytes = 100000})
 				assert(error == .None)
 			}

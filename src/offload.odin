@@ -543,7 +543,7 @@ offload_run_work :: proc(p: ^Offload_Pool, work: Offload_Work, ctx: Offload_Work
 
 	if offload_scope_managed(scope) {
 		owner, error := budget.create(scope)
-		if error.kind != .None {
+		if error != nil {
 			return false
 		}
 		binding = owner

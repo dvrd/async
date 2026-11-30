@@ -1172,12 +1172,12 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 	if len(body) > 0 && http_api.response_body_allowed(status, method) {
 		allocator := request_allocator(r)
 		storage, allocation := budget.allocate_pinned(allocator, len(body))
-		if allocation.kind != .None {
+		if allocation != nil {
 			return budget_allocator_failure(allocation)
 		}
 		copy(storage, body)
 		chunk, taken := owned_api.take_slice(&storage, allocator)
-		if taken.kind != .None {
+		if taken != nil {
 			// take_slice refuses only what allocate_pinned never returns.
 			mem.free_bytes(storage, allocator)
 			return internal_fault()

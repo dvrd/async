@@ -13,17 +13,17 @@ worker :: proc(state: ^Worker) {
 	defer binding_release(&state.binding)
 	for _ in 0 ..< 500 {
 		bytes, allocated := allocate(state.binding, 32, 64)
-		assert(allocated.kind == .None)
+		assert(allocated == nil)
 		for &byte in bytes do byte = 19
 		managed := allocator(state.binding)
-		assert(rebind_allocation(managed, raw_data(bytes), state.destination).kind == .None)
+		assert(rebind_allocation(managed, raw_data(bytes), state.destination) == nil)
 		resized, grown := resize(state.binding, bytes, 128, 128)
-		assert(grown.kind == .None)
+		assert(grown == nil)
 		for byte in resized[:32] do assert(byte == 19)
 		info, known := allocation_info(managed, raw_data(resized))
 		assert(known)
 		assert(same_scope(info.scope, state.destination))
-		assert(deallocate(state.binding, raw_data(resized)).kind == .None)
+		assert(deallocate(state.binding, raw_data(resized)) == nil)
 	}
 }
 

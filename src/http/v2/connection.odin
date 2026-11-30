@@ -528,7 +528,7 @@ connection_bytes :: proc(s: ^Connection_State, size, alignment: int) -> ([]u8, E
 	// s._allocator is the Binding's allocator whenever s._resources has one.
 	storage, error := budget.allocate_pinned(s._allocator, size, alignment)
 
-	if error.kind != .None {
+	if error != nil {
 		return nil, resource_error(error)
 	}
 
@@ -949,7 +949,7 @@ resources_init :: proc(owner: ^Resources, scope: budget.Scope = {}, allocator :=
 	tree: budget.Scope_Tree
 	selected, failure := budget.scope_tree_adopt_operation(&tree, scope, allocator)
 
-	if failure.kind != .None {
+	if failure != nil {
 		return resource_error(failure)
 	}
 
@@ -999,23 +999,30 @@ resources_destroy :: proc(owner: ^Resources) {
 	budget.release_scope(&scope)
 }
 
-resource_error :: proc(error: budget.Allocator_Error) -> Error {
-	if error.kind == .Budget_Rejected {
-		return {kind = .Budget_Rejected, budget = error.budget}
+resource_error :: proc(error: budget.Error) -> Error {
+	switch cause in error {
+	case budget.Scope_Error:
+		// A scope the caller configured wrongly is not a refusal, nor is the
+		// scope's own allocation.
+		#partial switch cause {
+		case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
+			return {kind = .Invalid_Config}
+		case .Allocation_Failed:
+			return {kind = .Allocation_Failed}
+		}
+		return {kind = .Budget_Rejected, budget = cause}
+	case mem.Allocator_Error:
+		return {kind = .Allocation_Failed, allocation = cause}
+	case budget.Allocator_Error:
+		#partial switch cause {
+		case .Overflow:
+			return {kind = .Budget_Rejected, budget = .Overflow}
+		case .Invalid_Config, .Invalid_Argument, .Invalid_Handle, .Invalid_Pointer:
+			return {kind = .Invalid_Config}
+		}
 	}
 
-	if error.kind == .Overflow {
-		return {kind = .Budget_Rejected, budget = .Overflow}
-	}
-
-	if error.kind == .Invalid_Config ||
-	   error.kind == .Invalid_Argument ||
-	   error.kind == .Invalid_Handle ||
-	   error.kind == .Invalid_Pointer {
-		return {kind = .Invalid_Config}
-	}
-
-	return {kind = .Allocation_Failed, allocation = error.allocation}
+	return {kind = .Allocation_Failed}
 }
 
 Stream_Action :: enum {

@@ -357,7 +357,7 @@ server_headers :: proc(s: ^State, r: ^Record) -> bool {
 submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 	if len(r.chunk.storage) == 0 {
 		chunk, error := owned.allocate(amount, s.allocator)
-		assert(error.kind == .None)
+		assert(error == nil)
 		r.chunk = chunk
 		for &b, i in r.chunk.data {b = u8('a' + (r.body_at + i) % 23)}
 	}

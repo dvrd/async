@@ -375,7 +375,7 @@ server_headers :: proc(s: ^State, r: ^Record) -> bool {
 submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 	if len(r.chunk.storage) == 0 {
 		chunk, error := owned.allocate(amount, s.allocator)
-		assert(error.kind == .None)
+		assert(error == nil)
 		r.chunk = chunk
 		for &b, i in r.chunk.data {b = u8('a' + (r.body_at + i) % 23)}
 	}
@@ -454,7 +454,7 @@ app_step :: proc(s: ^State) -> bool {
 				if r.target == 0 {
 					if len(r.chunk.storage) == 0 {
 						size := min(r.unread, len(s.scratch))
-						chunk, error := owned.allocate(size, s.allocator); assert(error.kind == .None)
+						chunk, error := owned.allocate(size, s.allocator); assert(error == nil)
 						n, read := h2.connection_read(&s.c, r.handle, chunk.data); assert(read.kind == .None && n == size)
 						r.unread -= n; r.chunk = chunk
 					}
