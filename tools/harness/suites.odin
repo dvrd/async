@@ -15,7 +15,7 @@ LIBRARY :: "async"
 SUITE_TIMEOUT :: 300 * time.Second
 
 // Packages whose unit suite holds exactly one <source>_test.odin for each
-// source file (layout_valid). The harness and load107 metrics tests have
+// source file (layout_valid); the harness and load107 metrics tests have
 // their own tasks.
 SUITE_OWNERS :: [?]string {
 	"",
@@ -31,22 +31,23 @@ SUITE_OWNERS :: [?]string {
 	"quic/harness",
 	"quic/idle",
 	"quic/sim",
-}
-
-// Module packages keep the test layout they were written with: unit tests
-// grouped by topic in tests/unit/<package>/, not one file for each source file.
-MODULE_OWNERS :: [?]string {
 	"budget",
+	"owned",
 	"http",
 	"http/exchange",
 	"http/hpack",
 	"http/v1",
+	"websocket",
+	"compress/brotli",
+	"compress/step",
+}
+
+// Packages still being moved to one unit file per source file.
+MODULE_OWNERS :: [?]string {
 	"http/v2",
 	"http/v2/interop",
 	"compress",
 	"compress/incremental",
-	"websocket",
-	"owned",
 }
 
 // Test directories that no suite owner selects but another task runs.
