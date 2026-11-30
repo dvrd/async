@@ -29,19 +29,19 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	cdb, sdb: [1]Blocked_Stream
 	testing.expect(
 		t,
-		open_endpoint(&client, p.client, .Client, cee[:], ces[:], cer[:], cde[:], cds[:], cdb[:]).kind == .None,
+		open_endpoint(&client, p.client, .Client, cee[:], ces[:], cer[:], cde[:], cds[:], cdb[:]) == nil,
 	)
 	testing.expect(
 		t,
-		open_endpoint(&server, p.server, .Server, see[:], ses[:], ser[:], sde[:], sds[:], sdb[:]).kind == .None,
+		open_endpoint(&server, p.server, .Server, see[:], ses[:], ser[:], sde[:], sds[:], sdb[:]) == nil,
 	)
 
 	// Real stream ownership admits unidirectional control/QPACK streams.
 	// A response stream remains unavailable before the peer opens its request.
 	control: [32]u8
 	settings := [?]Setting{{SETTING_QPACK_MAX_TABLE_CAPACITY, 220}}
-	cn, cerr := encode_control(control[:], settings[:])
-	testing.expect(t, cerr.kind == .None && cn > 0)
+	cn, cerr, _ := encode_control(control[:], settings[:])
+	testing.expect(t, cerr == nil && cn > 0)
 	uni, uni_ok := local_uni(.Client, 0)
 	testing.expect(t, uni_ok && uni == 2)
 	wn, qerr := write_stream(&client, uni, control[:cn], false)
@@ -51,11 +51,11 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	testing.expect(t, enc_ok && dec_ok && enc_id == 6 && dec_id == 10)
 	type_buf: [4]u8
 	tn, terr := varint_encode(type_buf[:], STREAM_ENCODER)
-	testing.expect(t, terr.kind == .None && tn > 0)
+	testing.expect(t, terr == nil && tn > 0)
 	wn, qerr = write_stream(&client, enc_id, type_buf[:tn], false)
 	testing.expect(t, qerr == .None && wn > 0)
 	tn, terr = varint_encode(type_buf[:], STREAM_DECODER)
-	testing.expect(t, terr.kind == .None && tn > 0)
+	testing.expect(t, terr == nil && tn > 0)
 	wn, qerr = write_stream(&client, dec_id, type_buf[:tn], false)
 	testing.expect(t, qerr == .None && wn > 0)
 	srv_uni, srv_ok := local_uni(.Server, 0)
@@ -79,8 +79,8 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 
 	body := [?]u8{'o', 'k'}
 	encoded: [STREAM_CAP]u8
-	n, err := encode_message(&client, request_id, encoded[:], fields[:], body[:], .Request)
-	testing.expect(t, err.kind == .None && n > 1)
+	n, err, _ := encode_message(&client, request_id, encoded[:], fields[:], body[:], .Request)
+	testing.expect(t, err == nil && n > 1)
 	wn, qerr = write_stream(&client, request_id, encoded[:1], false)
 	testing.expect(t, qerr == .None && wn == 1)
 	pair_settle(t, p)
@@ -100,7 +100,7 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 		scratch[:],
 		.Request,
 	)
-	testing.expect(t, pq == .None && partial.error.kind == .Need_Input && partial.consumed == 0)
+	testing.expect(t, pq == .None && partial.error == .Need_Input && partial.consumed == 0)
 	held, parsed, _, ok := stream_state(&server, request_id)
 	testing.expect(t, ok && held == 1 && parsed == 0)
 
@@ -122,10 +122,10 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 			.Request,
 		)
 		testing.expect(t, aq == .None)
-		if inb.error.kind == .Need_Input {
+		if inb.error == .Need_Input {
 			break
 		}
-		testing.expect(t, inb.error.kind == .None && inb.consumed > 0)
+		testing.expect(t, inb.error == nil && inb.consumed > 0)
 
 		if inb.headers > 0 {
 			saw_headers = true
@@ -156,10 +156,10 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	// and leaves the QUIC bytes unparsed.
 	cap_buf: [8]u8
 	_, cap_err := encoder_set_capacity(&client.enc, cap_buf[:], 220)
-	testing.expect(t, cap_err.kind == .None)
+	testing.expect(t, cap_err == nil)
 	ins_buf: [32]u8
 	_, ins_err := encoder_insert(&client.enc, ins_buf[:], scratch[:], "x", "1")
-	testing.expect(t, ins_err.kind == .None)
+	testing.expect(t, ins_err == nil)
 	blocked_fields := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
@@ -169,8 +169,8 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 
 	blocked_id, blocked_ok := local_bidi(.Client, 1)
 	testing.expect(t, blocked_ok && blocked_id == 4)
-	bn, berr := encode_message(&client, blocked_id, encoded[:], blocked_fields[:], nil, .Request)
-	testing.expect(t, berr.kind == .None && bn > 0)
+	bn, berr, _ := encode_message(&client, blocked_id, encoded[:], blocked_fields[:], nil, .Request)
+	testing.expect(t, berr == nil && bn > 0)
 	wn, qerr = write_stream(&client, blocked_id, encoded[:bn], true)
 	testing.expect(t, qerr == .None && wn == bn)
 	pair_settle(t, p)
@@ -186,14 +186,14 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	)
 	testing.expect(
 		t,
-		bq == .None && blocked.error.kind == .Blocked && blocked.error.scope == .Stream && blocked.consumed == 0,
+		bq == .None && blocked.error == .Blocked && blocked.scope == .Stream && blocked.consumed == 0,
 	)
 	snapshot := stream_bytes(&server, blocked_id)
 	testing.expect(t, len(snapshot) == bn)
 	saved: [STREAM_CAP]u8
 	copy(saved[:len(snapshot)], snapshot)
 	again, aq := accept_frame(&server, blocked_id, got[:], storage[:], data[:], settings_dst[:], scratch[:], .Request)
-	testing.expect(t, aq == .None && again.error.kind == .Blocked && again.consumed == 0)
+	testing.expect(t, aq == .None && again.error == .Blocked && again.consumed == 0)
 	testing.expect(t, bytes.equal(stream_bytes(&server, blocked_id), saved[:len(snapshot)]))
 	_, parsed, _, ok = stream_state(&server, blocked_id)
 	testing.expect(t, ok && parsed == 0 && sdb[0].used && sdb[0].id == blocked_id)
@@ -202,16 +202,16 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	bad_id, bad_ok := local_bidi(.Client, 2)
 	testing.expect(t, bad_ok && bad_id == 8)
 	fn, ferr, fq := write_frame(&client, bad_id, FRAME_DATA, body[:], true)
-	testing.expect(t, ferr.kind == .None && fq == .None && fn == len(body) + 2)
+	testing.expect(t, ferr == nil && fq == .None && fn == len(body) + 2)
 	pair_settle(t, p)
 	bad, dq := accept_frame(&server, bad_id, got[:], storage[:], data[:], settings_dst[:], scratch[:], .Request)
-	testing.expect(t, dq == .None && bad.error.code == .H3_Frame_Unexpected && bad.consumed == 0)
+	testing.expect(t, dq == .None && bad.error == Error_Code.H3_Frame_Unexpected && bad.consumed == 0)
 	_, parsed, _, ok = stream_state(&server, bad_id)
 	testing.expect(t, ok && parsed == 0)
 
 	response := [?]Field{{":status", "200", false}}
 	rn, rerr, rq := write_message(&server, request_id, encoded[:], response[:], nil, .Response, true)
-	testing.expect(t, rerr.kind == .None && rq == .None && rn > 0)
+	testing.expect(t, rerr == nil && rq == .None && rn > 0)
 	pair_settle(t, p)
 	reply, reply_error := accept_frame(
 		&client,
@@ -223,7 +223,7 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 		scratch[:],
 		.Response,
 	)
-	testing.expect(t, reply_error == .None && reply.error.kind == .None && reply.headers == 1 && reply.fin)
+	testing.expect(t, reply_error == .None && reply.error == nil && reply.headers == 1 && reply.fin)
 	testing.expect(t, field_is(got[:reply.headers], ":status", "200"))
 }
 

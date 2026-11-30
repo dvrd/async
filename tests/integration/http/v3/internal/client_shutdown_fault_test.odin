@@ -58,8 +58,8 @@ goaway_server_append :: proc(live: ^Live, frames: ..[]u8) {
 }
 
 goaway_frame :: proc(id: u64, buf: []u8) -> []u8 {
-	n, e := goaway_encode(buf, .Client, id)
-	assert(e.kind == .None)
+	n, e, _ := goaway_encode(buf, .Client, id)
+	assert(e == nil)
 
 	return buf[:n]
 }

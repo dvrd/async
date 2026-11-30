@@ -249,7 +249,7 @@ decode_peer_block :: proc(
 		capacity,
 		nil,
 		DEFAULT_LIMITS,
-	); error.kind != .None {
+	); error != nil {
 		testing.expect(t, false, "decoder_init")
 		return fields, 0, false
 	}
@@ -257,7 +257,7 @@ decode_peer_block :: proc(
 		raw: [512]u8
 		wire := codec_hex(enc_hex, raw[:])
 
-		if error := qpack_feed(&dec.table, wire, scratch[:], dec.limits); error.kind != .None {
+		if error := qpack_feed(&dec.table, wire, scratch[:], dec.limits); error != nil {
 			testing.expect(t, false, "encoder stream")
 			return fields, 0, false
 		}
@@ -268,7 +268,7 @@ decode_peer_block :: proc(
 	decoded_count: int
 	decoded: Error
 	if headers {
-		decoded_count, _, _, _, decoded = headers_decode(
+		decoded_count, _, _, _, decoded, _ = headers_decode(
 			&dec,
 			stream,
 			block,
@@ -278,10 +278,10 @@ decode_peer_block :: proc(
 			true,
 		)
 	} else {
-		decoded_count, _, _, _, decoded = block_decode(&dec, stream, block, decoded_fields[:], field_storage[:], true)
+		decoded_count, _, _, _, decoded, _ = block_decode(&dec, stream, block, decoded_fields[:], field_storage[:], true)
 	}
-	testing.expect(t, decoded.kind == .None)
-	if decoded.kind != .None {
+	testing.expect(t, decoded == nil)
+	if decoded != nil {
 		return fields, 0, false
 	}
 	fields, count, ok = keep_fields(decoded_fields[:decoded_count], stable)
@@ -353,11 +353,11 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 	ee: [8]Entry
 	es: [256]u8
 	er: [4]Section_Ref
-	testing.expect(t, encoder_init(&enc, ee[:], es[:], er[:], 0, 1, DEFAULT_LIMITS).kind == .None)
+	testing.expect(t, encoder_init(&enc, ee[:], es[:], er[:], 0, 1, DEFAULT_LIMITS) == nil)
 	wire: [128]u8
-	n, encoded_error := headers_encode(&enc, 0, wire[:], request[:], .Request)
-	testing.expect(t, encoded_error.kind == .None)
-	if encoded_error.kind != .None {
+	n, encoded_error, _ := headers_encode(&enc, 0, wire[:], request[:], .Request)
+	testing.expect(t, encoded_error == nil)
+	if encoded_error != nil {
 		return
 	}
 	block_hex: [256]u8
@@ -473,24 +473,24 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 	dyn_refs: [4]Section_Ref
 	testing.expect(
 		t,
-		encoder_init(&dyn_enc, dyn_entries[:], dyn_storage[:], dyn_refs[:], 220, 4, DEFAULT_LIMITS).kind == .None,
+		encoder_init(&dyn_enc, dyn_entries[:], dyn_storage[:], dyn_refs[:], 220, 4, DEFAULT_LIMITS) == nil,
 	)
 	stream: [256]u8
 	total := 0
 	wrote, set_error := encoder_set_capacity(&dyn_enc, stream[total:], 220)
-	testing.expect(t, set_error.kind == .None && wrote > 0)
+	testing.expect(t, set_error == nil && wrote > 0)
 	total += wrote
 	scratch: [256]u8
 	wrote, set_error = encoder_insert(&dyn_enc, stream[total:], scratch[:], "custom-key", "custom-value")
-	testing.expect(t, set_error.kind == .None && wrote > 0)
-	if set_error.kind != .None {
+	testing.expect(t, set_error == nil && wrote > 0)
+	if set_error != nil {
 		return
 	}
 	total += wrote
 	dyn_wire: [256]u8
-	wrote, set_error = headers_encode(&dyn_enc, 8, dyn_wire[:], custom_request[:], .Request)
-	testing.expect(t, set_error.kind == .None)
-	if set_error.kind != .None {
+	wrote, set_error, _ = headers_encode(&dyn_enc, 8, dyn_wire[:], custom_request[:], .Request)
+	testing.expect(t, set_error == nil)
+	if set_error != nil {
 		return
 	}
 	enc_hex_buf: [512]u8
@@ -520,12 +520,12 @@ qpack_feed :: proc(table: ^Table, src, scratch: []u8, limits: Limits) -> Error {
 	rest := src
 
 	for len(rest) > 0 {
-		n, decoded := encoder_stream_decode(table, rest, scratch, limits, true)
-		if decoded.kind != .None {
+		n, decoded, _ := encoder_stream_decode(table, rest, scratch, limits, true)
+		if decoded != nil {
 			return decoded
 		}
 		if n <= 0 {
-			return connection_error(.Qpack_Encoder_Stream_Error)
+			return Error_Code.Qpack_Encoder_Stream_Error
 		}
 		rest = rest[n:]
 	}

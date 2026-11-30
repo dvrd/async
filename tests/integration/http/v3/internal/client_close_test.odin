@@ -72,18 +72,18 @@ peer_close_packet :: proc(s: ^Peer_Close_Server, p: ^Live, id: u64) {
 			length = "6"
 		}
 
-		bn, be := headers_encode(
+		bn, be, _ := headers_encode(
 			&p.enc,
 			id,
 			block[:],
 			[]Field{{":status", "200", false}, {"content-length", length, false}, {"x-owned", "close", false}},
 			.Response,
 		)
-		assert(be.kind == .None)
+		assert(be == nil)
 		wn, we := frame_encode(wire[:], FRAME_HEADERS, block[:bn])
-		assert(we.kind == .None)
+		assert(we == nil)
 		dn, de := frame_encode(wire[wn:], FRAME_DATA, []u8{'a', 'b', 'c'})
-		assert(de.kind == .None)
+		assert(de == nil)
 		wn += dn
 		plain[at] = 0x0f
 

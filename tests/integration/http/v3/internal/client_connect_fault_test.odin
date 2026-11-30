@@ -66,7 +66,7 @@ connect_server_rewrite :: proc(s: ^Connect_Server, p: ^Live) {
 	for setting in settings[:count] {
 		for value in ([2]u64{setting.id, setting.value}) {
 			w, e := varint_encode(payload[pn:], value)
-			assert(e.kind == .None)
+			assert(e == nil)
 			pn += w
 		}
 	}

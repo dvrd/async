@@ -2015,7 +2015,7 @@ client_early_choose :: proc(c: ^Client) -> bool {
 }
 client_early_setup :: proc(c: ^Client) -> bool {
 	if !c.codec_ready {
-		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e.kind != .None {
+		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e != nil {
 			return client_fail(c, .Protocol, "early codec")
 		}
 
@@ -2031,9 +2031,9 @@ client_early_setup :: proc(c: ^Client) -> bool {
 		{SETTING_MAX_FIELD_SECTION_SIZE, 8192},
 	}
 
-	n, e := encode_control(c.control.data[:], settings[:])
+	n, e, _ := encode_control(c.control.data[:], settings[:])
 
-	if e.kind != .None {
+	if e != nil {
 		return client_fail(c, .Protocol, "early control")
 	}
 

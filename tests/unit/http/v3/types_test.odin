@@ -10,7 +10,7 @@ import "shared:async/quic"
 // read as a default.
 @(test)
 limits_validate_checks_each_bound :: proc(t: ^testing.T) {
-	testing.expect_value(t, limits_validate(DEFAULT_LIMITS).kind, Error_Kind.None)
+	testing.expect_value(t, limits_validate(DEFAULT_LIMITS), nil)
 
 	widest := Limits {
 		max_frame_payload       = MAX_FRAME_PAYLOAD,
@@ -22,7 +22,7 @@ limits_validate_checks_each_bound :: proc(t: ^testing.T) {
 		max_blocked_streams     = MAX_BLOCKED_STREAMS,
 		max_integer_octets      = MAX_INTEGER_OCTETS,
 	}
-	testing.expect_value(t, limits_validate(widest).kind, Error_Kind.None)
+	testing.expect_value(t, limits_validate(widest), nil)
 
 	// No dynamic table and no blocked streams are valid local choices.
 	narrowest := DEFAULT_LIMITS
@@ -30,7 +30,7 @@ limits_validate_checks_each_bound :: proc(t: ^testing.T) {
 	narrowest.max_blocked_streams = 0
 	narrowest.max_fields = 1
 	narrowest.max_integer_octets = 1
-	testing.expect_value(t, limits_validate(narrowest).kind, Error_Kind.None)
+	testing.expect_value(t, limits_validate(narrowest), nil)
 
 	for case_ in 0 ..< 15 {
 		limits := DEFAULT_LIMITS
@@ -69,17 +69,21 @@ limits_validate_checks_each_bound :: proc(t: ^testing.T) {
 		}
 
 		error := limits_validate(limits)
-		testing.expectf(t, error.kind == .Invalid_Config, "case %d: %v", case_, error)
-		testing.expectf(t, error.scope == .None && error.code == .None, "case %d: %v", case_, error)
+		testing.expectf(t, error == .Invalid_Config, "case %d: %v", case_, error)
+		testing.expectf(t, error_code(error, .None) == .None, "case %d: %v", case_, error)
 	}
 }
 
 @(test)
 error_constructors_set_kind_scope_and_code :: proc(t: ^testing.T) {
-	connection := connection_error(.H3_Frame_Unexpected)
-	testing.expect_value(t, connection, Error{kind = .Protocol, scope = .Connection, code = .H3_Frame_Unexpected})
-	stream := stream_error(.H3_Message_Error)
-	testing.expect_value(t, stream, Error{kind = .Protocol, scope = .Stream, code = .H3_Message_Error})
+	connection, connection_scope := connection_error(.H3_Frame_Unexpected)
+	testing.expect_value(t, connection, Error_Code.H3_Frame_Unexpected)
+	testing.expect_value(t, connection_scope, Error_Scope.Connection)
+	testing.expect_value(t, error_code(connection, connection_scope), Error_Code.H3_Frame_Unexpected)
+	stream, stream_scope := stream_error(.H3_Message_Error)
+	testing.expect_value(t, stream, Error_Code.H3_Message_Error)
+	testing.expect_value(t, stream_scope, Error_Scope.Stream)
+	testing.expect_value(t, error_code(stream, stream_scope), Error_Code.H3_Message_Error)
 }
 
 // The HTTP/2 frame types and settings RFC 9114 sections 7.2.8 and 7.2.4.1
@@ -312,4 +316,10 @@ client_receive_version_negotiation_ignores_all_but_an_admissible_list :: proc(t:
 	testing.expect(t, c.dead)
 	testing.expect_value(t, c.err, Client_Error.Protocol)
 	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "version negotiation")
+}
+
+// The Error of a call that returns its Error_Scope after it, for an assertion
+// about the Error alone.
+test_error :: proc(error: Error, _: Error_Scope) -> Error {
+	return error
 }

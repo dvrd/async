@@ -115,7 +115,7 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 	defer free(s)
 	s.header_n, _ = varint_encode(s.header[:], FRAME_DATA)
 	ln, e := varint_encode(s.header[s.header_n:], 128 * 1024)
-	assert(e.kind == .None)
+	assert(e == nil)
 	s.header_n += ln
 	s.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
@@ -186,7 +186,7 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 	defer free(s)
 	s.header_n, _ = varint_encode(s.header[:], FRAME_DATA)
 	ln, e := varint_encode(s.header[s.header_n:], 128 * 1024)
-	assert(e.kind == .None)
+	assert(e == nil)
 	s.header_n += ln
 	s.listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
@@ -337,16 +337,16 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 	}
 
 	block: [2048]u8
-	bn, be := headers_encode(&c.enc, c.want_id, block[:], fields, .Request)
-	assert(be.kind == .None)
+	bn, be, _ := headers_encode(&c.enc, c.want_id, block[:], fields, .Request)
+	assert(be == nil)
 	header: [4096]u8
 	hn, he := frame_encode(header[:], FRAME_HEADERS, block[:bn])
-	assert(he.kind == .None)
+	assert(he == nil)
 	n, e := varint_encode(header[hn:], FRAME_DATA)
-	assert(e.kind == .None)
+	assert(e == nil)
 	hn += n
 	n, e = varint_encode(header[hn:], 128 * 1024)
-	assert(e.kind == .None)
+	assert(e == nil)
 	hn += n
 	at, body := 0, 0
 	fin := false

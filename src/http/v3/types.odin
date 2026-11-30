@@ -8,7 +8,9 @@ import "core:net"
 // every buffer; the codec opens no socket and waits on no peer. A blocked field
 // section returns immediately; independent peers block only inside QUIC.
 
-Error_Kind :: enum u8 {
+// What this codec refuses or reports by itself: a bad argument, a buffer too
+// small, a bound of its own, input that is not complete yet.
+General_Error :: enum u8 {
 	None,
 	Need_Input,
 	Invalid_Config,
@@ -18,7 +20,6 @@ Error_Kind :: enum u8 {
 	Limit_Exceeded,
 	Integer_Overflow,
 	Invalid_Huffman,
-	Protocol,
 	// Required Insert Count is not in the dynamic table yet. The decoder does
 	// not wait. Retry only after encoder-stream input or cancel the stream.
 	Blocked,
@@ -48,16 +49,43 @@ Error_Code :: enum u64 {
 	Qpack_Decoder_Stream_Error = 0x0202,
 }
 
+// Whom an error ends. It travels beside the Error, never inside it: as the
+// last result of the procedure that judged the peer's input.
+//   None: nothing is sent; the Error is the caller's own.
+//   Stream: the stream is reset; the connection goes on.
+//   Connection: the connection closes.
 Error_Scope :: enum u8 {
 	None,
 	Stream,
 	Connection,
 }
 
-Error :: struct {
-	kind:  Error_Kind,
-	scope: Error_Scope,
-	code:  Error_Code,
+// Every failure of the codec. The variant says where it came from:
+//   General_Error: the codec's own checks.
+//   Error_Code: the peer broke RFC 9114 or RFC 9204, with the code the rules
+//     give it. The Error_Scope beside the Error says whether it ends the
+//     stream or the connection.
+// A General_Error.Limit_Exceeded whose scope is Stream or Connection is a
+// bound of this endpoint that the peer's input passed: error_code gives the
+// H3_EXCESSIVE_LOAD that tells the peer so.
+Error :: union #shared_nil {
+	General_Error,
+	Error_Code,
+}
+
+// The application error code that tells the peer about error: its own code
+// when the peer broke the protocol, H3_EXCESSIVE_LOAD when the peer's input
+// passed a bound of this endpoint, None when the error is local.
+error_code :: proc(error: Error, scope: Error_Scope) -> Error_Code {
+	if code, violation := error.(Error_Code); violation {
+		return code
+	}
+
+	if error == .Limit_Exceeded && scope != .None {
+		return .H3_Excessive_Load
+	}
+
+	return .None
 }
 
 // Absolute local ceilings. Zero is never rewritten into a default.
@@ -114,7 +142,7 @@ limits_validate :: proc(limits: Limits) -> Error {
 	   limits.max_blocked_streams > MAX_BLOCKED_STREAMS ||
 	   limits.max_integer_octets < 1 ||
 	   limits.max_integer_octets > MAX_INTEGER_OCTETS {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 
 	return {}
@@ -170,11 +198,11 @@ Peer_Settings :: struct {
 	qpack_blocked_streams:   u32,
 }
 
-connection_error :: proc(code: Error_Code) -> Error {
-	return {kind = .Protocol, scope = .Connection, code = code}
+connection_error :: proc(code: Error_Code) -> (Error, Error_Scope) {
+	return code, .Connection
 }
-stream_error :: proc(code: Error_Code) -> Error {
-	return {kind = .Protocol, scope = .Stream, code = code}
+stream_error :: proc(code: Error_Code) -> (Error, Error_Scope) {
+	return code, .Stream
 }
 
 frame_reserved :: proc(type: u64) -> bool {

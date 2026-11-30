@@ -98,12 +98,12 @@ h3_param_id :: proc(src: []u8, id: u64) -> bool {
 
 	for at < len(src) {
 		pid, n, err := varint_decode(src[at:])
-		if err.kind != .None {
+		if err != nil {
 			return false
 		}
 		at += n
 		length, m, lerr := varint_decode(src[at:])
-		if lerr.kind != .None {
+		if lerr != nil {
 			return false
 		}
 		at += m
@@ -207,7 +207,7 @@ h3_client_peer_terminal_detaches_borrowed_tunnels_preserves_metadata :: proc(t: 
 		c.status = 200
 		c.body_len = 3
 		copy(c.body[:], "abc")
-		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}).kind == .None)
+		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
 		tunnel := Client_Connect {
 			owner = c,
 			ready = true,
@@ -233,7 +233,7 @@ h3_client_buffered_response_requires_FIN_before_peer_terminal_success :: proc(t:
 	for fin in ([]bool{false, true}) {
 		c := new(Client)
 		defer free(c)
-		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}).kind == .None)
+		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
 		defer qpack_transport_destroy(&c.qpack)
 		c.request.method = "GET"
 		c.handshakes = 2
@@ -247,7 +247,7 @@ h3_client_buffered_response_requires_FIN_before_peer_terminal_success :: proc(t:
 			.Response,
 		)
 		n, e := frame_encode(stream.buf[stream.n:], FRAME_DATA, []u8{'a', 'b', 'c'})
-		assert(e.kind == .None)
+		assert(e == nil)
 		stream.n += n
 		client_parse_response(c, stream)
 		testing.expect_value(t, c.response_ready, fin)

@@ -39,7 +39,7 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 
 	peer := new(Live)
 	listener.peers[len(listener.peers) - 1] = peer
-	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}).kind == .None)
+	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
 	// Inject Core's existing draining state with a retained UDP output, without
 	// replacing protocol encryption tests. The socket still belongs to Listener.
 	peer.socket = listener.socket
@@ -200,7 +200,7 @@ h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T
 
 	peer := new(Live)
 	listener.peers[len(listener.peers) - 1] = peer
-	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}).kind == .None)
+	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
 	for &b, i in peer.scid {
 		b = u8(0xa0 + i)
 	}

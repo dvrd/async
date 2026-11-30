@@ -534,14 +534,20 @@ die :: proc(state: ^Live, reason: string) {
 // Ends the connection for an HTTP/3 error. An established connection is
 // closed with the error's code, so the peer learns why and need not wait for
 // its idle timeout (RFC 9114 section 8).
-die_h3 :: proc(state: ^Live, site: string, failure: Error) {
+die_h3 :: proc(state: ^Live, site: string, failure: Error, scope: Error_Scope) {
+	live_die(state, site, failure, error_code(failure, scope))
+}
+
+// Ends the connection for failure, closing with code (H3_INTERNAL_ERROR when
+// the failure has none to tell the peer).
+live_die :: proc(state: ^Live, site: string, failure: Error, code: Error_Code) {
 	if state.dead {
 		return
 	}
 
-	live_close_notify(state, failure.code if failure.code != .None else .H3_Internal_Error)
+	live_close_notify(state, code if code != .None else .H3_Internal_Error)
 
-	state.reason = fmt.bprintf(state.reason_buf[:], "%s kind %v code %v", site, failure.kind, failure.code)
+	state.reason = fmt.bprintf(state.reason_buf[:], "%s error %v code %v", site, failure, code)
 	state.dead = true
 }
 
@@ -741,8 +747,8 @@ live_prepare :: proc(state: ^Live) -> bool {
 		state.config.qpack,
 		max(request_section_size(state.config), u64(TRAILER_FIELD_BYTES + 32 * TRAILER_FIELDS)),
 		max(request_field_bytes(state.config), TRAILER_FIELD_BYTES),
-	); error.kind != .None {
-		die_h3(state, "qpack init", error)
+	); error != nil {
+		die_h3(state, "qpack init", error, .None)
 		return false
 	}
 
@@ -757,26 +763,26 @@ live_prepare :: proc(state: ^Live) -> bool {
 		settings[len(settings) - 1].value = 1
 	}
 
-	cn, cerr := encode_control(state.control.data[:], settings[:])
+	cn, cerr, cerr_scope := encode_control(state.control.data[:], settings[:])
 
-	if cerr.kind != .None {
-		die_h3(state, "control", cerr)
+	if cerr != nil {
+		die_h3(state, "control", cerr, cerr_scope)
 		return false
 	}
 
 	state.control.n = cn
 	en, eerr := varint_encode(state.encoder.data[:], STREAM_ENCODER)
 
-	if eerr.kind != .None || en <= 0 {
-		die_h3(state, "encoder stream", eerr)
+	if eerr != nil || en <= 0 {
+		die_h3(state, "encoder stream", eerr, .None)
 		return false
 	}
 
 	state.encoder.n = en
 	dn, derr := varint_encode(state.decoder.data[:], STREAM_DECODER)
 
-	if derr.kind != .None || dn <= 0 {
-		die_h3(state, "decoder stream", derr)
+	if derr != nil || dn <= 0 {
+		die_h3(state, "decoder stream", derr, .None)
 		return false
 	}
 
@@ -2062,17 +2068,17 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 		if !slot.opened {
 			class, _, consumed, error := uni_preamble(slot.buf[slot.parsed:slot.contig])
 
-			if error.kind == .Need_Input {
+			if error == .Need_Input {
 				return true
 			}
 
-			if error.kind != .None {
-				die_h3(state, "uni", error)
+			if error != nil {
+				die_h3(state, "uni", error, .None)
 				return false
 			}
 
-			if error = uni_accept(&state.ends, class); error.kind != .None {
-				die_h3(state, "uni accept", error)
+			if accept, accept_scope := uni_accept(&state.ends, class); accept != nil {
+				die_h3(state, "uni accept", accept, accept_scope)
 				return false
 			}
 
@@ -2105,10 +2111,10 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 			rest := slot.buf[slot.parsed:slot.contig]
 
 			if slot.class == .Encoder {
-				n, error := qpack_feed_encoder(&state.qpack, &state.dec, &state.decoder, rest)
+				n, error, scope := qpack_feed_encoder(&state.qpack, &state.dec, &state.decoder, rest)
 
-				if error.kind != .None {
-					die_h3(state, "encoder stream", error)
+				if error != nil {
+					die_h3(state, "encoder stream", error, scope)
 					return false
 				}
 
@@ -2122,10 +2128,10 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			if slot.class == .Decoder {
-				n, error := qpack_feed_decoder(&state.qpack, &state.enc, rest)
+				n, error, scope := qpack_feed_decoder(&state.qpack, &state.enc, rest)
 
-				if error.kind != .None {
-					die_h3(state, "decoder stream", error)
+				if error != nil {
+					die_h3(state, "decoder stream", error, scope)
 					return false
 				}
 
@@ -2142,20 +2148,20 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				return true
 			}
 
-			frame, consumed, error := frame_decode(rest, u64(len(slot.buf)))
+			frame, consumed, error, scope := frame_decode(rest, u64(len(slot.buf)))
 
-			if error.kind == .Need_Input {
+			if error == .Need_Input {
 				return true
 			}
 
-			if error.kind != .None {
-				return server_control_failure(state, error)
+			if error != nil {
+				return server_control_failure(state, error, scope)
 			}
 
 			trial := slot.msg
 
-			if error = stream_frame(&trial, .Client, frame.type); error.kind != .None {
-				die_h3(state, "control admit", error)
+			if error, scope = stream_frame(&trial, .Client, frame.type); error != nil {
+				die_h3(state, "control admit", error, scope)
 				return false
 			}
 
@@ -2167,22 +2173,22 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 
 			if frame.type == FRAME_SETTINGS {
 				settings: [MAX_SETTINGS]Setting
-				count, decoded := settings_decode(frame.payload, settings[:])
+				count, decoded, decoded_scope := settings_decode(frame.payload, settings[:])
 
-				if decoded.kind != .None {
-					die_h3(state, "settings", decoded)
+				if decoded != nil {
+					die_h3(state, "settings", decoded, decoded_scope)
 					return false
 				}
 
-				peer, applied := settings_apply(settings[:count])
+				peer, applied, applied_scope := settings_apply(settings[:count])
 
-				if applied.kind != .None {
-					die_h3(state, "settings apply", applied)
+				if applied != nil {
+					die_h3(state, "settings apply", applied, applied_scope)
 					return false
 				}
 
-				if e := qpack_peer_settings(&state.qpack, &state.enc, &state.encoder, peer); e.kind != .None {
-					die_h3(state, "qpack settings", e)
+				if e, e_scope := qpack_peer_settings(&state.qpack, &state.enc, &state.encoder, peer); e != nil {
+					die_h3(state, "qpack settings", e, e_scope)
 					return false
 				}
 			}
@@ -3347,6 +3353,8 @@ Inbound :: struct {
 	acknowledge: bool,
 	fin:         bool,
 	error:       Error,
+	// Whom error ends (Error_Scope).
+	scope:       Error_Scope,
 }
 
 Drive_Stream :: struct {
@@ -3389,25 +3397,25 @@ endpoint_init :: proc(
 	limits: Limits,
 ) -> Error {
 	if ep == nil || connection == nil || !connection.initialized {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 	if role != .Client && role != .Server {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 	want := quic.Role.Client if role == .Client else quic.Role.Server
 	if connection.role != want {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
-	if error := limits_validate(limits); error.kind != .None {
+	if error := limits_validate(limits); error != nil {
 		return error
 	}
 	enc: Encoder
 	dec: Decoder
 	if error := encoder_init(&enc, enc_entries, enc_storage, refs, max_capacity, peer_blocked, limits);
-	   error.kind != .None {
+	   error != nil {
 		return error
 	}
-	if error := decoder_init(&dec, dec_entries, dec_storage, blocked, max_capacity, nil, limits); error.kind != .None {
+	if error := decoder_init(&dec, dec_entries, dec_storage, blocked, max_capacity, nil, limits); error != nil {
 		return error
 	}
 	ep^ = {}
@@ -3473,27 +3481,27 @@ stream_bytes :: proc(ep: ^Endpoint, id: u64) -> []u8 {
 
 // Control-stream preface: stream type, then one SETTINGS frame. The bytes
 // still have to be admitted with write_stream.
-encode_control :: proc(dst: []u8, settings: []Setting) -> (int, Error) {
+encode_control :: proc(dst: []u8, settings: []Setting) -> (int, Error, Error_Scope) {
 	payload: [256]u8
-	pn, perr := settings_encode(payload[:], settings)
+	pn, perr, perr_scope := settings_encode(payload[:], settings)
 
-	if perr.kind != .None {
-		return 0, perr
+	if perr != nil {
+		return 0, perr, perr_scope
 	}
 
 	tn, terr := varint_encode(dst, STREAM_CONTROL)
 
-	if terr.kind != .None {
-		return 0, terr
+	if terr != nil {
+		return 0, terr, .None
 	}
 
 	fn, ferr := frame_encode(dst[tn:], FRAME_SETTINGS, payload[:pn])
 
-	if ferr.kind != .None {
-		return 0, ferr
+	if ferr != nil {
+		return 0, ferr, .None
 	}
 
-	return tn + fn, {}
+	return tn + fn, {}, .None
 }
 
 // Headers plus an optional DATA frame. Admits both with stream_frame.
@@ -3509,51 +3517,52 @@ encode_message :: proc(
 ) -> (
 	int,
 	Error,
+	Error_Scope,
 ) {
 	if ep == nil || (ep.role != .Client && ep.role != .Server) {
-		return 0, {kind = .Invalid_Config}
+		return 0, .Invalid_Config, .None
 	}
 	if id % 4 > 1 {
-		return 0, {kind = .Invalid_Input}
+		return 0, .Invalid_Input, .None
 	}
 	slot := drive_slot(ep, id, true)
 	if slot == nil {
-		return 0, {kind = .Limit_Exceeded}
+		return 0, .Limit_Exceeded, .None
 	}
 	if !slot.sending {
 		slot.send.class = .Request
 		slot.sending = true
 	}
 	block: [STREAM_CAP]u8
-	bn, berr := headers_encode(&ep.enc, id, block[:], fields, kind)
-	if berr.kind != .None {
-		return 0, berr
+	bn, berr, berr_scope := headers_encode(&ep.enc, id, block[:], fields, kind)
+	if berr != nil {
+		return 0, berr, berr_scope
 	}
 	hn, herr := frame_encode(dst, FRAME_HEADERS, block[:bn])
-	if herr.kind != .None {
-		return 0, herr
+	if herr != nil {
+		return 0, herr, .None
 	}
 	total := hn
 	if len(body) > 0 {
 		dn, derr := frame_encode(dst[total:], FRAME_DATA, body)
 
-		if derr.kind != .None {
-			return 0, derr
+		if derr != nil {
+			return 0, derr, .None
 		}
 
 		total += dn
 	}
 	trial := slot.send
-	if error := stream_frame(&trial, ep.role, FRAME_HEADERS); error.kind != .None {
-		return 0, error
+	if error, scope := stream_frame(&trial, ep.role, FRAME_HEADERS); error != nil {
+		return 0, error, scope
 	}
 	if len(body) > 0 {
-		if error := stream_frame(&trial, ep.role, FRAME_DATA); error.kind != .None {
-			return 0, error
+		if error, scope := stream_frame(&trial, ep.role, FRAME_DATA); error != nil {
+			return 0, error, scope
 		}
 	}
 	slot.send = trial
-	return total, {}
+	return total, {}, .None
 }
 
 write_stream :: proc(ep: ^Endpoint, id: u64, data: []u8, fin: bool) -> (int, quic.Connection_Error) {
@@ -3577,8 +3586,8 @@ write_message :: proc(
 	Error,
 	quic.Connection_Error,
 ) {
-	n, err := encode_message(ep, id, dst, fields, body, kind)
-	if err.kind != .None {
+	n, err, _ := encode_message(ep, id, dst, fields, body, kind)
+	if err != nil {
 		return 0, err, .None
 	}
 	wn, qerr := write_stream(ep, id, dst[:n], fin)
@@ -3589,13 +3598,13 @@ write_message :: proc(
 // stream_frame, so a DATA frame before HEADERS stays a connection error.
 write_frame :: proc(ep: ^Endpoint, id: u64, type: u64, payload: []u8, fin: bool) -> (int, Error, quic.Connection_Error) {
 	if ep == nil {
-		return 0, {kind = .Invalid_Config}, .None
+		return 0, .Invalid_Config, .None
 	}
 
 	buf: [STREAM_CAP]u8
 	n, err := frame_encode(buf[:], type, payload)
 
-	if err.kind != .None {
+	if err != nil {
 		return 0, err, .None
 	}
 
@@ -3622,7 +3631,7 @@ accept_frame :: proc(
 	quic.Connection_Error,
 ) {
 	if ep == nil || ep.quic == nil {
-		return {error = {kind = .Invalid_Config}}, .Invalid
+		return {error = .Invalid_Config}, .Invalid
 	}
 	if qerr := read_stream(ep, id); qerr != .None {
 		return {}, qerr
@@ -3719,16 +3728,14 @@ decode_one :: proc(
 ) -> Inbound {
 	slot := drive_slot(ep, id, false)
 	if slot == nil {
-		return {error = {kind = .Need_Input}}
+		return {error = .Need_Input}
 	}
 	if slot.parsed == slot.n {
 		out: Inbound
 		out.fin = slot.fin
 
 		if !slot.fin {
-			out.error = {
-				kind = .Need_Input,
-			}
+			out.error = .Need_Input
 		}
 
 		return out
@@ -3740,12 +3747,12 @@ decode_one :: proc(
 		} else {
 			class, _, consumed, error := uni_preamble(slot.raw[slot.parsed:slot.n])
 
-			if error.kind != .None {
+			if error != nil {
 				return {error = error}
 			}
 
-			if error = uni_accept(&ep.ends, class); error.kind != .None {
-				return {error = error}
+			if accept, accept_scope := uni_accept(&ep.ends, class); accept != nil {
+				return {error = accept, scope = accept_scope}
 			}
 
 			slot.recv.class = class
@@ -3763,24 +3770,24 @@ decode_one :: proc(
 		return {consumed = taken, fin = slot.fin}
 	}
 	if slot.parsed == slot.n {
-		return {fin = slot.fin, error = {} if slot.fin else {kind = .Need_Input}}
+		return {fin = slot.fin, error = {} if slot.fin else .Need_Input}
 	}
 	rest := slot.raw[slot.parsed:slot.n]
 	switch slot.recv.class {
 	case .Encoder:
-		n, error := encoder_stream_decode(&ep.dec.table, rest, scratch, ep.limits, slot.fin)
+		n, error, scope := encoder_stream_decode(&ep.dec.table, rest, scratch, ep.limits, slot.fin)
 
-		if error.kind != .None {
-			return {error = error}
+		if error != nil {
+			return {error = error, scope = scope}
 		}
 
 		slot.parsed += n
 		return {consumed = n, fin = slot.fin && slot.parsed == slot.n}
 	case .Decoder:
-		n, error := decoder_instruction(&ep.enc, rest, slot.fin)
+		n, error, scope := decoder_instruction(&ep.enc, rest, slot.fin)
 
-		if error.kind != .None {
-			return {error = error}
+		if error != nil {
+			return {error = error, scope = scope}
 		}
 
 		slot.parsed += n
@@ -3792,7 +3799,7 @@ decode_one :: proc(
 	case .Control, .Request, .Push:
 		return decode_frame(ep, slot, fields, storage, data_dst, settings_dst, kind)
 	}
-	return {error = {kind = .Invalid_Input}}
+	return {error = .Invalid_Input}
 }
 
 decode_frame :: proc(
@@ -3805,20 +3812,20 @@ decode_frame :: proc(
 	kind: Section_Kind,
 ) -> Inbound {
 	rest := slot.raw[slot.parsed:slot.n]
-	frame, consumed, error := frame_decode(rest, ep.limits.max_frame_payload)
-	if error.kind != .None {
-		return {error = error}
+	frame, consumed, error, scope := frame_decode(rest, ep.limits.max_frame_payload)
+	if error != nil {
+		return {error = error, scope = scope}
 	}
 	trial := slot.recv
-	if error = stream_frame(&trial, peer_role(ep.role), frame.type); error.kind != .None {
-		return {error = error}
+	if error, scope = stream_frame(&trial, peer_role(ep.role), frame.type); error != nil {
+		return {error = error, scope = scope}
 	}
 	out := Inbound {
 		type = frame.type,
 	}
 	switch frame.type {
 	case FRAME_HEADERS:
-		count, _, _, acknowledge, decoded := headers_decode(
+		count, _, _, acknowledge, decoded, decoded_scope := headers_decode(
 			&ep.dec,
 			slot.id,
 			frame.payload,
@@ -3828,8 +3835,8 @@ decode_frame :: proc(
 			true,
 		)
 
-		if decoded.kind != .None && decoded.code != .H3_Message_Error {
-			return {error = decoded}
+		if decoded != nil && decoded != Error_Code.H3_Message_Error {
+			return {error = decoded, scope = decoded_scope}
 		}
 
 		out.headers = count
@@ -3837,7 +3844,7 @@ decode_frame :: proc(
 		out.error = decoded
 	case FRAME_DATA:
 		if len(data_dst) < len(frame.payload) {
-			return {error = {kind = .Destination_Undersized}}
+			return {error = .Destination_Undersized}
 		}
 
 		if len(frame.payload) > 0 {
@@ -3846,16 +3853,16 @@ decode_frame :: proc(
 
 		out.data = len(frame.payload)
 	case FRAME_SETTINGS:
-		count, decoded := settings_decode(frame.payload, settings_dst)
+		count, decoded, decoded_scope := settings_decode(frame.payload, settings_dst)
 
-		if decoded.kind != .None {
-			return {error = decoded}
+		if decoded != nil {
+			return {error = decoded, scope = decoded_scope}
 		}
 
-		applied, aerr := settings_apply(settings_dst[:count])
+		applied, aerr, aerr_scope := settings_apply(settings_dst[:count])
 
-		if aerr.kind != .None {
-			return {error = aerr}
+		if aerr != nil {
+			return {error = aerr, scope = aerr_scope}
 		}
 
 		ep.peer = applied

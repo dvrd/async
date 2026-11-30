@@ -2937,9 +2937,9 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			return true, true
 		}
 
-		frame, used, e := frame_decode(s.buf[s.parsed:s.n], 8192)
+		frame, used, e, e_scope := frame_decode(s.buf[s.parsed:s.n], 8192)
 
-		if e.kind == .Need_Input {
+		if e == .Need_Input {
 			if s.fin {
 				return true, client_fail(c, .Protocol, "truncated frame")
 			}
@@ -2951,8 +2951,8 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 		// response stream; only a stream's own fault resets just the tunnel.
 		// A frame over this client's own size cap is the tunnel's failure,
 		// whatever scope the decoder stamps on its limits.
-		if e.kind != .None {
-			if e.scope == .Connection && e.kind != .Limit_Exceeded && e.kind != .Destination_Undersized {
+		if e != nil {
+			if e_scope == .Connection && e != .Limit_Exceeded && e != .Destination_Undersized {
 				return true, client_fail(c, .Protocol, "tunnel frame")
 			}
 
@@ -2966,8 +2966,8 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 		trial := s.message
 
-		if e = stream_frame(&trial, .Server, frame.type); e.kind != .None {
-			if e.scope == .Connection {
+		if e, e_scope = stream_frame(&trial, .Server, frame.type); e != nil {
+			if e_scope == .Connection {
 				return true, client_fail(c, .Protocol, "tunnel sequence")
 			}
 
@@ -2999,7 +2999,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 				return true, true
 			}
 
-			count, _, _, ack, he := headers_decode(
+			count, _, _, ack, he, he_scope := headers_decode(
 				&c.dec,
 				s.id,
 				frame.payload,
@@ -3009,7 +3009,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 				true,
 			)
 
-			if he.kind == .Blocked {
+			if he == .Blocked {
 				s.qpack_waiting = true
 				return true, true
 			}
@@ -3019,13 +3019,13 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			// A section that was decoded is acknowledged even when its fields
 			// are then refused; one that was not is cancelled.
 			if ack {
-				if qe := qpack_ack_section(&c.qpack, &c.decoder_out, s.id); qe.kind != .None {
+				if qe := qpack_ack_section(&c.qpack, &c.decoder_out, s.id); qe != nil {
 					return true, false
 				}
 			}
 
-			if he.kind != .None {
-				if he.scope == .Connection && he.kind != .Limit_Exceeded && he.kind != .Destination_Undersized {
+			if he != nil {
+				if he_scope == .Connection && he != .Limit_Exceeded && he != .Destination_Undersized {
 					return true, client_fail(c, .Protocol, "tunnel compression")
 				}
 
@@ -3224,7 +3224,7 @@ pool_connect_check :: proc(
 	fields[4] = {":path", request.target, false}
 	copy(fields[5:], request.headers)
 	count := 5 + len(request.headers)
-	if section_check(fields[:count], .Request, true).kind != .None {
+	if checked, _ := section_check(fields[:count], .Request, true); checked != nil {
 		return 0, .Invalid_Request
 	}
 
@@ -3279,15 +3279,15 @@ client_connect_start :: proc(c: ^Client, tunnel: ^Client_Connect, fields: []Fiel
 	tunnel.stream = {transport = &c.transport, id = id}
 	c.tunnels[entry] = tunnel
 	block: [7000]u8
-	if e := qpack_prepare_fields(&c.qpack, &c.enc, &c.encoder_out, fields); e.kind != .None {
+	if e := qpack_prepare_fields(&c.qpack, &c.enc, &c.encoder_out, fields); e != nil {
 		return .Protocol
 	}
-	bn, be := headers_encode(&c.enc, id, block[:], fields, .Request, true)
-	if be.kind != .None {
+	bn, be, _ := headers_encode(&c.enc, id, block[:], fields, .Request, true)
+	if be != nil {
 		return .Invalid_Request
 	}
 	n, fe := frame_encode(tunnel.wire[:], FRAME_HEADERS, block[:bn])
-	if fe.kind != .None {
+	if fe != nil {
 		return .Invalid_Request
 	}
 	tunnel.wire_n = n
@@ -3463,7 +3463,7 @@ connect_write :: proc(s: ^Connect_Stream, src: []u8) -> (int, Connect_IO_Status)
 	count := min(len(src), min(1024, room - 4))
 	n, e := frame_encode(s.output[s.output_n:], FRAME_DATA, src[:count])
 
-	if e.kind != .None {
+	if e != nil {
 		return 0, .Pending
 	}
 
@@ -3717,21 +3717,21 @@ connect_parse_tunnel :: proc(endpoint: ^Connect_Stream, src: []u8, at: ^int) -> 
 		if endpoint.frame_remaining == 0 {
 			kind, kn, ke := varint_decode(src[at^:])
 
-			if ke.kind == .Need_Input {
+			if ke == .Need_Input {
 				return false, true
 			}
 
-			if ke.kind != .None {
+			if ke != nil {
 				return false, false
 			}
 
 			length, ln, le := varint_decode(src[at^ + kn:])
 
-			if le.kind == .Need_Input {
+			if le == .Need_Input {
 				return false, true
 			}
 
-			if le.kind != .None {
+			if le != nil {
 				return false, false
 			}
 

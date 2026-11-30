@@ -44,22 +44,22 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 	q: Qpack_Transport
 	enc: Encoder
 	dec: Decoder
-	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 4}).kind == .None)
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 4}) == nil)
 	defer qpack_transport_destroy(&q)
 	fields: [8]Field
 	storage: [1024]u8
-	_, _, _, _, waiting := headers_decode(&dec, 0, block, fields[:], storage[:], .Request, true)
-	testing.expect_value(t, waiting.kind, .Blocked)
+	_, _, _, _, waiting, _ := headers_decode(&dec, 0, block, fields[:], storage[:], .Request, true)
+	testing.expect_value(t, waiting, General_Error.Blocked)
 	feedback: Out_Stream
 
 	for b in instructions {
 		fragment := [1]u8{b}
-		n, e := qpack_feed_encoder(&q, &dec, &feedback, fragment[:])
-		testing.expect(t, e.kind == .None && n == 1)
+		n, e, _ := qpack_feed_encoder(&q, &dec, &feedback, fragment[:])
+		testing.expect(t, e == nil && n == 1)
 	}
 
-	count, _, _, ack, decoded := headers_decode(&dec, 0, block, fields[:], storage[:], .Request, true)
-	testing.expect(t, decoded.kind == .None && ack && count == 4 && q.stats.decoded_inserts > 0)
+	count, _, _, ack, decoded, _ := headers_decode(&dec, 0, block, fields[:], storage[:], .Request, true)
+	testing.expect(t, decoded == nil && ack && count == 4 && q.stats.decoded_inserts > 0)
 
 	if count == 4 {
 		testing.expect_value(t, fields[3].value, "nghttp3-value")
@@ -68,12 +68,13 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 	// The independent decoder consumes the actual transport encoder queue, not
 	// a separately constructed substitute for its capacity/insert instructions.
 	outbound: Out_Stream
-	assert(qpack_peer_settings(&q, &enc, &outbound, {qpack_max_table = 4096, qpack_blocked_streams = 4}).kind == .None)
+	settled, _ := qpack_peer_settings(&q, &enc, &outbound, {qpack_max_table = 4096, qpack_blocked_streams = 4})
+	assert(settled == nil)
 	response := []Field{{":status", "200", false}, {"x-independent", "odin-value", false}}
-	assert(qpack_prepare_fields(&q, &enc, &outbound, response).kind == .None)
+	assert(qpack_prepare_fields(&q, &enc, &outbound, response) == nil)
 	wire: [512]u8
-	n, e := headers_encode(&enc, 4, wire[:], response, .Response)
-	testing.expect_value(t, e.kind, .None)
+	n, e, _ := headers_encode(&enc, 4, wire[:], response, .Response)
+	testing.expect_value(t, e, nil)
 	instruction_hex: [4096]u8
 	block_hex: [1024]u8
 	text, peer_ok := peer_exec(
