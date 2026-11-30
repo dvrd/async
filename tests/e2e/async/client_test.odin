@@ -340,7 +340,7 @@ UC_Site :: struct {
 	roots: async.Root_Pool,
 }
 
-uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol], http1: async.H1_Server_Config = {}) -> bool {
+uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol], http1: async.H1_Server_Config = {}, http2: async.H2_Server_Config = {}) -> bool {
 	us_runtime(r)
 	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
 	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
@@ -348,6 +348,7 @@ uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocol
 		tls       = us_tls(&site.app),
 		protocols = protocols,
 		http1     = http1,
+		http2     = http2,
 	}
 
 	return us_start_shared(t, &site.app, r, config)
@@ -1019,7 +1020,10 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 // Under the address sanitizer, with the suite's other tests running beside
 // it, the HTTP/3 handshake alone took the half the attempt has, so the request
 // never reached the wire; the deadline is scaled there, not the assertions.
-UC_STALL_DEADLINE :: 2400 * time.Millisecond when .Address in ODIN_SANITIZER_FLAGS else 600 * time.Millisecond
+// At 2.4 s the HTTP/2 connect still missed it on a loaded Linux host, so it is
+// 4.8 s, and UC_STALL_LIMIT, the bound on when the failure came, 10 s.
+UC_STALL_DEADLINE :: 4800 * time.Millisecond when .Address in ODIN_SANITIZER_FLAGS else 600 * time.Millisecond
+UC_STALL_LIMIT :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
 
 // The server stalls the response head (/hold): the exchange's deadline fires
 // on each protocol and the exchange fails with .Timeout, the same kind in the
@@ -1065,7 +1069,7 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 		testing.expectf(t, j.error.kind == .Timeout, "%v: %v", want, j.error)
 		testing.expectf(t, j.failure.error.kind == .Timeout, "%v: client_exchange_failure(...).error: %v", want, j.failure.error)
 		testing.expectf(t, j.bound && j.protocol == want, "%v: ran on %v", want, j.protocol)
-		testing.expectf(t, took >= 250 * time.Millisecond && took < 5 * time.Second, "%v: failed after %v", want, took)
+		testing.expectf(t, took >= 250 * time.Millisecond && took < UC_STALL_LIMIT, "%v: failed after %v", want, took)
 		testing.expectf(t, j.sent_begin == {false, false}, "%v: sent right after the begin: %v", want, j.sent_begin)
 		testing.expectf(t, j.saw_wire, "%v: the request was seen on the wire while the head was awaited", want)
 		testing.expectf(t, !j.saw_started, "%v: no response started", want)
@@ -1258,10 +1262,16 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// The factor client_default_deadline_ends_at_the_head scales its times by.
+// Under the address sanitizer on CI the TLS connects alone took more than a
+// second, so the head bound fired before any head could come; the times are
+// scaled there, not the assertions.
+UC_HEAD_SCALE :: 4 when .Address in ODIN_SANITIZER_FLAGS else 1
+
 // The head bound of client_test's default-deadline test: Client_Config's
 // head_timeout, which stands in for CLIENT_DEFAULT_TIMEOUT there so the test
-// takes seconds instead of the default's 30.
-UC_HEAD_TIMEOUT :: time.Second
+// takes seconds instead of the default's 30. UC_HEAD_SCALE seconds.
+UC_HEAD_TIMEOUT :: UC_HEAD_SCALE * time.Second
 
 // The client's default deadline (plan 082 review, F6): head_timeout
 // (CLIENT_DEFAULT_TIMEOUT, 30 s, when zero) bounds an exchange begun without
@@ -1271,10 +1281,11 @@ UC_HEAD_TIMEOUT :: time.Second
 // arriving whole into the client's buffers); a server that sends no head
 // fails at the bound; and CLIENT_NO_DEADLINE waits for a head that comes
 // past it (US_LATE_HEAD, 3 s): after the other exchanges ended, so only that
-// head's arrival wakes the client's task.
+// head's arrival wakes the client's task. Under the address sanitizer every
+// one of these times is UC_HEAD_SCALE times as long.
 @(test)
 client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, UC_HEAD_SCALE * 60 * time.Second)
 	defer free_all(context.temp_allocator)
 	testing.expect_value(t, async.CLIENT_DEFAULT_TIMEOUT, 30 * time.Second)
 	r: async.Runtime
@@ -1298,15 +1309,15 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 	}
-	// About 2 s for H1R_STREAM_BYTES.
-	pace := H1R_STREAM_BYTES / 2
+	// About 2 s (times UC_HEAD_SCALE) for H1R_STREAM_BYTES.
+	pace := H1R_STREAM_BYTES / (2 * UC_HEAD_SCALE)
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/stream", timeout = -1, pace = pace},
 		{client = 1, method = .GET, path = "/stream", timeout = -1, pace = pace},
 		{client = 2, method = .GET, path = "/hold", timeout = -1},
 		{client = 3, method = .GET, path = "/late-head", unbounded = true},
 	}
-	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:], limit = 30 * time.Second}
+	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:], limit = UC_HEAD_SCALE * 30 * time.Second}
 	uc_run(t, &run, &r)
 	for &j, i in jobs {
 		log.infof("job %d (%s, client %d): %v, status %d, %d octets, after %v", i, j.path, j.client, j.error.kind, j.status, len(j.received), time.tick_diff(j.began, j.ended))
@@ -1314,11 +1325,11 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	for i in 0 ..< 2 {
 		j := &jobs[i]
 		testing.expectf(t, j.error.kind == .None && len(j.received) == H1R_STREAM_BYTES, "the paced download %d completed: %v, %d octets", i, j.error, len(j.received))
-		testing.expectf(t, time.tick_diff(j.began, j.ended) > UC_HEAD_TIMEOUT + 500 * time.Millisecond, "download %d outlasted the head bound (%v)", i, time.tick_diff(j.began, j.ended))
+		testing.expectf(t, time.tick_diff(j.began, j.ended) > UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 500 * time.Millisecond, "download %d outlasted the head bound (%v)", i, time.tick_diff(j.began, j.ended))
 	}
 	hold := &jobs[2]
 	waited := time.tick_diff(hold.began, hold.ended)
-	testing.expectf(t, hold.error.kind == .Timeout && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
+	testing.expectf(t, hold.error.kind == .Timeout && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
 	late := &jobs[3]
 	testing.expectf(t, late.error.kind == .None && late.status == 200 && string(late.received[:]) == "late", "CLIENT_NO_DEADLINE waited for the late head: %v %d %q", late.error, late.status, string(late.received[:]))
 	testing.expectf(t, time.tick_diff(late.began, late.ended) >= US_LATE_HEAD, "the late head came past the bound (%v)", time.tick_diff(late.began, late.ended))

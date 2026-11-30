@@ -65,7 +65,7 @@ CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-
 task test:odin -- --package async --e2e -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 ```
 
-On macOS Apple's clang cannot link it: put Homebrew's LLVM first, `PATH="$(brew --prefix llvm)/bin:$PATH"`, and set `ASAN_OPTIONS=log_path=<dir>/asan` to keep the reports in files. A test whose timing bound cannot hold under the sanitizer scales the bound when `.Address in ODIN_SANITIZER_FLAGS` (as `UC_STALL_DEADLINE` does) or skips with a note saying why; its assertions stay as they are.
+On macOS Apple's clang cannot link it: put Homebrew's LLVM first, `PATH="$(brew --prefix llvm)/bin:$PATH"`, and set `ASAN_OPTIONS=log_path=<dir>/asan` to keep the reports in files. A test whose timing bound cannot hold under the sanitizer scales the bound when `.Address in ODIN_SANITIZER_FLAGS` (as `UC_STALL_DEADLINE` does, or `UC_HEAD_SCALE` for a test whose times depend on one another) or skips with a note saying why; its assertions stay as they are.
 
 ## Fuzz tests
 

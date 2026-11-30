@@ -968,6 +968,14 @@ client_closes_cleanly_after_a_complete_response :: proc(t: ^testing.T) {
 // for a write, sees the answer while the caller pushes nothing, and
 // client_exchange_head returns it at once (well before the 5 s deadline);
 // the upload then stops.
+//
+// "At once" is under a second from the begin, the connect and the TLS
+// handshake included. Under the address sanitizer on a loaded host the TLS
+// cases took 1 to 1.4 s (the next test's TLS failures 1.2 to 1.8 s), so
+// there the bound and the deadline are CC_EARLY_SCALE times as long; the
+// assertions stay as they are.
+CC_EARLY_SCALE :: 4 when .Address in ODIN_SANITIZER_FLAGS else 1
+
 @(test)
 client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -989,7 +997,7 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 				{
 					path = "/refuse",
 					upload = CC_REFUSE_UPLOAD,
-					timeout = 5 * time.Second,
+					timeout = CC_EARLY_SCALE * 5 * time.Second,
 					hold = true,
 					pause = test.pause,
 					chunked = test.chunked,
@@ -1005,7 +1013,7 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 			testing.expectf(t, j.error.kind == .None && j.status == 413, "%s: %v %d", name, j.error, j.status)
 			testing.expectf(t, j.received == len(CC_REFUSE_BODY), "%s: %d of %d body bytes", name, j.received, len(CC_REFUSE_BODY))
 			testing.expectf(t, j.sent == test.pause, "%s: %d bytes pushed", name, j.sent)
-			testing.expectf(t, j.head && took < time.Second, "%s: the answer came after %v", name, took)
+			testing.expectf(t, j.head && took < CC_EARLY_SCALE * time.Second, "%s: the answer came after %v", name, took)
 			// The client waits for the answer instead of yielding in a loop.
 			testing.expectf(t, j.wrong_phase < 100, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, j.late_write.kind == .Peer_Closed, "%s: a write after the early answer: %v", name, j.late_write)
@@ -1021,7 +1029,8 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 // pushed body unread (a reset where some was pushed). The caller pushes
 // nothing more, so no write can see it: the wake for read fails the exchange
 // at once (not at its 5 s deadline), client_exchange_head returns the
-// failure, and the client neither spins nor waits.
+// failure, and the client neither spins nor waits. The bound and the
+// deadline scale as in the test above (CC_EARLY_SCALE).
 @(test)
 client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -1045,7 +1054,7 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 				{
 					path = "/hang-up",
 					upload = CC_REFUSE_UPLOAD,
-					timeout = 5 * time.Second,
+					timeout = CC_EARLY_SCALE * 5 * time.Second,
 					hold = true,
 					pause = test.pause,
 					chunked = test.chunked,
@@ -1057,7 +1066,7 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 			took := time.tick_diff(j.began, j.ended)
 			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure.http.kind, took, j.sent, j.wrong_phase, run.resumes)
 			testing.expectf(t, !j.head && j.error.kind != .None && j.error.kind != .Timeout, "%s: %v", name, j.error)
-			testing.expectf(t, j.done && took < time.Second, "%s: the failure came after %v", name, took)
+			testing.expectf(t, j.done && took < CC_EARLY_SCALE * time.Second, "%s: the failure came after %v", name, took)
 			testing.expectf(t, j.wrong_phase < 10, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, run.resumes < 100, "%s: %d resumes", name, run.resumes)
 			free(run, runtime.heap_allocator())

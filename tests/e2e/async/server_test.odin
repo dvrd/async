@@ -27,8 +27,8 @@ US_ECHO_BYTES :: 20000
 US_SLOW :: 100 * time.Millisecond
 // /late-head answers this long after it arrived: past UC_HEAD_TIMEOUT, the
 // head_timeout of the client that asks, and after that test's other
-// exchanges ended (client_test.odin).
-US_LATE_HEAD :: 3 * time.Second
+// exchanges ended (client_test.odin). Scaled with that bound (UC_HEAD_SCALE).
+US_LATE_HEAD :: UC_HEAD_SCALE * 3 * time.Second
 
 US_Route :: enum {
 	Missing,
