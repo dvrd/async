@@ -238,11 +238,13 @@ session) takes any caller.
 - **Any-thread by design**, unchanged and documented as such: the server
   side's `*_shutdown` (`server_shutdown`, `h1_server_shutdown`,
   `h2_server_shutdown`, `h3_listener_shutdown`), `h3_listener_wake`,
-  `h2_server_stats`, `h3_listener_port`, `server_port`, `deferred_producer_complete`,
+  `h1_server_stats` and `h2_server_stats` (atomic counters, behind the same
+  gate as the shutdowns), `h3_listener_port`, `server_port`,
+  `deferred_producer_complete`,
   `deferred_producer_release`, the `request_*` field getters (method, path,
   headers, `request_peer`, ...), and the pure procs (`error_from_*`,
-  `deadline_*`, `coding_*`, `address_public_only`). The shutdowns and
-  `h3_listener_wake` pass a gate (`Any_Thread_Gate`, server.odin) that the
+  `deadline_*`, `coding_*`, `address_public_only`). The shutdowns,
+  `h3_listener_wake` and the two stats calls pass a gate (`Any_Thread_Gate`, server.odin) that the
   handle's destroy closes: a call racing the destroy, or made after it, does
   nothing. `client_shutdown` and `h2_client_shutdown` are not any-thread: they
   return `.Wrong_Task` off the owner's task. `ws_session_stats` is an
