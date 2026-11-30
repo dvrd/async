@@ -167,7 +167,7 @@ client_echo_handler :: proc(r: ^Server_Request, w: ^Server_Response, user: rawpt
 			continue
 		case .Pending:
 			return .Waiting
-		case General_Error.Peer_Closed:
+		case .EOF:
 			_ = response_bytes(w, 200, e.body[:e.n])
 		}
 		free(e)
@@ -245,7 +245,7 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 			n: int
 			n, error = client_exchange_read(&run.x, run.body[run.body_n:])
 			run.body_n += n
-			if error == General_Error.Peer_Closed {
+			if error == .EOF {
 				error = {}
 				client_exchange_destroy(&run.x)
 				run.idle = len(c._conns) == 1 && c._conns[0].state == .Idle

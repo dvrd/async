@@ -123,13 +123,13 @@ main :: proc() {
 			async.wait_idle(&r)
 
 			if mode == "cancel" {
-				assert(async.close_connect(connecting) == async.General_Error.Closed)
+				assert(async.close_connect(connecting) == .Handle_Closed)
 			} else if mode == "elapsed" {
-				assert(state.result == async.General_Error.Timeout)
+				assert(state.result == .Deadline_Exceeded)
 			} else if mode == "success" {
 				assert(state.result == nil)
 			} else if mode == "refusal" {
-				assert((state.result.(net.Network_Error) or_else nil) != nil)
+				assert(async.is_network_error(async.error_from_runtime(state.result)))
 			}
 
 			pending_count += state.pending
@@ -142,11 +142,11 @@ main :: proc() {
 				failures += 1
 			}
 
-			if state.result == async.General_Error.Timeout {
+			if state.result == .Deadline_Exceeded {
 				timeouts += 1
 			}
 		} else {
-			assert((error.(net.Network_Error) or_else nil) != nil && (mode == "refusal" || mode == "backlog"))
+			assert(async.is_network_error(async.error_from_runtime(error)) && (mode == "refusal" || mode == "backlog"))
 			failures += 1
 		}
 

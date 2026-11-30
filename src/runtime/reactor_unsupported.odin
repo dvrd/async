@@ -14,17 +14,17 @@ _Platform_Error :: enum i32 {
 }
 
 reactor_kernel_init :: proc(_: ^Reactor) -> Error {
-	return .Unsupported
+	return .Unsupported_Operation
 }
 reactor_kernel_attach :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
-	return .Unsupported
+	return .Unsupported_Operation
 }
 reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 reactor_kernel_interrupt :: proc(_: ^Reactor) -> Error {
-	return .Unsupported
+	return .Unsupported_Operation
 }
 reactor_kernel_wait :: proc(_: ^Reactor, _: []Ready_Event, _: time.Duration) -> (int, Error) {
-	return 0, .Unsupported
+	return 0, .Unsupported_Operation
 }
 reactor_kernel_destroy :: proc(_: ^Reactor) {}
 
@@ -34,7 +34,7 @@ set_close_on_exec :: proc(_: net.TCP_Socket) -> Error {
 }
 
 socket_send_once :: proc(_: net.TCP_Socket, _: []byte) -> (int, Error) {
-	return 0, .Unsupported
+	return 0, .Unsupported_Operation
 }
 
 // Without a vectored send: the parts one write at a time, as socket_send_once
@@ -58,5 +58,5 @@ socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int,
 }
 
 socket_probe_once :: proc(_: net.TCP_Socket) -> (Stream_Probe, Error) {
-	return .Invalid, .Unsupported
+	return .Invalid, .Unsupported_Operation
 }

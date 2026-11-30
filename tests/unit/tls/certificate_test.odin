@@ -183,7 +183,7 @@ store_capacity_and_foreign_stale_handles_preserve_owners :: proc(t: ^testing.T) 
 	old, _ := certificate_acquire(store)
 	stale := old
 	_, full := certificate_acquire(store)
-	testing.expect_value(t, full, .Capacity)
+	testing.expect_value(t, full, .Too_Many_Generations)
 	testing.expect_value(t, certificate_release(other, &old), .Invalid_Lease)
 	testing.expect_value(t, old, stale)
 	candidate := certificate_test_make_credential()
@@ -192,7 +192,7 @@ store_capacity_and_foreign_stale_handles_preserve_owners :: proc(t: ^testing.T) 
 	defer credential_destroy(&blocked)
 	original := blocked
 	before, _ := certificate_stats(store)
-	testing.expect_value(t, certificate_publish(store, &blocked), .Capacity)
+	testing.expect_value(t, certificate_publish(store, &blocked), .Too_Many_Generations)
 	testing.expect_value(t, blocked, original)
 	after, _ := certificate_stats(store)
 	testing.expect_value(t, before, after)
@@ -211,11 +211,11 @@ store_capacity_and_foreign_stale_handles_preserve_owners :: proc(t: ^testing.T) 
 	defer certificate_destroy(one)
 	first = certificate_test_make_credential()
 	assert(certificate_publish(one, &first) == nil)
-	testing.expect_value(t, certificate_publish(one, &blocked), .Capacity)
+	testing.expect_value(t, certificate_publish(one, &blocked), .Too_Many_Generations)
 	testing.expect_value(t, blocked, original)
 	tiny := certificate_test_make_store({max_retained_bytes = 1})
 	defer certificate_destroy(tiny)
-	testing.expect_value(t, certificate_publish(tiny, &blocked), .Capacity)
+	testing.expect_value(t, certificate_publish(tiny, &blocked), .Too_Many_Generations)
 	testing.expect_value(t, blocked, original)
 	assert(certificate_close(store) == nil)
 	testing.expect_value(t, certificate_publish(store, &blocked), Certificate_Error.Certificate_Closed)
@@ -521,7 +521,7 @@ store_destroying_generation_stays_charged_until_free_completes :: proc(t: ^testi
 		testing.expect_value(t, snapshot.retained_bytes, 2 * bytes)
 		testing.expect_value(t, certificate_destroy(store), .Busy)
 		preserved := candidate
-		testing.expect_value(t, certificate_publish(store, &candidate), .Capacity)
+		testing.expect_value(t, certificate_publish(store, &candidate), .Too_Many_Generations)
 		testing.expect_value(t, candidate, preserved)
 		current, error := certificate_acquire(store)
 		testing.expect_value(t, error, nil)
@@ -592,7 +592,7 @@ certificate_test_race_reader :: proc(work: ^Certificate_Test_Race_Work) {
 		if error == Certificate_Error.Certificate_Closed {
 			return
 		}
-		if error == .Capacity {
+		if error == .Too_Many_Generations {
 			continue
 		}
 		if error != nil {
@@ -666,7 +666,7 @@ store_races_distinct_leases_rotation_and_close_with_bounded_storage :: proc(t: ^
 	for _ in 0 ..< 16 {
 		candidate := certificate_test_make_credential(certificate_test_audit_allocator(&audit))
 		error := certificate_publish(store, &candidate)
-		testing.expect(t, error == nil || error == .Capacity)
+		testing.expect(t, error == nil || error == .Too_Many_Generations)
 		if error == nil {
 			accepted += 1
 		}
@@ -837,7 +837,7 @@ lease_retain_rejects_capacity_stale_foreign_and_closed_without_consuming_source 
 	original, e := certificate_acquire(owner)
 	assert(e == nil)
 	_, capacity := certificate_lease_retain(owner, original)
-	testing.expect_value(t, capacity, Certificate_Error.Capacity)
+	testing.expect_value(t, capacity, Certificate_Error.Too_Many_Generations)
 	_, foreign_error := certificate_lease_generation(other, original)
 	testing.expect_value(t, foreign_error, Certificate_Error.Invalid_Lease)
 	testing.expect_value(t, certificate_close(owner), Certificate_Error.None)
@@ -952,7 +952,7 @@ certificate_test_signer :: proc(work: ^Certificate_Test_Signer) {
 	message := transmute([]u8)string("certificate replaced under load")
 	for intrinsics.atomic_load(work.running) {
 		lease, credential, error := certificate_pin(work.cert)
-		if error == .Capacity {
+		if error == .Too_Many_Generations {
 			continue
 		}
 		if error != nil {

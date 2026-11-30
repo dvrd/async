@@ -235,7 +235,7 @@ wrap :: proc(s: ^Flow) -> bool {
 
 	if error != nil {
 		s.handoff_error = error
-		if error == .Timeout {
+		if error == .Deadline_Exceeded {
 			s.request_error = .Timeout
 		}
 		assert(async.close(s.socket) == nil)

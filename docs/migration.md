@@ -12,31 +12,59 @@ The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed
 
 ```odin
 // shared:async/runtime
-Error :: union #shared_nil {General_Error, net.Network_Error, runtime.Allocator_Error, Platform_Error}
+Error :: union #shared_nil {
+	General_Error,
+	net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error, net.Bind_Error,
+	net.TCP_Send_Error, net.UDP_Send_Error, net.TCP_Recv_Error, net.UDP_Recv_Error,
+	net.Socket_Info_Error, net.Socket_Option_Error, net.Set_Blocking_Error, net.Shutdown_Error,
+	net.Connection_Error,
+	runtime.Allocator_Error, Platform_Error,
+}
 // shared:async
 Error :: union #shared_nil {
-	General_Error, net.Network_Error, mem.Allocator_Error, Platform_Error,
+	General_Error, <the runtime's core:net enums>, net.Resolve_Error, mem.Allocator_Error, Platform_Error,
 	HTTP_Error, HTTP2_Error, H2_Error_Code, Coding_Decode_Error, Budget_Scope_Error, WS_Upgrade_Error,
 	TLS_General_Error, TLS_Protocol_Error, TLS_Client_Error, TLS_Hello_Error, TLS_Record_Error,
 	TLS_Handshake_Error, TLS_Authentication_Error, TLS_Cert_Pool_Error, TLS_Server_Handshake_Error, TLS_IO_Error,
+	Certificate_Error,
 }
 ```
+
+A socket call's failure is the cause core:net reported, kept exactly (`net.Dial_Error.Network_Unreachable`, not a generic kind): core:net's per-call enums are variants of their own, compared with their enum (`err == net.Dial_Error.Refused`), and `is_timeout(err)` tells any timeout, ours or core:net's, as Go's `net.Error.Timeout()` does. `is_network_error(err)` tells any core:net cause.
+
+`General_Error` keeps only this library's own events; its members that repeated a core:net name are renamed after Go's sentinels:
+
+| Old member | New | Notes |
+| --- | --- | --- |
+| `Peer_Closed` | `EOF` | the peer finished what it sent (io.EOF): a socket or Stream at its end, a body, a stream, GOAWAY, a Close frame. core:net's `Connection_Error.Peer_Closed` from `error_from_net` stays itself |
+| `Closed` | `Handle_Closed` | this side closed, shut down or destroyed the handle (net.ErrClosed) |
+| `Cancelled` | `Host_Cancelled` | the host cancelled (context.Canceled) |
+| `Timeout` | `Deadline_Exceeded` | this library's deadline (os.ErrDeadlineExceeded); check any timeout with `is_timeout(err)` |
+| `Invalid_Socket` | `Bad_Socket` | a socket handle the runtime does not hold, or one of another kind |
+| `Refused` | `Policy_Refused` | a local policy refused; a peer refusing a connection is `net.Dial_Error.Refused` |
+| `Unsupported` | `Unsupported_Operation` | errors.ErrUnsupported |
+| `No_Progress` | removed: `net.Connection_Error.No_Progress` | a socket send that wrote nothing is core:net's event |
 
 The calls of every facade return the condition they returned before, as a value of the union. Rewrites:
 
 | Old | New |
 | --- | --- |
 | `err.kind == .None`, `err.kind != .None` | `err == nil`, `err != nil` |
-| `err.kind == .Pending` (and `.Timeout`, `.Capacity`, `.Peer_Reset`, `.Wrong_Task`, `.Wrong_Phase`, `.Not_Initialized`, `.Unsupported`, ...) | `err == .Pending` |
-| `err.kind == .Closed` (and `.Peer_Closed`, `.Cancelled`, `.Invalid_Socket`, `.No_Progress`, `.Refused`; at the root also `.Invalid_Config`, `.Already_Initialized`) | `err == General_Error.Closed`: another variant has the name too |
+| `err.kind == .Pending` (and `.Capacity`, `.Peer_Reset`, `.Wrong_Task`, `.Wrong_Phase`, `.Not_Initialized`, ...) | `err == .Pending` |
+| `err.kind == .Peer_Closed`, `.Closed`, `.Cancelled`, `.Invalid_Socket`, `.Refused`, `.Unsupported` | `err == .EOF`, `.Handle_Closed`, `.Host_Cancelled`, `.Bad_Socket`, `.Policy_Refused`, `.Unsupported_Operation` |
+| `err.kind == .Timeout` | `err == .Deadline_Exceeded` for this library's deadline; `is_timeout(err)` for any timeout |
+| `err.kind == .No_Progress` | `err == net.Connection_Error.No_Progress` |
+| at the root, `err.kind == .Invalid_Config`, `.Already_Initialized` | `err == General_Error.Invalid_Config`: a capsule's enum has the name too |
 | `#partial switch err.kind { case .None: ... case .Pending: ... }` | `switch err { case nil: ... case .Pending: ... }` |
-| `{kind = .X}`, `Error{kind = .X}` | `.X` (`General_Error.X` for the names above) |
+| `{kind = .X}`, `Error{kind = .X}` | `.X` (renamed as above; `General_Error.Invalid_Config` at the root) |
 | `Error_Kind` | `General_Error` (root and runtime); a variable that held `err.kind` holds `Error` |
-| `{kind = .Network_Error, network_cause = c}`; `err.network_cause` | `net.Network_Error(c)`; `err.(net.Network_Error)` |
+| `{kind = .Network_Error, network_cause = c}`; `err.network_cause` | `c` itself (`net.Dial_Error.Refused`); `err.(net.Dial_Error)` for one enum, `is_network_error(err)` for any; `error_from_net(e)` unpacks a `net.Network_Error` |
+| `err.kind == .Network_Error` | `is_network_error(err)` |
 | `{kind = .Allocation_Failed, allocation_cause = c}`; `err.allocation_cause` | `c`; `err.(mem.Allocator_Error)` |
 | `{kind = .System_Error, system_code = n}`; `err.system_code` | `Platform_Error(n)`; `err.(Platform_Error)` (`posix.Errno` or `linux.Errno`: `err == Platform_Error.EBADF`) |
-| `{kind = .Peer_Closed, network_cause = Connection_Error.Peer_Closed}` from `error_from_net`/`error_from_tls` | `General_Error.Peer_Closed` (likewise `.Closed`, `.Cancelled`, `.No_Progress`, `.Timeout`: the `General_Error` member alone) |
-| `.Network_Error` + `Protocol_Failed` (invalid peer data, a TLS failure) | `net.Network_Error(net.Connection_Error.Protocol_Failed)` |
+| `error_from_net` of `Connection_Error.Peer_Closed`, `.Closed`, `.Cancelled`, a `Timeout`, a `Connection_Closed` (`.Peer_Closed`, `.Closed`, `.Cancelled`, `.Timeout` kinds) | the core:net value itself. A Stream's read, write, close and handshake report the runtime's own events the TLS bridge carried as `.EOF`, `.Handle_Closed`, `.Host_Cancelled` and `.Deadline_Exceeded`, as before |
+| `error_from_tls` of `Close_Notify`, `io.Error.EOF` | `.EOF` |
+| `.Network_Error` + `Protocol_Failed` (invalid peer data, a TLS failure) | `net.Connection_Error.Protocol_Failed` |
 | `error_from_tls` of `Entropy_Unavailable`, `Clock_Unavailable`, `Failed_Key_Share_Generation` (`.System_Error`) | the `TLS_General_Error` itself |
 | a runtime procedure's error (`read`, `accept`, `adopt`, `init`, ...) returned from a facade | `error_from_runtime(err)`; a variable that holds one is `Runtime_Error` |
 
@@ -44,7 +72,7 @@ Each `*_failure` returns the root `Error` holding the most specific cause (a bud
 
 | Old field | New |
 | --- | --- |
-| `Stream_Failure.error`, `.tls` | `stream_failure(s)`: the TLS cause (a `TLS_*_Error`) when there is one, else the Error. A `Certificate_Error` cause is `error_from_tls`'s value (`.Invalid_Config`, ...) |
+| `Stream_Failure.error`, `.tls` | `stream_failure(s)`: the TLS cause (a `TLS_*_Error`, a `Certificate_Error`) when there is one, else the Error |
 | `Stream_Failure.dns` | `stream_dns_status(s) -> DNS_Status`; the DNS error's cause is the Stream's Error |
 | `H1_Failure.error`, `.http`, `.decode`, `.budget` (`h1_exchange_failure`, `h1_server_failure`) | the `Error` returned: `Budget_Scope_Error`, `Coding_Decode_Error`, `HTTP_Error` (not its `IO_Failed`/`Deadline_Failed`, which repeat the Error), else the Error. `failure.http == .Body_Oversized` is `h1_exchange_failure(x) == HTTP_Error.Body_Oversized` |
 | `h1_exchange_check(...).error`, `.http` | `h1_exchange_check(...)`: the `HTTP_Error` of the broken rule, nil when it encodes (`h1_exchange_begin` returns `.Invalid_Config` for it) |
@@ -68,7 +96,7 @@ Root names:
 | --- | --- |
 | `Error` (alias of `rt.Error`) | `Error`, the root's own union; the runtime's is `Runtime_Error` |
 | `Error_Kind` | `General_Error` (`rt.General_Error`) |
-| none | `Platform_Error`, `Runtime_Error`, `error_from_runtime` |
+| none | `Platform_Error`, `Runtime_Error`, `error_from_runtime`, `is_timeout`, `is_network_error` (and `is_timeout`, `is_network_error`, `network_error` in `shared:async/runtime`) |
 | `Stream_Failure`, `H1_Failure`, `H2_Failure`, `H3_Failure`, `Client_Failure`, `Server_Failure`, `WS_Failure` | removed: `*_failure` returns `Error` |
 | `Exchange_Error`, `Exchange_Error_Kind` | removed: `exchange_init`, `exchange_respond`, `exchange_finish`, `exchange_complete` return `Error` (`.Invalid_State` and `.Pending_Body` are `.Wrong_Phase`, `.Length_Mismatch` is `HTTP_Error.Invalid_Content_Length`, `.Invalid_Head` + `protocol` is the `HTTP_Error`, `.Budget_Rejected` + `budget` the `Budget_Scope_Error`, `.Allocation_Failed` + `allocation` the allocator's error); `exchange_fail` takes `Error`; `Exchange_Body.failure` is `Error` |
 | `HTTP_Error` (`http.Error`, the union), `HTTP_General_Error` (`http.HTTP_Error`) | `HTTP_Error` is `http.HTTP_Error`; the union `http_url_parse` and `http_alt_svc_parse` return is `HTTP_Parse_Error` |
@@ -76,9 +104,11 @@ Root names:
 | `H2_General_Error` (`http2.HTTP2_Error`) | `HTTP2_Error` |
 | `H2_Engine_Error` (`http2.Error`) | removed: its variants `HTTP2_Error`, `H2_Error_Code`, `mem.Allocator_Error` and `Budget_Scope_Error` are the root's |
 
+`Certificate_Error` (package `tls`) renames `Capacity` to `Too_Many_Generations` (Go's limit names) and is a variant of the root's `Error`: `*_failure` reports it (`Certificate_Error.No_Certificate` for a handshake with nothing to serve). `No_Certificate`, `Leaf_Expired`, `Leaf_Not_Yet_Valid`, `Key_Usage` and `Extended_Key_Usage` keep their names: `Cert_Pool_Error.No_Certificates` and x509.Error's `Expired` and `Incompatible_Usage` are variants of `tls.Error` as well.
+
 `H3_Client_Error`, `WS_Error`, `WS_Frame_Error`, `WS_Message_Error`, `Budget_Error`, `Budget_Allocator_Error` and `TLS_Error` keep their names. `runtime.Scheduler_Error` is `General_Error`.
 
-**Hosts check** (read only, at their current trees). Saba reads `error.kind` 259 times and `err.kind` 50 times, writes about 135 `{kind = .X}` literals (some are Saba's own types), names `async.Error_Kind` 4 times and `network_cause` 10 times, and calls `h3_exchange_failure` and `h3_tunnel_failure` (2 each, into `async.H3_Failure` fields) and `h2_client_failure(...).error` once: rewrite the reads as above, keep `async.Error` in the `H3_Failure` fields and read the peer code with `h3_exchange_peer_code`/`h3_tunnel_peer_code`. Surf reads `error.kind` 287 times, names `async.Error_Kind` once, reads `network_cause` 6, `allocation_cause` 4 and `system_code` 3 times, keeps an `async.WS_Failure` (`upgrade.status`, `.upgrade`, `.http.kind`, `.tls`: use `ws_dial_failure` and `ws_dial_status`), reads `client_exchange_failure(...)`'s `.http`, `.h2.http`, `.h3.http`, `.decode` and `.tls` (13 field reads: one `client_exchange_failure` value now, switch on its variant), and takes `async.Owned_Error` in `body_chunk_error` as the owned union: that is `async.Owned_Chunk_Error` now.
+**Hosts check** (read only, at their current trees). Saba reads `error.kind` 259 times and `err.kind` 50 times, writes about 135 `{kind = .X}` literals (some are Saba's own types), names `async.Error_Kind` 4 times and `network_cause` 10 times, and calls `h3_exchange_failure` and `h3_tunnel_failure` (2 each, into `async.H3_Failure` fields) and `h2_client_failure(...).error` once: rewrite the reads as above, keep `async.Error` in the `H3_Failure` fields and read the peer code with `h3_exchange_peer_code`/`h3_tunnel_peer_code`. Checks of the renamed members (`kind == .X`, `case .X`, `{kind = .X}`, some on Saba's own enums): `Peer_Closed` 12, `Closed` 22, `Cancelled` 19, `Timeout` 26 (each one either `.Deadline_Exceeded` or `is_timeout`), `Refused` 3, `Unsupported` 2, `Network_Error` 10 (`is_network_error`, or the core:net enum it means; Saba names `Network_Unreachable` 4 times), `System_Error` 1. Surf reads `error.kind` 287 times, names `async.Error_Kind` once, reads `network_cause` 6, `allocation_cause` 4 and `system_code` 3 times, keeps an `async.WS_Failure` (`upgrade.status`, `.upgrade`, `.http.kind`, `.tls`: use `ws_dial_failure` and `ws_dial_status`), reads `client_exchange_failure(...)`'s `.http`, `.h2.http`, `.h3.http`, `.decode` and `.tls` (13 field reads: one `client_exchange_failure` value now, switch on its variant), and takes `async.Owned_Error` in `body_chunk_error` as the owned union: that is `async.Owned_Chunk_Error` now. Its checks of the renamed members: `Peer_Closed` 6, `Closed` 20, `Cancelled` 15, `Timeout` 8, `Invalid_Socket` 1, `No_Progress` 1, `Refused` 6, `Unsupported` 1, `Network_Error` 1. Neither host names `Certificate_Error.Capacity`.
 
 ### One Certificate, chosen per handshake; TLS configs take Go's names
 

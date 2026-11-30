@@ -14,7 +14,7 @@ main :: proc() {
 	error = async.register(&runtime, &task)
 	assert(error == nil)
 	_, error = async.begin_connect(&runtime, &task, {net.IP4_Loopback, 80})
-	assert(error == .Unsupported)
+	assert(error == .Unsupported_Operation)
 	tcp, tcp_error := async.listen(&runtime, &task, {net.IP4_Loopback, 0})
 	assert(tcp_error == nil)
 	error = async.close(tcp)

@@ -158,7 +158,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				if !c.signalled {
 					c.signalled = true
 					if !sync.sema_wait_with_timeout(c.signal, 10 * time.Second) {
-						client_record(c, .Timeout)
+						client_record(c, .Deadline_Exceeded)
 						continue
 					}
 				}
@@ -189,7 +189,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				}
 				continue
 			case .Pending:
-			case General_Error.Peer_Closed:
+			case .EOF:
 				c.early = true
 				c.step = .Head
 				continue
@@ -199,7 +199,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		case .Finish:
 			error = h1_exchange_finish(&c.x, c.trailers)
-			if error == General_Error.Peer_Closed {
+			if error == .EOF {
 				c.early = true
 				error = {}
 			}
@@ -250,7 +250,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 				c.received_n += n
 				continue
 			case .Pending:
-			case General_Error.Peer_Closed:
+			case .EOF:
 				c.step = .Done
 				continue
 			case:
@@ -566,7 +566,7 @@ h1_client_chunked_upload_with_trailers :: proc(t: ^testing.T) {
 
 // Trailers h1_exchange_finish refuses: an invalid field or one that frames,
 // routes or authenticates the message is .Invalid_Config and leaves the
-// exchange unfailed; trailers on a Content-Length upload are .Unsupported.
+// exchange unfailed; trailers on a Content-Length upload are .Unsupported_Operation.
 @(test)
 h1_client_refuses_trailers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -581,7 +581,7 @@ h1_client_refuses_trailers :: proc(t: ^testing.T) {
 		{"content-length", -1, {{"Content-Length", "1"}}, General_Error.Invalid_Config},
 		{"transfer-encoding", -1, {{"Transfer-Encoding", "chunked"}}, General_Error.Invalid_Config},
 		{"host", -1, {{"host", "example.test"}}, General_Error.Invalid_Config},
-		{"fixed length", 1, {{"X-Checksum", "abc"}}, .Unsupported},
+		{"fixed length", 1, {{"X-Checksum", "abc"}}, .Unsupported_Operation},
 	}
 	for test in cases {
 		c := new(Client, runtime.heap_allocator())
@@ -655,7 +655,7 @@ h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
 	}
 	run_client(t, c, &script)
 	testing.expect_value(t, c.error, nil)
-	testing.expect_value(t, c.second_error, General_Error.Peer_Closed)
+	testing.expect_value(t, c.second_error, .EOF)
 	testing.expect_value(t, c.second_n, 0)
 	testing.expect(t, c.early)
 	testing.expect_value(t, c.body_sent, c.chunk)
@@ -705,7 +705,7 @@ h1_client_early_response_before_the_body :: proc(t: ^testing.T) {
 		testing.expectf(t, c.wrong_phase >= 1, "%s: no .Wrong_Phase before the answer", test.name)
 		testing.expectf(t, c.status == 413, "%s: status %d", test.name, c.status)
 		testing.expectf(t, string(c.received[:c.received_n]) == "no!", "%s: body %q", test.name, string(c.received[:c.received_n]))
-		testing.expectf(t, c.late_write == General_Error.Peer_Closed, "%s: a write after the answer: %v", test.name, c.late_write)
+		testing.expectf(t, c.late_write == .EOF, "%s: a write after the answer: %v", test.name, c.late_write)
 		testing.expectf(t, c.body_sent == test.pushed, "%s: %d bytes pushed", test.name, c.body_sent)
 		testing.expectf(t, !c.reusable, "%s: reusable after an early answer", test.name)
 		request := string(script.request[:script.request_n])
@@ -756,7 +756,7 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 		}
 		run_client(t, c, &script)
 		took := time.tick_diff(c.began, c.ended)
-		testing.expectf(t, c.error != nil && c.error != .Timeout, "%s: error %v (%v)", test.name, c.error, c.failure)
+		testing.expectf(t, c.error != nil && c.error != .Deadline_Exceeded, "%s: error %v (%v)", test.name, c.error, c.failure)
 		testing.expectf(t, took < time.Second, "%s: failed after %v", test.name, took)
 		testing.expectf(t, c.wrong_phase >= 1 && c.wrong_phase < 10, "%s: %d .Wrong_Phase", test.name, c.wrong_phase)
 		testing.expectf(t, c.resumes < 20, "%s: %d resumes", test.name, c.resumes)
@@ -806,7 +806,7 @@ h1_client_cancel_abandons_the_exchange :: proc(t: ^testing.T) {
 	}
 	run_client(t, c, &script)
 	testing.expect_value(t, c.status, 200)
-	testing.expect_value(t, c.error, General_Error.Cancelled)
+	testing.expect_value(t, c.error, .Host_Cancelled)
 	testing.expect_value(t, c.received_n, 0)
 	testing.expect(t, !c.reusable, "a cancelled exchange is not reused")
 }
@@ -871,7 +871,7 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 	}
 	run_client(t, c, &script)
 	testing.expect_value(t, c.error, nil)
-	testing.expect_value(t, c.second_error, General_Error.Peer_Closed)
+	testing.expect_value(t, c.second_error, .EOF)
 	testing.expect_value(t, c.second_n, 0)
 	testing.expect(t, c.early)
 	testing.expect_value(t, c.body_sent, c.chunk)

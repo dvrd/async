@@ -124,14 +124,14 @@ request_and_lifetime_caps_compose_without_rebasing :: proc(t: ^testing.T) {
 translate_kept_keeps_what_net_cannot_carry :: proc(t: ^testing.T) {
 	s: Connection_Transport
 	system := Platform_Error(54)
-	testing.expect_value(t, connection_translate_kept(&s, system, false), net.Network_Error(net.TCP_Recv_Error.Unknown))
+	testing.expect_value(t, connection_translate_kept(&s, system, false), net.TCP_Recv_Error.Unknown)
 	testing.expect_value(t, s.cause, system)
-	testing.expect_value(t, connection_translate_kept(&s, .Wrong_Task, true), net.Network_Error(net.TCP_Send_Error.Unknown))
+	testing.expect_value(t, connection_translate_kept(&s, .Wrong_Task, true), net.TCP_Send_Error.Unknown)
 	testing.expect_value(t, s.cause, system)
 
 	// What core:net carries is not kept.
 	other: Connection_Transport
-	testing.expect_value(t, connection_translate_kept(&other, General_Error.Peer_Closed, false), net.Network_Error(net.Connection_Error.Peer_Closed))
+	testing.expect_value(t, connection_translate_kept(&other, .EOF, false), net.Connection_Error.Peer_Closed)
 	testing.expect_value(t, other.cause, nil)
 }
 
@@ -149,25 +149,25 @@ linger_refuses_an_unbound_transport :: proc(t: ^testing.T) {
 translate_maps_each_runtime_error_to_its_net_value :: proc(t: ^testing.T) {
 	for write in ([2]bool{false, true}) {
 		testing.expect_value(t, connection_translate({}, write), nil)
-		testing.expect_value(t, connection_translate(General_Error.Peer_Closed, write), net.Network_Error(net.Connection_Error.Peer_Closed))
-		testing.expect_value(t, connection_translate(General_Error.Closed, write), net.Network_Error(net.Connection_Error.Closed))
-		testing.expect_value(t, connection_translate(General_Error.Cancelled, write), net.Network_Error(net.Connection_Error.Cancelled))
-		testing.expect_value(t, connection_translate(General_Error.No_Progress, write), net.Network_Error(net.Connection_Error.No_Progress))
-		testing.expect_value(t, connection_translate(.Timeout, write), connection_timed_out(write))
-		reset := net.Network_Error(net.TCP_Recv_Error.Connection_Closed)
+		testing.expect_value(t, connection_translate(.EOF, write), net.Connection_Error.Peer_Closed)
+		testing.expect_value(t, connection_translate(.Handle_Closed, write), net.Connection_Error.Closed)
+		testing.expect_value(t, connection_translate(.Host_Cancelled, write), net.Connection_Error.Cancelled)
+		testing.expect_value(t, connection_translate(net.Connection_Error.No_Progress, write), net.Connection_Error.No_Progress)
+		testing.expect_value(t, connection_translate(.Deadline_Exceeded, write), connection_timed_out(write))
+		reset := net.TCP_Recv_Error.Connection_Closed
 
-		testing.expect_value(t, connection_translate(reset, write), net.Network_Error(net.TCP_Recv_Error.Connection_Closed))
+		testing.expect_value(t, connection_translate(reset, write), net.TCP_Recv_Error.Connection_Closed)
 	}
 
-	testing.expect_value(t, connection_timed_out(false), net.Network_Error(net.TCP_Recv_Error.Timeout))
-	testing.expect_value(t, connection_timed_out(true), net.Network_Error(net.TCP_Send_Error.Timeout))
-	testing.expect_value(t, connection_translate(.Capacity, false), net.Network_Error(net.TCP_Recv_Error.Unknown))
-	testing.expect_value(t, connection_translate(.Capacity, true), net.Network_Error(net.TCP_Send_Error.Unknown))
+	testing.expect_value(t, connection_timed_out(false), net.TCP_Recv_Error.Timeout)
+	testing.expect_value(t, connection_timed_out(true), net.TCP_Send_Error.Timeout)
+	testing.expect_value(t, connection_translate(.Capacity, false), net.TCP_Recv_Error.Unknown)
+	testing.expect_value(t, connection_translate(.Capacity, true), net.TCP_Send_Error.Unknown)
 	// A cause core:net carries is not kept on the transport.
 	s: Connection_Transport
-	reset := net.Network_Error(net.TCP_Send_Error.Connection_Closed)
+	reset := net.TCP_Send_Error.Connection_Closed
 
-	testing.expect_value(t, connection_translate_kept(&s, reset, true), net.Network_Error(net.TCP_Send_Error.Connection_Closed))
+	testing.expect_value(t, connection_translate_kept(&s, reset, true), net.TCP_Send_Error.Connection_Closed)
 	testing.expect_value(t, s.cause, nil)
 }
 
@@ -186,7 +186,7 @@ an_uninitialized_executor_refuses_every_call_without_a_fault :: proc(t: ^testing
 	testing.expect_value(t, connection_wall_budget(&blank), time.Time{_nsec = 1})
 	expired := connection_tick_budget(&blank)
 	testing.expect(t, time.tick_diff(time.tick_now(), expired) < 0, "already expired")
-	testing.expect_value(t, connection_budget_error(&blank), net.Network_Error(net.Connection_Error.Invalid_Connection))
+	testing.expect_value(t, connection_budget_error(&blank), net.Connection_Error.Invalid_Connection)
 	testing.expect(t, connection_executor(&blank) == {})
 	testing.expect(t, connection_stream(nil) == {} && connection_stream(&transport) == {})
 	testing.expect_value(t, connection_fault(nil), Connection_Fault.None)
@@ -322,27 +322,27 @@ an_owning_task_initializes_budgets_and_records_the_first_fault :: proc(t: ^testi
 	testing.expect_value(t, s.not_owner, .Wrong_Task)
 	testing.expect_value(t, s.clockless, rt.General_Error.Invalid_Config)
 	testing.expect_value(t, s.other_clock, rt.General_Error.Invalid_Config)
-	testing.expect_value(t, s.passed, .Timeout)
+	testing.expect_value(t, s.passed, .Deadline_Exceeded)
 	testing.expect_value(t, s.valid, nil)
 	testing.expect_value(t, s.again, rt.General_Error.Already_Initialized)
-	testing.expect_value(t, s.unbound, rt.General_Error.Closed)
+	testing.expect_value(t, s.unbound, .Handle_Closed)
 	testing.expect_value(t, s.open_wall, time.Time{})
 	testing.expect_value(t, s.open_tick, time.Tick{})
 	testing.expect_value(t, s.open_budget, nil)
 	testing.expect(t, s.live_executor)
 	testing.expect_value(t, s.request, nil)
 	testing.expect(t, s.capped_wall != {} && s.capped_tick != {}, "a request cap has a wall time and a tick")
-	testing.expect_value(t, s.request_passed, .Timeout)
+	testing.expect_value(t, s.request_passed, .Deadline_Exceeded)
 	testing.expect_value(t, s.request_clear, nil)
 	testing.expect_value(t, s.schedules, 32)
 	testing.expect_value(t, s.overflow, .Capacity)
 	testing.expect_value(t, s.overflow_fault, Connection_Fault.Queue_Overflow)
 	testing.expect_value(t, s.nil_callback, .Invalid_Task)
 	testing.expect_value(t, s.callback_fault, Connection_Fault.Invalid_Callback)
-	testing.expect_value(t, s.after_fault, rt.General_Error.Closed)
-	testing.expect_value(t, s.request_after_fault, rt.General_Error.Closed)
+	testing.expect_value(t, s.after_fault, .Handle_Closed)
+	testing.expect_value(t, s.request_after_fault, .Handle_Closed)
 	testing.expect(t, s.faulted_executor == {})
-	testing.expect_value(t, s.faulted_budget, net.Network_Error(net.Connection_Error.Invalid_Connection))
+	testing.expect_value(t, s.faulted_budget, net.Connection_Error.Invalid_Connection)
 	// After the task, the executors answer from on_done's point of view.
 	testing.expect_value(t, connection_fault(&s.loop), Connection_Fault.Invalid_Callback)
 	testing.expect_value(t, connection_fault(&s.full), Connection_Fault.Queue_Overflow)

@@ -245,11 +245,11 @@ reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, de
 	if direction in slot.expired {
 		slot.expired -= {direction}
 
-		return .Timeout
+		return .Deadline_Exceeded
 	}
 
 	if deadline_ns > 0 && reactor_now(r) >= deadline_ns {
-		return .Timeout
+		return .Deadline_Exceeded
 	}
 
 	if direction in slot.ready {

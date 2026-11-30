@@ -116,8 +116,8 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	elapsed := time.tick_since(start)
-	testing.expect_value(t, server.finish_error, .Timeout)
-	testing.expect_value(t, server.error, .Timeout)
+	testing.expect_value(t, server.finish_error, .Deadline_Exceeded)
+	testing.expect_value(t, server.error, .Deadline_Exceeded)
 	testing.expect_value(t, server.handshakes, 0)
 	testing.expectf(t, elapsed >= 120 * time.Millisecond && elapsed < 5 * time.Second, "failed after %v", elapsed)
 	testing.expect(t, server.quiescent_at_done)
@@ -293,12 +293,9 @@ accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 	testing.expect_value(t, chooser.calls, 1)
 	testing.expect(t, client.error != nil, "the client's handshake fails")
 	testing.expect(t, server.error != nil, "the server's handshake fails")
-	// A Certificate_Error has no variant of the root's Error (its Capacity
-	// would shadow General_Error's): stream_failure is error_from_tls's
-	// translation of No_Certificate.
 	testing.expectf(
 		t,
-		server.tls_error == async.General_Error.Invalid_Config,
+		server.tls_error == async.Certificate_Error.No_Certificate,
 		"stream_failure(server): %v",
 		server.tls_error,
 	)

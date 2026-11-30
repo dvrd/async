@@ -746,7 +746,7 @@ socket_timeout_is_reported_once_and_does_not_fail_the_next_operation :: proc(t: 
 	testing.expect(t, sync.sema_wait_with_timeout(&p.finished, 5 * time.Second))
 	assert(async.wait_idle(&p.r) == nil)
 	testing.expect_value(t, p.results[0], async.General_Error.Invalid_Config)
-	testing.expect_value(t, p.results[1], .Timeout)
+	testing.expect_value(t, p.results[1], .Deadline_Exceeded)
 	testing.expect_value(t, p.results[2], .Pending)
 	testing.expect_value(t, p.results[3], .Pending)
 	testing.expect_value(t, async.destroy(&p.r), nil)

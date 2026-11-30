@@ -145,7 +145,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		t.server = nil
 		// A refused configuration (certificates, limits) is .Invalid_Config;
 		// stream_failure(s) says which.
-		return stream_unwind(s, error_from_tls(failure), failure)
+		return stream_unwind(s, stream_tls_error(s, failure), failure)
 	}
 	t.server_handshake = {
 		callback  = stream_server_handshake_done,
@@ -163,7 +163,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	}
 	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, connection_wall_budget(&b.executor));
 	   failure != nil {
-		return stream_unwind(s, error_from_tls(failure), failure)
+		return stream_unwind(s, stream_tls_error(s, failure), failure)
 	}
 
 	return {}
@@ -196,7 +196,7 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 
 	if !t.handshake_done {
 		if deadline_expired(s._runtime, s._deadline) {
-			return stream_fail(s, .Timeout)
+			return stream_fail(s, .Deadline_Exceeded)
 		}
 		return .Pending
 	}

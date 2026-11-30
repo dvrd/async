@@ -100,9 +100,9 @@ server_dispatches_by_alpn_and_prior_knowledge :: proc(t: ^testing.T) {
 @(test)
 server_accept_errors_follow_sabas_policy :: proc(t: ^testing.T) {
 	failure :: proc(cause: net.Accept_Error) -> Error {
-		return net.Network_Error(cause)
+		return cause
 	}
-	testing.expect_value(t, server_accept_action(General_Error.Invalid_Socket, true), Server_Accept_Action.Fatal)
+	testing.expect_value(t, server_accept_action(.Bad_Socket, true), Server_Accept_Action.Fatal)
 	testing.expect_value(t, server_accept_action(failure(.Not_Listening), true), Server_Accept_Action.Fatal)
 	testing.expect_value(t, server_accept_action(failure(.Invalid_Argument), true), Server_Accept_Action.Fatal)
 	testing.expect_value(t, server_accept_action(failure(.Aborted), false), Server_Accept_Action.Retry)
@@ -147,7 +147,7 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen, 2)
 	testing.expect(t, request_trailers(r) == nil, "HTTP/1.1 has no trailers")
 	testing.expect(t, !request_closed(r) && !request_reset(r), "open")
-	testing.expect_value(t, response_trailers(cast(^Server_Response)r, nil), .Unsupported)
+	testing.expect_value(t, response_trailers(cast(^Server_Response)r, nil), .Unsupported_Operation)
 
 	h2 := H2_Request {
 		method         = "GET",
@@ -294,7 +294,7 @@ response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, response_text(w, 200, "late"), General_Error.Closed)
+	testing.expect_value(t, response_text(w, 200, "late"), .Handle_Closed)
 	testing.expect(t, !record._owned && record._answer.state == .Uninitialized, "nothing was kept")
 }
 
@@ -396,7 +396,7 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, ws_accept(&record, cast(^Server_Response)&record, {}, &session, {}), General_Error.Closed)
+	testing.expect_value(t, ws_accept(&record, cast(^Server_Response)&record, {}, &session, {}), .Handle_Closed)
 }
 
 // request_failure says why request_reset is true (docs/errors.md, D3): zero
@@ -414,12 +414,12 @@ request_failure_says_why_it_was_reset :: proc(t: ^testing.T) {
 	record._closed = true
 	testing.expect_value(t, request_failure(&record), Error{})
 	_, read := request_body_read(&record, nil)
-	testing.expect_value(t, read, General_Error.Closed)
+	testing.expect_value(t, read, .Handle_Closed)
 	record._reset = true
-	record._reason = General_Error.Peer_Closed
-	testing.expect_value(t, request_failure(&record), General_Error.Peer_Closed)
+	record._reason = .EOF
+	testing.expect_value(t, request_failure(&record), .EOF)
 	_, read = request_body_read(&record, nil)
-	testing.expect_value(t, read, General_Error.Peer_Closed)
+	testing.expect_value(t, read, .EOF)
 
 	s: Server
 	testing.expect_value(t, server_failure(&s), nil)

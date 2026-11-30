@@ -119,7 +119,7 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 				continue
 			case .Pending:
 				return .Waiting
-			case async.General_Error.Peer_Closed:
+			case .EOF:
 			case:
 				return .Done
 			}
@@ -279,7 +279,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 			continue
 		case .Pending:
 			return
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 			job_end(j, {})
 		case:
 			job_end(j, error)

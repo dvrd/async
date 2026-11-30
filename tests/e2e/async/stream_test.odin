@@ -362,7 +362,7 @@ peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 		if error == .Pending {
 			return peer_wait(p, true, false), p.step != .Run
 		}
-		if error == async.General_Error.Peer_Closed {
+		if error == .EOF {
 			return .Yield, true
 		}
 		if error != nil {

@@ -91,7 +91,7 @@ H2_Client_Config :: struct {
 	// acknowledged the client's SETTINGS after this long. Also the frame-read
 	// bound: a frame (other than a DATA payload) or a header block with its
 	// CONTINUATIONs that the server began must all arrive within it, or the
-	// connection fails with .Timeout. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
+	// connection fails with .Deadline_Exceeded. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
 	// The most response body bytes one exchange takes, as received (encoded),
 	// at most HTTP_MAX_BODY_SIZE. A larger content-length, or more bytes, fails
@@ -258,7 +258,7 @@ H2_Exchange_Readiness :: struct {
 
 // Starts HTTP/2 on stream: queues the connection preface and SETTINGS. task
 // runs this call and owns stream, which is open: TLS with ALPN "h2" (a TLS
-// Stream that negotiated anything else is .Unsupported), or TCP for
+// Stream that negotiated anything else is .Unsupported_Operation), or TCP for
 // cleartext with prior knowledge. Exchanges may begin at once; they do not
 // wait for the server's SETTINGS. On error nothing was kept and the Stream is
 // still the caller's.
@@ -285,7 +285,7 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 		return stream_phase_error(stream)
 	}
 	if stream.kind == .TLS_Client && stream.protocol != ALPN_H2 {
-		return .Unsupported
+		return .Unsupported_Operation
 	}
 	settings, limits, valid := h2_client_config_resolve(config)
 	if !valid {
@@ -422,7 +422,7 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 }
 
 // The task's on_cancel: aborts the Stream and the engine, fails every open
-// exchange with .Cancelled and drives the Stream until it is quiescent.
+// exchange with .Host_Cancelled and drives the Stream until it is quiescent.
 // Return its result from on_cancel; exchanges the caller did not destroy are
 // detached by h2_client_destroy.
 h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
@@ -438,12 +438,12 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 	if !d.aborted {
 		d.aborted, d.closing = true, true
 		d.peer_gone = true
-		h2_driver_record(d, General_Error.Cancelled)
+		h2_driver_record(d, .Host_Cancelled)
 		stream_abort(d.stream)
 		d.stream_closed = true
 		for x in c._exchanges {
 			if x != nil && !x._closed {
-				h2_exchange_fail(x, General_Error.Cancelled, {}, false)
+				h2_exchange_fail(x, .Host_Cancelled, {}, false)
 			}
 		}
 		if d.engine_ready {
@@ -456,7 +456,7 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 
 // Releases everything the client holds: the engine, buffers and the wake
 // signal. Exchanges still registered are detached: their unread body is
-// dropped, their tunnels closed, and every call on them returns .Closed until
+// dropped, their tunnels closed, and every call on them returns .Handle_Closed until
 // h2_exchange_destroy frees their heads. Call it from the task's on_done,
 // before stream_destroy. The client is zero after it.
 h2_client_destroy :: proc(c: ^H2_Client) {
@@ -477,7 +477,7 @@ h2_client_destroy :: proc(c: ^H2_Client) {
 			x._tunnel = nil
 		}
 		if x._error == nil && !x._closed {
-			x._error = General_Error.Closed
+			x._error = .Handle_Closed
 		}
 		x._closed = true
 		x._client = nil
@@ -492,8 +492,8 @@ h2_client_destroy :: proc(c: ^H2_Client) {
 }
 
 // Shuts the connection down gracefully: the client sends GOAWAY, takes no new
-// exchange (h2_exchange_begin is .Closed); open exchanges go on until deadline,
-// when the ones still open are reset and fail with .Timeout. A zero deadline
+// exchange (h2_exchange_begin is .Handle_Closed); open exchanges go on until deadline,
+// when the ones still open are reset and fail with .Deadline_Exceeded. A zero deadline
 // waits until they end. The connection closes once none is open.
 h2_client_shutdown :: proc(c: ^H2_Client, deadline: Deadline) -> Error {
 	if !h2_client_valid(c) {
@@ -524,7 +524,7 @@ h2_client_can_open :: proc(c: ^H2_Client) -> bool {
 
 // What ended the connection, once it failed or closed, its most specific
 // cause: the engine's error (an H2_Error_Code for the server's violation),
-// else its Error (the Stream's, a timeout, .Peer_Closed after the server's
+// else its Error (the Stream's, a timeout, .EOF after the server's
 // GOAWAY). nil while it runs; valid until h2_client_destroy. The GOAWAY's code
 // is h2_client_peer_code.
 h2_client_failure :: proc(c: ^H2_Client) -> Error {
@@ -540,7 +540,7 @@ h2_client_failure :: proc(c: ^H2_Client) -> Error {
 		// The connection ended after the server's GOAWAY, with no error of
 		// its own: the peer ended it (docs/errors.md row 12), whatever the
 		// GOAWAY's code. While requests drain it is still zero.
-		failure.error = General_Error.Peer_Closed
+		failure.error = .EOF
 	}
 	if c._driver.transport_failed && failure.http == nil {
 		failure.http = .IO_Failed
@@ -565,13 +565,13 @@ h2_client_peer_code :: proc(c: ^H2_Client) -> u32 {
 // empty: the body is pushed with h2_exchange_write and h2_exchange_finish.
 // content_length is the body's length, -1 when unknown; GET and HEAD, and a
 // content_length of 0, end the stream with the head. A nonzero deadline
-// resets the exchange and fails it with .Timeout when it is not complete by
+// resets the exchange and fails it with .Deadline_Exceeded when it is not complete by
 // then. The request is borrowed only during the call.
 //
 // .Pending: the stream limit is reached while other exchanges are open; the
 // client yields when one ends. .Capacity: no exchange is open and none can be,
-// or the request's fields do not fit. .Closed: h2_client_shutdown was called;
-// .Peer_Closed: the server sent GOAWAY; the connection's Error once it
+// or the request's fields do not fit. .Handle_Closed: h2_client_shutdown was called;
+// .EOF: the server sent GOAWAY; the connection's Error once it
 // failed. .Invalid_Config: the request does not map to HTTP/2 fields, or its
 // URL is ws or wss (http.url_is_websocket; h2_exchange_failure's http is
 // .Invalid_URL then).
@@ -622,7 +622,7 @@ h2_exchange_begin :: proc(
 // (16 KiB by default), and returns its length. One chunk is outstanding at a
 // time: .Pending until the previous one left (the client yields then).
 // .Wrong_Phase after h2_exchange_finish or on a tunnel's exchange (write the
-// tunnel); .Peer_Closed once the response ended first; .Closed once the stream
+// tunnel); .EOF once the response ended first; .Handle_Closed once the stream
 // closed; the exchange's error after it failed.
 h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
@@ -636,10 +636,10 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 		return 0, .Wrong_Phase
 	}
 	if x._input.end {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	if x._closed {
-		return 0, General_Error.Closed
+		return 0, .Handle_Closed
 	}
 	if len(data) == 0 {
 		return 0, {}
@@ -647,7 +647,7 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	d := &c._driver
 	output, ok := http2.connection_stream_output(&d.engine, x._handle)
 	if !ok {
-		return 0, General_Error.Closed
+		return 0, .Handle_Closed
 	}
 	if !h2_output_writable(output) {
 		return 0, .Pending
@@ -690,7 +690,7 @@ h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Er
 		return {}
 	}
 	if x._closed {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	if sent := h2_exchange_end(c, x, trailers); sent != nil {
 		return sent
@@ -713,7 +713,7 @@ h2_exchange_head :: proc(x: ^H2_Exchange) -> (H2_Response, Error) {
 		return {}, x._error
 	}
 	if x._closed {
-		return {}, General_Error.Closed
+		return {}, .Handle_Closed
 	}
 
 	return {}, .Pending
@@ -722,7 +722,7 @@ h2_exchange_head :: proc(x: ^H2_Exchange) -> (H2_Response, Error) {
 // Reads response body bytes into buffer and returns their count, handing the
 // server flow-control credit for the bytes taken. With a coding to decode,
 // the bytes are decoded. .Pending: nothing yet (the client yields when bytes
-// arrive). .Peer_Closed: the body ended. .Closed: the stream closed before
+// arrive). .EOF: the body ended. .Handle_Closed: the stream closed before
 // it did. A 2xx tunnel's exchange is .Wrong_Phase: read the tunnel.
 h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
@@ -737,7 +737,7 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	}
 	if !x._head {
 		if x._closed {
-			return 0, General_Error.Closed
+			return 0, .Handle_Closed
 		}
 		return 0, .Pending
 	}
@@ -753,10 +753,10 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 		return 0, {}
 	}
 	if x._input.end && h2_input_bytes(d, &x._input) == 0 {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	if x._closed {
-		return 0, General_Error.Closed
+		return 0, .Handle_Closed
 	}
 
 	return 0, .Pending
@@ -776,7 +776,7 @@ h2_exchange_trailers :: proc(x: ^H2_Exchange) -> []http.Header {
 }
 
 // Abandons the exchange: resets its stream with CANCEL unless it already
-// ended, drops unread input and fails later calls with .Cancelled. Destroy it
+// ended, drops unread input and fails later calls with .Host_Cancelled. Destroy it
 // afterwards as usual.
 h2_exchange_cancel :: proc(x: ^H2_Exchange) {
 	if !h2_exchange_owner_or_idle(x, "h2_exchange_cancel") {
@@ -788,7 +788,7 @@ h2_exchange_cancel :: proc(x: ^H2_Exchange) {
 	if x._closed {
 		return
 	}
-	h2_exchange_fail(x, General_Error.Cancelled, {}, true)
+	h2_exchange_fail(x, .Host_Cancelled, {}, true)
 }
 
 // Releases the exchange: resets its stream when it is still open, drops
@@ -818,7 +818,7 @@ h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 			h2_exchange_close(x)
 		}
 		if !x._closed {
-			h2_exchange_fail(x, General_Error.Cancelled, {}, true)
+			h2_exchange_fail(x, .Host_Cancelled, {}, true)
 		}
 		h2_input_discard(d, &x._input)
 		if x._tunnel != nil {
@@ -913,7 +913,7 @@ h2_exchange_detail :: proc(x: ^H2_Exchange, name: string) -> (H2_Failure_Detail,
 // (h2_exchange_read(x) is .Invalid_Config); any other head closes it, and the
 // response body is read from x.
 //
-// .Pending until the server's SETTINGS arrived; .Unsupported when they did not
+// .Pending until the server's SETTINGS arrived; .Unsupported_Operation when they did not
 // enable the extended CONNECT protocol. Other errors as h2_exchange_begin.
 h2_tunnel_open :: proc(
 	c: ^H2_Client,
@@ -951,7 +951,7 @@ h2_tunnel_open :: proc(
 		return internal_fault()
 	}
 	if !send {
-		return .Unsupported
+		return .Unsupported_Operation
 	}
 	if path != "" && path[0] != '/' {
 		return General_Error.Invalid_Config
@@ -1023,7 +1023,7 @@ h2_client_enter :: proc(c: ^H2_Client) {
 }
 
 // The error of an exchange or tunnel that cannot open: h2_client_shutdown ran
-// (.Closed), the server sent GOAWAY (.Peer_Closed), or the connection's own
+// (.Handle_Closed), the server sent GOAWAY (.EOF), or the connection's own
 // failure.
 // owner_or_idle for a live exchange's client task.
 @(private)
@@ -1043,12 +1043,12 @@ h2_client_closed_error :: proc(c: ^H2_Client) -> Error {
 	d := &c._driver
 	switch {
 	case c._goaway:
-		return General_Error.Peer_Closed
+		return .EOF
 	case d.error != nil:
 		return d.error
 	}
 
-	return General_Error.Closed
+	return .Handle_Closed
 }
 
 // h2_client_fields' refusal: a field section that does not fit is a bound
@@ -1281,7 +1281,7 @@ h2_exchange_client :: proc(x: ^H2_Exchange) -> (^H2_Client, Error) {
 	}
 	c := x._client
 	if c == nil || c._self != c {
-		return nil, General_Error.Closed
+		return nil, .Handle_Closed
 	}
 	if !is_current_task(c._driver.task) {
 		return nil, .Wrong_Task
@@ -1455,7 +1455,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			}
 			// REFUSED_STREAM resets the stream; a GOAWAY below its id closes
 			// the connection to it. Either way it may be retried elsewhere.
-			error := .Peer_Reset if value.reason == .Peer_Refused else General_Error.Peer_Closed
+			error := .Peer_Reset if value.reason == .Peer_Refused else General_Error.EOF
 			h2_exchange_fail(x, error, failure, false)
 		}
 		h2_driver_remember(d, value.stream)
@@ -1596,7 +1596,7 @@ h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header)
 	d := &c._driver
 	output, ok := http2.connection_stream_output(&d.engine, x._handle)
 	if !ok {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	if !h2_output_room(output) {
 		return .Pending
@@ -1685,13 +1685,13 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 		return read, {}
 	}
 	if x._decode_done && input.end && h2_input_bytes(d, input) == 0 {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	if len(buffer) == 0 {
 		return 0, {}
 	}
 	if x._closed && !input.end {
-		return 0, General_Error.Closed
+		return 0, .Handle_Closed
 	}
 
 	return 0, .Pending
@@ -1718,7 +1718,7 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 			continue
 		}
 		if drained || (x._deadline != {} && deadline_expired(d.runtime, x._deadline)) {
-			h2_exchange_fail(x, .Timeout, {http = .Deadline_Failed}, true)
+			h2_exchange_fail(x, .Deadline_Exceeded, {http = .Deadline_Failed}, true)
 			progress = true
 			continue
 		}
@@ -1757,11 +1757,11 @@ h2_client_close_all :: proc(c: ^H2_Client) {
 			continue
 		}
 		// The connection's own Error when it failed (the Stream's with its
-		// cause, the engine's, a timeout), .Peer_Closed after the server's
-		// GOAWAY, .Closed when it closed here.
+		// cause, the engine's, a timeout), .EOF after the server's
+		// GOAWAY, .Handle_Closed when it closed here.
 		error := d.error
 		if error == nil {
-			error = General_Error.Peer_Closed if c._goaway else General_Error.Closed
+			error = .EOF if c._goaway else .Handle_Closed
 		}
 		failure := H2_Failure_Detail {
 			http      = .IO_Failed,

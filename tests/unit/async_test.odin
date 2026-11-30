@@ -49,8 +49,8 @@ root_reexports_the_runtime :: proc(t: ^testing.T) {
 	datagram: rt.Datagram_Socket = Datagram_Socket{}
 	probe: rt.Stream_Probe = Stream_Probe.Empty
 	testing.expect(t, probe == .Empty)
-	testing.expect(t, close(socket) == General_Error.Closed)
-	testing.expect(t, close(datagram) == General_Error.Closed)
+	testing.expect(t, close(socket) == .Handle_Closed)
+	testing.expect(t, close(datagram) == .Handle_Closed)
 	_ = rt.read == read
 	_ = rt.write == write
 	_ = rt.wait_datagram == wait_datagram

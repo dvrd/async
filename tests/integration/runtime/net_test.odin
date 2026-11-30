@@ -57,9 +57,9 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 						v.stream = stream
 						v.phase = 1
 						// Consumed connecting handles cannot close/misinterpret the established FD.
-						assert(async.close_connect(v.connecting) == async.General_Error.Invalid_Socket)
+						assert(async.close_connect(v.connecting) == .Bad_Socket)
 						_, again := async.finish_connect(v.connecting, async.deadline_after(v.r, 0))
-						assert(again == async.General_Error.Invalid_Socket)
+						assert(again == .Bad_Socket)
 					}
 
 					n, error := async.read(v.stream, v.byte[:])
@@ -75,7 +75,7 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 				},
 				on_done = proc(p: rawptr) {
 					v := cast(^State)p
-					assert(async.close(v.stream) == async.General_Error.Closed)
+					assert(async.close(v.stream) == .Handle_Closed)
 					intrinsics.atomic_store(&v.done, 1)
 				},
 			}
@@ -91,11 +91,11 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 			assert(wrong == .Wrong_Task)
 			b: [1]u8
 			_, wrong = async.read(connecting._socket, b[:])
-			assert(wrong == async.General_Error.Invalid_Socket)
+			assert(wrong == .Bad_Socket)
 			_, wrong = async.write(connecting._socket, b[:])
-			assert(wrong == async.General_Error.Invalid_Socket)
+			assert(wrong == .Bad_Socket)
 			_, wrong = async.accept(connecting._socket)
-			assert(wrong == async.General_Error.Invalid_Socket)
+			assert(wrong == .Bad_Socket)
 			// Grow before the connection owner first executes, preserving its token/kind.
 			assert(async.reserve(&r, {8, 8}) == nil)
 			peer, _, ae := net.accept_tcp(listener)
@@ -111,7 +111,7 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 			for intrinsics.atomic_load(&state.done) ==
 			    0 {assert(time.tick_since(started) < time.Second); thread.yield()}
 			async.wait_idle(&r)
-			assert(async.close_connect(connecting) == async.General_Error.Closed)
+			assert(async.close_connect(connecting) == .Handle_Closed)
 			net.close(peer)
 			net.close(listener)
 			async.destroy(&r)
@@ -158,7 +158,7 @@ connect_deadline_shortening_epoch_validation_and_self_cancellation_close_once ::
 
 				_, error := async.finish_connect(v.connecting, deadline)
 				v.result = error
-				assert(async.close_connect(v.connecting) == async.General_Error.Closed)
+				assert(async.close_connect(v.connecting) == .Handle_Closed)
 				return .Done
 			},
 			on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
@@ -192,10 +192,10 @@ connect_deadline_shortening_epoch_validation_and_self_cancellation_close_once ::
 		started := time.tick_now()
 		for intrinsics.atomic_load(&state.done) == 0 {assert(time.tick_since(started) < time.Second); thread.yield()}
 		async.wait_idle(&r)
-		expected := async.General_Error.Timeout
+		expected := async.General_Error.Deadline_Exceeded
 
 		if mode == 2 {
-			expected = async.General_Error.Cancelled
+			expected = async.General_Error.Host_Cancelled
 		}
 
 		testing.expect_value(t, state.result, expected)
@@ -228,8 +228,8 @@ connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testi
 				return .Waiting
 			}
 
-			assert((error.(net.Network_Error) or_else nil) != nil)
-			assert(async.close_connect(v.connecting) == async.General_Error.Closed)
+			assert(async.is_network_error(async.error_from_runtime(error)))
+			assert(async.close_connect(v.connecting) == .Handle_Closed)
 			v.error = error
 			return .Done
 		},
@@ -246,9 +246,9 @@ connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testi
 		started := time.tick_now()
 		for intrinsics.atomic_load(&state.done) == 0 {assert(time.tick_since(started) < time.Second); thread.yield()}
 		async.wait_idle(&r)
-		testing.expectf(t, (state.error.(net.Network_Error) or_else nil) != nil, "a network error: %v", state.error)
+		testing.expectf(t, async.is_network_error(async.error_from_runtime(state.error)), "a network error: %v", state.error)
 	} else {
-		testing.expectf(t, (error.(net.Network_Error) or_else nil) != nil, "a network error: %v", error)
+		testing.expectf(t, async.is_network_error(async.error_from_runtime(error)), "a network error: %v", error)
 	}
 
 	async.destroy(&r)
@@ -267,7 +267,7 @@ connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testi
 	assert(async.close_connect(first) == nil)
 	second, se := async.begin_connect(&r, &task, endpoint)
 	assert(se == nil)
-	testing.expect_value(t, async.close_connect(first), async.General_Error.Closed)
+	testing.expect_value(t, async.close_connect(first), .Handle_Closed)
 	_, still_open := async.connect_bound_endpoint(second)
 	testing.expect_value(t, still_open, nil)
 	testing.expect_value(t, async.close_connect(second), nil)
@@ -291,7 +291,7 @@ connect_expired_begin_and_cancelled_parked_owner_have_no_retained_socket :: proc
 
 	assert(async.register(&r, &task) == nil)
 	_, early := async.begin_connect(&r, &task, endpoint, async.deadline_after(&r, 0))
-	testing.expect_value(t, early, .Timeout)
+	testing.expect_value(t, early, .Deadline_Exceeded)
 	_, shape := async.begin_connect(&r, &task, endpoint, {at = 1})
 	testing.expect_value(t, shape, .Invalid_Config)
 	connecting, error := async.begin_connect(&r, &task, endpoint)
@@ -300,7 +300,7 @@ connect_expired_begin_and_cancelled_parked_owner_have_no_retained_socket :: proc
 	async.start(&r)
 	async.wait_idle(&r)
 	testing.expect_value(t, intrinsics.atomic_load(&done), 1)
-	testing.expect_value(t, async.close_connect(connecting), async.General_Error.Closed)
+	testing.expect_value(t, async.close_connect(connecting), .Handle_Closed)
 }
 
 @(test)
@@ -400,7 +400,7 @@ connect_known_invalid_admission_does_not_attempt_native_io :: proc(t: ^testing.T
 	cpu: async.Runtime
 	assert(async.init(&cpu, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	_, unsupported := async.begin_connect(&cpu, nil, endpoint)
-	testing.expect_value(t, unsupported, .Unsupported)
+	testing.expect_value(t, unsupported, .Unsupported_Operation)
 	assert_empty(listener)
 	async.destroy(&cpu)
 	r: async.Runtime
@@ -450,8 +450,8 @@ connect_old_epoch_handle_cannot_touch_reinitialized_runtime :: proc(t: ^testing.
 	fresh, fe := async.listen(&r, &task, {net.IP4_Loopback, 0})
 	assert(fe == nil)
 	_, stale := async.finish_connect(old)
-	testing.expect_value(t, stale, async.General_Error.Closed)
-	testing.expect_value(t, async.close_connect(old), async.General_Error.Closed)
+	testing.expect_value(t, stale, .Handle_Closed)
+	testing.expect_value(t, async.close_connect(old), .Handle_Closed)
 	_, live := async.bound_endpoint(fresh)
 	testing.expect_value(t, live, nil)
 }
@@ -473,11 +473,11 @@ udp_cannot_be_used_through_tcp_operations :: proc(t: ^testing.T) {
 			v := cast(^State)p
 			buffer: [1]u8
 			_, error := async.read(v.socket._socket, buffer[:])
-			assert(error == async.General_Error.Invalid_Socket)
+			assert(error == .Bad_Socket)
 			_, error = async.write(v.socket._socket, buffer[:])
-			assert(error == async.General_Error.Invalid_Socket)
+			assert(error == .Bad_Socket)
 			_, error = async.accept(v.socket._socket)
-			assert(error == async.General_Error.Invalid_Socket)
+			assert(error == .Bad_Socket)
 			return .Done
 		},
 		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
@@ -709,7 +709,7 @@ udp_preserves_messages_sources_truncation_and_empty_payloads :: proc(t: ^testing
 	for intrinsics.atomic_load(&v.done) == 0 {assert(time.tick_since(start) < time.Second); thread.yield()}
 	async.wait_idle(&r)
 	testing.expect_value(t, v.count, 4)
-	testing.expect_value(t, async.close(socket), async.General_Error.Closed)
+	testing.expect_value(t, async.close(socket), .Handle_Closed)
 }
 
 @(test)
@@ -750,7 +750,7 @@ udp_deadline_cancel_and_shutdown_close_owned_socket :: proc(t: ^testing.T) {
 			},
 			on_done = proc(p: rawptr) {
 				v := cast(^State)p
-				v.closed = async.close(v.socket) == async.General_Error.Closed
+				v.closed = async.close(v.socket) == .Handle_Closed
 				intrinsics.atomic_store(&v.done, 1)
 			},
 		}
@@ -785,7 +785,7 @@ udp_deadline_cancel_and_shutdown_close_owned_socket :: proc(t: ^testing.T) {
 		testing.expect(t, v.closed)
 
 		if mode == 0 {
-			testing.expect_value(t, v.result, .Timeout)
+			testing.expect_value(t, v.result, .Deadline_Exceeded)
 		}
 
 		if mode == 1 {
@@ -850,7 +850,7 @@ udp_wrong_owner_capacity_and_stale_handles :: proc(t: ^testing.T) {
 	testing.expect_value(t, async.close(socket), nil)
 	replacement, re := rt.bind_udp(&r, &task, {net.IP4_Loopback, 0})
 	assert(re == nil)
-	testing.expect_value(t, async.close(socket), async.General_Error.Closed)
+	testing.expect_value(t, async.close(socket), .Handle_Closed)
 	testing.expect_value(t, async.close(replacement), nil)
 }
 
@@ -1045,7 +1045,7 @@ udp_metadata_deadline_cancel_and_shutdown :: proc(t: ^testing.T) {
 			},
 			on_done = proc(p: rawptr) {
 				v := cast(^State)p
-				v.closed = async.close(v.socket) == async.General_Error.Closed
+				v.closed = async.close(v.socket) == .Handle_Closed
 				intrinsics.atomic_store(&v.done, 1)
 			},
 		}
@@ -1080,7 +1080,7 @@ udp_metadata_deadline_cancel_and_shutdown :: proc(t: ^testing.T) {
 		testing.expect(t, v.closed)
 
 		if mode == 0 {
-			testing.expect_value(t, v.result, .Timeout)
+			testing.expect_value(t, v.result, .Deadline_Exceeded)
 		}
 
 		if mode == 1 {

@@ -375,7 +375,7 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 			continue
 		}
 		if deadline_expired(c._runtime, x._tcp_deadline) {
-			client_exchange_fail(x, .Timeout)
+			client_exchange_fail(x, .Deadline_Exceeded)
 			changed = true
 		} else if sleep_until_earlier(c._runtime, x._tcp_deadline) == nil {
 			result = .Yield
@@ -406,7 +406,7 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 	return result
 }
 
-// The task's on_cancel: fails every exchange with .Cancelled, aborts every
+// The task's on_cancel: fails every exchange with .Host_Cancelled, aborts every
 // connection and drives them until they are quiescent. Return its result;
 // then client_destroy (from on_done).
 client_cancel :: proc(c: ^Client) -> Resume_Result {
@@ -455,7 +455,7 @@ client_cancel :: proc(c: ^Client) -> Resume_Result {
 }
 
 // Shuts the client down gracefully: no new request (client_exchange_begin is
-// .Closed), idle connections close, the HTTP/2 connection sends GOAWAY, and
+// .Handle_Closed), idle connections close, the HTTP/2 connection sends GOAWAY, and
 // what is still open at deadline (zero: none) is cancelled. client_resume
 // returns .Done once every exchange was destroyed and every connection
 // closed.
@@ -486,7 +486,7 @@ client_shutdown :: proc(c: ^Client, deadline: Deadline) -> Error {
 	}
 	for x in c._exchanges {
 		if x._state == .Queued {
-			client_exchange_fail(x, General_Error.Closed)
+			client_exchange_fail(x, .Handle_Closed)
 		}
 	}
 	c._changed = true
@@ -497,7 +497,7 @@ client_shutdown :: proc(c: ^Client, deadline: Deadline) -> Error {
 // Releases what the client holds. Call it from the task's on_done, after
 // client_resume or client_cancel returned .Done. Exchanges not destroyed yet
 // are detached: their connection or lane is released, every call on them
-// returns .Closed (or their error), and the response head and trailers the
+// returns .Handle_Closed (or their error), and the response head and trailers the
 // caller already holds stay valid until client_exchange_destroy.
 client_destroy :: proc(c: ^Client) {
 	if c == nil || c._self != c {
@@ -520,7 +520,7 @@ client_destroy :: proc(c: ^Client) {
 			x._state = .Failed
 		}
 		if x._error == nil {
-			x._error = General_Error.Closed
+			x._error = .Handle_Closed
 		}
 		x._client, x._conn = nil, nil
 	}
@@ -543,12 +543,12 @@ client_destroy :: proc(c: ^Client) {
 // call until the final response head
 // arrived, then not at all, so a long download needs no deadline of its own;
 // CLIENT_NO_DEADLINE bounds nothing, the head's wait included. An exchange
-// past its bound fails with .Timeout.
+// past its bound fails with .Deadline_Exceeded.
 //
 // The request then runs on HTTP/3 (see the file comment), on an HTTP/2
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
-// then every call on x is .Pending. .Closed after client_shutdown;
-// .Invalid_Config for a request no protocol can send; .Unsupported for an
+// then every call on x is .Pending. .Handle_Closed after client_shutdown;
+// .Invalid_Config for a request no protocol can send; .Unsupported_Operation for an
 // http URL on an HTTP/3-only client.
 client_exchange_begin :: proc(
 	c: ^Client,
@@ -578,10 +578,10 @@ client_exchange_begin :: proc(
 	}
 	client_enter(c)
 	if c._cancelled {
-		return General_Error.Cancelled
+		return .Host_Cancelled
 	}
 	if c._closing {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	url, parsed := http_api.url_parse(request.url)
 	if parsed == nil && http_api.url_is_websocket(url) {
@@ -628,7 +628,7 @@ client_exchange_begin :: proc(
 	if !client_tcp(c) {
 		failure := x._failure
 		client_unregister(c, x)
-		return client_begin_failed(x, .Unsupported, failure)
+		return client_begin_failed(x, .Unsupported_Operation, failure)
 	}
 	bound, error := client_assign(c, x)
 	if error == nil && !bound {
@@ -677,7 +677,7 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 
 // Ends the request body, with trailers. HTTP/1.1 sends trailers only after a
 // chunked body (content_length -1); after one of a known length it returns
-// .Unsupported for them. .Pending: client_resume moves the body on; retry on
+// .Unsupported_Operation for them. .Pending: client_resume moves the body on; retry on
 // a later resume.
 client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []HTTP_Header = nil) -> Error {
 	if error := client_exchange_check(x); error != nil {
@@ -714,7 +714,7 @@ client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []HTTP_Header = ni
 // it does); the exchange's error once it failed. On HTTP/1.1, asked while the
 // request body is still being pushed (before client_exchange_finish), it
 // returns a final response the server sent early (the upload then stops: its
-// writes return .Peer_Closed), and .Wrong_Phase while none arrived; the
+// writes return .EOF), and .Wrong_Phase while none arrived; the
 // client sends the request head without waiting for the first write and
 // yields when an early response arrives.
 client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
@@ -756,7 +756,7 @@ client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 }
 
 // Reads response body bytes, decoded when the response's coding is one the
-// protocol's settings decode. .Pending: nothing yet; .Peer_Closed: the body
+// protocol's settings decode. .Pending: nothing yet; .EOF: the body
 // ended; the exchange's error once it failed.
 client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) {
 	if error := client_exchange_check(x); error != nil {
@@ -808,7 +808,7 @@ client_exchange_trailers :: proc(x: ^Client_Exchange) -> []HTTP_Header {
 
 // Abandons the exchange: its stream is reset (HTTP/2, HTTP/3) or its
 // connection aborted when it is destroyed (HTTP/1.1), and later calls fail with
-// .Cancelled at once (a head or body not read yet is dropped). Destroy it
+// .Host_Cancelled at once (a head or body not read yet is dropped). Destroy it
 // afterwards as usual.
 client_exchange_cancel :: proc(x: ^Client_Exchange) {
 	if x == nil ||
@@ -821,10 +821,10 @@ client_exchange_cancel :: proc(x: ^Client_Exchange) {
 	switch x._state {
 	case .Idle, .Failed:
 	case .Queued:
-		client_exchange_fail(x, General_Error.Cancelled)
+		client_exchange_fail(x, .Host_Cancelled)
 	case .HTTP1:
 		if x._error == nil {
-			x._error = General_Error.Cancelled
+			x._error = .Host_Cancelled
 		}
 	case .H2:
 		h2_exchange_cancel(&x._h2)
@@ -1113,10 +1113,10 @@ client_enter :: proc(c: ^Client) {
 }
 
 // What every call on a cancelled exchange returns: the error it failed with
-// before the cancel, else .Cancelled, on every protocol.
+// before the cancel, else .Host_Cancelled, on every protocol.
 @(private)
 client_exchange_cancelled :: proc(x: ^Client_Exchange) -> Error {
-	return x._error if x._error != nil else General_Error.Cancelled
+	return x._error if x._error != nil else .Host_Cancelled
 }
 
 @(private)
@@ -1262,7 +1262,7 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 @(private)
 client_h3_fallback :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	h3 := &x._h3
-	if h3._error == nil || h3._error == General_Error.Cancelled || h3._head {
+	if h3._error == nil || h3._error == .Host_Cancelled || h3._head {
 		return false
 	}
 	on_wire, _ := h3_exchange_sent(h3)
@@ -1307,7 +1307,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 			x._h2._deadline_head = x._head_bound
 			x._state, x._conn = .H2, conn
 			return true, {}
-		case .Pending, General_Error.Closed, .Capacity:
+		case .Pending, .Handle_Closed, .Capacity:
 			continue
 		}
 		return false, begun
@@ -1485,7 +1485,7 @@ client_dial_step :: proc(
 			conn.state = .Idle
 			return .Yield, true
 		} else {
-			error = .Unsupported
+			error = .Unsupported_Operation
 		}
 	}
 	// The dial failed: the requests waiting for it fail too, unless another

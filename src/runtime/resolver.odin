@@ -382,12 +382,9 @@ dns_open_server :: proc(q: ^DNS_Query) -> (error: DNS_Error, skip: bool) {
 // True for an error that concerns the one server tried (unreachable, refused,
 // no route for its family), not the query, the task or the runtime.
 dns_server_failure :: proc(error: Error) -> bool {
-	#partial switch _ in error {
-	case net.Network_Error, Platform_Error:
-		return true
-	}
+	_, system := error.(Platform_Error)
 
-	return false
+	return system || is_network_error(error)
 }
 
 // Moves to the next server, and to the next round after the last one. With
@@ -455,7 +452,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 				return .Waiting, {status = .Pending}
 			}
 
-			if error == .Timeout {
+			if is_timeout(error) {
 				e := dns_retry(q)
 
 				if e.status != .Success {
@@ -489,7 +486,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 			return .Waiting, {status = .Pending}
 		}
 
-		if error == .Timeout {
+		if is_timeout(error) {
 			e := dns_retry(q)
 
 			if e.status != .Success {
@@ -602,11 +599,11 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 		return q._error
 	}
 	slot, index, error := lookup_socket_locked(q._socket._socket)
-	if error != nil && error != General_Error.Closed {
+	if error != nil && error != .Handle_Closed {
 		return {status = .Network, cause = error}
 	}
 	if error == nil && (slot.kind != .Datagram || slot.task != q._owner) {
-		return {status = .Network, cause = General_Error.Invalid_Socket}
+		return {status = .Network, cause = .Bad_Socket}
 	}
 	waiting := error == nil && slot.waiting != {}
 	q._socket = {}
@@ -1113,13 +1110,13 @@ dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Re
 		cause  = error,
 	}
 
-	if error == .Timeout {
+	if is_timeout(error) {
 		d._error.status = .Timeout
-	} else if error == General_Error.Cancelled {
+	} else if error == .Host_Cancelled {
 		d._error.status = .Cancelled
 	}
 
-	if _, network := error.(net.Network_Error); network {
+	if is_network_error(error) {
 		d._index += 1
 		if d._index < len(dns_results(d._query)) {
 			return {}, .Yield, {status = .Pending}
@@ -1159,13 +1156,13 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 
 	if d._active {
 		slot, slot_index, error := lookup_socket_locked(d._connecting._socket)
-		if error != nil && error != General_Error.Closed {
+		if error != nil && error != .Handle_Closed {
 			return {status = .Network, cause = error}
 		}
 
 		if error == nil {
 			if slot.kind != .Connecting || slot.task != q._owner {
-				return {status = .Network, cause = General_Error.Invalid_Socket}
+				return {status = .Network, cause = .Bad_Socket}
 			}
 			index = slot_index
 			waiting = slot.waiting != {}

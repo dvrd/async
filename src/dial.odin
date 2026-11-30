@@ -193,7 +193,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 // Stream itself (stream_drive). On .Pending call dial_wait and return what it
 // asks for. .None means connected (and handshaken: s.protocol holds the ALPN
 // result); later calls return .None again. An address policy refusal is
-// .Refused with no connection made; the deadline is .Timeout; a DNS failure
+// .Policy_Refused with no connection made; the deadline is .Deadline_Exceeded; a DNS failure
 // keeps the resolver's status for stream_dns_status.
 dial_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
@@ -263,7 +263,7 @@ dial_finish :: proc(s: ^Stream) -> Error {
 		t := s._tls
 		if !t.handshake_done {
 			if deadline_expired(s._runtime, s._deadline) {
-				return stream_fail(s, .Timeout)
+				return stream_fail(s, .Deadline_Exceeded)
 			}
 			return .Pending
 		}
@@ -334,7 +334,7 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	}
 	left := time.Duration(s._deadline.at - deadline_after(s._runtime, 0).at)
 	if left <= 0 {
-		return failed(s, .Timeout)
+		return failed(s, .Deadline_Exceeded)
 	}
 	config := tls_api.Config {
 		server_name        = string(d.server_name[:d.name_size]),
@@ -367,7 +367,7 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 		t.client = nil
 		// Trust roots, certificates, the server name: .Invalid_Config, and an
 		// allocation failure its own kind; stream_failure(s) says which.
-		return failed(s, error_from_tls(failure), failure)
+		return failed(s, stream_tls_error(s, failure), failure)
 	}
 	t.client_handshake = {
 		callback  = stream_client_handshake_done,
@@ -376,7 +376,7 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 
 	if failure := tls_api.async_handshake(t.client, &t.client_handshake, deadline_to_time(s._runtime, s._deadline));
 	   failure != nil {
-		return failed(s, error_from_tls(failure), failure)
+		return failed(s, stream_tls_error(s, failure), failure)
 	}
 
 	return {}
@@ -480,7 +480,7 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 
 // .Pending until the query finished: call resolve_wait and return what it
 // says. On success the addresses passed the address policy; they borrow
-// the Resolve until resolve_destroy. A refusal is .Refused. On the resolving
+// the Resolve until resolve_destroy. A refusal is .Policy_Refused. On the resolving
 // task only: another task gets .Wrong_Task and the query goes on.
 resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error) {
 	if r == nil || r._self != r {
@@ -509,7 +509,7 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 
 	// One refused address refuses the set.
 	if r._policy != nil && !r._policy(r._host, results, r._user) {
-		r._error = General_Error.Refused
+		r._error = .Policy_Refused
 		return nil, r._error
 	}
 	r._addresses = results
@@ -593,9 +593,9 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 	case .Pending:
 		return .Pending
 	case .Timeout:
-		return .Timeout
+		return .Deadline_Exceeded
 	case .Cancelled:
-		return General_Error.Cancelled
+		return .Host_Cancelled
 	case .Invalid_Config:
 		return General_Error.Invalid_Config
 	case .Busy:
@@ -607,7 +607,7 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 		}
 	}
 
-	return net.Network_Error(net.Resolve_Error.Unable_To_Resolve)
+	return net.Resolve_Error.Unable_To_Resolve
 }
 
 // An address policy that refuses loopback, private, link-local, shared,

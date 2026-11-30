@@ -301,7 +301,7 @@ H3_Server_Tunnel_Step :: #type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resum
 // the listener; handler runs on task for every request, with user. On error
 // nothing was kept: .Invalid_Config for a configuration the capsule refuses,
 // Bind_Error.Unknown (a net.Network_Error) when the endpoint cannot be bound
-// (the capsule does not say why), .Unsupported where the
+// (the capsule does not say why), .Unsupported_Operation where the
 // listener's socket cannot be watched (Windows).
 h3_listener_begin :: proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Config, handler: H3_Handler, user: rawptr) -> Error {
 	if l == nil || task == nil || task.runtime == nil || handler == nil {
@@ -348,7 +348,7 @@ h3_listener_begin :: proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Conf
 		delete(l._records)
 		l^ = {}
 		// listener_listen answers a bool; its usual failure is the bind.
-		return net.Network_Error(net.Bind_Error.Unknown)
+		return net.Bind_Error.Unknown
 	}
 	socket, _ := http3.listener_socket(&l._live)
 	watch, watched := h3_duplicate(socket)
@@ -432,7 +432,7 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 			// The capsule's listener died (its socket failed); it answers a
 			// bool, so the cause is unknown.
 			if l._error == nil {
-				l._error = net.Network_Error(net.Connection_Error.Invalid_Connection)
+				l._error = net.Connection_Error.Invalid_Connection
 			}
 			h3_listener_stop(l)
 			return .Done
@@ -496,7 +496,7 @@ h3_listener_resume :: proc(l: ^H3_Listener) -> Resume_Result {
 	switch error {
 	case .Pending:
 		return .Waiting
-	case nil, .Timeout:
+	case nil, .Deadline_Exceeded:
 		// Readable, or a timer is due: step again.
 		return .Yield
 	}
@@ -652,7 +652,7 @@ h3_listener_stop :: proc(l: ^H3_Listener) {
 
 // Reads request body bytes into buffer and returns their count. HTTP/3
 // delivers a body whole before the handler runs, so this never waits: it reads
-// out of the delivered body. .Peer_Closed: the body ended. .Closed: the stream
+// out of the delivered body. .EOF: the body ended. .Handle_Closed: the stream
 // closed; .Peer_Reset: it was reset. .Wrong_Phase for a tunnel
 // (h3_tunnel_read).
 h3_request_read :: proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int, Error) {
@@ -668,7 +668,7 @@ h3_request_read :: proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int
 	}
 	body := rec.capsule.body
 	if rec.body_at >= len(body) {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	n := copy(buffer, body[rec.body_at:])
 	rec.body_at += n
@@ -805,8 +805,8 @@ h3_tunnel_accept :: proc(l: ^H3_Listener, id: H3_Stream_Id, status: int, headers
 }
 
 // Reads tunnel bytes into buffer. .Pending: nothing buffered yet.
-// .Peer_Closed: the peer finished. .Cancelled: the peer reset the stream.
-// .Closed: the tunnel closed here.
+// .EOF: the peer finished. .Host_Cancelled: the peer reset the stream.
+// .Handle_Closed: the tunnel closed here.
 h3_server_tunnel_read :: proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error) {
 	rec, error := h3_tunnel_record(t)
 	if error != nil {
@@ -820,7 +820,7 @@ h3_server_tunnel_read :: proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error
 	}
 	if status == .End {
 		// The peer's end, whether or not this side finished.
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 
 	return n, h3_tunnel_error(rec, status)
@@ -828,15 +828,15 @@ h3_server_tunnel_read :: proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error
 
 // Queues a prefix of data on the tunnel and returns its length: as much as
 // the tunnel's output buffer takes now (h3_tunnel_writable). .Pending: the
-// buffer is full; the tunnel's readiness changes when it drained. .Closed
-// after h3_tunnel_finish or a reset here; .Cancelled after a peer reset.
+// buffer is full; the tunnel's readiness changes when it drained. .Handle_Closed
+// after h3_tunnel_finish or a reset here; .Host_Cancelled after a peer reset.
 h3_server_tunnel_write :: proc(t: ^H3_Server_Tunnel, data: []u8) -> (int, Error) {
 	rec, error := h3_tunnel_record(t)
 	if error != nil {
 		return 0, error
 	}
 	if rec.finished {
-		return 0, General_Error.Closed
+		return 0, .Handle_Closed
 	}
 	total := 0
 	for total < len(data) {
@@ -1167,7 +1167,7 @@ h3_listener_valid :: proc(l: ^H3_Listener) -> bool {
 @(private)
 h3_duplicate :: proc(socket: net.UDP_Socket) -> (net.UDP_Socket, Error) {
 	when ODIN_OS == .Windows {
-		return {}, .Unsupported
+		return {}, .Unsupported_Operation
 	} else {
 		if error := set_close_on_exec(net.TCP_Socket(socket)); error != nil {
 			return {}, error_from_runtime(error)
@@ -1203,14 +1203,14 @@ h3_record_get :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> (^H3_Record, Error) 
 }
 
 // Why a closed request closed: .Peer_Reset when it was reset (not by this
-// side), .Closed otherwise.
+// side), .Handle_Closed otherwise.
 @(private)
 h3_record_closed_error :: proc(rec: ^H3_Record) -> Error {
 	if rec.request.reset && !rec.reset_sent {
 		return .Peer_Reset
 	}
 
-	return General_Error.Closed
+	return .Handle_Closed
 }
 
 // owner_or_idle for a server tunnel's listener task.
@@ -1255,10 +1255,10 @@ h3_tunnel_error :: proc(rec: ^H3_Record, status: http3.Connect_IO_Status) -> Err
 			// Writing after h3_tunnel_finish; reading past the peer's end.
 			return .Wrong_Phase
 		}
-		return General_Error.Peer_Closed
+		return .EOF
 	case .Cancelled:
 		if rec.reset_sent {
-			return General_Error.Closed
+			return .Handle_Closed
 		}
 		return .Peer_Reset
 	case .Failed:

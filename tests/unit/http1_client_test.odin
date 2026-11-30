@@ -71,9 +71,9 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 // h1_io_failure tells a deadline from any other I/O failure.
 @(test)
 h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
-	testing.expect_value(t, h1_io_failure(.Timeout), http.HTTP_Error.Deadline_Failed)
-	testing.expect_value(t, h1_io_failure(General_Error.Peer_Closed), http.HTTP_Error.IO_Failed)
-	testing.expect_value(t, h1_io_failure(net.Network_Error(net.Connection_Error.Protocol_Failed)), http.HTTP_Error.IO_Failed)
+	testing.expect_value(t, h1_io_failure(.Deadline_Exceeded), http.HTTP_Error.Deadline_Failed)
+	testing.expect_value(t, h1_io_failure(.EOF), http.HTTP_Error.IO_Failed)
+	testing.expect_value(t, h1_io_failure(net.Connection_Error.Protocol_Failed), http.HTTP_Error.IO_Failed)
 
 	x := new(H1_Exchange)
 	defer free(x)
@@ -84,7 +84,7 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, x._budget_failure, budget.Scope_Error.Limit_Exceeded)
 	first := h1_exchange_fail(x, .Capacity, .Body_Oversized)
 	testing.expect_value(t, first, .Capacity)
-	again := h1_exchange_fail(x, General_Error.Peer_Closed, .IO_Failed)
+	again := h1_exchange_fail(x, .EOF, .IO_Failed)
 	testing.expect_value(t, again, .Capacity)
 	testing.expect(t, !x._reuse, "a failed exchange is not reusable")
 	h1_exchange_cancel(x)
@@ -100,7 +100,7 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	y._self = y
 	h1_exchange_cancel(y)
 	h1_exchange_refused(y, .Closed)
-	testing.expect_value(t, h1_exchange_failure(y), General_Error.Cancelled)
+	testing.expect_value(t, h1_exchange_failure(y), .Host_Cancelled)
 	testing.expect_value(t, y._budget_failure, budget.Scope_Error.None)
 
 	// A nil or unbegun exchange reports no failure, and a cancel leaves it as it was.
@@ -177,7 +177,7 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	testing.expect(t, !h1_exchange_reusable(x))
 	// A failed exchange is not complete.
 	x._reuse = true
-	_ = h1_exchange_fail(x, General_Error.Peer_Closed, .IO_Failed)
+	_ = h1_exchange_fail(x, .EOF, .IO_Failed)
 	testing.expect(t, !h1_exchange_response_complete(x) && !h1_exchange_reusable(x))
 
 	x._in = nil

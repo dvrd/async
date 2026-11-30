@@ -134,21 +134,21 @@ h3_exchange_buffers_feed_the_capsule :: proc(t: ^testing.T) {
 @(test)
 h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.None), nil)
-	testing.expect_value(t, h3_client_error(.Deadline), .Timeout)
+	testing.expect_value(t, h3_client_error(.Deadline), .Deadline_Exceeded)
 	testing.expect_value(t, h3_client_error(.Invalid_Request), General_Error.Invalid_Config)
-	testing.expect_value(t, h3_client_error(.Cancelled), General_Error.Cancelled)
+	testing.expect_value(t, h3_client_error(.Cancelled), .Host_Cancelled)
 	testing.expect_value(t, h3_client_error(.Capacity), .Capacity)
 	testing.expect_value(t, h3_client_error(.Request_Rejected), .Peer_Reset)
 	// A clean close before the response is the peer's orderly end (row 12).
-	testing.expect_value(t, h3_client_error(.Peer_Closed), General_Error.Peer_Closed)
+	testing.expect_value(t, h3_client_error(.Peer_Closed), .EOF)
 	testing.expect_value(t, h3_client_error(.Body_Limit), .Capacity)
 	// Every .Network_Error carries a cause (docs/errors.md, rows 17-21): the
 	// capsule's .Source is the facade's own fault, not the caller's config.
-	protocol := net.Network_Error(net.Connection_Error.Protocol_Failed)
-	testing.expect_value(t, h3_client_error(.Certificate), net.Network_Error(protocol))
-	testing.expect_value(t, h3_client_error(.Protocol), net.Network_Error(protocol))
-	testing.expect_value(t, h3_client_error(.Source), net.Network_Error(net.Connection_Error.Invalid_Operation))
-	testing.expect_value(t, h3_client_error(.Network), net.Network_Error(net.Connection_Error.Invalid_Connection))
+	protocol := net.Connection_Error.Protocol_Failed
+	testing.expect_value(t, h3_client_error(.Certificate), protocol)
+	testing.expect_value(t, h3_client_error(.Protocol), protocol)
+	testing.expect_value(t, h3_client_error(.Source), net.Connection_Error.Invalid_Operation)
+	testing.expect_value(t, h3_client_error(.Network), net.Connection_Error.Invalid_Connection)
 }
 
 // An exchange the server reset with H3_REQUEST_REJECTED fails .Peer_Reset, not

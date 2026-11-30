@@ -36,11 +36,11 @@ adopt_socket :: proc(
 	}
 	if !r.reactor.enabled {
 		net.close(socket)
-		return {}, .Unsupported
+		return {}, .Unsupported_Operation
 	}
 	if err := net.set_blocking(socket, false); err != nil {
 		net.close(socket)
-		return {}, net.Network_Error(err)
+		return {}, network_error(err)
 	}
 	_ = net.set_option(socket, .No_SIGPIPE_From_EPIPE, true)
 	s := &r.scheduler
@@ -92,7 +92,7 @@ listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int =
 	}
 	socket, err := net.listen_tcp(endpoint, backlog)
 	if err != nil {
-		return {}, net.Network_Error(err)
+		return {}, network_error(err)
 	}
 	if error := set_close_on_exec(socket); error != nil {
 		net.close(socket)
@@ -105,15 +105,15 @@ listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int =
 lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 	r := socket._runtime
 	if r == nil || !r.scheduler.initialized || r.epoch != socket._epoch {
-		return nil, 0, General_Error.Closed
+		return nil, 0, .Handle_Closed
 	}
 	index := int(u32(socket._token)) - 1
 	if index < 0 || index >= len(r.reactor.slots) {
-		return nil, 0, General_Error.Invalid_Socket
+		return nil, 0, .Bad_Socket
 	}
 	slot := &r.reactor.slots[index]
 	if slot.task == nil || slot.generation != u32(socket._token >> 32) {
-		return nil, 0, General_Error.Closed
+		return nil, 0, .Handle_Closed
 	}
 
 	return slot, index, {}
@@ -129,13 +129,13 @@ owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind, teardown_wait := 
 		return nil, err
 	}
 	if slot.kind != kind {
-		return nil, General_Error.Invalid_Socket
+		return nil, .Bad_Socket
 	}
 	if slot.task != _current_task {
 		return nil, .Wrong_Task
 	}
 	if cancelled(slot.task) && !teardown_wait {
-		return nil, General_Error.Cancelled
+		return nil, .Host_Cancelled
 	}
 
 	return slot, {}
@@ -161,7 +161,7 @@ operation_socket :: proc(
 ) {
 	r := socket._runtime
 	if r == nil {
-		return {}, General_Error.Closed
+		return {}, .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -177,11 +177,11 @@ operation_socket :: proc(
 		// This reports the expiry the reactor recorded for the wait, so
 		// consume it: left set, the next operation would time out as well.
 		slot.expired -= {direction}
-		return {}, .Timeout
+		return {}, .Deadline_Exceeded
 	}
 	if direction in slot.expired {
 		slot.expired -= {direction}
-		return {}, .Timeout
+		return {}, .Deadline_Exceeded
 	}
 	return slot.socket, {}
 }
@@ -225,7 +225,7 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 		}
 
 		if cause != .None {
-			return {}, net.Network_Error(cause)
+			return {}, network_error(cause)
 		}
 		if error := set_close_on_exec(client); error != nil {
 			net.close(client)
@@ -261,10 +261,10 @@ read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Erro
 		}
 
 		if cause != nil {
-			return n, net.Network_Error(cause)
+			return n, network_error(cause)
 		}
 		if n == 0 {
-			return 0, General_Error.Peer_Closed
+			return 0, .EOF
 		}
 		return n, {}
 	}
@@ -291,7 +291,7 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 		}
 
 		if n == 0 && send_error == nil {
-			return 0, General_Error.No_Progress
+			return 0, net.Connection_Error.No_Progress
 		}
 		return n, send_error
 	}
@@ -332,7 +332,7 @@ write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) ->
 		}
 
 		if n == 0 && send_error == nil {
-			return 0, General_Error.No_Progress
+			return 0, net.Connection_Error.No_Progress
 		}
 		return n, send_error
 	}
@@ -356,7 +356,7 @@ close :: proc {
 close_socket_kind :: proc(socket: Socket, kind: Socket_Kind, check_kind: bool) -> Error {
 	r := socket._runtime
 	if r == nil {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -365,7 +365,7 @@ close_socket_kind :: proc(socket: Socket, kind: Socket_Kind, check_kind: bool) -
 		return err
 	}
 	if check_kind && slot.kind != kind {
-		return General_Error.Invalid_Socket
+		return .Bad_Socket
 	}
 	s := &r.scheduler
 	sync.lock(&s.mu)
@@ -386,7 +386,7 @@ close_socket_kind :: proc(socket: Socket, kind: Socket_Kind, check_kind: bool) -
 bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 	r := socket._runtime
 	if r == nil {
-		return {}, General_Error.Closed
+		return {}, .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -396,7 +396,7 @@ bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 	}
 	endpoint, cause := net.bound_endpoint(slot.socket)
 	if cause != .None {
-		return {}, net.Network_Error(cause)
+		return {}, network_error(cause)
 	}
 
 	return endpoint, {}
@@ -405,7 +405,7 @@ bound_endpoint :: proc(socket: Socket) -> (net.Endpoint, Error) {
 set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Error {
 	r := socket._runtime
 	if r == nil {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -414,7 +414,7 @@ set_option :: proc(socket: Socket, option: net.Socket_Option, value: any) -> Err
 		return err
 	}
 	if cause := net.set_option(slot.socket, option, value); cause != nil {
-		return net.Network_Error(cause)
+		return network_error(cause)
 	}
 
 	return {}
@@ -430,7 +430,7 @@ socket_admission_locked :: proc(r: ^Runtime, owner: ^Task) -> Error {
 	}
 
 	if s.stopping || cancelled(owner) {
-		return General_Error.Cancelled
+		return .Host_Cancelled
 	}
 
 	if owner.state == .Done || owner.state == .Queued || (owner.state == .Running && owner != _current_task) {
@@ -468,7 +468,7 @@ begin_connect :: proc(
 		return {}, .Not_Initialized
 	}
 	if !connect_supported() || !r.reactor.enabled {
-		return {}, .Unsupported
+		return {}, .Unsupported_Operation
 	}
 	if endpoint.address == nil || endpoint.port <= 0 || endpoint.port > 65535 {
 		return {}, .Invalid_Config
@@ -477,7 +477,7 @@ begin_connect :: proc(
 		return {}, .Invalid_Config
 	}
 	if deadline.epoch != 0 && reactor_now(&r.reactor) >= deadline.at {
-		return {}, .Timeout
+		return {}, .Deadline_Exceeded
 	}
 	sync.lock(&r.reactor.mu)
 	sync.lock(&r.scheduler.mu)
@@ -512,11 +512,11 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 	r := socket._runtime
 
 	if r == nil {
-		return {}, General_Error.Closed
+		return {}, .Handle_Closed
 	}
 
 	if !r.scheduler.initialized || r.epoch != socket._epoch {
-		return {}, General_Error.Closed
+		return {}, .Handle_Closed
 	}
 
 	selected := connecting._deadline
@@ -540,7 +540,7 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 		fd, error := operation_socket(socket, selected, .Connecting, .Write)
 
 		if error != nil {
-			if error == .Timeout || error == General_Error.Cancelled {
+			if error == .Deadline_Exceeded || error == .Host_Cancelled {
 				_ = close_connect(connecting)
 			}
 
@@ -560,7 +560,7 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 
 			if lookup_error == nil {
 				if selected.epoch != 0 && reactor_now(&r.reactor) >= selected.at {
-					lookup_error = .Timeout
+					lookup_error = .Deadline_Exceeded
 				} else {
 					slot.kind = .Stream
 					clear_wait_locked(&r.reactor, slot)
@@ -570,7 +570,7 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 			sync.unlock(&r.reactor.mu)
 
 			if lookup_error != nil {
-				if lookup_error == .Timeout || lookup_error == General_Error.Cancelled {
+				if lookup_error == .Deadline_Exceeded || lookup_error == .Host_Cancelled {
 					_ = close_connect(connecting)
 				}
 
@@ -586,7 +586,7 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 			continue
 		}
 
-		if pending == .Timeout || pending == General_Error.Cancelled {
+		if pending == .Deadline_Exceeded || pending == .Host_Cancelled {
 			_ = close_connect(connecting)
 		}
 
@@ -605,7 +605,7 @@ connect_bound_endpoint :: proc(connecting: Connecting_Socket) -> (net.Endpoint, 
 	r := socket._runtime
 
 	if r == nil {
-		return {}, General_Error.Closed
+		return {}, .Handle_Closed
 	}
 
 	sync.lock(&r.reactor.mu)
@@ -617,13 +617,13 @@ connect_bound_endpoint :: proc(connecting: Connecting_Socket) -> (net.Endpoint, 
 	}
 
 	if slot.kind != .Connecting {
-		return {}, General_Error.Invalid_Socket
+		return {}, .Bad_Socket
 	}
 
 	endpoint, cause := net.bound_endpoint(slot.socket)
 
 	if cause != .None {
-		return {}, net.Network_Error(cause)
+		return {}, network_error(cause)
 	}
 
 	return endpoint, {}
@@ -642,7 +642,7 @@ connect_operation_deadline :: proc(socket: Socket, requested: Deadline) -> (Dead
 	}
 
 	if slot.kind != .Connecting {
-		return {}, General_Error.Invalid_Socket
+		return {}, .Bad_Socket
 	}
 
 	if slot.task != _current_task {
@@ -682,7 +682,7 @@ adopt_udp :: proc(r: ^Runtime, owner: ^Task, socket: net.UDP_Socket) -> (Datagra
 
 	if !udp_supported() {
 		net.close(socket)
-		return {}, .Unsupported
+		return {}, .Unsupported_Operation
 	} else {
 		// Reactor backends operate on descriptors. The private TCP-typed field
 		// is not used for TCP I/O on this slot: operation_socket checks its kind.
@@ -701,12 +701,12 @@ bind_udp :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint) -> (Datagram
 	}
 
 	if !udp_supported() {
-		return {}, .Unsupported
+		return {}, .Unsupported_Operation
 	} else {
 		socket, cause := net.make_unbound_udp_socket(net.family_from_endpoint(endpoint))
 
 		if cause != nil {
-			return {}, net.Network_Error(cause)
+			return {}, network_error(cause)
 		}
 
 		if error := set_close_on_exec(net.TCP_Socket(socket)); error != nil {
@@ -716,7 +716,7 @@ bind_udp :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint) -> (Datagram
 
 		if error := net.bind(socket, endpoint); error != .None {
 			net.close(socket)
-			return {}, net.Network_Error(error)
+			return {}, network_error(error)
 		}
 
 		return adopt_udp(r, owner, socket)
@@ -761,7 +761,7 @@ receive_udp :: proc(socket: Datagram_Socket, dst: []u8, deadline: Deadline = {})
 		}
 
 		if cause != nil {
-			return n, peer, net.Network_Error(cause)
+			return n, peer, network_error(cause)
 		}
 
 		return n, peer, {}
@@ -800,7 +800,7 @@ send_udp :: proc(socket: Datagram_Socket, peer: net.Endpoint, src: []u8, deadlin
 		}
 
 		if cause != nil {
-			return n, net.Network_Error(cause)
+			return n, network_error(cause)
 		}
 
 		if n != len(src) {
@@ -861,7 +861,7 @@ receive_udp_metadata :: proc(
 		}
 
 		if cause != nil {
-			return n, peer, metadata, net.Network_Error(cause)
+			return n, peer, metadata, network_error(cause)
 		}
 
 		return n, peer, metadata, {}
@@ -905,7 +905,7 @@ send_udp_ecn :: proc(
 		}
 
 		if cause != nil {
-			return n, net.Network_Error(cause)
+			return n, network_error(cause)
 		}
 
 		if n != len(src) {
@@ -921,7 +921,7 @@ udp_enable_ecn :: proc(socket: Datagram_Socket, family: net.Address_Family) -> (
 	r := socket._socket._runtime
 
 	if r == nil {
-		return false, General_Error.Closed
+		return false, .Handle_Closed
 	}
 
 	sync.lock(&r.reactor.mu)
@@ -933,7 +933,7 @@ udp_enable_ecn :: proc(socket: Datagram_Socket, family: net.Address_Family) -> (
 	}
 
 	if slot.kind != .Datagram {
-		return false, General_Error.Invalid_Socket
+		return false, .Bad_Socket
 	}
 
 	return net.udp_enable_ecn(net.UDP_Socket(slot.socket), family), {}
@@ -969,7 +969,7 @@ udp_fragmentation_policy_locked :: proc(
 ) {
 	r := socket._socket._runtime
 	if r == nil {
-		return {status = .Invalid_Socket}, General_Error.Closed
+		return {status = .Invalid_Socket}, .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -978,7 +978,7 @@ udp_fragmentation_policy_locked :: proc(
 		return {status = .Invalid_Socket}, error
 	}
 	if slot.kind != .Datagram {
-		return {status = .Invalid_Socket}, General_Error.Invalid_Socket
+		return {status = .Invalid_Socket}, .Bad_Socket
 	}
 	result: net.UDP_Fragmentation_Result
 	if configure {
@@ -990,11 +990,11 @@ udp_fragmentation_policy_locked :: proc(
 	case .Configured, .Not_Configured:
 		return result, {}
 	case .Unsupported:
-		return result, .Unsupported
+		return result, .Unsupported_Operation
 	case .Invalid_Family:
 		return result, .Invalid_Config
 	case .Invalid_Socket:
-		return result, General_Error.Invalid_Socket
+		return result, .Bad_Socket
 	case .Failed:
 		return result, Platform_Error(result.native_error)
 	}
@@ -1025,7 +1025,7 @@ wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, de
 	}
 	r := socket._runtime
 	if r == nil {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	if !deadline_valid(r, deadline) {
 		return .Invalid_Config
@@ -1047,7 +1047,7 @@ wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, de
 		if deadline.epoch != 0 && deadline.at <= reactor_now(&r.reactor) {
 			// As in operation_socket: this Timeout consumes the recorded expiry.
 			slot.expired -= directions
-			error = .Timeout
+			error = .Deadline_Exceeded
 		} else {
 			error = stream_wait_locked(&r.reactor, slot, directions, deadline.at)
 		}
@@ -1067,7 +1067,7 @@ stream_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions, d
 
 	if expired != {} {
 		slot.expired -= expired
-		return .Timeout
+		return .Deadline_Exceeded
 	}
 
 	ready := slot.ready & directions
@@ -1088,7 +1088,7 @@ stream_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions, d
 check_stream_owner :: proc(socket: Socket) -> Error {
 	r := socket._runtime
 	if r == nil {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -1113,7 +1113,7 @@ Stream_Probe :: enum {
 probe_stream :: proc(socket: Socket) -> (Stream_Probe, Error) {
 	r := socket._runtime
 	if r == nil {
-		return .Invalid, General_Error.Closed
+		return .Invalid, .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -1146,14 +1146,14 @@ connect_native_begin :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, bool, E
 			socket, connected, cause := begin_tcp_connect(endpoint)
 
 			if cause != nil {
-				return 0, false, net.Network_Error(cause)
+				return 0, false, network_error(cause)
 			}
 
 			return socket, connected, {}
 		}
 	}
 
-	return 0, false, .Unsupported
+	return 0, false, .Unsupported_Operation
 }
 
 connect_native_poll :: proc(socket: net.TCP_Socket) -> (bool, Error) {
@@ -1164,14 +1164,14 @@ connect_native_poll :: proc(socket: net.TCP_Socket) -> (bool, Error) {
 			connected, cause := poll_tcp_connect(socket)
 
 			if cause != nil {
-				return false, net.Network_Error(cause)
+				return false, network_error(cause)
 			}
 
 			return connected, {}
 		}
 	}
 
-	return false, .Unsupported
+	return false, .Unsupported_Operation
 }
 
 // Probe without importing the optional callback adapter. Older cores may keep

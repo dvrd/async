@@ -106,10 +106,10 @@ fault_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 		assert(s.result == .Done && connection_quiescent(&s.loop))
 		assert(connection_stream(&s.backend) == {} && connection_executor(&s.loop) == {})
 		assert(connection_budget_error(&s.loop) == net.Connection_Error.Invalid_Connection)
-		assert(connection_set_request_budget(&s.loop, {}) == General_Error.Closed)
+		assert(connection_set_request_budget(&s.loop, {}) == .Handle_Closed)
 		assert(connection_drive(&s.loop) == .Done)
 		_, closed := rt.read(s.socket, s.rx[:])
-		s.closed_stream = closed == General_Error.Closed
+		s.closed_stream = closed == .Handle_Closed
 	}
 
 	if s.reads == 1 {
@@ -405,7 +405,7 @@ deferred_queue_overflow_fails_its_connection_and_no_other :: proc(t: ^testing.T)
 	fault_fixture_finish(t, f, .Queue_Overflow)
 	testing.expect_value(t, f.probes[0].accepted, len(f.probes[0].loop._jobs))
 	testing.expect_value(t, f.probes[0].first, .Capacity)
-	testing.expect_value(t, f.probes[0].second, rt.General_Error.Closed)
+	testing.expect_value(t, f.probes[0].second, .Handle_Closed)
 	testing.expect_value(t, f.probes[0].loop.scheduled, u64(len(f.probes[0].loop._jobs)))
 }
 

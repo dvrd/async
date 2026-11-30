@@ -156,10 +156,10 @@ composed_timer_validates_owner_epoch_cancellation_and_backend :: proc(t: ^testin
 	// one it is refused.
 	intrinsics.atomic_store(&task.cancel_requested, true)
 	testing.expect_value(t, sleep_until_earlier(&r, deadline), .Pending)
-	testing.expect_value(t, sleep_until_earlier(&r, {}), General_Error.Cancelled)
+	testing.expect_value(t, sleep_until_earlier(&r, {}), .Host_Cancelled)
 	intrinsics.atomic_store(&task.cancel_requested, false)
 	task.owner = &cpu.scheduler
-	testing.expect_value(t, sleep_until_earlier(&cpu, deadline_after(&cpu, time.Hour)), .Unsupported)
+	testing.expect_value(t, sleep_until_earlier(&cpu, deadline_after(&cpu, time.Hour)), .Unsupported_Operation)
 }
 
 Timer_Composition_Probe :: struct {

@@ -265,7 +265,7 @@ h2c_count :: proc(headers: []http.Header, name: string) -> int {
 // Ends the fetch: keeps what failed and destroys the exchange.
 h2c_fetch_end :: proc(f: ^H2C_Fetch, error: async.Error) {
 	f.end, f.end_failure = error, h2c_exchange_ended(&f.x)
-	if error != async.General_Error.Peer_Closed {
+	if error != .EOF {
 		f.error = error
 		f.failure = async.h2_exchange_failure(&f.x)
 	}
@@ -629,7 +629,7 @@ h2_client_cancels_mid_body_against_nghttp2 :: proc(t: ^testing.T) {
 
 	testing.expect(t, s.cancelled, "the big response was cancelled")
 	testing.expectf(t, len(s.big.body) >= 65536 && len(s.big.body) < 4 * mem.Megabyte, "%d bytes before the cancel", len(s.big.body))
-	testing.expect_value(t, s.read_err, async.General_Error.Cancelled)
+	testing.expect_value(t, s.read_err, .Host_Cancelled)
 	testing.expectf(t, s.after.done && s.after.error == nil, "the later request: %v", s.after.error)
 	testing.expectf(t, len(s.after.body) == 1000 && h2c_patterned(s.after.body[:]), "%d bytes", len(s.after.body))
 	testing.expectf(t, strings.contains(events, "\"success\":true,\"requests\":2,\"closed\":2,\"resets\":1"), "peer: %s", events)
@@ -700,7 +700,7 @@ h2_client_honours_goaway_against_nghttp2 :: proc(t: ^testing.T) {
 		h2c_fetch_free(&f)
 	}
 	testing.expect(t, !s.can_open, "no exchange can open after GOAWAY")
-	testing.expect_value(t, s.refused, async.General_Error.Peer_Closed)
+	testing.expect_value(t, s.refused, .EOF)
 	testing.expectf(t, strings.contains(events, "\"requests\":2,\"closed\":2,\"resets\":0,\"goaway\":true"), "peer: %s", events)
 	free(h, runtime.heap_allocator())
 }
@@ -889,7 +889,7 @@ h2c_tunnel_step :: proc(h: ^H2C, s: ^H2C_Local) {
 			append(&s.echoed, ..buffer[:n])
 			continue
 		}
-		if error == async.General_Error.Peer_Closed {
+		if error == .EOF {
 			s.ended = true
 		} else if error != .Pending {
 			s.open_err = error
@@ -957,8 +957,8 @@ h2_client_talks_to_the_server_facade :: proc(t: ^testing.T) {
 	testing.expect(t, s.finished && s.ended, "the tunnel ended both ways")
 	testing.expectf(t, s.refused.error == nil, "refused tunnel: %v", s.refused.error)
 	testing.expect_value(t, s.refused.status, 404)
-	testing.expect_value(t, s.refused.tunnel_err, async.General_Error.Closed)
-	testing.expect_value(t, s.refused.read_err, async.General_Error.Peer_Closed)
+	testing.expect_value(t, s.refused.tunnel_err, .Handle_Closed)
+	testing.expect_value(t, s.refused.read_err, .EOF)
 	testing.expect_value(t, app.final[0].streams_total, 5)
 	for &f in s.fetches {
 		h2c_fetch_free(&f)
@@ -1582,12 +1582,12 @@ h2_client_failure_keeps_the_goaway_code :: proc(t: ^testing.T) {
 	run: H2C_Raw_Run
 	h2c_raw_run(t, .Goaway, 0xb, &run)
 	f := &run.fetch
-	testing.expectf(t, f.done && f.end == async.General_Error.Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
+	testing.expectf(t, f.done && f.end == .EOF, "the exchange: %v %v", f.end, f.end_failure)
 	testing.expectf(t, f.end_failure.not_processed, "not processed: %v", f.end_failure)
 	testing.expect_value(t, f.end_failure.peer_code, u32(0xb))
 	testing.expect_value(t, len(f.body), 0)
 	testing.expect_value(t, run.client_failure.peer_code, u32(0xb))
-	testing.expectf(t, run.final.failure == async.General_Error.Peer_Closed, "h2_client_failure at the end: %v", run.final)
+	testing.expectf(t, run.final.failure == .EOF, "h2_client_failure at the end: %v", run.final)
 	testing.expect_value(t, run.final.peer_code, u32(0xb))
 	h2c_fetch_free(f)
 }
@@ -1603,9 +1603,9 @@ h2_client_failure_after_a_graceful_goaway_is_peer_closed :: proc(t: ^testing.T) 
 	run: H2C_Raw_Run
 	h2c_raw_run(t, .Goaway, 0, &run)
 	f := &run.fetch
-	testing.expectf(t, f.done && f.end == async.General_Error.Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
+	testing.expectf(t, f.done && f.end == .EOF, "the exchange: %v %v", f.end, f.end_failure)
 	testing.expectf(t, f.end_failure.not_processed, "not processed: %v", f.end_failure)
-	testing.expectf(t, run.final.failure == async.General_Error.Peer_Closed, "h2_client_failure at the end: %v", run.final)
+	testing.expectf(t, run.final.failure == .EOF, "h2_client_failure at the end: %v", run.final)
 	testing.expect_value(t, run.final.peer_code, u32(0))
 	h2c_fetch_free(f)
 }
@@ -1621,12 +1621,12 @@ h2_client_failure_keeps_the_stream_error :: proc(t: ^testing.T) {
 	run: H2C_Raw_Run
 	h2c_raw_run(t, .Close, 0, &run)
 	f := &run.fetch
-	testing.expectf(t, f.done && f.end == async.General_Error.Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
+	testing.expectf(t, f.done && f.end == .EOF, "the exchange: %v %v", f.end, f.end_failure)
 	testing.expect_value(t, len(f.body), 0)
 	testing.expect_value(t, f.end_failure.peer_code, u32(0))
-	testing.expectf(t, run.client_failure.failure == async.General_Error.Peer_Closed, "h2_client_failure: %v", run.client_failure)
+	testing.expectf(t, run.client_failure.failure == .EOF, "h2_client_failure: %v", run.client_failure)
 	testing.expect_value(t, run.client_failure.peer_code, u32(0))
-	testing.expectf(t, run.final.failure == async.General_Error.Peer_Closed, "h2_client_failure at the end: %v", run.final)
+	testing.expectf(t, run.final.failure == .EOF, "h2_client_failure at the end: %v", run.final)
 	h2c_fetch_free(f)
 }
 
@@ -1642,9 +1642,9 @@ h2_client_closes_promptly_after_a_graceful_goaway :: proc(t: ^testing.T) {
 	run: H2C_Raw_Run
 	h2c_raw_run(t, .Goaway_Linger, 0, &run)
 	f := &run.fetch
-	testing.expectf(t, f.done && f.end == async.General_Error.Peer_Closed, "the exchange: %v %v", f.end, f.end_failure)
+	testing.expectf(t, f.done && f.end == .EOF, "the exchange: %v %v", f.end, f.end_failure)
 	testing.expectf(t, f.end_failure.not_processed, "not processed: %v", f.end_failure)
-	testing.expectf(t, run.final.failure == async.General_Error.Peer_Closed, "h2_client_failure at the end: %v", run.final)
+	testing.expectf(t, run.final.failure == .EOF, "h2_client_failure at the end: %v", run.final)
 	testing.expectf(t, run.client_end < H2C_RAW_PROMPT, "the client ended its side %v after the GOAWAY", run.client_end)
 	testing.expectf(t, run.retire < H2C_RAW_PROMPT, "the client retired %v after the peer closed", run.retire)
 	testing.expectf(t, run.goaways <= 1, "the client sent %d GOAWAYs", run.goaways)
@@ -1665,7 +1665,7 @@ h2_client_finishes_an_exchange_then_closes_after_goaway :: proc(t: ^testing.T) {
 	testing.expectf(t, f.done && f.error == nil, "the exchange: %v %v", f.error, f.failure)
 	testing.expect_value(t, f.status, 200)
 	testing.expectf(t, !f.end_failure.not_processed, "processed: %v", f.end_failure)
-	testing.expectf(t, run.final.failure == async.General_Error.Peer_Closed, "h2_client_failure at the end: %v", run.final)
+	testing.expectf(t, run.final.failure == .EOF, "h2_client_failure at the end: %v", run.final)
 	testing.expectf(t, run.client_end < H2C_RAW_PROMPT, "the client ended its side %v after the response", run.client_end)
 	testing.expectf(t, run.retire < H2C_RAW_PROMPT, "the client retired %v after the peer closed", run.retire)
 	testing.expectf(t, run.goaways <= 1, "the client sent %d GOAWAYs", run.goaways)

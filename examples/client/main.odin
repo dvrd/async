@@ -59,7 +59,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 			continue
 		case .Pending:
 			return async.client_resume(&f.client)
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 		case:
 			f.error = err
 		}

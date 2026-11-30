@@ -15,18 +15,36 @@ import tls_api "tls"
 
 // Every failure a facade of the root reports, as Odin's packages report
 // theirs: the variant says where the error came from, its value says what.
-// The first four are the runtime's (Runtime_Error); the others are the causes
-// of the packages under the facades, which the handles' *_failure procedures
-// return.
+// The runtime's variants come first (Runtime_Error's, plus the core:net
+// enums only the facades produce); the others are the causes of the packages
+// under the facades, which the handles' *_failure procedures return.
 //
-// General_Error's Peer_Closed, Closed, Cancelled, Invalid_Socket, No_Progress,
-// Refused, Invalid_Config and Already_Initialized are names of another
-// variant too: write them with their type (General_Error.Closed). The checks a
-// caller makes most, err == .Pending, .Timeout, .Capacity, .Peer_Reset,
-// .Wrong_Task, .Wrong_Phase and .Not_Initialized, need none.
+// core:net's causes are its per-call enums, listed one by one and kept as
+// core:net reported them: compare them with their enum
+// (err == net.Dial_Error.Network_Unreachable), because core:net repeats its
+// names across them. is_timeout tells any timeout. General_Error's
+// Invalid_Config and Already_Initialized are names of a capsule's enum too:
+// write them with their type (General_Error.Invalid_Config). Every other
+// General_Error member compares bare: err == .Pending, .EOF, .Handle_Closed,
+// .Deadline_Exceeded, .Capacity, .Peer_Reset, ...
 Error :: union #shared_nil {
 	General_Error,
-	net.Network_Error,
+	net.Create_Socket_Error,
+	net.Dial_Error,
+	net.Listen_Error,
+	net.Accept_Error,
+	net.Bind_Error,
+	net.TCP_Send_Error,
+	net.UDP_Send_Error,
+	net.TCP_Recv_Error,
+	net.UDP_Recv_Error,
+	net.Socket_Info_Error,
+	net.Socket_Option_Error,
+	net.Set_Blocking_Error,
+	net.Shutdown_Error,
+	net.Connection_Error,
+	// A name the resolver could not resolve.
+	net.Resolve_Error,
 	mem.Allocator_Error,
 	Platform_Error,
 	// HTTP/1.1 parsing and encoding, and the HTTP-level reasons of HTTP/2 and
@@ -53,6 +71,9 @@ Error :: union #shared_nil {
 	TLS_Cert_Pool_Error,
 	TLS_Server_Handshake_Error,
 	TLS_IO_Error,
+	// A Certificate's: a chain or key that cannot be used, none to serve, a
+	// refused call.
+	Certificate_Error,
 }
 
 // A runtime error as the root's Error: the same value, in the union that
@@ -61,7 +82,33 @@ error_from_runtime :: proc(e: Runtime_Error) -> Error {
 	switch cause in e {
 	case General_Error:
 		return cause
-	case net.Network_Error:
+	case net.Create_Socket_Error:
+		return cause
+	case net.Dial_Error:
+		return cause
+	case net.Listen_Error:
+		return cause
+	case net.Accept_Error:
+		return cause
+	case net.Bind_Error:
+		return cause
+	case net.TCP_Send_Error:
+		return cause
+	case net.UDP_Send_Error:
+		return cause
+	case net.TCP_Recv_Error:
+		return cause
+	case net.UDP_Recv_Error:
+		return cause
+	case net.Socket_Info_Error:
+		return cause
+	case net.Socket_Option_Error:
+		return cause
+	case net.Set_Blocking_Error:
+		return cause
+	case net.Shutdown_Error:
+		return cause
+	case net.Connection_Error:
 		return cause
 	case mem.Allocator_Error:
 		return cause
@@ -70,6 +117,52 @@ error_from_runtime :: proc(e: Runtime_Error) -> Error {
 	}
 
 	return nil
+}
+
+// True for any timeout, as Go's net.Error.Timeout() is: this library's
+// deadline (.Deadline_Exceeded), every Timeout core:net reports
+// (dial, accept, TCP and UDP send and receive), the HTTP-level
+// Deadline_Failed, HTTP/2's SETTINGS_TIMEOUT and a TLS server's handshake
+// deadline (TLS_IO_Error.Handshake_Timeout).
+is_timeout :: proc(e: Error) -> bool {
+	#partial switch cause in e {
+	case General_Error:
+		return cause == .Deadline_Exceeded
+	case net.Dial_Error:
+		return cause == .Timeout
+	case net.Accept_Error:
+		return cause == .Timeout
+	case net.TCP_Send_Error:
+		return cause == .Timeout
+	case net.UDP_Send_Error:
+		return cause == .Timeout
+	case net.TCP_Recv_Error:
+		return cause == .Timeout
+	case net.UDP_Recv_Error:
+		return cause == .Timeout
+	case HTTP_Error:
+		return cause == .Deadline_Failed
+	case H2_Error_Code:
+		return cause == .Settings_Timeout
+	case TLS_IO_Error:
+		return cause == .Handshake_Timeout
+	}
+
+	return false
+}
+
+// True when e is a cause core:net reported (one of its per-call enums), as
+// core:os's is_platform_error tells a Platform_Error.
+is_network_error :: proc(e: Error) -> bool {
+	#partial switch _ in e {
+	case net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error, net.Bind_Error,
+	     net.TCP_Send_Error, net.UDP_Send_Error, net.TCP_Recv_Error, net.UDP_Recv_Error,
+	     net.Socket_Info_Error, net.Socket_Option_Error, net.Set_Blocking_Error, net.Connection_Error,
+	     net.Resolve_Error, net.Shutdown_Error:
+		return true
+	}
+
+	return false
 }
 
 // An http.Error as the root's Error: its HTTP_Error, or the allocator's error.
@@ -105,7 +198,7 @@ http2_cause :: proc(e: http2.Error) -> Error {
 
 // A TLS error as the root's Error, keeping the engine's cause: its area enum,
 // its alert, the transport's or the allocator's error. What has no variant of
-// its own here (an io.Error, a Certificate_Error, a certificate file) is
+// its own here (an io.Error, a certificate or key file's x509, pem or os error) is
 // error_from_tls's translation.
 @(private)
 tls_cause :: proc(e: TLS_Error) -> Error {
@@ -115,13 +208,13 @@ tls_cause :: proc(e: TLS_Error) -> Error {
 	case runtime.Allocator_Error:
 		return cause
 	case net.TCP_Send_Error:
-		return net.Network_Error(cause)
+		return error_from_net(cause)
 	case net.TCP_Recv_Error:
-		return net.Network_Error(cause)
+		return error_from_net(cause)
 	case net.Dial_Error:
-		return net.Network_Error(cause)
+		return error_from_net(cause)
 	case net.Network_Error:
-		return cause
+		return error_from_net(cause)
 	case tls_api.General_Error:
 		return cause
 	case tls_api.Protocol_Error:
@@ -142,6 +235,8 @@ tls_cause :: proc(e: TLS_Error) -> Error {
 		return cause
 	case tls_api.IO_Error:
 		return cause
+	case tls_api.Certificate_Error:
+		return cause
 	case io.Error:
 		if cause == .None {
 			return nil
@@ -156,14 +251,14 @@ tls_cause :: proc(e: TLS_Error) -> Error {
 // failure says what was wrong.
 @(private)
 protocol_failed :: proc() -> Error {
-	return net.Network_Error(net.Connection_Error.Protocol_Failed)
+	return net.Connection_Error.Protocol_Failed
 }
 
 // A fault in the library's own contract (docs/errors.md, row 21): a capsule
 // refusing what the facade built, a bridge fault, an unreachable branch.
 @(private)
 internal_fault :: proc(cause := net.Connection_Error.Invalid_Operation) -> Error {
-	return net.Network_Error(cause)
+	return error_from_net(cause)
 }
 
 // A body decoder's error as the runtime's Error: the peer's coded body (row
@@ -223,7 +318,7 @@ budget_allocator_failure :: proc(error: budget.Error) -> Error {
 		case .Invalid_Config, .Invalid_Handle, .Invalid_Argument, .Invalid_Pointer:
 			return General_Error.Invalid_Config
 		case .Unsupported_Mode:
-			return .Unsupported
+			return .Unsupported_Operation
 		}
 	}
 

@@ -74,41 +74,47 @@ net_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 		cause: net.Network_Error,
 		want:  Error,
 	}
-	// A cause General_Error names is that member; any other is the
-	// net.Network_Error itself.
+	// Each cause is the per-call enum core:net reported, as it is; is_timeout
+	// tells the timeouts.
 	cases := []Case {
-		{net.TCP_Recv_Error.Timeout, .Timeout},
-		{net.TCP_Send_Error.Timeout, .Timeout},
-		{net.Dial_Error.Timeout, .Timeout},
-		{net.Connection_Error.Cancelled, General_Error.Cancelled},
-		{net.Connection_Error.Peer_Closed, General_Error.Peer_Closed},
-		{net.TCP_Recv_Error.Connection_Closed, General_Error.Peer_Closed},
-		{net.TCP_Send_Error.Connection_Closed, General_Error.Peer_Closed},
-		{net.Connection_Error.Closed, General_Error.Closed},
-		{net.Connection_Error.No_Progress, General_Error.No_Progress},
-		{net.Dial_Error.Refused, net.Network_Error(net.Dial_Error.Refused)},
-		{net.Connection_Error.Protocol_Failed, net.Network_Error(net.Connection_Error.Protocol_Failed)},
+		{net.TCP_Recv_Error.Timeout, net.TCP_Recv_Error.Timeout},
+		{net.TCP_Send_Error.Timeout, net.TCP_Send_Error.Timeout},
+		{net.Dial_Error.Timeout, net.Dial_Error.Timeout},
+		{net.Dial_Error.Network_Unreachable, net.Dial_Error.Network_Unreachable},
+		{net.Connection_Error.Cancelled, net.Connection_Error.Cancelled},
+		{net.Connection_Error.Peer_Closed, net.Connection_Error.Peer_Closed},
+		{net.TCP_Recv_Error.Connection_Closed, net.TCP_Recv_Error.Connection_Closed},
+		{net.TCP_Send_Error.Connection_Closed, net.TCP_Send_Error.Connection_Closed},
+		{net.Connection_Error.Closed, net.Connection_Error.Closed},
+		{net.Connection_Error.No_Progress, net.Connection_Error.No_Progress},
+		{net.Dial_Error.Refused, net.Dial_Error.Refused},
+		{net.Connection_Error.Protocol_Failed, net.Connection_Error.Protocol_Failed},
+		{net.Shutdown_Error.Connection_Closed, net.Shutdown_Error.Connection_Closed},
+		{net.Resolve_Error.Unable_To_Resolve, net.Resolve_Error.Unable_To_Resolve},
 	}
 	for c in cases {
 		e := error_from_net(c.cause)
 		testing.expectf(t, e == c.want, "%v -> %v", c.cause, e)
 	}
+	testing.expect(t, is_timeout(error_from_net(net.TCP_Recv_Error.Timeout)) && is_timeout(error_from_net(net.Dial_Error.Timeout)))
+	testing.expect(t, is_timeout(.Deadline_Exceeded) && !is_timeout(net.Dial_Error.Refused))
+	testing.expect(t, is_network_error(net.Dial_Error.Refused) && !is_network_error(.EOF))
 }
 
 @(test)
 tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_tls(nil), Error{})
-	testing.expect_value(t, error_from_tls(net.TCP_Recv_Error.Timeout), .Timeout)
+	testing.expect_value(t, error_from_tls(net.TCP_Recv_Error.Timeout), net.TCP_Recv_Error.Timeout)
 	refused := error_from_tls(net.Dial_Error.Refused)
-	testing.expect_value(t, refused, net.Network_Error(net.Dial_Error.Refused))
-	testing.expect_value(t, error_from_tls(tls_api.Protocol_Error.Close_Notify), General_Error.Peer_Closed)
-	testing.expect_value(t, error_from_tls(tls_api.General_Error.Cancelled), General_Error.Cancelled)
-	testing.expect_value(t, error_from_tls(io.Error.EOF), General_Error.Peer_Closed)
+	testing.expect_value(t, refused, net.Dial_Error.Refused)
+	testing.expect_value(t, error_from_tls(tls_api.Protocol_Error.Close_Notify), .EOF)
+	testing.expect_value(t, error_from_tls(tls_api.General_Error.Cancelled), .Host_Cancelled)
+	testing.expect_value(t, error_from_tls(io.Error.EOF), .EOF)
 	allocation := error_from_tls(mem.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, allocation, mem.Allocator_Error.Out_Of_Memory)
 	// A certificate or handshake failure, and invalid peer data, are
 	// Protocol_Failed (docs/errors.md, row 17).
-	protocol_failed := net.Network_Error(net.Connection_Error.Protocol_Failed)
+	protocol_failed := net.Connection_Error.Protocol_Failed
 	failures := []TLS_Error{tls_api.Protocol_Error.Bad_Certificate, io.Error.Unknown, io.Error.Unexpected_EOF, tls_api.General_Error.Early_Data_Rejected}
 	for failure in failures {
 		e := error_from_tls(failure)
@@ -126,11 +132,11 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 		{tls_api.Certificate_Error.Key_Mismatch, General_Error.Invalid_Config},
 		{tls_api.General_Error.Invalid_Input, General_Error.Invalid_Config},
 		{tls_api.General_Error.Invalid_SNI_Hostname, General_Error.Invalid_Config},
-		{tls_api.General_Error.Deadline_Unsupported, .Unsupported},
+		{tls_api.General_Error.Deadline_Unsupported, .Unsupported_Operation},
 		{tls_api.General_Error.Invalid_State, .Wrong_Phase},
 		{tls_api.General_Error.Limit_Exceeded, .Capacity},
-		{tls_api.General_Error.Address_Refused, General_Error.Refused},
-		{tls_api.General_Error.Name_Resolution_Failed, net.Network_Error(net.Resolve_Error.Unable_To_Resolve)},
+		{tls_api.General_Error.Address_Refused, .Policy_Refused},
+		{tls_api.General_Error.Name_Resolution_Failed, net.Resolve_Error.Unable_To_Resolve},
 		// The system failed the engine without an error number: the cause.
 		{tls_api.General_Error.Entropy_Unavailable, TLS_General_Error.Entropy_Unavailable},
 	}
@@ -220,9 +226,9 @@ failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
 		}
 		_ = stream_unwind(s, General_Error.Invalid_Config, tls_api.Certificate_Error.Key_Mismatch)
 		p.error = s._error
-		// A certificate has no variant of the root's Error: stream_failure gives
-		// error_from_tls's translation, and stream_tls_failure keeps it.
-		p.flag = stream_failure(s) == General_Error.Invalid_Config &&
+		// stream_failure gives the certificate cause; stream_tls_failure keeps
+		// the TLS error.
+		p.flag = stream_failure(s) == Certificate_Error.Key_Mismatch &&
 			stream_tls_failure(s) == TLS_Error(tls_api.Certificate_Error.Key_Mismatch) &&
 			stream_begin_check(s, &p.task) == nil
 		stream_destroy(s)
@@ -239,11 +245,11 @@ stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
 	s: Stream
 	b: Stream_Bridge
 	s._bridge = &b
-	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), net.Network_Error(net.TCP_Recv_Error.Unknown))
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), net.TCP_Recv_Error.Unknown)
 	b.transport.cause = Platform_Error(54)
 	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), error_from_runtime(b.transport.cause))
 	testing.expect_value(t, stream_net_error(&s, net.Connection_Error.Close_Failed), error_from_runtime(b.transport.cause))
-	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout), .Timeout)
+	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout), .Deadline_Exceeded)
 }
 
 // Creating a Stream counts its record and its two staging buffers, and

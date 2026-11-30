@@ -51,7 +51,8 @@ Certificate_Error :: enum {
 	Invalid_Handle,
 	Invalid_Index,
 
-	// The leaf when a handshake starts.
+	// The leaf when a handshake starts. These keep their own names: x509.Error,
+	// a variant of Error too, has Expired and Incompatible_Usage.
 	Leaf_Not_Yet_Valid,
 	Leaf_Expired,
 	Key_Usage,
@@ -69,13 +70,14 @@ Certificate_Error :: enum {
 	// certificate_close ran: no new handshake may use it.
 	Certificate_Closed,
 	// No certificate to serve: none configured, get_certificate returned nil,
-	// or the Certificate has no current generation.
+	// or the Certificate has no current generation (Go's "tls: no
+	// certificates configured"; Cert_Pool_Error has No_Certificates).
 	No_Certificate,
 	// certificate_destroy while a handshake still uses a generation.
 	Busy,
 	// Every generation or handshake slot is taken, or a new chain does not
 	// fit the retained bytes.
-	Capacity,
+	Too_Many_Generations,
 	Identity_Exhausted,
 }
 
@@ -342,7 +344,7 @@ certificate_publish :: proc(cert: ^Certificate, candidate: ^^Credential) -> Erro
 	}
 	if slot < 0 || usage.retained_bytes > owner.config.max_retained_bytes - owner.retained_bytes {
 		sync.mutex_unlock(&owner.mutex)
-		return .Capacity
+		return .Too_Many_Generations
 	}
 	identity, available := certificate_next_local_identity(&owner.next_generation)
 	if !available {
@@ -392,7 +394,7 @@ certificate_acquire :: proc(cert: ^Certificate) -> (Certificate_Lease, Error) {
 	}
 	slot := owner.free_lease
 	if slot < 0 {
-		return {}, .Capacity
+		return {}, .Too_Many_Generations
 	}
 	identity, available := certificate_next_local_identity(&owner.next_lease)
 	if !available {
@@ -699,7 +701,7 @@ certificate_lease_retain :: proc(cert: ^Certificate, source: Certificate_Lease) 
 	}
 	slot := owner.free_lease
 	if slot < 0 {
-		return {}, .Capacity
+		return {}, .Too_Many_Generations
 	}
 	identity, available := certificate_next_local_identity(&owner.next_lease)
 	if !available {

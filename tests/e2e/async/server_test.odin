@@ -39,7 +39,7 @@ US_Route :: enum {
 	// A head and five of a hundred body bytes, then nothing.
 	Part,
 	// "trailed" and the trailer x-checksum: abc (HTTP/2 only; response_trailers
-	// says .Unsupported elsewhere).
+	// says .Unsupported_Operation elsewhere).
 	Trailers,
 	Ws,
 	Ws_Strict,
@@ -255,7 +255,7 @@ us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: 
 		if !testing.expect(t, sync.sema_wait_with_timeout(&app.ready, 5 * time.Second), "the server began") {
 			return false
 		}
-		if (app.begin_error.(net.Network_Error) or_else nil) == nil {
+		if !async.is_network_error(app.begin_error) {
 			break
 		}
 		// The task retires; start over with a fresh record.
@@ -367,7 +367,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				continue
 			case .Pending:
 				return .Waiting
-			case async.General_Error.Peer_Closed:
+			case .EOF:
 			case:
 				return .Done
 			}
@@ -430,7 +430,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			q.ws = true
 			q.answered = true
 		case .Pending:
-		case async.General_Error.Refused:
+		case .Policy_Refused:
 			intrinsics.atomic_add(&app.ws_refused, 1)
 			q.answered = true
 		case:
@@ -1052,7 +1052,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, c.closed && c.close.clean, "%v closed cleanly: %v", c.protocol, c.close)
 	}
 	refused := &clients[3]
-	testing.expectf(t, refused.error == async.General_Error.Refused && refused.status == 403, "refused with 403: %v %d", refused.error, refused.status)
+	testing.expectf(t, refused.error == .Policy_Refused && refused.status == 403, "refused with 403: %v %d", refused.error, refused.status)
 
 	us_stop(t, app)
 	for p in async.Protocol {

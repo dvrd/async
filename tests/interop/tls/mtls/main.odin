@@ -216,7 +216,7 @@ run_step :: proc(run: ^Run) {
 			continue
 		case .Pending:
 			return
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 			run_end(run, {})
 		case:
 			run_end(run, error)

@@ -95,7 +95,7 @@ h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 			continue
 		case .Pending:
 			return .Waiting
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 		case:
 			return .Done
 		}

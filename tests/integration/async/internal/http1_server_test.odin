@@ -158,7 +158,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 				continue
 			case .Pending:
 				return .Waiting
-			case General_Error.Peer_Closed:
+			case .EOF:
 				f.body_read = true
 			case:
 				f.read_error = error
@@ -541,7 +541,7 @@ h1_server_bad_chunk_answers_400 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Chunk)
 	// h1_server_failure keeps the Error with its cause, not only the HTTP
 	// detail (docs/errors.md, section 2).
-	testing.expect_value(t, f.ended, net.Network_Error(net.Connection_Error.Protocol_Failed))
+	testing.expect_value(t, f.ended, net.Connection_Error.Protocol_Failed)
 }
 
 // A 101 hands the Stream back with the bytes that followed the request.
@@ -660,7 +660,7 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
-	testing.expect_value(t, f.ended, .Timeout)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 	testing.expect_value(t, f.requests, 0)
 }
@@ -684,9 +684,9 @@ h1_server_body_timeout_fails_the_read :: proc(t: ^testing.T) {
 		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
-	testing.expect_value(t, f.read_error, .Timeout)
+	testing.expect_value(t, f.read_error, .Deadline_Exceeded)
 	testing.expect_value(t, f.received_n, 3)
-	testing.expect_value(t, f.ended, .Timeout)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
@@ -709,7 +709,7 @@ h1_server_write_timeout_ends_the_connection :: proc(t: ^testing.T) {
 		elapsed = wait_for_server_end(fixture, start, 5 * time.Second)
 	})
 	testing.expectf(t, elapsed >= 150 * time.Millisecond && elapsed < 3 * time.Second, "ended after %v", elapsed)
-	testing.expect_value(t, f.ended, .Timeout)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 }
 
@@ -745,8 +745,8 @@ h1_server_min_transfer_rate_cuts_a_trickle :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, sent < 100, "the server never cut the trickle: %d bytes sent", sent)
 	testing.expectf(t, elapsed >= 200 * time.Millisecond && elapsed < 3 * time.Second, "cut after %v", elapsed)
-	testing.expect_value(t, f.read_error, .Timeout)
-	testing.expect_value(t, f.ended, .Timeout)
+	testing.expect_value(t, f.read_error, .Deadline_Exceeded)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
 }
 
 // h1_server_shutdown with a request in flight lets the request finish: the

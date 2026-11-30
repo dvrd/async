@@ -1515,11 +1515,11 @@ ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
 	testing.expect(t, !over_limit)
 
 	s: async.WS_Session
-	testing.expect_value(t, async.ws_session_end_error(&s), async.General_Error.Closed)
+	testing.expect_value(t, async.ws_session_end_error(&s), .Handle_Closed)
 	s._close.reason = .Peer_Close
-	testing.expect_value(t, async.ws_session_end_error(&s), async.General_Error.Peer_Closed)
+	testing.expect_value(t, async.ws_session_end_error(&s), .EOF)
 	s._close.reason = .Timeout
-	testing.expect_value(t, async.ws_session_end_error(&s), .Timeout)
-	s._close.error = net.Network_Error(net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, async.ws_session_end_error(&s), .Deadline_Exceeded)
+	s._close.error = net.Connection_Error.Protocol_Failed
 	testing.expect_value(t, async.ws_session_end_error(&s), s._close.error)
 }

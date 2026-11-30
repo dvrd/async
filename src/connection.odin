@@ -129,7 +129,7 @@ connection_init_executor :: proc(
 	}
 
 	if budget.epoch != 0 && budget.at <= now.at {
-		return .Timeout
+		return .Deadline_Exceeded
 	}
 	e^ = {
 		_self    = e,
@@ -247,7 +247,7 @@ connection_try_schedule :: proc(s: ^Connection_Executor, callback: proc(_: rawpt
 		return .Wrong_Task
 	}
 	if connection_fault(s) != .None {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	if callback == nil {
 		connection_raise(s, .Invalid_Callback)
@@ -565,19 +565,46 @@ connection_translate :: proc(error: rt.Error, write: bool) -> net.Network_Error 
 	switch error {
 	case nil:
 		return nil
-	case General_Error.Peer_Closed:
+	case .EOF:
 		return net.Connection_Error.Peer_Closed
-	case General_Error.Closed:
+	case .Handle_Closed:
 		return net.Connection_Error.Closed
-	case .Timeout:
+	case .Deadline_Exceeded:
 		return connection_timed_out(write)
-	case General_Error.Cancelled:
+	case .Host_Cancelled:
 		return net.Connection_Error.Cancelled
-	case General_Error.No_Progress:
+	case net.Connection_Error.No_Progress:
 		return net.Connection_Error.No_Progress
 	case:
 		// Keep what the socket reported when the runtime recorded it.
-		if cause, network := error.(net.Network_Error); network {
+		#partial switch cause in error {
+		case net.Create_Socket_Error:
+			return cause
+		case net.Dial_Error:
+			return cause
+		case net.Listen_Error:
+			return cause
+		case net.Accept_Error:
+			return cause
+		case net.Bind_Error:
+			return cause
+		case net.TCP_Send_Error:
+			return cause
+		case net.UDP_Send_Error:
+			return cause
+		case net.TCP_Recv_Error:
+			return cause
+		case net.UDP_Recv_Error:
+			return cause
+		case net.Socket_Info_Error:
+			return cause
+		case net.Socket_Option_Error:
+			return cause
+		case net.Set_Blocking_Error:
+			return cause
+		case net.Shutdown_Error:
+			return cause
+		case net.Connection_Error:
 			return cause
 		}
 		if write {
@@ -668,7 +695,7 @@ connection_drive :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 		if s._closing && !s._closed && lingered == .Done {
 			error := rt.close(s._socket)
 
-			if error != nil && error != General_Error.Closed {
+			if error != nil && error != .Handle_Closed {
 				s.close_error = net.Connection_Error.Close_Failed
 				connection_keep_cause(s, error)
 			}
@@ -734,7 +761,7 @@ connection_fail :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 
 	if s := e._active; s != nil {
 		if !s._closed {
-			if error := rt.close(s._socket); error != nil && error != General_Error.Closed {
+			if error := rt.close(s._socket); error != nil && error != .Handle_Closed {
 				s.close_error = net.Connection_Error.Close_Failed
 				connection_keep_cause(s, error)
 			}
@@ -850,7 +877,7 @@ connection_linger :: proc(s: ^Connection_Transport, until: rt.Deadline) -> rt.Er
 		return General_Error.Invalid_Config
 	}
 	if s._closed || s._lingering {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	s._linger = until
 
@@ -915,7 +942,7 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 connection_shutdown_write :: proc(socket: rt.Socket) -> rt.Error {
 	r := socket._runtime
 	if r == nil {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
@@ -924,7 +951,7 @@ connection_shutdown_write :: proc(socket: rt.Socket) -> rt.Error {
 		return error
 	}
 	if cause := net.shutdown(slot.socket, .Send); cause != nil {
-		return net.Network_Error(cause)
+		return cause
 	}
 
 	return {}
@@ -957,22 +984,22 @@ connection_set_request_budget :: proc(e: ^Connection_Executor, budget: rt.Deadli
 		return .Wrong_Task
 	}
 	if rt.cancelled(e._task) {
-		return General_Error.Cancelled
+		return .Host_Cancelled
 	}
 	if connection_fault(e) != .None {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	if e._driving || e._count != 0 {
 		return .Task_Busy
 	}
 	s := e._active
 	if e._bound && s == nil {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 
 	if s != nil {
 		if s._closing || s._closed {
-			return General_Error.Closed
+			return .Handle_Closed
 		}
 		// A completed slot is still borrowed until its callback is emitted.
 		if s._read.op != nil || s._write.op != nil || s._close.op != nil {
@@ -991,7 +1018,7 @@ connection_set_request_budget :: proc(e: ^Connection_Executor, budget: rt.Deadli
 	// cannot. No accepted operation deadline or cancellation state is changed.
 	if (e._budget.epoch != 0 && e._budget.at <= now.at) ||
 	   (budget.epoch != 0 && budget.at <= now.at) {
-		return .Timeout
+		return .Deadline_Exceeded
 	}
 
 	e._request_budget = budget
@@ -1026,7 +1053,7 @@ connection_probe_stream :: proc(s: ^Connection_Transport) -> (rt.Stream_Probe, r
 	}
 
 	if s._closing || s._closed {
-		return .Invalid, General_Error.Closed
+		return .Invalid, .Handle_Closed
 	}
 
 	return rt.probe_stream(s._socket)

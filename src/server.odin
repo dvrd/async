@@ -813,7 +813,7 @@ request_trailers :: proc(r: ^Server_Request) -> []HTTP_Header {
 }
 
 // Reads request body bytes into buffer. .Pending: nothing yet (the handler
-// runs again when bytes arrive); .Peer_Closed: the body ended; .Closed: the
+// runs again when bytes arrive); .EOF: the body ended; .Handle_Closed: the
 // request closed; a reset request's reason otherwise (request_failure).
 // HTTP/3 delivers the body whole, so it never waits. A body the handler leaves
 // unread is dropped (HTTP/1.1 closes the connection after the response).
@@ -875,7 +875,7 @@ request_closed :: proc(r: ^Server_Request) -> bool {
 }
 
 // Why the request was reset (request_reset): .Peer_Reset for the peer's
-// reset, .Timeout for a deadline, .Cancelled for a server cancel or a handler
+// reset, .Deadline_Exceeded for a deadline, .Host_Cancelled for a server cancel or a handler
 // that cancelled its response, the connection's Error when it ended under the
 // request, the websocket session's for an unclean close. Zero while the
 // request is open and after a clean end. On the request's task.
@@ -903,14 +903,14 @@ request_failure :: proc(r: ^Server_Request) -> Error {
 	return {}
 }
 
-// An HTTP/1.1 request's end: its reason when it was reset, .Closed otherwise.
+// An HTTP/1.1 request's end: its reason when it was reset, .Handle_Closed otherwise.
 @(private)
 server_h1_closed :: proc(r: ^Server_Request) -> Error {
 	if r._reset && r._reason != nil {
 		return r._reason
 	}
 
-	return General_Error.Closed
+	return .Handle_Closed
 }
 
 // The request ended without its response: a reset, a lost connection, a
@@ -1103,7 +1103,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // called again. A HEAD request, and a status without a body (304), get the
 // head with content-length len(body) and no body. On error nothing was
 // answered: .Wrong_Phase when the request was already answered
-// (response_send, a websocket refusal or response_bytes before), .Closed or
+// (response_send, a websocket refusal or response_bytes before), .Handle_Closed or
 // the reset's reason (request_failure) when it closed, .Capacity when the
 // budget refuses the copy, .Allocation_Failed with its cause, .Invalid_Config
 // for a head the exchange refuses (a body on a 204, an invalid field).
@@ -1119,7 +1119,7 @@ response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []
 		return .Wrong_Phase
 	}
 	if request_closed(r) {
-		return request_failure(r) if request_reset(r) else General_Error.Closed
+		return request_failure(r) if request_reset(r) else .Handle_Closed
 	}
 	config: Exchange_Config
 	if len(body) > 0 {
@@ -1192,7 +1192,7 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 }
 
 // Sets the response trailers (copied), before the exchange reaches
-// Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported otherwise.
+// Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported_Operation otherwise.
 response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error {
 	if w == nil {
 		return .Not_Initialized
@@ -1205,7 +1205,7 @@ response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 		return .Not_Initialized
 	}
 
-	return .Unsupported
+	return .Unsupported_Operation
 }
 
 // Answers a websocket request with a session: an HTTP/1.1 upgrade (101), or
@@ -1220,7 +1220,7 @@ response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 // reset), the handler calls ws_session_destroy(out) and returns .Done. out
 // must stay where it is until then.
 //
-// .Refused: the handshake or the policy refused the request, and the server
+// .Policy_Refused: the handshake or the policy refused the request, and the server
 // answered it (400, 403 or 426 with its headers); out is not initialised, and
 // the server owns the answer, as with response_bytes: the handler may return
 // .Done at once.
@@ -1243,7 +1243,7 @@ ws_accept :: proc(
 		}
 	}
 	if request_closed(r) {
-		return request_failure(r) if request_reset(r) else General_Error.Closed
+		return request_failure(r) if request_reset(r) else .Handle_Closed
 	}
 	refusal: WS_Refusal
 	error: Error
@@ -1267,7 +1267,7 @@ ws_accept :: proc(
 		return answered
 	}
 
-	return General_Error.Refused
+	return .Policy_Refused
 }
 
 // Sends a websocket refusal as the request's answer, from the record's own
@@ -1404,11 +1404,10 @@ server_choose :: proc(protocols: bit_set[Protocol], secure: bool, negotiated: st
 // listener is not a stream socket, which cannot be true once it accepted one.
 @(private)
 server_accept_action :: proc(error: Error, accepted: bool) -> Server_Accept_Action {
-	network, is_network := error.(net.Network_Error)
-	if !is_network {
+	if !is_network_error(error) {
 		return .Fatal
 	}
-	cause, _ := network.(net.Accept_Error)
+	cause, _ := error.(net.Accept_Error)
 
 	#partial switch cause {
 	case .Invalid_Argument, .Not_Listening:
@@ -1443,7 +1442,7 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 			continue
 		case .Pending:
 			return .Waiting
-		case General_Error.Cancelled, General_Error.Closed:
+		case .Host_Cancelled, .Handle_Closed:
 			s._listening = false
 			return .Yield
 		}
@@ -2103,7 +2102,7 @@ server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> 
 		case .Cancelled, .Failed:
 			// The handler cancelled or failed its own response.
 			rec._closed, rec._reset = true, true
-			rec._reason = General_Error.Cancelled
+			rec._reason = .Host_Cancelled
 		}
 	}
 	result := server_call(s, rec)
@@ -2152,7 +2151,7 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 	if rec._reason == nil {
 		// The connection ended under the request: its Error, else a cancel.
 		ended := conn.h1._error
-		rec._reason = ended if ended != nil else General_Error.Cancelled
+		rec._reason = ended if ended != nil else .Host_Cancelled
 	}
 	_ = server_call(s, rec)
 	server_h1_end(conn)

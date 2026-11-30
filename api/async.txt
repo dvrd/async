@@ -545,6 +545,8 @@ http_url_is_websocket	alias	http_api.url_is_websocket
 http_url_parse	alias	http_api.url_parse
 init	alias	rt.init
 is_current_task	alias	rt.is_current_task
+is_network_error	proc	proc(e: Error) -> bool
+is_timeout	proc	proc(e: Error) -> bool
 join	alias	rt.join
 listen	alias	rt.listen
 offload_cancel	proc	proc(handle: Offload_Handle) -> Offload_Error

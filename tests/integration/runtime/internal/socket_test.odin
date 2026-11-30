@@ -166,31 +166,31 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 	case 3:
 		return probe_closed(n)
 	case 4:
-		probe_expect({}, .Invalid, General_Error.Closed)
+		probe_expect({}, .Invalid, .Handle_Closed)
 		bad := n.socket
 		bad._epoch += 1
-		probe_expect(bad, .Invalid, General_Error.Closed)
+		probe_expect(bad, .Invalid, .Handle_Closed)
 		bad = n.socket
 		bad._token = 0
-		probe_expect(bad, .Invalid, General_Error.Invalid_Socket)
+		probe_expect(bad, .Invalid, .Bad_Socket)
 		bad = n.socket
 		bad._token += u64(1) << 32
-		probe_expect(bad, .Invalid, General_Error.Closed)
+		probe_expect(bad, .Invalid, .Handle_Closed)
 		old := n.socket
 		assert(close(old) == nil)
 		fresh, error := adopt(n.runtime, &n.task, n.replacement)
 		assert(error == nil)
 		assert(fresh._token != old._token)
-		probe_expect(old, .Invalid, General_Error.Closed)
+		probe_expect(old, .Invalid, .Handle_Closed)
 		probe_expect(fresh, .Empty)
 	case 5:
-		probe_expect(n.listener, .Invalid, General_Error.Invalid_Socket)
-		probe_expect(n.datagram, .Invalid, General_Error.Invalid_Socket)
+		probe_expect(n.listener, .Invalid, .Bad_Socket)
+		probe_expect(n.datagram, .Invalid, .Bad_Socket)
 	case 6:
 		assert(cancel(n.runtime, &n.task) == nil)
-		probe_expect(n.socket, .Invalid, General_Error.Cancelled)
+		probe_expect(n.socket, .Invalid, .Host_Cancelled)
 	case 7:
-		probe_expect(n.socket, .Invalid, General_Error.Wrong_Task)
+		probe_expect(n.socket, .Invalid, .Wrong_Task)
 	case 8:
 		observed, error := probe_stream(n.socket)
 
@@ -234,7 +234,7 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 				n.pendings += 1
 				return .Waiting
 			}
-			if error == .Timeout {
+			if error == .Deadline_Exceeded {
 				n.timeouts += 1
 				n.phase = 1
 				continue
@@ -319,8 +319,8 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	}
 
 	_, finish_error := finish_connect(connecting, deadline_after(&r, time.Second))
-	testing.expect_value(t, finish_error, .Timeout)
-	testing.expect_value(t, close_connect(connecting), General_Error.Closed)
+	testing.expect_value(t, finish_error, .Deadline_Exceeded)
+	testing.expect_value(t, close_connect(connecting), .Handle_Closed)
 	testing.expect_value(t, r.reactor.deadline_waiters, 0)
 	testing.expect_value(t, r.reactor.slots[0].deadline_ns, i64(0))
 }
@@ -355,8 +355,8 @@ connect_zero_cutoff_retires_timed_waiter_once :: proc(t: ^testing.T) {
 	}
 
 	_, finish_error := finish_connect(connecting, Deadline{at = 0, epoch = r.epoch})
-	testing.expect_value(t, finish_error, .Timeout)
-	testing.expect_value(t, close_connect(connecting), General_Error.Closed)
+	testing.expect_value(t, finish_error, .Deadline_Exceeded)
+	testing.expect_value(t, close_connect(connecting), .Handle_Closed)
 	testing.expect_value(t, r.reactor.deadline_waiters, 0)
 }
 
@@ -475,7 +475,7 @@ stream_probe_rejects_stale_wrong_kind_and_cancelled_handles :: proc(t: ^testing.
 		testing.expect(t, probe_wait_done(&n), "owned probe completion timed out")
 		testing.expect_value(t, n.done, 1)
 		assert(destroy(&runtime) == nil)
-		probe_expect(socket, .Invalid, General_Error.Closed)
+		probe_expect(socket, .Invalid, .Handle_Closed)
 		net.close(client)
 		net.close(replacement_client)
 	}
@@ -494,7 +494,7 @@ stream_probe_foreign_task_and_controller_cannot_observe_owner_socket :: proc(t: 
 	client, peer := probe_pair()
 	socket, error := adopt(&runtime, &owner, peer)
 	assert(error == nil)
-	probe_expect(socket, .Invalid, General_Error.Wrong_Task)
+	probe_expect(socket, .Invalid, .Wrong_Task)
 	n := Probe_Node {
 		runtime = &runtime,
 		socket  = socket,
@@ -618,7 +618,7 @@ udp_fragmentation_borrow_checks_kind_generation_and_closure :: proc(t: ^testing.
 		replacement, re := bind_udp(&r, &owner, endpoint)
 		assert(re == nil)
 		_, stale := udp_disable_fragmentation(socket, family)
-		testing.expect(t, stale == General_Error.Closed)
+		testing.expect(t, stale == .Handle_Closed)
 		assert(close(replacement) == nil)
 	}
 
@@ -627,26 +627,26 @@ udp_fragmentation_borrow_checks_kind_generation_and_closure :: proc(t: ^testing.
 	handle, adopt_error := adopt(&r, &owner, tcp.(net.TCP_Socket))
 	assert(adopt_error == nil)
 	_, wrong_kind := udp_disable_fragmentation({_socket = handle}, .IP4)
-	testing.expect(t, wrong_kind == General_Error.Invalid_Socket)
+	testing.expect(t, wrong_kind == .Bad_Socket)
 	assert(close(handle) == nil)
 	assert(unregister(&r, &owner) == nil)
 	assert(destroy(&r) == nil)
 	_, closed := udp_disable_fragmentation({}, .IP4)
-	testing.expect(t, closed == General_Error.Closed)
+	testing.expect(t, closed == .Handle_Closed)
 }
 
 @(test)
 adopt_and_listen_refuse_a_missing_runtime_and_an_unusable_backlog :: proc(t: ^testing.T) {
 	task: Task
 	socket, error := listen(nil, &task, {net.IP4_Loopback, 0})
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 	testing.expect_value(t, socket, Socket{})
 
 	// adopt consumes the descriptor even when it refuses it.
 	raw, create_error := net.create_socket(.IP4, .TCP)
 	assert(create_error == nil)
 	socket, error = adopt(nil, &task, raw.(net.TCP_Socket))
-	testing.expect_value(t, error, General_Error.Not_Initialized)
+	testing.expect_value(t, error, .Not_Initialized)
 
 	r: Runtime
 	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
@@ -687,20 +687,20 @@ wait_datagram_arms_both_directions_on_an_owned_datagram_socket :: proc(t: ^testi
 	n.sender = sender
 
 	// Outside its task the socket refuses the wait.
-	testing.expect_value(t, wait_datagram(socket, true, false), General_Error.Wrong_Task)
+	testing.expect_value(t, wait_datagram(socket, true, false), .Wrong_Task)
 	assert(wake(&r, &n.task) && start(&r) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 5 * time.Second), "datagram wait timed out")
 	assert(wait_idle(&r) == nil)
 	testing.expect(t, n.pendings >= 1)
 	testing.expect_value(t, n.timeouts, 1)
 	testing.expect_value(t, n.invalid, .Invalid_Config)
-	testing.expect_value(t, n.wrong_kind, General_Error.Invalid_Socket)
-	testing.expect_value(t, n.stream_wrong_kind, General_Error.Invalid_Socket)
-	testing.expect(t, n.writable == nil || n.writable == General_Error.Pending)
+	testing.expect_value(t, n.wrong_kind, .Bad_Socket)
+	testing.expect_value(t, n.stream_wrong_kind, .Bad_Socket)
+	testing.expect(t, n.writable == nil || n.writable == .Pending)
 	testing.expect_value(t, n.received, 4)
 	testing.expect_value(t, n.got, [4]u8{1, 2, 3, 4})
 	assert(destroy(&r) == nil)
-	testing.expect_value(t, wait_datagram(socket, true, false), General_Error.Closed)
+	testing.expect_value(t, wait_datagram(socket, true, false), .Handle_Closed)
 }
 
 @(test)
@@ -832,7 +832,7 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	n, error = write_parts(socket, nil)
 	testing.expect(t, n == 0 && error == nil)
 	n, error = write_parts(socket, first[:], Deadline{at = 1, epoch = r.epoch})
-	testing.expect(t, n == 0 && error == .Timeout, "an expired deadline")
+	testing.expect(t, n == 0 && error == .Deadline_Exceeded, "an expired deadline")
 
 	got: [21]u8
 	have := 0

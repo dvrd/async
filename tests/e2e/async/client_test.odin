@@ -301,7 +301,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 			continue
 		case .Pending:
 			return
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 			uc_end(j, {})
 		case:
 			uc_end(j, error)
@@ -752,7 +752,7 @@ client_cancel_fails_later_calls_on_each_protocol :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, run.begin_error == nil, "begin: %v", run.begin_error)
 	for config, i in configs {
-		cancelled := async.Error(async.General_Error.Cancelled)
+		cancelled := async.Error(.Host_Cancelled)
 		want := [3]async.Error{cancelled, cancelled, cancelled}
 		testing.expectf(t, run.cancelled[i] == want, "%v: head, read, write after cancel: %v", config.protocols, run.cancelled[i])
 	}
@@ -802,9 +802,9 @@ client_cancel_mid_response_frees_everything :: proc(t: ^testing.T) {
 	testing.expectf(t, run.begin_error == nil, "begin: %v", run.begin_error)
 	for config, i in configs {
 		testing.expectf(t, run.got[i] > 0, "%v: body bytes before the cancel: %d (read: %v)", config.protocols, run.got[i], run.read_error[i])
-		testing.expectf(t, run.cancelled[i][0] == async.General_Error.Cancelled, "%v: head after cancel: %v", config.protocols, run.cancelled[i][0])
-		testing.expectf(t, run.cancelled[i][1] == async.General_Error.Cancelled, "%v: read after cancel: %v", config.protocols, run.cancelled[i][1])
-		testing.expectf(t, run.cancelled[i][2] == async.General_Error.Cancelled, "%v: write after cancel: %v", config.protocols, run.cancelled[i][2])
+		testing.expectf(t, run.cancelled[i][0] == .Host_Cancelled, "%v: head after cancel: %v", config.protocols, run.cancelled[i][0])
+		testing.expectf(t, run.cancelled[i][1] == .Host_Cancelled, "%v: read after cancel: %v", config.protocols, run.cancelled[i][1])
+		testing.expectf(t, run.cancelled[i][2] == .Host_Cancelled, "%v: write after cancel: %v", config.protocols, run.cancelled[i][2])
 	}
 	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
 	sync.mutex_lock(&track.mutex)
@@ -1013,7 +1013,7 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	for &j in jobs {
 		protocols := configs[j.client].protocols
-		testing.expectf(t, (j.error.(net.Network_Error) or_else nil) != nil, "%v: %v", protocols, j.error)
+		testing.expectf(t, async.is_network_error(j.error), "%v: %v", protocols, j.error)
 		testing.expectf(t, uc_tls_cause(j.failure), "%v: client_exchange_failure: %v", protocols, j.failure)
 	}
 	uc_free(&run)
@@ -1070,8 +1070,8 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	for &j in jobs {
 		want := expected[j.client]
 		took := time.tick_diff(j.began, j.ended)
-		testing.expectf(t, j.error == .Timeout, "%v: %v", want, j.error)
-		testing.expectf(t, j.failure == .Timeout, "%v: client_exchange_failure(...): %v", want, j.failure)
+		testing.expectf(t, j.error == .Deadline_Exceeded, "%v: %v", want, j.error)
+		testing.expectf(t, j.failure == .Deadline_Exceeded, "%v: client_exchange_failure(...): %v", want, j.failure)
 		testing.expectf(t, j.bound && j.protocol == want, "%v: ran on %v", want, j.protocol)
 		testing.expectf(t, took >= 250 * time.Millisecond && took < UC_STALL_LIMIT, "%v: failed after %v", want, took)
 		testing.expectf(t, j.sent_begin == {false, false}, "%v: sent right after the begin: %v", want, j.sent_begin)
@@ -1111,7 +1111,7 @@ client_sent_stays_false_when_the_dial_fails :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	for &j in jobs {
 		protocols := configs[j.client].protocols
-		testing.expectf(t, (j.error.(net.Network_Error) or_else nil) != nil, "%v: %v", protocols, j.error)
+		testing.expectf(t, async.is_network_error(j.error), "%v: %v", protocols, j.error)
 		testing.expectf(t, j.sent_end == {false, false}, "%v: sent after a failure before any byte: %v", protocols, j.sent_end)
 		testing.expect(t, !j.saw_wire && !j.saw_started, "never on the wire")
 	}
@@ -1121,7 +1121,7 @@ client_sent_stays_false_when_the_dial_fails :: proc(t: ^testing.T) {
 
 // A response with trailers: HTTP/2 delivers them after the body (the server
 // facade can send them over HTTP/2 only), HTTP/1.1 and HTTP/3 return none, and
-// the server says .Unsupported for those two (docs/errors.md row 18).
+// the server says .Unsupported_Operation for those two (docs/errors.md row 18).
 @(test)
 client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1167,8 +1167,8 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	uc_free(&run)
 	uc_site_stop(t, site)
 	testing.expect_value(t, site.app.trailer_error[.H2], nil)
-	testing.expect_value(t, site.app.trailer_error[.HTTP1], .Unsupported)
-	testing.expect_value(t, site.app.trailer_error[.H3], .Unsupported)
+	testing.expect_value(t, site.app.trailer_error[.HTTP1], .Unsupported_Operation)
+	testing.expect_value(t, site.app.trailer_error[.H3], .Unsupported_Operation)
 }
 
 // An HTTP/3 server that is not the facade: the capsule's listener on a worker
@@ -1334,7 +1334,7 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	}
 	hold := &jobs[2]
 	waited := time.tick_diff(hold.began, hold.ended)
-	testing.expectf(t, hold.error == .Timeout && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
+	testing.expectf(t, hold.error == .Deadline_Exceeded && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
 	late := &jobs[3]
 	testing.expectf(t, late.error == nil && late.status == 200 && string(late.received[:]) == "late", "CLIENT_NO_DEADLINE waited for the late head: %v %d %q", late.error, late.status, string(late.received[:]))
 	testing.expectf(t, time.tick_diff(late.began, late.ended) >= US_LATE_HEAD, "the late head came past the bound (%v)", time.tick_diff(late.began, late.ended))
@@ -1354,7 +1354,8 @@ uc_tls_cause :: proc(e: async.Error) -> bool {
 	     async.TLS_Authentication_Error,
 	     async.TLS_Cert_Pool_Error,
 	     async.TLS_Server_Handshake_Error,
-	     async.TLS_IO_Error:
+	     async.TLS_IO_Error,
+	     async.Certificate_Error:
 		return true
 	}
 

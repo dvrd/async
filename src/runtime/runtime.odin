@@ -8,10 +8,10 @@ import "core:sync"
 import "core:time"
 import "core:thread"
 
-// The runtime's own causes. Each names what happened, so a caller can tell
-// what to do: fix the call, retry, wait, read on or give up. A failure of the
-// transport, an allocator or the system is not one of these: Error holds its
-// own value instead.
+// The runtime's own causes: events of this library, never a copy of one that
+// core:net reports (a socket's error stays core:net's value, below). Each
+// names what happened, so a caller can tell what to do: fix the call, retry,
+// wait, read on or give up.
 General_Error :: enum {
 	None,
 	Invalid_Config,
@@ -30,26 +30,44 @@ General_Error :: enum {
 	Current_Worker_Active,
 	Thread_Creation_Failed,
 	Pending,
-	Peer_Closed,
-	Closed,
-	Timeout,
-	Cancelled,
+	// The peer finished what it was sending in an orderly way: a response
+	// body, an HTTP/2 or HTTP/3 stream, a websocket's messages after its
+	// Close, a connection drained after GOAWAY (io.EOF in Go). There is
+	// nothing more to read. A socket or a Stream whose peer ended the
+	// connection is core:net's net.Connection_Error.Peer_Closed instead.
+	EOF,
+	// The handle, or the one it belongs to, was closed, shut down or
+	// destroyed on this side (Go's net.ErrClosed): a call on it, or one it
+	// ended.
+	Handle_Closed,
+	// A deadline of this library passed: a call's, an exchange's, a
+	// handshake's (Go's os.ErrDeadlineExceeded). is_timeout also takes
+	// core:net's own Timeout causes.
+	Deadline_Exceeded,
+	// The host cancelled the task or the handle (*_cancel, cancel; Go's
+	// context.Canceled).
+	Host_Cancelled,
 	Wrong_Task,
-	Invalid_Socket,
-	Unsupported,
+	// A socket handle this runtime does not hold, or one of another kind
+	// (a Datagram_Socket used as a stream).
+	Bad_Socket,
+	// The operation is not supported here: a platform without an I/O
+	// backend, a feature the peer or the protocol lacks (Go's
+	// errors.ErrUnsupported).
+	Unsupported_Operation,
 	Would_Deadlock,
-	No_Progress,
 	Datagram_Truncated,
 	Partial_Datagram,
 	// The call is never valid in the handle's current state (write after
 	// finish, respond twice, I/O before a handshake ended).
 	Wrong_Phase,
 	// The peer reset the stream (HTTP/2 RST_STREAM, an HTTP/3 stream reset);
-	// a clean end is .Peer_Closed.
+	// a clean end is .EOF.
 	Peer_Reset,
 	// A local policy refused, and any answer the refusal needed was sent: an
-	// address policy, a refused websocket upgrade.
-	Refused,
+	// address policy, a refused websocket upgrade. A peer refusing a
+	// connection is net.Dial_Error.Refused.
+	Policy_Refused,
 }
 
 // The system's error number, as core:os names it: posix.Errno on Darwin and
@@ -59,17 +77,114 @@ Platform_Error :: _Platform_Error
 // Every failure of the runtime, as core:os reports its own: the variant says
 // where it came from, its value says what.
 //   General_Error: the runtime's own causes.
-//   net.Network_Error: the transport's (a socket call, a resolve).
+//   net.*_Error: what core:net said about a socket call, exactly as it said
+//     it (net.Dial_Error.Network_Unreachable). The variants are the enums of
+//     the calls the runtime makes, listed one by one so that a cause compares
+//     as itself: err == net.Dial_Error.Refused.
 //   runtime.Allocator_Error: an allocator's answer.
 //   Platform_Error: a system call's error number.
-// Write General_Error's Peer_Closed, Closed, Cancelled, Invalid_Socket,
-// No_Progress and Refused with their type (General_Error.Closed): one enum of
-// net.Network_Error has each of them too, so a bare .Closed names neither.
+// core:net repeats names across its enums (Timeout, Network_Unreachable, ...):
+// write its causes with their enum. is_timeout tells any timeout.
 Error :: union #shared_nil {
 	General_Error,
-	net.Network_Error,
+	net.Create_Socket_Error,
+	net.Dial_Error,
+	net.Listen_Error,
+	net.Accept_Error,
+	net.Bind_Error,
+	net.TCP_Send_Error,
+	net.UDP_Send_Error,
+	net.TCP_Recv_Error,
+	net.UDP_Recv_Error,
+	net.Socket_Info_Error,
+	net.Socket_Option_Error,
+	net.Set_Blocking_Error,
+	// A failed shutdown(2) (the connection bridge's close of the write side).
+	net.Shutdown_Error,
+	// The connection's own events: a socket read at the peer's orderly end
+	// (Peer_Closed), a call that transferred nothing (No_Progress).
+	net.Connection_Error,
 	runtime.Allocator_Error,
 	Platform_Error,
+}
+
+// A core:net error as the runtime's: the per-call enum it holds, as it is.
+// Variants the runtime's calls never produce (a resolver's, an interface
+// listing's) report what a caller can act on: a name that did not resolve, or
+// an operation the runtime does not make.
+network_error :: proc(e: net.Network_Error) -> Error {
+	switch cause in e {
+	case net.Create_Socket_Error:
+		return cause
+	case net.Dial_Error:
+		return cause
+	case net.Listen_Error:
+		return cause
+	case net.Accept_Error:
+		return cause
+	case net.Bind_Error:
+		return cause
+	case net.TCP_Send_Error:
+		return cause
+	case net.UDP_Send_Error:
+		return cause
+	case net.TCP_Recv_Error:
+		return cause
+	case net.UDP_Recv_Error:
+		return cause
+	case net.Socket_Info_Error:
+		return cause
+	case net.Socket_Option_Error:
+		return cause
+	case net.Set_Blocking_Error:
+		return cause
+	case net.Connection_Error:
+		return cause
+	case net.Shutdown_Error:
+		return cause
+	case net.Interfaces_Error, net.Parse_Endpoint_Error, net.Resolve_Error, net.DNS_Error:
+		return net.Connection_Error.Invalid_Operation
+	}
+
+	return nil
+}
+
+// True when e is a cause core:net reported (one of its per-call enums), as
+// core:os's is_platform_error tells a Platform_Error.
+is_network_error :: proc(e: Error) -> bool {
+	#partial switch _ in e {
+	case net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error, net.Bind_Error,
+	     net.TCP_Send_Error, net.UDP_Send_Error, net.TCP_Recv_Error, net.UDP_Recv_Error,
+	     net.Socket_Info_Error, net.Socket_Option_Error, net.Set_Blocking_Error, net.Shutdown_Error,
+	     net.Connection_Error:
+		return true
+	}
+
+	return false
+}
+
+// True for any timeout: the runtime's Deadline_Exceeded and every Timeout
+// core:net reports (dial, accept, TCP and UDP send and receive), as Go's
+// net.Error.Timeout() is.
+is_timeout :: proc(e: Error) -> bool {
+	#partial switch cause in e {
+	case General_Error:
+		return cause == .Deadline_Exceeded
+	case net.Dial_Error:
+		return cause == .Timeout
+	case net.Accept_Error:
+		return cause == .Timeout
+	case net.TCP_Send_Error:
+		return cause == .Timeout
+	case net.UDP_Send_Error:
+		return cause == .Timeout
+	case net.TCP_Recv_Error:
+		return cause == .Timeout
+	case net.UDP_Recv_Error:
+		return cause == .Timeout
+	}
+
+	return false
 }
 
 Config :: struct {
@@ -454,7 +569,7 @@ deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
 // deadline after spurious wakes; Pending means return Waiting to the runtime.
 // A cancelled task may sleep too, so its on_cancel can wait for teardown
 // instead of yielding; its .Waiting is kept while the runtime is not stopping.
-// A zero deadline is .Cancelled for it.
+// A zero deadline is .Host_Cancelled for it.
 sleep_until :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 	return sleep_current_task(r, deadline, false)
 }
@@ -473,7 +588,7 @@ sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bo
 		return .Wrong_Task
 	}
 	if cancelled(task) && deadline.at == 0 {
-		return General_Error.Cancelled
+		return .Host_Cancelled
 	}
 	if deadline.epoch != r.epoch {
 		return .Invalid_Config
@@ -482,7 +597,7 @@ sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bo
 		return {}
 	}
 	if !r.reactor.enabled {
-		return .Unsupported
+		return .Unsupported_Operation
 	}
 
 	return reactor_sleep(&r.reactor, task, deadline.at, preserve_earlier)
@@ -656,7 +771,7 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 	}
 
 	if requested.io > len(r.reactor.slots) && !r.reactor.enabled {
-		return .Unsupported
+		return .Unsupported_Operation
 	}
 
 	staged: Capacity_Storage

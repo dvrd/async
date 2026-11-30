@@ -413,7 +413,7 @@ h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 		p.flag = state.remote_reset
 		d.tunnels = nil
 	})
-	testing.expect_value(t, error, General_Error.Closed)
+	testing.expect_value(t, error, .Handle_Closed)
 	testing.expect(t, !peer, "not marked as the peer's reset")
 }
 

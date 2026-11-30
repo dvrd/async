@@ -339,7 +339,7 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 				continue
 			case .Pending:
 				return .Waiting
-			case async.General_Error.Peer_Closed:
+			case .EOF:
 			case:
 				c.in_request = false
 				return .Done
@@ -899,7 +899,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 				result.body_n += n
 				continue
 			}
-			if error == async.General_Error.Peer_Closed {
+			if error == .EOF {
 				c.step = .Next
 				continue
 			}
@@ -1122,7 +1122,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 		got := &c.results[0]
 		// A body over its limit is a bound reached (docs/errors.md, row 7); the
 		// rest is invalid peer data (row 19).
-		want := async.Error(.Capacity) if test.failure == .Body_Oversized else async.Error(net.Network_Error(net.Connection_Error.Protocol_Failed))
+		want := async.Error(.Capacity) if test.failure == .Body_Oversized else async.Error(net.Connection_Error.Protocol_Failed)
 		testing.expectf(t, got.error == want, "%q: error %v", test.response, got.error)
 		testing.expectf(t, got.failure == test.failure, "%q: failure %v", test.response, got.failure)
 		testing.expect(t, !got.reusable)

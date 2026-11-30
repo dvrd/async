@@ -69,11 +69,11 @@ exchange_udp :: proc(
 		return sent, 0, .Pending
 	case .Datagram_Truncated:
 		return sent, n, .Truncated
-	case async.General_Error.Cancelled:
+	case .Host_Cancelled:
 		return sent, 0, .Cancelled
-	case .Timeout:
+	case .Deadline_Exceeded:
 		return sent, 0, .Not_Ready
-	case async.General_Error.Closed, async.General_Error.Peer_Closed:
+	case .Handle_Closed, .EOF:
 		return sent, 0, .Closed
 	case:
 		return sent, 0, .Failed
@@ -153,9 +153,9 @@ send_hold :: proc(
 		return 0, .Pending
 	case .Partial_Datagram:
 		return n, .Partial
-	case async.General_Error.Cancelled:
+	case .Host_Cancelled:
 		return 0, .Cancelled
-	case .Timeout:
+	case .Deadline_Exceeded:
 		return 0, .Not_Ready
 	case:
 		return 0, .Failed
@@ -184,7 +184,7 @@ path_of :: proc(peer: net.Endpoint) -> u32 {
 configure_udp :: proc(socket: async.Datagram_Socket) -> (net.UDP_Fragmentation_Result, Connection_Error) {
 	endpoint, error := async.udp_bound_endpoint(socket)
 	if error != nil {
-		if error == async.General_Error.Closed {
+		if error == .Handle_Closed {
 			return {status = .Invalid_Socket}, .Closed
 		}
 		return {status = .Invalid_Socket}, .Invalid
@@ -203,7 +203,7 @@ configure_udp :: proc(socket: async.Datagram_Socket) -> (net.UDP_Fragmentation_R
 	if policy.status == .Unsupported || query_error == .Unsupported {
 		return policy, .Unsupported
 	}
-	if query_error == async.General_Error.Closed {
+	if query_error == .Handle_Closed {
 		return policy, .Closed
 	}
 	if policy.status == .Invalid_Family || policy.status == .Invalid_Socket {

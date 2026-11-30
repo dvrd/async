@@ -40,7 +40,7 @@ WS_MEMORY_OPS :: WS_Ops {
 		m := cast(^WS_Memory)s._ops_user
 		if m.in_at == len(m.inbound) {
 			if m.inbound_end {
-				return 0, General_Error.Peer_Closed
+				return 0, .EOF
 			}
 			return 0, .Pending
 		}
@@ -265,7 +265,7 @@ ws_session_close_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("last")), nil)
 	testing.expect_value(t, ws_session_close(&s, 1000, "bye"), nil)
 	testing.expect_value(t, ws_session_close(&s, 1005, ""), General_Error.Invalid_Config)
-	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("late")), General_Error.Closed)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("late")), .Handle_Closed)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	text, text_payload, _ := ws_memory_next(&m)
 	testing.expect(t, text.opcode == .Text && string(text_payload) == "last", "queued messages go first")
@@ -455,7 +455,7 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expect_value(t, ws_session_message_next(&s, &message), General_Error.Peer_Closed)
+	testing.expect_value(t, ws_session_message_next(&s, &message), .EOF)
 }
 
 // A message above max_message_bytes is a bound reached (.Capacity), not the
@@ -577,7 +577,7 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
-	testing.expect_value(t, m.close.error, .Timeout)
+	testing.expect_value(t, m.close.error, .Deadline_Exceeded)
 	testing.expect(t, !m.close.clean)
 }
 
@@ -657,7 +657,7 @@ ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
 	out: WS_Session
 
 	error := ws_dial_finish(d, &out)
-	testing.expect_value(t, error, net.Network_Error(net.Connection_Error.Invalid_Operation))
+	testing.expect_value(t, error, net.Connection_Error.Invalid_Operation)
 	testing.expect(t, out._self == nil, "no session was left initialised")
 	testing.expect_value(t, d._phase, WS_Dial_Phase.Failed)
 }

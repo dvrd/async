@@ -455,11 +455,11 @@ h2e_read_body :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^
 			append(&q.body, ..buffer[:n])
 			continue
 		}
-		if error != .Pending && error != async.General_Error.Peer_Closed && q.app.body_error == nil {
+		if error != .Pending && error != .EOF && q.app.body_error == nil {
 			q.app.body_error = error
 		}
 
-		return error == async.General_Error.Peer_Closed
+		return error == .EOF
 	}
 }
 
@@ -485,7 +485,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			// The tunnel's last word: what a read says once the stream closed.
 			buffer: [16]u8
 			_, error := async.h2_tunnel_read(&q.tunnel, buffer[:])
-			if error != nil && error != .Pending && error != async.General_Error.Peer_Closed {
+			if error != nil && error != .Pending && error != .EOF {
 				app.direct.read_error = error
 				app.direct.failure = async.h2_tunnel_failure(&q.tunnel)
 				app.direct.peer_code = async.h2_tunnel_peer_code(&q.tunnel)
@@ -746,12 +746,12 @@ h2e_tunnel_echo :: proc(q: ^H2E_Req, seen: ^H2E_Tunnel_Seen) {
 			q.out_len = 5 + copy(q.out[5:], buffer[:n])
 			continue
 		}
-		if error != nil && error != .Pending && error != async.General_Error.Peer_Closed && seen.read_error == nil {
+		if error != nil && error != .Pending && error != .EOF && seen.read_error == nil {
 			seen.read_error = error
 			seen.failure = async.h2_tunnel_failure(&q.tunnel)
 			seen.peer_code = async.h2_tunnel_peer_code(&q.tunnel)
 		}
-		if error == async.General_Error.Peer_Closed && !q.finished {
+		if error == .EOF && !q.finished {
 			if async.h2_tunnel_finish(&q.tunnel) == nil {
 				q.finished = true
 				seen.finished = true
@@ -1873,7 +1873,7 @@ h2_server_response_timeout_resets_an_unanswered_request :: proc(t: ^testing.T) {
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
-	testing.expect_value(t, app.hold_read, .Timeout)
+	testing.expect_value(t, app.hold_read, .Deadline_Exceeded)
 }
 
 // A request that declares a body over max_request_body_bytes is answered 413

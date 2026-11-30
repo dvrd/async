@@ -381,7 +381,7 @@ h2_client_ends_a_trickled_frame :: proc(t: ^testing.T) {
 	held := time.tick_since(began)
 	log.infof("the client against a trickled frame: retired %v after %v, failure %v", retired, held, h.final.failure)
 	testing.expect(t, retired, "the client closed the connection")
-	testing.expect_value(t, h.final.failure, async.Error(.Timeout))
+	testing.expect_value(t, h.final.failure, async.Error(.Deadline_Exceeded))
 
 	sync.sema_wait(&hostile.done)
 	thread.destroy(server)

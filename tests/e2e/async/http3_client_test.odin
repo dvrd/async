@@ -181,7 +181,7 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 					}
 					continue
 				}
-				if error == async.General_Error.Peer_Closed {
+				if error == .EOF {
 					j.finished = true
 					h3c_end_job(c, j, {})
 					ended = true
@@ -322,10 +322,10 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 	if finished {
 		cancelled := &jobs[0]
 		testing.expectf(t, len(cancelled.received) >= 1, "body bytes before the cancel: %d", len(cancelled.received))
-		testing.expect_value(t, cancelled.error, async.General_Error.Cancelled)
-		testing.expect_value(t, cancelled.after_read, async.General_Error.Cancelled)
-		testing.expect_value(t, cancelled.after_write, async.General_Error.Cancelled)
-		testing.expectf(t, cancelled.failure == async.General_Error.Cancelled, "h3_exchange_failure(...): %v", cancelled.failure)
+		testing.expect_value(t, cancelled.error, .Host_Cancelled)
+		testing.expect_value(t, cancelled.after_read, .Host_Cancelled)
+		testing.expect_value(t, cancelled.after_write, .Host_Cancelled)
+		testing.expectf(t, cancelled.failure == .Host_Cancelled, "h3_exchange_failure(...): %v", cancelled.failure)
 		testing.expect(t, cancelled.on_wire, "the cancelled request was on the wire")
 		hello := &jobs[1]
 		testing.expectf(t, hello.error == nil && hello.status == 200 && string(hello.received[:]) == "hello\n", "hello: %v %d %q", hello.error, hello.status, string(hello.received[:]))
@@ -609,7 +609,7 @@ h3c_tunnel_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.
 		buffer: [16]u8
 		_, c.end = async.h3_tunnel_read(tunnel, buffer[:])
 	}
-	if !c.finished && (c.path == "/timer" && c.end == async.General_Error.Peer_Closed || c.length >= len("echo:hello")) {
+	if !c.finished && (c.path == "/timer" && c.end == .EOF || c.length >= len("echo:hello")) {
 		c.finished = async.h3_tunnel_finish(tunnel) == nil
 	}
 
@@ -671,7 +671,7 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if result == .Done {
 		c.failure = async.h3_tunnel_failure(&c.tunnel)
 		c.peer_code = async.h3_tunnel_peer_code(&c.tunnel)
-		if c.tunnel._error != async.General_Error.Closed {
+		if c.tunnel._error != .Handle_Closed {
 			c.error = c.tunnel._error
 		}
 		if c.status == 0 {
@@ -730,7 +730,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.status, 200)
 		testing.expect(t, c.wrote, "the client wrote hello")
 		testing.expectf(t, string(c.received[:c.length]) == "echo:hello", "received %q", string(c.received[:c.length]))
-		testing.expectf(t, c.end == async.General_Error.Peer_Closed, "the server finished: %v", c.end)
+		testing.expectf(t, c.end == .EOF, "the server finished: %v", c.end)
 		testing.expect(t, c.finished, "the client finished")
 		testing.expect_value(t, c.off_task, 0)
 	}
@@ -799,8 +799,8 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	h3c_tunnel_run(c, &app, pool, &roots, "/local")
 	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
 		testing.expectf(t, string(c.received[:c.length]) == "echo:hello", "received %q", string(c.received[:c.length]))
-		testing.expectf(t, c.end == async.General_Error.Closed, "the read after the local reset: %v", c.end)
-		testing.expectf(t, c.failure == async.General_Error.Closed, "h3_tunnel_failure(...): %v", c.failure)
+		testing.expectf(t, c.end == .Handle_Closed, "the read after the local reset: %v", c.end)
+		testing.expectf(t, c.failure == .Handle_Closed, "h3_tunnel_failure(...): %v", c.failure)
 	}
 
 	async.h3_pool_destroy(pool)
@@ -843,7 +843,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.status, 200)
 		testing.expect_value(t, c.sent, H3C_BULK)
 		testing.expect(t, len(c.echo) == H3C_BULK && string(c.echo[:]) == string(bulk), "the echo is the bulk, whole")
-		testing.expectf(t, c.end == async.General_Error.Peer_Closed, "the server finished: %v", c.end)
+		testing.expectf(t, c.end == .EOF, "the server finished: %v", c.end)
 		testing.expect(t, c.finished, "the client finished")
 	}
 

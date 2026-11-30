@@ -132,7 +132,7 @@ h1r_sleepy_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 				}
 			}
 			return .Waiting
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 		case:
 			c.in_request = false
 			return .Done
@@ -232,7 +232,7 @@ h1r_late_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^asyn
 			continue
 		case .Pending:
 			return .Waiting
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 		case:
 			c.in_request = false
 			return .Done

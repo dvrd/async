@@ -449,7 +449,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 			return .Yield
 		}
 		if error == nil && len(addresses) == 0 {
-			error = net.Network_Error(net.Resolve_Error.Unable_To_Resolve)
+			error = net.Resolve_Error.Unable_To_Resolve
 		}
 		if error != nil {
 			h3_exchange_fail(x, error, .None)
@@ -545,7 +545,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 // Queues a prefix of data as request body and returns its length: as much as
 // the facade's buffer takes now. .Pending: the buffer is full (the exchange's
 // resume sends it). .Invalid_Config past the declared content length;
-// .Wrong_Phase after h3_exchange_finish; .Closed once the exchange ended; the
+// .Wrong_Phase after h3_exchange_finish; .Handle_Closed once the exchange ended; the
 // exchange's error once it failed.
 h3_exchange_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
 	if error := h3_exchange_check(x); error != nil {
@@ -558,7 +558,7 @@ h3_exchange_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
 		return 0, .Wrong_Phase
 	}
 	if x._state == .Done {
-		return 0, General_Error.Closed
+		return 0, .Handle_Closed
 	}
 	if x._content_length >= 0 && i64(len(data)) > x._content_length - x._written {
 		return 0, General_Error.Invalid_Config
@@ -637,7 +637,7 @@ h3_exchange_head :: proc(x: ^H3_Exchange) -> (H3_Response, Error) {
 		return {}, x._error
 	}
 	if x._state == .Done {
-		return {}, General_Error.Closed
+		return {}, .Handle_Closed
 	}
 
 	return {}, .Pending
@@ -645,7 +645,7 @@ h3_exchange_head :: proc(x: ^H3_Exchange) -> (H3_Response, Error) {
 
 // Reads response body bytes into buffer and returns their count, decoded
 // when the response's coding is one the pool decodes. .Pending: nothing yet
-// (the exchange's resume brings more). .Peer_Closed: the body ended. The
+// (the exchange's resume brings more). .EOF: the body ended. The
 // exchange's error once it failed.
 h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 	if error := h3_exchange_check(x); error != nil {
@@ -656,7 +656,7 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 	}
 	if !x._head {
 		if x._state == .Done {
-			return 0, General_Error.Closed
+			return 0, .Handle_Closed
 		}
 		return 0, .Pending
 	}
@@ -669,7 +669,7 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 		return n, {}
 	}
 	if x._in_end {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	if len(buffer) == 0 {
 		return 0, {}
@@ -750,7 +750,7 @@ h3_exchange_begin_failed :: proc(x: ^H3_Exchange, error: Error, failure: H3_Fail
 }
 
 // Abandons the exchange: a request still running is reset (CANCEL), its lane
-// given back, and later calls fail with .Cancelled. End it afterwards as
+// given back, and later calls fail with .Host_Cancelled. End it afterwards as
 // usual.
 h3_exchange_cancel :: proc(x: ^H3_Exchange) {
 	if x != nil && x._self == x && !owner_or_idle(x._task, "h3_exchange_cancel") {
@@ -760,7 +760,7 @@ h3_exchange_cancel :: proc(x: ^H3_Exchange) {
 		return
 	}
 	h3_exchange_release(x)
-	h3_exchange_fail(x, General_Error.Cancelled, .Cancelled)
+	h3_exchange_fail(x, .Host_Cancelled, .Cancelled)
 }
 
 // Frees the exchange on its task (cancelling it first when it still runs).
@@ -905,7 +905,7 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 			return .Yield
 		}
 		if error == nil && len(addresses) == 0 {
-			error = net.Network_Error(net.Resolve_Error.Unable_To_Resolve)
+			error = net.Resolve_Error.Unable_To_Resolve
 		}
 		if error != nil {
 			h3_tunnel_close(t, error, .None)
@@ -949,8 +949,8 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 		if e != .None {
 			sync.unlock(&p._mutex)
 			// While the tunnel opens, the capsule's Invalid_Request is the
-			// server not enabling extended CONNECT: .Unsupported.
-			error := Error(.Unsupported) if e == .Invalid_Request else h3_client_error(e)
+			// server not enabling extended CONNECT: .Unsupported_Operation.
+			error := Error(.Unsupported_Operation) if e == .Invalid_Request else h3_client_error(e)
 			h3_tunnel_close(t, error, e)
 			return .Done
 		}
@@ -1068,7 +1068,7 @@ h3_tunnel_response :: proc(t: ^H3_Client_Tunnel) -> (status: int, headers: []htt
 }
 
 // Why the tunnel failed or closed, its most specific cause (h3_failure_cause:
-// .Closed for a clean end, .Peer_Reset for the peer's reset); nil while it is
+// .Handle_Closed for a clean end, .Peer_Reset for the peer's reset); nil while it is
 // open. Kept after the tunnel freed itself, after a failed open too.
 h3_tunnel_failure :: proc(t: ^H3_Client_Tunnel) -> Error {
 	return h3_failure_cause(h3_tunnel_detail(t, "h3_tunnel_failure"))
@@ -1104,8 +1104,8 @@ h3_tunnel_detail :: proc(t: ^H3_Client_Tunnel, name: string) -> H3_Failure_Detai
 }
 
 // Reads tunnel bytes into buffer. .Pending: nothing buffered yet (also while
-// the tunnel opens). .Peer_Closed: the peer finished. .Peer_Reset: the peer
-// reset the stream. .Closed: the tunnel closed here.
+// the tunnel opens). .EOF: the peer finished. .Peer_Reset: the peer
+// reset the stream. .Handle_Closed: the tunnel closed here.
 h3_client_tunnel_read :: proc(t: ^H3_Client_Tunnel, buffer: []u8) -> (int, Error) {
 	stream, error := h3_client_tunnel_stream(t)
 	if error != nil {
@@ -1122,7 +1122,7 @@ h3_client_tunnel_read :: proc(t: ^H3_Client_Tunnel, buffer: []u8) -> (int, Error
 	}
 	if status == .End {
 		// The peer's end, whether or not this side finished.
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 
 	return n, h3_client_tunnel_error(t, status)
@@ -1136,7 +1136,7 @@ h3_client_tunnel_write :: proc(t: ^H3_Client_Tunnel, data: []u8) -> (int, Error)
 		return 0, error
 	}
 	if t._finished {
-		return 0, General_Error.Closed
+		return 0, .Handle_Closed
 	}
 	p := t._pool
 	sync.lock(&p._mutex)
@@ -1215,7 +1215,7 @@ h3_tunnel_reset_as :: proc(t: ^H3_Client_Tunnel, code: u64, name: string) {
 		sync.unlock(&p._mutex)
 	}
 	t._reset_sent = true
-	h3_tunnel_close(t, General_Error.Closed, .None)
+	h3_tunnel_close(t, .Handle_Closed, .None)
 }
 
 // The input buffered and not yet read, and whether the peer finished after it.
@@ -1486,14 +1486,14 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 	case .None:
 		return {}
 	case .Deadline:
-		return .Timeout
+		return .Deadline_Exceeded
 	case .Invalid_Request:
 		return General_Error.Invalid_Config
 	case .Source:
 		// The facade's own upload source or body sink misbehaved.
 		return internal_fault()
 	case .Cancelled:
-		return General_Error.Cancelled
+		return .Host_Cancelled
 	case .Capacity, .Body_Limit:
 		return .Capacity
 	case .Certificate, .Protocol:
@@ -1505,10 +1505,10 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 		return .Peer_Reset
 	case .Network:
 		// The lane's connection failed; the capsule gives no cause.
-		return net.Network_Error(net.Connection_Error.Invalid_Connection)
+		return net.Connection_Error.Invalid_Connection
 	case .Peer_Closed:
 		// A clean close before the response (docs/errors.md row 12).
-		return General_Error.Peer_Closed
+		return .EOF
 	}
 
 	return internal_fault()
@@ -1729,7 +1729,7 @@ h3_exchange_decode :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 		return read, {}
 	}
 	if x._decode_done && x._in_end {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	if len(buffer) == 0 {
 		return 0, {}
@@ -1793,7 +1793,7 @@ h3_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Bod
 h3_watch_open :: proc(watch: ^Datagram_Socket, watched: ^bool, task: ^Task, c: ^http3.Client) -> Error {
 	socket, ok := http3.client_socket(c)
 	if !ok {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	dup, duplicated := h3_duplicate(socket)
 	if duplicated != nil {
@@ -1849,7 +1849,7 @@ h3_wait :: proc(
 	switch error {
 	case .Pending:
 		return .Waiting, {}
-	case nil, .Timeout:
+	case nil, .Deadline_Exceeded:
 		// Readable, or the lane's timer is due: step it.
 		return .Yield, {}
 	}
@@ -1907,7 +1907,7 @@ h3_client_tunnel_stream :: proc(t: ^H3_Client_Tunnel) -> (^http3.Connect_Stream,
 		if t._error != nil {
 			return nil, t._error
 		}
-		return nil, General_Error.Closed
+		return nil, .Handle_Closed
 	}
 	if !is_current_task(t._task) {
 		return nil, .Wrong_Task
@@ -1931,10 +1931,10 @@ h3_client_tunnel_error :: proc(t: ^H3_Client_Tunnel, status: http3.Connect_IO_St
 			// Writing after h3_tunnel_finish.
 			return .Wrong_Phase
 		}
-		return General_Error.Peer_Closed
+		return .EOF
 	case .Cancelled:
 		if t._reset_sent {
-			return General_Error.Closed
+			return .Handle_Closed
 		}
 		return .Peer_Reset
 	case .Failed:
@@ -1946,7 +1946,7 @@ h3_client_tunnel_error :: proc(t: ^H3_Client_Tunnel, status: http3.Connect_IO_St
 
 // Closes the tunnel: a tunnel that finished both ways leaves its lane
 // quietly, any other is reset; the step runs once more; everything is freed.
-// Later calls see error (.Closed for a clean end), and t keeps only that.
+// Later calls see error (.Handle_Closed for a clean end), and t keeps only that.
 @(private)
 h3_tunnel_close :: proc(t: ^H3_Client_Tunnel, error: Error, client: http3.Client_Error) {
 	p := t._pool
@@ -1966,7 +1966,7 @@ h3_tunnel_close :: proc(t: ^H3_Client_Tunnel, error: Error, client: http3.Client
 	}
 	final := error
 	if final == nil {
-		final = General_Error.Closed
+		final = .Handle_Closed
 	}
 	t._state = .Done
 	t._error = final

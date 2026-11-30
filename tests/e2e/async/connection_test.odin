@@ -561,13 +561,13 @@ transport_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if p.phase == 2 && p.offset == p.length {
 		transport_probe_observe(p, .Empty)
 		assert(net.async_close(async.connection_stream(&p.transport), &p.close_op) == nil)
-		transport_probe_observe(p, .Invalid, async.General_Error.Closed)
+		transport_probe_observe(p, .Invalid, .Handle_Closed)
 		p.phase = 3
 		return .Yield
 	}
 
 	if p.close_calls == 1 {
-		transport_probe_observe(p, .Invalid, async.General_Error.Closed)
+		transport_probe_observe(p, .Invalid, .Handle_Closed)
 		assert(async.connection_quiescent(&p.loop))
 		return .Done
 	}
@@ -753,7 +753,7 @@ lease_foreign :: proc(p: rawptr) -> async.Resume_Result {
 }
 lease_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	s := cast(^Lease_Probe)p
-	lease_set(s, {}, async.General_Error.Cancelled)
+	lease_set(s, {}, .Host_Cancelled)
 	async.connection_abort(&s.loop)
 
 	if s.phase != 9 {
@@ -828,7 +828,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		lease_set(s, bad, async.General_Error.Invalid_Config)
 		bad = s.cap
 		bad.at = 1
-		lease_set(s, bad, .Timeout)
+		lease_set(s, bad, .Deadline_Exceeded)
 		assert(async.connection_budget_error(&s.loop) == nil)
 		assert(async.wake(&s.r, &s.other_task))
 		s.wait = async.deadline_after(&s.r, 20 * time.Millisecond)
@@ -856,8 +856,8 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		assert(async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
 
 		if s.mode == 1 {
-			lease_set(s, {}, .Timeout)
-			lease_set(s, async.deadline_after(&s.r, time.Second), .Timeout)
+			lease_set(s, {}, .Deadline_Exceeded)
+			lease_set(s, async.deadline_after(&s.r, time.Second), .Deadline_Exceeded)
 			s.phase = 8
 		} else {
 			// This same socket/task survives requestA's expired cap.
@@ -927,7 +927,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 		if s.mode == 3 {
 			assert(async.cancel(&s.r, &s.task) == nil)
-			lease_set(s, {}, async.General_Error.Cancelled)
+			lease_set(s, {}, .Host_Cancelled)
 			return .Yield
 		}
 
@@ -939,7 +939,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			return .Waiting
 		}
 		assert(net.async_close(async.connection_stream(&s.transport), &s.close) == nil)
-		lease_set(s, {}, async.General_Error.Closed)
+		lease_set(s, {}, .Handle_Closed)
 		s.phase = 9
 	}
 
@@ -947,7 +947,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 	if s.closes == 1 {
 		assert(async.connection_quiescent(&s.loop))
-		lease_set(s, {}, async.General_Error.Closed)
+		lease_set(s, {}, .Handle_Closed)
 		return .Done
 	}
 

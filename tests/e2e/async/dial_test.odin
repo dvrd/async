@@ -68,7 +68,7 @@ resolve_applies_policy :: proc(t: ^testing.T) {
 		address_policy = async.address_public_only,
 	}
 	_, count, error := resolve_once(&r, config)
-	testing.expect_value(t, error, async.General_Error.Refused)
+	testing.expect_value(t, error, .Policy_Refused)
 	testing.expect_value(t, count, 0)
 
 	config.address_policy = nil
@@ -158,7 +158,7 @@ dial_policy_rejects_loopback :: proc(t: ^testing.T) {
 	peer_dial(client, &r)
 
 	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
-	testing.expect_value(t, client.finish_error, async.General_Error.Refused)
+	testing.expect_value(t, client.finish_error, .Policy_Refused)
 	testing.expect_value(t, client.handshakes, 0)
 	testing.expect(t, client.quiescent_at_done)
 
@@ -205,7 +205,7 @@ dial_handshake_deadline :: proc(t: ^testing.T) {
 
 	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
 	elapsed := time.tick_since(start)
-	testing.expect_value(t, client.finish_error, .Timeout)
+	testing.expect_value(t, client.finish_error, .Deadline_Exceeded)
 	testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "failed after %v", elapsed)
 	testing.expect(t, client.quiescent_at_done)
 
@@ -249,7 +249,7 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 
 	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
-	testing.expectf(t, (client.finish_error.(net.Network_Error) or_else nil) != nil, "dial_finish: %v", client.finish_error)
+	testing.expectf(t, async.is_network_error(client.finish_error), "dial_finish: %v", client.finish_error)
 	testing.expectf(t, client.tls_error != nil, "stream_failure(...).tls: %v", client.tls_error)
 	testing.expect(t, client.quiescent_at_done)
 
@@ -291,7 +291,7 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 
 	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
-	testing.expectf(t, (client.finish_error.(net.Network_Error) or_else nil) != nil, "dial_finish: %v", client.finish_error)
+	testing.expectf(t, async.is_network_error(client.finish_error), "dial_finish: %v", client.finish_error)
 	testing.expectf(
 		t,
 		client.tls_error == async.TLS_Protocol_Error.Unknown_Ca,

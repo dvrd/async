@@ -282,7 +282,7 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.read += n
 			}
 			if c.peer_end == .Before && !flood_peer_end_arrived(c) {
-				return flood_closer_fail(c, .Timeout)
+				return flood_closer_fail(c, .Deadline_Exceeded)
 			}
 			c.started = time.tick_now()
 			if c.close_after > 0 {
@@ -506,7 +506,7 @@ stream_close_lingers_no_longer_than_its_deadline :: proc(t: ^testing.T) {
 		log.infof("%s: stream_close with a 200 ms deadline took %v (%v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error, sender.sent, sender.failure)
 		testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
 		// Past its deadline a TLS close is aborted, and says so.
-		testing.expectf(t, closer.error == nil || (use_tls && closer.error == .Timeout), "%s: stream_close: %v", name, closer.error)
+		testing.expectf(t, closer.error == nil || (use_tls && closer.error == .Deadline_Exceeded), "%s: stream_close: %v", name, closer.error)
 		testing.expectf(t, closer.elapsed >= 150 * time.Millisecond, "%s: the close lingered: %v", name, closer.elapsed)
 		testing.expectf(t, closer.elapsed < 750 * time.Millisecond, "%s: the close ended at its deadline: %v", name, closer.elapsed)
 		flood_free(closer, sender)

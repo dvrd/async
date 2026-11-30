@@ -72,7 +72,7 @@ h2_server_output_rate_cuts_a_slow_reader :: proc(t: ^testing.T) {
 	log.infof("a slow reader of a response with the rule off: %d octets, cut %v, after %v", data, cut, after)
 	testing.expectf(t, !cut && data == H2O_FOUR && after > 3 * time.Second, "the response with the rule off arrived whole (%d octets after %v)", data, after)
 	h2e_app_stop(t, &app)
-	testing.expect_value(t, app.failures[0], async.Error(.Timeout))
+	testing.expect_value(t, app.failures[0], async.Error(.Deadline_Exceeded))
 
 	steady: H2E_App
 	h2e_app_start(&steady, &r, {response_min_rate = 100 * 1024, response_rate_grace = time.Second})

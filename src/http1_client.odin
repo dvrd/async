@@ -316,7 +316,7 @@ h1_exchange_begin :: proc(
 // one opens. A final
 // response that arrives while the body is still being sent stops the upload:
 // each write first checks, without blocking, whether one arrived, and then
-// returns .Peer_Closed; the exchange is not reusable; read the response with
+// returns .EOF; the exchange is not reusable; read the response with
 // h1_exchange_head.
 h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) {
@@ -334,7 +334,7 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 		return 0, x._error
 	}
 	if x._early || h1_exchange_probe(x) {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	if x._error != nil {
 		return 0, x._error
@@ -385,13 +385,13 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	case .Pending:
 		x._want_write = true
 		if h1_exchange_early(x) {
-			return 0, General_Error.Peer_Closed
+			return 0, .EOF
 		}
 		return 0, error
 	}
 	// The peer may have answered and closed before the body was all sent.
 	if h1_exchange_early(x) {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 
 	return 0, h1_exchange_fail(x, error, h1_io_failure(error))
@@ -407,10 +407,10 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 // Transfer-Encoding, Host, Authorization, ...), or trailers past the chunk
 // decoder's bounds are .Invalid_Config (v1.request_trailers_validate says
 // which), and the exchange is not failed. Trailers on a Content-Length
-// upload are .Unsupported: HTTP/2 and HTTP/3 carry trailers after any body,
+// upload are .Unsupported_Operation: HTTP/2 and HTTP/3 carry trailers after any body,
 // but an HTTP/1.1 body framed by its length has no place for them, so begin
 // with content_length -1 to send trailers. After an early final response,
-// .Peer_Closed.
+// .EOF.
 h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error {
 	if !h1_exchange_valid(x) {
 		return .Not_Initialized
@@ -421,19 +421,19 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
 	if len(trailers) > 0 && !x._chunked {
-		return .Unsupported
+		return .Unsupported_Operation
 	}
 	if x._error != nil {
 		return x._error
 	}
 	if x._early {
-		return General_Error.Peer_Closed
+		return .EOF
 	}
 	if x._request_finished {
 		return {}
 	}
 	if h1_exchange_probe(x) {
-		return General_Error.Peer_Closed
+		return .EOF
 	}
 	if x._error != nil {
 		return x._error
@@ -478,7 +478,7 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 // before the body was all written, or on a chunked upload before
 // h1_exchange_finish, it sends what is left of the request head and returns
 // a final response that already arrived (an early one: the upload stops, its
-// writes return .Peer_Closed); with none yet, .Wrong_Phase, and
+// writes return .EOF); with none yet, .Wrong_Phase, and
 // h1_exchange_wait waits for one.
 h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if !h1_exchange_valid(x) {
@@ -528,7 +528,7 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 }
 
 // Reads de-chunked, decoded response body bytes into buffer. .Pending: call
-// h1_exchange_wait. .Peer_Closed: the body ended. A framing or decoding
+// h1_exchange_wait. .EOF: the body ended. A framing or decoding
 // failure is {.Network_Error, Protocol_Failed}, a body over its limit
 // .Capacity; h1_exchange_failure says which (a decoding failure is
 // Content_Decoding_Failed with the decoder's Coding_Decode_Error). Before the
@@ -550,7 +550,7 @@ h1_exchange_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	}
 	if x._decoding {
 		if x._decoded_done {
-			return 0, General_Error.Peer_Closed
+			return 0, .EOF
 		}
 		if len(buffer) == 0 {
 			return 0, {}
@@ -558,7 +558,7 @@ h1_exchange_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 		return h1_exchange_decode(x, buffer)
 	}
 	if x._body_done {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 	if len(buffer) == 0 {
 		return 0, {}
@@ -580,7 +580,7 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			switch error {
 			case nil:
 				x._encoded_at, x._encoded_used = 0, n
-			case General_Error.Peer_Closed:
+			case .EOF:
 				x._wire_done = true
 				x._encoded_at, x._encoded_used = 0, 0
 			case:
@@ -593,7 +593,7 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 				return 0, h1_exchange_decode_fail(x, .Trailing_Data)
 			}
 			if x._wire_done {
-				return 0, General_Error.Peer_Closed
+				return 0, .EOF
 			}
 			continue
 		}
@@ -642,13 +642,13 @@ h1_exchange_decode_fail :: proc(x: ^H1_Exchange, failure: Coding_Decode_Error) -
 @(private)
 h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if x._body_done {
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	}
 
 	switch x._head.framing {
 	case .None:
 		h1_exchange_body_end(x)
-		return 0, General_Error.Peer_Closed
+		return 0, .EOF
 	case .Length:
 		want := int(min(u64(len(buffer)), x._remaining))
 		n: int
@@ -657,7 +657,7 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			x._in_at += n
 		} else {
 			count, error := h1_exchange_read_input(x, buffer[:want])
-			if error == General_Error.Peer_Closed {
+			if error == .EOF {
 				return 0, h1_exchange_fail(x, protocol_failed(), .Unexpected_EOF)
 			}
 			if error != nil {
@@ -676,7 +676,7 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			if x._in_at == x._in_used {
 				x._in_at, x._in_used = 0, 0
 				count, error := h1_exchange_read_input(x, x._in)
-				if error == General_Error.Peer_Closed {
+				if error == .EOF {
 					return 0, h1_exchange_fail(x, protocol_failed(), .Unexpected_EOF)
 				}
 				if error != nil {
@@ -710,7 +710,7 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 				return written, {}
 			}
 			if done {
-				return 0, General_Error.Peer_Closed
+				return 0, .EOF
 			}
 		}
 	case .EOF:
@@ -720,7 +720,7 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			x._in_at += n
 		} else {
 			count, error := h1_exchange_read_input(x, buffer)
-			if error == General_Error.Peer_Closed {
+			if error == .EOF {
 				h1_exchange_body_end(x)
 				return 0, error
 			}
@@ -876,7 +876,7 @@ h1_exchange_detach :: proc(x: ^H1_Exchange) -> (H1_Upgrade, bool) {
 	return {stream = x._stream, prefetched = x._in[x._in_at:x._in_used]}, true
 }
 
-// Abandons the exchange: later calls fail with .Cancelled and the exchange is
+// Abandons the exchange: later calls fail with .Host_Cancelled and the exchange is
 // not reusable. The caller then aborts the Stream (stream_abort): a
 // stream_close would read and drop the rest of the response for up to a
 // second while the server keeps sending. An exchange that already failed
@@ -888,7 +888,7 @@ h1_exchange_cancel :: proc(x: ^H1_Exchange) {
 	if !owner_or_idle(x._task, "h1_exchange_cancel") {
 		return
 	}
-	_ = h1_exchange_fail(x, General_Error.Cancelled, {})
+	_ = h1_exchange_fail(x, .Host_Cancelled, {})
 }
 
 // Releases what the exchange owns and zeroes it. It never touches the Stream:
@@ -975,7 +975,7 @@ h1_exchange_flush :: proc(x: ^H1_Exchange) -> Error {
 			return error
 		}
 		if h1_exchange_early(x) {
-			return General_Error.Peer_Closed
+			return .EOF
 		}
 		return h1_exchange_fail(x, error, h1_io_failure(error))
 	}
@@ -1089,7 +1089,7 @@ h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	}
 
 	switch error {
-	case nil, General_Error.Peer_Closed:
+	case nil, .EOF:
 		return n, error
 	case .Pending:
 		x._want_read = true
@@ -1119,7 +1119,7 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 			if read == .Pending {
 				return false, {}
 			}
-			if read == General_Error.Peer_Closed {
+			if read == .EOF {
 				return false, h1_exchange_fail(x, protocol_failed(), .Unexpected_EOF)
 			}
 			if read != nil {
@@ -1302,7 +1302,7 @@ h1_exchange_fail :: proc(x: ^H1_Exchange, error: Error, failure: http.Error) -> 
 
 @(private)
 h1_io_failure :: proc(error: Error) -> http.Error {
-	if error == .Timeout {
+	if is_timeout(error) {
 		return .Deadline_Failed
 	}
 

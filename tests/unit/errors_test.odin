@@ -27,10 +27,10 @@ budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 		mem.Allocator_Error.Mode_Not_Implemented,
 	)
 	testing.expect_value(t, budget_allocator_failure(budget.Allocator_Error.Invalid_Handle), General_Error.Invalid_Config)
-	testing.expect_value(t, budget_allocator_failure(.Unsupported_Mode), .Unsupported)
+	testing.expect_value(t, budget_allocator_failure(.Unsupported_Mode), .Unsupported_Operation)
 
-	testing.expect_value(t, protocol_failed(), net.Network_Error(net.Connection_Error.Protocol_Failed))
-	testing.expect_value(t, internal_fault(), net.Network_Error(net.Connection_Error.Invalid_Operation))
+	testing.expect_value(t, protocol_failed(), net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, internal_fault(), net.Connection_Error.Invalid_Operation)
 }
 
 // A make through a budget allocator fails with .Out_Of_Memory whether the

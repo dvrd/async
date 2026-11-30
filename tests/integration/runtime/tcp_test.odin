@@ -73,7 +73,7 @@ tcp_read_pending_resumes_and_done_closes_owned_socket :: proc(t: ^testing.T) {
 	n, recv_err := net.recv_tcp(client, buf[:])
 	testing.expect_value(t, recv_err, nil)
 	testing.expect_value(t, n, 0)
-	testing.expect_value(t, async.close(socket), async.General_Error.Closed)
+	testing.expect_value(t, async.close(socket), .Handle_Closed)
 }
 
 @(test)
@@ -103,7 +103,7 @@ shutdown_cancels_suspended_io_and_closes_it_before_cleanup :: proc(t: ^testing.T
 		},
 		on_done = proc(p: rawptr) {
 			v := cast(^State)p
-			v.closed_before_cleanup = async.close(v.socket) == async.General_Error.Closed
+			v.closed_before_cleanup = async.close(v.socket) == .Handle_Closed
 			intrinsics.atomic_store(&v.done, 1)
 		},
 	}
@@ -160,7 +160,7 @@ read_deadline_wakes_a_parked_worker :: proc(t: ^testing.T) {
 	v.deadline = async.deadline_after(&r, 20 * time.Millisecond)
 	async.wake(&r, &task)
 	testing.expect_value(t, async.run(&r), nil)
-	testing.expect_value(t, v.result, .Timeout)
+	testing.expect_value(t, v.result, .Deadline_Exceeded)
 }
 
 @(test)
@@ -230,7 +230,7 @@ stale_socket_handle_cannot_close_reused_slot_or_reinitialized_runtime :: proc(t:
 	fresh: async.Socket
 	fresh, err = async.adopt(&r, &task, peer2)
 	assert(err == nil)
-	testing.expect_value(t, async.close(old), async.General_Error.Closed)
+	testing.expect_value(t, async.close(old), .Handle_Closed)
 	_, err = async.bound_endpoint(fresh)
 	testing.expect_value(t, err, nil)
 	async.destroy(&r)
@@ -240,7 +240,7 @@ stale_socket_handle_cannot_close_reused_slot_or_reinitialized_runtime :: proc(t:
 	client3, peer3 := pair()
 	defer net.close(client3)
 	new_epoch, _ := async.adopt(&r, &task, peer3)
-	testing.expect_value(t, async.close(fresh), async.General_Error.Closed)
+	testing.expect_value(t, async.close(fresh), .Handle_Closed)
 	_, err = async.bound_endpoint(new_epoch)
 	testing.expect_value(t, err, nil)
 }
@@ -339,7 +339,7 @@ external_close_wakes_a_suspended_read_with_closed :: proc(t: ^testing.T) {
 	async.wait_idle(&r)
 	testing.expect_value(t, async.close(v.socket), nil)
 	async.wait_idle(&r)
-	testing.expect_value(t, v.result, async.General_Error.Closed)
+	testing.expect_value(t, v.result, .Handle_Closed)
 }
 
 @(test)
@@ -358,7 +358,7 @@ listen_failure_is_returned_without_disrupting_a_live_listener :: proc(t: ^testin
 	ep, err = async.bound_endpoint(first)
 	assert(err == nil)
 	_, err = async.listen(&r, &task, ep)
-	testing.expectf(t, (err.(net.Network_Error) or_else nil) != nil, "a network error: %v", err)
+	testing.expectf(t, async.is_network_error(async.error_from_runtime(err)), "a network error: %v", err)
 	_, err = async.bound_endpoint(first)
 	testing.expect_value(t, err, nil)
 }

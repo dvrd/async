@@ -337,7 +337,7 @@ WS_Output :: struct {
 }
 
 // The tunnel as the engine sees it. read and write return .Pending when
-// nothing moved, .Peer_Closed when the peer ended its side; any other error is
+// nothing moved, .EOF when the peer ended its side; any other error is
 // the tunnel's failure. finish ends this side gracefully (.Pending: retry);
 // abort abandons the tunnel; quiescent reports that no teardown is left;
 // arm_wake arms the waits for read, write and deadline and returns what the
@@ -499,7 +499,7 @@ ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
 }
 
 // Ends the session at once from the task's on_cancel: the tunnel is aborted,
-// on_close reports .Cancelled, and the result is on_cancel's. Over a Stream
+// on_close reports .Host_Cancelled, and the result is on_cancel's. Over a Stream
 // it is .Done once the Stream is quiescent; over an HTTP/2 client tunnel it is
 // h2_client_cancel's.
 ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
@@ -515,7 +515,7 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 	if !s._closed {
 		if s._close.reason == .None {
 			s._close.reason = .Cancelled
-			s._close.error = General_Error.Cancelled
+			s._close.error = .Host_Cancelled
 		}
 		if !s._aborted && s._phase != .Finished {
 			ws_abort(s)
@@ -549,7 +549,7 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 
 // Queues a message whole; it is written in frames of at most max_frame_bytes.
 // .Pending: the queue would pass max_output_bytes (on_writable tells when it
-// fell below). .Closed: the session is closing. .Capacity: a message above
+// fell below). .Handle_Closed: the session is closing. .Capacity: a message above
 // max_message_bytes, or one the session's budget refused. .Invalid_Config: a
 // text message that is not UTF-8. .Wrong_Phase before ws_session_bind.
 // payload is copied.
@@ -568,7 +568,7 @@ ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: 
 		return .Wrong_Phase
 	}
 	if s._phase > .Open || s._close_queued {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	if len(payload) > s._config.max_message_bytes {
 		return .Capacity
@@ -613,7 +613,7 @@ ws_session_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 		return General_Error.Invalid_Config
 	}
 	if s._phase > .Open || s._close_queued {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	s._ping_n = copy(s._ping[:], payload)
 	s._ping_pending = true
@@ -624,8 +624,8 @@ ws_session_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 
 // The next complete message in pull mode (WS_Events.on_message nil): .None
 // with the message in out; .Pending while none waits; once the session ended
-// and no message is left, how it ended (.Peer_Closed for the peer's Close,
-// .Closed for ws_session_close, the session's Error otherwise). The message borrows
+// and no message is left, how it ended (.EOF for the peer's Close,
+// .Handle_Closed for ws_session_close, the session's Error otherwise). The message borrows
 // the session until the next ws_session_message_next or ws_session_resume; reading
 // resumes after it is taken.
 ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
@@ -656,9 +656,9 @@ ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 }
 
 // How an ended session ended, as an Error: the Error it recorded, else the one
-// its WS_Close.reason names (.Peer_Closed, .Refused, a protocol failure,
-// .Capacity, .Timeout, .Cancelled), else .Closed (a local close). A session
-// that has not ended has no reason, so it answers .Closed: check
+// its WS_Close.reason names (.EOF, .Policy_Refused, a protocol failure,
+// .Capacity, .Deadline_Exceeded, .Host_Cancelled), else .Handle_Closed (a local close). A session
+// that has not ended has no reason, so it answers .Handle_Closed: check
 // ws_session_closed first.
 ws_session_end_error :: proc(s: ^WS_Session) -> Error {
 	if s._close.error != nil {
@@ -666,20 +666,20 @@ ws_session_end_error :: proc(s: ^WS_Session) -> Error {
 	}
 	#partial switch s._close.reason {
 	case .Peer_Close:
-		return General_Error.Peer_Closed
+		return .EOF
 	case .Refused:
-		return General_Error.Refused
+		return .Policy_Refused
 	case .Protocol_Error, .Invalid_Data:
 		return protocol_failed()
 	case .Too_Big:
 		return .Capacity
 	case .Timeout:
-		return .Timeout
+		return .Deadline_Exceeded
 	case .Cancelled:
-		return General_Error.Cancelled
+		return .Host_Cancelled
 	}
 
-	return General_Error.Closed
+	return .Handle_Closed
 }
 
 // Starts the close handshake: queued messages are written first, then a Close
@@ -948,13 +948,13 @@ ws_advance :: proc(s: ^WS_Session) -> bool {
 ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 	r := s._runtime
 	if s._write_deadline != {} && deadline_expired(r, s._write_deadline) {
-		ws_fail(s, .Timeout, .Timeout)
+		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
 	}
 	if s._phase == .Closing && deadline_expired(r, s._close_deadline) {
 		// The peer's Close did not come.
 		if s._close.error == nil {
-			s._close.error = .Timeout
+			s._close.error = .Deadline_Exceeded
 		}
 		ws_teardown_begin(s, true)
 		return true
@@ -968,7 +968,7 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 		s._frame_deadline, s._message_deadline = {}, {}
 		if s._close.error == nil {
 			// As the write and open timeouts do.
-			s._close.error = .Timeout
+			s._close.error = .Deadline_Exceeded
 		}
 		ws_protocol_close(s, 1001, .Timeout)
 		return true
@@ -1104,7 +1104,7 @@ ws_fill :: proc(s: ^WS_Session) -> bool {
 	case .Pending:
 		s._want_read = true
 		return false
-	case General_Error.Peer_Closed:
+	case .EOF:
 		s._read_end = true
 		ws_peer_gone(s)
 		return false
@@ -1122,7 +1122,7 @@ ws_peer_gone :: proc(s: ^WS_Session) {
 	}
 	if s._close.reason == .None {
 		s._close.reason = .Transport
-		s._close.error = General_Error.Peer_Closed
+		s._close.error = .EOF
 	}
 	ws_teardown_begin(s, false)
 }
@@ -1747,7 +1747,7 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 		return error
 	}
 	if state.closed {
-		return General_Error.Closed
+		return .Handle_Closed
 	}
 	d := state.driver
 	client := d.hooks.tunnel == h2_client_tunnel_changed
@@ -1813,7 +1813,7 @@ ws_tunnel_wake :: proc(s: ^WS_Session, deadline: Deadline) {
 @(private)
 ws_open_step :: proc(s: ^WS_Session) -> bool {
 	if deadline_expired(s._runtime, s._idle) {
-		ws_fail(s, .Timeout, .Timeout)
+		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
 	}
 	status: int
@@ -1826,7 +1826,7 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 			error = .Pending
 			if t._self != t {
 				// The tunnel closed before any answer.
-				error = t._error if t._error != nil else General_Error.Closed
+				error = t._error if t._error != nil else .Handle_Closed
 			}
 		}
 	} else {
@@ -1896,7 +1896,7 @@ ws_h2_server_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) 
 ws_h2_client_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
 	c := ws_h2_client(s)
 	if c == nil {
-		ws_fail(s, .Transport, General_Error.Closed)
+		ws_fail(s, .Transport, .Handle_Closed)
 		return .Yield
 	}
 	yield := false
@@ -2505,7 +2505,7 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 // (upgrade_response_headers_validate). It drives the Stream itself. .Pending:
 // call ws_dial_wait and return what it says. .None: out is a client session
 // bound to the Stream, with the bytes that followed the 101; step it from now
-// on. A refusal (an answer other than 101) is .Refused, a 101 with wrong
+// on. A refusal (an answer other than 101) is .Policy_Refused, a 101 with wrong
 // handshake fields {.Network_Error, Protocol_Failed}; ws_dial_failure says
 // why, the dial's TLS failure included.
 ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
@@ -2570,7 +2570,7 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 		// An answer other than 101 is the server's refusal; a 101 with wrong
 		// fields is invalid peer data.
 		if response.status != 101 {
-			return ws_dial_fail(d, General_Error.Refused)
+			return ws_dial_fail(d, .Policy_Refused)
 		}
 		return ws_dial_fail(d, protocol_failed())
 	}
@@ -2578,7 +2578,7 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 	if !ok {
 		// A 101 ends its exchange at once, so the Stream is always handed
 		// over; an exchange that does not is a fault here, not the peer's.
-		return ws_dial_fail(d, net.Network_Error(net.Connection_Error.Invalid_Operation))
+		return ws_dial_fail(d, net.Connection_Error.Invalid_Operation)
 	}
 	if begun := ws_session_init(out, .Client, d._session_config); begun != nil {
 		return ws_dial_fail(d, begun)
@@ -2615,7 +2615,7 @@ ws_dial_wait :: proc(d: ^WS_Dial) -> Error {
 // Why the upgrade failed, its most specific cause: the handshake field that
 // was wrong (WS_Upgrade_Error), the exchange's body decoder's or HTTP failure,
 // the dial's TLS failure (a certificate, an alert, a refused configuration),
-// else the Error ws_dial_finish returns (.Refused for an answer other than 101,
+// else the Error ws_dial_finish returns (.Policy_Refused for an answer other than 101,
 // whose status is ws_dial_status). nil while it has not failed; valid until
 // ws_dial_destroy, after a failed ws_dial_begin too.
 ws_dial_failure :: proc(d: ^WS_Dial) -> Error {
@@ -2699,7 +2699,7 @@ ws_close_error :: proc(s: ^WS_Session, error: Error) {
 // then s is initialised and bound as a client session. .Pending: the server's
 // SETTINGS have not arrived; call again in a later resume (s stays
 // initialised). The response head is checked in ws_session_resume: a refusal
-// ends the session with WS_Close.reason .Refused and its status. Destroy x
+// ends the session with WS_Close.reason .Policy_Refused and its status. Destroy x
 // after ws_session_destroy.
 ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Session_Config) -> Error {
 	if c == nil || x == nil || s == nil {
@@ -2768,7 +2768,7 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 // the running task, dialing as dial says (its deadline bounds the open). s is
 // initialised and bound as a client session attached to t. From then on the
 // task returns ws_session_resume from every resume: the response head is
-// checked there, and a refusal ends the session as .Refused with its status.
+// checked there, and a refusal ends the session as .Policy_Refused with its status.
 // The tunnel frees itself once closed; destroy s after ws_session_resume
 // returned .Done.
 ws_connect_h3 :: proc(

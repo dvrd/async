@@ -393,7 +393,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			switch p.mode {
 			case .Endless:
 				if time.tick_since(c.began) > CC_SEND_LIMIT {
-					return cc_conn_end(c, .Timeout)
+					return cc_conn_end(c, .Deadline_Exceeded)
 				}
 				c.out, c.out_at = p.block[:], 0
 			case .Trickle:
@@ -401,7 +401,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					c.writes_after_end += 1
 				}
 				if time.tick_since(c.began) > CC_SEND_LIMIT {
-					return cc_conn_end(c, .Timeout)
+					return cc_conn_end(c, .Deadline_Exceeded)
 				}
 				if c.next == {} {
 					c.next = async.deadline_after(p.r, 20 * time.Millisecond)
@@ -416,7 +416,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					_, error := async.stream_read(&c.stream, c.input[:], {})
 					switch error {
 					case nil, .Pending:
-					case async.General_Error.Peer_Closed:
+					case .EOF:
 						c.read_end = true
 					case:
 						return cc_conn_end(c, error)
@@ -443,7 +443,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					continue
 				case .Pending:
 					return cc_conn_wait(c, true, false)
-				case async.General_Error.Peer_Closed:
+				case .EOF:
 					c.clean = true
 				case:
 					c.failure, c.failed = error, true
@@ -677,7 +677,7 @@ cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
 			continue
 		case .Pending:
 			return false
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 			// The answer's end: the connection goes back to the client.
 			async.client_exchange_destroy(&j.warm_x)
 			j.warmed = true
@@ -723,7 +723,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 			continue
 		case .Pending:
 			return
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 			j.early = true
 			continue
 		}
@@ -737,7 +737,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 			j.finished = true
 		case .Pending:
 			return
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 			j.early = true
 		case:
 			cc_end(j, error)
@@ -768,7 +768,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 	for {
 		if j.cancel_after > 0 && j.received >= j.cancel_after {
 			async.client_exchange_cancel(&j.x)
-			cc_end(j, async.General_Error.Cancelled)
+			cc_end(j, .Host_Cancelled)
 			return
 		}
 		n, error := async.client_exchange_read(&j.x, buffer[:])
@@ -778,7 +778,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 			continue
 		case .Pending:
 			return
-		case async.General_Error.Peer_Closed:
+		case .EOF:
 			cc_end(j, {})
 		case:
 			cc_end(j, error)
@@ -845,13 +845,13 @@ client_cancel_aborts_the_connection :: proc(t: ^testing.T) {
 		cc_scenario(t, peer, run, .Endless, secure, jobs[:])
 		j := &jobs[0]
 		c := &peer.conns[0]
-		testing.expectf(t, j.error == async.General_Error.Cancelled && j.status == 200, "%s: %v %d", name, j.error, j.status)
+		testing.expectf(t, j.error == .Host_Cancelled && j.status == 200, "%s: %v %d", name, j.error, j.status)
 		testing.expectf(t, j.received >= 64 * 1024, "%s: %d body bytes before the cancel", name, j.received)
 		testing.expectf(t, peer.accepted == 1, "%s: %d connections", name, peer.accepted)
 		if peer.accepted == 1 && j.done {
 			seen := time.tick_diff(j.ended, c.ended)
 			log.infof("%s: the server's writes failed %v after the cancel (%v; %d bytes sent); the shutdown ended %v after it", name, seen, c.failure, c.sent, time.tick_diff(j.ended, run.finished_at))
-			testing.expectf(t, c.failed && c.failure != .Timeout, "%s: the server's writes failed: %v", name, c.failure)
+			testing.expectf(t, c.failed && c.failure != .Deadline_Exceeded, "%s: the server's writes failed: %v", name, c.failure)
 			testing.expectf(t, seen < CC_PROMPT, "%s: the server saw the connection end %v after the cancel", name, seen)
 			testing.expectf(t, time.tick_diff(j.ended, run.finished_at) < CC_PROMPT, "%s: the client shut down %v after the cancel", name, time.tick_diff(j.ended, run.finished_at))
 		}
@@ -888,7 +888,7 @@ client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 		// request opened.
 		testing.expectf(t, peer.accepted == count, "%s: %d connections for %d requests", name, peer.accepted, count)
 		for &j, i in jobs[:count] {
-			testing.expectf(t, j.error == .Timeout, "%s request %d: %v", name, i, j.error)
+			testing.expectf(t, j.error == .Deadline_Exceeded, "%s request %d: %v", name, i, j.error)
 			testing.expectf(t, j.head, "%s request %d: its deadline fired before the head, %v after it began", name, i, time.tick_diff(j.began, j.ended))
 			// The connection that served the request, and only one.
 			c: ^CC_Conn
@@ -902,7 +902,7 @@ client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 			testing.expectf(t, found == 1, "%s request %d: %d connections of its attempt %d (%d in all)", name, i, found, j.attempt, peer.accepted)
 			if c != nil {
 				log.infof("%s request %d (attempt %d): the server saw the connection end %v after the timeout (%v); %d writes after the client's end", name, i, j.attempt, time.tick_diff(j.ended, c.ended), c.failure, c.writes_after_end)
-				testing.expectf(t, c.failed && c.failure != .Timeout, "%s request %d: the server's writes failed: %v", name, i, c.failure)
+				testing.expectf(t, c.failed && c.failure != .Deadline_Exceeded, "%s request %d: the server's writes failed: %v", name, i, c.failure)
 				testing.expectf(t, c.writes_after_end <= 1, "%s request %d: %d of the server's writes succeeded after it read the client's end", name, i, c.writes_after_end)
 			}
 		}
@@ -1016,7 +1016,7 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 			testing.expectf(t, j.head && took < CC_EARLY_SCALE * time.Second, "%s: the answer came after %v", name, took)
 			// The client waits for the answer instead of yielding in a loop.
 			testing.expectf(t, j.wrong_phase < 100, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
-			testing.expectf(t, j.late_write == async.General_Error.Peer_Closed, "%s: a write after the early answer: %v", name, j.late_write)
+			testing.expectf(t, j.late_write == .EOF, "%s: a write after the early answer: %v", name, j.late_write)
 			testing.expectf(t, peer.accepted == 1 && !peer.conns[0].failed, "%s: the server's answer failed: %v", name, peer.conns[0].failure)
 			free(run, runtime.heap_allocator())
 			free(peer, runtime.heap_allocator())
@@ -1065,7 +1065,7 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 			j := &jobs[0]
 			took := time.tick_diff(j.began, j.ended)
 			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure, took, j.sent, j.wrong_phase, run.resumes)
-			testing.expectf(t, !j.head && j.error != nil && j.error != .Timeout, "%s: %v", name, j.error)
+			testing.expectf(t, !j.head && j.error != nil && j.error != .Deadline_Exceeded, "%s: %v", name, j.error)
 			testing.expectf(t, j.done && took < CC_EARLY_SCALE * time.Second, "%s: the failure came after %v", name, took)
 			testing.expectf(t, j.wrong_phase < 10, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, run.resumes < 100, "%s: %d resumes", name, run.resumes)

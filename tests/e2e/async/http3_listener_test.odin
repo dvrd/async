@@ -314,7 +314,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 					append(&q.body, ..buffer[:n])
 					continue
 				}
-				if error != async.General_Error.Peer_Closed {
+				if error != .EOF {
 					return .Done
 				}
 				break
@@ -572,7 +572,7 @@ h3e_tunnel_echo :: proc(q: ^H3E_Req, seen: ^H3E_Tunnel_Seen) {
 			q.out_len = 5 + copy(q.out[5:], buffer[:n])
 			continue
 		}
-		if error == async.General_Error.Peer_Closed && !q.finished {
+		if error == .EOF && !q.finished {
 			if async.h3_tunnel_finish(&q.tunnel) == nil {
 				q.finished = true
 				seen.finished = true
@@ -602,7 +602,7 @@ h3e_bulk_step :: proc(t: ^async.H3_Server_Tunnel, user: rawptr) -> async.Resume_
 			q.bulk_len = n
 			continue
 		}
-		if error == async.General_Error.Peer_Closed && !q.finished {
+		if error == .EOF && !q.finished {
 			if async.h3_tunnel_finish(t) == nil {
 				q.finished = true
 				app.bulk_finished = true

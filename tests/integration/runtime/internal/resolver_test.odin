@@ -60,7 +60,7 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 			assert(bound_error == nil && bound.port != 0)
 			old := s.q._socket
 			assert(close_dns(&s.q).status == .Cancelled)
-			assert(close(old) == General_Error.Closed)
+			assert(close(old) == .Handle_Closed)
 			context = original
 			// Another test may already hold the descriptor number: only the socket bound here must be gone.
 			reused, cause := net.bound_endpoint(fd)
