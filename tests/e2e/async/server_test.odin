@@ -420,7 +420,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		if q.route == .Ws {
 			policy.origin = proc(origin: string, user: rawptr) -> bool {return true}
 		}
-		config := async.WS_Config {
+		config := async.WS_Session_Config {
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},

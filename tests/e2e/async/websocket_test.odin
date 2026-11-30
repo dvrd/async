@@ -189,7 +189,7 @@ WSE_Site :: struct {
 	port:     int,
 	conns:    [WSE_MAX_CONNECTIONS]^WSE_Conn,
 	accepted: int,
-	config:   async.WS_Config,
+	config:   async.WS_Session_Config,
 	stopped:  sync.Sema,
 }
 
@@ -216,7 +216,7 @@ WSE_Conn :: struct {
 	finished: sync.Sema,
 }
 
-wse_site_start :: proc(t: ^testing.T, site: ^WSE_Site, r: ^async.Runtime, config: async.WS_Config) -> bool {
+wse_site_start :: proc(t: ^testing.T, site: ^WSE_Site, r: ^async.Runtime, config: async.WS_Session_Config) -> bool {
 	site.r = r
 	site.config = config
 	site.task = {
@@ -782,7 +782,7 @@ WSE_H2_Server :: struct {
 	socket:  async.Socket,
 	stream:  async.Stream,
 	server:  async.H2_Server,
-	config:  async.WS_Config,
+	config:  async.WS_Session_Config,
 	begun:   bool,
 	serving: bool,
 	seen:    WSE_Seen,
@@ -867,7 +867,7 @@ WSE_H2_Client :: struct {
 	task:         async.Task,
 	r:            ^async.Runtime,
 	port:         int,
-	config:       async.WS_Config,
+	config:       async.WS_Session_Config,
 	script:       bool,
 	stream:       async.Stream,
 	client:       async.H2_Client,
@@ -1265,7 +1265,7 @@ WSE_H3_Server :: struct {
 	task:        async.Task,
 	listener:    async.H3_Listener,
 	store:       ^async.Credential_Store,
-	config:      async.WS_Config,
+	config:      async.WS_Session_Config,
 	port:        int,
 	begun:       bool,
 	begin_error: async.Error,
@@ -1352,7 +1352,7 @@ WSE_H3_Client :: struct {
 	pool:     ^async.H3_Pool,
 	roots:    ^async.Root_Pool,
 	port:     int,
-	config:   async.WS_Config,
+	config:   async.WS_Session_Config,
 	script:   bool,
 	size:     int,
 	tunnel:   async.H3_Client_Tunnel,
@@ -1500,18 +1500,18 @@ ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// ws_config_resolve, WS_MAX_TIMEOUT and ws_session_end_error are public: a consumer
+// ws_session_config_resolve, WS_MAX_TIMEOUT and ws_session_end_error are public: a consumer
 // validates its own configuration and turns an ended session into an Error.
 @(test)
 ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
-	config, valid := async.ws_config_resolve({})
+	config, valid := async.ws_session_config_resolve({})
 	testing.expect(t, valid)
 	testing.expect_value(t, config.idle_timeout, async.WS_DEFAULT_IDLE_TIMEOUT)
 	testing.expect_value(t, config.ping_interval, async.WS_DEFAULT_IDLE_TIMEOUT / 2)
 
-	_, at_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT})
+	_, at_limit := async.ws_session_config_resolve({close_timeout = async.WS_MAX_TIMEOUT})
 	testing.expect(t, at_limit)
-	_, over_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT + time.Second})
+	_, over_limit := async.ws_session_config_resolve({close_timeout = async.WS_MAX_TIMEOUT + time.Second})
 	testing.expect(t, !over_limit)
 
 	s: async.WS_Session

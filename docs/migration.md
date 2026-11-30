@@ -20,6 +20,9 @@ The rest of plan 035's prefix rule (`docs/naming.md`): a proc's prefix names the
 | `server_websocket_accept` | `ws_accept` | takes `^Server_Request`, not `^Server`; the unified form of `ws_accept_h1`, `ws_accept_h2`, `ws_accept_h3` | |
 | `deferred_complete` | `deferred_producer_complete` | takes `^Deferred_Producer`, as `deferred_producer_release` | |
 | `H1_Server_Connection` | `H1_Server` | every `h1_server_*` proc takes it, as `h2_server_*` takes `H2_Server` | |
+| `WS_Config` | `WS_Session_Config` | a config type is named after its handle (`WS_Session`) | surf src/websocket.odin:224; Saba tests/e2e/http2_websocket/client/client.odin:365, tests/e2e/http3/websocket_client/client.odin:260, 418 |
+| `ws_config_resolve` | `ws_session_config_resolve` | follows its type | |
+| `H1_Client_Config` | `H1_Exchange_Config` | a config type is named after its handle: it configures one `H1_Exchange` (there is no `H1_Client`) | |
 | `H1_Request` field order | `version` moves after `content_length`, before `expects_continue` | the field order of docs/naming.md, as `H2_Request` and `H3_Request` | |
 
 Kept, with the rule written down: `h1_response_min_rate`, `h2_response_min_rate` and `h3_response_min_rate` set the response being answered (`hN_response_*`, as the unified server's `response_min_rate`).

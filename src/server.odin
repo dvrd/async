@@ -1238,7 +1238,7 @@ ws_accept :: proc(
 	w: ^Server_Response,
 	policy: WS_Accept_Policy,
 	out: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> Error {
 	if r == nil || w == nil || out == nil || r != &w._request {
 		return {kind = .Invalid_Config}

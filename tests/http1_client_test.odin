@@ -32,7 +32,7 @@ Client :: struct {
 	content_length: i64,
 	body:           []u8,
 	body_sent:      int,
-	config:         H1_Client_Config,
+	config:         H1_Exchange_Config,
 	// Cancel the exchange once its head arrived, then try to read the body.
 	cancel_at_head: bool,
 	// Writes at most chunk bytes per h1_exchange_write (zero: all that is
@@ -453,7 +453,7 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_informational, H1_DEFAULT_INFORMATIONAL)
 	testing.expect(t, resolved.decode == {.Gzip})
-	for config in ([]H1_Client_Config {
+	for config in ([]H1_Exchange_Config {
 			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
 			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},

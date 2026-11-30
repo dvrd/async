@@ -130,7 +130,7 @@ I/O procs to do so; before it they asked the caller to drive first.
 8. Optional parameters (`deadline: Deadline = {}`, `content_length: i64 = -1`).
 
 A per-exchange deadline lives in the per-call config when the begin takes one
-(`H1_Client_Config.deadline`, H3's `Dial_Config.deadline`, which also bounds
+(`H1_Exchange_Config.deadline`, H3's `Dial_Config.deadline`, which also bounds
 DNS and the handshake); otherwise it is the last parameter. `content_length`
 comes right after the request in every exchange begin; it defaults to -1
 only where -1 (unknown length) is supported (HTTP/2, the unified client).
@@ -180,6 +180,7 @@ capsule's and its own upstream client's).
 | `h1_request_check` | `h1_exchange_check` | src/http1_client.odin, tests/http1_client_test.odin, docs/migration.md | — |
 | `h1_server_take_upgrade` | `h1_server_detach` | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/http1_server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/websocket_test.odin, docs/migration.md | — |
 | `H1_Server_Connection` *(later)* | `H1_Server` (one connection, as `H2_Server`; `h1_server_*` names it, and `H1_Server_Config`, `H1_Server_Stats` already did) | src/http1_server.odin, src/server.odin, src/websocket.odin, tests/http1_server_test.odin, tests/server_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/http1_rate_test.odin, tests/e2e/async/websocket_test.odin, docs/architecture.md, docs/errors.md | — |
+| `H1_Client_Config` *(later)* | `H1_Exchange_Config` (it configures one `H1_Exchange`; there is no `H1_Client`) | src/http1_client.odin, src/client.odin, src/websocket.odin, tests/http1_client_test.odin, docs/configs.md | — |
 
 Plan 035 left `H1_Request.version` among the pseudo-header fields; a later
 change moved it after `content_length`, with the protocol's own fields. Every
@@ -246,6 +247,7 @@ tests/e2e/async/websocket_test.odin, docs/migration.md).
 | `ws_message_send` *(later)* | `ws_session_message_send` | src/websocket.odin, tests/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, examples/websocket/main.odin, README.md, docs/errors.md | surf src/websocket.odin:972; Saba tests/e2e/http2_websocket/client/client.odin:445, tests/e2e/http3/websocket_client/client.odin:386 |
 | `ws_message_next` *(later)* | `ws_session_message_next` | src/websocket.odin, tests/websocket_test.odin, docs/errors.md | surf src/websocket.odin:948 (and a comment at 1036) |
 | `ws_end_error` *(later)* | `ws_session_end_error` | src/websocket.odin, src/server.odin, tests/e2e/async/websocket_test.odin | — |
+| `WS_Config` *(later)* | `WS_Session_Config` (a config type is named after its handle), and `ws_config_resolve` → `ws_session_config_resolve` | src/websocket.odin, src/server.odin, tests/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/configs.md | surf src/websocket.odin:224; Saba tests/e2e/http2_websocket/client/client.odin:365, tests/e2e/http3/websocket_client/client.odin:260, 418 |
 
 `ws_session_init` keeps its name (a passive value: `*_init`). Plan 035 kept
 `ws_close` because it sends a Close frame; that justified the verb (`*_close`
@@ -297,7 +299,7 @@ Kept: `body_encoder_init`, `body_decoder_init` and `h3_pool_init` (passive:
 | `H1_Failure` | **Add** (see the shape change above). | One failure shape per protocol. |
 | One `*_exchange_sent` shape | **Add** (see above). The byte count goes: src/client.odin reads only `bytes > 0`, surf does not call it, and the one unit test that checks the exact count (tests/http1_client_test.odin) checks `on_wire` instead. | One retry rule for every protocol. |
 | `h1_server_shutdown(c, deadline)` | **Add** (owner's decision, against the draft's drop). The first call's deadline stands (instant and epoch, as `h2_server_shutdown`); every wait the connection arms ends by it, and once it passed with a request still open the connection aborts the way `h1_server_cancel` does. Zero: no deadline, the request's own timeouts bound the drain. | One `*_shutdown(handle, deadline)` shape. |
-| Moving `H1_Client_Config.deadline` to a parameter | **Drop.** `H1_Client_Config` is per exchange, and it is embedded in `Client_Config.http1` and `WS_Dial_Config.exchange`; moving it would add a deadline to `WS_Dial_Config` for no caller's benefit. The parameter-order rule states where the deadline lives. | — |
+| Moving `H1_Exchange_Config.deadline` to a parameter | **Drop.** `H1_Exchange_Config` is per exchange, and it is embedded in `Client_Config.http1` and `WS_Dial_Config.exchange`; moving it would add a deadline to `WS_Dial_Config` for no caller's benefit. The parameter-order rule states where the deadline lives. | — |
 | `h3_listener_stats` | **Drop.** `h3_listener_open_requests` answers what callers ask; the stats of each protocol count different things. | — |
 | `h3_listener_error` → `h3_listener_failure` | **Drop.** It returns the `Error` itself, not the detail behind one, which is what every `*_failure` returns. Plan 036 later made the rename: `h3_listener_failure` returns an `H3_Failure` ([errors.md](errors.md)). | — |
 

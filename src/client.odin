@@ -82,7 +82,7 @@ Client_Config :: struct {
 	// Each HTTP/1.1 exchange's settings. deadline is the request's
 	// (client_exchange_begin) and must be left zero (.Invalid_Config
 	// otherwise).
-	http1:           H1_Client_Config,
+	http1:           H1_Exchange_Config,
 	// The HTTP/2 connection's settings. A zero allocator is allocator.
 	http2:           H2_Client_Config,
 	// The pool HTTP/3 exchanges run on. Required with .H3; borrowed, and may

@@ -32,22 +32,22 @@ import budget "budget"
 import http "http"
 import websocket "websocket"
 
-// Defaults and bounds of WS_Config (as Saba's).
+// Defaults and bounds of WS_Session_Config (as Saba's).
 WS_DEFAULT_FRAME_BYTES :: 64 * mem.Kilobyte
 WS_DEFAULT_MESSAGE_BYTES :: 1 * mem.Megabyte
 WS_MAX_MESSAGE_BYTES :: 64 * mem.Megabyte
 WS_DEFAULT_OUTPUT_BYTES :: WS_DEFAULT_MESSAGE_BYTES
 WS_DEFAULT_FRAGMENTS :: 1024
-// The timeouts of WS_Config, as Saba's config_normalize sets them.
+// The timeouts of WS_Session_Config, as Saba's config_normalize sets them.
 WS_DEFAULT_IDLE_TIMEOUT :: 60 * time.Second
 WS_DEFAULT_FRAME_TIMEOUT :: 5 * time.Second
 WS_DEFAULT_MESSAGE_TIMEOUT :: 30 * time.Second
 WS_DEFAULT_WRITE_TIMEOUT :: 5 * time.Second
 WS_DEFAULT_CLOSE_TIMEOUT :: time.Second
-// WS_Config.ping_interval that sends no Ping.
+// WS_Session_Config.ping_interval that sends no Ping.
 WS_PING_OFF :: time.Duration(-1)
 
-// The longest timeout or ping interval a WS_Config may name: ws_config_resolve
+// The longest timeout or ping interval a WS_Session_Config may name: ws_session_config_resolve
 // refuses a larger one.
 WS_MAX_TIMEOUT :: 24 * time.Hour
 // Bytes read from the tunnel at a time.
@@ -149,7 +149,7 @@ WS_Events :: struct {
 
 // Settings of one session; zero values select the defaults named, as Saba's
 // config normalisation does.
-WS_Config :: struct {
+WS_Session_Config :: struct {
 	// One received frame's payload and one whole message, each at most
 	// WS_MAX_MESSAGE_BYTES. Above either the session closes with 1009.
 	// max_frame_bytes also bounds the frames this side writes. Zero is
@@ -202,7 +202,7 @@ WS_Stats :: struct {
 WS_Session :: struct {
 	_self:             ^WS_Session,
 	_runtime:          ^Runtime,
-	_config:           WS_Config,
+	_config:           WS_Session_Config,
 	_role:             WS_Role,
 	_allocator:        mem.Allocator,
 	_binding:          budget.Binding,
@@ -349,14 +349,14 @@ WS_Ops :: struct {
 
 // Prepares s for role with config; ws_session_bind gives it a tunnel. The
 // ws_accept_ and ws_connect_ calls make this call themselves.
-ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Error {
+ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config) -> Error {
 	if s == nil {
 		return {kind = .Invalid_Config}
 	}
 	if s._self == s {
 		return {kind = .Already_Initialized}
 	}
-	resolved, valid := ws_config_resolve(config)
+	resolved, valid := ws_session_config_resolve(config)
 	if !valid {
 		return {kind = .Invalid_Config}
 	}
@@ -793,7 +793,7 @@ ws_session_valid :: proc(s: ^WS_Session) -> bool {
 // positive and at most WS_MAX_TIMEOUT, ping_interval WS_PING_OFF or in
 // [0, WS_MAX_TIMEOUT]. ws_connect_*, ws_dial_* and ws_accept_* run it
 // themselves; call it to validate a configuration early.
-ws_config_resolve :: proc(config: WS_Config) -> (WS_Config, bool) {
+ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Config, bool) {
 	result := config
 	if result.max_frame_bytes == 0 {
 		result.max_frame_bytes = WS_DEFAULT_FRAME_BYTES
@@ -2098,7 +2098,7 @@ ws_accept_h1 :: proc(
 	request: ^H1_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> (
 	WS_Refusal,
 	Error,
@@ -2145,7 +2145,7 @@ ws_accept_h2 :: proc(
 	request: ^H2_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> (
 	WS_Refusal,
 	Error,
@@ -2212,7 +2212,7 @@ ws_accept_h3 :: proc(
 	request: ^H3_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> (
 	WS_Refusal,
 	Error,
@@ -2331,9 +2331,9 @@ WS_Dial_Config :: struct {
 	dial:     Maybe(Dial_Config),
 	options:  WS_Client_Options,
 	// The upgrade request's exchange.
-	exchange: H1_Client_Config,
+	exchange: H1_Exchange_Config,
 	// The session's settings.
-	session:  WS_Config,
+	session:  WS_Session_Config,
 }
 
 // An HTTP/1.1 client upgrade in progress. Never copy or move it between
@@ -2344,8 +2344,8 @@ WS_Dial :: struct {
 	_stream:   ^Stream,
 	// What the dial keeps of its configuration: options are copied into
 	// _storage.
-	_exchange_config: H1_Client_Config,
-	_session_config:  WS_Config,
+	_exchange_config: H1_Exchange_Config,
+	_session_config:  WS_Session_Config,
 	_exchange: H1_Exchange,
 	_key:      [16]u8,
 	// The URL, the origin, the offer, the encoded key and the joined offer.
@@ -2678,7 +2678,7 @@ ws_close_error :: proc(s: ^WS_Session, error: Error) {
 // initialised). The response head is checked in ws_session_resume: a refusal
 // ends the session with WS_Close.reason .Refused and its status. Destroy x
 // after ws_session_destroy.
-ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error {
+ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Session_Config) -> Error {
 	if c == nil || x == nil || s == nil {
 		return {kind = .Invalid_Config}
 	}
@@ -2755,7 +2755,7 @@ ws_connect_h3 :: proc(
 	options: WS_Client_Options,
 	dial: Dial_Config,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> Error {
 	if p == nil || t == nil || task == nil || s == nil {
 		return {kind = .Invalid_Config}

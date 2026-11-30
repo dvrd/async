@@ -30,7 +30,7 @@ import v1 "http/v1"
 H1_DEFAULT_INFORMATIONAL :: 7
 
 // Settings of one exchange. Zero values select the defaults named.
-H1_Client_Config :: struct {
+H1_Exchange_Config :: struct {
 	// Charges the exchange's buffers and its body decoder. Zero is unmanaged.
 	scope:                   Budget_Scope,
 	// The response head, 1xx heads each, at most HTTP_MAX_HEADER_SIZE. Zero is
@@ -92,7 +92,7 @@ H1_Exchange :: struct {
 	_runtime:           ^Runtime,
 	_task:              ^Task,
 	_stream:            ^Stream,
-	_config:            H1_Client_Config,
+	_config:            H1_Exchange_Config,
 	_allocator:         mem.Allocator,
 	_binding:           budget.Binding,
 	_method:            http.Method,
@@ -201,7 +201,7 @@ h1_exchange_begin :: proc(
 	stream: ^Stream,
 	request: ^http.Request,
 	content_length: i64,
-	config: H1_Client_Config,
+	config: H1_Exchange_Config,
 ) -> Error {
 	if x == nil || task == nil || task.runtime == nil || request == nil {
 		return {kind = .Invalid_Config}
@@ -904,7 +904,7 @@ h1_exchange_valid :: proc(x: ^H1_Exchange) -> bool {
 }
 
 @(private)
-h1_client_config :: proc(r: ^Runtime, config: H1_Client_Config) -> (H1_Client_Config, bool) {
+h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchange_Config, bool) {
 	result := config
 	if result.max_head_bytes == 0 {
 		result.max_head_bytes = http.MAX_HEADER_SIZE

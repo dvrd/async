@@ -108,7 +108,7 @@ ws_memory_free :: proc(m: ^WS_Memory) {
 }
 
 // A session of role over m, bound to a runtime that only keeps time.
-ws_memory_session :: proc(t: ^testing.T, s: ^WS_Session, r: ^Runtime, m: ^WS_Memory, role: WS_Role, config: WS_Config) {
+ws_memory_session :: proc(t: ^testing.T, s: ^WS_Session, r: ^Runtime, m: ^WS_Memory, role: WS_Role, config: WS_Session_Config) {
 	config := config
 	if config.events == {} {
 		config.events = ws_memory_events(m)
@@ -147,7 +147,7 @@ ws_test_runtime :: proc(t: ^testing.T, r: ^Runtime) {
 
 @(test)
 ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
-	config, valid := ws_config_resolve({})
+	config, valid := ws_session_config_resolve({})
 	testing.expect(t, valid)
 	testing.expect_value(t, config.max_frame_bytes, WS_DEFAULT_FRAME_BYTES)
 	testing.expect_value(t, config.max_message_bytes, WS_DEFAULT_MESSAGE_BYTES)
@@ -161,7 +161,7 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.ping_interval, 30 * time.Second)
 	testing.expect(t, config.allocator.procedure != nil)
 
-	for broken in ([]WS_Config {
+	for broken in ([]WS_Session_Config {
 			{max_frame_bytes = WS_MAX_MESSAGE_BYTES + 1},
 			{max_message_bytes = -1},
 			{max_output_bytes = WS_MAX_MESSAGE_BYTES + 1},
@@ -170,10 +170,10 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{close_timeout = 25 * time.Hour},
 			{ping_interval = 25 * time.Hour},
 		}) {
-		_, ok := ws_config_resolve(broken)
+		_, ok := ws_session_config_resolve(broken)
 		testing.expectf(t, !ok, "%v is invalid", broken)
 	}
-	disabled, ok := ws_config_resolve({ping_interval = -1})
+	disabled, ok := ws_session_config_resolve({ping_interval = -1})
 	testing.expect(t, ok && disabled.ping_interval < 0)
 }
 
@@ -370,7 +370,7 @@ ws_session_oversize_closes_1009 :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	payload: [40]u8
 	cases := []struct {
-		config: WS_Config,
+		config: WS_Session_Config,
 		frames: int,
 	}{{{max_message_bytes = 16}, 1}, {{max_frame_bytes = 16}, 1}, {{max_fragments = 2}, 3}}
 	for c, i in cases {
@@ -665,9 +665,9 @@ ws_dial_finish_checks_the_detach :: proc(t: ^testing.T) {
 // A negative ping_interval other than WS_PING_OFF is refused.
 @(test)
 ws_config_refuses_other_negative_ping_intervals :: proc(t: ^testing.T) {
-	_, ok := ws_config_resolve({ping_interval = -2 * time.Second})
+	_, ok := ws_session_config_resolve({ping_interval = -2 * time.Second})
 	testing.expect(t, !ok, "a negative interval that is not WS_PING_OFF")
-	off, off_ok := ws_config_resolve({ping_interval = time.Duration(-1)})
+	off, off_ok := ws_session_config_resolve({ping_interval = time.Duration(-1)})
 	testing.expect(t, off_ok && off.ping_interval == time.Duration(-1))
 }
 

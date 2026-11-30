@@ -17,14 +17,14 @@ structs and one private one:
 | `Accept_TLS_Config` | src/accept.odin:14 | `accept_tls_begin` |
 | `Body_Encoder_Config` | src/coding.odin:76 | `body_encoder_init` |
 | `Body_Decoder_Config` | src/coding.odin:302 | `body_decoder_init` |
-| `H1_Client_Config` | src/http1_client.odin:36 | `h1_exchange_begin` |
+| `H1_Exchange_Config` | src/http1_client.odin:36 | `h1_exchange_begin` |
 | `H1_Server_Config` | src/http1_server.odin:55 | `h1_server_begin` |
 | `H2_Client_Config` | src/http2_client.odin:76 | `h2_client_begin` |
 | `H2_Server_Config` | src/http2_server.odin:79 | `h2_server_begin` |
 | `H2_Driver_Config` | src/http2_server.odin:894 | `@(private)`, filled from the two above; not public surface, these rules do not apply to it |
 | `H3_Listener_Config` | src/http3.odin:56 | `h3_listener_begin` |
 | `H3_Pool_Config` | src/http3_client.odin:40 | `h3_pool_init` |
-| `WS_Config` | src/websocket.odin:146 | `ws_session_init` |
+| `WS_Session_Config` | src/websocket.odin:146 | `ws_session_init` |
 | `WS_Dial_Config` | src/websocket.odin:2289 | `ws_dial_begin` |
 | `Server_Config` | src/server.odin:47 | `server_begin` |
 | `Client_Config` | src/client.odin:51 | `client_begin` |
@@ -98,7 +98,7 @@ created on one task and stepped from an offload worker.
 `<PREFIX>_DEFAULT_<WHAT>` (as `H1_DEFAULT_TIMEOUT`, `CLIENT_DEFAULT_DIAL_TIMEOUT`
 already are), so a caller can compute with it. Literal defaults in resolve
 procs (`5 * time.Second` in `h2_server_config_resolve`, `60 * time.Second` in
-`ws_config_resolve`, ...) move to constants. A sentinel that turns a bound off
+`ws_session_config_resolve`, ...) move to constants. A sentinel that turns a bound off
 is a named constant of the field's type (`WS_PING_OFF :: time.Duration(-1)`);
 any other negative value is `.Invalid_Config`.
 
@@ -128,7 +128,7 @@ Today three meanings exist:
 | `H1_Server_Config` | the server's scope (parent) | connection child with `connection_limits`; per request an operation child with `request_limits` (src/http1_server.odin:286, 795) |
 | `H2_Server_Config` | the connection's scope, created by the caller (src/server.odin:1400 creates it for the unified server) | per request a child with `stream_limits` when present, else requests share it (src/http2_server.odin:2234-2251) |
 | `H2_Client_Config` | the connection's scope, charged directly | none |
-| `H1_Client_Config`, `WS_Config` | charged directly through a binding (src/http1_client.odin:212, src/websocket.odin:357) | none |
+| `H1_Exchange_Config`, `WS_Session_Config` | charged directly through a binding (src/http1_client.odin:212, src/websocket.odin:357) | none |
 | `H3_Listener_Config` | none | the capsule has no budget hook |
 
 **Found at b20905e:** a zero `Budget_Limits` is a child that admits nothing:
@@ -150,7 +150,7 @@ children its limits fields ask for.
 | `H1_Server_Config` | unchanged fields; zero `connection_limits` shares `scope`, zero `request_limits` shares the connection scope (**behaviour change**: today both refuse everything) |
 | `H2_Server_Config` | `scope` becomes the parent; **new** `connection_limits: Budget_Limits` (zero shares `scope`, which is today's behaviour for a caller that passes the connection scope); `stream_limits: Maybe(Budget_Limits)` **renamed** `request_limits: Budget_Limits` (zero shares the connection scope, which is today's nil). The facade opens and releases the connection child; `server_connection_h2` stops creating it |
 | `H2_Client_Config` | `scope` is the parent; **new** `connection_limits` (zero = charge `scope`, today's behaviour) |
-| `H1_Client_Config`, `WS_Config` | unchanged: `scope` is charged directly, no limits field (an exchange or session is the operation; a caller who wants a child creates it) |
+| `H1_Exchange_Config`, `WS_Session_Config` | unchanged: `scope` is charged directly, no limits field (an exchange or session is the operation; a caller who wants a child creates it) |
 | `H3_Listener_Config` | no `scope`: the HTTP/3 capsule allocates through `allocator` only, and adding a budget needs a capsule change (out of scope). Its memory is bounded by `max_connections`, the request field limits and `max_request_body_bytes` (which the capsule buffers whole per request). Documented on the struct and on `Server_Config.scope` |
 
 ## 3. Timeouts
@@ -164,7 +164,7 @@ Zero meanings at b20905e, checked in code:
 | `Accept_TLS_Config` | `handshake_timeout`, `close_timeout` | handshake ten seconds (private `STREAM_DEFAULT_HANDSHAKE`, transport.odin:41); close documented as ten seconds but one second in the TLS server (src/tls/server_async.odin:174) | `ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT` (10 s), `ACCEPT_DEFAULT_CLOSE_TIMEOUT` (1 s), filled by the facade |
 | `Dial_Config` | `deadline` | Required | none |
 | `Dial_Config` | `dns_attempt_timeout` | `DIAL_DNS_ATTEMPT_TIMEOUT` | wording only |
-| `H1_Client_Config` | `deadline` | none | none |
+| `H1_Exchange_Config` | `deadline` | none | none |
 | `H1_Server_Config` | `head_timeout`, `body_timeout`, `write_timeout` | `H1_DEFAULT_TIMEOUT` (http1_server.odin:713-723) | none |
 | `H1_Server_Config` | `idle_timeout` | `head_timeout` | none |
 | `H1_Server_Config` | `min_transfer_rate` (plan 082) | `H1_DEFAULT_MIN_TRANSFER_RATE`, 500 octets a second once measured for the stall window; a negative rate is off (was: zero off, negative invalid) | a balance: the time the connection yielded to wait on the client, less what the octets moved cover at the rate, must stay within the stall window, with at most one stall window of credit; the I/O is tried before the bound is checked; a handler turns it off or sets its own rate with `request_body_min_rate`, `response_min_rate` (`h1_request_body_min_rate`, `h1_response_min_rate`) |
@@ -178,8 +178,8 @@ Zero meanings at b20905e, checked in code:
 | `H2_Server_Config` | `response_min_rate`, `response_rate_grace` (plan 082) | 500 octets a second after 20 s (`H2_DEFAULT_BODY_MIN_RATE`, `H2_DEFAULT_BODY_RATE_GRACE`); a negative rate is off | the connection's output: the time the task waited while the Stream refused writes that include a frame of a request keeping the rule, less what the octets written cover, must stay within the grace (one grace of credit at most); flow control's wait is not measured; `response_min_rate` (`h2_response_min_rate`) turns it off for a response, and an opted-out response sharing a connection with a slow normal one is closed with it |
 | `H2_Server_Config` | `body_timeout` (plan 079) | 30 s since the body last moved | re-armed by the handler's reads, and by DATA only while the request held nothing unread before it: a request whose handler does not read is reset 30 s after its last read, whatever trickles in |
 | `H3_Listener_Config` | `handshake_timeout`, `request_timeout` | the capsule's 30 s (`http3.listener_config_default`, src/http/v3/server.odin:167-168; facade http3.odin:952-957); undocumented on the fields | field docs say "Zero is `H3_DEFAULT_TIMEOUT` (30 s)"; new public constant equal to the capsule's |
-| `WS_Config` | five timeouts | literals 60, 5, 30, 5, 1 s (websocket.odin:792-805) | `WS_DEFAULT_IDLE_TIMEOUT`, `..._FRAME_...`, `..._MESSAGE_...`, `..._WRITE_...`, `..._CLOSE_...`; field docs "Zero is ..." |
-| `WS_Config` | `ping_interval` | `idle_timeout / 2`; negative = off | negative other than `WS_PING_OFF` is `.Invalid_Config` (today any negative is off) |
+| `WS_Session_Config` | five timeouts | literals 60, 5, 30, 5, 1 s (websocket.odin:792-805) | `WS_DEFAULT_IDLE_TIMEOUT`, `..._FRAME_...`, `..._MESSAGE_...`, `..._WRITE_...`, `..._CLOSE_...`; field docs "Zero is ..." |
+| `WS_Session_Config` | `ping_interval` | `idle_timeout / 2`; negative = off | negative other than `WS_PING_OFF` is `.Invalid_Config` (today any negative is off) |
 | `Client_Config` | `dial_timeout` | `CLIENT_DEFAULT_DIAL_TIMEOUT` | none |
 | `client_exchange_begin` | `deadline` (plan 082) | zero: `CLIENT_DEFAULT_TIMEOUT` (30 s) from the call until the final response head arrived, then none, over HTTP/1.1 and HTTP/2 (was: none); `CLIENT_NO_DEADLINE` is none at all | a deadline the caller passes bounds the whole exchange; HTTP/3 still bounds the whole exchange by 30 s without one (half the remaining deadline with one) |
 | `Client_Config` | `head_timeout` (plan 087) | `CLIENT_DEFAULT_TIMEOUT` | the head bound of an exchange begun with a zero deadline (the row above); a negative value is `.Invalid_Config` |
@@ -248,8 +248,8 @@ test that fails first (step 2).
 
 | Struct | Field | Old | New | Behaviour | Tests, docs |
 | --- | --- | --- | --- | --- | --- |
-| `H1_Client_Config` | `max_body_bytes` | `u64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE` | `max_response_body_bytes: i64`, same zero, at most `HTTP_MAX_BODY_SIZE` | rename, type | src/http1_client.odin (resolve 721, checks 585, 899, 915, 922), src/client.odin (via `http1`), src/websocket.odin (`exchange`); tests/http1_client_test.odin:288, 295; surf src/origin.odin:151 |
-| `H1_Client_Config` | `max_decoded_bytes` | `u64`, zero = `max_body_bytes` | `i64`, zero = `max_response_body_bytes` | type | tests/http1_client_test.odin:289, 607; surf none (its `max_decoded_bytes` is its own) |
+| `H1_Exchange_Config` | `max_body_bytes` | `u64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE` | `max_response_body_bytes: i64`, same zero, at most `HTTP_MAX_BODY_SIZE` | rename, type | src/http1_client.odin (resolve 721, checks 585, 899, 915, 922), src/client.odin (via `http1`), src/websocket.odin (`exchange`); tests/http1_client_test.odin:288, 295; surf src/origin.odin:151 |
+| `H1_Exchange_Config` | `max_decoded_bytes` | `u64`, zero = `max_body_bytes` | `i64`, zero = `max_response_body_bytes` | type | tests/http1_client_test.odin:289, 607; surf none (its `max_decoded_bytes` is its own) |
 | `H1_Server_Config` | `max_body_bytes` | `i64`, zero `HTTP_DEFAULT_MAX_BODY_SIZE`, 413 above | `max_request_body_bytes: i64`, same | rename | src/http1_server.odin:707, 730-731, 821; src/server.odin (via `http1`); tests/http1_server_test.odin:298, 312, 517; docs/migration.md:250 |
 | `H1_Server_Config` | `connection_limits`, `request_limits` | zero = a child that admits nothing | zero = no child, charge the parent (section 2) | **yes** | tests/server_test.odin:31-32; new tests |
 | `H1_Server_Config` | `min_transfer_rate` | `int`, **zero = off**, negative `.Invalid_Config`, measured from the transfer's start | zero `H1_DEFAULT_MIN_TRANSFER_RATE` (500 B/s), negative off (plan 082); measured only while the connection waits on the client | **yes**: at the defaults a body or response slower than 500 B/s once measured for 5 s is cut | tests/e2e/async/http1_rate_test.odin, tests/http1_server_test.odin |
@@ -300,9 +300,9 @@ test that fails first (step 2).
 
 | Struct | Field | Old | New | Behaviour | Tests, docs |
 | --- | --- | --- | --- | --- | --- |
-| `WS_Config` | sizes | defaults inline ("64 KiB and 1 MiB") | "Zero is `WS_DEFAULT_FRAME_BYTES`." etc. (constants exist) | none | - |
-| `WS_Config` | timeouts | literal defaults | section 3 | none | - |
-| `WS_Config` | `ping_interval` | negative = off | `WS_PING_OFF` = off; other negatives `.Invalid_Config` | **yes** for negatives other than -1 | tests/websocket_test.odin:175-176, 488; tests/e2e/async/websocket_test.odin:1103, 1106, 1346, 1349 (all use -1, unchanged in value); surf src/websocket_async.odin:842 passes its own value through (surf validates it at 228; a negative there would now be refused) |
+| `WS_Session_Config` | sizes | defaults inline ("64 KiB and 1 MiB") | "Zero is `WS_DEFAULT_FRAME_BYTES`." etc. (constants exist) | none | - |
+| `WS_Session_Config` | timeouts | literal defaults | section 3 | none | - |
+| `WS_Session_Config` | `ping_interval` | negative = off | `WS_PING_OFF` = off; other negatives `.Invalid_Config` | **yes** for negatives other than -1 | tests/websocket_test.odin:175-176, 488; tests/e2e/async/websocket_test.odin:1103, 1106, 1346, 1349 (all use -1, unchanged in value); surf src/websocket_async.odin:842 passes its own value through (surf validates it at 228; a negative there would now be refused) |
 | `WS_Dial_Config` | `dial.tls.alpn` | overwritten | rejected (section 4) | **yes** | new test |
 
 ### 5.7 Unified server and client
@@ -367,7 +367,7 @@ as both, which at zero falls to the decoder's own 64 MiB default
 (http3_client.odin:1505-1509, coding.odin `BODY_DECODER_DEFAULT_LIMIT`).
 
 Addition: `max_decoded_bytes: i64` on `H2_Client_Config` and `H3_Pool_Config`,
-zero = `max_response_body_bytes`, as `H1_Client_Config` has it. Over it,
+zero = `max_response_body_bytes`, as `H1_Exchange_Config` has it. Over it,
 `*_exchange_read` fails with `.Capacity` and `decode = .Decoded_Limit`
 (docs/errors.md 6.3:426 split). The unified `Client_Config` reaches them
 through `http1`, `http2` and the pool. Tests (fail first): a gzip body whose
