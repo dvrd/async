@@ -929,3 +929,34 @@ h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&p.destroyed))
 	testing.expect_value(t, h2_server_stats(&p.s), H2_Server_Stats{})
 }
+
+// A response's trailers that the request's budget refuses to copy are
+// .Capacity, and h2_server_failure's budget names the scope's reason
+// (docs/errors.md row 8) while the connection goes on.
+@(test)
+h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
+	_, error, flag := run_on_task(t, proc(p: ^Wait_Probe) {
+		scope, created := budget.create_root({bytes = 16, streams = 1, jobs = 1})
+		assert(created == .None)
+		defer budget.release_scope(&scope)
+		binding, bound := budget.create(scope)
+		assert(bound.kind == .None)
+		defer budget.binding_release(&binding)
+
+		s: H2_Server
+		s._self = &s
+		s._driver.task = &p.task
+		st := new(H2_Server_Stream)
+		defer free(st)
+		st.handle = {stream_id = 1}
+		st.request.allocator = budget.allocator(binding)
+		requests := [1]^H2_Server_Stream{st}
+		s._requests = requests[:]
+
+		trailers := []http.Header{{"x-checksum", "a value longer than the sixteen bytes the scope allows"}}
+		p.error = h2_respond_trailers(&s, {_handle = st.handle}, trailers)
+		p.flag = h2_server_failure(&s).budget == .Limit_Exceeded
+	})
+	testing.expect_value(t, error.kind, Error_Kind.Capacity)
+	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
+}

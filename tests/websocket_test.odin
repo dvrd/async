@@ -8,6 +8,7 @@ import "core:log"
 import "core:net"
 import "core:testing"
 import "core:time"
+import budget "budget"
 import websocket "websocket"
 
 WS_Memory :: struct {
@@ -736,4 +737,28 @@ ws_tunnel_entry_points_check_the_task_first :: proc(t: ^testing.T) {
 	x: H2_Exchange
 	testing.expect_value(t, ws_connect_h2(&c, &x, {authority = "example.com", path = "/"}, &s, {}).kind, Error_Kind.Wrong_Task)
 	testing.expect(t, s._self == nil, "ws_connect_h2 left the session alone")
+}
+
+// A send the session's budget refuses is .Capacity, and WS_Close.budget names
+// the scope's reason (docs/errors.md row 8); the session goes on.
+@(test)
+ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	scope, created := budget.create_root({bytes = 64 * 1024, streams = 4, jobs = 4})
+	testing.expect_value(t, created, Budget_Error.None)
+	defer budget.release_scope(&scope)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {scope = scope, max_frame_bytes = 4096, max_message_bytes = 1 << 20, max_output_bytes = 1 << 20})
+	defer ws_session_destroy(&s)
+	closed, _ := ws_session_closed(&s)
+	testing.expect_value(t, closed.budget, Budget_Error.None)
+	payload := make([]u8, 200 * 1024)
+	defer delete(payload)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload).kind, Error_Kind.Capacity)
+	closed, _ = ws_session_closed(&s)
+	testing.expect_value(t, closed.budget, Budget_Error.Limit_Exceeded)
 }

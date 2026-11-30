@@ -130,6 +130,11 @@ WS_Close :: struct {
 	frame:     websocket.Frame_Error,
 	message:   websocket.Message_Error,
 	upgrade:   websocket.Upgrade_Error,
+	// The reason of the session's latest budget refusal (docs/errors.md row
+	// 8): of a peer's message that ended the session with 1009 and .Capacity,
+	// or of a ws_session_message_send that returned .Capacity (the session
+	// goes on). .None when the budget refused nothing.
+	budget:    Budget_Error,
 }
 
 // The application's callbacks, called from ws_session_resume (or
@@ -579,12 +584,12 @@ ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: 
 	rejected := budget_rejections(s._allocator)
 	copied, allocation := make([]u8, len(payload), s._allocator)
 	if allocation != nil {
-		return allocation_failure(s._allocator, allocation, rejected)
+		return ws_allocation_failure(s, allocation, rejected)
 	}
 	copy(copied, payload)
 	if _, appended := append(&s._outputs, WS_Output{kind = kind, payload = copied}); appended != nil {
 		delete(copied, s._allocator)
-		return allocation_failure(s._allocator, appended, rejected)
+		return ws_allocation_failure(s, appended, rejected)
 	}
 	s._queued += len(payload)
 	ws_flush_outside(s)
@@ -729,7 +734,20 @@ ws_session_protocol :: proc(s: ^WS_Session) -> string {
 	return string(s._protocol[:s._protocol_n])
 }
 
-// How the session ended, and whether it did (on_close was called).
+// allocation_failure for the session's allocator, keeping a budget's reason
+// in WS_Close.budget.
+@(private)
+ws_allocation_failure :: proc(s: ^WS_Session, cause: mem.Allocator_Error, rejected: u64) -> Error {
+	error, refusal := allocation_failure_budget(s._allocator, cause, rejected)
+	if refusal != .None {
+		s._close.budget = refusal
+	}
+
+	return error
+}
+
+// How the session ended, and whether it did (on_close was called). Before
+// the end, WS_Close.budget already holds a refused send's reason.
 ws_session_closed :: proc(s: ^WS_Session) -> (WS_Close, bool) {
 	if !ws_session_valid(s) {
 		return {}, false
@@ -1150,7 +1168,7 @@ ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 				// refusal (.Capacity) from out of memory.
 				error := Error{kind = .Capacity}
 				if failure.kind == .Allocation_Failed {
-					error = allocation_failure(s._allocator, failure.allocation, rejected)
+					error = ws_allocation_failure(s, failure.allocation, rejected)
 				}
 				ws_close_error(s, error)
 				ws_protocol_close(s, 1009, .Too_Big)

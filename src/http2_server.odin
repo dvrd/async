@@ -566,6 +566,7 @@ h2_server_failure :: proc(s: ^H2_Server) -> H2_Failure {
 		error     = d.error,
 		engine    = d.engine_error,
 		peer_code = d.goaway_code,
+		budget    = d.budget_failure,
 	}
 	if d.transport_failed {
 		failure.http.kind = .IO_Failed
@@ -751,7 +752,11 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 	rejected := budget_rejections(st.request.allocator)
 	copied, storage, ok := h2_headers_clone(trailers, st.request.allocator)
 	if !ok {
-		return allocation_failure(st.request.allocator, .Out_Of_Memory, rejected)
+		refused, refusal := allocation_failure_budget(st.request.allocator, .Out_Of_Memory, rejected)
+		if refusal != .None {
+			s._driver.budget_failure = refusal
+		}
+		return refused
 	}
 	h2_headers_free(&st.response_trailers, &st.response_trailer_storage, st.request.allocator)
 	st.response_trailers, st.response_trailer_storage = copied, storage
@@ -1139,6 +1144,9 @@ H2_Driver :: struct {
 	error:                                      Error,
 	// The engine's terminal error and the peer's GOAWAY code.
 	engine_error:                               http2.Error,
+	// The reason of the latest budget refusal of a request's own copy (its
+	// trailers), for H2_Failure.budget; the connection goes on.
+	budget_failure:                             budget.Error,
 	goaway_code:                                u32,
 	// The closed Stream settled, or stream_teardown gave up waiting for it.
 	stream_settled:                             bool,
@@ -2578,7 +2586,11 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 				rejected := budget_rejections(st.request.allocator)
 				if !h2_server_trailers(st, value.summary.fields) {
 					_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
-					st.reason = allocation_failure(st.request.allocator, .Out_Of_Memory, rejected)
+					refusal: budget.Error
+					st.reason, refusal = allocation_failure_budget(st.request.allocator, .Out_Of_Memory, rejected)
+					if refusal != .None {
+						d.budget_failure = refusal
+					}
 					h2_server_close(s, st, true)
 					break
 				}
