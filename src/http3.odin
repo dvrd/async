@@ -690,7 +690,7 @@ h3_request_trailers :: proc(l: ^H3_Listener, id: H3_Stream_Id) -> []http.Header 
 
 // A producer for work on another thread that answers this request: the
 // request's one Deferred, begun on the listener task at the first call. Hand
-// the producer to the worker; its deferred_complete wakes the listener, whose
+// the producer to the worker; its deferred_producer_complete wakes the listener, whose
 // resume sees the completion and calls the handler again, which then answers
 // on the listener task. Each call returns a new producer; release each with
 // deferred_producer_release. The Deferred ends when the request's record is

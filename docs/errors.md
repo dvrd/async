@@ -202,7 +202,7 @@ Bool results:
 | `ws_session_message_next(s, out) -> bool` | false = invalid, `out == nil`, or nothing yet; never says the session ended | `-> Error`: `.None` message in `out`; `.Pending` none yet; `.Not_Initialized`/`.Invalid_Config`; after the last message of an ended session, the session's end kind (`.Peer_Closed` clean close, `.Closed` local, `.Peer_Reset`, ...) |
 
 Kept as bools (they answer a question, they do not report success):
-`deferred_complete` (was this the first completion), `deferred_poll`,
+`deferred_producer_complete` (was this the first completion), `deferred_poll`,
 `stream_idle`, `stream_quiescent`, `h1_exchange_reusable`, `h2_client_can_open`,
 `request_closed`, `request_reset`, `*_exchange_sent`, the `*_detach` ok flags,
 `address_public_only`, `deadline_expired`.
@@ -238,7 +238,7 @@ session) takes any caller.
 - **Any-thread by design**, unchanged and documented as such: the server
   side's `*_shutdown` (`server_shutdown`, `h1_server_shutdown`,
   `h2_server_shutdown`, `h3_listener_shutdown`), `h3_listener_wake`,
-  `h2_server_stats`, `h3_listener_port`, `server_port`, `deferred_complete`,
+  `h2_server_stats`, `h3_listener_port`, `server_port`, `deferred_producer_complete`,
   `deferred_producer_release`, the `request_*` field getters (method, path,
   headers, `request_peer`, ...), and the pure procs (`error_from_*`,
   `deadline_*`, `coding_*`, `address_public_only`). The shutdowns and

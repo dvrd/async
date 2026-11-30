@@ -669,7 +669,7 @@ h2_response_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Erro
 
 // A producer for work on another thread that answers this request: the
 // request's one Deferred, begun on the connection task at the first call.
-// Hand the producer to the worker; its deferred_complete wakes the connection,
+// Hand the producer to the worker; its deferred_producer_complete wakes the connection,
 // whose resume loop sees the completion (deferred_poll) and calls the handler
 // again, which then answers on the connection task. Each call returns a new
 // producer; release each with deferred_producer_release. The Deferred ends

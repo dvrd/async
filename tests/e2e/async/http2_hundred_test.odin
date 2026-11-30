@@ -70,7 +70,7 @@ h2h_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		// The last one wakes the others.
 		g.complete = true
 		for &producer in g.waiting[:g.arrived] {
-			_ = async.deferred_complete(&producer)
+			_ = async.deferred_producer_complete(&producer)
 			async.deferred_producer_release(&producer)
 		}
 	}

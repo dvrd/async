@@ -212,7 +212,7 @@ h1r_late_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, req
 			job^ = producer
 			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
 				time.sleep(1500 * time.Millisecond)
-				async.deferred_complete(job)
+				async.deferred_producer_complete(job)
 				async.deferred_producer_release(job)
 				free(job, runtime.heap_allocator())
 			})

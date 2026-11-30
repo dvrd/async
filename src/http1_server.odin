@@ -743,7 +743,7 @@ h1_server_cancel :: proc(c: ^H1_Server_Connection) -> Resume_Result {
 
 // A producer for work on another thread that answers this request: the
 // request's one Deferred, begun on the connection task at the first call. Hand
-// the producer to the worker; its deferred_complete wakes the connection,
+// the producer to the worker; its deferred_producer_complete wakes the connection,
 // which calls the handler again, and the handler answers there. Each call
 // returns a new producer; release each with deferred_producer_release. The
 // Deferred ends with the request: a later completion wakes nothing. .Closed

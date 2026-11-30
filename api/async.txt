@@ -325,10 +325,10 @@ deadline_to_tick	proc	proc(r: ^Runtime, d: Deadline) -> time.Tick
 deadline_to_time	proc	proc(r: ^Runtime, d: Deadline) -> time.Time
 deadline_valid	alias	rt.deadline_valid
 deferred_begin	proc	proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error
-deferred_complete	proc	proc(p: ^Deferred_Producer) -> bool
 deferred_destroy	proc	proc(d: ^Deferred)
 deferred_poll	proc	proc(d: ^Deferred) -> bool
 deferred_producer	proc	proc(d: ^Deferred) -> (Deferred_Producer, Error)
+deferred_producer_complete	proc	proc(p: ^Deferred_Producer) -> bool
 deferred_producer_release	proc	proc(p: ^Deferred_Producer)
 destroy	alias	rt.destroy
 dial_begin	proc	proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error

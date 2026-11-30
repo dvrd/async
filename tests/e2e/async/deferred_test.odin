@@ -65,7 +65,7 @@ deferred_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 		o.result = (cast(^Deferred_Job)view.data).result
 		assert(async.offload_release(&o.handle) == .None)
 		// A second completion after the first changes nothing.
-		assert(!async.deferred_complete(&o.spare))
+		assert(!async.deferred_producer_complete(&o.spare))
 	}
 	if o.observed == 0 {
 		return .Waiting
@@ -110,7 +110,7 @@ offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, owner.after, 3)
 	testing.expect_value(t, owner.result, 42)
 	// The task ended the Deferred; the spare producer is still valid.
-	testing.expect(t, !async.deferred_complete(&owner.spare))
+	testing.expect(t, !async.deferred_producer_complete(&owner.spare))
 	async.deferred_producer_release(&owner.spare)
 	async.offload_shutdown(&pool)
 	testing.expect(t, async.offload_join(&pool) == .None)
@@ -148,7 +148,7 @@ Racing_Producer :: struct {
 
 racing_produce :: proc(p: ^Racing_Producer) {
 	sync.barrier_wait(p.start)
-	if async.deferred_complete(&p.producer) {
+	if async.deferred_producer_complete(&p.producer) {
 		intrinsics.atomic_add(p.wins, 1)
 	}
 	async.deferred_producer_release(&p.producer)
@@ -240,8 +240,8 @@ deferred_end_before_on_done_detaches_the_task :: proc(t: ^testing.T) {
 		free(r, runtime.heap_allocator())
 
 		// The first completion, after everything it once pointed at is gone.
-		testing.expect(t, async.deferred_complete(&producer))
-		testing.expect(t, !async.deferred_complete(&producer))
+		testing.expect(t, async.deferred_producer_complete(&producer))
+		testing.expect(t, !async.deferred_producer_complete(&producer))
 		async.deferred_producer_release(&producer)
 	}
 }

@@ -704,7 +704,7 @@ H2E_Job :: struct {
 h2e_worker :: proc(job: ^H2E_Job) {
 	time.sleep(job.pause if job.pause > 0 else 50 * time.Millisecond)
 	intrinsics.atomic_store(job.worked, true)
-	_ = async.deferred_complete(&job.producer)
+	_ = async.deferred_producer_complete(&job.producer)
 	async.deferred_producer_release(&job.producer)
 	free(job, runtime.heap_allocator())
 }

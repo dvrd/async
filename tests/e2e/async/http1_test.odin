@@ -415,7 +415,7 @@ h1_site_deferred :: proc(
 				sync.atomic_store(&c.site.answered_elsewhere, true)
 			}
 			c.answer_n = copy(c.answer[:], H1_DEFERRED_ANSWER)
-			async.deferred_complete(&job.producer)
+			async.deferred_producer_complete(&job.producer)
 			async.deferred_producer_release(&job.producer)
 			free(job, runtime.heap_allocator())
 		})

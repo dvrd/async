@@ -9,7 +9,7 @@ package async
 //   deferred_destroy detaches it and must run before the task's on_done returns,
 //   and before its runtime is destroyed.
 // - Each producer owns its own Deferred_Producer, never task memory. A producer
-//   may outlive the task and the runtime: deferred_complete after deferred_destroy
+//   may outlive the task and the runtime: deferred_producer_complete after deferred_destroy
 //   wakes nothing. Release every producer with deferred_producer_release, on
 //   any thread.
 // - The task calls deferred_poll on each resume. It reports the completion
@@ -90,7 +90,7 @@ deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 // first completion of the Deferred, from whichever producer: a later call, or
 // a call on a released producer, changes nothing and returns false. It does
 // not release p.
-deferred_complete :: proc(p: ^Deferred_Producer) -> bool {
+deferred_producer_complete :: proc(p: ^Deferred_Producer) -> bool {
 	if p == nil || p._state == nil {
 		return false
 	}
@@ -192,7 +192,7 @@ offload_submit_deferred :: proc(
 
 @(private)
 deferred_notification_wake :: proc(data: rawptr) {
-	_ = deferred_complete(cast(^Deferred_Producer)data)
+	_ = deferred_producer_complete(cast(^Deferred_Producer)data)
 }
 
 @(private)

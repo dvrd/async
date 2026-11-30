@@ -52,7 +52,7 @@ H2U_Req :: struct {
 
 h2u_wake :: proc(s: ^H2U_State, index: int) {
 	if s.waiting[index] {
-		_ = async.deferred_complete(&s.later[index])
+		_ = async.deferred_producer_complete(&s.later[index])
 		async.deferred_producer_release(&s.later[index])
 		s.waiting[index] = false
 	}

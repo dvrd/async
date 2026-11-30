@@ -384,7 +384,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			job^ = producer
 			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
 				time.sleep(US_LATE_HEAD)
-				async.deferred_complete(job)
+				async.deferred_producer_complete(job)
 				async.deferred_producer_release(job)
 				free(job, runtime.heap_allocator())
 			})
@@ -402,7 +402,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			job^ = producer
 			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
 				time.sleep(US_SLOW)
-				async.deferred_complete(job)
+				async.deferred_producer_complete(job)
 				async.deferred_producer_release(job)
 				free(job, runtime.heap_allocator())
 			})

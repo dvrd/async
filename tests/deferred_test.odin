@@ -33,7 +33,7 @@ deferred_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	_, produced := deferred_producer(&d)
 	testing.expect_value(t, produced.kind, Error_Kind.Not_Initialized)
 	testing.expect(t, !deferred_poll(&d))
-	testing.expect(t, !deferred_complete(nil))
+	testing.expect(t, !deferred_producer_complete(nil))
 	deferred_producer_release(nil)
 }
 
@@ -54,21 +54,21 @@ deferred_completes_once_and_polls_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, intrinsics.atomic_load(&d._state.references), 3)
 
 	testing.expect(t, !deferred_poll(&d))
-	testing.expect(t, deferred_complete(&second))
-	testing.expect(t, !deferred_complete(&first))
-	testing.expect(t, !deferred_complete(&second))
+	testing.expect(t, deferred_producer_complete(&second))
+	testing.expect(t, !deferred_producer_complete(&first))
+	testing.expect(t, !deferred_producer_complete(&second))
 	testing.expect(t, deferred_poll(&d))
 	testing.expect(t, !deferred_poll(&d))
 
 	deferred_producer_release(&second)
 	testing.expect(t, second == {})
-	testing.expect(t, !deferred_complete(&second))
+	testing.expect(t, !deferred_producer_complete(&second))
 	deferred_producer_release(&second)
 	testing.expect_value(t, intrinsics.atomic_load(&d._state.references), 2)
 
 	// A producer outlives the Deferred; its state is freed by the last owner.
 	deferred_destroy(&d)
-	testing.expect(t, !deferred_complete(&first))
+	testing.expect(t, !deferred_producer_complete(&first))
 	deferred_producer_release(&first)
 }
 
@@ -88,7 +88,7 @@ deferred_complete_after_end_wakes_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, produced.kind, Error_Kind.None)
 	deferred_destroy(&d)
 	testing.expect(t, !signal_wake(producer._signal))
-	testing.expect(t, deferred_complete(&producer))
+	testing.expect(t, deferred_producer_complete(&producer))
 	deferred_producer_release(&producer)
 }
 

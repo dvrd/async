@@ -236,6 +236,7 @@ surf's `surf.client_close` is surf's own.
 | Old | New | Uses in async | Saba, surf |
 | --- | --- | --- | --- |
 | `deferred_end` | `deferred_destroy` | src/deferred.odin, src/http2_server.odin, src/http3.odin, src/server.odin, tests/deferred_test.odin, tests/e2e/async/deferred_test.odin, tests/e2e/async/http1_test.odin, docs/migration.md | — |
+| `deferred_complete` *(later)* | `deferred_producer_complete` (beside `deferred_producer_release`: both take `^Deferred_Producer`) | src/deferred.odin, src/http1_server.odin, src/http2_server.odin, src/http3.odin, src/server.odin, tests/deferred_test.odin, tests/http1_server_test.odin, tests/e2e/async/deferred_test.odin, tests/e2e/async/http1_test.odin, tests/e2e/async/http1_rate_test.odin, tests/e2e/async/http2_server_test.odin, tests/e2e/async/http2_crowd_test.odin, tests/e2e/async/http2_hundred_test.odin, tests/e2e/async/http2_unread_test.odin, tests/e2e/async/http3_listener_test.odin, tests/e2e/async/server_test.odin, docs/errors.md | — |
 | `server_ticket_keys_close` (root alias) | `server_ticket_keys_destroy` (alias of the same `tls.server_ticket_keys_close`) | src/async.odin, tests/async_test.odin | — (Saba calls the capsule's `tls.server_ticket_keys_close`, unchanged) |
 
 Kept: `body_encoder_init`, `body_decoder_init` and `h3_pool_init` (passive:

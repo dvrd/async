@@ -107,7 +107,7 @@ h2w_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		s.sunk = req.received
 		s.sink_done = true
 		for &producer in s.later[:s.later_n] {
-			_ = async.deferred_complete(&producer)
+			_ = async.deferred_producer_complete(&producer)
 			async.deferred_producer_release(&producer)
 		}
 	}

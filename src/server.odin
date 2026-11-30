@@ -998,7 +998,7 @@ response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 
 // A producer for work on another thread that answers this request: the
 // request's one Deferred, begun on the task that owns the request. Hand it to
-// the worker; its deferred_complete wakes that task, which calls the handler
+// the worker; its deferred_producer_complete wakes that task, which calls the handler
 // again, and the handler answers there. Release each producer with
 // deferred_producer_release. The Deferred ends with the request.
 request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {

@@ -142,7 +142,7 @@ fixture_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: ra
 		producer, error := h1_request_defer(c)
 		f.defer_error = error
 		if error.kind == .None {
-			_ = deferred_complete(&producer)
+			_ = deferred_producer_complete(&producer)
 			deferred_producer_release(&producer)
 			return .Waiting
 		}
