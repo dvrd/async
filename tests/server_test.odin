@@ -407,9 +407,18 @@ server_h1_adapter_reports_the_end_of_a_request :: proc(t: ^testing.T) {
 // owns), one that closed.
 @(test)
 response_bytes_refuses_an_answered_or_closed_request :: proc(t: ^testing.T) {
-	testing.expect_value(t, response_bytes(nil, 200, nil).kind, Error_Kind.Invalid_Config)
+	// A nil response is a handle that was never begun (docs/errors.md row 2);
+	// a nil body passed with a valid one is a bad argument.
+	testing.expect_value(t, response_bytes(nil, 200, nil).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, response_text(nil, 200, "").kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, response_trailers(nil, nil).kind, Error_Kind.Not_Initialized)
+	body: Exchange_Body
+	testing.expect_value(t, response_send(nil, &body).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, response_exchange_init(nil, &body).kind, Error_Kind.Not_Initialized)
 	record: Server_Request
 	w := cast(^Server_Response)&record
+	testing.expect_value(t, response_send(w, nil).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, response_exchange_init(w, nil).kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, response_bytes(w, 200, nil).kind, Error_Kind.Not_Initialized)
 
 	h2 := H2_Request{}

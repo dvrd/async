@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A nil response handle is .Not_Initialized
+
+A behaviour fix of `response_send`, `response_exchange_init`, `response_bytes`, `response_text` and `response_trailers`. No names change.
+
+| Before | Now |
+| --- | --- |
+| A nil `w` returned `.Invalid_Config`, unlike `response_min_rate` and `request_body_read`, which return `.Not_Initialized` for a nil handle | A nil `w` is `.Not_Initialized` (docs/errors.md row 2). A nil `x` with a valid `w` is still `.Invalid_Config`. **Hosts check**: a host that compared these calls' result with `.Invalid_Config` for a nil response compares with `.Not_Initialized` |
+
 ### The websocket tunnel entry points check the caller's task first
 
 A behaviour fix of `ws_accept_h2`, `ws_accept_h3` and `ws_connect_h2`. No names change.

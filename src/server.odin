@@ -1036,7 +1036,10 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 // for an x already initialised, .Capacity when the request's budget refuses,
 // .Allocation_Failed with its cause.
 response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error {
-	if w == nil || x == nil {
+	if w == nil {
+		return {kind = .Not_Initialized}
+	}
+	if x == nil {
 		return {kind = .Invalid_Config}
 	}
 	r := &w._request
@@ -1068,7 +1071,10 @@ server_exchange_error :: proc(error: Exchange_Error) -> Error {
 // h3_respond. x stays the handler's: keep it alive until request_closed, then
 // destroy it (exchange_destroy) before returning .Done.
 response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
-	if w == nil || x == nil {
+	if w == nil {
+		return {kind = .Not_Initialized}
+	}
+	if x == nil {
 		return {kind = .Invalid_Config}
 	}
 	r := &w._request
@@ -1109,7 +1115,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // for a head the exchange refuses (a body on a 204, an invalid field).
 response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []Http_Header = nil) -> Error {
 	if w == nil {
-		return {kind = .Invalid_Config}
+		return {kind = .Not_Initialized}
 	}
 	r := &w._request
 	if r._via == nil {
@@ -1195,7 +1201,7 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 // Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported otherwise.
 response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error {
 	if w == nil {
-		return {kind = .Invalid_Config}
+		return {kind = .Not_Initialized}
 	}
 	r := &w._request
 	if via, h2 := r._via.(Server_H2); h2 {
