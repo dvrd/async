@@ -18,7 +18,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "shared:async/tls"
 
 CLIENT_IDLE :: 400 * time.Millisecond
@@ -73,7 +73,7 @@ idle_server_run :: proc(s: ^Idle_Server) {
 
 		for p in s.listener.peers {
 			if p != nil && p.adopted {
-				timing := conn.timing_stats(&p.transport, transport_now())
+				timing := quic.timing_stats(&p.transport, transport_now())
 				s.effective = time.Duration(timing.effective_timeout_ms) * time.Millisecond
 			}
 		}
@@ -82,7 +82,7 @@ idle_server_run :: proc(s: ^Idle_Server) {
 			last = time.tick_now()
 
 			for p in s.listener.peers {
-				if p != nil && p.adopted && conn.queue_ping(&p.transport) == .None {
+				if p != nil && p.adopted && quic.queue_ping(&p.transport) == .None {
 					s.pings += 1
 				}
 			}

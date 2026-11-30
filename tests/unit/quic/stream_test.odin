@@ -1,0 +1,266 @@
+package quic
+
+import "core:testing"
+
+// An ACK frame carries the delay it is given, and the parser hands it back
+// unscaled beside the range.
+@(test)
+ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
+	frame: [32]u8
+	n, ok := encode_ack(frame[:], 0, 900, 880, ack_delay_field(12))
+	testing.expect(t, ok)
+	parsed, pok := parse_frames(frame[:n])
+	testing.expect(t, pok && parsed.ack)
+	testing.expect_value(t, parsed.ack_largest, u64(900))
+	testing.expect_value(t, parsed.ack_smallest, u64(880))
+	testing.expect_value(t, parsed.ack_delay, u64(1500))
+	testing.expect_value(t, ack_delay_ms(parsed.ack_delay, K_ACK_DELAY_EXPONENT), i64(12))
+
+	n, ok = encode_ack(frame[:], 0, 7, 7)
+	testing.expect(t, ok)
+	parsed, pok = parse_frames(frame[:n])
+	testing.expect(t, pok && parsed.ack)
+	testing.expect_value(t, parsed.ack_delay, u64(0))
+}
+
+@(test)
+encode_close_writes_the_error_code :: proc(t: ^testing.T) {
+	buf: [8]u8
+	n, ok := encode_close(buf[:], 0, 0x7)
+	testing.expect(t, ok)
+	testing.expect_value(t, n, 4)
+	want := [4]u8{0x1c, 0x07, 0x00, 0x00}
+	testing.expect_value(t, [4]u8{buf[0], buf[1], buf[2], buf[3]}, want)
+}
+
+@(test)
+close_frame_keeps_the_error_code :: proc(t: ^testing.T) {
+	// Application close, H3_NO_ERROR (0x100), no reason.
+	parsed, ok := parse_frames([]u8{0x1d, 0x41, 0x00, 0x00})
+	testing.expect(t, ok)
+	testing.expect(t, parsed.close && parsed.close_application)
+	testing.expect_value(t, parsed.close_error, u64(0x100))
+	// Transport close: error 7, frame type 0, no reason. encode_close writes this.
+	parsed, ok = parse_frames([]u8{0x1c, 0x07, 0x00, 0x00})
+	testing.expect(t, ok)
+	testing.expect(t, parsed.close && !parsed.close_application)
+	testing.expect_value(t, parsed.close_error, u64(7))
+}
+
+@(test)
+path_frames_parse_all_nonces_and_reject_invalid_ids :: proc(t: ^testing.T) {
+	frame := [18]u8{0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x1b, 8, 7, 6, 5, 4, 3, 2, 1}
+	p, ok := parse_frames(frame[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.path_n, 2)
+	testing.expect(t, !p.paths[0].response && p.paths[1].response)
+	_, ok = parse_frames([]u8{0x18, 0, 1, 1, 9})
+	testing.expect(t, !ok)
+	_, ok = parse_frames([]u8{0x18, 0, 0, 0})
+	testing.expect(t, !ok)
+}
+
+@(test)
+parse_accepts_two_crypto_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	ok: bool
+	frame[at] = 0x06
+	at += 1
+	at, _ = put_varint(frame[:], at, 0)
+	at, _ = put_varint(frame[:], at, 5)
+	copy(frame[at:], []u8{1, 2, 3, 4, 5})
+	at += 5
+	frame[at] = 0x06
+	at += 1
+	at, _ = put_varint(frame[:], at, 5)
+	at, _ = put_varint(frame[:], at, 3)
+	copy(frame[at:], []u8{6, 7, 8})
+	at += 3
+	p: Parsed
+	p, ok = parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.crypto_n, 2)
+}
+
+@(test)
+parse_accepts_two_reset_stream_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for id in ([2]u64{0, 4}) {
+		frame[at] = 0x04
+		at += 1
+		at, _ = put_varint(frame[:], at, id)
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.reset_n, 2)
+}
+
+@(test)
+parse_accepts_two_stop_sending_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for id in ([2]u64{0, 4}) {
+		frame[at] = 0x05
+		at += 1
+		at, _ = put_varint(frame[:], at, id)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.stop_n, 2)
+}
+
+@(test)
+parse_accepts_two_max_data_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for value in ([2]u64{1000, 2000}) {
+		frame[at] = 0x10
+		at += 1
+		at, _ = put_varint(frame[:], at, value)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.max_data_v, 2000)
+}
+
+@(test)
+parse_accepts_two_ack_frames :: proc(t: ^testing.T) {
+	frame: [32]u8
+	at := 0
+	for _ in 0 ..< 2 {
+		frame[at] = 0x02
+		at += 1
+		at, _ = put_varint(frame[:], at, 10)
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.ack_largest, 10)
+}
+
+@(test)
+parse_accepts_an_ack_with_70_ranges :: proc(t: ^testing.T) {
+	frame: [256]u8
+	at := 0
+	frame[at] = 0x02
+	at += 1
+	at, _ = put_varint(frame[:], at, 1000)
+	at, _ = put_varint(frame[:], at, 0)
+	at, _ = put_varint(frame[:], at, 70)
+	at, _ = put_varint(frame[:], at, 0)
+	for _ in 0 ..< 70 {
+		at, _ = put_varint(frame[:], at, 0)
+		at, _ = put_varint(frame[:], at, 0)
+	}
+	p, ok := parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.ack_n, 65)
+	testing.expect_value(t, p.ack_largest, 1000)
+}
+
+@(test)
+stream_pool_blocks_follow_buffered_bytes :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	windows := Stream_Windows {
+		send      = 4096,
+		recv      = 4096,
+		send_pool = 4096,
+		recv_pool = 4096,
+		allocator = context.allocator,
+	}
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	p := &c.streams
+	testing.expect(t, p.heap && p.quota[.Recv] == 5 && p.slots[.Recv] == 5)
+
+	// Out-of-order bytes take only the blocks they touch, at any base offset.
+	a := &c.bufs[3]
+	a.used = true
+	a.recv_base = 900
+	testing.expect_value(t, win_missing(c, a, .Recv, 1000, 3000), 3)
+	testing.expect(t, win_reserve(c, a, .Recv, 1000, 3000) && p.held[.Recv] == 3)
+	data: [2000]u8
+	for &v, i in data {v = u8(i * 7)}
+	win_write(c, a, .Recv, 1000, data[:])
+	testing.expect_value(t, win_set(c, a, .Recv, PRESENT, 1000, 2000, true), 2000)
+	testing.expect_value(t, win_set(c, a, .Recv, PRESENT, 1000, 2000, true), 0)
+	testing.expect_value(t, win_run(c, a, .Recv, PRESENT, 900, 4096, false), 100)
+	testing.expect_value(t, win_run(c, a, .Recv, PRESENT, 1000, 3996, true), 2000)
+	testing.expect(t, win_bit(c, a, .Recv, PRESENT, 2999) && !win_bit(c, a, .Recv, PRESENT, 3000))
+	got: [2000]u8
+	win_read(c, a, .Recv, 1000, got[:])
+	testing.expect(t, got == data)
+
+	// Moving the base returns whole blocks; the survivors keep their bytes.
+	win_advance(c, a, .Recv, 2100)
+	a.recv_base = 2100
+	testing.expect_value(t, p.held[.Recv], 1)
+	win_read(c, a, .Recv, 2100, got[:900])
+	testing.expect(t, got[0] == data[1100] && got[899] == data[1999])
+	// The window reaches base + 4096 and wraps around the ring.
+	testing.expect(t, win_reserve(c, a, .Recv, 2100, 2100 + 4096) && p.held[.Recv] == 5)
+	testing.expect_value(t, win_missing(c, a, .Recv, 2100, 2100 + 4096), 0)
+
+	// The pool is shared: a second record finds it empty until the first lets go.
+	b := &c.bufs[4]
+	b.used = true
+	testing.expect_value(t, win_missing(c, b, .Recv, 0, 10), 1)
+	testing.expect(t, !win_reserve(c, b, .Recv, 0, 10) && pool_room(c, .Recv) == 0)
+	// Receive blocks do not come out of the send quota.
+	testing.expect(t, win_reserve(c, b, .Send, 0, 10) && p.held[.Send] == 1)
+	win_clear(c, a, .Recv)
+	testing.expect(t, p.held[.Recv] == 0 && win_reserve(c, b, .Recv, 0, 10))
+	// A returned block comes back zeroed, bitmaps included.
+	testing.expect(t, !win_bit(c, b, .Recv, PRESENT, 5))
+	win_read(c, b, .Recv, 0, got[:10])
+	for v in got[:10] {testing.expect_value(t, v, u8(0))}
+}
+
+@(test)
+stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	pool_inline(c)
+	p := &c.streams
+	testing.expect(t, !p.heap && p.window[.Send] == CONNECTION_STREAM_BYTES && p.quota[.Send] == CONNECTION_STREAMS * INLINE_SLOTS)
+	b := &c.bufs[0]
+	b.used = true
+	b.send_base = 1000
+	b.n = 256
+	testing.expect(t, win_reserve(c, b, .Send, 1000, 1256))
+	win_retry(c, b, 1100, 50)
+	testing.expect(t, b.retry_pending)
+	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, false), 100)
+	// Acknowledging clears the retry mark, and an acknowledged byte is not marked again.
+	testing.expect_value(t, win_ack(c, b, 1090, 30), 30)
+	testing.expect_value(t, win_ack(c, b, 1090, 40), 10)
+	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, false), 130)
+	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1130, 126, true), 20)
+	win_retry(c, b, 1000, 256)
+	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1000, 256, true), 90)
+	testing.expect_value(t, win_run(c, b, .Send, .Retry, 1090, 166, false), 40)
+	// Compaction releases the acknowledged prefix and an idle stream holds nothing.
+	testing.expect_value(t, win_ack(c, b, 1000, 256), 216)
+	compact_send(c, b)
+	testing.expect(t, b.n == 0 && b.send_base == 1256 && p.held[.Send] == 0)
+	// Every record can hold a full default window in both directions at once.
+	for &r in c.bufs {
+		r = {
+			used      = true,
+			send_base = 77,
+			recv_base = 131,
+		}
+		testing.expect(t, win_reserve(c, &r, .Send, 77, 77 + CONNECTION_STREAM_BYTES))
+		testing.expect(t, win_reserve(c, &r, .Recv, 131, 131 + CONNECTION_STREAM_BYTES))
+	}
+	pool_reset(c)
+	testing.expect(t, p.held[.Send] == 0 && p.held[.Recv] == 0)
+}

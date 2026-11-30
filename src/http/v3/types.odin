@@ -1,9 +1,8 @@
 package http3
 
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "core:mem"
 import "core:net"
-import "shared:async/quic"
 
 // Sans-I/O HTTP/3 framing and QPACK codec (frame.odin, qpack.odin). Callers own
 // every buffer; the codec opens no socket and waits on no peer. A blocked field
@@ -192,7 +191,7 @@ client_stream_budget :: proc(c: ^Client) -> bool {
 	}
 
 	// Leave room for bounded peer/control bookkeeping before native metadata fills.
-	return conn.remaining_stream_records(&c.transport) > 2 && conn.stream_admission(&c.transport, c.next_bidi) == .None
+	return quic.remaining_stream_records(&c.transport) > 2 && quic.stream_admission(&c.transport, c.next_bidi) == .None
 }
 pool_allocator :: proc(p: ^Pool) -> mem.Allocator {
 	if p.have_allocator {

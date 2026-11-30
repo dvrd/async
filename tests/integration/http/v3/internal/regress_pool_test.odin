@@ -1,6 +1,6 @@
 package http3
 
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "shared:async/tls"
 import "core:testing"
 import "core:time"
@@ -61,7 +61,7 @@ probe_pool_does_not_reuse_a_lane_idle_past_the_negotiated_timeout :: proc(t: ^te
 	lane.transport.model.rttvar = 0
 	now := transport_now()
 	lane.transport.idle.last_activity = now - 500
-	timing := conn.timing_stats(&lane.transport, now)
+	timing := quic.timing_stats(&lane.transport, now)
 
 	testing.expectf(t, timing.negotiated_timeout_ms == 400 && timing.effective_timeout_ms > 500 && !timing.expired, "precondition: %v", timing)
 	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, request, roots), "pool_lookup finds a lane idle past the negotiated timeout")

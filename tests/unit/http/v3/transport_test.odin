@@ -6,9 +6,6 @@ import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
-import "shared:async/quic/conn"
-import ecn "shared:async/quic/ecn"
-import clock "shared:async/quic/idle"
 
 @(test)
 early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^testing.T) {
@@ -53,8 +50,8 @@ handshake_ecn_auth_unique_counts_and_ack_wire :: proc(t: ^testing.T) {
 	handshake_ecn_receive(&h, 1, 3, {ecn = .ECT_0, ecn_valid = true})
 	handshake_ecn_receive(&h, 0, 2, {ecn = .ECT_1, ecn_valid = true})
 	handshake_ecn_receive(&h, 0, 1, {ecn = .ECT_0, ecn_valid = false})
-	testing.expect_value(t, h.received[0], ecn.Counts{ect1 = 1, ce = 1})
-	testing.expect_value(t, h.received[1], ecn.Counts{ect0 = 1})
+	testing.expect_value(t, h.received[0], quic.ECN_Counts{ect1 = 1, ce = 1})
+	testing.expect_value(t, h.received[1], quic.ECN_Counts{ect0 = 1})
 	w := Ack_Window {
 		base = 2,
 		bits = 3,
@@ -144,31 +141,31 @@ handshake_ecn_adopt_carries_the_handshake_spaces :: proc(t: ^testing.T) {
 	handshake_ecn_receive(&h, 1, 0, {ecn = .ECT_0, ecn_valid = true})
 	handshake_ecn_receive(&h, 1, 1, {ecn = .CE, ecn_valid = true})
 
-	transport := new(conn.Connection)
+	transport := new(quic.Connection)
 	defer free(transport)
-	conn.ecn_enable(transport, true, 0)
+	quic.ecn_enable(transport, true, 0)
 	handshake_ecn_adopt(&h, transport)
-	testing.expect_value(t, transport.ecn.sender.spaces[0].sent, ecn.Counts{ect0 = 1})
-	testing.expect_value(t, transport.ecn.sender.spaces[1].sent, ecn.Counts{ect0 = 3})
-	testing.expect_value(t, transport.ecn.received[1], ecn.Counts{ect0 = 1, ce = 1})
+	testing.expect_value(t, transport.ecn.sender.spaces[0].sent, quic.ECN_Counts{ect0 = 1})
+	testing.expect_value(t, transport.ecn.sender.spaces[1].sent, quic.ECN_Counts{ect0 = 3})
+	testing.expect_value(t, transport.ecn.received[1], quic.ECN_Counts{ect0 = 1, ce = 1})
 	testing.expect(t, transport.ecn.receive_valid[1], "the adopted Handshake ACKs carry ECN counts")
 	testing.expect(t, !transport.ecn.receive_valid[2], "the application space starts empty")
-	testing.expect_value(t, transport.ecn.sender.state, ecn.State.Testing)
+	testing.expect_value(t, transport.ecn.sender.state, quic.ECN_State.Testing)
 
 	// The connection sends one Handshake packet of its own, then reads a
 	// Handshake ACK of the handshake's first two packets: two ECT(0) counted.
-	ecn.sent(&transport.ecn.sender, 1, .ECT_0)
-	f := ecn.validate(&transport.ecn.sender, 1, 1, {}, true, {ect0 = 2})
+	quic.ecn_sent(&transport.ecn.sender, 1, .ECT_0)
+	f := quic.ecn_validate(&transport.ecn.sender, 1, 1, {}, true, {ect0 = 2})
 	testing.expect(t, f.accepted && !f.disabled, "the late Handshake ACK is valid")
-	testing.expect_value(t, transport.ecn.sender.state, ecn.State.Testing)
+	testing.expect_value(t, transport.ecn.sender.state, quic.ECN_State.Testing)
 
 	// Without the handshake's accounting the same ACK reports more packets
 	// than the connection sent.
-	fresh := new(conn.Connection)
+	fresh := new(quic.Connection)
 	defer free(fresh)
-	conn.ecn_enable(fresh, true, 0)
-	ecn.sent(&fresh.ecn.sender, 1, .ECT_0)
-	f = ecn.validate(&fresh.ecn.sender, 1, 1, {}, true, {ect0 = 2})
+	quic.ecn_enable(fresh, true, 0)
+	quic.ecn_sent(&fresh.ecn.sender, 1, .ECT_0)
+	f = quic.ecn_validate(&fresh.ecn.sender, 1, 1, {}, true, {ect0 = 2})
 	testing.expect(t, f.disabled, "a connection that starts the space over fails it")
 }
 
@@ -392,7 +389,7 @@ h3_pending_udp_failure_does_not_confirm_activity :: proc(t: ^testing.T) {
 	// must not report that as activity to the associated Core owner.
 	c := new(Client)
 	defer free(c)
-	assert(clock.configure(&c.transport.idle, 30000, 0, 10))
+	assert(quic.idle_configure(&c.transport.idle, 30000, 0, 10))
 	pending := Pending_Datagram {
 		n         = 1,
 		transport = &c.transport,
@@ -424,7 +421,7 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 	c.transport.initialized = true
 	testing.expect(t, client_timing_adopt(c))
 	testing.expect_value(t, c.transport.model.peer_ack_delay_exponent, 5)
-	testing.expect_value(t, conn.ack_delay_ms(1000, c.transport.model.peer_ack_delay_exponent), i64(32))
+	testing.expect_value(t, quic.ack_delay_ms(1000, c.transport.model.peer_ack_delay_exponent), i64(32))
 
 	s := new(Live)
 	defer free(s)

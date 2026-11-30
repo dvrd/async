@@ -2,7 +2,7 @@ package http3
 
 import "shared:async/tls"
 import "core:net"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -80,5 +80,5 @@ h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 		testing.expect(t, !session.saw_early_data)
 	}
 
-	testing.expect_value(t, len(conn.peek_post_handshake(&client.transport)), 0)
+	testing.expect_value(t, len(quic.peek_post_handshake(&client.transport)), 0)
 }

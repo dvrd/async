@@ -3,7 +3,7 @@ package main
 import "shared:async/tls"
 import "core:fmt"
 import "core:net"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "core:os"
 import "core:time"
 import http3 "shared:async/http/v3"
@@ -37,7 +37,7 @@ main :: proc() {
 	assert(c != nil && c.transport.seen_done && c.transport.migration.declined_preferred.used)
 	for entry in c.transport.migration.peer {assert(!entry.used || entry.sequence != 1)}
 	clock := i64(time.tick_diff({}, time.tick_now())) / i64(time.Millisecond)
-	assert(conn.migrate(&c.transport, clock, candidate) == .None)
+	assert(quic.migrate(&c.transport, clock, candidate) == .None)
 	second := http3.pool_exchange_request(
 		&pool,
 		original,

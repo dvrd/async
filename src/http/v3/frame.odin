@@ -1,7 +1,7 @@
 package http3
 
 import "core:bytes"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import http "shared:async/http"
 
 // One HTTP/3 frame. payload aliases src. Type and length are QUIC varints
@@ -822,14 +822,14 @@ client_exchange_error :: proc(
 	// the octets that would open it), and a STOP_SENDING for a stream it does
 	// not know could be taken for a stream-state error of the connection.
 	if c.adopted {
-		_ = conn.reset_stream_with_error(&c.transport, stream.id, u64(code))
+		_ = quic.reset_stream_with_error(&c.transport, stream.id, u64(code))
 
 		// A direction the server reset needs no STOP_SENDING (RFC 9000
 		// section 3.5).
-		stopped := conn.receive_reset(&c.transport, stream.id)
+		stopped := quic.receive_reset(&c.transport, stream.id)
 
 		if !stopped && (finished || stream.n > 0 || stream.parsed > 0 || stream.frame_active || stream.message.headers > 0) {
-			_ = conn.stop_sending_with_error(&c.transport, stream.id, u64(code))
+			_ = quic.stop_sending_with_error(&c.transport, stream.id, u64(code))
 		}
 	}
 	_ = client_cancel_sections(c)
@@ -893,8 +893,8 @@ live_stream_reset :: proc(s: ^Live, slot: ^In_Stream, code: Error_Code) -> bool 
 		return true
 	}
 
-	reset := conn.reset_stream_with_error(&s.transport, slot.id, u64(code))
-	stopped := conn.stop_sending_with_error(&s.transport, slot.id, u64(code))
+	reset := quic.reset_stream_with_error(&s.transport, slot.id, u64(code))
+	stopped := quic.stop_sending_with_error(&s.transport, slot.id, u64(code))
 	terminal := false
 	stop_requested := false
 

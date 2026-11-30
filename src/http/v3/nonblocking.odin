@@ -13,13 +13,13 @@ import "core:crypto/x509"
 import "core:net"
 import "core:time"
 import "shared:async/tls"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 
 // Pump turns client_pump_once takes before it reports more to do.
 CLIENT_PUMP_TURNS :: 32
 // Datagrams a non-blocking lane takes in on one turn before it drives again,
 // and so acknowledges them: half the transport's received-packet window
-// (harness.K_RECV_WINDOW), which one ACK range must cover.
+// (quic.K_RECV_WINDOW), which one ACK range must cover.
 CLIENT_DRAIN_DATAGRAMS :: 32
 // What client_next_wait reports at most: before adoption, the handshake's
 // timers run on the old 40 ms receive timeout; after it, every timer the
@@ -118,7 +118,7 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 
 	// A held datagram blocks the transport's timers until the socket takes it.
 	if !write {
-		if timer := conn.timer(&c.transport, now); timer.armed && timer.at < earliest {
+		if timer := quic.connection_timer(&c.transport, now); timer.armed && timer.at < earliest {
 			earliest = timer.at
 		}
 	}

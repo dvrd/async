@@ -1,7 +1,7 @@
 package http3
 
 import "shared:async/tls"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "core:fmt"
 import "core:sync"
 import "core:testing"
@@ -157,7 +157,7 @@ e2e_lane_timing :: proc(pool: ^Pool) -> string {
 		}
 
 		now := transport_now()
-		timing := conn.timing_stats(&c.transport, now)
+		timing := quic.timing_stats(&c.transport, now)
 		model := &c.transport.model
 
 		return fmt.tprintf(

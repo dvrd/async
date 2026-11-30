@@ -3,7 +3,7 @@ import "shared:async/tls"
 import "core:fmt"
 import "core:os"
 import "core:net"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -46,7 +46,7 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 				}
 
 				if s.header_at < s.header_n {
-					n, e := conn.write(&p.transport, slot.id, s.header[s.header_at:s.header_n], false)
+					n, e := quic.write(&p.transport, slot.id, s.header[s.header_at:s.header_n], false)
 
 					if e != .None && e != .Capacity {
 						die(p, "raw header")
@@ -63,7 +63,7 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 						v = 1
 					}
 
-					n, e := conn.write(&p.transport, slot.id, chunk[:], false)
+					n, e := quic.write(&p.transport, slot.id, chunk[:], false)
 
 					if e != .None && e != .Capacity {
 						die(p, "raw data")
@@ -73,7 +73,7 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 					continue
 				}
 
-				_, e := conn.write(&p.transport, slot.id, nil, true)
+				_, e := quic.write(&p.transport, slot.id, nil, true)
 
 				if e == .None {
 					slot.request.completed = true; slot.sent = true; live_release(p, &slot)
@@ -353,17 +353,17 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 
 	for !c.response_ready && !c.dead && !client_due(c) {
 		if at < hn {
-			w, we := conn.write(&c.transport, c.want_id, header[at:min(hn, at + 256)], false)
+			w, we := quic.write(&c.transport, c.want_id, header[at:min(hn, at + 256)], false)
 			assert(we == .None || we == .Capacity)
 			at += w
 		} else if body < 128 * 1024 {
 			chunk: [256]u8
 			for &v in chunk {v = 1}
-			w, we := conn.write(&c.transport, c.want_id, chunk[:], false)
+			w, we := quic.write(&c.transport, c.want_id, chunk[:], false)
 			assert(we == .None || we == .Capacity)
 			body += w
 		} else if !fin {
-			_, fe := conn.write(&c.transport, c.want_id, nil, true)
+			_, fe := quic.write(&c.transport, c.want_id, nil, true)
 
 			if fe == .None {
 				fin = true

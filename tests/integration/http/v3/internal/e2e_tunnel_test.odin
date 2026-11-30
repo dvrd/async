@@ -4,7 +4,7 @@ import "core:fmt"
 import "core:sync"
 import "core:testing"
 import "core:time"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 
 E2E_Tunnel_Fixture :: struct {
 	f:      ^E2E,
@@ -265,7 +265,7 @@ e2e_tunnel_half_close_and_reset_each_way :: proc(t: ^testing.T) {
 	sync.unlock(&x.f.lock)
 	stopped := e2e_tunnel_run(tunnel, 5000, 2500, false, false, 10 * time.Second)
 	testing.expectf(t, stopped.error == .None && stopped.bad_at < 0, "before a client STOP_SENDING: %v", stopped.error)
-	testing.expect_value(t, conn.stop_sending_with_error(tunnel.stream.transport, tunnel.stream.id, u64(Error_Code.H3_Request_Incomplete)), conn.Error.None)
+	testing.expect_value(t, quic.stop_sending_with_error(tunnel.stream.transport, tunnel.stream.id, u64(Error_Code.H3_Request_Incomplete)), quic.Connection_Error.None)
 	_ = e2e_tunnel_run(tunnel, 1000, 0, false, false, 2 * time.Second, 5000)
 	stop_code: Maybe(u64)
 	for waited := time.now(); time.since(waited) < 5 * time.Second; {

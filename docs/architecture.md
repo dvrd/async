@@ -6,14 +6,14 @@ Each other directory of Odin source files under `src/` is a capsule. A capsule m
 
 | Layer | Packages |
 | --- | --- |
-| 0 | `budget`, `compress`, `http`, `http/hpack`, `owned`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
+| 0 | `budget`, `compress`, `http`, `http/hpack`, `owned`, `runtime` |
 | 1 | `http/v1`, `http/v2`, `tls`, `websocket` |
 | 2 | `quic` |
-| 3 | `quic/harness` |
-| 4 | `quic/conn` |
-| 5 | `http/v3` |
+| 3 | `http/v3` |
 
 `tls` holds the credential (`credential_*`, `src/tls/credential.odin`), the credential store (`credential_store_*`, `credential_store.odin`) and its leases (`credential_lease_*`, `credential_lease.odin`); they were two packages of their own until every one of their users also imported `tls` (docs/migration.md, "The credential packages are part of tls").
+
+`quic` is one package, as `tls` is: packet protection and the handshake (`packet.odin`, `handshake.odin`, `retry.odin`), the loss recovery and congestion model every connection runs on (`recovery_model.odin`, `recovery.odin`, `recovery_wire.odin`), the connection (`connection.odin`, `early.odin`, `migration.odin`, `stream.odin`, `udp.odin`), ECN accounting (`ecn.odin`) and the idle timeout (`idle.odin`). The connection is its main object, so `read`, `write` or `close` take a `^Connection`; a name that would not say what it acts on carries its object's prefix (`connection_init`, `recovery_init`, `ecn_init`, `idle_configure`).
 
 Adding a package: give it a layer in `LAYERS` (`tools/harness/suites.odin`) equal to one more than the highest layer it imports. An import that would need a higher layer means the code belongs in a higher package or in the root. A package with no capsule dependencies belongs in layer 0. Exclude the temporary exceptions below when computing depth.
 

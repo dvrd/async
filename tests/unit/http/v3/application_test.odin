@@ -9,9 +9,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
-import "shared:async/quic/conn"
-import "shared:async/quic/harness"
-import "shared:async/quic/sim"
+import sim "../../../tests/support/quic_sim"
 import "shared:async/tls"
 
 // The glitch budget spends a token per glitch, refills at its rate up to the
@@ -49,7 +47,7 @@ h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
 }
 
 // One drive of a response writes as much of the body as the stream takes, a
-// conn.STREAM_BYTES piece after another, so the drive's pump sends full
+// quic.CONNECTION_STREAM_BYTES piece after another, so the drive's pump sends full
 // packets. A writer that stopped once a DATA frame was not yet whole took one
 // piece a drive, and the pump sent a packet per piece.
 @(test)
@@ -65,7 +63,7 @@ h3_response_writer_fills_the_stream_on_one_drive :: proc(t: ^testing.T) {
 	}
 
 	assert(
-		conn.init(
+		quic.connection_init(
 			&s.transport,
 			{
 				role = .Server,
@@ -79,9 +77,9 @@ h3_response_writer_fills_the_stream_on_one_drive :: proc(t: ^testing.T) {
 		) ==
 		.None,
 	)
-	defer conn.destroy(&s.transport)
+	defer quic.connection_destroy(&s.transport)
 	pair_settle(t, p)
-	n, e := conn.write(p.client, 0, []u8{1}, true)
+	n, e := quic.write(p.client, 0, []u8{1}, true)
 	assert(n == 1 && e == .None)
 	pair_settle(t, p)
 	s.adopted = true
@@ -194,8 +192,8 @@ h3_quic_clock_uses_monotonic_milliseconds :: proc(t: ^testing.T) {
 	testing.expect(t, after > before && after - before <= max(i64(1), elapsed_ms) * 4 + 10)
 }
 
-// Two conn endpoints on the sim carry HTTP/3 bytes through conn.write,
-// conn.pump, conn.ingest and conn.read. This is not an independent HTTP/3
+// Two conn endpoints on the sim carry HTTP/3 bytes through quic.write,
+// quic.pump, quic.ingest and quic.read. This is not an independent HTTP/3
 // peer. Linux is not run from this suite.
 
 Flight :: struct {
@@ -416,7 +414,7 @@ free_flight :: proc(f: ^Flight) {
 	free(f)
 }
 
-wide_limits :: proc() -> harness.Limits {
+wide_limits :: proc() -> quic.Recovery_Limits {
 	return {
 		max_data = 1 << 20,
 		max_stream_data = 1 << 20,
@@ -427,7 +425,7 @@ wide_limits :: proc() -> harness.Limits {
 	}
 }
 
-material_of :: proc(f: ^Flight) -> conn.Material {
+material_of :: proc(f: ^Flight) -> quic.Connection_Material {
 	return {
 		shared = f.shared,
 		client_hello = f.ch[:f.ch_n],
@@ -441,7 +439,7 @@ material_of :: proc(f: ^Flight) -> conn.Material {
 }
 
 Pair :: struct {
-	client, server: ^conn.Connection,
+	client, server: ^quic.Connection,
 	link:           sim.Link,
 	slots:          []sim.Packet_Slot,
 	payloads:       []u8,
@@ -452,13 +450,13 @@ Pair :: struct {
 open_pair :: proc(t: ^testing.T) -> ^Pair {
 	p := new(Pair)
 	p.flight = build_flight(t)
-	p.client = new(conn.Connection)
-	p.server = new(conn.Connection)
+	p.client = new(quic.Connection)
+	p.server = new(quic.Connection)
 	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
 	testing.expect_value(
 		t,
-		conn.init(
+		quic.connection_init(
 			p.client,
 			{
 				role = quic.Role.Client,
@@ -473,7 +471,7 @@ open_pair :: proc(t: ^testing.T) -> ^Pair {
 	)
 	testing.expect_value(
 		t,
-		conn.init(
+		quic.connection_init(
 			p.server,
 			{
 				role = quic.Role.Server,
@@ -486,8 +484,8 @@ open_pair :: proc(t: ^testing.T) -> ^Pair {
 		),
 		.None,
 	)
-	testing.expect_value(t, conn.refuse_zero_rtt(p.client), .None)
-	testing.expect_value(t, conn.refuse_zero_rtt(p.server), .None)
+	testing.expect_value(t, quic.refuse_zero_rtt(p.client), .None)
+	testing.expect_value(t, quic.refuse_zero_rtt(p.server), .None)
 	p.slots = make([]sim.Packet_Slot, 64)
 	p.payloads = make([]u8, 64 * 1200)
 	p.timers = make([]sim.Timer_Slot, 16)
@@ -504,15 +502,15 @@ close_pair :: proc(p: ^Pair) {
 	delete(p.slots)
 	delete(p.payloads)
 	delete(p.timers)
-	conn.destroy(p.client)
-	conn.destroy(p.server)
+	quic.connection_destroy(p.client)
+	quic.connection_destroy(p.server)
 	free(p.client)
 	free(p.server)
 	free_flight(p.flight)
 	free(p)
 }
 
-pair_ends :: proc(c: ^conn.Connection, p: ^Pair) -> (sim.Address, sim.Address) {
+pair_ends :: proc(c: ^quic.Connection, p: ^Pair) -> (sim.Address, sim.Address) {
 	if c == p.client {
 		return {peer = 1, path = 1}, {peer = 2, path = 2}
 	}
@@ -520,9 +518,9 @@ pair_ends :: proc(c: ^conn.Connection, p: ^Pair) -> (sim.Address, sim.Address) {
 	return {peer = 2, path = 2}, {peer = 1, path = 1}
 }
 
-pair_post :: proc(p: ^Pair, c: ^conn.Connection) -> (int, conn.Error) {
-	buf: [conn.MAX_DATAGRAM]u8
-	n, err := conn.pump(c, i64(p.link.now), buf[:])
+pair_post :: proc(p: ^Pair, c: ^quic.Connection) -> (int, quic.Connection_Error) {
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, err := quic.pump(c, i64(p.link.now), buf[:])
 	if err != .None || n == 0 {
 		return n, err
 	}
@@ -534,8 +532,8 @@ pair_post :: proc(p: ^Pair, c: ^conn.Connection) -> (int, conn.Error) {
 	return n, .None
 }
 
-pair_deliver :: proc(p: ^Pair) -> conn.Error {
-	buf: [conn.MAX_DATAGRAM]u8
+pair_deliver :: proc(p: ^Pair) -> quic.Connection_Error {
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
 
 	for {
 		ev, ok, err := sim.step(&p.link, p.link.now, buf[:])
@@ -549,7 +547,7 @@ pair_deliver :: proc(p: ^Pair) -> conn.Error {
 			continue
 		}
 		target := p.server if ev.destination.peer == 2 else p.client
-		e := conn.ingest(target, i64(ev.at), ev.source.path, buf[:ev.size])
+		e := quic.ingest(target, i64(ev.at), ev.source.path, buf[:ev.size])
 		if e != .None && e != .Discarded {
 			return e
 		}
@@ -571,8 +569,8 @@ pair_settle :: proc(t: ^testing.T, p: ^Pair) {
 			return
 		}
 
-		if conn.established(p.client) &&
-		   conn.established(p.server) &&
+		if quic.established(p.client) &&
+		   quic.established(p.server) &&
 		   p.link.stats.packets == 0 &&
 		   cn == 0 &&
 		   sn == 0 {
@@ -585,7 +583,7 @@ pair_settle :: proc(t: ^testing.T, p: ^Pair) {
 
 open_endpoint :: proc(
 	ep: ^Endpoint,
-	connection: ^conn.Connection,
+	connection: ^quic.Connection,
 	role: Role,
 	enc_e: []Entry,
 	enc_s: []u8,
@@ -821,17 +819,17 @@ probe_rejected_stream_is_adopted_later :: proc(t: ^testing.T) {
 	defer free(p)
 	p.flight = build_flight(t)
 	defer free_flight(p.flight)
-	p.client = new(conn.Connection)
+	p.client = new(quic.Connection)
 	defer free(p.client)
 	p.server = &s.transport
 	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
-	assert(conn.init(p.client, {role = quic.Role.Client, local_cid = local[:], peer_cid = peer[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
-	assert(conn.init(p.server, {role = quic.Role.Server, local_cid = peer[:], peer_cid = local[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
-	defer conn.destroy(p.client)
-	defer conn.destroy(p.server)
-	_ = conn.refuse_zero_rtt(p.client)
-	_ = conn.refuse_zero_rtt(p.server)
+	assert(quic.connection_init(p.client, {role = quic.Role.Client, local_cid = local[:], peer_cid = peer[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
+	assert(quic.connection_init(p.server, {role = quic.Role.Server, local_cid = peer[:], peer_cid = local[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
+	defer quic.connection_destroy(p.client)
+	defer quic.connection_destroy(p.server)
+	_ = quic.refuse_zero_rtt(p.client)
+	_ = quic.refuse_zero_rtt(p.server)
 	p.slots = make([]sim.Packet_Slot, 64)
 	p.payloads = make([]u8, 64 * 1200)
 	p.timers = make([]sim.Timer_Slot, 16)
@@ -841,7 +839,7 @@ probe_rejected_stream_is_adopted_later :: proc(t: ^testing.T) {
 	assert(sim.init(&p.link, p.slots, p.payloads, 1200, p.timers) == .None)
 	defer sim.destroy(&p.link)
 	pair_settle(t, p)
-	testing.expect(t, conn.established(p.server))
+	testing.expect(t, quic.established(p.server))
 
 	s.adopted = true
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}).kind == .None)
@@ -1225,7 +1223,7 @@ h3_phase_native_exact_credit_blocks_headers_body_and_connect_but_not_empty_fin :
 	}
 
 	assert(
-		conn.init(
+		quic.connection_init(
 			&s.transport,
 			{
 				role = .Server,
@@ -1238,11 +1236,11 @@ h3_phase_native_exact_credit_blocks_headers_body_and_connect_but_not_empty_fin :
 		) ==
 		.None,
 	)
-	defer conn.destroy(&s.transport)
+	defer quic.connection_destroy(&s.transport)
 	pair_settle(t, p)
 
 	for id in ([]u64{0, 4, 8, 12, 16, 20}) {
-		n, e := conn.write(p.client, id, []u8{1}, true)
+		n, e := quic.write(p.client, id, []u8{1}, true)
 		assert(n == 1 && e == .None)
 	}
 
@@ -1365,7 +1363,7 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 	}
 
 	assert(
-		conn.init(
+		quic.connection_init(
 			&s.transport,
 			{
 				role = .Server,
@@ -1378,10 +1376,10 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 		) ==
 		.None,
 	)
-	defer conn.destroy(&s.transport); pair_settle(t, p)
+	defer quic.connection_destroy(&s.transport); pair_settle(t, p)
 
 	for id in ([]u64{0, 4, 8}) {
-		n, e := conn.write(p.client, id, []u8{1}, true)
+		n, e := quic.write(p.client, id, []u8{1}, true)
 		assert(n == 1 && e == .None)
 	}
 

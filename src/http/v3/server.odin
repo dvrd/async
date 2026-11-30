@@ -4,9 +4,7 @@ import "core:crypto"
 import "shared:async/tls"
 import "core:fmt"
 import "core:net"
-import clock "shared:async/quic/idle"
 import "shared:async/quic"
-import "shared:async/quic/conn"
 import "core:time"
 import "core:mem"
 
@@ -410,7 +408,7 @@ Live :: struct {
 	// whether request_idle_timeout already sent GOAWAY for it.
 	request_quiet_at:                                          i64,
 	request_idle_closing:                                      bool,
-	idle:                                                      clock.State,
+	idle:                                                      quic.Idle_State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
 	peer_ack_delay_exponent:                                   u64,
@@ -438,7 +436,7 @@ Live :: struct {
 	on_request_user:                                           rawptr,
 	on_request_release:                                        Request_Release,
 	allocator:                                                 mem.Allocator,
-	transport:                                                 conn.Connection,
+	transport:                                                 quic.Connection,
 	adopted:                                                   bool,
 	hs:                                                        quic.Handshake,
 	owner:                                                     tls.Server_Handshake,
@@ -551,7 +549,7 @@ die_h3 :: proc(state: ^Live, site: string, failure: Error) {
 // packet that says so. A transport that has already failed or closed refuses,
 // and nothing is sent.
 live_close_notify :: proc(state: ^Live, code: Error_Code) {
-	if !state.adopted || conn.close_with_application_error(&state.transport, u64(code)) != .None {
+	if !state.adopted || quic.close_with_application_error(&state.transport, u64(code)) != .None {
 		return
 	}
 
@@ -564,7 +562,7 @@ live_close_notify :: proc(state: ^Live, code: Error_Code) {
 			&state.pending_output,
 			packet[:n],
 			to,
-			conn.output_ecn(&state.transport),
+			quic.output_ecn(&state.transport),
 			&state.transport,
 		)
 	}
@@ -619,7 +617,7 @@ live_close :: proc(state: ^Live) {
 	}
 
 	if state.adopted || state.early_started {
-		conn.destroy(&state.transport)
+		quic.connection_destroy(&state.transport)
 		state.adopted = false
 		state.early_started = false
 	}
@@ -875,7 +873,7 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 		}
 
 		if err != .None || consumed <= 0 {
-			if state.adopted && conn.observe_unrouted_reset(&state.transport, datagram[at:]) {
+			if state.adopted && quic.observe_unrouted_reset(&state.transport, datagram[at:]) {
 				live_reset_terminal(state)
 			}
 
@@ -935,7 +933,7 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 				from = state.peer
 			}
 
-			if e := conn.ingest_from_ecn(
+			if e := quic.ingest_from_ecn(
 				&state.transport,
 				transport_now(),
 				from,
@@ -1090,10 +1088,10 @@ live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
 	}
 
 	quic.handshake_note_authenticated_pn(&state.hs, .Initial, full)
-	clock.received(&state.idle, transport_now())
+	quic.idle_received(&state.idle, transport_now())
 
 	if state.early_started {
-		clock.received(&state.transport.idle, transport_now())
+		quic.idle_received(&state.transport.idle, transport_now())
 	}
 
 	handshake_ecn_receive(&state.handshake_ecn, 0, full, state.incoming_metadata)
@@ -1222,10 +1220,10 @@ live_open_protected :: proc(state: ^Live, packet: []u8, level: Live_Level, dcid_
 	}
 
 	quic.handshake_note_authenticated_pn(&state.hs, qlevel, full)
-	clock.received(&state.idle, transport_now())
+	quic.idle_received(&state.idle, transport_now())
 
 	if state.early_started {
-		clock.received(&state.transport.idle, transport_now())
+		quic.idle_received(&state.transport.idle, transport_now())
 	}
 
 	handshake_ecn_receive(&state.handshake_ecn, int(level), full, state.incoming_metadata)
@@ -1697,10 +1695,10 @@ live_send_datagram :: proc(state: ^Live, payload: []u8, budget: ^int) -> bool {
 	}
 
 	handshake_ecn_sent(&state.handshake_ecn, level, state.next_pn[level] - 1, mark)
-	clock.sent(&state.idle, transport_now(), state.handshake_output_eliciting)
+	quic.idle_sent(&state.idle, transport_now(), state.handshake_output_eliciting)
 
 	if state.early_started {
-		clock.sent(&state.transport.idle, transport_now(), state.handshake_output_eliciting)
+		quic.idle_sent(&state.transport.idle, transport_now(), state.handshake_output_eliciting)
 	}
 
 	state.bytes_out += wrote
@@ -2223,7 +2221,7 @@ live_parse_params :: proc(state: ^Live, src: []u8) {
 		switch id {
 		case 0x01:
 			state.peer_idle_ms = integer
-			_ = clock.configure(&state.idle, idle_config_ms(state.config.idle), integer, transport_now())
+			_ = quic.idle_configure(&state.idle, idle_config_ms(state.config.idle), integer, transport_now())
 		case 0x0b:
 			state.peer_ack_delay_ms = integer
 		case 0x0a:
@@ -2624,7 +2622,7 @@ live_goaway_now :: proc(p: ^Live) {
 			break
 		}
 
-		if !udp_submit(p.socket, &p.pending_output, packet[:n], to, conn.output_ecn(&p.transport), &p.transport) {
+		if !udp_submit(p.socket, &p.pending_output, packet[:n], to, quic.output_ecn(&p.transport), &p.transport) {
 			break
 		}
 	}
@@ -2890,13 +2888,13 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 		// the socket takes it (live_send_application), so it waits on write
 		// readiness instead of a timer that is already due.
 		if established && p.pending_output.n == 0 {
-			timer := conn.timer(&p.transport, now)
+			timer := quic.connection_timer(&p.transport, now)
 
 			if timer.armed {
 				note(&earliest, timer.at)
 			}
 		} else if !established && p.idle.initialized {
-			if at, idle_armed := clock.deadline(&p.idle, 1000); idle_armed {
+			if at, idle_armed := quic.idle_deadline(&p.idle, 1000); idle_armed {
 				note(&earliest, at)
 			}
 		}
@@ -2997,12 +2995,12 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				}
 
 				cid := view.invariant.destination_id
-				if (p.adopted && conn.accepts_destination_id(&p.transport, cid)) ||
+				if (p.adopted && quic.accepts_destination_id(&p.transport, cid)) ||
 				   string(cid) == string(p.scid[:]) ||
 				   (view.kind == .Initial && string(cid) == string(p.odcid[:p.odcid_len])) ||
 				   (view.kind == .Zero_RTT &&
 						   (p.early_started || p.early_confirmed) &&
-						   conn.accepts_zero_rtt_destination(&p.transport, cid)) {
+						   quic.accepts_zero_rtt_destination(&p.transport, cid)) {
 					// A peer that owns the ID but refuses the source does not
 					// end the search: another may accept it. A datagram for an
 					// ID some peer owns is never taken for a new connection, nor
@@ -3263,7 +3261,7 @@ listener_service :: proc(s: ^Listener, complete: bool) {
 
 		if !p.dead && !ready {
 			now := transport_now()
-			timer := conn.timer(&p.transport, now)
+			timer := quic.connection_timer(&p.transport, now)
 			ready = timer.armed && timer.at <= now
 		}
 
@@ -3271,7 +3269,7 @@ listener_service :: proc(s: ^Listener, complete: bool) {
 			live_send(p)
 		}
 
-		if !live_timing_tick(p) || p.dead || p.adopted && conn.drain_complete(&p.transport, transport_now()) {
+		if !live_timing_tick(p) || p.dead || p.adopted && quic.drain_complete(&p.transport, transport_now()) {
 			live_close(p)
 			free(p)
 			p = nil
@@ -3330,14 +3328,15 @@ listener_pending :: proc(s: ^Listener) -> bool {
 	return false
 }
 
-// Endpoint drives the HTTP/3 codec over a core:net/quic/conn.Connection.
+// Endpoint drives the HTTP/3 codec over a quic.Connection.
 // Core owns retained STREAM bytes, flow control, ACKs and loss recovery. This
 // low-level helper admits messages up to STREAM_BYTES; Live and Client stream
 // larger messages through bounded incremental application buffers. Material
 // initialization is for deterministic fixtures; live TLS drivers transfer their
-// authenticated handshake with conn.adopt_established.
+// authenticated handshake with quic.adopt_established.
 
-STREAM_CAP :: conn.STREAM_BYTES
+STREAM_CAP :: quic.CONNECTION_STREAM_BYTES
+ENDPOINT_STREAMS :: quic.CONNECTION_STREAMS
 
 Inbound :: struct {
 	type:        u64,
@@ -3365,19 +3364,19 @@ Drive_Stream :: struct {
 }
 
 Endpoint :: struct {
-	quic:    ^conn.Connection,
+	quic:    ^quic.Connection,
 	role:    Role,
 	limits:  Limits,
 	ends:    Endpoint_Streams,
 	peer:    Peer_Settings,
 	enc:     Encoder,
 	dec:     Decoder,
-	streams: [conn.STREAMS]Drive_Stream,
+	streams: [ENDPOINT_STREAMS]Drive_Stream,
 }
 
 endpoint_init :: proc(
 	ep: ^Endpoint,
-	connection: ^conn.Connection,
+	connection: ^quic.Connection,
 	role: Role,
 	enc_entries: []Entry,
 	enc_storage: []u8,
@@ -3498,7 +3497,7 @@ encode_control :: proc(dst: []u8, settings: []Setting) -> (int, Error) {
 }
 
 // Headers plus an optional DATA frame. Admits both with stream_frame.
-// Does not call conn.write; a message larger than the QUIC stream buffer
+// Does not call quic.write; a message larger than the QUIC stream buffer
 // is reported by write_stream.
 encode_message :: proc(
 	ep: ^Endpoint,
@@ -3557,12 +3556,12 @@ encode_message :: proc(
 	return total, {}
 }
 
-write_stream :: proc(ep: ^Endpoint, id: u64, data: []u8, fin: bool) -> (int, conn.Error) {
+write_stream :: proc(ep: ^Endpoint, id: u64, data: []u8, fin: bool) -> (int, quic.Connection_Error) {
 	if ep == nil || ep.quic == nil {
 		return 0, .Invalid
 	}
 
-	return conn.write(ep.quic, id, data, fin)
+	return quic.write(ep.quic, id, data, fin)
 }
 
 write_message :: proc(
@@ -3576,7 +3575,7 @@ write_message :: proc(
 ) -> (
 	int,
 	Error,
-	conn.Error,
+	quic.Connection_Error,
 ) {
 	n, err := encode_message(ep, id, dst, fields, body, kind)
 	if err.kind != .None {
@@ -3588,7 +3587,7 @@ write_message :: proc(
 
 // Frame bytes only. Does not admit the frame. The receiver still runs
 // stream_frame, so a DATA frame before HEADERS stays a connection error.
-write_frame :: proc(ep: ^Endpoint, id: u64, type: u64, payload: []u8, fin: bool) -> (int, Error, conn.Error) {
+write_frame :: proc(ep: ^Endpoint, id: u64, type: u64, payload: []u8, fin: bool) -> (int, Error, quic.Connection_Error) {
 	if ep == nil {
 		return 0, {kind = .Invalid_Config}, .None
 	}
@@ -3605,7 +3604,7 @@ write_frame :: proc(ep: ^Endpoint, id: u64, type: u64, payload: []u8, fin: bool)
 	return wn, {}, qerr
 }
 
-// Pulls whatever conn.read has, then decodes one frame or one QPACK
+// Pulls whatever quic.read has, then decodes one frame or one QPACK
 // instruction. Frame and QPACK failures leave the buffer where it was and
 // report consumed 0. H3_MESSAGE_ERROR still reports the frame's consumed
 // count. Blocked does not wait.
@@ -3620,7 +3619,7 @@ accept_frame :: proc(
 	kind: Section_Kind,
 ) -> (
 	Inbound,
-	conn.Error,
+	quic.Connection_Error,
 ) {
 	if ep == nil || ep.quic == nil {
 		return {error = {kind = .Invalid_Config}}, .Invalid
@@ -3658,7 +3657,7 @@ drive_slot :: proc(ep: ^Endpoint, id: u64, create: bool) -> ^Drive_Stream {
 	return nil
 }
 
-read_stream :: proc(ep: ^Endpoint, id: u64) -> conn.Error {
+read_stream :: proc(ep: ^Endpoint, id: u64) -> quic.Connection_Error {
 	slot := drive_slot(ep, id, true)
 
 	if slot == nil {
@@ -3676,7 +3675,7 @@ read_stream :: proc(ep: ^Endpoint, id: u64) -> conn.Error {
 	}
 
 	dst := slot.raw[slot.n:][:free]
-	n, fin, err := conn.read(ep.quic, id, dst)
+	n, fin, err := quic.read(ep.quic, id, dst)
 
 	if err != .None {
 		if slot.n == 0 && !slot.opened {

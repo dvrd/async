@@ -1,13 +1,11 @@
 package http3
 
 import "core:net"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "shared:async/tls"
 import "core:time"
 import "core:fmt"
 import "core:crypto/x509"
-import "shared:async/quic"
-import clock "shared:async/quic/idle"
 
 // Request fields remain stable until on_request_release. Callbacks run only on
 // the caller of live_step/listener_step; user_data belongs to the application.
@@ -118,7 +116,7 @@ Client_Request :: struct {
 
 // A full congestion/recovery window pauses output while receive/timer progress
 // continues. It does not turn an accepted retained flight into a failed request.
-transport_output_wait :: proc(error: conn.Error) -> bool {
+transport_output_wait :: proc(error: quic.Connection_Error) -> bool {
 	#partial switch error {
 	case .Congestion, .Anti_Amplification, .Capacity, .Not_Ready, .Discarded:
 		return true
@@ -272,7 +270,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	adoption_error := conn.adopt_established(&s.transport, &s.hs, live_adopt_config(s))
+	adoption_error := quic.adopt_established(&s.transport, &s.hs, live_adopt_config(s))
 
 	if adoption_error != .None {
 		die(s, "application adoption")
@@ -280,7 +278,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	}
 
 	if s.send_n[2] > 0 {
-		if ticket_error := conn.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); ticket_error != .None {
+		if ticket_error := quic.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); ticket_error != .None {
 			die(s, "ticket queue")
 			return false
 		}
@@ -295,7 +293,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	if migration_error := conn.migration_enable(
+	if migration_error := quic.migration_enable(
 		&s.transport,
 		s.peer,
 		s.peer_active_cid,
@@ -309,7 +307,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	}
 
 	s.migration_ready = true
-	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
@@ -381,7 +379,7 @@ live_stream_drop :: proc(s: ^Live, id: u64) {
 	discarded: [1024]u8
 
 	for _ in 0 ..< 8 {
-		n, fin, e := conn.read(&s.transport, id, discarded[:])
+		n, fin, e := quic.read(&s.transport, id, discarded[:])
 
 		if e != .None || n == 0 || fin {
 			break
@@ -398,7 +396,7 @@ live_receive_application :: proc(s: ^Live) {
 	after: Maybe(u64)
 
 	for {
-		id, ok := conn.next_readable(&s.transport, after)
+		id, ok := quic.next_readable(&s.transport, after)
 
 		if !ok {
 			break
@@ -425,8 +423,8 @@ live_receive_application :: proc(s: ^Live) {
 				return
 			}
 
-			_ = conn.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
-			_ = conn.stop_sending_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
+			_ = quic.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
+			_ = quic.stop_sending_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
 			live_stream_drop(s, id)
 			continue
 		}
@@ -444,7 +442,7 @@ live_receive_application :: proc(s: ^Live) {
 				scratch: [1024]u8
 
 				for _ in 0 ..< 64 {
-					n, fin, e := conn.read(&s.transport, id, scratch[:])
+					n, fin, e := quic.read(&s.transport, id, scratch[:])
 
 					if e != .None || fin || n == 0 {
 						break
@@ -455,7 +453,7 @@ live_receive_application :: proc(s: ^Live) {
 			continue
 		}
 
-		if _, stopped := conn.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
+		if _, stopped := quic.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
 			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
 				return
 			}
@@ -463,7 +461,7 @@ live_receive_application :: proc(s: ^Live) {
 			continue
 		}
 
-		if conn.receive_reset(&s.transport, id) {
+		if quic.receive_reset(&s.transport, id) {
 			if id & 2 != 0 {
 				if slot.opened && qpack_critical_stream(slot.class) {
 					die_h3(s, "critical stream reset", connection_error(.H3_Closed_Critical_Stream))
@@ -475,7 +473,7 @@ live_receive_application :: proc(s: ^Live) {
 				// Taking the reset is what lets the transport drop the record:
 				// nothing else reads a unidirectional stream that was released.
 				taken: [1]u8
-				_, _, _ = conn.read(&s.transport, id, taken[:])
+				_, _, _ = quic.read(&s.transport, id, taken[:])
 				continue
 			}
 
@@ -486,9 +484,9 @@ live_receive_application :: proc(s: ^Live) {
 			// The peer ended its direction by reset. This one ends too (an
 			// answer has no reader), and the reset is taken, so that both
 			// transports can drop the stream's record.
-			_ = conn.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Cancelled))
+			_ = quic.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Cancelled))
 			taken: [1]u8
-			_, _, _ = conn.read(&s.transport, id, taken[:])
+			_, _, _ = quic.read(&s.transport, id, taken[:])
 			continue
 		}
 
@@ -528,7 +526,7 @@ live_receive_application :: proc(s: ^Live) {
 				return
 			}
 
-			n, fin, e := conn.read(&s.transport, id, slot.buf[slot.contig:])
+			n, fin, e := quic.read(&s.transport, id, slot.buf[slot.contig:])
 
 			if e != .None {
 				die(s, "stream read")
@@ -1134,7 +1132,7 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 	n, e := bounded_stream_write(
 		&s.transport,
 		out.id,
-		out.data[out.sent:min(out.n, out.sent + conn.STREAM_BYTES)],
+		out.data[out.sent:min(out.n, out.sent + quic.CONNECTION_STREAM_BYTES)],
 		false,
 	)
 
@@ -1147,7 +1145,7 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 }
 
 // Steps a request or response body writer takes on one drive: each writes a
-// conn.STREAM_BYTES piece of a DATA frame or encodes the next frame, five to a
+// quic.CONNECTION_STREAM_BYTES piece of a DATA frame or encodes the next frame, five to a
 // 1 KiB frame, so some 64 KiB. Writing until the drive's pump runs fills whole
 // packets; a writer that stopped after one piece sent a packet per piece. A
 // blocking read source still gives one chunk a drive.
@@ -1167,7 +1165,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if slot.response_at < slot.response_n {
-			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + conn.STREAM_BYTES)]
+			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + quic.CONNECTION_STREAM_BYTES)]
 			n, e := bounded_stream_write(&s.transport, slot.id, piece, false)
 
 			if slot.rate_started {
@@ -1177,7 +1175,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			if e != .None && !stream_write_wait(e) {
 				// A peer that asked for this one response to stop (it may do so
 				// without ending or resetting its request) cancelled a stream.
-				if _, stopped := conn.receive_stop_error(&s.transport, slot.id); stopped {
+				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
 					_ = live_cancel_request(s, slot)
 					return
 				}
@@ -1313,7 +1311,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			}
 
 			if e != .None {
-				if _, stopped := conn.receive_stop_error(&s.transport, slot.id); stopped {
+				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
 					_ = live_cancel_request(s, slot)
 					return
 				}
@@ -1436,10 +1434,10 @@ live_send_application :: proc(s: ^Live) {
 
 	packet: [1200]u8
 	now := transport_now()
-	timer := conn.timer(&s.transport, now)
+	timer := quic.connection_timer(&s.transport, now)
 
 	if timer.armed && timer.at <= now {
-		n, e := conn.on_timeout(&s.transport, now, packet[:])
+		n, e := quic.connection_on_timeout(&s.transport, now, packet[:])
 
 		if e != .None && !transport_output_wait(e) {
 			die(s, "application timeout")
@@ -1452,7 +1450,7 @@ live_send_application :: proc(s: ^Live) {
 				&s.pending_output,
 				packet[:n],
 				application_destination(&s.transport, s.migration_ready, s.peer),
-				conn.output_ecn(&s.transport),
+				quic.output_ecn(&s.transport),
 				&s.transport,
 			) {
 				die(s, "timeout send")
@@ -1486,7 +1484,7 @@ live_send_application :: proc(s: ^Live) {
 			&s.pending_output,
 			packet[:n],
 			destination,
-			conn.output_ecn(&s.transport),
+			quic.output_ecn(&s.transport),
 			&s.transport,
 		) {
 			die(s, "application send")
@@ -1510,7 +1508,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	// A response whose FIN the transport took is released, but its tail may
 	// still wait in the transport, unsent or unacknowledged: it is measured
 	// until it is acknowledged, its octets as the peer acknowledges them.
-	tail: ^conn.Buf
+	tail: ^quic.Buf
 
 	if slot.released {
 		if !slot.sent {
@@ -1588,7 +1586,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	// once it has, the stream can no longer be reset (RFC 9000 section 3.1)
 	// and the connection is closed as for a request deadline.
 	if !tail.fin_sent && !tail.reset {
-		if conn.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Cancelled)) == .None {
+		if quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Cancelled)) == .None {
 			// Measured no more: the reset ends what it owed.
 			slot.sent = false
 			return true
@@ -1663,7 +1661,7 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	return true
 }
 
-live_adopt_config :: proc(s: ^Live) -> conn.Adopt_Config {
+live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 	return {
 		role = .Server,
 		local_cid = s.scid[:],
@@ -1826,7 +1824,7 @@ client_exchange_request :: proc(
 	return pool_exchange_request(&pool, address, name, request, roots, deadline)
 }
 client_adopt :: proc(c: ^Client) -> bool {
-	if c.early_started && c.finished_sent && conn.early(&c.transport) {
+	if c.early_started && c.finished_sent && quic.early(&c.transport) {
 		return client_early_confirm(c)
 	}
 
@@ -1838,7 +1836,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		return client_fail(c, .Protocol, "application before finished")
 	}
 
-	e := conn.adopt_established(
+	e := quic.adopt_established(
 		&c.transport,
 		&c.hs,
 		{
@@ -1888,7 +1886,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		if c.have_peer_reset_token {
 			token = c.peer_reset_token[:]
 		}
-		if migration_error := conn.migration_enable(
+		if migration_error := quic.migration_enable(
 			&c.transport,
 			c.peer,
 			c.peer_active_cid,
@@ -1905,7 +1903,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		return false
 	}
 
-	conn.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
+	quic.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
 	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	if !c.codec_ready {
@@ -1941,7 +1939,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 	after: Maybe(u64)
 
 	for {
-		id, ok := conn.next_readable(&c.transport, after)
+		id, ok := quic.next_readable(&c.transport, after)
 
 		if !ok {
 			break
@@ -1963,7 +1961,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 			discarded: [1024]u8
 
 			for _ in 0 ..< 8 {
-				n, fin, read_error := conn.read(&c.transport, id, discarded[:])
+				n, fin, read_error := quic.read(&c.transport, id, discarded[:])
 
 				if read_error != .None || n == 0 || fin {
 					break
@@ -1980,14 +1978,14 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		}
 
 		if stream.discard {
-			if conn.receive_reset(&c.transport, id) {
+			if quic.receive_reset(&c.transport, id) {
 				stream.fin = true
 			}
 
 			scratch: [1024]u8
 
 			for _ in 0 ..< 8 {
-				n, fin, error := conn.read(&c.transport, id, scratch[:])
+				n, fin, error := quic.read(&c.transport, id, scratch[:])
 
 				if fin {
 					stream.fin = true
@@ -2001,8 +1999,8 @@ client_application_receive :: proc(c: ^Client) -> bool {
 			continue
 		}
 
-		if conn.receive_reset(&c.transport, id) {
-			if code, reported := conn.receive_reset_error(&c.transport, id); reported {
+		if quic.receive_reset(&c.transport, id) {
+			if code, reported := quic.receive_reset_error(&c.transport, id); reported {
 				stream.reset_code = code
 				if id == c.want_id {
 					c.reset_code = code
@@ -2025,7 +2023,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 				}
 
 				// A request the server says it did not process may be retried.
-				if code, _ := conn.receive_reset_error(&c.transport, id); code == u64(Error_Code.H3_Request_Rejected) {
+				if code, _ := quic.receive_reset_error(&c.transport, id); code == u64(Error_Code.H3_Request_Rejected) {
 					client_exchange_error(c, stream, .Request_Rejected, "request rejected", .H3_Request_Cancelled)
 					continue
 				}
@@ -2073,7 +2071,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 				return client_fail(c, .Body_Limit, "frame limit")
 			}
 
-			n, fin, e := conn.read(&c.transport, id, stream.buf[stream.n:])
+			n, fin, e := quic.read(&c.transport, id, stream.buf[stream.n:])
 
 			if e != .None {
 				return client_fail(c, .Protocol, "stream read")
@@ -2148,7 +2146,7 @@ client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 	n, e := bounded_stream_write(
 		&c.transport,
 		out.id,
-		out.data[out.sent:min(out.n, out.sent + conn.STREAM_BYTES)],
+		out.data[out.sent:min(out.n, out.sent + quic.CONNECTION_STREAM_BYTES)],
 		false,
 	)
 
@@ -2234,12 +2232,12 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if c.request_at < c.request_n {
-			piece := c.request_wire[c.request_at:min(c.request_n, c.request_at + conn.STREAM_BYTES)]
+			piece := c.request_wire[c.request_at:min(c.request_n, c.request_at + quic.CONNECTION_STREAM_BYTES)]
 			n, e := bounded_stream_write(&c.transport, c.want_id, piece, false); if e != .None && !stream_write_wait(e) {
 				// A server may answer before the request is complete and ask
 				// for the rest not to be sent (RFC 9114 section 4.1.2). The
 				// upload stops; the response is still read.
-				if _, stopped := conn.receive_stop_error(&c.transport, c.want_id); stopped {
+				if _, stopped := quic.receive_stop_error(&c.transport, c.want_id); stopped {
 					c.request_fin = true
 					return true
 				}
@@ -2377,14 +2375,14 @@ client_application_request :: proc(c: ^Client) -> bool {
 			continue
 		}
 
-		_, e := conn.write(&c.transport, c.want_id, nil, true)
+		_, e := quic.write(&c.transport, c.want_id, nil, true)
 
 		if e == .Capacity {
 			return true
 		}
 
 		if e != .None {
-			if _, stopped := conn.receive_stop_error(&c.transport, c.want_id); stopped {
+			if _, stopped := quic.receive_stop_error(&c.transport, c.want_id); stopped {
 				c.request_fin = true
 				return true
 			}
@@ -2442,10 +2440,10 @@ client_application_drive :: proc(c: ^Client) -> bool {
 
 	packet: [1200]u8
 	now := transport_now()
-	timer := conn.timer(&c.transport, now)
+	timer := quic.connection_timer(&c.transport, now)
 
 	if timer.armed && timer.at <= now {
-		n, e := conn.on_timeout(&c.transport, now, packet[:])
+		n, e := quic.connection_on_timeout(&c.transport, now, packet[:])
 
 		if e != .None && !transport_output_wait(e) {
 			return client_fail(c, .Protocol, "application timeout")
@@ -2457,7 +2455,7 @@ client_application_drive :: proc(c: ^Client) -> bool {
 				&c.pending_output,
 				packet[:n],
 				application_destination(&c.transport, c.migration_ready, c.peer),
-				conn.output_ecn(&c.transport),
+				quic.output_ecn(&c.transport),
 				&c.transport,
 			) {
 				return client_fail(c, .Network, "send")
@@ -2489,7 +2487,7 @@ client_application_drive :: proc(c: ^Client) -> bool {
 			&c.pending_output,
 			packet[:n],
 			destination,
-			conn.output_ecn(&c.transport),
+			quic.output_ecn(&c.transport),
 			&c.transport,
 		) {
 			return client_fail(c, .Network, "send")
@@ -2691,7 +2689,7 @@ live_early_start :: proc(s: ^Live, secret: []u8) -> bool {
 		destination = s.retry.claims.retry_source_id[:s.retry.claims.retry_source_id_len]
 	}
 
-	if e := conn.adopt_early(&s.transport, &s.hs, live_adopt_config(s), destination); e != .None {
+	if e := quic.adopt_early(&s.transport, &s.hs, live_adopt_config(s), destination); e != .None {
 		die(s, "early receive adoption")
 		return false
 	}
@@ -2718,7 +2716,7 @@ live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 		from = s.peer
 	}
 
-	if e := conn.ingest_early_ecn(
+	if e := quic.ingest_early_ecn(
 		&s.transport,
 		transport_now(),
 		from,
@@ -2751,7 +2749,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	if e := conn.confirm_early(&s.transport, &s.hs, live_adopt_config(s), true, transport_now(), s.peer); e != .None {
+	if e := quic.confirm_early(&s.transport, &s.hs, live_adopt_config(s), true, transport_now(), s.peer); e != .None {
 		die(s, "early receive confirmation")
 		return false
 	}
@@ -2762,12 +2760,12 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		die(s, "early timing"); return false
 	}; s.early_started = false; s.early_confirmed = true
 	if s.send_n[2] > 0 {
-		if e := conn.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); e != .None {
+		if e := quic.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); e != .None {
 			die(s, "early ticket queue"); return false
 		}; s.send_at[2] = s.send_n[2]
 	}
 
-	if e := conn.migration_enable(
+	if e := quic.migration_enable(
 		&s.transport,
 		s.peer,
 		s.peer_active_cid,
@@ -2778,7 +2776,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 	); e != .None {
 		die(s, "early migration config"); return false
 	}; s.migration_ready = true
-	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
@@ -2835,7 +2833,7 @@ request_phase_begin :: proc(s: ^Live, slot: ^In_Stream, phase: Request_Phase, du
 	}
 
 	slot.phase = phase
-	slot.phase_until = clock.saturating_add(now, handshake_budget_ms(duration))
+	slot.phase_until = quic.idle_saturating_add(now, handshake_budget_ms(duration))
 }
 
 request_phase_observe :: proc(s: ^Live, now: i64) -> bool {
@@ -2936,23 +2934,23 @@ request_phase_tick_slot_at :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool
 	return live_cancel_request(s, slot)
 }
 
-stream_write_wait :: proc(error: conn.Error) -> bool {
+stream_write_wait :: proc(error: quic.Connection_Error) -> bool {
 	return error == .Capacity || error == .Flow_Control
 }
 
-// conn.write admits all bytes or none. A peer can advertise less than one
+// quic.write admits all bytes or none. A peer can advertise less than one
 // HTTP output chunk; probe bounded prefixes without inspecting private credit.
-bounded_stream_write :: proc(transport: ^conn.Connection, id: u64, data: []u8, fin: bool) -> (int, conn.Error) {
+bounded_stream_write :: proc(transport: ^quic.Connection, id: u64, data: []u8, fin: bool) -> (int, quic.Connection_Error) {
 	if len(data) == 0 {
-		return conn.write(transport, id, data, fin)
+		return quic.write(transport, id, data, fin)
 	}
 
-	assert(!fin && len(data) <= conn.STREAM_BYTES)
-	#assert(conn.STREAM_BYTES <= 256)
+	assert(!fin && len(data) <= quic.CONNECTION_STREAM_BYTES)
+	#assert(quic.CONNECTION_STREAM_BYTES <= 256)
 	amount := len(data)
 
 	for _ in 0 ..< 9 {
-		n, error := conn.write(transport, id, data[:amount], false)
+		n, error := quic.write(transport, id, data[:amount], false)
 
 		if error != .Flow_Control || n != 0 || amount == 1 {
 			return n, error
@@ -2966,7 +2964,7 @@ bounded_stream_write :: proc(transport: ^conn.Connection, id: u64, data: []u8, f
 
 request_phase_handler_start :: proc(s: ^Live, slot: ^In_Stream, duration: time.Duration, now: i64) {
 	if s.config.request_phases.enabled {
-		slot.handler_until = clock.saturating_add(now, handshake_budget_ms(duration))
+		slot.handler_until = quic.idle_saturating_add(now, handshake_budget_ms(duration))
 	}
 }
 
@@ -3105,8 +3103,8 @@ server_goaway_frame :: proc(s: ^Live, src: []u8) -> bool {
 	return live_begin_shutdown(s)
 }
 server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
-	_ = conn.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
-	_ = conn.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
+	_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
+	_ = quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
 	slot.discard = true
 	slot.parsed = slot.contig
 	live_release(s, slot)
@@ -3132,8 +3130,8 @@ client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
 	}
 
 	if c.request_queued && !c.response_ready && c.want_id >= cutoff {
-		_ = conn.stop_sending_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
-		_ = conn.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
+		_ = quic.stop_sending_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
+		_ = quic.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
 		c.request_queued = false
 		c.response_ready = true
 		c.err = .Request_Rejected
@@ -3142,7 +3140,7 @@ client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
 	return true
 }
 client_close_application :: proc(c: ^Client, code: Error_Code) {
-	if conn.close_with_application_error(&c.transport, u64(code)) != .None {
+	if quic.close_with_application_error(&c.transport, u64(code)) != .None {
 		return
 	}
 
@@ -3150,7 +3148,7 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 	n, to, _ := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), packet[:])
 
 	if n > 0 {
-		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, conn.output_ecn(&c.transport), &c.transport)
+		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, quic.output_ecn(&c.transport), &c.transport)
 	}
 }
 client_control_failure :: proc(c: ^Client, error: Error) -> bool {
@@ -3284,7 +3282,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 						&c.pending_output,
 						packet[:n],
 						to,
-						conn.output_ecn(&c.transport),
+						quic.output_ecn(&c.transport),
 						&c.transport,
 					) {
 						return .Network
@@ -3335,7 +3333,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 			}
 
 			if !retained {
-				if conn.close_with_application_error(&c.transport, u64(Error_Code.H3_No_Error)) == .None {
+				if quic.close_with_application_error(&c.transport, u64(Error_Code.H3_No_Error)) == .None {
 					c.shutdown.close_started = true
 				}
 			}
@@ -3347,7 +3345,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 server_shutdown_progress :: proc(s: ^Live) {
 	if !s.draining &&
 	   s.adopted &&
-	   conn.remaining_stream_records(&s.transport) <= 4 {
+	   quic.remaining_stream_records(&s.transport) <= 4 {
 		// Stream records are reused as streams close, so this is reached only
 		// when the peer holds nearly every record open at once.
 		_ = live_begin_shutdown(s)
@@ -3376,7 +3374,7 @@ server_shutdown_progress :: proc(s: ^Live) {
 		}
 	}
 
-	if conn.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
+	if quic.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
 		s.shutdown.close_started = true
 	}
 }

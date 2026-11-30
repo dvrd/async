@@ -1,7 +1,7 @@
 package http3
 
 import "core:fmt"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "core:strconv"
 import "core:sync"
 import "core:testing"
@@ -246,7 +246,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 
 	for &slot in pool.slots {
 		if slot.client != nil && slot.client.adopted {
-			send, recv := conn.stream_windows(&slot.client.transport)
+			send, recv := quic.stream_windows(&slot.client.transport)
 			testing.expect_value(t, send, SEND_STREAM_WINDOW)
 			testing.expect_value(t, recv, RECEIVE_STREAM_WINDOW)
 			client_windows += 1
@@ -259,7 +259,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 
 	for peer in f.listener.peers {
 		if peer != nil && !peer.dead {
-			send, recv := conn.stream_windows(&peer.transport)
+			send, recv := quic.stream_windows(&peer.transport)
 			testing.expect_value(t, send, SEND_STREAM_WINDOW)
 			testing.expect_value(t, recv, RECEIVE_STREAM_WINDOW)
 			server_windows += 1
@@ -457,7 +457,7 @@ response_reset_hook :: proc(f: ^E2E) {
 
 		for buffer in peer.transport.bufs {
 			if buffer.used && buffer.id & 3 == 0 && !buffer.reset && buffer.recv_base + u64(buffer.recv_n) > 0 {
-				_ = conn.reset_stream_with_error(&peer.transport, buffer.id, u64(Error_Code.H3_Internal_Error))
+				_ = quic.reset_stream_with_error(&peer.transport, buffer.id, u64(Error_Code.H3_Internal_Error))
 			}
 		}
 	}

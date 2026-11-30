@@ -1,0 +1,440 @@
+package quic
+
+import "core:testing"
+
+@(test)
+amplification_budget_is_three_times_received :: proc(t: ^testing.T) {
+	testing.expect_value(t, recovery_amplification_budget(nil), 0)
+	client: Unit_Hold
+	unit_boot(t, &client, .Client)
+	testing.expect_value(t, recovery_amplification_budget(&client.m), max(int))
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	m := &h.m
+	testing.expect_value(t, recovery_amplification_budget(m), 0)
+	testing.expect(t, server_at_amp_limit(m))
+	m.path_received = 1200
+	m.path_sent = 1000
+	testing.expect_value(t, recovery_amplification_budget(m), 2600)
+	testing.expect(t, !server_at_amp_limit(m))
+	m.path_sent = 4000
+	testing.expect_value(t, recovery_amplification_budget(m), 0) // overshoot clamps to zero
+	m.path_received = max(int)
+	m.path_sent = 10
+	testing.expect_value(t, recovery_amplification_budget(m), max(int) - 10) // no overflow
+	m.address_validated = true
+	testing.expect_value(t, recovery_amplification_budget(m), max(int))
+	testing.expect(t, !server_at_amp_limit(m))
+}
+
+@(test)
+peer_completed_and_any_ack_eliciting :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	testing.expect(t, !peer_completed(&h.m))
+	h.m.handshake_confirmed = true
+	testing.expect(t, peer_completed(&h.m))
+	s: Unit_Hold
+	unit_boot(t, &s, .Server)
+	testing.expect(t, peer_completed(&s.m), "a server never waits on the client's address validation")
+	testing.expect(t, !any_ack_eliciting(&s.m))
+	s.m.spaces[1].ack_eliciting_flight = 1
+	testing.expect(t, any_ack_eliciting(&s.m))
+}
+
+@(test)
+recovery_saturating_add_ignores_negative_and_clamps :: proc(t: ^testing.T) {
+	testing.expect_value(t, recovery_saturating_add(5, 7), i64(12))
+	testing.expect_value(t, recovery_saturating_add(5, -7), i64(5))
+	testing.expect_value(t, recovery_saturating_add(max(i64) - 1, 2), max(i64))
+}
+
+@(test)
+pto_duration_backs_off_and_adds_ack_delay_in_application :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, pto_duration(m, .Initial), i64(333 + 664))
+	testing.expect_value(t, pto_duration(m, .Application), i64(333 + 664 + 25))
+	m.pto_count = 2
+	testing.expect_value(t, pto_duration(m, .Initial), i64(4 * 997))
+	testing.expect_value(t, pto_duration(m, .Application), i64(4 * 997 + 4 * 25))
+	m.pto_count = 1000
+	testing.expect_value(t, pto_duration(m, .Initial), i64(997) << 30) // backoff stops at 2^30
+	m.smoothed_rtt = max(i64) / 2
+	m.rttvar = max(i64)
+	testing.expect_value(t, pto_duration(m, .Application), max(i64))
+	m.pto_count = 0
+	m.smoothed_rtt = 0
+	m.rttvar = 0
+	testing.expect_value(t, pto_duration(m, .Initial), m.granularity)
+}
+
+@(test)
+base_pto_ignores_backoff :: proc(t: ^testing.T) {
+	testing.expect_value(t, recovery_base_pto(nil), i64(1000))
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	h.m.pto_count = 5
+	testing.expect_value(t, recovery_base_pto(&h.m), i64(1022))
+	testing.expect_value(t, recovery_base_pto(&h.m, .Handshake), i64(997))
+}
+
+@(test)
+loss_detection_timer_prefers_loss_then_anti_deadlock_then_probe :: proc(t: ^testing.T) {
+	testing.expect(t, !recovery_loss_detection_timer(nil, 0).armed)
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	timer := recovery_loss_detection_timer(m, 100)
+	testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.at == 1097)
+	testing.expect_value(t, recovery_arm_handshake(m), Recovery_Error.None)
+	timer = recovery_loss_detection_timer(m, 100)
+	testing.expect(t, timer.kind == .Anti_Deadlock_Handshake && timer.space == .Handshake)
+	m.spaces[0].ack_eliciting_flight = 1
+	m.spaces[0].last_ack_eliciting_at = 50
+	timer = recovery_loss_detection_timer(m, 100)
+	testing.expect(t, timer.kind == .Probe && timer.space == .Initial && timer.at == 50 + 997)
+	m.spaces[1].has_loss_at = true
+	m.spaces[1].loss_at = 70
+	timer = recovery_loss_detection_timer(m, 100)
+	testing.expect(t, timer.kind == .Loss && timer.space == .Handshake && timer.at == 70)
+	m.closed = true
+	testing.expect(t, !recovery_loss_detection_timer(m, 100).armed)
+}
+
+@(test)
+loss_detection_timer_holds_application_pto_until_confirmed :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.spaces[2].ack_eliciting_flight = 1
+	m.spaces[2].last_ack_eliciting_at = 10
+	testing.expect(t, !recovery_loss_detection_timer(m, 20).armed)
+	m.handshake_confirmed = true
+	timer := recovery_loss_detection_timer(m, 20)
+	testing.expect(t, timer.armed && timer.space == .Application && timer.at == 10 + 1022)
+	testing.expect(t, !recovery_loss_detection_timer(m, 20, false).armed)
+}
+
+@(test)
+on_timeout_counts_ptos_and_refuses_early_calls :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.handshake_confirmed = true
+	_, _, err := recovery_on_timeout(m, 100, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_State) // nothing armed
+	m.spaces[0].ack_eliciting_flight = 1
+	m.spaces[0].last_ack_eliciting_at = 0
+	_, _, err = recovery_on_timeout(m, 996, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input) // fired before the timer
+	testing.expect_value(t, m.pto_count, 0)
+	_, kind, e2 := recovery_on_timeout(m, 997, nil)
+	testing.expect(t, e2 == .None && kind == .Probe)
+	testing.expect_value(t, m.pto_count, 1)
+	_, _, err = recovery_on_timeout(m, 997, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input) // the backed-off probe is later
+}
+
+// RFC 9002 section 6.2.2.1 and Appendix A.8: a client with nothing in flight
+// before the handshake is confirmed arms the PTO from the event that set the
+// timer. A later look at the timer must not push it back, or it never fires.
+@(test)
+anti_deadlock_timer_runs_from_the_event_that_armed_it :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_at = 0, sent_bytes = 1200, stream_slot = -1}
+	m.live_packets = 1
+	m.peak_packets = 1
+	m.bytes_in_flight = 1200
+	m.spaces[0].ack_eliciting_flight = 1
+	_, err := recovery_acknowledge(m, 100, .Initial, 0, 0, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	// RTT 100, rttvar 50: one PTO is 100 + 4*50 = 300 from the ACK at 100.
+	testing.expect_value(t, pto_duration(m, .Initial), i64(300))
+	for now in ([]i64{100, 200, 399, 5000}) {
+		timer := recovery_loss_detection_timer(m, now)
+		testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.space == .Initial)
+		testing.expect_value(t, timer.at, i64(400))
+	}
+	_, _, early := recovery_on_timeout(m, 399, nil)
+	testing.expect_value(t, early, Recovery_Error.Invalid_Input)
+	testing.expect_value(t, m.pto_count, 0)
+	_, kind, fired := recovery_on_timeout(m, 400, nil)
+	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Initial)
+	testing.expect_value(t, m.pto_count, 1)
+	// The next one runs from the timeout, backed off: 400 + 2*300.
+	testing.expect_value(t, recovery_loss_detection_timer(m, 401).at, i64(1000))
+	testing.expect_value(t, recovery_loss_detection_timer(m, 999).at, i64(1000))
+	_, _, early = recovery_on_timeout(m, 999, nil)
+	testing.expect_value(t, early, Recovery_Error.Invalid_Input)
+	_, kind, fired = recovery_on_timeout(m, 1003, nil)
+	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Initial)
+	testing.expect_value(t, m.pto_count, 2)
+	testing.expect_value(t, recovery_loss_detection_timer(m, 1100).at, i64(1003 + 4 * 300))
+	// Handshake keys rearm it from the latest time the model was handed.
+	testing.expect_value(t, recovery_arm_handshake(m), Recovery_Error.None)
+	timer := recovery_loss_detection_timer(m, 2000)
+	testing.expect(t, timer.kind == .Anti_Deadlock_Handshake && timer.space == .Handshake)
+	testing.expect_value(t, timer.at, i64(1003 + 4 * 300))
+	_, kind, fired = recovery_on_timeout(m, 1003 + 4 * 300, nil)
+	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Handshake)
+	testing.expect_value(t, m.pto_count, 3)
+	// The probe and loss kinds still run from their packets.
+	m.spaces[1].ack_eliciting_flight = 1
+	m.spaces[1].last_ack_eliciting_at = 50
+	timer = recovery_loss_detection_timer(m, 9000)
+	testing.expect(t, timer.kind == .Probe && timer.at == 50 + 8 * 300)
+	m.spaces[1].has_loss_at = true
+	m.spaces[1].loss_at = 70
+	timer = recovery_loss_detection_timer(m, 9000)
+	testing.expect(t, timer.kind == .Loss && timer.at == 70)
+}
+
+@(test)
+anti_deadlock_timer_anchors_at_discard_and_without_an_event_at_the_query :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	// No event yet: the timer runs from the query, as before.
+	testing.expect_value(t, recovery_loss_detection_timer(m, 100).at, i64(100 + 997))
+	observe_time(m, 250)
+	observe_time(m, 200) // the clock never runs backwards
+	testing.expect_value(t, m.clock, i64(250))
+	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
+	testing.expect(t, m.has_timer_anchor && m.timer_anchor == 250)
+	testing.expect_value(t, recovery_loss_detection_timer(m, 900).at, i64(250 + 997))
+	// A space already discarded is no event.
+	observe_time(m, 600)
+	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
+	testing.expect_value(t, m.timer_anchor, i64(250))
+	// Neither is arming the handshake twice.
+	testing.expect_value(t, recovery_arm_handshake(m), Recovery_Error.None)
+	testing.expect_value(t, m.timer_anchor, i64(600))
+	observe_time(m, 700)
+	testing.expect_value(t, recovery_arm_handshake(m), Recovery_Error.None)
+	testing.expect_value(t, m.timer_anchor, i64(600))
+	rearm_timer(m)
+	testing.expect_value(t, m.timer_anchor, i64(700))
+}
+
+@(test)
+loss_delay_is_nine_eighths_of_the_larger_rtt :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.smoothed_rtt = 80
+	m.latest_rtt = 160
+	testing.expect_value(t, loss_delay(m), i64(180))
+	m.latest_rtt = 0
+	m.smoothed_rtt = 0
+	testing.expect_value(t, loss_delay(m), m.granularity)
+	m.latest_rtt = max(i64)
+	testing.expect_value(t, loss_delay(m), max(i64))
+}
+
+@(test)
+update_rtt_follows_appendix_a_7 :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	update_rtt(m, 50, 0, 100)
+	testing.expect(t, !m.has_first_rtt, "a sample from the future is ignored")
+	update_rtt(m, 100, 0, 0)
+	testing.expect_value(t, m.smoothed_rtt, i64(100))
+	testing.expect_value(t, m.rttvar, i64(50))
+	testing.expect_value(t, m.min_rtt, i64(100))
+	update_rtt(m, 300, 40, 100)
+	// latest 200, adjusted 160; rttvar (150+60)/4, smoothed (700+160)/8.
+	testing.expect_value(t, m.latest_rtt, i64(200))
+	testing.expect_value(t, m.rttvar, i64(52))
+	testing.expect_value(t, m.smoothed_rtt, i64(107))
+	m.handshake_confirmed = true
+	update_rtt(m, 500, 1000, 300)
+	// The delay is capped at max_ack_delay 25 once confirmed: adjusted 175.
+	testing.expect_value(t, m.smoothed_rtt, i64((7 * 107 + 175) / 8))
+	update_rtt(m, 550, 0, 500)
+	testing.expect_value(t, m.min_rtt, i64(50))
+}
+
+@(test)
+congestion_event_halves_once_and_respects_the_floor :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	on_congestion_event(m, 100, 90)
+	testing.expect_value(t, m.congestion_window, 6000)
+	testing.expect_value(t, m.ssthresh, i64(6000))
+	testing.expect(t, in_recovery_at(m, 100) && !in_recovery_at(m, 101))
+	on_congestion_event(m, 110, 95)
+	testing.expect_value(t, m.congestion_window, 6000)
+	m.congestion_window = 3000
+	on_congestion_event(m, 200, 150)
+	testing.expect_value(t, m.congestion_window, 2400) // never below the minimum window
+}
+
+@(test)
+packet_acked_grows_slow_start_then_avoidance :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	on_packet_acked_cc(m, 10, 1200)
+	testing.expect_value(t, m.congestion_window, 13200)
+	m.app_limited = true
+	on_packet_acked_cc(m, 10, 1200)
+	testing.expect_value(t, m.congestion_window, 13200) // application-limited
+	m.app_limited = false
+	m.ssthresh = 12000
+	on_packet_acked_cc(m, 10, 13200)
+	testing.expect_value(t, m.congestion_window, 13200 + 1200) // one datagram per window
+	m.in_recovery = true
+	m.recovery_start = 50
+	on_packet_acked_cc(m, 40, 1200)
+	testing.expect_value(t, m.congestion_window, 14400) // sent during recovery
+	on_packet_acked_cc(m, 60, 0)
+	testing.expect_value(t, m.congestion_window, 14400)
+}
+
+@(test)
+persistent_congestion_needs_two_eliciting_losses_past_the_duration :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.has_first_rtt = true
+	m.first_rtt_sample = 0
+	m.smoothed_rtt = 100
+	m.rttvar = 10
+	// (100 + 40 + 25) * 3
+	testing.expect_value(t, persistent_duration(m), i64(495))
+	lost := []Recovery_Packet{{sent_at = 10, ack_eliciting = true}, {sent_at = 600, ack_eliciting = true}}
+	note_persistent(m, lost[:1])
+	testing.expect_value(t, m.congestion_window, 12000) // one packet is not a period
+	short := []Recovery_Packet{{sent_at = 10, ack_eliciting = true}, {sent_at = 400, ack_eliciting = true}}
+	note_persistent(m, short)
+	testing.expect_value(t, m.congestion_window, 12000)
+	note_persistent(m, lost)
+	testing.expect_value(t, m.congestion_window, 2400)
+	testing.expect(t, !m.in_recovery)
+}
+
+@(test)
+packets_lost_cc_ignores_other_paths :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.path_epoch = 2
+	on_packets_lost_cc(m, 100, []Recovery_Packet{{path_epoch = 1, in_flight = true, sent_at = 50}})
+	testing.expect_value(t, m.congestion_window, 12000)
+	on_packets_lost_cc(m, 100, []Recovery_Packet{{path_epoch = 2, in_flight = true, sent_at = 50}})
+	testing.expect_value(t, m.congestion_window, 6000)
+}
+
+@(test)
+discard_space_retires_packets_and_is_idempotent :: proc(t: ^testing.T) {
+	testing.expect_value(t, recovery_discard_space(nil, .Initial), Recovery_Error.Invalid_State)
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, recovery_discard_space(m, .Application), Recovery_Error.Invalid_Input)
+	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_bytes = 1200, stream_slot = -1}
+	m.live_packets = 1
+	m.peak_packets = 1
+	m.bytes_in_flight = 1200
+	m.spaces[0].ack_eliciting_flight = 1
+	m.pto_count = 3
+	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
+	testing.expect(t, !h.ip[0].active && m.spaces[0].discarded)
+	testing.expect_value(t, h.ip[0].stream_slot, -1)
+	testing.expect_value(t, m.bytes_in_flight, 0)
+	testing.expect_value(t, m.pto_count, 0)
+	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
+	testing.expect(t, recovery_audit(m))
+}
+
+@(test)
+handshake_arm_confirm_and_closed_state :: proc(t: ^testing.T) {
+	testing.expect_value(t, recovery_arm_handshake(nil), Recovery_Error.Invalid_State)
+	testing.expect_value(t, recovery_confirm_handshake(nil), Recovery_Error.Invalid_State)
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	testing.expect_value(t, recovery_confirm_handshake(&h.m), Recovery_Error.None)
+	testing.expect(t, h.m.handshake_confirmed && h.m.peer_validated_us && h.m.spaces[1].discarded)
+	h.m.closed = true
+	testing.expect_value(t, recovery_arm_handshake(&h.m), Recovery_Error.Invalid_State)
+	testing.expect_value(t, recovery_confirm_handshake(&h.m), Recovery_Error.Invalid_State)
+}
+
+@(test)
+reject_zero_rtt_retires_only_zero_rtt_packets :: proc(t: ^testing.T) {
+	testing.expect_value(t, recovery_reject_zero_rtt(nil), Recovery_Error.Invalid_State)
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	h.ap[0] = {active = true, zero_rtt = true, in_flight = true, sent_bytes = 100, stream_slot = -1}
+	h.ap[1] = {active = true, number = 1, in_flight = true, sent_bytes = 100, stream_slot = -1}
+	m.live_packets = 2
+	m.peak_packets = 2
+	m.bytes_in_flight = 200
+	testing.expect_value(t, recovery_reject_zero_rtt(m), Recovery_Error.None)
+	testing.expect(t, !h.ap[0].active && h.ap[1].active)
+	testing.expect_value(t, m.bytes_in_flight, 100)
+}
+
+@(test)
+configure_only_raises_limits :: proc(t: ^testing.T) {
+	testing.expect_value(t, recovery_configure(nil, {}), Recovery_Error.Invalid_State)
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	limits := Recovery_Limits{10, 20, 2, 30, 40, 3}
+	testing.expect_value(t, recovery_configure(m, limits), Recovery_Error.None)
+	testing.expect_value(t, m.max_data, u64(10))
+	testing.expect_value(t, m.max_stream_data_recv, u64(40))
+	lower := limits
+	lower.recv_max_streams = 2
+	testing.expect_value(t, recovery_configure(m, lower), Recovery_Error.Protocol)
+	testing.expect_value(t, m.max_streams_recv, u64(3)) // a refused change applies nothing
+	h.st[0] = {active = true, max_send = 5, recv_max = 50}
+	raised := Recovery_Limits{10, 25, 2, 30, 45, 3}
+	testing.expect_value(t, recovery_configure(m, raised), Recovery_Error.None)
+	testing.expect_value(t, h.st[0].max_send, u64(25))
+	testing.expect_value(t, h.st[0].recv_max, u64(50)) // a stream's larger window is kept
+}
+
+@(test)
+retained_accounting_tracks_peaks_and_never_goes_negative :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	i := alloc_stream(m)
+	testing.expect_value(t, i, 0)
+	testing.expect_value(t, m.live_streams, 1)
+	testing.expect_value(t, free_stream_slots(m), len(h.st) - 1)
+	s := &h.st[i]
+	s.id = 4
+	testing.expect_value(t, find_stream(m, 4), 0)
+	testing.expect_value(t, find_stream(m, 8), -1)
+	add_send_retained(m, s, 100)
+	add_recv_retained(m, s, 50)
+	testing.expect_value(t, m.retained, 150)
+	testing.expect_value(t, m.peak_retained, 150)
+	sub_send_retained(m, s, 500)
+	testing.expect_value(t, s.send_retained, 0)
+	testing.expect_value(t, m.retained, 50)
+	sub_recv_retained(m, s, 10)
+	testing.expect_value(t, s.recv_retained, 40)
+	testing.expect_value(t, m.peak_retained, 150)
+	for _ in 1 ..< len(h.st) {
+		alloc_stream(m)
+	}
+	testing.expect_value(t, alloc_stream(m), -1) // every slot is taken
+}
+
+@(test)
+stream_ownership_by_role :: proc(t: ^testing.T) {
+	testing.expect(t, our_bidi(.Client, 0) && !our_bidi(.Client, 1) && !our_bidi(.Client, 2))
+	testing.expect(t, peer_bidi(.Client, 1) && !peer_bidi(.Client, 0) && !peer_bidi(.Client, 3))
+	testing.expect(t, our_bidi(.Server, 5) && peer_bidi(.Server, 4))
+}

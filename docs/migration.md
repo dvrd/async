@@ -6,6 +6,34 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### QUIC is one package
+
+`shared:async/quic/conn`, `shared:async/quic/harness`, `shared:async/quic/ecn` and `shared:async/quic/idle` are part of `shared:async/quic`, as `tls` is one package, so those four import paths are gone. `quic/harness` was never a test harness: it is the loss recovery, congestion control and packet-number model that every connection runs on, and its names say so now. `shared:async/quic/sim`, the simulated link that only tests import, is no longer part of the library: it is the test support package `tests/support/quic_sim`. Every public name is kept and nothing changes behaviour. The names `shared:async/quic` had before (`Handshake`, `handshake_*`, `Packet_Keys`, `Retry_Tokens`, `Reset_Secrets`, `Error`, `Role`, ...) keep their names, and so do the root's `QUIC_*` and `quic_*` aliases.
+
+The connection is the package's main object, so most of `quic/conn` keeps its names (`Connection`, `read`, `write`, `close`, `cancel`, `ingest`, `pump`, `established`, `adopt_established`, `migrate`, `parse_frames`, `encode_*`, `exchange_udp`, ...: 112 names). A name that would not say what it acts on in a package this size takes its object's prefix:
+
+| Old (import path and name) | New (`shared:async/quic`) |
+| --- | --- |
+| `quic/conn`: `init`, `destroy`, `stats`, `pending_ack`, `timer`, `on_timeout` | `connection_init`, `connection_destroy`, `connection_stats`, `connection_pending_ack`, `connection_timer`, `connection_on_timeout` |
+| `quic/conn`: `Error`, `Phase`, `Material`, `Config`, `Timer` | `Connection_Error`, `Connection_Phase`, `Connection_Material`, `Connection_Config`, `Connection_Timer` |
+| `quic/conn`: `STREAMS`, `STREAM_BYTES`, `PACKETS`, `CRYPTO_BYTES`, `MAX_DATAGRAM` | `CONNECTION_STREAMS`, `CONNECTION_STREAM_BYTES`, `CONNECTION_PACKETS`, `CONNECTION_CRYPTO_BYTES`, `CONNECTION_MAX_DATAGRAM` |
+| `quic/conn`: `harness_natural`; under `ODIN_TEST`, `inject_allocation_failure` | `recovery_natural`; `connection_inject_allocation_failure` |
+| `quic/harness`: `Model` | `Recovery` |
+| `quic/harness`: `Error`, `Role`, `Send_State`, `Recv_State`, `Packet`, `Stream`, `Space_State`, `Limits`, `Stats`, `Emit`, `Timer_Kind`, `Timer` | `Recovery_Error`, `Recovery_Role`, `Recovery_Send_State`, `Recovery_Recv_State`, `Recovery_Packet`, `Recovery_Stream`, `Recovery_Space_State`, `Recovery_Limits`, `Recovery_Stats`, `Recovery_Emit`, `Recovery_Timer_Kind`, `Recovery_Timer` |
+| `quic/harness`: `init`, `destroy`, `stats`, `audit`, `self_check`, `configure`, `emit`, `receive`, `acknowledge`, `on_timeout`, `loss_detection_timer`, `base_pto`, `amplification_budget`, `pending_ack`, `pending_ack_delay`, `discard_space`, `arm_handshake`, `confirm_handshake`, `reject_zero_rtt`, `reject_early_packets`, `early_key_discard_at`, `migrate_path`, `ecn_congestion`, `abandon_send`, `consume_recv` | the same name after `recovery_`: `recovery_init`, `recovery_destroy`, `recovery_stats`, ..., `recovery_consume_recv` |
+| `quic/harness`: `stream_send_admit`, `stream_send_ack`, `stream_send_reset`, `stream_send_limit`, `stream_receive_admit`, `stream_receive_reset`, `stream_receive_release`, `stream_release` | `recovery_stream_send_admit`, ..., `recovery_stream_release` |
+| `quic/harness`: `HARNESS_MAGIC`, `HARNESS_VERSION`, `FLAG_ACK`, `FLAG_PING`, `FLAG_STREAM`, `FLAG_RESET`, `FLAG_MAX_DATA`, `FLAG_STOP`, `FLAG_CLOSE`, `FLAG_CONFIRM`; under `ODIN_TEST`, `inject_allocation_failure` | `RECOVERY_WIRE_MAGIC`, `RECOVERY_WIRE_VERSION`, `RECOVERY_FLAG_ACK`, ..., `RECOVERY_FLAG_CONFIRM`; `recovery_inject_allocation_failure` |
+| `quic/harness`: `Space`, the `K_*` constants, `LINUX_PEER_UNSUPPORTED`, `pn_wire_length`, `pn_decode`, `initial_window`, `minimum_window`, `initial_handshake_pto`, `persistent_congestion_example`, `darwin_vs_linux_gate` | unchanged |
+| `quic/ecn`: `Counts`, `State`, `Space`, `Sender`, `Feedback`, `MAX_COUNT` | `ECN_Counts`, `ECN_State`, `ECN_Space`, `ECN_Sender`, `ECN_Feedback`, `ECN_MAX_COUNT` |
+| `quic/ecn`: `init`, `mark`, `sent`, `receive`, `validate`, `reset_path`, `timeout` | `ecn_init`, `ecn_mark`, `ecn_sent`, `ecn_receive`, `ecn_validate`, `ecn_reset_path`, `ecn_timeout` |
+| `quic/idle`: `State` | `Idle_State` |
+| `quic/idle`: `configure`, `negotiated`, `period`, `deadline`, `expired`, `received`, `sent`, `saturating_add` | `idle_configure`, `idle_negotiated`, `idle_period`, `idle_deadline`, `idle_expired`, `idle_received`, `idle_sent`, `idle_saturating_add` |
+| `shared:async/quic/sim` (package `sim`) | not part of the library: `tests/support/quic_sim`, imported by a relative path from this repository's suites; its `reject_allocation`, `after` and `overlaps_storage` are public there, because its tests now sit outside it |
+
+`Error` and `Role` are the packet and handshake ones `quic` already had; `Space` is the packet number space (the recovery model's enum), and ECN's per-space counters are `ECN_Space`. `put_u16`, `put_u32` and `put_u64` are the ones `quic/conn` exported; the harness had private copies with the same body. `shared:async/http/v3` gains `ENDPOINT_STREAMS` (`quic.CONNECTION_STREAMS`), the length of `Endpoint.streams`.
+
+**Hosts check**: nothing to change for Saba or surf. Saba imports `shared:async/quic` for `Retry_Tokens`, `retry_tokens_init`, `retry_tokens_destroy` and `Reset_Secrets` (`src/core/http3.odin` and two integration tests), which keep their names; surf imports none of these packages. A host that imported one of the four merged packages replaces the import with `shared:async/quic` and takes the names above.
+
 ### gzip, DEFLATE and Brotli are one package, shared:async/compress
 
 `shared:async/compress/step` (the incremental gzip and DEFLATE codec) and `shared:async/compress/brotli` were two packages under a folder that held nothing else. They are now one package, `shared:async/compress` (`src/compress/*.odin`), so the two import paths are gone. Its package name is `async_compress`, because `core:compress` owns the name `compress`: import it as `import compress "shared:async/compress"`. No behaviour changes and every public name stays public.

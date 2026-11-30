@@ -4,7 +4,6 @@ import "shared:async/tls"
 import "core:fmt"
 import "core:net"
 import "shared:async/quic"
-import "shared:async/quic/conn"
 import "core:os"
 import "core:sync"
 import "core:testing"
@@ -50,7 +49,7 @@ reset_test_worker :: proc(s: ^Reset_Server) {
 				if p != nil && p.adopted {
 					tokens: [4][16]u8
 
-					if conn.peer_reset_tokens(&p.transport, tokens[:]) > 0 {
+					if quic.peer_reset_tokens(&p.transport, tokens[:]) > 0 {
 						s.peer_token = tokens[0]
 						sync.atomic_store(&s.captured, true)
 						break

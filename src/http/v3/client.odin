@@ -6,11 +6,8 @@ import "core:crypto/x25519"
 import "core:crypto/x509"
 import "core:fmt"
 import "core:net"
-import clock "shared:async/quic/idle"
-import "core:mem"
 import "shared:async/quic"
-import "shared:async/quic/conn"
-import "shared:async/quic/harness"
+import "core:mem"
 import "core:time"
 
 // QUIC HTTP/3 client over core:net/quic and this package's QPACK.
@@ -61,7 +58,7 @@ Header_Offset :: struct {
 	name, value, length_name, length_value: int,
 }
 Client_Result :: struct {
-	timing:                              conn.Timing_Stats,
+	timing:                              quic.Timing_Stats,
 	received_bytes:                      u64,
 	rejected:                            bool,
 	goaway:                              Maybe(u64),
@@ -160,11 +157,11 @@ Client_Stream :: struct {
 }
 
 Client :: struct {
-	idle:                                                                         clock.State,
+	idle:                                                                         quic.Idle_State,
 	peer_idle_ms, peer_ack_delay_ms:                                              u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
 	peer_ack_delay_exponent:                                                      u64,
-	last_timing:                                                                  conn.Timing_Stats,
+	last_timing:                                                                  quic.Timing_Stats,
 	initial_at:                                                                   int,
 	received_bytes:                                                               u64,
 	shutdown:                                                                     Goaway_State,
@@ -222,7 +219,7 @@ Client :: struct {
 	qpack:                                                                        Qpack_Transport,
 	ends:                                                                         Endpoint_Streams,
 	retry:                                                                        Client_Retry,
-	transport:                                                                    conn.Connection,
+	transport:                                                                    quic.Connection,
 	adopted:                                                                      bool,
 	request:                                                                      Client_Request,
 	header_count, header_bytes:                                                   int,
@@ -573,10 +570,10 @@ client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
 		if t.phase == .Closed || t.phase == .Draining || t.phase == .Failed || t.want_close {
 			return false
 		}
-		return clock.expired(&t.idle, harness.base_pto(&t.model), now)
+		return quic.idle_expired(&t.idle, quic.recovery_base_pto(&t.model), now)
 	}
 
-	return clock.expired(&c.idle, 1000, now)
+	return quic.idle_expired(&c.idle, 1000, now)
 }
 
 // Whether a lane has been quiet long enough that its peer may have discarded
@@ -602,7 +599,7 @@ client_idle_stale :: proc(c: ^Client, now: i64) -> bool {
 		margin = max(c.transport.model.max_ack_delay, 0)
 	}
 
-	negotiated := clock.negotiated(state)
+	negotiated := quic.idle_negotiated(state)
 
 	if negotiated == 0 || negotiated > u64(max(i64)) {
 		return false
@@ -885,7 +882,7 @@ client_exchange :: proc(
 // caller's memory, so the stream's send side ends here instead of on a later pump.
 client_request_abandon :: proc(c: ^Client) {
 	if c.request_queued && !c.request_fin && c.adopted && !c.dead {
-		_ = conn.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
+		_ = quic.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
 	}
 
 	c.request_queued = false
@@ -924,7 +921,7 @@ client_result :: proc(c: ^Client) -> Client_Result {
 	result.timing = c.last_timing
 
 	if c.adopted || c.early_started {
-		result.timing = conn.timing_stats(&c.transport, transport_now())
+		result.timing = quic.timing_stats(&c.transport, transport_now())
 	}
 
 	result.error = c.err
@@ -961,7 +958,7 @@ client_close :: proc(c: ^Client) {
 	}
 
 	if c.adopted || c.early_started {
-		conn.destroy(&c.transport)
+		quic.connection_destroy(&c.transport)
 		c.adopted = false
 		c.early_started = false
 	}
@@ -984,7 +981,7 @@ client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 	failure_reason := reason
 
 	if c.transport.idle_expired {
-		c.last_timing = conn.timing_stats(&c.transport, transport_now())
+		c.last_timing = quic.timing_stats(&c.transport, transport_now())
 		failure_error = .Deadline
 		failure_reason = "idle timeout"
 		client_close(c)
@@ -1016,14 +1013,14 @@ client_response_buffered :: proc(c: ^Client) -> bool {
 			return true
 		}
 	}
-	return conn.recv_pending(&c.transport, c.want_id)
+	return quic.recv_pending(&c.transport, c.want_id)
 }
 
 // A clean finish: transport NO_ERROR, or HTTP/3's H3_NO_ERROR. An error close
 // still fails the exchange.
 @(private)
 client_clean_close :: proc(c: ^Client) -> bool {
-	code, application, closed := conn.peer_close(&c.transport)
+	code, application, closed := quic.peer_close(&c.transport)
 	if !closed {
 		return false
 	}
@@ -1122,7 +1119,7 @@ client_start_open :: proc(
 	if !idle_config_valid(idle_config) {
 		return client_fail(c, .Invalid_Request, "idle config")
 	}
-	_ = clock.configure(&c.idle, idle_config_ms(idle_config), 0, transport_now())
+	_ = quic.idle_configure(&c.idle, idle_config_ms(idle_config), 0, transport_now())
 	c.peer_ack_delay_ms = 25
 	// RFC 9000's default, for a peer that does not advertise one.
 	c.peer_ack_delay_exponent = 3
@@ -1309,7 +1306,7 @@ client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.
 		return false
 	}
 
-	if c.adopted && conn.stream_admission(&c.transport, c.next_bidi) != .None {
+	if c.adopted && quic.stream_admission(&c.transport, c.next_bidi) != .None {
 		c.err = .Capacity
 		c.reason_len = copy(c.reason_buf[:], "stream admission")
 		return false
@@ -1871,7 +1868,7 @@ client_seal :: proc(c: ^Client, dst: []u8, flight: ^Client_Flight) -> int {
 }
 
 client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
-	if c.adopted && conn.observe_unrouted_reset(&c.transport, datagram) {
+	if c.adopted && quic.observe_unrouted_reset(&c.transport, datagram) {
 		return client_reset_terminal(c)
 	}
 
@@ -1915,7 +1912,7 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 
 		if view.kind != .Version_Negotiation {
 			if c.adopted {
-				if !conn.accepts_destination_id(&c.transport, view.invariant.destination_id) {
+				if !quic.accepts_destination_id(&c.transport, view.invariant.destination_id) {
 					continue
 				}
 			} else if string(view.invariant.destination_id) != string(c.scid[:c.scid_len]) {
@@ -1975,7 +1972,7 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 
 				// Anything but a close is the transport's own business, and a
 				// packet it cannot use at this level is simply dropped.
-				_ = conn.ingest_from_ecn(
+				_ = quic.ingest_from_ecn(
 					&c.transport,
 					transport_now(),
 					from,
@@ -2021,7 +2018,7 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 				from = c.peer
 			}
 
-			e := conn.ingest_from_ecn(
+			e := quic.ingest_from_ecn(
 				&c.transport,
 				transport_now(),
 				from,
@@ -2187,7 +2184,7 @@ client_open :: proc(c: ^Client, packet: []u8, level, dcid_len: int) -> bool {
 		c.have_dcid = true
 
 		if c.early_started {
-			if conn.early_update_peer_id(&c.transport, c.dcid[:c.dcid_len]) != .None {
+			if quic.early_update_peer_id(&c.transport, c.dcid[:c.dcid_len]) != .None {
 				return client_fail(c, .Protocol, "early authenticated cid")
 			}
 		}
@@ -2196,10 +2193,10 @@ client_open :: proc(c: ^Client, packet: []u8, level, dcid_len: int) -> bool {
 	quic.handshake_note_authenticated_pn(&c.hs, qlevel, full)
 	handshake_ecn_receive(&c.handshake_ecn, level, full, c.incoming_metadata)
 	client_note_ack(c, level, full, check.eliciting)
-	clock.received(&c.idle, transport_now())
+	quic.idle_received(&c.idle, transport_now())
 
 	if c.early_started {
-		clock.received(&c.transport.idle, transport_now())
+		quic.idle_received(&c.transport.idle, transport_now())
 	}
 
 	return client_frames(c, level, plain[:n], true)
@@ -2624,7 +2621,7 @@ client_check_peer_params :: proc(c: ^Client, src: []u8) -> bool {
 		switch id {
 		case 0x01:
 			c.peer_idle_ms = integer
-			_ = clock.configure(&c.idle, c.idle.local_ms, integer, transport_now())
+			_ = quic.idle_configure(&c.idle, c.idle.local_ms, integer, transport_now())
 		case 0x0b:
 			c.peer_ack_delay_ms = integer
 		case 0x0a:
@@ -2882,7 +2879,7 @@ extended_client_pump :: proc(c: ^Client) -> bool {
 // Header writes are already framed, so do not wrap them in DATA.
 conn_write_connect :: proc(s: ^Connect_Stream, src: []u8) -> (int, Connect_IO_Status) {
 	// A peer window with less than this chunk left is a wait, not a failure.
-	n, e := bounded_stream_write(s.transport, s.id, src[:min(len(src), conn.STREAM_BYTES)], false)
+	n, e := bounded_stream_write(s.transport, s.id, src[:min(len(src), quic.CONNECTION_STREAM_BYTES)], false)
 
 	if stream_write_wait(e) {
 		return n, .Pending
@@ -2907,8 +2904,8 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 	s.connect_backpressure = false
 
-	if conn.receive_reset(&c.transport, s.id) {
-		if code, ok := conn.receive_reset_error(&c.transport, s.id); ok {
+	if quic.receive_reset(&c.transport, s.id) {
+		if code, ok := quic.receive_reset_error(&c.transport, s.id); ok {
 			s.reset_code = code
 			t.stream.reset_code = code
 		}
@@ -3245,7 +3242,7 @@ client_connect_start :: proc(c: ^Client, tunnel: ^Client_Connect, fields: []Fiel
 	if !client_accepts_new(c) {
 		return .Request_Rejected
 	}
-	if conn.stream_admission(&c.transport, c.next_bidi) != .None {
+	if quic.stream_admission(&c.transport, c.next_bidi) != .None {
 		return .Capacity
 	}
 	entry := -1
@@ -3389,7 +3386,7 @@ Duplex_Handler :: struct {
 // Borrowed until request release (server) or owned by stable Client_Connect
 // storage (client). Calls are serialized by the transport owner, never reentrant.
 Connect_Stream :: struct {
-	transport:                                                    ^conn.Connection,
+	transport:                                                    ^quic.Connection,
 	id:                                                           u64,
 	input, output:                                                [CONNECT_BUFFER]u8,
 	input_n, output_n, output_at:                                 int,
@@ -3502,10 +3499,10 @@ connect_reset_code :: proc(s: ^Connect_Stream, code: u64) {
 	// for a stream-state error of the connection (see client_exchange_error).
 	if s.transport != nil {
 		if s.peer_known {
-			_ = conn.stop_sending_with_error(s.transport, s.id, code)
+			_ = quic.stop_sending_with_error(s.transport, s.id, code)
 		}
 
-		_ = conn.reset_stream_with_error(s.transport, s.id, code)
+		_ = quic.reset_stream_with_error(s.transport, s.id, code)
 	}
 }
 
@@ -3550,7 +3547,7 @@ connect_flush :: proc(s: ^Connect_Stream) -> bool {
 			n, e := bounded_stream_write(
 				s.transport,
 				s.id,
-				s.output[s.output_at:min(s.output_n, s.output_at + conn.STREAM_BYTES)],
+				s.output[s.output_at:min(s.output_n, s.output_at + quic.CONNECTION_STREAM_BYTES)],
 				false,
 			)
 
@@ -3691,9 +3688,9 @@ extended_release :: proc(s: ^Live, slot: ^In_Stream) {
 	// code, and its STOP_SENDING can arrive in a datagram before its
 	// RESET_STREAM: the tunnel then ends on the STOP_SENDING, whose code is
 	// kept instead.
-	if code, reset := conn.receive_reset_error(&s.transport, slot.id); reset {
+	if code, reset := quic.receive_reset_error(&s.transport, slot.id); reset {
 		endpoint.reset_code = code
-	} else if stop_code, stopped := conn.receive_stop_error(&s.transport, slot.id); stopped {
+	} else if stop_code, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
 		endpoint.reset_code = stop_code
 	}
 

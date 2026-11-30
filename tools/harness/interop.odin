@@ -658,11 +658,11 @@ interop_manifest :: proc(source, fixture, command: string) -> j.Object {
 	interop_files(&out,join(ROOT,"src/tls"),true,quic)
 	switch command {
 	case "interop-tls-mtls":
-		for path in ([]string{"src/quic/handshake.odin","src/quic/conn/conn.odin"}) {
+		for path in ([]string{"src/quic/handshake.odin","src/quic/connection.odin"}) {
 			interop_hash(&out,join(ROOT,path),false)
 		}
 	case "interop-tls-resumption":
-		if path := join(ROOT,"src/quic/conn/post_handshake.odin"); os.is_file(path) {
+		if path := join(ROOT,"src/quic/post_handshake.odin"); os.is_file(path) {
 			interop_hash(&out,path,false)
 		}
 	case "interop-quic-cross-path":

@@ -8,7 +8,6 @@ import "core:encoding/pem"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
-import "shared:async/quic/conn"
 import "shared:async/tls"
 
 @(test)
@@ -88,9 +87,9 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 		assert(quic.handshake_note_finished_sent(&h) == .None)
 		// Authenticated adoption moves every retained certificate/signature byte,
 		// including flights larger than the old fixed36-byte Finished array.
-		c: conn.Connection
+		c: quic.Connection
 		assert(
-			conn.adopt_established(
+			quic.adopt_established(
 				&c,
 				&h,
 				{
@@ -116,11 +115,11 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 		testing.expect(t, bytes.equal(adopted, expected))
 		packet: [1200]u8
 		emitted := 0
-		for c.fin_off < len(expected) {n, e := conn.pump(&c, 0, packet[:]); assert(e == .None && n > 0); emitted += 1}
+		for c.fin_off < len(expected) {n, e := quic.pump(&c, 0, packet[:]); assert(e == .None && n > 0); emitted += 1}
 		testing.expect(t, emitted > 0 && c.fin_off == len(expected))
-		timer := conn.timer(&c, 0)
+		timer := quic.connection_timer(&c, 0)
 		assert(timer.armed)
-		n, te := conn.on_timeout(&c, timer.at, packet[:])
+		n, te := quic.connection_on_timeout(&c, timer.at, packet[:])
 		assert(te == .None && n > 0)
 		testing.expect(t, c.fin_off > 0 && c.fin_off <= len(expected))
 		retained, _ := quic.handshake_client_finished(&c.hs)
@@ -136,13 +135,13 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 		sn, pe := quic.payload_seal(done[hn:], done[:hn], []u8{0x1e, 0, 0, 0}, &c.hs.one_rtt_read, 0)
 		assert(pe == .None)
 		assert(quic.header_protection_apply(done[:hn + sn], &c.hs.one_rtt_read, .One_RTT, c.local_cid_len) == .None)
-		testing.expect_value(t, conn.ingest(&c, timer.at + 1, 0, done[:hn + sn]), .None)
+		testing.expect_value(t, quic.ingest(&c, timer.at + 1, 0, done[:hn + sn]), .None)
 		testing.expect(t, c.seen_done && c.hs.handshake_discarded && c.hs.client_auth_flight == nil)
-		wrote, we := conn.write(&c, 0, []u8{'a', 'f', 't', 'e', 'r'}, true)
+		wrote, we := quic.write(&c, 0, []u8{'a', 'f', 't', 'e', 'r'}, true)
 		assert(we == .None && wrote == 5)
-		pn, pump_error := conn.pump(&c, timer.at + 1, packet[:])
+		pn, pump_error := quic.pump(&c, timer.at + 1, packet[:])
 		testing.expect(t, pump_error == .None && pn > 0 && packet[0] & 0x80 == 0)
-		conn.destroy(&c)
+		quic.connection_destroy(&c)
 		testing.expect(t, c.hs.client_auth_flight == nil)
 		delete(expected)
 	}

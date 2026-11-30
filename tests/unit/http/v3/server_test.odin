@@ -4,7 +4,6 @@ import "core:bytes"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
-import "shared:async/quic/conn"
 
 field_is :: proc(fields: []Field, name, value: string) -> bool {
 	for field in fields {
@@ -67,7 +66,7 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	testing.expect(t, qerr == .Protocol && wn == 0)
 
 	pair_settle(t, p)
-	testing.expect(t, conn.established(p.client) && conn.established(p.server), p.client.reason)
+	testing.expect(t, quic.established(p.client) && quic.established(p.server), p.client.reason)
 
 	request_id, id_ok := local_bidi(.Client, 0)
 	testing.expect(t, id_ok && request_id == 0)

@@ -1,9 +1,9 @@
-// Darwin-vs-Linux gate for the QUIC harness. Linux is unsupported: this process
-// is not an independent peer, and a loopback of the harness model is not one.
+// Darwin-vs-Linux gate for the QUIC recovery model. Linux is unsupported: this process
+// is not an independent peer, and a loopback of the model is not one.
 package main
 
 import "core:fmt"
-import "shared:async/quic/harness"
+import "shared:async/quic"
 import "core:os"
 
 main :: proc() {
@@ -14,7 +14,7 @@ main :: proc() {
 	} else {
 		fmt.println("Linux peer unsupported; comparison skipped")
 	}
-	compared, harness_ok := harness.darwin_vs_linux_gate()
+	compared, harness_ok := quic.darwin_vs_linux_gate()
 	if !harness_ok {
 		os.exit(1)
 	}

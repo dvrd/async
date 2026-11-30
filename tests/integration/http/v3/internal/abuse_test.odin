@@ -9,7 +9,6 @@ import "shared:async/tls"
 import "core:fmt"
 import "core:net"
 import "shared:async/quic"
-import "shared:async/quic/conn"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -136,15 +135,15 @@ abuse_drive :: proc(c: ^Client, ping: bool) {
 		if e != nil || n <= 0 {
 			break
 		}
-		_ = conn.ingest_from_ecn(&c.transport, now, from, buf[:n], md.ecn, md.ecn_valid)
+		_ = quic.ingest_from_ecn(&c.transport, now, from, buf[:n], md.ecn, md.ecn_valid)
 	}
 	if ping {
-		_ = conn.queue_ping(&c.transport)
+		_ = quic.queue_ping(&c.transport)
 	}
-	timer := conn.timer(&c.transport, now)
+	timer := quic.connection_timer(&c.transport, now)
 	out: [1500]u8
 	if timer.armed && timer.at <= now {
-		n, _ := conn.on_timeout(&c.transport, now, out[:1200])
+		n, _ := quic.connection_on_timeout(&c.transport, now, out[:1200])
 		if n > 0 {
 			_, _ = net.send_udp(c.socket, out[:n], application_destination(&c.transport, c.migration_ready, c.peer))
 		}
@@ -169,7 +168,7 @@ abuse_get :: proc(c: ^Client, id: u64, target: string) -> bool {
 	frame[0] = 0x01
 	frame[1] = u8(at)
 	copy(frame[2:], block[:at])
-	n, e := conn.write(&c.transport, id, frame[:2 + at], true)
+	n, e := quic.write(&c.transport, id, frame[:2 + at], true)
 	return e == .None && n == 2 + at
 }
 
@@ -900,13 +899,13 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 				abuse_drive(c, false)
 				listener_step(&server.listener)
 			}
-			_ = conn.reset_stream_with_error(&c.transport, id, u64(Error_Code.H3_Request_Cancelled))
-			_ = conn.stop_sending_with_error(&c.transport, id, u64(Error_Code.H3_Request_Cancelled))
+			_ = quic.reset_stream_with_error(&c.transport, id, u64(Error_Code.H3_Request_Cancelled))
+			_ = quic.stop_sending_with_error(&c.transport, id, u64(Error_Code.H3_Request_Cancelled))
 		}
 		abuse_drive(c, false)
 		listener_step(&server.listener)
 		for id: u64 = 4; id < next; id += 4 {
-			_, _, _ = conn.read(&c.transport, id, scratch[:])
+			_, _, _ = quic.read(&c.transport, id, scratch[:])
 		}
 	}
 	calls := sync.atomic_load(&server.calls)
@@ -1128,10 +1127,10 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 			if e != nil || m <= 0 {
 				break
 			}
-			_ = conn.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
+			_ = quic.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
 		}
 		for {
-			k, f, e := conn.read(&c.transport, 4, scratch[:])
+			k, f, e := quic.read(&c.transport, 4, scratch[:])
 			got += k
 			if f {
 				fin = true
@@ -1262,7 +1261,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	out: [1500]u8
 	n, _, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:1200])
 	assert(e == .None && n > 0)
-	testing.expect_value(t, conn.ingest_from_ecn(&p.transport, transport_now(), p.peer, out[:n], .Not_ECT, false), conn.Error.None)
+	testing.expect_value(t, quic.ingest_from_ecn(&p.transport, transport_now(), p.peer, out[:n], .Not_ECT, false), quic.Connection_Error.None)
 	testing.expect(t, live_requests_in_flight(p), "unread request octets are in flight")
 	testing.expect_value(t, listener_evict_candidate(&server.listener, true), -1)
 	// Once answered and acknowledged it is quiet again; a newcomer takes its
@@ -1272,7 +1271,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 		listener_step(&server.listener)
 		abuse_drive(c, false)
 		scratch: [256]u8
-		_, _, _ = conn.read(&c.transport, 4, scratch[:])
+		_, _, _ = quic.read(&c.transport, 4, scratch[:])
 		thread.yield()
 	}
 	testing.expect(t, !live_requests_in_flight(p))
@@ -1304,10 +1303,10 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 			if re != nil || m <= 0 {
 				break
 			}
-			_ = conn.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
+			_ = quic.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
 			// Read after each datagram: the close that follows the GOAWAY
 			// ends the client's reads.
-			k, _, _ := conn.read(&c.transport, 3, control[got:])
+			k, _, _ := quic.read(&c.transport, 3, control[got:])
 			got += k
 		}
 		thread.yield()
@@ -1417,7 +1416,7 @@ h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 	client := abuse_client(pool)
 	testing.expect(t, client != nil, "the lane was dropped")
 	if client != nil {
-		code, application, closed := conn.peer_close(&client.transport)
+		code, application, closed := quic.peer_close(&client.transport)
 		testing.expectf(
 			t,
 			closed && application && code == u64(Error_Code.H3_No_Error),

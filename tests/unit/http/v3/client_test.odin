@@ -3,7 +3,6 @@ package http3
 import "core:crypto/aes"
 import "core:testing"
 import "shared:async/quic"
-import "shared:async/quic/conn"
 
 @(test)
 h3_client_hello_carries_quic_params :: proc(t: ^testing.T) {
@@ -267,7 +266,7 @@ h3_client_buffered_response_requires_FIN_before_peer_terminal_success :: proc(t:
 
 @(test)
 extended_stream_bounded_buffers_empty_data_halfclose_and_cancel :: proc(t: ^testing.T) {
-	transport: conn.Connection
+	transport: quic.Connection
 	s := Connect_Stream {
 		transport = &transport,
 	}
@@ -306,7 +305,7 @@ extended_stream_bounded_buffers_empty_data_halfclose_and_cancel :: proc(t: ^test
 
 @(test)
 extended_tunnel_large_data_header_is_incremental_and_bounded :: proc(t: ^testing.T) {
-	transport: conn.Connection
+	transport: quic.Connection
 	s := Connect_Stream {
 		transport = &transport,
 	}
@@ -335,7 +334,7 @@ extended_tunnel_large_data_header_is_incremental_and_bounded :: proc(t: ^testing
 
 @(test)
 connect_stream_status_matches_connect_write :: proc(t: ^testing.T) {
-	transport: conn.Connection
+	transport: quic.Connection
 	data: [CONNECT_BUFFER + 64]u8
 
 	for queued in ([]int{0, 1, 100, 1024, 4000, 8000, 8170, 8180, 8186, 8187, 8188, CONNECT_BUFFER}) {
