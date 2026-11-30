@@ -12,9 +12,11 @@ provider is used. `verify.go` checks native RSA-PSS signatures independently wit
 an exact 32-byte salt.
 
 
-P-256 fixtures use deliberately public scalar1 (`p256`) and scalar2
+P-256 fixtures use deliberately public scalar 1 (`p256`) and scalar 2
 (`p256-other`), with SEC1 and PKCS8 encodings and self-signed synthetic.invalid
-certificates valid2020–2030. P-384 is an explicit unsupported-profile fixture.
+certificates valid 2020–2030. P-384 is an explicit unsupported-profile fixture
+for a local credential; `task interop:tls-offer` serves it from OpenSSL to
+check the client's ECDSA P-384 verification.
 Regenerate only these EC fixtures with `go run generate_ec.go /destination` using
 an installed matching Go standard library. These keys must never be used for
 service identities. Certificate signatures use the independent Go implementation.
@@ -26,7 +28,7 @@ RSA/ECDSA leaf chains, and explicit negative salt20/SHA384/MGF384/malformed/
 wrong-issuer/tampered-signature profiles. The salt20 certificate is independently
 re-signed by Go with salt20; MGF384 is a structurally valid negative parameter
 profile. The CA alone is trusted by independent peers, never the real-chain
-leaf. All fixtures use synthetic.invalid and2020–2030 dates. No service keys.
+leaf. All fixtures use synthetic.invalid and 2020–2030 dates. No service keys.
 
 PSS hash-params/mgf-params fixtures carry empty OCTET STRING parameters where
 NULL or absent is required; native X509 must reject them before publication.
