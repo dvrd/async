@@ -4,15 +4,15 @@ Run `task check` for every suite. `task test:odin -- --unit` runs only the unit 
 
 | Location | Contents |
 | --- | --- |
-| `tests/async_test.odin` | Unit test of the root package `src/async.odin`, which re-exports the runtime |
+| `tests/<source>_test.odin` | Unit tests of the root package's `src/<source>.odin` (`tests/async_test.odin` for `src/async.odin`, which re-exports the runtime) |
 | `tests/<package>/<source>_test.odin` | Unit tests of `src/<package>/<source>.odin` |
 | `tests/e2e/<suite>/` | Integration suites over the public interface, with real sockets, threads and processes |
 | `tests/e2e/consumer/` | A program that imports only `shared:async`, as Saba and surf will: the unified server and client and a websocket echo over HTTP/1.1, HTTP/2 and HTTP/3; the run fails if it imports `shared:async/<package>` (`--package consumer`) |
 | `tests/e2e/testdata/`, `tests/e2e/load107/` | Fixture programs and the load comparison that the harness builds |
 | `tests/<module>/`, `tests/e2e/<module>/` | Tests of a module package: `tls`, `quic`, `http`, `websocket`, `compress`, `budget`, `owned` and their subpackages |
-| `tools/harness/` | The suite runner and the gate, load and profile controllers |
+| `tools/harness/` | The suite runner, the API snapshot check and the interop, gate, load and profile controllers |
 
-Each source file of the runtime packages (the root `src/async.odin`, `runtime`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
+Each source file of the runtime packages (the root package `src/*.odin`, `runtime`, `connection`, `offload`, `signal`) has exactly one unit test file and each unit test file names its source; `task check` fails otherwise. Module packages keep the layout they were written with, unit tests grouped by topic; they are listed in `MODULE_OWNERS` in `tools/harness/suites.odin`. Unit tests declare the package they test, so they reach private declarations: the runner compiles them inside a staged copy of `src/`. `task test` also rejects imports that break the capsule layers ([docs/architecture.md](architecture.md)).
 
 ## The public root API
 
@@ -39,8 +39,8 @@ CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `
 | libnghttp2 | `libnghttp2` | HTTP/2 interop and the async HTTP/2 client suite |
 | libnghttp3 1.x | `libnghttp3` | the HTTP/3 QPACK peer |
 | libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
-| Brotli | `brotli` | compress suites |
-| Go | `go` | TLS fixtures |
+| Brotli | `brotli` | regenerating the compress fixtures (`tests/e2e/compress/incremental/generate`); no suite runs it |
+| Go | `go` | the `interop:tls-*` commands and the fixture generators; no suite runs it |
 | `task` | `go-task` | the commands in this file |
 
 Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
@@ -106,7 +106,7 @@ A program outside the harness that imports `shared:async/...` needs a shared col
 
 ## Interoperability checks
 
-Run these commands separately from `task test`. The harness stages this checkout as `shared:async`. Pass arguments after `--`, for example `task interop:tls-tcp -- --report /tmp/tcp.json`. Every command writes a JSON report to `--report PATH`. The path is optional for ClientHello capture and ALPN.
+Run these commands separately from `task test`. The harness stages this checkout as `shared:async`. Pass arguments after `--`, for example `task interop:tls-tcp -- --report /tmp/tcp.json`. Every command except `interop:quic-ecn`, which prints its result, writes a JSON report to `--report PATH`. The path is optional for ClientHello capture and ALPN.
 
 | Command | Coverage and dependencies |
 | --- | --- |

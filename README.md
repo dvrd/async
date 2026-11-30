@@ -4,7 +4,7 @@ async is a task scheduler, reactor, sockets, TLS, QUIC and offload pool for Odin
 
 ## Requirements
 
-The library builds only against the Odin fork at `~/dev/oss/Odin`; `odin` on `PATH` must be that compiler, or set `ODIN` to it. `ODIN_COMMIT` records the fork commit that CI tests with. The library takes `core:net`, `core:crypto/x509` and `core:encoding/pem` from the fork, so a stock Odin does not compile it. Running the suites needs Homebrew tools (curl with HTTP/3, nghttp2, ngtcp2, Go and more; [docs/testing.md](docs/testing.md) lists them); using the library needs only the compiler.
+The library builds only against the Odin fork at `~/dev/oss/Odin`; `odin` on `PATH` must be that compiler, or set `ODIN` to it. `ODIN_COMMIT` records the fork commit that CI tests with. The library takes `core:net`, `core:crypto/x509` and `core:encoding/pem` from the fork, so a stock Odin does not compile it. Running the suites needs more tools (curl with HTTP/3, nghttp2, nghttp3, ngtcp2 and more, from Homebrew or apt; [docs/testing.md](docs/testing.md) lists them); using the library needs only the compiler.
 
 ## Depending on it
 
