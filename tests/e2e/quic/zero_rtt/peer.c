@@ -381,7 +381,7 @@ static void service(Peer *p) {
 static void verify(Peer *p, int index) {
     Run *r = p->run;
     int resumed = index && !scenario(r, "reject") && !scenario(r, "large") && !scenario(r, "large-retry");
-    int early = resumed && index == 1 && !scenario(r, "default") && !scenario(r, "surf-default");
+    int early = resumed && index == 1 && !scenario(r, "default");
     check(p->handshake && SSL_session_reused(p->ssl) == resumed, "unexpected session resumption");
     check((SSL_get_early_data_status(p->ssl) == SSL_EARLY_DATA_ACCEPTED) == early, "unexpected early acceptance");
     if (r->server) check(p->requests == 1 && p->early_requests == early, "unexpected early or total request count");

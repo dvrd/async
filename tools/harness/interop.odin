@@ -960,28 +960,26 @@ interop_zero_rtt :: proc(work: string, report: ^j.Object) {
 	peer := interop_quic_peer(work, source, report)
 	native := join(work, "native")
 	interop_matrix_build(report, source, native, work, true, 120*time.Second)
-	for family in ([]string{"nativeHTTP3/ngtcp2", "Surf/ngtcp2", "ngtcp2/Saba", "nativeHTTP3/Saba"}) {
+	// Families name client/server: nativeHTTP3 is the http/v3 pool as a client
+	// and the async H3_Listener as a server.
+	for family in ([]string{"nativeHTTP3/ngtcp2", "ngtcp2/nativeHTTP3", "nativeHTTP3/nativeHTTP3"}) {
 		scenarios: []string
 		switch family {
 		case "nativeHTTP3/ngtcp2": scenarios = {"accepted", "reject", "retry", "large", "large-retry"}
-		case "Surf/ngtcp2": scenarios = {"accepted", "reject", "default"}
-		case "ngtcp2/Saba": scenarios = {"accepted", "replay", "deny", "default", "mtls", "zero"}
-		case "nativeHTTP3/Saba": scenarios = {"retry", "large", "large-retry"}
+		case "ngtcp2/nativeHTTP3": scenarios = {"accepted", "replay", "deny", "default", "mtls", "zero"}
+		case "nativeHTTP3/nativeHTTP3": scenarios = {"retry", "large", "large-retry"}
 		}
 		for scenario in scenarios {
 			name := fmt.tprintf("%s/%s", family, scenario)
 			server: []string = {native, fixtures, "server", scenario}
 			if strings.has_suffix(family, "/ngtcp2") {
-				// Surf's default policy must decline early data even with a capable ticket.
-				server_case := "surf-default" if family == "Surf/ngtcp2" && scenario == "default" else scenario
-				server = {peer, "server", "--fixtures", fixtures, "--scenario", server_case}
+				server = {peer, "server", "--fixtures", fixtures, "--scenario", scenario}
 			}
 			pair := interop_pair(work, name, server, 20*time.Second)
-			mode := fmt.tprintf("surf-%s", scenario) if family == "Surf/ngtcp2" else scenario
-			client: []string = {native, fixtures, pair.endpoint, mode}
-			if family == "ngtcp2/Saba" {
+			client: []string = {native, fixtures, pair.endpoint, scenario}
+			if strings.has_prefix(family, "ngtcp2/") {
 				port := strings.last_index(pair.endpoint, ":")
-				require(port >= 0, "missing Saba port")
+				require(port >= 0, "missing listener port")
 				client = {peer, "client", "--fixtures", fixtures, "--port", pair.endpoint[port+1:], "--scenario", scenario}
 			}
 			label, _ := strings.replace_all(name, "/", "-", context.temp_allocator)
@@ -989,6 +987,6 @@ interop_zero_rtt :: proc(work: string, report: ^j.Object) {
 			interop_paired(report, pair, 25*time.Second)
 		}
 	}
-	require(len(report^["cases"].(j.Array)) == 17, "expected 17 QUIC 0-RTT cases")
+	require(len(report^["cases"].(j.Array)) == 14, "expected 14 QUIC 0-RTT cases")
 	interop_check_manifest(report, before, source, fixtures)
 }

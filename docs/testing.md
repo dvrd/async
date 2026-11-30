@@ -121,9 +121,9 @@ Run these commands separately from `task test`. The harness stages this checkout
 | `task interop:tls-verify` | TLS and credential suites, public owner, flight, signing and TCP checks. Requires the flight, signing and TCP toolchains. Use `--sanitize address` (default) or `thread`. |
 | `task interop:quic-ecn` | IPv4 and IPv6 ECN echo checks with a C peer built by clang. |
 | `task interop:quic-cross-path` | Independent HTTP/3 server and UDP relay. Requires clang and pkg-config with ngtcp2, libngtcp2_crypto_ossl, nghttp3 and OpenSSL. |
-| `task interop:quic-zero-rtt` | 17 resumption and early-data cases. Requires the same C libraries and build tools as cross-path, plus surf and saba. |
+| `task interop:quic-zero-rtt` | 14 resumption and early-data cases between the ngtcp2 peer, the http/v3 client pool and the async `H3_Listener`. Requires the same C libraries and build tools as cross-path. |
 
-Use `--shared-root DIR` for a collection containing the required consumer libraries. A surf build failure blocks mTLS, ALPN and QUIC 0-RTT. A saba build failure also blocks TLS resumption.
+Use `--shared-root DIR` for a collection containing the required consumer libraries. A surf build failure blocks mTLS and ALPN. A saba build failure also blocks TLS resumption.
 
 ## The Odin fork
 

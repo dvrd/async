@@ -540,7 +540,6 @@ CONSUMER_PROGRAMS :: [?]string {
 	"tests/e2e/tls/mtls",
 	"tests/e2e/tls/resumption_wire",
 	"tests/e2e/tls/testdata/alpn",
-	"tests/e2e/quic/zero_rtt",
 }
 
 consumer_program :: proc(repository, file: string) -> bool {
