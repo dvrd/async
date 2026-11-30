@@ -3,6 +3,7 @@ package async
 import "core:io"
 import "core:mem"
 import "core:net"
+import "core:sync"
 import "core:testing"
 import "core:time"
 import tls_api "tls"
@@ -236,4 +237,28 @@ stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Unknown), b.transport.cause)
 	testing.expect_value(t, stream_net_error(&s, net.Connection_Error.Close_Failed), b.transport.cause)
 	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout).kind, Error_Kind.Timeout)
+}
+
+// Creating a Stream counts its record and its two staging buffers, and
+// destroying it gives those bytes back.
+@(test)
+server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	source := Load_Source {
+		gauge   = &gauge,
+		backing = context.allocator,
+	}
+	allocator := load_allocator(&source)
+	staging := 4096
+	stream: Stream
+	stream._allocator = allocator
+	stream._config.staging_bytes = staging
+	error := stream_tls_new(&stream)
+	testing.expect_value(t, error.kind, .None)
+	want := i64(size_of(Stream_TLS) + 2 * staging)
+	testing.expect_value(t, sync.atomic_load(&gauge.bytes), want)
+	if stream._tls != nil {
+		stream_tls_free(stream._tls, allocator)
+	}
+	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
 }
