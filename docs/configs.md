@@ -115,7 +115,8 @@ field set that a parent owns (section 4).
 through unchanged, or owns it. A field the parent owns must be left zero by
 the caller; a non-zero value is `.Invalid_Config` from the parent's begin
 (never silently overwritten). A child field whose zero the parent fills
-(`allocator`, a nil `http3.credentials`) is a *derived default*: zero takes the
+(`allocator`, a nil `http3.credentials`, `http3.client_auth` or
+`http3.tickets`) is a *derived default*: zero takes the
 parent's value, non-zero is used as given. Section 4 assigns each field.
 
 ## 2. Budget scopes
@@ -196,8 +197,10 @@ Checked in code at b20905e. "Reject" means R9: the parent's begin returns
 | `Server_Config` | `http2.connection_limits` (new, section 2) | - | **reject** | as `http1.connection_limits`; the server passes `scope` and `connection_limits` to both facades |
 | `Server_Config` | `http1.request_limits`, `http2.request_limits` | passed through (H1); `stream_limits` passed through (H2) | **pass through** | per-protocol choice, no conflict |
 | `Server_Config` | `http3.endpoint` | overwritten from `endpoint.address` and `quic_port` (server.odin:335) | **reject** | `quic_port` is the field; a second endpoint would disagree with `server_quic_port` |
-| `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, and a new Initial is refused at `memory_limit`; a host leaves them zero. A listener begun on its own may set them |
+| `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, and a new Initial is refused at 98% of `memory_limit`; a host leaves them zero. A listener begun on its own may set them |
 | `Server_Config` | `http3.credentials` | nil takes `tls.store` (server.odin:336-338) | **derived default** | a separate QUIC certificate is legitimate; "Zero is `tls.store`." |
+| `Server_Config` | `http3.client_auth` | nil takes `tls.client_auth` (server.odin:405-409 at 6a8b2ff) | **derived default** | a server that asks TCP clients for a certificate asks HTTP/3 clients too, unless `http3.client_auth` says otherwise |
+| `Server_Config` | `http3.tickets` | nil takes `tls.tickets` (server.odin:410-413 at 6a8b2ff) | **derived default** | HTTP/3 resumes with the tickets TCP uses; early data also needs `http3.early` |
 | `Server_Config` | `http2.allocator`, `http3.allocator`, `http1.allocator` (new, section 6) | nil takes `allocator` (server.odin:1409, 339) | **derived default** | "Zero is `Server_Config.allocator`." |
 | `Server_Config` | `tls.alpn` | overwritten from `protocols` (server.odin:1273) | **reject** | the server chooses the facade from the negotiated ALPN (`server_choose`); a caller's list could negotiate a protocol nothing serves |
 | `Server_Config` | `tls.require_alpn` | overwritten (server.odin:1274) | **reject** | derived from `protocols` (required when HTTP/1.1 is not offered); documented as such |
@@ -310,6 +313,9 @@ test that fails first (step 2).
 | `Server_Config` | `http1.allocator` | - | derived default | none | - |
 | `Server_Config` | `max_connections_per_address` | absent | **new** `int` (plan 082): zero no per-address limit (the default: a server behind a proxy sees one address), negative `.Invalid_Config`; the key is the whole address, as `H3_Listener_Config.max_connections_per_address`'s; a connection over it is closed at accept | none at zero | tests/e2e/async/server_limit_test.odin, tests/server_test.odin |
 | `Server_Config` | `connection_limits` zero | a child that admits nothing | no child (section 2) | **yes** | new test |
+| `Server_Config` | `max_handshakes` | absent: no cap on TLS handshakes in progress | **new** `int`: zero `SERVER_DEFAULT_HANDSHAKES` (128), negative off; a TCP connection past it is closed at accept and a new HTTP/3 Initial refused (HTTP/3 shares the cap through `http3.handshake_admit`, section 4); cleartext and established connections hold no slot | **yes**: at most 128 handshakes at once by default | tests/server_test.odin |
+| `Server_Config` | `memory_limit` | absent | **new** `i64`: zero off, negative `.Invalid_Config`; counts the uncharged gauge (TLS, Stream staging, an unmanaged HTTP/2 connection, HTTP/3) plus the root scope's used bytes when `scope` is managed; at 95% idle TCP connections are shed, at 98% a new TCP socket is closed and a new HTTP/3 Initial refused; requests and handshakes under way finish | none at zero | tests/server_test.odin |
+| `Server_Config` | (no field) accepted TCP sockets | the system's send buffer | each accepted socket asks for a 512 KiB send buffer (private `SERVER_SEND_BUFFER`) before it is served; a refused request keeps the system's | **yes**: Linux doubles and locks it (about 1 MiB), so a peer reading 110 KiB/s is writable again inside the default 5 s HTTP/1.1 write stall window (one slower than about 70 KiB/s may still pass it) | tests/server_test.odin |
 | `Client_Config` | nested fields | section 4 | section 4 | **yes** (rejections) | tests/client_test.odin:12-17 (passes a `dial.deadline` and expects it cleared: becomes `.Invalid_Config`); tests/e2e/async/client_test.odin:767-790 (`client_dials_with_fresh_dns_ids` passes `dns_ids` and checks that two dials send different IDs: kept, D1); surf src/origin.odin:146 |
 
 ## 6. Additions
