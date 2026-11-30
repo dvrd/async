@@ -1,7 +1,9 @@
 package async
 
 import "core:mem"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import budget "budget"
 import exchange "http/exchange"
@@ -898,4 +900,32 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, saw_all, "a stream never received its first frame")
 	log.infof("first frame on pass %v", first)
+}
+
+// h2_server_stats is safe from another thread up to h2_server_destroy, which
+// waits for a read in progress before it zeroes the counters.
+@(test)
+h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
+	Probe :: struct {
+		s:         H2_Server,
+		destroyed: bool,
+	}
+	p := new(Probe)
+	defer free(p)
+	p.s._self = &p.s
+	p.s._stats = {resumes = 7, streams_total = 2}
+	testing.expect_value(t, h2_server_stats(&p.s).resumes, u64(7))
+
+	testing.expect(t, any_thread_enter(&p.s._gate))
+	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
+		h2_server_destroy(&p.s)
+		sync.atomic_store(&p.destroyed, true)
+	})
+	time.sleep(50 * time.Millisecond)
+	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
+	any_thread_leave(&p.s._gate)
+	thread.join(destroyer)
+	thread.destroy(destroyer)
+	testing.expect(t, sync.atomic_load(&p.destroyed))
+	testing.expect_value(t, h2_server_stats(&p.s), H2_Server_Stats{})
 }

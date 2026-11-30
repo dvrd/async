@@ -26,6 +26,7 @@ package async
 // client reads the whole response; stream_abort closes at once and may reset
 // the connection, which can cost the client the response.
 
+import "base:intrinsics"
 import "core:mem"
 import "core:strconv"
 import "core:strings"
@@ -791,12 +792,23 @@ h1_server_failure :: proc(c: ^H1_Server_Connection) -> H1_Failure {
 	return {error = c._error, http = c._failure, budget = c._budget_failure}
 }
 
+// The connection's counters. Safe from any thread, as h2_server_stats: the
+// task adds to them atomically, and h1_server_destroy waits for a read in
+// progress before it zeroes them. Zero after h1_server_destroy.
 h1_server_stats :: proc(c: ^H1_Server_Connection) -> H1_Server_Stats {
-	if !h1_server_valid(c) {
+	if c == nil || !any_thread_enter(&c._gate) {
+		return {}
+	}
+	defer any_thread_leave(&c._gate)
+	if c._self != c {
 		return {}
 	}
 
-	return c._stats
+	return {
+		requests = intrinsics.atomic_load_explicit(&c._stats.requests, .Relaxed),
+		bytes_received = intrinsics.atomic_load_explicit(&c._stats.bytes_received, .Relaxed),
+		bytes_sent = intrinsics.atomic_load_explicit(&c._stats.bytes_sent, .Relaxed),
+	}
 }
 
 // Releases what the connection owns, prefetched bytes included, and zeroes it.
@@ -895,7 +907,7 @@ h1_head_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more: 
 			c._head = deadline_after(c._runtime, c._config.head_timeout)
 		}
 		c._used += n
-		c._stats.bytes_received += u64(n)
+		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 		return .Yield, true
 	case .Pending:
 		return h1_server_wait(c, true, false, deadline), false
@@ -922,7 +934,7 @@ h1_head_step :: proc(c: ^H1_Server_Connection) -> (result: Resume_Result, more: 
 @(private)
 h1_request_begin :: proc(c: ^H1_Server_Connection, length: int) {
 	raw := string(c._input[:length])
-	c._stats.requests += 1
+	intrinsics.atomic_add_explicit(&c._stats.requests, 1, .Relaxed)
 	allocator, allocation := h1_server_open_request(&c._tree, c._config.request_limits, c._backing)
 	if allocation.kind != .None {
 		if c._budget_failure == .None {
@@ -1300,7 +1312,7 @@ h1_continue_write :: proc(c: ^H1_Server_Connection) -> Error {
 		n, error := stream_write(c._stream, transmute([]u8)interim[c._continue_sent:], {})
 		if n > 0 {
 			c._continue_sent += n
-			c._stats.bytes_sent += u64(n)
+			intrinsics.atomic_add_explicit(&c._stats.bytes_sent, u64(n), .Relaxed)
 			h1_transfer_progress(&c._continue_wait, n, 0)
 		}
 		#partial switch error.kind {
@@ -1329,7 +1341,7 @@ h1_continue_write :: proc(c: ^H1_Server_Connection) -> Error {
 h1_body_read :: proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(c._stream, buffer, {})
 	if n > 0 {
-		c._stats.bytes_received += u64(n)
+		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 		h1_transfer_progress(&c._read, n, h1_transfer_rate(c, c._read_rate))
 	}
 
@@ -1439,7 +1451,7 @@ h1_server_record :: proc(c: ^H1_Server_Connection, error: Error, failure: http.E
 
 @(private)
 h1_written :: proc(c: ^H1_Server_Connection, n: int) {
-	c._stats.bytes_sent += u64(n)
+	intrinsics.atomic_add_explicit(&c._stats.bytes_sent, u64(n), .Relaxed)
 	h1_transfer_progress(&c._write, n, h1_transfer_rate(c, c._write_rate))
 }
 

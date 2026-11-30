@@ -530,9 +530,14 @@ h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 	_ = signal_api.wake(s._driver.signal)
 }
 
-// The connection's counters. Safe from any thread.
+// The connection's counters. Safe from any thread: h2_server_destroy waits
+// for a read in progress before it zeroes them. Zero after h2_server_destroy.
 h2_server_stats :: proc(s: ^H2_Server) -> H2_Server_Stats {
-	if s == nil {
+	if s == nil || !any_thread_enter(&s._gate) {
+		return {}
+	}
+	defer any_thread_leave(&s._gate)
+	if s._self != s {
 		return {}
 	}
 

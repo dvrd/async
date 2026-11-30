@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### h1_server_stats is safe from any thread
+
+A behaviour fix of `h1_server_stats` and `h2_server_stats`. No names change.
+
+| Before | Now |
+| --- | --- |
+| `h1_server_stats` copied counters the connection's task updated with plain writes, so a read from another thread was a data race, while `h2_server_stats` was documented as safe from any thread. A stats read on either could also overlap the destroy's zeroing | The HTTP/1.1 counters are updated and read atomically, as HTTP/2's are, and both destroys wait for a stats read in progress (the any-thread gate of the shutdown calls). Both are safe from any thread once the connection began, and return zero after the destroy. **Hosts check**: nothing to change |
+
 ### A nil response handle is .Not_Initialized
 
 A behaviour fix of `response_send`, `response_exchange_init`, `response_bytes`, `response_text` and `response_trailers`. No names change.

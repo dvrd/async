@@ -525,7 +525,8 @@ server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 
 // The guard of a record that a procedure may reach from another thread
 // (server_shutdown, h2_server_shutdown, h3_listener_wake and
-// h3_listener_shutdown, h1_server_shutdown). Such a call enters before it
+// h3_listener_shutdown, h1_server_shutdown, h1_server_stats and
+// h2_server_stats). Such a call enters before it
 // reads the record and leaves when it is done. The record's release closes the
 // gate and waits for the calls inside, then zeroes the record before the gate
 // (any_thread_zero): the wake signal is not freed under a call that already

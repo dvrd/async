@@ -2,7 +2,9 @@ package async
 
 import "base:runtime"
 import "core:net"
+import "core:strings"
 import "core:sync"
+import "core:thread"
 import "core:testing"
 import "core:time"
 import "budget"
@@ -964,4 +966,95 @@ rate_debt_neither_overflows_nor_banks_more_than_a_grace :: proc(t: ^testing.T) {
 	h1_transfer_progress(&transfer, 10_000_000_000, rate)
 	testing.expect_value(t, h1_transfer_left(&transfer, rate), grace)
 	testing.expect(t, !h1_transfer_expired(&transfer, rate), "a transfer past 9.2e9 octets is not expired")
+}
+
+// h1_server_stats is safe from another thread: it reads the counters the
+// task adds to atomically, and h1_server_destroy waits for a read in progress
+// before it zeroes them. After the destroy it returns zero.
+@(test)
+h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
+	Probe :: struct {
+		c:         H1_Server_Connection,
+		destroyed: bool,
+	}
+	p := new(Probe)
+	defer free(p)
+	p.c._self = &p.c
+	p.c._stats = {requests = 3, bytes_received = 120, bytes_sent = 480}
+	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{requests = 3, bytes_received = 120, bytes_sent = 480})
+
+	// A reader between its gate and its loads.
+	testing.expect(t, any_thread_enter(&p.c._gate))
+	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
+		h1_server_destroy(&p.c)
+		sync.atomic_store(&p.destroyed, true)
+	})
+	time.sleep(50 * time.Millisecond)
+	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
+	any_thread_leave(&p.c._gate)
+	thread.join(destroyer)
+	thread.destroy(destroyer)
+	testing.expect(t, sync.atomic_load(&p.destroyed))
+	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{})
+}
+
+// Another thread reads h1_server_stats while the begun connection serves
+// requests: the counts it sees only grow and end at what the connection
+// counted. The counters are atomic, as h2_server_stats' are; it runs clean
+// under -sanitize:thread.
+@(test)
+h1_server_stats_while_serving :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	heap := runtime.heap_allocator()
+	f := new(Fixture, heap)
+	defer free(f, heap)
+	f.status, f.length, f.body = 200, -2, "ok"
+	Poll :: struct {
+		conn:      ^H1_Server_Connection,
+		running:   bool,
+		stop:      bool,
+		seen:      u64,
+		decreased: bool,
+	}
+	poll := new(Poll, heap)
+	defer free(poll, heap)
+	poll.conn = &f.conn
+	r := new(Runtime, heap)
+	defer free(r, heap)
+	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}).kind == .None)
+	assert(start(r).kind == .None)
+	client := fixture_start(f, r)
+	// The first answer shows the connection began: stats is for a begun
+	// connection, and its begin writes the whole record.
+	request :: "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+	send_all(client, request)
+	expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+	reader := thread.create_and_start_with_poly_data(poll, proc(p: ^Poll) {
+		for !sync.atomic_load(&p.stop) {
+			sync.atomic_store(&p.running, true)
+			requests := h1_server_stats(p.conn).requests
+			if requests < p.seen && requests != 0 {
+				p.decreased = true
+			}
+			p.seen = max(p.seen, requests)
+		}
+	})
+	for !sync.atomic_load(&poll.running) {
+		thread.yield()
+	}
+	send_all(client, request + "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	buffer: [1024]u8
+	got := read_to_end(client, buffer[:])
+	net.close(client)
+	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second))
+	sync.atomic_store(&poll.stop, true)
+	thread.join(reader)
+	thread.destroy(reader)
+	testing.expect_value(t, strings.count(got, "HTTP/1.1 200 OK"), 2)
+	testing.expect_value(t, f.stats.requests, u64(3))
+	testing.expect(t, poll.seen <= 3 && !poll.decreased, "the reader saw the count grow to at most 3")
+	testing.expect_value(t, wait_idle(r).kind, Error_Kind.None)
+	shutdown(r)
+	testing.expect_value(t, join(r).kind, Error_Kind.None)
+	testing.expect_value(t, destroy(r).kind, Error_Kind.None)
 }
