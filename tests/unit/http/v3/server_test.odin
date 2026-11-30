@@ -1,0 +1,423 @@
+package http3
+
+import "core:bytes"
+import "core:testing"
+import "core:time"
+import "shared:async/quic"
+import "shared:async/quic/conn"
+
+field_is :: proc(fields: []Field, name, value: string) -> bool {
+	for field in fields {
+		if field.name == name && field.value == value {
+			return true
+		}
+	}
+
+	return false
+}
+
+@(test)
+h3_quic_stream_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 15 * time.Second)
+	p := open_pair(t)
+	defer close_pair(p)
+
+	client: Endpoint
+	server: Endpoint
+	cee, see, cde, sde: [8]Entry
+	ces, ses, cds, sds: [256]u8
+	cer, ser: [4]Section_Ref
+	cdb, sdb: [1]Blocked_Stream
+	testing.expect(
+		t,
+		open_endpoint(&client, p.client, .Client, cee[:], ces[:], cer[:], cde[:], cds[:], cdb[:]).kind == .None,
+	)
+	testing.expect(
+		t,
+		open_endpoint(&server, p.server, .Server, see[:], ses[:], ser[:], sde[:], sds[:], sdb[:]).kind == .None,
+	)
+
+	// Real stream ownership admits unidirectional control/QPACK streams.
+	// A response stream remains unavailable before the peer opens its request.
+	control: [32]u8
+	settings := [?]Setting{{SETTING_QPACK_MAX_TABLE_CAPACITY, 220}}
+	cn, cerr := encode_control(control[:], settings[:])
+	testing.expect(t, cerr.kind == .None && cn > 0)
+	uni, uni_ok := local_uni(.Client, 0)
+	testing.expect(t, uni_ok && uni == 2)
+	wn, qerr := write_stream(&client, uni, control[:cn], false)
+	testing.expect(t, qerr == .None && wn > 0)
+	enc_id, enc_ok := local_uni(.Client, 1)
+	dec_id, dec_ok := local_uni(.Client, 2)
+	testing.expect(t, enc_ok && dec_ok && enc_id == 6 && dec_id == 10)
+	type_buf: [4]u8
+	tn, terr := varint_encode(type_buf[:], STREAM_ENCODER)
+	testing.expect(t, terr.kind == .None && tn > 0)
+	wn, qerr = write_stream(&client, enc_id, type_buf[:tn], false)
+	testing.expect(t, qerr == .None && wn > 0)
+	tn, terr = varint_encode(type_buf[:], STREAM_DECODER)
+	testing.expect(t, terr.kind == .None && tn > 0)
+	wn, qerr = write_stream(&client, dec_id, type_buf[:tn], false)
+	testing.expect(t, qerr == .None && wn > 0)
+	srv_uni, srv_ok := local_uni(.Server, 0)
+	testing.expect(t, srv_ok && srv_uni == 3)
+	wn, qerr = write_stream(&server, srv_uni, control[:cn], false)
+	testing.expect(t, qerr == .None && wn > 0)
+	wn, qerr = write_stream(&server, 0, control[:1], false)
+	testing.expect(t, qerr == .Protocol && wn == 0)
+
+	pair_settle(t, p)
+	testing.expect(t, conn.established(p.client) && conn.established(p.server), p.client.reason)
+
+	request_id, id_ok := local_bidi(.Client, 0)
+	testing.expect(t, id_ok && request_id == 0)
+	fields := [?]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":path", "/", false},
+		{":authority", "localhost", false},
+	}
+
+	body := [?]u8{'o', 'k'}
+	encoded: [STREAM_CAP]u8
+	n, err := encode_message(&client, request_id, encoded[:], fields[:], body[:], .Request)
+	testing.expect(t, err.kind == .None && n > 1)
+	wn, qerr = write_stream(&client, request_id, encoded[:1], false)
+	testing.expect(t, qerr == .None && wn == 1)
+	pair_settle(t, p)
+
+	got: [8]Field
+	storage: [256]u8
+	data: [8]u8
+	scratch: [128]u8
+	settings_dst: [4]Setting
+	partial, pq := accept_frame(
+		&server,
+		request_id,
+		got[:],
+		storage[:],
+		data[:],
+		settings_dst[:],
+		scratch[:],
+		.Request,
+	)
+	testing.expect(t, pq == .None && partial.error.kind == .Need_Input && partial.consumed == 0)
+	held, parsed, _, ok := stream_state(&server, request_id)
+	testing.expect(t, ok && held == 1 && parsed == 0)
+
+	wn, qerr = write_stream(&client, request_id, encoded[1:n], true)
+	testing.expect(t, qerr == .None && wn == n - 1)
+	pair_settle(t, p)
+
+	saw_headers, saw_body, saw_fin := false, false, false
+
+	for _ in 0 ..< 4 {
+		inb, aq := accept_frame(
+			&server,
+			request_id,
+			got[:],
+			storage[:],
+			data[:],
+			settings_dst[:],
+			scratch[:],
+			.Request,
+		)
+		testing.expect(t, aq == .None)
+		if inb.error.kind == .Need_Input {
+			break
+		}
+		testing.expect(t, inb.error.kind == .None && inb.consumed > 0)
+
+		if inb.headers > 0 {
+			saw_headers = true
+			testing.expect(t, inb.headers == 4 && !inb.acknowledge)
+			testing.expect(t, field_is(got[:inb.headers], ":method", "GET"))
+			testing.expect(t, field_is(got[:inb.headers], ":scheme", "https"))
+			testing.expect(t, field_is(got[:inb.headers], ":path", "/"))
+			testing.expect(t, field_is(got[:inb.headers], ":authority", "localhost"))
+		}
+
+		if inb.data > 0 {
+			saw_body = true
+			testing.expect(t, inb.type == FRAME_DATA && string(data[:inb.data]) == "ok")
+		}
+
+		if inb.fin {
+			saw_fin = true
+		}
+		if saw_headers && saw_body && saw_fin {
+			break
+		}
+	}
+
+	testing.expect(t, saw_headers && saw_body && saw_fin)
+
+	// Dynamic reference with no encoder stream. The decoder's Required
+	// Insert Count is not in the table, so accept_frame returns Blocked
+	// and leaves the QUIC bytes unparsed.
+	cap_buf: [8]u8
+	_, cap_err := encoder_set_capacity(&client.enc, cap_buf[:], 220)
+	testing.expect(t, cap_err.kind == .None)
+	ins_buf: [32]u8
+	_, ins_err := encoder_insert(&client.enc, ins_buf[:], scratch[:], "x", "1")
+	testing.expect(t, ins_err.kind == .None)
+	blocked_fields := [?]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":path", "/", false},
+		{"x", "1", false},
+	}
+
+	blocked_id, blocked_ok := local_bidi(.Client, 1)
+	testing.expect(t, blocked_ok && blocked_id == 4)
+	bn, berr := encode_message(&client, blocked_id, encoded[:], blocked_fields[:], nil, .Request)
+	testing.expect(t, berr.kind == .None && bn > 0)
+	wn, qerr = write_stream(&client, blocked_id, encoded[:bn], true)
+	testing.expect(t, qerr == .None && wn == bn)
+	pair_settle(t, p)
+	blocked, bq := accept_frame(
+		&server,
+		blocked_id,
+		got[:],
+		storage[:],
+		data[:],
+		settings_dst[:],
+		scratch[:],
+		.Request,
+	)
+	testing.expect(
+		t,
+		bq == .None && blocked.error.kind == .Blocked && blocked.error.scope == .Stream && blocked.consumed == 0,
+	)
+	snapshot := stream_bytes(&server, blocked_id)
+	testing.expect(t, len(snapshot) == bn)
+	saved: [STREAM_CAP]u8
+	copy(saved[:len(snapshot)], snapshot)
+	again, aq := accept_frame(&server, blocked_id, got[:], storage[:], data[:], settings_dst[:], scratch[:], .Request)
+	testing.expect(t, aq == .None && again.error.kind == .Blocked && again.consumed == 0)
+	testing.expect(t, bytes.equal(stream_bytes(&server, blocked_id), saved[:len(snapshot)]))
+	_, parsed, _, ok = stream_state(&server, blocked_id)
+	testing.expect(t, ok && parsed == 0 && sdb[0].used && sdb[0].id == blocked_id)
+
+	// DATA before HEADERS is a connection error and consumes nothing.
+	bad_id, bad_ok := local_bidi(.Client, 2)
+	testing.expect(t, bad_ok && bad_id == 8)
+	fn, ferr, fq := write_frame(&client, bad_id, FRAME_DATA, body[:], true)
+	testing.expect(t, ferr.kind == .None && fq == .None && fn == len(body) + 2)
+	pair_settle(t, p)
+	bad, dq := accept_frame(&server, bad_id, got[:], storage[:], data[:], settings_dst[:], scratch[:], .Request)
+	testing.expect(t, dq == .None && bad.error.code == .H3_Frame_Unexpected && bad.consumed == 0)
+	_, parsed, _, ok = stream_state(&server, bad_id)
+	testing.expect(t, ok && parsed == 0)
+
+	response := [?]Field{{":status", "200", false}}
+	rn, rerr, rq := write_message(&server, request_id, encoded[:], response[:], nil, .Response, true)
+	testing.expect(t, rerr.kind == .None && rq == .None && rn > 0)
+	pair_settle(t, p)
+	reply, reply_error := accept_frame(
+		&client,
+		request_id,
+		got[:],
+		storage[:],
+		data[:],
+		settings_dst[:],
+		scratch[:],
+		.Response,
+	)
+	testing.expect(t, reply_error == .None && reply.error.kind == .None && reply.headers == 1 && reply.fin)
+	testing.expect(t, field_is(got[:reply.headers], ":status", "200"))
+}
+
+handshake_admit_no :: proc(_: rawptr) -> bool {
+	return false
+}
+
+handshake_admit_yes :: proc(_: rawptr) -> bool {
+	return true
+}
+
+handshake_release_count :: proc(user: rawptr) {
+	if n := cast(^int)user; n != nil {
+		n^ += 1
+	}
+}
+
+// A listener with no hook admits and reserves nothing. A hook that refuses
+// reserves nothing. A hook that allows sets the reservation.
+@(test)
+listener_handshake_admit_is_optional :: proc(t: ^testing.T) {
+	s: Listener
+	reserved := false
+	testing.expect(t, listener_may_admit(&s, &reserved), "no hook admits")
+	testing.expect(t, !reserved, "no hook reserves nothing")
+	s.config.handshake_admit = handshake_admit_no
+	testing.expect(t, !listener_may_admit(&s, &reserved), "a refusing hook")
+	testing.expect(t, !reserved, "a refusal reserves nothing")
+	s.config.handshake_admit = handshake_admit_yes
+	testing.expect(t, listener_may_admit(&s, &reserved), "an allowing hook")
+	testing.expect(t, reserved, "an allowance reserves")
+}
+
+// Closing a connection, and completing its handshake, each give the
+// reservation back once.
+@(test)
+live_close_releases_a_handshake_once :: proc(t: ^testing.T) {
+	calls := 0
+	state := new(Live)
+	defer free(state)
+	state.handshake_held = true
+	state.config.handshake_release = handshake_release_count
+	state.config.handshake_user = &calls
+	live_handshake_release(state)
+	testing.expect_value(t, calls, 1)
+	live_handshake_release(state)
+	testing.expect_value(t, calls, 1)
+
+	state.handshake_held = true
+	live_close(state)
+	testing.expect_value(t, calls, 2)
+	live_close(state)
+	testing.expect_value(t, calls, 2)
+}
+
+@(test)
+h3_coalesced_bad_initial_does_not_hide_later_packet :: proc(t: ^testing.T) {
+	original := transmute([]u8)string("original")
+	client := transmute([]u8)string("clientid")
+	packet := auth_test_initial(t, .Client, original, client, original)
+	damaged := packet
+	damaged[len(damaged) - 1] ~= 1
+	datagram: [2400]u8
+	copy(datagram[:], damaged[:])
+	copy(datagram[1200:], packet[:])
+	view, admitted := initial_datagram_authenticated(datagram[:])
+	testing.expect(t, admitted)
+	testing.expect_value(t, string(view.invariant.destination_id), "original")
+	s := new(Live)
+	defer free(s)
+	assert(
+		quic.handshake_init(
+			&s.hs,
+			.Server,
+			[]string{"h3"},
+			s.initial_mem[0][:],
+			s.initial_mem[1][:],
+			s.initial_mem[2][:],
+		) ==
+		.None,
+	)
+	defer quic.handshake_fail(&s.hs)
+	live_ingest(s, datagram[:])
+	testing.expect(t, !s.dead && s.installed && s.hs.have_largest[0])
+	// The connection selected by the first destination cannot change mid-datagram.
+	other := auth_test_initial(
+		t,
+		.Client,
+		transmute([]u8)string("other-id"),
+		client,
+		transmute([]u8)string("other-id"),
+	)
+	other[len(other) - 1] ~= 1
+	copy(datagram[:], other[:])
+	copy(datagram[1200:], packet[:])
+	_, wrong := initial_datagram_authenticated(datagram[:])
+	testing.expect(t, !wrong)
+}
+
+@(test)
+h3_server_discards_changed_initial_source_before_frame_effects :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(
+		quic.handshake_init(
+			&s.hs,
+			.Server,
+			[]string{"h3"},
+			s.initial_mem[0][:],
+			s.initial_mem[1][:],
+			s.initial_mem[2][:],
+		) ==
+		.None,
+	)
+	defer quic.handshake_fail(&s.hs)
+	original := transmute([]u8)string("original")
+	first := auth_test_initial(t, .Client, original, transmute([]u8)string("clientid"), original)
+	live_ingest(s, first[:])
+	assert(s.installed && !s.dead)
+	poison := auth_test_initial(
+		t,
+		.Client,
+		original,
+		transmute([]u8)string("changed!"),
+		original,
+		false,
+		nil,
+		[]u8{0x1e},
+	)
+	live_ingest(s, poison[:])
+	testing.expect(t, !s.dead)
+	testing.expect_value(t, string(s.client_scid[:s.client_scid_len]), "clientid")
+}
+
+@(test)
+h3_unauthenticated_initial_does_not_install_server_keys :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(
+		quic.handshake_init(
+			&s.hs,
+			.Server,
+			[]string{"h3"},
+			s.initial_mem[0][:],
+			s.initial_mem[1][:],
+			s.initial_mem[2][:],
+		) ==
+		.None,
+	)
+	defer quic.handshake_fail(&s.hs)
+	original := transmute([]u8)string("original")
+	packet := auth_test_initial(t, .Client, original, transmute([]u8)string("clientid"), original)
+	bad := packet
+	bad[len(bad) - 1] ~= 1
+	live_ingest(s, bad[:])
+	testing.expect(t, !s.dead && !s.installed && !s.hs.have_initial && s.odcid_len == 0 && s.client_scid_len == 0)
+	live_ingest(s, packet[:])
+	testing.expect(t, !s.dead && s.installed && s.hs.have_initial && s.hs.have_largest[0])
+	testing.expect_value(t, string(s.odcid[:s.odcid_len]), "original")
+	testing.expect_value(t, string(s.client_scid[:s.client_scid_len]), "clientid")
+}
+
+@(test)
+h3_request_field_limits_are_validated_and_advertised :: proc(t: ^testing.T) {
+	testing.expect(t, request_field_limits_valid({}))
+	testing.expect(t, !request_field_limits_valid({max_request_fields = -1}))
+	testing.expect(t, !request_field_limits_valid({max_request_fields = MAX_REQUEST_FIELDS + 1}))
+	testing.expect(t, !request_field_limits_valid({max_request_field_bytes = MAX_REQUEST_FIELD_BYTES + 1}))
+	testing.expect_value(t, request_field_limit({}), 128)
+	testing.expect_value(t, request_field_bytes({}), 16 * 1024)
+	testing.expect_value(t, request_section_size({}), u64(16 * 1024 + 32 * 128))
+	testing.expect_value(t, request_section_size({max_request_fields = 8, max_request_field_bytes = 1024}), u64(1280))
+	testing.expect(t, stream_buffer_size({}) >= 16 * 1024 + 128 * 16)
+}
+
+// A full table does not give up a handshake whose address is proven and that
+// is still moving: with Retry every newcomer is proven, and each would evict
+// the one before it. One that has gone quiet is given up.
+@(test)
+h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
+	s := new(Listener)
+	defer free(s)
+	peers := [2]^Live{new(Live), new(Live)}
+	defer free(peers[0])
+	defer free(peers[1])
+	touched := [2]time.Time{time.now(), time.now()}
+	s.peers = peers[:]
+	s.touched = touched[:]
+	peers[0].retry.validated = true
+	peers[1].validated = true
+	testing.expect_value(t, listener_evict_candidate(s), -1)
+	touched[1] = time.time_add(time.now(), -2 * LISTENER_EVICT_QUIET)
+	testing.expect_value(t, listener_evict_candidate(s), 1)
+	peers[0].retry.validated = false
+	testing.expect_value(t, listener_evict_candidate(s), 0)
+}

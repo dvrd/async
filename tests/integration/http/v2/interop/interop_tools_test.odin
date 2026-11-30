@@ -1,6 +1,6 @@
 package http2_interop_test
 
-// The same file is in tests/unit/http/v3, tests/e2e/async and
+// The same file is in tests/integration/http/v3/internal, tests/e2e/async and
 // tests/integration/http/v2/interop; only the package line differs. Keep them
 // equal.
 

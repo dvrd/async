@@ -53,7 +53,7 @@ CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `
 
 Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
 
-The suites find curl and the nghttp libraries on any platform (`interop_tools_test.odin`, the same file in `tests/unit/http/v3`, `tests/e2e/async` and `tests/integration/http/v2/interop`): a variable below first, then `pkg-config` (libraries) or Homebrew (`brew --prefix`), then `PATH` (curl). A curl must list the feature or protocol the test needs in `curl -V`. A variable that is set is the only candidate, so a wrong path fails or skips instead of falling back. Setting one to `none` declares the tool absent on purpose: its tests skip with the warning even under `CI`.
+The suites find curl and the nghttp libraries on any platform (`interop_tools_test.odin`, the same file in `tests/integration/http/v3/internal`, `tests/e2e/async` and `tests/integration/http/v2/interop`): a variable below first, then `pkg-config` (libraries) or Homebrew (`brew --prefix`), then `PATH` (curl). A curl must list the feature or protocol the test needs in `curl -V`. A variable that is set is the only candidate, so a wrong path fails or skips instead of falling back. Setting one to `none` declares the tool absent on purpose: its tests skip with the warning even under `CI`.
 
 | Variable | Meaning |
 | --- | --- |
@@ -83,7 +83,7 @@ A directory under `tests/` that holds `*_test.odin` files but belongs to no suit
 
 ## HTTP/3 client against faulty servers
 
-Saba once ran its binary as an HTTP/3 client against faulty aioquic servers. Those cases tested this library's client, so Saba dropped them (its commit 5328934) and they live in `tests/unit/http/v3/` instead, in Odin and without new dependencies. The faulty server is one of three kinds:
+Saba once ran its binary as an HTTP/3 client against faulty aioquic servers. Those cases tested this library's client, so Saba dropped them (its commit 5328934) and they live in `tests/integration/http/v3/internal/` instead, in Odin and without new dependencies. The faulty server is one of three kinds:
 
 - **Relay**: the package's listener behind a UDP relay that runs on the listener's own thread, between two `listener_step` calls, so it can read the connection's keys without a race. It seals packets of its own with the server's keys, holds, reorders or rewrites datagrams, and reads the client's packets with the server's keys.
 - **Scripted listener**: the listener, with a request handler or a per-step hook that writes what the listener never would: raw frames on its control or request stream, rewritten SETTINGS, PINGs queued on the connection.

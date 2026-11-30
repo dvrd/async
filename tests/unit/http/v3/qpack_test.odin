@@ -1,6 +1,10 @@
 package http3
 
+import "core:encoding/hex"
+import "core:fmt"
+import "core:mem"
 import "core:testing"
+import "shared:async/http/hpack"
 
 @(private)
 qpack_open :: proc(
@@ -553,4 +557,503 @@ h3_header_sections :: proc(t: ^testing.T) {
 
 	_, encoded = headers_encode(&enc, 0, wire[:], te[:], .Request)
 	testing.expect(t, encoded.code == .H3_Message_Error)
+}
+
+// More fields than BLOCK_REP_CACHE: the fields past the cache are rechosen in
+// each pass and must encode exactly as the cached ones do.
+@(test)
+h3_block_encode_beyond_rep_cache :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	limits.max_fields = 300
+	limits.max_field_section_size = 1 << 20
+	enc: Encoder
+	dec: Decoder
+	ee, de: [8]Entry
+	es, ds: [512]u8
+	er: [8]Section_Ref
+	db: [4]Blocked_Stream
+	testing.expect_value(t, encoder_init(&enc, ee[:], es[:], er[:], 220, 4, limits).kind, Error_Kind.None)
+	testing.expect_value(t, decoder_init(&dec, de[:], ds[:], db[:], 220, nil, limits).kind, Error_Kind.None)
+
+	fields: [260]Field
+
+	for i in 0 ..< len(fields) {
+		switch i % 4 {
+		case 0:
+			fields[i] = {":method", "GET", false}
+		case 1:
+			fields[i] = {"accept-encoding", "gzip, deflate", false}
+		case 2:
+			fields[i] = {"x-custom", "value", false}
+		case:
+			fields[i] = {":status", "200", false}
+		}
+	}
+
+	wire: [4096]u8
+	n, encoded := block_encode(&enc, 0, wire[:], fields[:])
+	testing.expect_value(t, encoded.kind, Error_Kind.None)
+
+	decoded_fields: [300]Field
+	storage: [4096]u8
+	count, _, consumed, _, decoded := block_decode(&dec, 0, wire[:n], decoded_fields[:], storage[:], true)
+	testing.expect(t, decoded.kind == .None && count == len(fields) && consumed == n)
+
+	for i in 0 ..< len(fields) {
+		testing.expect(t, decoded_fields[i].name == fields[i].name && decoded_fields[i].value == fields[i].value)
+	}
+
+	// An undersized destination reports the same error for cached and uncached.
+	_, small := block_encode(&enc, 4, wire[:8], fields[:])
+	testing.expect_value(t, small.kind, Error_Kind.Destination_Undersized)
+}
+
+@(test)
+qpack_integer_wire_matches_hpack :: proc(t: ^testing.T) {
+	state := u64(0x9e3779b97f4a7c15)
+	buffer: [16]u8
+	reference: [16]u8
+
+	for round in 0 ..< 4000 {
+		state = state * 6364136223846793005 + 1442695040888963407
+		value := state >> u64(round % 64)
+
+		if value > MAX_VARINT {
+			value &= MAX_VARINT
+		}
+
+		prefix := u8(round % 8) + 1
+		size, size_error := integer_encoded_size(value, prefix)
+		want_size, _ := hpack.integer_encoded_size(value, prefix)
+		testing.expect(t, size_error.kind == .None && size == want_size)
+
+		written, error := integer_encode(buffer[:], value, prefix, 0)
+		want_written, _ := hpack.integer_encode(reference[:], value, prefix, 0)
+		testing.expect(t, error.kind == .None && written == want_written)
+		testing.expect(t, string(buffer[:written]) == string(reference[:written]))
+
+		decoded, consumed, decode_error := integer_decode(buffer[:written], prefix, MAX_VARINT, MAX_INTEGER_OCTETS)
+		testing.expect(t, decode_error.kind == .None && consumed == written && decoded == value)
+
+		for cut in 0 ..< written {
+			_, short_consumed, short := integer_decode(buffer[:cut], prefix, MAX_VARINT, MAX_INTEGER_OCTETS)
+			testing.expect(t, short.kind == .Need_Input && short_consumed == 0)
+		}
+	}
+}
+
+@(test)
+qpack_integer_error_kinds :: proc(t: ^testing.T) {
+	dst: [16]u8
+
+	_, size_error := integer_encoded_size(MAX_VARINT + 1, 5)
+	testing.expect_value(t, size_error.kind, Error_Kind.Integer_Overflow)
+	_, encode_error := integer_encode(dst[:], MAX_VARINT + 1, 5, 0)
+	testing.expect_value(t, encode_error.kind, Error_Kind.Integer_Overflow)
+	_, bad_prefix := integer_encoded_size(1, 9)
+	testing.expect_value(t, bad_prefix.kind, Error_Kind.Invalid_Config)
+	_, bad_leading := integer_encode(dst[:], 1, 5, 0x01)
+	testing.expect_value(t, bad_leading.kind, Error_Kind.Invalid_Config)
+	_, undersized := integer_encode(dst[:1], 1000, 5, 0)
+	testing.expect_value(t, undersized.kind, Error_Kind.Destination_Undersized)
+
+	// 2^62 is one past the QPACK bound: it exceeds max_value, so it reports
+	// Limit_Exceeded, and only a true 64-bit overflow reports Integer_Overflow.
+	size, _ := hpack.integer_encode(dst[:], MAX_VARINT + 1, 8, 0)
+	_, consumed, above := integer_decode(dst[:size], 8, MAX_VARINT, MAX_INTEGER_OCTETS)
+	testing.expect(t, above.kind == .Limit_Exceeded && consumed == 0)
+	overlong := [11]u8{0xff, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f}
+	_, _, overflow := integer_decode(overlong[:], 8, MAX_VARINT, MAX_INTEGER_OCTETS)
+	testing.expect_value(t, overflow.kind, Error_Kind.Integer_Overflow)
+
+	_, _, wide := integer_decode(dst[:1], 8, MAX_VARINT + 1, MAX_INTEGER_OCTETS)
+	testing.expect_value(t, wide.kind, Error_Kind.Invalid_Config)
+	_, _, octets := integer_decode(dst[:1], 8, MAX_VARINT, MAX_INTEGER_OCTETS + 1)
+	testing.expect_value(t, octets.kind, Error_Kind.Invalid_Config)
+	value, _, many := integer_decode({0x05}, 8, MAX_VARINT, MAX_INTEGER_OCTETS)
+	testing.expect(t, many.kind == .None && value == 5)
+}
+
+// Fixed seed, bounded rounds: field sections, encoder-stream instructions and
+// decoder-stream instructions from the matching QPACK encoder, then flipped,
+// inserted, overwritten and truncated copies, and raw noise. The decoders must
+// return an error or a result within the supplied buffers, consume at most
+// what they were given, and allocate nothing.
+QPACK_FUZZ_ROUNDS :: 40_000
+
+@(test)
+qpack_decoders_survive_mutated_and_random_input :: proc(t: ^testing.T) {
+	original := context
+	defer context = original
+	context.allocator, context.temp_allocator = codec_guard(), codec_guard()
+
+	state := u64(0x2545f4914f6cdd1d)
+	names := [?]string{":path", ":authority", "content-type", "x-custom", "cookie", "accept-encoding", "x-a"}
+	values := [?]string{"/", "/index.html", "www.example.com", "text/html", "a=b", "gzip, br", "0123456789abcdef", ""}
+
+	scratch: [256]u8
+	stream: [256]u8
+	mutated: [320]u8
+	accepted_sections, accepted_instructions := 0, 0
+
+	for round in 0 ..< QPACK_FUZZ_ROUNDS {
+		enc: Encoder
+		dec, peer: Decoder
+		ee, de, pe: [8]Entry
+		es, ds, ps: [512]u8
+		er: [8]Section_Ref
+		db, pb: [4]Blocked_Stream
+		testing.expect(t, qpack_open(&enc, &dec, ee[:], es[:], er[:], de[:], ds[:], db[:], 220, 4).kind == .None)
+		testing.expect(t, decoder_init(&peer, pe[:], ps[:], pb[:], 220, nil, DEFAULT_LIMITS).kind == .None)
+
+		// The encoder stream: capacity, then inserts, applied to the first
+		// decoder as written.
+		used := 0
+		n, error := encoder_set_capacity(&enc, stream[used:], 220)
+		testing.expect_value(t, error.kind, Error_Kind.None)
+		used += n
+
+		for _ in 0 ..< int(fuzz_next(&state) % 4) {
+			name := names[fuzz_next(&state) % u64(len(names))]
+			value := values[fuzz_next(&state) % u64(len(values))]
+			n, error = encoder_insert(&enc, stream[used:], scratch[:], name, value)
+			if error.kind == .None {
+				used += n
+			}
+		}
+		testing.expect(t, qpack_feed(&dec.table, stream[:used], scratch[:], dec.limits).kind == .None)
+
+		// A field section against that table.
+		fields: [6]Field
+		count := int(fuzz_next(&state) % u64(len(fields) + 1))
+		for i in 0 ..< count {
+			fields[i] = {
+				name          = names[fuzz_next(&state) % u64(len(names))],
+				value         = values[fuzz_next(&state) % u64(len(values))],
+				never_indexed = fuzz_next(&state) % 8 == 0,
+			}
+		}
+		section: [256]u8
+		size, encoded := block_encode(&enc, u64(round % 4), section[:], fields[:count])
+		testing.expect_value(t, encoded.kind, Error_Kind.None)
+
+		wire := fuzz_mutate(&state, section[:size], mutated[:])
+		decoded_fields: [8]Field
+		storage: [192]u8
+		got, stored, consumed, _, decoded := block_decode(
+			&dec,
+			u64(round % 4),
+			wire,
+			decoded_fields[:],
+			storage[:],
+			fuzz_next(&state) % 8 != 0,
+		)
+
+		if decoded.kind == .None {
+			accepted_sections += 1
+			testing.expect(t, consumed == len(wire), "a section was accepted without being consumed")
+			testing.expect(t, got <= len(decoded_fields) && stored <= len(storage), "outside the supplied buffers")
+		} else {
+			testing.expect_value(t, consumed, 0)
+		}
+
+		// Mutated encoder-stream instructions against an independent table.
+		instructions := fuzz_mutate(&state, stream[:used], mutated[:])
+		rest := instructions
+		for len(rest) > 0 {
+			taken, applied := encoder_stream_decode(&peer.table, rest, scratch[:], peer.limits, true)
+			testing.expect(t, taken >= 0 && taken <= len(rest), "consumed outside the instruction")
+			if applied.kind != .None || taken == 0 {
+				break
+			}
+			accepted_instructions += 1
+			rest = rest[taken:]
+		}
+
+		// Mutated decoder-stream instructions against the encoder.
+		ack: [16]u8
+		ack_size, _ := ack_encode(ack[:], u64(round % 4))
+		if round % 3 == 1 {
+			ack_size, _ = increment_encode(ack[:], 1 + fuzz_next(&state) % 4)
+		} else if round % 3 == 2 {
+			ack_size, _ = cancel_encode(ack[:], u64(round % 4))
+		}
+		feedback := fuzz_mutate(&state, ack[:ack_size], mutated[:])
+		taken, applied := decoder_instruction(&enc, feedback, true)
+		testing.expect(t, taken >= 0 && taken <= len(feedback), "consumed outside the instruction")
+		testing.expect(t, applied.kind == .None || taken == 0, "an error that consumed input")
+	}
+
+	testing.expectf(
+		t,
+		accepted_sections > QPACK_FUZZ_ROUNDS / 10 && accepted_instructions > QPACK_FUZZ_ROUNDS / 10,
+		"the mutations should keep some input valid: %d sections, %d instructions",
+		accepted_sections,
+		accepted_instructions,
+	)
+}
+
+// Section acknowledgments identify a stream, not a section number. Reusing a
+// free array slot must therefore preserve FIFO section order on that stream.
+@(test)
+qpack_section_acknowledgments_follow_section_order_after_slot_reuse :: proc(t: ^testing.T) {
+	enc: Encoder
+	entries: [128]Entry
+	storage: [4096]u8
+	refs: [4]Section_Ref
+	assert(encoder_init(&enc, entries[:], storage[:], refs[:], 4096, 4, DEFAULT_LIMITS).kind == .None)
+	wire: [4096]u8
+	scratch: [4096]u8
+	block: [1024]u8
+	ack: [16]u8
+	_, e := encoder_set_capacity(&enc, wire[:], 4096)
+	assert(e.kind == .None)
+	names := []string{"x-first", "x-second", "x-final"}
+	statuses := []string{"103", "103", "200"}
+
+	for i in 0 ..< 3 {
+		_, e = encoder_insert(&enc, wire[:], scratch[:], names[i], "value")
+		assert(e.kind == .None)
+		fields := []Field{{":status", statuses[i], false}, {names[i], "value", false}}
+		_, e = headers_encode(&enc, 0, block[:], fields, .Response)
+		assert(e.kind == .None)
+
+		if i == 1 {
+			ack_n, ack_error := ack_encode(ack[:], 0)
+			assert(ack_error.kind == .None)
+			_, ack_error = decoder_instruction(&enc, ack[:ack_n], true)
+			assert(ack_error.kind == .None)
+			testing.expect_value(t, enc.known_received, 1)
+		}
+	}
+
+	n, e2 := ack_encode(ack[:], 0)
+	assert(e2.kind == .None)
+	_, e2 = decoder_instruction(&enc, ack[:n], true)
+	assert(e2.kind == .None)
+	testing.expect_value(t, enc.known_received, 2)
+	live := 0
+
+	for ref in refs {
+		if ref.used {
+			live += 1
+			testing.expect_value(t, ref.required_insert, 3)
+		}
+	}
+
+	testing.expect_value(t, live, 1)
+	testing.expect(t, !entry_evictable(2, enc.known_received, refs[:]), "third section lost its table pin")
+	_, e2 = decoder_instruction(&enc, ack[:n], true)
+	assert(e2.kind == .None)
+	testing.expect_value(t, enc.known_received, 3)
+
+	for ref in refs {
+		testing.expect(t, !ref.used)
+	}
+}
+
+@(test)
+qpack_transport_negotiation_blocking_feedback_and_cancellation :: proc(t: ^testing.T) {
+	sender, receiver: Qpack_Transport
+	enc, unused_encoder: Encoder
+	dec, unused_decoder: Decoder
+	testing.expect_value(
+		t,
+		qpack_transport_init(&sender, &enc, &unused_decoder, {table_capacity = 256, blocked_streams = 2}).kind,
+		.None,
+	)
+	defer qpack_transport_destroy(&sender)
+	testing.expect_value(
+		t,
+		qpack_transport_init(&receiver, &unused_encoder, &dec, {table_capacity = 4096, blocked_streams = 2}).kind,
+		.None,
+	)
+	defer qpack_transport_destroy(&receiver)
+	instructions, feedback: Out_Stream
+	testing.expect_value(
+		t,
+		qpack_peer_settings(&sender, &enc, &instructions, {qpack_max_table = 4096, qpack_blocked_streams = 2}).kind,
+		.None,
+	)
+	fields := []Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "fixture.invalid", false},
+		{":path", "/", false},
+		{"x-repeat", "same-value", false},
+		{"authorization", "Bearer synthetic", false},
+		{"cookie", "session=synthetic", false},
+	}
+
+	testing.expect_value(t, qpack_prepare_fields(&sender, &enc, &instructions, fields).kind, .None)
+	testing.expect(t, fields[5].never_indexed && fields[6].never_indexed)
+	_, _, secret, _ := table_find(&enc.table, "authorization", "Bearer synthetic")
+	testing.expect(t, !secret)
+	block: [1024]u8
+	n, e := headers_encode(&enc, 0, block[:], fields, .Request)
+	testing.expect_value(t, e.kind, .None)
+	decoded: [16]Field
+	storage: [1024]u8
+	_, _, _, _, blocked := headers_decode(&dec, 0, block[:n], decoded[:], storage[:], .Request, true)
+	testing.expect_value(t, blocked.kind, .Blocked)
+	// Every byte boundary is legal. Capacity and insert instructions accumulate
+	// across fragments while feedback is produced on the independent stream.
+	for b in instructions.data[:instructions.n] {
+		fragment := [1]u8{b}
+		used, feed_error := qpack_feed_encoder(&receiver, &dec, &feedback, fragment[:])
+		testing.expect(t, feed_error.kind == .None && used == 1)
+	}
+
+	count, _, _, ack, decoded_error := headers_decode(&dec, 0, block[:n], decoded[:], storage[:], .Request, true)
+	testing.expect(t, decoded_error.kind == .None && count == len(fields) && ack)
+	testing.expect_value(t, qpack_ack_section(&receiver, &feedback, 0).kind, .None)
+	_, e = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+	testing.expect_value(t, e.kind, .None)
+
+	for ref in enc.outstanding {
+		testing.expect(t, !ref.used)
+	}
+
+	testing.expect_value(t, enc.known_received, enc.table.insert_count)
+	// A second retained section can be cancelled without leaking table references.
+	_, e = headers_encode(&enc, 4, block[:], fields, .Request)
+	testing.expect_value(t, e.kind, .None)
+	feedback.n = 0
+	feedback.sent = 0
+	testing.expect_value(t, qpack_cancel_section(&receiver, &dec, &feedback, 4).kind, .None)
+	_, e = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+	testing.expect_value(t, e.kind, .None)
+
+	for ref in enc.outstanding {
+		testing.expect(t, !ref.used)
+	}
+}
+
+@(test)
+qpack_transport_peer_maximum_is_distinct_from_local_encoder_budget :: proc(t: ^testing.T) {
+	sender, receiver: Qpack_Transport
+	enc, unused_enc: Encoder
+	dec, unused_dec: Decoder
+	assert(qpack_transport_init(&sender, &enc, &unused_dec, {table_capacity = 128, blocked_streams = 1}).kind == .None)
+	defer qpack_transport_destroy(&sender)
+	assert(
+		qpack_transport_init(&receiver, &unused_enc, &dec, {table_capacity = 4096, blocked_streams = 1}).kind == .None,
+	)
+	defer qpack_transport_destroy(&receiver)
+	instructions, feedback: Out_Stream
+	assert(
+		qpack_peer_settings(&sender, &enc, &instructions, {qpack_max_table = 4096, qpack_blocked_streams = 1}).kind ==
+		.None,
+	)
+
+	for i in 0 ..< 12 {
+		value := fmt.tprintf("value-%d", i)
+		fields := []Field{{"x-repeat", value, false}}
+		assert(qpack_prepare_fields(&sender, &enc, &instructions, fields).kind == .None)
+		_, e := qpack_feed_encoder(&receiver, &dec, &feedback, instructions.data[:instructions.n])
+		assert(e.kind == .None)
+		instructions.n = 0
+		instructions.sent = 0
+		_, e = qpack_feed_decoder(&sender, &enc, feedback.data[:feedback.n])
+		assert(e.kind == .None)
+		feedback.n = 0
+		feedback.sent = 0
+	}
+
+	testing.expect(t, enc.table.insert_count >= 12 && enc.table.capacity == 128 && enc.peer_max_capacity == 4096)
+	fields := []Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":path", "/", false},
+		{"x-repeat", "value-11", false},
+	}
+
+	wire: [512]u8
+	n, e := headers_encode(&enc, 0, wire[:], fields, .Request)
+	testing.expect_value(t, e.kind, .None)
+	result: [8]Field
+	strings: [512]u8
+	count, _, _, ack, decode_error := headers_decode(&dec, 0, wire[:n], result[:], strings[:], .Request, true)
+	testing.expect(t, decode_error.kind == .None && ack && count == 4)
+
+	if count == 4 {
+		testing.expect_value(t, result[3].value, "value-11")
+	}
+}
+
+@(test)
+qpack_transport_feedback_backpressure_preserves_unconsumed_bytes :: proc(t: ^testing.T) {
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096, blocked_streams = 1}).kind == .None)
+	defer qpack_transport_destroy(&q)
+	feedback: Out_Stream
+	feedback.n = len(feedback.data)
+	instruction := [1]u8{0x20} // Set capacity0, not a table insertion.
+	used, e := qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
+	testing.expect(t, e.kind == .None && used == 0 && len(q.encoder_input) == 0)
+	feedback.sent = feedback.n
+	used, e = qpack_feed_encoder(&q, &dec, &feedback, instruction[:])
+	testing.expect(t, e.kind == .None && used == 1 && len(q.encoder_input) == 0)
+}
+
+// A peer may advertise a larger table and blocked allowance than this
+// endpoint ever uses: the encoder takes its own capacity and keeps the
+// advertised maximum, which Required Insert Counts are encoded against.
+@(test)
+h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
+	sender: Qpack_Transport
+	enc: Encoder
+	unused: Decoder
+	assert(qpack_transport_init(&sender, &enc, &unused, {table_capacity = 256, blocked_streams = 2}).kind == .None)
+	defer qpack_transport_destroy(&sender)
+	instructions: Out_Stream
+	peer := Peer_Settings {
+		qpack_max_table       = MAX_TABLE_CAPACITY * 4,
+		qpack_blocked_streams = u32(MAX_BLOCKED_STREAMS),
+	}
+
+	testing.expect_value(t, qpack_peer_settings(&sender, &enc, &instructions, peer).kind, .None)
+	testing.expect_value(t, enc.peer_max_capacity, MAX_TABLE_CAPACITY * 4)
+	fields := []Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {"x-repeat", "same-value", false}}
+	testing.expect_value(t, qpack_prepare_fields(&sender, &enc, &instructions, fields).kind, .None)
+	block: [256]u8
+	_, e := headers_encode(&enc, 0, block[:], fields, .Request)
+	testing.expect_value(t, e.kind, .None)
+}
+
+@(test)
+h3_string_entry_points_validate_limits :: proc(t: ^testing.T) {
+	bad := DEFAULT_LIMITS
+	bad.max_string_bytes = 0
+	dst: [32]u8
+	wire := [?]u8{0x01, 'a'}
+
+	_, size_error := string_size("a", 7, false, bad)
+	testing.expect_value(t, size_error.kind, Error_Kind.Invalid_Config)
+	_, encode_error := string_encode(dst[:], "a", 7, 0, false, bad)
+	testing.expect_value(t, encode_error.kind, Error_Kind.Invalid_Config)
+	_, _, measure_error := string_measure(wire[:], 7, bad)
+	testing.expect_value(t, measure_error.kind, Error_Kind.Invalid_Config)
+	_, _, decode_error := string_decode(dst[:], wire[:], 7, bad)
+	testing.expect_value(t, decode_error.kind, Error_Kind.Invalid_Config)
+	_, _, _, _, parse_error := string_parse(wire[:], 7, bad)
+	testing.expect_value(t, parse_error.kind, Error_Kind.Invalid_Config)
+
+	value, consumed, ok := string_decode(dst[:], wire[:], 7, DEFAULT_LIMITS)
+	testing.expect(t, ok.kind == .None && value == "a" && consumed == 2)
+}
+
+@(private)
+codec_hex :: proc(text: string, dst: []u8) -> []u8 {
+	decoded, ok := hex.decode_into_buffer(transmute([]u8)text, dst)
+	assert(ok)
+
+	return decoded
+}
+
+@(private)
+codec_guard :: proc() -> mem.Allocator {
+	return mem.panic_allocator()
 }
