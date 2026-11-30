@@ -2,8 +2,174 @@ package v1
 
 import http "shared:async/http"
 import "core:bytes"
-import "core:strings"
+import "core:mem"
 import "core:testing"
+import "core:strings"
+
+@(test)
+persistence_response_literal_reuse_matrix :: proc(t: ^testing.T) {
+	cases := []struct {
+		wire, method: string,
+		reuse:        bool,
+	} {
+		{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "GET", true},
+		{"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", "GET", false},
+		{"HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 0\r\n\r\n", "GET", true},
+		{"HTTP/1.1 200 OK\r\nConnection: , , keep-alive,, \t\r\nContent-Length: 0\r\n\r\n", "GET", true},
+		{"HTTP/1.0 200 OK\r\nConnection: , , \t\r\nContent-Length: 0\r\n\r\n", "GET", false},
+		{"HTTP/1.1 200 OK\r\nConnection: \r\nContent-Length: 0\r\n\r\n", "GET", true},
+		{"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\n", "HEAD", true},
+		{"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "HEAD", false},
+		{"HTTP/1.1 200 OK\r\n\r\n", "head", false},
+		{"HTTP/1.1 200 OK\r\nConnection: extension, Keep-Alive\r\nContent-Length: 0\r\n\r\n", "GET", true},
+		{"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\ncOnNeCtIoN: cLoSe\r\nContent-Length: 0\r\n\r\n", "GET", false},
+		{"HTTP/1.0 200 OK\r\nConnection: close, keep-alive\r\nContent-Length: 0\r\n\r\n", "GET", false},
+		{"HTTP/1.1 200 OK\r\n\r\n", "GET", false},
+		{"HTTP/1.1 200 OK\r\n\r\n", "HEAD", true},
+		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "GET", true},
+		{"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n", "GET", false},
+		{"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n", "HEAD", false},
+		{"HTTP/1.1 204 No Content\r\n\r\n", "GET", true},
+		{"HTTP/1.1 304 Not Modified\r\n\r\n", "GET", true},
+		{"HTTP/1.1 100 Continue\r\n\r\n", "GET", false},
+		{"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", "GET", false},
+		{"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", "GET", false},
+		{"HTTP/1.1 200 Connected\r\nContent-Length: 0\r\n\r\n", "CONNECT", false},
+		{"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n", "CONNECT", true},
+		{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "CUSTOM", true},
+	}
+
+	for sample in cases {
+		head, n, error := response_header_decode(transmute([]u8)sample.wire)
+		testing.expect(t, error.kind == .None && n == len(sample.wire))
+		allowed, e := response_reuse_allowed(&head, sample.method)
+		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, allowed, sample.reuse)
+	}
+}
+
+@(test)
+persistence_response_invalid_and_borrowed_views :: proc(t: ^testing.T) {
+	source := "HTTP/1.1 200 OK\r\nX-Test: owned-by-source\r\nContent-Length: 2\r\n\r\nxyTAIL"
+	wire: [256]u8
+	n := copy(wire[:], transmute([]u8)source)
+	head, consumed, error := response_header_decode(wire[:n])
+	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, string(wire[consumed:n]), "xyTAIL")
+	testing.expect(t, raw_data(head.version) == raw_data(wire[:]) && head.version == "HTTP/1.1")
+	testing.expect_value(t, head.headers[0].value, "owned-by-source")
+	wire[7] = '0'
+	testing.expect_value(t, head.version, "HTTP/1.0")
+	reusable, e := response_reuse_allowed(&head, "GET")
+	testing.expect(t, e.kind == .None && !reusable)
+
+	for at in 0 ..< consumed {
+		_, _, partial := response_header_decode(wire[:at])
+		testing.expect(t, partial.kind != .None)
+	}
+
+	for bad in ([]string {
+			"HTTP/2.0 200 OK\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+		}) {
+		_, _, bad_error := response_header_decode(transmute([]u8)bad)
+		testing.expect(t, bad_error.kind != .None)
+	}
+
+	head, _, error = response_header_decode(transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+	testing.expect_value(t, error.kind, .None)
+
+	for method in ([]string{"", "bad method", "G\x00ET"}) {
+		reuse, invalid := response_reuse_allowed(&head, method)
+		testing.expect(t, !reuse && invalid.kind != .None)
+	}
+
+	_, invalid := response_reuse_allowed(nil, "GET")
+	testing.expect(t, invalid.kind != .None)
+	head.version = "HTTP/9.9"
+	_, invalid = response_reuse_allowed(&head, "GET")
+	testing.expect(t, invalid.kind != .None)
+}
+
+@(test)
+persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.T) {
+	previous := context
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	defer context = previous
+	wire: [512]u8
+	_, error := request_encode_content(wire[:], {method = .GET, url = "http://example.test"}, .Keep_Alive, .Identity)
+	testing.expect_value(t, error.kind, .None)
+
+	for value in ([]string {
+			"bad token",
+			"\"close\"",
+			"clo/se",
+			"close;foo",
+			"keep-alive=1",
+			"close, bad token",
+			"keep-alive, clo\x00se",
+		}) {
+		head := Response_Head {
+			status       = 200,
+			version      = "HTTP/1.1",
+			framing      = .Length,
+			header_count = 1,
+		}
+		head.headers[0] = {"Connection", value}
+		allowed, e := response_reuse_allowed(&head, "GET")
+		testing.expect(t, !allowed && e.kind != .None)
+	}
+
+	for count in ([]int{-1, http.MAX_HEADERS + 1}) {
+		head := Response_Head {
+			status       = 200,
+			version      = "HTTP/1.1",
+			framing      = .Length,
+			header_count = count,
+		}
+
+		allowed, e := response_reuse_allowed(&head, "GET")
+		testing.expect(t, !allowed && e.kind != .None)
+	}
+
+	for status in ([]int{99, 600}) {
+		head := Response_Head {
+			status  = status,
+			version = "HTTP/1.1",
+			framing = .Length,
+		}
+
+		allowed, e := response_reuse_allowed(&head, "GET")
+		testing.expect(t, !allowed && e.kind != .None)
+	}
+
+	malformed := Response_Head {
+		status  = 200,
+		version = "HTTP/1.1",
+		framing = cast(Framing)99,
+	}
+
+	allowed_frame, frame_error := response_reuse_allowed(&malformed, "GET")
+	testing.expect(t, !allowed_frame && frame_error.kind != .None)
+	malformed = Response_Head {
+		status       = 200,
+		version      = "HTTP/1.1",
+		framing      = .Length,
+		header_count = 1,
+	}
+
+	malformed.headers[0] = {"bad name", "yes"}
+	allowed_frame, frame_error = response_reuse_allowed(&malformed, "GET")
+	testing.expect(t, !allowed_frame && frame_error.kind != .None)
+	head, _, decode := response_header_decode(
+		transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: extension, keep-alive\r\n\r\n"),
+	)
+	testing.expect_value(t, decode.kind, .None)
+	allowed, e := response_reuse_allowed(&head, "GET")
+	testing.expect(t, allowed && e.kind == .None)
+}
 
 @(test)
 server_profiles_preserve_golden_wire_and_original_encoder :: proc(t: ^testing.T) {
@@ -337,7 +503,6 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 	testing.expect(t, index == 1 && fault == .Content_Length_Mismatch)
 }
 
-
 // A 426 names the protocols it requires in Upgrade and lists Upgrade in
 // Connection (RFC 9110 sections 15.5.22 and 7.8), under any profile.
 @(test)
@@ -369,28 +534,56 @@ response_426_carries_upgrade :: proc(t: ^testing.T) {
 	testing.expect_value(t, error.kind, http.Error_Kind.Reserved_Header)
 }
 
-// Every head response_head_encode accepts is one the decoder reads: the field
-// lines the encoder adds count toward the decoder's limit. (The profile
-// encoders are bounded by octets only, by design.)
 @(test)
-response_head_encode_stays_within_the_decoders_field_limit :: proc(t: ^testing.T) {
-	fields: [http.MAX_HEADERS]http.Header
-
-	for &field in fields {
-		field = {"x", "v"}
-	}
-
+stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 	buffer: [4096]u8
 
-	for count in ([]int{http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS, http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS + 1}) {
-		accepted := count == http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS
-		head := http.Response_Head{status = 200, headers = fields[:count], content_length = 5}
-		n, error := response_head_encode(buffer[:], head)
-		testing.expect_value(t, error.kind, http.Error_Kind.None if accepted else http.Error_Kind.Header_Limit)
-
-		if accepted {
-			_, _, decoded := response_header_decode(buffer[:n])
-			testing.expect_value(t, decoded.kind, http.Error_Kind.None)
+	for profile in ([]Response_Profile{.Close, .Keep_Alive}) {
+		for method in ([]http.Method{.GET, .HEAD}) {
+			for length in ([]i64{-1, 0, 4096}) {
+				n, e := response_stream_head_encode(
+					buffer[:],
+					{status = 200, content_length = length},
+					profile,
+					method,
+				)
+				testing.expect_value(t, e.kind, .None)
+				text := string(buffer[:n])
+				testing.expect_value(
+					t,
+					strings.contains(text, "Transfer-Encoding: chunked\r\n"),
+					length < 0 && method != .HEAD,
+				)
+				testing.expect_value(t, strings.contains(text, "Content-Length:"), length >= 0)
+				_, e = response_stream_head_encode(
+					buffer[:n - 1],
+					{status = 200, content_length = length},
+					profile,
+					method,
+				)
+				testing.expect_value(t, e.kind, .Destination_Undersized)
+			}
 		}
+	}
+
+	for status in ([]int{204, 304}) {
+		n, e := response_stream_head_encode(buffer[:], {status = status, content_length = -1}, .Keep_Alive)
+		testing.expect_value(t, e.kind, .None)
+		testing.expect(t, !strings.contains(string(buffer[:n]), "Transfer-Encoding:"))
+		testing.expect(t, !strings.contains(string(buffer[:n]), "Content-Length:"))
+	}
+
+	_, e := response_head_encode_profile(buffer[:], {status = 200, content_length = -1}, .Keep_Alive)
+	testing.expect_value(t, e.kind, .Invalid_Config)
+
+	for field in ([]http.Header{{"Content-Length", "1"}, {"Transfer-Encoding", "chunked"}, {"Connection", "close"}}) {
+		buffer[0] = 42
+		_, e = response_stream_head_encode(
+			buffer[:],
+			{status = 200, content_length = -1, headers = {field}},
+			.Keep_Alive,
+		)
+		testing.expect_value(t, e.kind, .Reserved_Header)
+		testing.expect_value(t, buffer[0], u8(42))
 	}
 }
