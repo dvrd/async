@@ -198,11 +198,18 @@ connect_lifecycle_main :: proc() {
 	defer delete(work)
 	defer os.remove_all(work)
 	binary := join(work, "fixture")
+	// The program imports shared:async, and src imports its capsules as
+	// shared:async/<capsule>: a collection whose async is this checkout's src/
+	// gives both one copy of the library.
+	collection := join(work, "shared")
+	require(os.make_directory_all(collection) == nil, "shared collection folder")
+	require(os.symlink(SOURCE, join(collection, LIBRARY)) == nil, "library staging failed")
 	run(
 		{
 			compiler(),
 			"build",
 			join(ROOT, "tests/e2e/programs/connect_lifecycle"),
+			fmt.tprintf("-collection:shared=%s", collection),
 			"-sanitize:address",
 			"-thread-count:1",
 			"-warnings-as-errors",

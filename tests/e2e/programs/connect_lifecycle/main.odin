@@ -1,7 +1,7 @@
 #+build darwin
 package main
 
-import async "../../../../src"
+import async "shared:async"
 import "base:intrinsics"
 import "core:fmt"
 import "core:mem"
