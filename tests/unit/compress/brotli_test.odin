@@ -5,7 +5,7 @@ import core_compress "core:compress"
 import "core:mem"
 import "core:testing"
 
-brotli_decode :: proc(data: []u8) -> (plain: []u8, err: Brotli_Any_Error) {
+brotli_decode :: proc(data: []u8) -> (plain: []u8, err: Error) {
 	output: [dynamic]u8
 	err = brotli_decompress(&output, data)
 
@@ -78,7 +78,7 @@ brotli_decode_rejects_damaged_streams :: proc(t: ^testing.T) {
 	extra, trailing_error := brotli_decode(trailing)
 	delete(extra)
 
-	testing.expect_value(t, trailing_error, Brotli_Any_Error(E_Brotli.Trailing_Data))
+	testing.expect_value(t, trailing_error, Error(E_Brotli.Trailing_Data))
 }
 
 @(test)
@@ -187,7 +187,7 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 	Limit :: struct {
 		expected: int,
 		limit:    int,
-		err:      Brotli_Any_Error,
+		err:      Error,
 	}
 
 	limits := [?]Limit {
@@ -225,7 +225,7 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 		}
 	}
 
-	testing.expect_value(t, brotli_decompress_from_bytes(nil, packed), Brotli_Any_Error(core_compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, brotli_decompress_from_bytes(nil, packed), Error(core_compress.General_Error.Incompatible_Options))
 }
 
 @(test)
@@ -263,7 +263,7 @@ brotli_decompress_reads_a_stream_context :: proc(t: ^testing.T) {
 		copy(longer, packed)
 		bytes.reader_init(&reader, longer)
 		z = core_compress.init_context(bytes.reader_to_stream(&reader), &output, buffer = backing[:])
-		testing.expect_value(t, brotli_decompress(&z), Brotli_Any_Error(E_Brotli.Trailing_Data))
+		testing.expect_value(t, brotli_decompress(&z), Error(E_Brotli.Trailing_Data))
 	}
 
 }
@@ -369,7 +369,7 @@ brotli_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	err := brotli_decompress(&output, w.bytes[:], allocator = tracked)
 	delete(output)
 
-	testing.expect_value(t, err, Brotli_Any_Error(E_Brotli.Table_Limit))
+	testing.expect_value(t, err, Error(E_Brotli.Table_Limit))
 	testing.expectf(t, track.peak_memory_allocated < 1 << 20, "peak %d bytes for %d input bytes", track.peak_memory_allocated, len(w.bytes))
 }
 

@@ -168,7 +168,7 @@ brotli_compress_bound :: proc(length: int) -> int {
 // Compresses `input` into `output`, which is overwritten and grown as needed,
 // as a complete Brotli stream. The working memory of the encoder comes from
 // `allocator` and is freed before returning; `output` is left empty on error.
-brotli_compress_to_dynamic :: proc(output: ^[dynamic]u8, input: []u8, level := Brotli_Level.Default, allocator := context.allocator) -> (err: Brotli_Any_Error) {
+brotli_compress_to_dynamic :: proc(output: ^[dynamic]u8, input: []u8, level := Brotli_Level.Default, allocator := context.allocator) -> (err: Error) {
 	return compress_meta_blocks(output, input, level, META_BLOCK_MAX, allocator)
 }
 
@@ -181,7 +181,7 @@ brotli_compress_to_dynamic :: proc(output: ^[dynamic]u8, input: []u8, level := B
 // model by the input and cannot work from a fixed state: they take their
 // working memory and a temporary copy of the stream from `context.allocator`,
 // free both before returning, and leave `s` untouched.
-brotli_compress_to_slice :: proc(s: ^Brotli, output, input: []u8, level := Brotli_Level.Default) -> (written: int, err: Brotli_Any_Error) {
+brotli_compress_to_slice :: proc(s: ^Brotli, output, input: []u8, level := Brotli_Level.Default) -> (written: int, err: Error) {
 	bound := brotli_compress_bound(len(input))
 
 	if s == nil || bound < 0 {
@@ -236,7 +236,7 @@ brotli_compress_to_slice :: proc(s: ^Brotli, output, input: []u8, level := Brotl
 // `brotli_compress_to_dynamic` with at most `meta_block_max` input bytes per
 // meta-block; smaller meta-blocks adapt their prefix codes sooner and cost
 // more headers, beyond what `brotli_compress_bound` allows for.
-compress_meta_blocks :: proc(output: ^[dynamic]u8, input: []u8, level: Brotli_Level, meta_block_max: int, allocator := context.allocator) -> (err: Brotli_Any_Error) {
+compress_meta_blocks :: proc(output: ^[dynamic]u8, input: []u8, level: Brotli_Level, meta_block_max: int, allocator := context.allocator) -> (err: Error) {
 	assert(meta_block_max > 0 && meta_block_max <= META_BLOCK_MAX)
 
 	context.allocator = allocator

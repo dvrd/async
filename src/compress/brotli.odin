@@ -59,14 +59,15 @@ import "core:math/bits"
 	as specified in RFC 7932.
 
 	Decoding reads from a `compress.Context`, writes to its `[dynamic]u8`
-	output and reports `Brotli_Any_Error`.
+	output and reports `Error`.
 */
 
 
-// What this package returns: the general errors every codec of `core:compress`
-// shares, the ways a Brotli stream can be wrong, and failures of its reader or
-// allocator. `core:compress` keeps its own `Error` for its own codecs.
-Brotli_Any_Error :: union #shared_nil {
+// The package's error, named as `core:compress` names its own: the general
+// errors every codec of `core:compress` shares, the ways a Brotli stream can be
+// wrong, and failures of its reader or allocator. The step codecs
+// (step.odin, brotli_incremental.odin) report a Decode_Error alone.
+Error :: union #shared_nil {
 	compress.General_Error,
 	Brotli_Error,
 	io.Error,
@@ -214,7 +215,7 @@ brotli_decompress :: proc{brotli_decompress_from_bytes, brotli_decompress_from_c
 // overwritten and grown as needed with `allocator`. The limits are those of
 // `brotli_decompress_from_context`; the output is at most 64 MiB unless
 // `max_output_size` says otherwise.
-brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Brotli_Any_Error) {
+brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
 	input := input
 	ctx := compress.init_context_from_slice(&input, output = output)
 
@@ -232,7 +233,7 @@ brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected
 //
 // The prefix-code tables of one meta-block never exceed `max_table_bytes`: a
 // meta-block that declares more trees fails with `.Table_Limit`.
-brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Brotli_Any_Error) {
+brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
 	context.allocator = allocator
 
 	if z.output == nil || max_output_size < 0 {
@@ -333,7 +334,7 @@ align_to_byte :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> bool {
 }
 
 // Grows the output so that `extra` more bytes fit.
-reserve_output :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, extra: int) -> Brotli_Any_Error {
+reserve_output :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, extra: int) -> Error {
 	need := int(z.bytes_written) + extra
 
 	if need <= len(z.output) {
@@ -470,7 +471,7 @@ read_symbol :: #force_inline proc(z: ^compress.Context, d: ^Brotli_Load_Decoder,
 	return u32(entry.value)
 }
 
-read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry, alphabet: int) -> Brotli_Any_Error {
+read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry, alphabet: int) -> Error {
 	lengths: [ALPHABET_MAX]u8
 	skip := int(read_bits(z, d, 2))
 
@@ -601,7 +602,7 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 	return nil
 }
 
-read_simple_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry, alphabet: int, lengths: []u8) -> Brotli_Any_Error {
+read_simple_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: []Brotli_Entry, alphabet: int, lengths: []u8) -> Error {
 	count := int(read_bits(z, d, 2)) + 1
 	width := u8(bits.len_u32(u32(alphabet - 1)))
 	symbols: [4]int
@@ -673,7 +674,7 @@ read_block_count :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 	return int(BLOCK_COUNT_BASE[symbol] + read_bits(z, d, BLOCK_COUNT_EXTRA[symbol]))
 }
 
-read_block_state :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, state: ^Block_State) -> Brotli_Any_Error {
+read_block_state :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, state: ^Block_State) -> Error {
 	state.type_count = read_variable_byte(z, d) + 1
 	state.current = 0
 	state.previous = 1
@@ -717,7 +718,7 @@ switch_block :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, state: ^Bloc
 	state.remaining = read_block_count(z, d, state.count_table[:])
 }
 
-read_context_map :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, values: []u8) -> (trees: int, err: Brotli_Any_Error) {
+read_context_map :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, values: []u8) -> (trees: int, err: Error) {
 	trees = read_variable_byte(z, d) + 1
 
 	for &value in values {
@@ -786,7 +787,7 @@ read_context_map :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, values: 
 
 // --------------------------------------------------------------------- stream
 
-decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Brotli_Any_Error {
+decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	window_bits := 16
 
 	if read_bits(z, d, 1) == 1 {
@@ -885,7 +886,7 @@ input_remaining :: proc(z: ^compress.Context) -> int {
 }
 
 // Metadata meta-block: its bytes carry no output.
-skip_metadata :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Brotli_Any_Error {
+skip_metadata :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	if read_bits(z, d, 1) != 0 {
 		return E_Brotli.Invalid_Meta_Block
 	}
@@ -920,7 +921,7 @@ skip_metadata :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Brotli_A
 	return nil
 }
 
-copy_stored :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, length: int) -> Brotli_Any_Error {
+copy_stored :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, length: int) -> Error {
 	if !align_to_byte(z, d) {
 		return E_Brotli.Invalid_Meta_Block
 	}
@@ -949,7 +950,7 @@ decode_meta_block :: proc(
 	length, window_max: int,
 	distances: ^[4]int,
 	dictionary_offsets: []int,
-) -> Brotli_Any_Error #no_bounds_check {
+) -> Error #no_bounds_check {
 	read_block_state(z, d, &d.literal) or_return
 	read_block_state(z, d, &d.command) or_return
 	read_block_state(z, d, &d.distance) or_return

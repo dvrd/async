@@ -5,7 +5,7 @@ import "core:bytes"
 import core_compress "core:compress"
 import "core:testing"
 
-brotli_encode :: proc(data: []u8, level: Brotli_Level) -> (packed: []u8, err: Brotli_Any_Error) {
+brotli_encode :: proc(data: []u8, level: Brotli_Level) -> (packed: []u8, err: Error) {
 	output: [dynamic]u8
 	err = brotli_compress(&output, data, level)
 
@@ -140,7 +140,7 @@ brotli_compress_to_slice_matches_every_level :: proc(t: ^testing.T) {
 				testing.expectf(t, len(packed) <= bound - BROTLI_COMPRESS_SLACK, "kind %d size %d level %d: %d bytes past the bound", kind, size, level, len(packed))
 
 				written: int
-				slice_error: Brotli_Any_Error
+				slice_error: Error
 
 				if Brotli_Level(level) <= PLAIN_LEVEL_MAX {
 					// These levels work from the state alone.
@@ -177,12 +177,12 @@ brotli_compress_checks_its_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, brotli_compress_bound(BROTLI_COMPRESS_INPUT_MAX + 1), -1)
 
 	_, short_error := brotli_compress(state, output[:bound - 1], data, .Fast)
-	testing.expect_value(t, short_error, Brotli_Any_Error(core_compress.General_Error.Output_Too_Short))
+	testing.expect_value(t, short_error, Error(core_compress.General_Error.Output_Too_Short))
 
 	_, state_error := brotli_compress(nil, output, data, .Fast)
-	testing.expect_value(t, state_error, Brotli_Any_Error(core_compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, state_error, Error(core_compress.General_Error.Incompatible_Options))
 
-	testing.expect_value(t, brotli_compress_to_dynamic(nil, data), Brotli_Any_Error(core_compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, brotli_compress_to_dynamic(nil, data), Error(core_compress.General_Error.Incompatible_Options))
 
 	// The output is overwritten, not appended to.
 	packed: [dynamic]u8
