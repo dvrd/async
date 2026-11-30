@@ -774,7 +774,7 @@ interop_resumption :: proc(work: string, report: ^j.Object) {
 	interop_record(report,{interop_go(work),"build","-o",peer,join(source,"peer.go")},work,"build-go",120*time.Second)
 	for mode in ([]string{"normal","rotate","credential","policy"}) {
 		for policy in ([]string{"anonymous","mtls"}) {
-			pair := interop_pair(work,fmt.tprintf("Go-client/Saba/%s/%s",mode,policy),{native,fixture,mode,policy},30*time.Second)
+			pair := interop_pair(work,fmt.tprintf("Go-client/async/%s/%s",mode,policy),{native,fixture,mode,policy},30*time.Second)
 			expected := "full" if mode=="credential" || mode=="policy" else "resume"
 			interop_record(report,{peer,"client",pair.endpoint,fixture,policy,expected},work,fmt.tprintf("%s-%s-client",mode,policy),45*time.Second)
 			interop_paired(report,pair,30*time.Second)
@@ -789,7 +789,7 @@ interop_resumption :: proc(work: string, report: ^j.Object) {
 		}
 	}
 	for policy in ([]string{"anonymous","mtls"}) {
-		pair := interop_pair(work,fmt.tprintf("OpenSSL-client/Saba/%s",policy),{native,fixture,"normal",policy},30*time.Second)
+		pair := interop_pair(work,fmt.tprintf("OpenSSL-client/async/%s",policy),{native,fixture,"normal",policy},30*time.Second)
 		session := join(work,fmt.tprintf("session-%s.pem",policy))
 		for i in 0..<2 {
 			args := make([dynamic]string)

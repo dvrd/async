@@ -116,14 +116,14 @@ Run these commands separately from `task test`. The harness stages this checkout
 | `task interop:tls-signing` | Three profiles with 64 concurrent signatures each, verified by Go and OpenSSL. Defaults to the address sanitizer. |
 | `task interop:tls-hello` | Go and OpenSSL ClientHello captures. Needs OpenSSL headers, pkg-config, a C compiler and the address sanitizer. |
 | `task interop:tls-mtls` | Mutual TLS across 25 cases. Needs Go, surf and saba. |
-| `task interop:tls-resumption` | 14 wire resumption cases. Needs Go, OpenSSL and saba. |
+| `task interop:tls-resumption` | 14 wire resumption cases against the library's own TLS server and client. Needs Go and OpenSSL. |
 | `task interop:tls-alpn` | Loopback ALPN with Go, surf and the address sanitizer. The current fixture fails its no-overlap handshake assertion. |
 | `task interop:tls-verify` | TLS and credential suites, public owner, flight, signing and TCP checks. Requires the flight, signing and TCP toolchains. Use `--sanitize address` (default) or `thread`. |
 | `task interop:quic-ecn` | IPv4 and IPv6 ECN echo checks with a C peer built by clang. |
 | `task interop:quic-cross-path` | Independent HTTP/3 server and UDP relay. Requires clang and pkg-config with ngtcp2, libngtcp2_crypto_ossl, nghttp3 and OpenSSL. |
 | `task interop:quic-zero-rtt` | 14 resumption and early-data cases between the ngtcp2 peer, the http/v3 client pool and the async `H3_Listener`. Requires the same C libraries and build tools as cross-path. |
 
-Use `--shared-root DIR` for a collection containing the required consumer libraries. A surf build failure blocks mTLS and ALPN. A saba build failure also blocks TLS resumption.
+Use `--shared-root DIR` for a collection containing the required consumer libraries. A surf build failure blocks mTLS and ALPN.
 
 ## The Odin fork
 

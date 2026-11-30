@@ -538,7 +538,6 @@ consumer_imports_valid :: proc(repository, shared: string) -> bool {
 // libraries from --shared-root.
 CONSUMER_PROGRAMS :: [?]string {
 	"tests/e2e/tls/mtls",
-	"tests/e2e/tls/resumption_wire",
 	"tests/e2e/tls/testdata/alpn",
 }
 
