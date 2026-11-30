@@ -1,7 +1,8 @@
 package async_e2e
 
-// The same file is in tests/http/v3, tests/e2e/async and
-// tests/e2e/http/v2/interop; only the package line differs. Keep them equal.
+// The same file is in tests/unit/http/v3, tests/e2e/async and
+// tests/integration/http/v2/interop; only the package line differs. Keep them
+// equal.
 
 import "base:runtime"
 import "core:fmt"

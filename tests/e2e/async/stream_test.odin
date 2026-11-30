@@ -13,9 +13,9 @@ import "core:time"
 import async "shared:async"
 import "shared:async/tls"
 
-CHAIN :: #load("../connection/testdata/peer/credentials/pss-ec-chain.pem")
-KEY :: #load("../connection/testdata/peer/credentials/p256.pem")
-ROOT :: #load("../connection/testdata/peer/credentials/pss-root.pem")
+CHAIN :: #load("../../testdata/credentials/pss-ec-chain.pem")
+KEY :: #load("../../testdata/credentials/p256.pem")
+ROOT :: #load("../../testdata/credentials/pss-root.pem")
 SERVER_NAME :: "synthetic.invalid"
 ECHO_BYTES :: 1024
 

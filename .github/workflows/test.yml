@@ -109,7 +109,7 @@ jobs:
       - name: Run the suites
         run: WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" task test
 
-  # The unit and e2e suites of the facades and the layers under them, built
+  # Every suite of the facades and the layers under them, built
   # with the address sanitizer and with ODIN_TEST_FAIL_ON_BAD_MEMORY, on Linux
   # (the same setup as test-linux, plus clang's sanitizer runtimes). A
   # use-after-free that a normal build survives silently (plan 088: the HTTP/3

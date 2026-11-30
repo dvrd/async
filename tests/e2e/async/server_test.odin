@@ -1686,11 +1686,11 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 
 // The mutual-TLS fixtures: a server certificate for localhost, a client
 // certificate, and the root that issued both.
-UP_ROOT :: #load("../../tls/testdata/mtls/root.pem")
-UP_SERVER_CERT :: #load("../../tls/testdata/mtls/server.pem")
-UP_SERVER_KEY :: #load("../../tls/testdata/mtls/server-key.pem")
-UP_CLIENT_CERT :: #load("../../tls/testdata/mtls/client.pem")
-UP_CLIENT_KEY :: #load("../../tls/testdata/mtls/client-key.pem")
+UP_ROOT :: #load("../../testdata/mtls/root.pem")
+UP_SERVER_CERT :: #load("../../testdata/mtls/server.pem")
+UP_SERVER_KEY :: #load("../../testdata/mtls/server-key.pem")
+UP_CLIENT_CERT :: #load("../../testdata/mtls/client.pem")
+UP_CLIENT_KEY :: #load("../../testdata/mtls/client-key.pem")
 
 // Records request_peer: /certified in slot 0, anything else in slot 1.
 up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {

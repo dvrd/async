@@ -5,7 +5,7 @@ package async_e2e
 // ws_dial_*), HTTP/2 extended CONNECT (ws_accept_h2, ws_connect_h2) and
 // HTTP/3 extended CONNECT (ws_accept_h3, ws_connect_h3), with text, binary,
 // fragmented messages, ping/pong and the close handshake; the independent
-// RFC 6455 peer program (tests/e2e/websocket/peer) and curl's ws:// client
+// RFC 6455 peer program (tests/integration/websocket/peer) and curl's ws:// client
 // against the facade server; a raw client whose first frame travels in the
 // same segment as its upgrade request (prefetched bytes); a version 8 request
 // refused with 426; and HTTP/2 and HTTP/3 server sessions whose idle timeout
@@ -670,7 +670,7 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 
 // --- independent HTTP/1.1 clients ---
 
-// The independent peer program of tests/e2e/websocket (Core sockets and
+// The independent peer program of tests/integration/websocket (Core sockets and
 // crypto, no library code) sends "ping" and expects it echoed unmasked.
 @(test)
 ws_h1_independent_peer_against_facade_server :: proc(t: ^testing.T) {
@@ -715,7 +715,7 @@ wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 			command = {
 				compiler,
 				"build",
-				#directory + "/../websocket/peer",
+				#directory + "/../../integration/websocket/peer",
 				"-thread-count:1",
 				fmt.tprintf("-out:%s", binary),
 			},

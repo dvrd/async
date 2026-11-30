@@ -16,8 +16,8 @@ import "core:testing"
 import "core:time"
 import async "shared:async"
 
-CERT :: #load("../http/v3/testdata/rsa2048-valid.pem")
-KEY :: #load("../http/v3/testdata/rsa2048.pem")
+CERT :: #load("../../testdata/credentials/rsa2048-valid.pem")
+KEY :: #load("../../testdata/credentials/rsa2048.pem")
 SERVER_NAME :: "synthetic.invalid"
 BODY_BYTES :: 30000
 

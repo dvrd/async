@@ -22,8 +22,8 @@ import exchange "shared:async/http/exchange"
 import http3 "shared:async/http/v3"
 import owned "shared:async/owned"
 
-H3E_CERT :: #load("../http/v3/testdata/rsa2048-valid.pem")
-H3E_KEY :: #load("../http/v3/testdata/rsa2048.pem")
+H3E_CERT :: #load("../../testdata/credentials/rsa2048-valid.pem")
+H3E_KEY :: #load("../../testdata/credentials/rsa2048.pem")
 H3E_BIG :: 200000
 H3E_UPLOAD :: 20000
 H3E_CHUNK :: 16384

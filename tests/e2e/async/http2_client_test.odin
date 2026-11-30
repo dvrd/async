@@ -1,7 +1,7 @@
 package async_e2e
 
 // The HTTP/2 client facade (src/http2_client.odin) over real loopback
-// sockets: against a libnghttp2 server (tests/e2e/http/v2/peer_nghttp2.c,
+// sockets: against a libnghttp2 server (tests/integration/http/v2/peer_nghttp2.c,
 // built with clang as the interop suite builds it) for concurrent GETs on one
 // connection, a pushed POST body with trailers, a response larger than the
 // receive window, a cancel mid-body, the server's GOAWAY after N requests and
@@ -353,7 +353,7 @@ h2c_peer_start :: proc(t: ^testing.T, requests: int) -> (peer: H2C_Peer) {
 	binary := strings.concatenate({work, "/peer"}, context.temp_allocator)
 	peer.log = strings.concatenate({work, "/peer.log"}, context.temp_allocator)
 	command := make([dynamic]string, context.temp_allocator)
-	append(&command, "clang", "-std=c11", "-O2", #directory + "/../http/v2/peer_nghttp2.c")
+	append(&command, "clang", "-std=c11", "-O2", #directory + "/../../integration/http/v2/peer_nghttp2.c")
 	append(&command, ..library)
 	append(&command, "-o", binary)
 	exit, output, ran := h2e_execute(command[:])

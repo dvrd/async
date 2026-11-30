@@ -128,9 +128,9 @@ tls_main :: proc() {
 	defer os.remove_all(work)
 	inputs := gate_inputs(&report, work)
 	client, server := join(work, "client"), join(work, "server")
-	build_fixture(join(ROOT, "tests/e2e/connection/testdata/client"), client, work, "build-client")
-	build_fixture(join(ROOT, "tests/e2e/connection/testdata/server"), server, work, "build-server")
-	credentials := join(ROOT, "tests/e2e/connection/testdata/peer/credentials")
+	build_fixture(join(ROOT, "tests/interop/connection/client"), client, work, "build-client")
+	build_fixture(join(ROOT, "tests/interop/connection/server"), server, work, "build-server")
+	credentials := join(ROOT, "tests/testdata/credentials")
 	cells := array()
 	put(&report, "cells", cells)
 	iteration := 0
@@ -699,9 +699,9 @@ outbound_main :: proc() {
 	defer os.remove_all(work)
 	inputs := gate_inputs(&report, work)
 	fixture, control := join(work, "fixture"), join(work, "rebased-control")
-	build_fixture(join(ROOT, "tests/e2e/connection/testdata/outbound"), fixture, work, "build-fixture")
+	build_fixture(join(ROOT, "tests/interop/connection/outbound"), fixture, work, "build-fixture")
 	build_fixture(
-		join(ROOT, "tests/e2e/connection/testdata/outbound"),
+		join(ROOT, "tests/interop/connection/outbound"),
 		control,
 		work,
 		"build-control",
@@ -730,7 +730,7 @@ outbound_main :: proc() {
 			{
 				reference,
 				"-dir",
-				join(ROOT, "tests/e2e/connection/testdata/peer/credentials"),
+				join(ROOT, "tests/testdata/credentials"),
 				"-delay-ms",
 				fmt.tprintf("%d", cell.tls),
 			},

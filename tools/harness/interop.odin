@@ -92,7 +92,7 @@ interop_feed :: proc(work, label, input: string) -> ^os.File {
 interop_main :: proc() {
 	if os.args[1] == "interop-quic-ecn" {
 		work := job_directory
-		source := join(ROOT, "tests/e2e/quic/programs/ecn_interop")
+		source := join(ROOT, "tests/interop/quic/ecn")
 		fixture, peer := join(work, "fixture"), join(work, "peer")
 		build_program(source, fixture, work, interop_label("build-fixture"), {})
 		interop_output({"clang", "-std=c11", "-Wall", "-Wextra", "-Werror", join(source, "peer.c"), "-o", peer}, work, "build-peer")
@@ -211,8 +211,8 @@ interop_nullable :: proc(value: string) -> j.Value {
 }
 
 interop_flight :: proc(work: string, report: ^j.Object) {
-	source := ROOT + "/tests/e2e/tls/server_flight"
-	fixtures := ROOT + "/tests/e2e/tls/credentials/testdata"
+	source := ROOT + "/tests/interop/tls/server_flight"
+	fixtures := ROOT + "/tests/testdata/credentials"
 	go := interop_go(work)
 	put(report, "odin", S(interop_output({compiler(), "version"}, work, "odin-version")))
 	put(report, "odin_sha256", j.String(sha(compiler())))
@@ -373,8 +373,8 @@ INTEROP_TCP_CASES := [?]Interop_TCP_Case{
 }
 
 interop_tcp :: proc(work: string, report: ^j.Object) {
-	source := ROOT + "/tests/e2e/tls/server_tcp"
-	fixtures := ROOT + "/tests/e2e/tls/credentials/testdata"
+	source := ROOT + "/tests/interop/tls/server_tcp"
+	fixtures := ROOT + "/tests/testdata/credentials"
 	go, openssl := interop_go(work), option("--openssl", "openssl")
 	sanitize, filter := option("--sanitize"), option("--case")
 	put(report, "scope", S("actual native async TCP record adapter; owned peers, not broad platform/performance certification"))
@@ -505,14 +505,14 @@ offer_server :: proc(work: string, report: ^j.Object, name, suite, group: string
 }
 
 interop_offer :: proc(work: string, report: ^j.Object) {
-	base :: ROOT + "/tests/e2e/tls"
-	fix :: base + "/credentials/testdata"
-	mtls :: ROOT + "/tests/tls/testdata/mtls"
+	base :: ROOT + "/tests/interop/tls"
+	fix :: ROOT + "/tests/testdata/credentials"
+	mtls :: ROOT + "/tests/testdata/mtls"
 	for program in ([]string{"client","server","socket"}) {
 		build_program(join(base+"/offer_matrix",program),join(work,program),work,interop_label(fmt.tprintf("build-%s",program)),{})
 	}
 	put(report,"openssl",S(interop_output({option("--openssl","openssl"),"version"},work,"openssl-version")))
-	ed := Interop_Cred{base+"/testdata/leaf.pem",base+"/testdata/key.pem",base+"/testdata/root.pem","localhost"}
+	ed := Interop_Cred{fix+"/leaf.pem",fix+"/key.pem",fix+"/root.pem","localhost"}
 	rsa := Interop_Cred{mtls+"/server.pem",mtls+"/server-key.pem",mtls+"/root.pem","localhost"}
 	p256 := Interop_Cred{fix+"/p256-valid.pem",fix+"/p256.pem",fix+"/p256-valid.pem","synthetic.invalid"}
 	p384 := Interop_Cred{fix+"/p384-valid.pem",fix+"/p384.pem",fix+"/p384-valid.pem","synthetic.invalid"}
@@ -545,7 +545,7 @@ interop_offer :: proc(work: string, report: ^j.Object) {
 }
 
 interop_signing :: proc(work: string, report: ^j.Object) {
-	fixture :: ROOT + "/tests/e2e/tls/credentials/testdata"
+	fixture :: ROOT + "/tests/testdata/credentials"
 	go, openssl := interop_go(work), option("--openssl","openssl")
 	interop_env("GO111MODULE","off")
 	interop_env("GOTMPDIR",work)
@@ -555,9 +555,10 @@ interop_signing :: proc(work: string, report: ^j.Object) {
 	put(report,"compiler",S(interop_output({compiler(),"version"},work,"odin-version")))
 	put(report,"go",S(interop_output({go,"version"},work,"go-version")))
 	put(report,"openssl",S(interop_output({openssl,"version"},work,"openssl-version")))
+	program :: ROOT + "/tests/interop/tls/signing"
 	binary, peer := join(work,"native"), join(work,"peer")
-	build_program(fixture+"/concurrent",binary,work,interop_label("build"),{fmt.tprintf("-sanitize:%s",sanitizer),"-thread-count:1","-warnings-as-errors"})
-	interop_output({go,"build","-o",peer,fixture+"/verify.go"},work,"build-go",180*time.Second)
+	build_program(program,binary,work,interop_label("build"),{fmt.tprintf("-sanitize:%s",sanitizer),"-thread-count:1","-warnings-as-errors"})
+	interop_output({go,"build","-o",peer,program+"/verify.go"},work,"build-go",180*time.Second)
 	results := array()
 	for profile in ([]string{"rsa2048","rsa4096","p256"}) {
 		target := join(work,profile)
@@ -602,10 +603,10 @@ interop_signing :: proc(work: string, report: ^j.Object) {
 }
 
 interop_hello :: proc(work: string) {
-	generators :: ROOT + "/tests/tls/testdata"
+	generators :: ROOT + "/tests/testdata/tls"
 	go := interop_go(work)
 	interop_env("GOTMPDIR",work)
-	captures := join(work,"tests/tls/testdata")
+	captures := join(work,"tests/testdata/tls")
 	require(os.make_directory_all(captures)==nil,"create capture directory")
 	previous,err := os.get_working_directory(context.temp_allocator)
 	require(err==nil && os.set_working_directory(work)==nil,"enter capture directory")
@@ -621,7 +622,7 @@ interop_hello :: proc(work: string) {
 	interop_output(cmd[:],work,"build-openssl",60*time.Second)
 	interop_output({capture},work,"openssl-capture",60*time.Second)
 	binary := join(work,"check")
-	build_program(ROOT+"/tests/e2e/tls/testdata/server_hello",binary,work,interop_label("build"),{"-sanitize:address","-warnings-as-errors"})
+	build_program(ROOT+"/tests/interop/tls/server_hello",binary,work,interop_label("build"),{"-sanitize:address","-warnings-as-errors"})
 	fmt.println(interop_output({binary,join(captures,"server_go_client_hello.wire"),join(captures,"server_openssl_client_hello.wire")},work,"check",60*time.Second))
 }
 
@@ -727,8 +728,8 @@ interop_matrix_build :: proc(report: ^j.Object,source,binary,work: string,vet: b
 }
 
 interop_mtls :: proc(work: string,report: ^j.Object) {
-	source := join(ROOT,"tests/e2e/tls/mtls")
-	fixtures := join(ROOT,"tests/tls/testdata/mtls")
+	source := join(ROOT,"tests/interop/tls/mtls")
+	fixtures := join(ROOT,"tests/testdata/mtls")
 	before := interop_manifest(source,fixtures,os.args[1])
 	native,peer := join(work,"native"),join(work,"peer")
 	interop_matrix_build(report,source,native,work,false,180*time.Second)
@@ -766,8 +767,8 @@ interop_paired :: proc(report: ^j.Object,pair: Interop_Pair,timeout: time.Durati
 }
 
 interop_resumption :: proc(work: string, report: ^j.Object) {
-	source := join(ROOT,"tests/e2e/tls/resumption_wire")
-	fixture := join(ROOT,"tests/tls/testdata/mtls")
+	source := join(ROOT,"tests/interop/tls/resumption_wire")
+	fixture := join(ROOT,"tests/testdata/mtls")
 	before := interop_manifest(source,fixture,os.args[1])
 	native,peer := join(work,"native"),join(work,"peer")
 	interop_matrix_build(report,source,native,work,false,45*time.Second)
@@ -808,13 +809,14 @@ interop_resumption :: proc(work: string, report: ^j.Object) {
 }
 
 interop_alpn :: proc(work: string) {
-	source :: ROOT + "/tests/e2e/tls/testdata"
+	source :: ROOT + "/tests/interop/tls/alpn"
+	fixtures :: ROOT + "/tests/testdata/credentials"
 	go := interop_go(work)
 	interop_env("GOTMPDIR",work)
 	peer, binary := join(work,"peer"), join(work,"checks")
-	interop_output({go,"build","-o",peer,source+"/alpn_peer.go"},work,"build-go")
-	build_program(source+"/alpn",binary,work,interop_label("build"),{"-thread-count:1","-warnings-as-errors","-sanitize:address"})
-	server := child_start({peer,"-dir",source},work,interop_label("peer"))
+	interop_output({go,"build","-o",peer,source+"/peer.go"},work,"build-go")
+	build_program(source,binary,work,interop_label("build"),{"-thread-count:1","-warnings-as-errors","-sanitize:address"})
+	server := child_start({peer,"-dir",fixtures},work,interop_label("peer"))
 	defer child_stop(server)
 	endpoints := value_json(child_line(server,3*time.Second))
 	cmd := make([dynamic]string)
@@ -897,7 +899,7 @@ interop_verify :: proc(work: string, report: ^j.Object) {
 			"-warnings-as-errors", flag, "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"})
 		if i == 0 { server = output }
 	}
-	interop_verify_check(report, work, "public-owner", {compiler(), "run", ROOT + "/tests/e2e/tls/server_owner",
+	interop_verify_check(report, work, "public-owner", {compiler(), "run", ROOT + "/tests/interop/tls/server_owner",
 		"-warnings-as-errors", flag, fmt.tprintf("-collection:shared=%s", interop_collection(work, "")), fmt.tprintf("-out:%s", join(work, "owner"))})
 	go := interop_go(work)
 	keys := [3]string{"peers", "signing", "tcp"}
@@ -939,8 +941,8 @@ interop_quic_peer :: proc(work, source: string, report: ^j.Object) -> string {
 }
 
 interop_cross_path :: proc(work: string, report: ^j.Object) {
-	source := join(ROOT, "tests/e2e/quic/cross_path")
-	fixtures := join(ROOT, "tests/tls/testdata/mtls")
+	source := join(ROOT, "tests/interop/quic/cross_path")
+	fixtures := join(ROOT, "tests/testdata/mtls")
 	before := interop_manifest(source, fixtures, os.args[1])
 	peer := interop_quic_peer(work, source, report)
 	native := join(work, "native")
@@ -954,8 +956,8 @@ interop_cross_path :: proc(work: string, report: ^j.Object) {
 }
 
 interop_zero_rtt :: proc(work: string, report: ^j.Object) {
-	source := join(ROOT, "tests/e2e/quic/zero_rtt")
-	fixtures := join(ROOT, "tests/tls/testdata/mtls")
+	source := join(ROOT, "tests/interop/quic/zero_rtt")
+	fixtures := join(ROOT, "tests/testdata/mtls")
 	before := interop_manifest(source, fixtures, os.args[1])
 	put(report, "cases", array())
 	peer := interop_quic_peer(work, source, report)

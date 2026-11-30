@@ -264,7 +264,7 @@ main :: proc() {
 			"Native async tools: test, api-update, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
 		)
 		fmt.println(
-			"Test: [--package async|runtime|connection|offload|signal] [--unit|--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
+			"Test: [--package async|consumer|PACKAGE] [--unit] [--integration] [--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
 		)
 		fmt.println(
 			"Common: --odin PATH --report PATH [--sanitize address|thread]. TLS: --reference-server PATH --reference-client PATH [--counts 1,16,256]. Outbound: --reference-server PATH. References are independently supplied executables implementing the established owned TLS peer CLI.",
@@ -619,7 +619,7 @@ collect_sources :: proc(root: string, paths: ^[dynamic]string) {
 
 	for file in files {
 		// Metrics qualification tests are not compiled into these controllers.
-		if strings.has_suffix(root, "/tests/e2e/load107/metrics") && file.name == "tests" {
+		if strings.has_suffix(root, "/tests/load/load107/metrics") && file.name == "tests" {
 			continue
 		}
 
@@ -741,7 +741,7 @@ budget_main :: proc() {
 	for sanitizer in sanitizers {
 		require(sanitizer == "address" || sanitizer == "thread", "unsupported sanitizer")
 
-		for pkg, index in ([]string{"connection", "tests/e2e/connection"}) {
+		for pkg, index in ([]string{"connection", "tests/integration/connection"}) {
 			expected := 2 if index == 0 else 5
 			label := fmt.tprintf("%s-%d", sanitizer, index)
 			binary := join(work, label)

@@ -19,7 +19,7 @@ SUITE_TIMEOUT :: 300 * time.Second
 SUITE_OWNERS :: [?]string{"", "runtime", "connection"}
 
 // Module packages keep the test layout they were written with: unit tests
-// grouped by topic in tests/<package>/, not one file for each source file.
+// grouped by topic in tests/unit/<package>/, not one file for each source file.
 MODULE_OWNERS :: [?]string {
 	"budget",
 	"tls",
@@ -45,7 +45,7 @@ MODULE_OWNERS :: [?]string {
 }
 
 // Test directories that no suite owner selects but another task runs.
-UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/e2e/load107/metrics/tests"} // task test:metrics
+UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/load/load107/metrics/tests"} // task test:metrics
 
 // Capsule layers (docs/architecture.md). Only the root composes every layer.
 Layer :: struct {
@@ -90,10 +90,25 @@ suite_owners :: proc() -> []string {
 	return owners[:]
 }
 
+// The kinds of suite (docs/testing.md), in the order a run takes them.
+Suite_Kind :: enum {
+	Unit,        // tests/unit/<package>/, compiled inside the package
+	Internal,    // tests/integration/<package>/internal/, compiled inside the package
+	Integration, // tests/integration/<package>/, a package over the capsule's public names
+	E2E,         // tests/e2e/async/ and tests/e2e/consumer/, over shared:async
+}
+Suite_Kinds :: bit_set[Suite_Kind]
+
 Suite :: struct {
 	relative: string,
 	owner:    string,
-	unit:     bool,
+	kind:     Suite_Kind,
+}
+
+// An in-package suite declares the package it tests and reaches its private
+// declarations: the runner compiles it inside a staged copy of src/<package>.
+in_package :: proc(kind: Suite_Kind) -> bool {
+	return kind == .Unit || kind == .Internal
 }
 
 // The job directory owns every temporary file of one tool invocation.
@@ -600,18 +615,31 @@ stage_dependencies :: proc(repository, shared, source, sdk: string) -> string {
 	return strings.to_string(names)
 }
 
-// unit_directory holds one <source>_test.odin for each source file of a
-// package. Unit tests compile inside their package.
+// unit_directory holds the unit tests of a package: one <source>_test.odin
+// for each source file of a runtime package. Unit tests compile inside their
+// package.
 unit_directory :: proc(owner: string) -> string {
-	return "tests" if owner == "" else strings.concatenate({"tests/", owner})
+	return "tests/unit" if owner == "" else strings.concatenate({"tests/unit/", owner})
 }
 
-// e2e_directory holds the integration suite of a package: tests over its
-// public interface with real sockets, threads and processes.
-// The root package's suite is tests/e2e/async.
-e2e_directory :: proc(owner: string) -> string {
-	return strings.concatenate({"tests/e2e/", owner if owner != "" else "async"})
+// integration_directory holds the integration suite of a capsule: a package
+// of its own over the capsule's public names, with real sockets, threads and
+// processes. The root package has none: its public API is tested in
+// tests/e2e/async (E2E_SUITE).
+integration_directory :: proc(owner: string) -> string {
+	return strings.concatenate({"tests/integration/", owner if owner != "" else LIBRARY})
 }
+
+// internal_directory holds the in-package integration suite of a package:
+// tests that need its private declarations and also sockets or threads. It
+// compiles inside the package like a unit suite, is exempt from the
+// one-test-file-per-source rule, and runs with the integration suites.
+internal_directory :: proc(owner: string) -> string {
+	return strings.concatenate({integration_directory(owner), "/internal"})
+}
+
+// The root package's public API suite.
+E2E_SUITE :: "tests/e2e/async"
 odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 	names: [dynamic]string
 	files, error := os.read_directory_by_path(directory, -1, context.allocator)
@@ -693,10 +721,14 @@ suites_complete :: proc(root: string) -> bool {
 	defer delete(owned)
 
 	for owner in suite_owners() {
-		append(&owned, unit_directory(owner), e2e_directory(owner))
+		append(&owned, unit_directory(owner), internal_directory(owner))
+
+		if owner != "" {
+			append(&owned, integration_directory(owner))
+		}
 	}
 
-	append(&owned, CONSUMER_SUITE)
+	append(&owned, E2E_SUITE, CONSUMER_SUITE)
 
 	for allowed in UNOWNED_TEST_DIRECTORIES {
 		append(&owned, allowed)
@@ -805,7 +837,7 @@ layers_valid :: proc(root: string) -> bool {
 }
 
 // select_suites lists the test directories of the selected package.
-select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite {
+select_suites :: proc(root, selected: string, kinds: Suite_Kinds) -> [dynamic]Suite {
 	suites: [dynamic]Suite
 
 	for owner in suite_owners() {
@@ -813,22 +845,26 @@ select_suites :: proc(root, selected: string, unit, e2e: bool) -> [dynamic]Suite
 			continue
 		}
 
-		if tests := odin_files(join(root, unit_directory(owner)), true); unit && len(tests) > 0 {
-			append(&suites, Suite{unit_directory(owner), owner, true})
+		candidates := [?]Suite {
+			{unit_directory(owner), owner, .Unit},
+			{internal_directory(owner), owner, .Internal},
+			{integration_directory(owner) if owner != "" else E2E_SUITE, owner, .Integration if owner != "" else .E2E},
 		}
 
-		if tests := odin_files(join(root, e2e_directory(owner)), true); e2e && len(tests) > 0 {
-			append(&suites, Suite{e2e_directory(owner), owner, false})
+		for candidate in candidates {
+			if tests := odin_files(join(root, candidate.relative), true); candidate.kind in kinds && len(tests) > 0 {
+				append(&suites, candidate)
+			}
 		}
 	}
 
 	// The consumer suite: a program that imports only shared:async, as Saba
 	// and surf will (consumer_imports_valid checks it).
-	if e2e && (selected == "all" || selected == "consumer") {
-		append(&suites, Suite{CONSUMER_SUITE, "", false})
+	if .E2E in kinds && (selected == "all" || selected == "consumer") {
+		append(&suites, Suite{CONSUMER_SUITE, "", .E2E})
 	}
 
-	slice.sort_by(suites[:], proc(a, b: Suite) -> bool {return a.relative < b.relative if a.unit == b.unit else a.unit})
+	slice.sort_by(suites[:], proc(a, b: Suite) -> bool {return a.relative < b.relative if a.kind == b.kind else a.kind < b.kind})
 
 	return suites
 }
@@ -841,7 +877,7 @@ test_main :: proc() {
 	root := strings.clone(ROOT)
 	selected := "all"
 	dependency_source := ""
-	unit, e2e := true, true
+	kinds: Suite_Kinds
 	flags: [dynamic]string
 	arguments := os.args[2:]
 
@@ -862,9 +898,11 @@ test_main :: proc() {
 			root = value
 			index += 1
 		case "--unit":
-			e2e = false
+			kinds += {.Unit}
+		case "--integration":
+			kinds += {.Internal, .Integration}
 		case "--e2e":
-			unit = false
+			kinds += {.E2E}
 		case "--":
 		case:
 			if strings.has_prefix(argument, "-collection:shared=") {
@@ -908,7 +946,11 @@ test_main :: proc() {
 		quit(2)
 	}
 
-	suites := select_suites(root, selected, unit, e2e)
+	if kinds == {} {
+		kinds = ~Suite_Kinds{}
+	}
+
+	suites := select_suites(root, selected, kinds)
 
 	if len(suites) == 0 {
 		stop(2, "No matching test suites")
@@ -970,19 +1012,6 @@ test_main :: proc() {
 	// The library itself is vetted before any test file is staged into it.
 	vet_library(join(repository, "src"), repository, shared)
 
-	// Unit tests compile inside their package: tests/ into src/ and
-	// tests/<package>/ into src/<package>/.
-	for owner in suite_owners() {
-		directory := join(repository, unit_directory(owner))
-		target := package_directory(repository, owner)
-		tests := odin_files(directory, true)
-
-		for name in tests {
-			if os.copy_file(join(target, name), join(directory, name)) != nil {
-				stop(2, "Cannot stage %s/%s", unit_directory(owner), name)
-			}
-		}
-	}
 	has_output := false
 
 	for flag in flags {
@@ -990,7 +1019,36 @@ test_main :: proc() {
 	}
 
 	for suite in suites {
-		target := package_directory(repository, suite.owner) if suite.unit else join(repository, suite.relative)
+		target := join(repository, suite.relative)
+		// An in-package suite is staged into its package for its own run
+		// only, so a unit and an internal suite of one package build apart:
+		// tests/unit/ into src/, tests/unit/<package>/ and
+		// tests/integration/<package>/internal/ into src/<package>/.
+		staged: [dynamic]string
+		defer {
+			for path in staged {
+				os.remove(path)
+				delete(path)
+			}
+			delete(staged)
+		}
+
+		if in_package(suite.kind) {
+			directory := strings.clone(target)
+			defer delete(directory)
+			target = package_directory(repository, suite.owner)
+
+			for name in odin_files(directory, true) {
+				to := strings.clone(join(target, name))
+
+				if os.exists(to) || os.copy_file(to, join(directory, name)) != nil {
+					stop(2, "Cannot stage %s/%s into %s", suite.relative, name, target)
+				}
+
+				append(&staged, to)
+			}
+		}
+
 		command: [dynamic]string
 		defer delete(command)
 		append(&command, compiler(), "test", strings.clone(target), fmt.aprintf("-collection:shared=%s", shared))
@@ -1060,7 +1118,7 @@ compatibility_main :: proc() {
 		{
 			compiler(),
 			"build",
-			ROOT + "/tests/e2e/testdata/connect_compatibility",
+			ROOT + "/tests/e2e/programs/connect_compatibility",
 			fmt.tprintf("-collection:fixture=%s", packages),
 			"-thread-count:1",
 			"-sanitize:address",

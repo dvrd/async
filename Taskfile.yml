@@ -54,7 +54,7 @@ tasks:
       - git -C "$({{.COMPILER}} root)" rev-parse HEAD > ODIN_COMMIT
 
   test:odin:
-    desc: Stage the checkout and run its suites [--package NAME] [--unit|--e2e] [--shared DIR] [-- Odin flags]
+    desc: Stage the checkout and run its suites [--package NAME] [--unit] [--integration] [--e2e] [--shared DIR] [-- Odin flags]
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} test --odin {{.COMPILER}} {{.ARGS | default .CLI_ARGS}}'
@@ -63,7 +63,7 @@ tasks:
     desc: Run the load107 metrics qualification tests
     deps: [build:directory]
     cmds:
-      - '{{.COMPILER}} test tests/e2e/load107/metrics/tests -out:{{.BUILD}}/metrics-tests'
+      - '{{.COMPILER}} test tests/load/load107/metrics/tests -out:{{.BUILD}}/metrics-tests'
 
   test:release:
     desc: Run the release tool tests
