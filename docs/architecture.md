@@ -1,6 +1,6 @@
 # Capsule layers
 
-The goal is for consumers such as Saba and surf to import only `shared:async`. The root package (`src/async.odin`) re-exports the runtime names a consumer needs (`src/runtime` keeps its internals public in `shared:async/runtime`), composes the modules into facades and may import any package.
+The goal is for consumers such as Saba and surf to import only `shared:async`. The root package (`src/*.odin`) re-exports the runtime names a consumer needs in `src/async.odin` (`src/runtime` keeps its internals public in `shared:async/runtime`), composes the modules into facades and may import any package.
 
 Each other directory of Odin source files under `src/` is a capsule. A capsule may import `base:`, `core:`, `vendor:` and capsules in strictly lower layers. Imports of the root, an unlisted package or another shared library fail the harness check unless covered by a listed exception.
 
