@@ -103,17 +103,42 @@ budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
 // budget allocator refused it (its refusal count moved past before, read by
 // budget_rejections), .Allocation_Failed with the allocator's own cause
 // otherwise (docs/errors.md, rows 8 and 9). A budget allocator reports both as
-// .Out_Of_Memory, so the count is what tells them apart.
+// .Out_Of_Memory, so the count is what tells them apart. A failure struct
+// with a budget field takes allocation_failure_budget's second result.
 @(private)
 allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error, before: u64) -> Error {
-	if budget.is_managed_allocator(allocator) && budget_rejections(allocator) > before {
-		return {kind = .Capacity}
+	error, _ := allocation_failure_budget(allocator, cause, before)
+
+	return error
+}
+
+// allocation_failure, and for a refusal the scope's reason (the binding's
+// last_rejection: Limit_Exceeded, Closed, ...), which row 8 puts in the
+// failure's budget. .None when the budget did not refuse.
+@(private)
+allocation_failure_budget :: proc(
+	allocator: mem.Allocator,
+	cause: mem.Allocator_Error,
+	before: u64,
+) -> (
+	Error,
+	budget.Error,
+) {
+	if budget.is_managed_allocator(allocator) {
+		binding, retained := budget.retain_allocator(allocator)
+		if retained.kind == .None {
+			stats := budget.stats(binding)
+			budget.binding_release(&binding)
+			if stats.rejected > before {
+				return {kind = .Capacity}, stats.last_rejection
+			}
+		}
 	}
 	if cause == nil {
-		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, .None
 	}
 
-	return {kind = .Allocation_Failed, allocation_cause = cause}
+	return {kind = .Allocation_Failed, allocation_cause = cause}, .None
 }
 
 // A teardown or query proc on a handle may run on the handle's task or on no

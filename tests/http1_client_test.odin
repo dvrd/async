@@ -84,6 +84,7 @@ Client :: struct {
 	failure:        http.Error,
 	// h1_exchange_failure(x).error after a failed begin.
 	begun_failure:  Error,
+	begun_budget:   Budget_Error,
 	on_wire:        bool,
 	started:        bool,
 	prefetched:     [64]u8,
@@ -124,6 +125,7 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			if error.kind != .None {
 				c.begun_failure = h1_exchange_failure(&c.x).error
+				c.begun_budget = h1_exchange_failure(&c.x).budget
 				c.failure = h1_exchange_failure(&c.x).http
 				client_record(c, error)
 				continue
@@ -939,7 +941,7 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 
 // A budget too small for the exchange's buffers refuses it with .Capacity, not
 // an out-of-memory .Allocation_Failed (docs/errors.md, row 8); the failure
-// keeps the Error after the failed begin.
+// keeps the Error and the scope's reason after the failed begin.
 @(test)
 h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -959,6 +961,7 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	run_client(t, c, &script)
 	testing.expect_value(t, c.error.kind, Error_Kind.Capacity)
 	testing.expect_value(t, c.begun_failure.kind, Error_Kind.Capacity)
+	testing.expect_value(t, c.begun_budget, Budget_Error.Limit_Exceeded)
 }
 
 // Requests the facade does not send: a chunked GET, a body in the request,

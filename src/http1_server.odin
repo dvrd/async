@@ -381,9 +381,9 @@ h1_server_begin :: proc(
 		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE, allocator)
 	}
 	if error != nil {
-		failure := allocation_failure(allocator, error, rejected)
+		failure, refusal := allocation_failure_budget(allocator, error, rejected)
 		h1_server_free(&candidate)
-		c^ = {_error = failure}
+		c^ = {_error = failure, _budget_failure = refusal}
 		return failure
 	}
 	c^ = candidate
@@ -948,8 +948,12 @@ h1_request_begin :: proc(c: ^H1_Server_Connection, length: int) {
 	rejected := budget_rejections(allocator)
 	headers, error := make([]http.Header, count, allocator)
 	if error != nil {
+		failure, refusal := allocation_failure_budget(allocator, error, rejected)
 		budget.scope_tree_close_operation(&c._tree)
-		h1_answer(c, .Service_Unavailable, allocation_failure(allocator, error, rejected), {kind = .Allocation_Failed, allocation = error})
+		if c._budget_failure == .None {
+			c._budget_failure = refusal
+		}
+		h1_answer(c, .Service_Unavailable, failure, {kind = .Allocation_Failed, allocation = error})
 		return
 	}
 	c._headers = headers

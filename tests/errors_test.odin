@@ -56,6 +56,39 @@ allocation_failure_tells_a_refusal_from_out_of_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, budget_rejections(mem.nil_allocator()), u64(0))
 }
 
+// A refused make names the scope's reason (row 8): the byte limit of an open
+// scope, Closed once the scope is closed. Out of memory names none.
+@(test)
+allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({bytes = 64})
+	testing.expect_value(t, created, budget.Error.None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	testing.expect_value(t, bound.kind, budget.Allocator_Error_Kind.None)
+	defer budget.binding_release(&binding)
+	allocator := budget.allocator(binding)
+
+	before := budget_rejections(allocator)
+	data, cause := make([]u8, 4096, allocator)
+	testing.expect(t, data == nil && cause != nil, "the budget refused")
+	error, refusal := allocation_failure_budget(allocator, cause, before)
+	testing.expect_value(t, error.kind, Error_Kind.Capacity)
+	testing.expect_value(t, refusal, budget.Error.Limit_Exceeded)
+
+	testing.expect_value(t, budget.close(scope), budget.Error.None)
+	before = budget_rejections(allocator)
+	data, cause = make([]u8, 8, allocator)
+	testing.expect(t, data == nil && cause != nil, "the closed scope refused")
+	error, refusal = allocation_failure_budget(allocator, cause, before)
+	testing.expect_value(t, error.kind, Error_Kind.Capacity)
+	testing.expect_value(t, refusal, budget.Error.Closed)
+
+	// No refusal since before: out of memory, and no budget reason.
+	error, refusal = allocation_failure_budget(allocator, .Out_Of_Memory, budget_rejections(allocator))
+	testing.expect_value(t, error, Error{kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory})
+	testing.expect_value(t, refusal, budget.Error.None)
+}
+
 // What wrong_task_probe saw while a test observed it.
 @(private)
 Wrong_Task_Seen :: struct {

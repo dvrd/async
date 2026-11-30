@@ -260,10 +260,11 @@ h1_exchange_begin :: proc(
 		candidate._in, allocation = make([]u8, resolved.max_head_bytes, candidate._allocator)
 	}
 	if allocation != nil {
-		failure := allocation_failure(candidate._allocator, allocation, rejected)
+		failure, refusal := allocation_failure_budget(candidate._allocator, allocation, rejected)
 		h1_exchange_free(&candidate)
 		x^ = {
-			_error = failure,
+			_error          = failure,
+			_budget_failure = refusal,
 		}
 		return failure
 	}
@@ -1150,11 +1151,9 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	rejected := budget_rejections(x._allocator)
 	copied, allocation := make([]u8, len(raw), x._allocator)
 	if allocation != nil {
-		return h1_exchange_fail(
-			x,
-			allocation_failure(x._allocator, allocation, rejected),
-			{kind = .Allocation_Failed, allocation = allocation},
-		)
+		failure, refusal := allocation_failure_budget(x._allocator, allocation, rejected)
+		h1_exchange_refused(x, refusal)
+		return h1_exchange_fail(x, failure, {kind = .Allocation_Failed, allocation = allocation})
 	}
 	copy(copied, raw)
 	x._head_bytes = copied
@@ -1227,11 +1226,9 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			encoded, refused := make([]u8, H1_ENCODED_BYTES, x._allocator)
 			if refused != nil {
 				body_decoder_destroy(&x._decoder)
-				return h1_exchange_fail(
-					x,
-					allocation_failure(x._allocator, refused, rejections),
-					{kind = .Allocation_Failed, allocation = refused},
-				)
+				failure, refusal := allocation_failure_budget(x._allocator, refused, rejections)
+				h1_exchange_refused(x, refusal)
+				return h1_exchange_fail(x, failure, {kind = .Allocation_Failed, allocation = refused})
 			}
 			x._encoded = encoded
 			x._decoding = true
@@ -1277,6 +1274,15 @@ h1_exchange_body_end :: proc(x: ^H1_Exchange) {
 }
 
 // Records a failure: sticky, and the exchange is not reusable.
+// Keeps the budget's reason for the exchange's first failure, if it is the
+// one a refusal ends it with (H1_Failure.budget).
+@(private)
+h1_exchange_refused :: proc(x: ^H1_Exchange, refusal: budget.Error) {
+	if x._error.kind == .None && x._budget_failure == .None {
+		x._budget_failure = refusal
+	}
+}
+
 @(private)
 h1_exchange_fail :: proc(x: ^H1_Exchange, error: Error, failure: http.Error) -> Error {
 	if x._error.kind == .None {

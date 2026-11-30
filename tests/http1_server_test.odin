@@ -62,8 +62,10 @@ Fixture :: struct {
 	// When the connection finished.
 	begin_error: Error,
 	failure:     http.Error,
-	// h1_server_failure's Error: why the connection ended.
+	// h1_server_failure's Error: why the connection ended, and the budget's
+	// reason when a refusal ended it.
 	ended:       Error,
+	ended_budget: Budget_Error,
 	stats:       H1_Server_Stats,
 	upgraded:    bool,
 	prefetched:  [64]u8,
@@ -215,7 +217,7 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 			return result
 		}
 		ended := h1_server_failure(&f.conn)
-		f.failure, f.ended = ended.http, ended.error
+		f.failure, f.ended, f.ended_budget = ended.http, ended.error, ended.budget
 		f.stats = h1_server_stats(&f.conn)
 		if up, ok := h1_server_detach(&f.conn); ok {
 			f.upgraded = up.stream == &f.stream
@@ -930,6 +932,28 @@ h1_server_zero_limits_share_the_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, viewed, budget.Error.None)
 	testing.expect_value(t, view.used.bytes, u64(0))
 	testing.expect(t, view.peak.bytes > 0, "the connection charged the server scope")
+}
+
+// A request scope too small for the head's header table: the make through
+// the request's allocator is refused, the request is answered 503, and
+// h1_server_failure names the refusal (docs/errors.md, row 8).
+@(test)
+h1_server_request_budget_refusal_names_its_cause :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	scope, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	defer budget.release_scope(&scope)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = {scope = scope, request_limits = {bytes = 1}}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	})
+	testing.expect_value(t, f.requests, 0)
+	testing.expect_value(t, f.ended.kind, Error_Kind.Capacity)
+	testing.expect_value(t, f.ended_budget, Budget_Error.Limit_Exceeded)
 }
 
 // The rate rules' balance (rate_debt_*, shared by the HTTP/1.1 transfers and

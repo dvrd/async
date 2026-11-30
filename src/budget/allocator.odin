@@ -35,6 +35,10 @@ Binding :: struct {
 Stats :: struct {
 	allocations, backing_bytes, peak_backing_bytes: u64,
 	rejected, allocation_failures, metadata_bytes:  u64,
+	// Why the scope refused the latest rejected allocation (Limit_Exceeded,
+	// Closed, ...); .None until one is refused. mem.Allocator reports every
+	// refusal as Out_Of_Memory, so this is the reason a plain make lost.
+	last_rejection:                                 Error,
 }
 // scope is borrowed until this allocation is freed/rebound/resized. Independent
 // operations on one allocation must be externally serialized, like ordinary free.
@@ -477,7 +481,7 @@ allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zer
 	if !retain_state(state) do return nil, {kind = .Overflow}
 	lease, admission := reserve(scope, {bytes = cost})
 	if admission != .None {
-		record_failure(state, false)
+		record_failure(state, false, admission)
 		release_state(state)
 		return nil, {kind = .Budget_Rejected, budget = admission}
 	}
@@ -491,7 +495,7 @@ allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zer
 		if raw_data(storage) != nil do delete(storage, state.backing)
 		if ae == nil do ae = .Out_Of_Memory
 		release(&lease)
-		record_failure(state, true)
+		record_failure(state, true, .None)
 		release_state(state)
 		return nil, {kind = .Allocation_Failed, allocation = ae}
 	}
@@ -526,13 +530,14 @@ register_header :: proc(state: ^State, header: ^Header, cost: u64) {
 }
 
 @(private)
-record_failure :: proc(state: ^State, allocation: bool) {
+record_failure :: proc(state: ^State, allocation: bool, rejection: Error) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
 	if allocation {
 		if state.stats.allocation_failures < max(u64) do state.stats.allocation_failures += 1
-	} else if state.stats.rejected < max(u64) {
-		state.stats.rejected += 1
+	} else {
+		if state.stats.rejected < max(u64) do state.stats.rejected += 1
+		state.stats.last_rejection = rejection
 	}
 }
 
