@@ -24,6 +24,31 @@ A proc's prefix names the handle it takes first: `h2_client_*` takes
 `^Server_Request`. A config type is named after its handle
 (`H3_Listener` → `H3_Listener_Config`).
 
+The other first parameters, each by a rule of this file:
+
+- A connection and a stream id stand for one request or response on it:
+  `hN_request_*`, `hN_respond*`, `hN_response_*` (section "Client exchanges
+  and server requests").
+- A proc that creates a handle on a parent takes the parent first (parameter
+  order, 1) and is named after what it creates: `h2_exchange_begin(c, x)`,
+  `h3_tunnel_open(p, t)`, `h2_tunnel_accept(s, …)`, `h3_tunnel_accept(l, …)`,
+  `client_exchange_begin(c, x)`, `deferred_producer(d)`, and the websocket
+  entry points `ws_accept_h1`, `ws_accept_h2`, `ws_accept_h3`, `ws_accept`
+  (the unified server's) and `ws_connect_h2`, `ws_connect_h3`, which fill a
+  `WS_Session` (parameter order, 7).
+- The tunnel overload groups `h3_tunnel_*` and the client-only `h3_tunnel_*`
+  procs (section "Client exchanges and server requests").
+- An operation on a handle it establishes is named after the operation:
+  `dial_*`, `accept_tls_*` and `accept_tcp` take the `^Stream` they connect,
+  with their `*_finish`/`*_wait` pairs.
+- A value that needs the runtime's clock takes `^Runtime` first and the
+  value's prefix: `deadline_to_tick`, `deadline_from_time`,
+  `deadline_expired`, as the runtime alias `deadline_after`.
+- A proc that takes no handle is named after what it works on:
+  `h1_exchange_check(request, content_length)` checks what
+  `h1_exchange_begin` would send, `ws_config_resolve`, `coding_negotiate`,
+  `error_from_net`, `credential_store_from_pem`.
+
 ### Lifecycle verbs
 
 | Stage | Verb | Meaning |
@@ -56,8 +81,11 @@ and for `body_decoder_step`, a codec step that does no I/O and returns no
   `*_exchange_failure`, `*_exchange_cancel`, `*_exchange_destroy`.
 - Server side: `hN_request_*(conn, id?, …)` reads the request
   (`h2_request_read`, `h3_request_trailers`, `h2_request_defer`), and
-  `hN_respond*` answers it. The unified server uses `request_*` and
-  `response_*` on `Server_Request`/`Server_Response`.
+  `hN_respond*` answers it. A setting of the response being answered is
+  `hN_response_*(conn, id?, …)` (`h1_response_min_rate`,
+  `h2_response_min_rate`, `h3_response_min_rate`), as the unified server's
+  `response_*` on `Server_Response` (`response_min_rate`). The unified server
+  uses `request_*` and `response_*` on `Server_Request`/`Server_Response`.
 - `hN_tunnel_*`: extended CONNECT. `h3_tunnel_*` names the client-only procs
   (`open`, `resume`, `response`, `failure`, `destroy`) and the server-only
   `accept` directly, and the procs both tunnel types have as overload groups
