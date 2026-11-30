@@ -44,8 +44,6 @@ SUITE_OWNERS :: [?]string {
 	"http/v2/interop",
 }
 
-MODULE_OWNERS :: [?]string{}
-
 // Test directories that no suite owner selects but another task runs.
 UNOWNED_TEST_DIRECTORIES :: [?]string{"tests/load/load107/metrics/tests"} // task test:metrics
 
@@ -84,11 +82,8 @@ LAYER_EXCEPTIONS :: [?]Layer_Exception{}
 
 // suite_owners lists every package that owns a suite.
 suite_owners :: proc() -> []string {
-	@(static) owners: [len(SUITE_OWNERS) + len(MODULE_OWNERS)]string
-	runtime := SUITE_OWNERS
-	modules := MODULE_OWNERS
-	copy(owners[:], runtime[:])
-	copy(owners[len(runtime):], modules[:])
+	@(static) owners := SUITE_OWNERS
+
 	return owners[:]
 }
 
@@ -664,7 +659,7 @@ odin_files :: proc(directory: string, tests: bool) -> [dynamic]string {
 }
 
 // layout_valid requires exactly one unit test file for each source file of a
-// package in SUITE_OWNERS. Module packages are exempt.
+// package in SUITE_OWNERS, which lists every package.
 layout_valid :: proc(root: string) -> bool {
 	valid := true
 
@@ -742,7 +737,7 @@ suites_complete :: proc(root: string) -> bool {
 	slice.sort(orphans[:])
 
 	for orphan in orphans {
-		fmt.eprintfln("Test directory %s belongs to no suite and would never run; add its package to MODULE_OWNERS", orphan)
+		fmt.eprintfln("Test directory %s belongs to no suite and would never run; add its package to SUITE_OWNERS", orphan)
 	}
 
 	return len(orphans) == 0
