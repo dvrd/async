@@ -22,7 +22,7 @@ The generator reproduces the original seeded Brotli inputs and writes
 binary, repetitive and mixed) at qualities 0/1/5/9/11 and lgwin 10/16/22.
 The manifest records the CLI version, sizes and hashes.
 Qualities 0/1 emit WBITS 18 for small lgwin, so the
-tests size each window from the stream header. The `brotli_*` tests of `tests/integration/compress/incremental/incremental_test.odin` check them
+tests size each window from the stream header. The `brotli_*` tests of `tests/unit/compress/brotli/incremental_test.odin` check them
 across input/output partitions and work budgets, against `brotli.decompress`, every truncation
 point, trailing bytes, limits, bit flips, and hand-assembled metadata/uncompressed
 meta-blocks.

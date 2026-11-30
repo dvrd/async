@@ -46,8 +46,6 @@ SUITE_OWNERS :: [?]string {
 MODULE_OWNERS :: [?]string {
 	"http/v2",
 	"http/v2/interop",
-	"compress",
-	"compress/incremental",
 }
 
 // Test directories that no suite owner selects but another task runs.
