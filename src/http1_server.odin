@@ -705,7 +705,10 @@ h1_server_shutdown :: proc(c: ^H1_Server_Connection, deadline: Deadline) {
 		sync.atomic_store(&c._stop_epoch, deadline.epoch)
 		sync.atomic_store(&c._shutdown, true)
 	}
-	_ = wake(c._runtime, c._task)
+	// A record that was never begun has no task to wake. The flag still stands.
+	if c._runtime != nil {
+		_ = wake(c._runtime, c._task)
+	}
 }
 
 // The task's on_cancel: ends the connection at once. A handler that holds a

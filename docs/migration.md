@@ -6,9 +6,13 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.9.1`. The sections down to the `v0.9.1` heading landed after it, so a consumer moving its pin from `v0.9.1` to the next release needs those.
 
+### A memory limit sheds idle connections and stops new ones
+
+`Server_Config.memory_limit` (bytes; zero: off; negative: `.Invalid_Config`) is a ceiling on the memory one server holds. The count is the bytes of TLS, of Stream staging, of an HTTP/2 connection whose scope is not managed, and of HTTP/3, plus the root scope's used bytes when `scope` is managed. A managed connection's buffers are in that scope and are not counted again. At 95% the server sheds idle TCP connections: HTTP/1.1 waiting for a request head with nothing buffered, and HTTP/2 with no stream. At 98% it also closes a newly accepted TCP socket and refuses a new HTTP/3 Initial. A connection that is serving a request is left to finish, and a handshake already in progress is left to finish. The two fractions are fixed. **Hosts check:** nothing unless the host sets `memory_limit`. Set it only to get this behaviour.
+
 ### A TLS handshake past the cap is closed at accept
 
-`Server_Config.max_handshakes` (zero: `SERVER_DEFAULT_HANDSHAKES`, 128; negative: off) is how many TCP TLS handshakes may be in progress. One more is closed as soon as it is accepted. The slot is reserved at accept and released when the handshake finishes or fails, so established connections do not hold it. Cleartext is not counted. HTTP/3 keeps the listener's own connection table (`LISTENER_CONNECTIONS`, 32 by default) and is not part of this count. **Hosts check:** a server that completes handshakes slowly will refuse a 129th TLS connection while 128 are still handshaking; pass `max_handshakes = -1` for the old behaviour. A fast handshake is unaffected.
+`Server_Config.max_handshakes` (zero: `SERVER_DEFAULT_HANDSHAKES`, 128; negative: off) is how many TLS handshakes may be in progress, TCP and HTTP/3 together. One more TCP connection is closed as soon as it is accepted. A new HTTP/3 Initial is refused the same way. The slot is reserved at accept and released when the handshake finishes or fails, so established connections do not hold it. Cleartext is not counted. HTTP/3's own table (`LISTENER_CONNECTIONS`, 32 by default) still bounds it, so HTTP/3 alone stays under the default cap. **Hosts check:** a server that completes handshakes slowly will refuse a 129th handshake, TCP or HTTP/3, while 128 are still in progress; pass `max_handshakes = -1` for the old behaviour, under which HTTP/3 is back to its own table only. A fast handshake is unaffected.
 
 ### Accepted TCP sockets cap their send buffer
 

@@ -1,6 +1,7 @@
 package async
 
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:sync"
 @(require) import "core:sys/linux"
@@ -173,6 +174,13 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	testing.expect(t, !valid, "a port out of range")
 	testing.expect_value(t, resolved.max_connections_per_address, 0)
 	testing.expect_value(t, resolved.max_handshakes, SERVER_DEFAULT_HANDSHAKES)
+	testing.expect_value(t, resolved.memory_limit, i64(0))
+	_, valid = server_config_resolve(nil, {memory_limit = -1})
+	testing.expect(t, !valid, "a negative memory limit")
+	resolved, valid = server_config_resolve(nil, {memory_limit = 4096})
+	testing.expect(t, valid && resolved.memory_limit == 4096, "an explicit memory limit")
+	_, valid = server_config_resolve(nil, {http3 = {handshake_admit = server_test_handshake_admit}})
+	testing.expect(t, !valid, "the server sets the HTTP/3 handshake hook")
 	resolved, valid = server_config_resolve(nil, {max_handshakes = -1})
 	testing.expect(t, valid && resolved.max_handshakes == -1, "a negative handshake cap is off")
 	resolved, valid = server_config_resolve(nil, {max_handshakes = 4})
@@ -647,4 +655,188 @@ server_stream_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, yields, 0)
 	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+}
+
+// A non-nil value the configuration refuses. The server fills this hook itself.
+server_test_handshake_admit :: proc(_: rawptr) -> bool {
+	return false
+}
+
+// server_admit's connection allocation fails here, so a test can see whether
+// admit got as far as allocating one. A memory refusal returns before that.
+Server_Admit_Probe :: struct {
+	allocs: int,
+}
+
+server_admit_probe :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	_ = size
+	_ = alignment
+	_ = old_memory
+	_ = old_size
+	_ = loc
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		probe := cast(^Server_Admit_Probe)data
+		probe.allocs += 1
+		return nil, .Out_Of_Memory
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+// Creating a Stream counts its record and its two staging buffers, and
+// destroying it gives those bytes back.
+@(test)
+server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	source := Load_Source {
+		gauge   = &gauge,
+		backing = context.allocator,
+	}
+	allocator := load_allocator(&source)
+	staging := 4096
+	stream: Stream
+	stream._allocator = allocator
+	stream._config.staging_bytes = staging
+	error := stream_tls_new(&stream)
+	testing.expect_value(t, error.kind, .None)
+	want := i64(size_of(Stream_TLS) + 2 * staging)
+	testing.expect_value(t, sync.atomic_load(&gauge.bytes), want)
+	if stream._tls != nil {
+		stream_tls_free(stream._tls, allocator)
+	}
+	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
+}
+
+// memory_limit zero does not shed and does not refuse. At 95% an idle
+// connection is shed and a connection serving a request is not, and the
+// accept still proceeds. At 98% the socket is closed before a connection is
+// allocated and no handshake slot is taken.
+@(test)
+server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	probe: Server_Admit_Probe
+	s._allocator = {procedure = server_admit_probe, data = &probe}
+	s._max = 4
+	s._config.max_handshakes = 4
+	idle := new(Server_Connection)
+	defer free(idle)
+	busy := new(Server_Connection)
+	defer free(busy)
+	idle.phase = .Serve_H1
+	idle.h1._self = &idle.h1
+	idle.h1._phase = .Head
+	busy.phase = .Serve_H1
+	busy.active = true
+	busy.h1._self = &busy.h1
+	busy.h1._phase = .Request
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	append(&s._connections, idle)
+	append(&s._connections, busy)
+
+	// Off: a huge gauge neither sheds nor refuses. The probe then refuses the
+	// allocation, which is how the socket gets closed with no runtime.
+	sync.atomic_store(&s._gauge.bytes, i64(1 << 30))
+	s._config.memory_limit = 0
+	off, ok := server_accepted(t)
+	if !ok {
+		return
+	}
+	server_admit(s, off)
+	if server_socket_open(off) {
+		net.close(off)
+		testing.expect(t, false, "the probe closed the socket")
+	}
+	testing.expect_value(t, probe.allocs, 1)
+	testing.expect(t, !sync.atomic_load(&idle.h1._shutdown), "a zero limit shed an idle connection")
+	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a zero limit shed a connection serving a request")
+
+	// 95% of 10000 is 9500. Shed, and still try to serve the new socket.
+	probe.allocs = 0
+	s._config.memory_limit = 10_000
+	sync.atomic_store(&s._gauge.bytes, i64(9500))
+	shed, ok2 := server_accepted(t)
+	if !ok2 {
+		return
+	}
+	server_admit(s, shed)
+	if server_socket_open(shed) {
+		net.close(shed)
+		testing.expect(t, false, "the probe closed the socket at 95%")
+	}
+	testing.expect_value(t, probe.allocs, 1)
+	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 95%")
+	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed")
+
+	// 98% of 10000 is 9800. Close before allocating, and do not take a slot.
+	sync.atomic_store(&idle.h1._shutdown, false)
+	probe.allocs = 0
+	s._handshakes = 0
+	s._config.tls = Accept_TLS_Config{}
+	sync.atomic_store(&s._gauge.bytes, i64(9800))
+	stopped, ok3 := server_accepted(t)
+	if !ok3 {
+		return
+	}
+	server_admit(s, stopped)
+	if server_socket_open(stopped) {
+		net.close(stopped)
+		testing.expect(t, false, "a socket past 98% was closed")
+	}
+	testing.expect_value(t, probe.allocs, 0)
+	testing.expect_value(t, s._handshakes, 0)
+	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 98%")
+	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed at 98%")
+}
+
+// HTTP/3 handshakes share the cap. A full cap refuses without counting past
+// it. Releasing gives the slot back. The cap off does not count. At 98% the
+// Initial is refused and an idle connection is shed.
+@(test)
+server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._config.max_handshakes = 1
+	s._handshakes = 1
+	testing.expect(t, !server_h3_handshake_admit(s), "a handshake past the cap")
+	testing.expect_value(t, s._handshakes, 1)
+
+	s._handshakes = 0
+	testing.expect(t, server_h3_handshake_admit(s), "a handshake under the cap")
+	testing.expect_value(t, s._handshakes, 1)
+	server_h3_handshake_release(s)
+	testing.expect_value(t, s._handshakes, 0)
+
+	s._config.max_handshakes = -1
+	s._handshakes = 7
+	testing.expect(t, server_h3_handshake_admit(s), "the cap off admits")
+	testing.expect_value(t, s._handshakes, 7)
+	server_h3_handshake_release(s)
+	testing.expect_value(t, s._handshakes, 7)
+
+	idle := new(Server_Connection)
+	defer free(idle)
+	idle.phase = .Serve_H1
+	idle.h1._self = &idle.h1
+	idle.h1._phase = .Head
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	append(&s._connections, idle)
+	s._config.max_handshakes = 4
+	s._handshakes = 0
+	s._config.memory_limit = 10_000
+	sync.atomic_store(&s._gauge.bytes, i64(9800))
+	testing.expect(t, !server_h3_handshake_admit(s), "an Initial past 98%")
+	testing.expect_value(t, s._handshakes, 0)
+	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")
 }

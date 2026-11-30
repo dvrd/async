@@ -182,6 +182,13 @@ H3_Listener_Config :: struct {
 	// allocator. It must be usable from any worker. Zero is context.allocator
 	// at h3_listener_begin.
 	allocator:                   mem.Allocator,
+	// The unified server sets these and a Server_Config that set them is
+	// .Invalid_Config. Nil (a listener begun on its own) admits every new
+	// connection. When admit returns true, release runs once, at the end of
+	// the handshake or when the connection closes first.
+	handshake_admit:             proc(user: rawptr) -> bool,
+	handshake_release:           proc(user: rawptr),
+	handshake_user:              rawptr,
 }
 
 // One HTTP/3 listener. Never copy or move it after h3_listener_begin.
@@ -1113,6 +1120,9 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.qpack = config.qpack
 	live.ecn = config.ecn
 	live.enable_connect_protocol = config.enable_connect_protocol
+	live.handshake_admit = config.handshake_admit
+	live.handshake_release = config.handshake_release
+	live.handshake_user = config.handshake_user
 	if config.early != nil {
 		// Checked against the tickets as the listener will see it.
 		live.early_request_policy = h3_on_early

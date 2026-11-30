@@ -79,11 +79,20 @@ Server_Config :: struct {
 	// balancer sees one address for every client. max_connections still
 	// bounds them all.
 	max_connections_per_address: int,
-	// TLS handshakes in progress on TCP. One more is closed as soon as it is
-	// accepted. Zero is SERVER_DEFAULT_HANDSHAKES. Negative turns the cap off.
-	// Cleartext is not counted: it has no handshake. HTTP/3 keeps the
-	// listener's own table.
+	// TLS handshakes in progress. One more TCP connection is closed as soon as
+	// it is accepted, and a new HTTP/3 Initial is refused. Zero is
+	// SERVER_DEFAULT_HANDSHAKES. Negative turns the cap off. Cleartext is not
+	// counted: it has no handshake. An established connection does not hold a
+	// slot. HTTP/3's own table still bounds it.
 	max_handshakes:      int,
+	// Bytes the server may hold. The count is the uncharged gauge (TLS, Stream
+	// staging, an unmanaged HTTP/2 connection, HTTP/3) plus the root scope's
+	// used bytes when scope is managed; a managed connection's buffers are in
+	// that scope and are not counted again. Zero is off. Negative is
+	// .Invalid_Config. At 95% idle TCP connections are shed. At 98% a new TCP
+	// socket is closed and a new HTTP/3 Initial is refused. A request in
+	// progress is left to finish, and so is a handshake already under way.
+	memory_limit:        i64,
 	// The server's budget scope, the parent of every TCP connection's, and the
 	// limits of the child each connection opens under it (zero limits: the
 	// connection charges scope; docs/configs.md section 2). The HTTP/3
@@ -189,8 +198,13 @@ Server :: struct {
 	_connections: [dynamic]^Server_Connection,
 	_max:         int,
 	// TLS handshakes reserved at accept and released when the handshake
-	// finishes, fails, or the connection retires first. Under _mutex.
+	// finishes, fails, or the connection retires first. HTTP/3's unfinished
+	// handshakes share it. Under _mutex.
 	_handshakes:  int,
+	// Uncharged bytes. Atomic. Connections and the HTTP/3 listener add to it.
+	_gauge:       Load_Gauge,
+	// The HTTP/3 listener's counting allocator. A connection keeps its own.
+	_load:        Load_Source,
 	_accepted:    bool,
 	_retry:       Deadline,
 	// server_shutdown, from any thread: the deadline, then the flag.
@@ -260,6 +274,9 @@ Server_Connection :: struct {
 	peer:     net.Address,
 	// This connection holds one of the server's handshake slots.
 	handshake: bool,
+	// Counts the stream's and, when the scope is unmanaged, the HTTP/2
+	// facade's allocations. Points at the server's gauge.
+	_load:     Load_Source,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -380,6 +397,12 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 		if h3.allocator.procedure == nil {
 			h3.allocator = settings.allocator
 		}
+		// HTTP/3 has no scope, so every block the listener allocates is uncharged.
+		s._load = {gauge = &s._gauge, backing = h3.allocator}
+		h3.allocator = load_allocator(&s._load)
+		h3.handshake_admit = server_h3_handshake_admit
+		h3.handshake_release = server_h3_handshake_release
+		h3.handshake_user = s
 		if error := h3_listener_begin(&s._h3, task, h3, server_h3_handler, s); error.kind != .None {
 			server_release(s)
 			return error
@@ -1218,6 +1241,9 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if secure && result.tls.?.store == nil {
 		return result, false
 	}
+	if result.memory_limit < 0 {
+		return result, false
+	}
 	if result.backlog < 0 || result.backlog >= int(max(i32)) || result.max_connections < 0 || result.max_connections_per_address < 0 {
 		return result, false
 	}
@@ -1234,6 +1260,10 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 	if tls, configured := config.tls.?; configured && (tls.alpn != nil || tls.require_alpn) {
+		return result, false
+	}
+	// The server fills these so HTTP/3 shares the handshake cap and the memory limit.
+	if config.http3.handshake_admit != nil || config.http3.handshake_release != nil || config.http3.handshake_user != nil {
 		return result, false
 	}
 	if result.websocket {
@@ -1368,6 +1398,130 @@ server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
 	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
 }
 
+// Fractions of memory_limit. Envoy's overload lines, fixed so a host does not
+// gain two more knobs. A limit under 100 bytes rounds a line to zero, and any
+// held byte is then past it; a host sets a real ceiling.
+@(private)
+SERVER_LOAD_SHED :: 95
+@(private)
+SERVER_LOAD_STOP :: 98
+
+@(private)
+server_accounted_bytes :: proc(s: ^Server) -> i64 {
+	n := sync.atomic_load(&s._gauge.bytes)
+	if budget.managed(s._config.scope) {
+		view, error := budget.snapshot(s._config.scope)
+		if error == .None {
+			n += i64(view.used.bytes)
+		}
+	}
+
+	return n
+}
+
+@(private)
+server_load_reached :: proc(used, limit: i64, percent: int) -> bool {
+	if limit <= 0 || used <= 0 {
+		return false
+	}
+
+	return used >= limit / 100 * i64(percent)
+}
+
+// Idle: an HTTP/1.1 connection waiting for a request head with nothing
+// buffered, or an HTTP/2 connection with no stream. A handshake, a websocket
+// and a request in progress are left alone.
+@(private)
+server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
+	switch conn.phase {
+	case .Serve_H1:
+		h := &conn.h1
+		return h._self == h && h._phase == .Head && !conn.active && h._used == 0 && !sync.atomic_load(&h._shutdown)
+	case .Serve_H2:
+		h := &conn.h2
+		return h._self == h && !sync.atomic_load(&h._shutdown) && !h2_server_any_request(h)
+	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
+	}
+
+	return false
+}
+
+@(private)
+server_connection_shed :: proc(conn: ^Server_Connection) {
+	switch conn.phase {
+	case .Serve_H1:
+		h1_server_shutdown(&conn.h1, {})
+	case .Serve_H2:
+		h2_server_shutdown(&conn.h2, {})
+	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
+	}
+}
+
+// Closes idle connections so their counted buffers die with them. Under the
+// server mutex, as server_drain tells connections to finish: shutdown only
+// enqueues the connection task.
+@(private)
+server_shed_idle :: proc(s: ^Server) {
+	sync.lock(&s._mutex)
+	for conn in s._connections {
+		if server_connection_idle(conn) {
+			server_connection_shed(conn)
+		}
+	}
+	sync.unlock(&s._mutex)
+}
+
+// True when this connection may be accepted. A limit of zero accepts and
+// sheds nothing. At the shed line, idle connections are asked to finish; at
+// the stop line the caller refuses the newcomer as well.
+@(private)
+server_load_admit :: proc(s: ^Server) -> bool {
+	limit := s._config.memory_limit
+	if limit <= 0 {
+		return true
+	}
+	used := server_accounted_bytes(s)
+	if server_load_reached(used, limit, SERVER_LOAD_SHED) {
+		server_shed_idle(s)
+	}
+
+	return !server_load_reached(used, limit, SERVER_LOAD_STOP)
+}
+
+// HTTP/3 calls this before it allocates a new connection. False refuses the
+// Initial. A true return reserved a handshake slot when the cap is on, which
+// server_h3_handshake_release gives back.
+@(private)
+server_h3_handshake_admit :: proc(user: rawptr) -> bool {
+	s := cast(^Server)user
+	if s == nil || !server_load_admit(s) {
+		return false
+	}
+	cap := s._config.max_handshakes
+	if cap < 0 {
+		return true
+	}
+	sync.lock(&s._mutex)
+	defer sync.unlock(&s._mutex)
+	if s._handshakes >= cap {
+		return false
+	}
+	s._handshakes += 1
+
+	return true
+}
+
+@(private)
+server_h3_handshake_release :: proc(user: rawptr) {
+	s := cast(^Server)user
+	if s == nil || s._config.max_handshakes < 0 {
+		return
+	}
+	sync.lock(&s._mutex)
+	s._handshakes -= 1
+	sync.unlock(&s._mutex)
+}
+
 // Gives back one handshake slot reserved at accept. Safe to call again.
 @(private)
 server_handshake_release :: proc(conn: ^Server_Connection) {
@@ -1397,6 +1551,13 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 			return
 		}
 		peer = endpoint.address
+	}
+	// Before a handshake slot is reserved: shutting an idle connection down
+	// does not free its buffers until its task runs, so a server already at
+	// the stop line still refuses this socket.
+	if !server_load_admit(s) {
+		net.close(socket)
+		return
 	}
 	_, secure := s._config.tls.?
 	cap := s._config.max_handshakes
@@ -1569,9 +1730,14 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 	for {
 		switch conn.phase {
 		case .Begin:
+			conn._load = {gauge = &s._gauge, backing = s._allocator}
 			if options, secure := s._config.tls.?; secure {
 				options.alpn = s._alpn[:s._alpn_count]
 				options.require_alpn = .HTTP1 not_in s._config.protocols
+				if options.stream.allocator.procedure != nil {
+					conn._load.backing = options.stream.allocator
+				}
+				options.stream.allocator = load_allocator(&conn._load)
 				if error := accept_tls_begin(&conn.stream, &conn.task, conn.socket, options); error.kind != .None {
 					_ = close(conn.socket)
 					conn.phase = .Finished
@@ -1580,7 +1746,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 				conn.phase = .Handshake
 				continue
 			}
-			if error := accept_tcp(&conn.stream, &conn.task, conn.socket, {allocator = s._allocator}); error.kind != .None {
+			if error := accept_tcp(&conn.stream, &conn.task, conn.socket, {allocator = load_allocator(&conn._load)}); error.kind != .None {
 				_ = close(conn.socket)
 				conn.phase = .Finished
 				return .Done
@@ -1713,8 +1879,18 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	config := s._config.http2
 	config.scope = s._config.scope
 	config.connection_limits = s._config.connection_limits
-	if config.allocator.procedure == nil {
-		config.allocator = s._allocator
+	backing := config.allocator
+	if backing.procedure == nil {
+		backing = s._allocator
+	}
+	// A managed scope already counts these bytes in used.bytes. Counting them
+	// on the gauge as well would shed on one connection twice.
+	if budget.managed(s._config.scope) {
+		config.allocator = backing
+	} else {
+		conn._load.gauge = &s._gauge
+		conn._load.backing = backing
+		config.allocator = load_allocator(&conn._load)
 	}
 	if h2_server_begin(&conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn).kind != .None {
 		return false

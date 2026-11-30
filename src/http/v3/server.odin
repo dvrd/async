@@ -202,6 +202,14 @@ Live_Config :: struct {
 	// off. unproductive_refill is at most MAX_UNPRODUCTIVE_REFILL.
 	unproductive_frames:     int,
 	unproductive_refill:     int,
+	// Nil admits every new connection and releases nothing. The unified server
+	// sets these so an unfinished handshake shares its handshake cap and a
+	// server past its memory limit refuses the Initial. When admit returns
+	// true, release is called once: the handshake completed, or the connection
+	// was closed first.
+	handshake_admit:         proc(user: rawptr) -> bool,
+	handshake_release:       proc(user: rawptr),
+	handshake_user:          rawptr,
 }
 
 // The minimum-progress rule for responses (Live_Config.response_min_rate,
@@ -449,6 +457,9 @@ Live :: struct {
 	have_app:                                                  bool,
 	await_finished:                                            bool,
 	complete:                                                  bool,
+	// handshake_admit returned true for this connection and release has not
+	// run. Established connections do not keep it.
+	handshake_held:                                            bool,
 	validated:                                                 bool,
 	hs_ready:                                                  bool,
 	tls_ready:                                                 bool,
@@ -571,10 +582,22 @@ die_num :: proc(state: ^Live, label: string, value: u64) {
 	state.dead = true
 }
 
+// Gives back the handshake reservation, once. Safe to call again.
+live_handshake_release :: proc(state: ^Live) {
+	if state == nil || !state.handshake_held {
+		return
+	}
+	state.handshake_held = false
+	if release := state.config.handshake_release; release != nil {
+		release(state.config.handshake_user)
+	}
+}
+
 live_close :: proc(state: ^Live) {
 	if state == nil {
 		return
 	}
+	live_handshake_release(state)
 
 	if state.have_socket {
 		net.close(state.socket)
@@ -1460,6 +1483,8 @@ live_drain :: proc(state: ^Live) -> bool {
 		case .Complete:
 			state.peer_identity = tls.server_handshake_peer_identity(&state.owner)
 			state.complete = true
+			// The handshake is over. The slot is for handshakes in progress.
+			live_handshake_release(state)
 			state.hs.handshake_complete = true
 			state.hs.peer_authenticated = true
 			state.hs.have_one_rtt = true
@@ -2920,6 +2945,32 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 	return time.Duration(max(earliest - now, 0)) * time.Millisecond, true, write
 }
 
+// True when a new connection may be allocated. Nil admit allows it and
+// reserves nothing. A proc that returns true has reserved; the caller sets
+// the Live's handshake_held so release runs once.
+listener_may_admit :: proc(s: ^Listener, reserved: ^bool) -> bool {
+	admit := s.config.handshake_admit
+	if admit == nil {
+		return true
+	}
+	if !admit(s.config.handshake_user) {
+		return false
+	}
+	reserved^ = true
+
+	return true
+}
+
+// The allocation failed before a Live existed to carry the reservation.
+listener_release_reservation :: proc(s: ^Listener, reserved: bool) {
+	if !reserved {
+		return
+	}
+	if release := s.config.handshake_release; release != nil {
+		release(s.config.handshake_user)
+	}
+}
+
 listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, attempted: bool) {
 	if s == nil || !s.have_socket {
 		return false, false, false
@@ -3095,13 +3146,24 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						listener_refuse(s, packet[:n], from, metadata, admission)
 					}
 
+					reserved := false
+
+					if index >= 0 && !listener_may_admit(s, &reserved) {
+						if admission.validated {
+							listener_refuse(s, packet[:n], from, metadata, admission)
+						}
+						index = -1
+					}
+
 					if index >= 0 {
 						attempted = true
 						p, allocation := new(Live)
 
 						if allocation != nil {
+							listener_release_reservation(s, reserved)
 							index = -1
 						} else {
+							p.handshake_held = reserved
 							p.config = s.config
 							p.config.endpoint.port = 0
 

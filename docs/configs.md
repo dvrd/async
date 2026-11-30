@@ -196,6 +196,7 @@ Checked in code at b20905e. "Reject" means R9: the parent's begin returns
 | `Server_Config` | `http2.connection_limits` (new, section 2) | - | **reject** | as `http1.connection_limits`; the server passes `scope` and `connection_limits` to both facades |
 | `Server_Config` | `http1.request_limits`, `http2.request_limits` | passed through (H1); `stream_limits` passed through (H2) | **pass through** | per-protocol choice, no conflict |
 | `Server_Config` | `http3.endpoint` | overwritten from `endpoint.address` and `quic_port` (server.odin:335) | **reject** | `quic_port` is the field; a second endpoint would disagree with `server_quic_port` |
+| `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, and a new Initial is refused at `memory_limit`; a host leaves them zero. A listener begun on its own may set them |
 | `Server_Config` | `http3.credentials` | nil takes `tls.store` (server.odin:336-338) | **derived default** | a separate QUIC certificate is legitimate; "Zero is `tls.store`." |
 | `Server_Config` | `http2.allocator`, `http3.allocator`, `http1.allocator` (new, section 6) | nil takes `allocator` (server.odin:1409, 339) | **derived default** | "Zero is `Server_Config.allocator`." |
 | `Server_Config` | `tls.alpn` | overwritten from `protocols` (server.odin:1273) | **reject** | the server chooses the facade from the negotiated ALPN (`server_choose`); a caller's list could negotiate a protocol nothing serves |
