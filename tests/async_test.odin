@@ -11,10 +11,8 @@ import http_api "http"
 import exchange_api "http/exchange"
 import http2_api "http/v2"
 import http3_api "http/v3"
-import offload_api "offload"
 import owned_api "owned"
 import quic_api "quic"
-import signal_api "signal"
 import step_api "compress/step"
 import websocket_api "websocket"
 
@@ -148,30 +146,30 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	_ = owned_api.move == owned_move
 	_ = owned_api.take_dynamic == owned_take_dynamic
 
-	s: signal_api.Signal = Signal{}
+	s: Signal = Signal{}
 	testing.expect(t, !signal_wake(s))
-	_ = signal_api.create == signal_create
-	_ = signal_api.detach == signal_detach
-	_ = signal_api.release == signal_release
-	_ = signal_api.retain == signal_retain
+	_ = signal_create == signal_create
+	_ = signal_detach == signal_detach
+	_ = signal_release == signal_release
+	_ = signal_retain == signal_retain
 
-	pool: ^offload_api.Pool = (^Offload_Pool)(nil)
-	handle: offload_api.Handle = Offload_Handle{}
-	work: offload_api.Work = Offload_Work{}
-	notice: offload_api.Notification = Offload_Notification{}
-	context_view: offload_api.Work_Context = Offload_Work_Context{}
-	offload_failure: offload_api.Error = Offload_Error.None
+	pool: ^Offload_Pool = (^Offload_Pool)(nil)
+	handle: Offload_Handle = Offload_Handle{}
+	work: Offload_Work = Offload_Work{}
+	notice: Offload_Notification = Offload_Notification{}
+	context_view: Offload_Work_Context = Offload_Work_Context{}
+	offload_failure: Offload_Error = Offload_Error.None
 	_, _, _, _, _ = handle, work, notice, context_view, offload_failure
 	testing.expect(t, pool == nil)
-	_ = offload_api.cancel == offload_cancel
-	_ = offload_api.cancelled == offload_cancelled
-	_ = offload_api.init == offload_init
-	_ = offload_api.shutdown == offload_shutdown
-	_ = offload_api.join == offload_join
-	_ = offload_api.destroy == offload_destroy
-	_ = offload_api.poll == offload_poll
-	_ = offload_api.release == offload_release
-	_ = offload_api.submit_scoped == offload_submit_scoped
+	_ = offload_cancel == offload_cancel
+	_ = offload_cancelled == offload_cancelled
+	_ = offload_init == offload_init
+	_ = offload_shutdown == offload_shutdown
+	_ = offload_join == offload_join
+	_ = offload_destroy == offload_destroy
+	_ = offload_poll == offload_poll
+	_ = offload_release == offload_release
+	_ = offload_submit_scoped == offload_submit_scoped
 }
 
 // The HTTP names a handler or a client caller needs alias the http and

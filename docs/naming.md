@@ -11,8 +11,9 @@ use, so one protocol's lifecycle reads like the next one's.
 Scope: the procs and types declared in `src/*.odin`, and the root aliases of
 key material whose lifecycle matches theirs (`server_ticket_keys_*`,
 `quic_*`). The runtime aliases (`init`, `close`, `close_stream`, `shutdown`,
-`destroy`, `cancel`, ...) and the `budget_*`, `scope_tree_*`, `offload_*`,
-`signal_*`, `owned_*` and `exchange_*` aliases keep their capsule's verb, with
+`destroy`, `cancel`, ...) and the `budget_*`, `scope_tree_*`, `owned_*` and
+`exchange_*` aliases keep their capsule's verb, as do `signal_*` and
+`offload_*`, which were capsules until they moved into the root, with
 the prefix of `src/async.odin`. Capsule names never change.
 
 ## 1. Rules

@@ -18,8 +18,6 @@ package async
 
 import "base:intrinsics"
 import "base:runtime"
-import offload_api "offload"
-import signal_api "signal"
 
 // Shared by a Deferred and its producers; the last of them frees it.
 @(private)
@@ -57,7 +55,7 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	if allocation != nil || state == nil {
 		return {kind = .Allocation_Failed, allocation_cause = allocation}
 	}
-	s, created := signal_api.create(r, task)
+	s, created := signal_create(r, task)
 	if !created {
 		// Its arguments were checked above: what is left is its allocation.
 		free(state, runtime.heap_allocator())
@@ -78,7 +76,7 @@ deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 	if d == nil || d._state == nil {
 		return {}, {kind = .Not_Initialized}
 	}
-	retained, ok := signal_api.retain(d._signal)
+	retained, ok := signal_retain(d._signal)
 	if !ok {
 		return {}, {kind = .Not_Initialized}
 	}
@@ -97,7 +95,7 @@ deferred_producer_complete :: proc(p: ^Deferred_Producer) -> bool {
 	if _, first := intrinsics.atomic_compare_exchange_strong(&p._state.completed, false, true); !first {
 		return false
 	}
-	_ = signal_api.wake(p._signal)
+	_ = signal_wake(p._signal)
 	return true
 }
 
@@ -107,7 +105,7 @@ deferred_producer_release :: proc(p: ^Deferred_Producer) {
 		return
 	}
 	state := p._state
-	signal_api.release(&p._signal)
+	signal_release(&p._signal)
 	p^ = {}
 	deferred_state_release(state)
 }
@@ -132,8 +130,8 @@ deferred_destroy :: proc(d: ^Deferred) {
 		return
 	}
 	state := d._state
-	signal_api.detach(d._signal)
-	signal_api.release(&d._signal)
+	signal_detach(d._signal)
+	signal_release(&d._signal)
 	d^ = {}
 	deferred_state_release(state)
 }
@@ -169,12 +167,12 @@ offload_submit_deferred :: proc(
 		return {}, .Allocation_Failed
 	}
 	box^ = producer
-	notification := offload_api.Notification {
+	notification := Offload_Notification {
 		data = box,
 		wake = deferred_notification_wake,
 		drop = deferred_notification_drop,
 	}
-	handle, error := offload_api.submit_scoped(
+	handle, error := offload_submit_scoped(
 		p,
 		work,
 		&notification,

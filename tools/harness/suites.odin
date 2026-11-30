@@ -16,7 +16,7 @@ SUITE_TIMEOUT :: 300 * time.Second
 
 // Only the runtime packages own suites; the harness and load107 metrics
 // tests have their own tasks.
-SUITE_OWNERS :: [?]string{"", "runtime", "connection", "offload", "signal"}
+SUITE_OWNERS :: [?]string{"", "runtime", "connection"}
 
 // Module packages keep the test layout they were written with: unit tests
 // grouped by topic in tests/<package>/, not one file for each source file.
@@ -66,12 +66,10 @@ LAYERS :: [?]Layer {
 	{"compress/brotli", 1},
 	{"connection", 1},
 	{"http/v1", 1},
-	{"signal", 1},
 	{"tls/credentials/store", 1},
 	{"websocket", 1},
 	{"http/exchange", 1},
 	{"http/v2", 1},
-	{"offload", 1},
 	{"tls", 2},
 	{"quic", 3},
 	{"quic/harness", 4},

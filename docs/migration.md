@@ -6,6 +6,19 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The signal and offload packages are part of the root
+
+`shared:async/signal` and `shared:async/offload` were packages that only the root used. They are now `src/signal.odin` and `src/offload.odin` in the root package, so the two import paths are gone. Every public name is kept, under the root's prefix; the root already re-exported most of them. Before, a few offload names were reachable only through the package: they are now root names too.
+
+| Old (package name) | New (root name) |
+| --- | --- |
+| `signal.Signal`, `create`, `retain`, `wake`, `detach`, `release` | `Signal`, `signal_create`, `signal_retain`, `signal_wake`, `signal_detach`, `signal_release` |
+| `offload.Pool`, `Config`, `Work`, `Work_Context`, `Notification`, `Handle`, `View`, `Stats`, `Error`, `Outcome` | `Offload_Pool`, `Offload_Config`, `Offload_Work`, `Offload_Work_Context`, `Offload_Notification`, `Offload_Handle`, `Offload_View`, `Offload_Stats`, `Offload_Error`, `Offload_Outcome` |
+| `offload.init`, `init_scoped`, `submit`, `submit_scoped`, `poll`, `cancel`, `cancelled`, `release`, `resources`, `stats`, `shutdown`, `join`, `destroy` | `offload_init`, `offload_init_scoped`, `offload_submit`, `offload_submit_scoped`, `offload_poll`, `offload_cancel`, `offload_cancelled`, `offload_release`, `offload_resources`, `offload_stats`, `offload_shutdown`, `offload_join`, `offload_destroy` |
+| `offload.MAX_WORKERS`, `MAX_CAPACITY` | `OFFLOAD_MAX_WORKERS`, `OFFLOAD_MAX_CAPACITY` |
+
+**Hosts check**: replace `import "shared:async/signal"` and `import "shared:async/offload"` with `shared:async` and the names above. Saba's core/server, offload and upstream code and surf's async layer import them today (see the `shared:async/signal` and `shared:async/offload` rows further down). `owned` stays a package: the `http/v2` and `http/exchange` capsules build on it, and a capsule cannot import the root.
+
 ### One prefix per handle
 
 The rest of plan 035's prefix rule (`docs/naming.md`): a proc's prefix names the handle it takes first, and a type is named for what its procs call it. A sweep of the public procs found the names below; `docs/naming.md` section 1 states the rule behind every other first parameter. Nothing is kept under its old name, and the signatures do not change.

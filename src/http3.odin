@@ -35,7 +35,6 @@ import "core:time"
 import http "http"
 import exchange "http/exchange"
 import http3 "http/v3"
-import signal_api "signal"
 
 // A request of one H3_Listener. QUIC stream ids repeat across connections, so
 // it names the listener's record of the request, checked by generation: a
@@ -365,7 +364,7 @@ h3_listener_begin :: proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Conf
 		return adopt_error
 	}
 	created: bool
-	l._signal, created = signal_api.create(l._runtime, task)
+	l._signal, created = signal_create(l._runtime, task)
 	if !created {
 		http3.listener_close(&l._live)
 		_ = close(adopted)
@@ -534,7 +533,7 @@ h3_listener_wake :: proc(l: ^H3_Listener) {
 		return
 	}
 	intrinsics.atomic_store_explicit(&l._wake, true, .Relaxed)
-	_ = signal_api.wake(l._signal)
+	_ = signal_wake(l._signal)
 }
 
 // Stops the listener from any thread: it takes no new request (each
@@ -623,8 +622,8 @@ h3_listener_destroy :: proc(l: ^H3_Listener) {
 	delete(l._records)
 	delete(l._handlers)
 	if l._signal != {} {
-		signal_api.detach(l._signal)
-		signal_api.release(&l._signal)
+		signal_detach(l._signal)
+		signal_release(&l._signal)
 	}
 	any_thread_zero(l, offset_of(H3_Listener, _gate))
 }

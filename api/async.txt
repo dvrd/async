@@ -159,12 +159,18 @@ Http_Request	alias	http_api.Request
 Http_Response_Head	alias	http_api.Response_Head
 Http_Status	alias	http_api.HTTP_Status
 Http_URL	alias	http_api.URL
-Offload_Error	alias	offload_api.Error
-Offload_Handle	alias	offload_api.Handle
-Offload_Notification	alias	offload_api.Notification
-Offload_Pool	alias	offload_api.Pool
-Offload_Work	alias	offload_api.Work
-Offload_Work_Context	alias	offload_api.Work_Context
+OFFLOAD_MAX_CAPACITY	const	65_536
+OFFLOAD_MAX_WORKERS	const	64
+Offload_Config	struct	struct
+Offload_Error	enum	enum
+Offload_Handle	struct	struct
+Offload_Notification	struct	struct
+Offload_Outcome	enum	enum
+Offload_Pool	struct	struct
+Offload_Stats	struct	struct
+Offload_View	struct	struct
+Offload_Work	struct	struct
+Offload_Work_Context	struct	struct
 Owned_Chunk	alias	owned_api.Chunk
 Owned_Error	alias	owned_api.Error
 Peer_Identity	alias	tls_api.Peer_Identity
@@ -193,7 +199,7 @@ Server_Ticket_Config	alias	tls_api.Server_Ticket_Config
 Server_Ticket_Keys	alias	tls_api.Server_Ticket_Keys
 Session	alias	tls_api.Session
 Session_Cache	alias	tls_api.Session_Cache
-Signal	alias	signal_api.Signal
+Signal	struct	struct
 Socket	alias	rt.Socket
 Stream	struct	struct
 Stream_Config	struct	struct
@@ -486,16 +492,20 @@ init	alias	rt.init
 is_current_task	alias	rt.is_current_task
 join	alias	rt.join
 listen	alias	rt.listen
-offload_cancel	alias	offload_api.cancel
-offload_cancelled	alias	offload_api.cancelled
-offload_destroy	alias	offload_api.destroy
-offload_init	alias	offload_api.init
-offload_join	alias	offload_api.join
-offload_poll	alias	offload_api.poll
-offload_release	alias	offload_api.release
-offload_shutdown	alias	offload_api.shutdown
+offload_cancel	proc	proc(handle: Offload_Handle) -> Offload_Error
+offload_cancelled	proc	proc(ctx: Offload_Work_Context) -> bool
+offload_destroy	proc	proc(p: ^Offload_Pool) -> Offload_Error
+offload_init	proc	proc(p: ^Offload_Pool, config: Offload_Config) -> Offload_Error
+offload_init_scoped	proc	proc(p: ^Offload_Pool, config: Offload_Config, resources: budget.Scope) -> Offload_Error
+offload_join	proc	proc(p: ^Offload_Pool) -> Offload_Error
+offload_poll	proc	proc(handle: Offload_Handle) -> (Offload_View, Offload_Error)
+offload_release	proc	proc(handle: ^Offload_Handle) -> Offload_Error
+offload_resources	proc	proc(ctx: Offload_Work_Context) -> Budget_Scope
+offload_shutdown	proc	proc(p: ^Offload_Pool)
+offload_stats	proc	proc(p: ^Offload_Pool) -> Offload_Stats
+offload_submit	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Offload_Error)
 offload_submit_deferred	proc	proc(
-offload_submit_scoped	alias	offload_api.submit_scoped
+offload_submit_scoped	proc	proc(
 owned_allocate	alias	owned_api.allocate
 owned_copy_bounded	alias	owned_api.copy_bounded
 owned_destroy	alias	owned_api.destroy
@@ -571,11 +581,11 @@ server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
 set_close_on_exec	alias	rt.set_close_on_exec
 shutdown	alias	rt.shutdown
-signal_create	alias	signal_api.create
-signal_detach	alias	signal_api.detach
-signal_release	alias	signal_api.release
-signal_retain	alias	signal_api.retain
-signal_wake	alias	signal_api.wake
+signal_create	proc	proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task) -> (Signal, bool)
+signal_detach	proc	proc(source: Signal)
+signal_release	proc	proc(owner: ^Signal)
+signal_retain	proc	proc(source: Signal) -> (Signal, bool)
+signal_wake	proc	proc(source: Signal) -> bool
 sleep_until	alias	rt.sleep_until
 sleep_until_earlier	alias	rt.sleep_until_earlier
 spawn	alias	rt.spawn

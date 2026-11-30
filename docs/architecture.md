@@ -7,7 +7,7 @@ Each other directory of Odin source files under `src/` is a capsule. A capsule m
 | Layer | Packages |
 | --- | --- |
 | 0 | `budget`, `compress/step`, `http`, `http/hpack`, `owned`, `tls/credentials`, `quic/ecn`, `quic/idle`, `quic/sim`, `runtime` |
-| 1 | `compress/brotli`, `connection`, `http/exchange`, `http/v1`, `http/v2`, `offload`, `signal`, `tls/credentials/store`, `websocket` |
+| 1 | `compress/brotli`, `connection`, `http/exchange`, `http/v1`, `http/v2`, `tls/credentials/store`, `websocket` |
 | 2 | `tls` |
 | 3 | `quic` |
 | 4 | `quic/harness` |
@@ -47,8 +47,8 @@ The TLS capsule's blocking `dial_until` is the same dial for blocking callers: o
 | Facade | Composes | Driven by |
 | --- | --- | --- |
 | `H1_Server`, `H1_Exchange` (`http1_server.odin`, `http1_client.odin`) | `http/v1`, `http/exchange`, `budget` over a `Stream` | the connection's task |
-| `H2_Server`, `H2_Client` on the shared `H2_Driver` (`http2_server.odin`, `http2_client.odin`) | `http/v2`, `http/hpack`, `http/exchange`, `owned`, `signal` over a `Stream` | the connection's task |
-| `H3_Listener`, `H3_Pool` with `H3_Exchange` and the tunnels (`http3.odin`, `http3_client.odin`) | `http/v3`, `quic`, `http/exchange`, `signal` over the capsule's UDP sockets, watched with `wait_datagram` | the listener's task; each exchange's task |
+| `H2_Server`, `H2_Client` on the shared `H2_Driver` (`http2_server.odin`, `http2_client.odin`) | `http/v2`, `http/hpack`, `http/exchange`, `owned`, and the root's `Signal` (`signal.odin`), over a `Stream` | the connection's task |
+| `H3_Listener`, `H3_Pool` with `H3_Exchange` and the tunnels (`http3.odin`, `http3_client.odin`) | `http/v3`, `quic`, `http/exchange` and the root's `Signal`, over the capsule's UDP sockets, watched with `wait_datagram` | the listener's task; each exchange's task |
 | `WS_Session` (`websocket.odin`) | the `websocket` capsule's codec over a Stream after a 101 (`H1_Upgrade`), an `H2_Tunnel` or an HTTP/3 tunnel; `ws_accept_h1/h2/h3`, `ws_dial_*`, `ws_connect_h2/h3` | the Stream's task, or the connection or listener that owns the tunnel |
 | `Server` (`server.odin`) | a TCP listener with a task per connection, ALPN to `H1_Server` or `H2_Server`, an optional `H3_Listener` on the accept task, one `Handler` over `Server_Request`/`Server_Response`, and `ws_accept` onto `WS_Session` for any of the three (an HTTP/1.1 connection steps the session after the 101) | the accept task and the connection tasks |
 | `Client` (`client.odin`) | one origin's `H1_Exchange` connections and `H2_Client`, dialed with ALPN, and `H3_Exchange`s on a shared `H3_Pool` with surf's fallback to TCP; `Client_Exchange` over all three | the client's task |

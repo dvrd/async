@@ -2,7 +2,6 @@ package async
 
 import "base:intrinsics"
 import "core:testing"
-import offload_api "offload"
 
 @(private = "file")
 noop_resume :: proc(_: rawptr) -> Resume_Result {
@@ -120,7 +119,7 @@ offload_submit_deferred_rejection_keeps_both_owners :: proc(t: ^testing.T) {
 
 	// A deadline already past is refused by the pool as expired.
 	p: Offload_Pool
-	testing.expect(t, offload_api.init(&p, {workers = 1, capacity = 1}) == .None)
+	testing.expect(t, offload_init(&p, {workers = 1, capacity = 1}) == .None)
 	defer {
 		offload_shutdown(&p)
 		testing.expect(t, offload_join(&p) == .None)

@@ -10,7 +10,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import exchange "http/exchange"
-import signal_api "signal"
 
 // The send buffer getsockopt reports. Linux doubles SO_SNDBUF and may clamp
 // it (net.core.wmem_max), so the cap is compared with a socket that asked for
@@ -871,7 +870,7 @@ server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
 	s._self, s._allocator = s, context.allocator
 	s._connections = make([dynamic]^Server_Connection, context.allocator)
 	created: bool
-	s._signal, created = signal_api.create(&p.r, &p.task)
+	s._signal, created = signal_create(&p.r, &p.task)
 	testing.expect(t, created)
 
 	// The shutdown's caller, between its flag and its wake.

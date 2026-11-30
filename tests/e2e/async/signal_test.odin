@@ -1,6 +1,5 @@
-package signal_test
+package async_e2e
 
-import signal "shared:async/signal"
 import async "shared:async"
 import "base:intrinsics"
 import rt "base:runtime"
@@ -11,11 +10,11 @@ import "core:time"
 
 Owner :: struct {
 	task:     async.Task,
-	signal:   signal.Signal,
+	signal:   async.Signal,
 	finished: ^sync.Sema,
 }
 Producer :: struct {
-	signal: signal.Signal,
+	signal: async.Signal,
 	stop:   bool,
 	wakes:  int,
 }
@@ -24,15 +23,15 @@ resume :: proc(_: rawptr) -> async.Resume_Result {
 }
 finish :: proc(p: rawptr) {
 	owner := cast(^Owner)p
-	signal.detach(owner.signal)
-	signal.release(&owner.signal)
+	async.signal_detach(owner.signal)
+	async.signal_release(&owner.signal)
 	finished := owner.finished
 	free(owner, rt.heap_allocator())
 	sync.post(finished)
 }
 produce :: proc(p: ^Producer) {
 	for !intrinsics.atomic_load(&p.stop) {
-		_ = signal.wake(p.signal)
+		_ = async.signal_wake(p.signal)
 		intrinsics.atomic_add(&p.wakes, 1)
 		thread.yield()
 	}
@@ -55,11 +54,11 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 		}
 
 		assert(async.spawn(runtime, &owner.task).kind == .None)
-		s, ok := signal.create(runtime, &owner.task)
+		s, ok := async.signal_create(runtime, &owner.task)
 		assert(ok)
 		owner.signal = s
 		producer: Producer
-		producer.signal, ok = signal.retain(s)
+		producer.signal, ok = async.signal_retain(s)
 		assert(ok)
 		worker := thread.create_and_start_with_poly_data(&producer, produce)
 		assert(worker != nil)
@@ -76,17 +75,17 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 		free(runtime, rt.heap_allocator())
 		// Producer is still running after both allocations are truly freed.
 		for _ in 0 ..< 32 {
-			testing.expect(t, !signal.wake(producer.signal))
+			testing.expect(t, !async.signal_wake(producer.signal))
 		}
 		intrinsics.atomic_store(&producer.stop, true)
 		thread.join(worker)
 		thread.destroy(worker)
-		signal.release(&producer.signal)
+		async.signal_release(&producer.signal)
 	}
 }
 
 Suspending :: struct {
-	signal: signal.Signal,
+	signal: async.Signal,
 	calls:  int,
 }
 suspend_after_wake :: proc(p: rawptr) -> async.Resume_Result {
@@ -94,7 +93,7 @@ suspend_after_wake :: proc(p: rawptr) -> async.Resume_Result {
 	owner.calls += 1
 
 	if owner.calls == 1 {
-		assert(signal.wake(owner.signal))
+		assert(async.signal_wake(owner.signal))
 		return .Waiting
 	}
 
@@ -114,17 +113,17 @@ wake_before_waiting_is_coalesced_without_losing_delivery :: proc(t: ^testing.T) 
 	}
 
 	assert(async.spawn(&runtime, &task).kind == .None)
-	s, ok := signal.create(&runtime, &task)
+	s, ok := async.signal_create(&runtime, &task)
 	assert(ok)
 	owner.signal = s
 	assert(async.start(&runtime).kind == .None)
 	assert(async.wait_idle(&runtime).kind == .None)
 	testing.expect_value(t, owner.calls, 2)
-	signal.detach(s)
-	signal.detach(s)
-	testing.expect(t, !signal.wake(s))
+	async.signal_detach(s)
+	async.signal_detach(s)
+	testing.expect(t, !async.signal_wake(s))
 	assert(async.destroy(&runtime).kind == .None)
-	signal.release(&s)
-	signal.release(&s)
-	testing.expect(t, !signal.wake(s))
+	async.signal_release(&s)
+	async.signal_release(&s)
+	testing.expect(t, !async.signal_wake(s))
 }

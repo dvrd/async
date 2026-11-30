@@ -31,7 +31,7 @@ Keep worktrees outside the repository directory: the test harness stages a copy 
 
 In the worktree:
 
-1. Make the change. Every behavior change needs a test. In the runtime packages (the root package `src/*.odin`, `runtime`, `connection`, `offload`, `signal`) each source file has exactly one unit test file (`tests/<source>_test.odin` for the root, `tests/<package>/<source>_test.odin` otherwise). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
+1. Make the change. Every behavior change needs a test. In the runtime packages (the root package `src/*.odin`, `runtime`, `connection`) each source file has exactly one unit test file (`tests/<source>_test.odin` for the root, `tests/<package>/<source>_test.odin` otherwise). Module packages group their unit tests by topic in `tests/<module>/`. Tests over the public interface go in `tests/e2e/<suite>/`.
 2. Run `task test` and read the result. A test that fails only sometimes is a finding: reproduce it on an untouched `develop` before deciding whether your change caused it.
 3. Commit with a conventional subject, because the subjects choose the next version (see the table in step 3). Explain why in the body.
 

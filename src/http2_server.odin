@@ -32,7 +32,6 @@ import exchange "http/exchange"
 import hpack "http/hpack"
 import http2 "http/v2"
 import owned "owned"
-import signal_api "signal"
 
 // The limits h2_server_begin uses when H2_Server_Config.limits is nil, from
 // Saba's h2_make_limits (core/http2.odin:19-84). Where they differ from
@@ -527,7 +526,7 @@ h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 		intrinsics.atomic_store_explicit(&s._shutdown_epoch, deadline.epoch, .Relaxed)
 		intrinsics.atomic_store_explicit(&s._shutdown, true, .Release)
 	}
-	_ = signal_api.wake(s._driver.signal)
+	_ = signal_wake(s._driver.signal)
 }
 
 // The connection's counters. Safe from any thread: h2_server_destroy waits
@@ -1094,7 +1093,7 @@ H2_Driver :: struct {
 	allocator:                                  mem.Allocator,
 	limits:                                     H2_Limits,
 	hooks:                                      H2_Driver_Hooks,
-	signal:                                     signal_api.Signal,
+	signal:                                     Signal,
 	ingress:                                    []u8,
 	ingress_len:                                int,
 	// Scratch for one field section: the engine copies it before returning.
@@ -1265,7 +1264,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 	}
 	d.engine_ready = true
 	ok: bool
-	d.signal, ok = signal_api.create(d.runtime, task)
+	d.signal, ok = signal_create(d.runtime, task)
 	if !ok {
 		_ = http2.connection_destroy(&d.engine)
 		h2_driver_free(d)
@@ -1304,8 +1303,8 @@ h2_driver_destroy :: proc(d: ^H2_Driver) {
 		d.engine_ready = false
 	}
 	if d.signal != {} {
-		signal_api.detach(d.signal)
-		signal_api.release(&d.signal)
+		signal_detach(d.signal)
+		signal_release(&d.signal)
 	}
 	h2_driver_free(d)
 }

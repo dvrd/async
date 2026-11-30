@@ -21,8 +21,6 @@ import tls_api "tls"
 import credential_store "tls/credentials/store"
 import "budget"
 import owned_api "owned"
-import signal_api "signal"
-import offload_api "offload"
 import http_api "http"
 import exchange_api "http/exchange"
 import http2_api "http/v2"
@@ -222,35 +220,6 @@ owned_destroy :: owned_api.destroy
 owned_move :: owned_api.move
 owned_take_dynamic :: owned_api.take_dynamic
 owned_valid :: owned_api.valid
-
-// ---- signal (shared:async/signal) ----
-
-// signal/signal.odin
-Signal :: signal_api.Signal
-signal_create :: signal_api.create
-signal_detach :: signal_api.detach
-signal_release :: signal_api.release
-signal_retain :: signal_api.retain
-signal_wake :: signal_api.wake
-
-// ---- offload (shared:async/offload) ----
-
-// offload/pool.odin
-Offload_Error :: offload_api.Error
-Offload_Handle :: offload_api.Handle
-Offload_Notification :: offload_api.Notification
-Offload_Pool :: offload_api.Pool
-Offload_Work :: offload_api.Work
-Offload_Work_Context :: offload_api.Work_Context
-offload_cancel :: offload_api.cancel
-offload_cancelled :: offload_api.cancelled
-offload_init :: offload_api.init
-offload_shutdown :: offload_api.shutdown
-offload_join :: offload_api.join
-offload_destroy :: offload_api.destroy
-offload_poll :: offload_api.poll
-offload_release :: offload_api.release
-offload_submit_scoped :: offload_api.submit_scoped
 
 // ---- http (shared:async/http) ----
 // The names a handler of the unified server (server.odin) or a caller of the

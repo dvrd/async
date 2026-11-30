@@ -34,7 +34,6 @@ import "core:time"
 import "budget"
 import http_api "http"
 import owned_api "owned"
-import signal_api "signal"
 
 // The protocols the server and the client speak.
 Protocol :: enum {
@@ -369,11 +368,11 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
 	s._connections = make([dynamic]^Server_Connection, settings.allocator)
 	created: bool
-	s._signal, created = signal_api.create(r, task)
+	s._signal, created = signal_create(r, task)
 	if !created {
 		delete(s._connections)
 		s^ = {}
-		// signal_api.create's arguments are valid here: what is left is its
+		// signal_create's arguments are valid here: what is left is its
 		// allocation.
 		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
 	}
@@ -520,7 +519,7 @@ server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 		sync.atomic_store(&s._stop_epoch, deadline.epoch)
 		sync.atomic_store(&s._shutdown, true)
 	}
-	_ = signal_api.wake(s._signal)
+	_ = signal_wake(s._signal)
 }
 
 // The guard of a record that a procedure may reach from another thread
@@ -1701,7 +1700,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		on_cancel = server_connection_cancel,
 		on_done   = server_connection_done,
 	}
-	retained, ok := signal_api.retain(s._signal)
+	retained, ok := signal_retain(s._signal)
 	if !ok {
 		net.close(socket)
 		server_handshake_release(conn)
@@ -1711,7 +1710,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	conn.signal = retained
 	if register(s._runtime, &conn.task).kind != .None {
 		net.close(socket)
-		signal_api.release(&conn.signal)
+		signal_release(&conn.signal)
 		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
@@ -1721,7 +1720,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	if error.kind != .None {
 		// adopt closed the socket.
 		_ = unregister(s._runtime, &conn.task)
-		signal_api.release(&conn.signal)
+		signal_release(&conn.signal)
 		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
@@ -1733,7 +1732,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	if appended != nil {
 		_ = close(adopted)
 		_ = unregister(s._runtime, &conn.task)
-		signal_api.release(&conn.signal)
+		signal_release(&conn.signal)
 		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
@@ -1791,8 +1790,8 @@ server_release :: proc(s: ^Server) {
 		s._h3_on = false
 	}
 	if s._signal != {} {
-		signal_api.detach(s._signal)
-		signal_api.release(&s._signal)
+		signal_detach(s._signal)
+		signal_release(&s._signal)
 	}
 	delete(s._connections)
 	any_thread_zero(s, offset_of(Server, _gate))
@@ -2056,8 +2055,8 @@ server_connection_done :: proc(data: rawptr) {
 	sync.unlock(&s._mutex)
 	// The server may be gone from here on: only locals.
 	free(conn, allocator)
-	_ = signal_api.wake(signal)
-	signal_api.release(&signal)
+	_ = signal_wake(signal)
+	signal_release(&signal)
 }
 
 // Arms the wait of a Stream that is handshaking or closing. A wait that cannot
