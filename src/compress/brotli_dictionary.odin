@@ -1,5 +1,231 @@
 package async_compress
 
+/*
+	Copyright 2021 Jeroen van Rijn <nom@duclavier.com>.
+	Made available under Odin's license.
+
+	List of contributors:
+		Jeroen van Rijn: Initial implementation.
+*/
+
+@(rodata)
+DICTIONARY := #load("dictionary.bin")
+
+@(rodata)
+DICTIONARY_SIZE_BITS := [25]u8{0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5}
+
+DICTIONARY_WORD_MIN :: 4
+DICTIONARY_WORD_MAX :: 24
+
+// Longest transform prefix and suffix are 5 and 8 bytes.
+TRANSFORMED_WORD_MAX :: DICTIONARY_WORD_MAX + 16
+
+// Writes `transform` applied to `word` into `out`; returns its length.
+transform_word :: proc(out: []u8, word: []u8, transform: Transform) -> int {
+	size := copy(out, transform.prefix)
+	body := word
+	kind := int(transform.kind)
+
+	switch {
+	case kind >= int(Transform_Kind.Omit_First_1) && kind <= int(Transform_Kind.Omit_First_9):
+		body = body[min(kind - int(Transform_Kind.Omit_First_1) + 1, len(body)):]
+	case kind >= int(Transform_Kind.Omit_Last_1) && kind <= int(Transform_Kind.Omit_Last_9):
+		body = body[:max(len(body) - kind, 0)]
+	}
+
+	start := size
+	size += copy(out[size:], body)
+
+	switch Transform_Kind(kind) {
+	case .Uppercase_First:
+		uppercase(out[start:size])
+	case .Uppercase_All:
+		for at := start; at < size; {
+			at += uppercase(out[at:size])
+		}
+	case .Identity, .Omit_Last_1, .Omit_Last_9, .Omit_First_1, .Omit_First_9:
+	}
+
+	size += copy(out[size:], transform.suffix)
+
+	return size
+}
+
+// RFC 7932 "uppercase": flips one UTF-8 scalar and reports its byte length.
+uppercase :: proc(text: []u8) -> int {
+	if len(text) == 0 {
+		return 1
+	}
+
+	if text[0] < 0xc0 {
+		if text[0] >= 'a' && text[0] <= 'z' {
+			text[0] ~= 32
+		}
+
+		return 1
+	}
+
+	if text[0] < 0xe0 {
+		if len(text) > 1 {
+			text[1] ~= 32
+		}
+
+		return 2
+	}
+
+	if len(text) > 2 {
+		text[2] ~= 5
+	}
+
+	return 3
+}
+
+// RFC 7932 Appendix B: the 121 word transforms applied to static dictionary
+// words, as (prefix, operation, suffix).
+
+Transform_Kind :: enum u8 {
+	Identity        = 0,
+	Omit_Last_1     = 1,
+	Omit_Last_9     = 9,
+	Uppercase_First = 10,
+	Uppercase_All   = 11,
+	Omit_First_1    = 12,
+	Omit_First_9    = 20,
+}
+
+Transform :: struct {
+	prefix: string,
+	kind:   u8,
+	suffix: string,
+}
+
+TRANSFORM_COUNT :: 121
+
+@(rodata)
+TRANSFORMS := [TRANSFORM_COUNT]Transform {
+	{"", 0, ""},
+	{"", 0, " "},
+	{" ", 0, " "},
+	{"", 12, ""},
+	{"", 10, " "},
+	{"", 0, " the "},
+	{" ", 0, ""},
+	{"s ", 0, " "},
+	{"", 0, " of "},
+	{"", 10, ""},
+	{"", 0, " and "},
+	{"", 13, ""},
+	{"", 1, ""},
+	{", ", 0, " "},
+	{"", 0, ", "},
+	{" ", 10, " "},
+	{"", 0, " in "},
+	{"", 0, " to "},
+	{"e ", 0, " "},
+	{"", 0, "\""},
+	{"", 0, "."},
+	{"", 0, "\">"},
+	{"", 0, "\n"},
+	{"", 3, ""},
+	{"", 0, "]"},
+	{"", 0, " for "},
+	{"", 14, ""},
+	{"", 2, ""},
+	{"", 0, " a "},
+	{"", 0, " that "},
+	{" ", 10, ""},
+	{"", 0, ". "},
+	{".", 0, ""},
+	{" ", 0, ", "},
+	{"", 15, ""},
+	{"", 0, " with "},
+	{"", 0, "'"},
+	{"", 0, " from "},
+	{"", 0, " by "},
+	{"", 16, ""},
+	{"", 17, ""},
+	{" the ", 0, ""},
+	{"", 4, ""},
+	{"", 0, ". The "},
+	{"", 11, ""},
+	{"", 0, " on "},
+	{"", 0, " as "},
+	{"", 0, " is "},
+	{"", 7, ""},
+	{"", 1, "ing "},
+	{"", 0, "\n\t"},
+	{"", 0, ":"},
+	{" ", 0, ". "},
+	{"", 0, "ed "},
+	{"", 20, ""},
+	{"", 18, ""},
+	{"", 6, ""},
+	{"", 0, "("},
+	{"", 10, ", "},
+	{"", 8, ""},
+	{"", 0, " at "},
+	{"", 0, "ly "},
+	{" the ", 0, " of "},
+	{"", 5, ""},
+	{"", 9, ""},
+	{" ", 10, ", "},
+	{"", 10, "\""},
+	{".", 0, "("},
+	{"", 11, " "},
+	{"", 10, "\">"},
+	{"", 0, "=\""},
+	{" ", 0, "."},
+	{".com/", 0, ""},
+	{" the ", 0, " of the "},
+	{"", 10, "'"},
+	{"", 0, ". This "},
+	{"", 0, ","},
+	{".", 0, " "},
+	{"", 10, "("},
+	{"", 10, "."},
+	{"", 0, " not "},
+	{" ", 0, "=\""},
+	{"", 0, "er "},
+	{" ", 11, " "},
+	{"", 0, "al "},
+	{" ", 11, ""},
+	{"", 0, "='"},
+	{"", 11, "\""},
+	{"", 10, ". "},
+	{" ", 0, "("},
+	{"", 0, "ful "},
+	{" ", 10, ". "},
+	{"", 0, "ive "},
+	{"", 0, "less "},
+	{"", 11, "'"},
+	{"", 0, "est "},
+	{" ", 10, "."},
+	{"", 11, "\">"},
+	{" ", 0, "='"},
+	{"", 10, ","},
+	{"", 0, "ize "},
+	{"", 11, "."},
+	{"\xc2\xa0", 0, ""},
+	{" ", 0, ","},
+	{"", 10, "=\""},
+	{"", 11, "=\""},
+	{"", 0, "ous "},
+	{"", 11, ", "},
+	{"", 10, "='"},
+	{" ", 10, ","},
+	{" ", 11, "=\""},
+	{" ", 11, ", "},
+	{"", 11, ","},
+	{"", 11, "("},
+	{"", 11, ". "},
+	{" ", 11, "."},
+	{"", 11, "='"},
+	{" ", 11, ". "},
+	{" ", 10, "=\""},
+	{" ", 11, "='"},
+	{" ", 10, "='"},
+}
+
 // Generated from dictionary.bin: the static dictionary words chained by the
 // hash of their first four bytes (hash4, top DICTIONARY_HASH_BITS bits), in
 // word id order: by length 4..24, then by index within the length.

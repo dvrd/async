@@ -1,6 +1,7 @@
 dictionary.bin is the static dictionary of the Brotli format (RFC 7932,
-Appendix A), taken from the Brotli project, and dictionary_index.odin is
-derived from it. They are distributed under that project's license:
+Appendix A), taken from the Brotli project, and the word index in
+brotli_dictionary.odin is derived from it. They are distributed under that
+project's license:
 
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
 

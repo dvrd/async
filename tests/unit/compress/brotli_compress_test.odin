@@ -216,12 +216,12 @@ BROTLI_CORPUS := [?]Corpus_File {
 }
 
 BROTLI_CORPUS_LARGE := [?][]u8 {
-	#load("../../src/compress/dictionary_index.odin"),
+	#load("../../src/compress/brotli_dictionary.odin"),
 	#load("../../tests/unit/tls/server_test.odin"),
 	#load("../../src/http/v3/client.odin"),
 	#load("../../src/tls/server.odin"),
 	#load("../../src/http2_server.odin"),
-	#load("../../src/compress/brotli_encode.odin"),
+	#load("../../src/compress/brotli_compress.odin"),
 	#load("../../src/tls/handshake.odin"),
 	#load("../../src/http/v3/server.odin"),
 	#load("../../src/websocket.odin"),
@@ -233,7 +233,7 @@ BROTLI_CORPUS_LARGE := [?][]u8 {
 	#load("../../src/http/v2/receive.odin"),
 	#load("../../src/http/v3/qpack.odin"),
 	#load("../../tests/integration/quic/connection_test.odin"),
-	#load("../../src/compress/brotli_match.odin"),
+	#load("../../src/compress/brotli_match_finder.odin"),
 	#load("../../tests/unit/tls/tls12_test.odin"),
 	#load("../../src/tls/client.odin"),
 	#load("../../docs/migration.md"),
