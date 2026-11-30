@@ -1,8 +1,6 @@
 package tls
 
 import "core:bytes"
-import "core:crypto/x509"
-import "core:log"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -11,11 +9,14 @@ import "core:thread"
 import "core:time"
 
 ROOTS_TEST_ROOT :: #load("../../tests/testdata/mtls/root.pem")
+
 ROOTS_TEST_SERVER :: #load("../../tests/testdata/mtls/server.pem")
+
 ROOTS_TEST_CLIENT :: #load("../../tests/testdata/mtls/client.pem")
 
 // Not PEM: a body line whose length is not a multiple of four.
 ROOTS_TEST_BAD_PEM :: "-----BEGIN CERTIFICATE-----\nnot*base64\n-----END CERTIFICATE-----\n"
+
 // Valid PEM whose body ("hello") is no certificate.
 ROOTS_TEST_BAD_DER :: "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n"
 
@@ -103,6 +104,7 @@ system_bundle_paths_load :: proc(t: ^testing.T) {
 }
 
 ROOTS_TEST_ROGUE :: #load("../../tests/testdata/mtls/rogue.pem")
+
 ROOTS_TEST_WRONG_EKU :: #load("../../tests/testdata/mtls/wrong-eku.pem")
 
 roots_test_write :: proc(t: ^testing.T, dir, name: string, data: []u8) -> string {
@@ -204,6 +206,7 @@ ssl_cert_dir_file_names :: proc(t: ^testing.T) {
 
 // Calls of the loaders below. One counter per test: tests run in parallel.
 roots_cache_test_concurrent_calls: int
+
 roots_cache_test_retry_calls: int
 
 // A slow load, so that concurrent first uses overlap it.
@@ -274,41 +277,4 @@ system_roots_failed_load_is_retried :: proc(t: ^testing.T) {
 	testing.expect_value(t, cache.attempts, 2)
 	testing.expect_value(t, cache.loads, 1)
 	testing.expect_value(t, sync.atomic_load(&roots_cache_test_retry_calls), 2)
-}
-
-// Client connections that ask for platform roots borrow the one process
-// pool instead of loading their own, and closing one leaves it intact.
-@(test)
-client_connections_share_the_system_roots :: proc(t: ^testing.T) {
-	// Non-nil and empty: the request for platform roots.
-	backing: [1]^x509.Certificate
-	no_roots := backing[:0]
-	testing.expect(t, raw_data(no_roots) != nil)
-	config := Config {
-		server_name = "example.com",
-		root_cas    = no_roots,
-	}
-	first, first_roots, first_err := client_trust(config, context.allocator)
-	if first_err == .Missing_Trust_Roots {
-		log.info("Skipping: this system has no trust store")
-		return
-	}
-	testing.expect_value(t, first_err, Client_Error.None)
-	second, second_roots, second_err := client_trust(config, context.allocator)
-	testing.expect_value(t, second_err, Client_Error.None)
-
-	testing.expect(t, first_roots == &system_roots_cache.pool)
-	testing.expect(t, second_roots == first_roots)
-	testing.expect(t, raw_data(first.root_cas) == raw_data(second.root_cas))
-	testing.expect(t, len(first.root_cas) == system_roots_cache.pool.count)
-	testing.expect_value(t, system_roots_cache.loads, 1)
-
-	conn: Conn
-	conn.config = first
-	conn.system_roots = first_roots
-	system_roots_release(&conn)
-	testing.expect(t, conn.config.root_cas == nil)
-	testing.expect(t, conn.system_roots == nil)
-	testing.expect(t, system_roots_cache.pool.count == len(second.root_cas))
-	testing.expect(t, second.root_cas[0] == &system_roots_cache.pool.certificates[0])
 }

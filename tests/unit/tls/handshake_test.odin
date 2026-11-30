@@ -1,5 +1,6 @@
 package tls
 
+import "core:bytes"
 import "core:crypto/ecdsa"
 import "core:crypto/ed25519"
 import "core:crypto/hash"
@@ -7,6 +8,8 @@ import "core:crypto/rsa"
 import "core:crypto/sha2"
 import "core:encoding/pem"
 import "core:mem"
+import "core:net"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import credentials "credentials"
@@ -230,78 +233,6 @@ mutual_tls_pinned_credential_generation_survives_rotation :: proc(t: ^testing.T)
 	testing.expect(t, rejection.kind != .None && len(rejected) == 0)
 }
 
-@(test)
-mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^testing.T) {
-	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&owner)
-	other := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
-	defer store.destroy(&other)
-	lease, e := store.acquire(owner)
-	assert(e.kind == .None)
-	defer _ = store.release(owner, &lease)
-	testing.expect_value(t, engine_config_validate({client_credential_lease = &lease}), .Invalid_Client_Credentials)
-	testing.expect_value(
-		t,
-		engine_config_validate({client_credentials = other, client_credential_lease = &lease}),
-		.Invalid_Client_Credentials,
-	)
-	session := Session {
-		usable       = true,
-		name_len     = 9,
-		ticket_len   = 1,
-		lifetime_sec = 3600,
-		received     = time.now(),
-	}
-	copy(session.name[:], "localhost")
-	session.ticket[0] = 0x44
-	session.psk[0] = 0x55
-	defer session_clear(&session)
-	cache: Session_Cache
-	defer session_cache_clear(&cache)
-	assert(session_offerable(&session, "localhost", time.now()))
-	assert(session_cache_put(&cache, &session))
-	before := cache
-	conn := Conn {
-		config = {
-			server_name = "localhost",
-			client_credentials = owner,
-			session = &session,
-			session_cache = &cache,
-			remember_tickets = true,
-		},
-		have_server_finished_transcript = true,
-	}
-	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
-	conn.config.session = nil
-	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
-	transcript_init(&conn.server_finished_transcript)
-	schedule_init(&conn.keys, .SHA256)
-	conn.have_client_finished_hash = true
-	resumption_capture(&conn)
-	testing.expect(t, conn.have_resumption_master)
-	// Ticket cache identity metadata prevents reuse by another configured client.
-	session.client_identity = conn.session_identity
-	session.has_client_identity = true
-	conn.config.session = &session
-	testing.expect(t, session_resume_candidate(&conn, time.now()) == &session)
-	different := mtls_store(t, #load("../../tests/testdata/mtls/client-large.pem"), #load("../../tests/testdata/mtls/client-large-key.pem"))
-	defer store.destroy(&different)
-	conn.config.client_credentials = different
-	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
-	conn.config.client_credentials = owner
-	malformed := session
-	malformed.alpn_len = 256
-	testing.expect(t, !session_offerable(&malformed, "localhost", time.now()))
-	conn.config.client_credentials = nil
-	conn.client_auth_used = true
-	conn.config.session_cache = nil
-	conn.config.session = &session
-	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
-	resumption_capture(&conn)
-	testing.expect(t, conn.have_resumption_master)
-	testing.expect_value(t, cache, before)
-}
-
 // CertificateVerify under every scheme of upstream's SIGNATURE_SCHEMES, over
 // a SHA-256 and a SHA-384 transcript digest. The signer here is core:crypto
 // itself with fresh (EC, Ed25519) or RFC 9500 test (RSA) keys; the leaf is a
@@ -453,4 +384,468 @@ certificate_verify_rejects_schemes_never_offered :: proc(t: ^testing.T) {
 		result := verify_certificate_signature(certs, message[:], digest[:], true, SIGNATURE_SCHEMES)
 		testing.expectf(t, result.kind == .Unsupported_Signature_Scheme, "scheme %x: %v", scheme, result)
 	}
+}
+
+Deadline_Test_Transport :: struct {
+	first: time.Time,
+	delay: time.Duration,
+	writes: int,
+}
+
+deadline_test_set :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+	s := cast(^Deadline_Test_Transport)data
+	if deadline != (time.Time{}) && s.first == (time.Time{}) {
+		s.first = deadline
+		if s.delay > 0 {time.sleep(s.delay)}
+	}
+	return {}
+}
+
+deadline_test_close :: proc(data: rawptr) -> net.Network_Error {return {}}
+
+deadline_test_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {return 0,net.Connection_Error.Peer_Closed}
+
+deadline_test_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	s := cast(^Deadline_Test_Transport)data
+	s.writes += 1
+	return 0,net.Connection_Error.Peer_Closed
+}
+
+deadline_test_conn :: proc(state: ^Deadline_Test_Transport) -> Conn {
+	return {
+		phase=.Handshake_Pending,
+		config={server_name="fixture.invalid"},
+		transport={data=state,read=deadline_test_read,write=deadline_test_write,close=deadline_test_close,set_read_deadline=deadline_test_set,set_write_deadline=deadline_test_set},
+	}
+}
+
+@(test)
+handshake_absolute_deadline_is_not_rebased :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	deadline := time.time_add(time.now(),time.Second)
+	error := engine_handshake_until(&conn,deadline)
+	testing.expect(t,error.kind != .None)
+	testing.expect_value(t,state.first,deadline)
+	testing.expect_value(t,state.writes,1)
+}
+
+@(test)
+handshake_configured_limit_still_caps_absolute_budget :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	conn.config.handshake_timeout=time.Millisecond*20
+	start := time.now()
+	_ = engine_handshake_until(&conn,time.time_add(start,time.Second))
+	testing.expect(t,time.diff(start,state.first) >= 20*time.Millisecond)
+	testing.expect(t,time.diff(start,state.first) < 100*time.Millisecond)
+}
+
+@(test)
+handshake_slow_deadline_callback_cannot_start_io_after_expiry :: proc(t: ^testing.T) {
+	state := Deadline_Test_Transport{delay=20*time.Millisecond}
+	conn := deadline_test_conn(&state)
+	error := engine_handshake_until(&conn,time.time_add(time.now(),time.Millisecond))
+	testing.expect_value(t,error.kind,.Deadline_Failed)
+	testing.expect_value(t,error.transport,net.Network_Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t,state.writes,0)
+}
+
+@(test)
+handshake_until_requires_bounded_transport_and_preserves_old_signature :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	conn.transport.set_read_deadline=nil
+	conn.transport.set_write_deadline=nil
+	error := engine_handshake_until(&conn,time.time_add(time.now(),time.Second))
+	testing.expect_value(t,error.transport,net.Network_Error(net.Connection_Error.Deadline_Unsupported))
+	testing.expect_value(t,state.writes,0)
+	conn=deadline_test_conn(&state)
+	conn.transport.set_read_deadline=nil
+	conn.transport.set_write_deadline=nil
+	error=engine_handshake_until(&conn,{})
+	testing.expect(t,error.kind != .None && state.writes == 1)
+}
+
+@(test)
+handshake_until_expired_terminal_success_cannot_expose_application_state :: proc(t: ^testing.T) {
+	conn := Conn{phase=.Established,handshake_complete=true}
+	error := engine_handshake_until(&conn,time.time_add(time.now(),-time.Second))
+	testing.expect_value(t,error.kind,.Deadline_Failed)
+	testing.expect_value(t,conn.phase,.Failed)
+	testing.expect(t,!conn.handshake_complete)
+}
+
+Early_Alert_Transport :: struct {
+	input:  [7]u8,
+	at:     int,
+	writes: int,
+}
+
+early_alert_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	s := cast(^Early_Alert_Transport)data
+	if s.at == len(s.input) {
+		return 0, net.Connection_Error.Peer_Closed
+	}
+	n := copy(dst, s.input[s.at:])
+	s.at += n
+	return n, nil
+}
+
+early_alert_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	s := cast(^Early_Alert_Transport)data
+	s.writes += 1
+	return len(src), nil
+}
+
+early_alert_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {return {}}
+
+early_alert_close :: proc(data: rawptr) -> net.Network_Error {return {}}
+
+// The peer's alert is the error, through the same mapping as an alert after
+// the ServerHello, and the client sends no alert of its own in reply.
+@(test)
+handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
+	for entry in EARLY_ALERT_CASES {
+		state := Early_Alert_Transport {
+			input = {21, 3, 3, 0, 2, 2, entry.description},
+		}
+		conn := Conn {
+			phase = .Handshake_Pending,
+			config = {server_name = "fixture.invalid", offer = .Upstream},
+			transport = {
+				data = &state,
+				read = early_alert_read,
+				write = early_alert_write,
+				close = early_alert_close,
+				set_read_deadline = early_alert_deadline,
+				set_write_deadline = early_alert_deadline,
+			},
+		}
+		failure := engine_handshake_until(&conn, time.Time{})
+		testing.expect_value(t, failure.kind, Handshake_Error_Kind.Server_Hello_Failed)
+		testing.expect_value(t, failure.server_hello.kind, Server_Hello_Read_Error_Kind.Peer_Alert)
+		testing.expect_value(t, socket_handshake_error(failure), entry.expected)
+		// The ClientHello only.
+		testing.expect_value(t, state.writes, 1)
+	}
+}
+
+@(private)
+layout_test_retry :: proc(dst: []byte, cookie: []byte) -> []byte {
+	at := 4
+	hello_put_u16(dst, &at, 0x0303)
+	for value, i in HELLO_RETRY_REQUEST_RANDOM {dst[at + i] = value}; at += 32
+	dst[at] = 0
+	at += 1
+	hello_put_u16(dst, &at, 0x1301)
+	dst[at] = 0
+	at += 1
+	hello_put_u16(dst, &at, u16(12 + len(cookie)))
+	hello_put_u16(dst, &at, 43)
+	hello_put_u16(dst, &at, 2)
+	hello_put_u16(dst, &at, 0x0304)
+	hello_put_u16(dst, &at, 44)
+	hello_put_u16(dst, &at, u16(2 + len(cookie)))
+	hello_put_u16(dst, &at, u16(len(cookie)))
+	copy(dst[at:], cookie)
+	at += len(cookie)
+	dst[0] = 2
+	retry_put_u24(dst, 1, at - 4)
+	return dst[:at]
+}
+
+@(private)
+layout_test_prepare :: proc(t: ^testing.T, extended: bool) {
+	conn := new(Conn)
+	defer free(conn)
+	size := layout_test_hello(conn, extended)
+	first := conn.client_hello
+	cookie := []byte{1, 2, 3, 4}
+	retry_storage: [MAX_HELLO_RETRY_REQUEST_SIZE]byte
+	retry := layout_test_retry(retry_storage[:], cookie)
+	parsed_cookie, decode := hello_retry_request_decode(retry)
+	assert(decode == .None)
+	previous := context.allocator
+	context.allocator = mem.panic_allocator()
+	result := client_hello_retry_prepare(conn, retry, parsed_cookie)
+	context.allocator = previous
+	testing.expect_value(t, result, .None)
+	if result != .None do return
+	testing.expect_value(t, conn.client_hello, first)
+	testing.expect_value(t, conn.retry_client_hello_size, size + 6 + len(cookie))
+	length_at := 45
+	if extended do length_at += 4
+	expected := first
+	retry_put_u24(expected[:], 1, size + 6 + len(cookie) - 4)
+	retry_put_u16(expected[:], length_at, retry_u16(first[:], length_at) + u16(6 + len(cookie)))
+	testing.expect(t, bytes.equal(conn.retry_client_hello[:size], expected[:size]))
+	testing.expect(
+		t,
+		bytes.equal(conn.retry_client_hello[size:conn.retry_client_hello_size], []byte{0, 44, 0, 6, 0, 4, 1, 2, 3, 4}),
+	)
+	hash: [32]byte
+	digest: sha2.Context_256
+	sha2.init_256(&digest)
+	sha2.update(&digest, first[:size])
+	sha2.final(&digest, hash[:])
+	testing.expect_value(t, conn.retry_transcript_size, 36 + len(retry))
+	testing.expect(t, bytes.equal(conn.retry_transcript[:4], []byte{254, 0, 0, 32}))
+	testing.expect(t, bytes.equal(conn.retry_transcript[4:36], hash[:]))
+	testing.expect(t, bytes.equal(conn.retry_transcript[36:conn.retry_transcript_size], retry))
+}
+
+@(test)
+client_hello_retry_preserves_existing_wire_and_transcript :: proc(t: ^testing.T) {
+	layout_test_prepare(t, false)
+}
+
+@(test)
+client_hello_retry_accepts_extended_cipher_vector_layout :: proc(t: ^testing.T) {
+	layout_test_prepare(t, true)
+}
+
+@(test)
+client_hello_retry_rejects_malformed_layout_without_writing :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	for fault in ([]struct {
+			at:    int,
+			value: byte,
+		} {
+			{0, 2},
+			{4, 2},
+			{38, 33},
+			{39, 0xff},
+			{40, 0},
+			{40, 1},
+			{43, 0},
+			{43, 2},
+			{44, 1},
+			{45, 0xff},
+			{46, 0},
+			{49, 0xff},
+		}) {
+		layout_test_hello(conn, false)
+		conn.client_hello[fault.at] = fault.value
+		layout_test_outputs_seed(conn)
+		layout_test_reject_preserves(t, conn, nil, []byte{1}, .Invalid_Retry_Client_Hello)
+	}
+	for invalid_size in ([3]int{-1, 0, MAX_CLIENT_HELLO_SIZE + 1}) {
+		layout_test_hello(conn, false)
+		conn.client_hello_size = invalid_size
+		layout_test_outputs_seed(conn)
+		layout_test_reject_preserves(t, conn, nil, []byte{1}, .Invalid_Retry_Client_Hello)
+	}
+	testing.expect_value(t, client_hello_retry_prepare(nil, nil, nil), .Invalid_Retry_Client_Hello)
+}
+
+@(private)
+layout_test_append_extension :: proc(conn: ^Conn, extension: []byte) {
+	at := conn.client_hello_size
+	copy(conn.client_hello[at:], extension)
+	conn.client_hello_size += len(extension)
+	retry_put_u24(conn.client_hello[:], 1, conn.client_hello_size - 4)
+	retry_put_u16(conn.client_hello[:], 45, u16(conn.client_hello_size - 47))
+}
+
+@(test)
+client_hello_retry_rejects_duplicate_truncated_and_existing_cookie_extensions :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	layout_test_hello(conn, false)
+	// Duplicate an entire existing SNI extension at a different offset.
+	first_size := 4 + int(hello_u16(conn.client_hello[:], 49))
+	layout_test_append_extension(conn, conn.client_hello[47:47 + first_size])
+	layout_test_outputs_seed(conn)
+	layout_test_reject_preserves(t, conn, nil, []byte{1}, .Invalid_Retry_Client_Hello)
+	layout_test_hello(conn, false)
+	layout_test_append_extension(conn, []byte{0})
+	layout_test_outputs_seed(conn)
+	layout_test_reject_preserves(t, conn, nil, []byte{1}, .Invalid_Retry_Client_Hello)
+	layout_test_hello(conn, false)
+	layout_test_append_extension(conn, []byte{0, 44, 0, 3, 0, 1, 7})
+	layout, valid := client_hello_layout_decode(conn.client_hello[:conn.client_hello_size])
+	testing.expect(t, valid && layout.has_cookie)
+	layout_test_outputs_seed(conn)
+	layout_test_reject_preserves(t, conn, nil, []byte{1}, .Invalid_Retry_Client_Hello)
+}
+
+@(test)
+client_hello_retry_cookie_limits_and_repeated_retry_preserve_outputs :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	layout_test_hello(conn, false)
+	layout_test_outputs_seed(conn)
+	layout_test_reject_preserves(t, conn, nil, nil, .Invalid_Retry_Cookie)
+	large_cookie: [MAX_RETRY_COOKIE_SIZE + 1]byte
+	layout_test_reject_preserves(t, conn, nil, large_cookie[:], .Invalid_Retry_Cookie)
+	large_retry: [MAX_HELLO_RETRY_REQUEST_SIZE + 1]byte
+	layout_test_reject_preserves(t, conn, large_retry[:], []byte{1}, .Retry_Cookie_Oversized)
+	conn.retry_transcript_size = 1
+	layout_test_reject_preserves(t, conn, nil, []byte{1}, .Repeated_Hello_Retry)
+	conn.retry_transcript_size = 0
+	testing.expect_value(t, client_hello_retry_prepare(conn, nil, large_cookie[:MAX_RETRY_COOKIE_SIZE]), .None)
+	testing.expect_value(t, conn.retry_client_hello_size, conn.client_hello_size + 6 + MAX_RETRY_COOKIE_SIZE)
+}
+
+@(test)
+client_hello_retry_rejects_input_output_aliases_and_accepts_read_only_aliases :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	for destination in 0 ..< 2 {
+		for offset in ([2]int{0, 3}) {
+			layout_test_hello(conn, false)
+			layout_test_outputs_seed(conn)
+			output := conn.retry_client_hello[:]
+			if destination == 1 do output = conn.retry_transcript[:]
+			layout_test_reject_preserves(t, conn, nil, output[offset:offset + 2], .Invalid_Retry_Client_Hello)
+			layout_test_reject_preserves(t, conn, output[offset:offset + 2], []byte{1}, .Invalid_Retry_Client_Hello)
+		}
+	}
+	// Existing normal alias: cookie is a sub-slice of validated HRR input.
+	layout_test_prepare(t, true)
+	// Both immutable inputs may borrow CH1; neither destination overlaps it.
+	layout_test_hello(conn, false)
+	first := conn.client_hello
+	testing.expect_value(t, client_hello_retry_prepare(conn, conn.client_hello[:8], conn.client_hello[8:10]), .None)
+	testing.expect_value(t, conn.client_hello, first)
+}
+
+// A cookie-only HelloRetryRequest naming suite and echoing session_id, as
+// hello_retry_request_decode accepts it.
+schedule_suite_retry :: proc(dst: []u8, suite: Cipher_Suite, cookie: []u8, session_id: []u8) -> []u8 {
+	at := 4
+	hello_put_u16(dst, &at, u16(LEGACY_TLS_1_2))
+	random := HELLO_RETRY_REQUEST_RANDOM
+	at += copy(dst[at:], random[:])
+	dst[at] = u8(len(session_id))
+	at += 1
+	at += copy(dst[at:], session_id)
+	hello_put_u16(dst, &at, u16(suite))
+	dst[at] = 0
+	at += 1
+	hello_put_u16(dst, &at, u16(6 + 6 + len(cookie)))
+	hello_put_extension(dst, &at, .Supported_Versions, 2)
+	hello_put_u16(dst, &at, VERSION_TLS_1_3)
+	hello_put_u16(dst, &at, RETRY_COOKIE_EXTENSION)
+	hello_put_u16(dst, &at, u16(2 + len(cookie)))
+	hello_put_u16(dst, &at, u16(len(cookie)))
+	at += copy(dst[at:], cookie)
+
+	dst[0] = u8(Handshake_Type.Server_Hello)
+	server_flight_put24(dst[1:4], at - 4)
+	return dst[:at]
+}
+
+@(test)
+schedule_retry_binds_the_transcript_to_the_retry_suite :: proc(t: ^testing.T) {
+	cookie := [?]u8{9, 8, 7}
+	suites := [?]Cipher_Suite{.TLS_AES_256_GCM_SHA384}
+	groups := [?]Named_Group{.X25519}
+
+	conn := new(Conn)
+	defer free(conn)
+	defer handshake_keys_clear(conn)
+	conn.phase = .Handshake_Pending
+	conn.config = {server_name = "example.com", offer = .Upstream, _cipher_suites = suites[:], _groups = groups[:]}
+	testing.expect_value(t, engine_client_hello_prepare(conn).kind, Client_Hello_Send_Error_Kind.None)
+	conn.phase = .Awaiting_Server_Hello
+
+	// A retry for a suite outside the offer is refused before any state moves.
+	storage: [128]u8
+	session_id := handshake_session_id(conn)
+	testing.expect_value(t, len(session_id), LEGACY_SESSION_ID_SIZE)
+	unoffered := schedule_suite_retry(storage[:], .TLS_AES_128_GCM_SHA256, cookie[:], session_id)
+	_, unoffered_error := hello_retry_request_decode(unoffered, config_cipher_suites(&conn.config), session_id)
+	testing.expect_value(t, unoffered_error, Server_Hello_Error.Unoffered_Cipher)
+
+	// The retry has to echo the legacy session id of the ClientHello.
+	other: [LEGACY_SESSION_ID_SIZE]u8
+	copy(other[:], session_id)
+	other[0] ~= 1
+	unechoed := schedule_suite_retry(storage[:], .TLS_AES_256_GCM_SHA384, cookie[:], other[:])
+	_, unechoed_error := hello_retry_request_decode(unechoed, config_cipher_suites(&conn.config), session_id)
+	testing.expect_value(t, unechoed_error, Server_Hello_Error.Session_ID_Mismatch)
+
+	retry := schedule_suite_retry(storage[:], .TLS_AES_256_GCM_SHA384, cookie[:], session_id)
+	testing.expect_value(t, server_hello_retry_accept(conn, retry).kind, Server_Hello_Read_Error_Kind.None)
+	testing.expect_value(t, conn.phase, Conn_Phase.Hello_Retry_Received)
+	testing.expect_value(t, conn.retry_message_hash_size, 4 + 48)
+	testing.expect_value(t, conn.retry_transcript_size, 4 + 48 + len(retry))
+	testing.expect_value(t, conn.retry_client_hello_size, conn.client_hello_size + 6 + len(cookie))
+
+	first: Handshake_Transcript
+	transcript_init(&first, .SHA384)
+	transcript_update(&first, conn.client_hello[:conn.client_hello_size])
+	digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
+	digest := transcript_hash(&first, digest_storage[:])
+	testing.expect_value(t, conn.retry_transcript[0], u8(Handshake_Type.Message_Hash))
+	testing.expect_value(t, string(conn.retry_transcript[4:52]), string(digest))
+	testing.expect_value(t, string(conn.retry_transcript[52:conn.retry_transcript_size]), string(retry))
+	testing.expect_value(t, client_hello_retry_hash(conn.retry_transcript[52:conn.retry_transcript_size]), hash.Algorithm.SHA384)
+}
+
+// The extension types of a ClientHello message, in order, and the size of
+// its legacy session id.
+socket_test_hello_shape :: proc(hello: []u8, types: ^[dynamic]u16) -> (session_size: int) {
+	at := 4 + 2 + 32
+	session_size = int(hello[at])
+	at += 1 + session_size
+	at += 2 + int(hello_u16(hello, at))
+	at += 1 + int(hello[at])
+	at += 2
+	for at < len(hello) {
+		append(types, hello_u16(hello, at))
+		at += 4 + int(hello_u16(hello, at + 2))
+	}
+	return
+}
+
+@(test)
+socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
+	// More protocols than the engine's own limit, and a name it would refuse.
+	protocols: [20]string
+	for &protocol in protocols {
+		protocol = "h2"
+	}
+
+	conn := new(Conn)
+	defer free(conn)
+	defer handshake_keys_clear(conn)
+	conn.phase = .Handshake_Pending
+	conn.upstream_client = true
+	conn.config = {server_name = "under_score.example", offer = .Upstream, alpn_protocols = protocols[:]}
+	testing.expect_value(t, engine_client_hello_prepare(conn).kind, Client_Hello_Send_Error_Kind.None)
+
+	types: [dynamic]u16
+	defer delete(types)
+	hello := conn.client_hello[:conn.client_hello_size]
+	testing.expect_value(t, socket_test_hello_shape(hello, &types), LEGACY_SESSION_ID_SIZE)
+	testing.expect_value(t, len(handshake_session_id(conn)), LEGACY_SESSION_ID_SIZE)
+
+	// supported_versions, server_name, signature_algorithms, supported_groups,
+	// key_share, ALPN, renegotiation_info, ec_point_formats.
+	expected := [?]u16{43, 0, 13, 10, 51, 16, 65281, 11}
+	testing.expect_value(t, len(types), len(expected))
+	for type, i in expected {
+		if i < len(types) {
+			testing.expect_value(t, types[i], type)
+		}
+	}
+	testing.expect(t, strings.contains(string(hello), "under_score.example"))
+
+	// The engine's own offer keeps an empty session id and sends no
+	// compatibility ChangeCipherSpec.
+	compatible := new(Conn)
+	defer free(compatible)
+	defer handshake_keys_clear(compatible)
+	compatible.phase = .Handshake_Pending
+	compatible.config = {server_name = "example.com"}
+	testing.expect_value(t, engine_client_hello_prepare(compatible).kind, Client_Hello_Send_Error_Kind.None)
+	clear(&types)
+	testing.expect_value(t, socket_test_hello_shape(compatible.client_hello[:compatible.client_hello_size], &types), 0)
+	storage: [8]u8
+	testing.expect_value(t, handshake_ccs_encode(compatible, storage[:]), 0)
+	testing.expect_value(t, handshake_ccs_encode(conn, storage[:]), len(CHANGE_CIPHER_SPEC_RECORD))
 }

@@ -951,3 +951,75 @@ quic_early_ticket_real_binder_replay_age_profile_and_capacity :: proc(t: ^testin
 		}
 	}
 }
+
+@(test)
+mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^testing.T) {
+	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
+	defer store.destroy(&owner)
+	other := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
+	defer store.destroy(&other)
+	lease, e := store.acquire(owner)
+	assert(e.kind == .None)
+	defer _ = store.release(owner, &lease)
+	testing.expect_value(t, engine_config_validate({client_credential_lease = &lease}), .Invalid_Client_Credentials)
+	testing.expect_value(
+		t,
+		engine_config_validate({client_credentials = other, client_credential_lease = &lease}),
+		.Invalid_Client_Credentials,
+	)
+	session := Session {
+		usable       = true,
+		name_len     = 9,
+		ticket_len   = 1,
+		lifetime_sec = 3600,
+		received     = time.now(),
+	}
+	copy(session.name[:], "localhost")
+	session.ticket[0] = 0x44
+	session.psk[0] = 0x55
+	defer session_clear(&session)
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	assert(session_offerable(&session, "localhost", time.now()))
+	assert(session_cache_put(&cache, &session))
+	before := cache
+	conn := Conn {
+		config = {
+			server_name = "localhost",
+			client_credentials = owner,
+			session = &session,
+			session_cache = &cache,
+			remember_tickets = true,
+		},
+		have_server_finished_transcript = true,
+	}
+	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
+	conn.config.session = nil
+	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
+	transcript_init(&conn.server_finished_transcript)
+	schedule_init(&conn.keys, .SHA256)
+	conn.have_client_finished_hash = true
+	resumption_capture(&conn)
+	testing.expect(t, conn.have_resumption_master)
+	// Ticket cache identity metadata prevents reuse by another configured client.
+	session.client_identity = conn.session_identity
+	session.has_client_identity = true
+	conn.config.session = &session
+	testing.expect(t, session_resume_candidate(&conn, time.now()) == &session)
+	different := mtls_store(t, #load("../../tests/testdata/mtls/client-large.pem"), #load("../../tests/testdata/mtls/client-large-key.pem"))
+	defer store.destroy(&different)
+	conn.config.client_credentials = different
+	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
+	conn.config.client_credentials = owner
+	malformed := session
+	malformed.alpn_len = 256
+	testing.expect(t, !session_offerable(&malformed, "localhost", time.now()))
+	conn.config.client_credentials = nil
+	conn.client_auth_used = true
+	conn.config.session_cache = nil
+	conn.config.session = &session
+	testing.expect(t, session_resume_candidate(&conn, time.now()) == nil)
+	resumption_capture(&conn)
+	testing.expect(t, conn.have_resumption_master)
+	testing.expect_value(t, cache, before)
+}

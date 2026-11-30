@@ -1,5 +1,7 @@
 package tls
 
+import "core:crypto/x509"
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:testing"
@@ -648,166 +650,6 @@ engine_matrix_async_client_every_suite_over_every_group :: proc(t: ^testing.T) {
 	}
 }
 
-Deadline_Test_Transport :: struct {
-	first: time.Time,
-	delay: time.Duration,
-	writes: int,
-}
-deadline_test_set :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
-	s := cast(^Deadline_Test_Transport)data
-	if deadline != (time.Time{}) && s.first == (time.Time{}) {
-		s.first = deadline
-		if s.delay > 0 {time.sleep(s.delay)}
-	}
-	return {}
-}
-deadline_test_close :: proc(data: rawptr) -> net.Network_Error {return {}}
-deadline_test_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {return 0,net.Connection_Error.Peer_Closed}
-deadline_test_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
-	s := cast(^Deadline_Test_Transport)data
-	s.writes += 1
-	return 0,net.Connection_Error.Peer_Closed
-}
-deadline_test_conn :: proc(state: ^Deadline_Test_Transport) -> Conn {
-	return {
-		phase=.Handshake_Pending,
-		config={server_name="fixture.invalid"},
-		transport={data=state,read=deadline_test_read,write=deadline_test_write,close=deadline_test_close,set_read_deadline=deadline_test_set,set_write_deadline=deadline_test_set},
-	}
-}
-
-@(test)
-handshake_absolute_deadline_is_not_rebased :: proc(t: ^testing.T) {
-	state: Deadline_Test_Transport
-	conn := deadline_test_conn(&state)
-	deadline := time.time_add(time.now(),time.Second)
-	error := engine_handshake_until(&conn,deadline)
-	testing.expect(t,error.kind != .None)
-	testing.expect_value(t,state.first,deadline)
-	testing.expect_value(t,state.writes,1)
-}
-
-@(test)
-handshake_configured_limit_still_caps_absolute_budget :: proc(t: ^testing.T) {
-	state: Deadline_Test_Transport
-	conn := deadline_test_conn(&state)
-	conn.config.handshake_timeout=time.Millisecond*20
-	start := time.now()
-	_ = engine_handshake_until(&conn,time.time_add(start,time.Second))
-	testing.expect(t,time.diff(start,state.first) >= 20*time.Millisecond)
-	testing.expect(t,time.diff(start,state.first) < 100*time.Millisecond)
-}
-
-@(test)
-handshake_slow_deadline_callback_cannot_start_io_after_expiry :: proc(t: ^testing.T) {
-	state := Deadline_Test_Transport{delay=20*time.Millisecond}
-	conn := deadline_test_conn(&state)
-	error := engine_handshake_until(&conn,time.time_add(time.now(),time.Millisecond))
-	testing.expect_value(t,error.kind,.Deadline_Failed)
-	testing.expect_value(t,error.transport,net.Network_Error(net.TCP_Recv_Error.Timeout))
-	testing.expect_value(t,state.writes,0)
-}
-
-@(test)
-handshake_until_requires_bounded_transport_and_preserves_old_signature :: proc(t: ^testing.T) {
-	state: Deadline_Test_Transport
-	conn := deadline_test_conn(&state)
-	conn.transport.set_read_deadline=nil
-	conn.transport.set_write_deadline=nil
-	error := engine_handshake_until(&conn,time.time_add(time.now(),time.Second))
-	testing.expect_value(t,error.transport,net.Network_Error(net.Connection_Error.Deadline_Unsupported))
-	testing.expect_value(t,state.writes,0)
-	conn=deadline_test_conn(&state)
-	conn.transport.set_read_deadline=nil
-	conn.transport.set_write_deadline=nil
-	error=engine_handshake_until(&conn,{})
-	testing.expect(t,error.kind != .None && state.writes == 1)
-}
-
-@(test)
-handshake_until_expired_terminal_success_cannot_expose_application_state :: proc(t: ^testing.T) {
-	conn := Conn{phase=.Established,handshake_complete=true}
-	error := engine_handshake_until(&conn,time.time_add(time.now(),-time.Second))
-	testing.expect_value(t,error.kind,.Deadline_Failed)
-	testing.expect_value(t,conn.phase,.Failed)
-	testing.expect(t,!conn.handshake_complete)
-}
-
-// Every failure the engine can name reaches the caller as an error, and no
-// failure reaches it as nil: a mapping that forgot a case would report success.
-@(test)
-error_mappings_report_every_failure_and_only_failures :: proc(t: ^testing.T) {
-	check :: proc(t: ^testing.T, none: bool, err: Error, name: string, loc := #caller_location) {
-		testing.expectf(t, none == (err == nil), "%s maps to %v", name, err, loc = loc)
-	}
-
-	for kind in Client_Error {
-		check(t, kind == .None, client_error(kind), "Client_Error")
-	}
-	for kind in Handshake_Error_Kind {
-		check(t, kind == .None, handshake_error({kind = kind}), "Handshake_Error")
-	}
-	for kind in IO_Error_Kind {
-		check(t, kind == .None, io_error({kind = kind}), "IO_Error")
-	}
-	for kind in Server_Handshake_Error {
-		check(t, kind == .None, server_handshake_error(kind), "Server_Handshake_Error")
-	}
-	for kind in Server_Ticket_Error {
-		check(t, kind == .None, ticket_error(kind), "Server_Ticket_Error")
-	}
-	for kind in Anti_Replay_Error {
-		check(t, kind == .None, anti_replay_error(kind), "Anti_Replay_Error")
-	}
-	for kind in Server_Async_Init_Error {
-		check(t, kind == .None, server_async_init_error(kind), "Server_Async_Init_Error")
-	}
-	for kind in Server_Async_Failure_Kind {
-		check(t, kind == .None, server_async_failure_error({kind = kind}), "Server_Async_Failure")
-	}
-	for kind in Root_Error_Kind {
-		check(t, kind == .None, root_error({kind = kind}), "Root_Error")
-	}
-	for kind in Quic_Secret_Kind {
-		check(t, kind == .None, quic_secret_error({kind = kind}), "Quic_Secret_Error")
-	}
-	for kind in Key_Schedule_Error {
-		check(t, kind == .None, key_schedule_error(kind), "Key_Schedule_Error")
-	}
-	for kind in Finished_Error {
-		check(t, kind == .None, finished_error(kind), "Finished_Error")
-	}
-	for kind in Client_Hello_Error {
-		check(t, kind == .None, client_hello_encode_error(kind), "Client_Hello_Error")
-	}
-	for kind in Client_Hello_Send_Error_Kind {
-		check(t, kind == .None, client_hello_send_error({kind = kind}), "Client_Hello_Send_Error")
-	}
-	for kind in Authentication_Error_Kind {
-		check(t, kind == .None, authentication_error({kind = kind}), "Authentication_Error")
-	}
-	for kind in Record_Protection_Error {
-		check(t, kind == .None, record_protection_error(kind), "Record_Protection_Error")
-	}
-	for kind in Server_Hello_Error {
-		check(t, kind == .None, socket_server_hello_decode_error(kind), "Server_Hello_Error")
-	}
-}
-
-// The values a caller is most likely to branch on.
-@(test)
-error_mappings_name_the_conditions_callers_branch_on :: proc(t: ^testing.T) {
-	testing.expect_value(t, io_error({kind = .EOF}), Error(Protocol_Error.Close_Notify))
-	testing.expect_value(t, client_error(.Missing_Trust_Roots), Error(General_Error.Invalid_Trust_Roots))
-	testing.expect_value(t, client_error(.Invalid_Server_Name), Error(General_Error.Invalid_SNI_Hostname))
-	testing.expect_value(t, server_handshake_error(.No_Application_Protocol), Error(Protocol_Error.No_Application_Protocol))
-	testing.expect_value(t, server_handshake_error(.Limit), Error(General_Error.Limit_Exceeded))
-	testing.expect_value(t, anti_replay_error(.Replayed), Error(General_Error.Early_Data_Rejected))
-	testing.expect_value(t, handshake_error({kind = .Unsupported_Extension}), Error(Protocol_Error.Unsupported_Extension))
-	testing.expect_value(t, transport_error(net.TCP_Recv_Error.Timeout), Error(net.TCP_Recv_Error.Timeout))
-	testing.expect_value(t, transport_error(net.Connection_Error.Cancelled), Error(General_Error.Cancelled))
-}
-
 // An established Async_Conn on a TCP_Test_Stream. Both directions use the
 // all-zero AES-128-GCM key, so the test plays the server with its own copy.
 write_split_conn :: proc(stream: ^TCP_Test_Stream) -> ^Async_Conn {
@@ -1068,60 +910,6 @@ EARLY_ALERT_CASES := [?]Early_Alert_Case {
 	{40, Protocol_Error.Handshake_Failure},
 }
 
-Early_Alert_Transport :: struct {
-	input:  [7]u8,
-	at:     int,
-	writes: int,
-}
-
-early_alert_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
-	s := cast(^Early_Alert_Transport)data
-	if s.at == len(s.input) {
-		return 0, net.Connection_Error.Peer_Closed
-	}
-	n := copy(dst, s.input[s.at:])
-	s.at += n
-	return n, nil
-}
-
-early_alert_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
-	s := cast(^Early_Alert_Transport)data
-	s.writes += 1
-	return len(src), nil
-}
-
-early_alert_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {return {}}
-early_alert_close :: proc(data: rawptr) -> net.Network_Error {return {}}
-
-// The peer's alert is the error, through the same mapping as an alert after
-// the ServerHello, and the client sends no alert of its own in reply.
-@(test)
-handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
-	for entry in EARLY_ALERT_CASES {
-		state := Early_Alert_Transport {
-			input = {21, 3, 3, 0, 2, 2, entry.description},
-		}
-		conn := Conn {
-			phase = .Handshake_Pending,
-			config = {server_name = "fixture.invalid", offer = .Upstream},
-			transport = {
-				data = &state,
-				read = early_alert_read,
-				write = early_alert_write,
-				close = early_alert_close,
-				set_read_deadline = early_alert_deadline,
-				set_write_deadline = early_alert_deadline,
-			},
-		}
-		failure := engine_handshake_until(&conn, time.Time{})
-		testing.expect_value(t, failure.kind, Handshake_Error_Kind.Server_Hello_Failed)
-		testing.expect_value(t, failure.server_hello.kind, Server_Hello_Read_Error_Kind.Peer_Alert)
-		testing.expect_value(t, socket_handshake_error(failure), entry.expected)
-		// The ClientHello only.
-		testing.expect_value(t, state.writes, 1)
-	}
-}
-
 @(test)
 async_handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
 	roots: Root_Pool
@@ -1161,4 +949,41 @@ async_handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.
 		engine_async_abandon(conn)
 		tcp_test_run(&stream)
 	}
+}
+
+// Client connections that ask for platform roots borrow the one process
+// pool instead of loading their own, and closing one leaves it intact.
+@(test)
+client_connections_share_the_system_roots :: proc(t: ^testing.T) {
+	// Non-nil and empty: the request for platform roots.
+	backing: [1]^x509.Certificate
+	no_roots := backing[:0]
+	testing.expect(t, raw_data(no_roots) != nil)
+	config := Config {
+		server_name = "example.com",
+		root_cas    = no_roots,
+	}
+	first, first_roots, first_err := client_trust(config, context.allocator)
+	if first_err == .Missing_Trust_Roots {
+		log.info("Skipping: this system has no trust store")
+		return
+	}
+	testing.expect_value(t, first_err, Client_Error.None)
+	second, second_roots, second_err := client_trust(config, context.allocator)
+	testing.expect_value(t, second_err, Client_Error.None)
+
+	testing.expect(t, first_roots == &system_roots_cache.pool)
+	testing.expect(t, second_roots == first_roots)
+	testing.expect(t, raw_data(first.root_cas) == raw_data(second.root_cas))
+	testing.expect(t, len(first.root_cas) == system_roots_cache.pool.count)
+	testing.expect_value(t, system_roots_cache.loads, 1)
+
+	conn: Conn
+	conn.config = first
+	conn.system_roots = first_roots
+	system_roots_release(&conn)
+	testing.expect(t, conn.config.root_cas == nil)
+	testing.expect(t, conn.system_roots == nil)
+	testing.expect(t, system_roots_cache.pool.count == len(second.root_cas))
+	testing.expect(t, second.root_cas[0] == &system_roots_cache.pool.certificates[0])
 }

@@ -221,84 +221,12 @@ schedule_message_hash_follows_the_suite_hash :: proc(t: ^testing.T) {
 	}
 }
 
-// A cookie-only HelloRetryRequest naming suite and echoing session_id, as
-// hello_retry_request_decode accepts it.
-schedule_suite_retry :: proc(dst: []u8, suite: Cipher_Suite, cookie: []u8, session_id: []u8) -> []u8 {
-	at := 4
-	hello_put_u16(dst, &at, u16(LEGACY_TLS_1_2))
-	random := HELLO_RETRY_REQUEST_RANDOM
-	at += copy(dst[at:], random[:])
-	dst[at] = u8(len(session_id))
-	at += 1
-	at += copy(dst[at:], session_id)
-	hello_put_u16(dst, &at, u16(suite))
-	dst[at] = 0
-	at += 1
-	hello_put_u16(dst, &at, u16(6 + 6 + len(cookie)))
-	hello_put_extension(dst, &at, .Supported_Versions, 2)
-	hello_put_u16(dst, &at, VERSION_TLS_1_3)
-	hello_put_u16(dst, &at, RETRY_COOKIE_EXTENSION)
-	hello_put_u16(dst, &at, u16(2 + len(cookie)))
-	hello_put_u16(dst, &at, u16(len(cookie)))
-	at += copy(dst[at:], cookie)
-
-	dst[0] = u8(Handshake_Type.Server_Hello)
-	server_flight_put24(dst[1:4], at - 4)
-	return dst[:at]
-}
-
-@(test)
-schedule_retry_binds_the_transcript_to_the_retry_suite :: proc(t: ^testing.T) {
-	cookie := [?]u8{9, 8, 7}
-	suites := [?]Cipher_Suite{.TLS_AES_256_GCM_SHA384}
-	groups := [?]Named_Group{.X25519}
-
-	conn := new(Conn)
-	defer free(conn)
-	defer handshake_keys_clear(conn)
-	conn.phase = .Handshake_Pending
-	conn.config = {server_name = "example.com", offer = .Upstream, _cipher_suites = suites[:], _groups = groups[:]}
-	testing.expect_value(t, engine_client_hello_prepare(conn).kind, Client_Hello_Send_Error_Kind.None)
-	conn.phase = .Awaiting_Server_Hello
-
-	// A retry for a suite outside the offer is refused before any state moves.
-	storage: [128]u8
-	session_id := handshake_session_id(conn)
-	testing.expect_value(t, len(session_id), LEGACY_SESSION_ID_SIZE)
-	unoffered := schedule_suite_retry(storage[:], .TLS_AES_128_GCM_SHA256, cookie[:], session_id)
-	_, unoffered_error := hello_retry_request_decode(unoffered, config_cipher_suites(&conn.config), session_id)
-	testing.expect_value(t, unoffered_error, Server_Hello_Error.Unoffered_Cipher)
-
-	// The retry has to echo the legacy session id of the ClientHello.
-	other: [LEGACY_SESSION_ID_SIZE]u8
-	copy(other[:], session_id)
-	other[0] ~= 1
-	unechoed := schedule_suite_retry(storage[:], .TLS_AES_256_GCM_SHA384, cookie[:], other[:])
-	_, unechoed_error := hello_retry_request_decode(unechoed, config_cipher_suites(&conn.config), session_id)
-	testing.expect_value(t, unechoed_error, Server_Hello_Error.Session_ID_Mismatch)
-
-	retry := schedule_suite_retry(storage[:], .TLS_AES_256_GCM_SHA384, cookie[:], session_id)
-	testing.expect_value(t, server_hello_retry_accept(conn, retry).kind, Server_Hello_Read_Error_Kind.None)
-	testing.expect_value(t, conn.phase, Conn_Phase.Hello_Retry_Received)
-	testing.expect_value(t, conn.retry_message_hash_size, 4 + 48)
-	testing.expect_value(t, conn.retry_transcript_size, 4 + 48 + len(retry))
-	testing.expect_value(t, conn.retry_client_hello_size, conn.client_hello_size + 6 + len(cookie))
-
-	first: Handshake_Transcript
-	transcript_init(&first, .SHA384)
-	transcript_update(&first, conn.client_hello[:conn.client_hello_size])
-	digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
-	digest := transcript_hash(&first, digest_storage[:])
-	testing.expect_value(t, conn.retry_transcript[0], u8(Handshake_Type.Message_Hash))
-	testing.expect_value(t, string(conn.retry_transcript[4:52]), string(digest))
-	testing.expect_value(t, string(conn.retry_transcript[52:conn.retry_transcript_size]), string(retry))
-	testing.expect_value(t, client_hello_retry_hash(conn.retry_transcript[52:conn.retry_transcript_size]), hash.Algorithm.SHA384)
-}
-
 // RFC 8448 section 3, exact handshake bytes, without record headers.
 // https://www.rfc-editor.org/rfc/rfc8448.html#section-3
 TRANSCRIPT_TEST_CH :: "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+
 TRANSCRIPT_TEST_SH :: "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"
+
 TRANSCRIPT_TEST_FLIGHT :: "080000240022000a00140012001d00170018001901000101010201030104001c00024001000000000b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de100000f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3140000209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718"
 
 transcript_test_decode :: proc(s: string) -> []u8 {
