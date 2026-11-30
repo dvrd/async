@@ -24,10 +24,14 @@ test_pipe :: proc() -> [2]posix.FD {
 }
 
 // The flag is a property of any descriptor: it is set once, a second call
-// leaves the flags as they are, and a closed number is EBADF.
+// leaves the flags as they are, and a number that names no descriptor is
+// EBADF. That number is -1, not one this test closed: tests run on several
+// threads, and the kernel hands a closed number to the next open, so a
+// closed number may already be another test's descriptor.
 @(test)
 set_close_on_exec_marks_any_descriptor_and_keeps_a_set_flag :: proc(t: ^testing.T) {
 	fds := test_pipe()
+	defer posix.close(fds[0])
 	defer posix.close(fds[1])
 
 	for fd in fds {
@@ -39,8 +43,7 @@ set_close_on_exec_marks_any_descriptor_and_keeps_a_set_flag :: proc(t: ^testing.
 		testing.expect_value(t, posix.fcntl(fd, .GETFD), flags)
 	}
 
-	posix.close(fds[0])
-	error := set_close_on_exec(net.TCP_Socket(fds[0]))
+	error := set_close_on_exec(net.TCP_Socket(-1))
 	testing.expect_value(t, error, Platform_Error.EBADF)
 }
 
