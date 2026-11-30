@@ -132,7 +132,7 @@ read_record :: proc(s: ^State, r: ^Record) {
 	when ROLE == .Client {
 		for !r.held {
 			n, read := h2.connection_read(&s.c, r.handle, s.scratch[:])
-			assert(read.kind == .None)
+			assert(read == nil)
 			if n == 0 {
 				break
 			}
@@ -266,7 +266,7 @@ poll_events :: proc(s: ^State) -> bool {
 
 				if r.cancel && !r.reset_sent {
 					error := h2.connection_reset(&s.c, r.handle, .Cancel)
-					assert(error.kind == .None)
+					assert(error == nil)
 					r.reset_sent = true
 				}
 			} else {
@@ -429,11 +429,11 @@ app_step :: proc(s: ^State) -> bool {
 				fields := [1]hp.Field{{"x-native-trailer", "done", false}}
 				error := h2.connection_send_trailers(&s.c, r.handle, fields[:])
 
-				if error.kind == .Limit_Exceeded {
+				if error == h2.HTTP2_Error.Limit_Exceeded {
 					continue
 				}
 
-				assert(error.kind == .None)
+				assert(error == nil)
 				r.trailers_sent = true
 				progress = true
 			}
@@ -680,10 +680,10 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 			if !s.shutdown && s.completed == s.expected {
 				e := h2.connection_shutdown_begin(&s.c)
 
-				if e.kind == .None {
+				if e == nil {
 					s.shutdown = true; progress = true
 				} else {
-					assert(e.kind == .Limit_Exceeded)
+					assert(e == h2.HTTP2_Error.Limit_Exceeded)
 				}
 			}
 		}

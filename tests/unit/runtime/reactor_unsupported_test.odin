@@ -15,27 +15,27 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 		wake_fd = -1,
 	}
 
-	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.Unsupported)
-	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(0), 1).kind, Error_Kind.Unsupported)
+	testing.expect_value(t, reactor_kernel_init(&r), Error(General_Error.Unsupported_Operation))
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(0), 1), Error(General_Error.Unsupported_Operation))
 	reactor_kernel_detach(&r, net.TCP_Socket(0))
-	testing.expect_value(t, reactor_kernel_interrupt(&r).kind, Error_Kind.Unsupported)
+	testing.expect_value(t, reactor_kernel_interrupt(&r), Error(General_Error.Unsupported_Operation))
 	events: [1]Ready_Event
 	count, error := reactor_kernel_wait(&r, events[:], 0)
 	testing.expect_value(t, count, 0)
-	testing.expect_value(t, error.kind, Error_Kind.Unsupported)
+	testing.expect_value(t, error, Error(General_Error.Unsupported_Operation))
 	reactor_kernel_destroy(&r)
 	testing.expect_value(t, r.kernel, i32(-1))
 	testing.expect_value(t, r.wake_fd, i32(-1))
 	sent, send_error := socket_send_once(net.TCP_Socket(0), {1})
 	testing.expect_value(t, sent, 0)
-	testing.expect_value(t, send_error.kind, Error_Kind.Unsupported)
+	testing.expect_value(t, send_error, Error(General_Error.Unsupported_Operation))
 	parts := [2][]u8{{}, {1}}
 	sent, send_error = socket_send_parts_once(net.TCP_Socket(0), parts[:])
 	testing.expect_value(t, sent, 0)
-	testing.expect_value(t, send_error.kind, Error_Kind.Unsupported)
+	testing.expect_value(t, send_error, Error(General_Error.Unsupported_Operation))
 	state, probe_error := socket_probe_once(net.TCP_Socket(0))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
-	testing.expect_value(t, probe_error.kind, Error_Kind.Unsupported)
+	testing.expect_value(t, probe_error, Error(General_Error.Unsupported_Operation))
 	// No reactor, no descriptor to mark: the call succeeds without effect.
-	testing.expect_value(t, set_close_on_exec(net.TCP_Socket(0)).kind, Error_Kind.None)
+	testing.expect_value(t, set_close_on_exec(net.TCP_Socket(0)), nil)
 }

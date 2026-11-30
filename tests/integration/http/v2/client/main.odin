@@ -431,25 +431,25 @@ app_step :: proc(s: ^State) -> bool {
 				if r.target == 0 {
 					if len(r.chunk.storage) == 0 {
 						size := min(r.unread, len(s.scratch))
-						chunk, error := owned.allocate(size, s.allocator); assert(error.kind == .None)
-						n, read := h2.connection_read(&s.c, r.handle, chunk.data); assert(read.kind == .None && n == size)
+						chunk, error := owned.allocate(size, s.allocator); assert(error == nil)
+						n, read := h2.connection_read(&s.c, r.handle, chunk.data); assert(read == nil && n == size)
 						r.unread -= n; r.chunk = chunk
 					}
 
 					n := len(r.chunk.data)
 					error := h2.connection_send_data(&s.c, r.handle, &r.chunk, false)
 
-					if error.kind == .Limit_Exceeded {
+					if error == h2.HTTP2_Error.Limit_Exceeded {
 						continue
 					}
 
-					assert(error.kind == .None)
+					assert(error == nil)
 					r.body_at += n
 				}
 
 				// A body the server does not echo is read and dropped.
 				for r.target != 0 && r.unread > 0 {
-					n, read := h2.connection_read(&s.c, r.handle, s.scratch[:]); assert(read.kind == .None && n > 0)
+					n, read := h2.connection_read(&s.c, r.handle, s.scratch[:]); assert(read == nil && n > 0)
 					r.unread -= n
 				}
 				progress = true
@@ -476,11 +476,11 @@ app_step :: proc(s: ^State) -> bool {
 
 				error := h2.connection_send_trailers(&s.c, r.handle, fields[:])
 
-				if error.kind == .Limit_Exceeded {
+				if error == h2.HTTP2_Error.Limit_Exceeded {
 					continue
 				}
 
-				assert(error.kind == .None)
+				assert(error == nil)
 				r.trailers_sent = true
 				finish_record(s, &r)
 				progress = true
@@ -635,10 +635,10 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 			if !s.shutdown && s.headers_started >= s.expected {
 				e := h2.connection_shutdown_begin(&s.c)
 
-				if e.kind == .None {
+				if e == nil {
 					s.shutdown = true; progress = true
 				} else {
-					assert(e.kind == .Limit_Exceeded)
+					assert(e == h2.HTTP2_Error.Limit_Exceeded)
 				}
 			}
 		} else {
