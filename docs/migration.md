@@ -6,6 +6,57 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Capsule errors are unions, one per package
+
+Odin's own packages report an error as a union of cause enums, one union per package (`os.Error`, `compress.Error`): the variant says where the error came from and its value says what. Seven capsule error types were a struct of a `kind` and cause fields instead, with kinds (`.Allocation_Failed`, `.Budget_Rejected`, `.Backing_Failed`, `.Credential_Failed`) that only said which other field to read. They are unions now, and those kinds are gone: a failed allocation is the allocator's own `mem.Allocator_Error`, a scope's refusal the scope's `Scope_Error`, a bad certificate chain or key the `Credential_Error`. The conditions reported are the same.
+
+| Old | New |
+| --- | --- |
+| `owned.Error {kind, allocation}` (root `Owned_Error`) | `owned.Error :: union #shared_nil {General_Error, mem.Allocator_Error}` (root `Owned_Error`) |
+| `owned.Error_Kind` | `owned.General_Error` (root `Owned_General_Error`, new), without `Allocation_Failed` |
+| `budget.Error`, the enum of scope refusals (root `Budget_Error`) | `budget.Scope_Error` (root `Budget_Scope_Error`); members unchanged. The scope procedures (`reserve`, `create_child`, `close`, ...) return it, and the `budget` field of `H1_Failure`, `H2_Failure`, `WS_Close`, `Client_Failure` and `Exchange_Error`, and what `exchange_admission_error` returns, have this type |
+| `budget.Allocator_Error {kind, budget, allocation}` (root `Budget_Allocator_Error`) | `budget.Error :: union #shared_nil {Scope_Error, Allocator_Error, mem.Allocator_Error}` (root `Budget_Error`), returned by `create`, `retain`, `allocate`, `allocate_pinned`, `resize`, `deallocate`, `rebind_allocation`, `retain_allocator`, `pin_allocator`, `allocation_cost` and the `scope_tree_*` procedures |
+| `budget.Allocator_Error_Kind` | `budget.Allocator_Error`, an enum (root `Budget_Allocator_Error`), without `Budget_Rejected`, `Allocation_Failed` and `Backing_Failed` |
+| `http.Error {kind, allocation}` (root `Http_Error`) | `http.Error :: union #shared_nil {General_Error, mem.Allocator_Error}` (root `Http_Error`) |
+| `http.Error_Kind` (root `Http_Error_Kind`) | `http.General_Error` (root `Http_General_Error`), without `Allocation_Failed` |
+| `hpack.Error {kind, allocation}`, `hpack.Error_Kind` | `hpack.Error :: union #shared_nil {General_Error, mem.Allocator_Error}`; `hpack.General_Error` without `Allocation_Failed` |
+| `websocket.Message_Error {kind, allocation}` (root `WS_Message_Error`), the type of `WS_Close.message` | `websocket.Error :: union #shared_nil {Message_Error, mem.Allocator_Error}` (root `WS_Error`, new), returned by `message_prepare`, `message_finish`, `message_deliver` and `message_validate` |
+| `websocket.Message_Error_Kind` | `websocket.Message_Error`, an enum (root `WS_Message_Error`), without `Allocation_Failed` |
+| `compress.Brotli_Any_Error` | `compress.Error`; its variants, `Brotli_Error` among them, are unchanged |
+| `tls.Credential_Fault` | `tls.Credential_Error`, the enum of what is wrong with a chain or key (root `Credential_Error`); members unchanged |
+| `tls.Credential_Error {kind, credential, allocation}` (root `Credential_Error`) | `tls.Error` (root `TLS_Error`), which gains the variants `Credential_Error` and `Credential_Store_Error`. Every `credential_*`, `credential_store_*` and `credential_lease_*` procedure that returned `Credential_Fault` or the struct returns `tls.Error`, and so do the root's `credential_store_from_pem` and `credential_store_destroy` |
+| `tls.Credential_Error_Kind` | `tls.Credential_Store_Error` (root `Credential_Store_Error`, new), without `Credential_Failed` and `Allocation_Failed` |
+
+The root's `Credential_Error` changes meaning: it named the store's struct and names the credential's enum now, as in `tls`.
+
+How a consumer rewrites its code:
+
+| Old | New |
+| --- | --- |
+| `e.kind != .None`, `e.kind == .None` | `e != nil`, `e == nil` |
+| `e.kind == .X`, `expect_value(t, e.kind, .X)` | `e == .X`, `expect_value(t, e, .X)` |
+| the same when two variants of the union have a member `X` (the compiler says "Invalid type ... for implicit selector expression") | `e == budget.Allocator_Error.Overflow`, `e == tls.Credential_Store_Error.Invalid_Input`: name the enum |
+| `return {kind = .X}`, `Http_Error{kind = .X}` | `return .X`, `Http_General_Error.X` |
+| `switch e.kind { case .X: ... }` | `switch cause in e { case http.General_Error: switch cause { case .X: ... }; case mem.Allocator_Error: ... }` |
+| `e.kind == .Allocation_Failed`, `e.allocation` | `allocation, failed := e.(mem.Allocator_Error)` |
+| `budget`: `e.kind == .Budget_Rejected`, `e.budget` | `refusal, refused := e.(budget.Scope_Error)` |
+| `budget`: `e.kind == .Backing_Failed` (from `deallocate` or `resize`) | `e.(mem.Allocator_Error)`: the backing allocator's error, as for a failed allocation |
+| store: `e.kind == .Credential_Failed`, `e.credential == .Expired` | `_, bad := e.(tls.Credential_Error)`, `e == .Expired` |
+| `x: budget.Error`, `async.Budget_Error` holding a scope's reason | `budget.Scope_Error`, `async.Budget_Scope_Error` |
+
+What a union cannot say, and what replaces it:
+
+- `budget.create` and `scope_tree_adopt_operation` returned `{kind = .Invalid_Config, budget = <reason>}` for a scope they could not use. They return the scope's reason (`Scope_Error.Invalid_Handle`, `.Invalid_Config`, `.Foreign_Root`, `.Overflow`). A caller that mapped every `budget` cause to "refused" must tell these from a refusal by value: the root and `http/v2` treat `Invalid_Config`, `Invalid_Handle` and `Foreign_Root` as the caller's configuration, `Allocation_Failed` as an allocation and the rest as a refusal, whichever procedure returned them.
+- `scope_tree_open_operation` returned `{kind = .Allocation_Failed, budget = .Allocation_Failed}` when the child scope could not be allocated. It returns `Scope_Error.Allocation_Failed`.
+- `.Allocation_Failed` and `.Backing_Failed` of the budget allocator are both a `mem.Allocator_Error`. Which one it was follows from the procedure: `deallocate` only frees; `resize` allocates, then frees.
+- An `http.Error` could be `{kind = .Allocation_Failed}` with no cause. The HTTP/1.1 server (a request refused by its budget) and the HTTP/2 client (a response buffer that could not be allocated) record `.Out_Of_Memory` there now.
+
+**Hosts check**: both hosts must change when they bump their pin.
+
+- Saba uses `budget.Error` as the scope's enum in `src/core/server.odin` (two places), `src/websocket/websocket.odin`, `src/upstream/response.odin` and `tests/unit/offload/poll_test.odin`: rename to `budget.Scope_Error`. It takes `http.Error` in `src/core/request.odin` (`chunk_error_status`) and `src/core/response.odin` and `http.Error_Kind` in `tests/unit/core/chunked_request_test.odin`: read the value instead of `.kind`, and rename the enum to `http.General_Error`. `src/websocket/websocket.odin` holds a `codec.Message_Error`: it is `websocket.Error` now. Its credential store code (src/core and its tests, still on the pre-merge `tls/credentials/store` import; see "The credential packages are part of tls" below) reads `.kind` of the store's error and uses `Error_Kind`: the procedures return `tls.Error`, compared as above.
+- surf takes `async.Owned_Error` (`src/types.odin`, `body_chunk_error`), `async.Budget_Allocator_Error` (`src/budget.odin`, `budget_allocator_error`: now `async.Budget_Error`, read by variant), `async.Budget_Error` as the scope's reason (`src/types.odin`, `src/budget.odin`: now `async.Budget_Scope_Error`), `async.Http_Error` and `async.Http_Error_Kind` (`src/surf.odin`, `src/types.odin`, `src/submit.odin`: now `async.Http_General_Error`, and an allocation failure is the union's `mem.Allocator_Error` variant, not a member of the enum) and `async.Credential_Error` (`src/types.odin`, `credentials_error`: what `credential_store_from_pem` returns is `async.TLS_Error`).
+- Neither uses `hpack.Error` or `compress.Brotli_Any_Error`.
+
 ### QUIC is one package
 
 `shared:async/quic/conn`, `shared:async/quic/harness`, `shared:async/quic/ecn` and `shared:async/quic/idle` are part of `shared:async/quic`, as `tls` is one package, so those four import paths are gone. `quic/harness` was never a test harness: it is the loss recovery, congestion control and packet-number model that every connection runs on, and its names say so now. `shared:async/quic/sim`, the simulated link that only tests import, is no longer part of the library: it is the test support package `tests/support/quic_sim`. Every public name is kept and nothing changes behaviour. The names `shared:async/quic` had before (`Handshake`, `handshake_*`, `Packet_Keys`, `Retry_Tokens`, `Reset_Secrets`, `Error`, `Role`, ...) keep their names, and so do the root's `QUIC_*` and `quic_*` aliases.

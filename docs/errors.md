@@ -39,7 +39,7 @@ no field fits, the failure struct carries the detail.
 | 5 | Wrong task (section 4) | `.Wrong_Task` | none | unchanged where checked; added where missing |
 | 6 | Local policy refused: the address policy refused every resolved address; a websocket upgrade refused by policy or handshake and **already answered** | `.Refused` **(new)** | address policy: none; websocket: the failure's `status` and `upgrade` | `.Invalid_Config` (dial.odin:467), `.Unsupported` (server.odin:847), `{.Network_Error, Protocol_Failed}` for a refused `ws_dial` (websocket.odin:2360) |
 | 7 | A bound was reached: input over a configured limit (body, head, field count, message, frame, informational heads), a fixed table full (lanes, tunnel slots, DNS ids: resolver busy), a budget refusal | `.Capacity` | the failure's detail: `http` (`Body_Oversized`, `Header_Oversized`, ...), `budget` (row 8), `message`/`frame` for websocket | `{.Network_Error, Protocol_Failed}` (H1 limits), `.Invalid_Config` (DNS `.Busy`, ws message over limit), `.Network_Error` (H2 informational limit) |
-| 8 | Budget refusal (`shared:async/budget` said no: `Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`, `Budget_Rejected`; a `Foreign_Root` scope is the caller's, row 1) | `.Capacity` | `budget: Budget_Error` in the failure struct, never zero, a plain `make`'s refusal included: `H1_Failure`, `H2_Failure` (a request's trailer copy too), `WS_Close` (a refused send or peer message) | `.Allocation_Failed` + hard-coded `.Out_Of_Memory` |
+| 8 | Budget refusal (`shared:async/budget` said no: `Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`, `Budget_Rejected`; a `Foreign_Root` scope is the caller's, row 1) | `.Capacity` | `budget: Budget_Scope_Error` in the failure struct, never zero, a plain `make`'s refusal included: `H1_Failure`, `H2_Failure` (a request's trailer copy too), `WS_Close` (a refused send or peer message) | `.Allocation_Failed` + hard-coded `.Out_Of_Memory` |
 | 9 | Real allocation failure | `.Allocation_Failed` | `allocation_cause` = the allocator's own error, never hard-coded | `.Out_Of_Memory` hard-coded, cause dropped, or reported as `.Invalid_Config`/`.Network_Error` (sites in section 6) |
 | 10 | No room now (backpressure) **and the facade wakes the caller when room opens** (owner's resume, the tunnel's step, `on_writable`) | `.Pending` | none (the doc comment names the wake) | `.Capacity` in `ws_session_message_send` and `h2_tunnel_open`'s slot check |
 | 11 | Peer reset the stream (H2 `RST_STREAM`, H3 stream reset) | `.Peer_Reset` **(new)** | the failure's `peer_code` (H2/H3 code) | `.Closed` (H2 exchanges, H2/H3 requests), `.Cancelled` (H2/H3 tunnels, Saba's adapters). A TCP reset stays `.Peer_Closed`: the fork's `TCP_Recv_Error`/`TCP_Send_Error` report it as `Connection_Closed`, indistinguishable from a close |
@@ -110,14 +110,18 @@ the same slot.
 
 ### Budget refusals are told apart from out-of-memory
 
-The budget allocator turns `Budget_Rejected` into `mem.Out_Of_Memory`
-(`allocator_error`, src/budget/allocator.odin:434), so a `make` through a
+The budget allocator turns a scope's refusal into `mem.Out_Of_Memory`
+(`allocator_error`, src/budget/allocator.odin), so a `make` through a
 budget binding cannot tell the two apart. Facade allocations that are charged to a budget
-use `budget_allocate`/`budget_reserve`, which return `Budget_Allocator_Error`
-/ `Budget_Error` with the real kind, then map: `Budget_Rejected` and budget
-`Limit_Exceeded`/`Closed`/`Depth_Exceeded`/`Foreign_Root` give `.Capacity` with
-`budget` set; `Allocation_Failed`/`Backing_Failed` give `.Allocation_Failed`
-with the backing cause; `Invalid_*` give `.Invalid_Config`. This replaces
+use `budget_allocate`/`budget_reserve`, which return `Budget_Error` (the
+package's union) / `Budget_Scope_Error` (the scope's enum), then map by the
+union's variant: a `Budget_Scope_Error` is the scope's answer
+(`Limit_Exceeded`/`Closed`/`Depth_Exceeded`/`Overflow` give `.Capacity` with
+`budget` set, `Foreign_Root` and `Invalid_*` give `.Invalid_Config`); a
+`mem.Allocator_Error` is the backing allocator's failure and gives
+`.Allocation_Failed` with that cause; a `Budget_Allocator_Error` is the
+allocator's own refusal (`Invalid_*` give `.Invalid_Config`, `Overflow`
+`.Capacity`). This replaces
 `h1_budget_error` and `h1_allocator_error` (http1_server.odin:1345, 1357),
 which websocket.odin also uses. A plain `make` through a budget allocator
 (the H2 request allocator, websocket buffers) stays possible only where the
@@ -167,12 +171,35 @@ x_failure :: proc(h: ^X) -> X_Failure
 | `Server_Request` | `request_failure(r)` | `Error` | **new, D3**: why `request_reset` is true (peer reset, connection lost, response exchange failed, server cancel, websocket abnormal close) |
 | `Body_Encoder` | `body_encoder_failure(e)` | `Error` | **renames** `body_encoder_failed(e) -> bool`; `.Capacity` for an overflow of `max_output`, `.Allocation_Failed` + cause, `.Not_Initialized` for a nil or never-initialised encoder (the one exception to "zero before begin"), `.Network_Error`/`Protocol_Failed` never (the input is local) |
 
-`Budget_Error` already has a root name; `budget` is added only where a budget
+`Budget_Scope_Error` already has a root name; `budget` is added only where a budget
 can refuse that facade's allocations. Every type a failure struct uses has a
 root name (`Http_Error`, `Coding_Decode_Error`, `H2_Engine_Error`,
-`H3_Client_Error`, `WS_Upgrade_Error`, `TLS_Error`, `Budget_Error`).
+`H3_Client_Error`, `WS_Upgrade_Error`, `TLS_Error`, `Budget_Scope_Error`).
 
 ## 3. Capsule error types and bool results at the root
+
+A capsule reports an error as Odin's own packages do: one union per package,
+`Error :: union #shared_nil { ... }`, whose variant says where the error came
+from and whose value says what. There is no `kind` field and no kind that only
+says to read another field: a failed allocation is the allocator's
+`mem.Allocator_Error`, a scope's refusal the scope's `Scope_Error`.
+
+| Package | Union | Variants | Root names |
+| --- | --- | --- | --- |
+| `owned` | `Error` | `General_Error`, `mem.Allocator_Error` | `Owned_Error`, `Owned_General_Error` |
+| `budget` | `Error` (allocator and scope-tree procedures; the scope procedures return `Scope_Error` alone) | `Scope_Error`, `Allocator_Error`, `mem.Allocator_Error` | `Budget_Error`, `Budget_Scope_Error`, `Budget_Allocator_Error` |
+| `http` | `Error` | `General_Error`, `mem.Allocator_Error` | `Http_Error`, `Http_General_Error` |
+| `http/hpack` | `Error` | `General_Error`, `mem.Allocator_Error` | none |
+| `websocket` | `Error` (the message procedures; frame and upgrade return `Frame_Error` and `Upgrade_Error` alone) | `Message_Error`, `mem.Allocator_Error` | `WS_Error`, `WS_Message_Error` |
+| `compress` | `Error` (the one-shot Brotli procedures; the step codecs return `Decode_Error` alone) | `compress.General_Error`, `Brotli_Error`, `io.Error`, `runtime.Allocator_Error` | none |
+| `tls` | `Error` | among others `Credential_Error` (a chain or key) and `Credential_Store_Error` (the store) | `TLS_Error`, `Credential_Error`, `Credential_Store_Error` |
+
+Two variants of one union may share a member name (`budget.Scope_Error` and
+`budget.Allocator_Error` both have `Overflow`; `tls.Credential_Error` and
+`tls.Credential_Store_Error` both have `Invalid_Input`). Odin refuses the bare
+`.Overflow` for such a union: write the enum's name,
+`error == budget.Allocator_Error.Overflow`. A member that exists once
+compares bare, as in `error == .Limit_Exceeded`.
 
 Rule: a root proc declared in `src/*.odin` returns `Error`; the capsule's
 detail lives in the handle's failure struct. Aliases of capsule procs
@@ -187,7 +214,7 @@ capsule's types, as section 1 of docs/naming.md keeps their verbs.
 | `h1_server_failure` | `-> http.Error` | `-> H1_Failure` | section 2 |
 | `stream_tls_error` | `-> TLS_Error` | `stream_failure -> Stream_Failure` | section 2 |
 | `h3_listener_error` | `-> Error` | `h3_listener_failure -> H3_Failure` | section 2 |
-| `credential_store_from_pem`, `credential_store_destroy` | `Credential_Error` | **keep (D4)** | key material with no handle to hold a failure (`from_pem` returns nil on failure); same family as the `root_pool_*` and `server_ticket_keys_*` aliases, which return capsule errors. Alternative: `-> (^Credential_Store, Error)` and lose which PEM part failed |
+| `credential_store_from_pem`, `credential_store_destroy` | `TLS_Error` (its `Credential_Error` and `Credential_Store_Error` variants; a struct named `Credential_Error` when this was written) | **keep (D4)** | key material with no handle to hold a failure (`from_pem` returns nil on failure); same family as the `root_pool_*` and `server_ticket_keys_*` aliases, which return capsule errors. Alternative: `-> (^Credential_Store, Error)` and lose which PEM part failed |
 | `offload_submit_deferred` | `(Offload_Handle, Offload_Error)` | **keep (D4)** | the sibling of the alias `offload_submit_scoped`; changing one of the pair splits the offload surface |
 | `body_decoder_step` | `-> Coding_Decode_Result` | keep | a codec step's result (status, counts, error), not a failure report |
 | `ws_accept_h1/h2/h3` | `(WS_Refusal, Error)` | keep | `WS_Refusal` is what the caller sends; `Error` follows section 1 |
@@ -606,7 +633,7 @@ surf:
 | src/request.odin:353-356 (`request_write_failed`) | write `.Closed` = server answered early | row 12: `.Peer_Closed` |
 | src/request.odin:441-469, src/stream.odin:217-247 | read `.Peer_Closed` = end of body | unchanged |
 | src/request.odin:658-718 (`exchange_error`, `dial_tls_failed`) | reads `Client_Failure.{http, decode, tls, h2, h3, not_processed}`, `.Timeout`, `.Cancelled`, `.Allocation_Failed`, `network_cause == Protocol_Failed` for TLS | `Client_Failure.error`/`budget` added (fields kept); TLS config now `.Invalid_Config` with `tls` (row 16) instead of `Protocol_Failed`; row 8 |
-| src/budget.odin:93-111, tests/integration/budget/budget_test.odin:103, tests/support/budgets/main.odin:177, 250, 360 | budget refusals read as HTTP `.Allocation_Failed` | surf's own mapping of `Budget_Error`; unaffected unless it starts reading the root `.Capacity` |
+| src/budget.odin:93-111, tests/integration/budget/budget_test.odin:103, tests/support/budgets/main.odin:177, 250, 360 | budget refusals read as HTTP `.Allocation_Failed` | surf's own mapping of `Budget_Scope_Error` (then named `Budget_Error`); unaffected unless it starts reading the root `.Capacity` |
 | src/websocket_async.odin:902-910, 929-960 | `ws_dial_failure` 3-tuple; `stream_tls_error`; switches `.Timeout`, `.Cancelled`, `.Stopping`, `.Invalid_Config`, `.Allocation_Failed`, reads `network_cause` | `WS_Failure`; `stream_failure`; `.Refused` for a refused upgrade |
 | src/websocket_async.odin:996 | `ws_session_message_next` bool | `-> Error` |
 | src/websocket_async.odin:1025-1037 | `ws_session_message_send` `.Capacity` = queue full | row 10: `.Pending`; `.Capacity` now means over the message limit |
@@ -624,7 +651,7 @@ Approved at step 1 of plan 036 (review of commit 83a5f1c).
 | D1 | New kinds | Add `Wrong_Phase`, `Peer_Reset` and `Refused`, appended to `Error_Kind`. |
 | D2 | `h2_tunnel_failure`; a failed `ws_session_init` | Add `h2_tunnel_failure`. `WS_Session` keeps `ws_session_closed` as its accessor; a failed init's detail goes only into the returned `Error`. |
 | D3 | `server_failure`, `request_failure` | Add both: `request_failure(r) -> Error`, `server_failure(s) -> Server_Failure`. |
-| D4 | `Credential_Error`, `Offload_Error` at the root | Keep both. |
+| D4 | `Credential_Error`, `Offload_Error` at the root | Keep both. (The credential store's procedures have since returned `TLS_Error`: section 3.) |
 | D5 | Wrong-task call to a void or query proc | Panics through `ensure`: it is a programming error, and a silent no-op leaks. Each affected doc comment says so. |
 | D6 | Cancelled-task teardown | The runtime change of section 5: a cancelled task may wait with a deadline. `STREAM_WAIT_RETRY` goes once the wait works; a cancel test counts resumes to show teardown no longer busy-yields. |
 | D7 | `dial_finish`/`accept_tls_finish` after open | Return `.None` again (idempotent), documented. |
@@ -653,7 +680,7 @@ Where the result differs from the draft:
 | Section 5, rule 4 | One helper, `stream_teardown`, with `STREAM_TEARDOWN_TIMEOUT` (1 s) | The facades share it; a Stream that cannot be waited on, or does not settle in time, ends the teardown and `stream_destroy` releases the rest. |
 | `body_decoder_init` refusals of a validated config are row 21 | `.Invalid_Config`, unchanged | `max_encoded_bytes` and `max_decoded_bytes` reach the capsule unchecked: a refusal can be the caller's. |
 | `stream_dial_tls` allocation failure | `.Allocation_Failed` with its cause, through `error_from_tls` | As drafted; noted because the dial used to report it as `.Invalid_Config`. |
-| Section 1, budget refusals: facades allocate with `budget_allocate`/`budget_reserve`; `Foreign_Root` is `.Capacity` | No facade calls `budget_allocate`. A binding or scope the facade opens maps its error through `budget_allocator_failure`/`budget_failure` (src/errors.odin) and keeps it in `budget`: `Budget_Rejected`, `Overflow`, `Limit_Exceeded`, `Closed`, `Depth_Exceeded` → `.Capacity`; `Foreign_Root` and `Invalid_*` → `.Invalid_Config`; `Allocation_Failed`/`Backing_Failed` → `.Allocation_Failed` with the backing cause (`.Out_Of_Memory` when there is none); `Unsupported_Mode` → `.Unsupported`. A plain `make` through a budget allocator goes through `allocation_failure_budget`, which reads the binding's `rejected` count before and after: `.Capacity` for a refusal, with the binding's `last_rejection` (`budget.Stats`, the scope's reason: `Limit_Exceeded`, `Closed`, ...) for `budget`; else `.Allocation_Failed` with the allocator's cause. The HTTP/1.1 client and server keep that reason in `budget`, the HTTP/2 server in `H2_Failure.budget` for a request's trailer copy, and a websocket session in `WS_Close.budget` (`ws_session_message_send`, a message the peer sends) | A foreign root is a scope from another tree that the caller passed: a wrong argument, not a full budget. The count tells a refusal from out-of-memory; `last_rejection` says which `Budget_Error` it was. It is the binding's latest refusal, and each facade binding is used by its own task only. |
+| Section 1, budget refusals: facades allocate with `budget_allocate`/`budget_reserve`; `Foreign_Root` is `.Capacity` | No facade calls `budget_allocate`. A binding or scope the facade opens maps its error through `budget_allocator_failure`/`budget_failure` (src/errors.odin) and keeps it in `budget`: the scope's `Overflow`, `Limit_Exceeded`, `Closed`, `Depth_Exceeded` → `.Capacity`; `Foreign_Root` and `Invalid_*` → `.Invalid_Config`; the scope's `Allocation_Failed` and a backing allocator's `mem.Allocator_Error` → `.Allocation_Failed` with the backing cause (`.Out_Of_Memory` when there is none); `Unsupported_Mode` → `.Unsupported`. A plain `make` through a budget allocator goes through `allocation_failure_budget`, which reads the binding's `rejected` count before and after: `.Capacity` for a refusal, with the binding's `last_rejection` (`budget.Stats`, the scope's reason: `Limit_Exceeded`, `Closed`, ...) for `budget`; else `.Allocation_Failed` with the allocator's cause. The HTTP/1.1 client and server keep that reason in `budget`, the HTTP/2 server in `H2_Failure.budget` for a request's trailer copy, and a websocket session in `WS_Close.budget` (`ws_session_message_send`, a message the peer sends) | A foreign root is a scope from another tree that the caller passed: a wrong argument, not a full budget. The count tells a refusal from out-of-memory; `last_rejection` says which `Budget_Error` it was. It is the binding's latest refusal, and each facade binding is used by its own task only. |
 | `WS_Failure { status, upgrade, http, decode, tls, budget }` | no `budget` | A dial's allocations are not charged to a budget scope; a failed `ws_session_init` returns its budget refusal in the `Error` alone (D2). |
 
 Left as they were (each reports the closest row, not the exact cause):
