@@ -157,7 +157,7 @@ HTTP_MAX_REDIRECTS	alias	http_api.MAX_REDIRECTS
 Handler	type	#type proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result
 Http_Alt_Svc	alias	http_api.Alt_Svc
 Http_Error	alias	http_api.Error
-Http_Error_Kind	alias	http_api.Error_Kind
+Http_General_Error	alias	http_api.General_Error
 Http_Header	alias	http_api.Header
 Http_Method	alias	http_api.Method
 Http_Request	alias	http_api.Request

@@ -6,7 +6,7 @@ import "core:testing"
 alt_svc_parse_reads_alternatives_and_parameters :: proc(t: ^testing.T) {
 	out: [4]Alt_Svc
 	count, clear, error := alt_svc_parse(`h3=":443"; ma=3600, h3-29="alt.example:8443";persist=1 , h2="[::1]:443"`, out[:])
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect(t, !clear)
 	testing.expect_value(t, count, 3)
 	testing.expect_value(t, out[0], Alt_Svc{protocol = "h3", host = "", port = 443, max_age = 3600})
@@ -20,7 +20,7 @@ alt_svc_parse_reads_alternatives_and_parameters :: proc(t: ^testing.T) {
 	// Unknown parameters, quoted parameter values, upper-case names, an
 	// overflowing ma and empty list elements.
 	count, clear, error = alt_svc_parse(` , h3=":8443"; v="1,2"; MA=99999999999; Persist=0 ,`, out[:])
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, out[0], Alt_Svc{protocol = "h3", port = 8443, max_age = max(u32)})
 }
@@ -28,16 +28,16 @@ alt_svc_parse_reads_alternatives_and_parameters :: proc(t: ^testing.T) {
 @(test)
 alt_svc_parse_reports_clear_and_drops_alternatives_past_out :: proc(t: ^testing.T) {
 	count, clear, error := alt_svc_parse(" clear ", nil)
-	testing.expect(t, clear && count == 0 && error.kind == .None)
+	testing.expect(t, clear && count == 0 && error == nil)
 
 	one: [1]Alt_Svc
 	count, clear, error = alt_svc_parse(`h3=":443", h3=":444"`, one[:])
-	testing.expect(t, !clear && count == 1 && error.kind == .None)
+	testing.expect(t, !clear && count == 1 && error == nil)
 	testing.expect_value(t, one[0].port, 443)
 
 	// Alternatives past out are still validated.
 	count, clear, error = alt_svc_parse(`h3=":443", h3=":0"`, one[:])
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Header)
+	testing.expect_value(t, error, General_Error.Invalid_Header)
 	testing.expect_value(t, count, 0)
 }
 
@@ -72,7 +72,7 @@ alt_svc_parse_refuses_malformed_values :: proc(t: ^testing.T) {
 			"h3=\":443\"; v=\"unterminated",
 		}) {
 		count, clear, error := alt_svc_parse(value, out[:])
-		testing.expectf(t, error.kind == .Invalid_Header && count == 0 && !clear, "%q: %v %v %v", value, count, clear, error.kind)
+		testing.expectf(t, error == .Invalid_Header && count == 0 && !clear, "%q: %v %v %v", value, count, clear, error)
 	}
 }
 
@@ -145,7 +145,7 @@ alt_svc_parse_survives_mutated_values :: proc(t: ^testing.T) {
 		value := fuzz_mutate(&state, seeds[round % len(seeds)], storage[:])
 		count, clear, error := alt_svc_parse(value, out[:])
 
-		if error.kind != .None {
+		if error != nil {
 			testing.expect(t, count == 0 && !clear, "an error with a result")
 			continue
 		}

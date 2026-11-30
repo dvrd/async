@@ -40,7 +40,7 @@ write_head :: proc(t: ^testing.T, item: ^Exchange_Body, wire: ^[dynamic]u8) {
 	testing.expect(t, ready)
 	buffer: [http.MAX_HEADER_SIZE]u8
 	n, error := v1.response_head_encode(buffer[:], head, item.request_method)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	append(wire, ..buffer[:n])
 }
 
@@ -99,7 +99,7 @@ asset_uses_real_v1_codec_after_request_arena_is_destroyed :: proc(t: ^testing.T)
 	testing.expect_value(t, item.state, .Complete)
 	testing.expect_value(t, tracker.current_memory_allocated, 0)
 	decoded, consumed, error := v1.response_header_decode(wire[:])
-	testing.expect(t, error.kind == .None && decoded.status == 200 && decoded.content_length == 5)
+	testing.expect(t, error == nil && decoded.status == 200 && decoded.content_length == 5)
 	testing.expect_value(t, string(wire[consumed:]), "asset")
 }
 
@@ -139,7 +139,7 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 	testing.expect_value(t, exchange_complete(&item).kind, .None)
 	testing.expect(t, b.releases == 1 && item.produced_bytes == 6)
 	head, n, error := v1.response_header_decode(wire[:])
-	testing.expect(t, error.kind == .None && head.framing == .EOF && string(wire[n:]) == "abcdef")
+	testing.expect(t, error == nil && head.framing == .EOF && string(wire[n:]) == "abcdef")
 }
 
 @(test)
@@ -172,7 +172,7 @@ fake_multiplexed_driver_isolates_reset_of_one_exchange :: proc(t: ^testing.T) {
 	testing.expect(t, exchange_release_body(&streams[1]))
 	testing.expect_value(t, exchange_complete(&streams[1]).kind, .None)
 	testing.expect(t, slots[0].releases == 1 && slots[1].releases == 1)
-	testing.expect(t, !exchange_cancel(&streams[0]) && !exchange_fail(&streams[1], {kind = .IO_Failed}))
+	testing.expect(t, !exchange_cancel(&streams[0]) && !exchange_fail(&streams[1], .IO_Failed))
 }
 
 @(test)
@@ -211,7 +211,7 @@ head_and_status_body_rules_are_version_independent :: proc(t: ^testing.T) {
 	n, error := v1.response_head_encode(buffer[:], {status = 100, content_length = 0})
 	testing.expect(
 		t,
-		error.kind == .None &&
+		error == nil &&
 		!strings.contains(string(buffer[:n]), "Content-Length:") &&
 		!strings.contains(string(buffer[:n]), "Transfer-Encoding:"),
 	)
@@ -227,8 +227,8 @@ length_mismatch_and_failure_release_without_implying_delivery :: proc(t: ^testin
 	chunk := chunk_from(&slot, "abc")
 	testing.expect_value(t, exchange_submit(&item, &chunk), .Accepted)
 	testing.expect_value(t, exchange_finish(&item).kind, .Length_Mismatch)
-	testing.expect(t, item.state == .Failed && item.failure.kind == .Invalid_Content_Length && slot.releases == 1)
-	testing.expect(t, !exchange_cancel(&item) && !exchange_fail(&item, {kind = .IO_Failed}))
+	testing.expect(t, item.state == .Failed && item.failure == .Invalid_Content_Length && slot.releases == 1)
+	testing.expect(t, !exchange_cancel(&item) && !exchange_fail(&item, .IO_Failed))
 	late := chunk_from(&slot, "late")
 	testing.expect_value(t, exchange_submit(&item, &late), .Closed)
 	testing.expect(t, owned.valid(&late))
@@ -371,13 +371,13 @@ v1_encoder_rejects_short_or_aliasing_buffers_before_writing :: proc(t: ^testing.
 	buffer: [512]u8
 	buffer[0] = 's'
 	_, short := v1.response_head_encode(buffer[:1], {status = 200, content_length = 0})
-	testing.expect(t, short.kind == .Destination_Undersized && buffer[0] == 's')
+	testing.expect(t, short == .Destination_Undersized && buffer[0] == 's')
 	copy(buffer[:], "Valid")
 	headers := []http.Header{{string(buffer[:5]), "yes"}}
 	_, alias := v1.response_head_encode(buffer[:], {status = 200, headers = headers, content_length = 0})
-	testing.expect(t, alias.kind == .Overlapping_Buffers && string(buffer[:5]) == "Valid")
+	testing.expect(t, alias == .Overlapping_Buffers && string(buffer[:5]) == "Valid")
 	_, status := v1.response_head_encode(buffer[:], {status = 600, content_length = 0})
-	testing.expect_value(t, status.kind, .Invalid_Status)
+	testing.expect_value(t, status, .Invalid_Status)
 }
 
 @(test)
@@ -1088,7 +1088,7 @@ managed_cancel_failure_and_length_mismatch_release_retained_bytes_and_stream :: 
 		if mode == 0 {
 			assert(exchange_cancel(&item))
 		} else if mode == 1 {
-			assert(exchange_fail(&item, {kind = .Invalid_Content_Length}))
+			assert(exchange_fail(&item, .Invalid_Content_Length))
 		} else {
 			testing.expect_value(t, exchange_finish(&item).kind, .Length_Mismatch)
 		}

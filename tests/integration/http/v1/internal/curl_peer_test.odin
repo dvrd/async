@@ -69,7 +69,7 @@ h1_curl_serve :: proc(worker: ^thread.Thread) {
 	written, encode_err := response_head_encode(wire[:], meta)
 	head := string(wire[:written])
 	job.head_ok =
-		encode_err.kind == .None &&
+		encode_err == nil &&
 		strings.contains(head, "HTTP/1.1 200") &&
 		strings.contains(head, "Content-Length: 13\r\n")
 

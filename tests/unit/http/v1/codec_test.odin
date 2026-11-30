@@ -63,7 +63,7 @@ native_methods_encode_with_explicit_body_policy :: proc(t: ^testing.T) {
 
 		storage: [http.MAX_HEADER_SIZE]u8
 		count, err := request_encode(storage[:], request)
-		testing.expectf(t, err.kind == .None, "%v: %v", method, err)
+		testing.expectf(t, err == nil, "%v: %v", method, err)
 		wire := string(storage[:count])
 		testing.expect(
 			t,
@@ -73,7 +73,7 @@ native_methods_encode_with_explicit_body_policy :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.contains(wire, "Content-Length: 0\r\n"), http.request_body_allowed(method))
 		request.body = []u8{1, 2, 3}
 		_, err = request_encode(storage[:], request)
-		testing.expect_value(t, err.kind, http.request_body_allowed(method) ? .None : .Invalid_Method)
+		testing.expect_value(t, err, http.request_body_allowed(method) ? http.General_Error.None : .Invalid_Method)
 	}
 
 	request := http.Request {
@@ -83,7 +83,7 @@ native_methods_encode_with_explicit_body_policy :: proc(t: ^testing.T) {
 
 	storage: [http.MAX_HEADER_SIZE]u8
 	_, err := request_encode(storage[:], request)
-	testing.expect_value(t, err.kind, .Invalid_Method)
+	testing.expect_value(t, err, .Invalid_Method)
 }
 
 @(test)
@@ -91,7 +91,7 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 	head, _, err := response_header_decode(
 		transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n"),
 	)
-	testing.expect_value(t, err.kind, .None)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, head.framing, .Length)
 	response_apply_method(&head, .HEAD)
 	testing.expect_value(t, head.framing, .None)
@@ -103,7 +103,7 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 			"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",
 		}) {
 		parsed, _, e := response_header_decode(transmute([]u8)wire)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, parsed.framing, .None)
 	}
 }
@@ -112,7 +112,7 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testing.T) {
 	for sample in ([]struct {
 			wire: string,
-			kind: http.Error_Kind,
+			kind: http.General_Error,
 		} {
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
@@ -121,12 +121,12 @@ response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testi
 			{"HTTP/1.1 200 OK\r\n", .Header_Incomplete},
 		}) {
 		_, _, e := response_header_decode(transmute([]u8)sample.wire)
-		testing.expect_value(t, e.kind, sample.kind)
+		testing.expect_value(t, e, sample.kind)
 	}
 
 	wire := "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"
 	_, consumed, e := response_header_decode(transmute([]u8)wire)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect_value(t, wire[consumed:], "body")
 }
 
@@ -209,7 +209,7 @@ h1_bounded_frame_gate :: proc(t: ^testing.T) {
 h1_gate_response_frames :: proc(t: ^testing.T) {
 	partial := transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n")
 	_, consumed, err := response_header_decode(partial)
-	testing.expect(t, err.kind == .Header_Incomplete && consumed == 0, "truncated response head accepted")
+	testing.expect(t, err == .Header_Incomplete && consumed == 0, "truncated response head accepted")
 
 	oversize: [http.MAX_HEADER_SIZE + 1]u8
 	for &c in oversize {
@@ -220,32 +220,32 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	oversize[len(oversize) - 2] = '\r'
 	oversize[len(oversize) - 1] = '\n'
 	_, consumed, err = response_header_decode(oversize[:])
-	testing.expect(t, err.kind == .Header_Oversized && consumed == 0, "oversize response head accepted")
+	testing.expect(t, err == .Header_Oversized && consumed == 0, "oversize response head accepted")
 
 	open: [http.MAX_HEADER_SIZE]u8
 	for &c in open {
 		c = 'y'
 	}
 	_, consumed, err = response_header_decode(open[:])
-	testing.expect(t, err.kind == .Header_Oversized && consumed == 0, "cap-sized unterminated response head accepted")
+	testing.expect(t, err == .Header_Oversized && consumed == 0, "cap-sized unterminated response head accepted")
 
 	malformed := transmute([]u8)string("HTTP/1.1 99 X\r\n\r\n")
 	_, consumed, err = response_header_decode(malformed)
-	testing.expect(t, err.kind == .Invalid_Status && consumed == 0, "malformed status accepted")
+	testing.expect(t, err == .Invalid_Status && consumed == 0, "malformed status accepted")
 
 	ok := transmute([]u8)string("HTTP/1.1 204 No Content\r\n\r\n")
 	head: Response_Head
 	head, consumed, err = response_header_decode(ok)
-	testing.expect(t, err.kind == .None && consumed == len(ok) && head.status == 204 && head.framing == .None)
+	testing.expect(t, err == nil && consumed == len(ok) && head.status == 204 && head.framing == .None)
 
 	encoded: [128]u8
 	for &b in encoded {
 		b = 0xa5
 	}
 	n, encode_err := response_head_encode(encoded[:8], {status = 204, content_length = -1})
-	testing.expect(t, encode_err.kind == .Destination_Undersized && n == 0, "short response encode wrote bytes")
+	testing.expect(t, encode_err == .Destination_Undersized && n == 0, "short response encode wrote bytes")
 	n, encode_err = response_head_encode(encoded[:], {status = 204, content_length = -1})
-	testing.expect(t, encode_err.kind == .None && n > 0 && n <= len(encoded))
+	testing.expect(t, encode_err == nil && n > 0 && n <= len(encoded))
 
 	huge_value: [http.MAX_HEADER_SIZE]u8
 	for &c in huge_value {
@@ -263,7 +263,7 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	}
 	before := scratch
 	n, encode_err = response_head_encode(scratch[:], huge)
-	testing.expect(t, encode_err.kind == .Header_Oversized && n == 0, "oversize response encode accepted")
+	testing.expect(t, encode_err == .Header_Oversized && n == 0, "oversize response encode accepted")
 	testing.expect_value(t, scratch, before)
 }
 
@@ -301,9 +301,9 @@ h1_gate_request_frames :: proc(t: ^testing.T) {
 		b = 0xa5
 	}
 	n, err := request_encode(dst[:16], request)
-	testing.expect(t, err.kind == .Destination_Undersized && n == 0, "short request encode wrote bytes")
+	testing.expect(t, err == .Destination_Undersized && n == 0, "short request encode wrote bytes")
 	n, err = request_encode(dst[:], request)
-	testing.expect(t, err.kind == .None && n > 0 && n <= len(dst))
+	testing.expect(t, err == nil && n > 0 && n <= len(dst))
 
 	pad: [http.MAX_HEADER_SIZE]u8
 	for &c in pad {
@@ -316,52 +316,52 @@ h1_gate_request_frames :: proc(t: ^testing.T) {
 	}
 	before := small
 	n, err = request_encode(small[:], request)
-	testing.expect(t, err.kind == .Header_Oversized && n == 0, "oversize request encode accepted")
+	testing.expect(t, err == .Header_Oversized && n == 0, "oversize request encode accepted")
 	testing.expect_value(t, small, before)
 }
 
 @(private)
 h1_gate_chunk_frames :: proc(t: ^testing.T) {
 	state: Chunk_Decoder
-	testing.expect_value(t, chunk_decoder_init(&state, http.MAX_BODY_SIZE + 1).kind, .Invalid_Config)
+	testing.expect_value(t, chunk_decoder_init(&state, http.MAX_BODY_SIZE + 1), .Invalid_Config)
 
 	body: [8]u8
 	for &b in body {
 		b = 0xa5
 	}
 	before := body
-	testing.expect_value(t, chunk_decoder_init(&state, 4).kind, .None)
+	testing.expect_value(t, chunk_decoder_init(&state, 4), nil)
 	consumed, written, done, err := chunk_decoder_feed(&state, transmute([]u8)string("5\r\nHELLO\r\n"), body[:])
-	testing.expect(t, err.kind == .Body_Oversized && !done && written == 0, "oversize chunk accepted")
+	testing.expect(t, err == .Body_Oversized && !done && written == 0, "oversize chunk accepted")
 	testing.expect(t, consumed > 0)
 	testing.expect_value(t, body, before)
 
-	testing.expect_value(t, chunk_decoder_init(&state, 8).kind, .None)
+	testing.expect_value(t, chunk_decoder_init(&state, 8), nil)
 	_, _, done, err = chunk_decoder_feed(&state, transmute([]u8)string("5\r\nab"), body[:])
-	testing.expect(t, err.kind == .None && !done, "truncated chunk completed")
-	testing.expect_value(t, chunk_decoder_finish(&state).kind, .Unexpected_EOF)
+	testing.expect(t, err == nil && !done, "truncated chunk completed")
+	testing.expect_value(t, chunk_decoder_finish(&state), .Unexpected_EOF)
 
 	line: [CHUNK_LINE_LIMIT + 1]u8
 	for &c in line {
 		c = '1'
 	}
-	testing.expect_value(t, chunk_decoder_init(&state, 8).kind, .None)
+	testing.expect_value(t, chunk_decoder_init(&state, 8), nil)
 	_, _, done, err = chunk_decoder_feed(&state, line[:], body[:])
-	testing.expect(t, err.kind == .Header_Oversized && !done, "oversize chunk-size line accepted")
+	testing.expect(t, err == .Header_Oversized && !done, "oversize chunk-size line accepted")
 
-	testing.expect_value(t, chunk_decoder_init(&state, 8).kind, .None)
+	testing.expect_value(t, chunk_decoder_init(&state, 8), nil)
 	_, _, done, err = chunk_decoder_feed(&state, transmute([]u8)string("zz\r\n"), body[:])
-	testing.expect(t, err.kind == .Invalid_Chunk && !done, "malformed chunk accepted")
+	testing.expect(t, err == .Invalid_Chunk && !done, "malformed chunk accepted")
 
 	wire := transmute([]u8)string("4\r\nwiki\r\n0\r\n\r\nNEXT")
-	testing.expect_value(t, chunk_decoder_init(&state, 4).kind, .None)
+	testing.expect_value(t, chunk_decoder_init(&state, 4), nil)
 	for &b in body {
 		b = 0
 	}
 	consumed, written, done, err = chunk_decoder_feed(&state, wire, body[:])
-	testing.expect(t, err.kind == .None && done && written == 4 && string(body[:written]) == "wiki")
+	testing.expect(t, err == nil && done && written == 4 && string(body[:written]) == "wiki")
 	testing.expect_value(t, string(wire[consumed:]), "NEXT")
-	testing.expect_value(t, chunk_decoder_finish(&state).kind, .None)
+	testing.expect_value(t, chunk_decoder_finish(&state), nil)
 }
 
 // A chunked request head carries Transfer-Encoding: chunked in place of
@@ -375,7 +375,7 @@ request_encode_chunked_writes_transfer_encoding :: proc(t: ^testing.T) {
 	}
 	dst: [512]u8
 	n, error := request_encode_chunked(dst[:], request, .Keep_Alive, {})
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(dst[:n]),
@@ -385,24 +385,24 @@ request_encode_chunked_writes_transfer_encoding :: proc(t: ^testing.T) {
 
 	// The size it reports to a short destination is the head's exact size.
 	_, short := request_encode_chunked(dst[:n - 1], request, .Keep_Alive, {})
-	testing.expect_value(t, short.kind, http.Error_Kind.Destination_Undersized)
+	testing.expect_value(t, short, http.General_Error.Destination_Undersized)
 
 	get := http.Request {
 		method = .GET,
 		url    = "http://example.test/",
 	}
 	_, refused := request_encode_chunked(dst[:], get, .Keep_Alive, {})
-	testing.expect_value(t, refused.kind, http.Error_Kind.Invalid_Method)
+	testing.expect_value(t, refused, http.General_Error.Invalid_Method)
 
 	buffered := request
 	buffered.body = {1}
 	_, refused = request_encode_chunked(dst[:], buffered, .Keep_Alive, {})
-	testing.expect_value(t, refused.kind, http.Error_Kind.Invalid_Content_Length)
+	testing.expect_value(t, refused, http.General_Error.Invalid_Content_Length)
 
 	reserved := request
 	reserved.headers = {{"Transfer-Encoding", "chunked"}}
 	_, refused = request_encode_chunked(dst[:], reserved, .Keep_Alive, {})
-	testing.expect_value(t, refused.kind, http.Error_Kind.Reserved_Header)
+	testing.expect_value(t, refused, http.General_Error.Reserved_Header)
 
 	// The head over MAX_HEADER_SIZE is refused once Transfer-Encoding is
 	// counted: 121 bytes around the value with Content-Length: 0, 9 more with
@@ -412,8 +412,8 @@ request_encode_chunked_writes_transfer_encoding :: proc(t: ^testing.T) {
 	big := make([]u8, http.MAX_HEADER_SIZE + 64, context.temp_allocator)
 	_, fixed := request_encode_profile(big, long, .Keep_Alive, {}, 0)
 	_, oversized := request_encode_chunked(big, long, .Keep_Alive, {})
-	testing.expect_value(t, fixed.kind, http.Error_Kind.None)
-	testing.expect_value(t, oversized.kind, http.Error_Kind.Header_Oversized)
+	testing.expect_value(t, fixed, nil)
+	testing.expect_value(t, oversized, http.General_Error.Header_Oversized)
 }
 
 @(test)
@@ -425,7 +425,7 @@ content_encoding_literal_wire_and_legacy :: proc(t: ^testing.T) {
 
 	buffer: [256]u8
 	n, error := request_encode_content(buffer[:], request, .Keep_Alive, .Gzip, 123)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(buffer[:n]),
@@ -437,8 +437,8 @@ content_encoding_literal_wire_and_legacy :: proc(t: ^testing.T) {
 		legacy, explicit: [256]u8
 		a, e := request_encode_content(legacy[:], request, profile, .Identity, 123)
 		b, f := request_encode_content(explicit[:], request, profile, .Identity, 123)
-		testing.expect_value(t, e.kind, .None)
-		testing.expect_value(t, f.kind, .None)
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, f, nil)
 		testing.expect(t, a == b && bytes.equal(legacy[:a], explicit[:b]))
 	}
 
@@ -447,7 +447,7 @@ content_encoding_literal_wire_and_legacy :: proc(t: ^testing.T) {
 	context.temp_allocator = mem.panic_allocator()
 	defer context = previous
 	_, allocation_free := request_encode_content(buffer[:], request, .Close, .Gzip)
-	testing.expect_value(t, allocation_free.kind, .None)
+	testing.expect_value(t, allocation_free, nil)
 }
 
 @(test)
@@ -458,14 +458,14 @@ content_encoding_bounds_and_atomic_rejection :: proc(t: ^testing.T) {
 
 	buffer: [http.MAX_HEADER_SIZE]u8
 	n, error := request_encode_content(buffer[:], request, .Keep_Alive, .Gzip)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	exact, exact_error := request_encode_content(buffer[:n], request, .Keep_Alive, .Gzip)
-	testing.expect(t, exact == n && exact_error.kind == .None)
+	testing.expect(t, exact == n && exact_error == nil)
 
 	for test in ([]struct {
 			coding: Request_Accept_Encoding,
 			size:   int,
-			kind:   http.Error_Kind,
+			kind:   http.General_Error,
 		}{{.Gzip, n - 1, .Destination_Undersized}, {cast(Request_Accept_Encoding)99, len(buffer), .Invalid_Config}}) {
 		for &b in buffer {
 			b = 0xa5
@@ -473,7 +473,7 @@ content_encoding_bounds_and_atomic_rejection :: proc(t: ^testing.T) {
 		before := buffer
 		count, invalid := request_encode_content(buffer[:test.size], request, .Keep_Alive, test.coding)
 		testing.expect_value(t, count, 0)
-		testing.expect_value(t, invalid.kind, test.kind)
+		testing.expect_value(t, invalid, test.kind)
 		testing.expect(t, bytes.equal(buffer[:], before[:]))
 	}
 
@@ -486,17 +486,17 @@ content_encoding_bounds_and_atomic_rejection :: proc(t: ^testing.T) {
 
 	request.headers = {{"X", string(value[:])}}
 	_, oversized := request_encode_content(buffer[:], request, .Close, .Gzip)
-	testing.expect_value(t, oversized.kind, .Header_Oversized)
+	testing.expect_value(t, oversized, .Header_Oversized)
 	request.headers = nil
 	base, base_error := request_encode_content(buffer[:], request, .Close, .Identity)
-	testing.expect_value(t, base_error.kind, .None)
+	testing.expect_value(t, base_error, nil)
 	request.headers = {{"X", string(value[:http.MAX_HEADER_SIZE - base - 5])}}
 	full, fits := request_encode_content(buffer[:], request, .Close, .Identity)
-	testing.expect(t, fits.kind == .None && full == http.MAX_HEADER_SIZE)
+	testing.expect(t, fits == nil && full == http.MAX_HEADER_SIZE)
 	before := buffer
 	count, coding_overflow := request_encode_content(buffer[:], request, .Close, .Gzip)
 	testing.expect_value(t, count, 0)
-	testing.expect_value(t, coding_overflow.kind, .Header_Oversized)
+	testing.expect_value(t, coding_overflow, .Header_Oversized)
 	testing.expect(t, bytes.equal(buffer[:], before[:]))
 }
 
@@ -517,7 +517,7 @@ content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
 			.Gzip,
 		)
 		testing.expect_value(t, n, 0)
-		testing.expect_value(t, error.kind, .Reserved_Header)
+		testing.expect_value(t, error, .Reserved_Header)
 		testing.expect(t, bytes.equal(buffer[:], before[:]))
 	}
 
@@ -526,7 +526,7 @@ content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
 	before := buffer
 	n, error := request_encode_content(buffer[:], {url = string(buffer[:len(url)])}, .Close, .Gzip)
 	testing.expect_value(t, n, 0)
-	testing.expect_value(t, error.kind, .Overlapping_Buffers)
+	testing.expect_value(t, error, .Overlapping_Buffers)
 	testing.expect(t, bytes.equal(buffer[:], before[:]))
 }
 
@@ -618,7 +618,7 @@ response_head_decoder_survives_mutated_responses :: proc(t: ^testing.T) {
 		wire := fuzz_mutate(&state, seeds[round % len(seeds)], storage[:])
 		head, consumed, err := response_header_decode(wire)
 
-		if err.kind == .None {
+		if err == nil {
 			accepted += 1
 			testing.expect(t, consumed > 0 && consumed <= len(wire), "consumed outside the input")
 			testing.expect(t, head.header_count <= http.MAX_HEADERS, "more headers than the head holds")
@@ -690,14 +690,14 @@ persistence_request_literal_profiles_and_legacy :: proc(t: ^testing.T) {
 			}
 
 			n, error := request_encode_content(wire[:], sample.request, profile, .Identity, sample.length)
-			testing.expect_value(t, error.kind, .None)
+			testing.expect_value(t, error, nil)
 			testing.expect_value(t, n, want)
 			testing.expect(t, bytes.equal(wire[:n], expected[:want]))
 
 			if profile == .Close {
 				old: [512]u8
 				count, legacy := request_encode(old[:], sample.request, sample.length)
-				testing.expect_value(t, legacy.kind, .None)
+				testing.expect_value(t, legacy, nil)
 				testing.expect(t, count == want && bytes.equal(old[:count], expected[:want]))
 			}
 		}
@@ -710,7 +710,7 @@ persistence_request_rejections_are_atomic :: proc(t: ^testing.T) {
 		request: http.Request,
 		profile: Request_Profile,
 		length:  i64,
-		kind:    http.Error_Kind,
+		kind:    http.General_Error,
 	} {
 		{{method = .GET, url = "http://example.test"}, cast(Request_Profile)99, -1, .Invalid_Config},
 		{{method = cast(http.Method)99, url = "http://example.test"}, .Keep_Alive, -1, .Invalid_Method},
@@ -747,7 +747,7 @@ persistence_request_rejections_are_atomic :: proc(t: ^testing.T) {
 		before := wire
 		n, error := request_encode_content(wire[:], sample.request, sample.profile, .Identity, sample.length)
 		testing.expect_value(t, n, 0)
-		testing.expect_value(t, error.kind, sample.kind)
+		testing.expect_value(t, error, sample.kind)
 		testing.expect(t, bytes.equal(wire[:], before[:]))
 	}
 
@@ -777,7 +777,7 @@ persistence_request_rejections_are_atomic :: proc(t: ^testing.T) {
 		before := wire
 		n, error := request_encode_content(wire[:], request, .Keep_Alive, .Identity)
 		testing.expect_value(t, n, 0)
-		testing.expect_value(t, error.kind, .Overlapping_Buffers)
+		testing.expect_value(t, error, .Overlapping_Buffers)
 		testing.expect(t, bytes.equal(wire[:], before[:]))
 	}
 
@@ -794,7 +794,7 @@ persistence_request_rejections_are_atomic :: proc(t: ^testing.T) {
 		.Identity,
 	)
 	testing.expect_value(t, n, 0)
-	testing.expect_value(t, metadata_error.kind, .Overlapping_Buffers)
+	testing.expect_value(t, metadata_error, .Overlapping_Buffers)
 	testing.expect(t, bytes.equal(aliased, mem.slice_to_bytes(before_descriptors[:])))
 }
 
@@ -807,9 +807,9 @@ persistence_request_exact_capacity_and_header_caps :: proc(t: ^testing.T) {
 
 	wire: [http.MAX_HEADER_SIZE]u8
 	n, error := request_encode_content(wire[:], request, .Keep_Alive, .Identity)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	exact, e := request_encode_content(wire[:n], request, .Keep_Alive, .Identity)
-	testing.expect(t, e.kind == .None && exact == n)
+	testing.expect(t, e == nil && exact == n)
 
 	for &b in wire {
 		b = 0xa5
@@ -817,7 +817,7 @@ persistence_request_exact_capacity_and_header_caps :: proc(t: ^testing.T) {
 
 	before := wire
 	count, e2 := request_encode_content(wire[:n - 1], request, .Keep_Alive, .Identity)
-	testing.expect(t, count == 0 && e2.kind == .Destination_Undersized && bytes.equal(wire[:], before[:]))
+	testing.expect(t, count == 0 && e2 == .Destination_Undersized && bytes.equal(wire[:], before[:]))
 	large: [http.MAX_HEADER_SIZE]u8
 
 	for &b in large {
@@ -826,7 +826,7 @@ persistence_request_exact_capacity_and_header_caps :: proc(t: ^testing.T) {
 
 	request.headers = {{"X", string(large[:])}}
 	count, e2 = request_encode_content(wire[:], request, .Keep_Alive, .Identity)
-	testing.expect(t, count == 0 && e2.kind == .Header_Oversized && bytes.equal(wire[:], before[:]))
+	testing.expect(t, count == 0 && e2 == .Header_Oversized && bytes.equal(wire[:], before[:]))
 	fields: [http.MAX_HEADERS - 4]http.Header
 	names: [http.MAX_HEADERS - 4][8]u8
 
@@ -838,7 +838,7 @@ persistence_request_exact_capacity_and_header_caps :: proc(t: ^testing.T) {
 
 	request.headers = fields[:http.MAX_HEADERS - 5]
 	_, e = request_encode_content(wire[:], request, .Keep_Alive, .Identity)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 
 	for &b in wire {
 		b = 0xa5
@@ -847,7 +847,7 @@ persistence_request_exact_capacity_and_header_caps :: proc(t: ^testing.T) {
 	before = wire
 	request.headers = fields[:]
 	count, e2 = request_encode_content(wire[:], request, .Keep_Alive, .Identity)
-	testing.expect(t, count == 0 && e2.kind == .Header_Limit && bytes.equal(wire[:], before[:]))
+	testing.expect(t, count == 0 && e2 == .Header_Limit && bytes.equal(wire[:], before[:]))
 }
 
 // Release-gate rows. A skipped or unsupported row is not a pass.
@@ -887,7 +887,7 @@ h1_release_oom :: proc(
 h1_release_header_closed :: proc(src: []u8) -> bool {
 	head, consumed, err := response_header_decode(src)
 
-	if err.kind != .None {
+	if err != nil {
 		return consumed == 0
 	}
 
@@ -933,13 +933,13 @@ h1_release_gate :: proc(t: ^testing.T) {
 
 	bad_length := transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: no\r\n\r\n")
 	_, consumed, err := response_header_decode(bad_length)
-	testing.expect(t, err.kind == .Invalid_Content_Length && consumed == 0, "non-numeric content-length accepted")
+	testing.expect(t, err == .Invalid_Content_Length && consumed == 0, "non-numeric content-length accepted")
 	corpus_passes += 1
 
 	preface := transmute([]u8)string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 	_, consumed, err = response_header_decode(preface)
-	testing.expect(t, err.kind != .None && consumed == 0, "HTTP/2 preface accepted as HTTP/1")
-	unsupported := Gate_Outcome.Unsupported if err.kind != .None else .Pass
+	testing.expect(t, err != nil && consumed == 0, "HTTP/2 preface accepted as HTTP/1")
+	unsupported := Gate_Outcome.Unsupported if err != nil else .Pass
 
 	oom: H1_Release_OOM
 	allocator := mem.Allocator {
@@ -962,11 +962,11 @@ h1_release_gate :: proc(t: ^testing.T) {
 
 	state: Chunk_Decoder
 	body: [8]u8
-	testing.expect_value(t, chunk_decoder_init(&state, 8).kind, .None)
+	testing.expect_value(t, chunk_decoder_init(&state, 8), nil)
 	context.allocator = allocator
 	context.temp_allocator = allocator
 	_, written, done, chunk_err := chunk_decoder_feed(&state, transmute([]u8)string("zz\r\n"), body[:])
-	testing.expect(t, chunk_err.kind == .Invalid_Chunk && !done && written == 0)
+	testing.expect(t, chunk_err == .Invalid_Chunk && !done && written == 0)
 	testing.expect_value(t, oom.calls, 0)
 	context = previous
 
@@ -1062,7 +1062,7 @@ request_profile_upgrade_wire :: proc(t: ^testing.T) {
 	}
 	buffer: [512]u8
 	n, error := request_encode_profile(buffer[:], request, .Upgrade, {})
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(buffer[:n]),
@@ -1072,7 +1072,7 @@ request_profile_upgrade_wire :: proc(t: ^testing.T) {
 
 	// request_encode_content takes the same profile.
 	m, content_error := request_encode_content(buffer[:], request, .Upgrade, .Identity)
-	testing.expect_value(t, content_error.kind, http.Error_Kind.None)
+	testing.expect_value(t, content_error, nil)
 	testing.expect_value(t, m, n)
 }
 
@@ -1083,7 +1083,7 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 	cases := []struct {
 		profile: Request_Profile,
 		headers: []http.Header,
-		kind:    http.Error_Kind,
+		kind:    http.General_Error,
 	} {
 		{.Keep_Alive, {{"Upgrade", "h2c"}}, .Reserved_Header},
 		{.Close, {{"upgrade", "h2c"}}, .Reserved_Header},
@@ -1102,7 +1102,7 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 		}
 		before := buffer
 		n, error := request_encode_profile(buffer[:], {url = "http://example.test", headers = test.headers}, test.profile, {})
-		testing.expectf(t, error.kind == test.kind, "%v %v: %v", test.profile, test.headers, error.kind)
+		testing.expectf(t, error == test.kind, "%v %v: %v", test.profile, test.headers, error)
 		if test.kind != .None {
 			testing.expect_value(t, n, 0)
 			testing.expect(t, bytes.equal(buffer[:], before[:]))
@@ -1112,8 +1112,8 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 	// request_validate itself is unchanged: Upgrade is reserved.
 	testing.expect_value(
 		t,
-		request_validate({url = "http://example.test", headers = {{"Upgrade", "h2c"}}}).kind,
-		http.Error_Kind.Reserved_Header,
+		request_validate({url = "http://example.test", headers = {{"Upgrade", "h2c"}}}),
+		http.General_Error.Reserved_Header,
 	)
 }
 
@@ -1133,7 +1133,7 @@ request_profile_accept_encoding_set :: proc(t: ^testing.T) {
 	}
 	a, b: [256]u8
 	n, error := request_encode_profile(a[:], request, .Keep_Alive, {.Gzip, .Brotli})
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(a[:n]),
@@ -1144,7 +1144,7 @@ request_profile_accept_encoding_set :: proc(t: ^testing.T) {
 		set := bit_set[http.Content_Coding]{} if legacy == .Identity else {.Gzip}
 		x, e := request_encode_content(a[:], request, .Close, legacy)
 		y, f := request_encode_profile(b[:], request, .Close, set)
-		testing.expect(t, e.kind == .None && f.kind == .None)
+		testing.expect(t, e == nil && f == nil)
 		testing.expect(t, x == y && bytes.equal(a[:x], b[:y]))
 	}
 }
@@ -1166,11 +1166,11 @@ response_head_encode_stays_within_the_decoders_field_limit :: proc(t: ^testing.T
 		accepted := count == http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS
 		head := http.Response_Head{status = 200, headers = fields[:count], content_length = 5}
 		n, error := response_head_encode(buffer[:], head)
-		testing.expect_value(t, error.kind, http.Error_Kind.None if accepted else http.Error_Kind.Header_Limit)
+		testing.expect_value(t, error, http.General_Error.None if accepted else http.General_Error.Header_Limit)
 
 		if accepted {
 			_, _, decoded := response_header_decode(buffer[:n])
-			testing.expect_value(t, decoded.kind, http.Error_Kind.None)
+			testing.expect_value(t, decoded, nil)
 		}
 	}
 }
@@ -1184,14 +1184,14 @@ stream_length_override_encodes_without_buffering_body :: proc(t: ^testing.T) {
 	}
 
 	count, error := request_encode(buffer[:], request, 1099511627776)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect(t, strings.contains(string(buffer[:count]), "Content-Length: 1099511627776\r\n"))
 	testing.expect(t, len(request.body) == 0)
 
 	for method in ([]http.Method{.POST, .PATCH, .PUT, .DELETE, .OPTIONS}) {
 		request.method = method
 		_, error = request_encode(buffer[:], request, 0)
-		testing.expect_value(t, error.kind, .None)
+		testing.expect_value(t, error, nil)
 	}
 }
 
@@ -1203,7 +1203,7 @@ stream_length_validation_never_creates_ambiguous_framing :: proc(t: ^testing.T) 
 	for sample in ([]struct {
 			request: http.Request,
 			length:  i64,
-			kind:    http.Error_Kind,
+			kind:    http.General_Error,
 		} {
 			{{method = .PUT, url = "https://example.com/"}, -2, .Invalid_Content_Length},
 			{{method = .PUT, url = "https://example.com/", body = []u8{'x'}}, 1, .Invalid_Content_Length},
@@ -1212,7 +1212,7 @@ stream_length_validation_never_creates_ambiguous_framing :: proc(t: ^testing.T) 
 			{{method = .HEAD, url = "https://example.com/"}, 1, .Invalid_Method},
 		}) {
 		count, error := request_encode(buffer[:], sample.request, sample.length)
-		testing.expect(t, count == 0 && error.kind == sample.kind && buffer[0] == 'x')
+		testing.expect(t, count == 0 && error == sample.kind && buffer[0] == 'x')
 	}
 }
 
@@ -1226,9 +1226,9 @@ buffered_default_keeps_existing_request_bytes :: proc(t: ^testing.T) {
 
 	buffer, explicit: [http.MAX_HEADER_SIZE]u8
 	count, error := request_encode(buffer[:], request)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	explicit_count, explicit_error := request_encode(explicit[:], request, -1)
-	testing.expect(t, explicit_error.kind == .None && string(buffer[:count]) == string(explicit[:explicit_count]))
+	testing.expect(t, explicit_error == nil && string(buffer[:count]) == string(explicit[:explicit_count]))
 	testing.expect_value(
 		t,
 		string(buffer[:count]),
@@ -1244,5 +1244,5 @@ buffered_default_keeps_existing_request_bytes :: proc(t: ^testing.T) {
 	request.body = nil
 	request.headers = []http.Header{{string(large), "v"}}
 	_, error = request_encode(buffer[:], request, 1)
-	testing.expect_value(t, error.kind, .Header_Oversized)
+	testing.expect_value(t, error, .Header_Oversized)
 }

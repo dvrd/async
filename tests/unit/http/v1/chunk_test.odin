@@ -10,12 +10,12 @@ import "core:fmt"
 chunk_extensions_remain_strict :: proc(t: ^testing.T) {
 	for valid in ([]string{"0", "ff", "a;name=value", "A;name=\"quoted value\""}) {
 		_, e := chunk_size_decode(valid)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 	}
 
 	for invalid in ([]string{"", "-1", "10000000000000000", "a;", "a;bad=\"unterminated", "a;name=bad value"}) {
 		_, e := chunk_size_decode(invalid)
-		testing.expect_value(t, e.kind, .Invalid_Chunk)
+		testing.expect_value(t, e, .Invalid_Chunk)
 	}
 }
 
@@ -27,14 +27,14 @@ chunk_encode_round_trips_through_the_decoder :: proc(t: ^testing.T) {
 	n := 0
 	for piece in ([]string{"hello", ", ", "chunked world"}) {
 		size, error := chunk_size_encode(wire[n:], u64(len(piece)))
-		testing.expect_value(t, error.kind, http.Error_Kind.None)
+		testing.expect_value(t, error, nil)
 		n += size
 		n += copy(wire[n:], piece)
 		n += copy(wire[n:], "\r\n")
 	}
 	trailers := []http.Header{{"X-Checksum", "abc"}, {"X-Count", "3"}}
 	last, error := chunk_last_encode(wire[n:], trailers)
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, last, chunk_last_size(trailers))
 	n += last
 	testing.expect_value(
@@ -44,28 +44,28 @@ chunk_encode_round_trips_through_the_decoder :: proc(t: ^testing.T) {
 	)
 
 	decoder: Chunk_Decoder
-	testing.expect_value(t, chunk_decoder_init(&decoder, 1024).kind, http.Error_Kind.None)
+	testing.expect_value(t, chunk_decoder_init(&decoder, 1024), nil)
 	body: [64]u8
 	consumed, written, done, failure := chunk_decoder_feed(&decoder, wire[:n], body[:])
-	testing.expect_value(t, failure.kind, http.Error_Kind.None)
+	testing.expect_value(t, failure, nil)
 	testing.expect(t, done)
 	testing.expect_value(t, consumed, n)
 	testing.expect_value(t, string(body[:written]), "hello, chunked world")
 
 	plain, plain_error := chunk_last_encode(wire[:])
-	testing.expect_value(t, plain_error.kind, http.Error_Kind.None)
+	testing.expect_value(t, plain_error, nil)
 	testing.expect_value(t, string(wire[:plain]), "0\r\n\r\n")
 
 	size, sized := chunk_size_encode(wire[:], max(u64))
-	testing.expect_value(t, sized.kind, http.Error_Kind.None)
+	testing.expect_value(t, sized, nil)
 	testing.expect_value(t, size, CHUNK_SIZE_LINE_MAX)
 	testing.expect_value(t, string(wire[:size]), "ffffffffffffffff\r\n")
 	_, zero := chunk_size_encode(wire[:], 0)
-	testing.expect_value(t, zero.kind, http.Error_Kind.Invalid_Config)
+	testing.expect_value(t, zero, http.General_Error.Invalid_Config)
 	_, short := chunk_size_encode(wire[:2], 0x100)
-	testing.expect_value(t, short.kind, http.Error_Kind.Destination_Undersized)
+	testing.expect_value(t, short, http.General_Error.Destination_Undersized)
 	_, short_last := chunk_last_encode(wire[:4])
-	testing.expect_value(t, short_last.kind, http.Error_Kind.Destination_Undersized)
+	testing.expect_value(t, short_last, http.General_Error.Destination_Undersized)
 }
 
 // Request trailers are checked as headers, and the fields that frame, route
@@ -73,26 +73,26 @@ chunk_encode_round_trips_through_the_decoder :: proc(t: ^testing.T) {
 // bounds.
 @(test)
 request_trailers_validate_refuses_what_the_decoder_would :: proc(t: ^testing.T) {
-	testing.expect_value(t, request_trailers_validate(nil).kind, http.Error_Kind.None)
-	testing.expect_value(t, request_trailers_validate({{"X-Checksum", "abc"}}).kind, http.Error_Kind.None)
-	testing.expect_value(t, request_trailers_validate({{"Bad Name", "x"}}).kind, http.Error_Kind.Invalid_Header)
-	testing.expect_value(t, request_trailers_validate({{"X-A", "line\r\nbreak"}}).kind, http.Error_Kind.Invalid_Header)
+	testing.expect_value(t, request_trailers_validate(nil), nil)
+	testing.expect_value(t, request_trailers_validate({{"X-Checksum", "abc"}}), nil)
+	testing.expect_value(t, request_trailers_validate({{"Bad Name", "x"}}), http.General_Error.Invalid_Header)
+	testing.expect_value(t, request_trailers_validate({{"X-A", "line\r\nbreak"}}), http.General_Error.Invalid_Header)
 	for name in ([]string{"Content-Length", "transfer-encoding", "Host", "Connection", "Trailer", "Authorization"}) {
-		testing.expectf(t, request_trailers_validate({{name, "1"}}).kind == .Reserved_Header, "%s accepted", name)
+		testing.expectf(t, request_trailers_validate({{name, "1"}}) == .Reserved_Header, "%s accepted", name)
 	}
 	many := make([]http.Header, CHUNK_TRAILER_COUNT_LIMIT + 1, context.temp_allocator)
 	for &field in many {
 		field = {"X-A", "b"}
 	}
-	testing.expect_value(t, request_trailers_validate(many[:CHUNK_TRAILER_COUNT_LIMIT]).kind, http.Error_Kind.None)
-	testing.expect_value(t, request_trailers_validate(many).kind, http.Error_Kind.Header_Limit)
+	testing.expect_value(t, request_trailers_validate(many[:CHUNK_TRAILER_COUNT_LIMIT]), nil)
+	testing.expect_value(t, request_trailers_validate(many), http.General_Error.Header_Limit)
 	// A field line of CHUNK_LINE_LIMIT bytes fits, one byte more does not.
 	line := strings.repeat("v", CHUNK_LINE_LIMIT - len("X-N: \r\n"), context.temp_allocator)
-	testing.expect_value(t, request_trailers_validate({{"X-N", line}}).kind, http.Error_Kind.None)
-	testing.expect_value(t, request_trailers_validate({{"X-NN", line}}).kind, http.Error_Kind.Header_Oversized)
+	testing.expect_value(t, request_trailers_validate({{"X-N", line}}), nil)
+	testing.expect_value(t, request_trailers_validate({{"X-NN", line}}), http.General_Error.Header_Oversized)
 	dst: [64]u8
 	_, refused := chunk_last_encode(dst[:], {{"Host", "x"}})
-	testing.expect_value(t, refused.kind, http.Error_Kind.Reserved_Header)
+	testing.expect_value(t, refused, http.General_Error.Reserved_Header)
 
 	// The largest section the encoder accepts, the decoder accepts too: seven
 	// full lines and one two bytes shorter fill CHUNK_TRAILER_LIMIT with the
@@ -102,19 +102,19 @@ request_trailers_validate_refuses_what_the_decoder_would :: proc(t: ^testing.T) 
 		field = {"X-N", line}
 	}
 	trailers[7].value = line[2:]
-	testing.expect_value(t, request_trailers_validate(trailers).kind, http.Error_Kind.None)
+	testing.expect_value(t, request_trailers_validate(trailers), nil)
 	over := make([]http.Header, 8, context.temp_allocator)
 	copy(over, trailers)
 	over[7].value = line[1:]
-	testing.expect_value(t, request_trailers_validate(over).kind, http.Error_Kind.Header_Oversized)
+	testing.expect_value(t, request_trailers_validate(over), http.General_Error.Header_Oversized)
 	wire := make([]u8, chunk_last_size(trailers), context.temp_allocator)
 	n, encoded := chunk_last_encode(wire, trailers)
-	testing.expect_value(t, encoded.kind, http.Error_Kind.None)
+	testing.expect_value(t, encoded, nil)
 	decoder: Chunk_Decoder
 	_ = chunk_decoder_init(&decoder, 16)
 	body: [1]u8
 	consumed, _, done, failure := chunk_decoder_feed(&decoder, wire[:n], body[:])
-	testing.expect_value(t, failure.kind, http.Error_Kind.None)
+	testing.expect_value(t, failure, nil)
 	testing.expect(t, done)
 	testing.expect_value(t, consumed, n)
 }
@@ -125,7 +125,7 @@ chunk_stream_every_partition_and_output_backpressure :: proc(t: ^testing.T) {
 
 	for split in 0 ..= len(wire) - 4 {
 		state: Chunk_Decoder
-		assert(chunk_decoder_init(&state, 5).kind == .None)
+		assert(chunk_decoder_init(&state, 5) == nil)
 		body: [5]u8
 		at, out := 0, 0
 		done := false
@@ -139,7 +139,7 @@ chunk_stream_every_partition_and_output_backpressure :: proc(t: ^testing.T) {
 					wire[start:fragment[1]],
 					body[out:min(out + 1, len(body))],
 				)
-				testing.expect_value(t, e.kind, .None)
+				testing.expect_value(t, e, nil)
 				assert(n + w > 0 || finished)
 				start += n
 				at += n
@@ -151,7 +151,7 @@ chunk_stream_every_partition_and_output_backpressure :: proc(t: ^testing.T) {
 		testing.expect(t, done)
 		testing.expect_value(t, string(body[:]), "abcde")
 		testing.expect_value(t, string(wire[at:]), "NEXT")
-		testing.expect_value(t, chunk_decoder_finish(&state).kind, .None)
+		testing.expect_value(t, chunk_decoder_finish(&state), nil)
 	}
 
 	old := context
@@ -162,14 +162,14 @@ chunk_stream_every_partition_and_output_backpressure :: proc(t: ^testing.T) {
 	body: [5]u8
 	n, w, done, e := chunk_decoder_feed(&state, wire, body[:])
 	context = old
-	testing.expect(t, e.kind == .None && done && n == len(wire) - 4 && w == 5)
+	testing.expect(t, e == nil && done && n == len(wire) - 4 && w == 5)
 }
 
 @(test)
 chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 	for sample in ([]struct {
 			wire: string,
-			kind: http.Error_Kind,
+			kind: http.General_Error,
 		} {
 			{"z\r\n", .Invalid_Chunk},
 			{"1\na\r\n0\r\n\r\n", .Invalid_Chunk},
@@ -186,9 +186,9 @@ chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 		chunk_decoder_init(&state, 5)
 		body: [5]u8
 		_, _, _, e := chunk_decoder_feed(&state, transmute([]u8)sample.wire, body[:])
-		testing.expect_value(t, e.kind, sample.kind)
+		testing.expect_value(t, e, sample.kind)
 		_, _, _, again := chunk_decoder_feed(&state, []u8{1}, body[:])
-		testing.expect_value(t, again.kind, sample.kind)
+		testing.expect_value(t, again, sample.kind)
 	}
 
 	for wire in ([]string{"", "1", "1\r", "1\r\n", "1\r\na", "1\r\na\r", "1\r\na\r\n", "0\r\n", "0\r\nX: value\r\n"}) {
@@ -196,8 +196,8 @@ chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 		chunk_decoder_init(&state, 5)
 		body: [5]u8
 		_, _, _, e := chunk_decoder_feed(&state, transmute([]u8)wire, body[:])
-		testing.expect_value(t, e.kind, .None)
-		testing.expect_value(t, chunk_decoder_finish(&state).kind, .Unexpected_EOF)
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, chunk_decoder_finish(&state), .Unexpected_EOF)
 	}
 }
 
@@ -205,7 +205,7 @@ chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 chunk_stream_exact_limits_and_framed_opt_in :: proc(t: ^testing.T) {
 	for sample in ([]struct {
 			wire: string,
-			kind: http.Error_Kind,
+			kind: http.General_Error,
 		} {
 			{fmt.tprintf("0;x=%s\r\n\r\n", strings.repeat("x", CHUNK_LINE_LIMIT - 6, context.temp_allocator)), .None},
 			{
@@ -242,8 +242,8 @@ chunk_stream_exact_limits_and_framed_opt_in :: proc(t: ^testing.T) {
 		chunk_decoder_init(&state, CHUNK_TINY_LIMIT + 1)
 		body: [CHUNK_TINY_LIMIT + 1]u8
 		_, _, done, e := chunk_decoder_feed(&state, transmute([]u8)sample.wire, body[:])
-		testing.expect_value(t, e.kind, sample.kind)
-		if e.kind == .None {
+		testing.expect_value(t, e, sample.kind)
+		if e == nil {
 			testing.expect(t, done)
 		}
 	}
@@ -286,7 +286,7 @@ chunk_stream_aggregate_metadata_and_trailer_caps :: proc(t: ^testing.T) {
 		chunk_decoder_init(&state, 64)
 		body: [64]u8
 		_, _, done, e := chunk_decoder_feed(&state, transmute([]u8)wire, body[:])
-		testing.expect_value(t, e.kind, .None if extra == 0 else .Header_Oversized)
+		testing.expect_value(t, e, http.General_Error.None if extra == 0 else .Header_Oversized)
 		testing.expect_value(t, done, extra == 0)
 		trailer := fmt.tprintf("X: %s\r\n", strings.repeat("y", 1019, context.temp_allocator))
 		trailers := fmt.tprintf(
@@ -296,7 +296,7 @@ chunk_stream_aggregate_metadata_and_trailer_caps :: proc(t: ^testing.T) {
 		)
 		chunk_decoder_init(&state, 0)
 		_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)trailers, nil)
-		testing.expect_value(t, e.kind, .None if extra == 0 else .Header_Oversized)
+		testing.expect_value(t, e, http.General_Error.None if extra == 0 else .Header_Oversized)
 		testing.expect_value(t, done, extra == 0)
 	}
 }
@@ -320,13 +320,13 @@ chunk_count_scales_with_the_body :: proc(t: ^testing.T) {
 	for index in 0 ..< 8192 {
 		consumed, written, done, e := chunk_decoder_feed(&state, wire[:], body[:])
 
-		if !testing.expectf(t, e.kind == .None && consumed == len(wire) && written == 1024 && !done, "chunk %d: %v", index, e) {
+		if !testing.expectf(t, e == nil && consumed == len(wire) && written == 1024 && !done, "chunk %d: %v", index, e) {
 			return
 		}
 	}
 
 	_, _, done, e := chunk_decoder_feed(&state, transmute([]u8)string("0\r\n\r\n"), body[:])
-	testing.expect(t, e.kind == .None && done)
+	testing.expect(t, e == nil && done)
 }
 
 @(private)
@@ -355,7 +355,7 @@ chunk_decoder_survives_mutated_bodies :: proc(t: ^testing.T) {
 		wire := fuzz_mutate(&state, seeds[round % len(seeds)], storage[:])
 		decoder: Chunk_Decoder
 		limit := u64(1 + fuzz_next(&state) % 48)
-		testing.expect_value(t, chunk_decoder_init(&decoder, limit).kind, http.Error_Kind.None)
+		testing.expect_value(t, chunk_decoder_init(&decoder, limit), nil)
 
 		// Feed in random fragments with a destination of random size.
 		at, written := 0, 0
@@ -369,7 +369,7 @@ chunk_decoder_survives_mutated_bodies :: proc(t: ^testing.T) {
 			at += consumed
 			written += count
 
-			if err.kind != .None {
+			if err != nil {
 				break
 			}
 			if done {

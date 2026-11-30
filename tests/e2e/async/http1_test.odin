@@ -1081,7 +1081,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	cases := []struct {
 		response: string,
-		failure:  http.Error_Kind,
+		failure:  http.General_Error,
 	} {
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
@@ -1123,7 +1123,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 		// rest is invalid peer data (row 19).
 		want := async.Error_Kind.Capacity if test.failure == .Body_Oversized else .Network_Error
 		testing.expectf(t, got.error.kind == want, "%q: error %v", test.response, got.error.kind)
-		testing.expectf(t, got.failure.kind == test.failure, "%q: failure %v", test.response, got.failure.kind)
+		testing.expectf(t, got.failure == test.failure, "%q: failure %v", test.response, got.failure)
 		testing.expect(t, !got.reusable)
 		net.close(listener)
 		h1_end_runtime(t, r)

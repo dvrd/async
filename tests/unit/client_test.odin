@@ -251,7 +251,7 @@ Client_Refusal_Run :: struct {
 	request: Http_Request,
 	x:       Client_Exchange,
 	error:   Error,
-	http:    Http_Error_Kind,
+	http:    Http_Error,
 	done:    sync.Sema,
 }
 
@@ -282,7 +282,7 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 						url    = url,
 					}
 					run.error = client_exchange_begin(c, &run.x, &run.request)
-					run.http = client_exchange_failure(&run.x).http.kind
+					run.http = client_exchange_failure(&run.x).http
 					if run.error.kind != .Invalid_Config || run.http != .Invalid_URL {
 						break
 					}
@@ -310,7 +310,7 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
 	}
 	testing.expect_value(t, run.error.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, run.http, Http_Error_Kind.Invalid_URL)
+	testing.expect_value(t, run.http, Http_General_Error.Invalid_URL)
 
 	testing.expect_value(t, wait_idle(&r).kind, Error_Kind.None)
 	shutdown(&r)

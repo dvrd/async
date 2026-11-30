@@ -318,7 +318,7 @@ script_chunked_done :: proc(script: ^Server_Script, start: int) -> bool {
 	_ = consumed
 	script.body_n = written
 
-	return done || failure.kind != .None
+	return done || failure != nil
 }
 
 // Runs c against a raw server on the test thread that follows script.
@@ -420,7 +420,7 @@ Framing_Case :: struct {
 	body:      string,
 	reusable:  bool,
 	error:     Error_Kind,
-	failure:   http.Error_Kind,
+	failure:   http.General_Error,
 	prefetch:  string,
 }
 
@@ -463,7 +463,7 @@ h1_client_framing :: proc(t: ^testing.T) {
 		}
 		run_client(t, c, &script)
 		testing.expectf(t, c.error.kind == test.error, "%s: error %v", test.name, c.error.kind)
-		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v", test.name, c.failure.kind)
+		testing.expectf(t, c.failure == test.failure, "%s: failure %v", test.name, c.failure)
 		if test.error == .None || test.status != 0 {
 			testing.expectf(t, c.status == test.status, "%s: status %d", test.name, c.status)
 			testing.expectf(t, c.length == test.length, "%s: length %d", test.name, c.length)
@@ -597,7 +597,7 @@ h1_client_refuses_trailers :: proc(t: ^testing.T) {
 		script: Server_Script
 		run_client(t, c, &script)
 		testing.expectf(t, c.error.kind == test.error, "%s: error %v", test.name, c.error.kind)
-		testing.expectf(t, c.failure.kind == .None, "%s: the exchange failed with %v", test.name, c.failure.kind)
+		testing.expectf(t, c.failure == nil, "%s: the exchange failed with %v", test.name, c.failure)
 		testing.expect(t, !c.reusable)
 	}
 }
@@ -757,13 +757,13 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 		}
 		run_client(t, c, &script)
 		took := time.tick_diff(c.began, c.ended)
-		testing.expectf(t, c.error.kind != .None && c.error.kind != .Timeout, "%s: error %v (%v)", test.name, c.error.kind, c.failure.kind)
+		testing.expectf(t, c.error.kind != .None && c.error.kind != .Timeout, "%s: error %v (%v)", test.name, c.error.kind, c.failure)
 		testing.expectf(t, took < time.Second, "%s: failed after %v", test.name, took)
 		testing.expectf(t, c.wrong_phase >= 1 && c.wrong_phase < 10, "%s: %d .Wrong_Phase", test.name, c.wrong_phase)
 		testing.expectf(t, c.resumes < 20, "%s: %d resumes", test.name, c.resumes)
 		testing.expectf(t, c.status == 0 && !c.complete && !c.reusable, "%s: status %d, complete %v", test.name, c.status, c.complete)
 		testing.expectf(t, c.body_sent == test.pushed, "%s: %d bytes pushed", test.name, c.body_sent)
-		fmt.printfln("%s: %v (%v) after %v, %d .Wrong_Phase, %d resumes", test.name, c.error.kind, c.failure.kind, took, c.wrong_phase, c.resumes)
+		fmt.printfln("%s: %v (%v) after %v, %d .Wrong_Phase, %d resumes", test.name, c.error.kind, c.failure, took, c.wrong_phase, c.resumes)
 	}
 }
 
@@ -917,7 +917,7 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		content_length: i64,
 		body:           string,
 		error:          Error_Kind,
-		failure:        http.Error_Kind,
+		failure:        http.General_Error,
 	} {
 		{"chunked GET", {method = .GET, url = "http://example.test/"}, -1, "", .Invalid_Config, .Invalid_Method},
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", .Invalid_Config, .None},
@@ -936,7 +936,7 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		script: Server_Script
 		run_client(t, c, &script)
 		testing.expectf(t, c.error.kind == test.error, "%s: error %v", test.name, c.error.kind)
-		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v", test.name, c.failure.kind)
+		testing.expectf(t, c.failure == test.failure, "%s: failure %v", test.name, c.failure)
 		testing.expect(t, !c.reusable)
 	}
 
@@ -993,7 +993,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		coding:         Coding,
 		body:           string,
 		reusable:       bool,
-		failure:        http.Error_Kind,
+		failure:        http.General_Error,
 		decode_failure: bool,
 	} {
 		{
@@ -1084,7 +1084,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		testing.expectf(t, c.coding == test.coding, "%s: coding %v", test.name, c.coding)
 		encodings := 2 if test.name == "two fields" else 1
 		testing.expectf(t, c.encodings == encodings, "%s: %d Content-Encoding fields", test.name, c.encodings)
-		testing.expectf(t, c.failure.kind == test.failure, "%s: failure %v (%v)", test.name, c.failure.kind, c.decode_failure)
+		testing.expectf(t, c.failure == test.failure, "%s: failure %v (%v)", test.name, c.failure, c.decode_failure)
 		testing.expectf(t, (c.decode_failure != .None) == test.decode_failure, "%s: decode failure %v", test.name, c.decode_failure)
 		testing.expectf(t, c.reusable == test.reusable, "%s: reusable %v", test.name, c.reusable)
 		if test.failure == .None {

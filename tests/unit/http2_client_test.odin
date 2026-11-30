@@ -106,7 +106,7 @@ h2_client_fields_never_index_credentials :: proc(t: ^testing.T) {
 		headers = {{"Authorization", "secret"}, {"Cookie", "a=1"}, {"Accept", "*/*"}, {"Proxy-Authorization", "p"}},
 	}
 	count, error := h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "")
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 8)
 	for field in fields[:count] {
 		sensitive := field.name == "authorization" || field.name == "cookie" || field.name == "proxy-authorization"
@@ -126,14 +126,14 @@ h2_client_fields_advertise_accept_encoding :: proc(t: ^testing.T) {
 		url    = "https://example.com/a",
 	}
 	count, error := h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "br, gzip")
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 5)
 	testing.expect_value(t, fields[4].name, "accept-encoding")
 	testing.expect_value(t, fields[4].value, "br, gzip")
 
 	request.headers = {{"Accept-Encoding", "identity"}}
 	count, error = h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "br, gzip")
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 5)
 	testing.expect_value(t, fields[4].name, "accept-encoding")
 	testing.expect_value(t, fields[4].value, "identity")
@@ -152,11 +152,11 @@ h2_client_fields_respect_capacity :: proc(t: ^testing.T) {
 		headers = {{"a", "1"}},
 	}
 	count, error := h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "gzip")
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 6)
 	request.headers = {{"a", "1"}, {"b", "2"}}
 	_, error = h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "gzip")
-	testing.expect_value(t, error.kind, http.Error_Kind.Header_Limit)
+	testing.expect_value(t, error, http.General_Error.Header_Limit)
 }
 
 // The calls refuse what is not a live exchange.
@@ -202,7 +202,7 @@ h2_exchange_begin_refuses_a_websocket_url :: proc(t: ^testing.T) {
 			request := http.Request{method = .GET, url = url}
 			begun := h2_exchange_begin(c, x, &request)
 			failure := h2_exchange_failure(x)
-			if begun.kind != .Invalid_Config || failure.error.kind != .Invalid_Config || failure.http.kind != .Invalid_URL {
+			if begun.kind != .Invalid_Config || failure.error.kind != .Invalid_Config || failure.http != .Invalid_URL {
 				p.error = begun
 				p.flag = false
 			}

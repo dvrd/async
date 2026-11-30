@@ -513,8 +513,8 @@ h2_client_failure :: proc(c: ^H2_Client) -> H2_Failure {
 		// GOAWAY's code. While requests drain it is still zero.
 		failure.error = {kind = .Peer_Closed}
 	}
-	if c._driver.transport_failed && failure.http.kind == .None {
-		failure.http.kind = .IO_Failed
+	if c._driver.transport_failed && failure.http == nil {
+		failure.http = .IO_Failed
 	}
 
 	return failure
@@ -559,11 +559,11 @@ h2_exchange_begin :: proc(
 	if len(request.body) > 0 || len(request.trailers) > 0 {
 		return {kind = .Invalid_Config}
 	}
-	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+	if url, parsed := http.url_parse(request.url); parsed == nil && http.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request; the begin
 		// keeps the failure for h2_exchange_failure.
 		x._error = {kind = .Invalid_Config}
-		x._failure = {http = {kind = .Invalid_URL}}
+		x._failure = {http = .Invalid_URL}
 		return x._error
 	}
 	if !h2_client_open_allowed(c) {
@@ -571,7 +571,7 @@ h2_exchange_begin :: proc(
 	}
 	d := &c._driver
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", c._accept)
-	if mapped.kind != .None {
+	if mapped != nil {
 		return h2_fields_error(mapped)
 	}
 	end_stream := content_length == 0 || !http.request_body_allowed(request.method)
@@ -915,7 +915,7 @@ h2_tunnel_open :: proc(
 		headers = headers,
 	}
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request, -1, protocol, "")
-	if mapped.kind != .None {
+	if mapped != nil {
 		return h2_fields_error(mapped)
 	}
 	if error := h2_client_open(c, x, d.fields[:count], false, "CONNECT", {}); error.kind != .None {
@@ -923,7 +923,7 @@ h2_tunnel_open :: proc(
 	}
 	state, created := h2_tunnel_create(d, x._handle, x)
 	if !created {
-		h2_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, {http = {kind = .Allocation_Failed}}, true)
+		h2_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, {http = .Out_Of_Memory}, true)
 		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
 	}
 	state.head_pending = true
@@ -988,7 +988,7 @@ h2_client_closed_error :: proc(c: ^H2_Client) -> Error {
 // reached, anything else the caller's request.
 @(private)
 h2_fields_error :: proc(mapped: http.Error) -> Error {
-	if mapped.kind == .Header_Limit {
+	if mapped == .Header_Limit {
 		return {kind = .Capacity}
 	}
 
@@ -1075,10 +1075,10 @@ h2_client_fields :: proc(
 ) {
 	limit := min(len(fields), len(headers))
 	if limit < 1 {
-		return 0, {kind = .Header_Limit}
+		return 0, .Header_Limit
 	}
 	count, error := http.request_fields(request, names, headers[:limit - 1], content_length, protocol)
-	if error.kind != .None {
+	if error != nil {
 		return 0, error
 	}
 	if accept != "" {
@@ -1277,7 +1277,7 @@ h2_exchange_fail :: proc(x: ^H2_Exchange, error: Error, failure: H2_Failure, res
 	}
 	x._error = error
 	merged := failure
-	if merged.http.kind == .None {
+	if merged.http == nil {
 		merged.http = x._failure.http
 	}
 	x._failure = merged
@@ -1338,7 +1338,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			if x._trailers == nil {
 				headers, storage, ok := h2_fields_clone(value.summary.fields, x._allocator)
 				if !ok {
-					h2_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, {http = {kind = .Allocation_Failed}}, true)
+					h2_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, {http = .Out_Of_Memory}, true)
 					break
 				}
 				x._trailers, x._trailer_storage = headers, storage
@@ -1351,11 +1351,11 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			return .Release
 		}
 		if value.octets > 0 && !http.response_body_allowed(x._response.status, x._method) {
-			h2_exchange_fail(x, protocol_failed(), {http = {kind = .Conflicting_Framing}}, true)
+			h2_exchange_fail(x, protocol_failed(), {http = .Conflicting_Framing}, true)
 			return .Release
 		}
 		if x._received + u64(value.octets) > u64(c._config.max_response_body_bytes) {
-			h2_exchange_fail(x, {kind = .Capacity}, {http = {kind = .Body_Oversized}}, true)
+			h2_exchange_fail(x, {kind = .Capacity}, {http = .Body_Oversized}, true)
 			return .Release
 		}
 		h2_input_push(&x._input, value)
@@ -1381,11 +1381,11 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			h2_exchange_close(x)
 			break
 		}
-		h2_exchange_fail(x, {kind = .Peer_Reset}, {http = {kind = .IO_Failed}, peer_code = u32(value.code)}, false)
+		h2_exchange_fail(x, {kind = .Peer_Reset}, {http = .IO_Failed, peer_code = u32(value.code)}, false)
 	case http2.Not_Processed_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error.kind == .None {
 			failure := H2_Failure {
-				http          = {kind = .IO_Failed},
+				http          = .IO_Failed,
 				peer_code     = u32(value.code),
 				not_processed = true,
 			}
@@ -1417,17 +1417,17 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 	if status < 200 {
 		x._informational += 1
 		if x._informational > c._config.max_informational {
-			h2_exchange_fail(x, {kind = .Capacity}, {http = {kind = .Too_Many_Informational}}, true)
+			h2_exchange_fail(x, {kind = .Capacity}, {http = .Too_Many_Informational}, true)
 		}
 		return
 	}
 	if x._head {
-		h2_exchange_fail(x, protocol_failed(), {http = {kind = .Invalid_Status}}, true)
+		h2_exchange_fail(x, protocol_failed(), {http = .Invalid_Status}, true)
 		return
 	}
 	headers, storage, ok := h2_fields_clone(value.summary.fields, x._allocator)
 	if !ok {
-		h2_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, {http = {kind = .Allocation_Failed}}, true)
+		h2_exchange_fail(x, {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}, {http = .Out_Of_Memory}, true)
 		return
 	}
 	x._response = {
@@ -1442,7 +1442,7 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 	}
 	if length, present := value.summary.content_length.?; present {
 		if length > u64(c._config.max_response_body_bytes) {
-			h2_exchange_fail(x, {kind = .Capacity}, {http = {kind = .Body_Oversized}}, true)
+			h2_exchange_fail(x, {kind = .Capacity}, {http = .Body_Oversized}, true)
 			return
 		}
 		x._response.content_length = i64(length)
@@ -1472,9 +1472,9 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 				allocator         = x._allocator,
 			}
 			if error := body_decoder_init(&x._decoder, config); error.kind != .None {
-				detail := http.Error{kind = .Content_Decoding_Failed}
+				detail: http.Error = .Content_Decoding_Failed
 				if error.kind == .Allocation_Failed {
-					detail = {kind = .Allocation_Failed, allocation = error.allocation_cause}
+					detail = error.allocation_cause if error.allocation_cause != nil else .Out_Of_Memory
 				}
 				h2_exchange_fail(x, error, {http = detail}, true)
 				return
@@ -1574,7 +1574,7 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 	input := &x._input
 	read := 0
 	decode_failed :: proc(x: ^H2_Exchange, failure: Coding_Decode_Error) -> (int, Error) {
-		h2_exchange_fail(x, decode_failure(failure), {http = {kind = .Content_Decoding_Failed}, decode = failure}, !x._input.end)
+		h2_exchange_fail(x, decode_failure(failure), {http = .Content_Decoding_Failed, decode = failure}, !x._input.end)
 		return 0, x._error
 	}
 
@@ -1654,7 +1654,7 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 			continue
 		}
 		if drained || (x._deadline != {} && deadline_expired(d.runtime, x._deadline)) {
-			h2_exchange_fail(x, {kind = .Timeout}, {http = {kind = .Deadline_Failed}}, true)
+			h2_exchange_fail(x, {kind = .Timeout}, {http = .Deadline_Failed}, true)
 			progress = true
 			continue
 		}
@@ -1700,7 +1700,7 @@ h2_client_close_all :: proc(c: ^H2_Client) {
 			error = {kind = .Peer_Closed} if c._goaway else {kind = .Closed}
 		}
 		failure := H2_Failure {
-			http      = {kind = .IO_Failed},
+			http      = .IO_Failed,
 			engine    = c._failure.engine,
 			peer_code = c._failure.peer_code,
 		}

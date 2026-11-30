@@ -177,9 +177,9 @@ root_aliases_the_http_names :: proc(t: ^testing.T) {
 	request: http_api.Request = Http_Request{method = Http_Method.GET, url = "https://example.invalid/"}
 	header: http_api.Header = Http_Header{"accept", "*/*"}
 	head: http_api.Response_Head = Http_Response_Head{status = 204}
-	failure: http_api.Error = Http_Error{kind = Http_Error_Kind.Invalid_URL}
+	failure: http_api.Error = Http_General_Error.Invalid_URL
 	url, parse_error := http_url_parse(request.url)
-	testing.expect(t, parse_error.kind == .None && url.secure && url.host == "example.invalid")
+	testing.expect(t, parse_error == nil && url.secure && url.host == "example.invalid")
 	alias: http_api.URL = Http_URL(url)
 	_, _, _, _ = header, head, failure, alias
 	_ = http_api.url_parse == http_url_parse
@@ -249,7 +249,7 @@ root_aliases_the_coding_http2_http3_and_quic_names :: proc(t: ^testing.T) {
 	out: [2]Http_Alt_Svc
 	view: []http_api.Alt_Svc = out[:]
 	count, clear, error := http_alt_svc_parse(`h3=":8443"; ma=60`, view)
-	testing.expect(t, count == 1 && !clear && error.kind == .None && out[0].port == 8443 && out[0].max_age == 60)
+	testing.expect(t, count == 1 && !clear && error == nil && out[0].port == 8443 && out[0].max_age == 60)
 	_ = http_api.alt_svc_parse == http_alt_svc_parse
 
 	limits: http2_api.Limits = H2_Limits{}

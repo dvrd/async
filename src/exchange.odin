@@ -174,7 +174,7 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 	}
 
 	if head.status < 200 {
-		return {kind = .Invalid_Head, protocol = {kind = .Invalid_Status}}
+		return {kind = .Invalid_Head, protocol = .Invalid_Status}
 	}
 
 	// A 426 names the protocols it requires in Upgrade (RFC 9110 section
@@ -185,14 +185,14 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 		exchange._config.max_header_bytes,
 		exchange._config.max_headers,
 		head.status == 426,
-	); error.kind != .None {
+	); error != nil {
 		return {kind = .Invalid_Head, protocol = error}
 	}
 
 	body_allowed := http.response_body_allowed(head.status, http.method_text(exchange.request_method))
 
 	if body_allowed && head.content_length > exchange._config.max_body_bytes {
-		return {kind = .Invalid_Head, protocol = {kind = .Body_Oversized}}
+		return {kind = .Invalid_Head, protocol = .Body_Oversized}
 	}
 
 	// Validation has bounded the sum to max_header_bytes, before any allocation.
@@ -328,7 +328,7 @@ exchange_finish :: proc(exchange: ^Exchange_Body) -> Exchange_Error {
 	if exchange._body_allowed &&
 	   exchange._head.content_length >= 0 &&
 	   exchange.produced_bytes != exchange._head.content_length {
-		exchange_fail(exchange, {kind = .Invalid_Content_Length})
+		exchange_fail(exchange, .Invalid_Content_Length)
 		return {kind = .Length_Mismatch}
 	}
 
@@ -419,7 +419,7 @@ exchange_cancel :: proc(exchange: ^Exchange_Body) -> bool {
 	return true
 }
 exchange_fail :: proc(exchange: ^Exchange_Body, reason: http.Error) -> bool {
-	if !exchange_active(exchange) || reason.kind == .None {
+	if !exchange_active(exchange) || reason == nil {
 		return false
 	}
 

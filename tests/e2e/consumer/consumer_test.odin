@@ -132,7 +132,7 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 	assert(async.response_exchange_init(w, &a.x).kind == .None)
 	assert(async.exchange_respond(&a.x, {status = 200, content_length = i64(len(body))}).kind == .None)
 	chunk, copied := async.owned_copy_bounded(body, len(body))
-	assert(copied.kind == .None)
+	assert(copied == nil)
 	assert(async.exchange_submit(&a.x, &chunk) == .Accepted)
 	assert(async.exchange_finish(&a.x).kind == .None)
 	assert(async.response_send(w, &a.x).kind == .None)

@@ -1064,7 +1064,7 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 			cc_scenario(t, peer, run, test.mode, secure, jobs[:])
 			j := &jobs[0]
 			took := time.tick_diff(j.began, j.ended)
-			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure.http.kind, took, j.sent, j.wrong_phase, run.resumes)
+			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure.http, took, j.sent, j.wrong_phase, run.resumes)
 			testing.expectf(t, !j.head && j.error.kind != .None && j.error.kind != .Timeout, "%s: %v", name, j.error)
 			testing.expectf(t, j.done && took < CC_EARLY_SCALE * time.Second, "%s: the failure came after %v", name, took)
 			testing.expectf(t, j.wrong_phase < 10, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)

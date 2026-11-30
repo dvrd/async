@@ -298,9 +298,9 @@ h3_exchange_begin :: proc(
 	if content_length < -1 {
 		return {kind = .Invalid_Config}
 	}
-	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+	if url, parsed := http.url_parse(request.url); parsed == nil && http.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
-		return h3_exchange_begin_failed(x, {kind = .Invalid_Config}, {http = {kind = .Invalid_URL}})
+		return h3_exchange_begin_failed(x, {kind = .Invalid_Config}, {http = .Invalid_URL})
 	}
 	x^ = {
 		_self           = x,
@@ -319,12 +319,12 @@ h3_exchange_begin :: proc(
 		return h3_exchange_begin_failed(x, error, {})
 	}
 	pushed_length, built := h3_exchange_fields(x, request^, content_length)
-	if built.kind != .None {
+	if built != nil {
 		h3_exchange_free(x)
 		// x holds nothing, but h3_exchange_failure still says why.
 		error := Error{kind = .Invalid_Config}
-		if built.kind == .Allocation_Failed {
-			error = {kind = .Allocation_Failed, allocation_cause = built.allocation}
+		if allocation, failed := built.(mem.Allocator_Error); failed {
+			error = {kind = .Allocation_Failed, allocation_cause = allocation}
 		}
 		return h3_exchange_begin_failed(x, error, {http = built})
 	}
@@ -777,13 +777,13 @@ h3_tunnel_open :: proc(
 		url     = url,
 		headers = headers,
 	}
-	if built := h3_target_fields(&t._target, request, -1, protocol, ""); built.kind != .None {
+	if built := h3_target_fields(&t._target, request, -1, protocol, ""); built != nil {
 		h3_tunnel_free(t)
 		// t holds nothing, but h3_tunnel_failure still says why.
 		t._failure.http = built
 		t._error = {kind = .Invalid_Config}
-		if built.kind == .Allocation_Failed {
-			t._error = {kind = .Allocation_Failed, allocation_cause = built.allocation}
+		if allocation, failed := built.(mem.Allocator_Error); failed {
+			t._error = {kind = .Allocation_Failed, allocation_cause = allocation}
 		}
 		return t._error
 	}
@@ -1309,7 +1309,7 @@ h3_target_fields :: proc(
 	headers: [H3_REQUEST_FIELDS]http.Header
 	scratch: [H3_REQUEST_NAMES]u8
 	count, error := http.request_fields(request, scratch[:], headers[:H3_REQUEST_FIELDS - 1], content_length, protocol)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	if accept != "" {
@@ -1334,7 +1334,7 @@ h3_target_fields :: proc(
 	if storage_error != nil || fields_error != nil {
 		delete(storage)
 		delete(fields)
-		return {kind = .Allocation_Failed, allocation = .Out_Of_Memory}
+		return .Out_Of_Memory
 	}
 	at := 0
 	clone :: proc(storage: []u8, at: ^int, value: string) -> string {
@@ -1360,7 +1360,7 @@ h3_target_fields :: proc(
 			if value != "https" {
 				delete(storage)
 				delete(fields)
-				return {kind = .Invalid_URL}
+				return .Invalid_URL
 			}
 		case:
 			fields[regular] = {
@@ -1400,7 +1400,7 @@ h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
 @(private)
 h3_exchange_fields :: proc(x: ^H3_Exchange, request: http.Request, content_length: i64) -> (i64, http.Error) {
 	accept := h2_accept_encoding(x._pool._config.decode)
-	if error := h3_target_fields(&x._target, request, content_length, "", accept); error.kind != .None {
+	if error := h3_target_fields(&x._target, request, content_length, "", accept); error != nil {
 		return -1, error
 	}
 	for field in x._target.fields {
@@ -1638,7 +1638,7 @@ h3_exchange_decode :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 		r := body_decoder_step(&x._decoder, input, buffer[read:], x._in_end)
 		if r.err != .None {
 			x._failure.decode = r.err
-			x._failure.http = {kind = .Content_Decoding_Failed}
+			x._failure.http = .Content_Decoding_Failed
 			h3_exchange_release(x)
 			h3_exchange_fail(x, decode_failure(r.err), .None)
 			return 0, x._error
@@ -1653,7 +1653,7 @@ h3_exchange_decode :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 	}
 	if x._decode_done && x._in_at < x._in_n {
 		// Bytes after the end of the coded body.
-		x._failure.http = {kind = .Content_Decoding_Failed}
+		x._failure.http = .Content_Decoding_Failed
 		x._failure.decode = .Trailing_Data
 		h3_exchange_release(x)
 		h3_exchange_fail(x, protocol_failed(), .None)

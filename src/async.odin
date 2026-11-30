@@ -233,7 +233,7 @@ Http_Header :: http_api.Header
 Http_Method :: http_api.Method
 Http_URL :: http_api.URL
 Http_Error :: http_api.Error
-Http_Error_Kind :: http_api.Error_Kind
+Http_General_Error :: http_api.General_Error
 Http_Response_Head :: http_api.Response_Head
 http_url_parse :: http_api.url_parse
 http_url_is_websocket :: http_api.url_is_websocket

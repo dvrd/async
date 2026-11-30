@@ -41,9 +41,9 @@ persistence_response_literal_reuse_matrix :: proc(t: ^testing.T) {
 
 	for sample in cases {
 		head, n, error := response_header_decode(transmute([]u8)sample.wire)
-		testing.expect(t, error.kind == .None && n == len(sample.wire))
+		testing.expect(t, error == nil && n == len(sample.wire))
 		allowed, e := response_reuse_allowed(&head, sample.method)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		testing.expect_value(t, allowed, sample.reuse)
 	}
 }
@@ -54,18 +54,18 @@ persistence_response_invalid_and_borrowed_views :: proc(t: ^testing.T) {
 	wire: [256]u8
 	n := copy(wire[:], transmute([]u8)source)
 	head, consumed, error := response_header_decode(wire[:n])
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, string(wire[consumed:n]), "xyTAIL")
 	testing.expect(t, raw_data(head.version) == raw_data(wire[:]) && head.version == "HTTP/1.1")
 	testing.expect_value(t, head.headers[0].value, "owned-by-source")
 	wire[7] = '0'
 	testing.expect_value(t, head.version, "HTTP/1.0")
 	reusable, e := response_reuse_allowed(&head, "GET")
-	testing.expect(t, e.kind == .None && !reusable)
+	testing.expect(t, e == nil && !reusable)
 
 	for at in 0 ..< consumed {
 		_, _, partial := response_header_decode(wire[:at])
-		testing.expect(t, partial.kind != .None)
+		testing.expect(t, partial != nil)
 	}
 
 	for bad in ([]string {
@@ -74,22 +74,22 @@ persistence_response_invalid_and_borrowed_views :: proc(t: ^testing.T) {
 			"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
 		}) {
 		_, _, bad_error := response_header_decode(transmute([]u8)bad)
-		testing.expect(t, bad_error.kind != .None)
+		testing.expect(t, bad_error != nil)
 	}
 
 	head, _, error = response_header_decode(transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 
 	for method in ([]string{"", "bad method", "G\x00ET"}) {
 		reuse, invalid := response_reuse_allowed(&head, method)
-		testing.expect(t, !reuse && invalid.kind != .None)
+		testing.expect(t, !reuse && invalid != nil)
 	}
 
 	_, invalid := response_reuse_allowed(nil, "GET")
-	testing.expect(t, invalid.kind != .None)
+	testing.expect(t, invalid != nil)
 	head.version = "HTTP/9.9"
 	_, invalid = response_reuse_allowed(&head, "GET")
-	testing.expect(t, invalid.kind != .None)
+	testing.expect(t, invalid != nil)
 }
 
 @(test)
@@ -100,7 +100,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	defer context = previous
 	wire: [512]u8
 	_, error := request_encode_content(wire[:], {method = .GET, url = "http://example.test"}, .Keep_Alive, .Identity)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 
 	for value in ([]string {
 			"bad token",
@@ -119,7 +119,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 		}
 		head.headers[0] = {"Connection", value}
 		allowed, e := response_reuse_allowed(&head, "GET")
-		testing.expect(t, !allowed && e.kind != .None)
+		testing.expect(t, !allowed && e != nil)
 	}
 
 	for count in ([]int{-1, http.MAX_HEADERS + 1}) {
@@ -131,7 +131,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 		}
 
 		allowed, e := response_reuse_allowed(&head, "GET")
-		testing.expect(t, !allowed && e.kind != .None)
+		testing.expect(t, !allowed && e != nil)
 	}
 
 	for status in ([]int{99, 600}) {
@@ -142,7 +142,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 		}
 
 		allowed, e := response_reuse_allowed(&head, "GET")
-		testing.expect(t, !allowed && e.kind != .None)
+		testing.expect(t, !allowed && e != nil)
 	}
 
 	malformed := Response_Head {
@@ -152,7 +152,7 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	}
 
 	allowed_frame, frame_error := response_reuse_allowed(&malformed, "GET")
-	testing.expect(t, !allowed_frame && frame_error.kind != .None)
+	testing.expect(t, !allowed_frame && frame_error != nil)
 	malformed = Response_Head {
 		status       = 200,
 		version      = "HTTP/1.1",
@@ -162,13 +162,13 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 
 	malformed.headers[0] = {"bad name", "yes"}
 	allowed_frame, frame_error = response_reuse_allowed(&malformed, "GET")
-	testing.expect(t, !allowed_frame && frame_error.kind != .None)
+	testing.expect(t, !allowed_frame && frame_error != nil)
 	head, _, decode := response_header_decode(
 		transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: extension, keep-alive\r\n\r\n"),
 	)
-	testing.expect_value(t, decode.kind, .None)
+	testing.expect_value(t, decode, nil)
 	allowed, e := response_reuse_allowed(&head, "GET")
-	testing.expect(t, allowed && e.kind == .None)
+	testing.expect(t, allowed && e == nil)
 }
 
 @(test)
@@ -217,13 +217,13 @@ server_profiles_preserve_golden_wire_and_original_encoder :: proc(t: ^testing.T)
 		}) {
 		buffer: [512]u8
 		n, error := response_head_encode_profile(buffer[:], sample.head, sample.profile, sample.method)
-		testing.expect_value(t, error.kind, .None)
+		testing.expect_value(t, error, nil)
 		testing.expect_value(t, string(buffer[:n]), sample.wire)
 	}
 
 	buffer: [512]u8
 	n, error := response_head_encode(buffer[:], {status = 200, headers = {{"X-Test", "yes"}}, content_length = 3})
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(buffer[:n]),
@@ -237,7 +237,7 @@ server_profile_rejections_leave_destination_unchanged :: proc(t: ^testing.T) {
 			head:    http.Response_Head,
 			profile: Response_Profile,
 			method:  http.Method,
-			kind:    http.Error_Kind,
+			kind:    http.General_Error,
 		} {
 			{{status = 200, content_length = -1}, .Keep_Alive, .GET, .Invalid_Config},
 			{{status = 200, content_length = 0}, .Upgrade, .GET, .Invalid_Config},
@@ -267,7 +267,7 @@ server_profile_rejections_leave_destination_unchanged :: proc(t: ^testing.T) {
 		before := buffer
 		n, error := response_head_encode_profile(buffer[:], sample.head, sample.profile, sample.method)
 		testing.expect_value(t, n, 0)
-		testing.expect_value(t, error.kind, sample.kind)
+		testing.expect_value(t, error, sample.kind)
 		testing.expect(t, bytes.equal(buffer[:], before[:]))
 	}
 
@@ -291,7 +291,7 @@ server_profile_rejections_leave_destination_unchanged :: proc(t: ^testing.T) {
 			.Upgrade,
 		)
 		testing.expect_value(t, n, 0)
-		testing.expect_value(t, error.kind, .Reserved_Header)
+		testing.expect_value(t, error, .Reserved_Header)
 		testing.expect(t, bytes.equal(buffer[:], before[:]))
 	}
 }
@@ -305,25 +305,25 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 	}
 
 	n, error := response_head_encode_profile(buffer[:], head, .Close)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, n, 57)
 	fit, fit_error := response_head_encode_profile(buffer[:n], head, .Close, max_bytes = n)
-	testing.expect_value(t, fit_error.kind, .None)
+	testing.expect_value(t, fit_error, nil)
 	testing.expect_value(t, fit, n)
 	for &b in buffer {
 		b = 42
 	}
 	before := buffer
 	_, error = response_head_encode_profile(buffer[:n - 1], head, .Close)
-	testing.expect_value(t, error.kind, .Destination_Undersized)
+	testing.expect_value(t, error, .Destination_Undersized)
 	testing.expect(t, bytes.equal(buffer[:], before[:]))
 	_, error = response_head_encode_profile(buffer[:], head, .Close, max_bytes = n - 1)
-	testing.expect_value(t, error.kind, .Header_Oversized)
+	testing.expect_value(t, error, .Header_Oversized)
 	testing.expect(t, bytes.equal(buffer[:], before[:]))
 	_, error = response_head_encode_profile(buffer[:], head, .Close, max_bytes = -1)
-	testing.expect_value(t, error.kind, .Invalid_Config)
+	testing.expect_value(t, error, .Invalid_Config)
 	_, error = response_head_encode_profile(buffer[:], head, .Close, max_bytes = http.MAX_HEADER_SIZE + 1)
-	testing.expect_value(t, error.kind, .Invalid_Config)
+	testing.expect_value(t, error, .Invalid_Config)
 
 	for alias_name in ([?]bool{true, false}) {
 		name, value := "X-Test", "yes"
@@ -339,7 +339,7 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 			{status = 200, headers = {{name, value}}, content_length = 0},
 			.Close,
 		)
-		testing.expect_value(t, error.kind, .Overlapping_Buffers)
+		testing.expect_value(t, error, .Overlapping_Buffers)
 		testing.expect(t, bytes.equal(buffer[:], before[:]))
 	}
 
@@ -354,7 +354,7 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 		.Close,
 		max_bytes = 8192,
 	)
-	testing.expect_value(t, error.kind, .None)
+	testing.expect_value(t, error, nil)
 	large: [8192]u8
 	for &b in large {
 		b = 'x'
@@ -369,7 +369,7 @@ server_profile_bounds_and_aliasing_are_preflight_checks :: proc(t: ^testing.T) {
 		.Close,
 		max_bytes = 8192,
 	)
-	testing.expect_value(t, error.kind, .Header_Oversized)
+	testing.expect_value(t, error, .Header_Oversized)
 	testing.expect(t, bytes.equal(buffer[:], before[:]))
 }
 
@@ -419,7 +419,7 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 		{status = 200, headers = {{"X-A", "1"}, {"content-length", "5"}}, content_length = 5},
 		.Keep_Alive,
 	)
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(buffer[:n]),
@@ -432,7 +432,7 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 		{status = 204, headers = {{"Content-Length", "0"}}, content_length = 0},
 		.Keep_Alive,
 	)
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, string(buffer[:n]), "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
 
 	n, error = response_head_encode_profile(
@@ -440,7 +440,7 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 		{status = 200, headers = {{"Content-Length", "6"}}, content_length = 5},
 		.Keep_Alive,
 	)
-	testing.expect(t, n == 0 && error.kind == .Reserved_Header)
+	testing.expect(t, n == 0 && error == .Reserved_Header)
 
 	// The exact byte limit excludes the skipped field.
 	n, error = response_head_encode_profile(
@@ -449,7 +449,7 @@ matching_content_length_field_is_written_once :: proc(t: ^testing.T) {
 		.Close,
 		max_bytes = len("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"),
 	)
-	testing.expect(t, error.kind == .None && n > 0)
+	testing.expect(t, error == nil && n > 0)
 }
 
 // RFC 9110 section 8.6: a 304 and the answer to HEAD may carry the length of
@@ -462,7 +462,7 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 		{status = 304, headers = {{"ETag", "\"a\""}, {"Content-Length", "1234"}}, content_length = 0},
 		.Keep_Alive,
 	)
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(buffer[:n]),
@@ -476,7 +476,7 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 		.Keep_Alive,
 		.HEAD,
 	)
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, string(buffer[:n]), "HTTP/1.1 200 OK\r\ncontent-length: 1234\r\nConnection: keep-alive\r\n\r\n")
 
 	// Without one, HEAD still states the declared length.
@@ -495,7 +495,7 @@ representation_length_is_accepted_on_304_and_head :: proc(t: ^testing.T) {
 			{{status = 204, headers = {{"Content-Length", "5"}}, content_length = 0}, .HEAD},
 		}) {
 		n, error = response_head_encode_profile(buffer[:], sample.head, .Keep_Alive, sample.method)
-		testing.expectf(t, n == 0 && error.kind == .Reserved_Header, "%v accepted", sample.head.headers)
+		testing.expectf(t, n == 0 && error == .Reserved_Header, "%v accepted", sample.head.headers)
 	}
 
 	testing.expect_value(t, response_field_fault({"Content-Length", "9"}, .Close, 0, true), Response_Field_Fault.None)
@@ -510,28 +510,28 @@ response_426_carries_upgrade :: proc(t: ^testing.T) {
 	buffer: [256]u8
 	fields := []http.Header{{"Upgrade", "h2c"}}
 	n, error := response_head_encode_profile(buffer[:], {status = 426, headers = fields, content_length = 0}, .Close, .GET)
-	testing.expect_value(t, error.kind, http.Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(
 		t,
 		string(buffer[:n]),
 		"HTTP/1.1 426 Upgrade Required\r\nUpgrade: h2c\r\nContent-Length: 0\r\nConnection: close, Upgrade\r\n\r\n",
 	)
 	n, error = response_head_encode_profile(buffer[:], {status = 426, headers = fields, content_length = 0}, .Keep_Alive, .GET)
-	testing.expect(t, error.kind == .None && strings.contains(string(buffer[:n]), "Connection: keep-alive, Upgrade\r\n"))
+	testing.expect(t, error == nil && strings.contains(string(buffer[:n]), "Connection: keep-alive, Upgrade\r\n"))
 	_, error = response_head_encode_profile(buffer[:], {status = 426, content_length = 0}, .Close, .GET)
-	testing.expect_value(t, error.kind, http.Error_Kind.Invalid_Header)
+	testing.expect_value(t, error, http.General_Error.Invalid_Header)
 	_, error = response_head_encode_profile(buffer[:], {status = 400, headers = fields, content_length = 0}, .Close, .GET)
-	testing.expect_value(t, error.kind, http.Error_Kind.Reserved_Header)
+	testing.expect_value(t, error, http.General_Error.Reserved_Header)
 	testing.expect_value(t, response_field_fault({"Upgrade", "h2c"}, .Close, 0, false, 426), Response_Field_Fault.None)
 	testing.expect_value(t, response_field_fault({"Upgrade", " "}, .Close, 0, false, 426), Response_Field_Fault.Upgrade_Empty)
 
 	n, error = response_head_encode(buffer[:], {status = 426, headers = fields, content_length = 0})
-	testing.expect(t, error.kind == .None && strings.contains(string(buffer[:n]), "Connection: close, Upgrade\r\n"))
+	testing.expect(t, error == nil && strings.contains(string(buffer[:n]), "Connection: close, Upgrade\r\n"))
 	testing.expect(t, strings.contains(string(buffer[:n]), "Upgrade: h2c\r\n"))
 	_, error = response_head_encode(buffer[:], {status = 426, content_length = 0})
-	testing.expect_value(t, error.kind, http.Error_Kind.Invalid_Header)
+	testing.expect_value(t, error, http.General_Error.Invalid_Header)
 	_, error = response_head_encode(buffer[:], {status = 200, headers = fields, content_length = 0})
-	testing.expect_value(t, error.kind, http.Error_Kind.Reserved_Header)
+	testing.expect_value(t, error, http.General_Error.Reserved_Header)
 }
 
 @(test)
@@ -547,7 +547,7 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 					profile,
 					method,
 				)
-				testing.expect_value(t, e.kind, .None)
+				testing.expect_value(t, e, nil)
 				text := string(buffer[:n])
 				testing.expect_value(
 					t,
@@ -561,20 +561,20 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 					profile,
 					method,
 				)
-				testing.expect_value(t, e.kind, .Destination_Undersized)
+				testing.expect_value(t, e, .Destination_Undersized)
 			}
 		}
 	}
 
 	for status in ([]int{204, 304}) {
 		n, e := response_stream_head_encode(buffer[:], {status = status, content_length = -1}, .Keep_Alive)
-		testing.expect_value(t, e.kind, .None)
+		testing.expect_value(t, e, nil)
 		testing.expect(t, !strings.contains(string(buffer[:n]), "Transfer-Encoding:"))
 		testing.expect(t, !strings.contains(string(buffer[:n]), "Content-Length:"))
 	}
 
 	_, e := response_head_encode_profile(buffer[:], {status = 200, content_length = -1}, .Keep_Alive)
-	testing.expect_value(t, e.kind, .Invalid_Config)
+	testing.expect_value(t, e, .Invalid_Config)
 
 	for field in ([]http.Header{{"Content-Length", "1"}, {"Transfer-Encoding", "chunked"}, {"Connection", "close"}}) {
 		buffer[0] = 42
@@ -583,7 +583,7 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 			{status = 200, content_length = -1, headers = {field}},
 			.Keep_Alive,
 		)
-		testing.expect_value(t, e.kind, .Reserved_Header)
+		testing.expect_value(t, e, .Reserved_Header)
 		testing.expect_value(t, buffer[0], u8(42))
 	}
 }

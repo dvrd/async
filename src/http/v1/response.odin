@@ -20,23 +20,23 @@ Request_Profile :: enum {
 // The decoded head (including version) borrows immutable response-head storage.
 response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, http.Error) {
 	if head == nil {
-		return false, {kind = .Invalid_Header}
+		return false, .Invalid_Header
 	}
 
 	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" || head.status < 100 || head.status > 599 {
-		return false, {kind = .Invalid_Status}
+		return false, .Invalid_Status
 	}
 
 	if len(method) > http.MAX_HEADER_SIZE || !http.header_name_valid(method) {
-		return false, {kind = .Invalid_Method}
+		return false, .Invalid_Method
 	}
 
 	if head.header_count < 0 || head.header_count > http.MAX_HEADERS {
-		return false, {kind = .Header_Limit}
+		return false, .Header_Limit
 	}
 
 	if head.framing < .None || head.framing > .EOF {
-		return false, {kind = .Conflicting_Framing}
+		return false, .Conflicting_Framing
 	}
 
 	close, keep_alive := false, false
@@ -45,14 +45,14 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 	for header in head.headers[:head.header_count] {
 		for size in ([2]int{len(header.name), len(header.value)}) {
 			if size > http.MAX_HEADER_SIZE - bytes {
-				return false, {kind = .Header_Oversized}
+				return false, .Header_Oversized
 			}
 
 			bytes += size
 		}
 
 		if !http.header_name_valid(header.name) || !http.header_value_valid(header.value) {
-			return false, {kind = .Invalid_Header}
+			return false, .Invalid_Header
 		}
 
 		// An HTTP/1.0 message with Transfer-Encoding has faulty framing: the
@@ -83,7 +83,7 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 			}
 
 			if !http.header_name_valid(token) {
-				return false, {kind = .Invalid_Header}
+				return false, .Invalid_Header
 			}
 
 			if strings.equal_fold(token, "close") {
@@ -151,7 +151,7 @@ response_stream_head_encode :: proc(
 	http.Error,
 ) {
 	if head.status < 200 || profile == .Upgrade {
-		return 0, {kind = .Invalid_Config}
+		return 0, .Invalid_Config
 	}
 	return response_profile_encode(dst, head, profile, method, max_bytes, true)
 }
@@ -278,37 +278,37 @@ response_profile_encode :: proc(
 	error: http.Error,
 ) {
 	if max_bytes < 0 || max_bytes > http.MAX_HEADER_SIZE {
-		return 0, {kind = .Invalid_Config}
+		return 0, .Invalid_Config
 	}
 	if http.method_text(method) == "" {
-		return 0, {kind = .Invalid_Method}
+		return 0, .Invalid_Method
 	}
 	if validation := http.response_head_validate({status = head.status, content_length = head.content_length});
-	   validation.kind != .None {
+	   validation != nil {
 		return 0, validation
 	}
 	connection: string
 	switch profile {
 	case .Close:
 		if head.status == 101 {
-			return 0, {kind = .Invalid_Config}
+			return 0, .Invalid_Config
 		}
 
 		connection = "close"
 	case .Keep_Alive:
 		if head.status == 101 || (head.content_length < 0 && !streaming) {
-			return 0, {kind = .Invalid_Config}
+			return 0, .Invalid_Config
 		}
 
 		connection = "keep-alive"
 	case .Upgrade:
 		if head.status != 101 {
-			return 0, {kind = .Invalid_Config}
+			return 0, .Invalid_Config
 		}
 
 		connection = "Upgrade"
 	case:
-		return 0, {kind = .Invalid_Config}
+		return 0, .Invalid_Config
 	}
 
 	// A 426 must name the protocols it requires in Upgrade (RFC 9110 section
@@ -321,7 +321,7 @@ response_profile_encode :: proc(
 		}
 
 		if !named {
-			return 0, {kind = .Invalid_Header}
+			return 0, .Invalid_Header
 		}
 
 		connection = "close, Upgrade" if profile == .Close else "keep-alive, Upgrade"
@@ -342,7 +342,7 @@ response_profile_encode :: proc(
 		for field in head.headers {
 			if strings.equal_fold(field.name, "Content-Length") {
 				if stated {
-					return 0, {kind = .Reserved_Header}
+					return 0, .Reserved_Header
 				}
 
 				stated = true
@@ -365,7 +365,7 @@ response_profile_encode :: proc(
 		required += len("Transfer-Encoding: chunked\r\n")
 	}
 	if required > max_bytes {
-		return 0, {kind = .Header_Oversized}
+		return 0, .Header_Oversized
 	}
 	remaining := max_bytes - required
 	upgrade_present := false
@@ -373,9 +373,9 @@ response_profile_encode :: proc(
 		#partial switch response_field_fault(field, profile, head.content_length, representation, head.status) {
 		case .None:
 		case .Invalid_Name, .Invalid_Value, .Upgrade_Empty:
-			return 0, {kind = .Invalid_Header}
+			return 0, .Invalid_Header
 		case:
-			return 0, {kind = .Reserved_Header}
+			return 0, .Reserved_Header
 		}
 
 		if !stated && strings.equal_fold(field.name, "Content-Length") {
@@ -387,34 +387,34 @@ response_profile_encode :: proc(
 		}
 
 		if len(field.name) > remaining {
-			return 0, {kind = .Header_Oversized}
+			return 0, .Header_Oversized
 		}
 
 		remaining -= len(field.name)
 
 		if len(field.value) > remaining {
-			return 0, {kind = .Header_Oversized}
+			return 0, .Header_Oversized
 		}
 
 		remaining -= len(field.value)
 
 		if remaining < 4 {
-			return 0, {kind = .Header_Oversized}
+			return 0, .Header_Oversized
 		}
 
 		remaining -= 4
 	}
 	if profile == .Upgrade && !upgrade_present {
-		return 0, {kind = .Invalid_Header}
+		return 0, .Invalid_Header
 	}
 	required = max_bytes - remaining
 	if len(dst) < required {
-		return 0, {kind = .Destination_Undersized}
+		return 0, .Destination_Undersized
 	}
 	for field in head.headers {
 		if bytes.alias(dst[:required], transmute([]u8)field.name) ||
 		   bytes.alias(dst[:required], transmute([]u8)field.value) {
-			return 0, {kind = .Overlapping_Buffers}
+			return 0, .Overlapping_Buffers
 		}
 	}
 	for part in ([?]string{"HTTP/1.1 ", status, extra_space, "\r\n"}) {

@@ -402,7 +402,7 @@ h3_end_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> R
 		case .Cancel:
 			c.ended = exchange_cancel(&c.x)
 		case .Fail:
-			c.ended = exchange_fail(&c.x, {kind = .Invalid_Content_Length})
+			c.ended = exchange_fail(&c.x, .Invalid_Content_Length)
 		}
 	}
 

@@ -567,7 +567,7 @@ h2_server_failure :: proc(s: ^H2_Server) -> H2_Failure {
 		budget    = d.budget_failure,
 	}
 	if d.transport_failed {
-		failure.http.kind = .IO_Failed
+		failure.http = .IO_Failed
 	}
 
 	return failure

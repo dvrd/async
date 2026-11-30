@@ -29,29 +29,29 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 
 	if end < 0 {
 		if len(src) >= http.MAX_HEADER_SIZE {
-			return {}, 0, {kind = .Header_Oversized}
+			return {}, 0, .Header_Oversized
 		}
 
-		return {}, 0, {kind = .Header_Incomplete}
+		return {}, 0, .Header_Incomplete
 	}
 
 	consumed = end + 4
 
 	if consumed > http.MAX_HEADER_SIZE {
-		return {}, 0, {kind = .Header_Oversized}
+		return {}, 0, .Header_Oversized
 	}
 
 	line_end := bytes.index(src[:consumed], []u8{13, 10})
 	status, status_error := response_status_decode(cast(string)src[:line_end])
 
-	if status_error.kind != .None {
+	if status_error != nil {
 		return {}, 0, status_error
 	}
 
 	head.status = status
 	head.version = cast(string)src[:8]
 
-	if fields_error := response_fields_decode(&head, src[:consumed], line_end + 2); fields_error.kind != .None {
+	if fields_error := response_fields_decode(&head, src[:consumed], line_end + 2); fields_error != nil {
 		return {}, 0, fields_error
 	}
 
@@ -64,19 +64,19 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 
 response_status_decode :: proc(line: string) -> (int, http.Error) {
 	if len(line) < 13 || (line[:8] != "HTTP/1.1" && line[:8] != "HTTP/1.0") || line[8] != ' ' || line[12] != ' ' {
-		return 0, {kind = .Invalid_Status}
+		return 0, .Invalid_Status
 	}
 
 	for c in line[9:12] {
 		if !is_digit(c) {
-			return 0, {kind = .Invalid_Status}
+			return 0, .Invalid_Status
 		}
 	}
 
 	status := cast(int)(line[9] - '0') * 100 + cast(int)(line[10] - '0') * 10 + cast(int)(line[11] - '0')
 
 	if status < 100 || status > 599 || !http.header_value_valid(line[13:]) {
-		return 0, {kind = .Invalid_Status}
+		return 0, .Invalid_Status
 	}
 
 	return status, {}
@@ -90,16 +90,16 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 	for at < consumed - 2 {
 		n := bytes.index(src[at:consumed], []u8{13, 10})
 		if n < 0 {
-			return {kind = .Invalid_Header}
+			return .Invalid_Header
 		}
 
 		h, e := header_line_decode(cast(string)src[at:at + n])
-		if e.kind != .None {
+		if e != nil {
 			return e
 		}
 
 		if head.header_count == http.MAX_HEADERS {
-			return {kind = .Header_Limit}
+			return .Header_Limit
 		}
 
 		head.headers[head.header_count] = h
@@ -108,25 +108,25 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 
 		if strings.equal_fold(h.name, "Content-Length") {
 			if has_length {
-				return {kind = .Conflicting_Framing}
+				return .Conflicting_Framing
 			}
 
 			has_length = true
 
 			if len(h.value) == 0 {
-				return {kind = .Invalid_Content_Length}
+				return .Invalid_Content_Length
 			}
 
 			for c in h.value {
 				if !is_digit(c) {
-					return {kind = .Invalid_Content_Length}
+					return .Invalid_Content_Length
 				}
 			}
 
 			v, ok := strconv.parse_u64(h.value, 10)
 
 			if !ok {
-				return {kind = .Invalid_Content_Length}
+				return .Invalid_Content_Length
 			}
 
 			head.content_length, head.framing = v, .Length
@@ -134,13 +134,13 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 
 		if strings.equal_fold(h.name, "Transfer-Encoding") {
 			if has_transfer {
-				return {kind = .Conflicting_Framing}
+				return .Conflicting_Framing
 			}
 
 			has_transfer = true
 
 			if !strings.equal_fold(h.value, "chunked") {
-				return {kind = .Unsupported_Transfer_Encoding}
+				return .Unsupported_Transfer_Encoding
 			}
 
 			head.framing = .Chunked
@@ -148,7 +148,7 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 	}
 
 	if has_length && has_transfer {
-		return {kind = .Conflicting_Framing}
+		return .Conflicting_Framing
 	}
 
 	return {}
@@ -164,50 +164,50 @@ request_validate :: proc(request: http.Request) -> http.Error {
 @(private)
 request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.Error {
 	if len(request.trailers) > 0 {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 
 	if http.method_text(request.method) == "" {
-		return {kind = .Invalid_Method}
+		return .Invalid_Method
 	}
 
 	if len(request.body) > http.MAX_BODY_SIZE {
-		return {kind = .Body_Oversized}
+		return .Body_Oversized
 	}
 
 	if !http.request_body_allowed(request.method) && len(request.body) > 0 {
-		return {kind = .Invalid_Method}
+		return .Invalid_Method
 	}
 
 	if len(request.headers) > http.MAX_HEADERS - 5 {
-		return {kind = .Header_Limit}
+		return .Header_Limit
 	}
 
 	upgrades := 0
 
 	for h, i in request.headers {
 		if !http.header_name_valid(h.name) || !http.header_value_valid(h.value) {
-			return {kind = .Invalid_Header}
+			return .Invalid_Header
 		}
 
 		if upgrade && strings.equal_fold(h.name, "Upgrade") {
 			if strings.trim_space(h.value) == "" {
-				return {kind = .Invalid_Header}
+				return .Invalid_Header
 			}
 			upgrades += 1
 		} else if reserved_header(h.name) {
-			return {kind = .Reserved_Header}
+			return .Reserved_Header
 		}
 
 		for previous in request.headers[:i] {
 			if strings.equal_fold(previous.name, h.name) {
-				return {kind = .Invalid_Header}
+				return .Invalid_Header
 			}
 		}
 	}
 
 	if upgrade && upgrades != 1 {
-		return {kind = .Invalid_Header}
+		return .Invalid_Header
 	}
 
 	return {}
@@ -314,7 +314,7 @@ request_encode_content :: proc(
 	case .Gzip:
 		accept = {.Gzip}
 	case:
-		return 0, {kind = .Invalid_Config}
+		return 0, .Invalid_Config
 	}
 
 	return request_encode_profile(dst, request, profile, accept, content_length)
@@ -405,24 +405,24 @@ request_encode_framed :: proc(
 	case .Upgrade:
 		connection = "Upgrade"
 	case:
-		return 0, {kind = .Invalid_Config}
+		return 0, .Invalid_Config
 	}
 	u, e := http.url_parse(request.url)
-	if e.kind != .None {
+	if e != nil {
 		return 0, e
 	}
 
-	if validation_error := request_validate_profile(request, profile == .Upgrade); validation_error.kind != .None {
+	if validation_error := request_validate_profile(request, profile == .Upgrade); validation_error != nil {
 		return 0, validation_error
 	}
 	if content_length < -1 || (content_length >= 0 && len(request.body) != 0) {
-		return 0, {kind = .Invalid_Content_Length}
+		return 0, .Invalid_Content_Length
 	}
 	if chunked && len(request.body) != 0 {
-		return 0, {kind = .Invalid_Content_Length}
+		return 0, .Invalid_Content_Length
 	}
 	if (content_length > 0 || chunked) && !http.request_body_allowed(request.method) {
-		return 0, {kind = .Invalid_Method}
+		return 0, .Invalid_Method
 	}
 	declared_length := content_length
 	if declared_length < 0 {
@@ -457,15 +457,15 @@ request_encode_framed :: proc(
 		required += len(CHUNKED_FIELD) - len("Content-Length: ") - len(length_text)
 	}
 	if required > http.MAX_HEADER_SIZE {
-		return 0, {kind = .Header_Oversized}
+		return 0, .Header_Oversized
 	}
 
 	if len(dst) < required {
-		return 0, {kind = .Destination_Undersized}
+		return 0, .Destination_Undersized
 	}
 
 	if request_aliases(dst[:required], request) {
-		return 0, {kind = .Overlapping_Buffers}
+		return 0, .Overlapping_Buffers
 	}
 
 	for part in ([?]string {
@@ -506,13 +506,13 @@ header_line_decode :: proc(line: string) -> (http.Header, http.Error) {
 	colon := strings.index_byte(line, ':')
 
 	if colon <= 0 || !http.header_name_valid(line[:colon]) {
-		return {}, {kind = .Invalid_Header}
+		return {}, .Invalid_Header
 	}
 
 	value := strings.trim(line[colon + 1:], " \t")
 
 	if !http.header_value_valid(value) {
-		return {}, {kind = .Invalid_Header}
+		return {}, .Invalid_Header
 	}
 
 	return {line[:colon], value}, {}
@@ -747,7 +747,7 @@ request_fields_decode_framed :: proc(
 
 		field, field_error := header_line_decode(header_line)
 
-		if field_error.kind != .None {
+		if field_error != nil {
 			return status
 		}
 
@@ -864,7 +864,7 @@ request_host_accept :: proc(name, value: string, present: ^bool) -> bool {
 		}
 	}
 
-	if error := http.url_authority_parse(&authority); error.kind != .None {
+	if error := http.url_authority_parse(&authority); error != nil {
 		return false
 	}
 
@@ -905,16 +905,16 @@ response_head_encode :: proc(
 	error: http.Error,
 ) {
 	if http.method_text(method) == "" {
-		return 0, {kind = .Invalid_Method}
+		return 0, .Invalid_Method
 	}
-	if validation := http.response_head_validate(head, upgrade = head.status == 426); validation.kind != .None {
+	if validation := http.response_head_validate(head, upgrade = head.status == 426); validation != nil {
 		return 0, validation
 	}
 
 	// The lines this encoder adds count toward what a decoder accepts: a head
 	// it writes must be one response_header_decode reads.
 	if len(head.headers) > http.MAX_HEADERS - RESPONSE_GENERATED_FIELDS {
-		return 0, {kind = .Header_Limit}
+		return 0, .Header_Limit
 	}
 
 	// A 426 must name the protocols it requires in Upgrade (RFC 9110 section
@@ -929,7 +929,7 @@ response_head_encode :: proc(
 		}
 
 		if !named {
-			return 0, {kind = .Invalid_Header}
+			return 0, .Invalid_Header
 		}
 
 		connection = "\r\nConnection: close, Upgrade\r\n"
@@ -955,15 +955,15 @@ response_head_encode :: proc(
 		required += len(header.name) + len(header.value) + 4
 	}
 	if required > http.MAX_HEADER_SIZE {
-		return 0, {kind = .Header_Oversized}
+		return 0, .Header_Oversized
 	}
 	if len(dst) < required {
-		return 0, {kind = .Destination_Undersized}
+		return 0, .Destination_Undersized
 	}
 	for header in head.headers {
 		if bytes.alias(dst[:required], transmute([]u8)header.name) ||
 		   bytes.alias(dst[:required], transmute([]u8)header.value) {
-			return 0, {kind = .Overlapping_Buffers}
+			return 0, .Overlapping_Buffers
 		}
 	}
 	for part in ([?]string{"HTTP/1.1 ", status_text, extra_space, connection}) {

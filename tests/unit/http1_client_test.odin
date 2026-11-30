@@ -12,33 +12,33 @@ h1_client_request_check :: proc(t: ^testing.T) {
 		url     = "http://example.test/a",
 		headers = {{"X-A", "b"}},
 	}
-	testing.expect_value(t, h1_exchange_check(&ok, 10).http.kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_exchange_check(&ok, 10).http, nil)
 	// -1 with an empty body is a chunked upload: GET sends no body.
-	testing.expect_value(t, h1_exchange_check(&ok, -1).http.kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_exchange_check(&ok, -1).http, nil)
 	get := http.Request {
 		method = .GET,
 		url    = "http://example.test/",
 	}
-	testing.expect_value(t, h1_exchange_check(&get, -1).http.kind, http.Error_Kind.Invalid_Method)
+	testing.expect_value(t, h1_exchange_check(&get, -1).http, http.General_Error.Invalid_Method)
 	testing.expect_value(t, h1_exchange_check(&get, -1).error.kind, Error_Kind.Invalid_Config)
 	reserved := http.Request {
 		url     = "http://example.test/",
 		headers = {{"Connection", "close"}},
 	}
-	testing.expect_value(t, h1_exchange_check(&reserved, 0).http.kind, http.Error_Kind.Reserved_Header)
+	testing.expect_value(t, h1_exchange_check(&reserved, 0).http, http.General_Error.Reserved_Header)
 	bad := http.Request {
 		url = "ftp://example.test/",
 	}
-	testing.expect_value(t, h1_exchange_check(&bad, 0).http.kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, h1_exchange_check(&bad, 0).http, http.General_Error.Invalid_URL)
 	upgrade := http.Request {
 		url     = "http://example.test/",
 		headers = {{"Upgrade", "websocket"}},
 	}
-	testing.expect_value(t, h1_exchange_check(&upgrade, 0).http.kind, http.Error_Kind.None)
+	testing.expect_value(t, h1_exchange_check(&upgrade, 0).http, nil)
 	testing.expect_value(t, h1_request_profile(&upgrade, true), v1.Request_Profile.Upgrade)
 	testing.expect_value(t, h1_request_profile(&ok, true), v1.Request_Profile.Close)
 	testing.expect_value(t, h1_request_profile(&ok, false), v1.Request_Profile.Keep_Alive)
-	testing.expect_value(t, h1_exchange_check(nil, 0).http.kind, http.Error_Kind.Invalid_Config)
+	testing.expect_value(t, h1_exchange_check(nil, 0).http, http.General_Error.Invalid_Config)
 }
 
 @(test)
@@ -71,9 +71,9 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 // h1_io_failure tells a deadline from any other I/O failure.
 @(test)
 h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
-	testing.expect_value(t, h1_io_failure({kind = .Timeout}), http.Error{kind = .Deadline_Failed})
-	testing.expect_value(t, h1_io_failure({kind = .Peer_Closed}), http.Error{kind = .IO_Failed})
-	testing.expect_value(t, h1_io_failure({kind = .Network_Error}), http.Error{kind = .IO_Failed})
+	testing.expect_value(t, h1_io_failure({kind = .Timeout}), http.General_Error.Deadline_Failed)
+	testing.expect_value(t, h1_io_failure({kind = .Peer_Closed}), http.General_Error.IO_Failed)
+	testing.expect_value(t, h1_io_failure({kind = .Network_Error}), http.General_Error.IO_Failed)
 
 	x := new(H1_Exchange)
 	defer free(x)
@@ -82,15 +82,15 @@ h1_client_failure_keeps_the_first_cause :: proc(t: ^testing.T) {
 	h1_exchange_refused(x, .Limit_Exceeded)
 	h1_exchange_refused(x, .Closed)
 	testing.expect_value(t, x._budget_failure, budget.Scope_Error.Limit_Exceeded)
-	first := h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
+	first := h1_exchange_fail(x, {kind = .Capacity}, .Body_Oversized)
 	testing.expect_value(t, first.kind, Error_Kind.Capacity)
-	again := h1_exchange_fail(x, {kind = .Peer_Closed}, {kind = .IO_Failed})
+	again := h1_exchange_fail(x, {kind = .Peer_Closed}, .IO_Failed)
 	testing.expect_value(t, again.kind, Error_Kind.Capacity)
 	testing.expect(t, !x._reuse, "a failed exchange is not reusable")
 	h1_exchange_cancel(x)
 	failure := h1_exchange_failure(x)
 	testing.expect_value(t, failure.error.kind, Error_Kind.Capacity)
-	testing.expect_value(t, failure.http.kind, http.Error_Kind.Body_Oversized)
+	testing.expect_value(t, failure.http, http.General_Error.Body_Oversized)
 	testing.expect_value(t, failure.budget, budget.Scope_Error.Limit_Exceeded)
 
 	// A refusal after the failure is not recorded.
@@ -176,7 +176,7 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	testing.expect(t, !h1_exchange_reusable(x))
 	// A failed exchange is not complete.
 	x._reuse = true
-	_ = h1_exchange_fail(x, {kind = .Peer_Closed}, {kind = .IO_Failed})
+	_ = h1_exchange_fail(x, {kind = .Peer_Closed}, .IO_Failed)
 	testing.expect(t, !h1_exchange_response_complete(x) && !h1_exchange_reusable(x))
 
 	x._in = nil

@@ -551,13 +551,11 @@ client_exchange_begin :: proc(
 		return {kind = .Closed}
 	}
 	url, parsed := http_api.url_parse(request.url)
-	if parsed.kind == .None && http_api.url_is_websocket(url) {
+	if parsed == nil && http_api.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
-		parsed = {
-			kind = .Invalid_URL,
-		}
+		parsed = .Invalid_URL
 	}
-	if parsed.kind != .None {
+	if parsed != nil {
 		// client_exchange_failure(x).http says what is wrong with the URL.
 		return client_begin_failed(x, {kind = .Invalid_Config}, {http = parsed})
 	}

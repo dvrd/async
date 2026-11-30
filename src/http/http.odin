@@ -30,7 +30,7 @@ URL :: struct {
 	port:                            int,
 	secure:                          bool,
 }
-Error_Kind :: enum {
+General_Error :: enum {
 	None,
 	Invalid_URL,
 	Insecure_URL,
@@ -52,7 +52,6 @@ Error_Kind :: enum {
 	No_Progress,
 	Destination_Undersized,
 	Overlapping_Buffers,
-	Allocation_Failed,
 	Dial_Failed,
 	TLS_Failed,
 	IO_Failed,
@@ -311,24 +310,24 @@ response_head_validate :: proc(
 	upgrade := false,
 ) -> Error {
 	if head.status < 100 || head.status > 599 {
-		return {kind = .Invalid_Status}
+		return .Invalid_Status
 	}
 	if head.content_length < -1 {
-		return {kind = .Invalid_Content_Length}
+		return .Invalid_Content_Length
 	}
 	if (head.status < 200 || head.status == 204) && head.content_length > 0 {
-		return {kind = .Invalid_Content_Length}
+		return .Invalid_Content_Length
 	}
 	if max_bytes < 0 || max_bytes > MAX_HEADER_SIZE || max_headers < 0 || max_headers > MAX_HEADERS {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 	if len(head.headers) > max_headers {
-		return {kind = .Header_Limit}
+		return .Header_Limit
 	}
 	remaining := max_bytes
 	for header in head.headers {
 		if !header_name_valid(header.name) || !header_value_valid(header.value) {
-			return {kind = .Invalid_Header}
+			return .Invalid_Header
 		}
 
 		for name in ([?]string {
@@ -346,26 +345,26 @@ response_head_validate :: proc(
 					continue
 				}
 
-				return {kind = .Reserved_Header}
+				return .Reserved_Header
 			}
 		}
 
 		// Check each subtraction before adding lengths; no untrusted sum can
 		// overflow while determining metadata allocation or wire-size bounds.
 		if len(header.name) > remaining {
-			return {kind = .Header_Oversized}
+			return .Header_Oversized
 		}
 
 		remaining -= len(header.name)
 
 		if len(header.value) > remaining {
-			return {kind = .Header_Oversized}
+			return .Header_Oversized
 		}
 
 		remaining -= len(header.value)
 
 		if remaining < 4 {
-			return {kind = .Header_Oversized}
+			return .Header_Oversized
 		}
 
 		remaining -= 4 // ': ' and CRLF on the HTTP/1 wire
@@ -515,9 +514,11 @@ Request :: struct {
 }
 
 // Protocol diagnostics contain no connection, TLS or socket state.
-Error :: struct {
-	kind:       Error_Kind,
-	allocation: mem.Allocator_Error,
+// The package's error. An allocation that failed reports the allocator's own
+// error; everything else is a General_Error.
+Error :: union #shared_nil {
+	General_Error,
+	mem.Allocator_Error,
 }
 
 // Strict origin-form URL parser. The scheme is http (port 80), https (port
@@ -530,12 +531,12 @@ Error :: struct {
 // or malformed percent escapes are accepted.
 url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	if len(src) > MAX_HEADER_SIZE {
-		return {}, {kind = .Invalid_URL}
+		return {}, .Invalid_URL
 	}
 
 	separator := strings.index(src, "://")
 	if separator < 0 {
-		return {}, {kind = .Invalid_URL}
+		return {}, .Invalid_URL
 	}
 
 	url.scheme = src[:separator]
@@ -545,7 +546,7 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	} else if strings.equal_fold(url.scheme, "http") || strings.equal_fold(url.scheme, "ws") {
 		url.port = 80
 	} else {
-		return {}, {kind = .Invalid_URL}
+		return {}, .Invalid_URL
 	}
 
 	rest := src[separator + 3:]
@@ -555,12 +556,12 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	}
 	url.authority, url.target = rest[:end], rest[end:]
 
-	if authority_error := url_authority_parse(&url); authority_error.kind != .None {
+	if authority_error := url_authority_parse(&url); authority_error != nil {
 		return {}, authority_error
 	}
 
 	if !url_target_valid(url.target) {
-		return {}, {kind = .Invalid_URL}
+		return {}, .Invalid_URL
 	}
 
 	return url, {}
@@ -606,12 +607,12 @@ ipv4_tail_valid :: proc(text: string) -> bool {
 
 url_authority_parse :: proc(url: ^URL) -> Error {
 	if len(url.authority) == 0 || len(url.authority) > 320 {
-		return {kind = .Invalid_URL}
+		return .Invalid_URL
 	}
 
 	for c in url.authority {
 		if is_authority_forbidden(c) {
-			return {kind = .Invalid_URL}
+			return .Invalid_URL
 		}
 	}
 
@@ -620,7 +621,7 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 	if url.authority[0] == '[' {
 		closing := strings.index_byte(url.authority, ']')
 		if closing < 0 {
-			return {kind = .Invalid_URL}
+			return .Invalid_URL
 		}
 
 		url.host = url.authority[1:closing]
@@ -629,22 +630,22 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 		// does (three parts, a trailing dot). RFC 3986 allows only four
 		// dec-octets there, so the tail is checked first.
 		if strings.contains_rune(url.host, '.') && !ipv4_tail_valid(url.host[strings.last_index_byte(url.host, ':') + 1:]) {
-			return {kind = .Invalid_URL}
+			return .Invalid_URL
 		}
 
 		if _, valid := net.parse_ip6_address(url.host); !valid {
-			return {kind = .Invalid_URL}
+			return .Invalid_URL
 		}
 
 		if closing + 1 < len(url.authority) {
 			if url.authority[closing + 1] != ':' {
-				return {kind = .Invalid_URL}
+				return .Invalid_URL
 			}
 
 			port_text = url.authority[closing + 2:]
 
 			if len(port_text) == 0 {
-				return {kind = .Invalid_URL}
+				return .Invalid_URL
 			}
 		}
 	} else {
@@ -655,26 +656,26 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 			url.host, port_text = url.authority[:colon], url.authority[colon + 1:]
 
 			if len(port_text) == 0 {
-				return {kind = .Invalid_URL}
+				return .Invalid_URL
 			}
 		}
 
 		if !url_hostname_valid(url.host) {
-			return {kind = .Invalid_URL}
+			return .Invalid_URL
 		}
 	}
 
 	if len(port_text) > 0 {
 		for c in port_text {
 			if !is_digit(c) {
-				return {kind = .Invalid_URL}
+				return .Invalid_URL
 			}
 		}
 
 		port, valid := strconv.parse_uint(port_text, 10)
 
 		if !valid || port == 0 || port > 65535 {
-			return {kind = .Invalid_URL}
+			return .Invalid_URL
 		}
 
 		url.port = cast(int)port

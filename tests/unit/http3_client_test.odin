@@ -59,7 +59,7 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 		headers = {{"X-Token", "abc"}, {"Cookie", "a=b"}},
 	}
 	length, error := h3_exchange_fields(x, request, 12)
-	testing.expect(t, error.kind == .None, "built")
+	testing.expect(t, error == nil, "built")
 	testing.expect_value(t, length, i64(12))
 	target := &x._target
 	testing.expect_value(t, target.method, "POST")
@@ -82,7 +82,7 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	// No length: nothing announced.
 	x._target.name = "example.invalid"
 	length, error = h3_exchange_fields(x, request, -1)
-	testing.expect(t, error.kind == .None && length == -1, "unknown length")
+	testing.expect(t, error == nil && length == -1, "unknown length")
 	for field in x._target.fields {
 		testing.expect(t, field.name != "content-length", "no content-length")
 	}
@@ -93,7 +93,7 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	plain := request
 	plain.url = "http://example.invalid/"
 	_, error = h3_exchange_fields(x, plain, -1)
-	testing.expect_value(t, error.kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, error, http.General_Error.Invalid_URL)
 }
 
 // The pushed upload and the response buffer the capsule's callbacks use.
@@ -298,14 +298,14 @@ h3_begin_keeps_the_failure_it_recorded :: proc(t: ^testing.T) {
 	testing.expect(t, spawn(&r, &p.task).kind == .None)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
 	testing.expect_value(t, p.begun.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, p.exchange.http.kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, p.exchange.http, http.General_Error.Invalid_URL)
 	// The failure of a failed begin carries its Error too (section 2).
 	testing.expect_value(t, p.exchange.error.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.ws_begun.kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, p.ws.http.kind, http.Error_Kind.Invalid_URL)
+	testing.expect_value(t, p.ws.http, http.General_Error.Invalid_URL)
 	testing.expect_value(t, p.ws.error.kind, Error_Kind.Invalid_Config)
 	testing.expect_value(t, p.opened.kind, Error_Kind.Invalid_Config)
-	testing.expectf(t, p.tunnel.http.kind != .None, "the tunnel's failure: %v", p.tunnel.http)
+	testing.expectf(t, p.tunnel.http != nil, "the tunnel's failure: %v", p.tunnel.http)
 	h3_pool_destroy(pool)
 	testing.expect(t, wait_idle(&r).kind == .None)
 	shutdown(&r)

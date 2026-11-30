@@ -14,7 +14,7 @@ request_fields_orders_pseudo_headers_first :: proc(t: ^testing.T) {
 		headers = {{"Accept", "*/*"}, {"X-Trace", "abc"}},
 	}
 	count, error := request_fields(request, scratch[:], out[:], 5)
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	want := []Header {
 		{":method", "POST"},
 		{":scheme", "https"},
@@ -43,7 +43,7 @@ request_fields_lowercases_names :: proc(t: ^testing.T) {
 		headers = {{"X-MiXeD-Case", "Value"}},
 	}
 	count, error := request_fields(request, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 5)
 	testing.expect_value(t, out[4], Header{"x-mixed-case", "Value"})
 }
@@ -56,7 +56,7 @@ request_fields_allows_the_http_scheme :: proc(t: ^testing.T) {
 	out: [8]Header
 	for url, i in ([]string{"http://127.0.0.1:8080/a", "HTTP://127.0.0.1:8080/a", "HTTPS://h/a"}) {
 		count, error := request_fields({method = .GET, url = url}, scratch[:], out[:])
-		testing.expectf(t, error.kind == .None && count == 4, "%s: %v %d", url, error, count)
+		testing.expectf(t, error == nil && count == 4, "%s: %v %d", url, error, count)
 		testing.expect_value(t, out[1].value, "https" if i == 2 else "http")
 	}
 }
@@ -67,10 +67,10 @@ request_fields_normalizes_the_path :: proc(t: ^testing.T) {
 	scratch: [64]u8
 	out: [8]Header
 	count, error := request_fields({method = .GET, url = "https://h"}, scratch[:], out[:])
-	testing.expect(t, error.kind == .None && count == 4)
+	testing.expect(t, error == nil && count == 4)
 	testing.expect_value(t, out[3], Header{":path", "/"})
 	count, error = request_fields({method = .GET, url = "https://h?q=1"}, scratch[:], out[:])
-	testing.expect(t, error.kind == .None && count == 4)
+	testing.expect(t, error == nil && count == 4)
 	testing.expect_value(t, out[3], Header{":path", "/?q=1"})
 }
 
@@ -87,7 +87,7 @@ request_fields_refuses_forbidden_names :: proc(t: ^testing.T) {
 			headers = {{name, "x"}},
 		}
 		_, error := request_fields(request, scratch[:], out[:])
-		testing.expectf(t, error.kind == .Reserved_Header, "%s: %v", name, error)
+		testing.expectf(t, error == .Reserved_Header, "%s: %v", name, error)
 	}
 	request := Request {
 		method  = .GET,
@@ -95,7 +95,7 @@ request_fields_refuses_forbidden_names :: proc(t: ^testing.T) {
 		headers = {{"Host", "other"}, {"Content-Length", "9"}, {"Accept", "x"}},
 	}
 	count, error := request_fields(request, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 5)
 	testing.expect_value(t, out[2], Header{":authority", "h"})
 	testing.expect_value(t, out[4], Header{"accept", "x"})
@@ -112,12 +112,12 @@ request_fields_allows_te_trailers :: proc(t: ^testing.T) {
 		headers = {{"TE", "Trailers"}},
 	}
 	count, error := request_fields(request, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 5)
 	testing.expect_value(t, out[4], Header{"te", "Trailers"})
 	request.headers = {{"te", "gzip, trailers"}}
 	_, error = request_fields(request, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.Reserved_Header)
+	testing.expect_value(t, error, General_Error.Reserved_Header)
 }
 
 // content-length: emitted when positive, 0 for a method that allows a body,
@@ -127,18 +127,18 @@ request_fields_content_length_rules :: proc(t: ^testing.T) {
 	scratch: [64]u8
 	out: [8]Header
 	count, error := request_fields({method = .POST, url = "https://h/"}, scratch[:], out[:], 0)
-	testing.expect(t, error.kind == .None && count == 5)
+	testing.expect(t, error == nil && count == 5)
 	testing.expect_value(t, out[4], Header{"content-length", "0"})
 	count, error = request_fields({method = .POST, url = "https://h/"}, scratch[:], out[:])
-	testing.expect(t, error.kind == .None && count == 4)
+	testing.expect(t, error == nil && count == 4)
 	count, error = request_fields({method = .GET, url = "https://h/"}, scratch[:], out[:], 0)
-	testing.expect(t, error.kind == .None && count == 4)
+	testing.expect(t, error == nil && count == 4)
 	_, error = request_fields({method = .GET, url = "https://h/"}, scratch[:], out[:], 3)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Content_Length)
+	testing.expect_value(t, error, General_Error.Invalid_Content_Length)
 	_, error = request_fields({method = .HEAD, url = "https://h/"}, scratch[:], out[:], 1)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Content_Length)
+	testing.expect_value(t, error, General_Error.Invalid_Content_Length)
 	_, error = request_fields({method = .PUT, url = "https://h/"}, scratch[:], out[:], -2)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Content_Length)
+	testing.expect_value(t, error, General_Error.Invalid_Content_Length)
 }
 
 // An extended CONNECT: method CONNECT and :protocol after the pseudo-headers.
@@ -147,15 +147,15 @@ request_fields_extended_connect :: proc(t: ^testing.T) {
 	scratch: [64]u8
 	out: [8]Header
 	count, error := request_fields({method = .GET, url = "https://h/chat"}, scratch[:], out[:], -1, "websocket")
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 5)
 	testing.expect_value(t, out[0], Header{":method", "CONNECT"})
 	testing.expect_value(t, out[3], Header{":path", "/chat"})
 	testing.expect_value(t, out[4], Header{":protocol", "websocket"})
 	_, error = request_fields({url = "https://h/"}, scratch[:], out[:], -1, "web socket")
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Header)
+	testing.expect_value(t, error, General_Error.Invalid_Header)
 	_, error = request_fields({url = "https://h/"}, scratch[:], out[:], 0, "websocket")
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Content_Length)
+	testing.expect_value(t, error, General_Error.Invalid_Content_Length)
 }
 
 @(test)
@@ -163,15 +163,15 @@ request_fields_reports_each_error :: proc(t: ^testing.T) {
 	scratch: [64]u8
 	out: [8]Header
 	_, error := request_fields({method = .GET, url = "ftp://h/"}, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_URL)
+	testing.expect_value(t, error, General_Error.Invalid_URL)
 	_, error = request_fields({method = Method(99), url = "https://h/"}, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Method)
+	testing.expect_value(t, error, General_Error.Invalid_Method)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"bad name", "x"}}}, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Header)
+	testing.expect_value(t, error, General_Error.Invalid_Header)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", "a\r\nb"}}}, scratch[:], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Header)
+	testing.expect_value(t, error, General_Error.Invalid_Header)
 	_, error = request_fields({method = .GET, url = "https://h/"}, scratch[:], out[:3])
-	testing.expect_value(t, error.kind, Error_Kind.Header_Limit)
+	testing.expect_value(t, error, General_Error.Header_Limit)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x-long-name", "v"}}}, scratch[:4], out[:])
-	testing.expect_value(t, error.kind, Error_Kind.Destination_Undersized)
+	testing.expect_value(t, error, General_Error.Destination_Undersized)
 }
