@@ -41,6 +41,10 @@ func main() {
 		cmd := exec.Command(binary, "server", dir, "-", c.identity, c.policy, want)
 		out, e := cmd.StdoutPipe()
 		must(e)
+		// The server serves until its stdin closes, then checks what its
+		// handler saw.
+		stdin, e := cmd.StdinPipe()
+		must(e)
 		cmd.Stderr = os.Stderr
 		must(cmd.Start())
 		r := bufio.NewReader(out)
@@ -72,15 +76,17 @@ func main() {
 			conn.Close()
 		}
 		if success != c.pass {
-			panic(fmt.Sprintf("native Saba case %+v success=%v err=%v", c, success, e))
+			panic(fmt.Sprintf("native Server case %+v success=%v err=%v", c, success, e))
 		}
+		must(stdin.Close())
 		tail, _ := io.ReadAll(r)
 		must(cmd.Wait())
-		fmt.Printf("PASS Go-client/native-Saba %s %s %s %s", c.identity, c.policy, want, tail)
+		fmt.Printf("PASS Go-client/native-Server %s %s %s %s", c.identity, c.policy, want, tail)
 	}
 	serverCert, e := tls.LoadX509KeyPair(filepath.Join(dir, "server.pem"), filepath.Join(dir, "server-key.pem"))
 	must(e)
-	for _, mode := range []string{"surf", "async"} {
+	names := map[string]string{"client": "Client", "async": "async"}
+	for _, mode := range []string{"client", "async"} {
 		for _, c := range cases {
 			config := &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519}}
 			if c.policy == "request" {
@@ -115,7 +121,7 @@ func main() {
 					done <- fmt.Errorf("verified identity missing")
 					return
 				}
-				if mode == "surf" {
+				if mode == "client" {
 					_, e = http.ReadRequest(bufio.NewReader(conn))
 					if e == nil {
 						_, e = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
@@ -132,9 +138,11 @@ func main() {
 			cmd := exec.Command(binary, mode, dir, listener.Addr().String(), c.identity, c.policy, want)
 			output, e := cmd.CombinedOutput()
 			listener.Close()
-			must(e)
+			if e != nil {
+				panic(fmt.Sprintf("native-%s case %+v: %v %s", names[mode], c, e, output))
+			}
 			must(<-done)
-			fmt.Printf("PASS Go-server/native-%s %s %s %s %s", mode, c.identity, c.policy, want, output)
+			fmt.Printf("PASS Go-server/native-%s %s %s %s %s", names[mode], c.identity, c.policy, want, output)
 		}
 	}
 	for _, c := range cases[:4] {
@@ -145,6 +153,8 @@ func main() {
 		server := exec.Command(binary, "server-h3", dir, "-", c.identity, c.policy, want)
 		output, e := server.StdoutPipe()
 		must(e)
+		stdin, e := server.StdinPipe()
+		must(e)
 		server.Stderr = os.Stderr
 		must(server.Start())
 		reader := bufio.NewReader(output)
@@ -154,15 +164,16 @@ func main() {
 			panic(line)
 		}
 		endpoint := strings.TrimSpace(strings.TrimPrefix(line, "READY "))
-		client := exec.Command(binary, "surf-h3", dir, endpoint, c.identity, c.policy, want)
+		client := exec.Command(binary, "client-h3", dir, endpoint, c.identity, c.policy, want)
 		body, e := client.CombinedOutput()
 		if e != nil {
 			server.Process.Kill()
-			panic(fmt.Sprintf("Surf/SabaH3: %v %s", e, body))
+			panic(fmt.Sprintf("Client/Server-HTTP3: %v %s", e, body))
 		}
+		must(stdin.Close())
 		tail, _ := io.ReadAll(reader)
 		must(server.Wait())
-		fmt.Printf("PASS native-Surf/native-Saba-HTTP3 %s %s %s %s%s", c.identity, c.policy, want, body, tail)
+		fmt.Printf("PASS native-Client/native-Server-HTTP3 %s %s %s %s%s", c.identity, c.policy, want, body, tail)
 	}
 
 }

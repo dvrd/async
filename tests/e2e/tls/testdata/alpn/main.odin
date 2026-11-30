@@ -7,8 +7,9 @@ import "core:mem"
 import "core:nbio"
 import "core:net"
 import "core:os"
+import "core:sync"
 import "core:time"
-import surf "shared:surf"
+import async "shared:async"
 
 Case :: struct {
 	label, endpoint, hostname, selected: string,
@@ -269,16 +270,162 @@ main :: proc() {
 			)
 		}
 	}
-	for endpoint, i in ([?]string{http1, none}) {
-		url := fmt.aprintf("https://%s/", endpoint)
-		response, error := surf.execute(
-			{method = .GET, url = url},
-			{tls = {root_cas = pool.roots[:pool.count], alpn_protocols = {"http/1.1"}}},
-		)
-		assert(error.kind == .None && response.status == 200 && string(response.body) == "ok")
-		surf.response_destroy(&response)
-		delete(url)
-		fmt.println("SurfHTTP1", i, "passed")
+	// The unified Client offers ALPN from its protocols: http/1.1 alone, then
+	// h2 and http/1.1. A server that picks http/1.1, and one that negotiates
+	// nothing, are both spoken to as HTTP/1.1.
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 8, io_capacity = 32}).kind == .None)
+	assert(async.start(&r).kind == .None)
+	offers := [?]bit_set[async.Protocol]{{.HTTP1}, {.HTTP1, .H2}}
+	for endpoint in ([?]string{http1, none}) {
+		for protocols in offers {
+			client_case(&r, endpoint, pool, protocols)
+		}
 	}
-	fmt.println("14 sync/async native TLS +2 Surf ALPN cases passed; h2 token is negotiation only")
+	assert(async.wait_idle(&r).kind == .None)
+	async.shutdown(&r)
+	assert(async.join(&r).kind == .None)
+	assert(async.destroy(&r).kind == .None)
+	fmt.println("14 sync/async native TLS +4 Client ALPN cases passed; h2 token is negotiation only")
+}
+
+// One GET through the unified Client on its own task.
+Client_Run :: struct {
+	r:        ^async.Runtime,
+	task:     async.Task,
+	client:   async.Client,
+	config:   async.Client_Config,
+	request:  async.Http_Request,
+	x:        async.Client_Exchange,
+	started:  bool,
+	begun:    bool,
+	sent:     bool,
+	head:     bool,
+	finished: bool,
+	status:   int,
+	protocol: async.Protocol,
+	body:     [dynamic]u8,
+	error:    async.Error,
+	done:     sync.Sema,
+}
+
+client_run_end :: proc(run: ^Client_Run, error: async.Error) {
+	run.error = error
+	run.finished = true
+	run.protocol, _ = async.client_exchange_protocol(&run.x)
+	async.client_exchange_destroy(&run.x)
+	_ = async.client_shutdown(&run.client, async.deadline_after(run.r, 2 * time.Second))
+}
+
+client_run_step :: proc(run: ^Client_Run) {
+	if !run.begun {
+		run.begun = true
+		deadline := async.deadline_after(run.r, 4 * time.Second)
+		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error.kind != .None {
+			client_run_end(run, error)
+			return
+		}
+	}
+	if !run.sent {
+		error := async.client_exchange_finish(&run.x)
+		if error.kind == .Pending {
+			return
+		}
+		if error.kind != .None {
+			client_run_end(run, error)
+			return
+		}
+		run.sent = true
+	}
+	if !run.head {
+		head, error := async.client_exchange_head(&run.x)
+		if error.kind == .Pending {
+			return
+		}
+		if error.kind != .None {
+			client_run_end(run, error)
+			return
+		}
+		run.head = true
+		run.status = head.status
+	}
+	buffer: [64]u8
+	for {
+		n, error := async.client_exchange_read(&run.x, buffer[:])
+		#partial switch error.kind {
+		case .None:
+			append(&run.body, ..buffer[:n])
+			continue
+		case .Pending:
+			return
+		case .Peer_Closed:
+			client_run_end(run, {})
+		case:
+			client_run_end(run, error)
+		}
+		return
+	}
+}
+
+client_run_resume :: proc(data: rawptr) -> async.Resume_Result {
+	run := cast(^Client_Run)data
+	if !run.started {
+		run.started = true
+		if error := async.client_begin(&run.client, &run.task, run.config); error.kind != .None {
+			run.error = error
+			return .Done
+		}
+	}
+	if !run.finished {
+		client_run_step(run)
+	}
+	return async.client_resume(&run.client)
+}
+
+client_case :: proc(r: ^async.Runtime, endpoint: string, roots: ^async.Root_Pool, protocols: bit_set[async.Protocol]) {
+	address, valid := net.parse_endpoint(endpoint)
+	assert(valid)
+	run := new(Client_Run)
+	run.r = r
+	run.config = {
+		dial      = {
+			host = "127.0.0.1",
+			port = address.port,
+			tls  = async.Dial_TLS{server_name = "localhost", roots = roots},
+		},
+		protocols = protocols,
+	}
+	run.request = {
+		method = .GET,
+		url    = fmt.aprintf("https://localhost:%d/", address.port),
+	}
+	run.task = {
+		data      = run,
+		resume    = client_run_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			return async.client_cancel(&(cast(^Client_Run)data).client)
+		},
+		on_done   = proc(data: rawptr) {
+			run := cast(^Client_Run)data
+			async.client_exchange_destroy(&run.x)
+			async.client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(async.spawn(r, &run.task).kind == .None)
+	assert(sync.sema_wait_with_timeout(&run.done, 10 * time.Second))
+	fmt.assertf(
+		run.finished && run.error.kind == .None && run.status == 200 && string(run.body[:]) == "ok",
+		"%s offering %v: %v %d %q",
+		endpoint,
+		protocols,
+		run.error,
+		run.status,
+		string(run.body[:]),
+	)
+	fmt.assertf(run.protocol == .HTTP1, "%s offering %v: spoken as %v", endpoint, protocols, run.protocol)
+	fmt.println("Client", endpoint, protocols, "passed")
+	delete(run.request.url)
+	delete(run.body)
+	free(run)
 }

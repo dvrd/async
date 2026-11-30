@@ -668,7 +668,7 @@ interop_manifest :: proc(source, fixture, command: string) -> j.Object {
 		interop_files(&out,join(ROOT,"src"),true,true)
 		interop_hash(&out,join(ROOT,"tools/harness/interop.odin"),true)
 	case "interop-quic-zero-rtt":
-		for dir in ([]string{join(ROOT,"src/quic"),join(ROOT,"src/http/v3"),join(shared_root(),"surf"),join(shared_root(),"saba/core")}) {
+		for dir in ([]string{join(ROOT,"src/quic"),join(ROOT,"src/http/v3")}) {
 			interop_files(&out,dir,true,true)
 		}
 		interop_hash(&out,join(ROOT,"tools/harness/interop.odin"),true)
@@ -736,7 +736,7 @@ interop_mtls :: proc(work: string,report: ^j.Object) {
 	output := interop_record(report,{peer,native,fixtures},work,"matrix",180*time.Second)
 	cases := array()
 	for line in strings.split_lines_iterator(&output) {
-		if strings.has_prefix(line,"PASS Go-") || strings.has_prefix(line,"PASS native-Surf/") { append(&cases,S(line)) }
+		if strings.has_prefix(line,"PASS Go-") || strings.has_prefix(line,"PASS native-Client/") { append(&cases,S(line)) }
 	}
 	put(report,"cases",cases)
 	require(len(cases)==25,"expected 25 mTLS cases")
@@ -813,7 +813,7 @@ interop_alpn :: proc(work: string) {
 	interop_env("GOTMPDIR",work)
 	peer, binary := join(work,"peer"), join(work,"checks")
 	interop_output({go,"build","-o",peer,source+"/alpn_peer.go"},work,"build-go")
-	build_program(source+"/alpn",binary,work,interop_label("build"),{"-thread-count:1","-warnings-as-errors","-sanitize:address"},shared_root())
+	build_program(source+"/alpn",binary,work,interop_label("build"),{"-thread-count:1","-warnings-as-errors","-sanitize:address"})
 	server := child_start({peer,"-dir",source},work,interop_label("peer"))
 	defer child_stop(server)
 	endpoints := value_json(child_line(server,3*time.Second))
@@ -832,6 +832,7 @@ interop_alpn :: proc(work: string) {
 		log,_ := os.read_entire_file(join(work,fmt.tprintf("%s.stderr",interop_label("checks"))),context.temp_allocator)
 		require(false,fmt.tprintf("ALPN checks exited %d: %s",code,string(log)))
 	}
+	require(strings.contains(output,"14 sync/async native TLS +4 Client ALPN cases passed"),"expected 14 TLS and 4 Client ALPN cases")
 }
 
 interop_verify_check :: proc(report: ^j.Object, work, name: string, command: []string) -> string {
