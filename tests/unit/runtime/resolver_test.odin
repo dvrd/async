@@ -297,7 +297,7 @@ dns_entropy_rejects_worker_cleanup_tls :: proc(t: ^testing.T) {
 	_worker_runtime = &r
 	_current_task = nil
 	ids := [1]u16{0xa55a}
-	observed := prepare_dns_ids(ids[:]).kind
+	observed := prepare_dns_ids(ids[:])
 	_worker_runtime, _current_task = previous_runtime, previous_task
 	// Check after restoring TLS, outside any callback/panic-allocator scope.
 	testing.expect_value(t, observed, .Current_Worker_Active)
@@ -307,10 +307,10 @@ dns_entropy_rejects_worker_cleanup_tls :: proc(t: ^testing.T) {
 @(test)
 dns_entropy_rejects_real_on_done_worker :: proc(t: ^testing.T) {
 	r: Runtime
-	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	defer destroy(&r)
 	State :: struct {
-		observed:        Error_Kind,
+		observed:        Error,
 		ids:             [1]u16,
 		worker, no_task: bool,
 	}
@@ -326,13 +326,13 @@ dns_entropy_rejects_real_on_done_worker :: proc(t: ^testing.T) {
 			s := cast(^State)p
 			s.worker = _worker_runtime != nil
 			s.no_task = _current_task == nil
-			s.observed = prepare_dns_ids(s.ids[:]).kind
+			s.observed = prepare_dns_ids(s.ids[:])
 		},
 	}
 
-	assert(register(&r, &task).kind == .None)
+	assert(register(&r, &task) == nil)
 	assert(wake(&r, &task))
-	assert(start(&r).kind == .None)
+	assert(start(&r) == nil)
 	wait_idle(&r)
 	// on_done has finished before these assertions and logging can allocate.
 	testing.expect(t, s.worker && s.no_task)

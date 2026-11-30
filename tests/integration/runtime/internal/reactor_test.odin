@@ -12,12 +12,12 @@ import "core:testing"
 @(test)
 closing_an_adopted_dup_lets_the_next_dup_adopt :: proc(t: ^testing.T) {
 	r: Runtime
-	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	owner := Task {
 		resume = proc(_: rawptr) -> Resume_Result {return .Waiting},
 	}
 
-	assert(register(&r, &owner).kind == .None)
+	assert(register(&r, &owner) == nil)
 	socket, socket_error := net.make_unbound_udp_socket(.IP4)
 	assert(socket_error == nil)
 
@@ -26,14 +26,14 @@ closing_an_adopted_dup_lets_the_next_dup_adopt :: proc(t: ^testing.T) {
 		assert(duplicate >= 0)
 		handle, error := adopt_udp(&r, &owner, net.UDP_Socket(duplicate))
 
-		if !testing.expectf(t, error.kind == .None, "round %d: %v", round, error) {
+		if !testing.expectf(t, error == nil, "round %d: %v", round, error) {
 			break
 		}
 
-		assert(close(handle).kind == .None)
+		assert(close(handle) == nil)
 	}
 
 	net.close(socket)
-	assert(unregister(&r, &owner).kind == .None)
-	assert(destroy(&r).kind == .None)
+	assert(unregister(&r, &owner) == nil)
+	assert(destroy(&r) == nil)
 }

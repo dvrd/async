@@ -43,8 +43,8 @@ exchange_udp :: proc(
 		return sent, 0, serr
 	}
 	n, from, metadata, rerr := async.receive_udp_metadata(socket, recv_buf, deadline)
-	#partial switch rerr.kind {
-	case .None:
+	switch rerr {
+	case nil:
 		if n == 0 {
 			return sent, 0, serr
 		}
@@ -69,11 +69,11 @@ exchange_udp :: proc(
 		return sent, 0, .Pending
 	case .Datagram_Truncated:
 		return sent, n, .Truncated
-	case .Cancelled:
+	case async.General_Error.Cancelled:
 		return sent, 0, .Cancelled
 	case .Timeout:
 		return sent, 0, .Not_Ready
-	case .Closed, .Peer_Closed:
+	case async.General_Error.Closed, async.General_Error.Peer_Closed:
 		return sent, 0, .Closed
 	case:
 		return sent, 0, .Failed
@@ -144,8 +144,8 @@ send_hold :: proc(
 		target = c.udp_hold_peer
 	}
 	n, err := async.send_udp_ecn(socket, target, c.udp_hold[:c.udp_hold_len], c.udp_hold_ecn, deadline)
-	#partial switch err.kind {
-	case .None:
+	switch err {
+	case nil:
 		output_sent(c, now, c.udp_hold_eliciting)
 		c.udp_hold_len = 0
 		return n, .None
@@ -153,7 +153,7 @@ send_hold :: proc(
 		return 0, .Pending
 	case .Partial_Datagram:
 		return n, .Partial
-	case .Cancelled:
+	case async.General_Error.Cancelled:
 		return 0, .Cancelled
 	case .Timeout:
 		return 0, .Not_Ready
@@ -183,27 +183,27 @@ path_of :: proc(peer: net.Endpoint) -> u32 {
 // (not the peer family) so mapped IPv4 retains an IPv6 dual-stack socket.
 configure_udp :: proc(socket: async.Datagram_Socket) -> (net.UDP_Fragmentation_Result, Connection_Error) {
 	endpoint, error := async.udp_bound_endpoint(socket)
-	if error.kind != .None {
-		if error.kind == .Closed {
+	if error != nil {
+		if error == async.General_Error.Closed {
 			return {status = .Invalid_Socket}, .Closed
 		}
 		return {status = .Invalid_Socket}, .Invalid
 	}
 	family := net.family_from_endpoint(endpoint)
 	policy, query_error := async.udp_fragmentation_policy(socket, family)
-	if query_error.kind == .None && policy.status == .Configured {
+	if query_error == nil && policy.status == .Configured {
 		return policy, .None
 	}
-	if query_error.kind == .None && policy.status == .Not_Configured {
+	if query_error == nil && policy.status == .Not_Configured {
 		policy, query_error = async.udp_disable_fragmentation(socket, family)
 	}
-	if query_error.kind == .None && policy.status == .Configured {
+	if query_error == nil && policy.status == .Configured {
 		return policy, .None
 	}
-	if policy.status == .Unsupported || query_error.kind == .Unsupported {
+	if policy.status == .Unsupported || query_error == .Unsupported {
 		return policy, .Unsupported
 	}
-	if query_error.kind == .Closed {
+	if query_error == async.General_Error.Closed {
 		return policy, .Closed
 	}
 	if policy.status == .Invalid_Family || policy.status == .Invalid_Socket {

@@ -13,19 +13,19 @@ import rt "base:runtime"
 @(test)
 measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testing.T) {
 	r: Runtime
-	assert(init(&r, {workers = 2, task_capacity = 4, io_capacity = 4}).kind == .None)
+	assert(init(&r, {workers = 2, task_capacity = 4, io_capacity = 4}) == nil)
 	tasks: [2]Task
 
 	for &task in tasks {
 		task.resume = proc(_: rawptr) -> Resume_Result {return .Done}
-		assert(register(&r, &task).kind == .None)
+		assert(register(&r, &task) == nil)
 	}
 
 	assert(wake(&r, &tasks[0]) && wake(&r, &tasks[1]))
 	before, error := runtime_snapshot(&r)
 	testing.expect(
 		t,
-		error.kind == .None &&
+		error == nil &&
 		before.task_capacity == 4 &&
 		before.io_capacity == 4 &&
 		before.registered_tasks == 2 &&
@@ -38,7 +38,7 @@ measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testin
 	failure, metrics := reserve_measured(&r, {tasks = 8, io = 8})
 	testing.expect(
 		t,
-		failure.kind == .None &&
+		failure == nil &&
 		metrics.changed &&
 		metrics.before == Capacity{4, 4} &&
 		metrics.after == Capacity{8, 8},
@@ -61,7 +61,7 @@ measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testin
 	no_growth_error, no_growth := reserve_measured(&r, {tasks = 8, io = 8})
 	testing.expect(
 		t,
-		no_growth_error.kind == .None &&
+		no_growth_error == nil &&
 		!no_growth.changed &&
 		no_growth.copied_ready_bytes == 0 &&
 		no_growth.copied_io_bytes == 0 &&
@@ -69,7 +69,7 @@ measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testin
 		no_growth.initialized_io_slots == 0 &&
 		no_growth.initialized_free_indices == 0,
 	)
-	assert(destroy(&r).kind == .None)
+	assert(destroy(&r) == nil)
 }
 
 Metrics_Test_Allocator :: struct {
@@ -132,8 +132,8 @@ measured_growth_includes_locked_allocator_and_free_work_and_atomic_failure :: pr
 		}
 
 		assert(
-			init(&r, {workers = 1, task_capacity = 4, io_capacity = 4, allocator = {metrics_test_allocate, &p}}).kind ==
-			.None,
+			init(&r, {workers = 1, task_capacity = 4, io_capacity = 4, allocator = {metrics_test_allocate, &p}}) ==
+			nil,
 		)
 		p.armed = true
 		error, metrics := reserve_measured(&r, {tasks = 8, io = 8})
@@ -141,20 +141,20 @@ measured_growth_includes_locked_allocator_and_free_work_and_atomic_failure :: pr
 		testing.expect(t, p.locked_checks > 0 && p.locks_held)
 
 		if fail_at == 0 {
-			testing.expect(t, error.kind == .None && metrics.changed)
+			testing.expect(t, error == nil && metrics.changed)
 			testing.expect(
 				t,
 				metrics.allocation_ns >= 3 * i64(time.Millisecond) && metrics.free_ns >= 3 * i64(time.Millisecond),
 			)
 		} else {
-			testing.expect(t, error.kind == .Allocation_Failed && !metrics.changed && metrics.before == metrics.after)
+			testing.expect(t, error == .Out_Of_Memory && !metrics.changed && metrics.before == metrics.after)
 			testing.expect(
 				t,
 				capacity(&r) == Capacity{4, 4} && metrics.copied_io_bytes == 0 && metrics.copied_ready_bytes == 0,
 			)
 		}
 
-		assert(destroy(&r).kind == .None)
+		assert(destroy(&r) == nil)
 	}
 }
 
@@ -162,13 +162,13 @@ measured_growth_includes_locked_allocator_and_free_work_and_atomic_failure :: pr
 reserve_measurement_invalid_and_uninitialized_inputs_do_not_publish_fake_growth :: proc(t: ^testing.T) {
 	r: Runtime
 	_, snapshot_error := runtime_snapshot(nil)
-	testing.expect_value(t, snapshot_error.kind, .Invalid_Config)
+	testing.expect_value(t, snapshot_error, .Invalid_Config)
 	_, snapshot_error = runtime_snapshot(&r)
-	testing.expect_value(t, snapshot_error.kind, .Not_Initialized)
+	testing.expect_value(t, snapshot_error, .Not_Initialized)
 	error, metrics := reserve_measured(&r, {tasks = 4, io = 4})
-	testing.expect(t, error.kind == .Not_Initialized && !metrics.changed && metrics.before == metrics.after)
+	testing.expect(t, error == .Not_Initialized && !metrics.changed && metrics.before == metrics.after)
 	error, metrics = reserve_measured(&r, {tasks = -1, io = 4})
-	testing.expect(t, error.kind == .Invalid_Config && !metrics.changed && metrics.copied_io_bytes == 0)
+	testing.expect(t, error == .Invalid_Config && !metrics.changed && metrics.copied_io_bytes == 0)
 }
 
 Group_Allocator :: struct {
@@ -257,8 +257,8 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 		}
 
 		runtime, other: Runtime
-		assert(init(&runtime, {workers = 1, task_capacity = 3, io_capacity = 0, allocator = allocator}).kind == .None)
-		assert(init(&other, {workers = 1, task_capacity = 1, io_capacity = 0, allocator = backing}).kind == .None)
+		assert(init(&runtime, {workers = 1, task_capacity = 3, io_capacity = 0, allocator = allocator}) == nil)
+		assert(init(&other, {workers = 1, task_capacity = 1, io_capacity = 0, allocator = backing}) == nil)
 		nodes: [4]Group_Node
 
 		for &node in nodes {
@@ -267,10 +267,10 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 
 		external: Group_Node
 		group_node(&external)
-		assert(register(&other, &external.task).kind == .None)
+		assert(register(&other, &external.task) == nil)
 		members: []^Task
 		pointers := [4]^Task{&nodes[0].task, &nodes[1].task, &nodes[2].task, &nodes[3].task}
-		want := Error_Kind.Invalid_Task
+		want := General_Error.Invalid_Task
 
 		switch mode {
 		case 0:
@@ -286,10 +286,10 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 		case 5:
 			pointers[1] = &external.task; members = pointers[:2]; want = .Already_Registered
 		case 6:
-			assert(register(&runtime, &nodes[2].task).kind == .None); members = pointers[:3]
+			assert(register(&runtime, &nodes[2].task) == nil); members = pointers[:3]
 			pointers[2] = &nodes[3].task; want = .Capacity
 		case 7:
-			assert(register(&runtime, &nodes[0].task).kind == .None); members = pointers[:2]
+			assert(register(&runtime, &nodes[0].task) == nil); members = pointers[:2]
 			want = .Already_Registered
 		case 8:
 			shutdown(&runtime); members = pointers[:2]; want = .Stopping
@@ -308,7 +308,7 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 		guard.forbid = true
 		failure := register_group(&runtime, members)
 		guard.forbid = false
-		testing.expect_value(t, failure.kind, want)
+		testing.expect_value(t, failure, want)
 		testing.expect_value(t, guard.allocations, old_allocations)
 
 		for &node, i in nodes {
@@ -322,7 +322,7 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 		testing.expect_value(t, runtime.scheduler.head, head)
 		testing.expect_value(t, runtime.scheduler.count, count)
 		testing.expect_value(t, runtime.scheduler.tasks, first)
-		assert(destroy(&runtime).kind == .None && destroy(&other).kind == .None)
+		assert(destroy(&runtime) == nil && destroy(&other) == nil)
 		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 		mem.tracking_allocator_destroy(&track)
 	}
@@ -339,8 +339,8 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 		}
 
 		assert(
-			init(&runtime, {workers = 1, task_capacity = 7, io_capacity = 0, allocator = {group_allocator, &guard}}).kind ==
-			.None,
+			init(&runtime, {workers = 1, task_capacity = 7, io_capacity = 0, allocator = {group_allocator, &guard}}) ==
+			nil,
 		)
 		// Local empty-ring index boundary injection; public wake/register and actual
 		// worker execution below validate compaction. This is not a claimed start.
@@ -356,7 +356,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 
 		all := [5]^Task{&nodes[0].task, &nodes[1].task, &nodes[2].task, &nodes[3].task, &nodes[4].task}
 		guard.forbid = true
-		assert(register_group(&runtime, all[:]).kind == .None)
+		assert(register_group(&runtime, all[:]) == nil)
 		guard.forbid = false
 
 		for node in all {
@@ -366,7 +366,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 		removed := [2]^Task{all[1], all[3]}
 		allocations := guard.allocations
 		guard.forbid = true
-		assert(retire_group_unstarted(&runtime, removed[:]).kind == .None)
+		assert(retire_group_unstarted(&runtime, removed[:]) == nil)
 		guard.forbid = false
 		testing.expect_value(t, guard.allocations, allocations)
 		testing.expect_value(t, runtime.scheduler.registered, 3)
@@ -383,7 +383,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 			testing.expect_value(t, runtime.scheduler.ready[(ring_head + i) % 7], all[index])
 		}
 
-		assert(start(&runtime).kind == .None && wait_idle(&runtime).kind == .None)
+		assert(start(&runtime) == nil && wait_idle(&runtime) == nil)
 		testing.expect_value(t, order.count, 3)
 
 		for index, i in expected {
@@ -391,7 +391,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 			testing.expect_value(t, nodes[index].done, 1)
 		}
 
-		assert(destroy(&runtime).kind == .None)
+		assert(destroy(&runtime) == nil)
 
 		for index in ([2]int{1, 3}) {
 			testing.expect_value(t, nodes[index].done, 0)
@@ -402,8 +402,8 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 @(test)
 group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.T) {
 	runtime, other: Runtime
-	assert(init(&runtime, {workers = 1, task_capacity = 3, io_capacity = 0}).kind == .None)
-	assert(init(&other, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(init(&runtime, {workers = 1, task_capacity = 3, io_capacity = 0}) == nil)
+	assert(init(&other, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	nodes: [3]Group_Node
 
 	for &node in nodes {
@@ -411,13 +411,13 @@ group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.
 	}
 
 	members := [2]^Task{&nodes[0].task, &nodes[1].task}
-	assert(register_group(&runtime, members[:]).kind == .None)
-	assert(register(&other, &nodes[2].task).kind == .None)
+	assert(register_group(&runtime, members[:]) == nil)
+	assert(register(&other, &nodes[2].task) == nil)
 	assert(wake(&runtime, members[0]))
 
 	for mode in 0 ..< 4 {
 		list := [2]^Task{members[0], members[1]}
-		want := Error_Kind.Invalid_Task
+		want := General_Error.Invalid_Task
 
 		if mode == 1 {
 			list[1] = nil
@@ -440,7 +440,7 @@ group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.
 
 		before := [2][size_of(Task)]u8{group_task_bytes(members[0]), group_task_bytes(members[1])}
 		count, registered := runtime.scheduler.count, runtime.scheduler.registered
-		testing.expect_value(t, retire_group_unstarted(&runtime, list[:]).kind, want)
+		testing.expect_value(t, retire_group_unstarted(&runtime, list[:]), want)
 
 		if mode == 3 {
 			runtime.scheduler.starting = false
@@ -455,8 +455,8 @@ group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.
 		testing.expect_value(t, runtime.scheduler.registered, registered)
 	}
 
-	assert(retire_group_unstarted(&runtime, members[:]).kind == .None)
-	assert(destroy(&runtime).kind == .None && destroy(&other).kind == .None)
+	assert(retire_group_unstarted(&runtime, members[:]) == nil)
+	assert(destroy(&runtime) == nil && destroy(&other) == nil)
 	testing.expect(t, nodes[0].done == 0 && nodes[1].done == 0 && nodes[2].done == 1)
 }
 
@@ -480,8 +480,8 @@ group_running_publication_and_shutdown_are_all_or_none :: proc(t: ^testing.T) {
 
 	for _ in 0 ..< 48 {
 		runtime: Runtime
-		assert(init(&runtime, {workers = 2, task_capacity = 4, io_capacity = 0}).kind == .None)
-		assert(start(&runtime).kind == .None)
+		assert(init(&runtime, {workers = 2, task_capacity = 4, io_capacity = 0}) == nil)
+		assert(start(&runtime) == nil)
 		nodes: [4]Group_Node
 		members: [4]^Task
 
@@ -506,9 +506,9 @@ group_running_publication_and_shutdown_are_all_or_none :: proc(t: ^testing.T) {
 		thread.join(stopper)
 		thread.destroy(publisher)
 		thread.destroy(stopper)
-		assert(join(&runtime).kind == .None)
-		testing.expect(t, race.result.kind == .None || race.result.kind == .Stopping)
-		accepted := race.result.kind == .None
+		assert(join(&runtime) == nil)
+		testing.expect(t, race.result == nil || race.result == .Stopping)
+		accepted := race.result == nil
 
 		for node in nodes {
 			testing.expect_value(t, node.runs, 0)
@@ -516,7 +516,7 @@ group_running_publication_and_shutdown_are_all_or_none :: proc(t: ^testing.T) {
 			testing.expect_value(t, node.cancels, 1 if accepted else 0)
 		}
 
-		assert(destroy(&runtime).kind == .None)
+		assert(destroy(&runtime) == nil)
 	}
 
 	fmt.println("TASK_GROUP running_register_shutdown_races=48")
@@ -533,8 +533,8 @@ group_failed_runtime_start_can_return_group_without_callbacks :: proc(t: ^testin
 
 		runtime: Runtime
 		assert(
-			init(&runtime, {workers = 2, task_capacity = 2, io_capacity = 0, allocator = {group_allocator, &guard}}).kind ==
-			.None,
+			init(&runtime, {workers = 2, task_capacity = 2, io_capacity = 0, allocator = {group_allocator, &guard}}) ==
+			nil,
 		)
 		nodes: [2]Group_Node
 
@@ -543,22 +543,22 @@ group_failed_runtime_start_can_return_group_without_callbacks :: proc(t: ^testin
 		}
 
 		members := [2]^Task{&nodes[0].task, &nodes[1].task}
-		assert(register_group(&runtime, members[:]).kind == .None)
+		assert(register_group(&runtime, members[:]) == nil)
 
 		for member in members {
 			assert(wake(&runtime, member))
 		}
 
 		guard.fail_at = guard.allocations + worker_failure
-		testing.expect_value(t, start(&runtime).kind, .Thread_Creation_Failed)
+		testing.expect_value(t, start(&runtime), .Thread_Creation_Failed)
 		testing.expect(t, !runtime.scheduler.started && !runtime.scheduler.starting)
-		testing.expect_value(t, retire_group_unstarted(&runtime, members[:]).kind, .None)
+		testing.expect_value(t, retire_group_unstarted(&runtime, members[:]), nil)
 
 		for node in nodes {
 			testing.expect(t, node.done == 0 && node.runs == 0 && node.cancels == 0)
 		}
 
-		assert(destroy(&runtime).kind == .None)
+		assert(destroy(&runtime) == nil)
 		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
 		mem.tracking_allocator_destroy(&track)
 	}
@@ -568,7 +568,7 @@ group_failed_runtime_start_can_return_group_without_callbacks :: proc(t: ^testin
 group_unstarted_destroy_uses_on_done_but_explicit_retire_does_not :: proc(t: ^testing.T) {
 	for explicit_return in ([2]bool{false, true}) {
 		runtime: Runtime
-		assert(init(&runtime, {workers = 1, task_capacity = 2, io_capacity = 0}).kind == .None)
+		assert(init(&runtime, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
 		nodes: [2]Group_Node
 
 		for &node in nodes {
@@ -576,14 +576,14 @@ group_unstarted_destroy_uses_on_done_but_explicit_retire_does_not :: proc(t: ^te
 		}
 
 		members := [2]^Task{&nodes[0].task, &nodes[1].task}
-		assert(register_group(&runtime, members[:]).kind == .None)
+		assert(register_group(&runtime, members[:]) == nil)
 		shutdown(&runtime)
 
 		if explicit_return {
-			assert(retire_group_unstarted(&runtime, members[:]).kind == .None)
+			assert(retire_group_unstarted(&runtime, members[:]) == nil)
 		}
 
-		assert(destroy(&runtime).kind == .None)
+		assert(destroy(&runtime) == nil)
 
 		for node in nodes {
 			testing.expect_value(t, node.runs, 0)
@@ -596,8 +596,8 @@ group_unstarted_destroy_uses_on_done_but_explicit_retire_does_not :: proc(t: ^te
 @(test)
 group_registers_on_running_runtime_and_refuses_prestart_retirement :: proc(t: ^testing.T) {
 	runtime: Runtime
-	assert(init(&runtime, {workers = 1, task_capacity = 3, io_capacity = 0}).kind == .None)
-	assert(start(&runtime).kind == .None)
+	assert(init(&runtime, {workers = 1, task_capacity = 3, io_capacity = 0}) == nil)
+	assert(start(&runtime) == nil)
 	nodes: [3]Group_Node
 	members: [3]^Task
 
@@ -606,14 +606,14 @@ group_registers_on_running_runtime_and_refuses_prestart_retirement :: proc(t: ^t
 		members[i] = &node.task
 	}
 
-	assert(register_group(&runtime, members[:]).kind == .None)
+	assert(register_group(&runtime, members[:]) == nil)
 	before := [3][size_of(Task)]u8 {
 		group_task_bytes(members[0]),
 		group_task_bytes(members[1]),
 		group_task_bytes(members[2]),
 	}
 
-	testing.expect_value(t, retire_group_unstarted(&runtime, members[:]).kind, .Already_Started)
+	testing.expect_value(t, retire_group_unstarted(&runtime, members[:]), .Already_Started)
 
 	for pointer, i in members {
 		after := group_task_bytes(pointer)
@@ -624,13 +624,13 @@ group_registers_on_running_runtime_and_refuses_prestart_retirement :: proc(t: ^t
 		assert(wake(&runtime, member))
 	}
 
-	assert(wait_idle(&runtime).kind == .None)
+	assert(wait_idle(&runtime) == nil)
 
 	for node in nodes {
 		testing.expect(t, node.runs == 1 && node.done == 1 && node.cancels == 0)
 	}
 
-	assert(destroy(&runtime).kind == .None)
+	assert(destroy(&runtime) == nil)
 }
 
 Group_Held_Cleanup :: struct {
@@ -647,7 +647,7 @@ group_held_cleanup :: proc(data: rawptr) {
 group_capacity_counts_registration_retiring_inside_on_done :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	runtime: Runtime
-	assert(init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	state: Group_Held_Cleanup
 	first := Task {
 		resume = proc(_: rawptr) -> Resume_Result {return .Done},
@@ -655,8 +655,8 @@ group_capacity_counts_registration_retiring_inside_on_done :: proc(t: ^testing.T
 		data = &state,
 	}
 
-	assert(spawn(&runtime, &first).kind == .None)
-	assert(start(&runtime).kind == .None)
+	assert(spawn(&runtime, &first) == nil)
+	assert(start(&runtime) == nil)
 	assert(sync.sema_wait_with_timeout(&state.entered, time.Second))
 	replacement: Group_Node
 	group_node(&replacement)
@@ -664,16 +664,16 @@ group_capacity_counts_registration_retiring_inside_on_done :: proc(t: ^testing.T
 	before := group_task_bytes(members[0])
 	failure := register_group(&runtime, members[:])
 	after := group_task_bytes(members[0])
-	testing.expect_value(t, failure.kind, .Capacity)
+	testing.expect_value(t, failure, .Capacity)
 	testing.expect(t, bytes.equal(before[:], after[:]))
 	sync.post(&state.release)
-	assert(wait_idle(&runtime).kind == .None)
+	assert(wait_idle(&runtime) == nil)
 	testing.expect_value(t, state.done, 1)
-	assert(register_group(&runtime, members[:]).kind == .None)
+	assert(register_group(&runtime, members[:]) == nil)
 	assert(wake(&runtime, members[0]))
-	assert(wait_idle(&runtime).kind == .None)
+	assert(wait_idle(&runtime) == nil)
 	testing.expect(t, replacement.runs == 1 && replacement.done == 1)
-	assert(destroy(&runtime).kind == .None)
+	assert(destroy(&runtime) == nil)
 }
 
 @(test)

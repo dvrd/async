@@ -25,20 +25,20 @@ stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^test
 
 	p := &storage[0]
 	e := stream_wait_locked(&r, p, {.Read, .Write}, 100)
-	testing.expect_value(t, e.kind, .Pending)
+	testing.expect_value(t, e, .Pending)
 	testing.expect_value(t, p.waiting, bit_set[Direction]{.Read, .Write})
 	testing.expect_value(t, r.deadline_waiters, 1)
 	e = stream_wait_locked(&r, p, {.Read}, 90)
-	testing.expect_value(t, e.kind, .Pending)
+	testing.expect_value(t, e, .Pending)
 	testing.expect_value(t, p.waiting, bit_set[Direction]{.Read})
 	testing.expect_value(t, r.deadline_waiters, 1)
 	p.ready = {.Write}
 	e = stream_wait_locked(&r, p, {.Read, .Write}, 100)
-	testing.expect_value(t, e.kind, .None)
+	testing.expect_value(t, e, nil)
 	testing.expect_value(t, p.ready, bit_set[Direction]{})
 	p.expired = {.Read, .Write}
 	e = stream_wait_locked(&r, p, {.Read}, 100)
-	testing.expect_value(t, e.kind, .Timeout)
+	testing.expect_value(t, e, .Timeout)
 	testing.expect_value(t, p.expired, bit_set[Direction]{.Write})
 	clear_wait_locked(&r, p)
 	testing.expect_value(t, r.deadline_waiters, 0)
@@ -55,7 +55,7 @@ Slot_Fixture :: struct {
 }
 
 slot_fixture_init :: proc(f: ^Slot_Fixture) {
-	assert(init(&f.r, {workers = 1, task_capacity = 1, io_capacity = 2}).kind == .None)
+	assert(init(&f.r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
 	f.task.io_head = -1
 	f.slot = &f.r.reactor.slots[1]
 	f.original = f.slot^
@@ -73,7 +73,7 @@ slot_fixture_init :: proc(f: ^Slot_Fixture) {
 slot_fixture_destroy :: proc(f: ^Slot_Fixture) {
 	clear_wait_locked(&f.r.reactor, f.slot)
 	f.slot^ = f.original
-	assert(destroy(&f.r).kind == .None)
+	assert(destroy(&f.r) == nil)
 }
 
 // A handle that never had a runtime is closed for every operation; a wait
@@ -83,25 +83,25 @@ handles_without_a_runtime_report_closed :: proc(t: ^testing.T) {
 	zero: Socket
 	buffer: [4]u8
 	n, error := read(zero, buffer[:])
-	testing.expect(t, n == 0 && error.kind == .Closed)
+	testing.expect(t, n == 0 && error == General_Error.Closed)
 	n, error = write(zero, buffer[:])
-	testing.expect(t, n == 0 && error.kind == .Closed)
+	testing.expect(t, n == 0 && error == General_Error.Closed)
 	parts := [1][]u8{buffer[:]}
 	n, error = write_parts(zero, parts[:])
-	testing.expect(t, n == 0 && error.kind == .Closed)
+	testing.expect(t, n == 0 && error == General_Error.Closed)
 	_, error = accept(zero)
-	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect_value(t, error, General_Error.Closed)
 	_, error = bound_endpoint(zero)
-	testing.expect_value(t, error.kind, Error_Kind.Closed)
-	testing.expect_value(t, set_option(zero, .Reuse_Address, true).kind, Error_Kind.Closed)
-	testing.expect_value(t, check_stream_owner(zero).kind, Error_Kind.Closed)
+	testing.expect_value(t, error, General_Error.Closed)
+	testing.expect_value(t, set_option(zero, .Reuse_Address, true), General_Error.Closed)
+	testing.expect_value(t, check_stream_owner(zero), General_Error.Closed)
 	state, probe_error := probe_stream(zero)
-	testing.expect(t, state == .Invalid && probe_error.kind == .Closed)
-	testing.expect_value(t, wait_stream(zero, true, false).kind, Error_Kind.Closed)
-	testing.expect_value(t, wait_stream(zero, false, false).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, wait_datagram(Datagram_Socket{}, false, true).kind, Error_Kind.Closed)
-	testing.expect_value(t, close(zero).kind, Error_Kind.Closed)
-	testing.expect_value(t, close(Datagram_Socket{}).kind, Error_Kind.Closed)
+	testing.expect(t, state == .Invalid && probe_error == General_Error.Closed)
+	testing.expect_value(t, wait_stream(zero, true, false), General_Error.Closed)
+	testing.expect_value(t, wait_stream(zero, false, false), General_Error.Invalid_Config)
+	testing.expect_value(t, wait_datagram(Datagram_Socket{}, false, true), General_Error.Closed)
+	testing.expect_value(t, close(zero), General_Error.Closed)
+	testing.expect_value(t, close(Datagram_Socket{}), General_Error.Closed)
 }
 
 // The token names a slot by index and generation, and the handle carries the
@@ -112,31 +112,31 @@ lookup_rejects_another_epoch_an_unknown_index_and_a_stale_generation :: proc(t: 
 	slot_fixture_init(&f)
 	defer slot_fixture_destroy(&f)
 	found, index, error := lookup_socket_locked(f.live)
-	testing.expect(t, found == f.slot && index == 1 && error.kind == .None)
+	testing.expect(t, found == f.slot && index == 1 && error == nil)
 	other := f.live
 	other._epoch += 1
 	_, _, error = lookup_socket_locked(other)
-	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect_value(t, error, General_Error.Closed)
 
 	for token in ([]u64{u64(7) << 32, (u64(7) << 32) | 3, (u64(7) << 32) | u64(max(u32))}) {
 		other = f.live
 		other._token = token
 		_, _, error = lookup_socket_locked(other)
-		testing.expectf(t, error.kind == .Invalid_Socket, "token %x: %v", token, error.kind)
+		testing.expectf(t, error == General_Error.Invalid_Socket, "token %x: %v", token, error)
 	}
 
 	other = f.live
 	other._token = (u64(8) << 32) | 2
 	_, _, error = lookup_socket_locked(other)
-	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect_value(t, error, General_Error.Closed)
 	// Slot 0 has no task: a handle to it is closed whatever its generation.
 	other._token = (u64(7) << 32) | 1
 	_, _, error = lookup_socket_locked(other)
-	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect_value(t, error, General_Error.Closed)
 	// A runtime that was never initialized owns no slot.
 	idle: Runtime
 	_, _, error = lookup_socket_locked({_runtime = &idle, _token = f.live._token})
-	testing.expect_value(t, error.kind, Error_Kind.Closed)
+	testing.expect_value(t, error, General_Error.Closed)
 }
 
 // Only the slot's own task uses it, as the kind it was opened for; a cancelled
@@ -150,29 +150,29 @@ owned_socket_checks_kind_owner_and_cancellation :: proc(t: ^testing.T) {
 	defer _current_task = previous
 	_current_task = nil
 	_, error := owned_socket_locked(f.live, .Listener)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Socket)
+	testing.expect_value(t, error, General_Error.Invalid_Socket)
 	_, error = owned_socket_locked(f.live, .Stream)
-	testing.expect_value(t, error.kind, Error_Kind.Wrong_Task)
-	testing.expect_value(t, check_stream_owner(f.live).kind, Error_Kind.Wrong_Task)
+	testing.expect_value(t, error, General_Error.Wrong_Task)
+	testing.expect_value(t, check_stream_owner(f.live), General_Error.Wrong_Task)
 	_current_task = &f.task
 	slot: ^Waiter
 	slot, error = owned_socket_locked(f.live, .Stream)
-	testing.expect(t, slot == f.slot && error.kind == .None)
-	testing.expect_value(t, check_stream_owner(f.live).kind, Error_Kind.None)
+	testing.expect(t, slot == f.slot && error == nil)
+	testing.expect_value(t, check_stream_owner(f.live), nil)
 	intrinsics.atomic_store(&f.task.cancel_requested, true)
 	_, error = owned_socket_locked(f.live, .Stream)
-	testing.expect_value(t, error.kind, Error_Kind.Cancelled)
+	testing.expect_value(t, error, General_Error.Cancelled)
 	slot, error = owned_socket_locked(f.live, .Stream, teardown_wait = true)
-	testing.expect(t, slot == f.slot && error.kind == .None)
-	testing.expect_value(t, check_stream_owner(f.live).kind, Error_Kind.Cancelled)
+	testing.expect(t, slot == f.slot && error == nil)
+	testing.expect_value(t, check_stream_owner(f.live), General_Error.Cancelled)
 	state, probe_error := probe_stream(f.live)
-	testing.expect(t, state == .Invalid && probe_error.kind == .Cancelled)
+	testing.expect(t, state == .Invalid && probe_error == General_Error.Cancelled)
 }
 
 @(test)
 deadline_valid_accepts_only_unset_or_this_runtimes_clock :: proc(t: ^testing.T) {
 	r: Runtime
-	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	testing.expect(t, deadline_valid(&r, {}))
 	testing.expect(t, !deadline_valid(&r, {at = 5}), "a time without a clock")
@@ -202,31 +202,31 @@ operations_time_out_or_return_before_touching_the_descriptor :: proc(t: ^testing
 
 	f.slot.expired = {.Read, .Write}
 	n, error := read(f.live, buffer[:], passed)
-	testing.expect(t, n == 0 && error.kind == .Timeout)
+	testing.expect(t, n == 0 && error == .Timeout)
 	testing.expect_value(t, f.slot.expired, Directions{.Write})
 	n, error = write(f.live, buffer[:], passed)
-	testing.expect(t, n == 0 && error.kind == .Timeout)
+	testing.expect(t, n == 0 && error == .Timeout)
 	testing.expect_value(t, f.slot.expired, Directions{})
 	// Without a deadline a recorded expiry still times out once.
 	f.slot.expired = {.Write}
 	parts := [2][]u8{{}, buffer[:]}
 	n, error = write_parts(f.live, parts[:])
-	testing.expect(t, n == 0 && error.kind == .Timeout)
+	testing.expect(t, n == 0 && error == .Timeout)
 	testing.expect_value(t, f.slot.expired, Directions{})
 	n, error = read(f.live, buffer[:], {epoch = f.r.epoch + 1, at = 1})
-	testing.expect(t, n == 0 && error.kind == .Invalid_Config)
+	testing.expect(t, n == 0 && error == .Invalid_Config)
 	n, error = read(f.live, buffer[:0])
-	testing.expect(t, n == 0 && error.kind == .None)
+	testing.expect(t, n == 0 && error == nil)
 	n, error = write(f.live, nil)
-	testing.expect(t, n == 0 && error.kind == .None)
+	testing.expect(t, n == 0 && error == nil)
 	empty := [3][]u8{}
 	n, error = write_parts(f.live, empty[:])
-	testing.expect(t, n == 0 && error.kind == .None)
+	testing.expect(t, n == 0 && error == nil)
 	_, error = accept(f.live)
-	testing.expect_value(t, error.kind, Error_Kind.Invalid_Socket)
+	testing.expect_value(t, error, General_Error.Invalid_Socket)
 	// With a live check passed, the descriptor is reached: -1 is EBADF.
 	n, error = write(f.live, buffer[:])
-	testing.expect(t, n == 0 && error.kind == .System_Error)
+	testing.expect(t, n == 0 && error == Platform_Error.EBADF)
 }
 
 // wait_stream arms every named direction with one cutoff, reports a ready
@@ -239,24 +239,24 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	previous := _current_task
 	defer _current_task = previous
 	_current_task = &f.task
-	testing.expect_value(t, wait_stream(f.live, false, false).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch + 1, at = 5}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, wait_stream(f.live, false, false), General_Error.Invalid_Config)
+	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch + 1, at = 5}), General_Error.Invalid_Config)
 	f.slot.expired = {.Read, .Write}
-	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch, at = 1}).kind, Error_Kind.Timeout)
+	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch, at = 1}), General_Error.Timeout)
 	testing.expect_value(t, f.slot.expired, Directions{.Write})
-	testing.expect_value(t, wait_stream(f.live, false, true).kind, Error_Kind.Timeout)
+	testing.expect_value(t, wait_stream(f.live, false, true), General_Error.Timeout)
 	testing.expect_value(t, f.slot.expired, Directions{})
 	testing.expect_value(t, f.slot.waiting, Directions{})
-	testing.expect_value(t, wait_stream(f.live, true, true).kind, Error_Kind.Pending)
+	testing.expect_value(t, wait_stream(f.live, true, true), General_Error.Pending)
 	testing.expect_value(t, f.slot.waiting, Directions{.Read, .Write})
 	testing.expect_value(t, f.r.reactor.deadline_waiters, 0)
 	f.slot.ready = {.Write}
-	testing.expect_value(t, wait_stream(f.live, true, true).kind, Error_Kind.None)
+	testing.expect_value(t, wait_stream(f.live, true, true), nil)
 	testing.expect_value(t, f.slot.ready, Directions{})
-	testing.expect_value(t, wait_stream(f.live, true, false, deadline_after(&f.r, time.Hour)).kind, Error_Kind.Pending)
+	testing.expect_value(t, wait_stream(f.live, true, false, deadline_after(&f.r, time.Hour)), General_Error.Pending)
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
 	testing.expect_value(t, f.r.reactor.deadline_waiters, 1)
-	testing.expect_value(t, wait_datagram({_socket = f.live}, true, false).kind, Error_Kind.Invalid_Socket)
+	testing.expect_value(t, wait_datagram({_socket = f.live}, true, false), General_Error.Invalid_Socket)
 }
 
 // listen checks its runtime and backlog before it opens anything, and
@@ -265,41 +265,41 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 listen_and_admission_refuse_before_opening_a_descriptor :: proc(t: ^testing.T) {
 	task: Task
 	socket, error := listen(nil, &task, {net.IP4_Loopback, 0})
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
 	testing.expect_value(t, socket, Socket{})
 	idle: Runtime
 	_, error = listen(&idle, &task, {net.IP4_Loopback, 0})
-	testing.expect_value(t, error.kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, error, General_Error.Not_Initialized)
 	r: Runtime
-	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}).kind == .None)
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
 	defer destroy(&r)
 
 	for backlog in ([]int{0, -1, int(max(i32)), int(max(i32)) + 1}) {
 		_, error = listen(&r, &task, {net.IP4_Loopback, 0}, backlog)
-		testing.expect_value(t, error.kind, Error_Kind.Invalid_Config)
+		testing.expect_value(t, error, General_Error.Invalid_Config)
 	}
 
-	testing.expect_value(t, socket_admission_locked(&r, nil).kind, Error_Kind.Not_Registered)
-	testing.expect_value(t, socket_admission_locked(&r, &task).kind, Error_Kind.Not_Registered)
+	testing.expect_value(t, socket_admission_locked(&r, nil), General_Error.Not_Registered)
+	testing.expect_value(t, socket_admission_locked(&r, &task), General_Error.Not_Registered)
 	owner := Task {
 		resume = proc(_: rawptr) -> Resume_Result {return .Waiting},
 	}
 
-	assert(register(&r, &owner).kind == .None)
+	assert(register(&r, &owner) == nil)
 	defer unregister(&r, &owner)
-	testing.expect_value(t, socket_admission_locked(&r, &owner).kind, Error_Kind.None)
+	testing.expect_value(t, socket_admission_locked(&r, &owner), nil)
 
 	for state in ([]Task_State{.Queued, .Running, .Done}) {
 		owner.state = state
-		testing.expectf(t, socket_admission_locked(&r, &owner).kind == .Task_Busy, "%v", state)
+		testing.expectf(t, socket_admission_locked(&r, &owner) == .Task_Busy, "%v", state)
 	}
 
 	owner.state = .Waiting
 	intrinsics.atomic_store(&owner.cancel_requested, true)
-	testing.expect_value(t, socket_admission_locked(&r, &owner).kind, Error_Kind.Cancelled)
+	testing.expect_value(t, socket_admission_locked(&r, &owner), General_Error.Cancelled)
 	intrinsics.atomic_store(&owner.cancel_requested, false)
 	free_count := r.reactor.free_count
 	r.reactor.free_count = 0
-	testing.expect_value(t, socket_admission_locked(&r, &owner).kind, Error_Kind.Capacity)
+	testing.expect_value(t, socket_admission_locked(&r, &owner), General_Error.Capacity)
 	r.reactor.free_count = free_count
 }

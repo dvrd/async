@@ -37,7 +37,7 @@ probe_reports_empty_data_and_closed_without_consuming :: proc(t: ^testing.T) {
 	defer net.close(client)
 	state, error := socket_probe_once(client)
 	testing.expect_value(t, state, Stream_Probe.Empty)
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	sent, send_error := net.send_tcp(peer, {42})
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
@@ -54,7 +54,7 @@ probe_reports_empty_data_and_closed_without_consuming :: proc(t: ^testing.T) {
 	for _ in 0 ..< 2 {
 		state, error = socket_probe_once(client)
 		testing.expect_value(t, state, Stream_Probe.Data)
-		testing.expect_value(t, error.kind, Error_Kind.None)
+		testing.expect_value(t, error, nil)
 	}
 
 	byte: [1]u8
@@ -67,7 +67,7 @@ probe_reports_empty_data_and_closed_without_consuming :: proc(t: ^testing.T) {
 	testing.expect_value(t, posix.poll(&descriptor, 1, 5000), 1)
 	state, error = socket_probe_once(client)
 	testing.expect_value(t, state, Stream_Probe.Closed)
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 }
 
 @(test)
@@ -84,20 +84,20 @@ send_reports_progress_then_pending_when_the_peer_stops_reading :: proc(t: ^testi
 	defer delete(chunk)
 	count, error := socket_send_once(client, chunk[:16])
 	testing.expect_value(t, count, 16)
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	pending := false
 
 	// The peer never reads, so bounded kernel buffers must fill.
 	for _ in 0 ..< 4096 {
 		count, error = socket_send_once(client, chunk)
 
-		if error.kind == .Pending {
+		if error == .Pending {
 			pending = true
 			testing.expect_value(t, count, 0)
 			break
 		}
 
-		if !testing.expect_value(t, error.kind, Error_Kind.None) || !testing.expect(t, count > 0) {
+		if !testing.expect_value(t, error, nil) || !testing.expect(t, count > 0) {
 			break
 		}
 	}
@@ -119,7 +119,7 @@ send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	parts := [5][]u8{{}, transmute([]u8)head, nil, transmute([]u8)body, {}}
 	count, error := socket_send_parts_once(client, parts[:])
 	testing.expect_value(t, count, 9)
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	letters := "abcdefghijklmnopqrst"
 	many: [20][]u8
 	for &part, i in many {
@@ -127,10 +127,10 @@ send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	}
 	count, error = socket_send_parts_once(client, many[:])
 	testing.expect_value(t, count, WRITE_PARTS_MAX)
-	testing.expect_value(t, error.kind, Error_Kind.None)
+	testing.expect_value(t, error, nil)
 	none := [2][]u8{}
 	count, error = socket_send_parts_once(client, none[:])
-	testing.expect(t, count == 0 && error.kind == .None)
+	testing.expect(t, count == 0 && error == nil)
 
 	got: [25]u8
 	have := 0
@@ -151,13 +151,13 @@ send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	for _ in 0 ..< 4096 {
 		count, error = socket_send_parts_once(client, big[:])
 
-		if error.kind == .Pending {
+		if error == .Pending {
 			pending = true
 			testing.expect_value(t, count, 0)
 			break
 		}
 
-		if !testing.expect_value(t, error.kind, Error_Kind.None) || !testing.expect(t, count > 0) {
+		if !testing.expect_value(t, error, nil) || !testing.expect(t, count > 0) {
 			break
 		}
 	}
@@ -165,8 +165,7 @@ send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	testing.expect(t, pending)
 	count, error = socket_send_parts_once(net.TCP_Socket(-1), parts[:])
 	testing.expect_value(t, count, 0)
-	testing.expect_value(t, error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, error.system_code, i32(posix.Errno.EBADF))
+	testing.expect_value(t, error, Platform_Error.EBADF)
 }
 
 @(test)
@@ -177,14 +176,13 @@ set_close_on_exec_sets_the_flag_once_and_reports_a_bad_descriptor :: proc(t: ^te
 	defer net.close(socket)
 	assert(posix.fcntl(posix.FD(socket), .SETFD, i32(0)) == 0)
 
-	testing.expect_value(t, set_close_on_exec(socket).kind, Error_Kind.None)
+	testing.expect_value(t, set_close_on_exec(socket), nil)
 	flags := posix.fcntl(posix.FD(socket), .GETFD)
 	testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0)
 	// Setting it again leaves it set.
-	testing.expect_value(t, set_close_on_exec(socket).kind, Error_Kind.None)
+	testing.expect_value(t, set_close_on_exec(socket), nil)
 	testing.expect_value(t, posix.fcntl(posix.FD(socket), .GETFD), flags)
 
 	error := set_close_on_exec(net.TCP_Socket(-1))
-	testing.expect_value(t, error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, error.system_code, i32(posix.Errno.EBADF))
+	testing.expect_value(t, error, Platform_Error.EBADF)
 }

@@ -9,12 +9,10 @@ import "core:testing"
 invalid_descriptor_is_a_system_error_not_an_empty_stream :: proc(t: ^testing.T) {
 	count, error := socket_send_once(net.TCP_Socket(-1), {1})
 	testing.expect_value(t, count, 0)
-	testing.expect_value(t, error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, error.system_code, i32(posix.Errno.EBADF))
+	testing.expect_value(t, error, Platform_Error.EBADF)
 	state, probe_error := socket_probe_once(net.TCP_Socket(-1))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
-	testing.expect_value(t, probe_error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, probe_error.system_code, i32(posix.Errno.EBADF))
+	testing.expect_value(t, probe_error, Platform_Error.EBADF)
 }
 
 // test_pipe returns both ends of a pipe: descriptors that are not sockets.
@@ -34,17 +32,16 @@ set_close_on_exec_marks_any_descriptor_and_keeps_a_set_flag :: proc(t: ^testing.
 
 	for fd in fds {
 		assert(posix.fcntl(fd, .SETFD, i32(0)) == 0)
-		testing.expect_value(t, set_close_on_exec(net.TCP_Socket(fd)).kind, Error_Kind.None)
+		testing.expect_value(t, set_close_on_exec(net.TCP_Socket(fd)), nil)
 		flags := posix.fcntl(fd, .GETFD)
 		testing.expect(t, flags >= 0 && flags & posix.FD_CLOEXEC != 0)
-		testing.expect_value(t, set_close_on_exec(net.TCP_Socket(fd)).kind, Error_Kind.None)
+		testing.expect_value(t, set_close_on_exec(net.TCP_Socket(fd)), nil)
 		testing.expect_value(t, posix.fcntl(fd, .GETFD), flags)
 	}
 
 	posix.close(fds[0])
 	error := set_close_on_exec(net.TCP_Socket(fds[0]))
-	testing.expect_value(t, error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, error.system_code, i32(posix.Errno.EBADF))
+	testing.expect_value(t, error, Platform_Error.EBADF)
 }
 
 // A descriptor that is not a socket is a system error, never Pending, Empty
@@ -56,17 +53,14 @@ socket_calls_on_a_descriptor_that_is_not_a_socket_report_enotsock :: proc(t: ^te
 	defer posix.close(fds[1])
 	count, error := socket_send_once(net.TCP_Socket(fds[1]), {1, 2, 3})
 	testing.expect_value(t, count, 0)
-	testing.expect_value(t, error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, error.system_code, i32(posix.Errno.ENOTSOCK))
+	testing.expect_value(t, error, Platform_Error.ENOTSOCK)
 	parts := [2][]u8{{}, {4, 5}}
 	count, error = socket_send_parts_once(net.TCP_Socket(fds[1]), parts[:])
 	testing.expect_value(t, count, 0)
-	testing.expect_value(t, error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, error.system_code, i32(posix.Errno.ENOTSOCK))
+	testing.expect_value(t, error, Platform_Error.ENOTSOCK)
 	state, probe_error := socket_probe_once(net.TCP_Socket(fds[0]))
 	testing.expect_value(t, state, Stream_Probe.Invalid)
-	testing.expect_value(t, probe_error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, probe_error.system_code, i32(posix.Errno.ENOTSOCK))
+	testing.expect_value(t, probe_error, Platform_Error.ENOTSOCK)
 	// Neither send wrote to the pipe.
 	descriptor := posix.pollfd {
 		fd     = fds[0],
@@ -82,15 +76,15 @@ socket_calls_on_a_descriptor_that_is_not_a_socket_report_enotsock :: proc(t: ^te
 send_parts_of_only_empty_parts_sends_nothing_without_a_system_call :: proc(t: ^testing.T) {
 	empty := [3][]u8{{}, nil, {}}
 	count, error := socket_send_parts_once(net.TCP_Socket(-1), empty[:])
-	testing.expect(t, count == 0 && error.kind == .None)
+	testing.expect(t, count == 0 && error == nil)
 	count, error = socket_send_parts_once(net.TCP_Socket(-1), nil)
-	testing.expect(t, count == 0 && error.kind == .None)
+	testing.expect(t, count == 0 && error == nil)
 	many: [WRITE_PARTS_MAX + 4][]u8
 	count, error = socket_send_parts_once(net.TCP_Socket(-1), many[:])
-	testing.expect(t, count == 0 && error.kind == .None)
+	testing.expect(t, count == 0 && error == nil)
 	// One non-empty part after the empty ones does reach the descriptor.
 	many[len(many) - 1] = {1}
 	count, error = socket_send_parts_once(net.TCP_Socket(-1), many[:])
 	testing.expect_value(t, count, 0)
-	testing.expect_value(t, error.system_code, i32(posix.Errno.EBADF))
+	testing.expect_value(t, error, Platform_Error.EBADF)
 }

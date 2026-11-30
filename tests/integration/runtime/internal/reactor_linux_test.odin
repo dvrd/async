@@ -18,7 +18,7 @@ epoll_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Directions
 
 		count, error := reactor_kernel_wait(r, events[:], 100 * time.Millisecond)
 
-		if !testing.expect_value(t, error.kind, Error_Kind.None) {
+		if !testing.expect_value(t, error, nil) {
 			break
 		}
 
@@ -60,16 +60,16 @@ epoll_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 		wake_fd = -1,
 	}
 
-	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_init(&r), nil)
 	defer reactor_kernel_destroy(&r)
 	token := u64(0x1_0000_0007)
-	testing.expect_value(t, reactor_kernel_attach(&r, client, token).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_attach(&r, client, token), nil)
 	testing.expect(t, .Write in epoll_collect(t, &r, token, {.Write}))
 	sent, send_error := net.send_tcp(peer, {1})
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in epoll_collect(t, &r, token, {.Read}))
-	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token).kind != .None)
+	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token) != nil)
 }
 
 // A dup of a socket that stays open elsewhere keeps its epoll interest after
@@ -99,21 +99,20 @@ epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 		wake_fd = -1,
 	}
 
-	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_init(&r), nil)
 	defer reactor_kernel_destroy(&r)
 	first := u64(0x1_0000_0003)
 	second := u64(0x2_0000_0003)
-	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first), nil)
 	// Without the detach the interest survives the reuse: EEXIST.
 	_, reuse_error := linux.dup3(linux.Fd(socket), duplicate, {})
 	testing.expect_value(t, reuse_error, linux.Errno.NONE)
 	attach_error := reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second)
-	testing.expect_value(t, attach_error.kind, Error_Kind.System_Error)
-	testing.expect_value(t, attach_error.system_code, i32(linux.Errno.EEXIST))
+	testing.expect_value(t, attach_error, Platform_Error.EEXIST)
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
 	_, reuse_error = linux.dup3(linux.Fd(socket), duplicate, {})
 	testing.expect_value(t, reuse_error, linux.Errno.NONE)
-	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second), nil)
 	sender, sender_error := net.make_unbound_udp_socket(.IP4)
 
 	if !testing.expect_value(t, sender_error, nil) {

@@ -15,13 +15,13 @@ set_close_on_exec :: proc(socket: net.TCP_Socket) -> Error {
 	fd := posix.FD(socket)
 	flags := posix.fcntl(fd, .GETFD)
 	if flags < 0 {
-		return {kind = .System_Error, system_code = i32(posix.errno())}
+		return Platform_Error(i32(posix.errno()))
 	}
 	if flags & posix.FD_CLOEXEC != 0 {
 		return {}
 	}
 	if posix.fcntl(fd, .SETFD, flags | posix.FD_CLOEXEC) < 0 {
-		return {kind = .System_Error, system_code = i32(posix.errno())}
+		return Platform_Error(i32(posix.errno()))
 	}
 	return {}
 }
@@ -37,9 +37,9 @@ socket_send_once :: proc(socket: net.TCP_Socket, src: []byte) -> (int, Error) {
 			continue
 		}
 		if err == .EAGAIN {
-			return 0, {kind = .Pending}
+			return 0, .Pending
 		}
-		return 0, {kind = .System_Error, system_code = i32(err)}
+		return 0, Platform_Error(i32(err))
 	}
 }
 
@@ -74,9 +74,9 @@ socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int,
 			continue
 		}
 		if err == .EAGAIN {
-			return 0, {kind = .Pending}
+			return 0, .Pending
 		}
-		return 0, {kind = .System_Error, system_code = i32(err)}
+		return 0, Platform_Error(i32(err))
 	}
 }
 
@@ -94,5 +94,5 @@ socket_probe_once :: proc(socket: net.TCP_Socket) -> (Stream_Probe, Error) {
 		return .Empty, {}
 	}
 	// EINTR is deliberately returned: a bounded probe never loops on signals.
-	return .Invalid, {kind = .System_Error, system_code = i32(cause)}
+	return .Invalid, Platform_Error(i32(cause))
 }

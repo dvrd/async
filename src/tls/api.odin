@@ -754,7 +754,7 @@ dial_until :: proc(
 // exec would inherit the connection. A failure closes the socket.
 @(private, require_results)
 dial_close_on_exec :: proc(socket: net.TCP_Socket) -> bool {
-	if async_runtime.set_close_on_exec(socket).kind != .None {
+	if async_runtime.set_close_on_exec(socket) != nil {
 		net.close(socket)
 		return false
 	}

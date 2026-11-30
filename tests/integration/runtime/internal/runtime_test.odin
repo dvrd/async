@@ -58,26 +58,26 @@ group_pair :: proc() -> (client, peer: net.TCP_Socket) {
 group_prestart_retirement_closes_attached_socket_and_timer_without_callback :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	runtime: Runtime
-	assert(init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+	assert(init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	node: Group_Node
 	group_node(&node)
 	members := [1]^Task{&node.task}
-	assert(register_group(&runtime, members[:]).kind == .None)
+	assert(register_group(&runtime, members[:]) == nil)
 	client, peer := group_pair()
 	socket, error := adopt(&runtime, &node.task, peer)
-	assert(error.kind == .None)
+	assert(error == nil)
 	// Existing internal timer primitive creates the same valid task timer entry;
 	// public sleep_until itself requires an executing task and cannot run prestart.
-	assert(reactor_sleep(&runtime.reactor, &node.task, deadline_after(&runtime, time.Second).at).kind == .Pending)
+	assert(reactor_sleep(&runtime.reactor, &node.task, deadline_after(&runtime, time.Second).at) == .Pending)
 	assert(wake(&runtime, &node.task))
-	assert(retire_group_unstarted(&runtime, members[:]).kind == .None)
+	assert(retire_group_unstarted(&runtime, members[:]) == nil)
 	testing.expect(t, node.task.owner == nil && node.task.state == .Done && !node.task.timer_active)
 	testing.expect(t, runtime.reactor.timers == nil && runtime.reactor.free_count == 1)
-	testing.expect_value(t, close(socket).kind, .Closed)
+	testing.expect_value(t, close(socket), General_Error.Closed)
 	buffer: [1]u8
 	n, cause := net.recv_tcp(client, buffer[:])
 	testing.expect(t, cause == nil && n == 0)
 	net.close(client)
-	assert(destroy(&runtime).kind == .None)
+	assert(destroy(&runtime) == nil)
 	testing.expect(t, node.runs == 0 && node.done == 0)
 }

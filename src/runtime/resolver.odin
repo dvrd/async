@@ -79,7 +79,7 @@ DNS_Query :: struct {
 // during boot and treats system entropy failure as fatal, matching core:crypto.
 prepare_dns_ids :: proc(ids: []u16) -> Error {
 	if _worker_runtime != nil || _current_task != nil {
-		return {kind = .Current_Worker_Active}
+		return .Current_Worker_Active
 	}
 	crypto.rand_bytes(mem.slice_to_bytes(ids))
 
@@ -349,7 +349,7 @@ dns_open_server :: proc(q: ^DNS_Query) -> (error: DNS_Error, skip: bool) {
 	admission := socket_admission_locked(r, q._owner)
 	sync.unlock(&r.scheduler.mu)
 	sync.unlock(&r.reactor.mu)
-	if admission.kind != .None {
+	if admission != nil {
 		return dns_terminal(q, {status = .Network, cause = admission}), false
 	}
 	ep := q._servers[q._server]
@@ -361,7 +361,7 @@ dns_open_server :: proc(q: ^DNS_Query) -> (error: DNS_Error, skip: bool) {
 	}
 
 	socket, bind_error := bind_udp(q._runtime, q._owner, bind)
-	if bind_error.kind != .None {
+	if bind_error != nil {
 		// For example no IPv6 on this host: a server of the other family may work.
 		return {status = .Network, cause = bind_error}, dns_server_failure(bind_error)
 	}
@@ -382,7 +382,12 @@ dns_open_server :: proc(q: ^DNS_Query) -> (error: DNS_Error, skip: bool) {
 // True for an error that concerns the one server tried (unreachable, refused,
 // no route for its family), not the query, the task or the runtime.
 dns_server_failure :: proc(error: Error) -> bool {
-	return error.kind == .Network_Error || error.kind == .System_Error
+	#partial switch _ in error {
+	case net.Network_Error, Platform_Error:
+		return true
+	}
+
+	return false
 }
 
 // Moves to the next server, and to the next round after the last one. With
@@ -431,7 +436,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 		return .Done, {status = .Invalid_Config}
 	}
 	if _current_task != q._owner {
-		return .Done, {status = .Network, cause = {kind = .Wrong_Task}}
+		return .Done, {status = .Network, cause = .Wrong_Task}
 	}
 	if q._phase == .Done {
 		return .Done, q._error
@@ -446,11 +451,11 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 	for _ in 0 ..< 4 {
 		if q._phase == .Sending {
 			_, error := send_udp(q._socket, q._servers[q._server], q._work.tx[:q._tx_count], q._attempt)
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Waiting, {status = .Pending}
 			}
 
-			if error.kind == .Timeout {
+			if error == .Timeout {
 				e := dns_retry(q)
 
 				if e.status != .Success {
@@ -470,7 +475,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 				return .Yield, {status = .Pending}
 			}
 
-			if error.kind != .None {
+			if error != nil {
 				return .Done, dns_terminal(q, {status = .Network, cause = error})
 			}
 			q._phase = .Receiving
@@ -480,11 +485,11 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 			return .Done, dns_terminal(q, {status = .Limit})
 		}
 		n, peer, error := receive_udp(q._socket, q._work.rx, q._attempt)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return .Waiting, {status = .Pending}
 		}
 
-		if error.kind == .Timeout {
+		if error == .Timeout {
 			e := dns_retry(q)
 
 			if e.status != .Success {
@@ -504,7 +509,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 			return .Yield, {status = .Pending}
 		}
 
-		if error.kind != .None && error.kind != .Datagram_Truncated {
+		if error != nil && error != .Datagram_Truncated {
 			return .Done, dns_terminal(q, {status = .Network, cause = error})
 		}
 		q._messages += 1
@@ -514,10 +519,10 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 		if peer != q._servers[q._server] {
 			continue
 		}
-		if error.kind == .Datagram_Truncated && n >= 2 && dns_u16(q._work.rx[:n], 0) != int(q._id) {
+		if error == .Datagram_Truncated && n >= 2 && dns_u16(q._work.rx[:n], 0) != int(q._id) {
 			continue
 		}
-		if error.kind == .Datagram_Truncated {
+		if error == .Datagram_Truncated {
 			return .Done, dns_terminal(q, {status = .Truncated})
 		}
 		status := dns_decode(q, q._work.rx[:n])
@@ -579,14 +584,14 @@ close_dns :: proc(q: ^DNS_Query) -> DNS_Error {
 	}
 	r := q._runtime
 	if _current_task != nil && _current_task != q._owner {
-		return {status = .Network, cause = {kind = .Wrong_Task}}
+		return {status = .Network, cause = .Wrong_Task}
 	}
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	sync.lock(&r.scheduler.mu)
 	defer sync.unlock(&r.scheduler.mu)
 	if q._owner.state == .Running && q._owner != _current_task {
-		return {status = .Network, cause = {kind = .Task_Busy}}
+		return {status = .Network, cause = .Task_Busy}
 	}
 
 	return dns_close_locked(q)
@@ -597,13 +602,13 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 		return q._error
 	}
 	slot, index, error := lookup_socket_locked(q._socket._socket)
-	if error.kind != .None && error.kind != .Closed {
+	if error != nil && error != General_Error.Closed {
 		return {status = .Network, cause = error}
 	}
-	if error.kind == .None && (slot.kind != .Datagram || slot.task != q._owner) {
-		return {status = .Network, cause = {kind = .Invalid_Socket}}
+	if error == nil && (slot.kind != .Datagram || slot.task != q._owner) {
+		return {status = .Network, cause = General_Error.Invalid_Socket}
 	}
-	waiting := error.kind == .None && slot.waiting != {}
+	waiting := error == nil && slot.waiting != {}
 	q._socket = {}
 	q._count = 0
 	q._phase = .Done
@@ -611,7 +616,7 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 		status = .Cancelled,
 	}
 
-	if error.kind == .None {
+	if error == nil {
 		close_slot_locked(&q._runtime.reactor, index)
 	}
 	if waiting && q._owner != _current_task && q._owner.state != .Done {
@@ -1037,7 +1042,7 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 		return {}, .Done, {status = .Invalid_Config}
 	}
 	if _current_task != q._owner {
-		return {}, .Done, {status = .Network, cause = {kind = .Wrong_Task}}
+		return {}, .Done, {status = .Network, cause = .Wrong_Task}
 	}
 	if d._done {
 		return {}, .Done, d._error
@@ -1075,7 +1080,7 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 	if !d._active {
 		connecting, error := begin_connect(q._runtime, q._owner, results[d._index], q._deadline)
 
-		if error.kind != .None {
+		if error != nil {
 			return dns_connect_failure(d, error)
 		}
 
@@ -1084,10 +1089,10 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 	}
 
 	socket, error := finish_connect(d._connecting, q._deadline)
-	if error.kind == .Pending {
+	if error == .Pending {
 		return {}, .Waiting, {status = .Pending}
 	}
-	if error.kind != .None {
+	if error != nil {
 		return dns_connect_failure(d, error)
 	}
 	d._active = false
@@ -1108,13 +1113,13 @@ dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Re
 		cause  = error,
 	}
 
-	if error.kind == .Timeout {
+	if error == .Timeout {
 		d._error.status = .Timeout
-	} else if error.kind == .Cancelled {
+	} else if error == General_Error.Cancelled {
 		d._error.status = .Cancelled
 	}
 
-	if error.kind == .Network_Error {
+	if _, network := error.(net.Network_Error); network {
 		d._index += 1
 		if d._index < len(dns_results(d._query)) {
 			return {}, .Yield, {status = .Pending}
@@ -1135,7 +1140,7 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 		return {status = .Invalid_Config}
 	}
 	if _current_task != nil && _current_task != q._owner {
-		return {status = .Network, cause = {kind = .Wrong_Task}}
+		return {status = .Network, cause = .Wrong_Task}
 	}
 	r := q._runtime
 	sync.lock(&r.reactor.mu)
@@ -1143,7 +1148,7 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 	sync.lock(&r.scheduler.mu)
 	defer sync.unlock(&r.scheduler.mu)
 	if q._owner.state == .Running && q._owner != _current_task {
-		return {status = .Network, cause = {kind = .Task_Busy}}
+		return {status = .Network, cause = .Task_Busy}
 	}
 	if d._done {
 		return d._error
@@ -1154,13 +1159,13 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 
 	if d._active {
 		slot, slot_index, error := lookup_socket_locked(d._connecting._socket)
-		if error.kind != .None && error.kind != .Closed {
+		if error != nil && error != General_Error.Closed {
 			return {status = .Network, cause = error}
 		}
 
-		if error.kind == .None {
+		if error == nil {
 			if slot.kind != .Connecting || slot.task != q._owner {
-				return {status = .Network, cause = {kind = .Invalid_Socket}}
+				return {status = .Network, cause = General_Error.Invalid_Socket}
 			}
 			index = slot_index
 			waiting = slot.waiting != {}

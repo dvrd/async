@@ -72,7 +72,7 @@ poll_budget_driver_interrupt :: proc(_: rawptr) {}
 slow_callback_returns_to_poll_before_second_dispatch :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	p: Poll_Budget_Probe
-	assert(init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 0}).kind == .None)
+	assert(init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
 	defer destroy(&p.r)
 	assert(
 		_scheduler_set_driver(
@@ -93,11 +93,11 @@ slow_callback_returns_to_poll_before_second_dispatch :: proc(t: ^testing.T) {
 		on_done = poll_budget_done,
 	}
 
-	assert(register(&p.r, &p.notification).kind == .None)
-	assert(spawn(&p.r, &p.hot).kind == .None)
-	assert(start(&p.r).kind == .None)
+	assert(register(&p.r, &p.notification) == nil)
+	assert(spawn(&p.r, &p.hot) == nil)
+	assert(start(&p.r) == nil)
 	assert(sync.sema_wait_with_timeout(&p.stopped, 3 * time.Second))
-	assert(join(&p.r).kind == .None)
+	assert(join(&p.r) == nil)
 	testing.expect(t, p.polled_before_second, "ready driver must be serviced after slow callback")
 	testing.expect_value(t, p.calls, 2)
 	testing.expect_value(t, p.done, 2)
@@ -136,7 +136,7 @@ poll_timer_resume :: proc(data: rawptr) -> Resume_Result {
 
 	if p.timer_calls == 1 {
 		p.cutoff = deadline_after(&p.r, time.Millisecond)
-		assert(sleep_until(&p.r, p.cutoff).kind == .Pending)
+		assert(sleep_until(&p.r, p.cutoff) == .Pending)
 		return .Waiting
 	}
 
@@ -155,7 +155,7 @@ poll_timer_done :: proc(data: rawptr) {
 slow_callback_polls_due_timer_while_other_work_remains_queued :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	p: Poll_Timer_Probe
-	assert(init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 1}).kind == .None)
+	assert(init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
 	defer destroy(&p.r)
 	p.timer = {
 		data    = &p,
@@ -169,11 +169,11 @@ slow_callback_polls_due_timer_while_other_work_remains_queued :: proc(t: ^testin
 		on_done = poll_timer_done,
 	}
 
-	assert(spawn(&p.r, &p.timer).kind == .None)
-	assert(spawn(&p.r, &p.hot).kind == .None)
-	assert(start(&p.r).kind == .None)
+	assert(spawn(&p.r, &p.timer) == nil)
+	assert(spawn(&p.r, &p.hot) == nil)
+	assert(start(&p.r) == nil)
 	assert(sync.sema_wait_with_timeout(&p.stopped, 3 * time.Second))
-	assert(join(&p.r).kind == .None)
+	assert(join(&p.r) == nil)
 	testing.expect(t, p.expired_before_second, "due timer must be polled before next callback")
 	testing.expect_value(t, p.calls, 2)
 	testing.expect_value(t, p.timer_calls, 2)
@@ -199,7 +199,7 @@ poll_lease_resume :: proc(data: rawptr) -> Resume_Result {
 	s := cast(^Poll_Lease_Task)data
 	p := s.owner
 	_, error := pin_current_task()
-	assert(error.kind == .None)
+	assert(error == nil)
 	s.calls += 1
 
 	if s.calls == 1 {
@@ -239,7 +239,7 @@ poll_lease_driver :: proc(data: rawptr, block: bool) {
 slow_callback_polling_retains_one_driver_lease_and_other_worker_progress :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 8 * time.Second)
 	p: Poll_Lease_Probe
-	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}).kind == .None)
+	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}) == nil)
 	defer destroy(&p.r)
 	assert(
 		_scheduler_set_driver(
@@ -257,10 +257,10 @@ slow_callback_polling_retains_one_driver_lease_and_other_worker_progress :: proc
 			on_done = poll_lease_done,
 		}
 
-		assert(spawn(&p.r, &state.task).kind == .None)
+		assert(spawn(&p.r, &state.task) == nil)
 	}
 
-	assert(start(&p.r).kind == .None)
+	assert(start(&p.r) == nil)
 	for &entered in p.entered {
 		assert(sync.sema_wait_with_timeout(&entered, time.Second))
 	}
@@ -269,9 +269,9 @@ slow_callback_polling_retains_one_driver_lease_and_other_worker_progress :: proc
 	sync.post(&p.release[1])
 	assert(sync.sema_wait_with_timeout(&p.other_progress, time.Second))
 	sync.post(&p.poll_release)
-	assert(wait_idle(&p.r).kind == .None)
+	assert(wait_idle(&p.r) == nil)
 	shutdown(&p.r)
-	assert(join(&p.r).kind == .None)
+	assert(join(&p.r) == nil)
 	testing.expect_value(t, p.overlap, 0)
 	testing.expect_value(t, p.active, 0)
 	testing.expect_value(t, p.done, 2)
@@ -312,7 +312,7 @@ poll_count_driver :: proc(data: rawptr, block: bool) {
 poll_count_case :: proc(t: ^testing.T, with_driver: bool) {
 	testing.set_fail_timeout(t, 5 * time.Second)
 	p: Poll_Count_Probe
-	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 0}).kind == .None)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	defer destroy(&p.r)
 
 	if with_driver {
@@ -331,10 +331,10 @@ poll_count_case :: proc(t: ^testing.T, with_driver: bool) {
 		on_done = poll_count_done,
 	}
 
-	assert(spawn(&p.r, &p.task).kind == .None)
-	assert(start(&p.r).kind == .None)
+	assert(spawn(&p.r, &p.task) == nil)
+	assert(start(&p.r) == nil)
 	assert(sync.sema_wait_with_timeout(&p.stopped, 3 * time.Second))
-	assert(join(&p.r).kind == .None)
+	assert(join(&p.r) == nil)
 	testing.expect_value(t, p.calls, 64)
 	testing.expect_value(t, p.done, 1)
 
@@ -413,7 +413,7 @@ poll_handoff_resume :: proc(data: rawptr) -> Resume_Result {
 
 	if s.calls == 1 {
 		id, error := pin_current_task()
-		assert(error.kind == .None)
+		assert(error == nil)
 		s.thread = id
 		sync.post(&p.entered)
 		assert(sync.sema_wait_with_timeout(&p.gate, 2 * time.Second))
@@ -451,7 +451,7 @@ poller_entering_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^
 	testing.set_fail_timeout(t, 20 * time.Second)
 	p := new(Poll_Handoff_Probe)
 	defer free(p)
-	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}).kind == .None)
+	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}) == nil)
 	assert(
 		_scheduler_set_driver(
 			&p.r.scheduler,
@@ -467,12 +467,12 @@ poller_entering_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^
 			resume = poll_handoff_resume,
 		}
 
-		assert(spawn(&p.r, &state.task).kind == .None)
+		assert(spawn(&p.r, &state.task) == nil)
 	}
 
 	// Both tasks stay in their first callback until each has entered, so they
 	// are pinned to different workers.
-	assert(start(&p.r).kind == .None)
+	assert(start(&p.r) == nil)
 	for _ in p.tasks {
 		assert(sync.sema_wait_with_timeout(&p.entered, 2 * time.Second))
 	}
@@ -512,8 +512,8 @@ poller_entering_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^
 
 	sync.post(&p.release)
 	shutdown(&p.r)
-	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
+	testing.expect_value(t, join(&p.r), nil)
+	testing.expect_value(t, destroy(&p.r), nil)
 }
 
 Budget_Handoff_Probe :: struct {
@@ -554,7 +554,7 @@ budget_handoff_pinned :: proc(data: rawptr) -> Resume_Result {
 
 	if p.runs == 1 {
 		_, error := pin_current_task()
-		assert(error.kind == .None)
+		assert(error == nil)
 
 		for !intrinsics.atomic_load(&p.other_started) {
 			time.sleep(100 * time.Microsecond)
@@ -585,7 +585,7 @@ budget_poll_before_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t
 	testing.set_fail_timeout(t, 20 * time.Second)
 	p := new(Budget_Handoff_Probe)
 	defer free(p)
-	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}).kind == .None)
+	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}) == nil)
 	assert(
 		_scheduler_set_driver(
 			&p.r.scheduler,
@@ -603,9 +603,9 @@ budget_poll_before_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t
 		resume = budget_handoff_other,
 	}
 
-	assert(spawn(&p.r, &p.pinned).kind == .None)
-	assert(spawn(&p.r, &p.other).kind == .None)
-	assert(start(&p.r).kind == .None)
+	assert(spawn(&p.r, &p.pinned) == nil)
+	assert(spawn(&p.r, &p.other) == nil)
+	assert(start(&p.r) == nil)
 	s := &p.r.scheduler
 
 	// The other worker finds the poll taken and the queued task pinned
@@ -636,8 +636,8 @@ budget_poll_before_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t
 	testing.expect(t, polling, "no worker polls while the pinned callback runs")
 	sync.post(&p.release)
 	shutdown(&p.r)
-	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
+	testing.expect_value(t, join(&p.r), nil)
+	testing.expect_value(t, destroy(&p.r), nil)
 }
 
 Teardown_Wait_Probe :: struct {
@@ -656,8 +656,8 @@ Teardown_Wait_Probe :: struct {
 cancelled_task_waits_for_its_teardown_timer :: proc(t: ^testing.T) {
 	p := new(Teardown_Wait_Probe)
 	defer free(p)
-	assert(init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 2}).kind == .None)
-	assert(start(&p.r).kind == .None)
+	assert(init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 2}) == nil)
+	assert(start(&p.r) == nil)
 	p.task = {
 		data = p,
 		resume = proc(data: rawptr) -> Resume_Result {
@@ -671,22 +671,22 @@ cancelled_task_waits_for_its_teardown_timer :: proc(t: ^testing.T) {
 			if p.until == {} {
 				p.until = deadline_after(&p.r, 50 * time.Millisecond)
 			}
-			if sleep_until(&p.r, p.until).kind == .Pending {
+			if sleep_until(&p.r, p.until) == .Pending {
 				return .Waiting
 			}
 			return .Done
 		},
 		on_done = proc(data: rawptr) {sync.post(&(cast(^Teardown_Wait_Probe)data).done)},
 	}
-	assert(spawn(&p.r, &p.task).kind == .None)
+	assert(spawn(&p.r, &p.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.started, 5 * time.Second), "the task ran")
 	began := time.tick_now()
-	assert(cancel(&p.r, &p.task).kind == .None)
+	assert(cancel(&p.r, &p.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 5 * time.Second), "the teardown ended")
 	took := time.tick_since(began)
 	testing.expectf(t, p.cancels <= 3, "on_cancel ran %d times", p.cancels)
 	testing.expectf(t, took >= 45 * time.Millisecond, "the teardown waited its timer: %v", took)
 	shutdown(&p.r)
-	testing.expect_value(t, join(&p.r).kind, Error_Kind.None)
-	testing.expect_value(t, destroy(&p.r).kind, Error_Kind.None)
+	testing.expect_value(t, join(&p.r), nil)
+	testing.expect_value(t, destroy(&p.r), nil)
 }

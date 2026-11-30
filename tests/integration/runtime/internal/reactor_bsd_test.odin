@@ -18,7 +18,7 @@ kqueue_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Direction
 
 		count, error := reactor_kernel_wait(r, events[:], 100 * time.Millisecond)
 
-		if !testing.expect_value(t, error.kind, Error_Kind.None) {
+		if !testing.expect_value(t, error, nil) {
 			break
 		}
 
@@ -60,16 +60,16 @@ kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) 
 		wake_fd = -1,
 	}
 
-	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_init(&r), nil)
 	defer reactor_kernel_destroy(&r)
 	token := u64(0x1_0000_0007)
-	testing.expect_value(t, reactor_kernel_attach(&r, client, token).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_attach(&r, client, token), nil)
 	testing.expect(t, .Write in kqueue_collect(t, &r, token, {.Write}))
 	sent, send_error := net.send_tcp(peer, {1})
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in kqueue_collect(t, &r, token, {.Read}))
-	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token).kind != .None)
+	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token) != nil)
 }
 
 // kqueue drops a descriptor's filters when it closes, a dup included, so a
@@ -98,14 +98,14 @@ kqueue_reused_dup_number_attaches_again :: proc(t: ^testing.T) {
 		wake_fd = -1,
 	}
 
-	testing.expect_value(t, reactor_kernel_init(&r).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_init(&r), nil)
 	defer reactor_kernel_destroy(&r)
 	first := u64(0x1_0000_0003)
 	second := u64(0x2_0000_0003)
-	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), first), nil)
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
 	testing.expect_value(t, posix.dup2(posix.FD(socket), duplicate), duplicate)
-	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second).kind, Error_Kind.None)
+	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(duplicate), second), nil)
 	sender, sender_error := net.make_unbound_udp_socket(.IP4)
 
 	if !testing.expect_value(t, sender_error, nil) {

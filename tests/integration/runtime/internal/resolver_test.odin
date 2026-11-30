@@ -18,13 +18,13 @@ DNS_Test_State :: struct {
 dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
 		r: Runtime
-		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}).kind == .None)
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 		defer destroy(&r)
 		task := Task {
 			resume = proc(_: rawptr) -> Resume_Result {return .Done},
 		}
 
-		assert(register(&r, &task).kind == .None)
+		assert(register(&r, &task) == nil)
 		s: DNS_Test_State
 		config := DNS_Config {
 			nameservers     = []net.Endpoint{{net.IP4_Loopback, 53001}},
@@ -54,13 +54,13 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 			)
 			assert(e.status == .Success)
 			slot, _, error := lookup_socket_locked(s.q._socket._socket)
-			assert(error.kind == .None)
+			assert(error == nil)
 			fd := slot.socket
 			bound, bound_error := net.bound_endpoint(fd)
 			assert(bound_error == nil && bound.port != 0)
 			old := s.q._socket
 			assert(close_dns(&s.q).status == .Cancelled)
-			assert(close(old).kind == .Closed)
+			assert(close(old) == General_Error.Closed)
 			context = original
 			// Another test may already hold the descriptor number: only the socket bound here must be gone.
 			reused, cause := net.bound_endpoint(fd)

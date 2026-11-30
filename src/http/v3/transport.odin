@@ -1038,7 +1038,7 @@ udp_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, bool) {
 	if error != nil {
 		return {}, false
 	}
-	if async_runtime.set_close_on_exec(net.TCP_Socket(socket)).kind != .None {
+	if async_runtime.set_close_on_exec(net.TCP_Socket(socket)) != nil {
 		net.close(socket)
 		return {}, false
 	}

@@ -63,14 +63,14 @@ reactor_init :: proc(r: ^Reactor, owner: ^Runtime, capacity: int, allocator: mem
 	var_err: mem.Allocator_Error
 	r.slots, var_err = mem.make_slice([]Waiter, capacity, allocator)
 	if var_err != nil {
-		return {kind = .Allocation_Failed, allocation_cause = var_err}
+		return var_err
 	}
 	r.free_slots, var_err = mem.make_slice([]int, capacity, allocator)
 
 	if var_err != nil {
 		delete(r.slots, allocator)
 		r.slots = nil
-		return {kind = .Allocation_Failed, allocation_cause = var_err}
+		return var_err
 	}
 
 	r.free_count = capacity
@@ -78,7 +78,7 @@ reactor_init :: proc(r: ^Reactor, owner: ^Runtime, capacity: int, allocator: mem
 		index = capacity - 1 - i
 	}
 
-	if err := reactor_kernel_init(r); err.kind != .None {
+	if err := reactor_kernel_init(r); err != nil {
 		reactor_kernel_destroy(r)
 		delete(r.slots, allocator)
 		delete(r.free_slots, allocator)
@@ -245,11 +245,11 @@ reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, de
 	if direction in slot.expired {
 		slot.expired -= {direction}
 
-		return {kind = .Timeout}
+		return .Timeout
 	}
 
 	if deadline_ns > 0 && reactor_now(r) >= deadline_ns {
-		return {kind = .Timeout}
+		return .Timeout
 	}
 
 	if direction in slot.ready {
@@ -261,7 +261,7 @@ reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, de
 	slot.waiting = {direction}
 	set_wait_deadline_locked(r, slot, deadline_ns)
 
-	return {kind = .Pending}
+	return .Pending
 }
 
 reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earlier := false) -> Error {
@@ -269,7 +269,7 @@ reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earli
 
 	if preserve_earlier && task.timer_active && task.timer_deadline <= deadline_ns {
 		sync.unlock(&r.mu)
-		return {kind = .Pending}
+		return .Pending
 	}
 
 	remove_timer_locked(r, task)
@@ -283,14 +283,15 @@ reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earli
 	sync.unlock(&r.mu)
 	reactor_interrupt(r)
 
-	return {kind = .Pending}
+	return .Pending
 }
 
 reactor_interrupt :: proc(data: rawptr) {
 	r := cast(^Reactor)data
 
-	if err := reactor_kernel_interrupt(r); err.kind != .None {
-		intrinsics.atomic_store(&r.wake_error, err.system_code if err.system_code != 0 else -1)
+	if err := reactor_kernel_interrupt(r); err != nil {
+		code := i32(err.(Platform_Error) or_else .NONE)
+		intrinsics.atomic_store(&r.wake_error, code if code != 0 else -1)
 	}
 }
 
@@ -339,7 +340,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	n, err := reactor_kernel_wait(r, events[:], timeout)
 	_scheduler_driver_awake(&r.runtime.scheduler)
 
-	if err.kind != .None {
+	if err != nil {
 		sync.lock(&r.runtime.scheduler.mu)
 		r.runtime.last_error = err
 		sync.unlock(&r.runtime.scheduler.mu)
