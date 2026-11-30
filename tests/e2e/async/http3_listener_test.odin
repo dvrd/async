@@ -167,7 +167,7 @@ h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async
 	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
 	assert(async.start(r).kind == .None)
 	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	app.r = r
 	app.store = store
 	app.config = config
@@ -222,7 +222,7 @@ h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 	async.h3_listener_wake(&app.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&app.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, app.r)
-	testing.expect(t, async.credential_store_destroy(app.store).kind == .None, "store destroyed")
+	testing.expect(t, async.credential_store_destroy(app.store) == nil, "store destroyed")
 }
 
 h3e_respond :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {

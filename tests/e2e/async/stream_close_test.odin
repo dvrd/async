@@ -366,7 +366,7 @@ flood_run :: proc(
 	roots: ^tls.Root_Pool
 	if use_tls {
 		made, error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-		assert(error.kind == .None)
+		assert(error == nil)
 		store = made
 		roots = new(tls.Root_Pool, allocator)
 		assert(tls.root_pool_parse(roots, ROOT, allocator) == nil)
@@ -416,7 +416,7 @@ flood_run :: proc(
 	testing.expect(t, sync.sema_wait_with_timeout(&sender.done, 40 * time.Second), "the sender stopped")
 	end_runtime(t, r)
 	if use_tls {
-		testing.expect(t, async.credential_store_destroy(store).kind == .None)
+		testing.expect(t, async.credential_store_destroy(store) == nil)
 		tls.root_pool_destroy(roots)
 		free(roots, allocator)
 	}

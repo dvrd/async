@@ -12,7 +12,7 @@ accept_tls_negotiates_h2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	r: async.Runtime
 	new_runtime(&r)
 	client, accepted := loopback_pair()
@@ -39,7 +39,7 @@ accept_tls_negotiates_h2 :: proc(t: ^testing.T) {
 	peer_expect_no_error(t, "server", server)
 	testing.expect(t, server.quiescent_at_done)
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }
 
 @(test)
@@ -90,7 +90,7 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	r: async.Runtime
 	new_runtime(&r)
 	client, accepted := loopback_pair()
@@ -116,7 +116,7 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.expect(t, server.quiescent_at_done)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }
 
 // The client connects and says nothing, so the handshake waits. Cancelling the
@@ -127,7 +127,7 @@ accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	r: async.Runtime
 	new_runtime(&r)
 	client, accepted := loopback_pair()
@@ -157,5 +157,5 @@ accept_abort_reaches_quiescence :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 0)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }

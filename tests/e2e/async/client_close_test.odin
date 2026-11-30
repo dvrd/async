@@ -147,7 +147,7 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool) {
 	assert(async.start(p.r).kind == .None)
 	if secure {
 		store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
-		assert(error.kind == .None)
+		assert(error == nil)
 		p.accept = {store = store, alpn = cc_alpn[:]}
 	}
 	p.listener, p.port = loopback_listener()
@@ -207,7 +207,7 @@ cc_peer_stop :: proc(t: ^testing.T, p: ^CC_Peer) {
 	end_runtime(t, p.r)
 	free(p.r, runtime.heap_allocator())
 	if p.accept.store != nil {
-		testing.expect(t, async.credential_store_destroy(p.accept.store).kind == .None)
+		testing.expect(t, async.credential_store_destroy(p.accept.store) == nil)
 	}
 }
 

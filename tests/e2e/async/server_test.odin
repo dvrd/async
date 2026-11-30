@@ -191,7 +191,7 @@ us_runtime :: proc(r: ^async.Runtime) {
 us_tls :: proc(app: ^US_App) -> async.Accept_TLS_Config {
 	if app.store == nil {
 		store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
-		assert(error.kind == .None)
+		assert(error == nil)
 		app.store = store
 	}
 
@@ -300,7 +300,7 @@ us_stop :: proc(t: ^testing.T, app: ^US_App, grace: time.Duration = time.Second)
 us_end :: proc(t: ^testing.T, app: ^US_App) {
 	end_runtime(t, app.r)
 	if app.store != nil {
-		testing.expect(t, async.credential_store_destroy(app.store).kind == .None, "store destroyed")
+		testing.expect(t, async.credential_store_destroy(app.store) == nil, "store destroyed")
 	}
 }
 
@@ -1719,15 +1719,15 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	defer free(app, heap)
 	app.handler = up_handler
 	server_store, server_error := async.credential_store_from_pem(UP_SERVER_CERT, UP_SERVER_KEY, heap)
-	assert(server_error.kind == .None)
+	assert(server_error == nil)
 	app.store = server_store
 	client_store, client_error := async.credential_store_from_pem(UP_CLIENT_CERT, UP_CLIENT_KEY, heap)
-	assert(client_error.kind == .None)
+	assert(client_error == nil)
 	lease, lease_error := tls.credential_store_acquire(client_store)
-	assert(lease_error.kind == .None)
+	assert(lease_error == nil)
 	expected, fingerprint_error := tls.credential_store_fingerprint(client_store, lease)
-	assert(fingerprint_error.kind == .None)
-	assert(tls.credential_store_release(client_store, &lease).kind == .None)
+	assert(fingerprint_error == nil)
+	assert(tls.credential_store_release(client_store, &lease) == nil)
 	roots := new(async.Root_Pool, heap)
 	defer free(roots, heap)
 	assert(async.root_pool_parse(roots, UP_ROOT) == nil)
@@ -1782,6 +1782,6 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer is the zero identity")
 	async.h3_pool_destroy(pool)
 	async.root_pool_destroy(roots)
-	testing.expect(t, async.credential_store_destroy(client_store).kind == .None, "client store destroyed")
+	testing.expect(t, async.credential_store_destroy(client_store) == nil, "client store destroyed")
 	us_end(t, app)
 }

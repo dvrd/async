@@ -937,10 +937,10 @@ dial_store :: proc() -> ^tls.Credential_Store {
 		{},
 		context.allocator,
 	)
-	assert(failure == .None)
+	assert(failure == nil)
 	result, error := tls.credential_store_create({}, context.allocator)
-	assert(error.kind == .None)
-	assert(tls.credential_store_replace(result, &credential).kind == .None)
+	assert(error == nil)
+	assert(tls.credential_store_replace(result, &credential) == nil)
 	return result
 }
 
@@ -1015,7 +1015,7 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	async.shutdown(&server.r)
 	testing.expect_value(t, async.join(&server.r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&server.r).kind, async.Error_Kind.None)
-	testing.expect_value(t, tls.credential_store_close(credentials_store).kind, tls.Credential_Error_Kind.None)
+	testing.expect_value(t, tls.credential_store_close(credentials_store), tls.Credential_Store_Error.None)
 }
 
 // The policy sees the resolved set before any connect: the listener never

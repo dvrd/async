@@ -25,10 +25,10 @@ retry_test_store :: proc(t: ^testing.T) -> ^tls.Credential_Store {
 		{},
 		context.allocator,
 	)
-	assert(ce == .None)
+	assert(ce == nil)
 	store, se := tls.credential_store_create({}, context.allocator)
-	assert(se.kind == .None)
-	assert(tls.credential_store_replace(store, &credential).kind == .None)
+	assert(se == nil)
+	assert(tls.credential_store_replace(store, &credential) == nil)
 
 	return store
 }

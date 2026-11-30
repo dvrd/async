@@ -22,7 +22,7 @@ Credential_Limits :: struct {
 	max_certificates, max_der_bytes, max_chain_pem_bytes: int,
 	max_key_pem_bytes, max_storage_bytes:                 int,
 }
-Credential_Fault :: enum {
+Credential_Error :: enum {
 	None,
 	Invalid_Input,
 	Invalid_Limits,
@@ -115,14 +115,14 @@ credential_create :: proc(
 	allocator: mem.Allocator,
 ) -> (
 	^Credential,
-	Credential_Fault,
+	Error,
 ) {
 	l, valid := credential_limits_normalize(limits)
 	if !valid {
 		return nil, .Invalid_Limits
 	}
 	if len(chain_pem) == 0 || len(key_pem) == 0 || allocator.procedure == nil {
-		return nil, .Invalid_Input
+		return nil, Credential_Error.Invalid_Input
 	}
 	if len(chain_pem) > l.max_chain_pem_bytes || len(key_pem) > l.max_key_pem_bytes {
 		return nil, .Input_Limit
@@ -160,7 +160,7 @@ credential_create :: proc(
 	if pe != nil || block == nil {
 		return nil, credential_allocation_error(owner, .Malformed_PEM)
 	}
-	key_error := Credential_Fault.None
+	key_error: Error
 	if !credential_block_opens_input(key_input, block.label) {
 		key_error = .Malformed_PEM
 	} else if len(credential_trim_whitespace(rest)) != 0 {
@@ -171,7 +171,7 @@ credential_create :: proc(
 		key_error = credential_parse_key(owner, block.label, block.data[:])
 	}
 	pem.block_delete(block)
-	if key_error != .None {
+	if key_error != nil {
 		return nil, key_error
 	}
 	remaining := credential_trim_whitespace(chain_pem)
@@ -187,7 +187,7 @@ credential_create :: proc(
 		if ce != nil || cert_block == nil {
 			return nil, credential_allocation_error(owner, .Malformed_PEM)
 		}
-		cert_error := Credential_Fault.None
+		cert_error: Error
 		if cert_block.label != "CERTIFICATE" || !credential_block_opens_input(remaining, cert_block.label) {
 			cert_error = .Malformed_PEM
 		} else if len(cert_block.data) == 0 || len(cert_block.data) > l.max_der_bytes - der_sum {
@@ -206,7 +206,7 @@ credential_create :: proc(
 			}
 		}
 		pem.block_delete(cert_block)
-		if cert_error != .None {
+		if cert_error != nil {
 			return nil, cert_error
 		}
 		remaining = credential_trim_whitespace(tail)
@@ -229,7 +229,7 @@ credential_create :: proc(
 	}
 
 	success = true
-	return handle, .None
+	return handle, nil
 }
 
 // Idempotent for this owning variable. All borrowers/signers must have ended.
@@ -254,7 +254,7 @@ credential_certificate_count :: proc(credential: ^Credential) -> int {
 }
 // Immutable borrow: do not modify/free; valid until exclusive destruction.
 @(require_results)
-credential_certificate_der :: proc(credential: ^Credential, index: int) -> ([]u8, Credential_Fault) {
+credential_certificate_der :: proc(credential: ^Credential, index: int) -> ([]u8, Error) {
 	if credential == nil {
 		return nil, .Invalid_Handle
 	}
@@ -262,16 +262,16 @@ credential_certificate_der :: proc(credential: ^Credential, index: int) -> ([]u8
 	if index < 0 || index >= owner.count {
 		return nil, .Invalid_Index
 	}
-	return owner.certs[index].raw, .None
+	return owner.certs[index].raw, nil
 }
 @(require_results)
-credential_fingerprint :: proc(credential: ^Credential) -> ([32]u8, Credential_Fault) {
+credential_fingerprint :: proc(credential: ^Credential) -> ([32]u8, Error) {
 	if credential == nil {
 		return {}, .Invalid_Handle
 	}
 	result: [32]u8
 	hash.hash_bytes_to_buffer(.SHA256, (cast(^Credential_Owner)credential).certs[0].raw, result[:])
-	return result, .None
+	return result, nil
 }
 credential_storage_usage :: proc(credential: ^Credential) -> Credential_Storage_Usage {
 	if credential == nil {
@@ -281,14 +281,14 @@ credential_storage_usage :: proc(credential: ^Credential) -> Credential_Storage_
 	return {owner.used, owner.peak}
 }
 // Explicit leaf policy only; no chain verification or trust establishment.
-credential_check_server_leaf :: proc(credential: ^Credential, now: time.Time) -> Credential_Fault {
+credential_check_server_leaf :: proc(credential: ^Credential, now: time.Time) -> Error {
  return credential_check_leaf_usage(credential,now,.Server_Auth)
 }
-credential_check_client_leaf :: proc(credential: ^Credential, now: time.Time) -> Credential_Fault {
+credential_check_client_leaf :: proc(credential: ^Credential, now: time.Time) -> Error {
  return credential_check_leaf_usage(credential,now,.Client_Auth)
 }
 @(private)
-credential_check_leaf_usage :: proc(credential: ^Credential, now: time.Time, usage:x509.EKU_Bit) -> Credential_Fault {
+credential_check_leaf_usage :: proc(credential: ^Credential, now: time.Time, usage:x509.EKU_Bit) -> Error {
 	if credential == nil {
 		return .Invalid_Handle
 	}
@@ -310,7 +310,7 @@ credential_check_leaf_usage :: proc(credential: ^Credential, now: time.Time, usa
 	   .Any not_in leaf.ext_key_usage {
 		return .Extended_Key_Usage
 	}
-	return .None
+	return nil
 }
 
 // Read-only signing supports concurrent calls with distinct output storage.
@@ -322,13 +322,13 @@ credential_sign_digest_pss_sha256 :: proc(
 	out: []u8,
 ) -> (
 	int,
-	Credential_Fault,
+	Error,
 ) {
 	if credential == nil {
 		return 0, .Invalid_Handle
 	}
 	if !crypto.HAS_RAND_BYTES {
-		return 0, .Entropy_Unavailable
+		return 0, Credential_Error.Entropy_Unavailable
 	}
 	owner := cast(^Credential_Owner)credential
 	if owner.scheme != .RSA_PSS_RSAE_SHA256 {return 0, .Unsupported_Key}
@@ -360,7 +360,7 @@ credential_sign_digest_pss_sha256 :: proc(
 		return 0, .Signing_Failed
 	}
 	copy(out[:n], scratch[:n])
-	return n, .None
+	return n, nil
 }
 // credential_block_opens_input reports whether the first line of input is the BEGIN
 // boundary of the decoded block. pem.decode skips malformed BEGIN lines in
@@ -400,7 +400,7 @@ credential_overlaps :: proc(a: rawptr, an: int, b: rawptr, bn: int) -> bool {
 	return x - y < uintptr(bn)
 }
 @(private)
-credential_allocation_error :: proc(owner: ^Credential_Owner, fallback: Credential_Fault) -> Credential_Fault {
+credential_allocation_error :: proc(owner: ^Credential_Owner, fallback: Credential_Error) -> Credential_Error {
 	if owner.limit_hit {
 		return .Storage_Limit
 	}
@@ -417,12 +417,12 @@ Credential_Certificate_Algorithms :: struct {
 	signature: x509.Signature_Algorithm,
 	subject_key: x509.Public_Key_Algorithm,
 }
-credential_certificate_algorithms :: proc(credential: ^Credential, index: int) -> (Credential_Certificate_Algorithms, Credential_Fault) {
+credential_certificate_algorithms :: proc(credential: ^Credential, index: int) -> (Credential_Certificate_Algorithms, Error) {
 	if credential == nil {return {}, .Invalid_Handle}
 	owner := cast(^Credential_Owner)credential
 	if index < 0 || index >= owner.count {return {}, .Invalid_Index}
 	cert := &owner.certs[index]
-	return {cert.signature_algorithm, cert.public_key_algorithm}, .None
+	return {cert.signature_algorithm, cert.public_key_algorithm}, nil
 }
 
 @(private)
@@ -438,7 +438,7 @@ CREDENTIAL_RSA_KEY_OID :: []u8{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1}
 // SEC1 requires named P-256 parameters; PKCS8 supplies them in AlgorithmIdentifier.
 // If an inner curve/public point is present it must agree, never override policy.
 @(private)
-credential_parse_key :: proc(owner: ^Credential_Owner, label: string, der: []u8) -> Credential_Fault {
+credential_parse_key :: proc(owner: ^Credential_Owner, label: string, der: []u8) -> Error {
 	if label == "RSA PRIVATE KEY" {
 		if x509.parse_pkcs1_rsa(&owner.key, der).kind != .None {
 			return .Malformed_Key
@@ -494,18 +494,18 @@ credential_parse_key :: proc(owner: ^Credential_Owner, label: string, der: []u8)
 }
 
 @(private)
-credential_finish_rsa_key :: proc(owner: ^Credential_Owner) -> Credential_Fault {
+credential_finish_rsa_key :: proc(owner: ^Credential_Owner) -> Error {
 	modulus: [512]u8
 	n := rsa.private_key_n(&owner.key, modulus[:])
 	if n < 256 || n > 512 || n == 256 && modulus[0] < 0x80 {
 		return .Unsupported_Key
 	}
 	owner.scheme = .RSA_PSS_RSAE_SHA256
-	return .None
+	return nil
 }
 
 @(private)
-credential_parse_ec_key :: proc(owner: ^Credential_Owner, der: []u8, outer_p256: bool) -> Credential_Fault {
+credential_parse_ec_key :: proc(owner: ^Credential_Owner, der: []u8, outer_p256: bool) -> Error {
 	if len(der) > 512 {
 		return .Input_Limit
 	}
@@ -560,7 +560,7 @@ credential_parse_ec_key :: proc(owner: ^Credential_Owner, der: []u8, outer_p256:
 		}
 	}
 	owner.scheme = .ECDSA_SECP256R1_SHA256
-	return .None
+	return nil
 }
 
 // Construction-time values, not a signature/trust verdict. Only meaningful for
@@ -570,7 +570,7 @@ Credential_Certificate_PSS_Parameters :: struct {
 	salt_length:        int,
 }
 
-credential_certificate_pss_parameters :: proc(credential: ^Credential, index: int) -> (Credential_Certificate_PSS_Parameters, Credential_Fault) {
+credential_certificate_pss_parameters :: proc(credential: ^Credential, index: int) -> (Credential_Certificate_PSS_Parameters, Error) {
 	if credential == nil {
 		return {}, .Invalid_Handle
 	}
@@ -582,7 +582,7 @@ credential_certificate_pss_parameters :: proc(credential: ^Credential, index: in
 	if cert.signature_algorithm != .RSA_PSS {
 		return {}, .Unsupported_Signature_Scheme
 	}
-	return {cert.pss_hash, cert.pss_mgf_hash, cert.pss_salt_len}, .None
+	return {cert.pss_hash, cert.pss_mgf_hash, cert.pss_salt_len}, nil
 }
 
 // Wire identifiers of the schemes a credential signs with. Not Signature_Scheme,
@@ -605,7 +605,7 @@ credential_signature_scheme :: proc(credential: ^Credential) -> Credential_Signa
 // out. Immutable concurrent signing uses distinct per-call stack/output storage.
 // Hedged native ECDSA requires OS entropy; no deterministic fallback is exposed.
 @(require_results)
-credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signature_Scheme, message, out: []u8) -> (int, Credential_Fault) {
+credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signature_Scheme, message, out: []u8) -> (int, Error) {
 	if credential == nil {
 		return 0, .Invalid_Handle
 	}
@@ -614,7 +614,7 @@ credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signa
 		return 0, .Unsupported_Signature_Scheme
 	}
 	if !crypto.HAS_RAND_BYTES {
-		return 0, .Entropy_Unavailable
+		return 0, Credential_Error.Entropy_Unavailable
 	}
 	if scheme == .RSA_PSS_RSAE_SHA256 {
 		digest: [32]u8
@@ -658,7 +658,7 @@ credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signa
 	}
 	encoded[1] = u8(n - 2)
 	copy(out, encoded[:n])
-	return n, .None
+	return n, nil
 }
 
 // Free the whole granted range, including abnormal allocator returns.

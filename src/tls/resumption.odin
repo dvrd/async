@@ -809,16 +809,16 @@ resumption_client_identity :: proc(conn: ^Conn) -> (fingerprint: [32]u8, present
 		lease = conn.config.client_credential_lease^
 	} else {
 		l, e := credential_store_acquire(owner)
-		if e.kind != .None {
+		if e != nil {
 			return {}, true, false
 		}
 		lease = l
 		defer _ = credential_store_release(owner, &lease)
 		f, fe := credential_store_fingerprint(owner, lease)
-		return f, true, fe.kind == .None
+		return f, true, fe == nil
 	}
 	f, fe := credential_store_fingerprint(owner, lease)
-	return f, true, fe.kind == .None
+	return f, true, fe == nil
 }
 
 @(private)

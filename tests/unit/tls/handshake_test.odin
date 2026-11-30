@@ -15,10 +15,10 @@ import "core:time"
 
 mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Credential_Store {
 	credential, e := credential_create(cert, key, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	owner, se := credential_store_create({}, context.allocator)
-	assert(se.kind == .None)
-	assert(credential_store_replace(owner, &credential).kind == .None)
+	assert(se == nil)
+	assert(credential_store_replace(owner, &credential) == nil)
 	return owner
 }
 
@@ -200,17 +200,17 @@ mutual_tls_pinned_credential_generation_survives_rotation :: proc(t: ^testing.T)
 	owner := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
 	defer credential_store_destroy(&owner)
 	lease, e := credential_store_acquire(owner)
-	assert(e.kind == .None)
+	assert(e == nil)
 	defer _ = credential_store_release(owner, &lease)
 	expected, fe := credential_store_fingerprint(owner, lease)
-	assert(fe.kind == .None)
+	assert(fe == nil)
 	next, ce := credential_create(
 		#load("../../tests/testdata/mtls/wrong-eku.pem"),
 		#load("../../tests/testdata/mtls/wrong-eku-key.pem"),
 		{},
 		context.allocator,
-	); assert(ce == .None)
-	assert(credential_store_replace(owner, &next).kind == .None)
+	); assert(ce == nil)
+	assert(credential_store_replace(owner, &next) == nil)
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
 	flight, error := client_authentication_flight(owner, []u16{0x0804}, &transcript, context.allocator, &lease)

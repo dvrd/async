@@ -31,10 +31,10 @@ matrix_roots :: proc(roots: ^Root_Pool, ecdsa: bool) {
 
 mtls_store :: proc(t: ^testing.T, cert, key: []u8) -> ^Credential_Store {
 	credential, e := credential_create(cert, key, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	owner, se := credential_store_create({}, context.allocator)
-	assert(se.kind == .None)
-	assert(credential_store_replace(owner, &credential).kind == .None)
+	assert(se == nil)
+	assert(credential_store_replace(owner, &credential) == nil)
 	return owner
 }
 

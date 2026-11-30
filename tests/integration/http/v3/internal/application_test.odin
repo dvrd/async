@@ -103,19 +103,19 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		context.allocator,
 	)
 
-	if !testing.expect_value(t, ce, .None) {
+	if !testing.expect_value(t, ce, nil) {
 		return
 	}
 
 	store, se := tls.credential_store_create({}, context.allocator)
 
-	if !testing.expect_value(t, se.kind, .None) {
+	if !testing.expect_value(t, se, nil) {
 		tls.credential_destroy(&cred)
 		return
 	}; defer tls.credential_store_destroy(&store)
 	re := tls.credential_store_replace(store, &cred)
 
-	if !testing.expect_value(t, re.kind, .None) {
+	if !testing.expect_value(t, re, nil) {
 		tls.credential_destroy(&cred)
 		return
 	}

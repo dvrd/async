@@ -134,7 +134,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
 	assert(sync.atomic_load(&server.forgotten))
 	pins, pe := tls.credential_store_stats(store)
-	testing.expect_value(t, pe.kind, .None)
+	testing.expect_value(t, pe, nil)
 	testing.expect_value(t, pins.active_leases, 1)
 	second := pool_exchange_request(
 		&pool,
@@ -149,7 +149,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	c := pool.slots[0].client
 	testing.expect(t, c != nil && c.dead && !c.adopted && !c.have_socket && !c.qpack.ready)
 	pins, pe = tls.credential_store_stats(store)
-	testing.expect_value(t, pe.kind, .None)
+	testing.expect_value(t, pe, nil)
 	testing.expect_value(t, pins.active_leases, 0)
 	sync.atomic_store(&server.forget, false)
 	third := pool_exchange_request(

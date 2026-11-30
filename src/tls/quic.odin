@@ -1048,16 +1048,16 @@ quic_scope_identity :: proc(scope: Quic_Session_Scope) -> (identity: [32]u8, pre
 		lease = scope.identity_lease^
 	} else {
 		l, e := credential_store_acquire(scope.identity)
-		if e.kind != .None {
+		if e != nil {
 			return {}, true, false
 		}
 		lease = l
 		defer _ = credential_store_release(scope.identity, &lease)
 		f, fe := credential_store_fingerprint(scope.identity, lease)
-		return f, true, fe.kind == .None
+		return f, true, fe == nil
 	}
 	f, fe := credential_store_fingerprint(scope.identity, lease)
-	return f, true, fe.kind == .None
+	return f, true, fe == nil
 }
 
 @(private)

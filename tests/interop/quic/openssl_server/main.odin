@@ -141,19 +141,19 @@ load_credential :: proc(state: ^State) -> bool {
 	chain := #load("../../../testdata/credentials/rsa2048-valid.pem")
 	key := #load("../../../testdata/credentials/rsa2048.pem")
 	cred, ce := tls.credential_create(chain, key, {}, context.allocator)
-	if ce != .None {
+	if ce != nil {
 		state.reason = "credential"
 		return false
 	}
 	store, se := tls.credential_store_create({}, context.allocator)
-	if se.kind != .None {
+	if se != nil {
 		tls.credential_destroy(&cred)
 		state.reason = "credential store"
 		return false
 	}
 	state.store = store
 	re := tls.credential_store_replace(store, &cred)
-	if re.kind != .None {
+	if re != nil {
 		tls.credential_destroy(&cred)
 		state.reason = "credential publish"
 		return false

@@ -162,7 +162,7 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	roots := new(async.Root_Pool, allocator)
 	defer free(roots, allocator)
 	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
@@ -212,5 +212,5 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }

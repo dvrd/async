@@ -51,7 +51,7 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 		#load("../tests/testdata/credentials/rsa2048.pem"),
 		context.allocator,
 	)
-	testing.expectf(t, loaded.kind == .None, "credentials: %v", loaded)
+	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
 	p.store = store
 	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}).kind == .None)
 	testing.expect(t, start(&p.r).kind == .None)
@@ -116,7 +116,7 @@ h3_listener_ends_when_its_wait_fails :: proc(t: ^testing.T) {
 	shutdown(&p.r)
 	testing.expect(t, join(&p.r).kind == .None)
 	testing.expect(t, destroy(&p.r).kind == .None)
-	testing.expect(t, credential_store_destroy(store).kind == .None)
+	testing.expect(t, credential_store_destroy(store) == nil)
 }
 
 // h3_listener_cancel, the task's on_cancel, closes the listener at once and
@@ -132,7 +132,7 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 		#load("../tests/testdata/credentials/rsa2048.pem"),
 		context.allocator,
 	)
-	testing.expectf(t, loaded.kind == .None, "credentials: %v", loaded)
+	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
 	p.store = store
 	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}).kind == .None)
 	testing.expect(t, start(&p.r).kind == .None)
@@ -190,5 +190,5 @@ h3_listener_cancel_closes_and_destroy_frees :: proc(t: ^testing.T) {
 	shutdown(&p.r)
 	testing.expect(t, join(&p.r).kind == .None)
 	testing.expect(t, destroy(&p.r).kind == .None)
-	testing.expect(t, credential_store_destroy(store).kind == .None)
+	testing.expect(t, credential_store_destroy(store) == nil)
 }

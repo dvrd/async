@@ -123,14 +123,14 @@ credential_construction_owns_inputs_and_matches_key :: proc(t: ^testing.T) {
 		backing = context.allocator,
 	}
 	handle, error := credential_create(chain, key, {}, credential_test_audit_allocator(&a))
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect_value(t, credential_certificate_count(handle), 1)
 	der, de := credential_certificate_der(handle, 0)
-	assert(de == .None)
+	assert(de == nil)
 	expected: [32]u8
 	hash.hash_bytes_to_buffer(.SHA256, der, expected[:])
 	actual, fe := credential_fingerprint(handle)
-	testing.expect(t, fe == .None && actual == expected)
+	testing.expect(t, fe == nil && actual == expected)
 	for &b in chain {b = 0}
 	for &b in key {b = 0}
 	after, _ := credential_fingerprint(handle)
@@ -150,7 +150,7 @@ credential_construction_owns_inputs_and_matches_key :: proc(t: ^testing.T) {
 	testing.expect(t, handle == nil)
 	credential_test_audit_clean(t, &a)
 	pkcs1, e := credential_create(credential_test_fixture_cert, credential_test_fixture_pkcs1, {}, context.allocator)
-	testing.expect_value(t, e, .None)
+	testing.expect_value(t, e, nil)
 	credential_destroy(&pkcs1)
 }
 
@@ -160,7 +160,7 @@ credential_every_allocation_failure_erases_full_grants :: proc(t: ^testing.T) {
 		backing = context.allocator,
 	}
 	h, e := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {}, credential_test_audit_allocator(&baseline))
-	assert(e == .None)
+	assert(e == nil)
 	credential_destroy(&h)
 	credential_test_audit_clean(t, &baseline)
 	for mode in Credential_Test_Audit_Mode {
@@ -191,11 +191,11 @@ credential_storage_and_input_limits_are_independent :: proc(t: ^testing.T) {
 		backing = context.allocator,
 	}
 	h, e := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {}, credential_test_audit_allocator(&a))
-	assert(e == .None)
+	assert(e == nil)
 	peak := credential_storage_usage(h).peak_bytes
 	credential_destroy(&h)
 	exact, ee := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {max_storage_bytes = peak}, context.allocator)
-	testing.expect_value(t, ee, .None)
+	testing.expect_value(t, ee, nil)
 	credential_destroy(&exact)
 	below, be := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {max_storage_bytes = peak - 1}, context.allocator)
 	testing.expect(t, below == nil && be == .Storage_Limit)
@@ -208,14 +208,14 @@ credential_storage_and_input_limits_are_independent :: proc(t: ^testing.T) {
 			{max_storage_bytes = (4 << 20) + 1},
 		}) {
 		owner, error := credential_create(credential_test_fixture_cert, credential_test_fixture_key, limit, context.allocator)
-		testing.expect(t, owner == nil && error != .None)
+		testing.expect(t, owner == nil && error != nil)
 		credential_destroy(&owner)
 	}
 	builder: strings.Builder
 	defer strings.builder_destroy(&builder)
 	for _ in 0 ..< 16 {strings.write_string(&builder, string(credential_test_fixture_cert))}
 	full, full_error := credential_create(transmute([]u8)strings.to_string(builder), credential_test_fixture_key, {}, context.allocator)
-	testing.expect_value(t, full_error, .None)
+	testing.expect_value(t, full_error, nil)
 	testing.expect_value(t, credential_certificate_count(full), 16)
 	credential_destroy(&full)
 	strings.write_string(&builder, string(credential_test_fixture_cert))
@@ -228,7 +228,7 @@ credential_storage_and_input_limits_are_independent :: proc(t: ^testing.T) {
 credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.T) {
 	for c in ([]struct {
 			chain, key: []u8,
-			want:       Credential_Fault,
+			want:       Credential_Error,
 		} {
 			{credential_test_fixture_cert, #load("../../tests/testdata/credentials/rsa4096.pem"), .Key_Mismatch},
 			{
@@ -279,7 +279,7 @@ credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.
 		text := fmt.aprintf("%s%s", first, string(credential_test_fixture_key))
 		defer delete(text)
 		owner, error := credential_create(credential_test_fixture_cert, transmute([]u8)text, {}, context.allocator)
-		testing.expect(t, owner == nil && error != .None)
+		testing.expect(t, owner == nil && error != nil)
 		credential_destroy(&owner)
 	}
 	for first in ([]string {
@@ -292,7 +292,7 @@ credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.
 		text := fmt.aprintf("%s%s", first, string(credential_test_fixture_cert))
 		defer delete(text)
 		owner, error := credential_create(transmute([]u8)text, credential_test_fixture_key, {}, context.allocator)
-		testing.expect(t, owner == nil && error != .None)
+		testing.expect(t, owner == nil && error != nil)
 		credential_destroy(&owner)
 	}
 	crlf_chain, _ := strings.replace_all(string(credential_test_fixture_cert), "\n", "\r\n")
@@ -304,7 +304,7 @@ credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.
 	wrapped_key := fmt.aprintf(" \t\r\n%s \t\r\n", crlf_key)
 	defer delete(wrapped_key)
 	owner, error := credential_create(transmute([]u8)wrapped_chain, transmute([]u8)wrapped_key, {}, context.allocator)
-	testing.expect_value(t, error, .None)
+	testing.expect_value(t, error, nil)
 	credential_destroy(&owner)
 }
 
@@ -312,7 +312,7 @@ credential_malformed_wrong_and_unsupported_keys_fail_closed :: proc(t: ^testing.
 credential_leaf_policy_uses_explicit_inclusive_clock :: proc(t: ^testing.T) {
 	for item in ([]struct {
 			chain: []u8,
-			want:  Credential_Fault,
+			want:  Credential_Error,
 		} {
 			{credential_test_fixture_cert, .None},
 			{#load("../../tests/testdata/credentials/rsa2048-badku.pem"), .Key_Usage},
@@ -325,7 +325,7 @@ credential_leaf_policy_uses_explicit_inclusive_clock :: proc(t: ^testing.T) {
 			{#load("../../tests/testdata/credentials/rsa2048-any.pem"), .None},
 		}) {
 		h, e := credential_create(item.chain, credential_test_fixture_key, {}, context.allocator)
-		assert(e == .None)
+		assert(e == nil)
 		owner := cast(^Credential_Owner)h
 		leaf := &owner.certs[0]
 		testing.expect_value(t, credential_check_server_leaf(h, leaf.not_before), item.want)
@@ -339,7 +339,7 @@ credential_leaf_policy_uses_explicit_inclusive_clock :: proc(t: ^testing.T) {
 @(test)
 credential_signing_is_transactional_and_rejects_owned_aliases :: proc(t: ^testing.T) {
 	h, e := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	defer credential_destroy(&h)
 	digest: [32]u8
 	hash.hash_string_to_buffer(.SHA256, "credential fixture", digest[:])
@@ -358,7 +358,7 @@ credential_signing_is_transactional_and_rejects_owned_aliases :: proc(t: ^testin
 	_, owner_alias := credential_sign_digest_pss_sha256(h, digest, (cast([^]u8)owner)[:size_of(Credential_Owner)])
 	testing.expect_value(t, owner_alias, .Output_Aliases_Owner)
 	n, se := credential_sign_digest_pss_sha256(h, digest, out[:])
-	testing.expect(t, se == .None && n == 256)
+	testing.expect(t, se == nil && n == 256)
 	pub: rsa.Public_Key
 	assert(rsa.public_key_set_bytes(&pub, owner.certs[0].rsa_n, owner.certs[0].rsa_e))
 	testing.expect(t, rsa.verify_pss(&pub, .SHA256, 32, digest[:], out[:n], is_prehashed = true, mgf1_algo = .SHA256))
@@ -381,7 +381,7 @@ p256_credentials_formats_signatures_and_budgets :: proc(t: ^testing.T) {
 			backing = context.allocator,
 		}
 		h, e := credential_create(credential_test_ec_cert, transmute([]u8)input, {}, credential_test_audit_allocator(&a))
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		assert(h != nil)
 		testing.expect_value(t, credential_signature_scheme(h), .ECDSA_SECP256R1_SHA256)
 		owner := cast(^Credential_Owner)h
@@ -400,12 +400,12 @@ p256_credentials_formats_signatures_and_budgets :: proc(t: ^testing.T) {
 		for &b in out {b = 0xa5}
 		for _ in 0 ..< 8 {
 			n: int
-			se: Credential_Fault
+			se: Error
 			{
 				context.allocator = mem.panic_allocator()
 				n, se = credential_sign_sha256(h, .ECDSA_SECP256R1_SHA256, message, out[:])
 			}
-			testing.expect_value(t, se, .None)
+			testing.expect_value(t, se, nil)
 			testing.expect(t, n >= 8 && n <= 72)
 			pub: ecdsa.Public_Key
 			assert(ecdsa.public_key_set_bytes(&pub, .SECP256R1, owner.certs[0].ec_point))
@@ -461,7 +461,7 @@ p256_credentials_formats_signatures_and_budgets :: proc(t: ^testing.T) {
 			}
 		}
 		exact, xe := credential_create(credential_test_ec_cert, transmute([]u8)input, {max_storage_bytes = before.peak_bytes}, context.allocator)
-		testing.expect_value(t, xe, .None)
+		testing.expect_value(t, xe, nil)
 		credential_destroy(&exact)
 		limited, le := credential_create(
 			credential_test_ec_cert,
@@ -598,13 +598,13 @@ p256_key_import_scalar_point_profile_rejections :: proc(t: ^testing.T) {
 		}
 		owner: Credential_Owner
 		cause := credential_parse_ec_key(&owner, der, false)
-		testing.expect(t, cause != .None, fmt.tprintf("mode%d", mode))
+		testing.expect(t, cause != nil, fmt.tprintf("mode%d", mode))
 		// Full construction must also reject and erase all unpublished grants.
 		text, pe := pem.encode("EC PRIVATE KEY", der)
 		assert(pe == nil)
 		defer delete(text)
 		h, e := credential_create(credential_test_ec_cert, text, {}, credential_test_audit_allocator(&a))
-		testing.expect(t, h == nil && e != .None)
+		testing.expect(t, h == nil && e != nil)
 		credential_destroy(&h)
 		credential_test_audit_clean(t, &a)
 	}
@@ -623,7 +623,7 @@ p256_key_import_scalar_point_profile_rejections :: proc(t: ^testing.T) {
 			backing = context.allocator,
 		}
 		h, e := credential_create(c.cert, c.key, {}, credential_test_audit_allocator(&a))
-		testing.expect(t, h == nil && e != .None)
+		testing.expect(t, h == nil && e != nil)
 		credential_destroy(&h)
 		credential_test_audit_clean(t, &a)
 	}
@@ -631,7 +631,7 @@ p256_key_import_scalar_point_profile_rejections :: proc(t: ^testing.T) {
 	der := credential_test_ec_test_der(one[:], nil, CREDENTIAL_P256_OID)
 	defer delete(der)
 	owner: Credential_Owner
-	testing.expect_value(t, credential_parse_ec_key(&owner, der, false), .None)
+	testing.expect_value(t, credential_parse_ec_key(&owner, der, false), nil)
 }
 
 credential_test_append_copy :: proc(input: []u8, b: u8) -> []u8 {
@@ -644,12 +644,12 @@ credential_test_append_copy :: proc(input: []u8, b: u8) -> []u8 {
 @(test)
 rsa_typed_message_signing_matches_legacy_digest_contract :: proc(t: ^testing.T) {
 	h, e := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	defer credential_destroy(&h)
 	testing.expect_value(t, credential_signature_scheme(h), .RSA_PSS_RSAE_SHA256)
 	out: [512]u8
 	n, se := credential_sign_sha256(h, .RSA_PSS_RSAE_SHA256, []u8{1, 2, 3}, out[:])
-	testing.expect_value(t, se, .None)
+	testing.expect_value(t, se, nil)
 	// Existing RSA verification hashes the message once, not twice.
 	digest: [32]u8
 	hash.hash_bytes_to_buffer(.SHA256, []u8{1, 2, 3}, digest[:])
@@ -662,7 +662,7 @@ rsa_typed_message_signing_matches_legacy_digest_contract :: proc(t: ^testing.T) 
 	{
 		context.allocator = mem.panic_allocator()
 		_, sign_error := credential_sign_sha256(h, .RSA_PSS_RSAE_SHA256, []u8{1, 2, 3}, out[:])
-		testing.expect_value(t, sign_error, .None)
+		testing.expect_value(t, sign_error, nil)
 	}
 }
 
@@ -737,10 +737,10 @@ p256_pkcs8_outer_inner_policy_and_exact_der :: proc(t: ^testing.T) {
 		}
 		h, ce := credential_create(credential_test_ec_cert, text, {}, credential_test_audit_allocator(&a))
 		if mode == 0 {
-			testing.expect_value(t, ce, .None)
+			testing.expect_value(t, ce, nil)
 			testing.expect(t, h != nil)
 		} else {
-			testing.expect(t, h == nil && ce != .None, fmt.tprintf("pkcs8 mode%d", mode))
+			testing.expect(t, h == nil && ce != nil, fmt.tprintf("pkcs8 mode%d", mode))
 		}
 		credential_destroy(&h)
 		credential_test_audit_clean(t, &a)
@@ -774,18 +774,18 @@ pss_certificate_parameters_are_immutable_bounded_metadata :: proc(t: ^testing.T)
 			backing = context.allocator,
 		}
 		h, e := credential_create(c.chain, credential_test_fixture_key, {}, credential_test_audit_allocator(&a))
-		testing.expect_value(t, e, .None)
+		testing.expect_value(t, e, nil)
 		assert(h != nil)
 		before := credential_storage_usage(h)
 		p, pe := credential_certificate_pss_parameters(h, 0)
-		testing.expect_value(t, pe, .None)
+		testing.expect_value(t, pe, nil)
 		testing.expect_value(t, p, c.parameters)
 		// Returned fields are values, never a view into the immutable owner.
 		p.salt_length = 0
 		again, _ := credential_certificate_pss_parameters(h, 0)
 		testing.expect_value(t, again, c.parameters)
 		root, re := credential_certificate_pss_parameters(h, 1)
-		testing.expect_value(t, re, .None)
+		testing.expect_value(t, re, nil)
 		testing.expect_value(t, root, Credential_Certificate_PSS_Parameters{.SHA256, .SHA256, 32})
 		_, invalid := credential_certificate_pss_parameters(h, 2)
 		testing.expect_value(t, invalid, .Invalid_Index)
@@ -810,7 +810,7 @@ pss_certificate_parameters_are_immutable_bounded_metadata :: proc(t: ^testing.T)
 	_, nil_error := credential_certificate_pss_parameters(nil, 0)
 	testing.expect_value(t, nil_error, .Invalid_Handle)
 	h, e := credential_create(credential_test_fixture_cert, credential_test_fixture_key, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	defer credential_destroy(&h)
 	_, wrong := credential_certificate_pss_parameters(h, 0)
 	testing.expect_value(t, wrong, .Unsupported_Signature_Scheme)

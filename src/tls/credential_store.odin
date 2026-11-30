@@ -15,25 +15,20 @@ Credential_Store_Config :: struct {
 
 CREDENTIAL_STORE_DEFAULT_CONFIG :: Credential_Store_Config{4, 1024, 16 << 20}
 
-Credential_Error_Kind :: enum {
+// What the store itself refuses. A credential's own error (Credential_Error)
+// and a failed allocation (runtime.Allocator_Error) are other variants of
+// Error, which the store's procedures return.
+Credential_Store_Error :: enum {
 	None,
 	Invalid_Config,
 	Invalid_Input,
 	Invalid_Store,
 	Invalid_Lease,
-	Allocation_Failed,
 	Closed,
 	Empty,
 	Busy,
 	Capacity,
 	Identity_Exhausted,
-	Credential_Failed,
-}
-
-Credential_Error :: struct {
-	kind:       Credential_Error_Kind,
-	credential: Credential_Fault,
-	allocation: mem.Allocator_Error,
 }
 
 // An owning value. Do not copy, forge or release it while its borrows/signers
@@ -159,14 +154,14 @@ credential_store_allocate :: proc(allocator: mem.Allocator, size, alignment: int
 
 // Allocates all store metadata up front. This does not load files, parse a key,
 // choose a clock/policy or take ownership of any credential.
-credential_store_create :: proc(config: Credential_Store_Config, allocator: mem.Allocator) -> (^Credential_Store, Credential_Error) {
+credential_store_create :: proc(config: Credential_Store_Config, allocator: mem.Allocator) -> (^Credential_Store, Error) {
 	normalized, valid := credential_store_normalize(config)
 	if !valid || allocator.procedure == nil {
-		return nil, {kind = .Invalid_Config}
+		return nil, Credential_Store_Error.Invalid_Config
 	}
 	storage, allocation := credential_store_allocate(allocator, size_of(Credential_Store_Owner), align_of(Credential_Store_Owner))
 	if allocation != nil {
-		return nil, {kind = .Allocation_Failed, allocation = allocation}
+		return nil, allocation
 	}
 	owner := cast(^Credential_Store_Owner)raw_data(storage)
 	owner.allocator = allocator
@@ -184,18 +179,18 @@ credential_store_create :: proc(config: Credential_Store_Config, allocator: mem.
 		align_of(Credential_Store_Generation),
 	)
 	if ge != nil {
-		return nil, {kind = .Allocation_Failed, allocation = ge}
+		return nil, ge
 	}
 	owner.generations = mem.slice_data_cast([]Credential_Store_Generation, generation_storage)
 	lease_storage, le := credential_store_allocate(allocator, normalized.max_leases * size_of(Credential_Lease_Record), align_of(Credential_Lease_Record))
 	if le != nil {
-		return nil, {kind = .Allocation_Failed, allocation = le}
+		return nil, le
 	}
 	owner.leases = mem.slice_data_cast([]Credential_Lease_Record, lease_storage)
 	for &record, index in owner.leases {record.index = index + 1 if index + 1 < len(owner.leases) else -1}
 	epoch, available := credential_store_next_identity(&_next_credential_store_epoch)
 	if !available {
-		return nil, {kind = .Identity_Exhausted}
+		return nil, .Identity_Exhausted
 	}
 	owner.epoch = epoch
 	owner.metadata_bytes = size_of(Credential_Store_Owner) + len(generation_storage) + len(lease_storage)
@@ -203,9 +198,9 @@ credential_store_create :: proc(config: Credential_Store_Config, allocator: mem.
 	return cast(^Credential_Store)owner, {}
 }
 
-credential_store_stats :: proc(store: ^Credential_Store) -> (Credential_Store_Stats, Credential_Error) {
+credential_store_stats :: proc(store: ^Credential_Store) -> (Credential_Store_Stats, Error) {
 	if store == nil {
-		return {}, {kind = .Invalid_Store}
+		return {}, .Invalid_Store
 	}
 	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
@@ -255,12 +250,12 @@ credential_store_finish_destroy :: proc(owner: ^Credential_Store_Owner, index: i
 
 // Consumes candidate only on success. Existing current/retired owners and the
 // incoming candidate must fit simultaneously, including any in-flight destroys.
-credential_store_replace :: proc(store: ^Credential_Store, candidate: ^^Credential) -> Credential_Error {
+credential_store_replace :: proc(store: ^Credential_Store, candidate: ^^Credential) -> Error {
 	if store == nil {
-		return {kind = .Invalid_Store}
+		return .Invalid_Store
 	}
 	if candidate == nil || candidate^ == nil {
-		return {kind = .Invalid_Input}
+		return Credential_Store_Error.Invalid_Input
 	}
 	owner := cast(^Credential_Store_Owner)store
 	incoming := candidate^
@@ -268,13 +263,13 @@ credential_store_replace :: proc(store: ^Credential_Store, candidate: ^^Credenti
 	sync.mutex_lock(&owner.mutex)
 	if owner.closed {
 		sync.mutex_unlock(&owner.mutex)
-		return {kind = .Closed}
+		return Credential_Store_Error.Closed
 	}
 	slot := -1
 	for generation, index in owner.generations {
 		if generation.state != .Free && generation.owner == incoming {
 			sync.mutex_unlock(&owner.mutex)
-			return {kind = .Invalid_Input}
+			return Credential_Store_Error.Invalid_Input
 		}
 		if generation.state == .Free && slot < 0 {
 			slot = index
@@ -282,12 +277,12 @@ credential_store_replace :: proc(store: ^Credential_Store, candidate: ^^Credenti
 	}
 	if slot < 0 || usage.retained_bytes > owner.config.max_retained_bytes - owner.retained_bytes {
 		sync.mutex_unlock(&owner.mutex)
-		return {kind = .Capacity}
+		return .Capacity
 	}
 	identity, available := credential_store_next_local_identity(&owner.next_generation)
 	if !available {
 		sync.mutex_unlock(&owner.mutex)
-		return {kind = .Identity_Exhausted}
+		return .Identity_Exhausted
 	}
 	prior := owner.current
 	owner.generations[slot] = {
@@ -316,26 +311,26 @@ credential_store_replace :: proc(store: ^Credential_Store, candidate: ^^Credenti
 	return {}
 }
 
-credential_store_acquire :: proc(store: ^Credential_Store) -> (Credential_Lease, Credential_Error) {
+credential_store_acquire :: proc(store: ^Credential_Store) -> (Credential_Lease, Error) {
 	if store == nil {
-		return {}, {kind = .Invalid_Store}
+		return {}, .Invalid_Store
 	}
 	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
 	defer sync.mutex_unlock(&owner.mutex)
 	if owner.closed {
-		return {}, {kind = .Closed}
+		return {}, Credential_Store_Error.Closed
 	}
 	if owner.current < 0 {
-		return {}, {kind = .Empty}
+		return {}, Credential_Store_Error.Empty
 	}
 	slot := owner.free_lease
 	if slot < 0 {
-		return {}, {kind = .Capacity}
+		return {}, .Capacity
 	}
 	identity, available := credential_store_next_local_identity(&owner.next_lease)
 	if !available {
-		return {}, {kind = .Identity_Exhausted}
+		return {}, .Identity_Exhausted
 	}
 	owner.free_lease = owner.leases[slot].index
 	generation := &owner.generations[owner.current]
@@ -351,37 +346,37 @@ credential_store_acquire :: proc(store: ^Credential_Store) -> (Credential_Lease,
 }
 
 @(private)
-credential_store_lookup_lease :: proc(owner: ^Credential_Store_Owner, lease: Credential_Lease) -> (int, Credential_Error) {
+credential_store_lookup_lease :: proc(owner: ^Credential_Store_Owner, lease: Credential_Lease) -> (int, Error) {
 	if lease._epoch != owner.epoch || lease._id == 0 || lease._slot < 0 || lease._slot >= len(owner.leases) {
-		return -1, {kind = .Invalid_Lease}
+		return -1, .Invalid_Lease
 	}
 	record := owner.leases[lease._slot]
 	if !record.active || record.id != lease._id || record.generation != lease._generation {
-		return -1, {kind = .Invalid_Lease}
+		return -1, .Invalid_Lease
 	}
 	generation := &owner.generations[record.index]
 	if generation.id != lease._generation || (generation.state != .Current && generation.state != .Retired) {
-		return -1, {kind = .Invalid_Lease}
+		return -1, .Invalid_Lease
 	}
 	return record.index, {}
 }
 
 // Failure preserves the input lease (e.g. retry on its correct store). Success
 // clears it before any destruction callback; an already cleared lease is a no-op.
-credential_store_release :: proc(store: ^Credential_Store, lease: ^Credential_Lease) -> Credential_Error {
+credential_store_release :: proc(store: ^Credential_Store, lease: ^Credential_Lease) -> Error {
 	if lease == nil {
-		return {kind = .Invalid_Input}
+		return Credential_Store_Error.Invalid_Input
 	}
 	if lease^ == (Credential_Lease{}) {
 		return {}
 	}
 	if store == nil {
-		return {kind = .Invalid_Store}
+		return .Invalid_Store
 	}
 	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
 	index, error := credential_store_lookup_lease(owner, lease^)
-	if error.kind != .None {
+	if error != nil {
 		sync.mutex_unlock(&owner.mutex)
 		return error
 	}
@@ -407,9 +402,9 @@ credential_store_release :: proc(store: ^Credential_Store, lease: ^Credential_Le
 
 // Stop publication/admission. Existing leases remain usable until release.
 // Closing is idempotent and may race ordinary lease operations.
-credential_store_close :: proc(store: ^Credential_Store) -> Credential_Error {
+credential_store_close :: proc(store: ^Credential_Store) -> Error {
 	if store == nil {
-		return {kind = .Invalid_Store}
+		return .Invalid_Store
 	}
 	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
@@ -440,9 +435,9 @@ credential_store_close :: proc(store: ^Credential_Store) -> Credential_Error {
 
 // Host must quiesce API calls before destruction. Busy preserves the store and
 // its open/closed state. credential_store_close is a separate explicit admission decision.
-credential_store_destroy :: proc(store: ^^Credential_Store) -> Credential_Error {
+credential_store_destroy :: proc(store: ^^Credential_Store) -> Error {
 	if store == nil {
-		return {kind = .Invalid_Input}
+		return Credential_Store_Error.Invalid_Input
 	}
 	if store^ == nil {
 		return {}
@@ -452,9 +447,9 @@ credential_store_destroy :: proc(store: ^^Credential_Store) -> Credential_Error 
 	busy := owner.lease_count > 0 || owner.destroying_count > 0
 	sync.mutex_unlock(&owner.mutex)
 	if busy {
-		return {kind = .Busy}
+		return .Busy
 	}
-	if error := credential_store_close(store^); error.kind != .None {
+	if error := credential_store_close(store^); error != nil {
 		return error
 	}
 	assert(owner.generation_count == 0)
@@ -471,71 +466,71 @@ credential_store_destroy :: proc(store: ^^Credential_Store) -> Credential_Error 
 // Internal borrow only: caller keeps this owning lease live through the entire
 // forwarded call and every returned DER borrow. No owning pointer is published.
 @(private)
-credential_store_borrow :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (^Credential, Credential_Error) {
+credential_store_borrow :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (^Credential, Error) {
 	if store == nil {
-		return nil, {kind = .Invalid_Store}
+		return nil, .Invalid_Store
 	}
 	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
 	defer sync.mutex_unlock(&owner.mutex)
 	index, error := credential_store_lookup_lease(owner, lease)
-	if error.kind != .None {
+	if error != nil {
 		return nil, error
 	}
 	return owner.generations[index].owner, {}
 }
 
-credential_store_certificate_count :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (int, Credential_Error) {
+credential_store_certificate_count :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (int, Error) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return 0, error
 	}
 	return credential_certificate_count(credential), {}
 }
 
-credential_store_certificate_der :: proc(store: ^Credential_Store, lease: Credential_Lease, index: int) -> ([]u8, Credential_Error) {
+credential_store_certificate_der :: proc(store: ^Credential_Store, lease: Credential_Lease, index: int) -> ([]u8, Error) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return nil, error
 	}
 	data, cause := credential_certificate_der(credential, index)
-	return data, Credential_Error{} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return data, cause
 }
 
-credential_store_fingerprint :: proc(store: ^Credential_Store, lease: Credential_Lease) -> ([32]u8, Credential_Error) {
+credential_store_fingerprint :: proc(store: ^Credential_Store, lease: Credential_Lease) -> ([32]u8, Error) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 	digest, cause := credential_fingerprint(credential)
-	return digest, Credential_Error{} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return digest, cause
 }
 
-credential_store_check_server_leaf :: proc(store: ^Credential_Store, lease: Credential_Lease, now: time.Time) -> Credential_Error {
+credential_store_check_server_leaf :: proc(store: ^Credential_Store, lease: Credential_Lease, now: time.Time) -> Error {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	cause := credential_check_server_leaf(credential, now)
-	return {} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return cause
 }
 
-credential_store_check_client_leaf :: proc(store: ^Credential_Store, lease: Credential_Lease, now: time.Time) -> Credential_Error {
+credential_store_check_client_leaf :: proc(store: ^Credential_Store, lease: Credential_Lease, now: time.Time) -> Error {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	cause := credential_check_client_leaf(credential, now)
-	return {} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return cause
 }
 
-credential_store_sign_digest_pss_sha256 :: proc(store: ^Credential_Store, lease: Credential_Lease, digest: [32]u8, out: []u8) -> (int, Credential_Error) {
+credential_store_sign_digest_pss_sha256 :: proc(store: ^Credential_Store, lease: Credential_Lease, digest: [32]u8, out: []u8) -> (int, Error) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return 0, error
 	}
 	n, cause := credential_sign_digest_pss_sha256(credential, digest, out)
-	return n, Credential_Error{} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return n, cause
 }
 
 credential_store_certificate_algorithms :: proc(
@@ -544,20 +539,20 @@ credential_store_certificate_algorithms :: proc(
 	index: int,
 ) -> (
 	Credential_Certificate_Algorithms,
-	Credential_Error,
+	Error,
 ) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 	metadata, cause := credential_certificate_algorithms(credential, index)
-	return metadata, Credential_Error{} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return metadata, cause
 }
 
 // Scheme identity and signing are valid only while this owning lease is live.
-credential_store_signature_scheme :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (Credential_Signature_Scheme, Credential_Error) {
+credential_store_signature_scheme :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (Credential_Signature_Scheme, Error) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return .None, error
 	}
 	return credential_signature_scheme(credential), {}
@@ -570,14 +565,14 @@ credential_store_sign_sha256 :: proc(
 	message, out: []u8,
 ) -> (
 	int,
-	Credential_Error,
+	Error,
 ) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return 0, error
 	}
 	n, cause := credential_sign_sha256(credential, scheme, message, out)
-	return n, Credential_Error{} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return n, cause
 }
 
 credential_store_certificate_pss_parameters :: proc(
@@ -586,12 +581,12 @@ credential_store_certificate_pss_parameters :: proc(
 	index: int,
 ) -> (
 	Credential_Certificate_PSS_Parameters,
-	Credential_Error,
+	Error,
 ) {
 	credential, error := credential_store_borrow(store, lease)
-	if error.kind != .None {
+	if error != nil {
 		return {}, error
 	}
 	metadata, cause := credential_certificate_pss_parameters(credential, index)
-	return metadata, Credential_Error{} if cause == .None else Credential_Error{kind = .Credential_Failed, credential = cause}
+	return metadata, cause
 }

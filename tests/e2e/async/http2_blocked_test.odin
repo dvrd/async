@@ -127,7 +127,7 @@ h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 	}
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	alpn := []string{async.ALPN_H2}
 	tls := async.Accept_TLS_Config {
 		store = store,
@@ -166,5 +166,5 @@ h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
 }

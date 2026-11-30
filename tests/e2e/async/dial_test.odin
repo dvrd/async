@@ -88,7 +88,7 @@ dial_tls_to_accept :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	roots := new(async.Root_Pool, allocator)
 	defer free(roots, allocator)
 	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
@@ -133,7 +133,7 @@ dial_tls_to_accept :: proc(t: ^testing.T) {
 	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }
 
 // address_public_only refuses 127.0.0.1 after resolution and before any
@@ -219,7 +219,7 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	// Roots of another CA: the server's chain does not lead to them.
 	roots := new(async.Root_Pool, allocator)
 	defer free(roots, allocator)
@@ -254,7 +254,7 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	testing.expect(t, client.quiescent_at_done)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }
 
 // Dial_TLS.roots = nil means the platform's roots, as documented: the dial
@@ -266,7 +266,7 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	r: async.Runtime
 	new_runtime(&r)
 	listener, port := loopback_listener()
@@ -301,5 +301,5 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 	testing.expect(t, client.quiescent_at_done)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }

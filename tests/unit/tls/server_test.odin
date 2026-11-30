@@ -1976,10 +1976,10 @@ flight_test_store :: proc(t: ^testing.T, large := false, repeat := 1) -> ^Creden
 	defer delete(chain)
 	for i in 0 ..< repeat {copy(chain[i * len(cert):], cert)}
 	c, e := credential_create(chain, key, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	store, se := credential_store_create({}, context.allocator)
-	assert(se.kind == .None)
-	assert(credential_store_replace(store, &c).kind == .None)
+	assert(se == nil)
+	assert(credential_store_replace(store, &c) == nil)
 	return store
 }
 
@@ -2113,7 +2113,7 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 			// chunk/signature still succeeds under the same live lease. The
 			// lease is returned once the flight is done and Finished is awaited.
 			if events == 0 {
-				testing.expect_value(t, credential_store_close(store).kind, .None)
+				testing.expect_value(t, credential_store_close(store), nil)
 			}
 			stats, _ := credential_store_stats(store)
 			testing.expect_value(t, stats.active_leases, 0 if o._phase == .Await_Client_Finished else 1)
@@ -2313,7 +2313,7 @@ server_flight_rejects_zero_share_and_signing_failure :: proc(t: ^testing.T) {
 			}
 			// Simulate a lost lease at the signing boundary (internal fault
 			// injection only). It must terminate without bytes or success.
-			assert(credential_store_release(store, &o._flight.lease).kind == .None)
+			assert(credential_store_release(store, &o._flight.lease) == nil)
 		}
 		event, _ := engine_server_handshake_peek(&o)
 		testing.expect_value(t, event.kind, .Fatal)
@@ -2553,7 +2553,7 @@ server_finished_binds_the_credential_generation_without_holding_it :: proc(t: ^t
 		testing.expect_value(t, ss.active_leases, 0)
 		// The signed flight no longer pins the generation: host retirement
 		// frees it while the handshake awaits the client's Finished.
-		testing.expect_value(t, credential_store_close(store).kind, .None)
+		testing.expect_value(t, credential_store_close(store), nil)
 		ss, _ = credential_store_stats(store)
 		testing.expect_value(t, ss.generations, 0)
 		if mode < 2 {
@@ -2588,10 +2588,10 @@ server_handshake_returns_the_lease_before_client_finished :: proc(t: ^testing.T)
 	cert := #load("../../tests/testdata/credentials/rsa2048-valid.pem")
 	key := #load("../../tests/testdata/credentials/rsa2048.pem")
 	c, ce := credential_create(cert, key, {}, context.allocator)
-	assert(ce == .None)
+	assert(ce == nil)
 	store, se := credential_store_create({max_leases = 1}, context.allocator)
-	assert(se.kind == .None)
-	assert(credential_store_replace(store, &c).kind == .None)
+	assert(se == nil)
+	assert(credential_store_replace(store, &c) == nil)
 	a1 := Owner_Test_Audit {
 		backing = context.allocator,
 	}
@@ -2779,7 +2779,7 @@ server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 				#load("../../tests/testdata/mtls/server-key.pem"),
 				{},
 				context.allocator,
-			); assert(ce == .None); assert(credential_store_replace(identity, &replacement).kind == .None)
+			); assert(ce == nil); assert(credential_store_replace(identity, &replacement) == nil)
 		}
 		roots: Root_Pool
 		defer root_pool_destroy(&roots)
@@ -2828,11 +2828,11 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 				#load("../../tests/testdata/credentials/p256.pem"),
 				{},
 				context.allocator,
-			); assert(e == .None)
-			var_error: Credential_Error
+			); assert(e == nil)
+			var_error: Error
 			store, var_error = credential_store_create({}, context.allocator)
-			assert(var_error.kind == .None)
-			assert(credential_store_replace(store, &c).kind == .None)
+			assert(var_error == nil)
+			assert(credential_store_replace(store, &c) == nil)
 		}
 		defer credential_store_destroy(&store)
 		share := hello_test_share()
@@ -2908,16 +2908,16 @@ server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
 			chain = #load("../../tests/testdata/credentials/pss-wrong-issuer-chain.pem")
 		}
 		credential, ce := credential_create(chain, key, {}, context.allocator)
-		testing.expect_value(t, ce, .None)
+		testing.expect_value(t, ce, nil)
 		assert(credential != nil)
 		defer credential_destroy(&credential)
 		metadata, me := credential_certificate_algorithms(credential, 0)
-		testing.expect_value(t, me, .None)
+		testing.expect_value(t, me, nil)
 		testing.expect_value(t, metadata.signature, .RSA_PSS)
 		store, se := credential_store_create({}, context.allocator)
-		assert(se.kind == .None)
+		assert(se == nil)
 		defer credential_store_destroy(&store)
-		assert(credential_store_replace(store, &credential).kind == .None)
+		assert(credential_store_replace(store, &credential) == nil)
 		share := hello_test_share()
 		base := hello_test_extensions(share[:])
 		base[2].data = []u8{0, 4, 8, 4, 4, 3}
@@ -2957,7 +2957,7 @@ server_flight_signing_cost :: proc(t: ^testing.T) {
 	for large in ([]bool{false, true}) {
 		store := flight_test_store(t, large)
 		lease, e := credential_store_acquire(store)
-		assert(e.kind == .None)
+		assert(e == nil)
 		before, after: posix.rusage
 		assert(posix.getrusage(.SELF, &before) == {})
 		started := time.tick_now()
@@ -2969,7 +2969,7 @@ server_flight_signing_cost :: proc(t: ^testing.T) {
 			context.allocator = mem.panic_allocator()
 			n, se := credential_store_sign_digest_pss_sha256(store, lease, digest, output[:])
 			context.allocator = prior
-			testing.expect(t, se.kind == .None && n == (512 if large else 256))
+			testing.expect(t, se == nil && n == (512 if large else 256))
 		}
 		elapsed := time.tick_since(started)
 		assert(posix.getrusage(.SELF, &after) == {})
@@ -2986,7 +2986,7 @@ server_flight_signing_cost :: proc(t: ^testing.T) {
 			system,
 			elapsed,
 		)
-		assert(credential_store_release(store, &lease).kind == .None)
-		assert(credential_store_destroy(&store).kind == .None)
+		assert(credential_store_release(store, &lease) == nil)
+		assert(credential_store_destroy(&store) == nil)
 	}
 }

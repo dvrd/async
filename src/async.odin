@@ -153,6 +153,7 @@ root_pool_destroy :: tls_api.root_pool_destroy
 // credential store (tls/credential_store.odin)
 Credential_Store :: tls_api.Credential_Store
 Credential_Error :: tls_api.Credential_Error
+Credential_Store_Error :: tls_api.Credential_Store_Error
 
 // ---- budget (shared:async/budget) ----
 // The helpers built on budgets, owned chunks, signals and the offload pool are

@@ -512,7 +512,7 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	roots := new(async.Root_Pool, allocator)
 	defer free(roots, allocator)
 	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
@@ -557,7 +557,7 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.credential_store_destroy(store) == nil)
 }
 
 // The same over TCP, where each call is one sendmsg of up to WRITE_PARTS_MAX

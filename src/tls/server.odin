@@ -1561,12 +1561,12 @@ engine_server_handshake_start_flight :: proc(
 		}
 	}
 	lease, error := credential_store_acquire(store)
-	if error.kind != .None {
+	if error != nil {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
 	}
 	owner._flight.store, owner._flight.lease = store, lease
-	if credential_store_check_server_leaf(store, lease, now).kind != .None {
+	if credential_store_check_server_leaf(store, lease, now) != nil {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
 	}
@@ -1579,7 +1579,7 @@ engine_server_handshake_start_flight :: proc(
 		return .None
 	}
 	scheme, se := credential_store_signature_scheme(store, lease)
-	if se.kind != .None || scheme == .None {
+	if se != nil || scheme == .None {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
 	}
@@ -1593,7 +1593,7 @@ engine_server_handshake_start_flight :: proc(
 		offers = owner._hello.signature_algorithms
 	}
 	count, ce := credential_store_certificate_count(store, lease)
-	if ce.kind != .None || count < 1 || count > 16 {
+	if ce != nil || count < 1 || count > 16 {
 		server_handshake_fail(owner, .Credential_Failed)
 		return .Credential_Failed
 	}
@@ -1601,7 +1601,7 @@ engine_server_handshake_start_flight :: proc(
 	for index in 0 ..< count {
 		der, de := credential_store_certificate_der(store, lease, index)
 		metadata, me := credential_store_certificate_algorithms(store, lease, index)
-		if de.kind != .None || me.kind != .None {
+		if de != nil || me != nil {
 			server_handshake_fail(owner, .Credential_Failed)
 			return .Credential_Failed
 		}
@@ -1612,7 +1612,7 @@ engine_server_handshake_start_flight :: proc(
 		if metadata.signature == .ECDSA_SHA256 || metadata.signature == .RSA_PSS {
 			issuer_index := min(index + 1, count - 1)
 			issuer, ie := credential_store_certificate_algorithms(store, lease, issuer_index)
-			if ie.kind != .None {
+			if ie != nil {
 				server_handshake_fail(owner, .Credential_Failed)
 				return .Credential_Failed
 			}
@@ -1623,7 +1623,7 @@ engine_server_handshake_start_flight :: proc(
 				}
 			} else {
 				parameters, pe := credential_store_certificate_pss_parameters(store, lease, index)
-				if pe.kind != .None {
+				if pe != nil {
 					server_handshake_fail(owner, .Credential_Failed)
 					return .Credential_Failed
 				}
@@ -1777,7 +1777,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&header), len(header)))
 	case .Certificate_Entry:
 		der, e := credential_store_certificate_der(f.store, f.lease, f.index)
-		if e.kind != .None {
+		if e != nil {
 			return .Credential_Failed
 		}
 		header: [3]u8
@@ -1787,7 +1787,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&header), len(header)))
 	case .Certificate_DER:
 		der, e := credential_store_certificate_der(f.store, f.lease, f.index)
-		if e.kind != .None {
+		if e != nil {
 			return .Credential_Failed
 		}
 		end := min(len(der), f.offset + SERVER_HANDSHAKE_OUTPUT_CAP)
@@ -1813,11 +1813,11 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Server_Handshake_Error {
 		// Hello views/selection were erased after ServerHello. The live lease
 		// identifies the same admitted generation even after store rotation.
 		scheme, se := credential_store_signature_scheme(f.store, f.lease)
-		if se.kind != .None {
+		if se != nil {
 			return .Signing_Failed
 		}
 		n, e := credential_store_sign_sha256(f.store, f.lease, scheme, signed, wire[8:])
-		if e.kind != .None {
+		if e != nil {
 			return .Signing_Failed
 		}
 		wire[0] = 15
@@ -2447,12 +2447,12 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> S
 	state.claims.policy = server_resumption_policy(owner)
 	state.claims.policy_epoch = config.policy_epoch
 	fingerprint, fe := credential_store_fingerprint(owner._flight.store, owner._flight.lease)
-	if fe.kind != .None {
+	if fe != nil {
 		return .Credential_Failed
 	}
 	state.claims.credential = fingerprint
 	generation, ge := credential_lease_generation(owner._flight.store, owner._flight.lease)
-	if ge.kind != .None {
+	if ge != nil {
 		return .Credential_Failed
 	}
 	state.claims.generation = generation

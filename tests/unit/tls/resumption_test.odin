@@ -958,7 +958,7 @@ mutual_tls_rejects_cross_store_pins_and_anonymous_resumption_cache :: proc(t: ^t
 	other := mtls_store(t, #load("../../tests/testdata/mtls/client.pem"), #load("../../tests/testdata/mtls/client-key.pem"))
 	defer credential_store_destroy(&other)
 	lease, e := credential_store_acquire(owner)
-	assert(e.kind == .None)
+	assert(e == nil)
 	defer _ = credential_store_release(owner, &lease)
 	testing.expect_value(t, engine_config_validate({client_credential_lease = &lease}), .Invalid_Client_Credentials)
 	testing.expect_value(

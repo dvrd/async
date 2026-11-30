@@ -881,6 +881,30 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 			return {kind = .Peer_Closed, network_cause = net.Connection_Error.Peer_Closed}
 		}
 		return protocol_failed()
+	case tls_api.Credential_Error:
+		// The caller's certificate chain or key (as General_Error's
+		// .Credential_Failed), unless memory ran out while loading it.
+		if cause == .None {
+			return {}
+		}
+		if cause == .Allocation_Failed {
+			return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		}
+		return {kind = .Invalid_Config}
+	case tls_api.Credential_Store_Error:
+		switch cause {
+		case .None:
+			return {}
+		case .Invalid_Config, .Invalid_Input, .Invalid_Store, .Invalid_Lease, .Empty:
+			return {kind = .Invalid_Config}
+		case .Closed:
+			return {kind = .Closed}
+		case .Busy:
+			return {kind = .Wrong_Phase}
+		case .Capacity, .Identity_Exhausted:
+			return {kind = .Capacity}
+		}
+		return {kind = .Invalid_Config}
 	}
 
 	return protocol_failed()

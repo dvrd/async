@@ -2760,17 +2760,17 @@ client_authentication_flight :: proc(
 			lease = identity_lease^
 		} else {
 			l, e := credential_store_acquire(store)
-			if e.kind != .None {
+			if e != nil {
 				return nil, {kind = .Authentication_Failed}
 			}
 			lease = l
 			leased = true
 		}
-		if credential_store_check_client_leaf(store, lease, time.now()).kind != .None {
+		if credential_store_check_client_leaf(store, lease, time.now()) != nil {
 			return nil, {kind = .Authentication_Failed, authentication = {kind = .Invalid_Certificate_Usage}}
 		}
 		selected, se := credential_store_signature_scheme(store, lease)
-		if se.kind != .None {
+		if se != nil {
 			return nil, {kind = .Authentication_Failed}
 		}
 		for offered in schemes {
@@ -2781,13 +2781,13 @@ client_authentication_flight :: proc(
 		}
 		if scheme != 0 {
 			n, e := credential_store_certificate_count(store, lease)
-			if e.kind != .None {
+			if e != nil {
 				return nil, {kind = .Authentication_Failed}
 			}
 			count = n
 			for i in 0 ..< count {
 				der, der_error := credential_store_certificate_der(store, lease, i)
-				if der_error.kind != .None || len(der) > MAX_CERTIFICATE_MESSAGE_SIZE - total - 5 {
+				if der_error != nil || len(der) > MAX_CERTIFICATE_MESSAGE_SIZE - total - 5 {
 					return nil, {kind = .Server_Flight_Oversized}
 				}
 				total += 5 + len(der)
@@ -2816,7 +2816,7 @@ client_authentication_flight :: proc(
 	at := head
 	for i in 0 ..< count {
 		der, e := credential_store_certificate_der(store, lease, i)
-		if e.kind != .None {
+		if e != nil {
 			return nil, {kind = .Authentication_Failed}
 		}
 		server_flight_put24(flight[at:at + 3], len(der))
@@ -2831,7 +2831,7 @@ client_authentication_flight :: proc(
 		signed := certificate_verify_content(signed_storage[:], transcript_hash(transcript, digest_storage[:]), false)
 		selected, _ := credential_store_signature_scheme(store, lease)
 		n, e := credential_store_sign_sha256(store, lease, selected, signed, flight[at + 8:])
-		if e.kind != .None {
+		if e != nil {
 			return nil, {kind = .Authentication_Failed}
 		}
 		flight[at] = 15

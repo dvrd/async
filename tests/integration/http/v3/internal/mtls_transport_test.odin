@@ -39,10 +39,10 @@ h3_mutual_handler :: proc(data: rawptr, request: ^Server_Request, response: ^Ser
 }
 h3_mutual_store :: proc(cert, key: []u8) -> ^tls.Credential_Store {
 	c, e := tls.credential_create(cert, key, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	s, se := tls.credential_store_create({}, context.allocator)
-	assert(se.kind == .None)
-	assert(tls.credential_store_replace(s, &c).kind == .None)
+	assert(se == nil)
+	assert(tls.credential_store_replace(s, &c) == nil)
 
 	return s
 }
@@ -52,10 +52,10 @@ h3_mutual_digest :: proc(s: ^tls.Credential_Store) -> [32]u8 {
 	}
 
 	lease, e := tls.credential_store_acquire(s)
-	assert(e.kind == .None)
+	assert(e == nil)
 	defer _ = tls.credential_store_release(s, &lease)
 	digest, fe := tls.credential_store_fingerprint(s, lease)
-	assert(fe.kind == .None)
+	assert(fe == nil)
 
 	return digest
 }

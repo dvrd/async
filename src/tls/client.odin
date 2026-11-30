@@ -196,7 +196,7 @@ Conn :: struct {
 engine_config_validate :: proc(config: Config) -> Client_Error {
  if config.client_credential_lease!=nil {
   if config.client_credentials==nil {return .Invalid_Client_Credentials}
-  if _,e:=credential_lease_generation(config.client_credentials,config.client_credential_lease^);e.kind!=.None {return .Invalid_Client_Credentials}
+  if _,e:=credential_lease_generation(config.client_credentials,config.client_credential_lease^);e != nil {return .Invalid_Client_Credentials}
  }
 	if config.handshake_timeout < 0 {
 		return .Invalid_Timeout

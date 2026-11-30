@@ -283,8 +283,8 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 	}
 	pem := #load("../tests/testdata/credentials/rsa2048-valid.pem")
 	store, loaded := credential_store_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
-	testing.expectf(t, loaded.kind == .None, "credentials: %v", loaded)
-	defer testing.expect(t, credential_store_destroy(store).kind == .None)
+	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
+	defer testing.expect(t, credential_store_destroy(store) == nil)
 	roots: Root_Pool
 	testing.expect(t, root_pool_parse(&roots, pem) == nil)
 	defer root_pool_destroy(&roots)

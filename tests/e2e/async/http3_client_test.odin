@@ -952,7 +952,7 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	async.root_pool_destroy(&roots)
 	if ended {
 		end_runtime(t, app.r)
-		testing.expect(t, async.credential_store_destroy(app.store).kind == .None, "store destroyed")
+		testing.expect(t, async.credential_store_destroy(app.store) == nil, "store destroyed")
 	} else {
 		h3e_stop(t, &app)
 	}

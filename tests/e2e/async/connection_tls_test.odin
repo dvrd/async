@@ -227,10 +227,10 @@ echo_store :: proc(allocator: mem.Allocator) -> ^tls.Credential_Store {
 		{},
 		allocator,
 	)
-	assert(error == .None)
+	assert(error == nil)
 	result, store_error := tls.credential_store_create({}, allocator)
-	assert(store_error.kind == .None)
-	assert(tls.credential_store_replace(result, &credential).kind == .None)
+	assert(store_error == nil)
+	assert(tls.credential_store_replace(result, &credential) == nil)
 
 	return result
 }
@@ -395,7 +395,7 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, tls.credential_store_close(credentials).kind, tls.Credential_Error_Kind.None)
+	testing.expect_value(t, tls.credential_store_close(credentials), tls.Credential_Store_Error.None)
 }
 
 // After a bridge fault no close callback arrives, so on_done releases the TLS
@@ -505,5 +505,5 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, tls.credential_store_close(credentials).kind, tls.Credential_Error_Kind.None)
+	testing.expect_value(t, tls.credential_store_close(credentials), tls.Credential_Store_Error.None)
 }

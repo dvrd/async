@@ -49,6 +49,7 @@ Connection_Fault	enum	enum u8
 Connection_Transport	struct	struct
 Credential_Error	alias	tls_api.Credential_Error
 Credential_Store	alias	tls_api.Credential_Store
+Credential_Store_Error	alias	tls_api.Credential_Store_Error
 DEFAULT_CONFIG	alias	rt.DEFAULT_CONFIG
 DIAL_DNS_ATTEMPT_TIMEOUT	alias	time.Second
 DIAL_DNS_IDS	const	64
@@ -342,8 +343,8 @@ connection_set_request_budget	proc	proc(e: ^Connection_Executor, budget: rt.Dead
 connection_stream	proc	proc(s: ^Connection_Transport) -> net.Async_Connection
 connection_tick_budget	proc	proc(s: ^Connection_Executor) -> time.Tick
 connection_wall_budget	proc	proc(s: ^Connection_Executor) -> time.Time
-credential_store_destroy	proc	proc(s: ^Credential_Store) -> Credential_Error
-credential_store_from_pem	proc	proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, Credential_Error)
+credential_store_destroy	proc	proc(s: ^Credential_Store) -> TLS_Error
+credential_store_from_pem	proc	proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, TLS_Error)
 deadline_after	alias	rt.deadline_after
 deadline_expired	proc	proc(r: ^Runtime, d: Deadline) -> bool
 deadline_from_tick	proc	proc(r: ^Runtime, t: time.Tick) -> Deadline

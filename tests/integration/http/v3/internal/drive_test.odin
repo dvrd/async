@@ -42,14 +42,14 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 		{},
 		context.allocator,
 	)
-	testing.expect_value(t, ce, .None)
-	if ce != .None {
+	testing.expect_value(t, ce, nil)
+	if ce != nil {
 		return
 	}
 	store, se := tls.credential_store_create({}, context.allocator)
-	testing.expect_value(t, se.kind, .None)
+	testing.expect_value(t, se, nil)
 
-	if se.kind != .None {
+	if se != nil {
 		tls.credential_destroy(&cred)
 		return
 	}
@@ -60,9 +60,9 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	}
 
 	re := tls.credential_store_replace(store, &cred)
-	testing.expect_value(t, re.kind, .None)
+	testing.expect_value(t, re, nil)
 
-	if re.kind != .None {
+	if re != nil {
 		tls.credential_destroy(&cred)
 		return
 	}

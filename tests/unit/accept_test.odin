@@ -18,8 +18,8 @@ accept_declares_tcp_and_tls :: proc(t: ^testing.T) {
 	accept_waits: proc(_: ^Stream) -> Error = accept_tls_wait
 	testing.expect(t, tcp != nil && begin != nil && finish != nil && accept_waits != nil)
 
-	from_pem: proc(_, _: []u8, _: mem.Allocator) -> (^Credential_Store, Credential_Error) = credential_store_from_pem
-	destroy: proc(_: ^Credential_Store) -> Credential_Error = credential_store_destroy
+	from_pem: proc(_, _: []u8, _: mem.Allocator) -> (^Credential_Store, TLS_Error) = credential_store_from_pem
+	destroy: proc(_: ^Credential_Store) -> TLS_Error = credential_store_destroy
 	testing.expect(t, from_pem != nil && destroy != nil)
 }
 

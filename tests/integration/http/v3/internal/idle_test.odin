@@ -8,7 +8,7 @@ import "core:time"
 @(test)
 h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer assert(tls.credential_store_destroy(&identity).kind == .None)
+	defer assert(tls.credential_store_destroy(&identity) == nil)
 	s := new(Live)
 	defer free(s)
 	releases := 0
@@ -52,7 +52,7 @@ h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: 
 @(test)
 h3_listener_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
-	defer assert(tls.credential_store_destroy(&identity).kind == .None)
+	defer assert(tls.credential_store_destroy(&identity) == nil)
 	listener := new(Listener)
 	defer free(listener)
 	listener.config = {

@@ -10,7 +10,7 @@ Work :: struct {
 	scheme:     tls.Credential_Signature_Scheme,
 	signatures: [8][512]u8,
 	length:     [8]int,
-	error:      tls.Credential_Fault,
+	error:      tls.Error,
 }
 
 run :: proc(work: ^Work) {
@@ -21,7 +21,7 @@ run :: proc(work: ^Work) {
 			transmute([]u8)string("credential-concurrency-fixture"),
 			signature[:],
 		)
-		if error != .None {
+		if error != nil {
 			work.error = error
 			return
 		}
@@ -39,11 +39,11 @@ main :: proc() {
 	defer delete(key)
 	defer crypto.zero_explicit(raw_data(key), len(key))
 	owner, error := tls.credential_create(cert, key, {}, context.allocator)
-	assert(error == .None)
+	assert(error == nil)
 	defer tls.credential_destroy(&owner)
 	before := tls.credential_storage_usage(owner)
 	fingerprint, fe := tls.credential_fingerprint(owner)
-	assert(fe == .None)
+	assert(fe == nil)
 	jobs: [8]Work
 	threads: [8]^thread.Thread
 	for &job, i in jobs {
@@ -54,7 +54,7 @@ main :: proc() {
 	}
 	for worker in threads {thread.join(worker); thread.destroy(worker)}
 	for &job, i in jobs {
-		assert(job.error == .None)
+		assert(job.error == nil)
 		for &signature, j in job.signatures {
 			path := fmt.aprintf("%s/%d-%d.sig", os.args[3], i, j)
 			assert(os.write_entire_file(path, signature[:job.length[j]]) == nil)
@@ -63,7 +63,7 @@ main :: proc() {
 	}
 	after := tls.credential_storage_usage(owner)
 	fingerprint_after, fae := tls.credential_fingerprint(owner)
-	assert(fae == .None && fingerprint == fingerprint_after)
+	assert(fae == nil && fingerprint == fingerprint_after)
 	assert(before == after)
 	fmt.printfln(
 		"8 workers x8 signatures; retained=%d peak=%d; credential usage/fingerprint unchanged",

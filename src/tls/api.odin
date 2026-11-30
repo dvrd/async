@@ -27,6 +27,10 @@ Error :: union #shared_nil {
 
 	General_Error,
 	Protocol_Error,
+	// A certificate chain or private key that could not be loaded or used.
+	Credential_Error,
+	// A credential store refusing a call.
+	Credential_Store_Error,
 }
 
 // Protocol_Error is errors translated from TLS protocol layer alerts.

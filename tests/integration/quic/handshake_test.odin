@@ -42,11 +42,11 @@ handshake_mutual_authentication_retains_variable_client_flight :: proc(t: ^testi
 		#load("../../testdata/mtls/client-key.pem"),
 		{},
 		context.allocator,
-	); assert(ie == .None)
+	); assert(ie == nil)
 	store, se := tls.credential_store_create({}, context.allocator)
-	assert(se.kind == .None)
+	assert(se == nil)
 	defer tls.credential_store_destroy(&store)
-	assert(tls.credential_store_replace(store, &identity).kind == .None)
+	assert(tls.credential_store_replace(store, &identity) == nil)
 	for empty in ([]bool{false, true}) {
 		buffers: [3][2048]u8
 		h: quic.Handshake

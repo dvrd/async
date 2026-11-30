@@ -5,15 +5,15 @@ import "core:sync"
 // Identifies the exact pinned credential snapshot, including a retired
 // generation. Reading the store's current stats is not a substitute: publication
 // may rotate between selecting a connection's identity and signing its handshake.
-credential_lease_generation :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (u64, Credential_Error) {
+credential_lease_generation :: proc(store: ^Credential_Store, lease: Credential_Lease) -> (u64, Error) {
 	if store == nil {
-		return 0, {kind = .Invalid_Store}
+		return 0, .Invalid_Store
 	}
 	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
 	defer sync.mutex_unlock(&owner.mutex)
 	index, e := credential_store_lookup_lease(owner, lease)
-	if e.kind != .None {
+	if e != nil {
 		return 0, e
 	}
 	return owner.generations[index].id, {}
@@ -22,27 +22,27 @@ credential_lease_generation :: proc(store: ^Credential_Store, lease: Credential_
 // Creates an independent owner of the same generation, never silently the
 // current replacement. Copies of a Credential_Lease are aliases; this consumes one
 // of the store's bounded lease slots. Failure leaves the borrowed source unchanged.
-credential_lease_retain :: proc(store: ^Credential_Store, source: Credential_Lease) -> (Credential_Lease, Credential_Error) {
+credential_lease_retain :: proc(store: ^Credential_Store, source: Credential_Lease) -> (Credential_Lease, Error) {
 	if store == nil {
-		return {}, {kind = .Invalid_Store}
+		return {}, .Invalid_Store
 	}
 	owner := cast(^Credential_Store_Owner)store
 	sync.mutex_lock(&owner.mutex)
 	defer sync.mutex_unlock(&owner.mutex)
 	index, e := credential_store_lookup_lease(owner, source)
-	if e.kind != .None {
+	if e != nil {
 		return {}, e
 	}
 	if owner.closed {
-		return {}, {kind = .Closed}
+		return {}, Credential_Store_Error.Closed
 	}
 	slot := owner.free_lease
 	if slot < 0 {
-		return {}, {kind = .Capacity}
+		return {}, .Capacity
 	}
 	identity, available := credential_store_next_local_identity(&owner.next_lease)
 	if !available {
-		return {}, {kind = .Identity_Exhausted}
+		return {}, .Identity_Exhausted
 	}
 	owner.free_lease = owner.leases[slot].index
 	generation := &owner.generations[index]

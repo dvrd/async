@@ -242,18 +242,19 @@ stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operati
 
 // A credential store holding one certificate chain and its private key, both
 // PEM, for Accept_TLS_Config.store or Dial_TLS.client_credentials. The PEM is
-// copied. Destroy it with credential_store_destroy once no Stream uses it.
-credential_store_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, Credential_Error) {
+// copied. A chain or key that cannot be used is a Credential_Error, a refusal
+// of the store a Credential_Store_Error. Destroy it with credential_store_destroy once no Stream uses it.
+credential_store_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, TLS_Error) {
 	credential, failure := tls_api.credential_create(chain_pem, key_pem, {}, allocator)
-	if failure != .None {
-		return nil, {kind = .Credential_Failed, credential = failure}
+	if failure != nil {
+		return nil, failure
 	}
 	result, error := tls_api.credential_store_create({}, allocator)
-	if error.kind != .None {
+	if error != nil {
 		tls_api.credential_destroy(&credential)
 		return nil, error
 	}
-	if error = tls_api.credential_store_replace(result, &credential); error.kind != .None {
+	if error = tls_api.credential_store_replace(result, &credential); error != nil {
 		if credential != nil {
 			tls_api.credential_destroy(&credential)
 		}
@@ -266,9 +267,9 @@ credential_store_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context
 
 // Closes and frees a store from credential_store_from_pem. .Busy while a TLS
 // connection still holds a lease on it.
-credential_store_destroy :: proc(s: ^Credential_Store) -> Credential_Error {
+credential_store_destroy :: proc(s: ^Credential_Store) -> TLS_Error {
 	if s == nil {
-		return {kind = .Invalid_Store}
+		return .Invalid_Store
 	}
 	store := s
 

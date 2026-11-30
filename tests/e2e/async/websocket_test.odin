@@ -1398,7 +1398,7 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 // the listener released the request, then stops the listener.
 wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, client: ^WSE_H3_Client) {
 	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	server.r, server.store = r, store
 	server.task = {
 		data    = server,
@@ -1436,7 +1436,7 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 	async.h3_listener_wake(&server.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
 }
 
 wse_h3_runtime :: proc(r: ^async.Runtime) {

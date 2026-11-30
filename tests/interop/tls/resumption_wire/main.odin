@@ -15,10 +15,10 @@ load_store :: proc(dir, name: string) -> ^tls.Credential_Store {
 	assert(ke == nil)
 	defer delete(key)
 	credential, ce := tls.credential_create(cert, key, {}, context.allocator)
-	assert(ce == .None)
+	assert(ce == nil)
 	owner, se := tls.credential_store_create({}, context.allocator)
-	assert(se.kind == .None)
-	assert(tls.credential_store_replace(owner, &credential).kind == .None)
+	assert(se == nil)
+	assert(tls.credential_store_replace(owner, &credential) == nil)
 	return owner
 }
 
@@ -75,7 +75,7 @@ apply :: proc(s: ^State) {
 	if s.mode == "credential" {
 		replacement := load_store(s.dir, "server")
 		lease, e := tls.credential_store_acquire(replacement)
-		assert(e.kind == .None)
+		assert(e == nil)
 		_ = tls.credential_store_release(replacement, &lease)
 		tls.credential_store_destroy(&replacement)
 		cert, ce := os.read_entire_file(fmt.tprintf("%s/server.pem", s.dir), context.allocator)
@@ -87,8 +87,8 @@ apply :: proc(s: ^State) {
 		// The store owns the credential from here on: it must come from an
 		// allocator that outlives the request.
 		next, error := tls.credential_create(cert, key, {}, context.allocator)
-		assert(error == .None)
-		assert(tls.credential_store_replace(s.store, &next).kind == .None)
+		assert(error == nil)
+		assert(tls.credential_store_replace(s.store, &next) == nil)
 	}
 	if s.mode == "policy" {
 		s.ticket.policy_epoch += 1
@@ -276,9 +276,9 @@ main :: proc() {
 	if s.identity {
 		client := load_store(dir, "client")
 		lease, e := tls.credential_store_acquire(client)
-		assert(e.kind == .None)
+		assert(e == nil)
 		fingerprint, fe := tls.credential_store_fingerprint(client, lease)
-		assert(fe.kind == .None)
+		assert(fe == nil)
 		s.expected = fingerprint
 		_ = tls.credential_store_release(client, &lease)
 		tls.credential_store_destroy(&client)

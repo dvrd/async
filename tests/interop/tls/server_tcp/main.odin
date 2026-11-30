@@ -50,7 +50,7 @@ hook_submit :: proc(
 	   buffer[5] == 2 {
 		stats, _ := tls.credential_store_stats(h.rotation.store)
 		assert(stats.active_leases > 0)
-		assert(tls.credential_store_replace(h.rotation.store, &h.rotation.credential).kind == .None)
+		assert(tls.credential_store_replace(h.rotation.store, &h.rotation.credential) == nil)
 		h.rotation.done = true
 	}
 	return h.underlying.submit(h.underlying.data, op, kind, buffer, deadline)
@@ -201,7 +201,7 @@ load_credential :: proc(cert, key: string) -> ^tls.Credential {
 	assert(ke == nil)
 	defer delete(kp)
 	result, e := tls.credential_create(cp, kp, {}, context.allocator)
-	assert(e == .None)
+	assert(e == nil)
 	return result
 }
 
@@ -212,9 +212,9 @@ main :: proc() {
 	mode := os.args[4]
 	credential := load_credential(os.args[1], os.args[2])
 	credentials_store, ce := tls.credential_store_create({}, context.allocator)
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	defer tls.credential_store_destroy(&credentials_store)
-	assert(tls.credential_store_replace(credentials_store, &credential).kind == .None)
+	assert(tls.credential_store_replace(credentials_store, &credential) == nil)
 	rotation := Rotation {
 		store = credentials_store,
 	}
@@ -296,7 +296,7 @@ main :: proc() {
 	if mode == "rotate" {
 		assert(rotation.done)
 	}
-	assert(tls.credential_store_close(credentials_store).kind == .None)
+	assert(tls.credential_store_close(credentials_store) == nil)
 	stats, _ := tls.credential_store_stats(credentials_store)
 	assert(stats.active_leases == 0 && stats.generations == 0)
 	fmt.println("DONE", count)

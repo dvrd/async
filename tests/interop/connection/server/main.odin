@@ -188,10 +188,10 @@ prepare_store :: proc(cert, key: string, allocator: mem.Allocator) -> ^tls.Crede
 	assert(ke == nil)
 	defer delete(kp, allocator)
 	credential, error := tls.credential_create(cp, kp, {}, allocator)
-	assert(error == .None)
+	assert(error == nil)
 	result, store_error := tls.credential_store_create({}, allocator)
-	assert(store_error.kind == .None)
-	assert(tls.credential_store_replace(result, &credential).kind == .None)
+	assert(store_error == nil)
+	assert(tls.credential_store_replace(result, &credential) == nil)
 
 	return result
 }
@@ -256,7 +256,7 @@ serve :: proc(cert, key: string, count: int, allocator: mem.Allocator) {
 	assert(async.wait_idle(&r).kind == .None)
 	assert(async.destroy(&r).kind == .None)
 	report(sessions)
-	assert(tls.credential_store_close(credentials).kind == .None)
+	assert(tls.credential_store_close(credentials) == nil)
 	stats, _ := tls.credential_store_stats(credentials)
 	assert(stats.active_leases == 0 && stats.generations == 0)
 }

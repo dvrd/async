@@ -115,7 +115,7 @@ server :: proc(directory, scenario: string) {
 	assert(ke == nil)
 	defer delete(key)
 	identity, ce := async.credential_store_from_pem(cert, key, runtime.heap_allocator())
-	assert(ce.kind == .None)
+	assert(ce == nil)
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)
@@ -206,8 +206,8 @@ server :: proc(directory, scenario: string) {
 		assert(state.early_calls == 0)
 	}
 	stats, stats_error := tls.credential_store_stats(identity)
-	assert(stats_error.kind == .None && stats.active_leases == 0)
-	assert(async.credential_store_destroy(identity).kind == .None)
+	assert(stats_error == nil && stats.active_leases == 0)
+	assert(async.credential_store_destroy(identity) == nil)
 }
 
 main :: proc() {

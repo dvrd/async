@@ -115,7 +115,7 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 	// Destroyed once the pool closed: until then its lane holds a lease on
 	// the identity, and destroy refuses a store with leases (.Busy).
 	identity := retry_test_store(t)
-	defer testing.expect_value(t, tls.credential_store_destroy(&identity).kind, tls.Credential_Error_Kind.None)
+	defer testing.expect_value(t, tls.credential_store_destroy(&identity), tls.Credential_Store_Error.None)
 	pool := new(Pool)
 	defer free(pool)
 	assert(pool_init(pool, {max_lanes = 2}, context.allocator) == .None)
@@ -160,8 +160,8 @@ pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
 		{},
 		context.allocator,
 	)
-	assert(created == .None)
-	assert(tls.credential_store_replace(identity, &credential).kind == .None)
+	assert(created == nil)
+	assert(tls.credential_store_replace(identity, &credential) == nil)
 	testing.expect(t, !pool_lookup(pool, "synthetic.invalid", port, request, roots), "miss after a credential generation change")
 
 	sync.lock(&f.lock)

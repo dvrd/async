@@ -498,7 +498,7 @@ pool_lookup :: proc(
 
 	if request.client_credentials != nil {
 		pin: tls.Credential_Lease
-		pin_error: tls.Credential_Error
+		pin_error: tls.Error
 
 		if request.client_credential_lease != nil {
 			pin, pin_error = tls.credential_lease_retain(request.client_credentials, request.client_credential_lease^)
@@ -506,14 +506,14 @@ pool_lookup :: proc(
 			pin, pin_error = tls.credential_store_acquire(request.client_credentials)
 		}
 
-		if pin_error.kind != .None {
+		if pin_error != nil {
 			return false
 		}
 
 		lease_generation, lease_error := tls.credential_lease_generation(request.client_credentials, pin)
 		_ = tls.credential_store_release(request.client_credentials, &pin)
 
-		if lease_error.kind != .None {
+		if lease_error != nil {
 			return false
 		}
 
@@ -657,7 +657,7 @@ pool_admit :: proc(
 	generation: u64
 
 	if request.client_credentials != nil {
-		pin_error: tls.Credential_Error
+		pin_error: tls.Error
 
 		if request.client_credential_lease != nil {
 			pin^, pin_error = tls.credential_lease_retain(request.client_credentials, request.client_credential_lease^)
@@ -665,13 +665,13 @@ pool_admit :: proc(
 			pin^, pin_error = tls.credential_store_acquire(request.client_credentials)
 		}
 
-		if pin_error.kind != .None {
+		if pin_error != nil {
 			return nil, false, .Certificate
 		}
 
 		lease_generation, lease_error := tls.credential_lease_generation(request.client_credentials, pin^)
 
-		if lease_error.kind != .None {
+		if lease_error != nil {
 			return nil, false, .Certificate
 		}
 
@@ -1131,7 +1131,7 @@ client_start_open :: proc(
 	c.client_credentials = identity
 	if identity != nil {
 		lease: tls.Credential_Lease
-		pin_error: tls.Credential_Error
+		pin_error: tls.Error
 
 		if identity_pin != nil {
 			lease, pin_error = tls.credential_lease_retain(identity, identity_pin^)
@@ -1139,7 +1139,7 @@ client_start_open :: proc(
 			lease, pin_error = tls.credential_store_acquire(identity)
 		}
 
-		if pin_error.kind != .None {
+		if pin_error != nil {
 			return client_fail(c, .Certificate, "client identity")
 		}
 

@@ -1189,7 +1189,7 @@ uc_h3_handler :: proc(user: rawptr, request: ^http3.Server_Request, response: ^h
 
 uc_h3_start :: proc(t: ^testing.T, p: ^UC_H3_Peer) -> bool {
 	store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
-	assert(error.kind == .None)
+	assert(error == nil)
 	p.store = store
 	p.listener.config = http3.listener_config_default()
 	p.listener.config.endpoint = {net.IP4_Loopback, 0}

@@ -338,7 +338,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	assert(async.init(&r, {workers = 2, task_capacity = 32, io_capacity = 64}).kind == .None)
 	assert(async.start(&r).kind == .None)
 	store, store_error := async.credential_store_from_pem(CERT, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	roots := new(async.Root_Pool, allocator)
 	defer free(roots, allocator)
 	assert(async.root_pool_parse(roots, CERT, allocator) == nil)
@@ -488,7 +488,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	async.shutdown(&r)
 	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
 	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
 }
 
 // ---- A websocket client ----

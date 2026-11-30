@@ -27,16 +27,16 @@ load_store :: proc(dir, name: string) -> ^async.Credential_Store {
 	assert(ke == nil)
 	defer delete(key)
 	owner, se := async.credential_store_from_pem(cert, key)
-	assert(se.kind == .None)
+	assert(se == nil)
 	return owner
 }
 
 fingerprint :: proc(owner: ^async.Credential_Store) -> [32]u8 {
 	lease, e := tls.credential_store_acquire(owner)
-	assert(e.kind == .None)
+	assert(e == nil)
 	sum, fe := tls.credential_store_fingerprint(owner, lease)
-	assert(fe.kind == .None)
-	assert(tls.credential_store_release(owner, &lease).kind == .None)
+	assert(fe == nil)
+	assert(tls.credential_store_release(owner, &lease) == nil)
 	return sum
 }
 
@@ -104,7 +104,7 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	if app.identity {
 		client := load_store(dir, identity)
 		app.expected = fingerprint(client)
-		assert(async.credential_store_destroy(client).kind == .None)
+		assert(async.credential_store_destroy(client) == nil)
 	}
 	app.config = {
 		endpoint  = {net.IP4_Loopback, 0},
@@ -145,7 +145,7 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	requests, matched := sync.atomic_load(&app.requests), sync.atomic_load(&app.matched)
 	fmt.assertf(requests == (1 if expect else 0), "the handler ran %d times", requests)
 	fmt.assertf(matched == requests, "request_peer matched in %d of %d requests", matched, requests)
-	assert(async.credential_store_destroy(server_store).kind == .None)
+	assert(async.credential_store_destroy(server_store) == nil)
 	free(app)
 }
 
@@ -416,7 +416,7 @@ main :: proc() {
 			request(mode, endpoint, &roots, owner, expect)
 		}
 		if owner != nil {
-			assert(async.credential_store_destroy(owner).kind == .None)
+			assert(async.credential_store_destroy(owner) == nil)
 		}
 	case:
 		fmt.panicf("unknown mode %s", mode)

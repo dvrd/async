@@ -81,7 +81,7 @@ load_credential :: proc(certificate, key: string) -> ^tls.Credential {
 	defer delete(secret)
 
 	result, created := tls.credential_create(chain, secret, {}, context.allocator)
-	assert(created == .None)
+	assert(created == nil)
 	return result
 }
 
@@ -90,10 +90,10 @@ main :: proc() {
 
 	credential := load_credential(os.args[1], os.args[2])
 	held, store_error := tls.credential_store_create({}, context.allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	defer tls.credential_store_destroy(&held)
 	replaced := tls.credential_store_replace(held, &credential)
-	assert(replaced.kind == .None)
+	assert(replaced == nil)
 
 	listener, listen_error := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	assert(listen_error == nil)

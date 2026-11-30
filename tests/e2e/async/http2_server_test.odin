@@ -1702,7 +1702,7 @@ h2_server_serves_over_tls :: proc(t: ^testing.T) {
 	}
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	alpn := []string{async.ALPN_H2}
 	tls := async.Accept_TLS_Config {
 		store = store,
@@ -1726,7 +1726,7 @@ h2_server_serves_over_tls :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 	testing.expect_value(t, app.final[0].streams_total, 1)
 	testing.expect(t, app.quiescent[0], "the TLS Stream was quiescent when its task retired")
-	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
 }
 
 // A peer that never acknowledges the server's SETTINGS gets GOAWAY with
@@ -2074,7 +2074,7 @@ h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 	}
 	allocator := runtime.heap_allocator()
 	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
+	assert(store_error == nil)
 	alpn := []string{async.ALPN_H2}
 	tls := async.Accept_TLS_Config {
 		store = store,
@@ -2116,5 +2116,5 @@ h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 		testing.expectf(t, cancels <= 8, "on_cancel ran %d times", cancels)
 	}
 	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
-	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+	testing.expect(t, async.credential_store_destroy(store) == nil, "store destroyed")
 }
