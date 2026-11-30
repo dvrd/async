@@ -63,7 +63,7 @@ A `Client` is one origin's connections. `client_exchange_begin` starts a request
 
 ```odin
 echo :: proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
-	async.ws_message_send(s, message.kind, message.payload)
+	async.ws_session_message_send(s, message.kind, message.payload)
 }
 
 handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {

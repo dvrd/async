@@ -102,7 +102,7 @@ wse_echo_events :: proc(seen: ^WSE_Seen) -> async.WS_Events {
 	return {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 			wse_record(cast(^WSE_Seen)user, message)
-			_ = async.ws_message_send(s, message.kind, message.payload)
+			_ = async.ws_session_message_send(s, message.kind, message.payload)
 		},
 		on_close = wse_on_close,
 		user = seen,
@@ -116,7 +116,7 @@ wse_client_events :: proc(seen: ^WSE_Seen) -> async.WS_Events {
 			seen := cast(^WSE_Seen)user
 			wse_record(seen, message)
 			if seen.close_after > 0 && len(seen.texts) + len(seen.binaries) == seen.close_after {
-				_ = async.ws_close(s, 1000, "done")
+				_ = async.ws_session_close(s, 1000, "done")
 			}
 		},
 		on_close = wse_on_close,
@@ -139,10 +139,10 @@ wse_send_script :: proc(s: ^async.WS_Session, size := WSE_BIG) -> bool {
 	for &c, i in big {
 		c = wse_big_byte(i)
 	}
-	ok := async.ws_message_send(s, .Text, transmute([]u8)string("hello")).kind == .None
-	ok = ok && async.ws_message_send(s, .Binary, []u8{1, 2, 3}).kind == .None
-	ok = ok && async.ws_message_send(s, .Binary, big).kind == .None
-	ok = ok && async.ws_ping(s, transmute([]u8)string("p1")).kind == .None
+	ok := async.ws_session_message_send(s, .Text, transmute([]u8)string("hello")).kind == .None
+	ok = ok && async.ws_session_message_send(s, .Binary, []u8{1, 2, 3}).kind == .None
+	ok = ok && async.ws_session_message_send(s, .Binary, big).kind == .None
+	ok = ok && async.ws_session_ping(s, transmute([]u8)string("p1")).kind == .None
 	return ok
 }
 
@@ -362,8 +362,8 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				continue
 			}
 			if c.greet {
-				_ = async.ws_message_send(&c.session, .Text, transmute([]u8)string(WSE_GREETING))
-				_ = async.ws_close(&c.session, 1000, "greeted")
+				_ = async.ws_session_message_send(&c.session, .Text, transmute([]u8)string(WSE_GREETING))
+				_ = async.ws_session_close(&c.session, 1000, "greeted")
 			}
 			c.step = .Session
 		case .Session:
@@ -1500,7 +1500,7 @@ ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// ws_config_resolve, WS_MAX_TIMEOUT and ws_end_error are public: a consumer
+// ws_config_resolve, WS_MAX_TIMEOUT and ws_session_end_error are public: a consumer
 // validates its own configuration and turns an ended session into an Error.
 @(test)
 ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
@@ -1515,11 +1515,11 @@ ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
 	testing.expect(t, !over_limit)
 
 	s: async.WS_Session
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Closed)
+	testing.expect_value(t, async.ws_session_end_error(&s).kind, async.Error_Kind.Closed)
 	s._close.reason = .Peer_Close
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Peer_Closed)
+	testing.expect_value(t, async.ws_session_end_error(&s).kind, async.Error_Kind.Peer_Closed)
 	s._close.reason = .Timeout
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Timeout)
+	testing.expect_value(t, async.ws_session_end_error(&s).kind, async.Error_Kind.Timeout)
 	s._close.error = {kind = .Network_Error}
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Network_Error)
+	testing.expect_value(t, async.ws_session_end_error(&s).kind, async.Error_Kind.Network_Error)
 }

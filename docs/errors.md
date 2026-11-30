@@ -41,7 +41,7 @@ no field fits, the failure struct carries the detail.
 | 7 | A bound was reached: input over a configured limit (body, head, field count, message, frame, informational heads), a fixed table full (lanes, tunnel slots, DNS ids: resolver busy), a budget refusal | `.Capacity` | the failure's detail: `http` (`Body_Oversized`, `Header_Oversized`, ...), `budget` (row 8), `message`/`frame` for websocket | `{.Network_Error, Protocol_Failed}` (H1 limits), `.Invalid_Config` (DNS `.Busy`, ws message over limit), `.Network_Error` (H2 informational limit) |
 | 8 | Budget refusal (`shared:async/budget` said no: `Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`, `Budget_Rejected`; a `Foreign_Root` scope is the caller's, row 1) | `.Capacity` | `budget: Budget_Error` in the failure struct, never zero, a plain `make`'s refusal included (section 8 lists the handles without the field) | `.Allocation_Failed` + hard-coded `.Out_Of_Memory` |
 | 9 | Real allocation failure | `.Allocation_Failed` | `allocation_cause` = the allocator's own error, never hard-coded | `.Out_Of_Memory` hard-coded, cause dropped, or reported as `.Invalid_Config`/`.Network_Error` (sites in section 6) |
-| 10 | No room now (backpressure) **and the facade wakes the caller when room opens** (owner's resume, the tunnel's step, `on_writable`) | `.Pending` | none (the doc comment names the wake) | `.Capacity` in `ws_message_send` and `h2_tunnel_open`'s slot check |
+| 10 | No room now (backpressure) **and the facade wakes the caller when room opens** (owner's resume, the tunnel's step, `on_writable`) | `.Pending` | none (the doc comment names the wake) | `.Capacity` in `ws_session_message_send` and `h2_tunnel_open`'s slot check |
 | 11 | Peer reset the stream (H2 `RST_STREAM`, H3 stream reset) | `.Peer_Reset` **(new)** | the failure's `peer_code` (H2/H3 code) | `.Closed` (H2 exchanges, H2/H3 requests), `.Cancelled` (H2/H3 tunnels, Saba's adapters). A TCP reset stays `.Peer_Closed`: the fork's `TCP_Recv_Error`/`TCP_Send_Error` report it as `Connection_Closed`, indistinguishable from a close |
 | 12 | Peer ended its side cleanly (EOF, END_STREAM, GOAWAY, websocket Close frame, an early final response that stops the upload) | `.Peer_Closed` | `network_cause` when it came from the transport | `.Closed` for the early response (H1, H2) and for GOAWAY (H2 begin) |
 | 13 | Local cancel (`*_cancel`, the task's cancel) | `.Cancelled` | none | unchanged, but it no longer means a peer reset |
@@ -199,7 +199,7 @@ Bool results:
 | `body_encoder_failed(e) -> bool` | true for nil, uninitialised and failed alike; brotli codec errors never reported | `body_encoder_failure(e) -> Error` (above) |
 | `body_encoder_finish(e) -> bool` | false = pull first, or failed, or nil | `-> Error`: `.None` finished, `.Pending` pull output first, else the failure |
 | `deferred_producer(d) -> (Deferred_Producer, bool)` | false = not begun or retain refused | `-> (Deferred_Producer, Error)`: `.Not_Initialized`, `.Closed` (released) |
-| `ws_message_next(s, out) -> bool` | false = invalid, `out == nil`, or nothing yet; never says the session ended | `-> Error`: `.None` message in `out`; `.Pending` none yet; `.Not_Initialized`/`.Invalid_Config`; after the last message of an ended session, the session's end kind (`.Peer_Closed` clean close, `.Closed` local, `.Peer_Reset`, ...) |
+| `ws_session_message_next(s, out) -> bool` | false = invalid, `out == nil`, or nothing yet; never says the session ended | `-> Error`: `.None` message in `out`; `.Pending` none yet; `.Not_Initialized`/`.Invalid_Config`; after the last message of an ended session, the session's end kind (`.Peer_Closed` clean close, `.Closed` local, `.Peer_Reset`, ...) |
 
 Kept as bools (they answer a question, they do not report success):
 `deferred_complete` (was this the first completion), `deferred_poll`,
@@ -217,8 +217,8 @@ session) takes any caller.
 
 - **I/O and state-changing procs** (`*_begin`, `*_resume`, `*_write`,
   `*_read`, `*_finish`, `*_head`, `*_wait`, `*_respond*`, `*_accept`,
-  `*_open`, `*_defer`, `*_bind`, `*_send`, `ws_ping`, `ws_close`,
-  `ws_message_next`, `stream_*` except `stream_destroy`): the running task
+  `*_open`, `*_defer`, `*_bind`, `*_send`, `ws_session_ping`, `ws_session_close`,
+  `ws_session_message_next`, `stream_*` except `stream_destroy`): the running task
   must be the owner. Otherwise `.Wrong_Task`, nothing changed. A resume or
   on_cancel driver (`*_resume`, `*_cancel` returning `Resume_Result`) from
   another task reaches `wrong_task` (a panic, as below) and, under a test's
@@ -502,12 +502,12 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | 342, 379, 384-385, 529, 562, 601, 1785, 2284, 2308, 2379 | handle checks | `.Invalid_Config` (nil/invalid session, dial, tunnel, Stream) | `.Not_Initialized` |
 | 379, 529, 562, 601 | bind/send/ping/close before bind or already bound | `.Invalid_Config` | `.Wrong_Phase` |
 | 357-359 | `ws_session_init` | `h1_allocator_error`: budget refusal → `.Out_Of_Memory` | section 1 budget mapping: `.Capacity` or `.Allocation_Failed` + cause (where the budget reason goes: **D2**) |
-| 534-535 | `ws_message_send` | `.Invalid_Config` (payload over `max_message_bytes`) | `.Capacity` |
-| 537-538 | `ws_message_send` | `.Invalid_Config` (text not UTF-8) | unchanged |
-| 540-542 | `ws_message_send` | `.Capacity` (queue full; `on_writable` fires) | `.Pending` (row 10) |
+| 534-535 | `ws_session_message_send` | `.Invalid_Config` (payload over `max_message_bytes`) | `.Capacity` |
+| 537-538 | `ws_session_message_send` | `.Invalid_Config` (text not UTF-8) | unchanged |
+| 540-542 | `ws_session_message_send` | `.Capacity` (queue full; `on_writable` fires) | `.Pending` (row 10) |
 | 544-551, 759-766, 2556-2562 | buffers through the session allocator | budget refusal = `.Out_Of_Memory` | section 1 budget mapping |
-| 562-563 | `ws_ping` | `.Invalid_Config` for invalid, unbound, payload over 125 | `.Not_Initialized` / `.Wrong_Phase` / `.Invalid_Config` |
-| 578 | `ws_message_next` | bool | section 3 |
+| 562-563 | `ws_session_ping` | `.Invalid_Config` for invalid, unbound, payload over 125 | `.Not_Initialized` / `.Wrong_Phase` / `.Invalid_Config` |
+| 578 | `ws_session_message_next` | bool | section 3 |
 | 836-840 | idle/frame/message timeouts | `WS_Close.reason = .Timeout`, `error` zero | `error = .Timeout` as for the write and open timeouts |
 | 979, 1203 | `ws_fill`, `ws_write_pump` | tunnel peer reset arrives as `.Transport` + `.Cancelled` | `.Transport` + `.Peer_Reset` (follows 6.5/6.6) |
 | 1016-1031 | `ws_frame_begin` | `Too_Big` with no detail for frame/fragment limits; message allocation failure reported as `Too_Big` | `error = .Capacity` with `frame`/`message` detail; allocation → `error = .Allocation_Failed` + cause (`Too_Big` stays the close reason sent) |
@@ -573,7 +573,7 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | `h3_listener_error` | `-> Error` | removed; `h3_listener_failure(l) -> H3_Failure` |
 | `WS_Failure` | — | new struct |
 | `ws_dial_failure` | `-> (status, upgrade, http_failure)` | `-> WS_Failure` |
-| `ws_message_next` | `-> bool` | `-> Error` |
+| `ws_session_message_next` | `-> bool` | `-> Error` |
 | `body_encoder_failed` | `-> bool` | removed; `body_encoder_failure(e) -> Error` |
 | `body_encoder_finish` | `-> bool` | `-> Error` |
 | `deferred_producer` | `-> (Deferred_Producer, bool)` | `-> (Deferred_Producer, Error)` |
@@ -606,8 +606,8 @@ surf:
 | src/request.odin:658-718 (`exchange_error`, `dial_tls_failed`) | reads `Client_Failure.{http, decode, tls, h2, h3, not_processed}`, `.Timeout`, `.Cancelled`, `.Allocation_Failed`, `network_cause == Protocol_Failed` for TLS | `Client_Failure.error`/`budget` added (fields kept); TLS config now `.Invalid_Config` with `tls` (row 16) instead of `Protocol_Failed`; row 8 |
 | src/budget.odin:93-111, tests/integration/budget/budget_test.odin:103, tests/support/budgets/main.odin:177, 250, 360 | budget refusals read as HTTP `.Allocation_Failed` | surf's own mapping of `Budget_Error`; unaffected unless it starts reading the root `.Capacity` |
 | src/websocket_async.odin:902-910, 929-960 | `ws_dial_failure` 3-tuple; `stream_tls_error`; switches `.Timeout`, `.Cancelled`, `.Stopping`, `.Invalid_Config`, `.Allocation_Failed`, reads `network_cause` | `WS_Failure`; `stream_failure`; `.Refused` for a refused upgrade |
-| src/websocket_async.odin:996 | `ws_message_next` bool | `-> Error` |
-| src/websocket_async.odin:1025-1037 | `ws_message_send` `.Capacity` = queue full | row 10: `.Pending`; `.Capacity` now means over the message limit |
+| src/websocket_async.odin:996 | `ws_session_message_next` bool | `-> Error` |
+| src/websocket_async.odin:1025-1037 | `ws_session_message_send` `.Capacity` = queue full | row 10: `.Pending`; `.Capacity` now means over the message limit |
 | src/websocket_async.odin:1095-1120 | `WS_Close.error.kind == .Peer_Closed` | unchanged; add `.Peer_Reset` |
 | src/errors.odin:11-95, 139-145 | switches on `TLS_Error` variants | unchanged type |
 | tests/support/site/site.odin:87-88, 116, 133, 223 | `credential_store_*` `.kind`; `response_exchange_init(...).kind` | D4 (kept); section 3 (`Error.kind` still compiles) |

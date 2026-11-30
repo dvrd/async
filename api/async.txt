@@ -606,7 +606,6 @@ write_parts	alias	rt.write_parts
 ws_accept_h1	proc	proc(
 ws_accept_h2	proc	proc(
 ws_accept_h3	proc	proc(
-ws_close	proc	proc(s: ^WS_Session, code: u16, reason: string) -> Error
 ws_config_resolve	proc	proc(config: WS_Config) -> (WS_Config, bool)
 ws_connect_h2	proc	proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error
 ws_connect_h3	proc	proc(
@@ -615,15 +614,16 @@ ws_dial_destroy	proc	proc(d: ^WS_Dial)
 ws_dial_failure	proc	proc(d: ^WS_Dial) -> WS_Failure
 ws_dial_finish	proc	proc(d: ^WS_Dial, out: ^WS_Session) -> Error
 ws_dial_wait	proc	proc(d: ^WS_Dial) -> Error
-ws_end_error	proc	proc(s: ^WS_Session) -> Error
-ws_message_next	proc	proc(s: ^WS_Session, out: ^WS_Message) -> Error
-ws_message_send	proc	proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error
-ws_ping	proc	proc(s: ^WS_Session, payload: []u8) -> Error
 ws_session_bind	proc	proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error
 ws_session_cancel	proc	proc(s: ^WS_Session) -> Resume_Result
+ws_session_close	proc	proc(s: ^WS_Session, code: u16, reason: string) -> Error
 ws_session_closed	proc	proc(s: ^WS_Session) -> (WS_Close, bool)
 ws_session_destroy	proc	proc(s: ^WS_Session)
+ws_session_end_error	proc	proc(s: ^WS_Session) -> Error
 ws_session_init	proc	proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Error
+ws_session_message_next	proc	proc(s: ^WS_Session, out: ^WS_Message) -> Error
+ws_session_message_send	proc	proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error
+ws_session_ping	proc	proc(s: ^WS_Session, payload: []u8) -> Error
 ws_session_protocol	proc	proc(s: ^WS_Session) -> string
 ws_session_resume	proc	proc(s: ^WS_Session) -> Resume_Result
 ws_session_stats	proc	proc(s: ^WS_Session) -> WS_Stats

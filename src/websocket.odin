@@ -83,7 +83,7 @@ WS_Message_Kind :: enum {
 }
 
 // A complete message. payload borrows the session: in on_message until the
-// callback returns, from ws_message_next until the next ws_message_next or
+// callback returns, from ws_session_message_next until the next ws_session_message_next or
 // ws_session_resume.
 WS_Message :: struct {
 	kind:    WS_Message_Kind,
@@ -97,7 +97,7 @@ WS_Close_Reason :: enum {
 	Refused,
 	// The peer sent Close first.
 	Peer_Close,
-	// ws_close.
+	// ws_session_close.
 	Local_Close,
 	// The peer broke the protocol: Close 1002 (WS_Close.frame or .message).
 	Protocol_Error,
@@ -136,9 +136,9 @@ WS_Close :: struct {
 // ws_session_cancel for on_close) on the task that steps the session.
 WS_Events :: struct {
 	// A complete message. Nil selects pull mode: the session holds each message
-	// for ws_message_next and reads nothing more until it is taken.
+	// for ws_session_message_next and reads nothing more until it is taken.
 	on_message:  proc(s: ^WS_Session, message: ^WS_Message, user: rawptr),
-	// The queued output fell below max_output_bytes after ws_message_send
+	// The queued output fell below max_output_bytes after ws_session_message_send
 	// returned .Capacity.
 	on_writable: proc(s: ^WS_Session, user: rawptr),
 	// Once, when the session ended; ws_session_resume then returns .Done. close
@@ -157,7 +157,7 @@ WS_Config :: struct {
 	max_frame_bytes:   int,
 	max_message_bytes: int,
 	// Message bytes queued and not yet written, at most WS_MAX_MESSAGE_BYTES.
-	// Above it ws_message_send returns .Capacity. Zero is
+	// Above it ws_session_message_send returns .Capacity. Zero is
 	// WS_DEFAULT_OUTPUT_BYTES.
 	max_output_bytes:  int,
 	// Fragments of one received message, at most 65536. Zero is
@@ -230,7 +230,7 @@ WS_Session :: struct {
 	_control:          [125]u8,
 	_message:          websocket.Message_State,
 	_fragments:        int,
-	// Pull mode: a complete message waits for ws_message_next (_held), or was
+	// Pull mode: a complete message waits for ws_session_message_next (_held), or was
 	// handed out and is released at the next step (_taken).
 	_held, _taken:     bool,
 	// The peer ended its side of the tunnel.
@@ -552,7 +552,7 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 // From the task that steps the session but outside a step, the queue is
 // written at once as far as the tunnel takes it, and an attached HTTP/2
 // session is woken to flush the rest.
-ws_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error {
+ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error {
 	if !ws_session_valid(s) {
 		return {kind = .Not_Initialized}
 	}
@@ -594,7 +594,7 @@ ws_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) ->
 
 // Queues a Ping with payload (at most 125 bytes, else .Invalid_Config), ahead
 // of queued messages. A Ping not yet sent is replaced.
-ws_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
+ws_session_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 	if !ws_session_valid(s) {
 		return {kind = .Not_Initialized}
 	}
@@ -620,10 +620,10 @@ ws_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 // The next complete message in pull mode (WS_Events.on_message nil): .None
 // with the message in out; .Pending while none waits; once the session ended
 // and no message is left, how it ended (.Peer_Closed for the peer's Close,
-// .Closed for ws_close, the session's Error otherwise). The message borrows
-// the session until the next ws_message_next or ws_session_resume; reading
+// .Closed for ws_session_close, the session's Error otherwise). The message borrows
+// the session until the next ws_session_message_next or ws_session_resume; reading
 // resumes after it is taken.
-ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
+ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 	if out == nil {
 		return {kind = .Invalid_Config}
 	}
@@ -636,7 +636,7 @@ ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 	ws_release_taken(s)
 	if !s._held {
 		if s._closed {
-			return ws_end_error(s)
+			return ws_session_end_error(s)
 		}
 		return {kind = .Pending}
 	}
@@ -655,7 +655,7 @@ ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 // .Capacity, .Timeout, .Cancelled), else .Closed (a local close). A session
 // that has not ended has no reason, so it answers .Closed: check
 // ws_session_closed first.
-ws_end_error :: proc(s: ^WS_Session) -> Error {
+ws_session_end_error :: proc(s: ^WS_Session) -> Error {
 	if s._close.error.kind != .None {
 		return s._close.error
 	}
@@ -681,7 +681,7 @@ ws_end_error :: proc(s: ^WS_Session) -> Error {
 // with code, which must be one an endpoint may send (RFC 6455 section 7.4),
 // and reason, at most 123 bytes of UTF-8. Messages received after it are
 // dropped. Closing a session that is already closing is not an error.
-ws_close :: proc(s: ^WS_Session, code: u16, reason: string) -> Error {
+ws_session_close :: proc(s: ^WS_Session, code: u16, reason: string) -> Error {
 	if !ws_session_valid(s) {
 		return {kind = .Not_Initialized}
 	}
@@ -1550,7 +1550,7 @@ ws_finish :: proc(s: ^WS_Session) {
 	}
 }
 
-// Releases a message ws_message_next handed out.
+// Releases a message ws_session_message_next handed out.
 @(private)
 ws_release_taken :: proc(s: ^WS_Session) {
 	if s._taken {
@@ -1759,7 +1759,7 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
 	s := cast(^WS_Session)user
 	if h2_tunnel_server_draining(t) {
-		_ = ws_close(s, 1001, "server shutdown")
+		_ = ws_session_close(s, 1001, "server shutdown")
 	}
 
 	return ws_session_resume(s)
@@ -1970,7 +1970,7 @@ ws_h3_server_step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
 	}
 	// A listener shutting down closes the session with 1001, as ws_h2_step.
 	if h3_tunnel_listener_draining(t) {
-		_ = ws_close(s, 1001, "server shutdown")
+		_ = ws_session_close(s, 1001, "server shutdown")
 	}
 
 	return ws_session_run(s)

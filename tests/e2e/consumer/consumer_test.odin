@@ -95,7 +95,7 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 		// An echo session over whichever protocol carried the request.
 		config := async.WS_Config {
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
-					_ = async.ws_message_send(s, message.kind, message.payload)
+					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
 		}
 		error := async.server_websocket_accept(r, w, {}, &a.session, config)
@@ -534,7 +534,7 @@ wsc_events :: proc(c: ^WS_Client) -> async.WS_Events {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 			c := cast(^WS_Client)user
 			c.echo_n = copy(c.echo[:], message.payload)
-			_ = async.ws_close(s, 1000, "done")
+			_ = async.ws_session_close(s, 1000, "done")
 		},
 		on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
 			c := cast(^WS_Client)user
@@ -560,7 +560,7 @@ wsc_options :: proc(c: ^WS_Client) -> async.WS_Client_Options {
 wsc_send :: proc(c: ^WS_Client) {
 	text := fmt.bprintf(c.sent[:], "hello over %s", protocol_name(c.protocol))
 	c.sent_n = len(text)
-	if error := async.ws_message_send(&c.session, .Text, transmute([]u8)text); error.kind != .None {
+	if error := async.ws_session_message_send(&c.session, .Text, transmute([]u8)text); error.kind != .None {
 		c.error = error
 	}
 }

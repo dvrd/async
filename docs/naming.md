@@ -34,7 +34,7 @@ A proc's prefix names the handle it takes first: `h2_client_*` takes
 | Advance one operation | `*_finish(handle) -> Error` | `.Pending` until the operation reached its result (`dial_finish`, `resolve_finish`); for an output, ends it (`h2_exchange_finish`, `h3_tunnel_finish`, `body_encoder_finish`). |
 | Arm the wait | `*_wait(handle) -> Error` | Same stem as the `*_finish` it serves. `.Pending`: return `.Waiting`; `.None`: return `.Yield`. |
 | Graceful drain | `*_shutdown(handle, deadline)` | Takes no new work, lets open work finish until `deadline`, then ends what is left. For anything that multiplexes work: servers, clients, connections, listeners. |
-| Close one conversation | `*_close(handle, …)` | Sends that conversation's closing message: `stream_close` (TLS close_notify), `ws_close` (a Close frame). Never frees. |
+| Close one conversation | `*_close(handle, …)` | Sends that conversation's closing message: `stream_close` (TLS close_notify), `ws_session_close` (a Close frame). Never frees. |
 | on_cancel | `*_cancel(handle) -> Resume_Result` | The task's `on_cancel`: aborts now and drives teardown; return its result. On a child handle (`h2_exchange_cancel`) it abandons the child and returns nothing. |
 | Free | `*_destroy(handle)` | Releases what the handle owns and zeroes it; idempotent on a zero handle. A destroy that can refuse (`h3_pool_destroy`, `credential_store_destroy`) returns its error. |
 | Drop a reference | `*_release(ref)` | Drops one reference to something shared (`deferred_producer_release`, `signal_release`, `offload_release`). Not a free of the owner. |
@@ -122,7 +122,10 @@ protocol's own fields (`version`, `expects_continue`, `upgrade`; `peer`,
 
 Every public root name the rules changed; none of the old names exists any
 more. "Uses" lists the files that named it before plan 035, the definition
-included; step 2 updated all of them in this repository. Saba and surf are
+included; step 2 updated all of them in this repository. Rows marked
+*(later)* came after plan 035, when a sweep of the prefix rule found names
+it had left; their "Uses" are the files before that rename
+(docs/migration.md, "One prefix per handle"). Saba and surf are
 read only: their uses are listed for their owners. Saba uses none of these
 names (its `tls.server_ticket_keys_close` and `client.client_close` are a
 capsule's and its own upstream client's).
@@ -200,10 +203,18 @@ tests/e2e/async/websocket_test.odin, docs/migration.md).
 | --- | --- | --- | --- |
 | `ws_session_step` | `ws_session_resume` | src/websocket.odin, src/server.odin, tests/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/websocket_async.odin:968 |
 | `ws_dial_end` | `ws_dial_destroy` | src/websocket.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/migration.md | surf src/websocket_async.odin:686, 882, 903 |
+| `ws_close` *(later)* | `ws_session_close` | src/websocket.odin, src/server.odin, tests/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, docs/errors.md | surf src/websocket.odin:769, 1002; Saba tests/e2e/http2_websocket/client/client.odin:467, tests/e2e/http3/websocket_client/client.odin:406 |
+| `ws_ping` *(later)* | `ws_session_ping` | src/websocket.odin, tests/websocket_test.odin, tests/e2e/async/websocket_test.odin, docs/errors.md | — |
+| `ws_message_send` *(later)* | `ws_session_message_send` | src/websocket.odin, tests/websocket_test.odin, tests/e2e/async/websocket_test.odin, tests/e2e/async/server_test.odin, tests/e2e/consumer/consumer_test.odin, examples/websocket/main.odin, README.md, docs/errors.md | surf src/websocket.odin:972; Saba tests/e2e/http2_websocket/client/client.odin:445, tests/e2e/http3/websocket_client/client.odin:386 |
+| `ws_message_next` *(later)* | `ws_session_message_next` | src/websocket.odin, tests/websocket_test.odin, docs/errors.md | surf src/websocket.odin:948 (and a comment at 1036) |
+| `ws_end_error` *(later)* | `ws_session_end_error` | src/websocket.odin, src/server.odin, tests/e2e/async/websocket_test.odin | — |
 
-`ws_session_init` keeps its name (a passive value: `*_init`). `ws_close`
-keeps its name (it sends a Close frame), and so does the `WS_Close` outcome
-type.
+`ws_session_init` keeps its name (a passive value: `*_init`). Plan 035 kept
+`ws_close` because it sends a Close frame; that justified the verb (`*_close`
+sends a conversation's closing message), not the prefix. It takes
+`^WS_Session` first, so it became `ws_session_close`, with the other procs on
+a session (`ping`, `message_send`, `message_next`, `end_error`). The types
+keep their names (`WS_Close`, `WS_Message`, ...): the prefix rule names procs.
 
 ### Unified server and client
 

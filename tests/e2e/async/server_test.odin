@@ -422,7 +422,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		}
 		config := async.WS_Config {
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
-					_ = async.ws_message_send(s, message.kind, message.payload)
+					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
 		}
 		error := async.server_websocket_accept(r, w, policy, &q.session, config)
@@ -790,7 +790,7 @@ usw_events :: proc(c: ^USW_Client) -> async.WS_Events {
 				intrinsics.atomic_store(&c.echoed, true)
 				return
 			}
-			_ = async.ws_close(s, 1000, "done")
+			_ = async.ws_session_close(s, 1000, "done")
 		},
 		on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
 			c := cast(^USW_Client)user
@@ -816,7 +816,7 @@ usw_options :: proc(c: ^USW_Client) -> async.WS_Client_Options {
 usw_send :: proc(c: ^USW_Client) {
 	text := fmt.bprintf(c.sent[:], "hello over %s", us_protocol_name(c.protocol))
 	c.sent_n = len(text)
-	if error := async.ws_message_send(&c.session, .Text, transmute([]u8)text); error.kind != .None {
+	if error := async.ws_session_message_send(&c.session, .Text, transmute([]u8)text); error.kind != .None {
 		c.error = error
 	}
 }

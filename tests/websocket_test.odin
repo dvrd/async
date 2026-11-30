@@ -85,7 +85,7 @@ ws_memory_events :: proc(m: ^WS_Memory) -> WS_Events {
 			append(&m.payloads, payload)
 			append(&m.messages, WS_Message{message.kind, payload})
 			if m.echo {
-				_ = ws_message_send(s, message.kind, message.payload)
+				_ = ws_session_message_send(s, message.kind, message.payload)
 			}
 		},
 		on_close = proc(s: ^WS_Session, close: ^WS_Close, user: rawptr) {
@@ -201,7 +201,7 @@ ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, m.armed_read, "the step waits for more input")
 
-	testing.expect_value(t, ws_message_send(&s, .Binary, transmute([]u8)string("abcdefghij")).kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("abcdefghij")).kind, Error_Kind.None)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	want := []struct {
 		fin:    bool,
@@ -221,10 +221,10 @@ ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.frames_out, 3)
 
 	// A text message must be UTF-8, and one above the limit is refused.
-	testing.expect_value(t, ws_message_send(&s, .Text, []u8{0xff}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, []u8{0xff}).kind, Error_Kind.Invalid_Config)
 }
 
-// A Ping is answered with its payload; ws_ping sends one; a client masks.
+// A Ping is answered with its payload; ws_session_ping sends one; a client masks.
 @(test)
 ws_session_answers_pings :: proc(t: ^testing.T) {
 	r: Runtime
@@ -238,17 +238,17 @@ ws_session_answers_pings :: proc(t: ^testing.T) {
 
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("abc"), false)
 	ws_memory_send(&m, true, .Pong, nil, false)
-	testing.expect_value(t, ws_ping(&s, transmute([]u8)string("hi")).kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_ping(&s, transmute([]u8)string("hi")).kind, Error_Kind.None)
 	_ = ws_session_resume(&s)
 	pong, pong_payload, pong_ok := ws_memory_next(&m, true)
 	testing.expect(t, pong_ok && pong.opcode == .Pong && pong.masked && string(pong_payload) == "abc", "the pong echoes the ping")
 	ping, ping_payload, ping_ok := ws_memory_next(&m, true)
-	testing.expect(t, ping_ok && ping.opcode == .Ping && string(ping_payload) == "hi", "ws_ping sent its ping")
+	testing.expect(t, ping_ok && ping.opcode == .Ping && string(ping_payload) == "hi", "ws_session_ping sent its ping")
 	big: [126]u8
-	testing.expect_value(t, ws_ping(&s, big[:]).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, ws_session_ping(&s, big[:]).kind, Error_Kind.Invalid_Config)
 }
 
-// ws_close sends Close after queued messages; the peer's Close finishes the
+// ws_session_close sends Close after queued messages; the peer's Close finishes the
 // handshake, the transport is finished and on_close reports a clean close.
 @(test)
 ws_session_close_handshake :: proc(t: ^testing.T) {
@@ -261,10 +261,10 @@ ws_session_close_handshake :: proc(t: ^testing.T) {
 	ws_memory_session(t, &s, &r, &m, .Server, {})
 	defer ws_session_destroy(&s)
 
-	testing.expect_value(t, ws_message_send(&s, .Text, transmute([]u8)string("last")).kind, Error_Kind.None)
-	testing.expect_value(t, ws_close(&s, 1000, "bye").kind, Error_Kind.None)
-	testing.expect_value(t, ws_close(&s, 1005, "").kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, ws_message_send(&s, .Text, transmute([]u8)string("late")).kind, Error_Kind.Closed)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("last")).kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_close(&s, 1000, "bye").kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_close(&s, 1005, "").kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("late")).kind, Error_Kind.Closed)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	text, text_payload, _ := ws_memory_next(&m)
 	testing.expect(t, text.opcode == .Text && string(text_payload) == "last", "queued messages go first")
@@ -422,7 +422,7 @@ ws_session_protocol_error_closes_1002 :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
-// Pull mode: a message waits for ws_message_next and holds reading back.
+// Pull mode: a message waits for ws_session_message_next and holds reading back.
 @(test)
 ws_session_pull_mode :: proc(t: ^testing.T) {
 	r: Runtime
@@ -438,14 +438,14 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 	ws_memory_send(&m, true, .Binary, transmute([]u8)string("two"))
 	_ = ws_session_resume(&s)
 	message: WS_Message
-	testing.expect_value(t, ws_message_next(&s, &message).kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_message_next(&s, &message).kind, Error_Kind.None)
 	testing.expect(t, message.kind == .Text && string(message.payload) == "one")
-	testing.expect_value(t, ws_message_next(&s, &message).kind, Error_Kind.Pending)
+	testing.expect_value(t, ws_session_message_next(&s, &message).kind, Error_Kind.Pending)
 	_ = ws_session_resume(&s)
-	testing.expect_value(t, ws_message_next(&s, &message).kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_message_next(&s, &message).kind, Error_Kind.None)
 	testing.expect(t, message.kind == .Binary && string(message.payload) == "two")
 
-	// Once the peer closed and nothing is left, ws_message_next says how the
+	// Once the peer closed and nothing is left, ws_session_message_next says how the
 	// session ended instead of a false that looked like "nothing yet".
 	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe8})
 	m.inbound_end = true
@@ -454,7 +454,7 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expect_value(t, ws_message_next(&s, &message).kind, Error_Kind.Peer_Closed)
+	testing.expect_value(t, ws_session_message_next(&s, &message).kind, Error_Kind.Peer_Closed)
 }
 
 // A message above max_message_bytes is a bound reached (.Capacity), not the
@@ -471,9 +471,9 @@ ws_message_send_kinds :: proc(t: ^testing.T) {
 	ws_memory_session(t, &s, &r, &m, .Server, {max_message_bytes = 8})
 	defer ws_session_destroy(&s)
 	payload: [16]u8
-	testing.expect_value(t, ws_message_send(&s, .Binary, payload[:]).kind, Error_Kind.Capacity)
-	testing.expect_value(t, ws_message_send(&s, .Text, []u8{0xff}).kind, Error_Kind.Invalid_Config)
-	testing.expect_value(t, ws_ping(&s, make([]u8, 126, context.temp_allocator)).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload[:]).kind, Error_Kind.Capacity)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, []u8{0xff}).kind, Error_Kind.Invalid_Config)
+	testing.expect_value(t, ws_session_ping(&s, make([]u8, 126, context.temp_allocator)).kind, Error_Kind.Invalid_Config)
 }
 
 // With no traffic the step arms the idle deadline; once it passed, the next
@@ -594,8 +594,8 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 	defer ws_session_destroy(&s)
 
 	m.blocked = true
-	testing.expect_value(t, ws_message_send(&s, .Binary, transmute([]u8)string("12345")).kind, Error_Kind.None)
-	testing.expect_value(t, ws_message_send(&s, .Binary, transmute([]u8)string("67890")).kind, Error_Kind.Pending)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("12345")).kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("67890")).kind, Error_Kind.Pending)
 	_ = ws_session_resume(&s)
 	testing.expect(t, s._write_deadline != {} && m.armed == s._write_deadline, "the write deadline is armed")
 	m.blocked, m.write_limit = false, 1
@@ -603,7 +603,7 @@ ws_session_waits_for_write_room :: proc(t: ^testing.T) {
 	header, payload, ok := ws_memory_next(&m)
 	testing.expect(t, ok && header.opcode == .Binary && string(payload) == "12345")
 	testing.expect_value(t, s._write_deadline, Deadline{})
-	testing.expect_value(t, ws_message_send(&s, .Binary, transmute([]u8)string("67890")).kind, Error_Kind.None)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("67890")).kind, Error_Kind.None)
 }
 
 // Calls on a session that was never initialised or bound fail without
@@ -613,17 +613,17 @@ ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 	s: WS_Session
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect_value(t, ws_session_cancel(&s), Resume_Result.Done)
-	testing.expect_value(t, ws_message_send(&s, .Text, nil).kind, Error_Kind.Not_Initialized)
-	testing.expect_value(t, ws_close(&s, 1000, "").kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, ws_session_close(&s, 1000, "").kind, Error_Kind.Not_Initialized)
 	message: WS_Message
-	testing.expect_value(t, ws_message_next(&s, &message).kind, Error_Kind.Not_Initialized)
+	testing.expect_value(t, ws_session_message_next(&s, &message).kind, Error_Kind.Not_Initialized)
 	testing.expect_value(t, ws_session_protocol(&s), "")
 	ws_session_destroy(&s)
 
 	testing.expect_value(t, ws_session_init(&s, .Server, {}).kind, Error_Kind.None)
 	testing.expect_value(t, ws_session_init(&s, .Server, {}).kind, Error_Kind.Already_Initialized)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
-	testing.expect_value(t, ws_message_send(&s, .Text, nil).kind, Error_Kind.Wrong_Phase)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, nil).kind, Error_Kind.Wrong_Phase)
 	testing.expect_value(t, ws_session_bind(&s, H1_Upgrade{}).kind, Error_Kind.Not_Initialized)
 	ws_session_destroy(&s)
 	testing.expect(t, s._self == nil)

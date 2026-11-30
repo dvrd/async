@@ -1920,7 +1920,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			// drives it, and it ends as a clean close or at its close timeout.
 			if server_stopping(s) && !conn.going_away {
 				conn.going_away = true
-				_ = ws_close(conn.request._ws, 1001, "server shutdown")
+				_ = ws_session_close(conn.request._ws, 1001, "server shutdown")
 			}
 			// The session drives the Stream and closes it.
 			result := ws_session_resume(conn.request._ws)
@@ -2173,7 +2173,7 @@ server_ws_end :: proc(conn: ^Server_Connection) {
 	closing, _ := ws_session_closed(rec._ws)
 	rec._closed, rec._reset = true, !closing.clean
 	if !closing.clean {
-		rec._reason = ws_end_error(rec._ws)
+		rec._reason = ws_session_end_error(rec._ws)
 	}
 	_ = s._handler(rec, cast(^Server_Response)rec, s._user)
 	server_h1_end(conn)
