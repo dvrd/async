@@ -54,6 +54,23 @@ saturating_add :: proc(a, b: i64) -> i64 {
 	return a + b
 }
 
+// Every event procedure that is handed a time records it, so an event that
+// is not (keys discarded, the handshake armed) happens at the latest one.
+@(private)
+observe_time :: proc(m: ^Model, now: i64) {
+	if now > m.clock {
+		m.clock = now
+	}
+}
+
+// The events at which RFC 9002 calls SetLossDetectionTimer anchor the
+// anti-deadlock timer, which then runs one PTO from that event.
+@(private)
+rearm_timer :: proc(m: ^Model) {
+	m.timer_anchor = m.clock
+	m.has_timer_anchor = true
+}
+
 @(private)
 pto_duration :: proc(m: ^Model, space: Space) -> i64 {
 	varied := m.rttvar
@@ -128,7 +145,14 @@ loss_detection_timer :: proc(m: ^Model, now: i64, allow_application_pto: bool = 
 			kind = .Anti_Deadlock_Handshake
 			sp = .Handshake
 		}
-		return {armed = true, at = saturating_add(now, pto_duration(m, sp)), space = sp, kind = kind}
+		// From the event that armed it (RFC 9002 Appendix A.8), so a later
+		// query does not push it back. A model with no such event yet runs
+		// from the query.
+		from := now
+		if m.has_timer_anchor {
+			from = m.timer_anchor
+		}
+		return {armed = true, at = saturating_add(from, pto_duration(m, sp)), space = sp, kind = kind}
 	}
 	best: i64
 	best_space: Space
@@ -304,6 +328,7 @@ acknowledge :: proc(
 	if m.spaces[si].discarded {
 		return 0, .Discarded
 	}
+	observe_time(m, now)
 	if lost_out != nil && len(lost_out) < len(m.packets[si]) {
 		return 0, .Destination_Undersized
 	}
@@ -369,6 +394,7 @@ acknowledge :: proc(
 	if peer_completed(m) {
 		m.pto_count = 0
 	}
+	rearm_timer(m)
 	return lost_n, .None
 }
 
@@ -389,11 +415,14 @@ on_timeout :: proc(
 	if now < timer.at {
 		return 0, .None, .Invalid_Input
 	}
+	observe_time(m, now)
 	if timer.kind == .Loss {
 		lost_n, err = detect_lost(m, now, int(timer.space), lost_out)
+		rearm_timer(m)
 		return lost_n, .Loss, err
 	}
 	m.pto_count += 1
+	rearm_timer(m)
 	return 0, timer.kind, .None
 }
 
@@ -424,6 +453,7 @@ discard_space :: proc(m: ^Model, space: Space) -> Error {
 	sp.has_loss_at = false
 	sp.ack_eliciting_flight = 0
 	m.pto_count = 0
+	rearm_timer(m)
 	return .None
 }
 
@@ -431,7 +461,10 @@ arm_handshake :: proc(m: ^Model) -> Error {
 	if m == nil || !m.initialized || m.closed {
 		return .Invalid_State
 	}
-	m.handshake_armed = true
+	if !m.handshake_armed {
+		m.handshake_armed = true
+		rearm_timer(m)
+	}
 	return .None
 }
 

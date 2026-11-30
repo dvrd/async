@@ -431,6 +431,60 @@ conn_establishes_and_exchanges_streams :: proc(t: ^testing.T) {
 	testing.expect(t, re == .None && fin && rn == len(reply) && bytes.equal(got[:rn], reply[:]))
 }
 
+// RFC 9002 section 6.2.2.1: a client whose Initial was acknowledged has
+// nothing ack-eliciting in flight, yet the server may be blocked on its
+// anti-amplification limit. The client arms the PTO from the event that set
+// the timer and sends a probe when it fires, after one PTO rather than at the
+// idle timeout. Looking at the timer later must not push the deadline back.
+@(test)
+conn_client_sends_an_anti_deadlock_probe_after_one_pto :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	_, ce := post(p, p.client, {delay = 20})
+	testing.expect_value(t, ce, .None)
+	p.link.now = 20
+	testing.expect_value(t, deliver(p, 20), .None)
+	// The server's first datagram acknowledges the Initial; every later one
+	// is lost, as if the server had reached its amplification limit.
+	_, se := post(p, p.server, {delay = 20})
+	testing.expect_value(t, se, .None)
+	p.link.now = 40
+	testing.expect_value(t, deliver(p, 40), .None)
+	buf: [conn.MAX_DATAGRAM]u8
+	for _ in 0 ..< 8 {
+		n, e := conn.pump(p.client, 40, buf[:])
+		testing.expect_value(t, e, .None)
+		if n == 0 {
+			break
+		}
+	}
+	testing.expect(t, !conn.established(p.client))
+	timer := conn.timer(p.client, 40)
+	testing.expect(t, timer.armed && !timer.idle, "the client arms a PTO, not only the idle timeout")
+	testing.expect(
+		t,
+		timer.kind == .Anti_Deadlock_Initial || timer.kind == .Anti_Deadlock_Handshake,
+		"nothing ack-eliciting is in flight",
+	)
+	at := timer.at
+	testing.expect(t, at > 40)
+	for now in ([]i64{41, at - 1, at, at + 500}) {
+		later := conn.timer(p.client, now)
+		testing.expect(t, later.armed && !later.idle)
+		testing.expect_value(t, later.at, at)
+	}
+	_, early := conn.on_timeout(p.client, at - 1, buf[:])
+	testing.expect_value(t, early, .Not_Ready)
+	n, te := conn.on_timeout(p.client, at, buf[:])
+	testing.expect_value(t, te, .None)
+	testing.expect(t, n > 0, "the anti-deadlock probe is sent")
+	testing.expect_value(t, conn.stats(p.client).pto_count, 1)
+	// The next one is backed off and runs from this timeout.
+	next := conn.timer(p.client, at + 1)
+	testing.expect(t, next.armed && !next.idle && next.at > at)
+}
+
 @(test)
 conn_loss_duplicate_reorder_stall_and_timers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)

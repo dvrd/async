@@ -384,6 +384,8 @@ emit :: proc(m: ^Model, now: i64, dst: []u8, req: Emit) -> (int, Error) {
 			sp.ack_eliciting_flight += 1
 			sp.last_ack_eliciting_at = now
 		}
+		observe_time(m, now)
+		rearm_timer(m)
 		note_peaks(m)
 		// The window is in use once half of it is in flight (as Linux's
 		// tcp_is_cwnd_limited in slow start): a sender handed its data a piece
@@ -406,6 +408,7 @@ emit :: proc(m: ^Model, now: i64, dst: []u8, req: Emit) -> (int, Error) {
 	if req.connection_close {
 		release_all(m)
 	}
+	observe_time(m, now)
 	if m.role == .Client && req.space == .Handshake {
 		_ = discard_space(m, .Initial)
 	}
@@ -505,6 +508,7 @@ receive :: proc(m: ^Model, now: i64, path: u32, datagram: []u8) -> Error {
 	if now < 0 {
 		return .Invalid_Input
 	}
+	observe_time(m, now)
 	if storage_alias(m, datagram) {
 		return .Overlap
 	}
@@ -698,7 +702,10 @@ receive :: proc(m: ^Model, now: i64, path: u32, datagram: []u8) -> Error {
 		release_all(m)
 	}
 	if space == .Handshake {
-		m.handshake_armed = true
+		if !m.handshake_armed {
+			m.handshake_armed = true
+			rearm_timer(m)
+		}
 		if m.role == .Server {
 			m.address_validated = true
 		}

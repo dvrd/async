@@ -109,3 +109,15 @@ emit_and_receive_refuse_an_uninitialised_model :: proc(t: ^testing.T) {
 mem_bytes_of :: proc(p: ^Packet) -> []u8 {
 	return (cast([^]u8)p)[:size_of(Packet)]
 }
+
+// A packet sent in flight is an event that sets the loss detection timer
+// (RFC 9002 Appendix A.5), so it anchors the anti-deadlock timer.
+@(test)
+emit_in_flight_anchors_the_loss_detection_timer :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	buf: [1200]u8
+	n, err := emit(&h.m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect(t, err == .None && n == 1200)
+	testing.expect(t, h.m.has_timer_anchor && h.m.timer_anchor == 50 && h.m.clock == 50)
+}

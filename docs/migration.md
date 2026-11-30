@@ -6,6 +6,12 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A QUIC client sends its anti-deadlock probe after one PTO
+
+Before the handshake is confirmed, a client with nothing ack-eliciting in flight (its Initial acknowledged, the server's next flight not arrived, for example because the server is at its anti-amplification limit) arms a PTO to probe the server (RFC 9002 section 6.2.2.1). The harness computed that deadline from the time it was asked for, so every look at the connection's timer pushed it one PTO further out, `on_timeout` answered `.Not_Ready`, and the probe never went out: such a connection stalled until its idle timeout. The deadline now runs from the event that armed it (a packet sent, an ACK that acknowledged packets, a timeout handled, keys discarded, Handshake keys installed), as in RFC 9002 Appendix A.8, and backs off as every PTO does. `harness.Model` gains the fields `clock`, `timer_anchor` and `has_timer_anchor`; the loss and probe timers do not change.
+
+**Hosts check**: nothing to change. An HTTP/3 client whose server's handshake flight is lost now probes after about one second instead of waiting for the idle timeout; a test that counted a client's datagrams during a stalled handshake sees the probes.
+
 ### QUIC packet numbers are long enough to decode
 
 A behaviour fix of the QUIC sender (`quic/harness` `pn_wire_length`, used by `quic/conn` for every packet). No names change.

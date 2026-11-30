@@ -137,6 +137,89 @@ on_timeout_counts_ptos_and_refuses_early_calls :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error.Invalid_Input) // the backed-off probe is later
 }
 
+// RFC 9002 section 6.2.2.1 and Appendix A.8: a client with nothing in flight
+// before the handshake is confirmed arms the PTO from the event that set the
+// timer. A later look at the timer must not push it back, or it never fires.
+@(test)
+anti_deadlock_timer_runs_from_the_event_that_armed_it :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	h.ip[0] = {active = true, in_flight = true, ack_eliciting = true, sent_at = 0, sent_bytes = 1200, stream_slot = -1}
+	m.live_packets = 1
+	m.peak_packets = 1
+	m.bytes_in_flight = 1200
+	m.spaces[0].ack_eliciting_flight = 1
+	_, err := acknowledge(m, 100, .Initial, 0, 0, 0, false, 0, nil)
+	testing.expect_value(t, err, Error.None)
+	// RTT 100, rttvar 50: one PTO is 100 + 4*50 = 300 from the ACK at 100.
+	testing.expect_value(t, pto_duration(m, .Initial), i64(300))
+	for now in ([]i64{100, 200, 399, 5000}) {
+		timer := loss_detection_timer(m, now)
+		testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.space == .Initial)
+		testing.expect_value(t, timer.at, i64(400))
+	}
+	_, _, early := on_timeout(m, 399, nil)
+	testing.expect_value(t, early, Error.Invalid_Input)
+	testing.expect_value(t, m.pto_count, 0)
+	_, kind, fired := on_timeout(m, 400, nil)
+	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Initial)
+	testing.expect_value(t, m.pto_count, 1)
+	// The next one runs from the timeout, backed off: 400 + 2*300.
+	testing.expect_value(t, loss_detection_timer(m, 401).at, i64(1000))
+	testing.expect_value(t, loss_detection_timer(m, 999).at, i64(1000))
+	_, _, early = on_timeout(m, 999, nil)
+	testing.expect_value(t, early, Error.Invalid_Input)
+	_, kind, fired = on_timeout(m, 1003, nil)
+	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Initial)
+	testing.expect_value(t, m.pto_count, 2)
+	testing.expect_value(t, loss_detection_timer(m, 1100).at, i64(1003 + 4 * 300))
+	// Handshake keys rearm it from the latest time the model was handed.
+	testing.expect_value(t, arm_handshake(m), Error.None)
+	timer := loss_detection_timer(m, 2000)
+	testing.expect(t, timer.kind == .Anti_Deadlock_Handshake && timer.space == .Handshake)
+	testing.expect_value(t, timer.at, i64(1003 + 4 * 300))
+	_, kind, fired = on_timeout(m, 1003 + 4 * 300, nil)
+	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Handshake)
+	testing.expect_value(t, m.pto_count, 3)
+	// The probe and loss kinds still run from their packets.
+	m.spaces[1].ack_eliciting_flight = 1
+	m.spaces[1].last_ack_eliciting_at = 50
+	timer = loss_detection_timer(m, 9000)
+	testing.expect(t, timer.kind == .Probe && timer.at == 50 + 8 * 300)
+	m.spaces[1].has_loss_at = true
+	m.spaces[1].loss_at = 70
+	timer = loss_detection_timer(m, 9000)
+	testing.expect(t, timer.kind == .Loss && timer.at == 70)
+}
+
+@(test)
+anti_deadlock_timer_anchors_at_discard_and_without_an_event_at_the_query :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	// No event yet: the timer runs from the query, as before.
+	testing.expect_value(t, loss_detection_timer(m, 100).at, i64(100 + 997))
+	observe_time(m, 250)
+	observe_time(m, 200) // the clock never runs backwards
+	testing.expect_value(t, m.clock, i64(250))
+	testing.expect_value(t, discard_space(m, .Initial), Error.None)
+	testing.expect(t, m.has_timer_anchor && m.timer_anchor == 250)
+	testing.expect_value(t, loss_detection_timer(m, 900).at, i64(250 + 997))
+	// A space already discarded is no event.
+	observe_time(m, 600)
+	testing.expect_value(t, discard_space(m, .Initial), Error.None)
+	testing.expect_value(t, m.timer_anchor, i64(250))
+	// Neither is arming the handshake twice.
+	testing.expect_value(t, arm_handshake(m), Error.None)
+	testing.expect_value(t, m.timer_anchor, i64(600))
+	observe_time(m, 700)
+	testing.expect_value(t, arm_handshake(m), Error.None)
+	testing.expect_value(t, m.timer_anchor, i64(600))
+	rearm_timer(m)
+	testing.expect_value(t, m.timer_anchor, i64(700))
+}
+
 @(test)
 loss_delay_is_nine_eighths_of_the_larger_rtt :: proc(t: ^testing.T) {
 	h: Unit_Hold

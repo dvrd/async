@@ -157,6 +157,14 @@ Model :: struct {
 	handshake_armed:          bool,
 	peer_validated_us:        bool,
 	pto_count:                int,
+	// The latest time an event procedure was handed, and the time of the last
+	// event at which RFC 9002 calls SetLossDetectionTimer (a packet sent in
+	// flight, an ACK that acknowledged packets, a timeout handled, keys
+	// discarded, the handshake armed). The anti-deadlock timer runs from that
+	// event (RFC 9002 section 6.2.2.1, Appendix A.8), not from the query.
+	clock:                    i64,
+	timer_anchor:             i64,
+	has_timer_anchor:         bool,
 	congestion_window:        int,
 	bytes_in_flight:          int,
 	ssthresh:                 i64,
@@ -497,6 +505,7 @@ migrate_path :: proc(m: ^Model, now: i64) {
 	if m == nil || !m.initialized {
 		return
 	}
+	observe_time(m, now)
 	m.path_epoch += 1
 	m.bytes_in_flight = 0
 	m.congestion_window = initial_window(m.max_datagram_size)
@@ -603,6 +612,7 @@ reject_early_packets :: proc(model: ^Model) -> Error {
 	model.spaces[int(Space.Application)].has_loss_at = false
 	model.spaces[int(Space.Application)].ack_eliciting_flight = 0
 	model.pto_count = 0
+	rearm_timer(model)
 	return .None
 }
 
