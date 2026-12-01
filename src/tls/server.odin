@@ -1116,8 +1116,9 @@ server_hello_psk_valid :: proc(identities, binders: []u8) -> bool {
 }
 
 // Conservative full-handshake offer selection only. It neither authenticates
-// keys nor admits a certificate chain. D153 must match the actual chain's
-// signature metadata against signature_algorithms_cert (fallback: algorithms).
+// keys nor admits a certificate chain: start_flight checks the key's
+// CertificateVerify scheme, and sends the chain whatever
+// signature_algorithms_cert names (RFC 8446 section 4.4.2.2, as Go).
 // No PSK, 0-RTT, ALPN selection, QUIC binding, or HRR state is implemented here.
 server_client_hello_negotiate :: proc(
 	hello: Server_Client_Hello_View,
@@ -1693,10 +1694,11 @@ engine_server_handshake_start_flight :: proc(
 		return .Unsupported_Offer
 	}
 	owner._selection.signature = cast(Signature_Scheme)u16(scheme)
-	offers := owner._hello.signature_algorithms_cert
-	if len(offers) == 0 {
-		offers = owner._hello.signature_algorithms
-	}
+	// The chain is sent whatever signature_algorithms_cert names, as Go's
+	// crypto/tls sends it: RFC 8446 section 4.4.2.2 has a server that cannot
+	// match the client's list send a chain of its choice, and the client's
+	// verification decides. Only the CertificateVerify scheme above is bound
+	// to the client's offer.
 	count := credential_certificate_count(credential)
 	if count < 1 || count > 16 {
 		// A chain that is empty or longer than a Certificate message takes.
@@ -1706,47 +1708,9 @@ engine_server_handshake_start_flight :: proc(
 	total := 0
 	for index in 0 ..< count {
 		der, de := credential_certificate_der(credential, index)
-		metadata, me := credential_certificate_algorithms(credential, index)
-		if de != nil || me != nil {
-			if de == nil do de = me
+		if de != nil {
 			server_handshake_fail(owner, de)
 			return de
-		}
-		// Conservative chain profile: RSA PKCS1 SHA256/384/512, PSS SHA256
-		// with an RSAE issuer, or ECDSA SHA256/P-256. Signature policy is separate
-		// from the leaf's CertificateVerify key. Even roots must match here.
-		scheme := server_flight_certificate_scheme(metadata.signature)
-		if metadata.signature == .ECDSA_SHA256 || metadata.signature == .RSA_PSS {
-			issuer_index := min(index + 1, count - 1)
-			issuer, ie := credential_certificate_algorithms(credential, issuer_index)
-			if ie != nil {
-				server_handshake_fail(owner, ie)
-				return ie
-			}
-			if metadata.signature == .ECDSA_SHA256 {
-				if issuer.subject_key != .ECDSA_P256 {
-					server_handshake_fail(owner, .Unsupported_Offer)
-					return .Unsupported_Offer
-				}
-			} else {
-				parameters, pe := credential_certificate_pss_parameters(credential, index)
-				if pe != nil {
-					server_handshake_fail(owner, pe)
-					return pe
-				}
-				if issuer.subject_key != .RSA ||
-				   parameters.digest != .SHA256 ||
-				   parameters.mgf_digest != .SHA256 ||
-				   parameters.salt_length != 32 {
-					server_handshake_fail(owner, .Unsupported_Offer)
-					return .Unsupported_Offer
-				}
-				scheme = 0x0804
-			}
-		}
-		if scheme == 0 || !server_hello_offer_contains(offers, scheme) {
-			server_handshake_fail(owner, .Unsupported_Offer)
-			return .Unsupported_Offer
 		}
 		if len(der) == 0 || len(der) > 0xffffff - 5 || total > 0xffffff - 4 - 5 - len(der) {
 			server_handshake_fail(owner, .Limit_Exceeded)
@@ -1757,22 +1721,6 @@ engine_server_handshake_start_flight :: proc(
 	owner._flight.count, owner._flight.certificate_bytes = count, total
 	owner._flight.stage = .Hello
 	return nil
-}
-
-@(private)
-server_flight_certificate_scheme :: proc(algorithm: x509.Signature_Algorithm) -> u16 {
-	#partial switch algorithm {
-	case .ECDSA_SHA256:
-		return 0x0403
-	case .RSA_SHA256:
-		return 0x0401
-	case .RSA_SHA384:
-		return 0x0501
-	case .RSA_SHA512:
-		return 0x0601
-	case:
-		return 0
-	}
 }
 
 @(private)

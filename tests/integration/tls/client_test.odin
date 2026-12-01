@@ -1027,6 +1027,68 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, tls.certificate_close(credentials_store), tls.Certificate_Error.None)
 }
 
+// The server serves a chain shaped like Let's Encrypt's ECDSA ones (P-384
+// issuers signing with ecdsa-with-SHA384) and the client verifies it to its
+// P-384 root.
+@(test)
+dial_until_verifies_a_chain_signed_with_ecdsa_sha384 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	credentials_store, store_error := tls.certificate_from_pem(
+		#load("../../testdata/credentials/p384-chain.pem"),
+		#load("../../testdata/credentials/p256.pem"),
+	)
+	testing.expect_value(t, store_error, nil)
+	defer tls.certificate_destroy(credentials_store)
+	listener, port := dial_listener()
+	defer net.close(listener)
+	server := new(Dial_Server)
+	defer free(server)
+	server.listener, server.store = listener, credentials_store
+	server.task = {
+		data = server,
+		resume = dial_server_resume,
+		on_cancel = dial_server_cancel,
+		on_done = proc(p: rawptr) {sync.post(&(cast(^Dial_Server)p).finished)},
+	}
+	assert(async.init(&server.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	assert(async.start(&server.r) == nil)
+	worker := thread.create_and_start_with_poly_data(server, dial_server_accept)
+
+	pool := new(tls.Cert_Pool)
+	defer free(pool)
+	defer tls.cert_pool_destroy(pool)
+	added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/p384-chain-root.pem"))
+	testing.expect(t, added && roots_error == nil)
+	conn := new(tls.Conn)
+	defer free(conn)
+	allow :: proc(_: string, _: []net.Endpoint, _: rawptr) -> bool {return true}
+	result := tls.dial_until(
+		conn,
+		"127.0.0.1",
+		port,
+		{server_name = "localhost", root_cas = pool.roots[:pool.count]},
+		time.time_add(time.now(), 5 * time.Second),
+		allow,
+		nil,
+	)
+	testing.expect_value(t, result, nil)
+	if result == nil {
+		testing.expect(t, tls.connection_state(conn).handshake_complete)
+		_ = tls.conn_close(conn)
+	}
+
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expect(t, server.handshook && server.closed)
+	testing.expect_value(t, server.result, nil)
+	assert(async.wait_idle(&server.r) == nil)
+	async.shutdown(&server.r)
+	testing.expect_value(t, async.join(&server.r), nil)
+	testing.expect_value(t, async.destroy(&server.r), nil)
+	testing.expect_value(t, tls.certificate_close(credentials_store), tls.Certificate_Error.None)
+}
+
 // The policy sees the resolved set before any connect: the listener never
 // receives a connection.
 @(test)

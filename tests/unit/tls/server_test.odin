@@ -2193,7 +2193,9 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 server_flight_admission_rejections :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
-	for mode in 0 ..< 5 {
+	// Mode 0 was a ClientHello whose signature_algorithms leave out the
+	// chain's algorithm, which is no rejection: the chain is sent.
+	for mode in 1 ..< 5 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
 		}
@@ -2227,17 +2229,6 @@ server_flight_admission_rejections :: proc(t: ^testing.T) {
 		testing.expect_value(t, stats.active_leases, 0)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-	}
-	for algorithm in x509.Signature_Algorithm {
-		scheme := server_flight_certificate_scheme(algorithm)
-		testing.expect_value(
-			t,
-			scheme != 0,
-			algorithm == .RSA_SHA256 ||
-			algorithm == .RSA_SHA384 ||
-			algorithm == .RSA_SHA512 ||
-			algorithm == .ECDSA_SHA256,
-		)
 	}
 }
 
@@ -2862,7 +2853,9 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 		o: Server_Handshake
 		owner_test_ready(t, &o, &a, hello)
 		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
-		if mode != 0 {
+		// Mode 3's signature_algorithms_cert leaves out the chain's own
+		// algorithm: the chain is sent all the same.
+		if mode != 0 && mode != 3 {
 			testing.expect_value(t, e, .Unsupported_Offer)
 		} else {
 			testing.expect_value(t, e, nil)
@@ -2893,8 +2886,75 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 	}
 }
 
+// A chain shaped like Let's Encrypt's ECDSA ones (P-384 issuers signing with
+// ecdsa-with-SHA384 over a P-256 leaf) is served whether the client lists
+// ecdsa_secp384r1_sha384 in signature_algorithms_cert (mode 1), lists only
+// other schemes (mode 2) or sends none (mode 0): the flight runs to the
+// client's Finished with both certificates.
 @(test)
-server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
+server_serves_a_chain_signed_with_ecdsa_sha384 :: proc(t: ^testing.T) {
+	for mode in 0 ..< 3 {
+		credential, ce := credential_create(
+			#load("../../tests/testdata/credentials/p384-chain.pem"),
+			#load("../../tests/testdata/credentials/p256.pem"),
+			{},
+			context.allocator,
+		)
+		testing.expect_value(t, ce, nil)
+		assert(credential != nil)
+		leaf, _ := credential_certificate_algorithms(credential, 0)
+		issuer, _ := credential_certificate_algorithms(credential, 1)
+		testing.expect_value(t, leaf.signature, x509.Signature_Algorithm.ECDSA_SHA384)
+		testing.expect_value(t, issuer.signature, x509.Signature_Algorithm.ECDSA_SHA384)
+		testing.expect_value(t, issuer.subject_key, x509.Public_Key_Algorithm.ECDSA_P384)
+		store, se := certificate_create({}, context.allocator)
+		assert(se == nil)
+		assert(certificate_publish(store, &credential) == nil)
+		share := hello_test_share()
+		base := hello_test_extensions(share[:])
+		base[2].data = []u8{0, 2, 4, 3}
+		exts: [6]Hello_Test_Extension
+		copy(exts[:], base[:])
+		exts[5] = {50, []u8{0, 4, 5, 3, 4, 3}}
+		if mode == 2 {
+			exts[5].data = []u8{0, 4, 4, 3, 8, 4}
+		}
+		storage: [1024]u8
+		hello := hello_test_wire(storage[:], exts[:5 if mode == 0 else 6])
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		owner_test_ready(t, &o, &a, hello)
+		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, o._flight.count, 2)
+		saw_certificate := false
+		for _ in 0 ..< 100 {
+			event, ee := engine_server_handshake_peek(&o)
+			testing.expect_value(t, ee, nil)
+			if event.kind == .None {
+				break
+			}
+			testing.expect(t, event.kind != .Fatal)
+			if event.kind == .Handshake_Bytes && len(event.bytes) > 4 && event.bytes[0] == 11 {
+				saw_certificate = true
+			}
+			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
+		}
+		testing.expect(t, saw_certificate)
+		testing.expect_value(t, o._phase, .Await_Client_Finished)
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+		testing.expect_value(t, certificate_destroy(store), nil)
+	}
+}
+
+// The chain is sent whatever its signatures and whatever
+// signature_algorithms_cert names (RFC 8446 section 4.4.2.2, as Go): only the
+// leaf key's CertificateVerify scheme must be one the client offers (mode 9).
+@(test)
+server_sends_its_chain_whatever_signature_algorithms_cert_names :: proc(t: ^testing.T) {
 	for mode in 0 ..< 10 {
 		chain := #load("../../tests/testdata/credentials/pss-rsa-chain.pem")
 		key := #load("../../tests/testdata/credentials/rsa2048.pem")
@@ -2948,7 +3008,7 @@ server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
 		o: Server_Handshake
 		owner_test_ready(t, &o, &a, hello)
 		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
-		good := mode == 0 || mode == 1 || mode == 7
+		good := mode != 9
 		testing.expect_value(t, e, nil if good else Error(.Unsupported_Offer))
 		before, _ := certificate_stats(store)
 		testing.expect_value(t, before.active_leases, 1 if good else 0)

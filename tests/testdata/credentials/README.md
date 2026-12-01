@@ -37,3 +37,9 @@ NULL or absent is required; native X509 must reject them before publication.
 `localhost`, valid 2020–2040; `go run server.go -generate -dir .` recreates
 them. The ALPN interop peer and the connection gate's reference peer read this
 directory with `-dir`.
+
+`p384-chain.pem` (leaf, intermediate) and `p384-chain-root.pem` are shaped like
+Let's Encrypt's ECDSA chains: a P-384 root signs a P-384 intermediate, which
+signs a `localhost` leaf whose key is the public P-256 scalar 1 of `p256.pem`,
+each with ecdsa-with-SHA384, valid 2020–2040. `go run generate_p384_chain.go .`
+recreates them with fresh root and intermediate keys.
