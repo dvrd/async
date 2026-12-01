@@ -648,6 +648,14 @@ Kept, with the rule written down: `h1_response_min_rate`, `h2_response_min_rate`
 
 **Hosts check**: rename the calls above (a word-boundary replace is enough). A positional `H1_Request{…}` literal must follow the new order; one that names its fields is unaffected. surf calls `ws_close`, `ws_message_send` and `ws_message_next`; Saba's websocket e2e clients call `ws_close` and `ws_message_send`; neither names the other old names.
 
+### A budget refusal is told from out of memory per thread
+
+A behaviour fix of the facades that report a budget refusal as `.Capacity` (the HTTP/1.1 client and server, the HTTP/2 server's trailer copies, websocket sessions), and an addition to `shared:async/budget`: `Thread_Rejections` and `thread_rejections`. No names change.
+
+| Before | Now |
+| --- | --- |
+| A facade told a scope's refusal of its `make` from out of memory by reading the Binding's `budget_stats(binding).rejected` before and after it. With a Binding shared by several threads, another thread's refusal in between made a real out-of-memory read as `.Capacity`, with that other allocation's `last_rejection` as the failure's `budget` | The budget allocator also counts its refusals per calling thread (`budget.thread_rejections()`: the count and the latest reason), and the facades read that count, so only the refusal of their own allocation is `.Capacity`. **Hosts check**: nothing to change |
+
 ### A budget refusal names its reason after a plain make
 
 A behaviour fix of `h1_exchange_failure` and `h1_server_failure`, and a field added to `budget.Stats` (what `budget_stats` returns): `last_rejection`. No names change.

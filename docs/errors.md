@@ -940,7 +940,8 @@ Changed after v0.10.0:
   `.Invalid_Config`.
 - **Budget refusal of a plain `make`:** a `make` through a budget
   allocator that the scope refused now names the reason. The budget allocator
-  records it in `budget.Stats.last_rejection` (`record_failure`,
+  records it in `budget.Stats.last_rejection` and, for the refusing thread
+  alone, in `budget.thread_rejections()` (`record_failure`,
   src/budget/allocator.odin), and `allocation_failure_budget`
   (src/errors.odin) returns it with the `.Capacity` `Error`, so
   `h1_exchange_failure` and `h1_server_failure` report `budget =

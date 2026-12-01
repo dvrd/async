@@ -35,7 +35,7 @@ budget_answers_map_to_their_rows :: proc(t: ^testing.T) {
 
 // A make through a budget allocator fails with .Out_Of_Memory whether the
 // budget refused or the backing did; allocation_failure tells them apart by
-// the binding's refusal count.
+// this thread's refusal count.
 @(test)
 allocation_failure_tells_a_refusal_from_out_of_memory :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 64})
