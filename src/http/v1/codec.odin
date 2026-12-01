@@ -27,6 +27,16 @@ Response_Head :: struct {
 response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int, err: http.Error) {
 	end := bytes.index(src, []u8{13, 10, 13, 10})
 
+	// A bare LF ends no line here (bare_lf_index): a status line cut by one is
+	// .Invalid_Status, a field line .Invalid_Header, and either fails at once
+	// rather than waiting for a CRLF CRLF.
+	if bare := bare_lf_index(cast(string)(src if end < 0 else src[:end + 4])); bare >= 0 {
+		if bytes.index(src[:bare], []u8{13, 10}) < 0 {
+			return {}, 0, .Invalid_Status
+		}
+		return {}, 0, .Invalid_Header
+	}
+
 	if end < 0 {
 		if len(src) >= http.MAX_HEADER_SIZE {
 			return {}, 0, .Header_Oversized
@@ -595,18 +605,43 @@ request_leading_empty :: proc(raw: string) -> int {
 	return skipped
 }
 
+// Index of the first LF in s that does not end a CRLF, -1 when there is none.
+// RFC 9112 section 2.2 lets a recipient reject a line that ends in a bare LF,
+// and this library does in every head it reads: a request head is a 400 and a
+// response head a protocol failure, so the two framings never disagree on
+// where a line ends. An empty line before the request line is a CRLF too: a
+// bare LF there is rejected like any other.
+bare_lf_index :: proc(s: string) -> int {
+	at := 0
+
+	for {
+		found := strings.index_byte(s[at:], '\n')
+
+		if found < 0 {
+			return -1
+		}
+		if at + found == 0 || s[at + found - 1] != '\r' {
+			return at + found
+		}
+		at += found + 1
+	}
+}
+
 // Length of the first request head in raw, from its first byte through the
 // blank line, counting any empty lines before the request line. -1 while the
-// head is incomplete.
+// head is incomplete. A bare LF ends the head at once, through that LF:
+// request_head_decode rejects it with a 400 instead of waiting for a blank
+// line that may never come.
 request_head_length :: proc(raw: string) -> int {
 	skipped := request_leading_empty(raw)
 	end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+	length := -1 if end < 0 else skipped + end + len(HTTP_HEADERS_END)
 
-	if end < 0 {
-		return -1
+	if bare := bare_lf_index(raw if length < 0 else raw[:length]); bare >= 0 {
+		return bare + 1
 	}
 
-	return skipped + end + len(HTTP_HEADERS_END)
+	return length
 }
 
 @(private)
@@ -640,6 +675,9 @@ request_head_decode_framed :: proc(
 	// The size limits count the empty lines too, so they cannot pad a head.
 	skipped := request_leading_empty(raw)
 	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+	if bare_lf_index(raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)]) >= 0 {
+		return
+	}
 	if header_end < 0 {
 		if len(raw) >= http.MAX_HEADER_SIZE {
 			status = .Request_Header_Fields_Too_Large

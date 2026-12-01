@@ -61,6 +61,61 @@ request_transfer_coding_must_end_in_chunked :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+// A bare LF ends no line (RFC 9112 section 2.2 lets a recipient reject it):
+// request_head_length ends a request head at the first one, so a server answers
+// 400 at once instead of waiting for a blank line, and a response head fails
+// as soon as one arrives, before or after its blank line would come.
+@(test)
+heads_reject_a_bare_lf_at_once :: proc(t: ^testing.T) {
+	testing.expect_value(t, bare_lf_index(""), -1)
+	testing.expect_value(t, bare_lf_index("a\r\nb\r\n"), -1)
+	testing.expect_value(t, bare_lf_index("\n"), 0)
+	testing.expect_value(t, bare_lf_index("a\r\nb\nc"), 4)
+	testing.expect_value(t, bare_lf_index("\r\r\n\n"), 3)
+
+	for sample in ([]struct {
+			wire:   string,
+			length: int,
+			served: bool,
+		} {
+			{"GET / HTTP/1.1\nHost: a", len("GET / HTTP/1.1\n"), false},
+			{"GET / HTTP/1.1\r\nHost: a\n", len("GET / HTTP/1.1\r\nHost: a\n"), false},
+			{"\nGET", 1, false},
+			{"\r\n\n", 3, false},
+			{"GET / HTTP/1.1\r\nHost: a\r\nX: b\nc\r\n\r\n", len("GET / HTTP/1.1\r\nHost: a\r\nX: b\n"), false},
+			// The body that follows a head is not part of it.
+			{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n\n\n", len("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n"), true},
+			{"GET / HTTP/1.1\r\nHost: a\r\n", -1, false},
+		}) {
+		length := request_head_length(sample.wire)
+		testing.expectf(t, length == sample.length, "%q: %d, want %d", sample.wire, length, sample.length)
+		if length < 0 {
+			continue
+		}
+		storage: [http.MAX_HEADERS]http.Header
+		_, status := request_head_decode(sample.wire[:length], storage[:])
+		want := http.HTTP_Status.None if sample.served else .Bad_Request
+		testing.expectf(t, status == want, "%q: %v, want %v", sample.wire, status, want)
+	}
+
+	for sample in ([]struct {
+			wire: string,
+			kind: http.HTTP_Error,
+		} {
+			{"HTTP/1.1 200 OK\n", .Invalid_Status},
+			{"HTTP/1.1 200 OK\nContent-Length: 0\n\n", .Invalid_Status},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 0\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\nX: a\nb\r\n\r\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n", .Invalid_Header},
+			{"\nHTTP/1.1 200 OK\r\n\r\n", .Invalid_Status},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\n\n", nil},
+		}) {
+		_, _, e := response_header_decode(transmute([]u8)sample.wire)
+		testing.expectf(t, e == sample.kind, "%q: %v, want %v", sample.wire, e, sample.kind)
+	}
+}
+
 @(test)
 request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 	storage: [http.MAX_HEADERS]http.Header
@@ -1192,6 +1247,14 @@ REQUESTS :: [?]Request_Case {
 	{"leading empty lines", "\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
 	{"only empty lines", "\r\n\r\n", 400},
 	{"leading bare LF", "\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"bare LF after leading CRLF", "\r\n\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"LF-only head", "GET / HTTP/1.1\nHost: example.com\n\n", 400},
+	{"bare LF ends the request line", "GET / HTTP/1.1\nHost: example.com\r\n\r\n", 400},
+	{"bare LF ends a field line", "GET / HTTP/1.1\r\nHost: example.com\nX: y\r\n\r\n", 400},
+	{"bare LF ends the last field line", "GET / HTTP/1.1\r\nHost: example.com\n\r\n", 400},
+	{"bare LF inside a value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\nb\r\n\r\n", 400},
+	{"bare LF blank line", "GET / HTTP/1.1\r\nHost: example.com\r\n\n", 400},
+	{"CR LF LF ends the head", "GET / HTTP/1.1\r\nHost: example.com\r\n\n\r\n\r\n", 400},
 	{"fragment target", "GET /#bad HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"name with HTAB before colon", "GET / HTTP/1.1\r\nHost: example.com\r\nFoo\t: bar\r\n\r\n", 400},
 	{"name with SP inside", "GET / HTTP/1.1\r\nHost: example.com\r\nFo o: bar\r\n\r\n", 400},

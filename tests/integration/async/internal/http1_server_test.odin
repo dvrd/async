@@ -813,6 +813,48 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 0)
 }
 
+// A line that ends in a bare LF is answered 400 as soon as it arrives (RFC 9112
+// section 2.2 lets a server reject it), not after head_timeout: an LF-only head
+// would otherwise never end. That holds for an empty line before the request
+// line too, which must be a CRLF.
+@(test)
+h1_server_answers_bare_lf_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for request in ([]string {
+			"GET / HTTP/1.1\nHost: a\n\n",
+			"GET / HTTP/1.1\r\nHost: a\n\r\n",
+			"GET / HTTP/1.1\r\nHost: a\r\nX: b\nc\r\n\r\n",
+			// Cut before any blank line: the LF alone ends the head.
+			"GET / HTTP/1.1\r\nHost: a\n",
+			"\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+			"\r\n\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+		}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length = 200, 0
+		f.config = {head_timeout = 20 * time.Second}
+		@(static) current: string
+		@(static) elapsed: time.Duration
+		current = request
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			start := time.tick_now()
+			send_all(client, current)
+			buffer: [256]u8
+			testing.expectf(
+				t,
+				read_to_end(client, buffer[:]) == "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+				"%q: not a 400",
+				current,
+			)
+			elapsed = time.tick_since(start)
+		})
+		testing.expectf(t, elapsed < 5 * time.Second, "%q: answered after %v", request, elapsed)
+		testing.expect_value(t, f.requests, 0)
+		testing.expect_value(t, f.ended, protocol_failed())
+		testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Header)
+	}
+}
+
 // Between keep-alive requests the connection waits idle_timeout for the next
 // head's first byte, then closes without an answer: there is no request to
 // answer.
