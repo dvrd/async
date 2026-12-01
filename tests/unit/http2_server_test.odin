@@ -57,6 +57,7 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{body_rate_grace = -time.Second},
 			{response_timeout = -time.Second},
 			{response_idle_timeout = -time.Second},
+			{max_connection_duration = -time.Second},
 			{max_request_body_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{limits = broken},

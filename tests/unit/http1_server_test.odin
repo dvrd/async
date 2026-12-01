@@ -38,6 +38,7 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_requests = -1},
 			{body_timeout = -time.Second},
 			{write_timeout = 25 * time.Hour},
+			{max_connection_duration = -time.Second},
 		}) {
 		_, ok := h1_server_config(config)
 		testing.expectf(t, !ok, "%v accepted", config)

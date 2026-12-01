@@ -44,6 +44,10 @@ h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
 	bad.certificates = {(^tls.Certificate)(uintptr(8))}
 	bad.unproductive_refill = MAX_UNPRODUCTIVE_REFILL + 1
 	testing.expect(t, !live_config_valid(bad), "a refill past MAX_UNPRODUCTIVE_REFILL")
+	bad.unproductive_refill = 0
+	testing.expect(t, live_config_valid(bad), "the default refill")
+	bad.max_connection_duration = -time.Second
+	testing.expect(t, !live_config_valid(bad), "a negative max_connection_duration")
 }
 
 // One drive of a response writes as much of the body as the stream takes, a

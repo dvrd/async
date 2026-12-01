@@ -34,6 +34,7 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 			{dial = {host = "127.0.0.1", port = 80}, http1 = {body_idle_timeout = time.Second}},
 			{dial = {host = "127.0.0.1", port = 80}, http2 = {body_idle_timeout = time.Second}},
 			{dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = -2 * time.Second},
+			{dial = {host = "127.0.0.1", port = 80}, max_connection_duration = -time.Second},
 		}) {
 		_, refused := client_config_resolve(config)
 		testing.expectf(t, !refused, "%v is refused", config)

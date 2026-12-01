@@ -108,6 +108,12 @@ H3_Listener_Config :: struct {
 	// address (a Retry); a connection with a request in flight is never given
 	// up.
 	request_idle_timeout:        time.Duration,
+	// How long a connection takes new requests from its admission, as
+	// Envoy's max_connection_duration: past it the listener sends it GOAWAY,
+	// lets the requests in flight finish under their own timeouts and closes
+	// it (H3_NO_ERROR) once none is left; the client opens a new connection
+	// for the requests after. Zero is off; negative is .Invalid_Config.
+	max_connection_duration:     time.Duration,
 	// A response must average at least response_min_rate octets a second
 	// once measured for response_rate_grace, or its stream is reset
 	// (H3_REQUEST_CANCELLED) and the request closes (request.reset). Only
@@ -1122,6 +1128,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.request_timeout = config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_phases = config.request_phases
 	live.request_idle_timeout = config.request_idle_timeout
+	live.max_connection_duration = config.max_connection_duration
 	live.response_min_rate = config.response_min_rate
 	live.response_rate_grace = config.response_rate_grace
 	live.unproductive_frames = config.unproductive_frames

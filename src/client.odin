@@ -116,6 +116,14 @@ Client_Config :: struct {
 	protocols:       bit_set[Protocol],
 	// HTTP/1.1 connections kept at once. Zero is CLIENT_DEFAULT_CONNECTIONS.
 	max_connections: int,
+	// How long a TCP connection takes new requests from its dial's end, as
+	// Envoy's max_connection_duration: past it no request is given to it, an
+	// idle HTTP/1.1 connection closes and a busy one closes once its exchange
+	// ends, an HTTP/2 connection sends GOAWAY and closes once its streams
+	// ended, and the requests after go to a new connection. HTTP/3 lanes
+	// belong to h3_pool and are not counted. Zero is off; negative is
+	// .Invalid_Config.
+	max_connection_duration: time.Duration,
 	// Each HTTP/1.1 exchange's settings. deadline is the request's
 	// (client_exchange_begin) and must be left zero (.Invalid_Config
 	// otherwise).
@@ -294,6 +302,10 @@ Client_Connection :: struct {
 	deadline: Deadline,
 	// HTTP/1.1 exchanges the connection was given.
 	served:   int,
+	// When max_connection_duration ends the connection's life (zero: never),
+	// and whether the client has acted on it.
+	aged_at:  Deadline,
+	retired:  bool,
 }
 
 @(private)
@@ -386,6 +398,9 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 			changed = changed || finished
 			result = server_combine(result, step)
 		}
+	}
+	if client_retire_aged(c) {
+		changed = true
 	}
 	if client_assign_queued(c) {
 		changed = true
@@ -944,7 +959,7 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 		h1_exchange_destroy(&x._h1)
 		if conn := x._conn; conn != nil && c != nil {
 			conn.exchange = nil
-			if reusable && !c._closing && !c._cancelled {
+			if reusable && !c._closing && !c._cancelled && !client_aged(c, conn) {
 				conn.state = .Idle
 			} else {
 				client_connection_close(c, conn, linger)
@@ -1178,6 +1193,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.dial_timeout > 0 &&
 		result.head_timeout > 0 &&
 		result.max_connections > 0 &&
+		result.max_connection_duration >= 0 &&
 		(.H3 not_in result.protocols || result.h3_pool != nil)
 
 	return result, valid
@@ -1505,7 +1521,7 @@ client_h3_seen :: proc(x: ^Client_Exchange) -> Client_H3_Seen {
 client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: Error) {
 	request := x._request
 	for conn in c._conns {
-		if conn.state != .H2 || !h2_client_can_open(&conn.h2) {
+		if conn.state != .H2 || client_aged(c, conn) || !h2_client_can_open(&conn.h2) {
 			continue
 		}
 		begun := h2_exchange_begin(&conn.h2, &x._h2, request, x._content_length, x._tcp_deadline)
@@ -1522,6 +1538,10 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 	}
 	for conn in c._conns {
 		if conn.state != .Idle {
+			continue
+		}
+		if client_aged(c, conn) {
+			client_connection_close(c, conn, true)
 			continue
 		}
 		if x._retried && conn.served > 0 {
@@ -1697,6 +1717,9 @@ client_dial_step :: proc(
 	if error == nil {
 		c._known = true
 		c._dial_failures, c._dial_retry = 0, {}
+		if c._config.max_connection_duration > 0 {
+			conn.aged_at = deadline_after(c._runtime, c._config.max_connection_duration)
+		}
 		if conn.stream.protocol == ALPN_H2 || client_prior_knowledge(c) {
 			config := c._config.http2
 			config.body_idle_timeout = c._config.body_idle_timeout
@@ -1763,6 +1786,48 @@ client_dial_failed :: proc(c: ^Client, conn: ^Client_Connection, error: Error, t
 		pause *= 2
 	}
 	c._dial_retry = deadline_after(c._runtime, min(pause, CLIENT_DIAL_RETRY_MAX))
+}
+
+// Whether max_connection_duration has ended the connection's life.
+@(private)
+client_aged :: proc(c: ^Client, conn: ^Client_Connection) -> bool {
+	return conn.aged_at != {} && deadline_expired(c._runtime, conn.aged_at)
+}
+
+// Acts on max_connection_duration: an aged idle HTTP/1.1 connection closes
+// (a busy one closes when its exchange is destroyed, client_exchange_destroy)
+// and an aged HTTP/2 connection shuts down: GOAWAY, no new stream, the close
+// once its streams ended. Arms the wake for the next connection to age.
+// True when a connection changed.
+@(private)
+client_retire_aged :: proc(c: ^Client) -> bool {
+	changed := false
+	for conn in c._conns {
+		if conn.aged_at == {} || conn.retired {
+			continue
+		}
+		if !client_aged(c, conn) {
+			if sleep_until_earlier(c._runtime, conn.aged_at) == nil {
+				// It passed meanwhile: the next resume retires it.
+				changed = true
+			}
+			continue
+		}
+		#partial switch conn.state {
+		case .Idle:
+			conn.retired = true
+			client_connection_close(c, conn, true)
+			changed = true
+		case .Busy:
+			conn.retired = true
+		case .H2:
+			conn.retired = true
+			_ = h2_client_shutdown(&conn.h2, {})
+			changed = true
+		}
+	}
+
+	return changed
 }
 
 // A retried request waits for a TCP connection.

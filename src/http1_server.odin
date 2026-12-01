@@ -83,6 +83,12 @@ H1_Server_Config :: struct {
 	// Between requests, until the first byte of the next head. Zero inherits
 	// head_timeout.
 	idle_timeout:                       time.Duration,
+	// How long the connection serves requests from h1_server_begin, as
+	// Envoy's max_connection_duration: past it the response in progress, or
+	// the next one, carries Connection: close and the connection closes once
+	// it was written; an idle connection closes at once. A request under way
+	// is never cut for it. Zero is off; negative is .Invalid_Config.
+	max_connection_duration:            time.Duration,
 	// The whole of one head from its first byte; a head still incomplete then is
 	// answered with a 408. Zero is H1_DEFAULT_TIMEOUT.
 	head_timeout:                       time.Duration,
@@ -229,6 +235,8 @@ H1_Server :: struct {
 	_requests:      int,
 	_idle:          Deadline,
 	_head:          Deadline,
+	// When max_connection_duration ends the connection; zero when off.
+	_aged_at:       Deadline,
 	_upgraded:      bool,
 	_taken:         bool,
 	_prefetched:    []u8,
@@ -396,6 +404,9 @@ h1_server_begin :: proc(
 	c._self = c
 	c._phase = .Head
 	c._idle = deadline_after(c._runtime, resolved.idle_timeout)
+	if resolved.max_connection_duration > 0 {
+		c._aged_at = deadline_after(c._runtime, resolved.max_connection_duration)
+	}
 
 	return {}
 }
@@ -882,7 +893,8 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		result.max_headers <= http.MAX_HEADERS &&
 		result.max_request_body_bytes > 0 &&
 		result.max_request_body_bytes <= http.MAX_BODY_SIZE &&
-		result.max_requests > 0
+		result.max_requests > 0 &&
+		result.max_connection_duration >= 0
 
 	for timeout in ([4]time.Duration{result.idle_timeout, result.head_timeout, result.body_timeout, result.write_timeout}) {
 		valid = valid && timeout > 0 && timeout <= H1_MAX_TIMEOUT
@@ -900,7 +912,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		h1_request_begin(c, length)
 		return .Yield, true
 	}
-	if c._used == 0 && sync.atomic_load(&c._shutdown) {
+	if c._used == 0 && (sync.atomic_load(&c._shutdown) || h1_server_aged(c)) {
 		return h1_server_close(c), false
 	}
 	if c._used == len(c._input) {
@@ -916,6 +928,10 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		return .Yield, true
 	}
 	deadline := c._idle if c._used == 0 else c._head
+	if c._used == 0 {
+		// An idle connection also closes when max_connection_duration ends.
+		deadline = h2_earlier(deadline, c._aged_at)
+	}
 	n, error := stream_read(c._stream, c._input[c._used:], deadline)
 
 	switch error {
@@ -1025,7 +1041,8 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	c._keep_alive =
 		!h1_request_wants_close(&c._request) &&
 		c._requests + 1 < c._config.max_requests &&
-		!sync.atomic_load(&c._shutdown)
+		!sync.atomic_load(&c._shutdown) &&
+		!h1_server_aged(c)
 	// The body limit has passed, so a peer waiting on 100-continue is told to
 	// send at the first read. Body bytes that already arrived make it moot.
 	c._continue = head.expect_continue && !c._config.no_continue && !c._body_done && c._used == length
@@ -1243,7 +1260,8 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		!c._keep_alive ||
 		!c._body_done ||
 		c._requests >= c._config.max_requests ||
-		sync.atomic_load(&c._shutdown)
+		sync.atomic_load(&c._shutdown) ||
+		h1_server_aged(c)
 	h1_request_release(c)
 	// No request is held any more: a close now must not call the handler again
 	// with request.closed (its request returned .Done).
@@ -1511,7 +1529,13 @@ h1_written :: proc(c: ^H1_Server, n: int) {
 // Whether this request may be followed by another on the connection.
 @(private)
 h1_server_reusable :: proc(c: ^H1_Server) -> bool {
-	return c._keep_alive && !c._close_after && !sync.atomic_load(&c._shutdown)
+	return c._keep_alive && !c._close_after && !sync.atomic_load(&c._shutdown) && !h1_server_aged(c)
+}
+
+// Whether max_connection_duration has ended the connection's life.
+@(private)
+h1_server_aged :: proc(c: ^H1_Server) -> bool {
+	return c._aged_at != {} && deadline_expired(c._runtime, c._aged_at)
 }
 
 @(private)

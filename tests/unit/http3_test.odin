@@ -86,6 +86,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = -2},
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
 			{endpoint = endpoint, certificates = certs, response_rate_grace = -time.Second},
+			{endpoint = endpoint, certificates = certs, max_connection_duration = -time.Second},
 		}) {
 		_, refused := h3_listen_config_resolve(bad)
 		testing.expectf(t, !refused, "refused: %v", bad)

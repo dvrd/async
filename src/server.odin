@@ -92,6 +92,14 @@ Server_Config :: struct {
 	// socket is closed and a new HTTP/3 Initial is refused. A request in
 	// progress is left to finish, and so is a handshake already under way.
 	memory_limit:        i64,
+	// How long a connection, of any protocol, takes new requests, as Envoy's
+	// max_connection_duration: past it HTTP/1.1 answers with Connection:
+	// close and closes once the response was written (an idle connection at
+	// once), HTTP/2 and HTTP/3 send GOAWAY and close once their open requests
+	// finished. It spreads long-lived clients over a pool of servers again.
+	// The derived default of http1, http2 and http3.max_connection_duration
+	// (a zero one is this). Zero is off; negative is .Invalid_Config.
+	max_connection_duration: time.Duration,
 	// The server's budget scope, the parent of every TCP connection's, and the
 	// limits of the child each connection opens under it (zero limits: the
 	// connection charges scope; docs/configs.md section 2). The HTTP/3
@@ -106,8 +114,10 @@ Server_Config :: struct {
 	// zero http1.allocator, http2.allocator or http3.allocator is allocator,
 	// http3.certificates and http3.get_certificate, both nil, are tls's
 	// (with tls.get_certificate_user), a nil http3.client_auth is
-	// tls.client_auth, and a nil http3.tickets is tls.tickets (resumption;
-	// HTTP/3 early data also needs http3.early).
+	// tls.client_auth, a nil http3.tickets is tls.tickets (resumption;
+	// HTTP/3 early data also needs http3.early), and a zero
+	// http1.max_connection_duration, http2.max_connection_duration or
+	// http3.max_connection_duration is max_connection_duration.
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
 	http3:             H3_Listener_Config,
@@ -1369,8 +1379,17 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if secure && len(result.tls.?.certificates) == 0 && result.tls.?.get_certificate == nil {
 		return result, false
 	}
-	if result.memory_limit < 0 {
+	if result.memory_limit < 0 || result.max_connection_duration < 0 {
 		return result, false
+	}
+	if result.http1.max_connection_duration == 0 {
+		result.http1.max_connection_duration = result.max_connection_duration
+	}
+	if result.http2.max_connection_duration == 0 {
+		result.http2.max_connection_duration = result.max_connection_duration
+	}
+	if result.http3.max_connection_duration == 0 {
+		result.http3.max_connection_duration = result.max_connection_duration
 	}
 	if result.backlog < 0 || result.backlog >= int(max(i32)) || result.max_connections < 0 || result.max_connections_per_address < 0 {
 		return result, false

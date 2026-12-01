@@ -544,3 +544,28 @@ early_choose_clears_a_session_out_of_scope :: proc(t: ^testing.T) {
 	testing.expect(t, !c.have_session)
 	testing.expect_value(t, c.offered_session.ticket_len, 0)
 }
+
+// Live_Config.max_connection_duration: an adopted connection admitted longer
+// ago than it starts its shutdown (GOAWAY) once; a younger one, one not
+// adopted yet, and a zero duration (off) are left alone.
+@(test)
+live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	s.config.max_connection_duration = 50 * time.Millisecond
+	s.admitted_at = time.now()
+	live_duration_tick(s)
+	testing.expect(t, !s.duration_closing && !s.draining, "a young connection keeps taking requests")
+	s.admitted_at = time.time_add(time.now(), -time.Second)
+	s.adopted = false
+	live_duration_tick(s)
+	testing.expect(t, !s.duration_closing, "not before the connection is adopted")
+	s.adopted = true
+	s.config.max_connection_duration = 0
+	live_duration_tick(s)
+	testing.expect(t, !s.duration_closing, "zero is off")
+	s.config.max_connection_duration = 50 * time.Millisecond
+	live_duration_tick(s)
+	testing.expect(t, s.duration_closing && s.draining, "an old connection drains")
+}

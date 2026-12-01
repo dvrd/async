@@ -1371,8 +1371,25 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 		live_deadline_close(s)
 		return !s.dead
 	}
+	live_duration_tick(s)
 
 	return live_request_idle_tick(s, now)
+}
+
+// The age limit (Live_Config.max_connection_duration), from the connection's
+// admission: past it GOAWAY goes out once and server_shutdown_progress closes
+// with H3_NO_ERROR once nothing is in flight, as for request_idle_timeout.
+live_duration_tick :: proc(s: ^Live) {
+	if s.duration_closing ||
+	   !s.adopted ||
+	   s.dead ||
+	   s.config.max_connection_duration <= 0 ||
+	   s.admitted_at == (time.Time{}) ||
+	   time.since(s.admitted_at) < s.config.max_connection_duration {
+		return
+	}
+	s.duration_closing = true
+	_ = live_begin_shutdown(s)
 }
 
 // Live_Config.request_idle_timeout in milliseconds; zero when off.

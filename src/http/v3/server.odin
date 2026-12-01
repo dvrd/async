@@ -181,6 +181,12 @@ Live_Config :: struct {
 	// gives up its quietest connection with no open request to a newcomer
 	// that proved its address, before this limit.
 	request_idle_timeout:    time.Duration,
+	// How long an established connection takes new requests from its
+	// admission, as Envoy's max_connection_duration: past it GOAWAY goes out
+	// once, the requests in flight finish under their own limits, and the
+	// connection closes with H3_NO_ERROR once nothing is in flight. Zero is
+	// off; negative is invalid.
+	max_connection_duration: time.Duration,
 	// The minimum-progress rule for responses: a response the peer takes at
 	// less than response_min_rate octets a second on average, once measured
 	// for response_rate_grace, is reset with H3_REQUEST_CANCELLED and its slot
@@ -287,6 +293,7 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 		config.max_connections_per_address >= 0 &&
 		(config.retry_above >= 0 || config.retry == nil) &&
 		config.response_rate_grace >= 0 &&
+		config.max_connection_duration >= 0 &&
 		config.unproductive_refill >= 0 &&
 		config.unproductive_refill <= MAX_UNPRODUCTIVE_REFILL &&
 		receive_buffer_valid(config.receive_buffer_bytes) &&
@@ -427,6 +434,8 @@ Live :: struct {
 	// whether request_idle_timeout already sent GOAWAY for it.
 	request_quiet_at:                                          i64,
 	request_idle_closing:                                      bool,
+	// max_connection_duration already sent GOAWAY for it.
+	duration_closing:                                          bool,
 	idle:                                                      quic.Idle_State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
@@ -2950,6 +2959,10 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 
 		if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
 			note(&earliest, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
+		}
+
+		if p.adopted && !p.duration_closing && p.config.max_connection_duration > 0 && p.admitted_at != (time.Time{}) {
+			note_time(&earliest, now, wall, time.time_add(p.admitted_at, p.config.max_connection_duration))
 		}
 
 		for &slot in p.in_streams {

@@ -104,6 +104,9 @@ H3E_App :: struct {
 	// The /bulk tunnel: bytes echoed, and whether it finished.
 	bulk_echoed:   int,
 	bulk_finished: bool,
+	// The peer's port of each of the first requests: a new QUIC connection
+	// from the pool comes from a new UDP socket.
+	peer_ports:    [8]int,
 }
 
 // One request's handler state, in request.user.
@@ -285,6 +288,9 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		q.body = make([dynamic]u8, runtime.heap_allocator())
 		request.user = q
 		app.requests += 1
+		if app.requests <= len(app.peer_ports) {
+			app.peer_ports[app.requests - 1] = request.peer.port
+		}
 		app.scheme_len = copy(app.scheme[:], request.scheme)
 	}
 	if request.closed {

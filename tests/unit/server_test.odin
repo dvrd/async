@@ -29,6 +29,16 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	testing.expect_value(t, resolved.memory_limit, i64(0))
 	_, valid = server_config_resolve(nil, {memory_limit = -1})
 	testing.expect(t, !valid, "a negative memory limit")
+	// max_connection_duration: off by default, negative refused, and the
+	// derived default of each protocol's own.
+	testing.expect_value(t, resolved.max_connection_duration, time.Duration(0))
+	_, valid = server_config_resolve(nil, {max_connection_duration = -1})
+	testing.expect(t, !valid, "a negative max_connection_duration")
+	aged, aged_valid := server_config_resolve(nil, {max_connection_duration = time.Minute, http2 = {max_connection_duration = time.Second}})
+	testing.expect(t, aged_valid, "an explicit max_connection_duration")
+	testing.expect_value(t, aged.http1.max_connection_duration, time.Minute)
+	testing.expect_value(t, aged.http2.max_connection_duration, time.Second)
+	testing.expect_value(t, aged.http3.max_connection_duration, time.Minute)
 	resolved, valid = server_config_resolve(nil, {memory_limit = 4096})
 	testing.expect(t, valid && resolved.memory_limit == 4096, "an explicit memory limit")
 	_, valid = server_config_resolve(nil, {http3 = {handshake_admit = server_test_handshake_admit}})

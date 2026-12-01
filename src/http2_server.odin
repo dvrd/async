@@ -206,6 +206,13 @@ H2_Server_Config :: struct {
 	// is H2_DEFAULT_RESPONSE_IDLE_TIMEOUT (5 minutes, as Envoy's
 	// stream_idle_timeout); negative is .Invalid_Config.
 	response_idle_timeout:   time.Duration,
+	// How long the connection takes new requests from h2_server_begin, as
+	// Envoy's max_connection_duration: past it the connection drains as
+	// h2_server_shutdown(s, {}) does (one GOAWAY, no new request, the open
+	// ones finish under their own timeouts, then the close), and a later
+	// h2_server_shutdown's deadline still applies. Zero is off; negative is
+	// .Invalid_Config.
+	max_connection_duration: time.Duration,
 	// Allocates the engine, the buffers and every request's storage. It must
 	// be usable from any worker. Zero is context.allocator at h2_server_begin.
 	allocator:               mem.Allocator,
@@ -232,9 +239,13 @@ H2_Server :: struct {
 	_shutdown_at:    i64,
 	_shutdown_epoch: u64,
 	_shutdown:       bool,
-	// The task has seen the shutdown and set the drain deadline.
+	// The task has seen the shutdown, or max_connection_duration ended, and
+	// set the drain deadline; _stop_seen: it has seen h2_server_shutdown's.
 	_draining:    bool,
+	_stop_seen:   bool,
 	_drain:       Deadline,
+	// When max_connection_duration ends; zero when off.
+	_aged_at:     Deadline,
 	_stats:       H2_Server_Stats,
 	// Last, so the release zeroes the record before it and leaves the gate
 	// closed for a call still on its way in (any_thread_zero).
@@ -404,6 +415,9 @@ h2_server_begin :: proc(
 	s._handler = handler
 	s._user = user
 	s._requests = requests
+	if settings.max_connection_duration > 0 {
+		s._aged_at = deadline_after(task.runtime, settings.max_connection_duration)
+	}
 
 	return {}
 }
@@ -2547,7 +2561,8 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	   result.body_rate_grace < 0 ||
 	   result.response_rate_grace < 0 ||
 	   result.response_timeout < 0 ||
-	   result.response_idle_timeout < 0 {
+	   result.response_idle_timeout < 0 ||
+	   result.max_connection_duration < 0 {
 		return result, limits, false
 	}
 	if streams, managed, ok := h2_scope_streams(config.scope, config.connection_limits); !ok {
@@ -3694,16 +3709,24 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 @(private)
 h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 	d := &s._driver
-	if !s._draining {
-		if !intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {
-			return false
-		}
+	if !s._stop_seen && intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {
 		at := intrinsics.atomic_load_explicit(&s._shutdown_at, .Relaxed)
 		epoch := intrinsics.atomic_load_explicit(&s._shutdown_epoch, .Relaxed)
-		s._draining = true
+		s._stop_seen = true
 		// Zero: no drain deadline; the open requests finish however long
-		// their own timeouts let them take.
+		// their own timeouts let them take. A connection already draining
+		// for its age takes the shutdown's deadline.
 		s._drain = {at = at, epoch = epoch} if at != 0 else {}
+		if s._draining {
+			return true
+		}
+	}
+	aged := s._aged_at != {} && deadline_expired(d.runtime, s._aged_at)
+	if !s._draining {
+		if !s._stop_seen && !aged {
+			return false
+		}
+		s._draining = true
 		h2_driver_shutdown(d)
 		// Every tunnel steps in this pass: a websocket session sees the
 		// shutdown there and closes with 1001 (h2_tunnel_server_draining).
@@ -3758,6 +3781,9 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 @(private)
 h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 	wake := s._drain
+	if !s._draining {
+		wake = h2_earlier(wake, s._aged_at)
+	}
 	for st in s._requests {
 		if st != nil && !st.request.closed {
 			wake = h2_earlier(wake, st.deadline)
