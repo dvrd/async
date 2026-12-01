@@ -1116,10 +1116,6 @@ stream_transition :: proc(
 
 				return {state, .Ignore}, {}, .Local
 			}
-
-			if close_reason == .End_Stream && (action == .Receive_Reset || action == .Receive_Window_Update) {
-				return {state, .Ignore}, {}, .Local
-			}
 		}
 
 		// A stream both sides ended may still be reset or credited by a peer
@@ -1637,16 +1633,23 @@ stream_map_step :: proc(
 	}
 	slot.info.state = next.state
 	if old != .Closed && next.state == .Closed {
+		// Only a local reset gets grace: the peer may have sent anything
+		// before it read the RST_STREAM, so the stream keeps tolerating its
+		// frames until a checkpoint shows the reset was read. On a stream
+		// both sides ended the peer may only still send WINDOW_UPDATE or
+		// RST_STREAM, which stream_transition ignores at any time, and on
+		// one the peer reset the frames are its fault whenever they come:
+		// neither waits for a checkpoint.
 		slot.info.close_reason = .End_Stream
-		slot.info.grace = true
+		slot.info.grace = false
 
 		if action == .Send_Reset {
 			slot.info.close_reason = .Local_Reset
+			slot.info.grace = true
 		}
 
 		if action == .Receive_Reset {
 			slot.info.close_reason = .Remote_Reset
-			slot.info.grace = false
 		}
 
 		if slot.info.close_reason == .End_Stream {

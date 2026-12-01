@@ -410,6 +410,44 @@ lifecycle_unread_any :: proc(s: ^Connection_State) -> bool {
 	return false
 }
 
+// Whether a PING or SETTINGS queued after wire_watermark is still
+// unanswered: its acknowledgement will be a checkpoint after the watermark,
+// so a command waiting for one needs no barrier of its own. Generations and
+// watermarks grow together, so the newest pending one of each is enough.
+lifecycle_barrier_covers :: proc(s: ^Connection_State, wire_watermark: u64) -> bool {
+	if wire_watermark == 0 {
+		return false
+	}
+
+	p := &s._output._submission.ping
+
+	if p._count > 0 && p._records[p._index[p._count - 1]].wire_watermark > wire_watermark {
+		return true
+	}
+
+	pending := &s._local_settings
+
+	if pending._count > 0 {
+		last := (pending._head + pending._count - 1) % len(pending._records)
+
+		if s._output._submission.settings_marks[last].wire_watermark > wire_watermark {
+			return true
+		}
+	}
+
+	return false
+}
+
+// A checkpoint after wire_watermark: an outstanding barrier that covers it,
+// else a new one (lifecycle_barrier). Many resets queued together share one.
+lifecycle_barrier_after :: proc(s: ^Connection_State, wire_watermark: u64) -> Error {
+	if lifecycle_barrier_covers(s, wire_watermark) {
+		return {}
+	}
+
+	return lifecycle_barrier(s)
+}
+
 lifecycle_barrier :: proc(s: ^Connection_State) -> Error {
 	_, ping := control_submit_ping_state(s, true)
 
@@ -527,7 +565,7 @@ lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 			continue
 		}
 
-		if !reset.barrier_queued && lifecycle_barrier(s) == nil {
+		if !reset.barrier_queued && lifecycle_barrier_after(s, life.close_wire_watermark) == nil {
 			reset.barrier_queued = true
 			lifecycle_unhold(s, runtime)
 			return true
@@ -568,7 +606,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 			return {work_used = 1, status = .Yield}
 		}
 
-		error := lifecycle_barrier(s)
+		error := lifecycle_barrier_after(s, life.close_wire_watermark)
 
 		if error == nil {
 			reset.barrier_queued = true
@@ -629,25 +667,34 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		return {status = .Ready}
 	}
 
+	info, _ := stream_map_get(&s._streams, handle)
+
 	if runtime._lifetime != nil || life.command_lifetime != nil {
 		lifecycle_defer_lifetime(s, &runtime._lifetime)
 		lifecycle_defer_lifetime(s, &life.command_lifetime)
 
-		if reset.barrier_queued {
+		if reset.barrier_queued || !info.grace {
 			lifecycle_command_settle(s, runtime)
 		}
 
 		return {work_used = 1, status = .Ready}
 	}
 
-	info, _ := stream_map_get(&s._streams, handle)
-
+	// A local reset whose checkpoint could not be queued yet. A hold taken
+	// here is never kept without its barrier: that would keep every DATA
+	// frame waiting for acknowledgements.
 	if info.grace && !reset.barrier_queued {
+		held := life.mandatory_hold
+
 		if error := lifecycle_hold(s, runtime); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
-		if error := lifecycle_barrier(s); error != nil {
+		if error := lifecycle_barrier_after(s, life.close_wire_watermark); error != nil {
+			if !held {
+				lifecycle_unhold(s, runtime)
+			}
+
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -1372,7 +1419,12 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		if s._lifecycle.aborted {
 			step = lifecycle_abort_stream(s, handle, runtime)
 		} else if info.state == .Closed {
-			if info.grace && !runtime._lifecycle.reset.barrier_queued && !runtime._lifecycle.active_command {
+			// A closed stream is a pending command until its checkpoint is
+			// queued (grace) and its lifetimes are released.
+			life := &runtime._lifecycle
+			unsettled :=
+				info.grace && !life.reset.barrier_queued || runtime._lifetime != nil || life.command_lifetime != nil
+			if unsettled && !life.active_command {
 				runtime._lifecycle.active_command = true
 				s._lifecycle.pending_commands += 1
 			}
