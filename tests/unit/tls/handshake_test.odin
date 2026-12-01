@@ -1277,3 +1277,135 @@ encrypted_extensions_rejects_unsolicited_answers :: proc(t: ^testing.T) {
 		testing.expectf(t, got == c.want, "%s: got %v, want %v", c.name, got, c.want)
 	}
 }
+
+ccs_test_record :: proc(wire: ^[dynamic]u8, kind: TLS_Content_Type, body: []u8, length := -1) {
+	size := len(body) if length < 0 else length
+	header := record_header_encode({content_type = kind, legacy_version = LEGACY_TLS_1_2, length = u16(size)})
+	append(wire, ..header[:])
+	append(wire, ..body)
+}
+
+// RFC 8446 section 5: before the ServerHello and inside the server's flight a
+// change_cipher_spec of the one byte 1 is dropped, up to
+// MAX_IGNORED_CHANGE_CIPHER_SPECS of them; any other change_cipher_spec, one
+// inside a fragmented message, a plaintext alert or handshake record inside
+// the flight and a record over its limit end the handshake, and the flight's
+// failures leave no key installed.
+@(test)
+client_handshake_change_cipher_spec_and_plaintext_record_matrix :: proc(t: ^testing.T) {
+	storage: [128]u8
+	hello := sh_test_server_hello(storage[:])
+	oversized := make([]u8, MAX_PLAINTEXT_SIZE + 1)
+	defer delete(oversized)
+	ccs := []u8{1}
+
+	// Before the ServerHello.
+	{
+		Row :: struct {
+			name:  string,
+			build: proc(wire: ^[dynamic]u8, hello, oversized: []u8),
+			error: Error,
+		}
+		rows := [?]Row {
+			{"16 change_cipher_spec, then the ServerHello", proc(wire: ^[dynamic]u8, hello, _: []u8) {
+					for _ in 0 ..< MAX_IGNORED_CHANGE_CIPHER_SPECS {ccs_test_record(wire, .Change_Cipher_Spec, []u8{1})}
+					ccs_test_record(wire, .Handshake, hello)
+				}, nil},
+			{"a 17th change_cipher_spec", proc(wire: ^[dynamic]u8, hello, _: []u8) {
+					for _ in 0 ..= MAX_IGNORED_CHANGE_CIPHER_SPECS {ccs_test_record(wire, .Change_Cipher_Spec, []u8{1})}
+					ccs_test_record(wire, .Handshake, hello)
+				}, Record_Error.Too_Many_Change_Cipher_Specs},
+			{"change_cipher_spec of 2", proc(wire: ^[dynamic]u8, hello, _: []u8) {
+					ccs_test_record(wire, .Change_Cipher_Spec, []u8{2})
+					ccs_test_record(wire, .Handshake, hello)
+				}, Hello_Error.Invalid_Compatibility_Record},
+			{"change_cipher_spec inside the ServerHello", proc(wire: ^[dynamic]u8, hello, _: []u8) {
+					ccs_test_record(wire, .Handshake, hello[:10])
+					ccs_test_record(wire, .Change_Cipher_Spec, []u8{1})
+					ccs_test_record(wire, .Handshake, hello[10:])
+				}, Record_Error.Interleaved_Record},
+			{"plaintext record over 2^14", proc(wire: ^[dynamic]u8, _, oversized: []u8) {
+					ccs_test_record(wire, .Handshake, oversized)
+				}, Record_Error.Record_Oversized},
+			{"the server's alert", proc(wire: ^[dynamic]u8, _, _: []u8) {
+					ccs_test_record(wire, .Alert, []u8{2, 40})
+				}, Protocol_Error.Handshake_Failure},
+		}
+		for row in rows {
+			wire: [dynamic]u8
+			defer delete(wire)
+			row.build(&wire, hello, oversized)
+			state := Bytes_Test_Transport {
+				input = wire[:],
+			}
+			conn := new(Conn)
+			defer free(conn)
+			conn.phase = .Awaiting_Server_Hello
+			bytes_test_conn(conn, &state)
+			message: [MAX_SERVER_HELLO_SIZE]u8
+			n, err := server_hello_message_read(conn, message[:])
+			testing.expectf(t, err == row.error, "%s: %v", row.name, err)
+			if row.error == nil {
+				testing.expectf(t, n == len(hello), "%s: %d bytes", row.name, n)
+			}
+		}
+	}
+
+	// Inside the encrypted flight.
+	{
+		Row :: struct {
+			name:      string,
+			kind:      TLS_Content_Type,
+			body:      []u8,
+			length:    int, // The header's length when not the body's.
+			ccs:       int, // Change_cipher_spec records of 1 first.
+			fragment:  bool, // A handshake message is partway.
+			error:     Error,
+		}
+		rows := [?]Row {
+			{"16 change_cipher_spec, then a record", .Application_Data, nil, -1, MAX_IGNORED_CHANGE_CIPHER_SPECS, false, nil},
+			{"a 17th change_cipher_spec", .Application_Data, nil, -1, MAX_IGNORED_CHANGE_CIPHER_SPECS + 1, false, Record_Error.Too_Many_Change_Cipher_Specs},
+			{"change_cipher_spec of 2", .Change_Cipher_Spec, []u8{2}, -1, 0, false, Record_Error.Invalid_Change_Cipher_Spec},
+			{"change_cipher_spec of two bytes", .Change_Cipher_Spec, []u8{1, 1}, -1, 0, false, Record_Error.Flight_Change_Cipher_Spec_Length},
+			{"change_cipher_spec inside a message", .Change_Cipher_Spec, []u8{1}, -1, 0, true, Record_Error.Interleaved_Record},
+			{"plaintext alert", .Alert, []u8{2, 40}, -1, 0, false, Record_Error.Unprotected_Alert},
+			{"plaintext handshake", .Handshake, []u8{8, 0, 0, 0}, -1, 0, false, Record_Error.Unexpected_Content_Type},
+			{"protected record over 2^14 + 256", .Application_Data, nil, MAX_CIPHERTEXT_SIZE + 1, 0, false, Record_Error.Record_Oversized},
+		}
+		for row in rows {
+			peer: Record_Protection
+			record_protection_init(&peer, [16]u8{}, [12]u8{})
+			wire: [dynamic]u8
+			defer delete(wire)
+			for _ in 0 ..< row.ccs {ccs_test_record(&wire, .Change_Cipher_Spec, ccs)}
+			if row.kind == .Application_Data && row.length < 0 {
+				sealed: [RECORD_HEADER_SIZE + 64]u8
+				n, e := engine_record_seal(&peer, sealed[:], .Handshake, []u8{8, 0, 0, 2, 0, 0})
+				assert(e == nil)
+				append(&wire, ..sealed[:n])
+			} else {
+				ccs_test_record(&wire, row.kind, row.body, row.length)
+			}
+			state := Bytes_Test_Transport {
+				input = wire[:],
+			}
+			conn := new(Conn)
+			defer free(conn)
+			conn.phase = .Handshake_Keys_Ready
+			record_protection_init(&conn.handshake_receive, [16]u8{}, [12]u8{})
+			if row.fragment {
+				conn.server_handshake_remaining = 5
+			}
+			bytes_test_conn(conn, &state)
+			plain: [MAX_CIPHERTEXT_SIZE]u8
+			body, err := handshake_record_read(conn, plain[:])
+			testing.expectf(t, err == row.error, "%s: %v", row.name, err)
+			if row.error == nil {
+				testing.expectf(t, string(body) == "\x08\x00\x00\x02\x00\x00", "%s: % x", row.name, body)
+			} else {
+				testing.expectf(t, conn.phase == .Failed, "%s: %v", row.name, conn.phase)
+				testing.expectf(t, !conn.handshake_receive.initialized, "%s: the key stays", row.name)
+			}
+		}
+	}
+}
