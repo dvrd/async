@@ -483,7 +483,7 @@ h3_header_sections :: proc(t: ^testing.T) {
 	count, _, consumed, ack, decoded, _ := headers_decode(&dec, 0, wire[:n], fields[:], storage[:], .Request, true)
 	testing.expect(t, decoded == nil && count == 5 && consumed == n && !ack && fields[4].value == "trailers")
 
-	connect := [?]Field{{":method", "CONNECT", false}, {":authority", "example", false}}
+	connect := [?]Field{{":method", "CONNECT", false}, {":authority", "example:443", false}}
 	n, encoded, _ = headers_encode(&enc, 0, wire[:], connect[:], .Request)
 	testing.expect(t, encoded == nil)
 	count, _, _, _, decoded, _ = headers_decode(&dec, 0, wire[:n], fields[:], storage[:], .Request, true)

@@ -909,6 +909,162 @@ h3_section_check_rejects_invalid_value_bytes :: proc(t: ^testing.T) {
 	}
 }
 
+// Each mutation of a valid request makes it malformed, a stream error
+// H3_MESSAGE_ERROR (RFC 9114 sections 4.1.2, 4.2, 4.3 and 4.3.1): pseudo-header
+// syntax (:method a token, :scheme RFC 3986, :path without space or fragment,
+// :authority without userinfo for https), duplicate, unknown, misplaced and
+// response pseudo-headers, connection-specific fields, and a Host that is
+// empty, repeated or names another origin than :authority.
+@(test)
+h3_section_check_request_malformed :: proc(t: ^testing.T) {
+	base := [5]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"x-test", "ok", false},
+	}
+
+	mutations := []struct {
+		index:       int,
+		name, value: string,
+	} {
+		{0, ":method", ""},
+		{0, ":method", "GET /"},
+		{0, ":method", "G\xc3\x89T"},
+		{1, ":scheme", ""},
+		{1, ":scheme", "1https"},
+		{1, ":scheme", "http s"},
+		{2, ":authority", ""},
+		{2, ":authority", "user@example.org"},
+		{2, ":authority", "exa mple.org"},
+		{2, ":authority", "[garbage]"},
+		{2, ":authority", "a:b:c"},
+		{2, ":authority", "a:xyz"},
+		{2, ":authority", "a%GG"},
+		{2, ":authority", "a/evil"},
+		{3, ":path", ""},
+		{3, ":path", "relative"},
+		{3, ":path", "/a#fragment"},
+		{3, ":path", "/a%"},
+		{3, ":path", "/a b"},
+		{3, ":path", "*"},
+		{4, ":unknown", "a"},
+		{4, ":status", "200"},
+		{4, ":method", "POST"},
+		{4, ":scheme", "https"},
+		{4, ":authority", "example.org"},
+		{4, ":path", "/"},
+		{4, ":protocol", "websocket"},
+		{4, "X-test", "ok"},
+		{4, "x:test", "ok"},
+		{4, "", "ok"},
+		{4, "connection", "close"},
+		{4, "proxy-connection", "x"},
+		{4, "keep-alive", "x"},
+		{4, "transfer-encoding", "chunked"},
+		{4, "upgrade", "h3"},
+		{4, "te", "gzip"},
+		{4, "te", "trailers, trailers"},
+		{4, "host", ""},
+		{4, "host", "evil.org"},
+		{4, "host", "example.org:80"},
+		{4, "host", "user@example.org"},
+	}
+
+	for sample in mutations {
+		fields := base
+		fields[sample.index] = {sample.name, sample.value, false}
+		error, scope := section_check(fields[:], .Request)
+		testing.expectf(t, error == Error_Code.H3_Message_Error && scope == .Stream, "%s: %q", sample.name, sample.value)
+	}
+
+	// A pseudo-header after a regular field.
+	swapped := base
+	swapped[3], swapped[4] = swapped[4], swapped[3]
+	testing.expect_value(t, test_error(section_check(swapped[:], .Request)), Error_Code.H3_Message_Error)
+
+	// A second Host, even an equal one.
+	hosts := [6]Field{base[0], base[1], base[2], base[3], {"host", "example.org", false}, {"host", "example.org", false}}
+	testing.expect_value(t, test_error(section_check(hosts[:], .Request)), Error_Code.H3_Message_Error)
+	testing.expect_value(t, test_error(section_check(hosts[:5], .Request)), nil)
+
+	// Host alone, empty, names no authority for https.
+	empty_host := [4]Field{base[0], base[1], base[3], {"host", "", false}}
+	testing.expect_value(t, test_error(section_check(empty_host[:], .Request)), Error_Code.H3_Message_Error)
+	// An empty :authority does not become valid through a Host.
+	both := [5]Field{base[0], base[1], {":authority", "", false}, base[3], {"host", "example.org", false}}
+	testing.expect_value(t, test_error(section_check(both[:], .Request)), Error_Code.H3_Message_Error)
+
+	// A response carries :status alone; request pseudo-headers in it, or a
+	// second :status, make it malformed.
+	for extra in ([]Field{{":status", "200", false}, {":method", "GET", false}, {":path", "/", false}, {":unknown", "x", false}}) {
+		response := [2]Field{{":status", "200", false}, extra}
+		testing.expectf(t, test_error(section_check(response[:], .Response)) == Error_Code.H3_Message_Error, "%s", extra.name)
+	}
+}
+
+// Host equal to :authority under the normalisation of RFC 3986 (case,
+// escaped unreserved bytes, IPv6 literal form, the scheme's default port),
+// and the other syntax a request may use, are accepted.
+@(test)
+h3_section_check_request_accepted_forms :: proc(t: ^testing.T) {
+	fields := [5]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"host", "example.org", false},
+	}
+
+	for pair in ([][2]string {
+			{"Ex%61mple.org", "example.ORG:00443"},
+			{"[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]:443"},
+			{"example.org:", "example.org"},
+			{"example.org:0443", "EXAMPLE.ORG"},
+			{"[v1.example]", "[V1.EXAMPLE]:443"},
+		}) {
+		fields[2].value, fields[4].value = pair[0], pair[1]
+		testing.expectf(t, test_error(section_check(fields[:], .Request)) == nil, "%q vs %q", pair[0], pair[1])
+	}
+
+	fields[2].value, fields[4].value = "example.org", "example.org"
+
+	for method in ([]string{"MKACTIVITY", "Foo!#$%&'*+-.^_`|~09", "get"}) {
+		fields[0].value = method
+		testing.expectf(t, test_error(section_check(fields[:], .Request)) == nil, "%q", method)
+	}
+
+	fields[0].value = "OPTIONS"
+	fields[3].value = "*"
+	testing.expect_value(t, test_error(section_check(fields[:], .Request)), nil)
+	fields[0].value = "GET"
+	fields[3].value = "/a%2Fb?q=%FF&x=1:@"
+	testing.expect_value(t, test_error(section_check(fields[:], .Request)), nil)
+	// A scheme without a mandatory authority may carry userinfo.
+	fields[1].value = "custom+v1"
+	fields[2].value = "user@example.org"
+	testing.expect_value(t, test_error(section_check(fields[:4], .Request)), nil)
+}
+
+// A CONNECT names host and port in :authority and nothing else (RFC 9114
+// section 4.4).
+@(test)
+h3_section_check_connect_target :: proc(t: ^testing.T) {
+	connect := [3]Field{{":method", "CONNECT", false}, {":authority", "proxy.example:8443", false}, {"host", "proxy.example:8443", false}}
+	testing.expect_value(t, test_error(section_check(connect[:2], .Request)), nil)
+	testing.expect_value(t, test_error(section_check(connect[:], .Request)), nil)
+
+	for authority in ([]string{"proxy.example", "proxy.example:", "user@proxy.example:443", ""}) {
+		connect[1].value = authority
+		testing.expectf(t, test_error(section_check(connect[:2], .Request)) == Error_Code.H3_Message_Error, "%q", authority)
+	}
+
+	connect[1].value = "proxy.example:8443"
+	connect[2].value = "other.example:8443"
+	testing.expect_value(t, test_error(section_check(connect[:], .Request)), Error_Code.H3_Message_Error)
+}
+
 // A response stream that carries SETTINGS is H3_FRAME_UNEXPECTED whatever
 // its payload: the type is admitted before the payload is validated.
 @(test)

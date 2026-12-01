@@ -534,10 +534,53 @@ scheme_authority :: proc(scheme: string) -> bool {
 	return true
 }
 
+// The syntax of :scheme, :path and :authority and the agreement of Host with
+// :authority (RFC 9114 section 4.3.1). A scheme with a mandatory authority
+// (http, https) names it in :authority or Host, neither empty nor carrying
+// userinfo, and both name the same host and port when both are present. A
+// CONNECT target (connect, RFC 9114 section 4.4) has no scheme and needs a
+// port.
+request_target_check :: proc(
+	scheme, path, authority: string,
+	authority_present: bool,
+	host: string,
+	host_present, connect: bool,
+) -> bool {
+	if !connect && !http.field_scheme_valid(scheme) {
+		return false
+	}
+
+	if !connect && path != "*" && !http.field_uri_piece_valid(path, true) {
+		return false
+	}
+
+	mandatory := connect || scheme_authority(scheme)
+	parsed: http.Field_Authority
+
+	if authority_present {
+		ok: bool
+		parsed, ok = http.field_authority_parse(authority, connect, !mandatory, !mandatory)
+
+		if !ok {
+			return false
+		}
+	}
+
+	if host_present {
+		named, ok := http.field_authority_parse(host, false, false, !mandatory)
+
+		if !ok || authority_present && !http.field_authority_equal(parsed, named, scheme) {
+			return false
+		}
+	}
+
+	return !mandatory || authority_present || host_present
+}
+
 section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allowed: bool = false) -> (Error, Error_Scope) {
 	method, scheme, path, authority, status, protocol := 0, 0, 0, 0, 0, 0
-	method_value, path_value, scheme_value, authority_value: string
-	host := false
+	method_value, path_value, scheme_value, authority_value, host_value: string
+	host := 0
 	regular := false
 
 	for field in fields {
@@ -618,15 +661,14 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 				return stream_error(.H3_Message_Error)
 			}
 		case "host":
-			if len(field.value) > 0 {
-				host = true
-			}
+			host += 1
+			host_value = field.value
 		}
 	}
 
 	switch kind {
 	case .Request:
-		if method != 1 || status != 0 {
+		if method != 1 || status != 0 || host > 1 || !http.header_name_valid(method_value) {
 			return stream_error(.H3_Message_Error)
 		}
 
@@ -640,38 +682,25 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 			   path_value[0] != '/' {
 				return stream_error(.H3_Message_Error)
 			}
-
-			return {}, .None
-		}
-
-		if method_value == "CONNECT" {
+		} else if method_value == "CONNECT" {
 			if authority != 1 || scheme != 0 || path != 0 {
 				return stream_error(.H3_Message_Error)
 			}
-
-			return {}, .None
-		}
-
-		if scheme != 1 || path != 1 || authority > 1 {
-			return stream_error(.H3_Message_Error)
-		}
-
-		// http and https have a mandatory authority: the request names it in
-		// :authority or in Host, and not as an empty value (RFC 9114 section
-		// 4.3.1).
-		if scheme_authority(scheme_value) && len(authority_value) == 0 && !host {
-			return stream_error(.H3_Message_Error)
-		}
-
-		if path_value == "*" {
-			if method_value != "OPTIONS" {
+		} else {
+			if scheme != 1 || path != 1 || authority > 1 {
 				return stream_error(.H3_Message_Error)
 			}
 
-			return {}, .None
+			if path_value == "*" {
+				if method_value != "OPTIONS" {
+					return stream_error(.H3_Message_Error)
+				}
+			} else if len(path_value) == 0 || path_value[0] != '/' {
+				return stream_error(.H3_Message_Error)
+			}
 		}
 
-		if len(path_value) == 0 || path_value[0] != '/' {
+		if !request_target_check(scheme_value, path_value, authority_value, authority == 1, host_value, host == 1, method_value == "CONNECT" && protocol == 0) {
 			return stream_error(.H3_Message_Error)
 		}
 	case .Response:
