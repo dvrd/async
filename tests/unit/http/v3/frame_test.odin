@@ -168,6 +168,12 @@ h3_stream_admission :: proc(t: ^testing.T) {
 
 	testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_DATA)) == .H3_Frame_Unexpected)
 	testing.expect(t, !request.body)
+	// Control-stream frames on a request stream, from either end (RFC 9114
+	// sections 7.2.6 and 7.2.7).
+	testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_GOAWAY)) == .H3_Frame_Unexpected)
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_GOAWAY)) == .H3_Frame_Unexpected)
+	testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_MAX_PUSH_ID)) == .H3_Frame_Unexpected)
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_MAX_PUSH_ID)) == .H3_Frame_Unexpected)
 
 	for _ in 0 ..< MAX_INFORMATIONAL {
 		testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_HEADERS)) == nil)
@@ -986,6 +992,12 @@ h3_max_push_id_cannot_decrease :: proc(t: ^testing.T) {
 	malformed := [?]u8{0x40}
 	error, _ := max_push_id_receive(&ends, malformed[:])
 	testing.expect(t, error == Error_Code.H3_Frame_Error)
+	// A payload with an octet after its push ID is malformed too (RFC 9114
+	// section 7.1), and leaves the limit as it was.
+	trailing := [?]u8{0x0a, 0x00}
+	error, _ = max_push_id_receive(&ends, trailing[:])
+	testing.expect(t, error == Error_Code.H3_Frame_Error)
+	testing.expect(t, max_push_id_receive_test(&ends, 9) == nil)
 }
 
 @(private)

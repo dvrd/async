@@ -2734,3 +2734,35 @@ h3_request_with_an_empty_headers_frame_closes_the_connection :: proc(t: ^testing
 	testing.expectf(t, strings.contains(b.s.reason, "Qpack_Decompression_Failed"), "closed for %q", b.s.reason)
 	bench_close(b, slot)
 }
+
+// GOAWAY and MAX_PUSH_ID belong to the control stream: on a request stream
+// either is H3_FRAME_UNEXPECTED (RFC 9114 sections 7.2.6 and 7.2.7), before
+// or after the request's HEADERS.
+@(test)
+h3_request_stream_goaway_and_max_push_id_are_unexpected :: proc(t: ^testing.T) {
+	head := []Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+	}
+
+	for type in ([]u64{FRAME_GOAWAY, FRAME_MAX_PUSH_ID}) {
+		for after_headers in ([]bool{false, true}) {
+			b := bench_open()
+			frames: [dynamic]Wire_Frame
+			defer delete(frames)
+
+			if after_headers {
+				append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head})
+			}
+
+			append(&frames, Wire_Frame{type = type, length = 1})
+			wire := bench_wire(b, frames[:])
+			slot := bench_feed(b, 0, wire[:], len(wire))
+			testing.expectf(t, b.s.dead && strings.contains(b.s.reason, "H3_Frame_Unexpected"), "type %x after headers %v: closed for %q", type, after_headers, b.s.reason)
+			delete(wire)
+			bench_close(b, slot)
+		}
+	}
+}
