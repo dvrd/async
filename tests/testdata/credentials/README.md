@@ -26,11 +26,17 @@ service identities. Certificate signatures use the independent Go implementation
 
 PSS fixtures reuse the existing published RSA2048/RSA4096/P-256 keys. Run
 `go run generate_pss.go /destination` to create a separate CA/root, PSS-SHA256
-RSA/ECDSA leaf chains, and explicit negative salt20/SHA384/MGF384/malformed/
-wrong-issuer/tampered-signature profiles. The salt20 certificate is independently
-re-signed by Go with salt20; MGF384 is a structurally valid negative parameter
-profile. The CA alone is trusted by independent peers, never the real-chain
-leaf. All fixtures use synthetic.invalid and 2020–2030 dates. No service keys.
+RSA/ECDSA leaf chains, chains signed with other PSS parameters (salt20,
+SHA384, MGF384) and malformed/wrong-issuer/tampered-signature profiles. The
+server sends every one of these chains whatever signature_algorithms_cert the
+client lists (RFC 8446 section 4.4.2.2, as Go's crypto/tls does), so each case
+checks what the client's own verification decides: Go verifies PSS-SHA384 and
+refuses salt20, MGF384 and the wrong issuer; OpenSSL verifies salt20, SHA384 and
+the wrong issuer's path from its CA file, and fails the MGF384 and tampered
+signatures. The salt20 certificate is independently re-signed by Go with
+salt20; MGF384 is a structurally valid parameter profile whose MGF1 digest
+differs from the outer hash. The CA alone is trusted by independent peers,
+never the real-chain leaf. All fixtures use synthetic.invalid and 2020–2030 dates. No service keys.
 
 PSS hash-params/mgf-params fixtures carry empty OCTET STRING parameters where
 NULL or absent is required; native X509 must reject them before publication.
