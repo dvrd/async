@@ -70,7 +70,8 @@ H1_Server_Config :: struct {
 	// when the request line itself does not end within it. Zero is
 	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
 	max_head_bytes:                     int,
-	// Header fields of one request, at most HTTP_MAX_HEADERS; above it a 431.
+	// Header fields of one request, at most HTTP_MAX_HEADERS; above it a 431,
+	// and h1_server_failure reports .Capacity with .Header_Limit.
 	// Zero is HTTP_MAX_HEADERS.
 	max_headers:                        int,
 	// A request body, declared or chunked, at most HTTP_MAX_BODY_SIZE; above it
@@ -976,9 +977,13 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	c._request.allocator = allocator
 	head, status := v1.request_head_decode_framed(raw, headers, true)
 	if status != .None {
-		// Too many headers is a bound reached; anything else the peer's head.
-		error := Error(.Capacity) if status == .Request_Header_Fields_Too_Large else protocol_failed()
-		h1_answer(c, status, error, .Invalid_Header)
+		// Too many field lines is a bound reached (the head's size was bounded
+		// before it was read); anything else the peer's head.
+		if status == .Request_Header_Fields_Too_Large {
+			h1_answer(c, status, .Capacity, http.HTTP_Error.Header_Limit)
+		} else {
+			h1_answer(c, status, protocol_failed(), http.HTTP_Error.Invalid_Header)
+		}
 		return
 	}
 	limit := c._config.max_request_body_bytes

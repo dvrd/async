@@ -576,6 +576,7 @@ h1_server_answers_431_past_max_headers :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, f.requests, 0)
 	testing.expect_value(t, f.ended, .Capacity)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Header_Limit)
 
 	// Exactly max_headers fields are served.
 	g := new(Fixture, runtime.heap_allocator())
