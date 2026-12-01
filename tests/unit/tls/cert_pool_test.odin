@@ -285,3 +285,51 @@ system_roots_failed_load_is_retried :: proc(t: ^testing.T) {
 	testing.expect_value(t, cache.loads, 1)
 	testing.expect_value(t, sync.atomic_load(&roots_cache_test_retry_calls), 2)
 }
+
+// cert_pool_parse adds, as Go's AppendCertsFromPEM: a second bundle joins the
+// first, a bundle that fails leaves both in place, and only another
+// allocator is refused.
+@(test)
+cert_pool_parse_adds_bundle_after_bundle :: proc(t: ^testing.T) {
+	pool := new(Cert_Pool)
+	defer free(pool)
+	defer cert_pool_destroy(pool)
+
+	added, failure := cert_pool_parse(pool, ROOTS_TEST_ROOT)
+	testing.expect(t, added && failure == nil)
+	added, failure = cert_pool_parse(pool, ROOTS_TEST_SERVER)
+	testing.expect_value(t, failure, nil)
+	testing.expect(t, added)
+	testing.expect_value(t, pool.count, 2)
+
+	// A bundle whose second certificate is malformed adds neither.
+	bad := roots_test_bundle(string(ROOTS_TEST_CLIENT), ROOTS_TEST_BAD_DER)
+	defer delete(bad)
+	added, failure = cert_pool_parse(pool, bad)
+	testing.expect(t, !added && failure != nil)
+	testing.expect_value(t, pool.count, 2)
+
+	// No certificate in it: false, no error, nothing changed.
+	added, failure = cert_pool_parse(pool, transmute([]u8)string("no pem here"))
+	testing.expect(t, !added && failure == nil)
+	testing.expect_value(t, pool.count, 2)
+
+	other := context.temp_allocator
+	added, failure = cert_pool_parse(pool, ROOTS_TEST_CLIENT, other)
+	testing.expect_value(t, failure, Error(General_Error.Invalid_State))
+	testing.expect_value(t, pool.count, 2)
+
+	dir, dir_err := os.make_directory_temp("", "roots-add-*", context.allocator)
+	testing.expect(t, dir_err == nil)
+	defer delete(dir)
+	defer os.remove_all(dir)
+	path := roots_test_write(t, dir, "client.pem", ROOTS_TEST_CLIENT)
+	defer delete(path)
+	added, failure = cert_pool_load_file(pool, path)
+	testing.expect_value(t, failure, nil)
+	testing.expect(t, added)
+	testing.expect_value(t, pool.count, 3)
+	for i in 0 ..< pool.count {
+		testing.expect(t, pool.roots[i] == &pool.certificates[i])
+	}
+}
