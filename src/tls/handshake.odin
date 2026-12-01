@@ -2027,11 +2027,15 @@ async_handshake_drive :: proc(conn: ^Async_Conn) {
 			// EndOfEarlyData goes out first, after the compatibility
 			// ChangeCipherSpec, and enters the transcript the client
 			// authentication flight signs.
-			prefix := handshake_ccs_encode(p, conn.tx_wire[:])
-			early_end, early_end_error := handshake_end_of_early_data_encode(p, conn.tx_wire[prefix:])
-			if early_end_error != nil {
-				async_handshake_fail(conn, early_end_error)
-				return
+			early_end := 0
+			if p.early_accepted {
+				prefix := handshake_ccs_encode(p, conn.tx_wire[:])
+				size, early_end_error := handshake_end_of_early_data_encode(p, conn.tx_wire[prefix:])
+				if early_end_error != nil {
+					async_handshake_fail(conn, early_end_error)
+					return
+				}
+				early_end = prefix + size
 			}
 
 			if e := client_auth_prepare(p); e != nil {
@@ -2043,8 +2047,8 @@ async_handshake_drive :: proc(conn: ^Async_Conn) {
 			delete(conn.flight, conn.allocator)
 			conn.flight = nil
 			conn.finishing = true
-			if prefix + early_end > 0 {
-				async_send_start(conn, .Client_Auth, prefix + early_end, conn.handshake_deadline)
+			if early_end > 0 {
+				async_send_start(conn, .Client_Auth, early_end, conn.handshake_deadline)
 				return
 			}
 		}
