@@ -269,13 +269,16 @@ open_pair :: proc(
 	full_size: bool,
 	windows: quic.Stream_Windows = {},
 	raise_stream_limits := false,
+	zero_client_cid := false,
 ) -> ^Pair {
 	p := new(Pair)
 	p.flight = build_flight(t)
 	p.client = new(quic.Connection)
 	p.server = new(quic.Connection)
-	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	local_storage := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	// A client may use zero-length connection IDs (RFC 9000 section 5.1).
+	local := local_storage[:0] if zero_client_cid else local_storage[:]
 	testing.expect_value(
 		t,
 		quic.connection_init(
@@ -2901,4 +2904,37 @@ conn_lost_retirement_is_sent_again_until_acknowledged :: proc(t: ^testing.T) {
 	for entry in p.server.migration.local {
 		testing.expect(t, !entry.used || entry.sequence != sequence)
 	}
+}
+
+// RFC 9000 section 10.3.1: a client that uses zero-length connection IDs still
+// recognises a stateless reset by the token the server gave it, in the
+// trailing 16 bytes of a datagram it cannot process.
+@(test)
+conn_stateless_reset_with_a_zero_length_local_cid :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false, zero_client_cid = true)
+	defer close_pair(p)
+	settle(t, p)
+	if !testing.expect(t, quic.established(p.client) && p.client.local_cid_len == 0) {
+		return
+	}
+	token := [16]u8 {
+		0  = 91,
+		15 = 19,
+	}
+	testing.expect_value(t, quic.migration_enable(p.client, {net.IP4_Loopback, 4001}, 4, false, nil, token[:]), .None)
+	_, we := quic.write(p.client, 0, []u8{1, 2, 3}, false)
+	assert(we == .None)
+	packet: [24]u8
+	packet[0] = 0x40
+	packet[3] = 0x5a
+	copy(packet[len(packet) - 16:], token[:])
+	other := packet
+	other[len(other) - 1] ~= 1
+	testing.expect(t, !quic.observe_unrouted_reset(p.client, other[:]), "a datagram without the token was taken as a reset")
+	testing.expect(t, quic.observe_unrouted_reset(p.client, packet[:]))
+	testing.expect(t, quic.was_stateless_reset(p.client))
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, quic.connection_stats(p.client).retained, 0)
+	testing.expect(t, !quic.observe_unrouted_reset(p.client, packet[:]))
 }
