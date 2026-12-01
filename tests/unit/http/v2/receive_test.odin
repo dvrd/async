@@ -4900,3 +4900,41 @@ h2_self_dependent_priority_is_not_a_fault :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, -1)
 	assert(connection_destroy(&c) == nil)
 }
+
+// RFC 9113 §6.5: an ACK answers a SETTINGS frame this endpoint sent. One that
+// answers none is a connection error of type PROTOCOL_ERROR, sent in a GOAWAY.
+@(test)
+h2_unsolicited_settings_ack_is_a_connection_error :: proc(t: ^testing.T) {
+	for role in Role {
+		c: Connection
+		assert(connection_init(&c, test_receive_config(role), {header_sections = 1}, rt.heap_allocator()) == nil)
+		capture: Test_Receive_Capture
+		wire: Test_Receive_Wire
+		test_receive_preface(&wire, role)
+		// This ACK answers the endpoint's initial SETTINGS.
+		test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		testing.expect_value(t, result.error, nil)
+		stats, _ := connection_stats(&c)
+		testing.expect_value(t, stats.local_settings_pending, 0)
+
+		// A client's output starts with the connection preface, which is
+		// no frame: read only what follows.
+		capture = {}
+		unsolicited: Test_Receive_Wire
+		test_receive_frame(&unsolicited, 4, FLAG_ACK, 0, nil)
+		result = test_receive_drive(t, &c, &capture, unsolicited.bytes[:unsolicited.n])
+		testing.expectf(
+			t,
+			result.scope == .Connection && result.error == Error_Code.Protocol_Error,
+			"%v: %v %v",
+			role,
+			result.error,
+			result.scope,
+		)
+		testing.expect_value(t, capture.terminals, 1)
+		code, _ := test_goaway_code(&capture)
+		testing.expectf(t, code == int(Error_Code.Protocol_Error), "%v: GOAWAY code %d", role, code)
+		assert(connection_destroy(&c) == nil)
+	}
+}
