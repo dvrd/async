@@ -199,9 +199,12 @@ H2_Server_Config :: struct {
 	// so a response that streams by design (server-sent events, a long poll
 	// that answered its head) may stay silent up to this long between
 	// frames, and a client that grants no flow-control credit holds the
-	// stream at most this long. h2_response_deadline replaces it for one
-	// request. Zero is H2_DEFAULT_RESPONSE_IDLE_TIMEOUT (5 minutes, as
-	// Envoy's stream_idle_timeout); negative is .Invalid_Config.
+	// stream at most this long. A WINDOW_UPDATE moves nothing by itself: a
+	// client that keeps the window below the smallest DATA frame
+	// (H2_Limits.data_frame_min_bytes, 1 KiB) gets no octet and is reset
+	// the same way. h2_response_deadline replaces it for one request. Zero
+	// is H2_DEFAULT_RESPONSE_IDLE_TIMEOUT (5 minutes, as Envoy's
+	// stream_idle_timeout); negative is .Invalid_Config.
 	response_idle_timeout:   time.Duration,
 	// Allocates the engine, the buffers and every request's storage. It must
 	// be usable from any worker. Zero is context.allocator at h2_server_begin.
@@ -3348,7 +3351,10 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 // response moved since the last pass: the Stream took one of its frames
 // (fewer of its chunks and frames are held now than then), or flow control
 // let more of its body be framed (data_sent grew, as when the client grants
-// less than a chunk and each grant lets part of one chunk out).
+// less than a chunk and each grant lets part of one chunk out). A
+// WINDOW_UPDATE alone is not progress: credit below the engine's minimum DATA
+// frame (H2_Limits.data_frame_min_bytes) moves no octet, so a client that
+// dribbles credit is reset like one that grants none.
 @(private)
 h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	if !st.head_sent || st.deadline_set {

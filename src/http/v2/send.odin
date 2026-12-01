@@ -1125,6 +1125,28 @@ output_sweep_dispose :: proc(
 	_ = output_hold_body(&s._output, handle, &dispose)
 	return dispose
 }
+// Whether a stream's open window, the smaller of its own and the
+// connection's, is too small for its next DATA frame: below
+// min(data_frame_min_effective, the stream's queued body from remaining on).
+// The frame then waits for more credit (CVE-2019-9511, data dribble); a
+// window that holds the whole queued body never waits.
+@(private)
+output_window_short :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, remaining: int) -> bool {
+	window := min(s._inbound._send_window, runtime._send_window)
+
+	if window >= i64(data_frame_min_effective(s._config.limits)) {
+		return false
+	}
+
+	queue := &runtime._send_queue
+	queued := i64(remaining)
+
+	for i := 1; i < queue._count && queued <= window; i += 1 {
+		queued += i64(len(queue._slots[(queue._head + i) % len(queue._slots)].chunk.data))
+	}
+
+	return queued > window
+}
 @(private)
 output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Buffer, bool) {
 	result := Flush_Result {
@@ -1211,7 +1233,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		assert(runtime._handle == handle && runtime._send.offset >= 0 && runtime._send.offset <= len(data))
 		remaining := len(data) - runtime._send.offset
 
-		if remaining > 0 && (s._inbound._send_window <= 0 || runtime._send_window <= 0) {
+		if remaining > 0 && (s._inbound._send_window <= 0 || runtime._send_window <= 0 || output_window_short(s, runtime, remaining)) {
 			send.sweep_pending = true
 			send.cursor_id = handle.stream_id
 			send.sweep_left -= 1

@@ -242,6 +242,18 @@ Limits :: struct {
 	// connection budget. The effective value is at least the stream window and
 	// at most the connection budget (see stream_receive_window_max_effective).
 	stream_receive_window_max_bytes:                         int,
+	// The smallest DATA frame sent while the peer's flow-control window is
+	// what limits it (CVE-2019-9511, data dribble): a stream whose open
+	// window, the smaller of its own and the connection's, is below
+	// min(data_frame_min_bytes, the stream's queued body) waits for more
+	// credit instead of sending what the window allows. The last of a
+	// queued body, or a chunk's tail when the window has room, goes out
+	// whatever its size. A peer that keeps the window below it gets no DATA
+	// until it grants more (a server's response_idle_timeout then resets
+	// the stream). Zero means DATA_FRAME_MIN (1 KiB); 1 sends whatever the
+	// window allows. At most INITIAL_MAX_FRAME_SIZE (see
+	// data_frame_min_effective).
+	data_frame_min_bytes:                                    int,
 }
 DEFAULT_LIMITS :: Limits {
 	frame_payload_bytes = 16384,
@@ -302,6 +314,10 @@ limits_validate :: proc(limits: Limits) -> Error {
 	}
 
 	if limits.stream_receive_window_max_bytes < 0 || limits.stream_receive_window_max_bytes > int(MAX_WINDOW_SIZE) {
+		return HTTP2_Error.Invalid_Config
+	}
+
+	if limits.data_frame_min_bytes < 0 || limits.data_frame_min_bytes > int(INITIAL_MAX_FRAME_SIZE) {
 		return HTTP2_Error.Invalid_Config
 	}
 
@@ -367,6 +383,20 @@ stream_receive_window_max_effective :: proc(limits: Limits) -> i64 {
 		window = connection / 4
 	}
 	return max(min(window, connection), stream_receive_window_effective(limits))
+}
+// The smallest DATA frame the window may cut when Limits.data_frame_min_bytes
+// is zero: a frame's nine-octet header is then under one percent of what it
+// carries, where a dribbled frame spends nine octets and a frame's work on
+// each payload octet.
+DATA_FRAME_MIN :: 1024
+
+// The smallest DATA frame a window may cut (Limits.data_frame_min_bytes):
+// data_frame_min_bytes, or DATA_FRAME_MIN when it is zero.
+data_frame_min_effective :: proc(limits: Limits) -> int {
+	if limits.data_frame_min_bytes == 0 {
+		return DATA_FRAME_MIN
+	}
+	return limits.data_frame_min_bytes
 }
 limits_resolve :: proc(input: Maybe(Limits)) -> (Limits, Error) {
 	limits := DEFAULT_LIMITS

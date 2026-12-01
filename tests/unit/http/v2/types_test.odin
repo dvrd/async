@@ -361,6 +361,23 @@ h2_stream_receive_window_effective_bounds :: proc(t: ^testing.T) {
 	}
 }
 
+// The smallest DATA frame a window may cut is 1 KiB by default, the
+// configured value otherwise, and at most the protocol's initial frame size.
+@(test)
+h2_data_frame_min_effective_bounds :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	testing.expect_value(t, data_frame_min_effective(limits), 1024)
+	limits.data_frame_min_bytes = 1
+	testing.expect_value(t, data_frame_min_effective(limits), 1)
+	testing.expect_value(t, limits_validate(limits), nil)
+	limits.data_frame_min_bytes = int(INITIAL_MAX_FRAME_SIZE)
+	testing.expect_value(t, limits_validate(limits), nil)
+	for bad in ([2]int{-1, int(INITIAL_MAX_FRAME_SIZE) + 1}) {
+		limits.data_frame_min_bytes = bad
+		testing.expect_value(t, limits_validate(limits), HTTP2_Error.Invalid_Config)
+	}
+}
+
 foundation_owner_id :: proc(a: mem.Allocator) -> u64 {
 	registry: Stream_Map
 	assert(stream_map_init(&registry, {role = .Client}, a) == nil)

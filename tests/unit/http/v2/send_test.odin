@@ -1002,12 +1002,12 @@ h2_data_frames_grow_to_a_larger_peer_frame_size :: proc(t: ^testing.T) {
 
 @(test)
 h2_data_frames_stop_at_a_small_window :: proc(t: ^testing.T) {
-	// SETTINGS_INITIAL_WINDOW_SIZE 1000: the stream may send 1000 bytes.
+	// SETTINGS_INITIAL_WINDOW_SIZE 2000: the stream may send 2000 bytes.
 	sizes: [8]int
-	count, blocked := test_send_body_frames(t, 40000, []u8{0, 4, 0, 0, 0x03, 0xe8}, 1 << 20, sizes[:])
+	count, blocked := test_send_body_frames(t, 40000, []u8{0, 4, 0, 0, 0x07, 0xd0}, 1 << 20, sizes[:])
 	testing.expect(t, blocked, "the stream waits for its window")
 	testing.expect_value(t, count, 1)
-	testing.expect_value(t, sizes[0], 1000)
+	testing.expect_value(t, sizes[0], 2000)
 	// The connection window, at its initial 65535, bounds a frame the same way.
 	count, blocked = test_send_body_frames(t, 70000, TEST_SEND_WIDE, 0, sizes[:])
 	testing.expect(t, blocked, "the connection waits for its window")
@@ -1030,6 +1030,8 @@ h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
 	config := test_receive_config(.Client)
 	limits, _ := config.limits.?
 	limits.control_frames, limits.body_chunks, limits.retained_body_bytes = 8, 4, 1024
+	// Frames as small as the window: no minimum DATA size.
+	limits.data_frame_min_bytes = 1
 	config.limits = limits
 	c: Connection
 	assert(connection_init(&c, config, {}, allocator) == nil)
@@ -1087,6 +1089,115 @@ h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
 	testing.expect_value(t, releases, 2)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// A client stream whose peer starts it with a zero window (SETTINGS_INITIAL_
+// WINDOW_SIZE 0) and min as Limits.data_frame_min_bytes, its body of body
+// octets queued with END_STREAM.
+@(private)
+test_send_dribble_start :: proc(t: ^testing.T, c: ^Connection, body: int, min: int = 0) -> Stream_Handle {
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.retained_body_bytes = 1 << 20
+	limits.data_frame_min_bytes = min
+	config.limits = limits
+	assert(connection_init(c, config, {}, rt.heap_allocator()) == nil)
+	test_send_start(t, c, .Client, []u8{0, 4, 0, 0, 0, 0})
+	length: [16]u8
+	fields := test_send_fields("CUSTOM", fmt.bprint(length[:], body))
+	stream, error := connection_open(c, fields[:], false)
+	assert(error == nil)
+	source, allocation := owned_send_fixture(body)
+	assert(allocation)
+	assert(connection_send_data(c, stream, &source, true) == nil)
+	return stream
+}
+
+// The peer grants the stream increment octets of credit count times, a frame
+// each; what the connection writes after each lands on tape.
+@(private)
+test_send_grant :: proc(t: ^testing.T, c: ^Connection, tape: ^Test_Send_Tape, id: u32, increment: u32, count: int = 1) {
+	for _ in 0 ..< count {
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 8, 0, id, []u8{u8(increment >> 24), u8(increment >> 16), u8(increment >> 8), u8(increment)})
+		capture: Test_Receive_Capture
+		assert(test_receive_drive(t, c, &capture, wire.bytes[:wire.n]).error == nil)
+		test_send_drain(t, c, tape, 1 << 20)
+	}
+}
+
+// A peer that opens the window a few octets at a time (CVE-2019-9511, data
+// dribble) gets no DATA frame below 1 KiB: the stream waits until its window
+// reaches the minimum, then sends what the window allows; the body's tail,
+// shorter than the minimum, goes out whole, with END_STREAM, once the window
+// covers it.
+@(test)
+h2_data_frames_wait_for_a_window_of_the_minimum_size :: proc(t: ^testing.T) {
+	c: Connection
+	stream := test_send_dribble_start(t, &c, 1500)
+	defer assert(connection_destroy(&c) == nil)
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	test_send_drain(t, &c, tape, 1 << 20)
+
+	test_send_grant(t, &c, tape, stream.stream_id, 1, 100)
+	sizes: [8]int
+	testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 0)
+	output, _ := connection_stream_output(&c, stream)
+	testing.expect_value(t, output.data_sent, 0)
+
+	// 1024 octets of credit in all: one frame of 1024.
+	test_send_grant(t, &c, tape, stream.stream_id, 924)
+	testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 1)
+	testing.expect_value(t, sizes[0], 1024)
+
+	// 476 octets are left: a window below them sends nothing.
+	test_send_grant(t, &c, tape, stream.stream_id, 1, 100)
+	testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 1)
+	test_send_grant(t, &c, tape, stream.stream_id, 376)
+	count := test_send_data_sizes(tape, stream.stream_id, sizes[:])
+	testing.expectf(t, count == 2 && sizes[1] == 476, "DATA frames: %v", sizes[:count])
+	ended := false
+	at := 0
+	for frame in test_send_frame(tape, &at) {
+		if frame.kind == 0 && frame.id == stream.stream_id && frame.flags & FLAG_END_STREAM != 0 {
+			ended = len(frame.payload) == 476
+		}
+	}
+	testing.expect(t, ended, "the tail carried END_STREAM")
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.data_sent, 1500)
+}
+
+// A body shorter than the minimum goes out in one frame as soon as the window
+// holds it, and data_frame_min_bytes 1 sends whatever the window allows.
+@(test)
+h2_data_frames_below_the_minimum_carry_a_short_body_or_follow_the_setting :: proc(t: ^testing.T) {
+	sizes: [8]int
+	{
+		c: Connection
+		stream := test_send_dribble_start(t, &c, 10)
+		tape := new(Test_Send_Tape, rt.heap_allocator())
+		test_send_drain(t, &c, tape, 1 << 20)
+		test_send_grant(t, &c, tape, stream.stream_id, 9)
+		testing.expect_value(t, test_send_data_sizes(tape, stream.stream_id, sizes[:]), 0)
+		test_send_grant(t, &c, tape, stream.stream_id, 1)
+		count := test_send_data_sizes(tape, stream.stream_id, sizes[:])
+		testing.expectf(t, count == 1 && sizes[0] == 10, "DATA frames: %v", sizes[:count])
+		free(tape, rt.heap_allocator())
+		assert(connection_destroy(&c) == nil)
+	}
+	{
+		c: Connection
+		stream := test_send_dribble_start(t, &c, 1500, 1)
+		tape := new(Test_Send_Tape, rt.heap_allocator())
+		test_send_drain(t, &c, tape, 1 << 20)
+		test_send_grant(t, &c, tape, stream.stream_id, 1, 3)
+		count := test_send_data_sizes(tape, stream.stream_id, sizes[:])
+		testing.expectf(t, count == 3 && sizes[0] == 1 && sizes[2] == 1, "DATA frames: %v", sizes[:count])
+		free(tape, rt.heap_allocator())
+		assert(connection_destroy(&c) == nil)
+	}
 }
 
 test_receive_config :: proc(role: Role) -> Config {
