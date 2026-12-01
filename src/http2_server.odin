@@ -25,6 +25,7 @@ package async
 import "base:intrinsics"
 import "core:mem"
 import "core:strconv"
+import "core:strings"
 import "core:time"
 import budget "budget"
 import http "http"
@@ -646,7 +647,10 @@ h2_tunnel_peer_code :: proc(t: ^H2_Tunnel) -> u32 {
 }
 
 // Reads request body bytes into buffer and returns their count, handing the
-// peer flow-control credit for exactly those bytes. .Pending: no byte has
+// peer flow-control credit for exactly those bytes. The first read of a
+// request that carries expect: 100-continue sends a 100 (Continue) head
+// first, unless a response was committed or body octets already came (RFC
+// 9110 section 10.1.1), as h1_request_read does. .Pending: no byte has
 // arrived yet (the handler runs again when one does). .EOF: the body
 // ended. Once the request closed, why: .Peer_Reset for the peer's
 // RST_STREAM, .Deadline_Exceeded for a deadline, the connection's Error when it ended,
@@ -664,6 +668,11 @@ h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, 
 	}
 	if st.oversized {
 		return 0, st.reason
+	}
+	if st.expects_continue && len(buffer) > 0 {
+		if refused := h2_server_continue(s, st); refused != nil {
+			return 0, refused
+		}
 	}
 	n := h2_input_read(&s._driver, &st.input, buffer)
 	if n > 0 {
@@ -2463,6 +2472,9 @@ H2_Server_Stream :: struct {
 	response_rate:            int,
 	// Call the handler at the next handler pass.
 	dirty:                    bool,
+	// The request carries expect: 100-continue and its body has not begun:
+	// the first h2_request_read sends a 100 (Continue) head.
+	expects_continue:         bool,
 	// h2_request_defer's Deferred: each handler pass polls it, and its
 	// completion calls the handler again. Ended when the stream is freed.
 	deferred:                 Deferred,
@@ -2786,6 +2798,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		st.request.content_length = i64(length)
 	}
 	st.input.end = event.end_stream
+	st.expects_continue = !event.end_stream && st.request.protocol == "" && h2_expects_continue(st.request.headers)
 	st.dirty = true
 	st.deadline = h2_server_stream_deadline(s, st)
 	if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
@@ -2829,6 +2842,49 @@ h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	st.request.allocator = budget.allocator(binding)
 
 	return true
+}
+
+// A request field section that asks for 100 (Continue): an expect field whose
+// value is 100-continue, without case (RFC 9110 section 10.1.1).
+@(private)
+h2_expects_continue :: proc(headers: []http.Header) -> bool {
+	for header in headers {
+		if header.name == "expect" && strings.equal_fold(header.value, "100-continue") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Sends the 100 (Continue) head a request with expect: 100-continue waits
+// for, at the handler's first body read. A response already committed, or
+// body octets that already came, make it moot (RFC 9110 section 10.1.1).
+// .Pending: the engine cannot take the head right now; the handler runs again
+// shortly.
+@(private)
+h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
+	d := &s._driver
+	if st.exchange != nil || st.head_sent || st.input.end || h2_input_bytes(d, &st.input) > 0 {
+		st.expects_continue = false
+		return nil
+	}
+	fields, ok := h2_response_fields(d.fields, d.names, 100, nil, -1, false)
+	if !ok {
+		st.expects_continue = false
+		return nil
+	}
+	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
+	if sent == http2.HTTP2_Error.Limit_Exceeded {
+		st.dirty = true
+		return .Pending
+	}
+	st.expects_continue = false
+	if sent != nil {
+		return h2_engine_error(sent)
+	}
+
+	return nil
 }
 
 // The cookie fields of a request's field section, and the octets of their

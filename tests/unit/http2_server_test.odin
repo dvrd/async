@@ -1132,3 +1132,14 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 		testing.expect_value(t, single.request.headers[1], http.Header{"cookie", "a=1"})
 	}
 }
+
+// expect: 100-continue asks for a 100 (Continue), its value compared without
+// case (RFC 9110 section 10.1.1); any other expectation, or none, does not.
+@(test)
+h2_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
+	testing.expect(t, h2_expects_continue({{"accept", "*/*"}, {"expect", "100-continue"}}))
+	testing.expect(t, h2_expects_continue({{"expect", "100-CONTINUE"}}))
+	testing.expect(t, !h2_expects_continue({{"expect", "100-continue, x"}}))
+	testing.expect(t, !h2_expects_continue({{"x-expect", "100-continue"}}))
+	testing.expect(t, !h2_expects_continue(nil))
+}

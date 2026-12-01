@@ -954,6 +954,9 @@ h2_server_serves_curl :: proc(t: ^testing.T) {
 H2E_Client_Stream :: struct {
 	handle:     http2.Stream_Handle,
 	status:     int,
+	// Interim (1xx) heads received, and the last one's status.
+	interims:   int,
+	interim:    int,
 	data:       [dynamic]u8,
 	ended:      bool,
 	reset:      bool,
@@ -1026,7 +1029,10 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 		#partial switch value in event.payload {
 		case http2.Headers_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {
-				if value.kind == .Response {
+				if value.kind == .Response && value.summary.status < 200 {
+					st.interims += 1
+					st.interim = int(value.summary.status)
+				} else if value.kind == .Response {
 					st.status = int(value.summary.status)
 				}
 				st.ended = st.ended || value.end_stream
@@ -1130,8 +1136,9 @@ h2e_client_open :: proc(
 	end_stream: bool,
 	protocol := "",
 	content_length := "",
+	extra: []hpack.Field = nil,
 ) -> ^H2E_Client_Stream {
-	fields: [6]hpack.Field
+	fields: [8]hpack.Field
 	fields[0] = {":method", method, false}
 	fields[1] = {":scheme", "http", false}
 	fields[2] = {":authority", "localhost", false}
@@ -1143,6 +1150,10 @@ h2e_client_open :: proc(
 	}
 	if content_length != "" {
 		fields[count] = {"content-length", content_length, false}
+		count += 1
+	}
+	for field in extra {
+		fields[count] = field
 		count += 1
 	}
 	for _ in 0 ..< 1000 {
@@ -2206,4 +2217,57 @@ h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
+}
+
+h2e_interim :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+	return st.interims > 0 || st.status != 0 || st.reset
+}
+
+// expect: 100-continue (RFC 9110 section 10.1.1): a request whose handler
+// reads its body gets a 100 (Continue) head before the client sent any of it,
+// then its answer; one whose handler answers without reading gets the final
+// head alone, and so does one that ended with its head.
+@(test)
+h2_server_sends_100_continue_at_the_first_body_read :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	expect := []hpack.Field{{"expect", "100-continue", false}}
+
+	echo := h2e_client_open(&cl, "POST", "/echo", false, extra = expect)
+	if testing.expect(t, echo != nil, "opened the POST") {
+		testing.expect(t, h2e_client_until(&cl, echo, h2e_interim, 10 * time.Second), "a head came")
+		testing.expect_value(t, echo.interims, 1)
+		testing.expect_value(t, echo.interim, 100)
+		testing.expect_value(t, echo.status, 0)
+		testing.expect(t, h2e_client_send(&cl, echo, "body", true), "sent the body")
+		testing.expect(t, h2e_client_until(&cl, echo, h2e_ended, 10 * time.Second), "answered")
+		testing.expect_value(t, echo.status, 200)
+		testing.expect_value(t, string(echo.data[:]), "body")
+		testing.expect_value(t, echo.interims, 1)
+	}
+
+	hello := h2e_client_open(&cl, "POST", "/hello", false, extra = expect)
+	if testing.expect(t, hello != nil, "opened the unread POST") {
+		testing.expect(t, h2e_client_until(&cl, hello, h2e_headed, 10 * time.Second), "answered")
+		testing.expect_value(t, hello.status, 200)
+		testing.expect_value(t, hello.interims, 0)
+	}
+
+	empty := h2e_client_open(&cl, "POST", "/echo", true, extra = expect)
+	if testing.expect(t, empty != nil, "opened the POST without a body") {
+		testing.expect(t, h2e_client_until(&cl, empty, h2e_ended, 10 * time.Second), "answered")
+		testing.expect_value(t, empty.status, 200)
+		testing.expect_value(t, len(empty.data), 0)
+		testing.expect_value(t, empty.interims, 0)
+	}
+	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }

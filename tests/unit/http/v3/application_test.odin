@@ -2271,3 +2271,15 @@ h3_client_returns_the_slot_of_an_ended_unknown_stream :: proc(t: ^testing.T) {
 		testing.expect(t, !(slot.used && slot.id == 3), "the ended unknown stream kept its slot")
 	}
 }
+
+// expect: 100-continue asks for a 100 (Continue), its value compared without
+// case (RFC 9110 section 10.1.1); any other expectation, or none, does not.
+@(test)
+h3_request_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
+	testing.expect(t, request_expects_continue({{"accept", "*/*", false}, {"expect", "100-continue", false}}))
+	testing.expect(t, request_expects_continue({{"expect", "100-Continue", false}}))
+	testing.expect(t, !request_expects_continue({{"expect", "100-continued", false}}))
+	testing.expect(t, !request_expects_continue({{"expect", "200-ok", false}}))
+	testing.expect(t, !request_expects_continue({{"x-expect", "100-continue", false}}))
+	testing.expect(t, !request_expects_continue(nil))
+}

@@ -86,6 +86,11 @@ In_Stream :: struct {
 	unhandled:                                      bool,
 	response_wire:                                  []u8,
 	response_n, response_at, body_at:               int,
+	// The 100 (Continue) head of a request with expect: 100-continue, sent
+	// ahead of the response (RFC 9110 section 10.1.1): its frame and how much
+	// of it the stream took.
+	interim:                                        [16]u8,
+	interim_n, interim_at:                          int,
 	// The minimum-progress rule (response_min_rate): the transport refused
 	// part of the response on this pass, and did on the last sample; the
 	// measured milliseconds, the last sample (transport_now) and the octets

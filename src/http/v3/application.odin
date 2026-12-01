@@ -811,6 +811,15 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				slot.request.target = slot.request.authority
 			}
 
+			// The handler sees the request once its body is whole, so a client
+			// that waits for 100 (Continue) before it sends the body is told to
+			// send it now (RFC 9110 section 10.1.1).
+			if slot.request.protocol == "" && !slot.fin && request_expects_continue(slot.request.headers) {
+				if !live_interim_continue(s, slot) {
+					return false
+				}
+			}
+
 			if slot.request.protocol != "" {
 				tunnel, failed := new(Connect_Stream, live_allocator(s))
 
@@ -1140,6 +1149,96 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	return true
 }
 
+// A request field section that asks for 100 (Continue): an expect field whose
+// value is 100-continue, without case (RFC 9110 section 10.1.1).
+request_expects_continue :: proc(headers: []Field) -> bool {
+	want := "100-continue"
+
+	for field in headers {
+		if field.name != "expect" || len(field.value) != len(want) {
+			continue
+		}
+
+		same := true
+
+		for c, i in transmute([]u8)field.value {
+			lower := c + 32 if c >= 'A' && c <= 'Z' else c
+
+			if lower != want[i] {
+				same = false
+				break
+			}
+		}
+
+		if same {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Encodes the 100 (Continue) head of slot's request into slot.interim, which
+// live_write_interim sends ahead of the response.
+live_interim_continue :: proc(s: ^Live, slot: ^In_Stream) -> bool {
+	fields := [1]Field{{":status", "100", false}}
+
+	if e := qpack_prepare_fields(&s.qpack, &s.enc, &s.encoder, fields[:]); e != nil {
+		die_h3(s, "interim compression", e, .None)
+		return false
+	}
+
+	block: [8]u8
+	bn, e, e_scope := headers_encode(&s.enc, slot.id, block[:], fields[:], .Response)
+
+	if e != nil {
+		die_h3(s, "interim headers", e, e_scope)
+		return false
+	}
+
+	n, fe := frame_encode(slot.interim[:], FRAME_HEADERS, block[:bn])
+
+	if fe != nil {
+		die_h3(s, "interim frame", fe, .None)
+		return false
+	}
+
+	slot.interim_n, slot.interim_at = n, 0
+
+	return true
+}
+
+// Writes what is left of slot's 100 (Continue) head. True once nothing of it
+// is left, so the response may follow. Not one octet of it sent yet, a body
+// that already began or a response ready make it moot (RFC 9110 section
+// 10.1.1), and it is dropped.
+live_write_interim :: proc(s: ^Live, slot: ^In_Stream) -> bool {
+	if slot.interim_at >= slot.interim_n {
+		return true
+	}
+
+	if slot.interim_at == 0 && (slot.ready || slot.fin || slot.discard || len(slot.request_body) > 0) {
+		slot.interim_n = 0
+		return true
+	}
+
+	n, e := bounded_stream_write(&s.transport, slot.id, slot.interim[slot.interim_at:slot.interim_n], false)
+
+	if e != .None && !stream_write_wait(e) {
+		if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
+			_ = live_cancel_request(s, slot)
+			return false
+		}
+
+		die(s, "interim write")
+		return false
+	}
+
+	slot.interim_at += n
+
+	return slot.interim_at >= slot.interim_n
+}
+
 live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 	if out.sent >= out.n {
 		return
@@ -1168,7 +1267,11 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 STREAM_WRITE_STEPS :: 320
 
 live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
-	if !slot.ready || slot.released {
+	if slot.released {
+		return
+	}
+
+	if !live_write_interim(s, slot) || !slot.ready {
 		return
 	}
 
