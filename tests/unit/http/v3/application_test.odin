@@ -2698,3 +2698,26 @@ h3_request_stream_ignores_unknown_frames_anywhere :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A request stream that ends before a whole HEADERS frame arrived, empty or
+// holding only unknown frames, fails alone with H3_REQUEST_INCOMPLETE (RFC
+// 9114 section 4.1): the handler never runs and the connection lives on.
+@(test)
+h3_request_stream_ending_without_headers_is_incomplete :: proc(t: ^testing.T) {
+	for wire in ([][]u8{{}, {0x21, 0x00}, {0x21, 0x02, 0x01, 0x02, 0x22, 0x00}}) {
+		b := bench_open()
+		b.s.adopted = true
+		b.s.transport.initialized = true
+		b.s.transport.bufs[0] = {
+			used = true,
+			id   = 0,
+		}
+		slot := bench_feed(b, 0, wire, len(wire) + 1)
+		testing.expectf(t, !b.s.dead, "% x: closed for %q", wire, b.s.reason)
+		testing.expectf(t, !slot.dispatched && slot.discard, "% x: dispatched %v discarded %v", wire, slot.dispatched, slot.discard)
+		record := b.s.transport.bufs[0]
+		testing.expectf(t, record.reset && record.reset_error == u64(Error_Code.H3_Request_Incomplete), "% x: reset %v code %x", wire, record.reset, record.reset_error)
+		testing.expectf(t, record.want_stop && record.stop_error == u64(Error_Code.H3_Request_Incomplete), "% x: stop %v code %x", wire, record.want_stop, record.stop_error)
+		bench_close(b, slot)
+	}
+}
