@@ -261,3 +261,41 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 		free(m, runtime.heap_allocator())
 	}
 }
+
+// The peer resets its TCP connection (SO_LINGER 0) in the middle of a large
+// response: the server's write fails, the handler runs once more closed and
+// reset, and the connection retires at once, without spinning on the dead
+// socket.
+@(test)
+h2_server_write_failure_mid_response_ends_the_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_timeout = time.Minute, response_rate_grace = time.Minute})
+	p := h2i_dial(app.port)
+	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
+	assert(h2i_send(p, h2i_get(1, "/endless")))
+	began := time.tick_now()
+	for p.data < 32768 && !p.eof && time.tick_since(began) < 5 * time.Second {
+		h2i_pump(p)
+	}
+	testing.expect(t, p.data >= 32768, "the response began")
+	_ = net.set_option(p.socket, .Linger, time.Duration(0))
+	reset := time.tick_now()
+	h2i_close(p)
+	retired := sync.sema_wait_with_timeout(&app.retired, 10 * time.Second)
+	ended := time.tick_since(reset)
+	testing.expect(t, retired, "the connection retired")
+	testing.expectf(t, ended < 3 * time.Second, "the connection retired %v after the reset", ended)
+	if retired {
+		sync.post(&app.retired)
+	}
+	testing.expect_value(t, int(sync.atomic_load(&app.resets)), 1)
+	testing.expectf(t, app.reset_read != nil && app.reset_read != .Pending, "a read after the reset said %v", app.reset_read)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expectf(t, app.failures[0] != nil, "the connection ended without a failure")
+	testing.expectf(t, app.cancels[0] == 0, "%d cancels", app.cancels[0])
+}
