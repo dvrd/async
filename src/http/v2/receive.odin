@@ -1007,8 +1007,15 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		state, _ := stream_map_state(&s._streams, id)
 
 		if state == .Closed {
-			// No retained slot does not mean no compression effects. Refused/skipped
-			// old IDs remain implicitly closed; minimally process in-flight field
+			switch stream_map_record(&s._streams, id) {
+			case .Skipped:
+				// A new stream's identifier must be above every one the peer
+				// used (RFC 9113 section 5.1.1): this one never opened.
+				return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
+			case .Opened, .Refused, .Unknown:
+			}
+			// No retained slot does not mean no compression effects. A stream
+			// that was opened stays closed; minimally process in-flight field
 			// blocks without reopening a stream or sending another reset.
 			input.disposition = .Decode_And_Discard
 			return input, {}
@@ -1026,7 +1033,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		}
 
 		if !lifecycle_remote_open_allowed(s, id) {
-			s._streams._last_remote = id
+			stream_map_observe_remote(&s._streams, id, true)
 			input.disposition = .Decode_And_Discard
 			return input, {}
 		}
@@ -1035,7 +1042,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		// Protocol direction and combined physical admission are independent.
 		if maximum, present := s._local_settings._acknowledged.max_concurrent_streams.?;
 		   present && u64(directional.remote_active) >= u64(maximum) {
-			s._streams._last_remote = id
+			stream_map_observe_remote(&s._streams, id, true)
 			input.disposition = .Decode_And_Discard
 			input.refusal = Error_Code.Refused_Stream
 			return input, {}
@@ -1150,6 +1157,12 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			state, _ := stream_map_state(&s._streams, r._header.stream_id)
 
 			if state == .Closed {
+				switch stream_map_record(&s._streams, r._header.stream_id) {
+				case .Skipped:
+					// DATA on a stream that never opened (RFC 9113 section 5.1).
+					return {work_used = 1, error = .Protocol_Error, scope = .Connection}
+				case .Opened, .Refused, .Unknown:
+				}
 				// DATA for a stream that is gone advances nothing.
 				if receive_unproductive_spend(s) {
 					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}

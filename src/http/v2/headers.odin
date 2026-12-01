@@ -493,7 +493,7 @@ promise_receive_input :: proc(
 		input.related_lifetime = retained
 	}
 	if transition.disposition != .Process || !lifecycle_remote_open_allowed(s, promised_id) {
-		s._streams._last_remote = promised_id
+		stream_map_observe_remote(&s._streams, promised_id, true)
 		input.disposition = .Decode_And_Discard
 		input.refusal = Error_Code.Cancel
 		return input, {work_used = 1}

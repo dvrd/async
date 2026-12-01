@@ -1290,6 +1290,41 @@ Stream_Map :: struct {
 	_completed:                    u64,
 	// Streams opened or reserved, ever (receive_window_update_free).
 	_opened:                       u64,
+	// The record of the peer's last STREAM_REMOTE_WINDOW stream identifiers
+	// (stream_map_record): one bit each in a ring indexed by id >> 1, set
+	// when the peer opened the identifier, and in _remote_refused when this
+	// side refused or ignored that stream without tracking it.
+	_remote_opened:                [STREAM_REMOTE_WINDOW / 64]u64,
+	_remote_refused:               [STREAM_REMOTE_WINDOW / 64]u64,
+}
+
+// How many of the peer's most recent stream identifiers (of its parity, up
+// to and including the highest it used) the stream map remembers as opened
+// or skipped: 256 octets per connection, whatever the number of streams. A
+// peer's identifiers only grow (RFC 9113 section 5.1.1), so the record is a
+// window that slides with the highest one: an identifier older than the
+// window is reported as .Unknown and keeps the tolerant handling, a frame
+// on it dropped as before. 1024 identifiers cover far more streams than a
+// peer keeps in flight at the default concurrency (100).
+STREAM_REMOTE_WINDOW :: 1024
+
+// What the stream map knows of a stream identifier it no longer tracks that is
+// not idle (stream_map_record).
+Stream_Record :: enum {
+	// Not known: older than STREAM_REMOTE_WINDOW, or idle.
+	Unknown,
+	// The peer skipped it: closed without ever being opened (RFC 9113 section
+	// 5.1.1), so a frame on it is a PROTOCOL_ERROR.
+	Skipped,
+	// Opened (by either side), then closed and reaped. Reaping waits for the
+	// grace of a local reset, so a frame on it now is the peer's fault: a
+	// STREAM_CLOSED error (section 5.1).
+	Opened,
+	// The peer opened it and this side refused or ignored it without
+	// tracking it (REFUSED_STREAM, a stream above a GOAWAY's last stream ID, a
+	// declined promise). Frames the peer sent before it saw that may still
+	// arrive, and are dropped.
+	Refused,
 }
 stream_owner_mutex: sync.Mutex
 stream_owner_serial: u64
@@ -1507,6 +1542,55 @@ stream_map_state :: proc(registry: ^Stream_Map, id: u32) -> (Stream_State, bool)
 
 	return .Idle, true
 }
+// Records that the peer used stream identifier id, above every identifier it
+// used before: the identifiers it skipped on the way are closed without having
+// been opened (RFC 9113 section 5.1.1). refused: this side does not track
+// the stream (Stream_Record.Refused). The work is bounded by
+// STREAM_REMOTE_WINDOW.
+stream_map_observe_remote :: proc(registry: ^Stream_Map, id: u32, refused: bool) {
+	assert(id > registry._last_remote)
+	gap := u32(STREAM_REMOTE_WINDOW)
+	if registry._last_remote != 0 {
+		gap = min(gap, (id - registry._last_remote) / 2)
+	}
+	for k in 0 ..< gap {
+		bit := ((id >> 1) - k) % STREAM_REMOTE_WINDOW
+		registry._remote_opened[bit / 64] &~= 1 << (bit % 64)
+		registry._remote_refused[bit / 64] &~= 1 << (bit % 64)
+	}
+	bit := (id >> 1) % STREAM_REMOTE_WINDOW
+	registry._remote_opened[bit / 64] |= 1 << (bit % 64)
+	if refused {
+		registry._remote_refused[bit / 64] |= 1 << (bit % 64)
+	}
+	registry._last_remote = id
+}
+
+// What the map knows of stream identifier id when no stream record holds it
+// (Stream_Record). Every identifier this side used was opened; of the peer's,
+// the last STREAM_REMOTE_WINDOW are remembered.
+stream_map_record :: proc(registry: ^Stream_Map, id: u32) -> Stream_Record {
+	if !stream_map_valid(registry) || id == 0 || id > MAX_STREAM_ID {
+		return .Unknown
+	}
+	if (id & 1 == 1) == (registry._config.role == .Client) {
+		return .Opened if id <= registry._last_local else .Unknown
+	}
+	last := registry._last_remote
+	if id > last || (last - id) / 2 >= STREAM_REMOTE_WINDOW {
+		return .Unknown
+	}
+	bit := (id >> 1) % STREAM_REMOTE_WINDOW
+	if registry._remote_opened[bit / 64] & (1 << (bit % 64)) == 0 {
+		return .Skipped
+	}
+	if registry._remote_refused[bit / 64] & (1 << (bit % 64)) != 0 {
+		return .Refused
+	}
+
+	return .Opened
+}
+
 // A local admission failure consumes no stream ID. Server-created streams must
 // be promises; client-created streams are requests. Associated promise validity
 // must already have been checked by the engine before calling this registry.
@@ -1578,7 +1662,6 @@ stream_map_remote :: proc(
 	if id == 0 || id > MAX_STREAM_ID || (id & 1 == 1) != remote_odd || id <= registry._last_remote {
 		return {}, Error_Code.Protocol_Error, .Connection
 	}
-	registry._last_remote = id
 	state := Stream_State.Open
 	if promised {
 		state = .Reserved_Remote
@@ -1586,6 +1669,7 @@ stream_map_remote :: proc(
 		state = .Half_Closed_Remote
 	}
 	handle, error := stream_map_admit(registry, id, state)
+	stream_map_observe_remote(registry, id, error != nil)
 	if error != nil {
 		// Local admission refused a valid new stream: the error is this
 		// side's cause, and the stream is the one to refuse (REFUSED_STREAM).

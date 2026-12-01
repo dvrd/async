@@ -4724,6 +4724,42 @@ h2_frames_after_the_peers_reset_are_stream_closed :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 9113 section 5.1.1: a new stream's identifier must be above every one
+// the peer used. HEADERS (or DATA) on stream 3 after stream 5 opened names a
+// stream that was never opened: a connection error of type PROTOCOL_ERROR
+// (h2spec 5.1.1/2), not a frame on a closed stream to drop.
+@(test)
+h2_a_skipped_lower_stream_is_a_protocol_error :: proc(t: ^testing.T) {
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	for data in ([2]bool{false, true}) {
+		c: Connection
+		capture: Test_Receive_Capture
+		test_unproductive_server(t, &c, &capture, 8)
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 5, block[:n])
+		if data {
+			test_receive_frame(&wire, 0, 0, 3, []u8{'x'})
+		} else {
+			test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 3, block[:n])
+		}
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		code, _ := test_goaway_code(&capture)
+		testing.expectf(
+			t,
+			result.scope == .Connection && result.error == Error_Code.Protocol_Error,
+			"DATA %v: %v %v",
+			data,
+			result.error,
+			result.scope,
+		)
+		testing.expectf(t, code == int(Error_Code.Protocol_Error), "DATA %v: GOAWAY %d", data, code)
+		testing.expect_value(t, capture.headers, 1)
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
 // DATA that is nothing but padding makes no request progress and is charged.
 @(test)
 h2_padding_only_data_spends_the_budget :: proc(t: ^testing.T) {
