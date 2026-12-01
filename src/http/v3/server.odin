@@ -2183,6 +2183,12 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				continue
 			}
 
+			if frame.type == FRAME_MAX_PUSH_ID {
+				if e, e_scope := max_push_id_receive(&state.ends, frame.payload); e != nil {
+					return server_control_failure(state, e, e_scope)
+				}
+			}
+
 			if frame.type == FRAME_GOAWAY {
 				if !server_goaway_frame(state, frame.payload) {
 					return false

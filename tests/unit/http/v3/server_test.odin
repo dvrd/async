@@ -425,7 +425,7 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 
 // The client's control stream may carry an unknown frame larger than the
 // stream buffer: it is skipped as it arrives and the frames after it are
-// read.
+// read. A MAX_PUSH_ID lower than the one before is H3_ID_ERROR.
 @(test)
 h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -457,9 +457,11 @@ h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 		left -= slot.contig
 	}
 
-	// The frames after it are read: a second SETTINGS is unexpected.
 	slot.parsed = 0
-	slot.contig = copy(slot.buf, []u8{0x04, 0x00})
+	slot.contig = copy(slot.buf, []u8{0x0d, 0x01, 0x05})
+	testing.expect(t, live_h3_stream(s, slot) && !s.dead)
+	slot.parsed = 0
+	slot.contig = copy(slot.buf, []u8{0x0d, 0x01, 0x03})
 	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
-	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Unexpected"), "closed for %q", s.reason)
+	testing.expectf(t, strings.contains(s.reason, "H3_Id_Error"), "closed for %q", s.reason)
 }

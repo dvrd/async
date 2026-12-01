@@ -778,3 +778,25 @@ h3_control_stream_skips_unknown_frames_of_any_size :: proc(t: ^testing.T) {
 	_, _, _, error, _ = control_next(grease[:], &fresh, .Client, &skip)
 	testing.expect(t, error == Error_Code.H3_Missing_Settings)
 }
+
+// MAX_PUSH_ID may raise the limit and repeat it, never lower it.
+@(test)
+h3_max_push_id_cannot_decrease :: proc(t: ^testing.T) {
+	ends: Endpoint_Streams
+	testing.expect(t, max_push_id_receive_test(&ends, 5) == nil)
+	testing.expect(t, max_push_id_receive_test(&ends, 5) == nil)
+	testing.expect(t, max_push_id_receive_test(&ends, 9) == nil)
+	testing.expect(t, max_push_id_receive_test(&ends, 3) == Error_Code.H3_Id_Error)
+	malformed := [?]u8{0x40}
+	error, _ := max_push_id_receive(&ends, malformed[:])
+	testing.expect(t, error == Error_Code.H3_Frame_Error)
+}
+
+@(private)
+max_push_id_receive_test :: proc(ends: ^Endpoint_Streams, value: u64) -> Error {
+	payload: [8]u8
+	n, _ := varint_encode(payload[:], value)
+	error, _ := max_push_id_receive(ends, payload[:n])
+
+	return error
+}

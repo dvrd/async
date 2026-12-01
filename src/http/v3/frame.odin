@@ -1221,6 +1221,8 @@ Stream :: struct {
 // to H3_CLOSED_CRITICAL_STREAM; this codec never observes FIN.
 Endpoint_Streams :: struct {
 	control, encoder, decoder: bool,
+	// The last MAX_PUSH_ID the client sent, once it has sent one.
+	max_push_id:               Maybe(u64),
 }
 
 uni_class :: proc(type: u64) -> Stream_Class {
@@ -1348,6 +1350,24 @@ control_frame :: proc(stream: ^Stream, sender: Role, frame_type: u64) -> (Error,
 
 		return {}, .None
 	}
+
+	return {}, .None
+}
+
+// A client's MAX_PUSH_ID may raise the limit but never lower it: a smaller
+// one than before is H3_ID_ERROR (RFC 9114 section 7.2.7).
+max_push_id_receive :: proc(state: ^Endpoint_Streams, payload: []u8) -> (Error, Error_Scope) {
+	value, error, scope := payload_varint(payload)
+
+	if error != nil {
+		return error, scope
+	}
+
+	if previous, sent := state.max_push_id.?; sent && value < previous {
+		return connection_error(.H3_Id_Error)
+	}
+
+	state.max_push_id = value
 
 	return {}, .None
 }
