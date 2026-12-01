@@ -390,6 +390,20 @@ h1_server_frames_chunked_head_204_304 :: proc(t: ^testing.T) {
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n")
 	})
 
+	// HEAD with a known length: the head names it, no body follows, and the
+	// request pipelined after it is framed from the next byte.
+	k := new(Fixture, runtime.heap_allocator())
+	defer free(k, runtime.heap_allocator())
+	k.status, k.length, k.body = 200, -2, "hello"
+	with_server(t, k, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "HEAD / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+	})
+	testing.expect_value(t, k.requests, 2)
+	testing.expect_value(t, k.methods[0], "HEAD")
+	testing.expect_value(t, k.methods[1], "GET")
+
 	g := new(Fixture, runtime.heap_allocator())
 	defer free(g, runtime.heap_allocator())
 	g.status, g.length = 204, 0
