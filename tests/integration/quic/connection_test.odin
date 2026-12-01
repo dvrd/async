@@ -2167,3 +2167,101 @@ conn_ack_delay_is_taken_out_of_the_rtt :: proc(t: ^testing.T) {
 	rn, fin, re := quic.read(p.server, 0, got[:])
 	testing.expect(t, re == .None && fin && rn == len(payload))
 }
+
+// A pair whose server advertises 300 bytes for the connection and 256 for
+// each stream, and frames the client never sent injected into the server.
+flow_pair :: proc(t: ^testing.T) -> ^Pair {
+	limits := wide_limits()
+	limits.recv_max_data = 300
+	limits.recv_max_stream_data = 256
+	p := open_pair(t, limits, false)
+	settle(t, p)
+	return p
+}
+
+inject_stream :: proc(t: ^testing.T, p: ^Pair, id, offset: u64, data: []u8, fin: bool) -> quic.Connection_Error {
+	frame: [512]u8
+	at, ok := quic.encode_stream(frame[:], 0, id, offset, data, fin)
+	assert(ok)
+	return inject_from_client(t, p, frame[:at])
+}
+
+inject_reset :: proc(t: ^testing.T, p: ^Pair, id, final_size: u64) -> quic.Connection_Error {
+	frame: [64]u8
+	at, ok := quic.encode_reset(frame[:], 0, id, final_size, 9)
+	assert(ok)
+	return inject_from_client(t, p, frame[:at])
+}
+
+// RFC 9000 section 4.1: "A receiver MUST close the connection with an error
+// of type FLOW_CONTROL_ERROR if the sender violates the advertised connection
+// or stream data limits". Two streams within their own credit together pass
+// the connection's.
+@(test)
+conn_data_past_max_data_across_streams_is_flow_control_error :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [200]u8
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect(t, p.server.phase != .Failed)
+	testing.expect(t, inject_stream(t, p, 4, 0, data[:], false) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x3))
+}
+
+// RFC 9000 section 4.5: the final size of RESET_STREAM counts against the
+// connection's flow control as if every byte up to it had been received.
+@(test)
+conn_reset_final_size_past_max_data_is_flow_control_error :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [200]u8
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect(t, inject_reset(t, p, 4, 200) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x3))
+}
+
+// RFC 9000 section 4.5: a FIN at a final size below bytes already received
+// is FINAL_SIZE_ERROR.
+@(test)
+conn_fin_below_received_data_is_final_size_error :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [10]u8
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect(t, inject_stream(t, p, 0, 0, data[:5], true) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x6))
+}
+
+// RFC 9000 section 19.8: an offset plus length past 2^62-1 may be closed
+// with FRAME_ENCODING_ERROR or FLOW_CONTROL_ERROR. It is past any credit
+// this endpoint grants, so it is the latter.
+@(test)
+conn_stream_offset_past_2_62_is_rejected :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [4]u8
+	testing.expect(t, inject_stream(t, p, 0, u64(1) << 62 - 2, data[:], false) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x3))
+}
+
+// After RESET_STREAM the final size is fixed (RFC 9000 section 4.5): data
+// within it is a late retransmission and is ignored, data past it is
+// FINAL_SIZE_ERROR.
+@(test)
+conn_data_after_reset_within_final_size_is_ignored :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [10]u8
+	testing.expect_value(t, inject_reset(t, p, 0, 10), quic.Connection_Error.None)
+	testing.expect(t, quic.receive_reset(p.server, 0))
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], true), quic.Connection_Error.None)
+	testing.expect(t, p.server.phase != .Failed)
+	testing.expect(t, inject_stream(t, p, 0, 5, data[:], false) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x6))
+}
