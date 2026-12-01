@@ -1088,3 +1088,52 @@ async_read_fails_past_the_useless_record_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, engine_async_failure(c), Error(io.Error.No_Progress))
 	write_split_close(t, c, stream)
 }
+
+// RFC 8446 §4.6: after the handshake the client takes NewSessionTicket and
+// KeyUpdate alone. A KeyUpdate must end its record (§5.1), its request is 0
+// or 1 (§4.6.3), and a ticket body has at least its 13 fixed bytes.
+post_test_ticket :: proc() -> [18]u8 {
+	// lifetime 60 s, age_add, empty nonce, a one-byte ticket, no extensions.
+	return {4, 0, 0, 14, 0, 0, 0, 60, 1, 2, 3, 4, 0, 0, 1, 0xaa, 0, 0}
+}
+
+@(test)
+client_post_handshake_message_matrix :: proc(t: ^testing.T) {
+	ticket := post_test_ticket()
+	oversized := MAX_NEW_SESSION_TICKET_BODY_SIZE + 1
+	two_updates := [?]u8{24, 0, 0, 1, 0, 24, 0, 0, 1, 0}
+	short_ticket := [?]u8{4, 0, 0, 12, 0, 0, 0, 60, 1, 2, 3, 4, 0, 0, 1, 0xaa}
+	cases := []struct {
+		name:    string,
+		content: []u8,
+		want:    Error,
+	} {
+		{"KeyUpdate request_update 2", {24, 0, 0, 1, 2}, .Invalid_Post_Handshake},
+		{"KeyUpdate of two bytes", {24, 0, 0, 2, 0, 0}, .Invalid_Post_Handshake},
+		{"two KeyUpdates in one record", two_updates[:], .Record_Boundary_Violation},
+		{"certificate_request", {13, 0, 0, 0}, .Invalid_Post_Handshake},
+		{"unknown type 99", {99, 0, 0, 0}, .Invalid_Post_Handshake},
+		{"ticket body of 12 bytes", short_ticket[:], .Invalid_Post_Handshake},
+		{"ticket over the cap", {4, u8(oversized >> 16), u8(oversized >> 8), u8(oversized)}, .Post_Handshake_Oversized},
+		{"ticket", ticket[:], nil},
+	}
+	for c in cases {
+		conn := new(Conn)
+		defer free(conn)
+		got := application_post_handshake(conn, c.content)
+		testing.expectf(t, got == c.want, "%s: got %v, want %v", c.name, got, c.want)
+	}
+}
+
+@(test)
+client_post_handshake_takes_a_ticket_split_across_records :: proc(t: ^testing.T) {
+	ticket := post_test_ticket()
+	for split in 1 ..< len(ticket) {
+		conn := new(Conn)
+		defer free(conn)
+		testing.expect_value(t, application_post_handshake(conn, ticket[:split]), nil)
+		testing.expectf(t, conn.application.post_used == split, "split %d: buffered %d", split, conn.application.post_used)
+		testing.expect_value(t, application_post_handshake(conn, ticket[split:]), nil)
+		testing.expect_value(t, conn.application.post_used, 0)
+	}
+}
