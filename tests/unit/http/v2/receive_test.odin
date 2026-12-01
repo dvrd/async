@@ -2380,6 +2380,166 @@ h2_oversized_request_section_resets_its_stream_and_keeps_hpack :: proc(t: ^testi
 	testing.expect_value(t, connection_destroy(&c), nil)
 }
 
+// Request trailers go through the same limits as the head (RFC 9113 section
+// 10.5.1): an oversized trailer section resets its stream, and the HPACK
+// table stays in step with what the peer's encoder put into it.
+@(test)
+h2_oversized_request_trailers_reset_their_stream_and_keep_hpack :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	c: Connection
+	capture: Test_Receive_Capture
+	assert(connection_init(&c, oversized_config(.Server), {}, heap) == nil)
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	big := make([]u8, 9000, heap)
+	defer delete(big, heap)
+	for &b in big {
+		b = 'a'
+	}
+	append(&wire, CLIENT_PREFACE)
+	oversized_frame(&wire, 4, 0, 0, nil)
+	oversized_frame(&wire, 4, FLAG_ACK, 0, nil)
+
+	// POST (index 3), https, /, :authority, then DATA, then trailers with
+	// x-keep (indexed), a 9000 octet value and x-after (indexed).
+	block := make([dynamic]u8, heap)
+	defer delete(block)
+	append(&block, 0x83, 0x87, 0x84, 0x01, 11)
+	append(&block, "example.com")
+	oversized_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:])
+	oversized_frame(&wire, 0, 0, 1, []u8{'b', 'o', 'd', 'y'})
+	clear(&block)
+	oversized_literal(&block, 0x40, "x-keep", "one")
+	oversized_literal(&block, 0x00, "x-big", string(big))
+	oversized_literal(&block, 0x40, "x-after", "two")
+	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:])
+	result := test_receive_drive(t, &c, &capture, wire[:], 64)
+	testing.expect_value(t, result.error, nil)
+	count, id, code, goaways := oversized_rst(&capture, .Server)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, id, 1)
+	testing.expect_value(t, Error_Code(code), Error_Code.Enhance_Your_Calm)
+	testing.expect_value(t, goaways, 0)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.terminals, 0)
+
+	// Too many trailer fields are refused the same way.
+	clear(&wire)
+	clear(&block)
+	append(&block, 0x83, 0x87, 0x84, 0x01, 11)
+	append(&block, "example.com")
+	oversized_frame(&wire, 1, FLAG_END_HEADERS, 3, block[:])
+	clear(&block)
+	for _ in 0 ..< 17 {
+		append(&block, 0xbe)
+	}
+	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 3, block[:])
+	capture = {}
+	result = test_receive_drive(t, &c, &capture, wire[:], 64)
+	testing.expect_value(t, result.error, nil)
+	count, id, code, goaways = oversized_rst(&capture, .Server)
+	testing.expect(t, count == 1 && id == 3 && Error_Code(code) == .Enhance_Your_Calm && goaways == 0)
+	testing.expect_value(t, capture.headers, 1)
+
+	// The next request names both entries the dropped trailers added: 62 is
+	// x-after, 63 is x-keep.
+	clear(&wire)
+	clear(&block)
+	append(&block, 0x82, 0x87, 0x84, 0x01, 11)
+	append(&block, "example.com")
+	append(&block, 0xbe, 0xbf)
+	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 5, block[:])
+	capture = {hold_headers = true}
+	result = test_receive_drive(t, &c, &capture, wire[:], 64)
+	testing.expect_value(t, result.error, nil)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.terminals, 0)
+	fields, ready := headers_owner_fields(&capture.header_owner)
+	testing.expect(t, ready)
+	after, keep := false, false
+	for field in fields {
+		after |= field.name == "x-after" && field.value == "two"
+		keep |= field.name == "x-keep" && field.value == "one"
+	}
+	testing.expect(t, after && keep)
+	_ = headers_owner_destroy(&capture.header_owner)
+	testing.expect_value(t, connection_destroy(&c), nil)
+}
+
+// The limits hold at their exact boundary (RFC 9113 section 6.5.2: name,
+// value and 32 octets per field line): a request of exactly
+// header_list_bytes and one of exactly header_fields fields are served, one
+// octet or one field more is refused.
+@(test)
+h2_request_sections_at_the_limit_are_served :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	c: Connection
+	capture: Test_Receive_Capture
+	config := oversized_config(.Server)
+	limits, _ := config.limits.?
+	testing.expect(t, limits.header_list_bytes == 8192 && limits.header_fields == 16)
+	assert(connection_init(&c, config, {}, heap) == nil)
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	append(&wire, CLIENT_PREFACE)
+	oversized_frame(&wire, 4, 0, 0, nil)
+	oversized_frame(&wire, 4, FLAG_ACK, 0, nil)
+	result := test_receive_drive(t, &c, &capture, wire[:], 64)
+	assert(result.error == nil)
+
+	// :method GET 42, :scheme https 44, :path / 38, :authority example.com
+	// 53: 177 octets; x-big with a value of v octets adds 37 + v.
+	value := make([]u8, 8192, heap)
+	defer delete(value, heap)
+	for &b in value {
+		b = 'v'
+	}
+	block := make([dynamic]u8, heap)
+	defer delete(block)
+	id := u32(1)
+	for extra in 0 ..< 2 {
+		clear(&wire)
+		clear(&block)
+		append(&block, 0x82, 0x87, 0x84, 0x01, 11)
+		append(&block, "example.com")
+		oversized_literal(&block, 0x00, "x-big", string(value[:8192 - 177 - 37 + extra]))
+		oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, block[:])
+		capture = {}
+		result = test_receive_drive(t, &c, &capture, wire[:], 64)
+		testing.expect_value(t, result.error, nil)
+		count, rst, _, _ := oversized_rst(&capture, .Server)
+		if extra == 0 {
+			testing.expect(t, capture.headers == 1 && count == 0, "a section of exactly the limit was refused")
+		} else {
+			testing.expect(t, capture.headers == 0 && count == 1 && rst == id, "a section one octet over was served")
+		}
+		id += 2
+	}
+
+	for extra in 0 ..< 2 {
+		clear(&wire)
+		clear(&block)
+		append(&block, 0x82, 0x87, 0x84, 0x01, 11)
+		append(&block, "example.com")
+		for _ in 0 ..< 12 + extra {
+			oversized_literal(&block, 0x00, "x-n", "v")
+		}
+		oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, block[:])
+		capture = {}
+		result = test_receive_drive(t, &c, &capture, wire[:], 64)
+		testing.expect_value(t, result.error, nil)
+		count, rst, _, _ := oversized_rst(&capture, .Server)
+		if extra == 0 {
+			testing.expect(t, capture.headers == 1 && count == 0, "exactly header_fields fields were refused")
+			testing.expect_value(t, capture.field_count, 16)
+		} else {
+			testing.expect(t, capture.headers == 0 && count == 1 && rst == id, "one field over was served")
+		}
+		id += 2
+	}
+	testing.expect_value(t, connection_destroy(&c), nil)
+}
+
 @(test)
 h2_oversized_section_in_continuation_and_too_many_fields :: proc(t: ^testing.T) {
 	heap := rt.heap_allocator()
