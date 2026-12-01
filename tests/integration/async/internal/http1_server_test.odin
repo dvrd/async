@@ -969,7 +969,10 @@ h1_server_head_timeout_cuts_a_trickled_head :: proc(t: ^testing.T) {
 			got = max(received, 0)
 		}
 		elapsed = time.tick_since(start)
-		assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+		// The server may already have closed the connection with a trickled
+		// octet unread, which resets it; macOS then refuses the option, and
+		// the read below ends at once with whatever arrived.
+		_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
 		answer := string(buffer[:got]) if got > 0 else read_to_end(client, buffer[:])
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 408"), "got %q", answer)
 	})
