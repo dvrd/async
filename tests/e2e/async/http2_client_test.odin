@@ -2392,3 +2392,68 @@ h2_client_honours_a_concurrency_limit_of_one :: proc(t: ^testing.T) {
 	testing.expect_value(t, peer.max_open, 1)
 	testing.expect_value(t, peer.resets, 0)
 }
+
+H2C_Shutdown :: struct {
+	fetch:    H2C_Fetch,
+	// Zero: h2_client_shutdown with no deadline.
+	deadline: time.Duration,
+	shut:     bool,
+	error:    async.Error,
+}
+
+// Begins the fetch, then shuts the client down while it is in flight.
+h2c_shutdown_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Shutdown)h.user
+	done := h2c_fetch_step(h, &s.fetch)
+	if s.fetch.begun && !s.shut {
+		s.shut = true
+		deadline: async.Deadline
+		if s.deadline > 0 {
+			deadline = async.deadline_after(h.r, s.deadline)
+		}
+		s.error = async.h2_client_shutdown(&h.client, deadline)
+		done = h2c_fetch_step(h, &s.fetch)
+	}
+	return done
+}
+
+// h2_client_shutdown with an exchange in flight (RFC 9113 section 6.8):
+// GOAWAY(NO_ERROR) goes out and the exchange still completes; with a
+// deadline and a server that never answers, the exchange is reset with
+// CANCEL at the deadline and fails .Deadline_Exceeded.
+@(test)
+h2_client_shutdown_lets_an_open_exchange_finish :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	for deadline in ([2]time.Duration{0, 300 * time.Millisecond}) {
+		r: async.Runtime
+		h2c_runtime(&r)
+		listener, port := loopback_listener()
+		peer := H2C_Script{mode = .Limit_One if deadline == 0 else .No_Settings_Ack, listener = listener}
+		peer.worker = thread.create_and_start_with_poly_data(&peer, h2c_script_serve)
+		run := H2C_Shutdown{deadline = deadline}
+		h2c_fetch_init(&run.fetch, .GET, fmt.tprintf("http://127.0.0.1:%d/script", port))
+		client := new(H2C, runtime.heap_allocator())
+		start := time.tick_now()
+		h2c_run(t, &r, client, port, {}, h2c_shutdown_step, &run)
+		elapsed := time.tick_since(start)
+		thread.join(peer.worker)
+		thread.destroy(peer.worker)
+		net.close(listener)
+		end_runtime(t, &r)
+		free(client, runtime.heap_allocator())
+
+		f := &run.fetch
+		testing.expectf(t, run.error == nil, "shutdown: %v", run.error)
+		testing.expectf(t, peer.goaways >= 1 && peer.goaway_code == 0, "%v: GOAWAY %d code %d", deadline, peer.goaways, peer.goaway_code)
+		if deadline == 0 {
+			testing.expectf(t, f.done && f.error == nil && f.status == 200, "the exchange: %v %v %d", f.end, f.failure, f.status)
+			testing.expect_value(t, peer.resets, 0)
+		} else {
+			testing.expectf(t, f.done && f.error == .Deadline_Exceeded, "the exchange: %v %v", f.end, f.failure)
+			testing.expect(t, peer.resets == 1 && peer.reset_code == 8, "the exchange was not reset with CANCEL")
+			testing.expectf(t, elapsed < 5 * time.Second, "the shutdown took %v", elapsed)
+		}
+		h2c_fetch_free(f)
+	}
+}
