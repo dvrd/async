@@ -202,6 +202,23 @@ handshake_done_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.fail_code, u64(0xa))
 }
 
+// A server that receives NEW_TOKEN closes with PROTOCOL_VIOLATION (RFC 9000
+// section 19.7); a client takes it.
+@(test)
+new_token_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	p: Parsed
+	p.new_token = true
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed)
+	c.role = .Server
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, c.phase, Connection_Phase.Failed)
+	testing.expect_value(t, c.fail_code, u64(0xa))
+}
+
 // Bytes past the stream credit this endpoint granted are a flow control
 // violation; bytes within it that the window or pool cannot hold now are
 // only dropped.

@@ -1933,6 +1933,12 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 		buf.reset_final = buf.send_base + u64(buf.n)
 		_ = recovery_stream_send_reset(&c.model, buf.id, buf.reset_final)
 	}
+	if parsed.new_token && c.role != .Client {
+		// Only a server sends NEW_TOKEN: PROTOCOL_VIOLATION (RFC 9000
+		// section 19.7).
+		fail(c, "NEW_TOKEN from a client")
+		return .Protocol
+	}
 	if parsed.handshake_done {
 		if c.role != .Client {
 			// PROTOCOL_VIOLATION (RFC 9000 section 19.20).

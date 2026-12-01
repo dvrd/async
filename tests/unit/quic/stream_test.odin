@@ -60,6 +60,17 @@ path_frames_parse_all_nonces_and_reject_invalid_ids :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 }
 
+// A NEW_TOKEN frame with an empty token is a FRAME_ENCODING_ERROR (RFC 9000
+// section 19.7).
+@(test)
+parse_rejects_an_empty_new_token :: proc(t: ^testing.T) {
+	_, ok := parse_frames([]u8{0x07, 0x00})
+	testing.expect(t, !ok)
+	p: Parsed
+	p, ok = parse_frames([]u8{0x07, 0x01, 0xaa})
+	testing.expect(t, ok && p.new_token)
+}
+
 @(test)
 parse_accepts_two_crypto_frames :: proc(t: ^testing.T) {
 	frame: [32]u8

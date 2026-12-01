@@ -1878,7 +1878,8 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			at += 1
 			n: u64
 			n, at, ok = take_varint(src, at)
-			if !ok || n > u64(len(src) - at) {
+			// An empty token is a FRAME_ENCODING_ERROR (RFC 9000 section 19.7).
+			if !ok || n == 0 || n > u64(len(src) - at) {
 				return {}, false
 			}
 			at += int(n)
