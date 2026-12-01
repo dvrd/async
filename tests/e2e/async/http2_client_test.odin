@@ -2551,3 +2551,38 @@ h2_client_follows_a_concurrency_limit_the_server_changes :: proc(t: ^testing.T) 
 		testing.expect_value(t, peer.resets, 0)
 	}
 }
+
+// The client's request trailers queued behind a body that the server's
+// 16 KiB stream window holds back: the whole 100000-octet body reaches the
+// handler, then the trailers, with no stall (RFC 9113 section 6.9.1: only
+// DATA is flow controlled).
+@(test)
+h2_client_sends_trailers_after_a_body_held_by_the_window :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.stream_receive_window_bytes, limits.stream_receive_window_max_bytes = 16384, 16384
+	h2e_app_start(&app, &r, {limits = limits})
+	upload := make([]u8, H2E_UPLOAD, context.temp_allocator)
+	run: H2C_Script_Run
+	h2c_fetch_init(&run.first, .POST, fmt.tprintf("http://127.0.0.1:%d/trailers-in", app.port))
+	run.first.upload = upload
+	run.first.content_length = i64(len(upload))
+	run.first.trailers = []http.Header{{"x-checksum", "abc"}}
+	h2c_fetch_init(&run.second, .GET, "")
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, app.port, {}, h2c_script_step, &run)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == nil && f.status == 204, "the exchange: %v %v %d", f.end, f.failure, f.status)
+	testing.expect_value(t, app.trailers_body, H2E_UPLOAD)
+	testing.expect_value(t, app.trailers_in_n, 1)
+	testing.expect_value(t, app.trailers_in[0], http.Header{"x-checksum", "abc"})
+	h2c_fetch_free(f)
+	h2c_fetch_free(&run.second)
+	free(client, runtime.heap_allocator())
+}

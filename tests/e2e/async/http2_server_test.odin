@@ -79,6 +79,8 @@ H2E_Route :: enum {
 	Trailers_In,
 	// Declares 10 octets and finishes after 4.
 	Short,
+	// H2E_UPLOAD generated octets, then trailers (x-checksum: abc).
+	Trailers_Big,
 }
 
 // What /events and /poll do with h2_response_deadline before they answer.
@@ -281,6 +283,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Trailers_In
 	case "/short":
 		return .Short
+	case "/trailers-big":
+		return .Trailers_Big
 	}
 
 	return .Unknown
@@ -629,6 +633,14 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			}
 		}
 		_ = h2e_submit(q, 0, nil)
+	case .Trailers_Big:
+		if !q.responded {
+			if !h2e_respond(server, request, q, 200, H2E_UPLOAD) {
+				return .Done
+			}
+			app.trailers_error = async.h2_respond_trailers(server, request.id, []http.Header{{"x-checksum", "abc"}})
+		}
+		_ = h2e_submit(q, H2E_UPLOAD, nil)
 	case .Short:
 		if !q.responded && !h2e_respond(server, request, q, 200, 10) {
 			return .Done
@@ -1104,12 +1116,17 @@ H2E_Client :: struct {
 	count:   int,
 }
 
-h2e_client_init :: proc(cl: ^H2E_Client, port: int) {
+// window, when above zero, is the stream receive window the client
+// advertises and keeps (stream_receive_window_bytes and its maximum).
+h2e_client_init :: proc(cl: ^H2E_Client, port: int, window := 0) {
 	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	assert(net.set_blocking(socket, false) == .None)
 	cl.socket = socket
 	limits := http2.DEFAULT_LIMITS
+	if window > 0 {
+		limits.stream_receive_window_bytes, limits.stream_receive_window_max_bytes = window, window
+	}
 	limits.reserved_streams = 0
 	// The client runs no clock to refill the unproductive-frame budget, and the
 	// DATA a server had in flight when the client reset a stream spends it.
@@ -2191,6 +2208,36 @@ h2_server_resets_a_response_short_of_its_length :: proc(t: ^testing.T) {
 		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
 		testing.expect_value(t, after.status, 200)
 	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// Trailers queued behind a body that flow control holds back (RFC 9113
+// section 6.9.1: only DATA is flow controlled): against a client whose
+// stream window is 16 KiB, a 100000-octet response and its trailers arrive
+// in order, the whole body and then the trailers' HEADERS with END_STREAM,
+// with no stall and no reset.
+@(test)
+h2_server_sends_trailers_after_a_body_held_by_the_window :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port, window = 16384)
+
+	st := h2e_client_open(&cl, "GET", "/trailers-big", true)
+	if testing.expect(t, st != nil, "/trailers-big opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended, 20 * time.Second), "/trailers-big ended")
+		testing.expect(t, st.status == 200 && !st.reset, "/trailers-big answered")
+		testing.expect_value(t, len(st.data), H2E_UPLOAD)
+		testing.expect_value(t, st.trailers, 1)
+		testing.expect(t, !st.data_end, "a DATA frame ended the stream before the trailers")
+	}
+	testing.expect_value(t, app.trailers_error, nil)
 
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
