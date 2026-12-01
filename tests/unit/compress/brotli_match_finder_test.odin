@@ -3,6 +3,7 @@ package async_compress
 import "base:runtime"
 import "core:mem"
 import "core:testing"
+import "core:time"
 
 @(test)
 match_score_prefers_longer_and_nearer_copies :: proc(t: ^testing.T) {
@@ -256,4 +257,71 @@ match_text_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, zero_bytes(max(u64)), 0)
 	testing.expect_value(t, zero_bytes(0x00ff_00ff_00ff_00ff), 0b1010_1010)
 	testing.expect_value(t, zero_bytes(0x0100_0000_0000_0080), 0b0111_1110)
+}
+
+@(private = "file")
+long_copy_bytes :: proc(state: ^u64, out: []u8) {
+	for &b in out {
+		state^ ~= state^ << 13
+		state^ ~= state^ >> 7
+		state^ ~= state^ << 17
+		b = u8(state^)
+	}
+}
+
+// Random bytes, then `n` random bytes s, three copies of s with a byte
+// flipped every 300 (so no cached match is longer than OPTIMAL_LONG), and s
+// again at a recent distance: a copy of n bytes that only the recent-distance
+// path finds whole. With `decoys` false the copies are fresh random bytes.
+@(private = "file")
+long_copy_input :: proc(n: int, decoys: bool) -> []u8 {
+	state := u64(0x9e3779b97f4a7c15)
+	data := make([]u8, 4096 + 6 * n + 400)
+	at := 0
+	long_copy_bytes(&state, data[:4096 + 200 + n])
+	marker := data[4096:][:200]
+	s := data[4096 + 200:][:n]
+	at = 4096 + 200 + n
+	for i in 0 ..< 3 {
+		d := data[at:][:n]
+		if decoys {
+			copy(d, s)
+			for j := 100 * i; j < n; j += 300 {
+				d[j] ~= 0xff
+			}
+		} else {
+			long_copy_bytes(&state, d)
+		}
+		at += n
+	}
+	copy(data[at:], marker)
+	data[at + 199] ~= 0xff
+	at += 200
+	copy(data[at:], s)
+	return data[:at + n]
+}
+
+// A long copy found only at a recent distance is taken whole, as a long
+// cached match is: measuring it again at every node inside it took time
+// quadratic in its length (an 816 KB input took 20 s instead of under one).
+// The input with the long copy must not cost much more than one of the same
+// size without it.
+@(test)
+optimal_parse_takes_a_long_recent_copy_whole :: proc(t: ^testing.T) {
+	timed :: proc(t: ^testing.T, input: []u8) -> time.Duration {
+		out: [dynamic]u8
+		defer delete(out)
+		start := time.tick_now()
+		testing.expect_value(t, brotli_compress_to_dynamic(&out, input, .Optimal), nil)
+		return time.tick_since(start)
+	}
+
+	long := long_copy_input(12_000, true)
+	defer delete(long)
+	control := long_copy_input(12_000, false)
+	defer delete(control)
+
+	long_time := min(timed(t, long), timed(t, long))
+	control_time := min(timed(t, control), timed(t, control))
+	testing.expectf(t, long_time < 2 * control_time, "long copy %v, control %v", long_time, control_time)
 }

@@ -1317,6 +1317,9 @@ Optimal :: struct {
 	group_count:  int,
 	// Per byte, the groups whose prefix may start with it, as bits.
 	group_leads:  [256]u16,
+	// The longest copy at a recent distance that relax offered from the
+	// current node when it is longer than OPTIMAL_LONG, zero otherwise.
+	recent_long:  int,
 }
 
 optimal_make :: proc(e: ^Brotli_Encoder, block_max: int, allocator: runtime.Allocator) -> (o: ^Optimal, err: runtime.Allocator_Error) {
@@ -2071,6 +2074,7 @@ recent_copies :: #force_inline proc(src: []u8, o: ^Optimal, offer: ^Offer, best:
 
 		if length > OPTIMAL_LONG {
 			size = length
+			o.recent_long = max(o.recent_long, length)
 		}
 
 		for size <= length {
@@ -2280,11 +2284,19 @@ shortest_path :: proc(e: ^Brotli_Encoder, o: ^Optimal, start, end: int) -> runti
 		}
 
 		cached := o.matches[o.match_start[at]:o.match_start[at + 1]]
+		o.recent_long = 0
 		relax(e, o, starts[:started], at, start + at, limit, cached)
 
-		// A long match is taken whole: nothing inside it starts a copy.
+		// A long match is taken whole: nothing inside it starts a copy. That
+		// holds for a long copy at a recent distance too, which the match
+		// cache may not hold: measuring it again at every node inside it
+		// would cost time quadratic in its length.
 		if len(cached) == 1 && int(cached[0].length) > OPTIMAL_LONG {
 			skip = int(cached[0].length) - 1
+		}
+
+		if o.recent_long > 0 {
+			skip = max(skip, o.recent_long - 1)
 		}
 	}
 
