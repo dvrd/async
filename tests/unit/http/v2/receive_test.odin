@@ -4008,7 +4008,8 @@ h2_local_ping :: proc(t: ^testing.T) {
 	testing.expect(t, check == nil && !observed)
 	_, full := connection_submit_ping(&c)
 	testing.expect(t, full != nil)
-	testing.expect_value(t, test_ping_ack(t, &c, [8]u8{255, 255, 255, 255, 255, 255, 255, 255}), 1)
+	// An ACK of a PING never sent answers nothing the application asked.
+	testing.expect_value(t, test_ping_ack(t, &c, [8]u8{255, 255, 255, 255, 255, 255, 255, 255}), 0)
 	status, pending := connection_ping_status(&c, first)
 	testing.expect(t, pending == nil && status == .Pending)
 	testing.expect_value(t, test_ping_ack(t, &c, first.opaque), 1)
@@ -4022,7 +4023,7 @@ h2_local_ping :: proc(t: ^testing.T) {
 	_, stale := connection_ping_status(&c, first)
 	testing.expect(t, stale != nil)
 	// Duplicate old ACK cannot retire a newer use of the same fixed slot.
-	test_ping_ack(t, &c, first.opaque)
+	testing.expect_value(t, test_ping_ack(t, &c, first.opaque), 0)
 	status, pending = connection_ping_status(&c, second)
 	testing.expect(t, pending == nil && status == .Pending)
 	observed, check = connection_barrier_observed(&c, second.barrier)
@@ -4383,6 +4384,61 @@ h2_frames_on_a_closed_stream_spend_the_budget :: proc(t: ^testing.T) {
 
 		more: Test_Receive_Wire
 		test_receive_frame(&more, kind, flags, 1, payload)
+		result = test_receive_drive(t, &c, &capture, more.bytes[:more.n])
+		testing.expectf(t, result.error == Error_Code.Enhance_Your_Calm && capture.terminals == 1, "kind %d tolerated", kind)
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
+// PING ACKs that answer no PING of ours and WINDOW_UPDATEs for streams that
+// are gone advance nothing: a few cost a token each, an endless run ends the
+// connection, and the unsolicited ACKs publish no event.
+@(test)
+h2_unsolicited_acks_and_closed_stream_credit_spend_the_budget :: proc(t: ^testing.T) {
+	for kind in 0 ..< 3 {
+		c: Connection
+		capture: Test_Receive_Capture
+		test_unproductive_server(t, &c, &capture, 3)
+		block: [64]u8
+		n := test_receive_request(block[:])
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+		handle, found := stream_map_find(&c._state._streams, 1)
+		assert(found && connection_reset(&c, handle, .Cancel) == nil)
+		pumped: Test_Receive_Capture
+		test_lifecycle_pump(t, &c, &pumped)
+		late: Test_Receive_Wire
+		for _ in 0 ..< 3 {
+			switch kind {
+			case 0:
+				test_receive_frame(&late, 6, FLAG_ACK, 0, []u8{9, 9, 9, 9, 9, 9, 9, 9})
+			case 1:
+				// Stream 1 was reset and is still tracked.
+				test_receive_frame(&late, 8, 0, 1, []u8{0, 0, 0, 1})
+			case 2:
+				// Stream 1, reaped below, is no longer tracked.
+				test_receive_frame(&late, 8, 0, 1, []u8{0, 0, 0, 1})
+			}
+		}
+		if kind == 2 {
+			assert(connection_reap(&c, handle) == nil)
+			_, still := stream_map_find(&c._state._streams, 1)
+			assert(!still)
+		}
+		result := test_receive_drive(t, &c, &capture, late.bytes[:late.n])
+		stats, _ := connection_stats(&c)
+		testing.expectf(t, result.error == nil && capture.terminals == 0, "kind %d ended early: %v", kind, result.error)
+		testing.expectf(t, stats.unproductive_left == 0, "kind %d left %d", kind, stats.unproductive_left)
+		testing.expect_value(t, capture.ping_acks, 0)
+
+		more: Test_Receive_Wire
+		if kind == 0 {
+			test_receive_frame(&more, 6, FLAG_ACK, 0, []u8{9, 9, 9, 9, 9, 9, 9, 9})
+		} else {
+			test_receive_frame(&more, 8, 0, 1, []u8{0, 0, 0, 1})
+		}
 		result = test_receive_drive(t, &c, &capture, more.bytes[:more.n])
 		testing.expectf(t, result.error == Error_Code.Enhance_Your_Calm && capture.terminals == 1, "kind %d tolerated", kind)
 		assert(connection_destroy(&c) == nil)

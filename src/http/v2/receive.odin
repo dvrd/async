@@ -1396,8 +1396,15 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 		} else {
 			handle, found := stream_map_find(&s._streams, r._header.stream_id)
 
+			// Credit for a closed stream advances nothing: one in flight
+			// when the stream closed is legitimate (RFC 9113 section 5.1),
+			// an endless run is not, so each spends a token.
 			if !found {
-				return receive_unknown_stream(s, r._header.stream_id)
+				step := receive_unknown_stream(s, r._header.stream_id)
+				if step.error == nil && receive_unproductive_spend(s) {
+					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+				}
+				return step
 			}
 
 			disposition, step_error, step_error_scope := stream_map_step(&s._streams, handle, .Receive_Window_Update)
@@ -1407,6 +1414,9 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			}
 
 			if disposition == .Ignore {
+				if receive_unproductive_spend(s) {
+					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+				}
 				return {work_used = 1}
 			}
 
@@ -2938,18 +2948,6 @@ connection_ping_status :: proc(c: ^Connection, token: Ping_Token) -> (Ping_Statu
 // transaction guard prevents another event producer from using this tail;
 // consumers may pop earlier events without changing the reserved logical tail.
 control_ping_ack :: proc(s: ^Connection_State, opaque: [8]u8) -> Receive_Step {
-	if _, error := events_enqueue_index(&s._events); error != nil {
-		if error == HTTP2_Error.Limit_Exceeded {
-			return {status = .Backpressure, reason = .Events}
-		}
-
-		return {work_used = 1, error = .Internal_Error, scope = .Connection}
-	}
-
-	if error, scope := control_ping_begin_guard(s); error != nil {
-		return {work_used = 1, error = error, scope = scope}
-	}
-
 	p := &s._output._submission.ping
 	generation: u64
 
@@ -2969,20 +2967,43 @@ control_ping_ack :: proc(s: ^Connection_State, opaque: [8]u8) -> Receive_Step {
 		}
 	}
 
+	matched := false
+	slot: u32
+
+	if low < p._count {
+		slot = p._index[low]
+		record := p._records[slot]
+		matched = record.generation == generation && record.opaque == opaque
+	}
+
+	// An ACK of no outstanding PING answers nothing: it is charged like any
+	// other ignored frame, and the application, which sent no such PING,
+	// gets no event for it.
+	if !matched {
+		if receive_unproductive_spend(s) {
+			return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+		}
+
+		return {work_used = 1}
+	}
+
+	if _, error := events_enqueue_index(&s._events); error != nil {
+		if error == HTTP2_Error.Limit_Exceeded {
+			return {status = .Backpressure, reason = .Events}
+		}
+
+		return {work_used = 1, error = .Internal_Error, scope = .Connection}
+	}
+
+	if error, scope := control_ping_begin_guard(s); error != nil {
+		return {work_used = 1, error = error, scope = scope}
+	}
+
 	p._ack_opaque = opaque
 	p._ack_at = low
 	p._ack_active = true
-	p._ack_matched = false
-
-	if low < p._count {
-		slot := p._index[low]
-		record := p._records[slot]
-
-		if record.generation == generation && record.opaque == opaque {
-			p._ack_slot = slot
-			p._ack_matched = true
-		}
-	}
+	p._ack_matched = true
+	p._ack_slot = slot
 
 	return {work_used = 1, status = .Yield}
 }
