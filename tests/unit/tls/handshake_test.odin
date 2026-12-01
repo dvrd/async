@@ -1055,3 +1055,111 @@ certificate_request_with_many_schemes_keeps_the_supported_ones :: proc(t: ^testi
 	}
 	testing.expect_value(t, conn.client_auth_schemes[3], u16(0xfe00))
 }
+
+// A peer whose bytes come from one buffer, for the blocking handshake reads.
+Bytes_Test_Transport :: struct {
+	input: []u8,
+	at:    int,
+}
+
+bytes_test_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	s := cast(^Bytes_Test_Transport)data
+	if s.at == len(s.input) {
+		return 0, net.Connection_Error.Peer_Closed
+	}
+	n := copy(dst, s.input[s.at:])
+	s.at += n
+	return n, nil
+}
+
+bytes_test_conn :: proc(conn: ^Conn, state: ^Bytes_Test_Transport) {
+	conn.transport = {
+		data               = state,
+		read               = bytes_test_read,
+		write              = early_alert_write,
+		close              = early_alert_close,
+		set_read_deadline  = early_alert_deadline,
+		set_write_deadline = early_alert_deadline,
+	}
+}
+
+// A TLS 1.3 ServerHello for TLS_AES_128_GCM_SHA256 over X25519, 90 bytes.
+unaligned_test_server_hello :: proc(dst: []u8) -> []u8 {
+	at := 4
+	hello_put_u16(dst, &at, 0x0303)
+	for i in 0 ..< 32 {dst[at + i] = u8(i + 1)}; at += 32
+	dst[at] = 0; at += 1
+	hello_put_u16(dst, &at, 0x1301)
+	dst[at] = 0; at += 1
+	hello_put_u16(dst, &at, 6 + 40)
+	hello_put_u16(dst, &at, 43)
+	hello_put_u16(dst, &at, 2)
+	hello_put_u16(dst, &at, 0x0304)
+	hello_put_u16(dst, &at, 51)
+	hello_put_u16(dst, &at, 36)
+	hello_put_u16(dst, &at, u16(Named_Group.X25519))
+	hello_put_u16(dst, &at, 32)
+	for i in 0 ..< 32 {dst[at + i] = 9}; at += 32
+	dst[0] = 2
+	retry_put_u24(dst, 1, at - 4)
+	return dst[:at]
+}
+
+// RFC 8446 §5.1: a message that precedes a key change ends its record. A
+// ServerHello followed by the first bytes of EncryptedExtensions in the same
+// plaintext record fails before any handshake key exists.
+@(test)
+server_hello_sharing_its_record_with_encrypted_extensions_is_unaligned :: proc(t: ^testing.T) {
+	storage: [128]u8
+	hello := unaligned_test_server_hello(storage[:])
+	wire: [dynamic]u8
+	defer delete(wire)
+	header := record_header_encode({content_type = .Handshake, legacy_version = LEGACY_TLS_1_2, length = u16(len(hello) + 4)})
+	append(&wire, ..header[:])
+	append(&wire, ..hello)
+	append(&wire, 8, 0, 0, 2) // EncryptedExtensions header.
+	state := Bytes_Test_Transport {
+		input = wire[:],
+	}
+	conn := new(Conn)
+	defer free(conn)
+	conn.phase = .Awaiting_Server_Hello
+	conn.config = {server_name = "fixture.invalid"}
+	bytes_test_conn(conn, &state)
+	testing.expect_value(t, server_hello_read(conn), Error(.Server_Hello_Unaligned))
+	testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+	testing.expect(t, !conn.handshake_receive.initialized)
+	testing.expect(t, !conn.handshake_send.initialized)
+}
+
+// Finished precedes the application keys: one byte after it in the same
+// record ends the handshake, and the server Finished is never taken.
+@(test)
+server_finished_followed_by_a_byte_is_a_record_boundary_violation :: proc(t: ^testing.T) {
+	for extra in ([]int{0, 1}) {
+		conn := new(Conn)
+		defer free(conn)
+		conn.phase = .Handshake_Keys_Ready
+		record_protection_init(&conn.handshake_receive, [16]u8{}, [12]u8{})
+		peer: Record_Protection
+		record_protection_init(&peer, [16]u8{}, [12]u8{})
+		body: [4 + 32 + 1]u8
+		body[0], body[3] = u8(Handshake_Type.Finished), 32
+		wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+		size, seal_error := engine_record_seal(&peer, wire[:], .Handshake, body[:36 + extra])
+		testing.expect_value(t, seal_error, nil)
+		header, _ := record_header_decode([5]u8{wire[0], wire[1], wire[2], wire[3], wire[4]})
+		plain: [MAX_CIPHERTEXT_SIZE]u8
+		content, err := handshake_record_decrypt(conn, plain[:], wire[:size], header)
+		if extra == 0 {
+			testing.expect_value(t, err, nil)
+			testing.expect_value(t, len(content), 36)
+			testing.expect_value(t, conn.phase, Conn_Phase.Server_Finished_Received)
+		} else {
+			testing.expect_value(t, err, Error(.Record_Boundary_Violation))
+			testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+			testing.expect(t, !conn.handshake_receive.initialized)
+			testing.expect(t, !conn.application.receive.initialized)
+		}
+	}
+}

@@ -1517,3 +1517,52 @@ server_async_short_records_cannot_lower_the_skipped_early_data :: proc(t: ^testi
 		tcp_test_close(t, &s, &stream, &a)
 	}
 }
+
+// RFC 8446 §5.1: the ClientHello precedes the server's key change, so it
+// ends its record. Handshake bytes after it in the same record end the
+// handshake before a ServerHello or any key is produced; the same ClientHello
+// alone is answered.
+@(test)
+server_async_client_hello_sharing_its_record_is_terminal :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	storage: [1024]u8
+	hello := retry_test_hello(storage[:], .X25519, true)
+	for extra in ([]int{0, 4}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		record: [dynamic]u8
+		defer delete(record)
+		append(&record, ..hello)
+		if extra > 0 {
+			append(&record, 20, 0, 0, 32) // A Finished header.
+		}
+		tcp_test_plain(&stream, .Handshake, record[:])
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		testing.expect_value(t, engine_server_async_handshake(&s, &op), nil)
+		tcp_test_run(&stream)
+		if extra == 0 {
+			testing.expect_value(t, r.calls, 0)
+			testing.expect(t, len(stream.output) > 5 && stream.output[0] == 22 && stream.output[5] == 2)
+			engine_server_async_cancel_handshake(&s)
+			tcp_test_run(&stream)
+		} else {
+			testing.expect_value(t, r.calls, 1)
+			testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+			testing.expect(t, engine_server_async_failure(&s) != nil)
+			// Nothing but a plaintext alert went out.
+			testing.expect(t, len(stream.output) == 0 || stream.output[0] == 21)
+		}
+		tcp_test_clean(t, &s, &a)
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
