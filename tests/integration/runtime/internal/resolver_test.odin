@@ -687,6 +687,81 @@ dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
 	}
 }
 
+// A first nameserver whose answer to the question is malformed (an rdlength
+// past the end, a trailing byte, QR clear, a Z bit set) is a server with
+// "bizarre contents": the family asks the next server (RFC 1034 section 5.3.3
+// step 4). With no server left the family ends Malformed.
+@(test)
+dns_malformed_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 30 * time.Second)
+		Fault :: enum {
+			Short_Rdata,
+			Trailing_Byte,
+			Not_A_Response,
+			Z_Bit,
+		}
+
+		for fault in Fault {
+			for second_answers in ([]bool{true, false}) {
+				s := new(DNS_Run)
+				defer free(s)
+				next, opened := dns_fake_open()
+				if !opened {
+					testing.fail_now(t, "no second fake nameserver")
+				}
+				defer net.close(next.socket)
+				if !dns_run_begin(s, .A_Only, 2 * time.Second, 0, &next) {
+					testing.fail_now(t, "no fake nameserver")
+				}
+				first, second: DNS_Fake_Question
+				ok := dns_fake_receive(&s.fake, &first)
+				if ok {
+					reply: []u8
+					switch fault {
+					case .Short_Rdata:
+						reply = dns_fake_message(&first, 0, true)
+						reply = reply[:len(reply) - 1]
+					case .Trailing_Byte:
+						size := len(dns_fake_message(&first, 0, true))
+						first.packet[size] = 0
+						reply = first.packet[:size + 1]
+					case .Not_A_Response:
+						reply = dns_fake_message(&first, 0, true, 0x0180)
+					case .Z_Bit:
+						reply = dns_fake_message(&first, 0, true, 0x81c0)
+					}
+					_, error := net.send_udp(s.fake.socket, reply, first.from)
+					ok = error == nil
+				}
+				// The question only one server holds is asked again of the
+				// other.
+				ok = ok && dns_fake_receive(&next, &second)
+				if second_answers {
+					ok = ok && dns_fake_answer(&next, &second, 0, true)
+				} else {
+					ok = ok && dns_fake_answer(&next, &second, 0, true, 0x0180)
+				}
+				if ok {
+					dns_run_wait(s)
+					results := dns_run_results(s)
+					if second_answers {
+						testing.expectf(t, s.status == .Success, "%v: %v", fault, s.status)
+						testing.expect_value(t, len(results), 1)
+						if len(results) == 1 {
+							testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+						}
+					} else {
+						testing.expectf(t, s.status == .Malformed, "%v: %v", fault, s.status)
+						testing.expect_value(t, len(results), 0)
+					}
+				}
+				dns_run_end(t, s, ok)
+			}
+		}
+	}
+}
+
 DNS_Connect_Run :: struct {
 	using state: DNS_Test_State,
 	task:        Task,

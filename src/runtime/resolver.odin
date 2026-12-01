@@ -859,6 +859,12 @@ dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before, n: in
 		l._first = before
 		l._count = q._count - before
 		dns_lane_end(q, i, {} if l._count > 0 else {status = .No_Data})
+	case .Malformed:
+		// "Bizarre contents" from this server: ask the next one (RFC 1034
+		// section 5.3.3 step 4), as Go does. The family ends Malformed when
+		// none is left. Alias_Cycle and Limit are the data's, not one
+		// server's, and end it at once.
+		dns_lane_retry(q, i, {status = .Malformed})
 	case:
 		dns_lane_end(q, i, {status = status})
 	}
@@ -1292,7 +1298,8 @@ dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 }
 
 // Decodes an answer to family i's question. Ignore means the datagram does not
-// belong to this question. Matching but malformed responses fail closed.
+// belong to this question. A matching but malformed response is Malformed:
+// none of it is used, and the family asks the next server.
 // Authority/additional records are validated structurally but never supply
 // addresses. The families share one alias chain, as a CNAME applies to every
 // type: a link the other family already recorded must be the same name, and a
