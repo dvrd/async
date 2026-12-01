@@ -1,6 +1,7 @@
 package async
 
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -312,6 +313,189 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	shutdown(&r)
 	testing.expect_value(t, join(&r), nil)
 	testing.expect_value(t, destroy(&r), nil)
+}
+
+// A client whose second request waits on go: the test thread plays the
+// server and closes, or writes to, the first connection while it is idle.
+Client_Stale_Runner :: struct {
+	task:     Task,
+	port:     int,
+	client:   Client,
+	begun:    bool,
+	request:  HTTP_Request,
+	x:        Client_Exchange,
+	round:    int,
+	active:   bool,
+	statuses: [2]int,
+	bodies:   [2][8]u8,
+	errors:   [2]Error,
+	closing:  bool,
+	go:       bool,
+	idle:     sync.Sema,
+	done:     sync.Sema,
+}
+
+client_stale_resume :: proc(data: rawptr) -> Resume_Result {
+	run := cast(^Client_Stale_Runner)data
+	c := &run.client
+	if !run.begun {
+		run.begun = true
+		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}}) == nil)
+	}
+	for run.round < 2 && !run.closing {
+		if run.round == 1 && !sync.atomic_load(&run.go) {
+			break
+		}
+		if !run.active {
+			run.request = {method = .GET, url = "http://127.0.0.1/"}
+			assert(client_exchange_begin(c, &run.x, &run.request) == nil)
+			run.active = true
+		}
+		if error := client_exchange_finish(&run.x); error == .Pending {
+			break
+		}
+		head, error := client_exchange_head(&run.x)
+		if error == .Pending {
+			break
+		}
+		body := run.bodies[run.round][:]
+		n, read := 0, error
+		for read == nil {
+			got: int
+			got, read = client_exchange_read(&run.x, body[n:])
+			n += got
+		}
+		if read == .Pending {
+			break
+		}
+		run.statuses[run.round] = head.status
+		run.errors[run.round] = read == .EOF ? nil : read
+		client_exchange_destroy(&run.x)
+		run.active = false
+		run.round += 1
+		if run.round == 1 {
+			sync.post(&run.idle)
+		}
+	}
+	if run.round == 2 && !run.closing {
+		run.closing = true
+		_ = client_shutdown(c, {})
+	}
+
+	return client_resume(c)
+}
+
+// Reads one request head from conn and answers it with "ok".
+client_stale_serve :: proc(t: ^testing.T, conn: net.TCP_Socket) -> string {
+	@(static) request: [4096]u8
+	n := 0
+	for !strings.contains(string(request[:n]), "\r\n\r\n") {
+		got, error := net.recv_tcp(conn, request[n:])
+		if error != nil || got <= 0 {
+			break
+		}
+		n += got
+	}
+	_, _ = net.send_tcp(conn, transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+	return string(request[:n])
+}
+
+// An idle pooled HTTP/1.1 connection that the server closed, or wrote bytes
+// to that no request asked for, is not reused: the next request goes out on
+// a new connection and succeeds, and the old one carries nothing more.
+@(test)
+client_drops_an_idle_http1_connection_the_server_closed_or_wrote_to :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for stray in ([]bool{false, true}) {
+		r: Runtime
+		assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
+		assert(start(&r) == nil)
+
+		listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+		assert(listen_error == nil)
+		endpoint, _ := net.bound_endpoint(listener)
+
+		run := new(Client_Stale_Runner)
+		defer free(run)
+		run.port = endpoint.port
+		run.task = {
+			data = run,
+			resume = client_stale_resume,
+			on_cancel = proc(data: rawptr) -> Resume_Result {
+				return client_cancel(&(cast(^Client_Stale_Runner)data).client)
+			},
+			on_done = proc(data: rawptr) {
+				run := cast(^Client_Stale_Runner)data
+				client_destroy(&run.client)
+				sync.post(&run.done)
+			},
+		}
+		assert(spawn(&r, &run.task) == nil)
+
+		first, _, accept_error := net.accept_tcp(listener)
+		assert(accept_error == .None)
+		assert(net.set_option(first, .Receive_Timeout, 5 * time.Second) == .None)
+		testing.expectf(t, strings.has_prefix(client_stale_serve(t, first), "GET / "), "stray %v: first request", stray)
+		testing.expectf(t, sync.sema_wait_with_timeout(&run.idle, 10 * time.Second), "stray %v: first answer read", stray)
+
+		if stray {
+			_, _ = net.send_tcp(first, transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxx"))
+		} else {
+			net.close(first)
+		}
+		// Let the FIN or the bytes reach the client's socket.
+		time.sleep(50 * time.Millisecond)
+		sync.atomic_store(&run.go, true)
+		assert(wake(&r, &run.task))
+
+		// A client that reuses the stale connection never dials again: the
+		// second accept gives up after a while instead of hanging the test.
+		assert(net.set_blocking(listener, false) == nil)
+		second: net.TCP_Socket
+		second_error := net.Accept_Error.Would_Block
+		for wait := time.tick_now(); time.tick_since(wait) < 5 * time.Second; {
+			second, _, second_error = net.accept_tcp(listener)
+			if second_error != .Would_Block {
+				break
+			}
+			time.sleep(5 * time.Millisecond)
+		}
+		if second_error == .None {
+			assert(net.set_blocking(second, true) == nil)
+		}
+		testing.expectf(t, second_error == .None, "stray %v: a second connection: %v", stray, second_error)
+		if second_error == .None {
+			assert(net.set_option(second, .Receive_Timeout, 5 * time.Second) == .None)
+			testing.expectf(t, strings.has_prefix(client_stale_serve(t, second), "GET / "), "stray %v: second request", stray)
+		}
+		net.close(listener)
+
+		finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+		testing.expectf(t, finished, "stray %v: the client finished", stray)
+		if !finished {
+			_ = cancel(&r, &run.task)
+			_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+		}
+		testing.expectf(t, run.statuses == {200, 200}, "stray %v: statuses %v", stray, run.statuses)
+		testing.expectf(t, run.errors == {nil, nil}, "stray %v: errors %v", stray, run.errors)
+		testing.expectf(t, string(run.bodies[1][:2]) == "ok", "stray %v: second body %q", stray, string(run.bodies[1][:2]))
+
+		if stray {
+			// The client closed the stale connection without a second request.
+			scratch: [256]u8
+			n, _ := net.recv_tcp(first, scratch[:])
+			testing.expectf(t, n <= 0, "stray %v: %d bytes on the stale connection", stray, n)
+			net.close(first)
+		}
+		if second_error == .None {
+			net.close(second)
+		}
+
+		testing.expect_value(t, wait_idle(&r), nil)
+		shutdown(&r)
+		testing.expect_value(t, join(&r), nil)
+		testing.expect_value(t, destroy(&r), nil)
+	}
 }
 
 // The unified client sends a body of unknown length over HTTP/1.1 chunked,
