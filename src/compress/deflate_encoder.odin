@@ -21,15 +21,22 @@ no call blocks.
 	for each piece {
 		for len(piece) > 0 {
 			piece = piece[deflate_encoder_write(&e, piece):]
+			deflate_encoder_error(&e) or_return
 			send(buffer[:deflate_encoder_pull(&e, buffer[:])])
 		}
 	}
 	for !deflate_encoder_finish(&e) {
+		deflate_encoder_error(&e) or_return
 		send(buffer[:deflate_encoder_pull(&e, buffer[:])])
 	}
 	for deflate_encoder_pending(&e) > 0 {
 		send(buffer[:deflate_encoder_pull(&e, buffer[:])])
 	}
+
+A failed encoder (an overflow of `max_output` among the causes) takes no more
+input and never finishes, so `deflate_encoder_write` returns zero and
+`deflate_encoder_finish` false from then on: a loop over them checks
+`deflate_encoder_error` to end.
 
 All memory is taken once, in `deflate_encoder_init`; `deflate_encoder_reset` starts
 another stream in the same memory. An encoder holds pointers into itself: do not
@@ -127,7 +134,9 @@ deflate_encoder_flush :: proc(e: ^Deflate_Encoder) -> (flushed: bool) {
 }
 
 // Ends the stream. False while output must be pulled first; call again after
-// pulling. Output can still be pending when it returns true.
+// pulling. Also false, for good, once the encoder has failed:
+// `deflate_encoder_error` then says why. Output can still be pending when it
+// returns true.
 deflate_encoder_finish :: proc(e: ^Deflate_Encoder) -> (finished: bool) {
 	if e.finished {
 		return true
