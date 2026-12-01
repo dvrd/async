@@ -47,6 +47,76 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, !valid, "a port is required")
 }
 
+// Go's rule for sending a request once more (client_retry_allowed): an
+// idempotent request on a reused HTTP/1.1 connection that failed by I/O or an
+// early end before any response octet; any request HTTP/2 did not process;
+// never one whose caller pushed body octets or trailers, nor twice.
+@(test)
+client_retry_follows_gos_rule :: proc(t: ^testing.T) {
+	c: Client
+	get := HTTP_Request {
+		method = .GET,
+	}
+	post := HTTP_Request {
+		method = .POST,
+	}
+	x := new(Client_Exchange)
+	defer free(x)
+	h1 :: proc(x: ^Client_Exchange, request: ^HTTP_Request) {
+		x^ = {_state = .HTTP1, _request = request, _reused = true}
+		x._h1._self = &x._h1
+		x._h1._error = protocol_failed()
+		x._h1._failure = .Unexpected_EOF
+	}
+	h1(x, &get)
+	testing.expect(t, client_retry_allowed(&c, x), "a GET on a reused connection that ended before its head")
+	x._h1._failure = .IO_Failed
+	testing.expect(t, client_retry_allowed(&c, x), "a write or read error")
+	for method in ([]HTTP_Method{.HEAD, .OPTIONS, .PUT, .DELETE}) {
+		request := HTTP_Request {
+			method = method,
+		}
+		h1(x, &request)
+		testing.expectf(t, client_retry_allowed(&c, x), "%v is idempotent", method)
+	}
+	h1(x, &post)
+	testing.expect(t, !client_retry_allowed(&c, x), "not a POST")
+	h1(x, &get)
+	x._reused = false
+	testing.expect(t, !client_retry_allowed(&c, x), "not on a fresh connection")
+	h1(x, &get)
+	x._h1._response_started = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not once a response octet arrived")
+	h1(x, &get)
+	x._h1._failure = .Deadline_Failed
+	testing.expect(t, !client_retry_allowed(&c, x), "not a timeout")
+	h1(x, &get)
+	x._written = 1
+	testing.expect(t, !client_retry_allowed(&c, x), "not once body octets were pushed")
+	h1(x, &get)
+	x._trailers = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not with trailers")
+	h1(x, &get)
+	x._retried = true
+	testing.expect(t, !client_retry_allowed(&c, x), "only once")
+	h1(x, &get)
+	x._cancelled = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not when cancelled")
+	h1(x, &get)
+	c._closing = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not once the client shuts down")
+	c._closing = false
+
+	x^ = {_state = .H2, _request = &post}
+	x._h2._self = &x._h2
+	x._h2._error = .Peer_Reset
+	testing.expect(t, !client_retry_allowed(&c, x), "an HTTP/2 request the server processed")
+	x._h2._failure.not_processed = true
+	testing.expect(t, client_retry_allowed(&c, x), "any method HTTP/2 did not process")
+	x._written = 3
+	testing.expect(t, !client_retry_allowed(&c, x), "not once body octets were pushed")
+}
+
 // surf's rule: only a GET or HEAD without a body or trailers, nothing on the
 // wire, not cancelled, within its deadline, and with TCP to fall back to.
 @(test)
