@@ -5713,3 +5713,70 @@ h2_small_window_updates_for_large_frames_are_free :: proc(t: ^testing.T) {
 	stats, _ := connection_stats(&c)
 	testing.expect_value(t, stats.unproductive_left, 1)
 }
+
+// A 64 KiB :method token, within limits raised to take it, encodes on the
+// client over HEADERS and CONTINUATION frames and decodes whole on the
+// server: nothing in the path caps a single field below the configured list
+// size.
+@(test)
+h2_long_method_round_trips_within_raised_limits :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	raise :: proc(role: Role) -> Config {
+		config := oversized_config(role)
+		limits, _ := config.limits.?
+		limits.header_block_bytes, limits.header_list_bytes = 1 << 18, 1 << 18
+		config.limits = limits
+		return config
+	}
+	client: Connection
+	assert(connection_init(&client, raise(.Client), {}, heap) == nil)
+	defer assert(connection_destroy(&client) == nil)
+	test_send_start(t, &client, .Client)
+	method := make([]u8, 65536, heap)
+	defer delete(method, heap)
+	for &b in method {
+		b = 'M'
+	}
+	fields := test_send_fields(string(method), "0")
+	_, opened := connection_open(&client, fields[:4], true, {use_huffman = false, indexing = .Without})
+	testing.expect_value(t, opened, nil)
+	// The client's preface and SETTINGS went out with test_send_start.
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	append(&wire, CLIENT_PREFACE)
+	oversized_frame(&wire, 4, 0, 0, nil)
+	for _ in 0 ..< 1 << 16 {
+		flushed := connection_flush(&client, 1 << 20)
+		assert(flushed.error == nil)
+		moved := false
+		for {
+			view, ok := connection_output_front(&client)
+			if !ok {
+				break
+			}
+			append(&wire, ..view.bytes)
+			assert(connection_output_advance(&client, view.token, len(view.bytes)) == nil)
+			moved = true
+		}
+		if !moved {
+			break
+		}
+	}
+
+	server: Connection
+	assert(connection_init(&server, raise(.Server), {}, heap) == nil)
+	defer assert(connection_destroy(&server) == nil)
+	capture := Test_Receive_Capture{hold_headers = true}
+	result := test_receive_drive(t, &server, &capture, wire[:], 1 << 16)
+	testing.expectf(t, result.error == nil, "%v %v", result.error, result.scope)
+	testing.expect_value(t, capture.headers, 1)
+	if capture.headers == 1 {
+		owned, ready := headers_owner_fields(&capture.header_owner)
+		testing.expect(t, ready && len(owned) == 4, "the request's fields")
+		if ready && len(owned) == 4 {
+			testing.expect_value(t, owned[0].name, ":method")
+			testing.expect_value(t, len(owned[0].value), 65536)
+		}
+		_ = headers_owner_destroy(&capture.header_owner)
+	}
+}
