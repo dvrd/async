@@ -46,6 +46,13 @@ H1_DEFAULT_TIMEOUT :: 5 * time.Second
 // octets a second once a transfer was measured for its stall window, the
 // HTTP/2 server's H2_DEFAULT_BODY_MIN_RATE.
 H1_DEFAULT_MIN_TRANSFER_RATE :: 500
+// The most of a request body the handler left unread that the connection
+// reads and discards after the response to keep the connection
+// (H1_Server_Config.max_drain_bytes): Go's maxPostHandlerReadBytes.
+H1_DEFAULT_MAX_DRAIN_BYTES :: 256 * mem.Kilobyte
+// H1_Server_Config.max_drain_bytes: never drain; a request body left unread
+// closes the connection after the response.
+H1_DRAIN_OFF :: -1
 
 // The longest timeout a configuration may name.
 @(private)
@@ -77,6 +84,17 @@ H1_Server_Config :: struct {
 	// A request body, declared or chunked, at most HTTP_MAX_BODY_SIZE; above it
 	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE.
 	max_request_body_bytes:             i64,
+	// A request body the handler did not read to its end: once the response
+	// was written, the connection reads and discards up to this many octets of
+	// it to serve the next request, as Go's server does. A Content-Length body
+	// with more left than this, a chunked body that does not end within it, a
+	// client still waiting for a 100 Continue it was never sent, or a read
+	// that stalls (body_timeout, min_transfer_rate) or fails closes the
+	// connection after the response instead; the response says
+	// Connection: close only when that was known before it was written. Zero
+	// is H1_DEFAULT_MAX_DRAIN_BYTES; H1_DRAIN_OFF never drains; any other
+	// negative value, or one over HTTP_MAX_BODY_SIZE, is .Invalid_Config.
+	max_drain_bytes:                    i64,
 	// Requests on one connection. Zero is H1_DEFAULT_MAX_REQUESTS; 1 disables
 	// keep-alive.
 	max_requests:                       int,
@@ -212,6 +230,11 @@ H1_Server :: struct {
 	// A 100 Continue the Stream refused, and its wait (write_timeout).
 	_continue_blocked: bool,
 	_continue_wait: H1_Transfer,
+	// The client waits for a 100 Continue before its body: no body octet came
+	// with the head or since.
+	_awaiting:      bool,
+	// Octets of an unread body read and discarded after the response.
+	_drained:       i64,
 	_read:          H1_Transfer,
 	// h1_request_body_min_rate and h1_response_min_rate for this request: zero
 	// takes min_transfer_rate, a negative rate turns the rule off.
@@ -570,10 +593,11 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 // connection, answered with Connection: keep-alive, when the response's end
 // is known: a length, HEAD, 204 or 304. The connection drains x and calls
 // exchange_complete on it; x stays where it is, and the caller's, until the
-// handler is called next or h1_server_resume returns .Done. A request body the handler did not read to
-// its end closes the connection after the response. A second response, or a
-// response whose head was not committed (exchange_respond), is .Wrong_Phase;
-// a head the encoder refuses .Invalid_Config.
+// handler is called next or h1_server_resume returns .Done. A request body
+// the handler did not read to its end is drained after the response when it
+// fits max_drain_bytes, and closes the connection otherwise. A second
+// response, or a response whose head was not committed (exchange_respond), is
+// .Wrong_Phase; a head the encoder refuses .Invalid_Config.
 h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
@@ -598,7 +622,7 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	// the close. One that kept the connection (Connection: keep-alive) keeps
 	// it only when the response's end is known: a length, or no body.
 	unframed := legacy && head.content_length < 0 && http.response_body_allowed(head.status, request.method)
-	close := !h1_server_reusable(c) || unframed || !c._body_done
+	close := !h1_server_reusable(c) || unframed || !c._body_done && !h1_drain_allowed(c)
 	method := http.Method.HEAD if is_head else .GET
 	profile := v1.Response_Profile.Close if close else .Keep_Alive
 	n: int
@@ -892,6 +916,9 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	if result.min_transfer_rate == 0 {
 		result.min_transfer_rate = H1_DEFAULT_MIN_TRANSFER_RATE
 	}
+	if result.max_drain_bytes == 0 {
+		result.max_drain_bytes = H1_DEFAULT_MAX_DRAIN_BYTES
+	}
 	valid :=
 		result.max_head_bytes > 0 &&
 		result.max_head_bytes <= http.MAX_HEADER_SIZE &&
@@ -900,7 +927,9 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		result.max_request_body_bytes > 0 &&
 		result.max_request_body_bytes <= http.MAX_BODY_SIZE &&
 		result.max_requests > 0 &&
-		result.max_connection_duration >= 0
+		result.max_connection_duration >= 0 &&
+		(result.max_drain_bytes == H1_DRAIN_OFF ||
+				result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE)
 
 	for timeout in ([4]time.Duration{result.idle_timeout, result.head_timeout, result.body_timeout, result.write_timeout}) {
 		valid = valid && timeout > 0 && timeout <= H1_MAX_TIMEOUT
@@ -1051,7 +1080,8 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		!h1_server_aged(c)
 	// The body limit has passed, so a peer waiting on 100-continue is told to
 	// send at the first read. Body bytes that already arrived make it moot.
-	c._continue = head.expect_continue && !c._config.no_continue && !c._body_done && c._used == length
+	c._awaiting = head.expect_continue && !c._body_done && c._used == length
+	c._continue = c._awaiting && !c._config.no_continue
 	c._continue_sent = 0
 	h1_transfer_begin(&c._read, c._config.body_timeout)
 	h1_transfer_begin(&c._continue_wait, c._config.write_timeout)
@@ -1102,6 +1132,9 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			return .Yield, true
 		}
 		if c._response_done {
+			if !c._body_done && !c._close_after {
+				return h1_drain_step(c)
+			}
 			return h1_request_end(c)
 		}
 		if c._out_at == c._out_used && c._view_at == len(c._view) && c._exchange.state == .Producing {
@@ -1256,6 +1289,64 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	}
 }
 
+// Whether a request body the handler has not read to its end may be drained
+// after the response to keep the connection (H1_Server_Config.max_drain_bytes):
+// draining is on, the body has not failed, the client is not waiting for a
+// 100 Continue it was never sent (it may never send the body), and a declared
+// remainder fits the bound. A chunked body's end is checked as it is read.
+@(private)
+h1_drain_allowed :: proc(c: ^H1_Server) -> bool {
+	limit := c._config.max_drain_bytes
+	if limit <= 0 || c._body_error != nil {
+		return false
+	}
+	if c._awaiting && c._continue_sent == 0 {
+		return false
+	}
+
+	return c._framing != .Length || c._remaining <= u64(limit)
+}
+
+// One step of draining the body the handler left unread, after its response
+// was written: reads and discards it so the connection can serve the next
+// request. The read is held to body_timeout and the minimum rate as the
+// handler's reads are. A chunked body that has not ended within
+// max_drain_bytes, a read that stalls or fails, or a shutdown closes the
+// connection instead. The response was served, so a drain that fails is not
+// the connection's failure (h1_server_failure).
+@(private)
+h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	if sync.atomic_load(&c._shutdown) || h1_server_aged(c) {
+		// The connection closes after this request anyway.
+		return h1_request_end(c)
+	}
+	scratch: [4 * mem.Kilobyte]u8
+	error, failure := c._error, c._failure
+	n, read := h1_request_read(c, scratch[:])
+
+	switch read {
+	case nil:
+		c._drained += i64(n)
+		if c._drained > c._config.max_drain_bytes {
+			c._close_after = true
+			return h1_request_end(c)
+		}
+		if c._body_done {
+			return h1_request_end(c)
+		}
+		return .Yield, true
+	case .EOF:
+		return h1_request_end(c)
+	case .Pending:
+		deadline := h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
+		return h1_server_wait(c, true, false, deadline), false
+	}
+	c._error, c._failure = error, failure
+	c._close_after = true
+
+	return h1_request_end(c)
+}
+
 // Ends the request: releases its storage and either closes the connection or
 // carries the bytes already read past it to the front of the head buffer.
 @(private)
@@ -1316,6 +1407,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._read = {}
 	c._read_rate, c._write_rate = 0, 0
 	c._continue_wait, c._continue_blocked = {}, false
+	c._awaiting, c._drained = false, 0
 	c._handler_done = false
 	c._want_read = false
 	c._keep_alive = false
@@ -1418,6 +1510,7 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 h1_body_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(c._stream, buffer, {})
 	if n > 0 {
+		c._awaiting = false
 		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 		h1_transfer_progress(&c._read, n, h1_transfer_rate(c, c._read_rate))
 	}

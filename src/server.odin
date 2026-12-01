@@ -834,7 +834,9 @@ request_trailers :: proc(r: ^Server_Request) -> []HTTP_Header {
 // runs again when bytes arrive); .EOF: the body ended; .Handle_Closed: the
 // request closed; a reset request's reason otherwise (request_failure).
 // HTTP/3 delivers the body whole, so it never waits. A body the handler leaves
-// unread is dropped (HTTP/1.1 closes the connection after the response).
+// unread is dropped: HTTP/1.1 reads and discards up to http1.max_drain_bytes
+// of it after the response to keep the connection, and closes the connection
+// when more is left.
 request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	if r == nil {
 		return 0, .Not_Initialized

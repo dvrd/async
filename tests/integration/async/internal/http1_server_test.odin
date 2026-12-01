@@ -519,7 +519,9 @@ h1_server_reads_length_and_chunked_bodies :: proc(t: ^testing.T) {
 }
 
 // Expect: 100-continue is answered at the first body read; a body the handler
-// leaves unread closes the connection after the response.
+// leaves unread while the client still waits for its 100 Continue is never
+// drained (the client may never send it): the connection closes after the
+// response.
 @(test)
 h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -542,6 +544,97 @@ h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
 		got := read_to_end(client, buffer[:])
 		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno")
 	})
+}
+
+// A small body the handler leaves unread is read and discarded after the
+// response, which keeps the connection (max_drain_bytes): one that came with
+// the head, one that comes after the response, and a chunked one, each
+// followed by a request on the same connection. A body that already sent
+// part of itself after Expect: 100-continue is drained too.
+@(test)
+h1_server_drains_a_small_unread_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+		send_all(client, "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789")
+		expect_bytes(t, client, response)
+		// The body comes only once the response was read.
+		send_all(client, "POST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n")
+		expect_bytes(t, client, response)
+		send_all(client, "01234")
+		time.sleep(20 * time.Millisecond)
+		send_all(client, "56789")
+		send_all(client, "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+		expect_bytes(t, client, response)
+		send_all(client, "4\r\ndefg\r\n0\r\n\r\nGET /d HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, response)
+		send_all(client, "PUT /e HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\nda")
+		expect_bytes(t, client, response)
+		send_all(client, "taGET /f HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	})
+	testing.expect_value(t, f.requests, 6)
+	testing.expect_value(t, f.paths[3], "/d")
+	testing.expect_value(t, f.failure, nil)
+}
+
+// A body the drain cannot take closes the connection after the response, as
+// before draining: a declared remainder over max_drain_bytes (the response
+// says close), a chunked body that does not end within it (the response said
+// keep-alive; the close is the server's right), draining turned off
+// (H1_DRAIN_OFF), and a client that stops sending (body_timeout). None of
+// them is the connection's failure: the response was served.
+@(test)
+h1_server_closes_on_an_undrainable_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	cases := []struct {
+		config:   H1_Server_Config,
+		request:  string,
+		response: string,
+	} {
+		{
+			{max_drain_bytes = 8},
+			"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+		},
+		{
+			{max_drain_bytes = 8},
+			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+		},
+		{
+			{max_drain_bytes = H1_DRAIN_OFF},
+			"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+		},
+		{
+			{body_timeout = 200 * time.Millisecond},
+			"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n01234",
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+		},
+	}
+	for test in cases {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body = 200, -2, "ok"
+		f.config = test.config
+		@(static) current: string
+		@(static) expected: string
+		current, expected = test.request, test.response
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, current)
+			buffer: [512]u8
+			testing.expect_value(t, read_to_end(client, buffer[:]), expected)
+		})
+		testing.expect_value(t, f.requests, 1)
+		testing.expect_value(t, f.ended, nil)
+		testing.expect_value(t, f.failure, nil)
+	}
 }
 
 // Heads and bodies the server refuses: 413 for a declared body over the limit,

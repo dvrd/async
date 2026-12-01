@@ -30,7 +30,15 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, off_ok, "a negative min_transfer_rate is accepted")
 	testing.expect_value(t, off.min_transfer_rate, -1)
 
+	// The drain bound: zero is the default, H1_DRAIN_OFF is off.
+	testing.expect_value(t, resolved.max_drain_bytes, i64(H1_DEFAULT_MAX_DRAIN_BYTES))
+	drain_off, drain_off_ok := h1_server_config({max_drain_bytes = H1_DRAIN_OFF})
+	testing.expect(t, drain_off_ok, "H1_DRAIN_OFF is accepted")
+	testing.expect_value(t, drain_off.max_drain_bytes, i64(H1_DRAIN_OFF))
+
 	for config in ([]H1_Server_Config {
+			{max_drain_bytes = -2},
+			{max_drain_bytes = http.MAX_BODY_SIZE + 1},
 			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
 			{max_headers = http.MAX_HEADERS + 1},
@@ -84,6 +92,35 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", {{"Connection", "upgrade"}}), "")
 	// RFC 9110 section 7.8: an HTTP/1.0 request's Upgrade field is ignored.
 	testing.expect_value(t, h1_request_upgrade("HTTP/1.0", offered), "")
+}
+
+// Which unread request bodies the connection drains after the response
+// (max_drain_bytes): a declared remainder within the bound, any chunked body
+// (its end is checked as it is read), never with draining off, after a body
+// failure, or while the client waits for a 100 Continue it was not sent.
+@(test)
+h1_drain_allowed_follows_the_bound_and_the_client :: proc(t: ^testing.T) {
+	c: H1_Server
+	c._config.max_drain_bytes = 16
+	c._framing = .Length
+	c._remaining = 16
+	testing.expect(t, h1_drain_allowed(&c), "a remainder at the bound")
+	c._remaining = 17
+	testing.expect(t, !h1_drain_allowed(&c), "a remainder over the bound")
+	c._framing = .Chunked
+	testing.expect(t, h1_drain_allowed(&c), "a chunked body")
+
+	c._awaiting = true
+	testing.expect(t, !h1_drain_allowed(&c), "a client waiting for its 100 Continue")
+	c._continue_sent = 3
+	testing.expect(t, h1_drain_allowed(&c), "a 100 Continue that began")
+	c._awaiting, c._continue_sent = false, 0
+
+	c._body_error = .Deadline_Exceeded
+	testing.expect(t, !h1_drain_allowed(&c), "a body that failed")
+	c._body_error = nil
+	c._config.max_drain_bytes = H1_DRAIN_OFF
+	testing.expect(t, !h1_drain_allowed(&c), "draining off")
 }
 
 // The rate rules' balance (rate_debt_*, shared by the HTTP/1.1 transfers and

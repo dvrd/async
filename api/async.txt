@@ -91,9 +91,11 @@ Get_Certificate	alias	tls_api.Get_Certificate
 Get_Client_Certificate	alias	tls_api.Get_Client_Certificate
 H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
 H1_DEFAULT_INFORMATIONAL	const	7
+H1_DEFAULT_MAX_DRAIN_BYTES	const	256 * mem.Kilobyte
 H1_DEFAULT_MAX_REQUESTS	const	100
 H1_DEFAULT_MIN_TRANSFER_RATE	const	500
 H1_DEFAULT_TIMEOUT	const	5 * time.Second
+H1_DRAIN_OFF	const	-1
 H1_Exchange	struct	struct
 H1_Exchange_Config	struct	struct
 H1_Handler	type	#type proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
