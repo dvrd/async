@@ -5,6 +5,7 @@ import "core:crypto"
 import "core:crypto/hkdf"
 import "core:crypto/sha2"
 import "core:crypto/x25519"
+import "core:crypto/x509"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -1164,5 +1165,50 @@ resumption_unverified_session_is_not_resumed_by_a_verifying_client :: proc(t: ^t
 		skipping.config.insecure_skip_verify = true
 		testing.expect_value(t, engine_client_hello_prepare(skipping), nil)
 		testing.expect(t, skipping.psk_offered)
+	}
+}
+
+// A session remembers the root_cas it was verified against: a client with
+// other roots does not offer it, since resuming would skip its own chain
+// check (Go's TestResumption does the same). Platform roots are not tracked.
+@(test)
+resumption_is_not_offered_under_other_root_cas :: proc(t: ^testing.T) {
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	root_a := x509.Certificate {
+		raw = []u8{0x30, 1, 0xaa},
+	}
+	root_b := x509.Certificate {
+		raw = []u8{0x30, 1, 0xbb},
+	}
+	roots_a := []^x509.Certificate{&root_a}
+	roots_b := []^x509.Certificate{&root_b}
+
+	master: [32]u8
+	for i in 0 ..< 32 {master[i] = 0x42}
+	nst_buf: [128]u8
+	nst := resumption_test_nst(nst_buf[:], 3600, []u8{9, 8, 7, 6}, 0)
+	stored := new(Conn)
+	defer free(stored)
+	stored.config.server_name = "example.com"
+	stored.config.root_cas = roots_a
+	stored.config.client_session_cache = &cache
+	stored.config.remember_tickets = true
+	testing.expect(t, session_resume_candidate(stored, time.now()) == nil)
+	stored.application.have_resumption = true
+	copy(stored.application.resumption_secret[:], master[:])
+	stored.application.resumption_secret_size = len(master)
+	testing.expect_value(t, application_post_message(stored, nst, true), nil)
+	testing.expect(t, session_cache_lookup(&cache, "example.com", time.now()) != nil)
+
+	for roots, i in ([][]^x509.Certificate{roots_a, roots_b, nil}) {
+		conn := resumption_test_pending("example.com", &cache, nil)
+		defer free(conn)
+		defer handshake_keys_clear(conn)
+		conn.config.root_cas = roots
+		testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+		testing.expectf(t, conn.psk_offered == (i == 0), "roots %d: psk offered %v", i, conn.psk_offered)
+		hello := conn.client_hello[:conn.client_hello_size]
+		testing.expect_value(t, resumption_extension_offset(hello, EXTENSION_PRE_SHARED_KEY) >= 0, i == 0)
 	}
 }
