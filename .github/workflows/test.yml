@@ -188,8 +188,9 @@ jobs:
           fi
 
   # The conformance suites (docs/testing.md): h2spec against the HTTP/2 server
-  # facade and Autobahn|Testsuite (Docker) against the websocket echo and the
-  # websocket client, each failing on a case its expected list in
+  # facade, h2specd against the root Client and Autobahn|Testsuite (Docker)
+  # against the websocket echo and the websocket client, each failing on a
+  # case its expected list in
   # tests/interop/conform does not name.
   conformance:
     runs-on: ubuntu-24.04
@@ -229,6 +230,10 @@ jobs:
 
       - name: Run h2spec
         run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:h2spec -- --report "$RUNNER_TEMP/h2spec.json"
+
+      - name: Run h2spec's client mode (h2specd)
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:h2specd -- --report "$RUNNER_TEMP/h2specd.json"
 
       - name: Run Autobahn|Testsuite
         if: ${{ !cancelled() }}

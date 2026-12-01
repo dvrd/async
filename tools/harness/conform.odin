@@ -1,9 +1,10 @@
 package main
 
-// The conformance suites: h2spec against the HTTP/2 server facade,
-// Autobahn|Testsuite's fuzzing client against the websocket echo, both served
-// by tests/interop/conform, and Autobahn's fuzzing server against the
-// websocket client that the same program runs. A case that fails is a failure of the command unless
+// The conformance suites: h2spec against the HTTP/2 server facade, h2spec's
+// client mode (h2specd) against the root Client, Autobahn|Testsuite's fuzzing
+// client against the websocket echo, all through tests/interop/conform, and
+// Autobahn's fuzzing server against the websocket client that the same
+// program runs. A case that fails is a failure of the command unless
 // the suite's expected list (tests/interop/conform/*.expected) names it with
 // its reason. A listed case that passes is reported, not failed: some of them
 // depend on timing.
@@ -91,6 +92,7 @@ Conform_Case :: struct {
 // The case counts of the pinned h2spec (v2.6.0) and Autobahn|Testsuite
 // (0.10.9, 12.* and 13.* excluded) runs; change them with the pins.
 CONFORM_H2SPEC_CASES :: 146
+CONFORM_H2SPECD_CASES :: 57
 CONFORM_AUTOBAHN_CASES :: 301
 CONFORM_AUTOBAHN_CLIENT_CASES :: 301
 
@@ -116,6 +118,10 @@ conform_main :: proc() {
 		cases = conform_h2spec(work, binary)
 		expected_file = "h2spec.expected"
 		total = CONFORM_H2SPEC_CASES
+	case "interop-h2specd":
+		cases = conform_h2specd(work, binary)
+		expected_file = "h2specd.expected"
+		total = CONFORM_H2SPECD_CASES
 	case "interop-autobahn":
 		cases = conform_autobahn(work, binary)
 		expected_file = "autobahn.expected"
@@ -283,6 +289,80 @@ conform_h2spec :: proc(work, binary: string) -> []Conform_Case {
 				}
 			}
 			append(&cases, c)
+		}
+	}
+	return cases[:]
+}
+
+// h2spec's client mode: h2specd listens on one port per case, from
+// --from-port on, and runs `conform h2-client URL` once per case. It writes
+// no JUnit report in this mode, so the verdicts come from its output: a
+// section title ("4.1. Frame Format") names the group, and each case line
+// below it starts with a check mark (passed), a cross (failed, its
+// requirement and the expected and actual frames on the lines after it), or
+// with its number alone (skipped). The listing ends before "Failures:",
+// which repeats the failed cases. A case whose client never connected stops
+// h2specd at once, so a short run fails on the case count.
+conform_h2specd :: proc(work, binary: string) -> []Conform_Case {
+	h2specd := option("--h2specd", "h2specd")
+	from := option("--from-port", "30000")
+	label := interop_label("h2specd")
+	command := fmt.tprintf("%s h2-client", binary)
+	require(strings.index_byte(command, ' ') == len(binary), fmt.tprintf("h2specd splits its command at spaces: %s", binary))
+	run_child := child_start({h2specd, "-h", "127.0.0.1", "-f", from, "-e", command}, work, label)
+	output, _ := child_drain(run_child, 600 * time.Second)
+	if summary := strings.last_index(output, "\nFinished in"); summary >= 0 {
+		fmt.println(strings.trim_space(output[summary:]))
+	}
+	listing := output
+	if failures := strings.index(listing, "\nFailures:"); failures >= 0 {
+		listing = listing[:failures]
+	}
+
+	cases := make([dynamic]Conform_Case)
+	section := ""
+	current := -1
+	for raw in strings.split_lines_iterator(&listing) {
+		line := strings.trim_space(strings.trim(raw, "\r"))
+		if line == "" {
+			current = -1
+			continue
+		}
+		mark, rest := "", line
+		for prefix in ([]string{"\u2714 ", "\u00d7 "}) {
+			if strings.has_prefix(line, prefix) {
+				mark, rest = prefix, line[len(prefix):]
+			}
+		}
+		colon := strings.index(rest, ": ")
+		number := colon > 0
+		for c in rest[:max(colon, 0)] {
+			number = number && c >= '0' && c <= '9'
+		}
+		if number {
+			c := Conform_Case {
+				// The id h2specd takes on its command line: client/4.1/2.
+				id      = fmt.aprintf("client/%s/%s", section, rest[:colon]),
+				outcome = "pass",
+			}
+			switch mark {
+			case "":
+				c.outcome = "skipped"
+			case "\u00d7 ":
+				c.outcome = "fail"
+				c.detail = fmt.aprintf("  %s", rest[colon + 2:])
+			}
+			append(&cases, c)
+			current = len(cases) - 1
+			continue
+		}
+		if dot := strings.index(line, ". "); dot > 0 && line[0] >= '0' && line[0] <= '9' {
+			section = strings.clone(line[:dot])
+			current = -1
+			continue
+		}
+		if current >= 0 && cases[current].outcome == "fail" {
+			cases[current].detail = fmt.aprintf("%s\n  %s", cases[current].detail, line)
 		}
 	}
 	return cases[:]

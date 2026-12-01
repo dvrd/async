@@ -8,9 +8,15 @@ package main
 //                        answered 200 with a short text body.
 //   conform ws ADDRESS   HTTP/1.1 with websocket upgrades on every path, for
 //                        Autobahn|Testsuite: each message is echoed back.
+//   conform h2-client URL
+//                        One GET of URL through the root Client over
+//                        cleartext HTTP/2 with prior knowledge, for h2spec's
+//                        client mode (h2specd), which runs it once per case.
+//                        It reads the response, shuts the client down and
+//                        exits 0 whatever the server did.
 //
-// ADDRESS is an IPv4 address; the port is picked. The program prints
-// "READY ADDRESS:PORT" once it listens and stops at end of input.
+// For h2 and ws, ADDRESS is an IPv4 address; the port is picked. The program
+// prints "READY ADDRESS:PORT" once it listens and stops at end of input.
 //
 //   conform ws-client ADDRESS:PORT AUTHORITY [CASE...]
 //                        The websocket client against Autobahn's fuzzing
@@ -164,13 +170,148 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 	return async.server_resume(&site.server)
 }
 
+// One GET through the root Client, for h2specd.
+Fetch :: struct {
+	runtime:  ^async.Runtime,
+	task:     async.Task,
+	client:   async.Client,
+	exchange: async.Client_Exchange,
+	request:  async.HTTP_Request,
+	host:     string,
+	port:     int,
+	begun:      bool,
+	exchanging: bool,
+	headed:     bool,
+	ended:      bool,
+	shut:       bool,
+	error:      async.Error,
+	done:       sync.Sema,
+}
+
+// h2specd waits three seconds for the client to exit: the exchange and the
+// shutdown together stay well inside that.
+FETCH_DEADLINE :: 1500 * time.Millisecond
+FETCH_SHUTDOWN :: 500 * time.Millisecond
+
+fetch_resume :: proc(data: rawptr) -> async.Resume_Result {
+	f := cast(^Fetch)data
+	if !f.begun {
+		f.begun = true
+		config := async.Client_Config {
+			dial      = {host = f.host, port = f.port},
+			protocols = {.H2},
+		}
+		if f.error = async.client_begin(&f.client, &f.task, config); f.error != nil {
+			return .Done
+		}
+		deadline := async.deadline_after(f.runtime, FETCH_DEADLINE)
+		f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, deadline)
+		f.exchanging = f.error == nil
+		f.ended = !f.exchanging
+	}
+	for !f.ended {
+		if !f.headed {
+			_, error := async.client_exchange_head(&f.exchange)
+			if error == .Pending {
+				return async.client_resume(&f.client)
+			}
+			if error != nil {
+				f.error, f.ended = error, true
+				break
+			}
+			f.headed = true
+		}
+		buffer: [4096]u8
+		_, error := async.client_exchange_read(&f.exchange, buffer[:])
+		switch error {
+		case nil:
+			continue
+		case .Pending:
+			return async.client_resume(&f.client)
+		case .EOF:
+		case:
+			f.error = error
+		}
+		f.ended = true
+	}
+	if !f.shut {
+		f.shut = true
+		if f.exchanging {
+			async.client_exchange_destroy(&f.exchange)
+		}
+		_ = async.client_shutdown(&f.client, async.deadline_after(f.runtime, FETCH_SHUTDOWN))
+	}
+	return async.client_resume(&f.client)
+}
+
+fetch :: proc(url: string) -> int {
+	rest := url
+	if !strings.has_prefix(rest, "http://") {
+		fmt.eprintln("conform: not an http URL:", url)
+		return 2
+	}
+	rest = rest[len("http://"):]
+	if slash := strings.index_byte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	colon := strings.last_index_byte(rest, ':')
+	if colon <= 0 {
+		fmt.eprintln("conform: no port in", url)
+		return 2
+	}
+	port, parsed := strconv.parse_int(rest[colon + 1:])
+	if !parsed || port <= 0 {
+		fmt.eprintln("conform: no port in", url)
+		return 2
+	}
+
+	runtime: async.Runtime
+	if err := async.init(&runtime, {workers = 1, task_capacity = 16, io_capacity = 64}); err != nil {
+		fmt.eprintln(err)
+		return 1
+	}
+	defer async.destroy(&runtime)
+	async.start(&runtime)
+	f := new(Fetch)
+	defer free(f)
+	f.runtime = &runtime
+	f.host, f.port = rest[:colon], port
+	f.request = {method = .GET, url = url}
+	f.task = {
+		data = f,
+		resume = fetch_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			return async.client_cancel(&(cast(^Fetch)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			f := cast(^Fetch)data
+			async.client_destroy(&f.client)
+			sync.post(&f.done)
+		},
+	}
+	async.spawn(&runtime, &f.task)
+	if !sync.sema_wait_with_timeout(&f.done, FETCH_DEADLINE + FETCH_SHUTDOWN + 500 * time.Millisecond) {
+		async.cancel(&runtime, &f.task)
+		sync.wait(&f.done)
+	}
+	async.shutdown(&runtime)
+	async.join(&runtime)
+	if f.error != nil {
+		fmt.eprintln("conform: h2-client:", f.error)
+	}
+	return 0
+}
+
 main :: proc() {
 	if len(os.args) >= 4 && os.args[1] == "ws-client" {
 		client_main(os.args[2], os.args[3], os.args[4:])
 		return
 	}
+	if len(os.args) == 3 && os.args[1] == "h2-client" {
+		os.exit(fetch(os.args[2]))
+	}
 	if len(os.args) != 3 || (os.args[1] != "h2" && os.args[1] != "ws") {
-		fmt.eprintln("usage: conform h2|ws ADDRESS | conform ws-client ADDRESS:PORT AUTHORITY [CASE...]")
+		fmt.eprintln("usage: conform h2|ws ADDRESS, conform h2-client URL, or conform ws-client ADDRESS:PORT AUTHORITY [CASE...]")
 		os.exit(2)
 	}
 	address, parsed := net.parse_ip4_address(os.args[2])

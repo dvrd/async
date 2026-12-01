@@ -12,6 +12,8 @@ vars:
   # names the tag by this pseudo-version.
   H2SPEC_VERSION: v1.5.1-0.20200804131034-70ac22940108
   H2SPEC: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2spec'
+  # h2spec's client mode, from the same pinned module.
+  H2SPECD: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2specd'
 
 tasks:
   check:
@@ -168,6 +170,12 @@ tasks:
     cmds:
       - '{{.TOOLS}} interop-h2spec --odin {{.COMPILER}} --h2spec {{.H2SPEC}} {{.CLI_ARGS}}'
 
+  interop:h2specd:
+    desc: Run h2spec's client mode (h2specd) against the root Client over cleartext HTTP/2 (--report PATH --from-port N)
+    deps: [tools:build, tools:h2specd]
+    cmds:
+      - '{{.TOOLS}} interop-h2specd --odin {{.COMPILER}} --h2specd {{.H2SPECD}} {{.CLI_ARGS}}'
+
   interop:autobahn:
     desc: Run Autobahn|Testsuite against the websocket echo server, in Docker (--report PATH)
     deps: [tools:build]
@@ -188,6 +196,15 @@ tasks:
       - test -x {{.H2SPEC}}
     cmds:
       - GOBIN="$PWD/{{dir .H2SPEC}}" GOTOOLCHAIN=local go install github.com/summerwind/h2spec/cmd/h2spec@{{.H2SPEC_VERSION}}
+
+  tools:h2specd:
+    internal: true
+    run: once
+    deps: [build:directory]
+    status:
+      - test -x {{.H2SPECD}}
+    cmds:
+      - GOBIN="$PWD/{{dir .H2SPECD}}" GOTOOLCHAIN=local go install github.com/summerwind/h2spec/cmd/h2specd@{{.H2SPEC_VERSION}}
 
   gate:tls:
     desc: Run the TLS gate (--report PATH --reference-server PATH --reference-client PATH)
