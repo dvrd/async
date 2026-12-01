@@ -463,3 +463,51 @@ reset_tokens_cover_the_id_of_a_probed_path :: proc(t: ^testing.T) {
 	testing.expect(t, reset_token_listed(firsts, n, 0xa1), "the probed path's ID is not checked")
 	testing.expect(t, !reset_token_listed(firsts, n, 0xa2), "an unused ID's token is checked")
 }
+
+// RFC 9000 section 18.2: a peer that sends disable_active_migration forbids
+// this endpoint to send from a new local address. migrate refuses, and no
+// path is probed; a new address of the peer (a NAT rebinding) is still
+// answered, since the parameter limits only this endpoint.
+@(test)
+migrate_refuses_when_the_peer_disables_migration :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.phase = .Established
+	c.role = .Client
+	c.seen_done = true
+	c.local_cid_len = 8
+	c.peer_cid_len = 8
+	copy(c.local_cid[:], []u8{1, 2, 3, 4, 5, 6, 7, 8})
+	copy(c.peer_cid[:], []u8{8, 7, 6, 5, 4, 3, 2, 1})
+	assert(migration_enable(c, {net.IP4_Loopback, 1234}, 4, true) == .None)
+	p := Parsed {
+		new_id_n = 1,
+	}
+	p.new_ids[0] = CID_Frame {
+		sequence = 1,
+		id = []u8{9, 9, 9, 9, 9, 9, 9, 1},
+		token = {0 = 0xa1},
+	}
+	assert(apply_ids(c, p, c.local_cid[:8]) == .None)
+	m := &c.migration
+	testing.expect(t, m.peer_disables)
+	testing.expect_value(t, migrate(c, 10, {net.IP4_Loopback, 5678}), Connection_Error.Invalid)
+	for path, i in m.paths {
+		testing.expectf(t, i == m.active || !path.used, "path %d was opened", i)
+		testing.expect(t, !path.challenge_pending)
+	}
+
+	m.paths[1] = {
+		used     = true,
+		endpoint = {net.IP4_Loopback, 4321},
+	}
+	q := Parsed {
+		path_n = 1,
+	}
+	q.paths[0] = {
+		token = {0 = 3},
+	}
+	testing.expect_value(t, migration_receive(c, 10, 2, .One_RTT, 1, q, c.local_cid[:8]), Connection_Error.None)
+	testing.expect(t, m.paths[1].response_pending && m.paths[1].response == [8]u8{0 = 3})
+}
