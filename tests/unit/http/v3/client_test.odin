@@ -2,6 +2,7 @@ package http3
 
 import "core:crypto/aes"
 import "core:testing"
+import "core:time"
 import "shared:async/quic"
 
 @(test)
@@ -1482,4 +1483,36 @@ h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testin
 	testing.expect_value(t, error_code_or(Error_Code.H3_Id_Error, .Connection, .H3_Frame_Error), Error_Code.H3_Id_Error)
 	testing.expect_value(t, error_code_or(HTTP3_Error.Limit_Exceeded, .Connection, .H3_Frame_Error), Error_Code.H3_Excessive_Load)
 	testing.expect_value(t, error_code_or(HTTP3_Error.Invalid_Input, .None, .H3_Frame_Error), Error_Code.H3_Frame_Error)
+}
+
+// A server that grants no bidirectional stream (initial_max_streams_bidi 0,
+// or credit not yet raised) leaves the client nothing to open (RFC 9000
+// section 4.6): the request is refused at once with .Capacity, without
+// waiting for its deadline, its stream ID is not taken and nothing is queued.
+@(test)
+h3_client_without_stream_credit_refuses_the_request_at_once :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	c.authed = true
+	c.adopted = true
+	c.transport.initialized = true
+	c.transport.role = .Client
+	c.transport.directional_limits = true
+	c.transport.peer_bidi_streams = 0
+	testing.expect_value(t, quic.stream_admission(&c.transport, 0), quic.Connection_Error.Flow_Control)
+	request := Client_Request {
+		method    = "GET",
+		target    = "/",
+		authority = "example.org",
+	}
+	began := client_request_open(c, request, time.time_add(time.now(), time.Hour))
+	reason := string(c.reason_buf[:c.reason_len])
+	testing.expectf(t, !began && c.err == .Capacity && reason == "stream admission", "%v %v %q", began, c.err, reason)
+	testing.expect(t, c.next_bidi == 0 && !c.request_queued && !c.dead)
+
+	for stream in c.streams {
+		testing.expect(t, !stream.used, "a stream slot was taken")
+	}
 }
