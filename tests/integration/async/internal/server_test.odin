@@ -32,33 +32,59 @@ server_send_buffer_of :: proc(socket: net.TCP_Socket) -> (int, bool) {
 	return int(value), true
 }
 
-// A socket server_admit closed, or still open when the call returned it.
-server_socket_open :: proc(socket: net.TCP_Socket) -> bool {
-	return posix.fcntl(posix.FD(socket), .GETFD) >= 0
-}
-
-// One accepted socket, closed by the caller unless server_admit already did.
-server_accepted :: proc(t: ^testing.T) -> (net.TCP_Socket, bool) {
+// One accepted socket and the client end that dialed it, both open. The
+// caller hands the accepted socket to server_admit_closed, which closes the
+// client.
+server_accepted :: proc(t: ^testing.T) -> (accepted, client: net.TCP_Socket, ok: bool) {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
 	if !testing.expectf(t, listen_error == nil, "listen: %v", listen_error) {
-		return {}, false
+		return
 	}
 	defer net.close(listener)
 	endpoint, bound_error := net.bound_endpoint(listener)
 	if !testing.expect_value(t, bound_error, net.Socket_Info_Error.None) {
-		return {}, false
+		return
 	}
-	client, dial_error := net.dial_tcp({net.IP4_Loopback, endpoint.port})
+	dial_error: net.Network_Error
+	client, dial_error = net.dial_tcp({net.IP4_Loopback, endpoint.port})
 	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
-		return {}, false
+		return
 	}
-	defer net.close(client)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accept_error: net.Accept_Error
+	accepted, _, accept_error = net.accept_tcp(listener)
 	if !testing.expect_value(t, accept_error, net.Accept_Error.None) {
-		return {}, false
+		net.close(client)
+		return
 	}
 
-	return accepted, true
+	return accepted, client, true
+}
+
+// Hands the accepted socket to server_admit and reports whether admit closed
+// it. The answer comes from the client end, which reads the end of the stream
+// once the accepted socket is closed. The accepted socket's descriptor number
+// is never probed after admit: once admit closes it, a test running on another
+// thread may get the same number for a socket of its own, and probing or
+// closing that number would read or close the other test's socket. Only when
+// the client sees no end is the descriptor still this test's, and it is
+// closed here.
+server_admit_closed :: proc(s: ^Server, accepted, client: net.TCP_Socket) -> bool {
+	defer net.close(client)
+	server_admit(s, accepted)
+	_ = net.set_option(client, .Receive_Timeout, 2 * time.Second)
+	buffer: [1]u8
+	for {
+		read, error := net.recv_tcp(client, buffer[:])
+		if error == .Interrupted {
+			continue
+		}
+		if (error == nil && read == 0) || error == .Connection_Closed {
+			return true
+		}
+		break
+	}
+	net.close(accepted)
+	return false
 }
 
 // server_admit's connection allocation fails here, so a test can see whether
@@ -143,44 +169,32 @@ server_closes_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	s._config.max_handshakes = 1
 	s._config.tls = Accept_TLS_Config{}
 	s._handshakes = 1
-	past, ok := server_accepted(t)
+	past, past_client, ok := server_accepted(t)
 	if !ok {
 		return
 	}
-	server_admit(s, past)
-	if server_socket_open(past) {
-		net.close(past)
-		testing.expect(t, false, "a handshake past the cap was closed")
-	}
+	testing.expect(t, server_admit_closed(s, past, past_client), "a handshake past the cap was closed")
 	testing.expect_value(t, s._handshakes, 1)
 
 	s._handshakes = 0
-	taken: net.TCP_Socket
-	taken, ok = server_accepted(t)
+	taken, taken_client: net.TCP_Socket
+	taken, taken_client, ok = server_accepted(t)
 	if !ok {
 		return
 	}
 	// No signal: the connection is refused after the slot is reserved, and the
 	// reserve is given back.
-	server_admit(s, taken)
-	if server_socket_open(taken) {
-		net.close(taken)
-		testing.expect(t, false, "a handshake that was not started was closed")
-	}
+	testing.expect(t, server_admit_closed(s, taken, taken_client), "a handshake that was not started was closed")
 	testing.expect_value(t, s._handshakes, 0)
 
 	s._config.tls = {}
 	s._handshakes = 1
-	clear: net.TCP_Socket
-	clear, ok = server_accepted(t)
+	clear, clear_client: net.TCP_Socket
+	clear, clear_client, ok = server_accepted(t)
 	if !ok {
 		return
 	}
-	server_admit(s, clear)
-	if server_socket_open(clear) {
-		net.close(clear)
-		testing.expect(t, false, "cleartext was still refused, for want of a signal")
-	}
+	testing.expect(t, server_admit_closed(s, clear, clear_client), "cleartext was still refused, for want of a signal")
 	testing.expect_value(t, s._handshakes, 1)
 }
 
@@ -224,15 +238,11 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	// allocation, which is how the socket gets closed with no runtime.
 	sync.atomic_store(&s._gauge.bytes, i64(1 << 30))
 	s._config.memory_limit = 0
-	off, ok := server_accepted(t)
+	off, off_client, ok := server_accepted(t)
 	if !ok {
 		return
 	}
-	server_admit(s, off)
-	if server_socket_open(off) {
-		net.close(off)
-		testing.expect(t, false, "the probe closed the socket")
-	}
+	testing.expect(t, server_admit_closed(s, off, off_client), "the probe closed the socket")
 	testing.expect_value(t, probe.allocs, 1)
 	testing.expect(t, !sync.atomic_load(&idle.h1._shutdown), "a zero limit shed an idle connection")
 	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a zero limit shed a connection serving a request")
@@ -241,15 +251,11 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	probe.allocs = 0
 	s._config.memory_limit = 10_000
 	sync.atomic_store(&s._gauge.bytes, i64(9500))
-	shed, ok2 := server_accepted(t)
+	shed, shed_client, ok2 := server_accepted(t)
 	if !ok2 {
 		return
 	}
-	server_admit(s, shed)
-	if server_socket_open(shed) {
-		net.close(shed)
-		testing.expect(t, false, "the probe closed the socket at 95%")
-	}
+	testing.expect(t, server_admit_closed(s, shed, shed_client), "the probe closed the socket at 95%")
 	testing.expect_value(t, probe.allocs, 1)
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 95%")
 	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed")
@@ -261,15 +267,11 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	s._handshakes = 0
 	s._config.tls = Accept_TLS_Config{}
 	sync.atomic_store(&s._gauge.bytes, i64(9800))
-	stopped, ok3 := server_accepted(t)
+	stopped, stopped_client, ok3 := server_accepted(t)
 	if !ok3 {
 		return
 	}
-	server_admit(s, stopped)
-	if server_socket_open(stopped) {
-		net.close(stopped)
-		testing.expect(t, false, "a socket past 98% was closed")
-	}
+	testing.expect(t, server_admit_closed(s, stopped, stopped_client), "a socket past 98% was closed")
 	testing.expect_value(t, probe.allocs, 0)
 	testing.expect_value(t, s._handshakes, 0)
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 98%")
