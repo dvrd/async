@@ -478,7 +478,10 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !stream_quiescent(s) {
 		return .Pending
 	}
-	s._phase = .Closed
+	// A Stream that failed keeps its failure for the calls after the close.
+	if s._phase != .Failed {
+		s._phase = .Closed
+	}
 
 	if b.aborted && deadline_expired(s._runtime, deadline) {
 		return .Deadline_Exceeded
