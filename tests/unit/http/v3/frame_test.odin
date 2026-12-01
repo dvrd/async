@@ -834,3 +834,22 @@ max_push_id_receive_test :: proc(ends: ^Endpoint_Streams, value: u64) -> Error {
 
 	return error
 }
+
+// A response stream that carries SETTINGS is H3_FRAME_UNEXPECTED whatever
+// its payload: the type is admitted before the payload is validated.
+@(test)
+h3_client_response_settings_frame_is_unexpected_before_its_payload :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	c.request.method = "GET"
+	s := &c.streams[0]
+	s.used = true
+	s.message.class = .Request
+	// A SETTINGS frame whose payload names one identifier twice.
+	s.n = copy(s.buf[:], []u8{0x04, 0x04, 0x01, 0x01, 0x01, 0x02})
+	client_parse_response(c, s)
+	testing.expect(t, c.dead)
+	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "control error")
+}

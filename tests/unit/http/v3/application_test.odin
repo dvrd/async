@@ -2089,3 +2089,20 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.releases[0], 1)
 	testing.expectf(t, probe.calls[1] > 0 || probe.releases[1] == 0, "request b: on_request %d, on_request_release %d", probe.calls[1], probe.releases[1])
 }
+
+// SETTINGS on a request stream is H3_FRAME_UNEXPECTED, even when its payload
+// is malformed: the type is admitted before the payload is validated.
+@(test)
+h3_request_stream_settings_frame_is_unexpected_before_its_payload :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	slot.contig = copy(slot.buf, []u8{0x04, 0x04, 0x01, 0x01, 0x01, 0x02})
+	testing.expect(t, !live_request_frames(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Unexpected"), "closed for %q", s.reason)
+	live_release(s, slot)
+}

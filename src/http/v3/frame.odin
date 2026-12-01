@@ -1032,6 +1032,21 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			continue
 		}
 
+		// The type is admitted before its payload is read: a frame this
+		// stream may not carry is H3_FRAME_UNEXPECTED whatever it holds
+		// (SETTINGS or GOAWAY on a request stream, RFC 9114 section 7.2).
+		probe := stream.message
+
+		if e, e_scope := stream_frame(&probe, .Server, kind); e != nil {
+			if e_scope == .Stream {
+				client_message_error(c, stream, "response sequence")
+				return
+			}
+
+			client_control_failure(c, e, e_scope)
+			return
+		}
+
 		frame, consumed, decoded, _ := frame_decode(stream.buf[stream.parsed:stream.n], 16 * 1024)
 
 		if decoded == .Need_Input {

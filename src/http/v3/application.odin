@@ -647,6 +647,16 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				slot.frame_active = length > 0
 				continue
 			}
+
+			// The type is admitted before its payload is read: a frame this
+			// stream may not carry is H3_FRAME_UNEXPECTED whatever it holds
+			// (SETTINGS or GOAWAY on a request stream, RFC 9114 section 7.2).
+			probe := slot.msg
+
+			if e, e_scope := stream_frame(&probe, .Client, kind); e != nil {
+				die_h3(s, "request sequence", e, e_scope)
+				return false
+			}
 		}
 
 		if slot.extended {
