@@ -503,6 +503,12 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 			.Header_Oversized,
 		},
 		{
+			// Octets before the request line that are not empty lines.
+			"\x00\x00GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Invalid_Header,
+		},
+		{
 			// Exactly max_head_bytes of a request line that does not end: its target
 			// is longer than the server parses (RFC 9112 section 3).
 			"GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -526,6 +532,39 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 		testing.expect_value(t, f.requests, 0)
 		testing.expect_value(t, f.failure, test.failure)
 	}
+}
+
+// A head with more fields than max_headers is refused with 431 and close; the
+// handler never sees it, and h1_server_failure says a bound was reached.
+@(test)
+h1_server_answers_431_past_max_headers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length = 200, 0
+	f.config = {max_headers = 4}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\n\r\n")
+		buffer: [256]u8
+		testing.expect_value(
+			t,
+			read_to_end(client, buffer[:]),
+			"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		)
+	})
+	testing.expect_value(t, f.requests, 0)
+	testing.expect_value(t, f.ended, .Capacity)
+
+	// Exactly max_headers fields are served.
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	g.status, g.length, g.body = 200, -2, "ok"
+	g.config = {max_headers = 4}
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+	})
+	testing.expect_value(t, g.requests, 1)
 }
 
 // A client that ends its side inside a request body, declared or chunked: the
