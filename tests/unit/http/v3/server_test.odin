@@ -588,3 +588,17 @@ h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.bytes_out, 0)
 	}
 }
+
+// Only servers push: a push stream a client opens on the live server closes
+// the connection with H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2.2).
+@(test)
+h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	slot := live_in_stream(s, 2)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	slot.contig = copy(slot.buf, []u8{u8(STREAM_PUSH), 0x00})
+	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Stream_Creation_Error"), "closed for %q", s.reason)
+}

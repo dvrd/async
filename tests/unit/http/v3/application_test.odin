@@ -775,6 +775,36 @@ h3_peer_stop_sending_on_a_local_critical_stream_is_a_connection_error :: proc(t:
 	}
 }
 
+// The client admits only the streams a server may open: a server-initiated
+// bidirectional stream is H3_STREAM_CREATION_ERROR (RFC 9114 section 6.1),
+// and a push stream, for which this client never granted a push ID, is
+// H3_ID_ERROR (section 6.2.2). Each closes the connection.
+@(test)
+h3_client_refuses_server_bidirectional_and_push_streams :: proc(t: ^testing.T) {
+	c := new(Client)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	c.transport.initialized = true
+	c.transport.bufs[0] = {
+		used     = true,
+		id       = 1,
+		recv_fin = true,
+	}
+	testing.expect(t, !client_application_receive(c) && c.dead)
+	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "server bidirectional stream")
+	qpack_transport_destroy(&c.qpack)
+	free(c)
+
+	c = new(Client)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	stream := client_stream(c, 3)
+	assert(stream != nil)
+	stream.n = copy(stream.buf[:], []u8{u8(STREAM_PUSH), 0x00})
+	testing.expect(t, !client_application_uni(c, stream) && c.dead)
+	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "push without grant")
+	qpack_transport_destroy(&c.qpack)
+	free(c)
+}
+
 // A control, QPACK encoder or QPACK decoder stream the server ends with FIN
 // fails the client's connection as H3_CLOSED_CRITICAL_STREAM (RFC 9114
 // section 6.2.1, RFC 9204 section 4.2); a reserved (grease) stream that ends
@@ -2765,4 +2795,33 @@ h3_request_stream_goaway_and_max_push_id_are_unexpected :: proc(t: ^testing.T) {
 			bench_close(b, slot)
 		}
 	}
+}
+
+// A request stream the client opens after the server began its graceful
+// shutdown is turned away with H3_REQUEST_REJECTED in both directions (RFC
+// 9114 section 5.2): the handler never sees it and the connection lives on.
+@(test)
+h3_request_after_shutdown_began_is_rejected :: proc(t: ^testing.T) {
+	head := []Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+	}
+	b := bench_open()
+	b.s.draining = true
+	b.s.transport.initialized = true
+	b.s.transport.bufs[0] = {
+		used = true,
+		id   = 0,
+	}
+	wire := bench_wire(b, {{type = FRAME_HEADERS, fields = head}})
+	defer delete(wire)
+	slot := bench_feed(b, 0, wire[:], len(wire))
+	testing.expectf(t, !b.s.dead, "closed for %q", b.s.reason)
+	testing.expect(t, !slot.dispatched && slot.discard && slot.released)
+	record := b.s.transport.bufs[0]
+	testing.expectf(t, record.reset && record.reset_error == u64(Error_Code.H3_Request_Rejected), "reset %v code %x", record.reset, record.reset_error)
+	testing.expectf(t, record.want_stop && record.stop_error == u64(Error_Code.H3_Request_Rejected), "stop %v code %x", record.want_stop, record.stop_error)
+	bench_close(b, slot)
 }

@@ -706,6 +706,24 @@ h3_response_trailers_with_and_without_data_preserve_final_headers :: proc(t: ^te
 	}
 }
 
+// This client never sends MAX_PUSH_ID, so a PUSH_PROMISE on a response
+// stream names a push ID above its limit: H3_ID_ERROR, a connection error
+// (RFC 9114 section 7.2.5).
+@(test)
+h3_client_response_push_promise_closes_the_connection :: proc(t: ^testing.T) {
+	client := new(Client)
+	defer free(client)
+	assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+	defer qpack_transport_destroy(&client.qpack)
+	stream := &client.streams[0]
+	stream.used = true
+	stream.n = trailer_test_frame(client, stream.buf[:], []Field{{":status", "200", false}}, .Response)
+	stream.n += copy(stream.buf[stream.n:], []u8{u8(FRAME_PUSH_PROMISE), 0x02, 0x00, 0x00})
+	client_parse_response(client, stream)
+	testing.expect(t, client.dead && client.err == .Protocol)
+	testing.expect_value(t, string(client.reason_buf[:client.reason_len]), "push promise")
+}
+
 // A response whose content is longer or shorter than its Content-Length is
 // malformed (RFC 9114 section 4.1.2): the exchange fails with a protocol
 // error, and the connection lives on for the next one.
