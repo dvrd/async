@@ -1114,3 +1114,28 @@ tls12_finished_framing_and_authentication :: proc(t: ^testing.T) {
 	testing.expect_value(t, small, .Destination_Undersized)
 	testing.expect_value(t, message, unchanged)
 }
+
+// insecure_skip_verify skips the chain on TLS 1.2 as on TLS 1.3, and the
+// ServerKeyExchange signature is still verified with the leaf's key.
+@(test)
+tls12_auth_insecure_skip_verify_skips_the_chain_only :: proc(t: ^testing.T) {
+	groups, schemes := tls12_auth_test_offers()
+	f := tls12_auth_test_fixture(0)
+	defer tls12_auth_test_destroy(&f)
+	// No root and another name: only skipping the chain lets it through.
+	strict := Config {
+		server_name = "other.test",
+	}
+	insecure := Config {
+		server_name          = "other.test",
+		insecure_skip_verify = true,
+	}
+	_, refused := tls12_authenticate_server_key_exchange(&f.certs, f.ske, strict, f.client, f.server, f.cipher, groups[:], schemes[:], f.now)
+	testing.expect(t, refused != nil)
+	_, skipped := tls12_authenticate_server_key_exchange(&f.certs, f.ske, insecure, f.client, f.server, f.cipher, groups[:], schemes[:], f.now)
+	testing.expect_value(t, skipped, nil)
+
+	f.ske[len(f.ske) - 1] ~= 0x01
+	_, forged := tls12_authenticate_server_key_exchange(&f.certs, f.ske, insecure, f.client, f.server, f.cipher, groups[:], schemes[:], f.now)
+	testing.expect_value(t, forged, Error(Authentication_Error.Invalid_Signature))
+}

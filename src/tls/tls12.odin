@@ -1336,7 +1336,8 @@ tls12_verify_server_key_exchange :: proc(
 }
 
 // Atomic native-policy entrypoint: first authenticate the complete leaf-first
-// chain/name/time/usage, then bind the exact SKE to the selected key/cipher.
+// chain/name/time/usage (unless config.insecure_skip_verify), then bind the
+// exact SKE to the selected key/cipher.
 // Roots, certificates, message and offer slices must remain stable/immutable
 // throughout. Caller retains certificate/message ownership on every path.
 @(private)
@@ -1351,8 +1352,12 @@ tls12_authenticate_server_key_exchange :: proc(
 	now: time.Time,
 	allocator := context.allocator,
 ) -> (TLS12_Server_Key_Exchange, Error) {
-	if cause := engine_verify_server_certificates(certs, config.server_name, config.root_cas, now, allocator); cause != nil {
-		return {}, cause
+	// insecure_skip_verify skips the chain as in TLS 1.3; the
+	// ServerKeyExchange signature is still checked with the leaf's key.
+	if !config.insecure_skip_verify {
+		if cause := engine_verify_server_certificates(certs, config.server_name, config.root_cas, now, allocator); cause != nil {
+			return {}, cause
+		}
 	}
 	return tls12_verify_server_key_exchange(certs, message, client_random, server_random, cipher_suite, offered_groups, offered_schemes)
 }
