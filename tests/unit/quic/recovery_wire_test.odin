@@ -121,3 +121,15 @@ emit_in_flight_anchors_the_loss_detection_timer :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && n == 1200)
 	testing.expect(t, h.m.has_timer_anchor && h.m.timer_anchor == 50 && h.m.clock == 50)
 }
+
+// A unidirectional stream this endpoint opened has no receive side, so a
+// RESET_STREAM for it is refused even once the stream holds a slot.
+@(test)
+receive_reset_refuses_a_send_only_stream :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	slot := alloc_stream(&h.m)
+	h.m.streams[slot].id = 2
+	testing.expect_value(t, recovery_stream_receive_reset(&h.m, 2, 0), Recovery_Error.Protocol)
+	testing.expect(t, h.m.streams[slot].recv != .Reset_Recvd)
+}

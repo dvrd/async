@@ -885,6 +885,11 @@ recovery_stream_receive_reset :: proc(m: ^Recovery, id, final_size: u64) -> Reco
 	if m == nil || !m.initialized {
 		return .Invalid_Input
 	}
+	// A unidirectional stream this endpoint opened has no receive side
+	// (RFC 9000 section 19.4).
+	if id % 2 == u64(m.role) && id & 2 != 0 {
+		return .Protocol
+	}
 	slot := find_stream(m, id)
 	if slot < 0 {
 		if e := recovery_stream_receive_admit(m, id, final_size, 0, 0, 0, false); e != .None {

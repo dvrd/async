@@ -264,3 +264,42 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	pool_reset(c)
 	testing.expect(t, p.held[.Send] == 0 && p.held[.Recv] == 0)
 }
+
+// Data past a known final size, or a changed final size, closes the
+// connection with FINAL_SIZE_ERROR (RFC 9000 section 4.5); STREAM on a stream
+// this endpoint only sends on, with STREAM_STATE_ERROR (section 19.8).
+@(test)
+receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
+	data := [5]u8{1, 2, 3, 4, 5}
+	for reset in ([2]bool{false, true}) {
+		c := new(Connection)
+		defer free(c)
+		cid_fixture(c)
+		pool_inline(c)
+		c.recv_streams = {4, 4}
+		b, _, e := peer_record(c, 1)
+		testing.expect_value(t, e, Connection_Error.None)
+		b.recv_fin = !reset
+		b.recv_reset = reset
+		b.recv_final = 3
+		testing.expect_value(t, receive_stream(c, {stream_id = 1, stream_data = data[:]}), Connection_Error.Protocol)
+		testing.expect_value(t, c.phase, Connection_Phase.Failed)
+		testing.expect_value(t, c.fail_code, u64(0x6))
+	}
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	pool_inline(c)
+	// The fixture is a client: 2 is its own unidirectional stream.
+	_, oe := open_local(c, 2)
+	testing.expect_value(t, oe, Connection_Error.None)
+	testing.expect_value(t, receive_stream(c, {stream_id = 2, stream_data = data[:]}), Connection_Error.Protocol)
+	testing.expect_value(t, c.fail_code, u64(0x5))
+	// A stream of this endpoint it has not opened yet.
+	d := new(Connection)
+	defer free(d)
+	cid_fixture(d)
+	pool_inline(d)
+	testing.expect_value(t, receive_stream(d, {stream_id = 4, stream_data = data[:]}), Connection_Error.Protocol)
+	testing.expect_value(t, d.fail_code, u64(0x5))
+}

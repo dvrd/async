@@ -1185,7 +1185,8 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: C
 		return nil, true, .None
 	}
 	if id % 2 == u64(c.role) {
-		c.reason = "frame for an unopened local stream"
+		// STREAM_STATE_ERROR (RFC 9000 sections 19.4, 19.8).
+		fail(c, "frame for an unopened local stream", 0x5)
 		return nil, false, .Protocol
 	}
 	if index >= c.recv_streams[id >> 1 & 1] {
@@ -1643,6 +1644,16 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 			if c.reason == "" {
 				c.reason = "receive stream"
 			}
+			if c.phase != .Failed && e != .Discarded {
+				code: u64 = 0xa
+				#partial switch e {
+				case .Flow_Control:
+					code = 0x3
+				case .Capacity, .Allocation:
+					code = 0x1
+				}
+				fail(c, c.reason, code)
+			}
 			return e
 		}
 	}
@@ -1655,32 +1666,12 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 	}
 	for ci in 0 ..< parsed.credit_n {
 		credit := parsed.credits[ci]
-		if b := find_buf(c, credit.id); b != nil {
-			if !send_direction(c, b.id) {
-				c.reason = "MAX_STREAM_DATA direction existing"
-				return .Protocol
-			}
-			b.send_limit = max(b.send_limit, credit.value)
-		} else {
-			// Stale for a closed stream. Credit for a peer-initiated stream not
-			// seen yet waits in a record.
-			if !stream_closed(c, credit.id) {
-				if !send_direction(c, credit.id) {
-					c.reason = "MAX_STREAM_DATA direction new"
-					return .Protocol
-				}
-				// Credit for a stream this endpoint has not opened is a
-				// STREAM_STATE_ERROR (RFC 9000 section 19.10).
-				if credit.id & 1 == (0 if c.role == .Client else 1) {
-					c.reason = "MAX_STREAM_DATA for unopened stream"
-					return .Protocol
-				}
-				new_buf := new_record(c, credit.id)
-				if new_buf == nil {
-					return .Capacity
-				}
-				new_buf.send_limit = credit.value
-			}
+		buf, closed, err := sending_record(c, credit.id, false)
+		if err != .None {
+			return err
+		}
+		if !closed {
+			buf.send_limit = max(buf.send_limit, credit.value)
 		}
 	}
 	if parsed.max_streams_bidi {
@@ -1693,6 +1684,9 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 		f := parsed.cryptos[fi]
 		if level == .One_RTT {
 			if e := post_handshake_received(c, f.off, f.data); e != .None {
+				// CRYPTO_BUFFER_EXCEEDED, or PROTOCOL_VIOLATION for bytes that
+				// change ones already received (RFC 9000 section 7.5).
+				fail(c, "post-handshake crypto", 0xd if e == .Capacity else 0xa)
 				return e
 			}
 		} else {
@@ -1705,6 +1699,11 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 
 	for ri in 0 ..< parsed.reset_n {
 		f := parsed.resets[ri]
+		// A stream this endpoint only sends on has no receive side to reset.
+		if f.id % 2 == u64(c.role) && f.id & 2 != 0 {
+			fail(c, "RESET_STREAM for a send-only stream", 0x5)
+			return .Protocol
+		}
 		buf, closed, err := peer_record(c, f.id)
 		if err != .None {
 			// peer_record failed the connection with its own code already.
@@ -1714,7 +1713,17 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 			return err
 		}
 		if !closed {
+			if buf.recv_fin && f.final != buf.recv_final {
+				fail(c, "RESET_STREAM final size", 0x6)
+				return .Protocol
+			}
 			if e := recovery_stream_receive_reset(&c.model, f.id, f.final); e != .None {
+				// A final size beyond the stream's credit is a flow control
+				// error; one below the bytes received, or a changed one, is a
+				// final size error (RFC 9000 section 4.5).
+				credit := buf.recv_credit if buf.recv_credit != 0 else c.model.max_stream_data_recv
+				code: u64 = 0x3 if e == .Flow_Control || f.final > credit else 0x6
+				fail(c, "RESET_STREAM", code)
 				return map_recovery(e)
 			}
 			buf.recv_reset = true
@@ -1727,27 +1736,28 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 	}
 	for si in 0 ..< parsed.stop_n {
 		f := parsed.stops[si]
-		if stream_closed(c, f.id) {
+		// STOP_SENDING implicitly opens a bidirectional stream of the peer
+		// (RFC 9000 section 3.2).
+		buf, closed, err := sending_record(c, f.id, true)
+		if err != .None {
+			return err
+		}
+		if closed {
 			continue
 		}
-		if !send_direction(c, f.id) || find_buf(c, f.id) == nil {
-			c.reason = "STOP_SENDING direction"
-			return .Protocol
+		buf.stop = true
+		buf.received_stop_error = f.error
+		if !buf.reset {
+			buf.reset_error = f.error
 		}
-		if buf := find_buf(c, f.id); buf != nil {
-			buf.stop = true
-			buf.received_stop_error = f.error
-			if !buf.reset {
-				buf.reset_error = f.error
-			}
-			buf.reset = true
-			buf.reset_final = buf.send_base + u64(buf.n)
-			_ = recovery_stream_send_reset(&c.model, buf.id, buf.reset_final)
-		}
+		buf.reset = true
+		buf.reset_final = buf.send_base + u64(buf.n)
+		_ = recovery_stream_send_reset(&c.model, buf.id, buf.reset_final)
 	}
 	if parsed.handshake_done {
 		if c.role != .Client {
-			c.reason = "HANDSHAKE_DONE direction"
+			// PROTOCOL_VIOLATION (RFC 9000 section 19.20).
+			fail(c, "HANDSHAKE_DONE direction")
 			return .Protocol
 		}
 		// The peer has authenticated the entire client flight. Stop pending
@@ -1766,6 +1776,36 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 	}
 	reap(c)
 	return .None
+}
+
+// The record of the sending part a MAX_STREAM_DATA or STOP_SENDING frame
+// names. A frame for a bidirectional stream of the peer not seen yet opens it,
+// as a STREAM frame would, within the advertised limit (RFC 9000 sections 3.2,
+// 19.5, 19.10). A frame for a stream with no sending part here, or for a
+// stream of this endpoint not yet opened, fails the connection with
+// STREAM_STATE_ERROR. closed means the frame is stale.
+@(private)
+sending_record :: proc(c: ^Connection, id: u64, stop: bool) -> (buf: ^Buf, closed: bool, err: Connection_Error) {
+	local := id % 2 == u64(c.role)
+	if id >= u64(1) << 62 || !local && id & 2 != 0 {
+		fail(c, "STOP_SENDING for a receive-only stream" if stop else "MAX_STREAM_DATA for a receive-only stream", 0x5)
+		return nil, false, .Protocol
+	}
+	if buf = find_buf(c, id); buf != nil {
+		return buf, false, .None
+	}
+	if stream_closed(c, id) {
+		return nil, true, .None
+	}
+	if local {
+		fail(c, "STOP_SENDING for unopened stream" if stop else "MAX_STREAM_DATA for unopened stream", 0x5)
+		return nil, false, .Protocol
+	}
+	buf, closed, err = peer_record(c, id)
+	if err != .None && c.phase != .Failed {
+		fail(c, "STOP_SENDING stream" if stop else "MAX_STREAM_DATA stream", 0x1 if err == .Capacity else 0xa)
+	}
+	return
 }
 
 @(private)

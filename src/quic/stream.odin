@@ -206,6 +206,11 @@ compact_send :: proc(c: ^Connection, b: ^Buf) {
 
 @(private)
 receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
+	// A stream this endpoint only sends on (RFC 9000 section 19.8).
+	if p.stream_id % 2 == u64(c.role) && p.stream_id & 2 != 0 {
+		fail(c, "STREAM on a send-only stream", 0x5)
+		return .Protocol
+	}
 	b, closed, e := peer_record(c, p.stream_id)
 	if e != .None || closed {
 		return e
@@ -214,13 +219,17 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 	if end < p.stream_off {
 		return .Protocol
 	}
+	// Data past a known final size, or a different final size, is a
+	// FINAL_SIZE_ERROR (RFC 9000 section 4.5).
 	if b.recv_reset {
 		if end > b.recv_final || p.fin && end != b.recv_final {
+			fail(c, "final size", 0x6)
 			return .Protocol
 		}
 		return .None
 	}
 	if b.recv_fin && (end > b.recv_final || p.fin && end != b.recv_final) {
+		fail(c, "final size", 0x6)
 		return .Protocol
 	}
 	window := u64(c.streams.window[.Recv])
@@ -276,6 +285,10 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 				win_clear(c, b, .Recv)
 			}
 			c.reason = "stream receive accounting"
+			if e == .Protocol && p.fin {
+				// A FIN below bytes already received.
+				fail(c, "final size", 0x6)
+			}
 			return map_recovery(e)
 		}
 	}

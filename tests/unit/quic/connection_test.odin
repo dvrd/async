@@ -59,6 +59,147 @@ max_stream_data_for_unopened_local_stream_is_an_error :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, apply_parsed(&c, .One_RTT, p), Connection_Error.Protocol)
 	testing.expect_value(t, c.reason, "MAX_STREAM_DATA for unopened stream")
+	testing.expect_value(t, c.phase, Connection_Phase.Failed)
+	testing.expect_value(t, c.fail_code, u64(0x5))
+}
+
+// MAX_STREAM_DATA for a bidirectional stream of the peer not seen yet opens
+// it exactly as a STREAM frame would (RFC 9000 section 19.10): every lower
+// stream of its kind with it, within the advertised limit, and once closed it
+// stays closed.
+@(test)
+max_stream_data_opens_a_peer_stream_as_stream_would :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.recv_streams = {2, 2}
+	// The fixture is a client: the server's bidirectional streams are 1, 5, 9.
+	p: Parsed
+	p.credit_n = 1
+	p.credits[0] = {id = 1, value = 100}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, c.opened[1], u64(1))
+	p.credits[0] = {id = 5, value = 200}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, c.opened[1], u64(2))
+	records := 0
+	for b in c.bufs {
+		if b.used {
+			records += 1
+		}
+	}
+	testing.expect_value(t, records, 2)
+	// A STREAM frame for 5 now finds the record the credit opened.
+	buf, closed, err := peer_record(c, 5)
+	testing.expect(t, buf != nil && !closed && err == .None)
+	testing.expect_value(t, buf.send_limit, u64(200))
+	records = 0
+	for b in c.bufs {
+		if b.used {
+			records += 1
+		}
+	}
+	testing.expect_value(t, records, 2)
+	// Released, the stream is closed: a late frame for it opens nothing.
+	buf^ = {}
+	testing.expect(t, stream_closed(c, 5))
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, find_buf(c, 5) == nil)
+	// Credit past the limit is STREAM_LIMIT_ERROR, and opens nothing.
+	p.credits[0] = {id = 9, value = 100}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Flow_Control)
+	testing.expect_value(t, c.fail_code, u64(0x4))
+	testing.expect(t, find_buf(c, 9) == nil)
+
+	// A unidirectional stream of the peer has no sending part here.
+	uni := new(Connection)
+	defer free(uni)
+	cid_fixture(uni)
+	uni.recv_streams = {2, 2}
+	p.credits[0] = {id = 3, value = 100}
+	testing.expect_value(t, apply_parsed(uni, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, uni.fail_code, u64(0x5))
+	testing.expect(t, find_buf(uni, 3) == nil)
+}
+
+// STOP_SENDING for a bidirectional stream of the peer not seen yet opens it
+// and resets its sending part (RFC 9000 sections 3.2 and 19.5). For a stream
+// with no sending part here, or one of this endpoint's not opened yet, it is
+// STREAM_STATE_ERROR.
+@(test)
+stop_sending_opens_a_peer_bidirectional_stream :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.recv_streams = {2, 2}
+	p: Parsed
+	p.stop_n = 1
+	p.stops[0] = {id = 1, error = 7}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed)
+	buf := find_buf(c, 1)
+	testing.expect(t, buf != nil)
+	if buf != nil {
+		testing.expect(t, buf.stop && buf.reset)
+		testing.expect_value(t, buf.received_stop_error, u64(7))
+		testing.expect_value(t, buf.reset_error, u64(7))
+	}
+	testing.expect_value(t, c.opened[1], u64(1))
+
+	cases := [?]struct {
+		id:   u64,
+		code: u64,
+	}{
+		{3, 0x5}, // the peer's unidirectional stream: receive-only here
+		{0, 0x5}, // this endpoint's bidirectional stream, not opened
+		{9, 0x4}, // past the limit
+	}
+	for k in cases {
+		d := new(Connection)
+		defer free(d)
+		cid_fixture(d)
+		d.recv_streams = {2, 2}
+		p.stops[0] = {id = k.id}
+		testing.expect(t, apply_parsed(d, .One_RTT, p) != .None)
+		testing.expect_value(t, d.phase, Connection_Phase.Failed)
+		testing.expect_value(t, d.fail_code, k.code)
+	}
+}
+
+// RESET_STREAM for a unidirectional stream this endpoint opened, which has no
+// receive side, is STREAM_STATE_ERROR (RFC 9000 section 19.4).
+@(test)
+reset_stream_on_a_send_only_stream_is_a_state_error :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.recv_streams = {2, 2}
+	// The fixture is a client: 2 is its first unidirectional stream.
+	_, oe := open_local(c, 2)
+	testing.expect_value(t, oe, Connection_Error.None)
+	p: Parsed
+	p.reset_n = 1
+	p.resets[0] = {id = 2, final = 0}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, c.phase, Connection_Phase.Failed)
+	testing.expect_value(t, c.fail_code, u64(0x5))
+	buf := find_buf(c, 2)
+	testing.expect(t, buf != nil && !buf.recv_reset)
+}
+
+// HANDSHAKE_DONE from a client is a PROTOCOL_VIOLATION that closes the
+// connection (RFC 9000 section 19.20).
+@(test)
+handshake_done_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.role = .Server
+	p: Parsed
+	p.handshake_done = true
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, c.phase, Connection_Phase.Failed)
+	testing.expect_value(t, c.fail_code, u64(0xa))
 }
 
 // Bytes past the stream credit this endpoint granted are a flow control
