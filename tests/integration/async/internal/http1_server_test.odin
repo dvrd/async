@@ -37,6 +37,8 @@ Fixture :: struct {
 	upgrade:     bool,
 	// Hold every request (.Waiting) until the connection ends it.
 	hold:        bool,
+	// Keep the worker this long in the first request's handler.
+	slow_first:  time.Duration,
 	// Answer after a Deferred completes (h1_request_defer).
 	defer_it:    bool,
 	// Answer 200 with stream_total body bytes, produced as the exchange has
@@ -114,6 +116,10 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.hold {
 		sync.atomic_store(&f.holding, true)
 		return .Waiting
+	}
+	if f.slow_first > 0 && f.requests == 1 {
+		time.sleep(f.slow_first)
+		f.slow_first = 0
 	}
 	if f.stream_total > 0 {
 		if !f.streaming {
@@ -370,6 +376,42 @@ h1_server_frames_length_and_keeps_alive :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.paths[1], "/two?x")
 	testing.expect_value(t, f.stats.requests, u64(2))
 	testing.expect_value(t, f.failure, nil)
+}
+
+// Two pipelined requests arrive together and the first handler takes longer
+// than head_timeout and idle_timeout. The second request's bytes were
+// buffered all along, but its head and idle deadlines start when it is taken
+// up, so it is served rather than answered 408: whole, or with the rest of
+// its head sent once the first response arrived.
+@(test)
+h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for partial in ([]bool{false, true}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body = 200, -2, "hello"
+		f.slow_first = 300 * time.Millisecond
+		f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = 100 * time.Millisecond}
+		run := proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n")
+			response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+			expect_bytes(t, client, response)
+			expect_bytes(t, client, response)
+		}
+		if partial {
+			run = proc(t: ^testing.T, client: net.TCP_Socket) {
+				send_all(client, "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\n")
+				response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+				expect_bytes(t, client, response)
+				send_all(client, "Host: a\r\n\r\n")
+				expect_bytes(t, client, response)
+			}
+		}
+		with_server(t, f, run)
+		testing.expectf(t, f.requests == 2, "partial %v: %d requests", partial, f.requests)
+		testing.expect_value(t, f.paths[1], "/two")
+		testing.expect_value(t, f.stats.requests, u64(2))
+	}
 }
 
 // Unknown length on HTTP/1.1 is chunked; HEAD and 204 and 304 carry no body.
