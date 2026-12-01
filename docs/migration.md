@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/2 `request_authority` gives the Host when a request has no :authority
+
+An HTTP/2 request may name its authority with a Host field instead of `:authority` (RFC 9113 section 8.3.1, a translated request). The engine accepted it and checked the Host as the authority, but the server copied only `:authority`, so `request_authority` (and `H2_Request.authority`) was `""` for such a request while HTTP/1.1 gave the Host. It now gives the Host's value; with both present `:authority` stays, as before (the engine refuses a Host that differs from it). The Host field is still among the request's headers. **Hosts check:** a handler that routed by `request_authority` now sees the virtual host of such requests over HTTP/2; nothing to change.
+
 ### Host names take '_' and '~'; ports above 65535 are refused everywhere
 
 `http.url_hostname_valid`, which checks an HTTP/1.1 Host field, an absolute-form target and a client URL, refused `_` and `~` in a label, so `Host: _dmarc.example` or `http://my_host/` was answered 400 or refused with `.Invalid_URL`, though RFC 3986 reg-name allows both and Go and Envoy accept them. Labels now take them; a label that starts or ends with `-`, an empty Host and an IPv6 zone ID stay refused. `http.field_authority_parse`, behind HTTP/2's and HTTP/3's `:authority` and Host checks, did not bound the port: `a:65536` reached the handler there while HTTP/1.1 answered 400. A port above 65535, leading zeros or not, now makes the request malformed (PROTOCOL_ERROR, H3_MESSAGE_ERROR). **Hosts check:** a handler that refused `_` itself may now see such hosts; nothing else changes.

@@ -275,6 +275,8 @@ H2_Request :: struct {
 	// answers 501 (Not Implemented, RFC 9110 section 15.6.2) with h2_respond
 	// rather than h2_tunnel_accept. A handler that answers with an exchange
 	// initialises it with .HEAD when method is "HEAD" and .GET otherwise.
+	// authority is :authority, or the Host field's value when the request
+	// named its authority with Host alone (RFC 9113 section 8.3.1).
 	method:         string,
 	scheme:         string,
 	authority:      string,
@@ -2981,9 +2983,21 @@ request_cookies_join :: proc(storage: []u8, at: ^int, fields: []$T) -> string {
 
 // Copies the pseudo-headers and regular fields of a request into one block.
 // Its cookie fields become one, at the place of the first (RFC 9113 section
-// 8.2.3).
+// 8.2.3). A request without :authority that carries Host, as a translated
+// request may (RFC 9113 section 8.3.1), takes its authority from Host, which
+// the engine has already validated as one: request_authority then gives what
+// HTTP/1.1 gives for the same request.
 @(private)
 h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool {
+	summary := summary
+	if len(summary.authority) == 0 {
+		for field in summary.fields {
+			if field.name == "host" {
+				summary.authority = field.value
+				break
+			}
+		}
+	}
 	count, bytes := 0, 0
 	for field in summary.fields {
 		if len(field.name) == 0 || field.name[0] == ':' || field.name == "cookie" {

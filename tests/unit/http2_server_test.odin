@@ -1164,6 +1164,55 @@ h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
 	}
 }
 
+// A request may carry Host instead of :authority (RFC 9113 section 8.3.1);
+// the engine accepts it, and the copy takes the authority from it so that
+// request_authority gives the Host as HTTP/1.1 does. With :authority present
+// (the engine has checked that a Host equals it) :authority stays, and the
+// Host field is kept among the headers either way. The :path is kept as it
+// came, never normalised (RFC 9113 section 8.3.1).
+@(test)
+h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":path", "//foo/../bar", false},
+		{"host", "example.org:8443", false},
+	}
+	st: H2_Server_Stream
+	st.request.allocator = context.allocator
+	summary := http2.Header_Summary{fields = fields, method = "GET", scheme = "https", path = "//foo/../bar"}
+	testing.expect(t, h2_server_copy_request(&st, summary), "copied")
+	defer {
+		delete(st.storage)
+		delete(st.request.headers)
+	}
+	testing.expect_value(t, st.request.authority, "example.org:8443")
+	testing.expect_value(t, st.request.path, "//foo/../bar")
+	testing.expect_value(t, len(st.request.headers), 1)
+	if len(st.request.headers) == 1 {
+		testing.expect_value(t, st.request.headers[0], http.Header{"host", "example.org:8443"})
+	}
+
+	both: H2_Server_Stream
+	both.request.allocator = context.allocator
+	summary.authority = "example.org:8443"
+	testing.expect(t, h2_server_copy_request(&both, summary), "copied")
+	defer {
+		delete(both.storage)
+		delete(both.request.headers)
+	}
+	testing.expect_value(t, both.request.authority, "example.org:8443")
+
+	none: H2_Server_Stream
+	none.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&none, {fields = fields[:3], method = "GET", scheme = "https", path = "/"}), "copied")
+	defer {
+		delete(none.storage)
+		delete(none.request.headers)
+	}
+	testing.expect_value(t, none.request.authority, "")
+}
+
 // expect: 100-continue asks for a 100 (Continue), its value compared without
 // case (RFC 9110 section 10.1.1); any other expectation, or none, does not.
 @(test)

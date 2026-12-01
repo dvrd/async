@@ -65,6 +65,9 @@ H2E_Route :: enum {
 	Events,
 	// A long poll: H2E_App.quiet of silence before the head, then one event.
 	Poll,
+	// Records the request's authority and path as the handler saw them, and
+	// answers 204.
+	Authority,
 }
 
 // What /events and /poll do with h2_response_deadline before they answer.
@@ -160,6 +163,11 @@ H2E_App :: struct {
 	udp_protocol_n: int,
 	udp_method:     [16]u8,
 	udp_method_n:   int,
+	// /authority: the request's authority and path as the handler saw them.
+	authority:      [64]u8,
+	authority_n:    int,
+	authority_path:   [64]u8,
+	authority_path_n: int,
 }
 
 H2E_Conn :: struct {
@@ -241,6 +249,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Events
 	case "/poll":
 		return .Poll
+	case "/authority", "//authority/../x":
+		return .Authority
 	}
 
 	return .Unknown
@@ -573,6 +583,15 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			app.udp_protocol_n = copy(app.udp_protocol[:], request.protocol)
 			app.udp_method_n = copy(app.udp_method[:], request.method)
 			if !h2e_respond(server, request, q, 501, 0) {
+				return .Done
+			}
+		}
+		_ = h2e_submit(q, 0, nil)
+	case .Authority:
+		if !q.responded {
+			app.authority_n = copy(app.authority[:], request.authority)
+			app.authority_path_n = copy(app.authority_path[:], request.path)
+			if !h2e_respond(server, request, q, 204, 0) {
 				return .Done
 			}
 		}
@@ -1813,6 +1832,53 @@ h2_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testin
 
 	testing.expect_value(t, string(app.udp_protocol[:app.udp_protocol_n]), "connect-udp")
 	testing.expect_value(t, string(app.udp_method[:app.udp_method_n]), "CONNECT")
+}
+
+// A request that names its authority with Host instead of :authority, as a
+// translated request may (RFC 9113 section 8.3.1), reaches the handler with
+// that authority, as the same request over HTTP/1.1 does; its :path arrives
+// as sent, never normalised.
+@(test)
+h2_server_takes_the_authority_from_host :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "http", false},
+		{":path", "//authority/../x", false},
+		{"host", "virtual.example:8080", false},
+	}
+	st: ^H2E_Client_Stream
+	for _ in 0 ..< 1000 {
+		handle, error := http2.connection_open(&cl.c, fields, true)
+		if error == http2.HTTP2_Error.Limit_Exceeded {
+			h2e_client_pump(&cl)
+			continue
+		}
+		if testing.expectf(t, error == nil, "connection_open: %v", error) {
+			st = &cl.streams[cl.count]
+			cl.count += 1
+			st^ = {handle = handle}
+		}
+		break
+	}
+	if testing.expect(t, st != nil, "the request opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the request was answered")
+		testing.expect_value(t, st.status, 204)
+		testing.expect(t, !st.reset, "answered, not reset")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, string(app.authority[:app.authority_n]), "virtual.example:8080")
+	testing.expect_value(t, string(app.authority_path[:app.authority_path_n]), "//authority/../x")
 }
 
 // h2_tunnel_wake_at on a server tunnel whose step does nothing else: a

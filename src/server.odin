@@ -704,7 +704,7 @@ request_scheme :: proc(r: ^Server_Request) -> string {
 }
 
 // The authority: HTTP/1.1's Host (or an absolute-form target's), HTTP/2's and
-// HTTP/3's :authority.
+// HTTP/3's :authority (HTTP/2's Host when the request carried no :authority).
 request_authority :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
