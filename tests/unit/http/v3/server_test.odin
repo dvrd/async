@@ -1,6 +1,7 @@
 package http3
 
 import "core:bytes"
+import "core:net"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -465,4 +466,15 @@ h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 	slot.contig = copy(slot.buf, []u8{0x0d, 0x01, 0x03})
 	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
 	testing.expectf(t, strings.contains(s.reason, "H3_Id_Error"), "closed for %q", s.reason)
+}
+
+// An expired receive timeout is reported as .Would_Block (EAGAIN) by the
+// fork: live_step must take it, like .Timeout, as a quiet turn.
+@(test)
+h3_live_step_takes_would_block_as_an_idle_receive :: proc(t: ^testing.T) {
+	testing.expect(t, receive_idle(net.UDP_Recv_Error.Timeout))
+	testing.expect(t, receive_idle(net.UDP_Recv_Error.Would_Block))
+	testing.expect(t, receive_idle(net.UDP_Recv_Error.Interrupted))
+	testing.expect(t, !receive_idle(nil))
+	testing.expect(t, !receive_idle(net.UDP_Recv_Error.Invalid_Argument))
 }

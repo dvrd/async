@@ -802,6 +802,14 @@ live_prepare :: proc(state: ^Live) -> bool {
 	return true
 }
 
+// A receive that found nothing to read before the socket's receive timeout.
+// The fork reports an expired SO_RCVTIMEO as EAGAIN, which is .Would_Block,
+// and only ETIMEDOUT as .Timeout; a signal is .Interrupted. Each is a quiet
+// turn on which retransmissions, acknowledgements and deadlines still run.
+receive_idle :: proc(e: net.UDP_Recv_Error) -> bool {
+	return e == .Timeout || e == .Would_Block || e == .Interrupted
+}
+
 live_step :: proc(state: ^Live) -> bool {
 	if state == nil || state.dead || !state.have_socket {
 		return false
@@ -814,7 +822,7 @@ live_step :: proc(state: ^Live) -> bool {
 	buf: [4096]u8
 	n, from, metadata, rerr := net.recv_udp_metadata(state.socket, buf[:])
 
-	if rerr == .Timeout {
+	if receive_idle(rerr) {
 		if state.have_peer {
 			live_send(state)
 		}
