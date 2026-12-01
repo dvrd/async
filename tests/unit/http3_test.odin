@@ -303,6 +303,47 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_connection_handlers(&l, 7), h3_connection_handlers_scan(&l, 7))
 }
 
+// Stopping the listener gives every open record its closed handler call and
+// frees it: none is skipped while the records are removed one by one.
+@(test)
+h3_listener_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+	context.allocator = allocator
+
+	closed := 0
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = allocator
+	l._user = &closed
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+		if request.closed {
+			(cast(^int)user)^ += 1
+			return .Done
+		}
+		return .Waiting
+	}
+	l._records = make([dynamic]^H3_Record, allocator)
+	COUNT :: 5
+	requests: [COUNT]http3.Server_Request
+	response: http3.Server_Response
+	for &r, i in requests {
+		r.connection = u64(i + 1)
+		r.method, r.target, r.authority, r.scheme = "GET", "/x", "synthetic.invalid", "https"
+		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+	}
+	testing.expect_value(t, len(l._records), COUNT)
+
+	h3_listener_stop(&l)
+	testing.expect_value(t, closed, COUNT)
+	testing.expect_value(t, len(l._records), 0)
+	delete(l._records)
+	delete(l._handlers)
+	testing.expect_value(t, track.current_memory_allocated, 0)
+}
+
 @(private = "file")
 H3_Early_Probe :: struct {
 	calls, accepted: int,

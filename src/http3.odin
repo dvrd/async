@@ -640,14 +640,16 @@ h3_listener_stop :: proc(l: ^H3_Listener) {
 	context.allocator = l._config.allocator
 	http3.listener_close(&l._live)
 	_ = close(l._watch)
-	for rec in l._records {
+	// h3_record_free removes the record from l._records, so take the first
+	// each time rather than ranging over a slice that shrinks under the loop.
+	for len(l._records) > 0 {
+		rec := l._records[0]
 		h3_record_closed(rec, true)
 		if !rec.handler_done && l._handler != nil {
 			_ = l._handler(l, &rec.request, l._user)
 		}
 		h3_record_free(l, rec)
 	}
-	clear(&l._records)
 }
 
 // Reads request body bytes into buffer and returns their count. HTTP/3
