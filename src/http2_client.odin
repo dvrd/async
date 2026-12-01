@@ -105,6 +105,16 @@ H2_Client_Config :: struct {
 	// The most 1xx heads one exchange skips before failing. Zero is
 	// H2_DEFAULT_INFORMATIONAL, as surf does.
 	max_informational:       int,
+	// Bounds the silence of a response body once its head arrived: a body
+	// read (h2_exchange_read) that finds nothing starts the timer, and every
+	// DATA octet the stream receives stops it. Only time the exchange waits
+	// on the server counts: while the server has no window left on the
+	// stream or the connection (the application holds unread bytes) the
+	// timer starts over. On expiry the exchange fails with
+	// .Deadline_Exceeded and its stream is reset (CANCEL). Zero is
+	// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF turns it off;
+	// any other negative value is .Invalid_Config.
+	body_idle_timeout:       time.Duration,
 	// Content codings the client decodes. Not empty: a request without an
 	// accept-encoding field gets one listing them, and a response whose
 	// content-encoding is one of them is decoded by h2_exchange_read
@@ -223,6 +233,9 @@ H2_Exchange :: struct {
 	// _deadline bounds the exchange only until the final head arrived (the
 	// unified client's default).
 	_deadline_head:   bool,
+	// The body idle timer (H2_Client_Config.body_idle_timeout): armed by a
+	// body read that found nothing, zero again once DATA arrived.
+	_idle:            Deadline,
 	_input:           H2_Input,
 	_response:        H2_Response,
 	_header_storage:  []u8,
@@ -744,7 +757,11 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	}
 	d := &c._driver
 	if x._decoding {
-		return h2_exchange_decode(x, d, buffer)
+		n, read := h2_exchange_decode(x, d, buffer)
+		if read == .Pending {
+			h2_exchange_idle_arm(c, x)
+		}
+		return n, read
 	}
 	n := h2_input_read(d, &x._input, buffer)
 	if n > 0 {
@@ -759,8 +776,36 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	if x._closed {
 		return 0, .Handle_Closed
 	}
+	h2_exchange_idle_arm(c, x)
 
 	return 0, .Pending
+}
+
+// A body read found nothing: the body idle timer starts, unless it runs.
+@(private)
+h2_exchange_idle_arm :: proc(c: ^H2_Client, x: ^H2_Exchange) {
+	if x._idle == {} && c._config.body_idle_timeout > 0 && !x._input.end {
+		x._idle = deadline_after(c._driver.runtime, c._config.body_idle_timeout)
+	}
+}
+
+// The body idle timer at a pass: false once it expired with the server
+// free to send. While the server has no window left on the stream or the
+// connection, the wait is the application's (it holds unread bytes), so the
+// timer starts over.
+@(private)
+h2_exchange_idle_check :: proc(c: ^H2_Client, x: ^H2_Exchange) -> bool {
+	d := &c._driver
+	if x._idle == {} || x._input.end || !deadline_expired(d.runtime, x._idle) {
+		return true
+	}
+	if receive, ok := http2.connection_stream_receive(&d.engine, x._input.handle);
+	   ok && (receive.window <= 0 || receive.connection_window <= 0) {
+		x._idle = deadline_after(d.runtime, c._config.body_idle_timeout)
+		return true
+	}
+
+	return false
 }
 
 // The response trailers once they arrived, nil before or without any. They
@@ -1087,7 +1132,10 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 	if result.max_informational == 0 {
 		result.max_informational = H2_DEFAULT_INFORMATIONAL
 	}
-	if result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
+	if !idle_valid ||
+	   result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
 	   result.settings_timeout < 0 ||
 	   result.max_informational < 0 ||
 	   result.max_response_body_bytes < 0 ||
@@ -1425,6 +1473,9 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 		h2_input_push(&x._input, value)
 		x._received += u64(value.octets)
+		if value.octets > 0 {
+			x._idle = {}
+		}
 		return .Taken
 	case http2.Stream_End_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error == nil {
@@ -1718,7 +1769,9 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 		if x == nil || x._closed {
 			continue
 		}
-		if drained || (x._deadline != {} && deadline_expired(d.runtime, x._deadline)) {
+		if drained ||
+		   (x._deadline != {} && deadline_expired(d.runtime, x._deadline)) ||
+		   !h2_exchange_idle_check(c, x) {
 			h2_exchange_fail(x, .Deadline_Exceeded, {http = .Deadline_Failed}, true)
 			progress = true
 			continue
@@ -1866,6 +1919,9 @@ h2_client_next_deadline :: proc(c: ^H2_Client) -> Deadline {
 	for x in c._exchanges {
 		if x != nil && !x._closed {
 			wake = h2_earlier(wake, x._deadline)
+			if !x._input.end {
+				wake = h2_earlier(wake, x._idle)
+			}
 		}
 	}
 

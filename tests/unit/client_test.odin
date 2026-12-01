@@ -15,6 +15,15 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_connections, CLIENT_DEFAULT_CONNECTIONS)
 	testing.expect_value(t, resolved.dial_timeout, CLIENT_DEFAULT_DIAL_TIMEOUT)
 	testing.expect(t, resolved.dial.dns_ids == nil, "dns_ids are ignored: each dial draws its own")
+	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	testing.expect_value(t, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT, 30 * time.Second)
+
+	// body_idle_timeout: CLIENT_BODY_IDLE_OFF is off, any other negative
+	// value refused, a positive one kept.
+	off, off_valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = CLIENT_BODY_IDLE_OFF})
+	testing.expect(t, off_valid && off.body_idle_timeout == CLIENT_BODY_IDLE_OFF, "CLIENT_BODY_IDLE_OFF turns the bound off")
+	kept, kept_valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = time.Second})
+	testing.expect(t, kept_valid && kept.body_idle_timeout == time.Second, "a positive bound is kept")
 
 	// A nested field the client sets itself is refused, never overwritten.
 	alpn := []string{ALPN_H2}
@@ -22,6 +31,9 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 			{dial = {host = "127.0.0.1", port = 80, deadline = {at = 5, epoch = 1}}},
 			{dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{server_name = "a", next_protos = alpn}}},
 			{dial = {host = "127.0.0.1", port = 80}, http1 = {deadline = {at = 5, epoch = 1}}},
+			{dial = {host = "127.0.0.1", port = 80}, http1 = {body_idle_timeout = time.Second}},
+			{dial = {host = "127.0.0.1", port = 80}, http2 = {body_idle_timeout = time.Second}},
+			{dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = -2 * time.Second},
 		}) {
 		_, refused := client_config_resolve(config)
 		testing.expectf(t, !refused, "%v is refused", config)

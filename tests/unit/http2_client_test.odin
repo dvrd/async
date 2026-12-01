@@ -38,6 +38,7 @@ h2_client_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, config.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, config.max_informational, H2_DEFAULT_INFORMATIONAL)
+	testing.expect_value(t, config.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
 	testing.expect_value(t, config.limits, limits)
 	// A limit set given whole is taken whole.
 	mine := H2_CLIENT_DEFAULT_LIMITS
@@ -56,6 +57,7 @@ h2_client_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{ingress_bytes = 8},
 			{ingress_bytes = -1},
 			{settings_timeout = -time.Second},
+			{body_idle_timeout = -time.Second},
 			{max_informational = -1},
 			{max_response_body_bytes = -1},
 			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},

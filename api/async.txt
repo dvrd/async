@@ -28,6 +28,8 @@ Budget_Scope	alias	budget.Scope
 Budget_Scope_Error	alias	budget.Scope_Error
 Budget_Snapshot	alias	budget.Snapshot
 Budget_Stats	alias	budget.Stats
+CLIENT_BODY_IDLE_OFF	const	time.Duration(-1)
+CLIENT_DEFAULT_BODY_IDLE_TIMEOUT	const	30 * time.Second
 CLIENT_DEFAULT_CONNECTIONS	const	6
 CLIENT_DEFAULT_DIAL_TIMEOUT	const	10 * time.Second
 CLIENT_DEFAULT_TIMEOUT	const	30 * time.Second

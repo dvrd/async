@@ -42,13 +42,21 @@ CLIENT_DEFAULT_DIAL_TIMEOUT :: 10 * time.Second
 // that call, or from its fallback to TCP after HTTP/3 failed, until its final
 // response head arrived, over HTTP/1.1 and HTTP/2, when
 // Client_Config.head_timeout is zero: the dial, the request and the wait for
-// the head. The body then has no bound but the caller's own.
+// the head. The body then has no bound but the caller's own and the silence
+// body_idle_timeout allows.
 CLIENT_DEFAULT_TIMEOUT :: 30 * time.Second
 // client_exchange_begin's deadline for an exchange with no bound at all, not
 // even CLIENT_DEFAULT_TIMEOUT before its head (HTTP/1.1 and HTTP/2; an HTTP/3
 // attempt keeps its own 30 s). Its epoch is zero, which no Deadline the
 // runtime makes has, so it never equals a real deadline.
 CLIENT_NO_DEADLINE :: Deadline{at = max(i64), epoch = 0}
+// Bounds the silence of a response body when body_idle_timeout is zero
+// (Client_Config, H1_Exchange_Config, H2_Client_Config, H3_Pool_Config): how
+// long a caller that reads the body may wait without one octet of it
+// arriving, as Envoy's per_try_idle_timeout.
+CLIENT_DEFAULT_BODY_IDLE_TIMEOUT :: 30 * time.Second
+// The body_idle_timeout that turns the response body's idle bound off.
+CLIENT_BODY_IDLE_OFF :: time.Duration(-1)
 
 // The HTTP/3 attempt's bound for a request without a deadline: the pool
 // needs one, and it bounds the whole exchange.
@@ -82,6 +90,20 @@ Client_Config :: struct {
 	// until its final response head arrived (see CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
 	// attempt keeps its own 30 s.
 	head_timeout:    time.Duration,
+	// Bounds the silence of a response body over HTTP/1.1, HTTP/2 and HTTP/3,
+	// whatever the exchange's deadline: once the head arrived, a read that
+	// finds nothing starts the timer and every body octet that arrives stops
+	// it. Only time the caller waits on the server counts: a caller that does
+	// not read holds the server back by flow control, and that wait is never
+	// the server's fault (over HTTP/2 the timer also stops while the server
+	// has no window left on the stream or the connection). On expiry the
+	// exchange fails with .Deadline_Exceeded; its HTTP/2 or HTTP/3 stream is
+	// reset and its HTTP/1.1 connection closed. It replaces the
+	// body_idle_timeout of http1 and http2, which must be left zero
+	// (.Invalid_Config otherwise), and of h3_pool for this client's
+	// exchanges. Zero is CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF
+	// turns it off; any other negative value is .Invalid_Config.
+	body_idle_timeout: time.Duration,
 	// What the client speaks. Empty is {.HTTP1, .H2}. Cleartext HTTP/2 is
 	// spoken with prior knowledge only when protocols holds exactly {.H2}
 	// besides .H3. .H3 needs h3_pool.
@@ -561,8 +583,9 @@ client_destroy :: proc(c: ^Client) {
 // Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from this
 // call, or from the fallback after HTTP/3 failed, until the final response
 // head arrived, then not at all, so a long download needs no deadline of its own;
-// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. An exchange
-// past its bound fails with .Deadline_Exceeded.
+// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. Whatever the
+// deadline, Client_Config.body_idle_timeout bounds the body's silence. An
+// exchange past its bound fails with .Deadline_Exceeded.
 //
 // The request then runs on HTTP/3 (see the file comment), on an HTTP/2
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
@@ -1087,6 +1110,8 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	if result.max_connections == 0 {
 		result.max_connections = CLIENT_DEFAULT_CONNECTIONS
 	}
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
@@ -1097,8 +1122,11 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		alpn = config.dial.tls.?.next_protos != nil
 	}
 	valid :=
+		idle_valid &&
 		config.dial.deadline == {} &&
 		config.http1.deadline == {} &&
+		config.http1.body_idle_timeout == 0 &&
+		config.http2.body_idle_timeout == 0 &&
 		!alpn &&
 		result.dial.host != "" &&
 		result.dial.port > 0 &&
@@ -1109,6 +1137,23 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		(.H3 not_in result.protocols || result.h3_pool != nil)
 
 	return result, valid
+}
+
+// A body_idle_timeout with its default filled: zero is
+// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT, CLIENT_BODY_IDLE_OFF stays (off), and any
+// other negative value is invalid.
+@(private)
+client_body_idle_resolve :: proc(timeout: time.Duration) -> (time.Duration, bool) {
+	switch {
+	case timeout == 0:
+		return CLIENT_DEFAULT_BODY_IDLE_TIMEOUT, true
+	case timeout == CLIENT_BODY_IDLE_OFF:
+		return timeout, true
+	case timeout < 0:
+		return timeout, false
+	}
+
+	return timeout, true
 }
 
 // The first client_ call of a resume drives the Streams of the HTTP/1.1
@@ -1250,6 +1295,7 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	); error != nil {
 		return error
 	}
+	x._h3._idle_timeout = c._config.body_idle_timeout
 	x._state = .H3
 	x._seen = client_h3_seen(x)
 
@@ -1350,6 +1396,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 		}
 		config := c._config.http1
 		config.deadline = x._tcp_deadline
+		config.body_idle_timeout = c._config.body_idle_timeout
 		length := x._content_length
 		if length == -1 && !http_api.request_body_allowed(request.method) {
 			length = 0
@@ -1505,6 +1552,7 @@ client_dial_step :: proc(
 		c._dial_failures, c._dial_retry = 0, {}
 		if conn.stream.protocol == ALPN_H2 || client_prior_knowledge(c) {
 			config := c._config.http2
+			config.body_idle_timeout = c._config.body_idle_timeout
 			if config.allocator.procedure == nil {
 				config.allocator = c._config.allocator
 			}

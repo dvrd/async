@@ -21,6 +21,8 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect(t, valid && resolved.allocator.procedure != nil)
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	testing.expect_value(t, h3_pool_init(p, {body_idle_timeout = -time.Second}), General_Error.Invalid_Config)
 	testing.expect_value(t, H3_DEFAULT_LANES, 4)
 	// The lanes' receive buffer takes the listener's values; zero is the
 	// capsule's default.

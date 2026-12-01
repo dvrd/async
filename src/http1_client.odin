@@ -22,6 +22,7 @@ package async
 import "budget"
 import "core:mem"
 import "core:strings"
+import "core:time"
 import "http"
 import v1 "http/v1"
 
@@ -54,6 +55,15 @@ H1_Exchange_Config :: struct {
 	close:                   bool,
 	// Bounds the whole exchange. Zero is none.
 	deadline:                Deadline,
+	// Bounds the silence of the response body once its head arrived: a body
+	// read that finds nothing starts the timer, and every body octet that
+	// arrives stops it, so only time the caller waits on the server counts;
+	// a caller that does not read is never the slow side (the server's
+	// writes then stall on TCP's flow control). On expiry the exchange fails
+	// with .Deadline_Exceeded and is not reusable. Zero is
+	// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF turns it off; any
+	// other negative value is .Invalid_Config.
+	body_idle_timeout:       time.Duration,
 	// The exchange's buffers. Zero is context.allocator at h1_exchange_begin.
 	allocator:               mem.Allocator,
 }
@@ -147,6 +157,9 @@ H1_Exchange :: struct {
 	_upgraded:          bool,
 	_want_read:         bool,
 	_want_write:        bool,
+	// The body idle timer (body_idle_timeout): armed by a body read that
+	// found nothing, zero again once a body octet arrived.
+	_idle:              Deadline,
 	// A coded body: the decoder, and wire bytes in [_encoded_at,
 	// _encoded_used) of _encoded waiting for it. _wire_done: the framing ended;
 	// _decoded_done: the decoder reported the end of the body.
@@ -778,7 +791,14 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 		read = true
 	}
 	x._want_read, x._want_write = false, false
-	error := stream_wait(x._stream, read, write, x._config.deadline)
+	deadline := x._config.deadline
+	if x._idle != {} {
+		if deadline_expired(x._runtime, x._idle) {
+			return h1_exchange_fail(x, .Deadline_Exceeded, .Deadline_Failed)
+		}
+		deadline = h2_earlier(deadline, x._idle)
+	}
+	error := stream_wait(x._stream, read, write, deadline)
 	switch error {
 	case nil:
 		if read && !x._request_finished && !x._early {
@@ -932,9 +952,12 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 		result.allocator = context.allocator
 	}
 	result.decode -= {.Identity}
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
 
 	return result,
-		(result.max_head_bytes > 0 &&
+		(idle_valid &&
+			result.max_head_bytes > 0 &&
 			result.max_head_bytes <= http.MAX_HEADER_SIZE &&
 			result.max_response_body_bytes > 0 &&
 			result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
@@ -1086,12 +1109,22 @@ h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(x._stream, buffer, x._config.deadline)
 	if n > 0 {
 		x._response_started = true
+		x._idle = {}
 	}
 
 	switch error {
 	case nil, .EOF:
 		return n, error
 	case .Pending:
+		if x._have_head && x._config.body_idle_timeout > 0 {
+			// The caller waits on the server for the body: the idle timer
+			// runs from the first read that found nothing.
+			if x._idle == {} {
+				x._idle = deadline_after(x._runtime, x._config.body_idle_timeout)
+			} else if deadline_expired(x._runtime, x._idle) {
+				return 0, h1_exchange_fail(x, .Deadline_Exceeded, .Deadline_Failed)
+			}
+		}
 		x._want_read = true
 		return 0, error
 	}

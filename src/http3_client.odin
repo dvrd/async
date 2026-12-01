@@ -66,6 +66,17 @@ H3_Pool_Config :: struct {
 	// none, and h3_exchange_read decodes a body sent with one of them. Zero
 	// decodes none.
 	decode:                  bit_set[Coding],
+	// Bounds the silence of a response body once its head arrived: a body
+	// read (h3_exchange_read) that finds nothing starts the timer, and every
+	// body octet the exchange takes in stops it, so only time the exchange
+	// waits on the server counts (an exchange whose caller does not read
+	// stops taking the body in, and QUIC's flow control holds the server
+	// back). On expiry the exchange fails with .Deadline_Exceeded and its
+	// stream is reset. A Client sets its own for its exchanges
+	// (Client_Config.body_idle_timeout). Zero is
+	// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF turns it off;
+	// any other negative value is .Invalid_Config.
+	body_idle_timeout:       time.Duration,
 	// Holds the lanes and every exchange's and tunnel's buffers. It is used
 	// from every task that runs on the pool, so it must be usable from every
 	// worker. Zero is context.allocator at h3_pool_init.
@@ -187,6 +198,11 @@ H3_Exchange :: struct {
 	_decoding:        bool,
 	_decode_done:     bool,
 	_on_wire:         bool,
+	// The body idle bound (H3_Pool_Config.body_idle_timeout, or the
+	// Client's), and its timer: armed by a body read that found nothing,
+	// zero again once body octets came in.
+	_idle_timeout:    time.Duration,
+	_idle:            Deadline,
 	_error:           Error,
 	_failure:         H3_Failure_Detail,
 }
@@ -340,6 +356,7 @@ h3_exchange_begin :: proc(
 		_allocator      = p._allocator,
 		_method         = request.method,
 		_content_length = content_length,
+		_idle_timeout   = p._config.body_idle_timeout,
 	}
 	context.allocator = x._allocator
 	sync.atomic_add(&p._users, 1)
@@ -484,7 +501,6 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	if x._state != .Running {
 		return .Done
 	}
-
 	p := x._pool
 	sync.lock(&p._mutex)
 	done, idle, e := http3.pool_exchange_step(&x._px)
@@ -528,6 +544,15 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		sync.unlock(&p._mutex)
 		return .Yield
 	}
+	if x._idle != {} && deadline_expired(x._runtime, x._idle) {
+		// The body stayed silent past body_idle_timeout while the caller
+		// waited for it, and the lane has nothing more: the request is reset
+		// and its lane given back.
+		sync.unlock(&p._mutex)
+		h3_exchange_release(x)
+		h3_exchange_fail(x, .Deadline_Exceeded, .Deadline)
+		return .Done
+	}
 	if !x._watched {
 		if error := h3_watch_open(&x._watch, &x._watched, x._task, c); error != nil {
 			if x._begun {
@@ -542,7 +567,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	wait, armed, write := http3.client_next_wait(c)
 	sync.unlock(&p._mutex)
 
-	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, {})
+	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, x._idle)
 	if error != nil {
 		h3_exchange_release(x)
 		h3_exchange_fail(x, error, .None)
@@ -675,7 +700,11 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 		return 0, .Pending
 	}
 	if x._decoding {
-		return h3_exchange_decode(x, buffer)
+		n, read := h3_exchange_decode(x, buffer)
+		if read == .Pending {
+			h3_exchange_idle_arm(x)
+		}
+		return n, read
 	}
 	n := copy(buffer, x._in[x._in_at:x._in_n])
 	x._in_at += n
@@ -688,8 +717,18 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 	if len(buffer) == 0 {
 		return 0, {}
 	}
+	h3_exchange_idle_arm(x)
 
 	return 0, .Pending
+}
+
+// A body read found nothing: the body idle timer starts, unless it runs or
+// the exchange no longer runs on its lane.
+@(private)
+h3_exchange_idle_arm :: proc(x: ^H3_Exchange) {
+	if x._idle == {} && x._idle_timeout > 0 && x._state == .Running && !x._in_end {
+		x._idle = deadline_after(x._runtime, x._idle_timeout)
+	}
 }
 
 // The response trailers once the response completed; nil before or without
@@ -1799,6 +1838,9 @@ h3_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Bod
 	}
 	n := copy(x._in[x._in_n:], chunk)
 	x._in_n += n
+	if n > 0 {
+		x._idle = {}
+	}
 	if n < len(chunk) {
 		return n, .Pending
 	}
@@ -2034,7 +2076,10 @@ h3_pool_config_resolve :: proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
 	valid :=
+		idle_valid &&
 		result.max_lanes >= 0 &&
 		result.max_lanes <= http3.POOL_CAP &&
 		http3.receive_buffer_valid(result.receive_buffer_bytes) &&

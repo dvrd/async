@@ -50,7 +50,11 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_informational, H1_DEFAULT_INFORMATIONAL)
 	testing.expect(t, resolved.decode == {.Gzip})
+	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	off, off_valid := h1_client_config(nil, {body_idle_timeout = CLIENT_BODY_IDLE_OFF})
+	testing.expect(t, off_valid && off.body_idle_timeout == CLIENT_BODY_IDLE_OFF, "CLIENT_BODY_IDLE_OFF turns the bound off")
 	for config in ([]H1_Exchange_Config {
+			{body_idle_timeout = -2},
 			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
 			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},
