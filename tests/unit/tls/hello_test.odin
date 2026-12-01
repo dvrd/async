@@ -310,3 +310,32 @@ server_hello_pre_shared_key_selection_checks :: proc(t: ^testing.T) {
 	_, err = engine_server_hello_decode(sh_test_server_hello(storage[:], share = false, psk_index = 0), true)
 	testing.expect_value(t, err, Error(.Missing_Key_Share))
 }
+
+// The server_name a ClientHello carries, or "" without the extension.
+sni_test_name :: proc(wire: []u8) -> string {
+	at := resumption_extension_offset(wire, u16(Extension_Type.Server_Name))
+	if at < 0 do return ""
+	// extension type, size, list size, name type, name size, name.
+	assert(wire[at + 6] == 0)
+	return string(wire[at + 9:][:hello_u16(wire, at + 7)])
+}
+
+// RFC 6066 section 3: HostName is a fully qualified name without the
+// trailing dot. A server name written with one is sent without it, by the
+// Compatible and the Upstream offers alike.
+@(test)
+client_hello_sends_a_trailing_dot_name_without_the_dot :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	size, error := engine_client_hello_encode(storage[:], {server_name = "example.com."})
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, sni_test_name(storage[:size]), "example.com")
+	for offer in ([]Client_Offer{.Compatible, .Upstream}) {
+		conn := new(Conn)
+		defer free(conn)
+		defer handshake_keys_clear(conn)
+		conn.phase = .Handshake_Pending
+		conn.config = {server_name = "example.com.", offer = offer}
+		testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+		testing.expectf(t, sni_test_name(conn.client_hello[:conn.client_hello_size]) == "example.com", "%v: SNI %q", offer, sni_test_name(conn.client_hello[:conn.client_hello_size]))
+	}
+}
