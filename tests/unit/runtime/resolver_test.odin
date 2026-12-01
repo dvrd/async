@@ -402,6 +402,21 @@ dns_localhost_names_match_the_localhost_domain :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 7686 section 2: a name whose last label is "onion", in any case and with
+// or without the root's dot, is a Tor name; the bare TLD and names that only
+// contain the word are not.
+@(test)
+dns_onion_names_match_the_onion_domain :: proc(t: ^testing.T) {
+	name: DNS_Name
+	for host in ([]string{"foo.onion", "foo.onion.", "a.b.ONION.", "x.OnIoN", "expyuzz4wqqyqhjn.onion"}) {
+		testing.expectf(t, dns_host(host, &name) && dns_onion(&name), "%q is under onion", host)
+	}
+
+	for host in ([]string{"onion", "onion.", "foo.onionx", "foo-onion", "onion.example", "xonion"}) {
+		testing.expectf(t, dns_host(host, &name) && !dns_onion(&name), "%q is not under onion", host)
+	}
+}
+
 @(test)
 dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
 	s: DNS_Test_State

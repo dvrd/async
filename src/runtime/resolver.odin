@@ -188,7 +188,8 @@ dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> b
 // Stable Query and exclusive backing storage are borrowed until terminal/close.
 // Numeric addresses, and "localhost" and the names under it (RFC 6761 section
 // 6.3: 127.0.0.1 and ::1 by the family, the preferred first), use results only
-// and require no nameservers or entropy.
+// and require no nameservers or entropy. A name under "onion" ends at once with
+// Name_Error, without a question (RFC 7686 section 2).
 // Both_A_First and Both_AAAA_First ask A and AAAA at once, each on its own
 // socket (two reactor slots; with one free, the second family waits for the
 // first's to close) and over its own walk of the servers and rounds, as RFC
@@ -235,7 +236,8 @@ begin_dns :: proc(
 		return {status = .Invalid_Config}
 	}
 	localhost := !ip4 && !ip6 && dns_localhost(&name)
-	if !ip4 && !ip6 && !localhost {
+	onion := !ip4 && !ip6 && dns_onion(&name)
+	if !ip4 && !ip6 && !localhost && !onion {
 		if len(config.nameservers) < 1 || len(config.nameservers) > 8 || config.rounds < 1 || config.rounds > 4 || config.max_queries < 1 || config.max_queries > 576 || len(config.ids) < config.max_queries || config.max_messages < 1 || config.max_messages > 1024 || config.attempt_timeout <= 0 || config.resolution_delay < 0 {
 			return {status = .Invalid_Config}
 		}
@@ -330,6 +332,15 @@ begin_dns :: proc(
 		}
 		return {}
 	}
+	if onion {
+		// RFC 7686 section 2: a .onion name is never asked of a nameserver,
+		// so it does not leak to one; it does not exist here (NXDOMAIN).
+		q._phase = .Done
+		q._error = {
+			status = .Name_Error,
+		}
+		return q._error
+	}
 	copy(q._servers[:], config.nameservers)
 	q._work.aliases[0] = name
 	q._alias_count = 1
@@ -403,6 +414,18 @@ dns_localhost :: proc(name: ^DNS_Name) -> bool {
 	}
 
 	return n == len(LOCALHOST) || name.bytes[n - len(LOCALHOST) - 1] == '.'
+}
+
+// RFC 7686 section 2: names whose last label is "onion" are Tor rendezvous
+// names, which resolvers answer with NXDOMAIN instead of asking a nameserver.
+// name is as dns_host leaves it: lower case, without the root's dot. The bare
+// name "onion" is the TLD itself, not a service, and goes to DNS as Go sends
+// it.
+dns_onion :: proc(name: ^DNS_Name) -> bool {
+	ONION :: ".onion"
+	n := name.count
+
+	return n > len(ONION) && string(name.bytes[n - len(ONION):n]) == ONION
 }
 
 dns_literal6 :: proc(host: string) -> (net.IP6_Address, bool) {
