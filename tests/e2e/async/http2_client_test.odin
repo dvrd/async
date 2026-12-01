@@ -1840,9 +1840,11 @@ H2C_Script_Mode :: enum {
 	No_Settings_Ack,
 	// Answers the preface in HTTP/1.1, not with SETTINGS.
 	Http1,
-	// SETTINGS_MAX_CONCURRENT_STREAMS 1; answers held until the client has
-	// been silent for 100 ms, so a client past the limit would show in
-	// H2C_Script.max_open.
+	// SETTINGS_MAX_CONCURRENT_STREAMS 1 (or H2C_Script.limit); answers held
+	// until the client has been silent for 100 ms, so a client past the
+	// limit would show in H2C_Script.max_open. With H2C_Script.change_to, a
+	// SETTINGS with that limit goes out before the first answer, and
+	// max_changed counts from then on.
 	Limit_One,
 	// Closes the connection as soon as it accepted it: no SETTINGS.
 	Close_At_Once,
@@ -1868,6 +1870,10 @@ H2C_Script :: struct {
 	open:         int,
 	max_open:     int,
 	held:         [dynamic]u32,
+	limit:        u32,
+	change_to:    u32,
+	changed:      bool,
+	max_changed:  int,
 }
 
 h2c_script_send :: proc(conn: net.TCP_Socket, kind, flags: u8, stream: u32, payload: []u8) {
@@ -1910,7 +1916,8 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		_, _ = net.send_tcp(conn, transmute([]u8)string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
 	case .Limit_One:
 		_ = net.set_option(conn, .Receive_Timeout, 100 * time.Millisecond)
-		one := [6]u8{0, 3, 0, 0, 0, 1}
+		limit := max(p.limit, 1)
+		one := [6]u8{0, 3, u8(limit >> 24), u8(limit >> 16), u8(limit >> 8), u8(limit)}
 		h2c_script_send(conn, 4, 0, 0, one[:])
 	case .Answer_Then_Reset, .Answer, .Reset_Before_End, .Informational, .Refuse, .Ping_Flood, .Trailers_Then_Reset,
 	     .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack:
@@ -1929,6 +1936,12 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		n, error := net.recv_tcp(conn, input[have:])
 		if p.mode == .Limit_One && (error == .Timeout || error == .Would_Block) {
 			// The client is silent: answer what waits, in order.
+			if p.change_to > 0 && !p.changed && len(p.held) > 0 {
+				p.changed = true
+				limit := p.change_to
+				changed := [6]u8{0, 3, u8(limit >> 24), u8(limit >> 16), u8(limit >> 8), u8(limit)}
+				h2c_script_send(conn, 4, 0, 0, changed[:])
+			}
 			for stream in p.held {
 				h2c_script_status(conn, stream, 200, true)
 			}
@@ -1986,6 +1999,9 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 				if p.mode == .Limit_One {
 					p.open += 1
 					p.max_open = max(p.max_open, p.open)
+					if p.changed {
+						p.max_changed = max(p.max_changed, p.open)
+					}
 					append(&p.held, stream)
 					continue
 				}
@@ -2511,5 +2527,27 @@ h2_client_tunnel_open_without_the_server_setting :: proc(t: ^testing.T) {
 		testing.expectf(t, elapsed < 5 * time.Second, "the client retired after %v", elapsed)
 		delete(s.local.echoed)
 		free(client, runtime.heap_allocator())
+	}
+}
+
+// A server that changes SETTINGS_MAX_CONCURRENT_STREAMS mid-connection
+// (RFC 9113 section 6.5.2): raised from 1 to 3, the three exchanges begun
+// afterwards go out together; lowered from 3 to 1, they go one at a time.
+// Never more than the limit in force, and every exchange completes.
+@(test)
+h2_client_follows_a_concurrency_limit_the_server_changes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	for sample in ([2][2]u32{{1, 3}, {3, 1}}) {
+		peer := H2C_Script{mode = .Limit_One, limit = sample[0], change_to = sample[1]}
+		fetches: [4]H2C_Fetch
+		h2c_script_fetches(t, &peer, fetches[:], later = 1)
+		for &f, i in fetches {
+			testing.expectf(t, f.done && f.error == nil && f.status == 200, "%v, exchange %d: %v %v %d", sample, i, f.end, f.failure, f.status)
+			h2c_fetch_free(&f)
+		}
+		testing.expect_value(t, peer.requests, 4)
+		testing.expectf(t, peer.max_changed == int(sample[1]), "%v: %d open at once after the change", sample, peer.max_changed)
+		testing.expect_value(t, peer.resets, 0)
 	}
 }
