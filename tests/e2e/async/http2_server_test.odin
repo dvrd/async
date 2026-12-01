@@ -68,6 +68,12 @@ H2E_Route :: enum {
 	// Records the request's authority and path as the handler saw them, and
 	// answers 204.
 	Authority,
+	// "hello" with response trailers: valid ones, an empty list, or one
+	// whose value carries a CR. H2E_App.trailers_error is what
+	// h2_respond_trailers returned.
+	Trailers_Ok,
+	Trailers_Empty,
+	Trailers_Bad,
 }
 
 // What /events and /poll do with h2_response_deadline before they answer.
@@ -168,6 +174,7 @@ H2E_App :: struct {
 	authority_n:    int,
 	authority_path:   [64]u8,
 	authority_path_n: int,
+	trailers_error:   async.Error,
 }
 
 H2E_Conn :: struct {
@@ -251,6 +258,12 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Poll
 	case "/authority", "//authority/../x":
 		return .Authority
+	case "/trailers-ok":
+		return .Trailers_Ok
+	case "/trailers-empty":
+		return .Trailers_Empty
+	case "/trailers-bad":
+		return .Trailers_Bad
 	}
 
 	return .Unknown
@@ -596,6 +609,21 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			}
 		}
 		_ = h2e_submit(q, 0, nil)
+	case .Trailers_Ok, .Trailers_Empty, .Trailers_Bad:
+		if !q.responded {
+			if !h2e_respond(server, request, q, 200, 5) {
+				return .Done
+			}
+			trailers: []http.Header
+			#partial switch q.route {
+			case .Trailers_Ok:
+				trailers = []http.Header{{"x-checksum", "abc"}}
+			case .Trailers_Bad:
+				trailers = []http.Header{{"x-checksum", "a\rb"}}
+			}
+			app.trailers_error = async.h2_respond_trailers(server, request.id, trailers)
+		}
+		_ = h2e_submit(q, 5, transmute([]u8)string("hello"))
 	case .Hello:
 		if !q.responded && !h2e_respond(server, request, q, 200, 6) {
 			return .Done
@@ -1001,6 +1029,9 @@ H2E_Client_Stream :: struct {
 	reset_code: http2.Error_Code,
 	// The server's GOAWAY left the stream unprocessed (Not_Processed_Event).
 	not_processed: bool,
+	// Trailer sections received, and whether a DATA frame ended the stream.
+	trailers:   int,
+	data_end:   bool,
 }
 
 H2E_Client :: struct {
@@ -1072,6 +1103,8 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 					st.interim = int(value.summary.status)
 				} else if value.kind == .Response {
 					st.status = int(value.summary.status)
+				} else if value.kind == .Trailers {
+					st.trailers += 1
 				}
 				st.ended = st.ended || value.end_stream
 			}
@@ -1086,6 +1119,7 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 					}
 					append(&st.data, ..chunk[:n])
 				}
+				st.data_end = st.data_end || value.end_stream
 				st.ended = st.ended || value.end_stream
 			} else {
 				_ = http2.connection_read_drop(&cl.c, value.stream)
@@ -1879,6 +1913,52 @@ h2_server_takes_the_authority_from_host :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, string(app.authority[:app.authority_n]), "virtual.example:8080")
 	testing.expect_value(t, string(app.authority_path[:app.authority_path_n]), "//authority/../x")
+}
+
+// Response trailers over HTTP/2: valid ones follow the body in a HEADERS
+// frame that ends the stream; an empty list sends none, and the body's last
+// DATA ends the stream (no empty HEADERS); a trailer value with a CR never
+// leaves (RFC 9113 section 8.2.1): the stream is reset with INTERNAL_ERROR
+// and the connection goes on serving.
+@(test)
+h2_server_response_trailers :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	ok := h2e_client_open(&cl, "GET", "/trailers-ok", true)
+	if testing.expect(t, ok != nil, "/trailers-ok opened") {
+		testing.expect(t, h2e_client_until(&cl, ok, h2e_ended), "/trailers-ok ended")
+		testing.expect(t, ok.status == 200 && !ok.reset && string(ok.data[:]) == "hello", "/trailers-ok answered")
+		testing.expect_value(t, ok.trailers, 1)
+		testing.expect(t, !ok.data_end, "the body ended the stream before its trailers")
+	}
+	empty := h2e_client_open(&cl, "GET", "/trailers-empty", true)
+	if testing.expect(t, empty != nil, "/trailers-empty opened") {
+		testing.expect(t, h2e_client_until(&cl, empty, h2e_ended), "/trailers-empty ended")
+		testing.expect(t, empty.status == 200 && !empty.reset && string(empty.data[:]) == "hello", "/trailers-empty answered")
+		testing.expect_value(t, empty.trailers, 0)
+		testing.expect(t, empty.data_end, "an empty trailer list did not end the stream on DATA")
+	}
+	bad := h2e_client_open(&cl, "GET", "/trailers-bad", true)
+	if testing.expect(t, bad != nil, "/trailers-bad opened") {
+		testing.expect(t, h2e_client_until(&cl, bad, h2e_ended), "/trailers-bad ended")
+		testing.expect_value(t, bad.trailers, 0)
+		testing.expect(t, bad.reset && bad.reset_code == .Internal_Error, "an invalid trailer section was not reset")
+	}
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+	testing.expect(t, !cl.goaway, "the connection was closed")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }
 
 // h2_tunnel_wake_at on a server tunnel whose step does nothing else: a

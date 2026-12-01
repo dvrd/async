@@ -327,3 +327,66 @@ url_parse_takes_underscore_and_tilde_in_labels :: proc(t: ^testing.T) {
 	testing.expect(t, url_hostname_valid("_a.b_~c"))
 	testing.expect(t, !url_hostname_valid("a!b"))
 }
+
+// response_head_validate is the guard every protocol's response goes
+// through: a field name that is not a token or a value with CR, LF, NUL or
+// another control byte is .Invalid_Header (on HTTP/1.1 the line would split
+// the response; RFC 9113 section 8.2.1 and RFC 9114 section 4.2 make it
+// malformed), and a field the adapter owns or that names the connection is
+// .Reserved_Header in any case (RFC 9113 section 8.2.2), Upgrade alone
+// admitted for the HTTP/1.1 adapter's 426.
+@(test)
+response_head_validate_refuses_invalid_and_reserved_fields :: proc(t: ^testing.T) {
+	for header in ([]Header {
+			{"", "v"},
+			{"bad name", "v"},
+			{"bad:name", "v"},
+			{"bad\r\nname", "v"},
+			{"bad\x00", "v"},
+			{"x", "a\rb"},
+			{"x", "a\nb"},
+			{"x", "a\r\nSet-Cookie: evil=1"},
+			{"x", "a\x00b"},
+			{"x", "a\x7fb"},
+			{"x", "a\x01b"},
+		}) {
+		list := []Header{header}
+		error := response_head_validate({status = 200, headers = list, content_length = 0})
+		testing.expectf(t, error == HTTP_Error.Invalid_Header, "%q: %q: %v", header.name, header.value, error)
+	}
+
+	for name in ([]string {
+			"Content-Length",
+			"content-length",
+			"Transfer-Encoding",
+			"connection",
+			"CONNECTION",
+			"Keep-Alive",
+			"Proxy-Connection",
+			"Upgrade",
+			"Trailer",
+			"te",
+		}) {
+		list := []Header{{name, "x"}}
+		error := response_head_validate({status = 200, headers = list, content_length = 0})
+		testing.expectf(t, error == HTTP_Error.Reserved_Header, "%q: %v", name, error)
+	}
+
+	upgrade := []Header{{"Upgrade", "websocket"}}
+	testing.expect_value(t, response_head_validate({status = 426, headers = upgrade, content_length = 0}, upgrade = true), nil)
+	empty := []Header{{"Upgrade", " "}}
+	testing.expect_value(
+		t,
+		response_head_validate({status = 426, headers = empty, content_length = 0}, upgrade = true),
+		HTTP_Error.Reserved_Header,
+	)
+	connection := []Header{{"Connection", "upgrade"}}
+	testing.expect_value(
+		t,
+		response_head_validate({status = 426, headers = connection, content_length = 0}, upgrade = true),
+		HTTP_Error.Reserved_Header,
+	)
+
+	valid := []Header{{"x-trace", "caf\xc3\xa9"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}, {"x", ""}}
+	testing.expect_value(t, response_head_validate({status = 200, headers = valid, content_length = 0}), nil)
+}
