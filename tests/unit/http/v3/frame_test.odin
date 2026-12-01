@@ -1196,12 +1196,15 @@ h3_section_check_request_malformed :: proc(t: ^testing.T) {
 	testing.expect_value(t, test_error(section_check(both[:], .Request)), Error_Code.H3_Message_Error)
 	// A Host that stands in for :authority names a service: an empty port or
 	// port 0 is malformed, as HTTP/1 answers it 400.
-	for host in ([]string{"example.org:", "example.org:0", "[::1]:", "[::1]:00"}) {
+	for host in ([]string{"example.org:", "example.org:0", "[::1]:", "[::1]:00", "example.org:65536", "[fe80::1%25eth0]"}) {
 		alone := [4]Field{base[0], base[1], base[3], {"host", host, false}}
 		testing.expectf(t, test_error(section_check(alone[:], .Request)) == Error_Code.H3_Message_Error, "host %q", host)
 	}
 	host_port := [4]Field{base[0], base[1], base[3], {"host", "example.org:8443", false}}
 	testing.expect_value(t, test_error(section_check(host_port[:], .Request)), nil)
+	// reg-name labels take '_' and '~'; 65535 is the last port.
+	underscore := [4]Field{base[0], base[1], base[3], {"host", "_srv.my_host~1.example:65535", false}}
+	testing.expect_value(t, test_error(section_check(underscore[:], .Request)), nil)
 
 	// A response carries :status alone; request pseudo-headers in it, or a
 	// second :status, make it malformed.

@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Host names take '_' and '~'; ports above 65535 are refused everywhere
+
+`http.url_hostname_valid`, which checks an HTTP/1.1 Host field, an absolute-form target and a client URL, refused `_` and `~` in a label, so `Host: _dmarc.example` or `http://my_host/` was answered 400 or refused with `.Invalid_URL`, though RFC 3986 reg-name allows both and Go and Envoy accept them. Labels now take them; a label that starts or ends with `-`, an empty Host and an IPv6 zone ID stay refused. `http.field_authority_parse`, behind HTTP/2's and HTTP/3's `:authority` and Host checks, did not bound the port: `a:65536` reached the handler there while HTTP/1.1 answered 400. A port above 65535, leading zeros or not, now makes the request malformed (PROTOCOL_ERROR, H3_MESSAGE_ERROR). **Hosts check:** a handler that refused `_` itself may now see such hosts; nothing else changes.
+
 ### A 205 response with content is refused
 
 RFC 9110 section 15.3.6 says a server MUST NOT generate content in a 205 (Reset Content) response, but `http.response_head_validate`, and so `exchange_respond` and the HTTP/1 encoders, refused a positive declared length only for 1xx and 204. A 205 with `content_length > 0` is now `.Invalid_Content_Length` as a 204 is; a 205 with length 0 or unknown length is unchanged. **Hosts check:** a handler that answered 205 with a body now gets the error from `exchange_respond` (or `response_respond`); send it with no content.

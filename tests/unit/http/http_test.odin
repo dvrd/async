@@ -310,3 +310,20 @@ response_head_validate_refuses_content_where_none_may_go :: proc(t: ^testing.T) 
 	testing.expect_value(t, response_head_validate({status = 206, content_length = 5}), nil)
 	testing.expect_value(t, response_head_validate({status = 428, content_length = 5}), nil)
 }
+
+// A client URL's reg-name takes '_' and '~' in its labels (RFC 3986 section
+// 3.2.2), as Host does; a label that starts or ends with '-', an empty host
+// and an IPv6 zone ID stay refused.
+@(test)
+url_parse_takes_underscore_and_tilde_in_labels :: proc(t: ^testing.T) {
+	for src in ([]string{"http://_dmarc.example/", "http://my_host:8080/x", "https://a~b.example/"}) {
+		_, error := url_parse(src)
+		testing.expectf(t, error == nil, "%q: %v", src, error)
+	}
+	for src in ([]string{"http://-a.example/", "http://a-.example/", "http:///x", "http://[fe80::1%25eth0]/"}) {
+		_, error := url_parse(src)
+		testing.expectf(t, error != nil, "%q parsed", src)
+	}
+	testing.expect(t, url_hostname_valid("_a.b_~c"))
+	testing.expect(t, !url_hostname_valid("a!b"))
+}

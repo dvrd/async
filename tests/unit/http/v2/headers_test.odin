@@ -142,6 +142,9 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 		{2, ":authority", "a:00"},
 		{2, ":authority", "[::1]:"},
 		{2, ":authority", "[::1]:0"},
+		{2, ":authority", "a:65536"},
+		{2, ":authority", "[::1]:70000"},
+		{2, ":authority", "[fe80::1%25eth0]"},
 		{3, ":path", ""},
 		{3, ":path", "relative"},
 		{3, ":path", "/a#fragment"},
@@ -885,7 +888,7 @@ h2_headers_host_refuses_empty_and_zero_port :: proc(t: ^testing.T) {
 	for sample in ([]struct {
 			host:  string,
 			valid: bool,
-		}{{"example.org", true}, {"example.org:8443", true}, {"example.org:", false}, {"example.org:0", false}, {"[::1]:", false}, {"[::1]:00", false}}) {
+		}{{"example.org", true}, {"example.org:8443", true}, {"example.org:", false}, {"example.org:0", false}, {"[::1]:", false}, {"[::1]:00", false}, {"_srv.my_host~1.example:65535", true}, {"example.org:65536", false}}) {
 		fields := [4]hpack.Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {"host", sample.host, false}}
 		_, e := headers_validate(fields[:], .Request)
 		if sample.valid {

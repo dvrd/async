@@ -81,8 +81,8 @@ field_uri_piece_valid :: proc(s: string, path_and_query: bool, userinfo := false
 // https), allow_empty_host admits an empty host (a scheme without a
 // mandatory authority). The port is digits only. A colon with no port after it
 // ("a:", "[::1]:") and port 0 in any number of digits ("a:0", "a:00") are
-// refused: they name no service, and HTTP/1 answers both 400. The upper bound
-// of the port is not checked.
+// refused: they name no service, and HTTP/1 answers both 400. So is a port
+// above 65535, leading zeros or not: no TCP or UDP port has that number.
 field_authority_parse :: proc(
 	s: string,
 	require_port, allow_userinfo, allow_empty_host: bool,
@@ -182,14 +182,14 @@ field_authority_parse :: proc(
 		return {}, false
 	}
 
-	zero := true
+	value := 0
 	for i in 0 ..< len(authority.port) {
 		if !is_digit(authority.port[i]) {
 			return {}, false
 		}
-		zero = zero && authority.port[i] == '0'
+		value = min(value * 10 + int(authority.port[i] - '0'), 65536)
 	}
-	if authority.explicit_port && zero {
+	if authority.explicit_port && (value == 0 || value > 65535) {
 		return {}, false
 	}
 

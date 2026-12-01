@@ -1463,6 +1463,15 @@ REQUESTS :: [?]Request_Case {
 	{"absolute-form 64-octet label", "GET http://" + LABEL_63 + "a.example/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
 	{"absolute-form 254-octet host", "GET http://" + HOST_253 + "a/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
 	{"absolute-form 253-octet host", "GET http://" + HOST_253 + "/ HTTP/1.1\r\nHost: a\r\n\r\n", 0},
+	// reg-name labels take '_' and '~' (RFC 3986 section 3.2.2); an empty
+	// Host, an IPv6 zone ID and a port above 65535 stay refused.
+	{"Host with underscore", "GET / HTTP/1.1\r\nHost: _dmarc.my_host.example\r\n\r\n", 0},
+	{"Host with tilde", "GET / HTTP/1.1\r\nHost: a~b.example:8080\r\n\r\n", 0},
+	{"absolute-form underscore", "GET http://a_b.example/ HTTP/1.1\r\nHost: a_b.example\r\n\r\n", 0},
+	{"Host label starting with -", "GET / HTTP/1.1\r\nHost: -a.example\r\n\r\n", 400},
+	{"Host zone ID", "GET / HTTP/1.1\r\nHost: [fe80::1%25eth0]\r\n\r\n", 400},
+	{"Host port 65536 with leading zeros", "GET / HTTP/1.1\r\nHost: a:0065536\r\n\r\n", 400},
+	{"Host port 99999", "GET / HTTP/1.1\r\nHost: a:99999\r\n\r\n", 400},
 	// An origin-form path may start with "//": it is a path, never an
 	// authority (RFC 9110 section 4.1, RFC 9112 section 3.2.1).
 	{"origin-form starting with //", "GET //user@host/is/a/path/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},

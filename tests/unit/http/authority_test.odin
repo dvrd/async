@@ -44,6 +44,13 @@ field_authority_parse_splits_and_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	a, ok = field_authority_parse("example.org:080", false, false, false)
 	testing.expect(t, ok && a.port == "080", "a port with leading zeros that is not 0 stays valid")
+	// '_' and '~' are reg-name characters; 65535 is the last port.
+	a, ok = field_authority_parse("_srv.my_host~1.example:65535", false, false, false)
+	testing.expect(t, ok && a.host == "_srv.my_host~1.example" && a.port == "65535")
+	for refused in ([]string{"a:65536", "a:0065536", "a:99999999999999999999", "[::1]:70000", "[fe80::1%25eth0]", "[fe80::1%eth0]"}) {
+		_, ok = field_authority_parse(refused, false, false, false)
+		testing.expectf(t, !ok, "%q parsed", refused)
+	}
 
 	Refused :: struct {
 		text:                                      string,

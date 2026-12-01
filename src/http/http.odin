@@ -723,7 +723,10 @@ url_hostname_valid :: proc(host: string) -> bool {
 			continue
 		}
 
-		if !(is_alphanumeric(c) || c == '-') || (i == label_start && c == '-') {
+		// Labels take letters, digits, '-' (not first or last), and '_' and
+		// '~', which RFC 3986 reg-name allows and real names use ("_dmarc",
+		// service labels): Go and Envoy accept them in Host too.
+		if !(is_alphanumeric(c) || c == '-' || c == '_' || c == '~') || (i == label_start && c == '-') {
 			return false
 		}
 	}
