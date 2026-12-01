@@ -2126,3 +2126,24 @@ h3_request_stream_settings_frame_is_unexpected_before_its_payload :: proc(t: ^te
 	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Unexpected"), "closed for %q", s.reason)
 	live_release(s, slot)
 }
+
+// A server unidirectional stream of unknown type is discarded, and its slot
+// comes back once it ends.
+@(test)
+h3_client_returns_the_slot_of_an_ended_unknown_stream :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	s := client_stream(c, 3)
+	assert(s != nil)
+	// Grease stream type 0x21 and some octets.
+	s.n = copy(s.buf[:], []u8{0x21, 1, 2, 3})
+	testing.expect(t, client_application_uni(c, s) && !c.dead)
+	testing.expect(t, s.discard && s.parsed == s.n)
+	s.fin = true
+	other := client_stream(c, 7)
+	testing.expect(t, other != nil)
+
+	for slot in c.streams {
+		testing.expect(t, !(slot.used && slot.id == 3), "the ended unknown stream kept its slot")
+	}
+}

@@ -2548,7 +2548,11 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 		s.parsed += n
 	}
 
+	// A stream of a type this client does not know is read and dropped; once
+	// it ends, client_stream gives its slot back (it frees a unidirectional
+	// slot only when it is both finished and discarded).
 	if s.class == .Grease {
+		s.discard = true
 		s.parsed = s.n
 		return true
 	}
