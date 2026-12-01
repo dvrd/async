@@ -173,8 +173,11 @@ Conn :: struct {
 	tls12:                        TLS12_Client,
 	psk_offered:                  bool,
 	psk_selected:                 bool,
-	// Borrowed from session or client_session_cache for this handshake. Not owned.
+	// The session this handshake offered: &offered, a copy taken when the
+	// ClientHello was built, so that the caller's session or a shared
+	// client_session_cache can change while the handshake runs.
 	offered_session:              ^Session,
+	offered:                      Session,
  session_identity:[32]u8,
  session_roots_identity:[32]u8,
  session_identity_present,session_identity_valid:bool,

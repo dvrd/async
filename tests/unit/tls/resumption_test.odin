@@ -504,7 +504,8 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	defer free(resume)
 	defer handshake_keys_clear(resume)
 	testing.expect_value(t, engine_client_hello_prepare(resume), nil)
-	testing.expect(t, resume.psk_offered && resume.offered_session == found)
+	testing.expect(t, resume.psk_offered && resume.offered_session == &resume.offered)
+	testing.expect(t, resume.offered.psk == found.psk && resume.offered.ticket == found.ticket)
 	hello := resume.client_hello[:resume.client_hello_size]
 	testing.expect(t, resumption_extension_offset(hello, EXTENSION_EARLY_DATA) < 0)
 	testing.expect(t, resumption_last_extension_offset(hello) == resumption_extension_offset(hello, EXTENSION_PRE_SHARED_KEY))
@@ -595,7 +596,8 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	survivor := resumption_test_pending(names[SESSION_CACHE_CAP], &bound, nil)
 	defer free(survivor)
 	testing.expect_value(t, engine_client_hello_prepare(survivor), nil)
-	testing.expect(t, survivor.psk_offered && survivor.offered_session == kept)
+	testing.expect(t, survivor.psk_offered && survivor.offered_session == &survivor.offered)
+	testing.expect(t, survivor.offered.ticket == kept.ticket)
 }
 
 @(test)
@@ -1029,4 +1031,92 @@ mutual_tls_rejects_nil_certificates_and_anonymous_resumption_cache :: proc(t: ^t
 	resumption_capture(&conn)
 	testing.expect(t, conn.have_resumption_master)
 	testing.expect_value(t, cache, before)
+}
+
+// A connection keeps the session it offered while another connection that
+// shares the cache replaces the ticket for the same name, or the cache drops
+// it: its key schedule still takes the offered PSK.
+@(test)
+resumption_offered_session_survives_cache_changes :: proc(t: ^testing.T) {
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	first := resumption_test_session("example.com")
+	defer session_clear(&first)
+	testing.expect(t, session_cache_put(&cache, &first))
+
+	conn := resumption_test_pending("example.com", &cache, nil)
+	defer free(conn)
+	defer handshake_keys_clear(conn)
+	testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+	testing.expect(t, conn.psk_offered)
+
+	second := resumption_test_session("example.com")
+	defer session_clear(&second)
+	second.psk[0] = 0xee
+	second.ticket[0] = 0x55
+	testing.expect(t, session_cache_put(&cache, &second))
+	psk := handshake_selected_psk(conn, true)
+	testing.expect(t, psk != nil && bytes.equal(psk, first.psk[:]))
+
+	session_cache_clear(&cache)
+	psk = handshake_selected_psk(conn, true)
+	testing.expect(t, psk != nil && bytes.equal(psk, first.psk[:]))
+
+	// The copy goes with the handshake's keys.
+	handshake_keys_clear(conn)
+	testing.expect(t, conn.offered_session == nil && !conn.offered.usable)
+	testing.expect(t, crypto.is_zero_constant_time(conn.offered.psk[:]) == 1)
+}
+
+Cache_Worker :: struct {
+	cache:  ^Session_Cache,
+	writer: bool,
+	torn:   int,
+}
+
+// Puts and gets on one cache from several threads: every session read back is
+// one that was put, never a mix of two.
+@(test)
+resumption_cache_is_safe_for_concurrent_use :: proc(t: ^testing.T) {
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	workers: [4]Cache_Worker
+	threads: [4]^thread.Thread
+	for &worker, i in workers {
+		worker.cache = &cache
+		worker.writer = i % 2 == 0
+		threads[i] = thread.create_and_start_with_poly_data(&worker, proc(w: ^Cache_Worker) {
+			session := resumption_test_session("example.com")
+			defer session_clear(&session)
+			got: Session
+			defer session_clear(&got)
+			for round in 0 ..< 2000 {
+				if w.writer {
+					value := u8(round)
+					for j in 0 ..< 32 {
+						session.psk[j] = value
+					}
+					session.ticket[0] = value
+					session_cache_put(w.cache, &session)
+				} else if session_cache_get(w.cache, "example.com", time.now(), &got) {
+					for j in 0 ..< 32 {
+						if got.psk[j] != got.ticket[0] {
+							w.torn += 1
+							break
+						}
+					}
+				}
+			}
+		})
+	}
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	for worker in workers {
+		testing.expect_value(t, worker.torn, 0)
+	}
+	missing: Session
+	testing.expect(t, !session_cache_get(&cache, "other.example", time.now(), &missing))
+	testing.expect(t, !missing.usable)
 }

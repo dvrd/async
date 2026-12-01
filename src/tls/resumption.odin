@@ -57,11 +57,17 @@ Session :: struct {
 // Caller-owned. Slots are copies, so clearing the source session does not
 // drop a stored ticket. One live ticket per server name. Expired slots are
 // erased on lookup of that name and when a put needs a free slot.
+//
+// Safe for concurrent use, as Go's ClientSessionCache: connections that share
+// a cache take a copy of the session they offer (session_cache_get), so a put,
+// an eviction or an expiry sweep by another connection never changes it. Do
+// not copy a cache that is in use.
 Session_Cache :: struct {
 	slots: [SESSION_CACHE_CAP]Session,
 	live:  [SESSION_CACHE_CAP]bool,
 	order: [SESSION_CACHE_CAP]u64,
 	clock: u64,
+	lock:  sync.Mutex,
 }
 
 // allow must be non-nil and must return true only for replay-safe methods.
@@ -132,6 +138,7 @@ session_cache_clear :: proc(cache: ^Session_Cache) {
 	if cache == nil {
 		return
 	}
+	sync.guard(&cache.lock)
 	for i in 0 ..< SESSION_CACHE_CAP {
 		session_clear(&cache.slots[i])
 	}
@@ -159,6 +166,7 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 	if !session_offerable(session, name, time.now()) {
 		return false
 	}
+	sync.guard(&cache.lock)
 	slot := -1
 	oldest := -1
 	oldest_order := max(u64)
@@ -209,9 +217,41 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 }
 
 // Returns the slot for server_name only. An expired ticket for that name is
-// erased. Another name's ticket is left in place.
+// erased. Another name's ticket is left in place. The slot stays the cache's:
+// a later put for the name, an eviction or an expiry sweep overwrites it, so
+// a cache shared between connections is read with session_cache_get.
 session_cache_lookup :: proc(cache: ^Session_Cache, server_name: string, now: time.Time) -> ^Session {
-	if cache == nil || len(server_name) == 0 || len(server_name) > MAX_SERVER_NAME_SIZE {
+	if cache == nil {
+		return nil
+	}
+	sync.guard(&cache.lock)
+	return session_cache_slot(cache, server_name, now)
+}
+
+// Copies the session for server_name into out, under the cache's lock, and
+// reports whether there was one; out is cleared otherwise. The copy is the
+// caller's: nothing the cache does later changes it.
+session_cache_get :: proc(cache: ^Session_Cache, server_name: string, now: time.Time, out: ^Session) -> bool {
+	if out == nil {
+		return false
+	}
+	session_clear(out)
+	if cache == nil {
+		return false
+	}
+	sync.guard(&cache.lock)
+	slot := session_cache_slot(cache, server_name, now)
+	if slot == nil {
+		return false
+	}
+	out^ = slot^
+	return true
+}
+
+// session_cache_lookup with the cache's lock held.
+@(private)
+session_cache_slot :: proc(cache: ^Session_Cache, server_name: string, now: time.Time) -> ^Session {
+	if len(server_name) == 0 || len(server_name) > MAX_SERVER_NAME_SIZE {
 		return nil
 	}
 	for i in 0 ..< SESSION_CACHE_CAP {
@@ -697,11 +737,16 @@ session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
 	if conn.config.client_session_cache == nil {
 		return nil
 	}
-	candidate := session_cache_lookup(conn.config.client_session_cache, conn.config.server_name, now)
-	if !resumption_scope_matches(conn, candidate) {
+	// A copy: another connection may replace or evict the cache's slot while
+	// this handshake still needs the PSK.
+	if !session_cache_get(conn.config.client_session_cache, conn.config.server_name, now, &conn.offered) {
 		return nil
 	}
-	return candidate
+	if !resumption_scope_matches(conn, &conn.offered) {
+		session_clear(&conn.offered)
+		return nil
+	}
+	return &conn.offered
 }
 
 @(private)

@@ -871,6 +871,7 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 	conn.psk_offered = false
 	conn.psk_selected = false
 	conn.offered_session = nil
+	session_clear(&conn.offered)
 	conn.early_offered = false
 	conn.early_accepted = false
 	conn.early_rejected = false
@@ -889,7 +890,10 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 		}
 		size = bound
 		conn.psk_offered = true
-		conn.offered_session = chosen
+		if chosen != &conn.offered {
+			conn.offered = chosen^
+		}
+		conn.offered_session = &conn.offered
 		conn.early_offered = early
  } else if conn.config.remember_tickets {
   // Advertise psk_dhe_ke on the initial full handshake too; independent
@@ -1408,6 +1412,8 @@ client_handshake_secrets_install :: proc(conn: ^Conn) {
 @(private)
 handshake_keys_clear :: proc(conn: ^Conn) {
  client_auth_clear(conn)
+	conn.offered_session = nil
+	session_clear(&conn.offered)
 	clear_ephemeral_keys(&conn.ephemeral)
 	clear_handshake_keys(&conn.keys)
 	clear_connection_secrets(&conn.secrets)
