@@ -399,3 +399,38 @@ dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
 	header[1] ~= 1
 	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Ignore)
 }
+
+// A refusal without the question moves on whatever follows its header: an
+// EDNS OPT record in the additional section, or more than one question count.
+// A refusal for another question is still not this query's.
+@(test)
+dns_refusal_with_records_but_no_question_moves_to_the_next_server :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	// Header with ARCOUNT 1, then an OPT pseudo-record: root name, type 41,
+	// class 1232 (payload size), TTL 0, RDLENGTH 0.
+	reply := [23]u8{}
+	reply[0], reply[1] = u8(s.q._id >> 8), u8(s.q._id)
+	reply[11] = 1
+	reply[13], reply[14], reply[15], reply[16] = 0, 41, 0x04, 0xd0
+
+	for rcode in ([]u8{2, 5}) {
+		reply[2], reply[3] = 0x81, 0x80 | rcode
+		testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Retry)
+		reply[5] = 2
+		testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Retry)
+		reply[5] = 0
+	}
+
+	// The same reply as a success or another error is malformed, and one that
+	// is not a response, or not for this query, is not accepted.
+	reply[3] = 0x80
+	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Malformed)
+	reply[3] = 0x84
+	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Malformed)
+	reply[2], reply[3] = 0x01, 0x82
+	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Malformed)
+	reply[2] = 0x81
+	reply[1] ~= 1
+	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Ignore)
+}

@@ -845,18 +845,17 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8) -> DNS_Status {
 	if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x0040 != 0 {
 		return .Malformed
 	}
-	// Some servers and rate limiters refuse with the header alone. That says
-	// nothing about the name: try the next server, as for a full refusal.
-	if dns_u16(p, 4) == 0 && len(p) == 12 && (flags & 15 == 2 || flags & 15 == 5) {
-		return .Retry
-	}
+	// Some servers and rate limiters refuse without the question, with the
+	// header alone or with an EDNS OPT record after it. That says nothing about
+	// the name: try the next server, as for a full refusal.
+	refused := flags & 15 == 2 || flags & 15 == 5
 	if dns_u16(p, 4) != 1 {
-		return .Malformed
+		return .Retry if refused else .Malformed
 	}
 	question: DNS_Name
 	n, ok := dns_read_name(p, 12, &question)
 	if !ok || len(p) - 12 - n < 4 {
-		return .Malformed
+		return .Retry if refused else .Malformed
 	}
 	if !dns_equal(&question, &q._work.aliases[q._aliases - 1]) || dns_u16(p, 12 + n) != q._type || dns_u16(p, 14 + n) != 1 {
 		return .Ignore
@@ -868,7 +867,7 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8) -> DNS_Status {
 	if rcode == 3 {
 		return .Name_Error
 	}
-	if rcode == 2 || rcode == 5 {
+	if refused {
 		return .Retry
 	}
 	if rcode != 0 {
