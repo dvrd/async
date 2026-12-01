@@ -1146,14 +1146,15 @@ conn_reset_ack_reclaims_retained_send_window :: proc(t: ^testing.T) {
 @(test)
 conn_capacity_query_does_not_allocate_or_recycle_closed_ids :: proc(t: ^testing.T) {
 	limits := wide_limits()
-	limits.max_streams = 64
+	limits.max_streams = 2 * quic.CONNECTION_STREAMS
 	p := open_pair(t, limits, false)
 	defer close_pair(p)
 	settle(t, p)
 	before := quic.remaining_stream_records(p.client)
 	testing.expect_value(t, quic.stream_admission(p.client, 0), .None)
 	testing.expect_value(t, quic.remaining_stream_records(p.client), before)
-	for id: u64 = 0; id < 128; id += 4 {
+	full := u64(4 * quic.CONNECTION_STREAMS)
+	for id: u64 = 0; id < full; id += 4 {
 		_, e := quic.write(p.client, id, nil, false)
 		if e == .Capacity {
 			break
@@ -1161,7 +1162,7 @@ conn_capacity_query_does_not_allocate_or_recycle_closed_ids :: proc(t: ^testing.
 		testing.expect_value(t, e, .None)
 	}
 	testing.expect_value(t, quic.remaining_stream_records(p.client), 0)
-	testing.expect_value(t, quic.stream_admission(p.client, 128), .Capacity)
+	testing.expect_value(t, quic.stream_admission(p.client, full), .Capacity)
 }
 
 @(test)

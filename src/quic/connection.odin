@@ -29,7 +29,11 @@ import "core:net"
 import "core:time"
 import "shared:async/tls"
 
-CONNECTION_STREAMS :: 32
+// Stream records, each holding one stream in both directions until it is
+// closed. HTTP/3 lets its peer hold 16 bidirectional and 16 unidirectional
+// streams at once and opens three unidirectional streams of its own, 35 in
+// all; a peer within those limits must never meet a full table.
+CONNECTION_STREAMS :: 40
 
 // Default per-stream window. Stream_Windows raises it for one connection.
 CONNECTION_STREAM_BYTES :: 256

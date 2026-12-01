@@ -242,6 +242,28 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	testing.expect(t, fits && !beyond)
 }
 
+// HTTP/3 lets the peer hold 16 streams of each kind open at once and opens
+// three unidirectional streams of its own: the record table holds them all.
+@(test)
+stream_table_holds_the_streams_http3_allows :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.role = .Server
+	c.recv_streams = {16, 16}
+	for id in ([?]u64{3, 7, 11}) {
+		_, e := open_local(c, id)
+		testing.expect_value(t, e, Connection_Error.None)
+	}
+	// The client's 16th bidirectional and unidirectional streams open all below them.
+	for id in ([?]u64{15 * 4, 15 * 4 + 2}) {
+		_, closed, e := peer_record(c, id)
+		testing.expect_value(t, e, Connection_Error.None)
+		testing.expect(t, !closed)
+	}
+	testing.expect_value(t, free_records(c), CONNECTION_STREAMS - 35)
+}
+
 // A packet carrying post-handshake CRYPTO bytes that recovery declared lost
 // sends its bytes again, without waiting for a PTO (RFC 9000 section 13.3).
 @(test)
