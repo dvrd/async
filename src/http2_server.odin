@@ -114,7 +114,9 @@ H2_Server_Config :: struct {
 	// HTTP_DEFAULT_MAX_BODY_SIZE.
 	max_request_body_bytes:  i64,
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441), so a client may
-	// open tunnels with :protocol (h2_tunnel_accept).
+	// open tunnels with :protocol (h2_tunnel_accept). Every well-formed
+	// :protocol reaches the handler, not only websocket (H2_Request.protocol):
+	// a handler answers one it does not support with 501 (Not Implemented).
 	enable_connect_protocol: bool,
 	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
 	// value sends it at the handler's first body read of a request that
@@ -269,7 +271,10 @@ H2_Stream_Id :: struct {
 H2_Request :: struct {
 	id:             H2_Stream_Id,
 	// Pseudo-headers. protocol is the :protocol of an extended CONNECT
-	// (RFC 8441), "" otherwise. A handler that answers with an exchange
+	// (RFC 8441), "" otherwise: any token the client sent, websocket or
+	// another (connect-udp, connect-ip). A handler that does not support it
+	// answers 501 (Not Implemented, RFC 9110 section 15.6.2) with h2_respond
+	// rather than h2_tunnel_accept. A handler that answers with an exchange
 	// initialises it with .HEAD when method is "HEAD" and .GET otherwise.
 	method:         string,
 	scheme:         string,

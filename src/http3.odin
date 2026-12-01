@@ -183,7 +183,9 @@ H3_Listener_Config :: struct {
 	// Send ECN marks when the path supports them.
 	ecn:                         bool,
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220), so a client may
-	// open tunnels with :protocol (h3_tunnel_accept).
+	// open tunnels with :protocol (h3_tunnel_accept). Every well-formed
+	// :protocol reaches the handler, not only websocket (H3_Request.protocol):
+	// a handler answers one it does not support with 501 (Not Implemented).
 	enable_connect_protocol:     bool,
 	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
 	// value sends it as soon as the head of a request that carries expect:
@@ -248,7 +250,10 @@ H3_Listener :: struct {
 H3_Request :: struct {
 	id:             H3_Stream_Id,
 	// Pseudo-headers. protocol is the :protocol of an extended CONNECT
-	// (RFC 9220), "" otherwise. A handler that answers with an exchange
+	// (RFC 9220), "" otherwise: any token the client sent, websocket or
+	// another (connect-udp, connect-ip). A handler that does not support it
+	// answers 501 (Not Implemented, RFC 9110 section 15.6.2) with h3_respond
+	// rather than h3_tunnel_accept. A handler that answers with an exchange
 	// initialises it with .HEAD when method is "HEAD" and .GET otherwise.
 	method:         string,
 	scheme:         string,

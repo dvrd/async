@@ -125,6 +125,8 @@ Server_Config :: struct {
 	// sets http2.enable_connect_protocol and http3.enable_connect_protocol
 	// (each stays set when the caller set it), so the server advertises
 	// extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1 upgrades need nothing.
+	// An extended CONNECT for another protocol (request_upgrade says which)
+	// reaches the handler too, which answers 501 when it does not support it.
 	websocket:         bool,
 	// Never send 100 (Continue) to a request that carries expect:
 	// 100-continue, over any protocol: sets http1.no_continue,
@@ -740,7 +742,9 @@ request_path :: proc(r: ^Server_Request) -> string {
 
 // The protocol the request asks to switch to: HTTP/1.1's Upgrade (when
 // Connection lists it), HTTP/2's and HTTP/3's :protocol of an extended
-// CONNECT; "" otherwise.
+// CONNECT; "" otherwise. Any well-formed protocol reaches the handler, not
+// only websocket: a handler answers one it does not support with 501 (Not
+// Implemented), as Go's net/http leaves it to the handler.
 request_upgrade :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""

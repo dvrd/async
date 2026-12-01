@@ -29,6 +29,9 @@ H3E_CHUNK :: 16384
 
 H3E_Route :: enum {
 	Unknown,
+	// An extended CONNECT for a protocol the handler does not support: it
+	// records the :protocol it saw and answers 501.
+	Udp,
 	Hello,
 	Echo,
 	Big,
@@ -107,6 +110,13 @@ H3E_App :: struct {
 	// The peer's port of each of the first requests: a new QUIC connection
 	// from the pool comes from a new UDP socket.
 	peer_ports:    [8]int,
+	// /udp: the request's :protocol and method as the handler saw them, and
+	// whether its 501 went to h3_respond.
+	udp_protocol:   [32]u8,
+	udp_protocol_n: int,
+	udp_method:     [16]u8,
+	udp_method_n:   int,
+	udp_answered:   bool,
 }
 
 // One request's handler state, in request.user.
@@ -141,6 +151,8 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Big
 	case "/defer":
 		return .Defer
+	case "/udp":
+		return .Udp
 	case "/direct":
 		return .Direct
 	case "/step", "/local":
@@ -309,6 +321,16 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 	case .Unknown:
 		if !q.responded && !h3e_respond(l, request, q, 404, 0) {
 			return .Done
+		}
+		h3e_submit(q, 0, nil)
+	case .Udp:
+		if !q.responded {
+			app.udp_protocol_n = copy(app.udp_protocol[:], request.protocol)
+			app.udp_method_n = copy(app.udp_method[:], request.method)
+			if !h3e_respond(l, request, q, 501, 0) {
+				return .Done
+			}
+			app.udp_answered = true
 		}
 		h3e_submit(q, 0, nil)
 	case .Hello:
@@ -755,6 +777,51 @@ h3_listener_idle_sleeps :: proc(t: ^testing.T) {
 	resumes := intrinsics.atomic_load(&app.resumes) - before
 	testing.expectf(t, resumes < 10, "%d resumes in 2 s of silence", resumes)
 	h3e_stop(t, &app)
+}
+
+// An extended CONNECT whose :protocol is well formed but not websocket
+// (RFC 9298's connect-udp) is the handler's to judge, as in Go's net/http: it
+// reaches the handler with that protocol, and the handler, which does not
+// support it, answers 501 (RFC 9110 section 15.6.2). The capsule's client
+// takes the non-2xx answer as a tunnel refused (.Protocol), not a reset.
+@(test)
+h3_listener_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(http3.Pool)
+	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+
+	tunnel := new(http3.Client_Connect)
+	deadline := time.time_add(time.now(), 10 * time.Second)
+	opened := http3.pool_connect_open(
+		pool,
+		{net.IP4_Loopback, app.port},
+		"synthetic.invalid",
+		{method = "CONNECT", protocol = "connect-udp", target = "/udp", authority = "synthetic.invalid"},
+		roots.roots[:roots.count],
+		deadline,
+		tunnel,
+	)
+	testing.expectf(t, opened == .Protocol, "a non-2xx answer refuses the tunnel: %v", opened)
+	free(tunnel)
+
+	http3.pool_close(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+
+	testing.expect(t, app.udp_answered, "the handler answered 501")
+	testing.expect_value(t, string(app.udp_protocol[:app.udp_protocol_n]), "connect-udp")
+	testing.expect_value(t, string(app.udp_method[:app.udp_method_n]), "CONNECT")
+	testing.expect_value(t, app.resets, 0)
 }
 
 // RFC 9220 tunnels opened by the http/v3 capsule's client: one echoed by the

@@ -34,6 +34,9 @@ H2E_REFUSED_BYTES :: 4321
 
 H2E_Route :: enum {
 	Unknown,
+	// An extended CONNECT for a protocol the handler does not support: it
+	// records the :protocol it saw and answers 501.
+	Udp,
 	Hello,
 	Echo,
 	Big,
@@ -152,6 +155,11 @@ H2E_App :: struct {
 	// The worker's silence ended. The app's, not the request's: a request
 	// reset during the silence is freed before the worker finishes.
 	quiet_worked:   bool,
+	// /udp: the request's :protocol and method as the handler saw them.
+	udp_protocol:   [32]u8,
+	udp_protocol_n: int,
+	udp_method:     [16]u8,
+	udp_method_n:   int,
 }
 
 H2E_Conn :: struct {
@@ -207,6 +215,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Endless
 	case "/drain":
 		return .Drain
+	case "/udp":
+		return .Udp
 	case "/direct":
 		return .Direct
 	case "/step":
@@ -556,6 +566,15 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 	case .Unknown:
 		if !q.responded && !h2e_respond(server, request, q, 404, 0) {
 			return .Done
+		}
+		_ = h2e_submit(q, 0, nil)
+	case .Udp:
+		if !q.responded {
+			app.udp_protocol_n = copy(app.udp_protocol[:], request.protocol)
+			app.udp_method_n = copy(app.udp_method[:], request.method)
+			if !h2e_respond(server, request, q, 501, 0) {
+				return .Done
+			}
 		}
 		_ = h2e_submit(q, 0, nil)
 	case .Hello:
@@ -1665,6 +1684,48 @@ h2_server_tunnels_both_ways :: proc(t: ^testing.T) {
 		testing.expectf(t, seen.echoed == 5, "%s: echoed %d bytes", name, seen.echoed)
 		testing.expectf(t, seen.finished, "%s: finished", name)
 	}
+}
+
+// An extended CONNECT whose :protocol is well formed but not websocket
+// (RFC 9298's connect-udp) is the handler's to judge, as in Go's net/http: it
+// reaches the handler with that protocol, and the handler, which does not
+// support it, answers 501 (RFC 9110 section 15.6.2). The connection goes on.
+@(test)
+h2_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {enable_connect_protocol = true})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		send, _, _ := http2.connection_connect_protocol(&cl.c)
+		if send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	st := h2e_client_open(&cl, "CONNECT", "/udp", false, "connect-udp")
+	if testing.expect(t, st != nil, "/udp opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "/udp answered")
+		testing.expect_value(t, st.status, 501)
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the answer ended")
+		testing.expect(t, !st.reset, "answered, not reset")
+	}
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, string(app.udp_protocol[:app.udp_protocol_n]), "connect-udp")
+	testing.expect_value(t, string(app.udp_method[:app.udp_method_n]), "CONNECT")
 }
 
 // h2_tunnel_wake_at on a server tunnel whose step does nothing else: a
