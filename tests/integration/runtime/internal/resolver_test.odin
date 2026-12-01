@@ -1146,6 +1146,68 @@ dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^tes
 	}
 }
 
+// After a truncated UDP answer the family asks the same server over TCP. A
+// TCP answer to another question (a wrong ID), or a connection that ends after
+// the 2-byte length, is that server's failure: nothing else comes on the
+// connection, so the family asks the next server, which answers over UDP.
+@(test)
+dns_failed_tcp_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 30 * time.Second)
+		for wrong_id in ([]bool{true, false}) {
+			s := new(DNS_Run)
+			defer free(s)
+			next, opened := dns_fake_open()
+			if !opened {
+				testing.fail_now(t, "no second fake nameserver")
+			}
+			defer net.close(next.socket)
+			if !dns_run_begin(s, .A_Only, 2 * time.Second, 0, &next) {
+				testing.fail_now(t, "no fake nameserver")
+			}
+			listener, listening := dns_fake_tcp_listen(&s.fake)
+			defer if listening {
+				net.close(listener)
+			}
+			first, again, second: DNS_Fake_Question
+			ok := listening && dns_fake_receive(&s.fake, &first)
+			ok = ok && dns_fake_answer(&s.fake, &first, 0, false, 0x8380)
+			client: net.TCP_Socket
+			accepted := false
+			if ok {
+				client, accepted = dns_fake_tcp_accept(listener, &again)
+			}
+			ok = ok && accepted
+			if ok {
+				framed: [600]u8
+				message := dns_fake_message(&again, 0, true)
+				dns_put16(framed[:], 0, len(message))
+				copy(framed[2:], message)
+				sent: net.Network_Error
+				if wrong_id {
+					dns_put16(framed[:], 2, dns_u16(framed[:], 2) ~ 0xffff)
+					_, sent = net.send_tcp(client, framed[:2 + len(message)])
+				} else {
+					_, sent = net.send_tcp(client, framed[:2])
+				}
+				ok = sent == nil
+				net.close(client)
+			}
+			ok = ok && dns_fake_receive(&next, &second) && dns_fake_answer(&next, &second, 0, true)
+			if ok {
+				dns_run_wait(s)
+				testing.expectf(t, s.status == .Success, "wrong id %v: %v", wrong_id, s.status)
+				results := dns_run_results(s)
+				testing.expect_value(t, len(results), 1)
+				if len(results) == 1 {
+					testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+				}
+			}
+			dns_run_end(t, s, ok)
+		}
+	}
+}
+
 // A family waiting on its TCP answer is closed like one waiting on UDP: by
 // close_dns or by cancelling the task, its TCP socket included.
 @(test)
