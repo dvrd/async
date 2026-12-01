@@ -348,7 +348,9 @@ connection_read :: proc(c: ^Connection, handle: Stream_Handle, buffer: []u8) -> 
 // Drops everything the stream holds unread and returns its connection
 // credit; the stream gets no credit back, so its peer is not invited to send
 // more. For a stream the application abandons (it resets it, or stops
-// reading); the engine drops a reset stream's octets itself.
+// reading); the engine drops a reset stream's octets itself, except a
+// NO_ERROR reset after the peer's END_STREAM, whose message is kept until
+// read.
 connection_read_drop :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
