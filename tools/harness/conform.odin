@@ -37,6 +37,11 @@ Conform_Case :: struct {
 	id, outcome, detail: string,
 }
 
+// The case counts of the pinned h2spec (v2.6.0) and Autobahn|Testsuite
+// (0.10.9, 12.* and 13.* excluded) runs; change them with the pins.
+CONFORM_H2SPEC_CASES :: 146
+CONFORM_AUTOBAHN_CASES :: 301
+
 conform_main :: proc() {
 	work := job_directory
 	report := object()
@@ -50,13 +55,19 @@ conform_main :: proc() {
 	build_program(CONFORM_SOURCE, binary, work, interop_label("build"), {"-vet", "-warnings-as-errors"})
 	cases: []Conform_Case
 	expected_file: string
+	// Every case the pinned suite runs. A suite that stops early (its peer
+	// crashed, a container was cut short) reports only the cases it reached,
+	// so a smaller count fails the run instead of passing on a partial set.
+	total: int
 	switch os.args[1] {
 	case "interop-h2spec":
 		cases = conform_h2spec(work, binary)
 		expected_file = "h2spec.expected"
+		total = CONFORM_H2SPEC_CASES
 	case "interop-autobahn":
 		cases = conform_autobahn(work, binary)
 		expected_file = "autobahn.expected"
+		total = CONFORM_AUTOBAHN_CASES
 	}
 	expected := conform_expected(join(CONFORM_SOURCE, expected_file))
 	rows := array()
@@ -100,7 +111,7 @@ conform_main :: proc() {
 		listed,
 		unexpected,
 	)
-	require(len(cases) > 0, "the suite ran no case")
+	require(len(cases) == total, fmt.tprintf("the suite ran %d of its %d cases", len(cases), total))
 	require(unexpected == 0, fmt.tprintf("%d unexpected failures", unexpected))
 	put(&report, "passed", B(true))
 	if path != "" {
