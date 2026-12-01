@@ -1166,3 +1166,63 @@ server_hello_selecting_a_psk_under_another_hash_is_unoffered :: proc(t: ^testing
 		}
 	}
 }
+
+// A HelloRetryRequest for TLS_AES_128_GCM_SHA256 with the given extensions.
+hrr_test_message :: proc(dst: []u8, extensions: []u8) -> []u8 {
+	at := 4
+	hello_put_u16(dst, &at, 0x0303)
+	for value, i in HELLO_RETRY_REQUEST_RANDOM {dst[at + i] = value}; at += 32
+	dst[at] = 0; at += 1
+	hello_put_u16(dst, &at, 0x1301)
+	dst[at] = 0; at += 1
+	hello_put_u16(dst, &at, u16(len(extensions)))
+	at += copy(dst[at:], extensions)
+	dst[0] = 2
+	retry_put_u24(dst, 1, at - 4)
+	return dst[:at]
+}
+
+// RFC 8446 §4.1.4: a HelloRetryRequest carries supported_versions with
+// TLS 1.3, must change the ClientHello, and carries nothing the client did
+// not offer. The Compatible offer shares X25519 and offers no other group,
+// so any key_share request is invalid; with no key_share a cookie is the
+// only change, so it is required. No case writes a second ClientHello.
+@(test)
+client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
+	cases := []struct {
+		name:       string,
+		extensions: []u8,
+		want:       Error,
+	} {
+		{"cookie", {0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 7}, nil},
+		{"key_share for X25519, already shared", {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 29}, .Invalid_Retry_Group},
+		{"key_share for P-256, not offered", {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 23}, .Invalid_Retry_Group},
+		{"no cookie and no key_share", {0, 43, 0, 2, 3, 4}, .Missing_Retry_Cookie},
+		{"no supported_versions", {0, 44, 0, 3, 0, 1, 7}, .Missing_Supported_Versions},
+		{"TLS 1.2 in supported_versions", {0, 43, 0, 2, 3, 3, 0, 44, 0, 3, 0, 1, 7}, .Unsupported_TLS_Version},
+		{"unknown extension", {0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 7, 0xfa, 0xfa, 0, 0}, .Unsolicited_Extension},
+		{"server_name", {0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 7, 0, 0, 0, 0}, .Unsolicited_Extension},
+		{"supported_versions twice", {0, 43, 0, 2, 3, 4, 0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 7}, .Repeated_Extension},
+		{"cookie twice", {0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 7, 0, 44, 0, 3, 0, 1, 7}, .Repeated_Extension},
+	}
+	for c in cases {
+		storage: [MAX_HELLO_RETRY_REQUEST_SIZE]u8
+		retry := hrr_test_message(storage[:], c.extensions)
+		_, decoded := hello_retry_request_decode(retry)
+		testing.expectf(t, decoded == c.want, "%s: decode got %v, want %v", c.name, decoded, c.want)
+
+		conn := new(Conn)
+		defer free(conn)
+		layout_test_hello(conn, false)
+		conn.phase = .Awaiting_Server_Hello
+		accepted := server_hello_retry_accept(conn, retry)
+		testing.expectf(t, accepted == c.want, "%s: accept got %v, want %v", c.name, accepted, c.want)
+		if c.want == nil {
+			testing.expect_value(t, conn.phase, Conn_Phase.Hello_Retry_Received)
+			testing.expect(t, conn.retry_client_hello_size > 0)
+		} else {
+			testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+			testing.expectf(t, conn.retry_client_hello_size == 0, "%s: a second ClientHello was prepared", c.name)
+		}
+	}
+}
