@@ -1083,35 +1083,13 @@ bytes_test_conn :: proc(conn: ^Conn, state: ^Bytes_Test_Transport) {
 	}
 }
 
-// A TLS 1.3 ServerHello for TLS_AES_128_GCM_SHA256 over X25519, 90 bytes.
-unaligned_test_server_hello :: proc(dst: []u8) -> []u8 {
-	at := 4
-	hello_put_u16(dst, &at, 0x0303)
-	for i in 0 ..< 32 {dst[at + i] = u8(i + 1)}; at += 32
-	dst[at] = 0; at += 1
-	hello_put_u16(dst, &at, 0x1301)
-	dst[at] = 0; at += 1
-	hello_put_u16(dst, &at, 6 + 40)
-	hello_put_u16(dst, &at, 43)
-	hello_put_u16(dst, &at, 2)
-	hello_put_u16(dst, &at, 0x0304)
-	hello_put_u16(dst, &at, 51)
-	hello_put_u16(dst, &at, 36)
-	hello_put_u16(dst, &at, u16(Named_Group.X25519))
-	hello_put_u16(dst, &at, 32)
-	for i in 0 ..< 32 {dst[at + i] = 9}; at += 32
-	dst[0] = 2
-	retry_put_u24(dst, 1, at - 4)
-	return dst[:at]
-}
-
 // RFC 8446 §5.1: a message that precedes a key change ends its record. A
 // ServerHello followed by the first bytes of EncryptedExtensions in the same
 // plaintext record fails before any handshake key exists.
 @(test)
 server_hello_sharing_its_record_with_encrypted_extensions_is_unaligned :: proc(t: ^testing.T) {
 	storage: [128]u8
-	hello := unaligned_test_server_hello(storage[:])
+	hello := sh_test_server_hello(storage[:])
 	wire: [dynamic]u8
 	defer delete(wire)
 	header := record_header_encode({content_type = .Handshake, legacy_version = LEGACY_TLS_1_2, length = u16(len(hello) + 4)})
@@ -1160,6 +1138,31 @@ server_finished_followed_by_a_byte_is_a_record_boundary_violation :: proc(t: ^te
 			testing.expect_value(t, conn.phase, Conn_Phase.Failed)
 			testing.expect(t, !conn.handshake_receive.initialized)
 			testing.expect(t, !conn.application.receive.initialized)
+		}
+	}
+}
+
+// Sessions hold SHA-256 PSKs: a ServerHello that selects the PSK with a
+// SHA-384 suite fails before the key schedule starts; the same answer
+// without the PSK gets past that check.
+@(test)
+server_hello_selecting_a_psk_under_another_hash_is_unoffered :: proc(t: ^testing.T) {
+	for psk_index in ([]int{0, -1}) {
+		storage: [128]u8
+		hello := sh_test_server_hello(storage[:], suite = 0x1302, psk_index = psk_index)
+		conn := new(Conn)
+		defer free(conn)
+		conn.phase = .Awaiting_Server_Hello
+		// The Upstream offer carries TLS_AES_256_GCM_SHA384.
+		conn.config = {server_name = "fixture.invalid", offer = .Upstream}
+		conn.psk_offered = true
+		err := server_hello_accept(conn, hello)
+		if psk_index == 0 {
+			testing.expect_value(t, err, Error(.Unoffered_Cipher))
+			testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+			testing.expect(t, !conn.handshake_receive.initialized)
+		} else {
+			testing.expectf(t, err != Error(.Unoffered_Cipher), "no PSK: got %v", err)
 		}
 	}
 }

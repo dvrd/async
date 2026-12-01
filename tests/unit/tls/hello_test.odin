@@ -260,3 +260,53 @@ compatible_hello_without_tls12_offers_tls13_alone :: proc(t: ^testing.T) {
 		testing.expect(t, resumption_extension_offset(wire, u16(Extension_Type.Application_Layer_Protocol_Negotiation)) > 0)
 	}
 }
+
+// A TLS 1.3 ServerHello with an empty session id: suite, an X25519 share
+// unless share is false, and a pre_shared_key selecting psk_index when it is
+// not negative.
+sh_test_server_hello :: proc(dst: []u8, suite: u16 = 0x1301, share := true, psk_index := -1) -> []u8 {
+	at := 4
+	hello_put_u16(dst, &at, 0x0303)
+	for i in 0 ..< 32 {dst[at + i] = u8(i + 1)}; at += 32
+	dst[at] = 0; at += 1
+	hello_put_u16(dst, &at, suite)
+	dst[at] = 0; at += 1
+	extensions_at := at
+	at += 2
+	hello_put_u16(dst, &at, 43)
+	hello_put_u16(dst, &at, 2)
+	hello_put_u16(dst, &at, 0x0304)
+	if share {
+		hello_put_u16(dst, &at, 51)
+		hello_put_u16(dst, &at, 36)
+		hello_put_u16(dst, &at, u16(Named_Group.X25519))
+		hello_put_u16(dst, &at, 32)
+		for i in 0 ..< 32 {dst[at + i] = 9}; at += 32
+	}
+	if psk_index >= 0 {
+		hello_put_u16(dst, &at, 41)
+		hello_put_u16(dst, &at, 2)
+		hello_put_u16(dst, &at, u16(psk_index))
+	}
+	retry_put_u16(dst, extensions_at, u16(at - extensions_at - 2))
+	dst[0] = 2
+	retry_put_u24(dst, 1, at - 4)
+	return dst[:at]
+}
+
+// RFC 8446 §4.2.11: the server selects one of the identities the client
+// offered, and the client offers one; a PSK in psk_dhe_ke mode still carries
+// the server's key_share (§4.2.9).
+@(test)
+server_hello_pre_shared_key_selection_checks :: proc(t: ^testing.T) {
+	storage: [128]u8
+	hello, err := engine_server_hello_decode(sh_test_server_hello(storage[:], psk_index = 0), true)
+	testing.expect_value(t, err, nil)
+	testing.expect(t, hello.psk_selected)
+	_, err = engine_server_hello_decode(sh_test_server_hello(storage[:], psk_index = 1), true)
+	testing.expect_value(t, err, Error(.Unsolicited_Extension))
+	_, err = engine_server_hello_decode(sh_test_server_hello(storage[:], psk_index = 0), false)
+	testing.expect_value(t, err, Error(.Unsolicited_Extension))
+	_, err = engine_server_hello_decode(sh_test_server_hello(storage[:], share = false, psk_index = 0), true)
+	testing.expect_value(t, err, Error(.Missing_Key_Share))
+}
