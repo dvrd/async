@@ -564,6 +564,24 @@ h1_server_upgrade_keeps_prefetched :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.stats.requests, u64(1))
 }
 
+// An HTTP/1.0 request's Upgrade field is ignored (RFC 9110 section 7.8): the
+// handler is offered no upgrade and answers as usual, and the connection
+// closes after the response instead of switching protocols.
+@(test)
+h1_server_ignores_upgrade_on_http_1_0 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body, f.upgrade = 200, -2, "ok", true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /chat HTTP/1.0\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: example/1\r\n\r\n")
+		buffer: [256]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	})
+	testing.expect(t, !f.upgraded, "an HTTP/1.0 request switched protocols")
+	testing.expect_value(t, f.requests, 1)
+}
+
 // An idle connection closes once shut down, without a response.
 @(test)
 h1_server_shutdown_closes_idle :: proc(t: ^testing.T) {

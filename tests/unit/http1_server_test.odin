@@ -70,9 +70,12 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 		testing.expectf(t, h1_request_wants_close(&request) == test.close, "%v %v", test.version, test.headers)
 	}
 
-	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}), "websocket")
-	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}}), "")
-	testing.expect_value(t, h1_request_upgrade({{"Connection", "upgrade"}}), "")
+	offered := []http.Header{{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", offered), "websocket")
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", {{"Upgrade", "websocket"}}), "")
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", {{"Connection", "upgrade"}}), "")
+	// RFC 9110 section 7.8: an HTTP/1.0 request's Upgrade field is ignored.
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.0", offered), "")
 }
 
 // The rate rules' balance (rate_debt_*, shared by the HTTP/1.1 transfers and

@@ -126,7 +126,8 @@ H1_Request :: struct {
 	version:                         string,
 	// Expect: 100-continue; never for HTTP/1.0.
 	expects_continue:                bool,
-	// The Upgrade field's value when Connection lists "upgrade", "" otherwise.
+	// The Upgrade field's value when Connection lists "upgrade", "" otherwise;
+	// never for HTTP/1.0, whose Upgrade field is ignored (RFC 9110 section 7.8).
 	upgrade:                         string,
 	// The request's operation scope; valid until the request ends.
 	allocator:                       mem.Allocator,
@@ -986,7 +987,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		headers          = head.headers,
 		content_length   = i64(head.content_length),
 		expects_continue = head.expect_continue,
-		upgrade          = h1_request_upgrade(head.headers),
+		upgrade          = h1_request_upgrade(head.version, head.headers),
 		allocator        = allocator,
 	}
 	c._at = length
@@ -1611,9 +1612,15 @@ h1_request_target :: proc(raw: string) -> string {
 	return line[first + 1:last]
 }
 
-// The Upgrade field's value when a Connection field lists "upgrade".
+// The Upgrade field's value when a Connection field lists "upgrade". An
+// HTTP/1.0 request's Upgrade field is ignored: a server MUST ignore it (RFC
+// 9110 section 7.8), since an HTTP/1.0 proxy may have forwarded it without
+// understanding Connection.
 @(private)
-h1_request_upgrade :: proc(headers: []http.Header) -> string {
+h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {
+	if version == v1.HTTP_VERSION_1_0 {
+		return ""
+	}
 	listed := false
 	value := ""
 
