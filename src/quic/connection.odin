@@ -38,6 +38,18 @@ CONNECTION_CRYPTO_BYTES :: 2048
 CONNECTION_MAX_DATAGRAM :: K_MAX_DATAGRAM
 CID_CAP :: 20
 
+// AEAD limits (RFC 9001 section 6.6). A connection seals at most
+// AEAD_CONFIDENTIALITY_LIMIT packets under one AES-GCM 1-RTT key: it starts a
+// key update at AEAD_KEY_UPDATE_AT, and closes with AEAD_LIMIT_REACHED if the
+// key is still in use at the limit. ChaCha20-Poly1305 has no practical
+// confidentiality limit. At the integrity limit of packets that failed
+// authentication, across every key, it closes with AEAD_LIMIT_REACHED.
+AEAD_CONFIDENTIALITY_LIMIT :: u64(1) << 23
+AEAD_KEY_UPDATE_AT :: AEAD_CONFIDENTIALITY_LIMIT / 2
+AEAD_INTEGRITY_LIMIT_AES_GCM :: u64(1) << 52
+AEAD_INTEGRITY_LIMIT_CHACHA20 :: u64(1) << 36
+AEAD_LIMIT_REACHED :: u64(0xf)
+
 Connection_Error :: enum {
 	None,
 	Invalid,
@@ -202,6 +214,11 @@ Connection :: struct {
 	await_update:                                bool,
 	// The peer moved to a key phase our send keys must still follow.
 	follow_peer_update:                          bool,
+	// 1-RTT packets sealed under the current write key, the key phase they
+	// count, and packets of any level that failed authentication.
+	aead_sealed:                                 u64,
+	aead_sealed_phase:                           u8,
+	aead_failed:                                 u64,
 	udp_hold:                                    [CONNECTION_MAX_DATAGRAM]u8,
 	udp_hold_len:                                int,
 	udp_hold_eliciting:                          bool,
@@ -752,7 +769,11 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		}
 		note_unparsed(c, path, len(datagram))
 		c.reason = "decrypt"
-		return discard_reset(c, datagram)
+		result := discard_reset(c, datagram)
+		if result == .Discarded && oerr == .Authentication_Failed && aead_open_failed(c) {
+			return .Protocol
+		}
+		return result
 	}
 	if fields.reserved_bits != 0 {
 		fail(c, "authenticated reserved bits")
@@ -2262,9 +2283,60 @@ seal_and_emit :: proc(
 			break
 		}
 	}
+	// After recovery_emit, so a key update this starts counts from the next
+	// packet number.
+	if level == .One_RTT {
+		aead_packet_sealed(c)
+	}
 	copy(dst[:total], packet[:total])
 	_ = stream_off
 	return total, .None
+}
+
+// Counts a 1-RTT packet sealed under the current write key. Halfway to the
+// confidentiality limit it starts a key update, which the peer's
+// acknowledgment of the last update must have allowed; a key still in use at
+// the limit closes the connection with AEAD_LIMIT_REACHED (RFC 9001 section
+// 6.6).
+@(private)
+aead_packet_sealed :: proc(c: ^Connection) {
+	keys := &c.hs.one_rtt_write
+	if keys.phase != c.aead_sealed_phase {
+		c.aead_sealed_phase = keys.phase
+		c.aead_sealed = 0
+	}
+	c.aead_sealed += 1
+	if keys.aead != .AES_128_GCM || c.phase != .Established {
+		return
+	}
+	if c.aead_sealed >= AEAD_KEY_UPDATE_AT && !keys.update_pending && !c.follow_peer_update {
+		if update_keys(c) == .None {
+			c.aead_sealed_phase = keys.phase
+			c.aead_sealed = 0
+			return
+		}
+	}
+	// The CONNECTION_CLOSE still goes out under this key.
+	if c.aead_sealed >= AEAD_CONFIDENTIALITY_LIMIT - 1 {
+		fail(c, "AEAD confidentiality limit", AEAD_LIMIT_REACHED)
+	}
+}
+
+// Counts a received packet that failed authentication, and reports whether
+// that reached the integrity limit, which fails the connection with
+// AEAD_LIMIT_REACHED (RFC 9001 section 6.6).
+@(private)
+aead_open_failed :: proc(c: ^Connection) -> bool {
+	c.aead_failed += 1
+	limit := AEAD_INTEGRITY_LIMIT_AES_GCM
+	if c.hs.one_rtt_read.initialized && c.hs.one_rtt_read.aead == .ChaCha20_Poly1305 {
+		limit = AEAD_INTEGRITY_LIMIT_CHACHA20
+	}
+	if c.aead_failed < limit {
+		return false
+	}
+	fail(c, "AEAD integrity limit", AEAD_LIMIT_REACHED)
+	return true
 }
 
 @(private)

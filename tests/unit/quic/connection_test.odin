@@ -268,6 +268,83 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.post_handshake.send_off, 3)
 }
 
+@(private)
+aead_fixture :: proc(t: ^testing.T, c: ^Connection, aead: Aead) {
+	cid_fixture(c)
+	c.hs.role = .Client
+	c.hs.handshake_complete = true
+	c.hs.have_one_rtt = true
+	secret: [32]u8
+	for &b, i in secret {
+		b = u8(i)
+	}
+	if aead == .ChaCha20_Poly1305 {
+		testing.expect_value(t, packet_keys_chacha(&c.hs.one_rtt_write, secret[:]), Protection_Error.None)
+		testing.expect_value(t, packet_keys_chacha(&c.hs.one_rtt_read, secret[:]), Protection_Error.None)
+	} else {
+		key: [16]u8
+		iv: [12]u8
+		hp: [16]u8
+		testing.expect_value(t, packet_keys_set_aes(&c.hs.one_rtt_write, key[:], iv[:], hp[:], secret[:], true), Protection_Error.None)
+		testing.expect_value(t, packet_keys_set_aes(&c.hs.one_rtt_read, key[:], iv[:], hp[:], secret[:], true), Protection_Error.None)
+	}
+}
+
+// RFC 9001 section 6.6: a connection starts a key update before it seals
+// AES-GCM's confidentiality limit of packets under one key, and closes with
+// AEAD_LIMIT_REACHED if it cannot.
+@(test)
+aead_confidentiality_limit_updates_the_key_or_closes :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	aead_fixture(t, c, .AES_128_GCM)
+	c.aead_sealed = AEAD_KEY_UPDATE_AT - 2
+	aead_packet_sealed(c)
+	testing.expect_value(t, c.hs.one_rtt_write.phase, u8(0))
+	aead_packet_sealed(c)
+	testing.expect_value(t, c.hs.one_rtt_write.phase, u8(1))
+	testing.expect(t, c.hs.one_rtt_write.update_pending && c.await_update)
+	testing.expect_value(t, c.aead_sealed, u64(0))
+	// The update is not confirmed yet, so the key cannot change again; at the
+	// limit the connection closes.
+	c.aead_sealed = AEAD_CONFIDENTIALITY_LIMIT - 3
+	aead_packet_sealed(c)
+	testing.expect_value(t, c.phase, Connection_Phase.Established)
+	aead_packet_sealed(c)
+	testing.expect_value(t, c.phase, Connection_Phase.Failed)
+	testing.expect_value(t, c.fail_code, AEAD_LIMIT_REACHED)
+
+	// ChaCha20-Poly1305 has no practical confidentiality limit.
+	chacha := new(Connection)
+	defer free(chacha)
+	aead_fixture(t, chacha, .ChaCha20_Poly1305)
+	chacha.aead_sealed = AEAD_CONFIDENTIALITY_LIMIT
+	aead_packet_sealed(chacha)
+	testing.expect_value(t, chacha.phase, Connection_Phase.Established)
+	testing.expect_value(t, chacha.hs.one_rtt_write.phase, u8(0))
+}
+
+// RFC 9001 section 6.6: packets that fail authentication, across every key,
+// close the connection with AEAD_LIMIT_REACHED at the integrity limit.
+@(test)
+aead_integrity_limit_closes_the_connection :: proc(t: ^testing.T) {
+	limits := [?]struct {
+		aead:  Aead,
+		limit: u64,
+	}{{.AES_128_GCM, AEAD_INTEGRITY_LIMIT_AES_GCM}, {.ChaCha20_Poly1305, AEAD_INTEGRITY_LIMIT_CHACHA20}}
+	for k in limits {
+		c := new(Connection)
+		defer free(c)
+		aead_fixture(t, c, k.aead)
+		c.aead_failed = k.limit - 2
+		testing.expect(t, !aead_open_failed(c))
+		testing.expect_value(t, c.phase, Connection_Phase.Established)
+		testing.expect(t, aead_open_failed(c))
+		testing.expect_value(t, c.phase, Connection_Phase.Failed)
+		testing.expect_value(t, c.fail_code, AEAD_LIMIT_REACHED)
+	}
+}
+
 @(test)
 post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	c := new(Connection)
