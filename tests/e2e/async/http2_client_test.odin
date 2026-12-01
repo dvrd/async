@@ -1823,6 +1823,27 @@ H2C_Script_Mode :: enum {
 	// Stream 1: RST_STREAM(REFUSED_STREAM). Later streams: a head with
 	// END_STREAM.
 	Refuse,
+	// Stream 1: 300 PINGs before its answer, past the client's unproductive
+	// budget.
+	Ping_Flood,
+	// Stream 1: a head, DATA "ok", trailers (grpc-status: 0) with
+	// END_STREAM, then RST_STREAM(NO_ERROR) while the client still uploads,
+	// as a gRPC server does. Later streams: a head with END_STREAM.
+	Trailers_Then_Reset,
+	// Stream 1: a head with END_STREAM, then DATA and a second head on the
+	// same stream, which the server already ended. Later streams: a head
+	// with END_STREAM.
+	Extra_After_End,
+	// Stream 1: a 100 (Continue), then the connection closes.
+	Continue_Then_Close,
+	// Never acknowledges the client's SETTINGS, and answers nothing.
+	No_Settings_Ack,
+	// Answers the preface in HTTP/1.1, not with SETTINGS.
+	Http1,
+	// SETTINGS_MAX_CONCURRENT_STREAMS 1; answers held until the client has
+	// been silent for 100 ms, so a client past the limit would show in
+	// H2C_Script.max_open.
+	Limit_One,
 }
 
 H2C_Script :: struct {
@@ -1837,6 +1858,14 @@ H2C_Script :: struct {
 	resets:    int,
 	reset_stream: u32,
 	reset_code:   u32,
+	// The client's GOAWAY frames and the last one's code.
+	goaways:      int,
+	goaway_code:  u32,
+	// Limit_One: streams the client opened that are not answered yet, the
+	// most at once, and which wait.
+	open:         int,
+	max_open:     int,
+	held:         [dynamic]u32,
 }
 
 h2c_script_send :: proc(conn: net.TCP_Socket, kind, flags: u8, stream: u32, payload: []u8) {
@@ -1870,7 +1899,19 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 	}
 	defer net.close(conn)
 	_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
-	h2c_script_send(conn, 4, 0, 0, nil)
+	switch p.mode {
+	case .Http1:
+		_, _ = net.send_tcp(conn, transmute([]u8)string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
+	case .Limit_One:
+		_ = net.set_option(conn, .Receive_Timeout, 100 * time.Millisecond)
+		one := [6]u8{0, 3, 0, 0, 0, 1}
+		h2c_script_send(conn, 4, 0, 0, one[:])
+	case .Answer_Then_Reset, .Answer, .Reset_Before_End, .Informational, .Refuse, .Ping_Flood, .Trailers_Then_Reset,
+	     .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack:
+		h2c_script_send(conn, 4, 0, 0, nil)
+	}
+	defer delete(p.held)
+	quiet := 0
 	// Wide windows: the client uploads as fast as it can.
 	wide := [4]u8{0x7f, 0xff, 0, 0}
 	h2c_script_send(conn, 8, 0, 0, wide[:])
@@ -1880,6 +1921,20 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 	skipped := false
 	for {
 		n, error := net.recv_tcp(conn, input[have:])
+		if p.mode == .Limit_One && (error == .Timeout || error == .Would_Block) {
+			// The client is silent: answer what waits, in order.
+			for stream in p.held {
+				h2c_script_status(conn, stream, 200, true)
+			}
+			p.open = 0
+			clear(&p.held)
+			quiet += 1
+			if quiet > 100 {
+				return
+			}
+			continue
+		}
+		quiet = 0
 		if error != nil || n <= 0 {
 			return
 		}
@@ -1902,8 +1957,13 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 			at += 9 + length
 			switch kind {
 			case 4:
-				if flags & 1 == 0 {
+				if flags & 1 == 0 && p.mode != .No_Settings_Ack {
 					h2c_script_send(conn, 4, 1, 0, nil)
+				}
+			case 7:
+				p.goaways += 1
+				if len(payload) == 8 {
+					p.goaway_code = u32(payload[4]) << 24 | u32(payload[5]) << 16 | u32(payload[6]) << 8 | u32(payload[7])
 				}
 			case 3:
 				p.resets += 1
@@ -1917,6 +1977,19 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 				}
 			case 1:
 				p.requests += 1
+				if p.mode == .Limit_One {
+					p.open += 1
+					p.max_open = max(p.max_open, p.open)
+					append(&p.held, stream)
+					continue
+				}
+				if p.mode == .No_Settings_Ack || p.mode == .Http1 {
+					continue
+				}
+				if p.mode == .Continue_Then_Close && stream == 1 {
+					h2c_script_status(conn, stream, 100, false)
+					return
+				}
 				h2c_script_answer(p, conn, stream)
 			}
 		}
@@ -1952,6 +2025,33 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 		}
 		refused := [4]u8{0, 0, 0, 7}
 		h2c_script_send(conn, 3, 0, stream, refused[:])
+	case .Ping_Flood:
+		if stream == 1 {
+			for i in 0 ..< 300 {
+				ping := [8]u8{1, 2, 3, 4, 5, 6, u8(i >> 8), u8(i)}
+				h2c_script_send(conn, 6, 0, 0, ping[:])
+			}
+		}
+		h2c_script_status(conn, stream, 200, true)
+	case .Trailers_Then_Reset:
+		if stream != 1 {
+			h2c_script_status(conn, stream, 200, true)
+			return
+		}
+		h2c_script_status(conn, stream, 200, false)
+		h2c_script_send(conn, 0, 0, stream, ok)
+		// A literal field without indexing, new name: grpc-status: 0.
+		trailers := [15]u8{0x00, 11, 'g', 'r', 'p', 'c', '-', 's', 't', 'a', 't', 'u', 's', 1, '0'}
+		h2c_script_send(conn, 1, 0x5, stream, trailers[:])
+		h2c_script_send(conn, 3, 0, stream, no_error[:])
+	case .Extra_After_End:
+		h2c_script_status(conn, stream, 200, true)
+		if stream == 1 {
+			h2c_script_send(conn, 0, 0, stream, ok)
+			h2c_script_status(conn, stream, 200, true)
+		}
+	case .Continue_Then_Close, .No_Settings_Ack, .Http1, .Limit_One:
+		h2c_script_status(conn, stream, 200, true)
 	}
 }
 
@@ -2127,4 +2227,168 @@ h2_client_skips_informational_heads_up_to_its_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, over.reset_stream, u32(1))
 	testing.expect_value(t, over.reset_code, u32(8))
 	h2c_fetch_free(g)
+}
+
+// Runs fetches against a scripted peer, begun at once from index later on
+// once the ones before it are done (H2C_Fetches).
+h2c_script_fetches :: proc(t: ^testing.T, peer: ^H2C_Script, fetches: []H2C_Fetch, later := 0, config: async.H2_Client_Config = {}) {
+	r: async.Runtime
+	h2c_runtime(&r)
+	listener, port := loopback_listener()
+	peer.listener = listener
+	peer.worker = thread.create_and_start_with_poly_data(peer, h2c_script_serve)
+	url := fmt.tprintf("http://127.0.0.1:%d/script", port)
+	for &f in fetches {
+		h2c_fetch_init(&f, .GET, url)
+	}
+	run := H2C_Fetches{fetches = fetches, later = later}
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, port, config, h2c_fetches_step, &run)
+	thread.join(peer.worker)
+	thread.destroy(peer.worker)
+	net.close(listener)
+	end_runtime(t, &r)
+	free(client, runtime.heap_allocator())
+}
+
+// The flood budgets hold on the client too (RFC 9113 section 10.5): a server
+// that sends 300 PINGs, past the client's unproductive budget, loses the
+// connection with ENHANCE_YOUR_CALM, and the exchange fails.
+@(test)
+h2_client_ends_a_ping_flood :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	peer := H2C_Script{mode = .Ping_Flood}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, nil, false)
+	f := &run.first
+	testing.expectf(t, f.done && (f.error != nil || f.begin_error != nil), "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, peer.goaway_code, u32(0xb))
+	h2c_fetch_free(f)
+}
+
+// A gRPC-style end: a head, DATA, trailers with END_STREAM, then
+// RST_STREAM(NO_ERROR) while the client still uploads (RFC 9113 section
+// 8.1). The client delivers the status, the body and the trailers as a
+// success, and the connection takes the next request.
+@(test)
+h2_client_takes_trailers_then_reset_no_error :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 4 << 20, context.temp_allocator)
+	peer := H2C_Script{mode = .Trailers_Then_Reset}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, upload, true)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == nil && f.end == .EOF, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.status, 200)
+	testing.expect_value(t, string(f.body[:]), "ok")
+	testing.expect_value(t, h2c_header(f.response_trail[:], "grpc-status"), "0")
+	second := &run.second
+	testing.expectf(t, second.done && second.error == nil && second.status == 200, "the next request: %v %v", second.end, second.failure)
+	testing.expect_value(t, peer.requests, 2)
+	h2c_fetch_free(f)
+	h2c_fetch_free(second)
+}
+
+// A server that goes on sending on a stream whose response it ended, while
+// the client still uploads on it, costs the client nothing: the response is
+// delivered as it was, the extra frames are a stream error at most (RFC 9113
+// section 5.1), never a connection error or a use of the destroyed exchange,
+// and the connection takes the next request.
+@(test)
+h2_client_survives_frames_after_the_response_ended :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 4 << 20, context.temp_allocator)
+	peer := H2C_Script{mode = .Extra_After_End}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, upload, true)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == nil && f.end == .EOF, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.status, 200)
+	testing.expect_value(t, len(f.body), 0)
+	second := &run.second
+	testing.expectf(t, second.done && second.error == nil && second.status == 200, "the next request: %v %v", second.end, second.failure)
+	testing.expect_value(t, peer.goaway_code, u32(0))
+	h2c_fetch_free(f)
+	h2c_fetch_free(second)
+}
+
+// A 100 (Continue) and then the connection's end: the head fails at once
+// with the peer's end (.EOF, Peer_Closed in docs/errors.md row 12), not at
+// head_timeout, and no head is delivered.
+@(test)
+h2_client_fails_promptly_when_the_peer_closes_after_a_100 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	peer := H2C_Script{mode = .Continue_Then_Close}
+	run: H2C_Script_Run
+	start := time.tick_now()
+	h2c_script_run(t, &peer, &run, nil, false)
+	elapsed := time.tick_since(start)
+	f := &run.first
+	testing.expectf(t, f.done && !f.headed && f.end == .EOF && f.status == 0, "the exchange: %v %v %d", f.end, f.failure, f.status)
+	testing.expectf(t, elapsed < 5 * time.Second, "the exchange failed after %v", elapsed)
+	h2c_fetch_free(f)
+}
+
+// A server that never acknowledges the client's SETTINGS: after
+// settings_timeout the client ends the connection with SETTINGS_TIMEOUT
+// (RFC 9113 section 6.5.3), and the exchange fails.
+@(test)
+h2_client_settings_ack_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	peer := H2C_Script{mode = .No_Settings_Ack}
+	run: H2C_Script_Run
+	start := time.tick_now()
+	h2c_script_run(t, &peer, &run, nil, false, {settings_timeout = time.Second})
+	elapsed := time.tick_since(start)
+	f := &run.first
+	testing.expectf(t, f.done && (f.error != nil || f.begin_error != nil), "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, peer.goaway_code, u32(4))
+	testing.expectf(t, elapsed >= time.Second && elapsed < 6 * time.Second, "the connection ended after %v", elapsed)
+	h2c_fetch_free(f)
+}
+
+// A server that answers the prior-knowledge preface in HTTP/1.1 sends no
+// SETTINGS: an invalid preface, a PROTOCOL_ERROR (RFC 9113 section 3.4). The
+// exchange fails at once instead of waiting for a response.
+@(test)
+h2_client_fails_on_an_http1_answer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	peer := H2C_Script{mode = .Http1}
+	run: H2C_Script_Run
+	start := time.tick_now()
+	h2c_script_run(t, &peer, &run, nil, false)
+	elapsed := time.tick_since(start)
+	f := &run.first
+	testing.expectf(t, f.done && (f.error != nil || f.begin_error != nil), "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, peer.goaway_code, u32(1))
+	testing.expectf(t, elapsed < 5 * time.Second, "the exchange failed after %v", elapsed)
+	h2c_fetch_free(f)
+}
+
+// A server that takes one stream at a time (SETTINGS_MAX_CONCURRENT_STREAMS
+// 1): once its SETTINGS arrived (the first exchange ended), three exchanges
+// begun at once never have more than one stream open (RFC 9113 section
+// 5.1.2), wait their turn on the one connection, and all complete. Before
+// the server's SETTINGS the client may open streams freely, as the RFC
+// allows, so the first exchange runs alone.
+@(test)
+h2_client_honours_a_concurrency_limit_of_one :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	peer := H2C_Script{mode = .Limit_One}
+	fetches: [4]H2C_Fetch
+	h2c_script_fetches(t, &peer, fetches[:], later = 1)
+	for &f, i in fetches {
+		testing.expectf(t, f.done && f.error == nil && f.status == 200, "exchange %d: %v %v %d", i, f.end, f.failure, f.status)
+		h2c_fetch_free(&f)
+	}
+	testing.expect_value(t, peer.requests, 4)
+	testing.expect_value(t, peer.max_open, 1)
+	testing.expect_value(t, peer.resets, 0)
 }
