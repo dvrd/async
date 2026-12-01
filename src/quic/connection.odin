@@ -1761,6 +1761,25 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 			win_clear(c, buf, .Recv)
 		}
 	}
+	for bi in 0 ..< parsed.data_blocked_n {
+		id := parsed.data_blocked[bi]
+		// STREAM_DATA_BLOCKED names a receiving part: a stream this endpoint
+		// only sends on has none (RFC 9000 section 19.13). For a stream of the
+		// peer not seen yet it opens the stream, as STREAM would (section 3.2).
+		if id >= u64(1) << 62 || id % 2 == u64(c.role) && id & 2 != 0 {
+			fail(c, "STREAM_DATA_BLOCKED for a send-only stream", 0x5)
+			return .Protocol
+		}
+		_, _, err := peer_record(c, id)
+		if err == .Capacity {
+			// Advisory: with no record free it is only dropped.
+			continue
+		}
+		if err != .None {
+			// peer_record failed the connection with its own code.
+			return err
+		}
+	}
 	for si in 0 ..< parsed.stop_n {
 		f := parsed.stops[si]
 		// STOP_SENDING implicitly opens a bidirectional stream of the peer

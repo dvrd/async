@@ -303,3 +303,37 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	testing.expect_value(t, receive_stream(d, {stream_id = 4, stream_data = data[:]}), Connection_Error.Protocol)
 	testing.expect_value(t, d.fail_code, u64(0x5))
 }
+
+// RFC 9000 sections 19.11 and 19.14: a MAX_STREAMS or STREAMS_BLOCKED value
+// above 2^60 cannot name a stream and is a frame encoding error. 2^60 itself
+// is the largest valid one.
+@(test)
+parse_rejects_stream_counts_past_2_60 :: proc(t: ^testing.T) {
+	for kind in ([]u8{0x12, 0x13, 0x16, 0x17}) {
+		frame: [16]u8
+		frame[0] = kind
+		n, ok := put_varint(frame[:], 1, u64(1) << 60)
+		testing.expect(t, ok)
+		_, pok := parse_frames(frame[:n])
+		testing.expect(t, pok, "2^60 is a valid stream count")
+		n, ok = put_varint(frame[:], 1, u64(1) << 60 + 1)
+		testing.expect(t, ok)
+		_, pok = parse_frames(frame[:n])
+		testing.expect(t, !pok, "a stream count past 2^60")
+	}
+}
+
+// STREAM_DATA_BLOCKED keeps the stream it names, so the connection can check
+// that stream's state (RFC 9000 section 19.13). DATA_BLOCKED and
+// STREAMS_BLOCKED are advisory and only elicit an acknowledgment.
+@(test)
+parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
+	p, ok := parse_frames([]u8{0x15, 0x04, 0x0a, 0x15, 0x09, 0x00, 0x14, 0x05, 0x16, 0x02})
+	testing.expect(t, ok)
+	testing.expect(t, p.control_eliciting)
+	testing.expect_value(t, p.data_blocked_n, 2)
+	testing.expect_value(t, p.data_blocked[0], u64(4))
+	testing.expect_value(t, p.data_blocked[1], u64(9))
+	_, ok = parse_frames([]u8{0x15, 0x04})
+	testing.expect(t, !ok, "STREAM_DATA_BLOCKED without its limit")
+}

@@ -549,3 +549,58 @@ already_received_treats_packets_below_the_window_as_duplicates :: proc(t: ^testi
 	testing.expect(t, already_received(sp, 40), "bit 0 is set")
 	testing.expect(t, !already_received(sp, 39), "61 below the largest, never received")
 }
+
+// STREAM_DATA_BLOCKED names a stream whose receiving part is here. For a
+// stream this endpoint only sends on, or one of its own not opened yet, it is
+// STREAM_STATE_ERROR (RFC 9000 section 19.13); past the advertised limit it
+// is STREAM_LIMIT_ERROR (section 4.6). For a stream of the peer not seen yet
+// it opens the stream as STREAM would (section 3.2).
+@(test)
+stream_data_blocked_on_a_send_only_stream_is_a_state_error :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		id:   u64,
+		open: bool,
+		code: u64,
+	}{
+		{2, true, 0x5}, // the client's own unidirectional stream: send-only here
+		{6, false, 0x5}, // the same kind, not opened
+		{0, false, 0x5}, // the client's own bidirectional stream, not opened
+		{9, false, 0x4}, // past the limit of two bidirectional streams
+	}
+	for k in cases {
+		c := new(Connection)
+		defer free(c)
+		cid_fixture(c)
+		c.recv_streams = {2, 2}
+		if k.open {
+			_, oe := open_local(c, k.id)
+			testing.expect_value(t, oe, Connection_Error.None)
+		}
+		p: Parsed
+		p.data_blocked_n = 1
+		p.data_blocked[0] = k.id
+		testing.expect(t, apply_parsed(c, .One_RTT, p) != .None)
+		testing.expect_value(t, c.phase, Connection_Phase.Failed)
+		testing.expect_value(t, c.fail_code, k.code)
+	}
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.recv_streams = {2, 2}
+	p: Parsed
+	p.data_blocked_n = 2
+	p.data_blocked[0] = 5 // the server's second bidirectional stream
+	p.data_blocked[1] = 3 // and its first unidirectional one
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed)
+	testing.expect_value(t, c.opened[1], u64(2))
+	testing.expect_value(t, c.opened[3], u64(1))
+	testing.expect(t, find_buf(c, 1) != nil && find_buf(c, 5) != nil && find_buf(c, 3) != nil)
+	// The client's own open bidirectional stream has a receiving part.
+	_, oe := open_local(c, 0)
+	testing.expect_value(t, oe, Connection_Error.None)
+	p.data_blocked_n = 1
+	p.data_blocked[0] = 0
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed)
+}

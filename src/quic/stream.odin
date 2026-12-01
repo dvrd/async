@@ -1311,6 +1311,10 @@ Parsed :: struct {
 	reset_n:                                       int,
 	stops:                                         [32]Stop_Frame,
 	stop_n:                                        int,
+	// Streams named by STREAM_DATA_BLOCKED. The frame is advisory: past the
+	// first 32 in a packet the rest are not checked.
+	data_blocked:                                  [32]u64,
+	data_blocked_n:                                int,
 	control_eliciting:                             bool,
 	path_challenge:                                bool,
 	path_token:                                    [8]u8,
@@ -1701,22 +1705,29 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			at += int(n)
 			parsed.control_eliciting = true
 		case 0x14, 0x16, 0x17:
-			// advisory BLOCKED / retired locally issued CID
+			// DATA_BLOCKED and STREAMS_BLOCKED are advisory. A stream count
+			// past 2^60 cannot name a stream (RFC 9000 section 19.14).
 			at += 1
-			_, at, ok = take_varint(src, at)
-			if !ok {
+			value: u64
+			value, at, ok = take_varint(src, at)
+			if !ok || kind != 0x14 && value > u64(1) << 60 {
 				return {}, false
 			}
 			parsed.control_eliciting = true
 		case 0x15:
 			at += 1
-			_, at, ok = take_varint(src, at)
+			id: u64
+			id, at, ok = take_varint(src, at)
 			if !ok {
 				return {}, false
 			}
 			_, at, ok = take_varint(src, at)
 			if !ok {
 				return {}, false
+			}
+			if parsed.data_blocked_n < len(parsed.data_blocked) {
+				parsed.data_blocked[parsed.data_blocked_n] = id
+				parsed.data_blocked_n += 1
 			}
 			parsed.control_eliciting = true
 		case 0x18:
