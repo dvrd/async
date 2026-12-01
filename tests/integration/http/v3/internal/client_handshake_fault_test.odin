@@ -42,6 +42,11 @@ Handshake_Fault :: enum {
 	Padding_Only,
 	Ack_Only,
 	Sparse_Crypto,
+	// A byte past the end of the server's Initial CRYPTO stream (after the
+	// ServerHello), and past the end of its Handshake stream (after the
+	// Finished): RFC 9001 section 4.1.3 makes either a PROTOCOL_VIOLATION.
+	Initial_Trailing_Crypto,
+	Handshake_Trailing_Crypto,
 }
 
 // The handshake survives these.
@@ -50,6 +55,8 @@ HANDSHAKE_FAULT_POSITIVE :: bit_set[Handshake_Fault]{.Bad_Tag, .Invalid_Initial,
 // FAULT_HOLD, so in that window the client has nothing but the crafted packet
 // to acknowledge.
 HANDSHAKE_FAULT_CONTROLS :: bit_set[Handshake_Fault]{.Padding_Only, .Ack_Only}
+// The rest of the server's flight still reaches the client.
+HANDSHAKE_FAULT_FORWARD :: HANDSHAKE_FAULT_POSITIVE + {.Initial_Trailing_Crypto, .Handshake_Trailing_Crypto}
 FAULT_HOLD :: 400 * time.Millisecond
 // The bytes of the server's Handshake CRYPTO stream the sparse frames copy:
 // offsets 1, 3, ..., 65.
@@ -116,6 +123,9 @@ handshake_fault_payload :: proc(fault: Handshake_Fault, dst: []u8) -> (n: int, c
 		// Acknowledges the client's first Initial, which it did send.
 		put(dst, &n, 0x02, 0x00, 0x00, 0x00, 0x00)
 	case .Sparse_Crypto:
+	case .Initial_Trailing_Crypto, .Handshake_Trailing_Crypto:
+		// The CRYPTO frame is written where the stream ends.
+		code = 0x0a
 	}
 
 	return
@@ -235,7 +245,7 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 			return
 		}
 
-		if p.fault in HANDSHAKE_FAULT_POSITIVE {
+		if p.fault in HANDSHAKE_FAULT_FORWARD {
 			fault_send(p, data)
 		}
 
@@ -294,6 +304,25 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 
 		p.held_len[0] = copy(p.held[0][:], data)
 		p.held_n = 1
+	case .Initial_Trailing_Crypto:
+		// Ahead of the genuine datagram, a padded Initial whose one CRYPTO
+		// byte follows the ServerHello: the client finds it behind the
+		// ServerHello once that arrives.
+		n = live_write_crypto(plain[:], u64(s.send_n[0]), []u8{0x02})
+		n = 1100
+		bn = fault_seal(p, s, 0, plain[:n], bad[:])
+		p.injected = true
+		p.injected_at = time.tick_now()
+		fault_send(p, bad[:bn])
+		fault_send(p, data)
+		return
+	case .Handshake_Trailing_Crypto:
+		// One CRYPTO byte (a NewSessionTicket's type) after the Finished,
+		// ahead of the flight; the whole flight follows.
+		n = live_write_crypto(plain[:], u64(s.send_n[1]), []u8{0x04})
+		bn = fault_seal(p, s, 1, plain[:n], bad[:])
+		cn = copy(combined[:], bad[:bn])
+		cn += copy(combined[cn:], data)
 	case .Invalid_Initial:
 		bn = fault_seal(p, s, 0, plain[:n], bad[:], transmute([]u8)string("badcid!!"))
 		cn = copy(combined[:], bad[:bn])

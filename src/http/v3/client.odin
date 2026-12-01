@@ -256,6 +256,9 @@ Client :: struct {
 	hello_len:                                                                    int,
 	server_hello:                                                                 [512]u8,
 	server_hello_len:                                                             int,
+	// The length of the server's Handshake flight, once authenticated: the
+	// end of the Handshake CRYPTO stream.
+	server_flight_len:                                                            int,
 	params:                                                                       [256]u8,
 	params_len:                                                                   int,
 	private_key:                                                                  [32]u8,
@@ -2246,6 +2249,20 @@ client_frames :: proc(c: ^Client, level: int, plain: []u8, admitted: bool = fals
 				return client_handshake_error(c, {error_code = 7, frame_type = 6})
 			}
 
+			// A level whose flow ended (the ServerHello was taken, the
+			// Handshake flight authenticated) takes no data past that end
+			// (RFC 9001 section 4.1.3). Anyone who saw the client's first
+			// datagram can forge an Initial, so such an Initial packet is
+			// dropped, as other invalid Initial packets are; a Handshake one
+			// is a PROTOCOL_VIOLATION.
+			if level == 0 && c.accepted && offset + length > u64(c.server_hello_len) {
+				return true
+			}
+
+			if level == 1 && c.authed && offset + length > u64(c.server_flight_len) {
+				return client_handshake_error(c, {error_code = 0x0a, frame_type = 6})
+			}
+
 			if length > 0 {
 				result := quic.handshake_ingest_crypto(&c.hs, client_level(level), offset, plain[at:at + int(length)])
 
@@ -2394,6 +2411,14 @@ client_progress :: proc(c: ^Client) {
 			return
 		}
 
+		// The Initial level carries the ServerHello alone: bytes after it
+		// extend a flow that ends there (RFC 9001 section 4.1.3, and RFC
+		// 8446 section 5.1: a message must not span a key change).
+		if len(bytes) > msg {
+			client_handshake_error(c, {error_code = 0x0a, frame_type = 6})
+			return
+		}
+
 		sh, serr := tls.server_hello_decode(bytes[:msg], c.have_session)
 
 		if serr != nil {
@@ -2430,7 +2455,18 @@ client_progress :: proc(c: ^Client) {
 
 	bytes, err := quic.handshake_crypto_bytes(&c.hs, .Handshake)
 
-	if err != .None || !client_four_messages(bytes) {
+	if err != .None {
+		return
+	}
+
+	complete, trailing := client_four_messages(bytes)
+
+	if trailing {
+		client_handshake_error(c, {error_code = 0x0a, frame_type = 6})
+		return
+	}
+
+	if !complete {
 		return
 	}
 
@@ -2493,6 +2529,7 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.authed = true
+	c.server_flight_len = len(bytes)
 	c.handshakes += 1
 }
 
@@ -2510,29 +2547,35 @@ client_message_len :: proc(src: []u8) -> int {
 	return 4 + n
 }
 
-client_four_messages :: proc(src: []u8) -> bool {
-	// Wait for complete EE/[CertificateRequest]/Certificate/Verify/Finished.
+// Whether src holds the server's whole Handshake flight: complete
+// EE/[CertificateRequest]/Certificate/Verify/Finished, or EE/Finished when
+// resumed. trailing: bytes follow its Finished, which RFC 9001 section 4.1.3
+// makes a PROTOCOL_VIOLATION.
+client_four_messages :: proc(src: []u8) -> (complete: bool, trailing: bool) {
 	at := 0
 	count := 0
-	last: u8
 
 	for at < len(src) {
 		n := client_message_len(src[at:])
 
 		if n <= 0 {
-			return false
+			return false, false
 		}
 
-		last = src[at]
+		last := src[at]
 		at += n
 		count += 1
 
+		if last == 20 {
+			return count == 2 || count == 4 || count == 5, at < len(src)
+		}
+
 		if count > 5 {
-			return false
+			return false, false
 		}
 	}
 
-	return (count == 2 || count == 4 || count == 5) && last == 20
+	return false, false
 }
 
 // The quic_transport_parameters of the EncryptedExtensions that src starts
