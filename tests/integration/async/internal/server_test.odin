@@ -247,6 +247,7 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 
 	// 98% of 10000 is 9800. Close before allocating, and do not take a slot.
 	sync.atomic_store(&idle.h1._shutdown, false)
+	sync.atomic_store(&idle.h1._stopping, false)
 	probe.allocs = 0
 	s._handshakes = 0
 	s._config.tls = Accept_TLS_Config{}
