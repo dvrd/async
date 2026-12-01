@@ -289,6 +289,12 @@ Server_Connection :: struct {
 	deferred_begun: bool,
 	// Serve_WS: the shutdown's Close 1001 was queued.
 	going_away: bool,
+	// Published by the connection's task when a resume returns: the
+	// connection is idle (server_connection_idle) until its next resume.
+	// server_shed_idle reads only this, from the accept task or the HTTP/3
+	// listener's, never the facades' fields, which the connection's task
+	// writes and h2_server_destroy frees.
+	idle:     bool,
 }
 
 @(private)
@@ -1517,7 +1523,8 @@ server_load_reached :: proc(used, limit: i64, percent: int) -> bool {
 
 // Idle: an HTTP/1.1 connection waiting for a request head with nothing
 // buffered, or an HTTP/2 connection with no stream. A handshake, a websocket
-// and a request in progress are left alone.
+// and a request in progress are left alone. On the connection's task only: it
+// reads the facades' fields; other threads read conn.idle.
 @(private)
 server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	switch conn.phase {
@@ -1533,25 +1540,32 @@ server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	return false
 }
 
+// Asks an idle connection to finish, from any thread: the facades' shutdown
+// goes through their gates, so a connection retiring meanwhile is left alone.
+// protocol was written before serving was published.
 @(private)
 server_connection_shed :: proc(conn: ^Server_Connection) {
-	switch conn.phase {
-	case .Serve_H1:
+	if !sync.atomic_load(&conn.serving) {
+		return
+	}
+	switch conn.protocol {
+	case .HTTP1:
 		h1_server_shutdown(&conn.h1, {})
-	case .Serve_H2:
+	case .H2:
 		h2_server_shutdown(&conn.h2, {})
-	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
+	case .H3:
 	}
 }
 
 // Closes idle connections so their counted buffers die with them. Under the
-// server mutex, as server_drain tells connections to finish: shutdown only
-// enqueues the connection task.
+// server mutex, as server_drain tells connections to finish: the connection
+// stays allocated while it is listed, its idleness is the flag its task
+// published, and shutdown only enqueues the connection task.
 @(private)
 server_shed_idle :: proc(s: ^Server) {
 	sync.lock(&s._mutex)
 	for conn in s._connections {
-		if server_connection_idle(conn) {
+		if sync.atomic_load(&conn.idle) {
 			server_connection_shed(conn)
 		}
 	}
@@ -1810,9 +1824,22 @@ server_connection_shutdown :: proc(conn: ^Server_Connection) {
 	}
 }
 
+// The connection task's resume: serves, then publishes whether the
+// connection is idle until its next resume (server_shed_idle).
 @(private)
 server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
+	sync.atomic_store(&conn.idle, false)
+	result := server_connection_serve(conn)
+	if result != .Done {
+		sync.atomic_store(&conn.idle, server_connection_idle(conn))
+	}
+
+	return result
+}
+
+@(private)
+server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 	s := conn.server
 
 	for {
@@ -1991,6 +2018,7 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 @(private)
 server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
+	sync.atomic_store(&conn.idle, false)
 
 	switch conn.phase {
 	case .Begin:
@@ -2028,6 +2056,7 @@ server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 server_connection_done :: proc(data: rawptr) {
 	conn := cast(^Server_Connection)data
 	s := conn.server
+	sync.atomic_store(&conn.idle, false)
 	h2_server_destroy(&conn.h2)
 	h1_server_destroy(&conn.h1)
 	if conn.deferred_begun {

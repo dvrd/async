@@ -7,6 +7,7 @@ import "core:sync"
 @(require) import "core:sys/linux"
 @(require) import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 // The send buffer getsockopt reports. Linux doubles SO_SNDBUF and may clamp
@@ -210,6 +211,14 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	defer delete(s._connections)
 	append(&s._connections, idle)
 	append(&s._connections, busy)
+	// What each connection's task publishes when its resume returns: the
+	// shedding reads only that flag.
+	for conn in ([]^Server_Connection{idle, busy}) {
+		conn.protocol = .HTTP1
+		conn.serving = true
+		conn.idle = server_connection_idle(conn)
+	}
+	testing.expect(t, idle.idle && !busy.idle, "the idle connection published its idleness")
 
 	// Off: a huge gauge neither sheds nor refuses. The probe then refuses the
 	// allocation, which is how the socket gets closed with no runtime.
@@ -344,4 +353,164 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 			testing.expect(t, p.tickets == &own, "HTTP/3 kept its own tickets")
 		}
 	}
+}
+
+// A cleartext HTTP/2 server whose connections are shed from a thread of
+// their own while they come and go.
+Server_Shed_Run :: struct {
+	r:       Runtime,
+	task:    Task,
+	s:       Server,
+	begin:   Error,
+	port:    int,
+	ready:   sync.Sema,
+	done:    sync.Sema,
+	begun:   bool,
+	shedding: bool,
+	sheds:   int,
+}
+
+// An HTTP/2 client's preface and an empty SETTINGS frame.
+SERVER_SHED_PREFACE :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+
+server_shed_dial :: proc(port: int) -> (net.TCP_Socket, bool) {
+	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	if error != nil {
+		return {}, false
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 5 * time.Second)
+	preface := SERVER_SHED_PREFACE
+	if _, sent := net.send_tcp(socket, transmute([]u8)preface); sent != nil {
+		net.close(socket)
+		return {}, false
+	}
+
+	return socket, true
+}
+
+// server_shed_idle runs on the accept task or the HTTP/3 listener's, while an
+// HTTP/2 connection may be retiring on its own task (h2_server_destroy frees
+// its requests). The shedding reads only the idleness each connection's task
+// published, so it never reads a facade that is being freed: an idle
+// connection still gets its GOAWAY, and connections that come and go while a
+// thread sheds in a loop retire cleanly (the address sanitizer job turns a read
+// of freed memory into a failure).
+@(test)
+server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	run := new(Server_Shed_Run)
+	defer free(run)
+	testing.expect(t, init(&run.r, {workers = 2, task_capacity = 64, io_capacity = 64}) == nil)
+	testing.expect(t, start(&run.r) == nil)
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^Server_Shed_Run)data
+			if !run.begun {
+				run.begun = true
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					return .Done
+				}
+				config := Server_Config {
+					endpoint  = {net.IP4_Loopback, 0},
+					protocols = {.H2},
+				}
+				run.begin = server_begin(&run.s, &run.task, config, handler, nil)
+				if run.begin != nil {
+					sync.post(&run.ready)
+					return .Done
+				}
+				run.port = server_port(&run.s)
+				sync.post(&run.ready)
+			}
+			return server_resume(&run.s)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return server_cancel(&(cast(^Server_Shed_Run)data).s)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^Server_Shed_Run)data
+			server_destroy(&run.s)
+			sync.post(&run.done)
+		},
+	}
+	testing.expect(t, spawn(&run.r, &run.task) == nil)
+	defer {
+		shutdown(&run.r)
+		testing.expect(t, join(&run.r) == nil)
+		testing.expect(t, destroy(&run.r) == nil)
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
+	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
+		return
+	}
+
+	// An idle connection publishes its idleness and is shed with a GOAWAY.
+	socket, dialed := server_shed_dial(run.port)
+	if !testing.expect(t, dialed, "the client dialed") {
+		return
+	}
+	idle := false
+	began := time.tick_now()
+	for !idle && time.tick_since(began) < 5 * time.Second {
+		sync.lock(&run.s._mutex)
+		for conn in run.s._connections {
+			idle = idle || sync.atomic_load(&conn.idle)
+		}
+		sync.unlock(&run.s._mutex)
+		if !idle {
+			time.sleep(5 * time.Millisecond)
+		}
+	}
+	testing.expect(t, idle, "the HTTP/2 connection published that it is idle")
+	server_shed_idle(&run.s)
+	goaway := false
+	buffer: [4096]u8
+	seen := 0
+	for !goaway && seen + 9 <= len(buffer) {
+		n, error := net.recv_tcp(socket, buffer[seen:])
+		if error != nil || n == 0 {
+			break
+		}
+		seen += n
+		// Walk the frames read so far for a GOAWAY (type 7).
+		at := 0
+		for at + 9 <= seen {
+			length := int(buffer[at]) << 16 | int(buffer[at + 1]) << 8 | int(buffer[at + 2])
+			if buffer[at + 3] == 7 {
+				goaway = true
+				break
+			}
+			at += 9 + length
+		}
+	}
+	net.close(socket)
+	testing.expect(t, goaway, "the shed connection sent a GOAWAY")
+
+	// Connections come and go while another thread sheds in a loop.
+	sync.atomic_store(&run.shedding, true)
+	shedder := thread.create_and_start_with_poly_data(run, proc(run: ^Server_Shed_Run) {
+		for sync.atomic_load(&run.shedding) {
+			server_shed_idle(&run.s)
+			sync.atomic_add(&run.sheds, 1)
+		}
+	})
+	for i in 0 ..< 200 {
+		client, ok := server_shed_dial(run.port)
+		if !ok {
+			continue
+		}
+		if i % 2 == 0 {
+			// Wait for the server's SETTINGS, so the connection is serving.
+			_, _ = net.recv_tcp(client, buffer[:])
+		}
+		net.close(client)
+	}
+	sync.atomic_store(&run.shedding, false)
+	thread.join(shedder)
+	thread.destroy(shedder)
+	testing.expect(t, sync.atomic_load(&run.sheds) > 0, "the shedding thread ran")
+
+	server_shutdown(&run.s, {})
+	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 20 * time.Second), "the server retired every connection")
 }

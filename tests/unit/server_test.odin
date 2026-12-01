@@ -553,6 +553,10 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	idle.phase = .Serve_H1
 	idle.h1._self = &idle.h1
 	idle.h1._phase = .Head
+	// What the connection's task publishes when its resume returns.
+	idle.protocol = .HTTP1
+	idle.serving = true
+	idle.idle = server_connection_idle(idle)
 	s._connections = make([dynamic]^Server_Connection)
 	defer delete(s._connections)
 	append(&s._connections, idle)
