@@ -3,6 +3,7 @@ package tls
 import "core:bytes"
 import "core:crypto"
 import "core:crypto/hkdf"
+import "core:crypto/sha2"
 import "core:crypto/x25519"
 import "core:testing"
 import "core:thread"
@@ -162,9 +163,24 @@ resumption_retry_rebinds_without_early_data :: proc(t: ^testing.T) {
 	testing.expect(t, psk_at > 0 && hello_u16(ch2, psk_at) == EXTENSION_PRE_SHARED_KEY)
 	testing.expect(t, resumption_extension_offset(ch2, RETRY_COOKIE_EXTENSION) > 0)
 	testing.expect(t, resumption_extension_offset(ch2, RETRY_COOKIE_EXTENSION) < psk_at)
-	expected := resumption_test_binder(session.psk, [][]u8{ch1, hrr, ch2[:len(ch2) - RESUMPTION_BINDERS_TAIL]})
+	// RFC 8446 sections 4.2.11.2 and 4.4.1: ClientHello1 enters the binder
+	// transcript as message_hash, 0xfe 00 00 Hash.length Hash(ClientHello1).
+	message_hash: [4 + sha2.DIGEST_SIZE_256]u8
+	message_hash[0], message_hash[3] = 0xfe, sha2.DIGEST_SIZE_256
+	ch1_hash: sha2.Context_256
+	sha2.init_256(&ch1_hash)
+	sha2.update(&ch1_hash, ch1)
+	sha2.final(&ch1_hash, message_hash[4:])
+	expected := resumption_test_binder(
+		session.psk,
+		[][]u8{message_hash[:], hrr, ch2[:len(ch2) - RESUMPTION_BINDERS_TAIL]},
+	)
 	defer crypto.zero_explicit(&expected, size_of(expected))
 	testing.expect(t, bytes.equal(ch2[len(ch2) - 32:], expected[:]))
+	raw := resumption_test_binder(session.psk, [][]u8{ch1, hrr, ch2[:len(ch2) - RESUMPTION_BINDERS_TAIL]})
+	defer crypto.zero_explicit(&raw, size_of(raw))
+	testing.expect(t, !bytes.equal(ch2[len(ch2) - 32:], raw[:]))
+	testing.expect(t, bytes.equal(conn.retry_transcript[:conn.retry_message_hash_size], message_hash[:]))
 	keys, err := session_early_keys(&session)
 	defer quic_direction_keys_clear(&keys)
 	testing.expect_value(t, err, Error(Handshake_Error.Early_Data_Disabled))

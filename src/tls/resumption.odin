@@ -456,7 +456,8 @@ resumption_client_hello_offer :: proc(
 	return at, true
 }
 
-// CH2 keeps pre_shared_key last. The binder covers ClientHello1 || HRR || Truncate(CH2).
+// CH2 keeps pre_shared_key last. The binder covers message_hash(ClientHello1) ||
+// HRR || Truncate(CH2).
 // HelloRetryRequest rejects 0-RTT, so early_data is removed before the cookie insert.
 @(private)
 resumption_retry_prepare :: proc(
@@ -524,11 +525,16 @@ resumption_retry_prepare :: proc(
 	ch2[age_at + 1] = u8(age >> 16)
 	ch2[age_at + 2] = u8(age >> 8)
 	ch2[age_at + 3] = u8(age)
-	if !resumption_write_binder(ch2, session.psk, [][]u8{first, retry}) {
+	// The binder transcript is the handshake transcript: ClientHello1 is
+	// replaced by message_hash (RFC 8446 sections 4.2.11.2 and 4.4.1).
+	client_hello_retry_transcript_prepare(conn, first, retry)
+	prefix := conn.retry_transcript[:conn.retry_transcript_size]
+	if !resumption_write_binder(ch2, session.psk, [][]u8{prefix}) {
+		conn.retry_transcript_size = 0
+		conn.retry_message_hash_size = 0
 		return .Invalid_Retry_Client_Hello
 	}
 	conn.retry_client_hello_size = new_size
-	client_hello_retry_transcript_prepare(conn, first, retry)
 	return nil
 }
 
