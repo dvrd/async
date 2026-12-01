@@ -219,6 +219,95 @@ request_corpus_replays_under_allocator_lifecycle :: proc(t: ^testing.T) {
 	testing.expect_value(t, oom.calls, 0)
 }
 
+// What the request corpus accepts reaches the caller as written: the method
+// keeps its case (RFC 9110 section 9.1, methods are case-sensitive), a value
+// loses only its surrounding OWS (RFC 9112 section 5.1) and keeps obs-text,
+// and a Content-Length with leading zeros or trailing OWS reads as its number.
+@(test)
+request_fields_and_method_reach_the_caller_verbatim :: proc(t: ^testing.T) {
+	storage: [8]http.Header
+	for method in ([]string{"get", "PURGE", "PROPFIND", "Get"}) {
+		wire := strings.concatenate({method, " /x HTTP/1.1\r\nHost: a.example\r\n\r\n"}, context.temp_allocator)
+		head, status := request_head_decode(wire, storage[:])
+		testing.expect_value(t, status, http.HTTP_Status.None)
+		testing.expect_value(t, head.method, method)
+	}
+
+	head, status := request_head_decode(
+		"GET / HTTP/1.1\r\nHost: a.example\r\nX-A: \t a b\tc \t\r\nX-B: caf\xe9\x80\xff\r\nX-C:\r\n\r\n",
+		storage[:],
+	)
+	testing.expect_value(t, status, http.HTTP_Status.None)
+	testing.expect_value(t, len(head.headers), 4)
+	testing.expect_value(t, head.headers[1].value, "a b\tc")
+	testing.expect_value(t, head.headers[2].value, "caf\xe9\x80\xff")
+	testing.expect_value(t, head.headers[3].value, "")
+
+	for sample in ([]struct {
+			value:  string,
+			length: int,
+		}{{"6 ", 6}, {"007", 7}, {"\t0", 0}, {"00000000000000000000000000000001", 1}}) {
+		wire := strings.concatenate(
+			{"POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: ", sample.value, "\r\n\r\n"},
+			context.temp_allocator,
+		)
+		head, status = request_head_decode(wire, storage[:])
+		testing.expectf(t, status == .None, "%q: %v", sample.value, status)
+		testing.expectf(
+			t,
+			head.has_content_length && head.content_length == sample.length,
+			"%q: %d",
+			sample.value,
+			head.content_length,
+		)
+	}
+	free_all(context.temp_allocator)
+}
+
+// The response decoder applies the request's field-line and Content-Length
+// rules (RFC 9112 sections 5 and 6.3, RFC 9110 section 8.6).
+@(test)
+response_fields_refuse_malformed_lines_and_lengths :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			fields: string,
+			kind:   http.HTTP_Error,
+		} {
+			{"Foo\t: bar\r\n", .Invalid_Header},
+			{"Fo o: bar\r\n", .Invalid_Header},
+			{"Fo\"o: bar\r\n", .Invalid_Header},
+			{"Fo\x00o: bar\r\n", .Invalid_Header},
+			{"Fo\x80o: bar\r\n", .Invalid_Header},
+			{": bar\r\n", .Invalid_Header},
+			{"Foo bar\r\n", .Invalid_Header},
+			{"X: a\x00b\r\n", .Invalid_Header},
+			{"X: a\rb\r\n", .Invalid_Header},
+			{"X: a\x7fb\r\n", .Invalid_Header},
+			{"Content-Length: +1\r\n", .Invalid_Content_Length},
+			{"Content-Length: 0x1\r\n", .Invalid_Content_Length},
+			{"Content-Length: 1 2\r\n", .Invalid_Content_Length},
+			{"Content-Length: 1.0\r\n", .Invalid_Content_Length},
+			{"Content-Length: abc\r\n", .Invalid_Content_Length},
+			{"Content-Length: -1\r\n", .Invalid_Content_Length},
+			{"Content-Length:\r\n", .Invalid_Content_Length},
+			{"Content-Length: 18446744073709551616\r\n", .Invalid_Content_Length},
+		}) {
+		wire := strings.concatenate({"HTTP/1.1 200 OK\r\n", sample.fields, "\r\n"}, context.temp_allocator)
+		_, _, e := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, e == sample.kind, "%q: %v, want %v", sample.fields, e, sample.kind)
+	}
+
+	for sample in ([]struct {
+			fields: string,
+			length: u64,
+		}{{"Content-Length: 6 \r\n", 6}, {"Content-Length: 007\r\n", 7}, {"X: caf\xe9 a\tb\r\n", 0}}) {
+		wire := strings.concatenate({"HTTP/1.1 200 OK\r\n", sample.fields, "\r\n"}, context.temp_allocator)
+		head, _, e := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, e == nil, "%q: %v", sample.fields, e)
+		testing.expectf(t, head.content_length == sample.length, "%q: %d", sample.fields, head.content_length)
+	}
+	free_all(context.temp_allocator)
+}
+
 // RFC 9112 section 3.2: the absolute-form's authority replaces Host, and the
 // asterisk-form of OPTIONS names no resource.
 @(test)
@@ -1104,6 +1193,52 @@ REQUESTS :: [?]Request_Case {
 	{"only empty lines", "\r\n\r\n", 400},
 	{"leading bare LF", "\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"fragment target", "GET /#bad HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"name with HTAB before colon", "GET / HTTP/1.1\r\nHost: example.com\r\nFoo\t: bar\r\n\r\n", 400},
+	{"name with SP inside", "GET / HTTP/1.1\r\nHost: example.com\r\nFo o: bar\r\n\r\n", 400},
+	{"name with quote", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\"o: bar\r\n\r\n", 400},
+	{"name with NUL", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\x00o: bar\r\n\r\n", 400},
+	{"name with 0x80", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\x80o: bar\r\n\r\n", 400},
+	{"name with 0xff", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\xffo: bar\r\n\r\n", 400},
+	{"empty name", "GET / HTTP/1.1\r\nHost: example.com\r\n: bar\r\n\r\n", 400},
+	{"field line without colon", "GET / HTTP/1.1\r\nHost: example.com\r\nFoo bar\r\n\r\n", 400},
+	{"whitespace before the first field", "GET / HTTP/1.1\r\n Host: example.com\r\n\r\n", 400},
+	{"tab before the first field", "GET / HTTP/1.1\r\n\tHost: example.com\r\n\r\n", 400},
+	{"NUL in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\x00b\r\n\r\n", 400},
+	{"bare CR in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\rb\r\n\r\n", 400},
+	{"DEL in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\x7fb\r\n\r\n", 400},
+	{"obs-text in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: caf\xe9 \x80\xff\r\n\r\n", 0},
+	{"SP and HTAB inside value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a b\tc\r\n\r\n", 0},
+	{"double SP after method", "GET  / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"double SP before version", "GET /  HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"HTAB separators", "GET\t/\tHTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"HTAB after method", "GET\t/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"junk after version", "GET / HTTP/1.1 x\r\nHost: example.com\r\n\r\n", 400},
+	{"trailing SP after version", "GET / HTTP/1.1 \r\nHost: example.com\r\n\r\n", 400},
+	{"missing target", "GET HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"empty target", "GET  HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"empty method", " / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"CR inside target", "GET /a\rb HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"CR inside method", "G\rET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"CR before version", "GET /\r HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"method with @", "G@T / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"method with (", "GE(T / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"plus-signed length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: +1\r\n\r\n", 400},
+	{"hex length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0x1\r\n\r\n", 400},
+	{"length with inner SP", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1 2\r\n\r\n", 400},
+	{"decimal-point length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1.0\r\n\r\n", 400},
+	{"alphabetic length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: abc\r\n\r\n", 400},
+	{"empty length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: \r\n\r\n", 400},
+	{"empty length then valid", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length:\r\nContent-Length: 1\r\n\r\n", 400},
+	{"length with trailing OWS", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 6 \r\n\r\n", 0},
+	{"length with leading zeros", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 007\r\n\r\n", 0},
+	{"u64-max length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 18446744073709551615\r\n\r\n", 400},
+	{"Host port with letters", "GET / HTTP/1.1\r\nHost: a:80abc\r\n\r\n", 400},
+	{"IPv6 Host port without colon", "GET / HTTP/1.1\r\nHost: [::1]80\r\n\r\n", 400},
+	{"Host with two ports", "GET / HTTP/1.1\r\nHost: a:80:80\r\n\r\n", 400},
+	{"absolute-form port with letters", "GET http://a:80abc/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
+	{"lowercase method", "get / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"extension method", "PURGE / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"WebDAV method", "PROPFIND / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
 }
 
 // The Upgrade profile writes the caller's Upgrade field and Connection: Upgrade.
