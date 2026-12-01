@@ -691,6 +691,136 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 0)
 }
 
+// Between keep-alive requests the connection waits idle_timeout for the next
+// head's first byte, then closes without an answer: there is no request to
+// answer.
+@(test)
+h1_server_idle_timeout_closes_silently :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	f.config = {idle_timeout = 100 * time.Millisecond}
+	@(static) elapsed: time.Duration
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+		start := time.tick_now()
+		buffer: [256]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "")
+		elapsed = time.tick_since(start)
+	})
+	testing.expectf(t, elapsed >= 80 * time.Millisecond && elapsed < time.Second, "closed after %v", elapsed)
+	testing.expect_value(t, f.requests, 1)
+	testing.expect_value(t, f.failure, nil)
+}
+
+// Once the next head's first byte came, head_timeout bounds the head, not the
+// longer idle_timeout: a head left incomplete is answered 408.
+@(test)
+h1_server_head_timeout_follows_the_idle_wait :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	f.config = {idle_timeout = 2 * time.Second, head_timeout = 100 * time.Millisecond}
+	@(static) elapsed: time.Duration
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+		start := time.tick_now()
+		send_all(client, "GET /next HTTP/1.1\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		elapsed = time.tick_since(start)
+		testing.expectf(t, strings.has_prefix(got, "HTTP/1.1 408"), "got %q", got)
+	})
+	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < time.Second, "answered after %v", elapsed)
+	testing.expect_value(t, f.requests, 1)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
+}
+
+// A slowloris head: one octet every 20 ms keeps the socket busy, but
+// head_timeout runs from the head's first octet and is not re-armed by each
+// one, so the head is answered 408 once it has run out.
+@(test)
+h1_server_head_timeout_cuts_a_trickled_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status = 200
+	f.config = {head_timeout = 100 * time.Millisecond}
+	@(static) elapsed: time.Duration
+	@(static) sent: int
+	sent = 0
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		assert(net.set_option(client, .Receive_Timeout, 20 * time.Millisecond) == .None)
+		start := time.tick_now()
+		head := "GET / HTTP/1.1\r\nHost: a\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		buffer: [256]u8
+		got := 0
+		// Each wait for the answer is the trickle's pause.
+		for sent < len(head) && got == 0 {
+			n, error := net.send_tcp(client, transmute([]u8)head[sent:sent + 1])
+			if error != nil || n != 1 {
+				break
+			}
+			sent += 1
+			received, _ := net.recv_tcp(client, buffer[:])
+			got = max(received, 0)
+		}
+		elapsed = time.tick_since(start)
+		assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+		answer := string(buffer[:got]) if got > 0 else read_to_end(client, buffer[:])
+		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 408"), "got %q", answer)
+	})
+	testing.expectf(t, sent < 60, "the head was never cut: %d octets sent", sent)
+	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
+	testing.expect_value(t, f.requests, 0)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
+}
+
+// A pipelined flood from a client that never reads: the server serves what it
+// can write, then its writes stall and write_timeout ends the connection. It
+// reads no further ahead than the request it serves, so its memory stays
+// bounded however many requests wait in the socket.
+@(test)
+h1_server_pipelined_flood_ends_by_write_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	scope, created := budget.create_root({bytes = 64 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	defer budget.release_scope(&scope)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length = 200, -2
+	f.body = strings.repeat("x", 1024, runtime.heap_allocator())
+	defer delete(f.body, runtime.heap_allocator())
+	f.config = {scope = scope, write_timeout = 200 * time.Millisecond, max_requests = 20_000}
+	@(static) fixture: ^Fixture
+	@(static) elapsed: time.Duration
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)
+		request := "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+		flood := strings.repeat(request, 10_000, runtime.heap_allocator())
+		defer delete(flood, runtime.heap_allocator())
+		start := time.tick_now()
+		// The send may stall once both buffers are full; the server's end
+		// unblocks it.
+		_, _ = net.send_tcp(client, transmute([]u8)flood)
+		elapsed = wait_for_server_end(fixture, start, 10 * time.Second)
+	})
+	testing.expectf(t, elapsed >= 150 * time.Millisecond && elapsed < 5 * time.Second, "ended after %v", elapsed)
+	testing.expect_value(t, f.ended, .Deadline_Exceeded)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
+	testing.expectf(t, f.stats.requests < 10_000, "served all %d requests to a client that never read", f.stats.requests)
+	view, viewed := budget.snapshot(scope)
+	testing.expect_value(t, viewed, budget.Scope_Error.None)
+	testing.expect_value(t, view.used.bytes, u64(0))
+	testing.expectf(t, view.peak.bytes < 256 << 10, "the connection's peak was %d bytes", view.peak.bytes)
+}
+
 // A peer that stops inside the body: h1_request_read fails with .Timeout after
 // body_timeout, the connection answers 408 and closes.
 @(test)
