@@ -86,6 +86,10 @@ UC_Job :: struct {
 	padded:        [64]u8,
 	padded_len:    int,
 	padded_seen:   bool,
+	// The response's set-cookie values, in order, each as its own field.
+	set_cookies:      [4][16]u8,
+	set_cookie_lens:  [4]int,
+	set_cookie_count: int,
 }
 
 // Samples client_exchange_sent in the states a caller can see it in.
@@ -295,6 +299,12 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 			if strings.equal_fold(field.name, "x-padded") {
 				j.padded_len = copy(j.padded[:], field.value)
 				j.padded_seen = true
+			}
+			if strings.equal_fold(field.name, "set-cookie") {
+				if j.set_cookie_count < len(j.set_cookies) {
+					j.set_cookie_lens[j.set_cookie_count] = copy(j.set_cookies[j.set_cookie_count][:], field.value)
+				}
+				j.set_cookie_count += 1
 			}
 		}
 		uc_sample(j)
@@ -1562,4 +1572,54 @@ client_shares_one_http2_connection_among_its_first_requests :: proc(t: ^testing.
 	end_runtime(t, &r)
 	async.cert_pool_destroy(&roots)
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
+}
+
+// Several set-cookie fields stay apart over each protocol (RFC 9110 section
+// 5.3: set-cookie cannot be combined into one line; RFC 9113 section 8.2.3
+// joins only cookie): the client's head lists a=1 and b=2 as two fields, in
+// order, whatever carried them.
+@(test)
+client_keeps_set_cookie_fields_apart_on_each_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	dial := uc_dial(site.app.port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	jobs: [len(configs)]UC_Job
+	for i in 0 ..< len(configs) {
+		jobs[i] = {client = i, method = .GET, path = "/set-cookies"}
+	}
+	run := UC_Runner {
+		port    = site.app.port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	for &j in jobs {
+		want := expected[j.client]
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: %v %v %d", want, j.error, j.failure, j.status)
+		testing.expectf(t, j.bound && j.protocol == want, "ran on %v (want %v)", j.protocol, want)
+		testing.expectf(t, j.set_cookie_count == 2, "%v: %d set-cookie fields", want, j.set_cookie_count)
+		testing.expectf(
+			t,
+			string(j.set_cookies[0][:j.set_cookie_lens[0]]) == "a=1" && string(j.set_cookies[1][:j.set_cookie_lens[1]]) == "b=2",
+			"%v: %q, %q",
+			want,
+			string(j.set_cookies[0][:j.set_cookie_lens[0]]),
+			string(j.set_cookies[1][:j.set_cookie_lens[1]]),
+		)
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
 }

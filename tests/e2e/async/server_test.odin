@@ -64,6 +64,8 @@ US_Route :: enum {
 	Padded,
 	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding.
 	Gzip,
+	// "ok", with two set-cookie fields: a=1 and b=2.
+	Set_Cookies,
 }
 
 // The value /padded sets on its response; the peer receives "padded value".
@@ -176,6 +178,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Padded
 	case "/gzip":
 		return .Gzip
+	case "/set-cookies":
+		return .Set_Cookies
 	}
 
 	return .Missing
@@ -541,6 +545,20 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.exchange_finish(&q.x) == nil)
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
+	case .Set_Cookies:
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		head := async.HTTP_Response_Head {
+			status         = 200,
+			content_length = 2,
+			headers        = {{"Set-Cookie", "a=1"}, {"Set-Cookie", "b=2"}},
+		}
+		assert(async.exchange_respond(&q.x, head) == nil)
+		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("ok"), 2)
+		assert(copied == nil)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		assert(async.exchange_finish(&q.x) == nil)
+		assert(async.response_send(w, &q.x) == nil)
+		q.answered = true
 	case .Missing, .Bytes, .Big, .Huge:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
@@ -570,7 +588,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
