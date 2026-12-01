@@ -210,3 +210,16 @@ request_fields_trims_padded_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, out[count - 1].value, "trailers")
 }
+
+// An IPv6 literal keeps its brackets in :authority (RFC 3986 section
+// 3.2.2), with or without a port.
+@(test)
+request_fields_keeps_an_ipv6_authority_bracketed :: proc(t: ^testing.T) {
+	scratch: [64]u8
+	out: [8]Header
+	for sample in ([][2]string{{"https://[::1]:8443/", "[::1]:8443"}, {"http://[2001:db8::1]/a", "[2001:db8::1]"}}) {
+		count, error := request_fields({method = .GET, url = sample[0]}, scratch[:], out[:])
+		testing.expectf(t, error == nil && count == 4, "%s: %v %d", sample[0], error, count)
+		testing.expect_value(t, out[2], Header{":authority", sample[1]})
+	}
+}
