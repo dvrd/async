@@ -4,8 +4,10 @@ import "core:net"
 
 // The pseudo-header syntax that HTTP/2 and HTTP/3 requests share (RFC 9113
 // section 8.3.1, RFC 9114 section 4.3.1): the :scheme, :path and :authority
-// grammar of RFC 3986 and the comparison of :authority with Host. Syntax only:
-// scheme selection, DNS, port range and origin trust are the host's policy.
+// grammar of RFC 3986 and the comparison of :authority with Host. Syntax only,
+// but for the port: an empty one or port 0 names no service and is refused, as
+// HTTP/1's Host and url_parse refuse it. Scheme selection, DNS, the port's
+// upper bound and origin trust are the host's policy.
 
 // The parts of a URI authority, borrowed from the parsed string. host keeps
 // the brackets of an IP literal (ip6).
@@ -77,7 +79,10 @@ field_uri_piece_valid :: proc(s: string, path_and_query: bool, userinfo := false
 // Parses s as an RFC 3986 authority. require_port demands a non-empty port (a
 // CONNECT target), allow_userinfo admits "userinfo@" (never for http or
 // https), allow_empty_host admits an empty host (a scheme without a
-// mandatory authority). The port is digits only; its range is not checked.
+// mandatory authority). The port is digits only. A colon with no port after it
+// ("a:", "[::1]:") and port 0 in any number of digits ("a:0", "a:00") are
+// refused: they name no service, and HTTP/1 answers both 400. The upper bound
+// of the port is not checked.
 field_authority_parse :: proc(
 	s: string,
 	require_port, allow_userinfo, allow_empty_host: bool,
@@ -173,10 +178,19 @@ field_authority_parse :: proc(
 		return {}, false
 	}
 
+	if authority.explicit_port && len(authority.port) == 0 {
+		return {}, false
+	}
+
+	zero := true
 	for i in 0 ..< len(authority.port) {
 		if !is_digit(authority.port[i]) {
 			return {}, false
 		}
+		zero = zero && authority.port[i] == '0'
+	}
+	if authority.explicit_port && zero {
+		return {}, false
 	}
 
 	return authority, true

@@ -44,7 +44,7 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	for pair in ([5][2]string {
 			{"Ex%61mple.org", "example.ORG:00443"},
 			{"[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]:443"},
-			{"example.org:", "example.org"},
+			{"example.org:443", "example.org"},
 			{"example.org:0443", "EXAMPLE.ORG"},
 			{"[v1.example]", "[V1.EXAMPLE]:443"},
 		}) {
@@ -126,6 +126,11 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 		{2, ":authority", "a:xyz"},
 		{2, ":authority", "a%GG"},
 		{2, ":authority", "a/evil"},
+		{2, ":authority", "a:"},
+		{2, ":authority", "a:0"},
+		{2, ":authority", "a:00"},
+		{2, ":authority", "[::1]:"},
+		{2, ":authority", "[::1]:0"},
 		{3, ":path", ""},
 		{3, ":path", "relative"},
 		{3, ":path", "/a#fragment"},
@@ -859,4 +864,23 @@ h2_reserved_stream_takes_initial_window_changes :: proc(t: ^testing.T) {
 	assert(runtime != nil)
 	testing.expect_value(t, runtime._send_window, before - 65535 + 100)
 	assert(connection_destroy(&c) == nil)
+}
+
+// A Host that stands in for :authority names a service too: an empty port or
+// port 0 makes the request malformed, as HTTP/1 answers it 400.
+@(test)
+h2_headers_host_refuses_empty_and_zero_port :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	for sample in ([]struct {
+			host:  string,
+			valid: bool,
+		}{{"example.org", true}, {"example.org:8443", true}, {"example.org:", false}, {"example.org:0", false}, {"[::1]:", false}, {"[::1]:00", false}}) {
+		fields := [4]hpack.Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {"host", sample.host, false}}
+		_, e := headers_validate(fields[:], .Request)
+		if sample.valid {
+			testing.expectf(t, e == nil, "%q: %v", sample.host, e)
+		} else {
+			testing.expectf(t, e == Error_Code.Protocol_Error, "%q: %v", sample.host, e)
+		}
+	}
 }

@@ -1093,6 +1093,11 @@ h3_section_check_request_malformed :: proc(t: ^testing.T) {
 		{2, ":authority", "a:xyz"},
 		{2, ":authority", "a%GG"},
 		{2, ":authority", "a/evil"},
+		{2, ":authority", "a:"},
+		{2, ":authority", "a:0"},
+		{2, ":authority", "a:00"},
+		{2, ":authority", "[::1]:"},
+		{2, ":authority", "[::1]:0"},
 		{3, ":path", ""},
 		{3, ":path", "relative"},
 		{3, ":path", "/a#fragment"},
@@ -1145,6 +1150,14 @@ h3_section_check_request_malformed :: proc(t: ^testing.T) {
 	// An empty :authority does not become valid through a Host.
 	both := [5]Field{base[0], base[1], {":authority", "", false}, base[3], {"host", "example.org", false}}
 	testing.expect_value(t, test_error(section_check(both[:], .Request)), Error_Code.H3_Message_Error)
+	// A Host that stands in for :authority names a service: an empty port or
+	// port 0 is malformed, as HTTP/1 answers it 400.
+	for host in ([]string{"example.org:", "example.org:0", "[::1]:", "[::1]:00"}) {
+		alone := [4]Field{base[0], base[1], base[3], {"host", host, false}}
+		testing.expectf(t, test_error(section_check(alone[:], .Request)) == Error_Code.H3_Message_Error, "host %q", host)
+	}
+	host_port := [4]Field{base[0], base[1], base[3], {"host", "example.org:8443", false}}
+	testing.expect_value(t, test_error(section_check(host_port[:], .Request)), nil)
 
 	// A response carries :status alone; request pseudo-headers in it, or a
 	// second :status, make it malformed.
@@ -1170,7 +1183,7 @@ h3_section_check_request_accepted_forms :: proc(t: ^testing.T) {
 	for pair in ([][2]string {
 			{"Ex%61mple.org", "example.ORG:00443"},
 			{"[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]:443"},
-			{"example.org:", "example.org"},
+			{"example.org:443", "example.org"},
 			{"example.org:0443", "EXAMPLE.ORG"},
 			{"[v1.example]", "[V1.EXAMPLE]:443"},
 		}) {

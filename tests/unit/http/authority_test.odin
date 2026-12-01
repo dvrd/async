@@ -42,6 +42,8 @@ field_authority_parse_splits_and_refuses :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	_, ok = field_authority_parse("", false, false, true)
 	testing.expect(t, ok)
+	a, ok = field_authority_parse("example.org:080", false, false, false)
+	testing.expect(t, ok && a.port == "080", "a port with leading zeros that is not 0 stays valid")
 
 	Refused :: struct {
 		text:                                      string,
@@ -63,6 +65,15 @@ field_authority_parse_splits_and_refuses :: proc(t: ^testing.T) {
 			{":443", false, false, false},
 			{"example.org", true, false, false},
 			{"example.org:", true, false, false},
+			// An empty port and port 0 name no service, whatever the flags.
+			{"example.org:", false, false, false},
+			{"example.org:0", false, false, false},
+			{"example.org:00", false, false, false},
+			{"example.org:0", true, false, false},
+			{"[::1]:", false, false, false},
+			{"[::1]:0", false, false, false},
+			{"u@h:", false, true, true},
+			{":0", false, false, true},
 		}) {
 		_, refused := field_authority_parse(sample.text, sample.require_port, sample.allow_userinfo, sample.allow_empty)
 		testing.expectf(t, !refused, "%q is refused", sample.text)
@@ -82,7 +93,7 @@ field_authority_equal_normalises :: proc(t: ^testing.T) {
 	for pair in ([]Pair {
 			{"Ex%61mple.org", "example.ORG:00443", "https", true},
 			{"[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]:443", "https", true},
-			{"example.org:", "example.org", "https", true},
+			{"example.org:443", "example.org", "https", true},
 			{"example.org:80", "example.org", "http", true},
 			{"example.org:80", "example.org", "https", false},
 			{"example.org", "evil.org", "https", false},
