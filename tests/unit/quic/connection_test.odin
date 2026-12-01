@@ -384,6 +384,46 @@ aead_integrity_limit_closes_the_connection :: proc(t: ^testing.T) {
 	}
 }
 
+// QUIC carries one TLS message after the handshake, a server's
+// NewSessionTicket. A KeyUpdate or CertificateRequest from the server, or
+// anything from a client, is refused as it arrives, whether or not anything
+// reads the buffer, and closes with unexpected_message (0x010a, RFC 9001
+// sections 4.4 and 6).
+@(test)
+post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) {
+	ticket := [?]u8{4, 0, 0, 2, 7, 7}
+	key_update := [?]u8{24, 0, 0, 1, 0}
+	certificate_request := [?]u8{13, 0, 0, 0}
+	for role in Role {
+		c := new(Connection)
+		defer free(c)
+		c.initialized = true
+		c.role = role
+		want := Connection_Error.None if role == .Client else .Handshake
+		testing.expect_value(t, post_handshake_received(c, 0, ticket[:]), want)
+	}
+	for message in ([2][]u8{key_update[:], certificate_request[:]}) {
+		c := new(Connection)
+		defer free(c)
+		c.initialized = true
+		c.role = .Client
+		// The first message is a ticket; the one after it is checked although
+		// nothing consumed the ticket, and although it arrives first.
+		testing.expect_value(t, post_handshake_received(c, u64(len(ticket)), message), Connection_Error.None)
+		testing.expect_value(t, post_handshake_received(c, 0, ticket[:]), Connection_Error.Handshake)
+	}
+	// Through apply_parsed the refusal is unexpected_message.
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	p: Parsed
+	p.crypto_n = 1
+	p.cryptos[0] = {0, key_update[:]}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Handshake)
+	testing.expect_value(t, c.phase, Connection_Phase.Failed)
+	testing.expect_value(t, c.fail_code, u64(0x10a))
+}
+
 @(test)
 post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -415,11 +455,12 @@ post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
 	testing.expect_value(t, post_handshake_received(c, 0, input[:]), .None)
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
-	testing.expect_value(t, post_handshake_received(c, 7, bad[:]), .None)
-	testing.expect_value(t, string(peek_post_handshake(c)), string(bad[:]))
+	next := [?]u8{4, 9}
+	testing.expect_value(t, post_handshake_received(c, 7, next[:]), .None)
+	testing.expect_value(t, string(peek_post_handshake(c)), string(next[:]))
 	testing.expect_value(
 		t,
-		post_handshake_received(c, 7 + POST_HANDSHAKE_CAP, bad[:]),
+		post_handshake_received(c, 7 + POST_HANDSHAKE_CAP, next[:]),
 		.Capacity,
 	)
 	post_handshake_clear(c)

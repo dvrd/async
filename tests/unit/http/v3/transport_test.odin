@@ -569,3 +569,21 @@ live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
 	live_duration_tick(s)
 	testing.expect(t, s.duration_closing && s.draining, "an old connection drains")
 }
+
+// A client without a session cache drops each NewSessionTicket once it is
+// whole, so a server that sends many never fills the post-handshake buffer
+// (CRYPTO_BUFFER_EXCEEDED); a ticket still arriving stays.
+@(test)
+client_without_a_session_cache_drops_each_ticket :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.adopted = true
+	c.transport.initialized = true
+	stream := [?]u8{4, 0, 0, 2, 7, 7, 4, 0, 0, 3, 1}
+	for b, i in stream {
+		c.transport.post_handshake.receive[i] = b
+		c.transport.post_handshake.present[i] = true
+	}
+	testing.expect(t, client_early_capture(c))
+	testing.expect_value(t, string(quic.peek_post_handshake(&c.transport)), string(stream[6:]))
+}

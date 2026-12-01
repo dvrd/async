@@ -1852,9 +1852,17 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 	for f in walk_cryptos(&cryptos_walk) {
 		if level == .One_RTT {
 			if e := post_handshake_received(c, f.off, f.data); e != .None {
-				// CRYPTO_BUFFER_EXCEEDED, or PROTOCOL_VIOLATION for bytes that
-				// change ones already received (RFC 9000 section 7.5).
-				fail(c, "post-handshake crypto", 0xd if e == .Capacity else 0xa)
+				// CRYPTO_BUFFER_EXCEEDED, unexpected_message for a
+				// message QUIC does not carry, PROTOCOL_VIOLATION for bytes
+				// that change ones already received (RFC 9000 section 7.5).
+				code: u64 = 0xa
+				#partial switch e {
+				case .Capacity:
+					code = 0xd
+				case .Handshake:
+					code = 0x100 + 10
+				}
+				fail(c, "post-handshake crypto", code)
 				return e
 			}
 		} else {
@@ -3145,6 +3153,9 @@ Post_Handshake_State :: struct {
 	send_base, receive_base: u64,
 	send_n, send_off:        int,
 	packets:                 [CONNECTION_PACKETS]Post_Handshake_Packet,
+	// The stream offset of the next received message whose type is not
+	// checked yet.
+	checked:                 u64,
 }
 
 // Copies Application-level TLS handshake bytes. Capacity failure is atomic;
@@ -3226,6 +3237,32 @@ post_handshake_received :: proc(c: ^Connection, offset: u64, data: []u8) -> Conn
 		}
 	}
 	for b, i in rest {at := start + i; state.receive[at] = b; state.present[at] = true}
+	return post_handshake_check(c)
+}
+
+// The only TLS message QUIC carries after the handshake is a server's
+// NewSessionTicket. A KeyUpdate is forbidden (RFC 9001 section 6) and so is
+// post-handshake client authentication (section 4.4): any other message, or
+// any message from a client, is .Handshake, which closes the connection
+// with unexpected_message (0x010a). Each message is checked as soon as its
+// type byte arrives, whether or not anything reads it.
+@(private)
+post_handshake_check :: proc(c: ^Connection) -> Connection_Error {
+	state := &c.post_handshake
+	for state.checked >= state.receive_base {
+		at := state.checked - state.receive_base
+		if at >= POST_HANDSHAKE_CAP || !state.present[at] {
+			break
+		}
+		if c.role != .Client || state.receive[at] != 4 {
+			return .Handshake
+		}
+		if at + 4 > POST_HANDSHAKE_CAP || !state.present[at + 1] || !state.present[at + 2] || !state.present[at + 3] {
+			break
+		}
+		size := u64(state.receive[at + 1]) << 16 | u64(state.receive[at + 2]) << 8 | u64(state.receive[at + 3])
+		state.checked += 4 + size
+	}
 	return .None
 }
 

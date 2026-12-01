@@ -2364,7 +2364,28 @@ early_client_peer_settings :: proc(c: ^Client, settings: Peer_Settings) -> bool 
 	return true
 }
 client_early_capture :: proc(c: ^Client) -> bool {
-	if !c.adopted || c.session_cache == nil || !c.early_settings_ready {
+	if !c.adopted {
+		return true
+	}
+
+	// Without a session cache a ticket has nowhere to go: each one is
+	// dropped once whole, so tickets never fill the post-handshake buffer.
+	// The transport refuses any other message as it arrives.
+	if c.session_cache == nil {
+		for {
+			size := client_message_len(quic.peek_post_handshake(&c.transport))
+
+			if size <= 0 {
+				return true
+			}
+
+			if quic.consume_post_handshake(&c.transport, size) != .None {
+				return client_fail(c, .Protocol, "ticket consume")
+			}
+		}
+	}
+
+	if !c.early_settings_ready {
 		return true
 	}
 
