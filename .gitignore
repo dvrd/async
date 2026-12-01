@@ -9,8 +9,8 @@
 *.so.*
 
 # Data the compress module and its tests load
-!src/compress/brotli/dictionary.bin
-!tests/e2e/compress/incremental/testdata/**/*.bin
+!src/compress/dictionary.bin
+!tests/testdata/compress/**/*.bin
 
 .DS_Store
 *.dSYM/

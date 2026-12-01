@@ -43,7 +43,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 		v := cast(u64)http.hex_digit(line[at])
 
 		if size > (max(u64) - v) / 16 {
-			return 0, {kind = .Invalid_Chunk}
+			return 0, .Invalid_Chunk
 		}
 
 		size = size * 16 + v
@@ -51,7 +51,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 	}
 
 	if at == 0 {
-		return 0, {kind = .Invalid_Chunk}
+		return 0, .Invalid_Chunk
 	}
 
 	// RFC9112 chunk-ext = *(BWS ';' BWS token [BWS '=' BWS (token/quoted)]).
@@ -61,7 +61,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 		}
 
 		if at == len(line) || line[at] != ';' {
-			return 0, {kind = .Invalid_Chunk}
+			return 0, .Invalid_Chunk
 		}
 
 		at += 1
@@ -77,7 +77,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 		}
 
 		if start == at {
-			return 0, {kind = .Invalid_Chunk}
+			return 0, .Invalid_Chunk
 		}
 
 		for at < len(line) && is_blank(line[at]) {
@@ -106,7 +106,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 
 					if c == '\\' {
 						if at == len(line) {
-							return 0, {kind = .Invalid_Chunk}
+							return 0, .Invalid_Chunk
 						}
 
 						c = line[at]
@@ -114,12 +114,12 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 					}
 
 					if c < 32 && c != 9 || c == 127 {
-						return 0, {kind = .Invalid_Chunk}
+						return 0, .Invalid_Chunk
 					}
 				}
 
 				if !closed {
-					return 0, {kind = .Invalid_Chunk}
+					return 0, .Invalid_Chunk
 				}
 			} else {
 				start = at
@@ -129,7 +129,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 				}
 
 				if at == start {
-					return 0, {kind = .Invalid_Chunk}
+					return 0, .Invalid_Chunk
 				}
 			}
 		}
@@ -196,13 +196,13 @@ Chunk_Decoder :: struct {
 
 chunk_decoder_init :: proc(state: ^Chunk_Decoder, body_limit: u64) -> http.Error {
 	if state == nil {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 
 	state^ = {}
 
 	if body_limit > http.MAX_BODY_SIZE {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 
 	state.initialized = true
@@ -212,11 +212,9 @@ chunk_decoder_init :: proc(state: ^Chunk_Decoder, body_limit: u64) -> http.Error
 }
 
 @(private)
-chunk_fail :: proc(state: ^Chunk_Decoder, kind: http.Error_Kind) -> http.Error {
+chunk_fail :: proc(state: ^Chunk_Decoder, cause: http.Error) -> http.Error {
 	state.phase = .Failed
-	state.failure = {
-		kind = kind,
-	}
+	state.failure = cause
 
 	return state.failure
 }
@@ -234,7 +232,7 @@ chunk_decoder_feed :: proc(
 	error: http.Error,
 ) {
 	if state == nil || !state.initialized {
-		return 0, 0, false, {kind = .Invalid_Config}
+		return 0, 0, false, .Invalid_Config
 	}
 	if state.phase == .Failed {
 		return 0, 0, false, state.failure
@@ -301,8 +299,8 @@ chunk_decoder_feed :: proc(
 			state.line_used = 0
 			if state.phase == .Size {
 				size, err := chunk_size_decode(line)
-				if err.kind != .None {
-					return consumed, written, false, chunk_fail(state, err.kind)
+				if err != nil {
+					return consumed, written, false, chunk_fail(state, err)
 				}
 				if size > state.limit - state.total {
 					return consumed, written, false, chunk_fail(state, .Body_Oversized)
@@ -329,7 +327,7 @@ chunk_decoder_feed :: proc(
 					return consumed, written, false, chunk_fail(state, .Header_Limit)
 				}
 				field, err := header_line_decode(line)
-				if err.kind != .None || forbidden_trailer(field.name) {
+				if err != nil || forbidden_trailer(field.name) {
 					return consumed, written, false, chunk_fail(state, .Invalid_Trailer)
 				}
 			}
@@ -342,7 +340,7 @@ chunk_decoder_feed :: proc(
 
 chunk_decoder_finish :: proc(state: ^Chunk_Decoder) -> http.Error {
 	if state == nil || !state.initialized {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 	if state.phase == .Failed {
 		return state.failure
@@ -376,12 +374,12 @@ CHUNK_SIZE_LINE_MAX :: 18
 // too short for the line is .Destination_Undersized.
 chunk_size_encode :: proc(dst: []u8, size: u64) -> (int, http.Error) {
 	if size == 0 {
-		return 0, {kind = .Invalid_Config}
+		return 0, .Invalid_Config
 	}
 	digits: [16]u8
 	text := strconv.write_uint(digits[:], size, 16)
 	if len(dst) < len(text) + 2 {
-		return 0, {kind = .Destination_Undersized}
+		return 0, .Destination_Undersized
 	}
 	n := copy(dst, text)
 	n += copy(dst[n:], "\r\n")
@@ -399,20 +397,20 @@ chunk_size_encode :: proc(dst: []u8, size: u64) -> (int, http.Error) {
 // (.Header_Oversized).
 request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
 	if len(trailers) > CHUNK_TRAILER_COUNT_LIMIT {
-		return {kind = .Header_Limit}
+		return .Header_Limit
 	}
 	section := 2
 	for field in trailers {
 		if !http.header_name_valid(field.name) || !http.header_value_valid(field.value) {
-			return {kind = .Invalid_Header}
+			return .Invalid_Header
 		}
 		if forbidden_trailer(field.name) {
-			return {kind = .Reserved_Header}
+			return .Reserved_Header
 		}
 		line := len(field.name) + len(field.value) + 4
 		section += line
 		if line > CHUNK_LINE_LIMIT || section > CHUNK_TRAILER_LIMIT {
-			return {kind = .Header_Oversized}
+			return .Header_Oversized
 		}
 	}
 
@@ -435,11 +433,11 @@ chunk_last_size :: proc(trailers: []http.Header) -> int {
 // request_trailers_validate refuses are refused with its error; a dst shorter
 // than chunk_last_size is .Destination_Undersized.
 chunk_last_encode :: proc(dst: []u8, trailers: []http.Header = nil) -> (int, http.Error) {
-	if error := request_trailers_validate(trailers); error.kind != .None {
+	if error := request_trailers_validate(trailers); error != nil {
 		return 0, error
 	}
 	if len(dst) < chunk_last_size(trailers) {
-		return 0, {kind = .Destination_Undersized}
+		return 0, .Destination_Undersized
 	}
 	n := copy(dst, "0\r\n")
 	for field in trailers {

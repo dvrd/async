@@ -1,14 +1,11 @@
 package http3
 
 import "core:net"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 import "core:time"
 import "core:fmt"
 import "core:crypto/x509"
-import "shared:async/quic"
-import clock "shared:async/quic/idle"
 
 // Request fields remain stable until on_request_release. Callbacks run only on
 // the caller of live_step/listener_step; user_data belongs to the application.
@@ -96,8 +93,12 @@ Client_Request :: struct {
 	trailers:                  []Field,
 	protocol:                  string,
 	ecn:                       bool,
-	client_credentials:        ^credential_store.Store,
-	client_credential_lease:   ^credential_store.Lease,
+	// The client's certificates and the callback choosing among them, as
+	// tls.Config's (at most MAX_CLIENT_CERTIFICATES). The certificates must
+	// outlive every lane they open; a lane copies the list.
+	certificates:                []^tls.Certificate,
+	get_client_certificate:      tls.Get_Client_Certificate,
+	get_client_certificate_user: rawptr,
 	qpack:                     Qpack_Config,
 	method, target, authority: string,
 	headers:                   []Field,
@@ -119,7 +120,7 @@ Client_Request :: struct {
 
 // A full congestion/recovery window pauses output while receive/timer progress
 // continues. It does not turn an accepted retained flight into a failed request.
-transport_output_wait :: proc(error: conn.Error) -> bool {
+transport_output_wait :: proc(error: quic.Connection_Error) -> bool {
 	#partial switch error {
 	case .Congestion, .Anti_Amplification, .Capacity, .Not_Ready, .Discarded:
 		return true
@@ -234,7 +235,7 @@ body_resume :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 normal_frame_header :: proc(src: []u8) -> (u64, u64, int, Error) {
 	kind, kn, e := varint_decode(src)
 
-	if e.kind != .None {
+	if e != nil {
 		return 0, 0, 0, e
 	}
 
@@ -273,7 +274,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	adoption_error := conn.adopt_established(&s.transport, &s.hs, live_adopt_config(s))
+	adoption_error := quic.adopt_established(&s.transport, &s.hs, live_adopt_config(s))
 
 	if adoption_error != .None {
 		die(s, "application adoption")
@@ -281,7 +282,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	}
 
 	if s.send_n[2] > 0 {
-		if ticket_error := conn.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); ticket_error != .None {
+		if ticket_error := quic.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); ticket_error != .None {
 			die(s, "ticket queue")
 			return false
 		}
@@ -296,7 +297,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	if migration_error := conn.migration_enable(
+	if migration_error := quic.migration_enable(
 		&s.transport,
 		s.peer,
 		s.peer_active_cid,
@@ -310,7 +311,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	}
 
 	s.migration_ready = true
-	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
@@ -382,7 +383,7 @@ live_stream_drop :: proc(s: ^Live, id: u64) {
 	discarded: [1024]u8
 
 	for _ in 0 ..< 8 {
-		n, fin, e := conn.read(&s.transport, id, discarded[:])
+		n, fin, e := quic.read(&s.transport, id, discarded[:])
 
 		if e != .None || n == 0 || fin {
 			break
@@ -399,7 +400,7 @@ live_receive_application :: proc(s: ^Live) {
 	after: Maybe(u64)
 
 	for {
-		id, ok := conn.next_readable(&s.transport, after)
+		id, ok := quic.next_readable(&s.transport, after)
 
 		if !ok {
 			break
@@ -426,8 +427,8 @@ live_receive_application :: proc(s: ^Live) {
 				return
 			}
 
-			_ = conn.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
-			_ = conn.stop_sending_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
+			_ = quic.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
+			_ = quic.stop_sending_with_error(&s.transport, id, u64(Error_Code.H3_Request_Rejected))
 			live_stream_drop(s, id)
 			continue
 		}
@@ -445,7 +446,7 @@ live_receive_application :: proc(s: ^Live) {
 				scratch: [1024]u8
 
 				for _ in 0 ..< 64 {
-					n, fin, e := conn.read(&s.transport, id, scratch[:])
+					n, fin, e := quic.read(&s.transport, id, scratch[:])
 
 					if e != .None || fin || n == 0 {
 						break
@@ -456,7 +457,7 @@ live_receive_application :: proc(s: ^Live) {
 			continue
 		}
 
-		if _, stopped := conn.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
+		if _, stopped := quic.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
 			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
 				return
 			}
@@ -464,7 +465,7 @@ live_receive_application :: proc(s: ^Live) {
 			continue
 		}
 
-		if conn.receive_reset(&s.transport, id) {
+		if quic.receive_reset(&s.transport, id) {
 			if id & 2 != 0 {
 				if slot.opened && qpack_critical_stream(slot.class) {
 					die_h3(s, "critical stream reset", connection_error(.H3_Closed_Critical_Stream))
@@ -476,7 +477,7 @@ live_receive_application :: proc(s: ^Live) {
 				// Taking the reset is what lets the transport drop the record:
 				// nothing else reads a unidirectional stream that was released.
 				taken: [1]u8
-				_, _, _ = conn.read(&s.transport, id, taken[:])
+				_, _, _ = quic.read(&s.transport, id, taken[:])
 				continue
 			}
 
@@ -487,9 +488,9 @@ live_receive_application :: proc(s: ^Live) {
 			// The peer ended its direction by reset. This one ends too (an
 			// answer has no reader), and the reset is taken, so that both
 			// transports can drop the stream's record.
-			_ = conn.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Cancelled))
+			_ = quic.reset_stream_with_error(&s.transport, id, u64(Error_Code.H3_Request_Cancelled))
 			taken: [1]u8
-			_, _, _ = conn.read(&s.transport, id, taken[:])
+			_, _, _ = quic.read(&s.transport, id, taken[:])
 			continue
 		}
 
@@ -529,7 +530,7 @@ live_receive_application :: proc(s: ^Live) {
 				return
 			}
 
-			n, fin, e := conn.read(&s.transport, id, slot.buf[slot.contig:])
+			n, fin, e := quic.read(&s.transport, id, slot.buf[slot.contig:])
 
 			if e != .None {
 				die(s, "stream read")
@@ -616,12 +617,12 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		if !slot.extended {
 			kind, length, header, he := normal_frame_header(slot.buf[slot.parsed:slot.contig])
 
-			if he.kind == .Need_Input {
+			if he == .Need_Input {
 				break
 			}
 
-			if he.kind != .None {
-				die_h3(s, "request frame", he)
+			if he != nil {
+				die_h3(s, "request frame", he, .None)
 				return false
 			}
 
@@ -634,8 +635,8 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			if normal_incremental(kind) {
 				trial := slot.msg
 
-				if e := stream_frame(&trial, .Client, kind); e.kind != .None {
-					die_h3(s, "request sequence", e)
+				if e, e_scope := stream_frame(&trial, .Client, kind); e != nil {
+					die_h3(s, "request sequence", e, e_scope)
 					return false
 				}
 
@@ -656,21 +657,21 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			break
 		}
 
-		frame, n, e := frame_decode(slot.buf[slot.parsed:slot.contig], u64(len(slot.buf)))
+		frame, n, e, e_scope := frame_decode(slot.buf[slot.parsed:slot.contig], u64(len(slot.buf)))
 
-		if e.kind == .Need_Input {
+		if e == .Need_Input {
 			break
 		}
 
-		if e.kind != .None {
-			die_h3(s, "request frame", e)
+		if e != nil {
+			die_h3(s, "request frame", e, e_scope)
 			return false
 		}
 
 		trial := slot.msg
 
-		if e = stream_frame(&trial, .Client, frame.type); e.kind != .None {
-			die_h3(s, "request sequence", e)
+		if e, e_scope = stream_frame(&trial, .Client, frame.type); e != nil {
+			die_h3(s, "request sequence", e, e_scope)
 			return false
 		}
 
@@ -704,7 +705,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				return false
 			}
 
-			count, _, _, ack, header_error := headers_decode(
+			count, _, _, ack, header_error, header_error_scope := headers_decode(
 				&s.dec,
 				slot.id,
 				frame.payload,
@@ -715,7 +716,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				s.config.enable_connect_protocol,
 			)
 
-			if header_error.kind == .Blocked {
+			if header_error == .Blocked {
 				if !slot.qpack_waiting {
 					s.qpack.stats.blocked_sections += 1
 				}
@@ -728,34 +729,34 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			// decoder admits. The decoder measures before it writes, so nothing
 			// of the section was applied and the connection is intact.
 			if kind == .Request &&
-			   (header_error.kind == .Destination_Undersized || header_error.kind == .Limit_Exceeded) {
+			   (header_error == .Destination_Undersized || header_error == .Limit_Exceeded) {
 				return live_refuse_request(s, slot, 431)
 			}
 
 			// Trailers over those bounds fail their stream the same way: a
 			// local limit is not a compression error of the connection.
-			if header_error.kind != .None {
-				if header_error.scope == .Stream ||
-				   header_error.kind == .Destination_Undersized ||
-				   header_error.kind == .Limit_Exceeded {
+			if header_error != nil {
+				if header_error_scope == .Stream ||
+				   header_error == .Destination_Undersized ||
+				   header_error == .Limit_Exceeded {
 					return live_message_error(s, slot)
 				}
 
-				die_h3(s, "request headers", header_error)
+				die_h3(s, "request headers", header_error, header_error_scope)
 				return false
 			}
 
 			slot.qpack_waiting = false
 
 			if ack {
-				if feedback_error := qpack_ack_section(&s.qpack, &s.decoder, slot.id); feedback_error.kind != .None {
-					die_h3(s, "header ack", feedback_error)
+				if feedback_error := qpack_ack_section(&s.qpack, &s.decoder, slot.id); feedback_error != nil {
+					die_h3(s, "header ack", feedback_error, .None)
 					return false
 				}
 			}
 
 			if kind == .Trailer {
-				if checked := trailers_check(fields[:count]); checked.kind != .None {
+				if checked, _ := trailers_check(fields[:count]); checked != nil {
 					return live_message_error(s, slot)
 				}
 
@@ -925,7 +926,7 @@ live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: int) -> bool {
 		return live_message_error(s, slot)
 	}
 
-	if e := qpack_cancel_section(&s.qpack, &s.dec, &s.decoder, slot.id); e.kind != .None {
+	if e := qpack_cancel_section(&s.qpack, &s.dec, &s.decoder, slot.id); e != nil {
 		return live_message_error(s, slot)
 	}
 
@@ -1059,7 +1060,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		return live_stream_error(s, slot, .H3_Internal_Error)
 	}
 
-	if checked := trailers_check(slot.response.trailers); checked.kind != .None {
+	if checked, _ := trailers_check(slot.response.trailers); checked != nil {
 		return live_stream_error(s, slot, .H3_Internal_Error)
 	}
 
@@ -1076,26 +1077,26 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	copy(fields[1:], slot.response.headers)
 	block: [7000]u8
 
-	if e := section_check(fields[:len(slot.response.headers) + 1], .Response); e.kind != .None {
+	if e, _ := section_check(fields[:len(slot.response.headers) + 1], .Response); e != nil {
 		return live_stream_error(s, slot, .H3_Internal_Error)
 	}
 
 	if e := qpack_prepare_fields(&s.qpack, &s.enc, &s.encoder, fields[:len(slot.response.headers) + 1]);
-	   e.kind != .None {
-		die_h3(s, "response compression", e)
+	   e != nil {
+		die_h3(s, "response compression", e, .None)
 		return false
 	}
 
-	bn, e := headers_encode(&s.enc, slot.id, block[:], fields[:len(slot.response.headers) + 1], .Response)
+	bn, e, e_scope := headers_encode(&s.enc, slot.id, block[:], fields[:len(slot.response.headers) + 1], .Response)
 
 	// block_encode sizes the section before it writes or records a reference,
 	// so a section too large for the block leaves the encoder untouched.
-	if e.kind == .Limit_Exceeded || e.kind == .Destination_Undersized {
+	if e == .Limit_Exceeded || e == .Destination_Undersized {
 		return live_stream_error(s, slot, .H3_Internal_Error)
 	}
 
-	if e.kind != .None {
-		die_h3(s, "response headers", e)
+	if e != nil {
+		die_h3(s, "response headers", e, e_scope)
 		return false
 	}
 
@@ -1105,8 +1106,8 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	hn, he := frame_encode(slot.response_wire[:], FRAME_HEADERS, block[:bn])
 
-	if he.kind != .None {
-		die_h3(s, "response frame", he)
+	if he != nil {
+		die_h3(s, "response frame", he, .None)
 		return false
 	}
 
@@ -1135,7 +1136,7 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 	n, e := bounded_stream_write(
 		&s.transport,
 		out.id,
-		out.data[out.sent:min(out.n, out.sent + conn.STREAM_BYTES)],
+		out.data[out.sent:min(out.n, out.sent + quic.CONNECTION_STREAM_BYTES)],
 		false,
 	)
 
@@ -1148,7 +1149,7 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 }
 
 // Steps a request or response body writer takes on one drive: each writes a
-// conn.STREAM_BYTES piece of a DATA frame or encodes the next frame, five to a
+// quic.CONNECTION_STREAM_BYTES piece of a DATA frame or encodes the next frame, five to a
 // 1 KiB frame, so some 64 KiB. Writing until the drive's pump runs fills whole
 // packets; a writer that stopped after one piece sent a packet per piece. A
 // blocking read source still gives one chunk a drive.
@@ -1168,7 +1169,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if slot.response_at < slot.response_n {
-			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + conn.STREAM_BYTES)]
+			piece := slot.response_wire[slot.response_at:min(slot.response_n, slot.response_at + quic.CONNECTION_STREAM_BYTES)]
 			n, e := bounded_stream_write(&s.transport, slot.id, piece, false)
 
 			if slot.rate_started {
@@ -1178,7 +1179,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			if e != .None && !stream_write_wait(e) {
 				// A peer that asked for this one response to stop (it may do so
 				// without ending or resetting its request) cancelled a stream.
-				if _, stopped := conn.receive_stop_error(&s.transport, slot.id); stopped {
+				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
 					_ = live_cancel_request(s, slot)
 					return
 				}
@@ -1268,8 +1269,8 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 		if count > 0 {
 			n, e := frame_encode(slot.response_wire[:], FRAME_DATA, chunk[:count])
 
-			if e.kind != .None {
-				die_h3(s, "response data", e)
+			if e != nil {
+				die_h3(s, "response data", e, .None)
 				return
 			}
 
@@ -1279,7 +1280,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 		if slot.stream_done {
 			if !slot.response_trailers_sent && len(slot.response.trailers) > 0 {
-				frame_n, trailer_error := trailer_frame(
+				frame_n, trailer_error, trailer_error_scope := trailer_frame(
 					&s.qpack,
 					&s.enc,
 					&s.encoder,
@@ -1290,13 +1291,13 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 				// Trailers the peer's field section limit does not admit are
 				// the handler's to answer for, on its stream.
-				if trailer_error.kind == .Limit_Exceeded || trailer_error.kind == .Destination_Undersized {
+				if trailer_error == .Limit_Exceeded || trailer_error == .Destination_Undersized {
 					_ = live_stream_error(s, slot, .H3_Internal_Error)
 					return
 				}
 
-				if trailer_error.kind != .None {
-					die_h3(s, "response trailers", trailer_error)
+				if trailer_error != nil {
+					die_h3(s, "response trailers", trailer_error, trailer_error_scope)
 					return
 				}
 
@@ -1314,7 +1315,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			}
 
 			if e != .None {
-				if _, stopped := conn.receive_stop_error(&s.transport, slot.id); stopped {
+				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
 					_ = live_cancel_request(s, slot)
 					return
 				}
@@ -1334,8 +1335,8 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 live_send_application :: proc(s: ^Live) {
 	live_receive_application(s)
 
-	if _, e := qpack_feed_encoder(&s.qpack, &s.dec, &s.decoder, nil); e.kind != .None {
-		die_h3(s, "encoder feedback", e)
+	if _, e, e_scope := qpack_feed_encoder(&s.qpack, &s.dec, &s.decoder, nil); e != nil {
+		die_h3(s, "encoder feedback", e, e_scope)
 		return
 	}
 
@@ -1437,10 +1438,10 @@ live_send_application :: proc(s: ^Live) {
 
 	packet: [1200]u8
 	now := transport_now()
-	timer := conn.timer(&s.transport, now)
+	timer := quic.connection_timer(&s.transport, now)
 
 	if timer.armed && timer.at <= now {
-		n, e := conn.on_timeout(&s.transport, now, packet[:])
+		n, e := quic.connection_on_timeout(&s.transport, now, packet[:])
 
 		if e != .None && !transport_output_wait(e) {
 			die(s, "application timeout")
@@ -1453,7 +1454,7 @@ live_send_application :: proc(s: ^Live) {
 				&s.pending_output,
 				packet[:n],
 				application_destination(&s.transport, s.migration_ready, s.peer),
-				conn.output_ecn(&s.transport),
+				quic.output_ecn(&s.transport),
 				&s.transport,
 			) {
 				die(s, "timeout send")
@@ -1487,7 +1488,7 @@ live_send_application :: proc(s: ^Live) {
 			&s.pending_output,
 			packet[:n],
 			destination,
-			conn.output_ecn(&s.transport),
+			quic.output_ecn(&s.transport),
 			&s.transport,
 		) {
 			die(s, "application send")
@@ -1511,7 +1512,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	// A response whose FIN the transport took is released, but its tail may
 	// still wait in the transport, unsent or unacknowledged: it is measured
 	// until it is acknowledged, its octets as the peer acknowledges them.
-	tail: ^conn.Buf
+	tail: ^quic.Buf
 
 	if slot.released {
 		if !slot.sent {
@@ -1589,7 +1590,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	// once it has, the stream can no longer be reset (RFC 9000 section 3.1)
 	// and the connection is closed as for a request deadline.
 	if !tail.fin_sent && !tail.reset {
-		if conn.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Cancelled)) == .None {
+		if quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Cancelled)) == .None {
 			// Measured no more: the reset ends what it owed.
 			slot.sent = false
 			return true
@@ -1650,12 +1651,12 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	live_release(s, slot)
 	e := qpack_cancel_section(&s.qpack, &s.dec, &s.decoder, slot.id)
 
-	if e.kind == .Destination_Undersized {
+	if e == .Destination_Undersized {
 		return true
 	}
 
-	if e.kind != .None {
-		die_h3(s, "section cancellation", e)
+	if e != nil {
+		die_h3(s, "section cancellation", e, .None)
 		return false
 	}
 
@@ -1664,7 +1665,7 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	return true
 }
 
-live_adopt_config :: proc(s: ^Live) -> conn.Adopt_Config {
+live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 	return {
 		role = .Server,
 		local_cid = s.scid[:],
@@ -1741,7 +1742,11 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 		return false
 	}
 
-	if !qpack_config_valid(r.qpack) || len(r.trailers) > 32 || trailers_check(r.trailers).kind != .None {
+	if !qpack_config_valid(r.qpack) || len(r.trailers) > 32 {
+		return false
+	}
+
+	if checked, _ := trailers_check(r.trailers); checked != nil {
 		return false
 	}
 
@@ -1781,7 +1786,7 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 	fields[3] = {":path", r.target, false}
 	copy(fields[4:], r.headers)
 
-	if section_check(fields[:4 + len(r.headers)], .Request).kind != .None {
+	if checked, _ := section_check(fields[:4 + len(r.headers)], .Request); checked != nil {
 		return false
 	}
 
@@ -1827,7 +1832,7 @@ client_exchange_request :: proc(
 	return pool_exchange_request(&pool, address, name, request, roots, deadline)
 }
 client_adopt :: proc(c: ^Client) -> bool {
-	if c.early_started && c.finished_sent && conn.early(&c.transport) {
+	if c.early_started && c.finished_sent && quic.early(&c.transport) {
 		return client_early_confirm(c)
 	}
 
@@ -1839,7 +1844,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		return client_fail(c, .Protocol, "application before finished")
 	}
 
-	e := conn.adopt_established(
+	e := quic.adopt_established(
 		&c.transport,
 		&c.hs,
 		{
@@ -1889,7 +1894,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		if c.have_peer_reset_token {
 			token = c.peer_reset_token[:]
 		}
-		if migration_error := conn.migration_enable(
+		if migration_error := quic.migration_enable(
 			&c.transport,
 			c.peer,
 			c.peer_active_cid,
@@ -1906,11 +1911,11 @@ client_adopt :: proc(c: ^Client) -> bool {
 		return false
 	}
 
-	conn.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
+	quic.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
 	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	if !c.codec_ready {
-		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e.kind != .None {
+		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e != nil {
 			return client_fail(c, .Protocol, "codec")
 		}
 
@@ -1926,9 +1931,9 @@ client_adopt :: proc(c: ^Client) -> bool {
 		{SETTING_MAX_FIELD_SECTION_SIZE, 8192},
 	}
 
-	n, e2 := encode_control(c.control.data[:], settings[:])
+	n, e2, _ := encode_control(c.control.data[:], settings[:])
 
-	if e2.kind != .None {
+	if e2 != nil {
 		return client_fail(c, .Protocol, "control")
 	}; c.control.n = n
 	c.encoder_out.data[0] = 2
@@ -1942,7 +1947,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 	after: Maybe(u64)
 
 	for {
-		id, ok := conn.next_readable(&c.transport, after)
+		id, ok := quic.next_readable(&c.transport, after)
 
 		if !ok {
 			break
@@ -1964,7 +1969,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 			discarded: [1024]u8
 
 			for _ in 0 ..< 8 {
-				n, fin, read_error := conn.read(&c.transport, id, discarded[:])
+				n, fin, read_error := quic.read(&c.transport, id, discarded[:])
 
 				if read_error != .None || n == 0 || fin {
 					break
@@ -1981,14 +1986,14 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		}
 
 		if stream.discard {
-			if conn.receive_reset(&c.transport, id) {
+			if quic.receive_reset(&c.transport, id) {
 				stream.fin = true
 			}
 
 			scratch: [1024]u8
 
 			for _ in 0 ..< 8 {
-				n, fin, error := conn.read(&c.transport, id, scratch[:])
+				n, fin, error := quic.read(&c.transport, id, scratch[:])
 
 				if fin {
 					stream.fin = true
@@ -2002,8 +2007,8 @@ client_application_receive :: proc(c: ^Client) -> bool {
 			continue
 		}
 
-		if conn.receive_reset(&c.transport, id) {
-			if code, reported := conn.receive_reset_error(&c.transport, id); reported {
+		if quic.receive_reset(&c.transport, id) {
+			if code, reported := quic.receive_reset_error(&c.transport, id); reported {
 				stream.reset_code = code
 				if id == c.want_id {
 					c.reset_code = code
@@ -2026,7 +2031,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 				}
 
 				// A request the server says it did not process may be retried.
-				if code, _ := conn.receive_reset_error(&c.transport, id); code == u64(Error_Code.H3_Request_Rejected) {
+				if code, _ := quic.receive_reset_error(&c.transport, id); code == u64(Error_Code.H3_Request_Rejected) {
 					client_exchange_error(c, stream, .Request_Rejected, "request rejected", .H3_Request_Cancelled)
 					continue
 				}
@@ -2074,7 +2079,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 				return client_fail(c, .Body_Limit, "frame limit")
 			}
 
-			n, fin, e := conn.read(&c.transport, id, stream.buf[stream.n:])
+			n, fin, e := quic.read(&c.transport, id, stream.buf[stream.n:])
 
 			if e != .None {
 				return client_fail(c, .Protocol, "stream read")
@@ -2106,7 +2111,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		}
 	}
 
-	if _, e := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, nil); e.kind != .None {
+	if _, e, _ := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, nil); e != nil {
 		return client_fail(c, .Protocol, "encoder feedback")
 	}
 
@@ -2149,7 +2154,7 @@ client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 	n, e := bounded_stream_write(
 		&c.transport,
 		out.id,
-		out.data[out.sent:min(out.n, out.sent + conn.STREAM_BYTES)],
+		out.data[out.sent:min(out.n, out.sent + quic.CONNECTION_STREAM_BYTES)],
 		false,
 	)
 
@@ -2198,19 +2203,19 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 		block: [7000]u8
 
-		if e := section_check(fields[:count], .Request); e.kind != .None {
+		if e, _ := section_check(fields[:count], .Request); e != nil {
 			return client_fail(c, .Invalid_Request, "request headers")
 		}
 
-		if e := qpack_prepare_fields(&c.qpack, &c.enc, &c.encoder_out, fields[:count]); e.kind != .None {
+		if e := qpack_prepare_fields(&c.qpack, &c.enc, &c.encoder_out, fields[:count]); e != nil {
 			return client_fail(c, .Protocol, "request compression")
 		}
 
-		bn, e := headers_encode(&c.enc, c.want_id, block[:], fields[:count], .Request)
+		bn, e, _ := headers_encode(&c.enc, c.want_id, block[:], fields[:count], .Request)
 
 		// A section the peer's SETTINGS_MAX_FIELD_SECTION_SIZE does not admit
 		// is this request's failure (RFC 9114 section 4.2.2).
-		if e.kind != .None {
+		if e != nil {
 			if stream := client_stream(c, c.want_id); stream != nil && c.adopted {
 				client_exchange_error(c, stream, .Invalid_Request, "request header encoding", .H3_Request_Cancelled)
 				return true
@@ -2221,7 +2226,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 		hn, he := frame_encode(c.request_wire[:], FRAME_HEADERS, block[:bn])
 
-		if he.kind != .None {
+		if he != nil {
 			return client_fail(c, .Invalid_Request, "request header frame")
 		}
 
@@ -2235,12 +2240,12 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 	for _ in 0 ..< STREAM_WRITE_STEPS {
 		if c.request_at < c.request_n {
-			piece := c.request_wire[c.request_at:min(c.request_n, c.request_at + conn.STREAM_BYTES)]
+			piece := c.request_wire[c.request_at:min(c.request_n, c.request_at + quic.CONNECTION_STREAM_BYTES)]
 			n, e := bounded_stream_write(&c.transport, c.want_id, piece, false); if e != .None && !stream_write_wait(e) {
 				// A server may answer before the request is complete and ask
 				// for the rest not to be sent (RFC 9114 section 4.1.2). The
 				// upload stops; the response is still read.
-				if _, stopped := conn.receive_stop_error(&c.transport, c.want_id); stopped {
+				if _, stopped := quic.receive_stop_error(&c.transport, c.want_id); stopped {
 					c.request_fin = true
 					return true
 				}
@@ -2340,7 +2345,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 		if n > 0 {
 			fn, e := frame_encode(c.request_wire[:], FRAME_DATA, chunk[:n])
 
-			if e.kind != .None {
+			if e != nil {
 				return client_fail(c, .Protocol, "request data")
 			}
 
@@ -2355,7 +2360,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 		}
 
 		if !c.request_trailers_sent && len(trailers) > 0 {
-			frame_n, trailer_error := trailer_frame(
+			frame_n, trailer_error, _ := trailer_frame(
 				&c.qpack,
 				&c.enc,
 				&c.encoder_out,
@@ -2364,7 +2369,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 				trailers,
 			)
 
-			if trailer_error.kind != .None {
+			if trailer_error != nil {
 				if stream := client_stream(c, c.want_id); stream != nil && c.adopted {
 					client_exchange_error(c, stream, .Invalid_Request, "request trailers", .H3_Request_Cancelled)
 					return true
@@ -2378,14 +2383,14 @@ client_application_request :: proc(c: ^Client) -> bool {
 			continue
 		}
 
-		_, e := conn.write(&c.transport, c.want_id, nil, true)
+		_, e := quic.write(&c.transport, c.want_id, nil, true)
 
 		if e == .Capacity {
 			return true
 		}
 
 		if e != .None {
-			if _, stopped := conn.receive_stop_error(&c.transport, c.want_id); stopped {
+			if _, stopped := quic.receive_stop_error(&c.transport, c.want_id); stopped {
 				c.request_fin = true
 				return true
 			}
@@ -2404,10 +2409,21 @@ client_application_drive :: proc(c: ^Client) -> bool {
 		return false
 	}
 
-	if !client_cancel_sections(c) ||
-	   !extended_client_pump(c) ||
-	   !client_application_receive(c) ||
-	   !client_application_out(c, &c.control) ||
+	if !client_cancel_sections(c) || !extended_client_pump(c) || !client_application_receive(c) {
+		return false
+	}
+
+	// The peer has closed. Nothing further will arrive, and a send on a
+	// closed transport fails the exchange. Keep delivering the buffered tail.
+	if client_peer_draining(c) {
+		if c.response_ready || client_response_buffered(c) {
+			return true
+		}
+		// client_peer_draining holds only for a clean close.
+		return client_fail(c, .Peer_Closed, "peer closed")
+	}
+
+	if !client_application_out(c, &c.control) ||
 	   !client_application_out(c, &c.encoder_out) ||
 	   !client_application_out(c, &c.decoder_out) ||
 	   !client_application_request(c) {
@@ -2432,10 +2448,10 @@ client_application_drive :: proc(c: ^Client) -> bool {
 
 	packet: [1200]u8
 	now := transport_now()
-	timer := conn.timer(&c.transport, now)
+	timer := quic.connection_timer(&c.transport, now)
 
 	if timer.armed && timer.at <= now {
-		n, e := conn.on_timeout(&c.transport, now, packet[:])
+		n, e := quic.connection_on_timeout(&c.transport, now, packet[:])
 
 		if e != .None && !transport_output_wait(e) {
 			return client_fail(c, .Protocol, "application timeout")
@@ -2447,7 +2463,7 @@ client_application_drive :: proc(c: ^Client) -> bool {
 				&c.pending_output,
 				packet[:n],
 				application_destination(&c.transport, c.migration_ready, c.peer),
-				conn.output_ecn(&c.transport),
+				quic.output_ecn(&c.transport),
 				&c.transport,
 			) {
 				return client_fail(c, .Network, "send")
@@ -2479,7 +2495,7 @@ client_application_drive :: proc(c: ^Client) -> bool {
 			&c.pending_output,
 			packet[:n],
 			destination,
-			conn.output_ecn(&c.transport),
+			quic.output_ecn(&c.transport),
 			&c.transport,
 		) {
 			return client_fail(c, .Network, "send")
@@ -2498,15 +2514,15 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	if !s.opened {
 		class, _, n, e := uni_preamble(s.buf[s.parsed:s.n])
 
-		if e.kind == .Need_Input {
+		if e == .Need_Input {
 			return true
 		}
 
-		if e.kind != .None {
+		if e != nil {
 			return client_fail(c, .Protocol, "uni preface")
 		}
 
-		if e = uni_accept(&c.ends, class); e.kind != .None {
+		if e, _ = uni_accept(&c.ends, class); e != nil {
 			return client_fail(c, .Protocol, "duplicate critical stream")
 		}
 
@@ -2530,10 +2546,10 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	}
 
 	if s.class == .Encoder {
-		n, e := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, s.buf[s.parsed:s.n])
+		n, e, _ := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, s.buf[s.parsed:s.n])
 		s.parsed += n
 
-		if e.kind != .None {
+		if e != nil {
 			return client_fail(c, .Protocol, "encoder stream")
 		}
 
@@ -2541,10 +2557,10 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	}
 
 	if s.class == .Decoder {
-		n, e := qpack_feed_decoder(&c.qpack, &c.enc, s.buf[s.parsed:s.n])
+		n, e, _ := qpack_feed_decoder(&c.qpack, &c.enc, s.buf[s.parsed:s.n])
 		s.parsed += n
 
-		if e.kind != .None {
+		if e != nil {
 			return client_fail(c, .Protocol, "decoder stream")
 		}
 
@@ -2552,19 +2568,19 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	}
 
 	for s.parsed < s.n {
-		f, used, e := frame_decode(s.buf[s.parsed:s.n], 8192)
+		f, used, e, e_scope := frame_decode(s.buf[s.parsed:s.n], 8192)
 
-		if e.kind == .Need_Input {
+		if e == .Need_Input {
 			return true
 		}
 
-		if e.kind != .None {
-			return client_control_failure(c, e)
+		if e != nil {
+			return client_control_failure(c, e, e_scope)
 		}
 
 		trial := s.message
 
-		if e = stream_frame(&trial, .Server, f.type); e.kind != .None {
+		if e, e_scope = stream_frame(&trial, .Server, f.type); e != nil {
 			return client_fail(c, .Protocol, "control sequence")
 		}
 
@@ -2576,15 +2592,15 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 
 		if f.type == FRAME_SETTINGS {
 			settings: [64]Setting
-			count, settings_error := settings_decode(f.payload, settings[:])
+			count, settings_error, _ := settings_decode(f.payload, settings[:])
 
-			if settings_error.kind != .None {
+			if settings_error != nil {
 				return client_fail(c, .Protocol, "settings")
 			}
 
-			peer, apply_error := settings_apply(settings[:count])
+			peer, apply_error, _ := settings_apply(settings[:count])
 
-			if apply_error.kind != .None {
+			if apply_error != nil {
 				return client_fail(c, .Protocol, "settings values")
 			}
 
@@ -2594,7 +2610,7 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 
 			c.connect_allowed = peer.enable_connect_protocol
 
-			if e = qpack_peer_settings(&c.qpack, &c.enc, &c.encoder_out, peer); e.kind != .None {
+			if e, e_scope = qpack_peer_settings(&c.qpack, &c.enc, &c.encoder_out, peer); e != nil {
 				return client_fail(c, .Protocol, "qpack settings")
 			}
 		}
@@ -2681,7 +2697,7 @@ live_early_start :: proc(s: ^Live, secret: []u8) -> bool {
 		destination = s.retry.claims.retry_source_id[:s.retry.claims.retry_source_id_len]
 	}
 
-	if e := conn.adopt_early(&s.transport, &s.hs, live_adopt_config(s), destination); e != .None {
+	if e := quic.adopt_early(&s.transport, &s.hs, live_adopt_config(s), destination); e != .None {
 		die(s, "early receive adoption")
 		return false
 	}
@@ -2708,7 +2724,7 @@ live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 		from = s.peer
 	}
 
-	if e := conn.ingest_early_ecn(
+	if e := quic.ingest_early_ecn(
 		&s.transport,
 		transport_now(),
 		from,
@@ -2741,7 +2757,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	if e := conn.confirm_early(&s.transport, &s.hs, live_adopt_config(s), true, transport_now(), s.peer); e != .None {
+	if e := quic.confirm_early(&s.transport, &s.hs, live_adopt_config(s), true, transport_now(), s.peer); e != .None {
 		die(s, "early receive confirmation")
 		return false
 	}
@@ -2752,12 +2768,12 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		die(s, "early timing"); return false
 	}; s.early_started = false; s.early_confirmed = true
 	if s.send_n[2] > 0 {
-		if e := conn.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); e != .None {
+		if e := quic.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); e != .None {
 			die(s, "early ticket queue"); return false
 		}; s.send_at[2] = s.send_n[2]
 	}
 
-	if e := conn.migration_enable(
+	if e := quic.migration_enable(
 		&s.transport,
 		s.peer,
 		s.peer_active_cid,
@@ -2768,7 +2784,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 	); e != .None {
 		die(s, "early migration config"); return false
 	}; s.migration_ready = true
-	conn.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
@@ -2825,7 +2841,7 @@ request_phase_begin :: proc(s: ^Live, slot: ^In_Stream, phase: Request_Phase, du
 	}
 
 	slot.phase = phase
-	slot.phase_until = clock.saturating_add(now, handshake_budget_ms(duration))
+	slot.phase_until = quic.idle_saturating_add(now, handshake_budget_ms(duration))
 }
 
 request_phase_observe :: proc(s: ^Live, now: i64) -> bool {
@@ -2926,23 +2942,23 @@ request_phase_tick_slot_at :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool
 	return live_cancel_request(s, slot)
 }
 
-stream_write_wait :: proc(error: conn.Error) -> bool {
+stream_write_wait :: proc(error: quic.Connection_Error) -> bool {
 	return error == .Capacity || error == .Flow_Control
 }
 
-// conn.write admits all bytes or none. A peer can advertise less than one
+// quic.write admits all bytes or none. A peer can advertise less than one
 // HTTP output chunk; probe bounded prefixes without inspecting private credit.
-bounded_stream_write :: proc(transport: ^conn.Connection, id: u64, data: []u8, fin: bool) -> (int, conn.Error) {
+bounded_stream_write :: proc(transport: ^quic.Connection, id: u64, data: []u8, fin: bool) -> (int, quic.Connection_Error) {
 	if len(data) == 0 {
-		return conn.write(transport, id, data, fin)
+		return quic.write(transport, id, data, fin)
 	}
 
-	assert(!fin && len(data) <= conn.STREAM_BYTES)
-	#assert(conn.STREAM_BYTES <= 256)
+	assert(!fin && len(data) <= quic.CONNECTION_STREAM_BYTES)
+	#assert(quic.CONNECTION_STREAM_BYTES <= 256)
 	amount := len(data)
 
 	for _ in 0 ..< 9 {
-		n, error := conn.write(transport, id, data[:amount], false)
+		n, error := quic.write(transport, id, data[:amount], false)
 
 		if error != .Flow_Control || n != 0 || amount == 1 {
 			return n, error
@@ -2956,7 +2972,7 @@ bounded_stream_write :: proc(transport: ^conn.Connection, id: u64, data: []u8, f
 
 request_phase_handler_start :: proc(s: ^Live, slot: ^In_Stream, duration: time.Duration, now: i64) {
 	if s.config.request_phases.enabled {
-		slot.handler_until = clock.saturating_add(now, handshake_budget_ms(duration))
+		slot.handler_until = quic.idle_saturating_add(now, handshake_budget_ms(duration))
 	}
 }
 
@@ -2974,10 +2990,10 @@ GOAWAY_SERVER_MAX :: MAX_VARINT - 3
 goaway_id_valid :: proc(sender: Role, id: u64) -> bool {
 	return id <= MAX_VARINT && (sender == .Client || (sender == .Server && id & 3 == 0))
 }
-goaway_decode :: proc(src: []u8, sender: Role) -> (u64, Error) {
+goaway_decode :: proc(src: []u8, sender: Role) -> (u64, Error, Error_Scope) {
 	id, n, e := varint_decode(src)
 
-	if e.kind != .None || n != len(src) {
+	if e != nil || n != len(src) {
 		return 0, connection_error(.H3_Frame_Error)
 	}
 
@@ -2985,13 +3001,13 @@ goaway_decode :: proc(src: []u8, sender: Role) -> (u64, Error) {
 		return 0, connection_error(.H3_Id_Error)
 	}
 
-	return id, {}
+	return id, {}, .None
 }
-goaway_receive :: proc(state: ^Goaway_State, sender: Role, src: []u8) -> Error {
-	id, e := goaway_decode(src, sender)
+goaway_receive :: proc(state: ^Goaway_State, sender: Role, src: []u8) -> (Error, Error_Scope) {
+	id, e, e_scope := goaway_decode(src, sender)
 
-	if e.kind != .None {
-		return e
+	if e != nil {
+		return e, e_scope
 	}
 
 	if state.received && id > state.received_id {
@@ -3001,9 +3017,9 @@ goaway_receive :: proc(state: ^Goaway_State, sender: Role, src: []u8) -> Error {
 	state.received = true
 	state.received_id = id
 
-	return {}
+	return {}, .None
 }
-goaway_queue :: proc(state: ^Goaway_State, sender: Role, id: u64) -> Error {
+goaway_queue :: proc(state: ^Goaway_State, sender: Role, id: u64) -> (Error, Error_Scope) {
 	if !goaway_id_valid(sender, id) || (state.sent && id > state.sent_id) || (state.pending && id > state.pending_id) {
 		return connection_error(.H3_Id_Error)
 	}
@@ -3012,9 +3028,9 @@ goaway_queue :: proc(state: ^Goaway_State, sender: Role, id: u64) -> Error {
 	state.pending_id = id
 	state.local_draining = true
 
-	return {}
+	return {}, .None
 }
-goaway_encode :: proc(dst: []u8, sender: Role, id: u64) -> (int, Error) {
+goaway_encode :: proc(dst: []u8, sender: Role, id: u64) -> (int, Error, Error_Scope) {
 	if !goaway_id_valid(sender, id) {
 		return 0, connection_error(.H3_Id_Error)
 	}
@@ -3022,11 +3038,11 @@ goaway_encode :: proc(dst: []u8, sender: Role, id: u64) -> (int, Error) {
 	payload: [8]u8
 	n, e := varint_encode(payload[:], id)
 
-	if e.kind != .None {
-		return 0, e
+	if e != nil {
+		return 0, e, .None
 	}
 
-	return frame_encode(dst, FRAME_GOAWAY, payload[:n])
+	return frame_encode(dst, FRAME_GOAWAY, payload[:n]), .None
 }
 goaway_write_pending :: proc(state: ^Goaway_State, sender: Role, out: ^Out_Stream) -> bool {
 	if !state.pending {
@@ -3040,9 +3056,9 @@ goaway_write_pending :: proc(state: ^Goaway_State, sender: Role, out: ^Out_Strea
 	}
 
 	frame: [16]u8
-	n, e := goaway_encode(frame[:], sender, state.pending_id)
+	n, e, _ := goaway_encode(frame[:], sender, state.pending_id)
 
-	if e.kind != .None {
+	if e != nil {
 		return false
 	}
 
@@ -3085,18 +3101,20 @@ live_begin_shutdown :: proc(s: ^Live) -> bool {
 		boundary = min(GOAWAY_SERVER_MAX, s.shutdown.highest_admitted + 4)
 	}
 
-	return goaway_queue(&s.shutdown, .Server, boundary).kind == .None
+	queued, _ := goaway_queue(&s.shutdown, .Server, boundary)
+
+	return queued == nil
 }
 server_goaway_frame :: proc(s: ^Live, src: []u8) -> bool {
-	if e := goaway_receive(&s.shutdown, .Client, src); e.kind != .None {
-		return server_control_failure(s, e)
+	if e, e_scope := goaway_receive(&s.shutdown, .Client, src); e != nil {
+		return server_control_failure(s, e, e_scope)
 	}
 
 	return live_begin_shutdown(s)
 }
 server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
-	_ = conn.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
-	_ = conn.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
+	_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
+	_ = quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
 	slot.discard = true
 	slot.parsed = slot.contig
 	live_release(s, slot)
@@ -3104,8 +3122,8 @@ server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	return true
 }
 client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
-	if e := goaway_receive(&c.shutdown, .Server, src); e.kind != .None {
-		return client_control_failure(c, e)
+	if e, e_scope := goaway_receive(&c.shutdown, .Server, src); e != nil {
+		return client_control_failure(c, e, e_scope)
 	}
 
 	client_begin_shutdown(c)
@@ -3122,8 +3140,8 @@ client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
 	}
 
 	if c.request_queued && !c.response_ready && c.want_id >= cutoff {
-		_ = conn.stop_sending_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
-		_ = conn.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
+		_ = quic.stop_sending_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
+		_ = quic.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
 		c.request_queued = false
 		c.response_ready = true
 		c.err = .Request_Rejected
@@ -3132,7 +3150,7 @@ client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
 	return true
 }
 client_close_application :: proc(c: ^Client, code: Error_Code) {
-	if conn.close_with_application_error(&c.transport, u64(code)) != .None {
+	if quic.close_with_application_error(&c.transport, u64(code)) != .None {
 		return
 	}
 
@@ -3140,11 +3158,11 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 	n, to, _ := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), packet[:])
 
 	if n > 0 {
-		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, conn.output_ecn(&c.transport), &c.transport)
+		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, quic.output_ecn(&c.transport), &c.transport)
 	}
 }
-client_control_failure :: proc(c: ^Client, error: Error) -> bool {
-	code := error.code
+client_control_failure :: proc(c: ^Client, error: Error, scope: Error_Scope) -> bool {
+	code := error_code(error, scope)
 
 	if code == .None {
 		code = .H3_Frame_Error
@@ -3154,16 +3172,14 @@ client_control_failure :: proc(c: ^Client, error: Error) -> bool {
 
 	return client_fail(c, .Protocol, "control error")
 }
-server_control_failure :: proc(s: ^Live, error: Error) -> bool {
-	code := error.code
+server_control_failure :: proc(s: ^Live, error: Error, scope: Error_Scope) -> bool {
+	code := error_code(error, scope)
 
 	if code == .None {
 		code = .H3_Frame_Error
 	}
 
-	failure := error
-	failure.code = code
-	die_h3(s, "control error", failure)
+	live_die(s, "control error", error, code)
 
 	return false
 }
@@ -3183,7 +3199,7 @@ pool_drain :: proc(pool: ^Pool) {
 client_begin_shutdown :: proc(c: ^Client) {
 	if c != nil && !c.dead && !c.shutdown.local_draining {
 		c.drain_started = time.now()
-		_ = goaway_queue(&c.shutdown, .Client, 0)
+		_, _ = goaway_queue(&c.shutdown, .Client, 0)
 	}
 }
 client_retire_ready :: proc(c: ^Client) -> bool {
@@ -3274,7 +3290,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 						&c.pending_output,
 						packet[:n],
 						to,
-						conn.output_ecn(&c.transport),
+						quic.output_ecn(&c.transport),
 						&c.transport,
 					) {
 						return .Network
@@ -3325,7 +3341,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 			}
 
 			if !retained {
-				if conn.close_with_application_error(&c.transport, u64(Error_Code.H3_No_Error)) == .None {
+				if quic.close_with_application_error(&c.transport, u64(Error_Code.H3_No_Error)) == .None {
 					c.shutdown.close_started = true
 				}
 			}
@@ -3337,7 +3353,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 server_shutdown_progress :: proc(s: ^Live) {
 	if !s.draining &&
 	   s.adopted &&
-	   conn.remaining_stream_records(&s.transport) <= 4 {
+	   quic.remaining_stream_records(&s.transport) <= 4 {
 		// Stream records are reused as streams close, so this is reached only
 		// when the peer holds nearly every record open at once.
 		_ = live_begin_shutdown(s)
@@ -3366,7 +3382,7 @@ server_shutdown_progress :: proc(s: ^Live) {
 		}
 	}
 
-	if conn.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
+	if quic.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
 		s.shutdown.close_started = true
 	}
 }

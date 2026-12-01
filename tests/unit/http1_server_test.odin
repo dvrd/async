@@ -1,0 +1,140 @@
+package async
+
+import "core:sync"
+import "core:thread"
+import "core:testing"
+import "core:time"
+import "http"
+
+@(test)
+h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
+	resolved, valid := h1_server_config({})
+	testing.expect(t, valid)
+	testing.expect_value(t, resolved.max_head_bytes, H1_DEFAULT_HEAD_BYTES)
+	testing.expect_value(t, resolved.max_headers, http.MAX_HEADERS)
+	testing.expect_value(t, resolved.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.max_requests, H1_DEFAULT_MAX_REQUESTS)
+	testing.expect_value(t, resolved.head_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.idle_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.body_timeout, H1_DEFAULT_TIMEOUT)
+	testing.expect_value(t, resolved.write_timeout, H1_DEFAULT_TIMEOUT)
+
+	inherited, _ := h1_server_config({head_timeout = 2 * time.Second})
+	testing.expect_value(t, inherited.idle_timeout, 2 * time.Second)
+
+	// The minimum-rate rule: zero is the default, a negative rate is off.
+	testing.expect_value(t, resolved.min_transfer_rate, H1_DEFAULT_MIN_TRANSFER_RATE)
+	off, off_ok := h1_server_config({min_transfer_rate = -1})
+	testing.expect(t, off_ok, "a negative min_transfer_rate is accepted")
+	testing.expect_value(t, off.min_transfer_rate, -1)
+
+	for config in ([]H1_Server_Config {
+			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
+			{max_head_bytes = -1},
+			{max_headers = http.MAX_HEADERS + 1},
+			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_requests = -1},
+			{body_timeout = -time.Second},
+			{write_timeout = 25 * time.Hour},
+		}) {
+		_, ok := h1_server_config(config)
+		testing.expectf(t, !ok, "%v accepted", config)
+	}
+}
+
+@(test)
+h1_server_request_helpers :: proc(t: ^testing.T) {
+	testing.expect_value(t, h1_request_target("GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n"), "/a?b=c")
+	testing.expect_value(t, h1_request_target("\r\nGET http://h/p HTTP/1.1\r\n\r\n"), "http://h/p")
+
+	close_cases := []struct {
+		version: string,
+		headers: []http.Header,
+		close:   bool,
+	} {
+		{"HTTP/1.1", nil, false},
+		{"HTTP/1.0", nil, true},
+		{"HTTP/1.1", {{"Connection", "keep-alive"}}, false},
+		{"HTTP/1.1", {{"connection", "Keep-Alive, Close"}}, true},
+		{"HTTP/1.1", {{"Connection", ""}}, true},
+		{"HTTP/1.1", {{"Connection", "upgrade,"}}, true},
+		{"HTTP/1.1", {{"Connection", "a b"}}, true},
+	}
+	for test in close_cases {
+		request := H1_Request {
+			version = test.version,
+			headers = test.headers,
+		}
+		testing.expectf(t, h1_request_wants_close(&request) == test.close, "%v %v", test.version, test.headers)
+	}
+
+	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}), "websocket")
+	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}}), "")
+	testing.expect_value(t, h1_request_upgrade({{"Connection", "upgrade"}}), "")
+}
+
+// The rate rules' balance (rate_debt_*, shared by the HTTP/1.1 transfers and
+// the HTTP/2 body and output rules): octets counted in floating point never
+// overflow it, and a peer ahead of the rate banks at most one grace period.
+@(test)
+rate_debt_neither_overflows_nor_banks_more_than_a_grace :: proc(t: ^testing.T) {
+	grace := time.Second
+	rate := i64(1 << 20)
+	// 10 GB at 1 MiB a second: bytes * 1e9 overflows an i64; the balance only
+	// reaches its floor.
+	debt: time.Duration
+	rate_debt_pay(&debt, 10_000_000_000, rate, grace)
+	testing.expect_value(t, debt, -grace)
+	testing.expect(t, !rate_debt_failed(debt, grace), "a fast transfer is within its rate")
+	// Then it stops: cut once it waited two grace periods, not 10 GB / rate.
+	rate_debt_add(&debt, grace + grace / 2)
+	testing.expect(t, !rate_debt_failed(debt, grace), "one and a half graces of waiting are still allowed")
+	rate_debt_add(&debt, grace)
+	testing.expect(t, rate_debt_failed(debt, grace), "two and a half graces of waiting fail")
+
+	// A steady transfer just above the rate never fails, however long.
+	steady: time.Duration
+	for _ in 0 ..< 100_000 {
+		rate_debt_add(&steady, time.Second)
+		rate_debt_pay(&steady, rate + rate / 10, rate, grace)
+	}
+	testing.expect(t, !rate_debt_failed(steady, grace), "a steady transfer above the rate")
+
+	// The HTTP/1.1 transfer: what is left after the same 10 GB is the stall
+	// window, never negative.
+	transfer: H1_Transfer
+	h1_transfer_begin(&transfer, grace)
+	h1_transfer_progress(&transfer, 10_000_000_000, rate)
+	testing.expect_value(t, h1_transfer_left(&transfer, rate), grace)
+	testing.expect(t, !h1_transfer_expired(&transfer, rate), "a transfer past 9.2e9 octets is not expired")
+}
+
+// h1_server_stats is safe from another thread: it reads the counters the
+// task adds to atomically, and h1_server_destroy waits for a read in progress
+// before it zeroes them. After the destroy it returns zero.
+@(test)
+h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
+	Probe :: struct {
+		c:         H1_Server,
+		destroyed: bool,
+	}
+	p := new(Probe)
+	defer free(p)
+	p.c._self = &p.c
+	p.c._stats = {requests = 3, bytes_received = 120, bytes_sent = 480}
+	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{requests = 3, bytes_received = 120, bytes_sent = 480})
+
+	// A reader between its gate and its loads.
+	testing.expect(t, any_thread_enter(&p.c._gate))
+	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
+		h1_server_destroy(&p.c)
+		sync.atomic_store(&p.destroyed, true)
+	})
+	time.sleep(50 * time.Millisecond)
+	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
+	any_thread_leave(&p.c._gate)
+	thread.join(destroyer)
+	thread.destroy(destroyer)
+	testing.expect(t, sync.atomic_load(&p.destroyed))
+	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{})
+}

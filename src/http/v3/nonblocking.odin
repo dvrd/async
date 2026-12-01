@@ -12,14 +12,13 @@ package http3
 import "core:crypto/x509"
 import "core:net"
 import "core:time"
-import credential_store "shared:async/tls/credentials/store"
-import "shared:async/quic/conn"
+import "shared:async/quic"
 
 // Pump turns client_pump_once takes before it reports more to do.
 CLIENT_PUMP_TURNS :: 32
 // Datagrams a non-blocking lane takes in on one turn before it drives again,
 // and so acknowledges them: half the transport's received-packet window
-// (harness.K_RECV_WINDOW), which one ACK range must cover.
+// (quic.K_RECV_WINDOW), which one ACK range must cover.
 CLIENT_DRAIN_DATAGRAMS :: 32
 // What client_next_wait reports at most: before adoption, the handshake's
 // timers run on the old 40 ms receive timeout; after it, every timer the
@@ -40,7 +39,6 @@ EXCHANGE_DONE :: 3
 Pool_Exchange :: struct {
 	slot:    ^Pool_Slot,
 	client:  ^Client,
-	pin:     credential_store.Lease,
 	request: Client_Request,
 	holder:  rawptr,
 	phase:   u8,
@@ -118,7 +116,7 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 
 	// A held datagram blocks the transport's timers until the socket takes it.
 	if !write {
-		if timer := conn.timer(&c.transport, now); timer.armed && timer.at < earliest {
+		if timer := quic.connection_timer(&c.transport, now); timer.armed && timer.at < earliest {
 			earliest = timer.at
 		}
 	}
@@ -171,6 +169,30 @@ client_trailer_field :: proc(c: ^Client, index: int) -> (Field, bool) {
 		true
 }
 
+// Records fallback as the lane's error when it failed without one, and
+// returns the error it now holds. The first failure stays: every later step
+// of the exchange reports it again (EXCHANGE_DONE returns c.err), so a lane
+// that died in silence is not read as a completed response on the next call.
+client_record_failure :: proc(c: ^Client, fallback: Client_Error) -> Client_Error {
+	if c.err == .None {
+		c.err = fallback
+	}
+
+	return c.err
+}
+
+// Records failure as the tunnel's error, unless it already holds one, and
+// returns the error it now holds. Called before the tunnel leaves its lane:
+// client_connect_poll on a tunnel without a lane reports t.error, so every
+// later poll repeats the first failure instead of turning it into Cancelled.
+client_connect_record_failure :: proc(t: ^Client_Connect, failure: Client_Error) -> Client_Error {
+	if t.error == .None {
+		t.error = failure
+	}
+
+	return t.error
+}
+
 // Begins request on a non-blocking pool: admits it to a lane (reusing one,
 // or opening a connection to address), sends what can be sent now and
 // returns. With reuse_only, a request no live lane takes is .Capacity with
@@ -212,11 +234,8 @@ pool_exchange_begin :: proc(
 
 	x.request = request
 	x.holder = holder
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &x.pin, false, reuse_only, holder)
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, false, reuse_only, holder)
 	if admit_error != .None {
-		if request.client_credentials != nil {
-			_ = credential_store.release(request.client_credentials, &x.pin)
-		}
 		x^ = {}
 		return admit_error
 	}
@@ -232,8 +251,8 @@ pool_exchange_begin :: proc(
 		if initial.session_cache == nil {
 			initial.session_cache = &pool.sessions
 		}
-		if !client_start_open(c, address, name, roots, deadline, &initial, &x.pin, pool.config.idle, true) {
-			error := c.err if c.err != .None else Client_Error.Network
+		if !client_start_open(c, address, name, roots, deadline, &initial, pool.config.idle, true) {
+			error := client_record_failure(c, .Network)
 			pool_exchange_end(x)
 			return error
 		}
@@ -244,7 +263,7 @@ pool_exchange_begin :: proc(
 	c.deadline = deadline
 	c.roots = roots
 	if !client_request_open(c, request, deadline) {
-		error := c.err if c.err != .None else Client_Error.Protocol
+		error := client_record_failure(c, .Protocol)
 		pool_exchange_end(x)
 		return error
 	}
@@ -270,14 +289,14 @@ pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Clien
 		alive, quiet := client_pump_once(c)
 		if !alive {
 			x.phase = EXCHANGE_DONE
-			return true, true, c.err if c.err != .None else .Network
+			return true, true, client_record_failure(c, .Network)
 		}
 		if !c.authed {
 			return false, quiet, .None
 		}
 		if !client_request_open(c, x.request, c.deadline) {
 			x.phase = EXCHANGE_DONE
-			return true, true, c.err if c.err != .None else .Protocol
+			return true, true, client_record_failure(c, .Protocol)
 		}
 		x.phase = EXCHANGE_REQUEST
 	}
@@ -289,7 +308,7 @@ pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Clien
 	}
 	if !alive {
 		x.phase = EXCHANGE_DONE
-		return true, true, c.err if c.err != .None else .Network
+		return true, true, client_record_failure(c, .Network)
 	}
 
 	return false, quiet, .None
@@ -322,9 +341,6 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 			slot.holder = nil
 		}
 	}
-	if x.request.client_credentials != nil {
-		_ = credential_store.release(x.request.client_credentials, &x.pin)
-	}
 	x^ = {}
 }
 
@@ -352,11 +368,7 @@ pool_connect_begin :: proc(
 	if _, checked := pool_connect_check(address, name, request, deadline, fields[:]); checked != .None {
 		return checked
 	}
-	pin: credential_store.Lease
-	defer if request.client_credentials != nil {
-		_ = credential_store.release(request.client_credentials, &pin)
-	}
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, &pin, true, reuse_only, holder)
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, true, reuse_only, holder)
 	if admit_error != .None {
 		return admit_error
 	}
@@ -378,15 +390,17 @@ pool_connect_begin :: proc(
 			ecn                  = request.ecn,
 			cancel               = request.cancel,
 			cancel_data          = request.cancel_data,
-			client_credentials   = request.client_credentials,
-			session_cache        = request.session_cache,
-			receive_buffer_bytes = pool.config.receive_buffer_bytes,
+			certificates                = request.certificates,
+			get_client_certificate      = request.get_client_certificate,
+			get_client_certificate_user = request.get_client_certificate_user,
+			session_cache               = request.session_cache,
+			receive_buffer_bytes        = pool.config.receive_buffer_bytes,
 		}
 		if open_request.session_cache == nil {
 			open_request.session_cache = &pool.sessions
 		}
-		if !client_start_open(c, address, name, roots, deadline, &open_request, &pin, pool.config.idle, true) {
-			error := c.err if c.err != .None else Client_Error.Network
+		if !client_start_open(c, address, name, roots, deadline, &open_request, pool.config.idle, true) {
+			error := client_record_failure(c, .Network)
 			client_connect_release(tunnel)
 			tunnel^ = {}
 			return error
@@ -430,8 +444,9 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 	c := t.owner
 
 	if time.diff(time.now(), deadline) <= 0 && (t.opening || !t.ready) {
+		failure := client_connect_record_failure(t, .Deadline)
 		client_connect_abort(t)
-		return false, true, .Deadline
+		return false, true, failure
 	}
 
 	if t.opening {
@@ -440,10 +455,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 		}
 		alive, quiet := client_pump_once(c)
 		if !alive || t.owner == nil {
-			failure := c.err if c.err != .None else Client_Error.Network
-			if t.error != .None {
-				failure = t.error
-			}
+			failure := client_connect_record_failure(t, client_record_failure(c, .Network))
 			client_connect_abort(t)
 			return false, true, failure
 		}
@@ -463,8 +475,9 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 		}
 		t.request = {}
 		if checked != .None {
+			failure := client_connect_record_failure(t, checked)
 			client_connect_abort(t)
-			return false, true, checked
+			return false, true, failure
 		}
 		return false, false, .None
 	}
@@ -476,7 +489,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 
 	if !t.ready {
 		if !alive {
-			failure := c.err if c.err != .None else Client_Error.Network
+			failure := client_connect_record_failure(t, client_record_failure(c, .Network))
 			client_connect_abort(t)
 			return false, true, failure
 		}
@@ -489,6 +502,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 			failure = .Protocol
 		}
 		if failure != .None {
+			failure = client_connect_record_failure(t, failure)
 			client_connect_abort(t)
 			return false, true, failure
 		}

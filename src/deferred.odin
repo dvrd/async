@@ -9,7 +9,7 @@ package async
 //   deferred_destroy detaches it and must run before the task's on_done returns,
 //   and before its runtime is destroyed.
 // - Each producer owns its own Deferred_Producer, never task memory. A producer
-//   may outlive the task and the runtime: deferred_complete after deferred_destroy
+//   may outlive the task and the runtime: deferred_producer_complete after deferred_destroy
 //   wakes nothing. Release every producer with deferred_producer_release, on
 //   any thread.
 // - The task calls deferred_poll on each resume. It reports the completion
@@ -18,8 +18,6 @@ package async
 
 import "base:intrinsics"
 import "base:runtime"
-import offload_api "offload"
-import signal_api "signal"
 
 // Shared by a Deferred and its producers; the last of them frees it.
 @(private)
@@ -48,20 +46,20 @@ Deferred_Producer :: struct {
 // .Already_Initialized if d has begun and not ended.
 deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	if d == nil || r == nil || task == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if d._state != nil {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	state, allocation := new(Deferred_State, runtime.heap_allocator())
 	if allocation != nil || state == nil {
-		return {kind = .Allocation_Failed, allocation_cause = allocation}
+		return allocation
 	}
-	s, created := signal_api.create(r, task)
+	s, created := signal_create(r, task)
 	if !created {
 		// Its arguments were checked above: what is left is its allocation.
 		free(state, runtime.heap_allocator())
-		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		return runtime.Allocator_Error.Out_Of_Memory
 	}
 	state.references = 1
 	d^ = {
@@ -76,11 +74,11 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 // not begun or has ended.
 deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 	if d == nil || d._state == nil {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
-	retained, ok := signal_api.retain(d._signal)
+	retained, ok := signal_retain(d._signal)
 	if !ok {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
 	intrinsics.atomic_add(&d._state.references, 1)
 	return {_signal = retained, _state = d._state}, {}
@@ -90,14 +88,14 @@ deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 // first completion of the Deferred, from whichever producer: a later call, or
 // a call on a released producer, changes nothing and returns false. It does
 // not release p.
-deferred_complete :: proc(p: ^Deferred_Producer) -> bool {
+deferred_producer_complete :: proc(p: ^Deferred_Producer) -> bool {
 	if p == nil || p._state == nil {
 		return false
 	}
 	if _, first := intrinsics.atomic_compare_exchange_strong(&p._state.completed, false, true); !first {
 		return false
 	}
-	_ = signal_api.wake(p._signal)
+	_ = signal_wake(p._signal)
 	return true
 }
 
@@ -107,7 +105,7 @@ deferred_producer_release :: proc(p: ^Deferred_Producer) {
 		return
 	}
 	state := p._state
-	signal_api.release(&p._signal)
+	signal_release(&p._signal)
 	p^ = {}
 	deferred_state_release(state)
 }
@@ -132,8 +130,8 @@ deferred_destroy :: proc(d: ^Deferred) {
 		return
 	}
 	state := d._state
-	signal_api.detach(d._signal)
-	signal_api.release(&d._signal)
+	signal_detach(d._signal)
+	signal_release(&d._signal)
 	d^ = {}
 	deferred_state_release(state)
 }
@@ -160,7 +158,7 @@ offload_submit_deferred :: proc(
 		return {}, .Invalid_Config
 	}
 	producer, produced := deferred_producer(d)
-	if produced.kind != .None {
+	if produced != nil {
 		return {}, .Invalid_Config
 	}
 	box, allocation := new(Deferred_Producer, runtime.heap_allocator())
@@ -169,12 +167,12 @@ offload_submit_deferred :: proc(
 		return {}, .Allocation_Failed
 	}
 	box^ = producer
-	notification := offload_api.Notification {
+	notification := Offload_Notification {
 		data = box,
 		wake = deferred_notification_wake,
 		drop = deferred_notification_drop,
 	}
-	handle, error := offload_api.submit_scoped(
+	handle, error := offload_submit_scoped(
 		p,
 		work,
 		&notification,
@@ -192,7 +190,7 @@ offload_submit_deferred :: proc(
 
 @(private)
 deferred_notification_wake :: proc(data: rawptr) {
-	_ = deferred_complete(cast(^Deferred_Producer)data)
+	_ = deferred_producer_complete(cast(^Deferred_Producer)data)
 }
 
 @(private)

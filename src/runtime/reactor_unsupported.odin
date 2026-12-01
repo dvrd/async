@@ -8,18 +8,23 @@ package async_runtime
 import "core:net"
 import "core:time"
 
+// No system call of the runtime reports an error number here.
+_Platform_Error :: enum i32 {
+	NONE,
+}
+
 reactor_kernel_init :: proc(_: ^Reactor) -> Error {
-	return {kind = .Unsupported}
+	return .Unsupported_Operation
 }
 reactor_kernel_attach :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
-	return {kind = .Unsupported}
+	return .Unsupported_Operation
 }
 reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 reactor_kernel_interrupt :: proc(_: ^Reactor) -> Error {
-	return {kind = .Unsupported}
+	return .Unsupported_Operation
 }
 reactor_kernel_wait :: proc(_: ^Reactor, _: []Ready_Event, _: time.Duration) -> (int, Error) {
-	return 0, {kind = .Unsupported}
+	return 0, .Unsupported_Operation
 }
 reactor_kernel_destroy :: proc(_: ^Reactor) {}
 
@@ -29,7 +34,7 @@ set_close_on_exec :: proc(_: net.TCP_Socket) -> Error {
 }
 
 socket_send_once :: proc(_: net.TCP_Socket, _: []byte) -> (int, Error) {
-	return 0, {kind = .Unsupported}
+	return 0, .Unsupported_Operation
 }
 
 // Without a vectored send: the parts one write at a time, as socket_send_once
@@ -42,7 +47,7 @@ socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int,
 		}
 		n, error := socket_send_once(socket, part)
 		total += n
-		if error.kind != .None {
+		if error != nil {
 			return total, {} if total > 0 else error
 		}
 		if n < len(part) {
@@ -53,5 +58,5 @@ socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int,
 }
 
 socket_probe_once :: proc(_: net.TCP_Socket) -> (Stream_Probe, Error) {
-	return .Invalid, {kind = .Unsupported}
+	return .Invalid, .Unsupported_Operation
 }

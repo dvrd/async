@@ -1,0 +1,823 @@
+package http2
+
+import "core:mem"
+import rt "base:runtime"
+import "core:testing"
+import "shared:async/http/hpack"
+import "shared:async/budget"
+
+@(test)
+h2_headers_requests :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	// RFC9113 8.8.1 example with split cookie preserving never-indexed.
+	fields := [8]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/resource", false},
+		{"host", "EXAMPLE.org:443", false},
+		{"accept", "image/jpeg", false},
+		{"cookie", "a=b", true},
+		{"cookie", "c=d", false},
+	}
+
+	summary, e := headers_validate(fields[:], .Request)
+	testing.expect_value(t, e, nil)
+	testing.expect(t, raw_data(summary.fields) == raw_data(fields[:]))
+	testing.expect_value(t, summary.fields[6].never_indexed, true)
+
+	for method in ([5]string{"MKACTIVITY", "Foo!#$%&'*+-.^_`|~09", "OPTIONS", "get", "CONNECTX"}) {
+		fields[0].value = method; _, error := headers_validate(fields[:], .Request)
+		testing.expect_value(t, error, nil)
+	}
+
+	fields[0].value = "OPTIONS"; fields[3].value = "*"
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
+	fields[0].value = "GET"; fields[3].value = "/a%2Fb?q=%FF&x=1"
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
+	fields[1].value = "custom+v1"; fields[3].value = "/path?q=ok"; fields[4].value = "example.org"
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
+	fields[3].value = ""
+	_, e = headers_validate(fields[:], .Request); testing.expect_value(t, e, nil)
+	fields[1].value = "https"; fields[3].value = "/"
+
+	for pair in ([5][2]string {
+			{"Ex%61mple.org", "example.ORG:00443"},
+			{"[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]:443"},
+			{"example.org:", "example.org"},
+			{"example.org:0443", "EXAMPLE.ORG"},
+			{"[v1.example]", "[V1.EXAMPLE]:443"},
+		}) {
+		fields[2].value = pair[0]; fields[4].value = pair[1]
+		_, error := headers_validate(fields[:], .Request); testing.expect_value(t, error, nil)
+	}
+
+	connect := [2]hpack.Field{{":method", "CONNECT", false}, {":authority", "proxy.example:8443", false}}
+	_, e = headers_validate(connect[:], .Request); testing.expect_value(t, e, nil)
+	extended := [5]hpack.Field {
+		{":method", "CONNECT", false},
+		{":authority", "example.org", false},
+		{":scheme", "https", false},
+		{":path", "/chat", false},
+		{":protocol", "Custom.Token-1", false},
+	}
+
+	_, e = headers_validate(extended[:], .Request); testing.expect_value(t, e, Error_Code.Protocol_Error)
+	options := DEFAULT_HEADER_OPTIONS; options.extended_connect_enabled = true
+	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
+}
+
+@(test)
+h2_headers_malformed :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	base := [5]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"x-test", "ok", true},
+	}
+
+	mutations := []struct {
+		index:       int,
+		name, value: string,
+	} {
+		{0, ":method", ""},
+		{0, ":method", "GET /"},
+		{0, ":method", "GÉT"},
+		{1, ":scheme", "1https"},
+		{1, ":scheme", "http s"},
+		{2, ":authority", ""},
+		{2, ":authority", "user@example.org"},
+		{2, ":authority", "exa mple.org"},
+		{2, ":authority", "[garbage]"},
+		{2, ":authority", "a:b:c"},
+		{2, ":authority", "a:xyz"},
+		{2, ":authority", "a%GG"},
+		{2, ":authority", "a/evil"},
+		{3, ":path", ""},
+		{3, ":path", "relative"},
+		{3, ":path", "/a#fragment"},
+		{3, ":path", "/a%"},
+		{3, ":path", "/a b"},
+		{3, ":path", "*"},
+		{4, ":unknown", "a"},
+		{4, ":status", "200"},
+		{4, ":method", "POST"},
+		{4, "X-test", "ok"},
+		{4, "x:test", "ok"},
+		{4, "", "ok"},
+		{4, "connection", "close"},
+		{4, "proxy-connection", "x"},
+		{4, "keep-alive", "x"},
+		{4, "transfer-encoding", "chunked"},
+		{4, "upgrade", "h2c"},
+		{4, "te", "gzip"},
+		{4, "te", "trailers, trailers"},
+		{4, "host", "evil.org"},
+		{4, "host", "example.org:80"},
+		{4, "x", " bad"},
+		{4, "x", "bad\t"},
+		{4, "x", "bad\x00"},
+		{4, "x", "a\rb"},
+		{4, "x", "a\nb"},
+		{4, "x", "a\x01b"},
+		{4, "x", "a\x7fb"},
+	}
+
+	for sample in mutations {
+		fields := base; fields[sample.index] = {sample.name, sample.value, false}
+		_, e := headers_validate(fields[:], .Request)
+		testing.expect_value(t, e, Error_Code.Protocol_Error)
+		testing.expect_value(t, e, Error_Code.Protocol_Error)
+		testing.expect_value(t, fields[sample.index].value, sample.value)
+	}
+
+	swapped := base; swapped[3], swapped[4] = swapped[4], swapped[3]
+	_, e := headers_validate(swapped[:], .Request); testing.expect_value(t, e, Error_Code.Protocol_Error)
+
+	for count in 0 ..< 4 {
+		_, error := headers_validate(base[:count], .Request); testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+
+	response := [2]hpack.Field{{":status", "200", false}, {"x", "", false}}
+
+	for value in ([9]string{"", "99", "600", "000", "099", "2000", "2x0", "101", "200 "}) {
+		response[0].value = value; _, error := headers_validate(response[:], .Response)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+
+	for status in ([5]string{"100", "103", "204", "304", "599"}) {
+		response[0].value = status; _, error := headers_validate(response[:], .Response)
+		testing.expect_value(t, error, nil)
+	}
+
+	for name in ([5]string{":status", ":method", "content-length", "host", "te"}) {
+		f := [1]hpack.Field{{name, "0", false}}; _, error := headers_validate(f[:], .Trailers)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+
+	connect := [4]hpack.Field {
+		{":method", "CONNECT", false},
+		{":authority", "example.org", false},
+		{":scheme", "https", false},
+		{":path", "/", false},
+	}
+
+	for fields in ([3][]hpack.Field{connect[:2], connect[:3], connect[:]}) {
+		_, error := headers_validate(fields, .Request); testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+}
+
+@(test)
+h2_headers_lengths_bounds :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	response := [3]hpack.Field {
+		{":status", "200", false},
+		{"content-length", "42, 042", false},
+		{"content-length", "42", true},
+	}
+
+	summary, e := headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
+	value, present := summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, u64(42))
+
+	for bad in ([10]string {
+			"",
+			"-1",
+			"+1",
+			"1.0",
+			"42,",
+			"42,,42",
+			"42,43",
+			"18446744073709551616",
+			"0x2a",
+			"42 garbage",
+		}) {
+		fields := response; fields[1].value = bad; _, error := headers_validate(fields[:], .Response)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+
+	response[1].value = "18446744073709551615"; response[2].value = "018446744073709551615"
+	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
+	value, present = summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, max(u64))
+
+	for status in ([3]string{"100", "103", "204"}) {
+		response[0].value = status; _, error := headers_validate(response[:], .Response)
+		testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+
+	response[0].value = "304"; _, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
+	simple := [1]hpack.Field{{":status", "200", false}}
+
+	for option in ([3]Header_Options {
+			{max_fields = 0, max_list_bytes = 42},
+			{max_fields = 1, max_list_bytes = 41},
+			{max_fields = 0, max_list_bytes = 0},
+		}) {
+		_, error := headers_validate(simple[:], .Response, option)
+		testing.expect_value(t, error, HTTP2_Error.Limit_Exceeded)
+	}
+
+	_, e = headers_validate(simple[:], .Response, {max_fields = 1, max_list_bytes = 42})
+	testing.expect_value(t, e, nil)
+
+	for option in ([4]Header_Options {
+			{max_fields = -1},
+			{max_fields = 4097},
+			{max_fields = 1, max_list_bytes = -1},
+			{max_fields = 1, max_list_bytes = 1048577},
+		}) {
+		_, error := headers_validate(simple[:], .Response, option)
+		testing.expect_value(t, error, HTTP2_Error.Invalid_Config)
+	}
+
+	_, e = headers_validate(nil, .Trailers, {}); testing.expect_value(t, e, nil)
+	storage := make([]u8, 1048576 - 33, rt.heap_allocator())
+	defer delete(storage, rt.heap_allocator())
+	for &b in storage {b = 'a'}
+	field := [1]hpack.Field{{"x", string(storage[:]), false}}
+	summary, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048576})
+	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 1048576)
+	_, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048575})
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+}
+
+// Assertions run outside both-panic context so diagnostics can use formatting.
+@(private)
+h2_headers_panic_probe :: proc() -> bool {
+	context.allocator = mem.panic_allocator(); context.temp_allocator = mem.panic_allocator()
+	fields := [4]hpack.Field {
+		{":method", "PATCH-RAW", false},
+		{":scheme", "custom", false},
+		{":path", "", false},
+		{"content-length", "2", true},
+	}
+
+	state, e := message_init(.Request)
+
+	if e != nil {
+		return false
+	}
+
+	summary, he := message_headers(&state, fields[:], false)
+
+	if he != nil || !summary.fields[3].never_indexed {
+		return false
+	}
+
+	return message_data(&state, 2, true) == nil
+}
+
+@(test)
+h2_headers_octets_and_panic :: proc(t: ^testing.T) {
+	testing.expect(t, h2_headers_panic_probe())
+	context.allocator = mem.panic_allocator()
+	bytes := [3]u8{'a', 0, 'b'}
+	fields := [1]hpack.Field{{"x", string(bytes[:]), false}}
+
+	for c in 0 ..< 256 {
+		bytes[1] = u8(c)
+		_, e := headers_validate(fields[:], .Trailers)
+		invalid := c < 32 && c != 9 || c == 127
+		testing.expect_value(t, e == Error_Code.Protocol_Error, invalid)
+	}
+
+	// Every byte in a name is classified without Unicode/rune normalization.
+	for c in 0 ..< 256 {
+		bytes[1] = u8(c); fields[0] = {string(bytes[:]), "", false}
+		_, e := headers_validate(fields[:], .Trailers)
+		expected := false
+
+		for i in 0 ..< len("abcdefghijklmnopqrstuvwxyz0123456789!#$%&' *+-.^_`|~") {
+			allowed := "abcdefghijklmnopqrstuvwxyz0123456789!#$%&' *+-.^_`|~"
+
+			if allowed[i] == u8(c) && c != 32 {
+				expected = true
+			}
+		}
+
+		testing.expect_value(t, e == nil, expected)
+	}
+
+	descriptors := make([]hpack.Field, 4096, rt.heap_allocator()); defer delete(descriptors, rt.heap_allocator())
+	for &field in descriptors {field = {"x", "", false}}
+	summary, e := headers_validate(descriptors, .Trailers, {max_fields = 4096, max_list_bytes = 1048576})
+	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 4096 * 33)
+	_, e = headers_validate(descriptors, .Trailers, {max_fields = 4095, max_list_bytes = 1048576})
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+}
+
+@(test)
+h2_message_sequence :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	state, e := message_init(.Response, "POST")
+	testing.expect_value(t, e, nil)
+	initial := state
+	testing.expect_value(t, message_data(&state, 0, false), Error_Code.Protocol_Error)
+	testing.expect_value(t, state, initial)
+	info := [1]hpack.Field{{":status", "100", false}}
+	_, e = message_headers(&state, info[:], true)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	testing.expect_value(t, state, initial)
+
+	for status in ([3]string{"100", "103", "199"}) {
+		info[0].value = status
+		_, error := message_headers(&state, info[:], false)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, state, initial)
+	}
+
+	final := [2]hpack.Field{{":status", "200", false}, {"content-length", "5", false}}
+	_, e = message_headers(&state, final[:], false)
+	testing.expect_value(t, e, nil)
+	after_headers := state
+	_, e = message_headers(&state, final[:], false)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	testing.expect_value(t, state, after_headers)
+	testing.expect_value(t, message_data(&state, 3, false), nil)
+	before_bad := state
+	testing.expect_value(t, message_data(&state, 3, false), Error_Code.Protocol_Error)
+	testing.expect_value(t, state, before_bad)
+	testing.expect_value(t, message_data(&state, 1, true), Error_Code.Protocol_Error)
+	testing.expect_value(t, state, before_bad)
+	trailers := [1]hpack.Field{{"digest", "abc", true}}
+	_, e = message_headers(&state, trailers[:], true)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	testing.expect_value(t, state, before_bad)
+	testing.expect_value(t, message_data(&state, 2, false), nil)
+	before_trailers := state
+	_, e = message_headers(&state, trailers[:], false)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	testing.expect_value(t, state, before_trailers)
+	summary, te := message_headers(&state, trailers[:], true)
+	testing.expect_value(t, te, nil)
+	testing.expect_value(t, summary.fields[0].never_indexed, true)
+	testing.expect_value(t, state.phase, .Ended)
+	done := state
+	testing.expect_value(t, message_data(&state, 0, true), Error_Code.Protocol_Error)
+	_, e = message_headers(&state, trailers[:], true)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	testing.expect_value(t, state, done)
+	request := [4]hpack.Field {
+		{":method", "CUSTOM", false},
+		{":scheme", "https", false},
+		{":path", "/", false},
+		{"host", "example.org", false},
+	}
+
+	req, re := message_init(.Request)
+	testing.expect_value(t, re, nil)
+	_, e = message_headers(&req, request[:], false)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, message_data(&req, 0, true), nil)
+}
+
+@(test)
+h2_message_no_content_tunnels :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+
+	for sample in ([3][2]string{{"HEAD", "200"}, {"GET", "304"}, {"GET", "204"}}) {
+		state, _ := message_init(.Response, sample[0])
+		fields := [2]hpack.Field{{":status", sample[1], false}, {"content-length", "999", false}}
+		count := 2
+
+		if sample[1] == "204" {
+			count = 1
+		}
+
+		_, e := message_headers(&state, fields[:count], false)
+		testing.expect_value(t, e, nil)
+		snapshot := state
+		testing.expect_value(t, message_data(&state, 1, false), Error_Code.Protocol_Error)
+		testing.expect_value(t, state, snapshot)
+		testing.expect_value(t, message_data(&state, 0, true), nil)
+		state, _ = message_init(.Response, sample[0])
+		_, e = message_headers(&state, fields[:count], true)
+		testing.expect_value(t, e, nil)
+	}
+
+	response := [3]hpack.Field {
+		{":status", "200", false},
+		{"content-length", "garbage, -1", true},
+		{"transfer-encoding", "chunked", false},
+	}
+
+	state, _ := message_init(.Response, "CONNECT")
+	_, e := headers_validate(response[:], .Response)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	summary, he := message_headers(&state, response[:], false)
+	testing.expect_value(t, he, nil)
+	testing.expect_value(t, summary.fields[1].value, "garbage, -1")
+	_, present := state.content_length.?
+	testing.expect(t, !present && state.tunnel)
+	testing.expect_value(t, message_data(&state, 65537, false), nil)
+	snapshot := state
+	_, e = message_headers(&state, nil, true)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	testing.expect_value(t, state, snapshot)
+	testing.expect_value(t, message_data(&state, 1, true), nil)
+	sender, _ := message_init(.Response, "CONNECT", .Send)
+	_, e = message_headers(&sender, response[:], false)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	response[0].value = "403"
+	response[1].value = "0"
+	state, _ = message_init(.Response, "CONNECT")
+	_, e = message_headers(&state, response[:2], true)
+	testing.expect_value(t, e, nil)
+	testing.expect(t, !state.tunnel)
+	connect := [3]hpack.Field {
+		{":method", "CONNECT", false},
+		{":authority", "example.org:443", false},
+		{"content-length", "0", false},
+	}
+
+	state, _ = message_init(.Request)
+	_, e = message_headers(&state, connect[:], false)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, message_data(&state, 123, true), nil)
+}
+
+@(test)
+h2_message_bounds_atomic :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+
+	for kind in ([2]Header_Kind{.Trailers, Header_Kind(255)}) {
+		_, e := message_init(kind)
+		testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
+	}
+
+	_, e := message_init(.Response, "bad method")
+	testing.expect_value(t, e, HTTP2_Error.Invalid_Input)
+	_, e = message_init(.Response, "GET", Message_Direction(255))
+	testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
+	testing.expect_value(t, message_data(nil, 1, true), HTTP2_Error.Invalid_State)
+	_, e = message_headers(nil, nil, true)
+	testing.expect_value(t, e, HTTP2_Error.Invalid_State)
+	zero: Message_State
+	testing.expect_value(t, message_data(&zero, 1, true), HTTP2_Error.Invalid_State)
+	fields := [2]hpack.Field{{":status", "200", false}, {"content-length", "18446744073709551615", false}}
+	state, _ := message_init(.Response, "GET")
+	initial := state
+	_, e = message_headers(&state, fields[:], true)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+	testing.expect_value(t, state, initial)
+	_, e = message_headers(&state, fields[:], false, {max_fields = 0, max_list_bytes = 0})
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, state, initial)
+	_, e = message_headers(&state, fields[:], false)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, message_data(&state, max(u64) - 1, false), nil)
+	snapshot := state
+	testing.expect_value(t, message_data(&state, 2, true), Error_Code.Protocol_Error)
+	testing.expect_value(t, state, snapshot)
+	testing.expect_value(t, message_data(&state, 1, true), nil)
+	method := [4]u8{'H', 'E', 'A', 'D'}
+	head, _ := message_init(.Response, string(method[:]))
+	method[0] = 'D'
+	_, e = message_headers(&head, fields[:], true)
+	testing.expect_value(t, e, nil)
+	testing.expect(t, head.no_content)
+}
+
+@(test)
+h2_message_empty_trailers :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+
+	for status in ([3]string{"200", "204", "304"}) {
+		state, _ := message_init(.Response, "HEAD")
+		fields := [1]hpack.Field{{":status", status, false}}
+		_, e := message_headers(&state, fields[:], false)
+		testing.expect_value(t, e, nil)
+		snapshot := state
+		_, e = message_headers(&state, nil, true)
+		testing.expect_value(t, e == nil, status == "200")
+
+		if status != "200" {
+			testing.expect_value(t, state, snapshot)
+		}
+	}
+}
+
+// Independent review regressions: RFC9110 9.3.6/15.3.6 and9113 8.3.1.
+@(test)
+h2_message_review_regressions :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+
+	for direction in ([2]Message_Direction{.Receive, .Send}) {
+		for status in ([2]string{"204", "205"}) {
+			state, _ := message_init(.Response, "CONNECT", direction)
+			fields := [3]hpack.Field {
+				{":status", status, false},
+				{"content-length", "bad", true},
+				{"transfer-encoding", "chunked", false},
+			}
+
+			count := 3 if direction == .Receive else 1
+			summary, e := message_headers(&state, fields[:count], false)
+			testing.expect_value(t, e, nil)
+			testing.expect(t, state.tunnel && !state.no_content)
+
+			if direction == .Receive {
+				testing.expect_value(t, summary.fields[1].value, "bad")
+			}
+
+			testing.expect_value(t, message_data(&state, 7, true), nil)
+
+			if direction == .Send {
+				state, _ = message_init(.Response, "CONNECT", direction)
+				_, e = message_headers(&state, fields[:], false)
+				testing.expect_value(t, e, Error_Code.Protocol_Error)
+			}
+		}
+	}
+
+	for direction in ([2]Message_Direction{.Receive, .Send}) {
+		state, _ := message_init(.Response, "GET", direction)
+		fields := [2]hpack.Field{{":status", "205", false}, {"content-length", "1", false}}
+		_, e := message_headers(&state, fields[:], false)
+		testing.expect_value(t, e, nil)
+		before := state
+		de := message_data(&state, 1, true)
+		testing.expect_value(t, de == nil, direction == .Receive)
+
+		if direction == .Send {
+			testing.expect_value(t, state, before)
+			testing.expect_value(t, message_data(&state, 0, true), Error_Code.Protocol_Error)
+		}
+
+		state, _ = message_init(.Response, "GET", direction)
+		fields[1].value = "0"
+		_, e = message_headers(&state, fields[:], true)
+		testing.expect_value(t, e, nil)
+	}
+
+	fields := [4]hpack.Field {
+		{":method", "CUSTOM", false},
+		{":scheme", "custom", false},
+		{":path", "opaque?q=x", false},
+		{":authority", "example.org", false},
+	}
+
+	for path in ([6]string{"opaque?q=x", "?q=x", "", "/", "/x?q=x", "rootless"}) {
+		fields[2].value = path
+		_, e := headers_validate(fields[:], .Request)
+		valid := path != "opaque?q=x" && path != "rootless"
+		testing.expect_value(t, e == nil, valid)
+	}
+
+	// Generic URI grammar permits an explicitly empty reg-name authority.
+	file := [5]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "file", false},
+		{":path", "/srv/resource", false},
+		{":authority", "", false},
+		{"host", "", false},
+	}
+
+	summary, fe := headers_validate(file[:4], .Request)
+	testing.expect_value(t, fe, nil)
+	testing.expect(t, summary.authority_present)
+	testing.expect_value(t, summary.authority, "")
+	testing.expect_value(t, summary.fields[3].value, "")
+	summary, fe = headers_validate(file[:3], .Request)
+	testing.expect_value(t, fe, nil)
+	testing.expect(t, !summary.authority_present)
+	_, fe = headers_validate(file[:], .Request)
+	testing.expect_value(t, fe, nil)
+	file[4].value = "localhost"
+	_, fe = headers_validate(file[:], .Request)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
+	// No localhost/default-port inference for arbitrary schemes.
+	file[3].value = ":42"
+	file[4].value = ":42"
+	_, fe = headers_validate(file[:], .Request)
+	testing.expect_value(t, fe, nil)
+	file[4].value = ""
+	_, fe = headers_validate(file[:], .Request)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
+
+	for scheme in ([2]string{"http", "https"}) {
+		file[1].value = scheme
+		file[3].value = ""
+		_, fe = headers_validate(file[:4], .Request)
+		testing.expect_value(t, fe, Error_Code.Protocol_Error)
+	}
+
+	ordinary := [2]hpack.Field{{":method", "CONNECT", false}, {":authority", ":443", false}}
+	_, fe = headers_validate(ordinary[:], .Request)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
+	ordinary[1].value = ""
+	_, fe = headers_validate(ordinary[:], .Request)
+	testing.expect_value(t, fe, Error_Code.Protocol_Error)
+	// Local admission errors win before semantic CONNECT status lookahead.
+	state, _ := message_init(.Response, "CONNECT")
+	response := [2]hpack.Field{{":status", "200", false}, {"x", "oversize", false}}
+	before := state
+	_, e := message_headers(&state, response[:], false, {max_fields = 1, max_list_bytes = 65536})
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, state, before)
+	_, e = message_headers(&state, response[:], false, {max_fields = 2, max_list_bytes = 42})
+	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, state, before)
+	_, e = message_headers(&state, response[:], false, {max_fields = -1, max_list_bytes = 65536})
+	testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
+	testing.expect_value(t, state, before)
+}
+
+@(test)
+h2_push_state :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	a := mem.tracking_allocator(&track)
+	root, e := budget.create_root({bytes = 4_000_000, streams = 2}, a)
+	assert(e == .None)
+	config := test_receive_config(.Server)
+	config.scope = root
+	c: Connection
+	assert(connection_init(&c, config, {header_sections = 2}, a) == nil)
+	test_send_start(t, &c, .Server)
+	test_local_ack(t, &c)
+	// Independent static GET/https/path plus an authority literal.
+	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
+	incoming: Test_Receive_Wire
+	test_receive_frame(&incoming, 1, 5, 1, request)
+	capture: Test_Receive_Capture
+	received := test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n])
+	assert(received.error == nil && capture.headers == 1)
+	parent, present := stream_map_find(&c._state._streams, 1)
+	assert(present)
+	fields := test_send_fields("HEAD", "0")
+	_, unattested := connection_promise(&c, parent, fields[:], {})
+	testing.expect(t, unattested != nil)
+	child, promised := connection_promise(
+		&c,
+		parent,
+		fields[:],
+		{true, true, true},
+		{use_huffman = false, indexing = .Without},
+	)
+	assert(promised == nil && child.stream_id == 2)
+	usage, _ := budget.snapshot(root)
+	testing.expect_value(t, usage.used.streams, u64(1))
+	tape: Test_Send_Tape
+	test_send_output(t, &c, &tape)
+	at := 0
+	frame, wire := test_send_frame(&tape, &at)
+	testing.expect(
+		t,
+		wire &&
+		frame.kind == 5 &&
+		frame.id == 1 &&
+		frame.flags & 4 != 0 &&
+		len(frame.payload) > 4 &&
+		frame.payload[3] == 2,
+	)
+	response := [2]hpack.Field{{":status", "200", false}, {"content-length", "0", false}}
+	assert(connection_send_headers(&c, child, response[:], true) == nil)
+	usage, _ = budget.snapshot(root)
+	testing.expect_value(t, usage.used.streams, u64(2))
+	child_capture: Test_Receive_Capture
+	test_lifecycle_pump(t, &c, &child_capture)
+	usage, _ = budget.snapshot(root)
+	testing.expect_value(t, usage.used.streams, u64(1))
+	assert(connection_reap(&c, child) == nil)
+	assert(connection_send_headers(&c, parent, response[:], true) == nil)
+	parent_capture: Test_Receive_Capture
+	test_lifecycle_pump(t, &c, &parent_capture)
+	assert(connection_reap(&c, parent) == nil && connection_destroy(&c) == nil)
+	usage, _ = budget.snapshot(root)
+	testing.expect_value(t, usage.used, budget.Usage{})
+	budget.release_scope(&root)
+
+	// Incoming offer must yield before a coalesced child response. The host's
+	// decision returns the child and needs its own explicit policy attestation.
+	client_config := test_receive_config(.Client)
+	assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	local_fields := test_send_fields()
+	local, opened := connection_open(&c, local_fields[:], true)
+	assert(opened == nil)
+	test_send_output(t, &c, &tape)
+	payload: [64]u8
+	payload[3] = 2
+	n := copy(payload[4:], request)
+	coalesced: Test_Receive_Wire
+	test_receive_frame(&coalesced, 5, 4, 1, payload[:4 + n])
+	boundary := coalesced.n
+	test_receive_frame(&coalesced, 1, 5, 2, []u8{0x88})
+	result := connection_feed(&c, coalesced.bytes[:coalesced.n], 1024)
+	testing.expect(t, result.error == nil && result.status == .Yield && result.consumed == boundary)
+	event, offered := connection_poll(&c)
+	assert(offered)
+	#partial switch offer in event.payload {case Promise_Event:
+		testing.expect(t, offer.parent == local && offer.promised_stream_id == 2); case:
+		assert(false)
+	}
+
+	owner: Headers_Owner
+	assert(connection_headers_take(&c, event.token, &owner) == nil)
+	_, denied := connection_promise_decide(&c, local, 2, .Accept, {})
+	testing.expect(t, denied != nil)
+	accepted, decision := connection_promise_decide(&c, local, 2, .Accept, {true, true, true})
+	assert(decision == nil && accepted.stream_id == 2)
+	_, repeated := connection_promise_decide(&c, local, 2, .Accept, {true, true, true})
+	testing.expect(t, repeated != nil)
+	assert(headers_owner_destroy(&owner) == nil)
+	response_capture: Test_Receive_Capture
+	rest := test_receive_drive(t, &c, &response_capture, coalesced.bytes[result.consumed:coalesced.n])
+	assert(rest.error == nil)
+	testing.expect(t, response_capture.headers == 1 && response_capture.ends == 1)
+	assert(connection_destroy(&c) == nil)
+	// Cancel, peer reset and abort terminate a Pending offer as well as its
+	// wire state. Otherwise a stale Pending decision permanently prevents reap.
+	for mode in 0 ..< 3 {
+		assert(connection_init(&c, client_config, {promise_policy = .Offer, header_sections = 2}, a) == nil)
+		test_send_start(t, &c, .Client)
+		test_local_ack(t, &c)
+		pending_parent, po := connection_open(&c, local_fields[:], true)
+		assert(po == nil)
+		test_send_output(t, &c, &tape)
+		offer_wire: Test_Receive_Wire
+		test_receive_frame(&offer_wire, 5, 4, pending_parent.stream_id, payload[:4 + n])
+		offered_input := connection_feed(&c, offer_wire.bytes[:offer_wire.n], 1024)
+		assert(offered_input.error == nil && offered_input.consumed == offer_wire.n)
+		pending_event, pe := connection_poll(&c)
+		assert(pe)
+		assert(connection_event_release(&c, pending_event.token) == nil)
+		pending_child, pc := stream_map_find(&c._state._streams, 2)
+		assert(pc)
+
+		if mode == 0 {
+			assert(connection_reset(&c, pending_child, .Cancel) == nil)
+		}
+
+		if mode == 1 {
+			reset: Test_Receive_Wire
+			test_receive_frame(&reset, 3, 0, 2, []u8{0, 0, 0, 8})
+			reset_capture: Test_Receive_Capture
+			reset_result := test_receive_drive(t, &c, &reset_capture, reset.bytes[:reset.n])
+			assert(reset_result.error == nil)
+		}
+
+		if mode == 2 {
+			assert(connection_abort(&c) == nil)
+		}
+
+		if mode < 2 {
+			pending_capture: Test_Receive_Capture
+			test_lifecycle_pump(t, &c, &pending_capture)
+		} else {
+			for _ in 0 ..< 1024 {
+				step := connection_lifecycle(&c, 1)
+				assert(step.error == nil)
+
+				if step.status == .Ready && c._state._lifecycle.abort_done {
+					break
+				}
+			}
+		}
+
+		_, late := connection_promise_decide(&c, pending_parent, 2, .Accept, {true, true, true})
+		testing.expect(t, late != nil)
+		testing.expect(t, connection_reap(&c, pending_child) == nil)
+		assert(connection_destroy(&c) == nil)
+	}
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
+	mem.tracking_allocator_destroy(&track)
+}
+
+// A promised stream holds a send window while it is reserved, and a change of
+// SETTINGS_INITIAL_WINDOW_SIZE applies to it like to any other stream
+// (RFC 9113 section 6.9.2): its response must not overrun the peer's window.
+@(test)
+h2_reserved_stream_takes_initial_window_changes :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Server)
+	test_local_ack(t, &c)
+	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
+	incoming: Test_Receive_Wire
+	test_receive_frame(&incoming, 1, 5, 1, request)
+	capture: Test_Receive_Capture
+	assert(test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n]).error == nil)
+	parent, present := stream_map_find(&c._state._streams, 1)
+	assert(present)
+	fields := test_send_fields("HEAD", "0")
+	child, promised := connection_promise(&c, parent, fields[:], {true, true, true}, {use_huffman = false, indexing = .Without})
+	assert(promised == nil)
+	runtime := receive_runtime(c._state, child)
+	assert(runtime != nil)
+	before := runtime._send_window
+	settings: Test_Receive_Wire
+	test_receive_frame(&settings, 4, 0, 0, []u8{0, 4, 0, 0, 0, 100})
+	changed: Test_Receive_Capture
+	assert(test_receive_drive(t, &c, &changed, settings.bytes[:settings.n]).error == nil)
+	test_lifecycle_pump(t, &c, &changed, false)
+	runtime = receive_runtime(c._state, child)
+	assert(runtime != nil)
+	testing.expect_value(t, runtime._send_window, before - 65535 + 100)
+	assert(connection_destroy(&c) == nil)
+}

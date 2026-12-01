@@ -1,0 +1,240 @@
+package async
+
+import "core:mem"
+import "core:testing"
+import "core:time"
+import budget "budget"
+import http "http"
+import hpack "http/hpack"
+import http2 "http/v2"
+
+@(test)
+h2_client_default_limits_are_surfs :: proc(t: ^testing.T) {
+	testing.expect_value(t, http2.limits_validate(H2_CLIENT_DEFAULT_LIMITS), nil)
+	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.streams, 8)
+	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.reserved_streams, 0)
+	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.work_per_feed, 8192)
+	testing.expect_value(t, H2_CLIENT_DEFAULT_LIMITS.events, 32)
+	// The receive side (plan 079): a fixed 16 MiB budget per connection, a
+	// 64 KiB stream window that grows to 4 MiB while read.
+	testing.expect_value(t, http2.receive_window_effective(H2_CLIENT_DEFAULT_LIMITS), i64(16 << 20))
+	testing.expect_value(t, http2.stream_receive_window_effective(H2_CLIENT_DEFAULT_LIMITS), i64(65536))
+	testing.expect_value(t, http2.stream_receive_window_max_effective(H2_CLIENT_DEFAULT_LIMITS), i64(4 << 20))
+	server := H2_SERVER_DEFAULT_LIMITS
+	testing.expect_value(t, http2.receive_window_effective(server), i64(1 << 20))
+	testing.expect_value(t, http2.stream_receive_window_effective(server), i64(65536))
+	testing.expect_value(t, http2.stream_receive_window_max_effective(server), i64(256 << 10))
+}
+
+// A zero configuration takes every default.
+@(test)
+h2_client_config_defaults :: proc(t: ^testing.T) {
+	config, limits, valid := h2_client_config_resolve({})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits, H2_CLIENT_DEFAULT_LIMITS)
+	testing.expect(t, config.allocator.procedure != nil)
+	testing.expect_value(t, config.ingress_bytes, 16 * mem.Kilobyte)
+	testing.expect_value(t, config.settings_timeout, 10 * time.Second)
+	testing.expect_value(t, config.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, config.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, config.max_informational, H2_DEFAULT_INFORMATIONAL)
+	testing.expect_value(t, config.limits, limits)
+	// A limit set given whole is taken whole.
+	mine := H2_CLIENT_DEFAULT_LIMITS
+	mine.streams = 5
+	_, taken, _ := h2_client_config_resolve({limits = mine})
+	testing.expect_value(t, taken, mine)
+}
+
+@(test)
+h2_client_config_rejects_invalid_settings :: proc(t: ^testing.T) {
+	broken := H2_CLIENT_DEFAULT_LIMITS
+	broken.frame_payload_bytes = 0
+	none := H2_CLIENT_DEFAULT_LIMITS
+	none.streams = 0
+	for config in ([]H2_Client_Config {
+			{ingress_bytes = 8},
+			{ingress_bytes = -1},
+			{settings_timeout = -time.Second},
+			{max_informational = -1},
+			{max_response_body_bytes = -1},
+			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},
+			{max_decoded_bytes = -1},
+			{max_decoded_bytes = http.MAX_BODY_SIZE + 1},
+			{limits = broken},
+			{limits = none},
+		}) {
+		_, _, valid := h2_client_config_resolve(config)
+		testing.expectf(t, !valid, "%v is invalid", config)
+	}
+}
+
+// A managed scope lowers the stream allowance to its stream limit.
+@(test)
+h2_client_config_follows_a_managed_scope :: proc(t: ^testing.T) {
+	scope, error := budget.create_root({bytes = 1 << 30, streams = 3, jobs = 1})
+	testing.expect_value(t, error, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+
+	_, limits, valid := h2_client_config_resolve({scope = scope})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits.streams, 3)
+	// connection_limits name the child the connection opens: its streams apply.
+	_, limits, valid = h2_client_config_resolve({scope = scope, connection_limits = {bytes = 1 << 20, streams = 2}})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits.streams, 2)
+}
+
+@(test)
+h2_accept_encoding_lists_the_decoded_codings :: proc(t: ^testing.T) {
+	testing.expect_value(t, h2_accept_encoding({}), "")
+	testing.expect_value(t, h2_accept_encoding({.Gzip}), "gzip")
+	testing.expect_value(t, h2_accept_encoding({.Brotli}), "br")
+	testing.expect_value(t, h2_accept_encoding({.Gzip, .Brotli}), "br, gzip")
+	testing.expect_value(t, h2_accept_encoding({.Identity}), "")
+}
+
+// Sensitive fields are never indexed (surf h2_field, src/http2.odin:1165-1172).
+@(test)
+h2_client_fields_never_index_credentials :: proc(t: ^testing.T) {
+	fields: [16]hpack.Field
+	names: [256]u8
+	headers: [16]http.Header
+	request := http.Request {
+		method  = .GET,
+		url     = "https://example.com/",
+		headers = {{"Authorization", "secret"}, {"Cookie", "a=1"}, {"Accept", "*/*"}, {"Proxy-Authorization", "p"}},
+	}
+	count, error := h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "")
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, count, 8)
+	for field in fields[:count] {
+		sensitive := field.name == "authorization" || field.name == "cookie" || field.name == "proxy-authorization"
+		testing.expectf(t, field.never_indexed == sensitive, "%s never_indexed=%v", field.name, field.never_indexed)
+	}
+}
+
+// With codings to decode, accept-encoding is added when the request has none,
+// and the caller's own is kept otherwise.
+@(test)
+h2_client_fields_advertise_accept_encoding :: proc(t: ^testing.T) {
+	fields: [16]hpack.Field
+	names: [256]u8
+	headers: [16]http.Header
+	request := http.Request {
+		method = .GET,
+		url    = "https://example.com/a",
+	}
+	count, error := h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "br, gzip")
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, count, 5)
+	testing.expect_value(t, fields[4].name, "accept-encoding")
+	testing.expect_value(t, fields[4].value, "br, gzip")
+
+	request.headers = {{"Accept-Encoding", "identity"}}
+	count, error = h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "br, gzip")
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, count, 5)
+	testing.expect_value(t, fields[4].name, "accept-encoding")
+	testing.expect_value(t, fields[4].value, "identity")
+}
+
+// The field capacity keeps one slot for accept-encoding; a request that fills
+// the rest is still mapped, one that overflows it is Header_Limit.
+@(test)
+h2_client_fields_respect_capacity :: proc(t: ^testing.T) {
+	fields: [6]hpack.Field
+	names: [256]u8
+	headers: [6]http.Header
+	request := http.Request {
+		method  = .GET,
+		url     = "https://h/",
+		headers = {{"a", "1"}},
+	}
+	count, error := h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "gzip")
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, count, 6)
+	request.headers = {{"a", "1"}, {"b", "2"}}
+	_, error = h2_client_fields(fields[:], names[:], headers[:], request, -1, "", "gzip")
+	testing.expect_value(t, error, http.HTTP_Error.Header_Limit)
+}
+
+// The calls refuse what is not a live exchange.
+@(test)
+h2_exchange_calls_refuse_an_unbegun_exchange :: proc(t: ^testing.T) {
+	x: H2_Exchange
+	_, error := h2_exchange_head(&x)
+	testing.expect_value(t, error, .Not_Initialized)
+	n, read := h2_exchange_read(&x, nil)
+	testing.expect(t, n == 0 && read == .Not_Initialized)
+	_, write := h2_exchange_write(&x, {1})
+	testing.expect_value(t, write, .Not_Initialized)
+	testing.expect_value(t, h2_exchange_finish(&x), .Not_Initialized)
+	testing.expect(t, h2_exchange_trailers(&x) == nil)
+	on_wire, started := h2_exchange_sent(&x)
+	testing.expect(t, !on_wire && !started)
+	h2_exchange_cancel(&x)
+	h2_exchange_destroy(&x)
+	c: H2_Client
+	testing.expect(t, !h2_client_can_open(&c))
+	testing.expect_value(t, h2_client_resume(&c), Resume_Result.Done)
+	testing.expect_value(t, h2_client_shutdown(&c, {}), .Not_Initialized)
+	request := http.Request{method = .GET, url = "https://h/"}
+	testing.expect_value(t, h2_exchange_begin(&c, &x, &request), .Not_Initialized)
+}
+
+// A ws or wss URL parses, but it is no plain request: h2_exchange_begin
+// refuses it with .Invalid_Config and h2_exchange_failure says .Invalid_URL,
+// as h1_exchange_begin, h3_exchange_begin and the unified client do.
+@(test)
+h2_exchange_begin_refuses_a_websocket_url :: proc(t: ^testing.T) {
+	_, error, refused := run_on_task(t, proc(p: ^Wait_Probe) {
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		c._driver.task = &p.task
+		// No Stream to drive: the URL is refused before the connection is used.
+		c._driven = true
+		p.flag = true
+		for url in ([]string{"ws://h/", "wss://h/chat", "WsS://h"}) {
+			x := new(H2_Exchange)
+			defer free(x)
+			request := http.Request{method = .GET, url = url}
+			begun := h2_exchange_begin(c, x, &request)
+			failure := h2_exchange_failure(x)
+			if begun != General_Error.Invalid_Config || failure != HTTP_Error.Invalid_URL {
+				p.error = begun
+				p.flag = false
+			}
+			testing.expectf(p.t, x._self != x, "%s: the exchange began", url)
+		}
+	})
+	testing.expectf(t, refused, "a websocket URL was not refused (%v)", error)
+}
+
+// h2_exchange_destroy from a task that does not run the client is a
+// programming error: it reaches wrong_task (a panic outside this test) and
+// leaves the exchange alone. Before, it returned silently: the caller thought
+// the exchange gone while it stayed registered on the client.
+@(test)
+h2_exchange_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
+	wrong_task_observe_begin()
+	_, _, kept := run_on_task(t, proc(p: ^Wait_Probe) {
+		owner := new(Task)
+		defer free(owner)
+		c := new(H2_Client)
+		defer free(c)
+		x := new(H2_Exchange)
+		defer free(x)
+		c._self = c
+		c._driver.task = owner
+		x._self = x
+		x._client = c
+		h2_exchange_destroy(x)
+		p.flag = x._self == x
+	})
+	seen := wrong_task_observe_end()
+	testing.expect_value(t, seen.calls, 1)
+	testing.expect_value(t, seen.name, "h2_exchange_destroy")
+	testing.expect(t, kept, "the exchange was left alone")
+}

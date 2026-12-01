@@ -19,9 +19,9 @@ package async
 // .Yield when it reports .None. The calls that move bytes drive the Stream
 // themselves (stream_drive); a caller that drives it first does no harm.
 
+import "budget"
 import "core:mem"
 import "core:strings"
-import "budget"
 import "http"
 import v1 "http/v1"
 
@@ -30,12 +30,12 @@ import v1 "http/v1"
 H1_DEFAULT_INFORMATIONAL :: 7
 
 // Settings of one exchange. Zero values select the defaults named.
-H1_Client_Config :: struct {
+H1_Exchange_Config :: struct {
 	// Charges the exchange's buffers and its body decoder. Zero is unmanaged.
-	scope:             Budget_Scope,
+	scope:                   Budget_Scope,
 	// The response head, 1xx heads each, at most HTTP_MAX_HEADER_SIZE. Zero is
 	// HTTP_MAX_HEADER_SIZE.
-	max_head_bytes:    int,
+	max_head_bytes:          int,
 	// The response body as it travels, at most HTTP_MAX_BODY_SIZE. Zero is
 	// HTTP_DEFAULT_MAX_BODY_SIZE.
 	max_response_body_bytes: i64,
@@ -44,18 +44,18 @@ H1_Client_Config :: struct {
 	max_decoded_bytes:       i64,
 	// 1xx responses skipped before the final one. Zero is
 	// H1_DEFAULT_INFORMATIONAL.
-	max_informational: int,
+	max_informational:       int,
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
 	// from the response through a Body_Decoder. A body in any other coding,
 	// or with more than one Content-Encoding field, passes through as sent
 	// (H1_Response.coding .Identity). Zero decodes none.
-	decode:            bit_set[Coding],
+	decode:                  bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
-	close:             bool,
+	close:                   bool,
 	// Bounds the whole exchange. Zero is none.
-	deadline:          Deadline,
+	deadline:                Deadline,
 	// The exchange's buffers. Zero is context.allocator at h1_exchange_begin.
-	allocator:         mem.Allocator,
+	allocator:               mem.Allocator,
 }
 
 // The final response head. Strings and headers borrow the exchange until
@@ -72,18 +72,32 @@ H1_Response :: struct {
 	coding:         Coding,
 }
 
-// Why an HTTP/1.1 exchange or server connection failed (docs/errors.md,
-// section 2).
-H1_Failure :: struct {
-	// The terminal Error, the one the handle's calls return.
-	error:  Error,
-	// The encoder's, framing or limit error; IO_Failed for a lost connection.
-	http:   http.Error,
-	// The body decoder's error when decoding failed (http is then
-	// Content_Decoding_Failed).
+// The most specific cause of an HTTP/1.1 exchange's or server connection's
+// failure (docs/errors.md, section 2): the budget's refusal behind a
+// .Capacity, the body decoder's error, the encoder's, framing or limit error
+// (failure), else error, the Error the handle's calls return. failure's
+// IO_Failed and Deadline_Failed only repeat error. nil while error is.
+@(private)
+h1_failure_cause :: proc(
+	error: Error,
+	failure: http.Error,
 	decode: Coding_Decode_Error,
-	// The budget's refusal when error is a .Capacity it caused.
-	budget: Budget_Error,
+	refusal: budget.Scope_Error,
+) -> Error {
+	if error == nil {
+		return nil
+	}
+	if refusal != .None {
+		return refusal
+	}
+	if decode != .None {
+		return decode
+	}
+	if failure != nil && failure != .IO_Failed && failure != .Deadline_Failed {
+		return http_cause(failure)
+	}
+
+	return error
 }
 
 // One exchange. Never copy or move it after h1_exchange_begin.
@@ -92,7 +106,7 @@ H1_Exchange :: struct {
 	_runtime:           ^Runtime,
 	_task:              ^Task,
 	_stream:            ^Stream,
-	_config:            H1_Client_Config,
+	_config:            H1_Exchange_Config,
 	_allocator:         mem.Allocator,
 	_binding:           budget.Binding,
 	_method:            http.Method,
@@ -146,7 +160,7 @@ H1_Exchange :: struct {
 	_error:             Error,
 	_failure:           http.Error,
 	_decode_failure:    Coding_Decode_Error,
-	_budget_failure:    budget.Error,
+	_budget_failure:    budget.Scope_Error,
 }
 
 // Bytes of coded body read from the wire per decoder step.
@@ -157,18 +171,25 @@ H1_ENCODED_BYTES :: 16 * mem.Kilobyte
 // method, the URL, every field and the size of the whole head. content_length
 // is the body's: -1 with an empty request.body is a chunked upload, as
 // h1_exchange_begin sends it; -1 with a request.body is that body's own
-// length. Zero when it would encode; otherwise error is .Invalid_Config and
-// http says which rule it broke.
-h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> H1_Failure {
+// length. nil when it would encode; otherwise the HTTP_Error of the rule it
+// broke (h1_exchange_begin returns .Invalid_Config for it).
+h1_exchange_check :: proc(request: ^http.Request, content_length: i64) -> Error {
 	if request == nil {
-		return {error = {kind = .Invalid_Config}, http = {kind = .Invalid_Config}}
+		return HTTP_Error.Invalid_Config
 	}
-	_, error := h1_request_encode(nil, request, h1_request_profile(request, false), {}, content_length, content_length == -1 && len(request.body) == 0)
-	if error.kind == .None || error.kind == .Destination_Undersized {
-		return {}
+	_, error := h1_request_encode(
+		nil,
+		request,
+		h1_request_profile(request, false),
+		{},
+		content_length,
+		content_length == -1 && len(request.body) == 0,
+	)
+	if error == nil || error == .Destination_Undersized {
+		return nil
 	}
 
-	return {error = {kind = .Invalid_Config}, http = error}
+	return http_cause(error)
 }
 
 // Begins an exchange on stream, which must be open, idle and driven by task
@@ -194,31 +215,35 @@ h1_exchange_begin :: proc(
 	stream: ^Stream,
 	request: ^http.Request,
 	content_length: i64,
-	config: H1_Client_Config,
+	config: H1_Exchange_Config,
 ) -> Error {
 	if x == nil || task == nil || task.runtime == nil || request == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if x._self != nil {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	if !stream_valid(stream) || stream._handed {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if stream._phase != .Open {
 		return stream_phase_error(stream)
 	}
 	if content_length < -1 || len(request.body) > 0 || len(request.trailers) > 0 {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
-	if url, parsed := http.url_parse(request.url); parsed.kind == .None && http.url_is_websocket(url) {
+	if url, parsed := http.url_parse(request.url);
+	   parsed == nil && http.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
-		x^ = {_error = {kind = .Invalid_Config}, _failure = {kind = .Invalid_URL}}
+		x^ = {
+			_error = General_Error.Invalid_Config,
+			_failure = .Invalid_URL,
+		}
 		return x._error
 	}
 	resolved, valid := h1_client_config(task.runtime, config)
 	if !valid {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	candidate := H1_Exchange {
 		_runtime        = task.runtime,
@@ -232,8 +257,11 @@ h1_exchange_begin :: proc(
 	}
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
-		if error.kind != .None {
-			x^ = {_error = budget_allocator_failure(error), _budget_failure = error.budget}
+		if error != nil {
+			x^ = {
+				_error          = budget_allocator_failure(error),
+				_budget_failure = error.(budget.Scope_Error) or_else .None,
+			}
 			return x._error
 		}
 		candidate._binding = binding
@@ -246,17 +274,30 @@ h1_exchange_begin :: proc(
 		candidate._in, allocation = make([]u8, resolved.max_head_bytes, candidate._allocator)
 	}
 	if allocation != nil {
-		failure := allocation_failure(candidate._allocator, allocation, rejected)
+		failure, refusal := allocation_failure_budget(candidate._allocator, allocation, rejected)
 		h1_exchange_free(&candidate)
-		x^ = {_error = failure}
+		x^ = {
+			_error          = failure,
+			_budget_failure = refusal,
+		}
 		return failure
 	}
 	candidate._upgrade_requested = h1_request_profile(request, false) == .Upgrade
 	profile := h1_request_profile(request, resolved.close)
-	n, encoded := h1_request_encode(candidate._out, request, profile, resolved.decode, content_length, candidate._chunked)
-	if encoded.kind != .None {
+	n, encoded := h1_request_encode(
+		candidate._out,
+		request,
+		profile,
+		resolved.decode,
+		content_length,
+		candidate._chunked,
+	)
+	if encoded != nil {
 		h1_exchange_free(&candidate)
-		x^ = {_error = {kind = .Invalid_Config}, _failure = encoded}
+		x^ = {
+			_error = General_Error.Invalid_Config,
+			_failure = encoded,
+		}
 		return x._error
 	}
 	candidate._out_used = n
@@ -275,33 +316,33 @@ h1_exchange_begin :: proc(
 // one opens. A final
 // response that arrives while the body is still being sent stops the upload:
 // each write first checks, without blocking, whether one arrived, and then
-// returns .Peer_Closed; the exchange is not reusable; read the response with
+// returns .EOF; the exchange is not reusable; read the response with
 // h1_exchange_head.
 h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) {
-		return 0, {kind = .Not_Initialized}
+		return 0, .Not_Initialized
 	}
-	if error := task_check(x._task); error.kind != .None {
+	if error := task_check(x._task); error != nil {
 		return 0, error
 	}
 	if x._request_finished || x._ending {
-		return 0, {kind = .Wrong_Phase}
+		return 0, .Wrong_Phase
 	}
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
-	if x._error.kind != .None {
+	if x._error != nil {
 		return 0, x._error
 	}
 	if x._early || h1_exchange_probe(x) {
-		return 0, {kind = .Peer_Closed}
+		return 0, .EOF
 	}
-	if x._error.kind != .None {
+	if x._error != nil {
 		return 0, x._error
 	}
 	if !x._chunked && i64(len(data)) > x._content_length - x._body_sent {
-		return 0, {kind = .Invalid_Config}
+		return 0, General_Error.Invalid_Config
 	}
-	if error := h1_exchange_flush(x); error.kind != .None {
+	if error := h1_exchange_flush(x); error != nil {
 		return 0, error
 	}
 	if len(data) == 0 {
@@ -312,12 +353,12 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 		if x._chunk_left == 0 {
 			// The flush left _out empty: room for the size line.
 			size, encoded := v1.chunk_size_encode(h1_exchange_out_room(x), u64(len(data)))
-			if encoded.kind != .None {
+			if encoded != nil {
 				return 0, h1_exchange_fail(x, internal_fault(), encoded)
 			}
 			x._out_used += size
 			x._chunk_left = u64(len(data))
-			if error := h1_exchange_flush(x); error.kind != .None {
+			if error := h1_exchange_flush(x); error != nil {
 				return 0, error
 			}
 		}
@@ -338,19 +379,19 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 		}
 	}
 
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		return n, {}
 	case .Pending:
 		x._want_write = true
 		if h1_exchange_early(x) {
-			return 0, {kind = .Peer_Closed}
+			return 0, .EOF
 		}
 		return 0, error
 	}
 	// The peer may have answered and closed before the body was all sent.
 	if h1_exchange_early(x) {
-		return 0, {kind = .Peer_Closed}
+		return 0, .EOF
 	}
 
 	return 0, h1_exchange_fail(x, error, h1_io_failure(error))
@@ -366,61 +407,61 @@ h1_exchange_write :: proc(x: ^H1_Exchange, data: []u8) -> (int, Error) {
 // Transfer-Encoding, Host, Authorization, ...), or trailers past the chunk
 // decoder's bounds are .Invalid_Config (v1.request_trailers_validate says
 // which), and the exchange is not failed. Trailers on a Content-Length
-// upload are .Unsupported: HTTP/2 and HTTP/3 carry trailers after any body,
+// upload are .Unsupported_Operation: HTTP/2 and HTTP/3 carry trailers after any body,
 // but an HTTP/1.1 body framed by its length has no place for them, so begin
 // with content_length -1 to send trailers. After an early final response,
-// .Peer_Closed.
+// .EOF.
 h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error {
 	if !h1_exchange_valid(x) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(x._task); error.kind != .None {
+	if error := task_check(x._task); error != nil {
 		return error
 	}
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
 	if len(trailers) > 0 && !x._chunked {
-		return {kind = .Unsupported}
+		return .Unsupported_Operation
 	}
-	if x._error.kind != .None {
+	if x._error != nil {
 		return x._error
 	}
 	if x._early {
-		return {kind = .Peer_Closed}
+		return .EOF
 	}
 	if x._request_finished {
 		return {}
 	}
 	if h1_exchange_probe(x) {
-		return {kind = .Peer_Closed}
+		return .EOF
 	}
-	if x._error.kind != .None {
+	if x._error != nil {
 		return x._error
 	}
 	if x._chunked {
 		if !x._ending {
 			if x._chunk_left > 0 {
-				return {kind = .Wrong_Phase}
+				return .Wrong_Phase
 			}
-			if invalid := v1.request_trailers_validate(trailers); invalid.kind != .None {
-				return {kind = .Invalid_Config}
+			if invalid := v1.request_trailers_validate(trailers); invalid != nil {
+				return General_Error.Invalid_Config
 			}
 			// The head of an upload without a body may still be in _out: once
 			// it left, validated trailers fit the MAX_HEADER_SIZE bytes.
-			if error := h1_exchange_flush(x); error.kind != .None {
+			if error := h1_exchange_flush(x); error != nil {
 				return error
 			}
 			last, encoded := v1.chunk_last_encode(h1_exchange_out_room(x), trailers)
-			if encoded.kind != .None {
+			if encoded != nil {
 				return h1_exchange_fail(x, internal_fault(), encoded)
 			}
 			x._out_used += last
 			x._ending = true
 		}
 	} else if x._body_sent != x._content_length {
-		return {kind = .Wrong_Phase}
+		return .Wrong_Phase
 	}
-	if error := h1_exchange_flush(x); error.kind != .None {
+	if error := h1_exchange_flush(x); error != nil {
 		return error
 	}
 	x._request_finished = true
@@ -437,13 +478,13 @@ h1_exchange_finish :: proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Er
 // before the body was all written, or on a chunked upload before
 // h1_exchange_finish, it sends what is left of the request head and returns
 // a final response that already arrived (an early one: the upload stops, its
-// writes return .Peer_Closed); with none yet, .Wrong_Phase, and
+// writes return .EOF); with none yet, .Wrong_Phase, and
 // h1_exchange_wait waits for one.
 h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if !h1_exchange_valid(x) {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
-	if error := task_check(x._task); error.kind != .None {
+	if error := task_check(x._task); error != nil {
 		return {}, error
 	}
 	// Its own Stream errors surface through the reads and writes below.
@@ -451,7 +492,7 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 	if x._have_head {
 		return x._response, {}
 	}
-	if x._error.kind != .None {
+	if x._error != nil {
 		return {}, x._error
 	}
 	if !x._request_finished && !x._early {
@@ -463,23 +504,23 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 			// call per call on TCP.
 			_ = h1_exchange_flush(x)
 			if !x._early {
-				if x._error.kind != .None {
+				if x._error != nil {
 					return {}, x._error
 				}
-				return {}, {kind = .Wrong_Phase}
+				return {}, .Wrong_Phase
 			}
-		} else if error := h1_exchange_finish(x); error.kind != .None {
+		} else if error := h1_exchange_finish(x); error != nil {
 			return {}, error
 		}
 	}
 	for !x._have_head {
 		decoded, error := h1_exchange_decode_head(x)
-		if error.kind != .None {
+		if error != nil {
 			return {}, error
 		}
 		if !decoded {
 			x._want_read = true
-			return {}, {kind = .Pending}
+			return {}, .Pending
 		}
 	}
 
@@ -487,29 +528,29 @@ h1_exchange_head :: proc(x: ^H1_Exchange) -> (H1_Response, Error) {
 }
 
 // Reads de-chunked, decoded response body bytes into buffer. .Pending: call
-// h1_exchange_wait. .Peer_Closed: the body ended. A framing or decoding
+// h1_exchange_wait. .EOF: the body ended. A framing or decoding
 // failure is {.Network_Error, Protocol_Failed}, a body over its limit
 // .Capacity; h1_exchange_failure says which (a decoding failure is
 // Content_Decoding_Failed with the decoder's Coding_Decode_Error). Before the
 // head: .Wrong_Phase.
 h1_exchange_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if !h1_exchange_valid(x) {
-		return 0, {kind = .Not_Initialized}
+		return 0, .Not_Initialized
 	}
-	if error := task_check(x._task); error.kind != .None {
+	if error := task_check(x._task); error != nil {
 		return 0, error
 	}
 	if !x._have_head {
-		return 0, {kind = .Wrong_Phase}
+		return 0, .Wrong_Phase
 	}
 	// Its own Stream errors surface through the reads and writes below.
 	_ = stream_drive(x._stream)
-	if x._error.kind != .None {
+	if x._error != nil {
 		return 0, x._error
 	}
 	if x._decoding {
 		if x._decoded_done {
-			return 0, {kind = .Peer_Closed}
+			return 0, .EOF
 		}
 		if len(buffer) == 0 {
 			return 0, {}
@@ -517,7 +558,7 @@ h1_exchange_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 		return h1_exchange_decode(x, buffer)
 	}
 	if x._body_done {
-		return 0, {kind = .Peer_Closed}
+		return 0, .EOF
 	}
 	if len(buffer) == 0 {
 		return 0, {}
@@ -536,10 +577,10 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	for {
 		if x._encoded_at == x._encoded_used && !x._wire_done {
 			n, error := h1_exchange_wire(x, x._encoded)
-			#partial switch error.kind {
-			case .None:
+			switch error {
+			case nil:
 				x._encoded_at, x._encoded_used = 0, n
-			case .Peer_Closed:
+			case .EOF:
 				x._wire_done = true
 				x._encoded_at, x._encoded_used = 0, 0
 			case:
@@ -552,7 +593,7 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 				return 0, h1_exchange_decode_fail(x, .Trailing_Data)
 			}
 			if x._wire_done {
-				return 0, {kind = .Peer_Closed}
+				return 0, .EOF
 			}
 			continue
 		}
@@ -594,20 +635,20 @@ h1_exchange_decode_fail :: proc(x: ^H1_Exchange, failure: Coding_Decode_Error) -
 		x._decode_failure = failure
 	}
 
-	return h1_exchange_fail(x, decode_failure(failure), {kind = .Content_Decoding_Failed})
+	return h1_exchange_fail(x, decode_failure(failure), .Content_Decoding_Failed)
 }
 
 // Reads de-chunked body bytes as they travel into buffer.
 @(private)
 h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if x._body_done {
-		return 0, {kind = .Peer_Closed}
+		return 0, .EOF
 	}
 
 	switch x._head.framing {
 	case .None:
 		h1_exchange_body_end(x)
-		return 0, {kind = .Peer_Closed}
+		return 0, .EOF
 	case .Length:
 		want := int(min(u64(len(buffer)), x._remaining))
 		n: int
@@ -616,10 +657,10 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			x._in_at += n
 		} else {
 			count, error := h1_exchange_read_input(x, buffer[:want])
-			if error.kind == .Peer_Closed {
-				return 0, h1_exchange_fail(x, protocol_failed(), {kind = .Unexpected_EOF})
+			if error == .EOF {
+				return 0, h1_exchange_fail(x, protocol_failed(), .Unexpected_EOF)
 			}
-			if error.kind != .None {
+			if error != nil {
 				return 0, error
 			}
 			n = count
@@ -635,26 +676,30 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			if x._in_at == x._in_used {
 				x._in_at, x._in_used = 0, 0
 				count, error := h1_exchange_read_input(x, x._in)
-				if error.kind == .Peer_Closed {
-					return 0, h1_exchange_fail(x, protocol_failed(), {kind = .Unexpected_EOF})
+				if error == .EOF {
+					return 0, h1_exchange_fail(x, protocol_failed(), .Unexpected_EOF)
 				}
-				if error.kind != .None {
+				if error != nil {
 					return 0, error
 				}
 				x._in_used = count
 				if count == 0 {
 					x._want_read = true
-					return 0, {kind = .Pending}
+					return 0, .Pending
 				}
 			}
-			consumed, written, done, failure := v1.chunk_decoder_feed(&x._chunk, x._in[x._in_at:x._in_used], buffer)
+			consumed, written, done, failure := v1.chunk_decoder_feed(
+				&x._chunk,
+				x._in[x._in_at:x._in_used],
+				buffer,
+			)
 			x._in_at += consumed
 			x._received += u64(consumed)
-			if failure.kind != .None {
+			if failure != nil {
 				// The chunked body over its limit is a bound reached; anything
 				// else the chunk decoder refuses is the peer's framing.
-				if failure.kind == .Body_Oversized {
-					return 0, h1_exchange_fail(x, {kind = .Capacity}, failure)
+				if failure == .Body_Oversized {
+					return 0, h1_exchange_fail(x, .Capacity, failure)
 				}
 				return 0, h1_exchange_fail(x, protocol_failed(), failure)
 			}
@@ -665,7 +710,7 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 				return written, {}
 			}
 			if done {
-				return 0, {kind = .Peer_Closed}
+				return 0, .EOF
 			}
 		}
 	case .EOF:
@@ -675,18 +720,18 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			x._in_at += n
 		} else {
 			count, error := h1_exchange_read_input(x, buffer)
-			if error.kind == .Peer_Closed {
+			if error == .EOF {
 				h1_exchange_body_end(x)
 				return 0, error
 			}
-			if error.kind != .None {
+			if error != nil {
 				return 0, error
 			}
 			n = count
 		}
 		x._received += u64(n)
 		if x._received > u64(x._config.max_response_body_bytes) {
-			return 0, h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
+			return 0, h1_exchange_fail(x, .Capacity, .Body_Oversized)
 		}
 		return n, {}
 	}
@@ -702,9 +747,9 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 // early final response, which h1_exchange_head then returns.
 h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	if !h1_exchange_valid(x) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(x._task); error.kind != .None {
+	if error := task_check(x._task); error != nil {
 		return error
 	}
 	read, write := x._want_read, x._want_write
@@ -716,10 +761,10 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 			// Stream takes more: progress is possible, as when it waited for
 			// writable.
 			flushed := h1_exchange_flush(x)
-			if x._early || flushed.kind == .None {
+			if x._early || flushed == nil {
 				return {}
 			}
-			if flushed.kind != .Pending {
+			if flushed != .Pending {
 				return flushed
 			}
 		}
@@ -734,8 +779,8 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	}
 	x._want_read, x._want_write = false, false
 	error := stream_wait(x._stream, read, write, x._config.deadline)
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		if read && !x._request_finished && !x._early {
 			// The Stream may be readable during the upload: take a final head
 			// that arrived, which ends it, so that h1_exchange_head returns it
@@ -775,22 +820,29 @@ h1_exchange_reusable :: proc(x: ^H1_Exchange) -> bool {
 // protects; a response not read to its end is dropped by aborting instead.
 @(private)
 h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
-	return h1_exchange_valid(x) && x._error.kind == .None && x._have_head && x._body_done && (!x._decoding || x._decoded_done)
+	return(
+		h1_exchange_valid(x) &&
+		x._error == nil &&
+		x._have_head &&
+		x._body_done &&
+		(!x._decoding || x._decoded_done) \
+	)
 }
 
-// Why the exchange failed: its Error, the encoder's, framing or limit error,
-// the body decoder's error when decoding failed, and the budget's refusal.
-// Zero while it has not failed; valid until h1_exchange_destroy, after a
-// failed begin too.
-h1_exchange_failure :: proc(x: ^H1_Exchange) -> H1_Failure {
+// Why the exchange failed, its most specific cause: the budget's refusal
+// (Budget_Scope_Error), the body decoder's error (Coding_Decode_Error), the
+// encoder's, framing or limit error (HTTP_Error), else the Error its calls
+// return. nil while it has not failed; valid until h1_exchange_destroy, after
+// a failed begin too.
+h1_exchange_failure :: proc(x: ^H1_Exchange) -> Error {
 	if x == nil {
-		return {}
+		return nil
 	}
 	if !owner_or_idle(x._task, "h1_exchange_failure") {
-		return {}
+		return nil
 	}
 
-	return {error = x._error, http = x._failure, decode = x._decode_failure, budget = x._budget_failure}
+	return h1_failure_cause(x._error, x._failure, x._decode_failure, x._budget_failure)
 }
 
 // on_wire: some of the request, head included, was written, so the server
@@ -811,7 +863,10 @@ h1_exchange_sent :: proc(x: ^H1_Exchange) -> (on_wire: bool, response_started: b
 // (its body ended, or a 101 ended it). prefetched is owned by the exchange
 // until h1_exchange_destroy; the Stream stays the caller's. False before that.
 h1_exchange_detach :: proc(x: ^H1_Exchange) -> (H1_Upgrade, bool) {
-	if !h1_exchange_valid(x) || !x._have_head || !x._body_done || (x._decoding && !x._decoded_done) {
+	if !h1_exchange_valid(x) ||
+	   !x._have_head ||
+	   !x._body_done ||
+	   (x._decoding && !x._decoded_done) {
 		return {}, false
 	}
 	if !owner_or_idle(x._task, "h1_exchange_detach") {
@@ -821,7 +876,7 @@ h1_exchange_detach :: proc(x: ^H1_Exchange) -> (H1_Upgrade, bool) {
 	return {stream = x._stream, prefetched = x._in[x._in_at:x._in_used]}, true
 }
 
-// Abandons the exchange: later calls fail with .Cancelled and the exchange is
+// Abandons the exchange: later calls fail with .Host_Cancelled and the exchange is
 // not reusable. The caller then aborts the Stream (stream_abort): a
 // stream_close would read and drop the rest of the response for up to a
 // second while the server keeps sending. An exchange that already failed
@@ -833,7 +888,7 @@ h1_exchange_cancel :: proc(x: ^H1_Exchange) {
 	if !owner_or_idle(x._task, "h1_exchange_cancel") {
 		return
 	}
-	_ = h1_exchange_fail(x, {kind = .Cancelled}, {})
+	_ = h1_exchange_fail(x, .Host_Cancelled, {})
 }
 
 // Releases what the exchange owns and zeroes it. It never touches the Stream:
@@ -859,7 +914,7 @@ h1_exchange_valid :: proc(x: ^H1_Exchange) -> bool {
 }
 
 @(private)
-h1_client_config :: proc(r: ^Runtime, config: H1_Client_Config) -> (H1_Client_Config, bool) {
+h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchange_Config, bool) {
 	result := config
 	if result.max_head_bytes == 0 {
 		result.max_head_bytes = http.MAX_HEADER_SIZE
@@ -878,14 +933,15 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Client_Config) -> (H1_Client_Co
 	}
 	result.decode -= {.Identity}
 
-	return result, (result.max_head_bytes > 0 &&
-		result.max_head_bytes <= http.MAX_HEADER_SIZE &&
-		result.max_response_body_bytes > 0 &&
-		result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
-		result.max_decoded_bytes > 0 &&
-		result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
-		result.max_informational > 0 &&
-		deadline_valid(r, result.deadline))
+	return result,
+		(result.max_head_bytes > 0 &&
+			result.max_head_bytes <= http.MAX_HEADER_SIZE &&
+			result.max_response_body_bytes > 0 &&
+			result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
+			result.max_decoded_bytes > 0 &&
+			result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
+			result.max_informational > 0 &&
+			deadline_valid(r, result.deadline))
 }
 
 // The profile a request is encoded with: Upgrade when it carries an Upgrade
@@ -911,15 +967,15 @@ h1_exchange_flush :: proc(x: ^H1_Exchange) -> Error {
 			x._out_at += n
 			x._request_bytes += u64(n)
 		}
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			continue
 		case .Pending:
 			x._want_write = true
 			return error
 		}
 		if h1_exchange_early(x) {
-			return {kind = .Peer_Closed}
+			return .EOF
 		}
 		return h1_exchange_fail(x, error, h1_io_failure(error))
 	}
@@ -967,7 +1023,7 @@ h1_exchange_early :: proc(x: ^H1_Exchange) -> bool {
 		return x._early
 	}
 	decoded, error := h1_exchange_decode_head(x)
-	if error.kind != .None || !decoded {
+	if error != nil || !decoded {
 		return false
 	}
 	x._early = true
@@ -1006,10 +1062,10 @@ h1_exchange_probe :: proc(x: ^H1_Exchange, idle := false) -> bool {
 	s := x._stream
 	if x._in_at == x._in_used && s.kind == .TCP && s._bridge == nil {
 		probe, error := probe_stream(s._socket)
-		if error.kind == .None && probe == .Empty {
+		if error == nil && probe == .Empty {
 			return false
 		}
-		if (error.kind != .None || probe != .Data) && !idle {
+		if (error != nil || probe != .Data) && !idle {
 			// A closed or failed socket surfaces through the write.
 			return false
 		}
@@ -1032,8 +1088,8 @@ h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 		x._response_started = true
 	}
 
-	#partial switch error.kind {
-	case .None, .Peer_Closed:
+	switch error {
+	case nil, .EOF:
 		return n, error
 	case .Pending:
 		x._want_read = true
@@ -1051,40 +1107,44 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 		available := x._in[x._in_at:x._in_used]
 		head, consumed, failure := v1.response_header_decode(available)
 
-		if failure.kind == .Header_Incomplete {
+		if failure == .Header_Incomplete {
 			if len(available) >= x._config.max_head_bytes {
-				return false, h1_exchange_fail(x, {kind = .Capacity}, {kind = .Header_Oversized})
+				return false, h1_exchange_fail(x, .Capacity, .Header_Oversized)
 			}
 			if x._in_at > 0 {
 				x._in_used = copy(x._in, available)
 				x._in_at = 0
 			}
 			n, read := h1_exchange_read_input(x, x._in[x._in_used:])
-			if read.kind == .Pending {
+			if read == .Pending {
 				return false, {}
 			}
-			if read.kind == .Peer_Closed {
-				return false, h1_exchange_fail(x, protocol_failed(), {kind = .Unexpected_EOF})
+			if read == .EOF {
+				return false, h1_exchange_fail(x, protocol_failed(), .Unexpected_EOF)
 			}
-			if read.kind != .None {
+			if read != nil {
 				return false, read
 			}
 			x._in_used += n
 			continue
 		}
-		if failure.kind != .None {
+		if failure != nil {
 			return false, h1_exchange_fail(x, protocol_failed(), failure)
 		}
 		if consumed > x._config.max_head_bytes {
-			return false, h1_exchange_fail(x, {kind = .Capacity}, {kind = .Header_Oversized})
+			return false, h1_exchange_fail(x, .Capacity, .Header_Oversized)
 		}
 		if head.status < 200 && !(head.status == 101 && x._upgrade_requested) {
 			if head.status == 101 {
-				return false, h1_exchange_fail(x, protocol_failed(), {kind = .Invalid_Status})
+				return false, h1_exchange_fail(x, protocol_failed(), .Invalid_Status)
 			}
 			x._informational += 1
 			if x._informational > x._config.max_informational {
-				return false, h1_exchange_fail(x, {kind = .Capacity}, {kind = .Too_Many_Informational})
+				return false, h1_exchange_fail(
+					x,
+					.Capacity,
+					.Too_Many_Informational,
+				)
 			}
 			x._in_at += consumed
 			continue
@@ -1101,20 +1161,22 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	rejected := budget_rejections(x._allocator)
 	copied, allocation := make([]u8, len(raw), x._allocator)
 	if allocation != nil {
-		return h1_exchange_fail(x, allocation_failure(x._allocator, allocation, rejected), {kind = .Allocation_Failed, allocation = allocation})
+		failure, refusal := allocation_failure_budget(x._allocator, allocation, rejected)
+		h1_exchange_refused(x, refusal)
+		return h1_exchange_fail(x, failure, allocation)
 	}
 	copy(copied, raw)
 	x._head_bytes = copied
 	x._in_at += len(raw)
 	head, _, failure := v1.response_header_decode(copied)
-	if failure.kind != .None {
+	if failure != nil {
 		// These bytes just decoded as a head: a fault, not the peer's.
 		return h1_exchange_fail(x, internal_fault(), failure)
 	}
 	x._head = head
 	v1.response_apply_method(&x._head, x._method)
 	reuse, refused := v1.response_reuse_allowed(&x._head, http.method_text(x._method))
-	if refused.kind != .None {
+	if refused != nil {
 		return h1_exchange_fail(x, protocol_failed(), refused)
 	}
 	h := &x._head
@@ -1126,7 +1188,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		reuse = false
 	} else if h.framing != .None {
 		if h.framing == .Length && h.content_length > u64(x._config.max_response_body_bytes) {
-			return h1_exchange_fail(x, {kind = .Capacity}, {kind = .Body_Oversized})
+			return h1_exchange_fail(x, .Capacity, .Body_Oversized)
 		}
 		// Decoded only when exactly one Content-Encoding field names a known
 		// coding in decode; any other body passes through as sent, as HTTP/2
@@ -1146,8 +1208,8 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			coding = .Identity
 		}
 		if h.framing == .Chunked {
-			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)).kind != .None {
-				return h1_exchange_fail(x, internal_fault(), {kind = .Invalid_Config})
+			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)) != nil {
+				return h1_exchange_fail(x, internal_fault(), .Invalid_Config)
 			}
 		}
 		if coding != .Identity {
@@ -1157,10 +1219,10 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 				max_decoded_bytes = x._config.max_decoded_bytes,
 				allocator         = x._allocator,
 			}
-			if error := body_decoder_init(&x._decoder, config); error.kind != .None {
-				detail := http.Error{kind = .Content_Decoding_Failed}
-				if error.kind == .Allocation_Failed {
-					detail = {kind = .Allocation_Failed, allocation = error.allocation_cause}
+			if error := body_decoder_init(&x._decoder, config); error != nil {
+				detail: http.Error = .Content_Decoding_Failed
+				if cause, failed := error.(mem.Allocator_Error); failed {
+					detail = cause
 				}
 				return h1_exchange_fail(x, error, detail)
 			}
@@ -1168,7 +1230,9 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			encoded, refused := make([]u8, H1_ENCODED_BYTES, x._allocator)
 			if refused != nil {
 				body_decoder_destroy(&x._decoder)
-				return h1_exchange_fail(x, allocation_failure(x._allocator, refused, rejections), {kind = .Allocation_Failed, allocation = refused})
+				failure, refusal := allocation_failure_budget(x._allocator, refused, rejections)
+				h1_exchange_refused(x, refusal)
+				return h1_exchange_fail(x, failure, refused)
 			}
 			x._encoded = encoded
 			x._decoding = true
@@ -1214,12 +1278,21 @@ h1_exchange_body_end :: proc(x: ^H1_Exchange) {
 }
 
 // Records a failure: sticky, and the exchange is not reusable.
+// Keeps the budget's reason for the exchange's first failure, if it is the
+// one a refusal ends it with (h1_exchange_failure).
+@(private)
+h1_exchange_refused :: proc(x: ^H1_Exchange, refusal: budget.Scope_Error) {
+	if x._error == nil && x._budget_failure == .None {
+		x._budget_failure = refusal
+	}
+}
+
 @(private)
 h1_exchange_fail :: proc(x: ^H1_Exchange, error: Error, failure: http.Error) -> Error {
-	if x._error.kind == .None {
+	if x._error == nil {
 		x._error = error
 	}
-	if x._failure.kind == .None {
+	if x._failure == nil {
 		x._failure = failure
 	}
 	x._reuse = false
@@ -1229,11 +1302,11 @@ h1_exchange_fail :: proc(x: ^H1_Exchange, error: Error, failure: http.Error) -> 
 
 @(private)
 h1_io_failure :: proc(error: Error) -> http.Error {
-	if error.kind == .Timeout {
-		return {kind = .Deadline_Failed}
+	if is_timeout(error) {
+		return .Deadline_Failed
 	}
 
-	return {kind = .IO_Failed}
+	return .IO_Failed
 }
 
 @(private)

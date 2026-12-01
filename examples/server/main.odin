@@ -32,7 +32,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		site.error = async.server_begin(&site.server, &site.task, config, handle, site)
 		sync.post(&site.ready)
-		if site.error.kind != .None {
+		if site.error != nil {
 			return .Done
 		}
 	}
@@ -41,7 +41,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 
 main :: proc() {
 	runtime: async.Runtime
-	if err := async.init(&runtime, {workers = 2, task_capacity = 256, io_capacity = 512}); err.kind != .None {
+	if err := async.init(&runtime, {workers = 2, task_capacity = 256, io_capacity = 512}); err != nil {
 		fmt.eprintln(err)
 		return
 	}
@@ -64,7 +64,7 @@ main :: proc() {
 	}
 	async.spawn(&runtime, &site.task)
 	sync.wait(&site.ready)
-	if site.error.kind != .None {
+	if site.error != nil {
 		fmt.eprintln(site.error)
 		return
 	}

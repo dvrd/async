@@ -1,0 +1,961 @@
+package async
+
+import "core:mem"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import budget "budget"
+import http "http"
+import hpack "http/hpack"
+import http2 "http/v2"
+import "base:runtime"
+import "core:log"
+import owned "owned"
+
+@(test)
+h2_server_default_limits_are_valid :: proc(t: ^testing.T) {
+	testing.expect_value(t, http2.limits_validate(H2_SERVER_DEFAULT_LIMITS), nil)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.streams, 100)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.reserved_streams, 0)
+	testing.expect_value(t, H2_SERVER_DEFAULT_LIMITS.work_per_feed, 32768)
+}
+
+// A zero configuration takes every default.
+@(test)
+h2_server_config_defaults :: proc(t: ^testing.T) {
+	config, limits, valid := h2_server_config_resolve({})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits, H2_SERVER_DEFAULT_LIMITS)
+	testing.expect(t, config.allocator.procedure != nil)
+	testing.expect_value(t, config.ingress_bytes, 16 * mem.Kilobyte)
+	testing.expect_value(t, config.idle_timeout, 5 * time.Second)
+	testing.expect_value(t, config.settings_timeout, 10 * time.Second)
+	testing.expect_value(t, config.body_timeout, 30 * time.Second)
+	testing.expect_value(t, config.response_timeout, 5 * time.Second)
+	testing.expect_value(t, config.idle_timeout, H2_DEFAULT_IDLE_TIMEOUT)
+	testing.expect_value(t, config.body_timeout, H2_DEFAULT_BODY_TIMEOUT)
+	testing.expect_value(t, config.body_min_rate, H2_DEFAULT_BODY_MIN_RATE)
+	testing.expect_value(t, config.body_rate_grace, H2_DEFAULT_BODY_RATE_GRACE)
+	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
+	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, config.limits, limits)
+}
+
+@(test)
+h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
+	broken := H2_SERVER_DEFAULT_LIMITS
+	broken.frame_payload_bytes = 0
+	for config in ([]H2_Server_Config {
+			{ingress_bytes = 8},
+			{ingress_bytes = -1},
+			{idle_timeout = -time.Second},
+			{settings_timeout = -time.Second},
+			{body_timeout = -time.Second},
+			{body_rate_grace = -time.Second},
+			{response_timeout = -time.Second},
+			{max_request_body_bytes = -1},
+			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
+			{limits = broken},
+		}) {
+		_, _, valid := h2_server_config_resolve(config)
+		testing.expectf(t, !valid, "%v is invalid", config)
+	}
+}
+
+// A managed scope lowers the stream allowance to its stream limit and scales
+// the body buffers with it (Saba h2_begin).
+@(test)
+h2_server_config_follows_a_managed_scope :: proc(t: ^testing.T) {
+	scope, error := budget.create_root({bytes = 1 << 30, streams = 10, jobs = 1})
+	testing.expect_value(t, error, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+
+	_, limits, valid := h2_server_config_resolve({scope = scope})
+	testing.expect(t, valid)
+	testing.expect_value(t, limits.streams, 10)
+	testing.expect_value(t, limits.body_chunks, 20)
+	testing.expect_value(t, limits.retained_body_bytes, 2 * 10 * 16384)
+
+	// A scope that allows more streams than the limits keeps the limits'.
+	wide, wide_error := budget.create_root({bytes = 1 << 30, streams = 1000, jobs = 1})
+	testing.expect_value(t, wide_error, budget.Scope_Error.None)
+	defer budget.release_scope(&wide)
+	_, kept, kept_valid := h2_server_config_resolve({scope = wide})
+	testing.expect(t, kept_valid)
+	testing.expect_value(t, kept.streams, 100)
+}
+
+// Names are lowercased, connection fields and content-length dropped, and
+// content-length written from the head.
+@(test)
+h2_response_fields_filter_and_add_content_length :: proc(t: ^testing.T) {
+	fields: [8]hpack.Field
+	names: [256]u8
+	headers := []http.Header {
+		{"Content-Type", "text/plain"},
+		{"Connection", "close"},
+		{"Content-Length", "99"},
+		{"Transfer-Encoding", "chunked"},
+		{"X-Custom", "Value"},
+	}
+	result, ok := h2_response_fields(fields[:], names[:], 200, headers, 5, true, "GET")
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 4)
+	if len(result) == 4 {
+		testing.expect_value(t, result[0].name, ":status")
+		testing.expect_value(t, result[0].value, "200")
+		testing.expect_value(t, result[1].name, "content-type")
+		testing.expect_value(t, result[1].value, "text/plain")
+		testing.expect_value(t, result[2].name, "x-custom")
+		testing.expect_value(t, result[2].value, "Value")
+		testing.expect_value(t, result[3].name, "content-length")
+		testing.expect_value(t, result[3].value, "5")
+	}
+}
+
+// HEAD keeps the representation's length; 204 and 304 carry none, nor does a
+// head of unknown length (-1).
+@(test)
+h2_response_fields_content_length_rules :: proc(t: ^testing.T) {
+	fields: [4]hpack.Field
+	names: [64]u8
+	for item in ([]struct {
+			status: int,
+			length: i64,
+			method: string,
+			want:   bool,
+		} {
+			{200, 10, "HEAD", true},
+			{200, 0, "GET", true},
+			{200, -1, "GET", false},
+			{204, 0, "GET", false},
+			{304, 10, "GET", false},
+		}) {
+		result, ok := h2_response_fields(fields[:], names[:], item.status, nil, item.length, true, item.method)
+		testing.expect(t, ok)
+		has := false
+		for field in result {
+			has = has || field.name == "content-length"
+		}
+		testing.expectf(t, has == item.want, "%v: content-length %v", item, has)
+	}
+}
+
+// Trailers (status 0) carry no :status, and a section that does not fit fails.
+@(test)
+h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
+	fields: [3]hpack.Field
+	names: [32]u8
+	result, ok := h2_response_fields(fields[:], names[:], 0, []http.Header{{"Grpc-Status", "0"}}, -1, false)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 1)
+	if len(result) == 1 {
+		testing.expect_value(t, result[0].name, "grpc-status")
+	}
+
+	_, too_many := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a", "1"}, {"b", "2"}, {"c", "3"}}, -1, false)
+	testing.expect(t, !too_many)
+	_, too_long := h2_response_fields(fields[:], names[:], 200, []http.Header{{"a-very-long-header-name-indeed-yes", "1"}}, -1, false)
+	testing.expect(t, !too_long)
+}
+
+@(test)
+h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	handler :: proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		return .Done
+	}
+	s: H2_Server
+	task := Task {
+		runtime = &r,
+	}
+	stream: Stream
+
+	testing.expect_value(t, h2_server_begin(nil, &task, &stream, {}, handler, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, nil, &stream, {}, handler, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, nil, {}, handler, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, nil, nil), General_Error.Invalid_Config)
+	// The test thread runs no task.
+	testing.expect_value(t, h2_server_begin(&s, &task, &stream, {}, handler, nil), .Wrong_Task)
+}
+
+// Calls on a server or tunnel that was never begun fail without touching
+// anything.
+@(test)
+h2_calls_on_an_unbegun_server_fail :: proc(t: ^testing.T) {
+	s: H2_Server
+	buffer: [4]u8
+	_, read := h2_request_read(&s, {}, buffer[:])
+	testing.expect_value(t, read, .Not_Initialized)
+	testing.expect_value(t, h2_respond(&s, {}, nil), .Not_Initialized)
+	testing.expect_value(t, h2_respond_trailers(&s, {}, nil), .Not_Initialized)
+	tunnel: H2_Tunnel
+	testing.expect_value(t, h2_tunnel_accept(&s, {}, 200, nil, &tunnel), .Not_Initialized)
+	testing.expect_value(t, h2_server_resume(&s), Resume_Result.Done)
+	testing.expect_value(t, h2_server_cancel(&s), Resume_Result.Done)
+	testing.expect_value(t, h2_server_stats(&s), H2_Server_Stats{})
+	h2_server_shutdown(&s, {})
+	h2_server_destroy(&s)
+
+	_, tunnel_read := h2_tunnel_read(&tunnel, buffer[:])
+	testing.expect_value(t, tunnel_read, .Not_Initialized)
+	_, tunnel_write := h2_tunnel_write(&tunnel, buffer[:])
+	testing.expect_value(t, tunnel_write, .Not_Initialized)
+	testing.expect_value(t, h2_tunnel_finish(&tunnel), .Not_Initialized)
+	testing.expect_value(t, h2_tunnel_writable(&tunnel), 0)
+	bytes, fin := h2_tunnel_readable(&tunnel)
+	testing.expect(t, bytes == 0 && !fin)
+	h2_tunnel_reset(&tunnel, 8)
+	h2_tunnel_attach(&tunnel, nil, nil)
+}
+
+@(test)
+h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
+	a := Deadline{at = 10, epoch = 1}
+	b := Deadline{at = 20, epoch = 1}
+	testing.expect_value(t, h2_earlier(a, b), a)
+	testing.expect_value(t, h2_earlier(b, a), a)
+	testing.expect_value(t, h2_earlier({}, b), b)
+	testing.expect_value(t, h2_earlier(a, {}), a)
+	testing.expect_value(t, h2_earlier({}, {}), Deadline{})
+}
+
+// h2_server_shutdown keeps the first call's deadline, epoch included, as
+// server_shutdown and h3_listener_shutdown do: the drain uses it as given.
+@(test)
+h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	first := Deadline {
+		at    = deadline_after(&r, time.Hour).at,
+		epoch = r.epoch + 1,
+	}
+	h2_server_shutdown(s, first)
+	h2_server_shutdown(s, deadline_after(&r, time.Second))
+	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
+	testing.expect_value(t, s._drain, first)
+}
+
+// --- the driver's role options, for the client (plan 022) ---
+
+// A zero idle timeout means the connection never counts as idle.
+@(test)
+h2_driver_without_idle_timeout_has_no_idle_deadline :: proc(t: ^testing.T) {
+	d: H2_Driver
+	testing.expect_value(t, h2_driver_idle(&d), Deadline{})
+}
+
+// After the peer's end, input already read is fed while that moves; the
+// connection is finished once it is fed, stalls or the engine failed.
+@(test)
+h2_driver_feeds_read_input_before_finishing :: proc(t: ^testing.T) {
+	d: H2_Driver
+	input: [4]u8
+	d.engine_ready, d.peer_gone = true, true
+	d.ingress, d.ingress_len, d.fed = input[:], 4, true
+	testing.expect(t, !h2_driver_finished(&d), "unfed input that still moves")
+	d.fed = false
+	testing.expect(t, h2_driver_finished(&d), "unfed input that stalled")
+	d.fed, d.ingress_len = true, 0
+	testing.expect(t, h2_driver_finished(&d), "all input fed")
+	d.ingress_len, d.failed = 4, true
+	testing.expect(t, h2_driver_finished(&d), "a failed engine")
+}
+
+// A refused tunnel head closes the tunnel and hands its stream's events back
+// to the role.
+@(test)
+h2_tunnel_refused_head_returns_events_to_the_role :: proc(t: ^testing.T) {
+	state: H2_Tunnel_State
+	state.head_pending = true
+	h2_tunnel_head_received(&state, 200)
+	testing.expect(t, !state.head_pending && !state.closed && !state.refused, "a 2xx opens it")
+	state = {head_pending = true}
+	h2_tunnel_head_received(&state, 404)
+	testing.expect(t, state.closed && state.refused, "a 404 closes and refuses it")
+}
+
+// h2_tunnel_wake_at (plan 024): the connection wakes at the earliest deadline
+// of its attached steps, steps a tunnel once its deadline passed, and a past
+// deadline steps it at the next pass. A detached tunnel's deadline counts for
+// nothing.
+@(test)
+h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+
+	Seen :: struct {
+		steps: int,
+	}
+	step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
+		(cast(^Seen)user).steps += 1
+		return .Waiting
+	}
+	d: H2_Driver
+	d.runtime = &r
+	d.hooks = {
+		streams = proc(owner: rawptr) -> bool {return true},
+		tunnel = proc(owner: rawptr, state: ^H2_Tunnel_State) {},
+	}
+	// fin_sent keeps the readiness checks off the (absent) engine.
+	a := H2_Tunnel_State {
+		driver   = &d,
+		fin_sent = true,
+	}
+	b := a
+	tunnels := []^H2_Tunnel_State{&a, &b}
+	d.tunnels = tunnels
+	seen_a, seen_b: Seen
+	a.step, a.step_user = step, &seen_a
+	b.step, b.step_user = step, &seen_b
+
+	later := deadline_after(&r, time.Hour)
+	sooner := deadline_after(&r, time.Minute)
+	h2_tunnel_wake_set(&a, later)
+	h2_tunnel_wake_set(&b, sooner)
+	testing.expect_value(t, h2_driver_next_deadline(&d), sooner)
+	testing.expect(t, !h2_driver_tunnels(&d), "nothing is due yet")
+	testing.expect_value(t, seen_a.steps + seen_b.steps, 0)
+
+	// A past deadline is due at once and clears.
+	h2_tunnel_wake_set(&b, deadline_after(&r, 0))
+	testing.expect(t, b.dirty && b.wake_at == {})
+	testing.expect(t, h2_driver_tunnels(&d))
+	testing.expect_value(t, seen_b.steps, 1)
+	testing.expect_value(t, seen_a.steps, 0)
+	testing.expect_value(t, h2_driver_next_deadline(&d), later)
+
+	// A deadline that passes while armed steps the tunnel.
+	h2_tunnel_wake_set(&a, deadline_after(&r, 5 * time.Millisecond))
+	time.sleep(10 * time.Millisecond)
+	testing.expect(t, h2_driver_tunnels(&d))
+	testing.expect_value(t, seen_a.steps, 1)
+	testing.expect_value(t, a.wake_at, Deadline{})
+
+	// A detached step's deadline is ignored, and zero clears.
+	h2_tunnel_wake_set(&a, sooner)
+	a.step = nil
+	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
+	b.step = step
+	h2_tunnel_wake_set(&b, later)
+	h2_tunnel_wake_set(&b, {})
+	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
+}
+
+// A closing connection whose closed Stream cannot be waited on any more: its
+// teardown ends at once (stream_teardown), the Stream counts as settled and
+// the close step can finish; the driver never yields in a loop. Before plan
+// 036 it slept 10 ms between looks (STREAM_WAIT_RETRY).
+@(test)
+h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
+	yields, _, failed := run_on_task(t, proc(p: ^Wait_Probe) {
+		stream := new(Stream)
+		defer free(stream)
+		failing_wait_stream(stream)
+		pending := new(Stream_Bridge)
+		defer free(pending)
+		// Not quiescent: its close never completed.
+		stream._bridge = pending
+		d := new(H2_Driver)
+		defer free(d)
+		d.stream, d.runtime = stream, &p.r
+		d.closing, d.stream_closed = true, true
+		for _ in 0 ..< 8 {
+			if h2_driver_wait_closing(d, {}) == .Yield {
+				p.yields += 1
+			}
+		}
+		p.flag = d.stream_settled
+	})
+	testing.expectf(t, yields <= 1, "yielded %d times", yields)
+	testing.expect(t, failed, "the Stream counts as settled")
+}
+
+// A tunnel the server resets itself (a deadline, the handler abandoning it,
+// the connection ending, a cancel) reads .Closed, as a tunnel reset with
+// h2_tunnel_reset does. Before, h2_server_close marked every such reset as the
+// peer's, and the tunnel read .Cancelled, the kind a peer RST_STREAM gives.
+@(test)
+h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
+	_, error, peer := run_on_task(t, proc(p: ^Wait_Probe) {
+		s := new(H2_Server)
+		defer free(s)
+		d := &s._driver
+		d.task = &p.task
+		state := new(H2_Tunnel_State)
+		defer free(state)
+		state.driver = d
+		state.handle.stream_id = 1
+		tunnels := []^H2_Tunnel_State{state}
+		d.tunnels = tunnels
+		st := new(H2_Server_Stream)
+		defer free(st)
+		st.tunnel = state
+		st.handle = state.handle
+
+		h2_server_close(s, st, true)
+		tunnel := H2_Tunnel {
+			_driver = d,
+			_state  = state,
+			_handle = state.handle,
+		}
+		buffer: [4]u8
+		_, p.error = h2_tunnel_read(&tunnel, buffer[:])
+		p.flag = state.remote_reset
+		d.tunnels = nil
+	})
+	testing.expect_value(t, error, .Handle_Closed)
+	testing.expect(t, !peer, "not marked as the peer's reset")
+}
+
+// How the facades' send gate shares the send pool among many streams: a
+// server engine with H2_SERVER_DEFAULT_LIMITS (64 chunks, 1 MiB), a peer that
+// opened every window wide and sent 64 requests, and 64 responses of 8
+// chunks each queued round-robin while the socket takes 256 KiB a round.
+H2_Pool_Rule :: enum {
+	// connection_stream_output_pending: one chunk per stream (a6b7129).
+	One,
+	// A second chunk whenever one frame is queued (1d4fb27).
+	Always_Ahead,
+	// h2_output_room: a second chunk only while the pool keeps room for
+	// every active stream's first.
+	Gate,
+}
+
+H2_Pool_Result :: struct {
+	refused, rounds, latest_first: int,
+	// Refusals although Stream_Output.room said the pool had room.
+	room_refused:                  int,
+	finished:                      bool,
+}
+
+h2_pool_frame :: proc(wire: ^[dynamic]u8, kind, flags: u8, stream: u32, payload: []u8) {
+	n := len(payload)
+	header := [9]u8{u8(n >> 16), u8(n >> 8), u8(n), kind, flags, u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream)}
+	append(wire, ..header[:])
+	append(wire, ..payload)
+}
+
+// The peer's side of h2_pool_simulate: what the server wrote, parsed as it
+// arrives, and the PING acknowledgements owed (the engine waits for one
+// before it retires a stream that closed with grace).
+H2_Pool_Peer :: struct {
+	out:    [dynamic]u8,
+	parsed: int,
+	inbox:  [dynamic]u8,
+	at:     int,
+}
+
+h2_pool_answer :: proc(p: ^H2_Pool_Peer) {
+	for p.parsed + 9 <= len(p.out) {
+		b := p.out[p.parsed:]
+		n := int(b[0]) << 16 | int(b[1]) << 8 | int(b[2])
+		if p.parsed + 9 + n > len(p.out) {
+			break
+		}
+		if b[3] == 6 && b[4] & 1 == 0 {
+			h2_pool_frame(&p.inbox, 6, 1, 0, b[9:9 + n])
+		}
+		p.parsed += 9 + n
+	}
+	// Only the unparsed tail is kept.
+	if p.parsed > 1 << 20 {
+		remove_range(&p.out, 0, p.parsed)
+		p.parsed = 0
+	}
+}
+
+// Frames the queued output, writes up to budget octets of it, and feeds the
+// peer's answers. The events they raise (PING acknowledgements) are released
+// as the facade's pump (h2_driver_pump) releases them: an event queue left
+// full stops the feed (Backpressure, Events), so the acknowledgements that end
+// the closed streams' grace are never read, and the lifecycle commands that
+// wait for them hold every stream's DATA (_mandatory_holds). A simulation of
+// 100 streams that did not release them stopped with the send pool full (64
+// chunks), four PINGs unacknowledged and the event queue full of
+// Ping_Ack_Events.
+h2_pool_drain :: proc(c: ^http2.Connection, p: ^H2_Pool_Peer, budget: int) {
+	defer {
+		h2_pool_answer(p)
+		for p.at < len(p.inbox) {
+			fed := http2.connection_feed(c, p.inbox[p.at:], 1 << 20)
+			assert(fed.error == nil)
+			p.at += fed.consumed
+			released := 0
+			for {
+				view, ok := http2.connection_poll(c)
+				if !ok {
+					break
+				}
+				assert(http2.connection_event_release(c, view.token) == nil)
+				released += 1
+			}
+			if fed.consumed == 0 && released == 0 {
+				break
+			}
+		}
+	}
+	written := 0
+	for _ in 0 ..< 100000 {
+		flushed := http2.connection_flush(c, 1 << 20)
+		assert(flushed.error == nil)
+		_ = http2.connection_lifecycle(c, 1 << 20)
+		parts: [16][]u8
+		token, count := http2.connection_output_gather(c, parts[:])
+		if count == 0 {
+			if flushed.status != .Yield {
+				return
+			}
+			continue
+		}
+		lent := 0
+		for part in parts[:count] {
+			lent += len(part)
+		}
+		n := min(lent, budget - written)
+		left := n
+		for part in parts[:count] {
+			k := min(left, len(part))
+			append(&p.out, ..part[:k])
+			left -= k
+		}
+		assert(http2.connection_output_advance(c, token, n) == nil)
+		written += n
+		if written >= budget {
+			return
+		}
+	}
+}
+
+h2_pool_simulate :: proc(rule: H2_Pool_Rule, $STREAMS: int) -> (result: H2_Pool_Result) {
+	CHUNKS :: 8
+	CHUNK :: 16384
+	DRAIN :: 256 << 10
+	heap := runtime.heap_allocator()
+	c: http2.Connection
+	// The facade's engine options; every stream's metadata up front, as the
+	// facade reserves it on demand.
+	options := http2.Engine_Options {
+		max_stream_capacity = 2 * STREAMS,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = H2_SERVER_DEFAULT_LIMITS,
+		initial_stream_capacity = 2 * STREAMS,
+	}
+	assert(http2.connection_init(&c, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&c) == nil)
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	h2_pool_frame(&wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	block := [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+	for i in 0 ..< STREAMS {
+		h2_pool_frame(&wire, 1, 5, u32(1 + 2 * i), block[:])
+	}
+	handles: [STREAMS]http2.Stream_Handle
+	opened := 0
+	at := 0
+	for _ in 0 ..< 10000 {
+		fed := http2.connection_feed(&c, wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&c)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handles[(event.wire_stream_id - 1) / 2] = event.stream
+				opened += 1
+			}
+			assert(http2.connection_event_release(&c, view.token) == nil)
+		}
+		h2_pool_drain(&c, &peer, 1 << 30)
+		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened == STREAMS)
+	fields := [1]hpack.Field{{":status", "200", false}}
+	for handle in handles {
+		for {
+			sent := http2.connection_send_headers(&c, handle, fields[:], false)
+			if sent == nil {
+				break
+			}
+			assert(sent == http2.HTTP2_Error.Limit_Exceeded)
+			h2_pool_drain(&c, &peer, 1 << 30)
+		}
+	}
+	h2_pool_drain(&c, &peer, 1 << 30)
+	data: [CHUNK]u8
+	left: [STREAMS]int
+	first: [STREAMS]int
+	reaped: [STREAMS]bool
+	for i in 0 ..< STREAMS {
+		left[i], first[i] = CHUNKS, -1
+	}
+	for round in 0 ..< 10000 {
+		done := true
+		for k in 0 ..< STREAMS {
+			i := (k + round) % STREAMS
+			if left[i] == 0 {
+				continue
+			}
+			done = false
+			output, ok := http2.connection_stream_output(&c, handles[i])
+			assert(ok)
+			allowed := output.chunks == 0 && !output.end
+			switch rule {
+			case .One:
+				allowed = allowed && output.frames == 0
+			case .Always_Ahead:
+				allowed = allowed && output.frames <= 1
+			case .Gate:
+				allowed = h2_output_room(output)
+			}
+			if !allowed {
+				continue
+			}
+			chunk, made := owned.copy_bounded(data[:], CHUNK, heap)
+			assert(made == nil)
+			sent := http2.connection_send_data(&c, handles[i], &chunk, left[i] == 1)
+			if sent == http2.HTTP2_Error.Limit_Exceeded {
+				owned.destroy(&chunk)
+				result.refused += 1
+				if output.room {
+					result.room_refused += 1
+				}
+				continue
+			}
+			assert(sent == nil)
+			left[i] -= 1
+			if first[i] < 0 {
+				first[i] = round
+			}
+		}
+		h2_pool_drain(&c, &peer, DRAIN)
+		// As the facade does (h2_driver_reap): a stream that ended both ways
+		// gives its metadata back.
+		for i in 0 ..< STREAMS {
+			if left[i] == 0 && !reaped[i] && http2.connection_reap(&c, handles[i]) != .Invalid_State {
+				reaped[i] = true
+			}
+		}
+		result.rounds = round + 1
+		if done {
+			result.finished = true
+			break
+		}
+	}
+	for f in first {
+		result.latest_first = max(result.latest_first, f)
+	}
+	h2_pool_drain(&c, &peer, 1 << 30)
+
+	return
+}
+
+// 64 streams sending at once under the default limits: with the gate every
+// stream gets its first chunk as early as with one chunk per stream, none is
+// refused for the pool's limits more often, and all finish in as many
+// rounds; queueing a second chunk unconditionally (1d4fb27) takes the room
+// later streams need (27 refusals and 35 rounds against 0 and 31 when this
+// was written).
+@(test)
+h2_send_gate_keeps_room_for_every_stream :: proc(t: ^testing.T) {
+	one := h2_pool_simulate(.One, 64)
+	ahead := h2_pool_simulate(.Always_Ahead, 64)
+	gate := h2_pool_simulate(.Gate, 64)
+	log.infof("one chunk per stream: %v", one)
+	log.infof("always a second chunk: %v", ahead)
+	log.infof("the gate: %v", gate)
+	testing.expect(t, one.finished && gate.finished)
+	testing.expect(t, gate.refused <= one.refused, "the gate is refused more often than one chunk per stream")
+	testing.expect(t, gate.latest_first <= one.latest_first, "a stream waited longer for its first chunk")
+	testing.expect(t, gate.rounds <= one.rounds, "the gate took more rounds")
+	// What the client's and a tunnel's readiness report: room means the
+	// chunk is taken.
+	for result in ([3]H2_Pool_Result{one, ahead, gate}) {
+		testing.expect_value(t, result.room_refused, 0)
+	}
+}
+
+// 100 streams, the server's default stream limit, against the 64-chunk pool:
+// more streams than chunks, so a stream waits for a chunk another stream's
+// written frame gives back. Every stream finishes under one chunk per stream
+// and under the gate, and the gate takes no more rounds.
+@(test)
+h2_send_pool_serves_more_streams_than_chunks :: proc(t: ^testing.T) {
+	one := h2_pool_simulate(.One, 100)
+	gate := h2_pool_simulate(.Gate, 100)
+	log.infof("one chunk per stream: %v", one)
+	log.infof("the gate: %v", gate)
+	testing.expect(t, one.finished, "one chunk per stream did not finish")
+	testing.expect(t, gate.finished, "the gate did not finish")
+	testing.expect(t, gate.rounds <= one.rounds, "the gate took more rounds")
+	testing.expect_value(t, one.room_refused, 0)
+	testing.expect_value(t, gate.room_refused, 0)
+}
+
+// How many of this connection's response frames are still queued.
+h2_output_frames :: proc(c: ^http2.Connection, streams: []^H2_Server_Stream) -> int {
+	n := 0
+	for st in streams {
+		output, ok := http2.connection_stream_output(c, st.handle)
+		if ok {
+			n += output.frames
+		}
+	}
+	return n
+}
+
+// Six streams answer at once through a send pool of two chunks. Each body is
+// two frames. A pass that always starts at slot 0 gives stream 0 its second
+// frame with the chunk stream 0's first frame returned, and stream 2 is still
+// waiting. Resuming at the stream the pool refused gives every stream its
+// first frame before any stream gets a second.
+@(test)
+h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
+	STREAMS :: 6
+	CHUNK :: 16384
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.body_chunks = 2
+	limits.streams = STREAMS
+	s._driver.limits = limits
+	s._config.response_timeout = time.Hour
+	s._config.body_min_rate = -1
+
+	options := http2.Engine_Options {
+		max_stream_capacity = 2 * STREAMS,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2 * STREAMS,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
+
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	h2_pool_frame(&wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	block := [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+	for i in 0 ..< STREAMS {
+		h2_pool_frame(&wire, 1, 5, u32(1 + 2 * i), block[:])
+	}
+	handles: [STREAMS]http2.Stream_Handle
+	opened := 0
+	at := 0
+	for _ in 0 ..< 10000 {
+		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handles[(event.wire_stream_id - 1) / 2] = event.stream
+				opened += 1
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		if at == len(wire) && opened == STREAMS && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened == STREAMS)
+	fields := [1]hpack.Field{{":status", "200", false}}
+	for handle in handles {
+		for {
+			sent := http2.connection_send_headers(&s._driver.engine, handle, fields[:], false)
+			if sent == nil {
+				break
+			}
+			assert(sent == http2.HTTP2_Error.Limit_Exceeded)
+			h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		}
+	}
+	h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+
+	body := make([]u8, 2 * CHUNK, heap)
+	defer delete(body, heap)
+	streams := make([]^H2_Server_Stream, STREAMS, heap)
+	exchanges := make([]^Exchange_Body, STREAMS, heap)
+	defer {
+		for x in exchanges {
+			if x != nil {
+				exchange_destroy(x)
+				free(x, heap)
+			}
+		}
+		delete(exchanges, heap)
+		for st in streams {
+			if st != nil {
+				free(st, heap)
+			}
+		}
+		delete(streams, heap)
+	}
+	for i in 0 ..< STREAMS {
+		x := new(Exchange_Body, heap)
+		exchanges[i] = x
+		assert(exchange_init(x, .GET, {}, heap) == nil)
+		assert(exchange_respond(x, {status = 200, content_length = 2 * CHUNK}) == nil)
+		chunk, made := owned.copy_bounded(body, 2 * CHUNK, heap)
+		assert(made == nil)
+		assert(exchange_submit(x, &chunk) == .Accepted)
+		assert(exchange_finish(x) == nil)
+		st := new(H2_Server_Stream, heap)
+		st.handle = handles[i]
+		st.exchange = x
+		st.head_sent = true
+		st.input.end = true
+		st.request.method = "GET"
+		streams[i] = st
+	}
+	s._requests = streams
+
+	first: [STREAMS]int
+	for &f in first {
+		f = -1
+	}
+	saw_all := false
+	for pass in 0 ..< 40 {
+		h2_server_outputs(s)
+		for st, i in streams {
+			if first[i] < 0 && st.sent > 0 {
+				first[i] = pass
+			}
+		}
+		ready := true
+		for f in first {
+			if f < 0 {
+				ready = false
+			}
+		}
+		if ready {
+			saw_all = true
+			for st, i in streams {
+				testing.expectf(t, st.sent <= i64(CHUNK), "stream %d sent %d before every stream had a frame", i, st.sent)
+			}
+			break
+		}
+		before := h2_output_frames(&s._driver.engine, streams)
+		for _ in 0 ..< 4 {
+			h2_pool_drain(&s._driver.engine, &peer, 9 + CHUNK)
+			if h2_output_frames(&s._driver.engine, streams) < before {
+				break
+			}
+		}
+	}
+	testing.expect(t, saw_all, "a stream never received its first frame")
+	log.infof("first frame on pass %v", first)
+}
+
+// h2_server_stats is safe from another thread up to h2_server_destroy, which
+// waits for a read in progress before it zeroes the counters.
+@(test)
+h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
+	Probe :: struct {
+		s:         H2_Server,
+		destroyed: bool,
+	}
+	p := new(Probe)
+	defer free(p)
+	p.s._self = &p.s
+	p.s._stats = {resumes = 7, streams_total = 2}
+	testing.expect_value(t, h2_server_stats(&p.s).resumes, u64(7))
+
+	testing.expect(t, any_thread_enter(&p.s._gate))
+	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {
+		h2_server_destroy(&p.s)
+		sync.atomic_store(&p.destroyed, true)
+	})
+	time.sleep(50 * time.Millisecond)
+	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
+	any_thread_leave(&p.s._gate)
+	thread.join(destroyer)
+	thread.destroy(destroyer)
+	testing.expect(t, sync.atomic_load(&p.destroyed))
+	testing.expect_value(t, h2_server_stats(&p.s), H2_Server_Stats{})
+}
+
+// A response's trailers that the request's budget refuses to copy are
+// .Capacity, and h2_server_failure's budget names the scope's reason
+// (docs/errors.md row 8) while the connection goes on.
+@(test)
+h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
+	_, error, flag := run_on_task(t, proc(p: ^Wait_Probe) {
+		scope, created := budget.create_root({bytes = 16, streams = 1, jobs = 1})
+		assert(created == .None)
+		defer budget.release_scope(&scope)
+		binding, bound := budget.create(scope)
+		assert(bound == nil)
+		defer budget.binding_release(&binding)
+
+		s: H2_Server
+		s._self = &s
+		s._driver.task = &p.task
+		st := new(H2_Server_Stream)
+		defer free(st)
+		st.handle = {stream_id = 1}
+		st.request.allocator = budget.allocator(binding)
+		requests := [1]^H2_Server_Stream{st}
+		s._requests = requests[:]
+
+		trailers := []http.Header{{"x-checksum", "a value longer than the sixteen bytes the scope allows"}}
+		p.error = h2_respond_trailers(&s, {_handle = st.handle}, trailers)
+		p.flag = h2_server_failure(&s) == Budget_Scope_Error.Limit_Exceeded
+	})
+	testing.expect_value(t, error, .Capacity)
+	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
+}

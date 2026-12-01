@@ -1,0 +1,455 @@
+package http3
+
+import "core:crypto"
+import "core:fmt"
+import "core:net"
+import "core:testing"
+import "core:time"
+import "shared:async/quic"
+
+@(test)
+early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^testing.T) {
+	first, second: [256]u8
+	a := live_transport_parameters(first[:], []u8{1, 2}, []u8{3, 4})
+	b := live_transport_parameters(second[:], []u8{8, 9, 10}, []u8{4, 5, 6, 7})
+	// ACK delay and reset tokens must never become remembered early context.
+	token: [16]u8
+	live_put_param_int(second[:], &b, 0x0a, 9)
+	live_put_param(second[:], &b, 0x02, token[:])
+	settings := Peer_Settings {
+		qpack_max_table         = 4096,
+		qpack_blocked_streams   = 4,
+		max_field_section       = u64(8192),
+		enable_connect_protocol = true,
+	}
+
+	old, current: [EARLY_PROFILE_SIZE]u8
+	n, ok := early_profile_context(first[:a], settings, old[:])
+	testing.expect(t, ok)
+	m, valid := early_profile_context(second[:b], settings, current[:])
+	testing.expect(t, valid)
+	testing.expect_value(t, string(old[:n]), string(current[:m]))
+
+	for index in ([]int{2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14}) {
+		changed := old
+		value := early_get64(changed[index * 8:])
+		assert(value > 0)
+		early_put64(changed[index * 8:], value - 1)
+		testing.expect(t, !early_profile_compatible(old[:], changed[:]))
+		early_put64(changed[index * 8:], value + 1)
+		testing.expect(t, early_profile_compatible(old[:], changed[:]))
+	}
+}
+
+@(test)
+handshake_ecn_auth_unique_counts_and_ack_wire :: proc(t: ^testing.T) {
+	h: Handshake_ECN
+	handshake_ecn_init(&h, false, true)
+	handshake_ecn_receive(&h, 0, 3, {ecn = .CE, ecn_valid = true})
+	handshake_ecn_receive(&h, 0, 3, {ecn = .CE, ecn_valid = true})
+	handshake_ecn_receive(&h, 1, 3, {ecn = .ECT_0, ecn_valid = true})
+	handshake_ecn_receive(&h, 0, 2, {ecn = .ECT_1, ecn_valid = true})
+	handshake_ecn_receive(&h, 0, 1, {ecn = .ECT_0, ecn_valid = false})
+	testing.expect_value(t, h.received[0], quic.ECN_Counts{ect1 = 1, ce = 1})
+	testing.expect_value(t, h.received[1], quic.ECN_Counts{ect0 = 1})
+	w := Ack_Window {
+		base = 2,
+		bits = 3,
+		have = true,
+	}
+
+	dst: [128]u8
+	n := handshake_ecn_write_ack(&h, 0, dst[:], &w)
+	testing.expect(t, n > 0 && dst[0] == 3 && live_skip_ack(dst[1:n], true) == n - 1)
+	at := n - 3
+	expected := [3]u8{0, 1, 1}
+	testing.expect_value(t, string(dst[at:n]), string(expected[:]))
+	handshake_ecn_init(&h, false, false)
+	n = handshake_ecn_write_ack(&h, 0, dst[:], &w)
+	testing.expect(t, n > 0 && dst[0] == 2)
+}
+@(test)
+handshake_ecn_exact_sent_ranges_and_fallback :: proc(t: ^testing.T) {
+	h: Handshake_ECN
+	handshake_ecn_init(&h, true, true)
+
+	for pn in 0 ..< 3 {
+		handshake_ecn_sent(&h, 0, u64(pn), handshake_ecn_mark(&h, 0))
+	}
+
+	// Ranges {0, 0} and {2, 2}.
+	both, _, both_valid := handshake_ack_decode({2, 0, 1, 0, 0, 0}, false)
+	testing.expect(t, both_valid)
+	both.counts = {
+		ect0 = 1,
+		ce   = 1,
+	}
+	f := handshake_ecn_ack(&h, 0, both, true)
+	testing.expect(t, f.accepted && f.congestion)
+	// Older ACK with nonsensical counters is ignored for validation.
+	older, _, older_valid := handshake_ack_decode({1, 0, 0, 0}, false)
+	testing.expect(t, older_valid)
+	older.counts = {
+		ce = 999,
+	}
+	f = handshake_ecn_ack(&h, 0, older, true)
+	testing.expect(t, !f.disabled && !f.congestion)
+	handshake_ecn_sent(&h, 0, 3, handshake_ecn_mark(&h, 0))
+	fresh, _, fresh_valid := handshake_ack_decode({3, 0, 0, 0}, false)
+	testing.expect(t, fresh_valid)
+	f = handshake_ecn_ack(&h, 0, fresh, false)
+	testing.expect(t, f.disabled && handshake_ecn_mark(&h, 0) == .Not_ECT)
+}
+@(test)
+handshake_ecn_history_exhaustion_is_bounded_unmarked :: proc(t: ^testing.T) {
+	h: Handshake_ECN
+	handshake_ecn_init(&h, true, true)
+
+	for pn in 0 ..< HANDSHAKE_ECN_PACKETS {
+		handshake_ecn_sent(&h, 1, u64(pn), handshake_ecn_mark(&h, 1))
+	}
+
+	testing.expect_value(t, handshake_ecn_mark(&h, 1), .Not_ECT)
+	testing.expect_value(t, h.sender.state, .Failed)
+}
+
+@(test)
+handshake_ecn_three_pto_probe_timeout_is_unmarked :: proc(t: ^testing.T) {
+	h: Handshake_ECN
+	handshake_ecn_init(&h, true, true)
+	handshake_ecn_tick(&h, 100, 1000)
+	handshake_ecn_tick(&h, 3099, 1000)
+	testing.expect_value(t, handshake_ecn_mark(&h, 0), .ECT_0)
+	handshake_ecn_tick(&h, 3100, 1000)
+	testing.expect_value(t, handshake_ecn_mark(&h, 0), .Not_ECT)
+}
+
+// The connection that adopts the handshake numbers the Handshake space on
+// from where the handshake stopped, and the peer's ACKs there count every
+// packet of the space: it takes over what the handshake sent and received, so
+// a late Handshake ACK that reports the handshake's packets is accepted. It
+// failed validation before (counts above what the connection had sent), and
+// a connection marked by a relay then ignored the CE marks that followed.
+@(test)
+handshake_ecn_adopt_carries_the_handshake_spaces :: proc(t: ^testing.T) {
+	h: Handshake_ECN
+	handshake_ecn_init(&h, true, true)
+	for pn in 0 ..< 3 {
+		handshake_ecn_sent(&h, 1, u64(pn), handshake_ecn_mark(&h, 1))
+	}
+	handshake_ecn_sent(&h, 0, 0, handshake_ecn_mark(&h, 0))
+	handshake_ecn_receive(&h, 1, 0, {ecn = .ECT_0, ecn_valid = true})
+	handshake_ecn_receive(&h, 1, 1, {ecn = .CE, ecn_valid = true})
+
+	transport := new(quic.Connection)
+	defer free(transport)
+	quic.ecn_enable(transport, true, 0)
+	handshake_ecn_adopt(&h, transport)
+	testing.expect_value(t, transport.ecn.sender.spaces[0].sent, quic.ECN_Counts{ect0 = 1})
+	testing.expect_value(t, transport.ecn.sender.spaces[1].sent, quic.ECN_Counts{ect0 = 3})
+	testing.expect_value(t, transport.ecn.received[1], quic.ECN_Counts{ect0 = 1, ce = 1})
+	testing.expect(t, transport.ecn.receive_valid[1], "the adopted Handshake ACKs carry ECN counts")
+	testing.expect(t, !transport.ecn.receive_valid[2], "the application space starts empty")
+	testing.expect_value(t, transport.ecn.sender.state, quic.ECN_State.Testing)
+
+	// The connection sends one Handshake packet of its own, then reads a
+	// Handshake ACK of the handshake's first two packets: two ECT(0) counted.
+	quic.ecn_sent(&transport.ecn.sender, 1, .ECT_0)
+	f := quic.ecn_validate(&transport.ecn.sender, 1, 1, {}, true, {ect0 = 2})
+	testing.expect(t, f.accepted && !f.disabled, "the late Handshake ACK is valid")
+	testing.expect_value(t, transport.ecn.sender.state, quic.ECN_State.Testing)
+
+	// Without the handshake's accounting the same ACK reports more packets
+	// than the connection sent.
+	fresh := new(quic.Connection)
+	defer free(fresh)
+	quic.ecn_enable(fresh, true, 0)
+	quic.ecn_sent(&fresh.ecn.sender, 1, .ECT_0)
+	f = quic.ecn_validate(&fresh.ecn.sender, 1, 1, {}, true, {ect0 = 2})
+	testing.expect(t, f.disabled, "a connection that starts the space over fails it")
+}
+
+@(private)
+grammar_test_var :: proc(dst: []u8, at: ^int, value: u64) {
+	n, e := quic.varint_encode(dst[at^:], value)
+	assert(e == .None)
+	at^ += n
+}
+
+@(test)
+handshake_frame_grammar_minimality_levels_close_and_crypto_ranges :: proc(t: ^testing.T) {
+	storage: [128]u8
+	r: quic.Crypto_Reassembly
+	assert(quic.crypto_reassembly_init(&r, storage[:]) == .None)
+	cases := []struct {
+		bytes: []u8,
+		code:  u64,
+	} {
+		{nil, 10},
+		{[]u8{0x40, 0}, 7},
+		{[]u8{0x40, 1}, 7},
+		{[]u8{0x40, 6, 0, 0}, 7},
+		{[]u8{0x1d, 0, 0}, 10},
+		{[]u8{0x08}, 10},
+		{[]u8{0x1e}, 10},
+		{[]u8{0x40, 0x40}, 7},
+		{[]u8{0x1c}, 7},
+		{[]u8{0x1c, 0}, 7},
+		{[]u8{0x1c, 0, 0}, 7},
+		{[]u8{0x1c, 0, 0, 2, 65}, 7},
+		{[]u8{2, 3, 0, 0, 0}, 10},
+		{[]u8{2, 2, 0, 0, 3}, 7},
+		{[]u8{6, 0, 2, 65}, 7},
+		{[]u8{6, 0, 1, 65, 6, 0, 1, 66}, 10},
+	}
+
+	for item in cases {
+		for level in 0 ..< 2 {
+			check := handshake_frames_validate(item.bytes, level, 3, &r)
+			testing.expect_value(t, check.error_code, item.code)
+			testing.expect_value(t, r.contiguous, 0)
+			testing.expect_value(t, storage[0], u8(0))
+		}
+	}
+
+	bytes: [32]u8
+	bytes[0] = 6
+	at := 1
+	grammar_test_var(bytes[:], &at, quic.MAX_VARINT)
+	grammar_test_var(bytes[:], &at, 1)
+	bytes[at] = 65
+	at += 1
+	testing.expect_value(t, handshake_frames_validate(bytes[:at], 1, 3, &r).error_code, u64(7))
+	at = 1
+	grammar_test_var(bytes[:], &at, quic.MAX_VARINT)
+	grammar_test_var(bytes[:], &at, 0)
+	check := handshake_frames_validate(bytes[:at], 1, 3, &r)
+	testing.expect_value(t, check.error_code, u64(0))
+	testing.expect(t, check.eliciting)
+	at = 1
+	grammar_test_var(bytes[:], &at, 128)
+	grammar_test_var(bytes[:], &at, 1)
+	bytes[at] = 65
+	at += 1
+	testing.expect_value(t, handshake_frames_validate(bytes[:at], 1, 3, &r).error_code, u64(13))
+	close := handshake_frames_validate([]u8{0x1c, 0, 0, 2, 65, 66}, 1, 3, &r)
+	testing.expect(t, close.close && !close.eliciting)
+	testing.expect_value(t, close.error_code, u64(0))
+
+	for i in 0 ..< quic.CRYPTO_SPAN_CAP {
+		assert(quic.crypto_reassembly_write(&r, u64(i * 2), []u8{65}) == .None)
+	}
+
+	bytes[0] = 6
+	at = 1
+	grammar_test_var(bytes[:], &at, 64)
+	grammar_test_var(bytes[:], &at, 1)
+	bytes[at] = 65
+	at += 1
+	testing.expect_value(t, handshake_frames_validate(bytes[:at], 1, 3, &r).error_code, u64(0))
+	testing.expect_value(t, r.span_count, quic.CRYPTO_SPAN_CAP)
+	testing.expect_value(t, storage[0], u8(65))
+	testing.expect_value(t, storage[64], u8(0))
+}
+
+@(test)
+handshake_protected_sparse_crypto_accepts_minimum_and_preview_is_independent :: proc(t: ^testing.T) {
+	fmt.printf(
+		"CRYPTO owner=%d Handshake=%d Client=%d Live=%d transactional_preview=%d\n",
+		size_of(quic.Crypto_Reassembly),
+		size_of(quic.Handshake),
+		size_of(Client),
+		size_of(Live),
+		size_of(quic.Crypto_Reassembly) + LIVE_CAP,
+	)
+
+	for server in ([]bool{false, true}) {
+		c := grammar_test_client()
+		s := grammar_test_live()
+		defer {
+			quic.handshake_fail(&c.hs)
+			quic.handshake_fail(&s.hs)
+			free(c)
+			free(s)
+		}
+
+		r := &c.hs.crypto[1]
+
+		if server {
+			r = &s.crypto_in[1]
+		}
+
+		packet: [4096]u8
+		plain: [2048]u8
+
+		for batch in 0 ..< 32 {
+			at := 0
+
+			for j in 0 ..< 128 {
+				i := batch * 128 + j
+				plain[at] = 6
+				at += 1
+				grammar_test_var(plain[:], &at, u64(4096 + i * 2))
+				grammar_test_var(plain[:], &at, 1)
+				plain[at] = 65
+				at += 1
+			}
+
+			if server {
+				n := grammar_test_packet(
+					&s.hs,
+					s.scid[:],
+					s.client_scid[:s.client_scid_len],
+					plain[:at],
+					packet[:],
+					u64(batch),
+				); testing.expect(t, live_open_protected(s, packet[:n], .Handshake, 0) && !s.dead)
+			} else {
+				n := grammar_test_packet(
+					&c.hs,
+					c.scid[:c.scid_len],
+					c.dcid[:c.dcid_len],
+					plain[:at],
+					packet[:],
+					u64(batch),
+				)
+				testing.expect(t, client_ingest(c, packet[:n]) && !c.dead)
+			}
+		}
+
+		testing.expect_value(t, r.received_bytes, 4096)
+		testing.expect_value(t, r.span_count, 4096)
+		testing.expect_value(t, r.contiguous, 0)
+		// A new byte followed by a conflicting overlap must leave all original
+		// payload and coverage intact: preview owns independent bitmap metadata.
+		at := 0
+		plain[at] = 6
+		at += 1
+		grammar_test_var(plain[:], &at, 4097)
+		grammar_test_var(plain[:], &at, 1)
+		plain[at] = 65
+		at += 1
+		plain[at] = 6
+		at += 1
+		grammar_test_var(plain[:], &at, 4096)
+		grammar_test_var(plain[:], &at, 1)
+		plain[at] = 66
+		at += 1
+		check := handshake_frames_validate(plain[:at], 1, 3, r)
+		testing.expect_value(t, check.error_code, u64(10))
+		testing.expect_value(t, r.received_bytes, 4096)
+		testing.expect_value(t, r.span_count, 4096)
+		testing.expect_value(t, r.buf[4097], u8(0))
+		testing.expect_value(t, r.buf[4096], u8(65))
+	}
+}
+
+@(test)
+h3_idle_parameters_are_truthful_and_config_is_explicit :: proc(t: ^testing.T) {
+	testing.expect(
+		t,
+		idle_config_ms({}) == 30000 &&
+		idle_config_ms({disable = true}) == 0 &&
+		idle_config_ms({timeout = 1234 * time.Millisecond}) == 1234,
+	)
+	testing.expect(
+		t,
+		!idle_config_valid({timeout = -1}) && !idle_config_valid({disable = true, timeout = time.Second}),
+	)
+
+	for value in ([]u64{0, 1234, 30000}) {
+		bytes: [256]u8
+		n := client_transport_parameters(bytes[:], []u8{1, 2}, value)
+		found := false
+		at := 0
+
+		for at < n {
+			id, ok := live_read_var(bytes[:n], &at)
+			assert(ok)
+			size, valid := live_read_var(bytes[:n], &at)
+			assert(valid)
+
+			if id == 1 {
+				got, _, e := quic.varint_decode(bytes[at:at + int(size)])
+				assert(e == .None)
+				testing.expect(t, got == value)
+				found = true
+			}
+
+			at += int(size)
+		}
+
+		testing.expect(t, found)
+	}
+}
+
+@(test)
+h3_pending_udp_failure_does_not_confirm_activity :: proc(t: ^testing.T) {
+	// The pending layer may retain bytes without sending them; a failed write
+	// must not report that as activity to the associated Core owner.
+	c := new(Client)
+	defer free(c)
+	assert(quic.idle_configure(&c.transport.idle, 30000, 0, 10))
+	pending := Pending_Datagram {
+		n         = 1,
+		transport = &c.transport,
+		eliciting = true,
+	}
+
+	testing.expect(
+		t,
+		!udp_flush(net.UDP_Socket(-1), &pending) && pending.n == 1 && c.transport.idle.last_activity == 10,
+	)
+}
+
+// The peer's ack_delay_exponent transport parameter reaches the transport on
+// both sides: a peer advertising 5 counts its ACK Delay in units of 32
+// microseconds, not the default 8.
+@(test)
+h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.peer_ack_delay_ms = 25
+	c.peer_ack_delay_exponent = 3
+	c.odcid_len = copy(c.odcid[:], "original")
+	c.dcid_len = copy(c.dcid[:], "serverid")
+	parameters: [512]u8
+	n := live_transport_parameters(parameters[:], c.odcid[:c.odcid_len], c.dcid[:c.dcid_len])
+	live_put_param_int(parameters[:], &n, 0x0a, 5)
+	testing.expect(t, client_check_peer_params(c, parameters[:n]) && !c.dead)
+	testing.expect_value(t, c.peer_ack_delay_exponent, 5)
+	c.transport.initialized = true
+	testing.expect(t, client_timing_adopt(c))
+	testing.expect_value(t, c.transport.model.peer_ack_delay_exponent, 5)
+	testing.expect_value(t, quic.ack_delay_ms(1000, c.transport.model.peer_ack_delay_exponent), i64(32))
+
+	s := new(Live)
+	defer free(s)
+	s.peer_ack_delay_ms = 25
+	s.peer_ack_delay_exponent = 3
+	client_parameters: [512]u8
+	m := client_transport_parameters(client_parameters[:], []u8{1, 2})
+	live_parse_params(s, client_parameters[:m])
+	testing.expect_value(t, s.peer_ack_delay_exponent, 3)
+	live_put_param_int(client_parameters[:], &m, 0x0a, 5)
+	live_parse_params(s, client_parameters[:m])
+	testing.expect_value(t, s.peer_ack_delay_exponent, 5)
+	s.transport.initialized = true
+	testing.expect(t, live_timing_adopt(s))
+	testing.expect_value(t, s.transport.model.peer_ack_delay_exponent, 5)
+}
+
+@(test)
+h3_reset_key_retention_must_cover_retry_token_lifetime :: proc(t: ^testing.T) {
+	key: [32]u8
+	crypto.rand_bytes(key[:])
+	secrets: quic.Reset_Secrets
+	retry: quic.Retry_Tokens
+	assert(quic.reset_secrets_init(&secrets, key[:], 1, {retention_ms = 1000}, reset_wall_now()) == .None)
+	defer quic.reset_secrets_destroy(&secrets)
+	assert(quic.retry_tokens_init(&retry, key[:], 1, 30, time.to_unix_seconds(time.now())) == .None)
+	defer quic.retry_tokens_destroy(&retry)
+	testing.expect(t, !reset_config_valid(&secrets, &retry))
+	testing.expect(t, reset_config_valid(&secrets, nil))
+	testing.expect(t, reset_config_valid(nil, &retry))
+}

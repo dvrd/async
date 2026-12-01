@@ -34,7 +34,6 @@ import "core:time"
 import "budget"
 import http_api "http"
 import owned_api "owned"
-import signal_api "signal"
 
 // The protocols the server and the client speak.
 Protocol :: enum {
@@ -45,6 +44,9 @@ Protocol :: enum {
 
 // The listen(2) backlog when Server_Config.backlog is zero.
 SERVER_DEFAULT_BACKLOG :: 128
+
+// Concurrent TLS handshakes when Server_Config.max_handshakes is zero.
+SERVER_DEFAULT_HANDSHAKES :: 128
 
 // Settings of a Server. Zero values select the defaults named.
 Server_Config :: struct {
@@ -76,6 +78,20 @@ Server_Config :: struct {
 	// balancer sees one address for every client. max_connections still
 	// bounds them all.
 	max_connections_per_address: int,
+	// TLS handshakes in progress. One more TCP connection is closed as soon as
+	// it is accepted, and a new HTTP/3 Initial is refused. Zero is
+	// SERVER_DEFAULT_HANDSHAKES. Negative turns the cap off. Cleartext is not
+	// counted: it has no handshake. An established connection does not hold a
+	// slot. HTTP/3's own table still bounds it.
+	max_handshakes:      int,
+	// Bytes the server may hold. The count is the uncharged gauge (TLS, Stream
+	// staging, an unmanaged HTTP/2 connection, HTTP/3) plus the root scope's
+	// used bytes when scope is managed; a managed connection's buffers are in
+	// that scope and are not counted again. Zero is off. Negative is
+	// .Invalid_Config. At 95% idle TCP connections are shed. At 98% a new TCP
+	// socket is closed and a new HTTP/3 Initial is refused. A request in
+	// progress is left to finish, and so is a handshake already under way.
+	memory_limit:        i64,
 	// The server's budget scope, the parent of every TCP connection's, and the
 	// limits of the child each connection opens under it (zero limits: the
 	// connection charges scope; docs/configs.md section 2). The HTTP/3
@@ -88,11 +104,14 @@ Server_Config :: struct {
 	// http2.connection_limits come from scope and connection_limits, and
 	// http3.endpoint from endpoint.address and quic_port. Derived defaults: a
 	// zero http1.allocator, http2.allocator or http3.allocator is allocator,
-	// and a nil http3.credentials is tls.store.
+	// http3.certificates and http3.get_certificate, both nil, are tls's
+	// (with tls.get_certificate_user), a nil http3.client_auth is
+	// tls.client_auth, and a nil http3.tickets is tls.tickets (resumption;
+	// HTTP/3 early data also needs http3.early).
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
 	http3:             H3_Listener_Config,
-	// Accept websockets (server_websocket_accept) over HTTP/2 and HTTP/3 too:
+	// Accept websockets (ws_accept) over HTTP/2 and HTTP/3 too:
 	// sets http2.enable_connect_protocol and http3.enable_connect_protocol
 	// (each stays set when the caller set it), so the server advertises
 	// extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1 upgrades need nothing.
@@ -123,7 +142,7 @@ Server_Request :: struct {
 	// HTTP/1.1: why a reset request ended (request_failure).
 	_reason:   Error,
 	_exchange: ^Exchange_Body,
-	// HTTP/1.1: the session server_websocket_accept answered with a 101; the
+	// HTTP/1.1: the session ws_accept answered with a 101; the
 	// connection binds it once the 101 is out.
 	_ws:       ^WS_Session,
 	// The answer the server owns: a refused websocket request's, or
@@ -135,6 +154,9 @@ Server_Request :: struct {
 	// The handler returned .Done after an answer the server owns: it is not
 	// called again, and the server holds the request until it closes.
 	_finished: bool,
+	// HTTP/1.1 and HTTP/2: the connection's client certificate, read when
+	// the record was made (request_peer).
+	_peer:     Peer_Identity,
 }
 
 // The answer side of a request: the same record as its Server_Request.
@@ -180,6 +202,14 @@ Server :: struct {
 	_mutex:       sync.Mutex,
 	_connections: [dynamic]^Server_Connection,
 	_max:         int,
+	// TLS handshakes reserved at accept and released when the handshake
+	// finishes, fails, or the connection retires first. HTTP/3's unfinished
+	// handshakes share it. Under _mutex.
+	_handshakes:  int,
+	// Uncharged bytes. Atomic. Connections and the HTTP/3 listener add to it.
+	_gauge:       Load_Gauge,
+	// The HTTP/3 listener's counting allocator. A connection keeps its own.
+	_load:        Load_Source,
 	_accepted:    bool,
 	_retry:       Deadline,
 	// server_shutdown, from any thread: the deadline, then the flag.
@@ -192,24 +222,20 @@ Server :: struct {
 	_stragglers:  bool,
 	_cancelled:   bool,
 	// Why the server stopped serving on its own (server_failure).
-	_failure:     Server_Failure,
+	_failure:     Error,
+	// Last, so the release zeroes the record before it and leaves the gate
+	// closed for a call still on its way in (any_thread_zero).
+	_gate:        Any_Thread_Gate,
 }
 
-// Why a server stopped serving on its own (docs/errors.md, section 2): the
-// listener's fatal accept error, or the HTTP/3 listener's failure. One
-// connection's failure is never the server's.
-Server_Failure :: struct {
-	error: Error,
-	// The HTTP/3 listener's failure, when it ended the HTTP/3 side.
-	h3:    H3_Failure,
-}
-
-// Why the server stopped serving on its own: zero while it serves, after a
-// shutdown or cancel too; valid until server_destroy. On the server's task, or
-// on no task (on_done).
-server_failure :: proc(s: ^Server) -> Server_Failure {
+// Why the server stopped serving on its own (docs/errors.md, section 2): the
+// listener's fatal accept error, or the HTTP/3 listener's failure
+// (h3_listener_failure), whichever came first. One connection's failure is
+// never the server's. nil while it serves, after a shutdown or cancel too;
+// valid until server_destroy. On the server's task, or on no task (on_done).
+server_failure :: proc(s: ^Server) -> Error {
 	if !server_valid(s) {
-		return {}
+		return nil
 	}
 
 	return s._failure
@@ -218,7 +244,7 @@ server_failure :: proc(s: ^Server) -> Server_Failure {
 // A request over each protocol: the facade and its request.
 @(private)
 Server_H1 :: struct {
-	connection: ^H1_Server_Connection,
+	connection: ^H1_Server,
 	request:    ^H1_Request,
 }
 @(private)
@@ -241,12 +267,17 @@ Server_Connection :: struct {
 	socket:   Socket,
 	stream:   Stream,
 	phase:    Server_Connection_Phase,
-	h1:       H1_Server_Connection,
+	h1:       H1_Server,
 	h2:       H2_Server,
 	// The facade serving the connection, then serving: set once it began.
 	protocol: Protocol,
 	// The peer's address (max_connections_per_address), when it was read.
 	peer:     net.Address,
+	// This connection holds one of the server's handshake slots.
+	handshake: bool,
+	// Counts the stream's and, when the scope is unmanaged, the HTTP/2
+	// facade's allocations. Points at the server's gauge.
+	_load:     Load_Source,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -304,18 +335,18 @@ Server_Accept_Action :: enum {
 // server_destroy(s). On error nothing was kept.
 server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Handler, user: rawptr) -> Error {
 	if s == nil || task == nil || task.runtime == nil || handler == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if s._self != nil {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	if !is_current_task(task) {
-		return {kind = .Wrong_Task}
+		return .Wrong_Task
 	}
 	r := task.runtime
 	settings, valid := server_config_resolve(r, config)
 	if !valid {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 
 	s^ = {
@@ -331,43 +362,60 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
 	s._connections = make([dynamic]^Server_Connection, settings.allocator)
 	created: bool
-	s._signal, created = signal_api.create(r, task)
+	s._signal, created = signal_create(r, task)
 	if !created {
 		delete(s._connections)
 		s^ = {}
-		// signal_api.create's arguments are valid here: what is left is its
+		// signal_create's arguments are valid here: what is left is its
 		// allocation.
-		return {kind = .Allocation_Failed, allocation_cause = .Out_Of_Memory}
+		return mem.Allocator_Error.Out_Of_Memory
 	}
 	s._self = s
 
 	if s._tcp {
 		backlog := settings.backlog
 		listener, error := listen(r, task, settings.endpoint, backlog)
-		if error.kind == .None {
+		if error == nil {
 			endpoint, bound := bound_endpoint(listener)
-			if bound.kind != .None {
+			if bound != nil {
 				_ = close(listener)
 				error = bound
 			} else {
 				s._listener, s._listening, s._port = listener, true, endpoint.port
 			}
 		}
-		if error.kind != .None {
+		if error != nil {
 			server_release(s)
-			return error
+			return error_from_runtime(error)
 		}
 	}
 	if .H3 in settings.protocols {
 		h3 := settings.http3
 		h3.endpoint = {settings.endpoint.address, settings.quic_port}
-		if h3.credentials == nil {
-			h3.credentials = settings.tls.?.store
+		if h3.certificates == nil && h3.get_certificate == nil {
+			h3.certificates = settings.tls.?.certificates
+			h3.get_certificate = settings.tls.?.get_certificate
+			h3.get_certificate_user = settings.tls.?.get_certificate_user
+		}
+		if h3.client_auth == nil {
+			// A server that asks TCP clients for a certificate asks HTTP/3
+			// clients too, unless http3.client_auth says otherwise.
+			h3.client_auth = settings.tls.?.client_auth
+		}
+		if h3.tickets == nil {
+			// Resumption only: early data needs http3.early as well.
+			h3.tickets = settings.tls.?.tickets
 		}
 		if h3.allocator.procedure == nil {
 			h3.allocator = settings.allocator
 		}
-		if error := h3_listener_begin(&s._h3, task, h3, server_h3_handler, s); error.kind != .None {
+		// HTTP/3 has no scope, so every block the listener allocates is uncharged.
+		s._load = {gauge = &s._gauge, backing = h3.allocator}
+		h3.allocator = load_allocator(&s._load)
+		h3.handshake_admit = server_h3_handshake_admit
+		h3.handshake_release = server_h3_handshake_release
+		h3.handshake_user = s
+		if error := h3_listener_begin(&s._h3, task, h3, server_h3_handler, s); error != nil {
 			server_release(s)
 			return error
 		}
@@ -401,11 +449,8 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 	}
 	if s._h3_on {
 		if step := h3_listener_resume(&s._h3); step == .Done {
-			if failure := h3_listener_failure(&s._h3); failure.error.kind != .None {
-				s._failure.h3 = failure
-				if s._failure.error.kind == .None {
-					s._failure.error = failure.error
-				}
+			if failure := h3_listener_failure(&s._h3); failure != nil && s._failure == nil {
+				s._failure = failure
 			}
 			h3_listener_destroy(&s._h3)
 			s._h3_on = false
@@ -436,7 +481,7 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 		return .Done
 	}
 	if s._stop != {} && !s._stragglers {
-		if error := sleep_until_earlier(s._runtime, s._stop); error.kind == .None {
+		if error := sleep_until_earlier(s._runtime, s._stop); error == nil {
 			return .Yield
 		}
 	}
@@ -455,7 +500,11 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // the Close or at the session's close_timeout. server_resume then returns
 // .Done once everything finished.
 server_shutdown :: proc(s: ^Server, deadline: Deadline) {
-	if s == nil || s._self != s {
+	if s == nil || !any_thread_enter(&s._gate) {
+		return
+	}
+	defer any_thread_leave(&s._gate)
+	if s._self != s {
 		return
 	}
 	if !sync.atomic_load(&s._shutdown) {
@@ -463,7 +512,57 @@ server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 		sync.atomic_store(&s._stop_epoch, deadline.epoch)
 		sync.atomic_store(&s._shutdown, true)
 	}
-	_ = signal_api.wake(s._signal)
+	_ = signal_wake(s._signal)
+}
+
+// The guard of a record that a procedure may reach from another thread
+// (server_shutdown, h2_server_shutdown, h3_listener_wake and
+// h3_listener_shutdown, h1_server_shutdown, h1_server_stats and
+// h2_server_stats). Such a call enters before it
+// reads the record and leaves when it is done. The record's release closes the
+// gate and waits for the calls inside, then zeroes the record before the gate
+// (any_thread_zero): the wake signal is not freed under a call that already
+// read it, and a call that comes later finds the gate closed. Without it a
+// shutdown could set the flag, the task could see it, finish and be destroyed,
+// and the shutdown's wake then locked a freed signal.
+@(private)
+Any_Thread_Gate :: struct {
+	callers: int,
+	closed:  bool,
+}
+
+// True when the caller may read the record; it then calls any_thread_leave.
+@(private)
+any_thread_enter :: proc(g: ^Any_Thread_Gate) -> bool {
+	sync.atomic_add(&g.callers, 1)
+	if sync.atomic_load(&g.closed) {
+		sync.atomic_sub(&g.callers, 1)
+		return false
+	}
+
+	return true
+}
+
+@(private)
+any_thread_leave :: proc(g: ^Any_Thread_Gate) {
+	sync.atomic_sub(&g.callers, 1)
+}
+
+// Closes the gate and waits for the calls inside it. A call holds it for one
+// flag store and one wake, which detach would wait for anyway.
+@(private)
+any_thread_close :: proc(g: ^Any_Thread_Gate) {
+	sync.atomic_store(&g.closed, true)
+	for sync.atomic_load(&g.callers) > 0 {
+		sync.cpu_relax()
+	}
+}
+
+// Zeroes the record up to its gate, its last field, which stays closed: a
+// plain write over the gate would race a call counting itself in and out.
+@(private)
+any_thread_zero :: proc(record: rawptr, gate_offset: uintptr) {
+	mem.zero(record, int(gate_offset))
 }
 
 // The accept task's on_cancel: closes the listener and the HTTP/3 listener
@@ -654,6 +753,23 @@ request_content_length :: proc(r: ^Server_Request) -> i64 {
 	return -1
 }
 
+// The client certificate the TLS handshake of the request's connection
+// authenticated (Accept_TLS_Config.client_auth over TCP,
+// H3_Listener_Config.client_auth over HTTP/3): authenticated, and the SHA-256
+// of the leaf certificate. The zero value over cleartext, without client_auth,
+// and when the client sent no certificate. A request that arrived as HTTP/3
+// early data sees the identity the resumed session carried.
+request_peer :: proc(r: ^Server_Request) -> Peer_Identity {
+	if r == nil {
+		return {}
+	}
+	if via, h3 := r._via.(Server_H3); h3 {
+		return via.request.peer_identity
+	}
+
+	return r._peer
+}
+
 // The value of the first field named name, compared without case.
 request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 	for header in server_request_headers(r) {
@@ -667,7 +783,7 @@ request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 
 // The request's fields one at a time: iter starts at zero. HTTP/2 and HTTP/3
 // names are lowercase; HTTP/1.1 names are as received.
-request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (Http_Header, bool) {
+request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (HTTP_Header, bool) {
 	headers := server_request_headers(r)
 	if iter == nil || iter^ < 0 || iter^ >= len(headers) {
 		return {}, false
@@ -680,7 +796,7 @@ request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (Http_Header, bo
 
 // The request's trailer fields once they arrived; nil before, without any,
 // and for HTTP/1.1 (chunked trailers are not offered).
-request_trailers :: proc(r: ^Server_Request) -> []Http_Header {
+request_trailers :: proc(r: ^Server_Request) -> []HTTP_Header {
 	if r == nil {
 		return nil
 	}
@@ -697,13 +813,13 @@ request_trailers :: proc(r: ^Server_Request) -> []Http_Header {
 }
 
 // Reads request body bytes into buffer. .Pending: nothing yet (the handler
-// runs again when bytes arrive); .Peer_Closed: the body ended; .Closed: the
+// runs again when bytes arrive); .EOF: the body ended; .Handle_Closed: the
 // request closed; a reset request's reason otherwise (request_failure).
 // HTTP/3 delivers the body whole, so it never waits. A body the handler leaves
 // unread is dropped (HTTP/1.1 closes the connection after the response).
 request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	if r == nil {
-		return 0, {kind = .Not_Initialized}
+		return 0, .Not_Initialized
 	}
 	switch via in r._via {
 	case Server_H1:
@@ -717,7 +833,7 @@ request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 		return h3_request_read(via.listener, via.request.id, buffer)
 	}
 
-	return 0, {kind = .Not_Initialized}
+	return 0, .Not_Initialized
 }
 
 // Allocates the handler's per-request memory: HTTP/1.1's request scope,
@@ -759,7 +875,7 @@ request_closed :: proc(r: ^Server_Request) -> bool {
 }
 
 // Why the request was reset (request_reset): .Peer_Reset for the peer's
-// reset, .Timeout for a deadline, .Cancelled for a server cancel or a handler
+// reset, .Deadline_Exceeded for a deadline, .Host_Cancelled for a server cancel or a handler
 // that cancelled its response, the connection's Error when it ended under the
 // request, the websocket session's for an unclean close. Zero while the
 // request is open and after a clean end. On the request's task.
@@ -772,13 +888,13 @@ request_failure :: proc(r: ^Server_Request) -> Error {
 		return server_h1_closed(r)
 	case Server_H2:
 		st, error := h2_server_stream(via.server, via.request.id)
-		if error.kind != .None {
+		if error != nil {
 			return error
 		}
 		return h2_server_closed(st)
 	case Server_H3:
 		rec, error := h3_record_get(via.listener, via.request.id)
-		if error.kind != .None {
+		if error != nil {
 			return error
 		}
 		return h3_record_closed_error(rec)
@@ -787,14 +903,14 @@ request_failure :: proc(r: ^Server_Request) -> Error {
 	return {}
 }
 
-// An HTTP/1.1 request's end: its reason when it was reset, .Closed otherwise.
+// An HTTP/1.1 request's end: its reason when it was reset, .Handle_Closed otherwise.
 @(private)
 server_h1_closed :: proc(r: ^Server_Request) -> Error {
-	if r._reset && r._reason.kind != .None {
+	if r._reset && r._reason != nil {
 		return r._reason
 	}
 
-	return {kind = .Closed}
+	return .Handle_Closed
 }
 
 // The request ended without its response: a reset, a lost connection, a
@@ -824,7 +940,7 @@ request_reset :: proc(r: ^Server_Request) -> bool {
 // no such rule: .None, nothing changes.
 request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 	if r == nil {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	switch via in r._via {
 	case Server_H1:
@@ -838,7 +954,7 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 		return {}
 	}
 
-	return {kind = .Not_Initialized}
+	return .Not_Initialized
 }
 
 // Sets the minimum average rate this request's response must keep while the
@@ -854,7 +970,7 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 // response_send.
 response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 	if w == nil {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	r := &w._request
 	switch via in r._via {
@@ -869,29 +985,29 @@ response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 		return h3_response_min_rate(via.listener, via.request.id, rate)
 	}
 
-	return {kind = .Not_Initialized}
+	return .Not_Initialized
 }
 
 // A producer for work on another thread that answers this request: the
 // request's one Deferred, begun on the task that owns the request. Hand it to
-// the worker; its deferred_complete wakes that task, which calls the handler
+// the worker; its deferred_producer_complete wakes that task, which calls the handler
 // again, and the handler answers there. Release each producer with
 // deferred_producer_release. The Deferred ends with the request.
 request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 	if r == nil {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
 	switch via in r._via {
 	case Server_H1:
 		conn := r._owner
-		if error := task_check(&conn.task); error.kind != .None {
+		if error := task_check(&conn.task); error != nil {
 			return {}, error
 		}
 		if r._closed {
 			return {}, server_h1_closed(r)
 		}
 		if !conn.deferred_begun {
-			if begun := deferred_begin(&conn.deferred, conn.server._runtime, &conn.task); begun.kind != .None {
+			if begun := deferred_begin(&conn.deferred, conn.server._runtime, &conn.task); begun != nil {
 				return {}, begun
 			}
 			conn.deferred_begun = true
@@ -903,7 +1019,7 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 		return h3_request_defer(via.listener, via.request.id)
 	}
 
-	return {}, {kind = .Not_Initialized}
+	return {}, .Not_Initialized
 }
 
 // Initialises x for the answer to the request: .HEAD for a HEAD request,
@@ -913,31 +1029,35 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 // for an x already initialised, .Capacity when the request's budget refuses,
 // .Allocation_Failed with its cause.
 response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error {
-	if w == nil || x == nil {
-		return {kind = .Invalid_Config}
+	if w == nil {
+		return .Not_Initialized
+	}
+	if x == nil {
+		return General_Error.Invalid_Config
 	}
 	r := &w._request
-	method := Http_Method.HEAD if request_method(r) == "HEAD" else .GET
+	method := HTTP_Method.HEAD if request_method(r) == "HEAD" else .GET
 
 	return server_exchange_error(exchange_init(x, method, config, request_allocator(r)))
 }
 
-// An exchange capsule's Error as the runtime's (docs/errors.md, section 3).
+// An exchange_* error as the facade's (docs/errors.md, section 3): a budget's
+// refusal is .Capacity, a head the HTTP rules refuse .Invalid_Config; the
+// rest (.Wrong_Phase, an allocator's error) as it is.
 @(private)
-server_exchange_error :: proc(error: Exchange_Error) -> Error {
-	#partial switch error.kind {
-	case .None:
-		return {}
-	case .Invalid_State:
-		return {kind = .Wrong_Phase}
-	case .Allocation_Failed:
-		cause := error.allocation if error.allocation != nil else .Out_Of_Memory
-		return {kind = .Allocation_Failed, allocation_cause = cause}
-	case .Budget_Rejected:
-		return {kind = .Capacity}
+server_exchange_error :: proc(error: Error) -> Error {
+	#partial switch cause in error {
+	case Budget_Scope_Error:
+		#partial switch cause {
+		case .Invalid_Config, .Invalid_Handle, .Foreign_Root:
+			return General_Error.Invalid_Config
+		}
+		return .Capacity
+	case HTTP_Error:
+		return General_Error.Invalid_Config
 	}
 
-	return {kind = .Invalid_Config}
+	return error
 }
 
 // Answers the request with x, whose head is committed (exchange_respond) and
@@ -945,8 +1065,11 @@ server_exchange_error :: proc(error: Exchange_Error) -> Error {
 // h3_respond. x stays the handler's: keep it alive until request_closed, then
 // destroy it (exchange_destroy) before returning .Done.
 response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
-	if w == nil || x == nil {
-		return {kind = .Invalid_Config}
+	if w == nil {
+		return .Not_Initialized
+	}
+	if x == nil {
+		return General_Error.Invalid_Config
 	}
 	r := &w._request
 	switch via in r._via {
@@ -954,7 +1077,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 		if r._closed {
 			return server_h1_closed(r)
 		}
-		if error := h1_respond(via.connection, x); error.kind != .None {
+		if error := h1_respond(via.connection, x); error != nil {
 			return error
 		}
 		r._exchange = x
@@ -962,15 +1085,15 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 		return {}
 	case Server_H2:
 		error := h2_respond(via.server, via.request.id, x)
-		r._answered = r._answered || error.kind == .None
+		r._answered = r._answered || error == nil
 		return error
 	case Server_H3:
 		error := h3_respond(via.listener, via.request.id, x)
-		r._answered = r._answered || error.kind == .None
+		r._answered = r._answered || error == nil
 		return error
 	}
 
-	return {kind = .Not_Initialized}
+	return .Not_Initialized
 }
 
 // Answers the request with status, headers and body in one call. The body is
@@ -980,23 +1103,23 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // called again. A HEAD request, and a status without a body (304), get the
 // head with content-length len(body) and no body. On error nothing was
 // answered: .Wrong_Phase when the request was already answered
-// (response_send, a websocket refusal or response_bytes before), .Closed or
+// (response_send, a websocket refusal or response_bytes before), .Handle_Closed or
 // the reset's reason (request_failure) when it closed, .Capacity when the
 // budget refuses the copy, .Allocation_Failed with its cause, .Invalid_Config
 // for a head the exchange refuses (a body on a 204, an invalid field).
-response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []Http_Header = nil) -> Error {
+response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error {
 	if w == nil {
-		return {kind = .Invalid_Config}
+		return .Not_Initialized
 	}
 	r := &w._request
 	if r._via == nil {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if r._owned || r._answered || r._exchange != nil {
-		return {kind = .Wrong_Phase}
+		return .Wrong_Phase
 	}
 	if request_closed(r) {
-		return request_failure(r) if request_reset(r) else Error{kind = .Closed}
+		return request_failure(r) if request_reset(r) else .Handle_Closed
 	}
 	config: Exchange_Config
 	if len(body) > 0 {
@@ -1006,14 +1129,14 @@ response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []
 		config.max_body_bytes = i64(len(body))
 	}
 	x := &r._answer
-	if error := response_exchange_init(w, x, config); error.kind != .None {
+	if error := response_exchange_init(w, x, config); error != nil {
 		return error
 	}
-	if error := server_answer_fill(r, x, status, body, headers); error.kind != .None {
+	if error := server_answer_fill(r, x, status, body, headers); error != nil {
 		exchange_destroy(x)
 		return error
 	}
-	if error := response_send(w, x); error.kind != .None {
+	if error := response_send(w, x); error != nil {
 		exchange_destroy(x)
 		return error
 	}
@@ -1023,32 +1146,32 @@ response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []
 }
 
 // response_bytes with a string body.
-response_text :: proc(w: ^Server_Response, status: int, text: string, headers: []Http_Header = nil) -> Error {
+response_text :: proc(w: ^Server_Response, status: int, text: string, headers: []HTTP_Header = nil) -> Error {
 	return response_bytes(w, status, transmute([]u8)text, headers)
 }
 
 // Commits the head of response_bytes' answer, submits its body copy and
 // finishes it.
 @(private)
-server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []Http_Header) -> Error {
-	head := Http_Response_Head {
+server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []HTTP_Header) -> Error {
+	head := HTTP_Response_Head {
 		status         = status,
 		headers        = headers,
 		content_length = i64(len(body)),
 	}
-	if error := exchange_respond(x, head); error.kind != .None {
+	if error := exchange_respond(x, head); error != nil {
 		return server_exchange_error(error)
 	}
 	method := "HEAD" if request_method(r) == "HEAD" else "GET"
 	if len(body) > 0 && http_api.response_body_allowed(status, method) {
 		allocator := request_allocator(r)
 		storage, allocation := budget.allocate_pinned(allocator, len(body))
-		if allocation.kind != .None {
+		if allocation != nil {
 			return budget_allocator_failure(allocation)
 		}
 		copy(storage, body)
 		chunk, taken := owned_api.take_slice(&storage, allocator)
-		if taken.kind != .None {
+		if taken != nil {
 			// take_slice refuses only what allocate_pinned never returns.
 			mem.free_bytes(storage, allocator)
 			return internal_fault()
@@ -1056,12 +1179,12 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 		if submitted := exchange_submit(x, &chunk); submitted != .Accepted {
 			owned_api.destroy(&chunk)
 			if submitted == .Budget_Rejected {
-				return {kind = .Capacity}
+				return .Capacity
 			}
 			return internal_fault()
 		}
 	}
-	if error := exchange_finish(x); error.kind != .None {
+	if error := exchange_finish(x); error != nil {
 		return server_exchange_error(error)
 	}
 
@@ -1069,20 +1192,20 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 }
 
 // Sets the response trailers (copied), before the exchange reaches
-// Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported otherwise.
-response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error {
+// Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported_Operation otherwise.
+response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error {
 	if w == nil {
-		return {kind = .Invalid_Config}
+		return .Not_Initialized
 	}
 	r := &w._request
 	if via, h2 := r._via.(Server_H2); h2 {
 		return h2_respond_trailers(via.server, via.request.id, trailers)
 	}
 	if r._via == nil {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 
-	return {kind = .Unsupported}
+	return .Unsupported_Operation
 }
 
 // Answers a websocket request with a session: an HTTP/1.1 upgrade (101), or
@@ -1097,37 +1220,37 @@ response_trailers :: proc(w: ^Server_Response, trailers: []Http_Header) -> Error
 // reset), the handler calls ws_session_destroy(out) and returns .Done. out
 // must stay where it is until then.
 //
-// .Refused: the handshake or the policy refused the request, and the server
+// .Policy_Refused: the handshake or the policy refused the request, and the server
 // answered it (400, 403 or 426 with its headers); out is not initialised, and
 // the server owns the answer, as with response_bytes: the handler may return
 // .Done at once.
 // .Pending (HTTP/2): the tunnel's head could not be queued yet; call again
 // from the handler's next run.
-server_websocket_accept :: proc(
+ws_accept :: proc(
 	r: ^Server_Request,
 	w: ^Server_Response,
 	policy: WS_Accept_Policy,
 	out: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> Error {
 	if r == nil || w == nil || out == nil || r != &w._request {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if _, h1 := r._via.(Server_H1); h1 && r._owner != nil {
 		// Checked before the handshake builds a session.
-		if error := task_check(&r._owner.task); error.kind != .None {
+		if error := task_check(&r._owner.task); error != nil {
 			return error
 		}
 	}
 	if request_closed(r) {
-		return request_failure(r) if request_reset(r) else Error{kind = .Closed}
+		return request_failure(r) if request_reset(r) else .Handle_Closed
 	}
 	refusal: WS_Refusal
 	error: Error
 	switch via in r._via {
 	case Server_H1:
 		refusal, error = ws_accept_h1(via.connection, via.request, policy, out, config)
-		if error.kind == .None && refusal.status == 0 {
+		if error == nil && refusal.status == 0 {
 			r._ws = out
 		}
 	case Server_H2:
@@ -1135,16 +1258,16 @@ server_websocket_accept :: proc(
 	case Server_H3:
 		refusal, error = ws_accept_h3(via.listener, via.request, policy, out, config)
 	case:
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error.kind != .None || refusal.status == 0 {
+	if error != nil || refusal.status == 0 {
 		return error
 	}
-	if answered := server_ws_refuse(w, refusal); answered.kind != .None {
+	if answered := server_ws_refuse(w, refusal); answered != nil {
 		return answered
 	}
 
-	return {kind = .Refused}
+	return .Policy_Refused
 }
 
 // Sends a websocket refusal as the request's answer, from the record's own
@@ -1154,16 +1277,16 @@ server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 	refusal := answer
 	r := &w._request
 	x := &r._answer
-	if initialised := response_exchange_init(w, x); initialised.kind != .None {
+	if initialised := response_exchange_init(w, x); initialised != nil {
 		return initialised
 	}
 	r._owned = true
-	head := Http_Response_Head {
+	head := HTTP_Response_Head {
 		status         = refusal.status,
 		headers        = refusal.headers[:refusal.header_count],
 		content_length = 0,
 	}
-	if exchange_respond(x, head).kind != .None || exchange_finish(x).kind != .None {
+	if exchange_respond(x, head) != nil || exchange_finish(x) != nil {
 		// The refusal head is the server's own: a fault, not the caller's.
 		return internal_fault()
 	}
@@ -1189,6 +1312,9 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if result.backlog == 0 {
 		result.backlog = SERVER_DEFAULT_BACKLOG
 	}
+	if result.max_handshakes == 0 {
+		result.max_handshakes = SERVER_DEFAULT_HANDSHAKES
+	}
 	if result.max_connections == 0 && r != nil {
 		result.max_connections = capacity(r).tasks
 	}
@@ -1199,7 +1325,10 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if .H3 in result.protocols && !secure {
 		return result, false
 	}
-	if secure && result.tls.?.store == nil {
+	if secure && len(result.tls.?.certificates) == 0 && result.tls.?.get_certificate == nil {
+		return result, false
+	}
+	if result.memory_limit < 0 {
 		return result, false
 	}
 	if result.backlog < 0 || result.backlog >= int(max(i32)) || result.max_connections < 0 || result.max_connections_per_address < 0 {
@@ -1217,7 +1346,11 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	   config.http3.endpoint.port != 0 {
 		return result, false
 	}
-	if tls, configured := config.tls.?; configured && (tls.alpn != nil || tls.require_alpn) {
+	if tls, configured := config.tls.?; configured && (tls.next_protos != nil || tls.require_alpn) {
+		return result, false
+	}
+	// The server fills these so HTTP/3 shares the handshake cap and the memory limit.
+	if config.http3.handshake_admit != nil || config.http3.handshake_release != nil || config.http3.handshake_user != nil {
 		return result, false
 	}
 	if result.websocket {
@@ -1271,10 +1404,10 @@ server_choose :: proc(protocols: bit_set[Protocol], secure: bool, negotiated: st
 // listener is not a stream socket, which cannot be true once it accepted one.
 @(private)
 server_accept_action :: proc(error: Error, accepted: bool) -> Server_Accept_Action {
-	if error.kind != .Network_Error {
+	if !is_network_error(error) {
 		return .Fatal
 	}
-	cause, _ := error.network_cause.(net.Accept_Error)
+	cause, _ := error.(net.Accept_Error)
 
 	#partial switch cause {
 	case .Invalid_Argument, .Not_Listening:
@@ -1293,7 +1426,7 @@ server_accept_action :: proc(error: Error, accepted: bool) -> Server_Accept_Acti
 server_accept :: proc(s: ^Server) -> Resume_Result {
 	if s._retry != {} {
 		if !deadline_expired(s._runtime, s._retry) {
-			if sleep_until_earlier(s._runtime, s._retry).kind == .Pending {
+			if sleep_until_earlier(s._runtime, s._retry) == .Pending {
 				return .Waiting
 			}
 		}
@@ -1302,30 +1435,30 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 
 	for _ in 0 ..< SERVER_ACCEPT_BATCH {
 		socket, error := accept(s._listener)
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			s._accepted = true
 			server_admit(s, socket)
 			continue
 		case .Pending:
 			return .Waiting
-		case .Cancelled, .Closed:
+		case .Host_Cancelled, .Handle_Closed:
 			s._listening = false
 			return .Yield
 		}
-		switch server_accept_action(error, s._accepted) {
+		switch server_accept_action(error_from_runtime(error), s._accepted) {
 		case .Fatal:
 			_ = close(s._listener)
 			s._listening = false
-			if s._failure.error.kind == .None {
-				s._failure.error = error
+			if s._failure == nil {
+				s._failure = error_from_runtime(error)
 			}
 			return .Yield
 		case .Retry:
 			continue
 		case .Backoff:
 			s._retry = deadline_after(s._runtime, SERVER_ACCEPT_RETRY)
-			if sleep_until_earlier(s._runtime, s._retry).kind == .Pending {
+			if sleep_until_earlier(s._runtime, s._retry) == .Pending {
 				return .Waiting
 			}
 			return .Yield
@@ -1335,9 +1468,163 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 	return .Yield
 }
 
+// What an accepted TCP socket asks for as its send buffer, before adopt.
+// Linux doubles the value (socket(7)) and reports the socket writable only
+// once about a third of that buffer has drained, and it locks the size so
+// autotune cannot grow it. 512 KiB becomes about 1 MiB, and that third is
+// about 350 KiB: a peer reading 110 KiB/s is writable again inside the
+// default 5 s HTTP/1.1 write stall. A peer slower than about 70 KiB/s can
+// still sit past it. A failed request leaves the system's buffer.
+@(private)
+SERVER_SEND_BUFFER :: 512 * 1024
+
+// Caps the send buffer of a socket the server is about to serve. Failure is
+// not fatal: the connection is still served on the system's buffer.
+@(private)
+server_limit_send_buffer :: proc(socket: net.TCP_Socket) {
+	_ = net.set_option(socket, .Send_Buffer_Size, SERVER_SEND_BUFFER)
+}
+
+// Fractions of memory_limit. Envoy's overload lines, fixed so a host does not
+// gain two more knobs. A limit under 100 bytes rounds a line to zero, and any
+// held byte is then past it; a host sets a real ceiling.
+@(private)
+SERVER_LOAD_SHED :: 95
+@(private)
+SERVER_LOAD_STOP :: 98
+
+@(private)
+server_accounted_bytes :: proc(s: ^Server) -> i64 {
+	n := sync.atomic_load(&s._gauge.bytes)
+	if budget.managed(s._config.scope) {
+		view, error := budget.snapshot(s._config.scope)
+		if error == .None {
+			n += i64(view.used.bytes)
+		}
+	}
+
+	return n
+}
+
+@(private)
+server_load_reached :: proc(used, limit: i64, percent: int) -> bool {
+	if limit <= 0 || used <= 0 {
+		return false
+	}
+
+	return used >= limit / 100 * i64(percent)
+}
+
+// Idle: an HTTP/1.1 connection waiting for a request head with nothing
+// buffered, or an HTTP/2 connection with no stream. A handshake, a websocket
+// and a request in progress are left alone.
+@(private)
+server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
+	switch conn.phase {
+	case .Serve_H1:
+		h := &conn.h1
+		return h._self == h && h._phase == .Head && !conn.active && h._used == 0 && !sync.atomic_load(&h._shutdown)
+	case .Serve_H2:
+		h := &conn.h2
+		return h._self == h && !sync.atomic_load(&h._shutdown) && !h2_server_any_request(h)
+	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
+	}
+
+	return false
+}
+
+@(private)
+server_connection_shed :: proc(conn: ^Server_Connection) {
+	switch conn.phase {
+	case .Serve_H1:
+		h1_server_shutdown(&conn.h1, {})
+	case .Serve_H2:
+		h2_server_shutdown(&conn.h2, {})
+	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
+	}
+}
+
+// Closes idle connections so their counted buffers die with them. Under the
+// server mutex, as server_drain tells connections to finish: shutdown only
+// enqueues the connection task.
+@(private)
+server_shed_idle :: proc(s: ^Server) {
+	sync.lock(&s._mutex)
+	for conn in s._connections {
+		if server_connection_idle(conn) {
+			server_connection_shed(conn)
+		}
+	}
+	sync.unlock(&s._mutex)
+}
+
+// True when this connection may be accepted. A limit of zero accepts and
+// sheds nothing. At the shed line, idle connections are asked to finish; at
+// the stop line the caller refuses the newcomer as well.
+@(private)
+server_load_admit :: proc(s: ^Server) -> bool {
+	limit := s._config.memory_limit
+	if limit <= 0 {
+		return true
+	}
+	used := server_accounted_bytes(s)
+	if server_load_reached(used, limit, SERVER_LOAD_SHED) {
+		server_shed_idle(s)
+	}
+
+	return !server_load_reached(used, limit, SERVER_LOAD_STOP)
+}
+
+// HTTP/3 calls this before it allocates a new connection. False refuses the
+// Initial. A true return reserved a handshake slot when the cap is on, which
+// server_h3_handshake_release gives back.
+@(private)
+server_h3_handshake_admit :: proc(user: rawptr) -> bool {
+	s := cast(^Server)user
+	if s == nil || !server_load_admit(s) {
+		return false
+	}
+	cap := s._config.max_handshakes
+	if cap < 0 {
+		return true
+	}
+	sync.lock(&s._mutex)
+	defer sync.unlock(&s._mutex)
+	if s._handshakes >= cap {
+		return false
+	}
+	s._handshakes += 1
+
+	return true
+}
+
+@(private)
+server_h3_handshake_release :: proc(user: rawptr) {
+	s := cast(^Server)user
+	if s == nil || s._config.max_handshakes < 0 {
+		return
+	}
+	sync.lock(&s._mutex)
+	s._handshakes -= 1
+	sync.unlock(&s._mutex)
+}
+
+// Gives back one handshake slot reserved at accept. Safe to call again.
+@(private)
+server_handshake_release :: proc(conn: ^Server_Connection) {
+	if conn == nil || !conn.handshake {
+		return
+	}
+	conn.handshake = false
+	s := conn.server
+	sync.lock(&s._mutex)
+	s._handshakes -= 1
+	sync.unlock(&s._mutex)
+}
+
 // Gives an accepted socket a connection task, or closes it when the server is
-// full, its peer's address has max_connections_per_address already, or the
-// task cannot be made.
+// full, its peer's address has max_connections_per_address already, its TLS
+// handshake would pass max_handshakes, or the task cannot be made.
 @(private)
 server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	per_address := s._config.max_connections_per_address
@@ -1352,6 +1639,15 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		}
 		peer = endpoint.address
 	}
+	// Before a handshake slot is reserved: shutting an idle connection down
+	// does not free its buffers until its task runs, so a server already at
+	// the stop line still refuses this socket.
+	if !server_load_admit(s) {
+		net.close(socket)
+		return
+	}
+	_, secure := s._config.tls.?
+	cap := s._config.max_handshakes
 	sync.lock(&s._mutex)
 	full := len(s._connections) >= s._max
 	if !full && peer != nil {
@@ -1363,6 +1659,17 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		}
 		full = same >= per_address
 	}
+	// Reserved before the connection exists, so two accepts cannot both pass
+	// the last slot. Released if the connection is never started.
+	handshake := false
+	if !full && secure && cap >= 0 {
+		if s._handshakes >= cap {
+			full = true
+		} else {
+			s._handshakes += 1
+			handshake = true
+		}
+	}
 	sync.unlock(&s._mutex)
 	if full {
 		net.close(socket)
@@ -1370,9 +1677,15 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	}
 	conn, allocation := new(Server_Connection, s._allocator)
 	if allocation != nil {
+		if handshake {
+			sync.lock(&s._mutex)
+			s._handshakes -= 1
+			sync.unlock(&s._mutex)
+		}
 		net.close(socket)
 		return
 	}
+	conn.handshake = handshake
 	conn.server = s
 	conn.peer = peer
 	conn.task = {
@@ -1381,24 +1694,28 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		on_cancel = server_connection_cancel,
 		on_done   = server_connection_done,
 	}
-	retained, ok := signal_api.retain(s._signal)
+	retained, ok := signal_retain(s._signal)
 	if !ok {
 		net.close(socket)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
 	conn.signal = retained
-	if register(s._runtime, &conn.task).kind != .None {
+	if register(s._runtime, &conn.task) != nil {
 		net.close(socket)
-		signal_api.release(&conn.signal)
+		signal_release(&conn.signal)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
+	server_limit_send_buffer(socket)
 	adopted, error := adopt(s._runtime, &conn.task, socket)
-	if error.kind != .None {
+	if error != nil {
 		// adopt closed the socket.
 		_ = unregister(s._runtime, &conn.task)
-		signal_api.release(&conn.signal)
+		signal_release(&conn.signal)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
@@ -1409,7 +1726,8 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	if appended != nil {
 		_ = close(adopted)
 		_ = unregister(s._runtime, &conn.task)
-		signal_api.release(&conn.signal)
+		signal_release(&conn.signal)
+		server_handshake_release(conn)
 		free(conn, s._allocator)
 		return
 	}
@@ -1456,6 +1774,7 @@ server_stopping :: proc(s: ^Server) -> bool {
 // Frees what server_begin made; the connections are gone by now.
 @(private)
 server_release :: proc(s: ^Server) {
+	any_thread_close(&s._gate)
 	if s._listening {
 		_ = close(s._listener)
 		s._listening = false
@@ -1465,11 +1784,11 @@ server_release :: proc(s: ^Server) {
 		s._h3_on = false
 	}
 	if s._signal != {} {
-		signal_api.detach(s._signal)
-		signal_api.release(&s._signal)
+		signal_detach(s._signal)
+		signal_release(&s._signal)
 	}
 	delete(s._connections)
-	s^ = {}
+	any_thread_zero(s, offset_of(Server, _gate))
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,10 +1818,15 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 	for {
 		switch conn.phase {
 		case .Begin:
+			conn._load = {gauge = &s._gauge, backing = s._allocator}
 			if options, secure := s._config.tls.?; secure {
-				options.alpn = s._alpn[:s._alpn_count]
+				options.next_protos = s._alpn[:s._alpn_count]
 				options.require_alpn = .HTTP1 not_in s._config.protocols
-				if error := accept_tls_begin(&conn.stream, &conn.task, conn.socket, options); error.kind != .None {
+				if options.stream.allocator.procedure != nil {
+					conn._load.backing = options.stream.allocator
+				}
+				options.stream.allocator = load_allocator(&conn._load)
+				if error := accept_tls_begin(&conn.stream, &conn.task, conn.socket, options); error != nil {
 					_ = close(conn.socket)
 					conn.phase = .Finished
 					return .Done
@@ -1510,26 +1834,30 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 				conn.phase = .Handshake
 				continue
 			}
-			if error := accept_tcp(&conn.stream, &conn.task, conn.socket, {allocator = s._allocator}); error.kind != .None {
+			if error := accept_tcp(&conn.stream, &conn.task, conn.socket, {allocator = load_allocator(&conn._load)}); error != nil {
 				_ = close(conn.socket)
 				conn.phase = .Finished
 				return .Done
 			}
 			conn.phase = .Choose
 		case .Handshake:
-			if error := stream_drive(&conn.stream); error.kind != .None {
+			if error := stream_drive(&conn.stream); error != nil {
+				server_handshake_release(conn)
 				conn.phase = .Abort
 				continue
 			}
 			error := accept_tls_finish(&conn.stream)
-			if error.kind == .Pending {
+			if error == .Pending {
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
-				if failed.kind == .None {
+				if failed == nil {
 					return result
 				}
 				error = failed
 			}
-			if error.kind != .None {
+			// The handshake is over, passed or not: the slot is for handshakes
+			// in progress, not for the connection that follows.
+			server_handshake_release(conn)
+			if error != nil {
 				conn.phase = .Abort
 				continue
 			}
@@ -1546,7 +1874,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 					continue
 				}
 			} else {
-				if h1_server_begin(&conn.h1, &conn.task, &conn.stream, s._config.http1, server_h1_handler, conn).kind != .None {
+				if h1_server_begin(&conn.h1, &conn.task, &conn.stream, s._config.http1, server_h1_handler, conn) != nil {
 					conn.phase = .Close
 					continue
 				}
@@ -1569,7 +1897,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 			if conn.active && conn.request._ws != nil {
 				if up, upgraded := h1_server_detach(&conn.h1); upgraded {
-					if ws_session_bind(conn.request._ws, up).kind == .None {
+					if ws_session_bind(conn.request._ws, up) == nil {
 						conn.phase = .Serve_WS
 						continue
 					}
@@ -1585,7 +1913,7 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			// drives it, and it ends as a clean close or at its close timeout.
 			if server_stopping(s) && !conn.going_away {
 				conn.going_away = true
-				_ = ws_close(conn.request._ws, 1001, "server shutdown")
+				_ = ws_session_close(conn.request._ws, 1001, "server shutdown")
 			}
 			// The session drives the Stream and closes it.
 			result := ws_session_resume(conn.request._ws)
@@ -1606,9 +1934,9 @@ server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 			// still comes, so the close does not reset the connection and
 			// cost the client the response.
 			error := stream_close(&conn.stream, conn.closing)
-			if error.kind == .Pending {
+			if error == .Pending {
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
-				if failed.kind == .None {
+				if failed == nil {
 					return result
 				}
 				// The close cannot be waited for: abort it.
@@ -1639,10 +1967,20 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 	config := s._config.http2
 	config.scope = s._config.scope
 	config.connection_limits = s._config.connection_limits
-	if config.allocator.procedure == nil {
-		config.allocator = s._allocator
+	backing := config.allocator
+	if backing.procedure == nil {
+		backing = s._allocator
 	}
-	if h2_server_begin(&conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn).kind != .None {
+	// A managed scope already counts these bytes in used.bytes. Counting them
+	// on the gauge as well would shed on one connection twice.
+	if budget.managed(s._config.scope) {
+		config.allocator = backing
+	} else {
+		conn._load.gauge = &s._gauge
+		conn._load.backing = backing
+		config.allocator = load_allocator(&conn._load)
+	}
+	if h2_server_begin(&conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
 		return false
 	}
 	conn.phase = .Serve_H2
@@ -1699,6 +2037,7 @@ server_connection_done :: proc(data: rawptr) {
 	stream_destroy(&conn.stream)
 	signal := conn.signal
 	allocator := s._allocator
+	server_handshake_release(conn)
 
 	sync.lock(&s._mutex)
 	for item, i in s._connections {
@@ -1710,8 +2049,8 @@ server_connection_done :: proc(data: rawptr) {
 	sync.unlock(&s._mutex)
 	// The server may be gone from here on: only locals.
 	free(conn, allocator)
-	_ = signal_api.wake(signal)
-	signal_api.release(&signal)
+	_ = signal_wake(signal)
+	signal_release(&signal)
 }
 
 // Arms the wait of a Stream that is handshaking or closing. A wait that cannot
@@ -1721,10 +2060,10 @@ server_connection_done :: proc(data: rawptr) {
 @(private)
 server_stream_wait :: proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Error) {
 	error := stream_wait(stream, false, false, {})
-	#partial switch error.kind {
+	switch error {
 	case .Pending:
 		return .Waiting, {}
-	case .None:
+	case nil:
 		return .Yield, {}
 	}
 
@@ -1739,7 +2078,7 @@ server_stream_wait :: proc(r: ^Runtime, stream: ^Stream) -> (Resume_Result, Erro
 // completed) and calls the handler once more. When the connection ends first,
 // the facade's last call (request.closed) closes and resets the record.
 @(private)
-server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result {
+server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)user
 	s := conn.server
 	rec := &conn.request
@@ -1753,6 +2092,7 @@ server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: 
 			_via    = Server_H1{c, request},
 			_server = s,
 			_owner  = conn,
+			_peer   = stream_peer(&conn.stream),
 		}
 	}
 	if !rec._closed && rec._exchange != nil {
@@ -1762,7 +2102,7 @@ server_h1_handler :: proc(c: ^H1_Server_Connection, request: ^H1_Request, user: 
 		case .Cancelled, .Failed:
 			// The handler cancelled or failed its own response.
 			rec._closed, rec._reset = true, true
-			rec._reason = {kind = .Cancelled}
+			rec._reason = .Host_Cancelled
 		}
 	}
 	result := server_call(s, rec)
@@ -1808,10 +2148,10 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 	s := conn.server
 	rec := &conn.request
 	rec._closed, rec._reset = true, true
-	if rec._reason.kind == .None {
+	if rec._reason == nil {
 		// The connection ended under the request: its Error, else a cancel.
-		ended := h1_server_failure(&conn.h1).error
-		rec._reason = ended if ended.kind != .None else Error{kind = .Cancelled}
+		ended := conn.h1._error
+		rec._reason = ended if ended != nil else .Host_Cancelled
 	}
 	_ = server_call(s, rec)
 	server_h1_end(conn)
@@ -1826,7 +2166,7 @@ server_ws_end :: proc(conn: ^Server_Connection) {
 	closing, _ := ws_session_closed(rec._ws)
 	rec._closed, rec._reset = true, !closing.clean
 	if !closing.clean {
-		rec._reason = ws_end_error(rec._ws)
+		rec._reason = ws_session_end_error(rec._ws)
 	}
 	_ = s._handler(rec, cast(^Server_Response)rec, s._user)
 	server_h1_end(conn)
@@ -1859,6 +2199,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 		made^ = {
 			_via    = Server_H2{h2, request},
 			_server = s,
+			_peer   = stream_peer(&conn.stream),
 		}
 		rec = made
 		request.user = rec
@@ -1901,7 +2242,7 @@ server_h3_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -
 }
 
 @(private)
-server_request_headers :: proc(r: ^Server_Request) -> []Http_Header {
+server_request_headers :: proc(r: ^Server_Request) -> []HTTP_Header {
 	if r == nil {
 		return nil
 	}

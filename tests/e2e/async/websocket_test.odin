@@ -5,7 +5,7 @@ package async_e2e
 // ws_dial_*), HTTP/2 extended CONNECT (ws_accept_h2, ws_connect_h2) and
 // HTTP/3 extended CONNECT (ws_accept_h3, ws_connect_h3), with text, binary,
 // fragmented messages, ping/pong and the close handshake; the independent
-// RFC 6455 peer program (tests/e2e/websocket/peer) and curl's ws:// client
+// RFC 6455 peer program (tests/integration/websocket/peer) and curl's ws:// client
 // against the facade server; a raw client whose first frame travels in the
 // same segment as its upgrade request (prefetched bytes); a version 8 request
 // refused with 426; and HTTP/2 and HTTP/3 server sessions whose idle timeout
@@ -25,7 +25,6 @@ import "core:testing"
 import "core:time"
 import async "shared:async"
 import http "shared:async/http"
-import exchange "shared:async/http/exchange"
 import hpack "shared:async/http/hpack"
 import http2 "shared:async/http/v2"
 import websocket "shared:async/websocket"
@@ -41,8 +40,8 @@ wse_big_byte :: proc(i: int) -> u8 {
 
 wse_runtime :: proc() -> ^async.Runtime {
 	r := new(async.Runtime, runtime.heap_allocator())
-	assert(async.init(r, {workers = 2, task_capacity = 24, io_capacity = 48}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 24, io_capacity = 48}) == nil)
+	assert(async.start(r) == nil)
 	return r
 }
 
@@ -102,7 +101,7 @@ wse_echo_events :: proc(seen: ^WSE_Seen) -> async.WS_Events {
 	return {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 			wse_record(cast(^WSE_Seen)user, message)
-			_ = async.ws_message_send(s, message.kind, message.payload)
+			_ = async.ws_session_message_send(s, message.kind, message.payload)
 		},
 		on_close = wse_on_close,
 		user = seen,
@@ -116,7 +115,7 @@ wse_client_events :: proc(seen: ^WSE_Seen) -> async.WS_Events {
 			seen := cast(^WSE_Seen)user
 			wse_record(seen, message)
 			if seen.close_after > 0 && len(seen.texts) + len(seen.binaries) == seen.close_after {
-				_ = async.ws_close(s, 1000, "done")
+				_ = async.ws_session_close(s, 1000, "done")
 			}
 		},
 		on_close = wse_on_close,
@@ -139,10 +138,10 @@ wse_send_script :: proc(s: ^async.WS_Session, size := WSE_BIG) -> bool {
 	for &c, i in big {
 		c = wse_big_byte(i)
 	}
-	ok := async.ws_message_send(s, .Text, transmute([]u8)string("hello")).kind == .None
-	ok = ok && async.ws_message_send(s, .Binary, []u8{1, 2, 3}).kind == .None
-	ok = ok && async.ws_message_send(s, .Binary, big).kind == .None
-	ok = ok && async.ws_ping(s, transmute([]u8)string("p1")).kind == .None
+	ok := async.ws_session_message_send(s, .Text, transmute([]u8)string("hello")) == nil
+	ok = ok && async.ws_session_message_send(s, .Binary, []u8{1, 2, 3}) == nil
+	ok = ok && async.ws_session_message_send(s, .Binary, big) == nil
+	ok = ok && async.ws_session_ping(s, transmute([]u8)string("p1")) == nil
 	return ok
 }
 
@@ -189,7 +188,7 @@ WSE_Site :: struct {
 	port:     int,
 	conns:    [WSE_MAX_CONNECTIONS]^WSE_Conn,
 	accepted: int,
-	config:   async.WS_Config,
+	config:   async.WS_Session_Config,
 	stopped:  sync.Sema,
 }
 
@@ -198,9 +197,9 @@ WSE_Conn :: struct {
 	task:     async.Task,
 	socket:   async.Socket,
 	stream:   async.Stream,
-	conn:     async.H1_Server_Connection,
+	conn:     async.H1_Server,
 	session:  async.WS_Session,
-	x:        exchange.Exchange,
+	x:        async.Exchange_Body,
 	step:     enum {
 		Begin,
 		Serve,
@@ -216,7 +215,7 @@ WSE_Conn :: struct {
 	finished: sync.Sema,
 }
 
-wse_site_start :: proc(t: ^testing.T, site: ^WSE_Site, r: ^async.Runtime, config: async.WS_Config) -> bool {
+wse_site_start :: proc(t: ^testing.T, site: ^WSE_Site, r: ^async.Runtime, config: async.WS_Session_Config) -> bool {
 	site.r = r
 	site.config = config
 	site.task = {
@@ -229,11 +228,11 @@ wse_site_start :: proc(t: ^testing.T, site: ^WSE_Site, r: ^async.Runtime, config
 			return .Done
 		},
 	}
-	if !testing.expect(t, async.register(r, &site.task).kind == .None) {
+	if !testing.expect(t, async.register(r, &site.task) == nil) {
 		return false
 	}
 	listener, error := async.listen(r, &site.task, {net.IP4_Loopback, 0})
-	if !testing.expectf(t, error.kind == .None, "listen: %v", error) {
+	if !testing.expectf(t, error == nil, "listen: %v", error) {
 		return false
 	}
 	site.listener = listener
@@ -246,7 +245,7 @@ wse_site_start :: proc(t: ^testing.T, site: ^WSE_Site, r: ^async.Runtime, config
 
 // Stops the listener and waits for every connection to finish.
 wse_site_stop :: proc(t: ^testing.T, site: ^WSE_Site) {
-	testing.expect_value(t, async.cancel(site.r, &site.task).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.cancel(site.r, &site.task), nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&site.stopped, 10 * time.Second))
 	for i in 0 ..< sync.atomic_load(&site.accepted) {
 		c := site.conns[i]
@@ -269,7 +268,7 @@ wse_site_resume :: proc(data: rawptr) -> async.Resume_Result {
 	site := cast(^WSE_Site)data
 	for {
 		socket, error := async.accept(site.listener)
-		if error.kind != .None {
+		if error != nil {
 			return .Waiting
 		}
 		index := sync.atomic_load(&site.accepted)
@@ -287,10 +286,10 @@ wse_site_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		site.conns[index] = c
 		sync.atomic_store(&site.accepted, index + 1)
-		assert(async.register(site.r, &c.task).kind == .None)
-		adopted: async.Error
+		assert(async.register(site.r, &c.task) == nil)
+		adopted: async.Runtime_Error
 		c.socket, adopted = async.adopt(site.r, &c.task, socket)
-		assert(adopted.kind == .None)
+		assert(adopted == nil)
 		async.wake(site.r, &c.task)
 	}
 }
@@ -314,7 +313,7 @@ wse_conn_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	_ = async.stream_drive(&c.stream)
 	if !async.stream_quiescent(&c.stream) {
 		c.step = .Quiesce
-		return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+		return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 	}
 	wse_conn_release(c)
 	return .Done
@@ -324,7 +323,7 @@ wse_conn_release :: proc(c: ^WSE_Conn) {
 	async.ws_session_destroy(&c.session)
 	async.h1_server_destroy(&c.conn)
 	async.stream_destroy(&c.stream)
-	exchange.destroy(&c.x)
+	async.exchange_destroy(&c.x)
 	c.step = .Finished
 }
 
@@ -333,12 +332,12 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 	for {
 		switch c.step {
 		case .Begin:
-			if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error.kind != .None {
+			if error := async.accept_tcp(&c.stream, &c.task, c.socket, {}); error != nil {
 				_ = async.close(c.socket)
 				c.step = .Finished
 				return .Done
 			}
-			if error := async.h1_server_begin(&c.conn, &c.task, &c.stream, {}, wse_handler, c); error.kind != .None {
+			if error := async.h1_server_begin(&c.conn, &c.task, &c.stream, {}, wse_handler, c); error != nil {
 				c.step = .Close
 				continue
 			}
@@ -356,14 +355,14 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			bound := async.ws_session_bind(&c.session, up)
 			// The session copied the prefetched bytes: the connection may go.
 			async.h1_server_destroy(&c.conn)
-			if bound.kind != .None {
+			if bound != nil {
 				async.ws_session_destroy(&c.session)
 				c.step = .Close
 				continue
 			}
 			if c.greet {
-				_ = async.ws_message_send(&c.session, .Text, transmute([]u8)string(WSE_GREETING))
-				_ = async.ws_close(&c.session, 1000, "greeted")
+				_ = async.ws_session_message_send(&c.session, .Text, transmute([]u8)string(WSE_GREETING))
+				_ = async.ws_session_close(&c.session, 1000, "greeted")
 			}
 			c.step = .Session
 		case .Session:
@@ -376,14 +375,14 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		case .Close:
 			error := async.stream_close(&c.stream, {})
-			if error.kind == .Pending {
-				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			if error == .Pending {
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 			}
 			c.step = .Quiesce
 		case .Quiesce:
 			_ = async.stream_drive(&c.stream)
 			if !async.stream_quiescent(&c.stream) {
-				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 			}
 			wse_conn_release(c)
 			return .Done
@@ -395,27 +394,27 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 // /greet sends a greeting and closes; any other path echoes. A refused
 // upgrade is answered with its status and fields.
-wse_handler :: proc(conn: ^async.H1_Server_Connection, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
+wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^WSE_Conn)user
 	c.greet = request.path == "/greet"
 	config := c.site.config
 	config.events = wse_echo_events(&c.seen)
 	refusal, error := async.ws_accept_h1(conn, request, WSE_POLICY, &c.session, config)
 	c.refusal = refusal
-	if error.kind == .None && refusal.status == 0 {
+	if error == nil && refusal.status == 0 {
 		c.accepted = true
 		return .Done
 	}
 	status := refusal.status if refusal.status != 0 else 500
-	assert(exchange.init(&c.x, .GET).kind == .None)
+	assert(async.exchange_init(&c.x, .GET) == nil)
 	head := http.Response_Head {
 		status         = status,
 		headers        = refusal.headers[:refusal.header_count],
 		content_length = 0,
 	}
-	assert(exchange.respond(&c.x, head).kind == .None)
-	assert(exchange.finish(&c.x).kind == .None)
-	assert(async.h1_respond(conn, &c.x).kind == .None)
+	assert(async.exchange_respond(&c.x, head) == nil)
+	assert(async.exchange_finish(&c.x) == nil)
+	assert(async.h1_respond(conn, &c.x) == nil)
 
 	return .Done
 }
@@ -463,32 +462,32 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 					},
 					session = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&c.seen)},
 				}
-				if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error.kind != .None {
+				if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error != nil {
 					c.error = error
 					c.step = .Finished
 					continue
 				}
 			}
 			error := async.ws_dial_finish(&c.dial, &c.session)
-			if error.kind == .Pending {
+			if error == .Pending {
 				wait := async.ws_dial_wait(&c.dial)
-				if wait.kind == .Pending {
+				if wait == .Pending {
 					return .Waiting
 				}
-				if wait.kind == .None {
+				if wait == nil {
 					return .Yield
 				}
 				error = wait
 			}
 			async.ws_dial_destroy(&c.dial)
-			if error.kind != .None {
+			if error != nil {
 				c.error = error
 				async.stream_abort(&c.stream)
 				c.step = .Abort
 				continue
 			}
 			if !wse_send_script(&c.session) {
-				c.error = {kind = .Invalid_Config}
+				c.error = async.General_Error.Invalid_Config
 			}
 			c.step = .Session
 		case .Session:
@@ -502,7 +501,7 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Abort:
 			_ = async.stream_drive(&c.stream)
 			if !async.stream_quiescent(&c.stream) {
-				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 			}
 			async.stream_destroy(&c.stream)
 			c.step = .Finished
@@ -535,11 +534,11 @@ wse_client_run :: proc(t: ^testing.T, c: ^WSE_Client, r: ^async.Runtime, port: i
 				async.stream_destroy(&c.stream)
 				return .Done
 			}
-			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 		},
 		on_done   = proc(data: rawptr) {sync.post(&(cast(^WSE_Client)data).finished)},
 	}
-	assert(async.spawn(r, &c.task).kind == .None)
+	assert(async.spawn(r, &c.task) == nil)
 	if !sync.sema_wait_with_timeout(&c.finished, 30 * time.Second) {
 		testing.expect(t, false, "the client finished in time")
 		async.cancel(r, &c.task)
@@ -565,7 +564,7 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	wse_client_run(t, c, r, site.port, "/echo")
 	wse_site_stop(t, site)
 
-	testing.expectf(t, c.error.kind == .None, "the client ran: %v", c.error)
+	testing.expectf(t, c.error == nil, "the client ran: %v", c.error)
 	testing.expect_value(t, site.accepted, 1)
 	if site.accepted == 1 {
 		server := &site.conns[0].seen
@@ -670,7 +669,7 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 
 // --- independent HTTP/1.1 clients ---
 
-// The independent peer program of tests/e2e/websocket (Core sockets and
+// The independent peer program of tests/integration/websocket (Core sockets and
 // crypto, no library code) sends "ping" and expects it echoed unmasked.
 @(test)
 ws_h1_independent_peer_against_facade_server :: proc(t: ^testing.T) {
@@ -715,7 +714,7 @@ wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 			command = {
 				compiler,
 				"build",
-				#directory + "/../websocket/peer",
+				#directory + "/../../integration/websocket/peer",
 				"-thread-count:1",
 				fmt.tprintf("-out:%s", binary),
 			},
@@ -782,7 +781,7 @@ WSE_H2_Server :: struct {
 	socket:  async.Socket,
 	stream:  async.Stream,
 	server:  async.H2_Server,
-	config:  async.WS_Config,
+	config:  async.WS_Session_Config,
 	begun:   bool,
 	serving: bool,
 	seen:    WSE_Seen,
@@ -796,7 +795,7 @@ WSE_H2_Server :: struct {
 
 WSE_H2_Request :: struct {
 	session:  async.WS_Session,
-	x:        exchange.Exchange,
+	x:        async.Exchange_Body,
 	accepted: bool,
 	refused:  bool,
 }
@@ -805,14 +804,14 @@ wse_h2_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	s := cast(^WSE_H2_Server)data
 	if !s.begun {
 		s.begun = true
-		if async.accept_tcp(&s.stream, &s.task, s.socket, {}).kind != .None {
+		if async.accept_tcp(&s.stream, &s.task, s.socket, {}) != nil {
 			_ = async.close(s.socket)
 			return .Done
 		}
 		config := async.H2_Server_Config {
 			enable_connect_protocol = true,
 		}
-		if async.h2_server_begin(&s.server, &s.task, &s.stream, config, wse_h2_handler, s).kind != .None {
+		if async.h2_server_begin(&s.server, &s.task, &s.stream, config, wse_h2_handler, s) != nil {
 			async.stream_abort(&s.stream)
 			return .Done
 		}
@@ -834,7 +833,7 @@ wse_h2_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, use
 			s.resets += 1
 		}
 		async.ws_session_destroy(&q.session)
-		exchange.destroy(&q.x)
+		async.exchange_destroy(&q.x)
 		free(q, runtime.heap_allocator())
 		request.user = nil
 		return .Done
@@ -845,19 +844,19 @@ wse_h2_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, use
 	config := s.config
 	config.events = wse_echo_events(&s.seen)
 	refusal, error := async.ws_accept_h2(server, request, WSE_POLICY, &q.session, config)
-	if error.kind == .Pending {
+	if error == .Pending {
 		return .Waiting
 	}
-	if error.kind == .None && refusal.status == 0 {
+	if error == nil && refusal.status == 0 {
 		q.accepted = true
 		s.accepts += 1
 		return .Waiting
 	}
 	q.refused = true
 	status := refusal.status if refusal.status != 0 else 500
-	assert(exchange.init(&q.x, .GET).kind == .None)
-	assert(exchange.respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}).kind == .None)
-	assert(exchange.finish(&q.x).kind == .None)
+	assert(async.exchange_init(&q.x, .GET) == nil)
+	assert(async.exchange_respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}) == nil)
+	assert(async.exchange_finish(&q.x) == nil)
 	_ = async.h2_respond(server, request.id, &q.x)
 
 	return .Waiting
@@ -867,7 +866,7 @@ WSE_H2_Client :: struct {
 	task:         async.Task,
 	r:            ^async.Runtime,
 	port:         int,
-	config:       async.WS_Config,
+	config:       async.WS_Session_Config,
 	script:       bool,
 	stream:       async.Stream,
 	client:       async.H2_Client,
@@ -893,7 +892,7 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			port     = c.port,
 			deadline = async.deadline_after(c.r, 10 * time.Second),
 		}
-		if error := async.dial_begin(&c.stream, &c.task, config); error.kind != .None {
+		if error := async.dial_begin(&c.stream, &c.task, config); error != nil {
 			c.error = error
 			return .Done
 		}
@@ -901,13 +900,13 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !c.serving {
 		_ = async.stream_drive(&c.stream)
 		error := async.dial_finish(&c.stream)
-		if error.kind == .Pending {
-			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+		if error == .Pending {
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 		}
-		if error.kind == .None {
+		if error == nil {
 			error = async.h2_client_begin(&c.client, &c.task, &c.stream, {})
 		}
-		if error.kind != .None {
+		if error != nil {
 			c.error = error
 			async.stream_abort(&c.stream)
 			return .Done
@@ -922,10 +921,10 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			subprotocols = {"chat", "superchat"},
 		}
 		error := async.ws_connect_h2(&c.client, &c.x, options, &c.session, c.config)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return async.h2_client_resume(&c.client)
 		}
-		if error.kind != .None {
+		if error != nil {
 			c.error = error
 			c.session_done = true
 			_ = async.h2_client_shutdown(&c.client, {})
@@ -933,7 +932,7 @@ wse_h2_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		c.connected = true
 		if c.script && !wse_send_script(&c.session) {
-			c.error = {kind = .Invalid_Config}
+			c.error = async.General_Error.Invalid_Config
 		}
 	}
 	if c.connected && !c.session_done {
@@ -986,7 +985,7 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 			sync.post(&c.finished)
 		},
 	}
-	assert(async.spawn(r, &client.task).kind == .None)
+	assert(async.spawn(r, &client.task) == nil)
 
 	socket, _, accept_error := net.accept_tcp(listener)
 	assert(accept_error == nil)
@@ -1012,10 +1011,10 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 			sync.post(&s.done)
 		},
 	}
-	assert(async.register(r, &server.task).kind == .None)
-	adopted: async.Error
+	assert(async.register(r, &server.task) == nil)
+	adopted: async.Runtime_Error
 	server.socket, adopted = async.adopt(r, &server.task, socket)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(async.wake(r, &server.task))
 
 	if !sync.sema_wait_with_timeout(&client.finished, 30 * time.Second) {
@@ -1049,7 +1048,7 @@ ws_h2_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	wse_h2_run(t, r, server, client)
 	wse_end_runtime(t, r)
 
-	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
+	testing.expectf(t, client.error == nil, "the client ran: %v", client.error)
 	testing.expect_value(t, server.accepts, 1)
 	wse_expect_script(t, "HTTP/2", &client.seen, &server.seen)
 	wse_seen_free(&client.seen)
@@ -1080,7 +1079,7 @@ ws_h2_clean_close_never_resets_the_stream :: proc(t: ^testing.T) {
 		wse_h2_run(t, r, server, client)
 		wse_end_runtime(t, r)
 
-		testing.expectf(t, client.error.kind == .None, "run %d: the client ran: %v", run, client.error)
+		testing.expectf(t, client.error == nil, "run %d: the client ran: %v", run, client.error)
 		testing.expectf(t, client.seen.closed && client.seen.close.clean, "run %d: the client closed cleanly: %v", run, client.seen.close)
 		testing.expectf(t, server.seen.closed && server.seen.close.clean, "run %d: the server closed cleanly: %v", run, server.seen.close)
 		testing.expectf(t, server.resets == 0, "run %d: the server's request was reset", run)
@@ -1113,7 +1112,7 @@ ws_h2_server_retires_promptly_after_the_client_closes :: proc(t: ^testing.T) {
 		wse_h2_run(t, r, server, client)
 		wse_end_runtime(t, r)
 
-		testing.expectf(t, client.error.kind == .None, "run %d: the client ran: %v", run, client.error)
+		testing.expectf(t, client.error == nil, "run %d: the client ran: %v", run, client.error)
 		testing.expectf(t, server.seen.closed && server.seen.close.clean, "run %d: the server closed cleanly: %v", run, server.seen.close)
 		gap = max(time.tick_diff(client.retired, server.retired), 0)
 		wse_seen_free(&client.seen)
@@ -1170,10 +1169,10 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 			sync.post(&s.done)
 		},
 	}
-	assert(async.register(r, &server.task).kind == .None)
-	adopted: async.Error
+	assert(async.register(r, &server.task) == nil)
+	adopted: async.Runtime_Error
 	server.socket, adopted = async.adopt(r, &server.task, socket)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(async.wake(r, &server.task))
 
 	start := time.tick_now()
@@ -1194,7 +1193,7 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 		{"origin", "http://127.0.0.1", false},
 	}
 	handle, opened := http2.connection_open(&cl.c, fields[:], false)
-	testing.expect_value(t, opened.kind, http2.Error_Kind.None)
+	testing.expect_value(t, opened, nil)
 	st := &cl.streams[0]
 	st^ = {handle = handle}
 	cl.count = 1
@@ -1248,7 +1247,7 @@ ws_h2_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	elapsed := time.tick_since(started)
 	wse_end_runtime(t, r)
 
-	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
+	testing.expectf(t, client.error == nil, "the client ran: %v", client.error)
 	testing.expectf(t, server.seen.closed && server.seen.close.reason == .Timeout, "the server timed out: %v", server.seen.close)
 	testing.expectf(t, server.seen.close.code == 1001 && server.seen.close.clean, "with a clean 1001: %v", server.seen.close)
 	testing.expectf(t, client.seen.closed && client.seen.close.reason == .Peer_Close, "the client saw the peer close: %v", client.seen.close)
@@ -1264,8 +1263,8 @@ WSE_H3_Server :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
 	listener:    async.H3_Listener,
-	store:       ^async.Credential_Store,
-	config:      async.WS_Config,
+	store:       ^async.Certificate,
+	config:      async.WS_Session_Config,
 	port:        int,
 	begun:       bool,
 	begin_error: async.Error,
@@ -1279,7 +1278,7 @@ WSE_H3_Server :: struct {
 
 WSE_H3_Request :: struct {
 	session:  async.WS_Session,
-	x:        exchange.Exchange,
+	x:        async.Exchange_Body,
 	accepted: bool,
 	refused:  bool,
 }
@@ -1290,15 +1289,16 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		s.begun = true
 		config := async.H3_Listener_Config {
 			endpoint                = {net.IP4_Loopback, 0},
-			credentials             = s.store,
+			get_certificate         = e2e_certificate,
+			get_certificate_user    = s.store,
 			enable_connect_protocol = true,
 		}
 		s.begin_error = async.h3_listener_begin(&s.listener, &s.task, config, wse_h3_handler, s)
-		if s.begin_error.kind == .None {
+		if s.begin_error == nil {
 			s.port = async.h3_listener_port(&s.listener)
 		}
 		sync.post(&s.ready)
-		if s.begin_error.kind != .None {
+		if s.begin_error != nil {
 			return .Done
 		}
 	}
@@ -1319,7 +1319,7 @@ wse_h3_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: 
 	}
 	if request.closed {
 		async.ws_session_destroy(&q.session)
-		exchange.destroy(&q.x)
+		async.exchange_destroy(&q.x)
 		free(q, runtime.heap_allocator())
 		request.user = nil
 		sync.atomic_add(&s.released, 1)
@@ -1331,16 +1331,16 @@ wse_h3_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: 
 	config := s.config
 	config.events = wse_echo_events(&s.seen)
 	refusal, error := async.ws_accept_h3(l, request, WSE_POLICY, &q.session, config)
-	if error.kind == .None && refusal.status == 0 {
+	if error == nil && refusal.status == 0 {
 		q.accepted = true
 		sync.atomic_add(&s.accepts, 1)
 		return .Waiting
 	}
 	q.refused = true
 	status := refusal.status if refusal.status != 0 else 500
-	assert(exchange.init(&q.x, .GET).kind == .None)
-	assert(exchange.respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}).kind == .None)
-	assert(exchange.finish(&q.x).kind == .None)
+	assert(async.exchange_init(&q.x, .GET) == nil)
+	assert(async.exchange_respond(&q.x, {status = status, headers = refusal.headers[:refusal.header_count], content_length = 0}) == nil)
+	assert(async.exchange_finish(&q.x) == nil)
 	_ = async.h3_respond(l, request.id, &q.x)
 
 	return .Waiting
@@ -1350,9 +1350,9 @@ WSE_H3_Client :: struct {
 	r:        ^async.Runtime,
 	task:     async.Task,
 	pool:     ^async.H3_Pool,
-	roots:    ^async.Root_Pool,
+	roots:    ^async.Cert_Pool,
 	port:     int,
-	config:   async.WS_Config,
+	config:   async.WS_Session_Config,
 	script:   bool,
 	size:     int,
 	tunnel:   async.H3_Client_Tunnel,
@@ -1371,7 +1371,7 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			host     = "127.0.0.1",
 			port     = c.port,
 			deadline = async.deadline_after(c.r, 20 * time.Second),
-			tls      = async.Dial_TLS{server_name = "synthetic.invalid", roots = c.roots},
+			tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 		}
 		options := async.WS_Client_Options {
 			authority    = "synthetic.invalid",
@@ -1379,12 +1379,12 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 			origin       = "http://127.0.0.1",
 			subprotocols = {"chat", "superchat"},
 		}
-		if error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, options, dial, &c.session, c.config); error.kind != .None {
+		if error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, options, dial, &c.session, c.config); error != nil {
 			c.error = error
 			return .Done
 		}
 		if c.script && !wse_send_script(&c.session, c.size) {
-			c.error = {kind = .Invalid_Config}
+			c.error = async.General_Error.Invalid_Config
 		}
 	}
 	result := async.ws_session_resume(&c.session)
@@ -1398,22 +1398,24 @@ wse_h3_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 // Runs the listener and the client against it until the client finished and
 // the listener released the request, then stops the listener.
 wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, client: ^WSE_H3_Client) {
-	store, store_error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
-	assert(store_error.kind == .None)
+	store, store_error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+	assert(store_error == nil)
 	server.r, server.store = r, store
 	server.task = {
 		data    = server,
 		resume  = wse_h3_server_resume,
 		on_done = proc(data: rawptr) {sync.post(&(cast(^WSE_H3_Server)data).done)},
 	}
-	assert(async.register(r, &server.task).kind == .None)
+	assert(async.register(r, &server.task) == nil)
 	assert(async.wake(r, &server.task))
 	ready := sync.sema_wait_with_timeout(&server.ready, 5 * time.Second)
-	if testing.expectf(t, ready && server.begin_error.kind == .None, "the listener began: %v", server.begin_error) {
-		roots: async.Root_Pool
-		assert(async.root_pool_parse(&roots, H3E_CERT) == nil)
+	if testing.expectf(t, ready && server.begin_error == nil, "the listener began: %v", server.begin_error) {
+		roots: async.Cert_Pool
+		if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
 		pool := new(async.H3_Pool, runtime.heap_allocator())
-		assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}).kind == .None)
+		assert(async.h3_pool_init(pool, {allocator = runtime.heap_allocator()}) == nil)
 		client.r, client.pool, client.roots, client.port = r, pool, &roots, server.port
 		defer client.roots = nil
 		client.task = {
@@ -1421,7 +1423,7 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 			resume  = wse_h3_client_resume,
 			on_done = proc(data: rawptr) {sync.post(&(cast(^WSE_H3_Client)data).finished)},
 		}
-		assert(async.register(r, &client.task).kind == .None)
+		assert(async.register(r, &client.task) == nil)
 		assert(async.wake(r, &client.task))
 		testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 30 * time.Second), "the client retired")
 		for i := 0; i < 500 && sync.atomic_load(&server.released) < sync.atomic_load(&server.accepts); i += 1 {
@@ -1431,18 +1433,18 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		testing.expectf(t, released >= accepts, "the listener released the request: %d of %d", released, accepts)
 		async.h3_pool_destroy(pool)
 		free(pool, runtime.heap_allocator())
-		async.root_pool_destroy(&roots)
+		async.cert_pool_destroy(&roots)
 	}
 	sync.atomic_store(&server.stop, true)
 	async.h3_listener_wake(&server.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 }
 
 wse_h3_runtime :: proc(r: ^async.Runtime) {
-	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}) == nil)
+	assert(async.start(r) == nil)
 }
 
 // The facade client against the facade listener over HTTP/3 extended CONNECT
@@ -1464,7 +1466,7 @@ ws_h3_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	client.size = WSE_BIG
 	wse_h3_run(t, &r, server, client)
 
-	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
+	testing.expectf(t, client.error == nil, "the client ran: %v", client.error)
 	testing.expect_value(t, server.accepts, 1)
 	wse_expect_script(t, "HTTP/3", &client.seen, &server.seen)
 	wse_seen_free(&client.seen)
@@ -1490,7 +1492,7 @@ ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	wse_h3_run(t, &r, server, client)
 	elapsed := time.tick_since(started)
 
-	testing.expectf(t, client.error.kind == .None, "the client ran: %v", client.error)
+	testing.expectf(t, client.error == nil, "the client ran: %v", client.error)
 	testing.expectf(t, server.seen.closed && server.seen.close.reason == .Timeout, "the server timed out: %v", server.seen.close)
 	testing.expectf(t, server.seen.close.code == 1001 && server.seen.close.clean, "with a clean 1001: %v", server.seen.close)
 	testing.expectf(t, client.seen.closed && client.seen.close.reason == .Peer_Close, "the client saw the peer close: %v", client.seen.close)
@@ -1500,26 +1502,26 @@ ws_h3_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 	wse_seen_free(&server.seen)
 }
 
-// ws_config_resolve, WS_MAX_TIMEOUT and ws_end_error are public: a consumer
+// ws_session_config_resolve, WS_MAX_TIMEOUT and ws_session_end_error are public: a consumer
 // validates its own configuration and turns an ended session into an Error.
 @(test)
 ws_resolve_and_end_error_are_public :: proc(t: ^testing.T) {
-	config, valid := async.ws_config_resolve({})
+	config, valid := async.ws_session_config_resolve({})
 	testing.expect(t, valid)
 	testing.expect_value(t, config.idle_timeout, async.WS_DEFAULT_IDLE_TIMEOUT)
 	testing.expect_value(t, config.ping_interval, async.WS_DEFAULT_IDLE_TIMEOUT / 2)
 
-	_, at_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT})
+	_, at_limit := async.ws_session_config_resolve({close_timeout = async.WS_MAX_TIMEOUT})
 	testing.expect(t, at_limit)
-	_, over_limit := async.ws_config_resolve({close_timeout = async.WS_MAX_TIMEOUT + time.Second})
+	_, over_limit := async.ws_session_config_resolve({close_timeout = async.WS_MAX_TIMEOUT + time.Second})
 	testing.expect(t, !over_limit)
 
 	s: async.WS_Session
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Closed)
+	testing.expect_value(t, async.ws_session_end_error(&s), .Handle_Closed)
 	s._close.reason = .Peer_Close
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Peer_Closed)
+	testing.expect_value(t, async.ws_session_end_error(&s), .EOF)
 	s._close.reason = .Timeout
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Timeout)
-	s._close.error = {kind = .Network_Error}
-	testing.expect_value(t, async.ws_end_error(&s).kind, async.Error_Kind.Network_Error)
+	testing.expect_value(t, async.ws_session_end_error(&s), .Deadline_Exceeded)
+	s._close.error = net.Connection_Error.Protocol_Failed
+	testing.expect_value(t, async.ws_session_end_error(&s), s._close.error)
 }

@@ -8,7 +8,11 @@ import "core:sync"
 import "core:time"
 import "core:thread"
 
-Error_Kind :: enum {
+// The runtime's own causes: events of this library, never a copy of one that
+// core:net reports (a socket's error stays core:net's value, below). Each
+// names what happened, so a caller can tell what to do: fix the call, retry,
+// wait, read on or give up.
+General_Error :: enum {
 	None,
 	Invalid_Config,
 	Already_Initialized,
@@ -25,37 +29,162 @@ Error_Kind :: enum {
 	Invalid_Driver,
 	Current_Worker_Active,
 	Thread_Creation_Failed,
-	Allocation_Failed,
 	Pending,
-	Peer_Closed,
-	Closed,
-	Timeout,
-	Cancelled,
+	// The peer finished what it was sending in an orderly way: a response
+	// body, an HTTP/2 or HTTP/3 stream, a websocket's messages after its
+	// Close, a connection drained after GOAWAY (io.EOF in Go). There is
+	// nothing more to read. A socket or a Stream whose peer ended the
+	// connection is core:net's net.Connection_Error.Peer_Closed instead.
+	EOF,
+	// The handle, or the one it belongs to, was closed, shut down or
+	// destroyed on this side (Go's net.ErrClosed): a call on it, or one it
+	// ended.
+	Handle_Closed,
+	// A deadline of this library passed: a call's, an exchange's, a
+	// handshake's (Go's os.ErrDeadlineExceeded). is_timeout also takes
+	// core:net's own Timeout causes.
+	Deadline_Exceeded,
+	// The host cancelled the task or the handle (*_cancel, cancel; Go's
+	// context.Canceled).
+	Host_Cancelled,
 	Wrong_Task,
-	Invalid_Socket,
-	System_Error,
-	Network_Error,
-	Unsupported,
+	// A socket handle this runtime does not hold, or one of another kind
+	// (a Datagram_Socket used as a stream).
+	Bad_Socket,
+	// The operation is not supported here: a platform without an I/O
+	// backend, a feature the peer or the protocol lacks (Go's
+	// errors.ErrUnsupported).
+	Unsupported_Operation,
 	Would_Deadlock,
-	No_Progress,
 	Datagram_Truncated,
 	Partial_Datagram,
 	// The call is never valid in the handle's current state (write after
 	// finish, respond twice, I/O before a handshake ended).
 	Wrong_Phase,
 	// The peer reset the stream (HTTP/2 RST_STREAM, an HTTP/3 stream reset);
-	// a clean end is .Peer_Closed.
+	// a clean end is .EOF.
 	Peer_Reset,
 	// A local policy refused, and any answer the refusal needed was sent: an
-	// address policy, a refused websocket upgrade.
-	Refused,
+	// address policy, a refused websocket upgrade. A peer refusing a
+	// connection is net.Dial_Error.Refused.
+	Policy_Refused,
 }
 
-Error :: struct {
-	kind:             Error_Kind,
-	system_code:      i32,
-	network_cause:    net.Network_Error,
-	allocation_cause: mem.Allocator_Error,
+// The system's error number, as core:os names it: posix.Errno on Darwin and
+// the BSDs, linux.Errno on Linux.
+Platform_Error :: _Platform_Error
+
+// Every failure of the runtime, as core:os reports its own: the variant says
+// where it came from, its value says what.
+//   General_Error: the runtime's own causes.
+//   net.*_Error: what core:net said about a socket call, exactly as it said
+//     it (net.Dial_Error.Network_Unreachable). The variants are the enums of
+//     the calls the runtime makes, listed one by one so that a cause compares
+//     as itself: err == net.Dial_Error.Refused.
+//   runtime.Allocator_Error: an allocator's answer.
+//   Platform_Error: a system call's error number.
+// core:net repeats names across its enums (Timeout, Network_Unreachable, ...):
+// write its causes with their enum. is_timeout tells any timeout.
+Error :: union #shared_nil {
+	General_Error,
+	net.Create_Socket_Error,
+	net.Dial_Error,
+	net.Listen_Error,
+	net.Accept_Error,
+	net.Bind_Error,
+	net.TCP_Send_Error,
+	net.UDP_Send_Error,
+	net.TCP_Recv_Error,
+	net.UDP_Recv_Error,
+	net.Socket_Info_Error,
+	net.Socket_Option_Error,
+	net.Set_Blocking_Error,
+	// A failed shutdown(2) (the connection bridge's close of the write side).
+	net.Shutdown_Error,
+	// The connection's own events: a socket read at the peer's orderly end
+	// (Peer_Closed), a call that transferred nothing (No_Progress).
+	net.Connection_Error,
+	runtime.Allocator_Error,
+	Platform_Error,
+}
+
+// A core:net error as the runtime's: the per-call enum it holds, as it is.
+// Variants the runtime's calls never produce (a resolver's, an interface
+// listing's) report what a caller can act on: a name that did not resolve, or
+// an operation the runtime does not make.
+network_error :: proc(e: net.Network_Error) -> Error {
+	switch cause in e {
+	case net.Create_Socket_Error:
+		return cause
+	case net.Dial_Error:
+		return cause
+	case net.Listen_Error:
+		return cause
+	case net.Accept_Error:
+		return cause
+	case net.Bind_Error:
+		return cause
+	case net.TCP_Send_Error:
+		return cause
+	case net.UDP_Send_Error:
+		return cause
+	case net.TCP_Recv_Error:
+		return cause
+	case net.UDP_Recv_Error:
+		return cause
+	case net.Socket_Info_Error:
+		return cause
+	case net.Socket_Option_Error:
+		return cause
+	case net.Set_Blocking_Error:
+		return cause
+	case net.Connection_Error:
+		return cause
+	case net.Shutdown_Error:
+		return cause
+	case net.Interfaces_Error, net.Parse_Endpoint_Error, net.Resolve_Error, net.DNS_Error:
+		return net.Connection_Error.Invalid_Operation
+	}
+
+	return nil
+}
+
+// True when e is a cause core:net reported (one of its per-call enums), as
+// core:os's is_platform_error tells a Platform_Error.
+is_network_error :: proc(e: Error) -> bool {
+	#partial switch _ in e {
+	case net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error, net.Bind_Error,
+	     net.TCP_Send_Error, net.UDP_Send_Error, net.TCP_Recv_Error, net.UDP_Recv_Error,
+	     net.Socket_Info_Error, net.Socket_Option_Error, net.Set_Blocking_Error, net.Shutdown_Error,
+	     net.Connection_Error:
+		return true
+	}
+
+	return false
+}
+
+// True for any timeout: the runtime's Deadline_Exceeded and every Timeout
+// core:net reports (dial, accept, TCP and UDP send and receive), as Go's
+// net.Error.Timeout() is.
+is_timeout :: proc(e: Error) -> bool {
+	#partial switch cause in e {
+	case General_Error:
+		return cause == .Deadline_Exceeded
+	case net.Dial_Error:
+		return cause == .Timeout
+	case net.Accept_Error:
+		return cause == .Timeout
+	case net.TCP_Send_Error:
+		return cause == .Timeout
+	case net.UDP_Send_Error:
+		return cause == .Timeout
+	case net.TCP_Recv_Error:
+		return cause == .Timeout
+	case net.UDP_Recv_Error:
+		return cause == .Timeout
+	}
+
+	return false
 }
 
 Config :: struct {
@@ -108,7 +237,7 @@ _worker_number: u32
 
 init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	if r.scheduler.initialized {
-		return {kind = .Already_Initialized}
+		return .Already_Initialized
 	}
 	if config.workers <= 0 ||
 	   u64(config.workers) > u64(max(u32)) ||
@@ -118,7 +247,7 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	   config.task_capacity > max(int) / size_of(^Task) ||
 	   config.io_capacity > max(int) / size_of(Waiter) ||
 	   u64(config.io_capacity) > u64(max(u32)) - 1 {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 
 	allocator := config.allocator
@@ -126,21 +255,16 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 		allocator = runtime.heap_allocator()
 	}
 
-	if err := _scheduler_init(&r.scheduler, config.workers, config.task_capacity, allocator); err != .None {
-		result := Error {
-			kind             = err,
-			allocation_cause = r.scheduler.allocation_error,
-		}
-
+	if err := _scheduler_init(&r.scheduler, config.workers, config.task_capacity, allocator); err != nil {
 		r^ = {}
-		return result
+		return err
 	}
 
 	r.epoch = intrinsics.atomic_add(&_next_epoch, 1) + 1
 	r.allocator = allocator
 	r.scheduler.runtime = r
 
-	if err := reactor_init(&r.reactor, r, config.io_capacity, allocator); err.kind != .None {
+	if err := reactor_init(&r.reactor, r, config.io_capacity, allocator); err != nil {
 		_scheduler_destroy(&r.scheduler)
 		r^ = {}
 		return err
@@ -164,11 +288,11 @@ register :: proc(r: ^Runtime, task: ^Task) -> Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 
-	return {kind = _scheduler_register_locked(s, task)}
+	return _scheduler_register_locked(s, task)
 }
 
 spawn :: proc(r: ^Runtime, task: ^Task) -> Error {
-	if err := register(r, task); err.kind != .None {
+	if err := register(r, task); err != nil {
 		return err
 	}
 	wake(r, task)
@@ -185,41 +309,41 @@ wake :: proc(r: ^Runtime, task: ^Task) -> bool {
 // producers before reusing/freeing task storage, as with register.
 register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 	if r == nil {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if s.stopping {
-		return {kind = .Stopping}
+		return .Stopping
 	}
 	if len(tasks) == 0 {
-		return {kind = .Invalid_Task}
+		return .Invalid_Task
 	}
 	if len(tasks) > len(s.ready) {
-		return {kind = .Capacity}
+		return .Capacity
 	}
 
 	for task, i in tasks {
 		if task == nil || task.resume == nil {
-			return {kind = .Invalid_Task}
+			return .Invalid_Task
 		}
 		if task.owner != nil {
-			return {kind = .Already_Registered}
+			return .Already_Registered
 		}
 
 		for previous in tasks[:i] {
 			if previous == task {
-				return {kind = .Invalid_Task}
+				return .Invalid_Task
 			}
 		}
 	}
 
 	if len(tasks) > len(s.ready) - s.registered - s.retiring {
-		return {kind = .Capacity}
+		return .Capacity
 	}
 
 	for task in tasks {
@@ -237,7 +361,7 @@ register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 // start/join/destroy and this ownership return are controller-serialized.
 retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 	if r == nil {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	s := &r.scheduler
 	sync.lock(&r.reactor.mu)
@@ -245,29 +369,29 @@ retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if s.started || s.starting {
-		return {kind = .Already_Started}
+		return .Already_Started
 	}
 	if len(tasks) == 0 {
-		return {kind = .Invalid_Task}
+		return .Invalid_Task
 	}
 	if len(tasks) > len(s.ready) {
-		return {kind = .Capacity}
+		return .Capacity
 	}
 
 	for task, i in tasks {
 		if task == nil || task.owner != s {
-			return {kind = .Not_Registered}
+			return .Not_Registered
 		}
 		if task.state != .Waiting && task.state != .Queued {
-			return {kind = .Task_Busy}
+			return .Task_Busy
 		}
 
 		for previous in tasks[:i] {
 			if previous == task {
-				return {kind = .Invalid_Task}
+				return .Invalid_Task
 			}
 		}
 	}
@@ -315,10 +439,10 @@ cancel :: proc(r: ^Runtime, task: ^Task) -> Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if task == nil || task.owner != s {
-		return {kind = .Not_Registered}
+		return .Not_Registered
 	}
 	intrinsics.atomic_store_explicit(&task.cancel_requested, true, .Release)
 	if task.state == .Waiting {
@@ -341,33 +465,33 @@ unregister :: proc(r: ^Runtime, task: ^Task) -> Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if task == nil || task.owner != s {
-		return {kind = .Not_Registered}
+		return .Not_Registered
 	}
 	if task.state == .Running || task.state == .Queued {
-		return {kind = .Task_Busy}
+		return .Task_Busy
 	}
 	reactor_release_task_locked(&r.reactor, task)
 
-	return {kind = _scheduler_unregister_locked(s, task)}
+	return _scheduler_unregister_locked(s, task)
 }
 
 start :: proc(r: ^Runtime) -> Error {
-	return {kind = _scheduler_start(&r.scheduler)}
+	return _scheduler_start(&r.scheduler)
 }
 
 // Runs one of the configured workers on the caller and blocks until shutdown.
 run :: proc(r: ^Runtime) -> Error {
 	if _worker_runtime != nil {
-		return {kind = .Would_Deadlock}
+		return .Would_Deadlock
 	}
 	if err := _scheduler_start(&r.scheduler, use_current_thread = true); err != .None {
-		return {kind = err}
+		return err
 	}
 	if err := _scheduler_run_current(&r.scheduler); err != .None {
-		return {kind = err}
+		return err
 	}
 
 	return join(r)
@@ -381,13 +505,13 @@ shutdown :: proc(r: ^Runtime) {
 
 join :: proc(r: ^Runtime) -> Error {
 	if _worker_runtime == r {
-		return {kind = .Would_Deadlock}
+		return .Would_Deadlock
 	}
 	if err := _scheduler_join(&r.scheduler); err != .None {
-		return {kind = err}
+		return err
 	}
 	if code := intrinsics.atomic_load(&r.reactor.wake_error); code != 0 {
-		return {kind = .System_Error, system_code = code}
+		return Platform_Error(code)
 	}
 
 	return r.last_error
@@ -397,16 +521,16 @@ join :: proc(r: ^Runtime) -> Error {
 // External producers may submit more work after this returns.
 wait_idle :: proc(r: ^Runtime) -> Error {
 	if _worker_runtime == r {
-		return {kind = .Would_Deadlock}
+		return .Would_Deadlock
 	}
 	s := &r.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if !s.started {
-		return {kind = .Not_Started}
+		return .Not_Started
 	}
 
 	for s.count != 0 || s.active != 0 {
@@ -423,10 +547,10 @@ task_state :: proc(r: ^Runtime, task: ^Task) -> (Task_State, Error) {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
 	if task == nil || task.owner != s {
-		return {}, {kind = .Not_Registered}
+		return {}, .Not_Registered
 	}
 
 	return task.state, {}
@@ -445,7 +569,7 @@ deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
 // deadline after spurious wakes; Pending means return Waiting to the runtime.
 // A cancelled task may sleep too, so its on_cancel can wait for teardown
 // instead of yielding; its .Waiting is kept while the runtime is not stopping.
-// A zero deadline is .Cancelled for it.
+// A zero deadline is .Host_Cancelled for it.
 sleep_until :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 	return sleep_current_task(r, deadline, false)
 }
@@ -461,19 +585,19 @@ sleep_until_earlier :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bool) -> Error {
 	task := _current_task
 	if r == nil || task == nil || task.owner != &r.scheduler {
-		return {kind = .Wrong_Task}
+		return .Wrong_Task
 	}
 	if cancelled(task) && deadline.at == 0 {
-		return {kind = .Cancelled}
+		return .Host_Cancelled
 	}
 	if deadline.epoch != r.epoch {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 	if deadline.at <= reactor_now(&r.reactor) {
 		return {}
 	}
 	if !r.reactor.enabled {
-		return {kind = .Unsupported}
+		return .Unsupported_Operation
 	}
 
 	return reactor_sleep(&r.reactor, task, deadline.at, preserve_earlier)
@@ -481,17 +605,19 @@ sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bo
 
 destroy :: proc(r: ^Runtime) -> Error {
 	if _worker_runtime == r {
-		return {kind = .Would_Deadlock}
+		return .Would_Deadlock
 	}
 	s := &r.scheduler
 	if !s.initialized {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 
 	if s.started {
 		shutdown(r)
-		if err := join(r); err.kind != .None && err.kind != .System_Error {
-			return err
+		if err := join(r); err != nil {
+			if _, system := err.(Platform_Error); !system {
+				return err
+			}
 		}
 	} else {
 		// No workers exist, so disposal is synchronous and needs no execution.
@@ -526,7 +652,7 @@ destroy :: proc(r: ^Runtime) -> Error {
 	result := _scheduler_destroy(s)
 	r^ = {}
 
-	return {kind = result}
+	return result
 }
 
 Task_State :: enum {
@@ -601,7 +727,7 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 	   requested.tasks > max(int) / size_of(^Task) ||
 	   requested.io > max(int) / size_of(Waiter) ||
 	   u64(requested.io) > u64(max(u32)) - 1 {
-		return {kind = .Invalid_Config}
+		return .Invalid_Config
 	}
 
 	// Follow the reactor -> scheduler order used by adoption/close/readiness.
@@ -638,14 +764,14 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 	}
 
 	if !r.scheduler.initialized {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if r.scheduler.stopping {
-		return {kind = .Stopping}
+		return .Stopping
 	}
 
 	if requested.io > len(r.reactor.slots) && !r.reactor.enabled {
-		return {kind = .Unsupported}
+		return .Unsupported_Operation
 	}
 
 	staged: Capacity_Storage
@@ -676,7 +802,7 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 	}
 
 	if err != nil {
-		return {kind = .Allocation_Failed, allocation_cause = err}
+		return err
 	}
 
 	if metrics != nil {
@@ -797,7 +923,7 @@ reserve_measured :: proc(r: ^Runtime, requested: Capacity) -> (error: Error, met
 	start := time.tick_now()
 
 	if r == nil {
-		return {kind = .Invalid_Config}, metrics
+		return .Invalid_Config, metrics
 	}
 
 	error = reserve_internal(r, requested, &metrics)
@@ -821,7 +947,7 @@ Runtime_Snapshot :: struct {
 // it is not a count of armed readiness waits or active application connections.
 runtime_snapshot :: proc(r: ^Runtime) -> (Runtime_Snapshot, Error) {
 	if r == nil {
-		return {}, {kind = .Invalid_Config}
+		return {}, .Invalid_Config
 	}
 
 	sync.lock(&r.reactor.mu)
@@ -832,7 +958,7 @@ runtime_snapshot :: proc(r: ^Runtime) -> (Runtime_Snapshot, Error) {
 	rx := &r.reactor
 
 	if !s.initialized {
-		return {}, {kind = .Not_Initialized}
+		return {}, .Not_Initialized
 	}
 
 	return {
@@ -860,19 +986,19 @@ pin_current_task :: proc() -> (int, Error) {
 	task := _current_task
 
 	if task == nil || _worker_runtime == nil || _worker_number == 0 {
-		return 0, {kind = .Wrong_Task}
+		return 0, .Wrong_Task
 	}
 
 	s := &_worker_runtime.scheduler
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if task.owner != s || task.state != .Running {
-		return 0, {kind = .Wrong_Task}
+		return 0, .Wrong_Task
 	}
 	id := sync.current_thread_id()
 
 	if task.affinity_worker != 0 && task.affinity_worker != _worker_number {
-		return 0, {kind = .Wrong_Task}
+		return 0, .Wrong_Task
 	}
 
 	task.affinity_worker = _worker_number

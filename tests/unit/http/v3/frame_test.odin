@@ -1,0 +1,709 @@
+package http3
+
+import "core:testing"
+
+@(test)
+h3_frame_rfc9114 :: proc(t: ^testing.T) {
+	original := context
+	defer context = original
+	context.allocator, context.temp_allocator = codec_guard(), codec_guard()
+
+	data_raw: [8]u8
+	data := codec_hex("0003616263", data_raw[:])
+	frame, consumed, decoded, _ := frame_decode(data, 1024)
+	testing.expect(t, decoded == nil && consumed == len(data) && frame.type == FRAME_DATA)
+	testing.expect(t, string(frame.payload) == "abc")
+	out: [8]u8
+	for &b in out {
+		b = 0xa5
+	}
+	size, encoded := frame_encode(out[:], FRAME_DATA, frame.payload)
+	testing.expect(t, encoded == nil && string(out[:size]) == string(data))
+
+	block_raw: [32]u8
+	block := codec_hex("0000510b2f696e6465782e68746d6c", block_raw[:])
+	testing.expect_value(t, len(block), 15)
+	headers_frame: [32]u8
+	hsize, herror := frame_encode(headers_frame[:], FRAME_HEADERS, block)
+	testing.expect(t, herror == nil && headers_frame[0] == 0x01 && headers_frame[1] == 0x0f)
+	got, hconsumed, hdecoded, _ := frame_decode(headers_frame[:hsize], 1024)
+	testing.expect(t, hdecoded == nil && hconsumed == hsize && string(got.payload) == string(block))
+
+	settings_raw: [16]u8
+	settings_payload := codec_hex("0140dc0644000710", settings_raw[:])
+	testing.expect_value(t, len(settings_payload), 8)
+	decoded_settings: [4]Setting
+	scount, serror, _ := settings_decode(settings_payload, decoded_settings[:])
+	testing.expect(t, serror == nil && scount == 3)
+	testing.expect(t, decoded_settings[0].id == SETTING_QPACK_MAX_TABLE_CAPACITY && decoded_settings[0].value == 220)
+	testing.expect(t, decoded_settings[1].id == SETTING_MAX_FIELD_SECTION_SIZE && decoded_settings[1].value == 1024)
+	testing.expect(t, decoded_settings[2].id == SETTING_QPACK_BLOCKED_STREAMS && decoded_settings[2].value == 16)
+	applied, aerror, _ := settings_apply(decoded_settings[:scount])
+	testing.expect(t, aerror == nil && applied.qpack_max_table == 220 && applied.qpack_blocked_streams == 16)
+	section, ok := applied.max_field_section.?
+	testing.expect(t, ok && section == 1024)
+	wire: [16]u8
+	wsize, werror, _ := settings_encode(wire[:], decoded_settings[:scount])
+	testing.expect(t, werror == nil && string(wire[:wsize]) == string(settings_payload))
+	framed: [24]u8
+	fsize, ferror := frame_encode(framed[:], FRAME_SETTINGS, settings_payload)
+	testing.expect(t, ferror == nil && fsize == 10 && framed[0] == 0x04 && framed[1] == 0x08)
+
+	goaway_raw: [4]u8
+	goaway := codec_hex("070100", goaway_raw[:])
+	gframe, gconsumed, gdecoded, _ := frame_decode(goaway, 1024)
+	testing.expect(
+		t,
+		gdecoded == nil && gconsumed == 3 && gframe.type == FRAME_GOAWAY && gframe.payload[0] == 0,
+	)
+
+	reserved := [2]u8{0x02, 0x00}
+	_, consumed, decoded, _ = frame_decode(reserved[:], 1024)
+	testing.expect(t, decoded == Error_Code.H3_Frame_Unexpected && consumed == 0)
+	_, consumed, decoded, _ = frame_decode(reserved[:1], 1024)
+	testing.expect(t, decoded == Error_Code.H3_Frame_Unexpected && consumed == 0)
+
+	oversize := [3]u8{0x00, 0x47, 0xd0}
+	oversize_scope: Error_Scope
+	_, consumed, decoded, oversize_scope = frame_decode(oversize[:], 1024)
+	testing.expect(
+		t,
+		decoded == .Limit_Exceeded && error_code(decoded, oversize_scope) == .H3_Excessive_Load && consumed == 0,
+	)
+	testing.expect(t, decoded != .Need_Input)
+
+	half := [2]u8{0x00, 0x40}
+	_, consumed, decoded, _ = frame_decode(half[:], 1024)
+	testing.expect(t, decoded == .Need_Input && consumed == 0)
+
+	dup_raw: [4]u8
+	dup := codec_hex("01000100", dup_raw[:])
+	_, serror, _ = settings_decode(dup, decoded_settings[:])
+	testing.expect(t, serror == Error_Code.H3_Settings_Error)
+	res_raw: [2]u8
+	res := codec_hex("0200", res_raw[:])
+	_, serror, _ = settings_decode(res, decoded_settings[:])
+	testing.expect(t, serror == Error_Code.H3_Settings_Error)
+	unknown_raw: [2]u8
+	unknown := codec_hex("2103", unknown_raw[:])
+	ucount, uerror, _ := settings_decode(unknown, decoded_settings[:])
+	testing.expect(t, uerror == nil && ucount == 1 && decoded_settings[0].id == 0x21)
+	applied, aerror, _ = settings_apply(decoded_settings[:ucount])
+	testing.expect(t, aerror == nil && applied.qpack_max_table == 0 && applied.qpack_blocked_streams == 0)
+	_, present := applied.max_field_section.?
+	testing.expect(t, !present)
+
+	// The peer's QPACK settings are its own ceilings: values above what this
+	// endpoint will ever use are accepted, and the blocked allowance clamped.
+	ceiling: [24]u8
+	id_n, _ := varint_encode(ceiling[:], SETTING_QPACK_MAX_TABLE_CAPACITY)
+	value_n, _ := varint_encode(ceiling[id_n:], u64(MAX_TABLE_CAPACITY) + 1)
+	at := id_n + value_n
+	id_n, _ = varint_encode(ceiling[at:], SETTING_QPACK_BLOCKED_STREAMS)
+	value_n, _ = varint_encode(ceiling[at + id_n:], u64(MAX_BLOCKED_STREAMS) + 1)
+	at += id_n + value_n
+	lcount, lerror, _ := settings_decode(ceiling[:at], decoded_settings[:])
+	testing.expect(t, lerror == nil && lcount == 2)
+	applied, aerror, _ = settings_apply(decoded_settings[:lcount])
+	testing.expect(t, aerror == nil)
+	testing.expect_value(t, applied.qpack_max_table, MAX_TABLE_CAPACITY + 1)
+	testing.expect_value(t, applied.qpack_blocked_streams, u32(MAX_BLOCKED_STREAMS))
+	id_n, _ = varint_encode(ceiling[:], SETTING_QPACK_MAX_TABLE_CAPACITY)
+	value_n, _ = varint_encode(ceiling[id_n:], u64(max(u32)) + 1)
+	_, serror, _ = settings_decode(ceiling[:id_n + value_n], decoded_settings[:])
+	testing.expect(t, serror == Error_Code.H3_Excessive_Load)
+
+	short: [1]u8 = {0xa5}
+	before := short
+	_, rejected := frame_encode(short[:], FRAME_DATA, []u8{1, 2, 3})
+	testing.expect(t, rejected == .Destination_Undersized && short == before)
+	_, rejected = frame_encode(short[:], 0x02, []u8{})
+	testing.expect(t, rejected == .Invalid_Input && short == before)
+}
+
+@(test)
+h3_stream_admission :: proc(t: ^testing.T) {
+	original := context
+	defer context = original
+	context.allocator, context.temp_allocator = codec_guard(), codec_guard()
+
+	testing.expect(t, uni_class(STREAM_CONTROL) == .Control)
+	testing.expect(t, uni_class(STREAM_ENCODER) == .Encoder)
+	testing.expect(t, uni_class(STREAM_DECODER) == .Decoder)
+	testing.expect(t, uni_class(0x04) == .Grease && uni_class(0x21) == .Grease)
+
+	class, id, consumed, decoded := uni_preamble([]u8{0x00})
+	testing.expect(t, decoded == nil && class == .Control && consumed == 1 && id == 0)
+	class, id, consumed, decoded = uni_preamble([]u8{0x01, 0x04})
+	testing.expect(t, decoded == nil && class == .Push && id == 4 && consumed == 2)
+
+	ends: Endpoint_Streams
+	testing.expect(t, test_error(uni_accept(&ends, .Control)) == nil && ends.control)
+	testing.expect(t, test_error(uni_accept(&ends, .Control)) == .H3_Stream_Creation_Error)
+	testing.expect(t, test_error(uni_accept(&ends, .Encoder)) == nil)
+	testing.expect(t, test_error(uni_accept(&ends, .Encoder)) == .H3_Stream_Creation_Error)
+	testing.expect(t, test_error(uni_accept(&ends, .Decoder)) == nil)
+	testing.expect(t, test_error(uni_accept(&ends, .Decoder)) == .H3_Stream_Creation_Error)
+	testing.expect(t, test_error(uni_accept(&ends, .Grease)) == nil)
+
+	control := Stream {
+		class = .Control,
+	}
+
+	testing.expect(t, test_error(stream_frame(&control, .Client, 0x02)) == .H3_Frame_Unexpected)
+	testing.expect(t, !control.settings_seen)
+	testing.expect(t, test_error(stream_frame(&control, .Client, FRAME_DATA)) == .H3_Missing_Settings)
+	testing.expect(t, test_error(stream_frame(&control, .Client, FRAME_SETTINGS)) == nil && control.settings_seen)
+	testing.expect(t, test_error(stream_frame(&control, .Client, FRAME_SETTINGS)) == .H3_Frame_Unexpected)
+	testing.expect(t, test_error(stream_frame(&control, .Server, FRAME_MAX_PUSH_ID)) == .H3_Frame_Unexpected)
+	testing.expect(t, test_error(stream_frame(&control, .Client, FRAME_MAX_PUSH_ID)) == nil)
+	// No push exists on these connections, so no push ID can be cancelled.
+	testing.expect(t, test_error(stream_frame(&control, .Client, FRAME_CANCEL_PUSH)) == .H3_Id_Error)
+	testing.expect(t, test_error(stream_frame(&control, .Server, FRAME_CANCEL_PUSH)) == .H3_Id_Error)
+	testing.expect(t, test_error(stream_frame(&control, .Client, 0x21)) == nil)
+
+	request := Stream {
+		class = .Request,
+	}
+
+	testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_DATA)) == .H3_Frame_Unexpected)
+	testing.expect(t, !request.body)
+
+	for _ in 0 ..< MAX_INFORMATIONAL {
+		testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_HEADERS)) == nil)
+	}
+
+	testing.expect_value(t, request.headers, MAX_INFORMATIONAL)
+	saved := request
+	testing.expect(t, error_code(stream_frame(&request, .Client, FRAME_HEADERS)) == .H3_Excessive_Load)
+	testing.expect(t, request == saved)
+	request = Stream {
+		class = .Request,
+	}
+
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_HEADERS)) == nil)
+	testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_PUSH_PROMISE)) == .H3_Frame_Unexpected)
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_PUSH_PROMISE)) == nil)
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_DATA)) == nil && request.body)
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_HEADERS)) == nil && request.trailers)
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_DATA)) == .H3_Frame_Unexpected)
+	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_HEADERS)) == .H3_Frame_Unexpected)
+
+	tunnel := Stream {
+		class   = .Request,
+		headers = 1,
+		tunnel  = true,
+	}
+
+	testing.expect(t, test_error(stream_frame(&tunnel, .Client, FRAME_DATA)) == nil)
+	testing.expect(t, test_error(stream_frame(&tunnel, .Client, FRAME_HEADERS)) == .H3_Frame_Unexpected)
+
+	push := Stream {
+		class = .Push,
+	}
+
+	testing.expect(t, test_error(stream_frame(&push, .Server, FRAME_PUSH_PROMISE)) == .H3_Frame_Unexpected)
+	encoder := Stream {
+		class = .Encoder,
+	}
+
+	testing.expect(t, test_error(stream_frame(&encoder, .Client, FRAME_DATA)) == .Invalid_Input)
+}
+
+Sink_Probe :: struct {
+	received:       u64,
+	finals, pauses: int,
+	failed:         bool,
+}
+@(private)
+sink_probe_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
+	p := cast(^Sink_Probe)data
+
+	if final {
+		p.finals += 1
+		return 0, .Ready
+	}
+
+	if p.pauses > 0 {
+		p.pauses -= 1
+		return 0, .Pending
+	}
+
+	n := min(13, len(chunk))
+
+	for value in chunk[:n] {
+		if value != 1 {
+			p.failed = true
+		}
+	}
+
+	p.received += u64(n)
+
+	return n, .Ready
+}
+@(test)
+h3_body_sink_streams_large_single_data_frame_with_partial_pending :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	p := Sink_Probe {
+		pauses = 2,
+	}
+
+	sink := Body_Sink {
+		data  = &p,
+		write = sink_probe_write,
+	}
+
+	c.request.body_sink = &sink
+	s := &c.streams[0]
+	s.used = true
+	s.n = trailer_test_frame(c, s.buf[:], []Field{{":status", "200", false}}, .Response)
+	client_parse_response(c, s)
+	s.n = 0
+	s.parsed = 0
+	SIZE :: 128 * 1024
+	at, e := varint_encode(s.buf[:], FRAME_DATA)
+	assert(e == nil)
+	ln, le := varint_encode(s.buf[at:], SIZE)
+	assert(le == nil)
+	s.n = at + ln
+	client_parse_response(c, s)
+	s.n = 0
+	s.parsed = 0
+	total := 0
+
+	for total < SIZE {
+		n := min(512, SIZE - total)
+
+		for &v in s.buf[:n] {
+			v = 1
+		}
+
+		s.n = n
+		s.parsed = 0
+
+		for s.parsed < s.n && !s.discard {
+			client_parse_response(c, s)
+		}
+
+		total += n
+	}
+
+	s.fin = true
+	s.n = 0
+	s.parsed = 0
+	client_parse_response(c, s)
+	testing.expect_value(t, c.err, .None)
+	testing.expect(t, c.response_ready && !c.dead && !p.failed)
+	testing.expect_value(t, p.received, SIZE)
+	testing.expect_value(t, c.received_bytes, SIZE)
+	testing.expect_value(t, c.body_len, 0)
+	testing.expect_value(t, p.finals, 1)
+}
+@(test)
+h3_inline_body_limit_preserves_connection_for_later_exchange :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	s := &c.streams[0]
+	s.used = true
+	c.have_status = true
+	c.status = 200
+	s.message = {
+		headers       = 1,
+		final_headers = true,
+	}
+
+	c.body_len = CLIENT_BODY
+	c.received_bytes = CLIENT_BODY
+	s.buf[0] = 0
+	s.n = 1
+	s.frame_active = true
+	s.frame_kind = FRAME_DATA
+	s.frame_remaining = 1
+	client_parse_response(c, s)
+	testing.expect_value(t, c.err, .Body_Limit)
+	testing.expect(t, s.discard && c.response_ready && !c.dead)
+}
+
+@(test)
+extended_connect_settings_and_explicit_directional_codec :: proc(t: ^testing.T) {
+	fields := [5]Field {
+		{":method", "CONNECT", false},
+		{":protocol", "websocket", false},
+		{":scheme", "https", false},
+		{":authority", "example.invalid", false},
+		{":path", "/socket", false},
+	}
+
+	testing.expect(t, test_error(section_check(fields[:], .Request)) != nil)
+	testing.expect_value(t, test_error(section_check(fields[:], .Request, true)), nil)
+	fields[0].value = "GET"
+	testing.expect(t, test_error(section_check(fields[:], .Request, true)) != nil)
+	fields[0].value = "CONNECT"
+	fields[1].value = ""
+	testing.expect(t, test_error(section_check(fields[:], .Request, true)) != nil)
+	ordinary := [2]Field{{":method", "CONNECT", false}, {":authority", "example.invalid:443", false}}
+	testing.expect_value(t, test_error(section_check(ordinary[:], .Request)), nil)
+
+	for value in 0 ..< 3 {
+		settings := [1]Setting{{SETTING_ENABLE_CONNECT_PROTOCOL, u64(value)}}
+		_, e, _ := settings_apply(settings[:])
+		testing.expect(t, (e == nil) == (value < 2))
+	}
+}
+
+// Fixed seed, bounded rounds: frames and SETTINGS payloads from the matching
+// encoders, then flipped, inserted, overwritten and truncated copies, and raw
+// noise. The decoders must return an error or a value within bounds, and never
+// consume more than they were given.
+FRAME_FUZZ_ROUNDS :: 300_000
+
+@(test)
+frame_decoders_survive_mutated_and_random_input :: proc(t: ^testing.T) {
+	original := context
+	defer context = original
+	context.allocator, context.temp_allocator = codec_guard(), codec_guard()
+
+	state := u64(0x9e3779b97f4a7c15)
+	types := [?]u64{0x0, 0x1, 0x3, 0x4, 0x5, 0x7, 0xd, 0x21, 0x40, 0x1f * 3 + 0x21, 1 << 20}
+	ids := [?]u64{0x1, 0x6, 0x7, 0x8, 0x9, 0x33, 0x2, 0x5, 1 << 20}
+
+	payload: [96]u8
+	wire: [128]u8
+	mutated: [160]u8
+	settings: [4]Setting
+	accepted_frames, accepted_settings := 0, 0
+
+	for round in 0 ..< FRAME_FUZZ_ROUNDS {
+		// A SETTINGS payload from the encoder, or arbitrary bytes.
+		count := int(fuzz_next(&state) % u64(len(settings) + 1))
+		for i in 0 ..< count {
+			settings[i] = {ids[fuzz_next(&state) % u64(len(ids))], fuzz_next(&state) % 5000}
+		}
+		size, _, _ := settings_encode(payload[:], settings[:count])
+		type := types[fuzz_next(&state) % u64(len(types))]
+
+		if round % 3 == 0 {
+			size = int(fuzz_next(&state) % 24)
+			for i in 0 ..< size {
+				payload[i] = u8(fuzz_next(&state))
+			}
+		} else if type != 0x4 {
+			size = int(fuzz_next(&state) % 24)
+		}
+
+		framed, encoded := frame_encode(wire[:], type, payload[:size])
+		if encoded != nil {
+			continue
+		}
+
+		input := fuzz_mutate(&state, wire[:framed], mutated[:])
+		limit := u64(1) + fuzz_next(&state) % 64
+
+		frame, consumed, error, _ := frame_decode(input, limit)
+		if error == nil {
+			accepted_frames += 1
+			testing.expect(t, consumed > 0 && consumed <= len(input), "consumed outside the input")
+			testing.expect(t, u64(len(frame.payload)) <= limit, "a payload over the limit")
+			testing.expect(t, consumed >= len(frame.payload), "a payload larger than its frame")
+		} else {
+			testing.expect_value(t, consumed, 0)
+		}
+
+		// The SETTINGS payload decoder on the mutated bytes, whole or not.
+		body := input[min(len(input), int(fuzz_next(&state) % 4)):]
+		decoded: [MAX_SETTINGS]Setting
+		got, settings_error, _ := settings_decode(body, decoded[:])
+		if settings_error == nil {
+			accepted_settings += 1
+			testing.expect(t, got >= 0 && got <= MAX_SETTINGS, "more settings than allowed")
+			_, _, _ = settings_apply(decoded[:got])
+		} else {
+			testing.expect_value(t, got, 0)
+		}
+
+		// Varints and the unidirectional stream preamble.
+		value, taken, varint_error := varint_decode(input)
+		testing.expect(t, taken >= 0 && taken <= len(input), "a varint consumed outside the input")
+		testing.expect(t, varint_error != nil || (taken > 0 && value < 1 << 62), "a varint out of range")
+		_, _, preamble, preamble_error := uni_preamble(input)
+		testing.expect(t, preamble >= 0 && preamble <= len(input), "a preamble consumed outside the input")
+		_ = preamble_error
+	}
+
+	testing.expectf(
+		t,
+		accepted_frames > FRAME_FUZZ_ROUNDS / 10 && accepted_settings > FRAME_FUZZ_ROUNDS / 20,
+		"the mutations should keep some input valid: %d frames, %d settings",
+		accepted_frames,
+		accepted_settings,
+	)
+}
+
+@(private)
+fuzz_next :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+	return state^
+}
+
+@(private)
+fuzz_mutate :: proc(state: ^u64, wire: []u8, storage: []u8) -> []u8 {
+	length := min(len(wire), len(storage))
+	copy(storage[:length], wire[:length])
+
+	switch fuzz_next(state) % 8 {
+	case 0:
+		// Raw noise.
+		length = int(fuzz_next(state) % u64(min(len(storage), 40)))
+		for i in 0 ..< length {
+			storage[i] = u8(fuzz_next(state))
+		}
+		return storage[:length]
+	case 1:
+		// Left valid.
+		return storage[:length]
+	}
+
+	for _ in 0 ..< 1 + int(fuzz_next(state) % 3) {
+		switch fuzz_next(state) % 4 {
+		case 0:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] ~= u8(1) << (fuzz_next(state) % 8)
+			}
+		case 1:
+			if length < len(storage) {
+				at := int(fuzz_next(state) % u64(length + 1))
+				copy(storage[at + 1:length + 1], storage[at:length])
+				storage[at] = u8(fuzz_next(state))
+				length += 1
+			}
+		case 2:
+			if length > 0 {
+				length -= 1 + int(fuzz_next(state) % u64(min(length, 6)))
+			}
+		case:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] = u8(fuzz_next(state))
+			}
+		}
+	}
+
+	return storage[:length]
+}
+
+@(test)
+h3_stream_reset_accepts_terminal_state_and_preserves_core_failure :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	s.transport.initialized = true
+	s.transport.phase = .Established
+	slot := live_in_stream(s, 0)
+	s.transport.bufs[0] = {
+		used  = true,
+		id    = 0,
+		reset = true,
+	}
+
+	testing.expect(t, live_stream_reset(s, slot, .H3_Internal_Error) && !s.dead)
+	s.transport.bufs[0].reset = false
+	s.transport.bufs[0].fin_sent = true
+	testing.expect(t, live_stream_reset(s, slot, .H3_Internal_Error) && !s.dead)
+	s.transport.phase = .Failed
+	testing.expect(t, !live_stream_reset(s, slot, .H3_Internal_Error) && s.dead)
+}
+
+@(private = "file")
+scope_test_response :: proc(count: int, line: u8) -> (dead: bool, err: Client_Error, ready: bool) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	c.request.method = "GET"
+	s := &c.streams[0]
+	s.used = true
+	s.message.class = .Request
+	length := 2 + count
+	at := copy(s.buf[:], []u8{0x01, 0x40 | u8(length >> 8), u8(length), 0, 0, 0xd9})
+
+	for _ in 1 ..< count {
+		s.buf[at] = line
+		at += 1
+	}
+
+	s.n = at
+	client_parse_response(c, s)
+
+	return c.dead, c.err, c.response_ready
+}
+
+// A response with more fields or more octets than the client holds for one
+// fails its exchange; the section is well formed and the connection lives.
+// 0xdf is accept-encoding, 0xfa strict-transport-security (static table).
+@(test)
+h3_client_response_over_its_field_limits_fails_only_the_exchange :: proc(t: ^testing.T) {
+	dead, err, ready := scope_test_response(64, 0xdf)
+	testing.expect(t, !dead && err == .None)
+
+	for sample in ([][2]int{{65, 0xdf}, {128, 0xdf}, {129, 0xdf}, {90, 0xfa}}) {
+		dead, err, ready = scope_test_response(sample[0], u8(sample[1]))
+		testing.expectf(t, !dead && err == .Protocol && ready, "%d fields: dead %v error %v", sample[0], dead, err)
+	}
+}
+
+// A request that ends before anything of it was written or encoded leaves no
+// trace: no reset for a stream the transport never opened, and its ID and
+// slot are free for the next request.
+@(test)
+h3_client_request_given_up_before_it_began_returns_its_stream :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.want_id = 8
+	c.next_bidi = 12
+	c.request_queued = true
+	stream := &c.streams[0]
+	stream.used = true
+	stream.id = 8
+	client_exchange_error(c, stream, .Cancelled, "cancelled", .H3_Request_Cancelled)
+	testing.expect(t, c.err == .Cancelled && c.response_ready && c.request_fin)
+	testing.expect_value(t, c.next_bidi, u64(8))
+	testing.expect(t, !stream.used && !stream.cancel_pending)
+}
+
+@(test)
+h3_settings_decode_single_pass_contract :: proc(t: ^testing.T) {
+	dst: [4]Setting
+	good := [?]u8{0x06, 0x40, 0x64, 0x01, 0x07}
+	count, error, _ := settings_decode(good[:], dst[:])
+	testing.expect(t, error == nil && count == 2)
+	testing.expect(t, dst[0] == Setting{6, 100} && dst[1] == Setting{1, 7})
+
+	// Scan errors win over an undersized destination and leave dst untouched.
+	duplicate := [?]u8{0x01, 0x01, 0x01, 0x02}
+	before := dst
+	_, error, _ = settings_decode(duplicate[:], dst[:1])
+	testing.expect(t, error == Error_Code.H3_Settings_Error)
+	_, error, _ = settings_decode(duplicate[:], dst[:])
+	testing.expect(t, error == Error_Code.H3_Settings_Error && dst == before)
+	truncated := [?]u8{0x01}
+	_, error, _ = settings_decode(truncated[:], dst[:])
+	testing.expect(t, error == Error_Code.H3_Frame_Error && dst == before)
+
+	_, error, _ = settings_decode(good[:], dst[:1])
+	testing.expect_value(t, error, HTTP3_Error.Destination_Undersized)
+	testing.expect(t, dst == before)
+}
+
+@(private)
+trailer_test_frame :: proc(c: ^Client, dst: []u8, fields: []Field, kind: Section_Kind) -> int {
+	block: [2048]u8
+	n, error, _ := headers_encode(&c.enc, 0, block[:], fields, kind)
+	assert(error == nil)
+	written, frame_error := frame_encode(dst, FRAME_HEADERS, block[:n])
+	assert(frame_error == nil)
+
+	return written
+}
+
+@(test)
+h3_response_trailers_with_and_without_data_preserve_final_headers :: proc(t: ^testing.T) {
+	for body in ([]string{"", "body"}) {
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		stream := &client.streams[0]
+		stream.used = true
+		stream.fin = true
+		length := "0"
+
+		if len(body) > 0 {
+			length = "4"
+		}
+
+		stream.n = trailer_test_frame(
+			client,
+			stream.buf[:],
+			[]Field{{":status", "200", false}, {"content-length", length, false}},
+			.Response,
+		)
+
+		if len(body) > 0 {
+			n, e := frame_encode(stream.buf[stream.n:], FRAME_DATA, transmute([]u8)body)
+			assert(e == nil)
+			stream.n += n
+		}
+
+		stream.n += trailer_test_frame(client, stream.buf[stream.n:], []Field{{"x-checksum", "abc", false}}, .Trailer)
+		client_parse_response(client, stream)
+		testing.expect_value(t, client.err, .None)
+		testing.expect(t, client.response_ready && !client.dead)
+		testing.expect_value(t, client.status, 200)
+		testing.expect_value(t, client.header_count, 1)
+		testing.expect_value(t, client.trailer_count, 1)
+		testing.expect_value(t, string(client.body[:client.body_len]), body)
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
+@(test)
+h3_trailers_forbid_redefining_processed_message_fields :: proc(t: ^testing.T) {
+	for name in ([]string{":status", "content-length", "host", "authorization", "content-encoding", "set-cookie"}) {
+		fields := []Field{{name, "value", false}}
+		error, scope := trailers_check(fields)
+		testing.expect_value(t, error, Error_Code.H3_Message_Error)
+		testing.expect_value(t, scope, .Stream)
+	}
+
+	testing.expect_value(t, test_error(trailers_check([]Field{{"x-checksum", "abc", false}})), nil)
+}
+
+@(test)
+h3_varint_rfc9000 :: proc(t: ^testing.T) {
+	original := context
+	defer context = original
+	context.allocator, context.temp_allocator = codec_guard(), codec_guard()
+
+	cases := [?]struct {
+		value: u64,
+		hex:   string,
+	}{{37, "25"}, {15293, "7bbd"}, {494878333, "9d7f3e7d"}, {151288809941952652, "c2197c5eff14e88c"}}
+	for item in cases {
+		raw: [8]u8
+		wire := codec_hex(item.hex, raw[:])
+		encoded: [8]u8
+		for &b in encoded {
+			b = 0xa5
+		}
+		size, encoded_error := varint_encode(encoded[:], item.value)
+		testing.expect(t, encoded_error == nil && size == len(wire))
+		testing.expect(t, string(encoded[:size]) == string(wire))
+		value, consumed, decoded := varint_decode(wire)
+		testing.expect(t, decoded == nil && consumed == len(wire) && value == item.value)
+
+		for cut in 0 ..< len(wire) {
+			_, short_n, short := varint_decode(wire[:cut])
+			testing.expect(t, short == .Need_Input && short_n == 0)
+		}
+	}
+
+	nonminimal := [2]u8{0x40, 0x25}
+	value, consumed, decoded := varint_decode(nonminimal[:])
+	testing.expect(t, decoded == nil && value == 37 && consumed == 2)
+	truncated := [1]u8{0x40}
+	_, consumed, decoded = varint_decode(truncated[:])
+	testing.expect(t, decoded == .Need_Input && consumed == 0)
+
+	short: [1]u8 = {0xa5}
+	before := short
+	size, rejected := varint_encode(short[:], 15293)
+	testing.expect(t, size == 0 && rejected == .Destination_Undersized)
+	testing.expect(t, short == before)
+	_, overflow := varint_encode(short[:], MAX_VARINT + 1)
+	testing.expect(t, overflow == .Integer_Overflow && short == before)
+}

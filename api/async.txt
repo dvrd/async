@@ -22,6 +22,7 @@ Budget_Error	alias	budget.Error
 Budget_Lease	alias	budget.Lease
 Budget_Limits	alias	budget.Limits
 Budget_Scope	alias	budget.Scope
+Budget_Scope_Error	alias	budget.Scope_Error
 Budget_Snapshot	alias	budget.Snapshot
 CLIENT_DEFAULT_CONNECTIONS	const	6
 CLIENT_DEFAULT_DIAL_TIMEOUT	const	10 * time.Second
@@ -30,21 +31,27 @@ CLIENT_NO_DEADLINE	const	Deadline{at = max(i64), epoch = 0}
 CODING_DEFAULT_GZIP_LEVEL	const	6
 CODING_ONE_SHOT_MAX_INPUT	const	1 << 20
 Capacity	alias	rt.Capacity
+Cert_Pool	alias	tls_api.Cert_Pool
+Certificate	alias	tls_api.Certificate
+Certificate_Error	alias	tls_api.Certificate_Error
+Certificate_Request_Info	alias	tls_api.Certificate_Request_Info
+Certificate_Stats	alias	tls_api.Certificate_Stats
 Client	struct	struct
 Client_Auth_Config	alias	tls_api.Client_Auth_Config
-Client_Auth_Mode	alias	tls_api.Client_Auth_Mode
+Client_Auth_Type	alias	tls_api.Client_Auth_Type
 Client_Config	struct	struct
 Client_Exchange	struct	struct
-Client_Failure	struct	struct
+Client_Hello_Info	alias	tls_api.Client_Hello_Info
 Client_Response	struct	struct
 Coding	alias	http_api.Content_Coding
-Coding_Decode_Error	alias	step_api.Decode_Error
-Coding_Decode_Result	alias	step_api.Decode_Result
-Coding_Decode_Status	alias	step_api.Decode_Status
+Coding_Decode_Error	alias	compress_api.Decode_Error
+Coding_Decode_Result	alias	compress_api.Decode_Result
+Coding_Decode_Status	alias	compress_api.Decode_Status
 Config	alias	rt.Config
 Connecting_Socket	alias	rt.Connecting_Socket
-Credential_Error	alias	credential_store.Error
-Credential_Store	alias	credential_store.Store
+Connection_Executor	struct	struct
+Connection_Fault	enum	enum u8
+Connection_Transport	struct	struct
 DEFAULT_CONFIG	alias	rt.DEFAULT_CONFIG
 DIAL_DNS_ATTEMPT_TIMEOUT	alias	time.Second
 DIAL_DNS_IDS	const	64
@@ -63,27 +70,27 @@ Deferred	struct	struct
 Deferred_Producer	struct	struct
 Dial_Config	struct	struct
 Dial_TLS	struct	struct
-Error	alias	rt.Error
-Error_Kind	alias	rt.Error_Kind
-Exchange_Body	alias	exchange_api.Exchange
-Exchange_Config	alias	exchange_api.Config
-Exchange_Error	alias	exchange_api.Error
-Exchange_Error_Kind	alias	exchange_api.Error_Kind
-Exchange_State	alias	exchange_api.State
-Exchange_Submit_Result	alias	exchange_api.Submit_Result
-H1_Client_Config	struct	struct
+Error	union	union #shared_nil
+Exchange_Backing	alias	budget.Chunk_Backing
+Exchange_Body	struct	struct
+Exchange_Config	struct	struct
+Exchange_State	enum	enum
+Exchange_Submit_Result	enum	enum
+General_Error	alias	rt.General_Error
+Get_Certificate	alias	tls_api.Get_Certificate
+Get_Client_Certificate	alias	tls_api.Get_Client_Certificate
 H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
 H1_DEFAULT_INFORMATIONAL	const	7
 H1_DEFAULT_MAX_REQUESTS	const	100
 H1_DEFAULT_MIN_TRANSFER_RATE	const	500
 H1_DEFAULT_TIMEOUT	const	5 * time.Second
 H1_Exchange	struct	struct
-H1_Failure	struct	struct
-H1_Handler	type	#type proc(c: ^H1_Server_Connection, request: ^H1_Request, user: rawptr) -> Resume_Result
+H1_Exchange_Config	struct	struct
+H1_Handler	type	#type proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 H1_Request	struct	struct
 H1_Response	struct	struct
+H1_Server	struct	struct
 H1_Server_Config	struct	struct
-H1_Server_Connection	struct	struct
 H1_Server_Stats	struct	struct
 H1_Upgrade	struct	struct
 H2_CLIENT_DEFAULT_LIMITS	const	H2_Limits
@@ -97,9 +104,8 @@ H2_DEFAULT_INFORMATIONAL	const	7
 H2_DEFAULT_INGRESS	const	16 * mem.Kilobyte
 H2_DEFAULT_RESPONSE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_SETTINGS_TIMEOUT	const	10 * time.Second
-H2_Engine_Error	alias	http2_api.Error
+H2_Error_Code	alias	http2_api.Error_Code
 H2_Exchange	struct	struct
-H2_Failure	struct	struct
 H2_Handler	type	#type proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
 H2_Limits	alias	http2_api.Limits
 H2_Request	struct	struct
@@ -128,7 +134,6 @@ H3_DEFAULT_UNPRODUCTIVE_FRAMES	alias	http3.UNPRODUCTIVE_FRAMES
 H3_DEFAULT_UNPRODUCTIVE_REFILL	alias	http3.UNPRODUCTIVE_REFILL
 H3_Early_Policy	type	#type proc(request: ^H3_Request, user: rawptr) -> bool
 H3_Exchange	struct	struct
-H3_Failure	struct	struct
 H3_Handler	type	#type proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result
 H3_Idle_Config	alias	http3_api.Idle_Config
 H3_Listener	struct	struct
@@ -144,30 +149,39 @@ H3_Response	struct	struct
 H3_Server_Tunnel	struct	struct
 H3_Server_Tunnel_Step	type	#type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result
 H3_Stream_Id	struct	struct
+HTTP2_Error	alias	http2_api.HTTP2_Error
+HTTP_Alt_Svc	alias	http_api.Alt_Svc
 HTTP_DEFAULT_MAX_BODY_SIZE	alias	http_api.DEFAULT_MAX_BODY_SIZE
+HTTP_Error	alias	http_api.HTTP_Error
+HTTP_Header	alias	http_api.Header
 HTTP_MAX_BODY_SIZE	alias	http_api.MAX_BODY_SIZE
 HTTP_MAX_HEADERS	alias	http_api.MAX_HEADERS
 HTTP_MAX_HEADER_SIZE	alias	http_api.MAX_HEADER_SIZE
 HTTP_MAX_REDIRECTS	alias	http_api.MAX_REDIRECTS
+HTTP_Method	alias	http_api.Method
+HTTP_Parse_Error	alias	http_api.Error
+HTTP_Request	alias	http_api.Request
+HTTP_Response_Head	alias	http_api.Response_Head
+HTTP_Status	alias	http_api.HTTP_Status
+HTTP_URL	alias	http_api.URL
 Handler	type	#type proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result
-Http_Alt_Svc	alias	http_api.Alt_Svc
-Http_Error	alias	http_api.Error
-Http_Error_Kind	alias	http_api.Error_Kind
-Http_Header	alias	http_api.Header
-Http_Method	alias	http_api.Method
-Http_Request	alias	http_api.Request
-Http_Response_Head	alias	http_api.Response_Head
-Http_Status	alias	http_api.HTTP_Status
-Http_URL	alias	http_api.URL
-Offload_Error	alias	offload_api.Error
-Offload_Handle	alias	offload_api.Handle
-Offload_Notification	alias	offload_api.Notification
-Offload_Pool	alias	offload_api.Pool
-Offload_Work	alias	offload_api.Work
-Offload_Work_Context	alias	offload_api.Work_Context
+OFFLOAD_MAX_CAPACITY	const	65_536
+OFFLOAD_MAX_WORKERS	const	64
+Offload_Config	struct	struct
+Offload_Error	enum	enum
+Offload_Handle	struct	struct
+Offload_Notification	struct	struct
+Offload_Outcome	enum	enum
+Offload_Pool	struct	struct
+Offload_Stats	struct	struct
+Offload_View	struct	struct
+Offload_Work	struct	struct
+Offload_Work_Context	struct	struct
 Owned_Chunk	alias	owned_api.Chunk
-Owned_Error	alias	owned_api.Error
+Owned_Chunk_Error	alias	owned_api.Error
+Owned_Error	alias	owned_api.Owned_Error
 Peer_Identity	alias	tls_api.Peer_Identity
+Platform_Error	alias	rt.Platform_Error
 Protocol	enum	enum
 QUIC_Reset_Config	alias	quic_api.Reset_Config
 QUIC_Reset_Error	alias	quic_api.Reset_Error
@@ -177,31 +191,38 @@ QUIC_Retry_Tokens	alias	quic_api.Retry_Tokens
 Reserve_Metrics	alias	rt.Reserve_Metrics
 Resolve	struct	struct
 Resume_Result	alias	rt.Resume_Result
-Root_Pool	alias	tls_api.Root_Pool
 Runtime	alias	rt.Runtime
+Runtime_Error	alias	rt.Error
 Runtime_Snapshot	alias	rt.Runtime_Snapshot
 SERVER_DEFAULT_BACKLOG	const	128
+SERVER_DEFAULT_HANDSHAKES	const	128
 STREAM_DEFAULT_STAGING	const	16 * mem.Kilobyte
 Scope_Tree	alias	budget.Scope_Tree
 Server	struct	struct
 Server_Config	struct	struct
-Server_Failure	struct	struct
 Server_Request	struct	struct
 Server_Response	struct	struct
 Server_Ticket_Config	alias	tls_api.Server_Ticket_Config
 Server_Ticket_Keys	alias	tls_api.Server_Ticket_Keys
 Session	alias	tls_api.Session
 Session_Cache	alias	tls_api.Session_Cache
-Signal	alias	signal_api.Signal
+Signal	struct	struct
 Socket	alias	rt.Socket
 Stream	struct	struct
 Stream_Config	struct	struct
-Stream_Failure	struct	struct
 Stream_Kind	enum	enum
 Stream_Probe	alias	rt.Stream_Probe
+TLS_Authentication_Error	alias	tls_api.Authentication_Error
+TLS_Cert_Pool_Error	alias	tls_api.Cert_Pool_Error
+TLS_Client_Error	alias	tls_api.Client_Error
 TLS_Error	alias	tls_api.Error
 TLS_General_Error	alias	tls_api.General_Error
+TLS_Handshake_Error	alias	tls_api.Handshake_Error
+TLS_Hello_Error	alias	tls_api.Hello_Error
+TLS_IO_Error	alias	tls_api.IO_Error
 TLS_Protocol_Error	alias	tls_api.Protocol_Error
+TLS_Record_Error	alias	tls_api.Record_Error
+TLS_Server_Handshake_Error	alias	tls_api.Server_Handshake_Error
 Task	alias	rt.Task
 Task_State	alias	rt.Task_State
 WRITE_PARTS_MAX	alias	rt.WRITE_PARTS_MAX
@@ -209,7 +230,6 @@ WS_Accept_Policy	struct	struct
 WS_Client_Options	struct	struct
 WS_Close	struct	struct
 WS_Close_Reason	enum	enum
-WS_Config	struct	struct
 WS_DEFAULT_CLOSE_TIMEOUT	alias	time.Second
 WS_DEFAULT_FRAGMENTS	const	1024
 WS_DEFAULT_FRAME_BYTES	const	64 * mem.Kilobyte
@@ -221,8 +241,8 @@ WS_DEFAULT_OUTPUT_BYTES	alias	WS_DEFAULT_MESSAGE_BYTES
 WS_DEFAULT_WRITE_TIMEOUT	const	5 * time.Second
 WS_Dial	struct	struct
 WS_Dial_Config	struct	struct
+WS_Error	alias	websocket_api.Error
 WS_Events	struct	struct
-WS_Failure	struct	struct
 WS_Frame_Error	alias	websocket_api.Frame_Error
 WS_MAX_MESSAGE_BYTES	const	64 * mem.Megabyte
 WS_MAX_TIMEOUT	const	24 * time.Hour
@@ -233,6 +253,7 @@ WS_PING_OFF	const	time.Duration(-1)
 WS_Refusal	struct	struct
 WS_Role	enum	enum
 WS_Session	struct	struct
+WS_Session_Config	struct	struct
 WS_Stats	struct	struct
 WS_Tunnel	union	union
 WS_Upgrade_Error	alias	websocket_api.Upgrade_Error
@@ -288,6 +309,15 @@ budget_stats	alias	budget.stats
 cancel	alias	rt.cancel
 cancelled	alias	rt.cancelled
 capacity	alias	rt.capacity
+cert_pool_destroy	alias	tls_api.cert_pool_destroy
+cert_pool_load_file	alias	tls_api.cert_pool_load_file
+cert_pool_load_system	alias	tls_api.cert_pool_load_system
+cert_pool_parse	alias	tls_api.cert_pool_parse
+certificate_destroy	alias	tls_api.certificate_destroy
+certificate_fingerprint	alias	tls_api.certificate_fingerprint
+certificate_from_pem	alias	tls_api.certificate_from_pem
+certificate_replace	alias	tls_api.certificate_replace
+certificate_stats	alias	tls_api.certificate_stats
 check_stream_owner	alias	rt.check_stream_owner
 client_begin	proc	proc(c: ^Client, task: ^Task, config: Client_Config) -> Error
 client_cancel	proc	proc(c: ^Client) -> Resume_Result
@@ -295,13 +325,17 @@ client_destroy	proc	proc(c: ^Client)
 client_exchange_begin	proc	proc(
 client_exchange_cancel	proc	proc(x: ^Client_Exchange)
 client_exchange_destroy	proc	proc(x: ^Client_Exchange)
-client_exchange_failure	proc	proc(x: ^Client_Exchange) -> Client_Failure
-client_exchange_finish	proc	proc(x: ^Client_Exchange, trailers: []Http_Header = nil) -> Error
+client_exchange_failure	proc	proc(x: ^Client_Exchange) -> Error
+client_exchange_failure_protocol	proc	proc(x: ^Client_Exchange) -> Protocol
+client_exchange_fallback_failure	proc	proc(x: ^Client_Exchange) -> Error
+client_exchange_finish	proc	proc(x: ^Client_Exchange, trailers: []HTTP_Header = nil) -> Error
 client_exchange_head	proc	proc(x: ^Client_Exchange) -> (Client_Response, Error)
+client_exchange_not_processed	proc	proc(x: ^Client_Exchange) -> bool
+client_exchange_peer_code	proc	proc(x: ^Client_Exchange) -> u64
 client_exchange_protocol	proc	proc(x: ^Client_Exchange) -> (Protocol, bool)
 client_exchange_read	proc	proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error)
 client_exchange_sent	proc	proc(x: ^Client_Exchange) -> (on_wire: bool, response_started: bool)
-client_exchange_trailers	proc	proc(x: ^Client_Exchange) -> []Http_Header
+client_exchange_trailers	proc	proc(x: ^Client_Exchange) -> []HTTP_Header
 client_exchange_write	proc	proc(x: ^Client_Exchange, data: []u8) -> (int, Error)
 client_resume	proc	proc(c: ^Client) -> Resume_Result
 client_shutdown	proc	proc(c: ^Client, deadline: Deadline) -> Error
@@ -314,8 +348,20 @@ coding_encode_smaller	proc	proc(coding: Coding, input: []u8, allocator: mem.Allo
 coding_negotiate	proc	proc(accept_encoding: string, offered := bit_set[Coding]{.Gzip, .Brotli}) -> Coding
 coding_token	alias	http_api.content_coding_token
 connect_bound_endpoint	alias	rt.connect_bound_endpoint
-credential_store_destroy	proc	proc(s: ^Credential_Store) -> Credential_Error
-credential_store_from_pem	proc	proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Credential_Store, Credential_Error)
+connection_abort	proc	proc(e: ^Connection_Executor)
+connection_budget_error	proc	proc(s: ^Connection_Executor) -> net.Network_Error
+connection_drive	proc	proc(e: ^Connection_Executor) -> rt.Resume_Result
+connection_executor	proc	proc(s: ^Connection_Executor) -> net.Async_Executor
+connection_fault	proc	proc(e: ^Connection_Executor) -> Connection_Fault
+connection_init_executor	proc	proc(
+connection_init_transport	proc	proc(s: ^Connection_Transport, e: ^Connection_Executor, socket: rt.Socket) -> rt.Error
+connection_linger	proc	proc(s: ^Connection_Transport, until: rt.Deadline) -> rt.Error
+connection_probe_stream	proc	proc(s: ^Connection_Transport) -> (rt.Stream_Probe, rt.Error)
+connection_quiescent	proc	proc(e: ^Connection_Executor) -> bool
+connection_set_request_budget	proc	proc(e: ^Connection_Executor, budget: rt.Deadline) -> rt.Error
+connection_stream	proc	proc(s: ^Connection_Transport) -> net.Async_Connection
+connection_tick_budget	proc	proc(s: ^Connection_Executor) -> time.Tick
+connection_wall_budget	proc	proc(s: ^Connection_Executor) -> time.Time
 deadline_after	alias	rt.deadline_after
 deadline_expired	proc	proc(r: ^Runtime, d: Deadline) -> bool
 deadline_from_tick	proc	proc(r: ^Runtime, t: time.Tick) -> Deadline
@@ -324,10 +370,10 @@ deadline_to_tick	proc	proc(r: ^Runtime, d: Deadline) -> time.Tick
 deadline_to_time	proc	proc(r: ^Runtime, d: Deadline) -> time.Time
 deadline_valid	alias	rt.deadline_valid
 deferred_begin	proc	proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error
-deferred_complete	proc	proc(p: ^Deferred_Producer) -> bool
 deferred_destroy	proc	proc(d: ^Deferred)
 deferred_poll	proc	proc(d: ^Deferred) -> bool
 deferred_producer	proc	proc(d: ^Deferred) -> (Deferred_Producer, Error)
+deferred_producer_complete	proc	proc(p: ^Deferred_Producer) -> bool
 deferred_producer_release	proc	proc(p: ^Deferred_Producer)
 destroy	alias	rt.destroy
 dial_begin	proc	proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error
@@ -335,24 +381,31 @@ dial_finish	proc	proc(s: ^Stream) -> Error
 dial_wait	proc	proc(s: ^Stream) -> Error
 dns_results	alias	rt.dns_results
 error_from_net	proc	proc(e: net.Network_Error) -> Error
+error_from_runtime	proc	proc(e: Runtime_Error) -> Error
 error_from_tls	proc	proc(e: TLS_Error) -> Error
-exchange_cancel	alias	exchange_api.cancel
-exchange_destroy	alias	exchange_api.destroy
-exchange_fail	alias	exchange_api.fail
-exchange_finish	alias	exchange_api.finish
-exchange_head	alias	exchange_api.head
-exchange_init	alias	exchange_api.init
-exchange_respond	alias	exchange_api.respond
-exchange_submit	alias	exchange_api.submit
+exchange_admission_error	proc	proc(item: ^Exchange_Body) -> budget.Scope_Error
+exchange_body	proc	proc(exchange: ^Exchange_Body) -> ([]u8, bool)
+exchange_cancel	proc	proc(exchange: ^Exchange_Body) -> bool
+exchange_complete	proc	proc(exchange: ^Exchange_Body) -> Error
+exchange_destroy	proc	proc(exchange: ^Exchange_Body)
+exchange_fail	proc	proc(exchange: ^Exchange_Body, reason: Error) -> bool
+exchange_finish	proc	proc(exchange: ^Exchange_Body) -> Error
+exchange_head	proc	proc(exchange: ^Exchange_Body) -> (http.Response_Head, bool)
+exchange_init	proc	proc(exchange: ^Exchange_Body, method: http.Method, config: Exchange_Config = {}, allocator := context.allocator) -> Error
+exchange_release_body	proc	proc(exchange: ^Exchange_Body) -> bool
+exchange_respond	proc	proc(exchange: ^Exchange_Body, head: http.Response_Head) -> Error
+exchange_retained_bytes	proc	proc(exchange: ^Exchange_Body) -> int
+exchange_submit	proc	proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk) -> Exchange_Submit_Result
+exchange_submit_backing	proc	proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> Exchange_Submit_Result
 finish_connect	alias	rt.finish_connect
 finish_dns	alias	rt.finish_dns
 finish_dns_connect	alias	rt.finish_dns_connect
 h1_exchange_begin	proc	proc(
 h1_exchange_cancel	proc	proc(x: ^H1_Exchange)
-h1_exchange_check	proc	proc(request: ^http.Request, content_length: i64) -> H1_Failure
+h1_exchange_check	proc	proc(request: ^http.Request, content_length: i64) -> Error
 h1_exchange_destroy	proc	proc(x: ^H1_Exchange)
 h1_exchange_detach	proc	proc(x: ^H1_Exchange) -> (H1_Upgrade, bool)
-h1_exchange_failure	proc	proc(x: ^H1_Exchange) -> H1_Failure
+h1_exchange_failure	proc	proc(x: ^H1_Exchange) -> Error
 h1_exchange_finish	proc	proc(x: ^H1_Exchange, trailers: []http.Header = nil) -> Error
 h1_exchange_head	proc	proc(x: ^H1_Exchange) -> (H1_Response, Error)
 h1_exchange_read	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error)
@@ -360,34 +413,37 @@ h1_exchange_reusable	proc	proc(x: ^H1_Exchange) -> bool
 h1_exchange_sent	proc	proc(x: ^H1_Exchange) -> (on_wire: bool, response_started: bool)
 h1_exchange_wait	proc	proc(x: ^H1_Exchange) -> Error
 h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
-h1_request_body_min_rate	proc	proc(c: ^H1_Server_Connection, rate: int) -> Error
-h1_request_defer	proc	proc(c: ^H1_Server_Connection) -> (Deferred_Producer, Error)
-h1_request_read	proc	proc(c: ^H1_Server_Connection, buffer: []u8) -> (int, Error)
-h1_respond	proc	proc(c: ^H1_Server_Connection, x: ^exchange.Exchange) -> Error
-h1_respond_upgrade	proc	proc(c: ^H1_Server_Connection, headers: []http.Header) -> Error
-h1_response_min_rate	proc	proc(c: ^H1_Server_Connection, rate: int) -> Error
+h1_request_body_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
+h1_request_defer	proc	proc(c: ^H1_Server) -> (Deferred_Producer, Error)
+h1_request_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
+h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
+h1_respond_upgrade	proc	proc(c: ^H1_Server, headers: []http.Header) -> Error
+h1_response_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 h1_server_begin	proc	proc(
-h1_server_cancel	proc	proc(c: ^H1_Server_Connection) -> Resume_Result
-h1_server_destroy	proc	proc(c: ^H1_Server_Connection)
-h1_server_detach	proc	proc(c: ^H1_Server_Connection) -> (H1_Upgrade, bool)
-h1_server_failure	proc	proc(c: ^H1_Server_Connection) -> H1_Failure
-h1_server_resume	proc	proc(c: ^H1_Server_Connection) -> Resume_Result
-h1_server_shutdown	proc	proc(c: ^H1_Server_Connection, deadline: Deadline)
-h1_server_stats	proc	proc(c: ^H1_Server_Connection) -> H1_Server_Stats
-h1_server_task	proc	proc(c: ^H1_Server_Connection) -> ^Task
+h1_server_cancel	proc	proc(c: ^H1_Server) -> Resume_Result
+h1_server_destroy	proc	proc(c: ^H1_Server)
+h1_server_detach	proc	proc(c: ^H1_Server) -> (H1_Upgrade, bool)
+h1_server_failure	proc	proc(c: ^H1_Server) -> Error
+h1_server_resume	proc	proc(c: ^H1_Server) -> Resume_Result
+h1_server_shutdown	proc	proc(c: ^H1_Server, deadline: Deadline)
+h1_server_stats	proc	proc(c: ^H1_Server) -> H1_Server_Stats
+h1_server_task	proc	proc(c: ^H1_Server) -> ^Task
 h2_client_begin	proc	proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_Client_Config) -> Error
 h2_client_can_open	proc	proc(c: ^H2_Client) -> bool
 h2_client_cancel	proc	proc(c: ^H2_Client) -> Resume_Result
 h2_client_destroy	proc	proc(c: ^H2_Client)
-h2_client_failure	proc	proc(c: ^H2_Client) -> H2_Failure
+h2_client_failure	proc	proc(c: ^H2_Client) -> Error
+h2_client_peer_code	proc	proc(c: ^H2_Client) -> u32
 h2_client_resume	proc	proc(c: ^H2_Client) -> Resume_Result
 h2_client_shutdown	proc	proc(c: ^H2_Client, deadline: Deadline) -> Error
 h2_exchange_begin	proc	proc(
 h2_exchange_cancel	proc	proc(x: ^H2_Exchange)
 h2_exchange_destroy	proc	proc(x: ^H2_Exchange)
-h2_exchange_failure	proc	proc(x: ^H2_Exchange) -> H2_Failure
+h2_exchange_failure	proc	proc(x: ^H2_Exchange) -> Error
 h2_exchange_finish	proc	proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error
 h2_exchange_head	proc	proc(x: ^H2_Exchange) -> (H2_Response, Error)
+h2_exchange_not_processed	proc	proc(x: ^H2_Exchange) -> bool
+h2_exchange_peer_code	proc	proc(x: ^H2_Exchange) -> u32
 h2_exchange_read	proc	proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error)
 h2_exchange_sent	proc	proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: bool)
 h2_exchange_trailers	proc	proc(x: ^H2_Exchange) -> []http.Header
@@ -395,21 +451,23 @@ h2_exchange_write	proc	proc(x: ^H2_Exchange, data: []u8) -> (int, Error)
 h2_request_body_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer, Error)
 h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
-h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^exchange.Exchange) -> Error
+h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
 h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
 h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 h2_server_begin	proc	proc(
 h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
 h2_server_destroy	proc	proc(s: ^H2_Server)
-h2_server_failure	proc	proc(s: ^H2_Server) -> H2_Failure
+h2_server_failure	proc	proc(s: ^H2_Server) -> Error
+h2_server_peer_code	proc	proc(s: ^H2_Server) -> u32
 h2_server_resume	proc	proc(s: ^H2_Server) -> Resume_Result
 h2_server_shutdown	proc	proc(s: ^H2_Server, deadline: Deadline)
 h2_server_stats	proc	proc(s: ^H2_Server) -> H2_Server_Stats
 h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error
 h2_tunnel_attach	proc	proc(t: ^H2_Tunnel, step: H2_Tunnel_Step, user: rawptr)
-h2_tunnel_failure	proc	proc(t: ^H2_Tunnel) -> H2_Failure
+h2_tunnel_failure	proc	proc(t: ^H2_Tunnel) -> Error
 h2_tunnel_finish	proc	proc(t: ^H2_Tunnel) -> Error
 h2_tunnel_open	proc	proc(
+h2_tunnel_peer_code	proc	proc(t: ^H2_Tunnel) -> u32
 h2_tunnel_read	proc	proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error)
 h2_tunnel_readable	proc	proc(t: ^H2_Tunnel) -> (bytes: int, remote_fin: bool)
 h2_tunnel_reset	proc	proc(t: ^H2_Tunnel, code: u32)
@@ -427,9 +485,11 @@ h3_client_tunnel_write	proc	proc(t: ^H3_Client_Tunnel, data: []u8) -> (int, Erro
 h3_exchange_begin	proc	proc(
 h3_exchange_cancel	proc	proc(x: ^H3_Exchange)
 h3_exchange_destroy	proc	proc(x: ^H3_Exchange)
-h3_exchange_failure	proc	proc(x: ^H3_Exchange) -> H3_Failure
+h3_exchange_failure	proc	proc(x: ^H3_Exchange) -> Error
 h3_exchange_finish	proc	proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Error
 h3_exchange_head	proc	proc(x: ^H3_Exchange) -> (H3_Response, Error)
+h3_exchange_not_processed	proc	proc(x: ^H3_Exchange) -> bool
+h3_exchange_peer_code	proc	proc(x: ^H3_Exchange) -> u64
 h3_exchange_read	proc	proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error)
 h3_exchange_resume	proc	proc(x: ^H3_Exchange) -> Resume_Result
 h3_exchange_sent	proc	proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: bool)
@@ -438,7 +498,7 @@ h3_exchange_write	proc	proc(x: ^H3_Exchange, data: []u8) -> (int, Error)
 h3_listener_begin	proc	proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Config, handler: H3_Handler, user: rawptr) -> Error
 h3_listener_cancel	proc	proc(l: ^H3_Listener) -> Resume_Result
 h3_listener_destroy	proc	proc(l: ^H3_Listener)
-h3_listener_failure	proc	proc(l: ^H3_Listener) -> H3_Failure
+h3_listener_failure	proc	proc(l: ^H3_Listener) -> Error
 h3_listener_open_requests	proc	proc(l: ^H3_Listener) -> int
 h3_listener_port	proc	proc(l: ^H3_Listener) -> int
 h3_listener_resume	proc	proc(l: ^H3_Listener) -> Resume_Result
@@ -449,7 +509,7 @@ h3_pool_init	proc	proc(p: ^H3_Pool, config: H3_Pool_Config) -> Error
 h3_request_defer	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Producer, Error)
 h3_request_read	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 h3_request_trailers	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> []http.Header
-h3_respond	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^exchange.Exchange) -> Error
+h3_respond	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^Exchange_Body) -> Error
 h3_response_min_rate	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, rate: int) -> Error
 h3_server_tunnel_attach	proc	proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Step, user: rawptr)
 h3_server_tunnel_finish	proc	proc(t: ^H3_Server_Tunnel) -> Error
@@ -462,9 +522,11 @@ h3_server_tunnel_write	proc	proc(t: ^H3_Server_Tunnel, data: []u8) -> (int, Erro
 h3_tunnel_accept	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error
 h3_tunnel_attach	proc	proc
 h3_tunnel_destroy	proc	proc(t: ^H3_Client_Tunnel)
-h3_tunnel_failure	proc	proc(t: ^H3_Client_Tunnel) -> H3_Failure
+h3_tunnel_failure	proc	proc(t: ^H3_Client_Tunnel) -> Error
 h3_tunnel_finish	proc	proc
+h3_tunnel_not_processed	proc	proc(t: ^H3_Client_Tunnel) -> bool
 h3_tunnel_open	proc	proc(
+h3_tunnel_peer_code	proc	proc(t: ^H3_Client_Tunnel) -> u64
 h3_tunnel_read	proc	proc
 h3_tunnel_readable	proc	proc
 h3_tunnel_reset	proc	proc
@@ -483,18 +545,24 @@ http_url_is_websocket	alias	http_api.url_is_websocket
 http_url_parse	alias	http_api.url_parse
 init	alias	rt.init
 is_current_task	alias	rt.is_current_task
+is_network_error	proc	proc(e: Error) -> bool
+is_timeout	proc	proc(e: Error) -> bool
 join	alias	rt.join
 listen	alias	rt.listen
-offload_cancel	alias	offload_api.cancel
-offload_cancelled	alias	offload_api.cancelled
-offload_destroy	alias	offload_api.destroy
-offload_init	alias	offload_api.init
-offload_join	alias	offload_api.join
-offload_poll	alias	offload_api.poll
-offload_release	alias	offload_api.release
-offload_shutdown	alias	offload_api.shutdown
+offload_cancel	proc	proc(handle: Offload_Handle) -> Offload_Error
+offload_cancelled	proc	proc(ctx: Offload_Work_Context) -> bool
+offload_destroy	proc	proc(p: ^Offload_Pool) -> Offload_Error
+offload_init	proc	proc(p: ^Offload_Pool, config: Offload_Config) -> Offload_Error
+offload_init_scoped	proc	proc(p: ^Offload_Pool, config: Offload_Config, resources: budget.Scope) -> Offload_Error
+offload_join	proc	proc(p: ^Offload_Pool) -> Offload_Error
+offload_poll	proc	proc(handle: Offload_Handle) -> (Offload_View, Offload_Error)
+offload_release	proc	proc(handle: ^Offload_Handle) -> Offload_Error
+offload_resources	proc	proc(ctx: Offload_Work_Context) -> Budget_Scope
+offload_shutdown	proc	proc(p: ^Offload_Pool)
+offload_stats	proc	proc(p: ^Offload_Pool) -> Offload_Stats
+offload_submit	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Offload_Error)
 offload_submit_deferred	proc	proc(
-offload_submit_scoped	alias	offload_api.submit_scoped
+offload_submit_scoped	proc	proc(
 owned_allocate	alias	owned_api.allocate
 owned_copy_bounded	alias	owned_api.copy_bounded
 owned_destroy	alias	owned_api.destroy
@@ -522,13 +590,14 @@ request_content_length	proc	proc(r: ^Server_Request) -> i64
 request_defer	proc	proc(r: ^Server_Request) -> (Deferred_Producer, Error)
 request_failure	proc	proc(r: ^Server_Request) -> Error
 request_header	proc	proc(r: ^Server_Request, name: string) -> (string, bool)
-request_headers_next	proc	proc(r: ^Server_Request, iter: ^int) -> (Http_Header, bool)
+request_headers_next	proc	proc(r: ^Server_Request, iter: ^int) -> (HTTP_Header, bool)
 request_method	proc	proc(r: ^Server_Request) -> string
 request_path	proc	proc(r: ^Server_Request) -> string
+request_peer	proc	proc(r: ^Server_Request) -> Peer_Identity
 request_protocol	proc	proc(r: ^Server_Request) -> Protocol
 request_reset	proc	proc(r: ^Server_Request) -> bool
 request_scheme	proc	proc(r: ^Server_Request) -> string
-request_trailers	proc	proc(r: ^Server_Request) -> []Http_Header
+request_trailers	proc	proc(r: ^Server_Request) -> []HTTP_Header
 request_upgrade	proc	proc(r: ^Server_Request) -> string
 reserve	alias	rt.reserve
 reserve_measured	alias	rt.reserve_measured
@@ -536,17 +605,13 @@ resolve_begin	proc	proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error
 resolve_destroy	proc	proc(r: ^Resolve)
 resolve_finish	proc	proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 resolve_wait	proc	proc(r: ^Resolve) -> Error
-response_bytes	proc	proc(w: ^Server_Response, status: int, body: []u8, headers: []Http_Header = nil) -> Error
+response_bytes	proc	proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error
 response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error
 response_min_rate	proc	proc(w: ^Server_Response, rate: int) -> Error
 response_send	proc	proc(w: ^Server_Response, x: ^Exchange_Body) -> Error
-response_text	proc	proc(w: ^Server_Response, status: int, text: string, headers: []Http_Header = nil) -> Error
-response_trailers	proc	proc(w: ^Server_Response, trailers: []Http_Header) -> Error
+response_text	proc	proc(w: ^Server_Response, status: int, text: string, headers: []HTTP_Header = nil) -> Error
+response_trailers	proc	proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 retire_group_unstarted	alias	rt.retire_group_unstarted
-root_pool_destroy	alias	tls_api.root_pool_destroy
-root_pool_load_file	alias	tls_api.root_pool_load_file
-root_pool_load_system	alias	tls_api.root_pool_load_system
-root_pool_parse	alias	tls_api.root_pool_parse
 run	alias	rt.run
 runtime_snapshot	alias	rt.runtime_snapshot
 scope_tree_adopt_operation	alias	budget.scope_tree_adopt_operation
@@ -559,7 +624,7 @@ scope_tree_share_connection	alias	budget.scope_tree_share_connection
 server_begin	proc	proc(s: ^Server, task: ^Task, config: Server_Config, handler: Handler, user: rawptr) -> Error
 server_cancel	proc	proc(s: ^Server) -> Resume_Result
 server_destroy	proc	proc(s: ^Server)
-server_failure	proc	proc(s: ^Server) -> Server_Failure
+server_failure	proc	proc(s: ^Server) -> Error
 server_port	proc	proc(s: ^Server) -> int
 server_quic_port	proc	proc(s: ^Server) -> int
 server_resume	proc	proc(s: ^Server) -> Resume_Result
@@ -567,14 +632,13 @@ server_shutdown	proc	proc(s: ^Server, deadline: Deadline)
 server_ticket_keys_destroy	alias	tls_api.server_ticket_keys_close
 server_ticket_keys_init	alias	tls_api.server_ticket_keys_init
 server_ticket_keys_rotate	alias	tls_api.server_ticket_keys_rotate
-server_websocket_accept	proc	proc(
 set_close_on_exec	alias	rt.set_close_on_exec
 shutdown	alias	rt.shutdown
-signal_create	alias	signal_api.create
-signal_detach	alias	signal_api.detach
-signal_release	alias	signal_api.release
-signal_retain	alias	signal_api.retain
-signal_wake	alias	signal_api.wake
+signal_create	proc	proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task) -> (Signal, bool)
+signal_detach	proc	proc(source: Signal)
+signal_release	proc	proc(owner: ^Signal)
+signal_retain	proc	proc(source: Signal) -> (Signal, bool)
+signal_wake	proc	proc(source: Signal) -> bool
 sleep_until	alias	rt.sleep_until
 sleep_until_earlier	alias	rt.sleep_until_earlier
 spawn	alias	rt.spawn
@@ -583,8 +647,9 @@ stream_abort	proc	proc(s: ^Stream)
 stream_close	proc	proc(s: ^Stream, deadline: Deadline) -> Error
 stream_connection	proc	proc(s: ^Stream) -> (net.Async_Connection, Error)
 stream_destroy	proc	proc(s: ^Stream)
+stream_dns_status	proc	proc(s: ^Stream) -> DNS_Status
 stream_drive	proc	proc(s: ^Stream) -> Error
-stream_failure	proc	proc(s: ^Stream) -> Stream_Failure
+stream_failure	proc	proc(s: ^Stream) -> Error
 stream_idle	proc	proc(s: ^Stream) -> bool
 stream_peer	proc	proc(s: ^Stream) -> Peer_Identity
 stream_quiescent	proc	proc(s: ^Stream) -> bool
@@ -601,27 +666,29 @@ wake	alias	rt.wake
 worker_thread_active	alias	rt.worker_thread_active
 write	alias	rt.write
 write_parts	alias	rt.write_parts
+ws_accept	proc	proc(
 ws_accept_h1	proc	proc(
 ws_accept_h2	proc	proc(
 ws_accept_h3	proc	proc(
-ws_close	proc	proc(s: ^WS_Session, code: u16, reason: string) -> Error
-ws_config_resolve	proc	proc(config: WS_Config) -> (WS_Config, bool)
-ws_connect_h2	proc	proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error
+ws_connect_h2	proc	proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Session_Config) -> Error
 ws_connect_h3	proc	proc(
 ws_dial_begin	proc	proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial_Config) -> Error
 ws_dial_destroy	proc	proc(d: ^WS_Dial)
-ws_dial_failure	proc	proc(d: ^WS_Dial) -> WS_Failure
+ws_dial_failure	proc	proc(d: ^WS_Dial) -> Error
 ws_dial_finish	proc	proc(d: ^WS_Dial, out: ^WS_Session) -> Error
+ws_dial_status	proc	proc(d: ^WS_Dial) -> int
 ws_dial_wait	proc	proc(d: ^WS_Dial) -> Error
-ws_end_error	proc	proc(s: ^WS_Session) -> Error
-ws_message_next	proc	proc(s: ^WS_Session, out: ^WS_Message) -> Error
-ws_message_send	proc	proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error
-ws_ping	proc	proc(s: ^WS_Session, payload: []u8) -> Error
 ws_session_bind	proc	proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error
 ws_session_cancel	proc	proc(s: ^WS_Session) -> Resume_Result
+ws_session_close	proc	proc(s: ^WS_Session, code: u16, reason: string) -> Error
 ws_session_closed	proc	proc(s: ^WS_Session) -> (WS_Close, bool)
+ws_session_config_resolve	proc	proc(config: WS_Session_Config) -> (WS_Session_Config, bool)
 ws_session_destroy	proc	proc(s: ^WS_Session)
-ws_session_init	proc	proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Error
+ws_session_end_error	proc	proc(s: ^WS_Session) -> Error
+ws_session_init	proc	proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config) -> Error
+ws_session_message_next	proc	proc(s: ^WS_Session, out: ^WS_Message) -> Error
+ws_session_message_send	proc	proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error
+ws_session_ping	proc	proc(s: ^WS_Session, payload: []u8) -> Error
 ws_session_protocol	proc	proc(s: ^WS_Session) -> string
 ws_session_resume	proc	proc(s: ^WS_Session) -> Resume_Result
 ws_session_stats	proc	proc(s: ^WS_Session) -> WS_Stats

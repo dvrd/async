@@ -1,0 +1,401 @@
+package async_runtime
+
+import "core:net"
+import "core:testing"
+
+DNS_Test_State :: struct {
+	q:       DNS_Query,
+	tx:      [512]u8,
+	rx:      [4096]u8,
+	aliases: [9]DNS_Name,
+	results: [8]net.Endpoint,
+	ids:     [4]u16,
+}
+
+dns_test_init :: proc(s: ^DNS_Test_State) {
+	s^ = {}
+	s.ids = {0x1234, 0x5678, 0x8765, 0x4321}
+	s.q._work = {
+		tx      = s.tx[:],
+		rx      = s.rx[:],
+		aliases = s.aliases[:],
+		results = s.results[:],
+	}
+
+	s.q._ids = s.ids[:]
+	s.q._type = 1
+	s.q._port = 443
+	s.q._aliases = 1
+	s.q._question_aliases = 1
+	assert(dns_host("test.invalid", &s.aliases[0]))
+	dns_encode(&s.q)
+}
+
+dns_test_response :: proc(s: ^DNS_Test_State, answers: int) -> int {
+	copy(s.rx[:], s.tx[:s.q._tx_count])
+	dns_put16(s.rx[:], 2, 0x8180)
+	dns_put16(s.rx[:], 6, answers)
+
+	return s.q._tx_count
+}
+
+dns_test_address :: proc(p: []u8, at: int, owner: int = 12) -> int {
+	p[at] = 0xc0 | u8(owner >> 8)
+	p[at + 1] = u8(owner)
+	dns_put16(p, at + 2, 1)
+	dns_put16(p, at + 4, 1)
+	for i in at + 6 ..< at + 10 {p[i] = 0}; dns_put16(p, at + 10, 4)
+	p[at + 12] = 127
+	p[at + 13] = 0
+	p[at + 14] = 0
+	p[at + 15] = 42
+
+	return at + 16
+}
+
+dns_test_alias :: proc(p: []u8, at: int, target: string) -> (int, int) {
+	p[at] = 0xc0
+	p[at + 1] = 12
+	dns_put16(p, at + 2, 5)
+	dns_put16(p, at + 4, 1)
+
+	for i in at + 6 ..< at + 10 {
+		p[i] = 0
+	}
+
+	rdata := at + 12
+	p[rdata] = u8(len(target))
+	copy(p[rdata + 1:], transmute([]u8)target)
+	p[rdata + 1 + len(target)] = 0
+	dns_put16(p, at + 10, len(target) + 2)
+
+	return rdata + len(target) + 2, rdata
+}
+
+@(test)
+dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 1)
+	n = dns_test_address(s.rx[:], n)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	testing.expect_value(t, s.q._count, 1)
+
+	for cut in 2 ..< n {
+		dns_test_init(&s)
+		n = dns_test_response(&s, 1)
+		n = dns_test_address(s.rx[:], n)
+		testing.expect_value(t, dns_decode(&s.q, s.rx[:cut]), .Malformed)
+	}
+
+	for mode in 0 ..< 7 {
+		dns_test_init(&s)
+		n = dns_test_response(&s, 1)
+		n = dns_test_address(s.rx[:], n)
+		expected := DNS_Status.Malformed
+
+		switch mode {
+		case 0:
+			s.rx[0] = 99
+			expected = .Ignore
+		case 1:
+			s.rx[13] = 'x'
+			expected = .Ignore
+		case 2:
+			s.rx[s.q._tx_count - 1] = 2
+			expected = .Ignore
+		case 3:
+			dns_put16(s.rx[:], 2, 0x8380)
+			expected = .Truncated
+		case 4:
+			dns_put16(s.rx[:], 2, 0x8980)
+		case 5:
+			s.rx[s.q._tx_count + 1] = 0xff
+		case 6:
+			dns_put16(s.rx[:], 6, 65)
+			expected = .Limit
+		}
+
+		testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), expected)
+	}
+
+	// An additional-section address cannot satisfy the question.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 0)
+	dns_put16(s.rx[:], 10, 1)
+	n = dns_test_address(s.rx[:], n)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .No_Data)
+	// A valid answer with an unrelated root owner also cannot satisfy it.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	s.rx[4] = 0 // header byte is a valid root name
+	n = dns_test_address(s.rx[:], n, 4)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .No_Data)
+}
+
+@(test)
+dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 2)
+	at, target := dns_test_alias(s.rx[:], n, "alias")
+	n = dns_test_address(s.rx[:], at, target)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	testing.expect_value(t, s.q._aliases, 2)
+	// A CNAME to the original question is a cycle.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	s.rx[n] = 0xc0
+	s.rx[n + 1] = 12
+	dns_put16(s.rx[:], n + 2, 5)
+	dns_put16(s.rx[:], n + 4, 1)
+	dns_put16(s.rx[:], n + 10, 2)
+	s.rx[n + 12] = 0xc0
+	s.rx[n + 13] = 12
+	n += 14
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Alias_Cycle)
+	dns_test_init(&s)
+	n = dns_test_response(&s, 2)
+	at, _ = dns_test_alias(s.rx[:], n, "alias")
+	n = dns_test_address(s.rx[:], at)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Malformed)
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	n, _ = dns_test_alias(s.rx[:], n, "alias")
+	s.q._work.aliases = s.aliases[:1]
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Limit)
+	dns_test_init(&s)
+	n = dns_test_response(&s, 2)
+	n = dns_test_address(s.rx[:], n)
+	n = dns_test_address(s.rx[:], n)
+	s.q._work.results = s.results[:1]
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Limit)
+}
+
+@(test)
+dns_wire_compression_and_name_boundary_parity :: proc(t: ^testing.T) {
+	p: [300]u8
+	out: DNS_Name
+	p[0] = 0xc0
+	p[1] = 0
+	_, ok := dns_read_name(p[:2], 0, &out)
+	testing.expect(t, !ok)
+	p[0] = 0xff
+	p[1] = 0xff
+	_, ok = dns_read_name(p[:2], 0, &out)
+	testing.expect(t, !ok)
+	p[0] = 1
+	p[1] = 'a'
+	p[2] = 0
+	p[3] = 0xc0
+	p[4] = 0
+	used, valid := dns_read_name(p[:5], 3, &out)
+	testing.expect(t, valid && used == 2 && out.count == 1)
+	at := 0
+	for size in ([4]int{63, 63, 63, 61}) {p[at] = u8(size); at += 1; for i in 0 ..< size {p[at + i] = 'a'}; at += size}
+	p[at] = 0
+	_, ok = dns_read_name(p[:at + 1], 0, &out)
+	testing.expect(t, ok && out.count == 253)
+	p[at - 61 - 1] = 62
+	p[at] = 'a'
+	p[at + 1] = 0
+	_, ok = dns_read_name(p[:at + 2], 0, &out)
+	testing.expect(t, !ok)
+}
+
+@(test)
+dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	at := dns_test_response(&s, 2)
+	end := dns_test_address(s.rx[:], at)
+	copy(s.rx[at + 7:at + 21], s.rx[at + 2:end])
+	s.rx[at] = 5
+	copy(s.rx[at + 1:at + 6], transmute([]u8)string("alias"))
+	s.rx[at + 6] = 0
+	n, _ := dns_test_alias(s.rx[:], at + 21, "alias")
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	dns_test_init(&s)
+	at = dns_test_response(&s, 2)
+	end, _ = dns_test_alias(s.rx[:], at, "first")
+	n, _ = dns_test_alias(s.rx[:], end, "second")
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Malformed)
+	// The joined text must not erase DNS label boundaries.
+	dns_test_init(&s)
+	at = dns_test_response(&s, 0)
+	s.rx[12] = 12
+	copy(s.rx[13:25], transmute([]u8)string("test.invalid"))
+	s.rx[25] = 0
+	dns_put16(s.rx[:], 26, 1)
+	dns_put16(s.rx[:], 28, 1)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:30]), .Malformed)
+	p: [300]u8
+	p[256] = 1
+	p[257] = 'a'
+	p[258] = 0
+	p[270] = 0xc1
+	p[271] = 0
+	name: DNS_Name
+	used, ok := dns_read_name(p[:272], 270, &name)
+	testing.expect(t, ok && used == 2 && name.count == 1)
+}
+
+dns_test_typed_address :: proc(p: []u8, at, kind, size, owner: int) -> int {
+	p[at] = 0xc0 | u8(owner >> 8)
+	p[at + 1] = u8(owner)
+	dns_put16(p, at + 2, kind)
+	dns_put16(p, at + 4, 1)
+
+	for i in at + 6 ..< at + 10 {
+		p[i] = 0
+	}
+
+	dns_put16(p, at + 10, size)
+
+	for i in at + 12 ..< at + 12 + size {
+		p[i] = 0
+	}
+
+	return at + 12 + size
+}
+
+@(test)
+dns_cname_conflicts_with_either_address_family :: proc(t: ^testing.T) {
+	for requested in ([2]int{1, 28}) {
+		for mode in 0 ..< 3 {
+			s: DNS_Test_State
+			dns_test_init(&s)
+			s.q._type = requested
+			dns_encode(&s.q)
+			opposite := 28 if requested == 1 else 1
+			at := dns_test_response(&s, 1 if mode == 2 else 3)
+
+			if mode == 2 {
+				end := dns_test_typed_address(s.rx[:], at, opposite, 16 if opposite == 28 else 4, 12)
+				testing.expect_value(t, dns_decode(&s.q, s.rx[:end]), .No_Data)
+				continue
+			}
+
+			next, target := dns_test_alias(s.rx[:], at, "alias")
+			size := 16 if opposite == 28 else 4
+
+			if mode == 1 {
+				size = 4 if opposite == 28 else 16
+			}
+
+			next = dns_test_typed_address(s.rx[:], next, opposite, size, 12)
+			next = dns_test_typed_address(s.rx[:], next, requested, 4 if requested == 1 else 16, target)
+			testing.expect_value(t, dns_decode(&s.q, s.rx[:next]), .Malformed)
+		}
+	}
+}
+
+@(test)
+dns_entropy_rejects_worker_cleanup_tls :: proc(t: ^testing.T) {
+	previous_runtime, previous_task := _worker_runtime, _current_task
+	r: Runtime
+	_worker_runtime = &r
+	_current_task = nil
+	ids := [1]u16{0xa55a}
+	observed := prepare_dns_ids(ids[:])
+	_worker_runtime, _current_task = previous_runtime, previous_task
+	// Check after restoring TLS, outside any callback/panic-allocator scope.
+	testing.expect_value(t, observed, .Current_Worker_Active)
+	testing.expect_value(t, ids[0], u16(0xa55a))
+}
+
+@(test)
+dns_entropy_rejects_real_on_done_worker :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	State :: struct {
+		observed:        Error,
+		ids:             [1]u16,
+		worker, no_task: bool,
+	}
+
+	s := State {
+		ids = {0xa55a},
+	}
+
+	task := Task {
+		data = &s,
+		resume = proc(_: rawptr) -> Resume_Result {return .Done},
+		on_done = proc(p: rawptr) {
+			s := cast(^State)p
+			s.worker = _worker_runtime != nil
+			s.no_task = _current_task == nil
+			s.observed = prepare_dns_ids(s.ids[:])
+		},
+	}
+
+	assert(register(&r, &task) == nil)
+	assert(wake(&r, &task))
+	assert(start(&r) == nil)
+	wait_idle(&r)
+	// on_done has finished before these assertions and logging can allocate.
+	testing.expect(t, s.worker && s.no_task)
+	testing.expect_value(t, s.observed, .Current_Worker_Active)
+	testing.expect_value(t, s.ids[0], u16(0xa55a))
+}
+
+@(test)
+dns_only_plain_address_literals_skip_resolution :: proc(t: ^testing.T) {
+	for host in ([]string{"127.0.0.1", "0.0.0.0", "255.255.255.255", "10.0.200.9"}) {
+		_, literal := dns_literal4(host)
+		testing.expectf(t, literal, "%q is an IPv4 literal", host)
+	}
+
+	// A port, brackets, short forms, a trailing dot, octal and hexadecimal.
+	for host in ([]string {
+			"127.0.0.1:9999",
+			"[10.0.0.1]:1",
+			"100.100",
+			"10.10.10",
+			"1.2.3.4.",
+			".1.2.3.4",
+			"1..2.3",
+			"010.0.0.1",
+			"0x7f.0.0.1",
+			"1.2.3.256",
+			"1.2.3.4.5",
+			"",
+		}) {
+		_, literal := dns_literal4(host)
+		testing.expectf(t, !literal, "%q is not an IPv4 literal", host)
+	}
+
+	for host in ([]string{"::1", "2001:db8::1", "::ffff:1.2.3.4"}) {
+		_, literal := dns_literal6(host)
+		testing.expectf(t, literal, "%q is an IPv6 literal", host)
+	}
+
+	for host in ([]string{"[::1]:9999", "[::1]", "1.2.3.4", "localhost", ""}) {
+		_, literal := dns_literal6(host)
+		testing.expectf(t, !literal, "%q is not an IPv6 literal", host)
+	}
+}
+
+@(test)
+dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	header := [12]u8{}
+	header[0], header[1] = u8(s.q._id >> 8), u8(s.q._id)
+
+	// SERVFAIL and REFUSED without a question section.
+	for rcode in ([]u8{2, 5}) {
+		header[2], header[3] = 0x81, 0x80 | rcode
+		testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Retry)
+	}
+
+	// Any other header-only answer, or one for another query, is not accepted.
+	header[3] = 0x80
+	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Malformed)
+	header[3] = 0x83
+	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Malformed)
+	header[3] = 0x82
+	header[1] ~= 1
+	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Ignore)
+}

@@ -13,9 +13,9 @@ import "core:time"
 import async "shared:async"
 import "shared:async/tls"
 
-CHAIN :: #load("../connection/testdata/peer/credentials/pss-ec-chain.pem")
-KEY :: #load("../connection/testdata/peer/credentials/p256.pem")
-ROOT :: #load("../connection/testdata/peer/credentials/pss-root.pem")
+CHAIN :: #load("../../testdata/credentials/pss-ec-chain.pem")
+KEY :: #load("../../testdata/credentials/p256.pem")
+ROOT :: #load("../../testdata/credentials/pss-root.pem")
 SERVER_NAME :: "synthetic.invalid"
 ECHO_BYTES :: 1024
 
@@ -63,7 +63,8 @@ Peer :: struct {
 	finish_error:             async.Error,
 	error:                    async.Error,
 	// The TLS failure behind error, and the step it happened at.
-	tls_error:                async.TLS_Error,
+	// stream_failure when it failed: the TLS cause, if any.
+	tls_error:                async.Error,
 	failed_at:                Step,
 	// Set when the handshake first waits.
 	waiting:                  sync.Sema,
@@ -97,7 +98,7 @@ PEER_PART_SIZES :: [?]int{0, 1, 7, 0, 50, 3, 13, 0, 2, 31}
 // Writes data through stream_write_parts, cut into PEER_PART_SIZES pieces
 // (up to 24 of them, the last one taking the rest).
 peer_write_parts :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
-	if p.part_writes == 0 && p.part_deadline.kind == .None {
+	if p.part_writes == 0 && p.part_deadline == nil {
 		// A deadline of another runtime is refused before anything is taken.
 		expired := async.Deadline{at = 1, epoch = ~u64(0)}
 		_, p.part_deadline = async.stream_write_parts(&p.stream, [][]u8{data}, expired)
@@ -136,25 +137,25 @@ peer_start :: proc(p: ^Peer, r: ^async.Runtime) {
 // Adopts an accepted socket into p's task and starts it.
 peer_accept :: proc(p: ^Peer, r: ^async.Runtime, accepted: net.TCP_Socket) {
 	peer_start(p, r)
-	assert(async.register(r, &p.task).kind == .None)
-	adopted: async.Error
+	assert(async.register(r, &p.task) == nil)
+	adopted: async.Runtime_Error
 	p.socket, adopted = async.adopt(r, &p.task, accepted)
-	assert(adopted.kind == .None)
+	assert(adopted == nil)
 	assert(async.wake(r, &p.task))
 }
 
 peer_dial :: proc(p: ^Peer, r: ^async.Runtime) {
 	peer_start(p, r)
 	p.role = .Dial
-	assert(async.spawn(r, &p.task).kind == .None)
+	assert(async.spawn(r, &p.task) == nil)
 }
 
 peer_record :: proc(p: ^Peer, error: async.Error) {
-	if p.error.kind == .None {
+	if p.error == nil {
 		p.error = error
 		p.failed_at = p.step
 		if p.step != .Begin && p.step != .Finished {
-			p.tls_error = async.stream_failure(&p.stream).tls
+			p.tls_error = async.stream_failure(&p.stream)
 		}
 	}
 }
@@ -163,13 +164,11 @@ peer_record :: proc(p: ^Peer, error: async.Error) {
 peer_expect_no_error :: proc(t: ^testing.T, name: string, p: ^Peer) {
 	testing.expectf(
 		t,
-		p.error.kind == .None,
-		"%s: %v at step %v (network_cause %v, system_code %d, tls %v); sent %d received %d echoed %d",
+		p.error == nil,
+		"%s: %v at step %v (failure %v); sent %d received %d echoed %d",
 		name,
-		p.error.kind,
+		p.error,
 		p.failed_at,
-		p.error.network_cause,
-		p.error.system_code,
 		p.tls_error,
 		p.sent,
 		p.received,
@@ -187,8 +186,8 @@ peer_fail :: proc(p: ^Peer, error: async.Error) -> async.Resume_Result {
 
 peer_wait :: proc(p: ^Peer, read, write: bool) -> async.Resume_Result {
 	error := async.stream_wait(&p.stream, read, write, {})
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		return .Yield
 	case .Pending:
 		return .Waiting
@@ -206,7 +205,7 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 	// The handshake is left to dial_finish and accept_tls_finish, which drive
 	// the Stream themselves.
 	if p.step != .Begin && p.step != .Handshake && p.step != .Finished {
-		if error := async.stream_drive(&p.stream); error.kind != .None && p.step != .Quiesce {
+		if error := async.stream_drive(&p.stream); error != nil && p.step != .Quiesce {
 			return peer_fail(p, error)
 		}
 	}
@@ -226,7 +225,7 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				error = async.dial_begin(&p.stream, &p.task, p.dial)
 			}
-			if error.kind != .None {
+			if error != nil {
 				p.begin_error = error
 				peer_record(p, error)
 				if p.role != .Dial {
@@ -246,14 +245,14 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 			case .Dial:
 				error = async.dial_finish(&p.stream)
 			}
-			if error.kind == .Pending {
+			if error == .Pending {
 				if !p.waited {
 					p.waited = true
 					sync.post(&p.waiting)
 				}
 				waited := async.accept_tls_wait(&p.stream) if p.role == .Accept_TLS else async.dial_wait(&p.stream)
-				#partial switch waited.kind {
-				case .None:
+				switch waited {
+				case nil:
 					return .Yield
 				case .Pending:
 					return .Waiting
@@ -261,7 +260,7 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				p.finish_error = waited
 				return peer_fail(p, waited)
 			}
-			if error.kind != .None {
+			if error != nil {
 				p.finish_error = error
 				return peer_fail(p, error)
 			}
@@ -288,10 +287,10 @@ peer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				continue
 			}
 			error := async.stream_close(&p.stream, {})
-			if error.kind == .Pending {
+			if error == .Pending {
 				return peer_wait(p, false, false)
 			}
-			if error.kind != .None {
+			if error != nil {
 				peer_record(p, error)
 			}
 			p.step = .Quiesce
@@ -324,10 +323,10 @@ peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 		if p.client {
 			if p.sent < len(p.payload) {
 				n, error := peer_write(p, p.payload[p.sent:])
-				if error.kind == .Pending {
+				if error == .Pending {
 					return peer_wait(p, false, true), p.step != .Run
 				}
-				if error.kind != .None {
+				if error != nil {
 					return peer_fail(p, error), true
 				}
 				p.sent += n
@@ -335,10 +334,10 @@ peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 			}
 			if p.received < len(p.payload) {
 				n, error := async.stream_read(&p.stream, p.back[p.received:len(p.payload)], {})
-				if error.kind == .Pending {
+				if error == .Pending {
 					return peer_wait(p, true, false), p.step != .Run
 				}
-				if error.kind != .None {
+				if error != nil {
 					return peer_fail(p, error), true
 				}
 				p.received += n
@@ -349,10 +348,10 @@ peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 
 		if p.out < p.have {
 			n, error := peer_write(p, p.buffer[p.out:p.have])
-			if error.kind == .Pending {
+			if error == .Pending {
 				return peer_wait(p, false, true), p.step != .Run
 			}
-			if error.kind != .None {
+			if error != nil {
 				return peer_fail(p, error), true
 			}
 			p.out += n
@@ -360,13 +359,13 @@ peer_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 			continue
 		}
 		n, error := async.stream_read(&p.stream, p.buffer[:], {})
-		if error.kind == .Pending {
+		if error == .Pending {
 			return peer_wait(p, true, false), p.step != .Run
 		}
-		if error.kind == .Peer_Closed {
+		if error == .EOF {
 			return .Yield, true
 		}
-		if error.kind != .None {
+		if error != nil {
 			return peer_fail(p, error), true
 		}
 		p.have, p.out = n, 0
@@ -397,19 +396,19 @@ peer_cancel :: proc(data: rawptr) -> async.Resume_Result {
 	}
 	p.step = .Quiesce
 
-	return .Waiting if async.stream_wait(&p.stream, false, false, {}).kind == .Pending else .Yield
+	return .Waiting if async.stream_wait(&p.stream, false, false, {}) == .Pending else .Yield
 }
 
 new_runtime :: proc(r: ^async.Runtime) {
-	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 16}).kind == .None)
-	assert(async.start(r).kind == .None)
+	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
+	assert(async.start(r) == nil)
 }
 
 end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
-	testing.expect_value(t, async.wait_idle(r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.wait_idle(r), nil)
 	async.shutdown(r)
-	testing.expect_value(t, async.join(r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(r).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.join(r), nil)
+	testing.expect_value(t, async.destroy(r), nil)
 }
 
 // A loopback listener and its port.
@@ -453,10 +452,12 @@ blocking_tls_client :: proc(
 	echoed: int,
 ) {
 	allocator := runtime.heap_allocator()
-	roots := new(tls.Root_Pool, allocator)
+	roots := new(tls.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(tls.root_pool_parse(roots, ROOT, allocator) == nil)
-	defer tls.root_pool_destroy(roots)
+	if added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(roots)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)
 
@@ -468,7 +469,7 @@ blocking_tls_client :: proc(
 	config := tls.Config {
 		server_name    = SERVER_NAME,
 		root_cas       = roots.roots[:roots.count],
-		alpn_protocols = ALPN_OFFER,
+		next_protos    = ALPN_OFFER,
 	}
 	assert(tls.client(conn, net.tcp_connection(transport), config, allocator) == nil)
 	defer tls.conn_close(conn)
@@ -511,12 +512,14 @@ blocking_tls_client :: proc(
 stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
-	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
-	roots := new(async.Root_Pool, allocator)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
-	defer async.root_pool_destroy(roots)
+	if added, roots_error := async.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(roots)
 	r: async.Runtime
 	new_runtime(&r)
 	listener, port := loopback_listener()
@@ -530,7 +533,7 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	client.dial = {
 		host = "127.0.0.1",
 		port = port,
-		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots, alpn = ALPN_OFFER},
+		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots, next_protos = ALPN_OFFER},
 	}
 	peer_dial(client, &r)
 
@@ -540,8 +543,8 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	defer free(server, allocator)
 	server.role, server.parts = .Accept_TLS, true
 	server.accept = {
-		store = store,
-		alpn  = ALPN_OFFER,
+		certificates = {store},
+		next_protos  = ALPN_OFFER,
 	}
 	peer_accept(server, &r, accepted)
 
@@ -553,11 +556,11 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	testing.expect(t, client.back == payload)
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
 	testing.expect(t, client.part_writes > 0 && server.part_writes > 0)
-	testing.expect_value(t, client.part_deadline.kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, client.part_deadline, async.General_Error.Invalid_Config)
 	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
 // The same over TCP, where each call is one sendmsg of up to WRITE_PARTS_MAX
@@ -595,7 +598,7 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
 	// 1024 bytes in parts of at most 50, 24 to a call: more than one call.
 	testing.expect(t, client.part_writes > 1 && server.part_writes > 0)
-	testing.expect_value(t, client.part_deadline.kind, async.Error_Kind.Invalid_Config)
+	testing.expect_value(t, client.part_deadline, async.General_Error.Invalid_Config)
 	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
 
 	end_runtime(t, &r)

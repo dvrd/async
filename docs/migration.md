@@ -4,7 +4,745 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased
 
-The last release is `v0.9.1`. The sections down to the `v0.9.1` heading landed after it, so a consumer moving its pin from `v0.9.1` to the next release needs those.
+The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
+
+### The runtime and the root report error unions; the failure structs are gone
+
+`runtime.Error` was a struct `{kind, system_code, network_cause, allocation_cause}`, and the root aliased it; seven report structs carried it beside the causes behind it. Both are unions now, as Odin's own packages report errors (docs/errors.md, sections 1-3):
+
+```odin
+// shared:async/runtime
+Error :: union #shared_nil {
+	General_Error,
+	net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error, net.Bind_Error,
+	net.TCP_Send_Error, net.UDP_Send_Error, net.TCP_Recv_Error, net.UDP_Recv_Error,
+	net.Socket_Info_Error, net.Socket_Option_Error, net.Set_Blocking_Error, net.Shutdown_Error,
+	net.Connection_Error,
+	runtime.Allocator_Error, Platform_Error,
+}
+// shared:async
+Error :: union #shared_nil {
+	General_Error, <the runtime's core:net enums>, net.Resolve_Error, mem.Allocator_Error, Platform_Error,
+	HTTP_Error, HTTP2_Error, H2_Error_Code, Coding_Decode_Error, Budget_Scope_Error, WS_Upgrade_Error,
+	TLS_General_Error, TLS_Protocol_Error, TLS_Client_Error, TLS_Hello_Error, TLS_Record_Error,
+	TLS_Handshake_Error, TLS_Authentication_Error, TLS_Cert_Pool_Error, TLS_Server_Handshake_Error, TLS_IO_Error,
+	Certificate_Error,
+}
+```
+
+A socket call's failure is the cause core:net reported, kept exactly (`net.Dial_Error.Network_Unreachable`, not a generic kind): core:net's per-call enums are variants of their own, compared with their enum (`err == net.Dial_Error.Refused`), and `is_timeout(err)` tells any timeout, ours or core:net's, as Go's `net.Error.Timeout()` does. `is_network_error(err)` tells any core:net cause.
+
+`General_Error` keeps only this library's own events; its members that repeated a core:net name are renamed after Go's sentinels:
+
+| Old member | New | Notes |
+| --- | --- | --- |
+| `Peer_Closed` | `EOF` | the peer finished what it sent (io.EOF): a socket or Stream at its end, a body, a stream, GOAWAY, a Close frame. core:net's `Connection_Error.Peer_Closed` from `error_from_net` stays itself |
+| `Closed` | `Handle_Closed` | this side closed, shut down or destroyed the handle (net.ErrClosed) |
+| `Cancelled` | `Host_Cancelled` | the host cancelled (context.Canceled) |
+| `Timeout` | `Deadline_Exceeded` | this library's deadline (os.ErrDeadlineExceeded); check any timeout with `is_timeout(err)` |
+| `Invalid_Socket` | `Bad_Socket` | a socket handle the runtime does not hold, or one of another kind |
+| `Refused` | `Policy_Refused` | a local policy refused; a peer refusing a connection is `net.Dial_Error.Refused` |
+| `Unsupported` | `Unsupported_Operation` | errors.ErrUnsupported |
+| `No_Progress` | removed: `net.Connection_Error.No_Progress` | a socket send that wrote nothing is core:net's event |
+
+The calls of every facade return the condition they returned before, as a value of the union. Rewrites:
+
+| Old | New |
+| --- | --- |
+| `err.kind == .None`, `err.kind != .None` | `err == nil`, `err != nil` |
+| `err.kind == .Pending` (and `.Capacity`, `.Peer_Reset`, `.Wrong_Task`, `.Wrong_Phase`, `.Not_Initialized`, ...) | `err == .Pending` |
+| `err.kind == .Peer_Closed`, `.Closed`, `.Cancelled`, `.Invalid_Socket`, `.Refused`, `.Unsupported` | `err == .EOF`, `.Handle_Closed`, `.Host_Cancelled`, `.Bad_Socket`, `.Policy_Refused`, `.Unsupported_Operation` |
+| `err.kind == .Timeout` | `err == .Deadline_Exceeded` for this library's deadline; `is_timeout(err)` for any timeout |
+| `err.kind == .No_Progress` | `err == net.Connection_Error.No_Progress` |
+| at the root, `err.kind == .Invalid_Config`, `.Already_Initialized` | `err == General_Error.Invalid_Config`: a capsule's enum has the name too |
+| `#partial switch err.kind { case .None: ... case .Pending: ... }` | `switch err { case nil: ... case .Pending: ... }` |
+| `{kind = .X}`, `Error{kind = .X}` | `.X` (renamed as above; `General_Error.Invalid_Config` at the root) |
+| `Error_Kind` | `General_Error` (root and runtime); a variable that held `err.kind` holds `Error` |
+| `{kind = .Network_Error, network_cause = c}`; `err.network_cause` | `c` itself (`net.Dial_Error.Refused`); `err.(net.Dial_Error)` for one enum, `is_network_error(err)` for any; `error_from_net(e)` unpacks a `net.Network_Error` |
+| `err.kind == .Network_Error` | `is_network_error(err)` |
+| `{kind = .Allocation_Failed, allocation_cause = c}`; `err.allocation_cause` | `c`; `err.(mem.Allocator_Error)` |
+| `{kind = .System_Error, system_code = n}`; `err.system_code` | `Platform_Error(n)`; `err.(Platform_Error)` (`posix.Errno` or `linux.Errno`: `err == Platform_Error.EBADF`) |
+| `error_from_net` of `Connection_Error.Peer_Closed`, `.Closed`, `.Cancelled`, a `Timeout`, a `Connection_Closed` (`.Peer_Closed`, `.Closed`, `.Cancelled`, `.Timeout` kinds) | the core:net value itself. A Stream's read, write, close and handshake report the runtime's own events the TLS bridge carried as `.EOF`, `.Handle_Closed`, `.Host_Cancelled` and `.Deadline_Exceeded`, as before |
+| `error_from_tls` of `Close_Notify`, `io.Error.EOF` | `.EOF` |
+| `.Network_Error` + `Protocol_Failed` (invalid peer data, a TLS failure) | `net.Connection_Error.Protocol_Failed` |
+| `error_from_tls` of `Entropy_Unavailable`, `Clock_Unavailable`, `Failed_Key_Share_Generation` (`.System_Error`) | the `TLS_General_Error` itself |
+| a runtime procedure's error (`read`, `accept`, `adopt`, `init`, ...) returned from a facade | `error_from_runtime(err)`; a variable that holds one is `Runtime_Error` |
+
+Each `*_failure` returns the root `Error` holding the most specific cause (a budget's refusal, the body decoder's error, the HTTP reason, the HTTP/2 engine's, the TLS cause, else the Error the calls return). What is not a cause has an accessor of its own. For each removed struct:
+
+| Old field | New |
+| --- | --- |
+| `Stream_Failure.error`, `.tls` | `stream_failure(s)`: the TLS cause (a `TLS_*_Error`, a `Certificate_Error`) when there is one, else the Error |
+| `Stream_Failure.dns` | `stream_dns_status(s) -> DNS_Status`; the DNS error's cause is the Stream's Error |
+| `H1_Failure.error`, `.http`, `.decode`, `.budget` (`h1_exchange_failure`, `h1_server_failure`) | the `Error` returned: `Budget_Scope_Error`, `Coding_Decode_Error`, `HTTP_Error` (not its `IO_Failed`/`Deadline_Failed`, which repeat the Error), else the Error. `failure.http == .Body_Oversized` is `h1_exchange_failure(x) == HTTP_Error.Body_Oversized` |
+| `h1_exchange_check(...).error`, `.http` | `h1_exchange_check(...)`: the `HTTP_Error` of the broken rule, nil when it encodes (`h1_exchange_begin` returns `.Invalid_Config` for it) |
+| `H2_Failure.error`, `.http`, `.decode`, `.engine`, `.budget` (`h2_client_failure`, `h2_exchange_failure`, `h2_server_failure`, `h2_tunnel_failure`) | the `Error` returned; `.engine` is its `HTTP2_Error` or `H2_Error_Code` variant (a settings timeout is `H2_Error_Code.Settings_Timeout`). `h2_server_failure` returns a request's budget refusal while the connection runs |
+| `H2_Failure.peer_code` | `h2_client_peer_code(c)`, `h2_exchange_peer_code(x)`, `h2_server_peer_code(s)`, `h2_tunnel_peer_code(t)` (`u32`) |
+| `H2_Failure.not_processed` | `h2_exchange_not_processed(x)` |
+| `H3_Failure.error`, `.http`, `.decode`, `.client` (`h3_exchange_failure`, `h3_tunnel_failure`, `h3_listener_failure`) | the `Error` returned; `.client` maps onto it (`.Certificate` is `TLS_Protocol_Error.Bad_Certificate`, `.Body_Limit` `HTTP_Error.Body_Oversized`, the rest the Error) |
+| `H3_Failure.peer_code`, `.not_processed` | `h3_exchange_peer_code(x)`, `h3_tunnel_peer_code(t)` (`u64`); `h3_exchange_not_processed(x)`, `h3_tunnel_not_processed(t)` |
+| `Client_Failure.error`, `.http`, `.decode`, `.budget`, `.tls`, `.h2.engine` (`client_exchange_failure`) | the `Error` returned |
+| `Client_Failure.protocol` | `client_exchange_failure_protocol(x)` |
+| `Client_Failure.h3` after a fallback to TCP | `client_exchange_fallback_failure(x)` |
+| `Client_Failure.h2.peer_code`, `.h3.peer_code`, `.not_processed` | `client_exchange_peer_code(x)` (`u64`), `client_exchange_not_processed(x)` |
+| `Server_Failure.error`, `.h3` (`server_failure`) | `server_failure(s)`: the first of the listener's accept error and the HTTP/3 listener's failure |
+| `WS_Failure.error`, `.upgrade`, `.http`, `.decode`, `.tls` (`ws_dial_failure`) | the `Error` returned: `WS_Upgrade_Error`, `Coding_Decode_Error`, `HTTP_Error`, the TLS cause, else the Error |
+| `WS_Failure.status` | `ws_dial_status(d)` |
+| `x.failure.error.kind == .X` where `x` held a failure struct | the call's own return, or `x.failure == .X` when nothing more specific is known |
+
+Root names:
+
+| Old | New |
+| --- | --- |
+| `Error` (alias of `rt.Error`) | `Error`, the root's own union; the runtime's is `Runtime_Error` |
+| `Error_Kind` | `General_Error` (`rt.General_Error`) |
+| none | `Platform_Error`, `Runtime_Error`, `error_from_runtime`, `is_timeout`, `is_network_error` (and `is_timeout`, `is_network_error`, `network_error` in `shared:async/runtime`) |
+| `Stream_Failure`, `H1_Failure`, `H2_Failure`, `H3_Failure`, `Client_Failure`, `Server_Failure`, `WS_Failure` | removed: `*_failure` returns `Error` |
+| `Exchange_Error`, `Exchange_Error_Kind` | removed: `exchange_init`, `exchange_respond`, `exchange_finish`, `exchange_complete` return `Error` (`.Invalid_State` and `.Pending_Body` are `.Wrong_Phase`, `.Length_Mismatch` is `HTTP_Error.Invalid_Content_Length`, `.Invalid_Head` + `protocol` is the `HTTP_Error`, `.Budget_Rejected` + `budget` the `Budget_Scope_Error`, `.Allocation_Failed` + `allocation` the allocator's error); `exchange_fail` takes `Error`; `Exchange_Body.failure` is `Error` |
+| `HTTP_Error` (`http.Error`, the union), `HTTP_General_Error` (`http.HTTP_Error`) | `HTTP_Error` is `http.HTTP_Error`; the union `http_url_parse` and `http_alt_svc_parse` return is `HTTP_Parse_Error` |
+| `Owned_Error` (`owned.Error`), `Owned_General_Error` (`owned.Owned_Error`) | `Owned_Error` is `owned.Owned_Error`; the union of the `owned_*` chunk procedures is `Owned_Chunk_Error` |
+| `H2_General_Error` (`http2.HTTP2_Error`) | `HTTP2_Error` |
+| `H2_Engine_Error` (`http2.Error`) | removed: its variants `HTTP2_Error`, `H2_Error_Code`, `mem.Allocator_Error` and `Budget_Scope_Error` are the root's |
+
+A certificate condition has one owner, as in Go (crypto/tls wraps crypto/x509's error and never declares its own "expired"). `Certificate_Error` (package `tls`) and `x509.Error` are variants of the root's `Error`, so `*_failure` reports either, and `Cert_Pool` reports a bundle without certificates as Go's `AppendCertsFromPEM` does, with a bool:
+
+| Old | New |
+| --- | --- |
+| `Certificate_Error.Leaf_Expired`, `.Leaf_Not_Yet_Valid` | `x509.Error.Expired`, `.Not_Yet_Valid` |
+| `Certificate_Error.Key_Usage`, `.Extended_Key_Usage` | `x509.Error.Incompatible_Usage` |
+| `Certificate_Error.Unhandled_Critical` | `x509.Error.Unhandled_Critical_Extension` |
+| `Certificate_Error.Malformed_Certificate` | the `x509.Error` the parse returned (`.Malformed`, `.Unsupported_Algorithm`, ...) |
+| `Certificate_Error.Malformed_PEM` | `.No_Certificate_PEM` (no PEM data in the chain input), `.No_Key_PEM` (none in the key input), `.Key_PEM_Is_Certificate` (a CERTIFICATE block where the key belongs); `.Malformed_PEM` stays for framing Go would skip: a block that does not open its input, data after the key, a non-CERTIFICATE block later in the chain |
+| `Certificate_Error.Key_Mismatch` when the key's type is not the leaf's | `.Key_Type_Mismatch`; `.Key_Mismatch` stays for a key of the leaf's type that is not its key |
+| `Certificate_Error.No_Certificate` | `.No_Certificates` (Go's errNoCertificates) |
+| `Certificate_Error.Capacity` | `.Too_Many_Generations` |
+| `Cert_Pool_Error.No_Certificates` | removed: `cert_pool_parse`, `cert_pool_load_file` and `cert_pool_load_system` return `(added: bool, failure: Error)`; a bundle or store without a certificate is `added == false` with no error |
+| `Cert_Pool_Error.Read_Failed` | removed: a store that could not be read is its `os.Error` |
+| `cert_pool_*` errors of a bundle or a certificate (`General_Error.Invalid_Trust_Roots`) | the `pem.Error`, `x509.Error` or `os.Error` itself; a bound stays `General_Error.Limit_Exceeded` |
+| `assert(async.cert_pool_parse(&roots, pem) == nil)` | `added, failure := async.cert_pool_parse(&roots, pem)`, then `added && failure == nil` |
+
+`Malformed_Key` and `Unsupported_Key` keep their names: the loader tells a key whose DER is not a PKCS#1, SEC 1 or PKCS#8 key from a key of a type or size it does not sign with, and Go's messages have no name for either.
+
+`H3_Client_Error`, `WS_Error`, `WS_Frame_Error`, `WS_Message_Error`, `Budget_Error`, `Budget_Allocator_Error` and `TLS_Error` keep their names. `runtime.Scheduler_Error` is `General_Error`.
+
+**Hosts check** (read only, at their current trees). Saba reads `error.kind` 259 times and `err.kind` 50 times, writes about 135 `{kind = .X}` literals (some are Saba's own types), names `async.Error_Kind` 4 times and `network_cause` 10 times, and calls `h3_exchange_failure` and `h3_tunnel_failure` (2 each, into `async.H3_Failure` fields) and `h2_client_failure(...).error` once: rewrite the reads as above, keep `async.Error` in the `H3_Failure` fields and read the peer code with `h3_exchange_peer_code`/`h3_tunnel_peer_code`. Checks of the renamed members (`kind == .X`, `case .X`, `{kind = .X}`, some on Saba's own enums): `Peer_Closed` 12, `Closed` 22, `Cancelled` 19, `Timeout` 26 (each one either `.Deadline_Exceeded` or `is_timeout`), `Refused` 3, `Unsupported` 2, `Network_Error` 10 (`is_network_error`, or the core:net enum it means; Saba names `Network_Unreachable` 4 times), `System_Error` 1. Surf reads `error.kind` 287 times, names `async.Error_Kind` once, reads `network_cause` 6, `allocation_cause` 4 and `system_code` 3 times, keeps an `async.WS_Failure` (`upgrade.status`, `.upgrade`, `.http.kind`, `.tls`: use `ws_dial_failure` and `ws_dial_status`), reads `client_exchange_failure(...)`'s `.http`, `.h2.http`, `.h3.http`, `.decode` and `.tls` (13 field reads: one `client_exchange_failure` value now, switch on its variant), and takes `async.Owned_Error` in `body_chunk_error` as the owned union: that is `async.Owned_Chunk_Error` now. Its checks of the renamed members: `Peer_Closed` 6, `Closed` 20, `Cancelled` 15, `Timeout` 8, `Invalid_Socket` 1, `No_Progress` 1, `Refused` 6, `Unsupported` 1, `Network_Error` 1. Neither host names `Certificate_Error.Capacity` or the removed certificate members. Both call the cert pool's loaders under their old `root_pool_*` names today: Saba `root_pool_parse` 10 times and `root_pool_load_file` 6 times (37 with `root_pool_destroy`, whose shape does not change), surf `root_pool_parse` once, `root_pool_load_file` twice and `root_pool_load_system` twice. Each loader call becomes `added, failure := async.cert_pool_parse(&roots, pem)` (or `cert_pool_load_file`, `cert_pool_load_system`) and checks `added && failure == nil`, and a check of "no certificates" reads `!added`.
+
+### One Certificate, chosen per handshake; TLS configs take Go's names
+
+A host now holds one handle, `Certificate` (Go's `tls.Certificate`): a chain and its private key, loaded by `certificate_from_pem` (Go's `X509KeyPair`) and replaced in place by `certificate_replace` while connections run. The credential, the credential store and the lease were three names for it; they are one now, and each operation exists once, on `^Certificate`. Inside, a Certificate keeps what the store did: generations (at most `CERTIFICATE_MAX_GENERATIONS`, 4), handshakes pinning one (`CERTIFICATE_MAX_HANDSHAKES`, 1024), `CERTIFICATE_MAX_RETAINED_BYTES` (16 MiB), and the wiping of a retired generation's key when its last handshake ends. A handshake pins its generation itself; the lease, the parsed generation and the signing procedures are private to `tls`.
+
+A server takes a list and a callback, as Go's `Config.Certificates` and `Config.GetCertificate`: `get_certificate(hello, user)` is called with a `Client_Hello_Info` (server name, ALPN protocols, signature schemes, QUIC transport parameters) when it is set and the list is empty or the client named a server; what it returns is served, and nil falls back to the list. With one certificate it is served; with several, the first whose leaf names the server the client asked for (SNI), else the first. With none, the handshake fails with `Certificate_Error.No_Certificates`. A client takes `certificates` and `get_client_certificate(info, user)` (Go's `GetClientCertificate`, with a `Certificate_Request_Info` holding the signature schemes of the server's CertificateRequest): the callback's choice, else the first certificate whose key signs with a scheme the server accepts, else none.
+
+Every TLS configuration field takes Go's name where Go has the concept.
+
+Types (`shared:async/tls`, and the root's alias where it has one):
+
+| Old | New |
+| --- | --- |
+| `Credential_Store` (root and `tls`) | `Certificate` |
+| `Credential` | private: the generation a `Certificate` holds |
+| `Credential_Lease` | private: a handshake pins its generation |
+| `Credential_Store_Config`, `CREDENTIAL_STORE_DEFAULT_CONFIG` | private; the bounds are `CERTIFICATE_MAX_GENERATIONS`, `CERTIFICATE_MAX_HANDSHAKES`, `CERTIFICATE_MAX_RETAINED_BYTES` |
+| `Credential_Store_Stats` | `Certificate_Stats` (root alias too), without `config` |
+| `Credential_Error` and `Credential_Store_Error` (root and `tls`) | `Certificate_Error` (one enum: they named one concept) |
+| `Credential_Limits`, `Credential_Storage_Usage`, `Credential_Signature_Scheme`, `Credential_Certificate_Algorithms`, `Credential_Certificate_PSS_Parameters` | private |
+| `Root_Pool` (root and `tls`) | `Cert_Pool` (Go's `x509.CertPool`) |
+| `Root_Error`, root `TLS_Root_Error` | `Cert_Pool_Error`, `TLS_Cert_Pool_Error` |
+| `Client_Auth_Mode` (root and `tls`) | `Client_Auth_Type` (Go's `ClientAuthType`) |
+| none | `Client_Hello_Info`, `Get_Certificate`, `Certificate_Request_Info`, `Get_Client_Certificate` (root aliases too), `CLIENT_HELLO_INFO_MAX_PROTOS`, `CLIENT_HELLO_INFO_MAX_SCHEMES` |
+
+Procedures:
+
+| Old | New |
+| --- | --- |
+| root `credential_store_from_pem(chain, key, allocator)`; `credential_create` + `credential_store_create` + `credential_store_replace` | `certificate_from_pem(chain_pem, key_pem, allocator)` (root alias too) |
+| `credential_store_replace(store, &credential)` (rotation) | `certificate_replace(cert, chain_pem, key_pem)` (root alias too): parses with the Certificate's allocator; on failure the Certificate is unchanged |
+| root `credential_store_destroy(store)`; `tls.credential_store_destroy(&store)`; `credential_destroy` | `certificate_destroy(cert)` (root alias too): takes the handle, not the variable; nil is no error; `.Busy` while a handshake still uses a generation |
+| `credential_store_close`, `credential_store_stats` | `certificate_close`, `certificate_stats` (root alias of `certificate_stats`) |
+| `credential_store_fingerprint(store, lease)`, `credential_fingerprint(credential)` | `certificate_fingerprint(cert)` (root alias too): the current leaf |
+| `credential_store_certificate_count(store, lease)`, `credential_certificate_count(credential)` | `certificate_count(cert) -> (int, Error)` |
+| `credential_store_certificate_der(store, lease, i)`, `credential_certificate_der(credential, i)` | `certificate_der(cert, i, allocator) -> ([]u8, Error)`: a copy, which a later `certificate_replace` does not change |
+| `credential_store_acquire`, `credential_store_release`, `credential_lease_retain`, `credential_lease_generation` | private; `certificate_stats(cert).current_generation` is the generation new handshakes use |
+| `credential_store_signature_scheme`, `credential_store_sign_sha256`, `credential_store_sign_digest_pss_sha256`, `credential_store_check_server_leaf`, `credential_store_check_client_leaf`, `credential_store_certificate_algorithms`, `credential_store_certificate_pss_parameters`, and their `credential_*` forms, `credential_storage_usage` | private: what a handshake does with its pinned generation |
+| `root_pool_parse`, `root_pool_load_file`, `root_pool_load_system`, `root_pool_destroy` (root and `tls`) | `cert_pool_parse`, `cert_pool_load_file`, `cert_pool_load_system`, `cert_pool_destroy` |
+| `server_handshake_start_flight(owner, store, now)` | `server_handshake_start_flight(owner, cert, now)`; `server_handshake_select_certificate(owner, certificates, get_certificate, get_certificate_user)` chooses `cert` as Go's `getCertificate` does |
+| `quic_application_secrets_mutual(…, identity, allocator, identity_lease, session, early_allowed)`, `quic.handshake_authenticate_server(…, identity, allocator, identity_lease, session, early_allowed)` | `(…, certificates, allocator, get_client_certificate, get_client_certificate_user, session, early_allowed)` |
+
+Configuration fields:
+
+| Struct | Old | New |
+| --- | --- | --- |
+| `Accept_TLS_Config` | `store` | `certificates: []^Certificate`, `get_certificate`, `get_certificate_user` (one of the two is required) |
+| `Accept_TLS_Config` | `alpn` | `next_protos` |
+| `Dial_TLS` | `roots` | `root_cas` |
+| `Dial_TLS` | `alpn` | `next_protos` |
+| `Dial_TLS` | `session_cache` | `client_session_cache` |
+| `Dial_TLS` | `client_credentials` | `certificates`, `get_client_certificate`, `get_client_certificate_user` |
+| `H3_Listener_Config`, `http3.Live_Config` | `credentials` | `certificates`, `get_certificate`, `get_certificate_user`; `Server_Config` fills both from `tls` when both are nil |
+| `tls.Config` | `alpn_protocols` | `next_protos` |
+| `tls.Config` | `session_cache` | `client_session_cache` |
+| `tls.Config` | `client_credentials` | `certificates`, `get_client_certificate`, `get_client_certificate_user` |
+| `tls.Config` | `client_credential_lease` | removed: no user outside the package's tests; a handshake pins its own generation |
+| `tls.Config` | `unsafe_skip_verify`, `unsafe_secret_logger` | `insecure_skip_verify`, `key_log_writer` (the Socket's `client_handshake` keeps upstream's parameter names) |
+| `tls.Server_Async_Config` | `store` | `certificates`, `get_certificate`, `get_certificate_user` |
+| `tls.Server_Async_Config` | `credential_time` | `current_time` |
+| `tls.Server_Handshake_Parameters_Config` | `alpn_protocols` | `next_protos` |
+| `Client_Auth_Config` | `mode` | `client_auth` |
+| `Client_Auth_Config` | `roots` | `client_cas` |
+| `tls.Quic_Session_Scope` | `identity`, `identity_lease` | `certificates`, `get_client_certificate`, `get_client_certificate_user` |
+| `http3.Client_Request` | `client_credentials`, `client_credential_lease` | `certificates` (at most `http3.MAX_CLIENT_CERTIFICATES`, 8), `get_client_certificate`, `get_client_certificate_user` |
+
+Enum members:
+
+| Enum | Old | New |
+| --- | --- | --- |
+| `Client_Auth_Type` | `Disabled` | `No_Client_Cert` |
+| `Client_Auth_Type` | `Request` (a client may send none; one it sends must verify) | `Verify_Client_Cert_If_Given` |
+| `Client_Auth_Type` | `Require` | `Require_And_Verify_Client_Cert` |
+| `Certificate_Error` | `Credential_Error`'s members | the same names |
+| `Certificate_Error` | `Credential_Store_Error.Invalid_Store` | `.Invalid_Handle` (the credential's name for a nil handle) |
+| `Certificate_Error` | `Credential_Store_Error.Store_Closed` | `.Certificate_Closed` |
+| `Certificate_Error` | `Credential_Store_Error.Store_Empty` | `.No_Certificates`, which also reports a handshake with no certificate to serve |
+| `Certificate_Error` | `Credential_Store_Error.Invalid_Lease`, `.Busy`, `.Capacity`, `.Identity_Exhausted` | the same names |
+| `Client_Error` | `Invalid_Client_Credentials` | `Invalid_Client_Certificate` (a nil entry in `certificates`) |
+
+Go's `RequestClientCert` and `RequireAnyClientCert`, which accept a client certificate without verifying it, have no member: the engine verifies every certificate it accepts.
+
+Kept, with the reason: `server_name` (Go's `ServerName`); `require_alpn`, `remember_tickets`, `session`, `early_data`, `offer`, `no_system_roots`, `handshake_timeout`, `close_timeout`, `max_owned_bytes` and `max_handshake_records` (Go's `Config` has no such field: Go stores tickets whenever `ClientSessionCache` is set, bounds the handshake with a context and fails an ALPN mismatch without a "require"); `tickets` and `Server_Ticket_Config` (Go's `SessionTicketsDisabled` and `SetSessionTicketKeys` are a different shape: our keys rotate as a value the host owns); `Client_Auth_Config` as a struct (Go has its three fields flat in `Config`); `current_time` (Go's `Time` is a clock, ours an instant, and Odin cannot name a field `time` beside the `time` package); `_cipher_suites` and `_groups` (internal, for tests).
+
+Behaviour:
+
+- `certificate_destroy` takes the handle and leaves the caller's variable as it was: a `defer certificate_destroy(cert)` after an explicit destroy now frees twice; set the variable to nil after an explicit destroy.
+- A configuration borrows its `certificates` slice as it borrows `next_protos`: keep the slice (not only the certificates) alive while the Stream, server or Client uses the configuration. A compound literal in a procedure that returns before the connection ends leaves a dangling slice; `get_certificate` with the certificate as `get_certificate_user` needs no slice.
+- An HTTP/3 client lane no longer holds a lease on its client certificate for its whole life: the handshake pins the generation while it signs, as the TCP client does. A replaced certificate still opens a new lane (the lane key includes each certificate's current generation).
+- A closed client certificate in the list is skipped, as Go skips one that does not fit the request; before, a closed client store failed the handshake with `Authentication_Failed`. An HTTP/3 request naming a closed certificate is still refused before dialing (`.Certificate`).
+
+**Hosts check** (read-only grep of ~/dev/projects/saba and ~/dev/projects/surf):
+
+- Saba is pinned before "The credential packages are part of tls": it imports `shared:async/tls/credentials/store` (`Store`, `create`, `replace`, `stats`, `close`, `destroy`, `acquire`, `release`, `fingerprint`, `Error_Kind`; 15 `store.Store`, 22 `credential_store.destroy` and more, mostly in tests) and `shared:async/tls/credentials` (`create`, 18 in tests). Each becomes `tls.Certificate` with `certificate_from_pem`, `certificate_replace` (PEM in place of a parsed credential), `certificate_stats`, `certificate_close`, `certificate_destroy`, `certificate_fingerprint`; its one `acquire`/`release` pair (a test reading a fingerprint) becomes `certificate_fingerprint`. src/core/connection.odin sets `Server_Async_Config.store` (now `certificates`, a slice the connection borrows), `parameters.alpn_protocols` (now `next_protos`) and reads `stats.closed` and `stats.current_generation` (unchanged). src/core/http3.odin sets `Live_Config.credentials` (now `certificates` or `get_certificate`). It uses `tls.Root_Pool` 25 times, `root_pool_destroy` 21, `root_pool_parse` 10, `root_pool_load_file` 6 and `async.Root_Pool` 6 (`Cert_Pool`, `cert_pool_*`), and `tls.Client_Auth_Config` 7 times with `mode` and `roots` (`client_auth`, `client_cas`, and the member names above).
+- surf: `async.credential_store_from_pem` 2, `async.credential_store_destroy` 3, `async.Credential_Store` 3 and `async.Credential_Error` 1 (src/types.odin's `Client_Credentials` wraps the store) become `certificate_from_pem`, `certificate_destroy`, `Certificate`, `Certificate_Error`. src/origin.odin and src/websocket.odin set `Dial_TLS{roots, client_credentials, session_cache}`: `root_cas`, `certificates` (a slice that must live as long as the Client, for instance a `[1]^async.Certificate` beside the certificate in `Client_Credentials`) and `client_session_cache`. `async.Root_Pool` 4, `root_pool_destroy` 3, `root_pool_load_system` 2, `root_pool_parse` 1, `root_pool_load_file` 1 and `tls.Root_Pool` 5 become `Cert_Pool` and `cert_pool_*`. Its tests set `Dial_TLS.roots` and `tls.Config.alpn_protocols`.
+
+### One-area error enums are named after their package; the root spells HTTP in capitals
+
+A package whose causes are one area names its enum after the package, acronyms in capitals, as Odin's `PNG_Error` and `ZLIB_Error` do. `General_Error` stays only where a package has several areas and a shared bucket (`tls`). The unions keep their name, `Error`, and their variants; only the enum's name changes, so `err == .Invalid_URL`, `return .Closed` and `err != nil` read as before.
+
+| Package | Old | New |
+| --- | --- | --- |
+| `shared:async/http` | `General_Error` | `HTTP_Error` |
+| `shared:async/http/hpack` | `General_Error` | `HPACK_Error` |
+| `shared:async/http/v2` | `General_Error` | `HTTP2_Error` (`Error_Code` unchanged) |
+| `shared:async/http/v3` | `General_Error` | `HTTP3_Error` (`Error_Code` unchanged) |
+| `shared:async/owned` | `General_Error` | `Owned_Error` |
+
+The root spells HTTP in capitals, as it does `TLS_`, `QUIC_`, `WS_`, `H2_` and `H3_`. Procedure names keep the snake case `http_` prefix (`http_url_parse`, `http_status_text`).
+
+| Root, old | Root, new |
+| --- | --- |
+| `Http_Request` | `HTTP_Request` |
+| `Http_Header` | `HTTP_Header` |
+| `Http_Method` | `HTTP_Method` |
+| `Http_URL` | `HTTP_URL` |
+| `Http_Response_Head` | `HTTP_Response_Head` |
+| `Http_Status` | `HTTP_Status` |
+| `Http_Alt_Svc` | `HTTP_Alt_Svc` |
+| `Http_Error` (the union `http.Error`) | `HTTP_Error` |
+| `Http_General_Error` (the enum, now `http.HTTP_Error`) | `HTTP_General_Error` |
+
+At the root, `<Prefix>_Error` names a package's union, the type its procedures return and the root's failure structs hold (`HTTP_Error`, `Owned_Error`, `TLS_Error`, `WS_Error`, `Budget_Error`); the package's own enum, whose name already carries the package, takes `<Prefix>_General_Error`. So `Owned_Error` (`owned.Error`), `Owned_General_Error` (now `owned.Owned_Error`), `H2_Engine_Error` (`http2.Error`) and `H2_General_Error` (now `http2.HTTP2_Error`) keep their root names. A consumer that imports a capsule writes `http.HTTP_Error.Invalid_URL` where it wrote `http.General_Error.Invalid_URL`; one that imports only `shared:async` writes `async.HTTP_General_Error.Invalid_URL`.
+
+**Hosts check**: Saba uses `async.Http_Request` in three e2e clients (`tests/e2e/http2_websocket/client/client.odin`, `tests/e2e/http3/websocket_client/client.odin`, `tests/e2e/http3/trailers_client/client.odin`): rename to `async.HTTP_Request`. surf uses `async.Http_Header`, `async.Http_Method`, `async.Http_Request`, `async.Http_URL` and `async.Http_Error` (`src/types.odin`, `src/request.odin`, `src/submit.odin`, `src/surf.odin`, `src/redirect.odin`, `src/origin.odin`, `src/response.odin`, `src/websocket.odin`): rename each to its `HTTP_` form; its `async.Http_Error_Kind` (`src/types.odin`, `src/submit.odin`) becomes `async.HTTP_General_Error` (the section "Capsule errors are unions, one per package" below). surf's `async.Owned_Error` keeps its name. Neither host names a capsule's `General_Error` of `http`, `hpack`, `http/v2`, `http/v3` or `owned`.
+
+### Package tls reports one error union
+
+`tls.Error` (`TLS_Error`) is the only error type of `shared:async/tls`, as `Error` is in the fork's `core:crypto/tls`, and every procedure of the package that reports an error returns it. The thirteen structs of the shape `{kind, cause...}` that the engine procedures returned are gone, and so are the twenty-odd enums behind them: a cause has one name in the package, in the enum of its area, and no member name appears in two of the package's enums.
+
+```odin
+Error :: union #shared_nil {
+	runtime.Allocator_Error, io.Error, net.TCP_Send_Error, net.TCP_Recv_Error, net.Dial_Error,
+	General_Error, Protocol_Error,
+	Client_Error, Hello_Error, Record_Error, Handshake_Error, Authentication_Error,
+	Root_Error, Server_Handshake_Error, IO_Error,
+	Credential_Error, Credential_Store_Error,
+	net.Network_Error, os.Error, x509.Error, pem.Error,
+}
+```
+
+The procedures of the facade return what they returned before, with the same values: `runtime.Allocator_Error`, `io.Error`, `net.TCP_Send_Error`, `net.TCP_Recv_Error`, `net.Dial_Error`, `General_Error` and `Protocol_Error`. The other variants are what the engine procedures (`engine_*`, `finished_encode`, `record_seal`, the server handshake's events) and the `result` of an `Async_Handshake_Operation` or a `Server_Async_Handshake_Operation` hold.
+
+| Old type | New |
+| --- | --- |
+| struct `Handshake_Error` + `Handshake_Error_Kind`, struct `Handshake_Keys_Error` + kind, `Key_Schedule_Error`, `Finished_Error`, struct `Quic_Secret_Error` + `Quic_Secret_Kind` | enum `Handshake_Error` |
+| struct `Client_Hello_Send_Error` + kind, struct `Server_Hello_Read_Error` + kind, `Server_Hello_Error`, `Client_Hello_Error` | enum `Hello_Error`; what `Client_Hello_Error` named is a `Client_Error` or `General_Error` |
+| `Record_Error`, struct `Record_Read_Error` + kind, struct `Handshake_Record_Read_Error` + kind, `Record_Protection_Error` | enum `Record_Error` |
+| struct `Authentication_Error` + kind, struct `TLS12_Authentication_Error` + kind | enum `Authentication_Error` |
+| struct `Root_Error` + `Root_Error_Kind` | enum `Root_Error` |
+| struct `IO_Error` + `IO_Error_Kind`, struct `Server_Async_Failure` + kind | enum `IO_Error` |
+| struct `Dial_Error` + `Dial_Error_Kind` | no type: `General_Error.Invalid_State`, a `Client_Error`, a `net.Dial_Error` or `General_Error.Name_Resolution_Failed`, or the handshake's error |
+| `Server_Handshake_Error` (the type of `server_handshake_*` results and of `Server_Handshake_Event.error`) | the same enum without the causes `General_Error` has; the procedures and the field are `Error` |
+
+A member that only said which field to read is gone, and the cause is the variant: `.Client_Hello_Failed`, `.Server_Hello_Failed`, `.Server_Flight_Read_Failed`, `.Finished_Failed`, `.Finished_Write_Failed`, `.Deadline_Failed`, `.Allocation_Failed` (`Handshake_Error`); `.Encode_Failed`, `.Write_Failed`; `.Record_Read_Failed`, `.Peer_Alert`; `.Header_Read_Failed`, `.Body_Read_Failed`, `.Decryption_Failed`; `.Derivation_Failed`; `.Certificate_Chain_Invalid`; `.Handshake_Failed`, `.Transport_Read_Failed`, `.Transport_Write_Failed`, `.Transport_Close_Failed`, `.Unexpected_EOF`, `.Encryption_Failed`; `.TCP_Dial_Failed`; `.Invalid_PEM`, `Root_Error`'s `.Allocation_Failed`; `.Handshake`, `.Record`, `.Transport` (`Server_Async_Failure`). A transport failure is a `net.Network_Error` (`Connection_Error.Peer_Closed` for an end of stream without close_notify), a certificate or chain an `x509.Error`, a bundle a `pem.Error`, a file an `os.Error`, an allocation a `runtime.Allocator_Error`, and an alert the peer sent a `Protocol_Error`.
+
+A member that moved or changed its name (old enum.member → new enum.member; a member not listed keeps its name in the area enum of the table above):
+
+| Old | New |
+| --- | --- |
+| every `Invalid_State` | `General_Error.Invalid_State`, except `Handshake_Keys_Error.Invalid_State` → `Handshake_Error.Key_Derivation_Failed` and the server's protected record without read keys → `Record_Error.No_Read_Keys` |
+| every `Destination_Undersized` | `General_Error.Destination_Undersized` (new member) |
+| `Client_Hello_Send_Error.Entropy_Unavailable`, `Server_Handshake_Error.Entropy_Unavailable` | `General_Error.Entropy_Unavailable` |
+| `Server_Handshake_Error.Invalid_Config`, `.Cancelled` | `General_Error.Invalid_Config`, `.Cancelled` |
+| `General_Error.Credential_Failed`, `Server_Handshake_Error.Credential_Failed`, `Server_Handshake_Error.Signing_Failed` | gone: a credential that could not be used is the `Credential_Error` or `Credential_Store_Error` the credential reported (`.Signing_Failed`, `.Key_Mismatch`, `.Invalid_Lease`, ...), also from the server handshake's facade |
+| `Server_Handshake_Error.Identity_Exhausted` | `Server_Handshake_Error.Event_Identity_Exhausted` (`Credential_Store_Error.Identity_Exhausted` is the store's) |
+| `Quic_Secret_Kind.Invalid_Input`, `Credential_Error.Invalid_Input`, `Credential_Store_Error.Invalid_Input` | `General_Error.Invalid_Input` (new member) |
+| `Credential_Store_Error.Invalid_Config`, `Credential_Error.Entropy_Unavailable` | `General_Error.Invalid_Config`, `General_Error.Entropy_Unavailable` |
+| `Credential_Error.Allocation_Failed` | `runtime.Allocator_Error.Out_Of_Memory` |
+| `Credential_Error.Not_Yet_Valid`, `.Expired` | `x509.Error.Not_Yet_Valid`, `.Expired` (see the root wave's section) |
+| `Credential_Error.Unsupported_Signature_Scheme` | `Credential_Error.Unsupported_Signing_Scheme` (`Authentication_Error.Unsupported_Signature_Scheme` is the peer's) |
+| `Credential_Store_Error.Closed`, `.Empty` | `Credential_Store_Error.Store_Closed`, `.Store_Empty` (io.Error has the old names) |
+| `Server_Handshake_Error.Limit`, `Server_Async_Failure_Kind.Limit` | `General_Error.Limit_Exceeded` |
+| `Authentication_Error.Invalid_Trust_Roots` | `General_Error.Invalid_Trust_Roots` |
+| `Authentication_Error.Invalid_Server_Name` | `General_Error.Invalid_SNI_Hostname` |
+| `Client_Hello_Error.Invalid_Server_Name`, `.Invalid_ALPN`, `Quic_Secret_Kind.Invalid_ALPN` | `Client_Error.Invalid_Server_Name`, `Client_Error.Invalid_ALPN` |
+| `Handshake_Error_Kind.Invalid_ALPN` | `Handshake_Error.Unoffered_ALPN` |
+| `Handshake_Error_Kind.Unsupported_Extension` | `Handshake_Error.Unexpected_Extension` |
+| `Server_Hello_Error.Unsupported_Extension` | `Hello_Error.Unsolicited_Extension` |
+| `Server_Hello_Error.Unexpected_Handshake_Type` | `Hello_Error.Not_A_Server_Hello` |
+| `Server_Hello_Error.Duplicate_Extension`, `.Unsupported_Version` | `Hello_Error.Repeated_Extension`, `.Unsupported_TLS_Version` (x509.Error has the old names) |
+| `Server_Hello_Read_Error_Kind.Invalid_Change_Cipher_Spec`, `.Record_Boundary_Violation`, `.Invalid_Server_Hello` | `Hello_Error.Invalid_Compatibility_Record`, `.Server_Hello_Unaligned`, `.Server_Hello_Unreadable` |
+| `Server_Hello_Read_Error_Kind.Too_Many_Change_Cipher_Specs`, `.Interleaved_Record` | `Record_Error.Too_Many_Change_Cipher_Specs`, `.Interleaved_Record` |
+| `Truncated`, `Length_Mismatch`, `Message_Oversized` of `Server_Hello_Error`, `Server_Hello_Read_Error_Kind`, `Authentication_Error_Kind`, `TLS12_Authentication_Error_Kind` | `Handshake_Error.Truncated`, `.Length_Mismatch`, `.Message_Oversized` |
+| `Authentication_Error_Kind.Invalid_Certificate` | `Authentication_Error.Empty_Certificate` |
+| `Authentication_Error_Kind.Length_Mismatch` of a CertificateVerify (with `message_type`) | `Authentication_Error.Certificate_Verify_Length_Mismatch` |
+| `TLS12_Authentication_Error_Kind.Unexpected_Message` | `Authentication_Error.Unexpected_Handshake_Type` |
+| `TLS12_Authentication_Error_Kind.Invalid_Signature` | `Authentication_Error.Invalid_Signature` |
+| `Finished_Error.Invalid_Length`, `.Unexpected_Handshake_Type` | `Handshake_Error.Invalid_Finished_Length`, `.Not_A_Finished` |
+| `Quic_Secret_Kind.Malformed`, `.Unsupported`, `.Derivation_Failed`, `.Authentication_Failed`, `.Finished_Failed` | `Handshake_Error.Malformed_Message`, `.Unsupported_By_QUIC`, `.Key_Derivation_Failed`, `.Authentication_Failed`, the Finished's own cause |
+| `Handshake_Error.plaintext_alert` | `Handshake_Error.Extensions_Overrun` |
+| `Handshake_Error.upstream_alert` | the `Protocol_Error` itself |
+| `Record_Protection_Error.Authentication_Failed` | `Record_Error.Tag_Mismatch` |
+| `Record_Protection_Error.Record_Oversized`, `.Empty_Handshake`, `.Invalid_Alert_Length`, `.Invalid_Legacy_Version` | `Record_Error.Ciphertext_Oversized`, `.Empty_Inner_Handshake`, `.Invalid_Inner_Alert_Length`, `.Invalid_Record_Version` |
+| `Handshake_Record_Read_Error_Kind.Invalid_Change_Cipher_Spec` + `record = .Invalid_Change_Cipher_Spec_Length` | `Record_Error.Flight_Change_Cipher_Spec_Length` |
+| `Handshake_Record_Read_Error_Kind.Unexpected_Content_Type` with `content_type = .Alert` | `Record_Error.Unprotected_Alert` |
+| `IO_Error_Kind.Encryption_Failed` and `Handshake_Error_Kind.Finished_Write_Failed` with `protection` | `Record_Error.Seal_Failed` (`record_seal` itself still names the cause) |
+| `IO_Error_Kind.EOF` | `Protocol_Error.Close_Notify` |
+| `IO_Error_Kind.Closed`, `.No_Progress` | `io.Error.Closed`, `io.Error.No_Progress` |
+| `IO_Error_Kind.Invalid_Record` | `Record_Error.Invalid_Alert_Length` |
+| `IO_Error_Kind.Unexpected_Content_Type`, `.Interleaved_Record`, `.Record_Boundary_Violation` | the same members of `Record_Error` |
+| `Server_Async_Failure_Kind.Handshake` without `engine`, `.Post_Handshake` | `IO_Error.Handshake_Timeout`, `IO_Error.Invalid_Post_Handshake` |
+| `Server_Handshake_Error.Malformed`, `.Unsupported`, `.Allocation_Failed`, `.No_Application_Protocol` | `Handshake_Error.Malformed_Message`, `Server_Handshake_Error.Unsupported_Offer`, `.Allocation_Refused`, `.No_Common_Protocol` |
+
+How code that read one of the structs or enums changes:
+
+| Old | New |
+| --- | --- |
+| `e.kind != .None`, `e != .None` (a `Server_Handshake_Error`, a `Finished_Error`, ...) | `e != nil` |
+| `e.kind == .Malformed_Message`, `e == Finished_Error.Verification_Failed` | `e == .Malformed_Message`, `e == .Verification_Failed`: no enum is needed |
+| `e.kind == .Authentication_Failed && e.authentication.kind == .Invalid_Signature` | `e == .Invalid_Signature` |
+| `e.kind == .Transport_Write_Failed`, then `e.transport` | `cause, lost := e.(net.Network_Error)` |
+| `e.kind == .Peer_Alert`, then `e.alert_level`, `e.alert_description` | `alert, alerted := e.(tls.Protocol_Error)`: the member is the alert. A level that is neither warning nor fatal is `.Decode_Error`, a description without a member `.Internal_Error`. A `Conn` whose handshake ended on the peer's alert has `peer_alerted` set |
+| `e.written`, `e.received`, `e.transferred`, `e.wire_transferred` | a result of the procedure that wrote or read the record (`written, err := client_hello_send(conn)`); the transport operation's `result.count` on an `Async_Conn` or `Server_Async_Conn` |
+| `IO_Error{kind = .Handshake_Failed, handshake = h}` | `h` itself: a transfer that ran the handshake fails with the handshake's error, which is also `Conn.handshake_error` |
+| `encode_error == .None` after `tls.finished_encode` | `encode_error == nil` |
+
+The root aliases the eight areas: `TLS_Client_Error`, `TLS_Hello_Error`, `TLS_Record_Error`, `TLS_Handshake_Error`, `TLS_Authentication_Error`, `TLS_Root_Error`, `TLS_Server_Handshake_Error` and `TLS_IO_Error`. Those enums are public. No root name is removed, and `TLS_Error` keeps its name in every signature and failure report. `General_Error` (`TLS_General_Error`) gains `Destination_Undersized` and `Invalid_Input` and loses `Credential_Failed`. The credential enums are the ones of the section "The capsules report a union of causes" below, with the member changes of the table above.
+
+**Hosts check**: the values a host sees do not change; three things in its source can.
+
+- A `switch cause in err` over a `TLS_Error` that lists every variant no longer does: surf's `tls_failure` (`src/types.odin:542`) is one. Make it `#partial` (the facade still returns only the seven variants it handles) or add a default.
+- A `switch` over every member of `TLS_General_Error` needs cases for `.Destination_Undersized` and `.Invalid_Input` and loses `.Credential_Failed`: surf's `tls_general_failure` (`src/types.odin`, after `tls_failure`) is one. The facade does not return `.Destination_Undersized`; where it returned `.Credential_Failed` it returns the `Credential_Error` or `Credential_Store_Error`, which `error_from_tls` still makes `.Invalid_Config` (a closed, busy or full store is `.Closed`, `.Wrong_Phase`, `.Capacity`).
+- `err == .Cancelled` against a `TLS_Error` names no enum, because `net.Connection_Error` has the member too: write `tls.General_Error.Cancelled`. Every other member of `General_Error` and every alert compares unqualified (`err == .Invalid_State`, `err == .Close_Notify`).
+
+Neither host names one of the removed types, calls `finished_encode` or reads a `server_handshake_*` result as an enum: Saba and surf import `shared:async/tls` for the facade (`Conn`, `Config`, the credential store, trust roots) and read `TLS_Error`, `TLS_General_Error` and `tls.Protocol_Error`.
+### The HTTP/2 and HTTP/3 engines report a union of causes
+
+`shared:async/http/v2` and `shared:async/http/v3` reported every failure as a struct whose `kind` said which other field to read (`{kind, scope, code, stream_id, allocation, budget}` and `{kind, scope, code}`). Each is now a union, as in Odin's own packages: the variant says where the error came from and its value says what. The conditions are the ones reported before; only the way to read them changes. Whom an error ends (the stream or the connection) is not a cause, so `Error_Scope` travels beside the `Error` instead of inside it. The root's facades (`h2_*`, `h3_*`, `server_*`, `client_*`) return the root `Error` as before; `H2_Failure.engine` keeps its name and holds the union.
+
+`shared:async/http/v2`:
+
+```odin
+Error :: union #shared_nil {
+	General_Error,       // the engine's own checks
+	Error_Code,          // the peer broke RFC 9113
+	mem.Allocator_Error, // an allocator's answer (runtime.Allocator_Error)
+	budget.Scope_Error,  // a budget scope's refusal
+}
+```
+
+| Old | New |
+| --- | --- |
+| `Error {kind, scope, code, stream_id, allocation, budget}` | `Error :: union #shared_nil {General_Error, Error_Code, mem.Allocator_Error, budget.Scope_Error}` |
+| `Error_Kind` | removed. `None`, `Invalid_Config`, `Invalid_State`, `Invalid_Input`, `Destination_Undersized`, `Overlapping_Buffers`, `Limit_Exceeded`, `Closed` are `General_Error`; the three below only pointed at another field |
+| `kind = .Protocol_Violation` with `code` | the `Error_Code` itself: `e == Error_Code.Flow_Control_Error`; `_, violation := e.(Error_Code)` for "any violation" |
+| `kind = .Allocation_Failed` with `allocation` | the `mem.Allocator_Error` itself: `e == mem.Allocator_Error.Out_Of_Memory`. A failure whose package kept no allocator answer is `.Out_Of_Memory` |
+| `kind = .Budget_Rejected` with `budget` | the `budget.Scope_Error` itself (the enum that was `budget.Error`): `e == budget.Scope_Error.Closed` |
+| `e.kind == .None`, `e.kind != .None` | `e == nil`, `e != nil` |
+| `e.kind == .Invalid_State` (also `Invalid_Input`, `Destination_Undersized`, `Overlapping_Buffers`) | `e == .Invalid_State` |
+| `e.kind == .Limit_Exceeded`, `.Closed`, `.Invalid_Config` | `e == h2.General_Error.Limit_Exceeded`, ...: `budget.Scope_Error` has members of the same three names, so the compiler asks for the type |
+| `return {kind = .Invalid_State}`, `Error{kind = .Closed}` | `return .Invalid_State`, `h2.General_Error.Closed` |
+| `switch e.kind { ... }` | `switch cause in e { case h2.General_Error: ...; case h2.Error_Code: ...; case mem.Allocator_Error: ...; case budget.Scope_Error: ... }` |
+| `e.scope` | the `Error_Scope` returned after the `Error` by `stream_transition`, `stream_map_remote`, `stream_map_step`, `flow_window_update`, `flow_receive_consume` and the ten `*_payload_decode` procedures (`payload, e, scope := h2.data_payload_decode(frame)`), and the `scope` field of `Decode_Result` and `Feed_Result` |
+| `e.scope` after `headers_validate`, `message_headers`, `message_data` | not returned: an `Error_Code` from them is always a stream error (a malformed message), any other error is local |
+| `e.scope` after `settings_preview`, `settings_peer_apply`, `settings_pending_ack` | not returned: an `Error_Code` from them is always a connection error |
+| `e.code == .Refused_Stream` after `stream_map_remote` | scope `.Stream`: the error is the local cause (`General_Error.Limit_Exceeded`, an allocator's error) and the stream is the one to refuse with `REFUSED_STREAM` |
+| `e.stream_id` | removed: it was written and never read. The frame header or the handle the caller passed names the stream |
+| `Terminal_Event {error}` | `Terminal_Event {error, code}`: `code` is the error code of the GOAWAY queued for it. A peer's violation has `error == code`; a budget scope that closed has `budget.Scope_Error.Closed` and `No_Error`; an engine fault has its cause and `Internal_Error` |
+| `Feed_Result.error.scope == .Connection` | `Feed_Result.scope == .Connection`: the error is the one that ended the connection |
+| `connection_abort(c, {kind = .Closed})` | `connection_abort(c)` or `connection_abort(c, h2.General_Error.Closed)` |
+| `connection_fail(c, .No_Error)` reported `{.Protocol_Violation, .Connection, .No_Error}` | reports `General_Error.Closed` with `code = .No_Error`: `No_Error` names no fault, and a nil error would say the connection is alive |
+| `limits_validate(l).kind == .None`, `connection_init(...).kind == .None` | `limits_validate(l) == nil`, `connection_init(...) == nil` |
+
+Root names: `H2_Engine_Error` is the union; `H2_General_Error` and `H2_Error_Code` are new aliases of its variants (`Allocator_Error` and `Budget_Scope_Error` have root names). `failure.engine.kind == .Protocol_Violation` becomes `_, violation := failure.engine.(async.H2_Error_Code)`.
+
+`shared:async/http/v3`:
+
+```odin
+Error :: union #shared_nil {
+	General_Error, // the codec's own checks
+	Error_Code,    // the peer broke RFC 9114 or RFC 9204
+}
+```
+
+| Old | New |
+| --- | --- |
+| `Error {kind, scope, code}` | `Error :: union #shared_nil {General_Error, Error_Code}` |
+| `Error_Kind` | removed. `None`, `Need_Input`, `Invalid_Config`, `Invalid_Input`, `Destination_Undersized`, `Overlapping_Buffers`, `Limit_Exceeded`, `Integer_Overflow`, `Invalid_Huffman`, `Blocked` are `General_Error` |
+| `kind = .Protocol` with `code` | the `Error_Code` itself: `e == Error_Code.H3_Frame_Unexpected` |
+| `e.kind == .None`, `e.kind == .Need_Input`, `e.kind == .Blocked` | `e == nil`, `e == .Need_Input`, `e == .Blocked` |
+| `e.scope` | the `Error_Scope` returned after the `Error`: `frame, n, e, scope := http3.frame_decode(src, max)`. Every procedure that judges the peer's input returns it: `frame_decode`, `frame_payload`, `payload_varint`, `stream_frame`, `control_frame`, `message_frame`, `data_frame`, `headers_frame`, `uni_accept`, `section_check`, `trailers_check`, `headers_decode`, `headers_encode`, `trailer_frame`, `settings_scan`, `settings_decode`, `settings_encode`, `settings_apply`, `setting_bounds`, `setting_check`, `goaway_decode`, `goaway_encode`, `goaway_queue`, `goaway_receive`, `block_decode`, `block_wait`, `prefix_decode`, `walk_fields`, `represent`, `dynamic_entry`, `insert_staged`, `encoder_one`, `decoder_one`, `encoder_stream_decode`, `decoder_instruction`, `qpack_decode_required`, `qpack_peer_settings`, `qpack_feed_encoder`, `qpack_feed_decoder`, `qpack_drain_encoder`, `encode_control`, `encode_message`, `as_qpack` (which also takes the scope) |
+| `e.code` | `http3.error_code(e, scope)`: the `Error_Code`'s own value; `H3_Excessive_Load` for a `Limit_Exceeded` with a scope (a frame over the payload cap, a field section over a QPACK limit, more interim responses than the client follows: the three places that set that code before); `None` otherwise |
+| `connection_error(code)`, `stream_error(code)` returned an `Error` | return `(Error, Error_Scope)` |
+| `Inbound.error.scope` | `Inbound.scope` |
+| `die_h3(state, site, failure)`, `client_control_failure(c, e)`, `server_control_failure(s, e)` | take the scope after the error: `die_h3(state, site, failure, scope)` |
+| a dead connection's `Live.reason`: `"<site> kind <kind> code <code>"` | `"<site> error <error> code <code>"` |
+
+`Client_Error`, `Connect_IO_Status`, `Duplex_Status` and the other status enums of `http/v3` were enums already and are unchanged; the root's `H3_Failure.client` (`H3_Client_Error`) is unchanged.
+
+**Hosts check**: Saba must change `src/core/http2.odin`, which drives the HTTP/2 engine itself: about 30 reads of `.kind` on an `h2.Error` (`limits_validate(...).kind`, `connection_init(...).kind`, `fed.error.kind`, `flushed.error.kind`, `life.error.kind`, `error.kind == .Limit_Exceeded`, `error.kind == .Invalid_State`, ...), `h2_connection_fatal(kind: h2.Error_Kind)` (its `switch` becomes a `switch cause in error` over the four variants: a `General_Error` other than `None`, `Limit_Exceeded` and `Closed`, or any `Error_Code`, is fatal) and the `h2.Error` that `h2_request_headers` returns. Its tests read the same fields in `tests/integration/core/http2_test.odin`, `tests/integration/core/http2_wire_test.odin` (`h2.Error_Kind.None`) and `tests/integration/offload/protocol_progress_test.odin` (`decoded.error.kind` of a `Decode_Result`). Saba imports `shared:async/http/v3` in `src/core/http3.odin` and 14 test files, but only for the listener, client and tunnel procedures and their status enums: none of them reads an `http3.Error`, so nothing changes there. surf imports neither package and does not read `H2_Failure.engine`: nothing to change.
+
+### Capsule errors are unions, one per package
+
+Odin's own packages report an error as a union of cause enums, one union per package (`os.Error`, `compress.Error`): the variant says where the error came from and its value says what. Seven capsule error types were a struct of a `kind` and cause fields instead, with kinds (`.Allocation_Failed`, `.Budget_Rejected`, `.Backing_Failed`, `.Credential_Failed`) that only said which other field to read. They are unions now, and those kinds are gone: a failed allocation is the allocator's own `mem.Allocator_Error`, a scope's refusal the scope's `Scope_Error`, a bad certificate chain or key the `Credential_Error`. The conditions reported are the same.
+
+| Old | New |
+| --- | --- |
+| `owned.Error {kind, allocation}` (root `Owned_Error`) | `owned.Error :: union #shared_nil {General_Error, mem.Allocator_Error}` (root `Owned_Error`) |
+| `owned.Error_Kind` | `owned.General_Error` (root `Owned_General_Error`, new), without `Allocation_Failed` |
+| `budget.Error`, the enum of scope refusals (root `Budget_Error`) | `budget.Scope_Error` (root `Budget_Scope_Error`); members unchanged. The scope procedures (`reserve`, `create_child`, `close`, ...) return it, and the `budget` field of `H1_Failure`, `H2_Failure`, `WS_Close`, `Client_Failure` and `Exchange_Error`, and what `exchange_admission_error` returns, have this type |
+| `budget.Allocator_Error {kind, budget, allocation}` (root `Budget_Allocator_Error`) | `budget.Error :: union #shared_nil {Scope_Error, Allocator_Error, mem.Allocator_Error}` (root `Budget_Error`), returned by `create`, `retain`, `allocate`, `allocate_pinned`, `resize`, `deallocate`, `rebind_allocation`, `retain_allocator`, `pin_allocator`, `allocation_cost` and the `scope_tree_*` procedures |
+| `budget.Allocator_Error_Kind` | `budget.Allocator_Error`, an enum (root `Budget_Allocator_Error`), without `Budget_Rejected`, `Allocation_Failed` and `Backing_Failed` |
+| `http.Error {kind, allocation}` (root `Http_Error`) | `http.Error :: union #shared_nil {General_Error, mem.Allocator_Error}` (root `Http_Error`) |
+| `http.Error_Kind` (root `Http_Error_Kind`) | `http.General_Error` (root `Http_General_Error`), without `Allocation_Failed` |
+| `hpack.Error {kind, allocation}`, `hpack.Error_Kind` | `hpack.Error :: union #shared_nil {General_Error, mem.Allocator_Error}`; `hpack.General_Error` without `Allocation_Failed` |
+| `websocket.Message_Error {kind, allocation}` (root `WS_Message_Error`), the type of `WS_Close.message` | `websocket.Error :: union #shared_nil {Message_Error, mem.Allocator_Error}` (root `WS_Error`, new), returned by `message_prepare`, `message_finish`, `message_deliver` and `message_validate` |
+| `websocket.Message_Error_Kind` | `websocket.Message_Error`, an enum (root `WS_Message_Error`), without `Allocation_Failed` |
+| `compress.Brotli_Any_Error` | `compress.Error`; its variants, `Brotli_Error` among them, are unchanged |
+| `tls.Credential_Fault` | `tls.Credential_Error`, the enum of what is wrong with a chain or key (root `Credential_Error`); for its members see "Package tls reports one error union" |
+| `tls.Credential_Error {kind, credential, allocation}` (root `Credential_Error`) | `tls.Error` (root `TLS_Error`), which gains the variants `Credential_Error` and `Credential_Store_Error`. Every `credential_*`, `credential_store_*` and `credential_lease_*` procedure that returned `Credential_Fault` or the struct returns `tls.Error`, and so do the root's `credential_store_from_pem` and `credential_store_destroy` |
+| `tls.Credential_Error_Kind` | `tls.Credential_Store_Error` (root `Credential_Store_Error`, new), without `Credential_Failed` and `Allocation_Failed` |
+
+The root's `Credential_Error` changes meaning: it named the store's struct and names the credential's enum now, as in `tls`.
+
+How a consumer rewrites its code:
+
+| Old | New |
+| --- | --- |
+| `e.kind != .None`, `e.kind == .None` | `e != nil`, `e == nil` |
+| `e.kind == .X`, `expect_value(t, e.kind, .X)` | `e == .X`, `expect_value(t, e, .X)` |
+| the same when two variants of the union have a member `X` (the compiler says "Invalid type ... for implicit selector expression") | `e == budget.Allocator_Error.Overflow`: name the enum. No two enums of `tls` share a member |
+| `return {kind = .X}`, `Http_Error{kind = .X}` | `return .X`, `Http_General_Error.X` |
+| `switch e.kind { case .X: ... }` | `switch cause in e { case http.General_Error: switch cause { case .X: ... }; case mem.Allocator_Error: ... }` |
+| `e.kind == .Allocation_Failed`, `e.allocation` | `allocation, failed := e.(mem.Allocator_Error)` |
+| `budget`: `e.kind == .Budget_Rejected`, `e.budget` | `refusal, refused := e.(budget.Scope_Error)` |
+| `budget`: `e.kind == .Backing_Failed` (from `deallocate` or `resize`) | `e.(mem.Allocator_Error)`: the backing allocator's error, as for a failed allocation |
+| store: `e.kind == .Credential_Failed`, `e.credential == .Expired` | `_, bad := e.(tls.Certificate_Error)`, `e == x509.Error.Expired` |
+| `x: budget.Error`, `async.Budget_Error` holding a scope's reason | `budget.Scope_Error`, `async.Budget_Scope_Error` |
+
+What a union cannot say, and what replaces it:
+
+- `budget.create` and `scope_tree_adopt_operation` returned `{kind = .Invalid_Config, budget = <reason>}` for a scope they could not use. They return the scope's reason (`Scope_Error.Invalid_Handle`, `.Invalid_Config`, `.Foreign_Root`, `.Overflow`). A caller that mapped every `budget` cause to "refused" must tell these from a refusal by value: the root and `http/v2` treat `Invalid_Config`, `Invalid_Handle` and `Foreign_Root` as the caller's configuration, `Allocation_Failed` as an allocation and the rest as a refusal, whichever procedure returned them.
+- `scope_tree_open_operation` returned `{kind = .Allocation_Failed, budget = .Allocation_Failed}` when the child scope could not be allocated. It returns `Scope_Error.Allocation_Failed`.
+- `.Allocation_Failed` and `.Backing_Failed` of the budget allocator are both a `mem.Allocator_Error`. Which one it was follows from the procedure: `deallocate` only frees; `resize` allocates, then frees.
+- An `http.Error` could be `{kind = .Allocation_Failed}` with no cause. The HTTP/1.1 server (a request refused by its budget) and the HTTP/2 client (a response buffer that could not be allocated) record `.Out_Of_Memory` there now.
+
+**Hosts check**: both hosts must change when they bump their pin.
+
+- Saba uses `budget.Error` as the scope's enum in `src/core/server.odin` (two places), `src/websocket/websocket.odin`, `src/upstream/response.odin` and `tests/unit/offload/poll_test.odin`: rename to `budget.Scope_Error`. It takes `http.Error` in `src/core/request.odin` (`chunk_error_status`) and `src/core/response.odin` and `http.Error_Kind` in `tests/unit/core/chunked_request_test.odin`: read the value instead of `.kind`, and rename the enum to `http.General_Error`. `src/websocket/websocket.odin` holds a `codec.Message_Error`: it is `websocket.Error` now. Its credential store code (src/core and its tests, still on the pre-merge `tls/credentials/store` import; see "The credential packages are part of tls" below) reads `.kind` of the store's error and uses `Error_Kind`: the procedures return `tls.Error`, compared as above.
+- surf takes `async.Owned_Error` (`src/types.odin`, `body_chunk_error`), `async.Budget_Allocator_Error` (`src/budget.odin`, `budget_allocator_error`: now `async.Budget_Error`, read by variant), `async.Budget_Error` as the scope's reason (`src/types.odin`, `src/budget.odin`: now `async.Budget_Scope_Error`), `async.Http_Error` and `async.Http_Error_Kind` (`src/surf.odin`, `src/types.odin`, `src/submit.odin`: now `async.Http_General_Error`, and an allocation failure is the union's `mem.Allocator_Error` variant, not a member of the enum) and `async.Credential_Error` (`src/types.odin`, `credentials_error`: what `credential_store_from_pem` returns is `async.TLS_Error`).
+- Neither uses `hpack.Error` or `compress.Brotli_Any_Error`.
+
+### QUIC is one package
+
+`shared:async/quic/conn`, `shared:async/quic/harness`, `shared:async/quic/ecn` and `shared:async/quic/idle` are part of `shared:async/quic`, as `tls` is one package, so those four import paths are gone. `quic/harness` was never a test harness: it is the loss recovery, congestion control and packet-number model that every connection runs on, and its names say so now. `shared:async/quic/sim`, the simulated link that only tests import, is no longer part of the library: it is the test support package `tests/support/quic_sim`. Every public name is kept and nothing changes behaviour. The names `shared:async/quic` had before (`Handshake`, `handshake_*`, `Packet_Keys`, `Retry_Tokens`, `Reset_Secrets`, `Error`, `Role`, ...) keep their names, and so do the root's `QUIC_*` and `quic_*` aliases.
+
+The connection is the package's main object, so most of `quic/conn` keeps its names (`Connection`, `read`, `write`, `close`, `cancel`, `ingest`, `pump`, `established`, `adopt_established`, `migrate`, `parse_frames`, `encode_*`, `exchange_udp`, ...: 112 names). A name that would not say what it acts on in a package this size takes its object's prefix:
+
+| Old (import path and name) | New (`shared:async/quic`) |
+| --- | --- |
+| `quic/conn`: `init`, `destroy`, `stats`, `pending_ack`, `timer`, `on_timeout` | `connection_init`, `connection_destroy`, `connection_stats`, `connection_pending_ack`, `connection_timer`, `connection_on_timeout` |
+| `quic/conn`: `Error`, `Phase`, `Material`, `Config`, `Timer` | `Connection_Error`, `Connection_Phase`, `Connection_Material`, `Connection_Config`, `Connection_Timer` |
+| `quic/conn`: `STREAMS`, `STREAM_BYTES`, `PACKETS`, `CRYPTO_BYTES`, `MAX_DATAGRAM` | `CONNECTION_STREAMS`, `CONNECTION_STREAM_BYTES`, `CONNECTION_PACKETS`, `CONNECTION_CRYPTO_BYTES`, `CONNECTION_MAX_DATAGRAM` |
+| `quic/conn`: `harness_natural`; under `ODIN_TEST`, `inject_allocation_failure` | `recovery_natural`; `connection_inject_allocation_failure` |
+| `quic/harness`: `Model` | `Recovery` |
+| `quic/harness`: `Error`, `Role`, `Send_State`, `Recv_State`, `Packet`, `Stream`, `Space_State`, `Limits`, `Stats`, `Emit`, `Timer_Kind`, `Timer` | `Recovery_Error`, `Recovery_Role`, `Recovery_Send_State`, `Recovery_Recv_State`, `Recovery_Packet`, `Recovery_Stream`, `Recovery_Space_State`, `Recovery_Limits`, `Recovery_Stats`, `Recovery_Emit`, `Recovery_Timer_Kind`, `Recovery_Timer` |
+| `quic/harness`: `init`, `destroy`, `stats`, `audit`, `self_check`, `configure`, `emit`, `receive`, `acknowledge`, `on_timeout`, `loss_detection_timer`, `base_pto`, `amplification_budget`, `pending_ack`, `pending_ack_delay`, `discard_space`, `arm_handshake`, `confirm_handshake`, `reject_zero_rtt`, `reject_early_packets`, `early_key_discard_at`, `migrate_path`, `ecn_congestion`, `abandon_send`, `consume_recv` | the same name after `recovery_`: `recovery_init`, `recovery_destroy`, `recovery_stats`, ..., `recovery_consume_recv` |
+| `quic/harness`: `stream_send_admit`, `stream_send_ack`, `stream_send_reset`, `stream_send_limit`, `stream_receive_admit`, `stream_receive_reset`, `stream_receive_release`, `stream_release` | `recovery_stream_send_admit`, ..., `recovery_stream_release` |
+| `quic/harness`: `HARNESS_MAGIC`, `HARNESS_VERSION`, `FLAG_ACK`, `FLAG_PING`, `FLAG_STREAM`, `FLAG_RESET`, `FLAG_MAX_DATA`, `FLAG_STOP`, `FLAG_CLOSE`, `FLAG_CONFIRM`; under `ODIN_TEST`, `inject_allocation_failure` | `RECOVERY_WIRE_MAGIC`, `RECOVERY_WIRE_VERSION`, `RECOVERY_FLAG_ACK`, ..., `RECOVERY_FLAG_CONFIRM`; `recovery_inject_allocation_failure` |
+| `quic/harness`: `Space`, the `K_*` constants, `LINUX_PEER_UNSUPPORTED`, `pn_wire_length`, `pn_decode`, `initial_window`, `minimum_window`, `initial_handshake_pto`, `persistent_congestion_example`, `darwin_vs_linux_gate` | unchanged |
+| `quic/ecn`: `Counts`, `State`, `Space`, `Sender`, `Feedback`, `MAX_COUNT` | `ECN_Counts`, `ECN_State`, `ECN_Space`, `ECN_Sender`, `ECN_Feedback`, `ECN_MAX_COUNT` |
+| `quic/ecn`: `init`, `mark`, `sent`, `receive`, `validate`, `reset_path`, `timeout` | `ecn_init`, `ecn_mark`, `ecn_sent`, `ecn_receive`, `ecn_validate`, `ecn_reset_path`, `ecn_timeout` |
+| `quic/idle`: `State` | `Idle_State` |
+| `quic/idle`: `configure`, `negotiated`, `period`, `deadline`, `expired`, `received`, `sent`, `saturating_add` | `idle_configure`, `idle_negotiated`, `idle_period`, `idle_deadline`, `idle_expired`, `idle_received`, `idle_sent`, `idle_saturating_add` |
+| `shared:async/quic/sim` (package `sim`) | not part of the library: `tests/support/quic_sim`, imported by a relative path from this repository's suites; its `reject_allocation`, `after` and `overlaps_storage` are public there, because its tests now sit outside it |
+
+`Error` and `Role` are the packet and handshake ones `quic` already had; `Space` is the packet number space (the recovery model's enum), and ECN's per-space counters are `ECN_Space`. `put_u16`, `put_u32` and `put_u64` are the ones `quic/conn` exported; the harness had private copies with the same body. `shared:async/http/v3` gains `ENDPOINT_STREAMS` (`quic.CONNECTION_STREAMS`), the length of `Endpoint.streams`.
+
+**Hosts check**: nothing to change for Saba or surf. Saba imports `shared:async/quic` for `Retry_Tokens`, `retry_tokens_init`, `retry_tokens_destroy` and `Reset_Secrets` (`src/core/http3.odin` and two integration tests), which keep their names; surf imports none of these packages. A host that imported one of the four merged packages replaces the import with `shared:async/quic` and takes the names above.
+
+### gzip, DEFLATE and Brotli are one package, shared:async/compress
+
+`shared:async/compress/step` (the incremental gzip and DEFLATE codec) and `shared:async/compress/brotli` were two packages under a folder that held nothing else. They are now one package, `shared:async/compress` (`src/compress/*.odin`), so the two import paths are gone. Its package name is `async_compress`, because `core:compress` owns the name `compress`: import it as `import compress "shared:async/compress"`. No behaviour changes and every public name stays public.
+
+The names of `compress/step` keep their names: they already say their codec (`Gzip_Decoder`, `Inflate_Decoder`, `Deflate_Encoder`, `inflate_gzip_decoder_*`, `inflate_decoder_*`, `deflate_encoder_*`) or are shared by every incremental decoder, Brotli's included (`Decode_Result`, `Decode_Status`, `Decode_Error`, `DECODE_MAX_WORK`, `decode_buffers_overlap`). The Brotli names that did not say Brotli take its prefix; the rest of the package (the format's tables and the encoder's internals, such as `Brotli`, `Brotli_Error`, `DICTIONARY`, `Command`, `Finder`, `Transform`) keeps its name.
+
+| Old (`shared:async/compress/brotli`) | New (`shared:async/compress`) |
+| --- | --- |
+| `compress`, `compress_to_dynamic`, `compress_to_slice`, `compress_bound` | `brotli_compress`, `brotli_compress_to_dynamic`, `brotli_compress_to_slice`, `brotli_compress_bound` |
+| `decompress`, `decompress_from_bytes`, `decompress_from_context` | `brotli_decompress`, `brotli_decompress_from_bytes`, `brotli_decompress_from_context` |
+| `Error` (the union those return) | `Brotli_Any_Error` (`Brotli_Error` stays the enum of stream errors) |
+| `Level`, `Parameters`, `PARAMETERS` | `Brotli_Level`, `Brotli_Parameters`, `BROTLI_PARAMETERS` |
+| `Decoder`, `Decoder_Phase`, `decoder_init`, `decoder_step`, `decoder_destroy` | `Brotli_Decoder`, `Brotli_Decoder_Phase`, `brotli_decoder_init`, `brotli_decoder_step`, `brotli_decoder_destroy` |
+| `DECODER_WINDOW_MIN`, `DECODER_WINDOW_MAX` | `BROTLI_DECODER_WINDOW_MIN`, `BROTLI_DECODER_WINDOW_MAX` |
+| `Load_Decoder`, `Entry` | `Brotli_Load_Decoder`, `Brotli_Entry` |
+| `Encoder`, `encoder_begin` | `Brotli_Encoder`, `brotli_encoder_begin` |
+| `Stream_Encoder` | `Brotli_Stream_Encoder` |
+| `stream_reset`, `stream_write`, `stream_pull`, `stream_finish`, `stream_pending`, `stream_finished`, `stream_overflow`, `stream_encode_into`, `stream_bound` | `brotli_stream_reset`, `brotli_stream_write`, `brotli_stream_pull`, `brotli_stream_finish`, `brotli_stream_pending`, `brotli_stream_finished`, `brotli_stream_overflow`, `brotli_stream_encode_into`, `brotli_stream_bound` |
+| `stream_buffer`, `stream_slide`, `stream_parse`, `stream_emit`, `stream_account` | `brotli_stream_buffer`, `brotli_stream_slide`, `brotli_stream_parse`, `brotli_stream_emit`, `brotli_stream_account` |
+| `STREAM_BLOCK`, `STREAM_WINDOW`, `STREAM_WINDOW_BITS`, `STREAM_HASH_BITS`, `STREAM_COMMANDS_MAX`, `STREAM_OUTPUT_MAX` | `BROTLI_STREAM_BLOCK`, `BROTLI_STREAM_WINDOW`, `BROTLI_STREAM_WINDOW_BITS`, `BROTLI_STREAM_HASH_BITS`, `BROTLI_STREAM_COMMANDS_MAX`, `BROTLI_STREAM_OUTPUT_MAX` |
+| `DEFAULT_MAX_OUTPUT_SIZE`, `DEFAULT_MAX_TABLE_BYTES`, `WINDOW_BITS_MIN`, `WINDOW_BITS_MAX` | `BROTLI_DEFAULT_MAX_OUTPUT_SIZE`, `BROTLI_DEFAULT_MAX_TABLE_BYTES`, `BROTLI_WINDOW_BITS_MIN`, `BROTLI_WINDOW_BITS_MAX` |
+| `COMPRESS_INPUT_MAX`, `COMPRESS_BLOCK_OVERHEAD`, `COMPRESS_SLACK` | `BROTLI_COMPRESS_INPUT_MAX`, `BROTLI_COMPRESS_BLOCK_OVERHEAD`, `BROTLI_COMPRESS_SLACK` |
+| `LITERAL_TABLE_SIZE`, `CODE_LENGTH_MAX` | `BROTLI_LITERAL_TABLE_SIZE`, `BROTLI_CODE_LENGTH_MAX` |
+| every other name of `compress/brotli` | the same name in `shared:async/compress` |
+
+| Old (`shared:async/compress/step`) | New (`shared:async/compress`) |
+| --- | --- |
+| every public name | the same name |
+
+The root names do not change: `Body_Encoder`, `Body_Decoder`, `coding_*` and `Coding_Decode_Result`, `Coding_Decode_Status`, `Coding_Decode_Error`, which now alias the merged package's types.
+
+**Hosts check**: Saba imports both paths (`src/core/content_coding.odin`, `tests/integration/core/content_coding_test.odin`, `tests/unit/assets/encoding_test.odin`) and must change them when it bumps its pin: one `import compress "shared:async/compress"`, then `brotli.Stream_Encoder`, `stream_reset`, `stream_write`, `stream_pull`, `stream_finish`, `compress`, `decompress` and `Level` become `compress.Brotli_Stream_Encoder`, `brotli_stream_reset`, `brotli_stream_write`, `brotli_stream_pull`, `brotli_stream_finish`, `brotli_compress`, `brotli_decompress` and `Brotli_Level`; `Deflate_Encoder` and the `deflate_encoder_*` procs it takes from `compress/step` only change package. `Body_Encoder` and `coding_encode_smaller` of the root replace all of them (see the `shared:async/compress` rows further down). surf imports neither path.
+
+### The exchange and connection packages are part of the root
+
+`shared:async/http/exchange` (the response body hand-off between a handler and its connection) and `shared:async/connection` (the bridge executor between the runtime and `core:net`'s `Async_Connection`) were packages that only the root imported. They are now `src/exchange.odin` and `src/connection.odin` in the root package, so the two import paths are gone. Every public name is kept, under the root's prefix, and no signature or behaviour changes. The root already re-exported fourteen of the exchange names, which keep those names; the others, and every bridge name, were reachable only through the package and are root names now.
+
+| Old (import path and name) | New (root name) |
+| --- | --- |
+| `shared:async/http/exchange` `Exchange` | `Exchange_Body` (as before in the root) |
+| `exchange.State`, `Config`, `Error`, `Error_Kind`, `Submit_Result` | `Exchange_State`, `Exchange_Config`, `Exchange_Error`, `Exchange_Error_Kind`, `Exchange_Submit_Result` (as before in the root) |
+| `exchange.init`, `respond`, `submit`, `finish`, `head`, `cancel`, `fail`, `destroy` | `exchange_init`, `exchange_respond`, `exchange_submit`, `exchange_finish`, `exchange_head`, `exchange_cancel`, `exchange_fail`, `exchange_destroy` (as before in the root) |
+| `exchange.Backing` | `Exchange_Backing` (new in the root; the `budget` capsule's `Chunk_Backing`) |
+| `exchange.submit_backing`, `body`, `release_body`, `retained_bytes`, `complete`, `admission_error` | `exchange_submit_backing`, `exchange_body`, `exchange_release_body`, `exchange_retained_bytes`, `exchange_complete`, `exchange_admission_error` (new in the root) |
+| `shared:async/connection` `Executor`, `Transport`, `Fault` | `Connection_Executor`, `Connection_Transport`, `Connection_Fault` |
+| `connection.init_executor`, `init_transport`, `executor`, `stream`, `drive`, `abort`, `quiescent`, `fault`, `linger` | `connection_init_executor`, `connection_init_transport`, `connection_executor`, `connection_stream`, `connection_drive`, `connection_abort`, `connection_quiescent`, `connection_fault`, `connection_linger` |
+| `connection.set_request_budget`, `wall_budget`, `tick_budget`, `budget_error`, `probe_stream` | `connection_set_request_budget`, `connection_wall_budget`, `connection_tick_budget`, `connection_budget_error`, `connection_probe_stream` |
+
+`connection_stream` returns a bridge transport's `net.Async_Connection`; `stream_connection` is the `Stream` facade's call that binds a bridge and returns the same thing. The runtime's `probe_stream` (a `Socket`) and `cancel` keep their names beside `connection_probe_stream` (a `Connection_Transport`).
+
+**Hosts check**: replace `import "shared:async/http/exchange"` and `import "shared:async/connection"` with `shared:async` and the names above. Saba imports `shared:async/http/exchange` in src/core/response.odin, content_coding.odin, http2.odin and http3.odin and in tests/unit/core/stream_test.odin, tests/unit/assets/file_stream_test.odin and tests/integration/core/resources_test.odin (the import alone), for `Exchange`, `Submit_Result`, `Backing`, `init`, `respond`, `submit_backing`, `finish`, `head`, `body`, `release_body`, `complete` and `destroy`; and `shared:async/connection` in src/core/connection.odin, for `Executor`, `Transport`, `init_executor`, `init_transport`, `executor`, `stream`, `drive`, `abort`, `quiescent`, `fault`, `set_request_budget`, `wall_budget` and `budget_error`. surf imports `shared:async/http/exchange` in tests/integration/budget/budget_test.odin, for `body`, `release_body` and `complete`; it does not import `shared:async/connection`. A vendored copy that listed `src/http/exchange` or `src/connection` by path loses those two directories.
+
+### The credential packages are part of tls
+
+`shared:async/tls/credentials` and `shared:async/tls/credentials/store` were packages of their own only because they reused each other's and `tls`'s names (`create`, `destroy`, `Error`, `Config`, `close`, `Signature_Scheme`). Every user of either also imported `shared:async/tls`, so they are now `src/tls/credential.odin`, `credential_store.odin` and `credential_lease.odin` in package `tls`, and the two import paths are gone. Every public name is kept under a prefix; the signatures, fields and enum values do not change. The store's names are the ones the root already used (`Credential_Store`, `Credential_Error`, `credential_store_*`); the root's own names and signatures are unchanged (`Credential_Store` and `Credential_Error` now alias the `tls` names).
+
+`shared:async/tls/credentials/store`:
+
+| Old (`store.` name) | New (`tls.` name) |
+| --- | --- |
+| `Store` | `Credential_Store` |
+| `Config`, `DEFAULT_CONFIG` | `Credential_Store_Config`, `CREDENTIAL_STORE_DEFAULT_CONFIG` |
+| `Stats` | `Credential_Store_Stats` |
+| `Error`, `Error_Kind` | `Credential_Error`, `Credential_Error_Kind` |
+| `Lease` | `Credential_Lease` |
+| `create`, `replace`, `acquire`, `release`, `close`, `destroy`, `stats` | `credential_store_create`, `credential_store_replace`, `credential_store_acquire`, `credential_store_release`, `credential_store_close`, `credential_store_destroy`, `credential_store_stats` |
+| `certificate_count`, `certificate_der`, `certificate_algorithms`, `certificate_pss_parameters`, `fingerprint` | `credential_store_certificate_count`, `credential_store_certificate_der`, `credential_store_certificate_algorithms`, `credential_store_certificate_pss_parameters`, `credential_store_fingerprint` |
+| `check_server_leaf`, `check_client_leaf` | `credential_store_check_server_leaf`, `credential_store_check_client_leaf` |
+| `signature_scheme`, `sign_sha256`, `sign_digest_pss_sha256` | `credential_store_signature_scheme`, `credential_store_sign_sha256`, `credential_store_sign_digest_pss_sha256` |
+| `lease_generation`, `retain` | `credential_lease_generation`, `credential_lease_retain` |
+
+`shared:async/tls/credentials`:
+
+| Old (`credentials.` name) | New (`tls.` name) |
+| --- | --- |
+| `Credential` | `Credential` |
+| `Limits` | `Credential_Limits` |
+| `Storage_Usage` | `Credential_Storage_Usage` |
+| `Error` | `Credential_Fault` |
+| `Signature_Scheme` | `Credential_Signature_Scheme` |
+| `Certificate_Algorithms`, `Certificate_PSS_Parameters` | `Credential_Certificate_Algorithms`, `Credential_Certificate_PSS_Parameters` |
+| `create`, `destroy`, `storage_usage` | `credential_create`, `credential_destroy`, `credential_storage_usage` |
+| `certificate_count`, `certificate_der`, `certificate_algorithms`, `certificate_pss_parameters`, `fingerprint` | `credential_certificate_count`, `credential_certificate_der`, `credential_certificate_algorithms`, `credential_certificate_pss_parameters`, `credential_fingerprint` |
+| `check_server_leaf`, `check_client_leaf` | `credential_check_server_leaf`, `credential_check_client_leaf` |
+| `signature_scheme`, `sign_sha256`, `sign_digest_pss_sha256` | `credential_signature_scheme`, `credential_sign_sha256`, `credential_sign_digest_pss_sha256` |
+
+`credentials.Error` could not become `Credential_Error`, which the root had already given to the store's error. It is `Credential_Fault`: what is wrong with one credential, whichever call found it (loading the PEM, the leaf check, signing, a borrow by index), and the value a `Credential_Error` of kind `.Credential_Failed` carries in its `credential` field. `Credential_Signature_Scheme` stays a type of its own beside `tls.Signature_Scheme`: it has `None` and only the two schemes a credential signs with.
+
+**Hosts check**: replace `import "shared:async/tls/credentials"` and `import "shared:async/tls/credentials/store"` with `shared:async/tls` and the names above; where the code only loads one PEM chain and key into a store and destroys it, the root's `credential_store_from_pem` and `credential_store_destroy` need no `tls` import at all. Saba imports the store 33 times (src/core and its tests) and uses `Store`, `Error_Kind`, `create`, `replace`, `acquire`, `release`, `fingerprint`, `stats`, `close` and `destroy`; it imports `credentials` 22 times (tests only) for `create` and `Error`. surf imports neither any more. A `switch` over `credentials.Error` values compiles unchanged once the type is `tls.Credential_Fault`.
+
+### A failed non-blocking HTTP/3 exchange or tunnel keeps reporting its failure
+
+A behaviour fix of the non-blocking HTTP/3 client in `shared:async/http/v3` (`pool_exchange_step`, `client_connect_poll`). The root `H3_Exchange` and `Client` over HTTP/3 were not affected: they end the exchange or close the tunnel on the first failure and keep that error.
+
+| Before | Now |
+| --- | --- |
+| `pool_exchange_step` on an exchange whose lane died without an error of its own returned done with `.Network`, and done with `.None` on the next call, which reads as a completed response | Every later call returns done with the same error. The failure is recorded as the lane's error (`Client.err`) where it is first reported; an error the lane already had is kept |
+| `client_connect_poll` on a tunnel whose lane died, whose deadline passed, or that was refused or failed before it was ready returned that error once, then `.Cancelled` on every later poll | Every later poll returns the first error: it is recorded as the tunnel's `error` before the tunnel leaves its lane. A tunnel cancelled by its owner still polls as `.Cancelled` |
+
+**Hosts check**: a host that drives `pool_exchange_step` or `client_connect_poll` itself and calls it again after a failure now sees the failure again instead of `.None` or `.Cancelled`; one that stops on the first done or error needs no change. Neither Saba nor surf calls them (see the `shared:async/http/v3` rows further down).
+
+### A QUIC client sends its anti-deadlock probe after one PTO
+
+Before the handshake is confirmed, a client with nothing ack-eliciting in flight (its Initial acknowledged, the server's next flight not arrived, for example because the server is at its anti-amplification limit) arms a PTO to probe the server (RFC 9002 section 6.2.2.1). The harness computed that deadline from the time it was asked for, so every look at the connection's timer pushed it one PTO further out, `on_timeout` answered `.Not_Ready`, and the probe never went out: such a connection stalled until its idle timeout. The deadline now runs from the event that armed it (a packet sent, an ACK that acknowledged packets, a timeout handled, keys discarded, Handshake keys installed), as in RFC 9002 Appendix A.8, and backs off as every PTO does. `harness.Model` gains the fields `clock`, `timer_anchor` and `has_timer_anchor`; the loss and probe timers do not change.
+
+**Hosts check**: nothing to change. An HTTP/3 client whose server's handshake flight is lost now probes after about one second instead of waiting for the idle timeout; a test that counted a client's datagrams during a stalled handshake sees the probes.
+
+### QUIC packet numbers are long enough to decode
+
+A behaviour fix of the QUIC sender (`quic/harness` `pn_wire_length`, used by `quic/conn` for every packet). No names change.
+
+| Before | Now |
+| --- | --- |
+| The packet number length took the logarithm of the unacknowledged range rounded down, where RFC 9000 Appendix A.2 takes it exactly. With 129 to 255 packets unacknowledged the number went out in one byte (and likewise one byte short just past each power of two), which does not span twice that range (section 17.1): a peer that had received nothing past the acknowledged packet decoded another packet number, and the packet failed to decrypt. It needed more than 128 packets in flight without an acknowledgement | The logarithm rounds up: one byte carries up to 128 unacknowledged packets, two up to 2^15, three up to 2^23. **Hosts check**: nothing to change |
+
+### The signal and offload packages are part of the root
+
+`shared:async/signal` and `shared:async/offload` were packages that only the root used. They are now `src/signal.odin` and `src/offload.odin` in the root package, so the two import paths are gone. Every public name is kept, under the root's prefix; the root already re-exported most of them. Before, a few offload names were reachable only through the package: they are now root names too.
+
+| Old (package name) | New (root name) |
+| --- | --- |
+| `signal.Signal`, `create`, `retain`, `wake`, `detach`, `release` | `Signal`, `signal_create`, `signal_retain`, `signal_wake`, `signal_detach`, `signal_release` |
+| `offload.Pool`, `Config`, `Work`, `Work_Context`, `Notification`, `Handle`, `View`, `Stats`, `Error`, `Outcome` | `Offload_Pool`, `Offload_Config`, `Offload_Work`, `Offload_Work_Context`, `Offload_Notification`, `Offload_Handle`, `Offload_View`, `Offload_Stats`, `Offload_Error`, `Offload_Outcome` |
+| `offload.init`, `init_scoped`, `submit`, `submit_scoped`, `poll`, `cancel`, `cancelled`, `release`, `resources`, `stats`, `shutdown`, `join`, `destroy` | `offload_init`, `offload_init_scoped`, `offload_submit`, `offload_submit_scoped`, `offload_poll`, `offload_cancel`, `offload_cancelled`, `offload_release`, `offload_resources`, `offload_stats`, `offload_shutdown`, `offload_join`, `offload_destroy` |
+| `offload.MAX_WORKERS`, `MAX_CAPACITY` | `OFFLOAD_MAX_WORKERS`, `OFFLOAD_MAX_CAPACITY` |
+
+**Hosts check**: replace `import "shared:async/signal"` and `import "shared:async/offload"` with `shared:async` and the names above. Saba's core/server, offload and upstream code and surf's async layer import them today (see the `shared:async/signal` and `shared:async/offload` rows further down). `owned` stays a package: the `http/v2` capsule builds on it, and a capsule cannot import the root.
+
+### One prefix per handle
+
+The rest of plan 035's prefix rule (`docs/naming.md`): a proc's prefix names the handle it takes first, and a type is named for what its procs call it. A sweep of the public procs found the names below; `docs/naming.md` section 1 states the rule behind every other first parameter. Nothing is kept under its old name, and the signatures do not change.
+
+| Old | New | Why | surf, Saba call sites |
+| --- | --- | --- | --- |
+| `ws_close` | `ws_session_close` | takes `^WS_Session` | surf src/websocket.odin:769, 1002; Saba tests/e2e/http2_websocket/client/client.odin:467, tests/e2e/http3/websocket_client/client.odin:406 |
+| `ws_ping` | `ws_session_ping` | takes `^WS_Session` | |
+| `ws_message_send` | `ws_session_message_send` | takes `^WS_Session` | surf src/websocket.odin:972; Saba tests/e2e/http2_websocket/client/client.odin:445, tests/e2e/http3/websocket_client/client.odin:386 |
+| `ws_message_next` | `ws_session_message_next` | takes `^WS_Session` | surf src/websocket.odin:948 |
+| `ws_end_error` | `ws_session_end_error` | takes `^WS_Session` | |
+| `server_websocket_accept` | `ws_accept` | takes `^Server_Request`, not `^Server`; the unified form of `ws_accept_h1`, `ws_accept_h2`, `ws_accept_h3` | |
+| `deferred_complete` | `deferred_producer_complete` | takes `^Deferred_Producer`, as `deferred_producer_release` | |
+| `H1_Server_Connection` | `H1_Server` | every `h1_server_*` proc takes it, as `h2_server_*` takes `H2_Server` | |
+| `WS_Config` | `WS_Session_Config` | a config type is named after its handle (`WS_Session`) | surf src/websocket.odin:224; Saba tests/e2e/http2_websocket/client/client.odin:365, tests/e2e/http3/websocket_client/client.odin:260, 418 |
+| `ws_config_resolve` | `ws_session_config_resolve` | follows its type | |
+| `H1_Client_Config` | `H1_Exchange_Config` | a config type is named after its handle: it configures one `H1_Exchange` (there is no `H1_Client`) | |
+| `H1_Request` field order | `version` moves after `content_length`, before `expects_continue` | the field order of docs/naming.md, as `H2_Request` and `H3_Request` | |
+
+Kept, with the rule written down: `h1_response_min_rate`, `h2_response_min_rate` and `h3_response_min_rate` set the response being answered (`hN_response_*`, as the unified server's `response_min_rate`).
+
+**Hosts check**: rename the calls above (a word-boundary replace is enough). A positional `H1_Request{…}` literal must follow the new order; one that names its fields is unaffected. surf calls `ws_close`, `ws_message_send` and `ws_message_next`; Saba's websocket e2e clients call `ws_close` and `ws_message_send`; neither names the other old names.
+
+### A budget refusal names its reason after a plain make
+
+A behaviour fix of `h1_exchange_failure` and `h1_server_failure`, and a field added to `budget.Stats` (what `budget_stats` returns): `last_rejection`. No names change.
+
+| Before | Now |
+| --- | --- |
+| A buffer the facade allocates with a plain `make` through a budget allocator (the HTTP/1.1 exchange's buffers, its final head and coded-body copies; the HTTP/1.1 server connection's buffers and a request's header table) that the scope refused ended the handle with `.Capacity`, but the failure's `budget` stayed `.None`, against docs/errors.md row 8. A request scope that refused the header table could also crash the server: the refusal was read from the request's binding after it was released | The failure's `budget` names the scope's reason (`Limit_Exceeded`, `Closed`, `Depth_Exceeded`, `Overflow`), which the budget allocator now records in `budget_stats(binding).last_rejection` for the latest refusal. The HTTP/2 server's trailer copies (a request's, and `h2_respond_trailers`) put it in `h2_server_failure(s).budget`, and a websocket session's refused send or peer message in the new field `WS_Close.budget` (`ws_session_closed`). **Hosts check**: nothing to change; a host that logs `H1_Failure.budget` or `budget_stats` now sees the reason |
+
+### A clean HTTP/3 close before the response is .Peer_Closed
+
+A behaviour fix of the HTTP/3 client (`pool_exchange_request`, `client_exchange`, the non-blocking client, and the root `H3_Exchange` and `Client` over HTTP/3), and an addition to `http3.Client_Error` (`Peer_Closed`).
+
+| Before | Now |
+| --- | --- |
+| A server that closed the connection cleanly (H3_NO_ERROR, or a transport close with code 0) before any of the response arrived failed the exchange with `.Network`, reason "peer closed", which the root reported as `.Network_Error` + `Invalid_Connection`, the cause of an internal fault | The capsule reports `Client_Error.Peer_Closed`, and the root `.Peer_Closed` (docs/errors.md row 12), as HTTP/2 does for a server's GOAWAY and close. An error close is still `.Network`. **Hosts check**: a host that retried or logged on `.Network_Error` for this case sees `.Peer_Closed`; a `switch` over `http3.Client_Error` needs the new case |
+
+### h1_server_stats is safe from any thread
+
+A behaviour fix of `h1_server_stats` and `h2_server_stats`. No names change.
+
+| Before | Now |
+| --- | --- |
+| `h1_server_stats` copied counters the connection's task updated with plain writes, so a read from another thread was a data race, while `h2_server_stats` was documented as safe from any thread. A stats read on either could also overlap the destroy's zeroing | The HTTP/1.1 counters are updated and read atomically, as HTTP/2's are, and both destroys wait for a stats read in progress (the any-thread gate of the shutdown calls). Both are safe from any thread once the connection began, and return zero after the destroy. **Hosts check**: nothing to change |
+
+### A nil response handle is .Not_Initialized
+
+A behaviour fix of `response_send`, `response_exchange_init`, `response_bytes`, `response_text` and `response_trailers`. No names change.
+
+| Before | Now |
+| --- | --- |
+| A nil `w` returned `.Invalid_Config`, unlike `response_min_rate` and `request_body_read`, which return `.Not_Initialized` for a nil handle | A nil `w` is `.Not_Initialized` (docs/errors.md row 2). A nil `x` with a valid `w` is still `.Invalid_Config`. **Hosts check**: a host that compared these calls' result with `.Invalid_Config` for a nil response compares with `.Not_Initialized` |
+
+### The websocket tunnel entry points check the caller's task first
+
+A behaviour fix of `ws_accept_h2`, `ws_accept_h3` and `ws_connect_h2`. No names change.
+
+| Before | Now |
+| --- | --- |
+| A call from a task other than the connection's (the listener's, the client's) validated the request, ran the policy and initialised the session before the tunnel call refused it, then destroyed the session, one the caller had initialised included | The call returns `.Wrong_Task` before it reads the request or touches the session, as docs/errors.md section 4 says every call does. **Hosts check**: nothing to change; a call from the right task is unaffected |
+
+### HTTP/3 resumes sessions with the TCP side's tickets
+
+A behaviour change of the unified server (`Server_Config`). No names change.
+
+| Before | Now |
+| --- | --- |
+| `tls.tickets` reached HTTP/1.1 and HTTP/2 only. A server that set it issued no tickets over HTTP/3 unless it also set `http3.tickets`, so HTTP/3 clients always did a full handshake | A nil `http3.tickets` is `tls.tickets`. HTTP/3 issues and accepts tickets with the same keys, lifetime and policy epoch. Early data stays off unless `http3.early` is set: without it the listener drops the tickets' `early_data`. **Hosts check**: a server with `tls.tickets` and HTTP/3 now resumes HTTP/3 sessions. To keep HTTP/3 on its own keys, set `http3.tickets` |
+
+### HTTP/3 asks for the client certificates that TCP asks for
+
+A behaviour change of the unified server (`Server_Config`). No names change.
+
+| Before | Now |
+| --- | --- |
+| `Server_Config.tls.store` was carried over to the HTTP/3 listener, `tls.client_auth` was not. A server that required client certificates over HTTP/1.1 and HTTP/2 served anonymous HTTP/3 clients unless it also set `http3.client_auth` | A nil `http3.client_auth` is `tls.client_auth`, as a nil `http3.credentials` is `tls.store`. **Hosts check**: a server with `tls.client_auth` and HTTP/3 now asks HTTP/3 clients for a certificate too, and refuses one without it under `.Require`. To keep anonymous HTTP/3, set `http3.client_auth` to a `Client_Auth_Config` with `mode = .Disabled` |
+
+### The unified server names a request's client certificate
+
+An addition to the unified server: `request_peer(r)` returns the `Peer_Identity` (authenticated, and the SHA-256 of the leaf certificate) that the TLS handshake of the request's connection authenticated, over HTTP/1.1, HTTP/2 and HTTP/3, and `H3_Request.peer_identity` carries the same for an `H3_Listener` handler. Before, a handler of `Server` could not tell which client certificate `Accept_TLS_Config.client_auth` or `H3_Listener_Config.client_auth` had accepted; Saba's `tls_peer_identity` had no counterpart above `stream_peer`. The value is the zero `Peer_Identity` over cleartext, without `client_auth`, and when the client sent no certificate. **Hosts check**: nothing to change.
+
+### A shutdown from another thread no longer races the server's destroy
+
+A behaviour fix of `server_shutdown`, `h2_server_shutdown`, `h1_server_shutdown`, `h3_listener_shutdown` and `h3_listener_wake`, the calls documented as safe from any thread. No names change.
+
+| Before | Now |
+| --- | --- |
+| The call set the shutdown flag, then woke the task through the record's signal. In between, the task could see the flag, finish, and be destroyed, which freed the signal: the call then locked freed memory. CI's address sanitizer caught it in `h2_reads_one_stream_while_others_stay_unread` | The record's destroy waits for a call already inside before it frees the signal, and a call that comes after the destroy does nothing. **Hosts check**: nothing to change; a host that calls `server_shutdown` from another thread while the server may finish on its own is now safe |
+
+### A clean HTTP/3 close keeps a response the client has already received
+
+A behaviour fix of the HTTP/3 client (`pool_exchange_request`, `client_exchange`, and the non-blocking client). No names change.
+
+| Before | Now |
+| --- | --- |
+| A server that closed a quiet connection with `H3_NO_ERROR` (its request-idle limit, or a graceful shutdown) dropped a response the client had received and not yet read. The exchange failed with `.Network`, reason "peer closed", including when the body already sat in the receive window and the application was slow to take it. The same happened for an error close | A clean close (HTTP/3 `H3_NO_ERROR`, or a transport close with error code 0) delivers the response bytes already received, and the exchange completes. An error close, and a clean close that arrives with none of the response buffered, still fails the exchange with `.Network`, reason "peer closed". **Hosts check**: nothing to change |
+
+### A memory limit sheds idle connections and stops new ones
+
+`Server_Config.memory_limit` (bytes; zero: off; negative: `.Invalid_Config`) is a ceiling on the memory one server holds. The count is the bytes of TLS, of Stream staging, of an HTTP/2 connection whose scope is not managed, and of HTTP/3, plus the root scope's used bytes when `scope` is managed. A managed connection's buffers are in that scope and are not counted again. At 95% the server sheds idle TCP connections: HTTP/1.1 waiting for a request head with nothing buffered, and HTTP/2 with no stream. At 98% it also closes a newly accepted TCP socket and refuses a new HTTP/3 Initial. A connection that is serving a request is left to finish, and a handshake already in progress is left to finish. The two fractions are fixed. **Hosts check:** nothing unless the host sets `memory_limit`. Set it only to get this behaviour.
+
+### A TLS handshake past the cap is closed at accept
+
+`Server_Config.max_handshakes` (zero: `SERVER_DEFAULT_HANDSHAKES`, 128; negative: off) is how many TLS handshakes may be in progress, TCP and HTTP/3 together. One more TCP connection is closed as soon as it is accepted. A new HTTP/3 Initial is refused the same way. The slot is reserved at accept and released when the handshake finishes or fails, so established connections do not hold it. Cleartext is not counted. HTTP/3's own table (`LISTENER_CONNECTIONS`, 32 by default) still bounds it, so HTTP/3 alone stays under the default cap. **Hosts check:** a server that completes handshakes slowly will refuse a 129th handshake, TCP or HTTP/3, while 128 are still in progress; pass `max_handshakes = -1` for the old behaviour, under which HTTP/3 is back to its own table only. A fast handshake is unaffected.
+
+### Accepted TCP sockets cap their send buffer
+
+The unified server asks for a 512 KiB send buffer on each TCP socket it keeps. Linux doubles that value and reports the socket writable only after about a third of it has drained, and an uncapped buffer grows until that third takes longer than the HTTP/1.1 write stall (5 s by default) while the peer is still reading. At 110 KiB/s the capped buffer wakes inside that stall. A peer slower than about 70 KiB/s can still exceed one wait, and a peer that stops is still cut when the window passes with nothing read. A failed request leaves the system's buffer and the connection is still served. **Hosts check:** the send buffer is about 1 MiB on Linux (the kernel doubles the 512 KiB request) and 512 KiB on other systems, unless the host's limit clamps it lower. Readers slower than about 70 KiB/s can still trip the default 5 s write stall.
+
+### HTTP/2 responses share one send pool across the connection's streams
+
+The server facade takes each stream's next body chunk by walking its request slots from the first on every pass. The send pool holds `body_chunks` chunks (64 by default) and the stream limit is 100, so a pass filled the pool with the first streams. The chunk a written frame gave back went to those same streams, and a stream past the pool could wait out `response_timeout` with its HEADERS sent and no DATA, and be reset. A pass that finds the pool full resumes at that stream, so the freed chunk is offered to a stream that has not queued one. **Hosts check:** nothing.
+
+## v0.10.0
+
+`v0.10.0` carries every section below, down to the `v0.9.1` heading, so a consumer moving its pin from `v0.9.1` to `v0.10.0` needs all of them. The sections run newest first.
 
 ### An idle HTTP/2 connection holds half the memory, and a TLS server no record buffer (plan 084)
 
@@ -847,7 +1585,7 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 | | `General_Error`, `Error` | `TLS_General_Error` (plan 032), `TLS_Error` |
 | `shared:async/tls` (surf buffered, http, http2, websocket: the blocking path) | `Config`, `Conn`, `client`, `dial`, `handshake_until`, `read`, `write`, `abort`, `conn_close`, `connection_state`, `config_validate`, `set_deadline`, `set_read_deadline`, `set_write_deadline`, `alpn_transport_offers`, `Protocol_Error`, `quic_roots_identity` | removed by surf's `execute` migration (below): the blocking path goes, and `execute` runs on the async client |
 | | `Root_Pool`, `root_pool_destroy`, `root_pool_load_file` | `Root_Pool`, `root_pool_destroy`, `root_pool_load_file` |
-| `shared:async/tls/credentials/store` (Saba core/connection, http3; surf http2, http3) | `Store`, `Error` | `Credential_Store`, `Credential_Error` |
+| `shared:async/tls/credentials/store`, now part of `shared:async/tls` (Saba core/connection, http3; surf http2, http3) | `Store`, `Error` | `Credential_Store`, `Credential_Error` |
 | | `stats` (Saba) | **missing** |
 | | `Lease`, `acquire`, `lease_generation`, `release`, `retain` (surf's client certificate lease) | removed by surf's `execute` migration (below): the blocking path held the lease itself; `Dial_TLS.client_credentials` takes the store and leases inside |
 | `shared:async/http` (Saba assets, core, upstream; surf async, buffered, http, http2, http3, upload) | `Request`, `Header`, `Method`, `URL`, `Error`, `Error_Kind`, `Response_Head`, `url_parse` | `Http_Request`, `Http_Header`, `Http_Method`, `Http_URL`, `Http_Error`, `Http_Error_Kind`, `Http_Response_Head`, `http_url_parse` |
@@ -870,9 +1608,9 @@ Every `shared:async/...` import in Saba's and surf's `src/` (scanned at plan 027
 | | `Client_Connect`, `client_connect_abort`, `client_connect_detach`, `client_connect_finish`, `client_connect_step`, `pool_connect_open`, `connect_read`, `connect_write` | `H3_Client_Tunnel` (`h3_tunnel_open`); for websockets `ws_connect_h3` |
 | | `Qpack_Config` | `H3_Qpack_Config` |
 | | `qpack_config_valid` | **missing**: checked by `h3_pool_init` only |
-| `shared:async/compress/brotli`, `shared:async/compress/step` (Saba core/content_coding) | `Stream_Encoder`, `stream_write`, `stream_pull`, `stream_finish`, `stream_reset`, `compress`, `Deflate_Encoder`, `deflate_encoder_*` | `Body_Encoder`, `body_encoder_*`; `coding_encode_smaller` for one-shot bodies |
+| `shared:async/compress/brotli`, `shared:async/compress/step`, now `shared:async/compress` (Saba core/content_coding) | `Stream_Encoder`, `stream_write`, `stream_pull`, `stream_finish`, `stream_reset`, `compress`, `Deflate_Encoder`, `deflate_encoder_*` | `Body_Encoder`, `body_encoder_*`; `coding_encode_smaller` for one-shot bodies |
 | | `brotli.Level` (Saba's levels 4 and 11) | one-shot: `coding_encode_smaller(..., best)` (4 or 11); streaming: **missing** (one brotli level) |
-| `shared:async/compress/step` (surf async/exchange, http) | `Gzip_Decoder`, `inflate_gzip_decoder_init`, `inflate_gzip_decoder_step`, `Decode_Error` | `Body_Decoder`, `body_decoder_init/step`, `Coding_Decode_Error` |
+| `shared:async/compress/step`, now `shared:async/compress` (surf async/exchange, http) | `Gzip_Decoder`, `inflate_gzip_decoder_init`, `inflate_gzip_decoder_step`, `Decode_Error` | `Body_Decoder`, `body_decoder_init/step`, `Coding_Decode_Error` |
 
 ### surf: `execute` over the async client (plan 032)
 

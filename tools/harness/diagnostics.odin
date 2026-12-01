@@ -1,6 +1,6 @@
 package main
 
-import metrics "../../tests/e2e/load107/metrics"
+import metrics "../../tests/load/load107/metrics"
 import j "core:encoding/json"
 import "core:fmt"
 import "core:net"
@@ -43,7 +43,7 @@ echo_check :: proc(c: ^Echo_Check) {
 	c.valid = valid && count == len(payload) && slice.equal(payload, received)
 }
 // copy_runtime copies the whole library tree (src/): the root composes the
-// capsules (connection, tls and the rest), and those import each other as
+// capsules (tls, quic and the rest), and those import each other as
 // shared:async/<capsule>, so a vendored copy is all of src/ under a shared
 // collection named async. Unit tests stay behind; data files a capsule loads
 // with #load come along.
@@ -125,7 +125,7 @@ vendor_main :: proc() {
 	require(os.make_directory_all(example) == nil, "example directory")
 	require(os.copy_file(join(example, "main.odin"), join(ROOT, "examples/echo/main.odin")) == nil, "example source")
 	require(
-		os.copy_file(join(work, "main.odin"), join(ROOT, "tests/e2e/testdata/vendor_project/main.odin")) == nil,
+		os.copy_file(join(work, "main.odin"), join(ROOT, "tests/e2e/programs/vendor_project/main.odin")) == nil,
 		"CPU fixture source",
 	)
 	cpu := join(work, "jobs")
@@ -198,11 +198,18 @@ connect_lifecycle_main :: proc() {
 	defer delete(work)
 	defer os.remove_all(work)
 	binary := join(work, "fixture")
+	// The program imports shared:async, and src imports its capsules as
+	// shared:async/<capsule>: a collection whose async is this checkout's src/
+	// gives both one copy of the library.
+	collection := join(work, "shared")
+	require(os.make_directory_all(collection) == nil, "shared collection folder")
+	require(os.symlink(SOURCE, join(collection, LIBRARY)) == nil, "library staging failed")
 	run(
 		{
 			compiler(),
 			"build",
-			join(ROOT, "tests/e2e/testdata/connect_lifecycle"),
+			join(ROOT, "tests/e2e/programs/connect_lifecycle"),
+			fmt.tprintf("-collection:shared=%s", collection),
 			"-sanitize:address",
 			"-thread-count:1",
 			"-warnings-as-errors",
@@ -594,10 +601,10 @@ deadline_main :: proc() {
 		collection := join(work, name)
 		copied := join(collection, "async")
 		copy_runtime(source, copied)
-		entry := join(copied, "tests/e2e/testdata/deadline_load")
+		entry := join(copied, "tests/load/deadline_load")
 		require(os.make_directory_all(entry) == nil, "deadline fixture folder")
 		require(
-			os.copy_file(join(entry, "main.odin"), join(ROOT, "tests/e2e/testdata/deadline_load/main.odin")) == nil,
+			os.copy_file(join(entry, "main.odin"), join(ROOT, "tests/load/deadline_load/main.odin")) == nil,
 			"deadline fixture copy",
 		)
 		binaries[index] = strings.clone(join(work, fmt.tprintf("%s.bin", name)))
@@ -655,7 +662,7 @@ profile_run_main :: proc() {
 	require(
 		os.copy_file(
 			join(copied, "deadline_profile_test.odin"),
-			join(ROOT, "tests/e2e/testdata/deadline_profile/fixture.odin.txt"),
+			join(ROOT, "tests/load/deadline_profile/fixture.odin.txt"),
 		) ==
 		nil,
 		"profile fixture copy",

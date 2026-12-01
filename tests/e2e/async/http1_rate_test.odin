@@ -17,7 +17,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
-import "shared:async/http/exchange"
 import "shared:async/owned"
 
 // Sends head, then one octet of a 100-octet body every interval for d or
@@ -95,12 +94,12 @@ H1R_CHUNK :: 16384
 // /late-upload reads its body only 1.5 s after it arrived; /stream answers
 // H1R_STREAM_BYTES as fast as the exchange takes them, with ?free turning the
 // rule off for the response.
-h1r_route :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request, path: string) -> (async.Resume_Result, bool) {
+h1r_route :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, path: string) -> (async.Resume_Result, bool) {
 	free := strings.contains(request.path, "free")
 	switch path {
 	case "/upload":
 		if free {
-			assert(async.h1_request_body_min_rate(conn, -1).kind == .None)
+			assert(async.h1_request_body_min_rate(conn, -1) == nil)
 		}
 	case "/late-upload":
 		return h1r_late_upload(conn, c, request), true
@@ -117,11 +116,11 @@ h1r_route :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: 
 // /sleepy-upload: a read finds nothing, then the handler works 2 s in the
 // same call (the body arrives meanwhile), then reads again (?again) or
 // returns and reads at its next call.
-h1r_sleepy_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+h1r_sleepy_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
 	for {
 		n, error := async.h1_request_read(conn, c.body[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			c.received += n
 			continue
 		case .Pending:
@@ -133,7 +132,7 @@ h1r_sleepy_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, r
 				}
 			}
 			return .Waiting
-		case .Peer_Closed:
+		case .EOF:
 		case:
 			c.in_request = false
 			return .Done
@@ -149,21 +148,21 @@ h1r_sleepy_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, r
 // times, whenever its exchange is full past the first MiB (the Stream having
 // refused a write just before).
 h1r_sleeps: int
-h1r_sleepy_stream :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
 	if c.streamed == 0 && !c.late {
 		c.late = true
 		h1r_sleeps = 0
-		assert(exchange.init(&c.x, .GET).kind == .None)
-		assert(exchange.respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
-		assert(async.h1_respond(conn, &c.x).kind == .None)
+		assert(async.exchange_init(&c.x, .GET) == nil)
+		assert(async.exchange_respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}) == nil)
+		assert(async.h1_respond(conn, &c.x) == nil)
 	}
 	for c.streamed < H1R_STREAM_BYTES {
 		chunk, error := owned.allocate(H1R_CHUNK, runtime.heap_allocator())
-		assert(error.kind == .None)
+		assert(error == nil)
 		for &b in chunk.data {
 			b = 's'
 		}
-		if exchange.submit(&c.x, &chunk) != .Accepted {
+		if async.exchange_submit(&c.x, &chunk) != .Accepted {
 			owned.destroy(&chunk)
 			if c.streamed >= 1024 * 1024 && h1r_sleeps < 3 {
 				h1r_sleeps += 1
@@ -173,7 +172,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, r
 		}
 		c.streamed += H1R_CHUNK
 	}
-	_ = exchange.finish(&c.x)
+	_ = async.exchange_finish(&c.x)
 	c.in_request = false
 	return .Done
 }
@@ -201,18 +200,18 @@ h1r_send_late :: proc(port: int, head: string) -> string {
 	return "nothing"
 }
 
-h1r_late_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
+h1r_late_upload :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request) -> async.Resume_Result {
 	if !c.late {
 		if !c.waiting {
 			c.waiting = true
-			assert(async.deferred_begin(&c.deferred, c.site.r, async.h1_server_task(conn)).kind == .None)
+			assert(async.deferred_begin(&c.deferred, c.site.r, async.h1_server_task(conn)) == nil)
 			producer, produced := async.deferred_producer(&c.deferred)
-			assert(produced.kind == .None)
+			assert(produced == nil)
 			job := new(async.Deferred_Producer, runtime.heap_allocator())
 			job^ = producer
 			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
 				time.sleep(1500 * time.Millisecond)
-				async.deferred_complete(job)
+				async.deferred_producer_complete(job)
 				async.deferred_producer_release(job)
 				free(job, runtime.heap_allocator())
 			})
@@ -227,13 +226,13 @@ h1r_late_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, req
 	}
 	for {
 		n, error := async.h1_request_read(conn, c.body[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			c.received += n
 			continue
 		case .Pending:
 			return .Waiting
-		case .Peer_Closed:
+		case .EOF:
 		case:
 			c.in_request = false
 			return .Done
@@ -245,29 +244,29 @@ h1r_late_upload :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, req
 	return .Done
 }
 
-h1r_stream :: proc(conn: ^async.H1_Server_Connection, c: ^H1_Site_Conn, request: ^async.H1_Request, free: bool) -> async.Resume_Result {
+h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, free: bool) -> async.Resume_Result {
 	if c.streamed == 0 {
-		assert(exchange.init(&c.x, .GET).kind == .None)
-		assert(exchange.respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
-		assert(async.h1_respond(conn, &c.x).kind == .None)
+		assert(async.exchange_init(&c.x, .GET) == nil)
+		assert(async.exchange_respond(&c.x, {status = 200, content_length = H1R_STREAM_BYTES}) == nil)
+		assert(async.h1_respond(conn, &c.x) == nil)
 		if free {
-			assert(async.h1_response_min_rate(conn, -1).kind == .None)
+			assert(async.h1_response_min_rate(conn, -1) == nil)
 		}
 	}
 	for c.streamed < H1R_STREAM_BYTES {
 		chunk, error := owned.allocate(H1R_CHUNK, runtime.heap_allocator())
-		assert(error.kind == .None)
+		assert(error == nil)
 		for &b in chunk.data {
 			b = 's'
 		}
-		if exchange.submit(&c.x, &chunk) != .Accepted {
+		if async.exchange_submit(&c.x, &chunk) != .Accepted {
 			owned.destroy(&chunk)
 			assert(c.streamed > 0)
 			return .Waiting
 		}
 		c.streamed += H1R_CHUNK
 	}
-	_ = exchange.finish(&c.x)
+	_ = async.exchange_finish(&c.x)
 	c.in_request = false
 	return .Done
 }
@@ -466,11 +465,11 @@ h1_server_rate_ignores_a_handler_that_reads_late :: proc(t: ^testing.T) {
 // (response_min_rate).
 us_stream :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US_Req) -> async.Resume_Result {
 	if !q.streaming {
-		assert(async.response_exchange_init(w, &q.x).kind == .None)
-		assert(async.exchange_respond(&q.x, {status = 200, content_length = H1R_STREAM_BYTES}).kind == .None)
-		assert(async.response_send(w, &q.x).kind == .None)
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		assert(async.exchange_respond(&q.x, {status = 200, content_length = H1R_STREAM_BYTES}) == nil)
+		assert(async.response_send(w, &q.x) == nil)
 		if strings.contains(async.request_path(r), "free") {
-			assert(async.response_min_rate(w, -1).kind == .None)
+			assert(async.response_min_rate(w, -1) == nil)
 		}
 		q.streaming = true
 	}
@@ -480,7 +479,7 @@ us_stream :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US_Re
 	}
 	for q.streamed < H1R_STREAM_BYTES {
 		chunk, error := async.owned_copy_bounded(piece[:], H1R_CHUNK)
-		assert(error.kind == .None)
+		assert(error == nil)
 		if async.exchange_submit(&q.x, &chunk) != .Accepted {
 			async.owned_destroy(&chunk)
 			return .Waiting
@@ -505,10 +504,9 @@ server_h1_rate_opt_outs :: proc(t: ^testing.T) {
 	app: US_App
 	config := async.Server_Config {
 		protocols = {.HTTP1},
-		// The unified server keeps the system's send buffer, which Linux grows
-		// to megabytes and reports writable again only once a third of it
-		// drained: a 1 s stall window could pass between two writable events
-		// for a client that reads 1 MiB a second, opt-out or not.
+		// write_timeout is the stall window. The accepted socket's send buffer
+		// is capped, so the gap between writable reports is the time to drain
+		// about a third of that cap.
 		http1     = {body_timeout = time.Second, write_timeout = 3 * time.Second, min_transfer_rate = 4 << 20},
 	}
 	if us_start(t, &app, &r, config) {

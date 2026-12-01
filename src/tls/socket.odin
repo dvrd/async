@@ -108,10 +108,10 @@ socket_engine_handshake :: proc(
 	conn.config = {
 		server_name          = host_name,
 		root_cas             = trust_roots,
-		alpn_protocols       = names,
+		next_protos          = names,
 		offer                = .Upstream,
-		unsafe_skip_verify   = unsafe_skip_verify,
-		unsafe_secret_logger = unsafe_secret_logger,
+		insecure_skip_verify = unsafe_skip_verify,
+		key_log_writer       = unsafe_secret_logger,
 		no_system_roots      = true,
 	}
 	conn.phase = .Handshake_Pending
@@ -120,7 +120,7 @@ socket_engine_handshake :: proc(
 	// A KeyUpdate request read by recv is left for the sender to answer.
 	conn.defer_key_updates = true
 
-	if failure := engine_handshake(conn); failure.kind != .None {
+	if failure := engine_handshake(conn); failure != nil {
 		socket_engine_release(conn, allocator)
 		return socket_handshake_error(failure)
 	}
@@ -174,7 +174,7 @@ socket_engine_send :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 		count := min(MAX_PLAINTEXT_SIZE, len(buf) - n)
 		written, failure := application_write_records(state.conn, buf[n:][:count])
 		n += written
-		if failure.kind != .None {
+		if failure != nil {
 			return n, socket_engine_failure(socket, socket_io_error(failure))
 		}
 	}
@@ -206,7 +206,7 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 		if sync.mutex_try_lock(&state.tx_lock) {
 			update := socket_engine_owed_key_update(socket)
 			sync.mutex_unlock(&state.tx_lock)
-			if update != nil && failure.kind == .None {
+			if update != nil && failure == nil {
 				return received, update
 			}
 		}
@@ -214,7 +214,7 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 
 	// In the unlikely event that the peer has failed to rekey in a
 	// reasonable timeframe, prod them into doing so if possible.
-	if failure.kind == .None && socket_peer_rekey_due(state, &conn.application.receive) {
+	if failure == nil && socket_peer_rekey_due(state, &conn.application.receive) {
 		sync.atomic_store(&state.peer_key_update_owed, true)
 		if sync.mutex_try_lock(&state.tx_lock) {
 			update := socket_engine_owed_key_update(socket)
@@ -225,13 +225,14 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 		}
 	}
 
-	#partial switch failure.kind {
-	case .None:
+	if failure == nil {
 		return received, nil
-	case .EOF:
+	}
+	switch failure {
+	case .Close_Notify:
 		// Not sticky: the socket can still send.
 		return 0, Protocol_Error.Close_Notify
-	case .No_Progress:
+	case io.Error.No_Progress:
 		// Upstream's receiver gives up without recording an error.
 		sync.atomic_store(&state.rx_dead, true)
 		return 0, io.Error.No_Progress
@@ -282,7 +283,7 @@ socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 
 	// One KeyUpdate does both: it replaces our key, and asks for theirs.
 	update_requested: Key_Update_Request = .Update_Requested if prod else .Update_Not_Requested
-	if failure := application_send_key_update(state.conn, update_requested); failure.kind != .None {
+	if failure := application_send_key_update(state.conn, update_requested); failure != nil {
 		return socket_engine_failure(socket, socket_io_error(failure))
 	}
 	return nil
@@ -414,19 +415,14 @@ socket_transport_error :: proc(failure: net.Network_Error) -> Error {
 	return io.Error.Unknown
 }
 
-@(private, require_results)
-socket_peer_alert_error :: proc(level, description: u8) -> Error {
-	return alert_to_error(Alert_Level(level), Alert_Description(description))
-}
-
 // Upstream's validation of EncryptedExtensions: a server_name
 // acknowledgement (empty, once, and only when a name was sent) and one ALPN
 // selection among the offers; anything else is an illegal parameter.
 @(private, require_results)
-socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offers: []string) -> Handshake_Error {
+socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offers: []string) -> Error {
 	body := message[4:]
 	if len(body) < 2 || int(hello_u16(body, 0)) != len(body) - 2 {
-		return {kind = .Malformed_Message}
+		return .Malformed_Message
 	}
 
 	sni_sent := len(host_name) > 0 && net.parse_address(host_name) == nil
@@ -437,7 +433,7 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 		size := int(hello_u16(body, at + 2))
 		at += 4
 		if size > len(body) - at {
-			return {kind = .Malformed_Message, plaintext_alert = true}
+			return .Extensions_Overrun
 		}
 
 		data := body[at:at + size]
@@ -446,33 +442,33 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 		#partial switch extension {
 		case .Server_Name:
 			if got_sni || !sni_sent || len(data) != 0 {
-				return {kind = .Unsupported_Extension}
+				return .Unexpected_Extension
 			}
 			got_sni = true
 		case .Application_Layer_Protocol_Negotiation:
 			if len(data) < 3 || len(offers) == 0 {
-				return {kind = .Malformed_Message}
+				return .Malformed_Message
 			}
 
 			if got_alpn {
-				return {kind = .Invalid_ALPN}
+				return .Unoffered_ALPN
 			}
 
 			if int(hello_u16(data, 0)) != len(data) - 2 || int(data[2]) != len(data) - 3 {
-				return {kind = .Malformed_Message}
+				return .Malformed_Message
 			}
 
 			if !socket_alpn_offered(offers, string(data[3:])) {
-				return {kind = .Invalid_ALPN}
+				return .Unoffered_ALPN
 			}
 			got_alpn = true
 		case:
-			return {kind = .Unsupported_Extension}
+			return .Unexpected_Extension
 		}
 	}
 
 	if at != len(body) {
-		return {kind = .Malformed_Message}
+		return .Malformed_Message
 	}
 	return {}
 }
@@ -481,15 +477,15 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 // that TLS 1.3 forbids there, signature_algorithms exactly once and none of
 // the extensions it knows twice. Extensions it does not know are ignored.
 @(private, require_results)
-socket_certificate_request_check :: proc(message: []u8) -> Handshake_Error {
+socket_certificate_request_check :: proc(message: []u8) -> Error {
 	body := message[4:]
 	if len(body) < 1 || len(body) < 3 + int(body[0]) {
-		return {kind = .Malformed_Message}
+		return .Malformed_Message
 	}
 
 	at := 1 + int(body[0])
 	if int(hello_u16(body, at)) != len(body) - at - 2 {
-		return {kind = .Malformed_Message}
+		return .Malformed_Message
 	}
 	at += 2
 
@@ -500,13 +496,13 @@ socket_certificate_request_check :: proc(message: []u8) -> Handshake_Error {
 		size := int(hello_u16(body, at + 2))
 		at += 4
 		if size > len(body) - at {
-			return {kind = .Malformed_Message}
+			return .Malformed_Message
 		}
 
 		data := body[at:at + size]
 		at += size
 		if socket_certificate_request_forbids(extension) {
-			return {kind = .Unsupported_Extension, upstream_alert = .Unsupported_Extension}
+			return Protocol_Error.Unsupported_Extension
 		}
 
 		index := -1
@@ -520,7 +516,7 @@ socket_certificate_request_check :: proc(message: []u8) -> Handshake_Error {
 
 			got_signature_algorithms = true
 			if size % 2 != 0 || size < 4 || int(hello_u16(data, 0)) != size - 2 {
-				return {kind = .Malformed_Message}
+				return .Malformed_Message
 			}
 		case .Status_Request:
 			index = 0
@@ -548,15 +544,15 @@ socket_certificate_request_check :: proc(message: []u8) -> Handshake_Error {
 	}
 
 	if !got_signature_algorithms {
-		return {kind = .Malformed_Message, upstream_alert = .Missing_Extension}
+		return Protocol_Error.Missing_Extension
 	}
 
 	if got_duplicate {
-		return {kind = .Malformed_Message, upstream_alert = .Illegal_Parameter}
+		return Protocol_Error.Illegal_Parameter
 	}
 
 	if at != len(body) {
-		return {kind = .Malformed_Message}
+		return .Malformed_Message
 	}
 
 	// A context is echoed in the client's Certificate, as upstream does.
@@ -585,202 +581,182 @@ socket_alpn_offered :: proc(offers: []string, protocol: string) -> bool {
 
 // The alert upstream's client sends for a failed handshake, if any. Its
 // alerts name the error it returns, with these exceptions: nothing answers a
-// lost connection or the peer's own alert once records are protected, and a
-// CertificateVerify whose signature length disagrees with the message is
-// reported as a decode error but alerted as a decrypt error.
+// lost connection, a ClientHello that was not sent or the peer's own alert
+// (peer_alerted), and a CertificateVerify whose signature length disagrees
+// with the message is reported as a decode error but alerted as a decrypt
+// error.
 @(private, require_results)
-socket_handshake_alert :: proc(failure: Handshake_Error) -> (alert: Alert_Description, plaintext: bool, send: bool) {
-	#partial switch failure.kind {
-	case .None, .Invalid_State, .Client_Hello_Failed, .Finished_Write_Failed, .Deadline_Failed:
+socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert: Alert_Description, plaintext: bool, send: bool) {
+	if failure == nil || peer_alerted {
 		return
-	case .Server_Hello_Failed:
-		if failure.server_hello.kind == .Record_Read_Failed && failure.server_hello.record.transport != nil {
-			return
-		}
-		// A peer's alert ends the connection; none answers it, as after the
-		// ServerHello.
-		if failure.server_hello.kind == .Peer_Alert {
-			return
-		}
-	case .Server_Flight_Read_Failed:
-		#partial switch failure.record.kind {
-		case .None, .Header_Read_Failed, .Body_Read_Failed, .Peer_Alert:
-			return
-		case .Unexpected_Content_Type:
-			if failure.record.content_type == .Alert {
-				return
-			}
-		}
-	case .Authentication_Failed:
-		if socket_signature_length_mismatch(failure) {
-			return .Decrypt_Error, false, true
-		}
 	}
-	return error_to_alert(socket_handshake_error(failure)), failure.plaintext_alert, true
+	if _, lost := failure.(net.Network_Error); lost {
+		return
+	}
+	switch failure {
+	case .Invalid_State, .Seal_Failed, .Unprotected_Alert:
+		return
+	case .Entropy_Unavailable, .Invalid_Server_Name, .Invalid_ALPN, .Destination_Undersized, .Invalid_Retry:
+		// The ClientHello was not sent.
+		return
+	case .Certificate_Verify_Length_Mismatch:
+		return .Decrypt_Error, false, true
+	case .Extensions_Overrun:
+		plaintext = true
+	}
+	return error_to_alert(socket_handshake_error(failure)), plaintext, true
 }
 
+// A failed handshake as upstream's client reports it: the engine's cause in,
+// one of the Error's first seven variants out. A Protocol_Error is the alert
+// the peer sent, or the one upstream names for a failure of its own checks,
+// and stays.
 @(private, require_results)
-socket_signature_length_mismatch :: proc(failure: Handshake_Error) -> bool {
-	return failure.authentication.kind == .Length_Mismatch && failure.message_type == u8(Handshake_Type.Certificate_Verify)
-}
-
-@(private, require_results)
-socket_handshake_error :: proc(failure: Handshake_Error) -> Error {
-	if failure.upstream_alert != .Close_Notify {
-		return alert_to_error(.Fatal, failure.upstream_alert)
-	}
-
-	switch failure.kind {
-	case .None:
+socket_handshake_error :: proc(failure: Error) -> Error {
+	#partial switch cause in failure {
+	case nil:
 		return nil
-	case .Client_Hello_Failed:
-		return socket_client_hello_error(failure.client_hello)
-	case .Server_Hello_Failed:
-		return socket_server_hello_error(failure.server_hello)
-	case .Server_Flight_Read_Failed:
-		return socket_flight_read_error(failure.record)
-	case .Unexpected_Handshake_Message, .Client_Authentication_Unsupported:
-		return Protocol_Error.Unexpected_Message
-	case .Malformed_Message:
-		return Protocol_Error.Decode_Error
-	case .Key_Derivation_Failed, .Unsupported_Extension, .Invalid_ALPN, .Early_Data_Disabled:
-		return Protocol_Error.Illegal_Parameter
-	case .Authentication_Failed:
-		return socket_authentication_error(failure.authentication)
-	case .Finished_Failed:
-		if failure.finished == .Unexpected_Handshake_Type {
-			return Protocol_Error.Unexpected_Message
-		}
-		return Protocol_Error.Decrypt_Error
-	case .Finished_Write_Failed, .Deadline_Failed:
-		return socket_transport_error(failure.transport)
-	case .Allocation_Failed:
-		return failure.allocation
-	case .Invalid_State, .Server_Flight_Oversized:
+	case net.Network_Error:
+		return socket_transport_error(cause)
+	case runtime.Allocator_Error, Protocol_Error:
+		return failure
+	case Hello_Error:
+		return socket_server_hello_error(failure)
+	case Authentication_Error, x509.Error:
+		return socket_authentication_error(failure)
 	}
-	return Protocol_Error.Internal_Error
-}
+	switch failure {
+	// The handshake's messages.
+	case .Unexpected_Handshake_Message, .Client_Authentication_Unsupported, .Not_A_Finished:
+		return Protocol_Error.Unexpected_Message
+	case .Malformed_Message, .Extensions_Overrun, .Truncated, .Length_Mismatch, .Message_Oversized:
+		return Protocol_Error.Decode_Error
+	case .Key_Derivation_Failed, .Unexpected_Extension, .Unoffered_ALPN, .Early_Data_Disabled:
+		return Protocol_Error.Illegal_Parameter
+	case .Invalid_Shared_Secret, .Invalid_Client_Hello, .Invalid_Server_Hello, .Invalid_Secret_Length,
+	     .Invalid_Label_Length, .Context_Oversized, .Output_Oversized:
+		// The key schedule.
+		return Protocol_Error.Illegal_Parameter
+	case .Invalid_Finished_Length, .Verification_Failed:
+		return Protocol_Error.Decrypt_Error
 
-@(private, require_results)
-socket_client_hello_error :: proc(failure: Client_Hello_Send_Error) -> Error {
-
-	switch failure.kind {
+	// A ClientHello that was not sent.
 	case .Entropy_Unavailable:
 		return General_Error.Failed_Key_Share_Generation
-	case .Write_Failed:
-		return socket_transport_error(failure.transport)
-	case .Encode_Failed:
+	case .Invalid_Server_Name, .Invalid_SNI_Hostname:
+		return General_Error.Invalid_SNI_Hostname
+	case .Invalid_ALPN, .Destination_Undersized:
 		// The only name upstream refuses is one too long to send; what
 		// else does not fit its ClientHello is a short buffer.
-		if failure.encode == .Invalid_Server_Name {
-			return General_Error.Invalid_SNI_Hostname
-		}
 		return io.Error.Short_Buffer
-	case .None, .Invalid_State, .Invalid_Retry:
+
+	// The header of a record, before the ServerHello or inside the flight.
+	case .Record_Oversized:
+		return Protocol_Error.Record_Overflow
+	case .Empty_Handshake, .Flight_Change_Cipher_Spec_Length:
+		return Protocol_Error.Decode_Error
+	case .Unknown_Content_Type, .Unexpected_Content_Type, .Invalid_Alert_Length, .Invalid_Change_Cipher_Spec_Length,
+	     .Invalid_Header, .Unprotected_Alert, .Too_Many_Change_Cipher_Specs, .Interleaved_Record,
+	     .Record_Boundary_Violation:
+		return Protocol_Error.Unexpected_Message
+	case .Invalid_Change_Cipher_Spec:
+		return Protocol_Error.Illegal_Parameter
+
+	// A record of the flight that did not open.
+	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
+	     .Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
+	     .Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type, .Unexpected_Inner_Content_Type,
+	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
+		return socket_protection_error(failure, .Unexpected_Message)
+	case .Seal_Failed:
+		// Upstream has no name for a flight it could not seal.
+		return io.Error.Unknown
+
+	// The chain's trust roots.
+	case .Invalid_Trust_Roots:
+		return Protocol_Error.Unknown_Ca
+	}
+	// Invalid_State, Server_Flight_Oversized, Authentication_Failed,
+	// Invalid_Retry, and what has no name of upstream's.
+	return Protocol_Error.Internal_Error
+}
+
+// A ClientHello that was not sent.
+@(private, require_results)
+socket_client_hello_error :: proc(failure: Error) -> Error {
+	if cause, lost := failure.(net.Network_Error); lost {
+		return socket_transport_error(cause)
+	}
+	switch failure {
+	case .Entropy_Unavailable:
+		return General_Error.Failed_Key_Share_Generation
+	case .Invalid_Server_Name:
+		return General_Error.Invalid_SNI_Hostname
+	case .Invalid_ALPN, .Destination_Undersized:
+		return io.Error.Short_Buffer
 	}
 	return Protocol_Error.Internal_Error
 }
 
+// A ServerHello or HelloRetryRequest that was not accepted.
 @(private, require_results)
-socket_server_hello_error :: proc(failure: Server_Hello_Read_Error) -> Error {
-
-	switch failure.kind {
-	case .Record_Read_Failed:
-		if failure.record.transport != nil {
-			return socket_transport_error(failure.record.transport)
-		}
-
-		#partial switch failure.record.record {
-		case .Record_Oversized:
-			return Protocol_Error.Record_Overflow
-		case .Empty_Handshake:
-			return Protocol_Error.Decode_Error
-		}
+socket_server_hello_error :: proc(failure: Error) -> Error {
+	switch failure {
+	case .Invalid_Compatibility_Record:
 		return Protocol_Error.Unexpected_Message
-	case .Peer_Alert:
-		// The peer's alert keeps its meaning before the ServerHello as after
-		// it: a server without a common protocol answers the ClientHello
-		// with no_application_protocol (RFC 7301 section 3.2).
-		return socket_peer_alert_error(failure.alert_level, failure.alert_description)
-	case .Invalid_Change_Cipher_Spec, .Too_Many_Change_Cipher_Specs, .Interleaved_Record:
-		return Protocol_Error.Unexpected_Message
-	case .Message_Oversized, .Record_Boundary_Violation:
+	case .Server_Hello_Unaligned:
 		return Protocol_Error.Decode_Error
-	case .Invalid_Server_Hello:
-		return socket_server_hello_decode_error(failure.decode)
+	case .Server_Hello_Unreadable:
+		// No decode error names it, and so no error of upstream's does.
+		return nil
 	case .Invalid_Key_Share:
 		return Protocol_Error.General_Error
-	case .None, .Invalid_State:
+	case .Invalid_Retry:
+		return Protocol_Error.Internal_Error
 	}
-	return Protocol_Error.Internal_Error
+	return socket_server_hello_decode_error(failure)
 }
 
+// A ServerHello that did not decode.
 @(private, require_results)
-socket_server_hello_decode_error :: proc(failure: Server_Hello_Error) -> Error {
+socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 	switch failure {
-	case .None:
+	case nil:
 		return nil
 	case .Truncated, .Length_Mismatch, .Extension_Length_Mismatch, .Invalid_Key_Share_Length:
 		return Protocol_Error.Decode_Error
-	case .Unexpected_Handshake_Type, .Hello_Retry_Unsupported, .Invalid_Hello_Retry_Request, .Missing_Retry_Cookie,
+	case .Not_A_Server_Hello, .Hello_Retry_Unsupported, .Invalid_Hello_Retry_Request, .Missing_Retry_Cookie,
 	     .Invalid_Retry_Cookie, .Retry_Cookie_Oversized, .Invalid_Retry_Group, .Repeated_Hello_Retry,
 	     .Invalid_Retry_Client_Hello:
 		return Protocol_Error.Unexpected_Message
 	case .Invalid_Legacy_Version:
 		return Protocol_Error.Protocol_Version
-	case .Unsupported_Extension:
+	case .Unsolicited_Extension:
 		return Protocol_Error.Unsupported_Extension
 	case .Missing_Key_Share:
 		return Protocol_Error.Missing_Extension
 	case .Unoffered_Group, .Key_Share_Size_Mismatch:
 		// Upstream finds these when the key agreement fails.
 		return Protocol_Error.General_Error
-	case .Session_ID_Mismatch, .Unoffered_Cipher, .Invalid_Compression, .Duplicate_Extension, .Missing_Supported_Versions,
-	     .Unsupported_Version:
 	}
+	// Session_ID_Mismatch, Unoffered_Cipher, Invalid_Compression,
+	// Repeated_Extension, Missing_Supported_Versions, Unsupported_TLS_Version.
 	return Protocol_Error.Illegal_Parameter
-}
-
-@(private, require_results)
-socket_flight_read_error :: proc(failure: Handshake_Record_Read_Error) -> Error {
-
-	switch failure.kind {
-	case .Header_Read_Failed, .Body_Read_Failed:
-		return socket_transport_error(failure.transport)
-	case .Peer_Alert:
-		return socket_peer_alert_error(failure.alert_level, failure.alert_description)
-	case .Decryption_Failed:
-		return socket_protection_error(failure.protection, .Unexpected_Message)
-	case .Invalid_Header:
-		if failure.record == .Record_Oversized {
-			return Protocol_Error.Record_Overflow
-		}
-		return Protocol_Error.Unexpected_Message
-	case .Invalid_Change_Cipher_Spec:
-		if failure.record == .Invalid_Change_Cipher_Spec_Length {
-			return Protocol_Error.Decode_Error
-		}
-		return Protocol_Error.Illegal_Parameter
-	case .Unexpected_Content_Type, .Too_Many_Change_Cipher_Specs, .Interleaved_Record, .Record_Boundary_Violation:
-		return Protocol_Error.Unexpected_Message
-	case .None, .Invalid_State, .Destination_Undersized:
-	}
-	return Protocol_Error.Internal_Error
 }
 
 // A protected record the engine refused. empty_handshake is upstream's
 // answer to a handshake record without content, which depends on the stage.
 @(private, require_results)
-socket_protection_error :: proc(failure: Record_Protection_Error, empty_handshake: Protocol_Error) -> Error {
+socket_protection_error :: proc(failure: Error, empty_handshake: Protocol_Error) -> Error {
 
-	#partial switch failure {
+	switch failure {
 	case .Ciphertext_Too_Short:
 		return Protocol_Error.Decode_Error
-	case .Record_Oversized, .Inner_Plaintext_Oversized:
+	case .Ciphertext_Oversized, .Inner_Plaintext_Oversized:
 		return Protocol_Error.Record_Overflow
 	case .Unexpected_Inner_Content_Type:
 		return Protocol_Error.Unexpected_Message
-	case .Empty_Handshake:
+	case .Empty_Inner_Handshake:
 		return empty_handshake
 	case .Invalid_State, .Key_Usage_Limit, .Destination_Undersized, .Overlapping_Buffers:
 		return Protocol_Error.Internal_Error
@@ -788,27 +764,30 @@ socket_protection_error :: proc(failure: Record_Protection_Error, empty_handshak
 	return Protocol_Error.Bad_Record_Mac
 }
 
+// A peer that was not authenticated.
 @(private, require_results)
-socket_authentication_error :: proc(failure: Authentication_Error) -> Error {
-
-	switch failure.kind {
-	case .Certificate_Chain_Invalid, .Invalid_Certificate_Usage:
-		return socket_chain_error(failure.x509)
+socket_authentication_error :: proc(failure: Error) -> Error {
+	if cause, chain := failure.(x509.Error); chain {
+		// A certificate that does not parse is a bad certificate too:
+		// x509.parse returns none of the errors of a chain that
+		// socket_chain_error names otherwise.
+		return socket_chain_error(cause)
+	}
+	switch failure {
+	case .Invalid_Certificate_Usage, .Empty_Certificate:
+		return Protocol_Error.Bad_Certificate
 	case .Invalid_Trust_Roots:
 		return Protocol_Error.Unknown_Ca
-	case .Invalid_Certificate:
-		return Protocol_Error.Bad_Certificate
 	case .Empty_Certificate_List, .Invalid_Certificate_Context, .Unsupported_Certificate_Extension:
 		return Protocol_Error.Illegal_Parameter
-	case .Truncated, .Length_Mismatch, .Message_Oversized, .Too_Many_Certificates:
+	case .Truncated, .Length_Mismatch, .Certificate_Verify_Length_Mismatch, .Message_Oversized, .Too_Many_Certificates:
 		return Protocol_Error.Decode_Error
 	case .Unexpected_Handshake_Type:
 		return Protocol_Error.Unexpected_Message
-	case .Invalid_Server_Name:
+	case .Invalid_SNI_Hostname:
 		return General_Error.Invalid_SNI_Hostname
 	case .Unsupported_Signature_Scheme, .Signature_Key_Mismatch, .Invalid_Public_Key, .Invalid_Signature:
 		return Protocol_Error.Decrypt_Error
-	case .None:
 	}
 	return Protocol_Error.Internal_Error
 }
@@ -833,49 +812,51 @@ socket_chain_error :: proc(failure: x509.Error) -> Error {
 // A failed recv. After the handshake upstream takes handshake records one
 // at a time: a KeyUpdate has to be alone in its record and whole.
 @(private, require_results)
-socket_recv_error :: proc(conn: ^Conn, failure: IO_Error) -> Error {
-	#partial switch failure.kind {
+socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
+	switch failure {
 	case .Invalid_Post_Handshake:
 		state := &conn.application
 		if state.post_used >= 5 && state.post_expected == 5 && state.post_handshake[4] > 1 {
 			return Protocol_Error.Illegal_Parameter
 		}
 		return Protocol_Error.Decode_Error
-	case .Decryption_Failed:
-		return socket_protection_error(failure.protection, .Decode_Error)
+	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
+	     .Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
+	     .Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type, .Unexpected_Inner_Content_Type,
+	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
+		// The record that just failed to open names its own alert.
+		return socket_protection_error(failure, .Decode_Error)
 	}
 	return socket_io_error(failure)
 }
 
+// A failed transfer of application data. io.Error is a closed Conn or a
+// receiver that made no progress, and a Protocol_Error the alert the peer
+// sent, close_notify among them.
 @(private, require_results)
-socket_io_error :: proc(failure: IO_Error) -> Error {
-	switch failure.kind {
-	case .None:
+socket_io_error :: proc(failure: Error) -> Error {
+	#partial switch cause in failure {
+	case nil:
 		return nil
-	case .EOF:
-		return Protocol_Error.Close_Notify
-	case .Closed:
-		return io.Error.Closed
-	case .Transport_Read_Failed, .Transport_Write_Failed, .Transport_Close_Failed, .Unexpected_EOF:
-		return socket_transport_error(failure.transport)
-	case .Peer_Alert:
-		return socket_peer_alert_error(failure.alert_level, failure.alert_description)
-	case .Decryption_Failed:
-		return Protocol_Error.Bad_Record_Mac
-	case .Invalid_Record:
-		if failure.record == .Record_Oversized {
-			return Protocol_Error.Record_Overflow
-		}
-		return Protocol_Error.Unexpected_Message
-	case .Unexpected_Content_Type:
+	case net.Network_Error:
+		return socket_transport_error(cause)
+	case io.Error, Protocol_Error:
+		return failure
+	}
+	switch failure {
+	case .Record_Oversized:
+		return Protocol_Error.Record_Overflow
+	case .Unknown_Content_Type, .Unexpected_Content_Type, .Invalid_Alert_Length:
 		return Protocol_Error.Unexpected_Message
 	case .Interleaved_Record, .Record_Boundary_Violation, .Invalid_Post_Handshake, .Post_Handshake_Oversized:
 		return Protocol_Error.Decode_Error
-	case .No_Progress:
-		return io.Error.No_Progress
-	case .Handshake_Failed:
-		return socket_handshake_error(failure.handshake)
-	case .Invalid_State, .Encryption_Failed:
+	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
+	     .Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
+	     .Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type, .Unexpected_Inner_Content_Type,
+	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
+		// A record that did not open, once the connection has failed on it.
+		return Protocol_Error.Bad_Record_Mac
 	}
+	// Invalid_State and Seal_Failed.
 	return Protocol_Error.Internal_Error
 }

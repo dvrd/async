@@ -24,7 +24,7 @@ Site :: struct {
 }
 
 echo :: proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
-	async.ws_message_send(s, message.kind, message.payload)
+	async.ws_session_message_send(s, message.kind, message.payload)
 }
 
 handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
@@ -49,9 +49,9 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 	if state.open {
 		return .Waiting
 	}
-	error := async.server_websocket_accept(r, w, {}, &state.session, {events = {on_message = echo}})
-	#partial switch error.kind {
-	case .None:
+	error := async.ws_accept(r, w, {}, &state.session, {events = {on_message = echo}})
+	switch error {
+	case nil:
 		state.open = true
 	case .Pending:
 	case:
@@ -69,7 +69,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		site.error = async.server_begin(&site.server, &site.task, config, handle, site)
 		sync.post(&site.ready)
-		if site.error.kind != .None {
+		if site.error != nil {
 			return .Done
 		}
 	}
@@ -78,7 +78,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 
 main :: proc() {
 	runtime: async.Runtime
-	if err := async.init(&runtime, {workers = 2, task_capacity = 256, io_capacity = 512}); err.kind != .None {
+	if err := async.init(&runtime, {workers = 2, task_capacity = 256, io_capacity = 512}); err != nil {
 		fmt.eprintln(err)
 		return
 	}
@@ -101,7 +101,7 @@ main :: proc() {
 	}
 	async.spawn(&runtime, &site.task)
 	sync.wait(&site.ready)
-	if site.error.kind != .None {
+	if site.error != nil {
 		fmt.eprintln(site.error)
 		return
 	}

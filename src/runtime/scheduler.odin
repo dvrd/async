@@ -7,7 +7,8 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
-Scheduler_Error :: Error_Kind
+// The scheduler's own causes; _scheduler_init also reports an allocator's.
+Scheduler_Error :: General_Error
 
 SCHEDULER_POLL_BUDGET :: time.Millisecond
 
@@ -54,7 +55,7 @@ Scheduler :: struct {
 
 // Initial storage (or explicit reserve) bounds queue usage:
 // each task can have at most one entry, so _scheduler_wake never allocates or overflows.
-_scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator) -> Scheduler_Error {
+_scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator) -> Error {
 	if s.initialized {
 		return .Already_Initialized
 	}
@@ -67,7 +68,7 @@ _scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocat
 
 	if var_err != nil {
 		s.allocation_error = var_err
-		return .Allocation_Failed
+		return var_err
 	}
 
 	s.threads, var_err = mem.make_slice([]^thread.Thread, workers, allocator)
@@ -76,12 +77,12 @@ _scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocat
 		s.allocation_error = var_err
 		delete(s.ready, allocator)
 		s.ready = nil
-		return .Allocation_Failed
+		return var_err
 	}
 
 	s.initialized = true
 
-	return .None
+	return nil
 }
 
 // Register only while external producers cannot access this task. Never

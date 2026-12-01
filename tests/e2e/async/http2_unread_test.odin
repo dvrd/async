@@ -52,7 +52,7 @@ H2U_Req :: struct {
 
 h2u_wake :: proc(s: ^H2U_State, index: int) {
 	if s.waiting[index] {
-		_ = async.deferred_complete(&s.later[index])
+		_ = async.deferred_producer_complete(&s.later[index])
 		async.deferred_producer_release(&s.later[index])
 		s.waiting[index] = false
 	}
@@ -105,7 +105,7 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	if later && !s.sink_done && !s.released {
 		if !s.waiting[req.index] {
 			producer, error := async.request_defer(r)
-			assert(error.kind == .None)
+			assert(error == nil)
 			s.later[req.index] = producer
 			s.waiting[req.index] = true
 		}
@@ -114,13 +114,13 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	buffer: [16384]u8
 	for {
 		n, error := async.request_body_read(r, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			req.received += n
 			continue
 		case .Pending:
 			return .Waiting
-		case .Peer_Closed:
+		case .EOF:
 		case:
 			return .Done
 		}
@@ -164,8 +164,10 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 		started = uc_site_start(t, site, &r, {.H2})
 	} else {
 		us_runtime(&r)
-		assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
-		assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
+		assert(async.h3_pool_init(&site.pool, {}) == nil)
 		started = us_start(t, &site.app, &r, {protocols = {.H2}})
 	}
 	if !started {
@@ -189,7 +191,7 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 		if j.path == "/ignore" {
 			continue
 		}
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
+		testing.expectf(t, j.error == nil && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
 	}
 	uc_site_stop(t, site)
 }
@@ -227,7 +229,7 @@ h2u_server_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	for size, i in unread {
 		jobs[1 + i] = {method = .POST, path = "/later", body = body[:size], timeout = 35 * time.Second}
 	}
-	trailers := []async.Http_Header{{"x-t", "1"}}
+	trailers := []async.HTTP_Header{{"x-t", "1"}}
 	if full {
 		jobs[1 + n] = {method = .GET, path = "/size/16", delay = H2U_FULL_DELAY}
 		// No body: a request's DATA waits for the full window, its trailers

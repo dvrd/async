@@ -6,7 +6,6 @@ import "core:crypto/sha2"
 import "core:mem"
 import "core:sync"
 import "core:time"
-import credential_store "credentials/store"
 
 // One TLS 1.3 resumption ticket (RFC 8446 §4.6.1 and §7.1). psk_dhe_ke only.
 // 0-RTT stays off unless the caller passes Early_Data_Policy. early_data_max is
@@ -93,7 +92,7 @@ session_early_keys :: proc(
 	client_hello: []u8 = nil,
 ) -> (
 	keys: Quic_Direction_Keys,
-	err: Quic_Secret_Error,
+	err: Error,
 ) {
 	if session == nil ||
 	   !session.usable ||
@@ -464,7 +463,7 @@ resumption_retry_prepare :: proc(
 	conn: ^Conn,
 	first, retry, cookie: []u8,
 	layout: Client_Hello_Layout,
-) -> Server_Hello_Error {
+) -> Error {
 	session := conn.offered_session
 	if session == nil || !session.usable {
 		session = conn.config.session
@@ -530,7 +529,7 @@ resumption_retry_prepare :: proc(
 	}
 	conn.retry_client_hello_size = new_size
 	client_hello_retry_transcript_prepare(conn, first, retry)
-	return .None
+	return nil
 }
 
 // Writes the PSK binder over the truncated ClientHello (RFC 8446 section
@@ -579,7 +578,7 @@ resumption_capture :: proc(conn: ^Conn) {
 		return
 	}
 
-	if conn.config.session == nil && conn.config.session_cache == nil {
+	if conn.config.session == nil && conn.config.client_session_cache == nil {
 		return
 	}
 
@@ -689,10 +688,10 @@ session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
 	   resumption_scope_matches(conn, conn.config.session) {
 		return conn.config.session
 	}
-	if conn.config.session_cache == nil {
+	if conn.config.client_session_cache == nil {
 		return nil
 	}
-	candidate := session_cache_lookup(conn.config.session_cache, conn.config.server_name, now)
+	candidate := session_cache_lookup(conn.config.client_session_cache, conn.config.server_name, now)
 	if !resumption_scope_matches(conn, candidate) {
 		return nil
 	}
@@ -717,19 +716,19 @@ resumption_remember_ticket :: proc(conn: ^Conn, message: []u8) {
 	if conn.config.session != nil {
 		_ = session_remember(conn.config.session, resumption_secret, message, conn.config.server_name, now)
 		resumption_scope_bind(conn, conn.config.session)
-		if conn.config.session.usable && conn.config.session_cache != nil {
-			_ = session_cache_put(conn.config.session_cache, conn.config.session)
+		if conn.config.session.usable && conn.config.client_session_cache != nil {
+			_ = session_cache_put(conn.config.client_session_cache, conn.config.session)
 		}
 		return
 	}
-	if conn.config.session_cache == nil {
+	if conn.config.client_session_cache == nil {
 		return
 	}
 	temp: Session
 	defer session_clear(&temp)
 	if session_remember(&temp, resumption_secret, message, conn.config.server_name, now) {
 		resumption_scope_bind(conn, &temp)
-		_ = session_cache_put(conn.config.session_cache, &temp)
+		_ = session_cache_put(conn.config.client_session_cache, &temp)
 	}
 }
 
@@ -801,25 +800,54 @@ connection_early_data_fallback :: proc(
 
 @(private)
 resumption_client_identity :: proc(conn: ^Conn) -> (fingerprint: [32]u8, present, valid: bool) {
-	if conn.config.client_credentials == nil {
+	return client_certificates_identity(
+		conn.config.certificates,
+		conn.config.get_client_certificate,
+		conn.config.get_client_certificate_user,
+	)
+}
+
+// Whether a client presents exactly one certificate, so a session is scoped by
+// the leaf it sent.
+@(private)
+client_certificates_single :: proc(certificates: []^Certificate, get_client_certificate: Get_Client_Certificate) -> bool {
+	return len(certificates) == 1 && get_client_certificate == nil
+}
+
+// The identity a client's sessions are scoped by: none without certificates;
+// the current leaf's SHA-256 for one certificate; otherwise the SHA-256 of
+// every certificate's leaf digest and of the callback that chooses among them.
+@(private)
+client_certificates_identity :: proc(
+	certificates: []^Certificate,
+	get_client_certificate: Get_Client_Certificate,
+	user: rawptr,
+) -> (
+	fingerprint: [32]u8,
+	present, valid: bool,
+) {
+	if len(certificates) == 0 && get_client_certificate == nil {
 		return {}, false, true
 	}
-	owner := conn.config.client_credentials
-	lease: credential_store.Lease
-	if conn.config.client_credential_lease != nil {
-		lease = conn.config.client_credential_lease^
-	} else {
-		l, e := credential_store.acquire(owner)
-		if e.kind != .None {
+	if client_certificates_single(certificates, get_client_certificate) {
+		f, fe := certificate_fingerprint(certificates[0])
+		return f, true, fe == nil
+	}
+	h: sha2.Context_256
+	sha2.init_256(&h)
+	for cert in certificates {
+		f, fe := certificate_fingerprint(cert)
+		if fe != nil {
 			return {}, true, false
 		}
-		lease = l
-		defer _ = credential_store.release(owner, &lease)
-		f, fe := credential_store.fingerprint(owner, lease)
-		return f, true, fe.kind == .None
+		sha2.update(&h, f[:])
 	}
-	f, fe := credential_store.fingerprint(owner, lease)
-	return f, true, fe.kind == .None
+	callback := get_client_certificate
+	chooser := user
+	sha2.update(&h, mem.ptr_to_bytes(&callback))
+	sha2.update(&h, mem.ptr_to_bytes(&chooser))
+	sha2.final(&h, fingerprint[:])
+	return fingerprint, true, true
 }
 
 @(private)
@@ -835,9 +863,9 @@ resumption_scope_matches :: proc(conn: ^Conn, session: ^Session) -> bool {
 		return false
 	}
 	if session.alpn_len == 0 {
-		return len(conn.config.alpn_protocols) == 0
+		return len(conn.config.next_protos) == 0
 	}
-	for protocol in conn.config.alpn_protocols {
+	for protocol in conn.config.next_protos {
 		if protocol == string(session.alpn[:session.alpn_len]) {
 			return true
 		}
@@ -851,7 +879,7 @@ resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 		return
 	}
 	identity, present, valid := conn.session_identity, conn.session_identity_present, conn.session_identity_valid
-	if !valid && conn.config.client_credentials == nil {
+	if !valid && len(conn.config.certificates) == 0 && conn.config.get_client_certificate == nil {
 		valid = true
 		present = false
 		identity = {}

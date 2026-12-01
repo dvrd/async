@@ -1,0 +1,231 @@
+package tls
+
+import "core:crypto/x509"
+import "core:mem"
+import "core:net"
+import "core:testing"
+import "core:time"
+
+@(private)
+layout_test_hello :: proc(conn: ^Conn, extended: bool) -> int {
+	hello := Client_Hello {
+		server_name    = "fixture.example",
+		alpn_protocols = {"http/1.1"},
+	}
+	for &value, i in hello.random {value = byte(i)}
+	size, error := engine_client_hello_encode(conn.client_hello[:], hello)
+	assert(error == nil)
+	if extended {
+		// Insert two legacy suites into the offered cipher vector, preserving
+		// every extension. This is a layout fixture, not a shipped dual offer.
+		copy(conn.client_hello[47:size + 4], conn.client_hello[43:size])
+		conn.client_hello[39], conn.client_hello[40] = 0, 6
+		conn.client_hello[43], conn.client_hello[44] = 0xc0, 0x2f
+		conn.client_hello[45], conn.client_hello[46] = 0xc0, 0x2b
+		size += 4
+		retry_put_u24(conn.client_hello[:], 1, size - 4)
+	}
+	conn.client_hello_size = size
+	return size
+}
+
+@(private)
+layout_test_outputs_seed :: proc(conn: ^Conn) {
+	for &value in conn.retry_client_hello {value = 0xa5}
+	for &value in conn.retry_transcript {value = 0xb6}
+	conn.retry_client_hello_size = 7
+}
+
+@(private)
+layout_test_reject_preserves :: proc(t: ^testing.T, conn: ^Conn, retry, cookie: []byte, expected: Error) {
+	first := conn.client_hello
+	hello_output, transcript_output := conn.retry_client_hello, conn.retry_transcript
+	hello_size, transcript_size := conn.retry_client_hello_size, conn.retry_transcript_size
+	phase := conn.phase
+	previous := context.allocator
+	context.allocator = mem.panic_allocator()
+	result := client_hello_retry_prepare(conn, retry, cookie)
+	context.allocator = previous
+	testing.expect_value(t, result, expected)
+	testing.expect_value(t, conn.client_hello, first)
+	testing.expect_value(t, conn.retry_client_hello, hello_output)
+	testing.expect_value(t, conn.retry_transcript, transcript_output)
+	testing.expect_value(t, conn.retry_client_hello_size, hello_size)
+	testing.expect_value(t, conn.retry_transcript_size, transcript_size)
+	testing.expect_value(t, conn.phase, phase)
+}
+
+@(test)
+client_hello_layout_checks_all_prefixes_and_variable_vectors :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	for extended in ([2]bool{false, true}) {
+		size := layout_test_hello(conn, extended)
+		before := conn.client_hello
+		layout, valid := client_hello_layout_decode(conn.client_hello[:size])
+		testing.expect(t, valid)
+		testing.expect_value(t, layout.cipher_size, extended ? 6 : 2)
+		testing.expect_value(t, layout.extensions_length_offset, extended ? 49 : 45)
+		for split in 0 ..< size {
+			_, short_valid := client_hello_layout_decode(conn.client_hello[:split])
+			testing.expect(t, !short_valid)
+		}
+		testing.expect_value(t, conn.client_hello, before)
+	}
+	// A session ID is structurally valid, while our no-resumption retry profile
+	// still requires the empty ID. The parser must locate all later vectors.
+	size := layout_test_hello(conn, false)
+	copy(conn.client_hello[40:size + 1], conn.client_hello[39:size])
+	conn.client_hello[38], conn.client_hello[39] = 1, 0x7e
+	size += 1
+	retry_put_u24(conn.client_hello[:], 1, size - 4)
+	conn.client_hello_size = size
+	layout, valid := client_hello_layout_decode(conn.client_hello[:size])
+	testing.expect(t, valid)
+	testing.expect_value(t, layout.session_size, 1)
+	testing.expect_value(t, layout.extensions_length_offset, 46)
+	layout_test_outputs_seed(conn)
+	layout_test_reject_preserves(t, conn, nil, []byte{1}, .Invalid_Retry_Client_Hello)
+}
+
+ALPN_Bind_Probe :: struct {
+	writes: int,
+}
+
+alpn_bind_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	_ = data
+	_ = dst
+	return 0, net.Connection_Error.Peer_Closed
+}
+
+alpn_bind_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	_ = src
+	(cast(^ALPN_Bind_Probe)data).writes += 1
+	return 0, net.Connection_Error.Peer_Closed
+}
+
+alpn_bind_close :: proc(data: rawptr) -> net.Network_Error {
+	_ = data
+	return {}
+}
+
+alpn_bind_submit :: proc(
+	data: rawptr,
+	op: ^net.Async_Operation,
+	kind: net.Async_Operation_Kind,
+	buffer: []u8,
+	deadline: time.Tick,
+) -> net.Network_Error {
+	_ = op
+	_ = kind
+	_ = buffer
+	_ = deadline
+	(cast(^ALPN_Bind_Probe)data).writes += 1
+	return net.Connection_Error.Invalid_Connection
+}
+
+alpn_bind_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Network_Error {
+	_ = data
+	_ = op
+	return {}
+}
+
+alpn_bind_schedule :: proc(data: rawptr, callback: proc(rawptr), user_data: rawptr) {
+	_ = data
+	_ = callback
+	_ = user_data
+}
+
+@(test)
+alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
+	testing.expect_value(t, engine_alpn_transport_offers(.TCP, nil), .None)
+	for protocols in ([?][]string{{"http/1.1"}, {"h2"}, {"http/1.1", "h2"}, {"h2", "http/1.1"}}) {
+		testing.expect_value(t, engine_alpn_transport_offers(.TCP, protocols), .None)
+	}
+	for protocols in ([?][]string {
+			{"h3"},
+			{"http/1.1", "h3"},
+			{"h2", "h3"},
+			{""},
+			{"http/2"},
+			{"H3"},
+			{"private/client"},
+		}) {
+		testing.expect_value(t, engine_alpn_transport_offers(.TCP, protocols), .Invalid_ALPN)
+	}
+	h3 := [1]string{ALPN_H3}
+	testing.expect_value(t, engine_alpn_transport_offers(.QUIC, h3[:]), .None)
+	testing.expect_value(t, engine_alpn_transport_offers(.QUIC, nil), .Invalid_ALPN)
+	for protocols in ([?][]string{{"h2"}, {"http/1.1"}, {"h3", "h3"}, {"H3"}, {"h3", "http/1.1"}}) {
+		testing.expect_value(t, engine_alpn_transport_offers(.QUIC, protocols), .Invalid_ALPN)
+	}
+	// The codec stays opaque. Refusal is the TCP entry, not a replaced handshake.
+	wire: [MAX_CLIENT_HELLO_SIZE]u8
+	n, encode_error := engine_client_hello_encode(wire[:], {server_name = "localhost", alpn_protocols = h3[:]})
+	testing.expect_value(t, encode_error, nil)
+	testing.expect(t, n > 0)
+
+	root: x509.Certificate
+	base := Config {
+		server_name = "localhost",
+		root_cas    = {&root},
+	}
+	testing.expect_value(t, engine_config_validate(base), .None)
+	h3_config := base
+	h3_config.next_protos = h3[:]
+	testing.expect_value(t, engine_config_validate(h3_config), .None)
+
+	probe: ALPN_Bind_Probe
+	transport := net.Connection {
+		data  = &probe,
+		read  = alpn_bind_read,
+		write = alpn_bind_write,
+		close = alpn_bind_close,
+	}
+	conn := new(Conn)
+	defer free(conn)
+	testing.expect_value(t, engine_client(conn, transport, h3_config), .Invalid_ALPN)
+	testing.expect_value(t, probe.writes, 0)
+	testing.expect_value(t, conn.phase, .Uninitialized)
+
+	mixed := [2]string{"http/1.1", "h3"}
+	mixed_config := base
+	mixed_config.next_protos = mixed[:]
+	testing.expect_value(t, engine_client(conn, transport, mixed_config), .Invalid_ALPN)
+	testing.expect_value(t, probe.writes, 0)
+
+	h2 := [2]string{"http/1.1", "h2"}
+	h2_config := base
+	h2_config.next_protos = h2[:]
+	testing.expect_value(t, engine_client(conn, transport, h2_config), .None)
+	testing.expect_value(t, probe.writes, 0)
+	testing.expect_value(t, len(conn.config.next_protos), 2)
+	testing.expect_value(t, conn.config.next_protos[0], ALPN_HTTP11)
+	testing.expect_value(t, conn.config.next_protos[1], ALPN_H2)
+	conn^ = {}
+	testing.expect_value(t, engine_client(conn, transport, base), .None)
+	testing.expect_value(t, len(conn.config.next_protos), 0)
+	testing.expect_value(t, probe.writes, 0)
+
+	dial_conn := new(Conn)
+	defer free(dial_conn)
+	// Port 1 would be a TCP failure if this check regressed past dial_tcp.
+	dialed := engine_dial(dial_conn, "127.0.0.1", 1, h3_config)
+	testing.expect_value(t, dialed, Error(Client_Error.Invalid_ALPN))
+	testing.expect_value(t, dial_conn.phase, .Uninitialized)
+	testing.expect_value(t, probe.writes, 0)
+
+	async_conn := new(Async_Conn)
+	defer free(async_conn)
+	underlying := net.Async_Connection {
+		data   = &probe,
+		submit = alpn_bind_submit,
+		cancel = alpn_bind_cancel,
+	}
+	executor := net.Async_Executor {
+		schedule = alpn_bind_schedule,
+	}
+	testing.expect_value(t, engine_async_client(async_conn, underlying, executor, h3_config), .Invalid_ALPN)
+	testing.expect_value(t, probe.writes, 0)
+	testing.expect(t, !async_conn.initialized)
+}

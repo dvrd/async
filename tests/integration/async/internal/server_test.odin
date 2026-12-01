@@ -1,0 +1,346 @@
+package async
+
+import "core:log"
+import "core:mem"
+import "core:net"
+import "core:sync"
+@(require) import "core:sys/linux"
+@(require) import "core:sys/posix"
+import "core:testing"
+import "core:time"
+
+// The send buffer getsockopt reports. Linux doubles SO_SNDBUF and may clamp
+// it (net.core.wmem_max), so the cap is compared with a socket that asked for
+// the same size, never with the number itself.
+server_send_buffer_of :: proc(socket: net.TCP_Socket) -> (int, bool) {
+	value: i32
+	when ODIN_OS == .Linux {
+		length := u32(size_of(value))
+		SOL_SOCKET :: 1
+		SO_SNDBUF :: 7
+		if linux.syscall(linux.SYS_getsockopt, linux.Fd(socket), SOL_SOCKET, SO_SNDBUF, &value, &length) < 0 {
+			return 0, false
+		}
+	} else {
+		length := posix.socklen_t(size_of(value))
+		if posix.getsockopt(posix.FD(socket), posix.SOL_SOCKET, .SNDBUF, &value, &length) != .OK {
+			return 0, false
+		}
+	}
+
+	return int(value), true
+}
+
+// A socket server_admit closed, or still open when the call returned it.
+server_socket_open :: proc(socket: net.TCP_Socket) -> bool {
+	return posix.fcntl(posix.FD(socket), .GETFD) >= 0
+}
+
+// One accepted socket, closed by the caller unless server_admit already did.
+server_accepted :: proc(t: ^testing.T) -> (net.TCP_Socket, bool) {
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	if !testing.expectf(t, listen_error == nil, "listen: %v", listen_error) {
+		return {}, false
+	}
+	defer net.close(listener)
+	endpoint, bound_error := net.bound_endpoint(listener)
+	if !testing.expect_value(t, bound_error, net.Socket_Info_Error.None) {
+		return {}, false
+	}
+	client, dial_error := net.dial_tcp({net.IP4_Loopback, endpoint.port})
+	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+		return {}, false
+	}
+	defer net.close(client)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	if !testing.expect_value(t, accept_error, net.Accept_Error.None) {
+		return {}, false
+	}
+
+	return accepted, true
+}
+
+// server_admit's connection allocation fails here, so a test can see whether
+// admit got as far as allocating one. A memory refusal returns before that.
+Server_Admit_Probe :: struct {
+	allocs: int,
+}
+
+server_admit_probe :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	_ = size
+	_ = alignment
+	_ = old_memory
+	_ = old_size
+	_ = loc
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		probe := cast(^Server_Admit_Probe)data
+		probe.allocs += 1
+		return nil, .Out_Of_Memory
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+// An accepted socket asks for SERVER_SEND_BUFFER. The kernel may double or
+// clamp that, which a second socket that asks for the same size shows.
+@(test)
+server_caps_an_accepted_sockets_send_buffer :: proc(t: ^testing.T) {
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	if !testing.expectf(t, listen_error == nil, "listen: %v", listen_error) {
+		return
+	}
+	defer net.close(listener)
+	endpoint, bound_error := net.bound_endpoint(listener)
+	if !testing.expect_value(t, bound_error, net.Socket_Info_Error.None) {
+		return
+	}
+	client, dial_error := net.dial_tcp({net.IP4_Loopback, endpoint.port})
+	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+		return
+	}
+	defer net.close(client)
+	accepted, _, accept_error := net.accept_tcp(listener)
+	if !testing.expect_value(t, accept_error, net.Accept_Error.None) {
+		return
+	}
+	defer net.close(accepted)
+
+	system, system_ok := server_send_buffer_of(accepted)
+	testing.expect(t, system_ok, "getsockopt SO_SNDBUF before the cap")
+	server_limit_send_buffer(accepted)
+	capped, capped_ok := server_send_buffer_of(accepted)
+	testing.expect(t, capped_ok, "getsockopt SO_SNDBUF after the cap")
+	option_error := net.set_option(client, .Send_Buffer_Size, SERVER_SEND_BUFFER)
+	testing.expect_value(t, option_error, net.Socket_Option_Error.None)
+	asked, asked_ok := server_send_buffer_of(client)
+	testing.expect(t, asked_ok, "getsockopt SO_SNDBUF on a socket that asked for the cap")
+	log.infof("send buffers: the system's %d, the accepted socket %d, a socket that asks for %d gets %d", system, capped, SERVER_SEND_BUFFER, asked)
+	testing.expectf(t, capped == asked, "the accepted socket has %d bytes; a socket that asks for %d gets %d (the system's was %d)", capped, SERVER_SEND_BUFFER, asked, system)
+	if asked != system {
+		testing.expectf(t, capped != system, "the cap left the system's %d bytes", system)
+	}
+}
+
+// The handshake cap closes a TLS connection at accept once max_handshakes are
+// in progress, and gives the slot back when the connection is not started.
+// Cleartext does not take a slot.
+@(test)
+server_closes_a_handshake_past_the_cap :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._allocator = context.allocator
+	s._max = 1
+	s._config.max_handshakes = 1
+	s._config.tls = Accept_TLS_Config{}
+	s._handshakes = 1
+	past, ok := server_accepted(t)
+	if !ok {
+		return
+	}
+	server_admit(s, past)
+	if server_socket_open(past) {
+		net.close(past)
+		testing.expect(t, false, "a handshake past the cap was closed")
+	}
+	testing.expect_value(t, s._handshakes, 1)
+
+	s._handshakes = 0
+	taken: net.TCP_Socket
+	taken, ok = server_accepted(t)
+	if !ok {
+		return
+	}
+	// No signal: the connection is refused after the slot is reserved, and the
+	// reserve is given back.
+	server_admit(s, taken)
+	if server_socket_open(taken) {
+		net.close(taken)
+		testing.expect(t, false, "a handshake that was not started was closed")
+	}
+	testing.expect_value(t, s._handshakes, 0)
+
+	s._config.tls = {}
+	s._handshakes = 1
+	clear: net.TCP_Socket
+	clear, ok = server_accepted(t)
+	if !ok {
+		return
+	}
+	server_admit(s, clear)
+	if server_socket_open(clear) {
+		net.close(clear)
+		testing.expect(t, false, "cleartext was still refused, for want of a signal")
+	}
+	testing.expect_value(t, s._handshakes, 1)
+}
+
+// memory_limit zero does not shed and does not refuse. At 95% an idle
+// connection is shed and a connection serving a request is not, and the
+// accept still proceeds. At 98% the socket is closed before a connection is
+// allocated and no handshake slot is taken.
+@(test)
+server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	probe: Server_Admit_Probe
+	s._allocator = {procedure = server_admit_probe, data = &probe}
+	s._max = 4
+	s._config.max_handshakes = 4
+	idle := new(Server_Connection)
+	defer free(idle)
+	busy := new(Server_Connection)
+	defer free(busy)
+	idle.phase = .Serve_H1
+	idle.h1._self = &idle.h1
+	idle.h1._phase = .Head
+	busy.phase = .Serve_H1
+	busy.active = true
+	busy.h1._self = &busy.h1
+	busy.h1._phase = .Request
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	append(&s._connections, idle)
+	append(&s._connections, busy)
+
+	// Off: a huge gauge neither sheds nor refuses. The probe then refuses the
+	// allocation, which is how the socket gets closed with no runtime.
+	sync.atomic_store(&s._gauge.bytes, i64(1 << 30))
+	s._config.memory_limit = 0
+	off, ok := server_accepted(t)
+	if !ok {
+		return
+	}
+	server_admit(s, off)
+	if server_socket_open(off) {
+		net.close(off)
+		testing.expect(t, false, "the probe closed the socket")
+	}
+	testing.expect_value(t, probe.allocs, 1)
+	testing.expect(t, !sync.atomic_load(&idle.h1._shutdown), "a zero limit shed an idle connection")
+	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a zero limit shed a connection serving a request")
+
+	// 95% of 10000 is 9500. Shed, and still try to serve the new socket.
+	probe.allocs = 0
+	s._config.memory_limit = 10_000
+	sync.atomic_store(&s._gauge.bytes, i64(9500))
+	shed, ok2 := server_accepted(t)
+	if !ok2 {
+		return
+	}
+	server_admit(s, shed)
+	if server_socket_open(shed) {
+		net.close(shed)
+		testing.expect(t, false, "the probe closed the socket at 95%")
+	}
+	testing.expect_value(t, probe.allocs, 1)
+	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 95%")
+	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed")
+
+	// 98% of 10000 is 9800. Close before allocating, and do not take a slot.
+	sync.atomic_store(&idle.h1._shutdown, false)
+	probe.allocs = 0
+	s._handshakes = 0
+	s._config.tls = Accept_TLS_Config{}
+	sync.atomic_store(&s._gauge.bytes, i64(9800))
+	stopped, ok3 := server_accepted(t)
+	if !ok3 {
+		return
+	}
+	server_admit(s, stopped)
+	if server_socket_open(stopped) {
+		net.close(stopped)
+		testing.expect(t, false, "a socket past 98% was closed")
+	}
+	testing.expect_value(t, probe.allocs, 0)
+	testing.expect_value(t, s._handshakes, 0)
+	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 98%")
+	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed at 98%")
+}
+
+// The HTTP/3 listener takes the TCP side's client certificates and session
+// tickets when its own are nil, and keeps its own when they are set.
+@(test)
+server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	Probe :: struct {
+		r:                  Runtime,
+		task:               Task,
+		s:                  Server,
+		config:             Server_Config,
+		begin:              Error,
+		auth, own_auth:     ^Client_Auth_Config,
+		tickets, own:       ^Server_Ticket_Config,
+		done:               sync.Sema,
+	}
+	pem := #load("../tests/testdata/credentials/rsa2048-valid.pem")
+	store, loaded := certificate_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
+	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
+	defer testing.expect(t, certificate_destroy(store) == nil)
+	roots: Cert_Pool
+	if added, roots_error := cert_pool_parse(&roots, pem); !added || roots_error != nil {
+		testing.expectf(t, false, "the trust roots did not load: %v", roots_error)
+	}
+	defer cert_pool_destroy(&roots)
+	keys: Server_Ticket_Keys
+	testing.expect(t, server_ticket_keys_init(&keys) == nil)
+	defer server_ticket_keys_destroy(&keys)
+	auth := Client_Auth_Config{client_auth = .Verify_Client_Cert_If_Given, client_cas = roots.roots[:roots.count]}
+	own_auth := Client_Auth_Config{client_auth = .No_Client_Cert}
+	tickets := Server_Ticket_Config{keys = &keys, lifetime = time.Hour, policy_epoch = 1}
+	own := tickets
+	own.policy_epoch = 2
+
+	for inherit in ([]bool{true, false}) {
+		p := new(Probe)
+		defer free(p)
+		p.config = Server_Config {
+			endpoint  = {net.IP4_Loopback, 0},
+			tls       = Accept_TLS_Config{certificates = {store}, client_auth = &auth, tickets = &tickets},
+			protocols = {.H3},
+		}
+		if !inherit {
+			p.config.http3.client_auth, p.config.http3.tickets = &own_auth, &own
+		}
+		testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 8}) == nil)
+		testing.expect(t, start(&p.r) == nil)
+		p.task = {
+			data = p,
+			resume = proc(data: rawptr) -> Resume_Result {
+				p := cast(^Probe)data
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					return .Done
+				}
+				p.begin = server_begin(&p.s, &p.task, p.config, handler, nil)
+				if p.begin == nil {
+					p.auth, p.tickets = p.s._h3._config.client_auth, p.s._h3._config.tickets
+					server_destroy(&p.s)
+				}
+				return .Done
+			},
+			on_done = proc(data: rawptr) {sync.post(&(cast(^Probe)data).done)},
+		}
+		testing.expect(t, spawn(&p.r, &p.task) == nil)
+		testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the server began")
+		testing.expect(t, wait_idle(&p.r) == nil)
+		shutdown(&p.r)
+		testing.expect(t, join(&p.r) == nil)
+		testing.expect(t, destroy(&p.r) == nil)
+		testing.expectf(t, p.begin == nil, "server_begin: %v", p.begin)
+		if inherit {
+			testing.expect(t, p.auth == &auth, "HTTP/3 took tls.client_auth")
+			testing.expect(t, p.tickets == &tickets, "HTTP/3 took tls.tickets")
+		} else {
+			testing.expect(t, p.auth == &own_auth, "HTTP/3 kept its own client_auth")
+			testing.expect(t, p.tickets == &own, "HTTP/3 kept its own tickets")
+		}
+	}
+}

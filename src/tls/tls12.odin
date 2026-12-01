@@ -7,6 +7,7 @@ import "core:crypto/ecdh"
 import "core:crypto/hmac"
 import "core:crypto/rsa"
 import "core:crypto/x509"
+import "core:io"
 import transport "core:net"
 import "core:time"
 
@@ -62,23 +63,23 @@ tls12_server_hello_cipher :: proc(message: []u8) -> (u16, bool) {
 }
 
 @(private)
-tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Server_Hello_Read_Error {
+tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 	if len(message) > len(conn.tls12.server_hello) {
-		return server_hello_fail(conn, {kind = .Message_Oversized})
+		return server_hello_fail(conn, .Message_Oversized)
 	}
 	copy(conn.tls12.server_hello[:], message)
 	conn.tls12.server_hello_size = len(message)
 	offer := TLS12_Client_Hello {
 		server_name    = conn.config.server_name,
 		random         = conn.tls12.client_random,
-		alpn_protocols = conn.config.alpn_protocols,
+		alpn_protocols = conn.config.next_protos,
 	}
 	hello, decode_error := tls12_server_hello_decode(conn.tls12.server_hello[:len(message)], offer, true)
 	if decode_error != .None {
-		return server_hello_fail(conn, {kind = .Invalid_Server_Hello, decode = tls12_hello_error_map(decode_error)})
+		return server_hello_fail(conn, tls12_hello_error_map(decode_error))
 	}
 	if len(hello.alpn_selected) > len(conn.alpn_selected) {
-		return server_hello_fail(conn, {kind = .Invalid_Server_Hello, decode = .Unsupported_Extension})
+		return server_hello_fail(conn, .Unsolicited_Extension)
 	}
 	copy(conn.alpn_selected[:], hello.alpn_selected)
 	conn.alpn_selected_size = len(hello.alpn_selected)
@@ -90,18 +91,18 @@ tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Server_Hello_Re
 }
 
 @(private)
-tls12_hello_error_map :: proc(err: TLS12_Hello_Error) -> Server_Hello_Error {
+tls12_hello_error_map :: proc(err: TLS12_Hello_Error) -> Error {
 	switch err {
 	case .None:
-		return .None
+		return nil
 	case .Truncated:
 		return .Truncated
 	case .Length_Mismatch:
 		return .Length_Mismatch
 	case .Unexpected_Message:
-		return .Unexpected_Handshake_Type
+		return .Not_A_Server_Hello
 	case .Unsupported_Version, .Downgrade_Detected:
-		return .Unsupported_Version
+		return .Unsupported_TLS_Version
 	case .Invalid_Session_ID:
 		return .Session_ID_Mismatch
 	case .Unoffered_Cipher:
@@ -109,28 +110,28 @@ tls12_hello_error_map :: proc(err: TLS12_Hello_Error) -> Server_Hello_Error {
 	case .Invalid_Compression:
 		return .Invalid_Compression
 	case .Duplicate_Extension:
-		return .Duplicate_Extension
+		return .Repeated_Extension
 	case .Unsupported_Extension, .Invalid_Extension, .Missing_Extended_Master_Secret,
 	     .Missing_Secure_Renegotiation, .Invalid_ALPN, .Invalid_Server_Name,
 	     .Destination_Undersized:
-		return .Unsupported_Extension
+		return .Unsolicited_Extension
 	}
-	return .Unsupported_Extension
+	return .Unsolicited_Extension
 }
 
 @(private)
-tls12_client_establish :: proc(conn: ^Conn) -> Handshake_Error {
+tls12_client_establish :: proc(conn: ^Conn) -> Error {
 	if conn == nil || !conn.tls12.negotiated || conn.phase != .Server_Hello_Received {
-		return handshake_fail(conn, {kind = .Invalid_State})
+		return handshake_fail(conn, .Invalid_State)
 	}
 	storage, allocation_error := make([]u8, TLS12_FLIGHT_STORAGE, conn.allocator)
 	if allocation_error != nil {
-		return handshake_fail(conn, {kind = .Allocation_Failed, allocation = allocation_error})
+		return handshake_fail(conn, allocation_error)
 	}
 	defer delete(storage, conn.allocator)
 	framer, framer_error := tls12_framing_init(storage)
 	if framer_error != .None {
-		return handshake_fail(conn, {kind = .Invalid_State})
+		return handshake_fail(conn, .Invalid_State)
 	}
 
 	transcript: Handshake_Transcript
@@ -141,29 +142,29 @@ tls12_client_establish :: proc(conn: ^Conn) -> Handshake_Error {
 	pending := conn.tls12.prefix
 	scratch: [MAX_PLAINTEXT_SIZE]u8
 	certificate, certificate_error := tls12_take_handshake(conn, &framer, &pending, scratch[:], u8(Handshake_Type.Certificate))
-	if certificate_error.kind != .None do return certificate_error
+	if certificate_error != nil do return certificate_error
 	defer delete(certificate, conn.allocator)
 	transcript_update(&transcript, certificate)
 
 	exchange, exchange_error := tls12_take_handshake(conn, &framer, &pending, scratch[:], TLS12_SERVER_KEY_EXCHANGE_TYPE)
-	if exchange_error.kind != .None do return exchange_error
+	if exchange_error != nil do return exchange_error
 	defer delete(exchange, conn.allocator)
 	transcript_update(&transcript, exchange)
 
 	done, done_error := tls12_take_handshake(conn, &framer, &pending, scratch[:], 14)
-	if done_error.kind != .None do return done_error
+	if done_error != nil do return done_error
 	defer delete(done, conn.allocator)
 	if len(done) != 4 || handshake_body_size(done) != 0 {
-		return handshake_fail(conn, {kind = .Malformed_Message, message_type = 14})
+		return handshake_fail(conn, .Malformed_Message)
 	}
 	transcript_update(&transcript, done)
 	if len(pending) != 0 {
-		return handshake_fail(conn, {kind = .Unexpected_Handshake_Message})
+		return handshake_fail(conn, .Unexpected_Handshake_Message)
 	}
 
 	certs, parse_error := tls12_server_certificates_parse(certificate, conn.allocator)
-	if parse_error.kind != .None {
-		return handshake_fail(conn, {kind = .Authentication_Failed, authentication = parse_error})
+	if parse_error != nil {
+		return handshake_fail(conn, parse_error)
 	}
 	defer server_certificates_destroy(&certs, conn.allocator)
 	groups := [?]Named_Group{.X25519, .Secp256r1}
@@ -180,8 +181,20 @@ tls12_client_establish :: proc(conn: ^Conn) -> Handshake_Error {
 		time.now(),
 		conn.allocator,
 	)
-	if authenticated.kind != .None {
-		return handshake_fail(conn, {kind = .Authentication_Failed, authentication = authenticated.authentication, message_type = TLS12_SERVER_KEY_EXCHANGE_TYPE})
+	if authenticated != nil {
+		// The chain, the leaf's key and the signature keep their cause. A
+		// ServerKeyExchange refused for its own syntax or parameters has no
+		// name of upstream's: it is an authentication that failed.
+		_, chain := authenticated.(x509.Error)
+		switch authenticated {
+		case .Invalid_SNI_Hostname, .Invalid_Trust_Roots, .Empty_Certificate_List, .Invalid_Certificate_Usage,
+		     .Invalid_Public_Key, .Invalid_Signature, .Unsupported_Signature_Scheme, .Signature_Key_Mismatch:
+			chain = true
+		}
+		if chain {
+			return handshake_fail(conn, authenticated)
+		}
+		return handshake_fail(conn, .Authentication_Failed)
 	}
 
 	curve: ecdh.Curve
@@ -191,24 +204,24 @@ tls12_client_establish :: proc(conn: ^Conn) -> Handshake_Error {
 	} else if view.group == .Secp256r1 {
 		curve, point_len = .SECP256R1, 65
 	} else {
-		return handshake_fail(conn, {kind = .Authentication_Failed, message_type = TLS12_SERVER_KEY_EXCHANGE_TYPE})
+		return handshake_fail(conn, .Authentication_Failed)
 	}
 	private: ecdh.Private_Key
 	defer ecdh.private_key_clear(&private)
 	if !ecdh.private_key_generate(&private, curve) {
-		return handshake_fail(conn, {kind = .Key_Derivation_Failed})
+		return handshake_fail(conn, .Key_Derivation_Failed)
 	}
 	public_point: [65]u8
 	ecdh.private_key_public_bytes(&private, public_point[:point_len])
 	peer: ecdh.Public_Key
 	defer ecdh.public_key_clear(&peer)
 	if !ecdh.public_key_set_bytes(&peer, curve, view.public_key) {
-		return handshake_fail(conn, {kind = .Authentication_Failed, message_type = TLS12_SERVER_KEY_EXCHANGE_TYPE})
+		return handshake_fail(conn, .Authentication_Failed)
 	}
 	premaster: [32]u8
 	defer crypto.zero_explicit(&premaster, size_of(premaster))
 	if !ecdh.ecdh(&private, &peer, premaster[:]) {
-		return handshake_fail(conn, {kind = .Key_Derivation_Failed})
+		return handshake_fail(conn, .Key_Derivation_Failed)
 	}
 
 	cke: [4 + 1 + 65]u8
@@ -223,44 +236,44 @@ tls12_client_establish :: proc(conn: ^Conn) -> Handshake_Error {
 	master, schedule_error := tls12_extended_master_secret(premaster[:], client_hash)
 	defer crypto.zero_explicit(&master, size_of(master))
 	if schedule_error != .None {
-		return handshake_fail(conn, {kind = .Key_Derivation_Failed})
+		return handshake_fail(conn, .Key_Derivation_Failed)
 	}
 	keys := tls12_key_block(master, conn.tls12.client_random, conn.tls12.server_random)
 	defer tls12_key_block_clear(&keys)
 	tls12_record_protection_init(&conn.tls12.send, keys.client_key, keys.client_iv)
 	tls12_record_protection_init(&conn.tls12.receive, keys.server_key, keys.server_iv)
 
-	if send_error := tls12_send_plaintext(conn, .Handshake, cke[:cke_size]); send_error.kind != .None {
+	if send_error := tls12_send_plaintext(conn, .Handshake, cke[:cke_size]); send_error != nil {
 		return send_error
 	}
 	ccs := [?]u8{1}
-	if send_error := tls12_send_plaintext(conn, .Change_Cipher_Spec, ccs[:]); send_error.kind != .None {
+	if send_error := tls12_send_plaintext(conn, .Change_Cipher_Spec, ccs[:]); send_error != nil {
 		return send_error
 	}
 	finished: [TLS12_FINISHED_MESSAGE_SIZE]u8
 	finished_size, finished_error := tls12_finished_encode(finished[:], master, client_hash, false)
-	if finished_error != .None {
-		return handshake_fail(conn, {kind = .Finished_Failed, finished = finished_error})
+	if finished_error != nil {
+		return handshake_fail(conn, finished_error)
 	}
-	if send_error := tls12_send_encrypted(conn, .Handshake, finished[:finished_size]); send_error.kind != .None {
+	if send_error := tls12_send_encrypted(conn, .Handshake, finished[:finished_size]); send_error != nil {
 		return send_error
 	}
 	transcript_update(&transcript, finished[:finished_size])
 	server_hash := transcript_snapshot(&transcript)
 
-	if ccs_error := tls12_expect_server_ccs(conn, scratch[:]); ccs_error.kind != .None {
+	if ccs_error := tls12_expect_server_ccs(conn, scratch[:]); ccs_error != nil {
 		return ccs_error
 	}
-	content, peer_finished, open_error := tls12_read_encrypted(conn)
-	if open_error.kind != .None do return open_error
+	content, peer_finished, _, open_error := tls12_read_encrypted(conn)
+	if open_error != nil do return open_error
 	if content == .Alert {
 		return tls12_encrypted_alert(conn, peer_finished)
 	}
 	if content != .Handshake {
-		return handshake_fail(conn, {kind = .Unexpected_Handshake_Message})
+		return handshake_fail(conn, .Unexpected_Handshake_Message)
 	}
-	if verified := tls12_finished_verify(peer_finished, master, server_hash, true); verified != .None {
-		return handshake_fail(conn, {kind = .Finished_Failed, finished = verified})
+	if verified := tls12_finished_verify(peer_finished, master, server_hash, true); verified != nil {
+		return handshake_fail(conn, verified)
 	}
 
 	conn.server_parameters = {
@@ -285,25 +298,25 @@ tls12_take_handshake :: proc(
 	expected: u8,
 ) -> (
 	[]u8,
-	Handshake_Error,
+	Error,
 ) {
 	message, read_error := tls12_next_handshake(conn, framer, pending, scratch)
-	if read_error.kind != .None do return nil, read_error
+	if read_error != nil do return nil, read_error
 	kind := message[0]
 	if kind == u8(Handshake_Type.Certificate_Request) {
-		return nil, handshake_fail(conn, {kind = .Client_Authentication_Unsupported, message_type = kind})
+		return nil, handshake_fail(conn, .Client_Authentication_Unsupported)
 	}
 	if kind != expected {
-		return nil, handshake_fail(conn, {kind = .Unexpected_Handshake_Message, message_type = kind})
+		return nil, handshake_fail(conn, .Unexpected_Handshake_Message)
 	}
 	copied, allocation_error := make([]u8, len(message), conn.allocator)
 	if allocation_error != nil {
-		return nil, handshake_fail(conn, {kind = .Allocation_Failed, allocation = allocation_error})
+		return nil, handshake_fail(conn, allocation_error)
 	}
 	copy(copied, message)
 	if tls12_framing_next(framer) != .None {
 		delete(copied, conn.allocator)
-		return nil, handshake_fail(conn, {kind = .Invalid_State})
+		return nil, handshake_fail(conn, .Invalid_State)
 	}
 	return copied, {}
 }
@@ -316,66 +329,57 @@ tls12_next_handshake :: proc(
 	scratch: []u8,
 ) -> (
 	[]u8,
-	Handshake_Error,
+	Error,
 ) {
 	for {
 		if len(pending^) > 0 {
 			consumed, message, frame_error := tls12_framing_push(framer, pending^)
 			if frame_error == .Message_Oversized {
-				return nil, handshake_fail(conn, {kind = .Server_Flight_Oversized})
+				return nil, handshake_fail(conn, .Server_Flight_Oversized)
 			}
 			if frame_error != .None {
-				return nil, handshake_fail(conn, {kind = .Malformed_Message})
+				return nil, handshake_fail(conn, .Malformed_Message)
 			}
 			if consumed > len(pending^) {
-				return nil, handshake_fail(conn, {kind = .Invalid_State})
+				return nil, handshake_fail(conn, .Invalid_State)
 			}
 			pending^ = pending^[consumed:]
 			if message != nil do return message, {}
 			if consumed == 0 {
-				return nil, handshake_fail(conn, {kind = .Malformed_Message})
+				return nil, handshake_fail(conn, .Malformed_Message)
 			}
 			continue
 		}
-		header, body, read_error := record_read_plaintext(conn.transport, scratch)
-		if read_error.kind != .None {
+		header, body, _, read_error := record_read_plaintext(conn.transport, scratch)
+		if read_error != nil {
 			return nil, tls12_plaintext_fail(conn, read_error)
 		}
 		switch header.content_type {
 		case .Alert:
-			return nil, handshake_fail(conn, {
-				kind = .Server_Flight_Read_Failed,
-				record = {
-					kind = .Peer_Alert,
-					alert_level = body[0],
-					alert_description = body[1],
-				},
-			})
+			conn.peer_alerted = true
+			return nil, handshake_fail(conn, peer_alert_error(body[0], body[1]))
 		case .Handshake:
 			pending^ = body
 		case .Change_Cipher_Spec, .Application_Data, .Invalid:
-			return nil, handshake_fail(conn, {kind = .Unexpected_Handshake_Message, message_type = u8(header.content_type)})
+			return nil, handshake_fail(conn, .Unexpected_Handshake_Message)
 		}
 	}
 }
 
 @(private)
-tls12_plaintext_fail :: proc(conn: ^Conn, err: Record_Read_Error) -> Handshake_Error {
-	kind := Handshake_Record_Read_Error_Kind.Body_Read_Failed
-	if err.kind == .Header_Read_Failed do kind = .Header_Read_Failed
-	if err.kind == .Invalid_Header do kind = .Invalid_Header
-	if err.kind == .Destination_Undersized do kind = .Destination_Undersized
-	return handshake_fail(conn, {
-		kind = .Server_Flight_Read_Failed,
-		transport = err.transport,
-		record = {kind = kind, transport = err.transport, record = err.record, received = err.received},
-	})
+tls12_plaintext_fail :: proc(conn: ^Conn, err: Error) -> Error {
+	// Inside a flight a handshake record without content is a refused header
+	// like any other.
+	if err == .Empty_Handshake {
+		return handshake_fail(conn, .Invalid_Header)
+	}
+	return handshake_fail(conn, err)
 }
 
 @(private)
-tls12_send_plaintext :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8) -> Handshake_Error {
+tls12_send_plaintext :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8) -> Error {
 	if len(body) > 256 {
-		return handshake_fail(conn, {kind = .Invalid_State})
+		return handshake_fail(conn, .Invalid_State)
 	}
 	header := record_header_encode({content_type = content, legacy_version = LEGACY_TLS_1_2, length = u16(len(body))})
 	wire: [5 + 256]u8
@@ -383,92 +387,86 @@ tls12_send_plaintext :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8)
 	copy(wire[RECORD_HEADER_SIZE:], body)
 	_, write_error := transport.write_all(conn.transport, wire[:RECORD_HEADER_SIZE + len(body)])
 	if write_error != nil {
-		return handshake_fail(conn, {kind = .Finished_Write_Failed, transport = write_error})
+		return handshake_fail(conn, write_error)
 	}
 	return {}
 }
 
 @(private)
-tls12_send_encrypted :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8) -> Handshake_Error {
+tls12_send_encrypted :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8) -> Error {
 	wire: [RECORD_HEADER_SIZE + 256]u8
 	written, protection_error := tls12_record_seal(&conn.tls12.send, wire[:], content, body)
-	if protection_error != .None {
-		return handshake_fail(conn, {kind = .Finished_Write_Failed, protection = protection_error})
+	if protection_error != nil {
+		return handshake_fail(conn, .Seal_Failed)
 	}
 	_, write_error := transport.write_all(conn.transport, wire[:written])
 	if write_error != nil {
-		return handshake_fail(conn, {kind = .Finished_Write_Failed, transport = write_error})
+		return handshake_fail(conn, write_error)
 	}
 	return {}
 }
 
 @(private)
-tls12_expect_server_ccs :: proc(conn: ^Conn, scratch: []u8) -> Handshake_Error {
-	header, body, read_error := record_read_plaintext(conn.transport, scratch)
-	if read_error.kind != .None do return tls12_plaintext_fail(conn, read_error)
+tls12_expect_server_ccs :: proc(conn: ^Conn, scratch: []u8) -> Error {
+	header, body, _, read_error := record_read_plaintext(conn.transport, scratch)
+	if read_error != nil do return tls12_plaintext_fail(conn, read_error)
 	if header.content_type == .Alert {
-		return handshake_fail(conn, {
-			kind = .Server_Flight_Read_Failed,
-			record = {kind = .Peer_Alert, alert_level = body[0], alert_description = body[1]},
-		})
+		conn.peer_alerted = true
+		return handshake_fail(conn, peer_alert_error(body[0], body[1]))
 	}
 	if header.content_type != .Change_Cipher_Spec || len(body) != 1 || body[0] != 1 {
-		return handshake_fail(conn, {kind = .Unexpected_Handshake_Message, message_type = u8(header.content_type)})
+		return handshake_fail(conn, .Unexpected_Handshake_Message)
 	}
 	return {}
 }
 
+// received counts the bytes of the record taken from the transport, header
+// included, whether or not the read completed.
 @(private)
-tls12_read_encrypted :: proc(conn: ^Conn) -> (TLS_Content_Type, []u8, Handshake_Error) {
+tls12_read_encrypted :: proc(conn: ^Conn) -> (content: TLS_Content_Type, body: []u8, received: int, error: Error) {
 	wire: [RECORD_HEADER_SIZE + TLS12_MAX_CIPHERTEXT_SIZE]u8
-	header_count, header_error := transport.read_exact(conn.transport, wire[:RECORD_HEADER_SIZE])
+	header_error: transport.Network_Error
+	received, header_error = transport.read_exact(conn.transport, wire[:RECORD_HEADER_SIZE])
 	if header_error != nil {
-		return {}, nil, handshake_fail(conn, {
-			kind = .Server_Flight_Read_Failed,
-			transport = header_error,
-			record = {kind = .Header_Read_Failed, transport = header_error, received = header_count},
-		})
+		return {}, nil, received, handshake_fail(conn, header_error)
 	}
 	cipher_size := int(wire[3]) << 8 | int(wire[4])
 	if cipher_size < TLS12_GCM_OVERHEAD || cipher_size > TLS12_MAX_CIPHERTEXT_SIZE {
-		return {}, nil, handshake_fail(conn, {kind = .Server_Flight_Read_Failed, record = {kind = .Invalid_Header}})
+		return {}, nil, received, handshake_fail(conn, .Invalid_Header)
 	}
 	body_count, body_error := transport.read_exact(conn.transport, wire[RECORD_HEADER_SIZE:][:cipher_size])
+	received += body_count
 	if body_error != nil {
-		return {}, nil, handshake_fail(conn, {
-			kind = .Server_Flight_Read_Failed,
-			transport = body_error,
-			record = {kind = .Body_Read_Failed, transport = body_error, received = body_count},
-		})
+		return {}, nil, received, handshake_fail(conn, body_error)
 	}
 	plain: [MAX_PLAINTEXT_SIZE]u8
-	content, body, protection_error := tls12_record_open(&conn.tls12.receive, plain[:], wire[:RECORD_HEADER_SIZE + cipher_size])
-	if protection_error != .None {
-		return {}, nil, handshake_fail(conn, {kind = .Server_Flight_Read_Failed, protection = protection_error, record = {kind = .Decryption_Failed, protection = protection_error}})
+	opened: []u8
+	protection_error: Error
+	content, opened, protection_error = tls12_record_open(&conn.tls12.receive, plain[:], wire[:RECORD_HEADER_SIZE + cipher_size])
+	if protection_error != nil {
+		return {}, nil, received, handshake_fail(conn, protection_error)
 	}
 	// The returned view must outlive this frame. Finished is at most 16 bytes
 	// and is verified before return; copy it into the connection inbound buffer.
-	if len(body) > len(conn.application.inbound) {
-		return {}, nil, handshake_fail(conn, {kind = .Server_Flight_Oversized})
+	if len(opened) > len(conn.application.inbound) {
+		return {}, nil, received, handshake_fail(conn, .Server_Flight_Oversized)
 	}
-	copy(conn.application.inbound[:], body)
-	return content, conn.application.inbound[:len(body)], {}
+	copy(conn.application.inbound[:], opened)
+	return content, conn.application.inbound[:len(opened)], received, nil
 }
 
 @(private)
-tls12_encrypted_alert :: proc(conn: ^Conn, body: []u8) -> Handshake_Error {
+tls12_encrypted_alert :: proc(conn: ^Conn, body: []u8) -> Error {
 	if len(body) < 2 {
-		return handshake_fail(conn, {kind = .Malformed_Message})
+		return handshake_fail(conn, .Malformed_Message)
 	}
-	return handshake_fail(conn, {
-		kind = .Server_Flight_Read_Failed,
-		record = {kind = .Peer_Alert, alert_level = body[0], alert_description = body[1]},
-	})
+	conn.peer_alerted = true
+	return handshake_fail(conn, peer_alert_error(body[0], body[1]))
 }
 
 @(private)
-tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, IO_Error) {
-	if err := application_ensure(conn); err.kind != .None do return 0, err
+tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, Error) {
+	if err := application_ensure(conn); err != nil do return 0, err
 	if len(dst) == 0 do return 0, {}
 	state := &conn.application
 	if state.inbound_at < state.inbound_size {
@@ -476,10 +474,10 @@ tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, IO_Error) {
 		state.inbound_at += count
 		return count, {}
 	}
-	if state.peer_closed do return 0, {kind = .EOF}
+	if state.peer_closed do return 0, .Close_Notify
 	for _ in 0 ..< MAX_NON_APPLICATION_RECORDS {
-		content, payload, read_error := tls12_application_record_read(conn)
-		if read_error.kind != .None do return 0, application_fail(conn, read_error)
+		content, payload, _, read_error := tls12_application_record_read(conn)
+		if read_error != nil do return 0, application_fail(conn, read_error)
 		switch content {
 		case .Application_Data:
 			if len(payload) == 0 do continue
@@ -488,32 +486,32 @@ tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, IO_Error) {
 			return state.inbound_at, {}
 		case .Alert:
 			if len(payload) != 2 {
-				return 0, application_fail(conn, {kind = .Invalid_Record})
+				return 0, application_fail(conn, .Invalid_Alert_Length)
 			}
 			if payload[1] == 0 {
 				state.peer_closed = true
 				tls12_record_protection_clear(&conn.tls12.receive)
-				return 0, {kind = .EOF}
+				return 0, .Close_Notify
 			}
-			return 0, application_fail(conn, {kind = .Peer_Alert, alert_level = payload[0], alert_description = payload[1]})
+			return 0, application_fail(conn, peer_alert_error(payload[0], payload[1]))
 		case .Handshake:
-			return 0, application_fail(conn, {kind = .Invalid_Post_Handshake})
+			return 0, application_fail(conn, .Invalid_Post_Handshake)
 		case .Change_Cipher_Spec, .Invalid:
-			return 0, application_fail(conn, {kind = .Unexpected_Content_Type})
+			return 0, application_fail(conn, .Unexpected_Content_Type)
 		}
 	}
-	return 0, application_fail(conn, {kind = .No_Progress})
+	return 0, application_fail(conn, io.Error.No_Progress)
 }
 
 @(private)
-tls12_application_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error: IO_Error) {
-	if err := application_ensure(conn); err.kind != .None do return 0, err
+tls12_application_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error: Error) {
+	if err := application_ensure(conn); err != nil do return 0, err
 	for written < len(src) {
 		if conn.tls12.send.sequence >= TLS12_MAX_RECORDS_PER_KEY {
-			return written, application_fail(conn, {kind = .Encryption_Failed, protection = .Key_Usage_Limit})
+			return written, application_fail(conn, .Key_Usage_Limit)
 		}
 		count := min(MAX_PLAINTEXT_SIZE, len(src) - written)
-		if err := tls12_application_record_write(conn, .Application_Data, src[written:][:count]); err.kind != .None {
+		if _, err := tls12_application_record_write(conn, .Application_Data, src[written:][:count]); err != nil {
 			return written, application_fail(conn, err)
 		}
 		written += count
@@ -522,52 +520,56 @@ tls12_application_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error:
 }
 
 @(private)
-tls12_application_close_notify :: proc(conn: ^Conn) -> IO_Error {
+tls12_application_close_notify :: proc(conn: ^Conn) -> Error {
 	alert := [?]u8{1, 0}
-	return tls12_application_record_write(conn, .Alert, alert[:])
+	_, err := tls12_application_record_write(conn, .Alert, alert[:])
+	return err
 }
 
 @(private)
-tls12_application_record_write :: proc(conn: ^Conn, content: TLS_Content_Type, payload: []u8) -> IO_Error {
+tls12_application_record_write :: proc(conn: ^Conn, content: TLS_Content_Type, payload: []u8) -> (written: int, error: Error) {
 	wire: [RECORD_HEADER_SIZE + TLS12_MAX_CIPHERTEXT_SIZE]u8
 	size, protection_error := tls12_record_seal(&conn.tls12.send, wire[:], content, payload)
-	if protection_error != .None {
-		return {kind = .Encryption_Failed, protection = protection_error}
+	if protection_error != nil {
+		return 0, .Seal_Failed
 	}
-	written, transport_error := transport.write_all(conn.transport, wire[:size])
+	transport_error: transport.Network_Error
+	written, transport_error = transport.write_all(conn.transport, wire[:size])
 	if transport_error != nil {
-		return {kind = .Transport_Write_Failed, transport = transport_error, transferred = written}
+		return written, transport_error
 	}
-	return {}
+	return written, nil
 }
 
+// received counts the bytes of the record taken from the transport, header
+// included, whether or not the read completed. A transport error of
+// Peer_Closed is an end of stream without close_notify.
 @(private)
-tls12_application_record_read :: proc(conn: ^Conn) -> (TLS_Content_Type, []u8, IO_Error) {
+tls12_application_record_read :: proc(conn: ^Conn) -> (content: TLS_Content_Type, payload: []u8, received: int, error: Error) {
 	wire: [RECORD_HEADER_SIZE + TLS12_MAX_CIPHERTEXT_SIZE]u8
-	header_count, header_error := transport.read_exact(conn.transport, wire[:RECORD_HEADER_SIZE])
+	header_error: transport.Network_Error
+	received, header_error = transport.read_exact(conn.transport, wire[:RECORD_HEADER_SIZE])
 	if header_error != nil {
-		kind: IO_Error_Kind = .Transport_Read_Failed
-		if header_error == transport.Connection_Error.Peer_Closed do kind = .Unexpected_EOF
-		return {}, nil, {kind = kind, transport = header_error, transferred = header_count}
+		return {}, nil, received, header_error
 	}
 	if wire[1] != 3 || wire[2] != 3 {
-		return {}, nil, {kind = .Invalid_Record, record = .Unexpected_Content_Type}
+		return {}, nil, received, .Unexpected_Content_Type
 	}
 	cipher_size := int(wire[3]) << 8 | int(wire[4])
 	if cipher_size < TLS12_GCM_OVERHEAD || cipher_size > TLS12_MAX_CIPHERTEXT_SIZE {
-		return {}, nil, {kind = .Invalid_Record, record = .Record_Oversized}
+		return {}, nil, received, .Record_Oversized
 	}
 	body_count, body_error := transport.read_exact(conn.transport, wire[RECORD_HEADER_SIZE:][:cipher_size])
+	received += body_count
 	if body_error != nil {
-		kind: IO_Error_Kind = .Transport_Read_Failed
-		if body_error == transport.Connection_Error.Peer_Closed do kind = .Unexpected_EOF
-		return {}, nil, {kind = kind, transport = body_error, transferred = body_count}
+		return {}, nil, received, body_error
 	}
-	content, payload, protection_error := tls12_record_open(&conn.tls12.receive, conn.application.inbound[:], wire[:RECORD_HEADER_SIZE + cipher_size])
-	if protection_error != .None {
-		return {}, nil, {kind = .Decryption_Failed, protection = protection_error}
+	protection_error: Error
+	content, payload, protection_error = tls12_record_open(&conn.tls12.receive, conn.application.inbound[:], wire[:RECORD_HEADER_SIZE + cipher_size])
+	if protection_error != nil {
+		return {}, nil, received, protection_error
 	}
-	return content, payload, {}
+	return content, payload, received, nil
 }
 
 // TLS 1.2 hello codec. The live client offers these suites on the same
@@ -745,7 +747,7 @@ tls12_server_hello_decode :: proc(
 			}
 		case 16:
 			selected, status := alpn_selection_decode(data, offer.alpn_protocols)
-			if status.kind != .None {
+			if status != nil {
 				return {}, .Invalid_ALPN
 			}
 			hello.alpn_selected = selected
@@ -893,7 +895,7 @@ TLS12_Record_Protection :: struct {
 	iv: [4]u8,
 	sequence: u64,
 	initialized: bool,
-	failure: Record_Protection_Error,
+	failure: Error,
 }
 
 @(private)
@@ -921,9 +923,9 @@ tls12_record_seal :: proc(
 	dst: []u8,
 	content_type: TLS_Content_Type,
 	body: []u8,
-) -> (written: int, error: Record_Protection_Error) {
-	if validation_error := tls12_protection_validate(state); validation_error != .None {return 0, validation_error}
-	if validation_error := tls12_content_validate(content_type, len(body)); validation_error != .None {return 0, validation_error}
+) -> (written: int, error: Error) {
+	if validation_error := tls12_protection_validate(state); validation_error != nil {return 0, validation_error}
+	if validation_error := tls12_content_validate(content_type, len(body)); validation_error != nil {return 0, validation_error}
 	wire_size := RECORD_HEADER_SIZE + TLS12_GCM_OVERHEAD + len(body)
 	if len(dst) < wire_size {return 0, .Destination_Undersized}
 	if bytes.alias(dst[:wire_size], body) {return 0, .Overlapping_Buffers}
@@ -937,7 +939,7 @@ tls12_record_seal :: proc(
 	at := RECORD_HEADER_SIZE + TLS12_GCM_EXPLICIT_NONCE_SIZE
 	aes.seal_gcm(&state.ctx, dst[at:][:len(body)], dst[at + len(body):wire_size], nonce[:], aad[:], body)
 	state.sequence += 1
-	return wire_size, .None
+	return wire_size, nil
 }
 
 // Receiver uses the peer's explicit nonce, not an assumed sequence encoding;
@@ -949,17 +951,17 @@ tls12_record_open :: proc(
 	state: ^TLS12_Record_Protection,
 	dst: []u8,
 	wire: []u8,
-) -> (content_type: TLS_Content_Type, body: []u8, error: Record_Protection_Error) {
-	if validation_error := tls12_protection_validate(state); validation_error != .None {return {}, nil, validation_error}
+) -> (content_type: TLS_Content_Type, body: []u8, error: Error) {
+	if validation_error := tls12_protection_validate(state); validation_error != nil {return {}, nil, validation_error}
 	if len(wire) < RECORD_HEADER_SIZE {return {}, nil, tls12_protection_fail(state, .Header_Incomplete)}
-	if wire[1] != 3 || wire[2] != 3 {return {}, nil, tls12_protection_fail(state, .Invalid_Legacy_Version)}
+	if wire[1] != 3 || wire[2] != 3 {return {}, nil, tls12_protection_fail(state, .Invalid_Record_Version)}
 	content_type = TLS_Content_Type(wire[0])
 	cipher_size := int(wire[3]) << 8 | int(wire[4])
-	if cipher_size > TLS12_MAX_CIPHERTEXT_SIZE {return {}, nil, tls12_protection_fail(state, .Record_Oversized)}
+	if cipher_size > TLS12_MAX_CIPHERTEXT_SIZE {return {}, nil, tls12_protection_fail(state, .Ciphertext_Oversized)}
 	if len(wire) != RECORD_HEADER_SIZE + cipher_size {return {}, nil, tls12_protection_fail(state, .Record_Length_Mismatch)}
 	if cipher_size < TLS12_GCM_OVERHEAD {return {}, nil, tls12_protection_fail(state, .Ciphertext_Too_Short)}
 	plain_size := cipher_size - TLS12_GCM_OVERHEAD
-	if validation_error := tls12_content_validate(content_type, plain_size); validation_error != .None {
+	if validation_error := tls12_content_validate(content_type, plain_size); validation_error != nil {
 		return {}, nil, tls12_protection_fail(state, validation_error)
 	}
 	if len(dst) < plain_size {return {}, nil, .Destination_Undersized}
@@ -970,41 +972,41 @@ tls12_record_open :: proc(
 	at := RECORD_HEADER_SIZE + TLS12_GCM_EXPLICIT_NONCE_SIZE
 	if !aes.open_gcm(&state.ctx, dst[:plain_size], nonce[:], aad[:], wire[at:][:plain_size], wire[at + plain_size:]) {
 		crypto.zero_explicit(raw_data(dst), plain_size)
-		return {}, nil, tls12_protection_fail(state, .Authentication_Failed)
+		return {}, nil, tls12_protection_fail(state, .Tag_Mismatch)
 	}
 	state.sequence += 1
-	return content_type, dst[:plain_size], .None
+	return content_type, dst[:plain_size], nil
 }
 
 @(private)
-tls12_protection_validate :: proc(state: ^TLS12_Record_Protection) -> Record_Protection_Error {
+tls12_protection_validate :: proc(state: ^TLS12_Record_Protection) -> Error {
 	if state == nil {return .Invalid_State}
-	if state.failure != .None {return state.failure}
+	if state.failure != nil {return state.failure}
 	if !state.initialized {return .Invalid_State}
 	if state.sequence >= TLS12_MAX_RECORDS_PER_KEY {return .Key_Usage_Limit}
-	return .None
+	return nil
 }
 
 @(private)
-tls12_protection_fail :: proc(state: ^TLS12_Record_Protection, error: Record_Protection_Error) -> Record_Protection_Error {
+tls12_protection_fail :: proc(state: ^TLS12_Record_Protection, error: Error) -> Error {
 	tls12_record_protection_clear(state)
 	state.failure = error
 	return error
 }
 
 @(private)
-tls12_content_validate :: proc(content_type: TLS_Content_Type, size: int) -> Record_Protection_Error {
-	if size > MAX_PLAINTEXT_SIZE {return .Record_Oversized}
+tls12_content_validate :: proc(content_type: TLS_Content_Type, size: int) -> Error {
+	if size > MAX_PLAINTEXT_SIZE {return .Ciphertext_Oversized}
 	#partial switch content_type {
-	case .Application_Data: return .None
+	case .Application_Data: return nil
 	case .Handshake:
-		if size == 0 {return .Empty_Handshake}
-		return .None
+		if size == 0 {return .Empty_Inner_Handshake}
+		return nil
 	case .Alert:
 		// TLS1.2 permits same-type messages to span/coalesce across records.
 		// The driver assembles bounded two-byte alerts; records only forbid0.
-		if size == 0 {return .Invalid_Alert_Length}
-		return .None
+		if size == 0 {return .Invalid_Inner_Alert_Length}
+		return nil
 	}
 	return .Unexpected_Outer_Content_Type
 }
@@ -1142,13 +1144,13 @@ tls12_finished_encode :: proc(
 	master: [48]u8,
 	transcript_hash: [32]u8,
 	server: bool,
-) -> (written: int, error: Finished_Error) {
+) -> (written: int, error: Error) {
 	if len(dst) < TLS12_FINISHED_MESSAGE_SIZE {return 0, .Destination_Undersized}
 	data := tls12_finished_verify_data(master, transcript_hash, server)
 	defer crypto.zero_explicit(&data, size_of(data))
 	dst[0], dst[1], dst[2], dst[3] = u8(Handshake_Type.Finished), 0, 0, TLS12_FINISHED_SIZE
 	copy(dst[4:TLS12_FINISHED_MESSAGE_SIZE], data[:])
-	return TLS12_FINISHED_MESSAGE_SIZE, .None
+	return TLS12_FINISHED_MESSAGE_SIZE, nil
 }
 
 @(private)
@@ -1157,16 +1159,16 @@ tls12_finished_verify :: proc(
 	master: [48]u8,
 	transcript_hash: [32]u8,
 	server: bool,
-) -> Finished_Error {
-	if len(message) != TLS12_FINISHED_MESSAGE_SIZE {return .Invalid_Length}
-	if message[0] != u8(Handshake_Type.Finished) {return .Unexpected_Handshake_Type}
+) -> Error {
+	if len(message) != TLS12_FINISHED_MESSAGE_SIZE {return .Invalid_Finished_Length}
+	if message[0] != u8(Handshake_Type.Finished) {return .Not_A_Finished}
 	if message[1] != 0 || message[2] != 0 || message[3] != TLS12_FINISHED_SIZE {
-		return .Invalid_Length
+		return .Invalid_Finished_Length
 	}
 	expected := tls12_finished_verify_data(master, transcript_hash, server)
 	defer crypto.zero_explicit(&expected, size_of(expected))
 	if crypto.compare_constant_time(message[4:], expected[:]) != 1 {return .Verification_Failed}
-	return .None
+	return nil
 }
 
 @(private)
@@ -1175,28 +1177,6 @@ TLS12_MAX_SIGNATURE_SIZE :: rsa.MODULUS_MAX_SIZE / 8
 TLS12_MAX_SERVER_KEY_EXCHANGE_SIZE :: 4 + 4 + 65 + 4 + TLS12_MAX_SIGNATURE_SIZE
 @(private)
 TLS12_SERVER_KEY_EXCHANGE_TYPE :: u8(12)
-
-@(private)
-TLS12_Authentication_Error_Kind :: enum {
-	None,
-	Truncated,
-	Length_Mismatch,
-	Unexpected_Message,
-	Message_Oversized,
-	Unsupported_Curve,
-	Unoffered_Curve,
-	Invalid_Point,
-	Unsupported_Signature,
-	Unoffered_Signature,
-	Invalid_Certificates,
-	Cipher_Key_Mismatch,
-	Invalid_Signature,
-}
-@(private)
-TLS12_Authentication_Error :: struct {
-	kind: TLS12_Authentication_Error_Kind,
-	authentication: Authentication_Error,
-}
 
 // Borrowed immutable views into one complete ServerKeyExchange message.
 // parse alone establishes NO authentication. Never mutate any backing until
@@ -1219,26 +1199,26 @@ TLS12_Server_Key_Exchange :: struct {
 tls12_server_certificates_parse :: proc(
 	message: []u8,
 	allocator := context.allocator,
-) -> (Server_Certificates, Authentication_Error) {
+) -> (Server_Certificates, Error) {
 	certs: Server_Certificates;
 	success := false
 	defer if !success {server_certificates_destroy(&certs, allocator)}
-	if len(message) > MAX_CERTIFICATE_MESSAGE_SIZE {return {}, {kind = .Message_Oversized}}
-	if len(message) < 7 {return {}, {kind = .Truncated}}
-	if message[0] != u8(Handshake_Type.Certificate) {return {}, {kind = .Unexpected_Handshake_Type}}
+	if len(message) > MAX_CERTIFICATE_MESSAGE_SIZE {return {}, .Message_Oversized}
+	if len(message) < 7 {return {}, .Truncated}
+	if message[0] != u8(Handshake_Type.Certificate) {return {}, .Unexpected_Handshake_Type}
 	if handshake_body_size(message) + 4 != len(message) || authentication_u24(message, 4) != len(message)-7 {
-		return {}, {kind = .Length_Mismatch}
+		return {}, .Length_Mismatch
 	}
-	if len(message) == 7 {return {}, {kind = .Empty_Certificate_List}}
+	if len(message) == 7 {return {}, .Empty_Certificate_List}
 	at := 7
 	for at < len(message) {
-		if certs.count == MAX_SERVER_CERTIFICATES {return {}, {kind = .Too_Many_Certificates}}
-		if len(message)-at < 3 {return {}, {kind = .Truncated}}
+		if certs.count == MAX_SERVER_CERTIFICATES {return {}, .Too_Many_Certificates}
+		if len(message)-at < 3 {return {}, .Truncated}
 		size := authentication_u24(message, at); at += 3
-		if size == 0 {return {}, {kind = .Invalid_Certificate}}
-		if size > len(message)-at {return {}, {kind = .Truncated}}
+		if size == 0 {return {}, .Empty_Certificate}
+		if size > len(message)-at {return {}, .Truncated}
 		cert, parsed := x509.parse(message[at:at+size], allocator)
-		if parsed != .None {return {}, {kind = .Invalid_Certificate, x509 = parsed}}
+		if parsed != .None {return {}, parsed}
 		certs.chain[certs.count] = cert; certs.count += 1; at += size
 	}
 	success = true
@@ -1255,42 +1235,42 @@ tls12_server_key_exchange_parse :: proc(
 	message: []u8,
 	offered_groups: []Named_Group,
 	offered_schemes: []Signature_Scheme,
-) -> (view: TLS12_Server_Key_Exchange, error: TLS12_Authentication_Error) {
-	if len(message) > TLS12_MAX_SERVER_KEY_EXCHANGE_SIZE {return {}, {kind = .Message_Oversized}}
-	if len(message) < 8 {return {}, {kind = .Truncated}}
-	if message[0] != TLS12_SERVER_KEY_EXCHANGE_TYPE {return {}, {kind = .Unexpected_Message}}
-	if handshake_body_size(message)+4 != len(message) {return {}, {kind = .Length_Mismatch}}
-	if message[4] != 3 {return {}, {kind = .Unsupported_Curve}}
+) -> (view: TLS12_Server_Key_Exchange, error: Error) {
+	if len(message) > TLS12_MAX_SERVER_KEY_EXCHANGE_SIZE {return {}, .Message_Oversized}
+	if len(message) < 8 {return {}, .Truncated}
+	if message[0] != TLS12_SERVER_KEY_EXCHANGE_TYPE {return {}, .Unexpected_Handshake_Type}
+	if handshake_body_size(message)+4 != len(message) {return {}, .Length_Mismatch}
+	if message[4] != 3 {return {}, .Unsupported_Curve}
 	view.group = Named_Group(authentication_u16(message, 5))
 	size := int(message[7])
 	curve: ecdh.Curve
 	#partial switch view.group {
 	case .X25519:
-		if size != 32 {return {}, {kind = .Invalid_Point}}
+		if size != 32 {return {}, .Invalid_Point}
 		curve = .X25519
 	case .Secp256r1:
-		if size != 65 {return {}, {kind = .Invalid_Point}}
+		if size != 65 {return {}, .Invalid_Point}
 		curve = .SECP256R1
 	case:
-		return {}, {kind = .Unsupported_Curve}
+		return {}, .Unsupported_Curve
 	}
-	if !tls12_group_offered(offered_groups, view.group) {return {}, {kind = .Unoffered_Curve}}
-	if len(message)-8 < size+4 {return {}, {kind = .Truncated}}
+	if !tls12_group_offered(offered_groups, view.group) {return {}, .Unoffered_Curve}
+	if len(message)-8 < size+4 {return {}, .Truncated}
 	view.public_key = message[8:8+size]
 	point: ecdh.Public_Key
 	defer ecdh.public_key_clear(&point)
-	if !ecdh.public_key_set_bytes(&point, curve, view.public_key) {return {}, {kind = .Invalid_Point}}
+	if !ecdh.public_key_set_bytes(&point, curve, view.public_key) {return {}, .Invalid_Point}
 	at := 8+size
 	view.parameters = message[4:at]
 	view.scheme = Signature_Scheme(authentication_u16(message, at)); at += 2
 	#partial switch view.scheme {
 	case .Rsa_Pkcs1_Sha256, .Rsa_Pss_Rsae_Sha256, .Ecdsa_Secp256r1_Sha256:
-	case: return {}, {kind = .Unsupported_Signature}
+	case: return {}, .Unsupported_Signature
 	}
-	if !tls12_scheme_offered(offered_schemes, view.scheme) {return {}, {kind = .Unoffered_Signature}}
+	if !tls12_scheme_offered(offered_schemes, view.scheme) {return {}, .Unoffered_Signature}
 	signature_size := int(authentication_u16(message, at)); at += 2
 	if signature_size < 1 || signature_size > TLS12_MAX_SIGNATURE_SIZE || signature_size != len(message)-at {
-		return {}, {kind = .Length_Mismatch}
+		return {}, .Length_Mismatch
 	}
 	view.signature = message[at:]
 	return view, {}
@@ -1309,30 +1289,30 @@ tls12_verify_server_key_exchange :: proc(
 	cipher_suite: u16,
 	offered_groups: []Named_Group,
 	offered_schemes: []Signature_Scheme,
-) -> (TLS12_Server_Key_Exchange, TLS12_Authentication_Error) {
+) -> (TLS12_Server_Key_Exchange, Error) {
 	view, parsed := tls12_server_key_exchange_parse(message, offered_groups, offered_schemes)
-	if parsed.kind != .None {return {}, parsed}
+	if parsed != nil {return {}, parsed}
 	if certs == nil || certs.count < 1 || certs.count > MAX_SERVER_CERTIFICATES {
-		return {}, {kind = .Invalid_Certificates}
+		return {}, .Invalid_Certificates
 	}
 	leaf := &certs.chain[0]
 	if leaf.has_key_usage && .Digital_Signature not_in leaf.key_usage {
-		return {}, {kind = .Invalid_Certificates, authentication = {kind = .Invalid_Certificate_Usage}}
+		return {}, .Invalid_Certificate_Usage
 	}
 	if cipher_suite == TLS12_ECDHE_RSA_AES128_GCM_SHA256 {
 		if leaf.public_key_algorithm != .RSA || (view.scheme != .Rsa_Pkcs1_Sha256 && view.scheme != .Rsa_Pss_Rsae_Sha256) {
-			return {}, {kind = .Cipher_Key_Mismatch}
+			return {}, .Cipher_Key_Mismatch
 		}
 		// RFC9325 section4.5 requires at least2048 RSA bits for authentication.
 		modulus := bytes.trim_left(leaf.rsa_n, []u8{0})
 		if len(modulus) < 256 || len(modulus) > TLS12_MAX_SIGNATURE_SIZE || (len(modulus) == 256 && modulus[0] < 0x80) {
-			return {}, {kind = .Invalid_Certificates, authentication = {kind = .Invalid_Public_Key}}
+			return {}, .Invalid_Public_Key
 		}
 	} else if cipher_suite == TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 {
 		if leaf.public_key_algorithm != .ECDSA_P256 || view.scheme != .Ecdsa_Secp256r1_Sha256 {
-			return {}, {kind = .Cipher_Key_Mismatch}
+			return {}, .Cipher_Key_Mismatch
 		}
-	} else {return {}, {kind = .Cipher_Key_Mismatch}}
+	} else {return {}, .Cipher_Key_Mismatch}
 	signed: [64 + 4 + 65]u8
 	for value, i in client_random {signed[i] = value}
 	for value, i in server_random {signed[32+i] = value}
@@ -1343,15 +1323,15 @@ tls12_verify_server_key_exchange :: proc(
 		key: rsa.Public_Key
 		defer rsa.public_key_clear(&key)
 		if !rsa.public_key_set_bytes(&key, leaf.rsa_n, leaf.rsa_e) {
-			return {}, {kind = .Invalid_Certificates, authentication = {kind = .Invalid_Public_Key}}
+			return {}, .Invalid_Public_Key
 		}
 		valid = rsa.verify_pkcs1(&key, .SHA256, message_to_verify, view.signature)
 	} else {
 		verified, cause := authentication_signature_check(leaf, view.scheme, message_to_verify, view.signature)
-		if cause.kind != .None {return {}, {kind = .Invalid_Signature, authentication = cause}}
+		if cause != nil {return {}, cause}
 		valid = verified
 	}
-	if !valid {return {}, {kind = .Invalid_Signature, authentication = {kind = .Invalid_Signature, x509 = .Signature_Invalid}}}
+	if !valid {return {}, .Invalid_Signature}
 	return view, {}
 }
 
@@ -1370,9 +1350,9 @@ tls12_authenticate_server_key_exchange :: proc(
 	offered_schemes: []Signature_Scheme,
 	now: time.Time,
 	allocator := context.allocator,
-) -> (TLS12_Server_Key_Exchange, TLS12_Authentication_Error) {
-	if cause := engine_verify_server_certificates(certs, config.server_name, config.root_cas, now, allocator); cause.kind != .None {
-		return {}, {kind = .Invalid_Certificates, authentication = cause}
+) -> (TLS12_Server_Key_Exchange, Error) {
+	if cause := engine_verify_server_certificates(certs, config.server_name, config.root_cas, now, allocator); cause != nil {
+		return {}, cause
 	}
 	return tls12_verify_server_key_exchange(certs, message, client_random, server_random, cipher_suite, offered_groups, offered_schemes)
 }

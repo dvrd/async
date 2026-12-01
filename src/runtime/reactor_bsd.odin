@@ -7,6 +7,8 @@ import kq "core:sys/kqueue"
 import "core:sys/posix"
 import "core:time"
 
+_Platform_Error :: posix.Errno
+
 when ODIN_OS == .Darwin {
 	KEvent64 :: struct {
 		ident:  u64,
@@ -71,7 +73,7 @@ reactor_kevent :: proc(
 					return 0, {}
 				}
 
-				return 0, {kind = .System_Error, system_code = i32(err)}
+				return 0, Platform_Error(i32(err))
 			}
 
 			for &event, i in events[:n] {
@@ -97,7 +99,7 @@ reactor_kevent :: proc(
 			}
 
 			if err != nil {
-				return 0, {kind = .System_Error, system_code = i32(err)}
+				return 0, Platform_Error(i32(err))
 			}
 			return int(n), {}
 		}
@@ -107,11 +109,11 @@ reactor_kevent :: proc(
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	fd, err := kq.kqueue()
 	if err != nil {
-		return {kind = .System_Error, system_code = i32(err)}
+		return Platform_Error(i32(err))
 	}
 	r.kernel = i32(fd)
 	// A kqueue is not inherited across fork, but it survives an exec.
-	if error := set_close_on_exec(net.TCP_Socket(fd)); error.kind != .None {
+	if error := set_close_on_exec(net.TCP_Socket(fd)); error != nil {
 		return error
 	}
 	change := [1]kq.KEvent{{ident = 0, filter = .User, flags = {.Add, .Clear}}}
@@ -164,7 +166,7 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 	}
 
 	n, err := reactor_kevent(r, nil, events[:], ptr)
-	if err.kind != .None {
+	if err != nil {
 		return 0, err
 	}
 	count := 0
@@ -174,7 +176,7 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 			continue
 		}
 		if .Error in event.flags {
-			return 0, {kind = .System_Error, system_code = i32(event.data)}
+			return 0, Platform_Error(i32(event.data))
 		}
 		directions: Directions
 		if event.filter == .Read {

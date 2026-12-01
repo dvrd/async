@@ -1,0 +1,3024 @@
+// QUIC v1 connection. Recovery, flow control, congestion and anti-amplification
+// are the recovery model (recovery_model.odin). The connection owns UDP, packet
+// protection and stream bytes. 0-RTT stays refused unless a caller opts in elsewhere. This connection
+// does not enable it. There is no replay policy on this path.
+//
+// Not implemented here: version negotiation (unknown versions and Version
+// Negotiation packets are discarded), Retry, preferred address, coalesced
+// packets, multipath, and
+// more streams open at once than the bounded stream table holds. STREAM
+// bytes and FIN/RESET are retained until acknowledged and retransmitted on loss.
+// Receive fragments are buffered inside a sliding window; consumed bytes return
+// MAX_DATA/MAX_STREAM_DATA credit. CRYPTO retries remain handshake-driver owned.
+// Anti-amplification stays on until a Handshake packet is accepted. A UDP send
+// is not a peer acknowledgment.
+// Two connections on the simulated link (tests/support/quic_sim) are not an
+// independent peer. Linux is not run
+// from this tree.
+//
+// Do not copy a Connection after connection_init. The recovery model borrows its
+// packet tables.
+// Caller-owned datagram buffers are borrowed only for the call that uses them.
+
+package quic
+
+import "core:bytes"
+import "core:crypto"
+import "core:crypto/x509"
+import "core:net"
+import "core:time"
+import "shared:async/tls"
+
+CONNECTION_STREAMS :: 32
+
+// Default per-stream window. Stream_Windows raises it for one connection.
+CONNECTION_STREAM_BYTES :: 256
+CONNECTION_PACKETS :: 64
+CONNECTION_CRYPTO_BYTES :: 2048
+CONNECTION_MAX_DATAGRAM :: K_MAX_DATAGRAM
+CID_CAP :: 20
+
+Connection_Error :: enum {
+	None,
+	Invalid,
+	Capacity,
+	Flow_Control,
+	Congestion,
+	Anti_Amplification,
+	Closed,
+	Protocol,
+	Cancelled,
+	Failed,
+	Handshake,
+	Allocation,
+	Not_Ready,
+	Truncated,
+	Pending,
+	Partial,
+	Discarded,
+	Stateless_Reset,
+	Unsupported,
+	// The caller opened one of its own streams out of order. Streams of one
+	// kind (the low two bits of the ID) must be opened lowest ID first, each
+	// exactly four above the last. The stream was not opened.
+	Stream_Order,
+}
+
+Connection_Phase :: enum {
+	Handshake,
+	Established,
+	Draining,
+	Closed,
+	Failed,
+}
+
+Connection_Material :: struct {
+	shared:                                            [32]u8,
+	client_hello, server_hello, server_flight, params: []u8,
+	server_name:                                       string,
+	roots:                                             []^x509.Certificate,
+	now:                                               time.Time,
+}
+
+Connection_Config :: struct {
+	role:                Role,
+	local_cid, peer_cid: []u8,
+	material:            Connection_Material,
+	limits:              Recovery_Limits,
+	windows:             Stream_Windows,
+	// See Adopt_Config.
+	raise_stream_limits: bool,
+	max_datagram:        int,
+	// Pad 1-RTT packets to max_datagram. Handshake packets stay natural size,
+	// except Initial datagrams, which stay at the 1200-byte floor.
+	full_size:           bool,
+}
+
+Connection_Timer :: struct {
+	idle:  bool,
+	armed: bool,
+	at:    i64,
+	kind:  Recovery_Timer_Kind,
+	space: Space,
+}
+
+Buf :: struct {
+	used:                                                           bool,
+	id:                                                             u64,
+	n:                                                              int,
+	// Bytes accepted by the recovery model. A freed stream reports offset 0; this does not.
+	sent:                                                           int,
+	fin:                                                            bool,
+	fin_sent:                                                       bool,
+	reset:                                                          bool,
+	reset_sent:                                                     bool,
+	recv_n:                                                         int,
+	recv_fin:                                                       bool,
+	recv_reset:                                                     bool,
+	reset_final:                                                    u64,
+	reset_error, recv_reset_error, received_stop_error, stop_error: u64,
+	want_stop, stop_sent, stop_retry, stop_acked:                   bool,
+	stop:                                                           bool,
+	send_base:                                                      u64,
+	// Ring positions of the blocks that hold send_base and recv_base.
+	send_head, recv_head:                                           int,
+	// Some retained byte may be marked for retransmission.
+	retry_pending:                                                  bool,
+	// Received bytes held at or above recv_base, in order or not.
+	recv_held:                                                      int,
+	fin_acked, fin_retry, reset_retry:                              bool,
+	reset_acked:                                                    bool,
+	recv_base, recv_final:                                          u64,
+	send_limit:                                                     u64,
+	recv_credit:                                                    u64,
+	credit_dirty:                                                   bool,
+	// The application has been handed the end of the receive side.
+	fin_read, reset_read:                                           bool,
+}
+
+Connection :: struct {
+	idle:                                        Idle_State,
+	idle_expired:                                bool,
+	idle_expiry_pto:                             i64,
+	output_eliciting:                            bool,
+	migration:                                   Migration,
+	post_handshake:                              Post_Handshake_State,
+	stateless_reset:                             bool,
+	early_state:                                 Early_State,
+	ecn:                                         ECN_Transport,
+	initialized:                                 bool,
+	role:                                        Role,
+	phase:                                       Connection_Phase,
+	reason:                                      string,
+	full_size:                                   bool,
+	max_datagram:                                int,
+	material:                                    Connection_Material,
+	shared:                                      [32]u8,
+	hs:                                          Handshake,
+	model:                                       Recovery,
+	initial_pkts:                                [CONNECTION_PACKETS]Recovery_Packet,
+	handshake_pkts:                              [CONNECTION_PACKETS]Recovery_Packet,
+	app_pkts:                                    [CONNECTION_PACKETS]Recovery_Packet,
+	model_streams:                               [CONNECTION_STREAMS]Recovery_Stream,
+	crypto_mem:                                  [3][CONNECTION_CRYPTO_BYTES]u8,
+	streams:                                     Stream_Pool,
+	stream_mem:                                  [INLINE_BLOCKS * INLINE_STRIDE]u8,
+	stream_table:                                [INLINE_BLOCKS]u32,
+	bufs:                                        [CONNECTION_STREAMS]Buf,
+	local_cid, peer_cid:                         [CID_CAP]u8,
+	local_cid_len:                               int,
+	peer_cid_len:                                int,
+	expected_finished:                           [tls.FINISHED_MESSAGE_SIZE]u8,
+	ch_off, sh_off:                              int,
+	flight_off, fin_off:                         int,
+	server_keys:                                 bool,
+	accepted:                                    bool,
+	authed:                                      bool,
+	finished_marked:                             bool,
+	got_handshake:                               bool,
+	got_finished:                                bool,
+	seen_done:                                   bool,
+	done_sent:                                   bool,
+	noted_send:                                  bool,
+	noted_recv:                                  bool,
+	want_close:                                  bool,
+	close_application:                           bool,
+	close_error:                                 u64,
+	close_sent:                                  bool,
+	// The peer's authenticated CONNECTION_CLOSE. Stream bytes already buffered
+	// stay readable after it (read).
+	peer_closed:                                 bool,
+	peer_close_application:                      bool,
+	peer_close_error:                            u64,
+	// The transport error code a failed connection reports in its one
+	// CONNECTION_CLOSE, and whether that close still has to go out.
+	fail_code:                                   u64,
+	fail_close_pending:                          bool,
+	cancelled:                                   bool,
+	force_probe:                                 bool,
+	draining_until:                              i64,
+	pings:                                       int,
+	update_from:                                 u64,
+	await_update:                                bool,
+	// The peer moved to a key phase our send keys must still follow.
+	follow_peer_update:                          bool,
+	udp_hold:                                    [CONNECTION_MAX_DATAGRAM]u8,
+	udp_hold_len:                                int,
+	udp_hold_eliciting:                          bool,
+	udp_hold_peer:                               net.Endpoint,
+	udp_hold_ecn:                                net.ECN_Codepoint,
+	tx:                                          [CONNECTION_PACKETS]Tx_Packet,
+	path_response_pending:                       bool,
+	path_response_token:                         [8]u8,
+	directional_limits:                          bool,
+	peer_bidi_local, peer_bidi_remote, peer_uni: u64,
+	peer_bidi_streams, peer_uni_streams:         u64,
+	// Streams opened so far of each kind (ID & 3). An ID below this mark with
+	// no record is a closed stream whose record was released.
+	opened:                                      [4]u64,
+	// MAX_DATA must be sent although no stream record carries the credit.
+	max_data_dirty:                              bool,
+	// Streams the peer may open, bidirectional then unidirectional, as last
+	// advertised; and whether MAX_STREAMS for each must be sent.
+	raise_stream_limits:                         bool,
+	recv_streams:                                [2]u64,
+	max_streams_dirty:                           [2]bool,
+}
+
+connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> Connection_Error {
+	if c == nil || c.initialized {
+		return .Invalid
+	}
+	c^ = {}
+	if cfg.role != .Client && cfg.role != .Server {
+		return .Invalid
+	}
+	if len(cfg.local_cid) > CID_CAP || len(cfg.peer_cid) > CID_CAP {
+		return .Invalid
+	}
+	max_datagram := cfg.max_datagram
+	if max_datagram == 0 {
+		max_datagram = K_MIN_INITIAL_DATAGRAM
+	}
+	if max_datagram < K_MIN_INITIAL_DATAGRAM || max_datagram > CONNECTION_MAX_DATAGRAM {
+		return .Invalid
+	}
+	if len(cfg.material.client_hello) == 0 ||
+	   len(cfg.material.server_hello) == 0 ||
+	   len(cfg.material.server_flight) == 0 {
+		return .Invalid
+	}
+	if len(cfg.material.client_hello) > CONNECTION_CRYPTO_BYTES ||
+	   len(cfg.material.server_hello) > CONNECTION_CRYPTO_BYTES ||
+	   len(cfg.material.server_flight) > CONNECTION_CRYPTO_BYTES {
+		return .Capacity
+	}
+	c.role = cfg.role
+	c.phase = .Handshake
+	c.full_size = cfg.full_size
+	c.max_datagram = max_datagram
+	c.material = cfg.material
+	c.shared = cfg.material.shared
+	c.local_cid_len = len(cfg.local_cid)
+	c.peer_cid_len = len(cfg.peer_cid)
+	copy(c.local_cid[:], cfg.local_cid)
+	copy(c.peer_cid[:], cfg.peer_cid)
+	if handshake_init(
+		   &c.hs,
+		   cfg.role,
+		   []string{"h3"},
+		   c.crypto_mem[0][:],
+		   c.crypto_mem[1][:],
+		   c.crypto_mem[2][:],
+	   ) !=
+	   .None {
+		c.reason = "handshake init"
+		return .Handshake
+	}
+	// Initial secrets are derived from the client's original Destination CID.
+	original := cfg.peer_cid if cfg.role == .Client else cfg.local_cid
+	if _, se := handshake_install_initial(&c.hs, original); se != .None {
+		handshake_fail(&c.hs)
+		c.reason = "initial keys"
+		return .Handshake
+	}
+	hrole := Recovery_Role.Client if cfg.role == .Client else Recovery_Role.Server
+	if err := recovery_init(
+		&c.model,
+		hrole,
+		cfg.local_cid,
+		cfg.peer_cid,
+		c.initial_pkts[:],
+		c.handshake_pkts[:],
+		c.app_pkts[:],
+		c.model_streams[:],
+		max_datagram,
+	); err != .None {
+		handshake_fail(&c.hs)
+		c.reason = "harness init"
+		return map_recovery(err)
+	}
+	if err := recovery_configure(&c.model, cfg.limits); err != .None {
+		recovery_destroy(&c.model)
+		handshake_fail(&c.hs)
+		c.reason = "limits"
+		return map_recovery(err)
+	}
+	if err := pool_setup(c, cfg.windows, cfg.limits.recv_max_data); err != .None {
+		recovery_destroy(&c.model)
+		handshake_fail(&c.hs)
+		c.reason = "stream windows"
+		return err
+	}
+	c.raise_stream_limits = cfg.raise_stream_limits
+	c.recv_streams = cfg.limits.recv_max_streams
+	c.initialized = true
+	return .None
+}
+
+connection_destroy :: proc(c: ^Connection) {
+	if c == nil {
+		return
+	}
+	migration_release_secrets(c)
+	post_handshake_clear(c)
+	if c.initialized {
+		recovery_destroy(&c.model)
+	}
+	handshake_fail(&c.hs)
+	crypto.zero_explicit(&c.shared, size_of(c.shared))
+	crypto.zero_explicit(&c.expected_finished, size_of(c.expected_finished))
+	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
+	pool_release(c)
+	c^ = {}
+}
+
+established :: proc(c: ^Connection) -> bool {
+	return c != nil && c.initialized && c.phase == .Established && !early(c)
+}
+
+connection_stats :: proc(c: ^Connection) -> Recovery_Stats {
+	if c == nil || !c.initialized {
+		return {}
+	}
+	return recovery_stats(&c.model)
+}
+
+connection_pending_ack :: proc(c: ^Connection, space: Space) -> (u64, u64, bool) {
+	if c == nil || !c.initialized {
+		return 0, 0, false
+	}
+	return recovery_pending_ack(&c.model, space)
+}
+
+when ODIN_TEST {
+	connection_inject_allocation_failure :: proc(c: ^Connection, count: int) -> Connection_Error {
+		if c == nil || !c.initialized {
+			return .Invalid
+		}
+		return map_recovery(recovery_inject_allocation_failure(&c.model, count))
+	}
+}
+
+refuse_zero_rtt :: proc(c: ^Connection) -> Connection_Error {
+	if c == nil || !c.initialized {
+		return .Invalid
+	}
+	if handshake_install_zero_rtt(&c.hs, nil) != .Zero_RTT_Disabled {
+		return .Handshake
+	}
+	return .None
+}
+
+update_keys :: proc(c: ^Connection) -> Connection_Error {
+	if c == nil || !c.initialized || c.phase != .Established {
+		return .Not_Ready
+	}
+	if handshake_advance_one_rtt(&c.hs) != .None {
+		return .Handshake
+	}
+	c.update_from = c.model.spaces[int(Space.Application)].next_send
+	c.await_update = true
+	return .None
+}
+
+queue_ping :: proc(c: ^Connection) -> Connection_Error {
+	if c == nil || !c.initialized || c.cancelled {
+		return .Invalid
+	}
+	if c.phase != .Established {
+		return .Not_Ready
+	}
+	if c.pings == max(int) {
+		return .Capacity
+	}
+	c.pings += 1
+	return .None
+}
+
+write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connection_Error) {
+	if e := usable(c); e != .None {
+		return 0, e
+	}
+	if !send_direction(c, id) {
+		return 0, .Protocol
+	}
+	fresh := find_buf(c, id) == nil
+	limit, count := send_limits(c, id)
+	// Refused by the peer's stream limit, a new stream is not opened at all.
+	if fresh && id % 2 == u64(c.role) && id >> 2 >= count {
+		if id >> 2 > c.opened[id & 3] {
+			return 0, .Stream_Order
+		}
+		return 0, .Flow_Control
+	}
+	buf, e := open_local(c, id)
+	if e != .None {
+		return 0, e
+	}
+	if buf.reset || buf.fin || buf.stop {
+		return 0, .Protocol
+	}
+	compact_send(c, buf)
+	end := buf.send_base + u64(buf.n)
+	if len(data) > c.streams.window[.Send] - buf.n ||
+	   win_missing(c, buf, .Send, end, end + u64(len(data))) > pool_room(c, .Send) {
+		if fresh {
+			unopen(c, buf)
+		}
+		return 0, .Capacity
+	}
+	if buf.send_limit > limit {
+		limit = buf.send_limit
+	}
+	if e := recovery_stream_send_admit(&c.model, id, len(data), fin, limit, count); e != .None {
+		// A stream that only waits for flow-control credit stays open, so the
+		// caller's next stream of this kind is still in order.
+		if fresh && e != .Flow_Control {
+			unopen(c, buf)
+		}
+		return 0, map_recovery(e)
+	}
+	buf.send_limit = limit
+	if !win_reserve(c, buf, .Send, end, end + u64(len(data))) {
+		fail(c, "stream send pool", 0x1)
+		return 0, .Failed
+	}
+	win_write(c, buf, .Send, end, data)
+	buf.n += len(data)
+	if fin {
+		buf.fin = true
+	}
+	return len(data), .None
+}
+
+read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error) {
+	if c == nil || !c.initialized {
+		return 0, false, .Invalid
+	}
+	if c.cancelled {
+		return 0, false, .Cancelled
+	}
+	if c.phase == .Failed {
+		return 0, false, .Failed
+	}
+	buf := find_buf(c, id)
+	if buf == nil {
+		return 0, false, .None
+	}
+	if buf.recv_reset {
+		buf.reset_read = true
+		reap(c)
+		return 0, false, .Protocol
+	}
+	n := min(buf.recv_n, len(dst))
+	if n > 0 {
+		// A close drops the recovery model's stream slot. The bytes were admitted
+		// before that, and no window update will be sent, so the read stands.
+		released := true
+		if e := recovery_stream_receive_release(&c.model, id, n); e != .None {
+			if !c.model.closed && c.phase != .Draining && c.phase != .Closed {
+				return 0, false, map_recovery(e)
+			}
+			released = false
+		}
+		win_read(c, buf, .Recv, buf.recv_base, dst[:n])
+		// The bytes after a contiguous prefix stay contiguous.
+		buf.recv_n -= n
+		buf.recv_held -= n
+		if buf.recv_held <= 0 {
+			win_clear(c, buf, .Recv)
+		} else {
+			win_advance(c, buf, .Recv, buf.recv_base + u64(n))
+		}
+		buf.recv_base += u64(n)
+		if released {
+			buf.recv_credit += u64(n)
+			buf.credit_dirty = true
+		}
+	}
+	fin := buf.recv_fin && buf.recv_base == buf.recv_final && buf.recv_n == 0
+	if fin {
+		buf.fin_read = true
+		reap(c)
+	}
+	return n, fin, .None
+}
+
+// The peer's CONNECTION_CLOSE, once one was authenticated. code is the
+// transport error, or the application error when application is set.
+peer_close :: proc(c: ^Connection) -> (code: u64, application, closed: bool) {
+	if c == nil || !c.initialized || !c.peer_closed {
+		return 0, false, false
+	}
+	return c.peer_close_error, c.peer_close_application, true
+}
+
+// id still has bytes, a fin or a reset that read has not returned.
+recv_pending :: proc(c: ^Connection, id: u64) -> bool {
+	if c == nil || !c.initialized {
+		return false
+	}
+	buf := find_buf(c, id)
+	if buf == nil {
+		return false
+	}
+	return buf.recv_n > 0 || buf.recv_fin && !buf.fin_read || buf.recv_reset && !buf.reset_read
+}
+
+reset_stream :: proc(c: ^Connection, id: u64) -> Connection_Error {return reset_stream_with_error(c, id, 0)}
+
+reset_stream_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Error {
+	if code >= u64(1) << 62 {
+		return .Invalid
+	}
+	if e := usable(c); e != .None {
+		return e
+	}
+	// A stream that already closed has nothing left to reset.
+	if stream_closed(c, id) {
+		return .None
+	}
+	buf, err := open_local(c, id)
+	if err != .None {
+		return err
+	}
+	if buf.fin_sent || buf.reset {
+		return .Protocol
+	}
+	buf.reset = true
+	buf.reset_error = code
+	buf.reset_final = buf.send_base + u64(buf.n)
+	_ = recovery_stream_send_reset(&c.model, id, buf.reset_final)
+	return .None
+}
+
+close :: proc(c: ^Connection) -> Connection_Error {
+	if c == nil || !c.initialized {
+		return .Invalid
+	}
+	if c.cancelled || c.phase == .Failed {
+		return .Failed if c.phase == .Failed else .Cancelled
+	}
+	if c.phase == .Closed || c.phase == .Draining {
+		return .Closed
+	}
+	c.want_close = true
+	return .None
+}
+
+cancel :: proc(c: ^Connection) {
+	if c == nil || !c.initialized {
+		return
+	}
+	migration_release_secrets(c)
+	post_handshake_clear(c)
+	c.cancelled = true
+	c.phase = .Closed
+	c.model.closed = true
+	c.udp_hold_len = 0
+	handshake_fail(&c.hs)
+	crypto.zero_explicit(&c.shared, size_of(c.shared))
+	for &buf in c.bufs {
+		buf = {}
+	}
+	pool_reset(c)
+}
+
+connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
+	if c == nil || !c.initialized || c.cancelled || c.phase == .Closed || c.phase == .Failed {
+		return {}
+	}
+	if c.phase == .Draining {
+		return {armed = now < c.draining_until, at = c.draining_until}
+	}
+	if idle_tick(c, now) {
+		return {}
+	}
+	got := recovery_loss_detection_timer(&c.model, now, application_pto_confirmed(c))
+	if at, armed := idle_deadline(&c.idle, recovery_base_pto(&c.model)); armed && (!got.armed || at < got.at) {
+		return {armed = true, at = at, idle = true}
+	}
+	return {armed = got.armed, at = got.at, kind = got.kind, space = got.space}
+}
+
+connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	if c == nil || !c.initialized {
+		return 0, .Invalid
+	}
+	if c.cancelled {
+		return 0, .Cancelled
+	}
+	if c.phase == .Failed {
+		return 0, .Failed
+	}
+	if c.phase == .Closed {
+		return 0, .Closed
+	}
+	if c.phase == .Draining {
+		if now >= c.draining_until {
+			c.phase = .Closed
+		}
+		return 0, .None
+	}
+	if idle_tick(c, now) {
+		return 0, .Closed
+	}
+	due := recovery_loss_detection_timer(&c.model, now, application_pto_confirmed(c))
+	lost: [CONNECTION_PACKETS]u64
+	_, _, err := recovery_on_timeout(&c.model, now, lost[:], application_pto_confirmed(c))
+	if err == .Invalid_Input || err == .Invalid_State {
+		return 0, .Not_Ready
+	}
+	if err != .None {
+		return 0, map_recovery(err)
+	}
+	sync_tx(c)
+	if due.space == .Application {
+		retry_oldest(c)
+		if c.role == .Client && !c.seen_done {
+			c.fin_off = 0
+		}
+	}
+	rewind(c, due.space)
+	c.force_probe = true
+	return pump(c, now, dst)
+}
+
+ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connection_Error {
+	if idle_tick(c, now) {
+		return .Closed
+	}
+	if c == nil || !c.initialized {
+		return .Invalid
+	}
+	if c.cancelled {
+		return .Cancelled
+	}
+	if c.phase == .Failed {
+		return .Failed
+	}
+	if c.phase == .Closed {
+		return .Closed
+	}
+	if now < 0 || len(datagram) == 0 || len(datagram) > CONNECTION_MAX_DATAGRAM {
+		return .Invalid
+	}
+	if c.phase == .Draining {
+		note_unparsed(c, path, len(datagram))
+		return .None
+	}
+	inv, ierr := invariant_decode(datagram, c.local_cid_len)
+	if ierr != .None {
+		return discard_reset(c, datagram)
+	}
+	if !accepts_destination_id(c, inv.destination_id) {
+		if inv.long_header && inv.version == 1 && (inv.first_byte >> 4) & 3 == 1 && c.hs.have_zero_rtt {
+			return early_ingest(c, now, path, datagram)
+		}
+		return discard_reset(c, datagram)
+	}
+	if inv.long_header && (inv.version == 0 || inv.version != 1) {
+		note_unparsed(c, path, len(datagram))
+		c.reason = "version negotiation not implemented" if inv.version == 0 else c.reason
+		return discard_reset(c, datagram)
+	}
+	view, consumed, derr := packet_decode_v1(datagram, c.local_cid_len)
+	if derr != .None {
+		note_unparsed(c, path, len(datagram))
+		return discard_reset(c, datagram)
+	}
+	if view.kind == .Zero_RTT {
+		return early_ingest(c, now, path, datagram)
+	}
+	if early(c) {
+		return .Discarded
+	}
+	if consumed != len(datagram) ||
+	   view.kind == .Retry ||
+	   view.kind == .Version_Negotiation ||
+	   view.kind == .Zero_RTT {
+		note_unparsed(c, path, len(datagram))
+		return discard_reset(c, datagram)
+	}
+	level := level_of(view.kind)
+	if c.model.spaces[int(space_of(level))].discarded {
+		return discard_reset(c, datagram)
+	}
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	copy(packet[:], datagram)
+	if handshake_header_protection_remove(&c.hs, packet[:consumed], level, c.local_cid_len) != .None {
+		note_unparsed(c, path, len(datagram))
+		c.reason = "header protection"
+		return discard_reset(c, datagram)
+	}
+	fields, ferr := unprotected_fields_decode(view_from(packet[:consumed], c.local_cid_len), packet[:consumed])
+	if ferr != .None {
+		note_unparsed(c, path, len(datagram))
+		return discard_reset(c, datagram)
+	}
+	space := space_of(level)
+	sp := c.model.spaces[int(space)]
+	full, pok := pn_decode(
+		sp.has_largest_recv,
+		sp.largest_recv,
+		u64(fields.packet_number),
+		fields.packet_number_length * 8,
+	)
+	hf, he := handshake_reconstruct_pn(&c.hs, level, u64(fields.packet_number), fields.packet_number_length * 8)
+	if !pok || he != .None || hf != full {
+		note_unparsed(c, path, len(datagram))
+		c.reason = "packet number"
+		return discard_reset(c, datagram)
+	}
+	header_end := fields_header_end(packet[:consumed], c.local_cid_len)
+	if header_end <= 0 || header_end >= consumed {
+		return discard_reset(c, datagram)
+	}
+	plain: [CONNECTION_MAX_DATAGRAM]u8
+	pn, oerr := handshake_payload_open(
+		&c.hs,
+		plain[:],
+		packet[:header_end],
+		packet[header_end:consumed],
+		level,
+		full,
+	)
+	if oerr != .None {
+		if oerr == .Invalid_Header && fields.reserved_bits != 0 {
+			fail(c, "authenticated reserved bits")
+			return .Protocol
+		}
+		note_unparsed(c, path, len(datagram))
+		c.reason = "decrypt"
+		return discard_reset(c, datagram)
+	}
+	if fields.reserved_bits != 0 {
+		fail(c, "authenticated reserved bits")
+		return .Protocol
+	}
+	parsed, ok := parse_frames(plain[:pn])
+	if !ok {
+		fail(c, "frame", 0x7)
+		return .Protocol
+	}
+	if level == .One_RTT && !early_ack_valid(c, parsed) {
+		fail(c, "ACK rejected 0RTT")
+		return .Protocol
+	}
+	if parsed.ack && parsed.ack_largest >= sp.next_send {
+		fail(c, "ACK of unsent packet")
+		return .Protocol
+	}
+	if level != .One_RTT &&
+	   (parsed.new_id_n > 0 ||
+			   parsed.retire_id_n > 0 ||
+			   parsed.path_n > 0 ||
+			   parsed.stream ||
+			   parsed.reset ||
+			   parsed.stop ||
+			   parsed.max_data ||
+			   parsed.max_stream_data ||
+			   parsed.max_streams_bidi ||
+			   parsed.max_streams_uni) {
+		fail(c, "application frame before 1-RTT")
+		return .Protocol
+	}
+	recv_blocks := 0
+	for si in 0 ..< parsed.stream_n {
+		f := parsed.streams[si]
+		p := Parsed {
+			stream_id   = f.id,
+			stream_off  = f.offset,
+			stream_data = f.data,
+		}
+		if !stream_fits_recv(c, p, &recv_blocks) {
+			return .Discarded
+		}
+	}
+	dup := already_received(sp, full)
+	if !dup {
+		if e := migration_receive(c, now, path, level, full, parsed, inv.destination_id); e != .None {
+			return e
+		}
+	}
+	if c.migration.enabled {
+		p := &c.migration.paths[c.migration.receiving]
+		if p.used {
+			p.received += len(datagram)
+		}
+	}
+	received_before := c.model.path_received
+	model_path := path
+	if c.migration.enabled {
+		model_path = c.model.path
+	}
+	req := shadow_from_parsed(parsed)
+	// Payload ownership is accounted once by the real stream owner, not by a
+	// shadow packet or every retransmission.
+	req.stream = false
+	req.reset = false
+	req.stop_sending = false
+	req.max_data = false
+	req.attach_ack = false
+	req.ping =
+		req.ping ||
+		parsed.control_eliciting ||
+		parsed.stream ||
+		parsed.reset ||
+		parsed.stop ||
+		parsed.max_data ||
+		parsed.max_stream_data ||
+		parsed.max_streams_bidi ||
+		parsed.max_streams_uni
+	shadow: [CONNECTION_MAX_DATAGRAM]u8
+	if len(datagram) > len(shadow) ||
+	   !shadow_packet(
+			   c,
+			   shadow[:len(datagram)],
+			   space,
+			   fields.packet_number_length,
+			   u64(fields.packet_number),
+			   req,
+			   parsed.stream_off,
+		   ) {
+		fail(c, "shadow")
+		return .Protocol
+	}
+	if err := recovery_receive(&c.model, now, model_path, shadow[:len(datagram)]); err != .None && err != .Closed {
+		if err == .Discarded {
+			return .None
+		}
+		code: u64 = 0xa
+		#partial switch err {
+		case .Flow_Control:
+			// A stream the peer may not open yet is STREAM_LIMIT_ERROR, not
+			// FLOW_CONTROL_ERROR (RFC 9000 section 4.6).
+			code = 0x4 if stream_limit_exceeded(c, parsed) else 0x3
+		case .Capacity, .Allocation:
+			code = 0x1
+		}
+		fail(c, "harness receive", code)
+		return map_recovery(err)
+	} else if err == .Closed {
+		enter_drain(c, now)
+	}
+	if c.migration.enabled && c.migration.receiving != c.migration.active {
+		c.model.path_received = received_before
+	}
+	if !dup {
+		idle_received(&c.idle, now)
+		ecn_received(c, int(space))
+		ecn_ack(c, now, int(space), parsed)
+		if level == .One_RTT {
+			post_handshake_ack(c, parsed)
+			migration_ack(c, parsed)
+		}
+		acknowledge_tx(c, parsed)
+		// The peer's ACK Delay comes out of the RTT sample, which only the
+		// range holding the largest acknowledged packet takes (RFC 9002
+		// section 5.3). Initial and Handshake ACKs are not delayed, and
+		// their delay is ignored.
+		peer_delay: i64
+		if space == .Application {
+			peer_delay = ack_delay_ms(parsed.ack_delay, c.model.peer_ack_delay_exponent)
+		}
+		// Retire lower acknowledged ranges before the largest ACK can detect
+		// loss in intervening packet numbers.
+		for ri := parsed.ack_n - 1; ri >= 0; ri -= 1 {
+			r := parsed.ack_ranges[ri]
+			_, ae := recovery_acknowledge(&c.model, now, space, r[0], r[1], peer_delay if ri == 0 else 0, false, 0, nil)
+			if ae == .Closed && c.model.closed {
+				continue
+			}
+			if ae != .None {
+				c.reason = "ACK range accounting"
+				return map_recovery(ae)
+			}
+		}
+		sync_tx(c)
+		if e := apply_parsed(c, level, parsed); e != .None {
+			return e
+		}
+		handshake_note_authenticated_pn(&c.hs, level, full)
+		if level == .Handshake && c.role == .Server && !c.noted_recv {
+			if handshake_note_handshake_packet(&c.hs, false) == .None {
+				c.noted_recv = true
+			}
+		}
+	}
+	if c.hs.one_rtt_read.update_pending {
+		// The peer moved to a new key phase. If our send keys are not on it,
+		// follow it (RFC 9001 section 6.2), as soon as our own previous
+		// update is confirmed.
+		if c.hs.one_rtt_write.phase != c.hs.one_rtt_read.phase {
+			c.follow_peer_update = true
+		}
+		_ = packet_keys_confirm_update(&c.hs.one_rtt_read)
+	}
+	if c.await_update {
+		app := c.model.spaces[int(Space.Application)]
+		if app.has_largest_acked && app.largest_acked >= c.update_from {
+			if handshake_confirm_one_rtt(&c.hs) == .None {
+				c.await_update = false
+			}
+		}
+	}
+	if c.follow_peer_update && !c.hs.one_rtt_write.update_pending {
+		if handshake_advance_one_rtt(&c.hs) != .None {
+			c.reason = "key update"
+			return .Protocol
+		}
+		c.follow_peer_update = false
+		c.update_from = c.model.spaces[int(Space.Application)].next_send
+		c.await_update = true
+	}
+	if e := advance_crypto(c); e != .None {
+		return e
+	}
+	if c.model.handshake_confirmed && c.phase == .Handshake {
+		c.phase = .Established
+	}
+	if c.model.closed && c.phase != .Draining && c.phase != .Closed {
+		enter_drain(c, now)
+	}
+	return .None
+}
+
+pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	if idle_tick(c, now) {
+		return 0, .Closed
+	}
+	if c == nil || !c.initialized {
+		return 0, .Invalid
+	}
+	if c.cancelled {
+		return 0, .Cancelled
+	}
+	if c.phase == .Failed {
+		if !c.fail_close_pending {
+			return 0, .Failed
+		}
+		// One CONNECTION_CLOSE tells the peer why; then the model closes for good.
+		c.fail_close_pending = false
+		reason := c.reason
+		n, err := send_close_with(c, now, dst, c.fail_code, false)
+		c.reason = reason
+		c.model.closed = true
+		if err != .None {
+			return 0, .Failed
+		}
+		return n, .None
+	}
+	if c.phase == .Closed || c.model.closed && c.close_sent {
+		return 0, .Closed
+	}
+	if c.phase == .Draining || c.model.closed {
+		if c.phase != .Draining {
+			enter_drain(c, now)
+		}
+		return 0, .None
+	}
+	if c.ecn.sender.state == .Testing && now - c.ecn.started >= 9 * max(c.model.smoothed_rtt, i64(333)) {
+		ecn_timeout(&c.ecn.sender)
+	}
+	early_tick(c, now)
+	if c.phase == .Failed {
+		return 0, .Protocol
+	}
+	if early(c) {
+		return early_pump(c, now, dst)
+	}
+	if c.want_close && !c.close_sent {
+		return send_close(c, now, dst)
+	}
+	if c.role == .Client && !c.accepted {
+		return send_crypto(c, now, dst, .Initial, c.material.client_hello, &c.ch_off)
+	}
+	if c.role == .Server && c.server_keys && c.sh_off < len(c.material.server_hello) {
+		return send_crypto(c, now, dst, .Initial, c.material.server_hello, &c.sh_off)
+	}
+	if c.role == .Server &&
+	   c.server_keys &&
+	   c.sh_off >= len(c.material.server_hello) &&
+	   c.flight_off < len(c.material.server_flight) {
+		return send_crypto(c, now, dst, .Handshake, c.material.server_flight, &c.flight_off)
+	}
+	if c.role == .Client && c.authed && c.fin_off < c.hs.client_finished_len {
+		flight, e := handshake_client_finished(&c.hs)
+		if e != .None {
+			return 0, .Handshake
+		}
+		return send_crypto(c, now, dst, .Handshake, flight, &c.fin_off)
+	}
+	// A PTO with nothing left to rewind still has to send an ack-eliciting probe.
+	// Before confirmation that probe is Initial (1200 bytes) or Handshake.
+	if c.force_probe && !c.model.handshake_confirmed {
+		n, err := send_probe(c, now, dst)
+		if err != .None || n > 0 {
+			return n, err
+		}
+	}
+	if c.phase == .Established || c.model.handshake_confirmed {
+		if !c.migration.enabled && c.path_response_pending {
+			return send_path_response(c, now, dst)
+		}
+		if n, e, sent := migration_control(c, now, dst); sent {
+			return n, e
+		}
+		if c.role == .Server && !c.done_sent {
+			return send_done(c, now, dst)
+		}
+		if n, e, sent := post_handshake_pump(c, now, dst); sent {
+			return n, e
+		}
+		if n, e, sent := send_connection_limits(c, now, dst); sent {
+			return n, e
+		}
+		if n, e, sent := send_stop_progress(c, now, dst); sent {
+			return n, e
+		}
+		if n, err, sent := send_stream_progress(c, now, dst); sent {
+			return n, err
+		}
+		if c.pings > 0 || c.force_probe {
+			return send_ping(c, now, dst)
+		}
+	}
+	if n, err, sent := send_ack_only(c, now, dst); sent {
+		return n, err
+	}
+	return 0, .None
+}
+
+@(private)
+usable :: proc(c: ^Connection) -> Connection_Error {
+	if c == nil || !c.initialized {
+		return .Invalid
+	}
+	if c.cancelled {
+		return .Cancelled
+	}
+	if c.phase == .Failed {
+		return .Failed
+	}
+	if c.phase == .Closed || c.phase == .Draining {
+		return .Closed
+	}
+	return .None
+}
+
+@(private)
+fail :: proc(c: ^Connection, reason: string, code: u64 = 0xa) {
+	migration_release_secrets(c)
+	post_handshake_clear(c)
+	c.phase = .Failed
+	c.reason = reason
+	c.fail_code = code
+	// With Handshake or 1-RTT keys the peer can read a CONNECTION_CLOSE, so the
+	// model stays open until pump sends it (RFC 9000 section 10.2).
+	if !c.model.closed && (c.model.handshake_armed || c.model.handshake_confirmed) {
+		c.fail_close_pending = true
+	} else {
+		c.model.closed = true
+	}
+}
+
+@(private)
+our_stream :: proc(c: ^Connection, id: u64) -> bool {
+	want: u64 = 0 if c.role == .Client else 1
+	return id % 4 == want
+}
+
+@(private)
+buf_index :: proc(c: ^Connection, buf: ^Buf) -> int {
+	return int((uintptr(buf) - uintptr(&c.bufs[0])) / size_of(Buf))
+}
+
+@(private)
+find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
+	for &buf in c.bufs {
+		if buf.used && buf.id == id {
+			return &buf
+		}
+	}
+	return nil
+}
+
+@(private)
+free_records :: proc(c: ^Connection) -> int {
+	n := 0
+	for b in c.bufs {
+		if !b.used {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(private)
+new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
+	for &buf in c.bufs {
+		if !buf.used {
+			buf = {}
+			buf.used = true
+			buf.id = id
+			return &buf
+		}
+	}
+	return nil
+}
+
+// The stream was opened and its record has been released.
+@(private)
+stream_closed :: proc(c: ^Connection, id: u64) -> bool {
+	return id < u64(1) << 62 && id >> 2 < c.opened[id & 3] && find_buf(c, id) == nil
+}
+
+// The record for a stream this endpoint may open, opening it if it is next.
+@(private)
+open_local :: proc(c: ^Connection, id: u64) -> (^Buf, Connection_Error) {
+	buf := find_buf(c, id)
+	if id >= u64(1) << 62 || id % 2 != u64(c.role) {
+		return buf, .None if buf != nil else .Protocol
+	}
+	next := c.opened[id & 3]
+	if id >> 2 < next {
+		return buf, .None if buf != nil else .Protocol
+	}
+	if id >> 2 > next {
+		return nil, .Stream_Order
+	}
+	// The peer may have granted credit before the stream was opened.
+	if buf == nil {
+		buf = new_record(c, id)
+		if buf == nil {
+			return nil, .Capacity
+		}
+	}
+	c.opened[id & 3] = next + 1
+	return buf, .None
+}
+
+// Undoes open_local for a stream that then could not be used.
+@(private)
+unopen :: proc(c: ^Connection, buf: ^Buf) {
+	c.opened[buf.id & 3] -= 1
+	buf^ = {}
+}
+
+// The record a frame from the peer refers to. A stream the peer opens also
+// opens every lower stream of its kind, so each gets a record now and frames
+// that arrive out of order find theirs. closed means the frame is stale.
+@(private)
+peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: Connection_Error) {
+	if buf = find_buf(c, id); buf != nil {
+		return buf, false, .None
+	}
+	if id >= u64(1) << 62 {
+		return nil, false, .Protocol
+	}
+	index := id >> 2
+	next := c.opened[id & 3]
+	if index < next {
+		return nil, true, .None
+	}
+	if id % 2 == u64(c.role) {
+		c.reason = "frame for an unopened local stream"
+		return nil, false, .Protocol
+	}
+	if index >= c.recv_streams[id >> 1 & 1] {
+		// STREAM_LIMIT_ERROR (RFC 9000 section 4.6).
+		fail(c, "stream limit", 0x4)
+		return nil, false, .Flow_Control
+	}
+	if index - next >= u64(free_records(c)) {
+		return nil, false, .Capacity
+	}
+	for i in next ..= index {
+		buf = new_record(c, i << 2 | id & 3)
+	}
+	c.opened[id & 3] = index + 1
+	return buf, false, .None
+}
+
+// A frame of parsed names a stream of the peer beyond the limit this endpoint
+// advertised for its kind.
+@(private)
+stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
+	beyond :: proc(c: ^Connection, id: u64) -> bool {
+		return id % 2 != u64(c.role) && id >> 2 >= c.recv_streams[id >> 1 & 1] && find_buf(c, id) == nil
+	}
+	parsed := parsed
+	for f in parsed.streams[:parsed.stream_n] {
+		if beyond(c, f.id) {
+			return true
+		}
+	}
+	for f in parsed.resets[:parsed.reset_n] {
+		if beyond(c, f.id) {
+			return true
+		}
+	}
+	// STOP_SENDING and MAX_STREAM_DATA address this endpoint's sending
+	// side: for a stream of the peer only a bidirectional one has one (on a
+	// unidirectional one they are a stream state error, not a limit).
+	for f in parsed.stops[:parsed.stop_n] {
+		if f.id & 2 == 0 && beyond(c, f.id) {
+			return true
+		}
+	}
+	for f in parsed.credits[:parsed.credit_n] {
+		if f.id & 2 == 0 && beyond(c, f.id) {
+			return true
+		}
+	}
+	return false
+}
+
+// Releases every record whose stream is closed in both directions: all sent
+// bytes and the FIN or RESET_STREAM acknowledged, and the received end handed
+// to the application or abandoned by it with STOP_SENDING.
+@(private)
+reap :: proc(c: ^Connection) {
+	for &b in c.bufs {
+		if !b.used {
+			continue
+		}
+		local := b.id % 2 == u64(c.role)
+		uni := b.id & 2 != 0
+		if !uni || local {
+			if b.fin && b.fin_acked {
+				compact_send(c, &b)
+			}
+			if !(b.reset && b.reset_acked || b.fin && b.fin_acked && b.n == 0) {
+				continue
+			}
+		}
+		if !uni || !local {
+			complete := b.recv_fin && b.recv_base + u64(b.recv_n) == b.recv_final
+			if !(b.recv_reset && (b.reset_read || b.want_stop) ||
+				   b.recv_fin && (b.fin_read || b.want_stop && complete)) {
+				continue
+			}
+		}
+		// Bytes the application never read still return their connection credit.
+		if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
+			c.max_data_dirty = true
+		}
+		// A closed peer stream makes room for one more of its kind, so the
+		// peer always has the configured number available at once.
+		if kind := b.id >> 1 & 1; c.raise_stream_limits && !local && c.recv_streams[kind] < u64(1) << 60 {
+			c.recv_streams[kind] += 1
+			c.max_streams_dirty[kind] = true
+			c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])
+		}
+		win_clear(c, &b, .Send)
+		win_clear(c, &b, .Recv)
+		b = {}
+	}
+}
+
+@(private)
+map_recovery :: proc(err: Recovery_Error) -> Connection_Error {
+	switch err {
+	case .None:
+		return .None
+	case .Capacity:
+		return .Capacity
+	case .Flow_Control:
+		return .Flow_Control
+	case .Congestion_Limited:
+		return .Congestion
+	case .Anti_Amplification:
+		return .Anti_Amplification
+	case .Closed:
+		return .Closed
+	case .Allocation:
+		return .Allocation
+	case .Discarded:
+		return .Discarded
+	case .Invalid_State, .Invalid_Input, .Datagram_Too_Small, .Protocol, .Destination_Undersized, .Overlap:
+		return .Protocol
+	}
+	return .Protocol
+}
+
+@(private)
+level_of :: proc(kind: Packet_Kind) -> Encryption_Level {
+	switch kind {
+	case .Initial:
+		return .Initial
+	case .Handshake:
+		return .Handshake
+	case .One_RTT, .Zero_RTT:
+		return .One_RTT
+	case .Retry, .Version_Negotiation:
+		return .Initial
+	}
+	return .Initial
+}
+
+@(private)
+space_of :: proc(level: Encryption_Level) -> Space {
+	switch level {
+	case .Initial:
+		return .Initial
+	case .Handshake:
+		return .Handshake
+	case .One_RTT:
+		return .Application
+	}
+	return .Initial
+}
+
+@(private)
+cid_equal :: proc(a, b: []u8) -> bool {
+	return len(a) == len(b) && bytes.equal(a, b)
+}
+
+@(private)
+note_unparsed :: proc(c: ^Connection, path: u32, n: int) {
+	if c.migration.enabled {
+		return
+	}
+	m := &c.model
+	if !m.has_path || path != m.path {
+		m.has_path = true
+		m.path = path
+		m.address_validated = false
+		m.path_received = 0
+		m.path_sent = 0
+	}
+	if n < 0 || m.path_received > max(int) - n {
+		return
+	}
+	m.path_received += n
+}
+
+@(private)
+enter_drain :: proc(c: ^Connection, now: i64) {
+	if c.phase == .Closed || c.phase == .Failed {
+		return
+	}
+	c.phase = .Draining
+	base := c.model.smoothed_rtt
+	varied := c.model.rttvar * 4
+	if varied < c.model.granularity {
+		varied = c.model.granularity
+	}
+	if base > max(i64) - varied {
+		base = max(i64) / 4
+	} else {
+		base += varied
+	}
+	if base < 1 {
+		base = 1
+	}
+	if base > max(i64) / 3 {
+		base = max(i64) / 3
+	}
+	until := now + 3 * base
+	if c.draining_until == 0 || until < c.draining_until {
+		c.draining_until = until
+	}
+}
+
+@(private)
+rewind :: proc(c: ^Connection, space: Space) {
+	switch space {
+	case .Initial:
+		if c.role == .Client && !c.accepted {
+			c.ch_off = 0
+		}
+		if c.role == .Server && !c.got_handshake {
+			c.sh_off = 0
+		}
+	case .Handshake:
+		if c.role == .Server && !c.got_finished {
+			c.flight_off = 0
+		}
+		if c.role == .Client && !c.seen_done {
+			c.fin_off = 0
+		}
+	case .Application:
+		post_handshake_rewind(c)
+	}
+}
+
+@(private)
+prefix_ok :: proc(buf, expect: []u8) -> bool {
+	return len(buf) >= len(expect) && bytes.equal(buf[:len(expect)], expect)
+}
+
+@(private)
+advance_crypto :: proc(c: ^Connection) -> Connection_Error {
+	if c.role == .Server && !c.server_keys {
+		got, err := handshake_crypto_bytes(&c.hs, .Initial)
+		if err == .None && prefix_ok(got, c.material.client_hello) {
+			if e := install_server_keys(c); e != .None {
+				return e
+			}
+		}
+	}
+	if c.role == .Client && !c.accepted {
+		got, err := handshake_crypto_bytes(&c.hs, .Initial)
+		if err == .None && prefix_ok(got, c.material.server_hello) {
+			he := handshake_accept_client_hello(
+				&c.hs,
+				c.shared,
+				c.material.client_hello,
+				c.material.server_hello,
+				c.material.params,
+			)
+			if he != nil {
+				fail(c, "client hello")
+				return .Handshake
+			}
+			if recovery_arm_handshake(&c.model) != .None {
+				fail(c, "arm")
+				return .Handshake
+			}
+			c.accepted = true
+		}
+	}
+	if c.role == .Client && c.accepted && !c.authed {
+		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
+		if err == .None && prefix_ok(got, c.material.server_flight) {
+			ae := handshake_authenticate_server(
+				&c.hs,
+				c.material.client_hello,
+				c.material.server_hello,
+				c.material.server_flight,
+				c.material.server_name,
+				c.material.roots,
+				c.material.now,
+				c.material.params,
+			)
+			if ae != nil {
+				fail(c, "authenticate")
+				return .Handshake
+			}
+			c.authed = true
+		}
+	}
+	if c.role == .Server && c.server_keys && !c.got_finished {
+		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
+		expect := c.expected_finished[:tls.FINISHED_MESSAGE_SIZE]
+		if err == .None && prefix_ok(got, expect) {
+			if recovery_confirm_handshake(&c.model) != .None {
+				fail(c, "confirm")
+				return .Handshake
+			}
+			c.got_finished = true
+			if c.phase == .Handshake {
+				c.phase = .Established
+			}
+		}
+	}
+	return .None
+}
+
+@(private)
+install_server_keys :: proc(c: ^Connection) -> Connection_Error {
+	shared := c.shared
+	defer crypto.zero_explicit(&shared, size_of(shared))
+	hs, he := tls.quic_handshake_secrets(shared, c.material.client_hello, c.material.server_hello, c.material.params)
+	defer tls.quic_handshake_keys_clear(&hs)
+	if he != nil {
+		fail(c, "server handshake secrets")
+		return .Handshake
+	}
+	if packet_keys_set_aes(
+		   &c.hs.handshake_write,
+		   hs.server.key[:],
+		   hs.server.iv[:],
+		   hs.server.hp[:],
+		   hs.server.secret[:],
+		   false,
+	   ) !=
+		   .None ||
+	   packet_keys_set_aes(
+		   &c.hs.handshake_read,
+		   hs.client.key[:],
+		   hs.client.iv[:],
+		   hs.client.hp[:],
+		   hs.client.secret[:],
+		   false,
+	   ) !=
+		   .None {
+		fail(c, "server handshake keys")
+		return .Handshake
+	}
+	c.hs.handshake_secret = hs.handshake_secret
+	c.hs.have_handshake = true
+	c.hs.local_parameters = c.material.params
+	app, finished, ae := tls.quic_application_secrets(
+		hs.handshake_secret,
+		c.material.client_hello,
+		c.material.server_hello,
+		c.material.server_flight,
+		c.material.server_name,
+		c.material.roots,
+		c.material.now,
+		c.material.params,
+		c.material.params,
+	)
+	defer tls.quic_application_keys_clear(&app)
+	defer crypto.zero_explicit(&finished, size_of(finished))
+	if ae != nil {
+		fail(c, "server application secrets")
+		return .Handshake
+	}
+	if packet_keys_set_aes(
+		   &c.hs.one_rtt_write,
+		   app.server.key[:],
+		   app.server.iv[:],
+		   app.server.hp[:],
+		   app.server.secret[:],
+		   true,
+	   ) !=
+		   .None ||
+	   packet_keys_set_aes(
+		   &c.hs.one_rtt_read,
+		   app.client.key[:],
+		   app.client.iv[:],
+		   app.client.hp[:],
+		   app.client.secret[:],
+		   true,
+	   ) !=
+		   .None {
+		fail(c, "server application keys")
+		return .Handshake
+	}
+	c.expected_finished = finished
+	c.hs.have_one_rtt = true
+	c.hs.peer_authenticated = true
+	c.hs.handshake_complete = true
+	if recovery_arm_handshake(&c.model) != .None {
+		fail(c, "server arm")
+		return .Handshake
+	}
+	c.server_keys = true
+	return .None
+}
+
+@(private)
+shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
+	req: Recovery_Emit
+	req.attach_ack = parsed.ack
+	req.ack_largest = parsed.ack_largest
+	req.ack_smallest = parsed.ack_smallest
+	req.ping = parsed.ping || parsed.crypto || parsed.handshake_done
+	req.stream = parsed.stream
+	req.stream_id = parsed.stream_id
+	req.stream_len = len(parsed.stream_data)
+	req.fin = parsed.fin
+	req.reset = parsed.reset
+	if parsed.reset {
+		req.stream_id = parsed.reset_id
+		req.reset_final = parsed.reset_final
+	}
+	req.stop_sending = parsed.stop
+	if parsed.stop {
+		req.stream_id = parsed.stop_id
+	}
+	req.max_data = parsed.max_data
+	req.max_data_value = parsed.max_data_v
+	req.connection_close = parsed.close
+	req.handshake_confirmed = parsed.handshake_done
+	return req
+}
+
+// Whether the stream window and the pool can take this frame. need carries the
+// blocks earlier frames of the same packet already claimed.
+@(private)
+stream_fits_recv :: proc(c: ^Connection, p: Parsed, need: ^int) -> bool {
+	if u64(len(p.stream_data)) > max(u64) - p.stream_off {
+		return false
+	}
+	buf := find_buf(c, p.stream_id)
+	base: u64
+	if buf != nil {
+		base = buf.recv_base
+	}
+	end := p.stream_off + u64(len(p.stream_data))
+	if end <= base || buf != nil && buf.recv_reset || stream_closed(c, p.stream_id) {
+		return true
+	}
+	if end - base > u64(c.streams.window[.Recv]) {
+		return false
+	}
+	need^ += win_missing(c, buf, .Recv, max(p.stream_off, base), end)
+	return need^ <= pool_room(c, .Recv)
+}
+
+@(private)
+apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) -> Connection_Error {
+	for si in 0 ..< parsed.stream_n {
+		f := parsed.streams[si]
+		p := Parsed {
+			stream_id   = f.id,
+			stream_off  = f.offset,
+			stream_data = f.data,
+			fin         = f.fin,
+		}
+		if e := receive_stream(c, p); e != .None {
+			if c.reason == "" {
+				c.reason = "receive stream"
+			}
+			return e
+		}
+	}
+	if parsed.path_challenge {
+		c.path_response_pending = true
+		c.path_response_token = parsed.path_token
+	}
+	if parsed.max_data {
+		c.model.max_data = max(c.model.max_data, parsed.max_data_v)
+	}
+	for ci in 0 ..< parsed.credit_n {
+		credit := parsed.credits[ci]
+		if b := find_buf(c, credit.id); b != nil {
+			if !send_direction(c, b.id) {
+				c.reason = "MAX_STREAM_DATA direction existing"
+				return .Protocol
+			}
+			b.send_limit = max(b.send_limit, credit.value)
+		} else {
+			// Stale for a closed stream. Credit for a peer-initiated stream not
+			// seen yet waits in a record.
+			if !stream_closed(c, credit.id) {
+				if !send_direction(c, credit.id) {
+					c.reason = "MAX_STREAM_DATA direction new"
+					return .Protocol
+				}
+				// Credit for a stream this endpoint has not opened is a
+				// STREAM_STATE_ERROR (RFC 9000 section 19.10).
+				if credit.id & 1 == (0 if c.role == .Client else 1) {
+					c.reason = "MAX_STREAM_DATA for unopened stream"
+					return .Protocol
+				}
+				new_buf := new_record(c, credit.id)
+				if new_buf == nil {
+					return .Capacity
+				}
+				new_buf.send_limit = credit.value
+			}
+		}
+	}
+	if parsed.max_streams_bidi {
+		c.peer_bidi_streams = max(c.peer_bidi_streams, parsed.max_streams_bidi_value)
+	}
+	if parsed.max_streams_uni {
+		c.peer_uni_streams = max(c.peer_uni_streams, parsed.max_streams_uni_value)
+	}
+	for fi in 0 ..< parsed.crypto_n {
+		f := parsed.cryptos[fi]
+		if level == .One_RTT {
+			if e := post_handshake_received(c, f.off, f.data); e != .None {
+				return e
+			}
+		} else {
+			if handshake_ingest_crypto(&c.hs, level, f.off, f.data) != .None {
+				fail(c, "crypto")
+				return .Handshake
+			}
+		}
+	}
+
+	for ri in 0 ..< parsed.reset_n {
+		f := parsed.resets[ri]
+		buf, closed, err := peer_record(c, f.id)
+		if err != .None {
+			// peer_record failed the connection with its own code already.
+			if c.phase != .Failed {
+				fail(c, "reset stream", 0x5)
+			}
+			return err
+		}
+		if !closed {
+			if e := recovery_stream_receive_reset(&c.model, f.id, f.final); e != .None {
+				return map_recovery(e)
+			}
+			buf.recv_reset = true
+			buf.recv_reset_error = f.error
+			buf.recv_final = f.final
+			buf.recv_n = 0
+			buf.recv_held = 0
+			win_clear(c, buf, .Recv)
+		}
+	}
+	for si in 0 ..< parsed.stop_n {
+		f := parsed.stops[si]
+		if stream_closed(c, f.id) {
+			continue
+		}
+		if !send_direction(c, f.id) || find_buf(c, f.id) == nil {
+			c.reason = "STOP_SENDING direction"
+			return .Protocol
+		}
+		if buf := find_buf(c, f.id); buf != nil {
+			buf.stop = true
+			buf.received_stop_error = f.error
+			if !buf.reset {
+				buf.reset_error = f.error
+			}
+			buf.reset = true
+			buf.reset_final = buf.send_base + u64(buf.n)
+			_ = recovery_stream_send_reset(&c.model, buf.id, buf.reset_final)
+		}
+	}
+	if parsed.handshake_done {
+		if c.role != .Client {
+			c.reason = "HANDSHAKE_DONE direction"
+			return .Protocol
+		}
+		// The peer has authenticated the entire client flight. Stop pending
+		// CRYPTO replay before discarding its packet space, otherwise a large
+		// flight repeatedly returns Discarded and starves application output.
+		c.fin_off = c.hs.client_finished_len
+		_ = recovery_discard_space(&c.model, .Handshake)
+		_ = handshake_discard_handshake_keys(&c.hs)
+		c.seen_done = true
+	}
+	if parsed.close {
+		c.peer_closed = true
+		c.peer_close_application = parsed.close_application
+		c.peer_close_error = parsed.close_error
+		c.reason = "peer close"
+	}
+	reap(c)
+	return .None
+}
+
+@(private)
+view_from :: proc(packet: []u8, dcid: int) -> Packet_View {
+	view, _, _ := packet_decode_v1(packet, dcid)
+	return view
+}
+
+@(private)
+fields_header_end :: proc(packet: []u8, dcid: int) -> int {
+	view, _, err := packet_decode_v1(packet, dcid)
+	if err != .None {
+		return 0
+	}
+	fields, ferr := unprotected_fields_decode(view, packet)
+	if ferr != .None {
+		return 0
+	}
+	return view.packet_number_offset + fields.packet_number_length
+}
+
+@(private)
+send_crypto :: proc(
+	c: ^Connection,
+	now: i64,
+	dst: []u8,
+	level: Encryption_Level,
+	data: []u8,
+	off: ^int,
+) -> (
+	int,
+	Connection_Error,
+) {
+	if off^ > len(data) {
+		return 0, .Protocol
+	}
+	if off^ == len(data) {
+		return 0, .None
+	}
+	chunk := len(data) - off^
+	if chunk > c.max_datagram / 2 {
+		chunk = c.max_datagram / 2
+	}
+	space := space_of(level)
+	req := Recovery_Emit {
+		space     = space,
+		ping      = true,
+		more_data = off^ + chunk < len(data),
+		probe     = c.force_probe,
+	}
+	attach_ack(c, &req, space, now)
+	frame: [CONNECTION_MAX_DATAGRAM]u8
+	at := 0
+	aok: bool
+	at, aok = encode_ack_if(c, frame[:], at, req)
+	if !aok {
+		return 0, .Protocol
+	}
+	cok: bool
+	at, cok = encode_crypto(frame[:], at, u64(off^), data[off^:off^ + chunk])
+	if !cok {
+		return 0, .Protocol
+	}
+	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	if err != .None {
+		return 0, err
+	}
+	off^ += chunk
+	c.force_probe = false
+	if level == .Handshake && c.role == .Client && !c.noted_send {
+		if handshake_note_handshake_packet(&c.hs, true) == .None {
+			c.noted_send = true
+		}
+	}
+	if level == .Handshake && c.role == .Client && off^ == len(data) && !c.finished_marked {
+		if handshake_note_finished_sent(&c.hs) == .None {
+			c.finished_marked = true
+		}
+	}
+	if level == .Handshake && c.role == .Server {
+		c.got_handshake = true
+	}
+	return n, .None
+}
+
+@(private)
+send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	if !journal_room(c) {
+		return 0, .Capacity
+	}
+	req := Recovery_Emit {
+		space               = .Application,
+		handshake_confirmed = true,
+		probe               = c.force_probe,
+	}
+	attach_ack(c, &req, .Application, now)
+	frame: [64]u8
+	at, ok := encode_ack_if(c, frame[:], 0, req)
+	if !ok {
+		return 0, .Protocol
+	}
+	at, ok = encode_done(frame[:], at)
+	if !ok {
+		return 0, .Protocol
+	}
+	pn := c.model.spaces[2].next_send
+	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	if err != .None {
+		return 0, err
+	}
+	if !record_tx(c, {pn = pn, done = true}) {
+		fail(c, "retention journal full", 0x1)
+		return 0, .Failed
+	}
+	c.done_sent = true
+	c.force_probe = false
+	c.seen_done = true
+	return n, .None
+}
+
+@(private)
+send_probe :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	if !c.model.spaces[int(Space.Initial)].discarded {
+		return send_ping_in(c, now, dst, .Initial)
+	}
+	if c.model.handshake_armed && !c.model.spaces[int(Space.Handshake)].discarded {
+		return send_ping_in(c, now, dst, .Handshake)
+	}
+	return 0, .None
+}
+
+@(private)
+send_ping :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	return send_ping_in(c, now, dst, .Application)
+}
+
+@(private)
+send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: Space) -> (int, Connection_Error) {
+	req := Recovery_Emit {
+		space     = space,
+		ping      = true,
+		more_data = c.pings > 1,
+		probe     = c.force_probe,
+	}
+	attach_ack(c, &req, space, now)
+	frame: [64]u8
+	at, ok := encode_ack_if(c, frame[:], 0, req)
+	if !ok {
+		return 0, .Protocol
+	}
+	at, ok = encode_ping(frame[:], at)
+	if !ok {
+		return 0, .Protocol
+	}
+	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	if err != .None {
+		return 0, err
+	}
+	if c.pings > 0 {
+		c.pings -= 1
+	}
+	c.force_probe = false
+	return n, .None
+}
+
+@(private)
+send_close :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	return send_close_with(c, now, dst, c.close_error, c.close_application)
+}
+
+// Sends one CONNECTION_CLOSE: a transport close (0x1c) carrying code, or an
+// application close (0x1d) when application is set.
+@(private)
+send_close_with :: proc(c: ^Connection, now: i64, dst: []u8, code: u64, application: bool) -> (int, Connection_Error) {
+	space := Space.Initial
+	if application || c.model.handshake_confirmed {
+		space = .Application
+	} else if c.model.handshake_armed {
+		space = .Handshake
+	}
+	req := Recovery_Emit {
+		space            = space,
+		connection_close = true,
+	}
+	frame: [32]u8
+	at, ok := encode_close(frame[:], 0, 0 if application else code)
+	if application {
+		frame[0] = 0x1d
+		at, ok = put_varint(frame[:], 1, code)
+		if ok {
+			at, ok = put_varint(frame[:], at, 0)
+		}
+	}
+	if !ok {
+		return 0, .Protocol
+	}
+	n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+	if err != .None {
+		return 0, err
+	}
+	c.close_sent = true
+	enter_drain(c, now)
+	return n, .None
+}
+
+@(private)
+send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
+	spaces := [?]Space{.Application, .Handshake, .Initial}
+	for space in spaces {
+		if c.model.spaces[int(space)].discarded {
+			continue
+		}
+		lo, hi, ready := recovery_pending_ack(&c.model, space)
+		if !ready {
+			continue
+		}
+		if space == .Application && !c.model.handshake_confirmed {
+			continue
+		}
+		req := Recovery_Emit {
+			space        = space,
+			attach_ack   = true,
+			ack_largest  = hi,
+			ack_smallest = lo,
+			ack_delay    = recovery_pending_ack_delay(&c.model, space, now),
+		}
+		frame: [64]u8
+		at, ok := encode_transport_ack(c, frame[:], 0, int(space), hi, lo, ack_delay_field(req.ack_delay))
+		if !ok {
+			return 0, .Protocol, true
+		}
+		n, err := seal_and_emit(c, now, dst, req, frame[:at], 0)
+		return n, err, true
+	}
+	return 0, .None, false
+}
+
+@(private)
+send_stream_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
+	return send_owned_stream(c, now, dst)
+}
+
+@(private)
+attach_ack :: proc(c: ^Connection, req: ^Recovery_Emit, space: Space, now: i64) {
+	lo, hi, ready := recovery_pending_ack(&c.model, space)
+	if !ready || c.model.spaces[int(space)].discarded {
+		return
+	}
+	req.attach_ack = true
+	req.ack_smallest = lo
+	req.ack_largest = hi
+	req.ack_delay = recovery_pending_ack_delay(&c.model, space, now)
+}
+
+@(private)
+encode_ack_if :: proc(c: ^Connection, dst: []u8, at: int, req: Recovery_Emit) -> (int, bool) {
+	if !req.attach_ack {
+		return at, true
+	}
+	return encode_transport_ack(c, dst, at, int(req.space), req.ack_largest, req.ack_smallest, ack_delay_field(req.ack_delay))
+}
+
+// ack_delay_field is the ACK Delay field for a delay of ms milliseconds: in
+// microseconds, scaled down by our ack_delay_exponent, which we never advertise
+// and so is the default (RFC 9000 sections 18.2 and 19.3).
+ack_delay_field :: proc(ms: i64) -> u64 {
+	if ms <= 0 {
+		return 0
+	}
+	// 2^40 ms is decades: past it the value only has to stay a varint.
+	return u64(min(ms, i64(1) << 40)) * 1000 >> K_ACK_DELAY_EXPONENT
+}
+
+// ack_delay_ms is a peer's ACK Delay field in milliseconds, scaled up by the
+// exponent it advertised.
+ack_delay_ms :: proc(field, exponent: u64) -> i64 {
+	if exponent > 20 {
+		return 0
+	}
+	// Past 2^40 units the delay is longer than any max_ack_delay; the
+	// receiver caps it once the handshake is confirmed.
+	return i64((min(field, u64(1) << 40) << exponent) / 1000)
+}
+
+@(private)
+seal_and_emit :: proc(
+	c: ^Connection,
+	now: i64,
+	dst: []u8,
+	req: Recovery_Emit,
+	content: []u8,
+	stream_off: u64,
+) -> (
+	int,
+	Connection_Error,
+) {
+	if early(c) {
+		return early_seal_and_emit(c, now, dst, req, content)
+	}
+	if req.space == .Application && c.migration.enabled && c.migration.peer_blocked && !c.migration.peer_override {
+		return 0, .Not_Ready
+	}
+	if c.model.spaces[int(req.space)].discarded {
+		return 0, .Discarded
+	}
+	natural, pn_len, trunc, ok := recovery_natural(c, req)
+	if !ok {
+		c.reason = "datagram size"
+		return 0, .Protocol
+	}
+	structured := structured_size(req)
+	min_plain := len(content)
+	if min_plain < 4 {
+		min_plain = 4
+	}
+	if min_plain + 16 < structured {
+		min_plain = structured - 16
+	}
+	goal := natural
+	if req.space == .Application && c.full_size && c.max_datagram > goal {
+		goal = c.max_datagram
+	}
+	if goal > c.max_datagram {
+		goal = c.max_datagram
+	}
+	total := 0
+	header := 0
+	plain_len := min_plain
+	fitted := false
+	for _ in 0 ..< 6 {
+		header = send_header_len(c, req.space, pn_len, plain_len)
+		if header <= 0 || header > max(int) - 16 {
+			c.reason = "header length"
+			return 0, .Protocol
+		}
+		overhead := header + 16
+		if goal < overhead + min_plain {
+			goal = overhead + min_plain
+			if goal > c.max_datagram {
+				return 0, .Capacity
+			}
+		}
+		next := goal - overhead
+		if next < min_plain {
+			c.reason = "datagram size"
+			return 0, .Protocol
+		}
+		total = overhead + next
+		if next == plain_len && total == goal {
+			fitted = true
+			break
+		}
+		plain_len = next
+	}
+	if !fitted || total != goal || total > c.max_datagram || total > len(dst) || total > CONNECTION_MAX_DATAGRAM {
+		if total > c.max_datagram || total > len(dst) || total > CONNECTION_MAX_DATAGRAM {
+			return 0, .Capacity
+		}
+		c.reason = "datagram size"
+		return 0, .Protocol
+	}
+	plain: [CONNECTION_MAX_DATAGRAM]u8
+	packet: [CONNECTION_MAX_DATAGRAM]u8
+	copy(plain[:len(content)], content)
+	for i in len(content) ..< plain_len {
+		plain[i] = 0
+	}
+	level := Encryption_Level.Initial
+	full := c.model.spaces[int(req.space)].next_send
+	if req.space == .Handshake {
+		level = .Handshake
+	} else if req.space == .Application {
+		level = .One_RTT
+	}
+	if req.space == .Application {
+		hn, _, herr := short_header_encode_v1(
+			packet[:],
+			{
+				destination_id = c.peer_cid[:c.peer_cid_len],
+				packet_number = u32(trunc),
+				packet_number_length = pn_len,
+				key_phase = c.hs.one_rtt_write.phase != 0,
+			},
+		)
+		if herr != .None || hn != header {
+			c.reason = "short header"
+			return 0, .Protocol
+		}
+	} else {
+		kind := Packet_Kind.Initial
+		if req.space == .Handshake {
+			kind = .Handshake
+		}
+		hn, _, herr := long_header_encode_v1(
+			packet[:],
+			{
+				kind = kind,
+				destination_id = c.peer_cid[:c.peer_cid_len],
+				source_id = c.local_cid[:c.local_cid_len],
+				packet_number = u32(trunc),
+				packet_number_length = pn_len,
+				ciphertext_length = u64(plain_len + 16),
+			},
+		)
+		if herr != .None || hn != header {
+			c.reason = "long header"
+			return 0, .Protocol
+		}
+	}
+	sealed, serr := handshake_payload_seal(
+		&c.hs,
+		packet[header:],
+		packet[:header],
+		plain[:plain_len],
+		level,
+		full,
+	)
+	if serr != .None || sealed != plain_len + 16 {
+		return 0, .Handshake
+	}
+	if handshake_header_protection_apply(&c.hs, packet[:total], level, c.peer_cid_len) != .None {
+		return 0, .Handshake
+	}
+	sent := req
+	sent.bytes = total
+	discard: [CONNECTION_MAX_DATAGRAM]u8
+	n, err := recovery_emit(&c.model, now, discard[:], sent)
+	if err != .None {
+		c.reason = "harness emit"
+		#partial switch err {case .Congestion_Limited:
+			c.reason = "harness congestion"
+			case .Datagram_Too_Small:
+			c.reason = "harness datagram size"
+			case .Invalid_Input:
+			c.reason = "harness invalid input"
+			case .Protocol:
+			c.reason = "harness protocol"
+		}
+		return 0, map_recovery(err)
+	}
+	if n != total {
+		fail(c, "size")
+		return 0, .Protocol
+	}
+	c.ecn.output = ecn_mark(&c.ecn.sender)
+	ecn_sent(&c.ecn.sender, int(req.space), c.ecn.output)
+	c.output_eliciting = false
+	for &p in c.model.packets[int(req.space)] {
+		if p.active && p.number == full {
+			p.ecn_mark = u8(c.ecn.output)
+			c.output_eliciting = p.ack_eliciting
+			break
+		}
+	}
+	copy(dst[:total], packet[:total])
+	_ = stream_off
+	return total, .None
+}
+
+@(private)
+send_header_len :: proc(c: ^Connection, space: Space, pn_len, plain_len: int) -> int {
+	if space == .Application && c.hs.have_one_rtt {
+		return 1 + c.peer_cid_len + pn_len
+	}
+	n, ok := long_header_len(c, space, pn_len, plain_len + 16)
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+// Records free for streams that are open at the same time. A stream gives its
+// record back once it is closed in both directions and acknowledged.
+remaining_stream_records :: proc(c: ^Connection) -> int {
+	if c == nil || !c.initialized {
+		return 0
+	}
+	buffers, model := 0, 0
+	for b in c.bufs {
+		if !b.used {
+			buffers += 1
+		}
+	}
+	for s in c.model.streams {
+		if !s.active {
+			model += 1
+		}
+	}
+	return min(buffers, model)
+}
+
+// Admission is read-only. A closed ID reports Protocol; an ID that would skip
+// the next stream of its kind reports Stream_Order.
+stream_admission :: proc(c: ^Connection, id: u64) -> Connection_Error {
+	if e := usable(c); e != .None {
+		return e
+	}
+	if id >= u64(1) << 62 {
+		return .Invalid
+	}
+	if !our_stream(c, id) {
+		if find_buf(c, id) != nil {
+			return .None
+		}
+		return .Invalid
+	}
+	if id >> 2 < c.opened[id & 3] {
+		if find_buf(c, id) != nil {
+			return .None
+		}
+		return .Protocol
+	}
+	if id >> 2 > c.opened[id & 3] {
+		return .Stream_Order
+	}
+	_, limit := send_limits(c, id)
+	if id / 4 >= limit {
+		return .Flow_Control
+	}
+	if find_buf(c, id) == nil && remaining_stream_records(c) <= 0 {
+		return .Capacity
+	}
+	return .None
+}
+
+close_with_application_error :: proc(c: ^Connection, code: u64) -> Connection_Error {
+	if e := usable(c); e != .None {
+		return e
+	}
+	if code >= u64(1) << 62 || !c.hs.have_one_rtt || !c.hs.one_rtt_write.initialized {
+		return .Invalid
+	}
+	c.close_application = true
+	c.close_error = code
+	c.want_close = true
+	return .None
+}
+
+// Read-only terminal deadline query for event loops that poll at/after expiry.
+drain_complete :: proc(c: ^Connection, now: i64) -> bool {
+	return c != nil &&
+		c.initialized &&
+		(c.phase == .Closed || c.phase == .Failed || c.phase == .Draining && now >= c.draining_until)
+}
+
+stop_sending_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Error {
+	if e := usable(c); e != .None {
+		return e
+	}
+	if code >= u64(1) << 62 {
+		return .Invalid
+	}
+	// A closed stream has nothing left to stop.
+	if stream_closed(c, id) {
+		return .None
+	}
+	b := find_buf(c, id)
+	if b == nil {
+		return .Protocol
+	}
+	if b.want_stop {
+		if b.stop_error == code {
+			return .None
+		}
+		return .Protocol
+	}
+	// The receive side may already have ended; then nothing else holds the record.
+	b.want_stop = true
+	b.stop_error = code
+	reap(c)
+	return .None
+}
+
+receive_reset_error :: proc(c: ^Connection, id: u64) -> (u64, bool) {
+	if c != nil {
+		if b := find_buf(c, id); b != nil && b.recv_reset {
+			return b.recv_reset_error, true
+		}
+	}
+	return 0, false
+}
+
+receive_stop_error :: proc(c: ^Connection, id: u64) -> (u64, bool) {
+	if c != nil {
+		if b := find_buf(c, id); b != nil && b.stop {
+			return b.received_stop_error, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
+	if !journal_room(c) {
+		return 0, .None, false
+	}
+	for &b in c.bufs {
+		if !b.used || !b.want_stop || b.stop_acked || b.stop_sent && !b.stop_retry {
+			continue
+		}
+		frame: [64]u8
+		frame[0] = 0x05
+		at, ok := put_varint(frame[:], 1, b.id)
+		if ok {
+			at, ok = put_varint(frame[:], at, b.stop_error)
+		}
+		if !ok {
+			return 0, .Capacity, true
+		}
+		pn := c.model.spaces[2].next_send
+		n, e := seal_and_emit(
+			c,
+			now,
+			dst,
+			Recovery_Emit{space = .Application, ping = true, probe = c.force_probe},
+			frame[:at],
+			0,
+		)
+		if e != .None {
+			return n, e, true
+		}
+		c.force_probe = false
+		if !record_tx(c, {pn = pn, id = b.id, stop = true}) {
+			fail(c, "stop retention", 0x1)
+			return 0, .Failed, true
+		}
+		b.stop_sent = true
+		b.stop_retry = false
+		return n, .None, true
+	}
+	return 0, .None, false
+}
+
+Timing_Stats :: struct {
+	negotiated_timeout_ms:                           u64,
+	effective_timeout_ms, remaining_ms, base_pto_ms: i64,
+	expired:                                         bool,
+}
+
+// Transfer the wire driver's clock without restarting activity at TLS adoption.
+configure_timing :: proc(
+	c: ^Connection,
+	state: Idle_State,
+	peer_max_ack_delay_ms: u64 = 25,
+	peer_ack_delay_exponent: u64 = K_ACK_DELAY_EXPONENT,
+) -> Connection_Error {
+	if c == nil || !c.initialized || peer_max_ack_delay_ms >= 1 << 14 || peer_ack_delay_exponent > 20 {
+		return .Invalid
+	}
+	c.idle = state
+	c.model.max_ack_delay = i64(peer_max_ack_delay_ms)
+	c.model.peer_ack_delay_exponent = peer_ack_delay_exponent
+	return .None
+}
+
+timing_stats :: proc(c: ^Connection, now: i64) -> Timing_Stats {
+	if c == nil {
+		return {}
+	}
+	pto := recovery_base_pto(&c.model)
+	if c.idle_expired {
+		pto = c.idle_expiry_pto
+	}
+	result := Timing_Stats {
+		negotiated_timeout_ms = idle_negotiated(&c.idle),
+		effective_timeout_ms  = idle_period(&c.idle, pto),
+		base_pto_ms           = pto,
+		expired               = c.idle_expired,
+	}
+	if at, armed := idle_deadline(&c.idle, pto); armed {
+		result.remaining_ms = max(0, at - now)
+	}
+	return result
+}
+
+// Call only after successful datagram transmission; output preparation is not I/O.
+output_sent :: proc(c: ^Connection, now: i64, ack_eliciting: bool) {
+	if c != nil && !idle_tick(c, now) && !c.idle_expired {
+		idle_sent(&c.idle, now, ack_eliciting)
+	}
+}
+
+output_ack_eliciting :: proc(c: ^Connection) -> bool {return c != nil && c.output_eliciting}
+
+idle_tick :: proc(c: ^Connection, now: i64) -> bool {
+	if c == nil || !c.initialized {
+		return false
+	}
+	if c.idle_expired {
+		return true
+	}
+	if c.phase == .Closed || c.phase == .Draining || c.phase == .Failed || c.want_close {
+		return false
+	}
+	pto := recovery_base_pto(&c.model)
+	if !idle_expired(&c.idle, pto, now) {
+		return false
+	}
+	clock := c.idle
+	connection_destroy(c)
+	c.idle = clock
+	c.idle_expired = true
+	c.idle_expiry_pto = pto
+	c.initialized = true
+	c.phase = .Closed
+	c.reason = "idle timeout"
+	return true
+}
+
+@(private)
+application_pto_confirmed :: proc(c: ^Connection) -> bool {
+	return c != nil && !early(c) && (c.role == .Server || c.seen_done)
+}
+
+@(private)
+reset_now :: proc() -> i64 {return time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond)}
+
+@(private)
+migration_release_local :: proc(c: ^Connection, entry: ^CID_Entry) {
+	if c.migration.reset_secrets != nil && entry.reset_lease.held {
+		_ = reset_cid_release(c.migration.reset_secrets, &entry.reset_lease, reset_now())
+	}
+}
+
+@(private)
+migration_release_secrets :: proc(c: ^Connection) {
+	for &entry in c.migration.local {migration_release_local(c, &entry)}
+}
+
+was_stateless_reset :: proc(c: ^Connection) -> bool {return c != nil && c.stateless_reset}
+
+@(private)
+reset_terminal :: proc(c: ^Connection) {
+	cancel(c)
+	recovery_destroy(&c.model)
+	crypto.zero_explicit(&c.migration, size_of(c.migration))
+	crypto.zero_explicit(&c.crypto_mem, size_of(c.crypto_mem))
+	crypto.zero_explicit(&c.udp_hold, size_of(c.udp_hold))
+	crypto.zero_explicit(&c.tx, size_of(c.tx))
+	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
+	c.stateless_reset = true
+}
+
+@(private)
+discard_reset :: proc(c: ^Connection, packet: []u8) -> Connection_Error {
+	if observe_unrouted_reset(c, packet) {
+		return .Stateless_Reset
+	}
+	return .Discarded
+}
+
+// Unknown CID prefixes are normal in stateless resets. Authentication is tried
+// with copied read keys first: valid packets never trigger suffix matching and
+// an unknown-CID key update must not change the live read generation.
+observe_unrouted_reset :: proc(c: ^Connection, packet: []u8) -> bool {
+	if c == nil ||
+	   !c.initialized ||
+	   c.phase != .Established ||
+	   !c.hs.have_one_rtt ||
+	   len(packet) < 21 ||
+	   len(packet) > CONNECTION_MAX_DATAGRAM ||
+	   packet[0] & 0xc0 != 0x40 {
+		return false
+	}
+	tokens: [CID_SLOTS][16]u8
+	n := peer_reset_tokens(c, tokens[:])
+	if n == 0 {
+		return false
+	}
+	if reset_packet_authenticated(c, packet) {
+		return false
+	}
+	matched := 0
+	for i in 0 ..< n {matched |= crypto.compare_constant_time(packet[len(packet) - 16:], tokens[i][:])}
+	crypto.zero_explicit(&tokens, size_of(tokens))
+	if matched != 0 {
+		reset_terminal(c)
+		return true
+	}
+	return false
+}
+
+@(private)
+reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
+	keys := c.hs.one_rtt_read
+	defer packet_keys_clear(&keys)
+	buf: [CONNECTION_MAX_DATAGRAM]u8
+	copy(buf[:], packet)
+	raw := buf[:len(packet)]
+	if header_protection_remove(raw, &keys, .One_RTT, c.local_cid_len) != .None {
+		return false
+	}
+	view, consumed, e := packet_decode_v1(raw, c.local_cid_len)
+	if e != .None || consumed != len(raw) || view.kind != .One_RTT {
+		return false
+	}
+	fields, fe := unprotected_fields_decode(view, raw)
+	if fe != .None {
+		return false
+	}
+	pn, pe := handshake_reconstruct_pn(
+		&c.hs,
+		.One_RTT,
+		u64(fields.packet_number),
+		fields.packet_number_length * 8,
+	); if pe != .None {
+		return false
+	}
+	end := fields_header_end(raw, c.local_cid_len)
+	if end <= 0 || end >= len(raw) {
+		return false
+	}
+	plain: [CONNECTION_MAX_DATAGRAM]u8
+	defer crypto.zero_explicit(&plain, size_of(plain))
+	_, oe := payload_open(plain[:], raw[:end], raw[end:], &keys, pn)
+	return oe == .None || oe == .Invalid_Header && fields.reserved_bits != 0
+}
+
+// Shadow datagrams exist only so recovery_receive/emit can account for a real
+// UDP length. They are not sent and they are not a second recovery model.
+structured_size :: proc(req: Recovery_Emit) -> int {
+	n := 6
+	if req.attach_ack {
+		n += 33
+	}
+	if req.stream {
+		n += 19 + req.stream_len
+	}
+	if req.reset {
+		n += 16
+	}
+	if req.max_data {
+		n += 8
+	}
+	if req.stop_sending {
+		n += 8
+	}
+	return n
+}
+
+long_header_len :: proc(c: ^Connection, space: Space, pn_len, body: int) -> (int, bool) {
+	token := 0
+	if space == .Initial {
+		token = 1
+	}
+	length := u64(pn_len + body)
+	lw, err := varint_size(length)
+	if err != .None {
+		return 0, false
+	}
+	return 7 + c.model.peer_cid_len + c.model.local_cid_len + token + lw + pn_len, true
+}
+
+// Size recovery_emit would accept for req.bytes == 0, including the Initial floor.
+recovery_natural :: proc(c: ^Connection, req: Recovery_Emit) -> (int, int, u64, bool) {
+	sp := c.model.spaces[int(req.space)]
+	pn_len, trunc, err := pn_wire_length(sp.next_send, sp.has_largest_acked, sp.largest_acked)
+	if err != .None {
+		return 0, 0, 0, false
+	}
+	structured := structured_size(req)
+	eliciting := req.ping || req.stream || req.reset || req.stop_sending || req.max_data || req.handshake_confirmed
+	min_size := 0
+	if req.space == .Initial && (c.model.role == .Client || eliciting) {
+		min_size = K_MIN_INITIAL_DATAGRAM
+	}
+	if req.space == .Application && (c.model.handshake_confirmed||req.connection_close) {
+		header := 1 + c.model.peer_cid_len + pn_len
+		natural := header + structured
+		if natural < min_size {
+			natural = min_size
+		}
+		return natural, pn_len, trunc, natural <= c.model.max_datagram_size && natural >= header + structured
+	}
+	// A 2-byte length varint can push the Initial floor from 1200 to 1201.
+	// Clamp to max_datagram and solve again. recovery_emit accepts 1200.
+	body := structured
+	for _ in 0 ..< 4 {
+		header, ok := long_header_len(c, req.space, pn_len, body)
+		if !ok {
+			return 0, 0, 0, false
+		}
+		natural := header + body
+		want := natural
+		if want < min_size {
+			want = min_size
+		}
+		if want > c.model.max_datagram_size {
+			want = c.model.max_datagram_size
+		}
+		if want < min_size || want < header + structured || want > c.model.max_datagram_size {
+			return 0, 0, 0, false
+		}
+		if natural == want {
+			return want, pn_len, trunc, true
+		}
+		body = want - header
+	}
+	return 0, 0, 0, false
+}
+
+put_u16 :: proc(dst: []u8, v: u16) {
+	dst[0] = u8(v >> 8)
+	dst[1] = u8(v)
+}
+
+put_u32 :: proc(dst: []u8, v: u32) {
+	for i in 0 ..< 4 {
+		dst[i] = u8((v >> uint((3 - i) * 8)) & 255)
+	}
+}
+
+put_u64 :: proc(dst: []u8, v: u64) {
+	for i in 0 ..< 8 {
+		dst[i] = u8((v >> uint((7 - i) * 8)) & 255)
+	}
+}
+
+write_body :: proc(dst: []u8, req: Recovery_Emit, stream_off: u64) -> (int, bool) {
+	need := structured_size(req)
+	if len(dst) < need {
+		return 0, false
+	}
+	for i in 0 ..< need {
+		dst[i] = 0
+	}
+	put_u32(dst, RECOVERY_WIRE_MAGIC)
+	dst[4] = RECOVERY_WIRE_VERSION
+	flags: u8
+	at := 6
+	if req.attach_ack {
+		flags |= RECOVERY_FLAG_ACK
+		put_u64(dst[at:], req.ack_largest)
+		put_u64(dst[at + 8:], req.ack_smallest)
+		put_u64(dst[at + 16:], u64(req.ack_delay))
+		dst[at + 24] = 0
+		put_u64(dst[at + 25:], 0)
+		at += 33
+	}
+	if req.ping {
+		flags |= RECOVERY_FLAG_PING
+	}
+	if req.stream {
+		flags |= RECOVERY_FLAG_STREAM
+		put_u64(dst[at:], req.stream_id)
+		put_u64(dst[at + 8:], stream_off)
+		put_u16(dst[at + 16:], u16(req.stream_len))
+		dst[at + 18] = 1 if req.fin else 0
+		at += 19 + req.stream_len
+	}
+	if req.reset {
+		flags |= RECOVERY_FLAG_RESET
+		put_u64(dst[at:], req.stream_id)
+		put_u64(dst[at + 8:], req.reset_final)
+		at += 16
+	}
+	if req.max_data {
+		flags |= RECOVERY_FLAG_MAX_DATA
+		put_u64(dst[at:], req.max_data_value)
+		at += 8
+	}
+	if req.stop_sending {
+		flags |= RECOVERY_FLAG_STOP
+		put_u64(dst[at:], req.stream_id)
+		at += 8
+	}
+	if req.connection_close {
+		flags |= RECOVERY_FLAG_CLOSE
+	}
+	if req.handshake_confirmed {
+		flags |= RECOVERY_FLAG_CONFIRM
+	}
+	dst[5] = flags
+	return need, true
+}
+
+// already_received mirrors the recovery model's receive window without mutating it.
+already_received :: proc(sp: Recovery_Space_State, pn: u64) -> bool {
+	if !sp.has_recv {
+		return false
+	}
+	if pn < sp.recv_base {
+		return sp.largest_recv - pn >= u64(K_RECV_WINDOW)
+	}
+	if pn >= sp.recv_base + u64(K_RECV_WINDOW) {
+		return false
+	}
+	bit := uint(pn - sp.recv_base)
+	return sp.recv_bits & (u64(1) << bit) != 0
+}
+
+// Unprotected datagram of exactly len(dst) bytes. Destination CID is local.
+shadow_packet :: proc(
+	c: ^Connection,
+	dst: []u8,
+	space: Space,
+	pn_len: int,
+	truncated: u64,
+	req: Recovery_Emit,
+	stream_off: u64,
+) -> bool {
+	if len(dst) == 0 || pn_len < 1 || pn_len > 4 {
+		return false
+	}
+	header := 0
+	if space == .Application {
+		n, _, err := short_header_encode_v1(dst, {
+			destination_id = c.local_cid[:c.local_cid_len],
+			packet_number = u32(truncated),
+			packet_number_length = pn_len,
+		})
+		if err != .None || n >= len(dst) {
+			return false
+		}
+		header = n
+	} else {
+		kind := Packet_Kind.Initial
+		if space == .Handshake {
+			kind = .Handshake
+		}
+		solved := 0
+		for _ in 0 ..< 4 {
+			if solved >= len(dst) {
+				return false
+			}
+			next, ok := long_header_len(c, space, pn_len, len(dst) - solved)
+			if !ok {
+				return false
+			}
+			if next == solved && solved != 0 {
+				break
+			}
+			solved = next
+		}
+		if solved <= 0 || solved >= len(dst) {
+			return false
+		}
+		n, _, err := long_header_encode_v1(dst, {
+			kind = kind,
+			destination_id = c.local_cid[:c.local_cid_len],
+			source_id = c.peer_cid[:c.peer_cid_len],
+			packet_number = u32(truncated),
+			packet_number_length = pn_len,
+			ciphertext_length = u64(len(dst) - solved),
+		})
+		if err != .None || n != solved {
+			return false
+		}
+		header = n
+	}
+	written, ok := write_body(dst[header:], req, stream_off)
+	if !ok {
+		return false
+	}
+	for i in header + written ..< len(dst) {
+		dst[i] = 0
+	}
+	return true
+}
+
+POST_HANDSHAKE_CAP :: 4096
+
+@(private)
+Post_Handshake_Packet :: struct {
+	active:     bool,
+	pn, offset: u64,
+	n:          int,
+}
+
+@(private)
+Post_Handshake_State :: struct {
+	send, receive:           [POST_HANDSHAKE_CAP]u8,
+	acked, present:          [POST_HANDSHAKE_CAP]bool,
+	send_base, receive_base: u64,
+	send_n, send_off:        int,
+	packets:                 [CONNECTION_PACKETS]Post_Handshake_Packet,
+}
+
+// Copies Application-level TLS handshake bytes. Capacity failure is atomic;
+// accepted bytes remain owned until their containing packets are acknowledged.
+queue_post_handshake :: proc(c: ^Connection, bytes: []u8) -> Connection_Error {
+	if c == nil || !c.initialized {
+		return .Invalid
+	}
+	if c.cancelled || c.phase == .Closed || c.phase == .Failed {
+		return .Closed
+	}
+	state := &c.post_handshake
+	if len(bytes) > POST_HANDSHAKE_CAP - state.send_n ||
+	   u64(len(bytes)) > max(u64) - state.send_base - u64(state.send_n) {
+		return .Capacity
+	}
+	copy(state.send[state.send_n:], bytes)
+	state.send_n += len(bytes)
+	return .None
+}
+
+// Borrow until the next connection mutation. Consumption, never this query,
+// advances the Application CRYPTO stream; retransmitted bytes are not redelivered.
+peek_post_handshake :: proc(c: ^Connection) -> []u8 {
+	if c == nil || !c.initialized || c.cancelled {
+		return nil
+	}
+	n := 0
+	for n < POST_HANDSHAKE_CAP && c.post_handshake.present[n] {n += 1}; return c.post_handshake.receive[:n]
+}
+
+consume_post_handshake :: proc(c: ^Connection, n: int) -> Connection_Error {
+	if n < 0 || n > len(peek_post_handshake(c)) {
+		return .Invalid
+	}
+	if n == 0 {
+		return .None
+	}
+	state := &c.post_handshake
+	copy(state.receive[:], state.receive[n:])
+	copy(state.present[:], state.present[n:])
+	for i in POST_HANDSHAKE_CAP - n ..< POST_HANDSHAKE_CAP {state.receive[i] = 0; state.present[i] = false}
+	state.receive_base += u64(n)
+	return .None
+}
+
+@(private)
+post_handshake_clear :: proc(c: ^Connection) {crypto.zero_explicit(&c.post_handshake, size_of(c.post_handshake))}
+
+@(private)
+post_handshake_rewind :: proc(c: ^Connection) {c.post_handshake.send_off = 0}
+
+@(private)
+post_handshake_received :: proc(c: ^Connection, offset: u64, data: []u8) -> Connection_Error {
+	state := &c.post_handshake
+	off := offset
+	rest := data
+	if u64(len(rest)) > max(u64) - off {
+		return .Protocol
+	}
+	if off < state.receive_base {
+		skip := min(u64(len(rest)), state.receive_base - off)
+		rest = rest[int(skip):]
+		off += skip
+	}
+	if len(rest) == 0 {
+		return .None
+	}
+	if off - state.receive_base > POST_HANDSHAKE_CAP ||
+	   u64(len(rest)) > POST_HANDSHAKE_CAP - (off - state.receive_base) {
+		return .Capacity
+	}
+	start := int(off - state.receive_base)
+	// Validate every overlap before changing any bytes.
+	for b, i in rest {
+		at := start + i
+		if state.present[at] && state.receive[at] != b {
+			return .Protocol
+		}
+	}
+	for b, i in rest {at := start + i; state.receive[at] = b; state.present[at] = true}
+	return .None
+}
+
+@(private)
+post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
+	if !p.ack {
+		return
+	}
+	state := &c.post_handshake
+	for &sent in state.packets {
+		if !sent.active {
+			continue
+		}
+		matched := false
+		for ri in 0 ..< p.ack_n {
+			interval := p.ack_ranges[ri]
+			if sent.pn >= interval[0] && sent.pn <= interval[1] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for i in 0 ..< sent.n {
+			off := sent.offset + u64(i)
+			if off >= state.send_base && off < state.send_base + u64(state.send_n) {
+				state.acked[int(off - state.send_base)] = true
+			}
+		}
+		sent = {}
+	}
+	prefix := 0
+	for prefix < state.send_n && state.acked[prefix] {prefix += 1}
+	if prefix > 0 {
+		copy(state.send[:], state.send[prefix:])
+		copy(state.acked[:], state.acked[prefix:])
+		for i in state.send_n - prefix ..< state.send_n {state.send[i] = 0; state.acked[i] = false}
+		state.send_n -= prefix
+		state.send_off = max(0, state.send_off - prefix)
+		state.send_base += u64(prefix)
+	}
+}
+
+@(private)
+post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
+	state := &c.post_handshake
+	for state.send_off < state.send_n && state.acked[state.send_off] {state.send_off += 1}
+	if state.send_off == state.send_n {
+		return 0, .None, false
+	}
+	// Retire lost journal entries; their bytes remain queued for PTO replay.
+	for &sent in state.packets {
+		if sent.active {
+			live := false
+			for packet in c.model.packets[int(Space.Application)] {
+				if packet.active && packet.number == sent.pn {
+					live = true
+					break
+				}
+			}
+			if !live {
+				sent = {}
+			}
+		}
+	}
+	slot: ^Post_Handshake_Packet
+	for &sent in state.packets {
+		if !sent.active {
+			slot = &sent
+			break
+		}
+	}
+	if slot == nil {
+		return 0, .Capacity, true
+	}
+	n := min(state.send_n - state.send_off, c.max_datagram / 2)
+	for i in 1 ..< n {
+		if state.acked[state.send_off + i] {
+			n = i
+			break
+		}
+	}
+	request := Recovery_Emit {
+		space     = .Application,
+		ping      = true,
+		more_data = state.send_off + n < state.send_n,
+		probe     = c.force_probe,
+	}
+	attach_ack(c, &request, .Application, now)
+	frame: [CONNECTION_MAX_DATAGRAM]u8
+	at, ok := encode_ack_if(c, frame[:], 0, request)
+	if !ok {
+		return 0, .Protocol, true
+	}
+	offset := state.send_base + u64(state.send_off)
+	at, ok = encode_crypto(frame[:], at, offset, state.send[state.send_off:state.send_off + n])
+	if !ok {
+		return 0, .Protocol, true
+	}
+	pn := c.model.spaces[int(Space.Application)].next_send
+	written, e := seal_and_emit(c, now, dst, request, frame[:at], 0)
+	if e != .None {
+		return 0, e, true
+	}
+	slot^ = {
+		active = true,
+		pn     = pn,
+		offset = offset,
+		n      = n,
+	}
+	state.send_off += n
+	c.force_probe = false
+	return written, .None, true
+}

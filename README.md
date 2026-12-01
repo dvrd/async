@@ -4,7 +4,7 @@ async is a task scheduler, reactor, sockets, TLS, QUIC and offload pool for Odin
 
 ## Requirements
 
-The library builds only against the Odin fork at `~/dev/oss/Odin`; `odin` on `PATH` must be that compiler, or set `ODIN` to it. `ODIN_COMMIT` records the fork commit that CI tests with. The library takes `core:net`, `core:crypto/x509` and `core:encoding/pem` from the fork, so a stock Odin does not compile it. Running the suites needs Homebrew tools (curl with HTTP/3, nghttp2, ngtcp2, Go and more; [docs/testing.md](docs/testing.md) lists them); using the library needs only the compiler.
+The library builds only against the Odin fork at `~/dev/oss/Odin`; `odin` on `PATH` must be that compiler, or set `ODIN` to it. `ODIN_COMMIT` records the fork commit that CI tests with. The library takes `core:net`, `core:crypto/x509` and `core:encoding/pem` from the fork, so a stock Odin does not compile it. Running the suites needs more tools (curl with HTTP/3, nghttp2, nghttp3, ngtcp2 and more, from Homebrew or apt; [docs/testing.md](docs/testing.md) lists them); using the library needs only the compiler.
 
 ## Depending on it
 
@@ -36,7 +36,7 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 
 A handler that streams its body or reads the request first keeps its state in `request.user` and its `Exchange_Body` alive until `request_closed`: `response_exchange_init`, `exchange_respond`, `exchange_submit`, `exchange_finish` and `response_send`, then `exchange_destroy` once the request closed.
 
-`server_begin` runs on the server's task. Leave `Server_Config.tls` nil for cleartext HTTP/1.1; with a credential store from `credential_store_from_pem` and `protocols = {.HTTP1, .H2, .H3}` the same handler serves all three versions at one port.
+`server_begin` runs on the server's task. Leave `Server_Config.tls` nil for cleartext HTTP/1.1; with `certificates` from `certificate_from_pem` (or a `get_certificate` callback that picks one per ClientHello) and `protocols = {.HTTP1, .H2, .H3}` the same handler serves all three versions at one port.
 
 ## A client
 
@@ -47,7 +47,7 @@ A `Client` is one origin's connections. `client_exchange_begin` starts a request
 		dial = {host = "127.0.0.1", port = 8080},
 	}
 	f.error = async.client_begin(&f.client, &f.task, config)
-	if f.error.kind == .None {
+	if f.error == nil {
 		f.request = {
 			method = .GET,
 			url    = "http://127.0.0.1:8080/hello",
@@ -59,11 +59,11 @@ A `Client` is one origin's connections. `client_exchange_begin` starts a request
 
 ## A websocket
 
-`server_websocket_accept` turns a request into a `WS_Session` over HTTP/1.1, HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220). The complete echo server is [examples/websocket/main.odin](examples/websocket/main.odin):
+`ws_accept` turns a request into a `WS_Session` over HTTP/1.1, HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220). The complete echo server is [examples/websocket/main.odin](examples/websocket/main.odin):
 
 ```odin
 echo :: proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
-	async.ws_message_send(s, message.kind, message.payload)
+	async.ws_session_message_send(s, message.kind, message.payload)
 }
 
 handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
@@ -88,9 +88,9 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 	if state.open {
 		return .Waiting
 	}
-	error := async.server_websocket_accept(r, w, {}, &state.session, {events = {on_message = echo}})
-	#partial switch error.kind {
-	case .None:
+	error := async.ws_accept(r, w, {}, &state.session, {events = {on_message = echo}})
+	switch error {
+	case nil:
 		state.open = true
 	case .Pending:
 	case:
@@ -126,7 +126,7 @@ Start at the top and go down only when the common case does not fit:
 ## Documentation
 
 - [docs/naming.md](docs/naming.md): the prefixes, lifecycle verbs and parameter order every facade follows.
-- [docs/errors.md](docs/errors.md): one `Error` with one kind per condition, failure accessors and teardown after cancel.
+- [docs/errors.md](docs/errors.md): one `Error` union of causes, the failure accessors and teardown after cancel.
 - [docs/configs.md](docs/configs.md): the rules every config follows, budget scopes and timeouts.
 - [docs/migration.md](docs/migration.md): what each release changed and what to check.
 - [docs/architecture.md](docs/architecture.md): the capsule layers and the facades.

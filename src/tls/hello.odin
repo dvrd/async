@@ -43,14 +43,6 @@ Client_Hello :: struct {
 	alpn_protocols:    []string,
 }
 
-@(private)
-Client_Hello_Error :: enum {
-	None,
-	Invalid_Server_Name,
-	Destination_Undersized,
-	Invalid_ALPN,
-}
-
 // Accept IP literals for certificate verification, but omit them from SNI.
 // DNS names must already be ASCII (use IDNA conversion before configuring).
 @(private)
@@ -103,7 +95,7 @@ engine_client_hello_encode :: proc(
 	hello: Client_Hello,
 ) -> (
 	written: int,
-	err: Client_Hello_Error,
+	err: Error,
 ) {
 	if !server_name_valid(hello.server_name) {
 		return 0, .Invalid_Server_Name
@@ -165,7 +157,7 @@ engine_client_hello_encode :: proc(
 			written += len(protocol)
 		}
 	}
-	return written, .None
+	return written, nil
 }
 
 @(private)
@@ -216,7 +208,7 @@ compatible_client_hello_encode :: proc(
 	hello: Client_Hello,
 ) -> (
 	written: int,
-	err: Client_Hello_Error,
+	err: Error,
 ) {
 	if !server_name_valid(hello.server_name) {
 		return 0, .Invalid_Server_Name
@@ -328,7 +320,7 @@ compatible_client_hello_encode :: proc(
 	if at != 4+body_size {
 		return 0, .Destination_Undersized
 	}
-	return at, .None
+	return at, nil
 }
 
 // First flight of the Upstream offer, laid out as upstream's ClientHello:
@@ -351,7 +343,7 @@ upstream_client_hello_encode :: proc(
 	verbatim: bool = false,
 ) -> (
 	written: int,
-	err: Client_Hello_Error,
+	err: Error,
 ) {
 	if !verbatim && !server_name_valid(hello.server_name) {
 		return 0, .Invalid_Server_Name
@@ -478,7 +470,7 @@ upstream_client_hello_encode :: proc(
 	if at != 4 + body_size {
 		return 0, .Destination_Undersized
 	}
-	return at, .None
+	return at, nil
 }
 
 @(private)
@@ -522,40 +514,10 @@ Server_Hello :: struct {
 	key_share_size:    int,
 }
 
-@(private)
-Server_Hello_Error :: enum {
-	None,
-	Truncated,
-	Unexpected_Handshake_Type,
-	Length_Mismatch,
-	Invalid_Legacy_Version,
-	Session_ID_Mismatch,
-	Unoffered_Cipher,
-	Invalid_Compression,
-	Extension_Length_Mismatch,
-	Duplicate_Extension,
-	Unsupported_Extension,
-	Missing_Supported_Versions,
-	Unsupported_Version,
-	Missing_Key_Share,
-	Unoffered_Group,
-	Invalid_Key_Share_Length,
-	Hello_Retry_Unsupported,
-	Invalid_Hello_Retry_Request,
-	Missing_Retry_Cookie,
-	Invalid_Retry_Cookie,
-	Retry_Cookie_Oversized,
-	Invalid_Retry_Group,
-	Repeated_Hello_Retry,
-	Invalid_Retry_Client_Hello,
-	// The share is well framed but not the size its group requires.
-	Key_Share_Size_Mismatch,
-}
-
 // RFC 8446 sections 4.1.3, 4.1.4, 4.2.1, and 4.2.8. Validates against the
 // fixed offer in client_hello_encode. This does not authenticate the peer.
 @(private)
-engine_server_hello_decode :: proc(wire: []u8, allow_psk: bool = false) -> (hello: Server_Hello, err: Server_Hello_Error) {
+engine_server_hello_decode :: proc(wire: []u8, allow_psk: bool = false) -> (hello: Server_Hello, err: Error) {
 	return server_hello_decode_offered(wire, COMPATIBLE_CIPHER_SUITES, COMPATIBLE_GROUPS, allow_psk)
 }
 
@@ -571,12 +533,12 @@ server_hello_decode_offered :: proc(
 	session_id: []u8 = nil,
 ) -> (
 	hello: Server_Hello,
-	err: Server_Hello_Error,
+	err: Error,
 ) {
 	if len(wire) < 4 do return {}, .Truncated
 
 	if wire[0] != cast(u8)Handshake_Type.Server_Hello {
-		return {}, .Unexpected_Handshake_Type
+		return {}, .Not_A_Server_Hello
 	}
 
 	if handshake_body_size(wire) + 4 != len(wire) {
@@ -644,7 +606,7 @@ server_hello_extensions_decode :: proc(
 	extensions_at: int = 44,
 ) -> (
 	Server_Hello,
-	Server_Hello_Error,
+	Error,
 ) {
 	version_seen, share_seen, psk_seen: bool
 	at := extensions_at
@@ -659,7 +621,7 @@ server_hello_extensions_decode :: proc(
 		switch extension {
 		case cast(u16)Extension_Type.Supported_Versions:
 			if version_seen {
-				return {}, .Duplicate_Extension
+				return {}, .Repeated_Extension
 			}
 
 			version_seen = true
@@ -671,11 +633,11 @@ server_hello_extensions_decode :: proc(
 			hello.version = hello_u16(wire, at)
 
 			if hello.version != VERSION_TLS_1_3 {
-				return {}, .Unsupported_Version
+				return {}, .Unsupported_TLS_Version
 			}
 
 		case cast(u16)Extension_Type.Key_Share:
-			if share_seen do return {}, .Duplicate_Extension
+			if share_seen do return {}, .Repeated_Extension
 
 			share_seen = true
 
@@ -700,14 +662,14 @@ server_hello_extensions_decode :: proc(
 			}
 		case 41: // pre_shared_key, identity 0 only. Early data is not accepted here.
 			if !allow_psk || psk_seen || size != 2 || hello_u16(wire, at) != 0 {
-				return {}, .Unsupported_Extension
+				return {}, .Unsolicited_Extension
 			}
 			psk_seen = true
 			hello.psk_selected = true
 		case 42:
-			return {}, .Unsupported_Extension
+			return {}, .Unsolicited_Extension
 		case:
-			return {}, .Unsupported_Extension
+			return {}, .Unsolicited_Extension
 		}
 		at += size
 	}
@@ -718,7 +680,7 @@ server_hello_extensions_decode :: proc(
 
 	if !share_seen do return {}, .Missing_Key_Share
 
-	return hello^, .None
+	return hello^, nil
 }
 
 @(private)
@@ -1039,17 +1001,17 @@ alpn_protocols_size :: proc(protocols: []string, max_protocols: int = MAX_ALPN_P
 }
 
 @(private)
-alpn_selection_decode :: proc(data: []u8, offers: []string) -> ([]u8, Handshake_Error) {
+alpn_selection_decode :: proc(data: []u8, offers: []string) -> ([]u8, Error) {
 	if len(offers) == 0 {
-		return nil, {kind = .Unsupported_Extension}
+		return nil, .Unexpected_Extension
 	}
 	if len(data) < 4 {
-		return nil, {kind = .Malformed_Message}
+		return nil, .Malformed_Message
 	}
 	list_size := int(data[0]) << 8 | int(data[1])
 	name_size := int(data[2])
 	if list_size != len(data) - 2 || name_size == 0 || name_size != len(data) - 3 {
-		return nil, {kind = .Malformed_Message}
+		return nil, .Malformed_Message
 	}
 	selected := data[3:]
 	for offer in offers {
@@ -1057,7 +1019,7 @@ alpn_selection_decode :: proc(data: []u8, offers: []string) -> ([]u8, Handshake_
 			return selected, {}
 		}
 	}
-	return nil, {kind = .Invalid_ALPN}
+	return nil, .Unoffered_ALPN
 }
 
 @(private)

@@ -16,8 +16,8 @@ import "core:testing"
 import "core:time"
 import async "shared:async"
 
-CERT :: #load("../http/v3/testdata/rsa2048-valid.pem")
-KEY :: #load("../http/v3/testdata/rsa2048.pem")
+CERT :: #load("../../testdata/credentials/rsa2048-valid.pem")
+KEY :: #load("../../testdata/credentials/rsa2048.pem")
 SERVER_NAME :: "synthetic.invalid"
 BODY_BYTES :: 30000
 
@@ -93,14 +93,14 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 	switch async.request_path(r) {
 	case "/ws":
 		// An echo session over whichever protocol carried the request.
-		config := async.WS_Config {
+		config := async.WS_Session_Config {
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
-					_ = async.ws_message_send(s, message.kind, message.payload)
+					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
 		}
-		error := async.server_websocket_accept(r, w, {}, &a.session, config)
-		#partial switch error.kind {
-		case .None:
+		error := async.ws_accept(r, w, {}, &a.session, config)
+		switch error {
+		case nil:
 			a.ws = true
 		case .Pending:
 		case:
@@ -113,13 +113,13 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 		buffer: [4096]u8
 		for {
 			n, error := async.request_body_read(r, buffer[:])
-			#partial switch error.kind {
-			case .None:
+			switch error {
+			case nil:
 				append(&a.body, ..buffer[:n])
 				continue
 			case .Pending:
 				return .Waiting
-			case .Peer_Closed:
+			case .EOF:
 			case:
 				return .Done
 			}
@@ -129,13 +129,13 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 	case:
 		return .Done
 	}
-	assert(async.response_exchange_init(w, &a.x).kind == .None)
-	assert(async.exchange_respond(&a.x, {status = 200, content_length = i64(len(body))}).kind == .None)
+	assert(async.response_exchange_init(w, &a.x) == nil)
+	assert(async.exchange_respond(&a.x, {status = 200, content_length = i64(len(body))}) == nil)
 	chunk, copied := async.owned_copy_bounded(body, len(body))
-	assert(copied.kind == .None)
+	assert(copied == nil)
 	assert(async.exchange_submit(&a.x, &chunk) == .Accepted)
-	assert(async.exchange_finish(&a.x).kind == .None)
-	assert(async.response_send(w, &a.x).kind == .None)
+	assert(async.exchange_finish(&a.x) == nil)
+	assert(async.response_send(w, &a.x) == nil)
 	a.answered = true
 
 	return .Waiting
@@ -147,7 +147,7 @@ site_resume :: proc(data: rawptr) -> async.Resume_Result {
 		site.begun = true
 		site.begin_error = async.server_begin(&site.server, &site.task, site.config, handler, site)
 		sync.post(&site.ready)
-		if site.begin_error.kind != .None {
+		if site.begin_error != nil {
 			return .Done
 		}
 	}
@@ -159,10 +159,10 @@ site_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 Job :: struct {
 	client:   int,
-	method:   async.Http_Method,
+	method:   async.HTTP_Method,
 	path:     string,
 	body:     []u8,
-	request:  async.Http_Request,
+	request:  async.HTTP_Request,
 	url:      [96]u8,
 	x:        async.Client_Exchange,
 	begun:    bool,
@@ -193,7 +193,7 @@ runner_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !run.begun {
 		run.begun = true
 		for config, i in run.configs {
-			assert(async.client_begin(&run.clients[i], &run.task, config).kind == .None)
+			assert(async.client_begin(&run.clients[i], &run.task, config) == nil)
 		}
 	}
 	all := true
@@ -231,7 +231,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
 		error := async.client_exchange_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, 15 * time.Second))
-		if error.kind != .None {
+		if error != nil {
 			j.error, j.done = error, true
 			return
 		}
@@ -239,10 +239,10 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 	}
 	for j.sent < len(j.body) {
 		n, error := async.client_exchange_write(&j.x, j.body[j.sent:])
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			job_end(j, error)
 			return
 		}
@@ -250,10 +250,10 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 	}
 	if !j.finished {
 		error := async.client_exchange_finish(&j.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			job_end(j, error)
 			return
 		}
@@ -261,10 +261,10 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 	}
 	if !j.head {
 		head, error := async.client_exchange_head(&j.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			job_end(j, error)
 			return
 		}
@@ -273,13 +273,13 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 	buffer: [4096]u8
 	for {
 		n, error := async.client_exchange_read(&j.x, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			append(&j.received, ..buffer[:n])
 			continue
 		case .Pending:
 			return
-		case .Peer_Closed:
+		case .EOF:
 			job_end(j, {})
 		case:
 			job_end(j, error)
@@ -335,16 +335,20 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 
 	r: async.Runtime
-	assert(async.init(&r, {workers = 2, task_capacity = 32, io_capacity = 64}).kind == .None)
-	assert(async.start(&r).kind == .None)
-	store, store_error := async.credential_store_from_pem(CERT, KEY, allocator)
-	assert(store_error.kind == .None)
-	roots := new(async.Root_Pool, allocator)
+	assert(async.init(&r, {workers = 2, task_capacity = 32, io_capacity = 64}) == nil)
+	assert(async.start(&r) == nil)
+	store, store_error := async.certificate_from_pem(CERT, KEY, allocator)
+	assert(store_error == nil)
+	// Borrowed by the server until it ends.
+	certificates := [1]^async.Certificate{store}
+	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.root_pool_parse(roots, CERT, allocator) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, CERT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool, allocator)
 	defer free(pool, allocator)
-	assert(async.h3_pool_init(pool, {allocator = allocator}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = allocator}) == nil)
 
 	port := shared_port()
 	site := new(Site, allocator)
@@ -352,7 +356,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	site.r = &r
 	site.config = {
 		endpoint  = {net.IP4_Loopback, port},
-		tls       = async.Accept_TLS_Config{store = store},
+		tls       = async.Accept_TLS_Config{certificates = certificates[:]},
 		protocols = {.HTTP1, .H2, .H3},
 		quic_port = port,
 		websocket = true,
@@ -369,15 +373,15 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 			sync.post(&site.done)
 		},
 	}
-	assert(async.spawn(&r, &site.task).kind == .None)
+	assert(async.spawn(&r, &site.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&site.ready, 5 * time.Second), "the server began")
-	testing.expectf(t, site.begin_error.kind == .None, "server_begin: %v", site.begin_error)
+	testing.expectf(t, site.begin_error == nil, "server_begin: %v", site.begin_error)
 
-	if site.begin_error.kind == .None {
+	if site.begin_error == nil {
 		dial := async.Dial_Config {
 			host = "127.0.0.1",
 			port = port,
-			tls  = async.Dial_TLS{server_name = SERVER_NAME, roots = roots},
+			tls  = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots},
 		}
 		configs := [3]async.Client_Config {
 			{dial = dial, protocols = {.HTTP1}},
@@ -428,7 +432,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 				sync.post(&run.done)
 			},
 		}
-		assert(async.spawn(&r, &run.task).kind == .None)
+		assert(async.spawn(&r, &run.task) == nil)
 		finished := sync.sema_wait_with_timeout(&run.done, 40 * time.Second)
 		testing.expect(t, finished, "the client task finished")
 		if !finished {
@@ -437,7 +441,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		}
 		for &j in jobs {
 			want := expected[j.client]
-			testing.expectf(t, j.error.kind == .None && j.status == 200, "%v %s: %v %d", want, j.path, j.error, j.status)
+			testing.expectf(t, j.error == nil && j.status == 200, "%v %s: %v %d", want, j.path, j.error, j.status)
 			testing.expectf(t, j.protocol == want, "%s ran on %v (want %v)", j.path, j.protocol, want)
 			if j.method == .GET {
 				testing.expectf(t, string(j.received[:]) == fmt.tprintf("hello over %s", protocol_name(want)), "%v: %q", want, string(j.received[:]))
@@ -448,7 +452,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		}
 	}
 
-	if site.begin_error.kind == .None {
+	if site.begin_error == nil {
 		// A websocket echo over each protocol.
 		clients := new([3]WS_Client, allocator)
 		defer free(clients, allocator)
@@ -464,7 +468,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 				_ = async.cancel(&r, &c.task)
 				_ = sync.sema_wait_with_timeout(&c.finished, 10 * time.Second)
 			}
-			testing.expectf(t, c.error.kind == .None, "%v websocket: %v", c.protocol, c.error)
+			testing.expectf(t, c.error == nil, "%v websocket: %v", c.protocol, c.error)
 			testing.expectf(
 				t,
 				c.echo_n > 0 && string(c.echo[:c.echo_n]) == string(c.sent[:c.sent_n]),
@@ -483,12 +487,12 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, intrinsics.atomic_load(&site.ws_closed[p]) == 1, "%v: the server's websocket session closed cleanly", p)
 	}
 	async.h3_pool_destroy(pool)
-	async.root_pool_destroy(roots)
-	testing.expect_value(t, async.wait_idle(&r).kind, async.Error_Kind.None)
+	async.cert_pool_destroy(roots)
+	testing.expect_value(t, async.wait_idle(&r), nil)
 	async.shutdown(&r)
-	testing.expect_value(t, async.join(&r).kind, async.Error_Kind.None)
-	testing.expect_value(t, async.destroy(&r).kind, async.Error_Kind.None)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None, "store destroyed")
+	testing.expect_value(t, async.join(&r), nil)
+	testing.expect_value(t, async.destroy(&r), nil)
+	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 }
 
 // ---- A websocket client ----
@@ -503,7 +507,7 @@ WS_Client :: struct {
 	port:      int,
 	path:      string,
 	origin:    string,
-	roots:     ^async.Root_Pool,
+	roots:     ^async.Cert_Pool,
 	pool:      ^async.H3_Pool,
 	alpn:      [1]string,
 	stream:    async.Stream,
@@ -534,7 +538,7 @@ wsc_events :: proc(c: ^WS_Client) -> async.WS_Events {
 		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 			c := cast(^WS_Client)user
 			c.echo_n = copy(c.echo[:], message.payload)
-			_ = async.ws_close(s, 1000, "done")
+			_ = async.ws_session_close(s, 1000, "done")
 		},
 		on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
 			c := cast(^WS_Client)user
@@ -549,7 +553,7 @@ wsc_dial :: proc(c: ^WS_Client) -> async.Dial_Config {
 		host     = "127.0.0.1",
 		port     = c.port,
 		deadline = async.deadline_after(c.r, 15 * time.Second),
-		tls      = async.Dial_TLS{server_name = SERVER_NAME, roots = c.roots, alpn = c.alpn[:] if c.protocol == .H2 else nil},
+		tls      = async.Dial_TLS{server_name = SERVER_NAME, root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .H2 else nil},
 	}
 }
 
@@ -560,7 +564,7 @@ wsc_options :: proc(c: ^WS_Client) -> async.WS_Client_Options {
 wsc_send :: proc(c: ^WS_Client) {
 	text := fmt.bprintf(c.sent[:], "hello over %s", protocol_name(c.protocol))
 	c.sent_n = len(text)
-	if error := async.ws_message_send(&c.session, .Text, transmute([]u8)text); error.kind != .None {
+	if error := async.ws_session_message_send(&c.session, .Text, transmute([]u8)text); error != nil {
 		c.error = error
 	}
 }
@@ -576,26 +580,26 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 				options = wsc_options(c),
 				session = {events = wsc_events(c)},
 			}
-			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error.kind != .None {
+			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error != nil {
 				c.error, c.failed = error, true
 				return .Done
 			}
 		}
 		if !c.connected && !c.failed {
 			error := async.ws_dial_finish(&c.dial, &c.session)
-			if error.kind == .Pending {
+			if error == .Pending {
 				wait := async.ws_dial_wait(&c.dial)
-				if wait.kind == .Pending {
+				if wait == .Pending {
 					return .Waiting
 				}
-				if wait.kind == .None {
+				if wait == nil {
 					return .Yield
 				}
 				error = wait
 			}
-			c.status = async.ws_dial_failure(&c.dial).status
+			c.status = async.ws_dial_status(&c.dial)
 			async.ws_dial_destroy(&c.dial)
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.failed = error, true
 				async.stream_abort(&c.stream)
 			} else {
@@ -608,7 +612,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			if async.stream_quiescent(&c.stream) {
 				return .Done
 			}
-			return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 		}
 		result := async.ws_session_resume(&c.session)
 		if result == .Done {
@@ -619,7 +623,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	case .H2:
 		if !c.started {
 			c.started = true
-			if error := async.dial_begin(&c.stream, &c.task, wsc_dial(c)); error.kind != .None {
+			if error := async.dial_begin(&c.stream, &c.task, wsc_dial(c)); error != nil {
 				c.error, c.failed = error, true
 				return .Done
 			}
@@ -627,13 +631,13 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if !c.h2_on {
 			_ = async.stream_drive(&c.stream)
 			error := async.dial_finish(&c.stream)
-			if error.kind == .Pending {
-				return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+			if error == .Pending {
+				return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 			}
-			if error.kind == .None {
+			if error == nil {
 				error = async.h2_client_begin(&c.h2, &c.task, &c.stream, {})
 			}
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.failed = error, true
 				async.stream_abort(&c.stream)
 				return .Done
@@ -642,10 +646,10 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 		if !c.connected && !c.ended {
 			error := async.ws_connect_h2(&c.h2, &c.x, wsc_options(c), &c.session, {events = wsc_events(c)})
-			if error.kind == .Pending {
+			if error == .Pending {
 				return async.h2_client_resume(&c.h2)
 			}
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.ended = error, true
 				_ = async.h2_client_shutdown(&c.h2, {})
 				return async.h2_client_resume(&c.h2)
@@ -668,7 +672,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if !c.started {
 			c.started = true
 			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, wsc_options(c), wsc_dial(c), &c.session, {events = wsc_events(c)})
-			if error.kind != .None {
+			if error != nil {
 				c.error, c.failed = error, true
 				return .Done
 			}
@@ -712,7 +716,7 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 				async.stream_abort(&c.stream)
 				_ = async.stream_drive(&c.stream)
 				if !async.stream_quiescent(&c.stream) {
-					return .Waiting if async.stream_wait(&c.stream, false, false, {}).kind == .Pending else .Yield
+					return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
 				}
 			}
 			return .Done
@@ -728,6 +732,6 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 			sync.post(&c.finished)
 		},
 	}
-	assert(async.spawn(r, &c.task).kind == .None)
+	assert(async.spawn(r, &c.task) == nil)
 }
 

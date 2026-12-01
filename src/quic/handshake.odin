@@ -7,7 +7,6 @@ import "core:crypto/x509"
 import "core:mem"
 import "core:time"
 import "shared:async/tls"
-import credential_store "shared:async/tls/credentials/store"
 
 // Client and server are the QUIC roles. 0-RTT is not a level. It is installed
 // only by handshake_install_zero_rtt when the caller passes a replay-safe policy.
@@ -239,9 +238,10 @@ handshake_authenticate_server :: proc(
 	roots: []^x509.Certificate,
 	now: time.Time,
 	peer_parameters: []u8,
-	identity: ^credential_store.Store = nil,
+	certificates: []^tls.Certificate = nil,
 	allocator: mem.Allocator = context.allocator,
-	identity_lease: ^credential_store.Lease = nil,
+	get_client_certificate: tls.Get_Client_Certificate = nil,
+	get_client_certificate_user: rawptr = nil,
 	session: ^tls.Session = nil,
 	early_allowed: bool = false,
 ) -> tls.Error {
@@ -258,9 +258,10 @@ handshake_authenticate_server :: proc(
 		now,
 		h.local_parameters,
 		peer_parameters,
-		identity,
+		certificates,
 		allocator,
-		identity_lease,
+		get_client_certificate,
+		get_client_certificate_user,
 		session,
 		early_allowed,
 	)

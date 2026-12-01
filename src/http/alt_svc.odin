@@ -40,7 +40,7 @@ alt_svc_parse :: proc(value: string, out: []Alt_Svc) -> (count: int, clear: bool
 		ok: bool
 		entry, at, ok = alt_svc_alternative(value, at, end)
 		if !ok {
-			return 0, false, {kind = .Invalid_Header}
+			return 0, false, .Invalid_Header
 		}
 		seen += 1
 		if count < len(out) {
@@ -51,13 +51,13 @@ alt_svc_parse :: proc(value: string, out: []Alt_Svc) -> (count: int, clear: bool
 		at = alt_svc_ows(value, at)
 		if at < end {
 			if value[at] != ',' {
-				return 0, false, {kind = .Invalid_Header}
+				return 0, false, .Invalid_Header
 			}
 		}
 	}
 
 	if seen == 0 {
-		return 0, false, {kind = .Invalid_Header}
+		return 0, false, .Invalid_Header
 	}
 
 	return count, false, {}

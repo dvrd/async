@@ -1,6 +1,6 @@
 package main
 
-import metrics "../../tests/e2e/load107/metrics"
+import metrics "../../tests/load/load107/metrics"
 import j "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -290,7 +290,7 @@ load_main :: proc() {
 		{
 			compiler(),
 			"build",
-			join(ROOT, "tests/e2e/load107"),
+			join(ROOT, "tests/load/load107"),
 			"-o:speed",
 			"-thread-count:1",
 			"-warnings-as-errors",

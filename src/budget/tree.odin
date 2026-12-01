@@ -24,7 +24,7 @@ Scope_Tree :: struct {
 // Opens connection as a child of server with limits. A zero server leaves the
 // tree unmanaged and returns .None. .Invalid_Config if a connection is already
 // open; the scope errors of create_child otherwise.
-scope_tree_open_connection :: proc(t: ^Scope_Tree, server: Scope, limits: Limits) -> Error {
+scope_tree_open_connection :: proc(t: ^Scope_Tree, server: Scope, limits: Limits) -> Scope_Error {
 	if t == nil do return .Invalid_Handle
 	if managed(t.connection) do return .Invalid_Config
 	if !managed(server) do return .None
@@ -37,7 +37,7 @@ scope_tree_open_connection :: proc(t: ^Scope_Tree, server: Scope, limits: Limits
 // Retains another tree's connection scope instead of creating one (an HTTP/2
 // or HTTP/3 stream under its connection). The shared scope is never closed by
 // this tree. A zero connection leaves the tree unmanaged.
-scope_tree_share_connection :: proc(t: ^Scope_Tree, connection: Scope) -> Error {
+scope_tree_share_connection :: proc(t: ^Scope_Tree, connection: Scope) -> Scope_Error {
 	if t == nil do return .Invalid_Handle
 	if managed(t.connection) do return .Invalid_Config
 	if !managed(connection) do return .None
@@ -55,15 +55,15 @@ scope_tree_open_operation :: proc(
 	t: ^Scope_Tree,
 	limits: Limits,
 	backing: mem.Allocator = {},
-) -> (mem.Allocator, Allocator_Error) {
-	if t == nil do return {}, {kind = .Invalid_Handle}
+) -> (mem.Allocator, Error) {
+	if t == nil do return {}, Allocator_Error.Invalid_Handle
 	source := tree_backing(backing)
-	if operation_open(t) do return {}, {kind = .Invalid_Config}
+	if operation_open(t) do return {}, Allocator_Error.Invalid_Config
 	if !managed(t.connection) do return source, {}
 	child, failure := create_child(t.connection, limits)
-	if failure != .None do return {}, scope_failure(failure)
+	if failure != .None do return {}, failure
 	binding, created := create(child, {backing = source})
-	if created.kind != .None {
+	if created != nil {
 		_ = close(child)
 		release_scope(&child)
 		return {}, created
@@ -86,37 +86,37 @@ scope_tree_adopt_operation :: proc(
 	t: ^Scope_Tree,
 	scope: Scope,
 	backing: mem.Allocator,
-) -> (mem.Allocator, Allocator_Error) {
-	if t == nil do return {}, {kind = .Invalid_Handle}
+) -> (mem.Allocator, Error) {
+	if t == nil do return {}, Allocator_Error.Invalid_Handle
 	source := tree_backing(backing)
-	if operation_open(t) do return {}, {kind = .Invalid_Config}
+	if operation_open(t) do return {}, Allocator_Error.Invalid_Config
 	inherited := is_managed_allocator(source)
 	if !inherited && !managed(scope) do return source, {}
 	if inherited && managed(scope) {
 		current, _ := allocator_scope(source)
 		if !covers(current, scope) {
-			cause := Error.Invalid_Config
+			cause := Scope_Error.Invalid_Config
 			if !same_root(current, scope) do cause = .Foreign_Root
-			return {}, {kind = .Invalid_Config, budget = cause}
+			return {}, cause
 		}
 	}
 	if !inherited && (is_cached_allocator(source) || .Free not_in mem.query_features(source)) {
-		return {}, {kind = .Invalid_Config}
+		return {}, Allocator_Error.Invalid_Config
 	}
 	retained: Scope
 	if managed(scope) {
 		owner, refused := retain_scope(scope)
-		if refused != .None do return {}, {kind = .Invalid_Config, budget = refused}
+		if refused != .None do return {}, refused
 		retained = owner
 	}
 	binding: Binding
-	failure: Allocator_Error
+	failure: Error
 	if inherited {
 		binding, failure = retain_allocator(source)
 	} else {
 		binding, failure = create(retained, {backing = source})
 	}
-	if failure.kind != .None {
+	if failure != nil {
 		release_scope(&retained)
 		return {}, failure
 	}
@@ -128,13 +128,13 @@ scope_tree_adopt_operation :: proc(
 // connection_binding over backing (zero = process heap) the first time and
 // returns its allocator afterwards, whatever backing a later call passes. An
 // unmanaged tree returns backing.
-scope_tree_connection_allocator :: proc(t: ^Scope_Tree, backing: mem.Allocator = {}) -> (mem.Allocator, Allocator_Error) {
-	if t == nil do return {}, {kind = .Invalid_Handle}
+scope_tree_connection_allocator :: proc(t: ^Scope_Tree, backing: mem.Allocator = {}) -> (mem.Allocator, Error) {
+	if t == nil do return {}, Allocator_Error.Invalid_Handle
 	source := tree_backing(backing)
 	if !managed(t.connection) do return source, {}
 	if t.connection_binding._state == nil {
 		binding, error := create(t.connection, {backing = source})
-		if error.kind != .None do return {}, error
+		if error != nil do return {}, error
 		t.connection_binding = binding
 	}
 	return allocator(t.connection_binding), {}
@@ -171,10 +171,4 @@ tree_backing :: proc(backing: mem.Allocator) -> mem.Allocator {
 @(private)
 operation_open :: proc(t: ^Scope_Tree) -> bool {
 	return managed(t.operation) || t.binding._state != nil
-}
-
-@(private)
-scope_failure :: proc(error: Error) -> Allocator_Error {
-	if error == .Allocation_Failed do return {kind = .Allocation_Failed, budget = error}
-	return {kind = .Budget_Rejected, budget = error}
 }

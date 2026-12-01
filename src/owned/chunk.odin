@@ -18,8 +18,9 @@ Chunk :: struct {
 	user_data: rawptr,
 }
 
-Error_Kind :: enum {None, Invalid_Input, Limit_Exceeded, Allocation_Failed}
-Error :: struct {kind: Error_Kind, allocation: mem.Allocator_Error}
+Owned_Error :: enum {None, Invalid_Input, Limit_Exceeded}
+// An allocation that failed reports the allocator's own error.
+Error :: union #shared_nil {Owned_Error, mem.Allocator_Error}
 
 // Checks release ownership and that payload bytes lie within charged backing.
 // The caller still must supply an actual live allocation; raw slices cannot
@@ -41,20 +42,20 @@ valid :: proc(chunk: ^Chunk) -> bool {
 }
 
 allocate :: proc(size: int, allocator := context.allocator) -> (chunk: Chunk, error: Error) {
-	if size < 0 || allocator.procedure == nil {return {}, {kind=.Invalid_Input}}
+	if size < 0 || allocator.procedure == nil {return {}, .Invalid_Input}
 	data, allocation_error := make([]u8, size, allocator)
-	if allocation_error != nil {return {}, {kind=.Allocation_Failed, allocation=allocation_error}}
-	if size > 0 && raw_data(data) == nil {return {}, {kind=.Allocation_Failed, allocation=.Out_Of_Memory}}
+	if allocation_error != nil {return {}, allocation_error}
+	if size > 0 && raw_data(data) == nil {return {}, .Out_Of_Memory}
 	return {data=data, storage=data, allocator=allocator}, {}
 }
 
 // Convenience path for callers whose source cannot outlive the operation.
 // The limit is checked before allocation. Queue admission is still explicit.
 copy_bounded :: proc(data: []u8, limit: int, allocator := context.allocator) -> (chunk: Chunk, error: Error) {
-	if limit < 0 {return {}, {kind=.Invalid_Input}}
-	if len(data) > limit {return {}, {kind=.Limit_Exceeded}}
+	if limit < 0 {return {}, .Invalid_Input}
+	if len(data) > limit {return {}, .Limit_Exceeded}
 	chunk, error = allocate(len(data), allocator)
-	if error.kind != .None {return}
+	if error != nil {return}
 	copy(chunk.data, data)
 	return
 }
@@ -62,9 +63,9 @@ copy_bounded :: proc(data: []u8, limit: int, allocator := context.allocator) -> 
 // Adopts an entire allocation, not an interior subslice. It must have been
 // allocated with allocator and must be individually releasable by that owner.
 take_slice :: proc(source: ^[]u8, allocator := context.allocator) -> (chunk: Chunk, error: Error) {
-	if source == nil || allocator.procedure == nil {return {}, {kind=.Invalid_Input}}
-	if len(source^) < 0 {return {}, {kind=.Invalid_Input}}
-	if len(source^) > 0 && raw_data(source^) == nil {return {}, {kind=.Invalid_Input}}
+	if source == nil || allocator.procedure == nil {return {}, .Invalid_Input}
+	if len(source^) < 0 {return {}, .Invalid_Input}
+	if len(source^) > 0 && raw_data(source^) == nil {return {}, .Invalid_Input}
 	chunk = {data=source^, storage=source^, allocator=allocator}
 	source^ = nil
 	return
@@ -73,10 +74,10 @@ take_slice :: proc(source: ^[]u8, allocator := context.allocator) -> (chunk: Chu
 // Moves an array's full capacity and its original allocator without allocating
 // per-chunk metadata. Only successful adoption clears the source array.
 take_dynamic :: proc(source: ^[dynamic]u8) -> (chunk: Chunk, error: Error) {
-	if source == nil {return {}, {kind=.Invalid_Input}}
+	if source == nil {return {}, .Invalid_Input}
 	if source.allocator.procedure == nil || len(source^) < 0 || cap(source^) < 0 || len(source^) > cap(source^) ||
 	   (cap(source^) > 0 && raw_data(source^) == nil) {
-		return {}, {kind=.Invalid_Input}
+		return {}, .Invalid_Input
 	}
 	chunk = {
 		data=source^[:],
@@ -90,8 +91,8 @@ take_dynamic :: proc(source: ^[dynamic]u8) -> (chunk: Chunk, error: Error) {
 // Moves caller-owned pool/custom storage. On invalid arguments, both the
 // original slice and its owner remain unchanged. release receives all storage.
 take_custom :: proc(source: ^[]u8, payload_length: int, release: Release_Proc, user_data: rawptr) -> (chunk: Chunk, error: Error) {
-	if source == nil || release == nil || payload_length < 0 {return {}, {kind=.Invalid_Input}}
-	if payload_length > len(source^) || (len(source^) > 0 && raw_data(source^) == nil) {return {}, {kind=.Invalid_Input}}
+	if source == nil || release == nil || payload_length < 0 {return {}, .Invalid_Input}
+	if payload_length > len(source^) || (len(source^) > 0 && raw_data(source^) == nil) {return {}, .Invalid_Input}
 	chunk = {data=source^[:payload_length], storage=source^, release=release, user_data=user_data}
 	source^ = nil
 	return

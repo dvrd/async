@@ -11,7 +11,7 @@ Fetch :: struct {
 	task:     async.Task,
 	client:   async.Client,
 	exchange: async.Client_Exchange,
-	request:  async.Http_Request,
+	request:  async.HTTP_Request,
 	begun:    bool,
 	status:   int,
 	body:     [dynamic]u8,
@@ -27,7 +27,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 			dial = {host = "127.0.0.1", port = 8080},
 		}
 		f.error = async.client_begin(&f.client, &f.task, config)
-		if f.error.kind == .None {
+		if f.error == nil {
 			f.request = {
 				method = .GET,
 				url    = "http://127.0.0.1:8080/hello",
@@ -35,16 +35,16 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 			deadline := async.deadline_after(f.runtime, 10 * time.Second)
 			f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, deadline)
 		}
-		if f.error.kind != .None {
+		if f.error != nil {
 			return .Done
 		}
 	}
 	if f.status == 0 {
 		head, err := async.client_exchange_head(&f.exchange)
-		if err.kind == .Pending {
+		if err == .Pending {
 			return async.client_resume(&f.client)
 		}
-		if err.kind != .None {
+		if err != nil {
 			f.error = err
 			return .Done
 		}
@@ -53,13 +53,13 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 	buffer: [1024]u8
 	for {
 		n, err := async.client_exchange_read(&f.exchange, buffer[:])
-		#partial switch err.kind {
-		case .None:
+		switch err {
+		case nil:
 			append(&f.body, ..buffer[:n])
 			continue
 		case .Pending:
 			return async.client_resume(&f.client)
-		case .Peer_Closed:
+		case .EOF:
 		case:
 			f.error = err
 		}
@@ -69,7 +69,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 
 main :: proc() {
 	runtime: async.Runtime
-	if err := async.init(&runtime, {workers = 2, task_capacity = 64, io_capacity = 128}); err.kind != .None {
+	if err := async.init(&runtime, {workers = 2, task_capacity = 64, io_capacity = 128}); err != nil {
 		fmt.eprintln(err)
 		return
 	}
@@ -94,7 +94,7 @@ main :: proc() {
 	}
 	async.spawn(&runtime, &f.task)
 	sync.wait(&f.done)
-	if f.error.kind != .None {
+	if f.error != nil {
 		fmt.eprintln(f.error)
 	} else {
 		fmt.printf("%d %s", f.status, string(f.body[:]))

@@ -1,0 +1,2091 @@
+package http3
+
+import "core:crypto/ed25519"
+import "core:crypto/sha2"
+import "core:crypto/x509"
+import "core:encoding/pem"
+import "core:fmt"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import "shared:async/quic"
+import sim "../../../tests/support/quic_sim"
+import "shared:async/tls"
+
+// The glitch budget spends a token per glitch, refills at its rate up to the
+// burst, and closes the connection with H3_EXCESSIVE_LOAD once spent; a
+// negative burst turns it off.
+@(test)
+h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.unproductive_frames = 3
+	s.config.unproductive_refill = 10
+	for _ in 0 ..< 3 {
+		testing.expect(t, live_unproductive_spend(s))
+	}
+	// 200 ms at 10 a second earns 2 tokens.
+	s.unproductive_at -= 200
+	testing.expect(t, live_unproductive_spend(s))
+	testing.expect(t, live_unproductive_spend(s))
+	testing.expect(t, !live_unproductive_spend(s))
+	testing.expect(t, s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Excessive_Load"), "closed for %q", s.reason)
+	off := new(Live)
+	defer free(off)
+	off.config.unproductive_frames = -1
+	for _ in 0 ..< 10000 {
+		if !live_unproductive_spend(off) {
+			testing.fail_now(t, "the budget is off")
+		}
+	}
+	testing.expect(t, !off.dead)
+	bad := listener_config_default()
+	bad.certificates = {(^tls.Certificate)(uintptr(8))}
+	bad.unproductive_refill = MAX_UNPRODUCTIVE_REFILL + 1
+	testing.expect(t, !live_config_valid(bad), "a refill past MAX_UNPRODUCTIVE_REFILL")
+}
+
+// One drive of a response writes as much of the body as the stream takes, a
+// quic.CONNECTION_STREAM_BYTES piece after another, so the drive's pump sends full
+// packets. A writer that stopped once a DATA frame was not yet whole took one
+// piece a drive, and the pump sent a packet per piece.
+@(test)
+h3_response_writer_fills_the_stream_on_one_drive :: proc(t: ^testing.T) {
+	p := open_pair(t)
+	defer close_pair(p)
+	s := new(Live)
+	defer free(s)
+	original := p.server
+	p.server = &s.transport
+	defer {
+		p.server = original
+	}
+
+	assert(
+		quic.connection_init(
+			&s.transport,
+			{
+				role = .Server,
+				local_cid = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+				peer_cid = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+				material = material_of(p.flight),
+				limits = wide_limits(),
+				windows = {send = 1 << 20, recv = 1 << 20, allocator = context.allocator},
+				max_datagram = 1200,
+			},
+		) ==
+		.None,
+	)
+	defer quic.connection_destroy(&s.transport)
+	pair_settle(t, p)
+	n, e := quic.write(p.client, 0, []u8{1}, true)
+	assert(n == 1 && e == .None)
+	pair_settle(t, p)
+	s.adopted = true
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+
+	// More than one drive writes: the rest waits for the next.
+	body := make([]u8, 256 * 1024)
+	defer delete(body)
+	slot := &s.in_streams[0]
+	// No live_close runs on this bare Live: the slot's buffers (the response
+	// wire among them) are freed here.
+	defer live_slot_free(s, slot)
+	slot.used = true
+	slot.id = 0
+	slot.ready = true
+	slot.dispatched = true
+	slot.response.status = 200
+	slot.response.body = body
+	live_write_response(s, slot)
+	testing.expect(t, !s.dead && !slot.released)
+	testing.expectf(t, slot.body_at > 32 * 1024, "%d body bytes taken on one drive", slot.body_at)
+}
+
+// A closed unidirectional stream of the peer gives its slot back: the
+// transport raises that stream limit as such streams close, so slots kept
+// for them would run the table out. Other slots wait for their own release.
+@(test)
+h3_closed_peer_unidirectional_streams_return_their_slots :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+
+	for id, i in ([]u64{2, 6, 0, 4, 3}) {
+		s.in_streams[i].used = true
+		s.in_streams[i].id = id
+	}
+
+	// Stream 6 is still among the transport's records; request 4 was released.
+	s.transport.bufs[0].used = true
+	s.transport.bufs[0].id = 6
+	s.in_streams[3].released = true
+	live_recycle_streams(s)
+	testing.expect(t, !s.in_streams[0].used, "closed unidirectional stream kept its slot")
+	testing.expect(t, s.in_streams[1].used, "open unidirectional stream lost its slot")
+	testing.expect(t, s.in_streams[2].used, "unreleased request lost its slot")
+	testing.expect(t, !s.in_streams[3].used, "released request kept its slot")
+	testing.expect(t, s.in_streams[4].used, "local unidirectional stream lost its slot")
+}
+
+// A request whose field section is within the advertised
+// SETTINGS_MAX_FIELD_SECTION_SIZE and the configured field octets is decoded,
+// whatever the QPACK decoder's own default ceiling is.
+@(test)
+h3_request_section_within_the_advertised_size_is_accepted :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(
+		qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}, request_section_size(s.config), request_field_bytes(s.config)) ==
+		nil,
+	)
+	defer qpack_transport_destroy(&s.qpack)
+	sender: Qpack_Transport
+	enc: Encoder
+	unused: Decoder
+	assert(qpack_transport_init(&sender, &enc, &unused, {}) == nil)
+	defer qpack_transport_destroy(&sender)
+	cookie := make([]u8, 9000)
+	defer delete(cookie)
+
+	for &octet in cookie {
+		octet = 'a'
+	}
+
+	fields := [5]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.invalid", false},
+		{":path", "/", false},
+		{"cookie", string(cookie), false},
+	}
+
+	slot := &s.in_streams[0]
+	slot.used = true
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	block := make([]u8, 16000)
+	defer delete(block)
+	bn, be, _ := headers_encode(&enc, 0, block, fields[:], .Request)
+	assert(be == nil)
+	fn, fe := frame_encode(slot.buf, FRAME_HEADERS, block[:bn])
+	assert(fe == nil)
+	slot.contig = fn
+	slot.fin = true
+	_ = live_request_frames(s, slot)
+	testing.expect_value(t, slot.refused, 0)
+	testing.expect_value(t, slot.request.method, "GET")
+	live_release(s, slot)
+}
+
+@(test)
+h3_quic_clock_uses_monotonic_milliseconds :: proc(t: ^testing.T) {
+	bracket := time.tick_now()
+	before := transport_now()
+	time.sleep(20 * time.Millisecond)
+	after := transport_now()
+	elapsed_ms := i64(time.tick_since(bracket)) / i64(time.Millisecond)
+	// The driver interval is inside this monotonic bracket. Allow scheduler and
+	// rounding slack, but never the million-fold nanosecond/millisecond mismatch.
+	testing.expect(t, after > before && after - before <= max(i64(1), elapsed_ms) * 4 + 10)
+}
+
+// Two conn endpoints on the sim carry HTTP/3 bytes through quic.write,
+// quic.pump, quic.ingest and quic.read. This is not an independent HTTP/3
+// peer. Linux is not run from this suite.
+
+Flight :: struct {
+	ch, sh:               [128]u8,
+	flight:               [2048]u8,
+	ch_n, sh_n, flight_n: int,
+	params:               [3]u8,
+	shared:               [32]u8,
+	pool:                 tls.Cert_Pool,
+	roots:                []^x509.Certificate,
+	now:                  time.Time,
+}
+
+put_u16 :: proc(dst: []u8, v: int) {
+	dst[0] = u8(v >> 8)
+	dst[1] = u8(v)
+}
+
+put_u24 :: proc(dst: []u8, v: int) {
+	dst[0] = u8(v >> 16)
+	dst[1] = u8(v >> 8)
+	dst[2] = u8(v)
+}
+
+flight_client_hello :: proc(dst: []u8, params: []u8) -> []u8 {
+	names := 1 + len("h3")
+	ext_len := 4 + 2 + names + 4 + len(params)
+	body := 43 + ext_len
+	if len(dst) < 4 + body {
+		return nil
+	}
+	dst[0] = 1
+	put_u24(dst[1:], body)
+	dst[4], dst[5] = 3, 3
+	for i in 6 ..< 38 {
+		dst[i] = 0x11
+	}
+	dst[38] = 0
+	dst[39], dst[40] = 0, 2
+	dst[41], dst[42] = 0x13, 0x01
+	dst[43], dst[44] = 1, 0
+	put_u16(dst[45:], ext_len)
+	at := 47
+	put_u16(dst[at:], 16)
+	put_u16(dst[at + 2:], 2 + names)
+	put_u16(dst[at + 4:], names)
+	at += 6
+	dst[at] = u8(len("h3"))
+	at += 1
+	dst[at] = 'h'
+	dst[at + 1] = '3'
+	at += 2
+	put_u16(dst[at:], 0x0039)
+	put_u16(dst[at + 2:], len(params))
+	at += 4
+	at += copy(dst[at:], params)
+
+	return dst[:at]
+}
+
+flight_server_hello :: proc(dst: []u8) -> []u8 {
+	if len(dst) < 90 {
+		return nil
+	}
+	dst[0] = 2
+	put_u24(dst[1:], 86)
+	dst[4], dst[5] = 3, 3
+	for i in 6 ..< 38 {
+		dst[i] = 0x11
+	}
+	dst[38] = 0
+	dst[39], dst[40] = 0x13, 0x01
+	dst[41] = 0
+	dst[42], dst[43] = 0x00, 0x2e
+	prefix := [?]u8{0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20}
+	copy(dst[44:], prefix[:])
+	for i in 52 ..< 84 {
+		dst[i] = 0x22
+	}
+	versions := [?]u8{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04}
+	copy(dst[84:], versions[:])
+
+	return dst[:90]
+}
+
+flight_extensions :: proc(dst: []u8, params, extra: []u8) -> []u8 {
+	alpn := [?]u8{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x33}
+	ext_len := len(alpn) + 4 + len(params) + len(extra)
+	body := 2 + ext_len
+	if len(dst) < 4 + body {
+		return nil
+	}
+	dst[0] = 8
+	put_u24(dst[1:], body)
+	put_u16(dst[4:], ext_len)
+	at := 6
+	at += copy(dst[at:], alpn[:])
+	put_u16(dst[at:], 0x0039)
+	put_u16(dst[at + 2:], len(params))
+	at += 4
+	at += copy(dst[at:], params)
+	at += copy(dst[at:], extra)
+
+	return dst[:at]
+}
+
+flight_certificate :: proc(dst: []u8) -> []u8 {
+	block, _, decode_error := pem.decode(#load("../../../tests/testdata/credentials/leaf.pem"))
+	if decode_error != nil || block == nil {
+		return nil
+	}
+	defer pem.block_delete(block)
+	der := pem.block_bytes(block)
+	size := 13 + len(der)
+	if len(dst) < size {
+		return nil
+	}
+	dst[0] = 11
+	put_u24(dst[1:], size - 4)
+	dst[4] = 0
+	put_u24(dst[5:], len(der) + 5)
+	put_u24(dst[8:], len(der))
+	copy(dst[11:], der)
+	dst[size - 2], dst[size - 1] = 0, 0
+
+	return dst[:size]
+}
+
+flight_hash :: proc(parts: ..[]u8) -> [32]u8 {
+	t: sha2.Context_256
+	sha2.init_256(&t)
+	for part in parts {
+		sha2.update(&t, part)
+	}
+	out: [32]u8
+	sha2.final(&t, out[:])
+
+	return out
+}
+
+flight_sign :: proc(dst: []u8, transcript: [32]u8) -> []u8 {
+	if len(dst) < 8 + ed25519.SIGNATURE_SIZE {
+		return nil
+	}
+	seed: [32]u8
+	seed[0] = 1
+	key: ed25519.Private_Key
+	if !ed25519.private_key_set_bytes(&key, seed[:]) {
+		return nil
+	}
+	defer ed25519.private_key_clear(&key)
+	CONTEXT :: tls.SERVER_CERTIFICATE_VERIFY_CONTEXT
+	context_string := CONTEXT
+	signed: [64 + len(CONTEXT) + 1 + 32]u8
+	for i in 0 ..< 64 {
+		signed[i] = 0x20
+	}
+	copy(signed[64:], transmute([]u8)context_string)
+	digest := transcript
+	copy(signed[len(signed) - 32:], digest[:])
+	dst[0] = 15
+	put_u24(dst[1:], 68)
+	dst[4], dst[5] = 0x08, 0x07
+	dst[6], dst[7] = 0, 64
+	ed25519.sign(&key, signed[:], dst[8:8 + ed25519.SIGNATURE_SIZE])
+
+	return dst[:8 + ed25519.SIGNATURE_SIZE]
+}
+
+build_flight :: proc(t: ^testing.T) -> ^Flight {
+	f := new(Flight)
+	f.params = {1, 2, 3}
+	f.shared[0] = 0x42
+	f.now = time.unix(1893456000, 0)
+	ch := flight_client_hello(f.ch[:], f.params[:])
+	sh := flight_server_hello(f.sh[:])
+	testing.expect(t, len(ch) == 63 && len(sh) == 90)
+	f.ch_n = len(ch)
+	f.sh_n = len(sh)
+	hs, he := tls.quic_handshake_secrets(f.shared, f.ch[:f.ch_n], f.sh[:f.sh_n], f.params[:])
+	defer tls.quic_handshake_keys_clear(&hs)
+	testing.expect(t, he == nil)
+	ee_storage: [64]u8
+	groups := [?]u8{0x00, 0x0a, 0x00, 0x02, 0x00, 0x1d}
+	ee := flight_extensions(ee_storage[:], f.params[:], groups[:])
+	cert_storage: [1024]u8
+	cert := flight_certificate(cert_storage[:])
+	testing.expect(t, len(cert) > 13)
+	through_cert := flight_hash(f.ch[:f.ch_n], f.sh[:f.sh_n], ee, cert)
+	cv_storage: [80]u8
+	cv := flight_sign(cv_storage[:], through_cert)
+	through_cv := flight_hash(f.ch[:f.ch_n], f.sh[:f.sh_n], ee, cert, cv)
+	server_finished: [tls.FINISHED_MESSAGE_SIZE]u8
+	fn, ferr := tls.finished_encode(server_finished[:], hs.server.secret, through_cv)
+	testing.expect(t, ferr == nil && fn == len(server_finished))
+	at := 0
+	at += copy(f.flight[at:], ee)
+	at += copy(f.flight[at:], cert)
+	at += copy(f.flight[at:], cv)
+	at += copy(f.flight[at:], server_finished[:])
+	f.flight_n = at
+
+	if added, roots_error := tls.cert_pool_parse(&f.pool, #load("../../../tests/testdata/credentials/root.pem")); !added || roots_error != nil {
+		testing.expect(t, false)
+		return f
+	}
+
+	f.roots = f.pool.roots[:f.pool.count]
+
+	return f
+}
+
+free_flight :: proc(f: ^Flight) {
+	if f == nil {
+		return
+	}
+	tls.cert_pool_destroy(&f.pool)
+	free(f)
+}
+
+wide_limits :: proc() -> quic.Recovery_Limits {
+	return {
+		max_data = 1 << 20,
+		max_stream_data = 1 << 20,
+		max_streams = 32,
+		recv_max_data = 1 << 20,
+		recv_max_stream_data = 1 << 20,
+		recv_max_streams = 32,
+	}
+}
+
+material_of :: proc(f: ^Flight) -> quic.Connection_Material {
+	return {
+		shared = f.shared,
+		client_hello = f.ch[:f.ch_n],
+		server_hello = f.sh[:f.sh_n],
+		server_flight = f.flight[:f.flight_n],
+		params = f.params[:],
+		server_name = "localhost",
+		roots = f.roots,
+		now = f.now,
+	}
+}
+
+Pair :: struct {
+	client, server: ^quic.Connection,
+	link:           sim.Link,
+	slots:          []sim.Packet_Slot,
+	payloads:       []u8,
+	timers:         []sim.Timer_Slot,
+	flight:         ^Flight,
+}
+
+open_pair :: proc(t: ^testing.T) -> ^Pair {
+	p := new(Pair)
+	p.flight = build_flight(t)
+	p.client = new(quic.Connection)
+	p.server = new(quic.Connection)
+	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	testing.expect_value(
+		t,
+		quic.connection_init(
+			p.client,
+			{
+				role = quic.Role.Client,
+				local_cid = local[:],
+				peer_cid = peer[:],
+				material = material_of(p.flight),
+				limits = wide_limits(),
+				max_datagram = 1200,
+			},
+		),
+		.None,
+	)
+	testing.expect_value(
+		t,
+		quic.connection_init(
+			p.server,
+			{
+				role = quic.Role.Server,
+				local_cid = peer[:],
+				peer_cid = local[:],
+				material = material_of(p.flight),
+				limits = wide_limits(),
+				max_datagram = 1200,
+			},
+		),
+		.None,
+	)
+	testing.expect_value(t, quic.refuse_zero_rtt(p.client), .None)
+	testing.expect_value(t, quic.refuse_zero_rtt(p.server), .None)
+	p.slots = make([]sim.Packet_Slot, 64)
+	p.payloads = make([]u8, 64 * 1200)
+	p.timers = make([]sim.Timer_Slot, 16)
+	testing.expect_value(t, sim.init(&p.link, p.slots, p.payloads, 1200, p.timers), .None)
+
+	return p
+}
+
+close_pair :: proc(p: ^Pair) {
+	if p == nil {
+		return
+	}
+	sim.destroy(&p.link)
+	delete(p.slots)
+	delete(p.payloads)
+	delete(p.timers)
+	quic.connection_destroy(p.client)
+	quic.connection_destroy(p.server)
+	free(p.client)
+	free(p.server)
+	free_flight(p.flight)
+	free(p)
+}
+
+pair_ends :: proc(c: ^quic.Connection, p: ^Pair) -> (sim.Address, sim.Address) {
+	if c == p.client {
+		return {peer = 1, path = 1}, {peer = 2, path = 2}
+	}
+
+	return {peer = 2, path = 2}, {peer = 1, path = 1}
+}
+
+pair_post :: proc(p: ^Pair, c: ^quic.Connection) -> (int, quic.Connection_Error) {
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, err := quic.pump(c, i64(p.link.now), buf[:])
+	if err != .None || n == 0 {
+		return n, err
+	}
+	src, dst := pair_ends(c, p)
+	if sim.send(&p.link, src, dst, buf[:n], {}) != .None {
+		return n, .Failed
+	}
+
+	return n, .None
+}
+
+pair_deliver :: proc(p: ^Pair) -> quic.Connection_Error {
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+
+	for {
+		ev, ok, err := sim.step(&p.link, p.link.now, buf[:])
+		if err != .None {
+			return .Failed
+		}
+		if !ok {
+			return .None
+		}
+		if ev.kind != .Datagram {
+			continue
+		}
+		target := p.server if ev.destination.peer == 2 else p.client
+		e := quic.ingest(target, i64(ev.at), ev.source.path, buf[:ev.size])
+		if e != .None && e != .Discarded {
+			return e
+		}
+	}
+}
+
+pair_settle :: proc(t: ^testing.T, p: ^Pair) {
+	for _ in 0 ..< 64 {
+		cn, ce := pair_post(p, p.client)
+		sn, se := pair_post(p, p.server)
+
+		if ce != .None || se != .None {
+			testing.expect(t, false, p.client.reason)
+			return
+		}
+
+		if de := pair_deliver(p); de != .None {
+			testing.expect(t, false, p.server.reason)
+			return
+		}
+
+		if quic.established(p.client) &&
+		   quic.established(p.server) &&
+		   p.link.stats.packets == 0 &&
+		   cn == 0 &&
+		   sn == 0 {
+			return
+		}
+	}
+
+	testing.expect(t, false, "settle")
+}
+
+open_endpoint :: proc(
+	ep: ^Endpoint,
+	connection: ^quic.Connection,
+	role: Role,
+	enc_e: []Entry,
+	enc_s: []u8,
+	refs: []Section_Ref,
+	dec_e: []Entry,
+	dec_s: []u8,
+	blocked: []Blocked_Stream,
+) -> Error {
+	return endpoint_init(ep, connection, role, enc_e, enc_s, refs, dec_e, dec_s, blocked, 220, 1, DEFAULT_LIMITS)
+}
+
+@(test)
+goaway_role_ids_monotonic_and_exact_payload :: proc(t: ^testing.T) {
+	state: Goaway_State
+	raw: [8]u8
+	n, _ := varint_encode(raw[:], GOAWAY_SERVER_MAX)
+	testing.expect_value(t, test_error(goaway_receive(&state, .Server, raw[:n])), nil)
+	n, _ = varint_encode(raw[:], 8)
+	testing.expect_value(t, test_error(goaway_receive(&state, .Server, raw[:n])), nil)
+	testing.expect_value(t, test_error(goaway_receive(&state, .Server, raw[:n])), nil)
+	n, _ = varint_encode(raw[:], 12)
+	testing.expect_value(t, test_error(goaway_receive(&state, .Server, raw[:n])), Error_Code.H3_Id_Error)
+	testing.expect_value(t, state.received_id, u64(8))
+	n, _ = varint_encode(raw[:], 1)
+	_, e, _ := goaway_decode(raw[:n], .Server)
+	testing.expect_value(t, e, Error_Code.H3_Id_Error)
+	_, e, _ = goaway_decode(raw[:n], .Client)
+	testing.expect_value(t, e, nil)
+	_, e, _ = goaway_decode(nil, .Client)
+	testing.expect_value(t, e, Error_Code.H3_Frame_Error)
+	raw[0] = 0
+	raw[1] = 0
+	_, e, _ = goaway_decode(raw[:2], .Client)
+	testing.expect_value(t, e, Error_Code.H3_Frame_Error)
+}
+@(test)
+goaway_queue_survives_output_pressure_without_overwrite :: proc(t: ^testing.T) {
+	state: Goaway_State
+	out: Out_Stream
+	for &b in out.data {b = 77}; out.n = len(out.data)
+	testing.expect_value(t, test_error(goaway_queue(&state, .Server, 8)), nil)
+	testing.expect(t, goaway_write_pending(&state, .Server, &out) && state.pending && out.data[0] == 77)
+	out.sent = out.n
+	testing.expect(
+		t,
+		goaway_write_pending(&state, .Server, &out) && !state.pending && state.sent && state.sent_id == 8,
+	)
+	f, n, e, _ := frame_decode(out.data[:out.n], 64)
+	testing.expect(t, e == nil && n == out.n && f.type == FRAME_GOAWAY)
+	id, de, _ := goaway_decode(f.payload, .Server)
+	testing.expect(t, de == nil && id == 8)
+	testing.expect_value(t, test_error(goaway_queue(&state, .Server, 12)), Error_Code.H3_Id_Error)
+	testing.expect_value(t, test_error(goaway_queue(&state, .Server, 0)), nil)
+}
+
+// Focused HTTP input-state tests inject the terminal state already produced by
+// Core's authenticated RESET_STREAM path. They do not replace the wire fixtures.
+@(test)
+qpack_only_known_critical_stream_resets_are_connection_errors :: proc(t: ^testing.T) {
+	classes := []Stream_Class{.Request, .Grease, .Control, .Encoder, .Decoder}
+
+	for class, i in classes {
+		server := new(Live)
+		assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
+		server.transport.initialized = true
+		server.transport.bufs[0] = {
+			used       = true,
+			id         = 2,
+			recv_reset = true,
+		}
+
+		server.in_streams[0] = {
+			used   = true,
+			id     = 2,
+			opened = i != 0,
+			class  = class,
+		}
+
+		live_receive_application(server)
+		critical := i >= 2
+		testing.expect_value(t, server.dead, critical)
+
+		if !critical {
+			testing.expect(t, server.in_streams[0].released && server.in_streams[0].discard)
+		}
+
+		qpack_transport_destroy(&server.qpack)
+		free(server)
+
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		client.transport.initialized = true
+		client.transport.bufs[0] = {
+			used       = true,
+			id         = 3,
+			recv_reset = true,
+		}
+
+		client.streams[0] = {
+			used   = true,
+			id     = 3,
+			opened = i != 0,
+			class  = class,
+		}
+
+		accepted := client_application_receive(client)
+		testing.expect_value(t, accepted, !critical)
+		testing.expect_value(t, client.dead, critical)
+
+		if !critical {
+			testing.expect(t, client.streams[0].discard)
+		}
+
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
+Qpack_Cancel_Probe :: struct {
+	released, dropped, handled: int,
+}
+@(private)
+qpack_cancel_probe_release :: proc(data: rawptr, r: ^Server_Request) {
+	probe := cast(^Qpack_Cancel_Probe)data
+
+	if r.id == 0 {
+		probe.released += 1
+	}
+}
+@(private)
+qpack_cancel_probe_drop :: proc(data: rawptr) {
+	probe := cast(^Qpack_Cancel_Probe)data
+	probe.dropped += 1
+}
+@(private)
+qpack_cancel_probe_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
+	probe := cast(^Qpack_Cancel_Probe)data
+	probe.handled += 1
+	response^ = {
+		status = 200,
+		body   = transmute([]u8)string("unrelated request survives"),
+	}
+
+	return .Ready
+}
+@(test)
+qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requests :: proc(t: ^testing.T) {
+	server := new(Live)
+	defer free(server)
+	assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
+	defer qpack_transport_destroy(&server.qpack)
+	probe: Qpack_Cancel_Probe
+	server.on_request = qpack_cancel_probe_handler
+	server.on_request_user = &probe
+	server.on_request_release = qpack_cancel_probe_release
+	server.transport.initialized = true
+	server.transport.bufs[0] = {
+		used       = true,
+		id         = 0,
+		recv_reset = true,
+	}
+
+	cancelled := &server.in_streams[0]
+	cancelled^ = {
+		used = true,
+		id = 0,
+		opened = true,
+		dispatched = true,
+		request = {id = 0},
+		response = {stream = {data = &probe, drop = qpack_cancel_probe_drop}},
+	}
+
+	append(&cancelled.request_body, ..transmute([]u8)string("owned cancelled request"))
+	server.decoder.n = len(server.decoder.data)
+	live_receive_application(server)
+	testing.expect(t, !server.dead && cancelled.cancel_pending && cancelled.released)
+	testing.expect(t, cancelled.request_body == nil)
+	testing.expect_value(t, probe.released, 1)
+	testing.expect_value(t, probe.dropped, 1)
+	// Repeated terminal observation cannot repeat application destruction.
+	live_receive_application(server)
+	testing.expect_value(t, probe.released, 1)
+	testing.expect_value(t, probe.dropped, 1)
+	unrelated := &server.in_streams[1]
+	unrelated^ = {
+		used = true,
+		id = 4,
+		opened = true,
+		dispatched = true,
+		request = {id = 4, method = "GET", target = "/unrelated", deadline = time.time_add(time.now(), time.Second)},
+	}
+
+	testing.expect(t, live_prepare_response(server, unrelated))
+	testing.expect(t, unrelated.ready && !server.dead)
+	testing.expect_value(t, string(unrelated.response.body), "unrelated request survives")
+	testing.expect_value(t, probe.handled, 1)
+	live_release(server, unrelated)
+	listener := Listener {
+		peers = []^Live{server},
+	}
+
+	// The full feedback prefix was accepted by Core; the cancellation is still
+	// pending and independently keeps drain alive after both applications retire.
+	server.decoder.sent = server.decoder.n
+	testing.expect(t, listener_pending(&listener))
+	testing.expect(t, live_cancel_request(server, cancelled))
+	testing.expect(t, !server.dead && !cancelled.cancel_pending)
+	testing.expect_value(t, server.qpack.stats.cancellations, 1)
+	testing.expect_value(t, probe.released, 1)
+	testing.expect_value(t, probe.dropped, 1)
+	testing.expect(t, listener_pending(&listener), "queued feedback was omitted from drain ownership")
+	// Queued protocol output transfers to Core independently of request memory.
+	server.decoder.sent = server.decoder.n
+	testing.expect(t, !listener_pending(&listener))
+}
+
+Probe_Calls :: struct {
+	calls: int,
+}
+
+probe_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
+	(^Probe_Calls)(user).calls += 1
+	response.status = 200
+	return .Ready
+}
+
+@(test)
+probe_rejected_stream_is_adopted_later :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	p := new(Pair)
+	defer free(p)
+	p.flight = build_flight(t)
+	defer free_flight(p.flight)
+	p.client = new(quic.Connection)
+	defer free(p.client)
+	p.server = &s.transport
+	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	assert(quic.connection_init(p.client, {role = quic.Role.Client, local_cid = local[:], peer_cid = peer[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
+	assert(quic.connection_init(p.server, {role = quic.Role.Server, local_cid = peer[:], peer_cid = local[:], material = material_of(p.flight), limits = wide_limits(), max_datagram = 1200}) == .None)
+	defer quic.connection_destroy(p.client)
+	defer quic.connection_destroy(p.server)
+	_ = quic.refuse_zero_rtt(p.client)
+	_ = quic.refuse_zero_rtt(p.server)
+	p.slots = make([]sim.Packet_Slot, 64)
+	p.payloads = make([]u8, 64 * 1200)
+	p.timers = make([]sim.Timer_Slot, 16)
+	defer delete(p.slots)
+	defer delete(p.payloads)
+	defer delete(p.timers)
+	assert(sim.init(&p.link, p.slots, p.payloads, 1200, p.timers) == .None)
+	defer sim.destroy(&p.link)
+	pair_settle(t, p)
+	testing.expect(t, quic.established(p.server))
+
+	s.adopted = true
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	calls: Probe_Calls
+	s.on_request = probe_handler
+	s.on_request_user = &calls
+
+	// Every slot is held: cancelled requests whose QPACK cancellation waits.
+	for &slot, i in s.in_streams {
+		slot.used = true
+		slot.id = u64(4000 + 4 * i)
+		slot.released = true
+		slot.cancel_pending = true
+	}
+
+	client: Endpoint
+	cee, cde: [8]Entry
+	ces, cds: [256]u8
+	cer: [4]Section_Ref
+	cdb: [1]Blocked_Stream
+	assert(open_endpoint(&client, p.client, .Client, cee[:], ces[:], cer[:], cde[:], cds[:], cdb[:]) == nil)
+	fields := [?]Field{{":method", "POST", false}, {":scheme", "https", false}, {":path", "/pay", false}, {":authority", "localhost", false}}
+	encoded: [STREAM_CAP]u8
+	n, err, _ := encode_message(&client, 0, encoded[:], fields[:], nil, .Request)
+	assert(err == nil)
+	wn, qerr := write_stream(&client, 0, encoded[:n], true)
+	assert(qerr == .None && wn == n)
+	// Only the client's packet reaches the server.
+	_, _ = pair_post(p, p.client)
+	assert(pair_deliver(p) == .None)
+
+	live_receive_application(s)
+	testing.expect(t, !s.dead, "died on a full table")
+	rejected := false
+
+	for b in s.transport.bufs {
+		if b.used && b.id == 0 {
+			rejected = b.reset && b.want_stop
+		}
+	}
+
+	testing.expect(t, rejected, "stream 0 was not refused")
+	testing.expect_value(t, calls.calls, 0)
+
+	// One cancellation is written; its slot is free on the next pass, before
+	// the peer has acknowledged or answered the refusal.
+	s.in_streams[5].cancel_pending = false
+	live_receive_application(s)
+	slot: ^In_Stream
+
+	for &candidate in s.in_streams {
+		if candidate.used && candidate.id == 0 {
+			slot = &candidate
+		}
+	}
+
+	testing.expect(t, slot == nil, "the refused stream was given a slot")
+
+	if slot != nil {
+		fmt.printfln("PROBE slot dispatched=%v method=%q", slot.dispatched, slot.request.method)
+		_ = live_prepare_response(s, slot)
+		live_write_response(s, slot)
+		fmt.printfln("PROBE handler calls=%d dead=%v reason=%q", calls.calls, s.dead, s.reason)
+		testing.expect_value(t, calls.calls, 0)
+		testing.expect(t, !s.dead, "connection died")
+		live_release(s, slot)
+		live_slot_free(s, slot)
+	}
+}
+
+@(test)
+h3_phase_partial_receive_is_released_without_dispatch :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.opened = true
+	slot.request.deadline = time.time_add(time.now(), -time.Second)
+	slot.phase = .Header
+	slot.phase_until = 10
+	assert(request_phase_tick_at(s, 10))
+	testing.expect(t, slot.released && !s.dead && !s.timeout_closing)
+}
+
+@(test)
+h3_phase_ready_blocked_response_releases_without_connection_close :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.opened = true
+	slot.dispatched = true
+	slot.ready = true
+	slot.request.deadline = time.time_add(time.now(), -time.Second)
+	slot.phase = .Response
+	slot.phase_until = 10
+	assert(request_phase_tick_at(s, 10))
+	testing.expect(t, slot.released && !s.dead && !s.timeout_closing)
+}
+
+@(private)
+phase_test_policy :: proc() -> Request_Phase_Policy {
+	return {
+		enabled = true,
+		header = 10 * time.Millisecond,
+		body = 20 * time.Millisecond,
+		large_body = 30 * time.Millisecond,
+		response = 40 * time.Millisecond,
+		connect_accept = 50 * time.Millisecond,
+		connect_close = 60 * time.Millisecond,
+		large_body_threshold = 4096,
+	}
+}
+
+@(test)
+h3_phase_policy_requires_explicit_bounded_values_and_legacy_is_unset :: proc(t: ^testing.T) {
+	policy := phase_test_policy()
+	testing.expect(t, request_phases_valid(policy) && request_phases_valid({}))
+	policy.body = 0
+	testing.expect(t, !request_phases_valid(policy))
+	policy.body = -1
+	testing.expect(t, !request_phases_valid(policy))
+	policy.body = 25 * time.Hour
+	testing.expect(t, !request_phases_valid(policy))
+	policy = phase_test_policy()
+	policy.large_body_threshold = -1
+	testing.expect(t, !request_phases_valid(policy))
+	s := new(Live)
+	defer free(s)
+	s.transport.bufs[0].used = true
+	s.in_streams[0].used = true
+	assert(request_phase_tick_at(s, max(i64)))
+	testing.expect(t, !s.in_streams[0].released && s.in_streams[0].phase == .None)
+}
+
+@(test)
+h3_phase_sparse_header_observation_is_not_readability_and_does_not_refresh :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	s.transport.bufs[0] = {
+		used = true,
+		id   = 0,
+	}
+
+	// A stream record with nothing readable: the transport holds sparse bytes
+	// in its own block pool, so only the record is visible here.
+	assert(request_phase_tick_at(s, 100))
+	slot := &s.in_streams[0]
+	testing.expect(t, slot.phase == .Header && slot.phase_until == 110 && slot.handler_until == 0)
+	request_phase_handler_start(s, slot, 30 * time.Second, 105)
+	testing.expect(t, slot.phase_until == 110 && slot.handler_until == 30105)
+	assert(request_phase_tick_at(s, 109))
+	testing.expect(t, !slot.released && slot.phase_until == 110)
+	assert(request_phase_tick_at(s, 110))
+	testing.expect(t, slot.released && !s.dead)
+	assert(request_phase_tick_at(s, 1000))
+	testing.expect(t, slot.released)
+}
+
+@(test)
+h3_phase_body_size_selection_and_progress_do_not_renew_budget :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+
+	for length, i in ([]string{"4096", "4097", ""}) {
+		slot := &s.in_streams[i]
+		slot.used = true
+		slot.id = u64(i * 4)
+		slot.phase = .Header
+		headers := [1]Field{{"content-length", length, false}}
+
+		if length != "" {
+			slot.request.headers = headers[:]
+		}
+
+		assert(request_phase_headers(s, slot, 100))
+		expected := i64(130) if i == 1 else 120
+		testing.expect_value(t, slot.phase_until, expected)
+		slot.contig = 1
+		assert(request_phase_tick_at(s, 119))
+		testing.expect_value(t, slot.phase_until, expected)
+	}
+
+	assert(request_phase_tick_at(s, 120))
+	testing.expect(t, s.in_streams[0].released && !s.in_streams[1].released && s.in_streams[2].released)
+}
+
+@(test)
+h3_phase_expiry_releases_once_while_healthy_handler_continues :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe: Qpack_Cancel_Probe
+	s.on_request_user = &probe
+	s.on_request_release = qpack_cancel_probe_release
+	s.on_request = qpack_cancel_probe_handler
+	expired := &s.in_streams[0]
+	expired.used = true
+	expired.dispatched = true
+	expired.phase = .Response
+	expired.phase_until = 100
+	expired.response.stream = {
+		data = &probe,
+		drop = qpack_cancel_probe_drop,
+	}
+
+	healthy := &s.in_streams[1]
+	healthy.used = true
+	healthy.id = 4
+	healthy.dispatched = true
+	healthy.phase = .Handler
+	healthy.phase_until = transport_now() + 10000
+	assert(request_phase_tick_at(s, 100))
+	assert(live_prepare_response(s, healthy))
+	assert(request_phase_tick_at(s, 101))
+	live_release(s, expired)
+	testing.expect(
+		t,
+		probe.released == 1 &&
+		probe.dropped == 1 &&
+		probe.handled == 1 &&
+		healthy.ready &&
+		!healthy.released &&
+		!s.timeout_closing &&
+		!s.dead,
+	)
+	live_release(s, healthy)
+}
+
+@(test)
+h3_phase_connect_tunnel_has_no_ordinary_lifetime_and_close_is_finite :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.extended = true
+	request_phase_begin(s, slot, .Connect_Accept, 50 * time.Millisecond, 100)
+	assert(request_phase_tick_at(s, 149))
+	testing.expect(t, !slot.released)
+	slot.phase = .Tunnel
+	slot.phase_until = 0
+	assert(request_phase_tick_at(s, 1000000))
+	testing.expect(t, !slot.released)
+	request_phase_begin(s, slot, .Connect_Closing, 60 * time.Millisecond, 1000000)
+	assert(request_phase_tick_at(s, 1000059))
+	testing.expect(t, !slot.released)
+	assert(request_phase_tick_at(s, 1000060))
+	testing.expect(t, slot.released && !s.dead)
+}
+
+@(test)
+h3_phase_parser_waits_for_complete_headers_then_arms_body_until_fin :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	s.config.request_phases.header = time.Second
+	observed := transport_now() - 50
+	s.transport.bufs[0] = {
+		used = true,
+		id   = 0,
+	}
+
+	assert(request_phase_tick_at(s, observed))
+	slot := &s.in_streams[0]
+	header_until := slot.phase_until
+	testing.expect(t, slot.handler_until == 0 && header_until == observed + 1000)
+	fields := []Field {
+		{":method", "POST", false},
+		{":scheme", "https", false},
+		{":authority", "fixture.invalid", false},
+		{":path", "/", false},
+		{"content-length", "0", false},
+	}
+
+	block: [512]u8
+	bn, e, _ := headers_encode(&s.enc, 0, block[:], fields, .Request)
+	assert(e == nil)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	n, fe := frame_encode(slot.buf[:], FRAME_HEADERS, block[:bn])
+	assert(fe == nil)
+	slot.contig = n - 1
+	parse_before := transport_now()
+	assert(live_request_frames(s, slot))
+	parse_after := transport_now()
+	testing.expect(t, slot.phase == .Header && !slot.dispatched && slot.phase_until == header_until)
+	testing.expect(
+		t,
+		slot.handler_until >= parse_before + 30000 &&
+		slot.handler_until <= parse_after + 30000 &&
+		slot.handler_until > observed + 30000,
+	)
+	slot.contig = n
+	assert(live_request_frames(s, slot))
+	testing.expect(t, slot.phase == .Body && !slot.dispatched)
+	body_until := slot.phase_until
+	slot.fin = true
+	assert(live_request_frames(s, slot))
+	testing.expect(
+		t,
+		slot.dispatched &&
+		slot.phase == .Handler &&
+		slot.phase_until == slot.handler_until &&
+		body_until != slot.phase_until,
+	)
+	slot.phase = .Response
+	slot.phase_until = 12345
+	assert(live_request_frames(s, slot))
+	testing.expect(t, slot.phase == .Response && slot.phase_until == 12345)
+	live_release(s, slot)
+}
+
+@(test)
+h3_phase_qpack_feedback_backpressure_cannot_retain_application_ownership :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	s.transport.bufs[0] = {
+		used = true,
+		id   = 0,
+	}
+
+	assert(request_phase_tick_at(s, 100))
+	slot := &s.in_streams[0]
+	slot.qpack_waiting = true
+	append(&slot.request_body, ..[]u8{1, 2, 3})
+	s.decoder.n = len(s.decoder.data)
+	assert(request_phase_tick_at(s, 110))
+	testing.expect(t, slot.released && slot.cancel_pending && slot.request_body == nil && !s.dead)
+	s.decoder.sent = s.decoder.n
+	assert(live_cancel_request(s, slot))
+	assert(request_phase_tick_at(s, 111))
+	testing.expect(t, !slot.cancel_pending && s.qpack.stats.cancellations == 1)
+}
+
+@(test)
+h3_phase_disabled_preserves_legacy_pending_connection_deadline :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.dispatched = true
+	slot.request.deadline = time.time_add(time.now(), -time.Second)
+	testing.expect(t, !live_prepare_response(s, slot) && s.timeout_closing && slot.released)
+}
+
+@(test)
+h3_phase_native_exact_credit_blocks_headers_body_and_connect_but_not_empty_fin :: proc(t: ^testing.T) {
+	p := open_pair(t)
+	defer close_pair(p)
+	s := new(Live)
+	defer free(s)
+	original := p.server
+	p.server = &s.transport
+	defer {
+		p.server = original
+	}
+
+	assert(
+		quic.connection_init(
+			&s.transport,
+			{
+				role = .Server,
+				local_cid = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+				peer_cid = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+				material = material_of(p.flight),
+				limits = wide_limits(),
+				max_datagram = 1200,
+			},
+		) ==
+		.None,
+	)
+	defer quic.connection_destroy(&s.transport)
+	pair_settle(t, p)
+
+	for id in ([]u64{0, 4, 8, 12, 16, 20}) {
+		n, e := quic.write(p.client, id, []u8{1}, true)
+		assert(n == 1 && e == .None)
+	}
+
+	pair_settle(t, p)
+	// Actual authenticated Core owners and incoming request streams. Zero peer
+	// send credit is finite transport backpressure, not a mock error return.
+	s.transport.directional_limits = true
+	s.transport.peer_bidi_local = 0
+	s.config.request_phases = phase_test_policy()
+	s.adopted = true
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+
+	for id, i in ([]u64{0, 4}) {
+		slot := &s.in_streams[i]
+		slot.used = true
+		slot.id = id
+		slot.ready = true
+		slot.dispatched = true
+		slot.phase = .Response
+		slot.phase_until = 100
+
+		if i == 0 {
+			slot.response_n = 1
+		} else {
+			slot.response.body = []u8{1}
+		}
+
+		live_write_response(s, slot)
+		testing.expect(t, !s.dead && !slot.released && !slot.sent && slot.response_at == 0)
+	}
+
+	endpoint := Connect_Stream {
+		transport = &s.transport,
+		id        = 8,
+		output_n  = 1,
+	}
+
+	testing.expect(t, connect_flush(&endpoint) && !endpoint.failed && endpoint.output_at == 0)
+	fin := &s.in_streams[2]
+	fin.used = true
+	fin.id = 12
+	fin.ready = true
+	fin.phase = .Response
+	fin.phase_until = 100
+	live_write_response(s, fin)
+	testing.expect(t, fin.released && fin.sent && fin.request.completed && !s.dead)
+
+	if !request_phase_tick_at(s, 100) {
+		testing.expect(t, false, "stream-only expiration failed")
+		return
+	}
+
+	testing.expect(t, s.in_streams[0].released && s.in_streams[1].released && !s.dead && !s.timeout_closing)
+	// Disabled policy also waits, adds no deadline and resumes on real credit.
+	s.config.request_phases = {}
+	legacy := live_in_stream(s, 16)
+	legacy^ = {
+		used       = true,
+		id         = 16,
+		ready      = true,
+		response_n = 1,
+	}
+
+	live_write_response(s, legacy)
+	assert(request_phase_tick_at(s, max(i64)))
+	testing.expect(t, !s.dead && !legacy.released && legacy.phase == .None)
+
+	for &buffer in s.transport.bufs {
+		if buffer.id == 16 || buffer.id == 8 {
+			buffer.send_limit = 16
+		}
+	}
+
+	live_write_response(s, legacy)
+	testing.expect(t, legacy.released && legacy.request.completed && !s.dead)
+	testing.expect(t, connect_flush(&endpoint) && !endpoint.failed && endpoint.output_n == 0)
+	testing.expect(
+		t,
+		stream_write_wait(.Capacity) &&
+		stream_write_wait(.Flow_Control) &&
+		!stream_write_wait(.Protocol) &&
+		!stream_write_wait(.Failed),
+	)
+	s.config.request_phases = phase_test_policy()
+	closing := live_in_stream(s, 20)
+	closing^ = {
+		used     = true,
+		id       = 20,
+		ready    = true,
+		extended = true,
+		phase    = .Connect_Accept,
+	}
+
+	closing.connect = new(Connect_Stream)
+	defer live_slot_free(s, closing)
+	closing.connect.transport = &s.transport
+	closing.connect.id = 20
+	closing.request.connect = closing.connect
+	closing.response.duplex.resume = proc(_: rawptr, _: ^Connect_Stream) -> Duplex_Status {return .Done}
+	live_write_response(s, closing)
+	testing.expect(t, closing.phase == .Connect_Closing && closing.connect.app_done && !closing.released)
+	end := closing.phase_until
+	assert(request_phase_tick_at(s, end - 1))
+	testing.expect(t, !closing.released)
+	assert(request_phase_tick_at(s, end))
+	testing.expect(t, closing.released && !s.dead && !s.timeout_closing)
+}
+
+@(test)
+h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: proc(t: ^testing.T) {
+	p := open_pair(t)
+	defer close_pair(p)
+	s := new(Live)
+	defer free(s)
+	original := p.server
+	p.server = &s.transport
+	defer {
+		p.server = original
+	}
+
+	assert(
+		quic.connection_init(
+			&s.transport,
+			{
+				role = .Server,
+				local_cid = []u8{8, 7, 6, 5, 4, 3, 2, 1},
+				peer_cid = []u8{1, 2, 3, 4, 5, 6, 7, 8},
+				material = material_of(p.flight),
+				limits = wide_limits(),
+				max_datagram = 1200,
+			},
+		) ==
+		.None,
+	)
+	defer quic.connection_destroy(&s.transport); pair_settle(t, p)
+
+	for id in ([]u64{0, 4, 8}) {
+		n, e := quic.write(p.client, id, []u8{1}, true)
+		assert(n == 1 && e == .None)
+	}
+
+	pair_settle(t, p)
+	s.adopted = true
+	s.transport.directional_limits = true
+	s.transport.peer_uni = 0
+	s.transport.peer_uni_streams = 32
+	s.transport.peer_bidi_local = 4096
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe: Qpack_Cancel_Probe
+	s.on_request_user = &probe
+	s.on_request_release = qpack_cancel_probe_release
+	s.on_request = qpack_cancel_probe_handler
+	cancelled := live_in_stream(s, 0)
+	cancelled.dispatched = true
+	cancelled.phase = .Response
+	cancelled.phase_until = 100
+	cancelled.response.stream = {
+		data = &probe,
+		drop = qpack_cancel_probe_drop,
+	}
+
+	healthy := live_in_stream(s, 4)
+	healthy.dispatched = true
+	healthy.request.id = 4
+	healthy.phase = .Handler
+	healthy.phase_until = transport_now() + 10000
+	// The transport opens local streams in order, and this fixture opens only
+	// one: the decoder stream takes the first server unidirectional ID.
+	s.decoder.id = 3
+	s.decoder.n = len(s.decoder.data)
+	assert(request_phase_tick_at(s, 100))
+	testing.expect(t, cancelled.released && cancelled.cancel_pending && probe.dropped == 1 && probe.released == 1)
+	live_write_out(s, &s.decoder)
+	testing.expect(t, !s.dead && s.decoder.sent == 0)
+
+	if s.dead {
+		return
+	}
+
+	assert(live_prepare_response(s, healthy))
+	live_write_response(s, healthy)
+	testing.expect(t, healthy.request.completed && healthy.released && !s.dead && cancelled.cancel_pending)
+	// Resume actual uni-stream credit by a small finite prefix, independently
+	// of application feedback-buffer capacity. Cancellation can now be queued.
+	s.transport.peer_uni = 17
+	live_write_out(s, &s.decoder)
+	testing.expect(t, s.decoder.sent > 0 && s.decoder.sent <= 17 && !s.dead)
+	assert(live_cancel_request(s, cancelled))
+	assert(request_phase_tick_at(s, 101))
+	testing.expect(
+		t,
+		!cancelled.cancel_pending && probe.dropped == 1 && probe.released == 1 && s.qpack.stats.cancellations == 1,
+	)
+	producer := live_in_stream(s, 8)
+	producer.ready = true
+	producer.dispatched = true
+	producer.phase = .Response
+	producer.phase_until = transport_now() + 10000
+	producer.response.stream = {
+		data = &probe,
+		drop = qpack_cancel_probe_drop,
+		next = proc(_: rawptr, _: []u8) -> (int, Stream_Status) {return 0, .Failed},
+	}
+
+	live_write_response(s, producer)
+	testing.expect(t, producer.released && !s.dead && probe.dropped == 2)
+	reset_seen := false
+
+	for buffer in s.transport.bufs {
+		if buffer.used && buffer.id == 8 {
+			reset_seen =
+				buffer.reset &&
+				buffer.want_stop &&
+				buffer.reset_error == u64(Error_Code.H3_Internal_Error) &&
+				buffer.stop_error == u64(Error_Code.H3_Internal_Error)
+		}
+	}
+
+	testing.expect(t, reset_seen)
+	live_release(s, producer)
+	testing.expect_value(t, probe.dropped, 2)
+	s.transport.phase = .Failed
+	live_write_out(s, &s.decoder)
+	testing.expect(t, s.dead)
+}
+
+@(test)
+h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	s.config.request_phases.response = 10 * time.Second
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe: Qpack_Cancel_Probe
+	s.on_request_user = &probe
+	s.on_request_release = qpack_cancel_probe_release
+	s.on_request = proc(data: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
+		budget := 60 * time.Second
+
+		if r.id == 4 {
+			budget = 0
+		}; if r.id == 8 {
+			budget = -1
+		}; if r.id == 12 {
+			budget = 25 * time.Hour
+		}
+
+		out^ = {
+			status = 200,
+			response_timeout = budget,
+			stream = {data = data, drop = qpack_cancel_probe_drop},
+		}
+
+		return .Ready
+	}
+
+	before := transport_now()
+
+	for id in ([]u64{0, 4, 8, 12}) {
+		slot := live_in_stream(s, id)
+		slot.dispatched = true
+		slot.request.id = id
+		slot.phase = .Handler
+		slot.phase_until = before + 100000
+		assert(live_prepare_response(s, slot))
+	}
+
+	explicit := live_in_stream(s, 0)
+	ordinary := live_in_stream(s, 4)
+	testing.expect(t, explicit.phase == .Response && explicit.phase_until >= before + 60000)
+	testing.expect(
+		t,
+		ordinary.phase == .Response && ordinary.phase_until >= before + 10000 && ordinary.phase_until < before + 11000,
+	)
+	testing.expect(t, live_in_stream(s, 8).released && live_in_stream(s, 12).released && !s.dead)
+	testing.expect_value(t, probe.dropped, 2)
+	assert(request_phase_tick_at(s, before + 11000))
+	testing.expect(t, !explicit.released && ordinary.released)
+	end := explicit.phase_until
+	assert(request_phase_tick_at(s, end))
+	assert(request_phase_tick_at(s, end + 1))
+	live_release(s, explicit)
+	testing.expect(t, explicit.released && probe.released == 1 && !s.dead && !s.timeout_closing)
+	testing.expect_value(t, probe.dropped, 4)
+	s.config.request_phases = {}
+	legacy := live_in_stream(s, 16)
+	legacy.dispatched = true
+	legacy.request.id = 16
+	legacy.request.deadline = time.time_add(time.now(), 30 * time.Second)
+	assert(live_prepare_response(s, legacy))
+	assert(request_phase_tick_at(s, max(i64)))
+	testing.expect(t, !legacy.released && legacy.phase == .None)
+	live_release(s, legacy)
+}
+
+@(private)
+producer_failure_case :: proc(t: ^testing.T, phases: bool) {
+	s := new(Live)
+	defer free(s)
+
+	if phases {
+		s.config.request_phases = phase_test_policy()
+	}
+
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe: Qpack_Cancel_Probe
+	s.on_request_user = &probe
+	s.on_request_release = qpack_cancel_probe_release
+	s.on_request = qpack_cancel_probe_handler
+	failed := live_in_stream(s, 0)
+	failed.dispatched = true
+	failed.ready = true
+	failed.phase = .Response
+	failed.phase_until = transport_now() + 1
+	failed.response.stream = {
+		data = &probe,
+		drop = qpack_cancel_probe_drop,
+		next = proc(_: rawptr, _: []u8) -> (int, Stream_Status) {return 0, .Failed},
+	}
+
+	defer live_release(s, failed)
+	live_write_response(s, failed)
+	testing.expect(t, failed.released && !s.dead && !s.timeout_closing && probe.dropped == 1 && probe.released == 1)
+
+	if s.dead {
+		return
+	}
+
+	healthy := live_in_stream(s, 4)
+	healthy.dispatched = true
+	healthy.request.id = 4
+	healthy.phase = .Handler
+	healthy.phase_until = transport_now() + 10000
+	healthy.request.deadline = time.time_add(time.now(), 10 * time.Second)
+	assert(live_prepare_response(s, healthy))
+	testing.expect(t, healthy.ready && !healthy.released)
+	live_release(s, failed)
+	testing.expect(t, probe.dropped == 1 && probe.released == 1)
+	live_release(s, healthy)
+}
+
+@(test)
+h3_response_producer_failure_is_stream_local_with_both_phase_policies :: proc(t: ^testing.T) {
+	producer_failure_case(t, false)
+	producer_failure_case(t, true)
+}
+
+@(private)
+handler_failure_case :: proc(t: ^testing.T, phases: bool) {
+	s := new(Live)
+	defer free(s)
+
+	if phases {
+		s.config.request_phases = phase_test_policy()
+	}
+
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe: Qpack_Cancel_Probe
+	s.on_request_user = &probe
+	s.on_request_release = qpack_cancel_probe_release
+	s.on_request = proc(data: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
+		if r.id == 0 {
+			out.stream = {
+				data = data,
+				drop = qpack_cancel_probe_drop,
+			}
+
+			return .Failed
+		}
+
+		out^ = {
+			status = 200,
+			body   = transmute([]u8)string("healthy"),
+		}
+
+		return .Ready
+	}
+
+	failed := live_in_stream(s, 0)
+	failed.dispatched = true
+	failed.phase = .Handler
+	failed.phase_until = transport_now() + 10000
+	failed.request.deadline = time.time_add(time.now(), 10 * time.Second)
+	defer live_release(s, failed)
+	alive := live_prepare_response(s, failed)
+	testing.expect(
+		t,
+		alive && failed.released && !s.dead && !s.timeout_closing && probe.released == 1 && probe.dropped == 1,
+	)
+
+	if s.dead {
+		return
+	}
+
+	healthy := live_in_stream(s, 4)
+	healthy.dispatched = true
+	healthy.request.id = 4
+	healthy.phase = .Handler
+	healthy.phase_until = transport_now() + 10000
+	healthy.request.deadline = time.time_add(time.now(), 10 * time.Second)
+	assert(live_prepare_response(s, healthy))
+	testing.expect(t, healthy.ready && !s.dead)
+	live_release(s, failed)
+	live_release(s, healthy)
+	testing.expect(t, probe.dropped == 1 && probe.released == 1)
+}
+
+@(test)
+h3_handler_failed_is_stream_local_with_both_phase_policies :: proc(t: ^testing.T) {
+	handler_failure_case(t, false)
+	handler_failure_case(t, true)
+}
+
+@(private = "file")
+Late_Upload_Probe :: struct {
+	calls, released: int,
+}
+
+// An upload its body phase allows may outlast request_timeout. The handler's
+// budget starts when the request is complete, so the handler still runs.
+@(test)
+h3_phase_handler_budget_starts_when_the_request_is_complete :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe: Late_Upload_Probe
+	s.on_request_user = &probe
+	s.on_request = proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
+		(cast(^Late_Upload_Probe)user).calls += 1
+		return .Pending
+	}
+	s.on_request_release = proc(user: rawptr, r: ^Server_Request) {
+		(cast(^Late_Upload_Probe)user).released += 1
+	}
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.opened = true
+	slot.msg.class = .Request
+	slot.request.method = "POST"
+	slot.request.target = "/"
+	now := transport_now()
+	// Opened 40 seconds ago under the default 30 second request_timeout, with
+	// a body phase that still has time left.
+	slot.handler_until = now - 10000
+	slot.phase = .Body
+	slot.phase_until = now + 60000
+	slot.fin = true
+	assert(live_request_frames(s, slot))
+	testing.expect(t, slot.dispatched && slot.phase == .Handler && slot.phase_until >= now + 30000)
+	assert(live_prepare_response(s, slot))
+	testing.expect(t, !slot.released && !s.dead)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, probe.released, 0)
+	live_release(s, slot)
+}
+
+@(private = "file")
+fault_many: [64]Field
+@(private = "file")
+fault_large: [7001]u8
+@(private = "file")
+fault_one: [3][1]Field
+
+@(private = "file")
+fault_handler :: proc(data: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
+	out^ = {
+		status = 200,
+	}
+
+	switch r.id {
+	case 0:
+		out.status = 99
+	case 4:
+		out.status = 600
+	case 8:
+		out.headers = fault_many[:]
+	case 12:
+		out.headers = fault_one[0][:]
+	case 16:
+		out.headers = fault_one[1][:]
+	case 20:
+		out.headers = fault_one[2][:]
+	}
+
+	return .Ready
+}
+
+// A response the handler built wrongly resets its own stream. The connection
+// and the requests beside it are unaffected.
+@(test)
+h3_invalid_response_fails_only_its_stream :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+
+	for &field in fault_many {
+		field = {"x-many", "1", false}
+	}
+
+	for &octet in fault_large {
+		octet = 'a'
+	}
+
+	fault_one[0][0] = {"x-bad", "line\nbreak", false}
+	fault_one[1][0] = {"Upper", "case", false}
+	fault_one[2][0] = {"x-large", string(fault_large[:]), false}
+	released := 0
+	s.on_request_user = &released
+	s.on_request_release = proc(data: rawptr, _: ^Server_Request) {
+		(cast(^int)data)^ += 1
+	}
+	s.on_request = fault_handler
+
+	for id in ([]u64{0, 4, 8, 12, 16, 20, 24}) {
+		slot := live_in_stream(s, id)
+		slot.dispatched = true
+		slot.request.id = id
+		slot.request.deadline = time.time_add(time.now(), 30 * time.Second)
+		testing.expectf(t, live_prepare_response(s, slot), "stream %d ended the connection", id)
+
+		if id == 24 {
+			testing.expect(t, slot.ready && !slot.released && slot.response_n > 0)
+		} else {
+			testing.expectf(t, slot.released && !slot.ready && slot.discard, "stream %d was not failed", id)
+		}
+	}
+
+	testing.expect(t, !s.dead && s.reason == "")
+	testing.expect_value(t, released, 6)
+	live_release(s, live_in_stream(s, 24))
+	testing.expect_value(t, released, 7)
+}
+
+// With phases off, the request deadline also bounds a request stream the
+// peer opened and never finished, and cancels that stream alone.
+@(test)
+h3_unfinished_request_is_cancelled_at_its_deadline :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	now := time.now()
+
+	stalled := live_in_stream(s, 0)
+	stalled.opened = true
+	stalled.request.deadline = time.time_add(now, -time.Second)
+	append(&stalled.request_body, 1, 2, 3)
+
+	waiting := live_in_stream(s, 4)
+	waiting.opened = true
+	waiting.request.deadline = time.time_add(now, 30 * time.Second)
+
+	// Never a request stream: a unidirectional stream carries no deadline.
+	control := live_in_stream(s, 2)
+	control.opened = true
+
+	for id in ([]u64{0, 4, 2}) {
+		testing.expect(t, live_prepare_response(s, live_in_stream(s, id)))
+	}
+
+	testing.expect(t, stalled.released && stalled.discard && stalled.request_body == nil)
+	testing.expect(t, !waiting.released && !waiting.discard && !control.released && !control.discard)
+	testing.expect(t, !s.dead && !s.timeout_closing)
+	testing.expect_value(t, s.qpack.stats.cancellations, 1)
+
+	// Phases own the deadline when enabled.
+	phased := new(Live)
+	defer free(phased)
+	phased.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&phased.qpack, &phased.enc, &phased.dec, {}) == nil)
+	defer qpack_transport_destroy(&phased.qpack)
+	slot := live_in_stream(phased, 0)
+	slot.opened = true
+	slot.request.deadline = time.time_add(now, -time.Second)
+	testing.expect(t, live_prepare_response(phased, slot) && !slot.released)
+}
+
+// A tunnel stream that ends cleanly inside a frame header carries a truncated
+// frame: a connection error (RFC 9114 section 7.1), not a wait for octets that
+// never come.
+@(test)
+h3_server_tunnel_truncated_in_a_frame_header_is_a_frame_error :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := live_in_stream(s, 0)
+	slot.opened = true
+	slot.extended = true
+	slot.msg.class = .Request
+	tunnel := new(Connect_Stream)
+	tunnel.transport = &s.transport
+	tunnel.accepted = true
+	slot.connect = tunnel
+	assert(live_slot_buffer(s, slot))
+	// A DATA type whose length never arrives.
+	slot.buf[0] = 0x00
+	slot.contig = 1
+	slot.fin = true
+	testing.expect(t, !live_request_frames(s, slot) && s.dead)
+
+	// The end may also arrive on its own, after part of a frame's content.
+	s.dead = false
+	slot.buf[0], slot.buf[1] = 0x00, 0x40
+	slot.buf[2] = 100
+	slot.contig = 3 + 50
+	slot.parsed = 0
+	slot.fin = false
+	tunnel.frame_remaining = 0
+	testing.expect(t, live_request_frames(s, slot) && !s.dead && slot.parsed == slot.contig)
+	slot.fin = true
+	testing.expect(t, !live_request_frames(s, slot) && s.dead)
+	live_release(s, slot)
+	live_slot_free(s, slot)
+}
+
+// Octets left in the slot behind a full tunnel queue are delivered once the
+// handler has read, without waiting for more to arrive on the stream.
+@(test)
+h3_server_tunnel_resumes_after_input_backpressure :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.opened = true
+	slot.msg.class = .Request
+	slot.extended = true
+	slot.dispatched = true
+	slot.request.method = "CONNECT"
+	slot.request.protocol = "websocket"
+	slot.connect = new(Connect_Stream)
+	slot.connect.transport = &s.transport
+	slot.request.connect = slot.connect
+	assert(live_slot_buffer(s, slot))
+	// One DATA frame of 8292 octets: 100 more than the tunnel queue holds.
+	slot.buf[0], slot.buf[1], slot.buf[2] = 0, 0x60, 0x64
+	slot.contig = 3 + 8292
+	assert(live_request_frames(s, slot))
+	testing.expect(t, slot.connect_backpressure && slot.parsed < slot.contig)
+	sink: [CONNECT_BUFFER]u8
+
+	for slot.connect.input_n > 0 {
+		_, _ = connect_read(slot.connect, sink[:])
+	}
+
+	live_send_application(s)
+	testing.expect(t, !slot.connect_backpressure)
+	testing.expect_value(t, slot.parsed, slot.contig)
+	testing.expect_value(t, slot.connect.input_n, 100)
+	live_release(s, slot)
+	live_slot_free(s, slot)
+}
+
+@(test)
+h3_late_reset_of_retired_response_does_not_fail_next_exchange :: proc(t: ^testing.T) {
+	client := new(Client)
+	defer free(client)
+	assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+	defer qpack_transport_destroy(&client.qpack)
+	client.transport.initialized = true
+	client.transport.bufs[0] = {
+		used       = true,
+		id         = 0,
+		recv_reset = true,
+	}
+
+	client.want_id = 4
+	client.next_bidi = 8
+	testing.expect(t, client_application_receive(client))
+	testing.expect_value(t, client.err, .None)
+	testing.expect(t, !client.response_ready && !client.dead)
+}
+
+@(private = "file")
+tunnel_state_slot :: proc(s: ^Live) -> ^In_Stream {
+	slot := live_in_stream(s, 0)
+	slot.opened = true
+	slot.extended = true
+	slot.dispatched = true
+	slot.msg.class = .Request
+	tunnel := new(Connect_Stream)
+	tunnel.transport = &s.transport
+	tunnel.accepted = true
+	slot.connect = tunnel
+	slot.request.connect = tunnel
+	assert(live_slot_buffer(s, slot))
+	return slot
+}
+
+Tunnel_State_Half :: struct {
+	read, drops, resumes: int,
+	end:                  bool,
+}
+
+// A handler that ended its own direction and still reads the peer's, one
+// octet per resume, keeps the tunnel until it is done: nothing unread is lost.
+@(test)
+h3_server_tunnel_stays_open_until_the_handler_is_done :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	slot := tunnel_state_slot(s)
+	state: Tunnel_State_Half
+	slot.ready = true
+	slot.response.status = 200
+	slot.response.duplex = {
+		data = &state,
+		resume = proc(data: rawptr, c: ^Connect_Stream) -> Duplex_Status {
+			st := (^Tunnel_State_Half)(data)
+			st.resumes += 1
+			one: [1]u8
+			n, e := connect_read(c, one[:])
+			st.read += n
+
+			if e == .End {
+				st.end = true
+				return .Done
+			}
+
+			return .Pending
+		},
+		drop = proc(data: rawptr) {
+			(^Tunnel_State_Half)(data).drops += 1
+		},
+	}
+	// handler already half-closed and the FIN went out
+	slot.connect.local_fin = true
+	slot.connect.fin_sent = true
+	// peer: one DATA frame of 50 octets and FIN in the same pass
+	slot.buf[0], slot.buf[1] = 0x00, 50
+	slot.contig = 2 + 50
+	slot.fin = true
+	testing.expect(t, live_request_frames(s, slot) && !s.dead)
+	testing.expect(t, slot.connect.remote_fin && slot.connect.input_n == 50)
+
+	for _ in 0 ..< 100 {
+		live_write_response(s, slot)
+	}
+
+	testing.expectf(
+		t,
+		state.read == 50 && state.end,
+		"released %v dead %v: handler read %v of 50, saw End %v, resumes %v, drops %v",
+		slot.released,
+		s.dead,
+		state.read,
+		state.end,
+		state.resumes,
+		state.drops,
+	)
+	live_release(s, slot)
+	live_slot_free(s, slot)
+}
+
+// After the handler is done, more content than the tunnel queue holds still
+// arrives: it is skipped, and the peer's end of the stream is reached.
+@(test)
+h3_server_tunnel_reaches_the_peers_end_after_the_handler_is_done :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	slot := tunnel_state_slot(s)
+	slot.connect.app_done = true
+	slot.connect.local_fin = true
+	slot.connect.fin_sent = true
+	slot.buf[0], slot.buf[1], slot.buf[2] = 0, 0x60, 0x64 // 8292
+	slot.contig = 3 + 8292
+	slot.fin = true
+	testing.expect(t, live_request_frames(s, slot) && !s.dead)
+
+	for _ in 0 ..< 10 {
+		testing.expect(t, live_h3_stream(s, slot))
+	}
+
+	testing.expectf(
+		t,
+		slot.connect.remote_fin,
+		"peer FIN unobservable after Done: backpressure %v parsed %v of %v",
+		slot.connect_backpressure,
+		slot.parsed,
+		slot.contig,
+	)
+	live_release(s, slot)
+	live_slot_free(s, slot)
+}
+
+W4_Unit :: struct {
+	calls, releases: [2]int,
+}
+w4_unit_handler :: proc(user: rawptr, r: ^Server_Request, _: ^Server_Response) -> Response_Status {
+	p := cast(^W4_Unit)user
+	p.calls[r.id / 4] += 1
+	return .Pending
+}
+w4_unit_release :: proc(user: rawptr, r: ^Server_Request) {
+	p := cast(^W4_Unit)user
+	p.releases[r.id / 4] += 1
+}
+
+// One request outlives request_timeout in its handler in the step in which a
+// second request of the connection became complete. The second is released
+// although its handler never ran.
+@(test)
+w4_release_without_on_request :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	probe: W4_Unit
+	s.on_request = w4_unit_handler
+	s.on_request_user = &probe
+	s.on_request_release = w4_unit_release
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	a := &s.in_streams[0]
+	a.used = true
+	a.opened = true
+	a.msg.class = .Request
+	a.dispatched = true
+	a.request.method = "GET"
+	a.request.target = "/a"
+	a.request.deadline = time.time_add(time.now(), time.Second)
+	live_send_application(s)
+	testing.expect_value(t, probe.calls[0], 1)
+	b := &s.in_streams[1]
+	b.used = true
+	b.id = 4
+	b.opened = true
+	b.msg.class = .Request
+	b.dispatched = true
+	// As the request path leaves it: complete, its handler not yet run.
+	b.unhandled = true
+	b.request.id = 4
+	b.request.method = "GET"
+	b.request.target = "/b"
+	b.request.deadline = time.time_add(time.now(), 30 * time.Second)
+	a.request.deadline = time.time_add(time.now(), -time.Second)
+	live_send_application(s)
+	live_close(s)
+	testing.expect_value(t, probe.releases[0], 1)
+	testing.expectf(t, probe.calls[1] > 0 || probe.releases[1] == 0, "request b: on_request %d, on_request_release %d", probe.calls[1], probe.releases[1])
+}

@@ -58,17 +58,6 @@ Record_Header :: struct {
 }
 
 @(private)
-Record_Error :: enum {
-	None,
-	Unknown_Content_Type,
-	Unexpected_Content_Type,
-	Record_Oversized,
-	Empty_Handshake,
-	Invalid_Alert_Length,
-	Invalid_Change_Cipher_Spec_Length,
-}
-
-@(private)
 record_header_encode :: proc(header: Record_Header) -> [5]u8 {
 	version := cast(u16)header.legacy_version
 	return {
@@ -81,7 +70,7 @@ record_header_encode :: proc(header: Record_Header) -> [5]u8 {
 }
 
 @(private)
-record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Record_Error) {
+record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Error) {
 	content_type := cast(TLS_Content_Type)data[0]
 
 	#partial switch content_type {
@@ -96,7 +85,7 @@ record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Reco
 		return {}, .Unknown_Content_Type
 	}
 
-	return header, .None
+	return header, nil
 }
 
 @(private)
@@ -109,7 +98,7 @@ is_plaintext :: proc(content_type: TLS_Content_Type) -> bool {
 }
 
 @(private)
-record_header_validate_plaintext :: proc(header: Record_Header) -> Record_Error {
+record_header_validate_plaintext :: proc(header: Record_Header) -> Error {
 	if !is_plaintext(header.content_type) {
 		return .Unexpected_Content_Type
 	}
@@ -135,27 +124,10 @@ record_header_validate_plaintext :: proc(header: Record_Header) -> Record_Error 
 		}
 	}
 
-	return .None
+	return nil
 }
 
 // Plaintext record I/O
-
-@(private)
-Record_Read_Error_Kind :: enum {
-	None,
-	Destination_Undersized,
-	Header_Read_Failed,
-	Invalid_Header,
-	Body_Read_Failed,
-}
-
-@(private)
-Record_Read_Error :: struct {
-	kind:      Record_Read_Error_Kind,
-	record:    Record_Error,
-	transport: transport.Network_Error,
-	received:  int, // Bytes received during the failed header/body read.
-}
 
 // Reads one unprotected TLS record.
 //
@@ -165,6 +137,9 @@ Record_Read_Error :: struct {
 // Destination_Undersized consumes no bytes and can be retried.
 // Every other error requires abandoning this connection;
 // this reader does not retain state for resuming failed reads.
+//
+// received counts the bytes of the record taken from the transport, header
+// included, whether or not the read completed.
 @(private)
 record_read_plaintext :: proc {
 	record_read_plaintext_tcp,
@@ -179,7 +154,8 @@ record_read_plaintext_tcp :: proc(
 ) -> (
 	Record_Header,
 	[]u8,
-	Record_Read_Error,
+	int,
+	Error,
 ) {
 	tcp := transport.TCP_Connection {
 		socket = socket,
@@ -194,10 +170,11 @@ record_read_plaintext_conn :: proc(
 ) -> (
 	header: Record_Header,
 	body: []u8,
-	error: Record_Read_Error,
+	received: int,
+	error: Error,
 ) {
 	if len(dst) < MAX_PLAINTEXT_SIZE {
-		return {}, nil, {kind = .Destination_Undersized}
+		return {}, nil, 0, .Destination_Undersized
 	}
 
 	wire_header: [RECORD_HEADER_SIZE]u8
@@ -205,23 +182,19 @@ record_read_plaintext_conn :: proc(
 	header_received, header_err := transport.read_exact(conn, wire_header[:])
 
 	if header_err != nil {
-		return {}, nil, {
-			kind = .Header_Read_Failed,
-			transport = header_err,
-			received = header_received,
-		}
+		return {}, nil, header_received, header_err
 	}
 
 	decoded, decode_err := record_header_decode(wire_header)
-	if decode_err != .None {
-		return {}, nil, {kind = .Invalid_Header, record = decode_err}
+	if decode_err != nil {
+		return {}, nil, header_received, decode_err
 	}
 
 	header = decoded
 
 	validation_err := record_header_validate_plaintext(header)
-	if validation_err != .None {
-		return header, nil, {kind = .Invalid_Header, record = validation_err}
+	if validation_err != nil {
+		return header, nil, header_received, validation_err
 	}
 
 	body_buffer := dst[:cast(int)header.length]
@@ -229,41 +202,16 @@ record_read_plaintext_conn :: proc(
 	body_received, body_err := transport.read_exact(conn, body_buffer)
 
 	if body_err != nil {
-		return header, nil, {
-			kind = .Body_Read_Failed,
-			transport = body_err,
-			received = body_received,
-		}
+		return header, nil, header_received + body_received, body_err
 	}
 
-	return header, body_buffer, {}
+	return header, body_buffer, header_received + body_received, nil
 }
 
 // Authenticated record encryption
 
 GCM_TAG_SIZE :: AEAD_TAG_SIZE
 MAX_INNER_PLAINTEXT_SIZE :: MAX_PLAINTEXT_SIZE + 1
-@(private)
-Record_Protection_Error :: enum {
-	None,
-	Invalid_State,
-	Key_Usage_Limit,
-	Destination_Undersized,
-	Overlapping_Buffers,
-	Header_Incomplete,
-	Unexpected_Outer_Content_Type,
-	Invalid_Legacy_Version,
-	Record_Length_Mismatch,
-	Ciphertext_Too_Short,
-	Record_Oversized,
-	Inner_Plaintext_Oversized,
-	Authentication_Failed,
-	Missing_Content_Type,
-	Unexpected_Inner_Content_Type,
-	Empty_Handshake,
-	Invalid_Alert_Length,
-}
-
 // One direction under one set of traffic keys: upstream's Aead_State (AEAD
 // context, IV, sequence and key generation) plus a fail-closed latch. Do not
 // copy initialized state or share it between reading and writing: each
@@ -272,7 +220,7 @@ Record_Protection_Error :: enum {
 Record_Protection :: struct {
 	using state: Aead_State,
 	initialized: bool,
-	failure:     Record_Protection_Error,
+	failure:     Error,
 }
 
 record_protection_init :: proc {
@@ -373,13 +321,13 @@ engine_record_seal :: proc(
 	body: []u8,
 ) -> (
 	written: int,
-	error: Record_Protection_Error,
+	error: Error,
 ) {
-	if err := protection_state_validate(state, false); err != .None {
+	if err := protection_state_validate(state, false); err != nil {
 		return 0, err
 	}
 
-	if err := protection_content_validate(content_type, len(body)); err != .None {
+	if err := protection_content_validate(content_type, len(body)); err != nil {
 		return 0, err
 	}
 
@@ -415,7 +363,7 @@ engine_record_seal :: proc(
 		inner,
 	)
 	state.seq += 1
-	return wire_size, .None
+	return wire_size, nil
 }
 
 // Authenticates and opens one complete TLSCiphertext record. dst needs room
@@ -431,7 +379,7 @@ engine_record_open :: proc(
 ) -> (
 	content_type: TLS_Content_Type,
 	body: []u8,
-	error: Record_Protection_Error,
+	error: Error,
 ) {
 	return record_open_any(state, dst, wire, false)
 }
@@ -449,7 +397,7 @@ record_trial_open :: proc(
 ) -> (
 	content_type: TLS_Content_Type,
 	body: []u8,
-	error: Record_Protection_Error,
+	error: Error,
 ) {
 	return record_open_any(state, dst, wire, true)
 }
@@ -463,14 +411,14 @@ record_open_any :: proc(
 ) -> (
 	content_type: TLS_Content_Type,
 	body: []u8,
-	error: Record_Protection_Error,
+	error: Error,
 ) {
-	if err := protection_state_validate(state, true); err != .None {
+	if err := protection_state_validate(state, true); err != nil {
 		return {}, nil, err
 	}
 
 	inner_size, size_error := record_open_inner_size(state, wire)
-	if size_error != .None {
+	if size_error != nil {
 		return {}, nil, size_error
 	}
 
@@ -497,9 +445,9 @@ record_open_any :: proc(
 		// boundary explicit so no unauthenticated plaintext can escape.
 		crypto.zero_explicit(raw_data(inner), len(inner))
 		if trial {
-			return {}, nil, .Authentication_Failed
+			return {}, nil, .Tag_Mismatch
 		}
-		return {}, nil, protection_fail(state, .Authentication_Failed)
+		return {}, nil, protection_fail(state, .Tag_Mismatch)
 	}
 
 	at := inner_size - 1
@@ -512,13 +460,13 @@ record_open_any :: proc(
 	}
 
 	content_type = cast(TLS_Content_Type)inner[at]
-	if err := protection_content_validate(content_type, at); err != .None {
+	if err := protection_content_validate(content_type, at); err != nil {
 		crypto.zero_explicit(raw_data(inner), len(inner))
 		return {}, nil, protection_fail(state, err)
 	}
 
 	state.seq += 1
-	return content_type, inner[:at], .None
+	return content_type, inner[:at], nil
 }
 
 @(private)
@@ -527,7 +475,7 @@ record_open_inner_size :: proc(
 	wire: []u8,
 ) -> (
 	int,
-	Record_Protection_Error,
+	Error,
 ) {
 	if len(wire) < RECORD_HEADER_SIZE {
 		return 0, protection_fail(state, .Header_Incomplete)
@@ -538,12 +486,12 @@ record_open_inner_size :: proc(
 	}
 
 	if wire[1] != 3 || wire[2] != 3 {
-		return 0, protection_fail(state, .Invalid_Legacy_Version)
+		return 0, protection_fail(state, .Invalid_Record_Version)
 	}
 
 	encrypted_size := cast(int)wire[3] << 8 | cast(int)wire[4]
 	if encrypted_size > MAX_CIPHERTEXT_SIZE {
-		return 0, protection_fail(state, .Record_Oversized)
+		return 0, protection_fail(state, .Ciphertext_Oversized)
 	}
 
 	if len(wire) != RECORD_HEADER_SIZE + encrypted_size {
@@ -560,14 +508,14 @@ record_open_inner_size :: proc(
 		return 0, protection_fail(state, .Inner_Plaintext_Oversized)
 	}
 
-	return inner_size, .None
+	return inner_size, nil
 }
 
 @(private)
 protection_content_validate :: proc(
 	content_type: TLS_Content_Type,
 	size: int,
-) -> Record_Protection_Error {
+) -> Error {
 	if size > MAX_PLAINTEXT_SIZE {
 		return .Inner_Plaintext_Oversized
 	}
@@ -576,27 +524,27 @@ protection_content_validate :: proc(
 	case .Application_Data:
 	case .Handshake:
 		if size == 0 {
-			return .Empty_Handshake
+			return .Empty_Inner_Handshake
 		}
 
 	case .Alert:
 		if size != 2 {
-			return .Invalid_Alert_Length
+			return .Invalid_Inner_Alert_Length
 		}
 
 	case:
 		return .Unexpected_Inner_Content_Type
 	}
-	return .None
+	return nil
 }
 
 @(private)
-protection_state_validate :: proc(state: ^Record_Protection, receive: bool) -> Record_Protection_Error {
+protection_state_validate :: proc(state: ^Record_Protection, receive: bool) -> Error {
 	if state == nil {
 		return .Invalid_State
 	}
 
-	if state.failure != .None {
+	if state.failure != nil {
 		return state.failure
 	}
 
@@ -609,7 +557,7 @@ protection_state_validate :: proc(state: ^Record_Protection, receive: bool) -> R
 		return protection_fail(state, .Key_Usage_Limit)
 	}
 
-	return .None
+	return nil
 }
 
 @(private)
@@ -624,8 +572,8 @@ protection_nonce :: proc(state: ^Record_Protection) -> [AEAD_IV_SIZE]u8 {
 @(private)
 protection_fail :: proc(
 	state: ^Record_Protection,
-	err: Record_Protection_Error,
-) -> Record_Protection_Error {
+	err: Error,
+) -> Error {
 	aead.reset(&state.ctx)
 	crypto.zero_explicit(&state.iv, size_of(state.iv))
 	state.initialized = false
@@ -679,9 +627,9 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		header_bytes: [RECORD_HEADER_SIZE]u8
 		copy(header_bytes[:], conn.rx_wire[:RECORD_HEADER_SIZE])
 		header, err := record_header_decode(header_bytes)
-		if err != .None || int(header.length) > MAX_CIPHERTEXT_SIZE {
-			if err == .None do err = .Record_Oversized
-			async_terminal(conn, transport.Connection_Error.Protocol_Failed, {kind = .Invalid_Record, record = err})
+		if err != nil || int(header.length) > MAX_CIPHERTEXT_SIZE {
+			if err == nil do err = .Record_Oversized
+			async_terminal(conn, transport.Connection_Error.Protocol_Failed, err)
 			return {}, false
 		}
 		conn.rx_expected += int(header.length)
@@ -701,17 +649,12 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 			conn.rx_error = nil
 			async_emit(conn, .Read, error)
 		} else {
-			details := IO_Error {
-				kind      = .Transport_Read_Failed,
-				transport = error,
-			}
-			if error == transport.Connection_Error.Peer_Closed do details.kind = .Unexpected_EOF
 			async_terminal(
 				conn,
 				error if \
 					error != transport.Connection_Error.Peer_Closed else \
 					transport.Connection_Error.Protocol_Failed,
-				details,
+				error,
 			)
 		}
 		return {}, false
@@ -760,11 +703,8 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	if conn.tx.result.count != conn.tx_size || error != nil {
 		if error == nil do error = transport.TCP_Send_Error.Unknown
 		if kind == .Notify do conn.close_error = error
-		details := IO_Error {
-			kind        = .Transport_Write_Failed,
-			transport   = error,
-			transferred = conn.tx.result.count,
-		}
+		// How much of the record went out stays in conn.tx.result.count.
+		details: Error = error
 		// A torn application record corrupts only the send direction. Every
 		// other record (handshake, KeyUpdate, alert, close_notify) ends both.
 		if kind == .Data && conn.protocol.phase == .Established {
@@ -805,18 +745,6 @@ async_send_process :: proc(conn: ^Async_Conn) {
 // resumption), and the SHA-256 by-value forms the QUIC hooks and the pure
 // codecs expose.
 
-@(private)
-Key_Schedule_Error :: enum {
-	None,
-	Invalid_Shared_Secret,
-	Invalid_Client_Hello,
-	Invalid_Server_Hello,
-	Invalid_Secret_Length,
-	Invalid_Label_Length,
-	Context_Oversized,
-	Output_Oversized,
-}
-
 // TLS 1.3 HKDF-Expand-Label (RFC 8446 section 7.1) for the hash of the suite.
 // Performs all validation before writing dst. Labels exclude the "tls13 "
 // prefix and must be nonempty; output is bounded by the hash's HKDF limit.
@@ -827,7 +755,7 @@ engine_hkdf_expand_label :: proc(
 	label_context: []u8,
 	dst: []u8,
 	algorithm: hash.Algorithm = .SHA256,
-) -> Key_Schedule_Error {
+) -> Error {
 	digest_size := hash.DIGEST_SIZES[algorithm]
 	if digest_size == 0 || len(secret) != digest_size {
 		return .Invalid_Secret_Length
@@ -859,7 +787,7 @@ engine_hkdf_expand_label :: proc(
 	at += len(label_context)
 
 	hkdf.expand(algorithm, secret, info[:at], dst)
-	return .None
+	return nil
 }
 
 // Every internal call uses secrets sized by their hash and known TLS labels,
@@ -867,7 +795,7 @@ engine_hkdf_expand_label :: proc(
 @(private)
 schedule_expand :: proc(algorithm: hash.Algorithm, secret: []u8, label: string, context_bytes, dst: []u8) {
 	err := engine_hkdf_expand_label(secret, label, context_bytes, dst, algorithm)
-	assert(err == .None, "invalid internal TLS HKDF parameters")
+	assert(err == nil, "invalid internal TLS HKDF parameters")
 }
 
 // The current stage secret of keys: early, handshake or master.
@@ -966,7 +894,7 @@ handshake_secrets_derive :: proc(
 	psk: []u8 = nil,
 ) -> (
 	secrets: Handshake_Secrets,
-	err: Key_Schedule_Error,
+	err: Error,
 ) {
 	if !schedule_message_valid(client_hello, .Client_Hello) {
 		return {}, .Invalid_Client_Hello
@@ -992,7 +920,7 @@ handshake_secrets_derive_from_hash :: proc(
 	shared_secret: [32]u8,
 	transcript_hash: [32]u8,
 	psk: []u8 = nil,
-) -> (secrets: Handshake_Secrets, err: Key_Schedule_Error) {
+) -> (secrets: Handshake_Secrets, err: Error) {
 	shared := shared_secret
 	defer crypto.zero_explicit(&shared, size_of(shared))
 
@@ -1016,7 +944,7 @@ handshake_secrets_derive_from_hash :: proc(
 	schedule_derive_secret(&keys, "s hs traffic", digest[:], secrets.server_traffic_secret[:])
 	secrets.client_key, secrets.client_iv = traffic_key_iv(secrets.client_traffic_secret)
 	secrets.server_key, secrets.server_iv = traffic_key_iv(secrets.server_traffic_secret)
-	return secrets, .None
+	return secrets, nil
 }
 
 // Finished verification and application key derivation
@@ -1024,15 +952,6 @@ handshake_secrets_derive_from_hash :: proc(
 FINISHED_MESSAGE_SIZE :: 4 + 32
 @(private)
 MAX_FINISHED_MESSAGE_SIZE :: 4 + MAX_TRANSCRIPT_HASH_SIZE
-
-@(private)
-Finished_Error :: enum {
-	None,
-	Destination_Undersized,
-	Invalid_Length,
-	Unexpected_Handshake_Type,
-	Verification_Failed,
-}
 
 Application_Secrets :: struct {
 	master_secret:         [32]u8,
@@ -1063,17 +982,17 @@ engine_finished_verify :: proc(
 	message: []u8,
 	traffic_secret: [32]u8,
 	transcript_hash: [32]u8,
-) -> Finished_Error {
+) -> Error {
 	if len(message) != FINISHED_MESSAGE_SIZE {
-		return .Invalid_Length
+		return .Invalid_Finished_Length
 	}
 
 	if message[0] != u8(Handshake_Type.Finished) {
-		return .Unexpected_Handshake_Type
+		return .Not_A_Finished
 	}
 
 	if message[1] != 0 || message[2] != 0 || message[3] != 32 {
-		return .Invalid_Length
+		return .Invalid_Finished_Length
 	}
 
 	expected := finished_verify_data(traffic_secret, transcript_hash)
@@ -1083,7 +1002,7 @@ engine_finished_verify :: proc(
 		return .Verification_Failed
 	}
 
-	return .None
+	return nil
 }
 
 finished_encode :: proc(
@@ -1092,7 +1011,7 @@ finished_encode :: proc(
 	transcript_hash: [32]u8,
 ) -> (
 	written: int,
-	err: Finished_Error,
+	err: Error,
 ) {
 	if len(dst) < FINISHED_MESSAGE_SIZE {
 		return 0, .Destination_Undersized
@@ -1103,7 +1022,7 @@ finished_encode :: proc(
 
 	finished_header_encode(dst, 32)
 	copy(dst[4:FINISHED_MESSAGE_SIZE], verify_data[:])
-	return FINISHED_MESSAGE_SIZE, .None
+	return FINISHED_MESSAGE_SIZE, nil
 }
 
 @(private)

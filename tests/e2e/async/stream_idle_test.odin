@@ -50,10 +50,10 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 				continue
 			}
 			n, error := async.stream_write(&p.stream, p.payload[p.sent:], {})
-			if error.kind == .Pending {
+			if error == .Pending {
 				return peer_wait(p, false, true), false
 			}
-			if error.kind != .None {
+			if error != nil {
 				return peer_fail(p, error), false
 			}
 			p.sent += n
@@ -61,10 +61,10 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 		case 2:
 			// Armed until input is there, then not idle.
 			error := async.stream_wait(&p.stream, true, false, {})
-			if error.kind == .Pending {
+			if error == .Pending {
 				return .Waiting, false
 			}
-			if error.kind != .None {
+			if error != nil {
 				return peer_fail(p, error), false
 			}
 			probe.unread = !async.stream_idle(&p.stream)
@@ -76,10 +76,10 @@ probe_run :: proc(p: ^Peer) -> (async.Resume_Result, bool) {
 			into := p.back[:] if p.client else p.buffer[:]
 			if count^ < ECHO_BYTES {
 				n, error := async.stream_read(&p.stream, into[count^:ECHO_BYTES], {})
-				if error.kind == .Pending {
+				if error == .Pending {
 					return peer_wait(p, true, false), false
 				}
-				if error.kind != .None {
+				if error != nil {
 					return peer_fail(p, error), false
 				}
 				count^ += n
@@ -161,12 +161,14 @@ stream_idle_on_a_tcp_stream :: proc(t: ^testing.T) {
 stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	allocator := runtime.heap_allocator()
-	store, store_error := async.credential_store_from_pem(CHAIN, KEY, allocator)
-	assert(store_error.kind == .None)
-	roots := new(async.Root_Pool, allocator)
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	roots := new(async.Cert_Pool, allocator)
 	defer free(roots, allocator)
-	assert(async.root_pool_parse(roots, ROOT, allocator) == nil)
-	defer async.root_pool_destroy(roots)
+	if added, roots_error := async.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(roots)
 	r: async.Runtime
 	new_runtime(&r)
 	listener, port := loopback_listener()
@@ -181,7 +183,7 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	client.dial = {
 		host = "127.0.0.1",
 		port = port,
-		tls = async.Dial_TLS{server_name = SERVER_NAME, roots = roots, alpn = ALPN_OFFER},
+		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots, next_protos = ALPN_OFFER},
 	}
 	peer_dial(client, &r)
 
@@ -191,8 +193,8 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	defer free(server, allocator)
 	server.role = .Accept_TLS
 	server.accept = {
-		store = store,
-		alpn  = ALPN_OFFER,
+		certificates = {store},
+		next_protos  = ALPN_OFFER,
 	}
 	server.probe.on, server.probe.skip_fresh = true, true
 	peer_accept(server, &r, accepted)
@@ -212,5 +214,5 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
 
 	end_runtime(t, &r)
-	testing.expect(t, async.credential_store_destroy(store).kind == .None)
+	testing.expect(t, async.certificate_destroy(store) == nil)
 }

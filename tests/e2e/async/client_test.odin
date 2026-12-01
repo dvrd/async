@@ -21,7 +21,7 @@ UC_MAX_CLIENTS :: 4
 
 UC_Job :: struct {
 	client:   int,
-	method:   async.Http_Method,
+	method:   async.HTTP_Method,
 	path:     string,
 	body:     []u8,
 	// The exchange's deadline; zero is 15 seconds, negative none (the
@@ -41,10 +41,10 @@ UC_Job :: struct {
 	// after its after job, gap included).
 	delay:    time.Duration,
 	// Request trailers client_exchange_finish sends.
-	trailers: []async.Http_Header,
+	trailers: []async.HTTP_Header,
 	ready_at: async.Deadline,
 	// Progress.
-	request:  async.Http_Request,
+	request:  async.HTTP_Request,
 	url:      [128]u8,
 	x:        async.Client_Exchange,
 	begun:    bool,
@@ -60,7 +60,9 @@ UC_Job :: struct {
 	bound:    bool,
 	received: [dynamic]u8,
 	error:    async.Error,
-	failure:  async.Client_Failure,
+	// client_exchange_failure, and client_exchange_fallback_failure.
+	failure:  async.Error,
+	fallback: async.Error,
 	// client_exchange_sent right after the begin and at the end (before the
 	// destroy), and whether the samples taken while the head was awaited and
 	// once it arrived ever showed the request on the wire, and the response
@@ -110,8 +112,8 @@ UC_Runner :: struct {
 	done:        sync.Sema,
 }
 
-uc_dial :: proc(port: int, roots: ^async.Root_Pool) -> async.Dial_Config {
-	return {host = "127.0.0.1", port = port, tls = async.Dial_TLS{server_name = "synthetic.invalid", roots = roots}}
+uc_dial :: proc(port: int, roots: ^async.Cert_Pool) -> async.Dial_Config {
+	return {host = "127.0.0.1", port = port, tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = roots}}
 }
 
 uc_run :: proc(t: ^testing.T, run: ^UC_Runner, r: ^async.Runtime) -> bool {
@@ -144,7 +146,7 @@ uc_run :: proc(t: ^testing.T, run: ^UC_Runner, r: ^async.Runtime) -> bool {
 			sync.post(&run.done)
 		},
 	}
-	assert(async.spawn(r, &run.task).kind == .None)
+	assert(async.spawn(r, &run.task) == nil)
 	finished := sync.sema_wait_with_timeout(&run.done, run.limit if run.limit > 0 else 120 * time.Second)
 	testing.expect(t, finished, "the client task finished")
 	if !finished {
@@ -152,7 +154,7 @@ uc_run :: proc(t: ^testing.T, run: ^UC_Runner, r: ^async.Runtime) -> bool {
 		_ = sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
 	}
 
-	return testing.expectf(t, run.begin_error.kind == .None, "client_begin: %v", run.begin_error)
+	return testing.expectf(t, run.begin_error == nil, "client_begin: %v", run.begin_error)
 }
 
 uc_free :: proc(run: ^UC_Runner) {
@@ -167,7 +169,7 @@ uc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !run.begun {
 		run.begun = true
 		for config, i in run.configs {
-			if error := async.client_begin(&run.clients[i], &run.task, config); error.kind != .None {
+			if error := async.client_begin(&run.clients[i], &run.task, config); error != nil {
 				run.begin_error = error
 				return .Done
 			}
@@ -183,7 +185,7 @@ uc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			if j.ready_at == {} {
 				j.ready_at = async.deadline_after(run.r, (run.gap if j.after > 0 else 0) + j.delay)
 			}
-			if async.sleep_until_earlier(run.r, j.ready_at).kind == .Pending {
+			if async.sleep_until_earlier(run.r, j.ready_at) == .Pending {
 				all = false
 				continue
 			}
@@ -235,7 +237,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		if j.unbounded {
 			deadline = async.CLIENT_NO_DEADLINE
 		}
-		if error := async.client_exchange_begin(c, &j.x, &j.request, length, deadline); error.kind != .None {
+		if error := async.client_exchange_begin(c, &j.x, &j.request, length, deadline); error != nil {
 			j.error = error
 			j.done = true
 			return
@@ -246,10 +248,10 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 	}
 	for j.sent < len(j.body) {
 		n, error := async.client_exchange_write(&j.x, j.body[j.sent:])
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			uc_end(j, error)
 			return
 		}
@@ -257,10 +259,10 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 	}
 	if !j.finished {
 		error := async.client_exchange_finish(&j.x, j.trailers)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			uc_end(j, error)
 			return
 		}
@@ -268,11 +270,11 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 	}
 	if !j.head {
 		head, error := async.client_exchange_head(&j.x)
-		if error.kind == .Pending {
+		if error == .Pending {
 			uc_sample(j)
 			return
 		}
-		if error.kind != .None {
+		if error != nil {
 			uc_end(j, error)
 			return
 		}
@@ -293,13 +295,13 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 			}
 		}
 		n, error := async.client_exchange_read(&j.x, buffer[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			append(&j.received, ..buffer[:n])
 			continue
 		case .Pending:
 			return
-		case .Peer_Closed:
+		case .EOF:
 			uc_end(j, {})
 		case:
 			uc_end(j, error)
@@ -313,6 +315,7 @@ uc_end :: proc(j: ^UC_Job, error: async.Error) {
 	j.error = error
 	j.protocol, j.bound = async.client_exchange_protocol(&j.x)
 	j.failure = async.client_exchange_failure(&j.x)
+	j.fallback = async.client_exchange_fallback_failure(&j.x)
 	j.sent_end[0], j.sent_end[1] = async.client_exchange_sent(&j.x)
 	trailers := async.client_exchange_trailers(&j.x)
 	j.trailer_count = len(trailers)
@@ -337,13 +340,15 @@ uc_payload :: proc(size: int) -> []u8 {
 UC_Site :: struct {
 	app:   US_App,
 	pool:  async.H3_Pool,
-	roots: async.Root_Pool,
+	roots: async.Cert_Pool,
 }
 
 uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocols: bit_set[async.Protocol], http1: async.H1_Server_Config = {}, http2: async.H2_Server_Config = {}) -> bool {
 	us_runtime(r)
-	assert(async.root_pool_parse(&site.roots, H3E_CERT) == nil)
-	assert(async.h3_pool_init(&site.pool, {}).kind == .None)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
 		tls       = us_tls(&site.app),
 		protocols = protocols,
@@ -358,7 +363,7 @@ uc_site_stop :: proc(t: ^testing.T, site: ^UC_Site) {
 	us_stop(t, &site.app)
 	async.h3_pool_destroy(&site.pool)
 	us_end(t, &site.app)
-	async.root_pool_destroy(&site.roots)
+	async.cert_pool_destroy(&site.roots)
 }
 
 // Default protocols over TLS take HTTP/2 by ALPN; {.HTTP1} takes HTTP/1.1;
@@ -397,7 +402,7 @@ client_picks_the_protocol :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	for &j in jobs {
 		want := expected[j.client]
-		testing.expectf(t, j.error.kind == .None, "client %d %s: %v %v", j.client, j.path, j.error, j.failure)
+		testing.expectf(t, j.error == nil, "client %d %s: %v %v", j.client, j.path, j.error, j.failure)
 		testing.expectf(t, j.bound && j.protocol == want, "client %d %s ran on %v (want %v)", j.client, j.path, j.protocol, want)
 		testing.expectf(t, j.status == 200, "client %d %s: status %d", j.client, j.path, j.status)
 		if j.method == .GET {
@@ -437,12 +442,12 @@ client_falls_back_from_http3_to_tcp :: proc(t: ^testing.T) {
 	}
 	uc_run(t, &run, &r)
 	get := &jobs[0]
-	testing.expectf(t, get.error.kind == .None && get.status == 200, "the GET fell back: %v %d", get.error, get.status)
+	testing.expectf(t, get.error == nil && get.status == 200, "the GET fell back: %v %d", get.error, get.status)
 	testing.expectf(t, get.bound && get.protocol == .H2, "over TCP, by ALPN HTTP/2: %v", get.protocol)
 	testing.expectf(t, string(get.received[:]) == "H2 GET /hello", "answered: %q", string(get.received[:]))
-	testing.expectf(t, get.failure.h3.client != .None, "HTTP/3's failure is kept: %v", get.failure.h3)
+	testing.expectf(t, get.fallback != nil, "HTTP/3's failure is kept: %v", get.fallback)
 	post := &jobs[1]
-	testing.expectf(t, post.error.kind != .None, "the POST did not fall back: %v", post.error)
+	testing.expectf(t, post.error != nil, "the POST did not fall back: %v", post.error)
 	testing.expectf(t, post.protocol == .H3, "it failed on HTTP/3: %v", post.protocol)
 	testing.expect_value(t, us_count(&site.app.requests, .H2), 1)
 	uc_free(&run)
@@ -489,7 +494,7 @@ client_keeps_several_waits_on_one_task :: proc(t: ^testing.T) {
 	elapsed := time.tick_since(start)
 	for &j in jobs {
 		want := expected[j.client]
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "%s: %v %d", j.path, j.error, j.status)
+		testing.expectf(t, j.error == nil && j.status == 200, "%s: %v %d", j.path, j.error, j.status)
 		testing.expectf(t, j.protocol == want, "%s ran on %v (want %v)", j.path, j.protocol, want)
 		text := fmt.tprintf("slow %s", us_protocol_name(want))
 		testing.expectf(t, string(j.received[:]) == text, "%s: %q", j.path, string(j.received[:]))
@@ -517,7 +522,7 @@ UC_Probe :: struct {
 	path:        string,
 	configs:     []async.Client_Config,
 	clients:     [UC_MAX_CLIENTS]async.Client,
-	requests:    [UC_MAX_CLIENTS]async.Http_Request,
+	requests:    [UC_MAX_CLIENTS]async.HTTP_Request,
 	urls:        [UC_MAX_CLIENTS][128]u8,
 	xs:          [UC_MAX_CLIENTS]async.Client_Exchange,
 	begun:       bool,
@@ -529,9 +534,9 @@ UC_Probe :: struct {
 	// bytes the read got, and its error when it got none.
 	mid:         bool,
 	got:         [UC_MAX_CLIENTS]int,
-	read_error:  [UC_MAX_CLIENTS]async.Error_Kind,
+	read_error:  [UC_MAX_CLIENTS]async.Error,
 	waiting:     [UC_MAX_CLIENTS]bool,
-	cancelled:   [UC_MAX_CLIENTS][3]async.Error_Kind,
+	cancelled:   [UC_MAX_CLIENTS][3]async.Error,
 	// Destroy: the head each exchange got, and a copy of its first field.
 	heads:       [UC_MAX_CLIENTS]async.Client_Response,
 	field:       [UC_MAX_CLIENTS][64]u8,
@@ -578,7 +583,7 @@ uc_probe_spawn :: proc(run: ^UC_Probe, r: ^async.Runtime) {
 			sync.post(&run.done)
 		},
 	}
-	assert(async.spawn(r, &run.task).kind == .None)
+	assert(async.spawn(r, &run.task) == nil)
 }
 
 // Whether the head's first field still lies in memory the tracker holds, and
@@ -612,7 +617,7 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if !run.begun {
 		run.begun = true
 		for config, i in run.configs {
-			if error := async.client_begin(&run.clients[i], &run.task, config); error.kind != .None {
+			if error := async.client_begin(&run.clients[i], &run.task, config); error != nil {
 				run.begin_error = error
 				return .Done
 			}
@@ -621,7 +626,7 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 				url    = fmt.bprintf(run.urls[i][:], "https://synthetic.invalid:%d%s", run.port, run.path),
 			}
 			deadline := async.deadline_after(run.r, 15 * time.Second)
-			if error := async.client_exchange_begin(&run.clients[i], &run.xs[i], &run.requests[i], -1, deadline); error.kind != .None {
+			if error := async.client_exchange_begin(&run.clients[i], &run.xs[i], &run.requests[i], -1, deadline); error != nil {
 				run.begin_error = error
 				return .Done
 			}
@@ -638,16 +643,16 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 				all = false
 				continue
 			}
-			if async.client_exchange_finish(x).kind == .Pending {
+			if async.client_exchange_finish(x) == .Pending {
 				all = false
 				continue
 			}
 			head, error := async.client_exchange_head(x)
 			if run.cancel && !run.mid {
-				if error.kind == .Pending {
+				if error == .Pending {
 					run.waiting[i] = true
 				}
-			} else if error.kind == .None {
+			} else if error == nil {
 				run.heads[i] = head
 				run.have[i] = true
 				if len(head.headers) > 0 {
@@ -663,8 +668,8 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 			if n > 0 {
 				run.got[i] = n
 				run.waiting[i] = true
-			} else if error.kind != .Pending {
-				run.read_error[i] = error.kind
+			} else if error != .Pending {
+				run.read_error[i] = error
 				run.waiting[i] = true
 			}
 		}
@@ -674,7 +679,7 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 			_, head := async.client_exchange_head(x)
 			_, read := async.client_exchange_read(x, buffer[:])
 			_, write := async.client_exchange_write(x, buffer[:])
-			run.cancelled[i] = {head.kind, read.kind, write.kind}
+			run.cancelled[i] = {head, read, write}
 			async.client_exchange_destroy(x)
 			run.ended[i] = true
 			continue
@@ -747,9 +752,10 @@ client_cancel_fails_later_calls_on_each_protocol :: proc(t: ^testing.T) {
 		_ = async.cancel(&r, &run.task)
 		_ = sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
 	}
-	testing.expectf(t, run.begin_error.kind == .None, "begin: %v", run.begin_error)
+	testing.expectf(t, run.begin_error == nil, "begin: %v", run.begin_error)
 	for config, i in configs {
-		want := [3]async.Error_Kind{.Cancelled, .Cancelled, .Cancelled}
+		cancelled := async.Error(.Host_Cancelled)
+		want := [3]async.Error{cancelled, cancelled, cancelled}
 		testing.expectf(t, run.cancelled[i] == want, "%v: head, read, write after cancel: %v", config.protocols, run.cancelled[i])
 	}
 	uc_site_stop(t, site)
@@ -777,7 +783,7 @@ client_cancel_mid_response_frees_everything :: proc(t: ^testing.T) {
 	}
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
-	assert(async.h3_pool_init(pool, {allocator = allocator}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = allocator}) == nil)
 	port := site.app.port
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
@@ -795,14 +801,14 @@ client_cancel_mid_response_frees_everything :: proc(t: ^testing.T) {
 		_ = async.cancel(&r, &run.task)
 		_ = sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
 	}
-	testing.expectf(t, run.begin_error.kind == .None, "begin: %v", run.begin_error)
+	testing.expectf(t, run.begin_error == nil, "begin: %v", run.begin_error)
 	for config, i in configs {
 		testing.expectf(t, run.got[i] > 0, "%v: body bytes before the cancel: %d (read: %v)", config.protocols, run.got[i], run.read_error[i])
-		testing.expectf(t, run.cancelled[i][0] == .Cancelled, "%v: head after cancel: %v", config.protocols, run.cancelled[i][0])
-		testing.expectf(t, run.cancelled[i][1] == .Cancelled, "%v: read after cancel: %v", config.protocols, run.cancelled[i][1])
-		testing.expectf(t, run.cancelled[i][2] == .Cancelled, "%v: write after cancel: %v", config.protocols, run.cancelled[i][2])
+		testing.expectf(t, run.cancelled[i][0] == .Host_Cancelled, "%v: head after cancel: %v", config.protocols, run.cancelled[i][0])
+		testing.expectf(t, run.cancelled[i][1] == .Host_Cancelled, "%v: read after cancel: %v", config.protocols, run.cancelled[i][1])
+		testing.expectf(t, run.cancelled[i][2] == .Host_Cancelled, "%v: write after cancel: %v", config.protocols, run.cancelled[i][2])
 	}
-	testing.expect_value(t, async.h3_pool_destroy(pool).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
 	sync.mutex_lock(&track.mutex)
 	left := len(track.allocation_map)
 	sync.mutex_unlock(&track.mutex)
@@ -835,7 +841,7 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 	}
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
-	assert(async.h3_pool_init(pool, {allocator = allocator}).kind == .None)
+	assert(async.h3_pool_init(pool, {allocator = allocator}) == nil)
 	port := site.app.port
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
@@ -850,13 +856,13 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 	testing.expect(t, sync.sema_wait_with_timeout(&run.heads_in, 30 * time.Second), "every head arrived")
 	_ = async.cancel(&r, &run.task)
 	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 30 * time.Second), "the client task finished")
-	testing.expectf(t, run.begin_error.kind == .None, "begin: %v", run.begin_error)
+	testing.expectf(t, run.begin_error == nil, "begin: %v", run.begin_error)
 	for config, i in configs {
 		testing.expectf(t, run.have[i], "%v: a head", config.protocols)
 		testing.expectf(t, run.live[i], "%v: the head's fields are live after client_destroy", config.protocols)
 		testing.expectf(t, run.same[i], "%v: and read as they did (%s)", config.protocols, string(run.field[i][:run.field_len[i]]))
 	}
-	testing.expect_value(t, async.h3_pool_destroy(pool).kind, async.Error_Kind.None)
+	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
 	sync.mutex_lock(&track.mutex)
 	left := len(track.allocation_map)
 	sync.mutex_unlock(&track.mutex)
@@ -895,7 +901,7 @@ client_dials_past_a_goaway :: proc(t: ^testing.T) {
 	// /hold ends when the drain deadline resets it.
 	for &j, i in jobs[1:] {
 		took := time.tick_diff(j.began, j.ended)
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
+		testing.expectf(t, j.error == nil && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
 		testing.expectf(t, string(j.received[:]) == "hello\n", "request %d: %q", i, string(j.received[:]))
 		testing.expectf(t, took < time.Second, "request %d took %v", i, took)
 	}
@@ -947,7 +953,7 @@ client_dials_with_fresh_dns_ids :: proc(t: ^testing.T) {
 	}
 	uc_run(t, &run, &r)
 	for &j, i in jobs {
-		testing.expectf(t, j.error.kind != .None, "request %d failed with its dial: %v", i, j.error)
+		testing.expectf(t, j.error != nil, "request %d failed with its dial: %v", i, j.error)
 	}
 	uc_free(&run)
 	end_runtime(t, &r)
@@ -972,7 +978,7 @@ client_dials_with_fresh_dns_ids :: proc(t: ^testing.T) {
 
 // A server whose certificate the client's roots do not trust, on each
 // protocol: the request fails with a network error, never a bare
-// .Invalid_Config, and Client_Failure.tls has the TLS failure.
+// .Invalid_Config, and client_exchange_failure is the TLS failure.
 @(test)
 client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -985,10 +991,12 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 		return
 	}
 	// Roots of another CA than the one behind the site's certificate.
-	other := new(async.Root_Pool, runtime.heap_allocator())
+	other := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(other, runtime.heap_allocator())
-	assert(async.root_pool_parse(other, ROOT) == nil)
-	defer async.root_pool_destroy(other)
+	if added, roots_error := async.cert_pool_parse(other, ROOT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(other)
 	port := site.app.port
 	dial := uc_dial(port, other)
 	configs := [?]async.Client_Config {
@@ -1009,8 +1017,8 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	for &j in jobs {
 		protocols := configs[j.client].protocols
-		testing.expectf(t, j.error.kind == .Network_Error, "%v: %v", protocols, j.error)
-		testing.expectf(t, j.failure.tls != nil, "%v: Client_Failure.tls: %v (%v)", protocols, j.failure.tls, j.failure)
+		testing.expectf(t, async.is_network_error(j.error), "%v: %v", protocols, j.error)
+		testing.expectf(t, uc_tls_cause(j.failure), "%v: client_exchange_failure: %v", protocols, j.failure)
 	}
 	uc_free(&run)
 	uc_site_stop(t, site)
@@ -1066,8 +1074,8 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	for &j in jobs {
 		want := expected[j.client]
 		took := time.tick_diff(j.began, j.ended)
-		testing.expectf(t, j.error.kind == .Timeout, "%v: %v", want, j.error)
-		testing.expectf(t, j.failure.error.kind == .Timeout, "%v: client_exchange_failure(...).error: %v", want, j.failure.error)
+		testing.expectf(t, j.error == .Deadline_Exceeded, "%v: %v", want, j.error)
+		testing.expectf(t, j.failure == .Deadline_Exceeded, "%v: client_exchange_failure(...): %v", want, j.failure)
 		testing.expectf(t, j.bound && j.protocol == want, "%v: ran on %v", want, j.protocol)
 		testing.expectf(t, took >= 250 * time.Millisecond && took < UC_STALL_LIMIT, "%v: failed after %v", want, took)
 		testing.expectf(t, j.sent_begin == {false, false}, "%v: sent right after the begin: %v", want, j.sent_begin)
@@ -1107,7 +1115,7 @@ client_sent_stays_false_when_the_dial_fails :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	for &j in jobs {
 		protocols := configs[j.client].protocols
-		testing.expectf(t, j.error.kind == .Network_Error && j.error.network_cause != nil, "%v: %v", protocols, j.error)
+		testing.expectf(t, async.is_network_error(j.error), "%v: %v", protocols, j.error)
 		testing.expectf(t, j.sent_end == {false, false}, "%v: sent after a failure before any byte: %v", protocols, j.sent_end)
 		testing.expect(t, !j.saw_wire && !j.saw_started, "never on the wire")
 	}
@@ -1117,7 +1125,7 @@ client_sent_stays_false_when_the_dial_fails :: proc(t: ^testing.T) {
 
 // A response with trailers: HTTP/2 delivers them after the body (the server
 // facade can send them over HTTP/2 only), HTTP/1.1 and HTTP/3 return none, and
-// the server says .Unsupported for those two (docs/errors.md row 18).
+// the server says .Unsupported_Operation for those two (docs/errors.md row 18).
 @(test)
 client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1150,7 +1158,7 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	for &j in jobs {
 		want := expected[j.client]
-		testing.expectf(t, j.error.kind == .None && j.status == 200, "%v: %v %d", want, j.error, j.status)
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: %v %d", want, j.error, j.status)
 		testing.expectf(t, j.protocol == want, "%v: ran on %v", want, j.protocol)
 		testing.expectf(t, string(j.received[:]) == "trailed", "%v: body %q", want, string(j.received[:]))
 		if want == .H2 {
@@ -1162,9 +1170,9 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	}
 	uc_free(&run)
 	uc_site_stop(t, site)
-	testing.expect_value(t, site.app.trailer_error[.H2], async.Error_Kind.None)
-	testing.expect_value(t, site.app.trailer_error[.HTTP1], async.Error_Kind.Unsupported)
-	testing.expect_value(t, site.app.trailer_error[.H3], async.Error_Kind.Unsupported)
+	testing.expect_value(t, site.app.trailer_error[.H2], nil)
+	testing.expect_value(t, site.app.trailer_error[.HTTP1], .Unsupported_Operation)
+	testing.expect_value(t, site.app.trailer_error[.H3], .Unsupported_Operation)
 }
 
 // An HTTP/3 server that is not the facade: the capsule's listener on a worker
@@ -1173,7 +1181,7 @@ UC_H3_Peer :: struct {
 	listener: http3.Listener,
 	worker:   ^thread.Thread,
 	stop:     bool,
-	store:    ^async.Credential_Store,
+	store:    ^async.Certificate,
 	port:     int,
 }
 
@@ -1188,12 +1196,13 @@ uc_h3_handler :: proc(user: rawptr, request: ^http3.Server_Request, response: ^h
 }
 
 uc_h3_start :: proc(t: ^testing.T, p: ^UC_H3_Peer) -> bool {
-	store, error := async.credential_store_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
-	assert(error.kind == .None)
+	store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
+	assert(error == nil)
 	p.store = store
 	p.listener.config = http3.listener_config_default()
 	p.listener.config.endpoint = {net.IP4_Loopback, 0}
-	p.listener.config.credentials = store
+	p.listener.config.get_certificate = e2e_certificate
+	p.listener.config.get_certificate_user = store
 	p.listener.config.on_request = uc_h3_handler
 	port, listening := http3.listener_listen(&p.listener)
 	if !testing.expect(t, listening, "the capsule listener listens") {
@@ -1217,7 +1226,7 @@ uc_h3_stop :: proc(p: ^UC_H3_Peer) {
 		thread.destroy(p.worker)
 	}
 	http3.listener_close(&p.listener)
-	_ = async.credential_store_destroy(p.store)
+	_ = async.certificate_destroy(p.store)
 }
 
 // The same over HTTP/3, against a server that sends response trailers:
@@ -1235,12 +1244,14 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		return
 	}
-	roots := new(async.Root_Pool, runtime.heap_allocator())
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
 	defer free(roots, runtime.heap_allocator())
-	assert(async.root_pool_parse(roots, H3E_CERT) == nil)
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
-	assert(async.h3_pool_init(pool, {}).kind == .None)
+	assert(async.h3_pool_init(pool, {}) == nil)
 	configs := [?]async.Client_Config{{dial = uc_dial(peer.port, roots), protocols = {.H3}, h3_pool = pool}}
 	jobs := [?]UC_Job{{client = 0, method = .GET, path = "/trailers", timeout = 10 * time.Second}}
 	run := UC_Runner {
@@ -1250,14 +1261,14 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	}
 	uc_run(t, &run, &r)
 	j := &jobs[0]
-	testing.expectf(t, j.error.kind == .None && j.status == 200, "%v %d (%v)", j.error, j.status, j.failure)
+	testing.expectf(t, j.error == nil && j.status == 200, "%v %d (%v)", j.error, j.status, j.failure)
 	testing.expectf(t, j.bound && j.protocol == .H3, "ran on %v", j.protocol)
 	testing.expectf(t, string(j.received[:]) == "trailed", "body %q", string(j.received[:]))
 	testing.expect_value(t, j.trailer_count, 1)
 	testing.expectf(t, string(j.trailer_text[:j.trailer_len]) == "x-checksum: abc", "trailer %q", string(j.trailer_text[:j.trailer_len]))
 	uc_free(&run)
-	testing.expect_value(t, async.h3_pool_destroy(pool).kind, async.Error_Kind.None)
-	async.root_pool_destroy(roots)
+	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
+	async.cert_pool_destroy(roots)
 	uc_h3_stop(peer)
 	end_runtime(t, &r)
 }
@@ -1291,9 +1302,9 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	// Linux reports a socket whose send buffer it grew to megabytes writable
-	// only once a third of it drained, which a paced reader may take longer
-	// than the default 5 s write_timeout to do.
+	// The server caps each accepted socket's send buffer, so a reader at this
+	// pace wakes inside the default write stall. The window stays wider: the
+	// paced download shares the runtime with the other exchanges.
 	if !uc_site_start(t, site, &r, {.HTTP1, .H2}, {write_timeout = 30 * time.Second}) {
 		uc_site_stop(t, site)
 		return
@@ -1320,19 +1331,39 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:], limit = UC_HEAD_SCALE * 30 * time.Second}
 	uc_run(t, &run, &r)
 	for &j, i in jobs {
-		log.infof("job %d (%s, client %d): %v, status %d, %d octets, after %v", i, j.path, j.client, j.error.kind, j.status, len(j.received), time.tick_diff(j.began, j.ended))
+		log.infof("job %d (%s, client %d): %v, status %d, %d octets, after %v", i, j.path, j.client, j.error, j.status, len(j.received), time.tick_diff(j.began, j.ended))
 	}
 	for i in 0 ..< 2 {
 		j := &jobs[i]
-		testing.expectf(t, j.error.kind == .None && len(j.received) == H1R_STREAM_BYTES, "the paced download %d completed: %v, %d octets", i, j.error, len(j.received))
+		testing.expectf(t, j.error == nil && len(j.received) == H1R_STREAM_BYTES, "the paced download %d completed: %v, %d octets", i, j.error, len(j.received))
 		testing.expectf(t, time.tick_diff(j.began, j.ended) > UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 500 * time.Millisecond, "download %d outlasted the head bound (%v)", i, time.tick_diff(j.began, j.ended))
 	}
 	hold := &jobs[2]
 	waited := time.tick_diff(hold.began, hold.ended)
-	testing.expectf(t, hold.error.kind == .Timeout && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
+	testing.expectf(t, hold.error == .Deadline_Exceeded && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
 	late := &jobs[3]
-	testing.expectf(t, late.error.kind == .None && late.status == 200 && string(late.received[:]) == "late", "CLIENT_NO_DEADLINE waited for the late head: %v %d %q", late.error, late.status, string(late.received[:]))
+	testing.expectf(t, late.error == nil && late.status == 200 && string(late.received[:]) == "late", "CLIENT_NO_DEADLINE waited for the late head: %v %d %q", late.error, late.status, string(late.received[:]))
 	testing.expectf(t, time.tick_diff(late.began, late.ended) >= US_LATE_HEAD, "the late head came past the bound (%v)", time.tick_diff(late.began, late.ended))
 	uc_free(&run)
 	uc_site_stop(t, site)
+}
+
+// True for a cause of the TLS engine: its area enums and alerts.
+uc_tls_cause :: proc(e: async.Error) -> bool {
+	#partial switch _ in e {
+	case async.TLS_General_Error,
+	     async.TLS_Protocol_Error,
+	     async.TLS_Client_Error,
+	     async.TLS_Hello_Error,
+	     async.TLS_Record_Error,
+	     async.TLS_Handshake_Error,
+	     async.TLS_Authentication_Error,
+	     async.TLS_Cert_Pool_Error,
+	     async.TLS_Server_Handshake_Error,
+	     async.TLS_IO_Error,
+	     async.Certificate_Error:
+		return true
+	}
+
+	return false
 }

@@ -820,7 +820,7 @@ HUFFMAN_NODES := [513]Huffman_Node {
 // First-level decode table indexed by the next eight bits of input. width is
 // the code length (1..8) when a code of at most eight bits starts with those
 // bits; width 0 is an escape and node is the trie node after those eight bits.
-// Mechanically derived from HUFFMAN_CODES/HUFFMAN_NODES (see huffman_test.odin).
+// Mechanically derived from HUFFMAN_CODES/HUFFMAN_NODES (see huffman_table_test.odin).
 Huffman_Fast :: struct {symbol, width: u8, node: i16}
 
 @(rodata, private)

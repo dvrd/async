@@ -32,22 +32,22 @@ import budget "budget"
 import http "http"
 import websocket "websocket"
 
-// Defaults and bounds of WS_Config (as Saba's).
+// Defaults and bounds of WS_Session_Config (as Saba's).
 WS_DEFAULT_FRAME_BYTES :: 64 * mem.Kilobyte
 WS_DEFAULT_MESSAGE_BYTES :: 1 * mem.Megabyte
 WS_MAX_MESSAGE_BYTES :: 64 * mem.Megabyte
 WS_DEFAULT_OUTPUT_BYTES :: WS_DEFAULT_MESSAGE_BYTES
 WS_DEFAULT_FRAGMENTS :: 1024
-// The timeouts of WS_Config, as Saba's config_normalize sets them.
+// The timeouts of WS_Session_Config, as Saba's config_normalize sets them.
 WS_DEFAULT_IDLE_TIMEOUT :: 60 * time.Second
 WS_DEFAULT_FRAME_TIMEOUT :: 5 * time.Second
 WS_DEFAULT_MESSAGE_TIMEOUT :: 30 * time.Second
 WS_DEFAULT_WRITE_TIMEOUT :: 5 * time.Second
 WS_DEFAULT_CLOSE_TIMEOUT :: time.Second
-// WS_Config.ping_interval that sends no Ping.
+// WS_Session_Config.ping_interval that sends no Ping.
 WS_PING_OFF :: time.Duration(-1)
 
-// The longest timeout or ping interval a WS_Config may name: ws_config_resolve
+// The longest timeout or ping interval a WS_Session_Config may name: ws_session_config_resolve
 // refuses a larger one.
 WS_MAX_TIMEOUT :: 24 * time.Hour
 // Bytes read from the tunnel at a time.
@@ -83,7 +83,7 @@ WS_Message_Kind :: enum {
 }
 
 // A complete message. payload borrows the session: in on_message until the
-// callback returns, from ws_message_next until the next ws_message_next or
+// callback returns, from ws_session_message_next until the next ws_session_message_next or
 // ws_session_resume.
 WS_Message :: struct {
 	kind:    WS_Message_Kind,
@@ -97,7 +97,7 @@ WS_Close_Reason :: enum {
 	Refused,
 	// The peer sent Close first.
 	Peer_Close,
-	// ws_close.
+	// ws_session_close.
 	Local_Close,
 	// The peer broke the protocol: Close 1002 (WS_Close.frame or .message).
 	Protocol_Error,
@@ -128,17 +128,22 @@ WS_Close :: struct {
 	status:    int,
 	error:     Error,
 	frame:     websocket.Frame_Error,
-	message:   websocket.Message_Error,
+	message:   websocket.Error,
 	upgrade:   websocket.Upgrade_Error,
+	// The reason of the session's latest budget refusal (docs/errors.md row
+	// 8): of a peer's message that ended the session with 1009 and .Capacity,
+	// or of a ws_session_message_send that returned .Capacity (the session
+	// goes on). .None when the budget refused nothing.
+	budget:    Budget_Scope_Error,
 }
 
 // The application's callbacks, called from ws_session_resume (or
 // ws_session_cancel for on_close) on the task that steps the session.
 WS_Events :: struct {
 	// A complete message. Nil selects pull mode: the session holds each message
-	// for ws_message_next and reads nothing more until it is taken.
+	// for ws_session_message_next and reads nothing more until it is taken.
 	on_message:  proc(s: ^WS_Session, message: ^WS_Message, user: rawptr),
-	// The queued output fell below max_output_bytes after ws_message_send
+	// The queued output fell below max_output_bytes after ws_session_message_send
 	// returned .Capacity.
 	on_writable: proc(s: ^WS_Session, user: rawptr),
 	// Once, when the session ended; ws_session_resume then returns .Done. close
@@ -149,7 +154,7 @@ WS_Events :: struct {
 
 // Settings of one session; zero values select the defaults named, as Saba's
 // config normalisation does.
-WS_Config :: struct {
+WS_Session_Config :: struct {
 	// One received frame's payload and one whole message, each at most
 	// WS_MAX_MESSAGE_BYTES. Above either the session closes with 1009.
 	// max_frame_bytes also bounds the frames this side writes. Zero is
@@ -157,7 +162,7 @@ WS_Config :: struct {
 	max_frame_bytes:   int,
 	max_message_bytes: int,
 	// Message bytes queued and not yet written, at most WS_MAX_MESSAGE_BYTES.
-	// Above it ws_message_send returns .Capacity. Zero is
+	// Above it ws_session_message_send returns .Capacity. Zero is
 	// WS_DEFAULT_OUTPUT_BYTES.
 	max_output_bytes:  int,
 	// Fragments of one received message, at most 65536. Zero is
@@ -202,7 +207,7 @@ WS_Stats :: struct {
 WS_Session :: struct {
 	_self:             ^WS_Session,
 	_runtime:          ^Runtime,
-	_config:           WS_Config,
+	_config:           WS_Session_Config,
 	_role:             WS_Role,
 	_allocator:        mem.Allocator,
 	_binding:          budget.Binding,
@@ -230,7 +235,7 @@ WS_Session :: struct {
 	_control:          [125]u8,
 	_message:          websocket.Message_State,
 	_fragments:        int,
-	// Pull mode: a complete message waits for ws_message_next (_held), or was
+	// Pull mode: a complete message waits for ws_session_message_next (_held), or was
 	// handed out and is released at the next step (_taken).
 	_held, _taken:     bool,
 	// The peer ended its side of the tunnel.
@@ -332,7 +337,7 @@ WS_Output :: struct {
 }
 
 // The tunnel as the engine sees it. read and write return .Pending when
-// nothing moved, .Peer_Closed when the peer ended its side; any other error is
+// nothing moved, .EOF when the peer ended its side; any other error is
 // the tunnel's failure. finish ends this side gracefully (.Pending: retry);
 // abort abandons the tunnel; quiescent reports that no teardown is left;
 // arm_wake arms the waits for read, write and deadline and returns what the
@@ -349,16 +354,16 @@ WS_Ops :: struct {
 
 // Prepares s for role with config; ws_session_bind gives it a tunnel. The
 // ws_accept_ and ws_connect_ calls make this call themselves.
-ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Error {
+ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config) -> Error {
 	if s == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if s._self == s {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
-	resolved, valid := ws_config_resolve(config)
+	resolved, valid := ws_session_config_resolve(config)
 	if !valid {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	candidate := WS_Session {
 		_config    = resolved,
@@ -367,7 +372,7 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Err
 	}
 	if budget.managed(resolved.scope) {
 		binding, error := budget.create(resolved.scope, {backing = resolved.allocator})
-		if error.kind != .None {
+		if error != nil {
 			return budget_allocator_failure(error)
 		}
 		candidate._binding = binding
@@ -388,18 +393,18 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Config) -> Err
 // with ws_session_resume.
 ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 	if !ws_session_valid(s) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if s._phase != .Unbound {
-		return {kind = .Wrong_Phase}
+		return .Wrong_Phase
 	}
 	switch t in tunnel {
 	case H1_Upgrade:
 		stream := t.stream
 		if !stream_valid(stream) || stream._handed {
-			return {kind = .Not_Initialized}
+			return .Not_Initialized
 		}
-		if error := task_check(stream._task); error.kind != .None {
+		if error := task_check(stream._task); error != nil {
 			return error
 		}
 		if stream._phase != .Open {
@@ -415,7 +420,7 @@ ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 		return ws_session_bind_h3_client(s, t)
 	}
 
-	return {kind = .Invalid_Config}
+	return General_Error.Invalid_Config
 }
 
 // Advances the session: reads and handles frames (calling on_message),
@@ -470,7 +475,7 @@ ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
 	defer s._stepping = false
 
 	if s._transport == .Stream {
-		if error := stream_drive(ws_stream(s)); error.kind != .None {
+		if error := stream_drive(ws_stream(s)); error != nil {
 			ws_fail(s, .Transport, error)
 		}
 	}
@@ -494,7 +499,7 @@ ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
 }
 
 // Ends the session at once from the task's on_cancel: the tunnel is aborted,
-// on_close reports .Cancelled, and the result is on_cancel's. Over a Stream
+// on_close reports .Host_Cancelled, and the result is on_cancel's. Over a Stream
 // it is .Done once the Stream is quiescent; over an HTTP/2 client tunnel it is
 // h2_client_cancel's.
 ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
@@ -510,7 +515,7 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 	if !s._closed {
 		if s._close.reason == .None {
 			s._close.reason = .Cancelled
-			s._close.error = {kind = .Cancelled}
+			s._close.error = .Host_Cancelled
 		}
 		if !s._aborted && s._phase != .Finished {
 			ws_abort(s)
@@ -544,7 +549,7 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 
 // Queues a message whole; it is written in frames of at most max_frame_bytes.
 // .Pending: the queue would pass max_output_bytes (on_writable tells when it
-// fell below). .Closed: the session is closing. .Capacity: a message above
+// fell below). .Handle_Closed: the session is closing. .Capacity: a message above
 // max_message_bytes, or one the session's budget refused. .Invalid_Config: a
 // text message that is not UTF-8. .Wrong_Phase before ws_session_bind.
 // payload is copied.
@@ -552,39 +557,39 @@ ws_session_cancel :: proc(s: ^WS_Session) -> Resume_Result {
 // From the task that steps the session but outside a step, the queue is
 // written at once as far as the tunnel takes it, and an attached HTTP/2
 // session is woken to flush the rest.
-ws_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error {
+ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) -> Error {
 	if !ws_session_valid(s) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(ws_owner_task(s)); error.kind != .None {
+	if error := task_check(ws_owner_task(s)); error != nil {
 		return error
 	}
 	if s._phase == .Unbound {
-		return {kind = .Wrong_Phase}
+		return .Wrong_Phase
 	}
 	if s._phase > .Open || s._close_queued {
-		return {kind = .Closed}
+		return .Handle_Closed
 	}
 	if len(payload) > s._config.max_message_bytes {
-		return {kind = .Capacity}
+		return .Capacity
 	}
 	if kind == .Text && !utf8.valid_string(string(payload)) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if len(payload) > s._config.max_output_bytes - s._queued {
 		// No room now: on_writable fires once the queue drains.
 		s._writable_wanted = true
-		return {kind = .Pending}
+		return .Pending
 	}
 	rejected := budget_rejections(s._allocator)
 	copied, allocation := make([]u8, len(payload), s._allocator)
 	if allocation != nil {
-		return allocation_failure(s._allocator, allocation, rejected)
+		return ws_allocation_failure(s, allocation, rejected)
 	}
 	copy(copied, payload)
 	if _, appended := append(&s._outputs, WS_Output{kind = kind, payload = copied}); appended != nil {
 		delete(copied, s._allocator)
-		return allocation_failure(s._allocator, appended, rejected)
+		return ws_allocation_failure(s, appended, rejected)
 	}
 	s._queued += len(payload)
 	ws_flush_outside(s)
@@ -594,21 +599,21 @@ ws_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: []u8) ->
 
 // Queues a Ping with payload (at most 125 bytes, else .Invalid_Config), ahead
 // of queued messages. A Ping not yet sent is replaced.
-ws_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
+ws_session_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 	if !ws_session_valid(s) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(ws_owner_task(s)); error.kind != .None {
+	if error := task_check(ws_owner_task(s)); error != nil {
 		return error
 	}
 	if s._phase == .Unbound {
-		return {kind = .Wrong_Phase}
+		return .Wrong_Phase
 	}
 	if len(payload) > len(s._ping) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if s._phase > .Open || s._close_queued {
-		return {kind = .Closed}
+		return .Handle_Closed
 	}
 	s._ping_n = copy(s._ping[:], payload)
 	s._ping_pending = true
@@ -619,26 +624,26 @@ ws_ping :: proc(s: ^WS_Session, payload: []u8) -> Error {
 
 // The next complete message in pull mode (WS_Events.on_message nil): .None
 // with the message in out; .Pending while none waits; once the session ended
-// and no message is left, how it ended (.Peer_Closed for the peer's Close,
-// .Closed for ws_close, the session's Error otherwise). The message borrows
-// the session until the next ws_message_next or ws_session_resume; reading
+// and no message is left, how it ended (.EOF for the peer's Close,
+// .Handle_Closed for ws_session_close, the session's Error otherwise). The message borrows
+// the session until the next ws_session_message_next or ws_session_resume; reading
 // resumes after it is taken.
-ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
+ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 	if out == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if !ws_session_valid(s) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(ws_owner_task(s)); error.kind != .None {
+	if error := task_check(ws_owner_task(s)); error != nil {
 		return error
 	}
 	ws_release_taken(s)
 	if !s._held {
 		if s._closed {
-			return ws_end_error(s)
+			return ws_session_end_error(s)
 		}
-		return {kind = .Pending}
+		return .Pending
 	}
 	out^ = {
 		kind    = ws_message_kind(s._message.message_opcode),
@@ -651,54 +656,54 @@ ws_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 }
 
 // How an ended session ended, as an Error: the Error it recorded, else the one
-// its WS_Close.reason names (.Peer_Closed, .Refused, a protocol failure,
-// .Capacity, .Timeout, .Cancelled), else .Closed (a local close). A session
-// that has not ended has no reason, so it answers .Closed: check
+// its WS_Close.reason names (.EOF, .Policy_Refused, a protocol failure,
+// .Capacity, .Deadline_Exceeded, .Host_Cancelled), else .Handle_Closed (a local close). A session
+// that has not ended has no reason, so it answers .Handle_Closed: check
 // ws_session_closed first.
-ws_end_error :: proc(s: ^WS_Session) -> Error {
-	if s._close.error.kind != .None {
+ws_session_end_error :: proc(s: ^WS_Session) -> Error {
+	if s._close.error != nil {
 		return s._close.error
 	}
 	#partial switch s._close.reason {
 	case .Peer_Close:
-		return {kind = .Peer_Closed}
+		return .EOF
 	case .Refused:
-		return {kind = .Refused}
+		return .Policy_Refused
 	case .Protocol_Error, .Invalid_Data:
 		return protocol_failed()
 	case .Too_Big:
-		return {kind = .Capacity}
+		return .Capacity
 	case .Timeout:
-		return {kind = .Timeout}
+		return .Deadline_Exceeded
 	case .Cancelled:
-		return {kind = .Cancelled}
+		return .Host_Cancelled
 	}
 
-	return {kind = .Closed}
+	return .Handle_Closed
 }
 
 // Starts the close handshake: queued messages are written first, then a Close
 // with code, which must be one an endpoint may send (RFC 6455 section 7.4),
 // and reason, at most 123 bytes of UTF-8. Messages received after it are
 // dropped. Closing a session that is already closing is not an error.
-ws_close :: proc(s: ^WS_Session, code: u16, reason: string) -> Error {
+ws_session_close :: proc(s: ^WS_Session, code: u16, reason: string) -> Error {
 	if !ws_session_valid(s) {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(ws_owner_task(s)); error.kind != .None {
+	if error := task_check(ws_owner_task(s)); error != nil {
 		return error
 	}
 	if s._phase == .Unbound {
-		return {kind = .Wrong_Phase}
+		return .Wrong_Phase
 	}
 	if len(reason) > 123 {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	payload: [125]u8
 	payload[0], payload[1] = u8(code >> 8), u8(code)
 	n := 2 + copy(payload[2:], reason)
 	if websocket.close_payload_validate(payload[:n]) != .None {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if s._phase > .Open || s._close_queued {
 		return {}
@@ -729,7 +734,20 @@ ws_session_protocol :: proc(s: ^WS_Session) -> string {
 	return string(s._protocol[:s._protocol_n])
 }
 
-// How the session ended, and whether it did (on_close was called).
+// allocation_failure for the session's allocator, keeping a budget's reason
+// in WS_Close.budget.
+@(private)
+ws_allocation_failure :: proc(s: ^WS_Session, cause: mem.Allocator_Error, rejected: u64) -> Error {
+	error, refusal := allocation_failure_budget(s._allocator, cause, rejected)
+	if refusal != .None {
+		s._close.budget = refusal
+	}
+
+	return error
+}
+
+// How the session ended, and whether it did (on_close was called). Before
+// the end, WS_Close.budget already holds a refused send's reason.
 ws_session_closed :: proc(s: ^WS_Session) -> (WS_Close, bool) {
 	if !ws_session_valid(s) {
 		return {}, false
@@ -793,7 +811,7 @@ ws_session_valid :: proc(s: ^WS_Session) -> bool {
 // positive and at most WS_MAX_TIMEOUT, ping_interval WS_PING_OFF or in
 // [0, WS_MAX_TIMEOUT]. ws_connect_*, ws_dial_* and ws_accept_* run it
 // themselves; call it to validate a configuration early.
-ws_config_resolve :: proc(config: WS_Config) -> (WS_Config, bool) {
+ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Config, bool) {
 	result := config
 	if result.max_frame_bytes == 0 {
 		result.max_frame_bytes = WS_DEFAULT_FRAME_BYTES
@@ -864,17 +882,17 @@ ws_session_bind_ops :: proc(
 	prefetched: []u8,
 ) -> Error {
 	if r == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	allocator := s._allocator
 	input, allocation := make([]u8, max(WS_READ_BYTES, len(prefetched)), allocator)
 	if allocation != nil {
-		return {kind = .Allocation_Failed, allocation_cause = allocation}
+		return allocation
 	}
 	wire, refused := make([]u8, s._config.max_frame_bytes + websocket.MAX_FRAME_HEADER_SIZE, allocator)
 	if refused != nil {
 		delete(input, allocator)
-		return {kind = .Allocation_Failed, allocation_cause = refused}
+		return refused
 	}
 	s._in, s._wire = input, wire
 	s._in_at, s._in_used = 0, copy(input, prefetched)
@@ -930,13 +948,13 @@ ws_advance :: proc(s: ^WS_Session) -> bool {
 ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 	r := s._runtime
 	if s._write_deadline != {} && deadline_expired(r, s._write_deadline) {
-		ws_fail(s, .Timeout, {kind = .Timeout})
+		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
 	}
 	if s._phase == .Closing && deadline_expired(r, s._close_deadline) {
 		// The peer's Close did not come.
-		if s._close.error.kind == .None {
-			s._close.error = {kind = .Timeout}
+		if s._close.error == nil {
+			s._close.error = .Deadline_Exceeded
 		}
 		ws_teardown_begin(s, true)
 		return true
@@ -948,9 +966,9 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 	   deadline_expired(r, s._frame_deadline) ||
 	   deadline_expired(r, s._message_deadline) {
 		s._frame_deadline, s._message_deadline = {}, {}
-		if s._close.error.kind == .None {
+		if s._close.error == nil {
 			// As the write and open timeouts do.
-			s._close.error = {kind = .Timeout}
+			s._close.error = .Deadline_Exceeded
 		}
 		ws_protocol_close(s, 1001, .Timeout)
 		return true
@@ -1080,13 +1098,13 @@ ws_fill :: proc(s: ^WS_Session) -> bool {
 		ws_activity(s)
 	}
 
-	#partial switch error.kind {
-	case .None:
+	switch error {
+	case nil:
 		return n > 0
 	case .Pending:
 		s._want_read = true
 		return false
-	case .Peer_Closed:
+	case .EOF:
 		s._read_end = true
 		ws_peer_gone(s)
 		return false
@@ -1104,7 +1122,7 @@ ws_peer_gone :: proc(s: ^WS_Session) {
 	}
 	if s._close.reason == .None {
 		s._close.reason = .Transport
-		s._close.error = {kind = .Peer_Closed}
+		s._close.error = .EOF
 	}
 	ws_teardown_begin(s, false)
 }
@@ -1129,28 +1147,29 @@ ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 			break
 		}
 		if header.payload_length > u64(s._config.max_frame_bytes) {
-			ws_close_error(s, {kind = .Capacity})
+			ws_close_error(s, .Capacity)
 			ws_protocol_close(s, 1009, .Too_Big)
 			return false
 		}
 		if header.opcode == .Continuation || !header.fin {
 			s._fragments += 1
 			if s._fragments > s._config.max_fragments {
-				ws_close_error(s, {kind = .Capacity})
+				ws_close_error(s, .Capacity)
 				ws_protocol_close(s, 1009, .Too_Big)
 				return false
 			}
 		}
 		rejected := budget_rejections(s._allocator)
 		dst, failure := websocket.message_prepare(&s._message, header, s._config.max_message_bytes, s._allocator)
-		if failure.kind != .None {
+		if failure != nil {
 			s._close.message = failure
-			if failure.kind == .Message_Oversized || failure.kind == .Allocation_Failed {
+			allocation, allocation_failed := failure.(mem.Allocator_Error)
+			if failure == .Message_Oversized || allocation_failed {
 				// Close 1009 either way; the Error tells a limit or a budget
 				// refusal (.Capacity) from out of memory.
-				error := Error{kind = .Capacity}
-				if failure.kind == .Allocation_Failed {
-					error = allocation_failure(s._allocator, failure.allocation, rejected)
+				error: Error = .Capacity
+				if allocation_failed {
+					error = ws_allocation_failure(s, allocation, rejected)
 				}
 				ws_close_error(s, error)
 				ws_protocol_close(s, 1009, .Too_Big)
@@ -1192,7 +1211,7 @@ ws_frame_end :: proc(s: ^WS_Session) {
 		ws_peer_close(s, s._control[:header.payload_length])
 	case:
 		failure := websocket.message_finish(&s._message, header.fin)
-		if failure.kind != .None {
+		if failure != nil {
 			s._close.message = failure
 			ws_protocol_close(s, 1007, .Invalid_Data)
 			return
@@ -1289,7 +1308,7 @@ ws_fail :: proc(s: ^WS_Session, reason: WS_Close_Reason, error: Error) {
 	if s._close.reason == .None || s._close.reason == .Peer_Close || s._close.reason == .Local_Close {
 		s._close.reason = reason
 	}
-	if s._close.error.kind == .None {
+	if s._close.error == nil {
 		s._close.error = error
 	}
 	ws_teardown_begin(s, true)
@@ -1316,8 +1335,8 @@ ws_write_pump :: proc(s: ^WS_Session) -> bool {
 			s._write_deadline = deadline_after(s._runtime, s._config.write_timeout)
 			progress = true
 		}
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			if n == 0 {
 				s._want_write = true
 				return progress
@@ -1484,12 +1503,12 @@ ws_teardown_step :: proc(s: ^WS_Session) -> bool {
 	}
 	if !s._finished {
 		error := s._ops.finish(s)
-		if error.kind == .Pending {
+		if error == .Pending {
 			s._want_write = true
 			return false
 		}
 		s._finished = true
-		if error.kind != .None && s._transport != .Stream {
+		if error != nil && s._transport != .Stream {
 			// The tunnel is already gone: nothing is left to wait for.
 			s._read_end = true
 		}
@@ -1512,8 +1531,8 @@ ws_drain :: proc(s: ^WS_Session) -> bool {
 	progress := false
 	for _ in 0 ..< WS_PUMP_ROUNDS {
 		n, error := s._ops.read(s, s._in[:])
-		#partial switch error.kind {
-		case .None:
+		switch error {
+		case nil:
 			if n == 0 {
 				return progress
 			}
@@ -1550,7 +1569,7 @@ ws_finish :: proc(s: ^WS_Session) {
 	}
 }
 
-// Releases a message ws_message_next handed out.
+// Releases a message ws_session_message_next handed out.
 @(private)
 ws_release_taken :: proc(s: ^WS_Session) {
 	if s._taken {
@@ -1676,9 +1695,9 @@ ws_stream_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> 
 	stream := ws_stream(s)
 	if read || write || stream._bridge != nil {
 		error := stream_wait(stream, read, write, {})
-		#partial switch error.kind {
+		switch error {
 		case .Pending:
-		case .None:
+		case nil:
 			return .Yield
 		case:
 			ws_fail(s, .Transport, error)
@@ -1686,7 +1705,7 @@ ws_stream_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> 
 		}
 	}
 	if deadline != {} {
-		if error := sleep_until_earlier(s._runtime, deadline); error.kind == .None {
+		if error := sleep_until_earlier(s._runtime, deadline); error == nil {
 			return .Yield
 		}
 	}
@@ -1724,27 +1743,27 @@ WS_H2_CLIENT_OPS :: WS_Ops {
 ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 	t := t
 	state, error := h2_tunnel_get(&t)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	if state.closed {
-		return {kind = .Closed}
+		return .Handle_Closed
 	}
 	d := state.driver
 	client := d.hooks.tunnel == h2_client_tunnel_changed
 	if client != (s._role == .Client) {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	s._tunnel, s._h2 = t, t
 	if client {
 		s._h2_exchange = cast(^H2_Exchange)state.owner
-		if bound := ws_session_bind_ops(s, WS_H2_CLIENT_OPS, nil, d.runtime, .H2_Client, nil); bound.kind != .None {
+		if bound := ws_session_bind_ops(s, WS_H2_CLIENT_OPS, nil, d.runtime, .H2_Client, nil); bound != nil {
 			return bound
 		}
 		s._phase = .Opening
 		return {}
 	}
-	if bound := ws_session_bind_ops(s, WS_H2_SERVER_OPS, nil, d.runtime, .H2_Server, nil); bound.kind != .None {
+	if bound := ws_session_bind_ops(s, WS_H2_SERVER_OPS, nil, d.runtime, .H2_Server, nil); bound != nil {
 		return bound
 	}
 	h2_tunnel_attach(&s._h2, ws_h2_step, s)
@@ -1759,7 +1778,7 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
 	s := cast(^WS_Session)user
 	if h2_tunnel_server_draining(t) {
-		_ = ws_close(s, 1001, "server shutdown")
+		_ = ws_session_close(s, 1001, "server shutdown")
 	}
 
 	return ws_session_resume(s)
@@ -1794,7 +1813,7 @@ ws_tunnel_wake :: proc(s: ^WS_Session, deadline: Deadline) {
 @(private)
 ws_open_step :: proc(s: ^WS_Session) -> bool {
 	if deadline_expired(s._runtime, s._idle) {
-		ws_fail(s, .Timeout, {kind = .Timeout})
+		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
 	}
 	status: int
@@ -1804,10 +1823,10 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 		t := s._h3c
 		status, headers = h3_tunnel_response(t)
 		if status == 0 {
-			error = {kind = .Pending}
+			error = .Pending
 			if t._self != t {
 				// The tunnel closed before any answer.
-				error = t._error if t._error.kind != .None else Error{kind = .Closed}
+				error = t._error if t._error != nil else .Handle_Closed
 			}
 		}
 	} else {
@@ -1815,10 +1834,10 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 		response, error = h2_exchange_head(s._h2_exchange)
 		status, headers = response.status, response.headers
 	}
-	if error.kind == .Pending {
+	if error == .Pending {
 		return false
 	}
-	if error.kind != .None {
+	if error != nil {
 		ws_fail(s, .Transport, error)
 		return true
 	}
@@ -1877,11 +1896,11 @@ ws_h2_server_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) 
 ws_h2_client_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
 	c := ws_h2_client(s)
 	if c == nil {
-		ws_fail(s, .Transport, {kind = .Closed})
+		ws_fail(s, .Transport, .Handle_Closed)
 		return .Yield
 	}
 	yield := false
-	if deadline != {} && sleep_until_earlier(s._runtime, deadline).kind == .None {
+	if deadline != {} && sleep_until_earlier(s._runtime, deadline) == nil {
 		yield = true
 	}
 	result := h2_client_resume(c)
@@ -1924,14 +1943,14 @@ WS_H3_CLIENT_OPS :: WS_Ops {
 ws_session_bind_h3_server :: proc(s: ^WS_Session, t: H3_Server_Tunnel) -> Error {
 	t := t
 	rec, error := h3_tunnel_record(&t)
-	if error.kind != .None {
+	if error != nil {
 		return error
 	}
 	if s._role != .Server {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	s._tunnel, s._h3s = t, t
-	if bound := ws_session_bind_ops(s, WS_H3_SERVER_OPS, nil, rec.listener._runtime, .H3_Server, nil); bound.kind != .None {
+	if bound := ws_session_bind_ops(s, WS_H3_SERVER_OPS, nil, rec.listener._runtime, .H3_Server, nil); bound != nil {
 		return bound
 	}
 	h3_tunnel_attach(&s._h3s, ws_h3_server_step, s)
@@ -1942,16 +1961,16 @@ ws_session_bind_h3_server :: proc(s: ^WS_Session, t: H3_Server_Tunnel) -> Error 
 @(private)
 ws_session_bind_h3_client :: proc(s: ^WS_Session, t: ^H3_Client_Tunnel) -> Error {
 	if t == nil || t._self != t {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
 	if !is_current_task(t._task) {
-		return {kind = .Wrong_Task}
+		return .Wrong_Task
 	}
 	if s._role != .Client {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	s._tunnel, s._h3c = t, t
-	if bound := ws_session_bind_ops(s, WS_H3_CLIENT_OPS, nil, t._runtime, .H3_Client, nil); bound.kind != .None {
+	if bound := ws_session_bind_ops(s, WS_H3_CLIENT_OPS, nil, t._runtime, .H3_Client, nil); bound != nil {
 		return bound
 	}
 	s._phase = .Opening
@@ -1970,7 +1989,7 @@ ws_h3_server_step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
 	}
 	// A listener shutting down closes the session with 1001, as ws_h2_step.
 	if h3_tunnel_listener_draining(t) {
-		_ = ws_close(s, 1001, "server shutdown")
+		_ = ws_session_close(s, 1001, "server shutdown")
 	}
 
 	return ws_session_run(s)
@@ -2094,17 +2113,17 @@ WS_Refusal :: struct {
 // on the connection's task. Saba prepare_upgrade/upgrade, websocket.odin:
 // 944-1082.
 ws_accept_h1 :: proc(
-	c: ^H1_Server_Connection,
+	c: ^H1_Server,
 	request: ^H1_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> (
 	WS_Refusal,
 	Error,
 ) {
 	if c == nil || request == nil || s == nil {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	}
 	offered: [websocket.MAX_SUBPROTOCOLS]string
 	upgrade, failure := websocket.upgrade_request_validate(request.method, request.version, request.headers, offered[:])
@@ -2118,14 +2137,14 @@ ws_accept_h1 :: proc(
 	if refusal.status != 0 {
 		return refusal, {}
 	}
-	if error := ws_session_init(s, .Server, config); error.kind != .None {
+	if error := ws_session_init(s, .Server, config); error != nil {
 		return {}, error
 	}
 	s._protocol_n = copy(s._protocol[:], protocol)
 	accept := websocket.upgrade_accept_encoded(upgrade.key)
 	headers: [3]http.Header
 	n := websocket.upgrade_response_headers(string(accept[:]), ws_session_protocol(s), headers[:])
-	if error := h1_respond_upgrade(c, headers[:n]); error.kind != .None {
+	if error := h1_respond_upgrade(c, headers[:n]); error != nil {
 		ws_session_destroy(s)
 		return {}, error
 	}
@@ -2145,13 +2164,17 @@ ws_accept_h2 :: proc(
 	request: ^H2_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> (
 	WS_Refusal,
 	Error,
 ) {
 	if server == nil || request == nil || s == nil {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
+	}
+	// The connection's task, before the request or s is touched.
+	if error := task_check(server._driver.task); error != nil {
+		return {}, error
 	}
 	offered: [websocket.MAX_SUBPROTOCOLS]string
 	upgrade, failure := websocket.extended_connect_validate(
@@ -2170,25 +2193,25 @@ ws_accept_h2 :: proc(
 		return refusal, {}
 	}
 	if s._self != s {
-		if error := ws_session_init(s, .Server, config); error.kind != .None {
+		if error := ws_session_init(s, .Server, config); error != nil {
 			return {}, error
 		}
 	} else if s._role != .Server {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
 	} else if s._phase != .Unbound {
-		return {}, {kind = .Wrong_Phase}
+		return {}, .Wrong_Phase
 	}
 	s._protocol_n = copy(s._protocol[:], protocol)
 	headers: [1]http.Header
 	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])
 	tunnel: H2_Tunnel
-	if error := h2_tunnel_accept(server, request.id, 200, headers[:n], &tunnel); error.kind != .None {
-		if error.kind != .Pending {
+	if error := h2_tunnel_accept(server, request.id, 200, headers[:n], &tunnel); error != nil {
+		if error != .Pending {
 			ws_session_destroy(s)
 		}
 		return {}, error
 	}
-	if error := ws_session_bind(s, tunnel); error.kind != .None {
+	if error := ws_session_bind(s, tunnel); error != nil {
 		h2_tunnel_reset(&tunnel, WS_H2_CANCEL)
 		ws_session_destroy(s)
 		return {}, error
@@ -2208,13 +2231,17 @@ ws_accept_h3 :: proc(
 	request: ^H3_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> (
 	WS_Refusal,
 	Error,
 ) {
 	if l == nil || request == nil || s == nil {
-		return {}, {kind = .Invalid_Config}
+		return {}, General_Error.Invalid_Config
+	}
+	// The listener's task, before the request or s is touched.
+	if error := task_check(l._task); error != nil {
+		return {}, error
 	}
 	offered: [websocket.MAX_SUBPROTOCOLS]string
 	upgrade, failure := websocket.extended_connect_validate(
@@ -2232,18 +2259,18 @@ ws_accept_h3 :: proc(
 	if refusal.status != 0 {
 		return refusal, {}
 	}
-	if error := ws_session_init(s, .Server, config); error.kind != .None {
+	if error := ws_session_init(s, .Server, config); error != nil {
 		return {}, error
 	}
 	s._protocol_n = copy(s._protocol[:], protocol)
 	headers: [1]http.Header
 	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])
 	tunnel: H3_Server_Tunnel
-	if error := h3_tunnel_accept(l, request.id, 200, headers[:n], &tunnel); error.kind != .None {
+	if error := h3_tunnel_accept(l, request.id, 200, headers[:n], &tunnel); error != nil {
 		ws_session_destroy(s)
 		return {}, error
 	}
-	if error := ws_session_bind(s, tunnel); error.kind != .None {
+	if error := ws_session_bind(s, tunnel); error != nil {
 		h3_tunnel_reset(&tunnel, WS_H3_CANCEL)
 		ws_session_destroy(s)
 		return {}, error
@@ -2319,13 +2346,13 @@ WS_Client_Options :: struct {
 WS_Dial_Config :: struct {
 	// Nil: the Stream given to ws_dial_begin is already open. Otherwise it is
 	// dialed with this configuration; a TLS dial offers ALPN http/1.1 only,
-	// so dial.tls.alpn must be left nil (.Invalid_Config otherwise).
+	// so dial.tls.next_protos must be left nil (.Invalid_Config otherwise).
 	dial:     Maybe(Dial_Config),
 	options:  WS_Client_Options,
 	// The upgrade request's exchange.
-	exchange: H1_Client_Config,
+	exchange: H1_Exchange_Config,
 	// The session's settings.
-	session:  WS_Config,
+	session:  WS_Session_Config,
 }
 
 // An HTTP/1.1 client upgrade in progress. Never copy or move it between
@@ -2336,8 +2363,8 @@ WS_Dial :: struct {
 	_stream:   ^Stream,
 	// What the dial keeps of its configuration: options are copied into
 	// _storage.
-	_exchange_config: H1_Client_Config,
-	_session_config:  WS_Config,
+	_exchange_config: H1_Exchange_Config,
+	_session_config:  WS_Session_Config,
 	_exchange: H1_Exchange,
 	_key:      [16]u8,
 	// The URL, the origin, the offer, the encoded key and the joined offer.
@@ -2354,20 +2381,6 @@ WS_Dial :: struct {
 	_tls:      TLS_Error,
 }
 
-// Why a websocket dial failed (docs/errors.md, section 2).
-WS_Failure :: struct {
-	// The terminal Error, the one ws_dial_finish returns.
-	error:   Error,
-	// The answer's status, and the handshake field that was wrong.
-	status:  int,
-	upgrade: WS_Upgrade_Error,
-	// The HTTP/1.1 exchange's failure, and its body decoder's.
-	http:    Http_Error,
-	decode:  Coding_Decode_Error,
-	// The dial's TLS failure: a certificate, an alert, a refused
-	// configuration.
-	tls:     TLS_Error,
-}
 
 @(private)
 WS_Dial_Phase :: enum u8 {
@@ -2391,20 +2404,20 @@ ws_alpn := [1]string{ALPN_HTTP1}
 // destroys it, as after a failed dial.
 ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial_Config) -> Error {
 	if d == nil || task == nil || stream == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if d._self == d {
-		return {kind = .Already_Initialized}
+		return General_Error.Already_Initialized
 	}
 	options := config.options
 	path := options.path if options.path != "" else "/"
 	if options.authority == "" || path[0] != '/' {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if dial, dialing := config.dial.?; dialing {
 		// The upgrade sets the ALPN offer itself (docs/configs.md section 4).
-		if tls, secure := dial.tls.?; secure && tls.alpn != nil {
-			return {kind = .Invalid_Config}
+		if tls, secure := dial.tls.?; secure && tls.next_protos != nil {
+			return General_Error.Invalid_Config
 		}
 	}
 	allocator := context.allocator
@@ -2421,7 +2434,7 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 	size := len(scheme) + len(options.authority) + len(path) + len(options.origin) + 24 + protocols
 	storage, allocation := make([]u8, size, allocator)
 	if allocation != nil {
-		return ws_dial_begin_failed(d, {kind = .Allocation_Failed, allocation_cause = allocation}, .None)
+		return ws_dial_begin_failed(d, allocation, .None)
 	}
 	headers, refused := make([]http.Header, 5 + len(options.headers), allocator)
 	offered, unmade := make([]string, len(options.subprotocols), allocator)
@@ -2430,7 +2443,7 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 		delete(headers, allocator)
 		delete(storage, allocator)
 		cause := refused if refused != nil else unmade
-		return ws_dial_begin_failed(d, {kind = .Allocation_Failed, allocation_cause = cause}, .None)
+		return ws_dial_begin_failed(d, cause, .None)
 	}
 	candidate := WS_Dial {
 		_task            = task,
@@ -2463,20 +2476,20 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 	}
 	error: Error
 	if failure != .None {
-		error = {kind = .Invalid_Config}
+		error = General_Error.Invalid_Config
 	} else if dial, ok := config.dial.?; ok {
 		if tls, secure := dial.tls.?; secure {
-			tls.alpn = ws_alpn[:]
+			tls.next_protos = ws_alpn[:]
 			dial.tls = tls
 		}
 		error = dial_begin(stream, task, dial)
 		candidate._phase = .Dialing
 	} else if !stream_valid(stream) {
-		error = {kind = .Not_Initialized}
+		error = .Not_Initialized
 	} else if stream._phase != .Open {
 		error = stream_phase_error(stream)
 	}
-	if error.kind != .None {
+	if error != nil {
 		delete(offered, allocator)
 		delete(headers, allocator)
 		delete(storage, allocator)
@@ -2492,17 +2505,17 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 // (upgrade_response_headers_validate). It drives the Stream itself. .Pending:
 // call ws_dial_wait and return what it says. .None: out is a client session
 // bound to the Stream, with the bytes that followed the 101; step it from now
-// on. A refusal (an answer other than 101) is .Refused, a 101 with wrong
+// on. A refusal (an answer other than 101) is .Policy_Refused, a 101 with wrong
 // handshake fields {.Network_Error, Protocol_Failed}; ws_dial_failure says
 // why, the dial's TLS failure included.
 ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 	if out == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	if d == nil || d._self != d {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(d._task); error.kind != .None {
+	if error := task_check(d._task); error != nil {
 		return error
 	}
 	if d._phase == .Done {
@@ -2511,15 +2524,15 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 	if d._phase == .Failed {
 		return d._error
 	}
-	if error := stream_drive(d._stream); error.kind != .None {
+	if error := stream_drive(d._stream); error != nil {
 		return ws_dial_fail(d, error)
 	}
 	if d._phase == .Dialing {
 		error := dial_finish(d._stream)
-		if error.kind == .Pending {
+		if error == .Pending {
 			return error
 		}
-		if error.kind != .None {
+		if error != nil {
 			return ws_dial_fail(d, error)
 		}
 		d._phase = .Begin
@@ -2530,20 +2543,18 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 			url     = d._url,
 			headers = d._headers,
 		}
-		if error := h1_exchange_begin(&d._exchange, d._task, d._stream, &request, 0, d._exchange_config); error.kind != .None {
-			failure := h1_exchange_failure(&d._exchange)
-			d._failure, d._decode = failure.http, failure.decode
+		if error := h1_exchange_begin(&d._exchange, d._task, d._stream, &request, 0, d._exchange_config); error != nil {
+			d._failure, d._decode = d._exchange._failure, d._exchange._decode_failure
 			return ws_dial_fail(d, error)
 		}
 		d._phase = .Exchanging
 	}
 	response, error := h1_exchange_head(&d._exchange)
-	if error.kind == .Pending {
+	if error == .Pending {
 		return error
 	}
-	if error.kind != .None {
-		failure := h1_exchange_failure(&d._exchange)
-		d._failure, d._decode = failure.http, failure.decode
+	if error != nil {
+		d._failure, d._decode = d._exchange._failure, d._exchange._decode_failure
 		return ws_dial_fail(d, error)
 	}
 	d._status = response.status
@@ -2559,7 +2570,7 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 		// An answer other than 101 is the server's refusal; a 101 with wrong
 		// fields is invalid peer data.
 		if response.status != 101 {
-			return ws_dial_fail(d, {kind = .Refused})
+			return ws_dial_fail(d, .Policy_Refused)
 		}
 		return ws_dial_fail(d, protocol_failed())
 	}
@@ -2567,13 +2578,13 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 	if !ok {
 		// A 101 ends its exchange at once, so the Stream is always handed
 		// over; an exchange that does not is a fault here, not the peer's.
-		return ws_dial_fail(d, {kind = .Network_Error, network_cause = net.Connection_Error.Invalid_Operation})
+		return ws_dial_fail(d, net.Connection_Error.Invalid_Operation)
 	}
-	if begun := ws_session_init(out, .Client, d._session_config); begun.kind != .None {
+	if begun := ws_session_init(out, .Client, d._session_config); begun != nil {
 		return ws_dial_fail(d, begun)
 	}
 	out._protocol_n = copy(out._protocol[:], upgrade.subprotocol)
-	if bound := ws_session_bind(out, detached); bound.kind != .None {
+	if bound := ws_session_bind(out, detached); bound != nil {
 		ws_session_destroy(out)
 		return ws_dial_fail(d, bound)
 	}
@@ -2586,9 +2597,9 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 // return .Yield, as every *_wait call.
 ws_dial_wait :: proc(d: ^WS_Dial) -> Error {
 	if d == nil || d._self != d {
-		return {kind = .Not_Initialized}
+		return .Not_Initialized
 	}
-	if error := task_check(d._task); error.kind != .None {
+	if error := task_check(d._task); error != nil {
 		return error
 	}
 	#partial switch d._phase {
@@ -2601,23 +2612,43 @@ ws_dial_wait :: proc(d: ^WS_Dial) -> Error {
 	return {}
 }
 
-// Why the upgrade failed (WS_Failure): its Error, the answer's status, the
-// handshake field that was wrong, the exchange's HTTP and decoder failure and
-// the dial's TLS failure. error is zero while it has not failed; valid until
+// Why the upgrade failed, its most specific cause: the handshake field that
+// was wrong (WS_Upgrade_Error), the exchange's body decoder's or HTTP failure,
+// the dial's TLS failure (a certificate, an alert, a refused configuration),
+// else the Error ws_dial_finish returns (.Policy_Refused for an answer other than 101,
+// whose status is ws_dial_status). nil while it has not failed; valid until
 // ws_dial_destroy, after a failed ws_dial_begin too.
-ws_dial_failure :: proc(d: ^WS_Dial) -> WS_Failure {
+ws_dial_failure :: proc(d: ^WS_Dial) -> Error {
 	if d == nil || (d._self == d && !owner_or_idle(d._task, "ws_dial_failure")) {
-		return {}
+		return nil
+	}
+	if d._error == nil {
+		return nil
+	}
+	if d._upgrade != .None {
+		return d._upgrade
+	}
+	if d._decode != .None {
+		return d._decode
+	}
+	if d._failure != nil && d._failure != .IO_Failed && d._failure != .Deadline_Failed {
+		return http_cause(d._failure)
+	}
+	if d._tls != nil {
+		return tls_cause(d._tls)
 	}
 
-	return {
-		error   = d._error,
-		status  = d._status,
-		upgrade = d._upgrade,
-		http    = d._failure,
-		decode  = d._decode,
-		tls     = d._tls,
+	return d._error
+}
+
+// The HTTP status of the server's answer to the upgrade (a refused upgrade's
+// 4xx or 5xx), zero before one arrived. Valid until ws_dial_destroy.
+ws_dial_status :: proc(d: ^WS_Dial) -> int {
+	if d == nil || (d._self == d && !owner_or_idle(d._task, "ws_dial_status")) {
+		return 0
 	}
+
+	return d._status
 }
 
 // A ws_dial_begin that failed: d keeps only its failure.
@@ -2649,7 +2680,7 @@ ws_dial_fail :: proc(d: ^WS_Dial, error: Error) -> Error {
 	d._phase = .Failed
 	d._error = error
 	if d._tls == nil {
-		d._tls = stream_failure(d._stream).tls
+		d._tls = stream_tls_failure(d._stream)
 	}
 
 	return error
@@ -2658,7 +2689,7 @@ ws_dial_fail :: proc(d: ^WS_Dial, error: Error) -> Error {
 // Records why the session is ending, first wins.
 @(private)
 ws_close_error :: proc(s: ^WS_Session, error: Error) {
-	if s._close.error.kind == .None {
+	if s._close.error == nil {
 		s._close.error = error
 	}
 }
@@ -2668,24 +2699,28 @@ ws_close_error :: proc(s: ^WS_Session, error: Error) {
 // then s is initialised and bound as a client session. .Pending: the server's
 // SETTINGS have not arrived; call again in a later resume (s stays
 // initialised). The response head is checked in ws_session_resume: a refusal
-// ends the session with WS_Close.reason .Refused and its status. Destroy x
+// ends the session with WS_Close.reason .Policy_Refused and its status. Destroy x
 // after ws_session_destroy.
-ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Config) -> Error {
+ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Session_Config) -> Error {
 	if c == nil || x == nil || s == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
+	}
+	// The client's task, before s is touched.
+	if error := task_check(c._driver.task); error != nil {
+		return error
 	}
 	if s._self != s {
-		if error := ws_session_init(s, .Client, config); error.kind != .None {
+		if error := ws_session_init(s, .Client, config); error != nil {
 			return error
 		}
 	} else if s._role != .Client {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	} else if s._phase != .Unbound {
-		return {kind = .Wrong_Phase}
+		return .Wrong_Phase
 	}
 	allocator := s._allocator
 	if s._offered == nil && len(options.subprotocols) > 0 {
-		if error := ws_offer_copy(s, options.subprotocols); error.kind != .None {
+		if error := ws_offer_copy(s, options.subprotocols); error != nil {
 			ws_session_destroy(s)
 			return error
 		}
@@ -2701,26 +2736,26 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 	if allocation != nil || refused != nil {
 		ws_session_destroy(s)
 		cause := allocation if allocation != nil else refused
-		return {kind = .Allocation_Failed, allocation_cause = cause}
+		return cause
 	}
 	count, failure := websocket.upgrade_request_headers({}, options.origin, options.subprotocols, true, storage, headers)
 	if failure != .None {
 		ws_session_destroy(s)
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	copy(headers[count:], options.headers)
 	tunnel: H2_Tunnel
 	opened := h2_tunnel_open(c, x, options.authority, options.path, "websocket", headers[:count + len(options.headers)], &tunnel)
-	if opened.kind == .Pending {
+	if opened == .Pending {
 		// Before the server's SETTINGS: the client yields once they arrived,
 		// and the caller retries.
 		return opened
 	}
-	if opened.kind != .None {
+	if opened != nil {
 		ws_session_destroy(s)
 		return opened
 	}
-	if error := ws_session_bind(s, tunnel); error.kind != .None {
+	if error := ws_session_bind(s, tunnel); error != nil {
 		ws_session_destroy(s)
 		return error
 	}
@@ -2733,7 +2768,7 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 // the running task, dialing as dial says (its deadline bounds the open). s is
 // initialised and bound as a client session attached to t. From then on the
 // task returns ws_session_resume from every resume: the response head is
-// checked there, and a refusal ends the session as .Refused with its status.
+// checked there, and a refusal ends the session as .Policy_Refused with its status.
 // The tunnel frees itself once closed; destroy s after ws_session_resume
 // returned .Done.
 ws_connect_h3 :: proc(
@@ -2743,17 +2778,17 @@ ws_connect_h3 :: proc(
 	options: WS_Client_Options,
 	dial: Dial_Config,
 	s: ^WS_Session,
-	config: WS_Config,
+	config: WS_Session_Config,
 ) -> Error {
 	if p == nil || t == nil || task == nil || s == nil {
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
-	if error := ws_session_init(s, .Client, config); error.kind != .None {
+	if error := ws_session_init(s, .Client, config); error != nil {
 		return error
 	}
 	allocator := s._allocator
 	if len(options.subprotocols) > 0 {
-		if error := ws_offer_copy(s, options.subprotocols); error.kind != .None {
+		if error := ws_offer_copy(s, options.subprotocols); error != nil {
 			ws_session_destroy(s)
 			return error
 		}
@@ -2769,20 +2804,20 @@ ws_connect_h3 :: proc(
 	if allocation != nil || refused != nil {
 		ws_session_destroy(s)
 		cause := allocation if allocation != nil else refused
-		return {kind = .Allocation_Failed, allocation_cause = cause}
+		return cause
 	}
 	count, failure := websocket.upgrade_request_headers({}, options.origin, options.subprotocols, true, storage, headers)
 	if failure != .None {
 		ws_session_destroy(s)
-		return {kind = .Invalid_Config}
+		return General_Error.Invalid_Config
 	}
 	copy(headers[count:], options.headers)
 	path := options.path if options.path != "" else "/"
-	if error := h3_tunnel_open(p, t, task, options.authority, path, "websocket", headers[:count + len(options.headers)], dial); error.kind != .None {
+	if error := h3_tunnel_open(p, t, task, options.authority, path, "websocket", headers[:count + len(options.headers)], dial); error != nil {
 		ws_session_destroy(s)
 		return error
 	}
-	if error := ws_session_bind(s, t); error.kind != .None {
+	if error := ws_session_bind(s, t); error != nil {
 		h3_tunnel_reset(t, WS_H3_CANCEL)
 		ws_session_destroy(s)
 		return error
@@ -2801,12 +2836,12 @@ ws_offer_copy :: proc(s: ^WS_Session, subprotocols: []string) -> Error {
 	allocator := s._allocator
 	storage, allocation := make([]u8, bytes, allocator)
 	if allocation != nil {
-		return {kind = .Allocation_Failed, allocation_cause = allocation}
+		return allocation
 	}
 	offered, refused := make([]string, len(subprotocols), allocator)
 	if refused != nil {
 		delete(storage, allocator)
-		return {kind = .Allocation_Failed, allocation_cause = refused}
+		return refused
 	}
 	at := 0
 	for protocol, i in subprotocols {
