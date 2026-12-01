@@ -562,3 +562,97 @@ loss_detection_timer_is_disarmed_at_the_amplification_limit :: proc(t: ^testing.
 	timer = recovery_loss_detection_timer(m, 20)
 	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 40)
 }
+
+// Eight 1-RTT packets 200 ms apart with an established RTT of 100 ms.
+persistent_boot :: proc(t: ^testing.T, h: ^Unit_Hold) {
+	unit_boot(t, h, .Client)
+	m := &h.m
+	m.handshake_confirmed = true
+	m.has_first_rtt = true
+	m.first_rtt_sample = 0
+	m.smoothed_rtt = 100
+	m.rttvar = 10
+	m.min_rtt = 100
+	m.latest_rtt = 100
+	sent := [8]i64{10, 210, 410, 610, 810, 1010, 1210, 1400}
+	for at, i in sent {
+		h.ap[i] = {
+			active        = true,
+			number        = u64(i),
+			in_flight     = true,
+			ack_eliciting = true,
+			sent_at       = at,
+			sent_bytes    = 1200,
+			stream_slot   = -1,
+		}
+	}
+	m.live_packets = 8
+	m.bytes_in_flight = 8 * 1200
+	m.spaces[2].ack_eliciting_flight = 8
+	m.spaces[2].next_send = 8
+}
+
+// RFC 9002 section 7.6.2: persistent congestion needs two lost ack-eliciting
+// packets more than the persistent-congestion duration apart with none of
+// the packets sent between them acknowledged. Packet 3, acknowledged in the
+// same frame that declares 0-2 and 4-6 lost, splits them into two runs of
+// 400 ms, each shorter than the duration of 669 ms.
+@(test)
+persistent_congestion_needs_no_ack_between_the_two_losses :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	persistent_boot(t, &h)
+	split := [][2]u64{{7, 7}, {3, 3}}
+	lost: [8]u64
+	n, err := recovery_acknowledge_ranges(&h.m, 1420, .Application, split, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 6)
+	testing.expect_value(t, persistent_duration(&h.m), i64(669))
+	testing.expect_value(t, h.m.congestion_window, 6000) // halved, not collapsed
+
+	// Without the acknowledgment of packet 3, 0-6 span 1200 ms.
+	whole: Unit_Hold
+	persistent_boot(t, &whole)
+	only := [][2]u64{{7, 7}}
+	n, err = recovery_acknowledge_ranges(&whole.m, 1420, .Application, only, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 7)
+	// Collapsed to the minimum, then grown by packet 7, sent after the period.
+	testing.expect_value(t, whole.m.congestion_window, 2400 + 1200)
+
+	// An acknowledgment in an earlier frame splits the runs just the same.
+	// With a 1 s RTT estimate the ACK of packet 2 at 420 declares nothing lost.
+	earlier: Unit_Hold
+	persistent_boot(t, &earlier)
+	earlier.m.smoothed_rtt = 1000
+	first := [][2]u64{{2, 2}}
+	n, err = recovery_acknowledge_ranges(&earlier.m, 420, .Application, first, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, earlier.m.congestion_window, 13200)
+	earlier.m.smoothed_rtt = 90
+	earlier.m.rttvar = 27
+	n, err = recovery_acknowledge_ranges(&earlier.m, 1420, .Application, only, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 6)
+	// 0-1 and 3-6 span 200 and 600 ms; the duration is now 762 ms.
+	testing.expect_value(t, persistent_duration(&earlier.m), i64(762))
+	testing.expect_value(t, earlier.m.congestion_window, 6600)
+}
+
+// RFC 9002 section 7.6.2: only ack-eliciting packets count as the two ends
+// of a persistent-congestion period.
+@(test)
+persistent_congestion_ignores_packets_that_are_not_ack_eliciting :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.has_first_rtt = true
+	m.smoothed_rtt = 100
+	m.rttvar = 10
+	lost := []Recovery_Packet{{sent_at = 10, ack_eliciting = true}, {sent_at = 600, ack_eliciting = false}}
+	note_persistent(m, lost)
+	testing.expect_value(t, m.congestion_window, 12000)
+	lost[1].ack_eliciting = true
+	note_persistent(m, lost)
+	testing.expect_value(t, m.congestion_window, 2400)
+}

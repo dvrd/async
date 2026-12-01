@@ -88,6 +88,12 @@ Recovery_Packet :: struct {
 	stream_slot:   int,
 	stream_bytes:  int,
 	retires_reset: bool,
+	// Some packet sent after this one was acknowledged, the earliest of
+	// them at acked_after_at: a loss of this packet and a later loss sent
+	// after that time do not form one persistent-congestion period (RFC
+	// 9002 section 7.6.2).
+	acked_after:    bool,
+	acked_after_at: i64,
 }
 Recovery_Stream :: struct {
 	active:                       bool,

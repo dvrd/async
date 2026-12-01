@@ -392,6 +392,18 @@ recovery_acknowledge_ranges :: proc(
 		// cannot hold this endpoint at the base PTO.
 		return detect_lost(m, now, si, lost_out)
 	}
+	for &p in m.packets[si] {
+		if !p.active {
+			continue
+		}
+		for i in 0 ..< acked_n {
+			a := acked[i]
+			if a.number > p.number && (!p.acked_after || a.sent_at < p.acked_after_at) {
+				p.acked_after = true
+				p.acked_after_at = a.sent_at
+			}
+		}
+	}
 	largest_i := 0
 	eliciting := false
 	for i in 0 ..< acked_n {
@@ -603,31 +615,49 @@ persistent_duration :: proc(m: ^Recovery) -> i64 {
 	return base * K_PERSISTENT_CONGESTION_THRESHOLD
 }
 
+// RFC 9002 section 7.6.2: persistent congestion is two lost ack-eliciting
+// packets, sent after the first RTT sample, more than the persistent-congestion
+// duration apart, with no packet sent between them acknowledged. The lost
+// packets are walked in send order; an acknowledged packet between two of
+// them starts a new period at the later one.
 @(private)
 note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
 	if !m.has_first_rtt || len(lost) == 0 {
 		return
 	}
-	oldest, newest: i64
+	order: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
 	count := 0
 	for p in lost {
 		if p.path_epoch != m.path_epoch || p.path != m.path || !p.ack_eliciting || p.sent_at <= m.first_rtt_sample {
 			continue
 		}
-		if count == 0 || p.sent_at < oldest {
-			oldest = p.sent_at
+		if count == len(order) {
+			break
 		}
-		if count == 0 || p.sent_at > newest {
-			newest = p.sent_at
+		at := count
+		for at > 0 && order[at - 1].sent_at > p.sent_at {
+			order[at] = order[at - 1]
+			at -= 1
 		}
+		order[at] = p
 		count += 1
 	}
 	if count < 2 {
 		return
 	}
-	if newest - oldest > persistent_duration(m) {
-		m.congestion_window = minimum_window(m.max_datagram_size)
-		m.in_recovery = false
+	duration := persistent_duration(m)
+	start := 0
+	for i in 1 ..< count {
+		prev := order[i - 1]
+		if prev.acked_after && prev.acked_after_at < order[i].sent_at {
+			start = i
+			continue
+		}
+		if order[i].sent_at - order[start].sent_at > duration {
+			m.congestion_window = minimum_window(m.max_datagram_size)
+			m.in_recovery = false
+			return
+		}
 	}
 }
 
