@@ -154,8 +154,9 @@ H2_Failure_Detail :: struct {
 	// The terminal Error, the one the handle's calls return.
 	error:         Error,
 	// The HTTP-level reason: Too_Many_Informational, Invalid_Status,
-	// Body_Oversized, Conflicting_Framing, Content_Decoding_Failed,
-	// Allocation_Failed, or IO_Failed for a reset or a lost connection.
+	// Body_Oversized, Conflicting_Framing, Content_Decoding_Failed, IO_Failed
+	// for a reset or a lost connection, or the mem.Allocator_Error of an
+	// allocation that failed.
 	http:          http.Error,
 	// The body decoder's error when decoding failed.
 	decode:        Coding_Decode_Error,

@@ -1027,7 +1027,7 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 // request_allocator. Then exchange_respond, exchange_submit and
 // exchange_finish produce it, and response_send hands it over. .Wrong_Phase
 // for an x already initialised, .Capacity when the request's budget refuses,
-// .Allocation_Failed with its cause.
+// the allocator's mem.Allocator_Error when an allocation fails.
 response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error {
 	if w == nil {
 		return .Not_Initialized
@@ -1105,7 +1105,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // answered: .Wrong_Phase when the request was already answered
 // (response_send, a websocket refusal or response_bytes before), .Handle_Closed or
 // the reset's reason (request_failure) when it closed, .Capacity when the
-// budget refuses the copy, .Allocation_Failed with its cause, .Invalid_Config
+// budget refuses the copy, the allocator's mem.Allocator_Error, .Invalid_Config
 // for a head the exchange refuses (a body on a 204, an invalid field).
 response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error {
 	if w == nil {

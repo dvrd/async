@@ -242,8 +242,8 @@ body_encoder_finished :: proc(e: ^Body_Encoder) -> bool {
 }
 
 // Why the encoder can make no more progress, zero while it can: .Capacity
-// once the body passed max_output, .Allocation_Failed with its cause when the
-// codec could not allocate, .Not_Initialized for an encoder that was never
+// once the body passed max_output, the allocator's mem.Allocator_Error when
+// the codec could not allocate, .Not_Initialized for an encoder that was never
 // initialized.
 body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 	if e == nil || (e._gzip == nil && e._brotli == nil) {
@@ -337,7 +337,8 @@ Body_Decoder :: struct {
 // .Already_Initialized for a decoder not destroyed since its last init, which
 // is left as it was; .Invalid_Config for a brotli_window outside its range or
 // a negative limit;
-// .Allocation_Failed when the state cannot be allocated. Any other failure
+// the allocator's mem.Allocator_Error (.Out_Of_Memory when it gave none) when
+// the state cannot be allocated. Any other failure
 // leaves d zero.
 body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Error {
 	if d == nil {

@@ -880,7 +880,7 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 }
 
 // A budget too small for the exchange's buffers refuses it with .Capacity, not
-// an out-of-memory .Allocation_Failed (docs/errors.md, row 8); the failure
+// mem.Allocator_Error.Out_Of_Memory (docs/errors.md, row 8); the failure
 // keeps the Error and the scope's reason after the failed begin.
 @(test)
 h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {

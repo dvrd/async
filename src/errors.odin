@@ -290,8 +290,8 @@ decode_failure :: proc(failure: Coding_Decode_Error) -> Error {
 }
 
 // A budget's answer as the runtime's Error (docs/errors.md, rows 1, 8, 9): a
-// refusal is .Capacity, a backing failure .Allocation_Failed, a misused scope
-// .Invalid_Config. The budget.Scope_Error itself belongs in the failure's budget.
+// refusal is .Capacity, a backing failure mem.Allocator_Error.Out_Of_Memory, a
+// misused scope .Invalid_Config. The budget.Scope_Error itself belongs in the failure's budget.
 @(private)
 budget_failure :: proc(error: budget.Scope_Error) -> Error {
 	switch error {
@@ -347,8 +347,8 @@ budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
 
 // An allocation through allocator that failed with cause: .Capacity when a
 // budget allocator refused it (its refusal count moved past before, read by
-// budget_rejections), .Allocation_Failed with the allocator's own cause
-// otherwise (docs/errors.md, rows 8 and 9). A budget allocator reports both as
+// budget_rejections), the allocator's own mem.Allocator_Error otherwise
+// (.Out_Of_Memory when it gave none; docs/errors.md, rows 8 and 9). A budget allocator reports both as
 // .Out_Of_Memory, so the count is what tells them apart. A failure struct
 // with a budget field takes allocation_failure_budget's second result.
 @(private)
