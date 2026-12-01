@@ -149,3 +149,49 @@ brotli_stream_encoder_reports_pending_finished_and_overflow :: proc(t: ^testing.
 	testing.expect(t, !brotli_stream_overflow(e) && !brotli_stream_finished(e))
 	testing.expect_value(t, brotli_stream_pending(e), 0)
 }
+
+@(test)
+brotli_stream_encoder_never_hands_out_bytes_past_the_limit :: proc(t: ^testing.T) {
+	e := new(Brotli_Stream_Encoder)
+	defer free(e)
+
+	for kind in 0 ..< 3 {
+		sample := deflate_sample(kind, 4 * BROTLI_STREAM_BLOCK)
+		defer delete(sample)
+
+		full := make([]u8, brotli_stream_bound(len(sample)))
+		defer delete(full)
+		brotli_stream_reset(e)
+		size, ok := brotli_stream_encode_into(e, sample, full)
+		testing.expect(t, ok)
+
+		for limit in ([]int{1, 100, size / 2, size - 1}) {
+			if limit >= size {
+				continue
+			}
+
+			brotli_stream_reset(e, limit)
+			pulled := 0
+			scratch: [97]u8
+
+			drain :: proc(e: ^Brotli_Stream_Encoder, scratch: []u8, pulled: ^int) {
+				for count := brotli_stream_pull(e, scratch); count > 0; count = brotli_stream_pull(e, scratch) {
+					pulled^ += count
+				}
+			}
+
+			for offset := 0; offset < len(sample) && !brotli_stream_overflow(e); {
+				offset += brotli_stream_write(e, sample[offset:])
+				drain(e, scratch[:], &pulled)
+			}
+			for !brotli_stream_overflow(e) && !brotli_stream_finish(e) {
+				drain(e, scratch[:], &pulled)
+			}
+			drain(e, scratch[:], &pulled)
+
+			testing.expectf(t, brotli_stream_overflow(e), "kind %d limit %d of %d must overflow", kind, limit, size)
+			testing.expectf(t, pulled <= limit, "kind %d: %d bytes handed out past the limit %d", kind, pulled, limit)
+			testing.expect_value(t, brotli_stream_pending(e), 0)
+		}
+	}
+}
