@@ -58,6 +58,15 @@ Fixture :: struct {
 	},
 	cut_sent:    bool,
 	cut_error:   Error,
+	// Submit body even where the status or method forbids one.
+	force_body:  bool,
+	// Respond at once with a chunked head, then echo each body read as a
+	// chunk until the body ends (full duplex).
+	duplex:      bool,
+	duplex_on:   bool,
+	// Per request: the scheme and the declared content length.
+	schemes:     [4]string,
+	lengths:     [4]i64,
 	// Call h1_respond_upgrade once before the body is read, keeping its error.
 	try_early:   bool,
 	early_tried: bool,
@@ -120,6 +129,8 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.paths[f.requests] = string(f.path_text[f.requests][:m])
 			a := copy(f.authority_text[f.requests][:], request.authority)
 			f.authorities[f.requests] = string(f.authority_text[f.requests][:a])
+			f.schemes[f.requests] = "https" if request.scheme == "https" else "http" if request.scheme == "http" else "?"
+			f.lengths[f.requests] = request.content_length
 		}
 		f.requests += 1
 	}
@@ -134,6 +145,38 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.slow_first > 0 && f.requests == 1 {
 		time.sleep(f.slow_first)
 		f.slow_first = 0
+	}
+	if f.duplex {
+		if !f.duplex_on {
+			f.duplex_on = true
+			assert(exchange_init(&f.x, .GET) == nil)
+			assert(exchange_respond(&f.x, {status = 200, content_length = -1}) == nil)
+			assert(h1_respond(c, &f.x) == nil)
+		}
+		for {
+			piece: [256]u8
+			n, error := h1_request_read(c, piece[:])
+			switch error {
+			case nil:
+				if n > 0 {
+					f.received_n += copy(f.received[f.received_n:], piece[:n])
+					chunk, copied := owned.copy_bounded(piece[:n], n)
+					assert(copied == nil)
+					assert(exchange_submit(&f.x, &chunk) == .Accepted)
+				}
+				continue
+			case .Pending:
+				return .Waiting
+			case .EOF:
+				f.body_read = true
+				assert(exchange_finish(&f.x) == nil)
+			case:
+				f.read_error = error
+				exchange_cancel(&f.x)
+			}
+			f.in_request = false
+			return .Done
+		}
 	}
 	if f.cut != .None {
 		if !f.cut_sent {
@@ -230,6 +273,12 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		chunk, error := owned.copy_bounded(transmute([]u8)body, len(body))
 		assert(error == nil)
 		assert(exchange_submit(&f.x, &chunk) == .Accepted)
+	} else if len(body) > 0 && f.force_body {
+		chunk, error := owned.copy_bounded(transmute([]u8)body, len(body))
+		assert(error == nil)
+		if exchange_submit(&f.x, &chunk) != .Accepted {
+			owned.destroy(&chunk)
+		}
 	}
 	assert(exchange_finish(&f.x) == nil)
 	assert(h1_respond(c, &f.x) == nil)
@@ -1947,4 +1996,287 @@ h1_server_sends_date_on_final_responses :: proc(t: ^testing.T) {
 		testing.expect_value(t, reader(client, buffer[:]), want)
 	})
 	free_all(context.temp_allocator)
+}
+
+// Request metadata over a real connection: the scheme is "http" over TCP,
+// whatever an absolute-form target names (RFC 9112 section 3.3), and the
+// content length is 0 with no body or Content-Length: 0, the declared
+// length, and -1 for a chunked body. A request with neither field has no
+// body (RFC 9112 section 6.3 item 7): the next request starts at once.
+@(test)
+h1_server_reports_scheme_and_content_length :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(
+			client,
+			"POST /a HTTP/1.1\r\nHost: a\r\n\r\n" +
+			"GET https://a/b HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n" +
+			"POST /c HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc" +
+			"POST /d HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nde\r\n0\r\n\r\n",
+		)
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nabc")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nde")
+	})
+	testing.expect_value(t, f.requests, 4)
+	testing.expect_value(t, f.paths[0], "/a")
+	testing.expect_value(t, f.paths[1], "/b")
+	for scheme in f.schemes {
+		testing.expect_value(t, scheme, "http")
+	}
+	testing.expect_value(t, f.lengths, [4]i64{0, 0, 3, -1})
+}
+
+// The server never reads TE: a request's "TE: chunked" leaves the response's
+// framing as the handler's length chooses (RFC 9110 section 10.1.4).
+@(test)
+h1_server_ignores_te_in_requests :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\nTE: chunked\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nTE: chunked;q=0\r\n\r\n")
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		expect_bytes(t, client, response)
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+}
+
+// A 204 or 304 carries no content (RFC 9110 sections 15.3.5 and 15.4.5):
+// body bytes a handler queues anyway are dropped, and the request pipelined
+// behind is framed from the next byte.
+@(test)
+h1_server_drops_body_bytes_on_204_and_304 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for status in ([]int{204, 304}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body, f.force_body = status, -1, "x", true
+		@(static) expected: string
+		expected = "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n" if status == 204 else "HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n"
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+			buffer: [512]u8
+			got := read_to_end(client, buffer[:])
+			last, _ := strings.replace_all(expected, "keep-alive", "close", context.temp_allocator)
+			want := strings.concatenate({expected, last}, context.temp_allocator)
+			testing.expect_value(t, got, want)
+		})
+		testing.expect_value(t, f.requests, 2)
+		free_all(context.temp_allocator)
+	}
+}
+
+// Set-Cookie cannot be combined into one line (RFC 9110 section 5.3): two
+// fields go out as two field lines.
+@(test)
+h1_server_writes_each_set_cookie_on_its_own_line :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	f.headers = {{"Set-Cookie", "a=1; Path=/"}, {"Set-Cookie", "b=2, c=3"}}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2, c=3\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+	})
+}
+
+// RFC 9112 section 3 RECOMMENDS request lines of at least 8000 octets: one
+// that long is served at the default max_head_bytes.
+@(test)
+h1_server_serves_an_8000_octet_request_line :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		target := strings.concatenate({"/", strings.repeat("a", 8000 - len("GET / HTTP/1.1"), context.temp_allocator)}, context.temp_allocator)
+		line := strings.concatenate({"GET ", target, " HTTP/1.1"}, context.temp_allocator)
+		testing.expect_value(t, len(line), 8000)
+		send_all(client, strings.concatenate({line, "\r\nHost: a\r\n\r\n"}, context.temp_allocator))
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+		free_all(context.temp_allocator)
+	})
+	testing.expect_value(t, f.requests, 1)
+}
+
+// A client that ends its side inside a head, or before sending anything, gets
+// no response: there is no request to answer. The cut head is recorded as
+// invalid peer data (.Header_Incomplete); a silent half-close as nothing.
+@(test)
+h1_server_peer_close_inside_or_before_a_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for sent in ([]string{"GET / HTTP/1.1\r\nHo", ""}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status = 200
+		@(static) current: string
+		current = sent
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			if current != "" {
+				send_all(client, current)
+			}
+			testing.expect_value(t, net.shutdown(client, .Send), nil)
+			buffer: [256]u8
+			testing.expect_value(t, read_to_end(client, buffer[:]), "")
+		})
+		testing.expect_value(t, f.requests, 0)
+		if sent != "" {
+			testing.expect_value(t, f.failure, http.HTTP_Error.Header_Incomplete)
+		} else {
+			testing.expect_value(t, f.failure, nil)
+		}
+	}
+}
+
+// RFC 9110 section 10.1.1: a server MAY omit the 100 Continue when it already
+// has the content, and has nothing to continue when the request has none.
+// Both get the final response alone.
+@(test)
+h1_server_sends_no_100_when_nothing_is_awaited :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "PUT /u HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\ndata")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndata")
+		send_all(client, "PUT /v HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+	})
+	testing.expect_value(t, f.requests, 2)
+}
+
+// Full duplex: a handler may answer before the body has arrived and go on
+// reading it (RFC 9112 does not forbid it), each echo going out before the
+// client sends more.
+@(test)
+h1_server_answers_while_the_body_arrives :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.duplex = true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabc")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n3\r\nabc\r\n")
+		send_all(client, "def")
+		expect_bytes(t, client, "3\r\ndef\r\n")
+		send_all(client, "ghi")
+		expect_bytes(t, client, "3\r\nghi\r\n0\r\n\r\n")
+	})
+	testing.expect(t, f.body_read, "the body was read to its end")
+	testing.expect_value(t, string(f.received[:f.received_n]), "abcdefghi")
+}
+
+// A handler that answered without a 100 Continue and then reads waits at
+// most body_timeout for a body the client may never send; it never hangs.
+@(test)
+h1_server_read_after_answering_without_100_is_bounded :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.duplex = true
+	f.config = {body_timeout = 150 * time.Millisecond}
+	@(static) elapsed: time.Duration
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		start := time.tick_now()
+		send_all(client, "PUT /u HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+		buffer: [512]u8
+		got := read_to_end(client, buffer[:])
+		elapsed = time.tick_since(start)
+		testing.expectf(t, strings.has_prefix(got, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"), "got %q", got)
+		testing.expectf(t, !strings.contains(got, "100 Continue") && !strings.has_suffix(got, "0\r\n\r\n"), "got %q", got)
+	})
+	testing.expectf(t, elapsed >= 100 * time.Millisecond && elapsed < 3 * time.Second, "ended after %v", elapsed)
+	testing.expect_value(t, f.read_error, Error(.Deadline_Exceeded))
+}
+
+// An idle gap longer than head_timeout but within idle_timeout is no head:
+// the request that follows it is served.
+@(test)
+h1_server_serves_after_an_idle_gap_past_head_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	f.config = {idle_timeout = 2 * time.Second, head_timeout = 100 * time.Millisecond}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, response)
+		time.sleep(300 * time.Millisecond)
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+}
+
+// Framing does not depend on the method: a GET with a Content-Length body
+// and a HEAD with a chunked body are read like any other.
+@(test)
+h1_server_reads_bodies_of_get_and_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabcHEAD / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nxy\r\n0\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nabc")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n")
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.methods[1], "HEAD")
+}
+
+// An upgrade is served with max_requests = 1: the limit counts requests, and
+// a 101 hands the connection over instead of keeping it alive.
+@(test)
+h1_server_upgrades_under_max_requests_1 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.upgrade = true
+	f.config = {max_requests = 1}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /chat HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: example/1\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: example/1\r\nConnection: Upgrade\r\n\r\n")
+	})
+	testing.expect(t, f.upgraded)
+}
+
+// A client that resets while the server writes a large response: the write
+// fails, the handler holding the request is told once with request.closed,
+// and the connection ends with an I/O failure, not a fault.
+@(test)
+h1_server_client_reset_during_the_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.stream_total = 1 << 20
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /big HTTP/1.1\r\nHost: a\r\n\r\n")
+		first: [10]u8
+		got := 0
+		for got < len(first) {
+			n, error := net.recv_tcp(client, first[got:])
+			if error != nil || n <= 0 {
+				break
+			}
+			got += n
+		}
+		testing.expect_value(t, string(first[:got]), "HTTP/1.1 2")
+		linger := net.set_option(client, .Linger, time.Duration(0))
+		testing.expect_value(t, linger, nil)
+	})
+	testing.expect_value(t, f.requests, 1)
+	testing.expect(t, f.streamed < f.stream_total, "the whole response went out")
+	testing.expect_value(t, f.closed_calls, 1)
+	testing.expect(t, f.ended != nil, "the connection ended without an error")
 }

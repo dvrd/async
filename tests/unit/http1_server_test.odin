@@ -302,3 +302,40 @@ h1_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, mixed, 0)
 }
+
+// A 101 answers the request itself (RFC 9110 sections 7.8 and 15.2.2): once
+// a final response began there is nothing left to switch, and without the
+// client's Upgrade field there is nothing to switch to.
+@(test)
+h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
+	for case_ in ([]enum {
+			After_Response,
+			No_Upgrade_Asked,
+		}{.After_Response, .No_Upgrade_Asked}) {
+		c := new(H1_Server)
+		defer free(c)
+		c._self = c
+		c._out = make([]u8, http.MAX_HEADER_SIZE)
+		defer delete(c._out)
+		c._phase = .Request
+		c._request = {method = "GET", version = "HTTP/1.1", upgrade = "websocket"}
+		c._body_done = true
+		c._keep_alive = true
+		x: Exchange_Body
+		if case_ == .After_Response {
+			testing.expect_value(t, exchange_init(&x, .GET), nil)
+			testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = 0}), nil)
+			testing.expect_value(t, h1_respond(c, &x), nil)
+		} else {
+			c._request.upgrade = ""
+		}
+		before := string(c._out[c._out_at:c._out_used])
+		testing.expect_value(t, h1_respond_upgrade(c, {{"Upgrade", "websocket"}}), Error(.Wrong_Phase))
+		testing.expect_value(t, string(c._out[c._out_at:c._out_used]), before)
+		testing.expect(t, c._phase == .Request, "the connection did not switch")
+		if case_ == .After_Response {
+			testing.expectf(t, strings.has_prefix(before, "HTTP/1.1 200 OK\r\n"), "%q", before)
+			exchange_destroy(&x)
+		}
+	}
+}
