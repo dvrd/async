@@ -515,8 +515,158 @@ root_names_valid :: proc(root: string) -> bool {
 	}
 
 	variants_ok := root_union_variants_named(root, &api)
+	signatures_ok := root_alias_signatures_named(root, &api)
 
-	return len(keys) == 0 && variants_ok
+	return len(keys) == 0 && variants_ok && signatures_ok
+}
+
+// api_declaration returns the text after `name ::` of a capsule's top-level
+// declaration, up to the end of that source.
+api_declaration :: proc(sources: []string, name: string) -> (rest: string, ok: bool) {
+	needle := strings.concatenate({"\n", name, " ::"}, context.temp_allocator)
+
+	for code in sources {
+		if at := strings.index(code, needle); at >= 0 {
+			return code[at + len(needle):], true
+		}
+	}
+
+	return
+}
+
+// api_type_named reports whether a capsule names the type key (capsule.Name)
+// through the root: the root aliases it, or it is a capsule alias of a type
+// that the root names.
+api_type_named :: proc(root: string, api: ^Root_API, key: string) -> bool {
+	current := key
+
+	for _ in 0 ..< 8 {
+		if current in api.aliases {
+			return true
+		}
+
+		dot := strings.last_index_byte(current, '.')
+		sources, imports := api_capsule_source(root, current[:dot])
+		rest, declared := api_declaration(sources[:], current[dot + 1:])
+
+		if !declared {
+			return false
+		}
+
+		line := strings.trim_space(rest[:max(strings.index_byte(rest, '\n'), 0)] if strings.contains_rune(rest, '\n') else rest)
+		pkg, target, qualified := api_qualified(line)
+
+		if !qualified {
+			return false
+		}
+
+		path, capsule := imports[pkg]
+
+		if !capsule {
+			return false
+		}
+
+		current = fmt.aprintf("%s.%s", path, target)
+	}
+
+	return false
+}
+
+// root_alias_signatures_named fails for each capsule type that the signature
+// of a procedure the root aliases (accept :: rt.accept) uses without a root
+// name: the alias hands a consumer that signature as a root signature does.
+root_alias_signatures_named :: proc(root: string, api: ^Root_API) -> bool {
+	missing: [dynamic]string
+	keys: [dynamic]string
+
+	for key in api.aliases {
+		append(&keys, key)
+	}
+
+	slice.sort(keys[:])
+
+	for key in keys {
+		dot := strings.last_index_byte(key, '.')
+		capsule, name := key[:dot], key[dot + 1:]
+		sources, imports := api_capsule_source(root, capsule)
+		rest, declared := api_declaration(sources[:], name)
+
+		if !declared {
+			continue
+		}
+
+		if kind, procedure := api_kind(rest, false); kind != "proc" || !procedure {
+			continue
+		}
+
+		visible, _ := api_extent(rest, 0, true)
+		text := rest[:visible]
+
+		for line in strings.split_lines_iterator(&text) {
+			if api_internal_field(line) {
+				continue
+			}
+
+			for i := 0; i < len(line); i += 1 {
+				if !api_ident_byte(line[i]) || (i > 0 && (api_ident_byte(line[i - 1]) || line[i - 1] == '.')) {
+					continue
+				}
+
+				j := i
+
+				for j < len(line) && api_ident_byte(line[j]) {
+					j += 1
+				}
+
+				used := ""
+
+				if j + 1 < len(line) && line[j] == '.' && api_ident_byte(line[j + 1]) {
+					k := j + 1
+
+					for k < len(line) && api_ident_byte(line[k]) {
+						k += 1
+					}
+
+					if path, capsule_import := imports[line[i:j]]; capsule_import {
+						used = fmt.aprintf("%s.%s", path, line[j + 1:k])
+					}
+
+					j = k
+				} else if !(line[i] >= '0' && line[i] <= '9') {
+					if declaration, found := api_declaration(sources[:], line[i:j]); found {
+						switch kind, _ := api_kind(declaration, false); kind {
+						case "struct", "union", "enum", "bit_field", "type", "alias":
+							used = fmt.aprintf("%s.%s", capsule, line[i:j])
+						}
+					}
+				}
+
+				i = j
+
+				if used == "" || api_type_named(root, api, used) {
+					continue
+				}
+
+				message := fmt.aprintf(
+					"Root API aliases %s, whose signature uses %s, which has no root name; alias it in src/async.odin",
+					api_short(key),
+					api_short(used),
+				)
+
+				if !slice.contains(missing[:], message) {
+					append(&missing, message)
+				}
+			}
+		}
+	}
+
+	slice.sort(missing[:])
+
+	for line in missing {
+		fmt.eprintln(line)
+	}
+
+	return len(missing) == 0
 }
 
 // api_capsule_source returns the comment- and string-free source of every
