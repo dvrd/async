@@ -1,6 +1,7 @@
 package async
 
 import "base:runtime"
+import "core:mem"
 import "core:testing"
 import compress_api "compress"
 import http_api "http"
@@ -68,6 +69,35 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 		body_encoder_destroy(&e)
 		testing.expect(t, e == {})
 		body_encoder_destroy(&e)
+	}
+}
+
+// An allocator that answers an allocation with no memory and no error.
+coding_test_nil_allocator :: proc(
+	_: rawptr,
+	_: mem.Allocator_Mode,
+	_, _: int,
+	_: rawptr,
+	_: int,
+	_ := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	return nil, nil
+}
+
+// An allocation that gives no memory fails the init with .Out_Of_Memory, even
+// when the allocator named no error, and leaves the coder zero.
+@(test)
+body_coder_init_reports_an_allocation_without_memory :: proc(t: ^testing.T) {
+	allocator := mem.Allocator{coding_test_nil_allocator, nil}
+	for coding in ([]Coding{.Gzip, .Brotli}) {
+		e: Body_Encoder
+		testing.expect_value(t, body_encoder_init(&e, {coding = coding, allocator = allocator}), mem.Allocator_Error.Out_Of_Memory)
+		testing.expect(t, e == {})
+		d: Body_Decoder
+		testing.expect_value(t, body_decoder_init(&d, {coding = coding, allocator = allocator}), mem.Allocator_Error.Out_Of_Memory)
 	}
 }
 

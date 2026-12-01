@@ -112,8 +112,9 @@ Body_Encoder :: struct {
 
 // .Already_Initialized for an encoder not destroyed since its last init, which
 // is left as it was; .Invalid_Config for Identity, a negative max_output or a
-// gzip_level outside 0-10; .Allocation_Failed when the state cannot be
-// allocated. Any other failure leaves e zero.
+// gzip_level outside 0-10; the allocator's mem.Allocator_Error (.Out_Of_Memory
+// when it gave none) when the state cannot be allocated. Any other failure
+// leaves e zero.
 body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Error {
 	if e == nil {
 		return General_Error.Invalid_Config
@@ -133,7 +134,7 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	case .Gzip:
 		encoder, allocation := new(compress_api.Deflate_Encoder, allocator)
 		if allocation != nil || encoder == nil {
-			return allocation
+			return allocation if allocation != nil else mem.Allocator_Error.Out_Of_Memory
 		}
 		level := deflate.Deflate_Level(CODING_DEFAULT_GZIP_LEVEL)
 		if config.gzip_level > 0 {
@@ -148,7 +149,7 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	case .Brotli:
 		encoder, allocation := new(compress_api.Brotli_Stream_Encoder, allocator)
 		if allocation != nil || encoder == nil {
-			return allocation
+			return allocation if allocation != nil else mem.Allocator_Error.Out_Of_Memory
 		}
 		compress_api.brotli_stream_reset(encoder, config.max_output)
 		e._brotli = encoder
