@@ -5187,3 +5187,45 @@ h2_empty_headers_flood_spends_the_unproductive_budget :: proc(t: ^testing.T) {
 		assert(connection_destroy(&c) == nil)
 	}
 }
+
+// The connection preface is followed by a SETTINGS frame (RFC 9113 section
+// 3.4); any other first frame, a SETTINGS ACK among them, or bytes that are
+// no frame at all (a server that answers in HTTP/1.1) are an invalid preface:
+// a connection error of type PROTOCOL_ERROR, on either side.
+@(test)
+h2_first_frame_must_be_settings :: proc(t: ^testing.T) {
+	for role in Role {
+		for first in 0 ..< 4 {
+			c: Connection
+			assert(connection_init(&c, test_receive_config(role), {header_sections = 1}, rt.heap_allocator()) == nil)
+			wire: Test_Receive_Wire
+			if role == .Server {
+				magic := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+				wire.n += copy(wire.bytes[wire.n:], transmute([]u8)magic)
+			}
+			switch first {
+			case 0:
+				test_receive_frame(&wire, 6, 0, 0, []u8{1, 2, 3, 4, 5, 6, 7, 8})
+			case 1:
+				test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+			case 2:
+				test_receive_frame(&wire, 8, 0, 0, []u8{0, 0, 0, 1})
+			case 3:
+				wire.n += copy(wire.bytes[wire.n:], transmute([]u8)string("HTTP/1.1 400 Bad Request\r\n\r\n"))
+			}
+			capture: Test_Receive_Capture
+			result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+			testing.expectf(
+				t,
+				result.scope == .Connection && result.error == Error_Code.Protocol_Error,
+				"%v, first %d: %v %v",
+				role,
+				first,
+				result.error,
+				result.scope,
+			)
+			testing.expectf(t, capture.ready == 0, "%v, first %d: ready", role, first)
+			assert(connection_destroy(&c) == nil)
+		}
+	}
+}

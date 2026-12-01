@@ -578,12 +578,18 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					s._local_settings._acknowledged.max_frame_size,
 					u32(s._config.limits.frame_payload_bytes),
 				)
-				// A peer preface SETTINGS must precede its ACK of our preface (§3.4).
-				// It may already use our initially advertised frame allowance (§4.2).
-				// This exception does not extend to later frames or changed DATA policy.
-				if !r._first_settings_seen &&
-				   r._header_bytes[3] == u8(Frame_Type.Settings) &&
-				   r._header_bytes[4] & FLAG_ACK == 0 {
+				// The peer's preface is a SETTINGS frame, before its ACK of ours
+				// (§3.4); any other first frame is an invalid preface, a
+				// PROTOCOL_ERROR whatever its length says (bytes that are no
+				// frame, such as an HTTP/1.1 answer, read as an oversized one).
+				// The preface SETTINGS may already use our initially advertised
+				// frame allowance (§4.2). This exception does not extend to
+				// later frames or changed DATA policy.
+				if !r._first_settings_seen {
+					if r._header_bytes[3] != u8(Frame_Type.Settings) || r._header_bytes[4] & FLAG_ACK != 0 {
+						receive_terminal(s, receive_connection_error(.Protocol_Error))
+						continue
+					}
 					frame_limit = u32(s._config.limits.frame_payload_bytes)
 				}
 
@@ -617,11 +623,6 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					r._priority_left -= 1
 				} else if r._first_settings_seen && receive_frame_unproductive(header) && receive_unproductive_spend(s) {
 					receive_terminal(s, flow_peer_error(.Enhance_Your_Calm, 0))
-					continue
-				}
-
-				if !r._first_settings_seen && (header.kind != .Settings || header.flags & FLAG_ACK != 0) {
-					receive_terminal(s, receive_connection_error(.Protocol_Error))
 					continue
 				}
 
