@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The HTTP/1 client unfolds obs-fold in a response
+
+A response head with a field value continued on a line that starts with SP or HTAB (obs-fold) failed the exchange with `.Invalid_Header`. RFC 9112 section 5.2 says a user agent MUST replace each obs-fold with SP before it reads the value, as Go and Envoy do, so `v1.response_header_decode` now overwrites each folding CRLF in its input with two SP octets and reads the field as one value: the H1 and unified clients deliver such responses. A line that starts with whitespace right after the status line folds into no field and is still refused, and the server still answers 400 to an obs-fold in a request. **Hosts check:** `v1.response_header_decode` writes into the slice it is given when the head folds a line: pass a copy if the bytes must stay as received.
+
 ### A stray CRLF no longer starts the HTTP/1.1 head timeout
 
 A client that sent an empty line (CRLF) after its request, as some clients do after a body, or on a fresh connection, and then stayed silent got an unrequested `408 Request Timeout` at `head_timeout`, because any octet armed the head timer. Empty lines before a request line are ignored (RFC 9112 section 2.2), so they now leave the connection waiting idle: it closes silently at `idle_timeout` (or `max_connection_duration`), and `head_timeout` starts with the first octet of a request line. **Hosts check:** nothing; a log of 408s from such clients goes quiet.

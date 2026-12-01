@@ -213,6 +213,38 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 9112 section 5.2: a user agent MUST replace each obs-fold in a response
+// with SP before it reads the value. The decoder does so in its own buffer;
+// a server's request decoder still refuses obs-fold.
+@(test)
+response_obs_fold_is_unfolded :: proc(t: ^testing.T) {
+	Case :: struct {
+		wire, name, value: string,
+		length:            u64,
+	}
+	for sample in ([]Case {
+			{"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nY: c\r\n\r\n", "X", "a   b", 0},
+			{"HTTP/1.1 200 OK\r\nX: a\r\n\t\tb\r\n c\r\n\r\n", "X", "a  \t\tb   c", 0},
+			{"HTTP/1.1 200 OK\r\nX:\r\n a\r\n\r\n", "X", "a", 0},
+			{"HTTP/1.1 200 OK\r\nContent-Length:\r\n 5\r\n\r\nhello", "Content-Length", "5", 5},
+		}) {
+		wire := make([]u8, len(sample.wire), context.temp_allocator)
+		copy(wire, sample.wire)
+		head, consumed, e := response_header_decode(wire)
+		testing.expectf(t, e == nil, "%q: %v", sample.wire, e)
+		testing.expectf(t, head.header_count >= 1 && head.headers[0].name == sample.name, "%q: %v", sample.wire, head.headers[0])
+		testing.expectf(t, head.headers[0].value == sample.value, "%q: value %q", sample.wire, head.headers[0].value)
+		testing.expectf(t, head.content_length == sample.length, "%q: length %d", sample.wire, head.content_length)
+		testing.expectf(t, consumed == len(sample.wire) - int(sample.length), "%q: consumed %d", sample.wire, consumed)
+	}
+	free_all(context.temp_allocator)
+
+	// The server still refuses an obs-fold in a request (RFC 9112 section 5.2).
+	storage: [http.MAX_HEADERS]http.Header
+	_, status := request_head_decode("GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.Bad_Request)
+}
+
 @(test)
 response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testing.T) {
 	for sample in ([]struct {
@@ -224,7 +256,9 @@ response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testi
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
 			// ASCII case folding only (U+212A KELVIN SIGN is not 'k').
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chun\u212Aed\r\n\r\n", .Unsupported_Transfer_Encoding},
+			// Whitespace right after the status line folds into no field.
 			{"HTTP/1.1 200 OK\r\n folded\r\n\r\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\n\tX: a\r\n\r\n", .Invalid_Header},
 			{"HTTP/1.1 200 OK\r\n", .Header_Incomplete},
 			// Content-Length is one decimal number: a list fails even when its
 			// members agree (RFC 9112 section 6.3 item 5 allows the stricter rule).

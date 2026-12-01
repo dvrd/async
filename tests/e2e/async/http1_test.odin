@@ -1301,7 +1301,9 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 	} {
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
-		{"HTTP/1.1 200 OK\r\nX: a\r\n folded\r\n\r\n", .Invalid_Header},
+		// An obs-fold is unfolded (RFC 9112 section 5.2), but whitespace
+		// right after the status line folds into no field.
+		{"HTTP/1.1 200 OK\r\n folded\r\nX: a\r\n\r\n", .Invalid_Header},
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc", .Unexpected_EOF},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", .Body_Oversized},
 		{"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n", .Invalid_Status},

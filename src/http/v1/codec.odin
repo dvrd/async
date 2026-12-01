@@ -21,9 +21,13 @@ Response_Head :: struct {
 	// Borrows the validated status-line bytes, like header strings.
 	version:        string,
 }
-// RFC 9112 sections4-7. http.Header names/values borrow src. Ambiguous framing,
-// obsolete folding, duplicate Content-Length and unsupported transfer codings
-// fail closed. Trailing body bytes remain available at consumed.
+// RFC 9112 sections 4-7. http.Header names/values borrow src. Ambiguous
+// framing, duplicate Content-Length and unsupported transfer codings fail
+// closed. An obs-fold inside the field section is unfolded in src itself:
+// its CRLF becomes two SP octets, as a user agent MUST do before it reads
+// the value (RFC 9112 section 5.2); a line that starts with whitespace right
+// after the status line folds nothing and is refused. Trailing body bytes
+// remain available at consumed.
 response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int, err: http.Error) {
 	end := bytes.index(src, []u8{13, 10, 13, 10})
 
@@ -60,6 +64,12 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 
 	head.status = status
 	head.version = cast(string)src[:8]
+
+	for i := line_end + 2; i + 2 < consumed; i += 1 {
+		if src[i] == 13 && src[i + 1] == 10 && (src[i + 2] == ' ' || src[i + 2] == '\t') {
+			src[i], src[i + 1] = ' ', ' '
+		}
+	}
 
 	if fields_error := response_fields_decode(&head, src[:consumed], line_end + 2); fields_error != nil {
 		return {}, 0, fields_error

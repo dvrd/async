@@ -459,6 +459,10 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "1xx chunked", response = "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		// Trailers end a chunked body (RFC 9112 section 7.1.2); the client
 		// reads them off the wire, so the connection is clean for reuse.
+		// A user agent MUST unfold an obs-fold before it reads the value
+		// (RFC 9112 section 5.2): the folded Content-Length frames the body.
+		{name = "obs-fold", response = "HTTP/1.1 200 OK\r\nContent-Length:\r\n 2\r\nX: a\r\n\tb\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		{name = "whitespace after the status line", response = "HTTP/1.1 200 OK\r\n X: a\r\nContent-Length: 2\r\n\r\nok", error = protocol_failed(), failure = .Invalid_Header},
 		{name = "chunked trailers", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T, X-U\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\nX-U: two\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},
 	}
 	for test in cases {
