@@ -676,6 +676,61 @@ h1_server_keeps_alive_for_curl :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
+// One raw client of a site over plain TCP: sends request, then reads until the
+// server closes.
+h1_raw_round :: proc(t: ^testing.T, port: int, request: string, location := #caller_location) -> string {
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed, loc = location) {
+		return ""
+	}
+	defer net.close(socket)
+	assert(net.set_option(socket, .Receive_Timeout, 5 * time.Second) == .None)
+	sent, send_error := net.send_tcp(socket, transmute([]u8)request)
+	testing.expect(t, send_error == nil && sent == len(request), "request sent", loc = location)
+	buffer := make([]u8, 4096, context.temp_allocator)
+	total := 0
+	for total < len(buffer) {
+		n, error := net.recv_tcp(socket, buffer[total:])
+		if error != nil || n <= 0 {
+			break
+		}
+		total += n
+	}
+
+	return string(buffer[:total])
+}
+
+// An h2c upgrade request (Upgrade: h2c with HTTP2-Settings) is served as plain
+// HTTP/1.1: the server never switches on its own, the handler answers it as
+// any request, and the connection serves the next request too.
+@(test)
+h1_server_serves_an_h2c_upgrade_request_as_http_1_1 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r := h1_new_runtime()
+	site := new(H1_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	got := h1_raw_round(
+		t,
+		site.port,
+		"GET /h2c HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n" +
+		"HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\r\n" +
+		"GET /second HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+	)
+	testing.expect_value(
+		t,
+		got,
+		"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n/h2c" +
+		"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n/second",
+	)
+	h1_site_stop(t, site)
+	testing.expect_value(t, site.accepted, 1)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
+}
+
 // curl uploads a chunked body, then one behind Expect: 100-continue, which the
 // server releases with a 100 at its first body read.
 @(test)
