@@ -2709,6 +2709,43 @@ h2_server_sends_100_continue_at_the_first_body_read :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// The 100 (Continue) is no response: body_timeout stays armed after it
+// (RFC 9110 section 15.2, an interim response), so a client that asked for
+// it and then never sends its body is reset with CANCEL once body_timeout
+// passes, and the connection serves the next request.
+@(test)
+h2_server_body_timeout_holds_after_a_100_continue :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {body_timeout = 300 * time.Millisecond})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	expect := []hpack.Field{{"expect", "100-continue", false}}
+
+	start := time.tick_now()
+	stalled := h2e_client_open(&cl, "POST", "/echo", false, extra = expect)
+	if testing.expect(t, stalled != nil, "opened the POST") {
+		testing.expect(t, h2e_client_until(&cl, stalled, h2e_interim, 10 * time.Second), "a head came")
+		testing.expect_value(t, stalled.interim, 100)
+		testing.expect(t, h2e_client_until(&cl, stalled, h2e_ended, 10 * time.Second), "the stalled stream ended")
+		testing.expect(t, stalled.reset && stalled.reset_code == .Cancel, "it was not reset with CANCEL")
+		testing.expect_value(t, stalled.status, 0)
+		elapsed := time.tick_since(start)
+		testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "reset after %v", elapsed)
+	}
+	hello := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
+	if hello != nil {
+		testing.expect_value(t, hello.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
 // H2_Server_Config.no_continue: a request with expect: 100-continue whose
 // handler reads its body gets no 100 (Continue) head, only its answer once
 // the client sent the body on its own.
