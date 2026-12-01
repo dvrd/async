@@ -1338,3 +1338,24 @@ resumption_quic_session_is_not_offered_once_the_server_certificate_expired :: pr
 	_, offer_err := engine_quic_client_hello_offer(hello[:], 0, &session, scope, later)
 	testing.expect_value(t, offer_err, Error(General_Error.Invalid_Input))
 }
+
+// RFC 8446 section 4.6.1: a ticket_lifetime of zero means discard the ticket,
+// and no ticket is kept past seven days (604800 seconds). A ticket over that
+// is dropped rather than capped, and a refused one leaves the session as it
+// was.
+@(test)
+session_remember_drops_tickets_of_zero_or_over_seven_days :: proc(t: ^testing.T) {
+	master: [32]u8
+	for &b, i in master {b = u8(i + 1)}
+	for c in ([]struct {
+			lifetime: u32,
+			kept:     bool,
+		}{{0, false}, {1, true}, {604800, true}, {604801, false}, {max(u32), false}}) {
+		session: Session
+		defer session_clear(&session)
+		storage: [64]u8
+		nst := resumption_test_nst(storage[:], c.lifetime, []u8{1, 2, 3, 4}, 0)
+		testing.expectf(t, session_remember(&session, master, nst, "example.com", time.now()) == c.kept, "%d", c.lifetime)
+		testing.expectf(t, session.usable == c.kept, "%d", c.lifetime)
+	}
+}
