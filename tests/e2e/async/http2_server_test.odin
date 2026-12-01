@@ -1874,6 +1874,55 @@ h2_server_tunnels_both_ways :: proc(t: ^testing.T) {
 	}
 }
 
+// An accepted tunnel is no request awaiting its answer: response_timeout and
+// body_timeout of 200 ms do not reset one that stays open and silent for a
+// second, and it still echoes afterwards.
+@(test)
+h2_server_tunnel_outlives_the_request_timeouts :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(
+		&app,
+		&r,
+		{enable_connect_protocol = true, response_timeout = 200 * time.Millisecond, body_timeout = 200 * time.Millisecond},
+	)
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		send, _, _ := http2.connection_connect_protocol(&cl.c)
+		if send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	st := h2e_client_open(&cl, "CONNECT", "/step", false, "websocket")
+	if testing.expect(t, st != nil, "/step opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "/step answered")
+		testing.expect_value(t, st.status, 200)
+		start = time.tick_now()
+		for time.tick_since(start) < time.Second && !st.reset && !st.ended {
+			h2e_client_pump(&cl)
+		}
+		testing.expect(t, !st.reset && !st.ended, "the silent tunnel was ended by a request timeout")
+		testing.expect(t, h2e_client_send(&cl, st, "hello", false), "sent hello")
+		echoed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return len(st.data) >= len("echo:hello") || h2e_ended(cl, st)
+		}
+		testing.expect(t, h2e_client_until(&cl, st, echoed), "/step echoed")
+		testing.expect_value(t, string(st.data[:]), "echo:hello")
+		testing.expect(t, h2e_client_send(&cl, st, "", true), "sent END_STREAM")
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "/step ended")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
 // An extended CONNECT whose :protocol is well formed but not websocket
 // (RFC 9298's connect-udp) is the handler's to judge, as in Go's net/http: it
 // reaches the handler with that protocol, and the handler, which does not
