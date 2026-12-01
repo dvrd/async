@@ -459,6 +459,19 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "1xx chunked", response = "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		// Trailers end a chunked body (RFC 9112 section 7.1.2); the client
 		// reads them off the wire, so the connection is clean for reuse.
+		// A HEAD answer ends at its head whatever framing it names, and an
+		// empty chunked body ends at its last chunk (RFC 9112 section 6.3):
+		// both leave the connection clean.
+		{name = "head chunked", method = .HEAD, response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", status = 200, length = 0, reusable = true},
+		{name = "empty chunked", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", status = 200, length = -1, body = "", reusable = true},
+		{name = "204 with length 0", response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", status = 204, length = 0, reusable = true},
+		// A 1xx and then the close: the final response never came.
+		{name = "1xx then close", response = "HTTP/1.1 100 Continue\r\n\r\n", close = true, error = protocol_failed(), failure = .Unexpected_EOF},
+		// Only a 101 switches protocols (RFC 9110 section 7.8): a 200 that
+		// names Upgrade is an ordinary response, read by its own framing,
+		// asked for an upgrade or not.
+		{name = "200 with Upgrade", response = "HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: h2\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nHello World\r\n0\r\n\r\n", status = 200, length = -1, body = "Hello World", reusable = true},
+		{name = "upgrade answered 200", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n12345abcd", status = 200, length = 5, body = "12345", prefetch = "abcd"},
 		// A user agent MUST unfold an obs-fold before it reads the value
 		// (RFC 9112 section 5.2): the folded Content-Length frames the body.
 		{name = "obs-fold", response = "HTTP/1.1 200 OK\r\nContent-Length:\r\n 2\r\nX: a\r\n\tb\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
