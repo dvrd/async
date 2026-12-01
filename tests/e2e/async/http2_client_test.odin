@@ -1691,3 +1691,260 @@ h2_client_shutdown_closes_promptly :: proc(t: ^testing.T) {
 	testing.expectf(t, run.pings == 0, "the client sent %d PINGs", run.pings)
 	h2c_fetch_free(f)
 }
+
+// --- a scripted peer that answers frame by frame ---
+
+H2C_Script_Mode :: enum {
+	// Stream 1: a head with END_STREAM, then RST_STREAM(NO_ERROR) while the
+	// client still uploads (RFC 9113 section 8.1). Later streams: a head with
+	// END_STREAM.
+	Answer_Then_Reset,
+	// Stream 1: a head and DATA "ok" without END_STREAM, then
+	// RST_STREAM(NO_ERROR): the response never ended.
+	Reset_Before_End,
+	// H2C_Script.interims 1xx heads, alternately 100 and 103, then a head
+	// with END_STREAM.
+	Informational,
+}
+
+H2C_Script :: struct {
+	listener:  net.TCP_Socket,
+	mode:      H2C_Script_Mode,
+	interims:  int,
+	worker:    ^thread.Thread,
+	// What the client sent: requests (HEADERS), DATA octets on stream 1,
+	// and its RST_STREAM frames with the last one's stream and code.
+	requests:  int,
+	uploaded:  int,
+	resets:    int,
+	reset_stream: u32,
+	reset_code:   u32,
+}
+
+h2c_script_send :: proc(conn: net.TCP_Socket, kind, flags: u8, stream: u32, payload: []u8) {
+	head := [9]u8 {
+		u8(len(payload) >> 16), u8(len(payload) >> 8), u8(len(payload)), kind, flags,
+		u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream),
+	}
+	_, _ = net.send_tcp(conn, head[:])
+	if len(payload) > 0 {
+		_, _ = net.send_tcp(conn, payload)
+	}
+}
+
+// A HEADERS frame with one :status field: static index 8 for 200, otherwise
+// a literal with the :status name (index 8) and three digits.
+h2c_script_status :: proc(conn: net.TCP_Socket, stream: u32, status: int, end_stream: bool) {
+	flags: u8 = 0x4 | (0x1 if end_stream else 0)
+	if status == 200 {
+		block := [1]u8{0x88}
+		h2c_script_send(conn, 1, flags, stream, block[:])
+		return
+	}
+	block := [5]u8{0x08, 3, u8('0' + status / 100), u8('0' + status / 10 % 10), u8('0' + status % 10)}
+	h2c_script_send(conn, 1, flags, stream, block[:])
+}
+
+h2c_script_serve :: proc(p: ^H2C_Script) {
+	conn, _, accepted := net.accept_tcp(p.listener)
+	if accepted != nil {
+		return
+	}
+	defer net.close(conn)
+	_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
+	h2c_script_send(conn, 4, 0, 0, nil)
+	// Wide windows: the client uploads as fast as it can.
+	wide := [4]u8{0x7f, 0xff, 0, 0}
+	h2c_script_send(conn, 8, 0, 0, wide[:])
+	input: [65536]u8
+	have := 0
+	PREFACE :: 24
+	skipped := false
+	for {
+		n, error := net.recv_tcp(conn, input[have:])
+		if error != nil || n <= 0 {
+			return
+		}
+		have += n
+		at := 0
+		if !skipped {
+			if have < PREFACE {
+				continue
+			}
+			at, skipped = PREFACE, true
+		}
+		for at + 9 <= have {
+			length := int(input[at]) << 16 | int(input[at + 1]) << 8 | int(input[at + 2])
+			if at + 9 + length > have {
+				break
+			}
+			kind, flags := input[at + 3], input[at + 4]
+			stream := (u32(input[at + 5]) & 0x7f) << 24 | u32(input[at + 6]) << 16 | u32(input[at + 7]) << 8 | u32(input[at + 8])
+			payload := input[at + 9:at + 9 + length]
+			at += 9 + length
+			switch kind {
+			case 4:
+				if flags & 1 == 0 {
+					h2c_script_send(conn, 4, 1, 0, nil)
+				}
+			case 3:
+				p.resets += 1
+				p.reset_stream = stream
+				if len(payload) == 4 {
+					p.reset_code = u32(payload[0]) << 24 | u32(payload[1]) << 16 | u32(payload[2]) << 8 | u32(payload[3])
+				}
+			case 0:
+				if stream == 1 {
+					p.uploaded += length
+				}
+			case 1:
+				p.requests += 1
+				h2c_script_answer(p, conn, stream)
+			}
+		}
+		copy(input[:], input[at:have])
+		have -= at
+	}
+}
+
+h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
+	ok := transmute([]u8)string("ok")
+	no_error := [4]u8{}
+	switch p.mode {
+	case .Answer_Then_Reset:
+		if stream != 1 {
+			h2c_script_status(conn, stream, 200, true)
+			return
+		}
+		// The head and the reset in one write.
+		frames := [?]u8 {
+			0, 0, 1, 1, 0x5, 0, 0, 0, 1, 0x88,
+			0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+		}
+		_, _ = net.send_tcp(conn, frames[:])
+	case .Reset_Before_End:
+		h2c_script_status(conn, stream, 200, false)
+		h2c_script_send(conn, 0, 0, stream, ok)
+		h2c_script_send(conn, 3, 0, stream, no_error[:])
+	case .Informational:
+		for i in 0 ..< p.interims {
+			h2c_script_status(conn, stream, 100 if i % 2 == 0 else 103, false)
+		}
+		h2c_script_status(conn, stream, 200, true)
+	}
+}
+
+H2C_Script_Run :: struct {
+	first, second: H2C_Fetch,
+	// Fetch second on the same connection once first ended.
+	again:         bool,
+}
+
+h2c_script_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Script_Run)h.user
+	if !h2c_fetch_step(h, &s.first) {
+		return false
+	}
+	return !s.again || h2c_fetch_step(h, &s.second)
+}
+
+// Runs a POST of upload (a GET when it is empty) against a scripted peer, and
+// a second GET on the same connection when again.
+h2c_script_run :: proc(
+	t: ^testing.T,
+	peer: ^H2C_Script,
+	run: ^H2C_Script_Run,
+	upload: []u8,
+	again: bool,
+	config: async.H2_Client_Config = {},
+) {
+	r: async.Runtime
+	h2c_runtime(&r)
+	listener, port := loopback_listener()
+	peer.listener = listener
+	peer.worker = thread.create_and_start_with_poly_data(peer, h2c_script_serve)
+	url := fmt.tprintf("http://127.0.0.1:%d/script", port)
+	h2c_fetch_init(&run.first, .POST if len(upload) > 0 else .GET, url)
+	run.first.upload = upload
+	run.first.content_length = i64(len(upload)) if len(upload) > 0 else -1
+	h2c_fetch_init(&run.second, .GET, url)
+	run.again = again
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, port, config, h2c_script_step, run)
+	thread.join(peer.worker)
+	thread.destroy(peer.worker)
+	net.close(listener)
+	end_runtime(t, &r)
+	free(client, runtime.heap_allocator())
+}
+
+// RFC 9113 section 8.1: a server that sent a whole response may reset the
+// stream with NO_ERROR to stop the request body it does not want. The client
+// delivers the response as a success, gives up its upload, and the connection
+// takes the next request.
+@(test)
+h2_client_takes_a_complete_response_then_reset_no_error :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 4 << 20, context.temp_allocator)
+	peer := H2C_Script{mode = .Answer_Then_Reset}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, upload, true)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == nil && f.end == .EOF, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.status, 200)
+	testing.expectf(t, f.uploaded < len(upload) && !f.finished, "the upload stopped (%d of %d octets)", f.uploaded, len(upload))
+	second := &run.second
+	testing.expectf(t, second.done && second.error == nil, "the next request: %v %v", second.end, second.failure)
+	testing.expect_value(t, second.status, 200)
+	testing.expect_value(t, peer.requests, 2)
+	h2c_fetch_free(f)
+	h2c_fetch_free(second)
+}
+
+// RST_STREAM(NO_ERROR) before the response ended is a reset like any other:
+// the exchange fails with .Peer_Reset and the code.
+@(test)
+h2_client_fails_a_response_reset_no_error_before_its_end :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 4 << 20, context.temp_allocator)
+	peer := H2C_Script{mode = .Reset_Before_End}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, upload, false)
+	f := &run.first
+	testing.expectf(t, f.done && f.end == .Peer_Reset, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.end_failure.peer_code, u32(0))
+	testing.expect(t, !f.end_failure.not_processed, "processed")
+	h2c_fetch_free(f)
+}
+
+// 1xx heads before the final one are skipped, a 103 (Early Hints) among them:
+// the exchange sees 200. One more than max_informational fails it with
+// .Capacity (Too_Many_Informational) and resets the stream with CANCEL.
+@(test)
+h2_client_skips_informational_heads_up_to_its_cap :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+
+	peer := H2C_Script{mode = .Informational, interims = 2}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, nil, false, {max_informational = 2})
+	f := &run.first
+	testing.expectf(t, f.done && f.error == nil, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.status, 200)
+	testing.expect_value(t, peer.resets, 0)
+	h2c_fetch_free(f)
+
+	over := H2C_Script{mode = .Informational, interims = 3}
+	flooded: H2C_Script_Run
+	h2c_script_run(t, &over, &flooded, nil, false, {max_informational = 2})
+	g := &flooded.first
+	testing.expectf(t, g.done && g.end == .Capacity, "the exchange: %v %v", g.end, g.failure)
+	testing.expectf(t, fmt.tprint(g.failure) == "Too_Many_Informational", "why: %v", g.failure)
+	testing.expect_value(t, g.status, 0)
+	testing.expect_value(t, over.resets, 1)
+	testing.expect_value(t, over.reset_stream, u32(1))
+	testing.expect_value(t, over.reset_code, u32(8))
+	h2c_fetch_free(g)
+}
