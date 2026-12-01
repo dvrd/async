@@ -4938,3 +4938,55 @@ h2_unsolicited_settings_ack_is_a_connection_error :: proc(t: ^testing.T) {
 		assert(connection_destroy(&c) == nil)
 	}
 }
+
+// An empty field block is a malformed request (RFC 9113 §8.3.1: no
+// pseudo-header fields), a stream error. Each one opens a new stream, so a
+// flood of them is bounded by the unproductive budget, not by any one block.
+@(test)
+h2_empty_headers_flood_spends_the_unproductive_budget :: proc(t: ^testing.T) {
+	for split in ([2]bool{false, true}) {
+		c: Connection
+		capture: Test_Receive_Capture
+		test_unproductive_server(t, &c, &capture, 3)
+		ack: Test_Receive_Wire
+		test_receive_frame(&ack, 4, FLAG_ACK, 0, nil)
+		assert(test_receive_drive(t, &c, &capture, ack.bytes[:ack.n]).error == nil)
+		ended := false
+
+		for index in 0 ..< 8 {
+			id := u32(1 + 2 * index)
+			wire: Test_Receive_Wire
+
+			if split {
+				// An empty HEADERS and an empty CONTINUATION that ends it.
+				test_receive_frame(&wire, 1, FLAG_END_STREAM, id, nil)
+				test_receive_frame(&wire, 9, FLAG_END_HEADERS, id, nil)
+			} else {
+				test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, nil)
+			}
+
+			round: Test_Receive_Capture
+			result := test_receive_drive(t, &c, &round, wire.bytes[:wire.n])
+
+			if result.error != nil {
+				testing.expectf(t, index == 3, "split %v ended after %d streams", split, index)
+				testing.expect(t, result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm)
+				code, _ := test_goaway_code(&round)
+				testing.expect_value(t, code, int(Error_Code.Enhance_Your_Calm))
+				ended = true
+				break
+			}
+
+			testing.expectf(t, test_rst_code(&round, id) == int(Error_Code.Protocol_Error), "stream %d not reset", id)
+			testing.expect_value(t, round.headers, 0)
+			// The host reaps every stream it was told was reset, so the
+			// stream table never holds the flood back.
+			test_lifecycle_pump(t, &c, &round)
+			handle, found := stream_map_find(&c._state._streams, id)
+			testing.expectf(t, found && connection_reap(&c, handle) == nil, "stream %d was not reaped", id)
+		}
+
+		testing.expectf(t, ended, "split %v: a flood of empty field blocks was never charged", split)
+		assert(connection_destroy(&c) == nil)
+	}
+}

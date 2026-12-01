@@ -874,6 +874,11 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				summary, response, error := promise_receive_validate(s, fields)
 
 				if error != nil {
+					if receive_unproductive_spend(s) {
+						result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
+						return result
+					}
+
 					block._failure = Error_Code.Protocol_Error
 					continue
 				}
@@ -920,7 +925,15 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			if error != nil {
 				// A malformed message fails its stream (RFC 9113 section
 				// 8.1.1); any other error is this side's.
+				// The block opens nothing, so it spends the unproductive
+				// budget like a reset would: a peer cannot sidestep the
+				// rapid-reset defence by sending malformed requests instead.
 				if violation_scope(error, .Stream) == .Stream {
+					if receive_unproductive_spend(s) {
+						result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
+						return result
+					}
+
 					block._failure = Error_Code.Protocol_Error
 					continue
 				}
