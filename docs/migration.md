@@ -30,6 +30,10 @@ A read on the TLS `Socket` gives up with `io.Error.No_Progress` after 16 records
 
 A TLS 1.3 record whose `legacy_record_version` is not 0x0303 failed with `.Invalid_Record_Version`: on the client and the blocking server once records were protected, and on the async server for every record but a ClientHello's in 0x0301. RFC 8446 section 5.1 says the field MUST be ignored for all purposes, so it is now ignored in every TLS 1.3 record, the ClientHello's included (it is still authenticated as part of a protected record's header). TLS 1.2 records still carry the negotiated version (RFC 5246), and one that does not fails with `.Invalid_Record_Version` as before. **Hosts check:** nothing.
 
+### `address_public_only` refuses only 3fff::/20 of the 3fxx space
+
+`address_public_only` documented 3fff::/20 (documentation, RFC 9637) as refused but refused all of 3ff0::/12, so an address such as `3fff:1000::1` or `3ffe::1` was refused too. It now refuses 3fff::/20 alone, as documented. **Hosts check:** nothing; that space is unallocated today.
+
 ### A malformed DNS answer moves to the next nameserver
 
 A nameserver whose answer to the question was malformed (a record running past the end, bytes after the last record, QR clear, a Z bit set, a CNAME that disagrees with the other family's) ended that family with `.Malformed`, so one broken resolver in `nameservers` failed every lookup. The family now asks the next nameserver, as it does after SERVFAIL (RFC 1034 section 5.3.3 step 4, and Go), and ends with `.Malformed` only when no server or round is left. An alias cycle and a chain or record count past the limits still end it at once. **Hosts check:** nothing; a lookup that one bad server failed may now succeed through the next, within the same deadline.

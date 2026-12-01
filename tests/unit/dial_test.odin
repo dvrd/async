@@ -49,6 +49,10 @@ address_public_only_refuses_internal_addresses :: proc(t: ^testing.T) {
 	testing.expect(t, allow(ip6({0x2002, 0x5db8, 0xd822, 0, 0, 0, 0, 1})))
 	testing.expect(t, allow(net.IP4_Address{198, 20, 0, 1}))
 	testing.expect(t, allow(net.IP4_Address{192, 0, 3, 1}))
+	// Next to 3fff::/20 (documentation, RFC 9637) but outside it.
+	testing.expect(t, allow(ip6({0x3fff, 0x1000, 0, 0, 0, 0, 0, 1})))
+	testing.expect(t, allow(ip6({0x3ffe, 0, 0, 0, 0, 0, 0, 1})))
+	testing.expect(t, allow(ip6({0x3ff0, 0, 0, 0, 0, 0, 0, 1})))
 
 	refused4 := []net.IP4_Address {
 		{127, 0, 0, 1},
@@ -93,6 +97,8 @@ address_public_only_refuses_internal_addresses :: proc(t: ^testing.T) {
 		ip6({0x2001, 2, 0, 0, 0, 0, 0, 1}),
 		ip6({0x2001, 0xdb8, 0, 0, 0, 0, 0, 1}),
 		ip6({0x3fff, 0x0abc, 0, 0, 0, 0, 0, 1}),
+		ip6({0x3fff, 0x0fff, 0xffff, 0, 0, 0, 0, 1}),
+		ip6({0x3fff, 0, 0, 0, 0, 0, 0, 0}),
 		ip6({0x5f00, 1, 0, 0, 0, 0, 0, 1}),
 		ip6({0xfec0, 0, 0, 0, 0, 0, 0, 1}),
 	}

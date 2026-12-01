@@ -708,7 +708,10 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 			return true
 		case w[0] == 0x2002:
 			return ip4_refused(embedded(w[1], w[2]))
-		case w[0] & 0xfff0 == 0x3ff0 || w[0] == 0x5f00:
+		case w[0] == 0x3fff && w[1] & 0xf000 == 0:
+			// 3fff::/20, documentation (RFC 9637).
+			return true
+		case w[0] == 0x5f00:
 			return true
 		case w[0] & 0xfe00 == 0xfc00 || w[0] & 0xff80 == 0xfe80 || w[0] & 0xff00 == 0xff00:
 			// fc00::/7; fe80::/10 and fec0::/10; ff00::/8.
