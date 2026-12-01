@@ -173,3 +173,69 @@ url_is_websocket_names_ws_and_wss :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !url_is_websocket({}))
 }
+
+// url_parse refuses what would let a URL smuggle bytes into the request line
+// or Host (RFC 3986 sections 3.2 and 3.5, RFC 9110 section 4.2.4: no userinfo,
+// no fragment), a malformed percent escape, a port out of range or not decimal,
+// and an IPv6 address outside brackets.
+@(test)
+url_parse_refuses_malformed_urls :: proc(t: ^testing.T) {
+	for src in ([]string {
+			"http://h/a\r\nX: y",
+			"http://h/a\nb",
+			"http://h/a\rb",
+			"http://h/a b",
+			"http://h/a\tb",
+			"http://h/a\x00b",
+			"http://h/a\x7fb",
+			"http://h/a\x80b",
+			"http://h\r\n/",
+			"http://h /",
+			"http://user@h/",
+			"http://user:pass@h/",
+			"http://h/a#frag",
+			"http://h#frag",
+			"http://h/a%",
+			"http://h/a%2",
+			"http://h/a%zz",
+			"http://h/a%g0",
+			"http://h:65536/",
+			"http://h:99999999999999999999/",
+			"http://h:8o/",
+			"http://h:80a/",
+			"http://h:+80/",
+			"http://h:-1/",
+			"http://h:80:80/",
+			"http://::1/",
+			"http://::1:8080/",
+			"http://[::1/",
+			"http://[::1]8080/",
+			"http://[::1]:80a/",
+			"http://[nothost]/",
+			"http://h\\x/",
+			"http://h/a\\b",
+		}) {
+		_, error := url_parse(src)
+		testing.expectf(t, error == .Invalid_URL, "%q: %v", src, error)
+	}
+
+	url, error := url_parse("http://[::1]:8080/p")
+	testing.expect(t, error == nil && url.host == "::1" && url.port == 8080 && url.target == "/p")
+	url, error = url_parse("http://h:65535/")
+	testing.expect(t, error == nil && url.host == "h" && url.port == 65535 && url.target == "/")
+	url, error = url_parse("http://h/a%2Fb?q=%41")
+	testing.expect(t, error == nil && url.target == "/a%2Fb?q=%41")
+	url, error = url_parse("http://h:1/")
+	testing.expect(t, error == nil && url.port == 1)
+}
+
+// A HEAD response carries no body, and only HEAD is HEAD: methods are
+// case-sensitive (RFC 9110 section 9.1), so "head" and "Head" are other
+// methods whose responses keep theirs.
+@(test)
+response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
+	testing.expect(t, !response_body_allowed(200, "HEAD"))
+	for method in ([]string{"head", "Head", "GET", "get", "PURGE", ""}) {
+		testing.expectf(t, response_body_allowed(200, method), "%q", method)
+	}
+}
