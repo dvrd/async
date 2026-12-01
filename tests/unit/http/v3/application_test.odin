@@ -2331,6 +2331,97 @@ h3_request_authority_comes_from_host_without_authority :: proc(t: ^testing.T) {
 	}
 }
 
+// A request whose trailer section is malformed (RFC 9114 section 4.1.2) or
+// over the trailer bounds fails its own stream with H3_MESSAGE_ERROR: it is
+// never dispatched, and the connection lives on. A valid trailer reaches the
+// request.
+@(test)
+h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
+	many: [33]Field
+	names: [33]string
+
+	for i in 0 ..< len(many) {
+		names[i] = fmt.aprintf("x-t%d", i)
+		many[i] = {names[i], "v", false}
+	}
+
+	defer for name in names {
+		delete(name)
+	}
+
+	long := strings.repeat("a", 2100)
+	defer delete(long)
+	Case :: struct {
+		label:    string,
+		trailers: []Field,
+		valid:    bool,
+	}
+
+	for sample in ([]Case {
+			{"valid", {{"x-checksum", "abc", false}}, true},
+			{"DEL in value", {{"x-checksum", "abc\x7fxyz", false}}, false},
+			{"empty name", {{"", "abc", false}}, false},
+			{"uppercase name", {{"KEY1", "abc", false}}, false},
+			{"pseudo-header", {{":path", "/", false}}, false},
+			{"content-length", {{"content-length", "1", false}}, false},
+			{"host", {{"host", "example.org", false}}, false},
+			{"33 fields", many[:], false},
+			{"over 4096 octets", {{"x-a", long, false}, {"x-b", long, false}}, false},
+		}) {
+		s := new(Live)
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		peer: Qpack_Transport
+		peer_enc: Encoder
+		peer_dec: Decoder
+		assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+		head := []Field {
+			{":method", "POST", false},
+			{":scheme", "https", false},
+			{":authority", "example.org", false},
+			{":path", "/upload", false},
+		}
+		block: [8192]u8
+		n, encoded := block_encode(&peer_enc, 0, block[:], head)
+		assert(encoded == nil)
+		slot := live_in_stream(s, 0)
+		assert(live_slot_buffer(s, slot))
+		at, framed := frame_encode(slot.buf, FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+		written, data_error := frame_encode(slot.buf[at:], FRAME_DATA, []u8{'a'})
+		assert(data_error == nil)
+		at += written
+		// Encoded without the sender's own check, which refuses these
+		// trailers before they are sent.
+		n, encoded = block_encode(&peer_enc, 0, block[:], sample.trailers)
+		testing.expectf(t, encoded == nil, "%s: encoded %v", sample.label, encoded)
+		written, framed = frame_encode(slot.buf[at:], FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+		at += written
+		slot.contig = at
+		slot.fin = true
+		live_request_frames(s, slot)
+		testing.expectf(t, !s.dead, "%s: closed for %q", sample.label, s.reason)
+		testing.expectf(t, slot.dispatched == sample.valid, "%s: dispatched %v", sample.label, slot.dispatched)
+		testing.expectf(t, slot.discard == !sample.valid, "%s: discarded %v", sample.label, slot.discard)
+
+		if sample.valid {
+			testing.expect_value(t, len(slot.request.trailers), 1)
+			testing.expect_value(t, string(slot.request.body), "a")
+
+			if len(slot.request.trailers) == 1 {
+				testing.expect_value(t, slot.request.trailers[0].name, "x-checksum")
+				testing.expect_value(t, slot.request.trailers[0].value, "abc")
+			}
+		}
+
+		live_release(s, slot)
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&peer)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
 // A request stream that ends inside a frame is H3_FRAME_ERROR (RFC 9114
 // section 7.1), not an internal error.
 @(test)
