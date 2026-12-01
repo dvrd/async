@@ -478,3 +478,25 @@ h3_live_step_takes_would_block_as_an_idle_receive :: proc(t: ^testing.T) {
 	testing.expect(t, !receive_idle(nil))
 	testing.expect(t, !receive_idle(net.UDP_Recv_Error.Invalid_Argument))
 }
+
+// The Endpoint helper decodes each frame whole from STREAM_CAP octets: a
+// frame that cannot fit fails instead of waiting for input forever. A push
+// stream from a client is H3_STREAM_CREATION_ERROR.
+@(test)
+h3_endpoint_rejects_frames_over_its_buffer_and_client_push :: proc(t: ^testing.T) {
+	ep := new(Endpoint)
+	defer free(ep)
+	ep.role = .Server
+	ep.limits = DEFAULT_LIMITS
+	slot := drive_slot(ep, 0, true)
+	length := STREAM_CAP + 44
+	slot.n = copy(slot.raw[:], []u8{0x01, 0x40 | u8(length >> 8), u8(length)})
+	slot.n = STREAM_CAP
+	inbound := decode_one(ep, 0, nil, nil, nil, nil, nil, .Request)
+	testing.expectf(t, inbound.error == .Limit_Exceeded && inbound.scope == .Connection, "got %v", inbound.error)
+
+	push := drive_slot(ep, 2, true)
+	push.n = copy(push.raw[:], []u8{u8(STREAM_PUSH), 0x00})
+	inbound = decode_one(ep, 2, nil, nil, nil, nil, nil, .Request)
+	testing.expect(t, inbound.error == Error_Code.H3_Stream_Creation_Error && inbound.scope == .Connection)
+}

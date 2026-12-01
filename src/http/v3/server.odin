@@ -3784,6 +3784,13 @@ decode_one :: proc(
 				return {error = accept, scope = accept_scope}
 			}
 
+			// Only a server pushes: a push stream from a client is
+			// H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2.2).
+			if class == .Push && ep.role == .Server {
+				refused, refused_scope := connection_error(.H3_Stream_Creation_Error)
+				return {error = refused, scope = refused_scope}
+			}
+
 			slot.recv.class = class
 			slot.parsed += consumed
 			slot.opened = true
@@ -3842,6 +3849,15 @@ decode_frame :: proc(
 ) -> Inbound {
 	rest := slot.raw[slot.parsed:slot.n]
 	frame, consumed, error, scope := frame_decode(rest, ep.limits.max_frame_payload)
+	// Each frame is decoded whole from a buffer of STREAM_CAP octets: one
+	// that cannot fit it would wait for input forever, so it fails at once.
+	if error == .Need_Input {
+		if _, length, header, header_error := normal_frame_header(rest); header_error == nil {
+			if length > u64(STREAM_CAP - header) {
+				return {error = .Limit_Exceeded, scope = .Connection}
+			}
+		}
+	}
 	if error != nil {
 		return {error = error, scope = scope}
 	}
