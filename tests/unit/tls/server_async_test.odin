@@ -1738,3 +1738,127 @@ server_async_answers_an_oversized_inner_plaintext_with_record_overflow :: proc(t
 	testing.expect_value(t, kind, .Alert)
 	testing.expect_value(t, string(body), "\x02\x16")
 }
+
+// RFC 8446 section 6: a client's alert during the handshake fails it with that
+// alert, and is not answered with one of the server's.
+@(test)
+server_async_a_peer_alert_during_the_handshake_is_not_answered :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for mode in 0 ..< 2 {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		if mode == 1 {
+			// Inside a ClientHello split over two records.
+			storage: [1024]u8
+			hello, _ := flight_test_hello(storage[:])
+			tcp_test_plain(&stream, .Handshake, hello[:20])
+		}
+		tcp_test_plain(&stream, .Alert, []u8{2, 40})
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		engine_server_async_handshake(&s, &op)
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, 1)
+		testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+		testing.expect_value(t, engine_server_async_failure(&s), Error(Protocol_Error.Handshake_Failure))
+		testing.expect_value(t, len(stream.output), 0)
+		tcp_test_clean(t, &s, &a)
+		tcp_test_close(t, &s, &stream, &a)
+		testing.expect_value(t, len(stream.output), 0)
+	}
+}
+
+// RFC 8446 section 6.1: user_canceled after the handshake is ignored, but
+// counts toward the records without data a connection takes in a row.
+@(test)
+server_async_ignores_user_canceled_up_to_the_record_limit :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_record(&stream, &peer, .Alert, []u8{1, 90})
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{'h', 'i'})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "hi")
+
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	for _ in 0 ..< MAX_NON_APPLICATION_RECORDS {
+		tcp_test_record(&stream, &peer, .Alert, []u8{1, 90})
+	}
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	tcp_test_record(&stream, &peer, .Alert, []u8{1, 90})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 2)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+	testing.expect_value(t, engine_server_async_failure(&s), Error(General_Error.Limit_Exceeded))
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// RFC 8446 section 6.1: the peer's close_notify closes only its direction.
+// The server still writes, and its own close sends its close_notify.
+@(test)
+server_async_writes_after_the_peer_closes :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_record(&stream, &peer, .Alert, []u8{1, 0})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Peer_Closed))
+
+	at := len(stream.output)
+	w: TCP_Test_Result
+	wop := tcp_test_op(&w)
+	testing.expect_value(t, net.async_write(server_async_connection(&s), &wop, []u8{'o', 'k'}), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, w.calls, 1)
+	testing.expect_value(t, w.error, nil)
+	testing.expect_value(t, w.count, 2)
+	tcp_test_close(t, &s, &stream, &a)
+	plain: [64]u8
+	kinds := [2]TLS_Content_Type{.Application_Data, .Alert}
+	bodies := [2]string{"ok", "\x01\x00"}
+	for i in 0 ..< 2 {
+		if !testing.expectf(t, len(stream.output) > at + 5, "record %d missing", i) {
+			return
+		}
+		n := 5 + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
+		kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:at + n])
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, kind, kinds[i])
+		testing.expect_value(t, string(body), bodies[i])
+		at += n
+	}
+	testing.expect_value(t, len(stream.output), at)
+}

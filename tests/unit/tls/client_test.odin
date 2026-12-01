@@ -1206,3 +1206,42 @@ blocking_read_counts_key_updates_as_non_advancing_records :: proc(t: ^testing.T)
 		testing.expectf(t, err == Error(io.Error.No_Progress) && received == 0, "upstream=%v: %v %v", upstream, received, err)
 	}
 }
+
+// RFC 8446 section 6.1: the server's close_notify closes only its direction.
+// The client still writes, and its own close sends its close_notify.
+@(test)
+async_writes_after_the_peer_closes :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	peer_send, peer_receive := write_split_peer()
+	tcp_test_record(stream, &peer_send, .Alert, []u8{1, 0})
+	write_split_read(t, c, stream, "", net.Connection_Error.Peer_Closed)
+
+	written: TCP_Test_Result
+	writing := tcp_test_op(&written)
+	testing.expect_value(t, net.async_write(async_connection(c), &writing, transmute([]u8)string("ok")), nil)
+	tcp_test_run(stream)
+	testing.expect_value(t, written.calls, 1)
+	testing.expect_value(t, written.error, nil)
+	testing.expect_value(t, written.count, 2)
+	write_split_close(t, c, stream)
+	plain: [64]u8
+	kinds := [2]TLS_Content_Type{.Application_Data, .Alert}
+	bodies := [2]string{"ok", "\x01\x00"}
+	at := 0
+	for i in 0 ..< 2 {
+		if !testing.expectf(t, len(stream.output) > at + RECORD_HEADER_SIZE, "record %d missing", i) {
+			return
+		}
+		n := RECORD_HEADER_SIZE + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
+		kind, body, e := engine_record_open(&peer_receive, plain[:], stream.output[at:at + n])
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, kind, kinds[i])
+		testing.expect_value(t, string(body), bodies[i])
+		at += n
+	}
+	testing.expect_value(t, len(stream.output), at)
+}
