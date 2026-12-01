@@ -2746,6 +2746,39 @@ h2_server_body_timeout_holds_after_a_100_continue :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// A handler that answers 1 MiB before reading a POST whose body is still
+// arriving (RFC 9113 section 8.1): the RST_STREAM(NO_ERROR) that stops the
+// upload waits until the whole response left, so the client gets every
+// octet and the END_STREAM, never a reset that cuts the response.
+@(test)
+h2_server_defers_its_no_error_reset_behind_a_large_early_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	st := h2e_client_open(&cl, "POST", "/big", false, content_length = "100000")
+	if testing.expect(t, st != nil, "opened the POST") {
+		testing.expect(t, h2e_client_send(&cl, st, "the first part of the body", false), "sent part of the body")
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended, 20 * time.Second), "the response ended")
+		testing.expect_value(t, st.status, 200)
+		testing.expectf(t, len(st.data) == H2E_BIG && st.data_end, "%d of %d octets, END_STREAM %v", len(st.data), H2E_BIG, st.data_end)
+		// The reset may follow the end: give it the time to arrive.
+		start := time.tick_now()
+		for !st.reset && time.tick_since(start) < 2 * time.Second {
+			h2e_client_pump(&cl)
+		}
+		testing.expect(t, st.reset && st.reset_code == .No_Error, "the upload was not stopped with NO_ERROR")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
 // H2_Server_Config.no_continue: a request with expect: 100-continue whose
 // handler reads its body gets no 100 (Continue) head, only its answer once
 // the client sent the body on its own.
