@@ -2109,3 +2109,39 @@ h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.
 		testing.expect_value(t, connection_destroy(&c), nil)
 	}
 }
+
+// A connection error after this side's graceful GOAWAY still sends a GOAWAY
+// with the error's code (RFC 9113 sections 5.4.1 and 6.8: GOAWAY may be sent
+// again when circumstances change), with a last stream identifier no higher
+// than the first one's.
+@(test)
+h2_connection_error_after_a_graceful_goaway_sends_a_second_goaway :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	test_unproductive_server(t, &c, &capture, 0)
+	defer connection_destroy(&c)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil && capture.headers == 1)
+
+	assert(connection_shutdown_begin(&c, barrier = false) == nil)
+	graceful: Test_Receive_Capture
+	test_lifecycle_pump(t, &c, &graceful, false)
+	code, first := test_goaway_code(&graceful)
+	testing.expect_value(t, code, int(Error_Code.No_Error))
+	testing.expect_value(t, first, u32(1))
+
+	// A PING on a stream is a connection error of type PROTOCOL_ERROR.
+	bad: Test_Receive_Wire
+	test_receive_frame(&bad, 6, 0, 1, []u8{1, 2, 3, 4, 5, 6, 7, 8})
+	failed: Test_Receive_Capture
+	result := test_receive_drive(t, &c, &failed, bad.bytes[:bad.n])
+	testing.expect(t, result.scope == .Connection && result.error == Error_Code.Protocol_Error)
+	last: u32
+	code, last = test_goaway_code(&failed)
+	testing.expectf(t, code == int(Error_Code.Protocol_Error), "second GOAWAY code %d", code)
+	testing.expectf(t, last <= first, "second GOAWAY names %d after %d", last, first)
+}
