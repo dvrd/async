@@ -4809,3 +4809,52 @@ h2_faulty_frames_on_a_refused_stream_are_not_reset_again :: proc(t: ^testing.T) 
 	testing.expect_value(t, capture.terminals, 0)
 	_ = connection_destroy(&c)
 }
+
+// RFC 9113 §6.10 leaves the number of CONTINUATION frames open; a peer that
+// never sets END_HEADERS (CVE-2024-27316) is cut off once a block has used
+// continuation_frames of them, with ENHANCE_YOUR_CALM in a GOAWAY.
+@(test)
+h2_continuation_flood_past_the_limit_ends_the_connection :: proc(t: ^testing.T) {
+	config := test_receive_config(.Server)
+	limits, _ := config.limits.?
+	testing.expect_value(t, limits.continuation_frames, 32)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+
+	for flood in ([2]bool{false, true}) {
+		c: Connection
+		assert(connection_init(&c, config, {header_sections = 1}, rt.heap_allocator()) == nil)
+		capture: Test_Receive_Capture
+		wire: Test_Receive_Wire
+		test_receive_preface(&wire, .Server)
+		test_receive_frame(&wire, 1, FLAG_END_STREAM, 1, block[:2])
+
+		if flood {
+			for _ in 0 ..< limits.continuation_frames + 1 {
+				test_receive_frame(&wire, 9, 0, 1, nil)
+			}
+		} else {
+			// The last frame the limit allows carries the rest of the block.
+			for _ in 0 ..< limits.continuation_frames - 1 {
+				test_receive_frame(&wire, 9, 0, 1, nil)
+			}
+
+			test_receive_frame(&wire, 9, FLAG_END_HEADERS, 1, block[2:n])
+		}
+
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		code, _ := test_goaway_code(&capture)
+
+		if flood {
+			testing.expect(t, result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm)
+			testing.expect(t, capture.terminals == 1 && capture.headers == 0)
+			testing.expect_value(t, code, int(Error_Code.Enhance_Your_Calm))
+		} else {
+			testing.expect_value(t, result.error, nil)
+			testing.expect(t, capture.terminals == 0 && capture.headers == 1)
+			testing.expect_value(t, code, -1)
+		}
+
+		assert(connection_destroy(&c) == nil)
+	}
+}

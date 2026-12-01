@@ -993,3 +993,70 @@ h2_release_gate :: proc(t: ^testing.T) {
 	testing.expect(t, peer != .Pass)
 	testing.expect(t, unsupported != .Pass)
 }
+
+// RFC 9113 §6.10: a field block continues in CONTINUATION frames on its own
+// stream and nothing else may interleave. Each CONTINUATION also counts
+// against continuation_frames, so a block that never ends (empty frames
+// without END_HEADERS, CVE-2024-27316) is cut off with ENHANCE_YOUR_CALM.
+@(test)
+h2_continuation_gate_counts_frames_up_to_the_limit :: proc(t: ^testing.T) {
+	LIMIT :: 32
+	block := Continuation_State {
+		_active             = true,
+		_input              = {wire_stream_id = 1},
+		_continuation_limit = LIMIT,
+	}
+	more := Frame_Header {
+		kind      = .Continuation,
+		stream_id = 1,
+	}
+
+	for index in 0 ..< LIMIT {
+		error, _ := continuation_frame_gate(&block, more)
+		testing.expectf(t, error == nil, "CONTINUATION %d rejected: %v", index + 1, error)
+	}
+
+	testing.expect_value(t, block._continuation_frames, u32(LIMIT))
+	error, scope := continuation_frame_gate(&block, more)
+	testing.expect_value(t, error, Error(Error_Code.Enhance_Your_Calm))
+	testing.expect_value(t, scope, Error_Scope.Connection)
+	testing.expect_value(t, block._continuation_frames, u32(LIMIT))
+
+	// Interleaving inside an open block, a CONTINUATION after a finished one,
+	// or one with no block open: PROTOCOL_ERROR on the connection.
+	open := Continuation_State {
+		_active             = true,
+		_input              = {wire_stream_id = 1},
+		_continuation_limit = LIMIT,
+	}
+	other_stream := more
+	other_stream.stream_id = 3
+	ping := Frame_Header {
+		kind = .Ping,
+	}
+	ready := open
+	ready._ready = true
+	idle := Continuation_State{}
+	cases := [?]struct {
+		block:  ^Continuation_State,
+		header: Frame_Header,
+	}{{&open, other_stream}, {&open, ping}, {&ready, more}, {&idle, more}}
+
+	for c, index in cases {
+		error, scope = continuation_frame_gate(c.block, c.header)
+		testing.expectf(
+			t,
+			error == Error_Code.Protocol_Error && scope == .Connection,
+			"case %d: %v %v",
+			index,
+			error,
+			scope,
+		)
+	}
+
+	testing.expect_value(t, open._continuation_frames, 0)
+
+	// Outside a block, every other frame passes.
+	error, _ = continuation_frame_gate(&idle, ping)
+	testing.expect_value(t, error, nil)
+}
