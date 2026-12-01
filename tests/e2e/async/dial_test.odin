@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:net"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
 
@@ -77,6 +78,72 @@ resolve_applies_policy :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, addresses[0], net.Endpoint{net.IP4_Loopback, 8443})
+
+	end_runtime(t, &r)
+}
+
+// A nameserver that answers the A question among the next two and leaves the
+// AAAA one unanswered.
+resolve_fake_answers_a_only :: proc(socket: net.UDP_Socket) {
+	for _ in 0 ..< 2 {
+		packet: [512]u8
+		n, from, error := net.recv_udp(socket, packet[:])
+		if error != nil || n < 17 {
+			return
+		}
+		at := 12
+		for at < n && packet[at] != 0 {
+			at += int(packet[at]) + 1
+		}
+		if at + 5 > n || int(packet[at + 1]) << 8 | int(packet[at + 2]) != 1 {
+			continue
+		}
+		size := at + 5
+		packet[2], packet[3], packet[7] = 0x81, 0x80, 1
+		answer := [16]u8{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 42}
+		copy(packet[size:], answer[:])
+		_, _ = net.send_udp(socket, packet[:size + 16], from)
+	}
+}
+
+// A dial asks A and AAAA at once by default. With A answered and AAAA silent,
+// the lookup returns A once Dial_Config.dns_resolution_delay has passed, not
+// after AAAA's attempt timeout. A negative delay is invalid.
+@(test)
+resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	new_runtime(&r)
+	nameserver, bound := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(bound == nil)
+	defer net.close(nameserver)
+	assert(net.set_option(nameserver, .Receive_Timeout, 5 * time.Second) == nil)
+	endpoint, named := net.bound_endpoint(nameserver)
+	assert(named == nil)
+	servers := []net.Endpoint{endpoint}
+	worker := thread.create_and_start_with_poly_data(nameserver, resolve_fake_answers_a_only)
+
+	config := async.Dial_Config {
+		host                 = "both.test",
+		port                 = 443,
+		nameservers          = servers,
+		dns_rounds           = 1,
+		dns_attempt_timeout  = 3 * time.Second,
+		dns_resolution_delay = 200 * time.Millisecond,
+	}
+	began := time.tick_now()
+	addresses, count, error := resolve_once(&r, config)
+	took := time.tick_since(began)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, addresses[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
+	testing.expectf(t, took >= 200 * time.Millisecond && took < 2 * time.Second, "resolved in %v", took)
+
+	config.dns_resolution_delay = -1
+	_, _, error = resolve_once(&r, config)
+	testing.expect_value(t, error, async.Error(async.General_Error.Invalid_Config))
 
 	end_runtime(t, &r)
 }

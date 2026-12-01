@@ -23,20 +23,25 @@ dns_test_init :: proc(s: ^DNS_Test_State) {
 	}
 
 	s.q._ids = s.ids[:]
-	s.q._type = 1
 	s.q._port = 443
-	s.q._aliases = 1
-	s.q._question_aliases = 1
+	s.q._lane_count = 1
+	s.q._alias_count = 1
+	s.q._lanes[0] = {
+		_type             = 1,
+		_id               = s.ids[0],
+		_aliases          = 1,
+		_question_aliases = 1,
+	}
 	assert(dns_host("test.invalid", &s.aliases[0]))
-	dns_encode(&s.q)
+	dns_encode(&s.q, 0)
 }
 
 dns_test_response :: proc(s: ^DNS_Test_State, answers: int) -> int {
-	copy(s.rx[:], s.tx[:s.q._tx_count])
+	copy(s.rx[:], s.tx[:s.q._lanes[0]._tx_count])
 	dns_put16(s.rx[:], 2, 0x8180)
 	dns_put16(s.rx[:], 6, answers)
 
-	return s.q._tx_count
+	return s.q._lanes[0]._tx_count
 }
 
 dns_test_address :: proc(p: []u8, at: int, owner: int = 12) -> int {
@@ -78,14 +83,14 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 	dns_test_init(&s)
 	n := dns_test_response(&s, 1)
 	n = dns_test_address(s.rx[:], n)
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Success)
 	testing.expect_value(t, s.q._count, 1)
 
 	for cut in 2 ..< n {
 		dns_test_init(&s)
 		n = dns_test_response(&s, 1)
 		n = dns_test_address(s.rx[:], n)
-		testing.expect_value(t, dns_decode(&s.q, s.rx[:cut]), .Malformed)
+		testing.expect_value(t, dns_decode(&s.q, s.rx[:cut], 0), .Malformed)
 	}
 
 	for mode in 0 ..< 7 {
@@ -102,7 +107,7 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 			s.rx[13] = 'x'
 			expected = .Ignore
 		case 2:
-			s.rx[s.q._tx_count - 1] = 2
+			s.rx[s.q._lanes[0]._tx_count - 1] = 2
 			expected = .Ignore
 		case 3:
 			dns_put16(s.rx[:], 2, 0x8380)
@@ -110,13 +115,13 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 		case 4:
 			dns_put16(s.rx[:], 2, 0x8980)
 		case 5:
-			s.rx[s.q._tx_count + 1] = 0xff
+			s.rx[s.q._lanes[0]._tx_count + 1] = 0xff
 		case 6:
 			dns_put16(s.rx[:], 6, 65)
 			expected = .Limit
 		}
 
-		testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), expected)
+		testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), expected)
 	}
 
 	// An additional-section address cannot satisfy the question.
@@ -124,13 +129,13 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 	n = dns_test_response(&s, 0)
 	dns_put16(s.rx[:], 10, 1)
 	n = dns_test_address(s.rx[:], n)
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .No_Data)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .No_Data)
 	// A valid answer with an unrelated root owner also cannot satisfy it.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 1)
 	s.rx[4] = 0 // header byte is a valid root name
 	n = dns_test_address(s.rx[:], n, 4)
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .No_Data)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .No_Data)
 }
 
 @(test)
@@ -140,8 +145,8 @@ dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.
 	n := dns_test_response(&s, 2)
 	at, target := dns_test_alias(s.rx[:], n, "alias")
 	n = dns_test_address(s.rx[:], at, target)
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
-	testing.expect_value(t, s.q._aliases, 2)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Success)
+	testing.expect_value(t, s.q._lanes[0]._aliases, 2)
 	// A CNAME to the original question is a cycle.
 	dns_test_init(&s)
 	n = dns_test_response(&s, 1)
@@ -153,23 +158,23 @@ dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.
 	s.rx[n + 12] = 0xc0
 	s.rx[n + 13] = 12
 	n += 14
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Alias_Cycle)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Alias_Cycle)
 	dns_test_init(&s)
 	n = dns_test_response(&s, 2)
 	at, _ = dns_test_alias(s.rx[:], n, "alias")
 	n = dns_test_address(s.rx[:], at)
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Malformed)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Malformed)
 	dns_test_init(&s)
 	n = dns_test_response(&s, 1)
 	n, _ = dns_test_alias(s.rx[:], n, "alias")
 	s.q._work.aliases = s.aliases[:1]
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Limit)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Limit)
 	dns_test_init(&s)
 	n = dns_test_response(&s, 2)
 	n = dns_test_address(s.rx[:], n)
 	n = dns_test_address(s.rx[:], n)
 	s.q._work.results = s.results[:1]
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Limit)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Limit)
 }
 
 @(test)
@@ -214,12 +219,12 @@ dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
 	copy(s.rx[at + 1:at + 6], transmute([]u8)string("alias"))
 	s.rx[at + 6] = 0
 	n, _ := dns_test_alias(s.rx[:], at + 21, "alias")
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Success)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Success)
 	dns_test_init(&s)
 	at = dns_test_response(&s, 2)
 	end, _ = dns_test_alias(s.rx[:], at, "first")
 	n, _ = dns_test_alias(s.rx[:], end, "second")
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n]), .Malformed)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Malformed)
 	// The joined text must not erase DNS label boundaries.
 	dns_test_init(&s)
 	at = dns_test_response(&s, 0)
@@ -228,7 +233,7 @@ dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
 	s.rx[25] = 0
 	dns_put16(s.rx[:], 26, 1)
 	dns_put16(s.rx[:], 28, 1)
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:30]), .Malformed)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:30], 0), .Malformed)
 	p: [300]u8
 	p[256] = 1
 	p[257] = 'a'
@@ -265,14 +270,14 @@ dns_cname_conflicts_with_either_address_family :: proc(t: ^testing.T) {
 		for mode in 0 ..< 3 {
 			s: DNS_Test_State
 			dns_test_init(&s)
-			s.q._type = requested
-			dns_encode(&s.q)
+			s.q._lanes[0]._type = requested
+			dns_encode(&s.q, 0)
 			opposite := 28 if requested == 1 else 1
 			at := dns_test_response(&s, 1 if mode == 2 else 3)
 
 			if mode == 2 {
 				end := dns_test_typed_address(s.rx[:], at, opposite, 16 if opposite == 28 else 4, 12)
-				testing.expect_value(t, dns_decode(&s.q, s.rx[:end]), .No_Data)
+				testing.expect_value(t, dns_decode(&s.q, s.rx[:end], 0), .No_Data)
 				continue
 			}
 
@@ -285,7 +290,7 @@ dns_cname_conflicts_with_either_address_family :: proc(t: ^testing.T) {
 
 			next = dns_test_typed_address(s.rx[:], next, opposite, size, 12)
 			next = dns_test_typed_address(s.rx[:], next, requested, 4 if requested == 1 else 16, target)
-			testing.expect_value(t, dns_decode(&s.q, s.rx[:next]), .Malformed)
+			testing.expect_value(t, dns_decode(&s.q, s.rx[:next], 0), .Malformed)
 		}
 	}
 }
@@ -382,22 +387,22 @@ dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
 	s: DNS_Test_State
 	dns_test_init(&s)
 	header := [12]u8{}
-	header[0], header[1] = u8(s.q._id >> 8), u8(s.q._id)
+	header[0], header[1] = u8(s.q._lanes[0]._id >> 8), u8(s.q._lanes[0]._id)
 
 	// SERVFAIL and REFUSED without a question section.
 	for rcode in ([]u8{2, 5}) {
 		header[2], header[3] = 0x81, 0x80 | rcode
-		testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Retry)
+		testing.expect_value(t, dns_decode(&s.q, header[:], 0), DNS_Status.Retry)
 	}
 
 	// Any other header-only answer, or one for another query, is not accepted.
 	header[3] = 0x80
-	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Malformed)
+	testing.expect_value(t, dns_decode(&s.q, header[:], 0), DNS_Status.Malformed)
 	header[3] = 0x83
-	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Malformed)
+	testing.expect_value(t, dns_decode(&s.q, header[:], 0), DNS_Status.Malformed)
 	header[3] = 0x82
 	header[1] ~= 1
-	testing.expect_value(t, dns_decode(&s.q, header[:]), DNS_Status.Ignore)
+	testing.expect_value(t, dns_decode(&s.q, header[:], 0), DNS_Status.Ignore)
 }
 
 // A refusal without the question moves on whatever follows its header: an
@@ -410,27 +415,127 @@ dns_refusal_with_records_but_no_question_moves_to_the_next_server :: proc(t: ^te
 	// Header with ARCOUNT 1, then an OPT pseudo-record: root name, type 41,
 	// class 1232 (payload size), TTL 0, RDLENGTH 0.
 	reply := [23]u8{}
-	reply[0], reply[1] = u8(s.q._id >> 8), u8(s.q._id)
+	reply[0], reply[1] = u8(s.q._lanes[0]._id >> 8), u8(s.q._lanes[0]._id)
 	reply[11] = 1
 	reply[13], reply[14], reply[15], reply[16] = 0, 41, 0x04, 0xd0
 
 	for rcode in ([]u8{2, 5}) {
 		reply[2], reply[3] = 0x81, 0x80 | rcode
-		testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Retry)
+		testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Retry)
 		reply[5] = 2
-		testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Retry)
+		testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Retry)
 		reply[5] = 0
 	}
 
 	// The same reply as a success or another error is malformed, and one that
 	// is not a response, or not for this query, is not accepted.
 	reply[3] = 0x80
-	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Malformed)
+	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Malformed)
 	reply[3] = 0x84
-	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Malformed)
+	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Malformed)
 	reply[2], reply[3] = 0x01, 0x82
-	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Malformed)
+	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Malformed)
 	reply[2] = 0x81
 	reply[1] ~= 1
-	testing.expect_value(t, dns_decode(&s.q, reply[:]), DNS_Status.Ignore)
+	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Ignore)
+}
+
+// Both families follow one CNAME chain in the workspace: the second family to
+// meet a link reads it from there, and a different link is malformed for that
+// family alone.
+@(test)
+dns_families_share_one_alias_chain :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 2)
+	at, target := dns_test_alias(s.rx[:], n, "alias")
+	n = dns_test_address(s.rx[:], at, target)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._alias_count, 2)
+
+	for link in ([]string{"alias", "other"}) {
+		s.q._lane_count = 2
+		s.q._lanes[1] = {
+			_type             = 28,
+			_id               = s.ids[1],
+			_aliases          = 1,
+			_question_aliases = 1,
+		}
+		dns_encode(&s.q, 1)
+		copy(s.rx[:], s.tx[:s.q._lanes[1]._tx_count])
+		dns_put16(s.rx[:], 2, 0x8180)
+		dns_put16(s.rx[:], 6, 2)
+		at, target = dns_test_alias(s.rx[:], s.q._lanes[1]._tx_count, link)
+		n = dns_test_typed_address(s.rx[:], at, 28, 16, target)
+		count := s.q._count
+
+		if link == "alias" {
+			testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 1), DNS_Status.Success)
+			testing.expect_value(t, s.q._lanes[1]._aliases, 2)
+			testing.expect_value(t, s.q._count, count + 1)
+		} else {
+			testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 1), DNS_Status.Malformed)
+		}
+		testing.expect_value(t, s.q._alias_count, 2)
+	}
+
+	// An answer to one family's question is not the other's.
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Ignore)
+}
+
+// The preferred family's addresses come first whichever family answered first,
+// and a failed query shows none.
+@(test)
+dns_success_puts_the_preferred_family_first :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	v6 := net.Endpoint{net.IP6_Loopback, 443}
+	v4 := net.Endpoint{net.IP4_Loopback, 443}
+	s.q._lane_count = 2
+	s.results[0], s.results[1], s.results[2] = v6, v6, v4
+	s.q._count = 3
+	s.q._lanes[1]._first, s.q._lanes[1]._count = 0, 2
+	s.q._lanes[0]._first, s.q._lanes[0]._count = 2, 1
+	testing.expect_value(t, dns_terminal(&s.q, {}).status, DNS_Status.Success)
+	testing.expect_value(t, s.q._count, 3)
+	testing.expect_value(t, s.results[0], v4)
+	testing.expect_value(t, s.results[1], v6)
+	testing.expect_value(t, s.results[2], v6)
+
+	// Already in order: unchanged.
+	s.q._lanes[0]._first, s.q._lanes[1]._first, s.q._lanes[1]._count = 0, 1, 2
+	testing.expect_value(t, dns_terminal(&s.q, {}).status, DNS_Status.Success)
+	testing.expect_value(t, s.results[0], v4)
+	testing.expect_value(t, s.results[2], v6)
+
+	testing.expect_value(t, dns_terminal(&s.q, {status = .Timeout}).status, DNS_Status.Timeout)
+	testing.expect_value(t, s.q._count, 0)
+}
+
+// With both families failed, the preferred family's error is the query's,
+// unless it only had no address of its family.
+@(test)
+dns_failure_reports_the_preferred_family_unless_it_had_no_data :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	s.q._lane_count = 2
+	Case :: struct {
+		preferred, other, want: DNS_Status,
+	}
+	for c in ([]Case {
+			{.Timeout, .Truncated, .Timeout},
+			{.Response_Error, .Timeout, .Response_Error},
+			{.No_Data, .Timeout, .Timeout},
+			{.No_Data, .Truncated, .Truncated},
+			{.No_Data, .No_Data, .No_Data},
+		}) {
+		s.q._lanes[0]._error = {status = c.preferred}
+		s.q._lanes[1]._error = {status = c.other}
+		testing.expect_value(t, dns_failure(&s.q).status, c.want)
+	}
+
+	// One family: its own error.
+	s.q._lane_count = 1
+	s.q._lanes[0]._error = {status = .No_Data}
+	testing.expect_value(t, dns_failure(&s.q).status, DNS_Status.No_Data)
 }

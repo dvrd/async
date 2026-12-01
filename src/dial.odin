@@ -43,31 +43,41 @@ Dial_TLS :: struct {
 
 Dial_Config :: struct {
 	// A DNS name or an IP literal, and the TCP port.
-	host:                string,
-	port:                int,
+	host:                 string,
+	port:                 int,
 	// Bounds DNS, connect and the TLS handshake together. Required.
-	deadline:            Deadline,
+	deadline:             Deadline,
 	// For a name: 1 to 8 nameservers. dns_ids are the query IDs, prepared
 	// beforehand with prepare_dns_ids (which may block, so not from a
 	// callback) and borrowed until the dial completes. Empty: the dial draws
 	// DIAL_DNS_IDS fresh IDs of its own from the system's CSPRNG, as a TLS
 	// handshake draws its random. Not needed for an IP literal.
-	nameservers:         []net.Endpoint,
-	dns_ids:             []u16,
+	nameservers:          []net.Endpoint,
+	dns_ids:              []u16,
 	// Rounds over the nameservers, and the wait for one answer. Zero is
 	// DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
-	dns_rounds:          int,
-	dns_attempt_timeout: time.Duration,
+	dns_rounds:           int,
+	dns_attempt_timeout:  time.Duration,
+	// With both families: how long the lookup waits for the second family
+	// once the first has answered with addresses. Zero is DNS_RESOLUTION_DELAY
+	// (50 ms, RFC 8305 section 3).
+	dns_resolution_delay: time.Duration,
 	// Which address families to resolve. Nil means .Both_A_First; a caller who
 	// wants one family only says so (DNS_Family's own zero value is A_Only, so
-	// the field is a Maybe). An address policy sees every resolved family.
-	family:              Maybe(DNS_Family),
+	// the field is a Maybe). .Both_A_First and .Both_AAAA_First ask A and AAAA
+	// at once, each over its own walk of the nameservers: the lookup succeeds
+	// with whichever families answered with addresses, the named family's
+	// first, and one family's failure (a timeout, SERVFAIL, a truncated answer)
+	// no longer fails it while the other has addresses. NXDOMAIN from either
+	// fails it. The connect tries the addresses in that order once the lookup
+	// is done. An address policy sees every resolved family.
+	family:               Maybe(DNS_Family),
 	// Refuses resolved addresses before any connect. Nil allows all.
-	address_policy:      Address_Policy,
-	policy_user:         rawptr,
+	address_policy:       Address_Policy,
+	policy_user:          rawptr,
 	// Nil dials plain TCP.
-	tls:                 Maybe(Dial_TLS),
-	stream:              Stream_Config,
+	tls:                  Maybe(Dial_TLS),
+	stream:               Stream_Config,
 }
 
 // Backs the empty, non-nil root_cas that asks the TLS capsule for the platform's
@@ -461,12 +471,13 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		ids = r._id_data[:]
 	}
 	dns := DNS_Config {
-		nameservers     = config.nameservers,
-		ids             = ids,
-		max_queries     = len(ids),
-		rounds          = config.dns_rounds if config.dns_rounds != 0 else DIAL_DNS_ROUNDS,
-		attempt_timeout = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DNS_ATTEMPT_TIMEOUT,
-		max_messages    = DIAL_DNS_MESSAGES,
+		nameservers      = config.nameservers,
+		ids              = ids,
+		max_queries      = len(ids),
+		rounds           = config.dns_rounds if config.dns_rounds != 0 else DIAL_DNS_ROUNDS,
+		attempt_timeout  = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DNS_ATTEMPT_TIMEOUT,
+		max_messages     = DIAL_DNS_MESSAGES,
+		resolution_delay = config.dns_resolution_delay,
 	}
 
 	if error := begin_dns(runtime, task, &r._query, r._host, config.port, family, dns, r._workspace, config.deadline);

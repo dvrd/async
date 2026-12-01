@@ -1466,8 +1466,11 @@ dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 	testing.expect_value(t, y.results[0].port, 443)
 }
 
+// One reactor slot: the families are asked in turn. A's addresses stand when
+// AAAA's answer is truncated, as one family's failure no longer fails a query
+// whose other family has addresses.
 @(test)
-dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^testing.T) {
+dns_both_families_in_one_slot_keep_a_when_aaaa_is_truncated :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer if r.epoch != 0 {
@@ -1494,8 +1497,10 @@ dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^te
 	}
 	dns_wait(&s)
 	async.wait_idle(&r)
-	testing.expect_value(t, s.status, .Truncated)
-	testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+	testing.expect_value(t, s.status, .Success)
+	testing.expect_value(t, s.count, 1)
+	testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
+	testing.expect_value(t, r.reactor.free_count, 1)
 }
 
 @(test)
@@ -1563,8 +1568,11 @@ dns_connect_numeric_same_deadline_and_no_application_writes :: proc(t: ^testing.
 	testing.expect(t, cause == nil)
 }
 
+// The message cap fails a query without partial results. The query cap ends
+// only the family it leaves without an ID: with one query for both families,
+// A is asked and answers, and AAAA ends with Limit.
 @(test)
-dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^testing.T) {
+dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 	for mode in 0 ..< 2 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
@@ -1597,8 +1605,14 @@ dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^tes
 		}
 		dns_wait(&s)
 		async.wait_idle(&r)
-		testing.expect_value(t, s.status, .Limit)
-		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+		if mode == 0 {
+			testing.expect_value(t, s.status, .Success)
+			testing.expect_value(t, len(async.dns_results(&s.query)), 1)
+			testing.expect_value(t, s.query._lanes[1]._error.status, .Limit)
+		} else {
+			testing.expect_value(t, s.status, .Limit)
+			testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+		}
 		async.destroy(&r)
 	}
 }
@@ -1820,7 +1834,7 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	async.wait_idle(&r)
 	testing.expect_value(t, s.status, .Success)
 	testing.expect_value(t, s.query._sent, 2)
-	testing.expect_value(t, s.query._id, u16(2))
+	testing.expect_value(t, s.query._lanes[0]._id, u16(2))
 	testing.expect_value(t, s.count, 1)
 }
 

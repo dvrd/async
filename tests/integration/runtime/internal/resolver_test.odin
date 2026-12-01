@@ -1,8 +1,10 @@
 package async_runtime
 
+import "base:intrinsics"
 import "core:mem"
 import "core:net"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 DNS_Test_State :: struct {
@@ -53,12 +55,12 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 				deadline_after(&r, time.Second),
 			)
 			assert(e.status == .Success)
-			slot, _, error := lookup_socket_locked(s.q._socket._socket)
+			slot, _, error := lookup_socket_locked(s.q._lanes[0]._socket._socket)
 			assert(error == nil)
 			fd := slot.socket
 			bound, bound_error := net.bound_endpoint(fd)
 			assert(bound_error == nil && bound.port != 0)
-			old := s.q._socket
+			old := s.q._lanes[0]._socket
 			assert(close_dns(&s.q).status == .Cancelled)
 			assert(close(old) == .Handle_Closed)
 			context = original
@@ -107,5 +109,411 @@ dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
 		again := begin_dns(&r, &task, &s.q, "test.invalid", 443, .A_Only, config, work, deadline_after(&r, time.Second))
 		testing.expect_value(t, again.status, DNS_Status.Success)
 		testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Cancelled)
+	}
+}
+
+// A nameserver on loopback that the test answers by hand, question by question.
+DNS_Fake :: struct {
+	socket:   net.UDP_Socket,
+	endpoint: net.Endpoint,
+}
+DNS_Fake_Question :: struct {
+	packet: [512]u8,
+	size:   int,
+	from:   net.Endpoint,
+	type:   int,
+}
+DNS_Fake_V4 :: net.IP4_Address{127, 0, 0, 42}
+DNS_Fake_V6 :: net.IP6_Address{0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42}
+
+dns_fake_open :: proc() -> (f: DNS_Fake, ok: bool) {
+	socket, error := net.make_unbound_udp_socket(.IP4)
+	if error != nil {
+		return
+	}
+	if net.bind(socket, {net.IP4_Loopback, 0}) != nil || net.set_option(socket, .Receive_Timeout, 3 * time.Second) != nil {
+		net.close(socket)
+		return
+	}
+	endpoint, bound := net.bound_endpoint(socket)
+	if bound != nil {
+		net.close(socket)
+		return
+	}
+
+	return {socket, endpoint}, true
+}
+
+dns_fake_receive :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question) -> bool {
+	n, from, error := net.recv_udp(f.socket, q.packet[:])
+	if error != nil || n < 17 {
+		return false
+	}
+	at := 12
+	for at < n && q.packet[at] != 0 {
+		at += int(q.packet[at]) + 1
+	}
+	if at + 5 > n {
+		return false
+	}
+	q.size = at + 5
+	q.from = from
+	q.type = dns_u16(q.packet[:], at + 1)
+
+	return true
+}
+
+// Answers q with rcode, and with one address of its type when address is set.
+dns_fake_answer :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question, rcode: int, address: bool) -> bool {
+	p := q.packet[:]
+	dns_put16(p, 2, 0x8180 | rcode)
+	dns_put16(p, 6, 1 if address else 0)
+	at := q.size
+
+	if address {
+		size := 4 if q.type == 1 else 16
+		p[at], p[at + 1] = 0xc0, 12
+		dns_put16(p, at + 2, q.type)
+		dns_put16(p, at + 4, 1)
+		for i in at + 6 ..< at + 10 {
+			p[i] = 0
+		}
+		dns_put16(p, at + 10, size)
+		if q.type == 1 {
+			v4 := DNS_Fake_V4
+			copy(p[at + 12:], v4[:])
+		} else {
+			v6 := DNS_Fake_V6
+			copy(p[at + 12:], mem.slice_to_bytes(v6[:]))
+		}
+		at += 12 + size
+	}
+
+	_, error := net.send_udp(f.socket, p[:at], q.from)
+
+	return error == nil
+}
+
+// A query run by one task on its own runtime, against one fake nameserver.
+DNS_Run :: struct {
+	using state: DNS_Test_State,
+	runtime:     Runtime,
+	task:        Task,
+	fake:        DNS_Fake,
+	status:      DNS_Status,
+	finished:    time.Tick,
+	done:        int,
+}
+
+dns_run_begin :: proc(s: ^DNS_Run, family: DNS_Family, attempt: time.Duration, delay: time.Duration = 0) -> bool {
+	fake, ok := dns_fake_open()
+	if !ok {
+		return false
+	}
+	s.fake = fake
+	assert(init(&s.runtime, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
+	s.ids = {1, 2, 3, 4}
+	s.task = Task {
+		data = s,
+		resume = proc(p: rawptr) -> Resume_Result {
+			s := cast(^DNS_Run)p
+			state, error := finish_dns(&s.q)
+			if state == .Done {
+				s.status = error.status
+				s.finished = time.tick_now()
+			}
+
+			return state
+		},
+		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^DNS_Run)p).done, 1)},
+	}
+	assert(register(&s.runtime, &s.task) == nil)
+	config := DNS_Config {
+		nameservers      = []net.Endpoint{s.fake.endpoint},
+		ids              = s.ids[:],
+		max_queries      = 4,
+		rounds           = 1,
+		attempt_timeout  = attempt,
+		max_messages     = 8,
+		resolution_delay = delay,
+	}
+	work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
+	e := begin_dns(&s.runtime, &s.task, &s.q, "test.invalid", 443, family, config, work, deadline_after(&s.runtime, 5 * time.Second))
+	assert(e.status == .Success)
+	wake(&s.runtime, &s.task)
+	start(&s.runtime)
+
+	return true
+}
+
+// Receives both families' questions before answering either: the query asked
+// them at once. a and aaaa are the A and AAAA questions.
+dns_run_questions :: proc(s: ^DNS_Run, a, aaaa: ^DNS_Fake_Question) -> bool {
+	first, second: DNS_Fake_Question
+	if !dns_fake_receive(&s.fake, &first) || !dns_fake_receive(&s.fake, &second) {
+		return false
+	}
+	if first.type == second.type || (first.type != 1 && first.type != 28) || (second.type != 1 && second.type != 28) {
+		return false
+	}
+	a^, aaaa^ = first, second
+	if first.type == 28 {
+		a^, aaaa^ = second, first
+	}
+
+	return true
+}
+
+dns_run_wait :: proc(s: ^DNS_Run) {
+	start := time.tick_now()
+	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(start) < 4 * time.Second {
+		thread.yield()
+	}
+	wait_idle(&s.runtime)
+}
+
+// Ends the run: the runtime first, so no worker still reads the test's stack.
+dns_run_end :: proc(t: ^testing.T, s: ^DNS_Run, ok: bool) {
+	if !ok {
+		testing.expect(t, false, "the fake nameserver did not get both questions")
+	} else {
+		testing.expect_value(t, intrinsics.atomic_load(&s.done), 1)
+		// Both families' sockets are closed, and no wait is left armed.
+		testing.expect_value(t, s.runtime.reactor.free_count, 2)
+		testing.expect_value(t, s.runtime.reactor.deadline_waiters, 0)
+	}
+	destroy(&s.runtime)
+	net.close(s.fake.socket)
+}
+
+dns_run_results :: proc(s: ^DNS_Run) -> []net.Endpoint {
+	return dns_results(&s.q)
+}
+
+// A answers and AAAA never does: the query succeeds with A once the
+// Resolution Delay after A has passed, not after AAAA's attempt timeout.
+@(test)
+dns_both_families_keep_a_when_aaaa_is_silent :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+
+		for delay in ([]time.Duration{0, 300 * time.Millisecond}) {
+			s := new(DNS_Run)
+			defer free(s)
+			if !dns_run_begin(s, .Both_A_First, 2 * time.Second, delay) {
+				testing.fail_now(t, "no fake nameserver")
+			}
+			a, aaaa: DNS_Fake_Question
+			ok := dns_run_questions(s, &a, &aaaa)
+			answered := time.tick_now()
+			ok = ok && dns_fake_answer(&s.fake, &a, 0, true)
+			if ok {
+				dns_run_wait(s)
+				elapsed := time.tick_diff(answered, s.finished)
+				testing.expect_value(t, s.status, DNS_Status.Success)
+				results := dns_run_results(s)
+				testing.expect_value(t, len(results), 1)
+				if len(results) == 1 {
+					testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+				}
+				// The AAAA attempt timeout is 2 s.
+				testing.expectf(t, elapsed < time.Second, "finished %v after A", elapsed)
+				if delay > 0 {
+					testing.expectf(t, elapsed >= delay - 10 * time.Millisecond, "finished %v after A, before the delay", elapsed)
+				}
+			}
+			dns_run_end(t, s, ok)
+		}
+	}
+}
+
+// AAAA answers and A never does: the query succeeds with AAAA without waiting
+// for A's attempt timeout.
+@(test)
+dns_both_families_keep_aaaa_when_a_is_silent :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		a, aaaa: DNS_Fake_Question
+		ok := dns_run_questions(s, &a, &aaaa)
+		answered := time.tick_now()
+		ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, true)
+		if ok {
+			dns_run_wait(s)
+			testing.expect_value(t, s.status, DNS_Status.Success)
+			results := dns_run_results(s)
+			testing.expect_value(t, len(results), 1)
+			if len(results) == 1 {
+				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V6, 443})
+			}
+			elapsed := time.tick_diff(answered, s.finished)
+			testing.expectf(t, elapsed < time.Second, "finished %v after AAAA", elapsed)
+		}
+		dns_run_end(t, s, ok)
+	}
+}
+
+// One family's failure does not fail the query while the other has addresses:
+// A's SERVFAIL leaves AAAA's answer as the result.
+@(test)
+dns_both_families_survive_one_familys_servfail :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		a, aaaa: DNS_Fake_Question
+		ok := dns_run_questions(s, &a, &aaaa)
+		ok = ok && dns_fake_answer(&s.fake, &a, 2, false)
+		ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, true)
+		if ok {
+			dns_run_wait(s)
+			testing.expect_value(t, s.status, DNS_Status.Success)
+			results := dns_run_results(s)
+			testing.expect_value(t, len(results), 1)
+			if len(results) == 1 {
+				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V6, 443})
+			}
+			// A's own outcome stays on its family: its one server refused.
+			testing.expect_value(t, s.q._lanes[0]._error.status, DNS_Status.Timeout)
+		}
+		dns_run_end(t, s, ok)
+	}
+}
+
+// NXDOMAIN from either family ends the query: the name does not exist, even
+// when the other family has answered with addresses.
+@(test)
+dns_both_families_end_on_nxdomain :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+
+		for a_answers in ([]bool{false, true}) {
+			s := new(DNS_Run)
+			defer free(s)
+			if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second) {
+				testing.fail_now(t, "no fake nameserver")
+			}
+			a, aaaa: DNS_Fake_Question
+			ok := dns_run_questions(s, &a, &aaaa)
+			start := time.tick_now()
+			if a_answers {
+				ok = ok && dns_fake_answer(&s.fake, &a, 0, true)
+			}
+			ok = ok && dns_fake_answer(&s.fake, &aaaa, 3, false)
+			if ok {
+				dns_run_wait(s)
+				testing.expect_value(t, s.status, DNS_Status.Name_Error)
+				testing.expect_value(t, len(dns_run_results(s)), 0)
+				elapsed := time.tick_diff(start, s.finished)
+				testing.expectf(t, elapsed < 900 * time.Millisecond, "finished %v after NXDOMAIN", elapsed)
+			}
+			dns_run_end(t, s, ok)
+		}
+	}
+}
+
+// Neither family answers: the query times out after one attempt timeout, as
+// both attempts ran at once.
+@(test)
+dns_both_families_time_out_together :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		if !dns_run_begin(s, .Both_AAAA_First, 300 * time.Millisecond) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		a, aaaa: DNS_Fake_Question
+		ok := dns_run_questions(s, &a, &aaaa)
+		asked := time.tick_now()
+		if ok {
+			dns_run_wait(s)
+			testing.expect_value(t, s.status, DNS_Status.Timeout)
+			testing.expect_value(t, len(dns_run_results(s)), 0)
+			elapsed := time.tick_diff(asked, s.finished)
+			testing.expectf(t, elapsed < 800 * time.Millisecond, "timed out %v after both questions", elapsed)
+		}
+		dns_run_end(t, s, ok)
+	}
+}
+
+// The preferred family's addresses come first, whichever family answers first.
+@(test)
+dns_both_families_order_the_preferred_family_first :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+
+		for family in ([]DNS_Family{.Both_A_First, .Both_AAAA_First}) {
+			s := new(DNS_Run)
+			defer free(s)
+			if !dns_run_begin(s, family, 2 * time.Second, time.Second) {
+				testing.fail_now(t, "no fake nameserver")
+			}
+			a, aaaa: DNS_Fake_Question
+			ok := dns_run_questions(s, &a, &aaaa)
+			// The other family answers first.
+			if family == .Both_A_First {
+				ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, true)
+				ok = ok && dns_fake_answer(&s.fake, &a, 0, true)
+			} else {
+				ok = ok && dns_fake_answer(&s.fake, &a, 0, true)
+				ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, true)
+			}
+			if ok {
+				dns_run_wait(s)
+				testing.expect_value(t, s.status, DNS_Status.Success)
+				results := dns_run_results(s)
+				testing.expect_value(t, len(results), 2)
+				if len(results) == 2 {
+					v4, v6 := net.Endpoint{DNS_Fake_V4, 443}, net.Endpoint{DNS_Fake_V6, 443}
+					first, second := v4, v6
+					if family == .Both_AAAA_First {
+						first, second = v6, v4
+					}
+					testing.expect_value(t, results[0], first)
+					testing.expect_value(t, results[1], second)
+				}
+			}
+			dns_run_end(t, s, ok)
+		}
+	}
+}
+
+// Closing the query, or cancelling its task, while both families wait closes
+// both sockets.
+@(test)
+dns_both_families_close_both_sockets_on_cancel :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+
+		for by_task in ([]bool{false, true}) {
+			s := new(DNS_Run)
+			defer free(s)
+			if !dns_run_begin(s, .Both_A_First, 2 * time.Second) {
+				testing.fail_now(t, "no fake nameserver")
+			}
+			a, aaaa: DNS_Fake_Question
+			ok := dns_run_questions(s, &a, &aaaa)
+			if ok {
+				// Both questions sent: the task has parked on both sockets.
+				wait_idle(&s.runtime)
+				testing.expect_value(t, s.runtime.reactor.free_count, 0)
+				if by_task {
+					cancel(&s.runtime, &s.task)
+				} else {
+					testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Cancelled)
+				}
+				dns_run_wait(s)
+				testing.expect_value(t, len(dns_run_results(s)), 0)
+			}
+			dns_run_end(t, s, ok)
+		}
 	}
 }

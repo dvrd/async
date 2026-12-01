@@ -66,6 +66,7 @@ DNS_Error	alias	rt.DNS_Error
 DNS_Family	alias	rt.DNS_Family
 DNS_Name	alias	rt.DNS_Name
 DNS_Query	alias	rt.DNS_Query
+DNS_RESOLUTION_DELAY	alias	rt.DNS_RESOLUTION_DELAY
 DNS_Status	alias	rt.DNS_Status
 DNS_Workspace	alias	rt.DNS_Workspace
 Datagram_Socket	alias	rt.Datagram_Socket

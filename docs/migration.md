@@ -648,6 +648,16 @@ Kept, with the rule written down: `h1_response_min_rate`, `h2_response_min_rate`
 
 **Hosts check**: rename the calls above (a word-boundary replace is enough). A positional `H1_Request{…}` literal must follow the new order; one that names its fields is unaffected. surf calls `ws_close`, `ws_message_send` and `ws_message_next`; Saba's websocket e2e clients call `ws_close` and `ws_message_send`; neither names the other old names.
 
+### A name resolves A and AAAA at once
+
+A behaviour change of `begin_dns`/`finish_dns` for `.Both_A_First` and `.Both_AAAA_First`, and so of every dial and `resolve_begin` that leaves `Dial_Config.family` nil, after RFC 8305 (Happy Eyeballs v2) section 3. Additions: `DNS_Config.resolution_delay`, `Dial_Config.dns_resolution_delay` and `DNS_RESOLUTION_DELAY` (50 ms). No names change, and `.A_Only`, `.AAAA_Only` and IP literals are unchanged.
+
+| Before | Now |
+| --- | --- |
+| The query asked the first family, then the second once the first had answered. A failure of the second (a timeout, SERVFAIL, a truncated answer, a cap) failed the lookup and discarded the first family's validated addresses; a failure of the first other than NXDOMAIN failed it without asking the second. A name whose AAAA server was slow therefore waited the attempt timeout of every round before failing | Both questions go out at once, each family on its own socket with its own walk over the nameservers and rounds. The lookup succeeds with the addresses of every family that answered, the named family's first (`.Both_A_First`: A, then AAAA), whichever arrived first. Once one family has addresses the other gets the Resolution Delay (`resolution_delay`, zero is `DNS_RESOLUTION_DELAY`), then the lookup completes without it and drops its late answer. NXDOMAIN from either family fails the lookup with `.Name_Error`. With both families failed, the error is the named family's, or the other's when the named family only had no addresses (`.No_Data`); `.No_Data` therefore means neither family has an address. With one free reactor slot only, the second family is asked once the first's socket closes |
+
+**Hosts check**: a lookup of both families holds two UDP sockets while it runs, so count two reactor slots per concurrent lookup when sizing `io_capacity` (one free slot still works, one family after the other). A lookup that failed with `.Timeout`, `.Truncated`, `.Response_Error` or `.Limit` may now succeed with one family's addresses: a host that needs both families (or one in particular) checks the families of `dns_results` or the resolved addresses. Both families draw their query IDs from the one `DNS_Config.max_queries`/`ids` budget, as before; a family that finds it spent ends with `.Limit` while the other may still succeed (a dial's own `DIAL_DNS_IDS` covers every round of both). A family that answers more than the Resolution Delay after the other is no longer waited for: set `dns_resolution_delay` (or `resolution_delay`) to wait longer.
+
 ### A budget refusal is told from out of memory per thread
 
 A behaviour fix of the facades that report a budget refusal as `.Capacity` (the HTTP/1.1 client and server, the HTTP/2 server's trailer copies, websocket sessions), and an addition to `shared:async/budget`: `Thread_Rejections` and `thread_rejections`. No names change.

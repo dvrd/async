@@ -37,6 +37,7 @@ DNS_Family :: rt.DNS_Family
 DNS_Status :: rt.DNS_Status
 DNS_Error :: rt.DNS_Error
 DNS_Config :: rt.DNS_Config
+DNS_RESOLUTION_DELAY :: rt.DNS_RESOLUTION_DELAY
 DNS_Workspace :: rt.DNS_Workspace
 DNS_Query :: rt.DNS_Query
 prepare_dns_ids :: rt.prepare_dns_ids
