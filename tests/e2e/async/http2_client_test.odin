@@ -1372,6 +1372,9 @@ H2C_Raw_Mode :: enum {
 	// Acknowledge SETTINGS and answer the request, with no GOAWAY; ignore
 	// PINGs and never close (the client shuts down on its own).
 	Answer,
+	// Send a PING on stream 1 (a connection error, PROTOCOL_ERROR) and 64 KiB
+	// of PINGs after it, then read the client's frames until its end.
+	Bad_Frame,
 }
 
 // How long Goaway_Answer keeps the request open after its GOAWAY.
@@ -1399,6 +1402,10 @@ H2C_Raw :: struct {
 	// frames, counted once it closed.
 	goaways:  int,
 	pings:    int,
+	// The code of the client's last GOAWAY, and how the peer's read of the
+	// client's frames ended (nil: at the end, with no reset).
+	goaway_code: u32,
+	read_error:  net.Network_Error,
 }
 
 // Whether input (the client's preface and frames) holds a whole HEADERS frame.
@@ -1445,6 +1452,34 @@ h2c_raw_serve :: proc(p: ^H2C_Raw) {
 		have += n
 	}
 	sync.atomic_store(&p.saw, true)
+	if p.mode == .Bad_Frame {
+		// Most of the PINGs stay unread in the client's socket when its
+		// engine fails on the first frame.
+		frames := make([dynamic]u8, context.temp_allocator)
+		append(&frames, ..[]u8{0, 0, 8, 6, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8})
+		for len(frames) < 64 << 10 {
+			append(&frames, ..[]u8{0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8})
+		}
+		_, _ = net.send_tcp(conn, frames[:])
+		p.last = time.tick_now()
+		for have < len(input) {
+			n, error := net.recv_tcp(conn, input[have:])
+			if error != nil {
+				p.read_error = error
+				break
+			}
+			if n <= 0 {
+				break
+			}
+			have += n
+		}
+		p.client_end = time.tick_now()
+		net.close(conn)
+		open = false
+		p.closed = time.tick_now()
+		h2c_raw_count(p, input[:have])
+		return
+	}
 	if p.mode == .Close {
 		// End the server's side with a FIN and read what the client still
 		// sends until it closes. A close with the client's SETTINGS ack or
@@ -1513,6 +1548,9 @@ h2c_raw_count :: proc(p: ^H2C_Raw, input: []u8) {
 		switch input[at + 3] {
 		case 7:
 			p.goaways += 1
+			if length >= 8 {
+				p.goaway_code = u32(input[at + 13]) << 24 | u32(input[at + 14]) << 16 | u32(input[at + 15]) << 8 | u32(input[at + 16])
+			}
 		case 6:
 			if input[at + 4] & 1 == 0 {
 				p.pings += 1
@@ -1533,6 +1571,9 @@ H2C_Raw_Run :: struct {
 	retire:         time.Duration,
 	// The client's GOAWAY and PING frames the peer read.
 	goaways, pings: int,
+	// The code of the client's last GOAWAY, and how the peer's read ended.
+	goaway_code:    u32,
+	read_error:     net.Network_Error,
 }
 
 h2c_raw_step :: proc(h: ^H2C) -> bool {
@@ -1568,6 +1609,7 @@ h2c_raw_run :: proc(t: ^testing.T, mode: H2C_Raw_Mode, code: u32, run: ^H2C_Raw_
 	run.retire = time.tick_diff(peer.closed, client.retired)
 	log.infof("%v: the client ended its side %v after the peer's last frame and retired %v after the peer closed (%v after that frame)", mode, run.client_end, run.retire, time.tick_diff(peer.last, client.retired))
 	run.goaways, run.pings = peer.goaways, peer.pings
+	run.goaway_code, run.read_error = peer.goaway_code, peer.read_error
 	free(client, runtime.heap_allocator())
 	testing.expect(t, sync.atomic_load(&peer.saw), "the peer saw the request")
 }
@@ -1590,6 +1632,23 @@ h2_client_failure_keeps_the_goaway_code :: proc(t: ^testing.T) {
 	testing.expectf(t, run.final.failure == .EOF, "h2_client_failure at the end: %v", run.final)
 	testing.expect_value(t, run.final.peer_code, u32(0xb))
 	h2c_fetch_free(f)
+}
+
+// The server sends a frame that is a connection error (a PING on a stream)
+// with more input behind it: the client sends GOAWAY (PROTOCOL_ERROR) and
+// closes with the lingering close, so the server reads that GOAWAY and then
+// the end. Before, a failed client aborted its socket over the unread input,
+// and the kernel's reset could cost the server the GOAWAY.
+@(test)
+h2_client_connection_error_goaway_survives_unread_input :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	run: H2C_Raw_Run
+	h2c_raw_run(t, .Bad_Frame, 0, &run)
+	testing.expectf(t, run.read_error == nil, "the client reset the connection: %v", run.read_error)
+	testing.expect_value(t, run.goaways, 1)
+	testing.expect_value(t, run.goaway_code, u32(1))
+	h2c_fetch_free(&run.fetch)
 }
 
 // The server answers the request with a graceful GOAWAY (NO_ERROR, last

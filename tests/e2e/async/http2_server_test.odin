@@ -1599,6 +1599,93 @@ h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// Sends the preface and SETTINGS, waits for the server's SETTINGS, then sends
+// first and 64 KiB of PINGs behind it (more than the server's 16 KiB ingress
+// takes in one read, so most stays in its socket), and reads until the
+// server's end: the last GOAWAY's code (max(u32) without one) and how the
+// read ended (nil: at the end, with no reset).
+h2e_raw_unread_case :: proc(t: ^testing.T, first: []u8) -> (goaway_code: u32, read_error: net.Network_Error) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+
+	p := new(H2E_Raw, runtime.heap_allocator())
+	defer free(p, runtime.heap_allocator())
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(dialed == nil)
+	p.socket = socket
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
+	testing.expect(t, send_error == .None && sent == len(hello), "preface and SETTINGS sent")
+	settings, got := h2e_raw_frame(p)
+	testing.expect(t, got && settings.kind == 4, "the server's SETTINGS arrived")
+
+	input := make([dynamic]u8, context.temp_allocator)
+	append(&input, ..first)
+	for len(input) < 64 << 10 {
+		append(&input, ..[]u8{0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8})
+	}
+	sent, send_error = net.send_tcp(socket, input[:])
+	testing.expectf(t, send_error == .None && sent == len(input), "the input sent: %d, %v", sent, send_error)
+	// The server ends the connection before the client reads.
+	time.sleep(200 * time.Millisecond)
+
+	goaway_code = max(u32)
+	for {
+		// A whole frame buffered: h2e_raw_frame takes it without a read.
+		if p.have >= 9 && p.have >= 9 + (int(p.input[0]) << 16 | int(p.input[1]) << 8 | int(p.input[2])) {
+			frame, _ := h2e_raw_frame(p)
+			if frame.kind == 7 && len(frame.payload) >= 8 {
+				goaway_code = h2e_raw_u32(frame.payload[4:8])
+			}
+			continue
+		}
+		n, error := net.recv_tcp(socket, p.input[p.have:])
+		if error != nil {
+			read_error = error
+			break
+		}
+		if n <= 0 {
+			break
+		}
+		p.have += n
+	}
+	net.close(socket)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	return
+}
+
+// A connection error with the peer's input still unread: the server sends its
+// GOAWAY (PROTOCOL_ERROR, for a PING on a stream) and then closes with the
+// lingering close, reading out what the client sent after the offending
+// frame. Before, a failed connection aborted its socket over that unread
+// input, the kernel answered with a TCP reset, and the client lost the GOAWAY
+// from its receive queue (h2spec 4.3/2, 5.4.1/1, 6.2/1 and others, by turns).
+@(test)
+h2_server_connection_error_goaway_survives_unread_input :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	code, error := h2e_raw_unread_case(t, {0, 0, 8, 6, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8})
+	testing.expectf(t, error == nil, "the server reset the connection: %v", error)
+	testing.expect_value(t, code, u32(http2.Error_Code.Protocol_Error))
+}
+
+// The peer's GOAWAY with an error code (here one RFC 9113 does not define,
+// which section 7 says must not trigger special behaviour) ends the
+// connection, but the frames the peer sent behind it are read out, not
+// answered with a TCP reset (h2spec 7/1 expects the end or a PING ack).
+@(test)
+h2_server_peer_goaway_error_closes_without_reset :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	_, error := h2e_raw_unread_case(t, {0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff})
+	testing.expectf(t, error == nil, "the server reset the connection: %v", error)
+}
+
 // A client that sends the preface and SETTINGS and then nothing costs the
 // server a handful of resumes, not one per millisecond.
 @(test)

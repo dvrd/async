@@ -1537,7 +1537,9 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 	case http2.Goaway_Event:
 		c._goaway = true
 		c._failure.peer_code = u32(value.code)
-		d.peer_gone = d.peer_gone || value.code != .No_Error
+		if !d.peer_gone && value.code != .No_Error {
+			d.peer_gone, d.peer_goaway = true, true
+		}
 		h2_driver_shutdown(d)
 	case http2.Terminal_Event:
 		d.failed = true
@@ -1909,7 +1911,7 @@ h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished:
 	d := &c._driver
 
 	if !d.stream_closed {
-		if d.peer_gone || d.failed || d.transport_failed {
+		if h2_driver_abortive(d) {
 			stream_abort(d.stream)
 			d.stream_closed = true
 		} else {

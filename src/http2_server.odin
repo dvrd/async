@@ -1280,6 +1280,10 @@ H2_Driver :: struct {
 	// is written, but what the peer sent before it went is still read, up to
 	// its end or a failed read, bounded by close_timeout.
 	write_failed:                               bool,
+	// peer_gone came from the peer's GOAWAY with an error code: the peer
+	// ends the connection, but may still send (a PING, a SETTINGS ack) and
+	// read until its end, so the close lingers (h2_driver_abortive).
+	peer_goaway:                                bool,
 }
 
 // A stream's received body: the engine holds the octets in the stream's
@@ -2037,6 +2041,21 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	return progress
 }
 
+// How the connection's Stream closes: at once (stream_abort) only when the
+// peer is gone (its end, a deadline it missed) or the transport failed, since
+// then nobody reads what is left. A peer's GOAWAY with an error code ends the
+// connection too, but the peer may still send frames behind it.
+// A connection the engine failed on a protocol error has queued its GOAWAY
+// (RFC 9113 section 5.4.1) and written it by the time it finishes, but the
+// peer's input after the offending frame is still unread: closing the socket
+// over it answers with a TCP reset, which can discard the GOAWAY from the
+// peer's receive queue. It closes with stream_close instead, which shuts the
+// write side and reads out the peer until its end or STREAM_CLOSE_LINGER.
+@(private)
+h2_driver_abortive :: proc(d: ^H2_Driver) -> bool {
+	return (d.peer_gone && !d.peer_goaway) || d.transport_failed
+}
+
 // True once the connection has nothing left to do on the wire (Saba
 // h2_finished 722-756).
 @(private)
@@ -2781,7 +2800,9 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 		h2_driver_remember(d, value.stream)
 	case http2.Goaway_Event:
-		d.peer_gone = d.peer_gone || value.code != .No_Error
+		if !d.peer_gone && value.code != .No_Error {
+			d.peer_gone, d.peer_goaway = true, true
+		}
 		d.goaway_code = u32(value.code)
 		h2_driver_shutdown(d)
 	case http2.Terminal_Event:
@@ -3768,7 +3789,7 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 	_ = h2_server_run_handlers(s)
 
 	if !d.stream_closed {
-		if d.peer_gone || d.failed || d.transport_failed {
+		if h2_driver_abortive(d) {
 			stream_abort(d.stream)
 			d.stream_closed = true
 		} else {
