@@ -4858,3 +4858,45 @@ h2_continuation_flood_past_the_limit_ends_the_connection :: proc(t: ^testing.T) 
 		assert(connection_destroy(&c) == nil)
 	}
 }
+
+// RFC 7540 §5.3.1 made a stream that depends on itself a PROTOCOL_ERROR.
+// RFC 9113 §5.3.2 deprecates that priority scheme and keeps only the frame
+// format and the rules of §6.3 (stream 0, length 5), so a self-dependency is
+// no fault: the request is served and nothing is reset.
+@(test)
+h2_self_dependent_priority_is_not_a_fault :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 1}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	// Exclusive dependency on stream 1 itself, weight 16.
+	payload: [96]u8
+	copy(payload[:], []u8{0x80, 0, 0, 1, 15})
+	copy(payload[5:], block[:n])
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM | FLAG_PRIORITY, 1, payload[:5 + n])
+	// A PRIORITY frame for idle stream 3 that names stream 3.
+	test_receive_frame(&wire, 2, 0, 3, []u8{0, 0, 0, 3, 15})
+	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+	testing.expect_value(t, result.error, nil)
+	testing.expect(t, capture.terminals == 0 && capture.headers == 1)
+	testing.expect_value(t, test_rst_code(&capture, 1), -1)
+	testing.expect_value(t, test_rst_code(&capture, 3), -1)
+	code, _ := test_goaway_code(&capture)
+	testing.expect_value(t, code, -1)
+
+	handle, found := stream_map_find(&c._state._streams, 1)
+	assert(found)
+	response := [1]hpack.Field{{":status", "204", false}}
+	testing.expect_value(t, connection_send_headers(&c, handle, response[:], true), nil)
+	served: Test_Receive_Capture
+	test_lifecycle_pump(t, &c, &served)
+	testing.expect_value(t, connection_reap(&c, handle), nil)
+	testing.expect_value(t, test_rst_code(&served, 1), -1)
+	code, _ = test_goaway_code(&served)
+	testing.expect_value(t, code, -1)
+	assert(connection_destroy(&c) == nil)
+}
