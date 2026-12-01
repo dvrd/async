@@ -2656,3 +2656,198 @@ h2_client_bounds_a_stalled_or_reset_upload :: proc(t: ^testing.T) {
 		free(peer, runtime.heap_allocator())
 	}
 }
+
+H2C_Overlong :: struct {
+	x:           async.H2_Exchange,
+	request:     http.Request,
+	begun:       bool,
+	wrote:       int,
+	over_error:  async.Error,
+	over_tried:  bool,
+	cancelled:   bool,
+	second:      H2C_Fetch,
+}
+
+// Writes "abc" under content-length 3, then one octet more, then cancels the
+// exchange and fetches second on the same connection.
+h2c_overlong_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Overlong)h.user
+	if !s.begun {
+		if error := async.h2_exchange_begin(&h.client, &s.x, &s.request, 3); error != nil {
+			return error != .Pending && h2c_fetch_step(h, &s.second)
+		}
+		s.begun = true
+	}
+	for s.wrote < 3 {
+		body := "abc"
+		n, error := async.h2_exchange_write(&s.x, transmute([]u8)body[s.wrote:])
+		s.wrote += n
+		if error != nil || n == 0 {
+			return false
+		}
+	}
+	if !s.over_tried {
+		n, error := async.h2_exchange_write(&s.x, transmute([]u8)string("d"))
+		if error == .Pending {
+			return false
+		}
+		s.over_tried = true
+		s.over_error = error
+		s.wrote += n
+	}
+	if !s.cancelled {
+		s.cancelled = true
+		async.h2_exchange_cancel(&s.x)
+		async.h2_exchange_destroy(&s.x)
+	}
+	return h2c_fetch_step(h, &s.second)
+}
+
+// A request body longer than its declared content-length (RFC 9113 section
+// 8.1.1) never reaches the wire: the write past it is refused, the server
+// sees the three declared octets at most, and the connection takes the next
+// request.
+@(test)
+h2_client_refuses_a_body_past_its_content_length :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2c_runtime(&r)
+	listener, port := loopback_listener()
+	peer := H2C_Script{mode = .Limit_One, listener = listener}
+	peer.worker = thread.create_and_start_with_poly_data(&peer, h2c_script_serve)
+	s: H2C_Overlong
+	url := fmt.tprintf("http://127.0.0.1:%d/script", port)
+	s.request = {method = .POST, url = url}
+	h2c_fetch_init(&s.second, .GET, url)
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, port, {}, h2c_overlong_step, &s)
+	thread.join(peer.worker)
+	thread.destroy(peer.worker)
+	net.close(listener)
+	end_runtime(t, &r)
+
+	testing.expectf(t, s.over_tried && s.over_error != nil && s.wrote == 3, "the overlong write: %v, %d octets", s.over_error, s.wrote)
+	testing.expectf(t, peer.uploaded <= 3, "%d octets reached the server", peer.uploaded)
+	f := &s.second
+	testing.expectf(t, f.done && f.error == nil && f.status == 200, "the next request: %v %v %d", f.end, f.failure, f.status)
+	h2c_fetch_free(f)
+	free(client, runtime.heap_allocator())
+}
+
+H2C_Duplex :: struct {
+	x:       async.H2_Exchange,
+	request: http.Request,
+	begun:   bool,
+	headed:  bool,
+	round:   int,
+	sent:    bool,
+	finished: bool,
+	echoed:  [dynamic]u8,
+	want:    int,
+	ended:   bool,
+	error:   async.Error,
+	status:  int,
+}
+
+H2C_DUPLEX_ROUNDS :: 5
+
+// Writes piece n only once the echo of piece n - 1 came back, then finishes
+// and reads the response to its end.
+h2c_duplex_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Duplex)h.user
+	if !s.begun {
+		if error := async.h2_exchange_begin(&h.client, &s.x, &s.request, -1); error != nil {
+			if error == .Pending {
+				return false
+			}
+			s.error, s.ended = error, true
+			return true
+		}
+		s.begun = true
+	}
+	for !s.ended {
+		if s.round < H2C_DUPLEX_ROUNDS && !s.sent {
+			piece := fmt.tprintf("piece %d;", s.round)
+			n, error := async.h2_exchange_write(&s.x, transmute([]u8)piece)
+			if error == .Pending || (error == nil && n == 0) {
+				return false
+			}
+			if error != nil || n != len(piece) {
+				s.error, s.ended = error, true
+				break
+			}
+			s.sent = true
+			s.want += n
+		}
+		if s.round == H2C_DUPLEX_ROUNDS - 1 && s.sent && !s.finished {
+			finished := async.h2_exchange_finish(&s.x)
+			if finished == .Pending {
+				return false
+			}
+			if finished != nil {
+				s.error, s.ended = finished, true
+				break
+			}
+			s.finished = true
+		}
+		if !s.headed {
+			response, error := async.h2_exchange_head(&s.x)
+			if error == .Pending {
+				return false
+			}
+			if error != nil {
+				s.error, s.ended = error, true
+				break
+			}
+			s.headed, s.status = true, response.status
+		}
+		buffer: [256]u8
+		n, error := async.h2_exchange_read(&s.x, buffer[:])
+		if n > 0 {
+			append(&s.echoed, ..buffer[:n])
+			if s.sent && len(s.echoed) >= s.want {
+				s.round += 1
+				s.sent = false
+			}
+			continue
+		}
+		if error == .Pending {
+			return false
+		}
+		if error != .EOF {
+			s.error = error
+		}
+		s.ended = true
+	}
+	async.h2_exchange_destroy(&s.x)
+	return true
+}
+
+// A full-duplex exchange (RFC 9113 section 8.1: the response may begin
+// before the request ends): the server streams back each piece of the
+// request body as it arrives, and the client sends piece n only after it
+// read the echo of piece n - 1. Neither side waits for the other's end, so
+// the lock-step completes instead of deadlocking.
+@(test)
+h2_client_runs_a_full_duplex_exchange :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	s: H2C_Duplex
+	s.request = {method = .POST, url = fmt.tprintf("http://127.0.0.1:%d/duplex", app.port)}
+	s.echoed = make([dynamic]u8, runtime.heap_allocator())
+	client := new(H2C, runtime.heap_allocator())
+	h2c_run(t, &r, client, app.port, {}, h2c_duplex_step, &s)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expectf(t, s.ended && s.error == nil && s.status == 200, "the exchange: %v %d", s.error, s.status)
+	testing.expect_value(t, s.round, H2C_DUPLEX_ROUNDS)
+	testing.expect_value(t, string(s.echoed[:]), "piece 0;piece 1;piece 2;piece 3;piece 4;")
+	delete(s.echoed)
+	free(client, runtime.heap_allocator())
+}

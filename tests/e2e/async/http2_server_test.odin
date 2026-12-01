@@ -81,6 +81,9 @@ H2E_Route :: enum {
 	Short,
 	// H2E_UPLOAD generated octets, then trailers (x-checksum: abc).
 	Trailers_Big,
+	// A head at once, then each piece of the request body echoed as it
+	// arrives; the response ends with the request.
+	Duplex,
 }
 
 // What /events and /poll do with h2_response_deadline before they answer.
@@ -285,6 +288,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Short
 	case "/trailers-big":
 		return .Trailers_Big
+	case "/duplex":
+		return .Duplex
 	}
 
 	return .Unknown
@@ -633,6 +638,30 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			}
 		}
 		_ = h2e_submit(q, 0, nil)
+	case .Duplex:
+		if !q.responded && !h2e_respond(server, request, q, 200, -1) {
+			return .Done
+		}
+		buffer: [256]u8
+		for q.x.state == .Producing {
+			n, error := async.h2_request_read(server, request.id, buffer[:])
+			if n > 0 {
+				chunk, allocated := owned.allocate(n, q.allocator)
+				if allocated != nil {
+					return .Done
+				}
+				copy(chunk.data, buffer[:n])
+				if async.exchange_submit(&q.x, &chunk) != .Accepted {
+					owned.destroy(&chunk)
+					return .Done
+				}
+				continue
+			}
+			if error == .EOF {
+				_ = async.exchange_finish(&q.x)
+			}
+			break
+		}
 	case .Trailers_Big:
 		if !q.responded {
 			if !h2e_respond(server, request, q, 200, H2E_UPLOAD) {
