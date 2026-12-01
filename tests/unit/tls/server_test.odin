@@ -2761,6 +2761,43 @@ server_tickets_authenticated_rotation_expiry_and_revocation :: proc(t: ^testing.
 	testing.expect(t, !server_ticket_config_valid(&config))
 }
 
+// A ticket carries the client's authentication, which ends when the client's
+// chain does (Go's chain-expiry hardening): an authenticated ticket opens only
+// before the earliest not_after of that chain, while an unauthenticated one
+// ignores the field.
+@(test)
+server_ticket_refused_once_the_client_chain_expired :: proc(t: ^testing.T) {
+	keys: Server_Ticket_Keys
+	testing.expect_value(t, engine_server_ticket_keys_init(&keys, time.Hour), .None)
+	defer server_ticket_keys_close(&keys)
+	config := Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	now := time.now()
+	sec := time.to_unix_seconds(now)
+	authenticated := Server_Ticket_Claims {
+		issued        = sec,
+		expires       = sec + 3600,
+		peer_expires  = sec + 1,
+		policy_epoch  = 1,
+		authenticated = true,
+	}
+	anonymous := authenticated
+	anonymous.authenticated = false
+	anonymous.peer_expires = sec - 1
+	with_peer, without_peer: [TICKET_WIRE_SIZE]u8
+	testing.expect(t, server_ticket_crypt(&config, &authenticated, with_peer[:], true, now))
+	testing.expect(t, server_ticket_crypt(&config, &anonymous, without_peer[:], true, now))
+	opened: Server_Ticket_Claims
+	testing.expect(t, server_ticket_crypt(&config, &opened, with_peer[:], false, now))
+	testing.expect(t, server_ticket_crypt(&config, &opened, without_peer[:], false, now))
+	later := time.time_add(now, time.Second)
+	testing.expect(t, !server_ticket_crypt(&config, &opened, with_peer[:], false, later))
+	testing.expect(t, server_ticket_crypt(&config, &opened, without_peer[:], false, later))
+}
+
 // Drives a real full handshake through ticket issuance; no synthetic success or
 // caller-installed PSK can manufacture the ticket used in the next handshake.
 @(private)
