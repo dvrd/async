@@ -1,0 +1,307 @@
+package main
+
+// The conformance suites: h2spec against the HTTP/2 server facade and
+// Autobahn|Testsuite against the websocket echo, both served by
+// tests/interop/conform. A case that fails is a failure of the command unless
+// the suite's expected list (tests/interop/conform/*.expected) names it with
+// its reason. A listed case that passes is reported, not failed: some of them
+// depend on timing.
+
+import j "core:encoding/json"
+import "core:encoding/xml"
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:time"
+
+CONFORM_SOURCE :: ROOT + "/tests/interop/conform"
+
+// The Autobahn|Testsuite image (wstest 25.10.1, Autobahn 0.10.9), by digest.
+// It is built for linux/amd64 only.
+AUTOBAHN_IMAGE :: "crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074"
+
+// Runs in the Autobahn container: the spec comes on stdin, and one JSON object
+// with every case's verdict and texts goes to stdout.
+AUTOBAHN_SCRIPT :: `cat > /tmp/spec.json && wstest -m fuzzingclient -s /tmp/spec.json >&2 && python -c '
+import json
+cases = json.load(open("/tmp/reports/index.json"))["async"]
+out = {}
+for name, case in cases.items():
+    report = json.load(open("/tmp/reports/" + case["reportfile"]))
+    out[name] = {"behavior": case["behavior"], "behaviorClose": case["behaviorClose"], "description": report["description"], "expectation": report["expectation"], "result": report["result"], "resultClose": report["resultClose"]}
+print(json.dumps(out))
+'`
+
+Conform_Case :: struct {
+	id, outcome, detail: string,
+}
+
+conform_main :: proc() {
+	work := job_directory
+	report := object()
+	put(&report, "passed", B(false))
+	path := option("--report")
+	if path != "" {
+		watch_report(&report, path)
+		save(path, report)
+	}
+	binary := join(work, "conform")
+	build_program(CONFORM_SOURCE, binary, work, interop_label("build"), {"-vet", "-warnings-as-errors"})
+	cases: []Conform_Case
+	expected_file: string
+	switch os.args[1] {
+	case "interop-h2spec":
+		cases = conform_h2spec(work, binary)
+		expected_file = "h2spec.expected"
+	case "interop-autobahn":
+		cases = conform_autobahn(work, binary)
+		expected_file = "autobahn.expected"
+	}
+	expected := conform_expected(join(CONFORM_SOURCE, expected_file))
+	rows := array()
+	passed, listed, unexpected := 0, 0, 0
+	for c in cases {
+		row := object()
+		put(&row, "id", S(c.id))
+		put(&row, "outcome", S(c.outcome))
+		if c.detail != "" {
+			put(&row, "detail", S(c.detail))
+		}
+		append(&rows, row)
+		is_listed := slice.contains(expected, c.id)
+		switch {
+		case c.outcome == "pass":
+			passed += 1
+			if is_listed {
+				fmt.printfln("%s: listed as expected to fail, passed", c.id)
+			}
+		case is_listed:
+			listed += 1
+			fmt.printfln("%s: expected failure (%s)", c.id, c.outcome)
+		case:
+			unexpected += 1
+			fmt.printfln("%s: FAILED (%s)\n%s\n", c.id, c.outcome, c.detail)
+		}
+	}
+	for id in expected {
+		found := false
+		for c in cases {
+			found = found || c.id == id
+		}
+		require(found, fmt.tprintf("%s names %s, which the suite did not run", expected_file, id))
+	}
+	put(&report, "cases", rows)
+	fmt.printfln(
+		"%s: %d cases, %d passed, %d expected failures, %d unexpected failures",
+		os.args[1],
+		len(cases),
+		passed,
+		listed,
+		unexpected,
+	)
+	require(len(cases) > 0, "the suite ran no case")
+	require(unexpected == 0, fmt.tprintf("%d unexpected failures", unexpected))
+	put(&report, "passed", B(true))
+	if path != "" {
+		save(path, report)
+	}
+}
+
+// The case ids of an expected list: the first word of each line, after
+// comments (#) are removed.
+conform_expected :: proc(path: string) -> []string {
+	data, err := os.read_entire_file(path, context.allocator)
+	require(err == nil, fmt.tprintf("read %s", path))
+	ids := make([dynamic]string)
+	content := string(data)
+	for line in strings.split_lines_iterator(&content) {
+		entry := line
+		if hash := strings.index_byte(entry, '#'); hash >= 0 {
+			entry = entry[:hash]
+		}
+		fields := strings.fields(entry, context.temp_allocator)
+		if len(fields) == 0 {
+			continue
+		}
+		require(len(fields) == 1, fmt.tprintf("%s: one case id per line: %s", path, line))
+		require(!slice.contains(ids[:], fields[0]), fmt.tprintf("%s lists %s twice", path, fields[0]))
+		append(&ids, fields[0])
+	}
+	return ids[:]
+}
+
+// Starts the conformance server in mode and returns it with its port.
+conform_server :: proc(work, binary, mode, address: string) -> (^Child, string) {
+	server := child_start({binary, mode, address}, work, interop_label("server"))
+	line := child_line(server, 30 * time.Second)
+	require(strings.has_prefix(line, "READY "), fmt.tprintf("conformance server: %s", line))
+	endpoint := strings.trim_space(line[len("READY "):])
+	colon := strings.last_index_byte(endpoint, ':')
+	require(colon > 0, fmt.tprintf("conformance server endpoint: %s", endpoint))
+	return server, endpoint[colon + 1:]
+}
+
+// Stops the server: end of input asks for an orderly shutdown, which must
+// finish and exit 0.
+conform_server_stop :: proc(work: string, server: ^Child) {
+	_, code := child_drain(server, 30 * time.Second)
+	if code != 0 {
+		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", interop_label("server"))), context.temp_allocator)
+		require(false, fmt.tprintf("conformance server exited %d: %s", code, string(log)))
+	}
+}
+
+conform_h2spec :: proc(work, binary: string) -> []Conform_Case {
+	h2spec := option("--h2spec", "h2spec")
+	server, port := conform_server(work, binary, "h2", "127.0.0.1")
+	junit := join(work, "h2spec.xml")
+	// h2spec exits non-zero when a case fails: its verdicts come from the
+	// JUnit report, and only a missing report fails the run here.
+	label := interop_label("h2spec")
+	run_child := child_start({h2spec, "-h", "127.0.0.1", "-p", port, "-j", junit}, work, label)
+	output, _ := child_drain(run_child, 600 * time.Second)
+	conform_server_stop(work, server)
+	require(os.exists(junit), fmt.tprintf("h2spec wrote no report: %s", output))
+	if summary := strings.last_index(output, "\nFinished in"); summary >= 0 {
+		fmt.println(strings.trim_space(output[summary:]))
+	}
+
+	data, read_error := os.read_entire_file(junit, context.allocator)
+	require(read_error == nil, "read the h2spec report")
+	// The report quotes frame payloads as they came, control octets
+	// included, which XML 1.0 does not allow.
+	for &octet in data {
+		if octet < 0x20 && octet != '\t' && octet != '\n' && octet != '\r' {
+			octet = '?'
+		}
+	}
+	doc, err := xml.parse(data)
+	require(err == nil, fmt.tprintf("parse the h2spec report: %v", err))
+	cases := make([dynamic]Conform_Case)
+	for nth := 0; ; nth += 1 {
+		suite, found := xml.find_child_by_ident(doc, 0, "testsuite", nth)
+		if !found {
+			break
+		}
+		group, _ := xml.find_attribute_val_by_key(doc, suite, "package")
+		for index := 0; ; index += 1 {
+			test, present := xml.find_child_by_ident(doc, suite, "testcase", index)
+			if !present {
+				break
+			}
+			name, _ := xml.find_attribute_val_by_key(doc, test, "classname")
+			c := Conform_Case {
+				// The id h2spec takes on its command line: http2/5.1/8.
+				id      = fmt.aprintf("%s/%d", group, index + 1),
+				outcome = "pass",
+			}
+			for kind in ([]string{"error", "failure", "skipped"}) {
+				if verdict, failed := xml.find_child_by_ident(doc, test, kind); failed {
+					c.outcome = "skipped" if kind == "skipped" else "fail"
+					text := ""
+					for value in doc.elements[verdict].value {
+						if s, is_text := value.(string); is_text {
+							text = s
+						}
+					}
+					// The expected events, one per line, then the actual one.
+					lines := strings.split_lines(strings.trim_space(text), context.temp_allocator)
+					c.detail = fmt.aprintf(
+						"  %s\n  expected one of:\n    %s\n  actual:\n    %s",
+						name,
+						strings.join(lines[:len(lines) - 1], "\n    ", context.temp_allocator),
+						lines[len(lines) - 1],
+					)
+				}
+			}
+			append(&cases, c)
+		}
+	}
+	return cases[:]
+}
+
+conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
+	docker := option("--docker", "docker")
+	image := option("--autobahn-image", AUTOBAHN_IMAGE)
+	// The container reaches the server on the host's loopback: through the
+	// host network on Linux, through host.docker.internal elsewhere (Docker
+	// Desktop, Colima).
+	network := []string{"--network", "host"}
+	host := "127.0.0.1"
+	when ODIN_OS != .Linux {
+		network = {"--add-host", "host.docker.internal:host-gateway"}
+		host = "host.docker.internal"
+	}
+	host = option("--autobahn-host", host)
+	server, port := conform_server(work, binary, "ws", "127.0.0.1")
+	// 12.* and 13.* are permessage-deflate (RFC 7692), which the library
+	// does not negotiate. fmt reads {{ and }} as literal braces.
+	spec := fmt.tprintf(
+		`{{"outdir": "/tmp/reports", "servers": [{{"agent": "async", "url": "ws://%s:%s/ws"}}], "cases": ["*"], "exclude-cases": ["12.*", "13.*"], "exclude-agent-cases": {{}}}}`,
+		host,
+		port,
+	)
+	feed := interop_feed(work, "autobahn-spec", spec)
+	command := make([dynamic]string)
+	append(&command, docker, "run", "-i", "--rm", "--platform", "linux/amd64")
+	append(&command, ..network)
+	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
+	label := interop_label("autobahn")
+	run_child := child_start(command[:], work, label, feed)
+	output, code := child_drain(run_child, 1800 * time.Second)
+	os.close(feed)
+	conform_server_stop(work, server)
+	if code != 0 {
+		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+		require(false, fmt.tprintf("Autobahn exited %d: %s", code, string(log)))
+	}
+
+	results, valid := value_json(strings.trim_space(output)).(j.Object)
+	require(valid, "Autobahn printed no result object")
+	ids := make([dynamic]string)
+	for id in results {
+		append(&ids, id)
+	}
+	slice.sort_by(ids[:], conform_case_less)
+	cases := make([dynamic]Conform_Case)
+	for id in ids {
+		result := results[id]
+		behavior, close := text(get(result, "behavior")), text(get(result, "behaviorClose"))
+		c := Conform_Case {
+			id      = id,
+			outcome = "pass",
+		}
+		if !conform_autobahn_passed(behavior) || !conform_autobahn_passed(close) {
+			c.outcome = fmt.aprintf("%s, close %s", behavior, close)
+			c.detail = fmt.aprintf(
+				"  %s\n  expected: %s\n  result: %s\n  close: %s",
+				text(get(result, "description")),
+				text(get(result, "expectation")),
+				text(get(result, "result")),
+				text(get(result, "resultClose")),
+			)
+		}
+		append(&cases, c)
+	}
+	return cases[:]
+}
+
+// Autobahn's own passing verdicts.
+conform_autobahn_passed :: proc(behavior: string) -> bool {
+	return behavior == "OK" || behavior == "NON-STRICT" || behavior == "INFORMATIONAL"
+}
+
+// Orders dotted case ids by their numbers: 1.1.2 before 1.1.10.
+conform_case_less :: proc(a, b: string) -> bool {
+	x, y := strings.split(a, ".", context.temp_allocator), strings.split(b, ".", context.temp_allocator)
+	for i in 0 ..< min(len(x), len(y)) {
+		if len(x[i]) != len(y[i]) {
+			return len(x[i]) < len(y[i])
+		}
+		if x[i] != y[i] {
+			return x[i] < y[i]
+		}
+	}
+	return len(x) < len(y)
+}

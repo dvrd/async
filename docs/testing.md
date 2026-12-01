@@ -14,7 +14,7 @@ Run `task check` for every suite. `task test:odin -- --package tls` runs one pac
 | `tests/e2e/consumer/` | e2e | A program that imports only `shared:async`, as Saba and surf will: the unified server and client and a websocket echo over HTTP/1.1, HTTP/2 and HTTP/3; the run fails if it imports `shared:async/<package>` (`--package consumer`) |
 | `tests/support/` | | Packages that suites import but the library does not ship: `quic_sim` (package `sim`), a deterministic lossy link with explicit ticks that the QUIC integration suite and the HTTP/3 unit suite drive connections over. A support package holds no `*_test.odin` file; its own tests run in the suite that uses it (`tests/integration/quic/sim_test.odin`) |
 | `tests/e2e/programs/` | | Programs over the root package that `task test:vendor-project`, `task test:connect-lifecycle` and `task test:connect-compatibility` build |
-| `tests/interop/` | | The programs and peers that `task interop:*` and `task gate:*` build: `tls/` (flight, TCP, offer matrix, signing, ClientHello, mTLS, resumption, ALPN, public owner), `quic/` (ECN, cross-path, 0-RTT, and two standalone peers), `connection/` (the TLS and outbound gate programs) |
+| `tests/interop/` | | The programs and peers that `task interop:*` and `task gate:*` build: `tls/` (flight, TCP, offer matrix, signing, ClientHello, mTLS, resumption, ALPN, public owner), `quic/` (ECN, cross-path, 0-RTT, and two standalone peers), `connection/` (the TLS and outbound gate programs), `conform/` (the server the conformance suites run against, and their expected-failure lists) |
 | `tests/load/` | | `load107` (the load comparison, and its metrics tests that `task test:metrics` runs), `deadline_load` and `deadline_profile` |
 | `tests/testdata/` | | Every fixture, once, by area: `credentials/` (RSA, ECDSA, RSA-PSS and the Ed25519 `leaf`/`key`/`root` chain), `mtls/`, `tls/` (ClientHello captures), `hpack/`, `http2/`, `compress/` (gzip, DEFLATE and Brotli vectors), each with its generator and README |
 | `tools/harness/` | | The suite runner, the API snapshot check and the interop, gate, load and profile controllers |
@@ -52,6 +52,7 @@ CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `
 | libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
 | Brotli | `brotli` | regenerating the compress fixtures (`tests/testdata/compress/generate`); no suite runs it |
 | Go | `go` | the `interop:tls-*` commands and the fixture generators; no suite runs it |
+| Docker (Docker Desktop or Colima on macOS) | `docker`, `colima` | `task interop:autobahn`; no suite runs it |
 | `task` | `go-task` | the commands in this file |
 
 Each run gets its own temporary directory: the harness sets `TMPDIR` per run, and tests build every scratch path from it.
@@ -133,6 +134,26 @@ Run these commands separately from `task test`. The harness stages this checkout
 | `task interop:quic-ecn` | IPv4 and IPv6 ECN echo checks with a C peer built by clang. |
 | `task interop:quic-cross-path` | Independent HTTP/3 server and UDP relay. Requires clang and pkg-config with ngtcp2, libngtcp2_crypto_ossl, nghttp3 and OpenSSL. |
 | `task interop:quic-zero-rtt` | 14 resumption and early-data cases between the ngtcp2 peer, the http/v3 client pool and the async `H3_Listener`. Requires the same C libraries and build tools as cross-path. |
+| `task interop:h2spec` | The 146 cases of h2spec (generic and RFC 7540 sections) against the unified `Server` over cleartext HTTP/2 with prior knowledge, `data_frame_min_bytes = 1`. Needs Go: the task installs h2spec v2.6.0, pinned by `H2SPEC_VERSION` in `Taskfile.yml`, into `.build/h2spec-<version>/`. |
+| `task interop:autobahn` | Autobahn\|Testsuite's fuzzing client (every case but 12.* and 13.*, permessage-deflate) against a websocket echo over HTTP/1.1 on the unified `Server`. Needs Docker; the image is pinned by digest in `tools/harness/conform.odin` and is linux/amd64 only (emulated on Apple silicon, about a minute). The container reaches the server through the host network on Linux and through `host.docker.internal` elsewhere; `--autobahn-host NAME` overrides that. |
+
+### The conformance suites
+
+`task interop:h2spec` and `task interop:autobahn` run third-party conformance suites against `tests/interop/conform`, one program over the root package: `conform h2 ADDRESS` serves cleartext HTTP/2, reads each request body to its end and answers 200; `conform ws ADDRESS` upgrades every request to a websocket and echoes each message, with frame, message and output limits raised to 16 MiB and the fragment limit to 65536 so that Autobahn's case 9 fits. Each command prints one line per case that fails, with what the suite expected and what it got, and a summary:
+
+```
+interop-autobahn: 301 cases, 298 passed, 3 expected failures, 0 unexpected failures
+```
+
+An h2spec case fails when h2spec reports an error for it; an Autobahn case fails when its behavior or its close behavior is anything but `OK`, `NON-STRICT` or `INFORMATIONAL`, Autobahn's own passing verdicts. A failing case fails the command unless the suite's expected list names it: `tests/interop/conform/h2spec.expected` (ids as h2spec takes them, `http2/5.3.1/1`) and `tests/interop/conform/autobahn.expected` (`9.3.1`). Each entry has a comment that gives the reason, and only a failure that is right for the library goes there: a behaviour that RFC 9113 or RFC 6455 allows, or a limit the library sets on purpose. A failure that shows a library defect is fixed, not listed. A listed case that passes is reported and does not fail the command, since some depend on timing. The lists today:
+
+| Case | Why it fails |
+| --- | --- |
+| h2spec `http2/5.3.1/1`, `http2/5.3.1/2` | A stream that depends on itself. RFC 7540 made it a PROTOCOL_ERROR; RFC 9113 dropped the rule with the priority scheme, and the library reads the dependency like any other (`frame_priority_read`, `src/http/v2/frame.odin`). |
+| Autobahn `2.10`, `2.11` | Ten Pings back to back. A session keeps one pending Pong and answers the latest Ping, which RFC 6455 section 5.5.3 allows; Autobahn notes the check is not required by the spec. |
+| Autobahn `9.3.1`, `9.4.1` | A 4 MiB message in 65537 frames, above the 65536-fragment ceiling of `WS_Session_Config.max_fragments`; the session closes with 1009. |
+
+CI runs both in the `conformance` job on Ubuntu 24.04.
 
 ## The Odin fork
 

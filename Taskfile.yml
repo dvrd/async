@@ -8,6 +8,10 @@ vars:
   COMPILER: '{{.ODIN | default "odin"}}'
   BUILD: .build
   TOOLS: .build/tools
+  # h2spec v2.6.0 (commit 70ac229). Its module path has no /v2 suffix, so Go
+  # names the tag by this pseudo-version.
+  H2SPEC_VERSION: v1.5.1-0.20200804131034-70ac22940108
+  H2SPEC: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2spec'
 
 tasks:
   check:
@@ -157,6 +161,27 @@ tasks:
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} interop-quic-zero-rtt --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:h2spec:
+    desc: Run h2spec against the HTTP/2 server facade (--report PATH)
+    deps: [tools:build, tools:h2spec]
+    cmds:
+      - '{{.TOOLS}} interop-h2spec --odin {{.COMPILER}} --h2spec {{.H2SPEC}} {{.CLI_ARGS}}'
+
+  interop:autobahn:
+    desc: Run Autobahn|Testsuite against the websocket echo server, in Docker (--report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-autobahn --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  tools:h2spec:
+    internal: true
+    run: once
+    deps: [build:directory]
+    status:
+      - test -x {{.H2SPEC}}
+    cmds:
+      - GOBIN="$PWD/{{dir .H2SPEC}}" GOTOOLCHAIN=local go install github.com/summerwind/h2spec/cmd/h2spec@{{.H2SPEC_VERSION}}
 
   gate:tls:
     desc: Run the TLS gate (--report PATH --reference-server PATH --reference-client PATH)
