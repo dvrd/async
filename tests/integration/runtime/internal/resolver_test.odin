@@ -613,3 +613,78 @@ dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
 		dns_run_end(t, s, ok)
 	}
 }
+
+DNS_Connect_Run :: struct {
+	using state: DNS_Test_State,
+	task:        Task,
+	dial:        DNS_Connect,
+	stream:      Socket,
+	error:       DNS_Error,
+	finished:    time.Tick,
+	done:        int,
+}
+
+// The first address drops every SYN (192.0.2.1 is TEST-NET-1, RFC 5737, which
+// is never routed) and the second listens. The first attempt ends at its share
+// of the deadline and the dial reaches the second address well before the
+// deadline, instead of timing out on the first (RFC 8305 section 5).
+@(test)
+dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+		if listen_error != nil {
+			testing.fail_now(t, "no listener")
+		}
+		defer net.close(listener)
+		live, _ := net.bound_endpoint(listener)
+		s := new(DNS_Connect_Run)
+		defer free(s)
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+		defer destroy(&r)
+		s.task = Task {
+			data = s,
+			resume = proc(p: rawptr) -> Resume_Result {
+				s := cast(^DNS_Connect_Run)p
+				stream, result, error := finish_dns_connect(&s.dial)
+				if result == .Done {
+					s.stream, s.error = stream, error
+					s.finished = time.tick_now()
+				}
+
+				return result
+			},
+			on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^DNS_Connect_Run)p).done, 1)},
+		}
+		assert(register(&r, &s.task) == nil)
+		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
+		deadline := deadline_after(&r, 4500 * time.Millisecond)
+		e := begin_dns(&r, &s.task, &s.q, "192.0.2.1", live.port, .A_Only, {}, work, deadline)
+		assert(e.status == .Success)
+		// A second address after it, as a lookup of both families gives.
+		s.results[1] = live
+		s.q._count = 2
+		assert(begin_dns_connect(&s.dial, &s.q).status == .Success)
+		started := time.tick_now()
+		wake(&r, &s.task)
+		start(&r)
+		for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(started) < 8 * time.Second {
+			thread.yield()
+		}
+		wait_idle(&r)
+		testing.expect_value(t, intrinsics.atomic_load(&s.done), 1)
+		testing.expect_value(t, s.error.status, DNS_Status.Success)
+		testing.expect_value(t, s.dial._index, 1)
+		elapsed := time.tick_diff(started, s.finished)
+		// The first attempt's share is 2.25 s; the deadline is 4.5 s.
+		testing.expectf(t, elapsed < 4 * time.Second, "connected %v after the dial began", elapsed)
+		if s.error.status == .Success {
+			accepted, _, accept_error := net.accept_tcp(listener)
+			if accept_error == nil {
+				net.close(accepted)
+			}
+			_ = close(s.stream)
+		}
+	}
+}

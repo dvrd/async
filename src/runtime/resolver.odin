@@ -1235,14 +1235,41 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 
 // Borrows Query and its workspace through completion. Only numeric connect
 // attempts are retried. No application reads/writes occur in this helper.
+// The addresses are tried in turn, each within its share of the query's
+// deadline (dns_connect_deadline), so one that never answers leaves time for
+// the next.
 DNS_Connect :: struct {
 	_self:             ^DNS_Connect,
 	_query:            ^DNS_Query,
 	_connecting:       Connecting_Socket,
+	_attempt:          Deadline,
 	_index:            int,
 	_query_generation: u64,
 	_active, _done:    bool,
 	_error:            DNS_Error,
+}
+
+// The shortest share of the deadline one connect attempt gets, unless less
+// than that is left.
+DNS_CONNECT_MIN_ATTEMPT :: 2 * time.Second
+
+// The deadline of a connect attempt made at now with remaining addresses left
+// to try, the current one included: an even share of what is left of deadline,
+// but at least DNS_CONNECT_MIN_ATTEMPT (all that is left when it is less), as
+// Go's partialDeadline gives. An address whose SYNs are dropped (a broken IPv6
+// route, a firewall) so ends its attempt before the next must start (RFC 8305
+// section 5) instead of spending the whole deadline.
+dns_connect_deadline :: proc(now: i64, deadline: Deadline, remaining: int) -> Deadline {
+	left := deadline.at - now
+	if left <= 0 {
+		return deadline
+	}
+	share := left / i64(max(remaining, 1))
+	if floor := i64(DNS_CONNECT_MIN_ATTEMPT); share < floor {
+		share = min(left, floor)
+	}
+
+	return {epoch = deadline.epoch, at = now + share}
 }
 
 begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query) -> DNS_Error {
@@ -1320,7 +1347,8 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 	}
 
 	if !d._active {
-		connecting, error := begin_connect(q._runtime, q._owner, results[d._index], q._deadline)
+		d._attempt = dns_connect_deadline(reactor_now(&q._runtime.reactor), q._deadline, len(results) - d._index)
+		connecting, error := begin_connect(q._runtime, q._owner, results[d._index], d._attempt)
 
 		if error != nil {
 			return dns_connect_failure(d, error)
@@ -1330,7 +1358,7 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 		d._active = true
 	}
 
-	socket, error := finish_connect(d._connecting, q._deadline)
+	socket, error := finish_connect(d._connecting, d._attempt)
 	if error == .Pending {
 		return {}, .Waiting, {status = .Pending}
 	}
@@ -1361,9 +1389,12 @@ dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Re
 		d._error.status = .Cancelled
 	}
 
-	if is_network_error(error) {
+	// A refused or unreachable address, or one whose share of the deadline ran
+	// out while the query's has not, gives way to the next.
+	q := d._query
+	if is_network_error(error) || (is_timeout(error) && reactor_now(&q._runtime.reactor) < q._deadline.at) {
 		d._index += 1
-		if d._index < len(dns_results(d._query)) {
+		if d._index < len(dns_results(q)) {
 			return {}, .Yield, {status = .Pending}
 		}
 	}

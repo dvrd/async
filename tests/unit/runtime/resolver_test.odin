@@ -2,6 +2,7 @@ package async_runtime
 
 import "core:net"
 import "core:testing"
+import "core:time"
 
 DNS_Test_State :: struct {
 	q:       DNS_Query,
@@ -631,4 +632,36 @@ dns_failure_reports_the_preferred_family_unless_it_had_no_data :: proc(t: ^testi
 	s.q._lane_count = 1
 	s.q._lanes[0]._error = {status = .No_Data}
 	testing.expect_value(t, dns_failure(&s.q).status, DNS_Status.No_Data)
+}
+
+// Each connect attempt gets an even share of what is left of the deadline, at
+// least DNS_CONNECT_MIN_ATTEMPT, or all that is left when that is less.
+@(test)
+dns_connect_attempts_share_the_deadline :: proc(t: ^testing.T) {
+	second := i64(time.Second)
+	now := 100 * second
+	deadline := Deadline{epoch = 7, at = now + 10 * second}
+	Case :: struct {
+		left:      i64,
+		remaining: int,
+		want:      i64,
+	}
+	for c in ([]Case {
+			{10 * second, 1, 10 * second},
+			{10 * second, 2, 5 * second},
+			{10 * second, 4, 5 * second / 2},
+			{10 * second, 10, 2 * second},
+			{3 * second, 2, 2 * second},
+			{second, 3, second},
+			{second, 0, second},
+		}) {
+		deadline.at = now + c.left
+		attempt := dns_connect_deadline(now, deadline, c.remaining)
+		testing.expect_value(t, attempt.epoch, deadline.epoch)
+		testing.expectf(t, attempt.at - now == c.want, "%v: got %v", c, attempt.at - now)
+	}
+
+	// Past the deadline: the deadline itself, which the connect reports as passed.
+	deadline.at = now - second
+	testing.expect_value(t, dns_connect_deadline(now, deadline, 2), deadline)
 }
