@@ -16,6 +16,8 @@ WS_Memory :: struct {
 	in_at:       int,
 	// The peer ended its side after inbound.
 	inbound_end: bool,
+	// Bytes a read returns at most; zero returns everything queued.
+	read_limit:  int,
 	outbound:    [dynamic]u8,
 	out_at:      int,
 	// Bytes a write takes at most; zero takes everything.
@@ -44,7 +46,11 @@ WS_MEMORY_OPS :: WS_Ops {
 			}
 			return 0, .Pending
 		}
-		n := copy(buffer, m.inbound[m.in_at:])
+		available := m.inbound[m.in_at:]
+		if m.read_limit > 0 && len(available) > m.read_limit {
+			available = available[:m.read_limit]
+		}
+		n := copy(buffer, available)
 		m.in_at += n
 		return n, {}
 	},
@@ -247,6 +253,48 @@ ws_session_answers_pings :: proc(t: ^testing.T) {
 	testing.expect(t, ping_ok && ping.opcode == .Ping && string(ping_payload) == "hi", "ws_session_ping sent its ping")
 	big: [126]u8
 	testing.expect_value(t, ws_session_ping(&s, big[:]), General_Error.Invalid_Config)
+}
+
+// A Ping between the fragments of a message is answered at once and does not
+// break the message (RFC 6455 §5.4, §5.5); the same holds when the input
+// arrives one byte per read.
+@(test)
+ws_session_ping_between_fragments :: proc(t: ^testing.T) {
+	for read_limit in ([]int{0, 1}) {
+		r: Runtime
+		ws_test_runtime(t, &r)
+		m := WS_Memory {
+			read_limit = read_limit,
+		}
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {})
+
+		ws_memory_send(&m, false, .Text, transmute([]u8)string("Hel"))
+		ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
+		ws_memory_send(&m, true, .Continuation, transmute([]u8)string("lo"))
+		// One byte per read can take more than one step's rounds.
+		for _ in 0 ..< len(m.inbound) + 1 {
+			testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+			if m.in_at == len(m.inbound) && len(m.messages) == 1 {
+				break
+			}
+		}
+		testing.expectf(t, m.in_at == len(m.inbound), "read_limit %d: all input was read", read_limit)
+		testing.expectf(t, len(m.messages) == 1, "read_limit %d: %d messages", read_limit, len(m.messages))
+		if len(m.messages) == 1 {
+			testing.expect_value(t, m.messages[0].kind, WS_Message_Kind.Text)
+			testing.expect_value(t, string(m.messages[0].payload), "Hello")
+		}
+		pong, payload, ok := ws_memory_next(&m)
+		testing.expectf(t, ok && pong.opcode == .Pong && pong.fin && string(payload) == "x", "read_limit %d: one Pong echoes the Ping", read_limit)
+		_, _, more := ws_memory_next(&m)
+		testing.expectf(t, !more, "read_limit %d: nothing but the Pong was written", read_limit)
+		testing.expect_value(t, m.closes, 0)
+
+		ws_session_destroy(&s)
+		ws_memory_free(&m)
+		destroy(&r)
+	}
 }
 
 // ws_session_close sends Close after queued messages; the peer's Close finishes the
