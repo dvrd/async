@@ -473,6 +473,7 @@ h3_header_sections :: proc(t: ^testing.T) {
 	get := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/index.html", false},
 		{"te", "trailers", false},
 	}
@@ -480,7 +481,7 @@ h3_header_sections :: proc(t: ^testing.T) {
 	n, encoded, _ := headers_encode(&enc, 0, wire[:], get[:], .Request)
 	testing.expect(t, encoded == nil)
 	count, _, consumed, ack, decoded, _ := headers_decode(&dec, 0, wire[:n], fields[:], storage[:], .Request, true)
-	testing.expect(t, decoded == nil && count == 4 && consumed == n && !ack && fields[3].value == "trailers")
+	testing.expect(t, decoded == nil && count == 5 && consumed == n && !ack && fields[4].value == "trailers")
 
 	connect := [?]Field{{":method", "CONNECT", false}, {":authority", "example", false}}
 	n, encoded, _ = headers_encode(&enc, 0, wire[:], connect[:], .Request)
@@ -496,7 +497,12 @@ h3_header_sections :: proc(t: ^testing.T) {
 	_, encoded, _ = headers_encode(&enc, 0, wire[:], bad_connect[:], .Request)
 	testing.expect(t, encoded == Error_Code.H3_Message_Error && wire == before)
 
-	options := [?]Field{{":method", "OPTIONS", false}, {":scheme", "https", false}, {":path", "*", false}}
+	options := [?]Field {
+		{":method", "OPTIONS", false},
+		{":scheme", "https", false},
+		{":authority", "example", false},
+		{":path", "*", false},
+	}
 	n, encoded, _ = headers_encode(&enc, 0, wire[:], options[:], .Request)
 	testing.expect(t, encoded == nil)
 	star := [?]Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "*", false}}
@@ -531,6 +537,7 @@ h3_header_sections :: proc(t: ^testing.T) {
 	nul := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/", false},
 		{"x", "a\x00b", false},
 	}
@@ -540,6 +547,7 @@ h3_header_sections :: proc(t: ^testing.T) {
 	proto := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/", false},
 		{":protocol", "webtransport", false},
 	}
@@ -552,6 +560,7 @@ h3_header_sections :: proc(t: ^testing.T) {
 	te := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/", false},
 		{"te", "gzip", false},
 	}
@@ -965,6 +974,7 @@ qpack_transport_peer_maximum_is_distinct_from_local_encoder_budget :: proc(t: ^t
 	fields := []Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/", false},
 		{"x-repeat", "value-11", false},
 	}
@@ -975,10 +985,10 @@ qpack_transport_peer_maximum_is_distinct_from_local_encoder_budget :: proc(t: ^t
 	result: [8]Field
 	strings: [512]u8
 	count, _, _, ack, decode_error, _ := headers_decode(&dec, 0, wire[:n], result[:], strings[:], .Request, true)
-	testing.expect(t, decode_error == nil && ack && count == 4)
+	testing.expect(t, decode_error == nil && ack && count == 5)
 
-	if count == 4 {
-		testing.expect_value(t, result[3].value, "value-11")
+	if count == 5 {
+		testing.expect_value(t, result[4].value, "value-11")
 	}
 }
 
@@ -1017,7 +1027,13 @@ h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, test_error(qpack_peer_settings(&sender, &enc, &instructions, peer)), nil)
 	testing.expect_value(t, enc.peer_max_capacity, MAX_TABLE_CAPACITY * 4)
-	fields := []Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {"x-repeat", "same-value", false}}
+	fields := []Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.com", false},
+		{":path", "/", false},
+		{"x-repeat", "same-value", false},
+	}
 	testing.expect_value(t, qpack_prepare_fields(&sender, &enc, &instructions, fields), nil)
 	block: [256]u8
 	_, e, _ := headers_encode(&enc, 0, block[:], fields, .Request)

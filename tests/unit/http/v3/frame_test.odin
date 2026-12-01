@@ -835,6 +835,46 @@ max_push_id_receive_test :: proc(ends: ^Endpoint_Streams, value: u64) -> Error {
 	return error
 }
 
+// A request whose scheme has a mandatory authority names it in :authority or
+// in Host (RFC 9114 section 4.3.1).
+@(test)
+h3_request_needs_an_authority_for_http_schemes :: proc(t: ^testing.T) {
+	none := [?]Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}}
+	error, scope := section_check(none[:], .Request)
+	testing.expect(t, error == Error_Code.H3_Message_Error && scope == .Stream)
+	plain := [?]Field{{":method", "GET", false}, {":scheme", "HTTP", false}, {":path", "/", false}}
+	error, _ = section_check(plain[:], .Request)
+	testing.expect(t, error == Error_Code.H3_Message_Error)
+	empty := [?]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "", false},
+		{":path", "/", false},
+	}
+	error, _ = section_check(empty[:], .Request)
+	testing.expect(t, error == Error_Code.H3_Message_Error)
+	authority := [?]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example", false},
+		{":path", "/", false},
+	}
+	error, _ = section_check(authority[:], .Request)
+	testing.expect(t, error == nil)
+	host := [?]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":path", "/", false},
+		{"host", "example", false},
+	}
+	error, _ = section_check(host[:], .Request)
+	testing.expect(t, error == nil)
+	// A scheme without a mandatory authority needs neither.
+	other := [?]Field{{":method", "GET", false}, {":scheme", "urn", false}, {":path", "/", false}}
+	error, _ = section_check(other[:], .Request)
+	testing.expect(t, error == nil)
+}
+
 // A response stream that carries SETTINGS is H3_FRAME_UNEXPECTED whatever
 // its payload: the type is admitted before the payload is validated.
 @(test)

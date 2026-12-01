@@ -512,9 +512,32 @@ status_value :: proc(value: string) -> bool {
 	return number >= 100 && number <= 599
 }
 
+// Schemes whose URIs have a mandatory authority component. Scheme names are
+// case-insensitive (RFC 3986 section 3.1).
+scheme_authority :: proc(scheme: string) -> bool {
+	lower :: proc(c: u8) -> u8 {
+		return c + 32 if c >= 'A' && c <= 'Z' else c
+	}
+
+	if len(scheme) != 4 && len(scheme) != 5 {
+		return false
+	}
+
+	want := "https"
+
+	for i in 0 ..< len(scheme) {
+		if lower(scheme[i]) != want[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
 section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allowed: bool = false) -> (Error, Error_Scope) {
 	method, scheme, path, authority, status, protocol := 0, 0, 0, 0, 0, 0
-	method_value, path_value: string
+	method_value, path_value, scheme_value, authority_value: string
+	host := false
 	regular := false
 
 	for field in fields {
@@ -551,11 +574,13 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 				method_value = field.value
 			case ":scheme":
 				scheme += 1
+				scheme_value = field.value
 			case ":path":
 				path += 1
 				path_value = field.value
 			case ":authority":
 				authority += 1
+				authority_value = field.value
 			case ":status":
 				status += 1
 
@@ -582,6 +607,10 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 		case "te":
 			if field.value != "trailers" {
 				return stream_error(.H3_Message_Error)
+			}
+		case "host":
+			if len(field.value) > 0 {
+				host = true
 			}
 		}
 	}
@@ -615,6 +644,13 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 		}
 
 		if scheme != 1 || path != 1 || authority > 1 {
+			return stream_error(.H3_Message_Error)
+		}
+
+		// http and https have a mandatory authority: the request names it in
+		// :authority or in Host, and not as an empty value (RFC 9114 section
+		// 4.3.1).
+		if scheme_authority(scheme_value) && len(authority_value) == 0 && !host {
 			return stream_error(.H3_Message_Error)
 		}
 

@@ -164,6 +164,7 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	blocked_fields := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/", false},
 		{"x", "1", false},
 	}
