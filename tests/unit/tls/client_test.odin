@@ -987,3 +987,55 @@ client_connections_share_the_system_roots :: proc(t: ^testing.T) {
 	testing.expect(t, system_roots_cache.pool.count == len(second.root_cas))
 	testing.expect(t, second.root_cas[0] == &system_roots_cache.pool.certificates[0])
 }
+
+// The asynchronous client drives TLS 1.3 only, so its Compatible ClientHello
+// offers no TLS 1.2 suite: a TLS 1.2-only server refuses it instead of
+// answering with a ServerHello the driver cannot take.
+@(test)
+async_client_offers_tls13_only :: proc(t: ^testing.T) {
+	roots: Cert_Pool
+	matrix_roots(&roots, false)
+	defer cert_pool_destroy(&roots)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	conn := new(Async_Conn)
+	defer free(conn)
+	transport := net.Async_Connection{data = &stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
+	executor := net.Async_Executor{data = &stream, schedule = tcp_test_schedule}
+	config := Config {
+		server_name = "fixture.invalid",
+		root_cas    = roots.roots[:roots.count],
+	}
+	testing.expect_value(t, engine_async_client(conn, transport, executor, config), Client_Error.None)
+	testing.expect(t, conn.protocol.tls13_only)
+	append(&stream.input, 21, 3, 3, 0, 2, 2, 40)
+	result: Matrix_Async_Result
+	op := Async_Handshake_Operation {
+		callback  = matrix_async_handshake_done,
+		user_data = &result,
+	}
+	testing.expect_value(t, engine_async_handshake(conn, &op), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, result.calls, 1)
+	testing.expect(t, len(stream.output) > RECORD_HEADER_SIZE)
+	if len(stream.output) > RECORD_HEADER_SIZE {
+		hello := stream.output[RECORD_HEADER_SIZE:]
+		layout, valid := client_hello_layout_decode(hello)
+		testing.expect(t, valid)
+		testing.expect(t, client_hello_layout_has_cipher(hello, layout, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256)))
+		testing.expect(t, !client_hello_layout_has_cipher(hello, layout, 0xc02f))
+		testing.expect(t, !client_hello_layout_has_cipher(hello, layout, 0xc02b))
+	}
+	engine_async_abandon(conn)
+	tcp_test_run(&stream)
+
+	// The blocking client keeps the fallback.
+	blocking := new(Conn)
+	defer free(blocking)
+	blocking.phase = .Handshake_Pending
+	blocking.config = config
+	testing.expect_value(t, engine_client_hello_prepare(blocking), nil)
+	wire := blocking.client_hello[:blocking.client_hello_size]
+	layout, valid := client_hello_layout_decode(wire)
+	testing.expect(t, valid && client_hello_layout_has_cipher(wire, layout, 0xc02f))
+}

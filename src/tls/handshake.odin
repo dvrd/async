@@ -924,7 +924,7 @@ client_hello_offer_encode :: proc(conn: ^Conn, hello: ^Client_Hello) -> (int, Er
 	}
 
 	client_key_share_bytes(&conn.ephemeral, .X25519, hello.x25519_public_key[:])
-	return compatible_client_hello_encode(conn.client_hello[:], hello^)
+	return compatible_client_hello_encode(conn.client_hello[:], hello^, !conn.tls13_only)
 }
 
 // The legacy session id the ClientHello of conn carried.
@@ -1021,7 +1021,7 @@ server_hello_read :: proc(conn: ^Conn) -> Error {
 		return server_hello_retry_accept(conn, message[:received])
 	}
 	// Only the Compatible offer carries the TLS 1.2 suites.
-	if conn.config.offer == .Compatible && tls12_server_hello_selected(message[:received]) {
+	if conn.config.offer == .Compatible && !conn.tls13_only && tls12_server_hello_selected(message[:received]) {
 		return tls12_server_hello_accept(conn, message[:received])
 	}
 	if conn.tls12.prefix != nil {

@@ -229,3 +229,34 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.writes, 0)
 	testing.expect(t, !async_conn.initialized)
 }
+
+// Without TLS 1.2 the Compatible hello offers TLS 1.3 alone: one suite, one
+// version, and none of the TLS 1.2 extensions.
+@(test)
+compatible_hello_without_tls12_offers_tls13_alone :: proc(t: ^testing.T) {
+	hello := Client_Hello {
+		server_name    = "fixture.example",
+		alpn_protocols = {"http/1.1"},
+	}
+	for tls12 in ([]bool{true, false}) {
+		storage: [1024]u8
+		size, error := compatible_client_hello_encode(storage[:], hello, tls12)
+		testing.expect_value(t, error, nil)
+		wire := storage[:size]
+		testing.expect_value(t, 4 + handshake_body_size(wire), size)
+		layout, valid := client_hello_layout_decode(wire)
+		testing.expect(t, valid)
+		testing.expect(t, client_hello_layout_has_cipher(wire, layout, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256)))
+		testing.expect_value(t, client_hello_layout_has_cipher(wire, layout, 0xc02f), tls12)
+		testing.expect_value(t, client_hello_layout_has_cipher(wire, layout, 0xc02b), tls12)
+		versions := resumption_extension_offset(wire, u16(Extension_Type.Supported_Versions))
+		testing.expect(t, versions > 0)
+		testing.expect_value(t, int(hello_u16(wire, versions + 2)), 5 if tls12 else 3)
+		testing.expect_value(t, hello_u16(wire, versions + 5), VERSION_TLS_1_3)
+		for kind in ([]u16{u16(Extension_Type.Ec_Point_Formats), u16(EXTENSION_EXTENDED_MASTER_SECRET), u16(Extension_Type.Renegotiaton_Info)}) {
+			testing.expect_value(t, resumption_extension_offset(wire, kind) > 0, tls12)
+		}
+		testing.expect(t, resumption_extension_offset(wire, u16(Extension_Type.Key_Share)) > 0)
+		testing.expect(t, resumption_extension_offset(wire, u16(Extension_Type.Application_Layer_Protocol_Negotiation)) > 0)
+	}
+}

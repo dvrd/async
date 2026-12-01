@@ -200,12 +200,15 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 // First flight for the live client. TLS 1.3 stays preferred: supported_versions
 // lists 1.3 before 1.2, and the only key share is X25519. TLS 1.2 is the same
 // connection when the peer selects one of the two AES-128-GCM ECDHE suites.
+// Without tls12 the hello offers TLS 1.3 alone: no TLS 1.2 suite, version or
+// extension (ec_point_formats, extended_master_secret, renegotiation_info).
 // No session id is written here. A resumption PSK is appended later, without
 // early_data. client_hello_encode is unchanged.
 @(private)
 compatible_client_hello_encode :: proc(
 	dst: []u8,
 	hello: Client_Hello,
+	tls12 := true,
 ) -> (
 	written: int,
 	err: Error,
@@ -228,11 +231,17 @@ compatible_client_hello_encode :: proc(
 	// versions, groups, points, signatures, certificate signatures, key share,
 	// extended master secret, renegotiation info.
 	extensions_size := sni_size + 9 + 10 + 6 + 14 + 14 + 42 + 4 + 5
+	suites := 3
+	if !tls12 {
+		// One version, no points, extended master secret or renegotiation info.
+		extensions_size -= 2 + 6 + 4 + 5
+		suites = 1
+	}
 	if alpn_size > 0 {
 		extensions_size += 6 + alpn_size
 	}
-	// version, random, empty session, three ciphers, null compression, extensions.
-	body_size := 47 + extensions_size
+	// version, random, empty session, the ciphers, null compression, extensions.
+	body_size := 41 + 2 * suites + extensions_size
 	if len(dst) < 4+body_size {
 		return 0, .Destination_Undersized
 	}
@@ -248,10 +257,12 @@ compatible_client_hello_encode :: proc(
 	at += 32
 	dst[at] = 0
 	at += 1
-	hello_put_u16(dst, &at, 6)
+	hello_put_u16(dst, &at, u16(2 * suites))
 	hello_put_u16(dst, &at, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256))
-	hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))
-	hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256))
+	if tls12 {
+		hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))
+		hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256))
+	}
 	dst[at] = 1
 	dst[at+1] = 0
 	at += 2
@@ -265,20 +276,25 @@ compatible_client_hello_encode :: proc(
 		copy(dst[at:][:len(name)], transmute([]u8)name)
 		at += len(name)
 	}
-	hello_put_extension(dst, &at, .Supported_Versions, 5)
-	dst[at] = 4
+	versions := 2 if tls12 else 1
+	hello_put_extension(dst, &at, .Supported_Versions, 1 + 2 * versions)
+	dst[at] = u8(2 * versions)
 	at += 1
 	hello_put_u16(dst, &at, VERSION_TLS_1_3)
-	hello_put_u16(dst, &at, TLS12_VERSION)
+	if tls12 {
+		hello_put_u16(dst, &at, TLS12_VERSION)
+	}
 	hello_put_extension(dst, &at, .Supported_Groups, 6)
 	hello_put_u16(dst, &at, 4)
 	hello_put_u16(dst, &at, u16(Named_Group.X25519))
 	hello_put_u16(dst, &at, u16(Named_Group.Secp256r1))
-	hello_put_extension(dst, &at, .Ec_Point_Formats, 2)
-	dst[at] = 1
-	at += 1
-	dst[at] = 0
-	at += 1
+	if tls12 {
+		hello_put_extension(dst, &at, .Ec_Point_Formats, 2)
+		dst[at] = 1
+		at += 1
+		dst[at] = 0
+		at += 1
+	}
 	schemes := [?]Signature_Scheme {
 		.Ecdsa_Secp256r1_Sha256,
 		.Rsa_Pss_Rsae_Sha256,
@@ -303,10 +319,12 @@ compatible_client_hello_encode :: proc(
 		dst[at+i] = value
 	}
 	at += 32
-	hello_put_extension(dst, &at, EXTENSION_EXTENDED_MASTER_SECRET, 0)
-	hello_put_extension(dst, &at, .Renegotiaton_Info, 1)
-	dst[at] = 0
-	at += 1
+	if tls12 {
+		hello_put_extension(dst, &at, EXTENSION_EXTENDED_MASTER_SECRET, 0)
+		hello_put_extension(dst, &at, .Renegotiaton_Info, 1)
+		dst[at] = 0
+		at += 1
+	}
 	if alpn_size > 0 {
 		hello_put_extension(dst, &at, .Application_Layer_Protocol_Negotiation, 2+alpn_size)
 		hello_put_u16(dst, &at, u16(alpn_size))

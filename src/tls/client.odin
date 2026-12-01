@@ -51,7 +51,8 @@ Config :: struct {
 	get_client_certificate:      Get_Client_Certificate,
 	get_client_certificate_user: rawptr,
 	// The first flight and the answers accepted for it. The zero value keeps
-	// the TLS_AES_128_GCM_SHA256/X25519 offer with the TLS 1.2 fallback.
+	// the TLS_AES_128_GCM_SHA256/X25519 offer with the TLS 1.2 fallback (the
+	// blocking Conn only; an Async_Conn offers TLS 1.3 alone).
 	offer: Client_Offer,
 	// Internal, for this package's tests and harnesses: Cipher_Suite and
 	// Named_Group are private to the package, as upstream declares them.
@@ -107,6 +108,9 @@ Conn :: struct {
 	// Set by the Socket facade: the engine then accepts and refuses exactly
 	// what upstream's client does (see socket.odin).
 	upstream_client:              bool,
+	// Set by the asynchronous client, which drives TLS 1.3 only: the
+	// Compatible offer then leaves out the TLS 1.2 fallback.
+	tls13_only:                   bool,
 	// Socket facade only: the send direction ended with an alert, after
 	// which upstream's sender is gone and close says nothing more.
 	send_ended:                   bool,
@@ -495,6 +499,10 @@ Async_Handshake_Operation :: struct {
 // async close completes. Config and trust roots borrow caller storage. The
 // executor, transport and allocator must outlive all callbacks. Complete the
 // explicit handshake before submitting application reads or writes.
+//
+// TLS 1.3 only: unlike the blocking Conn, an Async_Conn offers no TLS 1.2
+// fallback, because its driver runs the TLS 1.3 handshake and record layer
+// alone. A server that speaks only TLS 1.2 refuses the ClientHello.
 Async_Conn :: struct {
 	protocol:                                                          Conn,
 	transport:                                                         trans.Async_Connection,
@@ -581,6 +589,7 @@ engine_async_client :: proc(
 			config = settings,
 			phase = .Handshake_Pending,
 			defer_key_updates = true,
+			tls13_only = true,
 			system_roots = roots,
 			allocator = allocator,
 		},
