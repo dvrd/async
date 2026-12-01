@@ -251,6 +251,8 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	session: tls.Session
 	defer tls.session_clear(&session)
 	testing.expect(t, tls.session_remember(&session, master, nst, "example.com", time.now()))
+	// As a connection that verified the server's chain marks it.
+	session.verified = true
 
 	conn := new(tls.Conn)
 	defer free(conn)

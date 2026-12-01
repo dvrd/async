@@ -308,7 +308,10 @@ session_offerable :: proc(session: ^Session, server_name: string, now: time.Time
 
 // message is a full NewSessionTicket handshake message, including its header.
 // An oversized ticket or a bad name leaves session unchanged. Early data in the
-// ticket is recorded and then refused by session_early_keys.
+// ticket is recorded and then refused by session_early_keys. The session is
+// not verified: a connection that remembers its tickets marks the ones it got
+// after verifying the chain, and a caller that remembers one itself sets
+// verified only when its connection did.
 session_remember :: proc(
 	session: ^Session,
 	resumption_master: [32]u8,
