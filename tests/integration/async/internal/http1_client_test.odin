@@ -918,8 +918,8 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 }
 
 // Requests the facade does not send: a chunked GET, a body in the request,
-// a field the encoder refuses, fewer body bytes than declared, a ws or wss
-// URL.
+// a field the encoder refuses, fewer or more body bytes than declared, a ws
+// or wss URL.
 @(test)
 h1_client_refuses_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -935,6 +935,10 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", General_Error.Invalid_Config, nil},
 		{"reserved field", {url = "http://example.test/", headers = {{"Connection", "x"}}}, 0, "", General_Error.Invalid_Config, .Reserved_Header},
 		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Wrong_Phase, nil},
+		// Octets past the declared Content-Length would reach the server as
+		// the start of another request (RFC 9112 section 6.3): refused,
+		// nothing of the write sent.
+		{"long body", {method = .POST, url = "http://example.test/"}, 2, "abc", General_Error.Invalid_Config, nil},
 		// A WebSocket URL parses, but it is no plain request (http.url_is_websocket).
 		{"ws URL", {url = "ws://example.test/"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
 		{"wss URL", {url = "WSS://example.test/chat"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},

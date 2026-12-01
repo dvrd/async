@@ -48,6 +48,16 @@ Fixture :: struct {
 	streaming:   bool,
 	// on_cancel returns h1_server_cancel.
 	use_cancel:  bool,
+	// Answer with length and body, then on the next call end the exchange
+	// unfinished: exchange_finish short of its Content-Length, or
+	// exchange_cancel.
+	cut:         enum {
+		None,
+		Finish_Short,
+		Cancel,
+	},
+	cut_sent:    bool,
+	cut_error:   Error,
 	// Call h1_respond_upgrade once before the body is read, keeping its error.
 	try_early:   bool,
 	early_tried: bool,
@@ -124,6 +134,25 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.slow_first > 0 && f.requests == 1 {
 		time.sleep(f.slow_first)
 		f.slow_first = 0
+	}
+	if f.cut != .None {
+		if !f.cut_sent {
+			f.cut_sent = true
+			assert(exchange_init(&f.x, .GET) == nil)
+			assert(exchange_respond(&f.x, {status = f.status, content_length = f.length}) == nil)
+			chunk, error := owned.copy_bounded(transmute([]u8)f.body, len(f.body))
+			assert(error == nil)
+			assert(exchange_submit(&f.x, &chunk) == .Accepted)
+			assert(h1_respond(c, &f.x) == nil)
+			return .Yield
+		}
+		if f.cut == .Finish_Short {
+			f.cut_error = exchange_finish(&f.x)
+		} else {
+			exchange_cancel(&f.x)
+		}
+		f.in_request = false
+		return .Done
 	}
 	if f.stream_total > 0 {
 		if !f.streaming {
@@ -1772,5 +1801,42 @@ h1_server_stray_crlf_keeps_the_idle_wait :: proc(t: ^testing.T) {
 		testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 3 * time.Second, "after request %v: closed after %v", after_request, elapsed)
 		testing.expect_value(t, f.requests, 1)
 		testing.expect_value(t, f.failure, nil)
+	}
+}
+
+// A response the handler ends short of its framing is cut, never completed:
+// a body shorter than its Content-Length, or a chunked body without its last
+// chunk, is followed by the close alone (RFC 9112 sections 6.3 and 7.1), so
+// the client sees the message as incomplete, and the request pipelined behind
+// it is not served on the desynchronised connection.
+@(test)
+h1_server_cuts_a_response_the_handler_leaves_unfinished :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	Case :: struct {
+		length:   i64,
+		cut:      type_of(Fixture{}.cut),
+		response: string,
+	}
+	for test in ([]Case {
+			{10, .Finish_Short, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\nabc"},
+			{10, .Cancel, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\nabc"},
+			{-1, .Cancel, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n3\r\nabc\r\n"},
+		}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body, f.cut = 200, test.length, "abc", test.cut
+		@(static) expected: string
+		expected = test.response
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n")
+			buffer: [512]u8
+			testing.expect_value(t, read_to_end(client, buffer[:]), expected)
+		})
+		testing.expect_value(t, f.requests, 1)
+		testing.expect_value(t, f.ended, Error(.Host_Cancelled))
+		if test.cut == .Finish_Short {
+			testing.expect_value(t, f.cut_error, Error(http.HTTP_Error.Invalid_Content_Length))
+			testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Content_Length)
+		}
 	}
 }
