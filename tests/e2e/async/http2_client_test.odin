@@ -1705,6 +1705,9 @@ H2C_Script_Mode :: enum {
 	// H2C_Script.interims 1xx heads, alternately 100 and 103, then a head
 	// with END_STREAM.
 	Informational,
+	// Stream 1: RST_STREAM(REFUSED_STREAM). Later streams: a head with
+	// END_STREAM.
+	Refuse,
 }
 
 H2C_Script :: struct {
@@ -1824,7 +1827,34 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 			h2c_script_status(conn, stream, 100 if i % 2 == 0 else 103, false)
 		}
 		h2c_script_status(conn, stream, 200, true)
+	case .Refuse:
+		if stream != 1 {
+			h2c_script_status(conn, stream, 200, true)
+			return
+		}
+		refused := [4]u8{0, 0, 0, 7}
+		h2c_script_send(conn, 3, 0, stream, refused[:])
 	}
+}
+
+// RFC 9113 section 8.7: a stream reset with REFUSED_STREAM was not
+// processed, so h2_exchange_not_processed says it may be sent again, with the
+// reset's code; the connection takes the next request.
+@(test)
+h2_client_reports_a_refused_stream_not_processed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	peer := H2C_Script{mode = .Refuse}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, nil, true)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == .Peer_Reset, "the refused exchange: %v %v", f.end, f.failure)
+	testing.expectf(t, f.end_failure.not_processed, "not processed: %v", f.end_failure)
+	testing.expect_value(t, f.end_failure.peer_code, u32(7))
+	second := &run.second
+	testing.expectf(t, second.done && second.error == nil && second.status == 200, "the next request: %v %v %d", second.end, second.failure, second.status)
+	h2c_fetch_free(f)
+	h2c_fetch_free(second)
 }
 
 H2C_Script_Run :: struct {

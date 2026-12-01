@@ -1497,7 +1497,15 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			h2_exchange_close(x)
 			break
 		}
-		h2_exchange_fail(x, .Peer_Reset, {http = .IO_Failed, peer_code = u32(value.code)}, false)
+		// REFUSED_STREAM: the server did not process the request (RFC 9113
+		// section 8.7). The engine's Not_Processed_Event for it comes after
+		// this reset, which already failed the exchange.
+		failure := H2_Failure_Detail {
+			http          = .IO_Failed,
+			peer_code     = u32(value.code),
+			not_processed = value.code == .Refused_Stream,
+		}
+		h2_exchange_fail(x, .Peer_Reset, failure, false)
 	case http2.Not_Processed_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error == nil {
 			failure := H2_Failure_Detail {
