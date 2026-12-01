@@ -1753,11 +1753,19 @@ Qpack_Transport :: struct {
 	refs:                                  []Section_Ref,
 	blocked:                               []Blocked_Stream,
 	encoder_input, decoder_input:          [dynamic]u8,
+	// The octets of encoder stream input held at once, and the size of
+	// scratch: two strings of the decoder's max_string_bytes and their
+	// prefixes, so an insert the decoder admits always fits.
+	pending_limit:                         int,
 	peer_settings, ready:                  bool,
 	reported_inserts:                      u64,
 	stats:                                 Qpack_Stats,
 }
 QPACK_PENDING_LIMIT :: 2 * int(DEFAULT_LIMITS.max_string_bytes) + 128
+
+qpack_pending_limit :: proc(max_string_bytes: u32) -> int {
+	return 2 * int(max_string_bytes) + 128
+}
 
 qpack_config_valid :: proc(config: Qpack_Config) -> bool {
 	return(
@@ -1833,7 +1841,11 @@ qpack_transport_init :: proc(
 		return .Limit_Exceeded
 	}
 
-	q.scratch, error = make([]u8, QPACK_PENDING_LIMIT, q.allocator)
+	// A larger max_field_bytes raises the decoder's string bound, and with it
+	// the encoder stream input and scratch an insert of that size needs.
+	string_bytes := max(DEFAULT_LIMITS.max_string_bytes, u32(min(max(max_field_bytes, 0), int(max(u32)))))
+	q.pending_limit = qpack_pending_limit(string_bytes)
+	q.scratch, error = make([]u8, q.pending_limit, q.allocator)
 
 	if error != nil {
 		return .Limit_Exceeded
@@ -1851,7 +1863,7 @@ qpack_transport_init :: proc(
 		return .Limit_Exceeded
 	}
 
-	q.encoder_input, error = make([dynamic]u8, 0, QPACK_PENDING_LIMIT, q.allocator)
+	q.encoder_input, error = make([dynamic]u8, 0, q.pending_limit, q.allocator)
 
 	if error != nil {
 		return .Limit_Exceeded
@@ -1873,7 +1885,7 @@ qpack_transport_init :: proc(
 	}
 
 	limits.max_field_section_size = max(limits.max_field_section_size, max_field_section)
-	limits.max_string_bytes = max(limits.max_string_bytes, u32(max(max_field_bytes, 0)))
+	limits.max_string_bytes = string_bytes
 	decoder_error := decoder_init(
 		dec,
 		q.decoder_entries,
@@ -2058,7 +2070,7 @@ qpack_feed_encoder :: proc(q: ^Qpack_Transport, dec: ^Decoder, out: ^Out_Stream,
 		return 0, {}, .None
 	}
 
-	amount := min(len(fragment), QPACK_PENDING_LIMIT - len(q.encoder_input))
+	amount := min(len(fragment), q.pending_limit - len(q.encoder_input))
 
 	if amount == 0 && len(fragment) > 0 {
 		return 0, connection_error(.H3_Excessive_Load)

@@ -1074,3 +1074,53 @@ codec_hex :: proc(text: string, dst: []u8) -> []u8 {
 codec_guard :: proc() -> mem.Allocator {
 	return mem.panic_allocator()
 }
+
+
+// A larger max_field_bytes raises the decoder's string bound, and the encoder
+// stream input and scratch grow with it: a peer may insert a value as large
+// as the bound into a table that holds it.
+@(test)
+h3_qpack_encoder_stream_takes_inserts_up_to_the_configured_field_bytes :: proc(t: ^testing.T) {
+	FIELD :: 48 * 1024
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 128 * 1024}, 128 * 1024, FIELD) == nil)
+	defer qpack_transport_destroy(&q)
+	wire := make([]u8, FIELD + 64)
+	defer delete(wire)
+	at := 0
+	n, _ := integer_encode(wire[at:], 128 * 1024, 5, 0x20)
+	at += n
+	n, _ = integer_encode(wire[at:], 5, 5, 0x40)
+	at += n
+	at += copy(wire[at:], "x-big")
+	n, _ = integer_encode(wire[at:], FIELD, 7, 0x00)
+	at += n
+
+	for i in 0 ..< FIELD {
+		wire[at + i] = 'v'
+	}
+
+	at += FIELD
+	feedback := new(Out_Stream)
+	defer free(feedback)
+	taken := 0
+
+	for taken < at {
+		feedback.n, feedback.sent = 0, 0
+		used, e, _ := qpack_feed_encoder(&q, &dec, feedback, wire[taken:min(at, taken + 4096)])
+		testing.expectf(t, e == nil, "fed %d of %d: %v", taken, at, e)
+
+		if e != nil || used == 0 {
+			return
+		}
+
+		taken += used
+	}
+
+	feedback.n, feedback.sent = 0, 0
+	_, e, _ := qpack_feed_encoder(&q, &dec, feedback, nil)
+	testing.expect(t, e == nil)
+	testing.expect_value(t, dec.table.insert_count, 1)
+}
