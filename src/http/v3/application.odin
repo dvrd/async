@@ -824,6 +824,17 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 			slot.request.headers = slot.request_fields[:normal]
 
+			// A request may name its authority in Host alone (RFC 9114 section
+			// 4.3.1); section_check made both agree when both are present.
+			if slot.request.authority == "" {
+				for field in slot.request.headers {
+					if field.name == "host" {
+						slot.request.authority = field.value
+						break
+					}
+				}
+			}
+
 			if !request_phase_headers(s, slot, transport_now()) {
 				return false
 			}

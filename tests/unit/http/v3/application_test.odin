@@ -2291,6 +2291,46 @@ h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
 	}
 }
 
+// A request that names its authority in Host alone hands the handler that
+// authority, as one carrying :authority does (RFC 9114 section 4.3.1).
+@(test)
+h3_request_authority_comes_from_host_without_authority :: proc(t: ^testing.T) {
+	Case :: struct {
+		fields:    []Field,
+		authority: string,
+	}
+
+	for sample in ([]Case {
+			{{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {"host", "example.org", false}}, "example.org"},
+			{{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.org:443", false}, {":path", "/", false}, {"host", "example.org", false}}, "example.org:443"},
+			{{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.com", false}, {":path", "/", false}}, "example.com"},
+		}) {
+		s := new(Live)
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		peer: Qpack_Transport
+		peer_enc: Encoder
+		peer_dec: Decoder
+		assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+		block: [256]u8
+		n, encoded := block_encode(&peer_enc, 0, block[:], sample.fields)
+		assert(encoded == nil)
+		slot := live_in_stream(s, 0)
+		assert(live_slot_buffer(s, slot))
+		at, framed := frame_encode(slot.buf, FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+		slot.contig = at
+		slot.fin = true
+		live_request_frames(s, slot)
+		testing.expectf(t, !s.dead && slot.dispatched, "%v: dead %v (%q), dispatched %v", sample.fields, s.dead, s.reason, slot.dispatched)
+		testing.expect_value(t, slot.request.authority, sample.authority)
+		live_release(s, slot)
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&peer)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
 // A request stream that ends inside a frame is H3_FRAME_ERROR (RFC 9114
 // section 7.1), not an internal error.
 @(test)

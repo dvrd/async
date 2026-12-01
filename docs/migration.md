@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/3 takes the authority from Host when :authority is absent
+
+An HTTP/3 request may name its authority in a Host field instead of `:authority` (RFC 9114 section 4.3.1), and the server accepted such a request, but `request_authority` (and `H3_Request.authority`, the capsule's `Server_Request.authority`) was empty for it. It now carries the Host value, as HTTP/1.1's does; when both are present they must agree, as before, and `:authority` is the one given. **Hosts check:** a handler that routed by authority now routes such requests by their Host instead of treating them as having none.
+
 ### HTTP/3 closes on a STOP_SENDING for its control or QPACK streams
 
 A peer that sent STOP_SENDING for the server's or the client's own control, QPACK encoder or QPACK decoder stream closed that stream through the transport's reset, but the HTTP/3 layer did not notice: the connection ran on without a control stream until the next write there failed and closed it with H3_INTERNAL_ERROR. RFC 9114 section 6.2.1 and RFC 9204 section 4.2 forbid asking for that and make it a connection error of type H3_CLOSED_CRITICAL_STREAM, so both endpoints now close with that code at their next receive turn, and a write that fails on such a stream reports it too. **Hosts check:** nothing; such a peer was already out of spec.

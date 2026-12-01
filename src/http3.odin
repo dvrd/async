@@ -255,6 +255,7 @@ H3_Request :: struct {
 	// answers 501 (Not Implemented, RFC 9110 section 15.6.2) with h3_respond
 	// rather than h3_tunnel_accept. A handler that answers with an exchange
 	// initialises it with .HEAD when method is "HEAD" and .GET otherwise.
+	// authority is :authority, or the Host field of a request without one.
 	method:         string,
 	scheme:         string,
 	authority:      string,
